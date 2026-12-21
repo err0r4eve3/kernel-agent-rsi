@@ -59,3 +59,78 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverDir(t *testing.T) {
+	tmp := t.TempDir()
+	if r, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = r
+	}
+	mkdir := func(rel string) string {
+		p := filepath.Join(tmp, rel)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mkfile := func(rel string) string {
+		p := filepath.Join(tmp, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	emptyCwd := mkdir("empty")
+	cwdWithKB := mkdir("repo")
+	cwdKB := mkdir("repo/kb")
+	envKB := mkdir("env-kb")
+	customExplicit := filepath.Join(tmp, "does-not-exist-custom")
+
+	// 1. Explicit non-"kb" path is returned verbatim even if missing.
+	if got := discoverDirFrom(customExplicit, envKB, cwdWithKB, ""); got != customExplicit {
+		t.Fatalf("explicit custom: got %q, want %q", got, customExplicit)
+	}
+	// 2. Explicit "kb" prefers existing ./kb in cwd.
+	if got := discoverDirFrom("kb", envKB, cwdWithKB, ""); got != "kb" {
+		t.Fatalf("explicit kb with cwd/kb: got %q, want %q", got, "kb")
+	}
+	// 3. KARSI_KB_DIR beats cwd/kb when explicit is empty.
+	if got := discoverDirFrom("", envKB, cwdWithKB, ""); got != envKB {
+		t.Fatalf("env dir: got %q, want %q", got, envKB)
+	}
+	// 4. cwd/kb is used when explicit and env are empty.
+	if got := discoverDirFrom("", "", cwdWithKB, ""); got != cwdKB {
+		t.Fatalf("cwd/kb: got %q, want %q", got, cwdKB)
+	}
+	// 5. <exeDir>/kb.
+	exeSame := mkfile("same/kernel-agent-rsi")
+	sameKB := mkdir("same/kb")
+	if got := discoverDirFrom("", "", emptyCwd, exeSame); got != sameKB {
+		t.Fatalf("exeDir/kb: got %q, want %q", got, sameKB)
+	}
+	// 6. <exeDir>/../kb including invocation via symlink.
+	exeParent := mkfile("bundle/bin/kernel-agent-rsi")
+	parentKB := mkdir("bundle/kb")
+	symDir := mkdir("localbin")
+	symPath := filepath.Join(symDir, "kernel-agent-rsi")
+	if err := os.Symlink(exeParent, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverDirFrom("", "", emptyCwd, symPath); got != parentKB {
+		t.Fatalf("symlink exeDir/../kb: got %q, want %q", got, parentKB)
+	}
+	// 7. <exeDir>/../share/kernel-agent-rsi/kb.
+	exeShare := mkfile("prefix/bin/kernel-agent-rsi")
+	shareKB := mkdir("prefix/share/kernel-agent-rsi/kb")
+	if got := discoverDirFrom("", "", emptyCwd, exeShare); got != shareKB {
+		t.Fatalf("exeDir/../share/kernel-agent-rsi/kb: got %q, want %q", got, shareKB)
+	}
+	// 8. Fallback to "kb" when nothing exists.
+	exeAlone := mkfile("alone/kernel-agent-rsi")
+	if got := discoverDirFrom("", "", emptyCwd, exeAlone); got != "kb" {
+		t.Fatalf("fallback: got %q, want %q", got, "kb")
+	}
+}

@@ -41,6 +41,67 @@ type Store struct {
 	avgDL float64
 }
 
+// isDir reports whether path exists and is a directory.
+func isDir(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// DiscoverDir resolves the knowledge base directory using explicit flag, KARSI_KB_DIR,
+// current working directory ./kb, and paths relative to the running executable.
+func DiscoverDir(explicit string) string {
+	cwd, _ := os.Getwd()
+	exePath, _ := os.Executable()
+	return discoverDirFrom(explicit, os.Getenv("KARSI_KB_DIR"), cwd, exePath)
+}
+
+func discoverDirFrom(explicit, envDir, cwd, exePath string) string {
+	explicit = strings.TrimSpace(explicit)
+	if explicit != "" && explicit != "kb" {
+		return explicit
+	}
+	if explicit == "kb" && cwd != "" && isDir(filepath.Join(cwd, "kb")) {
+		return explicit
+	}
+	envDir = strings.TrimSpace(envDir)
+	if envDir != "" && isDir(envDir) {
+		return envDir
+	}
+	if cwd != "" {
+		cwdKB := filepath.Join(cwd, "kb")
+		if isDir(cwdKB) {
+			return cwdKB
+		}
+	}
+	if exePath != "" {
+		resolved := exePath
+		if r, err := filepath.EvalSymlinks(exePath); err == nil {
+			resolved = r
+		}
+		exeDir := filepath.Dir(resolved)
+		candidates := []string{
+			filepath.Join(exeDir, "kb"),
+			filepath.Join(exeDir, "..", "kb"),
+			filepath.Join(exeDir, "..", "share", "kernel-agent-rsi", "kb"),
+		}
+		for _, cand := range candidates {
+			if isDir(cand) {
+				if abs, err := filepath.Abs(cand); err == nil {
+					return abs
+				}
+				return cand
+			}
+		}
+	}
+	if explicit != "" {
+		return explicit
+	}
+	return "kb"
+}
+
 // Load reads every .md and .json card from dirs recursively and builds a BM25 index.
 func Load(dirs ...string) (*Store, error) {
 	var cards []Card

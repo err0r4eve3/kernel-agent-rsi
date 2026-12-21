@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for dry-run bundle (does not publish a GitHub Release)'
+        required: false
+        default: 'dev-manual'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runs_on: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            rust_target: x86_64-unknown-linux-musl
+            use_musl: true
+          - target: linux-arm64
+            runs_on: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            rust_target: aarch64-unknown-linux-musl
+            use_musl: true
+          - target: darwin-arm64
+            runs_on: macos-14
+            goos: darwin
+            goarch: arm64
+            rust_target: aarch64-apple-darwin
+            use_musl: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ github.event.inputs.version || 'dev-manual' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install musl-tools (Linux static Rust build)
+        if: matrix.use_musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build static Rust verifier (karsi-verify)
+        run: cargo build --release --target "${{ matrix.rust_target }}" --bin karsi-verify
+
+      - name: Build zero-CGO Go binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist-bin
+          go build -trimpath -o dist-bin/kernel-agent-rsi ./cmd/kernel-agent-rsi
+          go build -trimpath -o dist-bin/karsi-ctl ./cmd/karsi-ctl
+          go build -trimpath -o dist-bin/karsi-relay ./cmd/karsi-relay
+          go build -trimpath -o dist-bin/karsi-rsi ./cmd/karsi-rsi
+
+      - name: Verify static linking on Linux
+        if: matrix.use_musl
+        run: |
+          file "target/${{ matrix.rust_target }}/release/karsi-verify" dist-bin/*
+          file "target/${{ matrix.rust_target }}/release/karsi-verify" | grep -qi "statically linked"
+          for b in dist-bin/*; do
+            file "$b" | grep -qi "statically linked"
+          done
+
+      - name: Package and verify offline Codex CLI bundle
+        run: |
+          ./scripts/package_release.sh \
+            --version "${{ steps.ver.outputs.version }}" \
+            --target "${{ matrix.target }}" \
+            --bin-dir dist-bin \
+            --verify-bin "target/${{ matrix.rust_target }}/release/karsi-verify" \
+            --out-dir dist \
+            --verify
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.tar.gz.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Offline Codex CLI Bundle
+
+          Each tarball is self-contained (zero Python, zero CGO, static musl binaries on Linux) and includes:
+          - 5 binaries: `kernel-agent-rsi`, `karsi-verify`, `karsi-ctl`, `karsi-relay`, `karsi-rsi`
+          - Full read-only knowledge base (`kb/`), campaign & hardening docs (`docs/`), starter templates (`templates/`), Codex skill (`skills/kernel-agent-rsi/`), and adapter examples (`examples/`)
+          - One-shot POSIX installer `install.sh` and quickstart guide `CODEX-START.md`
+
+          ### Quick Install (Offline / Intranet Container)
+          ```bash
+          tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
+          cd kernel-agent-rsi-<version>-linux-amd64
+          ./install.sh
+          ```
+          See `CODEX-START.md` inside the tarball (or `docs/codex-bundle.md`) for the first prompt to give Codex CLI.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*.tar.gz release-assets/*.tar.gz.sha256 release-assets/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/*.tar.gz release-assets/*.tar.gz.sha256 release-assets/SHA256SUMS.txt \
+              --title "kernel-agent-rsi $TAG" \
+              --notes-file release-notes.md
+          fi

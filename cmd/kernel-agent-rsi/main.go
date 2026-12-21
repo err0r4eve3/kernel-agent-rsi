@@ -767,7 +767,7 @@ func cmdDiag(args []string) error {
 func cmdBrief(args []string) error {
 	fs := flag.NewFlagSet("brief", flag.ExitOnError)
 	memRoot := fs.String("memory-root", ".karsi-memory", "memory store root")
-	kbDir := fs.String("kb-dir", "kb", "read-only knowledge base directory")
+	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	profileSummary := fs.String("profile-summary", "", "latest profiler bottleneck summary")
 	query := fs.String("query", "", "search query for provenance memory/KB")
 	family := fs.String("family", "", "recommended mechanism family")
@@ -793,9 +793,9 @@ func cmdBrief(args []string) error {
 		}
 	}
 	var kbs *kb.Store
-	if *kbDir != "" {
-		if _, serr := os.Stat(*kbDir); serr == nil {
-			kbs, _ = kb.Load(*kbDir)
+	if resolvedKB := kb.DiscoverDir(*kbDir); resolvedKB != "" {
+		if _, serr := os.Stat(resolvedKB); serr == nil {
+			kbs, _ = kb.Load(resolvedKB)
 		}
 	}
 	cases, _ := parseCaseList(*casesStr)
@@ -869,11 +869,11 @@ func cmdKB(args []string) error {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
-	dir := fs.String("dir", "kb", "read-only knowledge base directory")
+	dir := fs.String("dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	query := fs.String("query", "", "search query")
 	limit := fs.Int("limit", 5, "max hits")
 	_ = fs.Parse(args[1:])
-	st, err := kb.Load(*dir)
+	st, err := kb.Load(kb.DiscoverDir(*dir))
 	if err != nil {
 		return err
 	}
@@ -1000,7 +1000,7 @@ func cmdOptimize(args []string) error {
 	proposerCmdJSON := fs.String("proposer-cmd", "", "JSON array command for --proposer cmd")
 	baseURL := fs.String("llm-base-url", "", "OpenAI-compatible base URL")
 	model := fs.String("llm-model", "", "LLM model name")
-	kbDir := fs.String("kb-dir", "kb", "read-only knowledge base directory")
+	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	memRoot := fs.String("memory-root", "", "optional memory store root")
 	adapterSpec := fs.String("adapter-spec", "", "JSON spec path for adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter")
@@ -1131,9 +1131,9 @@ func cmdOptimize(args []string) error {
 		defer st.Close()
 	}
 	var kbs *kb.Store
-	if *kbDir != "" {
-		if _, serr := os.Stat(*kbDir); serr == nil {
-			kbs, _ = kb.Load(*kbDir)
+	if resolvedKB := kb.DiscoverDir(*kbDir); resolvedKB != "" {
+		if _, serr := os.Stat(resolvedKB); serr == nil {
+			kbs, _ = kb.Load(resolvedKB)
 		}
 	}
 	arch, err := profiler.LoadArchSpec(*archSpecPath)
@@ -1748,6 +1748,7 @@ func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	root := fs.String("root", ".karsi-memory", "memory store root")
 	qdir := fs.String("queue-dir", ".karsi-queue", "queue directory")
+	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
 	_ = fs.Parse(args)
@@ -1770,7 +1771,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar}
+	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir)}
 	return srv.Serve(os.Stdin, os.Stdout)
 }
 
@@ -1905,7 +1906,7 @@ func cmdDemo() error {
 		*prep.Kernels[0].Occupancy.SingleWave, len(prep.Warnings))
 
 	fmt.Println("\n=== 6. KB Search + ptxas Spill Diag + RLVR Export ===")
-	if kbs, kerr := kb.Load("kb"); kerr == nil {
+	if kbs, kerr := kb.Load(kb.DiscoverDir("")); kerr == nil {
 		khits := kbs.Search("register spill occupancy", 2)
 		fmt.Printf("  kb cards=%d top_hit=%s\n", len(kbs.List()), khits[0].ID)
 	}

@@ -62,3 +62,15 @@ Query past truth via `kernel-agent-rsi memory closed-index`, `kernel-agent-rsi m
 - Never fabricate native signatures or cold `pre_call_flushes` (missing measurements must fail closed as `CHECK_MEASUREMENT`).
 - Never relax evaluator thresholds or skip checks without explicit human approval.
 - Run `karsi-verify selftest` and `kernel-agent-rsi leak-check .` before committing.
+
+## Offline Bundle & Knowledge Base
+
+When installed from a release `.tar.gz` bundle (via `./install.sh`), all binaries, KB cards, docs, templates, and examples live under `$KARSI_HOME` (default `~/.local/share/kernel-agent-rsi`):
+
+- **Auto-discovered KB**: `kernel-agent-rsi kb list|search`, `brief`, `optimize`, and MCP tools (`kb_search`, `context_pack`) automatically discover `kb/` from `--kb-dir`, `$KARSI_KB_DIR`, `./kb`, or bundle-relative `<exe>/../kb`.
+- **Bundled References**: this skill's `references/` directory symlinks directly to:
+  - `references/kb/` — read-only optimization & hardware cards (MACA/C600, warp64, FlashMLA Split-KV/LSE, CSA/HCA, Kernel Zoo)
+  - `references/docs/` — `campaign-lessons-flash-c600.md`, `evaluator-hardening.md`, `relay.md`, `agent-protocol.md`, `architecture.md`, `uq-pruning.md`
+  - `references/templates/` — `AGENTS.md`, `CANDIDATES.md`, `NOTES.md`, `EXPERIMENTS.tsv`, `policy.json`
+  - `references/examples/` — `cuda_adapter`, `maca_adapter`, `flash_mla_playbook`, `profilers`, `c_cpu_adapter`
+  - `references/CODEX-START.md` — quickstart checklist for Codex CLI in offline/intranet containers

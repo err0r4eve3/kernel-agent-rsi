@@ -50,6 +50,18 @@ make test-race
 make check
 ```
 
+### Offline Release Bundle for Codex CLI
+
+Prebuilt release tarballs (`linux-amd64`, `linux-arm64` static musl, `darwin-arm64`) bundle all 5 binaries plus `kb/`, `docs/`, `templates/`, `skills/kernel-agent-rsi/`, `examples/`, `install.sh`, and `CODEX-START.md`. After unpacking on an offline/intranet container:
+
+```bash
+tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
+cd kernel-agent-rsi-<version>-linux-amd64
+./install.sh
+```
+
+See [docs/codex-bundle.md](docs/codex-bundle.md) for install flags, auto-discovered KB paths, and the first prompt to give Codex CLI.
+
 ## Why Go + Rust (Zero Python) + 3-Layer Memory + RSI-Lint?
 
 When cost-effective / smaller models drive iterative kernel search, prose rules are routinely skipped and dual-language Python/Rust implementations drift:

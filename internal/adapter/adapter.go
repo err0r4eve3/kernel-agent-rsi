@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -67,8 +68,105 @@ func mustAbs(p string) string {
 // Runner invokes an external adapter executable inside a fresh, process-group-isolated
 // subprocess per measurement (no CGO, no Python dependency required).
 type Runner struct {
-	BridgeCmd   []string // e.g. [selfExe, "adapter-synthetic"] or [selfExe, "adapter-cmd", "--spec", "spec.json"]
-	AdapterPath string   // optional; passed as --adapter when nonempty
+	BridgeCmd         []string // e.g. [selfExe, "adapter-synthetic"] or [selfExe, "adapter-cmd", "--spec", "spec.json"]
+	AdapterPath       string   // optional; passed as --adapter when nonempty
+	SupportsMultiCase bool     // true when adapter-cmd spec defines bench_multi_cmd / check_multi_cmd
+}
+
+// MultiMeasureRequest describes a single isolated multi-case subprocess run (same source, N cases).
+type MultiMeasureRequest struct {
+	SourcePath  string
+	Cases       []int
+	Mode        string
+	Seed        int // base seed; each case uses Seed + caseID
+	Samples     int
+	TimingMode  string
+	FlushBytes  int64
+	Monitor     string
+	DeviceIndex int
+	CacheRoot   string
+	Timeout     time.Duration
+}
+
+func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []string) (map[int]MeasureResult, error) {
+	if len(r.BridgeCmd) == 0 {
+		return nil, fmt.Errorf("adapter BridgeCmd is empty")
+	}
+	sha, err := SHA256File(req.SourcePath)
+	if err != nil {
+		return nil, err
+	}
+	cacheDir := r.cacheDirFor(req.CacheRoot, sha)
+	caseParts := make([]string, len(req.Cases))
+	for i, c := range req.Cases {
+		caseParts[i] = strconv.Itoa(c)
+	}
+	args := append([]string{}, r.BridgeCmd[1:]...)
+	args = append(args, action)
+	if r.AdapterPath != "" {
+		args = append(args, "--adapter", r.AdapterPath)
+	}
+	args = append(args,
+		"--source", req.SourcePath,
+		"--cases", strings.Join(caseParts, ","),
+		"--mode", req.Mode,
+		"--seed", strconv.Itoa(req.Seed),
+	)
+	if cacheDir != "" {
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	args = append(args, extra...)
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = DefaultAdapterTimeout
+		if v, perr := strconv.Atoi(os.Getenv("KARSI_ADAPTER_TIMEOUT_SEC")); perr == nil && v > 0 {
+			timeout = time.Duration(v) * time.Second
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	stdout, stderr, err := runCmdWithProcessGroup(ctx, r.BridgeCmd[0], args, nil)
+	if err != nil {
+		return nil, fmt.Errorf("adapter %s failed: %w (stderr=%s)", action, err, string(stderr))
+	}
+	var env struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &env); err != nil {
+		return nil, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, string(stdout))
+	}
+	out := make(map[int]MeasureResult, len(env.Results))
+	for k, v := range env.Results {
+		cid, cerr := strconv.Atoi(k)
+		if cerr != nil {
+			continue
+		}
+		if v.SourceSHA256 == "" {
+			v.SourceSHA256 = sha
+		}
+		if v.CacheDir == "" {
+			v.CacheDir = cacheDir
+		}
+		out[cid] = v
+	}
+	return out, nil
+}
+
+func (r *Runner) PreflightMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
+	return r.runMultiJSON("preflight-multi", req, nil)
+}
+
+func (r *Runner) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
+	extra := []string{
+		"--samples", strconv.Itoa(req.Samples),
+		"--timing-mode", req.TimingMode,
+		"--flush-bytes", strconv.FormatInt(req.FlushBytes, 10),
+		"--monitor", req.Monitor,
+		"--device-index", strconv.Itoa(req.DeviceIndex),
+	}
+	return r.runMultiJSON("measure-multi", req, extra)
 }
 
 func SHA256File(path string) (string, error) {

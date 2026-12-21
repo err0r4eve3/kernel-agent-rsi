@@ -105,3 +105,61 @@ func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 		t.Fatalf("confirm seed must re-run control check: got %d, want 2", n)
 	}
 }
+
+func TestMultiCaseIsolatedT2Parity(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cli := buildCLIBin(t, repoRoot(t))
+	tmp := t.TempDir()
+
+	ctrl := filepath.Join(tmp, "ctrl.c")
+	cand := filepath.Join(tmp, "cand.c")
+	_ = os.WriteFile(ctrl, []byte("int k(){return 1;}\n"), 0o644)
+	_ = os.WriteFile(cand, []byte("int k(){return 2;}\n"), 0o644)
+	benchCnt := filepath.Join(tmp, "bench_multi.cnt")
+
+	spec := adapter.CmdAdapterSpec{
+		CompileCmd: []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		BenchCmd:   []string{"/bin/sh", "-c", "if grep -q 'return 2' \"$1\"; then v=50; else v=100; fi; printf '{\"samples_us\":[%s.0,%s.1,%s.2,%s.0],\"pre_call_flushes\":4}\\n' $v $v $v $v", "sh", "{source}"},
+		BenchMultiCmd: []string{
+			"/bin/sh", "-c",
+			"echo x >> \"$2\"; if grep -q 'return 2' \"$1\"; then v=50; else v=100; fi; printf '{\"cases\":{\"1\":{\"samples_us\":[%s.0,%s.1,%s.2,%s.0],\"pre_call_flushes\":4},\"2\":{\"samples_us\":[%s.0,%s.1,%s.2,%s.0],\"pre_call_flushes\":4}}}\\n' $v $v $v $v $v $v $v $v",
+			"sh", "{source}", benchCnt,
+		},
+	}
+	sb, _ := json.Marshal(spec)
+	specPath := filepath.Join(tmp, "spec.json")
+	_ = os.WriteFile(specPath, sb, 0o644)
+	ar := &adapter.Runner{
+		BridgeCmd:         []string{cli, "adapter-cmd", "--spec", specPath},
+		SupportsMultiCase: true,
+	}
+
+	rep, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: cand,
+		Cases:         []int{1, 2},
+		Adapter:       ar,
+		Verifier:      c,
+		OutputDir:     filepath.Join(tmp, "out"),
+		SkipT0:        true,
+		TimingMode:    "warm",
+		PairedProcs:   4,
+		PairedSamples: 4,
+	})
+	if err != nil {
+		t.Fatalf("RunScreen multi-case failed: %v", err)
+	}
+	if !rep.Passed || rep.StageReached != "T2" || len(rep.Verdicts) != 2 {
+		t.Fatalf("unexpected multi-case screen report: passed=%t stage=%s verdicts=%d reason=%s", rep.Passed, rep.StageReached, len(rep.Verdicts), rep.Reason)
+	}
+	// T2 must launch exactly 2*PairedProcs = 8 isolated bench-multi calls (not 2*2*4=16).
+	b, _ := os.ReadFile(benchCnt)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 isolated bench-multi calls (2*PairedProcs), got %d", len(lines))
+	}
+}

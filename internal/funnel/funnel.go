@@ -466,7 +466,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	// --- Identical-binary short-circuit (zero GPU timing) ---
 	// A candidate whose native binary equals the control's cannot change latency; timing it
 	// only produces noise and a CHECK_MEASUREMENT verdict 2*paired_procs processes later.
-	if !cfg.DisableIdenticalBinaryShortCircuit {
+	if !cfg.DisableIdenticalBinaryShortCircuit && cfg.T1Resident == nil {
 		cs, _ := adapter.SHA256File(cfg.ControlPath)
 		ds, _ := adapter.SHA256File(cfg.CandidatePath)
 		if cs != "" && cs != ds {
@@ -537,13 +537,17 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	t1RejectReason := ""
 	var pairs [][2]*float64
 	ctrlCompileLog := ""
+	allSameNativeSig := !cfg.DisableIdenticalBinaryShortCircuit && cfg.T1Resident != nil && len(cfg.Cases) > 0
+	var lastIdenticalSig string
 
 	for _, caseID := range cfg.Cases {
 		key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
 		var ctrlUs float64
+		var ctrlNativeSig *string
 		hit := false
 		if ent, ok := cache.Entries[key]; ok {
 			ctrlUs = ent.MedianUs
+			ctrlNativeSig = ent.NativeSignature
 			hit = true
 			rep.PromotionStats.CacheHits++
 		} else {
@@ -586,6 +590,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 				return rep, fmt.Errorf("T1 control returned invalid median_us for case=%d", caseID)
 			}
 			ctrlUs = *res.MedianUs
+			ctrlNativeSig = res.NativeSignature
 			cache.Entries[key] = BaselineEntry{
 				MedianUs:        ctrlUs,
 				NativeSignature: res.NativeSignature,
@@ -688,6 +693,13 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			return rep, fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
 		}
 		candUs := *candRes.MedianUs
+		if allSameNativeSig {
+			if candRes.SourceSHA256 == ctrlSHA || ctrlNativeSig == nil || candRes.NativeSignature == nil || *ctrlNativeSig == "" || *ctrlNativeSig != *candRes.NativeSignature {
+				allSameNativeSig = false
+			} else {
+				lastIdenticalSig = *ctrlNativeSig
+			}
+		}
 		logSp := math.Log(ctrlUs / candUs)
 		rep.T1Summary = append(rep.T1Summary, T1CaseResult{
 			Case:         caseID,
@@ -719,6 +731,19 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		return rep, err
 	}
 
+	if allSameNativeSig && !t1Rejected && len(rep.T1Summary) == len(cfg.Cases) {
+		sig := lastIdenticalSig
+		if len(sig) > 12 {
+			sig = sig[:12]
+		}
+		rep.StageReached = "PREFLIGHT"
+		rep.ErrorStage = "identical_binary"
+		rep.Reason = fmt.Sprintf("candidate source differs but compiles to the same native binary as control (sig %s) on all %d case(s); T2 timing skipped", sig, len(cfg.Cases))
+		rep.DiagnosticTrace = "identical native binary: the edit did not change generated code (comment, dead code, or a no-op parameter). Change the kernel's actual instructions."
+		recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
+		return rep, nil
+	}
+
 	if t1Rejected && !cfg.AuditAllRejected {
 		rep.StageReached = "T1"
 		rep.Reason = t1RejectReason
@@ -741,31 +766,30 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	sources := [2]string{cfg.ControlPath, cfg.CandidatePath}
 	var rows []map[string]any
 
-	for _, caseID := range cfg.Cases {
-		var pre [2]adapter.MeasureResult
+	if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+		var preMulti [2]map[int]adapter.MeasureResult
 		for side := 0; side < 2; side++ {
 			rep.AdapterCalls++
-			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
+			mres, err := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
 				SourcePath: sources[side],
-				Case:       caseID,
+				Cases:      cfg.Cases,
 				Mode:       cfg.Mode,
-				Seed:       cfg.Seed + caseID,
+				Seed:       cfg.Seed,
 				CacheRoot:  cacheRoot,
 			})
 			if err != nil {
 				return rep, err
 			}
-			pre[side] = r
+			preMulti[side] = mres
 		}
-
-		var runs [2][]adapter.MeasureResult
+		runsMulti := make([][]map[int]adapter.MeasureResult, 2)
 		for _, side := range schedule {
 			rep.AdapterCalls++
-			r, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+			mres, err := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
 				SourcePath:  sources[side],
-				Case:        caseID,
+				Cases:       cfg.Cases,
 				Mode:        cfg.Mode,
-				Seed:        cfg.Seed + caseID,
+				Seed:        cfg.Seed,
 				Samples:     cfg.PairedSamples,
 				TimingMode:  cfg.TimingMode,
 				FlushBytes:  cfg.FlushBytes,
@@ -776,61 +800,164 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			if err != nil {
 				return rep, err
 			}
-			runs[side] = append(runs[side], r)
+			runsMulti[side] = append(runsMulti[side], mres)
 		}
-
-		nativeDrifted := false
-		allCorrect := pre[0].Correct && pre[1].Correct
-		for side := 0; side < 2; side++ {
-			for _, r := range runs[side] {
+		for _, caseID := range cfg.Cases {
+			pre0 := preMulti[0][caseID]
+			pre1 := preMulti[1][caseID]
+			nativeDrifted := false
+			allCorrect := pre0.Correct && pre1.Correct
+			var r0, r1 []adapter.MeasureResult
+			for _, m := range runsMulti[0] {
+				r := m[caseID]
+				r0 = append(r0, r)
 				if !r.Correct {
 					allCorrect = false
 				}
-				if !strPtrEq(r.NativeSignature, pre[side].NativeSignature) {
+				if !strPtrEq(r.NativeSignature, pre0.NativeSignature) {
 					nativeDrifted = true
 				}
 			}
-		}
-
-		pairsUs := make([][]float64, 0, cfg.PairedProcs)
-		for i := 0; i < len(runs[0]) && i < len(runs[1]); i++ {
-			if runs[0][i].MedianUs != nil && runs[1][i].MedianUs != nil {
-				pairsUs = append(pairsUs, []float64{*runs[0][i].MedianUs, *runs[1][i].MedianUs})
+			for _, m := range runsMulti[1] {
+				r := m[caseID]
+				r1 = append(r1, r)
+				if !r.Correct {
+					allCorrect = false
+				}
+				if !strPtrEq(r.NativeSignature, pre1.NativeSignature) {
+					nativeDrifted = true
+				}
 			}
+			pairsUs := make([][]float64, 0, cfg.PairedProcs)
+			for i := 0; i < len(r0) && i < len(r1); i++ {
+				if r0[i].MedianUs != nil && r1[i].MedianUs != nil {
+					pairsUs = append(pairsUs, []float64{*r0[i].MedianUs, *r1[i].MedianUs})
+				}
+			}
+			coldCtrl := make([]any, 0, len(r0))
+			coldCand := make([]any, 0, len(r1))
+			envCtrl := make([]any, 0, len(r0))
+			envCand := make([]any, 0, len(r1))
+			for _, r := range r0 {
+				coldCtrl = append(coldCtrl, r.ColdProtocol)
+				envCtrl = append(envCtrl, r.EnvironmentProtocol)
+			}
+			for _, r := range r1 {
+				coldCand = append(coldCand, r.ColdProtocol)
+				envCand = append(envCand, r.EnvironmentProtocol)
+			}
+			rows = append(rows, map[string]any{
+				"case":                       caseID,
+				"mode":                       cfg.Mode,
+				"timing_mode":                cfg.TimingMode,
+				"evidence_schema":            "kernel-agent-rsi-paired/v1",
+				"control_source_sha256":      pre0.SourceSHA256,
+				"candidate_source_sha256":    pre1.SourceSHA256,
+				"control_cache_dir":          pre0.CacheDir,
+				"candidate_cache_dir":        pre1.CacheDir,
+				"control_native_signature":   pre0.NativeSignature,
+				"candidate_native_signature": pre1.NativeSignature,
+				"native_changed_between_preflight_and_timing": nativeDrifted,
+				"native_preflight_passed":                     true,
+				"correct":                                     allCorrect,
+				"schedule":                                    schedule,
+				"pairs_us":                                    pairsUs,
+				"cold_protocols":                              map[string]any{"control": coldCtrl, "candidate": coldCand},
+				"environment_protocols":                       map[string]any{"control": envCtrl, "candidate": envCand},
+			})
 		}
+	} else {
+		for _, caseID := range cfg.Cases {
+			var pre [2]adapter.MeasureResult
+			for side := 0; side < 2; side++ {
+				rep.AdapterCalls++
+				r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
+					SourcePath: sources[side],
+					Case:       caseID,
+					Mode:       cfg.Mode,
+					Seed:       cfg.Seed + caseID,
+					CacheRoot:  cacheRoot,
+				})
+				if err != nil {
+					return rep, err
+				}
+				pre[side] = r
+			}
 
-		coldCtrl := make([]any, 0, len(runs[0]))
-		coldCand := make([]any, 0, len(runs[1]))
-		envCtrl := make([]any, 0, len(runs[0]))
-		envCand := make([]any, 0, len(runs[1]))
-		for _, r := range runs[0] {
-			coldCtrl = append(coldCtrl, r.ColdProtocol)
-			envCtrl = append(envCtrl, r.EnvironmentProtocol)
-		}
-		for _, r := range runs[1] {
-			coldCand = append(coldCand, r.ColdProtocol)
-			envCand = append(envCand, r.EnvironmentProtocol)
-		}
+			var runs [2][]adapter.MeasureResult
+			for _, side := range schedule {
+				rep.AdapterCalls++
+				r, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+					SourcePath:  sources[side],
+					Case:        caseID,
+					Mode:        cfg.Mode,
+					Seed:        cfg.Seed + caseID,
+					Samples:     cfg.PairedSamples,
+					TimingMode:  cfg.TimingMode,
+					FlushBytes:  cfg.FlushBytes,
+					Monitor:     cfg.Monitor,
+					DeviceIndex: cfg.DeviceIndex,
+					CacheRoot:   cacheRoot,
+				})
+				if err != nil {
+					return rep, err
+				}
+				runs[side] = append(runs[side], r)
+			}
 
-		rows = append(rows, map[string]any{
-			"case":                       caseID,
-			"mode":                       cfg.Mode,
-			"timing_mode":                cfg.TimingMode,
-			"evidence_schema":            "kernel-agent-rsi-paired/v1",
-			"control_source_sha256":      pre[0].SourceSHA256,
-			"candidate_source_sha256":    pre[1].SourceSHA256,
-			"control_cache_dir":          pre[0].CacheDir,
-			"candidate_cache_dir":        pre[1].CacheDir,
-			"control_native_signature":   pre[0].NativeSignature,
-			"candidate_native_signature": pre[1].NativeSignature,
-			"native_changed_between_preflight_and_timing": nativeDrifted,
-			"native_preflight_passed":                     true,
-			"correct":                                     allCorrect,
-			"schedule":                                    schedule,
-			"pairs_us":                                    pairsUs,
-			"cold_protocols":                              map[string]any{"control": coldCtrl, "candidate": coldCand},
-			"environment_protocols":                       map[string]any{"control": envCtrl, "candidate": envCand},
-		})
+			nativeDrifted := false
+			allCorrect := pre[0].Correct && pre[1].Correct
+			for side := 0; side < 2; side++ {
+				for _, r := range runs[side] {
+					if !r.Correct {
+						allCorrect = false
+					}
+					if !strPtrEq(r.NativeSignature, pre[side].NativeSignature) {
+						nativeDrifted = true
+					}
+				}
+			}
+
+			pairsUs := make([][]float64, 0, cfg.PairedProcs)
+			for i := 0; i < len(runs[0]) && i < len(runs[1]); i++ {
+				if runs[0][i].MedianUs != nil && runs[1][i].MedianUs != nil {
+					pairsUs = append(pairsUs, []float64{*runs[0][i].MedianUs, *runs[1][i].MedianUs})
+				}
+			}
+
+			coldCtrl := make([]any, 0, len(runs[0]))
+			coldCand := make([]any, 0, len(runs[1]))
+			envCtrl := make([]any, 0, len(runs[0]))
+			envCand := make([]any, 0, len(runs[1]))
+			for _, r := range runs[0] {
+				coldCtrl = append(coldCtrl, r.ColdProtocol)
+				envCtrl = append(envCtrl, r.EnvironmentProtocol)
+			}
+			for _, r := range runs[1] {
+				coldCand = append(coldCand, r.ColdProtocol)
+				envCand = append(envCand, r.EnvironmentProtocol)
+			}
+
+			rows = append(rows, map[string]any{
+				"case":                       caseID,
+				"mode":                       cfg.Mode,
+				"timing_mode":                cfg.TimingMode,
+				"evidence_schema":            "kernel-agent-rsi-paired/v1",
+				"control_source_sha256":      pre[0].SourceSHA256,
+				"candidate_source_sha256":    pre[1].SourceSHA256,
+				"control_cache_dir":          pre[0].CacheDir,
+				"candidate_cache_dir":        pre[1].CacheDir,
+				"control_native_signature":   pre[0].NativeSignature,
+				"candidate_native_signature": pre[1].NativeSignature,
+				"native_changed_between_preflight_and_timing": nativeDrifted,
+				"native_preflight_passed":                     true,
+				"correct":                                     allCorrect,
+				"schedule":                                    schedule,
+				"pairs_us":                                    pairsUs,
+				"cold_protocols":                              map[string]any{"control": coldCtrl, "candidate": coldCand},
+				"environment_protocols":                       map[string]any{"control": envCtrl, "candidate": envCand},
+			})
+		}
 	}
 
 	opts := cfg.VerdictOpts

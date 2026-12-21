@@ -23,8 +23,10 @@ type CmdAdapterSpec struct {
 	CompileCmd       []string `json:"compile_cmd,omitempty"`
 	ReferenceCmd     []string `json:"reference_cmd,omitempty"`
 	CheckCmd         []string `json:"check_cmd,omitempty"`
+	CheckMultiCmd    []string `json:"check_multi_cmd,omitempty"`
 	SanitizerCmd     []string `json:"sanitizer_cmd,omitempty"`
 	BenchCmd         []string `json:"bench_cmd"`
+	BenchMultiCmd    []string `json:"bench_multi_cmd,omitempty"`
 	FlushCmd         []string `json:"flush_cmd,omitempty"`
 	SandboxWrapper   []string `json:"sandbox_wrapper,omitempty"`
 	RefCacheDir      string   `json:"ref_cache_dir,omitempty"`
@@ -217,6 +219,9 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		return fmt.Errorf("missing action (preflight|measure)")
 	}
 	action := rest[0]
+	if action == "preflight-multi" || action == "measure-multi" {
+		return runCmdAdapterMulti(specPath, action, rest[1:], stdout)
+	}
 	if action != "preflight" && action != "measure" {
 		return fmt.Errorf("unknown adapter-cmd action %q", action)
 	}
@@ -671,4 +676,383 @@ func safeFileToken(s string) string {
 		return "default"
 	}
 	return b.String()
+}
+
+func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("adapter-cmd "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	source := fs.String("source", "", "source file path")
+	casesStr := fs.String("cases", "", "comma-separated case IDs")
+	mode := fs.String("mode", "public", "mode")
+	seed := fs.Int("seed", 20260101, "base seed (each case uses seed+case)")
+	cacheDir := fs.String("cache-dir", "", "compilation cache dir")
+	samples := fs.Int("samples", 10, "sample count")
+	timingMode := fs.String("timing-mode", "cold", "cold|warm")
+	flushBytes := fs.Int64("flush-bytes", 256<<20, "L2 flush bytes")
+	monitorName := fs.String("monitor", "noop", "GPU monitor backend")
+	deviceIndex := fs.Int("device-index", 0, "GPU device index")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if specPath == "" || *source == "" || *casesStr == "" {
+		return fmt.Errorf("--spec, --source, and --cases are required for %s", action)
+	}
+	var cases []int
+	for _, tok := range strings.Split(*casesStr, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		n, err := strconv.Atoi(tok)
+		if err != nil {
+			return fmt.Errorf("invalid case %q: %w", tok, err)
+		}
+		cases = append(cases, n)
+	}
+	if len(cases) == 0 {
+		return fmt.Errorf("empty --cases list")
+	}
+
+	specBytes, err := os.ReadFile(specPath)
+	if err != nil {
+		return err
+	}
+	var spec CmdAdapterSpec
+	if err := json.Unmarshal(specBytes, &spec); err != nil {
+		return fmt.Errorf("parse adapter spec: %w", err)
+	}
+
+	absSource, err := filepath.Abs(*source)
+	if err != nil {
+		return err
+	}
+	srcSHA, err := SHA256File(absSource)
+	if err != nil {
+		return err
+	}
+	workCache := *cacheDir
+	if workCache == "" {
+		short := srcSHA
+		if len(short) > 16 {
+			short = short[:16]
+		}
+		tmp, err := os.MkdirTemp("", "karsi-cmd-cache-"+short+"-*")
+		if err != nil {
+			return err
+		}
+		workCache = tmp
+	} else {
+		if err := os.MkdirAll(workCache, 0o755); err != nil {
+			return err
+		}
+		workCache, _ = filepath.Abs(workCache)
+	}
+	refDir := spec.RefCacheDir
+	if refDir == "" {
+		refDir = filepath.Join(filepath.Dir(workCache), "refs")
+	}
+	_ = os.MkdirAll(refDir, 0o755)
+	oracleDir := filepath.Join(workCache, "oracles")
+	_ = os.MkdirAll(oracleDir, 0o755)
+
+	harnessSHA, herr := HarnessDigest(spec.HarnessFiles, filepath.Dir(specPath))
+	if herr != nil {
+		return herr
+	}
+	timeout := time.Duration(spec.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = DefaultAdapterTimeout
+	}
+	env := append([]string{
+		"KARSI_CACHE_DIR=" + workCache,
+		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*deviceIndex),
+	}, spec.IsolateEnv...)
+
+	baseVars := map[string]string{
+		"spec_dir":     filepath.Dir(mustAbs(specPath)),
+		"source":       absSource,
+		"source_sha":   srcSHA,
+		"cases":        *casesStr,
+		"mode":         *mode,
+		"seed":         strconv.Itoa(*seed),
+		"cache_dir":    workCache,
+		"ref_dir":      refDir,
+		"oracle_dir":   oracleDir,
+		"samples":      strconv.Itoa(*samples),
+		"timing_mode":  *timingMode,
+		"flush_bytes":  strconv.FormatInt(*flushBytes, 10),
+		"device_index": strconv.Itoa(*deviceIndex),
+	}
+
+	// 1. Compile once (reusing existing kernel_shared + flock stamp).
+	var nativeSig *string
+	var compileOK *bool
+	var compileStderr, ptxasRaw string
+	artifactReused := false
+	artifact := filepath.Join(workCache, "kernel_shared")
+	baseVars["artifact"] = artifact
+	if len(spec.CompileCmd) > 0 {
+		stampPath := artifact + ".karsi-stamp"
+		cKey := compileCacheKey(srcSHA, cases[0], spec.CompileCmd)
+		compileLock, lerr := os.OpenFile(artifact+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+		if lerr != nil {
+			return lerr
+		}
+		_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_EX)
+		unlock := func() {
+			_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_UN)
+			_ = compileLock.Close()
+		}
+		if stBytes, rerr := os.ReadFile(stampPath); rerr == nil {
+			parts := strings.Split(strings.TrimSpace(string(stBytes)), "\n")
+			if len(parts) == 2 && parts[0] == cKey {
+				if sig, serr := SHA256File(artifact); serr == nil && sig == parts[1] {
+					nativeSig = &sig
+					t := true
+					compileOK = &t
+					artifactReused = true
+				}
+			}
+		}
+		if !artifactReused {
+			cVars := map[string]string{}
+			for k, v := range baseVars {
+				cVars[k] = v
+			}
+			cVars["case"] = strconv.Itoa(cases[0])
+			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, cVars))
+			cctx, ccancel := context.WithTimeout(context.Background(), timeout)
+			_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
+			ccancel()
+			compileStderr = boundDiag(cErr)
+			if err != nil {
+				unlock()
+				if spec.StructuredErrors {
+					f := false
+					res := map[string]MeasureResult{}
+					for _, cid := range cases {
+						res[strconv.Itoa(cid)] = MeasureResult{
+							SourceSHA256:  srcSHA,
+							Correct:       false,
+							CacheDir:      workCache,
+							CompileOK:     &f,
+							CompileStderr: compileStderr,
+							ErrorStage:    "compile",
+						}
+					}
+					return json.NewEncoder(stdout).Encode(map[string]any{"results": res})
+				}
+				return fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, compileStderr)
+			}
+			sig, serr := SHA256File(artifact)
+			if serr != nil {
+				unlock()
+				return fmt.Errorf("compile_cmd did not produce artifact %q: %w", artifact, serr)
+			}
+			_ = os.WriteFile(stampPath, []byte(cKey+"\n"+sig+"\n"), 0o644)
+			nativeSig = &sig
+			t := true
+			compileOK = &t
+		}
+		unlock()
+	}
+
+	// 2. Ensure per-case references exist (seed = baseSeed + caseID).
+	if len(spec.ReferenceCmd) > 0 {
+		for _, cid := range cases {
+			cSeed := *seed + cid
+			refOut := filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", cid, safeFileToken(*mode), cSeed))
+			lf, lerr := os.OpenFile(refOut+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+			if lerr != nil {
+				return lerr
+			}
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
+			if _, serr := os.Stat(refOut); serr != nil {
+				rVars := map[string]string{}
+				for k, v := range baseVars {
+					rVars[k] = v
+				}
+				rVars["case"] = strconv.Itoa(cid)
+				rVars["seed"] = strconv.Itoa(cSeed)
+				rVars["ref_out"] = refOut
+				rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, rVars))
+				rctx, rcancel := context.WithTimeout(context.Background(), timeout)
+				_, rErr, err := runCmdWithProcessGroup(rctx, rArgs[0], rArgs[1:], env)
+				rcancel()
+				if err != nil {
+					_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+					_ = lf.Close()
+					return fmt.Errorf("reference_cmd failed for case %d: %w (stderr=%s)", cid, err, boundDiag(rErr))
+				}
+			}
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		}
+	}
+
+	// 3. Check uncached cases (one check_multi_cmd subprocess if configured).
+	binaryID := srcSHA
+	if nativeSig != nil && *nativeSig != "" {
+		binaryID = "native:" + *nativeSig
+	}
+	checkStamps := map[int]string{}
+	checkCachedMap := map[int]bool{}
+	oraclePaths := map[int]string{}
+	var uncached []int
+	for _, cid := range cases {
+		cSeed := *seed + cid
+		stamp := filepath.Join(workCache, "check-"+checkStampKey(binaryID, cid, *mode, cSeed, harnessSHA, spec.CheckCmd, spec.SanitizerCmd)+".ok")
+		checkStamps[cid] = stamp
+		oraclePaths[cid] = strings.TrimSuffix(stamp, ".ok") + ".oracle.json"
+		cached := false
+		if !spec.RecheckEveryMeasure && (len(spec.CheckCmd) > 0 || len(spec.CheckMultiCmd) > 0) {
+			if _, serr := os.Stat(stamp); serr == nil {
+				cached = true
+			}
+		}
+		checkCachedMap[cid] = cached
+		if !cached {
+			uncached = append(uncached, cid)
+		}
+	}
+	correctMap := map[int]bool{}
+	checkErrMap := map[int]string{}
+	for _, cid := range cases {
+		correctMap[cid] = true
+	}
+	if len(uncached) > 0 && len(spec.CheckMultiCmd) > 0 {
+		uParts := make([]string, len(uncached))
+		for i, c := range uncached {
+			uParts[i] = strconv.Itoa(c)
+		}
+		kVars := map[string]string{}
+		for k, v := range baseVars {
+			kVars[k] = v
+		}
+		kVars["cases"] = strings.Join(uParts, ",")
+		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckMultiCmd, kVars))
+		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
+		kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
+		kcancel()
+		if err != nil {
+			diag := boundDiag(append(append([]byte{}, kErr...), kOut...))
+			for _, cid := range uncached {
+				correctMap[cid] = false
+				checkErrMap[cid] = diag
+			}
+		} else {
+			for _, cid := range uncached {
+				_ = os.WriteFile(checkStamps[cid], []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+			}
+		}
+	} else if len(uncached) > 0 && len(spec.CheckCmd) > 0 {
+		for _, cid := range uncached {
+			cSeed := *seed + cid
+			kVars := map[string]string{}
+			for k, v := range baseVars {
+				kVars[k] = v
+			}
+			kVars["case"] = strconv.Itoa(cid)
+			kVars["seed"] = strconv.Itoa(cSeed)
+			kVars["ref_out"] = filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", cid, safeFileToken(*mode), cSeed))
+			kVars["oracle_out"] = oraclePaths[cid]
+			kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, kVars))
+			kctx, kcancel := context.WithTimeout(context.Background(), timeout)
+			kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
+			kcancel()
+			if err != nil {
+				correctMap[cid] = false
+				checkErrMap[cid] = boundDiag(append(append([]byte{}, kErr...), kOut...))
+			} else {
+				_ = os.WriteFile(checkStamps[cid], []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+			}
+		}
+	}
+
+	results := map[string]MeasureResult{}
+	if action == "preflight-multi" {
+		for _, cid := range cases {
+			errStage := ""
+			if !correctMap[cid] {
+				errStage = "check"
+			}
+			results[strconv.Itoa(cid)] = MeasureResult{
+				SourceSHA256:    srcSHA,
+				NativeSignature: nativeSig,
+				Correct:         correctMap[cid],
+				CacheDir:        workCache,
+				CompileOK:       compileOK,
+				CompileStderr:   compileStderr,
+				CheckStderr:     checkErrMap[cid],
+				PtxasRaw:        ptxasRaw,
+				ErrorStage:      errStage,
+				ArtifactReused:  artifactReused,
+				CheckCached:     checkCachedMap[cid],
+				HarnessSHA256:   harnessSHA,
+			}
+		}
+		return json.NewEncoder(stdout).Encode(map[string]any{"results": results})
+	}
+
+	// 4. Isolated multi-case benchmark (ONE fresh subprocess for all cases in this ABBA slot).
+	mon, err := GetMonitor(*monitorName, *deviceIndex)
+	if err != nil {
+		return err
+	}
+	envProto := MakeEnvironmentProtocol(*monitorName)
+	RecordEnvironmentTelemetry(envProto, mon, "before")
+	bArgs := expandArgs(spec.BenchMultiCmd, baseVars)
+	bctx, bcancel := context.WithTimeout(context.Background(), timeout)
+	bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
+	bcancel()
+	if err != nil {
+		return fmt.Errorf("bench_multi_cmd failed: %w (stderr=%s)", err, boundDiag(bErr))
+	}
+	RecordEnvironmentTelemetry(envProto, mon, "after")
+
+	var multiParsed struct {
+		Cases map[string]benchOutput `json:"cases"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(bOut))), &multiParsed); err != nil {
+		return fmt.Errorf("parse bench_multi_cmd JSON: %w (raw=%s)", err, boundDiag(bOut))
+	}
+	for _, cid := range cases {
+		key := strconv.Itoa(cid)
+		bo, ok := multiParsed.Cases[key]
+		if !ok || len(bo.SamplesUs) == 0 {
+			return fmt.Errorf("bench_multi_cmd missing samples_us for case %d", cid)
+		}
+		flushes := 0
+		if *timingMode == "cold" && bo.PreCallFlushes != nil {
+			flushes = *bo.PreCallFlushes
+		}
+		var coldProto map[string]any
+		if *timingMode == "cold" {
+			coldProto = map[string]any{
+				"schema":           ColdSchema,
+				"flush_bytes":      *flushBytes,
+				"samples":          len(bo.SamplesUs),
+				"pre_call_flushes": flushes,
+				"aggregation":      "median",
+			}
+		}
+		results[key] = MeasureResult{
+			SourceSHA256:        srcSHA,
+			NativeSignature:     nativeSig,
+			Correct:             correctMap[cid],
+			SamplesUs:           bo.SamplesUs,
+			MedianUs:            medianFloat64(bo.SamplesUs),
+			ColdProtocol:        coldProto,
+			EnvironmentProtocol: envProto,
+			CacheDir:            workCache,
+			CompileOK:           compileOK,
+			CompileStderr:       compileStderr,
+			CheckStderr:         checkErrMap[cid],
+			PtxasRaw:            ptxasRaw,
+			ArtifactReused:      artifactReused,
+			CheckCached:         checkCachedMap[cid],
+			HarnessSHA256:       harnessSHA,
+		}
+	}
+	return json.NewEncoder(stdout).Encode(map[string]any{"results": results})
 }

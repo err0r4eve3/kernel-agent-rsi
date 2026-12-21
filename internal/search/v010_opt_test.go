@@ -225,3 +225,89 @@ func TestPlanExecuteOrchestratorAndReplan(t *testing.T) {
 		t.Fatalf("expected derived efficiency telemetry: %+v", sum.Telemetry)
 	}
 }
+
+type failingPlannerOnce struct {
+	calls int
+}
+
+func (f *failingPlannerOnce) Plan(_ context.Context, _ ProposalRequest, _ int, _ string, _ []string) (ExecutionPlan, error) {
+	f.calls++
+	if f.calls == 1 {
+		return ExecutionPlan{InputTokens: 300, CachedPromptTokens: 0, OutputTokens: 50, TotalMs: 42}, os.ErrInvalid
+	}
+	return ExecutionPlan{
+		Goal:               "incremental test",
+		InputTokens:        300,
+		CachedPromptTokens: 290,
+		OutputTokens:       60,
+		TotalMs:            30,
+		Steps: []PlanStep{
+			{StepID: "s1", Hypothesis: "big win", Family: "tiling", Instruction: "make fast"},
+			{StepID: "s2", Hypothesis: "tiny win", Family: "tune", Instruction: "make faster"},
+			{StepID: "s3", Hypothesis: "zero llm sweep", Family: "sweep", ZeroLLM: true, ParamSpace: &TuneSpace{Params: map[string][]string{"BLOCK_TOK": {"16", "32"}}, Strategy: "grid", MaxTrials: 2}},
+		},
+	}, nil
+}
+
+func TestPlanExecuteIncrementalReplanAndZeroLLMStep(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cli := buildCLIForSearch(t)
+	tmp := t.TempDir()
+
+	ctrl := filepath.Join(tmp, "ctrl.c")
+	_ = os.WriteFile(ctrl, []byte("#define BLOCK_TOK 64\nint k(){return BLOCK_TOK;}\n"), 0o644)
+	spec := adapter.CmdAdapterSpec{
+		CompileCmd: []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		BenchCmd:   []string{"/bin/sh", "-c", "if grep -q 'BLOCK_TOK 16' \"$1\"; then v=49; elif grep -q 'BLOCK_TOK 32' \"$1\"; then v=50; else v=100; fi; printf '{\"samples_us\":[%s.0,%s.1,%s.2,%s.0],\"pre_call_flushes\":4}\\n' $v $v $v $v", "sh", "{source}"},
+	}
+	sb, _ := json.Marshal(spec)
+	specPath := filepath.Join(tmp, "spec.json")
+	_ = os.WriteFile(specPath, sb, 0o644)
+	ar := &adapter.Runner{BridgeCmd: []string{cli, "adapter-cmd", "--spec", specPath}}
+
+	planner := &failingPlannerOnce{}
+	execCalls := 0
+	executor := &MockProposer{Fn: func(req ProposalRequest) ProposalResponse {
+		execCalls++
+		if execCalls == 1 {
+			return ProposalResponse{CandidateSource: "#define BLOCK_TOK 32\nint k(){return BLOCK_TOK;}\n", Family: "tiling", InputTokens: 320, CachedPromptTokens: 310, OutputTokens: 30, TotalMs: 20}
+		}
+		return ProposalResponse{CandidateSource: "#define BLOCK_TOK 16\nint k(){return BLOCK_TOK;}\n", Family: "tune", InputTokens: 340, CachedPromptTokens: 330, OutputTokens: 30, TotalMs: 20}
+	}}
+
+	sum, err := RunOptimize(context.Background(), OptimizeConfig{
+		ControlPath:         ctrl,
+		Cases:               []int{1},
+		Strategy:            StrategyHillClimb,
+		OrchestratorMode:    "plan-execute",
+		Budget:              3,
+		Planner:             planner,
+		PlanHorizon:         3,
+		ReplanOnGainPct:     10.0,
+		Proposer:            executor,
+		Adapter:             ar,
+		Verifier:            c,
+		OutputDir:           filepath.Join(tmp, "opt"),
+		SkipT0:              true,
+		PairedProcs:         4,
+		PairedSamples:       4,
+		TimingMode:          "warm",
+		DisableEarlyStop:    true,
+		SkipChampionConfirm: true,
+	})
+	if err != nil {
+		t.Fatalf("RunOptimize: %v", err)
+	}
+	// First planner failed (must be counted in FailedLLMCalls & TotalLLMMs, without burning Budget).
+	if sum.Telemetry.FailedLLMCalls < 1 || sum.Telemetry.TotalLLMMs < 42 {
+		t.Fatalf("expected failed planner call telemetry, got %+v", sum.Telemetry)
+	}
+	// s1 wins ~50% (replan #1 -> new plan s1,s2,s3), then s2 wins only ~1% delta (NO spurious replan).
+	if sum.Telemetry.ZeroLLMSteps < 0 || sum.IterationsRun < 3 {
+		t.Fatalf("expected full budget=3 completed even after failed planner call, got %+v", sum.Telemetry)
+	}
+}

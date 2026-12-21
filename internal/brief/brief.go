@@ -340,3 +340,73 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 	}
 	return out
 }
+
+// BuildImmutablePrefix packs all campaign-constant facts (rules, compact JSON protocol,
+// ArchSpec summary, analytical headroom, baseline profile, and top static KB cards) ONCE
+// into the system message so append-only PrefixSession deltas never repeat them.
+func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile string, headroomLines []string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 2400
+	}
+	var sb strings.Builder
+	sb.WriteString("## Immutable Rules\n")
+	sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
+	sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
+	sb.WriteString("- Keep reasoning brief and focused on the single bottleneck being changed.\n")
+	sb.WriteString("\n## Compact JSON Protocol\n")
+	sb.WriteString("- Execute: `{\"hypothesis\":\"...\",\"family\":\"...\",\"target_cases\":[...],\"edits\":[{\"search\":\"...\",\"replace\":\"...\"}],\"param_overrides\":{\"K\":\"V\"},\"tune_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4}}` (or `{\"proposals\":[...]}`).\n")
+	sb.WriteString("- Plan: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"...\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
+	if as := strings.TrimSpace(archSpecSummary); as != "" {
+		sb.WriteString("\n## Target ArchSpec (constant)\n")
+		sb.WriteString("- " + oneLine(as, 300) + "\n")
+	}
+	if len(headroomLines) > 0 {
+		sb.WriteString("\n## Analytical Headroom (constant)\n")
+		for i, hl := range headroomLines {
+			if i >= 6 {
+				break
+			}
+			line := "- " + oneLine(hl, 160) + "\n"
+			if sb.Len()+len(line) > maxBytes {
+				break
+			}
+			sb.WriteString(line)
+		}
+	}
+	if bp := strings.TrimSpace(baselineProfile); bp != "" {
+		sb.WriteString("\n## Baseline Profile (constant)\n")
+		for _, ln := range strings.Split(bp, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			line := "- " + oneLine(ln, 400) + "\n"
+			if sb.Len()+len(line) > maxBytes {
+				break
+			}
+			sb.WriteString(line)
+		}
+	}
+	if kbStore != nil {
+		q := strings.TrimSpace(baselineProfile)
+		if q == "" {
+			q = "flash_mla attention occupancy register coalescing"
+		}
+		hits := kbStore.Search(q, 3)
+		if len(hits) > 0 {
+			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
+			for _, h := range hits {
+				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 180))
+				if sb.Len()+len(line) > maxBytes {
+					break
+				}
+				sb.WriteString(line)
+			}
+		}
+	}
+	out := sb.String()
+	if len(out) > maxBytes {
+		return out[:maxBytes]
+	}
+	return out
+}

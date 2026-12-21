@@ -40,9 +40,10 @@ type ProposalRequest struct {
 	TargetCases       []int  `json:"target_cases,omitempty"`
 	RecommendedFamily string `json:"recommended_family,omitempty"`
 	AllowPatch          bool   `json:"allow_patch,omitempty"`
-	AllowBatch          int    `json:"allow_batch,omitempty"`
-	AllowTuneSpace      bool   `json:"allow_tune_space,omitempty"`
-	PlanStepInstruction string `json:"plan_step_instruction,omitempty"`
+	AllowBatch          int           `json:"allow_batch,omitempty"`
+	AllowTuneSpace      bool          `json:"allow_tune_space,omitempty"`
+	PlanStepInstruction string        `json:"plan_step_instruction,omitempty"`
+	Messages            []ChatMessage `json:"messages,omitempty"`
 }
 
 // ProposalResponse contains one proposed single-variable candidate edit (or a batch / tune space).
@@ -261,14 +262,19 @@ type OpenAICompatProposer struct {
 	Temperature             *float64          // optional temperature (default 0.3)
 	ExtraHeaders            map[string]string // optional custom headers (values never logged)
 	ResponseFormatJSON      bool              // request response_format: {"type":"json_object"}
+	DisableThinking         bool              // disable reasoning tokens on ALL turns (prevents mid-session KV cache bust)
 	DisableThinkingOnRepair bool              // disable reasoning tokens on repair turns for fast recovery
 	ReasoningEffort         string            // optional reasoning_effort ("low"|"medium"|"high") on proposal/plan turns
+	ThinkingDialect         string            // "auto"|"thinking_obj"|"vllm_kwargs"|"reasoning_effort"|"none"
+	MaxReasoningChars       int               // abort runaway reasoning streams when > 0 and no content yet
 	ThinkingBudget          int               // optional max_tokens on proposal turns when MaxTokens == 0
 	RepairThinkingBudget    int               // optional max_tokens on repair turns
 	ExtraBody               map[string]any    // optional extra request body fields (never clobbers model/messages/stream)
 
-	clientOnce sync.Once
-	httpClient *http.Client
+	clientOnce     sync.Once
+	httpClient     *http.Client
+	stripMu        sync.Mutex
+	strippedFields map[string]bool
 }
 
 func (p *OpenAICompatProposer) getClient() *http.Client {
@@ -317,14 +323,109 @@ func isLocalEndpoint(base string) bool {
 }
 
 type rawLLMResult struct {
-	content   string
-	reasoning string
-	promptTok int
-	cachedTok int
-	compTok   int
-	ttftMs    int64
-	totalMs   int64
-	tps       float64
+	content          string
+	reasoning        string
+	finishReason     string
+	abortedReasoning bool
+	promptTok        int
+	cachedTok        int
+	compTok          int
+	ttftMs           int64
+	totalMs          int64
+	tps              float64
+}
+
+func (p *OpenAICompatProposer) isStripped(field string) bool {
+	p.stripMu.Lock()
+	defer p.stripMu.Unlock()
+	return p.strippedFields != nil && p.strippedFields[field]
+}
+
+func (p *OpenAICompatProposer) markStripped(field string) bool {
+	p.stripMu.Lock()
+	defer p.stripMu.Unlock()
+	if p.strippedFields == nil {
+		p.strippedFields = make(map[string]bool)
+	}
+	if p.strippedFields[field] {
+		return false
+	}
+	p.strippedFields[field] = true
+	return true
+}
+
+func detectUnsupportedField(errBody string) string {
+	low := strings.ToLower(errBody)
+	for _, field := range []string{"stream_options", "chat_template_kwargs", "reasoning_effort", "thinking", "response_format"} {
+		if strings.Contains(low, field) &&
+			(strings.Contains(low, "unknown") ||
+				strings.Contains(low, "unsupported") ||
+				strings.Contains(low, "unrecognized") ||
+				strings.Contains(low, "not allowed") ||
+				strings.Contains(low, "invalid") ||
+				strings.Contains(low, "extra")) {
+			return field
+		}
+	}
+	return ""
+}
+
+func (p *OpenAICompatProposer) applyThinkingControls(payload map[string]any, base, model string, disable bool, effort string) {
+	dialect := strings.ToLower(strings.TrimSpace(p.ThinkingDialect))
+	if dialect == "" {
+		dialect = "auto"
+	}
+	if dialect == "none" {
+		return
+	}
+	if dialect == "auto" {
+		mlow := strings.ToLower(model)
+		if strings.Contains(mlow, "deepseek") {
+			dialect = "thinking_obj"
+		} else if isSelfHostedEndpoint(base) {
+			dialect = "vllm_kwargs"
+		} else {
+			dialect = "reasoning_effort"
+		}
+	}
+	switch dialect {
+	case "thinking_obj":
+		if disable && !p.isStripped("thinking") {
+			payload["thinking"] = map[string]any{"type": "disabled"}
+		} else if !disable && effort != "" && !p.isStripped("reasoning_effort") {
+			if _, exists := payload["reasoning_effort"]; !exists {
+				payload["reasoning_effort"] = effort
+			}
+		}
+	case "vllm_kwargs":
+		if disable {
+			if !p.isStripped("chat_template_kwargs") {
+				kwargs := map[string]any{}
+				if existing, ok := payload["chat_template_kwargs"].(map[string]any); ok {
+					for k, v := range existing {
+						kwargs[k] = v
+					}
+				}
+				kwargs["enable_thinking"] = false
+				payload["chat_template_kwargs"] = kwargs
+			}
+			if !p.isStripped("reasoning_effort") {
+				payload["reasoning_effort"] = "low"
+			}
+		} else if effort != "" && !p.isStripped("reasoning_effort") {
+			if _, exists := payload["reasoning_effort"]; !exists {
+				payload["reasoning_effort"] = effort
+			}
+		}
+	case "reasoning_effort":
+		if disable && !p.isStripped("reasoning_effort") {
+			payload["reasoning_effort"] = "low"
+		} else if !disable && effort != "" && !p.isStripped("reasoning_effort") {
+			if _, exists := payload["reasoning_effort"]; !exists {
+				payload["reasoning_effort"] = effort
+			}
+		}
+	}
 }
 
 func (p *OpenAICompatProposer) resolveEndpoint() (base, apiKey, model string, err error) {
@@ -369,63 +470,66 @@ func buildStableUserPrefix(req ProposalRequest) string {
 }
 
 func (p *OpenAICompatProposer) buildBasePayload(base, model, sys, userMsg string, temp float64, isRepair bool) map[string]any {
+	return p.buildPayloadMessages(base, model, []ChatMessage{
+		{Role: "system", Content: sys},
+		{Role: "user", Content: userMsg},
+	}, temp, isRepair, false)
+}
+
+func (p *OpenAICompatProposer) buildPayloadMessages(base, model string, msgs []ChatMessage, temp float64, isRepair, forceNoThink bool) map[string]any {
 	payload := map[string]any{}
 	for k, v := range p.ExtraBody {
-		if k == "model" || k == "messages" || k == "stream" {
+		if k == "model" || k == "messages" || k == "stream" || p.isStripped(k) {
 			continue
 		}
 		payload[k] = v
 	}
 	payload["model"] = model
-	payload["messages"] = []map[string]string{
-		{"role": "system", "content": sys},
-		{"role": "user", "content": userMsg},
+	wireMsgs := make([]map[string]string, len(msgs))
+	for i, m := range msgs {
+		wireMsgs[i] = map[string]string{"role": m.Role, "content": m.Content}
 	}
+	payload["messages"] = wireMsgs
 	payload["temperature"] = temp
-	if p.ResponseFormatJSON {
+	if p.ResponseFormatJSON && !p.isStripped("response_format") {
 		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
 	if p.MaxTokens > 0 {
 		payload["max_tokens"] = p.MaxTokens
 	}
-	if isRepair {
+	if forceNoThink || p.DisableThinking {
+		p.applyThinkingControls(payload, base, model, true, "")
+		delete(payload, "reasoning_effort")
+		if isRepair && p.RepairThinkingBudget > 0 {
+			payload["max_tokens"] = p.RepairThinkingBudget
+		} else if p.ThinkingBudget > 0 && p.MaxTokens == 0 {
+			payload["max_tokens"] = p.ThinkingBudget
+		}
+	} else if isRepair {
 		if p.DisableThinkingOnRepair {
-			// Send vLLM/SGLang chat_template_kwargs to self-hosted endpoints (loopback, private
-			// IPs, intranet hostnames) or when the caller already passes chat_template_kwargs.
-			// Public cloud gateways skip it; an HTTP 400 on it is retried without it (Propose).
-			_, userKwargs := payload["chat_template_kwargs"].(map[string]any)
-			if userKwargs || isSelfHostedEndpoint(base) {
-				kwargs := map[string]any{}
-				if existing, ok := payload["chat_template_kwargs"].(map[string]any); ok {
-					for k, v := range existing {
-						kwargs[k] = v
-					}
-				}
-				kwargs["enable_thinking"] = false
-				payload["chat_template_kwargs"] = kwargs
-			}
-			payload["reasoning_effort"] = "low"
+			p.applyThinkingControls(payload, base, model, true, "")
+		} else if p.ReasoningEffort != "" {
+			p.applyThinkingControls(payload, base, model, false, p.ReasoningEffort)
 		}
 		if p.RepairThinkingBudget > 0 {
 			payload["max_tokens"] = p.RepairThinkingBudget
 		}
 	} else {
-		if p.ReasoningEffort != "" {
-			if _, exists := payload["reasoning_effort"]; !exists {
-				payload["reasoning_effort"] = p.ReasoningEffort
-			}
-		}
+		p.applyThinkingControls(payload, base, model, false, p.ReasoningEffort)
 		if p.ThinkingBudget > 0 && p.MaxTokens == 0 {
 			payload["max_tokens"] = p.ThinkingBudget
 		}
 	}
 	if p.Stream {
 		payload["stream"] = true
+		if !p.isStripped("stream_options") {
+			payload["stream_options"] = map[string]any{"include_usage": true}
+		}
 	}
 	return payload
 }
 
-func (p *OpenAICompatProposer) executeWithRetry(ctx context.Context, base, apiKey string, body []byte) (rawLLMResult, error) {
+func (p *OpenAICompatProposer) executePayloadWithRetry(ctx context.Context, base, apiKey string, payload map[string]any) (rawLLMResult, error) {
 	maxRetries := p.MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 0
@@ -438,6 +542,7 @@ func (p *OpenAICompatProposer) executeWithRetry(ctx context.Context, base, apiKe
 		chunkTimeout = 120 * time.Second
 	}
 	var lastErr error
+	stripRetries := 0
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(250*(1<<(attempt-1)))*time.Millisecond + time.Duration(rand.Intn(150))*time.Millisecond
@@ -447,9 +552,19 @@ func (p *OpenAICompatProposer) executeWithRetry(ctx context.Context, base, apiKe
 			case <-time.After(backoff):
 			}
 		}
-		raw, retryable, callErr := p.doOnceRaw(ctx, base, apiKey, body, chunkTimeout)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return rawLLMResult{}, err
+		}
+		raw, retryable, stripField, callErr := p.doOnceRaw(ctx, base, apiKey, body, chunkTimeout)
 		if callErr == nil {
 			return raw, nil
+		}
+		if stripField != "" && stripRetries < 4 {
+			delete(payload, stripField)
+			stripRetries++
+			attempt--
+			continue
 		}
 		lastErr = callErr
 		if !retryable || ctx.Err() != nil {
@@ -459,61 +574,94 @@ func (p *OpenAICompatProposer) executeWithRetry(ctx context.Context, base, apiKe
 	return rawLLMResult{}, lastErr
 }
 
+func (p *OpenAICompatProposer) executeWithRetry(ctx context.Context, base, apiKey string, body []byte) (rawLLMResult, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err == nil {
+		return p.executePayloadWithRetry(ctx, base, apiKey, payload)
+	}
+	chunkTimeout := p.ChunkTimeout
+	if chunkTimeout <= 0 {
+		chunkTimeout = 120 * time.Second
+	}
+	raw, _, _, err := p.doOnceRaw(ctx, base, apiKey, body, chunkTimeout)
+	return raw, err
+}
+
 func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest) (ProposalResponse, error) {
 	base, apiKey, model, err := p.resolveEndpoint()
 	if err != nil {
 		return ProposalResponse{}, err
 	}
-	sys := buildSystemPrompt(req.StaticPrefix)
-	userMsg := ""
-	if req.Brief != "" {
-		var sb strings.Builder
-		sb.WriteString(buildStableUserPrefix(req))
-		// Strictly append dynamic execution/repair context at the tail to preserve KV prefix cache.
-		if strings.TrimSpace(req.PlanStepInstruction) != "" {
-			sb.WriteString("\n\n## Assigned Plan Step (execute ONLY this step via minimal edits or param_overrides/tune_space)\n")
-			sb.WriteString(strings.TrimSpace(req.PlanStepInstruction))
-		}
-		if req.ErrorWindow != "" {
-			sb.WriteString("\n\n## Error Window (broken candidate)\n```\n")
-			sb.WriteString(req.ErrorWindow)
-			sb.WriteString("\n```\n")
-		}
-		if req.DiagnosticTrace != "" {
-			sb.WriteString("\n\n## Repair Diagnostic (fix these exact errors with minimal edit)\n```\n")
-			sb.WriteString(req.DiagnosticTrace)
-			sb.WriteString("\n```\n")
-		}
-		userMsg = sb.String()
+	var msgs []ChatMessage
+	if len(req.Messages) > 0 {
+		msgs = req.Messages
 	} else {
-		ub, _ := json.Marshal(req)
-		userMsg = string(ub)
+		sys := buildSystemPrompt(req.StaticPrefix)
+		userMsg := ""
+		if req.Brief != "" {
+			var sb strings.Builder
+			sb.WriteString(buildStableUserPrefix(req))
+			// Strictly append dynamic execution/repair context at the tail to preserve KV prefix cache.
+			if strings.TrimSpace(req.PlanStepInstruction) != "" {
+				sb.WriteString("\n\n## Assigned Plan Step (execute ONLY this step via minimal edits or param_overrides/tune_space)\n")
+				sb.WriteString(strings.TrimSpace(req.PlanStepInstruction))
+			}
+			if req.ErrorWindow != "" {
+				sb.WriteString("\n\n## Error Window (broken candidate)\n```\n")
+				sb.WriteString(req.ErrorWindow)
+				sb.WriteString("\n```\n")
+			}
+			if req.DiagnosticTrace != "" {
+				sb.WriteString("\n\n## Repair Diagnostic (fix these exact errors with minimal edit)\n```\n")
+				sb.WriteString(req.DiagnosticTrace)
+				sb.WriteString("\n```\n")
+			}
+			userMsg = sb.String()
+		} else {
+			ub, _ := json.Marshal(req)
+			userMsg = string(ub)
+		}
+		msgs = []ChatMessage{
+			{Role: "system", Content: sys},
+			{Role: "user", Content: userMsg},
+		}
 	}
 
 	temp := 0.3
 	if p.Temperature != nil {
 		temp = *p.Temperature
 	}
-	payload := p.buildBasePayload(base, model, sys, userMsg, temp, req.RepairAttempt > 0)
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return ProposalResponse{}, err
-	}
-	raw, err := p.executeWithRetry(ctx, base, apiKey, body)
-	if err != nil && strings.Contains(err.Error(), "HTTP 400") && strings.Contains(err.Error(), "chat_template_kwargs") {
-		if _, ok := payload["chat_template_kwargs"]; ok {
-			delete(payload, "chat_template_kwargs")
-			if body, err = json.Marshal(payload); err == nil {
-				raw, err = p.executeWithRetry(ctx, base, apiKey, body)
-			}
-		}
-	}
+	isRepair := req.RepairAttempt > 0
+	payload := p.buildPayloadMessages(base, model, msgs, temp, isRepair, false)
+	raw, err := p.executePayloadWithRetry(ctx, base, apiKey, payload)
 	if err != nil {
 		return ProposalResponse{}, err
 	}
 	out, perr := ParseLLMProposal(raw.content)
+	// Automatic 1-retry fallback with thinking disabled when reasoning exhausted max_tokens or was aborted.
+	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
+		fbPayload := p.buildPayloadMessages(base, model, msgs, temp, isRepair, true)
+		if raw2, err2 := p.executePayloadWithRetry(ctx, base, apiKey, fbPayload); err2 == nil {
+			raw2.promptTok += raw.promptTok
+			raw2.cachedTok += raw.cachedTok
+			raw2.compTok += raw.compTok
+			raw2.totalMs += raw.totalMs
+			raw = raw2
+			if raw.totalMs > 0 && raw.compTok > 0 {
+				raw.tps = math.Round((float64(raw.compTok)/(float64(raw.totalMs)/1000.0))*100) / 100
+			}
+			out, perr = ParseLLMProposal(raw.content)
+		}
+	}
+	// Always populate token/latency metrics even when parsing fails so telemetry never hides failed calls.
+	out.InputTokens = raw.promptTok
+	out.CachedPromptTokens = raw.cachedTok
+	out.OutputTokens = raw.compTok
+	out.TTFTMs = raw.ttftMs
+	out.TotalMs = raw.totalMs
+	out.TokensPerSec = raw.tps
 	if perr != nil {
-		return ProposalResponse{}, fmt.Errorf("LLM content invalid: %w", perr)
+		return out, fmt.Errorf("LLM content invalid: %w", perr)
 	}
 	if raw.reasoning != "" {
 		if out.Thinking != "" {
@@ -522,16 +670,10 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 			out.Thinking = raw.reasoning
 		}
 	}
-	out.InputTokens = raw.promptTok
-	out.CachedPromptTokens = raw.cachedTok
-	out.OutputTokens = raw.compTok
-	out.TTFTMs = raw.ttftMs
-	out.TotalMs = raw.totalMs
-	out.TokensPerSec = raw.tps
 	return out, nil
 }
 
-func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey string, body []byte, chunkTimeout time.Duration) (rawLLMResult, bool, error) {
+func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey string, body []byte, chunkTimeout time.Duration) (rawLLMResult, bool, string, error) {
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	if p.Timeout > 0 {
@@ -552,7 +694,7 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 
 	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return rawLLMResult{}, false, err
+		return rawLLMResult{}, false, "", err
 	}
 	if apiKey != "" {
 		hreq.Header.Set("Authorization", "Bearer "+apiKey)
@@ -569,24 +711,30 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 	hresp, err := p.getClient().Do(hreq)
 	if err != nil {
 		retryable := ctx.Err() == nil
-		return rawLLMResult{}, retryable, err
+		return rawLLMResult{}, retryable, "", err
 	}
 	defer hresp.Body.Close()
 
 	if hresp.StatusCode == 429 || hresp.StatusCode == 502 || hresp.StatusCode == 503 || hresp.StatusCode == 504 {
-		return rawLLMResult{}, true, fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
+		return rawLLMResult{}, true, "", fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
 	}
 	if hresp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(hresp.Body, 512))
 		detail := strings.TrimSpace(string(errBody))
-		if detail != "" {
-			return rawLLMResult{}, false, fmt.Errorf("LLM endpoint HTTP %d: %s", hresp.StatusCode, detail)
+		if hresp.StatusCode == 400 {
+			if field := detectUnsupportedField(detail); field != "" && p.markStripped(field) {
+				return rawLLMResult{}, true, field, fmt.Errorf("LLM endpoint HTTP 400 unsupported %s: %s", field, detail)
+			}
 		}
-		return rawLLMResult{}, false, fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
+		if detail != "" {
+			return rawLLMResult{}, false, "", fmt.Errorf("LLM endpoint HTTP %d: %s", hresp.StatusCode, detail)
+		}
+		return rawLLMResult{}, false, "", fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
 	}
 
 	ct := strings.ToLower(hresp.Header.Get("Content-Type"))
-	var content, reasoning string
+	var content, reasoning, finishReason string
+	var abortedReasoning bool
 	var promptTok, cachedTok, compTok int
 	var ttftMs int64
 
@@ -607,7 +755,8 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 			}
 			var chunk struct {
 				Choices []struct {
-					Delta struct {
+					FinishReason string `json:"finish_reason"`
+					Delta        struct {
 						Content          string `json:"content"`
 						ReasoningContent string `json:"reasoning_content"`
 					} `json:"delta"`
@@ -640,6 +789,9 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 				compTok = chunk.Usage.CompletionTokens
 			}
 			for _, ch := range chunk.Choices {
+				if ch.FinishReason != "" {
+					finishReason = ch.FinishReason
+				}
 				piece := ch.Delta.Content
 				if piece == "" {
 					piece = ch.Message.Content
@@ -657,6 +809,11 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 				if rpiece != "" {
 					rBuf.WriteString(rpiece)
 				}
+			}
+			if p.MaxReasoningChars > 0 && rBuf.Len() >= p.MaxReasoningChars && cBuf.Len() == 0 {
+				abortedReasoning = true
+				cancel()
+				return true
 			}
 			return false
 		}
@@ -690,19 +847,20 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 				break
 			}
 		}
-		if scanErr != nil && cBuf.Len() == 0 {
-			return rawLLMResult{}, true, fmt.Errorf("SSE stream read error: %w", scanErr)
+		if scanErr != nil && cBuf.Len() == 0 && !abortedReasoning {
+			return rawLLMResult{}, true, "", fmt.Errorf("SSE stream read error: %w", scanErr)
 		}
 		content = cBuf.String()
 		reasoning = rBuf.String()
 	} else {
 		raw, rerr := io.ReadAll(hresp.Body)
 		if rerr != nil {
-			return rawLLMResult{}, true, rerr
+			return rawLLMResult{}, true, "", rerr
 		}
 		var parsed struct {
 			Choices []struct {
-				Message struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 				} `json:"message"`
@@ -717,10 +875,11 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-			return rawLLMResult{}, false, fmt.Errorf("failed to parse LLM response")
+			return rawLLMResult{}, false, "", fmt.Errorf("failed to parse LLM response")
 		}
 		content = parsed.Choices[0].Message.Content
 		reasoning = parsed.Choices[0].Message.ReasoningContent
+		finishReason = parsed.Choices[0].FinishReason
 		promptTok = parsed.Usage.PromptTokens
 		if parsed.Usage.CachedTokens > 0 {
 			cachedTok = parsed.Usage.CachedTokens
@@ -742,15 +901,17 @@ func (p *OpenAICompatProposer) doOnceRaw(ctx context.Context, base, apiKey strin
 	}
 
 	return rawLLMResult{
-		content:   content,
-		reasoning: reasoning,
-		promptTok: promptTok,
-		cachedTok: cachedTok,
-		compTok:   compTok,
-		ttftMs:    ttftMs,
-		totalMs:   totalMs,
-		tps:       math.Round(tps*100) / 100,
-	}, false, nil
+		content:          content,
+		reasoning:        reasoning,
+		finishReason:     finishReason,
+		abortedReasoning: abortedReasoning,
+		promptTok:        promptTok,
+		cachedTok:        cachedTok,
+		compTok:          compTok,
+		ttftMs:           ttftMs,
+		totalMs:          totalMs,
+		tps:              math.Round(tps*100) / 100,
+	}, false, "", nil
 }
 
 // MockProposer executes deterministic scripted proposals for zero-GPU CI and demo runs.

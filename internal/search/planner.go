@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -16,6 +17,7 @@ type PlanStep struct {
 	Instruction string     `json:"instruction"`
 	TargetCases []int      `json:"target_cases,omitempty"`
 	ParamSpace  *TuneSpace `json:"param_space,omitempty"`
+	ZeroLLM     bool       `json:"zero_llm,omitempty"`
 	StopIf      string     `json:"stop_if,omitempty"`
 }
 
@@ -75,6 +77,37 @@ func ParseExecutionPlan(raw string) (ExecutionPlan, error) {
 			return plan, nil
 		}
 	}
+	// Graceful fallback: if a model emits {"proposals":[...]} or a single proposal object
+	// instead of {"steps":[...]}, convert it into a 1+ step ExecutionPlan instead of wasting the turn.
+	if prop, perr := ParseLLMProposal(raw); perr == nil && prop.HasAction() {
+		var steps []PlanStep
+		if len(prop.Batch) > 0 {
+			for idx, b := range prop.Batch {
+				steps = append(steps, PlanStep{
+					StepID:      fmt.Sprintf("s%d", idx+1),
+					Hypothesis:  b.Hypothesis,
+					Family:      b.Family,
+					Instruction: b.Hypothesis,
+					TargetCases: b.TargetCases,
+					ParamSpace:  b.TuneSpace,
+					ZeroLLM:     b.TuneSpace != nil && len(b.TuneSpace.Params) > 0 && len(b.Edits) == 0,
+				})
+			}
+		} else {
+			steps = append(steps, PlanStep{
+				StepID:      "s1",
+				Hypothesis:  prop.Hypothesis,
+				Family:      prop.Family,
+				Instruction: prop.Hypothesis,
+				TargetCases: prop.TargetCases,
+				ParamSpace:  prop.TuneSpace,
+				ZeroLLM:     prop.TuneSpace != nil && len(prop.TuneSpace.Params) > 0 && len(prop.Edits) == 0,
+			})
+		}
+		if len(steps) > 0 {
+			return ExecutionPlan{Goal: "fallback from proposal JSON", Steps: steps, Thinking: thinking}, nil
+		}
+	}
 	if lastErr != nil {
 		return ExecutionPlan{}, fmt.Errorf("invalid plan JSON: %w", lastErr)
 	}
@@ -112,23 +145,32 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	if err != nil {
 		return ExecutionPlan{}, err
 	}
-	sys := buildSystemPrompt(req.StaticPrefix)
-	var sb strings.Builder
-	sb.WriteString(buildStableUserPrefix(req))
-	sb.WriteString(fmt.Sprintf("\n\n## Planning Turn (emit JSON execution plan with %d distinct, ordered, single-hypothesis steps)\n", horizon))
-	sb.WriteString("Do NOT emit code patches. Return ONLY JSON: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"concrete minimal edit instruction\",\"target_cases\":[...],\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
-	sb.WriteString("Prefer structural algorithmic changes first, then zero-LLM param_space sweeps. Keep each instruction concise and immediately executable.")
-	if strings.TrimSpace(reviewReason) != "" {
-		sb.WriteString("\n- replan_reason: " + strings.TrimSpace(reviewReason))
-	}
-	if len(history) > 0 {
-		sb.WriteString("\n- recent_outcomes:")
-		start := 0
-		if len(history) > 6 {
-			start = len(history) - 6
+	var msgs []ChatMessage
+	if len(req.Messages) > 0 {
+		msgs = req.Messages
+	} else {
+		sys := buildSystemPrompt(req.StaticPrefix)
+		var sb strings.Builder
+		sb.WriteString(buildStableUserPrefix(req))
+		sb.WriteString(fmt.Sprintf("\n\n## Planning Turn (emit JSON execution plan with %d distinct, ordered, single-hypothesis steps)\n", horizon))
+		sb.WriteString("Do NOT emit code patches. Return ONLY JSON: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"concrete minimal edit instruction\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
+		sb.WriteString("Prefer structural algorithmic changes first, then zero-LLM param_space sweeps (set zero_llm=true). Keep each instruction concise and immediately executable.")
+		if strings.TrimSpace(reviewReason) != "" {
+			sb.WriteString("\n- replan_reason: " + strings.TrimSpace(reviewReason))
 		}
-		for _, h := range history[start:] {
-			sb.WriteString("\n  - " + strings.TrimSpace(h))
+		if len(history) > 0 {
+			sb.WriteString("\n- recent_outcomes:")
+			start := 0
+			if len(history) > 6 {
+				start = len(history) - 6
+			}
+			for _, h := range history[start:] {
+				sb.WriteString("\n  - " + strings.TrimSpace(h))
+			}
+		}
+		msgs = []ChatMessage{
+			{Role: "system", Content: sys},
+			{Role: "user", Content: sb.String()},
 		}
 	}
 
@@ -136,18 +178,40 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	if p.Temperature != nil {
 		temp = *p.Temperature
 	}
-	payload := p.buildBasePayload(base, model, sys, sb.String(), temp, false)
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return ExecutionPlan{}, err
-	}
-	raw, err := p.executeWithRetry(ctx, base, apiKey, body)
+	payload := p.buildPayloadMessages(base, model, msgs, temp, false, false)
+	raw, err := p.executePayloadWithRetry(ctx, base, apiKey, payload)
 	if err != nil {
 		return ExecutionPlan{}, err
 	}
 	plan, perr := ParseExecutionPlan(raw.content)
+	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
+		fbPayload := p.buildPayloadMessages(base, model, msgs, temp, false, true)
+		fbBudget := p.ThinkingBudget
+		if fbBudget < 4096 {
+			fbBudget = 4096
+		}
+		fbPayload["max_tokens"] = fbBudget
+		if raw2, err2 := p.executePayloadWithRetry(ctx, base, apiKey, fbPayload); err2 == nil {
+			raw2.promptTok += raw.promptTok
+			raw2.cachedTok += raw.cachedTok
+			raw2.compTok += raw.compTok
+			raw2.totalMs += raw.totalMs
+			raw = raw2
+			if raw.totalMs > 0 && raw.compTok > 0 {
+				raw.tps = math.Round((float64(raw.compTok)/(float64(raw.totalMs)/1000.0))*100) / 100
+			}
+			plan, perr = ParseExecutionPlan(raw.content)
+		}
+	}
+	// Always populate token/latency metrics even when parsing fails so telemetry never hides failed calls.
+	plan.InputTokens = raw.promptTok
+	plan.CachedPromptTokens = raw.cachedTok
+	plan.OutputTokens = raw.compTok
+	plan.TTFTMs = raw.ttftMs
+	plan.TotalMs = raw.totalMs
+	plan.TokensPerSec = raw.tps
 	if perr != nil {
-		return ExecutionPlan{}, fmt.Errorf("planner content invalid: %w", perr)
+		return plan, fmt.Errorf("planner content invalid: %w", perr)
 	}
 	if len(plan.Steps) > horizon {
 		plan.Steps = plan.Steps[:horizon]
@@ -159,12 +223,6 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 			plan.Thinking = raw.reasoning
 		}
 	}
-	plan.InputTokens = raw.promptTok
-	plan.CachedPromptTokens = raw.cachedTok
-	plan.OutputTokens = raw.compTok
-	plan.TTFTMs = raw.ttftMs
-	plan.TotalMs = raw.totalMs
-	plan.TokensPerSec = raw.tps
 	return plan, nil
 }
 

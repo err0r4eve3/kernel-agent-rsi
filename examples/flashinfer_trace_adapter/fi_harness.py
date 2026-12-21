@@ -39,7 +39,7 @@ FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for 
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "check", "bench", "profile", "resident"])
+    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
     ap.add_argument("--definition", required=True)
     ap.add_argument("--workloads", required=True)
     ap.add_argument("--dataset-root", required=True)
@@ -50,8 +50,10 @@ def parse_args():
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--artifact", default="")
     ap.add_argument("--ref", default="")
+    ap.add_argument("--ref-dir", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--oracle-out", default="")
+    ap.add_argument("--oracle-dir", default="")
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
     ap.add_argument("--peak-gbps", type=float, default=960.0)
@@ -471,7 +473,11 @@ def cmd_resident(defn):
         samples = max(1, int(req.get("samples") or 4))
         flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
         src_sha = _sha256_file(src)
-        cache_dir = os.path.join("/tmp", "karsi-triton-res-" + src_sha[:16])
+        req_cache = req.get("cache_dir") or ""
+        if req_cache:
+            cache_dir = os.path.join(req_cache, "triton")
+        else:
+            cache_dir = os.path.join("/tmp", "karsi-triton-res-" + src_sha[:16])
         os.environ["TRITON_CACHE_DIR"] = cache_dir
 
         with contextlib.redirect_stdout(sys.stderr):
@@ -609,6 +615,89 @@ def cmd_resident(defn):
         real_stdout.flush()
 
 
+def cmd_check_multi(defn):
+    """Check multiple cases in one process (each using seed = ARGS.seed + case_id)."""
+    cases = case_list()
+    if not ARGS.ref_dir:
+        die("--ref-dir is required for check-multi", 2)
+    fn = load_candidate()
+    names = list(defn["outputs"].keys())
+    all_errors = []
+    if ARGS.oracle_dir:
+        os.makedirs(ARGS.oracle_dir, exist_ok=True)
+    for case in cases:
+        case_seed = ARGS.seed + case
+        wl = load_workload(case)
+        ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_public_seed_{case_seed}.bin")
+        ref = torch.load(ref_path)
+        inputs, fresh = build_inputs(defn, wl, case_seed)
+        big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
+        sums_before = {k: checksum(inputs[k]) for k in big}
+        with torch.no_grad():
+            outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+            _SYNC()
+            for k, v in query_set_b(defn, wl, fresh, case_seed).items():
+                inputs[k].copy_(v)
+            outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+            _SYNC()
+        mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
+        if mutated:
+            all_errors.append(f"case {case}: mutated read-only input(s): {mutated}")
+        if len(outs_a) != len(names):
+            all_errors.append(f"case {case}: returned {len(outs_a)} outputs, expected {len(names)}")
+        else:
+            for i, n in enumerate(names):
+                for tag, outs in (("A", outs_a), ("B", outs_b)):
+                    e = compare(f"case {case} {n}[query set {tag}]", outs[i], ref[tag][i])
+                    if e:
+                        all_errors.append(e)
+        if ARGS.oracle_dir and len(outs_a) == len(names):
+            exp = ref["A"][0].float().flatten()
+            got = outs_a[0].detach().float().cpu().flatten()
+            step = max(1, exp.numel() // ORACLE_POINTS)
+            e_s, g_s = exp[::step].tolist(), got[::step].tolist()
+            g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+            op = os.path.join(ARGS.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json")
+            with open(op, "w") as f:
+                json.dump({"expected": e_s, "output": g_s, "mutated_input": bool(mutated), "config": ORACLE_CONFIG}, f)
+    if all_errors:
+        die("check-multi failed: " + " | ".join(all_errors))
+
+
+def cmd_bench_multi(defn):
+    """Benchmark multiple cases inside ONE fresh isolated process (strict L2 flush + A/B alternation per case)."""
+    cases = case_list()
+    fn = load_candidate()
+    flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+    e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+    out = {}
+    for case in cases:
+        case_seed = ARGS.seed + case
+        wl = load_workload(case)
+        inputs, fresh = build_inputs(defn, wl, case_seed)
+        set_a = {k: inputs[k].clone() for k in fresh}
+        set_b = query_set_b(defn, wl, fresh, case_seed)
+        samples = []
+        with torch.no_grad():
+            for _ in range(3):
+                fn(**inputs)
+            _SYNC()
+            for s in range(ARGS.samples):
+                src = set_a if s % 2 == 0 else set_b
+                for k in fresh:
+                    inputs[k].copy_(src[k])
+                flush.zero_()
+                _SYNC()
+                _RECORD(e0)
+                fn(**inputs)
+                _RECORD(e1)
+                _EV_SYNC(e1)
+                samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+        out[str(case)] = {"samples_us": samples, "pre_call_flushes": len(samples)}
+        del inputs, set_a, set_b
+    print(json.dumps({"cases": out}))
+
+
 def main():
     defn = load_definition()
     if not torch.cuda.is_available():
@@ -617,7 +706,9 @@ def main():
         "compile": cmd_compile,
         "reference": cmd_reference,
         "check": cmd_check,
+        "check-multi": cmd_check_multi,
         "bench": cmd_bench,
+        "bench-multi": cmd_bench_multi,
         "profile": cmd_profile,
         "resident": cmd_resident,
     }[ARGS.action](defn)

@@ -197,7 +197,17 @@ func resolveAdapterRunner(adapterSpec, adapterCmdJSON string) (*adapter.Runner, 
 		return &adapter.Runner{BridgeCmd: cmd}, nil
 	}
 	if adapterSpec != "" {
-		return &adapter.Runner{BridgeCmd: []string{self, "adapter-cmd", "--spec", adapterSpec}}, nil
+		supportsMulti := false
+		if sb, rerr := os.ReadFile(adapterSpec); rerr == nil {
+			var spec adapter.CmdAdapterSpec
+			if jerr := json.Unmarshal(sb, &spec); jerr == nil {
+				supportsMulti = len(spec.BenchMultiCmd) > 0 || len(spec.CheckMultiCmd) > 0
+			}
+		}
+		return &adapter.Runner{
+			BridgeCmd:         []string{self, "adapter-cmd", "--spec", adapterSpec},
+			SupportsMultiCase: supportsMulti,
+		}, nil
 	}
 	return &adapter.Runner{BridgeCmd: []string{self, "adapter-synthetic"}}, nil
 }
@@ -994,6 +1004,8 @@ func cmdOptimize(args []string) error {
 	enableRouter := fs.Bool("enable-auto-router", false, "synthesize dispatch_router.json and dispatch_router.h")
 	rsiInterval := fs.Int("rsi-dream-interval", 0, "run RSI dream->gate->apply every N episodes (0 disables)")
 	stateFile := fs.String("state-file", "", "optional checkpoint path for resume")
+	disableThinking := fs.Bool("disable-thinking", false, "disable reasoning tokens on all Executor turns (preserves KV cache across turns)")
+	plannerDisableThinking := fs.Bool("planner-disable-thinking", false, "disable reasoning tokens on all Planner turns")
 	disableThinkingOnRepair := fs.Bool("disable-thinking-on-repair", true, "disable reasoning tokens on repair turns")
 	responseFormatJSON := fs.Bool("response-format-json", false, "request JSON-object response format from OpenAI-compatible endpoints")
 	thinkingBudget := fs.Int("thinking-budget", 0, "optional max_tokens cap for proposal turns")
@@ -1014,6 +1026,11 @@ func cmdOptimize(args []string) error {
 	plannerEffort := fs.String("planner-reasoning-effort", "", "optional Planner reasoning_effort (low|medium|high)")
 	plannerThinkingBudget := fs.Int("planner-thinking-budget", 0, "optional Planner max_tokens cap")
 	planHorizon := fs.Int("plan-horizon", 0, "steps per plan in Plan-Execute mode (default 3)")
+	orchestratorMode := fs.String("orchestrator-mode", "auto", "auto|plan-execute|pipelined|sequential")
+	prefixSession := fs.Bool("prefix-session", true, "enable append-only PrefixSession for >=97% warm KV cache hit")
+	thinkingDialect := fs.String("thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")
+	plannerThinkingDialect := fs.String("planner-thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")
+	maxReasoningChars := fs.Int("max-reasoning-chars", 0, "abort runaway reasoning streams after N chars with no content (0 disables)")
 	optResidentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent T1 worker (T2 stays isolated)")
 	_ = fs.Parse(args)
 
@@ -1055,8 +1072,11 @@ func cmdOptimize(args []string) error {
 			Stream:                  *stream,
 			ChunkTimeout:            *chunkTimeout,
 			ResponseFormatJSON:      *responseFormatJSON,
+			DisableThinking:         *disableThinking,
 			DisableThinkingOnRepair: *disableThinkingOnRepair,
 			ReasoningEffort:         *reasoningEffort,
+			ThinkingDialect:         *thinkingDialect,
+			MaxReasoningChars:       *maxReasoningChars,
 			ThinkingBudget:          *thinkingBudget,
 			RepairThinkingBudget:    *repairThinkingBudget,
 			ExtraHeaders:            llmHeaders.m,
@@ -1174,6 +1194,13 @@ func cmdOptimize(args []string) error {
 		}
 		ocfg.LintPolicy = pol
 	}
+	if setFlags["orchestrator-mode"] || ocfg.OrchestratorMode == "" {
+		ocfg.OrchestratorMode = *orchestratorMode
+	}
+	if setFlags["prefix-session"] || ocfg.EnablePrefixSession == nil {
+		ps := *prefixSession
+		ocfg.EnablePrefixSession = &ps
+	}
 	if *plannerModel != "" || *plannerEffort != "" {
 		pBase := *plannerBaseURL
 		if pBase == "" {
@@ -1187,6 +1214,24 @@ func cmdOptimize(args []string) error {
 		if pMod == "" {
 			pMod = *model
 		}
+		// Clone headers for Planner; append "-planner" to session header when Planner and Executor
+		// will NOT share a PrefixSession so Planner never evicts Executor's KV cache slot.
+		pHeaders := make(map[string]string, len(llmHeaders.m))
+		for k, v := range llmHeaders.m {
+			pHeaders[k] = v
+		}
+		sameSession := pBase == *baseURL &&
+			pMod == *model &&
+			strings.ToLower(strings.TrimSpace(*plannerThinkingDialect)) == strings.ToLower(strings.TrimSpace(*thinkingDialect)) &&
+			strings.ToLower(strings.TrimSpace(*plannerEffort)) == strings.ToLower(strings.TrimSpace(*reasoningEffort)) &&
+			*plannerDisableThinking == *disableThinking
+		if !sameSession {
+			for k, v := range pHeaders {
+				if strings.EqualFold(k, "x-opencode-session") && v != "" && !strings.HasSuffix(v, "-planner") {
+					pHeaders[k] = v + "-planner"
+				}
+			}
+		}
 		pOp := &search.OpenAICompatProposer{
 			BaseURL:            pBase,
 			Model:              pMod,
@@ -1195,9 +1240,12 @@ func cmdOptimize(args []string) error {
 			Stream:             *stream,
 			ChunkTimeout:       *chunkTimeout,
 			ResponseFormatJSON: *responseFormatJSON,
+			DisableThinking:    *plannerDisableThinking,
 			ReasoningEffort:    *plannerEffort,
+			ThinkingDialect:    *plannerThinkingDialect,
+			MaxReasoningChars:  *maxReasoningChars,
 			ThinkingBudget:     *plannerThinkingBudget,
-			ExtraHeaders:       llmHeaders.m,
+			ExtraHeaders:       pHeaders,
 		}
 		if *llmTemp >= 0 {
 			t := *llmTemp

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -36,6 +37,7 @@ type residentRequest struct {
 	FlushBytes  int64  `json:"flush_bytes"`
 	Monitor     string `json:"monitor"`
 	DeviceIndex int    `json:"device_index"`
+	CacheDir    string `json:"cache_dir,omitempty"`
 }
 
 type residentResponse struct {
@@ -106,6 +108,12 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 		return MeasureResult{}, err
 	}
 	w.seq++
+	cacheDir := ""
+	if req.CacheRoot != "" {
+		if sha, serr := SHA256File(req.SourcePath); serr == nil && len(sha) >= 16 {
+			cacheDir = filepath.Join(req.CacheRoot, "cache-"+sha[:16])
+		}
+	}
 	wire := residentRequest{
 		ID:          w.seq,
 		SourcePath:  req.SourcePath,
@@ -117,6 +125,7 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 		FlushBytes:  req.FlushBytes,
 		Monitor:     req.Monitor,
 		DeviceIndex: req.DeviceIndex,
+		CacheDir:    cacheDir,
 	}
 	b, err := json.Marshal(wire)
 	if err != nil {

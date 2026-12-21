@@ -6,6 +6,7 @@ GO_BIN   := bin/kernel-agent-rsi
 build:
 	cargo build --release --bin karsi-verify
 	CGO_ENABLED=0 go build -o $(GO_BIN) ./cmd/kernel-agent-rsi
+	CGO_ENABLED=0 go build -o bin/karsi-relay ./cmd/karsi-relay
 
 test: build
 	cargo test --workspace

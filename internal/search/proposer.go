@@ -96,7 +96,12 @@ func (p *CmdProposer) Propose(ctx context.Context, req ProposalRequest) (Proposa
 	}
 	timeout := p.Timeout
 	if timeout <= 0 {
-		timeout = 60 * time.Second
+		// Slow self-hosted models (and wrappers such as karsi-relay) need minutes per proposal.
+		if d, derr := time.ParseDuration(os.Getenv("KARSI_PROPOSER_TIMEOUT")); derr == nil && d > 0 {
+			timeout = d
+		} else {
+			timeout = 60 * time.Second
+		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

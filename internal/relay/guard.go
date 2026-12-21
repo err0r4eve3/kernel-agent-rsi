@@ -1,0 +1,186 @@
+package relay
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+)
+
+// Source markers. When an editable region exists, every edit must lie inside one; protected
+// regions (harness, reference, timing) may never be touched.
+const (
+	EditableBegin  = "KARSI-EDITABLE-BEGIN"
+	EditableEnd    = "KARSI-EDITABLE-END"
+	ProtectedBegin = "KARSI-PROTECTED-BEGIN"
+	ProtectedEnd   = "KARSI-PROTECTED-END"
+)
+
+// DefaultProtectedPatterns match lines a kernel edit has no reason to change: correctness
+// tolerances, timing/measurement code, I/O and process escapes. A guarded edit must keep every
+// such line in its SEARCH text verbatim in REPLACE, and may not add new ones.
+var DefaultProtectedPatterns = []string{
+	`(?i)\b(atol|rtol|tol|tolerance|eps|epsilon|max_abs_err|max_rel_err)\b`,
+	`(?i)(EventElapsedTime|EventRecord|EventSynchronize|clock_gettime|chrono::|gettimeofday|tv_n?sec|tv_usec|QueryPerformanceCounter|samples_us|median_us|pre_call_flushes|elapsed_ms)`,
+	`\b(fopen|fwrite|fprintf\s*\(\s*stdout|getenv|system|popen|exec[lv]p?|dlopen)\s*\(`,
+	`(?i)\b(memcmp|allclose|isclose)\b`,
+	`KARSI_`,
+}
+
+// GuardConfig bounds what a weak model may change in one proposal.
+type GuardConfig struct {
+	AllowWholeFile    bool
+	MaxEdits          int // per proposal, default 4
+	MaxReplaceBytes   int // total REPLACE bytes per proposal, default 6000
+	ProtectedPatterns []string
+}
+
+func (g GuardConfig) withDefaults() GuardConfig {
+	if g.MaxEdits <= 0 {
+		g.MaxEdits = 4
+	}
+	if g.MaxReplaceBytes <= 0 {
+		g.MaxReplaceBytes = 6000
+	}
+	if g.ProtectedPatterns == nil {
+		g.ProtectedPatterns = DefaultProtectedPatterns
+	}
+	return g
+}
+
+type span struct{ start, end int }
+
+func regions(src, begin, end string) []span {
+	var out []span
+	off := 0
+	for {
+		i := strings.Index(src[off:], begin)
+		if i < 0 {
+			return out
+		}
+		s := off + i
+		j := strings.Index(src[s:], end)
+		if j < 0 {
+			out = append(out, span{s, len(src)})
+			return out
+		}
+		out = append(out, span{s, s + j + len(end)})
+		off = s + j + len(end)
+	}
+}
+
+// CheckProposal returns the guardrail violations of resp against the parent source.
+// An empty result means the proposal may be evaluated.
+func CheckProposal(parent string, resp search.ProposalResponse, cfg GuardConfig) []string {
+	cfg = cfg.withDefaults()
+	var pats []*regexp.Regexp
+	for _, p := range cfg.ProtectedPatterns {
+		if re, err := regexp.Compile(p); err == nil {
+			pats = append(pats, re)
+		}
+	}
+	var v []string
+	check(parent, resp, cfg, pats, &v, "")
+	return v
+}
+
+func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*regexp.Regexp, v *[]string, prefix string) {
+	add := func(format string, args ...any) { *v = append(*v, prefix+fmt.Sprintf(format, args...)) }
+	if strings.TrimSpace(r.CandidateSource) != "" && !cfg.AllowWholeFile {
+		add("whole-file rewrite (candidate_source) is disabled; send SEARCH/REPLACE edits instead")
+	}
+	if len(r.Edits) > cfg.MaxEdits {
+		add("%d edits exceed the limit of %d; make one small change", len(r.Edits), cfg.MaxEdits)
+	}
+	editable := regions(parent, EditableBegin, EditableEnd)
+	protected := regions(parent, ProtectedBegin, ProtectedEnd)
+	total := 0
+	for i, e := range r.Edits {
+		total += len(e.Replace)
+		if e.Search == "" {
+			add("edit %d: empty search text", i+1)
+			continue
+		}
+		pos := strings.Index(parent, e.Search)
+		if pos < 0 {
+			add("edit %d: search text not found verbatim in parent source (copy it exactly, including whitespace)", i+1)
+			continue
+		}
+		sp := span{pos, pos + len(e.Search)}
+		for _, p := range protected {
+			if sp.start < p.end && p.start < sp.end {
+				add("edit %d: touches a %s region", i+1, ProtectedBegin)
+			}
+		}
+		if len(editable) > 0 {
+			inside := false
+			for _, ed := range editable {
+				if sp.start >= ed.start && sp.end <= ed.end {
+					inside = true
+				}
+			}
+			if !inside {
+				add("edit %d: outside every %s/%s region", i+1, EditableBegin, EditableEnd)
+			}
+		}
+		if line := protectedChange(e.Search, e.Replace, pats); line != "" {
+			add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
+		}
+	}
+	if total > cfg.MaxReplaceBytes {
+		add("replace text totals %d bytes, limit %d", total, cfg.MaxReplaceBytes)
+	}
+	for k := range r.ParamOverrides {
+		for _, re := range pats {
+			if re.MatchString(k) {
+				add("param override %q targets a protected setting", k)
+				break
+			}
+		}
+	}
+	for i, b := range r.Batch {
+		check(parent, b, cfg, pats, v, fmt.Sprintf("batch[%d]: ", i))
+	}
+}
+
+// protectedChange returns the first protected line removed, altered, or added by the edit.
+func protectedChange(search, replace string, pats []*regexp.Regexp) string {
+	isProt := func(l string) bool {
+		for _, re := range pats {
+			if re.MatchString(l) {
+				return true
+			}
+		}
+		return false
+	}
+	count := func(text string) map[string]int {
+		m := map[string]int{}
+		for _, l := range strings.Split(text, "\n") {
+			l = strings.TrimSpace(l)
+			if l != "" && isProt(l) {
+				m[l]++
+			}
+		}
+		return m
+	}
+	before, after := count(search), count(replace)
+	for l, n := range before {
+		if after[l] < n {
+			return l
+		}
+	}
+	for l, n := range after {
+		if before[l] < n {
+			return l
+		}
+	}
+	return ""
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}

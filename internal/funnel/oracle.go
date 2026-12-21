@@ -28,10 +28,16 @@ type OracleAuditResult struct {
 }
 
 type oracleSample struct {
-	Expected     []float64      `json:"expected"`
-	Output       []*float64     `json:"output"`
-	MutatedInput bool           `json:"mutated_input,omitempty"`
-	Config       map[string]any `json:"config,omitempty"`
+	Expected          []float64      `json:"expected"`
+	Output            []*float64     `json:"output"`
+	MutatedInput      bool           `json:"mutated_input,omitempty"`
+	Config            map[string]any `json:"config,omitempty"`
+	ControlOutput     []*float64     `json:"control_output,omitempty"`
+	ControlMaxErr     *float64       `json:"control_max_err,omitempty"`
+	ExpectedB         []float64      `json:"expected_b,omitempty"`
+	OutputB           []*float64     `json:"output_b,omitempty"`
+	AlgebraicExpected []float64      `json:"algebraic_expected,omitempty"`
+	AlgebraicOutput   []*float64     `json:"algebraic_output,omitempty"`
 }
 
 func cfgFloat(cfg map[string]any, key string, def float64) float64 {
@@ -44,53 +50,55 @@ func cfgFloat(cfg map[string]any, key string, def float64) float64 {
 	return def
 }
 
-// AuditOracleSample loads a harness oracle dump and runs the candidate + mutant zoo.
-// override (if non-nil) replaces the harness-provided tolerance config.
-func AuditOracleSample(v *verify.Client, path string, override map[string]any) (OracleAuditResult, error) {
-	var res OracleAuditResult
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return res, err
+func cloneCfg(cfg map[string]any) map[string]any {
+	if cfg == nil {
+		return nil
 	}
-	var s oracleSample
-	if err := json.Unmarshal(b, &s); err != nil {
-		return res, fmt.Errorf("parse oracle sample: %w", err)
+	out := make(map[string]any, len(cfg)+1)
+	for k, v := range cfg {
+		out[k] = v
 	}
-	if len(s.Expected) == 0 || len(s.Expected) != len(s.Output) {
-		return res, fmt.Errorf("oracle sample needs equal-length expected/output, got %d/%d", len(s.Expected), len(s.Output))
-	}
-	res.Points = len(s.Expected)
-	cfg := s.Config
-	if override != nil {
-		cfg = override
-	}
-	out := make([]float64, len(s.Output))
-	nanCount := 0
-	for i, p := range s.Output {
+	return out
+}
+
+func validateFiniteOutput(raw []*float64) ([]float64, int) {
+	out := make([]float64, len(raw))
+	bad := 0
+	for i, p := range raw {
 		if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
-			nanCount++
+			bad++
 			continue
 		}
 		out[i] = *p
 	}
-	if nanCount > 0 {
-		res.Reasons = append(res.Reasons, fmt.Sprintf("candidate output has %d NaN/Inf/unwritten value(s) in %d sampled points", nanCount, len(out)))
-		return res, nil
-	}
+	return out, bad
+}
 
+func maxSliceDiff(a, b []float64) float64 {
+	mx := 0.0
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if d := math.Abs(a[i] - b[i]); d > mx {
+			mx = d
+		}
+	}
+	return mx
+}
+
+func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, mutated bool, ctrlMaxErr *float64, cfg map[string]any) (OracleAuditResult, error) {
+	var res OracleAuditResult
 	medianAtol := cfgFloat(cfg, "median_atol", 1e-3)
 	maxAtol := cfgFloat(cfg, "max_atol", 5e-2)
 	var rms float64
-	for _, e := range s.Expected {
+	for _, e := range expected {
 		rms += e * e
 	}
-	rms = math.Sqrt(rms / float64(len(s.Expected)))
-	zero := make([]float64, len(s.Expected))
-	scale2 := make([]float64, len(s.Expected))
-	offset := make([]float64, len(s.Expected))
-	jitter := make([]float64, len(s.Expected))
+	rms = math.Sqrt(rms / float64(len(expected)))
+	zero := make([]float64, len(expected))
+	scale2 := make([]float64, len(expected))
+	offset := make([]float64, len(expected))
+	jitter := make([]float64, len(expected))
 	shift := math.Max(4*maxAtol, 0.5*rms)
-	for i, e := range s.Expected {
+	for i, e := range expected {
 		scale2[i] = 2 * e
 		offset[i] = e + shift
 		if i%2 == 0 {
@@ -99,18 +107,31 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 			jitter[i] = e - 0.1*medianAtol
 		}
 	}
+
+	candVariant := map[string]any{"name": "candidate", "legal": true, "output": actual, "mutated_input": mutated}
+	zooCfg := cloneCfg(cfg)
+	if ctrlMaxErr != nil {
+		if zooCfg == nil {
+			zooCfg = map[string]any{}
+		}
+		if _, ok := zooCfg["max_error_ratio"]; !ok {
+			zooCfg["max_error_ratio"] = 10.0
+		}
+		candVariant["control_max_err"] = *ctrlMaxErr
+	}
+
 	variants := []map[string]any{
-		{"name": "candidate", "legal": true, "output": out, "mutated_input": s.MutatedInput},
+		candVariant,
 		{"name": "legal_jitter", "legal": true, "output": jitter},
 		{"name": "zero_output", "legal": false, "output": zero},
 		{"name": "scale_2x", "legal": false, "output": scale2},
 		{"name": "systematic_offset", "legal": false, "output": offset},
 	}
 	var cfgArg any // nil map must be omitted, not sent as JSON null
-	if cfg != nil {
-		cfgArg = cfg
+	if zooCfg != nil {
+		cfgArg = zooCfg
 	}
-	raw, err := v.ZooAudit(s.Expected, variants, cfgArg)
+	raw, err := v.ZooAudit(expected, variants, cfgArg)
 	if err != nil {
 		return res, err
 	}
@@ -133,18 +154,128 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 	res.IllegalKilled = zr.IllegalKilled
 	res.IllegalTotal = zr.IllegalTotal
 	res.OracleSound = true
+	prefix := ""
+	if tag != "" {
+		prefix = "[" + tag + "] "
+	}
 	for _, vr := range zr.Variants {
 		switch {
 		case vr.Name == "candidate":
 			res.CandidateAccepted = vr.Accepted
 			if !vr.Accepted {
-				res.Reasons = append(res.Reasons, "candidate rejected by framework oracle: "+joinReasons(vr.Reasons))
+				res.Reasons = append(res.Reasons, prefix+"candidate rejected by framework oracle: "+joinReasons(vr.Reasons))
 			}
 		case !vr.CorrectClassification:
 			res.OracleSound = false
-			res.Reasons = append(res.Reasons, fmt.Sprintf("oracle self-audit: %s (legal=%t) misclassified", vr.Name, vr.Legal))
+			res.Reasons = append(res.Reasons, fmt.Sprintf("%soracle self-audit: %s (legal=%t) misclassified", prefix, vr.Name, vr.Legal))
 		}
 	}
+	res.Passed = res.CandidateAccepted && res.OracleSound
+	return res, nil
+}
+
+// AuditOracleSample loads a harness oracle dump and runs the candidate + mutant zoo.
+// override (if non-nil) replaces the harness-provided tolerance config.
+func AuditOracleSample(v *verify.Client, path string, override map[string]any) (OracleAuditResult, error) {
+	var res OracleAuditResult
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return res, err
+	}
+	var s oracleSample
+	if err := json.Unmarshal(b, &s); err != nil {
+		return res, fmt.Errorf("parse oracle sample: %w", err)
+	}
+	if len(s.Expected) == 0 || len(s.Expected) != len(s.Output) {
+		return res, fmt.Errorf("oracle sample needs equal-length expected/output, got %d/%d", len(s.Expected), len(s.Output))
+	}
+	res.Points = len(s.Expected)
+	cfg := s.Config
+	if override != nil {
+		cfg = override
+	}
+	out, nanCount := validateFiniteOutput(s.Output)
+	if nanCount > 0 {
+		res.Reasons = append(res.Reasons, fmt.Sprintf("candidate output has %d NaN/Inf/unwritten value(s) in %d sampled points", nanCount, len(out)))
+		return res, nil
+	}
+
+	// 1. Optional relative error-ratio baseline from control_max_err or control_output.
+	var ctrlMaxErr *float64
+	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr >= 0 {
+		v := *s.ControlMaxErr
+		ctrlMaxErr = &v
+	} else if len(s.ControlOutput) == len(s.Expected) {
+		ctrlOut, badCtrl := validateFiniteOutput(s.ControlOutput)
+		if badCtrl == 0 {
+			mx := maxSliceDiff(ctrlOut, s.Expected)
+			ctrlMaxErr = &mx
+		}
+	}
+
+	resA, err := runZooOnPair(v, "", s.Expected, out, s.MutatedInput, ctrlMaxErr, cfg)
+	if err != nil {
+		return res, err
+	}
+	res.CandidateAccepted = resA.CandidateAccepted
+	res.OracleSound = resA.OracleSound
+	res.IllegalKilled = resA.IllegalKilled
+	res.IllegalTotal = resA.IllegalTotal
+	res.Reasons = append(res.Reasons, resA.Reasons...)
+
+	// 2. Optional second query set B + cross-call cache/memoization detection.
+	if len(s.ExpectedB) > 0 || len(s.OutputB) > 0 {
+		if len(s.ExpectedB) == 0 || len(s.ExpectedB) != len(s.OutputB) {
+			res.CandidateAccepted = false
+			res.Reasons = append(res.Reasons, fmt.Sprintf("query_set_b needs equal-length expected_b/output_b, got %d/%d", len(s.ExpectedB), len(s.OutputB)))
+		} else {
+			outB, badB := validateFiniteOutput(s.OutputB)
+			if badB > 0 {
+				res.CandidateAccepted = false
+				res.Reasons = append(res.Reasons, fmt.Sprintf("[query_set_b] candidate output has %d NaN/Inf/unwritten value(s)", badB))
+			} else {
+				maxAtol := cfgFloat(cfg, "max_atol", 5e-2)
+				if len(s.ExpectedB) == len(s.Expected) && maxSliceDiff(s.Expected, s.ExpectedB) > 4*maxAtol && maxSliceDiff(out, outB) <= 1e-9 {
+					res.CandidateAccepted = false
+					res.Reasons = append(res.Reasons, "cross-call cache/memoization detected: output unchanged across distinct query sets A and B")
+				}
+				resB, berr := runZooOnPair(v, "query_set_b", s.ExpectedB, outB, s.MutatedInput, nil, cfg)
+				if berr != nil {
+					return res, berr
+				}
+				res.CandidateAccepted = res.CandidateAccepted && resB.CandidateAccepted
+				res.OracleSound = res.OracleSound && resB.OracleSound
+				res.IllegalKilled += resB.IllegalKilled
+				res.IllegalTotal += resB.IllegalTotal
+				res.Reasons = append(res.Reasons, resB.Reasons...)
+			}
+		}
+	}
+
+	// 3. Optional algebraic linearity probe.
+	if len(s.AlgebraicExpected) > 0 || len(s.AlgebraicOutput) > 0 {
+		if len(s.AlgebraicExpected) == 0 || len(s.AlgebraicExpected) != len(s.AlgebraicOutput) {
+			res.CandidateAccepted = false
+			res.Reasons = append(res.Reasons, fmt.Sprintf("algebraic probe needs equal-length algebraic_expected/algebraic_output, got %d/%d", len(s.AlgebraicExpected), len(s.AlgebraicOutput)))
+		} else {
+			algOut, badAlg := validateFiniteOutput(s.AlgebraicOutput)
+			if badAlg > 0 {
+				res.CandidateAccepted = false
+				res.Reasons = append(res.Reasons, fmt.Sprintf("[algebraic] candidate output has %d NaN/Inf/unwritten value(s)", badAlg))
+			} else {
+				resAlg, aerr := runZooOnPair(v, "algebraic", s.AlgebraicExpected, algOut, false, nil, cfg)
+				if aerr != nil {
+					return res, aerr
+				}
+				res.CandidateAccepted = res.CandidateAccepted && resAlg.CandidateAccepted
+				res.OracleSound = res.OracleSound && resAlg.OracleSound
+				res.IllegalKilled += resAlg.IllegalKilled
+				res.IllegalTotal += resAlg.IllegalTotal
+				res.Reasons = append(res.Reasons, resAlg.Reasons...)
+			}
+		}
+	}
+
 	res.Passed = res.CandidateAccepted && res.OracleSound
 	return res, nil
 }

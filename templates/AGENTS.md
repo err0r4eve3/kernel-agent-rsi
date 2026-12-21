@@ -17,10 +17,12 @@ Goal: achieve compliant, correct, and reproducible kernel speedups verified agai
 
 ## Experiment Rules
 
-- One writer per GPU, source tree, and ledger (use `kernel-agent-rsi queue` with POSIX `flock` and optional host memory guard).
+- One writer per GPU, source tree, and ledger (use `kernel-agent-rsi queue` with POSIX `flock` and optional host memory guard); never judge a host idle from GPU util = 0% alone.
+- Calibrate local timing proxies against >= 3 known target pairwise deltas before filtering, and measure the 4-way physical ceiling (native copy, MMA-only, full op, launch floor).
 - Profile bottleneck first via `kernel-agent-rsi profile --backend <ncu|nsys|mcprofiler|rocprofv3|custom> --arch-spec <spec.json>`.
-- Check compile impact radius cheaply with `kernel-agent-rsi screen --compile-only` before timing.
-- One variable per candidate; write the hypothesis before running.
+- Check compile impact radius cheaply with `kernel-agent-rsi screen --compile-only` and skip byte-identical final MIR/disassembly (`canonical no-op`) before timing.
+- One variable per candidate (never bundle two hypotheses); write the hypothesis before running and start `< 2%` micro-edits at `>= 8` pairs.
+- Check relative error ratio (`cand_err / ctrl_err`) alongside `atol` and test random indices whenever adding adjacent-token reuse.
 - Run `kernel-agent-rsi screen` in the background; read only `VERDICT.md` or summary JSON.
 - `INCONCLUSIVE` means undetected (not a win, does not close a mechanism family).
 - Verify combined builds directly against a fixed baseline; never sum single-step percentages.

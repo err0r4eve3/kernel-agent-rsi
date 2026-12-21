@@ -6,42 +6,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func runIsolated(ctx context.Context, argv []string) (stdout, stderr []byte, err error) {
-	if len(argv) == 0 {
-		return nil, nil, fmt.Errorf("empty command")
-	}
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case werr := <-done:
-		return outBuf.Bytes(), errBuf.Bytes(), werr
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Process.Kill()
-		}
-		<-done
-		return outBuf.Bytes(), errBuf.Bytes(), fmt.Errorf("profiler timed out/canceled: %w", ctx.Err())
-	}
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv})
+	return res.Stdout, res.Stderr, err
 }
 
 func parseOffline(backend, path string) (RawProfile, error) {
@@ -76,7 +53,10 @@ func parseOffline(backend, path string) (RawProfile, error) {
 
 func captureLive(cfg RunConfig) (RawProfile, error) {
 	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
-		if grep := adapter.CheckHostGuard(*cfg.HostGuard); !grep.Passed {
+		if grep := probe.CheckHost(probe.HostConfig{
+			MinFreeMemMB:     cfg.HostGuard.MinFreeMemMB,
+			MaxRunnableProcs: cfg.HostGuard.MaxRunnableProcs,
+		}); !grep.Passed() {
 			return RawProfile{}, fmt.Errorf("host guard blocked profiler run: %s", strings.Join(grep.Reasons, "; "))
 		}
 	}
@@ -246,4 +226,49 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 		}
 	}
 	return rep, nil
+}
+
+// NewProfilerProbe wraps a profiler RunConfig as a canonical L0 probe.Probe.
+func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
+	if id == "" {
+		id = "profiler-" + strings.ToLower(strings.TrimSpace(cfg.Backend))
+	}
+	return probe.NewFuncProbe(id, probe.KindProfiler, func(_ context.Context) probe.Report {
+		rep, err := Run(cfg)
+		if err != nil {
+			return probe.Report{
+				ProbeID:  id,
+				Kind:     probe.KindProfiler,
+				Status:   probe.StatusFail,
+				Coverage: probe.CoveragePartial,
+				Reasons:  []string{err.Error()},
+			}
+		}
+		metrics := map[string]any{
+			"backend":          rep.Backend,
+			"kernels_analyzed": rep.Coverage.KernelsAnalyzed,
+			"overall_coverage": rep.Coverage.Overall,
+		}
+		if len(rep.Kernels) > 0 {
+			metrics["primary_kernel"] = rep.Kernels[0].Name
+			metrics["primary_bottleneck"] = rep.Kernels[0].Bottleneck
+		}
+		status := probe.StatusPass
+		if len(rep.Warnings) > 0 {
+			status = probe.StatusWarn
+		}
+		cov := probe.CoverageComplete
+		if rep.Coverage.Overall != "complete" {
+			cov = probe.CoveragePartial
+		}
+		return probe.Report{
+			ProbeID:     id,
+			Kind:        probe.KindProfiler,
+			Status:      status,
+			Coverage:    cov,
+			Metrics:     metrics,
+			Reasons:     rep.Warnings,
+			ArtifactRef: rep.EpisodeID,
+		}
+	})
 }

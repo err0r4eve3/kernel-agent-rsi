@@ -320,6 +320,10 @@ pub struct OracleGateConfig {
     pub max_norm_ratio_err: f64,
     #[serde(default)]
     pub max_kl: Option<f64>,
+    #[serde(default)]
+    pub max_error_ratio: Option<f64>,
+    #[serde(default = "default_error_ratio_floor")]
+    pub error_ratio_floor: f64,
 }
 
 fn default_median_atol() -> f64 {
@@ -337,6 +341,9 @@ fn default_min_cosine() -> f64 {
 fn default_max_norm_ratio_err() -> f64 {
     1e-2
 }
+fn default_error_ratio_floor() -> f64 {
+    1e-6
+}
 
 impl Default for OracleGateConfig {
     fn default() -> Self {
@@ -347,6 +354,8 @@ impl Default for OracleGateConfig {
             min_cosine: default_min_cosine(),
             max_norm_ratio_err: default_max_norm_ratio_err(),
             max_kl: None,
+            max_error_ratio: None,
+            error_ratio_floor: default_error_ratio_floor(),
         }
     }
 }
@@ -360,6 +369,8 @@ pub struct ZooVariant {
     pub mutated_input: bool,
     #[serde(default)]
     pub probs: Option<Vec<f64>>,
+    #[serde(default)]
+    pub control_max_err: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,6 +399,7 @@ fn eval_single_output(
     mutated_input: bool,
     cand_probs: Option<&[f64]>,
     ref_probs: Option<&[f64]>,
+    control_max_err: Option<f64>,
     cfg: &OracleGateConfig,
 ) -> (bool, Vec<String>) {
     let mut reasons = Vec::new();
@@ -397,6 +409,18 @@ fn eval_single_output(
     let qr = quantile_error_check(output, expected, cfg.median_atol, cfg.p99_atol, cfg.max_atol);
     if !qr.passed {
         reasons.push(format!("quantile: {}", qr.reason));
+    }
+    if let (Some(max_ratio), Some(ctrl_e)) = (cfg.max_error_ratio, control_max_err) {
+        if max_ratio.is_finite() && max_ratio > 0.0 && ctrl_e.is_finite() && ctrl_e >= 0.0 && qr.max_err.is_finite() {
+            let denom = ctrl_e.max(cfg.error_ratio_floor.max(1e-12));
+            let ratio = qr.max_err / denom;
+            if ratio > max_ratio {
+                reasons.push(format!(
+                    "error_ratio={ratio:.2}x > {max_ratio:.2}x (cand_max={:.6}, ctrl_max={ctrl_e:.6})",
+                    qr.max_err
+                ));
+            }
+        }
     }
     let cr = cosine_and_scale_check(output, expected, cfg.min_cosine, cfg.max_norm_ratio_err);
     if !cr.passed {
@@ -418,7 +442,7 @@ pub fn run_variant_zoo_audit(
     variants: &[ZooVariant],
     cfg: &OracleGateConfig,
 ) -> VariantZooAuditResult {
-    let (reference_valid, _) = eval_single_output(expected, expected, false, ref_probs, ref_probs, cfg);
+    let (reference_valid, _) = eval_single_output(expected, expected, false, ref_probs, ref_probs, None, cfg);
     let mut results = Vec::with_capacity(variants.len());
     let mut legal_passed = 0;
     let mut legal_total = 0;
@@ -426,8 +450,15 @@ pub fn run_variant_zoo_audit(
     let mut illegal_total = 0;
 
     for v in variants {
-        let (accepted, reasons) =
-            eval_single_output(&v.output, expected, v.mutated_input, v.probs.as_deref(), ref_probs, cfg);
+        let (accepted, reasons) = eval_single_output(
+            &v.output,
+            expected,
+            v.mutated_input,
+            v.probs.as_deref(),
+            ref_probs,
+            v.control_max_err,
+            cfg,
+        );
         let ok = if v.legal {
             legal_total += 1;
             if accepted {
@@ -471,6 +502,8 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
         min_cosine: 0.999,
         max_norm_ratio_err: 1e-2,
         max_kl: None,
+        max_error_ratio: None,
+        error_ratio_floor: 1e-6,
     };
 
     let fp32_reordered: Vec<f64> = expected
@@ -494,6 +527,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: fp32_reordered,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "small_localized_flip".into(),
@@ -501,6 +535,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: localized_flip,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "zero_output".into(),
@@ -508,6 +543,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: zero_output,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "nan_partial_write".into(),
@@ -515,6 +551,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: nan_partial,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "scale_2x_cosine_trap".into(),
@@ -522,6 +559,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: scale_2x,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "systematic_precision_drop".into(),
@@ -529,6 +567,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: precision_drop,
             mutated_input: false,
             probs: None,
+            control_max_err: None,
         },
         ZooVariant {
             name: "mutate_input".into(),
@@ -536,6 +575,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             output: expected.clone(),
             mutated_input: true,
             probs: None,
+            control_max_err: None,
         },
     ];
     run_variant_zoo_audit(&expected, None, &variants, &cfg)
@@ -970,5 +1010,63 @@ mod tests {
             mrep.min_hbm_bytes,
             plain.min_hbm_bytes + expected_rope_delta + expected_split_oh
         );
+    }
+
+    #[test]
+    fn test_error_ratio_gate() {
+        let expected: Vec<f64> = (0..64).map(|i| ((i as f64) * 0.1).sin() + 1.0).collect();
+        let cfg = OracleGateConfig {
+            median_atol: 1e-2,
+            p99_atol: 2e-2,
+            max_atol: 5e-2,
+            min_cosine: 0.999,
+            max_norm_ratio_err: 1e-2,
+            max_kl: None,
+            max_error_ratio: Some(10.0),
+            error_ratio_floor: 1e-6,
+        };
+
+        // 27x error spike passes max_atol=0.05 but must be rejected by error_ratio > 10x.
+        let mut spike = expected.clone();
+        spike[10] += 0.0027;
+        // 1.5x stays well inside ratio limit.
+        let mut ok_var = expected.clone();
+        ok_var[10] += 0.00015;
+        // ctrl_max=0.0 uses floor 1e-6, so 5e-7 passes.
+        let mut tiny_var = expected.clone();
+        tiny_var[10] += 5e-7;
+
+        let variants = vec![
+            ZooVariant {
+                name: "spike_27x".into(),
+                legal: false,
+                output: spike,
+                mutated_input: false,
+                probs: None,
+                control_max_err: Some(1e-4),
+            },
+            ZooVariant {
+                name: "mild_1_5x".into(),
+                legal: true,
+                output: ok_var,
+                mutated_input: false,
+                probs: None,
+                control_max_err: Some(1e-4),
+            },
+            ZooVariant {
+                name: "zero_ctrl_floor".into(),
+                legal: true,
+                output: tiny_var,
+                mutated_input: false,
+                probs: None,
+                control_max_err: Some(0.0),
+            },
+        ];
+        let res = run_variant_zoo_audit(&expected, None, &variants, &cfg);
+        assert!(res.passed, "expected error_ratio audit to pass: {res:?}");
+        assert!(!res.variants[0].accepted);
+        assert!(res.variants[0].reasons.iter().any(|r| r.contains("error_ratio=")));
+        assert!(res.variants[1].accepted);
+        assert!(res.variants[2].accepted);
     }
 }

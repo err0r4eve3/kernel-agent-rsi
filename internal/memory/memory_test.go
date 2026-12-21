@@ -244,3 +244,183 @@ func TestNonDestructiveRegrade(t *testing.T) {
 		t.Fatalf("Regrade mutated L2 episodes.jsonl!")
 	}
 }
+
+func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
+	st, _ := openTestStore(t)
+
+	if st.DreamOnlyNotes() {
+		t.Fatalf("expected default DreamOnlyNotes=false")
+	}
+	if err := st.SetPolicy(Policy{NoteWriter: "dream"}); err != nil {
+		t.Fatalf("SetPolicy: %v", err)
+	}
+	if !st.DreamOnlyNotes() {
+		t.Fatalf("expected DreamOnlyNotes=true after SetPolicy")
+	}
+
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "ep-valid",
+		Verdict: "GAIN",
+		Summary: "Vectorized float4 load improved bandwidth by 15%",
+	}); err != nil {
+		t.Fatalf("AppendEpisode: %v", err)
+	}
+
+	// Simulate an out-of-band direct file write bypassing WriteNote.
+	bypassPath := filepath.Join(st.notesDir(), "bypass-bad.md")
+	badContent := "---\nverified: 2026-12-22\nsources:\n  - ep-does-not-exist\n---\n# BypassBad\nUnverified claim bypassbadtoken.\n"
+	if err := os.WriteFile(bypassPath, []byte(badContent), 0o644); err != nil {
+		t.Fatalf("WriteFile bypass: %v", err)
+	}
+
+	hits, err := st.Recall("bypassbadtoken", 5)
+	if err != nil {
+		t.Fatalf("Recall: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected quarantined note excluded from Recall, got %+v", hits)
+	}
+	if _, statErr := os.Stat(bypassPath); statErr != nil {
+		t.Fatalf("quarantined note must stay on disk, stat err=%v", statErr)
+	}
+	if q := st.QuarantinedNotes(); len(q["bypass-bad.md"]) == 0 {
+		t.Fatalf("expected bypass-bad.md in QuarantinedNotes, got %+v", q)
+	}
+	l0, _, err := st.RebuildL0Index(20)
+	if err != nil {
+		t.Fatalf("RebuildL0Index: %v", err)
+	}
+	if strings.Contains(l0, "bypass-bad.md") {
+		t.Fatalf("expected quarantined note excluded from index.md, got %q", l0)
+	}
+
+	// Repair the file on disk and verify automatic recovery into Recall and index.md.
+	fixedContent := "---\nverified: 2026-12-22\nsources:\n  - ep-valid\n---\n# BypassFixed\nVectorized float4 load bypassbadtoken recovered.\n"
+	if err := os.WriteFile(bypassPath, []byte(fixedContent), 0o644); err != nil {
+		t.Fatalf("WriteFile fixed: %v", err)
+	}
+	hits, err = st.Recall("bypassbadtoken", 5)
+	if err != nil || len(hits) == 0 || hits[0].ID != "bypass-bad.md" {
+		t.Fatalf("expected repaired note recovered in Recall, got hits=%+v err=%v", hits, err)
+	}
+	if q := st.QuarantinedNotes(); len(q) != 0 {
+		t.Fatalf("expected QuarantinedNotes empty after repair, got %+v", q)
+	}
+	l0, _, err = st.RebuildL0Index(20)
+	if err != nil || !strings.Contains(l0, "bypass-bad.md") {
+		t.Fatalf("expected repaired note included in index.md, got %q err=%v", l0, err)
+	}
+}
+
+func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
+	st, _ := openTestStore(t)
+
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "ep-kern",
+		Verdict: "GAIN",
+		Summary: "Tile prefetch reduced cold latency",
+	}); err != nil {
+		t.Fatalf("AppendEpisode ep-kern: %v", err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "ep-web",
+		Kind:    "tool_output",
+		Summary: "external doc lookup",
+		Content: "tool: WebFetch\nFlashMLA warp64 splitkv guidance",
+	}); err != nil {
+		t.Fatalf("AppendEpisode ep-web: %v", err)
+	}
+
+	// ML11: cited source exists but shares no key term with note body.
+	unrelated := "---\nverified: 2026-12-22\nsources:\n  - ep-kern\n---\n# Register Occupancy\nUnrelated paragraph about spilling registers.\n"
+	rep, err := st.WriteNote("unrelated-note", unrelated, verify.MemoryLintConfig{})
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected ML11 warning-only write success, got rep=%+v err=%v", rep, err)
+	}
+	if !hasRule(rep.Diagnostics, RuleSourceSupport) {
+		t.Fatalf("expected ML11 diagnostic, got %+v", rep.Diagnostics)
+	}
+
+	// ML12: duplicate normalized title with existing active note.
+	dup := "---\nverified: 2026-12-22\nsources:\n  - ep-kern\n---\n# register-occupancy!\nTile prefetch reduced cold latency.\n"
+	rep, err = st.WriteNote("dup-note", dup, verify.MemoryLintConfig{})
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected ML12 warning-only write success, got rep=%+v err=%v", rep, err)
+	}
+	if !hasRule(rep.Diagnostics, RuleDuplicateTopic) {
+		t.Fatalf("expected ML12 diagnostic, got %+v", rep.Diagnostics)
+	}
+
+	// ML13: all sources are external tool_output (WebFetch) -> warning, searchable, excluded from index.md.
+	tainted := "---\nverified: 2026-12-22\nsources:\n  - ep-web\n---\n# Warp64 SplitKV\nFlashMLA warp64 splitkv guidance from external web.\n"
+	rep, err = st.WriteNote("tainted-note", tainted, verify.MemoryLintConfig{})
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected ML13 warning-only write success, got rep=%+v err=%v", rep, err)
+	}
+	if !hasRule(rep.Diagnostics, RuleSourceTaint) {
+		t.Fatalf("expected ML13 diagnostic, got %+v", rep.Diagnostics)
+	}
+	hits, err := st.Recall("warp64 splitkv", 5)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("expected tainted note still searchable via Recall, got %+v err=%v", hits, err)
+	}
+	l0, _, err := st.RebuildL0Index(20)
+	if err != nil {
+		t.Fatalf("RebuildL0Index: %v", err)
+	}
+	if strings.Contains(l0, "tainted-note.md") {
+		t.Fatalf("expected tainted note excluded from index.md, got %q", l0)
+	}
+	if !strings.Contains(l0, "unrelated-note.md") {
+		t.Fatalf("expected non-tainted note included in index.md, got %q", l0)
+	}
+}
+
+func TestChineseThreeTierRecall(t *testing.T) {
+	st, _ := openTestStore(t)
+
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "zh-target",
+		Verdict: "GAIN",
+		Summary: "寄存器溢出问题通过减少循环展开次数解决",
+	}); err != nil {
+		t.Fatalf("append zh-target: %v", err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "zh-noise",
+		Verdict: "CONTROL_ONLY",
+		Summary: "关于线性代数的普通说明文件",
+	}); err != nil {
+		t.Fatalf("append zh-noise: %v", err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:      "zh-partial",
+		Verdict: "INCONCLUSIVE",
+		Summary: "本次测试先记录解决思路",
+	}); err != nil {
+		t.Fatalf("append zh-partial: %v", err)
+	}
+
+	// Unspaced Chinese sentence with particles ("怎么", "的") triggers Tier 2 loose AND (+ OR top-up).
+	hits, err := st.Recall("寄存器溢出怎么解决的", 5)
+	if err != nil {
+		t.Fatalf("Recall sentence: %v", err)
+	}
+	if len(hits) == 0 || hits[0].ID != "zh-target" {
+		t.Fatalf("expected zh-target ranked first, got %+v", hits)
+	}
+	for _, h := range hits {
+		if h.ID == "zh-noise" {
+			t.Fatalf("noise doc sharing only particle '的' must not match: %+v", hits)
+		}
+	}
+
+	// Short 2-rune query "性能" must NOT degrade to single rune "性" matching "线性".
+	perfHits, err := st.Recall("性能", 5)
+	if err != nil {
+		t.Fatalf("Recall 性能: %v", err)
+	}
+	if len(perfHits) != 0 {
+		t.Fatalf("expected no match for 性能 against 线性, got %+v", perfHits)
+	}
+}

@@ -1,0 +1,194 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+const testWarp64Kernel = `// KARSI-PROTECTED-BEGIN
+constexpr float kAtol = 1e-3f;
+// KARSI-PROTECTED-END
+
+// KARSI-EDITABLE-BEGIN
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    val += __shfl_xor_sync(0xffffffff, val, 16);
+    val += __shfl_xor_sync(0xffffffff, val, 8);
+    val += __shfl_xor_sync(0xffffffff, val, 4);
+    val += __shfl_xor_sync(0xffffffff, val, 2);
+    val += __shfl_xor_sync(0xffffffff, val, 1);
+    return val;
+}
+// KARSI-EDITABLE-END
+`
+
+func TestLintAndCheckPatchMatchesAndGuards(t *testing.T) {
+	// 1. Exact match passes without verifier.
+	res := LintAndCheckPatch(nil, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Edits: []patch.EditOp{{
+			Search:  "val += __shfl_xor_sync(0xffffffff, val, 16);",
+			Replace: "val += __shfl_xor_sync(0xffffffffffffffffULL, val, 32);\n    val += __shfl_xor_sync(0xffffffffffffffffULL, val, 16);",
+		}},
+	})
+	if !res.OK || !res.ExactOK || !res.WSOK || !res.ProtectedOK || !res.DelimiterOK {
+		t.Fatalf("expected exact patch OK, got %+v", res)
+	}
+
+	// 2. Whitespace-tolerant match sets ExactOK=false, WSOK=true, OK=true.
+	wsRes := LintAndCheckPatch(nil, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Edits: []patch.EditOp{{
+			Search:  "      val += __shfl_xor_sync(0xffffffff, val, 16);",
+			Replace: "    val += __shfl_xor_sync(0xffffffffffffffffULL, val, 16);",
+		}},
+	})
+	if !wsRes.OK || wsRes.ExactOK || !wsRes.WSOK {
+		t.Fatalf("expected ws-tolerant match OK with ExactOK=false, got %+v", wsRes)
+	}
+
+	// 3. Missing search target returns NearestSnippet.
+	miss := LintAndCheckPatch(nil, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Edits: []patch.EditOp{{
+			Search:  "val += __shfl_xor_sync(0xffff0000, val, 99);",
+			Replace: "val = 0;",
+		}},
+	})
+	if miss.OK || miss.WSOK || !strings.Contains(miss.NearestSnippet, "__shfl_xor_sync") {
+		t.Fatalf("expected mismatch with NearestSnippet, got %+v", miss)
+	}
+
+	// 4. Protected region edit must be rejected.
+	prot := LintAndCheckPatch(nil, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Edits: []patch.EditOp{{
+			Search:  "constexpr float kAtol = 1e-3f;",
+			Replace: "constexpr float kAtol = 1.0f;",
+		}},
+	})
+	if prot.OK || prot.ProtectedOK {
+		t.Fatalf("expected protected edit rejected, got %+v", prot)
+	}
+
+	// 5. Delimiter imbalance must be caught.
+	badDelim := LintAndCheckPatch(nil, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Edits: []patch.EditOp{{
+			Search:  "return val;",
+			Replace: "return (val;",
+		}},
+	})
+	if badDelim.OK || badDelim.DelimiterOK {
+		t.Fatalf("expected delimiter imbalance rejected, got %+v", badDelim)
+	}
+}
+
+func TestLintAndCheckPatchRealVerifierWarp64(t *testing.T) {
+	bin, err := verify.DiscoverBinary("")
+	if err != nil {
+		t.Skipf("karsi-verify binary unavailable: %v", err)
+	}
+	v, err := verify.NewClient(bin)
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer v.Close()
+
+	w64 := uint64(64)
+	policy := &verify.PreflightPolicy{TargetWarpSize: &w64, StrictPortability: true}
+
+	// Still has 32-lane mask + missing offset=32 -> must fail lint with KP11/KP12.
+	bad := LintAndCheckPatch(v, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Policy:       policy,
+		Edits: []patch.EditOp{{
+			Search:  "return val;",
+			Replace: "return val + 0.0f;",
+		}},
+	})
+	if bad.OK || bad.LintPassed || bad.ErrorCount < 2 {
+		t.Fatalf("expected warp64 lint failure, got %+v", bad)
+	}
+
+	// Full warp64 fix -> 0 errors.
+	fixed := LintAndCheckPatch(v, LintPatchRequest{
+		ParentSource: testWarp64Kernel,
+		FilePath:     "k.cu",
+		Policy:       policy,
+		Edits: []patch.EditOp{{
+			Search: `    val += __shfl_xor_sync(0xffffffff, val, 16);
+    val += __shfl_xor_sync(0xffffffff, val, 8);
+    val += __shfl_xor_sync(0xffffffff, val, 4);
+    val += __shfl_xor_sync(0xffffffff, val, 2);
+    val += __shfl_xor_sync(0xffffffff, val, 1);`,
+			Replace: `    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(~0ULL, val, offset);
+    }`,
+		}},
+	})
+	if !fixed.OK || !fixed.LintPassed || fixed.ErrorCount != 0 {
+		t.Fatalf("expected warp64 fix to pass lint, got %+v", fixed)
+	}
+}
+
+func TestRegistrySchemasAndDispatch(t *testing.T) {
+	tracker := &SessionTracker{}
+	reg := NewBuiltinRegistry(BuiltinConfig{
+		SourceProvider: func() SourceSnapshot {
+			return SourceSnapshot{ParentSource: testWarp64Kernel, FilePath: "k.cu"}
+		},
+		OnPatchChecked: tracker.Record,
+	})
+	if len(reg.OpenAITools("lint_and_check_patch", "code_slice")) != 2 {
+		t.Fatalf("expected 2 OpenAI tools exported")
+	}
+	if len(reg.MCPTools()) < 3 {
+		t.Fatalf("expected >=3 MCP tools exported")
+	}
+
+	res := reg.Dispatch(context.Background(), "lint_and_check_patch", json.RawMessage(`{"edits":[{"search":"return val;","replace":"return val;"}]}`))
+	if !res.OK {
+		t.Fatalf("dispatch lint_and_check_patch failed: %+v", res)
+	}
+	calls, passed, _, _, _ := tracker.Snapshot()
+	if calls != 1 || !passed {
+		t.Fatalf("expected tracker calls=1 passed=true, got %d %v", calls, passed)
+	}
+
+	sres := reg.Dispatch(context.Background(), "code_slice", json.RawMessage(`{"symbol":"warp_reduce_sum","max_bytes":1200}`))
+	if !sres.OK || !strings.Contains(sres.RawJSON, "warp_reduce_sum") {
+		t.Fatalf("dispatch code_slice failed: %+v", sres)
+	}
+}
+
+func TestLowerTriangularImports(t *testing.T) {
+	out, err := exec.Command("go", "list", "-f", "{{.Imports}}", ".").Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	imports := string(out)
+	for _, forbidden := range []string{
+		"internal/gateway",
+		"internal/orchestrate",
+		"internal/search",
+		"internal/relay",
+		"internal/mcp",
+		"/cmd/",
+	} {
+		if strings.Contains(imports, forbidden) {
+			t.Fatalf("L1 internal/tools must not import %s (imports: %s)", forbidden, imports)
+		}
+	}
+}

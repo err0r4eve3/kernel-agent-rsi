@@ -149,10 +149,6 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	if horizon <= 0 {
 		horizon = 3
 	}
-	base, apiKey, model, err := p.resolveEndpoint()
-	if err != nil {
-		return ExecutionPlan{}, err
-	}
 	var msgs []ChatMessage
 	if len(req.Messages) > 0 {
 		msgs = req.Messages
@@ -182,24 +178,20 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 		}
 	}
 
-	temp := 0.3
-	if p.Temperature != nil {
-		temp = *p.Temperature
+	base, model := p.resolveEndpoint()
+	_ = base
+	_ = model
+	fbBudget := p.ThinkingBudget
+	if fbBudget < 4096 {
+		fbBudget = 4096
 	}
-	payload := p.buildPayloadMessages(base, model, msgs, temp, false, false)
-	raw, err := p.executePayloadWithRetry(ctx, base, apiKey, payload)
+	raw, err := p.chatThroughGateway(ctx, msgs, false, fbBudget)
 	if err != nil {
 		return ExecutionPlan{}, err
 	}
 	plan, perr := ParseExecutionPlan(raw.content)
 	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
-		fbPayload := p.buildPayloadMessages(base, model, msgs, temp, false, true)
-		fbBudget := p.ThinkingBudget
-		if fbBudget < 4096 {
-			fbBudget = 4096
-		}
-		fbPayload["max_tokens"] = fbBudget
-		if raw2, err2 := p.executePayloadWithRetry(ctx, base, apiKey, fbPayload); err2 == nil {
+		if raw2, err2 := p.chatThroughGateway(ctx, msgs, true, fbBudget); err2 == nil {
 			raw2.promptTok += raw.promptTok
 			raw2.cachedTok += raw.cachedTok
 			raw2.compTok += raw.compTok

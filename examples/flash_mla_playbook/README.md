@@ -2,6 +2,20 @@
 
 This playbook configures `kernel-agent-rsi` so a **very slow self-hosted OpenAI-compatible LLM** (e.g. 5–15 tok/s behind vLLM/SGLang) gets maximum verified speedup per LLM call on FlashMLA / FlashAttention / DSA sparse attention kernels.
 
+## 0. Day-0 Preflight & Campaign Checklist (Lessons Learned)
+
+Complete these checks before launching a long loop on C600/MACA or any target GPU (full summary in [docs/campaign-lessons-flash-c600.md](../../docs/campaign-lessons-flash-c600.md)):
+
+1. **Four-way physical ceiling decomposition**: Measure (a) framework-native DRAM copy bandwidth, (b) MMA-only throughput with tiles staged once, (c) full end-to-end operator latency, and (d) single-CTA launch floor. Never treat one hand-written copy kernel as the hardware ceiling.
+2. **3-anchor local proxy calibration**: Before filtering with cold-flush, warm, or contention proxies, verify the proxy preserves ranking across at least 3 known target-environment pairwise deltas. Discard proxies that invert order.
+3. **Single-source sweep & ablation bound first**: Run `sweep-spec.json` knobs before hand-writing structural kernels, and estimate phase ablation upside before investing in new kernel families.
+4. **High-leverage C600/MACA levers**:
+   - Check LDS residency redline first (keep per-CTA LDS within half the CU budget to retain 2-CTA residency; diagnose slow fusions by buffer count).
+   - Try `R=2` output reuse sharing one KV staging buffer when single-tile geometry saturates LDS (watch register spill at `R=4`).
+   - Test direct register-fragment loads for aligned `Q`/`V`, branchless clamp + `-inf` score masking for sparse/tail indices (prevents guarded-load serialization), and align `blockIdx.x` (fast axis) with L2-shared tiles.
+5. **Direct baseline stacking & error-ratio gate**: Compose one local delta at a time, re-measure stacked builds directly against the fixed baseline (both orders + A/A), check `cand_err / ctrl_err` alongside `atol`, test both contiguous and random indices, and start `< 2%` micro-edits at `>= 8` pairs.
+6. **Host-idle safety**: Never treat GPU util = 0% alone as idle; enforce `flock` plus host memory and runnable-process checks, and reconnect remote watchers until artifact collection finishes.
+
 ## 1. Check Analytical Headroom (FP8 NoPE + BF16 RoPE + Split-KV + Waves)
 
 ```bash

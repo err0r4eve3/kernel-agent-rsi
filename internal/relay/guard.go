@@ -85,6 +85,49 @@ func CheckProposal(parent string, resp search.ProposalResponse, cfg GuardConfig)
 	return v
 }
 
+// findSpan locates search inside parent, trying verbatim first and then falling
+// back to line-wise whitespace-normalized matching so indentation drift in a
+// weak model's proposal still gets checked against protected/editable regions.
+func findSpan(parent, search string) (span, bool) {
+	if pos := strings.Index(parent, search); pos >= 0 {
+		return span{pos, pos + len(search)}, true
+	}
+	normLine := func(s string) string {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	sLines := strings.Split(strings.TrimSpace(search), "\n")
+	if len(sLines) == 0 {
+		return span{}, false
+	}
+	normSearch := make([]string, len(sLines))
+	for i, l := range sLines {
+		normSearch[i] = normLine(l)
+	}
+	pLines := strings.Split(parent, "\n")
+	offsets := make([]int, len(pLines))
+	off := 0
+	for i, l := range pLines {
+		offsets[i] = off
+		off += len(l) + 1
+	}
+	for i := 0; i+len(normSearch) <= len(pLines); i++ {
+		matched := true
+		for j := range normSearch {
+			if normLine(pLines[i+j]) != normSearch[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			start := offsets[i]
+			last := i + len(normSearch) - 1
+			end := offsets[last] + len(pLines[last])
+			return span{start, end}, true
+		}
+	}
+	return span{}, false
+}
+
 func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*regexp.Regexp, v *[]string, prefix string) {
 	add := func(format string, args ...any) { *v = append(*v, prefix+fmt.Sprintf(format, args...)) }
 	if strings.TrimSpace(r.CandidateSource) != "" && !cfg.AllowWholeFile {
@@ -102,12 +145,11 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 			add("edit %d: empty search text", i+1)
 			continue
 		}
-		pos := strings.Index(parent, e.Search)
-		if pos < 0 {
-			add("edit %d: search text not found verbatim in parent source (copy it exactly, including whitespace)", i+1)
+		sp, ok := findSpan(parent, e.Search)
+		if !ok {
+			add("edit %d: search text not found in parent source (verbatim or whitespace-normalized)", i+1)
 			continue
 		}
-		sp := span{pos, pos + len(e.Search)}
 		for _, p := range protected {
 			if sp.start < p.end && p.start < sp.end {
 				add("edit %d: touches a %s region", i+1, ProtectedBegin)

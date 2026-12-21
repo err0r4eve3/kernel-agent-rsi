@@ -50,3 +50,11 @@ Every recurring failure was promoted to the highest tier that can enforce it:
 ## Hard Rule for Evaluator Changes
 
 Evaluator changes may only **preserve or tighten** correctness and measurement criteria. Any change that relaxes a threshold, skips a check, or widens an exemption requires explicit human approval and a recorded reason.
+
+## Additional Guardrails from Campaign Retrospectives
+
+See [campaign-lessons-flash-c600.md](campaign-lessons-flash-c600.md) for the full C500-to-C600 FlashMLA/DSA lessons digest and external toolchain matrix. Three high-frequency checks beyond the 7 incidents above:
+
+- **Relative error-ratio check (`cand_err / ctrl_err`)**: Passing `max_abs < atol` is insufficient; flag candidates whose error jumps sharply relative to control (e.g. 27x on a half-Q skipped-read bug).
+- **Day-0 3-anchor local proxy calibration**: Validate every local timing proxy against at least 3 known target-environment pairwise deltas before using it to filter candidates.
+- **Final MIR canonical no-op gate**: Reject source edits or compiler flags that normalize to a byte-identical final machine instruction sequence before spending GPU time.

@@ -2,13 +2,18 @@ package mcp
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -16,6 +21,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -26,6 +32,45 @@ type Server struct {
 	Queue    *queue.Queue
 	Adapter  *adapter.Runner
 	KBDir    string
+	// Roots limits which files/directories code_outline and code_slice may read.
+	// Empty means the server's working directory at call time.
+	Roots []string
+}
+
+// resolveReadPath returns the absolute, symlink-resolved path if it lies inside an allowed root.
+func (s *Server) resolveReadPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	roots := s.Roots
+	if len(roots) == 0 {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		roots = []string{wd}
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range roots {
+		ra, err := filepath.Abs(r)
+		if err != nil {
+			continue
+		}
+		if rr, err := filepath.EvalSymlinks(ra); err == nil {
+			ra = rr
+		}
+		if rel, err := filepath.Rel(ra, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return real, nil
+		}
+	}
+	return "", fmt.Errorf("path %q is outside the allowed roots %v", p, roots)
 }
 
 type rpcRequest struct {
@@ -48,7 +93,12 @@ type rpcError struct {
 }
 
 func (s *Server) toolDefs() []map[string]any {
-	return []map[string]any{
+	dreamOnly := s.Memory != nil && s.Memory.DreamOnlyNotes()
+	appendDesc := "Append an immutable L2 episode record (redacted and SHA-256 hashed)."
+	if dreamOnly {
+		appendDesc += " Store policy note_writer=dream is active: direct note_write is disabled; append facts or lessons with kind \"remember\" for offline dream consolidation."
+	}
+	defs := []map[string]any{
 		{
 			"name":        "recall",
 			"description": "Search L1 notes and L2 episodes with verbatim provenance excerpts.",
@@ -62,6 +112,24 @@ func (s *Server) toolDefs() []map[string]any {
 			},
 		},
 		{
+			"name":        "episode_append",
+			"description": appendDesc,
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":      map[string]any{"type": "string", "description": "optional episode id; auto-generated if empty"},
+					"kind":    map[string]any{"type": "string", "description": "experiment | remember | incident | tool_output | benchmark"},
+					"family":  map[string]any{"type": "string"},
+					"verdict": map[string]any{"type": "string"},
+					"summary": map[string]any{"type": "string"},
+					"content": map[string]any{"type": "string"},
+				},
+				"required": []string{"summary"},
+			},
+		},
+	}
+	if !dreamOnly {
+		defs = append(defs, map[string]any{
 			"name":        "note_write",
 			"description": "Write an L1 Markdown note gated by Rust memlint (rejects broken sources or downgrades).",
 			"inputSchema": map[string]any{
@@ -73,7 +141,9 @@ func (s *Server) toolDefs() []map[string]any {
 				},
 				"required": []string{"slug", "content"},
 			},
-		},
+		})
+	}
+	return append(defs, []map[string]any{
 		{
 			"name":        "lint",
 			"description": "Run unified Rust linter on kernel source, memory note, or 11-column TSV ledger.",
@@ -309,7 +379,61 @@ func (s *Server) toolDefs() []map[string]any {
 				"required": []string{"features", "latencies"},
 			},
 		},
+		{
+			"name":        "code_outline",
+			"description": "Build a zero-dependency symbol/include outline and protected-range map for a kernel file or directory.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string"},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			"name":        "code_slice",
+			"description": "Extract targeted kernel source, call paths, and caller blast radius under a strict byte budget.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":            map[string]any{"type": "string"},
+					"symbol":          map[string]any{"type": "string"},
+					"query":           map[string]any{"type": "string"},
+					"depth":           map[string]any{"type": "integer", "default": 1},
+					"max_bytes":       map[string]any{"type": "integer", "default": 3600},
+					"exclude_callers": map[string]any{"type": "boolean"},
+					"exclude_callees": map[string]any{"type": "boolean"},
+				},
+				"required": []string{"path"},
+			},
+		},
+	}...)
+	reg := s.sharedToolRegistry("")
+	for _, td := range reg.Defs() {
+		if td.Name == "lint_and_check_patch" || td.Name == "read_hashlines" {
+			defs = append(defs, map[string]any{
+				"name":        td.Name,
+				"description": td.Description,
+				"inputSchema": td.Parameters,
+			})
+		}
 	}
+	return defs
+}
+
+func (s *Server) sharedToolRegistry(parentSource string) *tools.Registry {
+	var kbs *kb.Store
+	if s.KBDir != "" {
+		kbs, _ = kb.Load(s.KBDir)
+	}
+	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
+		Verifier: s.Verifier,
+		Memory:   s.Memory,
+		KB:       kbs,
+		SourceProvider: func() tools.SourceSnapshot {
+			return tools.SourceSnapshot{ParentSource: parentSource}
+		},
+	})
 }
 
 func wrapToolResult(data any, isError bool) map[string]any {
@@ -322,6 +446,34 @@ func wrapToolResult(data any, isError bool) map[string]any {
 
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	switch name {
+	case "lint_and_check_patch", "read_hashlines":
+		var meta struct {
+			ParentSource string `json:"parent_source"`
+			Path         string `json:"path"`
+		}
+		_ = json.Unmarshal(argsRaw, &meta)
+		parent := meta.ParentSource
+		if parent == "" && meta.Path != "" {
+			resolved, err := s.resolveReadPath(meta.Path)
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			b, err := os.ReadFile(resolved)
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			parent = string(b)
+		}
+		reg := s.sharedToolRegistry(parent)
+		tr := reg.Dispatch(context.Background(), name, argsRaw)
+		if !tr.OK && tr.Error != "" {
+			return wrapToolResult(map[string]any{"error": tr.Error}, true)
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(tr.RawJSON), &parsed); err != nil {
+			parsed = map[string]any{"raw": tr.RawJSON}
+		}
+		return wrapToolResult(parsed, !tr.OK)
 	case "recall":
 		if s.Memory == nil {
 			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
@@ -343,6 +495,11 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		if s.Memory == nil {
 			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
 		}
+		if s.Memory.DreamOnlyNotes() {
+			return wrapToolResult(map[string]any{
+				"error": "note_write is disabled by store policy (note_writer=dream); use episode_append with kind=remember and consolidate via offline dream",
+			}, true)
+		}
 		var args struct {
 			Slug          string `json:"slug"`
 			Content       string `json:"content"`
@@ -356,6 +513,93 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 			return wrapToolResult(map[string]any{"error": err.Error(), "lint": rep}, true)
 		}
 		return wrapToolResult(map[string]any{"saved": true, "lint": rep}, false)
+
+	case "episode_append":
+		if s.Memory == nil {
+			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
+		}
+		var args struct {
+			ID      string `json:"id"`
+			Kind    string `json:"kind"`
+			Family  string `json:"family"`
+			Verdict string `json:"verdict"`
+			Summary string `json:"summary"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		if args.ID == "" {
+			args.ID = fmt.Sprintf("ep-%d", time.Now().UTC().UnixNano())
+		}
+		if args.Kind == "" {
+			args.Kind = "experiment"
+		}
+		ep, err := s.Memory.AppendEpisode(memory.EpisodeInput{
+			ID:      args.ID,
+			Kind:    args.Kind,
+			Family:  args.Family,
+			Verdict: args.Verdict,
+			Summary: args.Summary,
+			Content: args.Content,
+		})
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(map[string]any{
+			"saved":          true,
+			"id":             ep.ID,
+			"sha256":         ep.SHA256,
+			"redacted_count": ep.RedactedCount,
+		}, false)
+
+	case "code_outline":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		safePath, err := s.resolveReadPath(args.Path)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		g, err := codeslice.Build(safePath)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(g.Outline(), false)
+
+	case "code_slice":
+		var args struct {
+			Path           string `json:"path"`
+			Symbol         string `json:"symbol"`
+			Query          string `json:"query"`
+			Depth          int    `json:"depth"`
+			MaxBytes       int    `json:"max_bytes"`
+			ExcludeCallers bool   `json:"exclude_callers"`
+			ExcludeCallees bool   `json:"exclude_callees"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		safePath, err := s.resolveReadPath(args.Path)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		g, err := codeslice.Build(safePath)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep := g.Slice(codeslice.SliceOptions{
+			Symbol:         args.Symbol,
+			Query:          args.Query,
+			Depth:          args.Depth,
+			MaxBytes:       args.MaxBytes,
+			ExcludeCallers: args.ExcludeCallers,
+			ExcludeCallees: args.ExcludeCallees,
+		})
+		return wrapToolResult(rep, false)
 
 	case "lint":
 		if s.Verifier == nil {

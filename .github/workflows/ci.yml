@@ -15,11 +15,11 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
 
-      - name: Verify zero Python files
+      - name: Verify zero Python files in control plane
         run: |
-          FOUND=$(find . -name '*.py' -not -path './.git/*' -not -path './scratch/*')
+          FOUND=$(find . -name '*.py' -not -path './.git/*' -not -path './scratch/*' -not -path './examples/flashinfer_trace_adapter/*')
           if [ -n "$FOUND" ]; then
             echo "Unexpected Python files found:"
             echo "$FOUND"
@@ -35,5 +35,5 @@ jobs:
       - name: Run Go race detector
         run: make test-race
 
-      - name: Run selftest, leak-check, and end-to-end demo
+      - name: Run architecture lint, real-boundary audit, selftest, leak-check, and end-to-end demo
         run: make check

@@ -15,6 +15,8 @@ import (
 type searchIndex interface {
 	Backend() string
 	Upsert(layer, id, title, text string, sources []string) error
+	Delete(layer, id string) error
+	Keys(layer string) []string
 	Search(query string, limit int) ([]RecallHit, error)
 	Close() error
 }
@@ -108,41 +110,237 @@ func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) erro
 	return b.persistLocked()
 }
 
-func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if len(b.docs) == 0 {
-		return nil, nil
+func (b *bm25Index) Delete(layer, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+		return err
 	}
-	qtoks := tokenize(query)
-	if len(qtoks) == 0 {
-		return nil, nil
+	lockFile, err := os.OpenFile(b.path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	if raw, err := os.ReadFile(b.path); err == nil {
+		var disk map[string]bm25Doc
+		if json.Unmarshal(raw, &disk) == nil && disk != nil {
+			b.docs = disk
+		}
 	}
 
-	nDocs := float64(len(b.docs))
-	avgLen := 0.0
-	df := make(map[string]int, len(qtoks))
-	for _, doc := range b.docs {
-		avgLen += float64(doc.Length)
-		for _, qt := range qtoks {
-			if doc.Terms[qt] > 0 {
-				df[qt]++
+	key := layer + ":" + id
+	if _, ok := b.docs[key]; !ok {
+		return nil
+	}
+	delete(b.docs, key)
+	return b.persistLocked()
+}
+
+func (b *bm25Index) Keys(layer string) []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	prefix := layer + ":"
+	var out []string
+	for k, doc := range b.docs {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, doc.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cjkStop holds particles and question words (的 什么 怎么 我们). They carry
+// no topic, so looseQueryUnits splits long runs (4+ runes) at them and drops them.
+const cjkStop = "的了吗呢吧啊么什怎哪这那我你他它们"
+
+type queryUnit struct {
+	text  string
+	isCJK bool
+}
+
+func exactQueryUnits(q string) []queryUnit {
+	var out []queryUnit
+	seen := make(map[string]struct{})
+	add := func(text string, isCJK bool) {
+		if text == "" {
+			return
+		}
+		k := "a:" + text
+		if isCJK {
+			k = "c:" + text
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, queryUnit{text: text, isCJK: isCJK})
+	}
+
+	var buf strings.Builder
+	var cjk []rune
+	flushWord := func() {
+		if buf.Len() > 0 {
+			add(buf.String(), false)
+			buf.Reset()
+		}
+	}
+	flushCJK := func() {
+		if len(cjk) > 0 {
+			add(string(cjk), true)
+			cjk = cjk[:0]
+		}
+	}
+	for _, r := range strings.ToLower(q) {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			flushWord()
+			cjk = append(cjk, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-':
+			flushCJK()
+			buf.WriteRune(r)
+		default:
+			flushWord()
+			flushCJK()
+		}
+	}
+	flushWord()
+	flushCJK()
+	return out
+}
+
+func looseQueryUnits(exact []queryUnit) []queryUnit {
+	var out []queryUnit
+	seen := make(map[string]struct{})
+	add := func(u queryUnit) {
+		k := "a:" + u.text
+		if u.isCJK {
+			k = "c:" + u.text
+		}
+		if u.text == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, u)
+	}
+	addPiece := func(p []rune) {
+		switch {
+		case len(p) < 2:
+		case len(p) <= 3:
+			add(queryUnit{text: string(p), isCJK: true})
+		default:
+			for i := 0; i+1 < len(p); i++ {
+				add(queryUnit{text: string(p[i : i+2]), isCJK: true})
 			}
 		}
 	}
-	avgLen /= nDocs
-	if avgLen <= 0 {
-		avgLen = 1.0
+	for _, u := range exact {
+		if !u.isCJK {
+			add(u)
+			continue
+		}
+		rs := []rune(u.text)
+		if len(rs) <= 3 {
+			add(u)
+			continue
+		}
+		var piece []rune
+		for _, r := range rs {
+			if strings.ContainsRune(cjkStop, r) {
+				addPiece(piece)
+				piece = nil
+			} else {
+				piece = append(piece, r)
+			}
+		}
+		addPiece(piece)
 	}
+	return out
+}
 
+func unitsEqual(a, b []queryUnit) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func looseScoreTokens(units []queryUnit) []string {
+	var toks []string
+	for _, u := range units {
+		if !u.isCJK {
+			toks = append(toks, u.text)
+			continue
+		}
+		rs := []rune(u.text)
+		if len(rs) <= 2 {
+			toks = append(toks, u.text)
+			continue
+		}
+		for i := 0; i+1 < len(rs); i++ {
+			toks = append(toks, string(rs[i:i+2]))
+		}
+	}
+	return uniqueStrings(toks)
+}
+
+func unitTexts(units []queryUnit) []string {
+	out := make([]string, 0, len(units))
+	for _, u := range units {
+		out = append(out, u.text)
+	}
+	return out
+}
+
+func docMatchesUnit(doc bm25Doc, lowerFull string, u queryUnit) bool {
+	if !u.isCJK {
+		return doc.Terms[u.text] > 0
+	}
+	return strings.Contains(lowerFull, u.text)
+}
+
+func (b *bm25Index) scoreTier(units []queryUnit, requireAll bool, scoreToks, snippetToks []string, avgLen float64, df map[string]int, limit int) []RecallHit {
+	if len(units) == 0 || len(scoreToks) == 0 {
+		return nil
+	}
+	nDocs := float64(len(b.docs))
 	const k1 = 1.5
 	const bParam = 0.75
-	uniqQ := uniqueStrings(qtoks)
 
 	var hits []RecallHit
 	for _, doc := range b.docs {
+		lowerFull := strings.ToLower(doc.Title + " " + doc.Text)
+		matched := requireAll
+		for _, u := range units {
+			ok := docMatchesUnit(doc, lowerFull, u)
+			if requireAll && !ok {
+				matched = false
+				break
+			}
+			if !requireAll && ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
 		score := 0.0
-		for _, qt := range uniqQ {
+		for _, qt := range scoreToks {
 			freq := float64(doc.Terms[qt])
 			if freq <= 0 {
 				continue
@@ -158,12 +356,11 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 				ID:      doc.ID,
 				Title:   doc.Title,
 				Score:   score,
-				Snippet: buildSnippet(doc.Text, uniqQ, 200),
+				Snippet: buildSnippet(doc.Text, snippetToks, 200),
 				Sources: doc.Sources,
 			})
 		}
 	}
-
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
@@ -173,7 +370,80 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
-	return hits, nil
+	return hits
+}
+
+func topUpHits(base, extra []RecallHit, limit int) []RecallHit {
+	seen := make(map[string]struct{}, len(base))
+	for _, h := range base {
+		seen[h.Layer+":"+h.ID] = struct{}{}
+	}
+	for _, h := range extra {
+		if len(base) >= limit {
+			break
+		}
+		k := h.Layer + ":" + h.ID
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		base = append(base, h)
+	}
+	return base
+}
+
+func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if len(b.docs) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	exact := exactQueryUnits(query)
+	if len(exact) == 0 {
+		return nil, nil
+	}
+	exactToks := uniqueStrings(tokenize(query))
+	loose := looseQueryUnits(exact)
+	looseToks := looseScoreTokens(loose)
+	allToks := uniqueStrings(append(append([]string(nil), exactToks...), looseToks...))
+
+	nDocs := float64(len(b.docs))
+	avgLen := 0.0
+	df := make(map[string]int, len(allToks))
+	for _, doc := range b.docs {
+		avgLen += float64(doc.Length)
+		for _, qt := range allToks {
+			if doc.Terms[qt] > 0 {
+				df[qt]++
+			}
+		}
+	}
+	avgLen /= nDocs
+	if avgLen <= 0 {
+		avgLen = 1.0
+	}
+
+	// Tier 1: exact query units ANDed.
+	hits := b.scoreTier(exact, true, exactToks, unitTexts(exact), avgLen, df, limit)
+	if len(hits) > 0 {
+		return hits, nil
+	}
+
+	// Tier 2: loose units ANDed (when a CJK sentence was relaxed), topped up with OR.
+	if len(loose) > 0 && !unitsEqual(loose, exact) {
+		hits = b.scoreTier(loose, true, looseToks, unitTexts(loose), avgLen, df, limit)
+		if len(hits) < limit && len(loose) > 1 {
+			more := b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit)
+			hits = topUpHits(hits, more, limit)
+		}
+		return hits, nil
+	}
+
+	// Tier 3: loose units ORed when exact terms yield nothing and multiple units exist.
+	if len(loose) > 1 {
+		return b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit), nil
+	}
+	return nil, nil
 }
 
 func tokenize(s string) []string {

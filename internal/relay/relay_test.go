@@ -237,3 +237,23 @@ func TestServerEnqueueAndQueue(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestGuardWhitespaceNormalizedMatching(t *testing.T) {
+	parent := "// KARSI-EDITABLE-BEGIN\n__global__ void k(int n) {\n    int x = n * 2;\n}\n// KARSI-EDITABLE-END\n// KARSI-PROTECTED-BEGIN\nconst float tol = 1e-3f;\n// KARSI-PROTECTED-END\n"
+
+	// Indentation drift inside editable region should NOT be rejected as missing.
+	okProp := search.ProposalResponse{
+		Edits: []patch.EditOp{{Search: "  int x = n * 2;", Replace: "    int x = n << 1;"}},
+	}
+	if vs := CheckProposal(parent, okProp, GuardConfig{}); len(vs) != 0 {
+		t.Fatalf("expected whitespace-normalized editable edit to pass, got %v", vs)
+	}
+
+	// Indentation drift targeting protected region MUST still be rejected.
+	badProp := search.ProposalResponse{
+		Edits: []patch.EditOp{{Search: "   const float tol = 1e-3f;", Replace: "const float tol = 1e-1f;"}},
+	}
+	if vs := CheckProposal(parent, badProp, GuardConfig{}); len(vs) == 0 {
+		t.Fatalf("expected protected region edit with indentation drift to be rejected")
+	}
+}

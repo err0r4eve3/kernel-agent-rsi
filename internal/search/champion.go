@@ -1,17 +1,15 @@
 package search
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // confirmSeedOffset shifts the adapter seed so the confirmation run uses fresh inputs.
@@ -124,16 +122,14 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 		}
 		args[i] = a
 	}
-	cctx, cancel := context.WithTimeout(ctx, 300*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, args[0], args[1:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{
+		Command: args,
+		Timeout: 300 * time.Second,
+	})
+	if err != nil {
 		return ""
 	}
-	s := strings.TrimSpace(out.String())
+	s := strings.TrimSpace(string(res.Stdout))
 	if len(s) > 1200 {
 		s = s[:1200] + " ...[truncated]"
 	}

@@ -13,11 +13,19 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -92,6 +100,47 @@ type OptimizeConfig struct {
 	LockKernelSignatures    bool     `json:"lock_kernel_signatures,omitempty"`
 	DisableAntiTrivialGate  bool     `json:"disable_anti_trivial_gate,omitempty"`
 	MaxStagingRegressionPct float64  `json:"max_staging_regression_pct,omitempty"`
+	ProtectedPatterns       []string `json:"protected_patterns,omitempty"`
+	ForbidWholeFile         bool     `json:"forbid_whole_file,omitempty"`
+	MaxEdits                int      `json:"max_edits,omitempty"`
+	MaxReplaceBytes         int      `json:"max_replace_bytes,omitempty"`
+
+	// Unified architecture wiring (optional; zero values keep legacy behavior).
+	Store             *store.DB            `json:"-"`
+	CampaignID        string               `json:"campaign_id,omitempty"`
+	SealRoot          string               `json:"seal_root,omitempty"`
+	Scheduler         *scheduler.Scheduler `json:"-"`
+	Probes            *probe.Registry      `json:"-"`
+	OrchestrateClient *gateway.LLMClient   `json:"-"`
+	UseToolMicroLoop  bool                 `json:"use_tool_micro_loop,omitempty"`
+	NoveltyMaxSim     float64              `json:"novelty_max_sim,omitempty"`
+}
+
+// orchestrateProposer adapts the canonical L3 orchestrate.Orchestrator into search.Proposer.
+type orchestrateProposer struct {
+	orch *orchestrate.Orchestrator
+}
+
+func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) (ProposalResponse, error) {
+	res, err := p.orch.RunStep(ctx, orchestrate.StepInput{
+		ParentSource:   req.ParentSource,
+		Brief:          req.Brief,
+		MaxSourceBytes: req.MaxSourceBytes,
+		SystemPrompt:   buildSystemPrompt(req.StaticPrefix),
+	}, func(_ context.Context, candSrc string) (bool, string, error) {
+		return strings.TrimSpace(candSrc) != "", "", nil
+	})
+	if err != nil {
+		return ProposalResponse{}, err
+	}
+	if !res.Accepted || strings.TrimSpace(res.FinalSource) == "" {
+		return ProposalResponse{}, fmt.Errorf("orchestrate micro-loop did not produce an accepted candidate (%s)", res.StopReason)
+	}
+	return ProposalResponse{
+		CandidateSource: res.FinalSource,
+		Family:          req.RecommendedFamily,
+		Hypothesis:      "orchestrate:" + res.StopReason,
+	}, nil
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
@@ -196,6 +245,31 @@ func extractCaseMetrics(verdicts []verify.VerdictResult) (lats map[int]float64, 
 		}
 	}
 	return lats, vmap, base
+}
+
+func checkSearchPatchGuard(parentSrc, candSrc string, prop ProposalResponse, cfg OptimizeConfig) string {
+	if cfg.SkipT0 {
+		return ""
+	}
+	if cfg.ForbidWholeFile && strings.TrimSpace(prop.CandidateSource) != "" {
+		return "whole-file rewrite (candidate_source) is disabled; submit minimal SEARCH/REPLACE edits"
+	}
+	if cfg.MaxEdits > 0 && len(prop.Edits) > cfg.MaxEdits {
+		return fmt.Sprintf("%d edits exceed limit of %d; keep each patch minimal", len(prop.Edits), cfg.MaxEdits)
+	}
+	if cfg.MaxReplaceBytes > 0 {
+		total := 0
+		for _, e := range prop.Edits {
+			total += len(e.Replace)
+		}
+		if total > cfg.MaxReplaceBytes {
+			return fmt.Sprintf("replace text totals %d bytes, limit %d", total, cfg.MaxReplaceBytes)
+		}
+	}
+	if msg := tools.CheckProtectedParamOverrides(prop.ParamOverrides, cfg.ProtectedPatterns); msg != "" {
+		return msg
+	}
+	return tools.CheckProtectedDiff(parentSrc, candSrc, cfg.ProtectedPatterns)
 }
 
 func materializeProposal(parentSource, brokenSource string, prop ProposalResponse) (string, error) {
@@ -352,6 +426,74 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	var lastOutcomeLine string
 	var lastGuardrailLine string
 
+	// Auto-assemble canonical probe registry and unified resource scheduler.
+	probeReg := cfg.Probes
+	if probeReg == nil {
+		probeReg = probe.NewRegistry()
+	}
+	if cfg.Store != nil {
+		probeReg.WithStore(cfg.Store)
+	}
+	var preflightIDs []string
+	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
+		probeReg.Register(probe.HostProbe{Config: probe.HostConfig{
+			ID:               "host",
+			MinFreeMemMB:     cfg.HostGuard.MinFreeMemMB,
+			MaxRunnableProcs: cfg.HostGuard.MaxRunnableProcs,
+		}})
+		preflightIDs = append(preflightIDs, "host")
+	}
+	if cfg.Monitor != "" && cfg.Monitor != "noop" {
+		if gp, gerr := probe.NewGPUProbe(probe.GPUConfig{
+			ID:          fmt.Sprintf("gpu-%d", defaultDev),
+			Backend:     cfg.Monitor,
+			DeviceIndex: defaultDev,
+		}); gerr == nil {
+			probeReg.Register(gp)
+		}
+	}
+	sched := cfg.Scheduler
+	if sched == nil {
+		sched = scheduler.New(probeReg, nil, cfg.OrchestrateClient, cfg.Store)
+	}
+	campaignID := cfg.CampaignID
+	if campaignID == "" {
+		campaignID = "default"
+	}
+	var campMgr *campaign.Manager
+	if cfg.Store != nil {
+		if eerr := cfg.Store.EnsureCampaign(ctx, campaignID, campaignID); eerr != nil {
+			return OptimizeSummary{}, fmt.Errorf("ensure campaign %q: %w", campaignID, eerr)
+		}
+		campMgr = campaign.NewManager(cfg.Store)
+		if cfg.SealRoot != "" {
+			if _, serr := campMgr.VerifySealed(ctx, campaignID, cfg.SealRoot); serr != nil {
+				return OptimizeSummary{}, fmt.Errorf("campaign sealed manifest check failed: %w", serr)
+			}
+		}
+	}
+	noveltyGate := evo.NoveltyGate{K: 4, MaxSimilarity: cfg.NoveltyMaxSim}
+	var noveltyArchive []string
+	if len(ctrlRaw) > 0 {
+		noveltyArchive = append(noveltyArchive, string(ctrlRaw))
+	}
+
+	// Optional L3 dual-model tool micro-loop orchestrator when caller supplies OrchestrateClient.
+	// Leave Loop.Registry nil so orchestrate.RunProposalLoop constructs a per-step registry with
+	// live SourceProvider and OnPatchChecked tracker bound to the current candidate.
+	if cfg.UseToolMicroLoop && cfg.OrchestrateClient != nil && cfg.Proposer == nil {
+		toolOrch := &orchestrate.Orchestrator{
+			Loop: orchestrate.LoopConfig{
+				Client:   cfg.OrchestrateClient,
+				Verifier: cfg.Verifier,
+				Policy:   cfg.LintPolicy,
+				ArchSpec: cfg.ArchSpec,
+			},
+			Seen: seenCanonical,
+		}
+		cfg.Proposer = &orchestrateProposer{orch: toolOrch}
+	}
+
 	// Precompute analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
 	if cfg.ArchSpec != nil && len(cfg.CaseWorkloads) > 0 && cfg.Verifier != nil {
 		for i, wl := range cfg.CaseWorkloads {
@@ -375,7 +517,17 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 
 	// Profile the baseline once before iteration 0 when no static ProfileSummary is supplied.
 	if cfg.ProfileSummary == "" && len(cfg.ProfileCmd) > 0 && len(cfg.Cases) > 0 {
-		if prof := runProfileCmd(ctx, cfg.ProfileCmd, cfg.ControlPath, cfg.Cases[0], sourceCacheDir(cfg.ControlPath)); prof != "" {
+		var prof string
+		probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
+			prof = runProfileCmd(pctx, cfg.ProfileCmd, cfg.ControlPath, cfg.Cases[0], sourceCacheDir(cfg.ControlPath))
+			st := probe.StatusPass
+			if prof == "" {
+				st = probe.StatusWarn
+			}
+			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof)}}
+		}))
+		_, _ = probeReg.RunOne(ctx, "baseline-profile")
+		if prof != "" {
 			cfg.ProfileSummary = "baseline (root):\nprofile: " + prof
 			sum.Telemetry.ProfileRuns++
 		}
@@ -682,6 +834,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					recordFailureDigest(diagTrace)
 					continue
 				}
+				if gErr := checkSearchPatchGuard(snap.parentSource, candSrc, curProp, cfg); gErr != "" {
+					lastBrokenSrc = candSrc
+					diagTrace = "patch guard rejected candidate: " + gErr
+					recordFailureDigest("guard: " + gErr)
+					outcome.summary = "patch guard reject"
+					continue
+				}
 				if ext != ".json" && ext != ".md" && ext != ".txt" {
 					if berr := patch.CheckDelimiterBalance(candSrc); berr != nil {
 						lastBrokenSrc = candSrc
@@ -743,9 +902,24 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				seenCanonical[canonHash] = true
 				mu.Unlock()
 
-				if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
-					if grep := adapter.CheckHostGuard(*cfg.HostGuard); !grep.Passed {
-						outcome.err = fmt.Errorf("host guard blocked GPU eval: %v", grep.Reasons)
+				if arch.Strategy == StrategyEvo && !cfg.SkipT0 {
+					mu.Lock()
+					novel, maxSim, _ := noveltyGate.Check(candSrc, noveltyArchive)
+					if novel {
+						noveltyArchive = append(noveltyArchive, candSrc)
+					}
+					mu.Unlock()
+					if !novel {
+						sum.Duplicates++
+						diagTrace = fmt.Sprintf("novelty gate rejected candidate (jaccard similarity=%.2f)", maxSim)
+						recordFailureDigest(diagTrace)
+						outcome.summary = "novelty reject"
+						continue
+					}
+				}
+				if len(preflightIDs) > 0 {
+					if _, perr := probeReg.Preflight(ctx, preflightIDs...); perr != nil {
+						outcome.err = fmt.Errorf("host guard blocked GPU eval: %w", perr)
 						return outcome
 					}
 				}
@@ -827,7 +1001,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						lv := 0.5
 						earlyLam = &lv
 					}
-					srep, serr = funnel.RunScreen(funnel.ScreenConfig{
+					screenCfg := funnel.ScreenConfig{
 						ControlPath:     cfg.ControlPath,
 						CandidatePath:   candPath,
 						Cases:           cfg.Cases,
@@ -852,9 +1026,25 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						CaseWeights:     cfg.CaseWeights,
 						Seed:            cfg.Seed,
 						Policy:          cfg.LintPolicy,
+					}
+					_, serr = sched.Submit(ctx, scheduler.WorkItem{
+						ID:         candID,
+						CampaignID: campaignID,
+						Kind:       scheduler.ResourceGPU,
+						Slot:       fmt.Sprintf("slot-%d", defaultDev),
+						Preflight:  preflightIDs,
+						Execute: func(_ context.Context) error {
+							var ferr error
+							srep, ferr = funnel.RunScreen(screenCfg)
+							return ferr
+						},
 					})
 					totalEvalMs += time.Since(t0).Milliseconds()
 					if serr != nil {
+						if len(preflightIDs) > 0 && strings.Contains(serr.Error(), "preflight probe") {
+							outcome.err = fmt.Errorf("host guard blocked GPU eval: %w", serr)
+							return outcome
+						}
 						lastBrokenSrc = candSrc
 						var eLines []int
 						diagTrace, eLines = compressDiag(serr.Error())
@@ -980,6 +1170,20 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					Valid:           valid,
 				}
 				arch.Record(candRec, candSrc)
+				if cfg.Store != nil {
+					_ = cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
+						CampaignID: campaignID,
+						NodeID:     candRec.ID,
+						ParentID:   candRec.ParentID,
+						IslandID:   candRec.Island,
+						Family:     candRec.Family,
+						Strategy:   string(arch.Strategy),
+						CodeHash:   candRec.SourceHash,
+						CodeLen:    len(candSrc),
+						SpeedupPct: candRec.SpeedupPct,
+						Valid:      candRec.Valid,
+					})
+				}
 				if valid && gainPct > 0 && arch.PromoteStagedParent(snap.parentID) {
 					sum.Telemetry.StagedPromotions++
 				} else if !valid && stagingTTL > 0 && isStageableVerdict(verdict) {
@@ -1042,6 +1246,11 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					if bestPartner != nil {
 						if partnerBytes, rerr := os.ReadFile(bestPartner.SourcePath); rerr == nil {
 							if merged, ok, _ := patch.RecombineDiffs(string(ctrlRaw), candSrc, string(partnerBytes)); ok {
+								if !cfg.SkipT0 {
+									if gErr := tools.CheckProtectedDiff(string(ctrlRaw), merged, cfg.ProtectedPatterns); gErr != "" {
+										continue
+									}
+								}
 								mu.Lock()
 								seen := arch.Seen(merged)
 								mu.Unlock()
@@ -1225,6 +1434,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 
 		for attempt := 0; attempt < maxAttempts && evalsCompleted < cfg.Budget; attempt++ {
+			if ctx.Err() != nil {
+				break
+			}
 			if len(planQueue) == 0 && totalPlanFails < 4 && planCooldown == 0 {
 				mu.Lock()
 				psnap := buildSnapshotLocked(evalsCompleted)

@@ -155,12 +155,13 @@ func boundDiag(b []byte) string {
 	return s
 }
 
-func wrapSandbox(wrapper, cmd []string) []string {
+func wrapSandbox(wrapper, cmd []string, vars map[string]string) []string {
 	if len(wrapper) == 0 {
 		return cmd
 	}
-	out := make([]string, 0, len(wrapper)+len(cmd))
-	out = append(out, wrapper...)
+	expanded := expandArgs(wrapper, vars)
+	out := make([]string, 0, len(expanded)+len(cmd))
+	out = append(out, expanded...)
 	out = append(out, cmd...)
 	return out
 }
@@ -436,7 +437,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			}
 		}
 		if !artifactReused {
-			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, vars))
+			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, vars), vars)
 			cctx, ccancel := context.WithTimeout(context.Background(), timeout)
 			_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
 			ccancel()
@@ -492,7 +493,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		}
 		_, statErr := os.Stat(refOut)
 		if statErr != nil {
-			rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, vars))
+			rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, vars), vars)
 			rctx, rcancel := context.WithTimeout(context.Background(), timeout)
 			_, rErr, err := runCmdWithProcessGroup(rctx, rArgs[0], rArgs[1:], env)
 			rcancel()
@@ -526,7 +527,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	var checkStderr string
 	var errorStage string
 	if len(spec.CheckCmd) > 0 && !checkCached {
-		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, vars))
+		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, vars), vars)
 		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
 		kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
 		kcancel()
@@ -547,7 +548,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		sanitizerPassed = &ok
 	}
 	if correct && len(spec.SanitizerCmd) > 0 && !checkCached {
-		sArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.SanitizerCmd, vars))
+		sArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.SanitizerCmd, vars), vars)
 		sctx, scancel := context.WithTimeout(context.Background(), timeout)
 		sOut, sErr, err := runCmdWithProcessGroup(sctx, sArgs[0], sArgs[1:], env)
 		scancel()
@@ -619,7 +620,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	usedGraphReps := 0
 	if len(spec.FlushCmd) > 0 && *timingMode == "cold" {
 		for i := 0; i < *samples; i++ {
-			fArgs := expandArgs(spec.FlushCmd, vars)
+			fArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.FlushCmd, vars), vars)
 			fctx, fcancel := context.WithTimeout(context.Background(), timeout)
 			_, fErr, err := runCmdWithProcessGroup(fctx, fArgs[0], fArgs[1:], env)
 			fcancel()
@@ -633,7 +634,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 				bVars[k] = v
 			}
 			bVars["samples"] = "1"
-			bArgs := expandArgs(spec.BenchCmd, bVars)
+			bArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.BenchCmd, bVars), bVars)
 			bctx, bcancel := context.WithTimeout(context.Background(), timeout)
 			bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
 			bcancel()
@@ -661,7 +662,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			bVars["graph_reps"] = strconv.Itoa(usedGraphReps)
 			benchTemplate = spec.BenchGraphCmd
 		}
-		bArgs := expandArgs(benchTemplate, bVars)
+		bArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(benchTemplate, bVars), bVars)
 		bctx, bcancel := context.WithTimeout(context.Background(), timeout)
 		bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
 		bcancel()
@@ -887,7 +888,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 				cVars[k] = v
 			}
 			cVars["case"] = strconv.Itoa(cases[0])
-			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, cVars))
+			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, cVars), cVars)
 			cctx, ccancel := context.WithTimeout(context.Background(), timeout)
 			_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
 			ccancel()
@@ -942,7 +943,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 				rVars["case"] = strconv.Itoa(cid)
 				rVars["seed"] = strconv.Itoa(cSeed)
 				rVars["ref_out"] = refOut
-				rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, rVars))
+				rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, rVars), rVars)
 				rctx, rcancel := context.WithTimeout(context.Background(), timeout)
 				_, rErr, err := runCmdWithProcessGroup(rctx, rArgs[0], rArgs[1:], env)
 				rcancel()
@@ -972,7 +973,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		checkStamps[cid] = stamp
 		oraclePaths[cid] = strings.TrimSuffix(stamp, ".ok") + ".oracle.json"
 		cached := false
-		if !spec.RecheckEveryMeasure && (len(spec.CheckCmd) > 0 || len(spec.CheckMultiCmd) > 0) {
+		if !spec.RecheckEveryMeasure && (len(spec.CheckCmd) > 0 || len(spec.CheckMultiCmd) > 0 || len(spec.SanitizerCmd) > 0) {
 			if _, serr := os.Stat(stamp); serr == nil {
 				cached = true
 			}
@@ -984,8 +985,14 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 	}
 	correctMap := map[int]bool{}
 	checkErrMap := map[int]string{}
+	sanitizerPassedMap := map[int]*bool{}
+	sanitizerErrMap := map[int]string{}
 	for _, cid := range cases {
 		correctMap[cid] = true
+		if checkCachedMap[cid] && len(spec.SanitizerCmd) > 0 {
+			ok := true
+			sanitizerPassedMap[cid] = &ok
+		}
 	}
 	if len(uncached) > 0 && len(spec.CheckMultiCmd) > 0 {
 		uParts := make([]string, len(uncached))
@@ -997,7 +1004,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 			kVars[k] = v
 		}
 		kVars["cases"] = strings.Join(uParts, ",")
-		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckMultiCmd, kVars))
+		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckMultiCmd, kVars), kVars)
 		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
 		kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
 		kcancel()
@@ -1006,10 +1013,6 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 			for _, cid := range uncached {
 				correctMap[cid] = false
 				checkErrMap[cid] = diag
-			}
-		} else {
-			for _, cid := range uncached {
-				_ = os.WriteFile(checkStamps[cid], []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 			}
 		}
 	} else if len(uncached) > 0 && len(spec.CheckCmd) > 0 {
@@ -1023,14 +1026,50 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 			kVars["seed"] = strconv.Itoa(cSeed)
 			kVars["ref_out"] = filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", cid, safeFileToken(*mode), cSeed))
 			kVars["oracle_out"] = oraclePaths[cid]
-			kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, kVars))
+			kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, kVars), kVars)
 			kctx, kcancel := context.WithTimeout(context.Background(), timeout)
 			kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
 			kcancel()
 			if err != nil {
 				correctMap[cid] = false
 				checkErrMap[cid] = boundDiag(append(append([]byte{}, kErr...), kOut...))
-			} else {
+			}
+		}
+	}
+
+	// 3b. Optional compute-sanitizer / memory-safety gate per uncached passing case.
+	if len(uncached) > 0 && len(spec.SanitizerCmd) > 0 {
+		for _, cid := range uncached {
+			if !correctMap[cid] {
+				continue
+			}
+			cSeed := *seed + cid
+			sVars := map[string]string{}
+			for k, v := range baseVars {
+				sVars[k] = v
+			}
+			sVars["case"] = strconv.Itoa(cid)
+			sVars["seed"] = strconv.Itoa(cSeed)
+			sVars["ref_out"] = filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", cid, safeFileToken(*mode), cSeed))
+			sVars["oracle_out"] = oraclePaths[cid]
+			sArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.SanitizerCmd, sVars), sVars)
+			sctx, scancel := context.WithTimeout(context.Background(), timeout)
+			sOut, sErr, err := runCmdWithProcessGroup(sctx, sArgs[0], sArgs[1:], env)
+			scancel()
+			combined := append(append([]byte{}, sErr...), '\n')
+			combined = append(combined, sOut...)
+			sanitizerErrMap[cid] = boundDiag(combined)
+			ok := (err == nil)
+			sanitizerPassedMap[cid] = &ok
+			if !ok {
+				correctMap[cid] = false
+			}
+		}
+	}
+
+	if len(spec.CheckCmd) > 0 || len(spec.CheckMultiCmd) > 0 || len(spec.SanitizerCmd) > 0 {
+		for _, cid := range uncached {
+			if correctMap[cid] {
 				_ = os.WriteFile(checkStamps[cid], []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 			}
 		}
@@ -1041,7 +1080,11 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		for _, cid := range cases {
 			errStage := ""
 			if !correctMap[cid] {
-				errStage = "check"
+				if sanitizerPassedMap[cid] != nil && !*sanitizerPassedMap[cid] {
+					errStage = "sanitizer"
+				} else {
+					errStage = "check"
+				}
 			}
 			results[strconv.Itoa(cid)] = MeasureResult{
 				SourceSHA256:    srcSHA,
@@ -1051,6 +1094,8 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 				CompileOK:       compileOK,
 				CompileStderr:   compileStderr,
 				CheckStderr:     checkErrMap[cid],
+				SanitizerPassed: sanitizerPassedMap[cid],
+				SanitizerStderr: sanitizerErrMap[cid],
 				PtxasRaw:        ptxasRaw,
 				ErrorStage:      errStage,
 				ArtifactReused:  artifactReused,
@@ -1077,7 +1122,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		baseVars["graph_reps"] = strconv.Itoa(usedGraphReps)
 		bTemplate = spec.BenchGraphMultiCmd
 	}
-	bArgs := expandArgs(bTemplate, baseVars)
+	bArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(bTemplate, baseVars), baseVars)
 	bctx, bcancel := context.WithTimeout(context.Background(), timeout)
 	bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
 	bcancel()
@@ -1112,6 +1157,14 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 				"aggregation":      "median",
 			}
 		}
+		errStage := ""
+		if !correctMap[cid] {
+			if sanitizerPassedMap[cid] != nil && !*sanitizerPassedMap[cid] {
+				errStage = "sanitizer"
+			} else {
+				errStage = "check"
+			}
+		}
 		results[key] = MeasureResult{
 			SourceSHA256:        srcSHA,
 			NativeSignature:     nativeSig,
@@ -1124,7 +1177,10 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 			CompileOK:           compileOK,
 			CompileStderr:       compileStderr,
 			CheckStderr:         checkErrMap[cid],
+			SanitizerPassed:     sanitizerPassedMap[cid],
+			SanitizerStderr:     sanitizerErrMap[cid],
 			PtxasRaw:            ptxasRaw,
+			ErrorStage:          errStage,
 			ArtifactReused:      artifactReused,
 			CheckCached:         checkCachedMap[cid],
 			HarnessSHA256:       harnessSHA,

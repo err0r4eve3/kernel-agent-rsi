@@ -1041,6 +1041,12 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 						rep.RooflineReports = make(map[int]verify.RooflineResult)
 					}
 					rep.RooflineReports[cid] = rf
+					if rf.Suspicious {
+						rep.Passed = false
+						if rep.Reason == "" {
+							rep.Reason = fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by roofline (%.2fus < 95%% of ideal %.2fus, bound=%s)", cid, rf.MeasuredUs, rf.IdealUs, rf.Bound)
+						}
+					}
 				}
 			}
 		}

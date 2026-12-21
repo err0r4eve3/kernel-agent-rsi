@@ -19,6 +19,7 @@ const (
 	StrategyBeam      Strategy = "beam"
 	StrategyMCTS      Strategy = "mcts"
 	StrategyMAPElites Strategy = "map-elites"
+	StrategyEvo       Strategy = "evo"
 )
 
 // Candidate represents one node in the search lineage / evolutionary archive.

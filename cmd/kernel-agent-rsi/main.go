@@ -16,15 +16,18 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/mcp"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -63,6 +66,8 @@ func main() {
 		err = cmdAutotune(args)
 	case "optimize":
 		err = cmdOptimize(args)
+	case "probe":
+		err = cmdProbe(args)
 	case "bench":
 		err = cmdBench(args)
 	case "queue":
@@ -106,6 +111,7 @@ Commands:
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
   autotune                       Hardware-pruned multi-fidelity parameter sweep
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
+  probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
   bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit
   queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
@@ -1042,6 +1048,10 @@ func cmdOptimize(args []string) error {
 	plannerThinkingDialect := fs.String("planner-thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")
 	maxReasoningChars := fs.Int("max-reasoning-chars", 0, "abort runaway reasoning streams after N chars with no content (0 disables)")
 	optResidentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent T1 worker (T2 stays isolated)")
+	optDBPath := fs.String("db", "", "optional SQLite store DB path for search nodes, probe_events, and scheduler_jobs")
+	optCampaignID := fs.String("campaign-id", "default", "campaign ID used when --db is set")
+	optSealRoot := fs.String("seal-root", "", "optional root dir to verify sealed campaign manifest before running")
+	optUseToolLoop := fs.Bool("use-tool-loop", false, "enable unified L3 tool micro-loop orchestrator when using gateway client")
 	_ = fs.Parse(args)
 
 	setFlags := map[string]bool{}
@@ -1270,6 +1280,94 @@ func cmdOptimize(args []string) error {
 	}
 	if setFlags["plan-horizon"] && *planHorizon > 0 {
 		ocfg.PlanHorizon = *planHorizon
+	}
+	if *optDBPath != "" {
+		db, derr := store.Open(*optDBPath)
+		if derr != nil {
+			return derr
+		}
+		defer db.Close()
+		if eerr := db.EnsureCampaign(context.Background(), *optCampaignID, *optCampaignID); eerr != nil {
+			return fmt.Errorf("ensure campaign %q: %w", *optCampaignID, eerr)
+		}
+		ocfg.Store = db
+		ocfg.CampaignID = *optCampaignID
+		if *optSealRoot != "" {
+			ocfg.SealRoot = *optSealRoot
+		}
+	}
+	if *optUseToolLoop {
+		ocfg.UseToolMicroLoop = true
+		if op, ok := prop.(*search.OpenAICompatProposer); ok {
+			dialect := gateway.ThinkingDialect(strings.ToLower(strings.TrimSpace(op.ThinkingDialect)))
+			if dialect == "" {
+				dialect = gateway.DialectAuto
+			}
+			strongMode := gateway.ThinkingHigh
+			if op.DisableThinking {
+				strongMode = gateway.ThinkingOff
+			} else if op.ReasoningEffort != "" {
+				strongMode = gateway.ThinkingMode(strings.ToLower(strings.TrimSpace(op.ReasoningEffort)))
+			}
+			repairMode := gateway.ThinkingOff
+			if !op.DisableThinking && !op.DisableThinkingOnRepair {
+				repairMode = strongMode
+			}
+			ocfg.OrchestrateClient = gateway.NewLLMClient(map[string]gateway.RoleProfile{
+				"strong_proposer": {
+					Name:               "strong_proposer",
+					BaseURL:            op.BaseURL,
+					Model:              op.Model,
+					APIKeyEnv:          op.APIKeyEnv,
+					AllowNoAPIKey:      op.AllowNoAPIKey,
+					ThinkingDialect:    dialect,
+					ThinkingMode:       strongMode,
+					MaxTokens:          op.MaxTokens,
+					ThinkingCharCap:    op.MaxReasoningChars,
+					Concurrency:        1,
+					Stream:             op.Stream,
+					ChunkTimeout:       op.ChunkTimeout,
+					ResponseFormatJSON: op.ResponseFormatJSON,
+					ExtraHeaders:       op.ExtraHeaders,
+					ExtraBody:          op.ExtraBody,
+				},
+				"fast_worker": {
+					Name:               "fast_worker",
+					BaseURL:            op.BaseURL,
+					Model:              op.Model,
+					APIKeyEnv:          op.APIKeyEnv,
+					AllowNoAPIKey:      op.AllowNoAPIKey,
+					ThinkingDialect:    dialect,
+					ThinkingMode:       repairMode,
+					MaxTokens:          op.MaxTokens,
+					ThinkingCharCap:    op.MaxReasoningChars,
+					Concurrency:        1,
+					Stream:             op.Stream,
+					ChunkTimeout:       op.ChunkTimeout,
+					ResponseFormatJSON: op.ResponseFormatJSON,
+					ExtraHeaders:       op.ExtraHeaders,
+					ExtraBody:          op.ExtraBody,
+				},
+				"repairer": {
+					Name:               "repairer",
+					BaseURL:            op.BaseURL,
+					Model:              op.Model,
+					APIKeyEnv:          op.APIKeyEnv,
+					AllowNoAPIKey:      op.AllowNoAPIKey,
+					ThinkingDialect:    dialect,
+					ThinkingMode:       repairMode,
+					MaxTokens:          op.MaxTokens,
+					ThinkingCharCap:    op.MaxReasoningChars,
+					Concurrency:        1,
+					Stream:             op.Stream,
+					ChunkTimeout:       op.ChunkTimeout,
+					ResponseFormatJSON: op.ResponseFormatJSON,
+					ExtraHeaders:       op.ExtraHeaders,
+					ExtraBody:          op.ExtraBody,
+				},
+			})
+			ocfg.Proposer = nil
+		}
 	}
 	configDir := ""
 	if *cfgFile != "" {
@@ -1825,5 +1923,59 @@ func cmdDemo() error {
 	}
 	fmt.Printf("  rlvr exported=%d positive=%d anti_hack_neg=%d\n",
 		rlvr.Exported, rlvr.PositiveCount, rlvr.AntiHackNegatives)
+	return nil
+}
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	runHost := fs.Bool("host", true, "run host resource probe")
+	minFreeMem := fs.Int("min-free-mem-mb", 0, "minimum free RAM threshold in MB")
+	maxRunProcs := fs.Int("max-runnable-procs", 0, "maximum runnable processes threshold")
+	gpuBackend := fs.String("gpu", "noop", "GPU probe backend: noop|mock|nvidia-smi|rocm-smi|mx-smi")
+	device := fs.Int("device", 0, "GPU device index")
+	maxUtil := fs.Int("max-util-pct", 0, "optional max GPU utilization threshold (0 disables)")
+	dbPath := fs.String("db", "", "optional SQLite DB path to persist probe_events")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	reg := probe.NewRegistry()
+	if *dbPath != "" {
+		db, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		reg.WithStore(db)
+	}
+	if *runHost {
+		reg.Register(probe.HostProbe{Config: probe.HostConfig{
+			ID:               "host",
+			MinFreeMemMB:     *minFreeMem,
+			MaxRunnableProcs: *maxRunProcs,
+		}})
+	}
+	if *gpuBackend != "" {
+		gp, err := probe.NewGPUProbe(probe.GPUConfig{
+			ID:          fmt.Sprintf("gpu-%d", *device),
+			Backend:     *gpuBackend,
+			DeviceIndex: *device,
+			MaxUtilPct:  *maxUtil,
+		})
+		if err != nil {
+			return err
+		}
+		reg.Register(gp)
+	}
+
+	reps := reg.RunAll(context.Background())
+	if err := printJSON(reps); err != nil {
+		return err
+	}
+	for _, rep := range reps {
+		if !rep.Passed() {
+			return fmt.Errorf("probe %q failed (%s)", rep.ProbeID, rep.Status)
+		}
+	}
 	return nil
 }

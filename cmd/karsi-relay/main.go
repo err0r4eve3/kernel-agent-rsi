@@ -264,6 +264,11 @@ func cmdPropose(args []string) error {
 	stream := fs.Bool("stream", true, "use SSE streaming")
 	chunkTimeout := fs.Duration("chunk-timeout", 120*time.Second, "max silence between streamed chunks")
 	respJSON := fs.Bool("response-format-json", true, "request response_format json_object")
+	thinkingDialect := fs.String("thinking-dialect", "auto", "auto | thinking_obj | vllm_kwargs | reasoning_effort | none")
+	disableThinking := fs.Bool("disable-thinking", false, "disable reasoning tokens on all turns")
+	disableThinkingOnRepair := fs.Bool("disable-thinking-on-repair", true, "disable reasoning tokens on repair turns")
+	maxReasoningChars := fs.Int("max-reasoning-chars", 0, "abort runaway reasoning streams when > 0")
+	reasoningEffort := fs.String("reasoning-effort", "", "optional reasoning_effort (low|medium|high)")
 	timeout := fs.Duration("timeout", 30*time.Minute, "overall timeout for one proposal")
 	allowWhole := fs.Bool("allow-whole-file", false, "allow candidate_source whole-file rewrites")
 	maxEdits := fs.Int("max-edits", 4, "max SEARCH/REPLACE edits per proposal")
@@ -278,6 +283,11 @@ func cmdPropose(args []string) error {
 		in = &search.OpenAICompatProposer{
 			BaseURL: *baseURL, Model: *model, APIKeyEnv: *apiKeyEnv, AllowNoAPIKey: *allowNoKey,
 			Stream: *stream, ChunkTimeout: *chunkTimeout, ResponseFormatJSON: *respJSON,
+			ThinkingDialect:         *thinkingDialect,
+			DisableThinking:         *disableThinking,
+			DisableThinkingOnRepair: *disableThinkingOnRepair,
+			MaxReasoningChars:       *maxReasoningChars,
+			ReasoningEffort:         *reasoningEffort,
 		}
 	case "cmd":
 		var argv []string

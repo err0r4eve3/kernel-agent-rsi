@@ -7,6 +7,8 @@ build:
 	cargo build --release --bin karsi-verify
 	CGO_ENABLED=0 go build -o $(GO_BIN) ./cmd/kernel-agent-rsi
 	CGO_ENABLED=0 go build -o bin/karsi-relay ./cmd/karsi-relay
+	CGO_ENABLED=0 go build -o bin/karsi-ctl ./cmd/karsi-ctl
+	CGO_ENABLED=0 go build -o bin/karsi-rsi ./cmd/karsi-rsi
 
 test: build
 	cargo test --workspace
@@ -16,11 +18,13 @@ test-race: build
 	go test -race ./internal/...
 
 check: build
+	./scripts/arch_lint.sh
+	./scripts/real_boundary_audit.sh
 	./$(RUST_BIN) selftest > /dev/null
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .
 	./$(GO_BIN) demo
 
 clean:
-	rm -rf $(GO_BIN) coverage.out
+	rm -rf $(GO_BIN) bin/karsi-relay bin/karsi-ctl bin/karsi-rsi coverage.out
 	cargo clean

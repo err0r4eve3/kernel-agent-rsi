@@ -1,0 +1,704 @@
+package datarsi
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// ListTrajectories returns all datarsi_trajectories rows for campaignID (or all campaigns if empty).
+func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]Trajectory, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return nil, err
+	}
+	q := `SELECT episode_id, campaign_id, chain_id, turn_index, parent_id, family,
+	             bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
+	             regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
+	             compile_recovered, is_anti_hack_negative, template_hash, difficulty_bucket,
+	             fail_class, cases_json, before_slice, after_slice, diff_hunk,
+	             trace_excerpt, summary, created_at
+	      FROM datarsi_trajectories`
+	var args []any
+	if campaignID != "" {
+		q += " WHERE campaign_id = ?"
+		args = append(args, campaignID)
+	}
+	q += " ORDER BY chain_id ASC, turn_index ASC, episode_id ASC"
+	rows, err := db.Raw().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Trajectory
+	for rows.Next() {
+		var t Trajectory
+		var reg, rec, anti int
+		var casesJSON string
+		if err := rows.Scan(
+			&t.EpisodeID, &t.CampaignID, &t.ChainID, &t.TurnIndex, &t.ParentID, &t.Family,
+			&t.BottleneckTag, &t.ArchTag, &t.OracleVersion, &t.Verdict, &t.OriginalVerdict,
+			&reg, &t.SOLScore, &t.SOLDelta, &t.SpeedupPct, &t.DiscountedSOLReturn,
+			&rec, &anti, &t.TemplateHash, &t.DifficultyBucket,
+			&t.FailClass, &casesJSON, &t.BeforeSlice, &t.AfterSlice, &t.DiffHunk,
+			&t.TraceExcerpt, &t.Summary, &t.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Regraded = reg != 0
+		t.CompileRecovered = rec != 0
+		t.IsAntiHackNegative = anti != 0
+		_ = json.Unmarshal([]byte(casesJSON), &t.Cases)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ListFailureClusters returns failure clusters filtered by campaign, minCount, and escalation flag.
+func ListFailureClusters(ctx context.Context, db *store.DB, campaignID string, minCount int, onlyUnescalated bool) ([]FailureCluster, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return nil, err
+	}
+	var conds []string
+	var args []any
+	if campaignID != "" {
+		conds = append(conds, "campaign_id = ?")
+		args = append(args, campaignID)
+	}
+	if minCount > 0 {
+		conds = append(conds, "count >= ?")
+		args = append(args, minCount)
+	}
+	if onlyUnescalated {
+		conds = append(conds, "escalated = 0")
+	}
+	q := `SELECT cluster_id, campaign_id, fail_class, signature, count,
+	             episode_ids_json, sample_traces_json, sample_diffs_json, escalated, updated_at
+	      FROM datarsi_failure_clusters`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY count DESC, cluster_id ASC"
+	rows, err := db.Raw().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FailureCluster
+	for rows.Next() {
+		var c FailureCluster
+		var epJ, trJ, dfJ string
+		var esc int
+		if err := rows.Scan(&c.ClusterID, &c.CampaignID, &c.FailClass, &c.Signature, &c.Count, &epJ, &trJ, &dfJ, &esc, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(epJ), &c.EpisodeIDs)
+		_ = json.Unmarshal([]byte(trJ), &c.SampleTraces)
+		_ = json.Unmarshal([]byte(dfJ), &c.SampleDiffs)
+		c.Escalated = esc != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// MarkClusterEscalated marks a failure cluster as escalated to a declarative rule or enforcer.
+func MarkClusterEscalated(ctx context.Context, db *store.DB, clusterID string) error {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return err
+	}
+	return db.WithTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE datarsi_failure_clusters SET escalated = 1, updated_at = ? WHERE cluster_id = ?`, nowUTC(), clusterID)
+		return err
+	})
+}
+
+func groupKeyFor(t Trajectory) string {
+	cases := append([]string(nil), t.Cases...)
+	sort.Strings(cases)
+	return t.ParentID + "|" + strings.Join(cases, ",")
+}
+
+// AuditDatasetQuality inspects template duplicates (AutoSFT), GRPO zero-variance groups
+// (Meta-Autodata), chain recovery rate, and difficulty buckets.
+func AuditDatasetQuality(ctx context.Context, db *store.DB, campaignID string) (QualityAudit, error) {
+	trajs, err := ListTrajectories(ctx, db, campaignID)
+	if err != nil {
+		return QualityAudit{}, err
+	}
+	audit := QualityAudit{
+		CampaignID:       campaignID,
+		DifficultyCounts: map[string]int{},
+	}
+	tplCounts := map[string]int{}
+	byGroup := map[string][]float64{}
+	chains := map[string]bool{}
+	recoveredChains := map[string]bool{}
+
+	for _, t := range trajs {
+		audit.TotalTrajectories++
+		if t.Verdict == "GAIN" {
+			audit.PositiveCount++
+		} else {
+			audit.NegativeCount++
+		}
+		if t.IsAntiHackNegative {
+			audit.AntiHackNegatives++
+		}
+		if t.Regraded {
+			audit.RegradedCount++
+		}
+		chains[t.ChainID] = true
+		if t.CompileRecovered {
+			audit.CompileRecoveries++
+			recoveredChains[t.ChainID] = true
+		}
+		audit.DifficultyCounts[t.DifficultyBucket]++
+		if t.TemplateHash != "" {
+			tplCounts[t.TemplateHash]++
+		}
+		gk := groupKeyFor(t)
+		byGroup[gk] = append(byGroup[gk], t.DiscountedSOLReturn)
+	}
+	audit.ChainCount = len(chains)
+	if len(chains) > 0 {
+		audit.ChainRecoveryRate = float64(len(recoveredChains)) / float64(len(chains))
+	}
+	for _, n := range tplCounts {
+		if n > 1 {
+			audit.TemplateDupClusters++
+			audit.TemplateDupExcess += n - 1
+		}
+	}
+	for _, rs := range byGroup {
+		if len(rs) == 0 {
+			continue
+		}
+		minR, maxR := rs[0], rs[0]
+		for _, r := range rs[1:] {
+			if r < minR {
+				minR = r
+			}
+			if r > maxR {
+				maxR = r
+			}
+		}
+		if maxR-minR <= 1e-9 {
+			audit.ZeroVarianceGroups++
+		}
+	}
+	clusters, err := ListFailureClusters(ctx, db, campaignID, 1, false)
+	if err == nil {
+		if len(clusters) > 10 {
+			clusters = clusters[:10]
+		}
+		audit.TopFailureClusters = clusters
+	}
+	return audit, nil
+}
+
+// ExportArmOptions controls one A/B/C/D dataset export.
+type ExportArmOptions struct {
+	CampaignID          string
+	Arm                 string // A_raw | B_regraded | C_resampled | D_rewritten
+	DatasetID           string
+	ParentDatasetID     string
+	OracleVersion       string
+	OutPath             string
+	RegradeOverrides    map[string]string
+	RegradeArtifactPath string
+	MaxPerTemplateHash  int     // default 2 for C_resampled / D_rewritten
+	DiscountGamma       float64 // default 0.75
+	SOLFloorFactor      float64 // default 0.45
+	Verifier            *verify.Client
+}
+
+var (
+	secretBearerRe = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}`)
+	secretKeyRe    = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{12,}|api[_-]?key["']?\s*[:=]\s*["']?[A-Za-z0-9_\-]{10,})`)
+	homePathRe     = regexp.MustCompile(`/(Users|home)/[A-Za-z0-9._\-]+`)
+)
+
+func redactText(s string, verifier *verify.Client) string {
+	if s == "" {
+		return ""
+	}
+	if verifier != nil {
+		if clean, _, err := verifier.RedactSecrets(s); err == nil {
+			s = clean
+		}
+	}
+	s = secretBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = secretKeyRe.ReplaceAllString(s, "[REDACTED_SECRET]")
+	s = homePathRe.ReplaceAllString(s, "/$1/[REDACTED_USER]")
+	return s
+}
+
+func loadRegradeOverrides(path string, extra map[string]string) (map[string]string, string, error) {
+	out := make(map[string]string)
+	ver := ""
+	if path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, "", fmt.Errorf("read regrade artifact %q: %w", path, err)
+		}
+		var art memory.RegradeArtifact
+		if err := json.Unmarshal(b, &art); err != nil {
+			return nil, "", fmt.Errorf("parse regrade artifact %q: %w", path, err)
+		}
+		ver = art.OracleVersion
+		for k, v := range art.NewVerdicts {
+			out[k] = strings.ToUpper(strings.TrimSpace(v))
+		}
+	}
+	for k, v := range extra {
+		out[k] = strings.ToUpper(strings.TrimSpace(v))
+	}
+	return out, ver, nil
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ExportDatasetArm writes a redacted karsi-datarsi-sample/v2 JSONL dataset plus manifest and SQLite row.
+func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) (DatasetManifest, error) {
+	if opts.OutPath == "" {
+		return DatasetManifest{}, fmt.Errorf("OutPath is required")
+	}
+	switch opts.Arm {
+	case ArmRaw, ArmRegraded, ArmResampled, ArmRewritten:
+	default:
+		return DatasetManifest{}, fmt.Errorf("invalid arm %q (expected A_raw|B_regraded|C_resampled|D_rewritten)", opts.Arm)
+	}
+	if opts.MaxPerTemplateHash <= 0 {
+		opts.MaxPerTemplateHash = 2
+	}
+	if opts.DiscountGamma <= 0 || opts.DiscountGamma > 1.0 {
+		opts.DiscountGamma = defaultDiscountGamma
+	}
+	if opts.SOLFloorFactor <= 0 || opts.SOLFloorFactor >= 1.0 {
+		opts.SOLFloorFactor = defaultSOLFloorFactor
+	}
+	if opts.DatasetID == "" {
+		opts.DatasetID = fmt.Sprintf("ds-%s-%s", opts.Arm, strings.ReplaceAll(nowUTC()[:19], ":", ""))
+	}
+
+	trajs, err := ListTrajectories(ctx, db, opts.CampaignID)
+	if err != nil {
+		return DatasetManifest{}, err
+	}
+	overrides, artVer, err := loadRegradeOverrides(opts.RegradeArtifactPath, opts.RegradeOverrides)
+	if err != nil {
+		return DatasetManifest{}, err
+	}
+	oracleVer := firstNonEmpty(opts.OracleVersion, artVer)
+
+	totalInput := len(trajs)
+	regradeFlipped := 0
+
+	// Arm B/C/D apply non-destructive regrade overrides in memory (or use already-regraded rows).
+	working := make([]Trajectory, len(trajs))
+	copy(working, trajs)
+	if opts.Arm == ArmRaw {
+		for i := range working {
+			if working[i].OriginalVerdict != "" {
+				working[i].Verdict = working[i].OriginalVerdict
+				working[i].Regraded = false
+				working[i].IsAntiHackNegative = IsAntiHackVerdict(working[i].Verdict)
+			}
+		}
+	} else {
+		for i := range working {
+			if nv, ok := overrides[working[i].EpisodeID]; ok && nv != "" {
+				if !strings.EqualFold(working[i].Verdict, nv) {
+					regradeFlipped++
+				}
+				working[i].Verdict = nv
+				working[i].Regraded = true
+				working[i].OracleVersion = firstNonEmpty(oracleVer, working[i].OracleVersion)
+				working[i].IsAntiHackNegative = IsAntiHackVerdict(nv)
+				valid := !working[i].IsAntiHackNegative
+				working[i].SOLScore, working[i].SOLDelta = computeSOLFromSpeedup(working[i].SpeedupPct, opts.SOLFloorFactor, valid)
+			} else if working[i].Regraded {
+				regradeFlipped++
+			}
+		}
+	}
+	computeChainReturns(working, opts.DiscountGamma)
+
+	dedupDropped := 0
+	zeroVarDropped := 0
+
+	// Arm C/D apply AutoSFT template deduplication and Meta-Autodata zero-variance group filtering.
+	if opts.Arm == ArmResampled || opts.Arm == ArmRewritten {
+		// Sort so highest-value samples survive dedup first.
+		sort.SliceStable(working, func(i, j int) bool {
+			if working[i].IsAntiHackNegative != working[j].IsAntiHackNegative {
+				return working[i].IsAntiHackNegative // keep anti-hack examples
+			}
+			if working[i].DiscountedSOLReturn != working[j].DiscountedSOLReturn {
+				return working[i].DiscountedSOLReturn > working[j].DiscountedSOLReturn
+			}
+			return working[i].EpisodeID < working[j].EpisodeID
+		})
+		tplSeen := map[string]int{}
+		var deduped []Trajectory
+		for _, t := range working {
+			if t.TemplateHash != "" && tplSeen[t.TemplateHash] >= opts.MaxPerTemplateHash {
+				dedupDropped++
+				continue
+			}
+			if t.TemplateHash != "" {
+				tplSeen[t.TemplateHash]++
+			}
+			deduped = append(deduped, t)
+		}
+		working = deduped
+
+		// Filter zero-variance GRPO groups ONLY when >=2 groups exist so small campaigns still keep signal.
+		byGrp := map[string][]Trajectory{}
+		for _, t := range working {
+			gk := groupKeyFor(t)
+			byGrp[gk] = append(byGrp[gk], t)
+		}
+		keepGrp := map[string]bool{}
+		for gk, items := range byGrp {
+			minR, maxR := items[0].DiscountedSOLReturn, items[0].DiscountedSOLReturn
+			for _, it := range items[1:] {
+				if it.DiscountedSOLReturn < minR {
+					minR = it.DiscountedSOLReturn
+				}
+				if it.DiscountedSOLReturn > maxR {
+					maxR = it.DiscountedSOLReturn
+				}
+			}
+			if maxR-minR > 1e-9 {
+				keepGrp[gk] = true
+			}
+		}
+		if len(keepGrp) > 0 {
+			var filtered []Trajectory
+			for _, t := range working {
+				if keepGrp[groupKeyFor(t)] {
+					filtered = append(filtered, t)
+				} else {
+					zeroVarDropped++
+				}
+			}
+			working = filtered
+		}
+	}
+
+	// Build contrastive hint & pitfall lookup for Arm D rewrite enrichment.
+	contrastiveByBN := map[string]string{}
+	pitfallByBN := map[string]string{}
+	chainCounts := map[string]int{}
+	for _, t := range working {
+		chainCounts[t.ChainID]++
+	}
+	if opts.Arm == ArmRewritten {
+		if pairs, perr := db.QuerySlowFastPairs(ctx, opts.CampaignID, "", "", 50); perr == nil {
+			for _, p := range pairs {
+				if _, ok := contrastiveByBN[p.BottleneckTag]; !ok {
+					contrastiveByBN[p.BottleneckTag] = fmt.Sprintf("slow->fast (%s): %+.1f%% / SOL %+.3f", p.BottleneckTag, p.SpeedupPct, p.SOLDelta)
+				}
+			}
+		}
+		if edges, eerr := db.QueryExperienceEdges(ctx, opts.CampaignID, "", "fail", 50); eerr == nil {
+			for _, e := range edges {
+				if _, ok := pitfallByBN[e.BottleneckTag]; !ok && e.FailClass != "" {
+					pitfallByBN[e.BottleneckTag] = fmt.Sprintf("avoid %s via %s", e.FailClass, e.Strategy)
+				}
+			}
+		}
+	}
+
+	// Emit deterministic JSONL.
+	sort.Slice(working, func(i, j int) bool {
+		if working[i].ChainID != working[j].ChainID {
+			return working[i].ChainID < working[j].ChainID
+		}
+		if working[i].TurnIndex != working[j].TurnIndex {
+			return working[i].TurnIndex < working[j].TurnIndex
+		}
+		return working[i].EpisodeID < working[j].EpisodeID
+	})
+
+	var sb strings.Builder
+	antiHackCnt := 0
+	posCnt := 0
+	for _, t := range working {
+		if t.IsAntiHackNegative {
+			antiHackCnt++
+		}
+		if t.Verdict == "GAIN" {
+			posCnt++
+		}
+		rec := DataSampleV2{
+			Schema:              SampleSchemaV2,
+			Arm:                 opts.Arm,
+			DatasetID:           opts.DatasetID,
+			EpisodeID:           t.EpisodeID,
+			CampaignID:          t.CampaignID,
+			ChainID:             t.ChainID,
+			TurnIndex:           t.TurnIndex,
+			ParentID:            t.ParentID,
+			GroupKey:            groupKeyFor(t),
+			Family:              t.Family,
+			BottleneckTag:       t.BottleneckTag,
+			ArchTag:             t.ArchTag,
+			OracleVersion:       t.OracleVersion,
+			Verdict:             t.Verdict,
+			OriginalVerdict:     t.OriginalVerdict,
+			Regraded:            t.Regraded,
+			SOLScore:            t.SOLScore,
+			SOLDelta:            t.SOLDelta,
+			SpeedupPct:          t.SpeedupPct,
+			DiscountedSOLReturn: t.DiscountedSOLReturn,
+			CompileRecovered:    t.CompileRecovered,
+			IsAntiHackNegative:  t.IsAntiHackNegative,
+			DifficultyBucket:    t.DifficultyBucket,
+			FailClass:           t.FailClass,
+			Cases:               t.Cases,
+			BeforeSlice:         redactText(t.BeforeSlice, opts.Verifier),
+			AfterSlice:          redactText(t.AfterSlice, opts.Verifier),
+			DiffHunk:            redactText(t.DiffHunk, opts.Verifier),
+			TraceExcerpt:        redactText(t.TraceExcerpt, opts.Verifier),
+			Summary:             redactText(t.Summary, opts.Verifier),
+			ChainTurnCount:      chainCounts[t.ChainID],
+		}
+		if opts.Arm == ArmRewritten {
+			rec.ContrastiveHint = redactText(contrastiveByBN[t.BottleneckTag], opts.Verifier)
+			rec.PitfallNote = redactText(pitfallByBN[t.BottleneckTag], opts.Verifier)
+		}
+		line, jerr := json.Marshal(rec)
+		if jerr != nil {
+			return DatasetManifest{}, jerr
+		}
+		sb.Write(line)
+		sb.WriteByte('\n')
+	}
+
+	rawJSONL := []byte(sb.String())
+	if err := atomicWriteFile(opts.OutPath, rawJSONL, 0o644); err != nil {
+		return DatasetManifest{}, err
+	}
+	now := nowUTC()
+	manifest := DatasetManifest{
+		DatasetID:       opts.DatasetID,
+		Arm:             opts.Arm,
+		OracleVersion:   oracleVer,
+		ParentDatasetID: opts.ParentDatasetID,
+		OutPath:         opts.OutPath,
+		SHA256:          sha256HexBytes(rawJSONL),
+		TotalInput:      totalInput,
+		ExportedCount:   len(working),
+		DedupDropped:    dedupDropped,
+		ZeroVarDropped:  zeroVarDropped,
+		RegradeFlipped:  regradeFlipped,
+		AntiHackCount:   antiHackCnt,
+		Stats: map[string]any{
+			"positive_count": posCnt,
+			"negative_count": len(working) - posCnt,
+		},
+		CreatedAt: now,
+	}
+
+	statsJSON, _ := json.Marshal(manifest.Stats)
+	if err := db.WithTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO datarsi_dataset_manifests (
+				dataset_id, arm, oracle_version, parent_dataset_id, out_path, sha256,
+				total_input, exported_count, dedup_dropped, zero_var_dropped,
+				regrade_flipped, anti_hack_count, stats_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(dataset_id) DO UPDATE SET
+				out_path = excluded.out_path,
+				sha256 = excluded.sha256,
+				exported_count = excluded.exported_count,
+				dedup_dropped = excluded.dedup_dropped,
+				zero_var_dropped = excluded.zero_var_dropped,
+				regrade_flipped = excluded.regrade_flipped,
+				anti_hack_count = excluded.anti_hack_count,
+				stats_json = excluded.stats_json`,
+			manifest.DatasetID, manifest.Arm, manifest.OracleVersion, manifest.ParentDatasetID,
+			manifest.OutPath, manifest.SHA256, manifest.TotalInput, manifest.ExportedCount,
+			manifest.DedupDropped, manifest.ZeroVarDropped, manifest.RegradeFlipped,
+			manifest.AntiHackCount, string(statsJSON), manifest.CreatedAt,
+		)
+		return err
+	}); err != nil {
+		return DatasetManifest{}, err
+	}
+
+	mb, _ := json.MarshalIndent(manifest, "", "  ")
+	_ = atomicWriteFile(opts.OutPath+".manifest.json", append(mb, '\n'), 0o644)
+	return manifest, nil
+}
+
+// RegradeRebuildConfig triggers non-destructive oracle regrading and chained A/B/C/D dataset rebuild.
+type RegradeRebuildConfig struct {
+	CampaignID          string
+	OracleVersion       string
+	OutDir              string
+	RegradeOverrides    map[string]string
+	RegradeArtifactPath string
+	MaxPerTemplateHash  int
+	DiscountGamma       float64
+	SOLFloorFactor      float64
+	Verifier            *verify.Client
+}
+
+// RegradeRebuildReport summarizes flipped verdicts and all 4 lineage-chained dataset manifests.
+type RegradeRebuildReport struct {
+	OracleVersion      string            `json:"oracle_version"`
+	TotalTrajectories  int               `json:"total_trajectories"`
+	FlippedCount       int               `json:"flipped_count"`
+	GainToInvalidFlips int               `json:"gain_to_invalid_flips"`
+	Flips              map[string]string `json:"flips,omitempty"`
+	Manifests          []DatasetManifest `json:"manifests"`
+}
+
+// RegradeAndRebuild applies tightened oracle verdicts non-destructively in datarsi_trajectories
+// (preserving original_verdict), updates discounted SOL returns, and exports chained A/B/C/D arms.
+func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (RegradeRebuildReport, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	if cfg.OutDir == "" {
+		return RegradeRebuildReport{}, fmt.Errorf("OutDir is required")
+	}
+	if cfg.DiscountGamma <= 0 || cfg.DiscountGamma > 1.0 {
+		cfg.DiscountGamma = defaultDiscountGamma
+	}
+	if cfg.SOLFloorFactor <= 0 || cfg.SOLFloorFactor >= 1.0 {
+		cfg.SOLFloorFactor = defaultSOLFloorFactor
+	}
+	overrides, artVer, err := loadRegradeOverrides(cfg.RegradeArtifactPath, cfg.RegradeOverrides)
+	if err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	oracleVer := firstNonEmpty(cfg.OracleVersion, artVer, "oracle-v2")
+
+	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
+	if err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	rep := RegradeRebuildReport{
+		OracleVersion:     oracleVer,
+		TotalTrajectories: len(trajs),
+		Flips:             map[string]string{},
+	}
+
+	// Update rows non-destructively if overrides are provided.
+	if len(overrides) > 0 {
+		for i := range trajs {
+			nv, ok := overrides[trajs[i].EpisodeID]
+			if !ok || nv == "" {
+				continue
+			}
+			oldV := trajs[i].Verdict
+			if !strings.EqualFold(oldV, nv) {
+				rep.FlippedCount++
+				rep.Flips[trajs[i].EpisodeID] = fmt.Sprintf("%s -> %s", oldV, nv)
+				if oldV == "GAIN" && IsAntiHackVerdict(nv) {
+					rep.GainToInvalidFlips++
+				}
+			}
+			trajs[i].Verdict = nv
+			trajs[i].Regraded = true
+			trajs[i].OracleVersion = oracleVer
+			trajs[i].IsAntiHackNegative = IsAntiHackVerdict(nv)
+			trajs[i].SOLScore, trajs[i].SOLDelta = computeSOLFromSpeedup(trajs[i].SpeedupPct, cfg.SOLFloorFactor, !trajs[i].IsAntiHackNegative)
+			trajs[i].DifficultyBucket = difficultyBucket(nv, trajs[i].SOLScore, trajs[i].SpeedupPct)
+			if fc, _ := ClassifyFailure(nv, trajs[i].TraceExcerpt, trajs[i].Summary, trajs[i].DiffHunk); fc != "" {
+				trajs[i].FailClass = fc
+			}
+		}
+		computeChainReturns(trajs, cfg.DiscountGamma)
+		now := nowUTC()
+		if err := db.WithTx(ctx, func(conn *sql.Conn) error {
+			for _, t := range trajs {
+				_, uerr := conn.ExecContext(ctx, `
+					UPDATE datarsi_trajectories
+					SET verdict = ?, regraded = ?, oracle_version = ?,
+					    sol_score = ?, sol_delta = ?, discounted_sol_return = ?,
+					    compile_recovered = ?, is_anti_hack_negative = ?,
+					    difficulty_bucket = ?, fail_class = ?
+					WHERE episode_id = ?`,
+					t.Verdict, boolToInt(t.Regraded), t.OracleVersion,
+					t.SOLScore, t.SOLDelta, t.DiscountedSOLReturn,
+					boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative),
+					t.DifficultyBucket, t.FailClass, t.EpisodeID,
+				)
+				if uerr != nil {
+					return uerr
+				}
+			}
+			_, rerr := rebuildFailureClustersTx(ctx, conn, cfg.CampaignID, now)
+			return rerr
+		}); err != nil {
+			return RegradeRebuildReport{}, err
+		}
+	}
+
+	// Export chained A_raw -> B_regraded -> C_resampled -> D_rewritten.
+	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	stamp := strings.ReplaceAll(nowUTC()[:19], ":", "")
+	arms := []struct {
+		arm  string
+		file string
+	}{
+		{ArmRaw, "A_raw.jsonl"},
+		{ArmRegraded, "B_regraded.jsonl"},
+		{ArmResampled, "C_resampled.jsonl"},
+		{ArmRewritten, "D_rewritten.jsonl"},
+	}
+	parentID := ""
+	for _, a := range arms {
+		dsID := fmt.Sprintf("%s-%s-%s", firstNonEmpty(cfg.CampaignID, "all"), a.arm, stamp)
+		m, eerr := ExportDatasetArm(ctx, db, ExportArmOptions{
+			CampaignID:         cfg.CampaignID,
+			Arm:                a.arm,
+			DatasetID:          dsID,
+			ParentDatasetID:    parentID,
+			OracleVersion:      oracleVer,
+			OutPath:            filepath.Join(cfg.OutDir, a.file),
+			MaxPerTemplateHash: cfg.MaxPerTemplateHash,
+			DiscountGamma:      cfg.DiscountGamma,
+			SOLFloorFactor:     cfg.SOLFloorFactor,
+			Verifier:           cfg.Verifier,
+		})
+		if eerr != nil {
+			return RegradeRebuildReport{}, eerr
+		}
+		rep.Manifests = append(rep.Manifests, m)
+		parentID = m.DatasetID
+	}
+	return rep, nil
+}

@@ -18,16 +18,21 @@ Query past truth via `kernel-agent-rsi memory closed-index`, `kernel-agent-rsi m
 
 ## Experiment Loop
 
-1. **Deduplicate & check mixed effects**:
+1. **Day-0 calibration & ceiling decomposition**:
+   - Calibrate any local timing proxy against >= 3 known target pairwise deltas before filtering; drop proxies that invert order.
+   - Measure 4 anchors: native DRAM copy, MMA-only staged once, full operator latency, and single-CTA launch floor.
+2. **Deduplicate, check mixed effects & bound upside**:
    - `kernel-agent-rsi memory closed-index --root .karsi-memory --case N --keyword <term> --closed-only`
    - `kernel-agent-rsi memory mixed-effects --root .karsi-memory`
-2. **Profile bottleneck first**:
+   - Run phase ablation to bound upside before writing a new structural kernel; sweep knobs with a single-source sweeper first.
+3. **Profile bottleneck first**:
    - `kernel-agent-rsi profile --backend <ncu|nsys|mcprofiler|rocprofv3|custom> --arch-spec <spec.json> [--parse-file <report>] --memory-root .karsi-memory`
    - Respect `coverage: "partial_upper_bound"` warnings and `mcprofiler_fixed_window_total_cycles` (never treat fixed-window `Total Cycles` as kernel duration).
-3. **One variable**: copy the explicit `--control` parent, make one change, record hypothesis and predicted effect.
-4. **Static preflight & impact radius**:
+4. **One variable (never bundle two hypotheses)**: copy the explicit `--control` parent, make one change, record hypothesis and predicted effect. Use `>= 8` pairs directly for expected gains `< 2%`.
+5. **Static preflight, MIR no-op gate & impact radius**:
    - `kernel-agent-rsi lint kernel candidate.cu` (or `karsi-verify lint kernel candidate.cu --policy policy.json`)
    - `kernel-agent-rsi screen --compile-only --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec <spec.json>`
+   - Stop before touching the GPU if the final MIR/disassembly normalizes to a byte-identical instruction sequence (`canonical no-op`).
 5. **Tiered isolated screen**:
    - `kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec <spec.json> --cache-file .karsi-cache.json --memory-root .karsi-memory [--allow-identical-cases N] [--fwer-comparisons M]`
    - Single-GPU serialized jobs use `kernel-agent-rsi queue enqueue/tick/drain/status`.

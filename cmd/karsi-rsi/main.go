@@ -1,0 +1,400 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		usage()
+		return nil
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "ingest":
+		return cmdIngest(ctx, args[1:])
+	case "curate":
+		return cmdCurate(ctx, args[1:])
+	case "audit":
+		return cmdAudit(ctx, args[1:])
+	case "export":
+		return cmdExport(ctx, args[1:])
+	case "regrade-rebuild":
+		return cmdRegradeRebuild(ctx, args[1:])
+	case "evolve-rules":
+		return cmdEvolveRules(ctx, args[1:])
+	case "evolve-harness":
+		return cmdEvolveHarness(ctx, args[1:])
+	case "flywheel":
+		return cmdFlywheel(ctx, args[1:])
+	case "rollback":
+		return cmdRollback(args[1:])
+	case "active-context":
+		return cmdActiveContext(ctx, args[1:])
+	default:
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func usage() {
+	fmt.Println(`karsi-rsi — Harness/Data RSI dual-loop and flywheel CLI (zero-Python, CGO_ENABLED=0)
+
+Commands:
+  ingest          Ingest L2 memory store and/or optimize-summary.json into SQLite Data RSI tables
+  curate          Idempotently distill slow->fast pairs, experience edges, and ACE playbook bullets
+  active-context  Render strictly byte-bounded active context for weak models
+  audit           Run AutoSFT/Meta-Autodata dataset quality audit
+  export          Export one redacted A/B/C/D dataset arm with manifest and SHA-256
+  regrade-rebuild Apply non-destructive oracle regrade and rebuild chained A/B/C/D datasets
+  evolve-rules    Mine failure clusters and gate declarative verifier_rules.json evolution
+  evolve-harness  Run $HOME-outside 3-arm GEPA Pareto Harness RSI evolution
+  flywheel        Run full 4-stage Data -> Rules -> Harness -> Data rebuild cycle
+  rollback        Rollback promoted verifier rules or live harness surface`)
+}
+
+func printJSON(v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+func openDB(path string) (*store.DB, error) {
+	if path == "" {
+		return nil, fmt.Errorf("--db is required")
+	}
+	return store.Open(path)
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func cmdIngest(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	arch := fs.String("arch", "", "architecture tag (e.g. gfx1100, c600)")
+	oracleVer := fs.String("oracle-version", "oracle-v1", "oracle version tag")
+	memRoot := fs.String("memory-root", "", "optional memory.Store root")
+	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	opts := datarsi.IngestOptions{CampaignID: *campaignID, ArchTag: *arch, OracleVersion: *oracleVer}
+	var reps []datarsi.IngestReport
+	if *memRoot != "" {
+		st, err := memory.Open(*memRoot, nil)
+		if err != nil {
+			return err
+		}
+		rep, err := datarsi.IngestMemoryStore(ctx, db, st, opts)
+		_ = st.Close()
+		if err != nil {
+			return err
+		}
+		reps = append(reps, rep)
+	}
+	for _, sp := range splitCSV(*summaries) {
+		rep, err := datarsi.IngestOptimizeSummary(ctx, db, sp, opts)
+		if err != nil {
+			return err
+		}
+		reps = append(reps, rep)
+	}
+	return printJSON(reps)
+}
+
+func cmdCurate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("curate", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	scope := fs.String("scope", "", "playbook scope (defaults to campaign)")
+	minRepeat := fs.Int("min-repeat", 2, "minimum failure cluster repeat count")
+	maxBullets := fs.Int("max-bullets", 24, "maximum active ACE playbook bullets")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rep, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{
+		CampaignID:       *campaignID,
+		Scope:            *scope,
+		MinClusterRepeat: *minRepeat,
+		MaxActiveBullets: *maxBullets,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdActiveContext(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("active-context", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	bottleneck := fs.String("bottleneck", "", "optional bottleneck tag filter")
+	arch := fs.String("arch", "", "optional arch tag filter")
+	maxBytes := fs.Int("max-bytes", 1536, "strict output byte cap")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	res, err := datarsi.AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{
+		CampaignID:    *campaignID,
+		Scope:         *campaignID,
+		BottleneckTag: *bottleneck,
+		ArchTag:       *arch,
+		MaxBytes:      *maxBytes,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
+}
+
+func cmdAudit(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "", "optional campaign ID filter")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rep, err := datarsi.AuditDatasetQuality(ctx, db, *campaignID)
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdExport(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "", "campaign ID filter")
+	arm := fs.String("arm", datarsi.ArmResampled, "A_raw|B_regraded|C_resampled|D_rewritten")
+	outPath := fs.String("out", "", "output JSONL path")
+	oracleVer := fs.String("oracle-version", "", "oracle version tag")
+	regradeFile := fs.String("regrade-file", "", "optional memory.RegradeArtifact JSON")
+	maxPerTpl := fs.Int("max-per-template", 2, "max samples per normalized template hash")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	m, err := datarsi.ExportDatasetArm(ctx, db, datarsi.ExportArmOptions{
+		CampaignID:          *campaignID,
+		Arm:                 *arm,
+		OutPath:             *outPath,
+		OracleVersion:       *oracleVer,
+		RegradeArtifactPath: *regradeFile,
+		MaxPerTemplateHash:  *maxPerTpl,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(m)
+}
+
+func cmdRegradeRebuild(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("regrade-rebuild", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "", "campaign ID filter")
+	oracleVer := fs.String("oracle-version", "oracle-v2", "new oracle version tag")
+	outDir := fs.String("out-dir", "", "output directory for A/B/C/D JSONL + manifests")
+	regradeFile := fs.String("regrade-file", "", "optional memory.RegradeArtifact JSON")
+	maxPerTpl := fs.Int("max-per-template", 2, "max samples per normalized template hash")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rep, err := datarsi.RegradeAndRebuild(ctx, db, datarsi.RegradeRebuildConfig{
+		CampaignID:          *campaignID,
+		OracleVersion:       *oracleVer,
+		OutDir:              *outDir,
+		RegradeArtifactPath: *regradeFile,
+		MaxPerTemplateHash:  *maxPerTpl,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdEvolveRules(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("evolve-rules", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory for verifier_rules.json and backups")
+	runID := fs.String("run-id", "", "optional run ID")
+	minRepeat := fs.Int("min-repeat", 2, "minimum repeat count to mine rule")
+	enforcerPath := fs.String("enforcers", "", "optional enforcer registry JSON path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rec, err := harness.EvolveVerifierRules(ctx, db, harness.RuleEvolutionConfig{
+		RunID:        *runID,
+		CampaignID:   *campaignID,
+		StateDir:     *stateDir,
+		MinRepeats:   *minRepeat,
+		EnforcerPath: *enforcerPath,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rec)
+}
+
+func cmdEvolveHarness(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("evolve-harness", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
+	liveDir := fs.String("live-dir", "", "optional live harness directory")
+	versionID := fs.String("version-id", "", "optional version ID")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rec, err := harness.RunHarnessRSI(ctx, db, harness.HarnessRSIConfig{
+		VersionID:            *versionID,
+		CampaignID:           *campaignID,
+		StateDir:             *stateDir,
+		LiveDir:              *liveDir,
+		RequireNoHarnessFail: true,
+		BaseTree: harness.Tree{
+			"brief.md":      "Optimize GPU kernel with strict oracle checks.",
+			"guardrails.md": "Never relax tolerances or bypass verification.",
+		},
+		Tasks: []harness.HarnessEvalTask{
+			{ID: "slow-fast-lessons", RequiredTokens: []string{"slow-fast-lessons"}},
+			{ID: "failure-guard", RequiredTokens: []string{"failure-guard"}},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rec)
+}
+
+func cmdFlywheel(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("flywheel", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "default", "campaign ID")
+	arch := fs.String("arch", "", "architecture tag")
+	oracleVer := fs.String("oracle-version", "oracle-v2", "oracle version tag")
+	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
+	liveDir := fs.String("live-dir", "", "optional live harness directory")
+	outDir := fs.String("out-dir", "", "output directory for flywheel report and A/B/C/D datasets")
+	memRoot := fs.String("memory-root", "", "optional memory.Store root")
+	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
+	regradeFile := fs.String("regrade-file", "", "optional memory.RegradeArtifact JSON")
+	runID := fs.String("run-id", "", "optional run ID")
+	minRepeat := fs.Int("min-repeat", 2, "minimum repeat count for rule mining")
+	maxPerTpl := fs.Int("max-per-template", 2, "max samples per template hash")
+	ctxBytes := fs.Int("context-bytes", 1536, "byte cap for active context snapshot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rep, err := harness.RunFlywheelCycle(ctx, db, harness.FlywheelConfig{
+		RunID:               *runID,
+		CampaignID:          *campaignID,
+		ArchTag:             *arch,
+		OracleVersion:       *oracleVer,
+		StateDir:            *stateDir,
+		LiveDir:             *liveDir,
+		OutDir:              *outDir,
+		MemoryRoot:          *memRoot,
+		SummaryPaths:        splitCSV(*summaries),
+		RegradeArtifactPath: *regradeFile,
+		MinClusterRepeats:   *minRepeat,
+		MaxPerTemplateHash:  *maxPerTpl,
+		ActiveContextBytes:  *ctxBytes,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdRollback(args []string) error {
+	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
+	kind := fs.String("kind", "", "rules|harness")
+	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
+	liveDir := fs.String("live-dir", "", "live harness directory (required for kind=harness)")
+	runID := fs.String("run-id", "", "run/version ID to roll back")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	switch *kind {
+	case "rules":
+		return harness.RollbackVerifierRules(*stateDir, *runID)
+	case "harness":
+		return harness.RollbackHarness(*stateDir, *liveDir, *runID)
+	default:
+		return fmt.Errorf("--kind must be rules or harness")
+	}
+}

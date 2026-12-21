@@ -280,6 +280,15 @@ def checksum(t):
     return float(flat[::step].float().sum())
 
 
+def sample_oracle_pair(ref_t, out_t):
+    exp = ref_t.float().flatten()
+    got = out_t.detach().float().cpu().flatten()
+    step = max(1, exp.numel() // ORACLE_POINTS)
+    e_s, g_s = exp[::step].tolist(), got[::step].tolist()
+    g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+    return e_s, g_s
+
+
 def cmd_check(defn):
     wl = load_workload(ARGS.case)
     ref = torch.load(ARGS.ref)
@@ -308,13 +317,17 @@ def cmd_check(defn):
                 if e:
                     errors.append(e)
     if ARGS.oracle_out and len(outs_a) == len(names):
-        exp = ref["A"][0].float().flatten()
-        got = outs_a[0].detach().float().cpu().flatten()
-        step = max(1, exp.numel() // ORACLE_POINTS)
-        e_s, g_s = exp[::step].tolist(), got[::step].tolist()
-        g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+        e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
+        eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
         with open(ARGS.oracle_out, "w") as f:
-            json.dump({"expected": e_s, "output": g_s, "mutated_input": bool(mutated), "config": ORACLE_CONFIG}, f)
+            json.dump({
+                "expected": e_s,
+                "output": g_s,
+                "expected_b": eb_s,
+                "output_b": gb_s,
+                "mutated_input": bool(mutated),
+                "config": ORACLE_CONFIG,
+            }, f)
     if errors:
         die("check failed: " + " | ".join(errors))
 
@@ -531,14 +544,18 @@ def cmd_resident(defn):
 
             oracle_path = ""
             if len(outs_a) == len(names):
-                exp = ref["A"][0].float().flatten()
-                got = outs_a[0].detach().float().cpu().flatten()
-                step = max(1, exp.numel() // ORACLE_POINTS)
-                e_s, g_s = exp[::step].tolist(), got[::step].tolist()
-                g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+                e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
+                eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
                 oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
                 with open(oracle_path, "w") as f:
-                    json.dump({"expected": e_s, "output": g_s, "mutated_input": bool(mutated), "config": ORACLE_CONFIG}, f)
+                    json.dump({
+                        "expected": e_s,
+                        "output": g_s,
+                        "expected_b": eb_s,
+                        "output_b": gb_s,
+                        "mutated_input": bool(mutated),
+                        "config": ORACLE_CONFIG,
+                    }, f)
 
             if errors:
                 return {
@@ -652,14 +669,18 @@ def cmd_check_multi(defn):
                     if e:
                         all_errors.append(e)
         if ARGS.oracle_dir and len(outs_a) == len(names):
-            exp = ref["A"][0].float().flatten()
-            got = outs_a[0].detach().float().cpu().flatten()
-            step = max(1, exp.numel() // ORACLE_POINTS)
-            e_s, g_s = exp[::step].tolist(), got[::step].tolist()
-            g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
+            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
             op = os.path.join(ARGS.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json")
             with open(op, "w") as f:
-                json.dump({"expected": e_s, "output": g_s, "mutated_input": bool(mutated), "config": ORACLE_CONFIG}, f)
+                json.dump({
+                    "expected": e_s,
+                    "output": g_s,
+                    "expected_b": eb_s,
+                    "output_b": gb_s,
+                    "mutated_input": bool(mutated),
+                    "config": ORACLE_CONFIG,
+                }, f)
     if all_errors:
         die("check-multi failed: " + " | ".join(all_errors))
 

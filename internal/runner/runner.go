@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const (
@@ -285,56 +289,24 @@ func Status(attemptDir string) (StatusResult, error) {
 		return StatusResult{}, err
 	}
 	if spec.Transport == "local" {
-		if b, err := os.ReadFile(filepath.Join(abs, "exit_code")); err == nil {
-			raw := strings.TrimSpace(string(b))
-			if code, convErr := strconv.Atoi(raw); convErr == nil {
-				st := "FAILED"
-				if code == 0 {
-					st = "SUCCEEDED"
-				}
-				return StatusResult{State: st, ExitCode: &code}, nil
-			}
-			// Empty/partial exit_code file during write window must not be treated as exit 0.
-			return StatusResult{State: "EXITED_WITHOUT_CODE"}, nil
+		lp := probe.LivenessProbe{Config: probe.LivenessConfig{Transport: "local", LocalDir: abs}}
+		st, err := lp.Inspect(context.Background())
+		if err != nil {
+			return StatusResult{}, err
 		}
-		if b, err := os.ReadFile(filepath.Join(abs, "job.pid")); err == nil {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-			if pidAlive(pid) {
-				return StatusResult{State: "RUNNING", PID: pid}, nil
-			}
-			return StatusResult{State: "EXITED_WITHOUT_CODE", PID: pid}, nil
-		}
-		return StatusResult{State: "PREPARED"}, nil
+		return StatusResult{State: st.State, PID: st.PID, ExitCode: st.ExitCode}, nil
 	}
 
-	probe := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", shellQuote(spec.RemoteDir))
-	out, err := exec.Command("ssh", spec.SSHHost, probe).Output()
+	lp := probe.LivenessProbe{Config: probe.LivenessConfig{
+		Transport: "ssh",
+		SSHHost:   spec.SSHHost,
+		RemoteDir: spec.RemoteDir,
+	}}
+	st, err := lp.Inspect(context.Background())
 	if err != nil {
 		return StatusResult{}, err
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	tok := lines[len(lines)-1]
-	switch {
-	case strings.HasPrefix(tok, "DONE:"):
-		raw := strings.TrimSpace(strings.TrimPrefix(tok, "DONE:"))
-		code, convErr := strconv.Atoi(raw)
-		if convErr != nil {
-			return StatusResult{State: "EXITED_WITHOUT_CODE"}, nil
-		}
-		st := "FAILED"
-		if code == 0 {
-			st = "SUCCEEDED"
-		}
-		return StatusResult{State: st, ExitCode: &code}, nil
-	case strings.HasPrefix(tok, "RUNNING:"):
-		pid, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(tok, "RUNNING:")))
-		return StatusResult{State: "RUNNING", PID: pid}, nil
-	case strings.HasPrefix(tok, "LOST:"):
-		pid, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(tok, "LOST:")))
-		return StatusResult{State: "EXITED_WITHOUT_CODE", PID: pid}, nil
-	default:
-		return StatusResult{State: "PREPARED"}, nil
-	}
+	return StatusResult{State: st.State, PID: st.PID, ExitCode: st.ExitCode}, nil
 }
 
 // Kill terminates a running local attempt's entire process group cleanly.
@@ -358,7 +330,7 @@ func Kill(attemptDir string) error {
 	if err != nil || pid <= 0 {
 		return fmt.Errorf("invalid pid file: %q", string(b))
 	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := proc.KillGroup(pid); err != nil {
 		// Fallback to single PID if process group does not exist.
 		if err2 := syscall.Kill(pid, syscall.SIGKILL); err2 != nil && !errors.Is(err2, syscall.ESRCH) {
 			return err

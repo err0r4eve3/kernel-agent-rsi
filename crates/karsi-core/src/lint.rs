@@ -325,6 +325,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 || source.contains("mcError_t")
                 || source.contains("threadIdx")
                 || source.contains("blockIdx")
+                || source.contains("__shared__")
+                || source.contains("cp.async")
+                || source.contains("memcpy_async")
         }
     };
     let code_lines = strip_comments_and_strings_for_lang(source, is_cuda_cpp);
@@ -721,6 +724,78 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             message: format!("attention-precision-hint: accumulating directly into low-precision variable '{hv}'; prefer float accumulator"),
                             excerpt: excerpt_of(orig),
                         });
+                        break;
+                    }
+                }
+            }
+        }
+
+        // KP16: async copy without paired wait primitive (CAKE / KernelArmor lightweight check).
+        let re_async_copy = Regex::new(
+            r"\b(?:cp\.async|cp_async|cuda::memcpy_async|memcpy_async|__pipeline_memcpy_async)\b",
+        )
+        .unwrap();
+        let re_async_wait = Regex::new(
+            r"\b(?:wait_group|wait_all|cp_async_wait|arrive_and_wait|__pipeline_wait_prior|bar\.sync|__syncthreads)\b",
+        )
+        .unwrap();
+        let has_async_wait = code_lines.iter().any(|(_, c)| re_async_wait.is_match(c));
+        if !has_async_wait {
+            for (lineno, code_part) in &code_lines {
+                if re_async_copy.is_match(code_part) {
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP16".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: "async-copy-unpaired-wait: async copy primitive detected with no wait_group/arrive_and_wait/__pipeline_wait_prior/bar.sync/__syncthreads anywhere in file".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // KP17: __shared__ buffer written with no block/warp synchronization primitive in file.
+        let re_shared_decl = Regex::new(
+            r"\b__shared__\b[^;]*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*(?:[=;]|$)",
+        )
+        .unwrap();
+        let re_any_sync = Regex::new(
+            r"\b(?:__syncthreads|__barrier|__syncwarp|bar\.sync|cooperative_groups::sync|arrive_and_wait)\b",
+        )
+        .unwrap();
+        let mut shared_vars: BTreeSet<String> = BTreeSet::new();
+        for (_, code_part) in &code_lines {
+            for caps in re_shared_decl.captures_iter(code_part) {
+                let name = caps[1].to_string();
+                if !matches!(
+                    name.as_str(),
+                    "float" | "int" | "double" | "half" | "__half" | "char" | "short" | "uint32_t" | "int32_t" | "unsigned" | "const" | "volatile"
+                ) {
+                    shared_vars.insert(name);
+                }
+            }
+        }
+        let has_any_sync = code_lines.iter().any(|(_, c)| re_any_sync.is_match(c));
+        if !shared_vars.is_empty() && !has_any_sync {
+            let mut reported = false;
+            for (lineno, code_part) in &code_lines {
+                if reported {
+                    break;
+                }
+                for sv in &shared_vars {
+                    let pat = format!(r"\b{}\s*\[[^\]]*\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?:[^=]|$)", regex::escape(sv));
+                    if Regex::new(&pat).map(|r| r.is_match(code_part)).unwrap_or(false) {
+                        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP17".into(),
+                            severity: port_sev,
+                            line: *lineno,
+                            message: format!("shared-write-without-sync: __shared__ buffer '{sv}' is written with no synchronization primitive in file"),
+                            excerpt: excerpt_of(orig),
+                        });
+                        reported = true;
                         break;
                     }
                 }
@@ -1592,5 +1667,57 @@ __global__ void reduce_k(float* out, float v) {
         };
         let rep_strict = lint_kernel_source(bad64, &pol_strict);
         assert!(!rep_strict.passed, "strict_portability should promote KP11-KP13 to errors");
+    }
+
+    #[test]
+    fn test_kp16_async_copy_and_kp17_shared_sync() {
+        let pol = PreflightPolicy {
+            language: "cuda".into(),
+            strict_portability: false,
+            ..Default::default()
+        };
+
+        let bad_async = r#"
+__global__ void bad_cp(float* smem, const float* gmem) {
+    __pipeline_memcpy_async(smem, gmem, 16);
+}
+"#;
+        let r16 = lint_kernel_source(bad_async, &pol);
+        assert!(!r16.passed && r16.diagnostics.iter().any(|d| d.rule_id == "KP16"), "{r16:?}");
+
+        let good_async = r#"
+__global__ void good_cp(float* smem, const float* gmem) {
+    __pipeline_memcpy_async(smem, gmem, 16);
+    __pipeline_wait_prior(0);
+    __syncthreads();
+}
+"#;
+        let r16_ok = lint_kernel_source(good_async, &pol);
+        assert!(r16_ok.passed && !r16_ok.diagnostics.iter().any(|d| d.rule_id == "KP16"), "{r16_ok:?}");
+
+        let bad_shared = r#"
+__global__ void bad_smem(float* out, const float* in) {
+    __shared__ float tile[64];
+    tile[threadIdx.x] = in[threadIdx.x];
+    out[threadIdx.x] = tile[63 - threadIdx.x];
+}
+"#;
+        let r17 = lint_kernel_source(bad_shared, &pol);
+        assert!(r17.passed && r17.diagnostics.iter().any(|d| d.rule_id == "KP17" && d.severity == Severity::Warning), "{r17:?}");
+
+        let pol_strict = PreflightPolicy { strict_portability: true, ..pol.clone() };
+        let r17_strict = lint_kernel_source(bad_shared, &pol_strict);
+        assert!(!r17_strict.passed && r17_strict.diagnostics.iter().any(|d| d.rule_id == "KP17" && d.severity == Severity::Error), "{r17_strict:?}");
+
+        let good_shared = r#"
+__global__ void good_smem(float* out, const float* in) {
+    __shared__ float tile[64];
+    tile[threadIdx.x] = in[threadIdx.x];
+    __syncthreads();
+    out[threadIdx.x] = tile[63 - threadIdx.x];
+}
+"#;
+        let r17_ok = lint_kernel_source(good_shared, &pol_strict);
+        assert!(r17_ok.passed && !r17_ok.diagnostics.iter().any(|d| d.rule_id == "KP17"), "{r17_ok:?}");
     }
 }

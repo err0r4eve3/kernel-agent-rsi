@@ -1,0 +1,259 @@
+#!/bin/sh
+# real_boundary_audit.sh - Zero-Python real-boundary audit for kernel-agent-rsi.
+# Usage:
+#   ./scripts/real_boundary_audit.sh [repo_root]
+#   ./scripts/real_boundary_audit.sh --selftest
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+VERIFY_BIN_OVERRIDE=""
+
+has_go_mod_dep() {
+  gm="$1"
+  [ -f "$gm" ] || return 1
+  awk '
+    {
+      sub(/\/\/.*/, "")
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      if ($0 == "") next
+      if (in_block) {
+        if ($0 == ")") { in_block = 0; next }
+        if (NF >= 2 && $2 ~ /^v/) { print $1; found = 1; exit 0 }
+        next
+      }
+      if ($0 ~ /^require[[:space:]]*\($/) { in_block = 1; next }
+      if ($0 ~ /^require[[:space:]]+[^[:space:]]+[[:space:]]+v/) { print $2; found = 1; exit 0 }
+    }
+    END { if (!found) exit 1 }
+  ' "$gm"
+}
+
+run_audit() {
+  root="$1"
+  verify_bin="${VERIFY_BIN_OVERRIDE:-$root/target/release/karsi-verify}"
+  fails=0
+  warns=0
+
+  # Check 1: relative source/config paths referenced in examples/*/*.json must exist.
+  c1_bad=0
+  for cfg in "$root"/examples/*/*.json; do
+    [ -f "$cfg" ] || continue
+    cfg_dir=$(dirname -- "$cfg")
+    # Extract quoted relative paths ending in .cu/.c/.py/.sh/.json (skip template placeholders and URLs).
+    paths=$(grep -oE '"(\./|examples/)[^"{}*[:space:]]+\.(cu|c|py|sh|json)"' "$cfg" 2>/dev/null | sed 's/^"//; s/"$//' | sort -u || true)
+    for rel in $paths; do
+      if [ ! -e "$cfg_dir/$rel" ] && [ ! -e "$root/$rel" ]; then
+        echo "FAIL [C1 missing-example-ref] ${cfg#$root/}: $rel"
+        c1_bad=$((c1_bad + 1))
+      fi
+    done
+  done
+  if [ "$c1_bad" -eq 0 ]; then
+    echo "PASS [C1 example-refs]"
+  else
+    fails=$((fails + c1_bad))
+  fi
+
+  # Check 2: shipped candidate kernel sources must pass T0 karsi-verify lint kernel.
+  c2_bad=0
+  c2_checked=0
+  if [ -x "$verify_bin" ]; then
+    for cu in "$root"/examples/cuda_*/*kernel*.cu "$root"/examples/cuda_*/*candidate*.cu; do
+      [ -f "$cu" ] || continue
+      base=$(basename -- "$cu")
+      case "$base" in
+        *harness*|*ref*|*bench*|*check*) continue ;;
+      esac
+      c2_checked=$((c2_checked + 1))
+      out=$("$verify_bin" lint kernel "$cu" 2>&1 || true)
+      if ! printf '%s\n' "$out" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
+        echo "FAIL [C2 t0-lint] ${cu#$root/}: failed karsi-verify lint kernel"
+        c2_bad=$((c2_bad + 1))
+      fi
+    done
+    if [ "$c2_bad" -eq 0 ]; then
+      echo "PASS [C2 t0-lint] ($c2_checked kernel file(s))"
+    else
+      fails=$((fails + c2_bad))
+    fi
+  else
+    echo "WARN [C2 t0-lint] skipped ($verify_bin not built)"
+    warns=$((warns + 1))
+  fi
+
+  # Check 3: core verification APIs must have >=1 non-test production caller.
+  c3_bad=0
+  c3_checked=0
+  for sym in ZooAudit CheckEnvironment ParseNCU; do
+    # Only enforce if the symbol is defined in internal/ or cmd/ non-test Go code.
+    def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
+    [ -n "$def_files" ] || continue
+    c3_checked=$((c3_checked + 1))
+    callers=$(grep -rnE "(^|[^A-Za-z0-9_])${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' | grep -vE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" || true)
+    if [ -z "$callers" ]; then
+      echo "FAIL [C3 zero-prod-caller] $sym defined in Go code but has 0 non-test callers"
+      c3_bad=$((c3_bad + 1))
+    fi
+  done
+  if [ "$c3_checked" -eq 0 ]; then
+    echo "PASS [C3 prod-callers] (0 target symbols defined)"
+  elif [ "$c3_bad" -eq 0 ]; then
+    echo "PASS [C3 prod-callers] ($c3_checked symbol(s) have prod callers)"
+  else
+    fails=$((fails + c3_bad))
+  fi
+
+  # Check 4: active specs/*.md (excluding archive/) consistency with go.mod & count warning.
+  c4_bad=0
+  first_dep=""
+  if first_dep=$(has_go_mod_dep "$root/go.mod"); then
+    :
+  else
+    first_dep=""
+  fi
+  active_count=0
+  if [ -d "$root/specs" ]; then
+    for sp in "$root"/specs/*.md; do
+      [ -f "$sp" ] || continue
+      active_count=$((active_count + 1))
+      if [ -n "$first_dep" ]; then
+        # Exclude ## 非目标 lines and 3rd table column (否决的方案) inside ## 关键决策.
+        hit=$(awk '
+          /^##[[:space:]]+/ {
+            sec = $0
+            sub(/^##[[:space:]]+([0-9]+[.、][[:space:]]*)?/, "", sec)
+            next
+          }
+          sec ~ /^非目标/ { next }
+          {
+            line = $0
+            if (sec ~ /^关键决策/ && line ~ /^[[:space:]]*\|/) {
+              if (line ~ /^[[:space:]]*\|[[:space:]:|-]+\|[[:space:]]*$/) next
+              n = split(line, cols, "|")
+              if (n >= 4) line = cols[2] " | " cols[3]
+            }
+            if (line ~ /零外部依赖|零第三方[[:space:]]*Go[[:space:]]*依赖/) {
+              print NR ": " line
+            }
+          }
+        ' "$sp")
+        if [ -n "$hit" ]; then
+          echo "FAIL [C4 spec-gomod-conflict] ${sp#$root/}: claims zero external deps, but go.mod requires $first_dep"
+          c4_bad=$((c4_bad + 1))
+        fi
+      fi
+    done
+  fi
+  if [ "$active_count" -gt 2 ]; then
+    echo "WARN [C4 active-specs] $active_count active specs in specs/ (>2); archive delivered specs and check parallel conflicts"
+    warns=$((warns + 1))
+  fi
+  if [ "$c4_bad" -eq 0 ]; then
+    echo "PASS [C4 spec-gomod-consistency]"
+  else
+    fails=$((fails + c4_bad))
+  fi
+
+  # Check 5: Architecture boundary lint (A1-A6) when scripts/arch_lint.sh is present.
+  if [ -x "$root/scripts/arch_lint.sh" ]; then
+    if "$root/scripts/arch_lint.sh" "$root"; then
+      echo "PASS [C5 arch-lint]"
+    else
+      echo "FAIL [C5 arch-lint] scripts/arch_lint.sh failed"
+      fails=$((fails + 1))
+    fi
+  fi
+
+  echo "SUMMARY: fails=$fails warns=$warns"
+  [ "$fails" -eq 0 ]
+}
+
+run_selftest() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/karsi-rba-XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+
+  # Use the real built karsi-verify if present so C2 tests the real linter against real KP09.
+  if [ -x "$DEFAULT_ROOT/target/release/karsi-verify" ]; then
+    VERIFY_BIN_OVERRIDE="$DEFAULT_ROOT/target/release/karsi-verify"
+  fi
+
+  bad_root="$tmp/bad"
+  mkdir -p "$bad_root/examples/flash_mla_playbook" \
+           "$bad_root/examples/cuda_adapter" \
+           "$bad_root/internal/verify" \
+           "$bad_root/cmd/app" \
+           "$bad_root/specs/archive"
+
+  # Bad C1: missing ./parent_mla.cu (tonight's real issue)
+  printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$bad_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
+  # Bad C2: parent_kernel.cu using fopen( (tonight's real KP09 issue)
+  printf '#include <stdio.h>\n__global__ void k() {}\nint helper() { FILE *f = fopen("ref.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/cuda_adapter/parent_kernel.cu"
+  # Bad C3: ZooAudit defined, called only in *_test.go (tonight's real issue)
+  printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$bad_root/internal/verify/client.go"
+  printf 'package verify\nfunc TestZoo() { var c Client; c.ZooAudit() }\n' > "$bad_root/internal/verify/client_test.go"
+  # Bad C4: go.mod requires modernc.org/sqlite while spec claims 零外部依赖
+  printf 'module demo\n\ngo 1.26.0\n\nrequire (\n\tmodernc.org/sqlite v1.64.0\n)\n' > "$bad_root/go.mod"
+  printf '# Demo\n\n## 约束\n- 保持零外部依赖。\n' > "$bad_root/specs/2026-12-22-a.md"
+  printf '# B\n' > "$bad_root/specs/2026-12-22-b.md"
+  printf '# C\n' > "$bad_root/specs/2026-12-22-c.md"
+
+  bad_out=$(run_audit "$bad_root" 2>&1 || true)
+  st_fail=0
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller]" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
+    if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
+      echo "SELFTEST FAIL: expected '$marker'"
+      echo "$bad_out"
+      st_fail=1
+    fi
+  done
+  if [ -n "$VERIFY_BIN_OVERRIDE" ]; then
+    if ! printf '%s\n' "$bad_out" | grep -qF "FAIL [C2 t0-lint]"; then
+      echo "SELFTEST FAIL: expected 'FAIL [C2 t0-lint]'"
+      echo "$bad_out"
+      st_fail=1
+    fi
+  fi
+
+  # Good fixture: all 4 checks must pass with 0 fails and 0 warns.
+  good_root="$tmp/good"
+  mkdir -p "$good_root/examples/flash_mla_playbook" \
+           "$good_root/examples/cuda_adapter" \
+           "$good_root/internal/verify" \
+           "$good_root/internal/funnel" \
+           "$good_root/cmd/app" \
+           "$good_root/specs"
+
+  printf '// clean kernel\n' > "$good_root/examples/flash_mla_playbook/parent_mla.cu"
+  printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$good_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
+  printf '__global__ void vec_add(const float *a, float *b, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) b[i] = a[i]; }\n' > "$good_root/examples/cuda_adapter/parent_kernel.cu"
+  printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
+  printf 'package funnel\nfunc Run(c *Client) { c.ZooAudit() }\n' > "$good_root/internal/funnel/oracle.go"
+  printf 'module demo\n\ngo 1.26.0\n\nrequire modernc.org/sqlite v1.64.0\n' > "$good_root/go.mod"
+  printf '# Demo\n\n## 约束\n- 允许纯 Go modernc.org/sqlite。\n\n## 非目标\n- 零外部依赖。\n' > "$good_root/specs/2026-12-22-a.md"
+
+  good_out=$(run_audit "$good_root" 2>&1) || {
+    echo "SELFTEST FAIL: good fixture should exit 0"
+    echo "$good_out"
+    st_fail=1
+  }
+  if ! printf '%s\n' "$good_out" | grep -qF "SUMMARY: fails=0 warns=0"; then
+    echo "SELFTEST FAIL: good fixture expected fails=0 warns=0"
+    echo "$good_out"
+    st_fail=1
+  fi
+
+  if [ "$st_fail" -eq 0 ]; then
+    echo "selftest OK (all historical bad samples caught, good fixture clean)"
+    return 0
+  fi
+  return 1
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+  exit $?
+fi
+
+run_audit "${1:-$DEFAULT_ROOT}"

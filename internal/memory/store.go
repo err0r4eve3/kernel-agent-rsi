@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -97,6 +98,21 @@ type RecallHit struct {
 	SourceExcerpts []SourceExcerpt `json:"source_excerpts,omitempty"`
 }
 
+type noteState struct {
+	size        int64
+	mtime       int64
+	quarantined bool
+	tainted     bool
+}
+
+// NoteAudit reports the lint and quarantine outcome of one note audited by SyncNotes.
+type NoteAudit struct {
+	Name        string            `json:"name"`
+	Quarantined bool              `json:"quarantined"`
+	Tainted     bool              `json:"tainted"`
+	Report      verify.LintReport `json:"report"`
+}
+
 // Store implements the 3-layer file-truth memory:
 //   - L2: episodes/episodes.jsonl + episodes/blobs/<id>/ (immutable, append-only)
 //   - L1: notes/<slug>.md (derived OKF notes gated by Rust memlint)
@@ -106,6 +122,13 @@ type Store struct {
 	Root     string
 	Verifier *verify.Client
 	index    searchIndex
+
+	mu             sync.RWMutex
+	noteCache      map[string]noteState
+	quarantined    map[string][]verify.LintDiagnostic
+	tainted        map[string]bool
+	lastPolicyHash string
+	lastEpCount    int
 }
 
 // Open initializes directory structure under root and attaches a Rust verifier client.
@@ -132,14 +155,19 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		}
 	}
 	s := &Store{
-		Root:     root,
-		Verifier: verifier,
+		Root:        root,
+		Verifier:    verifier,
+		noteCache:   make(map[string]noteState),
+		quarantined: make(map[string][]verify.LintDiagnostic),
+		tainted:     make(map[string]bool),
 	}
 	idx, err := openSearchIndex(filepath.Join(root, "cache"))
 	if err != nil {
 		return nil, err
 	}
 	s.index = idx
+	// Audit existing notes on open without blocking on bad files written out-of-band.
+	_, _ = s.SyncNotes()
 	return s, nil
 }
 
@@ -516,12 +544,19 @@ func (s *Store) DiffEpisodes(idA, idB string) (string, error) {
 	return UnifiedDiff(idA, idB, a, b), nil
 }
 
-// WriteNote validates an L1 Markdown note through Rust `memlint` before writing.
-// Any error-level diagnostic blocks the write and returns both the LintReport and an error.
+// WriteNote validates an L1 Markdown note through Rust `memlint` and provenance
+// warnings before writing. Any error-level diagnostic blocks the write and
+// returns both the LintReport and an error.
 func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (verify.LintReport, error) {
-	ids, err := s.KnownEpisodeIDs()
+	eps, err := s.ListEpisodes()
 	if err != nil {
 		return verify.LintReport{}, err
+	}
+	epMap := make(map[string]Episode, len(eps))
+	ids := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		epMap[ep.ID] = ep
+		ids = append(ids, ep.ID)
 	}
 	if len(cfg.KnownEpisodeIDs) == 0 {
 		if len(ids) == 0 {
@@ -537,6 +572,11 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 	if err != nil {
 		return verify.LintReport{}, err
 	}
+	name := safeID(strings.TrimSuffix(slug, ".md")) + ".md"
+	policy, _ := s.Policy()
+	_, peers, _ := s.ListNotes()
+	extra := checkNoteProvenance(name, content, epMap, peers, policy)
+	mergeDiagnostics(&report, extra)
 	if !report.Passed || report.ErrorCount > 0 {
 		return report, fmt.Errorf("memlint blocked note %q (%d error(s))", slug, report.ErrorCount)
 	}
@@ -551,7 +591,6 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
-	name := safeID(strings.TrimSuffix(slug, ".md")) + ".md"
 	target := filepath.Join(s.notesDir(), name)
 	if err := atomicWriteFile(target, []byte(content), 0o644); err != nil {
 		return report, err
@@ -563,7 +602,202 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 			return report, err
 		}
 	}
+	tainted := hasRule(extra, RuleSourceTaint)
+	fi, statErr := os.Stat(target)
+	s.mu.Lock()
+	if s.noteCache == nil {
+		s.noteCache = make(map[string]noteState)
+	}
+	if s.quarantined == nil {
+		s.quarantined = make(map[string][]verify.LintDiagnostic)
+	}
+	if s.tainted == nil {
+		s.tainted = make(map[string]bool)
+	}
+	delete(s.quarantined, name)
+	if tainted {
+		s.tainted[name] = true
+	} else {
+		delete(s.tainted, name)
+	}
+	if statErr == nil {
+		s.noteCache[name] = noteState{
+			size:        fi.Size(),
+			mtime:       fi.ModTime().UnixNano(),
+			quarantined: false,
+			tainted:     tainted,
+		}
+	}
+	s.lastPolicyHash = s.policyHash()
+	s.lastEpCount = len(eps)
+	s.mu.Unlock()
 	return report, nil
+}
+
+// SyncNotes audits new, changed, previously flagged, or policy/episode-affected
+// notes on disk. Invalid notes stay on disk but are quarantined (removed from
+// the search index and excluded from index.md) until repaired.
+func (s *Store) SyncNotes() ([]NoteAudit, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.noteCache == nil {
+		s.noteCache = make(map[string]noteState)
+	}
+	if s.quarantined == nil {
+		s.quarantined = make(map[string][]verify.LintDiagnostic)
+	}
+	if s.tainted == nil {
+		s.tainted = make(map[string]bool)
+	}
+
+	eps, err := s.ListEpisodes()
+	if err != nil {
+		return nil, err
+	}
+	pHash := s.policyHash()
+	policyChanged := pHash != s.lastPolicyHash
+	epCountChanged := len(eps) != s.lastEpCount
+
+	entries, err := os.ReadDir(s.notesDir())
+	if errors.Is(err, os.ErrNotExist) {
+		entries = nil
+	} else if err != nil {
+		return nil, err
+	}
+
+	type diskNote struct {
+		name  string
+		size  int64
+		mtime int64
+	}
+	present := make(map[string]bool, len(entries))
+	var toCheck []diskNote
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		name := ent.Name()
+		present[name] = true
+		fi, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		st, seen := s.noteCache[name]
+		changed := !seen || st.size != fi.Size() || st.mtime != fi.ModTime().UnixNano()
+		if changed || policyChanged || epCountChanged || st.quarantined || st.tainted {
+			toCheck = append(toCheck, diskNote{
+				name:  name,
+				size:  fi.Size(),
+				mtime: fi.ModTime().UnixNano(),
+			})
+		}
+	}
+
+	var audits []NoteAudit
+	if len(toCheck) > 0 {
+		epMap := make(map[string]Episode, len(eps))
+		ids := make([]string, 0, len(eps))
+		for _, ep := range eps {
+			epMap[ep.ID] = ep
+			ids = append(ids, ep.ID)
+		}
+		knownIDs := ids
+		if len(knownIDs) == 0 {
+			knownIDs = []string{"__empty_store_no_episodes__"}
+		}
+		policy, _ := s.Policy()
+		_, peers, _ := s.ListNotes()
+		for _, dn := range toCheck {
+			raw, ok := peers[dn.name]
+			if !ok {
+				b, rerr := os.ReadFile(filepath.Join(s.notesDir(), dn.name))
+				if rerr != nil {
+					continue
+				}
+				raw = string(b)
+			}
+			rep, lerr := s.Verifier.LintMemory(raw, verify.MemoryLintConfig{
+				KnownEpisodeIDs: knownIDs,
+				IsL0Index:       false,
+			})
+			if lerr != nil {
+				continue
+			}
+			extra := checkNoteProvenance(dn.name, raw, epMap, peers, policy)
+			mergeDiagnostics(&rep, extra)
+
+			q := !rep.Passed || rep.ErrorCount > 0
+			tainted := !q && hasRule(extra, RuleSourceTaint)
+			if q {
+				s.quarantined[dn.name] = append([]verify.LintDiagnostic(nil), rep.Diagnostics...)
+				delete(s.tainted, dn.name)
+				if s.index != nil {
+					_ = s.index.Delete("note", dn.name)
+				}
+			} else {
+				delete(s.quarantined, dn.name)
+				if tainted {
+					s.tainted[dn.name] = true
+				} else {
+					delete(s.tainted, dn.name)
+				}
+				if s.index != nil {
+					srcs := parseSourcesFrontmatter(raw)
+					title := extractNoteTitle(dn.name, raw)
+					_ = s.index.Upsert("note", dn.name, title, raw, srcs)
+				}
+			}
+			s.noteCache[dn.name] = noteState{
+				size:        dn.size,
+				mtime:       dn.mtime,
+				quarantined: q,
+				tainted:     tainted,
+			}
+			audits = append(audits, NoteAudit{
+				Name:        dn.name,
+				Quarantined: q,
+				Tainted:     tainted,
+				Report:      rep,
+			})
+		}
+	}
+
+	// Remove deleted notes from cache and search index.
+	for name := range s.noteCache {
+		if !present[name] {
+			delete(s.noteCache, name)
+			delete(s.quarantined, name)
+			delete(s.tainted, name)
+			if s.index != nil {
+				_ = s.index.Delete("note", name)
+			}
+		}
+	}
+	if s.index != nil {
+		for _, name := range s.index.Keys("note") {
+			if !present[name] {
+				_ = s.index.Delete("note", name)
+			}
+		}
+	}
+
+	s.lastPolicyHash = pHash
+	s.lastEpCount = len(eps)
+	return audits, nil
+}
+
+// QuarantinedNotes returns a copy of notes currently quarantined by SyncNotes.
+func (s *Store) QuarantinedNotes() map[string][]verify.LintDiagnostic {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]verify.LintDiagnostic, len(s.quarantined))
+	for k, v := range s.quarantined {
+		cp := make([]verify.LintDiagnostic, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
 }
 
 // ListNotes returns all L1 note filenames and their contents sorted by name.
@@ -624,18 +858,27 @@ func (s *Store) WriteL0Index(content string, maxLines, maxBytes int) (verify.Lin
 }
 
 // RebuildL0Index builds a compact L0 index from active L1 notes (capped to maxLines).
+// Deprecated, quarantined, and external-tainted (ML13) notes are excluded.
 func (s *Store) RebuildL0Index(maxLines int) (string, verify.LintReport, error) {
 	if maxLines <= 0 {
 		maxLines = 40
 	}
+	_, _ = s.SyncNotes()
 	names, contents, err := s.ListNotes()
 	if err != nil {
 		return "", verify.LintReport{}, err
 	}
+	s.mu.RLock()
 	lines := []string{"# Memory Index (L0)", ""}
 	for _, name := range names {
 		if len(lines) >= maxLines {
 			break
+		}
+		if _, isQ := s.quarantined[name]; isQ {
+			continue
+		}
+		if s.tainted[name] {
+			continue
 		}
 		body := contents[name]
 		if strings.Contains(strings.ToLower(body), "status: deprecated") {
@@ -644,12 +887,14 @@ func (s *Store) RebuildL0Index(maxLines int) (string, verify.LintReport, error) 
 		title := extractNoteTitle(name, body)
 		lines = append(lines, fmt.Sprintf("- [%s](%s)", title, name))
 	}
+	s.mu.RUnlock()
 	content := strings.Join(lines, "\n") + "\n"
 	rep, err := s.WriteL0Index(content, maxLines, DefaultL0Bytes)
 	return content, rep, err
 }
 
 // Reindex wipes and rebuilds the search cache purely from file-truth L1/L2 files.
+// Notes that fail memlint stay quarantined out of the rebuilt search index.
 func (s *Store) Reindex() error {
 	if s.index != nil {
 		_ = s.index.Close()
@@ -679,19 +924,16 @@ func (s *Store) Reindex() error {
 		}
 	}
 
-	names, contents, err := s.ListNotes()
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		body := contents[name]
-		srcs := parseSourcesFrontmatter(body)
-		title := extractNoteTitle(name, body)
-		if err := s.index.Upsert("note", name, title, body, srcs); err != nil {
-			return err
-		}
-	}
-	return nil
+	s.mu.Lock()
+	s.noteCache = make(map[string]noteState)
+	s.quarantined = make(map[string][]verify.LintDiagnostic)
+	s.tainted = make(map[string]bool)
+	s.lastPolicyHash = ""
+	s.lastEpCount = -1
+	s.mu.Unlock()
+
+	_, err = s.SyncNotes()
+	return err
 }
 
 // Recall searches L1 notes and L2 episodes, attaching verbatim L2 source excerpts to L1 hits.
@@ -703,6 +945,8 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 		if err := s.Reindex(); err != nil {
 			return nil, err
 		}
+	} else {
+		_, _ = s.SyncNotes()
 	}
 	hits, err := s.index.Search(query, limit)
 	if err != nil {

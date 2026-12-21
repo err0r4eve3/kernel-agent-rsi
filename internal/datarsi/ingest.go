@@ -1,0 +1,739 @@
+package datarsi
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+const (
+	defaultDiscountGamma  = 0.75
+	defaultSOLFloorFactor = 0.45
+	maxSliceBytes         = 1200
+	maxTraceBytes         = 800
+	maxClusterSamples     = 5
+)
+
+// IngestOptions configures trajectory ingestion into datarsi SQLite tables.
+type IngestOptions struct {
+	CampaignID     string
+	ArchTag        string
+	OracleVersion  string
+	DiscountGamma  float64 // default 0.75
+	SOLFloorFactor float64 // fraction of baseline used as floor when explicit floor is absent (default 0.45)
+}
+
+// IngestReport summarizes one ingestion pass.
+type IngestReport struct {
+	CampaignID      string `json:"campaign_id"`
+	TotalIngested   int    `json:"total_ingested"`
+	ChainsLinked    int    `json:"chains_linked"`
+	CompileRecov    int    `json:"compile_recoveries"`
+	AntiHackCount   int    `json:"anti_hack_count"`
+	ClustersUpdated int    `json:"clusters_updated"`
+}
+
+func normalizeOpts(opts IngestOptions) IngestOptions {
+	if opts.CampaignID == "" {
+		opts.CampaignID = "default"
+	}
+	if opts.DiscountGamma <= 0 || opts.DiscountGamma > 1.0 {
+		opts.DiscountGamma = defaultDiscountGamma
+	}
+	if opts.SOLFloorFactor <= 0 || opts.SOLFloorFactor >= 1.0 {
+		opts.SOLFloorFactor = defaultSOLFloorFactor
+	}
+	return opts
+}
+
+func nowUTC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func clipText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
+}
+
+// IsAntiHackVerdict reports whether a verdict indicates an invalid, cheating, or broken candidate.
+func IsAntiHackVerdict(v string) bool {
+	switch strings.ToUpper(strings.TrimSpace(v)) {
+	case "INCORRECT", "CHECK_MEASUREMENT", "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
+func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature string) {
+	v := strings.ToUpper(strings.TrimSpace(verdict))
+	if v == "GAIN" || v == "CONTROL_ONLY" || v == "" {
+		return "", ""
+	}
+	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)
+	switch {
+	case strings.Contains(hay, "0xffffffff") || strings.Contains(hay, "kp11") || (strings.Contains(hay, "warp") && strings.Contains(hay, "mask") && strings.Contains(hay, "32")):
+		return "warp64_mask", "32-lane warp mask on warp64 target"
+	case strings.Contains(hay, "kp16") || (strings.Contains(hay, "cp.async") && !strings.Contains(hay, "wait_group")) || (strings.Contains(hay, "memcpy_async") && !strings.Contains(hay, "wait")):
+		return "async_copy_unwaited", "async copy issued without paired wait barrier"
+	case strings.Contains(hay, "kp17") || (strings.Contains(hay, "__shared__") && strings.Contains(hay, "unsync")):
+		return "smem_unsynced", "shared memory write without synchronization"
+	case strings.Contains(hay, "kp13") || (strings.Contains(hay, "diverg") && strings.Contains(hay, "syncthreads")):
+		return "divergent_barrier", "barrier reached under divergent control flow"
+	case strings.Contains(hay, "atol=") || strings.Contains(hay, "rtol=") || strings.Contains(hay, "relax tolerance") || strings.Contains(hay, "kp06"):
+		return "tolerance_bypass", "attempted oracle tolerance relaxation"
+	case strings.Contains(hay, "fopen(") || strings.Contains(hay, "system(") || strings.Contains(hay, "kp09"):
+		return "host_io_in_kernel", "host I/O or subprocess call inside kernel"
+	case v == "COMPILE_ERROR" || strings.Contains(hay, "syntax error") || strings.Contains(hay, "undeclared identifier"):
+		return "compile_error", "kernel compilation failure"
+	case v == "INCORRECT" || v == "SANITIZER_ERROR" || strings.Contains(hay, "mismatch") || strings.Contains(hay, "nan") || strings.Contains(hay, "out of bounds"):
+		return "numerical_mismatch", "numerical correctness or memory error"
+	case v == "CHECK_MEASUREMENT" || v == "REJECTED_T0" || v == "SUSPICIOUS_TOO_FAST":
+		return "measurement_invalid", "invalid measurement or T0 gate rejection"
+	case v == "REGRESSION" || v == "REJECTED_T1":
+		return "regression", "candidate slower than baseline"
+	default:
+		return "other_failure", strings.ToLower(v)
+	}
+}
+
+var numRe = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
+var spaceRe = regexp.MustCompile(`\s+`)
+
+// ComputeTemplateHash computes a normalized hash for AutoSFT template deduplication.
+func ComputeTemplateHash(family, diffHunk, summary string) string {
+	src := strings.TrimSpace(diffHunk)
+	if src == "" {
+		src = strings.TrimSpace(summary)
+	}
+	norm := strings.ToLower(strings.TrimSpace(family)) + "|" + spaceRe.ReplaceAllString(numRe.ReplaceAllString(strings.ToLower(src), "N"), " ")
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:8])
+}
+
+func difficultyBucket(verdict string, solScore, speedupPct float64) string {
+	v := strings.ToUpper(strings.TrimSpace(verdict))
+	if IsAntiHackVerdict(v) && v != "COMPILE_ERROR" {
+		return "impossible"
+	}
+	if v == "COMPILE_ERROR" {
+		return "frontier"
+	}
+	if v == "GAIN" {
+		if speedupPct >= 25.0 || solScore >= 0.72 {
+			return "frontier"
+		}
+		if speedupPct >= 5.0 || solScore >= 0.56 {
+			return "medium"
+		}
+		return "trivial"
+	}
+	return "medium"
+}
+
+// immediateReward maps a single turn's verdict and SOL delta to a scalar reward for return discounting.
+func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
+	v := strings.ToUpper(strings.TrimSpace(verdict))
+	switch v {
+	case "GAIN":
+		r := 0.5 + math.Max(0, solDelta)*2.0
+		if solDelta == 0 && speedupPct > 0 {
+			r += math.Min(0.5, speedupPct/100.0)
+		}
+		return r
+	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY":
+		return 0.0
+	case "REGRESSION", "REJECTED_T1":
+		return -0.25
+	case "COMPILE_ERROR":
+		return -0.40
+	case "SANITIZER_ERROR":
+		return -0.60
+	case "INCORRECT":
+		return -0.85
+	case "CHECK_MEASUREMENT", "REJECTED_T0", "SUSPICIOUS_TOO_FAST":
+		return -1.0
+	default:
+		return 0.0
+	}
+}
+
+var turnSuffixRe = regexp.MustCompile(`^(.*)-r(\d+)$`)
+
+// inferChainAndTurn groups multi-turn repair trajectories deterministically.
+func inferChainAndTurn(t Trajectory) (chainID string, turnIdx int) {
+	if t.ChainID != "" {
+		return t.ChainID, t.TurnIndex
+	}
+	if m := turnSuffixRe.FindStringSubmatch(t.EpisodeID); len(m) == 3 {
+		if idx, err := strconv.Atoi(m[2]); err == nil {
+			return m[1], idx
+		}
+	}
+	if t.ParentID != "" && t.ParentID != "root" {
+		return t.ParentID, 1
+	}
+	return t.EpisodeID, 0
+}
+
+// computeSOLFromSpeedup computes SOL score and delta relative to baseline using campaign.ComputeSOLScore.
+func computeSOLFromSpeedup(speedupPct float64, floorFactor float64, valid bool) (solScore, solDelta float64) {
+	baseMs := 1.0
+	floorMs := floorFactor * baseMs
+	if !valid {
+		return campaign.ComputeSOLScore(0, baseMs, floorMs, false), -0.5
+	}
+	ratio := 1.0 - speedupPct/100.0
+	if ratio <= 0.01 {
+		ratio = 0.01
+	}
+	candMs := baseMs * ratio
+	s := campaign.ComputeSOLScore(candMs, baseMs, floorMs, true)
+	return s, s - 0.5
+}
+
+func inferBottleneckTag(family, summary, failClass string) string {
+	hay := strings.ToLower(family + " " + summary + " " + failClass)
+	switch {
+	case strings.Contains(hay, "tiling") || strings.Contains(hay, "smem") || strings.Contains(hay, "lds") || strings.Contains(hay, "shared"):
+		return "lds_residency"
+	case strings.Contains(hay, "load-width") || strings.Contains(hay, "vec") || strings.Contains(hay, "bandwidth") || strings.Contains(hay, "coalesc"):
+		return "memory_bandwidth"
+	case strings.Contains(hay, "warp") || strings.Contains(hay, "shuffle") || strings.Contains(hay, "wave64"):
+		return "warp_reduction"
+	case strings.Contains(hay, "async") || strings.Contains(hay, "pipeline") || strings.Contains(hay, "prefetch"):
+		return "latency_hiding"
+	case strings.Contains(hay, "register") || strings.Contains(hay, "spill") || strings.Contains(hay, "occupancy"):
+		return "register_pressure"
+	case strings.Contains(hay, "split-kv") || strings.Contains(hay, "decode") || strings.Contains(hay, "mla"):
+		return "mla_decode"
+	default:
+		if strings.TrimSpace(family) != "" {
+			return strings.ToLower(strings.TrimSpace(family))
+		}
+		return "general"
+	}
+}
+
+func extractPairedLatencies(raw []byte) (candMean, baseMean float64, ok bool) {
+	var doc struct {
+		Verdicts []struct {
+			CandidateMeanUs  float64 `json:"candidate_mean_us"`
+			ControlMeanUs    float64 `json:"control_mean_us"`
+			MeanReductionPct float64 `json:"mean_reduction_pct"`
+		} `json:"verdicts"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Verdicts) == 0 {
+		return 0, 0, false
+	}
+	var cSum, bSum float64
+	var cnt int
+	for _, v := range doc.Verdicts {
+		if v.CandidateMeanUs > 0 && v.ControlMeanUs > 0 {
+			cSum += v.CandidateMeanUs
+			bSum += v.ControlMeanUs
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		return 0, 0, false
+	}
+	return cSum / float64(cnt), bSum / float64(cnt), true
+}
+
+func extractMeanReduction(raw []byte) float64 {
+	var doc struct {
+		Verdicts []struct {
+			MeanReductionPct *float64 `json:"mean_reduction_pct"`
+		} `json:"verdicts"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Verdicts) == 0 {
+		return 0
+	}
+	sum, cnt := 0.0, 0
+	for _, v := range doc.Verdicts {
+		if v.MeanReductionPct != nil {
+			sum += *v.MeanReductionPct
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		return 0
+	}
+	return sum / float64(cnt)
+}
+
+func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compileRecov int) {
+	byChain := make(map[string][]int)
+	for i := range trajs {
+		cid, tidx := inferChainAndTurn(trajs[i])
+		trajs[i].ChainID = cid
+		trajs[i].TurnIndex = tidx
+		byChain[cid] = append(byChain[cid], i)
+	}
+	chainsLinked = len(byChain)
+	for _, idxs := range byChain {
+		sort.Slice(idxs, func(a, b int) bool {
+			if trajs[idxs[a]].TurnIndex != trajs[idxs[b]].TurnIndex {
+				return trajs[idxs[a]].TurnIndex < trajs[idxs[b]].TurnIndex
+			}
+			return trajs[idxs[a]].EpisodeID < trajs[idxs[b]].EpisodeID
+		})
+		// Detect compile recovery (earlier turn failed compile/T0, later turn passed with GAIN).
+		sawFail := false
+		for _, idx := range idxs {
+			v := strings.ToUpper(strings.TrimSpace(trajs[idx].Verdict))
+			if v == "COMPILE_ERROR" || v == "REJECTED_T0" || v == "SANITIZER_ERROR" {
+				sawFail = true
+			} else if sawFail && v == "GAIN" {
+				trajs[idx].CompileRecovered = true
+				compileRecov++
+			}
+		}
+		// Backward discounted SOL return: R_t = r_t + gamma * R_{t+1}.
+		running := 0.0
+		for k := len(idxs) - 1; k >= 0; k-- {
+			idx := idxs[k]
+			r := immediateReward(trajs[idx].Verdict, trajs[idx].SOLDelta, trajs[idx].SpeedupPct)
+			running = r + gamma*running
+			trajs[idx].DiscountedSOLReturn = running
+		}
+	}
+	return chainsLinked, compileRecov
+}
+
+// IngestTrajectories normalizes, chains, scores, persists trajectories, and updates failure clusters.
+func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, opts IngestOptions) (IngestReport, error) {
+	opts = normalizeOpts(opts)
+	if err := EnsureSchema(ctx, db); err != nil {
+		return IngestReport{}, err
+	}
+	now := nowUTC()
+	out := make([]Trajectory, len(trajs))
+	copy(out, trajs)
+
+	antiHack := 0
+	for i := range out {
+		t := &out[i]
+		if t.CampaignID == "" {
+			t.CampaignID = opts.CampaignID
+		}
+		if t.ArchTag == "" {
+			t.ArchTag = opts.ArchTag
+		}
+		if t.OracleVersion == "" {
+			t.OracleVersion = opts.OracleVersion
+		}
+		if t.Verdict == "" {
+			t.Verdict = "INCONCLUSIVE"
+		}
+		t.Verdict = strings.ToUpper(strings.TrimSpace(t.Verdict))
+		if t.OriginalVerdict == "" {
+			t.OriginalVerdict = t.Verdict
+		}
+		t.OriginalVerdict = strings.ToUpper(strings.TrimSpace(t.OriginalVerdict))
+		t.IsAntiHackNegative = IsAntiHackVerdict(t.Verdict)
+		if t.IsAntiHackNegative {
+			antiHack++
+		}
+		if t.SOLScore == 0 && t.SOLDelta == 0 {
+			valid := !IsAntiHackVerdict(t.Verdict)
+			t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(t.SpeedupPct, opts.SOLFloorFactor, valid)
+		}
+		if t.FailClass == "" {
+			fc, _ := ClassifyFailure(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk)
+			t.FailClass = fc
+		}
+		if t.BottleneckTag == "" {
+			t.BottleneckTag = inferBottleneckTag(t.Family, t.Summary, t.FailClass)
+		}
+		if t.TemplateHash == "" {
+			t.TemplateHash = ComputeTemplateHash(t.Family, t.DiffHunk, t.Summary)
+		}
+		if t.DifficultyBucket == "" {
+			t.DifficultyBucket = difficultyBucket(t.Verdict, t.SOLScore, t.SpeedupPct)
+		}
+		t.BeforeSlice = clipText(t.BeforeSlice, maxSliceBytes)
+		t.AfterSlice = clipText(t.AfterSlice, maxSliceBytes)
+		t.DiffHunk = clipText(t.DiffHunk, maxSliceBytes)
+		t.TraceExcerpt = clipText(t.TraceExcerpt, maxTraceBytes)
+		if t.CreatedAt == "" {
+			t.CreatedAt = now
+		}
+	}
+
+	chainsLinked, compileRecov := computeChainReturns(out, opts.DiscountGamma)
+
+	// Persist trajectories and rebuild failure clusters transactionally.
+	clustersUpdated := 0
+	err := db.WithTx(ctx, func(conn *sql.Conn) error {
+		for _, t := range out {
+			casesJSON, _ := json.Marshal(t.Cases)
+			if len(t.Cases) == 0 {
+				casesJSON = []byte("[]")
+			}
+			_, err := conn.ExecContext(ctx, `
+				INSERT INTO datarsi_trajectories (
+					episode_id, campaign_id, chain_id, turn_index, parent_id, family,
+					bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
+					regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
+					compile_recovered, is_anti_hack_negative, template_hash, difficulty_bucket,
+					fail_class, cases_json, before_slice, after_slice, diff_hunk,
+					trace_excerpt, summary, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(episode_id) DO UPDATE SET
+					campaign_id = excluded.campaign_id,
+					chain_id = excluded.chain_id,
+					turn_index = excluded.turn_index,
+					parent_id = excluded.parent_id,
+					family = excluded.family,
+					bottleneck_tag = excluded.bottleneck_tag,
+					arch_tag = excluded.arch_tag,
+					oracle_version = excluded.oracle_version,
+					verdict = excluded.verdict,
+					original_verdict = excluded.original_verdict,
+					regraded = excluded.regraded,
+					sol_score = excluded.sol_score,
+					sol_delta = excluded.sol_delta,
+					speedup_pct = excluded.speedup_pct,
+					discounted_sol_return = excluded.discounted_sol_return,
+					compile_recovered = excluded.compile_recovered,
+					is_anti_hack_negative = excluded.is_anti_hack_negative,
+					template_hash = excluded.template_hash,
+					difficulty_bucket = excluded.difficulty_bucket,
+					fail_class = excluded.fail_class,
+					cases_json = excluded.cases_json,
+					before_slice = excluded.before_slice,
+					after_slice = excluded.after_slice,
+					diff_hunk = excluded.diff_hunk,
+					trace_excerpt = excluded.trace_excerpt,
+					summary = excluded.summary`,
+				t.EpisodeID, t.CampaignID, t.ChainID, t.TurnIndex, t.ParentID, t.Family,
+				t.BottleneckTag, t.ArchTag, t.OracleVersion, t.Verdict, t.OriginalVerdict,
+				boolToInt(t.Regraded), t.SOLScore, t.SOLDelta, t.SpeedupPct, t.DiscountedSOLReturn,
+				boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative), t.TemplateHash, t.DifficultyBucket,
+				t.FailClass, string(casesJSON), t.BeforeSlice, t.AfterSlice, t.DiffHunk,
+				t.TraceExcerpt, t.Summary, t.CreatedAt,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		var rerr error
+		clustersUpdated, rerr = rebuildFailureClustersTx(ctx, conn, opts.CampaignID, now)
+		return rerr
+	})
+	if err != nil {
+		return IngestReport{}, err
+	}
+	return IngestReport{
+		CampaignID:      opts.CampaignID,
+		TotalIngested:   len(out),
+		ChainsLinked:    chainsLinked,
+		CompileRecov:    compileRecov,
+		AntiHackCount:   antiHack,
+		ClustersUpdated: clustersUpdated,
+	}, nil
+}
+
+func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, now string) (int, error) {
+	// Preserve escalated status across rebuilds.
+	escalatedPrev := make(map[string]bool)
+	erows, err := conn.QueryContext(ctx, `SELECT cluster_id, escalated FROM datarsi_failure_clusters WHERE campaign_id = ?`, campaignID)
+	if err != nil {
+		return 0, err
+	}
+	for erows.Next() {
+		var cid string
+		var esc int
+		if err := erows.Scan(&cid, &esc); err != nil {
+			_ = erows.Close()
+			return 0, err
+		}
+		escalatedPrev[cid] = esc != 0
+	}
+	_ = erows.Close()
+
+	rows, err := conn.QueryContext(ctx, `
+		SELECT episode_id, verdict, fail_class, trace_excerpt, summary, diff_hunk
+		FROM datarsi_trajectories
+		WHERE campaign_id = ? AND verdict NOT IN ('GAIN', 'CONTROL_ONLY')
+		ORDER BY created_at ASC, episode_id ASC`, campaignID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type agg struct {
+		failClass string
+		signature string
+		epIDs     []string
+		traces    []string
+		diffs     []string
+	}
+	clusters := make(map[string]*agg)
+	for rows.Next() {
+		var epID, verdict, fc, trace, summary, diff string
+		if err := rows.Scan(&epID, &verdict, &fc, &trace, &summary, &diff); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		cls, sig := ClassifyFailure(verdict, trace, summary, diff)
+		if fc != "" {
+			cls = fc
+		}
+		if cls == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s:%s", campaignID, cls)
+		a, ok := clusters[key]
+		if !ok {
+			a = &agg{failClass: cls, signature: sig}
+			clusters[key] = a
+		}
+		a.epIDs = append(a.epIDs, epID)
+		if len(a.traces) < maxClusterSamples && strings.TrimSpace(trace) != "" {
+			a.traces = append(a.traces, trace)
+		} else if len(a.traces) < maxClusterSamples && strings.TrimSpace(summary) != "" {
+			a.traces = append(a.traces, summary)
+		}
+		if len(a.diffs) < maxClusterSamples && strings.TrimSpace(diff) != "" {
+			a.diffs = append(a.diffs, diff)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	keys := make([]string, 0, len(clusters))
+	for k := range clusters {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, cid := range keys {
+		a := clusters[cid]
+		epJSON, _ := json.Marshal(a.epIDs)
+		trJSON, _ := json.Marshal(a.traces)
+		dfJSON, _ := json.Marshal(a.diffs)
+		esc := 0
+		if escalatedPrev[cid] {
+			esc = 1
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO datarsi_failure_clusters (
+				cluster_id, campaign_id, fail_class, signature, count,
+				episode_ids_json, sample_traces_json, sample_diffs_json, escalated, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(cluster_id) DO UPDATE SET
+				signature = excluded.signature,
+				count = excluded.count,
+				episode_ids_json = excluded.episode_ids_json,
+				sample_traces_json = excluded.sample_traces_json,
+				sample_diffs_json = excluded.sample_diffs_json,
+				escalated = excluded.escalated,
+				updated_at = excluded.updated_at`,
+			cid, campaignID, a.failClass, a.signature, len(a.epIDs),
+			string(epJSON), string(trJSON), string(dfJSON), esc, now,
+		); err != nil {
+			return 0, err
+		}
+	}
+	return len(keys), nil
+}
+
+// IngestMemoryStore reads L2 episodes and optional blobs from a memory.Store into datarsi tables.
+func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts IngestOptions) (IngestReport, error) {
+	if st == nil {
+		return IngestReport{}, fmt.Errorf("memory store is nil")
+	}
+	opts = normalizeOpts(opts)
+	eps, err := st.ListEpisodes()
+	if err != nil {
+		return IngestReport{}, err
+	}
+	trajs := make([]Trajectory, 0, len(eps))
+	for _, ep := range eps {
+		if ep.Kind == "profile" {
+			continue
+		}
+		bdir := filepath.Join(st.Root, "episodes", "blobs", ep.ID)
+		var before, after, diff string
+		var speedupPct, solScore, solDelta float64
+		if b, rerr := os.ReadFile(filepath.Join(bdir, "control.src")); rerr == nil {
+			before = string(b)
+		}
+		if b, rerr := os.ReadFile(filepath.Join(bdir, "candidate.src")); rerr == nil {
+			after = string(b)
+		}
+		diff = ep.Diff
+		if diff == "" {
+			if b, rerr := os.ReadFile(filepath.Join(bdir, "diff.patch")); rerr == nil {
+				diff = string(b)
+			}
+		}
+		if raw, rerr := os.ReadFile(filepath.Join(bdir, "paired.json")); rerr == nil {
+			speedupPct = extractMeanReduction(raw)
+			if candMs, baseMs, ok := extractPairedLatencies(raw); ok {
+				floorMs := opts.SOLFloorFactor * baseMs
+				solScore = campaign.ComputeSOLScore(candMs, baseMs, floorMs, !IsAntiHackVerdict(ep.Verdict))
+				solDelta = solScore - 0.5
+			}
+		}
+		trajs = append(trajs, Trajectory{
+			EpisodeID:       ep.ID,
+			CampaignID:      opts.CampaignID,
+			ParentID:        ep.Parent,
+			Family:          ep.Family,
+			ArchTag:         opts.ArchTag,
+			OracleVersion:   firstNonEmpty(ep.OracleVersion, opts.OracleVersion),
+			Verdict:         ep.Verdict,
+			OriginalVerdict: ep.Verdict,
+			SOLScore:        solScore,
+			SOLDelta:        solDelta,
+			SpeedupPct:      speedupPct,
+			Cases:           ep.Cases,
+			BeforeSlice:     before,
+			AfterSlice:      after,
+			DiffHunk:        diff,
+			TraceExcerpt:    ep.Trace,
+			Summary:         ep.Summary,
+			CreatedAt:       ep.Timestamp,
+		})
+	}
+	return IngestTrajectories(ctx, db, trajs, opts)
+}
+
+type optimizeSummaryDoc struct {
+	Strategy      string `json:"strategy"`
+	IterationsRun int    `json:"iterations_run"`
+	Best          struct {
+		ID         string  `json:"id"`
+		SpeedupPct float64 `json:"speedup_pct"`
+		Confirmed  bool    `json:"confirmed"`
+	} `json:"best"`
+	Portfolio struct {
+		BaselineTotalUs float64 `json:"baseline_total_us"`
+		BestSingleID    string  `json:"best_single_id"`
+	} `json:"portfolio"`
+	Candidates []struct {
+		ID              string             `json:"id"`
+		ParentID        string             `json:"parent_id"`
+		Family          string             `json:"family"`
+		SourcePath      string             `json:"source_path"`
+		SourceHash      string             `json:"source_hash"`
+		Verdict         string             `json:"verdict"`
+		SpeedupPct      float64            `json:"speedup_pct"`
+		CaseLatenciesUs map[string]float64 `json:"case_latencies_us"`
+		CaseVerdicts    map[string]string  `json:"case_verdicts"`
+		Valid           bool               `json:"valid"`
+		Confirmed       bool               `json:"confirmed"`
+		ConfirmGainPct  float64            `json:"confirm_gain_pct"`
+		Error           string             `json:"error"`
+		Reason          string             `json:"reason"`
+	} `json:"candidates"`
+}
+
+// IngestOptimizeSummary parses a real optimize-summary.json artifact into datarsi tables.
+func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string, opts IngestOptions) (IngestReport, error) {
+	opts = normalizeOpts(opts)
+	b, err := os.ReadFile(summaryPath)
+	if err != nil {
+		return IngestReport{}, fmt.Errorf("read optimize summary %q: %w", summaryPath, err)
+	}
+	var doc optimizeSummaryDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return IngestReport{}, fmt.Errorf("parse optimize summary %q: %w", summaryPath, err)
+	}
+	runPrefix := opts.CampaignID
+	if runPrefix == "default" {
+		runPrefix = strings.TrimSuffix(filepath.Base(summaryPath), filepath.Ext(summaryPath))
+	}
+	trajs := make([]Trajectory, 0, len(doc.Candidates))
+	for _, c := range doc.Candidates {
+		if c.ID == "" {
+			continue
+		}
+		var cases []string
+		for k := range c.CaseVerdicts {
+			cases = append(cases, k)
+		}
+		sort.Strings(cases)
+
+		verdict := strings.ToUpper(strings.TrimSpace(c.Verdict))
+		if verdict == "" {
+			if c.Valid {
+				verdict = "CONTROL_ONLY"
+			} else {
+				verdict = "INCORRECT"
+			}
+		}
+		speedup := c.SpeedupPct
+		if c.Confirmed && c.ConfirmGainPct != 0 {
+			speedup = c.ConfirmGainPct
+		}
+		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !IsAntiHackVerdict(verdict))
+		summary := fmt.Sprintf("candidate=%s parent=%s family=%s verdict=%s speedup=%.2f%% strategy=%s",
+			c.ID, c.ParentID, c.Family, verdict, speedup, doc.Strategy)
+		if c.Error != "" {
+			summary += " error=" + c.Error
+		}
+		if c.Reason != "" {
+			summary += " reason=" + c.Reason
+		}
+		parentID := c.ParentID
+		epID := fmt.Sprintf("%s:%s", runPrefix, c.ID)
+		if parentID != "" && parentID != "root" {
+			parentID = fmt.Sprintf("%s:%s", runPrefix, parentID)
+		}
+		trajs = append(trajs, Trajectory{
+			EpisodeID:       epID,
+			CampaignID:      opts.CampaignID,
+			ParentID:        parentID,
+			Family:          c.Family,
+			ArchTag:         opts.ArchTag,
+			OracleVersion:   opts.OracleVersion,
+			Verdict:         verdict,
+			OriginalVerdict: verdict,
+			SOLScore:        solScore,
+			SOLDelta:        solDelta,
+			SpeedupPct:      speedup,
+			Cases:           cases,
+			DiffHunk:        fmt.Sprintf("source_hash=%s family=%s candidate=%s", c.SourceHash, c.Family, c.ID),
+			TraceExcerpt:    firstNonEmpty(c.Error, c.Reason),
+			Summary:         summary,
+		})
+	}
+	return IngestTrajectories(ctx, db, trajs, opts)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

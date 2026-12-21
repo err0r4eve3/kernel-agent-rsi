@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -190,6 +191,26 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 	})
 	if err != nil || bf.Passed || len(bf.ByteFloorReports) != 1 || !bf.ByteFloorReports[1].Suspicious || len(bf.RooflineReports) != 1 {
 		t.Fatalf("expected byte_floor SUSPICIOUS_TOO_FAST to fail pass gate, got %+v err=%v", bf, err)
+	}
+
+	// 6b. Compute-bound Roofline check flags impossibly fast runs even when byte_floor passes.
+	rf, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: tiny,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_rf"),
+		SkipT0:        true,
+		PairedProcs:   4,
+		PairedSamples: 4,
+		FlushBytes:    1024 * 1024,
+		CaseSpecs: map[int]CasePhysicsSpec{
+			1: {Flops: 1e9, Bytes: 1e2, PeakGflops: 1000, BandwidthGbps: 1000, LaunchUs: 0.1},
+		},
+	})
+	if err != nil || rf.Passed || rf.ByteFloorReports[1].Suspicious || !rf.RooflineReports[1].Suspicious || !strings.Contains(rf.Reason, "roofline") {
+		t.Fatalf("expected roofline SUSPICIOUS_TOO_FAST to fail pass gate, got %+v err=%v", rf, err)
 	}
 
 	// 7. UQStateFile persists audit losses and triggers drift reset.

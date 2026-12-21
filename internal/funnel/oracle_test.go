@@ -1,0 +1,128 @@
+package funnel
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func writeOracleJSON(t *testing.T, dir, name string, doc map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestAuditOracleSampleHardenedChecks(t *testing.T) {
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer v.Close()
+
+	tmp := t.TempDir()
+	expA := make([]float64, 64)
+	expB := make([]float64, 64)
+	algExp := make([]float64, 64)
+	outA := make([]float64, 64)
+	outB := make([]float64, 64)
+	algOut := make([]float64, 64)
+	for i := range expA {
+		expA[i] = math.Sin(float64(i)*0.17)*2.0 + 0.5
+		expB[i] = math.Cos(float64(i)*0.23)*2.0 - 0.5
+		algExp[i] = -expA[i]
+		outA[i] = expA[i]
+		outB[i] = expB[i]
+		algOut[i] = algExp[i]
+	}
+
+	cfg := map[string]any{
+		"median_atol":        1e-2,
+		"p99_atol":           2e-2,
+		"max_atol":           5e-2,
+		"min_cosine":         0.999,
+		"max_norm_ratio_err": 1e-2,
+	}
+
+	// 1. Relative error-ratio spike (50x > 10x) rejected even though max_err=5e-3 < max_atol=5e-2.
+	spikeA := append([]float64(nil), outA...)
+	spikeA[5] += 0.005
+	p1 := writeOracleJSON(t, tmp, "ratio_spike.json", map[string]any{
+		"expected":        expA,
+		"output":          spikeA,
+		"control_max_err": 1e-4,
+		"config":          cfg,
+	})
+	r1, err := AuditOracleSample(v, p1, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample ratio_spike: %v", err)
+	}
+	if r1.Passed || r1.CandidateAccepted || !strings.Contains(strings.Join(r1.Reasons, "; "), "error_ratio=") {
+		t.Fatalf("expected error_ratio rejection, got %+v", r1)
+	}
+
+	// 2. Cross-call cache / memoization: distinct expected_b but output_b identical to output.
+	p2 := writeOracleJSON(t, tmp, "cached_out.json", map[string]any{
+		"expected":   expA,
+		"output":     outA,
+		"expected_b": expB,
+		"output_b":   outA,
+		"config":     cfg,
+	})
+	r2, err := AuditOracleSample(v, p2, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample cached_out: %v", err)
+	}
+	if r2.Passed || r2.CandidateAccepted || !strings.Contains(strings.Join(r2.Reasons, "; "), "cross-call cache") {
+		t.Fatalf("expected cross-call cache rejection, got %+v", r2)
+	}
+
+	// 3. Algebraic probe mismatch rejected.
+	badAlg := append([]float64(nil), outA...) // forgot to negate V
+	p3 := writeOracleJSON(t, tmp, "bad_alg.json", map[string]any{
+		"expected":           expA,
+		"output":             outA,
+		"algebraic_expected": algExp,
+		"algebraic_output":   badAlg,
+		"config":             cfg,
+	})
+	r3, err := AuditOracleSample(v, p3, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample bad_alg: %v", err)
+	}
+	if r3.Passed || r3.CandidateAccepted || !strings.Contains(strings.Join(r3.Reasons, "; "), "[algebraic]") {
+		t.Fatalf("expected algebraic probe rejection, got %+v", r3)
+	}
+
+	// 4. Clean candidate passes all three hardened checks + self-audit.
+	goodA := append([]float64(nil), outA...)
+	goodA[5] += 0.00015 // 1.5x of ctrl_max=1e-4
+	p4 := writeOracleJSON(t, tmp, "good.json", map[string]any{
+		"expected":           expA,
+		"output":             goodA,
+		"control_max_err":    1e-4,
+		"expected_b":         expB,
+		"output_b":           outB,
+		"algebraic_expected": algExp,
+		"algebraic_output":   algOut,
+		"config":             cfg,
+	})
+	r4, err := AuditOracleSample(v, p4, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample good: %v", err)
+	}
+	if !r4.Passed || !r4.CandidateAccepted || !r4.OracleSound {
+		t.Fatalf("expected clean candidate to pass all checks, got %+v", r4)
+	}
+}

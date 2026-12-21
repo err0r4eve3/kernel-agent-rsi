@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 )
 
@@ -172,7 +173,10 @@ func (q *Queue) Tick() (StatusReport, error) {
 		if running == 0 {
 			canStart := true
 			if q.HostGuard != nil && (q.HostGuard.MinFreeMemMB > 0 || q.HostGuard.MaxRunnableProcs > 0) {
-				if !adapter.CheckHostGuard(*q.HostGuard).Passed {
+				if !probe.CheckHost(probe.HostConfig{
+					MinFreeMemMB:     q.HostGuard.MinFreeMemMB,
+					MaxRunnableProcs: q.HostGuard.MaxRunnableProcs,
+				}).Passed() {
 					canStart = false
 				}
 			}

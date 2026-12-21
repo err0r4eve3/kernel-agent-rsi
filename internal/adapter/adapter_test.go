@@ -354,3 +354,132 @@ func TestResidentWorkerRoundtrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCmdAdapterSandboxWrapsBenchAndExpandsVars(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "k.cu")
+	_ = os.WriteFile(src, []byte("// kernel\n"), 0o644)
+	logPath := filepath.Join(tmp, "sandbox.log")
+	wrapper := filepath.Join(tmp, "wrap.sh")
+	wrapBody := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logPath + "'\nshift\nexec \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(wrapBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cacheDir := filepath.Join(tmp, "cache")
+	spec := CmdAdapterSpec{
+		SandboxWrapper: []string{"/bin/sh", wrapper, "{cache_dir}"},
+		CompileCmd:     []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		ReferenceCmd:   []string{"/bin/sh", "-c", "echo ok > \"$1\"", "sh", "{ref_out}"},
+		CheckCmd:       []string{"/bin/sh", "-c", "echo check_tag; test -f \"$1\"", "sh", "{ref_out}"},
+		CheckMultiCmd:  []string{"/bin/sh", "-c", "echo check_multi_tag"},
+		SanitizerCmd:   []string{"/bin/sh", "-c", "echo san_tag"},
+		FlushCmd:       []string{"/bin/sh", "-c", "echo flush_tag"},
+		BenchCmd:       []string{"/bin/sh", "-c", "echo bench_tag >&2; printf '[11.0]\\n'"},
+		BenchMultiCmd:  []string{"/bin/sh", "-c", "echo bench_multi_tag >&2; printf '{\"cases\":{\"1\":{\"samples_us\":[11.0],\"pre_call_flushes\":1},\"2\":{\"samples_us\":[12.0],\"pre_call_flushes\":1}}}\\n'"},
+		TimeoutSec:     10,
+	}
+	specPath := filepath.Join(tmp, "spec.json")
+	sb, _ := json.Marshal(spec)
+	_ = os.WriteFile(specPath, sb, 0o644)
+
+	var out bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", specPath, "measure",
+		"--source", src, "--case", "1", "--samples", "2", "--timing-mode", "cold",
+		"--cache-dir", cacheDir,
+	}, &out); err != nil {
+		t.Fatalf("measure failed: %v", err)
+	}
+
+	var mout bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", specPath, "measure-multi",
+		"--source", src, "--cases", "1,2", "--samples", "1", "--timing-mode", "cold",
+		"--cache-dir", filepath.Join(tmp, "cache-multi"),
+	}, &mout); err != nil {
+		t.Fatalf("measure-multi failed: %v", err)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read sandbox log: %v", err)
+	}
+	logText := string(logBytes)
+	if strings.Contains(logText, "{cache_dir}") {
+		t.Fatalf("sandbox_wrapper did not expand {cache_dir}:\n%s", logText)
+	}
+	if !strings.Contains(logText, cacheDir) {
+		t.Fatalf("expected expanded cache_dir %q in sandbox log:\n%s", cacheDir, logText)
+	}
+	for _, marker := range []string{"check_tag", "san_tag", "flush_tag", "bench_tag", "check_multi_tag", "bench_multi_tag"} {
+		if !strings.Contains(logText, marker) {
+			t.Fatalf("expected stage %q to run through sandbox_wrapper, log:\n%s", marker, logText)
+		}
+	}
+}
+
+func TestCmdAdapterMultiRunsSanitizer(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "k.cu")
+	_ = os.WriteFile(src, []byte("// kernel\n"), 0o644)
+	cacheDir := filepath.Join(tmp, "cache")
+	spec := CmdAdapterSpec{
+		CompileCmd:    []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		CheckMultiCmd: []string{"/bin/sh", "-c", "exit 0"},
+		SanitizerCmd:  []string{"/bin/sh", "-c", "if [ \"$1\" = \"2\" ]; then echo 'ERROR SUMMARY: 1 errors' >&2; exit 1; fi; exit 0", "sh", "{case}"},
+		BenchMultiCmd: []string{"/bin/sh", "-c", "printf '{\"cases\":{\"1\":{\"samples_us\":[10.0]},\"2\":{\"samples_us\":[10.0]}}}\\n'"},
+		TimeoutSec:    10,
+	}
+	specPath := filepath.Join(tmp, "spec.json")
+	sb, _ := json.Marshal(spec)
+	_ = os.WriteFile(specPath, sb, 0o644)
+
+	var pout bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", specPath, "preflight-multi",
+		"--source", src, "--cases", "1,2",
+		"--cache-dir", cacheDir,
+	}, &pout); err != nil {
+		t.Fatalf("preflight-multi failed: %v", err)
+	}
+	var pres struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err := json.Unmarshal(pout.Bytes(), &pres); err != nil {
+		t.Fatalf("decode preflight-multi: %v", err)
+	}
+	r1 := pres.Results["1"]
+	r2 := pres.Results["2"]
+	if !r1.Correct || r1.SanitizerPassed == nil || !*r1.SanitizerPassed {
+		t.Fatalf("expected case 1 to pass sanitizer, got %+v", r1)
+	}
+	if r2.Correct || r2.ErrorStage != "sanitizer" || r2.SanitizerPassed == nil || *r2.SanitizerPassed || !strings.Contains(r2.SanitizerStderr, "ERROR SUMMARY") {
+		t.Fatalf("expected case 2 sanitizer failure, got %+v", r2)
+	}
+	matches, _ := filepath.Glob(filepath.Join(cacheDir, "check-*.ok"))
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 .ok stamp (only passing case 1), got %v", matches)
+	}
+
+	var mout bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", specPath, "measure-multi",
+		"--source", src, "--cases", "1,2", "--timing-mode", "warm",
+		"--cache-dir", cacheDir,
+	}, &mout); err != nil {
+		t.Fatalf("measure-multi failed: %v", err)
+	}
+	var mres struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err := json.Unmarshal(mout.Bytes(), &mres); err != nil {
+		t.Fatalf("decode measure-multi: %v", err)
+	}
+	if !mres.Results["1"].CheckCached || mres.Results["1"].SanitizerPassed == nil || !*mres.Results["1"].SanitizerPassed {
+		t.Fatalf("expected case 1 check cached + sanitizer passed, got %+v", mres.Results["1"])
+	}
+	if mres.Results["2"].Correct || mres.Results["2"].ErrorStage != "sanitizer" || mres.Results["2"].SanitizerPassed == nil || *mres.Results["2"].SanitizerPassed {
+		t.Fatalf("expected case 2 measure-multi sanitizer failure, got %+v", mres.Results["2"])
+	}
+}

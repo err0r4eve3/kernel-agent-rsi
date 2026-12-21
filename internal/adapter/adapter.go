@@ -8,12 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const DefaultAdapterTimeout = 120 * time.Second
@@ -192,34 +192,14 @@ func (r *Runner) cacheDirFor(cacheRoot, sha string) string {
 }
 
 func runCmdWithProcessGroup(ctx context.Context, name string, args []string, extraEnv []string) (stdout, stderr []byte, err error) {
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if startErr := cmd.Start(); startErr != nil {
-		return nil, nil, startErr
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case waitErr := <-done:
-		return outBuf.Bytes(), errBuf.Bytes(), waitErr
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Process.Kill()
-		}
-		<-done
-		return outBuf.Bytes(), errBuf.Bytes(), fmt.Errorf("process timed out/canceled: %w", ctx.Err())
-	}
+	cmd := make([]string, 0, 1+len(args))
+	cmd = append(cmd, name)
+	cmd = append(cmd, args...)
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{
+		Command: cmd,
+		Env:     extraEnv,
+	})
+	return res.Stdout, res.Stderr, err
 }
 
 func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (MeasureResult, error) {

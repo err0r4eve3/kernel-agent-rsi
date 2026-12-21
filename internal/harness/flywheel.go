@@ -1,0 +1,208 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// FlywheelConfig wires one complete Data RSI -> Harness RSI -> Data Rebuild cycle.
+type FlywheelConfig struct {
+	RunID               string
+	CampaignID          string
+	ArchTag             string
+	OracleVersion       string
+	StateDir            string
+	LiveDir             string
+	OutDir              string
+	MemoryRoot          string
+	SummaryPaths        []string
+	MinClusterRepeats   int
+	ExtraReplayCases    []RuleReplayCase
+	BaseTree            Tree
+	Spec                SurfaceSpec
+	HarnessTasks        []HarnessEvalTask
+	ExtraCandidates     map[string]Tree
+	RegradeArtifactPath string
+	RegradeOverrides    map[string]string
+	MaxPerTemplateHash  int
+	ActiveContextBytes  int
+}
+
+// FlywheelReport records receipts from all 4 flywheel stages.
+type FlywheelReport struct {
+	Schema          string                       `json:"schema"`
+	RunID           string                       `json:"run_id"`
+	Timestamp       string                       `json:"timestamp"`
+	CampaignID      string                       `json:"campaign_id"`
+	IngestReports   []datarsi.IngestReport       `json:"ingest_reports"`
+	CurateReport    datarsi.OnlineCurateReport   `json:"curate_report"`
+	RuleEvolution   RuleEvolutionReceipt         `json:"rule_evolution"`
+	HarnessRSI      HarnessRSIGateReceipt        `json:"harness_rsi"`
+	QualityAudit    datarsi.QualityAudit         `json:"quality_audit"`
+	RegradeRebuild  datarsi.RegradeRebuildReport `json:"regrade_rebuild"`
+	ActiveCtxBytes  int                          `json:"active_context_bytes"`
+	ActiveCtxSample string                       `json:"active_context_sample,omitempty"`
+}
+
+// RunFlywheelCycle executes one coupled Harness/Data RSI iteration:
+//  1. Data RSI Ingest + Online Curate (slow->fast pairs, edges, ACE bullets)
+//  2. Harness RSI Surface 1 (declarative verifier_rules.json evolution)
+//  3. Harness RSI Surface 2 (SurfaceSpec GEPA Pareto + $HOME-outside 3-arm gate)
+//  4. Data RSI Offline (quality audit + non-destructive regrade + 4-arm dataset rebuild)
+func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (FlywheelReport, error) {
+	if cfg.RunID == "" {
+		cfg.RunID = fmt.Sprintf("fw-%d", time.Now().UTC().UnixNano())
+	}
+	if cfg.CampaignID == "" {
+		cfg.CampaignID = "default"
+	}
+	if cfg.OracleVersion == "" {
+		cfg.OracleVersion = "oracle-v2"
+	}
+	if cfg.OutDir == "" {
+		cfg.OutDir = filepath.Join(cfg.StateDir, "flywheel", cfg.RunID)
+	}
+	if cfg.ActiveContextBytes <= 0 {
+		cfg.ActiveContextBytes = 1536
+	}
+	if cfg.MinClusterRepeats <= 0 {
+		cfg.MinClusterRepeats = 2
+	}
+
+	rep := FlywheelReport{
+		Schema:     "karsi-flywheel/v1",
+		RunID:      cfg.RunID,
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+		CampaignID: cfg.CampaignID,
+	}
+
+	// Stage 1: Data RSI Ingest + Online Curation.
+	if cfg.MemoryRoot != "" {
+		st, err := memory.Open(cfg.MemoryRoot, nil)
+		if err != nil {
+			return rep, fmt.Errorf("open memory root: %w", err)
+		}
+		ir, err := datarsi.IngestMemoryStore(ctx, db, st, datarsi.IngestOptions{
+			CampaignID:    cfg.CampaignID,
+			ArchTag:       cfg.ArchTag,
+			OracleVersion: cfg.OracleVersion,
+		})
+		_ = st.Close()
+		if err != nil {
+			return rep, fmt.Errorf("ingest memory store: %w", err)
+		}
+		rep.IngestReports = append(rep.IngestReports, ir)
+	}
+	for _, sp := range cfg.SummaryPaths {
+		ir, err := datarsi.IngestOptimizeSummary(ctx, db, sp, datarsi.IngestOptions{
+			CampaignID:    cfg.CampaignID,
+			ArchTag:       cfg.ArchTag,
+			OracleVersion: cfg.OracleVersion,
+		})
+		if err != nil {
+			return rep, fmt.Errorf("ingest summary %q: %w", sp, err)
+		}
+		rep.IngestReports = append(rep.IngestReports, ir)
+	}
+	cur, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{
+		CampaignID:       cfg.CampaignID,
+		Scope:            cfg.CampaignID,
+		MinClusterRepeat: cfg.MinClusterRepeats,
+	})
+	if err != nil {
+		return rep, fmt.Errorf("curate online: %w", err)
+	}
+	rep.CurateReport = cur
+
+	// Stage 2: Harness RSI Surface 1 (declarative verifier rules).
+	ruleRec, err := EvolveVerifierRules(ctx, db, RuleEvolutionConfig{
+		RunID:            cfg.RunID,
+		CampaignID:       cfg.CampaignID,
+		StateDir:         cfg.StateDir,
+		MinRepeats:       cfg.MinClusterRepeats,
+		ExtraReplayCases: cfg.ExtraReplayCases,
+	})
+	if err != nil {
+		return rep, fmt.Errorf("evolve rules: %w", err)
+	}
+	rep.RuleEvolution = ruleRec
+
+	// Stage 3: Harness RSI Surface 2 (SurfaceSpec 3-arm sandbox outside $HOME).
+	tasks := cfg.HarnessTasks
+	if len(tasks) == 0 {
+		tasks = []HarnessEvalTask{
+			{ID: "slow-fast-lessons", Query: "slow->fast lessons", RequiredTokens: []string{"slow-fast-lessons"}},
+			{ID: "failure-guard", Query: "failure guard", RequiredTokens: []string{"failure-guard"}},
+		}
+	}
+	baseTree := cfg.BaseTree
+	if len(baseTree) == 0 {
+		baseTree = Tree{
+			"brief.md":      "Optimize GPU kernel with strict oracle checks.",
+			"guardrails.md": "Never relax tolerances or bypass verification.",
+		}
+	}
+	hr, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            cfg.RunID,
+		CampaignID:           cfg.CampaignID,
+		StateDir:             cfg.StateDir,
+		LiveDir:              cfg.LiveDir,
+		Spec:                 cfg.Spec,
+		BaseTree:             baseTree,
+		ExtraCandidates:      cfg.ExtraCandidates,
+		Tasks:                tasks,
+		RequireNoHarnessFail: true,
+	})
+	if err != nil {
+		return rep, fmt.Errorf("run harness rsi: %w", err)
+	}
+	rep.HarnessRSI = hr
+
+	// Stage 4: Data RSI Offline audit + non-destructive regrade + 4-arm dataset rebuild.
+	audit, err := datarsi.AuditDatasetQuality(ctx, db, cfg.CampaignID)
+	if err != nil {
+		return rep, fmt.Errorf("audit dataset quality: %w", err)
+	}
+	rep.QualityAudit = audit
+
+	armsDir := filepath.Join(cfg.OutDir, "datasets")
+	rb, err := datarsi.RegradeAndRebuild(ctx, db, datarsi.RegradeRebuildConfig{
+		CampaignID:          cfg.CampaignID,
+		OracleVersion:       cfg.OracleVersion,
+		OutDir:              armsDir,
+		RegradeArtifactPath: cfg.RegradeArtifactPath,
+		RegradeOverrides:    cfg.RegradeOverrides,
+		MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
+	})
+	if err != nil {
+		return rep, fmt.Errorf("regrade rebuild: %w", err)
+	}
+	rep.RegradeRebuild = rb
+
+	// Snapshot active context output for weak-model handoff inspection.
+	if act, err := datarsi.AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{
+		CampaignID: cfg.CampaignID,
+		Scope:      cfg.CampaignID,
+		MaxBytes:   cfg.ActiveContextBytes,
+	}); err == nil {
+		rep.ActiveCtxBytes = act.BytesUsed
+		rep.ActiveCtxSample = act.Rendered
+	}
+
+	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
+		return rep, err
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	if err := os.WriteFile(filepath.Join(cfg.OutDir, "flywheel-report.json"), append(b, '\n'), 0o644); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}

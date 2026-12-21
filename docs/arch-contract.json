@@ -1,0 +1,161 @@
+{
+  "schema": "karsi-arch-contract/v1",
+  "module": "github.com/err0r4eve3/kernel-agent-rsi",
+  "layers": {
+    "L0": [
+      "internal/verify",
+      "internal/patch",
+      "internal/codeslice",
+      "internal/kb",
+      "internal/proc",
+      "internal/store",
+      "internal/memory",
+      "internal/probe"
+    ],
+    "L1": [
+      "internal/adapter",
+      "internal/runner",
+      "internal/profiler",
+      "internal/funnel",
+      "internal/brief",
+      "internal/tools",
+      "internal/evo",
+      "internal/campaign",
+      "internal/datarsi",
+      "internal/rsi",
+      "internal/harness",
+      "internal/queue"
+    ],
+    "L2": [
+      "internal/gateway",
+      "internal/scheduler"
+    ],
+    "L3": [
+      "internal/orchestrate",
+      "internal/search",
+      "internal/relay",
+      "internal/mcp",
+      "internal/bench"
+    ],
+    "L4": [
+      "cmd/kernel-agent-rsi",
+      "cmd/karsi-ctl",
+      "cmd/karsi-relay",
+      "cmd/karsi-rsi"
+    ]
+  },
+  "http_allowlist": [
+    "internal/gateway",
+    "internal/relay"
+  ],
+  "http_file_restrictions": {
+    "internal/relay": [
+      "web.go"
+    ]
+  },
+  "probe_exec_allowlist": [
+    "internal/probe"
+  ],
+  "pgid_allowlist": [
+    "internal/proc",
+    "internal/verify",
+    "internal/adapter/resident.go",
+    "internal/runner/runner.go"
+  ],
+  "spec_rules": {
+    "require_design_matrix": true,
+    "max_active_specs": 2,
+    "required_contract_refs": [
+      "docs/arch-contract.json",
+      "L0→L4"
+    ],
+    "forbidden_phrases": [
+      "零外部依赖",
+      "零第三方 Go 依赖"
+    ],
+    "canonical_owners": [
+      {
+        "domain": "probe",
+        "owner": "internal/probe",
+        "keywords": [
+          "探针",
+          "监控",
+          "遥测",
+          "probe",
+          "monitor",
+          "telemetry",
+          "nvidia-smi",
+          "rocm-smi",
+          "mx-smi"
+        ],
+        "guidance": "新增或修改探针/监控/遥测必须实现 internal/probe.Probe 并登记到 probe.Registry，严禁在其他包直调 SMI 或读 /proc。"
+      },
+      {
+        "domain": "scheduler",
+        "owner": "internal/scheduler",
+        "keywords": [
+          "调度",
+          "队列",
+          "资源池",
+          "排他锁",
+          "scheduler",
+          "dispatch",
+          "queue",
+          "pool"
+        ],
+        "guidance": "新增或修改资源调度/GPU 槽位/任务队列必须经由 internal/scheduler 统一入口执行探针预检与收据落库。"
+      },
+      {
+        "domain": "gateway",
+        "owner": "internal/gateway",
+        "keywords": [
+          "LLM",
+          "LiteLLM",
+          "网关",
+          "proposer",
+          "gateway",
+          "chat/completions",
+          "net/http"
+        ],
+        "guidance": "所有出站 LLM HTTP 调用、思考方言、400 剥离与并发信号量必须统一收口在 internal/gateway。"
+      },
+      {
+        "domain": "tools",
+        "owner": "internal/tools",
+        "keywords": [
+          "工具面",
+          "MCP",
+          "lint_and_check_patch",
+          "read_hashlines",
+          "internal/tools"
+        ],
+        "guidance": "所有弱模型工具处理器必须定义在 internal/tools.NewBuiltinRegistry，由 orchestrate 与 mcp 共用。"
+      },
+      {
+        "domain": "store",
+        "owner": "internal/store",
+        "keywords": [
+          "SQLite",
+          "schema",
+          "建表",
+          "数据库表",
+          "probe_events",
+          "scheduler_jobs"
+        ],
+        "guidance": "所有 SQLite 表结构变更与持久化接口必须收口在 internal/store/schema.sql（STRICT + WAL + FK）并升级 SchemaVersion。"
+      },
+      {
+        "domain": "proc",
+        "owner": "internal/proc",
+        "keywords": [
+          "PGID",
+          "Setpgid",
+          "子进程",
+          "超时强杀",
+          "subprocess"
+        ],
+        "guidance": "一次性子进程隔离与超时强杀必须复用 internal/proc.RunIsolated / KillGroup。"
+      }
+    ]
+  }
+}

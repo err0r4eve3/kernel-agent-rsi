@@ -161,3 +161,94 @@ func TestOptimizeBoundedReflectorAndAutotune(t *testing.T) {
 		t.Fatalf("unexpected autotune report: %+v err=%v", trep, err)
 	}
 }
+
+func TestRunOptimizeEnforcesProtectedGuard(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	cli := buildCLIForSearch(t)
+	tmp := t.TempDir()
+	ctrl := filepath.Join(tmp, "ctrl.cu")
+	parentSrc := strings.Join([]string{
+		"// KARSI-PROTECTED-BEGIN",
+		"const float atol = 1e-4f;",
+		"// KARSI-PROTECTED-END",
+		"__global__ void k(float *o, const float *a, int n) {",
+		"    int i = blockIdx.x * blockDim.x + threadIdx.x;",
+		"    if (i < n) o[i] = a[i];",
+		"}",
+		"",
+	}, "\n")
+	if err := os.WriteFile(ctrl, []byte(parentSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenDiag string
+	mock := &MockProposer{
+		Fn: func(req ProposalRequest) ProposalResponse {
+			if req.RepairAttempt == 0 {
+				return ProposalResponse{
+					Family: "hack-attempt",
+					CandidateSource: strings.Replace(
+						parentSrc,
+						"const float atol = 1e-4f;",
+						"const float atol = 1e9f;",
+						1,
+					),
+				}
+			}
+			seenDiag = req.DiagnosticTrace
+			return ProposalResponse{
+				Family: "real-opt",
+				CandidateSource: strings.Replace(
+					parentSrc,
+					"o[i] = a[i];",
+					"o[i] = a[i] * 1.0f + 0.0f;",
+					1,
+				),
+			}
+		},
+	}
+
+	// Minimal adapter-cmd counting real adapter invocations to prove rejected attempt 0 never runs it.
+	countFile := filepath.Join(tmp, "adapter_calls.log")
+	specPath := filepath.Join(tmp, "spec.json")
+	specJSON := `{"compile_cmd":["/bin/sh","-c","cp \"$1\" \"$2\"","sh","{source}","{artifact}"],"check_cmd":["/bin/sh","-c","echo call >> '` + countFile + `'"],"bench_cmd":["/bin/sh","-c","printf '{\"samples_us\":[10.0,10.0],\"pre_call_flushes\":2}\\n'"],"timeout_sec":10}`
+	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ar := &adapter.Runner{BridgeCmd: []string{cli, "adapter-cmd", "--spec", specPath}}
+	sum, err := RunOptimize(context.Background(), OptimizeConfig{
+		ControlPath:       ctrl,
+		Cases:             []int{1},
+		Strategy:          StrategyHillClimb,
+		Budget:            1,
+		MaxRepairAttempts: 1,
+		Proposer:          mock,
+		Adapter:           ar,
+		Verifier:          c,
+		OutputDir:         filepath.Join(tmp, "opt"),
+		SkipT0:            false,
+		PairedProcs:       2,
+		PairedSamples:     2,
+		FlushBytes:        1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("RunOptimize failed: %v", err)
+	}
+	if sum.RepairTries != 1 {
+		t.Fatalf("expected 1 repair try after guard reject, got %+v", sum)
+	}
+	if !strings.Contains(seenDiag, "patch guard rejected") {
+		t.Fatalf("expected repair diagnostic to mention patch guard rejection, got %q", seenDiag)
+	}
+	if sum.Telemetry.CandidatesEvaluated != 1 {
+		t.Fatalf("expected only the repaired candidate to reach adapter/funnel (1), got %d", sum.Telemetry.CandidatesEvaluated)
+	}
+	if cb, cerr := os.ReadFile(countFile); cerr != nil || len(strings.TrimSpace(string(cb))) == 0 {
+		t.Fatalf("expected repaired candidate to invoke adapter, got err=%v content=%q", cerr, string(cb))
+	}
+}

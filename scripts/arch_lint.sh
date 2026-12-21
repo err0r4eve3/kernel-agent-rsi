@@ -1,0 +1,320 @@
+#!/bin/sh
+# arch_lint.sh - Zero-Python architecture boundary enforcer for kernel-agent-rsi.
+# Reads docs/arch-contract.json and enforces rules A1-A6.
+#
+# Usage:
+#   ./scripts/arch_lint.sh [repo_root]
+#   ./scripts/arch_lint.sh --selftest
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+# Extract JSON string array values for a top-level or nested key using awk.
+json_str_array() {
+  file="$1"
+  key="$2"
+  awk -v k="\"$key\"" '
+    $0 ~ k"[[:space:]]*:[[:space:]]*\\[" { in_arr = 1; line = $0; sub(/.*\[/, "", line); if (line ~ /\]/) { sub(/\].*/, "", line); in_arr = 0 } print line; next }
+    in_arr {
+      line = $0
+      if (line ~ /\]/) { sub(/\].*/, "", line); in_arr = 0 }
+      print line
+    }
+  ' "$file" | grep -oE '"[^"]+"' | sed 's/^"//; s/"$//' || true
+}
+
+# Print "<pkg> <layer_num>" for every package listed in docs/arch-contract.json "layers".
+json_layers() {
+  file="$1"
+  awk '
+    /"layers"[[:space:]]*:/ { in_layers = 1; next }
+    in_layers && /^[[:space:]]*\}[[:space:]]*,?[[:space:]]*$/ && layer == "" { in_layers = 0; next }
+    in_layers && /"L[0-9]+"[[:space:]]*:[[:space:]]*\[/ {
+      match($0, /"L([0-9]+)"/)
+      lvl = substr($0, RSTART + 2, RLENGTH - 3)
+      layer = lvl
+      rest = $0
+      sub(/.*\[/, "", rest)
+      if (rest ~ /\]/) { sub(/\].*/, "", rest); print_items(rest, layer); layer = "" }
+      else { print_items(rest, layer) }
+      next
+    }
+    in_layers && layer != "" {
+      rest = $0
+      if (rest ~ /\]/) { sub(/\].*/, "", rest); print_items(rest, layer); layer = "" }
+      else { print_items(rest, layer) }
+    }
+    function print_items(s, l,    arr, n, i, tok) {
+      n = split(s, arr, "\"")
+      for (i = 2; i <= n; i += 2) {
+        tok = arr[i]
+        if (tok != "") print tok " " l
+      }
+    }
+  ' "$file"
+}
+
+run_lint() {
+  root="$1"
+  contract="$root/docs/arch-contract.json"
+  fails=0
+
+  if [ ! -f "$contract" ]; then
+    echo "FAIL [A0 missing-contract] $contract not found"
+    echo "SUMMARY: fails=1"
+    return 1
+  fi
+
+  mod=$(grep -oE '"module"[[:space:]]*:[[:space:]]*"[^"]+"' "$contract" | head -n 1 | sed 's/.*:[[:space:]]*"//; s/"$//')
+  if [ -z "$mod" ]; then
+    echo "FAIL [A0 invalid-contract] module missing in $contract"
+    echo "SUMMARY: fails=1"
+    return 1
+  fi
+
+  tmp_layers=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-layers-XXXXXX")
+  tmp_deps=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-deps-XXXXXX")
+  trap 'rm -f "$tmp_layers" "$tmp_deps"' EXIT INT TERM
+
+  json_layers "$contract" > "$tmp_layers"
+
+  # A1: Lower-triangular L0->L4 dependency check & complete registration.
+  a1_bad=0
+  if (cd "$root" && go list -f '{{.ImportPath}} -> {{range .Imports}}{{.}} {{end}}' ./internal/... ./cmd/... > "$tmp_deps" 2>/dev/null); then
+    a1_out=$(awk -v mod="$mod" '
+      NR == FNR { lvl[$1] = $2; next }
+      {
+        src = $1
+        sub("^" mod "/", "", src)
+        if (!(src in lvl)) {
+          print "FAIL [A1 unregistered-pkg] " src " is not declared in docs/arch-contract.json layers"
+          bad++
+          next
+        }
+        sl = lvl[src] + 0
+        for (i = 3; i <= NF; i++) {
+          dst = $i
+          if (index(dst, mod "/") != 1) continue
+          sub("^" mod "/", "", dst)
+          if (!(dst in lvl)) continue
+          dl = lvl[dst] + 0
+          if (dl > sl) {
+            print "FAIL [A1 layer-violation] " src " (L" sl ") imports " dst " (L" dl ")"
+            bad++
+          }
+        }
+      }
+      END { exit (bad > 0 ? 1 : 0) }
+    ' "$tmp_layers" "$tmp_deps") || a1_bad=1
+    if [ -n "$a1_out" ]; then
+      printf '%s\n' "$a1_out"
+      n_a1=$(printf '%s\n' "$a1_out" | grep -c '^FAIL ' || true)
+      fails=$((fails + n_a1))
+    else
+      echo "PASS [A1 lower-triangular-layers]"
+    fi
+  else
+    echo "FAIL [A1 go-list-failed] could not inspect package graph in $root"
+    fails=$((fails + 1))
+  fi
+
+  # A2: Single outbound HTTP gate inside internal/ (allow gateway + relay/web.go).
+  a2_bad=0
+  if [ -d "$root/internal" ]; then
+    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/gateway/*|internal/relay/web.go) continue ;;
+      esac
+      if grep -qE '(^[[:space:]]*|import[[:space:]]+)"net/http"|/chat/completions' "$f"; then
+        echo "FAIL [A2 direct-http] $rel must route HTTP/LLM calls through internal/gateway"
+        a2_bad=$((a2_bad + 1))
+      fi
+    done
+  fi
+  if [ "$a2_bad" -eq 0 ]; then
+    echo "PASS [A2 single-http-gate]"
+  else
+    fails=$((fails + a2_bad))
+  fi
+
+  # A3: Canonical probe boundary (no SMI exec or /proc meminfo/loadavg/vm_stat outside internal/probe).
+  a3_bad=0
+  if [ -d "$root/internal" ]; then
+    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/probe/*) continue ;;
+      esac
+      if grep -nE 'exec\.Command(Context)?\([^)]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|Command:[[:space:]]*\[\]string\{[^}]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|os\.ReadFile\("/proc/(meminfo|loadavg)"\)' "$f" >/dev/null 2>&1; then
+        echo "FAIL [A3 direct-probe-exec] $rel executes SMI or reads /proc/vm_stat outside internal/probe"
+        a3_bad=$((a3_bad + 1))
+      fi
+    done
+  fi
+  if [ "$a3_bad" -eq 0 ]; then
+    echo "PASS [A3 single-probe-boundary]"
+  else
+    fails=$((fails + a3_bad))
+  fi
+
+  # A4: Canonical PGID process isolation (no ad-hoc Setpgid / Kill(-pid) outside allowlist).
+  a4_bad=0
+  if [ -d "$root/internal" ]; then
+    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
+      esac
+      if grep -qE 'Setpgid:|syscall\.Kill\(-' "$f"; then
+        echo "FAIL [A4 adhoc-pgid] $rel must reuse internal/proc.RunIsolated or KillGroup"
+        a4_bad=$((a4_bad + 1))
+      fi
+    done
+  fi
+  if [ "$a4_bad" -eq 0 ]; then
+    echo "PASS [A4 single-pgid-primitive]"
+  else
+    fails=$((fails + a4_bad))
+  fi
+
+  # A5: Zero orphan internal/* packages (each must have >=1 non-test importer in internal/ or cmd/).
+  a5_bad=0
+  if [ -s "$tmp_deps" ]; then
+    a5_out=$(awk -v mod="$mod" '
+      {
+        src = $1
+        sub("^" mod "/", "", src)
+        if (src ~ /^internal\//) {
+          pkgs[src] = 1
+        }
+        for (i = 3; i <= NF; i++) {
+          dst = $i
+          if (index(dst, mod "/internal/") == 1) {
+            sub("^" mod "/", "", dst)
+            if (dst != src) used[dst] = 1
+          }
+        }
+      }
+      END {
+        for (p in pkgs) {
+          if (!(p in used)) {
+            print "FAIL [A5 orphan-package] " p " has 0 non-test production importers"
+          }
+        }
+      }
+    ' "$tmp_deps" | sort)
+    if [ -n "$a5_out" ]; then
+      printf '%s\n' "$a5_out"
+      n_a5=$(printf '%s\n' "$a5_out" | grep -c '^FAIL ' || true)
+      fails=$((fails + n_a5))
+    else
+      echo "PASS [A5 zero-orphan-packages]"
+    fi
+  fi
+
+  # A6: Every cmd/* directory must be built in Makefile build target.
+  a6_bad=0
+  if [ -d "$root/cmd" ] && [ -f "$root/Makefile" ]; then
+    for d in "$root"/cmd/*; do
+      [ -d "$d" ] || continue
+      name=$(basename -- "$d")
+      if ! grep -qE "./cmd/${name}([[:space:]]|$)" "$root/Makefile"; then
+        echo "FAIL [A6 missing-cli-build] cmd/$name is not built in Makefile"
+        a6_bad=$((a6_bad + 1))
+      fi
+    done
+  fi
+  if [ "$a6_bad" -eq 0 ]; then
+    echo "PASS [A6 cli-build-coverage]"
+  else
+    fails=$((fails + a6_bad))
+  fi
+
+  rm -f "$tmp_layers" "$tmp_deps"
+  trap - EXIT INT TERM
+
+  echo "ARCH_LINT_SUMMARY: fails=$fails"
+  [ "$fails" -eq 0 ]
+}
+
+run_selftest() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/karsi-arch-st-XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+
+  bad="$tmp/bad"
+  mkdir -p "$bad/docs" "$bad/internal/probe" "$bad/internal/search" "$bad/internal/adapter" "$bad/internal/orphan" "$bad/cmd/app" "$bad/cmd/extra"
+  printf 'module example.com/demo\n\ngo 1.24\n' > "$bad/go.mod"
+  cat > "$bad/docs/arch-contract.json" <<'EOF'
+{
+  "module": "example.com/demo",
+  "layers": {
+    "L0": ["internal/probe", "internal/orphan"],
+    "L1": ["internal/adapter"],
+    "L3": ["internal/search"],
+    "L4": ["cmd/app", "cmd/extra"]
+  }
+}
+EOF
+  printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
+  printf 'package search\nimport "net/http"\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
+  printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9) }\n' > "$bad/internal/adapter/a.go"
+  printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
+  printf 'package main\nimport _ "example.com/demo/internal/search"\nfunc main(){}\n' > "$bad/cmd/app/main.go"
+  printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
+  printf 'build:\n\tgo build ./cmd/app\n' > "$bad/Makefile"
+
+  bad_out=$(run_lint "$bad" 2>&1 || true)
+  st_fail=0
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]"; do
+    if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
+      echo "SELFTEST FAIL: expected '$m'"
+      echo "$bad_out"
+      st_fail=1
+    fi
+  done
+
+  good="$tmp/good"
+  mkdir -p "$good/docs" "$good/internal/probe" "$good/internal/gateway" "$good/cmd/app"
+  printf 'module example.com/demo\n\ngo 1.24\n' > "$good/go.mod"
+  cat > "$good/docs/arch-contract.json" <<'EOF'
+{
+  "module": "example.com/demo",
+  "layers": {
+    "L0": ["internal/probe"],
+    "L2": ["internal/gateway"],
+    "L4": ["cmd/app"]
+  }
+}
+EOF
+  printf 'package probe\nfunc OK() {}\n' > "$good/internal/probe/p.go"
+  printf 'package gateway\nimport ("net/http"; _ "example.com/demo/internal/probe")\nvar _ = http.MethodGet\n' > "$good/internal/gateway/g.go"
+  printf 'package main\nimport _ "example.com/demo/internal/gateway"\nfunc main(){}\n' > "$good/cmd/app/main.go"
+  printf 'build:\n\tgo build ./cmd/app\n' > "$good/Makefile"
+
+  good_out=$(run_lint "$good" 2>&1) || {
+    echo "SELFTEST FAIL: good fixture should exit 0"
+    echo "$good_out"
+    st_fail=1
+  }
+  if ! printf '%s\n' "$good_out" | grep -qF "ARCH_LINT_SUMMARY: fails=0"; then
+    echo "SELFTEST FAIL: good fixture expected fails=0"
+    echo "$good_out"
+    st_fail=1
+  fi
+
+  if [ "$st_fail" -eq 0 ]; then
+    echo "arch_lint selftest OK (A1-A6 bad samples caught, good fixture clean)"
+    return 0
+  fi
+  return 1
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+  exit $?
+fi
+
+run_lint "${1:-$DEFAULT_ROOT}"

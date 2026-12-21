@@ -337,3 +337,197 @@ func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
 		t.Fatalf("expected ALL_ZERO_OUTPUT: %s", lines[1])
 	}
 }
+
+func TestMCPDreamOnlyPolicyAndEpisodeAppend(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	st, err := memory.Open(t.TempDir(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetPolicy(memory.Policy{NoteWriter: "dream"}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{Memory: st, Verifier: c}
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"note_write","arguments":{"slug":"blocked","content":"---\nverified: 2026-12-22\n---\nhi\n"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"episode_append","arguments":{"kind":"remember","family":"splitkv","summary":"Keep warp64 splitkv barrier aligned","content":"Learned from C600 run"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recall","arguments":{"query":"warp64 splitkv"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+	}
+
+	// tools/list must omit note_write and advertise episode_append with dream instruction.
+	if strings.Contains(lines[0], `"name":"note_write"`) {
+		t.Fatalf("expected note_write hidden in dream mode: %s", lines[0])
+	}
+	if !strings.Contains(lines[0], `"name":"episode_append"`) || !strings.Contains(lines[0], "note_writer=dream") {
+		t.Fatalf("expected episode_append with dream description: %s", lines[0])
+	}
+
+	var rWrite, rAppend, rRecall map[string]any
+	_ = json.Unmarshal([]byte(lines[1]), &rWrite)
+	_ = json.Unmarshal([]byte(lines[2]), &rAppend)
+	_ = json.Unmarshal([]byte(lines[3]), &rRecall)
+
+	if rWrite["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("expected direct note_write rejected in dream mode: %v", rWrite)
+	}
+	if rAppend["result"].(map[string]any)["isError"] != false {
+		t.Fatalf("expected episode_append success: %v", rAppend)
+	}
+	recallText := rRecall["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(recallText, "warp64") {
+		t.Fatalf("expected appended episode searchable via recall: %s", recallText)
+	}
+}
+
+func TestMCPCodeOutlineAndSlice(t *testing.T) {
+	cudaDir := filepath.Join(repoRoot(t), "examples", "cuda_adapter")
+	srv := &Server{Roots: []string{repoRoot(t)}}
+	reqOutline, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "code_outline",
+			"arguments": map[string]any{"path": cudaDir},
+		},
+	})
+	reqSlice, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "code_slice",
+			"arguments": map[string]any{
+				"path":      cudaDir,
+				"symbol":    "axpby_scalar",
+				"depth":     2,
+				"max_bytes": 2400,
+			},
+		},
+	})
+	reqs := string(reqOutline) + "\n" + string(reqSlice) + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+	textOf := func(line string) string {
+		var r map[string]any
+		_ = json.Unmarshal([]byte(line), &r)
+		if r["result"].(map[string]any)["isError"] != false {
+			t.Fatalf("unexpected tool error: %s", line)
+		}
+		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	outlineText := textOf(lines[0])
+	if !strings.Contains(outlineText, "axpby_scalar") || !strings.Contains(outlineText, "launch_kernel") {
+		t.Fatalf("expected outline symbols, got: %s", outlineText)
+	}
+	var sliceResp struct {
+		Bytes    int `json:"bytes"`
+		MaxBytes int `json:"max_bytes"`
+		Blast    []struct {
+			Name string `json:"name"`
+		} `json:"blast_radius"`
+		Markdown string `json:"markdown"`
+	}
+	if err := json.Unmarshal([]byte(textOf(lines[1])), &sliceResp); err != nil {
+		t.Fatalf("decode code_slice response: %v", err)
+	}
+	if sliceResp.Bytes > 2400 || sliceResp.MaxBytes != 2400 {
+		t.Fatalf("unexpected byte budget: %d / %d", sliceResp.Bytes, sliceResp.MaxBytes)
+	}
+	foundLauncher := false
+	for _, b := range sliceResp.Blast {
+		if b.Name == "launch_kernel" {
+			foundLauncher = true
+		}
+	}
+	if !foundLauncher || !strings.Contains(sliceResp.Markdown, "axpby_scalar") {
+		t.Fatalf("expected launch_kernel blast radius and axpby_scalar slice, got: %+v", sliceResp)
+	}
+}
+
+// Regression (review 2026-12-22): code_outline/code_slice read any agent-supplied path.
+func TestMCPCodeToolsRejectPathsOutsideRoots(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outside, "secret.cu"), []byte("__global__ void k() {}\n"), 0o644)
+	_ = os.Symlink(outside, filepath.Join(root, "link"))
+	srv := &Server{Roots: []string{root}}
+	var reqs strings.Builder
+	for i, p := range []string{outside, filepath.Join(outside, "secret.cu"), filepath.Join(root, "link"), filepath.Join(root, "..")} {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+			"params": map[string]any{"name": "code_outline", "arguments": map[string]any{"path": p}}})
+		reqs.Write(b)
+		reqs.WriteString("\n")
+	}
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs.String()), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var r map[string]any
+		_ = json.Unmarshal([]byte(line), &r)
+		if r["result"].(map[string]any)["isError"] != true || strings.Contains(line, "secret.cu") && !strings.Contains(line, "outside the allowed roots") {
+			t.Fatalf("expected out-of-root path rejected: %s", line)
+		}
+	}
+}
+
+func TestMCPSharedToolsReadHashlinesAndLintPatch(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	root := t.TempDir()
+	src := "__global__ void k(int n) {\n    int x = n;\n}\n"
+	fp := filepath.Join(root, "k.cu")
+	if err := os.WriteFile(fp, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Verifier: c, Roots: []string{root}}
+
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_hashlines","arguments":{"path":"` + fp + `"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lint_and_check_patch","arguments":{"path":"` + fp + `","edits":[{"search":"int x = n;","replace":"int x = n + 1;"}]}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "int x = n;") || strings.Contains(lines[0], `"isError":true`) {
+		t.Fatalf("unexpected read_hashlines response: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `\"ok\":true`) || strings.Contains(lines[1], `"isError":true`) {
+		t.Fatalf("unexpected lint_and_check_patch response: %s", lines[1])
+	}
+}

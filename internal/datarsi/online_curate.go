@@ -1,0 +1,219 @@
+package datarsi
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// OnlineCurateConfig controls idempotent extraction of slow->fast pairs, experience edges,
+// and ACE incremental playbook bullets from datarsi tables into internal/store.
+type OnlineCurateConfig struct {
+	CampaignID       string
+	Scope            string
+	MinSOLDelta      float64 // default 0.01
+	MinSpeedupPct    float64 // default 1.0
+	MinClusterRepeat int     // default 2
+	MaxActiveBullets int     // default 24
+	MinHarmfulPrune  int     // default 2
+}
+
+// OnlineCurateReport reports counts written/skipped during one online curation pass.
+type OnlineCurateReport struct {
+	CampaignID    string `json:"campaign_id"`
+	PairsAdded    int    `json:"pairs_added"`
+	PairsSkipped  int    `json:"pairs_skipped"`
+	EdgesAdded    int    `json:"edges_added"`
+	EdgesSkipped  int    `json:"edges_skipped"`
+	BulletsDelta  int    `json:"bullets_delta"`
+	BulletsPruned int    `json:"bullets_pruned"`
+}
+
+func pairKey(bottleneck, before, after, diff string) string {
+	return strings.TrimSpace(bottleneck) + "\x00" + strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
+}
+
+// CurateOnline idempotently populates AccelOpt slow->fast pairs, KOPE experience edges,
+// and ACE incremental delta-bullet playbook entries from datarsi_trajectories and failure clusters.
+func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (OnlineCurateReport, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return OnlineCurateReport{}, err
+	}
+	if cfg.CampaignID == "" {
+		cfg.CampaignID = "default"
+	}
+	if cfg.Scope == "" {
+		cfg.Scope = cfg.CampaignID
+	}
+	if cfg.MinSOLDelta == 0 {
+		cfg.MinSOLDelta = 0.01
+	}
+	if cfg.MinSpeedupPct == 0 {
+		cfg.MinSpeedupPct = 1.0
+	}
+	if cfg.MinClusterRepeat <= 0 {
+		cfg.MinClusterRepeat = 2
+	}
+	if cfg.MaxActiveBullets <= 0 {
+		cfg.MaxActiveBullets = 24
+	}
+	if cfg.MinHarmfulPrune <= 0 {
+		cfg.MinHarmfulPrune = 2
+	}
+
+	rep := OnlineCurateReport{CampaignID: cfg.CampaignID}
+
+	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
+	if err != nil {
+		return rep, err
+	}
+
+	// Load existing pairs and edges for idempotent deduplication.
+	existingPairs, err := db.QuerySlowFastPairs(ctx, cfg.CampaignID, "", "", 500)
+	if err != nil {
+		return rep, err
+	}
+	seenPair := make(map[string]bool, len(existingPairs))
+	for _, p := range existingPairs {
+		seenPair[pairKey(p.BottleneckTag, p.BeforeSlice, p.AfterSlice, p.DiffHunk)] = true
+	}
+
+	existingEdges, err := db.QueryExperienceEdges(ctx, cfg.CampaignID, "", "", 1000)
+	if err != nil {
+		return rep, err
+	}
+	seenEdge := make(map[string]bool, len(existingEdges))
+	for _, e := range existingEdges {
+		if e.EvidenceNodeID != "" {
+			seenEdge[e.EvidenceNodeID] = true
+		}
+	}
+
+	var deltas []store.PlaybookDelta
+	for _, t := range trajs {
+		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
+		if v == "CONTROL_ONLY" {
+			continue
+		}
+
+		// 1. Verified GAIN -> slow_fast_pairs + positive experience edge + helpful bullet.
+		if v == "GAIN" && (t.SOLDelta >= cfg.MinSOLDelta || t.SpeedupPct >= cfg.MinSpeedupPct) {
+			pk := pairKey(t.BottleneckTag, t.BeforeSlice, t.AfterSlice, t.DiffHunk)
+			if !seenPair[pk] {
+				if _, err := db.SaveSlowFastPair(ctx, store.SlowFastPair{
+					CampaignID:    cfg.CampaignID,
+					BottleneckTag: t.BottleneckTag,
+					ArchTag:       t.ArchTag,
+					BeforeSlice:   t.BeforeSlice,
+					AfterSlice:    t.AfterSlice,
+					DiffHunk:      t.DiffHunk,
+					SOLDelta:      t.SOLDelta,
+					SpeedupPct:    t.SpeedupPct,
+					Verified:      true,
+				}); err != nil {
+					return rep, err
+				}
+				seenPair[pk] = true
+				rep.PairsAdded++
+			} else {
+				rep.PairsSkipped++
+			}
+
+			if !seenEdge[t.EpisodeID] {
+				if _, err := db.AddExperienceEdge(ctx, store.ExperienceEdge{
+					CampaignID:     cfg.CampaignID,
+					BottleneckTag:  t.BottleneckTag,
+					Strategy:       firstNonEmpty(t.Family, "opt"),
+					Outcome:        "gain",
+					SOLDelta:       t.SOLDelta,
+					EvidenceNodeID: t.EpisodeID,
+				}); err != nil {
+					return rep, err
+				}
+				seenEdge[t.EpisodeID] = true
+				rep.EdgesAdded++
+			} else {
+				rep.EdgesSkipped++
+			}
+
+			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			deltas = append(deltas, store.PlaybookDelta{
+				Action:  "add",
+				Scope:   cfg.Scope,
+				Section: "win",
+				Content: content,
+			})
+			continue
+		}
+
+		// 2. Failures & regressions -> negative KOPE experience edge.
+		outcome := "fail"
+		if v == "REGRESSION" || v == "REJECTED_T1" {
+			outcome = "loss"
+		}
+		if !seenEdge[t.EpisodeID] {
+			if _, err := db.AddExperienceEdge(ctx, store.ExperienceEdge{
+				CampaignID:     cfg.CampaignID,
+				BottleneckTag:  t.BottleneckTag,
+				Strategy:       firstNonEmpty(t.Family, "opt"),
+				Outcome:        outcome,
+				FailClass:      t.FailClass,
+				SOLDelta:       t.SOLDelta,
+				EvidenceNodeID: t.EpisodeID,
+			}); err != nil {
+				return rep, err
+			}
+			seenEdge[t.EpisodeID] = true
+			rep.EdgesAdded++
+		} else {
+			rep.EdgesSkipped++
+		}
+	}
+
+	// 3. Repeated failure clusters -> ACE pitfall delta bullets.
+	clusters, err := ListFailureClusters(ctx, db, cfg.CampaignID, cfg.MinClusterRepeat, false)
+	if err != nil {
+		return rep, err
+	}
+	for _, cl := range clusters {
+		deltas = append(deltas, store.PlaybookDelta{
+			Action:  "add",
+			Scope:   cfg.Scope,
+			Section: "pitfall",
+			Content: fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count),
+		})
+	}
+
+	if len(deltas) > 0 {
+		if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
+			return rep, err
+		}
+		rep.BulletsDelta = len(deltas)
+	}
+	pruned, err := db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune)
+	if err != nil {
+		return rep, err
+	}
+	rep.BulletsPruned = pruned
+	return rep, nil
+}
+
+// AssembleWeakModelContext renders a strictly byte-bounded active context block
+// combining AccelOpt slow->fast pairs, KOPE negative pitfalls, and ACE playbook bullets.
+func AssembleWeakModelContext(ctx context.Context, db *store.DB, req store.ActiveContextRequest) (store.ActiveContextResult, error) {
+	if req.MaxBytes <= 0 {
+		req.MaxBytes = 2048
+	}
+	res, err := db.AssembleActiveContext(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	if len(res.Rendered) > req.MaxBytes {
+		res.Rendered = res.Rendered[:req.MaxBytes]
+		res.BytesUsed = len(res.Rendered)
+		res.Truncated = true
+	}
+	return res, nil
+}

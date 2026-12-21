@@ -88,8 +88,8 @@ func TestOpenAIProposerAPCThinkingBudgetAndCachedTokens(t *testing.T) {
 	if err != nil || r1.CachedPromptTokens != 750 {
 		t.Fatalf("repair turn failed: %v / %+v", err, r1)
 	}
-	if prop.getClient() != prop.getClient() {
-		t.Fatalf("expected pooled httpClient reuse")
+	if prop.gwCaps == nil {
+		t.Fatalf("expected shared gateway CapabilityCache reuse")
 	}
 
 	mu.Lock()

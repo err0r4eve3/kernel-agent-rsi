@@ -7,43 +7,24 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func runCmdPGID(ctx context.Context, argv []string, stdinData []byte) ([]byte, error) {
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if stdinData != nil {
-		cmd.Stdin = bytes.NewReader(stdinData)
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{
+		Command: argv,
+		Stdin:   stdinData,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("proposer failed: %w (stderr=%s)", err, string(res.Stderr))
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case werr := <-done:
-		if werr != nil {
-			return nil, fmt.Errorf("proposer failed: %w (stderr=%s)", werr, stderr.String())
-		}
-		return bytes.TrimSpace(stdout.Bytes()), nil
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-done
-		return nil, ctx.Err()
-	}
+	return bytes.TrimSpace(res.Stdout), nil
 }
 
 // PortfolioSummary measures per-case specialist portfolio gains vs baseline and best single kernel.

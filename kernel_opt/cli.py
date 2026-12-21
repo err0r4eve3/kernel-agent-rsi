@@ -10,6 +10,7 @@ from .ledger import ClosedIndex, freeze_delivery, lint_ledger
 from .oracle import byte_floor_check, run_mutant_audit
 from .paired import measure_one_worker, run_paired_benchmark
 from .preflight import PreflightPolicy, inspect_source
+from .pruning import BettingEProcessMonitor, ConformalRiskCalibrator
 from .runner import (
     EXIT_DEADLINE,
     collect_attempt,
@@ -153,6 +154,22 @@ def _build_parser() -> argparse.ArgumentParser:
     fz.add_argument("--artifact", action="append", default=[])
     fz.add_argument("--output-dir", required=True)
 
+    # calibrate-crc
+    cc = sub.add_parser("calibrate-crc", help="Calibrate monotone threshold index via Conformal Risk Control.")
+    cc.add_argument("losses_json", help="JSON file containing a list of loss vectors in [0, 1].")
+    cc.add_argument("--alpha", type=float, default=0.10)
+    cc.add_argument("--no-mix", action="store_true", help="Disable randomized threshold interpolation.")
+    cc.add_argument("--seed", type=int, default=42)
+
+    # monitor-loss
+    ml = sub.add_parser("monitor-loss", help="Monitor a bounded [0, 1] loss stream via betting E-process.")
+    ml.add_argument("losses_json", help="JSON file containing a list of scalar losses in [0, 1].")
+    ml.add_argument("--alpha", type=float, default=0.10)
+    ml.add_argument("--delta", type=float, default=0.05)
+    ml.add_argument("--prior-weight", type=float, default=1.0)
+    ml.add_argument("--max-bet-alarm", type=float, default=0.5)
+    ml.add_argument("--max-bet-cert", type=float, default=0.8)
+
     # run
     rn = sub.add_parser("run", help="Resumable local/SSH job controller.")
     rsub = rn.add_subparsers(dest="action", required=True)
@@ -280,6 +297,40 @@ def main(argv: list[str] | None = None) -> int:
         res = freeze_delivery(args.candidate, args.artifact, args.output_dir)
         print(json.dumps(res, indent=2))
         return 0
+
+    if args.cmd == "calibrate-crc":
+        vectors = json.loads(Path(args.losses_json).read_text(encoding="utf-8"))
+        if not isinstance(vectors, list) or not vectors or not isinstance(vectors[0], list):
+            print("calibrate-crc: expected nonempty JSON list of loss vectors", file=sys.stderr)
+            return 2
+        cal = ConformalRiskCalibrator(
+            n_grid=len(vectors[0]),
+            alpha=args.alpha,
+            use_mix=not args.no_mix,
+            seed=args.seed,
+        )
+        for vec in vectors:
+            cal.update(vec)
+        print(json.dumps(cal.state().to_dict(), indent=2))
+        return 0
+
+    if args.cmd == "monitor-loss":
+        losses = json.loads(Path(args.losses_json).read_text(encoding="utf-8"))
+        if not isinstance(losses, list):
+            print("monitor-loss: expected JSON list of scalar losses", file=sys.stderr)
+            return 2
+        mon = BettingEProcessMonitor(
+            alpha=args.alpha,
+            delta=args.delta,
+            prior_weight=args.prior_weight,
+            max_bet_alarm=args.max_bet_alarm,
+            max_bet_cert=args.max_bet_cert,
+        )
+        for item in losses:
+            mon.update(float(item))
+        st = mon.state()
+        print(json.dumps(st.to_dict(), indent=2))
+        return 2 if st.alarmed else 0
 
     if args.cmd == "run":
         if args.action == "prepare":

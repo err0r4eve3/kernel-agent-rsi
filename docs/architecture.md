@@ -79,3 +79,7 @@ Anything faster than `floor_us * (1 - tolerance)` is flagged `SUSPICIOUS_TOO_FAS
 - `closed-index`: deduplication search and `mechanism_family x case` coverage matrix.
 - `runner.py`: freezes inputs with SHA-256 into `source-manifest.json`, supports `local` and `ssh` transports, exits `75` (`DEADLINE_REACHED`) on `follow --timeout` without killing the job, and checks input immutability during `collect`.
 - `FREEZE.json` + `SHA256SUMS`: binds final source, verification artifacts, and receipts.
+
+## 7. Optional Pre-GPU UQ Pruning & Routing
+
+When GPU budget is tight, optional stdlib primitives in `kernel_opt/pruning.py` and `kernel_opt/routing.py` sit between static preflight and paired benchmarking: feedback-isolated elite context (`EliteArchiveContext`), monotone Conformal Risk Control (`ConformalRiskCalibrator`), anytime-valid drift monitoring (`BettingEProcessMonitor`), paired multi-shape early stopping (`ShapeEarlyStopper`), and budgeted dispatch routing (`fit_router`). See [docs/uq-pruning.md](uq-pruning.md) for guarantees and assumptions.

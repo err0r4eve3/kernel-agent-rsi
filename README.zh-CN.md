@@ -11,10 +11,11 @@ flowchart TB
   subgraph INNER["内环：单变量算子优化漏斗"]
     S1["1. 选题与查重<br/>closed-index + 物理字节下限 + 消融上界"]
     S2["2. 单变量候选与静态预检<br/>显式 --control + AST 合规检查 + native 身份绑定"]
+    S2B["2b. 可选 UQ 预算门<br/>精英池隔离 + CRC 校准 + 多形状早停 + 形状路由"]
     S3["3. 隔离成对微基准<br/>1进程×1源码×1形状 · ABBA/BAAB · 逐次 L2 冲刷 · 外部 GPU 占用守卫"]
     S4["4. 变异加固正确性门<br/>多尺度探针 · NaN 毒化输出 · 同址数据改写 · 代数线性检验"]
     S5["5. 组合、台账与冻结<br/>单 GPU 单写者 · EXPERIMENTS.tsv + NOTES(<=40行) + SHA256SUMS"]
-    S1 --> S2 --> S3 --> S4 --> S5
+    S1 --> S2 --> S2B --> S3 --> S4 --> S5
   end
 
   subgraph OUTER["外环：评测器单调加固"]
@@ -69,6 +70,8 @@ python3 -m unittest discover -s tests -v
 | `kernel_opt/paired.py` | 独立进程 ABBA/BAAB 成对微基准运行器（每进程只加载一份源码、一个形状） |
 | `kernel_opt/oracle.py` | 源码绑定的留出集预留、`NaN` 毒化同址检查器、变异审计与物理字节下限告警 |
 | `kernel_opt/preflight.py` | 纯 AST 静态合规与沙箱预检（绝不 import 候选代码） |
+| `kernel_opt/pruning.py` | 可选标准库 UQ 原语：反馈隔离精英池、CRC 校准器、Betting E-Process 监控器与多形状早停 |
+| `kernel_opt/routing.py` | 可选标准库预算约束形状分派路由器（`ShapeRouter` 与 `fit_router`） |
 | `kernel_opt/ledger.py` | 11 列 `EXPERIMENTS.tsv` 校验、`closed-index` 查重矩阵与 `FREEZE.json` / `SHA256SUMS` 生成 |
 | `kernel_opt/runner.py` | 可恢复的本地 / SSH 任务控制器（`prepare` / `start` / `status` / `follow` / `collect`），超时返回 75 |
 | `kernel_opt/cli.py` | 统一命令行入口 `kernel-opt` |
@@ -94,6 +97,7 @@ python3 -m unittest discover -s tests -v
 ## 文档
 
 - [架构与判决数学](docs/architecture.md)
+- [预算剪枝、早停与路由](docs/uq-pruning.md)
 - [评测器加固与事故表](docs/evaluator-hardening.md)
 - [Agent 协作协议](docs/agent-protocol.md)
 - [关键设计决策](docs/decisions.md)

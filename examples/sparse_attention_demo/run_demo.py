@@ -33,6 +33,15 @@ from kernel_opt.ledger import ClosedIndex, lint_ledger  # noqa: E402
 from kernel_opt.oracle import byte_floor_check, run_mutant_audit  # noqa: E402
 from kernel_opt.paired import run_paired_benchmark  # noqa: E402
 from kernel_opt.preflight import PreflightPolicy, inspect_source  # noqa: E402
+from kernel_opt.pruning import (  # noqa: E402
+    BettingEProcessMonitor,
+    CandidateStep,
+    ConformalRiskCalibrator,
+    EliteArchiveContext,
+    ShapeEarlyStopper,
+    calibrate_shape_stopper,
+)
+from kernel_opt.routing import fit_router  # noqa: E402
 from kernel_opt.verdict import evaluate_case  # noqa: E402
 
 
@@ -130,10 +139,59 @@ def demo_gates_and_ledger() -> None:
             print("\n" + idx.render_family_matrix([1, 2, 6, 12]))
 
 
+def demo_uq_pruning_and_routing() -> None:
+    print("\n=== 5. Pre-GPU UQ Pruning, Early Stopping & Budgeted Routing ===")
+
+    # 5a) Feedback-isolated elite archive
+    ctx = EliteArchiveContext(capacity=1, baseline_speedup=1.0, min_rel_gain=0.01)
+    admitted_pruned = ctx.observe(CandidateStep(1, "bad_pruned_code", "h1", False, True, True, 2.50))
+    admitted_failed = ctx.observe(CandidateStep(2, "bad_wrong_code", "h2", True, True, False, 3.00))
+    admitted_elite = ctx.observe(CandidateStep(3, "good_vec4_kernel", "h3", True, True, True, 1.35))
+    print(f"  elite_archive: pruned={admitted_pruned} failed={admitted_failed} elite={admitted_elite} best={ctx.best_speedup():.2f}x")
+    rendered = ctx.render_prompt_context()
+    assert "bad_pruned_code" not in rendered and "bad_wrong_code" not in rendered
+
+    # 5b) Cold-start Conformal Risk Control (alpha=0.10 requires m >= 9 to unlock k >= 1)
+    cal = ConformalRiskCalibrator(n_grid=5, alpha=0.10, m0=9, use_mix=True, seed=7)
+    for _ in range(8):
+        cal.update([0.0, 0.0, 0.0, 0.0, 0.2])
+    st_8 = cal.state()
+    cal.update([0.0, 0.0, 0.0, 0.0, 0.2])
+    st_9 = cal.state()
+    print(f"  crc(alpha=0.10, min={st_8.min_samples}): at m=8 -> k={st_8.k}; at m=9 -> k={st_9.k}")
+
+    # 5c) Betting E-process drift alarm
+    safe_mon = BettingEProcessMonitor(alpha=0.10, delta=0.05)
+    drift_mon = BettingEProcessMonitor(alpha=0.10, delta=0.05)
+    for i in range(25):
+        safe_mon.update(0.05 if i % 5 else 0.0)
+        drift_mon.update(0.45 if i % 2 == 0 else 0.25)
+    print(f"  e_process: safe_alarmed={safe_mon.state().alarmed}  drift_alarmed={drift_mon.state().alarmed}")
+
+    # 5d) Paired multi-shape early stopping calibrated via CRC
+    lam = calibrate_shape_stopper({-1.0: [0.0] * 12, 0.0: [0.05] * 12, 1.5: [0.35] * 12}, alpha=0.10)
+    slow_stopper = ShapeEarlyStopper(lambda_=lam, k_min=3, delta=0.05, rule="t", incumbent_mean=0.2)
+    fast_stopper = ShapeEarlyStopper(lambda_=lam, k_min=3, delta=0.05, rule="t", incumbent_mean=0.2)
+    slow_hits = [slow_stopper.update(-0.25, 0.20) for _ in range(4)]
+    fast_hits = [fast_stopper.update(0.35, 0.20) for _ in range(4)]
+    print(f"  shape_stopper(lam={lam}): slow_stopped={any(slow_hits)}  fast_stopped={any(fast_hits)}")
+
+    # 5e) Budgeted shape dispatch routing
+    shapes = [(64.0, 64.0), (128.0, 64.0), (256.0, 64.0), (512.0, 64.0), (1024.0, 64.0), (2048.0, 64.0)]
+
+    def fake_latency(point_idx: int, cand_idx: int) -> float:
+        seq = shapes[point_idx][0]
+        return (8.0 + 0.01 * seq) if cand_idx == 0 else (2.0 + 0.03 * seq)
+
+    router = fit_router(shapes, candidates=2, measure=fake_latency, budget=6, fallback=0, strategy="interpolate")
+    print(f"  router(probes={len(router.probes)}): small->{router.select((64.0, 64.0))}  large->{router.select((2048.0, 64.0))}")
+
+
 def main() -> int:
     demo_scale_trap_and_oracle()
     demo_paired_and_verdicts()
     demo_gates_and_ledger()
+    demo_uq_pruning_and_routing()
     return 0
 
 

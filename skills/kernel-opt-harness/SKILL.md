@@ -22,6 +22,7 @@ Query `EXPERIMENTS.tsv` via `kernel-opt closed-index` or grep a single experimen
 2. **Check headroom**: compare ablation upper bound or `kernel-opt byte-floor` against the target gain before editing.
 3. **One variable**: copy the explicit `--control` parent, make one change, record hypothesis and predicted effect.
 4. **Static preflight**: `kernel-opt preflight candidate.py --policy policy.json` (AST-only, never imports candidate).
+4b. **Optional budget gate**: use `EliteArchiveContext` to keep skipped/failed steps out of prompts, `ConformalRiskCalibrator` (`kernel-opt calibrate-crc`) for CRC thresholds (respecting `m >= ceil(1/alpha) - 1`), `ShapeEarlyStopper` on shared dynamic shapes, `fit_router` for dispatch tables, and `BettingEProcessMonitor` (`kernel-opt monitor-loss`) for drift alarms.
 5. **Isolated paired run**: `kernel-opt paired --adapter adapter.py --control parent.py --candidate cand.py --cases N --output-dir out/`. Run in the background and wait for completion notification (no sleep-poll loops).
 6. **Act on `VERDICT.md`**:
    - `GAIN`: bank component; re-measure the combined build directly against a fixed baseline.

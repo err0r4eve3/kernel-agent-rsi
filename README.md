@@ -11,10 +11,11 @@ flowchart TB
   subgraph INNER["Inner Loop: Single-Variable Kernel Funnel"]
     S1["1. Select & Deduplicate<br/>closed-index + byte floor + ablation bound"]
     S2["2. Single-Variable Edit + Static Preflight<br/>explicit --control + AST policy + native identity"]
+    S2B["2b. Optional Pre-GPU UQ Gate<br/>EliteArchive + CRC + ShapeEarlyStopper + ShapeRouter"]
     S3["3. Isolated Paired Benchmark<br/>1 process x 1 source x 1 case · ABBA/BAAB · cold flush · GPU load guard"]
     S4["4. Hardened Correctness Oracle<br/>multi-scale probes · NaN poison · same-address rewrite · algebraic linearity"]
     S5["5. Combine, Log & Freeze<br/>single writer per GPU · EXPERIMENTS.tsv + NOTES (<=40 lines) + SHA256SUMS"]
-    S1 --> S2 --> S3 --> S4 --> S5
+    S1 --> S2 --> S2B --> S3 --> S4 --> S5
   end
 
   subgraph OUTER["Outer Loop: Monotonic Evaluator Hardening"]
@@ -71,6 +72,8 @@ See [docs/evaluator-hardening.md](docs/evaluator-hardening.md) for the 7 real ti
 | `kernel_opt/paired.py` | Process-isolated ABBA/BAAB paired benchmark runner (one source, one case per subprocess) |
 | `kernel_opt/oracle.py` | Source-bound holdout reservation, `NaN`-poisoned same-address checker, mutant audit, physical byte-floor gate |
 | `kernel_opt/preflight.py` | AST-only static compliance checker (never imports candidate code) |
+| `kernel_opt/pruning.py` | Optional stdlib UQ primitives: `EliteArchiveContext`, `ConformalRiskCalibrator`, `BettingEProcessMonitor`, `ShapeEarlyStopper` |
+| `kernel_opt/routing.py` | Optional stdlib budgeted shape dispatch router (`ShapeRouter`, `fit_router`) |
 | `kernel_opt/ledger.py` | 11-column `EXPERIMENTS.tsv` linter, `closed-index` search & `family x case` matrix, `FREEZE.json` / `SHA256SUMS` writer |
 | `kernel_opt/runner.py` | Resumable local/SSH job controller (`prepare`, `start`, `status`, `follow`, `collect`) with exit 75 timeout semantics |
 | `kernel_opt/cli.py` | Unified `kernel-opt` CLI |
@@ -99,6 +102,8 @@ kernel-opt paired --adapter adapter.py --control base.py --candidate cand.py --c
 kernel-opt verdict out/paired.json --markdown
 kernel-opt closed-index templates/EXPERIMENTS.tsv --families
 kernel-opt ledger-lint templates/EXPERIMENTS.tsv
+kernel-opt calibrate-crc losses.json --alpha 0.10
+kernel-opt monitor-loss scalar_losses.json --alpha 0.10 --delta 0.05
 kernel-opt freeze --candidate cand.py --artifact out/VERDICT.md --output-dir freeze/
 kernel-opt run prepare attempt/ --job-id exp1 --command-json '["python3","job.py"]' --file job.py=job.py
 ```
@@ -110,6 +115,7 @@ Drop [skills/kernel-opt-harness/SKILL.md](skills/kernel-opt-harness/SKILL.md) in
 ## Docs
 
 - [Architecture & Verdict Math](docs/architecture.md)
+- [Budgeted Pruning, Early Stopping & Routing](docs/uq-pruning.md)
 - [Evaluator Hardening & Incidents](docs/evaluator-hardening.md)
 - [Agent Protocol](docs/agent-protocol.md)
 - [Key Design Decisions](docs/decisions.md)

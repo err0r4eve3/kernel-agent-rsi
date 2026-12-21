@@ -97,3 +97,31 @@ func TestDelimiterBalanceAndApplyToFile(t *testing.T) {
 		t.Fatalf("unexpected candidate: %s", string(kb))
 	}
 }
+
+func TestParamOverridesPythonTriton(t *testing.T) {
+	src := `def run():
+    BLOCK_TOK = 32  # token block size
+    BLOCK_DCKV = 128 # KARSI_PARAM:BLOCK_DCKV
+    _kernel[grid](
+        x,
+        num_warps=4,
+        num_stages=2)
+`
+	out, cnt, err := ApplyParamOverrides(src, map[string]string{
+		"BLOCK_TOK":  "16",
+		"BLOCK_DCKV": "64",
+		"num_warps":  "8",
+		"num_stages": "3",
+	})
+	if err != nil {
+		t.Fatalf("ApplyParamOverrides python: %v", err)
+	}
+	if cnt != 4 {
+		t.Fatalf("expected 4 substitutions, got %d\n%s", cnt, out)
+	}
+	for _, want := range []string{"BLOCK_TOK = 16  # token block size", "BLOCK_DCKV = 64 # KARSI_PARAM:BLOCK_DCKV", "num_warps=8,", "num_stages=3)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}

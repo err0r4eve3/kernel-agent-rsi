@@ -34,7 +34,7 @@ func joinNonEmpty(parts ...string) string {
 // processes. A champion that fails is demoted (Valid=false) and the next best is tried.
 // Selecting the maximum of N noisy estimates biases the winner upward; only a confirmed
 // champion is reported as an improvement.
-func confirmChampion(ctx context.Context, cfg *OptimizeConfig, arch *Archive, sum *OptimizeSummary, outDir, cacheFile string, dev int) {
+func confirmChampion(ctx context.Context, cfg *OptimizeConfig, arch *Archive, sum *OptimizeSummary, outDir, sharedCache string, dev int) {
 	if cfg.SkipChampionConfirm || cfg.Adapter == nil || cfg.Verifier == nil {
 		return
 	}
@@ -65,9 +65,11 @@ func confirmChampion(ctx context.Context, cfg *OptimizeConfig, arch *Archive, su
 			ArchSpec:      cfg.ArchSpec,
 			EpisodeID:     "confirm-" + best.ID,
 			Family:        best.Family,
-			CacheFile:     filepath.Join(outDir, "confirm-t1-cache.json"),
-			OutputDir:     filepath.Join(outDir, "confirm-"+best.ID),
-			SkipT0:        true, // already passed T0 in the loop
+			CacheFile:       filepath.Join(outDir, "confirm-t1-cache.json"),
+			OutputDir:       filepath.Join(outDir, "confirm-"+best.ID),
+			SharedCacheRoot: sharedCache,
+			SkipT0:          true, // already passed T0 in the loop
+			Policy:          cfg.LintPolicy,
 			TimingMode:    cfg.TimingMode,
 			FlushBytes:    cfg.FlushBytes,
 			PairedProcs:   procs,
@@ -109,7 +111,7 @@ func confirmChampion(ctx context.Context, cfg *OptimizeConfig, arch *Archive, su
 }
 
 // runProfileCmd runs the optional per-candidate profiler and returns a bounded summary.
-func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int) string {
+func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string) string {
 	if len(tmpl) == 0 {
 		return ""
 	}
@@ -117,6 +119,9 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 	for i, a := range tmpl {
 		a = strings.ReplaceAll(a, "{source}", source)
 		a = strings.ReplaceAll(a, "{case}", strconv.Itoa(caseID))
+		if cacheDir != "" {
+			a = strings.ReplaceAll(a, "{cache_dir}", cacheDir)
+		}
 		args[i] = a
 	}
 	cctx, cancel := context.WithTimeout(ctx, 300*time.Second)

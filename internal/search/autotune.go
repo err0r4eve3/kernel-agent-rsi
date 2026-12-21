@@ -85,8 +85,12 @@ type TuneConfig struct {
 	FlushBytes    int64
 	PairedProcs   int
 	PairedSample  int
-	Monitor       string
-	DeviceIndices []int
+	Monitor         string
+	DeviceIndices   []int
+	Policy          *verify.PreflightPolicy
+	CaseWeights     map[int]float64
+	Seed            int
+	SharedCacheRoot string
 }
 
 func renderTemplate(tmpl string, params map[string]string) string {
@@ -369,6 +373,10 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 			Family:          "autotune",
 			CacheFile:       cacheFile,
 			OutputDir:       filepath.Join(outDir, fmt.Sprintf("out_%03d", idx)),
+			SharedCacheRoot: cfg.SharedCacheRoot,
+			Policy:          cfg.Policy,
+			CaseWeights:     cfg.CaseWeights,
+			Seed:            cfg.Seed,
 			SkipT0:          cfg.SkipT0,
 			T1Only:          t1Only,
 			TimingMode:      cfg.TimingMode,

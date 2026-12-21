@@ -66,3 +66,35 @@ func TestBuildBriefEnforcesByteBudgetAndPriority(t *testing.T) {
 		t.Fatalf("high-priority guardrails or directive lost:\n%s", rep.Markdown)
 	}
 }
+
+func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
+	dir := t.TempDir()
+	kbDir := filepath.Join(dir, "kb")
+	_ = os.MkdirAll(kbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(kbDir, "mla.md"), []byte("# FlashMLA\ntiling memory bandwidth occupancy"), 0o644)
+	kbs, err := kb.Load(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := BuildStaticPrefixWithProfile(kbs, "FlashMLA occupancy", "case 6: 500 GB/s (52% peak)", 1600)
+	if !strings.Contains(prefix, "500 GB/s") || !strings.Contains(prefix, "mla") {
+		t.Fatalf("expected baseline profile and KB card in static prefix:\n%s", prefix)
+	}
+	rep, err := Build(Config{
+		KBStore:        kbs,
+		SkipKB:         true,
+		Directive:      &Directive{ParentID: "root", Family: "tiling"},
+		ProfileSummary: "it01 (GAIN): -20%",
+		Query:          "FlashMLA occupancy",
+		MaxBytes:       2400,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if strings.Contains(rep.Markdown, "Reference Patterns (KB)") {
+		t.Fatalf("expected SkipKB to omit duplicate KB section:\n%s", rep.Markdown)
+	}
+	if rep.KBHits != 0 {
+		t.Fatalf("expected KBHits=0, got %d", rep.KBHits)
+	}
+}

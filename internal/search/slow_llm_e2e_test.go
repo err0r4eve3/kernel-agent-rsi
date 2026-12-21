@@ -228,8 +228,10 @@ __global__ void mla_k() { int t = THREADS_PER_BLOCK; }
 	if sum.TuneReport == nil || sum.TuneReport.PrunedStatic < 2 {
 		t.Fatalf("expected static hardware pruning >= 2 (100 and 4096), got %+v", sum.TuneReport)
 	}
-	if sum.Telemetry.EvaluationsPerLLMCall < 1.5 {
-		t.Fatalf("expected >= 1.5 evaluations per slow LLM call, got %.2f (calls=%d evals=%d)",
+	// With exact-1-step prefetch (cap=PrefetchDepth-1), it02 sees it00-r1 instead of stale root,
+	// so autotune verifies the winner at T2 and skips the redundant outer T2 eval (5/4 = 1.25).
+	if sum.Telemetry.EvaluationsPerLLMCall < 1.25 {
+		t.Fatalf("expected >= 1.25 evaluations per slow LLM call, got %.2f (calls=%d evals=%d)",
 			sum.Telemetry.EvaluationsPerLLMCall, sum.Telemetry.LLMCalls, sum.Telemetry.CandidatesEvaluated)
 	}
 	if sum.Portfolio.PortfolioSpeedup < 1.5 {

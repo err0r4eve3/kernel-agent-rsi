@@ -148,7 +148,10 @@ type ScreenConfig struct {
 	ArchSpec         *verify.ArchSpec
 	EnvFingerprint   string
 	OutputDir        string
-	Mode             string
+	// SharedCacheRoot reuses compile artifacts, references, and check stamps across screens
+	// (isolated by source SHA, case, mode, seed, and harness SHA under flock).
+	SharedCacheRoot string
+	Mode            string
 	Seed             int
 	TimingMode       string
 	FlushBytes       int64
@@ -355,7 +358,10 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		}
 		cfg.OutputDir = dir
 	}
-	cacheRoot := filepath.Join(cfg.OutputDir, "caches")
+	cacheRoot := cfg.SharedCacheRoot
+	if cacheRoot == "" {
+		cacheRoot = filepath.Join(cfg.OutputDir, "caches")
+	}
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
 		return ScreenReport{}, err
 	}

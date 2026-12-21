@@ -252,6 +252,44 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 			})
 		}
 
+		// Python/Triton inline marker: `BLOCK_TOK = 16  # KARSI_PARAM:BLOCK_TOK` or `# KARSI_PARAM:KEY <val>`.
+		rePyMarkerAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*#[ \t]*KARSI_PARAM:` + qk + `\b.*)$`)
+		if replaced == 0 && rePyMarkerAssign.MatchString(cur) {
+			cur = rePyMarkerAssign.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := rePyMarkerAssign.FindStringSubmatch(m)
+				return sub[1] + v + sub[3]
+			})
+		}
+		rePyMarker := regexp.MustCompile(`(#[ \t]*KARSI_PARAM:` + qk + `[ \t]+)([A-Za-z0-9_.+-]+)`)
+		if replaced == 0 && rePyMarker.MatchString(cur) {
+			cur = rePyMarker.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := rePyMarker.FindStringSubmatch(m)
+				return sub[1] + v
+			})
+		}
+
+		// Python/Triton constant assignment: `BLOCK_TOK = 32` (with optional trailing comment).
+		rePyAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*(?:#.*)?)$`)
+		if replaced == 0 && rePyAssign.MatchString(cur) {
+			cur = rePyAssign.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := rePyAssign.FindStringSubmatch(m)
+				return sub[1] + v + sub[3]
+			})
+		}
+
+		// Python/Triton keyword argument: `num_warps=4,` or `num_stages=2)`.
+		rePyKwarg := regexp.MustCompile(`(?m)(\b` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*[,)])`)
+		if replaced == 0 && rePyKwarg.MatchString(cur) {
+			cur = rePyKwarg.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := rePyKwarg.FindStringSubmatch(m)
+				return sub[1] + v + sub[3]
+			})
+		}
+
 		if replaced == 0 {
 			return "", totalReplaced, fmt.Errorf("parameter %q not found in source", k)
 		}

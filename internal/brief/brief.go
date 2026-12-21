@@ -43,6 +43,10 @@ type Config struct {
 	MaxBytes             int
 	AllowBatch           int
 	AllowTuneSpace       bool
+	// SkipKB omits dynamic KBStore search when static KB cards are already cached in StaticPrefix.
+	SkipKB bool
+	// SkipBaselineProfile omits duplicating static baseline profile lines already in StaticPrefix.
+	SkipBaselineProfile bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -218,7 +222,7 @@ func Build(cfg Config) (Report, error) {
 		}
 	}
 
-	if cfg.KBStore != nil && searchQuery != "" {
+	if cfg.KBStore != nil && !cfg.SkipKB && searchQuery != "" {
 		if hits := cfg.KBStore.Search(searchQuery, 3); len(hits) > 0 {
 			rep.KBHits = len(hits)
 			var sb strings.Builder
@@ -285,13 +289,34 @@ func oneLine(s string, maxRunes int) string {
 // BuildStaticPrefix constructs a deterministic, byte-capped static prefix of top KB cards
 // and immutable protocol guidance suitable for vLLM/SGLang Automatic Prefix Caching (APC).
 func BuildStaticPrefix(kbStore *kb.Store, query string, maxBytes int) string {
+	return BuildStaticPrefixWithProfile(kbStore, query, "", maxBytes)
+}
+
+// BuildStaticPrefixWithProfile builds an APC-stable static prefix containing immutable rules,
+// optional baseline profile facts (constant across the whole run), and top KB cards.
+func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 1024
 	}
 	var sb strings.Builder
 	sb.WriteString("## Immutable Rules\n")
 	sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
-	sb.WriteString("- Prefer param_overrides or tune_space for knob sweeps to avoid extra LLM turns.\n")
+	sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
+	sb.WriteString("- Keep reasoning brief and focused on the single bottleneck being changed.\n")
+	if bp := strings.TrimSpace(baselineProfile); bp != "" {
+		sb.WriteString("\n## Baseline Profile (constant)\n")
+		for _, ln := range strings.Split(bp, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			line := "- " + oneLine(ln, 400) + "\n"
+			if sb.Len()+len(line) > maxBytes {
+				break
+			}
+			sb.WriteString(line)
+		}
+	}
 	if kbStore != nil {
 		q := strings.TrimSpace(query)
 		if q == "" {

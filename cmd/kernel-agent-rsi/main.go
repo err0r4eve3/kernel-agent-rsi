@@ -478,6 +478,7 @@ func cmdScreen(args []string) error {
 	caseSpecPath := fs.String("case-spec", "", "optional JSON map of case -> CasePhysicsSpec (ByteFloor/Roofline)")
 	uqState := fs.String("uq-state", "", "optional UQ state JSON file for CRC + drift reset")
 	residentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent worker for T1 fast screening")
+	sharedCacheDir := fs.String("shared-cache-dir", "", "optional shared cache root reused across screens")
 	lintPolicyPath := fs.String("lint-policy", "", "optional JSON PreflightPolicy for T0 lint")
 	seed := fs.Int("seed", 0, "adapter input seed base (0 = default 20260101)")
 	caseWeightsStr := fs.String("case-weights", "", "optional case=weight list for the total-time objective, e.g. 1=2,3=1")
@@ -575,6 +576,7 @@ func cmdScreen(args []string) error {
 		UQStateFile:     *uqState,
 		CaseSpecs:       caseSpecs,
 		OutputDir:       *outDir,
+		SharedCacheRoot: *sharedCacheDir,
 		SkipT0:          *skipT0,
 		CompileOnly:     *compileOnly,
 		Monitor:         *monitor,
@@ -1005,6 +1007,14 @@ func cmdOptimize(args []string) error {
 	llmMaxTokens := fs.Int("llm-max-tokens", 0, "optional max_tokens for every LLM call")
 	llmTemp := fs.Float64("llm-temperature", -1, "optional sampling temperature (default: proposer default)")
 	llmExtraJSON := fs.String("llm-extra-body", "", "optional JSON object merged into the chat/completions body")
+	reasoningEffort := fs.String("reasoning-effort", "", "optional reasoning_effort (low|medium|high) for Executor")
+	plannerModel := fs.String("planner-model", "", "optional Planner model name enabling Plan-Execute orchestration")
+	plannerBaseURL := fs.String("planner-base-url", "", "optional Planner OpenAI-compatible base URL (defaults to --llm-base-url)")
+	plannerAPIKeyEnv := fs.String("planner-api-key-env", "", "optional Planner API key env var (defaults to --api-key-env)")
+	plannerEffort := fs.String("planner-reasoning-effort", "", "optional Planner reasoning_effort (low|medium|high)")
+	plannerThinkingBudget := fs.Int("planner-thinking-budget", 0, "optional Planner max_tokens cap")
+	planHorizon := fs.Int("plan-horizon", 0, "steps per plan in Plan-Execute mode (default 3)")
+	optResidentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent T1 worker (T2 stays isolated)")
 	_ = fs.Parse(args)
 
 	setFlags := map[string]bool{}
@@ -1046,6 +1056,7 @@ func cmdOptimize(args []string) error {
 			ChunkTimeout:            *chunkTimeout,
 			ResponseFormatJSON:      *responseFormatJSON,
 			DisableThinkingOnRepair: *disableThinkingOnRepair,
+			ReasoningEffort:         *reasoningEffort,
 			ThinkingBudget:          *thinkingBudget,
 			RepairThinkingBudget:    *repairThinkingBudget,
 			ExtraHeaders:            llmHeaders.m,
@@ -1163,20 +1174,72 @@ func cmdOptimize(args []string) error {
 		}
 		ocfg.LintPolicy = pol
 	}
+	if *plannerModel != "" || *plannerEffort != "" {
+		pBase := *plannerBaseURL
+		if pBase == "" {
+			pBase = *baseURL
+		}
+		pKey := *plannerAPIKeyEnv
+		if pKey == "" {
+			pKey = *apiKeyEnv
+		}
+		pMod := *plannerModel
+		if pMod == "" {
+			pMod = *model
+		}
+		pOp := &search.OpenAICompatProposer{
+			BaseURL:            pBase,
+			Model:              pMod,
+			APIKeyEnv:          pKey,
+			AllowNoAPIKey:      *allowNoKey,
+			Stream:             *stream,
+			ChunkTimeout:       *chunkTimeout,
+			ResponseFormatJSON: *responseFormatJSON,
+			ReasoningEffort:    *plannerEffort,
+			ThinkingBudget:     *plannerThinkingBudget,
+			ExtraHeaders:       llmHeaders.m,
+		}
+		if *llmTemp >= 0 {
+			t := *llmTemp
+			pOp.Temperature = &t
+		}
+		if *llmExtraJSON != "" {
+			if jerr := json.Unmarshal([]byte(*llmExtraJSON), &pOp.ExtraBody); jerr != nil {
+				return fmt.Errorf("invalid --llm-extra-body JSON: %w", jerr)
+			}
+		}
+		ocfg.Planner = pOp
+	}
+	if setFlags["plan-horizon"] && *planHorizon > 0 {
+		ocfg.PlanHorizon = *planHorizon
+	}
+	configDir := ""
+	if *cfgFile != "" {
+		if absCfg, aerr := filepath.Abs(*cfgFile); aerr == nil {
+			configDir = filepath.Dir(absCfg)
+		}
+	}
+	specDir := configDir
+	if *adapterSpec != "" {
+		if absSpec, aerr := filepath.Abs(*adapterSpec); aerr == nil {
+			specDir = filepath.Dir(absSpec)
+		}
+	}
 	if len(ocfg.ProfileCmd) > 0 {
-		configDir := ""
-		if *cfgFile != "" {
-			if absCfg, aerr := filepath.Abs(*cfgFile); aerr == nil {
-				configDir = filepath.Dir(absCfg)
-			}
-		}
-		specDir := configDir
-		if *adapterSpec != "" {
-			if absSpec, aerr := filepath.Abs(*adapterSpec); aerr == nil {
-				specDir = filepath.Dir(absSpec)
-			}
-		}
 		ocfg.ProfileCmd = expandProfileCmdVars(ocfg.ProfileCmd, specDir, configDir)
+	}
+	if *optResidentCmdJSON != "" {
+		var rcmd []string
+		if jerr := json.Unmarshal([]byte(*optResidentCmdJSON), &rcmd); jerr != nil || len(rcmd) == 0 {
+			return fmt.Errorf("invalid --resident-cmd JSON array")
+		}
+		ocfg.ResidentCmd = rcmd
+	}
+	if len(ocfg.ResidentCmd) > 0 {
+		expanded := expandProfileCmdVars(ocfg.ResidentCmd, specDir, configDir)
+		rw := &adapter.ResidentWorker{Cmd: expanded}
+		defer rw.Close()
+		ocfg.T1Resident = rw
 	}
 	sum, err := search.RunOptimize(context.Background(), ocfg)
 	if err != nil {

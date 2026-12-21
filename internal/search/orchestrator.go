@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,28 +80,44 @@ type OptimizeConfig struct {
 	Seed       int      `json:"seed,omitempty"`
 	// LintPolicy overrides the default T0 PreflightPolicy (e.g. per-language allowances).
 	LintPolicy *verify.PreflightPolicy `json:"lint_policy,omitempty"`
+	// Antigravity-style Plan-Execute dual-model / dual-effort orchestration.
+	Planner             Planner  `json:"-"`
+	PlanHorizon         int      `json:"plan_horizon,omitempty"`
+	ReplanOnGainPct     float64  `json:"replan_on_gain_pct,omitempty"`
+	ReplanAfterFailures int      `json:"replan_after_failures,omitempty"`
+	ResidentCmd         []string `json:"resident_cmd,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
 type SlowLLMTelemetry struct {
-	LLMCalls              int     `json:"llm_calls"`
-	CandidatesEvaluated   int     `json:"candidates_evaluated"`
-	EvaluationsPerLLMCall float64 `json:"evaluations_per_llm_call"`
-	MeanTokensPerSec      float64 `json:"mean_tokens_per_sec"`
-	PrefixCacheHitPct     float64 `json:"prefix_cache_hit_pct"`
-	OverlapSavedMs        int64   `json:"overlap_saved_ms"`
-	ZeroLLMEvals          int     `json:"zero_llm_evals"`
-	CrossoverAttempts     int     `json:"crossover_attempts"`
-	CrossoverWins         int     `json:"crossover_wins"`
-	AutotuneTrials        int     `json:"autotune_trials"`
-	PortfolioSpeedup      float64 `json:"portfolio_speedup"`
-	RouterSynthesized     bool    `json:"router_synthesized"`
-	RouterHeaderPath      string  `json:"router_header_path,omitempty"`
-	RSIGatesPassed        int     `json:"rsi_gates_passed"`
-	ChampionConfirmRuns   int     `json:"champion_confirm_runs"`
-	ChampionConfirmed     bool    `json:"champion_confirmed"`
-	IdenticalBinarySkips  int     `json:"identical_binary_skips"`
-	ProfileRuns           int     `json:"profile_runs"`
+	LLMCalls                int     `json:"llm_calls"`
+	PlannerCalls            int     `json:"planner_calls"`
+	ExecutorCalls           int     `json:"executor_calls"`
+	ReplanCount             int     `json:"replan_count"`
+	CandidatesEvaluated     int     `json:"candidates_evaluated"`
+	EvaluationsPerLLMCall   float64 `json:"evaluations_per_llm_call"`
+	TotalInputTokens        int     `json:"total_input_tokens"`
+	TotalCachedTokens       int     `json:"total_cached_tokens"`
+	TotalOutputTokens       int     `json:"total_output_tokens"`
+	TokensPerValidCandidate float64 `json:"tokens_per_valid_candidate"`
+	TotalLLMMs              int64   `json:"total_llm_ms"`
+	TotalEvalMs             int64   `json:"total_eval_ms"`
+	WallSec                 float64 `json:"wall_sec"`
+	MeanTokensPerSec        float64 `json:"mean_tokens_per_sec"`
+	PrefixCacheHitPct       float64 `json:"prefix_cache_hit_pct"`
+	OverlapSavedMs          int64   `json:"overlap_saved_ms"`
+	ZeroLLMEvals            int     `json:"zero_llm_evals"`
+	CrossoverAttempts       int     `json:"crossover_attempts"`
+	CrossoverWins           int     `json:"crossover_wins"`
+	AutotuneTrials          int     `json:"autotune_trials"`
+	PortfolioSpeedup        float64 `json:"portfolio_speedup"`
+	RouterSynthesized       bool    `json:"router_synthesized"`
+	RouterHeaderPath        string  `json:"router_header_path,omitempty"`
+	RSIGatesPassed          int     `json:"rsi_gates_passed"`
+	ChampionConfirmRuns     int     `json:"champion_confirm_runs"`
+	ChampionConfirmed       bool    `json:"champion_confirmed"`
+	IdenticalBinarySkips    int     `json:"identical_binary_skips"`
+	ProfileRuns             int     `json:"profile_runs"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -212,8 +229,18 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	if cfg.MaxBriefBytes <= 0 {
 		cfg.MaxBriefBytes = brief.DefaultMaxBytes
 	}
+	runStart := time.Now()
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 1
+	}
+	if cfg.PlanHorizon <= 0 {
+		cfg.PlanHorizon = 3
+	}
+	if cfg.ReplanOnGainPct <= 0 {
+		cfg.ReplanOnGainPct = 10.0
+	}
+	if cfg.ReplanAfterFailures <= 0 {
+		cfg.ReplanAfterFailures = 2
 	}
 	outDir := cfg.OutputDir
 	if outDir == "" {
@@ -224,9 +251,17 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 	}
 	_ = os.MkdirAll(outDir, 0o755)
+	sharedCache := filepath.Join(outDir, "shared-caches")
+	_ = os.MkdirAll(sharedCache, 0o755)
 	cacheFile := cfg.CacheFile
 	if cacheFile == "" {
 		cacheFile = filepath.Join(outDir, "t1-cache.json")
+	}
+	sourceCacheDir := func(srcPath string) string {
+		if sha, serr := adapter.SHA256File(srcPath); serr == nil && len(sha) >= 16 {
+			return filepath.Join(sharedCache, "cache-"+sha[:16])
+		}
+		return sharedCache
 	}
 
 	ctrlRaw, err := os.ReadFile(cfg.ControlPath)
@@ -287,7 +322,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	sum := OptimizeSummary{Strategy: arch.Strategy}
 	var tpsSum float64
 	var tpsCnt int
-	var totalPromptTok, totalCachedTok int
+	var totalPromptTok, totalCachedTok, totalOutputTok int
+	var totalLLMMs, totalEvalMs int64
 	episodesSinceDream := 0
 
 	// Precompute analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
@@ -313,14 +349,14 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 
 	// Profile the baseline once before iteration 0 when no static ProfileSummary is supplied.
 	if cfg.ProfileSummary == "" && len(cfg.ProfileCmd) > 0 && len(cfg.Cases) > 0 {
-		if prof := runProfileCmd(ctx, cfg.ProfileCmd, cfg.ControlPath, cfg.Cases[0]); prof != "" {
+		if prof := runProfileCmd(ctx, cfg.ProfileCmd, cfg.ControlPath, cfg.Cases[0], sourceCacheDir(cfg.ControlPath)); prof != "" {
 			cfg.ProfileSummary = "baseline (root):\nprofile: " + prof
 			sum.Telemetry.ProfileRuns++
 		}
 	}
 
-	// Build APC-friendly static prefix once across the entire run.
-	staticPrefix := brief.BuildStaticPrefix(cfg.KBStore, cfg.ProfileSummary, 1024)
+	// Build APC-friendly static prefix once across the entire run (rules + baseline profile + KB).
+	staticPrefix := brief.BuildStaticPrefixWithProfile(cfg.KBStore, cfg.ProfileSummary, cfg.ProfileSummary, 1600)
 
 	buildSnapshotLocked := func(iter int) loopSnapshot {
 		var closed *memory.ClosedIndexReport
@@ -366,7 +402,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			KBStore:              cfg.KBStore,
 			Portfolio:            pv,
 			Directive:            &brief.Directive{ParentID: parentID, TargetCases: rec.TargetCases, Family: rec.Family, Rationale: rec.Rationale},
-			ProfileSummary:       joinNonEmpty(cfg.ProfileSummary, lastCandidateEvidence),
+			ProfileSummary:       lastCandidateEvidence,
 			ResourceDiffSummary:  lastResourceDiffSummary,
 			NumericalDiagSummary: lastNumericalDiagSummary,
 			HeadroomLines:        headroomLines,
@@ -375,6 +411,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			MaxBytes:             cfg.MaxBriefBytes,
 			AllowBatch:           cfg.BatchSize,
 			AllowTuneSpace:       true,
+			SkipKB:               true,
+			SkipBaselineProfile:  true,
 		})
 		return loopSnapshot{
 			iter:         iter,
@@ -408,6 +446,30 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		if p.CachedPromptTokens > 0 {
 			totalCachedTok += p.CachedPromptTokens
 		}
+		if p.OutputTokens > 0 {
+			totalOutputTok += p.OutputTokens
+		}
+		if p.TotalMs > 0 {
+			totalLLMMs += p.TotalMs
+		}
+	}
+	recordPlanTokens := func(pl ExecutionPlan) {
+		if pl.InputTokens > 0 {
+			totalPromptTok += pl.InputTokens
+		}
+		if pl.CachedPromptTokens > 0 {
+			totalCachedTok += pl.CachedPromptTokens
+		}
+		if pl.OutputTokens > 0 {
+			totalOutputTok += pl.OutputTokens
+		}
+		if pl.TotalMs > 0 {
+			totalLLMMs += pl.TotalMs
+		}
+		if pl.TokensPerSec > 0 {
+			tpsSum += pl.TokensPerSec
+			tpsCnt++
+		}
 	}
 
 	recordFailureDigest := func(msg string) {
@@ -423,7 +485,16 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 	}
 
-	evalProposal := func(snap loopSnapshot, subIdx int, prop ProposalResponse) error {
+	type evalOutcome struct {
+		bestGainPct float64
+		hadValid    bool
+		hadDup      bool
+		summary     string
+		err         error
+	}
+
+	evalProposal := func(snap loopSnapshot, subIdx int, prop ProposalResponse, stepInstr string) evalOutcome {
+		var outcome evalOutcome
 		items := []ProposalResponse{prop}
 		if len(prop.Batch) > 0 {
 			items = prop.Batch
@@ -447,23 +518,25 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					sum.Telemetry.LLMCalls++
 					errWin := patch.ExtractErrorWindow(lastBrokenSrc, lastErrorLines, 8)
 					rReq := ProposalRequest{
-						Iteration:         snap.iter,
-						RepairAttempt:     repair,
-						ParentID:          snap.parentID,
-						ParentSource:      snap.parentSource,
-						BrokenSource:      lastBrokenSrc,
-						ErrorWindow:       errWin,
-						DiagnosticTrace:   diagTrace,
-						StaticPrefix:      staticPrefix,
-						Brief:             snap.briefText,
-						MaxSourceBytes:    cfg.MaxSourcePromptBytes,
-						TargetCases:       curProp.TargetCases,
-						RecommendedFamily: fam,
-						AllowPatch:        true,
+						Iteration:           snap.iter,
+						RepairAttempt:       repair,
+						ParentID:            snap.parentID,
+						ParentSource:        snap.parentSource,
+						BrokenSource:        lastBrokenSrc,
+						ErrorWindow:         errWin,
+						DiagnosticTrace:     diagTrace,
+						StaticPrefix:        staticPrefix,
+						Brief:               snap.briefText,
+						MaxSourceBytes:      cfg.MaxSourcePromptBytes,
+						TargetCases:         curProp.TargetCases,
+						RecommendedFamily:   fam,
+						AllowPatch:          true,
+						PlanStepInstruction: stepInstr,
 					}
 					repaired, rerr := cfg.Proposer.Propose(ctx, rReq)
 					if rerr != nil {
 						recordFailureDigest("repair proposer error: " + rerr.Error())
+						outcome.summary = "repair error"
 						break
 					}
 					recordPromptTokens(repaired)
@@ -489,53 +562,67 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						continue
 					}
 				}
-				if repair == 0 {
-					mu.Lock()
-					dup := arch.Seen(candSrc)
-					mu.Unlock()
-					if dup {
-						sum.Duplicates++
+				// Check duplicate sources on BOTH initial and repair turns to avoid wasting GPU T2 runs.
+				mu.Lock()
+				dup := arch.Seen(candSrc)
+				mu.Unlock()
+				if dup {
+					sum.Duplicates++
+					outcome.hadDup = true
+					if repair == 0 {
+						outcome.summary = "duplicate source skipped"
 						break
 					}
+					diagTrace = "repair produced an unchanged or already-seen source; emit a distinct edit that changes generated code"
+					recordFailureDigest(diagTrace)
+					continue
 				}
 
 				if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
 					if grep := adapter.CheckHostGuard(*cfg.HostGuard); !grep.Passed {
-						return fmt.Errorf("host guard blocked GPU eval: %v", grep.Reasons)
+						outcome.err = fmt.Errorf("host guard blocked GPU eval: %v", grep.Reasons)
+						return outcome
 					}
 				}
 
 				candID := fmt.Sprintf("%s-r%d", candTag, repair)
 				candPath := filepath.Join(outDir, candID+ext)
 				if err := os.WriteFile(candPath, []byte(candSrc), 0o644); err != nil {
-					return err
+					outcome.err = err
+					return outcome
 				}
 
 				// If proposal carries a TuneSpace, run zero-LLM-turn multi-fidelity autotune first!
 				var synthesizedFromTune *funnel.ScreenReport
 				if curProp.TuneSpace != nil && len(curProp.TuneSpace.Params) > 0 {
+					tuneT0 := time.Now()
 					tr, terr := RunAutotune(TuneConfig{
-						TemplatePath:  candPath,
-						ControlPath:   cfg.ControlPath,
-						Cases:         cfg.Cases,
-						Space:         *curProp.TuneSpace,
-						Adapter:       cfg.Adapter,
-						T1Resident:    cfg.T1Resident,
-						Verifier:      cfg.Verifier,
-						MemoryStore:   cfg.MemoryStore,
-						ArchSpec:      cfg.ArchSpec,
-						MultiFidelity: true,
-						PromoteTopK:   maxInt(1, cfg.PromoteTopK),
-						CacheFile:     cacheFile,
-						OutputDir:     filepath.Join(outDir, "tune-"+candID),
-						SkipT0:        cfg.SkipT0,
-						TimingMode:    cfg.TimingMode,
-						FlushBytes:    cfg.FlushBytes,
-						PairedProcs:   cfg.PairedProcs,
-						PairedSample:  cfg.PairedSamples,
-						Monitor:       cfg.Monitor,
-						DeviceIndices: cfg.DeviceIndices,
+						TemplatePath:    candPath,
+						ControlPath:     cfg.ControlPath,
+						Cases:           cfg.Cases,
+						Space:           *curProp.TuneSpace,
+						Adapter:         cfg.Adapter,
+						T1Resident:      cfg.T1Resident,
+						Verifier:        cfg.Verifier,
+						MemoryStore:     cfg.MemoryStore,
+						ArchSpec:        cfg.ArchSpec,
+						MultiFidelity:   true,
+						PromoteTopK:     maxInt(1, cfg.PromoteTopK),
+						CacheFile:       cacheFile,
+						OutputDir:       filepath.Join(outDir, "tune-"+candID),
+						SharedCacheRoot: sharedCache,
+						Policy:          cfg.LintPolicy,
+						CaseWeights:     cfg.CaseWeights,
+						Seed:            cfg.Seed,
+						SkipT0:          cfg.SkipT0,
+						TimingMode:      cfg.TimingMode,
+						FlushBytes:      cfg.FlushBytes,
+						PairedProcs:     cfg.PairedProcs,
+						PairedSample:    cfg.PairedSamples,
+						Monitor:         cfg.Monitor,
+						DeviceIndices:   cfg.DeviceIndices,
 					})
+					totalEvalMs += time.Since(tuneT0).Milliseconds()
 					if terr == nil {
 						if sum.TuneReport == nil || tr.BestGain > sum.TuneReport.BestGain {
 							trCopy := tr
@@ -569,7 +656,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					srep = *synthesizedFromTune
 				} else {
 					var earlyLam *float64
-					if !cfg.DisableEarlyStop && !(cfg.EnableAutoRouter && len(cfg.Cases) > 1) && len(curProp.TargetCases) == 0 && len(prop.Batch) == 0 {
+					// Only disable T1 early stopping when the proposal explicitly targets a strict subset of cases.
+					isSubset := len(curProp.TargetCases) > 0 && len(curProp.TargetCases) < len(cfg.Cases)
+					if !cfg.DisableEarlyStop && !(cfg.EnableAutoRouter && len(cfg.Cases) > 1) && !isSubset {
 						lv := 0.5
 						earlyLam = &lv
 					}
@@ -586,6 +675,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						Family:          fam,
 						CacheFile:       cacheFile,
 						OutputDir:       filepath.Join(outDir, "screen-"+candID),
+						SharedCacheRoot: sharedCache,
 						SkipT0:          cfg.SkipT0,
 						TimingMode:      cfg.TimingMode,
 						FlushBytes:      cfg.FlushBytes,
@@ -598,6 +688,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						Seed:            cfg.Seed,
 						Policy:          cfg.LintPolicy,
 					})
+					totalEvalMs += time.Since(t0).Milliseconds()
 					if serr != nil {
 						lastBrokenSrc = candSrc
 						var eLines []int
@@ -646,7 +737,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 					line += " (latency change, negative = faster)"
 					if len(cfg.ProfileCmd) > 0 && srep.ErrorStage == "" && len(cfg.Cases) > 0 {
-						if prof := runProfileCmd(ctx, cfg.ProfileCmd, candPath, cfg.Cases[0]); prof != "" {
+						if prof := runProfileCmd(ctx, cfg.ProfileCmd, candPath, cfg.Cases[0], sourceCacheDir(candPath)); prof != "" {
 							line += "\nprofile: " + prof
 							mu.Lock()
 							sum.Telemetry.ProfileRuns++
@@ -658,6 +749,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					mu.Unlock()
 				}
 				valid := srep.Passed
+				if valid {
+					outcome.hadValid = true
+					if gainPct > outcome.bestGainPct {
+						outcome.bestGainPct = gainPct
+					}
+				}
+				outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%%", candID, fam, verdict, gainPct)
 				speedupRatio := 1.0
 				if valid && gainPct < 100.0 {
 					speedupRatio = 100.0 / (100.0 - gainPct)
@@ -754,30 +852,33 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 									if werr := os.WriteFile(xPath, []byte(merged), 0o644); werr == nil {
 										sum.Telemetry.CrossoverAttempts++
 										sum.Telemetry.ZeroLLMEvals++
+										xT0 := time.Now()
 										xrep, xerr := funnel.RunScreen(funnel.ScreenConfig{
-											ControlPath:   cfg.ControlPath,
-											CandidatePath: xPath,
-											Cases:         cfg.Cases,
-											Adapter:       cfg.Adapter,
-											T1Resident:    cfg.T1Resident,
-											Verifier:      cfg.Verifier,
-											MemoryStore:   cfg.MemoryStore,
-											ArchSpec:      cfg.ArchSpec,
-											EpisodeID:     "opt-" + xID,
-											Family:        fam + "+" + bestPartner.Family,
-											CacheFile:     cacheFile,
-											OutputDir:     filepath.Join(outDir, "screen-"+xID),
-											SkipT0:        cfg.SkipT0,
-											TimingMode:    cfg.TimingMode,
-											FlushBytes:    cfg.FlushBytes,
-											PairedProcs:   cfg.PairedProcs,
-											PairedSamples: cfg.PairedSamples,
-											Monitor:       cfg.Monitor,
-											DeviceIndex:   defaultDev,
-											CaseWeights:   cfg.CaseWeights,
-											Seed:          cfg.Seed,
-											Policy:        cfg.LintPolicy,
+											ControlPath:     cfg.ControlPath,
+											CandidatePath:   xPath,
+											Cases:           cfg.Cases,
+											Adapter:         cfg.Adapter,
+											T1Resident:      cfg.T1Resident,
+											Verifier:        cfg.Verifier,
+											MemoryStore:     cfg.MemoryStore,
+											ArchSpec:        cfg.ArchSpec,
+											EpisodeID:       "opt-" + xID,
+											Family:          fam + "+" + bestPartner.Family,
+											CacheFile:       cacheFile,
+											OutputDir:       filepath.Join(outDir, "screen-"+xID),
+											SharedCacheRoot: sharedCache,
+											SkipT0:          cfg.SkipT0,
+											TimingMode:      cfg.TimingMode,
+											FlushBytes:      cfg.FlushBytes,
+											PairedProcs:     cfg.PairedProcs,
+											PairedSamples:   cfg.PairedSamples,
+											Monitor:         cfg.Monitor,
+											DeviceIndex:     defaultDev,
+											CaseWeights:     cfg.CaseWeights,
+											Seed:            cfg.Seed,
+											Policy:          cfg.LintPolicy,
 										})
+										totalEvalMs += time.Since(xT0).Milliseconds()
 										if xerr == nil {
 											sum.Telemetry.CandidatesEvaluated++
 											xg, xv := weightedVerdictGain(xrep.Verdicts, cfg.CaseWeights)
@@ -856,12 +957,131 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				break
 			}
 		}
-		return nil
+		return outcome
 	}
 
-	// Execute either async pipelined producer-consumer (PrefetchDepth >= 1) or sequential loop.
-	if cfg.PrefetchDepth >= 1 && cfg.Budget > 1 {
-		ch := make(chan prefetchedItem, cfg.PrefetchDepth)
+	// Execute Plan-Execute dual-model orchestrator, pipelined prefetch, or sequential loop.
+	if cfg.Planner != nil {
+		var planQueue []PlanStep
+		var planHistory []string
+		consecFails := 0
+		replanReason := "initial plan"
+		for iter := 0; iter < cfg.Budget; iter++ {
+			if len(planQueue) == 0 {
+				mu.Lock()
+				psnap := buildSnapshotLocked(iter)
+				mu.Unlock()
+				preq := ProposalRequest{
+					Iteration:         iter,
+					ParentID:          psnap.parentID,
+					ParentSource:      psnap.parentSource,
+					StaticPrefix:      staticPrefix,
+					Brief:             psnap.briefText,
+					MaxSourceBytes:    cfg.MaxSourcePromptBytes,
+					TargetCases:       psnap.rec.TargetCases,
+					RecommendedFamily: psnap.rec.Family,
+				}
+				sum.Telemetry.LLMCalls++
+				sum.Telemetry.PlannerCalls++
+				if iter > 0 {
+					sum.Telemetry.ReplanCount++
+				}
+				plan, perr := cfg.Planner.Plan(ctx, preq, cfg.PlanHorizon, replanReason, planHistory)
+				if perr != nil {
+					recordFailureDigest("planner error: " + perr.Error())
+					replanReason = "previous planner call failed"
+					continue
+				}
+				recordPlanTokens(plan)
+				planQueue = append(planQueue, plan.Steps...)
+				replanReason = "plan horizon exhausted"
+				consecFails = 0
+				if len(planQueue) == 0 {
+					continue
+				}
+			}
+
+			step := planQueue[0]
+			planQueue = planQueue[1:]
+			stepInstr := FormatStepInstruction(step)
+			mu.Lock()
+			snap := buildSnapshotLocked(iter)
+			mu.Unlock()
+			tCases := step.TargetCases
+			if len(tCases) == 0 {
+				tCases = snap.rec.TargetCases
+			}
+			fam := step.Family
+			if fam == "" {
+				fam = snap.rec.Family
+			}
+			req := ProposalRequest{
+				Iteration:           iter,
+				ParentID:            snap.parentID,
+				ParentSource:        snap.parentSource,
+				StaticPrefix:        staticPrefix,
+				Brief:               snap.briefText,
+				MaxSourceBytes:      cfg.MaxSourcePromptBytes,
+				TargetCases:         tCases,
+				RecommendedFamily:   fam,
+				AllowPatch:          true,
+				AllowBatch:          cfg.BatchSize,
+				AllowTuneSpace:      true,
+				PlanStepInstruction: stepInstr,
+			}
+			sum.Telemetry.LLMCalls++
+			sum.Telemetry.ExecutorCalls++
+			prop, perr := cfg.Proposer.Propose(ctx, req)
+			if perr != nil {
+				recordFailureDigest("executor error: " + perr.Error())
+				planHistory = append(planHistory, fmt.Sprintf("%s: executor error (%s)", step.StepID, perr.Error()))
+				consecFails++
+				if consecFails >= cfg.ReplanAfterFailures {
+					planQueue = nil
+					replanReason = fmt.Sprintf("%d consecutive failures", consecFails)
+				}
+				continue
+			}
+			if prop.Family == "" && step.Family != "" {
+				prop.Family = step.Family
+			}
+			if len(prop.TargetCases) == 0 && len(step.TargetCases) > 0 {
+				prop.TargetCases = step.TargetCases
+			}
+			if prop.TuneSpace == nil && step.ParamSpace != nil && len(step.ParamSpace.Params) > 0 {
+				prop.TuneSpace = step.ParamSpace
+			}
+			recordPromptTokens(prop)
+			if prop.TokensPerSec > 0 {
+				tpsSum += prop.TokensPerSec
+				tpsCnt++
+			}
+			out := evalProposal(snap, 0, prop, stepInstr)
+			if out.err != nil {
+				return sum, out.err
+			}
+			sum.IterationsRun++
+			if out.summary != "" {
+				planHistory = append(planHistory, fmt.Sprintf("%s -> %s", step.StepID, out.summary))
+			}
+			if out.hadValid && out.bestGainPct > 0 {
+				consecFails = 0
+				if out.bestGainPct >= cfg.ReplanOnGainPct {
+					planQueue = nil
+					replanReason = fmt.Sprintf("breakthrough %.2f%% gain on %s; re-plan from new winner", out.bestGainPct, step.StepID)
+				}
+			} else {
+				consecFails++
+				if consecFails >= cfg.ReplanAfterFailures {
+					planQueue = nil
+					replanReason = fmt.Sprintf("%d consecutive non-gain/duplicate steps", consecFails)
+				}
+			}
+		}
+	} else if cfg.PrefetchDepth >= 1 && cfg.Budget > 1 {
+		// Exact-1-step overlap: cap=PrefetchDepth-1 keeps LLM N+1 overlapping eval N
+		// while blocking LLM N+2 until eval N updates the archive.
+		ch := make(chan prefetchedItem, maxInt(0, cfg.PrefetchDepth-1))
 		pctx, pcancel := context.WithCancel(ctx)
 		defer pcancel()
 		var wg sync.WaitGroup
@@ -909,6 +1129,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				break
 			}
 			sum.Telemetry.LLMCalls++
+			sum.Telemetry.ExecutorCalls++
 			if item.err != nil {
 				recordFailureDigest("proposer error: " + item.err.Error())
 				continue
@@ -921,10 +1142,10 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			if prevEvalDone && item.dur > waited {
 				sum.Telemetry.OverlapSavedMs += (item.dur - waited).Milliseconds()
 			}
-			if err := evalProposal(item.snap, 0, item.prop); err != nil {
+			if out := evalProposal(item.snap, 0, item.prop, ""); out.err != nil {
 				pcancel()
 				wg.Wait()
-				return sum, err
+				return sum, out.err
 			}
 			prevEvalDone = true
 			sum.IterationsRun++
@@ -949,6 +1170,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				AllowTuneSpace:    true,
 			}
 			sum.Telemetry.LLMCalls++
+			sum.Telemetry.ExecutorCalls++
 			prop, perr := cfg.Proposer.Propose(ctx, req)
 			if perr != nil {
 				recordFailureDigest("proposer error: " + perr.Error())
@@ -959,8 +1181,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				tpsSum += prop.TokensPerSec
 				tpsCnt++
 			}
-			if err := evalProposal(snap, 0, prop); err != nil {
-				return sum, err
+			if out := evalProposal(snap, 0, prop, ""); out.err != nil {
+				return sum, out.err
 			}
 			sum.IterationsRun++
 		}
@@ -968,30 +1190,34 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 
 	// Post-loop optional autotune if user provided a global TuneSpace.
 	sum.Best = arch.Best()
-	confirmChampion(ctx, &cfg, arch, &sum, outDir, cacheFile, defaultDev)
+	confirmChampion(ctx, &cfg, arch, &sum, outDir, sharedCache, defaultDev)
 	sum.Best = arch.Best()
 	if cfg.TuneSpace != nil && sum.Best != nil && sum.Best.ID != "root" && sum.TuneReport == nil {
 		if tr, terr := RunAutotune(TuneConfig{
-			TemplatePath:  sum.Best.SourcePath,
-			ControlPath:   cfg.ControlPath,
-			Cases:         cfg.Cases,
-			Space:         *cfg.TuneSpace,
-			Adapter:       cfg.Adapter,
-			T1Resident:    cfg.T1Resident,
-			Verifier:      cfg.Verifier,
-			MemoryStore:   cfg.MemoryStore,
-			ArchSpec:      cfg.ArchSpec,
-			MultiFidelity: cfg.MultiFidelityTune,
-			PromoteTopK:   cfg.PromoteTopK,
-			CacheFile:     cacheFile,
-			OutputDir:     filepath.Join(outDir, "autotune"),
-			SkipT0:        cfg.SkipT0,
-			TimingMode:    cfg.TimingMode,
-			FlushBytes:    cfg.FlushBytes,
-			PairedProcs:   cfg.PairedProcs,
-			PairedSample:  cfg.PairedSamples,
-			Monitor:       cfg.Monitor,
-			DeviceIndices: cfg.DeviceIndices,
+			TemplatePath:    sum.Best.SourcePath,
+			ControlPath:     cfg.ControlPath,
+			Cases:           cfg.Cases,
+			Space:           *cfg.TuneSpace,
+			Adapter:         cfg.Adapter,
+			T1Resident:      cfg.T1Resident,
+			Verifier:        cfg.Verifier,
+			MemoryStore:     cfg.MemoryStore,
+			ArchSpec:        cfg.ArchSpec,
+			MultiFidelity:   cfg.MultiFidelityTune,
+			PromoteTopK:     cfg.PromoteTopK,
+			CacheFile:       cacheFile,
+			OutputDir:       filepath.Join(outDir, "autotune"),
+			SharedCacheRoot: sharedCache,
+			Policy:          cfg.LintPolicy,
+			CaseWeights:     cfg.CaseWeights,
+			Seed:            cfg.Seed,
+			SkipT0:          cfg.SkipT0,
+			TimingMode:      cfg.TimingMode,
+			FlushBytes:      cfg.FlushBytes,
+			PairedProcs:     cfg.PairedProcs,
+			PairedSample:    cfg.PairedSamples,
+			Monitor:         cfg.Monitor,
+			DeviceIndices:   cfg.DeviceIndices,
 		}); terr == nil {
 			sum.TuneReport = &tr
 		}
@@ -1002,6 +1228,21 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	sum.Candidates = arch.All
 	sum.Pareto = ComputePareto(points)
 	sum.Telemetry.PortfolioSpeedup = sum.Portfolio.PortfolioSpeedup
+	sum.Telemetry.TotalInputTokens = totalPromptTok
+	sum.Telemetry.TotalCachedTokens = totalCachedTok
+	sum.Telemetry.TotalOutputTokens = totalOutputTok
+	sum.Telemetry.TotalLLMMs = totalLLMMs
+	sum.Telemetry.TotalEvalMs = totalEvalMs
+	sum.Telemetry.WallSec = math.Round(time.Since(runStart).Seconds()*100) / 100
+	validNonRoot := 0
+	for _, c := range arch.All {
+		if c != nil && c.ID != "root" && c.Valid {
+			validNonRoot++
+		}
+	}
+	if validNonRoot > 0 && (totalPromptTok+totalOutputTok) > 0 {
+		sum.Telemetry.TokensPerValidCandidate = float64(totalPromptTok+totalOutputTok) / float64(validNonRoot)
+	}
 	if sum.Telemetry.LLMCalls > 0 {
 		sum.Telemetry.EvaluationsPerLLMCall = float64(sum.Telemetry.CandidatesEvaluated) / float64(sum.Telemetry.LLMCalls)
 	}

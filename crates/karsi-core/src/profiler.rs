@@ -431,6 +431,56 @@ fn classify_bottleneck(
         }
     }
 
+    if let Some(hit) = k.l2_hit_pct {
+        if hit.is_finite() && hit < 50.0 {
+            levers.push(format!(
+                "Low L2 hit rate ({hit:.1}%): swizzle CTA rasterization order or tile KV-cache blocks for L2 locality"
+            ));
+        }
+    }
+
+    // MACA mcTracer / mcProfiler PMU stall-tree rules (STALL_001, STALL_002, STALL_005).
+    let raw_get = |target: &str| -> Option<f64> {
+        k.raw_metrics
+            .iter()
+            .find(|(rk, rv)| rk.eq_ignore_ascii_case(target) && rv.is_finite())
+            .map(|(_, rv)| *rv)
+    };
+    let host_gap = raw_get("host_launch_gap_us");
+    let gpu_idle = raw_get("gpu_idle_ratio");
+    let small_kernel = k.device_time_us.map(|t| t < 10.0).unwrap_or(false);
+    if (host_gap.map(|g| g > 3.0).unwrap_or(false) && small_kernel)
+        || gpu_idle.map(|r| r > 0.15).unwrap_or(false)
+    {
+        levers.push(format!(
+            "STALL_001 (host launch/L2 flush bubble: gap={:.2}us, idle_ratio={:.2}): enable MACA_LAUNCH_MODE=1 / MACA_GRAPH_LAUNCH_MODE=1 or vertically fuse adjacent small kernels",
+            host_gap.unwrap_or(0.0),
+            gpu_idle.unwrap_or(0.0),
+        ));
+    }
+    if let Some(imb) = raw_get("dpc_computing_cycles_imbalance") {
+        if imb > 1.35 {
+            levers.push(format!(
+                "STALL_002 (DPC imbalance={imb:.2} > 1.35): apply Split-K/Split-KV or align persistent grid to runtime multiProcessorCount to eliminate tail waves"
+            ));
+        }
+    }
+    if let Some(duty_raw) = raw_get("l2c_duty_ratio") {
+        let duty_pct = if duty_raw <= 1.0 { duty_raw * 100.0 } else { duty_raw };
+        let high_l2_hit = k.l2_hit_pct.map(|h| h > 70.0).unwrap_or(false);
+        let bsm_active = raw_get("bsm_workgroup_memory_instructions")
+            .map(|v| v > 0.0)
+            .unwrap_or(false)
+            || raw_get("shared_memeory_occupancy")
+                .map(|v| v > 0.0)
+                .unwrap_or(false);
+        if duty_pct < 35.0 && high_l2_hit && bsm_active {
+            levers.push(format!(
+                "STALL_005 (L2C duty={duty_pct:.1}% < 35%, L2 hit>70%, BSM active): apply 256B XOR swizzle or +4 fp16 (+8B) stride padding to eliminate WSM 32-bank conflicts; evaluate 512-thread CTA"
+            ));
+        }
+    }
+
     // Deduplicate while preserving order.
     let mut seen_l = BTreeSet::new();
     levers.retain(|x| seen_l.insert(x.clone()));
@@ -817,5 +867,54 @@ mod tests {
         assert!(joined.contains("XOR swizzling"), "expected bank conflict lever: {joined}");
         assert!(joined.contains("Low L2 hit rate"), "expected L2 hit lever: {joined}");
         assert!(!joined.contains("not_selected"), "low-pct stall should be ignored: {joined}");
+    }
+
+    #[test]
+    fn test_maca_stall_001_002_005_rules() {
+        let mut raw = std::collections::BTreeMap::new();
+        raw.insert("host_launch_gap_us".into(), 5.5);
+        raw.insert("gpu_idle_ratio".into(), 0.32);
+        raw.insert("dpc_computing_cycles_imbalance".into(), 1.62);
+        raw.insert("l2c_duty_ratio".into(), 0.24);
+        raw.insert("bsm_workgroup_memory_instructions".into(), 4096.0);
+        raw.insert("shared_memeory_occupancy".into(), 50.0);
+
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "mcprofiler".into(),
+            arch_spec: Some(sample_arch()),
+            kernels: vec![ProfileKernelInput {
+                name: "mla_mc_pmu".into(),
+                device_time_us: Some(6.0),
+                l2_hit_pct: Some(82.0),
+                raw_metrics: raw,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let joined = rep.kernels[0].recommended_levers.join("\n");
+        assert!(joined.contains("STALL_001"), "expected STALL_001: {joined}");
+        assert!(joined.contains("STALL_002"), "expected STALL_002: {joined}");
+        assert!(joined.contains("STALL_005"), "expected STALL_005: {joined}");
+
+        // Regression: shared_memeory_occupancy == 0.0 must NOT false-positive STALL_005.
+        let mut raw_zero = std::collections::BTreeMap::new();
+        raw_zero.insert("l2c_duty_ratio".into(), 0.24);
+        raw_zero.insert("shared_memeory_occupancy".into(), 0.0);
+        let rep_zero = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "mcprofiler".into(),
+            arch_spec: Some(sample_arch()),
+            kernels: vec![ProfileKernelInput {
+                name: "no_wsm_k".into(),
+                device_time_us: Some(20.0),
+                l2_hit_pct: Some(85.0),
+                raw_metrics: raw_zero,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let joined_zero = rep_zero.kernels[0].recommended_levers.join("\n");
+        assert!(!joined_zero.contains("STALL_005"), "0.0 WSM should not trigger STALL_005: {joined_zero}");
     }
 }

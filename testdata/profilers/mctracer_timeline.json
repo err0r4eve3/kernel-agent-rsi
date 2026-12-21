@@ -1,0 +1,8 @@
+{
+  "traceEvents": [
+    {"name": "mcLaunchKernel", "cat": "host", "ph": "X", "ts": 100.0, "dur": 2.0},
+    {"name": "mla_decode_k", "cat": "gpu_kernel", "ph": "X", "ts": 105.0, "dur": 5.0},
+    {"name": "mla_decode_k", "cat": "gpu_kernel", "ph": "X", "ts": 116.0, "dur": 5.0},
+    {"name": "mla_decode_k", "cat": "gpu_kernel", "ph": "X", "ts": 127.0, "dur": 5.0}
+  ]
+}

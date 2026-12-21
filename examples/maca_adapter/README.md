@@ -55,3 +55,22 @@ For small `launch_bound` shapes measured under `--timing-mode warm`, configure `
 ## 7. Run Autonomous Slow-LLM Optimization
 
 See [`examples/flash_mla_playbook/README.md`](../flash_mla_playbook/README.md) for connecting a slow self-hosted OpenAI-compatible SSE endpoint (`--stream --chunk-timeout 180s --prefetch 1 --batch-size 2 --disable-thinking-on-repair --enable-crossover --devices 0`).
+
+## 8. Day-0 Hardware Micro-Benchmark Probes (`probes/`)
+
+Before writing or tuning kernels on a new C500/C600 node, compile and run the three public-API probes to populate your local `arch-spec.json` outside git:
+
+```bash
+# Probe 1A: topology, warp size, regs/AP, WSM, L2, and clock
+mxcc -x maca -O3 --offload-arch=xcore1500 examples/maca_adapter/probes/probe_1a_props.cu -o probe_1a && ./probe_1a
+
+# Probe 1B: 16x16x16 FP16 MMA cycles + dlink-asm register/spill report
+mxcc -x maca -O3 --offload-arch=xcore1500 -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose \
+  examples/maca_adapter/probes/probe_1b_mma_ipc.cu -o probe_1b 2> probe_1b_res.log && ./probe_1b
+
+# Probe 1C: pointer-chasing latency (16 KiB VL1, 2 MiB L2, 256 MiB HBM)
+mxcc -x maca -O3 --offload-arch=xcore1500 examples/maca_adapter/probes/probe_1c_mem_latency.cu -o probe_1c
+./probe_1c 16384 && ./probe_1c 2097152 && ./probe_1c 268435456
+```
+
+Switch `--offload-arch=xcore1500` to `--offload-arch=xcore1000` on C500/C550 nodes.

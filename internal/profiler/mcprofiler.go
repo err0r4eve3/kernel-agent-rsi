@@ -157,7 +157,7 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 	if v, ok := mcprofNumeric(m, "registers_per_thread", "vgprs", "mtregs", "regs_per_thread"); ok && v > 0 {
 		k.RegistersPerThread = uintPtr(uint64(v + 0.5))
 	}
-	if v, ok := mcprofNumeric(m, "shared_mem_bytes", "lds_bytes", "smem_bytes"); ok && v >= 0 {
+	if v, ok := mcprofNumeric(m, "shared_mem_bytes", "lds_bytes", "smem_bytes", "wsm_bytes", "bsm_bytes"); ok && v >= 0 {
 		k.SharedMemBytes = uintPtr(uint64(v + 0.5))
 	}
 	if v, ok := mcprofNumeric(m, "dram_bytes", "global_bytes", "hbm_bytes"); ok && v >= 0 {
@@ -166,13 +166,13 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 	if v, ok := mcprofNumeric(m, "flops"); ok && v >= 0 {
 		k.FLOPs = floatPtr(v)
 	}
-	if v, ok := mcprofNumeric(m, "compute_pct", "compute_busy_duty", "compute_busy_pct"); ok {
+	if v, ok := mcprofNumeric(m, "compute_pct", "compute_busy_duty", "compute_busy_pct", "ap_mma_duty", "mma_duty", "计算指令占用率"); ok {
 		k.ComputePct = floatPtr(v)
 	}
 	if v, ok := mcprofNumeric(m, "memory_pct", "mem_busy_pct", "dram_util_pct"); ok {
 		k.MemoryPct = floatPtr(v)
 	}
-	if v, ok := mcprofNumeric(m, "l2_hit_pct", "l2_hit_rate"); ok {
+	if v, ok := mcprofNumeric(m, "l2_hit_pct", "l2_hit_rate", "l2c_hit_rate", "l2c.hit_rate"); ok {
 		k.L2HitPct = floatPtr(v)
 	}
 	if v, ok := mcprofNumeric(m, "wave_life_cycles", "avg_wave_life_cycles", "Average Wave life cycles"); ok && v > 0 {
@@ -193,7 +193,7 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 			}
 		}
 	}
-	// Parse flat stall metrics (stall_<reason> / Stall <reason>).
+	// Parse flat stall metrics (stall_<reason> / Stall <reason> / real mcProfiler PMU stall keys).
 	for key, val := range k.RawMetrics {
 		kl := strings.ToLower(strings.TrimSpace(key))
 		if strings.HasPrefix(kl, "stall_") || strings.HasPrefix(kl, "stall ") {
@@ -201,6 +201,13 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 			if r != "" && val > 0 {
 				upsertStallSample(&k, r, val)
 			}
+		} else if strings.HasPrefix(kl, "isu_stall_") && val > 0 {
+			r := strings.TrimSuffix(strings.TrimPrefix(kl, "isu_stall_"), "_pct")
+			if r != "" {
+				upsertStallSample(&k, r, val)
+			}
+		} else if kl == "bsm_bank_conflict_pct" && val > 0 {
+			upsertStallSample(&k, "bsm_bank_conflict", val)
 		}
 	}
 
@@ -278,6 +285,9 @@ func ParseMcProfilerJSON(raw []byte) (RawProfile, error) {
 		if err := json.Unmarshal(trimmed, &obj); err != nil {
 			return prof, fmt.Errorf("parse mcprofiler JSON object: %w", err)
 		}
+		if _, hasTrace := obj["traceEvents"].([]any); hasTrace {
+			return ParseMcTracerJSON(trimmed)
+		}
 		extracted := false
 		for _, field := range []string{"kernels", "events", "batches"} {
 			if arr, ok := obj[field].([]any); ok {
@@ -331,5 +341,109 @@ func ParseMcProfilerCSV(raw []byte) (RawProfile, error) {
 			prof.Kernels = append(prof.Kernels, k)
 		}
 	}
+	return prof, nil
+}
+
+// ParseMcTracerJSON parses Chrome Trace JSON exported by mcTracer and extracts
+// host_launch_gap_us, average kernel device_time_us, and gpu_idle_ratio for STALL_001 diagnosis.
+func ParseMcTracerJSON(raw []byte) (RawProfile, error) {
+	prof := RawProfile{Backend: BackendMcProfiler, RawBytes: raw}
+	var doc struct {
+		TraceEvents []struct {
+			Name string  `json:"name"`
+			Cat  string  `json:"cat"`
+			Ph   string  `json:"ph"`
+			Ts   float64 `json:"ts"`
+			Dur  float64 `json:"dur"`
+		} `json:"traceEvents"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &doc); err != nil {
+		return prof, fmt.Errorf("parse mctracer JSON: %w", err)
+	}
+	type span struct {
+		start float64
+		end   float64
+		dur   float64
+		name  string
+	}
+	var spans []span
+	for _, ev := range doc.TraceEvents {
+		if ev.Ph != "X" || ev.Dur <= 0 {
+			continue
+		}
+		cl := strings.ToLower(ev.Cat)
+		nl := strings.ToLower(ev.Name)
+		isHostMeta := strings.Contains(cl, "host") ||
+			strings.Contains(cl, "cpu") ||
+			strings.Contains(cl, "python") ||
+			strings.Contains(cl, "runtime") ||
+			strings.Contains(cl, "sync") ||
+			strings.Contains(cl, "driver") ||
+			strings.Contains(nl, "mclaunch") ||
+			strings.Contains(nl, "mcdevicesynchronize") ||
+			strings.Contains(nl, "mcmemcpy") ||
+			strings.Contains(nl, "cudadevicesynchronize")
+		isKernel := !isHostMeta && (strings.Contains(cl, "kernel") || strings.Contains(cl, "gpu") || strings.Contains(cl, "device"))
+		if !isKernel {
+			continue
+		}
+		spans = append(spans, span{start: ev.Ts, end: ev.Ts + ev.Dur, dur: ev.Dur, name: ev.Name})
+	}
+	if len(spans) == 0 {
+		return prof, fmt.Errorf("no GPU kernel traceEvents found in mctracer JSON")
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+	var totalDur, totalGap float64
+	var gaps []float64
+	maxEnd := spans[0].end
+	for i, sp := range spans {
+		totalDur += sp.dur
+		if i > 0 {
+			if sp.start > maxEnd {
+				gap := sp.start - maxEnd
+				gaps = append(gaps, gap)
+				totalGap += gap
+			} else {
+				gaps = append(gaps, 0)
+			}
+		}
+		if sp.end > maxEnd {
+			maxEnd = sp.end
+		}
+	}
+	medianGap := 0.0
+	if len(gaps) > 0 {
+		sort.Float64s(gaps)
+		mid := len(gaps) / 2
+		if len(gaps)%2 == 1 {
+			medianGap = gaps[mid]
+		} else {
+			medianGap = 0.5 * (gaps[mid-1] + gaps[mid])
+		}
+	}
+	wall := maxEnd - spans[0].start
+	idleRatio := 0.0
+	if wall > 0 {
+		idleRatio = totalGap / wall
+		if idleRatio < 0 {
+			idleRatio = 0
+		}
+		if idleRatio > 1 {
+			idleRatio = 1
+		}
+	}
+	avgDur := totalDur / float64(len(spans))
+	k := verify.ProfileKernelInput{
+		Name:         spans[0].name,
+		DeviceTimeUs: floatPtr(avgDur),
+		RawMetrics: map[string]float64{
+			"host_launch_gap_us":   medianGap,
+			"gpu_idle_ratio":       idleRatio,
+			"mctracer_kernel_cnt":  float64(len(spans)),
+			"mctracer_wall_span_us": wall,
+		},
+	}
+	prof.Kernels = append(prof.Kernels, k)
 	return prof, nil
 }

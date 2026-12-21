@@ -128,6 +128,10 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
             }
             collect_files(&p, out)?;
         } else if meta.is_file() {
+            // In a git worktree, `.git` is a regular pointer file containing a local absolute path.
+            if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                continue;
+            }
             out.push(p);
         }
     }

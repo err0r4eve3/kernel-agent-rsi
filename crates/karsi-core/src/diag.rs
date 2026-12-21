@@ -326,6 +326,8 @@ pub struct CompilerDiagReport {
     pub errors: Vec<CompilerErrorItem>,
     pub compressed_digest: String,
     pub omitted_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mma_inst_count: Option<u64>,
 }
 
 /// Parses compiler diagnostics across `nvcc/ptxas` and Clang/LLVM/HIP/MACA (`mxcc`/`hipcc`/`amdgpu`),
@@ -339,11 +341,31 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let re_fn_hdr =
         Regex::new(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?")
             .unwrap();
-    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr|mtreg|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
-    let re_sgpr = Regex::new(r"(?i)\bsgpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr[s]?|mtreg[s]?|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_mt_short = Regex::new(r"\b(\d+)\s+MT\b").unwrap();
+    let re_sgpr = Regex::new(r"(?i)\b(?:sgpr[s]?|streg[s]?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_st_short = Regex::new(r"\b(\d+)\s+ST\b").unwrap();
     let re_agpr = Regex::new(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
-    let re_lds = Regex::new(r"(?i)\b(?:lds|smem|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(?:bytes?|b)?\b").unwrap();
+    let re_lds = Regex::new(
+        r"(?i)\b(?:lds|smem|wsm|bsm|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b",
+    )
+    .unwrap();
     let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_mma_inst = Regex::new(
+        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bmma\.sync\b)",
+    )
+    .unwrap();
+    let mma_hits = re_mma_inst.find_iter(stderr).count() as u64;
+    let looks_like_asm_or_ir = stderr.contains(".text")
+        || stderr.contains("define ")
+        || stderr.contains("entry:")
+        || stderr.contains("ret ")
+        || stderr.contains("dlink");
+    let mma_inst_count = if mma_hits > 0 || looks_like_asm_or_ir {
+        Some(mma_hits)
+    } else {
+        None
+    };
 
     let mut generic_resources: Vec<CompilerResourceInfo> = Vec::new();
     let mut errors: Vec<CompilerErrorItem> = Vec::new();
@@ -375,15 +397,34 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 || low.contains("sgpr")
                 || low.contains("agpr")
                 || low.contains("mtreg")
+                || low.contains("streg")
                 || low.contains("lds")
-                || low.contains("scratch"))
+                || low.contains("wsm")
+                || low.contains("bsm")
+                || low.contains("scratch")
+                || line.contains(" MT")
+                || line.contains(" ST"))
         {
-            let regs = re_vgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
-            let sgprs = re_sgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
+            let regs = re_vgpr
+                .captures(line)
+                .or_else(|| re_mt_short.captures(line))
+                .and_then(|c| c[1].parse::<u64>().ok());
+            let sgprs = re_sgpr
+                .captures(line)
+                .or_else(|| re_st_short.captures(line))
+                .and_then(|c| c[1].parse::<u64>().ok());
             let agprs = re_agpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
             let smem = re_lds
                 .captures(line)
-                .and_then(|c| c[1].parse::<u64>().ok())
+                .and_then(|c| {
+                    let v = c[1].parse::<u64>().ok()?;
+                    let unit = c.get(2).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+                    if unit == "kb" || unit == "kib" {
+                        Some(v.saturating_mul(1024))
+                    } else {
+                        Some(v)
+                    }
+                })
                 .unwrap_or(0);
             let spill = re_scratch
                 .captures(line)
@@ -492,6 +533,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         errors,
         compressed_digest: digest_lines.join("\n"),
         omitted_lines: omitted,
+        mma_inst_count,
     }
 }
 
@@ -989,6 +1031,23 @@ VGPR: 144, SGPR: 48, LDS: 32768 bytes, Scratch: 64
         assert!(!gd.regressed_spill);
         let parsed = parse_compiler_diag(gen_cand, 4);
         assert_eq!(parsed.generic_resources[0].agprs, Some(32));
+    }
+
+    #[test]
+    fn test_parse_mxcc_dlink_asm_and_mma_count() {
+        let log = r#"
+Compiling entry function 'mla_decode'
+resource summary: 96 MT + 40 ST, WSM: 32 KiB, scratch: 0
+.text
+  __builtin_mxc_mma_16x16x16f16(b, a, acc)
+  __builtin_mxc_mma_16x16x16f16(b, a, acc)
+"#;
+        let rep = parse_compiler_diag(log, 4);
+        assert!(!rep.has_spills);
+        assert_eq!(rep.max_registers_per_thread, Some(96));
+        assert_eq!(rep.generic_resources[0].sgprs, Some(40));
+        assert_eq!(rep.generic_resources[0].smem_bytes, 32 * 1024);
+        assert_eq!(rep.mma_inst_count, Some(2));
     }
 
     #[test]

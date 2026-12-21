@@ -1,0 +1,18 @@
+{
+  "kernels": [
+    {
+      "name": "flash_mla_decode_xcore",
+      "device_time_us": 6.5,
+      "ap_mma_duty": 28.0,
+      "l2c_hit_rate": 84.5,
+      "wsm_bytes": 32768,
+      "shared_memeory_occupancy": 50.0,
+      "ap_perf_insts_ldu": 104,
+      "l2c_duty_ratio": 0.22,
+      "bsm_workgroup_memory_instructions": 8192,
+      "bsm_bank_conflict_pct": 24.0,
+      "dpc_computing_cycles_imbalance": 1.58,
+      "isu_stall_long_scoreboard_pct": 31.0
+    }
+  ]
+}

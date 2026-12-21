@@ -83,7 +83,7 @@ def measure_one_worker(
     cache_dir = _source_cache_dir(Path(cache_root), source_sha)
     os.environ["KERNEL_OPT_CACHE_DIR"] = str(cache_dir)
 
-    adapter = _load_module(adapter_path, "kernel_opt_adapter")
+    adapter = _load_module(adapter_path, "kernel_agent_rsi_adapter")
     inputs = adapter.make_inputs(case, mode=mode, seed=seed)
 
     native_sig: str | None = None
@@ -159,7 +159,7 @@ def _spawn_worker(
         sys.executable,
         "-u",
         "-m",
-        "kernel_opt.cli",
+        "kernel_agent_rsi.cli",
         "_measure-one",
         "--adapter", str(Path(adapter_path).resolve()),
         "--source", str(Path(source_path).resolve()),
@@ -291,7 +291,7 @@ def run_paired_benchmark(
             "case": case,
             "mode": mode,
             "timing_mode": timing_mode,
-            "evidence_schema": "kernel-opt-paired/v1",
+            "evidence_schema": "kernel-agent-rsi-paired/v1",
             "control_source_sha256": ctrl_sha,
             "candidate_source_sha256": cand_sha,
             "control_cache_dir": preflight[0]["cache_dir"],

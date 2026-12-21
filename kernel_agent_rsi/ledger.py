@@ -222,7 +222,7 @@ def freeze_delivery(
         sum_lines.append(f"{digest}  {item.name}")
 
     freeze = {
-        "schema": "kernel-opt-freeze/v1",
+        "schema": "kernel-agent-rsi-freeze/v1",
         "candidate": {"name": cand.name, "sha256": sha256_file(cand)},
         "artifacts": entries,
         "metadata": metadata or {},

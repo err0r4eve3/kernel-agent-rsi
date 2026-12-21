@@ -1,4 +1,4 @@
-"""Unit and CLI tests for kernel_opt.pruning and kernel_opt.routing."""
+"""Unit and CLI tests for kernel_agent_rsi.pruning and kernel_agent_rsi.routing."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kernel_opt.pruning import (
+from kernel_agent_rsi.pruning import (
     BettingEProcessMonitor,
     CandidateStep,
     ConformalRiskCalibrator,
@@ -16,7 +16,7 @@ from kernel_opt.pruning import (
     ShapeEarlyStopper,
     calibrate_shape_stopper,
 )
-from kernel_opt.routing import fit_router
+from kernel_agent_rsi.routing import fit_router
 
 
 class TestEliteArchiveContext(unittest.TestCase):
@@ -155,7 +155,7 @@ class TestPruningCLI(unittest.TestCase):
             crc_file = Path(tmp) / "crc.json"
             crc_file.write_text(json.dumps([[0.0, 0.0, 0.0, 0.3]] * 10), encoding="utf-8")
             p1 = subprocess.run(
-                [sys.executable, "-m", "kernel_opt.cli", "calibrate-crc", str(crc_file), "--alpha", "0.10"],
+                [sys.executable, "-m", "kernel_agent_rsi.cli", "calibrate-crc", str(crc_file), "--alpha", "0.10"],
                 capture_output=True,
                 text=True,
             )
@@ -167,7 +167,7 @@ class TestPruningCLI(unittest.TestCase):
             mon_file = Path(tmp) / "mon.json"
             mon_file.write_text(json.dumps([0.45] * 25), encoding="utf-8")
             p2 = subprocess.run(
-                [sys.executable, "-m", "kernel_opt.cli", "monitor-loss", str(mon_file), "--alpha", "0.10"],
+                [sys.executable, "-m", "kernel_agent_rsi.cli", "monitor-loss", str(mon_file), "--alpha", "0.10"],
                 capture_output=True,
                 text=True,
             )

@@ -18,7 +18,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Callable
 
-HOLDOUT_SCHEMA = "kernel-opt-holdout/v1"
+HOLDOUT_SCHEMA = "kernel-agent-rsi-holdout/v1"
 
 
 def sha256_file(path: str | Path) -> str:

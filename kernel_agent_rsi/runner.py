@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-RUN_SPEC_SCHEMA = "kernel-opt-run/v1"
+RUN_SPEC_SCHEMA = "kernel-agent-rsi-run/v1"
 EXIT_DEADLINE = 75
 
 
@@ -82,7 +82,7 @@ def prepare_attempt(
         "wait_idle_cmd": wait_idle_cmd,
     }
     manifest = {
-        "schema": "kernel-opt-manifest/v1",
+        "schema": "kernel-agent-rsi-manifest/v1",
         "job_id": job_id,
         "files": manifest_files,
     }
@@ -255,7 +255,7 @@ def collect_attempt(attempt_dir: str | Path, destination: str | Path) -> dict[st
         output_hashes[rel] = sha256_file(dest / rel)
 
     summary = {
-        "schema": "kernel-opt-collect/v1",
+        "schema": "kernel-agent-rsi-collect/v1",
         "job_id": spec["job_id"],
         "state": st["state"],
         "exit_code": st.get("exit_code"),

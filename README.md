@@ -1,4 +1,4 @@
-# kernel-opt-harness
+# kernel-agent-rsi
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -33,15 +33,15 @@ flowchart TB
 ## Quickstart
 
 ```bash
-git clone https://github.com/err0r4eve3/kernel-opt-harness
-cd kernel-opt-harness
+git clone https://github.com/err0r4eve3/kernel-agent-rsi
+cd kernel-agent-rsi
 pip install -e .
 
 # Zero-GPU walkthrough: scale-0.125 trap, mutant audit, isolated paired run, ledger lint
 python3 examples/sparse_attention_demo/run_demo.py
 
 # Built-in oracle selftest & full test suite
-kernel-opt oracle-selftest
+kernel-agent-rsi oracle-selftest
 python3 -m unittest discover -s tests -v
 ```
 
@@ -67,16 +67,16 @@ See [docs/evaluator-hardening.md](docs/evaluator-hardening.md) for the 7 real ti
 
 | Module | Role |
 |---|---|
-| `kernel_opt/gpu_monitor.py` | Pluggable external GPU utilization monitors (`nvidia-smi`, `rocm-smi`, `mx-smi`, `noop`, `mock`) + strict `kernel-opt-env/v1` validator |
-| `kernel_opt/verdict.py` | 7-state paired-difference verdict engine + compact `VERDICT.md` renderer |
-| `kernel_opt/paired.py` | Process-isolated ABBA/BAAB paired benchmark runner (one source, one case per subprocess) |
-| `kernel_opt/oracle.py` | Source-bound holdout reservation, `NaN`-poisoned same-address checker, mutant audit, physical byte-floor gate |
-| `kernel_opt/preflight.py` | AST-only static compliance checker (never imports candidate code) |
-| `kernel_opt/pruning.py` | Optional stdlib UQ primitives: `EliteArchiveContext`, `ConformalRiskCalibrator`, `BettingEProcessMonitor`, `ShapeEarlyStopper` |
-| `kernel_opt/routing.py` | Optional stdlib budgeted shape dispatch router (`ShapeRouter`, `fit_router`) |
-| `kernel_opt/ledger.py` | 11-column `EXPERIMENTS.tsv` linter, `closed-index` search & `family x case` matrix, `FREEZE.json` / `SHA256SUMS` writer |
-| `kernel_opt/runner.py` | Resumable local/SSH job controller (`prepare`, `start`, `status`, `follow`, `collect`) with exit 75 timeout semantics |
-| `kernel_opt/cli.py` | Unified `kernel-opt` CLI |
+| `kernel_agent_rsi/gpu_monitor.py` | Pluggable external GPU utilization monitors (`nvidia-smi`, `rocm-smi`, `mx-smi`, `noop`, `mock`) + strict `kernel-agent-rsi-env/v1` validator |
+| `kernel_agent_rsi/verdict.py` | 7-state paired-difference verdict engine + compact `VERDICT.md` renderer |
+| `kernel_agent_rsi/paired.py` | Process-isolated ABBA/BAAB paired benchmark runner (one source, one case per subprocess) |
+| `kernel_agent_rsi/oracle.py` | Source-bound holdout reservation, `NaN`-poisoned same-address checker, mutant audit, physical byte-floor gate |
+| `kernel_agent_rsi/preflight.py` | AST-only static compliance checker (never imports candidate code) |
+| `kernel_agent_rsi/pruning.py` | Optional stdlib UQ primitives: `EliteArchiveContext`, `ConformalRiskCalibrator`, `BettingEProcessMonitor`, `ShapeEarlyStopper` |
+| `kernel_agent_rsi/routing.py` | Optional stdlib budgeted shape dispatch router (`ShapeRouter`, `fit_router`) |
+| `kernel_agent_rsi/ledger.py` | 11-column `EXPERIMENTS.tsv` linter, `closed-index` search & `family x case` matrix, `FREEZE.json` / `SHA256SUMS` writer |
+| `kernel_agent_rsi/runner.py` | Resumable local/SSH job controller (`prepare`, `start`, `status`, `follow`, `collect`) with exit 75 timeout semantics |
+| `kernel_agent_rsi/cli.py` | Unified `kernel-agent-rsi` CLI |
 
 ## 7-State Verdict Engine
 
@@ -95,22 +95,22 @@ Per-pair reduction is `100 * (1 - candidate / control)`. Empirical noise margin 
 ## CLI Commands
 
 ```bash
-kernel-opt preflight candidate.py --policy templates/policy.json
-kernel-opt oracle-selftest
-kernel-opt byte-floor --measured-us 1.8 --bytes 4194304 --bandwidth-gbps 1000 --launch-us 2.0
-kernel-opt paired --adapter adapter.py --control base.py --candidate cand.py --cases 6 --output-dir out/
-kernel-opt verdict out/paired.json --markdown
-kernel-opt closed-index templates/EXPERIMENTS.tsv --families
-kernel-opt ledger-lint templates/EXPERIMENTS.tsv
-kernel-opt calibrate-crc losses.json --alpha 0.10
-kernel-opt monitor-loss scalar_losses.json --alpha 0.10 --delta 0.05
-kernel-opt freeze --candidate cand.py --artifact out/VERDICT.md --output-dir freeze/
-kernel-opt run prepare attempt/ --job-id exp1 --command-json '["python3","job.py"]' --file job.py=job.py
+kernel-agent-rsi preflight candidate.py --policy templates/policy.json
+kernel-agent-rsi oracle-selftest
+kernel-agent-rsi byte-floor --measured-us 1.8 --bytes 4194304 --bandwidth-gbps 1000 --launch-us 2.0
+kernel-agent-rsi paired --adapter adapter.py --control base.py --candidate cand.py --cases 6 --output-dir out/
+kernel-agent-rsi verdict out/paired.json --markdown
+kernel-agent-rsi closed-index templates/EXPERIMENTS.tsv --families
+kernel-agent-rsi ledger-lint templates/EXPERIMENTS.tsv
+kernel-agent-rsi calibrate-crc losses.json --alpha 0.10
+kernel-agent-rsi monitor-loss scalar_losses.json --alpha 0.10 --delta 0.05
+kernel-agent-rsi freeze --candidate cand.py --artifact out/VERDICT.md --output-dir freeze/
+kernel-agent-rsi run prepare attempt/ --job-id exp1 --command-json '["python3","job.py"]' --file job.py=job.py
 ```
 
 ## Agent Skill & Templates
 
-Drop [skills/kernel-opt-harness/SKILL.md](skills/kernel-opt-harness/SKILL.md) into Claude Code (`~/.claude/skills/`), Codex, or Antigravity (`~/.agents/skills/`). Starter project files live in [templates/](templates/): `AGENTS.md`, `NOTES.md`, `CANDIDATES.md`, `EXPERIMENTS.tsv`, and `policy.json`.
+Drop [skills/kernel-agent-rsi/SKILL.md](skills/kernel-agent-rsi/SKILL.md) into Claude Code (`~/.claude/skills/`), Codex, or Antigravity (`~/.agents/skills/`). Starter project files live in [templates/](templates/): `AGENTS.md`, `NOTES.md`, `CANDIDATES.md`, `EXPERIMENTS.tsv`, and `policy.json`.
 
 ## Docs
 

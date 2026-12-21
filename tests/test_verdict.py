@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import unittest
 
-from kernel_opt.gpu_monitor import ENVIRONMENT_SCHEMA
-from kernel_opt.verdict import (
+from kernel_agent_rsi.gpu_monitor import ENVIRONMENT_SCHEMA
+from kernel_agent_rsi.verdict import (
     COLD_SCHEMA,
     Verdict,
     evaluate_case,

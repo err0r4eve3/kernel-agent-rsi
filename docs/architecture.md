@@ -1,6 +1,6 @@
 # Architecture & Verdict Math
 
-`kernel-opt-harness` separates **search** (the agent proposing single-variable kernel edits) from **measurement & verification** (the deterministic harness accepting or rejecting evidence).
+`kernel-agent-rsi` separates **search** (the agent proposing single-variable kernel edits) from **measurement & verification** (the deterministic harness accepting or rejecting evidence).
 
 ## 1. Two-Loop Control
 
@@ -9,7 +9,7 @@
 
 ## 2. Process Isolation & Balanced Scheduling
 
-Loading two GPU kernel modules in one process can shift device-code layout, allocator placement, and cache behavior. `kernel_opt.paired` isolates every timing measurement in its own subprocess (`_measure-one`) carrying:
+Loading two GPU kernel modules in one process can shift device-code layout, allocator placement, and cache behavior. `kernel_agent_rsi.paired` isolates every timing measurement in its own subprocess (`_measure-one`) carrying:
 
 - One source file, hashed to SHA-256.
 - One dedicated compilation cache directory (`cache-<sha16>`).
@@ -22,7 +22,7 @@ Processes execute in a balanced ABBA/BAAB sequence (`balanced_order(procs)` repe
 
 When `timing_mode="cold"`, every timed sample must be preceded by a completed L2 flush (`flush_bytes`, default 256 MiB). The worker records `pre_call_flushes` and `samples`; the verdict engine rejects any mismatch with `CHECK_MEASUREMENT`.
 
-Immediately before and after each timed process's sample loop, `GpuMonitor.read_usage()` records integer utilization into `kernel-opt-env/v1`. Both endpoints must be `0`. Any non-zero reading, parse failure, or subprocess error preserves raw samples on disk and forces `CHECK_MEASUREMENT`.
+Immediately before and after each timed process's sample loop, `GpuMonitor.read_usage()` records integer utilization into `kernel-agent-rsi-env/v1`. Both endpoints must be `0`. Any non-zero reading, parse failure, or subprocess error preserves raw samples on disk and forces `CHECK_MEASUREMENT`.
 
 Supported backends: `nvidia-smi`, `rocm-smi`, `mx-smi`, `noop`, and `mock`.
 
@@ -55,7 +55,7 @@ Checks run strictly in this priority order:
 
 ## 5. Mutation-Hardened Oracle & Physical Byte Floor
 
-`kernel_opt.oracle` protects correctness in four orthogonal ways:
+`kernel_agent_rsi.oracle` protects correctness in four orthogonal ways:
 
 1. **Multi-scale inputs**: high-variance inputs (e.g. `scale=1.0`) prevent nearly-uniform softmax scores from hiding missing Q/K computations.
 2. **Output poisoning**: fills the output buffer with `NaN` before every invocation to catch partial or skipped writes.
@@ -82,4 +82,4 @@ Anything faster than `floor_us * (1 - tolerance)` is flagged `SUSPICIOUS_TOO_FAS
 
 ## 7. Optional Pre-GPU UQ Pruning & Routing
 
-When GPU budget is tight, optional stdlib primitives in `kernel_opt/pruning.py` and `kernel_opt/routing.py` sit between static preflight and paired benchmarking: feedback-isolated elite context (`EliteArchiveContext`), monotone Conformal Risk Control (`ConformalRiskCalibrator`), anytime-valid drift monitoring (`BettingEProcessMonitor`), paired multi-shape early stopping (`ShapeEarlyStopper`), and budgeted dispatch routing (`fit_router`). See [docs/uq-pruning.md](uq-pruning.md) for guarantees and assumptions.
+When GPU budget is tight, optional stdlib primitives in `kernel_agent_rsi/pruning.py` and `kernel_agent_rsi/routing.py` sit between static preflight and paired benchmarking: feedback-isolated elite context (`EliteArchiveContext`), monotone Conformal Risk Control (`ConformalRiskCalibrator`), anytime-valid drift monitoring (`BettingEProcessMonitor`), paired multi-shape early stopping (`ShapeEarlyStopper`), and budgeted dispatch routing (`fit_router`). See [docs/uq-pruning.md](uq-pruning.md) for guarantees and assumptions.

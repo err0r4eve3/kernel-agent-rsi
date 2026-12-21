@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from kernel_opt.gpu_monitor import (
+from kernel_agent_rsi.gpu_monitor import (
     MockMonitor,
     MxSmiMonitor,
     NvidiaSmiMonitor,

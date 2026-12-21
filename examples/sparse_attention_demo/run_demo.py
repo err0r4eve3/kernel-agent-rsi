@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runnable zero-GPU walkthrough of kernel-opt-harness.
+"""Runnable zero-GPU walkthrough of kernel-agent-rsi.
 
 Demonstrates:
 1. The Scale-0.125 Trap (naive atol=1e-2 misses broken mutants).
@@ -29,11 +29,11 @@ from examples.sparse_attention_demo.sparse_attn import (  # noqa: E402
     reference_attention,
     v_negation_probe,
 )
-from kernel_opt.ledger import ClosedIndex, lint_ledger  # noqa: E402
-from kernel_opt.oracle import byte_floor_check, run_mutant_audit  # noqa: E402
-from kernel_opt.paired import run_paired_benchmark  # noqa: E402
-from kernel_opt.preflight import PreflightPolicy, inspect_source  # noqa: E402
-from kernel_opt.pruning import (  # noqa: E402
+from kernel_agent_rsi.ledger import ClosedIndex, lint_ledger  # noqa: E402
+from kernel_agent_rsi.oracle import byte_floor_check, run_mutant_audit  # noqa: E402
+from kernel_agent_rsi.paired import run_paired_benchmark  # noqa: E402
+from kernel_agent_rsi.preflight import PreflightPolicy, inspect_source  # noqa: E402
+from kernel_agent_rsi.pruning import (  # noqa: E402
     BettingEProcessMonitor,
     CandidateStep,
     ConformalRiskCalibrator,
@@ -41,8 +41,8 @@ from kernel_opt.pruning import (  # noqa: E402
     ShapeEarlyStopper,
     calibrate_shape_stopper,
 )
-from kernel_opt.routing import fit_router  # noqa: E402
-from kernel_opt.verdict import evaluate_case  # noqa: E402
+from kernel_agent_rsi.routing import fit_router  # noqa: E402
+from kernel_agent_rsi.verdict import evaluate_case  # noqa: E402
 
 
 def demo_scale_trap_and_oracle() -> None:
@@ -110,10 +110,10 @@ def demo_paired_and_verdicts() -> None:
         # Show external GPU load rejection preserving raw numbers.
         noisy_row = dict(res["rows"][0])
         noisy_row["environment_protocols"] = {
-            "control": [{"schema": "kernel-opt-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}] * 4,
+            "control": [{"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}] * 4,
             "candidate": [
-                {"schema": "kernel-opt-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 37},
-                *[{"schema": "kernel-opt-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}] * 3,
+                {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 37},
+                *[{"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}] * 3,
             ],
         }
         rejected = evaluate_case(noisy_row, expected_flush_bytes=1024 * 1024)

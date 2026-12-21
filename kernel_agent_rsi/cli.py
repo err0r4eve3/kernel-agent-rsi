@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint: ``kernel-opt``."""
+"""Unified CLI entrypoint: ``kernel-agent-rsi``."""
 from __future__ import annotations
 
 import argparse
@@ -77,7 +77,7 @@ def _cpu_selftest_oracle() -> dict:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="kernel-opt", description="Evaluator-first harness for GPU kernel optimization.")
+    p = argparse.ArgumentParser(prog="kernel-agent-rsi", description="Evaluator-first harness for GPU kernel optimization.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # preflight

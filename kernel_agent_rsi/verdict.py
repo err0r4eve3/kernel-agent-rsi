@@ -22,7 +22,7 @@ from typing import Any
 
 from .gpu_monitor import validate_environment_protocol
 
-COLD_SCHEMA = "kernel-opt-cold/v1"
+COLD_SCHEMA = "kernel-agent-rsi-cold/v1"
 DEFAULT_COLD_FLUSH_BYTES = 256 << 20
 DEFAULT_FLOOR_PCT = 0.5
 DEFAULT_SIGMA_MULT = 3.0

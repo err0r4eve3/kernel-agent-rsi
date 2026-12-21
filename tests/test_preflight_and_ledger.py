@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kernel_opt.ledger import COLUMNS, ClosedIndex, lint_ledger
-from kernel_opt.preflight import PreflightPolicy, inspect_source
+from kernel_agent_rsi.ledger import COLUMNS, ClosedIndex, lint_ledger
+from kernel_agent_rsi.preflight import PreflightPolicy, inspect_source
 
 
 class TestPreflightAndLedger(unittest.TestCase):

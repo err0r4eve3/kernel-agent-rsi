@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kernel-opt-harness"
+name = "kernel-agent-rsi"
 version = "0.1.0"
 description = "Evaluator-first harness for agentic GPU kernel optimization: process-isolated paired cold benchmarks, mutation-hardened correctness oracles, and 7-state verdicts."
 readme = "README.md"
@@ -31,12 +31,12 @@ numpy = ["numpy>=1.24"]
 torch = ["torch>=2.0"]
 
 [project.scripts]
-kernel-opt = "kernel_opt.cli:main"
+kernel-agent-rsi = "kernel_agent_rsi.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/err0r4eve3/kernel-opt-harness"
-Repository = "https://github.com/err0r4eve3/kernel-opt-harness"
-Issues = "https://github.com/err0r4eve3/kernel-opt-harness/issues"
+Homepage = "https://github.com/err0r4eve3/kernel-agent-rsi"
+Repository = "https://github.com/err0r4eve3/kernel-agent-rsi"
+Issues = "https://github.com/err0r4eve3/kernel-agent-rsi/issues"
 
 [tool.setuptools.packages.find]
-include = ["kernel_opt*"]
+include = ["kernel_agent_rsi*"]

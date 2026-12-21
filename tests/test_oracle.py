@@ -15,7 +15,7 @@ from examples.sparse_attention_demo.sparse_attn import (
     reference_attention,
     v_negation_probe,
 )
-from kernel_opt.oracle import (
+from kernel_agent_rsi.oracle import (
     byte_floor_check,
     exercise_same_address,
     reserve_holdout,

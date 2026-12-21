@@ -12,7 +12,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-ENVIRONMENT_SCHEMA = "kernel-opt-env/v1"
+ENVIRONMENT_SCHEMA = "kernel-agent-rsi-env/v1"
 
 
 class GpuMonitor(Protocol):

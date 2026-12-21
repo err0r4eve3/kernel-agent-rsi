@@ -1,4 +1,4 @@
-# kernel-opt-harness
+# kernel-agent-rsi
 
 [English](README.md) | **简体中文**
 
@@ -33,15 +33,15 @@ flowchart TB
 ## 快速开始
 
 ```bash
-git clone https://github.com/err0r4eve3/kernel-opt-harness
-cd kernel-opt-harness
+git clone https://github.com/err0r4eve3/kernel-agent-rsi
+cd kernel-agent-rsi
 pip install -e .
 
 # 零 GPU 演示：scale=0.125 陷阱、变异测试、隔离成对评测、台账校验
 python3 examples/sparse_attention_demo/run_demo.py
 
 # 内置检查器自测与全量单元测试
-kernel-opt oracle-selftest
+kernel-agent-rsi oracle-selftest
 python3 -m unittest discover -s tests -v
 ```
 
@@ -65,16 +65,16 @@ python3 -m unittest discover -s tests -v
 
 | 模块 | 职责 |
 |---|---|
-| `kernel_opt/gpu_monitor.py` | 可插拔外部 GPU 占用监控（`nvidia-smi`、`rocm-smi`、`mx-smi`、`noop`、`mock`）及严格 `kernel-opt-env/v1` 校验 |
-| `kernel_opt/verdict.py` | 7 态成对差值判决引擎与精简 `VERDICT.md` 渲染器 |
-| `kernel_opt/paired.py` | 独立进程 ABBA/BAAB 成对微基准运行器（每进程只加载一份源码、一个形状） |
-| `kernel_opt/oracle.py` | 源码绑定的留出集预留、`NaN` 毒化同址检查器、变异审计与物理字节下限告警 |
-| `kernel_opt/preflight.py` | 纯 AST 静态合规与沙箱预检（绝不 import 候选代码） |
-| `kernel_opt/pruning.py` | 可选标准库 UQ 原语：反馈隔离精英池、CRC 校准器、Betting E-Process 监控器与多形状早停 |
-| `kernel_opt/routing.py` | 可选标准库预算约束形状分派路由器（`ShapeRouter` 与 `fit_router`） |
-| `kernel_opt/ledger.py` | 11 列 `EXPERIMENTS.tsv` 校验、`closed-index` 查重矩阵与 `FREEZE.json` / `SHA256SUMS` 生成 |
-| `kernel_opt/runner.py` | 可恢复的本地 / SSH 任务控制器（`prepare` / `start` / `status` / `follow` / `collect`），超时返回 75 |
-| `kernel_opt/cli.py` | 统一命令行入口 `kernel-opt` |
+| `kernel_agent_rsi/gpu_monitor.py` | 可插拔外部 GPU 占用监控（`nvidia-smi`、`rocm-smi`、`mx-smi`、`noop`、`mock`）及严格 `kernel-agent-rsi-env/v1` 校验 |
+| `kernel_agent_rsi/verdict.py` | 7 态成对差值判决引擎与精简 `VERDICT.md` 渲染器 |
+| `kernel_agent_rsi/paired.py` | 独立进程 ABBA/BAAB 成对微基准运行器（每进程只加载一份源码、一个形状） |
+| `kernel_agent_rsi/oracle.py` | 源码绑定的留出集预留、`NaN` 毒化同址检查器、变异审计与物理字节下限告警 |
+| `kernel_agent_rsi/preflight.py` | 纯 AST 静态合规与沙箱预检（绝不 import 候选代码） |
+| `kernel_agent_rsi/pruning.py` | 可选标准库 UQ 原语：反馈隔离精英池、CRC 校准器、Betting E-Process 监控器与多形状早停 |
+| `kernel_agent_rsi/routing.py` | 可选标准库预算约束形状分派路由器（`ShapeRouter` 与 `fit_router`） |
+| `kernel_agent_rsi/ledger.py` | 11 列 `EXPERIMENTS.tsv` 校验、`closed-index` 查重矩阵与 `FREEZE.json` / `SHA256SUMS` 生成 |
+| `kernel_agent_rsi/runner.py` | 可恢复的本地 / SSH 任务控制器（`prepare` / `start` / `status` / `follow` / `collect`），超时返回 75 |
+| `kernel_agent_rsi/cli.py` | 统一命令行入口 `kernel-agent-rsi` |
 
 ## 7 态判决语义
 
@@ -92,7 +92,7 @@ python3 -m unittest discover -s tests -v
 
 ## Agent 技能与模板
 
-为了方便直接接入现有工具链，仓库把即插即用技能放在 [skills/kernel-opt-harness/SKILL.md](skills/kernel-opt-harness/SKILL.md)（可复制到 `~/.claude/skills/` 或 `~/.agents/skills/`），同时在 [templates/](templates/) 里提供了 `AGENTS.md` 和 `NOTES.md` 等起步模板，涵盖 `CANDIDATES.md`、`EXPERIMENTS.tsv` 与 `policy.json`。
+为了方便直接接入现有工具链，仓库把即插即用技能放在 [skills/kernel-agent-rsi/SKILL.md](skills/kernel-agent-rsi/SKILL.md)（可复制到 `~/.claude/skills/` 或 `~/.agents/skills/`），同时在 [templates/](templates/) 里提供了 `AGENTS.md` 和 `NOTES.md` 等起步模板，涵盖 `CANDIDATES.md`、`EXPERIMENTS.tsv` 与 `policy.json`。
 
 ## 文档
 

@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kernel_opt.ledger import freeze_delivery
-from kernel_opt.paired import balanced_order, run_paired_benchmark
-from kernel_opt.runner import (
+from kernel_agent_rsi.ledger import freeze_delivery
+from kernel_agent_rsi.paired import balanced_order, run_paired_benchmark
+from kernel_agent_rsi.runner import (
     EXIT_DEADLINE,
     collect_attempt,
     follow_attempt,

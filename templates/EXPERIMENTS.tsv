@@ -1,0 +1,5 @@
+id	timestamp	parent	target_cases	mechanism_family	hypothesis	exact_change	correctness	local_result	decision	notes
+E001	2026-12-01	baseline	c6	load-width	Vectorize K/V loads to 128-bit on c6 to cut memory issue count	Changed scalar K load to vec4	PASS (oracle+mutants)	-4.2% (4 pairs, margin 0.8%)	GAIN	Banked for combined build
+E002	2026-12-02	E001	c6	occupancy-regs	Cap registers per thread at 64 to increase active waves	Added maxreg=64 hint	PASS (oracle+mutants)	+6.1% (4 pairs, margin 1.1%)	REGRESSION	Spilled registers to local memory
+E003	2026-12-03	E001	c12	softmax-restructure	Remove redundant reduce_max on bounded single-block softmax	Dropped max buffer and shift	PASS (oracle+mutants)	-0.3% (4 pairs, margin 0.9%)	INCONCLUSIVE	Retry with 8 pairs before closing
+E004	2026-12-04	E001	c1,c2	branchless-guard	Separate address clamp from mask to eliminate predicated load waits	Moved clamp before load	PASS (oracle+mutants)	-2.9% (8 pairs, margin 0.6%)	GAIN	Check random indices before freeze

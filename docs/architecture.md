@@ -1,0 +1,81 @@
+# Architecture & Verdict Math
+
+`kernel-opt-harness` separates **search** (the agent proposing single-variable kernel edits) from **measurement & verification** (the deterministic harness accepting or rejecting evidence).
+
+## 1. Two-Loop Control
+
+- **Inner loop** (`closed-index` -> `preflight` -> `paired` -> `oracle` -> `ledger`/`freeze`): runs fast, single-variable experiments against an explicit `--control` parent.
+- **Outer loop** (`evaluator hardening`): whenever a real bug slips past checks or noise causes a misread, the fix goes into the evaluator script itself — never just a prompt reminder. Any relaxation of correctness criteria requires explicit human approval.
+
+## 2. Process Isolation & Balanced Scheduling
+
+Loading two GPU kernel modules in one process can shift device-code layout, allocator placement, and cache behavior. `kernel_opt.paired` isolates every timing measurement in its own subprocess (`_measure-one`) carrying:
+
+- One source file, hashed to SHA-256.
+- One dedicated compilation cache directory (`cache-<sha16>`).
+- One target case.
+- A preflight native-code identity check compared against every timing subprocess.
+
+Processes execute in a balanced ABBA/BAAB sequence (`balanced_order(procs)` repeating `[0, 1, 1, 0, 1, 0, 0, 1]`). If a subprocess dies with `SIGKILL` (`-9`/`137`) from an external cgroup OOM event, it retries once in a fresh process.
+
+## 3. Cold-Flush & Environment Guards
+
+When `timing_mode="cold"`, every timed sample must be preceded by a completed L2 flush (`flush_bytes`, default 256 MiB). The worker records `pre_call_flushes` and `samples`; the verdict engine rejects any mismatch with `CHECK_MEASUREMENT`.
+
+Immediately before and after each timed process's sample loop, `GpuMonitor.read_usage()` records integer utilization into `kernel-opt-env/v1`. Both endpoints must be `0`. Any non-zero reading, parse failure, or subprocess error preserves raw samples on disk and forces `CHECK_MEASUREMENT`.
+
+Supported backends: `nvidia-smi`, `rocm-smi`, `mx-smi`, `noop`, and `mock`.
+
+## 4. 7-State Paired-Difference Verdict Order
+
+For each pair `(ctrl_i, cand_i)`:
+
+```text
+reduction_i = 100 * (1 - cand_i / ctrl_i)
+mean_red    = mean(reduction_1 ... reduction_n)
+margin      = max(floor_pct, sigma_mult * stdev(reduction) / sqrt(n))
+```
+
+Defaults: `floor_pct = 0.5%`, `sigma_mult = 3.0`, `min_pairs = 3`.
+
+Checks run strictly in this priority order:
+
+1. Valid positive finite timing pairs.
+2. Cold-flush protocol (when `timing_mode == "cold"`).
+3. Per-process environment guard (`before_percent == 0` and `after_percent == 0`).
+4. Source, cache isolation, and native binary identity (unchanged between preflight and timing; distinct for distinct sources unless case is explicitly declared unchanged).
+5. Same-source A/A sanity check (`|mean_red| > margin` -> `CHECK_MEASUREMENT`, else `CONTROL_ONLY`).
+6. Correctness flag (`correct is True`, else `INCORRECT`).
+7. Explicitly unchanged control path -> `CONTROL_ONLY`.
+8. Schedule-half or cross-run opposing significant signs -> `NOISY`.
+9. Sample count `< min_pairs` or `|mean_red| <= margin` -> `INCONCLUSIVE`.
+10. `mean_red > margin` -> `GAIN`; `mean_red < -margin` -> `REGRESSION`.
+
+`INCONCLUSIVE` means "not detected" — never "gain" and never proof that a mechanism family is dead.
+
+## 5. Mutation-Hardened Oracle & Physical Byte Floor
+
+`kernel_opt.oracle` protects correctness in four orthogonal ways:
+
+1. **Multi-scale inputs**: high-variance inputs (e.g. `scale=1.0`) prevent nearly-uniform softmax scores from hiding missing Q/K computations.
+2. **Output poisoning**: fills the output buffer with `NaN` before every invocation to catch partial or skipped writes.
+3. **Same-address rewrite + algebraic probe**: keeps buffer pointers identical across fixtures, verifies inputs remain bit-exact, checks returned object identity, and optionally runs an exact algebraic linearity check (such as negating `V` expecting exact `-reference`).
+4. **Mutant audit**: runs the checker against built-in mutants (`zero_output`, `partial_write`, `cross_call_cache`, `mutate_input`) plus caller-supplied domain mutants. The oracle passes only if the reference passes and 100% of mutants are killed.
+
+The physical byte-floor gate checks:
+
+```text
+transfer_us = required_bytes / (copy_bandwidth_gbps * 1e3)
+floor_us    = max(launch_floor_us, launch_floor_us + transfer_us)
+suspicious  = measured_us < floor_us * (1 - tolerance)
+```
+
+Anything faster than `floor_us * (1 - tolerance)` is flagged `SUSPICIOUS_TOO_FAST` to catch dropped memory reads immediately.
+
+## 6. Low-Entropy Artifacts & Resumable Runner
+
+- `VERDICT.md`: compact Markdown table so agents read verdict lines instead of dumping megabytes of logs.
+- `EXPERIMENTS.tsv`: append-only 11-column log guarded by `ledger-lint`.
+- `closed-index`: deduplication search and `mechanism_family x case` coverage matrix.
+- `runner.py`: freezes inputs with SHA-256 into `source-manifest.json`, supports `local` and `ssh` transports, exits `75` (`DEADLINE_REACHED`) on `follow --timeout` without killing the job, and checks input immutability during `collect`.
+- `FREEZE.json` + `SHA256SUMS`: binds final source, verification artifacts, and receipts.

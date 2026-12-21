@@ -1,0 +1,10 @@
+{
+  "banned_imports": ["re", "subprocess", "urllib", "socket"],
+  "banned_attrs": ["TL_DEVICE_COMPILE_FLAGS"],
+  "banned_private_attrs": true,
+  "banned_dotted_attrs": ["torch.device"],
+  "forbid_classes": false,
+  "banned_calls": ["T.import_source", "T.call_extern"],
+  "banned_substrings": [],
+  "allow_private_attr_names": []
+}

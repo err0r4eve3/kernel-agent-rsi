@@ -6,6 +6,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -13,15 +14,17 @@ import (
 // longHorizonEngine wires the existing L1 evo population/behavior grid/PUCT and
 // L0 SQLite SlowFastPair/ExperienceEdge/Playbook primitives into long-horizon RunOptimize loops.
 type longHorizonEngine struct {
-	pop             *evo.Population
-	grid            *evo.BehaviorGrid
-	puct            evo.EntropicPUCTPolicy
-	storeDB         *store.DB
-	campaignID      string
-	archTag         string
-	lastResets      int
-	inPlateauActive bool
-	activeHint      string
+	pop                 *evo.Population
+	grid                *evo.BehaviorGrid
+	puct                evo.EntropicPUCTPolicy
+	storeDB             *store.DB
+	campaignID          string
+	archTag             string
+	waveWidth           int
+	lastResets          int
+	inPlateauActive     bool
+	activeHint          string
+	lastRecalledPairIDs []int64
 }
 
 func newLongHorizonEngine(ctx context.Context, db *store.DB, campaignID, archTag string, numIslands int) *longHorizonEngine {
@@ -174,20 +177,44 @@ func (lh *longHorizonEngine) Observe(
 	}
 
 	if lh.storeDB != nil && lh.campaignID != "" {
+		// 1. Feed back retrieval outcome for previously recalled pairs (Q1/Q2 update + 3-fail deactivation).
+		if len(lh.lastRecalledPairIDs) > 0 {
+			compiledOK := failClass != "compile"
+			gained := cand.Valid && cand.SpeedupPct > 0
+			for _, pid := range lh.lastRecalledPairIDs {
+				_ = lh.storeDB.RecordPairRetrievalOutcome(ctx, pid, compiledOK, gained)
+			}
+			lh.lastRecalledPairIDs = nil
+		}
+
+		// 2. Anti-poisoning admission check for slow-fast pairs.
 		if cand.Valid && cand.SpeedupPct > 0 {
 			diffHunk := memory.UnifiedDiff(cand.ParentID, cand.ID, parentSrc, candSrc)
 			if len(diffHunk) > 1000 {
 				diffHunk = diffHunk[:1000] + "\n...[truncated]"
 			}
-			if _, err := lh.storeDB.SaveSlowFastPair(ctx, store.SlowFastPair{
-				CampaignID:    lh.campaignID,
-				BottleneckTag: cand.Family,
-				ArchTag:       lh.archTag,
-				DiffHunk:      diffHunk,
-				SOLDelta:      cand.SpeedupPct / 100.0,
-				SpeedupPct:    cand.SpeedupPct,
-				Verified:      true,
-			}); err == nil {
+			monotone := true
+			for _, v := range cand.CaseVerdicts {
+				uv := strings.ToUpper(strings.TrimSpace(v))
+				if uv == "REGRESSION" || uv == "INCORRECT" {
+					monotone = false
+					break
+				}
+			}
+			if _, admitted, _, err := lh.storeDB.AdmitSlowFastPair(ctx, store.SlowFastPair{
+				CampaignID:        lh.campaignID,
+				BottleneckTag:     cand.Family,
+				ArchTag:           lh.archTag,
+				WaveWidth:         lh.waveWidth,
+				DiffHunk:          diffHunk,
+				SOLDelta:          cand.SpeedupPct / 100.0,
+				SpeedupPct:        cand.SpeedupPct,
+				Verified:          true,
+				MonotoneAllShapes: monotone,
+				AnomalyAudit:      cand.AnomalyAudit,
+				LibEffPct:         cand.LibEffPct,
+				RooflineRho:       cand.RooflineRho,
+			}); err == nil && admitted {
 				sum.Telemetry.SlowFastPairsSaved++
 			}
 			_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
@@ -229,24 +256,46 @@ func (lh *longHorizonEngine) Observe(
 			lh.inPlateauActive = true
 			sum.Telemetry.PlateauEscapes++
 		}
-		if lh.storeDB != nil {
-			if ctxRes, err := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
-				CampaignID:    lh.campaignID,
-				BottleneckTag: cand.Family,
-				ArchTag:       lh.archTag,
-				Scope:         "global",
-				MaxBytes:      480,
-				MaxPairs:      1,
-				MaxPitfalls:   2,
-				MaxBullets:    3,
-			}); err == nil && strings.TrimSpace(ctxRes.Rendered) != "" {
-				lh.activeHint = ctxRes.Rendered
-			}
+		mode := "q2"
+		if failClass != "" {
+			mode = "q1"
+		}
+		if hint := lh.RecallForMode(ctx, cand.Family, mode); hint != "" {
+			lh.activeHint = hint
 		}
 	} else {
 		lh.inPlateauActive = false
 		lh.activeHint = ""
 	}
+}
+
+// RecallForMode fetches hardware/wave-width gated context ranked by Q1 (feasibility/fix)
+// or Q2 (latency gain) and tracks recalled pair IDs for outcome feedback decay.
+func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode string) string {
+	if lh == nil || lh.storeDB == nil {
+		return ""
+	}
+	if mode == "" {
+		mode = "q2"
+	}
+	ctxRes, err := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
+		CampaignID:         lh.campaignID,
+		BottleneckTag:      bottleneck,
+		ArchTag:            lh.archTag,
+		WaveWidth:          lh.waveWidth,
+		RetrievalMode:      mode,
+		StrictHardwareVeto: lh.archTag != "" || lh.waveWidth > 0,
+		Scope:              "global",
+		MaxBytes:           480,
+		MaxPairs:           1,
+		MaxPitfalls:        2,
+		MaxBullets:         3,
+	})
+	if err != nil {
+		return ""
+	}
+	lh.lastRecalledPairIDs = ctxRes.PairIDs
+	return strings.TrimSpace(ctxRes.Rendered)
 }
 
 func (lh *longHorizonEngine) SelectEscapeParent(arch *Archive) *Candidate {
@@ -274,4 +323,53 @@ func (lh *longHorizonEngine) ActiveHint() string {
 		return ""
 	}
 	return lh.activeHint
+}
+
+func shouldProfileCandidateByCluster(arch *Archive, candID string, gainPct float64, diag *verify.CompilerDiagReport, k int) bool {
+	if arch == nil || len(arch.All) < k {
+		return true
+	}
+	pts := make([]profiler.ClusterBehavior5D, 0, len(arch.All)+1)
+	for _, c := range arch.All {
+		if c == nil || !c.Valid {
+			continue
+		}
+		pts = append(pts, profiler.ClusterBehavior5D{
+			ID:                   c.ID,
+			NormLatency:          1.0 - c.SpeedupPct/100.0,
+			RegsPerThread:        c.RegsPerThread,
+			OnchipSRAMBytes:      c.SMemBytes,
+			ThreadsPerBlock:      256,
+			TheoreticalOccupancy: 0.5,
+		})
+	}
+	regs, smem := 0, 0
+	if diag != nil {
+		if diag.MaxRegistersPerThread != nil {
+			regs = int(*diag.MaxRegistersPerThread)
+		}
+		for _, gr := range diag.GenericResources {
+			if int(gr.SmemBytes) > smem {
+				smem = int(gr.SmemBytes)
+			}
+		}
+	}
+	pts = append(pts, profiler.ClusterBehavior5D{
+		ID:                   candID,
+		NormLatency:          1.0 - gainPct/100.0,
+		RegsPerThread:        regs,
+		OnchipSRAMBytes:      smem,
+		ThreadsPerBlock:      256,
+		TheoreticalOccupancy: 0.5,
+	})
+	if len(pts) <= k {
+		return true
+	}
+	centroids, _ := profiler.SelectProfileCentroids(pts, k)
+	for _, cid := range centroids {
+		if cid == candID {
+			return true
+		}
+	}
+	return false
 }

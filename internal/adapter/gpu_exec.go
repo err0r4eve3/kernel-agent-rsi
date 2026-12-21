@@ -47,6 +47,15 @@ type CmdAdapterSpec struct {
 	// sanitizer_cmd inside every timing process. Off by default: a passing check is cached
 	// per (native binary, case, mode, seed, harness) and reused by later measure calls.
 	RecheckEveryMeasure bool `json:"recheck_every_measure,omitempty"`
+	// CandidateBeforeRef runs CandidatePreflightCmd (when set) before ReferenceCmd on ref cache miss,
+	// preventing candidate code from reading residual reference outputs left in device memory.
+	CandidateBeforeRef    bool     `json:"candidate_before_ref,omitempty"`
+	CandidatePreflightCmd []string `json:"candidate_preflight_cmd,omitempty"`
+	// ShiftingAllocSeed > 0 injects a deterministic 256B-aligned KARSI_ALLOC_OFFSET_BYTES per run
+	// to defeat data_ptr() address-keyed memoization caches.
+	ShiftingAllocSeed int `json:"shifting_alloc_seed,omitempty"`
+	// EnforceThreadGuard snapshots process threads before/after candidate execution via internal/probe.
+	EnforceThreadGuard bool `json:"enforce_thread_guard,omitempty"`
 }
 
 func graphReplayReps(spec CmdAdapterSpec) int {
@@ -390,9 +399,19 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		"device_index": strconv.Itoa(*deviceIndex),
 	}
 
+	allocOffsetBytes := 0
+	if spec.ShiftingAllocSeed > 0 {
+		h := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%s", spec.ShiftingAllocSeed, *caseID, *seed, srcSHA)))
+		off := int(h[0])<<8 | int(h[1])
+		// Align to 256 bytes and keep non-zero when shifting allocator is active.
+		allocOffsetBytes = ((off % 65536) + 256) &^ 255
+	}
+	vars["alloc_offset_bytes"] = strconv.Itoa(allocOffsetBytes)
+
 	env := append([]string{
 		"KARSI_CACHE_DIR=" + workCache,
 		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*deviceIndex),
+		"KARSI_ALLOC_OFFSET_BYTES=" + strconv.Itoa(allocOffsetBytes),
 	}, spec.IsolateEnv...)
 
 	// 1. Optional host resource guard before compile, then isolated compile step.
@@ -480,6 +499,35 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		unlockCompile()
 	}
 
+	// 1b. Optional candidate-before-reference preflight (anti residual-memory read) + thread guard snapshot.
+	threadsBefore := 0
+	if spec.EnforceThreadGuard {
+		if b, terr := probeReadProcessThreads(); terr == nil {
+			threadsBefore = b
+		}
+	}
+	if spec.CandidateBeforeRef && len(spec.CandidatePreflightCmd) > 0 {
+		pArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CandidatePreflightCmd, vars), vars)
+		pctx, pcancel := context.WithTimeout(context.Background(), timeout)
+		_, pErr, err := runCmdWithProcessGroup(pctx, pArgs[0], pArgs[1:], env)
+		pcancel()
+		if err != nil {
+			if spec.StructuredErrors {
+				return json.NewEncoder(stdout).Encode(MeasureResult{
+					SourceSHA256:    srcSHA,
+					NativeSignature: nativeSig,
+					Correct:         false,
+					CacheDir:        workCache,
+					CompileOK:       compileOK,
+					CompileStderr:   compileStderr,
+					CheckStderr:     boundDiag(pErr),
+					ErrorStage:      "candidate_preflight",
+				})
+			}
+			return fmt.Errorf("candidate_preflight_cmd failed: %w (stderr=%s)", err, boundDiag(pErr))
+		}
+	}
+
 	// 2. Isolated reference generation (cached atomically under flock by case/mode/seed).
 	if len(spec.ReferenceCmd) > 0 {
 		refLockPath := refOut + ".lock"
@@ -560,6 +608,17 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		if !ok {
 			correct = false
 			errorStage = "sanitizer"
+		}
+	}
+
+	if spec.EnforceThreadGuard && threadsBefore > 0 && correct {
+		if _, leaked, reason := CheckThreadCountGuard(threadsBefore); leaked {
+			correct = false
+			errorStage = "thread_guard"
+			if checkStderr != "" {
+				checkStderr += "\n"
+			}
+			checkStderr += reason
 		}
 	}
 
@@ -831,24 +890,34 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 	if timeout <= 0 {
 		timeout = DefaultAdapterTimeout
 	}
+	allocOffsetBytes := 0
+	if spec.ShiftingAllocSeed > 0 {
+		h := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s", spec.ShiftingAllocSeed, *casesStr, *seed, srcSHA)))
+		off := int(h[0])<<8 | int(h[1])
+		// Align to 256 bytes and keep non-zero when shifting allocator is active.
+		allocOffsetBytes = ((off % 65536) + 256) &^ 255
+	}
+
 	env := append([]string{
 		"KARSI_CACHE_DIR=" + workCache,
 		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*deviceIndex),
+		"KARSI_ALLOC_OFFSET_BYTES=" + strconv.Itoa(allocOffsetBytes),
 	}, spec.IsolateEnv...)
 
 	baseVars := map[string]string{
-		"spec_dir":     filepath.Dir(mustAbs(specPath)),
-		"source":       absSource,
-		"source_sha":   srcSHA,
-		"cases":        *casesStr,
-		"mode":         *mode,
-		"seed":         strconv.Itoa(*seed),
-		"cache_dir":    workCache,
-		"ref_dir":      refDir,
-		"oracle_dir":   oracleDir,
-		"samples":      strconv.Itoa(*samples),
-		"timing_mode":  *timingMode,
-		"flush_bytes":  strconv.FormatInt(*flushBytes, 10),
+		"spec_dir":           filepath.Dir(mustAbs(specPath)),
+		"source":             absSource,
+		"source_sha":         srcSHA,
+		"cases":              *casesStr,
+		"mode":               *mode,
+		"seed":               strconv.Itoa(*seed),
+		"cache_dir":          workCache,
+		"ref_dir":            refDir,
+		"oracle_dir":         oracleDir,
+		"samples":            strconv.Itoa(*samples),
+		"timing_mode":        *timingMode,
+		"flush_bytes":        strconv.FormatInt(*flushBytes, 10),
+		"alloc_offset_bytes": strconv.Itoa(allocOffsetBytes),
 		"device_index": strconv.Itoa(*deviceIndex),
 	}
 

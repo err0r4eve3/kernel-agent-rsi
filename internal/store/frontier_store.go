@@ -12,19 +12,41 @@ import (
 )
 
 // SlowFastPair stores one verified (slow -> fast) kernel slice contrast
-// distilled from AccelOpt (MLSys 2026) Optimization Memory.
+// distilled from AccelOpt (MLSys 2026) Optimization Memory with v4 anti-poisoning
+// dual-gate metadata and Q1 (feasibility) / Q2 (latency gain) Monte Carlo values.
 type SlowFastPair struct {
-	ID            int64
-	CampaignID    string
-	BottleneckTag string
-	ArchTag       string
-	BeforeSlice   string
-	AfterSlice    string
-	DiffHunk      string
-	SOLDelta      float64
-	SpeedupPct    float64
-	Verified      bool
-	CreatedAt     string
+	ID                int64
+	CampaignID        string
+	BottleneckTag     string
+	ArchTag           string
+	BeforeSlice       string
+	AfterSlice        string
+	DiffHunk          string
+	SOLDelta          float64
+	SpeedupPct        float64
+	Verified          bool
+	WaveWidth         int
+	LibEffPct         float64
+	RooflineRho       float64
+	MonotoneAllShapes bool
+	MonotoneChecked   bool // When true, AdmitSlowFastPair requires MonotoneAllShapes == true.
+	AnomalyAudit      bool // Set when >10x anomaly speedup audit triggered; blocks admission.
+	Q1Feasibility     float64
+	Q2LatencyGain     float64
+	ConsecutiveFails  int
+	Active            bool
+	CreatedAt         string
+}
+
+// SlowFastQuery configures ranked retrieval with hardware/wave-width veto and Q1/Q2 mode.
+type SlowFastQuery struct {
+	CampaignID         string
+	BottleneckTag      string
+	ArchTag            string
+	WaveWidth          int
+	StrictHardwareVeto bool
+	Mode               string // "q1" (compile/fix feasibility) | "q2" (latency gain, default)
+	Limit              int
 }
 
 // ExperienceEdge records one (bottleneck -> strategy -> outcome) edge
@@ -65,14 +87,17 @@ type PlaybookDelta struct {
 
 // ActiveContextRequest bounds KOPE-style active context assembly within a fixed byte budget.
 type ActiveContextRequest struct {
-	CampaignID    string
-	BottleneckTag string
-	ArchTag       string
-	Scope         string
-	MaxBytes      int
-	MaxPairs      int
-	MaxPitfalls   int
-	MaxBullets    int
+	CampaignID         string
+	BottleneckTag      string
+	ArchTag            string
+	WaveWidth          int
+	RetrievalMode      string // "q1" | "q2"
+	StrictHardwareVeto bool
+	Scope              string
+	MaxBytes           int
+	MaxPairs           int
+	MaxPitfalls        int
+	MaxBullets         int
 }
 
 // ActiveContextResult holds the budget-capped rendered context and recall telemetry.
@@ -80,6 +105,7 @@ type ActiveContextResult struct {
 	Rendered      string
 	BytesUsed     int
 	PairsIncluded int
+	PairIDs       []int64
 	EdgesIncluded int
 	BulletsUsed   int
 	Truncated     bool
@@ -99,15 +125,35 @@ func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error
 	if p.CreatedAt == "" {
 		p.CreatedAt = nowUTC()
 	}
+	q1 := p.Q1Feasibility
+	if q1 == 0 {
+		q1 = 0.5
+	}
+	q2 := p.Q2LatencyGain
+	if q2 == 0 {
+		q2 = 0.5
+	}
+	monotone := true
+	if p.MonotoneChecked {
+		monotone = p.MonotoneAllShapes
+	}
+	active := true
+	if p.ConsecutiveFails >= 3 {
+		active = false
+	}
 	var id int64
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 			INSERT INTO slow_fast_pairs (
 				campaign_id, bottleneck_tag, arch_tag, before_slice, after_slice,
-				diff_hunk, sol_delta, speedup_pct, verified, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				diff_hunk, sol_delta, speedup_pct, verified,
+				wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
+				q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			p.CampaignID, p.BottleneckTag, p.ArchTag, p.BeforeSlice, p.AfterSlice,
-			p.DiffHunk, p.SOLDelta, p.SpeedupPct, boolToInt(p.Verified), p.CreatedAt,
+			p.DiffHunk, p.SOLDelta, p.SpeedupPct, boolToInt(p.Verified),
+			p.WaveWidth, p.LibEffPct, p.RooflineRho, boolToInt(monotone),
+			q1, q2, p.ConsecutiveFails, boolToInt(active), p.CreatedAt,
 		)
 		if err != nil {
 			return err
@@ -118,32 +164,91 @@ func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error
 	return id, err
 }
 
-// QuerySlowFastPairs retrieves top verified slow-fast contrast pairs ranked by SOL gain.
+// AdmitSlowFastPair enforces v4 anti-poisoning gates before inserting into slow_fast_pairs:
+//   - must be verified
+//   - must not be flagged by >10x anomaly speedup audit
+//   - when monotone is checked (or MonotoneChecked=true), must be monotone across all shapes
+//   - when lib_eff_pct or roofline_rho is provided (>0), requires E_lib >= 105% and rho >= 0.40
+func (d *DB) AdmitSlowFastPair(ctx context.Context, p SlowFastPair) (int64, bool, string, error) {
+	if !p.Verified {
+		return 0, false, "unverified candidate rejected", nil
+	}
+	if p.AnomalyAudit {
+		return 0, false, "blocked by >10x anomaly speedup audit", nil
+	}
+	if !p.MonotoneAllShapes {
+		return 0, false, "not monotone across all shapes", nil
+	}
+	if p.LibEffPct > 0 || p.RooflineRho > 0 {
+		if p.LibEffPct < 105.0 {
+			return 0, false, fmt.Sprintf("lib_eff_pct %.1f%% < 105.0%%", p.LibEffPct), nil
+		}
+		if p.RooflineRho < 0.40 {
+			return 0, false, fmt.Sprintf("roofline_rho %.2f < 0.40", p.RooflineRho), nil
+		}
+	}
+	p.MonotoneChecked = true
+	p.Active = true
+	id, err := d.SaveSlowFastPair(ctx, p)
+	if err != nil {
+		return 0, false, "", err
+	}
+	return id, true, "admitted", nil
+}
+
+// QuerySlowFastPairs retrieves top active verified slow-fast contrast pairs ranked by Q2 / SOL gain.
 func (d *DB) QuerySlowFastPairs(ctx context.Context, campaignID, bottleneckTag, archTag string, limit int) ([]SlowFastPair, error) {
+	return d.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
+		CampaignID:    campaignID,
+		BottleneckTag: bottleneckTag,
+		ArchTag:       archTag,
+		Mode:          "q2",
+		Limit:         limit,
+	})
+}
+
+// QuerySlowFastPairsRanked retrieves active slow-fast pairs with optional strict
+// arch/wave-width veto and Q1 (feasibility) vs Q2 (latency gain) ranking.
+func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) ([]SlowFastPair, error) {
+	limit := qReq.Limit
 	if limit <= 0 {
 		limit = 4
 	}
-	var conds []string
+	conds := []string{"active = 1"}
 	var args []any
-	if campaignID != "" {
+	if qReq.CampaignID != "" {
 		conds = append(conds, "campaign_id = ?")
-		args = append(args, campaignID)
+		args = append(args, qReq.CampaignID)
 	}
-	if bottleneckTag != "" {
+	if qReq.BottleneckTag != "" {
 		conds = append(conds, "bottleneck_tag = ?")
-		args = append(args, bottleneckTag)
+		args = append(args, qReq.BottleneckTag)
 	}
-	if archTag != "" {
-		conds = append(conds, "(arch_tag = ? OR arch_tag = '')")
-		args = append(args, archTag)
+	if qReq.ArchTag != "" {
+		if qReq.StrictHardwareVeto {
+			conds = append(conds, "arch_tag = ?")
+		} else {
+			conds = append(conds, "(arch_tag = ? OR arch_tag = '')")
+		}
+		args = append(args, qReq.ArchTag)
+	}
+	if qReq.WaveWidth > 0 {
+		if qReq.StrictHardwareVeto {
+			conds = append(conds, "wave_width = ?")
+		} else {
+			conds = append(conds, "(wave_width = ? OR wave_width = 0)")
+		}
+		args = append(args, qReq.WaveWidth)
+	}
+	orderBy := "verified DESC, q2_latency_gain DESC, sol_delta DESC, speedup_pct DESC, id DESC"
+	if strings.EqualFold(strings.TrimSpace(qReq.Mode), "q1") {
+		orderBy = "verified DESC, q1_feasibility DESC, id DESC"
 	}
 	q := `SELECT id, campaign_id, bottleneck_tag, arch_tag, before_slice, after_slice,
-	             diff_hunk, sol_delta, speedup_pct, verified, created_at
-	      FROM slow_fast_pairs`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY verified DESC, sol_delta DESC, speedup_pct DESC, id DESC LIMIT ?"
+	             diff_hunk, sol_delta, speedup_pct, verified,
+	             wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
+	             q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
+	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy + ` LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := d.sql.QueryContext(ctx, q, args...)
@@ -154,17 +259,67 @@ func (d *DB) QuerySlowFastPairs(ctx context.Context, campaignID, bottleneckTag, 
 	var out []SlowFastPair
 	for rows.Next() {
 		var p SlowFastPair
-		var ver int
+		var ver, mono, act int
 		if err := rows.Scan(
 			&p.ID, &p.CampaignID, &p.BottleneckTag, &p.ArchTag, &p.BeforeSlice, &p.AfterSlice,
-			&p.DiffHunk, &p.SOLDelta, &p.SpeedupPct, &ver, &p.CreatedAt,
+			&p.DiffHunk, &p.SOLDelta, &p.SpeedupPct, &ver,
+			&p.WaveWidth, &p.LibEffPct, &p.RooflineRho, &mono,
+			&p.Q1Feasibility, &p.Q2LatencyGain, &p.ConsecutiveFails, &act, &p.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
 		p.Verified = ver != 0
+		p.MonotoneAllShapes = mono != 0
+		p.Active = act != 0
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// RecordPairRetrievalOutcome updates Q1/Q2 Monte Carlo values for a retrieved pair
+// and automatically deactivates it after 3 consecutive failures.
+func (d *DB) RecordPairRetrievalOutcome(ctx context.Context, pairID int64, compiledOK, gained bool) error {
+	if pairID <= 0 {
+		return nil
+	}
+	const alpha = 0.3
+	t1 := 0.0
+	if compiledOK {
+		t1 = 1.0
+	}
+	t2 := 0.0
+	if gained {
+		t2 = 1.0
+	}
+	return d.WithTx(ctx, func(conn *sql.Conn) error {
+		var q1, q2 float64
+		var fails, active int
+		err := conn.QueryRowContext(ctx,
+			`SELECT q1_feasibility, q2_latency_gain, consecutive_fails, active FROM slow_fast_pairs WHERE id = ?`,
+			pairID,
+		).Scan(&q1, &q2, &fails, &active)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		q1 = (1.0-alpha)*q1 + alpha*t1
+		q2 = (1.0-alpha)*q2 + alpha*t2
+		if compiledOK && gained {
+			fails = 0
+		} else {
+			fails++
+			if fails >= 3 {
+				active = 0
+			}
+		}
+		_, err = conn.ExecContext(ctx,
+			`UPDATE slow_fast_pairs SET q1_feasibility = ?, q2_latency_gain = ?, consecutive_fails = ?, active = ? WHERE id = ?`,
+			q1, q2, fails, active, pairID,
+		)
+		return err
+	})
 }
 
 // AddExperienceEdge appends an experience graph edge.
@@ -438,7 +593,15 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		return true
 	}
 
-	pairs, err := d.QuerySlowFastPairs(ctx, req.CampaignID, req.BottleneckTag, req.ArchTag, req.MaxPairs)
+	pairs, err := d.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
+		CampaignID:         req.CampaignID,
+		BottleneckTag:      req.BottleneckTag,
+		ArchTag:            req.ArchTag,
+		WaveWidth:          req.WaveWidth,
+		StrictHardwareVeto: req.StrictHardwareVeto,
+		Mode:               req.RetrievalMode,
+		Limit:              req.MaxPairs,
+	})
 	if err != nil {
 		return out, err
 	}
@@ -447,9 +610,10 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		if snippet == "" {
 			snippet = fmt.Sprintf("BEFORE:\n%s\nAFTER:\n%s", p.BeforeSlice, p.AfterSlice)
 		}
-		chunk := fmt.Sprintf("[SLOW->FAST %s sol_delta=%+.3f speedup=%+.1f%%]\n%s\n\n", p.BottleneckTag, p.SOLDelta, p.SpeedupPct, snippet)
+		chunk := fmt.Sprintf("[SLOW->FAST %s sol_delta=%+.3f speedup=%+.1f%% q1=%.2f q2=%.2f]\n%s\n\n", p.BottleneckTag, p.SOLDelta, p.SpeedupPct, p.Q1Feasibility, p.Q2LatencyGain, snippet)
 		if tryAppend(chunk) {
 			out.PairsIncluded++
+			out.PairIDs = append(out.PairIDs, p.ID)
 		}
 	}
 

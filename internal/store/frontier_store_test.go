@@ -110,3 +110,131 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
+	ctx := context.Background()
+	tmpPath := t.TempDir() + "/legacy_v3.db"
+
+	// 1. Seed a genuine legacy v3 database without v4 columns on slow_fast_pairs.
+	rawDB, err := Open(tmpPath)
+	if err != nil {
+		t.Fatalf("Open initial: %v", err)
+	}
+	if _, err := rawDB.Raw().Exec(`
+		DROP TABLE slow_fast_pairs;
+		CREATE TABLE slow_fast_pairs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			campaign_id TEXT NOT NULL,
+			bottleneck_tag TEXT NOT NULL,
+			arch_tag TEXT NOT NULL DEFAULT '',
+			before_slice TEXT NOT NULL,
+			after_slice TEXT NOT NULL,
+			diff_hunk TEXT NOT NULL DEFAULT '',
+			sol_delta REAL NOT NULL DEFAULT 0.0,
+			speedup_pct REAL NOT NULL DEFAULT 0.0,
+			verified INTEGER NOT NULL DEFAULT 1 CHECK (verified IN (0, 1)),
+			created_at TEXT NOT NULL
+		) STRICT;
+		INSERT INTO slow_fast_pairs (campaign_id, bottleneck_tag, arch_tag, before_slice, after_slice, sol_delta, speedup_pct, verified, created_at)
+		VALUES ('legacy', 'vec', 'cuda', 'a', 'b', 0.10, 10.0, 1, '2026-12-21T00:00:00Z');
+		PRAGMA user_version = 3;
+	`); err != nil {
+		t.Fatalf("seed legacy v3: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Re-open twice to verify idempotent v3 -> v4 migration without losing history.
+	db, err := Open(tmpPath)
+	if err != nil {
+		t.Fatalf("reopen migrated v4: %v", err)
+	}
+	defer db.Close()
+	var ver int
+	if err := db.Raw().QueryRow("PRAGMA user_version;").Scan(&ver); err != nil || ver != 4 {
+		t.Fatalf("expected user_version=4, got %d (err=%v)", ver, err)
+	}
+	leg, err := db.QuerySlowFastPairs(ctx, "legacy", "vec", "cuda", 5)
+	if err != nil || len(leg) != 1 || leg[0].Q1Feasibility != 0.5 || leg[0].Q2LatencyGain != 0.5 {
+		t.Fatalf("legacy row lost or defaults wrong: %+v (err=%v)", leg, err)
+	}
+
+	// 3. Anti-poisoning dual gate & monotonicity & >10x anomaly blocking.
+	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
+		Verified: true, MonotoneAllShapes: false,
+	}); ok {
+		t.Fatalf("expected non-monotone pair to be rejected")
+	}
+	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
+		Verified: true, MonotoneAllShapes: true, LibEffPct: 102.0, RooflineRho: 0.50,
+	}); ok {
+		t.Fatalf("expected lib_eff_pct < 105%% pair to be rejected")
+	}
+	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
+		Verified: true, MonotoneAllShapes: true, LibEffPct: 120.0, RooflineRho: 0.30,
+	}); ok {
+		t.Fatalf("expected roofline_rho < 0.40 pair to be rejected")
+	}
+	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
+		Verified: true, MonotoneAllShapes: true, AnomalyAudit: true,
+	}); ok {
+		t.Fatalf("expected >10x anomaly pair to be rejected")
+	}
+
+	// 4. Admit valid pairs with distinct arch/wave and verify strict veto + Q1/Q2 ranking.
+	idFast, ok, reason, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
+		BeforeSlice: "s1", AfterSlice: "f1", Verified: true, MonotoneAllShapes: true,
+		LibEffPct: 115.0, RooflineRho: 0.55, Q1Feasibility: 0.40, Q2LatencyGain: 0.90,
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected idFast admitted, got ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	idSafe, ok, reason, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
+		BeforeSlice: "s2", AfterSlice: "f2", Verified: true, MonotoneAllShapes: true,
+		LibEffPct: 110.0, RooflineRho: 0.45, Q1Feasibility: 0.95, Q2LatencyGain: 0.30,
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected idSafe admitted, got ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if _, ok, _, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "nvidia", WaveWidth: 32,
+		BeforeSlice: "s3", AfterSlice: "f3", Verified: true, MonotoneAllShapes: true,
+		LibEffPct: 150.0, RooflineRho: 0.80, Q1Feasibility: 0.99, Q2LatencyGain: 0.99,
+	}); err != nil || !ok {
+		t.Fatalf("expected nvidia pair admitted: %v", err)
+	}
+
+	q1List, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
+		StrictHardwareVeto: true, Mode: "q1", Limit: 5,
+	})
+	if err != nil || len(q1List) != 2 || q1List[0].ID != idSafe {
+		t.Fatalf("expected Q1 ranking [idSafe, idFast] with nvidia vetoed, got %+v (err=%v)", q1List, err)
+	}
+	q2List, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
+		StrictHardwareVeto: true, Mode: "q2", Limit: 5,
+	})
+	if err != nil || len(q2List) != 2 || q2List[0].ID != idFast {
+		t.Fatalf("expected Q2 ranking [idFast, idSafe], got %+v (err=%v)", q2List, err)
+	}
+
+	// 5. Three consecutive retrieval failures auto-deactivate the pair.
+	for i := 0; i < 3; i++ {
+		if err := db.RecordPairRetrievalOutcome(ctx, idFast, false, false); err != nil {
+			t.Fatalf("RecordPairRetrievalOutcome[%d]: %v", i, err)
+		}
+	}
+	after, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
+		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
+		StrictHardwareVeto: true, Mode: "q2", Limit: 5,
+	})
+	if err != nil || len(after) != 1 || after[0].ID != idSafe {
+		t.Fatalf("expected idFast auto-deactivated after 3 fails, got %+v (err=%v)", after, err)
+	}
+}

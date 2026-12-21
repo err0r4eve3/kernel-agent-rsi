@@ -231,6 +231,14 @@ CREATE TABLE IF NOT EXISTS slow_fast_pairs (
     sol_delta REAL NOT NULL DEFAULT 0.0,
     speedup_pct REAL NOT NULL DEFAULT 0.0,
     verified INTEGER NOT NULL DEFAULT 1 CHECK (verified IN (0, 1)),
+    wave_width INTEGER NOT NULL DEFAULT 0,
+    lib_eff_pct REAL NOT NULL DEFAULT 0.0,
+    roofline_rho REAL NOT NULL DEFAULT 0.0,
+    monotone_all_shapes INTEGER NOT NULL DEFAULT 1 CHECK (monotone_all_shapes IN (0, 1)),
+    q1_feasibility REAL NOT NULL DEFAULT 0.5,
+    q2_latency_gain REAL NOT NULL DEFAULT 0.5,
+    consecutive_fails INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at TEXT NOT NULL
 ) STRICT;
 

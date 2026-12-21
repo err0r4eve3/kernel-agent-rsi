@@ -207,3 +207,31 @@ func CheckHost(cfg HostConfig) Report {
 	rep.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	return rep
 }
+
+// ReadProcessThreads reads the current process thread count (Linux /proc/self/status
+// `Threads:` line, with KARSI_MOCK_PROCESS_THREADS override for tests).
+func ReadProcessThreads() (int, error) {
+	if raw := strings.TrimSpace(os.Getenv("KARSI_MOCK_PROCESS_THREADS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, fmt.Errorf("invalid KARSI_MOCK_PROCESS_THREADS=%q: %w", raw, err)
+		}
+		return v, nil
+	}
+	if runtime.GOOS == "linux" {
+		b, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			return 0, err
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "Threads:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					return strconv.Atoi(fields[1])
+				}
+			}
+		}
+		return 0, fmt.Errorf("Threads field not found in /proc/self/status")
+	}
+	return runtime.NumGoroutine(), nil
+}

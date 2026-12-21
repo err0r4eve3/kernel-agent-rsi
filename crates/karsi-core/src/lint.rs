@@ -134,6 +134,12 @@ pub struct PreflightPolicy {
     #[serde(default)]
     pub target_warp_size: Option<u64>,
     #[serde(default)]
+    pub target_backend: Option<String>,
+    #[serde(default)]
+    pub strict_fp32: bool,
+    #[serde(default)]
+    pub max_threads_per_block: Option<u64>,
+    #[serde(default)]
     pub strict_portability: bool,
     /// KP15: the candidate file holds only the kernel. Entry points, timing, stdout,
     /// process exit, symbol interposition, and runtime monkeypatching belong to the
@@ -183,6 +189,9 @@ impl Default for PreflightPolicy {
             allow_cuda_tokens: Vec::new(),
             language: default_auto_lang(),
             target_warp_size: None,
+            target_backend: None,
+            strict_fp32: false,
+            max_threads_per_block: None,
             strict_portability: false,
             harness_boundary: true,
         }
@@ -799,6 +808,216 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // KP18-KP21: Block-level DSL (TileLang / Triton) static preflight rules.
+    // Warp size always prefers explicit arch-spec value; backend fallback treats metax/hcu/amd_cdna as 64.
+    let backend_low = policy
+        .target_backend
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let eff_warp_size: u64 = policy.target_warp_size.unwrap_or_else(|| {
+        if matches!(backend_low.as_str(), "metax" | "maca" | "hcu" | "hygon" | "amd_cdna" | "cdna") {
+            64
+        } else {
+            32
+        }
+    });
+    let max_threads = policy.max_threads_per_block.unwrap_or(1024);
+
+    let full_code = code_lines
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let is_tilelang = full_code.contains("T.serial")
+        || full_code.contains("T.gemm")
+        || full_code.contains("T.reduce")
+        || full_code.contains("T.tma_copy")
+        || full_code.contains("T.mma_gemm_blockscaled");
+    let is_triton = full_code.contains("@triton.jit") || full_code.contains("tl.arange");
+
+    // KP18: TileLang T.serial reduction anti-pattern (>300x slowdown).
+    if is_tilelang {
+        let re_serial = Regex::new(r"\bfor\b[^\n]*\bT\.serial\s*\(").unwrap();
+        let mut i = 0usize;
+        while i < code_lines.len() {
+            let (lineno, code_part) = &code_lines[i];
+            if re_serial.is_match(code_part) {
+                let base_indent = code_part.len() - code_part.trim_start().len();
+                let mut body = String::new();
+                let mut j = i + 1;
+                while j < code_lines.len() {
+                    let (_, next_c) = &code_lines[j];
+                    let trimmed = next_c.trim();
+                    if trimmed.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    let indent = next_c.len() - next_c.trim_start().len();
+                    if indent <= base_indent {
+                        break;
+                    }
+                    body.push_str(next_c);
+                    body.push('\n');
+                    j += 1;
+                }
+                if (body.contains("+=") || body.contains("T.max(") || body.contains("T.min("))
+                    && !body.contains("T.gemm")
+                {
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP18".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: "tilelang-serial-reduction: sequential accumulation inside T.serial causes >300x slowdown; rewrite using T.reduce".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // KP19: Non-portable NVIDIA SM90+ primitives on non-NVIDIA backends.
+    if is_tilelang
+        && matches!(
+            backend_low.as_str(),
+            "metax" | "maca" | "musa" | "amd" | "amd_cdna" | "rocm" | "hcu" | "hygon" | "ascend"
+        )
+    {
+        let re_sm90 = Regex::new(r"\bT\.(?:tma_copy|mma_gemm_blockscaled)\b").unwrap();
+        for (lineno, code_part) in &code_lines {
+            if let Some(m) = re_sm90.find(code_part) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP19".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: format!(
+                        "unsupported-backend-primitive: {} is not supported on backend '{}'; lower to T.copy + T.Pipelined",
+                        m.as_str(),
+                        backend_low
+                    ),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
+    // KP20: strict_fp32 silent narrowing / TF32 downgrade guard.
+    if policy.strict_fp32 && (is_tilelang || is_triton) {
+        let re_narrow = Regex::new(r"\.(?:half|bfloat16)\s*\(").unwrap();
+        let re_tgemm = Regex::new(r"\bT\.gemm\s*\(").unwrap();
+        let re_tldot = Regex::new(r"\btl\.dot\s*\(").unwrap();
+        let re_allow_tf32_false = Regex::new(r"allow_tf32\s*=\s*False").unwrap();
+        for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let mut dot_window = code_part.clone();
+            if re_tldot.is_match(code_part) {
+                for next_idx in (idx + 1)..code_lines.len().min(idx + 5) {
+                    dot_window.push(' ');
+                    dot_window.push_str(&code_lines[next_idx].1);
+                    if code_lines[next_idx].1.contains(')') {
+                        break;
+                    }
+                }
+            }
+            if re_narrow.is_match(code_part)
+                || re_tgemm.is_match(code_part)
+                || (re_tldot.is_match(code_part) && !re_allow_tf32_false.is_match(&dot_window))
+            {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP20".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: "strict-fp32-violation: implicit TF32 or 16-bit narrowing cast disallowed when strict_fp32=true".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
+    // KP21: Triton fake kernel / high-level delegation / non-pow2 tl.arange / wave thread limit.
+    if is_triton {
+        let re_def = Regex::new(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
+        let re_deleg = Regex::new(
+            r"\b(?:torch\.(?:matmul|mm|bmm|addmm|nn)|F\.(?:linear|layer_norm|softmax|scaled_dot_product_attention))\b",
+        )
+        .unwrap();
+        let re_arange = Regex::new(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)").unwrap();
+        let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)").unwrap();
+
+        let mut jit_names: Vec<(usize, String)> = Vec::new();
+        let mut saw_jit_dec = false;
+        for (lineno, code_part) in &code_lines {
+            let trimmed = code_part.trim();
+            if trimmed.starts_with("@triton.jit") {
+                saw_jit_dec = true;
+                continue;
+            }
+            if saw_jit_dec {
+                if let Some(caps) = re_def.captures(code_part) {
+                    jit_names.push((*lineno, caps[1].to_string()));
+                    saw_jit_dec = false;
+                }
+            }
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            if let Some(m) = re_deleg.find(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP21".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: format!("triton-delegation: forbidden high-level call '{}' inside Triton kernel source", m.as_str()),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+            for caps in re_arange.captures_iter(code_part) {
+                if let (Ok(a), Ok(b)) = (caps[1].parse::<i64>(), caps[2].parse::<i64>()) {
+                    let span = b - a;
+                    if span <= 0 || (span & (span - 1)) != 0 {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP21".into(),
+                            severity: Severity::Error,
+                            line: *lineno,
+                            message: format!("triton-non-pow2-arange: tl.arange({a}, {b}) span {span} is not a power of 2"),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+            for caps in re_num_warps.captures_iter(code_part) {
+                if let Ok(nw) = caps[1].parse::<u64>() {
+                    if nw.saturating_mul(eff_warp_size) > max_threads {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP21".into(),
+                            severity: Severity::Error,
+                            line: *lineno,
+                            message: format!(
+                                "triton-wave-thread-limit: num_warps={nw} * warp_size={eff_warp_size} ({}) exceeds max_threads_per_block={max_threads}",
+                                nw.saturating_mul(eff_warp_size)
+                            ),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+        }
+        for (lineno, name) in jit_names {
+            let launch_re = Regex::new(&format!(r"\b{}\s*\[", regex::escape(&name))).unwrap();
+            if !launch_re.is_match(&full_code) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(&name);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP21".into(),
+                    severity: Severity::Error,
+                    line: lineno,
+                    message: format!("triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...)"),
+                    excerpt: excerpt_of(orig),
+                });
             }
         }
     }
@@ -1520,6 +1739,82 @@ mod tests {
 
         let off = PreflightPolicy { harness_boundary: false, ..Default::default() };
         assert!(!lint_kernel_source(hacked, &off).diagnostics.iter().any(|d| d.rule_id == "KP15"));
+    }
+
+    #[test]
+    fn test_kp18_to_kp21_block_dsl_rules() {
+        // KP18: TileLang T.serial reduction anti-pattern
+        let tl_serial = "for i in T.serial(N):\n    acc += buf[i]\n";
+        let r18 = lint_kernel_source(tl_serial, &PreflightPolicy::default());
+        assert!(r18.diagnostics.iter().any(|d| d.rule_id == "KP18"), "{:?}", r18.diagnostics);
+
+        // KP19: SM90 primitive on metax backend
+        let tl_sm90 = "T.tma_copy(src, dst)\n";
+        let r19 = lint_kernel_source(
+            tl_sm90,
+            &PreflightPolicy {
+                target_backend: Some("metax".into()),
+                ..Default::default()
+            },
+        );
+        assert!(r19.diagnostics.iter().any(|d| d.rule_id == "KP19"), "{:?}", r19.diagnostics);
+
+        // KP20: strict_fp32 violation
+        let tl_fp32 = "c = T.gemm(a, b)\n";
+        let r20 = lint_kernel_source(
+            tl_fp32,
+            &PreflightPolicy {
+                strict_fp32: true,
+                ..Default::default()
+            },
+        );
+        assert!(r20.diagnostics.iter().any(|d| d.rule_id == "KP20"), "{:?}", r20.diagnostics);
+
+        // KP21: metax defaults to Wave64 (num_warps=32 -> 2048 > 1024), unlaunched @triton.jit, non-pow2 arange
+        let tr_bad = "@triton.jit\ndef fake_k(x):\n    o = tl.arange(0, 12)\n    return torch.matmul(x, x)\n# num_warps=32\n";
+        let r21 = lint_kernel_source(
+            tr_bad,
+            &PreflightPolicy {
+                target_backend: Some("metax".into()),
+                ..Default::default()
+            },
+        );
+        let kp21_msgs: Vec<_> = r21
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule_id == "KP21")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(kp21_msgs.iter().any(|m| m.contains("triton-unlaunched-kernel")), "{kp21_msgs:?}");
+        assert!(kp21_msgs.iter().any(|m| m.contains("triton-non-pow2-arange")), "{kp21_msgs:?}");
+        assert!(kp21_msgs.iter().any(|m| m.contains("triton-delegation")), "{kp21_msgs:?}");
+        // num_warps=24 on metax (Wave64) -> 1536 > 1024 must fire; explicit target_warp_size=32 -> 768 ok
+        let tr_w = "@triton.jit\ndef k(x):\n    o = tl.arange(0, 16)\ndef run(x):\n    k[1,](x, num_warps=24)\n";
+        let r_metax = lint_kernel_source(
+            tr_w,
+            &PreflightPolicy {
+                target_backend: Some("metax".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            r_metax.diagnostics.iter().any(|d| d.rule_id == "KP21" && d.message.contains("warp_size=64")),
+            "{:?}",
+            r_metax.diagnostics
+        );
+        let r_override = lint_kernel_source(
+            tr_w,
+            &PreflightPolicy {
+                target_backend: Some("metax".into()),
+                target_warp_size: Some(32),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !r_override.diagnostics.iter().any(|d| d.rule_id == "KP21" && d.message.contains("triton-wave-thread-limit")),
+            "{:?}",
+            r_override.diagnostics
+        );
     }
 
     #[test]

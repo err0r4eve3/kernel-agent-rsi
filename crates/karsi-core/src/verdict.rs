@@ -68,6 +68,14 @@ pub struct VerdictOptions {
     /// 0 or 1 leaves `sigma_mult` unchanged.
     #[serde(default)]
     pub fwer_comparisons: usize,
+    /// Threshold above which a confirmed GAIN sets `anomaly_speedup_audit = true`
+    /// without altering the GAIN verdict (<= 0 disables).
+    #[serde(default = "default_anomaly_speedup")]
+    pub anomaly_speedup_threshold: f64,
+}
+
+fn default_anomaly_speedup() -> f64 {
+    10.0
 }
 
 fn default_floor_pct() -> f64 {
@@ -89,6 +97,7 @@ impl Default for VerdictOptions {
             expected_flush_bytes: None,
             allow_identical_cases: Vec::new(),
             fwer_comparisons: 0,
+            anomaly_speedup_threshold: default_anomaly_speedup(),
         }
     }
 }
@@ -167,6 +176,8 @@ pub struct VerdictResult {
     pub candidate_us: Option<f64>,
     pub reasons: Vec<String>,
     pub pair_reductions_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anomaly_speedup_audit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +564,19 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
                 opts.fwer_comparisons
             ));
         }
+        let mut anomaly_speedup_audit = false;
+        if verdict == Verdict::Gain && opts.anomaly_speedup_threshold > 0.0 {
+            if let (Some(c), Some(d)) = (ctrl_us, cand_us) {
+                if d > 0.0 && c / d > opts.anomaly_speedup_threshold {
+                    anomaly_speedup_audit = true;
+                    reasons.push(format!(
+                        "anomaly_speedup_audit: speedup {:.2}x exceeds {:.2}x threshold",
+                        c / d,
+                        opts.anomaly_speedup_threshold
+                    ));
+                }
+            }
+        }
         VerdictResult {
             case: row.case.clone(),
             verdict,
@@ -563,6 +587,7 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
             candidate_us: cand_us,
             reasons,
             pair_reductions_pct: reductions.clone(),
+            anomaly_speedup_audit,
         }
     };
 
@@ -1210,5 +1235,30 @@ mod tests {
         );
         assert_eq!(fwer.verdict, Verdict::Inconclusive, "expected INCONCLUSIVE at m=20: {fwer:?}");
         assert!(fwer.reasons.iter().any(|r| r.contains("FWER Bonferroni")));
+    }
+
+    #[test]
+    fn test_anomaly_speedup_audit_flag_preserves_gain() {
+        let mut row = base_row();
+        row.pairs_us = Some(vec![
+            json!([120.0, 10.0]),
+            json!([120.0, 10.0]),
+            json!([120.0, 10.0]),
+            json!([120.0, 10.0]),
+        ]);
+        let res = evaluate_case(&row, &VerdictOptions::default());
+        assert_eq!(res.verdict, Verdict::Gain);
+        assert!(res.anomaly_speedup_audit);
+        assert!(res.reasons.iter().any(|r| r.contains("anomaly_speedup_audit")));
+
+        let normal = evaluate_case(
+            &row,
+            &VerdictOptions {
+                anomaly_speedup_threshold: 20.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(normal.verdict, Verdict::Gain);
+        assert!(!normal.anomaly_speedup_audit);
     }
 }

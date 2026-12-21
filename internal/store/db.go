@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -82,11 +82,64 @@ func Open(path string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrateToV4(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v4: %w", err)
+	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("set user_version: %w", err)
 	}
 	return &DB{sql: sqlDB, path: path}, nil
+}
+
+// migrateToV4 idempotently adds v4 anti-poisoning and Q1/Q2 columns to existing v2/v3
+// slow_fast_pairs tables without losing historical rows.
+func migrateToV4(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query(`PRAGMA table_info(slow_fast_pairs);`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{"wave_width", "INTEGER NOT NULL DEFAULT 0"},
+		{"lib_eff_pct", "REAL NOT NULL DEFAULT 0.0"},
+		{"roofline_rho", "REAL NOT NULL DEFAULT 0.0"},
+		{"monotone_all_shapes", "INTEGER NOT NULL DEFAULT 1 CHECK (monotone_all_shapes IN (0, 1))"},
+		{"q1_feasibility", "REAL NOT NULL DEFAULT 0.5"},
+		{"q2_latency_gain", "REAL NOT NULL DEFAULT 0.5"},
+		{"consecutive_fails", "INTEGER NOT NULL DEFAULT 0"},
+		{"active", "INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))"},
+	}
+	for _, a := range additions {
+		if cols[a.name] {
+			continue
+		}
+		if _, err := sqlDB.Exec("ALTER TABLE slow_fast_pairs ADD COLUMN " + a.name + " " + a.ddl + ";"); err != nil {
+			return fmt.Errorf("add column %s: %w", a.name, err)
+		}
+	}
+	return nil
 }
 
 // Path returns the filesystem path (or ":memory:") of this database.

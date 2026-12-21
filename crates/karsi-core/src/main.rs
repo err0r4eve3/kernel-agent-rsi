@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use karsi_core::diag::{
-    amdahl_rank, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput,
+    amdahl_rank, diagnose_lowered_ir, parse_compiler_diag, parse_ptxas_output,
+    parse_sanitizer_output, AmdahlOpInput,
 };
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
 use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
@@ -133,6 +134,12 @@ enum Cmd {
         stderr_file: PathBuf,
         #[arg(long, default_value_t = 8)]
         max_errors: usize,
+    },
+    /// Static counter-free diagnosis of lowered IR (PTX, LLVM IR, TTGIR).
+    IrDiag {
+        ir_file: PathBuf,
+        #[arg(long)]
+        format: Option<String>,
     },
     /// Analytical FlashMLA / FlashAttention / sparse attention Roofline and byte-floor check.
     AttentionRoofline {
@@ -356,6 +363,11 @@ fn run() -> Result<u8, String> {
             let rep = parse_compiler_diag(&read_text(&stderr_file)?, max_errors);
             print_json(&rep)?;
             Ok(if rep.total_errors > 0 || rep.has_spills { 1 } else { 0 })
+        }
+        Cmd::IrDiag { ir_file, format } => {
+            let rep = diagnose_lowered_ir(&read_text(&ir_file)?, format.as_deref());
+            print_json(&rep)?;
+            Ok(0)
         }
         Cmd::AttentionRoofline {
             workload_json,

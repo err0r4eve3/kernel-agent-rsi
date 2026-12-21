@@ -41,6 +41,11 @@ type Candidate struct {
 	Visits          int             `json:"visits"`
 	TotalValue      float64         `json:"total_value"`
 	Valid           bool            `json:"valid"`
+	AnomalyAudit    bool            `json:"anomaly_audit,omitempty"`
+	LibEffPct       float64         `json:"lib_eff_pct,omitempty"`
+	RooflineRho     float64         `json:"roofline_rho,omitempty"`
+	RegsPerThread   int             `json:"regs_per_thread,omitempty"`
+	SMemBytes       int             `json:"smem_bytes,omitempty"`
 	// Confirmed is set by the post-loop champion re-test (nil = not re-tested).
 	Confirmed      *bool    `json:"confirmed,omitempty"`
 	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`

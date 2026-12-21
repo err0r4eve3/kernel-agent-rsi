@@ -332,6 +332,9 @@ type PreflightPolicy struct {
 	AllowCUDATokens       []string `json:"allow_cuda_tokens,omitempty"`
 	Language              string   `json:"language,omitempty"`
 	TargetWarpSize        *uint64  `json:"target_warp_size,omitempty"`
+	TargetBackend         string   `json:"target_backend,omitempty"`
+	StrictFP32            bool     `json:"strict_fp32,omitempty"`
+	MaxThreadsPerBlock    *uint64  `json:"max_threads_per_block,omitempty"`
 	StrictPortability     bool     `json:"strict_portability,omitempty"`
 	// HarnessBoundary toggles KP15 (default on when nil).
 	HarnessBoundary *bool `json:"harness_boundary,omitempty"`
@@ -352,20 +355,22 @@ type VerdictOptions struct {
 	SigmaMult           float64 `json:"sigma_mult,omitempty"`
 	MinPairs            int     `json:"min_pairs,omitempty"`
 	ExpectedFlushBytes  *int64  `json:"expected_flush_bytes,omitempty"`
-	AllowIdenticalCases []any   `json:"allow_identical_cases,omitempty"`
-	FWERComparisons     int     `json:"fwer_comparisons,omitempty"`
+	AllowIdenticalCases     []any   `json:"allow_identical_cases,omitempty"`
+	FWERComparisons         int     `json:"fwer_comparisons,omitempty"`
+	AnomalySpeedupThreshold float64 `json:"anomaly_speedup_threshold,omitempty"`
 }
 
 type VerdictResult struct {
-	Case              any       `json:"case"`
-	Verdict           string    `json:"verdict"`
-	MeanReductionPct  *float64  `json:"mean_reduction_pct"`
-	MarginPct         *float64  `json:"margin_pct"`
-	NPairs            int       `json:"n_pairs"`
-	ControlUs         *float64  `json:"control_us"`
-	CandidateUs       *float64  `json:"candidate_us"`
-	Reasons           []string  `json:"reasons"`
-	PairReductionsPct []float64 `json:"pair_reductions_pct"`
+	Case                any       `json:"case"`
+	Verdict             string    `json:"verdict"`
+	MeanReductionPct    *float64  `json:"mean_reduction_pct"`
+	MarginPct           *float64  `json:"margin_pct"`
+	NPairs              int       `json:"n_pairs"`
+	ControlUs           *float64  `json:"control_us"`
+	CandidateUs         *float64  `json:"candidate_us"`
+	Reasons             []string  `json:"reasons"`
+	PairReductionsPct   []float64 `json:"pair_reductions_pct"`
+	AnomalySpeedupAudit bool      `json:"anomaly_speedup_audit,omitempty"`
 }
 
 type VerdictResponse struct {
@@ -976,5 +981,32 @@ type NumericalDiagReport struct {
 func (c *Client) DiagnoseNumerical(req NumericalDiagRequest) (NumericalDiagReport, error) {
 	var out NumericalDiagReport
 	err := c.Call("diagnose_numerical", req, &out)
+	return out, err
+}
+
+// IrDiagReport summarizes counter-free static diagnosis of lowered IR (PTX/LLVM/TTGIR).
+type IrDiagReport struct {
+	Format           string   `json:"format"`
+	TotalOps         int      `json:"total_ops"`
+	SyncBarrierCount int      `json:"sync_barrier_count"`
+	MinVecLoadBits   *uint32  `json:"min_vec_load_bits,omitempty"`
+	MaxVecLoadBits   *uint32  `json:"max_vec_load_bits,omitempty"`
+	ScalarOpCount    int      `json:"scalar_op_count"`
+	ScalarOpRatio    float64  `json:"scalar_op_ratio"`
+	SpillOpCount     int      `json:"spill_op_count"`
+	DominantBound    string   `json:"dominant_bound"`
+	Summary          string   `json:"summary"`
+	Hints            []string `json:"hints"`
+}
+
+func (c *Client) DiagnoseIR(irText, formatHint string) (IrDiagReport, error) {
+	payload := map[string]any{
+		"ir_text": irText,
+	}
+	if formatHint != "" {
+		payload["format_hint"] = formatHint
+	}
+	var out IrDiagReport
+	err := c.Call("diagnose_ir", payload, &out)
 	return out, err
 }

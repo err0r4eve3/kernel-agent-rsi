@@ -257,11 +257,21 @@ func cmdLint(args []string) error {
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
 	root := fs.String("root", ".karsi-memory", "memory store root")
+	dbPath := fs.String("db", ".karsi-store.db", "SQLite store path (for rewind-import)")
+	campaign := fs.String("campaign", "rewind", "campaign ID (for rewind-import)")
+	bottleneck := fs.String("bottleneck", "", "bottleneck tag (for rewind-import)")
+	archTag := fs.String("arch", "", "architecture tag (for rewind-import)")
+	waveWidth := fs.Int("wave-width", 0, "wave width 32 or 64 (for rewind-import)")
+	beforeFile := fs.String("before", "", "slow kernel file (for rewind-import)")
+	afterFile := fs.String("after", "", "fast kernel file (for rewind-import)")
+	speedupPct := fs.Float64("speedup-pct", 0, "measured speedup pct (for rewind-import)")
+	libEffPct := fs.Float64("lib-eff-pct", 0, "relative efficiency pct vs library baseline (for rewind-import)")
+	rooflineRho := fs.Float64("roofline-rho", 0, "roofline utilization rho (for rewind-import)")
 	id := fs.String("id", "", "episode ID")
 	idB := fs.String("id-b", "", "second episode ID for diff")
 	family := fs.String("family", "", "mechanism family")
@@ -284,6 +294,50 @@ func cmdMemory(args []string) error {
 	splitLeakageSafe := fs.Bool("split-leakage-safe", false, "deterministic parent-hash train/val split")
 	valRatio := fs.Float64("val-ratio", 0.2, "validation ratio for --split-leakage-safe")
 	_ = fs.Parse(args[1:])
+
+	if sub == "rewind-import" {
+		if *bottleneck == "" || *beforeFile == "" || *afterFile == "" {
+			return fmt.Errorf("--bottleneck, --before, and --after are required for memory rewind-import")
+		}
+		beforeRaw, err := os.ReadFile(*beforeFile)
+		if err != nil {
+			return err
+		}
+		afterRaw, err := os.ReadFile(*afterFile)
+		if err != nil {
+			return err
+		}
+		diffHunk := memory.UnifiedDiff("slow", "fast", string(beforeRaw), string(afterRaw))
+		db, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		pairID, admitted, reason, err := db.AdmitSlowFastPair(context.Background(), store.SlowFastPair{
+			CampaignID:        *campaign,
+			BottleneckTag:     *bottleneck,
+			ArchTag:           *archTag,
+			WaveWidth:         *waveWidth,
+			BeforeSlice:       string(beforeRaw),
+			AfterSlice:        string(afterRaw),
+			DiffHunk:          diffHunk,
+			SOLDelta:          *speedupPct / 100.0,
+			SpeedupPct:        *speedupPct,
+			Verified:          true,
+			MonotoneAllShapes: true,
+			LibEffPct:         *libEffPct,
+			RooflineRho:       *rooflineRho,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"id":       pairID,
+			"admitted": admitted,
+			"reason":   reason,
+			"campaign": *campaign,
+		})
+	}
 
 	c, err := verify.NewClient("")
 	if err != nil {
@@ -663,11 +717,12 @@ func parseCaseWeights(s string) (map[int]float64, error) {
 
 func cmdDiag(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical> [flags]")
+		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical|ir> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)
-	file := fs.String("file", "", "compiler, sanitizer, or check log path")
+	file := fs.String("file", "", "compiler, sanitizer, IR, or check log path")
+	irFormat := fs.String("format", "auto", "IR format hint: auto|ptx|llvm|ttgir (for diag ir)")
 	ctrlLog := fs.String("control-log", "", "control compiler log path (for resource-diff)")
 	candLog := fs.String("candidate-log", "", "candidate compiler log path (for resource-diff)")
 	archSpecPath := fs.String("arch-spec", "", "optional arch-spec JSON path (for resource-diff)")
@@ -755,6 +810,12 @@ func cmdDiag(args []string) error {
 			CheckStderr:    string(raw),
 			TargetWarpSize: wp,
 		})
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "ir":
+		rep, err := c.DiagnoseIR(string(raw), *irFormat)
 		if err != nil {
 			return err
 		}

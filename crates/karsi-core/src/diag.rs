@@ -862,6 +862,197 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
     }
 }
 
+/// Counter-free static diagnosis for lowered IR (PTX, LLVM IR, TTGIR/MLIR).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrDiagReport {
+    pub format: String,
+    pub total_ops: usize,
+    pub sync_barrier_count: usize,
+    pub min_vec_load_bits: Option<u32>,
+    pub max_vec_load_bits: Option<u32>,
+    pub scalar_op_count: usize,
+    pub scalar_op_ratio: f64,
+    pub spill_op_count: usize,
+    pub dominant_bound: String,
+    pub summary: String,
+    pub hints: Vec<String>,
+}
+
+fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
+    if let Some(h) = hint.map(|s| s.trim().to_ascii_lowercase()) {
+        if !h.is_empty() && h != "auto" {
+            return h;
+        }
+    }
+    if ir_text.contains(".visible .entry") || ir_text.contains("ld.global") || ir_text.contains("bar.sync") {
+        "ptx".into()
+    } else if ir_text.contains("tt.load") || ir_text.contains("tt.store") || ir_text.contains("triton_gpu") {
+        "ttgir".into()
+    } else {
+        "llvm".into()
+    }
+}
+
+pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagReport {
+    let format = detect_ir_format(ir_text, format_hint);
+    let re_llvm_vec = Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
+    let re_ptx_ld = Regex::new(r"\bld\.global(?:\.[a-z0-9]+)*").unwrap();
+
+    let mut total_ops = 0usize;
+    let mut sync_barrier_count = 0usize;
+    let mut scalar_op_count = 0usize;
+    let mut spill_op_count = 0usize;
+    let mut min_vec_bits: Option<u32> = None;
+    let mut max_vec_bits: Option<u32> = None;
+
+    let mut record_bits = |bits: u32| {
+        min_vec_bits = Some(min_vec_bits.map_or(bits, |m| m.min(bits)));
+        max_vec_bits = Some(max_vec_bits.map_or(bits, |m| m.max(bits)));
+    };
+
+    for raw in ir_text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("//")
+            || line.starts_with(';')
+            || line.starts_with('.')
+            || line.starts_with('}')
+            || line.starts_with('{')
+            || line.ends_with(':')
+            || line.starts_with("define ")
+            || line.starts_with("declare ")
+            || line.starts_with("func.func")
+        {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        total_ops += 1;
+
+        if format == "ptx" {
+            if low.contains("bar.sync") || low.contains("barrier.sync") || low.contains("membar") {
+                sync_barrier_count += 1;
+            }
+            if low.contains("ld.local") || low.contains("st.local") {
+                spill_op_count += 1;
+            }
+            if let Some(m) = re_ptx_ld.find(&low) {
+                let tok = m.as_str();
+                let elem_bits: u32 = if tok.contains("64") {
+                    64
+                } else if tok.contains("16") {
+                    16
+                } else if tok.contains(".u8") || tok.contains(".s8") || tok.contains(".b8") {
+                    8
+                } else {
+                    32
+                };
+                let vec: u32 = if tok.contains(".v4") {
+                    4
+                } else if tok.contains(".v2") {
+                    2
+                } else {
+                    1
+                };
+                record_bits(elem_bits * vec);
+            }
+            if low.starts_with("add.s32")
+                || low.starts_with("add.u32")
+                || low.starts_with("mad.lo")
+                || low.starts_with("mul.lo")
+                || low.starts_with("shl.")
+                || low.starts_with("shr.")
+                || low.starts_with("setp.")
+                || low.starts_with("selp.")
+                || low.starts_with("bra ")
+            {
+                scalar_op_count += 1;
+            }
+        } else {
+            if low.contains("s.barrier")
+                || low.contains("syncthreads")
+                || low.contains("gpu.barrier")
+                || low.contains("fence ")
+                || low.contains("set_cross_flag")
+                || low.contains("wait_cross_flag")
+            {
+                sync_barrier_count += 1;
+            }
+            if low.contains("alloca ") && (low.contains("spill") || low.contains("addrspace(5)")) {
+                spill_op_count += 1;
+            }
+            if low.contains("load ") || low.contains("tt.load") {
+                if let Some(caps) = re_llvm_vec.captures(&low) {
+                    if let Ok(n) = caps[1].parse::<u32>() {
+                        let eb: u32 = match &caps[2] {
+                            "double" | "i64" => 64,
+                            "float" | "i32" => 32,
+                            "half" | "bfloat" | "i16" => 16,
+                            _ => 8,
+                        };
+                        record_bits(n * eb);
+                    }
+                } else if low.contains("load float") || low.contains("load i32") {
+                    record_bits(32);
+                } else if low.contains("load half") || low.contains("load i16") {
+                    record_bits(16);
+                }
+            }
+            if low.contains(" add i32")
+                || low.contains(" add i64")
+                || low.contains(" mul i32")
+                || low.contains(" icmp ")
+                || low.contains("getelementptr")
+                || low.contains("arith.addi")
+                || low.contains("arith.muli")
+                || low.contains("arith.cmpi")
+            {
+                scalar_op_count += 1;
+            }
+        }
+    }
+
+    let scalar_op_ratio = if total_ops > 0 {
+        scalar_op_count as f64 / total_ops as f64
+    } else {
+        0.0
+    };
+
+    let mut hints = Vec::new();
+    let dominant_bound = if spill_op_count > 0 {
+        hints.push("Reduce tile size / live register pressure or split accumulators to eliminate local spills.".into());
+        "REGISTER_OR_SRAM_SPILL"
+    } else if sync_barrier_count >= 8 || scalar_op_ratio > 0.25 {
+        hints.push("Hoist scalar index math, fuse reductions, and reduce barriers/cross-flags.".into());
+        "SYNC_OR_SCALAR_STALL"
+    } else if min_vec_bits.unwrap_or(128) < 128 {
+        hints.push("Widen global loads to 128-bit vectorized transactions (e.g., v4.b32 / float4 / <4 x float>).".into());
+        "MEM_UNCOALESCED_LATENCY"
+    } else {
+        "HEALTHY"
+    }
+    .to_string();
+
+    let summary = format!(
+        "ir({format}): bound={dominant_bound} ops={total_ops} spills={spill_op_count} barriers={sync_barrier_count} scalar_ratio={:.2} min_vec_bits={}",
+        scalar_op_ratio,
+        min_vec_bits.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into())
+    );
+
+    IrDiagReport {
+        format,
+        total_ops,
+        sync_barrier_count,
+        min_vec_load_bits: min_vec_bits,
+        max_vec_load_bits: max_vec_bits,
+        scalar_op_count,
+        scalar_op_ratio,
+        spill_op_count,
+        dominant_bound,
+        summary,
+        hints,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,5 +1240,62 @@ VGPR: 144, SGPR: 48, LDS: 32768 bytes, Scratch: 64
             ..Default::default()
         });
         assert_eq!(r_warp.category, "WARP_OR_SPLIT_REDUCTION_ERROR");
+    }
+
+    #[test]
+    fn test_diagnose_lowered_ir_ptx_and_llvm() {
+        let ptx_scalar = r#"
+.visible .entry k() {
+  ld.local.f32 %f1, [%rd1];
+  ld.global.b32 %r1, [%rd2];
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  bar.sync 0;
+  add.s32 %r2, %r1, 1;
+  mad.lo.s32 %r3, %r2, 4, %r1;
+  ret;
+}
+"#;
+        let r = diagnose_lowered_ir(ptx_scalar, None);
+        assert_eq!(r.format, "ptx");
+        assert_eq!(r.spill_op_count, 1);
+        assert_eq!(r.sync_barrier_count, 8);
+        assert_eq!(r.min_vec_load_bits, Some(32));
+        assert_eq!(r.dominant_bound, "REGISTER_OR_SRAM_SPILL");
+
+        let llvm_sync = r#"
+define void @k() {
+  call void @llvm.amdgcn.s.barrier()
+  %v = load <4 x float>, ptr addrspace(1) %p
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %s1, %c
+  %s3 = add i32 %s2, 1
+  ret void
+}
+"#;
+        let rl = diagnose_lowered_ir(llvm_sync, None);
+        assert_eq!(rl.format, "llvm");
+        assert_eq!(rl.sync_barrier_count, 1);
+        assert_eq!(rl.max_vec_load_bits, Some(128));
+        assert_eq!(rl.dominant_bound, "SYNC_OR_SCALAR_STALL");
+
+        let ptx_uncoal = r#"
+.visible .entry k2() {
+  ld.global.f16 %h1, [%rd1];
+  fma.rn.f16 %h2, %h1, %h1, %h1;
+  fma.rn.f16 %h3, %h2, %h1, %h1;
+  fma.rn.f16 %h4, %h3, %h1, %h1;
+  fma.rn.f16 %h5, %h4, %h1, %h1;
+  ret;
+}
+"#;
+        let ru = diagnose_lowered_ir(ptx_uncoal, Some("ptx"));
+        assert_eq!(ru.min_vec_load_bits, Some(16));
+        assert_eq!(ru.dominant_bound, "MEM_UNCOALESCED_LATENCY");
     }
 }

@@ -1,6 +1,8 @@
 package adapter
 
 import (
+	"fmt"
+
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 )
 
@@ -43,4 +45,21 @@ func CheckHostGuard(cfg HostGuardConfig) HostGuardReport {
 		rep.RunnableProcs = &n
 	}
 	return rep
+}
+
+// CheckThreadCountGuard compares the current process thread count against a baseline
+// snapshot taken before candidate execution via the canonical probe package.
+func CheckThreadCountGuard(before int) (after int, leaked bool, reason string) {
+	cur, err := probe.ReadProcessThreads()
+	if err != nil {
+		return before, false, ""
+	}
+	if cur > before {
+		return cur, true, fmt.Sprintf("thread_guard: process thread count increased %d -> %d", before, cur)
+	}
+	return cur, false, ""
+}
+
+func probeReadProcessThreads() (int, error) {
+	return probe.ReadProcessThreads()
 }

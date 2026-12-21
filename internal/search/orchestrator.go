@@ -124,6 +124,12 @@ type OptimizeConfig struct {
 	EnableHashlineEdits     bool    `json:"enable_hashline_edits,omitempty"`
 	EnableGuidedJSON        bool    `json:"enable_guided_json,omitempty"`
 	EnableLongHorizon       bool    `json:"enable_long_horizon,omitempty"`
+	// v5 Survey Absorption options (all zero-value safe).
+	WaveWidth               int             `json:"wave_width,omitempty"`
+	LibEffBaselineUs        map[int]float64 `json:"lib_eff_baseline_us,omitempty"`
+	RooflineRho             float64         `json:"roofline_rho,omitempty"`
+	IRFilePath              string          `json:"ir_file_path,omitempty"`
+	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
 }
 
 // orchestrateProposer adapts the canonical L3 orchestrate.Orchestrator into search.Proposer.
@@ -601,10 +607,33 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	// Wire v4 long-horizon evolution + SQLite experience store + Bandit warm-start.
 	var lh *longHorizonEngine
 	if cfg.EnableLongHorizon || cfg.Store != nil {
-		lh = newLongHorizonEngine(ctx, cfg.Store, campaignID, archSummary, cfg.NumIslands)
+		lhArchTag := ""
+		if cfg.ArchSpec != nil && cfg.ArchSpec.Name != "" {
+			lhArchTag = strings.TrimSpace(cfg.ArchSpec.Name)
+		}
+		lh = newLongHorizonEngine(ctx, cfg.Store, campaignID, lhArchTag, cfg.NumIslands)
+		lh.waveWidth = cfg.WaveWidth
+		if lh.waveWidth == 0 && cfg.ArchSpec != nil && cfg.ArchSpec.WarpSize != nil {
+			lh.waveWidth = int(*cfg.ArchSpec.WarpSize)
+		}
 		if bandit.Steps == 0 && (cfg.MemoryStore != nil || cfg.Store != nil) {
 			sum.Telemetry.BanditWarmPriorsLoaded = WarmStartBandit(ctx, bandit, cfg.MemoryStore, cfg.Store)
 		}
+	}
+	// v5: Optional counter-free lowered IR diagnosis injected into brief evidence.
+	if cfg.IRFilePath != "" && cfg.Verifier != nil {
+		if irBytes, err := os.ReadFile(cfg.IRFilePath); err == nil {
+			if irRep, derr := cfg.Verifier.DiagnoseIR(string(irBytes), "auto"); derr == nil && irRep.Summary != "" {
+				if cfg.ProfileSummary != "" {
+					cfg.ProfileSummary += "\n"
+				}
+				cfg.ProfileSummary += irRep.Summary
+			}
+		}
+	}
+	// v5: Seed Masked-UCB hardware saturation when RooflineRho is supplied.
+	if cfg.RooflineRho > 0 {
+		bandit.SetHardwareSaturation(cfg.RooflineRho, 0.0, 0.75)
 	}
 	if cfg.EnableGuidedJSON {
 		if op, ok := cfg.Proposer.(*OpenAICompatProposer); ok {
@@ -1292,11 +1321,19 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 					line += " (latency change, negative = faster)"
 					if len(cfg.ProfileCmd) > 0 && srep.ErrorStage == "" && len(cfg.Cases) > 0 && ((srep.Passed && gainPct > 0) || sum.Telemetry.ProfileRuns <= 1) {
-						if prof := runProfileCmd(ctx, cfg.ProfileCmd, candPath, cfg.Cases[0], sourceCacheDir(candPath)); prof != "" {
-							line += "\nprofile: " + prof
+						shouldProfile := true
+						if cfg.EnableProfileClustering && sum.Telemetry.ProfileRuns > 1 {
 							mu.Lock()
-							sum.Telemetry.ProfileRuns++
+							shouldProfile = shouldProfileCandidateByCluster(arch, candID, gainPct, srep.CompilerDiag, 3)
 							mu.Unlock()
+						}
+						if shouldProfile {
+							if prof := runProfileCmd(ctx, cfg.ProfileCmd, candPath, cfg.Cases[0], sourceCacheDir(candPath)); prof != "" {
+								line += "\nprofile: " + prof
+								mu.Lock()
+								sum.Telemetry.ProfileRuns++
+								mu.Unlock()
+							}
 						}
 					}
 					mu.Lock()
@@ -1354,6 +1391,37 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						baselineUs[cid] = bu
 					}
 				}
+				anomalyAudit := false
+				for _, v := range srep.Verdicts {
+					if v.AnomalySpeedupAudit {
+						anomalyAudit = true
+						break
+					}
+				}
+				libEffPct := 0.0
+				if len(cfg.LibEffBaselineUs) > 0 && len(caseLats) > 0 {
+					var baseSum, candSum float64
+					for cid, lat := range caseLats {
+						if b, ok := cfg.LibEffBaselineUs[cid]; ok && b > 0 && lat > 0 {
+							baseSum += b
+							candSum += lat
+						}
+					}
+					if baseSum > 0 && candSum > 0 {
+						libEffPct = (baseSum / candSum) * 100.0
+					}
+				}
+				candRegs, candSmem := 0, 0
+				if srep.CompilerDiag != nil {
+					if srep.CompilerDiag.MaxRegistersPerThread != nil {
+						candRegs = int(*srep.CompilerDiag.MaxRegistersPerThread)
+					}
+					for _, gr := range srep.CompilerDiag.GenericResources {
+						if int(gr.SmemBytes) > candSmem {
+							candSmem = int(gr.SmemBytes)
+						}
+					}
+				}
 				candRec := Candidate{
 					ID:              candID,
 					ParentID:        snap.parentID,
@@ -1368,6 +1436,11 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					FeatureY:        featY,
 					Island:          snap.iter % maxInt(1, arch.NumIslands),
 					Valid:           valid,
+					AnomalyAudit:    anomalyAudit,
+					LibEffPct:       libEffPct,
+					RooflineRho:     cfg.RooflineRho,
+					RegsPerThread:   candRegs,
+					SMemBytes:       candSmem,
 				}
 				arch.Record(candRec, candSrc)
 				if lh != nil {

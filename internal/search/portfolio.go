@@ -144,13 +144,60 @@ type FamilyStats struct {
 	LastUsedStep     int     `json:"last_used_step"`
 }
 
+// HardwareSaturation feeds analytical roofline utilization (IOU/MFU) into Masked-UCB.
+type HardwareSaturation struct {
+	IOU       float64 `json:"iou"`
+	MFU       float64 `json:"mfu"`
+	Threshold float64 `json:"threshold"`
+}
+
 // Bandit schedules (parent, target_cases, mechanism_family) using UCB1 weighted by headroom,
-// hard-excluding CLOSED_REFUTED cells and prioritizing open MixedEffectHit specialization.
+// hard-excluding CLOSED_REFUTED cells, masking saturated hardware arms, and prioritizing open
+// MixedEffectHit specialization.
 type Bandit struct {
 	ExploreC       float64                 `json:"explore_c"`
 	Steps          int                     `json:"steps"`
 	Stats          map[string]*FamilyStats `json:"stats"`
 	AttemptedMixed map[string]bool         `json:"attempted_mixed,omitempty"`
+	Saturation     *HardwareSaturation     `json:"saturation,omitempty"`
+}
+
+func (b *Bandit) SetHardwareSaturation(iou, mfu, threshold float64) {
+	if b == nil {
+		return
+	}
+	if threshold <= 0 {
+		threshold = 0.75
+	}
+	b.Saturation = &HardwareSaturation{
+		IOU:       iou,
+		MFU:       mfu,
+		Threshold: threshold,
+	}
+}
+
+func (b *Bandit) IsFamilyMasked(family string) bool {
+	if b == nil || b.Saturation == nil {
+		return false
+	}
+	thr := b.Saturation.Threshold
+	if thr <= 0 {
+		thr = 0.75
+	}
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if b.Saturation.IOU >= thr {
+		switch fam {
+		case "load-width", "coalesce", "mem-bw", "pipeline-prefetch":
+			return true
+		}
+	}
+	if b.Saturation.MFU >= thr {
+		switch fam {
+		case "compute-mma", "tensor-core":
+			return true
+		}
+	}
+	return false
 }
 
 func NewBandit() *Bandit {
@@ -288,6 +335,9 @@ func (b *Bandit) RecommendNext(
 			if fam == "" {
 				fam = "shape-gate"
 			}
+			if b.IsFamilyMasked(fam) {
+				continue
+			}
 			return ActionRecommendation{
 				ParentID:       parentID,
 				TargetCases:    gCases,
@@ -314,11 +364,26 @@ func (b *Bandit) RecommendNext(
 		return true
 	}
 
+	// Pre-check whether masking leaves at least one open family; if all are masked, fall back
+	// to unmasked open families so search never deadlocks.
+	hasUnmaskedOpen := false
+	for _, fam := range families {
+		if !isClosedOnAll(fam) && !b.IsFamilyMasked(fam) {
+			hasUnmaskedOpen = true
+			break
+		}
+	}
+	maskedAny := false
+
 	logN := math.Log(float64(b.Steps) + 2.0)
 	bestFam := families[0]
 	bestScore := math.Inf(-1)
 	for _, fam := range families {
 		if isClosedOnAll(fam) {
+			continue
+		}
+		if hasUnmaskedOpen && b.IsFamilyMasked(fam) {
+			maskedAny = true
 			continue
 		}
 		st := b.Stats[fam]
@@ -336,11 +401,15 @@ func (b *Bandit) RecommendNext(
 			bestFam = fam
 		}
 	}
+	rat := fmt.Sprintf("UCB1 selected open family '%s' targeting high-headroom cases %v", bestFam, targetCases)
+	if maskedAny && b.Saturation != nil {
+		rat = fmt.Sprintf("Masked-UCB (sat thr=%.2f, IOU=%.2f, MFU=%.2f) selected '%s' targeting %v", b.Saturation.Threshold, b.Saturation.IOU, b.Saturation.MFU, bestFam, targetCases)
+	}
 	return ActionRecommendation{
 		ParentID:    parentID,
 		TargetCases: targetCases,
 		Family:      bestFam,
-		Rationale:   fmt.Sprintf("UCB1 selected open family '%s' targeting high-headroom cases %v", bestFam, targetCases),
+		Rationale:   rat,
 	}
 }
 

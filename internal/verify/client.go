@@ -59,8 +59,46 @@ type Client struct {
 	nextID      atomic.Uint64
 }
 
-// DiscoverBinary locates `karsi-verify` from env, repo target/bin paths, or PATH.
+// DiscoverBinary locates `karsi-verify` from env, repo target/bin paths (relative to cwd
+// or the running executable), or PATH.
 func DiscoverBinary(explicit string) (string, error) {
+	cwd, _ := os.Getwd()
+	exePath, _ := os.Executable()
+	return discoverBinaryFrom(explicit, cwd, exePath)
+}
+
+func walkFindVerify(startDir string, includeSibling bool) string {
+	if startDir == "" {
+		return ""
+	}
+	dir := startDir
+	first := true
+	for {
+		rels := []string{
+			filepath.Join("target", "release", "karsi-verify"),
+			filepath.Join("target", "debug", "karsi-verify"),
+			filepath.Join("bin", "karsi-verify"),
+		}
+		if first && includeSibling {
+			rels = append([]string{"karsi-verify"}, rels...)
+		}
+		for _, rel := range rels {
+			cand := filepath.Join(dir, rel)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+		}
+		first = false
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func discoverBinaryFrom(explicit, cwd, exePath string) (string, error) {
 	if explicit != "" {
 		if info, err := os.Stat(explicit); err == nil && !info.IsDir() {
 			return explicit, nil
@@ -73,24 +111,16 @@ func DiscoverBinary(explicit string) (string, error) {
 		}
 		return "", fmt.Errorf("KARSI_VERIFY_BIN not found at %q", env)
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		dir := cwd
-		for {
-			for _, rel := range []string{
-				filepath.Join("target", "release", "karsi-verify"),
-				filepath.Join("target", "debug", "karsi-verify"),
-				filepath.Join("bin", "karsi-verify"),
-			} {
-				cand := filepath.Join(dir, rel)
-				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-					return cand, nil
-				}
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
+	if found := walkFindVerify(cwd, false); found != "" {
+		return found, nil
+	}
+	if exePath != "" {
+		resolved := exePath
+		if r, err := filepath.EvalSymlinks(exePath); err == nil {
+			resolved = r
+		}
+		if found := walkFindVerify(filepath.Dir(resolved), true); found != "" {
+			return found, nil
 		}
 	}
 	if p, err := exec.LookPath("karsi-verify"); err == nil {
@@ -303,6 +333,8 @@ type PreflightPolicy struct {
 	Language              string   `json:"language,omitempty"`
 	TargetWarpSize        *uint64  `json:"target_warp_size,omitempty"`
 	StrictPortability     bool     `json:"strict_portability,omitempty"`
+	// HarnessBoundary toggles KP15 (default on when nil).
+	HarnessBoundary *bool `json:"harness_boundary,omitempty"`
 }
 
 type MemoryLintConfig struct {
@@ -549,16 +581,16 @@ type LeakReport struct {
 // --- Profiler IPC types (karsi-profile/v1) ---
 
 type ArchSpec struct {
-	Name                    string   `json:"name,omitempty"`
-	NumCUs                  *uint64  `json:"num_cus,omitempty"`
-	WarpSize                *uint64  `json:"warp_size,omitempty"`
-	MaxThreadsPerCU         *uint64  `json:"max_threads_per_cu,omitempty"`
-	MaxRegsPerCU            *uint64  `json:"max_regs_per_cu,omitempty"`
-	MaxSharedMemPerCUBytes  *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
-	MaxBlocksPerCU          *uint64  `json:"max_blocks_per_cu,omitempty"`
-	PeakGFLOPS              *float64 `json:"peak_gflops,omitempty"`
-	CopyBandwidthGBPS       *float64 `json:"copy_bandwidth_gbps,omitempty"`
-	LaunchFloorUs           *float64 `json:"launch_floor_us,omitempty"`
+	Name                   string   `json:"name,omitempty"`
+	NumCUs                 *uint64  `json:"num_cus,omitempty"`
+	WarpSize               *uint64  `json:"warp_size,omitempty"`
+	MaxThreadsPerCU        *uint64  `json:"max_threads_per_cu,omitempty"`
+	MaxRegsPerCU           *uint64  `json:"max_regs_per_cu,omitempty"`
+	MaxSharedMemPerCUBytes *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
+	MaxBlocksPerCU         *uint64  `json:"max_blocks_per_cu,omitempty"`
+	PeakGFLOPS             *float64 `json:"peak_gflops,omitempty"`
+	CopyBandwidthGBPS      *float64 `json:"copy_bandwidth_gbps,omitempty"`
+	LaunchFloorUs          *float64 `json:"launch_floor_us,omitempty"`
 }
 
 type StallSample struct {
@@ -757,18 +789,18 @@ func (c *Client) FitRouter(features, latencies [][]float64, budget, fallback int
 // --- v0.6 Slow-LLM & FlashMLA types ---
 
 type ShapeRouterReport struct {
-	Sites                       [][]float64 `json:"sites"`
-	Winners                     []int       `json:"winners"`
-	Probes                      [][2]int    `json:"probes"`
-	Fallback                    int         `json:"fallback"`
-	Bounds                      [][2]float64 `json:"bounds"`
-	Scores                      [][]float64 `json:"scores"`
-	SelectedArms                []int       `json:"selected_arms"`
-	PortfolioLatencyUs          float64     `json:"portfolio_latency_us"`
-	BestSingleLatencyUs         float64     `json:"best_single_latency_us"`
-	BaselineLatencyUs           float64     `json:"baseline_latency_us"`
-	PortfolioSpeedupVsBaseline  float64     `json:"portfolio_speedup_vs_baseline"`
-	PortfolioSpeedupVsBestSingle float64    `json:"portfolio_speedup_vs_best_single"`
+	Sites                        [][]float64  `json:"sites"`
+	Winners                      []int        `json:"winners"`
+	Probes                       [][2]int     `json:"probes"`
+	Fallback                     int          `json:"fallback"`
+	Bounds                       [][2]float64 `json:"bounds"`
+	Scores                       [][]float64  `json:"scores"`
+	SelectedArms                 []int        `json:"selected_arms"`
+	PortfolioLatencyUs           float64      `json:"portfolio_latency_us"`
+	BestSingleLatencyUs          float64      `json:"best_single_latency_us"`
+	BaselineLatencyUs            float64      `json:"baseline_latency_us"`
+	PortfolioSpeedupVsBaseline   float64      `json:"portfolio_speedup_vs_baseline"`
+	PortfolioSpeedupVsBestSingle float64      `json:"portfolio_speedup_vs_best_single"`
 }
 
 func (c *Client) FitRouterReport(features, latencies [][]float64, budget, fallback int, strategy string) (ShapeRouterReport, error) {
@@ -889,23 +921,23 @@ func (c *Client) ParseCompilerDiag(stderr string, maxErrors int) (CompilerDiagRe
 // --- v0.7 Resource Diff & Numerical Diagnostics IPC types ---
 
 type ResourceDiffReport struct {
-	ControlRegs          *uint64  `json:"control_regs"`
-	CandidateRegs        *uint64  `json:"candidate_regs"`
-	DeltaRegs            *int64   `json:"delta_regs"`
-	ControlSmemBytes     uint64   `json:"control_smem_bytes"`
-	CandidateSmemBytes   uint64   `json:"candidate_smem_bytes"`
-	DeltaSmemBytes       int64    `json:"delta_smem_bytes"`
-	ControlSpillBytes    uint64   `json:"control_spill_bytes"`
-	CandidateSpillBytes  uint64   `json:"candidate_spill_bytes"`
-	DeltaSpillBytes      int64    `json:"delta_spill_bytes"`
-	ControlOccupancyPct  *float64 `json:"control_occupancy_pct"`
+	ControlRegs           *uint64  `json:"control_regs"`
+	CandidateRegs         *uint64  `json:"candidate_regs"`
+	DeltaRegs             *int64   `json:"delta_regs"`
+	ControlSmemBytes      uint64   `json:"control_smem_bytes"`
+	CandidateSmemBytes    uint64   `json:"candidate_smem_bytes"`
+	DeltaSmemBytes        int64    `json:"delta_smem_bytes"`
+	ControlSpillBytes     uint64   `json:"control_spill_bytes"`
+	CandidateSpillBytes   uint64   `json:"candidate_spill_bytes"`
+	DeltaSpillBytes       int64    `json:"delta_spill_bytes"`
+	ControlOccupancyPct   *float64 `json:"control_occupancy_pct"`
 	CandidateOccupancyPct *float64 `json:"candidate_occupancy_pct"`
-	DeltaOccupancyPct    *float64 `json:"delta_occupancy_pct"`
-	ControlResidentCTAs  *uint64  `json:"control_resident_ctas"`
-	CandidateResidentCTAs *uint64 `json:"candidate_resident_ctas"`
-	RegressedSpill       bool     `json:"regressed_spill"`
-	RegressedOccupancy   bool     `json:"regressed_occupancy"`
-	Summary              string   `json:"summary"`
+	DeltaOccupancyPct     *float64 `json:"delta_occupancy_pct"`
+	ControlResidentCTAs   *uint64  `json:"control_resident_ctas"`
+	CandidateResidentCTAs *uint64  `json:"candidate_resident_ctas"`
+	RegressedSpill        bool     `json:"regressed_spill"`
+	RegressedOccupancy    bool     `json:"regressed_occupancy"`
+	Summary               string   `json:"summary"`
 }
 
 func (c *Client) DiffCompilerResources(controlStderr, candidateStderr string, arch *ArchSpec, threadsPerBlock, gridCTAs *uint64) (ResourceDiffReport, error) {

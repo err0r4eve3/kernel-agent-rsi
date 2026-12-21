@@ -478,7 +478,18 @@ func cmdScreen(args []string) error {
 	caseSpecPath := fs.String("case-spec", "", "optional JSON map of case -> CasePhysicsSpec (ByteFloor/Roofline)")
 	uqState := fs.String("uq-state", "", "optional UQ state JSON file for CRC + drift reset")
 	residentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent worker for T1 fast screening")
+	lintPolicyPath := fs.String("lint-policy", "", "optional JSON PreflightPolicy for T0 lint")
+	seed := fs.Int("seed", 0, "adapter input seed base (0 = default 20260101)")
+	caseWeightsStr := fs.String("case-weights", "", "optional case=weight list for the total-time objective, e.g. 1=2,3=1")
 	_ = fs.Parse(args)
+	policy, err := loadLintPolicy(*lintPolicyPath)
+	if err != nil {
+		return err
+	}
+	caseWeights, err := parseCaseWeights(*caseWeightsStr)
+	if err != nil {
+		return err
+	}
 
 	var cases []int
 	for _, s := range strings.Split(*casesStr, ",") {
@@ -574,11 +585,52 @@ func cmdScreen(args []string) error {
 		PairedSamples:   *pairedSamples,
 		EarlyStopLambda: &lVal,
 		VerdictOpts:     verify.VerdictOptions{FWERComparisons: *fwerM, AllowIdenticalCases: allowIdent},
+		Policy:          policy,
+		Seed:            *seed,
+		CaseWeights:     caseWeights,
 	})
 	if err != nil {
 		return err
 	}
 	return printJSON(rep)
+}
+
+func loadLintPolicy(path string) (*verify.PreflightPolicy, error) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var p verify.PreflightPolicy
+	if err := json.Unmarshal(b, &p); err != nil {
+		return nil, fmt.Errorf("invalid --lint-policy JSON: %w", err)
+	}
+	return &p, nil
+}
+
+func parseCaseWeights(s string) (map[int]float64, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	out := map[int]float64{}
+	for _, kv := range strings.Split(s, ",") {
+		parts := strings.SplitN(strings.TrimSpace(kv), "=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid case weight %q (want case=weight)", kv)
+		}
+		cid, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		w, err := strconv.ParseFloat(parts[1], 64)
+		if err != nil || w <= 0 {
+			return nil, fmt.Errorf("invalid weight in %q", kv)
+		}
+		out[cid] = w
+	}
+	return out, nil
 }
 
 func cmdDiag(args []string) error {
@@ -947,6 +999,12 @@ func cmdOptimize(args []string) error {
 	enableCrossover := fs.Bool("enable-crossover", true, "attempt zero-LLM-turn orthogonal diff crossover on winners")
 	disableEarlyStop := fs.Bool("disable-early-stop", false, "disable T1 shape early stopping")
 	devicesStr := fs.String("devices", "", "comma-separated GPU device indices (e.g. 0,1,2)")
+	lintPolicyPath := fs.String("lint-policy", "", "optional JSON PreflightPolicy for T0 lint")
+	var llmHeaders headerFlags
+	fs.Var(&llmHeaders, "llm-header", "extra HTTP header 'Name: value' for --proposer openai (repeatable)")
+	llmMaxTokens := fs.Int("llm-max-tokens", 0, "optional max_tokens for every LLM call")
+	llmTemp := fs.Float64("llm-temperature", -1, "optional sampling temperature (default: proposer default)")
+	llmExtraJSON := fs.String("llm-extra-body", "", "optional JSON object merged into the chat/completions body")
 	_ = fs.Parse(args)
 
 	setFlags := map[string]bool{}
@@ -979,7 +1037,7 @@ func cmdOptimize(args []string) error {
 		}
 		prop = &search.CmdProposer{Cmd: cmd}
 	case "openai":
-		prop = &search.OpenAICompatProposer{
+		op := &search.OpenAICompatProposer{
 			BaseURL:                 *baseURL,
 			Model:                   *model,
 			APIKeyEnv:               *apiKeyEnv,
@@ -990,7 +1048,19 @@ func cmdOptimize(args []string) error {
 			DisableThinkingOnRepair: *disableThinkingOnRepair,
 			ThinkingBudget:          *thinkingBudget,
 			RepairThinkingBudget:    *repairThinkingBudget,
+			ExtraHeaders:            llmHeaders.m,
+			MaxTokens:               *llmMaxTokens,
 		}
+		if *llmTemp >= 0 {
+			t := *llmTemp
+			op.Temperature = &t
+		}
+		if *llmExtraJSON != "" {
+			if jerr := json.Unmarshal([]byte(*llmExtraJSON), &op.ExtraBody); jerr != nil {
+				return fmt.Errorf("invalid --llm-extra-body JSON: %w", jerr)
+			}
+		}
+		prop = op
 	case "mock":
 		prop = &search.MockProposer{}
 	default:
@@ -1086,11 +1156,47 @@ func cmdOptimize(args []string) error {
 	if setFlags["flush-bytes"] || ocfg.FlushBytes == 0 {
 		ocfg.FlushBytes = *flushBytes
 	}
+	if *lintPolicyPath != "" {
+		pol, perr := loadLintPolicy(*lintPolicyPath)
+		if perr != nil {
+			return perr
+		}
+		ocfg.LintPolicy = pol
+	}
+	if len(ocfg.ProfileCmd) > 0 {
+		configDir := ""
+		if *cfgFile != "" {
+			if absCfg, aerr := filepath.Abs(*cfgFile); aerr == nil {
+				configDir = filepath.Dir(absCfg)
+			}
+		}
+		specDir := configDir
+		if *adapterSpec != "" {
+			if absSpec, aerr := filepath.Abs(*adapterSpec); aerr == nil {
+				specDir = filepath.Dir(absSpec)
+			}
+		}
+		ocfg.ProfileCmd = expandProfileCmdVars(ocfg.ProfileCmd, specDir, configDir)
+	}
 	sum, err := search.RunOptimize(context.Background(), ocfg)
 	if err != nil {
 		return err
 	}
 	return printJSON(sum)
+}
+
+func expandProfileCmdVars(cmd []string, specDir, configDir string) []string {
+	out := make([]string, len(cmd))
+	for i, a := range cmd {
+		if specDir != "" {
+			a = strings.ReplaceAll(a, "{spec_dir}", specDir)
+		}
+		if configDir != "" {
+			a = strings.ReplaceAll(a, "{config_dir}", configDir)
+		}
+		out[i] = a
+	}
+	return out
 }
 
 func cmdBench(args []string) error {

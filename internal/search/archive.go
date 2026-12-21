@@ -40,6 +40,10 @@ type Candidate struct {
 	Visits          int             `json:"visits"`
 	TotalValue      float64         `json:"total_value"`
 	Valid           bool            `json:"valid"`
+	// Confirmed is set by the post-loop champion re-test (nil = not re-tested).
+	Confirmed      *bool    `json:"confirmed,omitempty"`
+	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`
+	ConfirmReason  string   `json:"confirm_reason,omitempty"`
 }
 
 func hashContent(s string) string {

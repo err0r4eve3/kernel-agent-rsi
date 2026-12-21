@@ -1,0 +1,6 @@
+{
+ "banned_dotted_attrs": [
+  "torch.utils.cpp_extension.load_inline"
+ ],
+ "language": "python"
+}

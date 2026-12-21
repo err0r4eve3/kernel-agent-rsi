@@ -213,3 +213,33 @@ func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
 		t.Fatalf("expected arm 1 for prefill shape, got %d", sel)
 	}
 }
+
+func TestDiscoverBinaryRelativeToExecutable(t *testing.T) {
+	t.Setenv("KARSI_VERIFY_BIN", "")
+	repo := t.TempDir()
+	other := t.TempDir()
+	verifyPath := filepath.Join(repo, "target", "release", "karsi-verify")
+	if err := os.MkdirAll(filepath.Dir(verifyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verifyPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(repo, "bin", "kernel-agent-rsi")
+	if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := discoverBinaryFrom("", other, exePath)
+	if err != nil {
+		t.Fatalf("discoverBinaryFrom: %v", err)
+	}
+	// Resolve symlinks on macOS (/var -> /private/var).
+	wantResolved, _ := filepath.EvalSymlinks(verifyPath)
+	gotResolved, _ := filepath.EvalSymlinks(got)
+	if gotResolved != wantResolved {
+		t.Fatalf("got %q, want %q", got, verifyPath)
+	}
+}

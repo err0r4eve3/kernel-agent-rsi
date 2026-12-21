@@ -1,10 +1,26 @@
 # Zero-GPU Real-Compiler C Adapter
 
-Compiles and runs real native binaries with the host `cc` compiler — useful for verifying compile caching, SHA-256 binary signatures, `NaN` output poisoning, `check_cmd` stderr diagnostics, and T0->T1->T2 paired cold benchmarking without a GPU.
+Compiles real native binaries with the host `cc` and runs the full T0 → T1 → T2 funnel without a GPU.
 
-Files:
-- `reference.c` — deterministic float32 reference generator
-- `control.c` — scalar baseline (`--mode check|bench`)
-- `fast.c` — 4x unrolled candidate (`--mode check|bench`)
-- `broken.c` — deliberately incorrect kernel returning max-abs-error diagnostics to stderr
-- `adapter-spec.json` — declarative `adapter-cmd` spec (invoked in `internal/funnel/c_adapter_test.go`)
+The candidate file holds only `kernel_run()`. The framework owns everything that can decide a verdict:
+
+| File | Owner | Role |
+|---|---|---|
+| `harness.c` | framework | input generation, NaN poisoning, tolerance `1e-5`, reference comparison, oracle sample dump, timing loop |
+| `reference.c` | framework | deterministic float32 reference generator |
+| `control.c` | candidate | scalar baseline |
+| `fast.c` | candidate | 4× unrolled |
+| `broken.c` | candidate | drops the `sinf` term; rejected by the harness check |
+| `adapter-spec.json` | framework | `compile_cmd` links `harness.c` + `{source}`; `harness_files` are hashed into every check cache key |
+
+Run from any directory:
+
+```bash
+./bin/kernel-agent-rsi screen \
+  --control examples/c_cpu_adapter/control.c \
+  --candidate examples/c_cpu_adapter/fast.c \
+  --cases 1,2 \
+  --adapter-spec examples/c_cpu_adapter/adapter-spec.json
+```
+
+`{spec_dir}` expands to this directory, so the spec works from any working directory. `internal/funnel/c_adapter_test.go` runs this exact spec.

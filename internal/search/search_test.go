@@ -130,6 +130,9 @@ func TestOptimizeBoundedReflectorAndAutotune(t *testing.T) {
 	if sum.RepairTries != 1 || sum.Best == nil || sum.Best.ID != "it00-r1" || sum.Best.SpeedupPct <= 5.0 {
 		t.Fatalf("expected bounded reflector repair win, got %+v", sum)
 	}
+	if sum.Best.Confirmed == nil || !*sum.Best.Confirmed || !sum.Telemetry.ChampionConfirmed {
+		t.Fatalf("a real gain must survive the fresh champion re-test: %+v", sum.Best)
+	}
 
 	// Verify CmdProposer roundtrip.
 	cp := &CmdProposer{Cmd: []string{"/bin/sh", "-c", `printf '{"candidate_source":"ok","family":"f1"}\n'`}}

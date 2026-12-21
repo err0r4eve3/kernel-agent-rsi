@@ -50,6 +50,18 @@ type MeasureResult struct {
 	PtxasRaw            string         `json:"ptxas_raw,omitempty"`
 	ErrorStage          string         `json:"error_stage,omitempty"`
 	ArtifactReused      bool           `json:"artifact_reused,omitempty"`
+	CheckCached         bool           `json:"check_cached,omitempty"`
+	HarnessSHA256       string         `json:"harness_sha256,omitempty"`
+	// OracleOutPath points to {"expected": [...], "output": [...]} samples written by the
+	// framework-owned check harness; the funnel judges them with the Rust oracle.
+	OracleOutPath string `json:"oracle_out_path,omitempty"`
+}
+
+func mustAbs(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
 }
 
 // Runner invokes an external adapter executable inside a fresh, process-group-isolated
@@ -139,6 +151,9 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = DefaultAdapterTimeout
+		if v, perr := strconv.Atoi(os.Getenv("KARSI_ADAPTER_TIMEOUT_SEC")); perr == nil && v > 0 {
+			timeout = time.Duration(v) * time.Second
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

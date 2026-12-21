@@ -12,11 +12,11 @@ const DefaultMaxBytes = 3600
 
 // PortfolioView summarizes current archive performance without creating package cycles.
 type PortfolioView struct {
-	BaselineTotalUs   float64        `json:"baseline_total_us"`
-	BestSingleTotalUs float64        `json:"best_single_total_us"`
-	PortfolioTotalUs  float64        `json:"portfolio_total_us"`
-	PortfolioSpeedup  float64        `json:"portfolio_speedup"`
-	LaggingCases      []int          `json:"lagging_cases,omitempty"`
+	BaselineTotalUs   float64         `json:"baseline_total_us"`
+	BestSingleTotalUs float64         `json:"best_single_total_us"`
+	PortfolioTotalUs  float64         `json:"portfolio_total_us"`
+	PortfolioSpeedup  float64         `json:"portfolio_speedup"`
+	LaggingCases      []int           `json:"lagging_cases,omitempty"`
 	PerCaseBestUs     map[int]float64 `json:"per_case_best_us,omitempty"`
 }
 
@@ -47,14 +47,14 @@ type Config struct {
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
 type Report struct {
-	Markdown          string `json:"markdown"`
-	Bytes             int    `json:"bytes"`
-	MaxBytes          int    `json:"max_bytes"`
-	Truncated         bool   `json:"truncated"`
-	ClosedCellCount   int    `json:"closed_cell_count"`
-	MixedHitCount     int    `json:"mixed_hit_count"`
-	MemoryHits        int    `json:"memory_hits"`
-	KBHits            int    `json:"kb_hits"`
+	Markdown        string `json:"markdown"`
+	Bytes           int    `json:"bytes"`
+	MaxBytes        int    `json:"max_bytes"`
+	Truncated       bool   `json:"truncated"`
+	ClosedCellCount int    `json:"closed_cell_count"`
+	MixedHitCount   int    `json:"mixed_hit_count"`
+	MemoryHits      int    `json:"memory_hits"`
+	KBHits          int    `json:"kb_hits"`
 }
 
 // Build assembles ONE compact, deterministic, strictly byte-capped context pack.
@@ -114,7 +114,12 @@ func Build(cfg Config) (Report, error) {
 		var sb strings.Builder
 		sb.WriteString("## Bottleneck & Headroom\n")
 		if cfg.ProfileSummary != "" {
-			sb.WriteString("- " + oneLine(cfg.ProfileSummary, 280) + "\n")
+			// Static profile text plus the last candidate's per-case outcome and profile.
+			for _, ln := range strings.Split(cfg.ProfileSummary, "\n") {
+				if strings.TrimSpace(ln) != "" {
+					sb.WriteString("- " + oneLine(ln, 700) + "\n")
+				}
+			}
 		}
 		for i, hl := range cfg.HeadroomLines {
 			if i >= 4 {

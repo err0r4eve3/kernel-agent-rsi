@@ -42,31 +42,43 @@ type OptimizeConfig struct {
 	DisableEarlyStop     bool                           `json:"disable_early_stop,omitempty"`
 	EnableCrossover      bool                           `json:"enable_crossover,omitempty"`
 	AvailableFamilies    []string                       `json:"available_families,omitempty"`
-	Proposer          Proposer                 `json:"-"`
-	Adapter           *adapter.Runner          `json:"-"`
-	T1Resident        *adapter.ResidentWorker  `json:"-"`
-	Verifier          *verify.Client           `json:"-"`
-	MemoryStore       *memory.Store            `json:"-"`
-	KBStore           *kb.Store                `json:"-"`
-	ArchSpec          *verify.ArchSpec         `json:"arch_spec,omitempty"`
-	HostGuard         *adapter.HostGuardConfig `json:"host_guard,omitempty"`
-	TuneSpace         *TuneSpace               `json:"tune_space,omitempty"`
-	MultiFidelityTune bool                     `json:"multi_fidelity_tune,omitempty"`
-	PromoteTopK       int                      `json:"promote_top_k,omitempty"`
-	RSIDreamInterval  int                      `json:"rsi_dream_interval,omitempty"`
-	EnableAutoRouter  bool                     `json:"enable_auto_router,omitempty"`
-	StateFile         string                   `json:"state_file,omitempty"`
-	OutputDir         string                   `json:"output_dir,omitempty"`
-	CacheFile         string                   `json:"cache_file,omitempty"`
-	SkipT0            bool                     `json:"skip_t0,omitempty"`
-	TimingMode        string                   `json:"timing_mode,omitempty"`
-	FlushBytes        int64                    `json:"flush_bytes,omitempty"`
-	PairedProcs       int                      `json:"paired_procs,omitempty"`
-	PairedSamples     int                      `json:"paired_samples,omitempty"`
+	Proposer             Proposer                       `json:"-"`
+	Adapter              *adapter.Runner                `json:"-"`
+	T1Resident           *adapter.ResidentWorker        `json:"-"`
+	Verifier             *verify.Client                 `json:"-"`
+	MemoryStore          *memory.Store                  `json:"-"`
+	KBStore              *kb.Store                      `json:"-"`
+	ArchSpec             *verify.ArchSpec               `json:"arch_spec,omitempty"`
+	HostGuard            *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
+	TuneSpace            *TuneSpace                     `json:"tune_space,omitempty"`
+	MultiFidelityTune    bool                           `json:"multi_fidelity_tune,omitempty"`
+	PromoteTopK          int                            `json:"promote_top_k,omitempty"`
+	RSIDreamInterval     int                            `json:"rsi_dream_interval,omitempty"`
+	EnableAutoRouter     bool                           `json:"enable_auto_router,omitempty"`
+	StateFile            string                         `json:"state_file,omitempty"`
+	OutputDir            string                         `json:"output_dir,omitempty"`
+	CacheFile            string                         `json:"cache_file,omitempty"`
+	SkipT0               bool                           `json:"skip_t0,omitempty"`
+	TimingMode           string                         `json:"timing_mode,omitempty"`
+	FlushBytes           int64                          `json:"flush_bytes,omitempty"`
+	PairedProcs          int                            `json:"paired_procs,omitempty"`
+	PairedSamples        int                            `json:"paired_samples,omitempty"`
 	Monitor              string                         `json:"monitor,omitempty"`
 	DeviceIndices        []int                          `json:"devices,omitempty"`
 	GPUCostPerSecUSD     float64                        `json:"gpu_cost_per_sec_usd,omitempty"`
-	ProfileSummary    string                   `json:"profile_summary,omitempty"`
+	ProfileSummary       string                         `json:"profile_summary,omitempty"`
+	// CaseWeights weights case latencies in the selection objective (default: total time).
+	CaseWeights map[int]float64 `json:"case_weights,omitempty"`
+	// SkipChampionConfirm disables the fresh confirmation re-test of the best candidate.
+	// Off by default: with N candidates the best observed gain is biased upward (winner's
+	// curse), so the champion is re-screened with new inputs and twice the paired processes.
+	SkipChampionConfirm bool `json:"skip_champion_confirm,omitempty"`
+	// ProfileCmd optionally profiles each correct candidate; {source} and {case} are expanded.
+	// Its stdout (truncated) is fed to the next proposal brief as per-candidate evidence.
+	ProfileCmd []string `json:"profile_cmd,omitempty"`
+	Seed       int      `json:"seed,omitempty"`
+	// LintPolicy overrides the default T0 PreflightPolicy (e.g. per-language allowances).
+	LintPolicy *verify.PreflightPolicy `json:"lint_policy,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
@@ -85,6 +97,10 @@ type SlowLLMTelemetry struct {
 	RouterSynthesized     bool    `json:"router_synthesized"`
 	RouterHeaderPath      string  `json:"router_header_path,omitempty"`
 	RSIGatesPassed        int     `json:"rsi_gates_passed"`
+	ChampionConfirmRuns   int     `json:"champion_confirm_runs"`
+	ChampionConfirmed     bool    `json:"champion_confirmed"`
+	IdenticalBinarySkips  int     `json:"identical_binary_skips"`
+	ProfileRuns           int     `json:"profile_runs"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -264,6 +280,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	var headroomLines []string
 	var lastResourceDiffSummary string
 	var lastNumericalDiagSummary string
+	var lastCandidateEvidence string
 	var failureDigests []string
 	var points []CostPoint
 	triedCrossovers := make(map[string]bool)
@@ -291,6 +308,14 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				headroomLines = append(headroomLines, line)
 			}
+		}
+	}
+
+	// Profile the baseline once before iteration 0 when no static ProfileSummary is supplied.
+	if cfg.ProfileSummary == "" && len(cfg.ProfileCmd) > 0 && len(cfg.Cases) > 0 {
+		if prof := runProfileCmd(ctx, cfg.ProfileCmd, cfg.ControlPath, cfg.Cases[0]); prof != "" {
+			cfg.ProfileSummary = "baseline (root):\nprofile: " + prof
+			sum.Telemetry.ProfileRuns++
 		}
 	}
 
@@ -341,7 +366,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			KBStore:              cfg.KBStore,
 			Portfolio:            pv,
 			Directive:            &brief.Directive{ParentID: parentID, TargetCases: rec.TargetCases, Family: rec.Family, Rationale: rec.Rationale},
-			ProfileSummary:       cfg.ProfileSummary,
+			ProfileSummary:       joinNonEmpty(cfg.ProfileSummary, lastCandidateEvidence),
 			ResourceDiffSummary:  lastResourceDiffSummary,
 			NumericalDiagSummary: lastNumericalDiagSummary,
 			HeadroomLines:        headroomLines,
@@ -388,12 +413,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	recordFailureDigest := func(msg string) {
 		mu.Lock()
 		defer mu.Unlock()
-		if len(msg) > 200 {
-			msg = msg[:200]
+		// v0.10: keep enough of the diagnostic for the model to act on (was 3 x 200 bytes).
+		if len(msg) > 600 {
+			msg = msg[:600]
 		}
 		failureDigests = append([]string{msg}, failureDigests...)
-		if len(failureDigests) > 3 {
-			failureDigests = failureDigests[:3]
+		if len(failureDigests) > 5 {
+			failureDigests = failureDigests[:5]
 		}
 	}
 
@@ -568,6 +594,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						Monitor:         cfg.Monitor,
 						DeviceIndex:     defaultDev,
 						EarlyStopLambda: earlyLam,
+						CaseWeights:     cfg.CaseWeights,
+						Seed:            cfg.Seed,
+						Policy:          cfg.LintPolicy,
 					})
 					if serr != nil {
 						lastBrokenSrc = candSrc
@@ -581,7 +610,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				wall := time.Since(t0).Seconds()
 
-				gainPct, verdict := meanVerdictGain(srep.Verdicts)
+				gainPct, verdict := weightedVerdictGain(srep.Verdicts, cfg.CaseWeights)
 				caseLats, caseVerds, caseBases := extractCaseMetrics(srep.Verdicts)
 				if len(srep.Verdicts) == 0 {
 					switch srep.ErrorStage {
@@ -591,9 +620,42 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						verdict = "SANITIZER_ERROR"
 					case "check":
 						verdict = "INCORRECT"
+					case "oracle":
+						verdict = "INCORRECT_ORACLE"
+					case "identical_binary":
+						verdict = "UNCHANGED_BINARY"
 					default:
 						verdict = "REJECTED_" + srep.StageReached
 					}
+				}
+				if srep.ErrorStage == "identical_binary" {
+					mu.Lock()
+					sum.Telemetry.IdenticalBinarySkips++
+					mu.Unlock()
+					recordFailureDigest(candID + ": " + srep.Reason)
+				}
+				// Per-candidate evidence for the next brief: per-case outcome + optional profile.
+				if len(srep.Verdicts) > 0 {
+					line := fmt.Sprintf("%s (%s): total %+.2f%%", candID, verdict, -gainPct)
+					for _, v := range srep.Verdicts {
+						if v.MeanReductionPct != nil {
+							line += fmt.Sprintf("; case %v %s %+.1f%%", v.Case, v.Verdict, -*v.MeanReductionPct)
+						} else {
+							line += fmt.Sprintf("; case %v %s", v.Case, v.Verdict)
+						}
+					}
+					line += " (latency change, negative = faster)"
+					if len(cfg.ProfileCmd) > 0 && srep.ErrorStage == "" && len(cfg.Cases) > 0 {
+						if prof := runProfileCmd(ctx, cfg.ProfileCmd, candPath, cfg.Cases[0]); prof != "" {
+							line += "\nprofile: " + prof
+							mu.Lock()
+							sum.Telemetry.ProfileRuns++
+							mu.Unlock()
+						}
+					}
+					mu.Lock()
+					lastCandidateEvidence = line
+					mu.Unlock()
 				}
 				valid := srep.Passed
 				speedupRatio := 1.0
@@ -712,10 +774,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 											PairedSamples: cfg.PairedSamples,
 											Monitor:       cfg.Monitor,
 											DeviceIndex:   defaultDev,
+											CaseWeights:   cfg.CaseWeights,
+											Seed:          cfg.Seed,
+											Policy:        cfg.LintPolicy,
 										})
 										if xerr == nil {
 											sum.Telemetry.CandidatesEvaluated++
-											xg, xv := meanVerdictGain(xrep.Verdicts)
+											xg, xv := weightedVerdictGain(xrep.Verdicts, cfg.CaseWeights)
 											xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
 											mu.Lock()
 											arch.Record(Candidate{
@@ -767,7 +832,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 				}
 
-				if srep.ErrorStage == "compile" || srep.ErrorStage == "sanitizer" || srep.ErrorStage == "check" {
+				if srep.ErrorStage == "compile" || srep.ErrorStage == "sanitizer" || srep.ErrorStage == "check" || srep.ErrorStage == "oracle" {
 					lastBrokenSrc = candSrc
 					raw := srep.DiagnosticTrace
 					if raw == "" {
@@ -902,6 +967,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	}
 
 	// Post-loop optional autotune if user provided a global TuneSpace.
+	sum.Best = arch.Best()
+	confirmChampion(ctx, &cfg, arch, &sum, outDir, cacheFile, defaultDev)
 	sum.Best = arch.Best()
 	if cfg.TuneSpace != nil && sum.Best != nil && sum.Best.ID != "root" && sum.TuneReport == nil {
 		if tr, terr := RunAutotune(TuneConfig{

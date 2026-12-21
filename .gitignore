@@ -11,3 +11,5 @@ results/
 .karsi-cache.json
 /target/
 /bin/
+__pycache__/
+*.pyc

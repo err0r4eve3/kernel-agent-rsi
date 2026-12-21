@@ -1,0 +1,53 @@
+package funnel
+
+import (
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func vr(caseID int, verdict string, ctrl, cand float64) verify.VerdictResult {
+	red := 100 * (1 - cand/ctrl)
+	return verify.VerdictResult{Case: float64(caseID), Verdict: verdict, ControlUs: &ctrl, CandidateUs: &cand, MeanReductionPct: &red}
+}
+
+// Regression for review finding P1-selection: any single GAIN passed even when another case
+// regressed, and the objective was the mean of per-case percentages.
+func TestAggregateVerdictsTotalTimeAndRegression(t *testing.T) {
+	// Small case 20% faster, large case 5% slower: the mean of percentages is +7.5%,
+	// but total time gets worse. Must not pass.
+	agg := AggregateVerdicts([]verify.VerdictResult{
+		vr(1, "GAIN", 10, 8),
+		vr(2, "REGRESSION", 1000, 1050),
+	}, nil)
+	if agg.Pass() || agg.GainPct >= 0 || !agg.HasRegression || agg.WorstVerdict != "REGRESSION" {
+		t.Fatalf("regressing large case must fail: %+v", agg)
+	}
+
+	// GAIN + INCONCLUSIVE with total-time improvement passes.
+	agg = AggregateVerdicts([]verify.VerdictResult{
+		vr(1, "GAIN", 1000, 900),
+		vr(2, "INCONCLUSIVE", 10, 10.1),
+	}, nil)
+	if !agg.Pass() || agg.GainPct < 9.8 || agg.GainPct > 10.0 {
+		t.Fatalf("expected pass with ~9.9%% total gain: %+v", agg)
+	}
+
+	// Weights let a frequently-called small shape dominate.
+	agg = AggregateVerdicts([]verify.VerdictResult{
+		vr(1, "GAIN", 10, 5),
+		vr(2, "INCONCLUSIVE", 1000, 1010),
+	}, map[int]float64{1: 1000, 2: 1})
+	if !agg.Pass() || agg.GainPct < 40 {
+		t.Fatalf("weighted objective should favour case 1: %+v", agg)
+	}
+
+	// CHECK_MEASUREMENT anywhere blocks promotion and is the worst verdict.
+	agg = AggregateVerdicts([]verify.VerdictResult{
+		vr(1, "GAIN", 1000, 500),
+		{Case: float64(2), Verdict: "CHECK_MEASUREMENT"},
+	}, nil)
+	if agg.Pass() || agg.WorstVerdict != "CHECK_MEASUREMENT" {
+		t.Fatalf("CHECK_MEASUREMENT must block: %+v", agg)
+	}
+}

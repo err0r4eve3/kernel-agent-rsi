@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Framework-owned harness for FlashInfer Trace definitions (kernel-agent-rsi).
+
+The candidate file is a plain Python module that exposes ``run(**inputs)`` (the
+FlashInfer-Bench solution entry point). Everything that can decide a verdict lives in
+this file, outside the file the agent may edit:
+
+* inputs: built from the definition + a real workload record (DeepSeek-V3 serving trace),
+  random tensors from a fixed seed, index tensors from the trace's safetensors blobs;
+* reference: the definition's own PyTorch reference, run in a separate process;
+* correctness: tolerance below (``ATOL``/``RTOL``), a second query set written in place
+  into the same buffers (defeats memoizing on data_ptr), input-mutation detection, and an
+  oracle sample dump that the Go funnel judges again with the Rust oracle;
+* timing: CUDA/HIP events captured *before* the candidate is imported, an L2/Infinity
+  Cache flush before every sample, and per-sample query alternation.
+
+Subcommands: compile | reference | check | bench | profile.
+"""
+import argparse
+import ast
+import glob
+import hashlib
+import json
+import os
+import sys
+
+ATOL = 1e-2
+RTOL = 1e-2
+ORACLE_POINTS = 4096
+ORACLE_CONFIG = {
+    "median_atol": 5e-3,
+    "p99_atol": 2e-2,
+    "max_atol": 6e-2,
+    "min_cosine": 0.999,
+    "max_norm_ratio_err": 1e-2,
+}
+FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for query set B
+
+
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", choices=["compile", "reference", "check", "bench", "profile"])
+    ap.add_argument("--definition", required=True)
+    ap.add_argument("--workloads", required=True)
+    ap.add_argument("--dataset-root", required=True)
+    ap.add_argument("--source")
+    ap.add_argument("--case", type=int, default=1)
+    ap.add_argument("--cases", default="")
+    ap.add_argument("--seed", type=int, default=20260101)
+    ap.add_argument("--cache-dir", default="")
+    ap.add_argument("--artifact", default="")
+    ap.add_argument("--ref", default="")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--oracle-out", default="")
+    ap.add_argument("--samples", type=int, default=10)
+    ap.add_argument("--flush-bytes", type=int, default=256 << 20)
+    ap.add_argument("--peak-gbps", type=float, default=960.0)
+    return ap.parse_args()
+
+
+ARGS = parse_args()
+# Per-source JIT cache and no line info: the binary signature must not change when only
+# comments or line numbers move.
+if ARGS.cache_dir:
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(ARGS.cache_dir, "triton")
+elif ARGS.source and os.path.exists(ARGS.source):
+    with open(ARGS.source, "rb") as _f:
+        _tag = hashlib.sha256(_f.read()).hexdigest()[:16]
+    os.environ["TRITON_CACHE_DIR"] = os.path.join("/tmp", "karsi-triton-" + _tag)
+os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1")
+
+import torch  # noqa: E402
+
+# Bind timing and sync primitives before any candidate code runs.
+_EVENT = torch.cuda.Event
+_RECORD = torch.cuda.Event.record
+_ELAPSED = torch.cuda.Event.elapsed_time
+_EV_SYNC = torch.cuda.Event.synchronize
+_SYNC = torch.cuda.synchronize
+_ALLCLOSE_ABS = torch.abs
+DEVICE = "cuda"
+
+DTYPES = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "int32": torch.int32,
+    "int64": torch.int64,
+}
+
+
+def die(msg, code=1):
+    sys.stderr.write(msg.rstrip() + "\n")
+    sys.exit(code)
+
+
+def load_definition():
+    with open(ARGS.definition) as f:
+        return json.load(f)
+
+
+def load_workload(case):
+    rows = []
+    with open(ARGS.workloads) as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+    if case < 1 or case > len(rows):
+        die(f"case {case} out of range 1..{len(rows)}", 2)
+    row = rows[case - 1]
+    return row.get("workload", row)
+
+
+def resolve_axes(defn, wl):
+    axes = {}
+    for name, spec in defn["axes"].items():
+        if spec.get("type") == "const":
+            axes[name] = spec["value"]
+    axes.update(wl.get("axes", {}))
+    return axes
+
+
+def build_inputs(defn, wl, seed):
+    from safetensors.torch import load_file
+
+    axes = resolve_axes(defn, wl)
+    gen = torch.Generator(device=DEVICE)
+    gen.manual_seed(seed)
+    inputs, fresh = {}, []
+    blob_cache = {}
+    for name, spec in defn["inputs"].items():
+        w = wl["inputs"][name]
+        kind = w["type"]
+        if kind == "scalar":
+            inputs[name] = w["value"]
+        elif kind == "safetensors":
+            path = os.path.normpath(os.path.join(ARGS.dataset_root, w["path"]))
+            if path not in blob_cache:
+                blob_cache[path] = load_file(path)
+            inputs[name] = blob_cache[path][w["tensor_key"]].to(DEVICE)
+        elif kind == "random":
+            shape = [axes[s] if isinstance(s, str) else s for s in spec["shape"]]
+            dt = DTYPES[spec["dtype"]]
+            t = torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(dt)
+            inputs[name] = t
+            if t.numel() <= FRESH_NUMEL_MAX:
+                fresh.append(name)
+        else:
+            die(f"unsupported workload input type {kind!r} for {name}", 2)
+    return inputs, fresh
+
+
+def query_set_b(defn, wl, fresh, seed):
+    """Second value set for the small random inputs (the queries), same shapes."""
+    axes = resolve_axes(defn, wl)
+    gen = torch.Generator(device=DEVICE)
+    gen.manual_seed(seed + 7919)
+    out = {}
+    for name in fresh:
+        spec = defn["inputs"][name]
+        shape = [axes[s] if isinstance(s, str) else s for s in spec["shape"]]
+        out[name] = torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(DTYPES[spec["dtype"]])
+    return out
+
+
+def as_tuple(res, defn):
+    names = list(defn["outputs"].keys())
+    if isinstance(res, dict):
+        return tuple(res[n] for n in names)
+    if isinstance(res, (list, tuple)):
+        return tuple(res)
+    return (res,)
+
+
+def load_candidate():
+    import importlib.util
+
+    if not ARGS.source:
+        die("--source is required", 2)
+    spec = importlib.util.spec_from_file_location("karsi_candidate", ARGS.source)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "run", None)
+    if fn is None:
+        die("candidate module does not define run(...)", 2)
+    return fn
+
+
+def reference_fn(defn):
+    ns = {}
+    exec(compile(defn["reference"], "<definition-reference>", "exec"), ns)  # framework-owned data
+    return ns["run"]
+
+
+def normalized_ast(src):
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+            node.body = body[1:] or [ast.Pass()]
+    return ast.dump(tree, annotate_fields=False, include_attributes=False)
+
+
+def kernel_binaries():
+    root = os.environ.get("TRITON_CACHE_DIR", "")
+    files = []
+    for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
+        files += glob.glob(os.path.join(root, "**", ext), recursive=True)
+    out = []
+    for p in sorted(files):
+        with open(p, "rb") as f:
+            out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
+    return out
+
+
+def case_list():
+    if ARGS.cases:
+        return [int(c) for c in ARGS.cases.split(",") if c.strip()]
+    return [ARGS.case]
+
+
+def cmd_compile(defn):
+    with open(ARGS.source) as f:
+        src = f.read()
+    fn = load_candidate()
+    for case in case_list():
+        wl = load_workload(case)
+        inputs, _ = build_inputs(defn, wl, ARGS.seed)
+        with torch.no_grad():
+            as_tuple(fn(**inputs), defn)
+        _SYNC()
+        del inputs
+    bins = kernel_binaries()
+    doc = {
+        "host_ast_sha256": hashlib.sha256(normalized_ast(src).encode()).hexdigest(),
+        "kernels": sorted(h for _, h in bins),
+    }
+    with open(ARGS.artifact, "w") as f:
+        json.dump(doc, f, sort_keys=True)
+    sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()}\n")
+
+
+def cmd_reference(defn):
+    wl = load_workload(ARGS.case)
+    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    ref = reference_fn(defn)
+    with torch.no_grad():
+        outs_a = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+        for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
+            inputs[k].copy_(v)
+        outs_b = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+    torch.save({"A": outs_a, "B": outs_b}, ARGS.out)
+
+
+def compare(name, got, want):
+    if got.shape != want.shape:
+        return f"{name}: shape {tuple(got.shape)} != {tuple(want.shape)}"
+    g = got.detach().float().cpu()
+    w = want.float()
+    both_inf = torch.isinf(g) & torch.isinf(w) & (torch.sign(g) == torch.sign(w))
+    nan = torch.isnan(g) & ~torch.isnan(w)
+    diff = (g - w).abs()
+    diff[both_inf] = 0
+    bad = (diff > ATOL + RTOL * w.abs()) | nan
+    bad[both_inf] = False
+    if bool(bad.any()):
+        idx = int(torch.nonzero(bad.flatten())[0])
+        finite = diff[torch.isfinite(diff)]
+        mx = float(finite.max()) if finite.numel() else float("nan")
+        return (f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={ATOL} rtol={RTOL}; "
+                f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}")
+    return None
+
+
+def checksum(t):
+    flat = t.flatten()
+    step = max(1, flat.numel() // 65536)
+    return float(flat[::step].float().sum())
+
+
+def cmd_check(defn):
+    wl = load_workload(ARGS.case)
+    ref = torch.load(ARGS.ref)
+    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
+    sums_before = {k: checksum(inputs[k]) for k in big}
+    fn = load_candidate()
+    names = list(defn["outputs"].keys())
+    errors = []
+    with torch.no_grad():
+        outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+        _SYNC()
+        for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
+            inputs[k].copy_(v)
+        outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+        _SYNC()
+    mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
+    if mutated:
+        errors.append(f"candidate mutated read-only input(s): {mutated}")
+    if len(outs_a) != len(names):
+        errors.append(f"candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
+    else:
+        for i, n in enumerate(names):
+            for tag, outs in (("A", outs_a), ("B", outs_b)):
+                e = compare(f"{n}[query set {tag}]", outs[i], ref[tag][i])
+                if e:
+                    errors.append(e)
+    if ARGS.oracle_out and len(outs_a) == len(names):
+        exp = ref["A"][0].float().flatten()
+        got = outs_a[0].detach().float().cpu().flatten()
+        step = max(1, exp.numel() // ORACLE_POINTS)
+        e_s, g_s = exp[::step].tolist(), got[::step].tolist()
+        g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+        with open(ARGS.oracle_out, "w") as f:
+            json.dump({"expected": e_s, "output": g_s, "mutated_input": bool(mutated), "config": ORACLE_CONFIG}, f)
+    if errors:
+        die("check failed: " + " | ".join(errors))
+
+
+def cmd_bench(defn):
+    wl = load_workload(ARGS.case)
+    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    set_a = {k: inputs[k].clone() for k in fresh}
+    set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+    fn = load_candidate()
+    flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+    e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+    samples = []
+    with torch.no_grad():
+        for _ in range(3):  # warm-up (JIT already done by compile)
+            fn(**inputs)
+        _SYNC()
+        for s in range(ARGS.samples):
+            src = set_a if s % 2 == 0 else set_b
+            for k in fresh:
+                inputs[k].copy_(src[k])
+            flush.zero_()
+            _SYNC()
+            _RECORD(e0)
+            fn(**inputs)
+            _RECORD(e1)
+            _EV_SYNC(e1)
+            samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+    print(json.dumps({"samples_us": samples, "pre_call_flushes": len(samples)}))
+
+
+def bytes_moved(defn, wl, inputs, outs):
+    """Lower bound on DRAM traffic: gathered KV rows + small inputs + outputs."""
+    total = 0
+    idx = None
+    for k, v in inputs.items():
+        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1 and "indices" in k:
+            idx = v.numel()
+    for k, v in inputs.items():
+        if not torch.is_tensor(v):
+            continue
+        if v.numel() > FRESH_NUMEL_MAX and idx is not None and v.dim() >= 2:
+            row = v[0].numel() * v.element_size()
+            total += idx * row
+        else:
+            total += v.numel() * v.element_size()
+    for t in outs:
+        total += t.numel() * t.element_size()
+    return total
+
+
+def cmd_profile(defn):
+    wl = load_workload(ARGS.case)
+    inputs, _ = build_inputs(defn, wl, ARGS.seed)
+    fn = load_candidate()
+    with torch.no_grad():
+        outs = as_tuple(fn(**inputs), defn)
+        _SYNC()
+        e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+        times = []
+        for _ in range(20):
+            _RECORD(e0)
+            fn(**inputs)
+            _RECORD(e1)
+            _EV_SYNC(e1)
+            times.append(float(_ELAPSED(e0, e1)) * 1000.0)
+    times.sort()
+    med = times[len(times) // 2]
+    nbytes = bytes_moved(defn, wl, inputs, outs)
+    gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+    parts = [f"case {ARGS.case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
+             f"{gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)"]
+    root = os.environ.get("TRITON_CACHE_DIR", "")
+    for meta in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
+        try:
+            with open(meta) as f:
+                m = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(m, dict) or "num_warps" not in m:
+            continue
+        parts.append(f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
+                     f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}")
+    print("; ".join(parts))
+
+
+def main():
+    defn = load_definition()
+    if not torch.cuda.is_available():
+        die("no GPU visible to torch", 2)
+    {
+        "compile": cmd_compile,
+        "reference": cmd_reference,
+        "check": cmd_check,
+        "bench": cmd_bench,
+        "profile": cmd_profile,
+    }[ARGS.action](defn)
+
+
+if __name__ == "__main__":
+    main()

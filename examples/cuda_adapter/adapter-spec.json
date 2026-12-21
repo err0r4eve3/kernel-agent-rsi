@@ -1,9 +1,10 @@
 {
-  "compile_cmd": ["nvcc", "-O3", "--ptxas-options=-v", "-arch=sm_89", "{source}", "-o", "{artifact}"],
-  "reference_cmd": ["./examples/cuda_adapter/build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
-  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "compile_cmd": ["nvcc", "-O3", "--ptxas-options=-v", "-arch=sm_89", "{spec_dir}/harness.cu", "{source}", "-o", "{artifact}"],
+  "reference_cmd": ["{spec_dir}/build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
   "sanitizer_cmd": ["compute-sanitizer", "--error-exitcode", "1", "{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
   "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "harness_files": ["harness.cu", "reference_runner.cu"],
   "structured_errors": true,
   "timeout_sec": 120,
   "isolate_env": ["CUDA_CACHE_DISABLE=1"]

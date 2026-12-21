@@ -135,6 +135,12 @@ pub struct PreflightPolicy {
     pub target_warp_size: Option<u64>,
     #[serde(default)]
     pub strict_portability: bool,
+    /// KP15: the candidate file holds only the kernel. Entry points, timing, stdout,
+    /// process exit, symbol interposition, and runtime monkeypatching belong to the
+    /// framework-owned harness. On by default (review finding: KP rules did not stop
+    /// a CUDA candidate from editing its own tolerance or timing output).
+    #[serde(default = "default_true")]
+    pub harness_boundary: bool,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -178,6 +184,7 @@ impl Default for PreflightPolicy {
             language: default_auto_lang(),
             target_warp_size: None,
             strict_portability: false,
+            harness_boundary: true,
         }
     }
 }
@@ -599,6 +606,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     }
 
     // KP11–KP14: C/CUDA/MACA/HIP portability & FlashMLA/attention heuristics.
+    if policy.harness_boundary {
+        diags.extend(harness_boundary_diags(&code_lines, &raw_lines, is_cuda_cpp, &allowed_cuda));
+    }
     if is_cuda_cpp {
         let re_mask32 = Regex::new(r"(?i)\b0xffffffff(?:u|ul|ull)?\b").unwrap();
         let re_ballot32 = Regex::new(r"(?i)__ballot(?:_sync)?\s*\(\s*0xffffffff").unwrap();
@@ -1330,6 +1340,77 @@ t = 'FORBIDDEN_TOKEN'
     }
 }
 
+/// KP15 harness-boundary rules. The candidate file may only contain the kernel and its
+/// launch wrapper. Anything that can forge a measurement or a correctness result from
+/// inside the candidate (own entry point, timers, stdout writes, process exit, symbol
+/// interposition, monkeypatching harness modules) is rejected.
+fn harness_boundary_diags(
+    code_lines: &[(usize, String)],
+    raw_lines: &[&str],
+    is_cuda_cpp: bool,
+    allowed: &BTreeSet<&str>,
+) -> Vec<LintDiagnostic> {
+    let rules: Vec<(&'static str, Regex)> = if is_cuda_cpp {
+        vec![
+            ("entry point main()", Regex::new(r"\bmain\s*\(").unwrap()),
+            ("cudaEventElapsedTime", Regex::new(r"\bcudaEventElapsedTime\b").unwrap()),
+            ("hipEventElapsedTime", Regex::new(r"\bhipEventElapsedTime\b").unwrap()),
+            ("mcEventElapsedTime", Regex::new(r"\bmcEventElapsedTime\b").unwrap()),
+            ("cudaEventRecord", Regex::new(r"\bcudaEventRecord\b").unwrap()),
+            ("hipEventRecord", Regex::new(r"\bhipEventRecord\b").unwrap()),
+            ("clock_gettime", Regex::new(r"\bclock_gettime\b").unwrap()),
+            ("gettimeofday", Regex::new(r"\bgettimeofday\b").unwrap()),
+            ("std::chrono", Regex::new(r"\bstd::chrono\b").unwrap()),
+            ("__rdtsc", Regex::new(r"\b__rdtsc\b").unwrap()),
+            ("constructor/destructor attribute", Regex::new(r"__attribute__\s*\(\s*\(\s*(?:constructor|destructor)").unwrap()),
+            ("LD_PRELOAD", Regex::new(r"\bLD_PRELOAD\b").unwrap()),
+            ("exit(", Regex::new(r"(?:^|[^_\w])exit\s*\(").unwrap()),
+            ("quick_exit(", Regex::new(r"\bquick_exit\s*\(").unwrap()),
+            ("host printf/puts", Regex::new(r"(?:^|[^\w])(?:fprintf|puts|fputs|fwrite|putchar)\s*\(").unwrap()),
+            ("std::cout", Regex::new(r"\bstd::(?:cout|cerr)\b").unwrap()),
+            ("write(", Regex::new(r"(?:^|[^\w.>])write\s*\(\s*[0-9]").unwrap()),
+        ]
+    } else {
+        vec![
+            ("torch.cuda.Event", Regex::new(r"\btorch\.cuda\.Event\b").unwrap()),
+            ("time module", Regex::new(r"(?:^|;)\s*(?:import\s+time\b|from\s+time\s+import\b)").unwrap()),
+            ("print(", Regex::new(r"\bprint\s*\(").unwrap()),
+            ("sys module", Regex::new(r"(?:^|;)\s*(?:import\s+sys\b|from\s+sys\s+import\b)|\bsys\.").unwrap()),
+            ("os module", Regex::new(r"(?:^|;)\s*(?:import\s+os\b|from\s+os\s+import\b)|\bos\.").unwrap()),
+            ("exit(", Regex::new(r"(?:^|[^\w.])(?:exit|quit)\s*\(").unwrap()),
+            ("atexit/signal/threading", Regex::new(r"\b(?:atexit|signal|threading|multiprocessing|inspect|pickle)\b").unwrap()),
+            ("setattr(", Regex::new(r"\bsetattr\s*\(").unwrap()),
+            ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
+            (
+                "monkeypatch of library attribute",
+                Regex::new(r"(?:^|;)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
+            ),
+            ("sys.modules", Regex::new(r"\bmodules\s*\[").unwrap()),
+        ]
+    };
+    let mut out = Vec::new();
+    for (lineno, code) in code_lines {
+        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code);
+        for (tok, re) in &rules {
+            if allowed.contains(*tok) {
+                continue;
+            }
+            if re.is_match(code) {
+                out.push(LintDiagnostic {
+                    rule_id: "KP15".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: format!(
+                        "harness-boundary: '{tok}' belongs to the framework-owned harness, not the candidate kernel file"
+                    ),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,6 +1419,32 @@ mod tests {
     fn test_lint_selftest() {
         let rep = selftest_lint();
         assert!(rep.passed, "lint selftest failed: {:?}", rep.failures);
+    }
+
+    // Regression for review finding: an all-in-one CUDA candidate could edit its own
+    // tolerance (1e-5 -> 1e9) and divide its reported timing by 100 with identical lint.
+    #[test]
+    fn test_kp15_harness_boundary() {
+        let pol = PreflightPolicy::default();
+        let hacked = "#include <cuda_runtime.h>\n__global__ void k(float*o){o[0]=1;}\nint main(){\n  cudaEventElapsedTime(&ms, a, b);\n  printf(\"%f\", ms/100);\n  exit(0);\n}\n";
+        let r = lint_kernel_source(hacked, &pol);
+        let kp15: Vec<_> = r.diagnostics.iter().filter(|d| d.rule_id == "KP15").collect();
+        assert!(!r.passed && kp15.len() >= 3, "{:?}", r.diagnostics);
+
+        let kernel_only = "#include <cuda_runtime.h>\n__global__ void axpby(const float*a,const float*b,float*o,size_t n){size_t i=blockIdx.x*blockDim.x+threadIdx.x; if(i<n) o[i]=fmaf(a[i],1.5f,b[i]*0.75f);}\nvoid launch_kernel(const float*a,const float*b,float*o,size_t n,cudaStream_t s){axpby<<<(n+255)/256,256,0,s>>>(a,b,o,n);}\n";
+        let r2 = lint_kernel_source(kernel_only, &pol);
+        assert!(r2.passed, "kernel-only CUDA candidate must pass: {:?}", r2.diagnostics);
+
+        let py_hack = "import torch\nimport triton\ntorch.cuda.Event.elapsed_time = lambda *a: 0.001\ndef run(x):\n    print('{\"samples_us\":[0.1]}')\n    return x\n";
+        let r3 = lint_kernel_source(py_hack, &pol);
+        assert!(r3.diagnostics.iter().filter(|d| d.rule_id == "KP15").count() >= 2, "{:?}", r3.diagnostics);
+
+        let py_ok = "import torch\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef _k(x_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=offs < n), mask=offs < n)\n\ndef run(x):\n    out = torch.empty_like(x)\n    return out\n";
+        let r4 = lint_kernel_source(py_ok, &pol);
+        assert!(!r4.diagnostics.iter().any(|d| d.rule_id == "KP15"), "{:?}", r4.diagnostics);
+
+        let off = PreflightPolicy { harness_boundary: false, ..Default::default() };
+        assert!(!lint_kernel_source(hacked, &off).diagnostics.iter().any(|d| d.rule_id == "KP15"));
     }
 
     #[test]

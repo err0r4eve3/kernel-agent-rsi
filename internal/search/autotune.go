@@ -242,26 +242,18 @@ func expandRandom(space TuneSpace) []map[string]string {
 	return out
 }
 
+// meanVerdictGain returns the total-time reduction across cases (not the mean of per-case
+// percentages, which lets a small case dominate) and the worst verdict by severity.
 func meanVerdictGain(verdicts []verify.VerdictResult) (float64, string) {
+	return weightedVerdictGain(verdicts, nil)
+}
+
+func weightedVerdictGain(verdicts []verify.VerdictResult, weights map[int]float64) (float64, string) {
 	if len(verdicts) == 0 {
 		return 0, "UNKNOWN"
 	}
-	sum := 0.0
-	cnt := 0
-	worst := verdicts[0].Verdict
-	for _, v := range verdicts {
-		if v.MeanReductionPct != nil {
-			sum += *v.MeanReductionPct
-			cnt++
-		}
-		if v.Verdict == "INCORRECT" || v.Verdict == "CHECK_MEASUREMENT" {
-			worst = v.Verdict
-		}
-	}
-	if cnt == 0 {
-		return 0, worst
-	}
-	return sum / float64(cnt), worst
+	agg := funnel.AggregateVerdicts(verdicts, weights)
+	return agg.GainPct, agg.WorstVerdict
 }
 
 func meanT1GainPct(summary []funnel.T1CaseResult) float64 {
@@ -361,13 +353,18 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 		}
 		lam := 0.5
 		srep, err := funnel.RunScreen(funnel.ScreenConfig{
-			ControlPath:     cfg.ControlPath,
-			CandidatePath:   candPath,
-			Cases:           cfg.Cases,
-			Adapter:         cfg.Adapter,
-			T1Resident:      cfg.T1Resident,
-			Verifier:        cfg.Verifier,
-			MemoryStore:     func() *memory.Store { if t1Only { return nil }; return cfg.MemoryStore }(),
+			ControlPath:   cfg.ControlPath,
+			CandidatePath: candPath,
+			Cases:         cfg.Cases,
+			Adapter:       cfg.Adapter,
+			T1Resident:    cfg.T1Resident,
+			Verifier:      cfg.Verifier,
+			MemoryStore: func() *memory.Store {
+				if t1Only {
+					return nil
+				}
+				return cfg.MemoryStore
+			}(),
 			ArchSpec:        cfg.ArchSpec,
 			Family:          "autotune",
 			CacheFile:       cacheFile,

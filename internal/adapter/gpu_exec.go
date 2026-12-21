@@ -33,6 +33,62 @@ type CmdAdapterSpec struct {
 	IsolateEnv       []string `json:"isolate_env,omitempty"`
 	MinFreeMemMB     int      `json:"min_free_mem_mb,omitempty"`
 	MaxRunnableProcs int      `json:"max_runnable_procs,omitempty"`
+	// HarnessFiles lists framework-owned files (check/bench drivers, tolerances, reference
+	// data generators). Their combined SHA-256 is part of every check cache key and is
+	// reported as harness_sha256, so the candidate cannot silently ship its own judge.
+	HarnessFiles []string `json:"harness_files,omitempty"`
+	// RecheckEveryMeasure restores the pre-v0.10 behaviour of re-running check_cmd and
+	// sanitizer_cmd inside every timing process. Off by default: a passing check is cached
+	// per (native binary, case, mode, seed, harness) and reused by later measure calls.
+	RecheckEveryMeasure bool `json:"recheck_every_measure,omitempty"`
+}
+
+// compilePerCase reports whether the compile command specializes on the case ID.
+func compilePerCase(compileCmd []string) bool {
+	for _, a := range compileCmd {
+		if strings.Contains(a, "{case}") {
+			return true
+		}
+	}
+	return false
+}
+
+// HarnessDigest hashes framework-owned harness files in order. Missing files are an error:
+// a spec that names a harness must be able to prove which harness judged the candidate.
+func HarnessDigest(paths []string, baseDir string) (string, error) {
+	if len(paths) == 0 {
+		return "", nil
+	}
+	h := sha256.New()
+	for _, p := range paths {
+		if !filepath.IsAbs(p) && baseDir != "" {
+			p = filepath.Join(baseDir, p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("harness file %q: %w", p, err)
+		}
+		sum := sha256.Sum256(b)
+		h.Write([]byte(filepath.Base(p)))
+		h.Write([]byte{0})
+		h.Write(sum[:])
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func checkStampKey(binaryID string, caseID int, mode string, seed int, harness string, checkCmd, sanCmd []string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%d|%s|%d|%s|", binaryID, caseID, mode, seed, harness)
+	for _, a := range checkCmd {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	h.Write([]byte{1})
+	for _, a := range sanCmd {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 const maxDiagBytes = 8192
@@ -59,7 +115,9 @@ func compileCacheKey(srcSHA string, caseID int, compileCmd []string) string {
 	h := sha256.New()
 	h.Write([]byte(srcSHA))
 	h.Write([]byte("|"))
-	h.Write([]byte(strconv.Itoa(caseID)))
+	if compilePerCase(compileCmd) {
+		h.Write([]byte(strconv.Itoa(caseID)))
+	}
 	h.Write([]byte("|"))
 	for _, a := range compileCmd {
 		h.Write([]byte(a))
@@ -243,6 +301,14 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	}
 
 	artifact := filepath.Join(workCache, fmt.Sprintf("kernel_case_%d", *caseID))
+	if len(spec.CompileCmd) > 0 && !compilePerCase(spec.CompileCmd) {
+		// One binary serves every case: compile once per source instead of once per case.
+		artifact = filepath.Join(workCache, "kernel_shared")
+	}
+	harnessSHA, herr := HarnessDigest(spec.HarnessFiles, filepath.Dir(specPath))
+	if herr != nil {
+		return herr
+	}
 	refOut := filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", *caseID, safeFileToken(*mode), *seed))
 
 	timeout := time.Duration(spec.TimeoutSec) * time.Second
@@ -251,15 +317,16 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	}
 
 	vars := map[string]string{
-		"source":      absSource,
-		"source_sha":  srcSHA,
-		"case":        strconv.Itoa(*caseID),
-		"mode":        *mode,
-		"seed":        strconv.Itoa(*seed),
-		"cache_dir":   workCache,
-		"artifact":    artifact,
-		"ref_out":     refOut,
-		"samples":     strconv.Itoa(*samples),
+		"spec_dir":     filepath.Dir(mustAbs(specPath)),
+		"source":       absSource,
+		"source_sha":   srcSHA,
+		"case":         strconv.Itoa(*caseID),
+		"mode":         *mode,
+		"seed":         strconv.Itoa(*seed),
+		"cache_dir":    workCache,
+		"artifact":     artifact,
+		"ref_out":      refOut,
+		"samples":      strconv.Itoa(*samples),
 		"timing_mode":  *timingMode,
 		"flush_bytes":  strconv.FormatInt(*flushBytes, 10),
 		"device_index": strconv.Itoa(*deviceIndex),
@@ -289,6 +356,17 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	if len(spec.CompileCmd) > 0 {
 		stampPath := artifact + ".karsi-stamp"
 		cKey := compileCacheKey(srcSHA, *caseID, spec.CompileCmd)
+		// Serialize compiles of the same artifact (multi-GPU pools may race on one source).
+		compileLock, lerr := os.OpenFile(artifact+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+		if lerr != nil {
+			return lerr
+		}
+		_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_EX)
+		// Early error returns below leave the lock to process exit (adapter-cmd is short-lived).
+		unlockCompile := func() {
+			_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_UN)
+			_ = compileLock.Close()
+		}
 		if stBytes, rerr := os.ReadFile(stampPath); rerr == nil {
 			parts := strings.Split(strings.TrimSpace(string(stBytes)), "\n")
 			if len(parts) == 2 && parts[0] == cKey {
@@ -341,6 +419,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			t := true
 			compileOK = &t
 		}
+		unlockCompile()
 	}
 
 	// 2. Isolated reference generation (cached atomically under flock by case/mode/seed).
@@ -371,10 +450,25 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	}
 
 	// 3. Isolated correctness check in a separate subprocess (capturing diagnostics).
+	// A passing check+sanitizer result is cached per native binary so timing processes do
+	// not re-validate the same binary 2*paired_procs times.
+	binaryID := srcSHA
+	if nativeSig != nil && *nativeSig != "" {
+		binaryID = "native:" + *nativeSig
+	}
+	checkStamp := filepath.Join(workCache, "check-"+checkStampKey(binaryID, *caseID, *mode, *seed, harnessSHA, spec.CheckCmd, spec.SanitizerCmd)+".ok")
+	oraclePath := strings.TrimSuffix(checkStamp, ".ok") + ".oracle.json"
+	vars["oracle_out"] = oraclePath
+	checkCached := false
+	if !spec.RecheckEveryMeasure && (len(spec.CheckCmd) > 0 || len(spec.SanitizerCmd) > 0) {
+		if _, serr := os.Stat(checkStamp); serr == nil {
+			checkCached = true
+		}
+	}
 	correct := true
 	var checkStderr string
 	var errorStage string
-	if len(spec.CheckCmd) > 0 {
+	if len(spec.CheckCmd) > 0 && !checkCached {
 		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, vars))
 		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
 		kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
@@ -391,7 +485,11 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	// 3b. Optional compute-sanitizer / memory-safety gate.
 	var sanitizerPassed *bool
 	var sanitizerStderr string
-	if correct && len(spec.SanitizerCmd) > 0 {
+	if correct && len(spec.SanitizerCmd) > 0 && checkCached {
+		ok := true
+		sanitizerPassed = &ok
+	}
+	if correct && len(spec.SanitizerCmd) > 0 && !checkCached {
 		sArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.SanitizerCmd, vars))
 		sctx, scancel := context.WithTimeout(context.Background(), timeout)
 		sOut, sErr, err := runCmdWithProcessGroup(sctx, sArgs[0], sArgs[1:], env)
@@ -404,6 +502,16 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		if !ok {
 			correct = false
 			errorStage = "sanitizer"
+		}
+	}
+
+	if correct && !checkCached && (len(spec.CheckCmd) > 0 || len(spec.SanitizerCmd) > 0) {
+		_ = os.WriteFile(checkStamp, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+	}
+	oracleOut := ""
+	if usesVar(spec.CheckCmd, "oracle_out") {
+		if _, oerr := os.Stat(oraclePath); oerr == nil {
+			oracleOut = oraclePath
 		}
 	}
 
@@ -421,6 +529,9 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			PtxasRaw:        ptxasRaw,
 			ErrorStage:      errorStage,
 			ArtifactReused:  artifactReused,
+			CheckCached:     checkCached,
+			HarnessSHA256:   harnessSHA,
+			OracleOutPath:   oracleOut,
 		})
 	}
 
@@ -532,7 +643,19 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		PtxasRaw:            ptxasRaw,
 		ErrorStage:          errorStage,
 		ArtifactReused:      artifactReused,
+		CheckCached:         checkCached,
+		HarnessSHA256:       harnessSHA,
+		OracleOutPath:       oracleOut,
 	})
+}
+
+func usesVar(tmpl []string, name string) bool {
+	for _, a := range tmpl {
+		if strings.Contains(a, "{"+name+"}") {
+			return true
+		}
+	}
+	return false
 }
 
 func safeFileToken(s string) string {

@@ -326,6 +326,34 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
             "missing or invalid environment protocol schema (expected {ENVIRONMENT_SCHEMA})"
         ));
     }
+    // v0.10: exclusive-use metric. Utilization percent is a trailing-window average that
+    // always includes the bench's own kernels when read right after the bench exits, so
+    // real backends gate on the number of *foreign* compute processes instead.
+    if obj.get("activity_metric").and_then(Value::as_str) == Some("foreign_compute_procs") {
+        for key in ["foreign_procs_before", "foreign_procs_after"] {
+            let err_key = format!("{key}_error");
+            if let Some(err_val) = obj.get(&err_key) {
+                if !err_val.is_null() && err_val.as_str().map(|s| !s.is_empty()).unwrap_or(true) {
+                    return Err(format!("environment monitor error at {key}: {err_val}"));
+                }
+            }
+            match obj.get(key).and_then(exact_int) {
+                Some(0) => {}
+                Some(n) if n > 0 => {
+                    return Err(format!(
+                        "{n} foreign compute process(es) shared the GPU during timing ({key})"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "environment reading {key} must be a non-negative integer, got {:?}",
+                        obj.get(key)
+                    ));
+                }
+            }
+        }
+        return validate_env_extras(obj);
+    }
     let mut values = Vec::with_capacity(2);
     for key in ["before_percent", "after_percent"] {
         let err_key = format!("{key}_error");
@@ -350,10 +378,32 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
             "external physical GPU activity brackets timing: {values:?}"
         ));
     }
+    validate_env_extras(obj)
+}
+
+/// NVML clocks_throttle_reasons bits that do not indicate throttling of a running kernel:
+/// GpuIdle (0x1) and ApplicationsClocksSetting (0x2).
+pub const BENIGN_THROTTLE_MASK: u64 = 0x1 | 0x2;
+
+/// Returns true when a throttle-reason string reports real throttling after masking benign bits.
+pub fn throttle_is_active(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "none" || low == "[n/a]" || low == "n/a" {
+        return false;
+    }
+    if let Some(hex) = low.strip_prefix("0x") {
+        if let Ok(bits) = u64::from_str_radix(hex, 16) {
+            return bits & !BENIGN_THROTTLE_MASK != 0;
+        }
+    }
+    // Unknown textual form: treat as active (fail closed) unless it names only idle states.
+    !(low.contains("idle") && !low.contains("power") && !low.contains("thermal"))
+}
+
+fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
     // Optional v0.5 telemetry / stability guards (backward-compatible when absent).
     if let Some(reason) = obj.get("throttle_reasons").and_then(Value::as_str) {
-        let low = reason.trim().to_ascii_lowercase();
-        if !low.is_empty() && low != "none" && low != "0x0" && low != "0x0000000000000000" {
+        if throttle_is_active(reason) {
             return Err(format!("GPU throttling detected during timing: {reason}"));
         }
     }
@@ -1077,6 +1127,39 @@ mod tests {
             evaluate_case(&ok, &VerdictOptions::default()).verdict,
             Verdict::Gain
         );
+    }
+
+    #[test]
+    fn test_env_benign_throttle_bits_and_foreign_procs() {
+        // GpuIdle (0x1) and ApplicationsClocksSetting (0x2) must not be treated as throttling:
+        // an idle GPU read right before/after a bench reports exactly these bits.
+        let mut idle = base_row();
+        idle.environment_protocols.as_mut().unwrap()["control"][0]["throttle_reasons"] =
+            json!("0x0000000000000001");
+        idle.environment_protocols.as_mut().unwrap()["candidate"][0]["throttle_reasons"] =
+            json!("0x0000000000000003");
+        assert_eq!(evaluate_case(&idle, &VerdictOptions::default()).verdict, Verdict::Gain);
+        assert!(throttle_is_active("0x0000000000000005"));
+        assert!(!throttle_is_active("0x1"));
+
+        // Foreign-process metric: utilization percent is informational only.
+        let fp = json!({
+            "schema": crate::ENVIRONMENT_SCHEMA,
+            "activity_metric": "foreign_compute_procs",
+            "foreign_procs_before": 0, "foreign_procs_after": 0,
+            "util_percent_after": 97
+        });
+        let mut ok = base_row();
+        let n = ok.pairs_us.as_ref().map(|p| p.len()).unwrap_or(0);
+        let arr: Vec<Value> = (0..n).map(|_| fp.clone()).collect();
+        ok.environment_protocols = Some(json!({"control": arr.clone(), "candidate": arr}));
+        assert_eq!(evaluate_case(&ok, &VerdictOptions::default()).verdict, Verdict::Gain);
+
+        let mut shared = ok.clone();
+        shared.environment_protocols.as_mut().unwrap()["candidate"][0]["foreign_procs_after"] = json!(1);
+        let r = evaluate_case(&shared, &VerdictOptions::default());
+        assert_eq!(r.verdict, Verdict::CheckMeasurement);
+        assert!(r.reasons.iter().any(|s| s.contains("foreign compute process")));
     }
 
     #[test]

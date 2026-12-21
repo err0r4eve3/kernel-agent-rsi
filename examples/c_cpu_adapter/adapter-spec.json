@@ -1,8 +1,9 @@
 {
-  "compile_cmd": ["cc", "-O2", "{source}", "-lm", "-o", "{artifact}"],
-  "reference_cmd": ["cc", "-O2", "examples/c_cpu_adapter/reference.c", "-lm", "-o", "{cache_dir}/ref_bin"],
-  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "compile_cmd": ["cc", "-O2", "{spec_dir}/harness.c", "{source}", "-lm", "-o", "{artifact}"],
+  "reference_cmd": ["/bin/sh", "-c", "cc -O2 \"$1\" -lm -o \"$2\" && \"$2\" --case \"$3\" --seed \"$4\" --out \"$5\"", "sh", "{spec_dir}/reference.c", "{cache_dir}/ref_bin", "{case}", "{seed}", "{ref_out}"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
   "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "harness_files": ["harness.c", "reference.c"],
   "structured_errors": true,
   "timeout_sec": 30
 }

@@ -1,0 +1,25 @@
+{
+ "profile_cmd": [
+  "/root/uq-venv/bin/python",
+  "{spec_dir}/fi_harness.py",
+  "profile",
+  "--definition",
+  "/root/karsi/flashinfer_trace/definitions/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.json",
+  "--workloads",
+  "/root/karsi/flashinfer_trace/workloads/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.jsonl",
+  "--dataset-root",
+  "/root/karsi/flashinfer_trace",
+  "--source",
+  "{source}",
+  "--case",
+  "{case}",
+  "--peak-gbps",
+  "960"
+ ],
+ "case_weights": {},
+ "monitor": "noop",
+ "paired_procs": 4,
+ "paired_samples": 10,
+ "timing_mode": "cold",
+ "flush_bytes": 268435456
+}

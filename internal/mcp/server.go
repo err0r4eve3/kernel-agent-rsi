@@ -423,8 +423,10 @@ func (s *Server) toolDefs() []map[string]any {
 
 func (s *Server) sharedToolRegistry(parentSource string) *tools.Registry {
 	var kbs *kb.Store
-	if s.KBDir != "" {
-		kbs, _ = kb.Load(s.KBDir)
+	if kbDir := kb.DiscoverDir(s.KBDir); kbDir != "" {
+		if _, err := os.Stat(kbDir); err == nil {
+			kbs, _ = kb.Load(kbDir)
+		}
 	}
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
 		Verifier: s.Verifier,
@@ -786,10 +788,7 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		}
 		dir := args.Dir
 		if dir == "" {
-			dir = s.KBDir
-		}
-		if dir == "" {
-			dir = "kb"
+			dir = kb.DiscoverDir(s.KBDir)
 		}
 		st, err := kb.Load(dir)
 		if err != nil {
@@ -881,8 +880,10 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 		var kbs *kb.Store
-		if s.KBDir != "" {
-			kbs, _ = kb.Load(s.KBDir)
+		if kbDir := kb.DiscoverDir(s.KBDir); kbDir != "" {
+			if _, serr := os.Stat(kbDir); serr == nil {
+				kbs, _ = kb.Load(kbDir)
+			}
 		}
 		rep, err := brief.Build(brief.Config{
 			MemoryStore:    s.Memory,

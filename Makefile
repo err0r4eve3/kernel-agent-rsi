@@ -1,4 +1,4 @@
-.PHONY: build test test-race check clean
+.PHONY: build test test-race check release-bundle clean
 
 RUST_BIN := target/release/karsi-verify
 GO_BIN   := bin/kernel-agent-rsi
@@ -24,6 +24,9 @@ check: build
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .
 	./$(GO_BIN) demo
+
+release-bundle: build
+	./scripts/package_release.sh --verify
 
 clean:
 	rm -rf $(GO_BIN) bin/karsi-relay bin/karsi-ctl bin/karsi-rsi coverage.out

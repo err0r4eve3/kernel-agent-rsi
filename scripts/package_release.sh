@@ -1,0 +1,247 @@
+#!/bin/sh
+# package_release.sh - Build a self-contained offline Codex CLI release tarball
+# containing all 5 binaries, kb/, docs/, templates/, skills/, examples/, install.sh,
+# CODEX-START.md, MANIFEST.json, and SHA256SUMS. Pure POSIX sh, zero Python.
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+VERSION=""
+TARGET=""
+BIN_DIR=""
+VERIFY_BIN=""
+OUT_DIR="$REPO_ROOT/dist"
+VERIFY=0
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/package_release.sh [options]
+
+Options:
+  --version <ver>     Release version (default: git describe --tags or dev-<sha>)
+  --target <os-arch>  Target slug (default: detected <os>-<arch>)
+  --bin-dir <dir>     Directory holding Go binaries (default: <repo>/bin)
+  --verify-bin <path> Path to karsi-verify binary (default: <repo>/target/release/karsi-verify)
+  --out-dir <dir>     Output directory for tarball (default: <repo>/dist)
+  --verify            End-to-end offline install, KB discovery, and MCP smoke test
+  -h, --help          Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      VERSION="$2"
+      shift 2
+      ;;
+    --target)
+      TARGET="$2"
+      shift 2
+      ;;
+    --bin-dir)
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    --verify-bin)
+      VERIFY_BIN="$2"
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --verify)
+      VERIFY=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+detect_target() {
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+  esac
+  printf '%s-%s' "$os" "$arch"
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1"
+  else
+    shasum -a 256 "$1"
+  fi
+}
+
+sha256_check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$1"
+  else
+    shasum -a 256 -c "$1"
+  fi
+}
+
+if [ -z "$VERSION" ]; then
+  if v=$(git -C "$REPO_ROOT" describe --tags --exact-match 2>/dev/null); then
+    VERSION="$v"
+  else
+    sha=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "local")
+    VERSION="dev-$sha"
+  fi
+fi
+if [ -z "$TARGET" ]; then
+  TARGET=$(detect_target)
+fi
+if [ -z "$BIN_DIR" ]; then
+  BIN_DIR="$REPO_ROOT/bin"
+fi
+if [ -z "$VERIFY_BIN" ]; then
+  VERIFY_BIN="$REPO_ROOT/target/release/karsi-verify"
+fi
+
+for b in kernel-agent-rsi karsi-ctl karsi-relay karsi-rsi; do
+  if [ ! -f "$BIN_DIR/$b" ]; then
+    echo "error: missing Go binary $BIN_DIR/$b (run make build first)" >&2
+    exit 1
+  fi
+done
+if [ ! -f "$VERIFY_BIN" ]; then
+  echo "error: missing Rust binary $VERIFY_BIN (run cargo build --release --bin karsi-verify)" >&2
+  exit 1
+fi
+
+BUNDLE_NAME="kernel-agent-rsi-${VERSION}-${TARGET}"
+TARBALL="${BUNDLE_NAME}.tar.gz"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/karsi-pack-XXXXXX")
+trap 'rm -rf "$WORK"' EXIT INT TERM
+STAGE="$WORK/$BUNDLE_NAME"
+mkdir -p "$STAGE/bin"
+
+for b in kernel-agent-rsi karsi-ctl karsi-relay karsi-rsi; do
+  cp "$BIN_DIR/$b" "$STAGE/bin/$b"
+  chmod +x "$STAGE/bin/$b"
+done
+cp "$VERIFY_BIN" "$STAGE/bin/karsi-verify"
+chmod +x "$STAGE/bin/karsi-verify"
+
+for d in kb docs templates skills examples; do
+  cp -R "$REPO_ROOT/$d" "$STAGE/$d"
+done
+find "$STAGE" -name '.DS_Store' -delete
+
+cp "$REPO_ROOT/scripts/install_codex_bundle.sh" "$STAGE/install.sh"
+chmod +x "$STAGE/install.sh"
+cp "$REPO_ROOT/docs/codex-bundle.md" "$STAGE/CODEX-START.md"
+for f in README.md README.zh-CN.md LICENSE; do
+  if [ -f "$REPO_ROOT/$f" ]; then
+    cp "$REPO_ROOT/$f" "$STAGE/$f"
+  fi
+done
+
+GIT_COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+KB_COUNT=0
+KB_JSON=""
+for f in "$STAGE"/kb/*.md "$STAGE"/kb/*.json; do
+  [ -f "$f" ] || continue
+  base=$(basename "$f")
+  KB_COUNT=$((KB_COUNT + 1))
+  if [ -n "$KB_JSON" ]; then
+    KB_JSON="${KB_JSON}, "
+  fi
+  KB_JSON="${KB_JSON}\"${base}\""
+done
+
+cat > "$STAGE/MANIFEST.json" <<EOF
+{
+  "name": "kernel-agent-rsi",
+  "version": "$VERSION",
+  "target": "$TARGET",
+  "git_commit": "$GIT_COMMIT",
+  "built_at": "$BUILT_AT",
+  "binaries": ["kernel-agent-rsi", "karsi-verify", "karsi-ctl", "karsi-relay", "karsi-rsi"],
+  "kb_cards_count": $KB_COUNT,
+  "kb_cards": [$KB_JSON],
+  "included_dirs": ["bin", "kb", "docs", "templates", "skills", "examples"]
+}
+EOF
+
+(
+  cd "$STAGE"
+  find . -type f ! -name 'SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+    sha256_file "$rel"
+  done > SHA256SUMS
+)
+
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
+(
+  cd "$WORK"
+  COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$TARBALL" "$BUNDLE_NAME"
+)
+(
+  cd "$OUT_DIR"
+  sha256_file "$TARBALL" > "${TARBALL}.sha256"
+)
+
+echo "packed: $OUT_DIR/$TARBALL (kb_cards=$KB_COUNT)"
+echo "sha256: $OUT_DIR/${TARBALL}.sha256"
+
+if [ "$VERIFY" -eq 1 ]; then
+  echo "verifying offline bundle end-to-end..."
+  VERIFY_DIR="$WORK/verify"
+  VERIFY_HOME="$WORK/verify/fakehome"
+  mkdir -p "$VERIFY_DIR/unpack" "$VERIFY_HOME" "$VERIFY_DIR/codex" "$VERIFY_DIR/empty-cwd"
+  (
+    cd "$OUT_DIR"
+    sha256_check "${TARBALL}.sha256" >/dev/null
+  )
+  tar -xzf "$OUT_DIR/$TARBALL" -C "$VERIFY_DIR/unpack"
+  (
+    cd "$VERIFY_DIR/unpack/$BUNDLE_NAME"
+    HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh >/dev/null
+  )
+  KB_BIN="$VERIFY_HOME/.local/bin/kernel-agent-rsi"
+  test -x "$KB_BIN"
+  test -f "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/SKILL.md"
+  test -d "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/references/kb"
+  grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/codex/config.toml"
+
+  (
+    cd "$VERIFY_DIR/empty-cwd"
+    HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$KB_BIN" selftest >/dev/null
+    list_out=$(HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$KB_BIN" kb list)
+    card_count=$(printf '%s\n' "$list_out" | grep -c '"id":' || true)
+    if [ "$card_count" -lt "$KB_COUNT" ]; then
+      echo "error: expected at least $KB_COUNT KB cards, got $card_count" >&2
+      exit 1
+    fi
+    search_out=$(HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$KB_BIN" kb search --query "maca warp64 split-kv")
+    if ! printf '%s\n' "$search_out" | grep -q '"id":'; then
+      echo "error: kb search returned no hits in empty cwd: $search_out" >&2
+      exit 1
+    fi
+    mcp_in='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"FlashMLA"}}}'
+    mcp_out=$(printf '%s\n' "$mcp_in" | HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$KB_BIN" mcp)
+    if ! printf '%s\n' "$mcp_out" | grep -qF 'flash-mla-split-kv-lse'; then
+      echo "error: MCP kb_search did not return expected KB card: $mcp_out" >&2
+      exit 1
+    fi
+  )
+  echo "verify ok: tarball checksum, install.sh, skill refs, config.toml, selftest, kb list ($KB_COUNT cards), kb search, MCP kb_search passed"
+fi

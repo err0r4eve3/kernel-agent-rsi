@@ -531,3 +531,55 @@ func TestMCPSharedToolsReadHashlinesAndLintPatch(t *testing.T) {
 		t.Fatalf("unexpected lint_and_check_patch response: %s", lines[1])
 	}
 }
+
+func TestMCPKBAutoDiscoveryFromEnvInEmptyCwd(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	tmp := t.TempDir()
+	kbDir := filepath.Join(tmp, "bundle-kb")
+	emptyCwd := filepath.Join(tmp, "empty-cwd")
+	if err := os.MkdirAll(kbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(emptyCwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "flash_mla_tip.md"), []byte("---\nid: flash_mla_tip\ntitle: FlashMLA Tip\ntags: [flashmla, split-kv]\n---\nUse Split-KV LSE merging for long decode FlashMLA workloads.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("KARSI_KB_DIR", kbDir)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(emptyCwd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	srv := &Server{Verifier: c}
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"FlashMLA Split-KV"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"FlashMLA Split-KV","max_bytes":3600}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "flash_mla_tip") || strings.Contains(lines[0], `"isError":true`) {
+		t.Fatalf("expected kb_search to hit flash_mla_tip via KARSI_KB_DIR: %s", lines[0])
+	}
+	if strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[1], "FlashMLA") {
+		t.Fatalf("expected context_pack to include FlashMLA KB hit via KARSI_KB_DIR: %s", lines[1])
+	}
+}

@@ -47,6 +47,18 @@ make test-race
 make check
 ```
 
+### 离线发布包与 Codex CLI 一键接入
+
+GitHub Release 压缩包（`linux-amd64` / `linux-arm64` musl 静态链接、`darwin-arm64`）已打包全部 5 个二进制、`kb/` 知识库、`docs/` 经验文档、`templates/` 模板、`skills/kernel-agent-rsi/`、`examples/` 适配器示例、`install.sh` 与 `CODEX-START.md`。解压后直接运行：
+
+```bash
+tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
+cd kernel-agent-rsi-<version>-linux-amd64
+./install.sh
+```
+
+详见 [docs/codex-bundle.md](docs/codex-bundle.md)（含知识库自动发现、Codex MCP 挂载与首条开跑指令）。
+
 ## 真实 GPU 与官方 Profiler 接入（零 Python）
 
 - [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md)：通过 `--adapter-spec` 接入 `nvcc`/CUDA 或 ROCm/HIP 二进制评测流程。

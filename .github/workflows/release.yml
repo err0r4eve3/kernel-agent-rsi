@@ -35,7 +35,7 @@ jobs:
             rust_target: aarch64-unknown-linux-musl
             use_musl: true
           - target: darwin-arm64
-            runs_on: macos-14
+            runs_on: macos-latest
             goos: darwin
             goarch: arm64
             rust_target: aarch64-apple-darwin
@@ -87,9 +87,9 @@ jobs:
         if: matrix.use_musl
         run: |
           file "target/${{ matrix.rust_target }}/release/karsi-verify" dist-bin/*
-          file "target/${{ matrix.rust_target }}/release/karsi-verify" | grep -qi "statically linked"
+          file "target/${{ matrix.rust_target }}/release/karsi-verify" | grep -qiE "statically linked|static-pie linked"
           for b in dist-bin/*; do
-            file "$b" | grep -qi "statically linked"
+            file "$b" | grep -qiE "statically linked|static-pie linked"
           done
 
       - name: Package and verify offline Codex CLI bundle

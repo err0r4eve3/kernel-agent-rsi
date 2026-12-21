@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 )
 
@@ -54,7 +55,8 @@ type StatusReport struct {
 // Queue is a single-GPU FIFO queue protected by a POSIX flock file lock.
 // At most one job may be RUNNING per queue directory at any instant.
 type Queue struct {
-	Dir string
+	Dir       string
+	HostGuard *adapter.HostGuardConfig
 }
 
 func Open(dir string) (*Queue, error) {
@@ -168,16 +170,24 @@ func (q *Queue) Tick() (StatusReport, error) {
 		}
 
 		if running == 0 {
-			for i := range *jobs {
-				j := &(*jobs)[i]
-				if j.State == StateQueued {
-					if _, err := runner.Start(j.AttemptDir); err != nil {
-						return err
+			canStart := true
+			if q.HostGuard != nil && (q.HostGuard.MinFreeMemMB > 0 || q.HostGuard.MaxRunnableProcs > 0) {
+				if !adapter.CheckHostGuard(*q.HostGuard).Passed {
+					canStart = false
+				}
+			}
+			if canStart {
+				for i := range *jobs {
+					j := &(*jobs)[i]
+					if j.State == StateQueued {
+						if _, err := runner.Start(j.AttemptDir); err != nil {
+							return err
+						}
+						j.State = StateRunning
+						j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+						running = 1
+						break
 					}
-					j.State = StateRunning
-					j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
-					running = 1
-					break
 				}
 			}
 		}

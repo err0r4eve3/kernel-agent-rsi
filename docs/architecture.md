@@ -76,8 +76,8 @@ Anything faster than `floor_us * (1 - tolerance)` is flagged `SUSPICIOUS_TOO_FAS
 
 - `VERDICT.md`: compact Markdown table so agents read verdict lines instead of dumping megabytes of logs.
 - `EXPERIMENTS.tsv`: append-only 11-column log guarded by `ledger-lint`.
-- `closed-index`: deduplication search and `mechanism_family x case` coverage matrix.
-- `runner.py`: freezes inputs with SHA-256 into `source-manifest.json`, supports `local` and `ssh` transports, exits `75` (`DEADLINE_REACHED`) on `follow --timeout` without killing the job, and checks input immutability during `collect`.
+- `closed-index`: deduplication search and `mechanism_family x case` coverage matrix (`memory closed-index`, plus `memory mixed-effects`).
+- `runner`: pure-Go resumable job runner (`internal/runner`) freezing inputs with SHA-256 into `source-manifest.json`, supporting `local` and `ssh` transports, exiting `75` (`DEADLINE_REACHED`) on `follow --timeout` without killing the job, and checking input immutability during `collect`.
 - `FREEZE.json` + `SHA256SUMS`: binds final source, verification artifacts, and receipts.
 
 ## 7. Optional Pre-GPU UQ Pruning & Routing
@@ -92,3 +92,10 @@ To eliminate dual-language drift and prevent weak/fast agent models from bypassi
 - **Go `internal/memory`**: file-truth 3-layer store — L2 immutable append-only `episodes/episodes.jsonl` (+ snapshots & SHA-256), L1 `notes/*.md` (`notes.lock` + Rust `memlint` write gate), L0 `index.md` (budget & dead-link checked), rebuildable pure-Go BM25 inverted index protected by cross-process `flock` (`recall` attaches verbatim L2 excerpts), and non-destructive `regrade`.
 - **Go `internal/funnel` + `internal/adapter` + `internal/queue` + `internal/mcp`**: `T0 -> T1 (baseline cache + ShapeEarlyStopper) -> T2 (fresh isolated ABBA/BAAB)` funnel with optional `MonitorLoss` drift alarm, pure-Go `adapter-synthetic` and process-isolated `adapter-cmd` (plus Go GPU monitors `nvidia-smi`/`rocm-smi`/`mx-smi`/`noop`/`mock`), POSIX `flock` single-GPU FIFO queue (at most 1 `RUNNING` job), and low-entropy stdio MCP server.
 - **Go `internal/rsi`**: monotonic rule-to-enforcer registry (`guard > lint > gate > prose`), offline `dream` staging with unified diff, `rsi gate` running 3-arm replay (`baseline`, `candidate`, `no_memory`) strictly **outside `$HOME`**, and `apply`/`rollback` backups.
+
+## 9. Official Public Profilers & Competition-Hardened Guards (v0.4)
+
+- **Rust `crates/karsi-core/src/profiler.rs` (`analyze_profile`, `karsi-profile/v1`)**: external `--arch-spec` injection (no hardcoded unpublished hardware specs), 3-limit occupancy (`threads`, `registers`, `shared_mem`) reporting `resident_threads_per_cu` and single-wave criterion (`waves <= 1.0`), explicit `partial_upper_bound` coverage self-reporting when any limit is missing, `mcprofiler_fixed_window_total_cycles` trap warning, bottleneck -> lever/anti-pattern routing, and automatic `byte_floor`/`roofline` checks.
+- **Go `internal/profiler`**: zero-Python, process-group-isolated drivers and offline `--parse-file` parsers for `ncu`, `nsys`, `mcprofiler`, `rocprofv3`, and `custom` templates, archiving raw reports to L2 `blobs/<id>/profile.raw`.
+- **Fail-closed v0.4 guards**: `verdict.rs` rejects missing/blank `control_native_signature` or `candidate_native_signature` as `CHECK_MEASUREMENT`; `adapter/gpu_exec.go` refuses missing compile artifacts and never fabricates cold `pre_call_flushes`; `adapter/host_guard.go` blocks compile/bench/queue launches when host memory or runnable procs breach thresholds; `funnel` writes `VERDICT.md`, supports `--compile-only` impact-radius diffs, and exposes `--allow-identical-cases`.
+- **Priced coverage tooling (`internal/memory/coverage.go`)**: `memory closed-index` (`mechanism_family x case`, merging L2 episodes and optional 11-column TSV without closing `INCONCLUSIVE`) and `memory mixed-effects` (surfaces cross-case `GAIN + REGRESSION` candidates for shape-gated dispatch).

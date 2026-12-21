@@ -153,3 +153,77 @@ func RecordEnvironmentReading(proto map[string]any, mon Monitor, key string) {
 	}
 	proto[key] = val
 }
+
+// Telemetry holds optional extended GPU stability signals alongside utilization.
+type Telemetry struct {
+	UtilPercent     int
+	SMClockMHz      *int
+	TempC           *int
+	ThrottleReasons string
+}
+
+// ReadTelemetryBestEffort queries extended clock/temp/throttle data on nvidia-smi
+// and gracefully falls back to Monitor.ReadUsage on other backends or older drivers.
+func ReadTelemetryBestEffort(mon Monitor) (Telemetry, error) {
+	cm, ok := mon.(cliMonitor)
+	if !ok || cm.backend != "nvidia-smi" {
+		u, err := mon.ReadUsage()
+		return Telemetry{UtilPercent: u}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cm.timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nvidia-smi",
+		"--id="+strconv.Itoa(cm.deviceIndex),
+		"--query-gpu=utilization.gpu,clocks.sm,temperature.gpu,clocks_throttle_reasons.active",
+		"--format=csv,noheader,nounits",
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		u, uerr := mon.ReadUsage()
+		return Telemetry{UtilPercent: u}, uerr
+	}
+	line := strings.TrimSpace(strings.Split(strings.TrimSpace(stdout.String()), "\n")[0])
+	parts := strings.Split(line, ",")
+	if len(parts) < 4 {
+		u, uerr := mon.ReadUsage()
+		return Telemetry{UtilPercent: u}, uerr
+	}
+	util, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || util < 0 || util > 100 {
+		return Telemetry{}, fmt.Errorf("parse nvidia-smi telemetry util %q", parts[0])
+	}
+	tel := Telemetry{
+		UtilPercent:     util,
+		ThrottleReasons: strings.TrimSpace(parts[3]),
+	}
+	if clk, cerr := strconv.Atoi(strings.TrimSpace(parts[1])); cerr == nil && clk > 0 {
+		tel.SMClockMHz = &clk
+	}
+	if tmp, terr := strconv.Atoi(strings.TrimSpace(parts[2])); terr == nil && tmp >= 0 {
+		tel.TempC = &tmp
+	}
+	return tel, nil
+}
+
+// RecordEnvironmentTelemetry captures utilization + optional clock/temp/throttle fields.
+func RecordEnvironmentTelemetry(proto map[string]any, mon Monitor, phase string) {
+	key := phase + "_percent"
+	tel, err := ReadTelemetryBestEffort(mon)
+	if err != nil {
+		proto[key] = nil
+		proto[key+"_error"] = err.Error()
+		return
+	}
+	proto[key] = tel.UtilPercent
+	if tel.SMClockMHz != nil {
+		proto["sm_clock_mhz_"+phase] = *tel.SMClockMHz
+	}
+	if tel.TempC != nil {
+		proto["temp_c_"+phase] = *tel.TempC
+	}
+	if tel.ThrottleReasons != "" && !strings.EqualFold(tel.ThrottleReasons, "none") &&
+		tel.ThrottleReasons != "0x0" && tel.ThrottleReasons != "0x0000000000000000" {
+		proto["throttle_reasons"] = tel.ThrottleReasons
+	}
+}

@@ -1,0 +1,202 @@
+package profiler
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func fixturesDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		cand := filepath.Join(dir, "testdata", "profilers")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("testdata/profilers not found")
+		}
+		dir = parent
+	}
+}
+
+func TestOfflineProfilersAndL2Archive(t *testing.T) {
+	fx := fixturesDir(t)
+	archPath := filepath.Join(fx, "arch_public_example.json")
+
+	client, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	store, err := memory.Open(filepath.Join(t.TempDir(), "mem"), client)
+	if err != nil {
+		t.Fatalf("memory.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. NCU raw CSV -> complete 3-limit occupancy (shared_mem binds -> single_wave_chain_bound).
+	ncuRaw, err := Run(RunConfig{
+		Backend:      BackendNCU,
+		ParseFile:    filepath.Join(fx, "ncu_raw.csv"),
+		ArchSpecPath: archPath,
+		MemoryStore:  store,
+		EpisodeID:    "ep-prof-ncu",
+		Family:       "occupancy",
+		Cases:        []string{"6"},
+		Verifier:     client,
+	})
+	if err != nil {
+		t.Fatalf("ncu raw Run failed: %v", err)
+	}
+	if ncuRaw.Schema != "karsi-profile/v1" || ncuRaw.Coverage.Overall != "complete" {
+		t.Fatalf("unexpected ncu raw report: %+v", ncuRaw)
+	}
+	k0 := ncuRaw.Kernels[0]
+	if k0.Occupancy.LimitingFactor != "shared_mem" || *k0.Occupancy.ResidentThreadsPerCU != 256 || *k0.Occupancy.SingleWave != true {
+		t.Fatalf("unexpected ncu occupancy: %+v", k0.Occupancy)
+	}
+	if ncuRaw.EpisodeID != "ep-prof-ncu" {
+		t.Fatalf("expected archived episode ep-prof-ncu, got %q", ncuRaw.EpisodeID)
+	}
+	vrep, err := store.VerifyEpisodes()
+	if err != nil || !vrep.Passed {
+		t.Fatalf("L2 verify failed after profile archive: %+v err=%v", vrep, err)
+	}
+
+	// 2. NCU details CSV -> static+dynamic shared mem summed (8192 bytes) and compute_mte_bound.
+	ncuDet, err := Run(RunConfig{
+		Backend:      BackendNCU,
+		ParseFile:    filepath.Join(fx, "ncu_details.csv"),
+		ArchSpecPath: archPath,
+		Verifier:     client,
+	})
+	if err != nil {
+		t.Fatalf("ncu details Run failed: %v", err)
+	}
+	if ncuDet.Kernels[0].Bottleneck != "compute_mte_bound" {
+		t.Fatalf("expected compute_mte_bound, got %s", ncuDet.Kernels[0].Bottleneck)
+	}
+	if ncuDet.Kernels[0].Occupancy.SharedMemLimitCTAs == nil || *ncuDet.Kernels[0].Occupancy.SharedMemLimitCTAs != 8 {
+		t.Fatalf("expected shared_mem_limit_ctas=8 (65536/(4096+4096)), got %+v", ncuDet.Kernels[0].Occupancy)
+	}
+
+	// 3. NSys CSV -> missing hardware counters explicitly flagged as insufficient/partial.
+	nsysRep, err := Run(RunConfig{
+		Backend:      BackendNSys,
+		ParseFile:    filepath.Join(fx, "nsys_kern_sum.csv"),
+		ArchSpecPath: archPath,
+		Verifier:     client,
+	})
+	if err != nil {
+		t.Fatalf("nsys Run failed: %v", err)
+	}
+	if len(nsysRep.Kernels) != 2 || nsysRep.Coverage.Overall == "complete" {
+		t.Fatalf("unexpected nsys report: %+v", nsysRep)
+	}
+	if nsysRep.Kernels[0].DeviceTimeUs == nil || *nsysRep.Kernels[0].DeviceTimeUs < 24.0 || *nsysRep.Kernels[0].DeviceTimeUs > 25.0 {
+		t.Fatalf("expected median time ~24.8us, got %v", nsysRep.Kernels[0].DeviceTimeUs)
+	}
+
+	// 4. mcProfiler JSON -> emits fixed sampling window warning, uses device_time_us (6.4us).
+	mcRep, err := Run(RunConfig{
+		Backend:      BackendMcProfiler,
+		ParseFile:    filepath.Join(fx, "mcprofiler_report.json"),
+		ArchSpecPath: archPath,
+		Verifier:     client,
+	})
+	if err != nil {
+		t.Fatalf("mcprofiler Run failed: %v", err)
+	}
+	warned := false
+	for _, w := range mcRep.Warnings {
+		if strings.Contains(w, "mcprofiler_fixed_window_total_cycles") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("expected mcprofiler fixed-window warning, got %v", mcRep.Warnings)
+	}
+	if mcRep.Kernels[0].DeviceTimeUs == nil || *mcRep.Kernels[0].DeviceTimeUs != 6.4 {
+		t.Fatalf("expected device_time_us=6.4, got %v", mcRep.Kernels[0].DeviceTimeUs)
+	}
+	if mcRep.Kernels[0].Bottleneck != "single_wave_chain_bound" {
+		t.Fatalf("expected single_wave_chain_bound (256 CTAs <= 4*100), got %s", mcRep.Kernels[0].Bottleneck)
+	}
+
+	// 5. rocprofv3 kernel stats CSV -> timing parsed and missing counters explicitly flagged.
+	rocRep, err := Run(RunConfig{
+		Backend:      BackendRocprofV3,
+		ParseFile:    filepath.Join(fx, "rocprofv3_kernel_stats.csv"),
+		ArchSpecPath: archPath,
+		Verifier:     client,
+	})
+	if err != nil {
+		t.Fatalf("rocprofv3 Run failed: %v", err)
+	}
+	if len(rocRep.Kernels) != 2 || rocRep.Coverage.Overall == "complete" {
+		t.Fatalf("unexpected rocprofv3 report: %+v", rocRep)
+	}
+	if rocRep.Kernels[0].DeviceTimeUs == nil || *rocRep.Kernels[0].DeviceTimeUs != 51.2 {
+		t.Fatalf("expected 51.2us, got %v", rocRep.Kernels[0].DeviceTimeUs)
+	}
+}
+
+func TestMcProfilerDirectoryAndCustomTemplate(t *testing.T) {
+	fx := fixturesDir(t)
+	tmp := t.TempDir()
+	b, _ := os.ReadFile(filepath.Join(fx, "mcprofiler_report.json"))
+	_ = os.WriteFile(filepath.Join(tmp, "event_batch_0.json"), b, 0o644)
+
+	client, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	dirRep, err := Run(RunConfig{
+		Backend:   BackendMcProfiler,
+		ParseFile: tmp,
+		Verifier:  client,
+	})
+	if err != nil || len(dirRep.Kernels) != 1 {
+		t.Fatalf("mcprofiler dir parse failed: %+v err=%v", dirRep, err)
+	}
+	if dirRep.Coverage.Overall == "complete" {
+		t.Fatalf("without arch_spec coverage must not be complete: %+v", dirRep.Coverage)
+	}
+
+	// Custom template writing JSON to {out_file}.
+	customRep, err := Run(RunConfig{
+		Backend:   BackendCustom,
+		CustomCmd: []string{"/bin/sh", "-c", `printf '{"backend":"custom","kernels":[{"name":"ck","device_time_us":15.0,"compute_pct":70.0,"memory_pct":20.0}]}\n' > "$1"`, "sh", "{out_file}"},
+		Verifier:  client,
+	})
+	if err != nil || len(customRep.Kernels) != 1 || customRep.Kernels[0].Bottleneck != "compute_mte_bound" {
+		t.Fatalf("custom profiler Run failed: %+v err=%v", customRep, err)
+	}
+
+	// Regression: ncu details CSV without Metric Unit column must not misread column 0.
+	noUnitCSV := []byte("ID,Kernel Name,Metric Name,Metric Value\n0,k_nounit,Duration,12.5\n0,k_nounit,Compute (SM) Throughput,70.0\n")
+	nuProf, err := ParseNCUCSV(noUnitCSV)
+	if err != nil || len(nuProf.Kernels) != 1 || nuProf.Kernels[0].DeviceTimeUs == nil || *nuProf.Kernels[0].DeviceTimeUs != 12.5 {
+		t.Fatalf("expected ncu details without Metric Unit to preserve value=12.5, got %+v err=%v", nuProf, err)
+	}
+
+	// Regression: mcProfiler nested metrics must preserve flops for roofline.
+	nestedJSON := []byte(`{"name":"k_nested","metrics":{"device_time_us":10.0,"dram_bytes":4000000,"flops":1000000000}}`)
+	npProf, err := ParseMcProfilerJSON(nestedJSON)
+	if err != nil || len(npProf.Kernels) != 1 || npProf.Kernels[0].FLOPs == nil || *npProf.Kernels[0].FLOPs != 1e9 {
+		t.Fatalf("expected nested mcprofiler metrics to preserve flops=1e9, got %+v err=%v", npProf, err)
+	}
+}

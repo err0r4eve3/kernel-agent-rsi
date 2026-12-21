@@ -52,11 +52,18 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		eps := byFamily[fam]
 		var srcLines []string
 		var bodyLines []string
+		var gains, fails int
 		for _, ep := range eps {
 			srcLines = append(srcLines, "  - "+ep.ID)
 			v := ep.Verdict
 			if v == "" {
 				v = "UNKNOWN"
+			}
+			switch v {
+			case "GAIN":
+				gains++
+			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
+				fails++
 			}
 			bodyLines = append(bodyLines, fmt.Sprintf("- [%s] `%s`: %s", ep.ID, v, ep.Summary))
 		}
@@ -66,7 +73,7 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")
-		sb.WriteString("# Family: " + fam + "\n\n")
+		sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n\n", fam, gains, fails))
 		sb.WriteString(strings.Join(bodyLines, "\n") + "\n")
 		out = append(out, StagedNote{
 			Slug:    "family-" + fam,

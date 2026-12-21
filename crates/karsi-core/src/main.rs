@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use karsi_core::diag::{amdahl_rank, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput};
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
 use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use karsi_core::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
 };
 use karsi_core::oracle::{byte_floor_check, roofline_check};
+use karsi_core::profiler::{analyze_profile, ProfileAnalyzeRequest};
 use karsi_core::uq::{BettingEProcessMonitor, ConformalRiskCalibrator};
 use karsi_core::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
@@ -107,6 +109,22 @@ enum Cmd {
         patterns_file: Option<PathBuf>,
         #[arg(long)]
         selftest: bool,
+    },
+    /// Analyze a normalized profiler payload JSON into karsi-profile/v1 diagnosis.
+    AnalyzeProfile {
+        input_json: PathBuf,
+    },
+    /// Parse `nvcc --ptxas-options=-v` stderr text into structured register/spill info.
+    Ptxas {
+        stderr_file: PathBuf,
+    },
+    /// Parse NVIDIA `compute-sanitizer` output into hazard summary JSON.
+    Sanitizer {
+        output_file: PathBuf,
+    },
+    /// Rank operators by Amdahl end-to-end speedup ceiling.
+    Amdahl {
+        ops_json: PathBuf,
     },
     /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
     Ipc,
@@ -293,6 +311,30 @@ fn run() -> Result<u8, String> {
             let rep = scan_path(&path, &extra)?;
             print_json(&rep)?;
             Ok(if rep.passed { 0 } else { 1 })
+        }
+        Cmd::AnalyzeProfile { input_json } => {
+            let req: ProfileAnalyzeRequest =
+                serde_json::from_str(&read_text(&input_json)?).map_err(|e| e.to_string())?;
+            let rep = analyze_profile(&req)?;
+            print_json(&rep)?;
+            Ok(0)
+        }
+        Cmd::Ptxas { stderr_file } => {
+            let rep = parse_ptxas_output(&read_text(&stderr_file)?);
+            print_json(&rep)?;
+            Ok(if rep.has_spills { 1 } else { 0 })
+        }
+        Cmd::Sanitizer { output_file } => {
+            let rep = parse_sanitizer_output(&read_text(&output_file)?);
+            print_json(&rep)?;
+            Ok(if rep.passed { 0 } else { 1 })
+        }
+        Cmd::Amdahl { ops_json } => {
+            let ops: Vec<AmdahlOpInput> =
+                serde_json::from_str(&read_text(&ops_json)?).map_err(|e| e.to_string())?;
+            let rep = amdahl_rank(&ops)?;
+            print_json(&rep)?;
+            Ok(0)
         }
         Cmd::Ipc => {
             let stdin = io::stdin();

@@ -1,0 +1,8 @@
+{
+  "compile_cmd": [],
+  "reference_cmd": ["your-flashinfer-bridge", "ref", "--case", "{case}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "check_cmd": ["your-flashinfer-bridge", "check", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "bench_cmd": ["your-flashinfer-bridge", "bench", "--source", "{source}", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "structured_errors": true,
+  "timeout_sec": 180
+}

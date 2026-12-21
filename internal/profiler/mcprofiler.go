@@ -1,0 +1,310 @@
+package profiler
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// BuildMcProfilerCommand builds the MetaX mcProfiler CLI command using public flags.
+func BuildMcProfilerCommand(cfg RunConfig, outDir string) []string {
+	bin := cfg.ProfilerBin
+	if bin == "" {
+		bin = "mcprofiler"
+	}
+	args := []string{bin}
+	if cfg.ConfigPath != "" {
+		args = append(args, "--config", cfg.ConfigPath)
+	}
+	args = append(args, "--output", outDir, "--")
+	args = append(args, cfg.Command...)
+	return args
+}
+
+// ParseMcProfilerPath parses a single JSON/CSV file or an mcProfiler output directory.
+func ParseMcProfilerPath(path string) (RawProfile, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return RawProfile{}, err
+	}
+	if !info.IsDir() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return RawProfile{}, err
+		}
+		if strings.HasSuffix(strings.ToLower(path), ".csv") {
+			return ParseMcProfilerCSV(raw)
+		}
+		return ParseMcProfilerJSON(raw)
+	}
+
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return RawProfile{}, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		low := strings.ToLower(e.Name())
+		if strings.HasSuffix(low, ".json") || strings.HasSuffix(low, ".csv") {
+			names = append(names, filepath.Join(path, e.Name()))
+		}
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return RawProfile{}, fmt.Errorf("no .json or .csv report files found in mcprofiler output dir %q", path)
+	}
+
+	merged := RawProfile{Backend: BackendMcProfiler}
+	var combinedRaw bytes.Buffer
+	for _, fp := range names {
+		data, err := os.ReadFile(fp)
+		if err != nil {
+			continue
+		}
+		combinedRaw.Write(data)
+		combinedRaw.WriteByte('\n')
+		var sub RawProfile
+		if strings.HasSuffix(strings.ToLower(fp), ".csv") {
+			sub, err = ParseMcProfilerCSV(data)
+		} else {
+			sub, err = ParseMcProfilerJSON(data)
+		}
+		if err == nil {
+			merged.Kernels = append(merged.Kernels, sub.Kernels...)
+			merged.Warnings = append(merged.Warnings, sub.Warnings...)
+			merged.MissingDimensions = append(merged.MissingDimensions, sub.MissingDimensions...)
+		}
+	}
+	merged.Warnings = dedupStrings(merged.Warnings)
+	merged.MissingDimensions = dedupStrings(merged.MissingDimensions)
+	merged.RawBytes = combinedRaw.Bytes()
+	if len(merged.Kernels) == 0 {
+		return merged, fmt.Errorf("failed to parse any kernel records from mcprofiler dir %q", path)
+	}
+	return merged, nil
+}
+
+func mcprofNumeric(m map[string]any, keys ...string) (float64, bool) {
+	for _, target := range keys {
+		tl := strings.ToLower(target)
+		for k, v := range m {
+			if strings.ToLower(k) == tl {
+				switch tv := v.(type) {
+				case float64:
+					return tv, true
+				case string:
+					return parseCleanFloat(tv)
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func mcprofString(m map[string]any, keys ...string) string {
+	for _, target := range keys {
+		tl := strings.ToLower(target)
+		for k, v := range m {
+			if strings.ToLower(k) == tl {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
+	k := verify.ProfileKernelInput{RawMetrics: map[string]float64{}}
+	k.Name = mcprofString(m, "name", "kernel_name", "kernel", "kernelName")
+	// Capture numeric metrics first so fixed-window keys are preserved for Rust warnings.
+	for key, val := range m {
+		if fv, ok := val.(float64); ok {
+			k.RawMetrics[key] = fv
+		} else if sv, ok := val.(string); ok {
+			if fv, ok2 := parseCleanFloat(sv); ok2 && !strings.Contains(strings.ToLower(key), "name") {
+				k.RawMetrics[key] = fv
+			}
+		}
+	}
+
+	// Never derive device_time_us from total_cycles (mcProfiler fixed sampling window).
+	if v, ok := mcprofNumeric(m, "device_time_us", "duration_us", "kernel_time_us"); ok && v > 0 {
+		k.DeviceTimeUs = floatPtr(v)
+	} else if v, ok := mcprofNumeric(m, "device_time_ns", "duration_ns"); ok && v > 0 {
+		k.DeviceTimeUs = floatPtr(v / 1000.0)
+	} else if v, ok := mcprofNumeric(m, "device_time_ms", "duration_ms"); ok && v > 0 {
+		k.DeviceTimeUs = floatPtr(v * 1000.0)
+	}
+
+	if v, ok := mcprofNumeric(m, "grid_ctas", "workgroups", "grid_size"); ok && v > 0 {
+		k.GridCTAs = uintPtr(uint64(v + 0.5))
+	}
+	if v, ok := mcprofNumeric(m, "threads_per_block", "block_size", "workgroup_size"); ok && v > 0 {
+		k.ThreadsPerBlock = uintPtr(uint64(v + 0.5))
+	}
+	if v, ok := mcprofNumeric(m, "registers_per_thread", "vgprs", "mtregs", "regs_per_thread"); ok && v > 0 {
+		k.RegistersPerThread = uintPtr(uint64(v + 0.5))
+	}
+	if v, ok := mcprofNumeric(m, "shared_mem_bytes", "lds_bytes", "smem_bytes"); ok && v >= 0 {
+		k.SharedMemBytes = uintPtr(uint64(v + 0.5))
+	}
+	if v, ok := mcprofNumeric(m, "dram_bytes", "global_bytes", "hbm_bytes"); ok && v >= 0 {
+		k.DRAMBytes = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "flops"); ok && v >= 0 {
+		k.FLOPs = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "compute_pct", "compute_busy_duty", "compute_busy_pct"); ok {
+		k.ComputePct = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "memory_pct", "mem_busy_pct", "dram_util_pct"); ok {
+		k.MemoryPct = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "l2_hit_pct", "l2_hit_rate"); ok {
+		k.L2HitPct = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "wave_life_cycles", "avg_wave_life_cycles", "Average Wave life cycles"); ok && v > 0 {
+		k.WaveLifeCycles = floatPtr(v)
+	}
+	if v, ok := mcprofNumeric(m, "total_cycles", "Total Cycles", "summary_total_cycles"); ok && v > 0 {
+		k.TotalCycles = floatPtr(v)
+	}
+
+	// Parse nested metrics map if present (common in event_batch_*.json).
+	if nested, ok := m["metrics"].(map[string]any); ok {
+		sub, _ := parseMcProfKernelMap(nested)
+		if k.DeviceTimeUs == nil {
+			k.DeviceTimeUs = sub.DeviceTimeUs
+		}
+		if k.GridCTAs == nil {
+			k.GridCTAs = sub.GridCTAs
+		}
+		if k.ThreadsPerBlock == nil {
+			k.ThreadsPerBlock = sub.ThreadsPerBlock
+		}
+		if k.RegistersPerThread == nil {
+			k.RegistersPerThread = sub.RegistersPerThread
+		}
+		if k.SharedMemBytes == nil {
+			k.SharedMemBytes = sub.SharedMemBytes
+		}
+		if k.DRAMBytes == nil {
+			k.DRAMBytes = sub.DRAMBytes
+		}
+		if k.FLOPs == nil {
+			k.FLOPs = sub.FLOPs
+		}
+		if k.ComputePct == nil {
+			k.ComputePct = sub.ComputePct
+		}
+		if k.MemoryPct == nil {
+			k.MemoryPct = sub.MemoryPct
+		}
+		if k.L2HitPct == nil {
+			k.L2HitPct = sub.L2HitPct
+		}
+		if k.WaveLifeCycles == nil {
+			k.WaveLifeCycles = sub.WaveLifeCycles
+		}
+		if k.TotalCycles == nil {
+			k.TotalCycles = sub.TotalCycles
+		}
+		for rk, rv := range sub.RawMetrics {
+			k.RawMetrics[rk] = rv
+		}
+	}
+
+	if k.Name == "" && k.DeviceTimeUs == nil && k.TotalCycles == nil && k.WaveLifeCycles == nil {
+		return k, false
+	}
+	if k.Name == "" {
+		k.Name = "mcprof_kernel"
+	}
+	return k, true
+}
+
+// ParseMcProfilerJSON parses mcProfiler JSON exports (single object, array, {"kernels": [...]}, or {"events": [...]}).
+func ParseMcProfilerJSON(raw []byte) (RawProfile, error) {
+	prof := RawProfile{Backend: BackendMcProfiler, RawBytes: raw}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return prof, fmt.Errorf("empty mcprofiler JSON")
+	}
+
+	var items []map[string]any
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return prof, fmt.Errorf("parse mcprofiler JSON array: %w", err)
+		}
+	} else {
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return prof, fmt.Errorf("parse mcprofiler JSON object: %w", err)
+		}
+		extracted := false
+		for _, field := range []string{"kernels", "events", "batches"} {
+			if arr, ok := obj[field].([]any); ok {
+				for _, elem := range arr {
+					if m, ok := elem.(map[string]any); ok {
+						items = append(items, m)
+					}
+				}
+				extracted = true
+				break
+			}
+		}
+		if !extracted {
+			items = append(items, obj)
+		}
+	}
+
+	for _, item := range items {
+		if k, ok := parseMcProfKernelMap(item); ok {
+			prof.Kernels = append(prof.Kernels, k)
+		}
+	}
+	if len(prof.Kernels) == 0 {
+		return prof, fmt.Errorf("no kernel records found in mcprofiler JSON")
+	}
+	return prof, nil
+}
+
+// ParseMcProfilerCSV parses tabular CSV exports derived from mcProfiler reports.
+func ParseMcProfilerCSV(raw []byte) (RawProfile, error) {
+	prof := RawProfile{Backend: BackendMcProfiler, RawBytes: raw}
+	r := csv.NewReader(bytes.NewReader(bytes.TrimSpace(raw)))
+	r.FieldsPerRecord = -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return prof, fmt.Errorf("parse mcprofiler CSV: %w", err)
+	}
+	if len(rows) < 2 {
+		return prof, fmt.Errorf("mcprofiler CSV has insufficient rows (%d)", len(rows))
+	}
+	header := rows[0]
+	for _, rec := range rows[1:] {
+		m := make(map[string]any, len(header))
+		for i, h := range header {
+			if i >= len(rec) {
+				break
+			}
+			m[strings.TrimSpace(h)] = strings.TrimSpace(rec[i])
+		}
+		if k, ok := parseMcProfKernelMap(m); ok {
+			prof.Kernels = append(prof.Kernels, k)
+		}
+	}
+	return prof, nil
+}

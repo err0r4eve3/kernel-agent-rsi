@@ -1,0 +1,239 @@
+package profiler
+
+import (
+	"bytes"
+	"encoding/csv"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// BuildNCUCommand constructs a canonical `ncu --csv --page raw --units base` invocation.
+func BuildNCUCommand(cfg RunConfig) []string {
+	bin := cfg.ProfilerBin
+	if bin == "" {
+		bin = "ncu"
+	}
+	args := []string{bin, "--csv", "--page", "raw", "--units", "base"}
+	if cfg.Metrics != "" {
+		args = append(args, "--metrics", cfg.Metrics)
+	}
+	if cfg.KernelName != "" {
+		args = append(args, "--kernel-name", cfg.KernelName)
+	}
+	if cfg.LaunchSkip > 0 {
+		args = append(args, "--launch-skip", strconv.Itoa(cfg.LaunchSkip))
+	}
+	if cfg.LaunchCount > 0 {
+		args = append(args, "--launch-count", strconv.Itoa(cfg.LaunchCount))
+	}
+	if len(cfg.Command) == 1 && strings.HasSuffix(cfg.Command[0], ".ncu-rep") {
+		args = append(args, "-i", cfg.Command[0])
+		return args
+	}
+	args = append(args, "--")
+	args = append(args, cfg.Command...)
+	return args
+}
+
+// ParseNCUCSV parses either `ncu --csv --page raw` (2-row header with units)
+// or `ncu --csv --page details` (Metric Name, Metric Unit, Metric Value).
+func ParseNCUCSV(raw []byte) (RawProfile, error) {
+	prof := RawProfile{Backend: BackendNCU, RawBytes: raw}
+	lines := strings.Split(string(raw), "\n")
+	var csvLines []string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "==PROF==") || strings.HasPrefix(t, "==WARNING==") || strings.HasPrefix(t, "==ERROR==") || strings.HasPrefix(t, "==DISCONNECTED==") {
+			continue
+		}
+		csvLines = append(csvLines, line)
+	}
+	if len(csvLines) < 2 {
+		return prof, fmt.Errorf("ncu CSV has insufficient rows (%d)", len(csvLines))
+	}
+
+	r := csv.NewReader(bytes.NewBufferString(strings.Join(csvLines, "\n")))
+	r.FieldsPerRecord = -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return prof, fmt.Errorf("parse ncu CSV: %w", err)
+	}
+	if len(rows) < 2 {
+		return prof, fmt.Errorf("ncu CSV parsed fewer than 2 rows")
+	}
+
+	header := rows[0]
+	headerLow := make([]string, len(header))
+	for i, h := range header {
+		headerLow[i] = strings.ToLower(strings.TrimSpace(h))
+	}
+
+	isDetails := false
+	for _, h := range headerLow {
+		if h == "metric name" {
+			isDetails = true
+			break
+		}
+	}
+	if isDetails {
+		return parseNCUDetails(rows, prof)
+	}
+	return parseNCURaw(rows, headerLow, prof)
+}
+
+func applyNCUMetric(k *verify.ProfileKernelInput, name, unit, valStr string) {
+	nl := strings.ToLower(strings.TrimSpace(name))
+	if nl == "kernel name" {
+		if k.Name == "" {
+			k.Name = strings.TrimSpace(valStr)
+		}
+		return
+	}
+	if strings.Contains(nl, "grid_size") || nl == "grid size" {
+		if g, ok := parseTupleProduct(valStr); ok {
+			k.GridCTAs = uintPtr(g)
+		}
+		return
+	}
+	if strings.Contains(nl, "block_size") || nl == "block size" {
+		if b, ok := parseTupleProduct(valStr); ok {
+			k.ThreadsPerBlock = uintPtr(b)
+		}
+		return
+	}
+
+	v, ok := parseCleanFloat(valStr)
+	if !ok {
+		return
+	}
+	if k.RawMetrics == nil {
+		k.RawMetrics = make(map[string]float64)
+	}
+	k.RawMetrics[strings.TrimSpace(name)] = v
+
+	switch {
+	case strings.Contains(nl, "gpu__time_duration") || nl == "duration":
+		if us, ok := convertToMicros(v, unit); ok {
+			k.DeviceTimeUs = floatPtr(us)
+		} else if unit == "" {
+			k.DeviceTimeUs = floatPtr(v)
+		}
+	case strings.Contains(nl, "registers_per_thread") || strings.Contains(nl, "registers per thread"):
+		if v > 0 {
+			k.RegistersPerThread = uintPtr(uint64(v + 0.5))
+		}
+	case strings.Contains(nl, "shared_mem_per_block") || strings.Contains(nl, "static shared memory per block") || strings.Contains(nl, "dynamic shared memory per block"):
+		bval := v
+		if bb, ok := convertToBytes(v, unit); ok {
+			bval = bb
+		}
+		if strings.Contains(nl, "static shared") || strings.Contains(nl, "dynamic shared") {
+			prev := uint64(0)
+			if k.SharedMemBytes != nil {
+				prev = *k.SharedMemBytes
+			}
+			k.SharedMemBytes = uintPtr(prev + uint64(bval+0.5))
+		} else {
+			k.SharedMemBytes = uintPtr(uint64(bval + 0.5))
+		}
+	case strings.Contains(nl, "dram__bytes"):
+		if bb, ok := convertToBytes(v, unit); ok {
+			k.DRAMBytes = floatPtr(bb)
+		} else {
+			k.DRAMBytes = floatPtr(v)
+		}
+	case strings.Contains(nl, "sm__throughput") || strings.Contains(nl, "compute (sm) throughput"):
+		k.ComputePct = floatPtr(v)
+	case strings.Contains(nl, "dram__throughput") || strings.Contains(nl, "memory throughput"):
+		k.MemoryPct = floatPtr(v)
+	case strings.Contains(nl, "lts__t_sector_hit_rate") || strings.Contains(nl, "l2 cache hit rate"):
+		k.L2HitPct = floatPtr(v)
+	}
+}
+
+func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfile, error) {
+	// Detect optional 2nd row containing units (ncu --csv --page raw always emits a units row).
+	units := make([]string, len(headerLow))
+	dataStart := 1
+	if len(rows) >= 3 {
+		isUnitsRow := false
+		for i, cell := range rows[1] {
+			cl := strings.ToLower(strings.TrimSpace(cell))
+			if cl == "nsecond" || cl == "usecond" || cl == "msecond" || cl == "second" || cl == "byte" || cl == "kbyte" || cl == "mbyte" || cl == "%" || cl == "register/thread" || cl == "cycle" {
+				isUnitsRow = true
+			}
+			if i < len(units) {
+				units[i] = strings.TrimSpace(cell)
+			}
+		}
+		if isUnitsRow {
+			dataStart = 2
+		}
+	}
+
+	for _, rec := range rows[dataStart:] {
+		if len(rec) == 0 {
+			continue
+		}
+		k := verify.ProfileKernelInput{}
+		for i, val := range rec {
+			if i >= len(rows[0]) {
+				break
+			}
+			unit := ""
+			if i < len(units) {
+				unit = units[i]
+			}
+			applyNCUMetric(&k, rows[0][i], unit, val)
+		}
+		if k.Name == "" {
+			k.Name = fmt.Sprintf("kernel_%d", len(prof.Kernels))
+		}
+		prof.Kernels = append(prof.Kernels, k)
+	}
+	return prof, nil
+}
+
+func parseNCUDetails(rows [][]string, prof RawProfile) (RawProfile, error) {
+	idx := map[string]int{}
+	for i, h := range rows[0] {
+		idx[strings.ToLower(strings.TrimSpace(h))] = i
+	}
+	nameCol, okN := idx["kernel name"]
+	mNameCol, okM := idx["metric name"]
+	mUnitCol, okU := idx["metric unit"]
+	mValCol, okV := idx["metric value"]
+	if !okM || !okV {
+		return prof, fmt.Errorf("ncu details CSV missing Metric Name/Metric Value columns")
+	}
+
+	byKernel := map[string]*verify.ProfileKernelInput{}
+	var order []string
+	for _, rec := range rows[1:] {
+		if mNameCol >= len(rec) || mValCol >= len(rec) {
+			continue
+		}
+		kname := "kernel_0"
+		if okN && nameCol < len(rec) && strings.TrimSpace(rec[nameCol]) != "" {
+			kname = strings.TrimSpace(rec[nameCol])
+		}
+		k, exists := byKernel[kname]
+		if !exists {
+			k = &verify.ProfileKernelInput{Name: kname}
+			byKernel[kname] = k
+			order = append(order, kname)
+		}
+		unit := ""
+		if okU && mUnitCol < len(rec) {
+			unit = rec[mUnitCol]
+		}
+		applyNCUMetric(k, rec[mNameCol], unit, rec[mValCol])
+	}
+	for _, kname := range order {
+		prof.Kernels = append(prof.Kernels, *byKernel[kname])
+	}
+	return prof, nil
+}

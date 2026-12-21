@@ -14,13 +14,13 @@ In the reference sparse-attention optimization campaign (2,314 mechanism experim
 
 | Incident | Failure Observed | Hardening Added | Harness Module |
 |---|---|---|---|
-| Wrong route / builder hit | Candidate compiled cleanly but target case used an unchanged code path | Check native `.text`/binary signature before timing; halt if identical unless declared unchanged | `paired.py`, `verdict.py` |
-| Scale-0.125 mutant bypass | Three broken kernels (ignore Q, ignore K, mean V) scored max abs error ~0.0027 (< `atol=1e-2`) at `scale=0.125`, vs ~2.39 at `scale=1.0` | Multi-scale probes + `NaN` poison + same-address rewrite + mutant audit (342-item qualification gate) | `oracle.py` |
-| Half-Q skipped read | A candidate dropped half of its Q reads and ran unrealistically fast | Flag any latency faster than physical launch + byte-transfer lower bound (`SUSPICIOUS_TOO_FAST`) | `oracle.py` (`byte_floor_check`) |
-| Pooled-variance misread | A clear regression was mislabeled as noise | Switch to per-pair difference `100*(1 - cand/ctrl)` with explicit 7-state verdict engine | `verdict.py` |
-| External GPU load during timing | Background GPU activity skewed paired timings | Record per-process physical GPU utilization before and after each timing run; reject non-zero as `CHECK_MEASUREMENT` | `gpu_monitor.py`, `verdict.py` |
-| Flush label mismatch | Cold-timing label did not prove actual L2 flushes ran | Record and verify `pre_call_flushes == samples` and exact `flush_bytes` | `paired.py`, `verdict.py` |
-| Same-source variance drift | Running identical code against itself occasionally drifted past threshold | Run A/A sanity check; drift beyond margin forces `CHECK_MEASUREMENT` | `verdict.py` |
+| Wrong route / builder hit | Candidate compiled cleanly but target case used an unchanged code path | Check native `.text`/binary signature before timing; reject missing/blank signatures and halt if identical unless declared unchanged | `adapter/gpu_exec.go`, `verdict.rs` |
+| Scale-0.125 mutant bypass | Three broken kernels (ignore Q, ignore K, mean V) scored max abs error ~0.0027 (< `atol=1e-2`) at `scale=0.125`, vs ~2.39 at `scale=1.0` | Multi-scale probes + `NaN` poison + same-address rewrite + two-sided Variant Zoo audit (342-item qualification gate) | `oracle.rs` |
+| Half-Q skipped read | A candidate dropped half of its Q reads and ran unrealistically fast | Flag any latency faster than physical launch + byte-transfer lower bound (`SUSPICIOUS_TOO_FAST`) | `oracle.rs` (`byte_floor_check`) |
+| Pooled-variance misread | A clear regression was mislabeled as noise | Switch to per-pair difference `100*(1 - cand/ctrl)` with explicit 7-state verdict engine | `verdict.rs` |
+| External GPU load during timing | Background GPU activity skewed paired timings | Record per-process physical GPU utilization before and after each timing run; reject non-zero as `CHECK_MEASUREMENT` | `adapter/monitor.go`, `verdict.rs` |
+| Flush label mismatch | Cold-timing label did not prove actual L2 flushes ran | Record and verify `pre_call_flushes == samples` and exact `flush_bytes`; forbid silent sample-count fabrication | `adapter/gpu_exec.go`, `verdict.rs` |
+| Same-source variance drift | Running identical code against itself occasionally drifted past threshold | Run A/A sanity check; drift beyond margin forces `CHECK_MEASUREMENT` | `verdict.rs` |
 
 ## 15 Workflow Write-Back Lessons (by Enforcement Tier)
 

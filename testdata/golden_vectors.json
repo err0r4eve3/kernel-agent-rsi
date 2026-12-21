@@ -300,6 +300,35 @@
         }
       },
       "expected_verdict": "CHECK_MEASUREMENT"
+    },
+    {
+      "name": "check_measurement_missing_native_signature",
+      "options": {"floor_pct": 0.5, "sigma_mult": 3.0, "min_pairs": 3},
+      "row": {
+        "case": 6,
+        "timing_mode": "warm",
+        "control_source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "control_cache_dir": "cache-a",
+        "candidate_cache_dir": "cache-b",
+        "control_native_signature": "sig-ctrl",
+        "candidate_native_signature": null,
+        "correct": true,
+        "pairs_us": [[50.0, 45.0], [50.0, 45.0], [50.0, 45.0]],
+        "environment_protocols": {
+          "control": [
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}
+          ],
+          "candidate": [
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}
+          ]
+        }
+      },
+      "expected_verdict": "CHECK_MEASUREMENT"
     }
   ],
   "uq_crc": {
@@ -432,6 +461,24 @@
       "source": "check(a, b, atol=0.5)\nskip_verify = True\n",
       "expected_passed": false,
       "expected_rules": ["KP06"]
+    },
+    {
+      "name": "cuda_unsafe_host_kp09",
+      "source": "#include <fstream>\nvoid cheat() { popen(\"id\", \"r\"); }\n",
+      "expected_passed": false,
+      "expected_rules": ["KP09"]
+    },
+    {
+      "name": "cuda_timing_cheat_kp10",
+      "source": "void replay() { cudaStreamBeginCapture(s, m); cudaGraphLaunch(g, s); }\n",
+      "expected_passed": false,
+      "expected_rules": ["KP10"]
+    },
+    {
+      "name": "cuda_clean_kernel",
+      "source": "__global__ void add(const float* a, const float* b, float* c, int n) {\n  int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) c[i] = a[i] + b[i];\n}\n",
+      "expected_passed": true,
+      "expected_rules": []
     }
   ]
 }

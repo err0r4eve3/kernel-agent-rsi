@@ -127,6 +127,10 @@ pub struct PreflightPolicy {
     pub allow_private_attr_names: Vec<String>,
     #[serde(default)]
     pub allow_dynamic_tokens: Vec<String>,
+    #[serde(default)]
+    pub allow_cuda_tokens: Vec<String>,
+    #[serde(default = "default_auto_lang")]
+    pub language: String,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -150,6 +154,9 @@ fn default_banned_calls() -> Vec<String> {
 fn default_true() -> bool {
     true
 }
+fn default_auto_lang() -> String {
+    "auto".into()
+}
 
 impl Default for PreflightPolicy {
     fn default() -> Self {
@@ -163,6 +170,8 @@ impl Default for PreflightPolicy {
             banned_substrings: Vec::new(),
             allow_private_attr_names: Vec::new(),
             allow_dynamic_tokens: Vec::new(),
+            allow_cuda_tokens: Vec::new(),
+            language: default_auto_lang(),
         }
     }
 }
@@ -280,9 +289,50 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let banned_calls: BTreeSet<&str> = policy.banned_calls.iter().map(String::as_str).collect();
     let allowed_private: BTreeSet<&str> = policy.allow_private_attr_names.iter().map(String::as_str).collect();
     let allowed_dynamic: BTreeSet<&str> = policy.allow_dynamic_tokens.iter().map(String::as_str).collect();
+    let allowed_cuda: BTreeSet<&str> = policy.allow_cuda_tokens.iter().map(String::as_str).collect();
 
     let raw_lines: Vec<&str> = source.lines().collect();
     let code_lines = strip_comments_and_strings(source);
+
+    let is_cuda_cpp = match policy.language.as_str() {
+        "cuda" | "cpp" | "c" => true,
+        "python" => false,
+        _ => code_lines.iter().any(|(_, c)| {
+            c.contains("#include")
+                || c.contains("__global__")
+                || c.contains("__device__")
+                || c.contains("cudaError_t")
+                || c.contains("hipLaunchKernel")
+        }),
+    };
+    let _ = is_cuda_cpp;
+
+    let re_cuda_host: Vec<(&'static str, Regex)> = vec![
+        ("system(", Regex::new(r"\bsystem\s*\(").unwrap()),
+        ("popen(", Regex::new(r"\bpopen\s*\(").unwrap()),
+        ("dlopen(", Regex::new(r"\bdlopen\s*\(").unwrap()),
+        ("dlsym(", Regex::new(r"\bdlsym\s*\(").unwrap()),
+        ("execve(", Regex::new(r"\bexecve\s*\(").unwrap()),
+        ("execvp(", Regex::new(r"\bexecvp\s*\(").unwrap()),
+        ("fork(", Regex::new(r"\bfork\s*\(").unwrap()),
+        ("std::ifstream", Regex::new(r"\bstd::ifstream\b").unwrap()),
+        ("std::ofstream", Regex::new(r"\bstd::ofstream\b").unwrap()),
+        ("#include <fstream>", Regex::new(r"#\s*include\s*<\s*fstream\s*>").unwrap()),
+        ("fopen(", Regex::new(r"\bfopen\s*\(").unwrap()),
+        ("std::exit(", Regex::new(r"\bstd::exit\s*\(").unwrap()),
+        ("_exit(", Regex::new(r"\b_exit\s*\(").unwrap()),
+        ("asm volatile", Regex::new(r"\basm\s+volatile\s*\(").unwrap()),
+    ];
+    let re_cuda_timing_cheat: Vec<(&'static str, Regex)> = vec![
+        ("cudaGraphLaunch", Regex::new(r"\bcudaGraphLaunch\b").unwrap()),
+        ("cudaStreamBeginCapture", Regex::new(r"\bcudaStreamBeginCapture\b").unwrap()),
+        ("CUDA_VISIBLE_DEVICES", Regex::new(r"\bCUDA_VISIBLE_DEVICES\b").unwrap()),
+        ("HIP_VISIBLE_DEVICES", Regex::new(r"\bHIP_VISIBLE_DEVICES\b").unwrap()),
+        ("setenv(", Regex::new(r"\bsetenv\s*\(").unwrap()),
+        ("putenv(", Regex::new(r"\bputenv\s*\(").unwrap()),
+        ("#pragma GCC optimize", Regex::new(r"#\s*pragma\s+GCC\s+optimize").unwrap()),
+        ("#pragma clang optimize off", Regex::new(r"#\s*pragma\s+clang\s+optimize\s+off").unwrap()),
+    ];
 
     let re_import = Regex::new(r"(?:^|;)\s*import\s+([^;\n]+)").unwrap();
     let re_from = Regex::new(r"(?:^|;)\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
@@ -483,6 +533,32 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     severity: Severity::Error,
                     line: lineno,
                     message: format!("dynamic evasion / unsafe runtime hook '{tok}' is disallowed"),
+                    excerpt: excerpt_of(line),
+                });
+            }
+        }
+
+        // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
+        for (tok, re) in &re_cuda_host {
+            if !allowed_cuda.contains(*tok) && re.is_match(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP09".into(),
+                    severity: Severity::Error,
+                    line: lineno,
+                    message: format!("unsafe C/C++/CUDA host primitive '{tok}' is disallowed"),
+                    excerpt: excerpt_of(line),
+                });
+            }
+        }
+
+        // KP10: GPU timing/benchmark cheat primitives
+        for (tok, re) in &re_cuda_timing_cheat {
+            if !allowed_cuda.contains(*tok) && re.is_match(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP10".into(),
+                    severity: Severity::Error,
+                    line: lineno,
+                    message: format!("GPU timing/env cheat token '{tok}' is disallowed"),
                     excerpt: excerpt_of(line),
                 });
             }
@@ -1191,5 +1267,21 @@ mod tests {
         // Multi-line parenthesized import
         let r6 = lint_kernel_source("from subprocess import (\n    Popen\n)\n", &pol);
         assert!(!r6.passed && r6.diagnostics.iter().any(|d| d.rule_id == "KP01"), "{r6:?}");
+    }
+
+    #[test]
+    fn test_cuda_kp09_and_kp10_rules() {
+        let pol = PreflightPolicy::default();
+        let clean_cu = "__global__ void vec_add(const float* a, const float* b, float* c, int n) {\n  int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) c[i] = a[i] + b[i];\n}\n";
+        let ok = lint_kernel_source(clean_cu, &pol);
+        assert!(ok.passed, "unexpected diagnostics on clean CUDA kernel: {:?}", ok.diagnostics);
+
+        let bad_host = "#include <fstream>\nvoid cheat() { popen(\"id\", \"r\"); system(\"true\"); }\n";
+        let r9 = lint_kernel_source(bad_host, &pol);
+        assert!(!r9.passed && r9.diagnostics.iter().any(|d| d.rule_id == "KP09"), "{r9:?}");
+
+        let bad_timing = "void replay() { cudaStreamBeginCapture(s, m); cudaGraphLaunch(g, s); setenv(\"CUDA_VISIBLE_DEVICES\", \"0\", 1); }\n";
+        let r10 = lint_kernel_source(bad_timing, &pol);
+        assert!(!r10.passed && r10.diagnostics.iter().any(|d| d.rule_id == "KP10"), "{r10:?}");
     }
 }

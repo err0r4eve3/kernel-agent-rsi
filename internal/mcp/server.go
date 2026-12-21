@@ -8,7 +8,9 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -19,6 +21,7 @@ type Server struct {
 	Verifier *verify.Client
 	Queue    *queue.Queue
 	Adapter  *adapter.Runner
+	KBDir    string
 }
 
 type rpcRequest struct {
@@ -98,16 +101,110 @@ func (s *Server) toolDefs() []map[string]any {
 		},
 		{
 			"name":        "screen",
-			"description": "Run tiered T0->T1->T2 kernel screening (returns compact summary).",
+			"description": "Run tiered T0->[compile-only]->T1->T2 kernel screening (returns compact summary).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"control_path":   map[string]any{"type": "string"},
-					"candidate_path": map[string]any{"type": "string"},
-					"cases":          map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-					"cache_file":     map[string]any{"type": "string"},
+					"control_path":          map[string]any{"type": "string"},
+					"candidate_path":        map[string]any{"type": "string"},
+					"cases":                 map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"cache_file":            map[string]any{"type": "string"},
+					"compile_only":          map[string]any{"type": "boolean"},
+					"allow_identical_cases": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"monitor":               map[string]any{"type": "string"},
+					"timing_mode":           map[string]any{"type": "string"},
+					"flush_bytes":           map[string]any{"type": "integer"},
+					"family":                map[string]any{"type": "string"},
+					"oracle_version":        map[string]any{"type": "string"},
 				},
 				"required": []string{"control_path", "candidate_path", "cases"},
+			},
+		},
+		{
+			"name":        "profile_analyze",
+			"description": "Parse official profiler output (ncu/nsys/mcprofiler/rocprofv3/custom) offline into karsi-profile/v1 diagnosis.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"backend":        map[string]any{"type": "string", "enum": []string{"ncu", "nsys", "mcprofiler", "rocprofv3", "custom"}},
+					"parse_file":     map[string]any{"type": "string"},
+					"arch_spec_path": map[string]any{"type": "string"},
+					"family":         map[string]any{"type": "string"},
+					"cases":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"backend", "parse_file"},
+			},
+		},
+		{
+			"name":        "closed_index",
+			"description": "Query mechanism_family x case priced coverage matrix from L2 episodes (INCONCLUSIVE never closes a family).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"case":        map[string]any{"type": "string"},
+					"family":      map[string]any{"type": "string"},
+					"keyword":     map[string]any{"type": "string"},
+					"closed_only": map[string]any{"type": "boolean"},
+					"ledger_tsv":  map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "mixed_effects",
+			"description": "Scan L2 episodes for candidates with both GAIN and REGRESSION across cases.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "kb_search",
+			"description": "Search read-only hardware constraint and Kernel Zoo reference cards.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string"},
+					"dir":   map[string]any{"type": "string"},
+					"limit": map[string]any{"type": "integer", "default": 5},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "diag_ptxas",
+			"description": "Parse nvcc --ptxas-options=-v output for registers, smem, lmem, and spill bytes.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"stderr": map[string]any{"type": "string"}},
+				"required":   []string{"stderr"},
+			},
+		},
+		{
+			"name":        "diag_sanitizer",
+			"description": "Parse compute-sanitizer output for memory/race/init/sync hazards.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"output": map[string]any{"type": "string"}},
+				"required":   []string{"output"},
+			},
+		},
+		{
+			"name":        "amdahl_rank",
+			"description": "Rank model operators by Amdahl end-to-end speedup ceiling.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"ops": map[string]any{"type": "array"}},
+				"required":   []string{"ops"},
+			},
+		},
+		{
+			"name":        "export_rlvr",
+			"description": "Export L2 episodes (including anti-hack negatives) as redacted RLVR/GRPO JSONL.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"out_path":                 map[string]any{"type": "string"},
+					"oracle_version":           map[string]any{"type": "string"},
+					"drop_zero_variance_group": map[string]any{"type": "boolean"},
+				},
+				"required": []string{"out_path"},
 			},
 		},
 	}
@@ -232,11 +329,18 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 			return wrapToolResult(map[string]any{"error": "verifier and adapter must be configured for screen"}, true)
 		}
 		var args struct {
-			ControlPath     string   `json:"control_path"`
-			CandidatePath   string   `json:"candidate_path"`
-			Cases           []int    `json:"cases"`
-			CacheFile       string   `json:"cache_file"`
-			EarlyStopLambda *float64 `json:"early_stop_lambda"`
+			ControlPath         string   `json:"control_path"`
+			CandidatePath       string   `json:"candidate_path"`
+			Cases               []int    `json:"cases"`
+			CacheFile           string   `json:"cache_file"`
+			CompileOnly         bool     `json:"compile_only"`
+			AllowIdenticalCases []int    `json:"allow_identical_cases"`
+			Monitor             string   `json:"monitor"`
+			TimingMode          string   `json:"timing_mode"`
+			FlushBytes          int64    `json:"flush_bytes"`
+			Family              string   `json:"family"`
+			OracleVersion       string   `json:"oracle_version"`
+			EarlyStopLambda     *float64 `json:"early_stop_lambda"`
 		}
 		if err := json.Unmarshal(argsRaw, &args); err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -245,20 +349,178 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		if args.EarlyStopLambda != nil {
 			lam = *args.EarlyStopLambda
 		}
+		var allowIdent []any
+		for _, cid := range args.AllowIdenticalCases {
+			allowIdent = append(allowIdent, cid)
+		}
 		rep, err := funnel.RunScreen(funnel.ScreenConfig{
 			ControlPath:     args.ControlPath,
 			CandidatePath:   args.CandidatePath,
 			Cases:           args.Cases,
 			CacheFile:       args.CacheFile,
+			CompileOnly:     args.CompileOnly,
+			Monitor:         args.Monitor,
+			TimingMode:      args.TimingMode,
+			FlushBytes:      args.FlushBytes,
+			Family:          args.Family,
+			OracleVersion:   args.OracleVersion,
 			Adapter:         s.Adapter,
 			Verifier:        s.Verifier,
 			MemoryStore:     s.Memory,
 			EarlyStopLambda: &lam,
+			VerdictOpts:     verify.VerdictOptions{AllowIdenticalCases: allowIdent},
 		})
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 		return wrapToolResult(rep, !rep.Passed)
+
+	case "profile_analyze":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Backend      string   `json:"backend"`
+			ParseFile    string   `json:"parse_file"`
+			ArchSpecPath string   `json:"arch_spec_path"`
+			Family       string   `json:"family"`
+			Cases        []string `json:"cases"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := profiler.Run(profiler.RunConfig{
+			Backend:      args.Backend,
+			ParseFile:    args.ParseFile,
+			ArchSpecPath: args.ArchSpecPath,
+			Family:       args.Family,
+			Cases:        args.Cases,
+			MemoryStore:  s.Memory,
+			Verifier:     s.Verifier,
+		})
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "closed_index":
+		if s.Memory == nil {
+			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
+		}
+		var args memory.ClosedIndexOptions
+		if len(argsRaw) > 0 {
+			if err := json.Unmarshal(argsRaw, &args); err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+		}
+		rep, err := s.Memory.ClosedIndex(args)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "mixed_effects":
+		if s.Memory == nil {
+			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
+		}
+		hits, err := s.Memory.FindMixedEffects()
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(map[string]any{"mixed_effects": hits}, false)
+
+	case "kb_search":
+		var args struct {
+			Query string `json:"query"`
+			Dir   string `json:"dir"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		dir := args.Dir
+		if dir == "" {
+			dir = s.KBDir
+		}
+		if dir == "" {
+			dir = "kb"
+		}
+		st, err := kb.Load(dir)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(map[string]any{"hits": st.Search(args.Query, args.Limit)}, false)
+
+	case "diag_ptxas":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Stderr string `json:"stderr"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.ParsePtxas(args.Stderr)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "diag_sanitizer":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Output string `json:"output"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.ParseSanitizer(args.Output)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, !rep.Passed)
+
+	case "amdahl_rank":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Ops []verify.AmdahlOpInput `json:"ops"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.AmdahlRank(args.Ops)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "export_rlvr":
+		if s.Memory == nil {
+			return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
+		}
+		var args struct {
+			OutPath               string `json:"out_path"`
+			OracleVersion         string `json:"oracle_version"`
+			DropZeroVarianceGroup bool   `json:"drop_zero_variance_group"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		sum, err := s.Memory.ExportRLVR(memory.RLVRExportOptions{
+			OutPath:               args.OutPath,
+			OracleVersion:         args.OracleVersion,
+			DropZeroVarianceGroup: args.DropZeroVarianceGroup,
+			IncludeSources:        true,
+		})
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(sum, false)
 
 	default:
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
@@ -298,7 +560,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 			resp.Result = map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "kernel-agent-rsi", "version": "0.2.0"},
+				"serverInfo":      map[string]any{"name": "kernel-agent-rsi", "version": "0.5.0"},
 			}
 		case "ping":
 			resp.Result = map[string]any{}

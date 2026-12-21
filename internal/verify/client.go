@@ -335,6 +335,7 @@ type VerdictResult struct {
 type VerdictResponse struct {
 	Verdicts []VerdictResult `json:"verdicts"`
 	ExitCode int             `json:"exit_code"`
+	Markdown string          `json:"markdown,omitempty"`
 }
 
 type VerdictTransition struct {
@@ -541,6 +542,98 @@ type LeakReport struct {
 	Hits         []LeakHit `json:"hits"`
 }
 
+// --- Profiler IPC types (karsi-profile/v1) ---
+
+type ArchSpec struct {
+	Name                    string   `json:"name,omitempty"`
+	NumCUs                  *uint64  `json:"num_cus,omitempty"`
+	WarpSize                *uint64  `json:"warp_size,omitempty"`
+	MaxThreadsPerCU         *uint64  `json:"max_threads_per_cu,omitempty"`
+	MaxRegsPerCU            *uint64  `json:"max_regs_per_cu,omitempty"`
+	MaxSharedMemPerCUBytes  *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
+	MaxBlocksPerCU          *uint64  `json:"max_blocks_per_cu,omitempty"`
+	PeakGFLOPS              *float64 `json:"peak_gflops,omitempty"`
+	CopyBandwidthGBPS       *float64 `json:"copy_bandwidth_gbps,omitempty"`
+	LaunchFloorUs           *float64 `json:"launch_floor_us,omitempty"`
+}
+
+type StallSample struct {
+	Reason string  `json:"reason"`
+	Pct    float64 `json:"pct"`
+}
+
+type ProfileKernelInput struct {
+	Name               string             `json:"name"`
+	DeviceTimeUs       *float64           `json:"device_time_us,omitempty"`
+	Calls              *uint64            `json:"calls,omitempty"`
+	GridCTAs           *uint64            `json:"grid_ctas,omitempty"`
+	ThreadsPerBlock    *uint64            `json:"threads_per_block,omitempty"`
+	RegistersPerThread *uint64            `json:"registers_per_thread,omitempty"`
+	SharedMemBytes     *uint64            `json:"shared_mem_bytes,omitempty"`
+	DRAMBytes          *float64           `json:"dram_bytes,omitempty"`
+	FLOPs              *float64           `json:"flops,omitempty"`
+	ComputePct         *float64           `json:"compute_pct,omitempty"`
+	MemoryPct          *float64           `json:"memory_pct,omitempty"`
+	L2HitPct           *float64           `json:"l2_hit_pct,omitempty"`
+	WaveLifeCycles     *float64           `json:"wave_life_cycles,omitempty"`
+	TotalCycles        *float64           `json:"total_cycles,omitempty"`
+	StallTop           []StallSample      `json:"stall_top,omitempty"`
+	RawMetrics         map[string]float64 `json:"raw_metrics,omitempty"`
+}
+
+type ProfileAnalyzeRequest struct {
+	Backend                    string               `json:"backend"`
+	Kernels                    []ProfileKernelInput `json:"kernels"`
+	ArchSpec                   *ArchSpec            `json:"arch_spec,omitempty"`
+	CollectorMissingDimensions []string             `json:"collector_missing_dimensions,omitempty"`
+	CollectorWarnings          []string             `json:"collector_warnings,omitempty"`
+}
+
+type OccupancyAnalysis struct {
+	ThreadLimitCTAs      *uint64  `json:"thread_limit_ctas"`
+	RegisterLimitCTAs    *uint64  `json:"register_limit_ctas"`
+	SharedMemLimitCTAs   *uint64  `json:"shared_mem_limit_ctas"`
+	BlockLimitCTAs       *uint64  `json:"block_limit_ctas"`
+	ResidentCTAsPerCU    *uint64  `json:"resident_ctas_per_cu"`
+	ResidentThreadsPerCU *uint64  `json:"resident_threads_per_cu"`
+	OccupancyPct         *float64 `json:"occupancy_pct"`
+	LimitingFactor       string   `json:"limiting_factor"`
+	Waves                *float64 `json:"waves"`
+	SingleWave           *bool    `json:"single_wave"`
+	IsUpperBound         bool     `json:"is_upper_bound"`
+	Coverage             string   `json:"coverage"`
+	MissingDimensions    []string `json:"missing_dimensions"`
+}
+
+type KernelDiagnosis struct {
+	Name              string            `json:"name"`
+	DeviceTimeUs      *float64          `json:"device_time_us"`
+	Bottleneck        string            `json:"bottleneck"`
+	Occupancy         OccupancyAnalysis `json:"occupancy"`
+	ByteFloor         *ByteFloorResult  `json:"byte_floor"`
+	Roofline          *RooflineResult   `json:"roofline"`
+	RecommendedLevers []string          `json:"recommended_levers"`
+	AntiPatterns      []string          `json:"anti_patterns"`
+	Warnings          []string          `json:"warnings"`
+}
+
+type CoverageSummary struct {
+	Overall                  string   `json:"overall"`
+	MissingDimensions        []string `json:"missing_dimensions"`
+	KernelsAnalyzed          int      `json:"kernels_analyzed"`
+	KernelsWithFullOccupancy int      `json:"kernels_with_full_occupancy"`
+}
+
+type ProfileAnalysisReport struct {
+	Schema    string            `json:"schema"`
+	Backend   string            `json:"backend"`
+	ArchName  *string           `json:"arch_name"`
+	Coverage  CoverageSummary   `json:"coverage"`
+	Warnings  []string          `json:"warnings"`
+	Kernels   []KernelDiagnosis `json:"kernels"`
+	EpisodeID string            `json:"episode_id,omitempty"`
+}
+
 func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport, error) {
 	payload := map[string]any{
 		"path":     path,
@@ -551,5 +644,108 @@ func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport
 	}
 	var out LeakReport
 	err := c.Call("leak_check", payload, &out)
+	return out, err
+}
+
+func (c *Client) AnalyzeProfile(req ProfileAnalyzeRequest) (ProfileAnalysisReport, error) {
+	var out ProfileAnalysisReport
+	err := c.Call("analyze_profile", req, &out)
+	return out, err
+}
+
+// --- Diagnostics & Routing IPC types (v0.5) ---
+
+type PtxasKernelInfo struct {
+	Name               string  `json:"name"`
+	RegistersPerThread *uint64 `json:"registers_per_thread"`
+	SmemBytes          uint64  `json:"smem_bytes"`
+	LmemBytes          uint64  `json:"lmem_bytes"`
+	SpillStoresBytes   uint64  `json:"spill_stores_bytes"`
+	SpillLoadsBytes    uint64  `json:"spill_loads_bytes"`
+	CmemBytes          uint64  `json:"cmem_bytes"`
+	HasSpills          bool    `json:"has_spills"`
+}
+
+type PtxasReport struct {
+	Kernels               []PtxasKernelInfo `json:"kernels"`
+	HasSpills             bool              `json:"has_spills"`
+	TotalSpillBytes       uint64            `json:"total_spill_bytes"`
+	MaxRegistersPerThread *uint64           `json:"max_registers_per_thread"`
+	Warnings              []string          `json:"warnings"`
+}
+
+type SanitizerReport struct {
+	Passed           bool     `json:"passed"`
+	ErrorCount       uint64   `json:"error_count"`
+	HazardCategories []string `json:"hazard_categories"`
+	Excerpts         []string `json:"excerpts"`
+}
+
+type AmdahlOpInput struct {
+	Name          string   `json:"name"`
+	DurationUs    float64  `json:"duration_us"`
+	SpeedupCap    *float64 `json:"speedup_cap,omitempty"`
+	LaunchFloorUs *float64 `json:"launch_floor_us,omitempty"`
+}
+
+type AmdahlOpRanked struct {
+	Rank               int     `json:"rank"`
+	Name               string  `json:"name"`
+	DurationUs         float64 `json:"duration_us"`
+	SharePct           float64 `json:"share_pct"`
+	TheoreticalCeiling float64 `json:"theoretical_ceiling"`
+	CappedCeiling      float64 `json:"capped_ceiling"`
+	SpeedupCapUsed     float64 `json:"speedup_cap_used"`
+	BelowLaunchFloor   bool    `json:"below_launch_floor"`
+}
+
+type AmdahlRankReport struct {
+	TotalDurationUs float64          `json:"total_duration_us"`
+	Ranked          []AmdahlOpRanked `json:"ranked"`
+}
+
+func (c *Client) ParsePtxas(stderr string) (PtxasReport, error) {
+	var out PtxasReport
+	err := c.Call("parse_ptxas", map[string]any{"stderr": stderr}, &out)
+	return out, err
+}
+
+func (c *Client) ParseSanitizer(output string) (SanitizerReport, error) {
+	var out SanitizerReport
+	err := c.Call("parse_sanitizer", map[string]any{"output": output}, &out)
+	return out, err
+}
+
+func (c *Client) AmdahlRank(ops []AmdahlOpInput) (AmdahlRankReport, error) {
+	var out AmdahlRankReport
+	err := c.Call("amdahl_rank", map[string]any{"ops": ops}, &out)
+	return out, err
+}
+
+func (c *Client) CalibrateStopper(lambdas []float64, lossMatrix [][]float64, alpha, bound float64) (*float64, error) {
+	var out struct {
+		Lambda *float64 `json:"lambda"`
+	}
+	err := c.Call("calibrate_stopper", map[string]any{
+		"lambdas":     lambdas,
+		"loss_matrix": lossMatrix,
+		"alpha":       alpha,
+		"bound":       bound,
+	}, &out)
+	return out.Lambda, err
+}
+
+func (c *Client) FitRouter(features, latencies [][]float64, budget, fallback int, strategy string) (map[string]any, error) {
+	if strategy == "" {
+		strategy = "interpolate"
+	}
+	var out map[string]any
+	err := c.Call("route_fit", map[string]any{
+		"features":  features,
+		"latencies": latencies,
+		"budget":    budget,
+		"fallback":  fallback,
+		"strategy":  strategy,
+	}, &out)
 	return out, err
 }

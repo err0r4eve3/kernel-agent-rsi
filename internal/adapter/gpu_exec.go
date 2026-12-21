@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,13 +20,52 @@ import (
 // (e.g. nvcc/CUDA, ROCm/HIP, Triton CLI) where compile, reference generation,
 // correctness checking, and timing each run in separate OS process groups.
 type CmdAdapterSpec struct {
-	CompileCmd   []string `json:"compile_cmd,omitempty"`
-	ReferenceCmd []string `json:"reference_cmd,omitempty"`
-	CheckCmd     []string `json:"check_cmd,omitempty"`
-	BenchCmd     []string `json:"bench_cmd"`
-	FlushCmd     []string `json:"flush_cmd,omitempty"`
-	TimeoutSec   int      `json:"timeout_sec,omitempty"`
-	IsolateEnv   []string `json:"isolate_env,omitempty"`
+	CompileCmd       []string `json:"compile_cmd,omitempty"`
+	ReferenceCmd     []string `json:"reference_cmd,omitempty"`
+	CheckCmd         []string `json:"check_cmd,omitempty"`
+	SanitizerCmd     []string `json:"sanitizer_cmd,omitempty"`
+	BenchCmd         []string `json:"bench_cmd"`
+	FlushCmd         []string `json:"flush_cmd,omitempty"`
+	SandboxWrapper   []string `json:"sandbox_wrapper,omitempty"`
+	RefCacheDir      string   `json:"ref_cache_dir,omitempty"`
+	StructuredErrors bool     `json:"structured_errors,omitempty"`
+	TimeoutSec       int      `json:"timeout_sec,omitempty"`
+	IsolateEnv       []string `json:"isolate_env,omitempty"`
+	MinFreeMemMB     int      `json:"min_free_mem_mb,omitempty"`
+	MaxRunnableProcs int      `json:"max_runnable_procs,omitempty"`
+}
+
+const maxDiagBytes = 8192
+
+func boundDiag(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > maxDiagBytes {
+		return s[:maxDiagBytes] + "\n...[truncated]"
+	}
+	return s
+}
+
+func wrapSandbox(wrapper, cmd []string) []string {
+	if len(wrapper) == 0 {
+		return cmd
+	}
+	out := make([]string, 0, len(wrapper)+len(cmd))
+	out = append(out, wrapper...)
+	out = append(out, cmd...)
+	return out
+}
+
+func compileCacheKey(srcSHA string, caseID int, compileCmd []string) string {
+	h := sha256.New()
+	h.Write([]byte(srcSHA))
+	h.Write([]byte("|"))
+	h.Write([]byte(strconv.Itoa(caseID)))
+	h.Write([]byte("|"))
+	for _, a := range compileCmd {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func expandArgs(tmpl []string, vars map[string]string) []string {
@@ -38,46 +80,59 @@ func expandArgs(tmpl []string, vars map[string]string) []string {
 	return out
 }
 
-func parseSamplesOutput(raw []byte) ([]float64, error) {
+type benchOutput struct {
+	SamplesUs       []float64 `json:"samples_us"`
+	PreCallFlushes  *int      `json:"pre_call_flushes,omitempty"`
+	NativeSignature *string   `json:"native_signature,omitempty"`
+}
+
+func parseBenchOutput(raw []byte) (benchOutput, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return nil, fmt.Errorf("bench command produced empty stdout")
+		return benchOutput{}, fmt.Errorf("bench command produced empty stdout")
 	}
-	// Accept JSON object {"samples_us": [...]}, JSON array [...], or whitespace-separated floats.
+	// Accept JSON object {"samples_us": [...], "pre_call_flushes": N?, "native_signature": "..."?},
+	// JSON array [...], or whitespace-separated floats.
 	if strings.HasPrefix(trimmed, "{") {
-		var obj struct {
-			SamplesUs []float64 `json:"samples_us"`
-		}
+		var obj benchOutput
 		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-			return nil, fmt.Errorf("parse bench JSON object: %w", err)
+			return benchOutput{}, fmt.Errorf("parse bench JSON object: %w", err)
 		}
 		if len(obj.SamplesUs) == 0 {
-			return nil, fmt.Errorf("bench JSON object missing samples_us")
+			return benchOutput{}, fmt.Errorf("bench JSON object missing samples_us")
 		}
-		return obj.SamplesUs, nil
+		if obj.NativeSignature != nil {
+			sig := strings.TrimSpace(*obj.NativeSignature)
+			if sig == "" {
+				obj.NativeSignature = nil
+			} else {
+				obj.NativeSignature = &sig
+			}
+		}
+		return obj, nil
 	}
 	if strings.HasPrefix(trimmed, "[") {
 		var arr []float64
 		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
-			return nil, fmt.Errorf("parse bench JSON array: %w", err)
+			return benchOutput{}, fmt.Errorf("parse bench JSON array: %w", err)
 		}
 		if len(arr) == 0 {
-			return nil, fmt.Errorf("bench JSON array is empty")
+			return benchOutput{}, fmt.Errorf("bench JSON array is empty")
 		}
-		return arr, nil
+		return benchOutput{SamplesUs: arr}, nil
 	}
 	var vals []float64
 	for _, tok := range strings.Fields(trimmed) {
 		v, err := strconv.ParseFloat(tok, 64)
 		if err != nil {
-			return nil, fmt.Errorf("parse bench float %q: %w", tok, err)
+			return benchOutput{}, fmt.Errorf("parse bench float %q: %w", tok, err)
 		}
 		vals = append(vals, v)
 	}
 	if len(vals) == 0 {
-		return nil, fmt.Errorf("no timing samples parsed from bench stdout")
+		return benchOutput{}, fmt.Errorf("no timing samples parsed from bench stdout")
 	}
-	return vals, nil
+	return benchOutput{SamplesUs: vals}, nil
 }
 
 // RunCmdAdapterCLI executes a process-isolated external GPU adapter defined by CmdAdapterSpec.
@@ -166,14 +221,29 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		workCache, _ = filepath.Abs(workCache)
 	}
 
-	refDir, err := os.MkdirTemp("", "karsi-ref-*")
-	if err != nil {
+	refDir := spec.RefCacheDir
+	cleanupRefDir := false
+	if refDir == "" {
+		if *cacheDir != "" {
+			refDir = filepath.Join(filepath.Dir(workCache), "refs")
+		} else {
+			tmpRef, rerr := os.MkdirTemp("", "karsi-ref-*")
+			if rerr != nil {
+				return rerr
+			}
+			refDir = tmpRef
+			cleanupRefDir = true
+		}
+	}
+	if err := os.MkdirAll(refDir, 0o755); err != nil {
 		return err
 	}
-	defer os.RemoveAll(refDir)
+	if cleanupRefDir {
+		defer os.RemoveAll(refDir)
+	}
 
 	artifact := filepath.Join(workCache, fmt.Sprintf("kernel_case_%d", *caseID))
-	refOut := filepath.Join(refDir, fmt.Sprintf("ref_case_%d.bin", *caseID))
+	refOut := filepath.Join(refDir, fmt.Sprintf("ref_case_%d_%s_seed_%d.bin", *caseID, safeFileToken(*mode), *seed))
 
 	timeout := time.Duration(spec.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -196,64 +266,172 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 
 	env := append([]string{"KARSI_CACHE_DIR=" + workCache}, spec.IsolateEnv...)
 
-	// 1. Isolated compile step -> hash artifact as native_signature.
+	// 1. Optional host resource guard before compile, then isolated compile step.
+	guardCfg := HostGuardConfig{
+		MinFreeMemMB:     spec.MinFreeMemMB,
+		MaxRunnableProcs: spec.MaxRunnableProcs,
+	}
+	if guardCfg.MinFreeMemMB > 0 || guardCfg.MaxRunnableProcs > 0 {
+		if grep := CheckHostGuard(guardCfg); !grep.Passed {
+			return fmt.Errorf("host guard blocked compile: %s", strings.Join(grep.Reasons, "; "))
+		}
+	}
+
 	var nativeSig *string
+	var compileOK *bool
+	var compileStderr string
+	var ptxasRaw string
+	artifactReused := false
 	if len(spec.CompileCmd) > 0 {
-		cArgs := expandArgs(spec.CompileCmd, vars)
-		cctx, ccancel := context.WithTimeout(context.Background(), timeout)
-		_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
-		ccancel()
-		if err != nil {
-			return fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, string(cErr))
+		stampPath := artifact + ".karsi-stamp"
+		cKey := compileCacheKey(srcSHA, *caseID, spec.CompileCmd)
+		if stBytes, rerr := os.ReadFile(stampPath); rerr == nil {
+			parts := strings.Split(strings.TrimSpace(string(stBytes)), "\n")
+			if len(parts) == 2 && parts[0] == cKey {
+				if sig, serr := SHA256File(artifact); serr == nil && sig == parts[1] {
+					nativeSig = &sig
+					t := true
+					compileOK = &t
+					artifactReused = true
+				}
+			}
 		}
-		if sig, serr := SHA256File(artifact); serr == nil {
+		if !artifactReused {
+			cArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CompileCmd, vars))
+			cctx, ccancel := context.WithTimeout(context.Background(), timeout)
+			_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
+			ccancel()
+			compileStderr = boundDiag(cErr)
+			if strings.Contains(compileStderr, "ptxas") {
+				ptxasRaw = compileStderr
+			}
+			if err != nil {
+				if spec.StructuredErrors {
+					f := false
+					return json.NewEncoder(stdout).Encode(MeasureResult{
+						SourceSHA256:  srcSHA,
+						Correct:       false,
+						CacheDir:      workCache,
+						CompileOK:     &f,
+						CompileStderr: compileStderr,
+						PtxasRaw:      ptxasRaw,
+						ErrorStage:    "compile",
+					})
+				}
+				return fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, compileStderr)
+			}
+			sig, serr := SHA256File(artifact)
+			if serr != nil {
+				return fmt.Errorf("compile_cmd did not produce artifact %q: %w", artifact, serr)
+			}
+			_ = os.WriteFile(stampPath, []byte(cKey+"\n"+sig+"\n"), 0o644)
 			nativeSig = &sig
-		} else {
-			fallback := srcSHA + ":" + strconv.Itoa(*caseID)
-			nativeSig = &fallback
+			t := true
+			compileOK = &t
 		}
-	} else {
-		fallback := srcSHA + ":" + strconv.Itoa(*caseID)
-		nativeSig = &fallback
 	}
 
-	// 2. Isolated reference generation (never shares process/memory with candidate).
+	// 2. Isolated reference generation (cached atomically under flock by case/mode/seed).
 	if len(spec.ReferenceCmd) > 0 {
-		rArgs := expandArgs(spec.ReferenceCmd, vars)
-		rctx, rcancel := context.WithTimeout(context.Background(), timeout)
-		_, rErr, err := runCmdWithProcessGroup(rctx, rArgs[0], rArgs[1:], env)
-		rcancel()
+		refLockPath := refOut + ".lock"
+		lf, lerr := os.OpenFile(refLockPath, os.O_CREATE|os.O_RDWR, 0o644)
+		if lerr != nil {
+			return lerr
+		}
+		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+			_ = lf.Close()
+			return err
+		}
+		_, statErr := os.Stat(refOut)
+		if statErr != nil {
+			rArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.ReferenceCmd, vars))
+			rctx, rcancel := context.WithTimeout(context.Background(), timeout)
+			_, rErr, err := runCmdWithProcessGroup(rctx, rArgs[0], rArgs[1:], env)
+			rcancel()
+			if err != nil {
+				_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+				_ = lf.Close()
+				return fmt.Errorf("reference_cmd failed: %w (stderr=%s)", err, boundDiag(rErr))
+			}
+		}
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+	}
+
+	// 3. Isolated correctness check in a separate subprocess (capturing diagnostics).
+	correct := true
+	var checkStderr string
+	var errorStage string
+	if len(spec.CheckCmd) > 0 {
+		kArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.CheckCmd, vars))
+		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
+		kOut, kErr, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
+		kcancel()
 		if err != nil {
-			return fmt.Errorf("reference_cmd failed: %w (stderr=%s)", err, string(rErr))
+			correct = false
+			errorStage = "check"
+			combined := append(append([]byte{}, kErr...), '\n')
+			combined = append(combined, kOut...)
+			checkStderr = boundDiag(combined)
 		}
 	}
 
-	// 3. Isolated correctness check in a separate subprocess.
-	correct := true
-	if len(spec.CheckCmd) > 0 {
-		kArgs := expandArgs(spec.CheckCmd, vars)
-		kctx, kcancel := context.WithTimeout(context.Background(), timeout)
-		_, _, err := runCmdWithProcessGroup(kctx, kArgs[0], kArgs[1:], env)
-		kcancel()
-		correct = (err == nil)
+	// 3b. Optional compute-sanitizer / memory-safety gate.
+	var sanitizerPassed *bool
+	var sanitizerStderr string
+	if correct && len(spec.SanitizerCmd) > 0 {
+		sArgs := wrapSandbox(spec.SandboxWrapper, expandArgs(spec.SanitizerCmd, vars))
+		sctx, scancel := context.WithTimeout(context.Background(), timeout)
+		sOut, sErr, err := runCmdWithProcessGroup(sctx, sArgs[0], sArgs[1:], env)
+		scancel()
+		combined := append(append([]byte{}, sErr...), '\n')
+		combined = append(combined, sOut...)
+		sanitizerStderr = boundDiag(combined)
+		ok := (err == nil)
+		sanitizerPassed = &ok
+		if !ok {
+			correct = false
+			errorStage = "sanitizer"
+		}
 	}
 
-	if action == "preflight" {
+	if action == "preflight" || (!correct && spec.StructuredErrors) {
 		return json.NewEncoder(stdout).Encode(MeasureResult{
 			SourceSHA256:    srcSHA,
 			NativeSignature: nativeSig,
 			Correct:         correct,
 			CacheDir:        workCache,
+			CompileOK:       compileOK,
+			CompileStderr:   compileStderr,
+			CheckStderr:     checkStderr,
+			SanitizerPassed: sanitizerPassed,
+			SanitizerStderr: sanitizerStderr,
+			PtxasRaw:        ptxasRaw,
+			ErrorStage:      errorStage,
+			ArtifactReused:  artifactReused,
 		})
 	}
 
-	// 4. Isolated benchmark step with GPU utilization bracket.
+	// 4. Optional host resource guard + isolated benchmark step with GPU utilization bracket.
+	if guardCfg.MinFreeMemMB > 0 || guardCfg.MaxRunnableProcs > 0 {
+		if grep := CheckHostGuard(guardCfg); !grep.Passed {
+			return fmt.Errorf("host guard blocked bench: %s", strings.Join(grep.Reasons, "; "))
+		}
+	}
 	mon, err := GetMonitor(*monitorName, *deviceIndex)
 	if err != nil {
 		return err
 	}
 	envProto := MakeEnvironmentProtocol(*monitorName)
-	RecordEnvironmentReading(envProto, mon, "before_percent")
+	RecordEnvironmentTelemetry(envProto, mon, "before")
+	hg := CheckHostGuard(guardCfg)
+	envProto["host_guard_ok"] = hg.Passed
+	if hg.FreeMemMB != nil {
+		envProto["host_free_mem_mb"] = *hg.FreeMemMB
+	}
+	if hg.RunnableProcs != nil {
+		envProto["host_runnable_procs"] = *hg.RunnableProcs
+	}
 
 	var samplesUs []float64
 	flushes := 0
@@ -280,11 +458,14 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			if err != nil {
 				return fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, string(bErr))
 			}
-			vals, perr := parseSamplesOutput(bOut)
+			parsed, perr := parseBenchOutput(bOut)
 			if perr != nil {
 				return perr
 			}
-			samplesUs = append(samplesUs, vals[0])
+			if nativeSig == nil && parsed.NativeSignature != nil {
+				nativeSig = parsed.NativeSignature
+			}
+			samplesUs = append(samplesUs, parsed.SamplesUs[0])
 		}
 	} else {
 		bArgs := expandArgs(spec.BenchCmd, vars)
@@ -294,17 +475,22 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, string(bErr))
 		}
-		vals, perr := parseSamplesOutput(bOut)
+		parsed, perr := parseBenchOutput(bOut)
 		if perr != nil {
 			return perr
 		}
-		samplesUs = vals
-		if *timingMode == "cold" {
-			flushes = len(samplesUs)
+		if nativeSig == nil && parsed.NativeSignature != nil {
+			nativeSig = parsed.NativeSignature
+		}
+		samplesUs = parsed.SamplesUs
+		// Never fabricate cold pre_call_flushes when no flush_cmd ran:
+		// accept only an explicit proof count reported by bench_cmd JSON stdout.
+		if *timingMode == "cold" && parsed.PreCallFlushes != nil {
+			flushes = *parsed.PreCallFlushes
 		}
 	}
 
-	RecordEnvironmentReading(envProto, mon, "after_percent")
+	RecordEnvironmentTelemetry(envProto, mon, "after")
 
 	var coldProto map[string]any
 	if *timingMode == "cold" {
@@ -326,5 +512,28 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		ColdProtocol:        coldProto,
 		EnvironmentProtocol: envProto,
 		CacheDir:            workCache,
+		CompileOK:           compileOK,
+		CompileStderr:       compileStderr,
+		CheckStderr:         checkStderr,
+		SanitizerPassed:     sanitizerPassed,
+		SanitizerStderr:     sanitizerStderr,
+		PtxasRaw:            ptxasRaw,
+		ErrorStage:          errorStage,
+		ArtifactReused:      artifactReused,
 	})
+}
+
+func safeFileToken(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
 }

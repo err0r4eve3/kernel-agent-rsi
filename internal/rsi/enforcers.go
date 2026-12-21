@@ -121,6 +121,9 @@ func DefaultEnforcers() []EnforcerEntry {
 		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "karsi-verify lint_memory ML09"},
 		{RuleID: "two-sided-zoo", Title: "Oracle passes legal variants and kills illegal mutants", Tier: TierGate, Enforcer: "karsi-verify selftest zoo_audit"},
 		{RuleID: "memory-replay-gate", Title: "Staged memory passes zero-regression replay outside $HOME", Tier: TierGate, Enforcer: "rsi.RunGate"},
+		{RuleID: "no-missing-native-sig", Title: "Missing native binary signature fails closed as CHECK_MEASUREMENT", Tier: TierGuard, Enforcer: "karsi-verify verdict.rs + adapter/gpu_exec.go"},
+		{RuleID: "no-fake-cold-flush", Title: "Cold timing requires real flush proof (no silent sample-count fill)", Tier: TierGuard, Enforcer: "adapter/gpu_exec.go + verdict.rs"},
+		{RuleID: "profiler-coverage-self-report", Title: "Profiler occupancy self-reports missing dims and mcProfiler fixed window", Tier: TierGate, Enforcer: "karsi-verify profiler.rs + internal/profiler"},
 		{RuleID: "single-variable-edit", Title: "Change one optimization variable per candidate", Tier: TierProse, Enforcer: "skills/kernel-agent-rsi/SKILL.md"},
 	}
 }

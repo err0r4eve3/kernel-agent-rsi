@@ -9,12 +9,17 @@
 - **Rust 确定性核心（`crates/karsi-core` → `karsi-verify`）**：通过 `karsi-ipc/v1` JSON-lines IPC 提供 7 态判决引擎（含可选 Bonferroni FWER 多重检验缩放）与 `regrade_diff`、双向 Variant Zoo 数值核验（分位数误差、cosine+范数比、KL、字节下限与 Roofline）、纯 Rust UQ 原语（CRC、Betting E-Process、`ShapeEarlyStopper`、`ShapeRouter`）、原生仓库泄漏扫描（`leak-check`）以及词法级统一机械 Linter（内核预检 `KP01–KP08`、记忆写入门 `ML01–ML10`、台账校验 `LL01–LL05`、确定性密钥脱敏 `redact_secrets`）。
 - **Go 控制面（`cmd/kernel-agent-rsi`，`CGO_ENABLED=0`）**：
   - `internal/verify`：带 `CallTimeout`、`Setpgid` 独立进程组超时强杀（`-pgid SIGKILL`）与崩溃自动重启的 IPC 客户端，配套故障注入测试与共享黄金向量测试（`testdata/golden_vectors.json`）。
-  - `internal/adapter`：纯 Go 进程隔离适配器（`adapter-synthetic` 与 `adapter-cmd`）与原生 GPU 利用率监控（`nvidia-smi`/`rocm-smi`/`mx-smi`/`noop`/`mock`），每次编译、参考解、校验、测速分属独立进程组。
-  - `internal/memory`：文件为唯一真相源的三层记忆——L2 `episodes/`（只追加 JSONL + 快照 + SHA-256 + 规则脱敏）、L1 `notes/`（`notes.lock` + 强制过 Rust `memlint` 写入门）、L0 `index.md`（预算与死链检查），配套跨进程 `flock` 保护的纯 Go BM25 索引（`recall` 自动附带 L2 原文摘录）与非破坏性 `regrade`。
-  - `internal/funnel`：`T0 词法预检 → T1 基线缓存 + UQ 早停筛查 → T2 新鲜隔离 ABBA/BAAB 终审` 分级漏斗，接入可选 `MonitorLoss` 漂移报警并输出 `promotion_stats`。
+  - `internal/adapter`：纯 Go 进程隔离适配器（`adapter-synthetic` 与 `adapter-cmd`）、可选宿主内存/可运行进程守卫（防编译期 GPU=0% 但宿主 OOM）与原生 GPU 利用率监控（`nvidia-smi`/`rocm-smi`/`mx-smi`/`noop`/`mock`）。冷态协议禁止无证据伪造 `pre_call_flushes`，缺编译产物禁止退化伪签名。
+  - `internal/profiler`：公开官方 profiler 集成（`ncu` / `nsys` / `mcprofiler` / `rocprofv3` / `custom`），支持进程组隔离采集与 `--parse-file` 离线解析，输出 `karsi-profile/v1` 并自动归档 L2；Rust `profiler.rs` 提供三限驻留线程数、单波判据、缺维上界自报、`mcprofiler` 固定采样窗口 `Total Cycles` 失真警示与瓶颈→杠杆路由。
+  - `internal/memory`：文件为唯一真相源的三层记忆——L2 `episodes/`（只追加 JSONL + 快照 + SHA-256 + 规则脱敏，支持 `profile.raw` blob）、L1 `notes/`（`notes.lock` + 强制过 Rust `memlint` 写入门）、L0 `index.md`（预算与死链检查），配套 `closed-index`、`mixed-effects`、`recall` 与非破坏性 `regrade`。
+  - `internal/funnel`：`T0 词法预检 → [compile-only 影响半径 diff] → T1 基线缓存 + UQ 早停筛查 → T2 新鲜隔离 ABBA/BAAB 终审` 分级漏斗，自动输出 `VERDICT.md` 并支持 `--allow-identical-cases`。
   - `internal/queue` / `internal/runner`：基于 POSIX `flock` 的单卡 FIFO 队列与支持进程组回收（`Kill`）的本地/SSH 执行器。
   - `internal/rsi`：`guard > lint > gate > prose` 规则执行者表（禁止静默降级）、`dream` 离线暂存、`rsi gate`（严格在 `$HOME` 外沙箱运行 + 强制 `no_memory` 对照臂）及 `apply`/`rollback` 备份。
-  - `internal/mcp`：低熵 stdio MCP JSON-RPC 2.0 服务（`recall`、`note_write`、`lint`、`screen`、`queue_status`、`archive_diff`）。
+  - `internal/mcp`：低熵 stdio MCP JSON-RPC 2.0 服务（`recall`、`note_write`、`lint`、`screen`、`profile_analyze`、`closed_index`、`mixed_effects`、`kb_search`、`diag_ptxas`、`diag_sanitizer`、`amdahl_rank`、`export_rlvr`、`queue_status`、`archive_diff`）。
+  - `internal/search`：自主搜索与进化编排引擎（`hillclimb` / `beam` / `mcts` / `map-elites` + 多岛迁移）、模板化参数 `autotune`、Bounded Reflector（默认 3 次修复重试）、可插拔 `Proposer`（`cmd` / `openai` / `mock`）与 Speedup–Cost Pareto Lift 计算。
+  - `internal/kb` + `kb/`：纯 Go 只读硬件约束与 Kernel Zoo 知识库检索（7 张脱敏通用参考卡）。
+  - `internal/bench`：FlashInfer-Bench trace 导入、Amdahl 端到端瓶颈排序与等预算工具消融报告。
+  - `internal/queue/pool.go`：多卡 GPU Pool（每槽位独立 `flock` 单写者锁，支持并行 T1 筛查）。
 
 ## 快速开始
 
@@ -32,9 +37,10 @@ make test-race
 make check
 ```
 
-## 真实 GPU 接入（零 Python）
+## 真实 GPU 与官方 Profiler 接入（零 Python）
 
-详见 [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md)，通过 `--adapter-spec` 接入 `nvcc`/CUDA 或 ROCm/HIP 二进制评测流程。
+- [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md)：通过 `--adapter-spec` 接入 `nvcc`/CUDA 或 ROCm/HIP 二进制评测流程。
+- [examples/profilers/README.md](examples/profilers/README.md)：通过 `profile --backend ncu|nsys|mcprofiler|rocprofv3|custom --arch-spec <spec.json>` 接入公开官方 profiler。
 
 ## 脱敏实战基线
 

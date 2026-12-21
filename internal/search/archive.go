@@ -1,0 +1,265 @@
+package search
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"sort"
+)
+
+// Strategy selects the candidate parent-selection topology.
+type Strategy string
+
+const (
+	StrategyHillClimb Strategy = "hillclimb"
+	StrategyBeam      Strategy = "beam"
+	StrategyMCTS      Strategy = "mcts"
+	StrategyMAPElites Strategy = "map-elites"
+)
+
+// Candidate represents one node in the search lineage / evolutionary archive.
+type Candidate struct {
+	ID         string  `json:"id"`
+	ParentID   string  `json:"parent_id,omitempty"`
+	Family     string  `json:"family,omitempty"`
+	SourcePath string  `json:"source_path"`
+	SourceHash string  `json:"source_hash"`
+	Verdict    string  `json:"verdict"`
+	SpeedupPct float64 `json:"speedup_pct"` // mean latency reduction % (higher is better)
+	FeatureX   int     `json:"feature_x"`   // e.g. code-size / register bin
+	FeatureY   int     `json:"feature_y"`   // e.g. memory/compute intensity bin
+	Island     int     `json:"island"`
+	Visits     int     `json:"visits"`
+	TotalValue float64 `json:"total_value"`
+	Valid      bool    `json:"valid"`
+}
+
+func hashContent(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// Archive maintains candidate lineages, dedup hashes, beam frontier, MCTS stats,
+// and MAP-Elites multi-island populations with periodic migration.
+type Archive struct {
+	Strategy          Strategy
+	BeamWidth         int
+	NumIslands        int
+	MigrationInterval int
+	ExploreC          float64
+
+	All      []*Candidate
+	byID     map[string]*Candidate
+	seenHash map[string]bool
+	islands  []map[string]*Candidate // per-island MAP-Elites grid keyed by "x:y"
+	step     int
+}
+
+func NewArchive(strategy Strategy, beamWidth, numIslands, migrationInterval int) *Archive {
+	if strategy == "" {
+		strategy = StrategyMAPElites
+	}
+	if beamWidth <= 0 {
+		beamWidth = 3
+	}
+	if numIslands <= 0 {
+		numIslands = 2
+	}
+	if migrationInterval <= 0 {
+		migrationInterval = 4
+	}
+	islands := make([]map[string]*Candidate, numIslands)
+	for i := range islands {
+		islands[i] = make(map[string]*Candidate)
+	}
+	return &Archive{
+		Strategy:          strategy,
+		BeamWidth:         beamWidth,
+		NumIslands:        numIslands,
+		MigrationInterval: migrationInterval,
+		ExploreC:          1.414,
+		byID:              make(map[string]*Candidate),
+		seenHash:          make(map[string]bool),
+		islands:           islands,
+	}
+}
+
+// Seen reports whether identical source content was already evaluated.
+func (a *Archive) Seen(sourceContent string) bool {
+	return a.seenHash[hashContent(sourceContent)]
+}
+
+// Record adds a candidate to the archive, updates lineage MCTS value, MAP-Elites cell,
+// and triggers periodic cross-island elite migration.
+func (a *Archive) Record(c Candidate, sourceContent string) {
+	if c.SourceHash == "" && sourceContent != "" {
+		c.SourceHash = hashContent(sourceContent)
+	}
+	if c.SourceHash != "" {
+		a.seenHash[c.SourceHash] = true
+	}
+	cp := c
+	if cp.Visits == 0 {
+		cp.Visits = 1
+	}
+	if cp.Valid {
+		cp.TotalValue = cp.SpeedupPct
+	}
+	node := &cp
+	a.All = append(a.All, node)
+	a.byID[node.ID] = node
+
+	// Backpropagate MCTS statistics along ancestor chain.
+	curID := node.ParentID
+	for curID != "" {
+		parent, ok := a.byID[curID]
+		if !ok {
+			break
+		}
+		parent.Visits++
+		if node.Valid && node.SpeedupPct > 0 {
+			parent.TotalValue += node.SpeedupPct
+		}
+		curID = parent.ParentID
+	}
+
+	// Update island MAP-Elites cell.
+	if node.Valid {
+		isl := node.Island % a.NumIslands
+		if isl < 0 {
+			isl = 0
+		}
+		cell := fmt.Sprintf("%d:%d", node.FeatureX, node.FeatureY)
+		prev, ok := a.islands[isl][cell]
+		if !ok || node.SpeedupPct > prev.SpeedupPct {
+			a.islands[isl][cell] = node
+		}
+	}
+
+	a.step++
+	if a.Strategy == StrategyMAPElites && a.NumIslands > 1 && a.step%a.MigrationInterval == 0 {
+		a.Migrate()
+	}
+}
+
+// Migrate copies each island's overall elite candidate to the next island ring neighbor.
+func (a *Archive) Migrate() int {
+	migrated := 0
+	for i := 0; i < a.NumIslands; i++ {
+		var best *Candidate
+		for _, c := range a.islands[i] {
+			if best == nil || c.SpeedupPct > best.SpeedupPct {
+				best = c
+			}
+		}
+		if best == nil {
+			continue
+		}
+		dst := (i + 1) % a.NumIslands
+		cell := fmt.Sprintf("%d:%d", best.FeatureX, best.FeatureY)
+		prev, ok := a.islands[dst][cell]
+		if !ok || best.SpeedupPct > prev.SpeedupPct {
+			a.islands[dst][cell] = best
+			migrated++
+		}
+	}
+	return migrated
+}
+
+// Best returns the highest-speedup valid candidate seen so far.
+func (a *Archive) Best() *Candidate {
+	var best *Candidate
+	for _, c := range a.All {
+		if !c.Valid {
+			continue
+		}
+		if best == nil || c.SpeedupPct > best.SpeedupPct {
+			best = c
+		}
+	}
+	return best
+}
+
+// BeamFrontier returns the top BeamWidth valid candidates sorted by speedup descending.
+func (a *Archive) BeamFrontier() []*Candidate {
+	var valid []*Candidate
+	for _, c := range a.All {
+		if c.Valid {
+			valid = append(valid, c)
+		}
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].SpeedupPct != valid[j].SpeedupPct {
+			return valid[i].SpeedupPct > valid[j].SpeedupPct
+		}
+		return valid[i].ID < valid[j].ID
+	})
+	if len(valid) > a.BeamWidth {
+		valid = valid[:a.BeamWidth]
+	}
+	return valid
+}
+
+// SelectParent chooses the next parent to mutate according to Strategy and iteration index.
+func (a *Archive) SelectParent(iter int) *Candidate {
+	switch a.Strategy {
+	case StrategyHillClimb:
+		return a.Best()
+	case StrategyBeam:
+		frontier := a.BeamFrontier()
+		if len(frontier) == 0 {
+			return nil
+		}
+		return frontier[iter%len(frontier)]
+	case StrategyMCTS:
+		totalVisits := 1
+		for _, c := range a.All {
+			if c.Valid {
+				totalVisits += c.Visits
+			}
+		}
+		logN := math.Log(float64(totalVisits))
+		var best *Candidate
+		bestUCB := math.Inf(-1)
+		for _, c := range a.All {
+			if !c.Valid {
+				continue
+			}
+			v := float64(c.Visits)
+			if v <= 0 {
+				v = 1
+			}
+			mean := c.TotalValue / v
+			ucb := mean + a.ExploreC*math.Sqrt(logN/v)
+			if ucb > bestUCB {
+				bestUCB = ucb
+				best = c
+			}
+		}
+		return best
+	case StrategyMAPElites:
+		isl := iter % a.NumIslands
+		grid := a.islands[isl]
+		if len(grid) == 0 {
+			return a.Best()
+		}
+		keys := make([]string, 0, len(grid))
+		for k := range grid {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return grid[keys[iter%len(keys)]]
+	default:
+		return a.Best()
+	}
+}
+
+// GridSize returns total occupied niche cells across all islands.
+func (a *Archive) GridSize() int {
+	total := 0
+	for _, g := range a.islands {
+		total += len(g)
+	}
+	return total
+}

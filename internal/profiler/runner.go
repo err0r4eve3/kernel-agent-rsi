@@ -1,0 +1,249 @@
+package profiler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func runIsolated(ctx context.Context, argv []string) (stdout, stderr []byte, err error) {
+	if len(argv) == 0 {
+		return nil, nil, fmt.Errorf("empty command")
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case werr := <-done:
+		return outBuf.Bytes(), errBuf.Bytes(), werr
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
+		}
+		<-done
+		return outBuf.Bytes(), errBuf.Bytes(), fmt.Errorf("profiler timed out/canceled: %w", ctx.Err())
+	}
+}
+
+func parseOffline(backend, path string) (RawProfile, error) {
+	if backend == BackendMcProfiler {
+		return ParseMcProfilerPath(path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return RawProfile{}, err
+	}
+	switch backend {
+	case BackendNCU:
+		return ParseNCUCSV(raw)
+	case BackendNSys:
+		return ParseNSysCSV(raw)
+	case BackendRocprofV3:
+		return ParseRocprofCSV(raw)
+	case BackendCustom:
+		var prof RawProfile
+		if err := json.Unmarshal(raw, &prof); err != nil {
+			return RawProfile{}, fmt.Errorf("parse custom profile JSON: %w", err)
+		}
+		if prof.Backend == "" {
+			prof.Backend = BackendCustom
+		}
+		prof.RawBytes = raw
+		return prof, nil
+	default:
+		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q (expected ncu, nsys, mcprofiler, rocprofv3, custom)", backend)
+	}
+}
+
+func captureLive(cfg RunConfig) (RawProfile, error) {
+	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
+		if grep := adapter.CheckHostGuard(*cfg.HostGuard); !grep.Passed {
+			return RawProfile{}, fmt.Errorf("host guard blocked profiler run: %s", strings.Join(grep.Reasons, "; "))
+		}
+	}
+	timeout := time.Duration(cfg.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	outDir, err := os.MkdirTemp("", "karsi-prof-*")
+	if err != nil {
+		return RawProfile{}, err
+	}
+	defer os.RemoveAll(outDir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	switch cfg.Backend {
+	case BackendNCU:
+		argv := BuildNCUCommand(cfg)
+		stdout, stderr, err := runIsolated(ctx, argv)
+		if err != nil {
+			return RawProfile{}, fmt.Errorf("ncu failed: %w (stderr=%s)", err, string(stderr))
+		}
+		return ParseNCUCSV(stdout)
+
+	case BackendNSys:
+		prefix := filepath.Join(outDir, "capture")
+		profArgv := BuildNSysProfileCommand(cfg, prefix)
+		if _, stderr, err := runIsolated(ctx, profArgv); err != nil {
+			return RawProfile{}, fmt.Errorf("nsys profile failed: %w (stderr=%s)", err, string(stderr))
+		}
+		repPath := prefix + ".nsys-rep"
+		statsArgv := BuildNSysStatsCommand(cfg, repPath)
+		stdout, stderr, err := runIsolated(ctx, statsArgv)
+		if err != nil {
+			return RawProfile{}, fmt.Errorf("nsys stats failed: %w (stderr=%s)", err, string(stderr))
+		}
+		return ParseNSysCSV(stdout)
+
+	case BackendMcProfiler:
+		argv := BuildMcProfilerCommand(cfg, outDir)
+		if _, stderr, err := runIsolated(ctx, argv); err != nil {
+			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
+		}
+		return ParseMcProfilerPath(outDir)
+
+	case BackendRocprofV3:
+		argv := BuildRocprofV3Command(cfg, outDir)
+		if _, stderr, err := runIsolated(ctx, argv); err != nil {
+			return RawProfile{}, fmt.Errorf("rocprofv3 failed: %w (stderr=%s)", err, string(stderr))
+		}
+		matches, _ := filepath.Glob(filepath.Join(outDir, "*kernel_stats.csv"))
+		if len(matches) == 0 {
+			matches, _ = filepath.Glob(filepath.Join(outDir, "*.csv"))
+		}
+		if len(matches) == 0 {
+			return RawProfile{}, fmt.Errorf("rocprofv3 produced no CSV stats in %q", outDir)
+		}
+		raw, err := os.ReadFile(matches[0])
+		if err != nil {
+			return RawProfile{}, err
+		}
+		return ParseRocprofCSV(raw)
+
+	case BackendCustom:
+		if len(cfg.CustomCmd) == 0 {
+			return RawProfile{}, fmt.Errorf("custom backend requires CustomCmd template")
+		}
+		outFile := filepath.Join(outDir, "profile.json")
+		argv := make([]string, len(cfg.CustomCmd))
+		for i, p := range cfg.CustomCmd {
+			s := strings.ReplaceAll(p, "{out_dir}", outDir)
+			s = strings.ReplaceAll(s, "{out_file}", outFile)
+			argv[i] = s
+		}
+		stdout, stderr, err := runIsolated(ctx, argv)
+		if err != nil {
+			return RawProfile{}, fmt.Errorf("custom profiler failed: %w (stderr=%s)", err, string(stderr))
+		}
+		if _, serr := os.Stat(outFile); serr == nil {
+			return parseOffline(BackendCustom, outFile)
+		}
+		var prof RawProfile
+		if err := json.Unmarshal(bytes.TrimSpace(stdout), &prof); err != nil {
+			return RawProfile{}, fmt.Errorf("custom profiler output invalid JSON: %w", err)
+		}
+		if prof.Backend == "" {
+			prof.Backend = BackendCustom
+		}
+		prof.RawBytes = stdout
+		return prof, nil
+
+	default:
+		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q", cfg.Backend)
+	}
+}
+
+// Run executes offline parsing or live profiling, runs Rust physical diagnosis,
+// and optionally archives the raw report + compact summary as an L2 profile episode.
+func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" {
+		return verify.ProfileAnalysisReport{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, rocprofv3, custom)")
+	}
+	cfg.Backend = backend
+	if cfg.Verifier == nil {
+		return verify.ProfileAnalysisReport{}, fmt.Errorf("verifier client is required")
+	}
+
+	arch := cfg.ArchSpec
+	if arch == nil && cfg.ArchSpecPath != "" {
+		loaded, err := LoadArchSpec(cfg.ArchSpecPath)
+		if err != nil {
+			return verify.ProfileAnalysisReport{}, err
+		}
+		arch = loaded
+	}
+
+	var (
+		rawProf RawProfile
+		err     error
+	)
+	if cfg.ParseFile != "" {
+		rawProf, err = parseOffline(backend, cfg.ParseFile)
+	} else {
+		rawProf, err = captureLive(cfg)
+	}
+	if err != nil {
+		return verify.ProfileAnalysisReport{}, err
+	}
+
+	rep, err := cfg.Verifier.AnalyzeProfile(verify.ProfileAnalyzeRequest{
+		Backend:                    rawProf.Backend,
+		Kernels:                    rawProf.Kernels,
+		ArchSpec:                   arch,
+		CollectorMissingDimensions: rawProf.MissingDimensions,
+		CollectorWarnings:          rawProf.Warnings,
+	})
+	if err != nil {
+		return verify.ProfileAnalysisReport{}, err
+	}
+
+	if cfg.MemoryStore != nil {
+		id := cfg.EpisodeID
+		if id == "" {
+			id = fmt.Sprintf("prof-%s-%d", backend, time.Now().UTC().UnixNano())
+		}
+		primary := "none"
+		if len(rep.Kernels) > 0 {
+			primary = fmt.Sprintf("%s:%s", rep.Kernels[0].Name, rep.Kernels[0].Bottleneck)
+		}
+		summary := fmt.Sprintf("profile backend=%s coverage=%s kernels=%d primary=%s warnings=%d",
+			rep.Backend, rep.Coverage.Overall, rep.Coverage.KernelsAnalyzed, primary, len(rep.Warnings))
+		compactJSON, _ := json.MarshalIndent(rep, "", "  ")
+		ep, merr := cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
+			ID:         id,
+			Kind:       "profile",
+			Cases:      cfg.Cases,
+			Family:     cfg.Family,
+			Verdict:    strings.ToUpper(rep.Coverage.Overall),
+			Summary:    summary,
+			Content:    string(compactJSON),
+			ProfileRaw: rawProf.RawBytes,
+		})
+		if merr == nil {
+			rep.EpisodeID = ep.ID
+		}
+	}
+	return rep, nil
+}

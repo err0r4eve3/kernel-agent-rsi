@@ -350,6 +350,30 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
             "external physical GPU activity brackets timing: {values:?}"
         ));
     }
+    // Optional v0.5 telemetry / stability guards (backward-compatible when absent).
+    if let Some(reason) = obj.get("throttle_reasons").and_then(Value::as_str) {
+        let low = reason.trim().to_ascii_lowercase();
+        if !low.is_empty() && low != "none" && low != "0x0" && low != "0x0000000000000000" {
+            return Err(format!("GPU throttling detected during timing: {reason}"));
+        }
+    }
+    if obj.get("host_guard_ok").and_then(Value::as_bool) == Some(false) {
+        return Err("host memory/process guard failed".into());
+    }
+    if let (Some(c_before), Some(c_after)) = (
+        obj.get("sm_clock_mhz_before").and_then(Value::as_f64),
+        obj.get("sm_clock_mhz_after").and_then(Value::as_f64),
+    ) {
+        if c_before.is_finite() && c_after.is_finite() && c_before > 0.0 {
+            let drift = (c_after - c_before).abs() / c_before;
+            if drift > 0.10 {
+                return Err(format!(
+                    "SM clock drift exceeded 10% during timing ({c_before:.0} -> {c_after:.0} MHz, {:.1}%)",
+                    drift * 100.0
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -381,10 +405,29 @@ fn check_native_identity(row: &PairedRow, allow_identical: &[Value]) -> Vec<Stri
         || allow_identical.iter().any(|c| c == &row.case);
     let is_aa = matches!((ctrl_sha, cand_sha), (Some(a), Some(b)) if a == b);
 
-    if let (Some(cs), Some(ks)) = (
-        row.control_native_signature.as_deref(),
-        row.candidate_native_signature.as_deref(),
-    ) {
+    let ctrl_sig = row
+        .control_native_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cand_sig = row
+        .candidate_native_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if ctrl_sig.is_none() {
+        issues.push(
+            "missing control_native_signature (missing measurement cannot be treated as unchanged)"
+                .into(),
+        );
+    }
+    if cand_sig.is_none() {
+        issues.push(
+            "missing candidate_native_signature (missing measurement cannot be treated as unchanged)"
+                .into(),
+        );
+    }
+    if let (Some(cs), Some(ks)) = (ctrl_sig, cand_sig) {
         if cs == ks && !unchanged && !is_aa {
             issues.push(
                 "control and candidate native signatures are identical; route may not be hit".into(),
@@ -976,6 +1019,63 @@ mod tests {
         assert_eq!(
             evaluate_case(&emp, &VerdictOptions::default()).verdict,
             Verdict::CheckMeasurement
+        );
+    }
+
+    #[test]
+    fn test_missing_native_signature_rejected() {
+        let mut none_ctrl = base_row();
+        none_ctrl.control_native_signature = None;
+        let r1 = evaluate_case(&none_ctrl, &VerdictOptions::default());
+        assert_eq!(r1.verdict, Verdict::CheckMeasurement);
+        assert!(r1.reasons.iter().any(|s| s.contains("control_native_signature")));
+
+        let mut none_cand = base_row();
+        none_cand.candidate_native_signature = None;
+        let r2 = evaluate_case(&none_cand, &VerdictOptions::default());
+        assert_eq!(r2.verdict, Verdict::CheckMeasurement);
+        assert!(r2.reasons.iter().any(|s| s.contains("candidate_native_signature")));
+
+        let mut blank_cand = base_row();
+        blank_cand.candidate_native_signature = Some("   ".into());
+        let r3 = evaluate_case(&blank_cand, &VerdictOptions::default());
+        assert_eq!(r3.verdict, Verdict::CheckMeasurement);
+        assert!(r3.reasons.iter().any(|s| s.contains("candidate_native_signature")));
+    }
+
+    #[test]
+    fn test_env_throttle_clock_drift_and_host_guard() {
+        let mut throttled = base_row();
+        throttled.environment_protocols.as_mut().unwrap()["candidate"][0]["throttle_reasons"] =
+            json!("0x0000000000000004");
+        let r1 = evaluate_case(&throttled, &VerdictOptions::default());
+        assert_eq!(r1.verdict, Verdict::CheckMeasurement);
+        assert!(r1.reasons.iter().any(|s| s.contains("throttling")));
+
+        let mut drift = base_row();
+        drift.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_before"] =
+            json!(1800);
+        drift.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_after"] =
+            json!(1400);
+        let r2 = evaluate_case(&drift, &VerdictOptions::default());
+        assert_eq!(r2.verdict, Verdict::CheckMeasurement);
+        assert!(r2.reasons.iter().any(|s| s.contains("clock drift")));
+
+        let mut hg = base_row();
+        hg.environment_protocols.as_mut().unwrap()["control"][0]["host_guard_ok"] = json!(false);
+        let r3 = evaluate_case(&hg, &VerdictOptions::default());
+        assert_eq!(r3.verdict, Verdict::CheckMeasurement);
+        assert!(r3.reasons.iter().any(|s| s.contains("host memory/process guard")));
+
+        // Benign throttle "none" / small clock drift keep GAIN.
+        let mut ok = base_row();
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["throttle_reasons"] = json!("none");
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_before"] = json!(1800);
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_after"] = json!(1785);
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["host_guard_ok"] = json!(true);
+        assert_eq!(
+            evaluate_case(&ok, &VerdictOptions::default()).verdict,
+            Verdict::Gain
         );
     }
 

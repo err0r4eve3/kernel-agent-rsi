@@ -96,6 +96,21 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 			},
 		},
 	})
+	profReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "profile_analyze",
+			"arguments": map[string]any{
+				"backend":        "mcprofiler",
+				"parse_file":     filepath.Join(root, "testdata", "profilers", "mcprofiler_report.json"),
+				"arch_spec_path": filepath.Join(root, "testdata", "profilers", "arch_public_example.json"),
+				"family":         "occupancy",
+				"cases":          []string{"6"},
+			},
+		},
+	})
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
@@ -107,6 +122,9 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lint","arguments":{"domain":"memory","content":"---\nverified: 2026-12-21\nsources: [ep-fake]\n---\nhi\n"}}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lint","arguments":{"domain":"kernel","content":"import subprocess\n"}}}`,
 		string(screenReq),
+		string(profReq),
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"closed_index","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mixed_effects","arguments":{}}}`,
 	}
 
 	var out bytes.Buffer
@@ -115,11 +133,11 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 9 {
-		t.Fatalf("expected 9 responses (notification skipped), got %d: %s", len(lines), out.String())
+	if len(lines) != 12 {
+		t.Fatalf("expected 12 responses (notification skipped), got %d: %s", len(lines), out.String())
 	}
 
-	var rBad, rGood, rRecall, rQueue, rLintMem, rLintKrn, rScreen map[string]any
+	var rBad, rGood, rRecall, rQueue, rLintMem, rLintKrn, rScreen, rProf, rClosed, rMixed map[string]any
 	_ = json.Unmarshal([]byte(lines[2]), &rBad)
 	_ = json.Unmarshal([]byte(lines[3]), &rGood)
 	_ = json.Unmarshal([]byte(lines[4]), &rRecall)
@@ -127,6 +145,9 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	_ = json.Unmarshal([]byte(lines[6]), &rLintMem)
 	_ = json.Unmarshal([]byte(lines[7]), &rLintKrn)
 	_ = json.Unmarshal([]byte(lines[8]), &rScreen)
+	_ = json.Unmarshal([]byte(lines[9]), &rProf)
+	_ = json.Unmarshal([]byte(lines[10]), &rClosed)
+	_ = json.Unmarshal([]byte(lines[11]), &rMixed)
 
 	if rBad["result"].(map[string]any)["isError"] != true {
 		t.Fatalf("expected bad note_write blocked: %v", rBad)
@@ -151,5 +172,71 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	scrText := rScreen["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(scrText, `"stage_reached":"T1"`) || !strings.Contains(scrText, `"t1_early_stopped":1`) {
 		t.Fatalf("expected MCP screen to early-stop slow candidate at T1: %s", scrText)
+	}
+	profText := rProf["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(profText, `"karsi-profile/v1"`) || !strings.Contains(profText, "mcprofiler_fixed_window_total_cycles") {
+		t.Fatalf("expected MCP profile_analyze mcprofiler warning: %s", profText)
+	}
+	if rClosed["result"].(map[string]any)["isError"] != false || rMixed["result"].(map[string]any)["isError"] != false {
+		t.Fatalf("expected closed_index and mixed_effects OK: %v / %v", rClosed, rMixed)
+	}
+}
+
+func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tmp := t.TempDir()
+	st, err := memory.Open(filepath.Join(tmp, "mem"), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-1", Family: "vec4", Verdict: "GAIN", Summary: "win",
+	})
+	kbDir := filepath.Join(tmp, "kb")
+	_ = os.MkdirAll(kbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(kbDir, "vec4.md"), []byte("# Vec4\nUse aligned float4 loads for coalesced memory bandwidth.\n"), 0o644)
+
+	srv := &Server{Memory: st, Verifier: c, KBDir: kbDir}
+	rlvrOut := filepath.Join(tmp, "rlvr.jsonl")
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"float4 bandwidth"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_ptxas","arguments":{"stderr":"ptxas info : Compiling entry function 'k'\nptxas info : Used 168 registers, 4096 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diag_sanitizer","arguments":{"output":"========= ERROR SUMMARY: 0 errors\n"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"amdahl_rank","arguments":{"ops":[{"name":"attn","duration_us":60},{"name":"ffn","duration_us":40}]}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"export_rlvr","arguments":{"out_path":"` + rlvrOut + `"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
+	}
+	textOf := func(line string) string {
+		var r map[string]any
+		_ = json.Unmarshal([]byte(line), &r)
+		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	if !strings.Contains(textOf(lines[0]), "vec4") {
+		t.Fatalf("expected kb_search hit: %s", lines[0])
+	}
+	if !strings.Contains(textOf(lines[1]), `"has_spills":true`) {
+		t.Fatalf("expected diag_ptxas spill: %s", lines[1])
+	}
+	if !strings.Contains(textOf(lines[2]), `"passed":true`) {
+		t.Fatalf("expected diag_sanitizer pass: %s", lines[2])
+	}
+	if !strings.Contains(textOf(lines[3]), `"name":"attn"`) {
+		t.Fatalf("expected amdahl_rank attn first: %s", lines[3])
+	}
+	if !strings.Contains(textOf(lines[4]), `"exported":1`) {
+		t.Fatalf("expected export_rlvr exported=1: %s", lines[4])
 	}
 }

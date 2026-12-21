@@ -76,20 +76,34 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./bin/kernel-agent-rsi leak-check .
 ./bin/kernel-agent-rsi demo
 ./bin/kernel-agent-rsi screen --control examples/sparse_attention_demo/control.json --candidate examples/sparse_attention_demo/fast.json --cases 1,2,3 --skip-t0 --cache-file .karsi-cache.json
-./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --fwer-comparisons 20
+./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --compile-only
+./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --fwer-comparisons 20 --allow-identical-cases 3
+./bin/kernel-agent-rsi profile --backend ncu --parse-file testdata/profilers/ncu_raw.csv --arch-spec examples/profilers/arch_generic_gpu.json --memory-root .karsi-memory
+./bin/kernel-agent-rsi memory closed-index --root .karsi-memory --closed-only
+./bin/kernel-agent-rsi memory mixed-effects --root .karsi-memory
 ./bin/kernel-agent-rsi memory append --root .karsi-memory --id exp1 --family load-width --verdict GAIN --summary "..."
 ./bin/kernel-agent-rsi memory verify --root .karsi-memory
 ./bin/kernel-agent-rsi memory note --root .karsi-memory --slug vec4 --file note.md --strict-sources
 ./bin/kernel-agent-rsi memory recall --root .karsi-memory --query "vec4"
 ./bin/kernel-agent-rsi memory regrade --root .karsi-memory --oracle-version oracle-v2 --floor-pct 1.0
+./bin/kernel-agent-rsi memory export-rlvr --root .karsi-memory --file rlvr.jsonl --closed-only
+./bin/kernel-agent-rsi kb search --dir kb --query "register spill occupancy"
+./bin/kernel-agent-rsi diag ptxas --file ptxas.log
+./bin/kernel-agent-rsi diag sanitizer --file sanitizer.log
+./bin/kernel-agent-rsi optimize --control parent.cu --cases 1,2 --strategy map-elites --proposer cmd --proposer-cmd '["./my-proposer"]' --kb-dir kb --memory-root .karsi-memory
+./bin/kernel-agent-rsi autotune --template kernel.cu.tmpl --tune-space space.json --control parent.cu --cases 1,2
+./bin/kernel-agent-rsi bench amdahl --file ops.csv
+./bin/kernel-agent-rsi bench flashinfer-import --file trace.json
 ./bin/kernel-agent-rsi queue status --dir .karsi-queue
+./bin/kernel-agent-rsi queue pool-status --dir .karsi-pool --slots gpu0,gpu1
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi-memory
 ./bin/kernel-agent-rsi mcp --root .karsi-memory --queue-dir .karsi-queue
 ```
 
-## Real GPU Integration (Zero Python)
+## Real GPU & Official Profiler Integration (Zero Python)
 
-See [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md) for wiring `adapter-cmd` to `nvcc`/CUDA (or ROCm/HIP) with isolated compile, reference, check, and benchmark OS process groups.
+- [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md): wire `adapter-cmd` to `nvcc`/CUDA (or ROCm/HIP) with isolated compile, reference, check, and benchmark OS process groups, strict artifact signature checks, real cold flush proof, and optional host memory guard.
+- [examples/profilers/README.md](examples/profilers/README.md): wire `ncu`, `nsys`, `mcprofiler`, `rocprofv3`, or `custom` profilers with external `--arch-spec`, 3-limit occupancy + single-wave diagnosis, missing-dimension upper-bound self-reporting, and `mcprofiler` fixed-window `Total Cycles` warnings.
 
 ## Sanitized Empirical Grounding
 

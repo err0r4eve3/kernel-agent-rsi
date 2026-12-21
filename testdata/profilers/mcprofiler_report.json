@@ -1,0 +1,17 @@
+{
+  "kernels": [
+    {
+      "name": "sparse_attn_small",
+      "device_time_us": 6.4,
+      "grid_ctas": 256,
+      "threads_per_block": 128,
+      "registers_per_thread": 96,
+      "shared_mem_bytes": 16384,
+      "compute_pct": 46.0,
+      "memory_pct": 38.0,
+      "wave_life_cycles": 1480,
+      "total_cycles": 8210,
+      "AP busy Duty": 11.98
+    }
+  ]
+}

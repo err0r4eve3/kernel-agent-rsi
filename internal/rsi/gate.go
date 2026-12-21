@@ -18,10 +18,12 @@ import (
 // ReplayCase checks whether a given memory bundle lets an agent answer a known fact
 // without relying on model priors (enforced via the mandatory no_memory control arm).
 type ReplayCase struct {
-	ID       string `json:"id"`
-	Query    string `json:"query"`
-	Contains string `json:"contains,omitempty"`
-	Excludes string `json:"excludes,omitempty"`
+	ID              string `json:"id"`
+	Kind            string `json:"kind,omitempty"` // recall (default) | verdict_eval
+	Query           string `json:"query"`
+	Contains        string `json:"contains,omitempty"`
+	Excludes        string `json:"excludes,omitempty"`
+	ExpectedVerdict string `json:"expected_verdict,omitempty"`
 }
 
 // CaseOutcome records all 3 arms for a single ReplayCase.
@@ -91,6 +93,22 @@ func createSandboxOutsideHome() (string, bool, error) {
 }
 
 func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
+	if c.Kind == "verdict_eval" {
+		eps, err := st.ListEpisodes()
+		if err != nil {
+			return false
+		}
+		q := strings.ToLower(c.Query)
+		for _, ep := range eps {
+			if q != "" && !strings.Contains(strings.ToLower(ep.ID+" "+ep.Family+" "+ep.Summary), q) {
+				continue
+			}
+			if c.ExpectedVerdict == "" || strings.EqualFold(ep.Verdict, c.ExpectedVerdict) {
+				return true
+			}
+		}
+		return false
+	}
 	hits, err := st.Recall(c.Query, 5)
 	if err != nil {
 		return false

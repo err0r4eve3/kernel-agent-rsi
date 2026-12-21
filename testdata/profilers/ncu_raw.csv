@@ -1,0 +1,5 @@
+==PROF== Connected to process 12345
+"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size","gpu__time_duration.sum","launch__registers_per_thread","launch__shared_mem_per_block_allocated","sm__throughput.avg.pct_of_peak_sustained_elapsed","dram__throughput.avg.pct_of_peak_sustained_elapsed","dram__bytes.sum","lts__t_sector_hit_rate.pct"
+"","","","","","","","","","nsecond","register/thread","byte","%","%","byte","%"
+"0","12345","bench","local","attn_fwd_kernel","1","7","(128, 1, 1)","(150, 1, 1)","42000","64","32768","48.2","72.5","2097152","81.4"
+==PROF== Disconnected from process 12345

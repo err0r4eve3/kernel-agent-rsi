@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -77,11 +78,61 @@ func CacheKey(sourceSHA string, caseID int, mode string, seed int, timingMode st
 	return hex.EncodeToString(sum[:])
 }
 
+// CasePhysicsSpec supplies optional theoretical hardware/workload bounds per case
+// so T2 verdicts are automatically cross-checked against ByteFloor and Roofline.
+type CasePhysicsSpec struct {
+	Flops         float64 `json:"flops,omitempty"`
+	Bytes         float64 `json:"bytes,omitempty"`
+	PeakGflops    float64 `json:"peak_gflops,omitempty"`
+	BandwidthGbps float64 `json:"bandwidth_gbps,omitempty"`
+	LaunchUs      float64 `json:"launch_us,omitempty"`
+	Tolerance     float64 `json:"tolerance,omitempty"`
+}
+
+// UQState persists online CRC calibration history and BettingEProcessMonitor losses
+// across screens, resetting the sliding window whenever drift alarms fire.
+type UQState struct {
+	Alpha       float64     `json:"alpha"`
+	Delta       float64     `json:"delta"`
+	CRCLosses   [][]float64 `json:"crc_losses,omitempty"`
+	AuditLosses []float64   `json:"audit_losses,omitempty"`
+	ResetCount  int         `json:"reset_count,omitempty"`
+	LastK       int         `json:"last_k,omitempty"`
+}
+
+func loadUQState(path string) UQState {
+	st := UQState{Alpha: 0.10, Delta: 0.05}
+	if path == "" {
+		return st
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &st)
+	}
+	if st.Alpha <= 0 {
+		st.Alpha = 0.10
+	}
+	if st.Delta <= 0 {
+		st.Delta = 0.05
+	}
+	return st
+}
+
+func saveUQState(path string, st UQState) {
+	if path == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	if b, err := json.MarshalIndent(st, "", "  "); err == nil {
+		_ = os.WriteFile(path, append(b, '\n'), 0o644)
+	}
+}
+
 type ScreenConfig struct {
 	ControlPath      string
 	CandidatePath    string
 	Cases            []int
 	Adapter          *adapter.Runner
+	T1Resident       *adapter.ResidentWorker // optional persistent T1 worker; T2 ALWAYS uses Adapter
 	Verifier         *verify.Client
 	MemoryStore      *memory.Store
 	EpisodeID        string
@@ -89,7 +140,10 @@ type ScreenConfig struct {
 	OracleVersion    string
 	Policy           *verify.PreflightPolicy
 	SkipT0           bool
+	CompileOnly      bool
 	CacheFile        string
+	UQStateFile      string
+	CaseSpecs        map[int]CasePhysicsSpec
 	EnvFingerprint   string
 	OutputDir        string
 	Mode             string
@@ -123,19 +177,36 @@ type PromotionStats struct {
 	AuditFalseNegatives int `json:"audit_false_negatives"`
 }
 
+type CompileImpactRow struct {
+	Case                  int     `json:"case"`
+	Status                string  `json:"status"` // CHANGED | UNCHANGED | MISSING_SIGNATURE | BUILD_OR_CHECK_FAILED
+	ControlNativeSig      *string `json:"control_native_signature,omitempty"`
+	CandidateNativeSig    *string `json:"candidate_native_signature,omitempty"`
+	ControlCorrect        bool    `json:"control_correct"`
+	CandidateCorrect      bool    `json:"candidate_correct"`
+}
+
 type ScreenReport struct {
-	StageReached    string                 `json:"stage_reached"` // T0 | T1 | T2
-	Passed          bool                   `json:"passed"`
-	T0Lint          *verify.LintReport     `json:"t0_lint,omitempty"`
-	T1Summary       []T1CaseResult         `json:"t1_summary,omitempty"`
-	T1StoppedAt     *int                   `json:"t1_stopped_at,omitempty"`
-	T2Rows          []map[string]any       `json:"t2_rows,omitempty"`
-	Verdicts        []verify.VerdictResult `json:"verdicts,omitempty"`
-	PromotionStats  PromotionStats         `json:"promotion_stats"`
-	AdapterCalls    int                    `json:"adapter_calls"`
-	DriftAlarmed    bool                   `json:"drift_alarmed,omitempty"`
-	EpisodeRecorded string                 `json:"episode_recorded,omitempty"`
-	Reason          string                 `json:"reason,omitempty"`
+	StageReached        string                          `json:"stage_reached"` // T0 | COMPILE_ONLY | T1 | T2
+	Passed              bool                            `json:"passed"`
+	T0Lint              *verify.LintReport              `json:"t0_lint,omitempty"`
+	CompileImpact       []CompileImpactRow              `json:"compile_impact,omitempty"`
+	T1Summary           []T1CaseResult                  `json:"t1_summary,omitempty"`
+	T1StoppedAt         *int                            `json:"t1_stopped_at,omitempty"`
+	T2Rows              []map[string]any                `json:"t2_rows,omitempty"`
+	Verdicts            []verify.VerdictResult          `json:"verdicts,omitempty"`
+	VerdictMarkdownPath string                          `json:"verdict_markdown_path,omitempty"`
+	ByteFloorReports    map[int]verify.ByteFloorResult  `json:"byte_floor_reports,omitempty"`
+	RooflineReports     map[int]verify.RooflineResult   `json:"roofline_reports,omitempty"`
+	PtxasReport         *verify.PtxasReport             `json:"ptxas_report,omitempty"`
+	DiagnosticTrace     string                          `json:"diagnostic_trace,omitempty"`
+	ErrorStage          string                          `json:"error_stage,omitempty"`
+	UQResetTriggered    bool                            `json:"uq_reset_triggered,omitempty"`
+	PromotionStats      PromotionStats                  `json:"promotion_stats"`
+	AdapterCalls        int                             `json:"adapter_calls"`
+	DriftAlarmed        bool                            `json:"drift_alarmed,omitempty"`
+	EpisodeRecorded     string                          `json:"episode_recorded,omitempty"`
+	Reason              string                          `json:"reason,omitempty"`
 }
 
 type T1CaseResult struct {
@@ -220,6 +291,74 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		}
 	}
 
+	// --- Optional cheap compile-only impact-radius screen (zero GPU timing) ---
+	if cfg.CompileOnly {
+		sources := [2]string{cfg.ControlPath, cfg.CandidatePath}
+		mdLines := []string{
+			"# COMPILE_IMPACT",
+			"",
+			"| Case | Status | Control Correct | Candidate Correct | Control Sig | Candidate Sig |",
+			"|---:|---|---|---|---|---|",
+		}
+		allOK := true
+		for _, caseID := range cfg.Cases {
+			var pre [2]adapter.MeasureResult
+			for side := 0; side < 2; side++ {
+				rep.AdapterCalls++
+				r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
+					SourcePath: sources[side],
+					Case:       caseID,
+					Mode:       cfg.Mode,
+					Seed:       cfg.Seed + caseID,
+					CacheRoot:  cacheRoot,
+				})
+				if err != nil {
+					return rep, err
+				}
+				pre[side] = r
+			}
+			status := "CHANGED"
+			switch {
+			case !pre[0].Correct || !pre[1].Correct:
+				status = "BUILD_OR_CHECK_FAILED"
+				allOK = false
+			case pre[0].NativeSignature == nil || *pre[0].NativeSignature == "" || pre[1].NativeSignature == nil || *pre[1].NativeSignature == "":
+				status = "MISSING_SIGNATURE"
+				allOK = false
+			case *pre[0].NativeSignature == *pre[1].NativeSignature:
+				status = "UNCHANGED"
+			}
+			rep.CompileImpact = append(rep.CompileImpact, CompileImpactRow{
+				Case:               caseID,
+				Status:             status,
+				ControlNativeSig:   pre[0].NativeSignature,
+				CandidateNativeSig: pre[1].NativeSignature,
+				ControlCorrect:     pre[0].Correct,
+				CandidateCorrect:   pre[1].Correct,
+			})
+			shortSig := func(p *string) string {
+				if p == nil || *p == "" {
+					return "MISSING"
+				}
+				if len(*p) > 12 {
+					return (*p)[:12]
+				}
+				return *p
+			}
+			mdLines = append(mdLines, fmt.Sprintf("| %d | `%s` | %t | %t | `%s` | `%s` |",
+				caseID, status, pre[0].Correct, pre[1].Correct, shortSig(pre[0].NativeSignature), shortSig(pre[1].NativeSignature)))
+		}
+		impactJSON, _ := json.MarshalIndent(rep.CompileImpact, "", "  ")
+		_ = os.WriteFile(filepath.Join(cfg.OutputDir, "compile_impact.json"), append(impactJSON, '\n'), 0o644)
+		mdPath := filepath.Join(cfg.OutputDir, "COMPILE_IMPACT.md")
+		_ = os.WriteFile(mdPath, []byte(strings.Join(mdLines, "\n")+"\n"), 0o644)
+		rep.StageReached = "COMPILE_ONLY"
+		rep.Passed = allOK
+		rep.VerdictMarkdownPath = mdPath
+		recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
+		return rep, nil
+	}
+
 	// --- T1: Fast screening with baseline memoization + UQ ShapeEarlyStopper ---
 	cache, err := LoadBaselineCache(cfg.CacheFile)
 	if err != nil {
@@ -232,6 +371,16 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	envFP := cfg.EnvFingerprint
 	if envFP == "" {
 		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
+	}
+
+	measureT1 := func(req adapter.MeasureRequest) (adapter.MeasureResult, error) {
+		if cfg.T1Resident != nil {
+			if r, rerr := cfg.T1Resident.Measure(req); rerr == nil {
+				return r, nil
+			}
+			// Graceful fallback to isolated Runner if resident worker crashes.
+		}
+		return cfg.Adapter.Measure(req)
 	}
 
 	t1Rejected := false
@@ -249,7 +398,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		} else {
 			rep.PromotionStats.CacheMisses++
 			rep.AdapterCalls++
-			res, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+			res, err := measureT1(adapter.MeasureRequest{
 				SourcePath:  cfg.ControlPath,
 				Case:        caseID,
 				Mode:        cfg.Mode,
@@ -264,6 +413,19 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			if err != nil {
 				return rep, err
 			}
+			if res.CompileOK != nil && !*res.CompileOK {
+				rep.StageReached = "T1"
+				rep.ErrorStage = "compile"
+				rep.DiagnosticTrace = res.CompileStderr
+				rep.Reason = fmt.Sprintf("T1 control compile failed on case=%d", caseID)
+				if res.PtxasRaw != "" {
+					if pr, perr := cfg.Verifier.ParsePtxas(res.PtxasRaw); perr == nil {
+						rep.PtxasReport = &pr
+					}
+				}
+				recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
+				return rep, nil
+			}
 			if res.MedianUs == nil || *res.MedianUs <= 0 {
 				return rep, fmt.Errorf("T1 control returned invalid median_us for case=%d", caseID)
 			}
@@ -277,7 +439,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		}
 
 		rep.AdapterCalls++
-		candRes, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+		candRes, err := measureT1(adapter.MeasureRequest{
 			SourcePath:  cfg.CandidatePath,
 			Case:        caseID,
 			Mode:        cfg.Mode,
@@ -292,6 +454,35 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		if err != nil {
 			return rep, err
 		}
+		if candRes.PtxasRaw != "" {
+			if pr, perr := cfg.Verifier.ParsePtxas(candRes.PtxasRaw); perr == nil {
+				rep.PtxasReport = &pr
+			}
+		}
+		if candRes.CompileOK != nil && !*candRes.CompileOK {
+			t1Rejected = true
+			rep.ErrorStage = "compile"
+			rep.DiagnosticTrace = candRes.CompileStderr
+			rep.PromotionStats.T1Incorrect = 1
+			t1RejectReason = fmt.Sprintf("T1 compile failed on case=%d", caseID)
+			break
+		}
+		if candRes.SanitizerPassed != nil && !*candRes.SanitizerPassed {
+			t1Rejected = true
+			rep.ErrorStage = "sanitizer"
+			rep.DiagnosticTrace = candRes.SanitizerStderr
+			rep.PromotionStats.T1Incorrect = 1
+			t1RejectReason = fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
+			break
+		}
+		if !candRes.Correct {
+			t1Rejected = true
+			rep.ErrorStage = "check"
+			rep.DiagnosticTrace = candRes.CheckStderr
+			rep.PromotionStats.T1Incorrect = 1
+			t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
+			break
+		}
 		if candRes.MedianUs == nil || *candRes.MedianUs <= 0 {
 			return rep, fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
 		}
@@ -305,13 +496,6 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			Correct:      candRes.Correct,
 			LogSpeedup:   logSp,
 		})
-
-		if !candRes.Correct {
-			t1Rejected = true
-			rep.PromotionStats.T1Incorrect = 1
-			t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
-			break
-		}
 
 		zero := 0.0
 		pairs = append(pairs, [2]*float64{&logSp, &zero})
@@ -477,7 +661,79 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	if t1Rejected && hasGain && !hasBad {
 		rep.PromotionStats.AuditFalseNegatives = 1
 	}
-	if len(cfg.AuditLosses) > 0 {
+
+	// Automatic ByteFloor / Roofline physical sanity check for cases with CaseSpecs.
+	if len(cfg.CaseSpecs) > 0 {
+		for _, v := range vres.Verdicts {
+			cid, cerr := strconv.Atoi(fmt.Sprintf("%v", v.Case))
+			if cerr != nil {
+				continue
+			}
+			spec, ok := cfg.CaseSpecs[cid]
+			if !ok || v.CandidateUs == nil || *v.CandidateUs <= 0 {
+				continue
+			}
+			tol := spec.Tolerance
+			if tol <= 0 {
+				tol = 0.05
+			}
+			if spec.Bytes > 0 && spec.BandwidthGbps > 0 {
+				if bf, berr := cfg.Verifier.ByteFloor(*v.CandidateUs, uint64(spec.Bytes), spec.BandwidthGbps, spec.LaunchUs, tol); berr == nil {
+					if rep.ByteFloorReports == nil {
+						rep.ByteFloorReports = make(map[int]verify.ByteFloorResult)
+					}
+					rep.ByteFloorReports[cid] = bf
+					if bf.Suspicious {
+						rep.Passed = false
+						rep.Reason = fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by byte_floor (%.2fus < floor %.2fus)", cid, bf.MeasuredUs, bf.ThresholdUs)
+					}
+				}
+			}
+			if spec.Bytes > 0 && spec.BandwidthGbps > 0 && spec.PeakGflops > 0 {
+				if rf, rerr := cfg.Verifier.Roofline(*v.CandidateUs, spec.Flops, spec.Bytes, spec.PeakGflops, spec.BandwidthGbps, spec.LaunchUs); rerr == nil {
+					if rep.RooflineReports == nil {
+						rep.RooflineReports = make(map[int]verify.RooflineResult)
+					}
+					rep.RooflineReports[cid] = rf
+				}
+			}
+		}
+	}
+
+	losses := cfg.AuditLosses
+	if cfg.UQStateFile != "" {
+		ust := loadUQState(cfg.UQStateFile)
+		if t1Rejected {
+			fnLoss := 0.0
+			if hasGain && !hasBad {
+				fnLoss = 1.0
+			}
+			ust.AuditLosses = append(ust.AuditLosses, fnLoss)
+			ust.CRCLosses = append(ust.CRCLosses, []float64{fnLoss})
+		}
+		if len(cfg.AuditLosses) > 0 {
+			ust.AuditLosses = append(ust.AuditLosses, cfg.AuditLosses...)
+		}
+		losses = ust.AuditLosses
+		if len(ust.CRCLosses) > 0 {
+			if crcRes, cerr := cfg.Verifier.CalibrateCRC(ust.CRCLosses, ust.Alpha, false, 42); cerr == nil {
+				if kv, ok := crcRes["k"].(float64); ok {
+					ust.LastK = int(kv)
+				}
+			}
+		}
+		if len(losses) > 0 {
+			if mon, merr := cfg.Verifier.MonitorLoss(losses, ust.Alpha, ust.Delta); merr == nil && mon.Alarmed {
+				rep.DriftAlarmed = true
+				rep.UQResetTriggered = true
+				ust.ResetCount++
+				ust.AuditLosses = nil
+				ust.CRCLosses = nil
+				ust.LastK = 0
+			}
+		}
+		saveUQState(cfg.UQStateFile, ust)
+	} else if len(losses) > 0 {
 		alpha := cfg.DriftAlpha
 		if alpha <= 0 {
 			alpha = 0.10
@@ -486,13 +742,19 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		if delta <= 0 {
 			delta = 0.05
 		}
-		if mon, merr := cfg.Verifier.MonitorLoss(cfg.AuditLosses, alpha, delta); merr == nil {
+		if mon, merr := cfg.Verifier.MonitorLoss(losses, alpha, delta); merr == nil {
 			rep.DriftAlarmed = mon.Alarmed
 		}
 	}
 
 	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts}, "", "  ")
 	_ = os.WriteFile(filepath.Join(cfg.OutputDir, "paired.json"), append(pairedDoc, '\n'), 0o644)
+	if vres.Markdown != "" {
+		mdPath := filepath.Join(cfg.OutputDir, "VERDICT.md")
+		if err := os.WriteFile(mdPath, []byte(vres.Markdown), 0o644); err == nil {
+			rep.VerdictMarkdownPath = mdPath
+		}
+	}
 	recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), pairedDoc)
 	return rep, nil
 }
@@ -506,13 +768,40 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		id = fmt.Sprintf("scr-%d", time.Now().UTC().UnixNano())
 	}
 	verdict := "REJECTED_" + rep.StageReached
+	if rep.StageReached == "COMPILE_ONLY" {
+		if rep.Passed {
+			verdict = "COMPILE_ONLY_OK"
+		} else {
+			verdict = "COMPILE_ONLY_FAILED"
+		}
+	} else if rep.ErrorStage == "compile" {
+		verdict = "COMPILE_ERROR"
+	} else if rep.ErrorStage == "sanitizer" {
+		verdict = "SANITIZER_ERROR"
+	} else if rep.ErrorStage == "check" {
+		verdict = "INCORRECT"
+	}
 	if len(rep.Verdicts) > 0 {
 		verdict = rep.Verdicts[0].Verdict
-		for _, v := range rep.Verdicts[1:] {
+		hasGain := false
+		hasReg := false
+		for _, v := range rep.Verdicts {
 			if v.Verdict == "CHECK_MEASUREMENT" || v.Verdict == "INCORRECT" {
 				verdict = v.Verdict
+				hasGain, hasReg = false, false
 				break
 			}
+			if v.Verdict == "GAIN" {
+				hasGain = true
+			}
+			if v.Verdict == "REGRESSION" {
+				hasReg = true
+			}
+		}
+		if hasGain && hasReg {
+			verdict = "MIXED"
+		} else if hasReg && verdict != "CHECK_MEASUREMENT" && verdict != "INCORRECT" {
+			verdict = "REGRESSION"
 		}
 	}
 	cases := make([]string, 0, len(cfg.Cases))
@@ -534,6 +823,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		Summary:       summary,
 		ControlSrc:    ctrlSrc,
 		CandidateSrc:  candSrc,
+		Trace:         rep.DiagnosticTrace,
 		PairedJSON:    pairedJSON,
 	})
 	if err == nil {

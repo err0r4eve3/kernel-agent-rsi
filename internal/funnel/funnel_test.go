@@ -124,4 +124,91 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 	if r2.PromotionStats.CacheHits != 3 || r2.PromotionStats.CacheMisses != 0 {
 		t.Fatalf("expected 3 baseline cache hits and 0 misses, got %+v", r2.PromotionStats)
 	}
+
+	// Verify VERDICT.md was generated for T2 run 1.
+	verdictMD := filepath.Join(tmp, "out1", "VERDICT.md")
+	if b, err := os.ReadFile(verdictMD); err != nil || len(b) == 0 {
+		t.Fatalf("expected non-empty VERDICT.md at %s, err=%v", verdictMD, err)
+	}
+
+	// 4. Cheap compile-only impact-radius screen (zero timing calls).
+	co, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: fast,
+		Cases:         []int{1, 2},
+		Adapter:       ar,
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_compile"),
+		SkipT0:        true,
+		CompileOnly:   true,
+	})
+	if err != nil || co.StageReached != "COMPILE_ONLY" || !co.Passed || len(co.CompileImpact) != 2 {
+		t.Fatalf("unexpected compile-only report: %+v err=%v", co, err)
+	}
+	if co.AdapterCalls != 4 {
+		t.Fatalf("expected exactly 4 preflight calls (2 cases * 2 sides), got %d", co.AdapterCalls)
+	}
+	if co.CompileImpact[0].Status != "CHANGED" {
+		t.Fatalf("expected CHANGED status, got %+v", co.CompileImpact[0])
+	}
+
+	// 5. Same-source allow-identical-cases passthrough produces CONTROL_ONLY (not CHECK_MEASUREMENT).
+	ai, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: fast,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_allow_ident"),
+		SkipT0:        true,
+		PairedProcs:   4,
+		PairedSamples: 4,
+		FlushBytes:    1024 * 1024,
+		VerdictOpts:   verify.VerdictOptions{AllowIdenticalCases: []any{1}},
+	})
+	if err != nil || ai.StageReached != "T2" || len(ai.Verdicts) != 1 || ai.Verdicts[0].Verdict != "CONTROL_ONLY" {
+		t.Fatalf("expected CONTROL_ONLY with AllowIdenticalCases=[1], got %+v err=%v", ai, err)
+	}
+
+	// 6. CaseSpecs Roofline + ByteFloor automatic cross-check flags impossibly fast runs.
+	tiny := filepath.Join(tmp, "tiny.json")
+	_ = os.WriteFile(tiny, []byte(`{"latency_us": 0.5, "jitter_pct": 0.1, "correct": true}`), 0o644)
+	bf, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: tiny,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_bf"),
+		SkipT0:        true,
+		PairedProcs:   4,
+		PairedSamples: 4,
+		FlushBytes:    1024 * 1024,
+		CaseSpecs: map[int]CasePhysicsSpec{
+			1: {Flops: 1e9, Bytes: 4e6, PeakGflops: 1000, BandwidthGbps: 1000, LaunchUs: 2.0},
+		},
+	})
+	if err != nil || bf.Passed || len(bf.ByteFloorReports) != 1 || !bf.ByteFloorReports[1].Suspicious || len(bf.RooflineReports) != 1 {
+		t.Fatalf("expected byte_floor SUSPICIOUS_TOO_FAST to fail pass gate, got %+v err=%v", bf, err)
+	}
+
+	// 7. UQStateFile persists audit losses and triggers drift reset.
+	uqFile := filepath.Join(tmp, "uq_state.json")
+	dr, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: fast,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_uq"),
+		UQStateFile:   uqFile,
+		AuditLosses:   []float64{0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9},
+		SkipT0:        true,
+		PairedProcs:   4,
+		PairedSamples: 4,
+		FlushBytes:    1024 * 1024,
+	})
+	if err != nil || !dr.DriftAlarmed || !dr.UQResetTriggered {
+		t.Fatalf("expected drift alarm and UQ reset, got %+v err=%v", dr, err)
+	}
 }

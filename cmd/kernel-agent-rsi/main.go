@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,11 +12,16 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/mcp"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -38,8 +44,20 @@ func main() {
 		err = cmdLint(args)
 	case "memory":
 		err = cmdMemory(args)
+	case "profile":
+		err = cmdProfile(args)
+	case "diag":
+		err = cmdDiag(args)
+	case "kb":
+		err = cmdKB(args)
 	case "screen":
 		err = cmdScreen(args)
+	case "autotune":
+		err = cmdAutotune(args)
+	case "optimize":
+		err = cmdOptimize(args)
+	case "bench":
+		err = cmdBench(args)
 	case "queue":
 		err = cmdQueue(args)
 	case "rsi":
@@ -72,9 +90,15 @@ Commands:
   leak-check [path]              Scan path for secrets/home paths (--selftest, --patterns-file)
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
-  memory append|verify|reindex|note|l0|recall|diff|regrade
-  screen                         Run T0 -> T1 (cached + UQ early-stop) -> T2 funnel
-  queue enqueue|tick|drain|status|cancel
+  memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr
+  profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
+  diag ptxas|sanitizer           Parse ptxas -v spill info or compute-sanitizer hazard logs
+  kb search|list                 Search read-only hardware/Kernel-Zoo knowledge base cards
+  screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
+  autotune                       Discrete {{PARAM}} template sweep via tiered funnel
+  optimize                       Autonomous search loop (hillclimb|beam|mcts|map-elites) + Bounded Reflector
+  bench amdahl|flashinfer-import|byte-floor|roofline|router-fit
+  queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server
   adapter-synthetic              Built-in pure-Go synthetic adapter (preflight|measure)
@@ -191,7 +215,7 @@ func cmdLint(args []string) error {
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
@@ -208,6 +232,10 @@ func cmdMemory(args []string) error {
 	oracleVer := fs.String("oracle-version", "oracle-v2", "regrade oracle version")
 	floorPct := fs.Float64("floor-pct", 0.5, "regrade floor_pct")
 	strict := fs.Bool("strict-sources", false, "require sources frontmatter")
+	caseFilter := fs.String("case", "", "filter by case ID (closed-index)")
+	keyword := fs.String("keyword", "", "filter by keyword (closed-index)")
+	closedOnly := fs.Bool("closed-only", false, "show only CLOSED_REFUTED entries")
+	ledgerTSV := fs.String("ledger", "", "optional 11-column EXPERIMENTS.tsv to merge")
 	_ = fs.Parse(args[1:])
 
 	c, err := verify.NewClient("")
@@ -289,9 +317,113 @@ func cmdMemory(args []string) error {
 			return err
 		}
 		return printJSON(art)
+	case "closed-index":
+		rep, err := st.ClosedIndex(memory.ClosedIndexOptions{
+			Case:       *caseFilter,
+			Family:     *family,
+			Keyword:    *keyword,
+			ClosedOnly: *closedOnly,
+			LedgerTSV:  *ledgerTSV,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "mixed-effects":
+		hits, err := st.FindMixedEffects()
+		if err != nil {
+			return err
+		}
+		return printJSON(hits)
+	case "export-rlvr":
+		if *file == "" {
+			return fmt.Errorf("--file <out.jsonl> is required for memory export-rlvr")
+		}
+		sum, err := st.ExportRLVR(memory.RLVRExportOptions{
+			OutPath:               *file,
+			OracleVersion:         *oracleVer,
+			DropZeroVarianceGroup: *closedOnly,
+			IncludeSources:        true,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(sum)
 	default:
 		return fmt.Errorf("unknown memory subcommand %q", sub)
 	}
+}
+
+func cmdProfile(args []string) error {
+	fs := flag.NewFlagSet("profile", flag.ExitOnError)
+	backend := fs.String("backend", "", "ncu|nsys|mcprofiler|rocprofv3|custom")
+	profilerBin := fs.String("profiler-bin", "", "optional explicit profiler binary path")
+	parseFile := fs.String("parse-file", "", "offline report file or directory (zero GPU)")
+	archSpec := fs.String("arch-spec", "", "external hardware arch spec JSON")
+	configPath := fs.String("config", "", "optional profiler config path (e.g. mcprofiler --config)")
+	metrics := fs.String("metrics", "", "optional comma-separated metric list (ncu)")
+	kernelName := fs.String("kernel-name", "", "optional kernel name regex filter")
+	launchSkip := fs.Int("launch-skip", 0, "optional launch skip count (ncu)")
+	launchCount := fs.Int("launch-count", 0, "optional launch count (ncu)")
+	timeoutSec := fs.Int("timeout-sec", 180, "profiler timeout in seconds")
+	memRoot := fs.String("memory-root", "", "optional memory store root to archive profile episode")
+	epID := fs.String("episode-id", "", "optional L2 episode ID")
+	family := fs.String("family", "", "optional mechanism family tag")
+	casesStr := fs.String("cases", "", "optional comma-separated case IDs")
+	customCmdJSON := fs.String("custom-cmd", "", "JSON array command template for custom backend")
+	_ = fs.Parse(args)
+
+	var cases []string
+	for _, s := range strings.Split(*casesStr, ",") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			cases = append(cases, s)
+		}
+	}
+	var customCmd []string
+	if *customCmdJSON != "" {
+		if err := json.Unmarshal([]byte(*customCmdJSON), &customCmd); err != nil {
+			return fmt.Errorf("invalid --custom-cmd JSON: %w", err)
+		}
+	}
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		st, err = memory.Open(*memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
+
+	rep, err := profiler.Run(profiler.RunConfig{
+		Backend:      *backend,
+		ProfilerBin:  *profilerBin,
+		ParseFile:    *parseFile,
+		ArchSpecPath: *archSpec,
+		Command:      fs.Args(),
+		CustomCmd:    customCmd,
+		ConfigPath:   *configPath,
+		Metrics:      *metrics,
+		KernelName:   *kernelName,
+		LaunchSkip:   *launchSkip,
+		LaunchCount:  *launchCount,
+		TimeoutSec:   *timeoutSec,
+		MemoryStore:  st,
+		EpisodeID:    *epID,
+		Family:       *family,
+		Cases:        cases,
+		Verifier:     c,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
 }
 
 func cmdScreen(args []string) error {
@@ -305,8 +437,21 @@ func cmdScreen(args []string) error {
 	outDir := fs.String("output-dir", "", "output directory")
 	memRoot := fs.String("memory-root", "", "optional memory store to record L2 episode")
 	skipT0 := fs.Bool("skip-t0", false, "skip T0 static lint")
+	compileOnly := fs.Bool("compile-only", false, "run cheap preflight signature diff only (zero timing)")
+	allowIdentStr := fs.String("allow-identical-cases", "", "comma-separated case IDs allowed to have identical native signatures")
 	fwerM := fs.Int("fwer-comparisons", 0, "optional Bonferroni FWER comparison count")
 	lam := fs.Float64("early-stop-lambda", 0.5, "ShapeEarlyStopper lambda")
+	monitor := fs.String("monitor", "noop", "GPU monitor backend (noop|mock|nvidia-smi|rocm-smi|mx-smi)")
+	devIdx := fs.Int("device-index", 0, "GPU device index")
+	timingMode := fs.String("timing-mode", "cold", "cold|warm")
+	flushBytes := fs.Int64("flush-bytes", 256<<20, "L2 flush bytes for cold timing")
+	pairedProcs := fs.Int("paired-procs", 4, "T2 ABBA/BAAB pair count")
+	pairedSamples := fs.Int("paired-samples", 10, "samples per T2 process")
+	family := fs.String("family", "", "mechanism family tag for L2 episode")
+	oracleVer := fs.String("oracle-version", "", "oracle version tag for L2 episode")
+	caseSpecPath := fs.String("case-spec", "", "optional JSON map of case -> CasePhysicsSpec (ByteFloor/Roofline)")
+	uqState := fs.String("uq-state", "", "optional UQ state JSON file for CRC + drift reset")
+	residentCmdJSON := fs.String("resident-cmd", "", "optional JSON array persistent worker for T1 fast screening")
 	_ = fs.Parse(args)
 
 	var cases []int
@@ -320,6 +465,18 @@ func cmdScreen(args []string) error {
 			return err
 		}
 		cases = append(cases, n)
+	}
+	var allowIdent []any
+	for _, s := range strings.Split(*allowIdentStr, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("invalid --allow-identical-cases entry %q: %w", s, err)
+		}
+		allowIdent = append(allowIdent, n)
 	}
 
 	c, err := verify.NewClient("")
@@ -340,19 +497,57 @@ func cmdScreen(args []string) error {
 	if err != nil {
 		return err
 	}
+	var caseSpecs map[int]funnel.CasePhysicsSpec
+	if *caseSpecPath != "" {
+		b, rerr := os.ReadFile(*caseSpecPath)
+		if rerr != nil {
+			return rerr
+		}
+		raw := map[string]funnel.CasePhysicsSpec{}
+		if jerr := json.Unmarshal(b, &raw); jerr != nil {
+			return fmt.Errorf("invalid --case-spec JSON: %w", jerr)
+		}
+		caseSpecs = make(map[int]funnel.CasePhysicsSpec, len(raw))
+		for k, v := range raw {
+			if cid, perr := strconv.Atoi(k); perr == nil {
+				caseSpecs[cid] = v
+			}
+		}
+	}
+	var resWorker *adapter.ResidentWorker
+	if *residentCmdJSON != "" {
+		var rcmd []string
+		if jerr := json.Unmarshal([]byte(*residentCmdJSON), &rcmd); jerr != nil || len(rcmd) == 0 {
+			return fmt.Errorf("invalid --resident-cmd JSON array")
+		}
+		resWorker = &adapter.ResidentWorker{Cmd: rcmd}
+		defer resWorker.Close()
+	}
 	lVal := *lam
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
 		ControlPath:     *ctrl,
 		CandidatePath:   *cand,
 		Cases:           cases,
 		Adapter:         ar,
+		T1Resident:      resWorker,
 		Verifier:        c,
 		MemoryStore:     st,
+		Family:          *family,
+		OracleVersion:   *oracleVer,
 		CacheFile:       *cacheFile,
+		UQStateFile:     *uqState,
+		CaseSpecs:       caseSpecs,
 		OutputDir:       *outDir,
 		SkipT0:          *skipT0,
+		CompileOnly:     *compileOnly,
+		Monitor:         *monitor,
+		DeviceIndex:     *devIdx,
+		TimingMode:      *timingMode,
+		FlushBytes:      *flushBytes,
+		PairedProcs:     *pairedProcs,
+		PairedSamples:   *pairedSamples,
 		EarlyStopLambda: &lVal,
-		VerdictOpts:     verify.VerdictOptions{FWERComparisons: *fwerM},
+		VerdictOpts:     verify.VerdictOptions{FWERComparisons: *fwerM, AllowIdenticalCases: allowIdent},
 	})
 	if err != nil {
 		return err
@@ -360,17 +555,348 @@ func cmdScreen(args []string) error {
 	return printJSON(rep)
 }
 
+func cmdDiag(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: diag <ptxas|sanitizer> --file <log>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)
+	file := fs.String("file", "", "compiler or sanitizer log path")
+	_ = fs.Parse(args[1:])
+	if *file == "" {
+		return fmt.Errorf("--file is required")
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	switch sub {
+	case "ptxas":
+		rep, err := c.ParsePtxas(string(raw))
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "sanitizer":
+		rep, err := c.ParseSanitizer(string(raw))
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	default:
+		return fmt.Errorf("unknown diag subcommand %q", sub)
+	}
+}
+
+func cmdKB(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: kb <search|list> [--dir kb] [--query q] [--limit 5]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
+	dir := fs.String("dir", "kb", "read-only knowledge base directory")
+	query := fs.String("query", "", "search query")
+	limit := fs.Int("limit", 5, "max hits")
+	_ = fs.Parse(args[1:])
+	st, err := kb.Load(*dir)
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "list":
+		return printJSON(st.List())
+	case "search":
+		return printJSON(st.Search(*query, *limit))
+	default:
+		return fmt.Errorf("unknown kb subcommand %q", sub)
+	}
+}
+
+func parseCaseList(raw string) ([]int, error) {
+	var cases []int
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, err
+		}
+		cases = append(cases, n)
+	}
+	return cases, nil
+}
+
+func cmdAutotune(args []string) error {
+	fs := flag.NewFlagSet("autotune", flag.ExitOnError)
+	tmpl := fs.String("template", "", "template kernel source with {{PARAM}} placeholders")
+	spaceFile := fs.String("tune-space", "", "TuneSpace JSON path")
+	ctrl := fs.String("control", "", "control source file")
+	casesStr := fs.String("cases", "1", "comma-separated case IDs")
+	adapterSpec := fs.String("adapter-spec", "", "JSON spec path for adapter-cmd")
+	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter")
+	outDir := fs.String("output-dir", "", "output directory")
+	memRoot := fs.String("memory-root", "", "optional memory store root")
+	skipT0 := fs.Bool("skip-t0", false, "skip T0 lint")
+	timingMode := fs.String("timing-mode", "cold", "cold|warm")
+	flushBytes := fs.Int64("flush-bytes", 256<<20, "cold flush bytes")
+	_ = fs.Parse(args)
+
+	sb, err := os.ReadFile(*spaceFile)
+	if err != nil {
+		return err
+	}
+	var space search.TuneSpace
+	if err := json.Unmarshal(sb, &space); err != nil {
+		return err
+	}
+	cases, err := parseCaseList(*casesStr)
+	if err != nil {
+		return err
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		st, err = memory.Open(*memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
+	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
+	if err != nil {
+		return err
+	}
+	rep, err := search.RunAutotune(search.TuneConfig{
+		TemplatePath: *tmpl,
+		ControlPath:  *ctrl,
+		Cases:        cases,
+		Space:        space,
+		Adapter:      ar,
+		Verifier:     c,
+		MemoryStore:  st,
+		OutputDir:    *outDir,
+		SkipT0:       *skipT0,
+		TimingMode:   *timingMode,
+		FlushBytes:   *flushBytes,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdOptimize(args []string) error {
+	fs := flag.NewFlagSet("optimize", flag.ExitOnError)
+	ctrl := fs.String("control", "", "control source file")
+	casesStr := fs.String("cases", "1", "comma-separated case IDs")
+	strategy := fs.String("strategy", "map-elites", "hillclimb|beam|mcts|map-elites")
+	budget := fs.Int("budget", 4, "outer search iterations")
+	maxRepairs := fs.Int("max-repairs", 3, "bounded reflector max repair retries")
+	proposerKind := fs.String("proposer", "cmd", "cmd|openai|mock")
+	proposerCmdJSON := fs.String("proposer-cmd", "", "JSON array command for --proposer cmd")
+	baseURL := fs.String("llm-base-url", "", "OpenAI-compatible base URL")
+	model := fs.String("llm-model", "", "LLM model name")
+	kbDir := fs.String("kb-dir", "kb", "read-only knowledge base directory")
+	memRoot := fs.String("memory-root", "", "optional memory store root")
+	adapterSpec := fs.String("adapter-spec", "", "JSON spec path for adapter-cmd")
+	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter")
+	outDir := fs.String("output-dir", "", "output directory")
+	skipT0 := fs.Bool("skip-t0", false, "skip T0 lint")
+	timingMode := fs.String("timing-mode", "cold", "cold|warm")
+	flushBytes := fs.Int64("flush-bytes", 256<<20, "cold flush bytes")
+	_ = fs.Parse(args)
+
+	cases, err := parseCaseList(*casesStr)
+	if err != nil {
+		return err
+	}
+	var prop search.Proposer
+	switch *proposerKind {
+	case "cmd":
+		var cmd []string
+		if err := json.Unmarshal([]byte(*proposerCmdJSON), &cmd); err != nil || len(cmd) == 0 {
+			return fmt.Errorf("--proposer-cmd JSON array is required for --proposer cmd")
+		}
+		prop = &search.CmdProposer{Cmd: cmd}
+	case "openai":
+		prop = &search.OpenAICompatProposer{BaseURL: *baseURL, Model: *model}
+	case "mock":
+		prop = &search.MockProposer{}
+	default:
+		return fmt.Errorf("unknown proposer %q", *proposerKind)
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		st, err = memory.Open(*memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
+	var kbs *kb.Store
+	if *kbDir != "" {
+		if _, serr := os.Stat(*kbDir); serr == nil {
+			kbs, _ = kb.Load(*kbDir)
+		}
+	}
+	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
+	if err != nil {
+		return err
+	}
+	sum, err := search.RunOptimize(context.Background(), search.OptimizeConfig{
+		ControlPath:       *ctrl,
+		Cases:             cases,
+		Strategy:          search.Strategy(*strategy),
+		Budget:            *budget,
+		MaxRepairAttempts: *maxRepairs,
+		Proposer:          prop,
+		Adapter:           ar,
+		Verifier:          c,
+		MemoryStore:       st,
+		KBStore:           kbs,
+		OutputDir:         *outDir,
+		SkipT0:            *skipT0,
+		TimingMode:        *timingMode,
+		FlushBytes:        *flushBytes,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(sum)
+}
+
+func cmdBench(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit> [flags]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
+	file := fs.String("file", "", "input JSON/CSV file")
+	measuredUs := fs.Float64("measured-us", 0, "measured latency in us")
+	flops := fs.Float64("flops", 0, "FLOPs")
+	bytesVal := fs.Float64("bytes", 0, "bytes transferred")
+	peakGflops := fs.Float64("peak-gflops", 0, "peak GFLOPS")
+	bwGbps := fs.Float64("bandwidth-gbps", 0, "bandwidth GB/s")
+	launchUs := fs.Float64("launch-us", 0, "launch floor us")
+	tol := fs.Float64("tolerance", 0.05, "byte-floor tolerance")
+	budget := fs.Int("budget", 2, "router fit budget")
+	_ = fs.Parse(args[1:])
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	switch sub {
+	case "amdahl":
+		ops, err := bench.LoadAmdahlOps(*file)
+		if err != nil {
+			return err
+		}
+		rep, err := c.AmdahlRank(ops)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "flashinfer-import":
+		sum, err := bench.ImportFlashInferTrace(*file)
+		if err != nil {
+			return err
+		}
+		return printJSON(sum)
+	case "byte-floor":
+		res, err := c.ByteFloor(*measuredUs, uint64(*bytesVal), *bwGbps, *launchUs, *tol)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	case "roofline":
+		res, err := c.Roofline(*measuredUs, *flops, *bytesVal, *peakGflops, *bwGbps, *launchUs)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	case "router-fit":
+		raw, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		var inp struct {
+			Features  [][]float64 `json:"features"`
+			Latencies [][]float64 `json:"latencies"`
+			Fallback  int         `json:"fallback"`
+			Strategy  string      `json:"strategy"`
+		}
+		if err := json.Unmarshal(raw, &inp); err != nil {
+			return err
+		}
+		res, err := c.FitRouter(inp.Features, inp.Latencies, *budget, inp.Fallback, inp.Strategy)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	default:
+		return fmt.Errorf("unknown bench subcommand %q", sub)
+	}
+}
+
 func cmdQueue(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: queue <enqueue|tick|drain|status|cancel> [flags]")
+		return fmt.Errorf("usage: queue <enqueue|tick|drain|status|cancel|collect|pool-status> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("queue "+sub, flag.ExitOnError)
 	dir := fs.String("dir", ".karsi-queue", "queue directory")
 	id := fs.String("id", "", "job ID")
 	cmdJSON := fs.String("cmd-json", "", "JSON array command")
+	transport := fs.String("transport", "local", "local|ssh")
+	sshHost := fs.String("ssh-host", "", "SSH host for remote transport")
+	remoteDir := fs.String("remote-dir", "", "remote directory for SSH transport")
+	slotsStr := fs.String("slots", "slot-0", "comma-separated pool slot names")
+	attemptDir := fs.String("attempt-dir", "", "attempt directory for collect")
+	destDir := fs.String("dest-dir", "", "destination directory for collect")
 	timeout := fs.Duration("timeout", 60*time.Second, "drain timeout")
 	_ = fs.Parse(args[1:])
+
+	if sub == "collect" {
+		out := *destDir
+		if out == "" {
+			out = filepath.Join(*attemptDir, "collected")
+		}
+		sum, err := runner.Collect(*attemptDir, out)
+		if err != nil {
+			return err
+		}
+		return printJSON(sum)
+	}
+	if sub == "pool-status" {
+		slots := strings.Split(*slotsStr, ",")
+		pool, err := queue.OpenPool(*dir, slots)
+		if err != nil {
+			return err
+		}
+		st, err := pool.Status()
+		if err != nil {
+			return err
+		}
+		return printJSON(st)
+	}
 
 	q, err := queue.Open(*dir)
 	if err != nil {
@@ -382,7 +908,13 @@ func cmdQueue(args []string) error {
 		if err := json.Unmarshal([]byte(*cmdJSON), &cmd); err != nil {
 			return err
 		}
-		job, err := q.Enqueue(queue.EnqueueRequest{ID: *id, Command: cmd})
+		job, err := q.Enqueue(queue.EnqueueRequest{
+			ID:        *id,
+			Command:   cmd,
+			Transport: *transport,
+			SSHHost:   *sshHost,
+			RemoteDir: *remoteDir,
+		})
 		if err != nil {
 			return err
 		}
@@ -645,5 +1177,43 @@ func cmdDemo() error {
 	}
 	fmt.Printf("  stage=%s passed=%v adapter_calls=%d episode=%s\n",
 		srep.StageReached, srep.Passed, srep.AdapterCalls, srep.EpisodeRecorded)
+
+	fmt.Println("\n=== 5. Offline Profiler Diagnosis (Zero GPU, 3-Limit Occupancy + mcProfiler Trap Guard) ===")
+	demoProf := filepath.Join(tmp, "mcprof.json")
+	_ = os.WriteFile(demoProf, []byte(`{"kernels":[{"name":"demo_attn","device_time_us":6.4,"grid_ctas":256,"threads_per_block":128,"registers_per_thread":96,"shared_mem_bytes":16384,"total_cycles":8210}]}`), 0o644)
+	demoArch := filepath.Join(tmp, "arch.json")
+	_ = os.WriteFile(demoArch, []byte(`{"name":"generic-demo-gpu","num_cus":100,"max_threads_per_cu":2048,"max_regs_per_cu":131072,"max_shared_mem_per_cu_bytes":65536,"max_blocks_per_cu":16}`), 0o644)
+	prep, err := profiler.Run(profiler.RunConfig{
+		Backend:      profiler.BackendMcProfiler,
+		ParseFile:    demoProf,
+		ArchSpecPath: demoArch,
+		Verifier:     c,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  coverage=%s bottleneck=%s limiting=%s single_wave=%v warnings=%d\n",
+		prep.Coverage.Overall, prep.Kernels[0].Bottleneck, prep.Kernels[0].Occupancy.LimitingFactor,
+		*prep.Kernels[0].Occupancy.SingleWave, len(prep.Warnings))
+
+	fmt.Println("\n=== 6. KB Search + ptxas Spill Diag + RLVR Export ===")
+	if kbs, kerr := kb.Load("kb"); kerr == nil {
+		khits := kbs.Search("register spill occupancy", 2)
+		fmt.Printf("  kb cards=%d top_hit=%s\n", len(kbs.List()), khits[0].ID)
+	}
+	ptx, err := c.ParsePtxas("ptxas info : Compiling entry function 'demo_k'\nptxas info : Used 168 registers, 8192 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  ptxas has_spills=%v total_spill_bytes=%d\n", ptx.HasSpills, ptx.TotalSpillBytes)
+	rlvr, err := store.ExportRLVR(memory.RLVRExportOptions{
+		OutPath:        filepath.Join(tmp, "rlvr.jsonl"),
+		IncludeSources: true,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  rlvr exported=%d positive=%d anti_hack_neg=%d\n",
+		rlvr.Exported, rlvr.PositiveCount, rlvr.AntiHackNegatives)
 	return nil
 }

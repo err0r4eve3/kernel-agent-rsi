@@ -1,0 +1,331 @@
+package memory
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// ClosedIndexOptions filters the mechanism_family x case coverage matrix.
+type ClosedIndexOptions struct {
+	Case       string `json:"case,omitempty"`
+	Family     string `json:"family,omitempty"`
+	Keyword    string `json:"keyword,omitempty"`
+	ClosedOnly bool   `json:"closed_only,omitempty"`
+	LedgerTSV  string `json:"ledger_tsv,omitempty"`
+}
+
+// CoverageEntry represents one experiment/ledger row matched by ClosedIndex.
+type CoverageEntry struct {
+	ID       string   `json:"id"`
+	Source   string   `json:"source"` // episode | ledger_tsv
+	Parent   string   `json:"parent,omitempty"`
+	Cases    []string `json:"cases,omitempty"`
+	Family   string   `json:"family"`
+	Verdict  string   `json:"verdict"`
+	Summary  string   `json:"summary"`
+}
+
+// ClosedIndexReport summarizes deduplicated priced coverage across families and cases.
+// INCONCLUSIVE rows NEVER close a mechanism family.
+type ClosedIndexReport struct {
+	TotalMatched int                          `json:"total_matched"`
+	Matrix       map[string]map[string]string `json:"matrix"` // family -> case -> status
+	Entries      []CoverageEntry              `json:"entries"`
+}
+
+// MixedEffectHit identifies an experiment showing BOTH GAIN and REGRESSION across cases.
+type MixedEffectHit struct {
+	EpisodeID       string   `json:"episode_id"`
+	Parent          string   `json:"parent,omitempty"`
+	Family          string   `json:"family,omitempty"`
+	GainCases       []string `json:"gain_cases"`
+	RegressionCases []string `json:"regression_cases"`
+	Recommendation  string   `json:"recommendation"`
+}
+
+func classifyCellStatus(verdict string) string {
+	v := strings.ToUpper(strings.TrimSpace(verdict))
+	switch {
+	case strings.Contains(v, "GAIN") || strings.Contains(v, "KEEP") || strings.Contains(v, "BANKED"):
+		return "GAIN"
+	case strings.Contains(v, "REGRESSION") || strings.Contains(v, "CLOSED") || strings.Contains(v, "REJECT") || strings.Contains(v, "DISCARD") || strings.Contains(v, "INCORRECT"):
+		return "CLOSED_REFUTED"
+	default:
+		// INCONCLUSIVE / NOISY / CHECK_MEASUREMENT / CONTROL_ONLY never close a family.
+		return "INCONCLUSIVE_OPEN"
+	}
+}
+
+func mergeCellStatus(prev, next string) string {
+	if prev == "" {
+		return next
+	}
+	if prev == next {
+		return prev
+	}
+	if (prev == "GAIN" && next == "CLOSED_REFUTED") || (prev == "CLOSED_REFUTED" && next == "GAIN") {
+		return "MIXED"
+	}
+	if prev == "MIXED" || next == "MIXED" {
+		return "MIXED"
+	}
+	if prev == "GAIN" || next == "GAIN" {
+		return "GAIN"
+	}
+	if prev == "CLOSED_REFUTED" || next == "CLOSED_REFUTED" {
+		return "CLOSED_REFUTED"
+	}
+	return "INCONCLUSIVE_OPEN"
+}
+
+func ParseLedgerClosedIndex(tsvPath string) ([]CoverageEntry, error) {
+	b, err := os.ReadFile(tsvPath)
+	if err != nil {
+		return nil, err
+	}
+	var out []CoverageEntry
+	for idx, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cols := strings.Split(raw, "\t")
+		if idx == 0 && strings.EqualFold(strings.TrimSpace(cols[0]), "id") {
+			continue
+		}
+		if len(cols) < 11 {
+			continue
+		}
+		casesRaw := strings.TrimSpace(cols[3])
+		var cases []string
+		for _, c := range strings.FieldsFunc(casesRaw, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+			c = strings.TrimSpace(c)
+			if c != "" {
+				cases = append(cases, c)
+			}
+		}
+		fam := strings.TrimSpace(cols[4])
+		if fam == "" {
+			fam = "unspecified"
+		}
+		out = append(out, CoverageEntry{
+			ID:      strings.TrimSpace(cols[0]),
+			Source:  "ledger_tsv",
+			Parent:  strings.TrimSpace(cols[2]),
+			Cases:   cases,
+			Family:  fam,
+			Verdict: strings.TrimSpace(cols[9]),
+			Summary: strings.TrimSpace(cols[5]) + " | " + strings.TrimSpace(cols[8]),
+		})
+	}
+	return out, nil
+}
+
+// ClosedIndex builds a deduplicated mechanism_family x case matrix from L2 episodes
+// (and optionally an 11-column EXPERIMENTS.tsv ledger).
+func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) {
+	eps, err := s.ListEpisodes()
+	if err != nil {
+		return ClosedIndexReport{}, err
+	}
+	var all []CoverageEntry
+	for _, ep := range eps {
+		if ep.Kind == "profile" {
+			continue
+		}
+		fam := strings.TrimSpace(ep.Family)
+		if fam == "" {
+			fam = "unspecified"
+		}
+		all = append(all, CoverageEntry{
+			ID:      ep.ID,
+			Source:  "episode",
+			Parent:  ep.Parent,
+			Cases:   ep.Cases,
+			Family:  fam,
+			Verdict: ep.Verdict,
+			Summary: ep.Summary,
+		})
+	}
+	if opts.LedgerTSV != "" {
+		tsvEntries, err := ParseLedgerClosedIndex(opts.LedgerTSV)
+		if err != nil {
+			return ClosedIndexReport{}, err
+		}
+		all = append(all, tsvEntries...)
+	}
+
+	kw := strings.ToLower(strings.TrimSpace(opts.Keyword))
+	famFilter := strings.ToLower(strings.TrimSpace(opts.Family))
+	caseFilter := strings.TrimSpace(opts.Case)
+
+	rep := ClosedIndexReport{
+		Matrix: make(map[string]map[string]string),
+	}
+	for _, ent := range all {
+		if famFilter != "" && !strings.Contains(strings.ToLower(ent.Family), famFilter) {
+			continue
+		}
+		if kw != "" {
+			hay := strings.ToLower(ent.ID + " " + ent.Family + " " + ent.Verdict + " " + ent.Summary)
+			if !strings.Contains(hay, kw) {
+				continue
+			}
+		}
+		if caseFilter != "" {
+			matchedCase := false
+			for _, c := range ent.Cases {
+				if c == caseFilter {
+					matchedCase = true
+					break
+				}
+			}
+			if !matchedCase {
+				continue
+			}
+		}
+
+		// Prefer per-case verdicts from archived paired.json BEFORE applying ClosedOnly,
+		// so a multi-case episode with summary verdict GAIN never hides a per-case REGRESSION.
+		var perCase map[string]string
+		if ent.Source == "episode" {
+			perCase = s.loadPerCaseVerdicts(ent.ID)
+		}
+
+		status := classifyCellStatus(ent.Verdict)
+		if opts.ClosedOnly {
+			hasClosed := false
+			if len(perCase) > 0 {
+				for cid, vstr := range perCase {
+					if caseFilter != "" && cid != caseFilter {
+						continue
+					}
+					if classifyCellStatus(vstr) == "CLOSED_REFUTED" {
+						hasClosed = true
+						break
+					}
+				}
+			} else {
+				hasClosed = status == "CLOSED_REFUTED"
+			}
+			if !hasClosed {
+				continue
+			}
+		}
+
+		rep.Entries = append(rep.Entries, ent)
+		if _, ok := rep.Matrix[ent.Family]; !ok {
+			rep.Matrix[ent.Family] = make(map[string]string)
+		}
+		if len(perCase) > 0 {
+			for cid, vstr := range perCase {
+				if caseFilter != "" && cid != caseFilter {
+					continue
+				}
+				cs := classifyCellStatus(vstr)
+				if opts.ClosedOnly && cs != "CLOSED_REFUTED" {
+					continue
+				}
+				rep.Matrix[ent.Family][cid] = mergeCellStatus(rep.Matrix[ent.Family][cid], cs)
+			}
+		} else {
+			cases := ent.Cases
+			if len(cases) == 0 {
+				cases = []string{"*"}
+			}
+			for _, c := range cases {
+				if caseFilter != "" && c != caseFilter {
+					continue
+				}
+				rep.Matrix[ent.Family][c] = mergeCellStatus(rep.Matrix[ent.Family][c], status)
+			}
+		}
+	}
+	rep.TotalMatched = len(rep.Entries)
+	return rep, nil
+}
+
+func (s *Store) loadPerCaseVerdicts(episodeID string) map[string]string {
+	pairedPath := filepath.Join(s.blobsDir(episodeID), "paired.json")
+	b, err := os.ReadFile(pairedPath)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Verdicts []struct {
+			Case    any    `json:"case"`
+			Verdict string `json:"verdict"`
+		} `json:"verdicts"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil || len(doc.Verdicts) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(doc.Verdicts))
+	for _, v := range doc.Verdicts {
+		cs := strings.TrimSpace(formatAnyCase(v.Case))
+		if cs != "" {
+			out[cs] = v.Verdict
+		}
+	}
+	return out
+}
+
+// FindMixedEffects scans L2 episodes (including blobs/<id>/paired.json verdicts)
+// for candidates that achieved GAIN on some cases and REGRESSION on others.
+func (s *Store) FindMixedEffects() ([]MixedEffectHit, error) {
+	eps, err := s.ListEpisodes()
+	if err != nil {
+		return nil, err
+	}
+	var hits []MixedEffectHit
+	for _, ep := range eps {
+		pairedPath := filepath.Join(s.blobsDir(ep.ID), "paired.json")
+		b, err := os.ReadFile(pairedPath)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Verdicts []struct {
+				Case    any    `json:"case"`
+				Verdict string `json:"verdict"`
+			} `json:"verdicts"`
+		}
+		if err := json.Unmarshal(b, &doc); err != nil {
+			continue
+		}
+		var gains, regs []string
+		for _, v := range doc.Verdicts {
+			cs := strings.TrimSpace(formatAnyCase(v.Case))
+			switch strings.ToUpper(strings.TrimSpace(v.Verdict)) {
+			case "GAIN":
+				gains = append(gains, cs)
+			case "REGRESSION":
+				regs = append(regs, cs)
+			}
+		}
+		if len(gains) > 0 && len(regs) > 0 {
+			sort.Strings(gains)
+			sort.Strings(regs)
+			hits = append(hits, MixedEffectHit{
+				EpisodeID:       ep.ID,
+				Parent:          ep.Parent,
+				Family:          ep.Family,
+				GainCases:       gains,
+				RegressionCases: regs,
+				Recommendation:  "Do not discard whole family; re-test with explicit shape/case gate on gain cases",
+			})
+		}
+	}
+	return hits, nil
+}
+
+func formatAnyCase(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(string(b), `"`)
+}

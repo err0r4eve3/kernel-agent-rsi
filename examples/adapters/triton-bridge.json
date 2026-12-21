@@ -1,0 +1,9 @@
+{
+  "compile_cmd": [],
+  "reference_cmd": ["your-triton-runner", "ref", "--case", "{case}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "check_cmd": ["your-triton-runner", "check", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "bench_cmd": ["your-triton-runner", "bench", "--source", "{source}", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "structured_errors": true,
+  "timeout_sec": 120,
+  "isolate_env": ["TRITON_CACHE_DIR={cache_dir}"]
+}

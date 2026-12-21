@@ -1,0 +1,9 @@
+{
+  "compile_cmd": ["hipcc", "-O3", "{source}", "-o", "{artifact}"],
+  "reference_cmd": ["./build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "structured_errors": true,
+  "timeout_sec": 120,
+  "isolate_env": ["ROCR_VISIBLE_DEVICES=0"]
+}

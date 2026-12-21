@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::diag::{amdahl_rank, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput};
 use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
@@ -15,12 +16,14 @@ use crate::oracle::{
     byte_floor_check, roofline_check, run_variant_zoo_audit, selftest_variant_zoo,
     OracleGateConfig, ZooVariant,
 };
+use crate::profiler::{analyze_profile, selftest_profiler, ProfileAnalyzeRequest};
 use crate::uq::{
     calibrate_shape_stopper, fit_router, BettingEProcessMonitor, ConformalRiskCalibrator,
     ShapeEarlyStopper,
 };
 use crate::verdict::{
-    evaluate_results, exit_code_for_verdicts, regrade_diff, PairedRow, Verdict, VerdictOptions,
+    evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
+    Verdict, VerdictOptions,
 };
 use crate::IPC_SCHEMA;
 
@@ -82,13 +85,15 @@ pub fn run_full_selftest() -> Value {
     let locked = cal.state().k == 0;
     let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
     let uq_ok = locked && unlocked;
-    let passed = zoo.passed && lint.passed && uq_ok;
+    let profiler_ok = selftest_profiler();
+    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok;
     json!({
         "schema": IPC_SCHEMA,
         "passed": passed,
         "zoo": zoo,
         "lint": lint,
         "uq_crc_floor_ok": uq_ok,
+        "profiler_ok": profiler_ok,
     })
 }
 
@@ -106,7 +111,8 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             let results = evaluate_results(&inp.rows, &inp.options);
             let exit_code = exit_code_for_verdicts(&results);
-            Ok(json!({ "verdicts": results, "exit_code": exit_code }))
+            let markdown = render_verdict_markdown(&results, "VERDICT");
+            Ok(json!({ "verdicts": results, "exit_code": exit_code, "markdown": markdown }))
         }
 
         "regrade_diff" => {
@@ -413,6 +419,41 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 inp.max_correctness_len,
             ))
             .map_err(|e| e.to_string())
+        }
+
+        "analyze_profile" => {
+            let inp: ProfileAnalyzeRequest =
+                serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = analyze_profile(&inp)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "parse_ptxas" => {
+            #[derive(Deserialize)]
+            struct In {
+                stderr: String,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(parse_ptxas_output(&inp.stderr)).map_err(|e| e.to_string())
+        }
+
+        "parse_sanitizer" => {
+            #[derive(Deserialize)]
+            struct In {
+                output: String,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(parse_sanitizer_output(&inp.output)).map_err(|e| e.to_string())
+        }
+
+        "amdahl_rank" => {
+            #[derive(Deserialize)]
+            struct In {
+                ops: Vec<AmdahlOpInput>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = amdahl_rank(&inp.ops)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
         }
 
         "redact_secrets" => {

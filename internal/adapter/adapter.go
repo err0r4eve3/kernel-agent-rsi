@@ -42,6 +42,14 @@ type MeasureResult struct {
 	ColdProtocol        map[string]any `json:"cold_protocol"`
 	EnvironmentProtocol map[string]any `json:"environment_protocol"`
 	CacheDir            string         `json:"cache_dir"`
+	CompileOK           *bool          `json:"compile_ok,omitempty"`
+	CompileStderr       string         `json:"compile_stderr,omitempty"`
+	CheckStderr         string         `json:"check_stderr,omitempty"`
+	SanitizerPassed     *bool          `json:"sanitizer_passed,omitempty"`
+	SanitizerStderr     string         `json:"sanitizer_stderr,omitempty"`
+	PtxasRaw            string         `json:"ptxas_raw,omitempty"`
+	ErrorStage          string         `json:"error_stage,omitempty"`
+	ArtifactReused      bool           `json:"artifact_reused,omitempty"`
 }
 
 // Runner invokes an external adapter executable inside a fresh, process-group-isolated

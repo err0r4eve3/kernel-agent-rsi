@@ -165,3 +165,192 @@ func TestCmdAdapterProcessIsolation(t *testing.T) {
 		t.Fatalf("expected distinct PIDs for reference (%s) and check (%s)", string(pRef), string(pChk))
 	}
 }
+
+func TestCmdAdapterRejectsMissingArtifact(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "cand.cu")
+	_ = os.WriteFile(src, []byte("// mock\n"), 0o644)
+	specPath := filepath.Join(tmp, "spec.json")
+	spec := CmdAdapterSpec{
+		CompileCmd: []string{"/bin/sh", "-c", "true"}, // exits 0 but emits no artifact
+		BenchCmd:   []string{"/bin/sh", "-c", "printf '[10.0, 10.1]\\n'"},
+	}
+	sb, _ := json.Marshal(spec)
+	_ = os.WriteFile(specPath, sb, 0o644)
+
+	var out bytes.Buffer
+	err := RunCmdAdapterCLI([]string{
+		"--spec", specPath, "preflight",
+		"--source", src, "--case", "1",
+		"--cache-dir", filepath.Join(tmp, "cache"),
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "did not produce artifact") {
+		t.Fatalf("expected missing artifact error, got: %v", err)
+	}
+}
+
+func TestCmdAdapterColdFlushProofNotFabricated(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "cand.cu")
+	_ = os.WriteFile(src, []byte("// mock\n"), 0o644)
+
+	// 1. No flush_cmd and bench_cmd prints bare array -> pre_call_flushes MUST be 0.
+	spec1Path := filepath.Join(tmp, "spec1.json")
+	spec1 := CmdAdapterSpec{
+		CompileCmd: []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		BenchCmd:   []string{"/bin/sh", "-c", "printf '[12.0, 12.1, 12.2]\\n'"},
+	}
+	b1, _ := json.Marshal(spec1)
+	_ = os.WriteFile(spec1Path, b1, 0o644)
+
+	var out1 bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", spec1Path, "measure",
+		"--source", src, "--case", "1", "--samples", "3", "--timing-mode", "cold",
+		"--cache-dir", filepath.Join(tmp, "c1"),
+	}, &out1); err != nil {
+		t.Fatalf("measure spec1 failed: %v", err)
+	}
+	var res1 MeasureResult
+	if err := json.Unmarshal(out1.Bytes(), &res1); err != nil {
+		t.Fatalf("unmarshal res1: %v", err)
+	}
+	if got := res1.ColdProtocol["pre_call_flushes"].(float64); got != 0 {
+		t.Fatalf("expected pre_call_flushes=0 without flush proof, got %v", got)
+	}
+
+	// 2. bench_cmd explicitly reports pre_call_flushes in JSON object -> preserved.
+	spec2Path := filepath.Join(tmp, "spec2.json")
+	spec2 := CmdAdapterSpec{
+		BenchCmd: []string{"/bin/sh", "-c", `printf '{"samples_us":[12.0,12.1],"pre_call_flushes":2,"native_signature":"sig-real"}\n'`},
+	}
+	b2, _ := json.Marshal(spec2)
+	_ = os.WriteFile(spec2Path, b2, 0o644)
+
+	var out2 bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{
+		"--spec", spec2Path, "measure",
+		"--source", src, "--case", "1", "--samples", "2", "--timing-mode", "cold",
+		"--cache-dir", filepath.Join(tmp, "c2"),
+	}, &out2); err != nil {
+		t.Fatalf("measure spec2 failed: %v", err)
+	}
+	var res2 MeasureResult
+	if err := json.Unmarshal(out2.Bytes(), &res2); err != nil {
+		t.Fatalf("unmarshal res2: %v", err)
+	}
+	if got := res2.ColdProtocol["pre_call_flushes"].(float64); got != 2 {
+		t.Fatalf("expected pre_call_flushes=2 from bench proof, got %v", got)
+	}
+	if res2.NativeSignature == nil || *res2.NativeSignature != "sig-real" {
+		t.Fatalf("expected native_signature=sig-real, got %v", res2.NativeSignature)
+	}
+}
+
+func TestHostGuardMock(t *testing.T) {
+	t.Setenv("KARSI_MOCK_FREE_MEM_MB", "4096")
+	t.Setenv("KARSI_MOCK_RUNNABLE_PROCS", "12")
+	ok := CheckHostGuard(HostGuardConfig{MinFreeMemMB: 2048, MaxRunnableProcs: 50})
+	if !ok.Passed || ok.Coverage != "complete" {
+		t.Fatalf("expected pass complete, got %+v", ok)
+	}
+
+	t.Setenv("KARSI_MOCK_FREE_MEM_MB", "512")
+	t.Setenv("KARSI_MOCK_RUNNABLE_PROCS", "80")
+	bad := CheckHostGuard(HostGuardConfig{MinFreeMemMB: 2048, MaxRunnableProcs: 50})
+	if bad.Passed || len(bad.Reasons) != 2 {
+		t.Fatalf("expected 2 failures, got %+v", bad)
+	}
+}
+
+func TestCmdAdapterCompileCacheSanitizerAndStructuredError(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "k.cu")
+	_ = os.WriteFile(src, []byte("// kernel v1\n"), 0o644)
+	countFile := filepath.Join(tmp, "compile.count")
+	specPath := filepath.Join(tmp, "spec.json")
+	cacheDir := filepath.Join(tmp, "cache")
+
+	spec := CmdAdapterSpec{
+		CompileCmd:       []string{"/bin/sh", "-c", "echo x >> \"$1\"; cp \"$2\" \"$3\"", "sh", countFile, "{source}", "{artifact}"},
+		CheckCmd:         []string{"/bin/sh", "-c", "echo check_ok"},
+		BenchCmd:         []string{"/bin/sh", "-c", "printf '[10.0, 10.1]\\n'"},
+		StructuredErrors: true,
+	}
+	sb, _ := json.Marshal(spec)
+	_ = os.WriteFile(specPath, sb, 0o644)
+
+	for i := 0; i < 3; i++ {
+		var out bytes.Buffer
+		if err := RunCmdAdapterCLI([]string{
+			"--spec", specPath, "measure",
+			"--source", src, "--case", "1", "--timing-mode", "warm",
+			"--cache-dir", cacheDir,
+		}, &out); err != nil {
+			t.Fatalf("run %d failed: %v", i, err)
+		}
+		var res MeasureResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("decode run %d: %v", i, err)
+		}
+		if i > 0 && !res.ArtifactReused {
+			t.Fatalf("expected artifact_reused=true on run %d, got %+v", i, res)
+		}
+	}
+	cntBytes, _ := os.ReadFile(countFile)
+	if lines := len(strings.Split(strings.TrimSpace(string(cntBytes)), "\n")); lines != 1 {
+		t.Fatalf("expected compile_cmd invoked once across 3 runs, got %d", lines)
+	}
+
+	// Sanitizer failure marks correct=false with error_stage=sanitizer.
+	sanSpec := CmdAdapterSpec{
+		CheckCmd:     []string{"/bin/sh", "-c", "exit 0"},
+		SanitizerCmd: []string{"/bin/sh", "-c", "echo 'ERROR SUMMARY: 1 errors' >&2; exit 1"},
+		BenchCmd:     []string{"/bin/sh", "-c", "printf '[10.0]\\n'"},
+	}
+	ssb, _ := json.Marshal(sanSpec)
+	sanPath := filepath.Join(tmp, "san.json")
+	_ = os.WriteFile(sanPath, ssb, 0o644)
+	var sout bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{"--spec", sanPath, "preflight", "--source", src, "--case", "1"}, &sout); err != nil {
+		t.Fatalf("sanitizer preflight failed: %v", err)
+	}
+	var sres MeasureResult
+	_ = json.Unmarshal(sout.Bytes(), &sres)
+	if sres.Correct || sres.ErrorStage != "sanitizer" || !strings.Contains(sres.SanitizerStderr, "ERROR SUMMARY") {
+		t.Fatalf("unexpected sanitizer result: %+v", sres)
+	}
+
+	// Structured compile failure returns JSON instead of crashing.
+	badSpec := CmdAdapterSpec{
+		CompileCmd:       []string{"/bin/sh", "-c", "echo 'ptxas info : Used 168 registers, 4096 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads' >&2; exit 2"},
+		BenchCmd:         []string{"/bin/sh", "-c", "printf '[10.0]\\n'"},
+		StructuredErrors: true,
+	}
+	bsb, _ := json.Marshal(badSpec)
+	badPath := filepath.Join(tmp, "bad.json")
+	_ = os.WriteFile(badPath, bsb, 0o644)
+	var bout bytes.Buffer
+	if err := RunCmdAdapterCLI([]string{"--spec", badPath, "measure", "--source", src, "--case", "1", "--timing-mode", "warm"}, &bout); err != nil {
+		t.Fatalf("expected structured JSON error, got %v", err)
+	}
+	var bres MeasureResult
+	_ = json.Unmarshal(bout.Bytes(), &bres)
+	if bres.Correct || bres.CompileOK == nil || *bres.CompileOK || bres.ErrorStage != "compile" || bres.PtxasRaw == "" {
+		t.Fatalf("unexpected structured compile error: %+v", bres)
+	}
+}
+
+func TestResidentWorkerRoundtrip(t *testing.T) {
+	w := &ResidentWorker{
+		Cmd:     []string{"/bin/sh", "-c", `while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"ok":true,"result":{"source_sha256":"abc","native_signature":"sig","correct":true,"samples_us":[9.5,9.6],"median_us":9.55,"cold_protocol":null,"environment_protocol":null,"cache_dir":""}}\n' "$id"; done`},
+		Timeout: 3 * time.Second,
+	}
+	defer w.Close()
+	for i := 0; i < 2; i++ {
+		res, err := w.Measure(MeasureRequest{SourcePath: "k.cu", Case: i + 1})
+		if err != nil || res.MedianUs == nil || *res.MedianUs != 9.55 {
+			t.Fatalf("resident measure %d failed: %+v err=%v", i, res, err)
+		}
+	}
+}

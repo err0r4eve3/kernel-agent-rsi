@@ -67,6 +67,7 @@ type EpisodeInput struct {
 	Diff          string
 	Trace         string
 	PairedJSON    []byte
+	ProfileRaw    []byte
 	Metadata      map[string]string
 }
 
@@ -262,7 +263,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 
 	// Persist optional immutable snapshots and record SHA-256 hashes inside the episode.
 	var blobHashes map[string]string
-	if in.ControlSrc != "" || in.CandidateSrc != "" || diffRedacted != "" || traceRedacted != "" || len(in.PairedJSON) > 0 {
+	if in.ControlSrc != "" || in.CandidateSrc != "" || diffRedacted != "" || traceRedacted != "" || len(in.PairedJSON) > 0 || len(in.ProfileRaw) > 0 {
 		bdir := s.blobsDir(id)
 		if err := os.MkdirAll(bdir, 0o755); err != nil {
 			return Episode{}, err
@@ -313,6 +314,16 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 			}
 			redactedTotal += rc
 			if err := writeBlob("paired.json", []byte(red)); err != nil {
+				return Episode{}, err
+			}
+		}
+		if len(in.ProfileRaw) > 0 {
+			red, rc, err := s.Verifier.RedactSecrets(string(in.ProfileRaw))
+			if err != nil {
+				return Episode{}, err
+			}
+			redactedTotal += rc
+			if err := writeBlob("profile.raw", []byte(red)); err != nil {
 				return Episode{}, err
 			}
 		}

@@ -1,0 +1,8 @@
+{
+  "compile_cmd": ["cc", "-O2", "{source}", "-lm", "-o", "{artifact}"],
+  "reference_cmd": ["cc", "-O2", "examples/c_cpu_adapter/reference.c", "-lm", "-o", "{cache_dir}/ref_bin"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "structured_errors": true,
+  "timeout_sec": 30
+}

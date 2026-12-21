@@ -1,0 +1,275 @@
+package kb
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
+)
+
+// Card represents one read-only hardware constraint or Kernel Zoo reference card.
+type Card struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	Tags    []string `json:"tags,omitempty"`
+	Backend string   `json:"backend,omitempty"`
+	Path    string   `json:"path"`
+	Content string   `json:"content"`
+}
+
+// SearchHit returns a ranked KB card with compact snippet for low-entropy prompt injection.
+type SearchHit struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	Tags    []string `json:"tags,omitempty"`
+	Backend string   `json:"backend,omitempty"`
+	Score   float64  `json:"score"`
+	Snippet string   `json:"snippet"`
+	Path    string   `json:"path"`
+}
+
+// Store is an immutable, pure-Go BM25 index over one or more read-only KB directories.
+type Store struct {
+	Cards []Card
+	df    map[string]int
+	tf    []map[string]int
+	dl    []int
+	avgDL float64
+}
+
+// Load reads every .md and .json card from dirs recursively and builds a BM25 index.
+func Load(dirs ...string) (*Store, error) {
+	var cards []Card
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext != ".md" && ext != ".json" {
+				return nil
+			}
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			if ext == ".json" {
+				var c Card
+				if jerr := json.Unmarshal(raw, &c); jerr == nil && c.Content != "" {
+					if c.ID == "" {
+						c.ID = strings.TrimSuffix(d.Name(), ext)
+					}
+					if c.Title == "" {
+						c.Title = c.ID
+					}
+					c.Path = p
+					cards = append(cards, c)
+					return nil
+				}
+			}
+			c := parseMarkdownCard(p, string(raw))
+			cards = append(cards, c)
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("load kb dir %q: %w", dir, err)
+		}
+	}
+
+	sort.Slice(cards, func(i, j int) bool { return cards[i].ID < cards[j].ID })
+	s := &Store{
+		Cards: cards,
+		df:    make(map[string]int),
+		tf:    make([]map[string]int, len(cards)),
+		dl:    make([]int, len(cards)),
+	}
+	totalLen := 0
+	for i, c := range cards {
+		text := c.Title + " " + strings.Join(c.Tags, " ") + " " + c.Backend + " " + c.Content
+		toks := tokenize(text)
+		s.dl[i] = len(toks)
+		totalLen += len(toks)
+		freq := make(map[string]int)
+		seen := make(map[string]bool)
+		for _, tok := range toks {
+			freq[tok]++
+			if !seen[tok] {
+				s.df[tok]++
+				seen[tok] = true
+			}
+		}
+		s.tf[i] = freq
+	}
+	if len(cards) > 0 {
+		s.avgDL = float64(totalLen) / float64(len(cards))
+	}
+	return s, nil
+}
+
+func parseMarkdownCard(path, text string) Card {
+	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	card := Card{
+		ID:      base,
+		Title:   base,
+		Path:    path,
+		Content: text,
+	}
+	body := text
+	if strings.HasPrefix(text, "---\n") {
+		if end := strings.Index(text[4:], "\n---"); end >= 0 {
+			fm := text[4 : 4+end]
+			body = strings.TrimSpace(text[4+end+4:])
+			for _, line := range strings.Split(fm, "\n") {
+				line = strings.TrimSpace(line)
+				switch {
+				case strings.HasPrefix(line, "id:"):
+					card.ID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+				case strings.HasPrefix(line, "title:"):
+					card.Title = strings.TrimSpace(strings.TrimPrefix(line, "title:"))
+				case strings.HasPrefix(line, "backend:"):
+					card.Backend = strings.TrimSpace(strings.TrimPrefix(line, "backend:"))
+				case strings.HasPrefix(line, "tags:"):
+					raw := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "tags:")), "[]")
+					for _, t := range strings.Split(raw, ",") {
+						t = strings.TrimSpace(t)
+						if t != "" {
+							card.Tags = append(card.Tags, t)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "# ") && card.Title == base {
+			card.Title = strings.TrimSpace(strings.TrimPrefix(line, "# "))
+			break
+		}
+	}
+	card.Content = body
+	return card
+}
+
+func tokenize(s string) []string {
+	var toks []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			toks = append(toks, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			flush()
+			toks = append(toks, string(r))
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			cur = append(cur, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return toks
+}
+
+// Search ranks KB cards with BM25 (k1=1.2, b=0.75) and returns up to limit hits.
+func (s *Store) Search(query string, limit int) []SearchHit {
+	if s == nil || len(s.Cards) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	qtoks := tokenize(query)
+	if len(qtoks) == 0 {
+		return nil
+	}
+	n := float64(len(s.Cards))
+	k1 := 1.2
+	b := 0.75
+	avgDL := s.avgDL
+	if avgDL <= 0 {
+		avgDL = 1
+	}
+
+	var hits []SearchHit
+	for i, c := range s.Cards {
+		score := 0.0
+		seen := make(map[string]bool)
+		for _, qt := range qtoks {
+			if seen[qt] {
+				continue
+			}
+			seen[qt] = true
+			tf := float64(s.tf[i][qt])
+			if tf == 0 {
+				continue
+			}
+			df := float64(s.df[qt])
+			idf := math.Log((n-df+0.5)/(df+0.5) + 1.0)
+			dl := float64(s.dl[i])
+			score += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*dl/avgDL))
+		}
+		if score > 0 {
+			hits = append(hits, SearchHit{
+				ID:      c.ID,
+				Title:   c.Title,
+				Tags:    c.Tags,
+				Backend: c.Backend,
+				Score:   score,
+				Snippet: compactSnippet(c.Content, 240),
+				Path:    c.Path,
+			})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].ID < hits[j].ID
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits
+}
+
+// List returns metadata for all loaded KB cards.
+func (s *Store) List() []SearchHit {
+	if s == nil {
+		return nil
+	}
+	out := make([]SearchHit, 0, len(s.Cards))
+	for _, c := range s.Cards {
+		out = append(out, SearchHit{
+			ID:      c.ID,
+			Title:   c.Title,
+			Tags:    c.Tags,
+			Backend: c.Backend,
+			Snippet: compactSnippet(c.Content, 140),
+			Path:    c.Path,
+		})
+	}
+	return out
+}
+
+func compactSnippet(text string, maxRunes int) string {
+	s := strings.Join(strings.Fields(text), " ")
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes]) + "..."
+	}
+	return s
+}

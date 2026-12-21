@@ -10,7 +10,7 @@ Goal: achieve compliant, correct, and reproducible kernel speedups verified agai
 
 ## Compliance Boundaries
 
-- Pass `kernel-agent-rsi preflight candidate.py --policy policy.json` before touching a GPU.
+- Pass `karsi-verify lint kernel candidate.cu --policy policy.json` (or `kernel-agent-rsi screen`) before touching a GPU.
 - Always pass an explicit `--control` parent.
 - Never relax correctness or measurement checks without explicit human approval.
 
@@ -18,8 +18,8 @@ Goal: achieve compliant, correct, and reproducible kernel speedups verified agai
 
 - One writer per GPU, source tree, and ledger.
 - One variable per candidate; write the hypothesis before running.
-- Run `kernel-agent-rsi paired` in the background; read only `VERDICT.md`.
+- Run `kernel-agent-rsi screen` (or `queue enqueue`) in the background; read only summary/verdict output.
 - `INCONCLUSIVE` means undetected (not a win, does not close a mechanism family).
 - Verify combined builds directly against a fixed baseline; never sum single-step percentages.
-- Append one row per experiment to `EXPERIMENTS.tsv` and run `kernel-agent-rsi ledger-lint`.
-- Freeze deliverables with `kernel-agent-rsi freeze`.
+- Append one row per experiment to `EXPERIMENTS.tsv` and run `karsi-verify lint ledger EXPERIMENTS.tsv`.
+- Run `kernel-agent-rsi leak-check .` before committing.

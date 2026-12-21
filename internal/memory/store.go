@@ -530,6 +530,16 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 		return report, fmt.Errorf("memlint blocked note %q (%d error(s))", slug, report.ErrorCount)
 	}
 
+	lockFile, err := os.OpenFile(filepath.Join(s.notesDir(), "notes.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return report, err
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return report, err
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
 	name := safeID(strings.TrimSuffix(slug, ".md")) + ".md"
 	target := filepath.Join(s.notesDir(), name)
 	if err := atomicWriteFile(target, []byte(content), 0o644); err != nil {

@@ -1,0 +1,5 @@
+{
+  "latency_us": 50.0,
+  "jitter_pct": 0.3,
+  "correct": true
+}

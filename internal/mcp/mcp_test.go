@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,17 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+func buildCLIBin(t *testing.T, root string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "kernel-agent-rsi")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI failed: %v\n%s", err, string(out))
+	}
+	return bin
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -64,9 +76,9 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	cand := filepath.Join(tmp, "cand.json")
 	_ = os.WriteFile(ctrl, []byte(`{"latency_us": 50.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
 	_ = os.WriteFile(cand, []byte(`{"latency_us": 80.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
+	cliBin := buildCLIBin(t, root)
 	ar := &adapter.Runner{
-		BridgeCmd:   []string{"python3", filepath.Join(root, "adapters", "python", "adapter_bridge.py")},
-		AdapterPath: filepath.Join(root, "examples", "sparse_attention_demo", "synthetic_adapter.py"),
+		BridgeCmd: []string{cliBin, "adapter-synthetic"},
 	}
 
 	srv := &Server{Memory: st, Verifier: client, Queue: q, Adapter: ar}

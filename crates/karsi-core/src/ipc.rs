@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
     MemoryLintConfig, PreflightPolicy,
@@ -422,6 +423,33 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             let (redacted, count) = redact_secrets(&inp.text);
             Ok(json!({ "text": redacted, "redacted_count": count }))
+        }
+
+        "leak_check" => {
+            #[derive(Deserialize)]
+            struct In {
+                #[serde(default)]
+                path: String,
+                #[serde(default)]
+                patterns_file: Option<String>,
+                #[serde(default)]
+                selftest: bool,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            if inp.selftest {
+                return serde_json::to_value(selftest_leak_check()).map_err(|e| e.to_string());
+            }
+            let root = if inp.path.is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                std::path::PathBuf::from(&inp.path)
+            };
+            let extra = match inp.patterns_file.as_deref().filter(|s| !s.is_empty()) {
+                Some(p) => load_patterns_file(std::path::Path::new(p))?,
+                None => Vec::new(),
+            };
+            let rep = scan_path(&root, &extra)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
         }
 
         other => Err(format!("unknown IPC op: {other}")),

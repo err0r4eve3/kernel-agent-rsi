@@ -230,14 +230,25 @@ func Start(attemptDir string) (StatusResult, error) {
 		exitTmp := exitPath + ".tmp"
 		logPath := filepath.Join(abs, "job.log")
 		inner := strings.Join(quoted, " ") + "; echo $? > " + shellQuote(exitTmp) + " && mv " + shellQuote(exitTmp) + " " + shellQuote(exitPath)
-		launcher := fmt.Sprintf("nohup sh -c %s >> %s 2>&1 < /dev/null & echo $! > %s", shellQuote(inner), shellQuote(logPath), shellQuote(pidPath))
-		cmd := exec.Command("/bin/sh", "-c", launcher)
+		cmd := exec.Command("/bin/sh", "-c", inner)
 		cmd.Dir = workDir
-		if err := cmd.Run(); err != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
 			return StatusResult{}, err
 		}
-		pidBytes, _ := os.ReadFile(pidPath)
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			return StatusResult{}, err
+		}
+		_ = logFile.Close()
+		pid := cmd.Process.Pid
+		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+			return StatusResult{}, err
+		}
+		_ = cmd.Process.Release()
 		return StatusResult{State: "RUNNING", PID: pid}, nil
 	}
 
@@ -324,6 +335,36 @@ func Status(attemptDir string) (StatusResult, error) {
 	default:
 		return StatusResult{State: "PREPARED"}, nil
 	}
+}
+
+// Kill terminates a running local attempt's entire process group cleanly.
+func Kill(attemptDir string) error {
+	abs, err := filepath.Abs(attemptDir)
+	if err != nil {
+		return err
+	}
+	spec, err := loadSpec(abs)
+	if err != nil {
+		return err
+	}
+	if spec.Transport != "local" {
+		return errors.New("Kill is currently supported only for local transport")
+	}
+	b, err := os.ReadFile(filepath.Join(abs, "job.pid"))
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return fmt.Errorf("invalid pid file: %q", string(b))
+	}
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		// Fallback to single PID if process group does not exist.
+		if err2 := syscall.Kill(pid, syscall.SIGKILL); err2 != nil && !errors.Is(err2, syscall.ESRCH) {
+			return err
+		}
+	}
+	return nil
 }
 
 func Follow(attemptDir string, timeout time.Duration, poll time.Duration) (StatusResult, error) {

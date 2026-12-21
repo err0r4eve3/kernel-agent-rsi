@@ -30,6 +30,8 @@ func main() {
 	switch cmd {
 	case "selftest":
 		err = cmdSelftest()
+	case "leak-check":
+		err = cmdLeakCheck(args)
 	case "demo":
 		err = cmdDemo()
 	case "lint":
@@ -44,6 +46,10 @@ func main() {
 		err = cmdRSI(args)
 	case "mcp":
 		err = cmdMCP(args)
+	case "adapter-synthetic":
+		err = adapter.RunSyntheticCLI(args, os.Stdout)
+	case "adapter-cmd":
+		err = adapter.RunCmdAdapterCLI(args, os.Stdout)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -59,17 +65,20 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`kernel-agent-rsi (Go control plane + Rust karsi-verify core)
+	fmt.Println(`kernel-agent-rsi (Go control plane + Rust karsi-verify core, zero CGO / zero Python)
 
 Commands:
   selftest                       Run Rust Variant Zoo + lint + UQ self-tests
-  demo                           Run zero-GPU end-to-end Go+Rust walkthrough
+  leak-check [path]              Scan path for secrets/home paths (--selftest, --patterns-file)
+  demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade
   screen                         Run T0 -> T1 (cached + UQ early-stop) -> T2 funnel
   queue enqueue|tick|drain|status|cancel
   rsi enforcers|dream|gate|apply|rollback
-  mcp                            Run stdio MCP JSON-RPC 2.0 server`)
+  mcp                            Run stdio MCP JSON-RPC 2.0 server
+  adapter-synthetic              Built-in pure-Go synthetic adapter (preflight|measure)
+  adapter-cmd                    Built-in pure-Go process-isolated GPU command adapter`)
 }
 
 func printJSON(v any) error {
@@ -92,6 +101,55 @@ func cmdSelftest() error {
 		return err
 	}
 	return printJSON(res)
+}
+
+func cmdLeakCheck(args []string) error {
+	fs := flag.NewFlagSet("leak-check", flag.ExitOnError)
+	patternsFile := fs.String("patterns-file", "", "optional regex patterns file")
+	selftest := fs.Bool("selftest", false, "run leak scanner self-test")
+	_ = fs.Parse(args)
+
+	target := "."
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	rep, err := c.LeakCheck(target, *patternsFile, *selftest)
+	if err != nil {
+		return err
+	}
+	if err := printJSON(rep); err != nil {
+		return err
+	}
+	if !rep.Passed {
+		os.Exit(1)
+	}
+	return nil
+}
+
+func resolveAdapterRunner(adapterSpec, adapterCmdJSON string) (*adapter.Runner, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if adapterCmdJSON != "" {
+		var cmd []string
+		if err := json.Unmarshal([]byte(adapterCmdJSON), &cmd); err != nil {
+			return nil, fmt.Errorf("invalid --adapter-cmd JSON array: %w", err)
+		}
+		if len(cmd) == 0 {
+			return nil, fmt.Errorf("--adapter-cmd must be nonempty")
+		}
+		return &adapter.Runner{BridgeCmd: cmd}, nil
+	}
+	if adapterSpec != "" {
+		return &adapter.Runner{BridgeCmd: []string{self, "adapter-cmd", "--spec", adapterSpec}}, nil
+	}
+	return &adapter.Runner{BridgeCmd: []string{self, "adapter-synthetic"}}, nil
 }
 
 func cmdLint(args []string) error {
@@ -241,12 +299,13 @@ func cmdScreen(args []string) error {
 	ctrl := fs.String("control", "", "control source file")
 	cand := fs.String("candidate", "", "candidate source file")
 	casesStr := fs.String("cases", "1", "comma-separated case IDs")
-	bridge := fs.String("bridge", "adapters/python/adapter_bridge.py", "adapter bridge script")
-	adapterPath := fs.String("adapter", "", "Python adapter module path")
+	adapterSpec := fs.String("adapter-spec", "", "JSON spec path for process-isolated adapter-cmd")
+	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
 	cacheFile := fs.String("cache-file", "", "T1 baseline cache JSON path")
 	outDir := fs.String("output-dir", "", "output directory")
 	memRoot := fs.String("memory-root", "", "optional memory store to record L2 episode")
-	skipT0 := fs.Bool("skip-t0", false, "skip T0 AST/static lint")
+	skipT0 := fs.Bool("skip-t0", false, "skip T0 static lint")
+	fwerM := fs.Int("fwer-comparisons", 0, "optional Bonferroni FWER comparison count")
 	lam := fs.Float64("early-stop-lambda", 0.5, "ShapeEarlyStopper lambda")
 	_ = fs.Parse(args)
 
@@ -277,18 +336,23 @@ func cmdScreen(args []string) error {
 		defer st.Close()
 	}
 
+	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
+	if err != nil {
+		return err
+	}
 	lVal := *lam
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
 		ControlPath:     *ctrl,
 		CandidatePath:   *cand,
 		Cases:           cases,
-		Adapter:         &adapter.Runner{BridgeCmd: []string{"python3", *bridge}, AdapterPath: *adapterPath},
+		Adapter:         ar,
 		Verifier:        c,
 		MemoryStore:     st,
 		CacheFile:       *cacheFile,
 		OutputDir:       *outDir,
 		SkipT0:          *skipT0,
 		EarlyStopLambda: &lVal,
+		VerdictOpts:     verify.VerdictOptions{FWERComparisons: *fwerM},
 	})
 	if err != nil {
 		return err
@@ -444,8 +508,8 @@ func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	root := fs.String("root", ".karsi-memory", "memory store root")
 	qdir := fs.String("queue-dir", ".karsi-queue", "queue directory")
-	bridge := fs.String("bridge", "adapters/python/adapter_bridge.py", "adapter bridge script")
-	adapterPath := fs.String("adapter", "", "optional Python adapter module")
+	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
+	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
 	_ = fs.Parse(args)
 
 	c, err := verify.NewClient("")
@@ -462,9 +526,9 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	var ar *adapter.Runner
-	if *adapterPath != "" {
-		ar = &adapter.Runner{BridgeCmd: []string{"python3", *bridge}, AdapterPath: *adapterPath}
+	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
+	if err != nil {
+		return err
 	}
 	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar}
 	return srv.Serve(os.Stdin, os.Stdout)
@@ -548,5 +612,38 @@ func cmdDemo() error {
 		return err
 	}
 	fmt.Println("  applied staged notes with rollback backup.")
+
+	fmt.Println("\n=== 4. Tiered Funnel (Pure-Go adapter-synthetic, zero Python) ===")
+	ctrlFile := filepath.Join(tmp, "ctrl.json")
+	fastFile := filepath.Join(tmp, "fast.json")
+	_ = os.WriteFile(ctrlFile, []byte(`{"latency_us": 50.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
+	_ = os.WriteFile(fastFile, []byte(`{"latency_us": 44.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
+	ar, err := resolveAdapterRunner("", "")
+	if err != nil {
+		return err
+	}
+	lam := 0.5
+	srep, err := funnel.RunScreen(funnel.ScreenConfig{
+		ControlPath:     ctrlFile,
+		CandidatePath:   fastFile,
+		Cases:           []int{1, 2, 3},
+		Adapter:         ar,
+		Verifier:        c,
+		MemoryStore:     store,
+		EpisodeID:       "ep-demo-funnel",
+		CacheFile:       filepath.Join(tmp, "cache.json"),
+		OutputDir:       filepath.Join(tmp, "funnel-out"),
+		SkipT0:          true,
+		EarlyStopLambda: &lam,
+		ScreenSamples:   4,
+		PairedProcs:     4,
+		PairedSamples:   6,
+		FlushBytes:      1024 * 1024,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  stage=%s passed=%v adapter_calls=%d episode=%s\n",
+		srep.StageReached, srep.Passed, srep.AdapterCalls, srep.EpisodeRecorded)
 	return nil
 }

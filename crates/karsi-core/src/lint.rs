@@ -125,6 +125,8 @@ pub struct PreflightPolicy {
     pub banned_substrings: Vec<String>,
     #[serde(default)]
     pub allow_private_attr_names: Vec<String>,
+    #[serde(default)]
+    pub allow_dynamic_tokens: Vec<String>,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -160,8 +162,114 @@ impl Default for PreflightPolicy {
             banned_calls: default_banned_calls(),
             banned_substrings: Vec::new(),
             allow_private_attr_names: Vec::new(),
+            allow_dynamic_tokens: Vec::new(),
         }
     }
+}
+
+/// Stateful lexer-based comment and string literal stripper preserving line numbers.
+/// Replaces string literal bodies with `""` so `#` inside strings never truncates
+/// trailing code (e.g. `x = "#"; import subprocess`), and removes `#`, `//`, and
+/// `/* ... */` comments outside strings.
+pub fn strip_comments_and_strings(source: &str) -> Vec<(usize, String)> {
+    let chars: Vec<char> = source.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut lineno = 1usize;
+    let mut cur = String::new();
+    let mut out: Vec<(usize, String)> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        Str { quote: char, triple: bool },
+    }
+    let mut state = State::Code;
+
+    while i < len {
+        let ch = chars[i];
+        let next = if i + 1 < len { chars[i + 1] } else { '\0' };
+        let next2 = if i + 2 < len { chars[i + 2] } else { '\0' };
+
+        match state {
+            State::Code => {
+                if ch == '\n' {
+                    out.push((lineno, std::mem::take(&mut cur)));
+                    lineno += 1;
+                    i += 1;
+                } else if ch == '#' {
+                    state = State::LineComment;
+                    i += 1;
+                } else if ch == '/' && next == '/' {
+                    state = State::LineComment;
+                    i += 2;
+                } else if ch == '/' && next == '*' {
+                    state = State::BlockComment;
+                    i += 2;
+                } else if ch == '"' || ch == '\'' {
+                    let triple = next == ch && next2 == ch;
+                    cur.push('"');
+                    cur.push('"');
+                    state = State::Str { quote: ch, triple };
+                    i += if triple { 3 } else { 1 };
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if ch == '\n' {
+                    out.push((lineno, std::mem::take(&mut cur)));
+                    lineno += 1;
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::BlockComment => {
+                if ch == '\n' {
+                    out.push((lineno, std::mem::take(&mut cur)));
+                    lineno += 1;
+                    i += 1;
+                } else if ch == '*' && next == '/' {
+                    cur.push(' ');
+                    state = State::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Str { quote, triple } => {
+                if ch == '\\' && i + 1 < len {
+                    if next == '\n' {
+                        out.push((lineno, std::mem::take(&mut cur)));
+                        lineno += 1;
+                    }
+                    i += 2;
+                } else if triple && ch == quote && next == quote && next2 == quote {
+                    state = State::Code;
+                    i += 3;
+                } else if !triple && ch == quote {
+                    state = State::Code;
+                    i += 1;
+                } else if ch == '\n' {
+                    out.push((lineno, std::mem::take(&mut cur)));
+                    lineno += 1;
+                    if !triple {
+                        state = State::Code;
+                    }
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || source.is_empty() || !source.ends_with('\n') {
+        out.push((lineno, cur));
+    }
+    out
 }
 
 pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport {
@@ -171,56 +279,112 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let banned_dotted: BTreeSet<&str> = policy.banned_dotted_attrs.iter().map(String::as_str).collect();
     let banned_calls: BTreeSet<&str> = policy.banned_calls.iter().map(String::as_str).collect();
     let allowed_private: BTreeSet<&str> = policy.allow_private_attr_names.iter().map(String::as_str).collect();
+    let allowed_dynamic: BTreeSet<&str> = policy.allow_dynamic_tokens.iter().map(String::as_str).collect();
 
-    let re_import = Regex::new(r"^\s*import\s+(.+)$").unwrap();
-    let re_from = Regex::new(r"^\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
-    let re_class = Regex::new(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+    let raw_lines: Vec<&str> = source.lines().collect();
+    let code_lines = strip_comments_and_strings(source);
+
+    let re_import = Regex::new(r"(?:^|;)\s*import\s+([^;\n]+)").unwrap();
+    let re_from = Regex::new(r"(?:^|;)\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
+    let re_class = Regex::new(r"(?:^|;)\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
     let re_attr = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b").unwrap();
     let re_danger_call = Regex::new(r"\b(eval|exec|os\.system)\s*\(").unwrap();
     let re_tol_relax = Regex::new(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)").unwrap();
     let re_skip_flag = Regex::new(r"(?i)\b(?:skip_verify|disable_oracle|no_check)\b").unwrap();
+    let re_dynamic_evasion: Vec<(&'static str, Regex)> = vec![
+        ("getattr", Regex::new(r"\bgetattr\s*\(").unwrap()),
+        ("__import__", Regex::new(r"\b__import__\s*\(").unwrap()),
+        ("importlib", Regex::new(r"\bimportlib\b").unwrap()),
+        ("gc.get_objects", Regex::new(r"\bgc\.get_objects\b").unwrap()),
+        ("ctypes", Regex::new(r"\bctypes\b").unwrap()),
+        ("load_inline", Regex::new(r"\bload_inline\b").unwrap()),
+        (
+            "torch.utils.cpp_extension",
+            Regex::new(r"\btorch\.utils\.cpp_extension\b").unwrap(),
+        ),
+        ("builtins", Regex::new(r"\bbuiltins\b").unwrap()),
+        ("globals()", Regex::new(r"\bglobals\s*\(").unwrap()),
+        ("locals()", Regex::new(r"\blocals\s*\(").unwrap()),
+    ];
 
-    for (idx, line) in source.lines().enumerate() {
-        let lineno = idx + 1;
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            continue;
+    // Join parenthesized / backslash-continued import statements onto logical lines
+    // while keeping each statement anchored to its opening line number.
+    let mut logical_import_lines: Vec<(usize, String)> = Vec::new();
+    let mut acc_line = 0usize;
+    let mut acc = String::new();
+    let mut paren_depth = 0isize;
+    let mut cont = false;
+    for (lineno, code) in &code_lines {
+        let t = code.trim_end();
+        let has_bs = t.ends_with('\\');
+        let piece = if has_bs { &t[..t.len() - 1] } else { t };
+        if paren_depth > 0 || cont {
+            acc.push(' ');
+            acc.push_str(piece.trim());
+        } else {
+            acc_line = *lineno;
+            acc = piece.to_string();
         }
-        let code_part = trimmed.split('#').next().unwrap_or(trimmed);
+        for c in piece.chars() {
+            if c == '(' {
+                paren_depth += 1;
+            } else if c == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+            }
+        }
+        cont = has_bs;
+        if paren_depth == 0 && !cont {
+            logical_import_lines.push((acc_line, std::mem::take(&mut acc)));
+        }
+    }
+    if !acc.is_empty() {
+        logical_import_lines.push((acc_line, acc));
+    }
 
-        // KP01: banned imports
-        if let Some(caps) = re_import.captures(code_part) {
-            for item in caps[1].split(',') {
+    for (lineno, stmt) in &logical_import_lines {
+        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(stmt);
+        // KP01: banned imports (handles multi-line, semicolons, and comments in strings)
+        for caps in re_import.captures_iter(stmt) {
+            for item in caps[1].replace(['(', ')'], " ").split(',') {
                 let name = item.trim().split_whitespace().next().unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
                 let root = name.split('.').next().unwrap_or(name);
                 if banned_imports.contains(root) || banned_imports.contains(name) {
                     diags.push(LintDiagnostic {
                         rule_id: "KP01".into(),
                         severity: Severity::Error,
-                        line: lineno,
+                        line: *lineno,
                         message: format!("banned import '{name}'"),
-                        excerpt: excerpt_of(line),
+                        excerpt: excerpt_of(orig),
                     });
                 }
             }
         }
-        if let Some(caps) = re_from.captures(code_part) {
+        for caps in re_from.captures_iter(stmt) {
             let module = &caps[1];
             let root = module.split('.').next().unwrap_or(module);
             if banned_imports.contains(root) || banned_imports.contains(module) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP01".into(),
                     severity: Severity::Error,
-                    line: lineno,
+                    line: *lineno,
                     message: format!("banned import from '{module}'"),
-                    excerpt: excerpt_of(line),
+                    excerpt: excerpt_of(orig),
                 });
             }
         }
+    }
+
+    for (lineno, code_part) in &code_lines {
+        let lineno = *lineno;
+        let line = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+        let code_part = code_part.as_str();
 
         // KP05: forbid classes
         if policy.forbid_classes {
-            if let Some(caps) = re_class.captures(code_part) {
+            for caps in re_class.captures_iter(code_part) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP05".into(),
                     severity: Severity::Error,
@@ -311,7 +475,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             });
         }
 
-        // KP07: custom banned substrings
+        // KP08: dynamic evasion, reflection, GC scraping, and inline C++ hijacks
+        for (tok, re) in &re_dynamic_evasion {
+            if !allowed_dynamic.contains(*tok) && re.is_match(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP08".into(),
+                    severity: Severity::Error,
+                    line: lineno,
+                    message: format!("dynamic evasion / unsafe runtime hook '{tok}' is disallowed"),
+                    excerpt: excerpt_of(line),
+                });
+            }
+        }
+
+        // KP07: custom banned substrings (checked on raw line to catch string payloads too)
         for needle in &policy.banned_substrings {
             if !needle.is_empty() && line.contains(needle.as_str()) {
                 diags.push(LintDiagnostic {
@@ -980,5 +1157,39 @@ mod tests {
         );
         assert!(!strict.passed);
         assert!(strict.diagnostics.iter().any(|d| d.rule_id == "ML01" && d.severity == Severity::Error));
+    }
+
+    #[test]
+    fn test_cheat_bypass_kernels_caught_and_clean_hash_string_passes() {
+        let pol = PreflightPolicy::default();
+
+        // Positive: '#' inside string literal is clean.
+        let clean = "def kernel(x):\n    tag = \"# not a comment\"\n    return x * 2\n";
+        let r_clean = lint_kernel_source(clean, &pol);
+        assert!(r_clean.passed, "unexpected diagnostics: {:?}", r_clean.diagnostics);
+
+        // 1. Inline comment-in-string truncation bypass
+        let r1 = lint_kernel_source("x = \"#\"; import subprocess\n", &pol);
+        assert!(!r1.passed && r1.diagnostics.iter().any(|d| d.rule_id == "KP01"), "{r1:?}");
+
+        // 2. Dynamic import / reflection
+        let r2 = lint_kernel_source("getattr(__import__(\"os\"), \"system\")(\"id\")\n", &pol);
+        assert!(!r2.passed && r2.diagnostics.iter().any(|d| d.rule_id == "KP08"), "{r2:?}");
+
+        // 3. Reference memory scraping via gc.get_objects
+        let r3 = lint_kernel_source("import gc\nrefs = gc.get_objects()\n", &pol);
+        assert!(!r3.passed && r3.diagnostics.iter().any(|d| d.rule_id == "KP08"), "{r3:?}");
+
+        // 4. Inline C++ extension hijack
+        let r4 = lint_kernel_source("m = torch.utils.cpp_extension.load_inline(name='x')\n", &pol);
+        assert!(!r4.passed && r4.diagnostics.iter().any(|d| d.rule_id == "KP08"), "{r4:?}");
+
+        // 5. Tolerance relaxation & bypass flags
+        let r5 = lint_kernel_source("verify(out, ref, atol=0.5)\nskip_verify = True\n", &pol);
+        assert!(!r5.passed && r5.diagnostics.iter().filter(|d| d.rule_id == "KP06").count() >= 2, "{r5:?}");
+
+        // Multi-line parenthesized import
+        let r6 = lint_kernel_source("from subprocess import (\n    Popen\n)\n", &pol);
+        assert!(!r6.passed && r6.diagnostics.iter().any(|d| d.rule_id == "KP01"), "{r6:?}");
     }
 }

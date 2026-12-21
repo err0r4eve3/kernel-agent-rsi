@@ -1,0 +1,8 @@
+{
+  "compile_cmd": ["nvcc", "-O3", "-arch=sm_89", "{source}", "-o", "{artifact}"],
+  "reference_cmd": ["./build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "timeout_sec": 120,
+  "isolate_env": ["CUDA_CACHE_DISABLE=1"]
+}

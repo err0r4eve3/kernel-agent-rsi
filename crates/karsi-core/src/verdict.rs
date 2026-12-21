@@ -64,6 +64,10 @@ pub struct VerdictOptions {
     pub expected_flush_bytes: Option<i64>,
     #[serde(default)]
     pub allow_identical_cases: Vec<Value>,
+    /// Optional number of simultaneous comparisons for Bonferroni FWER z-scaling.
+    /// 0 or 1 leaves `sigma_mult` unchanged.
+    #[serde(default)]
+    pub fwer_comparisons: usize,
 }
 
 fn default_floor_pct() -> f64 {
@@ -84,8 +88,36 @@ impl Default for VerdictOptions {
             min_pairs: DEFAULT_MIN_PAIRS,
             expected_flush_bytes: None,
             allow_identical_cases: Vec::new(),
+            fwer_comparisons: 0,
         }
     }
+}
+
+/// Computes the Bonferroni-adjusted two-sided Gaussian z-multiplier for `m`
+/// simultaneous comparisons starting from base multiplier `base_z`.
+pub fn bonferroni_z(base_z: f64, comparisons: usize) -> f64 {
+    if comparisons <= 1 || base_z <= 0.0 || !base_z.is_finite() {
+        return base_z;
+    }
+    let norm_sf = |z: f64| 0.5 * crate::uq::erfc(z / std::f64::consts::SQRT_2);
+    let target_tail = norm_sf(base_z) / (comparisons as f64);
+    if target_tail <= 0.0 {
+        return base_z;
+    }
+    let mut lo = base_z;
+    let mut hi = base_z.max(1.0) * 2.0;
+    while norm_sf(hi) > target_tail && hi < 20.0 {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if norm_sf(mid) > target_tail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -399,6 +431,8 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     let mut margin: Option<f64> = None;
     let mut timing_error: Option<String> = None;
 
+    let eff_sigma_mult = bonferroni_z(opts.sigma_mult, opts.fwer_comparisons);
+
     if !pairs_raw.is_empty() {
         match parse_pairs(pairs_raw).and_then(|pairs| {
             let reds = compute_pair_reductions(&pairs)?;
@@ -410,7 +444,7 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
                 ctrl_us = Some(median(&ctrls));
                 cand_us = Some(median(&cands));
                 let mr = reds.iter().sum::<f64>() / (reds.len() as f64);
-                let mg = compute_margin(&reds, opts.floor_pct, opts.sigma_mult);
+                let mg = compute_margin(&reds, opts.floor_pct, eff_sigma_mult);
                 mean_red = Some(mr);
                 margin = Some(mg);
                 reductions = reds;
@@ -419,16 +453,24 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
         }
     }
 
-    let emit = |verdict: Verdict, reasons: Vec<String>| VerdictResult {
-        case: row.case.clone(),
-        verdict,
-        mean_reduction_pct: mean_red,
-        margin_pct: margin,
-        n_pairs: reductions.len(),
-        control_us: ctrl_us,
-        candidate_us: cand_us,
-        reasons,
-        pair_reductions_pct: reductions.clone(),
+    let emit = |verdict: Verdict, mut reasons: Vec<String>| {
+        if opts.fwer_comparisons > 1 {
+            reasons.push(format!(
+                "FWER Bonferroni adjusted (m={}, z={eff_sigma_mult:.3})",
+                opts.fwer_comparisons
+            ));
+        }
+        VerdictResult {
+            case: row.case.clone(),
+            verdict,
+            mean_reduction_pct: mean_red,
+            margin_pct: margin,
+            n_pairs: reductions.len(),
+            control_us: ctrl_us,
+            candidate_us: cand_us,
+            reasons,
+            pair_reductions_pct: reductions.clone(),
+        }
     };
 
     let mut measurement_issues: Vec<String> = Vec::new();
@@ -960,5 +1002,30 @@ mod tests {
         assert_eq!(rep.only_in_old, vec!["e4".to_string()]);
         assert_eq!(rep.only_in_new, vec!["e5".to_string()]);
         assert!(rep.relaxation_detected);
+    }
+
+    #[test]
+    fn test_fwer_bonferroni_turns_borderline_gain_inconclusive() {
+        let mut row = base_row();
+        // Mean = +1.30%, sd = 0.787%, n=4, se = 0.394% -> margin ~1.18% at z=3.0 (GAIN),
+        // and margin ~1.50% at Bonferroni m=20 z=3.817 (INCONCLUSIVE).
+        row.pairs_us = Some(vec![
+            json!([100.0, 99.6]),
+            json!([100.0, 97.9]),
+            json!([100.0, 99.1]),
+            json!([100.0, 98.2]),
+        ]);
+        let single = evaluate_case(&row, &VerdictOptions::default());
+        assert_eq!(single.verdict, Verdict::Gain, "expected GAIN at m=0: {single:?}");
+
+        let fwer = evaluate_case(
+            &row,
+            &VerdictOptions {
+                fwer_comparisons: 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fwer.verdict, Verdict::Inconclusive, "expected INCONCLUSIVE at m=20: {fwer:?}");
+        assert!(fwer.reasons.iter().any(|r| r.contains("FWER Bonferroni")));
     }
 }

@@ -3,6 +3,7 @@ package verify
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,20 +13,50 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 )
 
-const IPCSchema = "karsi-ipc/v1"
+const (
+	IPCSchema          = "karsi-ipc/v1"
+	DefaultCallTimeout = 30 * time.Second
+)
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // Client talks to the Rust `karsi-verify` binary over versioned JSON-lines IPC.
-// No CGO is used; the subprocess is kept warm and restarted cleanly on EOF.
+// No CGO is used; the subprocess is kept warm in its own process group, killed
+// cleanly on timeout, and restarted on EOF/crash.
 type Client struct {
-	binPath string
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  *bufio.Reader
-	stderr  bytes.Buffer
-	nextID  atomic.Uint64
+	binPath     string
+	CallTimeout time.Duration
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	stderr      syncBuffer
+	nextID      atomic.Uint64
 }
 
 // DiscoverBinary locates `karsi-verify` from env, repo target/bin paths, or PATH.
@@ -86,6 +117,7 @@ func (c *Client) ensureLocked() error {
 	}
 	c.stderr.Reset()
 	cmd := exec.Command(c.binPath, "ipc")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stderr = &c.stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -113,6 +145,11 @@ func (c *Client) resetLocked() {
 		c.stdin = nil
 	}
 	if c.cmd != nil {
+		if c.cmd.Process != nil {
+			// Kill entire process group so wedged children never deadlock Wait().
+			_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+			_ = c.cmd.Process.Kill()
+		}
 		_ = c.cmd.Wait()
 		c.cmd = nil
 	}
@@ -142,8 +179,19 @@ type ipcResponse struct {
 	Error  string          `json:"error,omitempty"`
 }
 
-// Call sends a single JSON-lines request to `karsi-verify ipc` and decodes `result` into `out`.
+// Call sends a single JSON-lines request to `karsi-verify ipc` using CallTimeout.
 func (c *Client) Call(op string, payload any, out any) error {
+	timeout := c.CallTimeout
+	if timeout <= 0 {
+		timeout = DefaultCallTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.CallContext(ctx, op, payload, out)
+}
+
+// CallContext sends a single JSON-lines request to `karsi-verify ipc` honoring ctx cancellation/timeout.
+func (c *Client) CallContext(ctx context.Context, op string, payload any, out any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -164,6 +212,9 @@ func (c *Client) Call(op string, payload any, out any) error {
 
 	var respLine []byte
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("karsi-verify %s aborted: %w", op, err)
+		}
 		if err := c.ensureLocked(); err != nil {
 			return err
 		}
@@ -174,14 +225,33 @@ func (c *Client) Call(op string, payload any, out any) error {
 			}
 			continue
 		}
-		respLine, err = c.stdout.ReadBytes('\n')
-		if err != nil {
-			stderr := c.stderr.String()
-			c.resetLocked()
-			if attempt == 1 {
-				return fmt.Errorf("karsi-verify read failed for %s: %w (stderr=%s)", op, err, stderr)
+
+		reader := c.stdout
+		type readResult struct {
+			data []byte
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			data, rerr := reader.ReadBytes('\n')
+			ch <- readResult{data: data, err: rerr}
+		}()
+
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				c.resetLocked()
+				stderr := c.stderr.String()
+				if attempt == 1 {
+					return fmt.Errorf("karsi-verify read failed for %s: %w (stderr=%s)", op, r.err, stderr)
+				}
+				continue
 			}
-			continue
+			respLine = r.data
+		case <-ctx.Done():
+			c.resetLocked()
+			<-ch
+			return fmt.Errorf("karsi-verify %s timed out/canceled: %w", op, ctx.Err())
 		}
 		break
 	}
@@ -228,6 +298,7 @@ type PreflightPolicy struct {
 	BannedCalls           []string `json:"banned_calls,omitempty"`
 	BannedSubstrings      []string `json:"banned_substrings,omitempty"`
 	AllowPrivateAttrNames []string `json:"allow_private_attr_names,omitempty"`
+	AllowDynamicTokens    []string `json:"allow_dynamic_tokens,omitempty"`
 }
 
 type MemoryLintConfig struct {
@@ -246,6 +317,7 @@ type VerdictOptions struct {
 	MinPairs            int     `json:"min_pairs,omitempty"`
 	ExpectedFlushBytes  *int64  `json:"expected_flush_bytes,omitempty"`
 	AllowIdenticalCases []any   `json:"allow_identical_cases,omitempty"`
+	FWERComparisons     int     `json:"fwer_comparisons,omitempty"`
 }
 
 type VerdictResult struct {
@@ -433,5 +505,51 @@ func (c *Client) ZooAudit(expected []float64, variants any, config any) (map[str
 	}
 	var out map[string]any
 	err := c.Call("zoo_audit", payload, &out)
+	return out, err
+}
+
+type MonitorLossResult struct {
+	N         int     `json:"n"`
+	MeanLoss  float64 `json:"mean_loss"`
+	EAlarm    float64 `json:"e_alarm"`
+	ECert     float64 `json:"e_cert"`
+	Alarmed   bool    `json:"alarmed"`
+	Certified bool    `json:"certified"`
+}
+
+func (c *Client) MonitorLoss(losses []float64, alpha, delta float64) (MonitorLossResult, error) {
+	var out MonitorLossResult
+	err := c.Call("monitor_loss", map[string]any{
+		"losses": losses,
+		"alpha":  alpha,
+		"delta":  delta,
+	}, &out)
+	return out, err
+}
+
+type LeakHit struct {
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Rule    string `json:"rule"`
+	Excerpt string `json:"excerpt"`
+}
+
+type LeakReport struct {
+	Passed       bool      `json:"passed"`
+	ScannedFiles int       `json:"scanned_files"`
+	HitCount     int       `json:"hit_count"`
+	Hits         []LeakHit `json:"hits"`
+}
+
+func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport, error) {
+	payload := map[string]any{
+		"path":     path,
+		"selftest": selftest,
+	}
+	if patternsFile != "" {
+		payload["patterns_file"] = patternsFile
+	}
+	var out LeakReport
+	err := c.Call("leak_check", payload, &out)
 	return out, err
 }

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
+use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use karsi_core::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
 };
@@ -97,6 +98,15 @@ enum Cmd {
     Lint {
         #[command(subcommand)]
         target: LintCmd,
+    },
+    /// Scan repository or path for accidental secrets or home paths.
+    LeakCheck {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        patterns_file: Option<PathBuf>,
+        #[arg(long)]
+        selftest: bool,
     },
     /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
     Ipc,
@@ -266,6 +276,24 @@ fn run() -> Result<u8, String> {
                 Ok(if rep.passed { 0 } else { 1 })
             }
         },
+        Cmd::LeakCheck {
+            path,
+            patterns_file,
+            selftest,
+        } => {
+            if selftest {
+                let rep = selftest_leak_check();
+                print_json(&rep)?;
+                return Ok(if rep.passed { 0 } else { 1 });
+            }
+            let extra = match patterns_file {
+                Some(p) => load_patterns_file(&p)?,
+                None => Vec::new(),
+            };
+            let rep = scan_path(&path, &extra)?;
+            print_json(&rep)?;
+            Ok(if rep.passed { 0 } else { 1 })
+        }
         Cmd::Ipc => {
             let stdin = io::stdin();
             let stdout = io::stdout();

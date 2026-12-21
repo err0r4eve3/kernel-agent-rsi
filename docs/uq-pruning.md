@@ -1,6 +1,6 @@
 # Budgeted Pruning, Early Stopping & Dispatch Routing
 
-`kernel_agent_rsi/pruning.py` and `kernel_agent_rsi/routing.py` provide optional, pure-stdlib primitives that sit **between static preflight and expensive GPU benchmarking**. They implement published statistical methods without introducing any third-party dependencies.
+`crates/karsi-core/src/uq.rs` provides pure-Rust primitives that sit **between static preflight and expensive GPU benchmarking**. They implement published statistical methods without introducing any third-party numerical dependencies.
 
 ## 1. Feedback-Isolated Elite Archive (`EliteArchiveContext`)
 

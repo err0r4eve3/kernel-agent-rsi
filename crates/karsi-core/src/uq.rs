@@ -1,6 +1,4 @@
-//! Pure-Rust uncertainty quantification primitives for budgeted kernel search.
-//!
-//! Mirrors `kernel_agent_rsi/pruning.py` and `kernel_agent_rsi/routing.py`:
+//! Pure-Rust uncertainty quantification primitives for budgeted kernel search:
 //! - `EliteArchiveContext`
 //! - `ConformalRiskCalibrator` (Angelopoulos et al., ICLR 2024)
 //! - `BettingEProcessMonitor` (Waudby-Smith & Ramdas, JRSSB 2024)

@@ -3,6 +3,9 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -63,5 +66,41 @@ func TestRunnerFollowTimeoutReturnsDeadline(t *testing.T) {
 	st, err := Follow(attempt, 80*time.Millisecond, 20*time.Millisecond)
 	if err != nil || st.State != "DEADLINE_REACHED" || st.ExitCode == nil || *st.ExitCode != ExitDeadline {
 		t.Fatalf("expected DEADLINE_REACHED (75), got %+v err=%v", st, err)
+	}
+}
+
+func TestRunnerKillCleansProcessGroup(t *testing.T) {
+	tmp := t.TempDir()
+	childPIDFile := filepath.Join(tmp, "grandchild.pid")
+	attempt := filepath.Join(tmp, "att-kill")
+	cmd := "sleep 30 & echo $! > " + childPIDFile + "; wait"
+	if _, err := Prepare(attempt, "job-kill", []string{"/bin/sh", "-c", cmd}, nil, nil, "local", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(attempt); err != nil {
+		t.Fatal(err)
+	}
+	// Wait briefly for grandchild PID file.
+	var gpid int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(childPIDFile); err == nil {
+			if n, conv := strconv.Atoi(strings.TrimSpace(string(b))); conv == nil && n > 0 {
+				gpid = n
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if gpid == 0 {
+		t.Fatal("grandchild PID file was not created")
+	}
+	if err := Kill(attempt); err != nil {
+		t.Fatalf("Kill failed: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if err := syscall.Kill(gpid, 0); err == nil {
+		_ = syscall.Kill(gpid, syscall.SIGKILL)
+		t.Fatalf("grandchild pid %d survived runner.Kill", gpid)
 	}
 }

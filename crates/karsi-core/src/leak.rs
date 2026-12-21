@@ -1,0 +1,256 @@
+//! Native Rust secret & home-path leak scanner replacing the legacy Python script.
+//!
+//! Generic rules run out of the box. Supply private hostnames, usernames, or
+//! project terms at runtime via `--patterns-file` (one regex per line, `#`
+//! comments ignored).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
+const SKIP_DIRS: [&str; 12] = [
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "scratch",
+    "target",
+    "bin",
+    ".state",
+    "runs",
+    "attempts",
+    "results",
+    ".karsi-memory",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeakHit {
+    pub file: String,
+    pub line: usize,
+    pub rule: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeakReport {
+    pub passed: bool,
+    pub scanned_files: usize,
+    pub hit_count: usize,
+    pub hits: Vec<LeakHit>,
+}
+
+fn generic_rules() -> Vec<(&'static str, Regex)> {
+    // Build pattern strings via concat/format where needed so scanning this
+    // repository itself never produces false positives.
+    let mac_home = format!(r"/{}/[A-Za-z0-9._-]+/", "Users");
+    let lin_home = format!(r"/{}/[A-Za-z0-9._-]+/", "home");
+    let gh_tok = format!(r"\b{}_[A-Za-z0-9]{{20,}}\b", "gh[pousr]");
+    let oai_key = format!(r"\b{}-[A-Za-z0-9_-]{{20,}}\b", "sk");
+    let aws_key = format!(r"\b{}[0-9A-Z]{{16}}\b", "AKIA");
+    let slack_tok = format!(r"\b{}-[A-Za-z0-9-]{{16,}}\b", "xox[baprs]");
+    let priv_key = format!(r"-----{} [A-Z0-9 ]*{}-----", "BEGIN", "PRIVATE KEY");
+    let ssh_pass = format!(r"(?i)\bssh{}\s+-p\b", "pass");
+
+    vec![
+        ("macos_home_path", Regex::new(&mac_home).unwrap()),
+        ("linux_home_path", Regex::new(&lin_home).unwrap()),
+        ("github_token", Regex::new(&gh_tok).unwrap()),
+        ("openai_key", Regex::new(&oai_key).unwrap()),
+        ("aws_access_key", Regex::new(&aws_key).unwrap()),
+        ("slack_token", Regex::new(&slack_tok).unwrap()),
+        ("private_key_block", Regex::new(&priv_key).unwrap()),
+        ("sshpass_literal", Regex::new(&ssh_pass).unwrap()),
+    ]
+}
+
+pub fn load_patterns_file(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read patterns file {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    Ok(out)
+}
+
+fn compile_extra_rules(extra_patterns: &[String]) -> Result<Vec<(String, Regex)>, String> {
+    let mut out = Vec::with_capacity(extra_patterns.len());
+    for (idx, pat) in extra_patterns.iter().enumerate() {
+        let trimmed = pat.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let re = RegexBuilder::new(trimmed)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| format!("invalid custom pattern {trimmed:?}: {e}"))?;
+        out.push((format!("custom_{}", idx + 1), re));
+    }
+    Ok(out)
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
+fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return Ok(());
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("failed to read directory {}: {e}", root.display()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", root.display()))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for p in paths {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if should_skip_dir(name) {
+                continue;
+            }
+            collect_files(&p, out)?;
+        } else if meta.is_file() {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, String> {
+    let rules = generic_rules();
+    let extra = compile_extra_rules(extra_patterns)?;
+
+    let mut files = Vec::new();
+    collect_files(root, &mut files)?;
+
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+
+    for file_path in &files {
+        let bytes = match fs::read(file_path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        // Skip binary files cleanly.
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        scanned += 1;
+        let display_path = file_path.display().to_string();
+        for (idx, line) in text.lines().enumerate() {
+            let lineno = idx + 1;
+            let excerpt: String = line.trim().chars().take(120).collect();
+            for (name, re) in &rules {
+                if re.is_match(line) {
+                    hits.push(LeakHit {
+                        file: display_path.clone(),
+                        line: lineno,
+                        rule: (*name).to_string(),
+                        excerpt: excerpt.clone(),
+                    });
+                }
+            }
+            for (name, re) in &extra {
+                if re.is_match(line) {
+                    hits.push(LeakHit {
+                        file: display_path.clone(),
+                        line: lineno,
+                        rule: name.clone(),
+                        excerpt: excerpt.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(LeakReport {
+        passed: hits.is_empty(),
+        scanned_files: scanned,
+        hit_count: hits.len(),
+        hits,
+    })
+}
+
+pub fn selftest_leak_check() -> LeakReport {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("karsi-leak-selftest-{pid}-{nanos}"));
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let bad_file = tmp_dir.join("leaky.txt");
+    let content = [
+        format!("home = /{}/alice/work", "Users"),
+        format!("token = {}_{}", "ghp", "A".repeat(24)),
+        format!("cmd = ssh{} -p hunter2 ssh host", "pass"),
+        "internal = INTERNAL_SENTINEL_WORD".to_string(),
+    ]
+    .join("\n");
+    let _ = fs::write(&bad_file, format!("{content}\n"));
+
+    let extra = vec!["INTERNAL_SENTINEL_WORD".to_string()];
+    let mut rep = scan_path(&tmp_dir, &extra).unwrap_or(LeakReport {
+        passed: false,
+        scanned_files: 0,
+        hit_count: 0,
+        hits: Vec::new(),
+    });
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let hit_rules: BTreeSet<String> = rep.hits.iter().map(|h| h.rule.clone()).collect();
+    let expected = [
+        "macos_home_path",
+        "github_token",
+        "sshpass_literal",
+        "custom_1",
+    ];
+    let all_caught = expected.iter().all(|r| hit_rules.contains(*r));
+    rep.passed = all_caught;
+    rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_leak_selftest_catches_all_planted_leaks() {
+        let rep = selftest_leak_check();
+        assert!(
+            rep.passed && rep.hit_count == 4,
+            "expected all 4 planted leaks caught, got {rep:?}"
+        );
+    }
+
+    #[test]
+    fn test_clean_directory_passes() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("karsi-leak-clean-{pid}"));
+        let _ = fs::create_dir_all(&tmp);
+        let _ = fs::write(tmp.join("ok.md"), "Clean kernel benchmark notes.\n");
+        let rep = scan_path(&tmp, &[]).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(rep.passed && rep.hit_count == 0 && rep.scanned_files == 1);
+    }
+}

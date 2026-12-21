@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode"
 )
 
@@ -66,6 +67,29 @@ func (b *bm25Index) persistLocked() error {
 func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	// Cross-process flock + reload prevents concurrent MCP/CLI writers from
+	// clobbering each other's inverted index entries.
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(b.path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	if raw, err := os.ReadFile(b.path); err == nil {
+		var disk map[string]bm25Doc
+		if json.Unmarshal(raw, &disk) == nil && disk != nil {
+			b.docs = disk
+		}
+	}
+
 	toks := tokenize(title + " " + text)
 	tf := make(map[string]int, len(toks))
 	for _, t := range toks {

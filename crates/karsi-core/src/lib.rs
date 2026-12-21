@@ -2,6 +2,7 @@
 //! mechanical lint core for `kernel-agent-rsi`.
 
 pub mod ipc;
+pub mod leak;
 pub mod lint;
 pub mod oracle;
 pub mod uq;

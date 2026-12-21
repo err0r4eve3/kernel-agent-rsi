@@ -11,8 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 )
+
+const DefaultAdapterTimeout = 120 * time.Second
 
 // MeasureRequest describes a single isolated (source, case) subprocess run.
 type MeasureRequest struct {
@@ -29,7 +32,7 @@ type MeasureRequest struct {
 	Timeout     time.Duration
 }
 
-// MeasureResult is the JSON contract emitted by any adapter bridge.
+// MeasureResult is the JSON contract emitted by any adapter command.
 type MeasureResult struct {
 	SourceSHA256        string         `json:"source_sha256"`
 	NativeSignature     *string        `json:"native_signature"`
@@ -41,11 +44,11 @@ type MeasureResult struct {
 	CacheDir            string         `json:"cache_dir"`
 }
 
-// Runner invokes an external adapter bridge executable (Python/Triton/CUDA/custom)
-// inside a fresh subprocess per measurement.
+// Runner invokes an external adapter executable inside a fresh, process-group-isolated
+// subprocess per measurement (no CGO, no Python dependency required).
 type Runner struct {
-	BridgeCmd   []string // e.g. ["python3", "adapters/python/adapter_bridge.py"]
-	AdapterPath string   // passed as --adapter when nonempty
+	BridgeCmd   []string // e.g. [selfExe, "adapter-synthetic"] or [selfExe, "adapter-cmd", "--spec", "spec.json"]
+	AdapterPath string   // optional; passed as --adapter when nonempty
 }
 
 func SHA256File(path string) (string, error) {
@@ -66,6 +69,37 @@ func (r *Runner) cacheDirFor(cacheRoot, sha string) string {
 		short = short[:16]
 	}
 	return filepath.Join(cacheRoot, "cache-"+short)
+}
+
+func runCmdWithProcessGroup(ctx context.Context, name string, args []string, extraEnv []string) (stdout, stderr []byte, err error) {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if startErr := cmd.Start(); startErr != nil {
+		return nil, nil, startErr
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case waitErr := <-done:
+		return outBuf.Bytes(), errBuf.Bytes(), waitErr
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
+		}
+		<-done
+		return outBuf.Bytes(), errBuf.Bytes(), fmt.Errorf("process timed out/canceled: %w", ctx.Err())
+	}
 }
 
 func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (MeasureResult, error) {
@@ -94,24 +128,21 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 	}
 	args = append(args, extra...)
 
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if req.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
-		defer cancel()
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = DefaultAdapterTimeout
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-	cmd := exec.CommandContext(ctx, r.BridgeCmd[0], args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return MeasureResult{}, fmt.Errorf("adapter %s failed for case=%d: %w (stderr=%s)", action, req.Case, err, stderr.String())
+	stdout, stderr, err := runCmdWithProcessGroup(ctx, r.BridgeCmd[0], args, nil)
+	if err != nil {
+		return MeasureResult{}, fmt.Errorf("adapter %s failed for case=%d: %w (stderr=%s)", action, req.Case, err, string(stderr))
 	}
 
 	var res MeasureResult
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &res); err != nil {
-		return MeasureResult{}, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, stdout.String())
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &res); err != nil {
+		return MeasureResult{}, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, string(stdout))
 	}
 	if res.SourceSHA256 == "" {
 		res.SourceSHA256 = sha

@@ -105,6 +105,9 @@ type ScreenConfig struct {
 	EarlyStopKMin    int
 	EarlyStopDelta   float64
 	AuditAllRejected bool
+	AuditLosses      []float64
+	DriftAlpha       float64
+	DriftDelta       float64
 	VerdictOpts      verify.VerdictOptions
 }
 
@@ -130,6 +133,7 @@ type ScreenReport struct {
 	Verdicts        []verify.VerdictResult `json:"verdicts,omitempty"`
 	PromotionStats  PromotionStats         `json:"promotion_stats"`
 	AdapterCalls    int                    `json:"adapter_calls"`
+	DriftAlarmed    bool                   `json:"drift_alarmed,omitempty"`
 	EpisodeRecorded string                 `json:"episode_recorded,omitempty"`
 	Reason          string                 `json:"reason,omitempty"`
 }
@@ -472,6 +476,19 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	rep.Passed = hasGain && !hasBad
 	if t1Rejected && hasGain && !hasBad {
 		rep.PromotionStats.AuditFalseNegatives = 1
+	}
+	if len(cfg.AuditLosses) > 0 {
+		alpha := cfg.DriftAlpha
+		if alpha <= 0 {
+			alpha = 0.10
+		}
+		delta := cfg.DriftDelta
+		if delta <= 0 {
+			delta = 0.05
+		}
+		if mon, merr := cfg.Verifier.MonitorLoss(cfg.AuditLosses, alpha, delta); merr == nil {
+			rep.DriftAlarmed = mon.Alarmed
+		}
 	}
 
 	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts}, "", "  ")

@@ -2,12 +2,24 @@ package funnel
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+func buildCLIBin(t *testing.T, root string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "kernel-agent-rsi")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI failed: %v\n%s", err, string(out))
+	}
+	return bin
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -35,9 +47,9 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 	}
 	defer client.Close()
 
+	cliBin := buildCLIBin(t, root)
 	ar := &adapter.Runner{
-		BridgeCmd:   []string{"python3", filepath.Join(root, "adapters", "python", "adapter_bridge.py")},
-		AdapterPath: filepath.Join(root, "examples", "sparse_attention_demo", "synthetic_adapter.py"),
+		BridgeCmd: []string{cliBin, "adapter-synthetic"},
 	}
 
 	tmp := t.TempDir()

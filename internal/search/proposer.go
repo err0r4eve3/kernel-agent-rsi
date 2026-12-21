@@ -8,7 +8,9 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -282,6 +284,31 @@ func (p *OpenAICompatProposer) getClient() *http.Client {
 	return p.httpClient
 }
 
+// isSelfHostedEndpoint reports intranet-style endpoints: loopback, RFC 1918 / ULA /
+// link-local IPs, single-label hostnames, and common internal DNS suffixes.
+func isSelfHostedEndpoint(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suf := range []string{".localhost", ".local", ".lan", ".internal", ".intranet", ".corp", ".home.arpa", ".svc", ".cluster.local"} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLocalEndpoint(base string) bool {
 	low := strings.ToLower(base)
 	return strings.Contains(low, "://127.0.0.1") ||
@@ -363,9 +390,11 @@ func (p *OpenAICompatProposer) buildBasePayload(base, model, sys, userMsg string
 	}
 	if isRepair {
 		if p.DisableThinkingOnRepair {
-			// Only send vLLM/SGLang chat_template_kwargs to local self-hosted endpoints
-			// so cloud OpenAI-compatible gateways never reject unknown fields with HTTP 400.
-			if isLocalEndpoint(base) {
+			// Send vLLM/SGLang chat_template_kwargs to self-hosted endpoints (loopback, private
+			// IPs, intranet hostnames) or when the caller already passes chat_template_kwargs.
+			// Public cloud gateways skip it; an HTTP 400 on it is retried without it (Propose).
+			_, userKwargs := payload["chat_template_kwargs"].(map[string]any)
+			if userKwargs || isSelfHostedEndpoint(base) {
 				kwargs := map[string]any{}
 				if existing, ok := payload["chat_template_kwargs"].(map[string]any); ok {
 					for k, v := range existing {
@@ -471,6 +500,14 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 		return ProposalResponse{}, err
 	}
 	raw, err := p.executeWithRetry(ctx, base, apiKey, body)
+	if err != nil && strings.Contains(err.Error(), "HTTP 400") && strings.Contains(err.Error(), "chat_template_kwargs") {
+		if _, ok := payload["chat_template_kwargs"]; ok {
+			delete(payload, "chat_template_kwargs")
+			if body, err = json.Marshal(payload); err == nil {
+				raw, err = p.executeWithRetry(ctx, base, apiKey, body)
+			}
+		}
+	}
 	if err != nil {
 		return ProposalResponse{}, err
 	}

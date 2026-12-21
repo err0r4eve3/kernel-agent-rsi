@@ -909,6 +909,7 @@ type CompilerDiagReport struct {
 	Errors                []CompilerErrorItem    `json:"errors"`
 	CompressedDigest      string                 `json:"compressed_digest"`
 	OmittedLines          int                    `json:"omitted_lines"`
+	MMAInstCount          *uint64                `json:"mma_inst_count,omitempty"`
 }
 
 func (c *Client) ParseCompilerDiag(stderr string, maxErrors int) (CompilerDiagReport, error) {

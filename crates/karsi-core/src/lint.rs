@@ -1022,6 +1022,157 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    // KP22–KP25: MACA / XCORE porting & DSL traps.
+    let is_maca_target =
+        policy.language.eq_ignore_ascii_case("maca") || policy.target_warp_size == Some(64);
+    let has_py_dsl_syntax = source.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with("//")
+            && !t.starts_with('*')
+            && !t.starts_with('#')
+            && (t.starts_with("def ")
+                || t.starts_with("@triton.jit")
+                || t.starts_with("@T.prim_func")
+                || t.contains("T.gemm(")
+                || t.contains("tl.dot("))
+    });
+    let is_python_dsl = !is_cuda_cpp || has_py_dsl_syntax;
+    if is_maca_target && is_cuda_cpp && !has_py_dsl_syntax {
+        let re_malloc =
+            Regex::new(r"\b(?:mcMalloc|cudaMalloc)\s*\([^,]+,\s*([0-9]+(?:\s*\*\s*[0-9]+)*)?").unwrap();
+        let re_memset =
+            Regex::new(r"\b(?:mcMemset|mcMemsetAsync|cudaMemset|cudaMemsetAsync)\b").unwrap();
+        let re_accum_use = Regex::new(r"(?i)\b(?:atomicAdd|split_k|c_accum|d_accum|out_accum|accum_buf|accum_ptr)\b").unwrap();
+        let has_memset = code_lines.iter().any(|(_, c)| re_memset.is_match(c));
+        let has_accum_use = code_lines.iter().any(|(_, c)| re_accum_use.is_match(c));
+        if !has_memset && has_accum_use {
+            for (lineno, code_part) in &code_lines {
+                if let Some(caps) = re_malloc.captures(code_part) {
+                    let known_small = caps.get(1).and_then(|m| {
+                        let expr = m.as_str().replace(' ', "");
+                        let mut prod: u64 = 1;
+                        for part in expr.split('*') {
+                            prod = prod.checked_mul(part.parse::<u64>().ok()?)?;
+                        }
+                        Some(prod < 2 * 1024 * 1024)
+                    }).unwrap_or(false);
+                    if known_small {
+                        continue;
+                    }
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP22".into(),
+                        severity: Severity::Warning,
+                        line: *lineno,
+                        message: "maca-malloc-unzeroed-2mb: mcMalloc/cudaMalloc used with atomicAdd/split_k/accum buffer without mcMemset/cudaMemset; MXMACA only auto-zeroes allocations < 2 MB".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                    break;
+                }
+            }
+        }
+
+        let re_sm_launch = Regex::new(r"<<<\s*(?:108|132|216|264|78)\b").unwrap();
+        let re_sm_assign = Regex::new(
+            r"(?i)\b(?:grid|grid_size|num_sms|persistent_blocks|num_blocks)\s*=\s*(?:108|132|216|264|78)\b",
+        )
+        .unwrap();
+        for (lineno, code_part) in &code_lines {
+            if re_sm_launch.is_match(code_part) || re_sm_assign.is_match(code_part) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP23".into(),
+                    severity: port_sev,
+                    line: *lineno,
+                    message: "maca-hardcoded-nvidia-sm-grid: hardcoded NVIDIA SM count (108/132/216/264/78) causes tail wave quantization on MACA; read prop.multiProcessorCount at runtime".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+    if is_maca_target && is_python_dsl {
+        // Re-strip using Python comment rules (#) so comments in TileLang/Triton never false-positive
+        // even when policy.language == "maca".
+        let py_code_lines = if is_cuda_cpp {
+            strip_comments_and_strings(source)
+        } else {
+            code_lines.clone()
+        };
+        let has_t_gemm = py_code_lines.iter().any(|(_, c)| c.contains("T.gemm("));
+        if has_t_gemm {
+            let re_frag_decl =
+                Regex::new(r#"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*T\.alloc_fragment\s*\("#).unwrap();
+            let re_gemm_call =
+                Regex::new(r"T\.gemm\s*\([^,]+,[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+            let re_accum_fp16 = Regex::new(r#"accum_dtype\s*=\s*["']float16["']"#).unwrap();
+            let mut gemm_acc_vars: BTreeSet<String> = BTreeSet::new();
+            for (_, c) in &py_code_lines {
+                for caps in re_gemm_call.captures_iter(c) {
+                    gemm_acc_vars.insert(caps[1].to_string());
+                }
+            }
+            for (lineno, code_part) in &py_code_lines {
+                let orig_raw = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let code_no_hash = code_part.as_str();
+                if re_accum_fp16.is_match(code_no_hash) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP24".into(),
+                        severity: port_sev,
+                        line: *lineno,
+                        message: "maca-tilelang-fp16-accum: XCORE MMA hardware requires float32 accumulators; float16 accumulator fails to compile on MACA".into(),
+                        excerpt: excerpt_of(orig_raw),
+                    });
+                    continue;
+                }
+                if let Some(caps) = re_frag_decl.captures(orig_raw) {
+                    let var = &caps[1];
+                    let before_hash = orig_raw.split('#').next().unwrap_or(orig_raw);
+                    if gemm_acc_vars.contains(var) && before_hash.contains("float16") {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP24".into(),
+                            severity: port_sev,
+                            line: *lineno,
+                            message: "maca-tilelang-fp16-accum: XCORE MMA hardware requires float32 accumulators; float16 accumulator fails to compile on MACA".into(),
+                            excerpt: excerpt_of(orig_raw),
+                        });
+                    }
+                }
+            }
+        }
+
+        let has_tl_dot = py_code_lines.iter().any(|(_, c)| c.contains("tl.dot("));
+        let re_block_m8 =
+            Regex::new(r"\bBLOCK_(?:SIZE_)?M\s*(?::\s*tl\.constexpr\s*)?=\s*8\b").unwrap();
+        let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
+        for (lineno, code_part) in &py_code_lines {
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            if has_tl_dot && re_block_m8.is_match(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP25".into(),
+                    severity: port_sev,
+                    line: *lineno,
+                    message: "maca-triton-dot-m8-or-warps: BLOCK_M=8 with tl.dot triggers ICE on FlagTree metax backend; use BLOCK_M >= 16".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+            for caps in re_num_warps.captures_iter(code_part) {
+                if let Ok(nw) = caps[1].parse::<u64>() {
+                    if nw > 16 {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP25".into(),
+                            severity: port_sev,
+                            line: *lineno,
+                            message: format!(
+                                "maca-triton-dot-m8-or-warps: num_warps={nw} exceeds Wave64 1024-thread CTA limit (max num_warps=16 on MACA)"
+                            ),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     build_report("kernel", diags)
 }
 
@@ -2014,5 +2165,103 @@ __global__ void good_smem(float* out, const float* in) {
 "#;
         let r17_ok = lint_kernel_source(good_shared, &pol_strict);
         assert!(r17_ok.passed && !r17_ok.diagnostics.iter().any(|d| d.rule_id == "KP17"), "{r17_ok:?}");
+    }
+
+    #[test]
+    fn test_kp22_to_kp25_maca_traps() {
+        let maca_pol = PreflightPolicy {
+            language: "maca".into(),
+            target_warp_size: Some(64),
+            strict_portability: false,
+            ..Default::default()
+        };
+        let py64_pol = PreflightPolicy {
+            language: "python".into(),
+            target_warp_size: Some(64),
+            strict_portability: false,
+            ..Default::default()
+        };
+
+        // KP22: mcMalloc + atomicAdd without mcMemset
+        let bad_malloc = r#"
+__global__ void k(float* acc) { atomicAdd(&acc[0], 1.0f); }
+void run() { float* d; mcMalloc(&d, 4194304); k<<<104, 64>>>(d); }
+"#;
+        let r22 = lint_kernel_source(bad_malloc, &maca_pol);
+        assert!(r22.diagnostics.iter().any(|d| d.rule_id == "KP22"), "{r22:?}");
+
+        let ok_malloc = r#"
+__global__ void k(float* acc) { atomicAdd(&acc[0], 1.0f); }
+void run() { float* d; mcMalloc(&d, 4194304); mcMemsetAsync(d, 0, 4194304, 0); k<<<104, 64>>>(d); }
+"#;
+        let r22_ok = lint_kernel_source(ok_malloc, &maca_pol);
+        assert!(!r22_ok.diagnostics.iter().any(|d| d.rule_id == "KP22"), "{r22_ok:?}");
+
+        // KP23: hardcoded NVIDIA SM count
+        let bad_sm = "__global__ void k() {}\nvoid run() { k<<<132, 64>>>(); }";
+        let r23 = lint_kernel_source(bad_sm, &maca_pol);
+        assert!(r23.diagnostics.iter().any(|d| d.rule_id == "KP23"), "{r23:?}");
+
+        // KP24: TileLang float16 accum with T.gemm (both language=maca and python+warp64)
+        let bad_tl = r#"
+@T.prim_func
+def gemm(A, B, C):
+    C_frag = T.alloc_fragment((128, 128), "float16")
+    T.gemm(A, B, C_frag)
+"#;
+        let r24 = lint_kernel_source(bad_tl, &maca_pol);
+        assert!(r24.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r24:?}");
+        let r24_py = lint_kernel_source(bad_tl, &py64_pol);
+        assert!(r24_py.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r24_py:?}");
+
+        let ok_tl = r#"
+@T.prim_func
+def gemm(A, B, C):
+    C_frag = T.alloc_fragment((128, 128), "float32")
+    T.gemm(A, B, C_frag)
+"#;
+        let r24_ok = lint_kernel_source(ok_tl, &maca_pol);
+        assert!(!r24_ok.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r24_ok:?}");
+
+        // KP25: Triton BLOCK_M=8 with tl.dot and num_warps > 16
+        let bad_triton = r#"
+@triton.jit
+def k(a, b, BLOCK_SIZE_M: tl.constexpr = 8):
+    acc = tl.dot(a, b)
+k[grid](a, b, num_warps=32)
+"#;
+        let r25 = lint_kernel_source(bad_triton, &maca_pol);
+        assert_eq!(r25.diagnostics.iter().filter(|d| d.rule_id == "KP25").count(), 2, "{r25:?}");
+
+        let ok_triton = r#"
+@triton.jit
+def k(a, b, BLOCK_SIZE_M: tl.constexpr = 16):
+    # BLOCK_M = 8 num_warps=32
+    acc = tl.dot(a, b)
+k[grid](a, b, num_warps=8)
+"#;
+        let r25_ok = lint_kernel_source(ok_triton, &maca_pol);
+        assert!(!r25_ok.diagnostics.iter().any(|d| d.rule_id == "KP25"), "{r25_ok:?}");
+
+        // Regression: typedef / #ifdef must not disable KP23, and <2MB malloc / local float accum must not trigger KP22.
+        let cpp_typedef_sm = "typedef float T;\n#ifdef USE_MACA\n__global__ void k() {}\nvoid run() { k<<<132, 64>>>(); }\n#endif\n";
+        let r23_td = lint_kernel_source(cpp_typedef_sm, &maca_pol);
+        assert!(r23_td.diagnostics.iter().any(|d| d.rule_id == "KP23"), "{r23_td:?}");
+
+        let cpp_small_alloc = "__global__ void k(float* out) { float accum = 0.0f; out[0] = accum; }\nvoid run() { float* d; mcMalloc(&d, 1024); k<<<104, 64>>>(d); }\n";
+        let r22_small = lint_kernel_source(cpp_small_alloc, &maca_pol);
+        assert!(!r22_small.diagnostics.iter().any(|d| d.rule_id == "KP22"), "{r22_small:?}");
+
+        // Regression: float16 input/intermediate fragment with float32 GEMM accumulator must not trigger KP24.
+        let tl_fp16_in = r#"
+@T.prim_func
+def gemm(A, B, C):
+    # C_frag = T.alloc_fragment((128, 128), "float16")
+    P_frag = T.alloc_fragment((128, 128), "float16")
+    C_frag = T.alloc_fragment((128, 128), "float32")
+    T.gemm(A, B, C_frag)
+"#;
+        let r24_in = lint_kernel_source(tl_fp16_in, &maca_pol);
+        assert!(!r24_in.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r24_in:?}");
     }
 }

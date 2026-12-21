@@ -218,4 +218,32 @@ func TestMcProfilerDirectoryAndCustomTemplate(t *testing.T) {
 	if mcsProf.Kernels[0].StallTop[0].Reason != "bank_conflict" {
 		t.Fatalf("expected bank_conflict as top stall, got %+v", mcsProf.Kernels[0].StallTop)
 	}
+
+	// Real mcProfiler PMU v2 keys -> STALL_002 / STALL_005 via Rust analyzer.
+	pmuRep, err := Run(RunConfig{
+		Backend:   BackendMcProfiler,
+		ParseFile: filepath.Join(fx, "mcprofiler_pmu_v2.json"),
+		Verifier:  client,
+	})
+	if err != nil || len(pmuRep.Kernels) != 1 {
+		t.Fatalf("mcprofiler PMU v2 Run failed: %+v err=%v", pmuRep, err)
+	}
+	pmuLevers := strings.Join(pmuRep.Kernels[0].RecommendedLevers, "\n")
+	if !strings.Contains(pmuLevers, "STALL_002") || !strings.Contains(pmuLevers, "STALL_005") {
+		t.Fatalf("expected STALL_002 and STALL_005 levers, got: %s", pmuLevers)
+	}
+
+	// mcTracer Chrome Trace JSON -> STALL_001 via Rust analyzer.
+	traceRep, err := Run(RunConfig{
+		Backend:   BackendMcProfiler,
+		ParseFile: filepath.Join(fx, "mctracer_timeline.json"),
+		Verifier:  client,
+	})
+	if err != nil || len(traceRep.Kernels) != 1 {
+		t.Fatalf("mctracer Run failed: %+v err=%v", traceRep, err)
+	}
+	traceLevers := strings.Join(traceRep.Kernels[0].RecommendedLevers, "\n")
+	if !strings.Contains(traceLevers, "STALL_001") {
+		t.Fatalf("expected STALL_001 lever from mctracer timeline, got: %s", traceLevers)
+	}
 }

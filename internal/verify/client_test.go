@@ -192,6 +192,14 @@ func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
 		t.Fatalf("unexpected CompilerDiagReport: %+v", drep)
 	}
 
+	mrep, err := c.ParseCompilerDiag("resource: 96 MT + 40 ST, WSM: 32 KiB\n.text\n__builtin_mxc_mma_16x16x16f16(b,a,c)\n", 4)
+	if err != nil {
+		t.Fatalf("ParseCompilerDiag mxcc: %v", err)
+	}
+	if mrep.MMAInstCount == nil || *mrep.MMAInstCount != 1 || mrep.MaxRegistersPerThread == nil || *mrep.MaxRegistersPerThread != 96 {
+		t.Fatalf("unexpected mxcc CompilerDiagReport: %+v", mrep)
+	}
+
 	feats := [][]float64{{1, 512}, {1, 8192}, {64, 512}, {64, 8192}}
 	lats := [][]float64{{10, 20}, {12, 30}, {50, 20}, {80, 25}}
 	rrep, err := c.FitRouterReport(feats, lats, 4, 0, "interpolate")

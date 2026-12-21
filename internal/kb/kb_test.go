@@ -41,6 +41,8 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"xcore1500 bsmcnt MACA_SMALL_PAGESIZE_ENABLE", "maca-toolchain-and-arch-tuning"},
 		{"csa hca ragged metadata graph capture", "zoo-compressed-sparse-attention-v4"},
 		{"fnuz exponent bias dp-attention", "flash-mla-split-kv-lse"},
+		{"mtreg streg shared_memeory_occupancy STALL_001", "maca-xcore-occupancy-and-stalls"},
+		{"TRAP_06 mcMalloc interleave4 block_m=8", "maca-porting-traps-and-dsl"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)

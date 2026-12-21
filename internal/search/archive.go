@@ -44,6 +44,12 @@ type Candidate struct {
 	Confirmed      *bool    `json:"confirmed,omitempty"`
 	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`
 	ConfirmReason  string   `json:"confirm_reason,omitempty"`
+	// Non-monotonic staging metadata (inspired by K-Search multi-step structural refactors).
+	Staged           bool   `json:"staged,omitempty"`
+	StagingTTL       int    `json:"staging_ttl,omitempty"`
+	StagingRemaining int    `json:"staging_remaining,omitempty"`
+	StagingReason    string `json:"staging_reason,omitempty"`
+	ResourceImproved bool   `json:"resource_improved,omitempty"`
 }
 
 func hashContent(s string) string {
@@ -304,6 +310,70 @@ func (a *Archive) GridSize() int {
 		total += len(g)
 	}
 	return total
+}
+
+// StageCandidate marks an evaluated candidate as a non-monotonic refactor staging state
+// that remains eligible as parent for ttl subsequent steps even without immediate speedup.
+func (a *Archive) StageCandidate(id string, ttl int, reason string, resourceImproved bool) bool {
+	if ttl <= 0 {
+		return false
+	}
+	c, ok := a.byID[id]
+	if !ok || c == nil {
+		return false
+	}
+	c.Staged = true
+	c.StagingTTL = ttl
+	c.StagingRemaining = ttl
+	c.StagingReason = reason
+	c.ResourceImproved = resourceImproved
+	return true
+}
+
+// PeekActiveStaged returns the most recent staged candidate with remaining TTL > 0.
+func (a *Archive) PeekActiveStaged() *Candidate {
+	for i := len(a.All) - 1; i >= 0; i-- {
+		c := a.All[i]
+		if c != nil && c.Staged && c.StagingRemaining > 0 {
+			return c
+		}
+	}
+	return nil
+}
+
+// PopActiveStaged returns the most recent active staged candidate and decrements its remaining TTL.
+func (a *Archive) PopActiveStaged() *Candidate {
+	c := a.PeekActiveStaged()
+	if c == nil {
+		return nil
+	}
+	c.StagingRemaining--
+	return c
+}
+
+// PromoteStagedParent clears remaining staging TTL on parentID when a child achieves positive gain.
+func (a *Archive) PromoteStagedParent(parentID string) bool {
+	c, ok := a.byID[parentID]
+	if !ok || c == nil || !c.Staged {
+		return false
+	}
+	wasStaged := c.Staged
+	c.StagingRemaining = 0
+	c.Staged = false
+	return wasStaged
+}
+
+// PruneExpiredStaged clears expired staged flags and returns how many were pruned.
+func (a *Archive) PruneExpiredStaged() int {
+	pruned := 0
+	for _, c := range a.All {
+		if c != nil && c.Staged && c.StagingRemaining <= 0 {
+			c.Staged = false
+			c.StagingRemaining = 0
+			pruned++
+		}
+	}
+	return pruned
 }
 
 type persistedArchive struct {

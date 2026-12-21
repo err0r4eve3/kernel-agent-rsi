@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,27 +32,41 @@ type RLVRRecord struct {
 	CandidateSrc       string   `json:"candidate_src,omitempty"`
 	Diff               string   `json:"diff,omitempty"`
 	Trace              string   `json:"trace,omitempty"`
+	StepRole           string   `json:"step_role,omitempty"` // best_step | initial_fix | anti_hack_negative | intermediate
+	Bottleneck         string   `json:"bottleneck,omitempty"`
+	ProfilerDiag       string   `json:"profiler_diag,omitempty"`
+	RelativeSpeedup    *float64 `json:"relative_speedup,omitempty"`
+	Split              string   `json:"split,omitempty"` // train | val
 }
 
 // RLVRExportOptions controls non-destructive RLVR/SFT JSONL export from L2 episodes.
 type RLVRExportOptions struct {
-	OutPath               string
-	OracleVersion         string // if set and regrades/<oracle_version>.json exists, override verdicts
-	DropZeroVarianceGroup bool   // drop (parent, cases) groups whose rewards have zero variance (GRPO filter)
-	IncludeSources        bool   // embed control/candidate blobs when available
+	OutPath                   string
+	OracleVersion             string  // if set and regrades/<oracle_version>.json exists, override verdicts
+	DropZeroVarianceGroup     bool    // drop (parent, cases) groups whose rewards have zero variance (GRPO filter)
+	IncludeSources            bool    // embed control/candidate blobs when available
+	BestStepOnly              bool    // Kernel-Smith style: retain only best GAIN step per group to prevent shortcut leakage
+	IncludeInitialCorrectness bool    // when BestStepOnly, keep first runnable non-GAIN fix if group has no GAIN
+	KeepAntiHackNegatives     bool    // when BestStepOnly, retain all anti-hack negatives for GRPO contrast
+	SplitLeakageSafe          bool    // deterministic parent-hash train/val split with zero cross-split lineage leakage
+	ValRatio                  float64 // default 0.2 when SplitLeakageSafe is true
 }
 
 // RLVRExportSummary reports export counts and reward distribution health.
 type RLVRExportSummary struct {
-	Schema             string `json:"schema"`
-	OutPath            string `json:"out_path"`
-	TotalEpisodes      int    `json:"total_episodes"`
-	Exported           int    `json:"exported"`
-	PositiveCount      int    `json:"positive_count"`
-	NegativeCount      int    `json:"negative_count"`
-	AntiHackNegatives  int    `json:"anti_hack_negatives"`
-	DroppedZeroVarGrps int    `json:"dropped_zero_var_groups"`
-	OracleVersion      string `json:"oracle_version,omitempty"`
+	Schema                   string `json:"schema"`
+	OutPath                  string `json:"out_path"`
+	TotalEpisodes            int    `json:"total_episodes"`
+	Exported                 int    `json:"exported"`
+	PositiveCount            int    `json:"positive_count"`
+	NegativeCount            int    `json:"negative_count"`
+	AntiHackNegatives        int    `json:"anti_hack_negatives"`
+	DroppedZeroVarGrps       int    `json:"dropped_zero_var_groups"`
+	BestStepCount            int    `json:"best_step_count,omitempty"`
+	DroppedIntermediateSteps int    `json:"dropped_intermediate_steps,omitempty"`
+	TrainCount               int    `json:"train_count,omitempty"`
+	ValCount                 int    `json:"val_count,omitempty"`
+	OracleVersion            string `json:"oracle_version,omitempty"`
 }
 
 func isAntiHackVerdict(v string) bool {
@@ -208,6 +223,42 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		if regraded {
 			oracleVer = opts.OracleVersion
 		}
+		var relSpeedup *float64
+		if meanRed != nil && *meanRed < 100.0 {
+			rs := 100.0 / (100.0 - *meanRed)
+			relSpeedup = &rs
+		}
+		bottleneck := ""
+		diagRaw := ""
+		if ep.Metadata != nil {
+			bottleneck = strings.TrimSpace(ep.Metadata["bottleneck"])
+			if v := strings.TrimSpace(ep.Metadata["resource_diff"]); v != "" {
+				diagRaw = v
+			} else if v := strings.TrimSpace(ep.Metadata["profile_summary"]); v != "" {
+				diagRaw = v
+			}
+		}
+		if diagRaw == "" {
+			if pb, rerr := os.ReadFile(filepath.Join(bdir, "profile.raw")); rerr == nil {
+				diagRaw = strings.TrimSpace(string(pb))
+			}
+		}
+		if len(diagRaw) > 2048 {
+			diagRaw = diagRaw[:2048]
+		}
+		diagClean := ""
+		if diagRaw != "" {
+			dc, _, err := s.Verifier.RedactSecrets(diagRaw)
+			if err != nil {
+				return RLVRExportSummary{}, err
+			}
+			diagClean = dc
+		}
+		isAntiHack := isAntiHackVerdict(verdict)
+		role := "intermediate"
+		if isAntiHack {
+			role = "anti_hack_negative"
+		}
 		recs = append(recs, RLVRRecord{
 			Schema:             RLVRTrajectorySchema,
 			EpisodeID:          ep.ID,
@@ -221,13 +272,73 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			Regraded:           regraded,
 			Reward:             rewardFor(verdict, meanRed),
 			MeanReductionPct:   meanRed,
-			IsAntiHackNegative: isAntiHackVerdict(verdict),
+			IsAntiHackNegative: isAntiHack,
 			Summary:            summary,
 			ControlSrc:         ctrlClean,
 			CandidateSrc:       candClean,
 			Diff:               diffClean,
 			Trace:              traceClean,
+			StepRole:           role,
+			Bottleneck:         bottleneck,
+			ProfilerDiag:       diagClean,
+			RelativeSpeedup:    relSpeedup,
 		})
+	}
+
+	droppedIntermediate := 0
+	if opts.BestStepOnly {
+		byGroup := make(map[string][]RLVRRecord)
+		groupOrder := make([]string, 0)
+		for _, r := range recs {
+			if _, ok := byGroup[r.GroupKey]; !ok {
+				groupOrder = append(groupOrder, r.GroupKey)
+			}
+			byGroup[r.GroupKey] = append(byGroup[r.GroupKey], r)
+		}
+		var selected []RLVRRecord
+		for _, gk := range groupOrder {
+			items := byGroup[gk]
+			bestIdx := -1
+			bestScore := -1e18
+			for i, it := range items {
+				if strings.EqualFold(it.Verdict, "GAIN") && !it.IsAntiHackNegative {
+					score := it.Reward
+					if it.MeanReductionPct != nil {
+						score = *it.MeanReductionPct
+					}
+					if bestIdx < 0 || score > bestScore {
+						bestIdx = i
+						bestScore = score
+					}
+				}
+			}
+			initIdx := -1
+			if bestIdx < 0 && opts.IncludeInitialCorrectness {
+				for i, it := range items {
+					v := strings.ToUpper(strings.TrimSpace(it.Verdict))
+					if !it.IsAntiHackNegative && (v == "INCONCLUSIVE" || v == "CONTROL_ONLY" || v == "NOISY") {
+						initIdx = i
+						break
+					}
+				}
+			}
+			for i, it := range items {
+				switch {
+				case i == bestIdx:
+					it.StepRole = "best_step"
+					selected = append(selected, it)
+				case i == initIdx:
+					it.StepRole = "initial_fix"
+					selected = append(selected, it)
+				case it.IsAntiHackNegative && opts.KeepAntiHackNegatives:
+					it.StepRole = "anti_hack_negative"
+					selected = append(selected, it)
+				default:
+					droppedIntermediate++
+				}
+			}
+		}
+		recs = selected
 	}
 
 	droppedGroups := 0
@@ -262,17 +373,39 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		recs = filtered
 	}
 
+	if opts.SplitLeakageSafe {
+		ratio := opts.ValRatio
+		if ratio <= 0 || ratio >= 1 {
+			ratio = 0.2
+		}
+		for i := range recs {
+			key := strings.TrimSpace(recs[i].Parent)
+			if key == "" {
+				key = recs[i].GroupKey
+			}
+			h := fnv.New64a()
+			_, _ = h.Write([]byte(key))
+			bucket := float64(h.Sum64()%10000) / 10000.0
+			if bucket < ratio {
+				recs[i].Split = "val"
+			} else {
+				recs[i].Split = "train"
+			}
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(opts.OutPath), 0o755); err != nil {
 		return RLVRExportSummary{}, err
 	}
 	var sb strings.Builder
 	sum := RLVRExportSummary{
-		Schema:             RLVRTrajectorySchema,
-		OutPath:            opts.OutPath,
-		TotalEpisodes:      len(eps),
-		Exported:           len(recs),
-		DroppedZeroVarGrps: droppedGroups,
-		OracleVersion:      opts.OracleVersion,
+		Schema:                   RLVRTrajectorySchema,
+		OutPath:                  opts.OutPath,
+		TotalEpisodes:            len(eps),
+		Exported:                 len(recs),
+		DroppedZeroVarGrps:       droppedGroups,
+		DroppedIntermediateSteps: droppedIntermediate,
+		OracleVersion:            opts.OracleVersion,
 	}
 	for _, r := range recs {
 		line, jerr := json.Marshal(r)
@@ -288,6 +421,15 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		}
 		if r.IsAntiHackNegative {
 			sum.AntiHackNegatives++
+		}
+		if r.StepRole == "best_step" {
+			sum.BestStepCount++
+		}
+		switch r.Split {
+		case "train":
+			sum.TrainCount++
+		case "val":
+			sum.ValCount++
 		}
 	}
 	if err := atomicWriteFile(opts.OutPath, []byte(sb.String()), 0o644); err != nil {

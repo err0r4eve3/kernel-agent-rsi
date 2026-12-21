@@ -17,8 +17,10 @@ type PlanStep struct {
 	Instruction string     `json:"instruction"`
 	TargetCases []int      `json:"target_cases,omitempty"`
 	ParamSpace  *TuneSpace `json:"param_space,omitempty"`
-	ZeroLLM     bool       `json:"zero_llm,omitempty"`
-	StopIf      string     `json:"stop_if,omitempty"`
+	ZeroLLM             bool       `json:"zero_llm,omitempty"`
+	StopIf              string     `json:"stop_if,omitempty"`
+	StagingTTL          int        `json:"staging_ttl,omitempty"`
+	ExpectResourceDelta string     `json:"expect_resource_delta,omitempty"`
 }
 
 // ExecutionPlan holds a short horizon of concrete steps plus Planner token/latency metrics.
@@ -132,6 +134,12 @@ func FormatStepInstruction(st PlanStep) string {
 	if st.StopIf != "" {
 		sb.WriteString(" | stop_if: " + strings.TrimSpace(st.StopIf))
 	}
+	if st.StagingTTL > 0 {
+		sb.WriteString(fmt.Sprintf(" | staging_ttl: %d", st.StagingTTL))
+		if strings.TrimSpace(st.ExpectResourceDelta) != "" {
+			sb.WriteString(" | expect_resource_delta: " + strings.TrimSpace(st.ExpectResourceDelta))
+		}
+	}
 	return sb.String()
 }
 
@@ -153,8 +161,8 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 		var sb strings.Builder
 		sb.WriteString(buildStableUserPrefix(req))
 		sb.WriteString(fmt.Sprintf("\n\n## Planning Turn (emit JSON execution plan with %d distinct, ordered, single-hypothesis steps)\n", horizon))
-		sb.WriteString("Do NOT emit code patches. Return ONLY JSON: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"concrete minimal edit instruction\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
-		sb.WriteString("Prefer structural algorithmic changes first, then zero-LLM param_space sweeps (set zero_llm=true). Keep each instruction concise and immediately executable.")
+		sb.WriteString("Do NOT emit code patches. Return ONLY JSON: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"concrete minimal edit instruction\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\",\"staging_ttl\":0,\"expect_resource_delta\":\"\"}],\"replan_hints\":[\"...\"]}`.\n")
+		sb.WriteString("Prefer structural algorithmic changes first, then zero-LLM param_space sweeps (set zero_llm=true). For multi-step structural refactors (e.g. lowering LDS layout before adding R=2 reuse or direct fragment load), set `staging_ttl` to 1-2 (and optional `expect_resource_delta`: lds_down|spill_down|regs_down|any_down) so a correct intermediate state survives until the follow-up step lands. Keep each instruction concise and immediately executable.")
 		if strings.TrimSpace(reviewReason) != "" {
 			sb.WriteString("\n- replan_reason: " + strings.TrimSpace(reviewReason))
 		}

@@ -53,6 +53,8 @@ type MeasureResult struct {
 	ArtifactReused      bool           `json:"artifact_reused,omitempty"`
 	CheckCached         bool           `json:"check_cached,omitempty"`
 	HarnessSHA256       string         `json:"harness_sha256,omitempty"`
+	GraphReplay         bool           `json:"graph_replay,omitempty"`
+	GraphReplayReps     int            `json:"graph_replay_reps,omitempty"`
 	// OracleOutPath points to {"expected": [...], "output": [...]} samples written by the
 	// framework-owned check harness; the funnel judges them with the Rust oracle.
 	OracleOutPath string `json:"oracle_out_path,omitempty"`

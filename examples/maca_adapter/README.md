@@ -48,6 +48,10 @@ Profile in two stages: first inspect the `mcTracer` timeline to separate host la
   --memory-root .karsi-memory
 ```
 
-## 6. Run Autonomous Slow-LLM Optimization
+## 6. Optional Warm Graph Replay (`launch_bound` Only)
+
+For small `launch_bound` shapes measured under `--timing-mode warm`, configure `bench_graph_cmd` (or `bench_graph_multi_cmd`), `graph_replay_reps` (default `20`), and `graph_replay_cases` (optional case ID allowlist) in your adapter spec. The runner injects `{graph_reps}` and sets `graph_replay: true` in `MeasureResult`. **Cold mode strictly ignores `bench_graph_cmd`** so L2/page-table cold costs are never masked.
+
+## 7. Run Autonomous Slow-LLM Optimization
 
 See [`examples/flash_mla_playbook/README.md`](../flash_mla_playbook/README.md) for connecting a slow self-hosted OpenAI-compatible SSE endpoint (`--stream --chunk-timeout 180s --prefetch 1 --batch-size 2 --disable-thinking-on-repair --enable-crossover --devices 0`).

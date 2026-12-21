@@ -85,10 +85,13 @@ type OptimizeConfig struct {
 	EnablePrefixSession *bool    `json:"enable_prefix_session,omitempty"`
 	MaxSessionTurns     int      `json:"max_session_turns,omitempty"`
 	Planner             Planner  `json:"-"`
-	PlanHorizon         int      `json:"plan_horizon,omitempty"`
-	ReplanOnGainPct     float64  `json:"replan_on_gain_pct,omitempty"`
-	ReplanAfterFailures int      `json:"replan_after_failures,omitempty"`
-	ResidentCmd         []string `json:"resident_cmd,omitempty"`
+	PlanHorizon             int      `json:"plan_horizon,omitempty"`
+	ReplanOnGainPct         float64  `json:"replan_on_gain_pct,omitempty"`
+	ReplanAfterFailures     int      `json:"replan_after_failures,omitempty"`
+	ResidentCmd             []string `json:"resident_cmd,omitempty"`
+	LockKernelSignatures    bool     `json:"lock_kernel_signatures,omitempty"`
+	DisableAntiTrivialGate  bool     `json:"disable_anti_trivial_gate,omitempty"`
+	MaxStagingRegressionPct float64  `json:"max_staging_regression_pct,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
@@ -128,6 +131,10 @@ type SlowLLMTelemetry struct {
 	ChampionConfirmed       bool    `json:"champion_confirmed"`
 	IdenticalBinarySkips    int     `json:"identical_binary_skips"`
 	ProfileRuns             int     `json:"profile_runs"`
+	LockRejects             int     `json:"lock_rejects"`
+	TrivialNoopRejects      int     `json:"trivial_noop_rejects"`
+	StagedCandidates        int     `json:"staged_candidates"`
+	StagedPromotions        int     `json:"staged_promotions"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -444,9 +451,15 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			bandit.MarkMixedAttempted(rec.MixedEpisodeID)
 		}
 		parentID := rec.ParentID
-		parentNode := arch.byID[parentID]
-		if parentNode == nil {
-			parentNode = arch.SelectParent(iter)
+		var parentNode *Candidate
+		if staged := arch.PopActiveStaged(); staged != nil {
+			parentNode = staged
+			parentID = staged.ID
+		} else {
+			parentNode = arch.byID[parentID]
+			if parentNode == nil {
+				parentNode = arch.SelectParent(iter)
+			}
 		}
 		parentBytes := ctrlRaw
 		if parentNode != nil {
@@ -588,11 +601,12 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		bestGainPct float64
 		hadValid    bool
 		hadDup      bool
+		staged      bool
 		summary     string
 		err         error
 	}
 
-	evalProposal := func(snap loopSnapshot, subIdx int, prop ProposalResponse, stepInstr string) evalOutcome {
+	evalProposal := func(snap loopSnapshot, subIdx int, prop ProposalResponse, stepInstr string, stagingTTL int, expectRes string) evalOutcome {
 		var outcome evalOutcome
 		items := []ProposalResponse{prop}
 		if len(prop.Batch) > 0 {
@@ -674,6 +688,36 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						lastErrorLines = parseLineFromErr(berr.Error())
 						diagTrace = berr.Error()
 						recordFailureDigest("syntax: " + diagTrace)
+						continue
+					}
+				}
+				// Deterministic evolve-block / locked-region / entry-signature guard (0 ms, pre-compile).
+				if lvs := patch.ValidateLockedRegions(snap.parentSource, candSrc, patch.LockPolicy{LockSignatures: cfg.LockKernelSignatures}); len(lvs) > 0 {
+					mu.Lock()
+					sum.Telemetry.LockRejects++
+					mu.Unlock()
+					lastBrokenSrc = candSrc
+					msgs := make([]string, 0, len(lvs))
+					for _, lv := range lvs {
+						msgs = append(msgs, lv.Rule+": "+lv.Message)
+					}
+					diagTrace = "locked region violation: " + strings.Join(msgs, "; ")
+					recordFailureDigest(diagTrace)
+					outcome.summary = "lock reject: " + lvs[0].Rule
+					continue
+				}
+				// Deterministic anti-trivial diff gate (comment/whitespace/rename no-op).
+				if !cfg.SkipT0 && !cfg.DisableAntiTrivialGate {
+					if tr := CheckTrivialDiff(snap.parentSource, candSrc); tr.Trivial {
+						mu.Lock()
+						sum.Telemetry.TrivialNoopRejects++
+						mu.Unlock()
+						diagTrace = fmt.Sprintf("trivial no-op rejected (%s): %s; alter memory access, tiling, control flow, or GPU primitives", tr.Reason, tr.Detail)
+						recordFailureDigest(diagTrace)
+						outcome.summary = "trivial reject: " + tr.Reason
+						if repair == 0 && cfg.MaxRepairAttempts == 0 {
+							break
+						}
 						continue
 					}
 				}
@@ -936,6 +980,23 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					Valid:           valid,
 				}
 				arch.Record(candRec, candSrc)
+				if valid && gainPct > 0 && arch.PromoteStagedParent(snap.parentID) {
+					sum.Telemetry.StagedPromotions++
+				} else if !valid && stagingTTL > 0 && isStageableVerdict(verdict) {
+					maxReg := cfg.MaxStagingRegressionPct
+					if maxReg <= 0 {
+						maxReg = 10.0
+					}
+					if gainPct >= -maxReg {
+						resOK, resImproved := checkStagingResourceExpect(srep.ResourceDiff, expectRes)
+						if resOK {
+							if arch.StageCandidate(candID, stagingTTL, verdict, resImproved) {
+								sum.Telemetry.StagedCandidates++
+								outcome.staged = true
+							}
+						}
+					}
+				}
 				bandit.Observe(fam, gainPct, valid && gainPct > 0)
 				if archPath != "" {
 					_ = arch.Save(archPath)
@@ -1256,7 +1317,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					TargetCases: tCases,
 					TuneSpace:   step.ParamSpace,
 				}
-				out := evalProposal(snap, 0, prop, stepInstr)
+				out := evalProposal(snap, 0, prop, stepInstr, step.StagingTTL, step.ExpectResourceDelta)
 				if out.err != nil {
 					return sum, out.err
 				}
@@ -1275,6 +1336,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						planQueue = nil
 						replanReason = fmt.Sprintf("breakthrough +%.2f%% delta (%.2f%% total) on %s; re-plan from new winner", deltaGain, out.bestGainPct, step.StepID)
 					}
+				} else if out.staged {
+					consecFails = 0
 				} else {
 					consecFails++
 					if consecFails >= cfg.ReplanAfterFailures {
@@ -1359,7 +1422,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			}
 
 			evalT0 := time.Now()
-			out := evalProposal(snap, 0, prop, stepInstr)
+			out := evalProposal(snap, 0, prop, stepInstr, step.StagingTTL, step.ExpectResourceDelta)
 			evalDur := time.Since(evalT0)
 			if out.err != nil {
 				if pendingPrefetch != nil {
@@ -1385,6 +1448,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					replanReason = fmt.Sprintf("breakthrough +%.2f%% delta (%.2f%% total) on %s; re-plan from new winner", deltaGain, out.bestGainPct, step.StepID)
 					needReplan = true
 				}
+			} else if out.staged {
+				consecFails = 0
 			} else {
 				consecFails++
 				if consecFails >= cfg.ReplanAfterFailures {
@@ -1522,7 +1587,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			if prevEvalDone && item.dur > waited {
 				sum.Telemetry.OverlapSavedMs += (item.dur - waited).Milliseconds()
 			}
-			if out := evalProposal(item.snap, 0, item.prop, ""); out.err != nil {
+			if out := evalProposal(item.snap, 0, item.prop, "", 0, ""); out.err != nil {
 				pcancel()
 				wg.Wait()
 				return sum, out.err
@@ -1574,7 +1639,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			if execSession != nil {
 				execSession.CommitTurn(delta, CompactAssistantJSON(prop))
 			}
-			if out := evalProposal(snap, 0, prop, ""); out.err != nil {
+			if out := evalProposal(snap, 0, prop, "", 0, ""); out.err != nil {
 				return sum, out.err
 			}
 			sum.IterationsRun++
@@ -1715,4 +1780,38 @@ func parseLineFromErr(msg string) []int {
 		}
 	}
 	return nil
+}
+
+func isStageableVerdict(verdict string) bool {
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "INCORRECT", "INCORRECT_ORACLE", "CHECK_MEASUREMENT", "COMPILE_ERROR", "REJECTED_T0", "UNCHANGED_BINARY", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
+		return false
+	default:
+		return true
+	}
+}
+
+func checkStagingResourceExpect(rd *verify.ResourceDiffReport, expect string) (ok bool, improved bool) {
+	exp := strings.ToLower(strings.TrimSpace(expect))
+	if rd == nil {
+		return true, false
+	}
+	ldsDown := rd.DeltaSmemBytes < 0
+	spillDown := rd.DeltaSpillBytes < 0
+	regsDown := rd.DeltaRegs != nil && *rd.DeltaRegs < 0
+	anyDown := ldsDown || spillDown || regsDown
+	switch exp {
+	case "":
+		return true, anyDown
+	case "lds_down":
+		return ldsDown, ldsDown
+	case "spill_down":
+		return spillDown, spillDown
+	case "regs_down":
+		return regsDown, regsDown
+	case "any_down":
+		return anyDown, anyDown
+	default:
+		return true, anyDown
+	}
 }

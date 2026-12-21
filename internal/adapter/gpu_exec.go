@@ -25,9 +25,13 @@ type CmdAdapterSpec struct {
 	CheckCmd         []string `json:"check_cmd,omitempty"`
 	CheckMultiCmd    []string `json:"check_multi_cmd,omitempty"`
 	SanitizerCmd     []string `json:"sanitizer_cmd,omitempty"`
-	BenchCmd         []string `json:"bench_cmd"`
-	BenchMultiCmd    []string `json:"bench_multi_cmd,omitempty"`
-	FlushCmd         []string `json:"flush_cmd,omitempty"`
+	BenchCmd           []string `json:"bench_cmd"`
+	BenchMultiCmd      []string `json:"bench_multi_cmd,omitempty"`
+	BenchGraphCmd      []string `json:"bench_graph_cmd,omitempty"`
+	BenchGraphMultiCmd []string `json:"bench_graph_multi_cmd,omitempty"`
+	GraphReplayReps    int      `json:"graph_replay_reps,omitempty"`
+	GraphReplayCases   []int    `json:"graph_replay_cases,omitempty"`
+	FlushCmd           []string `json:"flush_cmd,omitempty"`
 	SandboxWrapper   []string `json:"sandbox_wrapper,omitempty"`
 	RefCacheDir      string   `json:"ref_cache_dir,omitempty"`
 	StructuredErrors bool     `json:"structured_errors,omitempty"`
@@ -43,6 +47,54 @@ type CmdAdapterSpec struct {
 	// sanitizer_cmd inside every timing process. Off by default: a passing check is cached
 	// per (native binary, case, mode, seed, harness) and reused by later measure calls.
 	RecheckEveryMeasure bool `json:"recheck_every_measure,omitempty"`
+}
+
+func graphReplayReps(spec CmdAdapterSpec) int {
+	if spec.GraphReplayReps > 0 {
+		return spec.GraphReplayReps
+	}
+	return 20
+}
+
+func caseAllowedForGraphReplay(spec CmdAdapterSpec, caseID int) bool {
+	if len(spec.GraphReplayCases) == 0 {
+		return true
+	}
+	for _, id := range spec.GraphReplayCases {
+		if id == caseID {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldUseGraphReplay returns true ONLY in warm timing mode when a graph replay command
+// is configured and the case is eligible. Cold timing strictly forbids graph replay.
+func ShouldUseGraphReplay(spec CmdAdapterSpec, timingMode string, caseID int) bool {
+	if strings.ToLower(strings.TrimSpace(timingMode)) != "warm" {
+		return false
+	}
+	if len(spec.BenchGraphCmd) == 0 {
+		return false
+	}
+	return caseAllowedForGraphReplay(spec, caseID)
+}
+
+// ShouldUseGraphReplayMulti returns true ONLY in warm timing mode when a multi-case graph
+// replay command is configured and every case in the batch is eligible.
+func ShouldUseGraphReplayMulti(spec CmdAdapterSpec, timingMode string, cases []int) bool {
+	if strings.ToLower(strings.TrimSpace(timingMode)) != "warm" {
+		return false
+	}
+	if len(spec.BenchGraphMultiCmd) == 0 || len(cases) == 0 {
+		return false
+	}
+	for _, cid := range cases {
+		if !caseAllowedForGraphReplay(spec, cid) {
+			return false
+		}
+	}
+	return true
 }
 
 // compilePerCase reports whether the compile command specializes on the case ID.
@@ -563,6 +615,8 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 
 	var samplesUs []float64
 	flushes := 0
+	usedGraphReplay := false
+	usedGraphReps := 0
 	if len(spec.FlushCmd) > 0 && *timingMode == "cold" {
 		for i := 0; i < *samples; i++ {
 			fArgs := expandArgs(spec.FlushCmd, vars)
@@ -596,7 +650,18 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			samplesUs = append(samplesUs, parsed.SamplesUs[0])
 		}
 	} else {
-		bArgs := expandArgs(spec.BenchCmd, vars)
+		bVars := map[string]string{}
+		for k, v := range vars {
+			bVars[k] = v
+		}
+		benchTemplate := spec.BenchCmd
+		if ShouldUseGraphReplay(spec, *timingMode, *caseID) {
+			usedGraphReplay = true
+			usedGraphReps = graphReplayReps(spec)
+			bVars["graph_reps"] = strconv.Itoa(usedGraphReps)
+			benchTemplate = spec.BenchGraphCmd
+		}
+		bArgs := expandArgs(benchTemplate, bVars)
 		bctx, bcancel := context.WithTimeout(context.Background(), timeout)
 		bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
 		bcancel()
@@ -638,6 +703,8 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		SamplesUs:           samplesUs,
 		MedianUs:            medianFloat64(samplesUs),
 		ColdProtocol:        coldProto,
+		GraphReplay:         usedGraphReplay,
+		GraphReplayReps:     usedGraphReps,
 		EnvironmentProtocol: envProto,
 		CacheDir:            workCache,
 		CompileOK:           compileOK,
@@ -1001,7 +1068,16 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 	}
 	envProto := MakeEnvironmentProtocol(*monitorName)
 	RecordEnvironmentTelemetry(envProto, mon, "before")
-	bArgs := expandArgs(spec.BenchMultiCmd, baseVars)
+	bTemplate := spec.BenchMultiCmd
+	usedGraphReplay := false
+	usedGraphReps := 0
+	if ShouldUseGraphReplayMulti(spec, *timingMode, cases) {
+		usedGraphReplay = true
+		usedGraphReps = graphReplayReps(spec)
+		baseVars["graph_reps"] = strconv.Itoa(usedGraphReps)
+		bTemplate = spec.BenchGraphMultiCmd
+	}
+	bArgs := expandArgs(bTemplate, baseVars)
 	bctx, bcancel := context.WithTimeout(context.Background(), timeout)
 	bOut, bErr, err := runCmdWithProcessGroup(bctx, bArgs[0], bArgs[1:], env)
 	bcancel()
@@ -1052,6 +1128,8 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 			ArtifactReused:      artifactReused,
 			CheckCached:         checkCachedMap[cid],
 			HarnessSHA256:       harnessSHA,
+			GraphReplay:         usedGraphReplay,
+			GraphReplayReps:     usedGraphReps,
 		}
 	}
 	return json.NewEncoder(stdout).Encode(map[string]any{"results": results})

@@ -272,6 +272,11 @@ func cmdMemory(args []string) error {
 	keyword := fs.String("keyword", "", "filter by keyword (closed-index)")
 	closedOnly := fs.Bool("closed-only", false, "show only CLOSED_REFUTED entries")
 	ledgerTSV := fs.String("ledger", "", "optional 11-column EXPERIMENTS.tsv to merge")
+	bestStepOnly := fs.Bool("best-step-only", false, "export only the best GAIN step per group (anti-shortcut)")
+	includeInitialFix := fs.Bool("include-initial-fix", false, "include first runnable non-GAIN fix when group has no GAIN")
+	keepAntiHack := fs.Bool("keep-anti-hack", true, "retain anti-hack negatives under --best-step-only")
+	splitLeakageSafe := fs.Bool("split-leakage-safe", false, "deterministic parent-hash train/val split")
+	valRatio := fs.Float64("val-ratio", 0.2, "validation ratio for --split-leakage-safe")
 	_ = fs.Parse(args[1:])
 
 	c, err := verify.NewClient("")
@@ -376,10 +381,15 @@ func cmdMemory(args []string) error {
 			return fmt.Errorf("--file <out.jsonl> is required for memory export-rlvr")
 		}
 		sum, err := st.ExportRLVR(memory.RLVRExportOptions{
-			OutPath:               *file,
-			OracleVersion:         *oracleVer,
-			DropZeroVarianceGroup: *closedOnly,
-			IncludeSources:        true,
+			OutPath:                   *file,
+			OracleVersion:             *oracleVer,
+			DropZeroVarianceGroup:     *closedOnly,
+			IncludeSources:            true,
+			BestStepOnly:              *bestStepOnly,
+			IncludeInitialCorrectness: *includeInitialFix,
+			KeepAntiHackNegatives:     *keepAntiHack,
+			SplitLeakageSafe:          *splitLeakageSafe,
+			ValRatio:                  *valRatio,
 		})
 		if err != nil {
 			return err

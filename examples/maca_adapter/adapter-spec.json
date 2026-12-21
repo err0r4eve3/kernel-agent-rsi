@@ -1,8 +1,13 @@
 {
-  "compile_cmd": ["mxcc", "-O3", "{source}", "-o", "{artifact}"],
+  "compile_cmd": ["mxcc", "-O3", "-x", "maca", "--offload-arch=xcore1500", "{source}", "-o", "{artifact}"],
   "reference_cmd": ["./build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
   "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
   "timeout_sec": 180,
-  "isolate_env": []
+  "isolate_env": [
+    "MACA_SMALL_PAGESIZE_ENABLE=1",
+    "MACA_DEVICE_ORDER=PCI_BUS_ID",
+    "TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1",
+    "TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1"
+  ]
 }

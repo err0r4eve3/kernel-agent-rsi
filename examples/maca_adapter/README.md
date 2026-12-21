@@ -13,6 +13,7 @@ Copy `arch-spec.template.json` to a local path outside the repository (e.g. `~/l
 - **Direct public CLI**: `adapter-spec.json` (`mxcc`, `mx-smi`, `{device_index}`).
 - **Sandboxed (`bubblewrap`)**: `sandbox-bwrap.json` (adds `--unshare-net`, read-only root, writable cache dir, and `structured_errors: true`).
 - **Remote GPU over SSH**: set `KARSI_SSH_HOST`, `KARSI_REMOTE_DIR`, `KARSI_REMOTE_SPEC`, and pass `--adapter-cmd '["./examples/maca_adapter/remote-ssh-worker.sh"]'`.
+- **Architecture target & runtime env defaults**: Templates default to `-x maca --offload-arch=xcore1500` for C600 (XCORE 1.5, native FP8). On C500/C550 (XCORE 1.0), switch to `--offload-arch=xcore1000` and use W8A8/W4A8 instead of FP8. Four runtime env vars are pre-populated in `isolate_env`: `MACA_SMALL_PAGESIZE_ENABLE=1`, `MACA_DEVICE_ORDER=PCI_BUS_ID`, `TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1`, and `TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1`. For launch-bound kernels, optionally test `MACA_GRAPH_LAUNCH_MODE=1` and re-verify numerical accuracy.
 
 ## 3. Lint for 64-Lane Wavefront Portability (`KP11–KP14`)
 
@@ -35,6 +36,8 @@ Set `"language": "maca"` and `"target_warp_size": 64` in your policy JSON to fla
 ```
 
 ## 5. Capture or Parse `mcprofiler` Reports
+
+Profile in two stages: first inspect the `mcTracer` timeline to separate host launch gaps from device kernel execution, then run `mcProfiler` (`perf_exec`) for HBM/L2/LDS/scheduler counters.
 
 ```bash
 # Offline zero-GPU analysis (emits fixed-window Total Cycles warning + stall-reason levers)

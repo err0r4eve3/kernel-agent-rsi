@@ -27,3 +27,35 @@ func TestKBLoadSearchAndList(t *testing.T) {
 		t.Fatalf("expected swizzle first hit, got %+v", hits2)
 	}
 }
+
+func TestRepoKBCardsLoadAndSearch(t *testing.T) {
+	kbDir := filepath.Join("..", "..", "kb")
+	st, err := Load(kbDir)
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", kbDir, err)
+	}
+	cases := []struct {
+		query  string
+		wantID string
+	}{
+		{"xcore1500 bsmcnt MACA_SMALL_PAGESIZE_ENABLE", "maca-toolchain-and-arch-tuning"},
+		{"csa hca ragged metadata graph capture", "zoo-compressed-sparse-attention-v4"},
+		{"fnuz exponent bias dp-attention", "flash-mla-split-kv-lse"},
+	}
+	for _, tc := range cases {
+		hits := st.Search(tc.query, 3)
+		if len(hits) == 0 {
+			t.Fatalf("query %q returned no hits", tc.query)
+		}
+		found := false
+		for _, h := range hits {
+			if h.ID == tc.wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("query %q expected %q in top 3 hits, got %+v", tc.query, tc.wantID, hits)
+		}
+	}
+}

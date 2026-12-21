@@ -83,3 +83,12 @@ Anything faster than `floor_us * (1 - tolerance)` is flagged `SUSPICIOUS_TOO_FAS
 ## 7. Optional Pre-GPU UQ Pruning & Routing
 
 When GPU budget is tight, optional stdlib primitives in `kernel_agent_rsi/pruning.py` and `kernel_agent_rsi/routing.py` sit between static preflight and paired benchmarking: feedback-isolated elite context (`EliteArchiveContext`), monotone Conformal Risk Control (`ConformalRiskCalibrator`), anytime-valid drift monitoring (`BettingEProcessMonitor`), paired multi-shape early stopping (`ShapeEarlyStopper`), and budgeted dispatch routing (`fit_router`). See [docs/uq-pruning.md](uq-pruning.md) for guarantees and assumptions.
+
+## 8. Go + Rust Control Plane, 3-Layer Memory & RSI-Lint Loop (v0.2)
+
+For weak/fast agent models that frequently skip prose rules, v0.2 adds a zero-CGO Go control plane (`cmd/kernel-agent-rsi`, `internal/*`) coupled via versioned JSON-lines IPC (`karsi-ipc/v1`) to a deterministic Rust core (`crates/karsi-core` -> `karsi-verify`):
+
+- **Rust `karsi-verify`**: 7-state verdict engine + `regrade_diff`, two-sided Variant Zoo oracle (`quantile_error_check`, `cosine_and_scale_check`, `kl_divergence`, `byte_floor_check`, `roofline_check`), pure-Rust UQ primitives, rule-based `redact_secrets`, and unified mechanical linter (`KP01–KP07` kernel preflight, `ML01–ML10` memory write gate, `LL01–LL05` ledger lint).
+- **Go `internal/memory`**: file-truth 3-layer store — L2 immutable append-only `episodes/episodes.jsonl` (+ snapshots & SHA-256), L1 `notes/*.md` (writes strictly gated by Rust `memlint`), L0 `index.md` (budget & dead-link checked), rebuildable pure-Go BM25 inverted index (`recall` attaches verbatim L2 excerpts), and non-destructive `regrade`.
+- **Go `internal/funnel` + `internal/queue` + `internal/mcp`**: `T0 -> T1 (baseline cache + ShapeEarlyStopper) -> T2 (fresh isolated ABBA/BAAB)` funnel, POSIX `flock` single-GPU FIFO queue (at most 1 `RUNNING` job), thin `adapters/python/adapter_bridge.py` boundary, and low-entropy stdio MCP server.
+- **Go `internal/rsi`**: monotonic rule-to-enforcer registry (`guard > lint > gate > prose`), offline `dream` staging with unified diff, `rsi gate` running 3-arm replay (`baseline`, `candidate`, `no_memory`) strictly **outside `$HOME`**, and `apply`/`rollback` backups.

@@ -20,7 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "dist", "build", "scratch"}
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "dist", "build", "scratch", "target", "bin"}
 SKIP_FILES = {"leak_check.py", "test_leak_check.py"}
 
 GENERIC_RULES: list[tuple[str, re.Pattern[str]]] = [

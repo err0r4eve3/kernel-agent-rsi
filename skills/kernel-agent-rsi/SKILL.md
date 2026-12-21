@@ -39,3 +39,10 @@ Query `EXPERIMENTS.tsv` via `kernel-agent-rsi closed-index` or grep a single exp
 - Never relax evaluator thresholds or skip checks without explicit human approval.
 - Never put credentials, SSH passwords, or tokens in prompts, logs, or committed files.
 - Before claiming a speedup on attention/reduction kernels, run multi-scale input-dependence probes, `NaN`-poisoned same-address checks, and `kernel-agent-rsi oracle-selftest`.
+
+## v0.2 Go + Rust Core, 3-Layer Memory & RSI-Lint
+
+- Run `karsi-verify selftest` after updating oracle, lint, or verdict rules (verifies Variant Zoo legal 100% pass / illegal 100% kill and `KP01–KP07`, `ML01–ML10`, `LL01–LL05`).
+- Prefer `kernel-agent-rsi screen` (`T0 lint -> T1 cached + ShapeEarlyStopper -> T2 fresh isolated ABBA/BAAB`) and `kernel-agent-rsi queue` (single-GPU FIFO `flock`) when iterating fast.
+- Store raw experiment truth in L2 `episodes/` (`memory append` / automatic via `screen --memory-root`), write derived tips to L1 `notes/` (`memory note`, gated by Rust `memlint`), keep L0 `index.md` compact (`memory l0`), and query via `memory recall` to retrieve verbatim L2 excerpts.
+- Run `rsi dream` -> `rsi gate` (outside `$HOME` with `no_memory` control arm) -> `rsi apply` / `rsi rollback` for memory or rule updates; promote any prose rule that fails twice up the ladder (`prose -> gate -> lint -> guard`).

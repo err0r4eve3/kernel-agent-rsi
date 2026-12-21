@@ -1,0 +1,437 @@
+package verify
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+)
+
+const IPCSchema = "karsi-ipc/v1"
+
+// Client talks to the Rust `karsi-verify` binary over versioned JSON-lines IPC.
+// No CGO is used; the subprocess is kept warm and restarted cleanly on EOF.
+type Client struct {
+	binPath string
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  *bufio.Reader
+	stderr  bytes.Buffer
+	nextID  atomic.Uint64
+}
+
+// DiscoverBinary locates `karsi-verify` from env, repo target/bin paths, or PATH.
+func DiscoverBinary(explicit string) (string, error) {
+	if explicit != "" {
+		if info, err := os.Stat(explicit); err == nil && !info.IsDir() {
+			return explicit, nil
+		}
+		return "", fmt.Errorf("karsi-verify binary not found at %q", explicit)
+	}
+	if env := os.Getenv("KARSI_VERIFY_BIN"); env != "" {
+		if info, err := os.Stat(env); err == nil && !info.IsDir() {
+			return env, nil
+		}
+		return "", fmt.Errorf("KARSI_VERIFY_BIN not found at %q", env)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for {
+			for _, rel := range []string{
+				filepath.Join("target", "release", "karsi-verify"),
+				filepath.Join("target", "debug", "karsi-verify"),
+				filepath.Join("bin", "karsi-verify"),
+			} {
+				cand := filepath.Join(dir, rel)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					return cand, nil
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if p, err := exec.LookPath("karsi-verify"); err == nil {
+		return p, nil
+	}
+	return "", errors.New("karsi-verify binary not found (build with `cargo build --bin karsi-verify` or set KARSI_VERIFY_BIN)")
+}
+
+// NewClient constructs a lazy IPC client bound to the given binary (or auto-discovered).
+func NewClient(binPath string) (*Client, error) {
+	resolved, err := DiscoverBinary(binPath)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{binPath: resolved}, nil
+}
+
+// BinPath returns the resolved path to `karsi-verify`.
+func (c *Client) BinPath() string { return c.binPath }
+
+func (c *Client) ensureLocked() error {
+	if c.cmd != nil && c.stdin != nil && c.stdout != nil {
+		return nil
+	}
+	c.stderr.Reset()
+	cmd := exec.Command(c.binPath, "ipc")
+	cmd.Stderr = &c.stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return err
+	}
+	c.cmd = cmd
+	c.stdin = stdin
+	c.stdout = bufio.NewReaderSize(stdout, 1<<20)
+	return nil
+}
+
+func (c *Client) resetLocked() {
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+		c.stdin = nil
+	}
+	if c.cmd != nil {
+		_ = c.cmd.Wait()
+		c.cmd = nil
+	}
+	c.stdout = nil
+}
+
+// Close terminates the underlying IPC worker process if running.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetLocked()
+	return nil
+}
+
+type ipcRequest struct {
+	Schema  string `json:"schema"`
+	ID      uint64 `json:"id"`
+	Op      string `json:"op"`
+	Payload any    `json:"payload"`
+}
+
+type ipcResponse struct {
+	Schema string          `json:"schema"`
+	ID     uint64          `json:"id"`
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// Call sends a single JSON-lines request to `karsi-verify ipc` and decodes `result` into `out`.
+func (c *Client) Call(op string, payload any, out any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	req := ipcRequest{
+		Schema:  IPCSchema,
+		ID:      c.nextID.Add(1),
+		Op:      op,
+		Payload: payload,
+	}
+	line, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+
+	var respLine []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := c.ensureLocked(); err != nil {
+			return err
+		}
+		if _, err := c.stdin.Write(line); err != nil {
+			c.resetLocked()
+			if attempt == 1 {
+				return fmt.Errorf("karsi-verify write failed for %s: %w", op, err)
+			}
+			continue
+		}
+		respLine, err = c.stdout.ReadBytes('\n')
+		if err != nil {
+			stderr := c.stderr.String()
+			c.resetLocked()
+			if attempt == 1 {
+				return fmt.Errorf("karsi-verify read failed for %s: %w (stderr=%s)", op, err, stderr)
+			}
+			continue
+		}
+		break
+	}
+
+	var resp ipcResponse
+	if err := json.Unmarshal(respLine, &resp); err != nil {
+		return fmt.Errorf("karsi-verify invalid response for %s: %w", op, err)
+	}
+	if !resp.OK {
+		return fmt.Errorf("karsi-verify %s error: %s", op, resp.Error)
+	}
+	if out != nil && len(resp.Result) > 0 {
+		if err := json.Unmarshal(resp.Result, out); err != nil {
+			return fmt.Errorf("karsi-verify decode %s result: %w", op, err)
+		}
+	}
+	return nil
+}
+
+// --- Shared typed payloads ---
+
+type LintDiagnostic struct {
+	RuleID   string `json:"rule_id"`
+	Severity string `json:"severity"`
+	Line     int    `json:"line"`
+	Message  string `json:"message"`
+	Excerpt  string `json:"excerpt"`
+}
+
+type LintReport struct {
+	Domain       string           `json:"domain"`
+	Passed       bool             `json:"passed"`
+	ErrorCount   int              `json:"error_count"`
+	WarningCount int              `json:"warning_count"`
+	Diagnostics  []LintDiagnostic `json:"diagnostics"`
+}
+
+type PreflightPolicy struct {
+	BannedImports         []string `json:"banned_imports,omitempty"`
+	BannedAttrs           []string `json:"banned_attrs,omitempty"`
+	BannedPrivateAttrs    *bool    `json:"banned_private_attrs,omitempty"`
+	BannedDottedAttrs     []string `json:"banned_dotted_attrs,omitempty"`
+	ForbidClasses         bool     `json:"forbid_classes,omitempty"`
+	BannedCalls           []string `json:"banned_calls,omitempty"`
+	BannedSubstrings      []string `json:"banned_substrings,omitempty"`
+	AllowPrivateAttrNames []string `json:"allow_private_attr_names,omitempty"`
+}
+
+type MemoryLintConfig struct {
+	KnownEpisodeIDs   []string `json:"known_episode_ids,omitempty"`
+	EndpointAllowlist []string `json:"endpoint_allowlist,omitempty"`
+	IsL0Index         bool     `json:"is_l0_index,omitempty"`
+	L0MaxLines        int      `json:"l0_max_lines,omitempty"`
+	L0MaxBytes        int      `json:"l0_max_bytes,omitempty"`
+	ExistingNoteFiles []string `json:"existing_note_files,omitempty"`
+	StrictSources     bool     `json:"strict_sources,omitempty"`
+}
+
+type VerdictOptions struct {
+	FloorPct            float64 `json:"floor_pct,omitempty"`
+	SigmaMult           float64 `json:"sigma_mult,omitempty"`
+	MinPairs            int     `json:"min_pairs,omitempty"`
+	ExpectedFlushBytes  *int64  `json:"expected_flush_bytes,omitempty"`
+	AllowIdenticalCases []any   `json:"allow_identical_cases,omitempty"`
+}
+
+type VerdictResult struct {
+	Case              any       `json:"case"`
+	Verdict           string    `json:"verdict"`
+	MeanReductionPct  *float64  `json:"mean_reduction_pct"`
+	MarginPct         *float64  `json:"margin_pct"`
+	NPairs            int       `json:"n_pairs"`
+	ControlUs         *float64  `json:"control_us"`
+	CandidateUs       *float64  `json:"candidate_us"`
+	Reasons           []string  `json:"reasons"`
+	PairReductionsPct []float64 `json:"pair_reductions_pct"`
+}
+
+type VerdictResponse struct {
+	Verdicts []VerdictResult `json:"verdicts"`
+	ExitCode int             `json:"exit_code"`
+}
+
+type VerdictTransition struct {
+	Key string `json:"key"`
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
+type RegradeReport struct {
+	WasPassNowFail     []VerdictTransition `json:"was_pass_now_fail"`
+	WasFailNowPass     []VerdictTransition `json:"was_fail_now_pass"`
+	Unchanged          []string            `json:"unchanged"`
+	OnlyInOld          []string            `json:"only_in_old"`
+	OnlyInNew          []string            `json:"only_in_new"`
+	RelaxationDetected bool                `json:"relaxation_detected"`
+}
+
+type EarlyStopResult struct {
+	Stopped bool `json:"stopped"`
+	StopAt  *int `json:"stop_at"`
+}
+
+type ByteFloorResult struct {
+	Status       string  `json:"status"`
+	MeasuredUs   float64 `json:"measured_us"`
+	TransferUs   float64 `json:"transfer_us"`
+	LaunchFloor  float64 `json:"launch_floor_us"`
+	FloorUs      float64 `json:"floor_us"`
+	ThresholdUs  float64 `json:"threshold_us"`
+	RatioToFloor float64 `json:"ratio_to_floor"`
+	Suspicious   bool    `json:"suspicious"`
+}
+
+type RooflineResult struct {
+	MeasuredUs          float64 `json:"measured_us"`
+	ArithmeticIntensity float64 `json:"arithmetic_intensity"`
+	ComputeUs           float64 `json:"compute_us"`
+	MemoryUs            float64 `json:"memory_us"`
+	IdealUs             float64 `json:"ideal_us"`
+	RooflinePct         float64 `json:"roofline_pct"`
+	Bound               string  `json:"bound"`
+	Suspicious          bool    `json:"suspicious"`
+}
+
+// --- Typed RPC methods ---
+
+func (c *Client) Selftest() (map[string]any, error) {
+	var out map[string]any
+	err := c.Call("selftest", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) Verdict(rows any, opts VerdictOptions) (VerdictResponse, error) {
+	var out VerdictResponse
+	err := c.Call("verdict", map[string]any{"rows": rows, "options": opts}, &out)
+	return out, err
+}
+
+func (c *Client) RegradeDiff(oldMap, newMap map[string]string) (RegradeReport, error) {
+	var out RegradeReport
+	err := c.Call("regrade_diff", map[string]any{"old": oldMap, "new": newMap}, &out)
+	return out, err
+}
+
+func (c *Client) LintKernel(source string, policy *PreflightPolicy) (LintReport, error) {
+	payload := map[string]any{"source": source}
+	if policy != nil {
+		payload["policy"] = policy
+	}
+	var out LintReport
+	err := c.Call("lint_kernel", payload, &out)
+	return out, err
+}
+
+func (c *Client) LintMemory(content string, cfg MemoryLintConfig) (LintReport, error) {
+	var out LintReport
+	err := c.Call("lint_memory", map[string]any{"content": content, "config": cfg}, &out)
+	return out, err
+}
+
+func (c *Client) LintLedger(content string, maxDecisionLen, maxCorrectnessLen int) (LintReport, error) {
+	if maxDecisionLen <= 0 {
+		maxDecisionLen = 40
+	}
+	if maxCorrectnessLen <= 0 {
+		maxCorrectnessLen = 64
+	}
+	var out LintReport
+	err := c.Call("lint_ledger", map[string]any{
+		"content":             content,
+		"max_decision_len":    maxDecisionLen,
+		"max_correctness_len": maxCorrectnessLen,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) RedactSecrets(text string) (string, int, error) {
+	var out struct {
+		Text          string `json:"text"`
+		RedactedCount int    `json:"redacted_count"`
+	}
+	err := c.Call("redact_secrets", map[string]any{"text": text}, &out)
+	return out.Text, out.RedactedCount, err
+}
+
+func (c *Client) EarlyStop(lambda *float64, kMin int, delta float64, rule string, incumbentMean *float64, pairs [][2]*float64) (EarlyStopResult, error) {
+	if rule == "" {
+		rule = "t"
+	}
+	if kMin < 2 {
+		kMin = 3
+	}
+	var out EarlyStopResult
+	err := c.Call("early_stop", map[string]any{
+		"lambda":         lambda,
+		"k_min":          kMin,
+		"delta":          delta,
+		"rule":           rule,
+		"incumbent_mean": incumbentMean,
+		"pairs":          pairs,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) CalibrateCRC(losses [][]float64, alpha float64, useMix bool, seed uint64) (map[string]any, error) {
+	var out map[string]any
+	err := c.Call("calibrate_crc", map[string]any{
+		"losses":  losses,
+		"alpha":   alpha,
+		"use_mix": useMix,
+		"seed":    seed,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) ByteFloor(measuredUs float64, requiredBytes uint64, bandwidthGbps, launchUs, tolerance float64) (ByteFloorResult, error) {
+	var out ByteFloorResult
+	err := c.Call("byte_floor", map[string]any{
+		"measured_us":         measuredUs,
+		"required_bytes":      requiredBytes,
+		"copy_bandwidth_gbps": bandwidthGbps,
+		"launch_floor_us":     launchUs,
+		"tolerance":           tolerance,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) Roofline(measuredUs, flops, bytesVal, peakGflops, bandwidthGbps, launchUs float64) (RooflineResult, error) {
+	var out RooflineResult
+	err := c.Call("roofline", map[string]any{
+		"measured_us":    measuredUs,
+		"flops":          flops,
+		"bytes":          bytesVal,
+		"peak_gflops":    peakGflops,
+		"bandwidth_gbps": bandwidthGbps,
+		"launch_us":      launchUs,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) ZooAudit(expected []float64, variants any, config any) (map[string]any, error) {
+	payload := map[string]any{
+		"expected": expected,
+		"variants": variants,
+	}
+	if config != nil {
+		payload["config"] = config
+	}
+	var out map[string]any
+	err := c.Call("zoo_audit", payload, &out)
+	return out, err
+}

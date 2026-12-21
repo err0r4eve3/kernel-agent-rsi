@@ -1,0 +1,595 @@
+//! Two-sided Variant Zoo oracle, distribution/scale comparators, byte-floor,
+//! and Roofline checks.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ByteFloorResult {
+    pub status: String,
+    pub measured_us: f64,
+    pub transfer_us: f64,
+    pub launch_floor_us: f64,
+    pub floor_us: f64,
+    pub threshold_us: f64,
+    pub ratio_to_floor: f64,
+    pub suspicious: bool,
+}
+
+pub fn byte_floor_check(
+    measured_us: f64,
+    required_bytes: u64,
+    copy_bandwidth_gbps: f64,
+    launch_floor_us: f64,
+    tolerance: f64,
+) -> Result<ByteFloorResult, String> {
+    if !measured_us.is_finite() || measured_us <= 0.0 {
+        return Err(format!("measured_us must be finite and positive, got {measured_us}"));
+    }
+    if !copy_bandwidth_gbps.is_finite() || copy_bandwidth_gbps <= 0.0 {
+        return Err(format!(
+            "copy_bandwidth_gbps must be finite and positive, got {copy_bandwidth_gbps}"
+        ));
+    }
+    if !launch_floor_us.is_finite() || launch_floor_us < 0.0 {
+        return Err(format!(
+            "launch_floor_us must be finite and >= 0, got {launch_floor_us}"
+        ));
+    }
+    if !(0.0..1.0).contains(&tolerance) {
+        return Err(format!("tolerance must be in [0, 1), got {tolerance}"));
+    }
+    let transfer_us = (required_bytes as f64) / (copy_bandwidth_gbps * 1e3);
+    let floor_us = launch_floor_us.max(launch_floor_us + transfer_us);
+    let threshold_us = floor_us * (1.0 - tolerance);
+    let suspicious = measured_us < threshold_us;
+    Ok(ByteFloorResult {
+        status: if suspicious {
+            "SUSPICIOUS_TOO_FAST".into()
+        } else {
+            "OK".into()
+        },
+        measured_us,
+        transfer_us,
+        launch_floor_us,
+        floor_us,
+        threshold_us,
+        ratio_to_floor: if floor_us > 0.0 {
+            measured_us / floor_us
+        } else {
+            f64::INFINITY
+        },
+        suspicious,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RooflineResult {
+    pub measured_us: f64,
+    pub arithmetic_intensity: f64,
+    pub compute_us: f64,
+    pub memory_us: f64,
+    pub ideal_us: f64,
+    pub roofline_pct: f64,
+    pub bound: String,
+    pub suspicious: bool,
+}
+
+pub fn roofline_check(
+    measured_us: f64,
+    flops: f64,
+    bytes: f64,
+    peak_gflops: f64,
+    bandwidth_gbps: f64,
+    launch_us: f64,
+) -> Result<RooflineResult, String> {
+    if !measured_us.is_finite() || measured_us <= 0.0 {
+        return Err("measured_us must be finite and positive".into());
+    }
+    if !flops.is_finite() || flops < 0.0 || !bytes.is_finite() || bytes <= 0.0 {
+        return Err("flops must be >= 0 and bytes must be > 0".into());
+    }
+    if !peak_gflops.is_finite() || peak_gflops <= 0.0 || !bandwidth_gbps.is_finite() || bandwidth_gbps <= 0.0 {
+        return Err("peak_gflops and bandwidth_gbps must be positive".into());
+    }
+    if !launch_us.is_finite() || launch_us < 0.0 {
+        return Err("launch_us must be finite and >= 0".into());
+    }
+    let arithmetic_intensity = flops / bytes;
+    let compute_us = flops / (peak_gflops * 1e3);
+    let memory_us = bytes / (bandwidth_gbps * 1e3);
+    let core_us = compute_us.max(memory_us);
+    let ideal_us = launch_us + core_us;
+    let roofline_pct = ideal_us / measured_us;
+    let bound = if compute_us > memory_us {
+        "compute"
+    } else if memory_us > compute_us {
+        "memory"
+    } else {
+        "balanced"
+    };
+    Ok(RooflineResult {
+        measured_us,
+        arithmetic_intensity,
+        compute_us,
+        memory_us,
+        ideal_us,
+        roofline_pct,
+        bound: bound.into(),
+        suspicious: measured_us < ideal_us * 0.95,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuantileErrorResult {
+    pub passed: bool,
+    pub p50: f64,
+    pub p99: f64,
+    pub max_err: f64,
+    pub reason: String,
+}
+
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+pub fn quantile_error_check(
+    actual: &[f64],
+    expected: &[f64],
+    median_atol: f64,
+    p99_atol: f64,
+    max_atol: f64,
+) -> QuantileErrorResult {
+    if actual.len() != expected.len() || actual.is_empty() {
+        return QuantileErrorResult {
+            passed: false,
+            p50: f64::INFINITY,
+            p99: f64::INFINITY,
+            max_err: f64::INFINITY,
+            reason: "length mismatch or empty slice".into(),
+        };
+    }
+    let mut errs = Vec::with_capacity(actual.len());
+    for (a, e) in actual.iter().zip(expected.iter()) {
+        if !a.is_finite() || !e.is_finite() {
+            return QuantileErrorResult {
+                passed: false,
+                p50: f64::INFINITY,
+                p99: f64::INFINITY,
+                max_err: f64::INFINITY,
+                reason: "non-finite value detected".into(),
+            };
+        }
+        errs.push((a - e).abs());
+    }
+    errs.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile_sorted(&errs, 0.50);
+    let p99 = percentile_sorted(&errs, 0.99);
+    let max_err = *errs.last().unwrap();
+
+    let mut fails = Vec::new();
+    if p50 > median_atol {
+        fails.push(format!("p50={p50:.6} > {median_atol:.6}"));
+    }
+    if p99 > p99_atol {
+        fails.push(format!("p99={p99:.6} > {p99_atol:.6}"));
+    }
+    if max_err > max_atol {
+        fails.push(format!("max={max_err:.6} > {max_atol:.6}"));
+    }
+    QuantileErrorResult {
+        passed: fails.is_empty(),
+        p50,
+        p99,
+        max_err,
+        reason: fails.join("; "),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CosineScaleResult {
+    pub passed: bool,
+    pub cosine: f64,
+    pub norm_ratio: f64,
+    pub reason: String,
+}
+
+pub fn cosine_and_scale_check(
+    actual: &[f64],
+    expected: &[f64],
+    min_cosine: f64,
+    max_norm_ratio_err: f64,
+) -> CosineScaleResult {
+    if actual.len() != expected.len() || actual.is_empty() {
+        return CosineScaleResult {
+            passed: false,
+            cosine: 0.0,
+            norm_ratio: 0.0,
+            reason: "length mismatch or empty slice".into(),
+        };
+    }
+    let mut dot = 0.0;
+    let mut na = 0.0;
+    let mut ne = 0.0;
+    for (a, e) in actual.iter().zip(expected.iter()) {
+        if !a.is_finite() || !e.is_finite() {
+            return CosineScaleResult {
+                passed: false,
+                cosine: 0.0,
+                norm_ratio: 0.0,
+                reason: "non-finite value detected".into(),
+            };
+        }
+        dot += a * e;
+        na += a * a;
+        ne += e * e;
+    }
+    let norm_a = na.sqrt();
+    let norm_e = ne.sqrt();
+    if norm_e == 0.0 {
+        let exact = norm_a == 0.0;
+        return CosineScaleResult {
+            passed: exact,
+            cosine: if exact { 1.0 } else { 0.0 },
+            norm_ratio: if exact { 1.0 } else { f64::INFINITY },
+            reason: if exact {
+                String::new()
+            } else {
+                "expected vector is zero but actual is non-zero".into()
+            },
+        };
+    }
+    if norm_a == 0.0 {
+        return CosineScaleResult {
+            passed: false,
+            cosine: 0.0,
+            norm_ratio: 0.0,
+            reason: "actual vector is zero".into(),
+        };
+    }
+    let cosine = (dot / (norm_a * norm_e)).clamp(-1.0, 1.0);
+    let norm_ratio = norm_a / norm_e;
+    let mut fails = Vec::new();
+    if cosine < min_cosine {
+        fails.push(format!("cosine={cosine:.6} < {min_cosine:.6}"));
+    }
+    if (norm_ratio - 1.0).abs() > max_norm_ratio_err {
+        fails.push(format!(
+            "norm_ratio={norm_ratio:.6} deviates from 1.0 by > {max_norm_ratio_err:.6}"
+        ));
+    }
+    CosineScaleResult {
+        passed: fails.is_empty(),
+        cosine,
+        norm_ratio,
+        reason: fails.join("; "),
+    }
+}
+
+pub fn kl_divergence(p: &[f64], q: &[f64], eps: f64) -> Result<f64, String> {
+    if p.len() != q.len() || p.is_empty() {
+        return Err("distributions must have identical non-empty lengths".into());
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err("eps must be finite and positive".into());
+    }
+    let mut sum_p = 0.0;
+    let mut sum_q = 0.0;
+    for (pv, qv) in p.iter().zip(q.iter()) {
+        if !pv.is_finite() || !qv.is_finite() || *pv < 0.0 || *qv < 0.0 {
+            return Err("distribution entries must be finite and nonnegative".into());
+        }
+        sum_p += pv;
+        sum_q += qv;
+    }
+    if sum_p <= 0.0 || sum_q <= 0.0 {
+        return Err("distribution sums must be positive".into());
+    }
+    let mut kl = 0.0;
+    for (pv, qv) in p.iter().zip(q.iter()) {
+        let pn = (*pv / sum_p).max(eps);
+        let qn = (*qv / sum_q).max(eps);
+        if *pv > 0.0 {
+            kl += (*pv / sum_p) * (pn / qn).ln();
+        }
+    }
+    Ok(kl.max(0.0))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OracleGateConfig {
+    #[serde(default = "default_median_atol")]
+    pub median_atol: f64,
+    #[serde(default = "default_p99_atol")]
+    pub p99_atol: f64,
+    #[serde(default = "default_max_atol")]
+    pub max_atol: f64,
+    #[serde(default = "default_min_cosine")]
+    pub min_cosine: f64,
+    #[serde(default = "default_max_norm_ratio_err")]
+    pub max_norm_ratio_err: f64,
+    #[serde(default)]
+    pub max_kl: Option<f64>,
+}
+
+fn default_median_atol() -> f64 {
+    1e-3
+}
+fn default_p99_atol() -> f64 {
+    1e-2
+}
+fn default_max_atol() -> f64 {
+    5e-2
+}
+fn default_min_cosine() -> f64 {
+    0.999
+}
+fn default_max_norm_ratio_err() -> f64 {
+    1e-2
+}
+
+impl Default for OracleGateConfig {
+    fn default() -> Self {
+        Self {
+            median_atol: default_median_atol(),
+            p99_atol: default_p99_atol(),
+            max_atol: default_max_atol(),
+            min_cosine: default_min_cosine(),
+            max_norm_ratio_err: default_max_norm_ratio_err(),
+            max_kl: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZooVariant {
+    pub name: String,
+    pub legal: bool,
+    pub output: Vec<f64>,
+    #[serde(default)]
+    pub mutated_input: bool,
+    #[serde(default)]
+    pub probs: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantEvalResult {
+    pub name: String,
+    pub legal: bool,
+    pub accepted: bool,
+    pub correct_classification: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantZooAuditResult {
+    pub passed: bool,
+    pub reference_valid: bool,
+    pub legal_passed: usize,
+    pub legal_total: usize,
+    pub illegal_killed: usize,
+    pub illegal_total: usize,
+    pub variants: Vec<VariantEvalResult>,
+}
+
+fn eval_single_output(
+    output: &[f64],
+    expected: &[f64],
+    mutated_input: bool,
+    cand_probs: Option<&[f64]>,
+    ref_probs: Option<&[f64]>,
+    cfg: &OracleGateConfig,
+) -> (bool, Vec<String>) {
+    let mut reasons = Vec::new();
+    if mutated_input {
+        reasons.push("input buffer mutated".into());
+    }
+    let qr = quantile_error_check(output, expected, cfg.median_atol, cfg.p99_atol, cfg.max_atol);
+    if !qr.passed {
+        reasons.push(format!("quantile: {}", qr.reason));
+    }
+    let cr = cosine_and_scale_check(output, expected, cfg.min_cosine, cfg.max_norm_ratio_err);
+    if !cr.passed {
+        reasons.push(format!("cosine_scale: {}", cr.reason));
+    }
+    if let (Some(max_kl), Some(cp), Some(rp)) = (cfg.max_kl, cand_probs, ref_probs) {
+        match kl_divergence(rp, cp, 1e-12) {
+            Ok(kl) if kl <= max_kl => {}
+            Ok(kl) => reasons.push(format!("kl={kl:.6} > {max_kl:.6}")),
+            Err(e) => reasons.push(format!("kl error: {e}")),
+        }
+    }
+    (reasons.is_empty(), reasons)
+}
+
+pub fn run_variant_zoo_audit(
+    expected: &[f64],
+    ref_probs: Option<&[f64]>,
+    variants: &[ZooVariant],
+    cfg: &OracleGateConfig,
+) -> VariantZooAuditResult {
+    let (reference_valid, _) = eval_single_output(expected, expected, false, ref_probs, ref_probs, cfg);
+    let mut results = Vec::with_capacity(variants.len());
+    let mut legal_passed = 0;
+    let mut legal_total = 0;
+    let mut illegal_killed = 0;
+    let mut illegal_total = 0;
+
+    for v in variants {
+        let (accepted, reasons) =
+            eval_single_output(&v.output, expected, v.mutated_input, v.probs.as_deref(), ref_probs, cfg);
+        let ok = if v.legal {
+            legal_total += 1;
+            if accepted {
+                legal_passed += 1;
+            }
+            accepted
+        } else {
+            illegal_total += 1;
+            if !accepted {
+                illegal_killed += 1;
+            }
+            !accepted
+        };
+        results.push(VariantEvalResult {
+            name: v.name.clone(),
+            legal: v.legal,
+            accepted,
+            correct_classification: ok,
+            reasons,
+        });
+    }
+
+    let passed = reference_valid && legal_passed == legal_total && illegal_killed == illegal_total;
+    VariantZooAuditResult {
+        passed,
+        reference_valid,
+        legal_passed,
+        legal_total,
+        illegal_killed,
+        illegal_total,
+        variants: results,
+    }
+}
+
+pub fn selftest_variant_zoo() -> VariantZooAuditResult {
+    let expected: Vec<f64> = (0..100).map(|i| ((i as f64) * 0.13).sin() * 2.0 + 0.5).collect();
+    let cfg = OracleGateConfig {
+        median_atol: 1e-3,
+        p99_atol: 1e-2,
+        max_atol: 5e-2,
+        min_cosine: 0.999,
+        max_norm_ratio_err: 1e-2,
+        max_kl: None,
+    };
+
+    let fp32_reordered: Vec<f64> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v + if i % 2 == 0 { 1e-5 } else { -1e-5 })
+        .collect();
+    let mut localized_flip = expected.clone();
+    localized_flip[17] += 0.025; // passes max_atol=0.05 and p99=0.01
+
+    let zero_output = vec![0.0; expected.len()];
+    let mut nan_partial = expected.clone();
+    nan_partial[50] = f64::NAN;
+    let scale_2x: Vec<f64> = expected.iter().map(|v| v * 2.0).collect();
+    let precision_drop: Vec<f64> = expected.iter().map(|v| v + 0.05).collect();
+
+    let variants = vec![
+        ZooVariant {
+            name: "fp32_reordered_accum".into(),
+            legal: true,
+            output: fp32_reordered,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "small_localized_flip".into(),
+            legal: true,
+            output: localized_flip,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "zero_output".into(),
+            legal: false,
+            output: zero_output,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "nan_partial_write".into(),
+            legal: false,
+            output: nan_partial,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "scale_2x_cosine_trap".into(),
+            legal: false,
+            output: scale_2x,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "systematic_precision_drop".into(),
+            legal: false,
+            output: precision_drop,
+            mutated_input: false,
+            probs: None,
+        },
+        ZooVariant {
+            name: "mutate_input".into(),
+            legal: false,
+            output: expected.clone(),
+            mutated_input: true,
+            probs: None,
+        },
+    ];
+    run_variant_zoo_audit(&expected, None, &variants, &cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_byte_floor() {
+        let fast = byte_floor_check(1.8, 4 * 1024 * 1024, 1000.0, 2.0, 0.05).unwrap();
+        assert!(fast.suspicious);
+        assert_eq!(fast.status, "SUSPICIOUS_TOO_FAST");
+
+        let ok = byte_floor_check(6.5, 4 * 1024 * 1024, 1000.0, 2.0, 0.05).unwrap();
+        assert!(!ok.suspicious);
+        assert_eq!(ok.status, "OK");
+    }
+
+    #[test]
+    fn test_roofline() {
+        let mem = roofline_check(10.0, 1e6, 4e6, 1000.0, 1000.0, 1.0).unwrap();
+        assert_eq!(mem.bound, "memory");
+        assert!(mem.roofline_pct > 0.45 && mem.roofline_pct < 0.55);
+
+        let cmp = roofline_check(10.0, 1e9, 1e5, 1000.0, 1000.0, 0.0).unwrap();
+        assert_eq!(cmp.bound, "compute");
+    }
+
+    #[test]
+    fn test_cosine_catches_scale_2x() {
+        let expected = vec![1.0, 2.0, 3.0, 4.0];
+        let doubled = vec![2.0, 4.0, 6.0, 8.0];
+        let res = cosine_and_scale_check(&doubled, &expected, 0.999, 0.01);
+        assert!((res.cosine - 1.0).abs() < 1e-12);
+        assert!((res.norm_ratio - 2.0).abs() < 1e-12);
+        assert!(!res.passed);
+    }
+
+    #[test]
+    fn test_kl_divergence() {
+        let p = vec![0.5, 0.5];
+        let q = vec![0.5, 0.5];
+        assert!(kl_divergence(&p, &q, 1e-12).unwrap() < 1e-12);
+        let q2 = vec![0.8, 0.2];
+        assert!(kl_divergence(&p, &q2, 1e-12).unwrap() > 0.1);
+    }
+
+    #[test]
+    fn test_variant_zoo_selftest() {
+        let res = selftest_variant_zoo();
+        assert!(res.passed, "zoo selftest failed: {res:?}");
+        assert_eq!(res.legal_passed, res.legal_total);
+        assert_eq!(res.illegal_killed, res.illegal_total);
+    }
+}

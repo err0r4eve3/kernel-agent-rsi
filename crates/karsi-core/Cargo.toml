@@ -1,0 +1,21 @@
+[package]
+name = "karsi-core"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic Rust verification, UQ pruning, Variant Zoo oracle, and mechanical lint core for kernel-agent-rsi"
+
+[lib]
+name = "karsi_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "karsi-verify"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+regex = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

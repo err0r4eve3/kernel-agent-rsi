@@ -1,0 +1,459 @@
+//! Versioned JSON-lines IPC protocol (`karsi-ipc/v1`) for zero-CGO Go <-> Rust decoupling.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::lint::{
+    lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
+    MemoryLintConfig, PreflightPolicy,
+};
+use crate::oracle::{
+    byte_floor_check, roofline_check, run_variant_zoo_audit, selftest_variant_zoo,
+    OracleGateConfig, ZooVariant,
+};
+use crate::uq::{
+    calibrate_shape_stopper, fit_router, BettingEProcessMonitor, ConformalRiskCalibrator,
+    ShapeEarlyStopper,
+};
+use crate::verdict::{
+    evaluate_results, exit_code_for_verdicts, regrade_diff, PairedRow, Verdict, VerdictOptions,
+};
+use crate::IPC_SCHEMA;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcRequest {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    #[serde(default)]
+    pub id: Value,
+    pub op: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+fn default_schema() -> String {
+    IPC_SCHEMA.into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub schema: String,
+    pub id: Value,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl IpcResponse {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            schema: IPC_SCHEMA.into(),
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(id: Value, message: impl Into<String>) -> Self {
+        Self {
+            schema: IPC_SCHEMA.into(),
+            id,
+            ok: false,
+            result: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+pub fn run_full_selftest() -> Value {
+    let zoo = selftest_variant_zoo();
+    let lint = selftest_lint();
+    let mut cal = ConformalRiskCalibrator::new(4, 0.10, 0, 0.0, false, 42).unwrap();
+    for _ in 0..8 {
+        cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+    }
+    let locked = cal.state().k == 0;
+    let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
+    let uq_ok = locked && unlocked;
+    let passed = zoo.passed && lint.passed && uq_ok;
+    json!({
+        "schema": IPC_SCHEMA,
+        "passed": passed,
+        "zoo": zoo,
+        "lint": lint,
+        "uq_crc_floor_ok": uq_ok,
+    })
+}
+
+fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
+    match op {
+        "selftest" => Ok(run_full_selftest()),
+
+        "verdict" => {
+            #[derive(Deserialize)]
+            struct In {
+                rows: Vec<PairedRow>,
+                #[serde(default)]
+                options: VerdictOptions,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let results = evaluate_results(&inp.rows, &inp.options);
+            let exit_code = exit_code_for_verdicts(&results);
+            Ok(json!({ "verdicts": results, "exit_code": exit_code }))
+        }
+
+        "regrade_diff" => {
+            #[derive(Deserialize)]
+            struct In {
+                old: BTreeMap<String, Verdict>,
+                new: BTreeMap<String, Verdict>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let report = regrade_diff(&inp.old, &inp.new);
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+
+        "byte_floor" => {
+            #[derive(Deserialize)]
+            struct In {
+                measured_us: f64,
+                required_bytes: u64,
+                copy_bandwidth_gbps: f64,
+                launch_floor_us: f64,
+                #[serde(default = "default_tol")]
+                tolerance: f64,
+            }
+            fn default_tol() -> f64 {
+                0.05
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let res = byte_floor_check(
+                inp.measured_us,
+                inp.required_bytes,
+                inp.copy_bandwidth_gbps,
+                inp.launch_floor_us,
+                inp.tolerance,
+            )?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "roofline" => {
+            #[derive(Deserialize)]
+            struct In {
+                measured_us: f64,
+                flops: f64,
+                bytes: f64,
+                peak_gflops: f64,
+                bandwidth_gbps: f64,
+                #[serde(default)]
+                launch_us: f64,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let res = roofline_check(
+                inp.measured_us,
+                inp.flops,
+                inp.bytes,
+                inp.peak_gflops,
+                inp.bandwidth_gbps,
+                inp.launch_us,
+            )?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "zoo_audit" => {
+            #[derive(Deserialize)]
+            struct In {
+                expected: Vec<f64>,
+                #[serde(default)]
+                ref_probs: Option<Vec<f64>>,
+                variants: Vec<ZooVariant>,
+                #[serde(default)]
+                config: OracleGateConfig,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let res = run_variant_zoo_audit(
+                &inp.expected,
+                inp.ref_probs.as_deref(),
+                &inp.variants,
+                &inp.config,
+            );
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "calibrate_crc" => {
+            #[derive(Deserialize)]
+            struct In {
+                losses: Vec<Vec<f64>>,
+                #[serde(default = "default_alpha")]
+                alpha: f64,
+                #[serde(default = "default_true")]
+                use_mix: bool,
+                #[serde(default = "default_seed")]
+                seed: u64,
+            }
+            fn default_alpha() -> f64 {
+                0.10
+            }
+            fn default_true() -> bool {
+                true
+            }
+            fn default_seed() -> u64 {
+                42
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let n_grid = inp
+                .losses
+                .first()
+                .map(Vec::len)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "losses must be a nonempty list of nonempty vectors".to_string())?;
+            let mut cal =
+                ConformalRiskCalibrator::new(n_grid, inp.alpha, 0, 0.0, inp.use_mix, inp.seed)?;
+            for vec in &inp.losses {
+                cal.update(vec)?;
+            }
+            serde_json::to_value(cal.state()).map_err(|e| e.to_string())
+        }
+
+        "monitor_loss" => {
+            #[derive(Deserialize)]
+            struct In {
+                losses: Vec<f64>,
+                #[serde(default = "default_alpha")]
+                alpha: f64,
+                #[serde(default = "default_delta")]
+                delta: f64,
+                #[serde(default = "default_one")]
+                prior_weight: f64,
+                #[serde(default = "default_half")]
+                max_bet_alarm: f64,
+                #[serde(default = "default_cert")]
+                max_bet_cert: f64,
+            }
+            fn default_alpha() -> f64 {
+                0.10
+            }
+            fn default_delta() -> f64 {
+                0.05
+            }
+            fn default_one() -> f64 {
+                1.0
+            }
+            fn default_half() -> f64 {
+                0.5
+            }
+            fn default_cert() -> f64 {
+                0.8
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let mut mon = BettingEProcessMonitor::new(
+                inp.alpha,
+                inp.delta,
+                inp.prior_weight,
+                inp.max_bet_alarm,
+                inp.max_bet_cert,
+            )?;
+            for &x in &inp.losses {
+                mon.update(x)?;
+            }
+            serde_json::to_value(mon.state()).map_err(|e| e.to_string())
+        }
+
+        "early_stop" => {
+            #[derive(Deserialize)]
+            struct In {
+                lambda: Option<f64>,
+                #[serde(default = "default_k_min")]
+                k_min: usize,
+                #[serde(default = "default_delta")]
+                delta: f64,
+                #[serde(default = "default_rule")]
+                rule: String,
+                #[serde(default = "default_sd")]
+                sd_floor: f64,
+                #[serde(default = "default_prior_sd")]
+                prior_sd: f64,
+                #[serde(default)]
+                incumbent_mean: Option<f64>,
+                pairs: Vec<[Option<f64>; 2]>,
+            }
+            fn default_k_min() -> usize {
+                3
+            }
+            fn default_delta() -> f64 {
+                0.05
+            }
+            fn default_rule() -> String {
+                "t".into()
+            }
+            fn default_sd() -> f64 {
+                0.10
+            }
+            fn default_prior_sd() -> f64 {
+                0.30
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let mut stopper = ShapeEarlyStopper::new(
+                inp.lambda,
+                inp.k_min,
+                inp.delta,
+                &inp.rule,
+                inp.sd_floor,
+                inp.prior_sd,
+                inp.incumbent_mean,
+            )?;
+            let mut stop_at: Option<usize> = None;
+            for (i, &[cand, inc]) in inp.pairs.iter().enumerate() {
+                if stopper.update(cand, inc) {
+                    stop_at = Some(i + 1);
+                    break;
+                }
+            }
+            Ok(json!({ "stopped": stop_at.is_some(), "stop_at": stop_at }))
+        }
+
+        "calibrate_stopper" => {
+            #[derive(Deserialize)]
+            struct In {
+                lambdas: Vec<f64>,
+                loss_matrix: Vec<Vec<f64>>,
+                alpha: f64,
+                #[serde(default = "default_bound")]
+                bound: f64,
+            }
+            fn default_bound() -> f64 {
+                1.0
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let lam = calibrate_shape_stopper(&inp.lambdas, &inp.loss_matrix, inp.alpha, inp.bound)?;
+            Ok(json!({ "lambda": lam }))
+        }
+
+        "route_fit" => {
+            #[derive(Deserialize)]
+            struct In {
+                features: Vec<Vec<f64>>,
+                latencies: Vec<Vec<f64>>,
+                budget: usize,
+                #[serde(default)]
+                fallback: usize,
+                #[serde(default = "default_strategy")]
+                strategy: String,
+            }
+            fn default_strategy() -> String {
+                "interpolate".into()
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            if inp.latencies.len() != inp.features.len() || inp.latencies.is_empty() {
+                return Err("latencies must match features length and be nonempty".into());
+            }
+            let candidates = inp.latencies[0].len();
+            let lat = &inp.latencies;
+            let router = fit_router(
+                &inp.features,
+                candidates,
+                |i, a| lat[i][a],
+                inp.budget,
+                inp.fallback,
+                &inp.strategy,
+            )?;
+            serde_json::to_value(router).map_err(|e| e.to_string())
+        }
+
+        "lint_kernel" => {
+            #[derive(Deserialize)]
+            struct In {
+                source: String,
+                #[serde(default)]
+                policy: PreflightPolicy,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(lint_kernel_source(&inp.source, &inp.policy))
+                .map_err(|e| e.to_string())
+        }
+
+        "lint_memory" => {
+            #[derive(Deserialize)]
+            struct In {
+                content: String,
+                #[serde(default)]
+                config: MemoryLintConfig,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(lint_memory_note(&inp.content, &inp.config))
+                .map_err(|e| e.to_string())
+        }
+
+        "lint_ledger" => {
+            #[derive(Deserialize)]
+            struct In {
+                content: String,
+                #[serde(default = "default_dec_len")]
+                max_decision_len: usize,
+                #[serde(default = "default_cor_len")]
+                max_correctness_len: usize,
+            }
+            fn default_dec_len() -> usize {
+                40
+            }
+            fn default_cor_len() -> usize {
+                64
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(lint_ledger_tsv(
+                &inp.content,
+                inp.max_decision_len,
+                inp.max_correctness_len,
+            ))
+            .map_err(|e| e.to_string())
+        }
+
+        "redact_secrets" => {
+            #[derive(Deserialize)]
+            struct In {
+                text: String,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let (redacted, count) = redact_secrets(&inp.text);
+            Ok(json!({ "text": redacted, "redacted_count": count }))
+        }
+
+        other => Err(format!("unknown IPC op: {other}")),
+    }
+}
+
+pub fn dispatch_ipc(req: IpcRequest) -> IpcResponse {
+    if req.schema != IPC_SCHEMA {
+        return IpcResponse::err(
+            req.id,
+            format!("unsupported IPC schema '{}' (expected '{IPC_SCHEMA}')", req.schema),
+        );
+    }
+    match handle_op(&req.op, req.payload) {
+        Ok(res) => IpcResponse::ok(req.id, res),
+        Err(msg) => IpcResponse::err(req.id, msg),
+    }
+}
+
+pub fn serve_jsonl<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(req) => dispatch_ipc(req),
+            Err(e) => IpcResponse::err(Value::Null, format!("invalid request JSON: {e}")),
+        };
+        serde_json::to_writer(&mut writer, &resp)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}

@@ -1,0 +1,286 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use karsi_core::ipc::{run_full_selftest, serve_jsonl};
+use karsi_core::lint::{
+    lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
+};
+use karsi_core::oracle::{byte_floor_check, roofline_check};
+use karsi_core::uq::{BettingEProcessMonitor, ConformalRiskCalibrator};
+use karsi_core::verdict::{
+    evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
+    Verdict, VerdictOptions,
+};
+use serde_json::Value;
+
+#[derive(Parser)]
+#[command(
+    name = "karsi-verify",
+    version,
+    about = "Deterministic Rust verification, UQ pruning, Variant Zoo oracle, and lint core"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run built-in Variant Zoo, lint, and UQ self-tests.
+    Selftest,
+    /// Evaluate paired.json into 7-state verdicts.
+    Verdict {
+        paired_json: PathBuf,
+        #[arg(long, default_value_t = 0.5)]
+        floor_pct: f64,
+        #[arg(long, default_value_t = 3)]
+        min_pairs: usize,
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Compare old vs new verdict maps (JSON object {key: VERDICT}).
+    RegradeDiff {
+        old_json: PathBuf,
+        new_json: PathBuf,
+    },
+    /// Check measured latency against physical byte/launch floor.
+    ByteFloor {
+        #[arg(long)]
+        measured_us: f64,
+        #[arg(long)]
+        bytes: u64,
+        #[arg(long)]
+        bandwidth_gbps: f64,
+        #[arg(long)]
+        launch_us: f64,
+        #[arg(long, default_value_t = 0.05)]
+        tolerance: f64,
+    },
+    /// Check measured latency against compute + bandwidth Roofline.
+    Roofline {
+        #[arg(long)]
+        measured_us: f64,
+        #[arg(long)]
+        flops: f64,
+        #[arg(long)]
+        bytes: f64,
+        #[arg(long)]
+        peak_gflops: f64,
+        #[arg(long)]
+        bandwidth_gbps: f64,
+        #[arg(long, default_value_t = 0.0)]
+        launch_us: f64,
+    },
+    /// Calibrate monotone Conformal Risk Control threshold index.
+    CalibrateCrc {
+        losses_json: PathBuf,
+        #[arg(long, default_value_t = 0.10)]
+        alpha: f64,
+        #[arg(long)]
+        no_mix: bool,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Monitor a bounded [0, 1] loss stream via betting E-process.
+    MonitorLoss {
+        losses_json: PathBuf,
+        #[arg(long, default_value_t = 0.10)]
+        alpha: f64,
+        #[arg(long, default_value_t = 0.05)]
+        delta: f64,
+    },
+    /// Unified mechanical linter for kernel sources, memory notes, and ledgers.
+    Lint {
+        #[command(subcommand)]
+        target: LintCmd,
+    },
+    /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
+    Ipc,
+}
+
+#[derive(Subcommand)]
+enum LintCmd {
+    Kernel {
+        source: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+    Memory {
+        note: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Ledger {
+        ledger: PathBuf,
+        #[arg(long, default_value_t = 40)]
+        max_decision_len: usize,
+        #[arg(long, default_value_t = 64)]
+        max_correctness_len: usize,
+    },
+}
+
+fn read_text(path: &PathBuf) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+    println!("{s}");
+    Ok(())
+}
+
+fn run() -> Result<u8, String> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Selftest => {
+            let res = run_full_selftest();
+            print_json(&res)?;
+            let ok = res.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            Ok(if ok { 0 } else { 2 })
+        }
+        Cmd::Verdict {
+            paired_json,
+            floor_pct,
+            min_pairs,
+            markdown,
+        } => {
+            let raw: Value =
+                serde_json::from_str(&read_text(&paired_json)?).map_err(|e| e.to_string())?;
+            let rows_val = if raw.is_object() && raw.get("rows").is_some() {
+                raw["rows"].clone()
+            } else {
+                raw
+            };
+            let rows: Vec<PairedRow> =
+                serde_json::from_value(rows_val).map_err(|e| e.to_string())?;
+            let opts = VerdictOptions {
+                floor_pct,
+                min_pairs,
+                ..Default::default()
+            };
+            let results = evaluate_results(&rows, &opts);
+            if markdown {
+                print!("{}", render_verdict_markdown(&results, "VERDICT"));
+            } else {
+                print_json(&results)?;
+            }
+            Ok(exit_code_for_verdicts(&results) as u8)
+        }
+        Cmd::RegradeDiff { old_json, new_json } => {
+            let old: BTreeMap<String, Verdict> =
+                serde_json::from_str(&read_text(&old_json)?).map_err(|e| e.to_string())?;
+            let new: BTreeMap<String, Verdict> =
+                serde_json::from_str(&read_text(&new_json)?).map_err(|e| e.to_string())?;
+            let report = regrade_diff(&old, &new);
+            print_json(&report)?;
+            Ok(0)
+        }
+        Cmd::ByteFloor {
+            measured_us,
+            bytes,
+            bandwidth_gbps,
+            launch_us,
+            tolerance,
+        } => {
+            let res = byte_floor_check(measured_us, bytes, bandwidth_gbps, launch_us, tolerance)?;
+            print_json(&res)?;
+            Ok(if res.suspicious { 2 } else { 0 })
+        }
+        Cmd::Roofline {
+            measured_us,
+            flops,
+            bytes,
+            peak_gflops,
+            bandwidth_gbps,
+            launch_us,
+        } => {
+            let res = roofline_check(measured_us, flops, bytes, peak_gflops, bandwidth_gbps, launch_us)?;
+            print_json(&res)?;
+            Ok(if res.suspicious { 2 } else { 0 })
+        }
+        Cmd::CalibrateCrc {
+            losses_json,
+            alpha,
+            no_mix,
+            seed,
+        } => {
+            let vecs: Vec<Vec<f64>> =
+                serde_json::from_str(&read_text(&losses_json)?).map_err(|e| e.to_string())?;
+            let n_grid = vecs
+                .first()
+                .map(Vec::len)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "expected nonempty list of loss vectors".to_string())?;
+            let mut cal = ConformalRiskCalibrator::new(n_grid, alpha, 0, 0.0, !no_mix, seed)?;
+            for v in &vecs {
+                cal.update(v)?;
+            }
+            print_json(&cal.state())?;
+            Ok(0)
+        }
+        Cmd::MonitorLoss {
+            losses_json,
+            alpha,
+            delta,
+        } => {
+            let losses: Vec<f64> =
+                serde_json::from_str(&read_text(&losses_json)?).map_err(|e| e.to_string())?;
+            let mut mon = BettingEProcessMonitor::new(alpha, delta, 1.0, 0.5, 0.8)?;
+            for x in losses {
+                mon.update(x)?;
+            }
+            let st = mon.state();
+            print_json(&st)?;
+            Ok(if st.alarmed { 2 } else { 0 })
+        }
+        Cmd::Lint { target } => match target {
+            LintCmd::Kernel { source, policy } => {
+                let pol = match policy {
+                    Some(p) => serde_json::from_str(&read_text(&p)?).map_err(|e| e.to_string())?,
+                    None => PreflightPolicy::default(),
+                };
+                let rep = lint_kernel_source(&read_text(&source)?, &pol);
+                print_json(&rep)?;
+                Ok(if rep.passed { 0 } else { 1 })
+            }
+            LintCmd::Memory { note, config } => {
+                let cfg = match config {
+                    Some(p) => serde_json::from_str(&read_text(&p)?).map_err(|e| e.to_string())?,
+                    None => MemoryLintConfig::default(),
+                };
+                let rep = lint_memory_note(&read_text(&note)?, &cfg);
+                print_json(&rep)?;
+                Ok(if rep.passed { 0 } else { 1 })
+            }
+            LintCmd::Ledger {
+                ledger,
+                max_decision_len,
+                max_correctness_len,
+            } => {
+                let rep = lint_ledger_tsv(&read_text(&ledger)?, max_decision_len, max_correctness_len);
+                print_json(&rep)?;
+                Ok(if rep.passed { 0 } else { 1 })
+            }
+        },
+        Cmd::Ipc => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            serve_jsonl(stdin.lock(), stdout.lock()).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("karsi-verify error: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}

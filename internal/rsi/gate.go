@@ -1,0 +1,408 @@
+package rsi
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// ReplayCase checks whether a given memory bundle lets an agent answer a known fact
+// without relying on model priors (enforced via the mandatory no_memory control arm).
+type ReplayCase struct {
+	ID       string `json:"id"`
+	Query    string `json:"query"`
+	Contains string `json:"contains,omitempty"`
+	Excludes string `json:"excludes,omitempty"`
+}
+
+// CaseOutcome records all 3 arms for a single ReplayCase.
+type CaseOutcome struct {
+	ID             string `json:"id"`
+	BaselinePass   bool   `json:"baseline_pass"`
+	CandidatePass  bool   `json:"candidate_pass"`
+	NoMemoryPass   bool   `json:"no_memory_pass"`
+	InvalidNoMem   bool   `json:"invalid_no_memory_pass"`
+	Regression     bool   `json:"regression"`
+}
+
+type GateConfig struct {
+	RunID                string
+	StagingDir           string
+	Cases                []ReplayCase
+	RequireNoMemoryFail  bool
+	RequireImprovement   bool
+	StrictSources        bool
+}
+
+type GateReceipt struct {
+	Schema          string              `json:"schema"`
+	RunID           string              `json:"run_id"`
+	Timestamp       string              `json:"timestamp"`
+	StagingDir      string              `json:"staging_dir"`
+	SandboxDir      string              `json:"sandbox_dir"`
+	OutsideHome     bool                `json:"outside_home"`
+	Passed          bool                `json:"passed"`
+	LintErrors      int                 `json:"lint_errors"`
+	LintDetails     []verify.LintReport `json:"lint_details,omitempty"`
+	BaselinePassed  int                 `json:"baseline_passed"`
+	CandidatePassed int                 `json:"candidate_passed"`
+	NoMemoryPassed  int                 `json:"no_memory_passed"`
+	Regressions     int                 `json:"regressions"`
+	InvalidCases    int                 `json:"invalid_cases"`
+	Outcomes        []CaseOutcome       `json:"outcomes"`
+	StrictSources   bool                `json:"strict_sources,omitempty"`
+	StagedHashes    map[string]string   `json:"staged_hashes,omitempty"`
+	Reasons         []string            `json:"reasons,omitempty"`
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// createSandboxOutsideHome ensures gate replay runs outside $HOME so ambient user
+// instructions (e.g. ~/.claude/CLAUDE.md) cannot contaminate control arms.
+func createSandboxOutsideHome() (string, bool, error) {
+	home, _ := os.UserHomeDir()
+	absHome, _ := filepath.Abs(home)
+	base := os.TempDir()
+	if absBase, err := filepath.Abs(base); err == nil && absHome != "" && strings.HasPrefix(absBase, absHome) {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "karsi-rsi-gate-*")
+	if err != nil {
+		return "", false, err
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return dir, false, err
+	}
+	outside := absHome == "" || !strings.HasPrefix(absDir, absHome+string(filepath.Separator)) && absDir != absHome
+	return absDir, outside, nil
+}
+
+func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
+	hits, err := st.Recall(c.Query, 5)
+	if err != nil {
+		return false
+	}
+	var sb strings.Builder
+	for _, h := range hits {
+		sb.WriteString(h.Title)
+		sb.WriteByte(' ')
+		sb.WriteString(h.Snippet)
+		sb.WriteByte(' ')
+		for _, ex := range h.SourceExcerpts {
+			sb.WriteString(ex.Excerpt)
+			sb.WriteByte(' ')
+		}
+	}
+	hay := strings.ToLower(sb.String())
+	if c.Contains != "" && !strings.Contains(hay, strings.ToLower(c.Contains)) {
+		return false
+	}
+	if c.Excludes != "" && strings.Contains(hay, strings.ToLower(c.Excludes)) {
+		return false
+	}
+	return len(hits) > 0 || (c.Contains == "" && c.Excludes != "")
+}
+
+// RunGate evaluates staged notes in an isolated sandbox outside $HOME across
+// 3 arms: baseline (live), candidate (live + staged), and no_memory (empty).
+func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
+	if cfg.RunID == "" {
+		return GateReceipt{}, errors.New("gate RunID must be nonempty")
+	}
+	stagedNotesDir := filepath.Join(cfg.StagingDir, "notes")
+	entries, err := os.ReadDir(stagedNotesDir)
+	if err != nil {
+		return GateReceipt{}, fmt.Errorf("read staging notes: %w", err)
+	}
+
+	sandbox, outsideHome, err := createSandboxOutsideHome()
+	if err != nil {
+		return GateReceipt{}, err
+	}
+	defer os.RemoveAll(sandbox)
+
+	rec := GateReceipt{
+		Schema:        "karsi-rsi-gate/v1",
+		RunID:         cfg.RunID,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+		StagingDir:    cfg.StagingDir,
+		SandboxDir:    sandbox,
+		OutsideHome:   outsideHome,
+		Passed:        true,
+		StrictSources: cfg.StrictSources,
+		StagedHashes:  make(map[string]string),
+	}
+	if !outsideHome {
+		rec.Passed = false
+		rec.Reasons = append(rec.Reasons, "sandbox could not be placed outside $HOME")
+	}
+
+	// Copy live episodes into sandboxed candidate & baseline stores (no_memory stays empty).
+	baseDir := filepath.Join(sandbox, "baseline")
+	candDir := filepath.Join(sandbox, "candidate")
+	emptyDir := filepath.Join(sandbox, "no_memory")
+
+	baseStore, err := memory.Open(baseDir, live.Verifier)
+	if err != nil {
+		return rec, err
+	}
+	defer baseStore.Close()
+	candStore, err := memory.Open(candDir, live.Verifier)
+	if err != nil {
+		return rec, err
+	}
+	defer candStore.Close()
+	emptyStore, err := memory.Open(emptyDir, live.Verifier)
+	if err != nil {
+		return rec, err
+	}
+	defer emptyStore.Close()
+
+	// Populate baseline and candidate with live L2 episodes and live L1 notes.
+	eps, err := live.ListEpisodes()
+	if err != nil {
+		return rec, err
+	}
+	knownIDs := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		knownIDs = append(knownIDs, ep.ID)
+		_, _ = baseStore.AppendEpisode(memory.EpisodeInput{
+			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
+			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
+			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content,
+		})
+		_, _ = candStore.AppendEpisode(memory.EpisodeInput{
+			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
+			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
+			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content,
+		})
+	}
+	liveNames, liveNotes, err := live.ListNotes()
+	if err != nil {
+		return rec, err
+	}
+	for _, name := range liveNames {
+		_ = os.WriteFile(filepath.Join(baseDir, "notes", name), []byte(liveNotes[name]), 0o644)
+		_ = os.WriteFile(filepath.Join(candDir, "notes", name), []byte(liveNotes[name]), 0o644)
+	}
+
+	// Lint & overlay every staged candidate note via Rust memlint.
+	if len(knownIDs) == 0 {
+		knownIDs = []string{"__empty_store_no_episodes__"}
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(stagedNotesDir, ent.Name()))
+		if err != nil {
+			return rec, err
+		}
+		rec.StagedHashes[ent.Name()] = sha256Hex(b)
+		lrep, err := live.Verifier.LintMemory(string(b), verify.MemoryLintConfig{
+			KnownEpisodeIDs: knownIDs,
+			StrictSources:   cfg.StrictSources,
+		})
+		if err != nil {
+			return rec, err
+		}
+		rec.LintDetails = append(rec.LintDetails, lrep)
+		if !lrep.Passed || lrep.ErrorCount > 0 {
+			rec.LintErrors += lrep.ErrorCount
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("memlint failed on %s (%d error(s))", ent.Name(), lrep.ErrorCount))
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(candDir, "notes", ent.Name()), b, 0o644)
+	}
+
+	_ = baseStore.Reindex()
+	_ = candStore.Reindex()
+	_ = emptyStore.Reindex()
+
+	// Evaluate all 3 arms across ReplayCases.
+	for _, c := range cfg.Cases {
+		bp := evalCaseAgainstStore(baseStore, c)
+		cp := evalCaseAgainstStore(candStore, c)
+		np := evalCaseAgainstStore(emptyStore, c)
+		inv := cfg.RequireNoMemoryFail && np
+		reg := bp && !cp
+		if bp {
+			rec.BaselinePassed++
+		}
+		if cp {
+			rec.CandidatePassed++
+		}
+		if np {
+			rec.NoMemoryPassed++
+		}
+		if inv {
+			rec.InvalidCases++
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("case %q passed under no_memory control arm", c.ID))
+		}
+		if reg {
+			rec.Regressions++
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("case %q regressed under candidate", c.ID))
+		}
+		rec.Outcomes = append(rec.Outcomes, CaseOutcome{
+			ID:            c.ID,
+			BaselinePass:  bp,
+			CandidatePass: cp,
+			NoMemoryPass:  np,
+			InvalidNoMem:  inv,
+			Regression:    reg,
+		})
+	}
+
+	if cfg.RequireImprovement && rec.CandidatePassed <= rec.BaselinePassed {
+		rec.Passed = false
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("no net improvement (%d -> %d)", rec.BaselinePassed, rec.CandidatePassed))
+	}
+
+	gatesDir := filepath.Join(live.Root, "gates")
+	_ = os.MkdirAll(gatesDir, 0o755)
+	rb, _ := json.MarshalIndent(rec, "", "  ")
+	if err := os.WriteFile(filepath.Join(gatesDir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
+		return rec, err
+	}
+	return rec, nil
+}
+
+// Apply promotes a gate-PASSED staging run into live L1 notes, taking a backup for Rollback.
+func Apply(live *memory.Store, runID string) error {
+	recPath := filepath.Join(live.Root, "gates", runID+".json")
+	b, err := os.ReadFile(recPath)
+	if err != nil {
+		return fmt.Errorf("missing gate receipt for %q: %w", runID, err)
+	}
+	var rec GateReceipt
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return err
+	}
+	if !rec.Passed {
+		return fmt.Errorf("refusing to apply run %q: gate did not pass (%v)", runID, rec.Reasons)
+	}
+
+	backupDir := filepath.Join(live.Root, "backups", runID, "notes")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return err
+	}
+	// Snapshot existing live notes.
+	names, liveNotes, err := live.ListNotes()
+	if err != nil {
+		return err
+	}
+	existed := make(map[string]bool)
+	for _, n := range names {
+		existed[n] = true
+		if err := os.WriteFile(filepath.Join(backupDir, n), []byte(liveNotes[n]), 0o644); err != nil {
+			return err
+		}
+	}
+	eb, _ := json.Marshal(existed)
+	_ = os.WriteFile(filepath.Join(live.Root, "backups", runID, "manifest.json"), eb, 0o644)
+
+	// Verify staged files were not modified between Gate and Apply.
+	stagedNotesDir := filepath.Join(rec.StagingDir, "notes")
+	for name, wantHash := range rec.StagedHashes {
+		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, name))
+		if err != nil {
+			return fmt.Errorf("staged note %q missing after gate: %w", name, err)
+		}
+		if sha256Hex(nb) != wantHash {
+			return fmt.Errorf("staged note %q changed after gate passed; re-run rsi gate", name)
+		}
+	}
+
+	// Apply staged notes via mandatory Rust memlint write gate.
+	entries, err := os.ReadDir(stagedNotesDir)
+	if err != nil {
+		return err
+	}
+	var applied []string
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		if len(rec.StagedHashes) > 0 {
+			if _, approved := rec.StagedHashes[ent.Name()]; !approved {
+				return fmt.Errorf("unapproved note %q added to staging after gate passed", ent.Name())
+			}
+		}
+		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, ent.Name()))
+		if err != nil {
+			return err
+		}
+		if _, err := live.WriteNote(strings.TrimSuffix(ent.Name(), ".md"), string(nb), verify.MemoryLintConfig{StrictSources: rec.StrictSources}); err != nil {
+			return err
+		}
+		applied = append(applied, ent.Name())
+	}
+	_, _, _ = live.RebuildL0Index(40)
+
+	// Append ledger entry.
+	ledgerPath := filepath.Join(live.Root, "rsi-ledger.jsonl")
+	row, _ := json.Marshal(map[string]any{
+		"run_id":    runID,
+		"action":    "apply",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"applied":   applied,
+	})
+	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err == nil {
+		_, _ = f.Write(append(row, '\n'))
+		_ = f.Close()
+	}
+	return nil
+}
+
+// Rollback restores live L1 notes to their exact pre-Apply state for runID.
+func Rollback(live *memory.Store, runID string) error {
+	backupRoot := filepath.Join(live.Root, "backups", runID)
+	manifestBytes, err := os.ReadFile(filepath.Join(backupRoot, "manifest.json"))
+	if err != nil {
+		return fmt.Errorf("backup manifest missing for %q: %w", runID, err)
+	}
+	var existed map[string]bool
+	if err := json.Unmarshal(manifestBytes, &existed); err != nil {
+		return err
+	}
+
+	// Remove notes that did not exist before Apply.
+	curNames, _, err := live.ListNotes()
+	if err != nil {
+		return err
+	}
+	for _, name := range curNames {
+		if !existed[name] {
+			_ = os.Remove(filepath.Join(live.Root, "notes", name))
+		}
+	}
+	// Restore backed-up notes.
+	for name := range existed {
+		b, err := os.ReadFile(filepath.Join(backupRoot, "notes", name))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(live.Root, "notes", name), b, 0o644); err != nil {
+			return err
+		}
+	}
+	_, _, _ = live.RebuildL0Index(40)
+	return live.Reindex()
+}

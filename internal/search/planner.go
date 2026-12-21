@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // PlanStep is one ordered, single-hypothesis optimization step emitted by a Planner
@@ -52,7 +55,7 @@ func ParseExecutionPlan(raw string) (ExecutionPlan, error) {
 	cands := extractAllJSONObjects(clean)
 	var lastErr error
 	for i := len(cands) - 1; i >= 0; i-- {
-		repaired := trailingCommaRe.ReplaceAllString(cands[i], "$1")
+		repaired := patch.AutoRepairJSONText(cands[i])
 		var plan ExecutionPlan
 		if err := json.Unmarshal([]byte(repaired), &plan); err != nil {
 			lastErr = err
@@ -185,13 +188,17 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	if fbBudget < 4096 {
 		fbBudget = 4096
 	}
-	raw, err := p.chatThroughGateway(ctx, msgs, false, fbBudget)
+	var schema map[string]any
+	if p.GuidedJSON {
+		schema = gateway.DefaultPlanSchema()
+	}
+	raw, err := p.chatThroughGatewayWithSchema(ctx, msgs, false, fbBudget, schema)
 	if err != nil {
 		return ExecutionPlan{}, err
 	}
 	plan, perr := ParseExecutionPlan(raw.content)
 	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
-		if raw2, err2 := p.chatThroughGateway(ctx, msgs, true, fbBudget); err2 == nil {
+		if raw2, err2 := p.chatThroughGatewayWithSchema(ctx, msgs, true, fbBudget, schema); err2 == nil {
 			raw2.promptTok += raw.promptTok
 			raw2.cachedTok += raw.cachedTok
 			raw2.compTok += raw.compTok

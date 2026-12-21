@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -30,6 +31,7 @@ type residentRequest struct {
 	ID          int64  `json:"id"`
 	SourcePath  string `json:"source_path"`
 	Case        int    `json:"case"`
+	Cases       []int  `json:"cases,omitempty"`
 	Mode        string `json:"mode"`
 	Seed        int    `json:"seed"`
 	Samples     int    `json:"samples"`
@@ -41,10 +43,11 @@ type residentRequest struct {
 }
 
 type residentResponse struct {
-	ID     int64          `json:"id"`
-	OK     bool           `json:"ok"`
-	Result *MeasureResult `json:"result,omitempty"`
-	Error  string         `json:"error,omitempty"`
+	ID      int64                    `json:"id"`
+	OK      bool                     `json:"ok"`
+	Result  *MeasureResult           `json:"result,omitempty"`
+	Results map[string]MeasureResult `json:"results,omitempty"`
+	Error   string                   `json:"error,omitempty"`
 }
 
 func (w *ResidentWorker) ensureLocked() error {
@@ -173,5 +176,101 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	case <-time.After(timeout):
 		w.resetLocked()
 		return MeasureResult{}, fmt.Errorf("resident worker timed out after %v", timeout)
+	}
+}
+
+// MeasureMulti sends a single batched multi-case T1 request to the persistent worker.
+// Callers fall back to per-case Measure if the worker does not support batched replies.
+func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(req.Cases) == 0 {
+		return nil, fmt.Errorf("resident worker MeasureMulti: empty cases")
+	}
+	if err := w.ensureLocked(); err != nil {
+		return nil, err
+	}
+	w.seq++
+	cacheDir := ""
+	sha := ""
+	if s, serr := SHA256File(req.SourcePath); serr == nil {
+		sha = s
+		if req.CacheRoot != "" && len(sha) >= 16 {
+			cacheDir = filepath.Join(req.CacheRoot, "cache-"+sha[:16])
+		}
+	}
+	wire := residentRequest{
+		ID:          w.seq,
+		SourcePath:  req.SourcePath,
+		Cases:       req.Cases,
+		Mode:        req.Mode,
+		Seed:        req.Seed,
+		Samples:     req.Samples,
+		TimingMode:  req.TimingMode,
+		FlushBytes:  req.FlushBytes,
+		Monitor:     req.Monitor,
+		DeviceIndex: req.DeviceIndex,
+		CacheDir:    cacheDir,
+	}
+	b, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.stdin.Write(append(b, '\n')); err != nil {
+		w.resetLocked()
+		return nil, fmt.Errorf("resident worker write failed: %w", err)
+	}
+
+	timeout := w.Timeout
+	if timeout <= 0 {
+		timeout = req.Timeout
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	type readRes struct {
+		line []byte
+		err  error
+	}
+	ch := make(chan readRes, 1)
+	r := w.reader
+	go func() {
+		line, rerr := r.ReadBytes('\n')
+		ch <- readRes{line: line, err: rerr}
+	}()
+
+	select {
+	case rr := <-ch:
+		if rr.err != nil {
+			w.resetLocked()
+			return nil, fmt.Errorf("resident worker read failed: %w", rr.err)
+		}
+		var resp residentResponse
+		if err := json.Unmarshal(rr.line, &resp); err != nil {
+			w.resetLocked()
+			return nil, fmt.Errorf("resident worker invalid JSON: %w", err)
+		}
+		if !resp.OK || len(resp.Results) == 0 {
+			return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
+		}
+		out := make(map[int]MeasureResult, len(resp.Results))
+		for k, v := range resp.Results {
+			cid, cerr := strconv.Atoi(k)
+			if cerr != nil {
+				continue
+			}
+			if v.SourceSHA256 == "" {
+				v.SourceSHA256 = sha
+			}
+			if v.CacheDir == "" {
+				v.CacheDir = cacheDir
+			}
+			out[cid] = v
+		}
+		return out, nil
+	case <-time.After(timeout):
+		w.resetLocked()
+		return nil, fmt.Errorf("resident worker timed out after %v", timeout)
 	}
 }

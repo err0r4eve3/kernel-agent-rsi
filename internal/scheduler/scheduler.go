@@ -210,3 +210,70 @@ func (s *Scheduler) SubmitLLM(ctx context.Context, campaignID string, req gatewa
 	})
 	return resp, rec, err
 }
+
+// SubmitBatch executes multiple WorkItems concurrently across the provided slot names,
+// enforcing strict mutual exclusion within each slot while overlapping distinct slots.
+func (s *Scheduler) SubmitBatch(ctx context.Context, items []WorkItem, slots []string) ([]Receipt, []error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	receipts := make([]Receipt, len(items))
+	errs := make([]error, len(items))
+	if len(items) == 0 {
+		return receipts, errs
+	}
+	if len(slots) == 0 {
+		slots = []string{"slot-0"}
+	}
+	type indexedItem struct {
+		idx  int
+		item WorkItem
+	}
+	jobs := make(chan indexedItem, len(items))
+	for i, it := range items {
+		jobs <- indexedItem{idx: i, item: it}
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for _, slot := range slots {
+		slotName := slot
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				it := j.item
+				if it.Slot == "" {
+					it.Slot = slotName
+				}
+				rec, err := s.Submit(ctx, it)
+				receipts[j.idx] = rec
+				errs[j.idx] = err
+			}
+		}()
+	}
+	wg.Wait()
+	return receipts, errs
+}
+
+// SubmitCompileAsync launches a non-blocking CPU precompile/preflight task that
+// respects context cancellation and reports completion via a 1-buffered channel.
+func (s *Scheduler) SubmitCompileAsync(ctx context.Context, fn func(context.Context) error) <-chan error {
+	ch := make(chan error, 1)
+	if fn == nil {
+		ch <- nil
+		return ch
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			ch <- ctx.Err()
+		default:
+			ch <- fn(ctx)
+		}
+	}()
+	return ch
+}

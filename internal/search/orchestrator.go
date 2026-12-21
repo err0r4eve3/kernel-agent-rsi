@@ -114,6 +114,16 @@ type OptimizeConfig struct {
 	OrchestrateClient *gateway.LLMClient   `json:"-"`
 	UseToolMicroLoop  bool                 `json:"use_tool_micro_loop,omitempty"`
 	NoveltyMaxSim     float64              `json:"novelty_max_sim,omitempty"`
+
+	// v4 Token Efficiency, Speed & Long-Horizon options (all zero-value safe).
+	AutoDay0Tune            *bool   `json:"auto_day0_tune,omitempty"`
+	Day0MaxTrials           int     `json:"day0_max_trials,omitempty"`
+	T1PruneMaxRegressionPct float64 `json:"t1_prune_max_regression_pct,omitempty"`
+	T1PruneAuditRate        float64 `json:"t1_prune_audit_rate,omitempty"`
+	AdaptiveT2              bool    `json:"adaptive_t2,omitempty"`
+	EnableHashlineEdits     bool    `json:"enable_hashline_edits,omitempty"`
+	EnableGuidedJSON        bool    `json:"enable_guided_json,omitempty"`
+	EnableLongHorizon       bool    `json:"enable_long_horizon,omitempty"`
 }
 
 // orchestrateProposer adapts the canonical L3 orchestrate.Orchestrator into search.Proposer.
@@ -184,6 +194,21 @@ type SlowLLMTelemetry struct {
 	TrivialNoopRejects      int     `json:"trivial_noop_rejects"`
 	StagedCandidates        int     `json:"staged_candidates"`
 	StagedPromotions        int     `json:"staged_promotions"`
+	UncachedTokensPerValid  float64 `json:"uncached_tokens_per_valid,omitempty"`
+	TokensPerPctGain        float64 `json:"tokens_per_pct_gain,omitempty"`
+	ZeroLLMEvalPct          float64 `json:"zero_llm_eval_pct,omitempty"`
+	FirstTryValidPct        float64 `json:"first_try_valid_pct,omitempty"`
+	T1PrunedT2Skips         int     `json:"t1_pruned_t2_skips,omitempty"`
+	T2ProcsSaved            int     `json:"t2_procs_saved,omitempty"`
+	EpochCompactions        int     `json:"epoch_compactions,omitempty"`
+	SpeculativeCancels      int     `json:"speculative_cancels,omitempty"`
+	Day0TuneTrials          int     `json:"day0_tune_trials,omitempty"`
+	AutoRepairsApplied      int     `json:"auto_repairs_applied,omitempty"`
+	PlateauEscapes          int     `json:"plateau_escapes,omitempty"`
+	BanditWarmPriorsLoaded  int     `json:"bandit_warm_priors_loaded,omitempty"`
+	SlowFastPairsSaved      int     `json:"slow_fast_pairs_saved,omitempty"`
+	PlaybookBulletsApplied  int     `json:"playbook_bullets_applied,omitempty"`
+	BestRooflinePct         float64 `json:"best_roofline_pct,omitempty"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -254,13 +279,16 @@ func checkSearchPatchGuard(parentSrc, candSrc string, prop ProposalResponse, cfg
 	if cfg.ForbidWholeFile && strings.TrimSpace(prop.CandidateSource) != "" {
 		return "whole-file rewrite (candidate_source) is disabled; submit minimal SEARCH/REPLACE edits"
 	}
-	if cfg.MaxEdits > 0 && len(prop.Edits) > cfg.MaxEdits {
-		return fmt.Sprintf("%d edits exceed limit of %d; keep each patch minimal", len(prop.Edits), cfg.MaxEdits)
+	if cfg.MaxEdits > 0 && (len(prop.Edits)+len(prop.HashlineEdits)) > cfg.MaxEdits {
+		return fmt.Sprintf("%d edits exceed limit of %d; keep each patch minimal", len(prop.Edits)+len(prop.HashlineEdits), cfg.MaxEdits)
 	}
 	if cfg.MaxReplaceBytes > 0 {
 		total := 0
 		for _, e := range prop.Edits {
 			total += len(e.Replace)
+		}
+		for _, h := range prop.HashlineEdits {
+			total += len(h.Content)
 		}
 		if total > cfg.MaxReplaceBytes {
 			return fmt.Sprintf("replace text totals %d bytes, limit %d", total, cfg.MaxReplaceBytes)
@@ -272,37 +300,55 @@ func checkSearchPatchGuard(parentSrc, candSrc string, prop ProposalResponse, cfg
 	return tools.CheckProtectedDiff(parentSrc, candSrc, cfg.ProtectedPatterns)
 }
 
-func materializeProposal(parentSource, brokenSource string, prop ProposalResponse) (string, error) {
+func materializeProposal(parentSource, brokenSource string, prop ProposalResponse) (string, int, error) {
 	if strings.TrimSpace(prop.CandidateSource) != "" {
-		return prop.CandidateSource, nil
+		return prop.CandidateSource, 0, nil
 	}
-	applyAgainst := func(base string) (string, error) {
+	applyAgainst := func(base string) (string, int, error) {
 		cur := base
+		repairs := 0
 		var err error
-		if len(prop.Edits) > 0 {
-			cur, err = patch.ApplyEdits(cur, prop.Edits)
+		if len(prop.HashlineEdits) > 0 {
+			cur, err = patch.ApplyHashlineEdits(cur, prop.HashlineEdits)
 			if err != nil {
-				return "", fmt.Errorf("patch apply failed: %w", err)
+				return "", repairs, fmt.Errorf("hashline edit apply failed: %w", err)
 			}
+		}
+		if len(prop.Edits) > 0 {
+			next, eerr := patch.ApplyEdits(cur, prop.Edits)
+			if eerr != nil {
+				repairedOps, notes := patch.AutoRepairEdits(cur, prop.Edits)
+				if len(notes) > 0 {
+					if next2, eerr2 := patch.ApplyEdits(cur, repairedOps); eerr2 == nil {
+						next = next2
+						eerr = nil
+						repairs += len(notes)
+					}
+				}
+			}
+			if eerr != nil {
+				return "", repairs, fmt.Errorf("patch apply failed: %w", eerr)
+			}
+			cur = next
 		}
 		if len(prop.ParamOverrides) > 0 {
 			cur, _, err = patch.ApplyParamOverrides(cur, prop.ParamOverrides)
 			if err != nil {
-				return "", fmt.Errorf("param override failed: %w", err)
+				return "", repairs, fmt.Errorf("param override failed: %w", err)
 			}
 		}
 		if strings.TrimSpace(cur) == "" {
-			return "", fmt.Errorf("proposal produced empty source")
+			return "", repairs, fmt.Errorf("proposal produced empty source")
 		}
-		return cur, nil
+		return cur, repairs, nil
 	}
-	out, err := applyAgainst(parentSource)
+	out, rep, err := applyAgainst(parentSource)
 	if err != nil && brokenSource != "" && brokenSource != parentSource {
-		if out2, err2 := applyAgainst(brokenSource); err2 == nil {
-			return out2, nil
+		if out2, rep2, err2 := applyAgainst(brokenSource); err2 == nil {
+			return out2, rep2, nil
 		}
 	}
-	return out, err
+	return out, rep, err
 }
 
 // RunOptimize executes the autonomous search loop (kopt) strictly decoupled from the judge (funnel).
@@ -418,6 +464,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	var execWarmPromptTok, execWarmCachedTok int
 	var firstCallRecorded, firstExecRecorded bool
 	var totalLLMMs, totalEvalMs int64
+	var firstTryAttempts, firstTryValid int
 	seenCanonical := make(map[string]bool)
 	if len(ctrlRaw) > 0 {
 		seenCanonical[CanonicalCodeHash(string(ctrlRaw))] = true
@@ -551,6 +598,27 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 		archSummary = strings.Join(parts, ", ")
 	}
+	// Wire v4 long-horizon evolution + SQLite experience store + Bandit warm-start.
+	var lh *longHorizonEngine
+	if cfg.EnableLongHorizon || cfg.Store != nil {
+		lh = newLongHorizonEngine(ctx, cfg.Store, campaignID, archSummary, cfg.NumIslands)
+		if bandit.Steps == 0 && (cfg.MemoryStore != nil || cfg.Store != nil) {
+			sum.Telemetry.BanditWarmPriorsLoaded = WarmStartBandit(ctx, bandit, cfg.MemoryStore, cfg.Store)
+		}
+	}
+	if cfg.EnableGuidedJSON {
+		if op, ok := cfg.Proposer.(*OpenAICompatProposer); ok {
+			op.GuidedJSON = true
+		}
+		if pp, ok := cfg.Planner.(*OpenAICompatProposer); ok {
+			pp.GuidedJSON = true
+		}
+	}
+	if cfg.EnableHashlineEdits {
+		if op, ok := cfg.Proposer.(*OpenAICompatProposer); ok {
+			op.EnableHashlineEdits = true
+		}
+	}
 	staticPrefix := brief.BuildImmutablePrefix(cfg.KBStore, archSummary, cfg.ProfileSummary, headroomLines, 2400)
 
 	// Determine effective orchestrator mode.
@@ -576,15 +644,111 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	}
 	var execSession *PrefixSession
 	var planSession *PrefixSession
+	sessionPath := ""
+	if cfg.StateFile != "" {
+		sessionPath = cfg.StateFile + ".session.json"
+	}
 	if usePrefixSession {
 		sysPrompt := buildSystemPrompt(staticPrefix)
-		execSession = NewPrefixSession(sysPrompt, string(ctrlRaw), cfg.MaxSourcePromptBytes, cfg.MaxSessionTurns)
+		if sessionPath != "" {
+			if loaded, lerr := LoadPrefixSession(sessionPath); lerr == nil {
+				execSession = loaded
+			}
+		}
+		if execSession == nil {
+			execSession = NewPrefixSessionWithOptions(sysPrompt, string(ctrlRaw), cfg.MaxSourcePromptBytes, cfg.MaxSessionTurns, cfg.EnableHashlineEdits)
+		}
 		if canSharePrefixSession(cfg.Planner, cfg.Proposer) {
 			planSession = execSession
 		} else if cfg.Planner != nil {
-			planSession = NewPrefixSession(sysPrompt, string(ctrlRaw), cfg.MaxSourcePromptBytes, cfg.MaxSessionTurns)
+			planSession = NewPrefixSessionWithOptions(sysPrompt, string(ctrlRaw), cfg.MaxSourcePromptBytes, cfg.MaxSessionTurns, cfg.EnableHashlineEdits)
 		}
 		sum.Telemetry.PrefixSessionActive = true
+	}
+
+	// Day-0 zero-LLM knob discovery and multi-fidelity surrogate sweep before LLM Turn 0.
+	if cfg.AutoDay0Tune != nil && *cfg.AutoDay0Tune && cfg.Adapter != nil && cfg.Verifier != nil && len(cfg.Cases) > 0 {
+		knobs := patch.DiscoverKnobs(string(ctrlRaw))
+		if len(knobs) > 0 {
+			params := make(map[string][]string, len(knobs))
+			for _, k := range knobs {
+				if len(k.Values) > 1 {
+					params[k.Name] = k.Values
+				}
+			}
+			if len(params) > 0 {
+				day0Trials := cfg.Day0MaxTrials
+				if day0Trials <= 0 {
+					day0Trials = 12
+				}
+				d0Start := time.Now()
+				tr, terr := RunAutotune(TuneConfig{
+					TemplatePath:    cfg.ControlPath,
+					ControlPath:     cfg.ControlPath,
+					Cases:           cfg.Cases,
+					Space:           TuneSpace{Params: params, Strategy: "surrogate", MaxTrials: day0Trials},
+					Adapter:         cfg.Adapter,
+					T1Resident:      cfg.T1Resident,
+					Verifier:        cfg.Verifier,
+					MemoryStore:     cfg.MemoryStore,
+					ArchSpec:        cfg.ArchSpec,
+					MultiFidelity:   true,
+					PromoteTopK:     maxInt(1, cfg.PromoteTopK),
+					CacheFile:       cacheFile,
+					OutputDir:       filepath.Join(outDir, "day0-tune"),
+					SharedCacheRoot: sharedCache,
+					Policy:          cfg.LintPolicy,
+					CaseWeights:     cfg.CaseWeights,
+					Seed:            cfg.Seed,
+					SkipT0:          cfg.SkipT0,
+					TimingMode:      cfg.TimingMode,
+					FlushBytes:      cfg.FlushBytes,
+					PairedProcs:     cfg.PairedProcs,
+					PairedSample:    cfg.PairedSamples,
+					Monitor:         cfg.Monitor,
+					DeviceIndices:   cfg.DeviceIndices,
+				})
+				totalEvalMs += time.Since(d0Start).Milliseconds()
+				if terr == nil && tr.TrialsRun > 0 {
+					trCopy := tr
+					sum.TuneReport = &trCopy
+					sum.Telemetry.Day0TuneTrials = tr.TrialsRun
+					sum.Telemetry.AutotuneTrials += tr.TrialsRun
+					sum.Telemetry.ZeroLLMSteps++
+					sum.Telemetry.ZeroLLMEvals += tr.TrialsRun
+					sum.Telemetry.CandidatesEvaluated += tr.TrialsRun
+					if tr.BestCandPath != "" && tr.BestGain > 0 {
+						if bb, rerr := os.ReadFile(tr.BestCandPath); rerr == nil {
+							bestSrc := string(bb)
+							seenCanonical[CanonicalCodeHash(bestSrc)] = true
+							for cid, bu := range tr.BestCaseBaselineUs {
+								if _, exists := baselineUs[cid]; !exists && bu > 0 {
+									baselineUs[cid] = bu
+								}
+							}
+							rec := Candidate{
+								ID:              "day0-best",
+								ParentID:        "root",
+								Family:          "day0-autotune",
+								EpisodeID:       tr.BestEpisodeID,
+								SourcePath:      tr.BestCandPath,
+								Verdict:         "GAIN",
+								SpeedupPct:      tr.BestGain,
+								CaseLatenciesUs: tr.BestCaseLatenciesUs,
+								CaseVerdicts:    tr.BestCaseVerdicts,
+								Island:          0,
+								Valid:           true,
+							}
+							arch.Record(rec, bestSrc)
+							lastOutcomeLine = fmt.Sprintf("day0-best (day0-autotune): GAIN %.2f%%", tr.BestGain)
+							if lh != nil {
+								lh.Observe(ctx, rec, string(ctrlRaw), bestSrc, "", nil, &sum)
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	buildSnapshotLocked := func(iter int) loopSnapshot {
@@ -607,6 +771,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		if staged := arch.PopActiveStaged(); staged != nil {
 			parentNode = staged
 			parentID = staged.ID
+		} else if esc := lh.SelectEscapeParent(arch); esc != nil {
+			parentNode = esc
+			parentID = esc.ID
 		} else {
 			parentNode = arch.byID[parentID]
 			if parentNode == nil {
@@ -807,6 +974,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 							TargetCases:         curProp.TargetCases,
 							LastOutcome:         lastOutcomeLine,
 							GuardrailLine:       lastGuardrailLine,
+							ActiveLessons:       lh.ActiveHint(),
 							PlanStepInstruction: stepInstr,
 							RepairAttempt:       repair,
 							ErrorWindow:         errWin,
@@ -828,7 +996,12 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					curProp = repaired
 				}
 
-				candSrc, merr := materializeProposal(snap.parentSource, lastBrokenSrc, curProp)
+				candSrc, autoRepCnt, merr := materializeProposal(snap.parentSource, lastBrokenSrc, curProp)
+				if autoRepCnt > 0 {
+					mu.Lock()
+					sum.Telemetry.AutoRepairsApplied += autoRepCnt
+					mu.Unlock()
+				}
 				if merr != nil {
 					diagTrace = merr.Error()
 					recordFailureDigest(diagTrace)
@@ -1026,6 +1199,14 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						CaseWeights:     cfg.CaseWeights,
 						Seed:            cfg.Seed,
 						Policy:          cfg.LintPolicy,
+						T1PruneMaxRegressionPct: func() float64 {
+							if stagingTTL > 0 {
+								return 0
+							}
+							return cfg.T1PruneMaxRegressionPct
+						}(),
+						T1PruneAuditRate: cfg.T1PruneAuditRate,
+						AdaptiveT2:       cfg.AdaptiveT2 || (cfg.EnableLongHorizon && snap.parentID != "root"),
 					}
 					_, serr = sched.Submit(ctx, scheduler.WorkItem{
 						ID:         candID,
@@ -1053,6 +1234,25 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						continue
 					}
 					sum.Telemetry.CandidatesEvaluated++
+					mu.Lock()
+					sum.Telemetry.T1PrunedT2Skips += srep.PromotionStats.T1RegressionPruned
+					sum.Telemetry.T2ProcsSaved += srep.PromotionStats.T2ProcsSaved
+					if len(srep.RooflineReports) > 0 {
+						for _, rf := range srep.RooflineReports {
+							if rf.RooflinePct > sum.Telemetry.BestRooflinePct {
+								sum.Telemetry.BestRooflinePct = rf.RooflinePct
+							}
+						}
+					}
+					mu.Unlock()
+				}
+				if repair == 0 {
+					mu.Lock()
+					firstTryAttempts++
+					if srep.Passed {
+						firstTryValid++
+					}
+					mu.Unlock()
 				}
 				wall := time.Since(t0).Seconds()
 
@@ -1170,6 +1370,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					Valid:           valid,
 				}
 				arch.Record(candRec, candSrc)
+				if lh != nil {
+					lh.Observe(ctx, candRec, snap.parentSource, candSrc, srep.ErrorStage, srep.CompilerDiag, &sum)
+				}
 				if cfg.Store != nil {
 					_ = cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
 						CampaignID: campaignID,
@@ -1284,7 +1487,10 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 											DeviceIndex:     defaultDev,
 											CaseWeights:     cfg.CaseWeights,
 											Seed:            cfg.Seed,
-											Policy:          cfg.LintPolicy,
+											Policy:                  cfg.LintPolicy,
+											T1PruneMaxRegressionPct: cfg.T1PruneMaxRegressionPct,
+											T1PruneAuditRate:        cfg.T1PruneAuditRate,
+											AdaptiveT2:              true,
 										})
 										totalEvalMs += time.Since(xT0).Milliseconds()
 										if xerr == nil {
@@ -1374,7 +1580,6 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		var planHistory []string
 		consecFails := 0
 		consecPlanFails := 0
-		totalPlanFails := 0
 		planCooldown := 0
 		prevBestGainPct := 0.0
 		replanReason := "initial plan"
@@ -1389,6 +1594,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			dur   time.Duration
 		}
 		var pendingPrefetch chan prefetchedExec
+		var pendingPrefetchCancel context.CancelFunc
 		var pendingStepID string
 
 		makeExecReq := func(iter int, snap loopSnapshot, step PlanStep, stepInstr string) (ProposalRequest, string) {
@@ -1419,6 +1625,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				mu.Lock()
 				lo, gl := lastOutcomeLine, lastGuardrailLine
 				mu.Unlock()
+				pSync := execSession.SyncParent(snap.parentID, snap.parentSource)
 				delta = FormatCompactDelta(DeltaInput{
 					Iteration:           iter,
 					ParentID:            snap.parentID,
@@ -1426,6 +1633,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					TargetCases:         tCases,
 					LastOutcome:         lo,
 					GuardrailLine:       gl,
+					ParentSync:          pSync,
+					ActiveLessons:       lh.ActiveHint(),
 					PlanStepInstruction: stepInstr,
 				})
 				req.Messages = execSession.SnapshotForTurn(delta)
@@ -1437,7 +1646,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			if ctx.Err() != nil {
 				break
 			}
-			if len(planQueue) == 0 && totalPlanFails < 4 && planCooldown == 0 {
+			if len(planQueue) == 0 && planCooldown == 0 {
 				mu.Lock()
 				psnap := buildSnapshotLocked(evalsCompleted)
 				lo, gl := lastOutcomeLine, lastGuardrailLine
@@ -1454,11 +1663,14 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				var planDelta string
 				if planSession != nil {
+					pSync := planSession.SyncParent(psnap.parentID, psnap.parentSource)
 					planDelta = FormatCompactDelta(DeltaInput{
 						Iteration:     evalsCompleted,
 						ParentID:      psnap.parentID,
 						LastOutcome:   lo,
 						GuardrailLine: gl,
+						ParentSync:    pSync,
+						ActiveLessons: lh.ActiveHint(),
 						ReplanReason:  replanReason,
 						PlanHorizon:   cfg.PlanHorizon,
 						IsPlanTurn:    true,
@@ -1475,10 +1687,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				if perr != nil {
 					sum.Telemetry.FailedLLMCalls++
 					consecPlanFails++
-					totalPlanFails++
-					if consecPlanFails >= 2 {
-						planCooldown = 2
-						consecPlanFails = 0
+					shift := consecPlanFails - 1
+					if shift > 3 {
+						shift = 3
+					}
+					planCooldown = 1 << shift
+					if planCooldown > 8 {
+						planCooldown = 8
 					}
 					recordFailureDigest("planner error: " + perr.Error())
 					replanReason = "previous planner call failed"
@@ -1566,11 +1781,20 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			var execDelta string
 			if pendingPrefetch != nil && pendingStepID == step.StepID {
 				pf := <-pendingPrefetch
+				if pendingPrefetchCancel != nil {
+					pendingPrefetchCancel()
+					pendingPrefetchCancel = nil
+				}
 				pendingPrefetch = nil
 				pendingStepID = ""
 				prop, perr, execDelta = pf.prop, pf.err, pf.delta
 			} else {
 				if pendingPrefetch != nil {
+					if pendingPrefetchCancel != nil {
+						pendingPrefetchCancel()
+						pendingPrefetchCancel = nil
+						sum.Telemetry.SpeculativeCancels++
+					}
 					pf := <-pendingPrefetch
 					pendingPrefetch = nil
 					pendingStepID = ""
@@ -1622,12 +1846,14 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					mu.Unlock()
 					nreq, ndelta := makeExecReq(evalsCompleted+1, nsnap, nextStep, FormatStepInstruction(nextStep))
 					ch := make(chan prefetchedExec, 1)
+					pfCtx, pfCancel := context.WithCancel(ctx)
 					pendingPrefetch = ch
+					pendingPrefetchCancel = pfCancel
 					pendingStepID = nextStep.StepID
 					prefetchStart = time.Now()
 					go func(st PlanStep, req ProposalRequest, delta string) {
 						t0 := time.Now()
-						p, err := cfg.Proposer.Propose(ctx, req)
+						p, err := cfg.Proposer.Propose(pfCtx, req)
 						ch <- prefetchedExec{step: st, delta: delta, prop: p, err: err, dur: time.Since(t0)}
 					}(nextStep, nreq, ndelta)
 				}
@@ -1638,6 +1864,11 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			evalDur := time.Since(evalT0)
 			if out.err != nil {
 				if pendingPrefetch != nil {
+					if pendingPrefetchCancel != nil {
+						pendingPrefetchCancel()
+						pendingPrefetchCancel = nil
+						sum.Telemetry.SpeculativeCancels++
+					}
 					<-pendingPrefetch
 					pendingPrefetch = nil
 				}
@@ -1672,7 +1903,12 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			}
 			if pendingPrefetch != nil {
 				if needReplan {
-					// Drain and honestly account for discarded prefetched call before replanning.
+					// Cancel discarded speculative prefetch immediately instead of waiting on a slow LLM.
+					if pendingPrefetchCancel != nil {
+						pendingPrefetchCancel()
+						pendingPrefetchCancel = nil
+						sum.Telemetry.SpeculativeCancels++
+					}
 					pf := <-pendingPrefetch
 					pendingPrefetch = nil
 					pendingStepID = ""
@@ -1684,6 +1920,10 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 				} else {
 					pf := <-pendingPrefetch
+					if pendingPrefetchCancel != nil {
+						pendingPrefetchCancel()
+						pendingPrefetchCancel = nil
+					}
 					pendingPrefetch = nil
 					pendingStepID = ""
 					sum.Telemetry.LLMCalls++
@@ -1705,6 +1945,10 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			}
 		}
 		if pendingPrefetch != nil {
+			if pendingPrefetchCancel != nil {
+				pendingPrefetchCancel()
+				pendingPrefetchCancel = nil
+			}
 			pf := <-pendingPrefetch
 			pendingPrefetch = nil
 			sum.Telemetry.LLMCalls++
@@ -1756,6 +2000,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				var delta string
 				if execSession != nil {
+					pSync := execSession.SyncParent(snap.parentID, snap.parentSource)
 					delta = FormatCompactDelta(DeltaInput{
 						Iteration:     iter,
 						ParentID:      snap.parentID,
@@ -1763,6 +2008,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						TargetCases:   snap.rec.TargetCases,
 						LastOutcome:   lo,
 						GuardrailLine: gl,
+						ParentSync:    pSync,
+						ActiveLessons: lh.ActiveHint(),
 					})
 					req.Messages = execSession.SnapshotForTurn(delta)
 				}
@@ -1911,8 +2158,24 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			validNonRoot++
 		}
 	}
+	if execSession != nil {
+		sum.Telemetry.EpochCompactions = execSession.Compactions()
+		if sessionPath != "" {
+			_ = execSession.Save(sessionPath)
+		}
+	}
 	if validNonRoot > 0 && (totalPromptTok+totalOutputTok) > 0 {
 		sum.Telemetry.TokensPerValidCandidate = float64(totalPromptTok+totalOutputTok) / float64(validNonRoot)
+		sum.Telemetry.UncachedTokensPerValid = float64(sum.Telemetry.UncachedInputTokens+totalOutputTok) / float64(validNonRoot)
+	}
+	if sum.Best != nil && sum.Best.SpeedupPct > 0 && (sum.Telemetry.UncachedInputTokens+totalOutputTok) > 0 {
+		sum.Telemetry.TokensPerPctGain = float64(sum.Telemetry.UncachedInputTokens+totalOutputTok) / sum.Best.SpeedupPct
+	}
+	if sum.Telemetry.CandidatesEvaluated > 0 {
+		sum.Telemetry.ZeroLLMEvalPct = 100.0 * float64(sum.Telemetry.ZeroLLMEvals) / float64(sum.Telemetry.CandidatesEvaluated)
+	}
+	if firstTryAttempts > 0 {
+		sum.Telemetry.FirstTryValidPct = 100.0 * float64(firstTryValid) / float64(firstTryAttempts)
 	}
 	if sum.Telemetry.LLMCalls > 0 {
 		sum.Telemetry.EvaluationsPerLLMCall = float64(sum.Telemetry.CandidatesEvaluated) / float64(sum.Telemetry.LLMCalls)

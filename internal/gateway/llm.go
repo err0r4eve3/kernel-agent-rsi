@@ -63,6 +63,8 @@ type RoleProfile struct {
 	Timeout            time.Duration     `json:"timeout,omitempty"`             // hard ceiling per request
 	MaxRetries         int               `json:"max_retries,omitempty"`         // transient 429/502/503/504/network retries (default 2)
 	ResponseFormatJSON bool              `json:"response_format_json,omitempty"`
+	ResponseSchema     map[string]any    `json:"response_schema,omitempty"`
+	GuidedJSON         bool              `json:"guided_json,omitempty"` // fallback to vLLM/SGLang guided_json when json_schema rejected
 	SessionHeader      string            `json:"session_header,omitempty"`      // e.g. x-opencode-session
 	StickySessionID    string            `json:"sticky_session_id,omitempty"`   // preserves APC prefix cache
 	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`       // values never logged
@@ -207,6 +209,8 @@ type ChatRequest struct {
 	Temperature        *float64         `json:"temperature,omitempty"`
 	ThinkingOverride   ThinkingMode     `json:"thinking_override,omitempty"`
 	ResponseFormatJSON *bool            `json:"response_format_json,omitempty"`
+	ResponseSchema     map[string]any   `json:"response_schema,omitempty"`
+	GuidedJSON         *bool            `json:"guided_json,omitempty"`
 	Stream             *bool            `json:"stream,omitempty"`
 }
 
@@ -220,6 +224,7 @@ type ChatResponse struct {
 	ToolCalls              []ToolCall   `json:"tool_calls,omitempty"`
 	FinishReason           string       `json:"finish_reason,omitempty"`
 	AbortedReason          string       `json:"aborted_reason,omitempty"`
+	ConstrainedMode        string       `json:"constrained_mode,omitempty"` // json_schema | guided_json | json_object | none
 	StrippedParams         []string     `json:"stripped_params,omitempty"`
 	Usage                  LLMUsage     `json:"usage"`
 	TTFTMs                 int64        `json:"ttft_ms"`
@@ -241,6 +246,7 @@ type CallTelemetry struct {
 	TokensPerSec           float64      `json:"tokens_per_sec"`
 	Usage                  LLMUsage     `json:"usage"`
 	AbortedReason          string       `json:"aborted_reason,omitempty"`
+	ConstrainedMode        string       `json:"constrained_mode,omitempty"` // json_schema | guided_json | json_object | none
 	StrippedParams         []string     `json:"stripped_params,omitempty"`
 	RetriedWithoutThinking bool         `json:"retried_without_thinking,omitempty"`
 	Error                  string       `json:"error,omitempty"`
@@ -572,7 +578,26 @@ func (c *LLMClient) buildPayload(profile RoleProfile, req ChatRequest, mode Thin
 	if req.ResponseFormatJSON != nil {
 		wantJSON = *req.ResponseFormatJSON
 	}
-	if wantJSON && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "response_format") {
+	schema := profile.ResponseSchema
+	if len(req.ResponseSchema) > 0 {
+		schema = req.ResponseSchema
+	}
+	wantGuided := profile.GuidedJSON
+	if req.GuidedJSON != nil {
+		wantGuided = *req.GuidedJSON
+	}
+	if len(schema) > 0 && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "response_format_schema") {
+		payload["response_format"] = map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name":   "karsi_response",
+				"strict": true,
+				"schema": schema,
+			},
+		}
+	} else if len(schema) > 0 && wantGuided && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "guided_json") {
+		payload["guided_json"] = schema
+	} else if wantJSON && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "response_format") {
 		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
 	if len(req.Tools) > 0 && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "tools") {
@@ -596,13 +621,42 @@ var optionalStripOrder = []string{
 	"thinking",
 	"chat_template_kwargs",
 	"reasoning_effort",
+	"guided_json",
 	"response_format",
 	"tool_choice",
 	"tools",
 }
 
+func payloadConstrainedMode(payload map[string]any) string {
+	if rf, ok := payload["response_format"]; ok {
+		if m, ok := rf.(map[string]any); ok {
+			if t, ok := m["type"].(string); ok && t == "json_schema" {
+				return "json_schema"
+			}
+		}
+		return "json_object"
+	}
+	if _, ok := payload["guided_json"]; ok {
+		return "guided_json"
+	}
+	return "none"
+}
+
 func detectRejectedParam(errBody string, payload map[string]any) string {
 	low := strings.ToLower(errBody)
+	if rf, ok := payload["response_format"].(map[string]any); ok {
+		if t, _ := rf["type"].(string); t == "json_schema" {
+			if strings.Contains(low, "json_schema") || strings.Contains(low, "response_format") || strings.Contains(low, "schema") ||
+				strings.Contains(low, "unsupported") || strings.Contains(low, "invalid") || strings.Contains(low, "unknown") {
+				return "response_format_schema"
+			}
+		}
+	}
+	if _, ok := payload["guided_json"]; ok {
+		if strings.Contains(low, "guided_json") || strings.Contains(low, "extra") || strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") {
+			return "guided_json"
+		}
+	}
 	for _, p := range optionalStripOrder {
 		if _, present := payload[p]; present && strings.Contains(low, p) {
 			return p
@@ -656,6 +710,7 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 		resp, status, errBody, callErr := c.doHTTP(ctx, profile, base, apiKey, body, stream, mode)
 		if callErr == nil {
 			resp.StrippedParams = stripped
+			resp.ConstrainedMode = payloadConstrainedMode(payload)
 			c.recordTelemetry(CallTelemetry{
 				Role:           resp.Role,
 				Model:          resp.Model,

@@ -112,7 +112,7 @@ Commands:
   autotune                       Hardware-pruned multi-fidelity parameter sweep
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
-  bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit
+  bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit|calibrate-proxy
   queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server
@@ -1052,6 +1052,14 @@ func cmdOptimize(args []string) error {
 	optCampaignID := fs.String("campaign-id", "default", "campaign ID used when --db is set")
 	optSealRoot := fs.String("seal-root", "", "optional root dir to verify sealed campaign manifest before running")
 	optUseToolLoop := fs.Bool("use-tool-loop", false, "enable unified L3 tool micro-loop orchestrator when using gateway client")
+	autoDay0Tune := fs.Bool("auto-day0-tune", true, "run Day-0 zero-LLM knob discovery sweep before LLM Turn 0")
+	day0MaxTrials := fs.Int("day0-max-trials", 12, "max trials for Day-0 zero-LLM knob sweep")
+	t1PrunePct := fs.Float64("t1-prune-pct", -2.0, "T1 regression pruning threshold % (0 disables)")
+	t1AuditRate := fs.Float64("t1-audit-rate", 0.10, "deterministic fraction of T1-pruned candidates audited at T2")
+	adaptiveT2 := fs.Bool("adaptive-t2", true, "auto-escalate <2% gains to >=8 pairs and fast-path >=20% gains")
+	hashlineEdits := fs.Bool("hashline-edits", true, "enable LINE#HASH anchors in PrefixSession for compact edits")
+	guidedJSON := fs.Bool("guided-json", true, "enable json_schema -> guided_json -> json_object auto-strip cascade")
+	longHorizon := fs.Bool("long-horizon", true, "enable evo Population/BehaviorGrid/PUCT & Bandit warm-start")
 	_ = fs.Parse(args)
 
 	setFlags := map[string]bool{}
@@ -1280,6 +1288,31 @@ func cmdOptimize(args []string) error {
 	}
 	if setFlags["plan-horizon"] && *planHorizon > 0 {
 		ocfg.PlanHorizon = *planHorizon
+	}
+	if setFlags["auto-day0-tune"] || ocfg.AutoDay0Tune == nil {
+		v := *autoDay0Tune
+		ocfg.AutoDay0Tune = &v
+	}
+	if setFlags["day0-max-trials"] || ocfg.Day0MaxTrials == 0 {
+		ocfg.Day0MaxTrials = *day0MaxTrials
+	}
+	if setFlags["t1-prune-pct"] || ocfg.T1PruneMaxRegressionPct == 0 {
+		ocfg.T1PruneMaxRegressionPct = *t1PrunePct
+	}
+	if setFlags["t1-audit-rate"] || ocfg.T1PruneAuditRate == 0 {
+		ocfg.T1PruneAuditRate = *t1AuditRate
+	}
+	if setFlags["adaptive-t2"] || !ocfg.AdaptiveT2 {
+		ocfg.AdaptiveT2 = *adaptiveT2
+	}
+	if setFlags["hashline-edits"] || !ocfg.EnableHashlineEdits {
+		ocfg.EnableHashlineEdits = *hashlineEdits
+	}
+	if setFlags["guided-json"] || !ocfg.EnableGuidedJSON {
+		ocfg.EnableGuidedJSON = *guidedJSON
+	}
+	if setFlags["long-horizon"] || !ocfg.EnableLongHorizon {
+		ocfg.EnableLongHorizon = *longHorizon
 	}
 	if *optDBPath != "" {
 		db, derr := store.Open(*optDBPath)
@@ -1559,6 +1592,29 @@ func cmdBench(args []string) error {
 			return err
 		}
 		return printJSON(rep)
+	case "calibrate-proxy":
+		if *file == "" {
+			return fmt.Errorf("--file <anchors.json> is required for bench calibrate-proxy")
+		}
+		raw, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		var anchors []bench.ProxyAnchor
+		if err := json.Unmarshal(raw, &anchors); err != nil {
+			return fmt.Errorf("parse calibrate-proxy anchors: %w", err)
+		}
+		rep, err := bench.CalibrateProxy(anchors)
+		if err != nil {
+			return err
+		}
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+		if rep.Verdict != "PASS" {
+			os.Exit(1)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown bench subcommand %q", sub)
 	}

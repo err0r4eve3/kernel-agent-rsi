@@ -156,10 +156,13 @@ func TestMultiCaseIsolatedT2Parity(t *testing.T) {
 	if !rep.Passed || rep.StageReached != "T2" || len(rep.Verdicts) != 2 {
 		t.Fatalf("unexpected multi-case screen report: passed=%t stage=%s verdicts=%d reason=%s", rep.Passed, rep.StageReached, len(rep.Verdicts), rep.Reason)
 	}
-	// T2 must launch exactly 2*PairedProcs = 8 isolated bench-multi calls (not 2*2*4=16).
+	// T2 must launch exactly 2*PairedProcs = 8 isolated bench-multi calls; v4 also batches T1 (1 ctrl + 1 cand = 2 calls).
+	if rep.PromotionStats.T2ProcsExecuted != 8 {
+		t.Fatalf("expected T2ProcsExecuted=8, got %+v", rep.PromotionStats)
+	}
 	b, _ := os.ReadFile(benchCnt)
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("expected 8 isolated bench-multi calls (2*PairedProcs), got %d", len(lines))
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 bench-multi calls (2 T1 batched + 8 T2 isolated), got %d", len(lines))
 	}
 }

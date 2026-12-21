@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
@@ -20,27 +23,48 @@ type ChatMessage struct {
 // PrefixSession maintains a strictly append-only conversation history anchored on an
 // immutable [system, baseline_source] prefix so KV-cache-enabled inference servers
 // (vLLM/SGLang APC, DeepSeek/OpenCode Go) hit >= 97% on every warm turn (t >= 1).
+// When history reaches maxTurns, block/epoch compaction summarizes older turns ONCE
+// instead of sliding-window shifting on every turn (which would bust the entire KV cache).
 type PrefixSession struct {
-	mu       sync.Mutex
-	base     []ChatMessage // [system, baseline_source], NEVER mutated
-	history  []ChatMessage // append-only pairs of (user_delta, compact_assistant)
-	maxTurns int
+	mu             sync.Mutex
+	base           []ChatMessage // [system, baseline_source], NEVER mutated
+	history        []ChatMessage // append-only pairs of (user_delta, compact_assistant)
+	maxTurns       int
+	epoch          int
+	compactions    int
+	baselineSrc    string
+	lastParentID   string
+	lastParentSrc  string
+	hashlineBase   bool
+	milestoneNotes []string
 }
 
 // NewPrefixSession creates a new append-only session anchored on the immutable system prompt
 // and focused baseline root source.
 func NewPrefixSession(systemPrompt, baselineSource string, maxSourceBytes, maxTurns int) *PrefixSession {
+	return NewPrefixSessionWithOptions(systemPrompt, baselineSource, maxSourceBytes, maxTurns, false)
+}
+
+// NewPrefixSessionWithOptions creates a PrefixSession with optional hashline anchors on the baseline source.
+func NewPrefixSessionWithOptions(systemPrompt, baselineSource string, maxSourceBytes, maxTurns int, hashlineBase bool) *PrefixSession {
 	if maxTurns <= 0 {
-		maxTurns = 24
+		maxTurns = 32
 	}
 	focused := patch.FormatFocusedSource(baselineSource, maxSourceBytes, nil)
+	if hashlineBase {
+		focused = patch.FormatHashlines(focused, 1, 0)
+	}
 	baseUser := "## Baseline Source (root, immutable)\n```\n" + focused + "\n```"
 	return &PrefixSession{
 		base: []ChatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: baseUser},
 		},
-		maxTurns: maxTurns,
+		maxTurns:      maxTurns,
+		baselineSrc:   baselineSource,
+		lastParentID:  "root",
+		lastParentSrc: baselineSource,
+		hashlineBase:  hashlineBase,
 	}
 }
 
@@ -56,7 +80,9 @@ func (s *PrefixSession) SnapshotForTurn(deltaUser string) []ChatMessage {
 }
 
 // CommitTurn appends one completed (user_delta, compact_assistant) pair to history.
-// When history reaches maxTurns, it drops the oldest pair to bound context length.
+// When history exceeds maxTurns, it performs block/epoch compaction ONCE (preserving
+// the immutable base and the just-committed pair) instead of per-turn sliding-window
+// eviction that destroys KV prefix cache on every subsequent turn.
 func (s *PrefixSession) CommitTurn(deltaUser, compactAssistant string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,9 +93,137 @@ func (s *PrefixSession) CommitTurn(deltaUser, compactAssistant string) {
 		ChatMessage{Role: "user", Content: deltaUser},
 		ChatMessage{Role: "assistant", Content: compactAssistant},
 	)
-	for s.maxTurns > 0 && len(s.history)/2 > s.maxTurns {
-		s.history = append([]ChatMessage(nil), s.history[2:]...)
+	if s.maxTurns > 0 && len(s.history)/2 > s.maxTurns && len(s.history) >= 4 {
+		cutoff := len(s.history) - 2
+		var parts []string
+		for i := 0; i < cutoff; i += 2 {
+			u := trimMax(s.history[i].Content, 48)
+			a := trimMax(s.history[i+1].Content, 48)
+			if u != "" || a != "" {
+				parts = append(parts, u+"=>"+a)
+			}
+		}
+		epochSum := trimMax(strings.Join(parts, " | "), 400)
+		s.epoch++
+		s.compactions++
+		s.milestoneNotes = append(s.milestoneNotes, fmt.Sprintf("E%d:%s", s.epoch, epochSum))
+		if len(s.milestoneNotes) > 4 {
+			s.milestoneNotes = append([]string(nil), s.milestoneNotes[len(s.milestoneNotes)-4:]...)
+		}
+		newestU := s.history[cutoff]
+		newestA := s.history[cutoff+1]
+		s.history = []ChatMessage{
+			{Role: "user", Content: fmt.Sprintf("## Epoch %d Summary\n%s", s.epoch, strings.Join(s.milestoneNotes, "\n"))},
+			{Role: "assistant", Content: `{"epoch_ack":true}`},
+			newestU,
+			newestA,
+		}
 	}
+}
+
+// Epoch returns how many block compactions have rolled the session forward.
+func (s *PrefixSession) Epoch() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch
+}
+
+// Compactions returns total epoch compactions executed on this session.
+func (s *PrefixSession) Compactions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.compactions
+}
+
+// SyncParent emits a compact unified diff when the active parent kernel switches,
+// keeping the immutable baseline intact while grounding the model on the exact new parent.
+func (s *PrefixSession) SyncParent(parentID, parentSource string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if parentID == "" || parentID == s.lastParentID || parentSource == "" || parentSource == s.lastParentSrc {
+		return ""
+	}
+	prevID := s.lastParentID
+	diff := memory.UnifiedDiff(prevID, parentID, s.lastParentSrc, parentSource)
+	s.lastParentID = parentID
+	s.lastParentSrc = parentSource
+	if strings.TrimSpace(diff) == "" {
+		return ""
+	}
+	if len(diff) > 1200 {
+		diff = diff[:1200] + "\n...[diff truncated]"
+	}
+	return fmt.Sprintf("\n## Parent Sync (%s -> %s)\n```diff\n%s\n```", prevID, parentID, strings.TrimSpace(diff))
+}
+
+type persistedPrefixSession struct {
+	Base           []ChatMessage `json:"base"`
+	History        []ChatMessage `json:"history"`
+	MaxTurns       int           `json:"max_turns"`
+	Epoch          int           `json:"epoch"`
+	Compactions    int           `json:"compactions"`
+	BaselineSrc    string        `json:"baseline_src,omitempty"`
+	LastParentID   string        `json:"last_parent_id,omitempty"`
+	LastParentSrc  string        `json:"last_parent_src,omitempty"`
+	HashlineBase   bool          `json:"hashline_base,omitempty"`
+	MilestoneNotes []string      `json:"milestone_notes,omitempty"`
+}
+
+// Save atomically persists the PrefixSession for crash/restart resume without losing KV anchors.
+func (s *PrefixSession) Save(path string) error {
+	s.mu.Lock()
+	doc := persistedPrefixSession{
+		Base:           s.base,
+		History:        s.history,
+		MaxTurns:       s.maxTurns,
+		Epoch:          s.epoch,
+		Compactions:    s.compactions,
+		BaselineSrc:    s.baselineSrc,
+		LastParentID:   s.lastParentID,
+		LastParentSrc:  s.lastParentSrc,
+		HashlineBase:   s.hashlineBase,
+		MilestoneNotes: s.milestoneNotes,
+	}
+	s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// LoadPrefixSession restores a previously saved PrefixSession.
+func LoadPrefixSession(path string) (*PrefixSession, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc persistedPrefixSession
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc.Base) == 0 {
+		return nil, fmt.Errorf("persisted prefix session has empty base")
+	}
+	return &PrefixSession{
+		base:           doc.Base,
+		history:        doc.History,
+		maxTurns:       doc.MaxTurns,
+		epoch:          doc.Epoch,
+		compactions:    doc.Compactions,
+		baselineSrc:    doc.BaselineSrc,
+		lastParentID:   doc.LastParentID,
+		lastParentSrc:  doc.LastParentSrc,
+		hashlineBase:   doc.HashlineBase,
+		milestoneNotes: doc.MilestoneNotes,
+	}, nil
 }
 
 // TurnCount returns the number of committed turns currently in history.
@@ -90,6 +244,7 @@ func CompactAssistantJSON(prop ProposalResponse) string {
 		Family         string            `json:"family,omitempty"`
 		TargetCases    []int             `json:"target_cases,omitempty"`
 		Edits          []compactEdit     `json:"edits,omitempty"`
+		HashlineCount  int               `json:"hashline_count,omitempty"`
 		ParamOverrides map[string]string `json:"param_overrides,omitempty"`
 		HasTuneSpace   bool              `json:"has_tune_space,omitempty"`
 		BatchCount     int               `json:"batch_count,omitempty"`
@@ -98,6 +253,7 @@ func CompactAssistantJSON(prop ProposalResponse) string {
 		Hypothesis:     trimMax(prop.Hypothesis, 80),
 		Family:         prop.Family,
 		TargetCases:    prop.TargetCases,
+		HashlineCount:  len(prop.HashlineEdits),
 		ParamOverrides: prop.ParamOverrides,
 		HasTuneSpace:   prop.TuneSpace != nil && len(prop.TuneSpace.Params) > 0,
 		BatchCount:     len(prop.Batch),
@@ -164,6 +320,8 @@ type DeltaInput struct {
 	RepairAttempt       int
 	ErrorWindow         string
 	DiagnosticTrace     string
+	ParentSync          string
+	ActiveLessons       string
 }
 
 // FormatCompactDelta builds an ultra-terse per-turn user message (<~60 tokens for normal turns)
@@ -185,7 +343,7 @@ func FormatCompactDelta(in DeltaInput) string {
 		if in.GuardrailLine != "" {
 			sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 120))
 		}
-		sb.WriteString("\nEmit ONLY {\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"family\":\"...\",\"hypothesis\":\"...\",\"instruction\":\"...\",\"zero_llm\":false}]}.")
+		sb.WriteString("\nPlan JSON only.")
 		return sb.String()
 	}
 
@@ -202,6 +360,12 @@ func FormatCompactDelta(in DeltaInput) string {
 	if in.GuardrailLine != "" {
 		sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 120))
 	}
+	if strings.TrimSpace(in.ActiveLessons) != "" {
+		sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 220))
+	}
+	if strings.TrimSpace(in.ParentSync) != "" {
+		sb.WriteString(in.ParentSync)
+	}
 	if strings.TrimSpace(in.PlanStepInstruction) != "" {
 		sb.WriteString("\nStep: " + trimMax(in.PlanStepInstruction, 240))
 	}
@@ -214,7 +378,7 @@ func FormatCompactDelta(in DeltaInput) string {
 			sb.WriteString("\n## Repair Diagnostic\n```\n" + trimMax(in.DiagnosticTrace, 600) + "\n```")
 		}
 	} else {
-		sb.WriteString("\nEmit minimal JSON only (no full-file source).")
+		sb.WriteString("\nJSON only.")
 	}
 	return sb.String()
 }

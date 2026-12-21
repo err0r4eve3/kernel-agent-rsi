@@ -45,6 +45,7 @@ type ProposalRequest struct {
 type ProposalResponse struct {
 	CandidateSource    string             `json:"candidate_source,omitempty"`
 	Edits              []patch.EditOp     `json:"edits,omitempty"`
+	HashlineEdits      []patch.HashlineOp `json:"hashline_edits,omitempty"`
 	ParamOverrides     map[string]string  `json:"param_overrides,omitempty"`
 	TargetCases        []int              `json:"target_cases,omitempty"`
 	TuneSpace          *TuneSpace         `json:"tune_space,omitempty"`
@@ -67,6 +68,7 @@ type ProposalResponse struct {
 func (r ProposalResponse) HasAction() bool {
 	return strings.TrimSpace(r.CandidateSource) != "" ||
 		len(r.Edits) > 0 ||
+		len(r.HashlineEdits) > 0 ||
 		len(r.ParamOverrides) > 0 ||
 		(r.TuneSpace != nil && len(r.TuneSpace.Params) > 0) ||
 		len(r.Batch) > 0
@@ -196,7 +198,7 @@ func ParseLLMProposal(raw string) (ProposalResponse, error) {
 	cands := extractAllJSONObjects(clean)
 	var lastJSONErr error
 	for i := len(cands) - 1; i >= 0; i-- {
-		repaired := trailingCommaRe.ReplaceAllString(cands[i], "$1")
+		repaired := patch.AutoRepairJSONText(cands[i])
 		var out ProposalResponse
 		if err := json.Unmarshal([]byte(repaired), &out); err != nil {
 			lastJSONErr = err
@@ -248,6 +250,8 @@ type OpenAICompatProposer struct {
 	Temperature             *float64          // optional temperature (default 0.3)
 	ExtraHeaders            map[string]string // optional custom headers (values never logged)
 	ResponseFormatJSON      bool              // request response_format: {"type":"json_object"}
+	GuidedJSON              bool              // enable json_schema -> guided_json -> json_object auto-strip cascade
+	EnableHashlineEdits     bool              // advertise compact hashline_edits in system prompt
 	DisableThinking         bool              // disable reasoning tokens on ALL turns (prevents mid-session KV cache bust)
 	DisableThinkingOnRepair bool              // disable reasoning tokens on repair turns for fast recovery
 	ReasoningEffort         string            // optional reasoning_effort ("low"|"medium"|"high") on proposal/plan turns
@@ -312,7 +316,7 @@ func (p *OpenAICompatProposer) thinkingModeFor(isRepair bool) gateway.ThinkingMo
 	}
 }
 
-func (p *OpenAICompatProposer) gatewayFor(base, model string, isRepair bool) (*gateway.LLMClient, string) {
+func (p *OpenAICompatProposer) gatewayFor(base, model string, isRepair bool, schema map[string]any) (*gateway.LLMClient, string) {
 	keyEnv := p.APIKeyEnv
 	if keyEnv == "" {
 		keyEnv = "KARSI_LLM_API_KEY"
@@ -348,6 +352,8 @@ func (p *OpenAICompatProposer) gatewayFor(base, model string, isRepair bool) (*g
 		Timeout:            p.Timeout,
 		MaxRetries:         p.MaxRetries,
 		ResponseFormatJSON: p.ResponseFormatJSON,
+		ResponseSchema:     schema,
+		GuidedJSON:         p.GuidedJSON,
 		ExtraHeaders:       p.ExtraHeaders,
 		ExtraBody:          p.ExtraBody,
 	}
@@ -388,12 +394,17 @@ type rawLLMResult struct {
 }
 
 func (p *OpenAICompatProposer) chatThroughGateway(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int) (rawLLMResult, error) {
+	return p.chatThroughGatewayWithSchema(ctx, msgs, isRepair, fallbackMaxTokens, nil)
+}
+
+func (p *OpenAICompatProposer) chatThroughGatewayWithSchema(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int, schema map[string]any) (rawLLMResult, error) {
 	base, model := p.resolveEndpoint()
-	client, role := p.gatewayFor(base, model, isRepair)
+	client, role := p.gatewayFor(base, model, isRepair, schema)
 	resp, err := client.Chat(ctx, gateway.ChatRequest{
 		Role:              role,
 		Messages:          toGatewayMessages(msgs),
 		FallbackMaxTokens: fallbackMaxTokens,
+		ResponseSchema:    schema,
 	})
 	if err != nil {
 		return rawLLMResult{}, err
@@ -414,7 +425,7 @@ func (p *OpenAICompatProposer) chatThroughGateway(ctx context.Context, msgs []Ch
 
 // buildSystemPrompt is byte-identical across Planner, Executor, and Repair turns for APC cache hits.
 func buildSystemPrompt(staticPrefix string) string {
-	sys := "You are an expert GPU kernel optimization engineer. Return ONLY valid JSON with keys: hypothesis, family, target_cases, edits ([{search, replace}]), param_overrides ({K:V}), or optional tune_space ({params, strategy, max_trials}) / proposals ([...]). Keep each change minimal and single-variable. Never emit full-file candidate_source. Keep reasoning brief and focused. Never weaken correctness checks."
+	sys := "You are an expert GPU kernel optimization engineer. Return ONLY valid JSON with keys: hypothesis, family, target_cases, hashline_edits ([{op, start_line, start_hash, end_line, end_hash, content}]) or edits ([{search, replace}]), param_overrides ({K:V}), or optional tune_space ({params, strategy, max_trials}) / proposals ([...]). Prefer hashline_edits when LINE#HASH anchors are shown. Keep each change minimal and single-variable. Never emit full-file candidate_source. Keep reasoning brief and focused. Never weaken correctness checks."
 	if strings.TrimSpace(staticPrefix) != "" {
 		sys += "\n\n" + strings.TrimSpace(staticPrefix)
 	}
@@ -469,13 +480,17 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	}
 
 	isRepair := req.RepairAttempt > 0
-	raw, err := p.chatThroughGateway(ctx, msgs, isRepair, 0)
+	var schema map[string]any
+	if p.GuidedJSON {
+		schema = gateway.DefaultProposalSchema()
+	}
+	raw, err := p.chatThroughGatewayWithSchema(ctx, msgs, isRepair, 0, schema)
 	if err != nil {
 		return ProposalResponse{}, err
 	}
 	out, perr := ParseLLMProposal(raw.content)
 	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
-		if raw2, err2 := p.chatThroughGateway(ctx, msgs, true, p.MaxTokens); err2 == nil {
+		if raw2, err2 := p.chatThroughGatewayWithSchema(ctx, msgs, true, p.MaxTokens, schema); err2 == nil {
 			raw2.promptTok += raw.promptTok
 			raw2.cachedTok += raw.cachedTok
 			raw2.compTok += raw.compTok

@@ -249,31 +249,46 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 }
 
 func (s *Store) loadPerCaseVerdicts(episodeID string) map[string]string {
-	pairedPath := filepath.Join(s.blobsDir(episodeID), "paired.json")
-	b, err := os.ReadFile(pairedPath)
-	if err != nil {
-		return nil
-	}
-	var doc struct {
-		Verdicts []struct {
-			Case    any    `json:"case"`
-			Verdict string `json:"verdict"`
-		} `json:"verdicts"`
-	}
-	if err := json.Unmarshal(b, &doc); err != nil || len(doc.Verdicts) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(doc.Verdicts))
-	for _, v := range doc.Verdicts {
-		cs := strings.TrimSpace(formatAnyCase(v.Case))
-		if cs != "" {
-			out[cs] = v.Verdict
+	s.epMu.RLock()
+	if s.pairedCache != nil {
+		if cached, ok := s.pairedCache[episodeID]; ok {
+			s.epMu.RUnlock()
+			return cached
 		}
 	}
+	s.epMu.RUnlock()
+
+	pairedPath := filepath.Join(s.blobsDir(episodeID), "paired.json")
+	b, err := os.ReadFile(pairedPath)
+	var out map[string]string
+	if err == nil {
+		var doc struct {
+			Verdicts []struct {
+				Case    any    `json:"case"`
+				Verdict string `json:"verdict"`
+			} `json:"verdicts"`
+		}
+		if jerr := json.Unmarshal(b, &doc); jerr == nil && len(doc.Verdicts) > 0 {
+			out = make(map[string]string, len(doc.Verdicts))
+			for _, v := range doc.Verdicts {
+				cs := strings.TrimSpace(formatAnyCase(v.Case))
+				if cs != "" {
+					out[cs] = v.Verdict
+				}
+			}
+		}
+	}
+
+	s.epMu.Lock()
+	if s.pairedCache == nil {
+		s.pairedCache = make(map[string]map[string]string)
+	}
+	s.pairedCache[episodeID] = out
+	s.epMu.Unlock()
 	return out
 }
 
-// FindMixedEffects scans L2 episodes (including blobs/<id>/paired.json verdicts)
+// FindMixedEffects scans L2 episodes (reusing cached blobs/<id>/paired.json verdicts)
 // for candidates that achieved GAIN on some cases and REGRESSION on others.
 func (s *Store) FindMixedEffects() ([]MixedEffectHit, error) {
 	eps, err := s.ListEpisodes()
@@ -282,24 +297,13 @@ func (s *Store) FindMixedEffects() ([]MixedEffectHit, error) {
 	}
 	var hits []MixedEffectHit
 	for _, ep := range eps {
-		pairedPath := filepath.Join(s.blobsDir(ep.ID), "paired.json")
-		b, err := os.ReadFile(pairedPath)
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Verdicts []struct {
-				Case    any    `json:"case"`
-				Verdict string `json:"verdict"`
-			} `json:"verdicts"`
-		}
-		if err := json.Unmarshal(b, &doc); err != nil {
+		perCase := s.loadPerCaseVerdicts(ep.ID)
+		if len(perCase) == 0 {
 			continue
 		}
 		var gains, regs []string
-		for _, v := range doc.Verdicts {
-			cs := strings.TrimSpace(formatAnyCase(v.Case))
-			switch strings.ToUpper(strings.TrimSpace(v.Verdict)) {
+		for cs, v := range perCase {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
 			case "GAIN":
 				gains = append(gains, cs)
 			case "REGRESSION":

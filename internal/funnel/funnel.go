@@ -2,6 +2,7 @@ package funnel
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -175,6 +176,15 @@ type ScreenConfig struct {
 	DisableIdenticalBinaryShortCircuit bool
 	// OracleConfig overrides the harness-provided tolerance for oracle samples.
 	OracleConfig map[string]any
+	// T1PruneMaxRegressionPct prunes candidates at T1 when weighted T1 gain % is below this
+	// negative threshold (e.g. -2.0). Zero disables regression pruning (legacy behavior).
+	T1PruneMaxRegressionPct float64
+	// T1PruneAuditRate is the deterministic fraction [0,1] of T1-pruned candidates still
+	// promoted to T2 as CRC/BettingEProcess audit checks.
+	T1PruneAuditRate float64
+	// AdaptiveT2 escalates small (<2%) T1 gains to >=8 T2 pairs and starts huge (>=20%)
+	// gains with 3 pairs (topping up automatically if INCONCLUSIVE/NOISY).
+	AdaptiveT2 bool
 }
 
 // verdictSeverity orders verdicts from best to worst for aggregation across cases.
@@ -267,10 +277,15 @@ type PromotionStats struct {
 	CacheMisses         int `json:"cache_misses"`
 	T0Rejected          int `json:"t0_rejected"`
 	T1Incorrect         int `json:"t1_incorrect"`
-	T1EarlyStopped      int `json:"t1_early_stopped"`
-	T2Promoted          int `json:"t2_promoted"`
-	AuditPromoted       int `json:"audit_promoted"`
-	AuditFalseNegatives int `json:"audit_false_negatives"`
+	T1EarlyStopped      int  `json:"t1_early_stopped"`
+	T1MultiBatches      int  `json:"t1_multi_batches,omitempty"`
+	T1RegressionPruned  int  `json:"t1_regression_pruned,omitempty"`
+	T2Promoted          int  `json:"t2_promoted"`
+	T2ProcsExecuted     int  `json:"t2_procs_executed,omitempty"`
+	T2ProcsSaved        int  `json:"t2_procs_saved,omitempty"`
+	T2AdaptiveEscalated bool `json:"t2_adaptive_escalated,omitempty"`
+	AuditPromoted       int  `json:"audit_promoted"`
+	AuditFalseNegatives int  `json:"audit_false_negatives"`
 }
 
 type CompileImpactRow struct {
@@ -463,21 +478,102 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		return rep, nil
 	}
 
+	// --- Load T1 BaselineCache early so preflight & T1 batching can skip cached controls ---
+	cache, err := LoadBaselineCache(cfg.CacheFile)
+	if err != nil {
+		return rep, err
+	}
+	ctrlSHA, err := adapter.SHA256File(cfg.ControlPath)
+	if err != nil {
+		return rep, err
+	}
+	envFP := cfg.EnvFingerprint
+	if envFP == "" {
+		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
+	}
+
 	// --- Identical-binary short-circuit (zero GPU timing) ---
 	// A candidate whose native binary equals the control's cannot change latency; timing it
 	// only produces noise and a CHECK_MEASUREMENT verdict 2*paired_procs processes later.
 	if !cfg.DisableIdenticalBinaryShortCircuit && cfg.T1Resident == nil {
-		cs, _ := adapter.SHA256File(cfg.ControlPath)
 		ds, _ := adapter.SHA256File(cfg.CandidatePath)
-		if cs != "" && cs != ds {
+		if ctrlSHA != "" && ctrlSHA != ds {
 			allSame := len(cfg.Cases) > 0
 			var sig string
-			for _, caseID := range cfg.Cases {
-				var pre [2]adapter.MeasureResult
-				for side, src := range [2]string{cfg.ControlPath, cfg.CandidatePath} {
+			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+				var uncachedCtrl []int
+				ctrlSigs := make(map[int]*string, len(cfg.Cases))
+				for _, cid := range cfg.Cases {
+					key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
+					if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
+						s := *ent.NativeSignature
+						ctrlSigs[cid] = &s
+					} else {
+						uncachedCtrl = append(uncachedCtrl, cid)
+					}
+				}
+				if len(uncachedCtrl) > 0 {
+					rep.AdapterCalls++
+					rep.PromotionStats.T1MultiBatches++
+					cRes, cerr := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
+						SourcePath: cfg.ControlPath,
+						Cases:      uncachedCtrl,
+						Mode:       cfg.Mode,
+						Seed:       cfg.Seed,
+						CacheRoot:  cacheRoot,
+					})
+					if cerr != nil {
+						return rep, cerr
+					}
+					for cid, r := range cRes {
+						ctrlSigs[cid] = r.NativeSignature
+					}
+				}
+				rep.AdapterCalls++
+				rep.PromotionStats.T1MultiBatches++
+				dRes, derr := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
+					SourcePath: cfg.CandidatePath,
+					Cases:      cfg.Cases,
+					Mode:       cfg.Mode,
+					Seed:       cfg.Seed,
+					CacheRoot:  cacheRoot,
+				})
+				if derr != nil {
+					return rep, derr
+				}
+				for _, cid := range cfg.Cases {
+					a := ctrlSigs[cid]
+					b := dRes[cid].NativeSignature
+					if a == nil || b == nil || *a == "" || *a != *b {
+						allSame = false
+						break
+					}
+					sig = *a
+				}
+			} else {
+				for _, caseID := range cfg.Cases {
+					var a, b *string
+					key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
+					if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
+						s := *ent.NativeSignature
+						a = &s
+					} else {
+						rep.AdapterCalls++
+						r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
+							SourcePath: cfg.ControlPath,
+							Case:       caseID,
+							Mode:       cfg.Mode,
+							Seed:       cfg.Seed + caseID,
+							CacheRoot:  cacheRoot,
+						})
+						if err != nil {
+							return rep, err
+						}
+						a = r.NativeSignature
+					}
 					rep.AdapterCalls++
 					r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
-						SourcePath: src,
+						SourcePath: cfg.CandidatePath,
 						Case:       caseID,
 						Mode:       cfg.Mode,
 						Seed:       cfg.Seed + caseID,
@@ -486,14 +582,13 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 					if err != nil {
 						return rep, err
 					}
-					pre[side] = r
+					b = r.NativeSignature
+					if a == nil || b == nil || *a == "" || *a != *b {
+						allSame = false
+						break
+					}
+					sig = *a
 				}
-				a, b := pre[0].NativeSignature, pre[1].NativeSignature
-				if a == nil || b == nil || *a == "" || *a != *b {
-					allSame = false
-					break
-				}
-				sig = *a
 			}
 			if allSame {
 				if len(sig) > 12 {
@@ -509,19 +604,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		}
 	}
 
-	// --- T1: Fast screening with baseline memoization + UQ ShapeEarlyStopper ---
-	cache, err := LoadBaselineCache(cfg.CacheFile)
-	if err != nil {
-		return rep, err
-	}
-	ctrlSHA, err := adapter.SHA256File(cfg.ControlPath)
-	if err != nil {
-		return rep, err
-	}
-	envFP := cfg.EnvFingerprint
-	if envFP == "" {
-		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
-	}
+	// --- T1: Fast screening with baseline memoization + multi-case batching + UQ ShapeEarlyStopper ---
 
 	measureT1 := func(req adapter.MeasureRequest) (adapter.MeasureResult, error) {
 		if cfg.T1Resident != nil {
@@ -540,189 +623,312 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	allSameNativeSig := !cfg.DisableIdenticalBinaryShortCircuit && cfg.T1Resident != nil && len(cfg.Cases) > 0
 	var lastIdenticalSig string
 
-	for _, caseID := range cfg.Cases {
-		key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
-		var ctrlUs float64
-		var ctrlNativeSig *string
-		hit := false
-		if ent, ok := cache.Entries[key]; ok {
-			ctrlUs = ent.MedianUs
-			ctrlNativeSig = ent.NativeSignature
-			hit = true
-			rep.PromotionStats.CacheHits++
-		} else {
-			rep.PromotionStats.CacheMisses++
-			rep.AdapterCalls++
-			res, err := measureT1(adapter.MeasureRequest{
-				SourcePath:  cfg.ControlPath,
-				Case:        caseID,
-				Mode:        cfg.Mode,
-				Seed:        cfg.Seed + caseID,
-				Samples:     cfg.ScreenSamples,
-				TimingMode:  cfg.TimingMode,
-				FlushBytes:  cfg.FlushBytes,
-				Monitor:     cfg.Monitor,
-				DeviceIndex: cfg.DeviceIndex,
-				CacheRoot:   cacheRoot,
-			})
-			if err != nil {
-				return rep, err
+	// Build case chunks for T1 multi-case batching when supported by the adapter.
+	useT1Multi := len(cfg.Cases) > 1 && (cfg.Adapter.SupportsMultiCase || cfg.T1Resident != nil)
+	chunkSize := len(cfg.Cases)
+	if useT1Multi && cfg.EarlyStopLambda != nil && len(cfg.Cases) > 8 {
+		chunkSize = cfg.EarlyStopKMin
+		if chunkSize < 4 {
+			chunkSize = 4
+		}
+	}
+	if chunkSize <= 0 {
+		chunkSize = 1
+	}
+
+	for startIdx := 0; startIdx < len(cfg.Cases) && !t1Rejected; startIdx += chunkSize {
+		endIdx := startIdx + chunkSize
+		if endIdx > len(cfg.Cases) {
+			endIdx = len(cfg.Cases)
+		}
+		chunk := cfg.Cases[startIdx:endIdx]
+
+		var ctrlBatch map[int]adapter.MeasureResult
+		var candBatch map[int]adapter.MeasureResult
+
+		if useT1Multi && len(chunk) > 1 {
+			var uncachedCtrl []int
+			for _, cid := range chunk {
+				key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
+				if _, ok := cache.Entries[key]; !ok {
+					uncachedCtrl = append(uncachedCtrl, cid)
+				}
 			}
-			if res.PtxasRaw != "" {
-				ctrlCompileLog = res.PtxasRaw
-			} else if res.CompileStderr != "" {
-				ctrlCompileLog = res.CompileStderr
+			if len(uncachedCtrl) > 0 {
+				if cfg.T1Resident != nil {
+					if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+						SourcePath:  cfg.ControlPath,
+						Cases:       uncachedCtrl,
+						Mode:        cfg.Mode,
+						Seed:        cfg.Seed,
+						Samples:     cfg.ScreenSamples,
+						TimingMode:  cfg.TimingMode,
+						FlushBytes:  cfg.FlushBytes,
+						Monitor:     cfg.Monitor,
+						DeviceIndex: cfg.DeviceIndex,
+						CacheRoot:   cacheRoot,
+					}); merr == nil {
+						ctrlBatch = mres
+						rep.AdapterCalls++
+						rep.PromotionStats.T1MultiBatches++
+					}
+				} else if cfg.Adapter.SupportsMultiCase {
+					mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+						SourcePath:  cfg.ControlPath,
+						Cases:       uncachedCtrl,
+						Mode:        cfg.Mode,
+						Seed:        cfg.Seed,
+						Samples:     cfg.ScreenSamples,
+						TimingMode:  cfg.TimingMode,
+						FlushBytes:  cfg.FlushBytes,
+						Monitor:     cfg.Monitor,
+						DeviceIndex: cfg.DeviceIndex,
+						CacheRoot:   cacheRoot,
+					})
+					if merr != nil {
+						return rep, merr
+					}
+					ctrlBatch = mres
+					rep.AdapterCalls++
+					rep.PromotionStats.T1MultiBatches++
+				}
 			}
-			if res.CompileOK != nil && !*res.CompileOK {
-				rep.StageReached = "T1"
-				rep.ErrorStage = "compile"
-				rep.DiagnosticTrace = res.CompileStderr
-				rep.Reason = fmt.Sprintf("T1 control compile failed on case=%d", caseID)
-				if res.PtxasRaw != "" {
-					if pr, perr := cfg.Verifier.ParsePtxas(res.PtxasRaw); perr == nil {
-						rep.PtxasReport = &pr
+			// Only run candidate batch if control cases succeeded or were cached.
+			if cfg.T1Resident != nil {
+				if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+					SourcePath:  cfg.CandidatePath,
+					Cases:       chunk,
+					Mode:        cfg.Mode,
+					Seed:        cfg.Seed,
+					Samples:     cfg.ScreenSamples,
+					TimingMode:  cfg.TimingMode,
+					FlushBytes:  cfg.FlushBytes,
+					Monitor:     cfg.Monitor,
+					DeviceIndex: cfg.DeviceIndex,
+					CacheRoot:   cacheRoot,
+				}); merr == nil {
+					candBatch = mres
+					rep.AdapterCalls++
+					rep.PromotionStats.T1MultiBatches++
+				}
+			} else if cfg.Adapter.SupportsMultiCase {
+				mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+					SourcePath:  cfg.CandidatePath,
+					Cases:       chunk,
+					Mode:        cfg.Mode,
+					Seed:        cfg.Seed,
+					Samples:     cfg.ScreenSamples,
+					TimingMode:  cfg.TimingMode,
+					FlushBytes:  cfg.FlushBytes,
+					Monitor:     cfg.Monitor,
+					DeviceIndex: cfg.DeviceIndex,
+					CacheRoot:   cacheRoot,
+				})
+				if merr != nil {
+					return rep, merr
+				}
+				candBatch = mres
+				rep.AdapterCalls++
+				rep.PromotionStats.T1MultiBatches++
+			}
+		}
+
+		for _, caseID := range chunk {
+			key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
+			var ctrlUs float64
+			var ctrlNativeSig *string
+			hit := false
+			if ent, ok := cache.Entries[key]; ok {
+				ctrlUs = ent.MedianUs
+				ctrlNativeSig = ent.NativeSignature
+				hit = true
+				rep.PromotionStats.CacheHits++
+			} else {
+				rep.PromotionStats.CacheMisses++
+				var res adapter.MeasureResult
+				if br, ok := ctrlBatch[caseID]; ok {
+					res = br
+				} else {
+					rep.AdapterCalls++
+					var rerr error
+					res, rerr = measureT1(adapter.MeasureRequest{
+						SourcePath:  cfg.ControlPath,
+						Case:        caseID,
+						Mode:        cfg.Mode,
+						Seed:        cfg.Seed + caseID,
+						Samples:     cfg.ScreenSamples,
+						TimingMode:  cfg.TimingMode,
+						FlushBytes:  cfg.FlushBytes,
+						Monitor:     cfg.Monitor,
+						DeviceIndex: cfg.DeviceIndex,
+						CacheRoot:   cacheRoot,
+					})
+					if rerr != nil {
+						return rep, rerr
 					}
 				}
-				recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
-				return rep, nil
+				if res.PtxasRaw != "" {
+					ctrlCompileLog = res.PtxasRaw
+				} else if res.CompileStderr != "" {
+					ctrlCompileLog = res.CompileStderr
+				}
+				if res.CompileOK != nil && !*res.CompileOK {
+					rep.StageReached = "T1"
+					rep.ErrorStage = "compile"
+					rep.DiagnosticTrace = res.CompileStderr
+					rep.Reason = fmt.Sprintf("T1 control compile failed on case=%d", caseID)
+					if res.PtxasRaw != "" {
+						if pr, perr := cfg.Verifier.ParsePtxas(res.PtxasRaw); perr == nil {
+							rep.PtxasReport = &pr
+						}
+					}
+					recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
+					return rep, nil
+				}
+				if res.MedianUs == nil || *res.MedianUs <= 0 {
+					return rep, fmt.Errorf("T1 control returned invalid median_us for case=%d", caseID)
+				}
+				ctrlUs = *res.MedianUs
+				ctrlNativeSig = res.NativeSignature
+				cache.Entries[key] = BaselineEntry{
+					MedianUs:        ctrlUs,
+					NativeSignature: res.NativeSignature,
+					Correct:         res.Correct,
+					Timestamp:       time.Now().UTC().Format(time.RFC3339),
+				}
 			}
-			if res.MedianUs == nil || *res.MedianUs <= 0 {
-				return rep, fmt.Errorf("T1 control returned invalid median_us for case=%d", caseID)
-			}
-			ctrlUs = *res.MedianUs
-			ctrlNativeSig = res.NativeSignature
-			cache.Entries[key] = BaselineEntry{
-				MedianUs:        ctrlUs,
-				NativeSignature: res.NativeSignature,
-				Correct:         res.Correct,
-				Timestamp:       time.Now().UTC().Format(time.RFC3339),
-			}
-		}
 
-		rep.AdapterCalls++
-		candRes, err := measureT1(adapter.MeasureRequest{
-			SourcePath:  cfg.CandidatePath,
-			Case:        caseID,
-			Mode:        cfg.Mode,
-			Seed:        cfg.Seed + caseID,
-			Samples:     cfg.ScreenSamples,
-			TimingMode:  cfg.TimingMode,
-			FlushBytes:  cfg.FlushBytes,
-			Monitor:     cfg.Monitor,
-			DeviceIndex: cfg.DeviceIndex,
-			CacheRoot:   cacheRoot,
-		})
-		if err != nil {
-			return rep, err
-		}
-		if candRes.PtxasRaw != "" {
-			if pr, perr := cfg.Verifier.ParsePtxas(candRes.PtxasRaw); perr == nil {
-				rep.PtxasReport = &pr
-			}
-		}
-		candCompileLog := candRes.PtxasRaw
-		if candCompileLog == "" {
-			candCompileLog = candRes.CompileStderr
-		}
-		if candCompileLog != "" {
-			if cd, derr := cfg.Verifier.ParseCompilerDiag(candCompileLog, 8); derr == nil {
-				rep.CompilerDiag = &cd
-			}
-			if ctrlCompileLog != "" {
-				if rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlCompileLog, candCompileLog, cfg.ArchSpec, nil, nil); rerr == nil {
-					rep.ResourceDiff = &rd
-				}
-			}
-		}
-		if candRes.CompileOK != nil && !*candRes.CompileOK {
-			t1Rejected = true
-			rep.ErrorStage = "compile"
-			rep.DiagnosticTrace = candRes.CompileStderr
-			rep.PromotionStats.T1Incorrect = 1
-			t1RejectReason = fmt.Sprintf("T1 compile failed on case=%d", caseID)
-			break
-		}
-		if candRes.SanitizerPassed != nil && !*candRes.SanitizerPassed {
-			t1Rejected = true
-			rep.ErrorStage = "sanitizer"
-			rep.DiagnosticTrace = candRes.SanitizerStderr
-			rep.PromotionStats.T1Incorrect = 1
-			t1RejectReason = fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
-			break
-		}
-		if !candRes.Correct {
-			t1Rejected = true
-			rep.ErrorStage = "check"
-			rep.DiagnosticTrace = candRes.CheckStderr
-			if candRes.CheckStderr != "" {
-				var warpPtr *uint64
-				if cfg.ArchSpec != nil && cfg.ArchSpec.WarpSize != nil && *cfg.ArchSpec.WarpSize > 0 {
-					w := *cfg.ArchSpec.WarpSize
-					warpPtr = &w
-				}
-				if nd, nerr := cfg.Verifier.DiagnoseNumerical(verify.NumericalDiagRequest{
-					CheckStderr:    candRes.CheckStderr,
-					TargetWarpSize: warpPtr,
-				}); nerr == nil {
-					rep.NumericalDiag = &nd
-				}
-			}
-			rep.PromotionStats.T1Incorrect = 1
-			t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
-			break
-		}
-		if candRes.OracleOutPath != "" && cfg.Verifier != nil {
-			oa, oerr := AuditOracleSample(cfg.Verifier, candRes.OracleOutPath, cfg.OracleConfig)
-			if oerr != nil {
-				oa = OracleAuditResult{Reasons: []string{"oracle sample unreadable: " + oerr.Error()}}
-			}
-			if rep.OracleAudits == nil {
-				rep.OracleAudits = map[int]OracleAuditResult{}
-			}
-			rep.OracleAudits[caseID] = oa
-			if !oa.Passed {
-				t1Rejected = true
-				rep.ErrorStage = "oracle"
-				rep.DiagnosticTrace = joinReasons(oa.Reasons)
-				rep.PromotionStats.T1Incorrect = 1
-				t1RejectReason = fmt.Sprintf("T1 framework oracle rejected case=%d: %s", caseID, joinReasons(oa.Reasons))
-				break
-			}
-		}
-		if candRes.MedianUs == nil || *candRes.MedianUs <= 0 {
-			return rep, fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
-		}
-		candUs := *candRes.MedianUs
-		if allSameNativeSig {
-			if candRes.SourceSHA256 == ctrlSHA || ctrlNativeSig == nil || candRes.NativeSignature == nil || *ctrlNativeSig == "" || *ctrlNativeSig != *candRes.NativeSignature {
-				allSameNativeSig = false
+			var candRes adapter.MeasureResult
+			if br, ok := candBatch[caseID]; ok {
+				candRes = br
 			} else {
-				lastIdenticalSig = *ctrlNativeSig
+				rep.AdapterCalls++
+				var rerr error
+				candRes, rerr = measureT1(adapter.MeasureRequest{
+					SourcePath:  cfg.CandidatePath,
+					Case:        caseID,
+					Mode:        cfg.Mode,
+					Seed:        cfg.Seed + caseID,
+					Samples:     cfg.ScreenSamples,
+					TimingMode:  cfg.TimingMode,
+					FlushBytes:  cfg.FlushBytes,
+					Monitor:     cfg.Monitor,
+					DeviceIndex: cfg.DeviceIndex,
+					CacheRoot:   cacheRoot,
+				})
+				if rerr != nil {
+					return rep, rerr
+				}
 			}
-		}
-		logSp := math.Log(ctrlUs / candUs)
-		rep.T1Summary = append(rep.T1Summary, T1CaseResult{
-			Case:         caseID,
-			ControlUs:    ctrlUs,
-			CandidateUs:  candUs,
-			ControlCache: hit,
-			Correct:      candRes.Correct,
-			LogSpeedup:   logSp,
-		})
-
-		zero := 0.0
-		pairs = append(pairs, [2]*float64{&logSp, &zero})
-		if cfg.EarlyStopLambda != nil {
-			es, err := cfg.Verifier.EarlyStop(cfg.EarlyStopLambda, cfg.EarlyStopKMin, cfg.EarlyStopDelta, "t", nil, pairs)
-			if err != nil {
-				return rep, err
+			if candRes.PtxasRaw != "" {
+				if pr, perr := cfg.Verifier.ParsePtxas(candRes.PtxasRaw); perr == nil {
+					rep.PtxasReport = &pr
+				}
 			}
-			if es.Stopped {
+			candCompileLog := candRes.PtxasRaw
+			if candCompileLog == "" {
+				candCompileLog = candRes.CompileStderr
+			}
+			if candCompileLog != "" {
+				if cd, derr := cfg.Verifier.ParseCompilerDiag(candCompileLog, 8); derr == nil {
+					rep.CompilerDiag = &cd
+				}
+				if ctrlCompileLog != "" {
+					if rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlCompileLog, candCompileLog, cfg.ArchSpec, nil, nil); rerr == nil {
+						rep.ResourceDiff = &rd
+					}
+				}
+			}
+			if candRes.CompileOK != nil && !*candRes.CompileOK {
 				t1Rejected = true
-				rep.T1StoppedAt = es.StopAt
-				rep.PromotionStats.T1EarlyStopped = 1
-				t1RejectReason = fmt.Sprintf("T1 early-stopped at shape %d", *es.StopAt)
+				rep.ErrorStage = "compile"
+				rep.DiagnosticTrace = candRes.CompileStderr
+				rep.PromotionStats.T1Incorrect = 1
+				t1RejectReason = fmt.Sprintf("T1 compile failed on case=%d", caseID)
 				break
+			}
+			if candRes.SanitizerPassed != nil && !*candRes.SanitizerPassed {
+				t1Rejected = true
+				rep.ErrorStage = "sanitizer"
+				rep.DiagnosticTrace = candRes.SanitizerStderr
+				rep.PromotionStats.T1Incorrect = 1
+				t1RejectReason = fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
+				break
+			}
+			if !candRes.Correct {
+				t1Rejected = true
+				rep.ErrorStage = "check"
+				rep.DiagnosticTrace = candRes.CheckStderr
+				if candRes.CheckStderr != "" {
+					var warpPtr *uint64
+					if cfg.ArchSpec != nil && cfg.ArchSpec.WarpSize != nil && *cfg.ArchSpec.WarpSize > 0 {
+						w := *cfg.ArchSpec.WarpSize
+						warpPtr = &w
+					}
+					if nd, nerr := cfg.Verifier.DiagnoseNumerical(verify.NumericalDiagRequest{
+						CheckStderr:    candRes.CheckStderr,
+						TargetWarpSize: warpPtr,
+					}); nerr == nil {
+						rep.NumericalDiag = &nd
+					}
+				}
+				rep.PromotionStats.T1Incorrect = 1
+				t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
+				break
+			}
+			if candRes.OracleOutPath != "" && cfg.Verifier != nil {
+				oa, oerr := AuditOracleSample(cfg.Verifier, candRes.OracleOutPath, cfg.OracleConfig)
+				if oerr != nil {
+					oa = OracleAuditResult{Reasons: []string{"oracle sample unreadable: " + oerr.Error()}}
+				}
+				if rep.OracleAudits == nil {
+					rep.OracleAudits = map[int]OracleAuditResult{}
+				}
+				rep.OracleAudits[caseID] = oa
+				if !oa.Passed {
+					t1Rejected = true
+					rep.ErrorStage = "oracle"
+					rep.DiagnosticTrace = joinReasons(oa.Reasons)
+					rep.PromotionStats.T1Incorrect = 1
+					t1RejectReason = fmt.Sprintf("T1 framework oracle rejected case=%d: %s", caseID, joinReasons(oa.Reasons))
+					break
+				}
+			}
+			if candRes.MedianUs == nil || *candRes.MedianUs <= 0 {
+				return rep, fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
+			}
+			candUs := *candRes.MedianUs
+			if allSameNativeSig {
+				if candRes.SourceSHA256 == ctrlSHA || ctrlNativeSig == nil || candRes.NativeSignature == nil || *ctrlNativeSig == "" || *ctrlNativeSig != *candRes.NativeSignature {
+					allSameNativeSig = false
+				} else {
+					lastIdenticalSig = *ctrlNativeSig
+				}
+			}
+			logSp := math.Log(ctrlUs / candUs)
+			rep.T1Summary = append(rep.T1Summary, T1CaseResult{
+				Case:         caseID,
+				ControlUs:    ctrlUs,
+				CandidateUs:  candUs,
+				ControlCache: hit,
+				Correct:      candRes.Correct,
+				LogSpeedup:   logSp,
+			})
+
+			zero := 0.0
+			pairs = append(pairs, [2]*float64{&logSp, &zero})
+			if cfg.EarlyStopLambda != nil {
+				es, err := cfg.Verifier.EarlyStop(cfg.EarlyStopLambda, cfg.EarlyStopKMin, cfg.EarlyStopDelta, "t", nil, pairs)
+				if err != nil {
+					return rep, err
+				}
+				if es.Stopped {
+					t1Rejected = true
+					rep.T1StoppedAt = es.StopAt
+					rep.PromotionStats.T1EarlyStopped = 1
+					t1RejectReason = fmt.Sprintf("T1 early-stopped at shape %d", *es.StopAt)
+					break
+				}
 			}
 		}
 	}
@@ -744,9 +950,26 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		return rep, nil
 	}
 
-	if t1Rejected && !cfg.AuditAllRejected {
+	// --- Optional T1 regression pruning gate with deterministic UQ audit sampling ---
+	prunedAuditSample := false
+	if !t1Rejected && !cfg.T1Only && cfg.T1PruneMaxRegressionPct < 0 && len(rep.T1Summary) > 0 {
+		t1Gain := weightedT1GainPct(rep.T1Summary, cfg.CaseWeights)
+		if t1Gain < cfg.T1PruneMaxRegressionPct {
+			t1Rejected = true
+			rep.PromotionStats.T1RegressionPruned = 1
+			t1RejectReason = fmt.Sprintf("T1 regression gate pruned (weighted T1 gain %.2f%% < %.2f%%)", t1Gain, cfg.T1PruneMaxRegressionPct)
+			if cfg.T1PruneAuditRate > 0 && deterministicSample(candBytes, cfg.T1PruneAuditRate) {
+				prunedAuditSample = true
+			}
+		}
+	}
+
+	if t1Rejected && !cfg.AuditAllRejected && !prunedAuditSample {
 		rep.StageReached = "T1"
 		rep.Reason = t1RejectReason
+		if rep.PromotionStats.T1RegressionPruned > 0 {
+			rep.PromotionStats.T2ProcsSaved += 2 * cfg.PairedProcs
+		}
 		recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
 		return rep, nil
 	}
@@ -762,7 +985,21 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	} else {
 		rep.PromotionStats.T2Promoted = 1
 	}
-	schedule := BalancedOrder(cfg.PairedProcs)
+	effectiveProcs := cfg.PairedProcs
+	fastPathHuge := false
+	if cfg.AdaptiveT2 && !t1Rejected && len(rep.T1Summary) > 0 {
+		t1Gain := weightedT1GainPct(rep.T1Summary, cfg.CaseWeights)
+		if math.Abs(t1Gain) < 2.0 && effectiveProcs < 8 {
+			effectiveProcs = 8
+			rep.PromotionStats.T2AdaptiveEscalated = true
+		} else if t1Gain >= 20.0 && effectiveProcs > 3 {
+			rep.PromotionStats.T2ProcsSaved += 2 * (effectiveProcs - 3)
+			effectiveProcs = 3
+			fastPathHuge = true
+		}
+	}
+	schedule := BalancedOrder(effectiveProcs)
+	rep.PromotionStats.T2ProcsExecuted = len(schedule)
 	sources := [2]string{cfg.ControlPath, cfg.CandidatePath}
 	var rows []map[string]any
 
@@ -990,6 +1227,96 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	hasGain := false
 	hasBad := false
 	agg := AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
+	// Adaptive T2 top-up: if huge-gain fast path returned INCONCLUSIVE/NOISY, run extra pairs up to max(PairedProcs, 8).
+	if fastPathHuge && (agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY") {
+		targetProcs := cfg.PairedProcs
+		if targetProcs < 8 {
+			targetProcs = 8
+		}
+		if targetProcs > effectiveProcs {
+			extraProcs := targetProcs - effectiveProcs
+			extraSched := BalancedOrder(extraProcs)
+			rep.PromotionStats.T2ProcsSaved = 0
+			rep.PromotionStats.T2ProcsExecuted += len(extraSched)
+			rep.PromotionStats.T2AdaptiveEscalated = true
+			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+				var extraMulti [2][]map[int]adapter.MeasureResult
+				for _, side := range extraSched {
+					rep.AdapterCalls++
+					mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+						SourcePath:  sources[side],
+						Cases:       cfg.Cases,
+						Mode:        cfg.Mode,
+						Seed:        cfg.Seed,
+						Samples:     cfg.PairedSamples,
+						TimingMode:  cfg.TimingMode,
+						FlushBytes:  cfg.FlushBytes,
+						Monitor:     cfg.Monitor,
+						DeviceIndex: cfg.DeviceIndex,
+						CacheRoot:   cacheRoot,
+					})
+					if merr != nil {
+						return rep, merr
+					}
+					extraMulti[side] = append(extraMulti[side], mres)
+				}
+				for i, row := range rows {
+					cid, _ := caseIDOf(row["case"])
+					prevPairs, _ := row["pairs_us"].([][]float64)
+					for j := 0; j < len(extraMulti[0]) && j < len(extraMulti[1]); j++ {
+						r0, r1 := extraMulti[0][j][cid], extraMulti[1][j][cid]
+						if r0.MedianUs != nil && r1.MedianUs != nil {
+							prevPairs = append(prevPairs, []float64{*r0.MedianUs, *r1.MedianUs})
+						}
+					}
+					rows[i]["pairs_us"] = prevPairs
+					if prevSched, ok := row["schedule"].([]int); ok {
+						rows[i]["schedule"] = append(prevSched, extraSched...)
+					}
+				}
+			} else {
+				for i, row := range rows {
+					cid, _ := caseIDOf(row["case"])
+					var extraRuns [2][]adapter.MeasureResult
+					for _, side := range extraSched {
+						rep.AdapterCalls++
+						r, rerr := cfg.Adapter.Measure(adapter.MeasureRequest{
+							SourcePath:  sources[side],
+							Case:        cid,
+							Mode:        cfg.Mode,
+							Seed:        cfg.Seed + cid,
+							Samples:     cfg.PairedSamples,
+							TimingMode:  cfg.TimingMode,
+							FlushBytes:  cfg.FlushBytes,
+							Monitor:     cfg.Monitor,
+							DeviceIndex: cfg.DeviceIndex,
+							CacheRoot:   cacheRoot,
+						})
+						if rerr != nil {
+							return rep, rerr
+						}
+						extraRuns[side] = append(extraRuns[side], r)
+					}
+					prevPairs, _ := row["pairs_us"].([][]float64)
+					for j := 0; j < len(extraRuns[0]) && j < len(extraRuns[1]); j++ {
+						if extraRuns[0][j].MedianUs != nil && extraRuns[1][j].MedianUs != nil {
+							prevPairs = append(prevPairs, []float64{*extraRuns[0][j].MedianUs, *extraRuns[1][j].MedianUs})
+						}
+					}
+					rows[i]["pairs_us"] = prevPairs
+					if prevSched, ok := row["schedule"].([]int); ok {
+						rows[i]["schedule"] = append(prevSched, extraSched...)
+					}
+				}
+			}
+			vres, err = cfg.Verifier.Verdict(rows, opts)
+			if err != nil {
+				return rep, err
+			}
+			rep.Verdicts = vres.Verdicts
+			agg = AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
+		}
+	}
 	rep.Aggregate = &agg
 	hasGain = agg.HasGain
 	hasBad = agg.HasBad || agg.HasRegression || agg.GainPct <= 0
@@ -1191,4 +1518,37 @@ func strPtrEq(a, b *string) bool {
 		return false
 	}
 	return *a == *b
+}
+
+func weightedT1GainPct(summary []T1CaseResult, weights map[int]float64) float64 {
+	var wCtrl, wCand float64
+	for _, s := range summary {
+		if s.ControlUs <= 0 || s.CandidateUs <= 0 {
+			continue
+		}
+		w := 1.0
+		if weights != nil {
+			if cw, ok := weights[s.Case]; ok && cw > 0 {
+				w = cw
+			}
+		}
+		wCtrl += w * s.ControlUs
+		wCand += w * s.CandidateUs
+	}
+	if wCtrl <= 0 {
+		return 0
+	}
+	return 100.0 * (1.0 - wCand/wCtrl)
+}
+
+func deterministicSample(data []byte, rate float64) bool {
+	if rate <= 0 {
+		return false
+	}
+	if rate >= 1 {
+		return true
+	}
+	sum := sha256.Sum256(data)
+	u := float64(binary.BigEndian.Uint32(sum[:4])) / float64(math.MaxUint32)
+	return u < rate
 }

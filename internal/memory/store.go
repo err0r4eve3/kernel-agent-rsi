@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -129,6 +130,16 @@ type Store struct {
 	tainted        map[string]bool
 	lastPolicyHash string
 	lastEpCount    int
+
+	// Separate lock for episode & paired.json caches so SyncNotes (holding s.mu) can call ListEpisodes safely.
+	epMu         sync.RWMutex
+	epCache      []Episode
+	epByID       map[string]Episode
+	epStatSize   int64
+	epStatMtime  int64
+	epCacheValid bool
+	epDiskReads  atomic.Int64
+	pairedCache  map[string]map[string]string
 }
 
 // Open initializes directory structure under root and attaches a Rust verifier client.
@@ -395,6 +406,30 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 		return Episode{}, err
 	}
 
+	// Keep generation cache warm after append without re-parsing episodes.jsonl.
+	if fi, serr := os.Stat(s.episodesPath()); serr == nil {
+		s.epMu.Lock()
+		if s.epCacheValid {
+			s.epCache = append(s.epCache, ep)
+			if s.epByID == nil {
+				s.epByID = make(map[string]Episode, len(s.epCache))
+			}
+			s.epByID[ep.ID] = ep
+			s.epStatSize = fi.Size()
+			s.epStatMtime = fi.ModTime().UnixNano()
+		} else {
+			s.epCacheValid = false
+		}
+		if s.pairedCache != nil {
+			delete(s.pairedCache, ep.ID)
+		}
+		s.epMu.Unlock()
+	} else {
+		s.epMu.Lock()
+		s.epCacheValid = false
+		s.epMu.Unlock()
+	}
+
 	if s.index != nil {
 		docText := strings.Join([]string{ep.ID, ep.Family, ep.Verdict, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
 		if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
@@ -404,9 +439,42 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	return ep, nil
 }
 
-// ListEpisodes returns all L2 episodes in append order.
+// EpisodeDiskReads returns how many times episodes.jsonl was parsed from disk (for cache diagnostics).
+func (s *Store) EpisodeDiskReads() int64 {
+	return s.epDiskReads.Load()
+}
+
+// ListEpisodes returns all L2 episodes in append order, using a size+mtime generation cache
+// to avoid repeated O(N) JSONL scans inside tight search loops.
 func (s *Store) ListEpisodes() ([]Episode, error) {
-	f, err := os.Open(s.episodesPath())
+	path := s.episodesPath()
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		s.epMu.Lock()
+		s.epCache = nil
+		s.epByID = nil
+		s.epStatSize = 0
+		s.epStatMtime = 0
+		s.epCacheValid = true
+		s.epMu.Unlock()
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	sz := fi.Size()
+	mt := fi.ModTime().UnixNano()
+	s.epMu.RLock()
+	if s.epCacheValid && s.epStatSize == sz && s.epStatMtime == mt {
+		cp := make([]Episode, len(s.epCache))
+		copy(cp, s.epCache)
+		s.epMu.RUnlock()
+		return cp, nil
+	}
+	s.epMu.RUnlock()
+
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -415,7 +483,9 @@ func (s *Store) ListEpisodes() ([]Episode, error) {
 	}
 	defer f.Close()
 
+	s.epDiskReads.Add(1)
 	var out []Episode
+	byID := make(map[string]Episode)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
@@ -428,22 +498,34 @@ func (s *Store) ListEpisodes() ([]Episode, error) {
 			return nil, fmt.Errorf("corrupt episode JSONL line: %w", err)
 		}
 		out = append(out, ep)
+		byID[ep.ID] = ep
 	}
-	return out, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	s.epMu.Lock()
+	s.epCache = out
+	s.epByID = byID
+	s.epStatSize = sz
+	s.epStatMtime = mt
+	s.epCacheValid = true
+	s.epMu.Unlock()
+
+	cp := make([]Episode, len(out))
+	copy(cp, out)
+	return cp, nil
 }
 
-// GetEpisode looks up a single L2 episode by ID.
+// GetEpisode looks up a single L2 episode by ID using the generation cache.
 func (s *Store) GetEpisode(id string) (Episode, bool, error) {
-	eps, err := s.ListEpisodes()
-	if err != nil {
+	if _, err := s.ListEpisodes(); err != nil {
 		return Episode{}, false, err
 	}
-	for _, ep := range eps {
-		if ep.ID == id {
-			return ep, true, nil
-		}
-	}
-	return Episode{}, false, nil
+	s.epMu.RLock()
+	ep, ok := s.epByID[id]
+	s.epMu.RUnlock()
+	return ep, ok, nil
 }
 
 // KnownEpisodeIDs returns all L2 episode IDs for memlint provenance checks.

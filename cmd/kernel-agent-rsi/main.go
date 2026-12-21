@@ -99,7 +99,7 @@ Commands:
   lint kernel|memory|ledger      Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
-  diag ptxas|sanitizer|compiler  Parse ptxas, compute-sanitizer, or generic compiler stderr digest
+  diag ptxas|sanitizer|compiler|resource-diff|numerical  Parse compiler/sanitizer logs, resource diff, or numerical failure
   kb search|list                 Search read-only hardware/Kernel-Zoo knowledge base cards
   brief                          Build single-turn byte-capped context pack for slow LLMs
   patch                          Apply surgical SEARCH/REPLACE edits or --param K=V overrides
@@ -583,12 +583,63 @@ func cmdScreen(args []string) error {
 
 func cmdDiag(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: diag <ptxas|sanitizer> --file <log>")
+		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)
-	file := fs.String("file", "", "compiler or sanitizer log path")
+	file := fs.String("file", "", "compiler, sanitizer, or check log path")
+	ctrlLog := fs.String("control-log", "", "control compiler log path (for resource-diff)")
+	candLog := fs.String("candidate-log", "", "candidate compiler log path (for resource-diff)")
+	archSpecPath := fs.String("arch-spec", "", "optional arch-spec JSON path (for resource-diff)")
+	threads := fs.Uint64("threads", 0, "optional threads_per_block (for resource-diff occupancy)")
+	gridCTAs := fs.Uint64("grid-ctas", 0, "optional grid_ctas (for resource-diff)")
+	warpSize := fs.Uint64("warp-size", 0, "optional target warp size (for numerical diag)")
 	_ = fs.Parse(args[1:])
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	if sub == "resource-diff" {
+		if *ctrlLog == "" || *candLog == "" {
+			return fmt.Errorf("--control-log and --candidate-log are required for diag resource-diff")
+		}
+		cb, err := os.ReadFile(*ctrlLog)
+		if err != nil {
+			return err
+		}
+		nb, err := os.ReadFile(*candLog)
+		if err != nil {
+			return err
+		}
+		var arch *verify.ArchSpec
+		if *archSpecPath != "" {
+			ab, err := os.ReadFile(*archSpecPath)
+			if err != nil {
+				return err
+			}
+			var spec verify.ArchSpec
+			if err := json.Unmarshal(ab, &spec); err != nil {
+				return err
+			}
+			arch = &spec
+		}
+		var tpbPtr, gridPtr *uint64
+		if *threads > 0 {
+			tpbPtr = threads
+		}
+		if *gridCTAs > 0 {
+			gridPtr = gridCTAs
+		}
+		rep, err := c.DiffCompilerResources(string(cb), string(nb), arch, tpbPtr, gridPtr)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	}
+
 	if *file == "" {
 		return fmt.Errorf("--file is required")
 	}
@@ -596,11 +647,6 @@ func cmdDiag(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := verify.NewClient("")
-	if err != nil {
-		return err
-	}
-	defer c.Close()
 	switch sub {
 	case "ptxas":
 		rep, err := c.ParsePtxas(string(raw))
@@ -616,6 +662,19 @@ func cmdDiag(args []string) error {
 		return printJSON(rep)
 	case "compiler":
 		rep, err := c.ParseCompilerDiag(string(raw), 8)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "numerical":
+		var wp *uint64
+		if *warpSize > 0 {
+			wp = warpSize
+		}
+		rep, err := c.DiagnoseNumerical(verify.NumericalDiagRequest{
+			CheckStderr:    string(raw),
+			TargetWarpSize: wp,
+		})
 		if err != nil {
 			return err
 		}
@@ -781,6 +840,7 @@ func cmdAutotune(args []string) error {
 	multiFidelity := fs.Bool("multi-fidelity", false, "screen all feasible configs with T1 then promote top-K to T2")
 	promoteTopK := fs.Int("promote-top-k", 2, "top-K distinct configs promoted to fresh T2 in multi-fidelity mode")
 	threadsParam := fs.String("threads-param", "", "override TuneSpace threads_param for static pruning")
+	devicesStr := fs.String("devices", "", "comma-separated GPU device indices (e.g. 0,1,2)")
 	_ = fs.Parse(args)
 
 	sb, err := os.ReadFile(*spaceFile)
@@ -801,6 +861,13 @@ func cmdAutotune(args []string) error {
 	cases, err := parseCaseList(*casesStr)
 	if err != nil {
 		return err
+	}
+	var devIndices []int
+	if *devicesStr != "" {
+		devIndices, err = parseCaseList(*devicesStr)
+		if err != nil {
+			return fmt.Errorf("invalid --devices: %w", err)
+		}
 	}
 	c, err := verify.NewClient("")
 	if err != nil {
@@ -834,6 +901,7 @@ func cmdAutotune(args []string) error {
 		SkipT0:        *skipT0,
 		TimingMode:    *timingMode,
 		FlushBytes:    *flushBytes,
+		DeviceIndices: devIndices,
 	})
 	if err != nil {
 		return err
@@ -872,7 +940,17 @@ func cmdOptimize(args []string) error {
 	enableRouter := fs.Bool("enable-auto-router", false, "synthesize dispatch_router.json and dispatch_router.h")
 	rsiInterval := fs.Int("rsi-dream-interval", 0, "run RSI dream->gate->apply every N episodes (0 disables)")
 	stateFile := fs.String("state-file", "", "optional checkpoint path for resume")
+	disableThinkingOnRepair := fs.Bool("disable-thinking-on-repair", true, "disable reasoning tokens on repair turns")
+	responseFormatJSON := fs.Bool("response-format-json", false, "request JSON-object response format from OpenAI-compatible endpoints")
+	thinkingBudget := fs.Int("thinking-budget", 0, "optional max_tokens cap for proposal turns")
+	repairThinkingBudget := fs.Int("repair-thinking-budget", 0, "optional max_tokens cap for repair turns")
+	enableCrossover := fs.Bool("enable-crossover", true, "attempt zero-LLM-turn orthogonal diff crossover on winners")
+	disableEarlyStop := fs.Bool("disable-early-stop", false, "disable T1 shape early stopping")
+	devicesStr := fs.String("devices", "", "comma-separated GPU device indices (e.g. 0,1,2)")
 	_ = fs.Parse(args)
+
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	var ocfg search.OptimizeConfig
 	if *cfgFile != "" {
@@ -889,7 +967,7 @@ func cmdOptimize(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(ocfg.Cases) == 0 {
+	if setFlags["cases"] || len(ocfg.Cases) == 0 {
 		ocfg.Cases = cases
 	}
 	var prop search.Proposer
@@ -902,12 +980,16 @@ func cmdOptimize(args []string) error {
 		prop = &search.CmdProposer{Cmd: cmd}
 	case "openai":
 		prop = &search.OpenAICompatProposer{
-			BaseURL:       *baseURL,
-			Model:         *model,
-			APIKeyEnv:     *apiKeyEnv,
-			AllowNoAPIKey: *allowNoKey,
-			Stream:        *stream,
-			ChunkTimeout:  *chunkTimeout,
+			BaseURL:                 *baseURL,
+			Model:                   *model,
+			APIKeyEnv:               *apiKeyEnv,
+			AllowNoAPIKey:           *allowNoKey,
+			Stream:                  *stream,
+			ChunkTimeout:            *chunkTimeout,
+			ResponseFormatJSON:      *responseFormatJSON,
+			DisableThinkingOnRepair: *disableThinkingOnRepair,
+			ThinkingBudget:          *thinkingBudget,
+			RepairThinkingBudget:    *repairThinkingBudget,
 		}
 	case "mock":
 		prop = &search.MockProposer{}
@@ -941,38 +1023,53 @@ func cmdOptimize(args []string) error {
 	if err != nil {
 		return err
 	}
-	if ocfg.ControlPath == "" {
+	if setFlags["control"] || ocfg.ControlPath == "" {
 		ocfg.ControlPath = *ctrl
 	}
-	if ocfg.Strategy == "" {
+	if setFlags["strategy"] || ocfg.Strategy == "" {
 		ocfg.Strategy = search.Strategy(*strategy)
 	}
-	if ocfg.Budget == 0 {
+	if setFlags["budget"] || ocfg.Budget == 0 {
 		ocfg.Budget = *budget
 	}
-	if ocfg.MaxRepairAttempts == 0 {
+	if setFlags["max-repairs"] || ocfg.MaxRepairAttempts == 0 {
 		ocfg.MaxRepairAttempts = *maxRepairs
 	}
-	if ocfg.PrefetchDepth == 0 {
+	if setFlags["prefetch"] || ocfg.PrefetchDepth == 0 {
 		ocfg.PrefetchDepth = *prefetch
 	}
-	if ocfg.BatchSize == 0 {
+	if setFlags["batch-size"] || ocfg.BatchSize == 0 {
 		ocfg.BatchSize = *batchSize
 	}
-	if ocfg.MaxBriefBytes == 0 {
+	if setFlags["max-brief-bytes"] || ocfg.MaxBriefBytes == 0 {
 		ocfg.MaxBriefBytes = *maxBriefBytes
 	}
-	if ocfg.OutputDir == "" {
+	if setFlags["output-dir"] || ocfg.OutputDir == "" {
 		ocfg.OutputDir = *outDir
 	}
-	if ocfg.StateFile == "" {
+	if setFlags["state-file"] || ocfg.StateFile == "" {
 		ocfg.StateFile = *stateFile
 	}
-	if ocfg.RSIDreamInterval == 0 {
+	if setFlags["rsi-dream-interval"] || ocfg.RSIDreamInterval == 0 {
 		ocfg.RSIDreamInterval = *rsiInterval
 	}
-	if *enableRouter {
-		ocfg.EnableAutoRouter = true
+	if setFlags["enable-auto-router"] || *enableRouter {
+		ocfg.EnableAutoRouter = *enableRouter
+	}
+	if setFlags["enable-crossover"] {
+		ocfg.EnableCrossover = *enableCrossover
+	} else if !ocfg.EnableCrossover {
+		ocfg.EnableCrossover = *enableCrossover
+	}
+	if setFlags["disable-early-stop"] || *disableEarlyStop {
+		ocfg.DisableEarlyStop = *disableEarlyStop
+	}
+	if setFlags["devices"] && *devicesStr != "" {
+		devs, derr := parseCaseList(*devicesStr)
+		if derr != nil {
+			return fmt.Errorf("invalid --devices: %w", derr)
+		}
+		ocfg.DeviceIndices = devs
 	}
 	if arch != nil {
 		ocfg.ArchSpec = arch
@@ -983,10 +1080,10 @@ func cmdOptimize(args []string) error {
 	ocfg.MemoryStore = st
 	ocfg.KBStore = kbs
 	ocfg.SkipT0 = ocfg.SkipT0 || *skipT0
-	if ocfg.TimingMode == "" {
+	if setFlags["timing-mode"] || ocfg.TimingMode == "" {
 		ocfg.TimingMode = *timingMode
 	}
-	if ocfg.FlushBytes == 0 {
+	if setFlags["flush-bytes"] || ocfg.FlushBytes == 0 {
 		ocfg.FlushBytes = *flushBytes
 	}
 	sum, err := search.RunOptimize(context.Background(), ocfg)

@@ -44,10 +44,11 @@ Query past truth via `kernel-agent-rsi memory closed-index`, `kernel-agent-rsi m
    - Parse compiler spills and sanitizer hazards via `diag ptxas` / `diag sanitizer` and rank model bottlenecks via `bench amdahl`.
    - Run `optimize --strategy map-elites` (with Bounded Reflector) + `autotune` for decoupled parameter sweeps.
    - Export redacted RLVR/GRPO trajectories (preserving anti-hack negatives) via `memory export-rlvr`.
-9. **Slow self-hosted LLM & FlashMLA/DSA loop (v0.6)**:
-   - Check analytical regime/headroom via `bench attention-roofline --file workload.json --arch-spec arch.json`.
-   - Build single-turn context via `brief` (<= 3.6 KB) or MCP `context_pack`, apply minimal edits via `patch` / MCP `apply_patch`, and compress compiler stderr via `diag compiler`.
-   - Launch `optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --stream --chunk-timeout 180s --prefetch 1 --batch-size 2 --enable-auto-router` (uses multi-fidelity hardware-pruned autotune, UCB1 bandit scheduling, per-case specialist banking, and C++ `dispatch_router.h` emission).
+9. **Slow self-hosted LLM & FlashMLA/DSA loop (v0.6–v0.9)**:
+   - Check analytical regime/headroom/waves/split-KV via `bench attention-roofline --file workload.json --arch-spec arch.json`.
+   - Lint 64-lane wavefront portability (`KP11–KP14`) with `target_warp_size: 64` in policy JSON.
+   - Build single-turn context via `brief` (<= 3.6 KB) or MCP `context_pack`, apply minimal edits via `patch` / MCP `apply_patch`, compress compiler stderr via `diag compiler`, compare register/smem/spill deltas via `diag resource-diff`, and classify correctness bugs via `diag numerical` (MCP: `diag_resource_diff`, `diag_numerical`).
+   - Launch `optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --stream --chunk-timeout 180s --disable-thinking-on-repair --enable-crossover --devices 0 --prefetch 1 --batch-size 2 --enable-auto-router` (uses APC prefix caching, non-blind repair error windows, IDW surrogate autotune, zero-LLM orthogonal crossover, per-case specialist banking, and C11/C++17 `dispatch_router.h` emission).
 
 ## Hard Rules
 

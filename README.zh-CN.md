@@ -24,6 +24,12 @@
     - `internal/patch` & `internal/brief`：极简 `SEARCH/REPLACE` / `param_overrides` 手术刀补丁引擎（注释/字符串感知括号平衡校验、原子写）与字节上限单轮压缩简报（`<= 3600 B`，优先保留 `CLOSED_REFUTED` / 混合效应 / 瓶颈与 Bandit 指令）。
     - `internal/search` 升级：SSE 流式滑窗超时（`--stream --chunk-timeout`）、`reasoning_content` + `<think>` 剥离、本地免密自部署端点、批量提案 + 零 LLM 回合硬件静态剪枝多保真 `autotune`、`PrefetchDepth` 异步流水线（重叠加速慢模型生成与单卡评测）、`PerCaseBest` 专家组合 + UCB1 Bandit 调度、C/C++ `dispatch_router.h` 代码生成与断点续跑。
     - Rust 核心：`oracle::attention_roofline`（FlashMLA 共享潜在 KV / FlashAttention / DSA 稀疏注意力 Roofline）、`diag::parse_compiler_diag`（`ptxas`/LLVM/HIP/MACA ≤15 行去重错误摘要）、`route_fit` 组合收益增强与 `route_select`。
+  - **v0.7–v0.9 自主进化（慢模型 GLM-5.3 + C600/MACA + FlashMLA/DSA 实战版）**：
+    - **C/CUDA 预处理修复 + warp64/注意力规则（`KP11–KP14`）**：修复 `#include <fstream>` / `#pragma` 被误当注释剥离的问题；在 `target_warp_size=64` 下拦截 32 通道掩码、缺 `offset=32` 的 shuffle 与发散 `__syncthreads()`。
+    - **Profiler 阻塞归因与诊断升级**：解析 `ncu`/`mcprofiler` stall 指标并路由到具体杠杆（`long_scoreboard`/`barrier`/`bank_conflict`/低 L2 命中率）；新增 `diag resource-diff`（跨编译器 VGPR/SGPR/AGPR/LDS/spill/占用率变化）与 `diag numerical`（自动分类 `CONSTANT_SCALE_ERROR`、`BOUNDARY_TAIL_ERROR`、`WARP_OR_SPLIT_REDUCTION_ERROR` 等）。
+    - **高保真 FlashMLA/DSA Roofline**：支持 FP8 NoPE + BF16 RoPE + scale 开销、Split-KV 部分和/LSE 字节开销、`gather_amplification`、`wave_efficiency` 与 `suggested_num_splits`。
+    - **慢模型加速与零 LLM 进化**：APC 前缀缓存友好排布 + `prefix_cache_hit_pct` 遥测、`--disable-thinking-on-repair` 自适应思考预算、非盲修复 `ErrorWindow`、修复 Bandit 混合效应死循环、IDW 代理模型 `surrogate` 自动调参（消除重复 T2）、正交补丁交叉（`A ⊕ B`）与多卡 `--devices` 并行 T1 筛查。
+    - **真编译级校验**：60+ 点 C11/C++17 `dispatch_router.h` 与 Rust `route_select` 100% 对拍，以及真实 `cc` 编译的 C FlashMLA 微核端到端 4 阶段闭环测试。
 
 ## 快速开始
 

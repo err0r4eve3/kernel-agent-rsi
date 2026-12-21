@@ -1,0 +1,19 @@
+{
+  "sandbox_wrapper": [
+    "bwrap",
+    "--ro-bind", "/", "/",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--tmpfs", "/tmp",
+    "--bind", "{cache_dir}", "{cache_dir}",
+    "--unshare-net",
+    "--die-with-parent"
+  ],
+  "compile_cmd": ["mxcc", "-O3", "{source}", "-o", "{artifact}"],
+  "reference_cmd": ["./build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--device", "{device_index}", "--out", "{ref_out}"],
+  "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--device", "{device_index}", "--ref", "{ref_out}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--device", "{device_index}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "structured_errors": true,
+  "timeout_sec": 180,
+  "isolate_env": ["KARSI_DEVICE_INDEX={device_index}"]
+}

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::diag::{
-    amdahl_rank, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput,
+    amdahl_rank, diagnose_numerical_failure, diff_compiler_resources, parse_compiler_diag,
+    parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput, NumericalDiagRequest,
 };
 use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
@@ -450,6 +451,35 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             serde_json::to_value(parse_compiler_diag(&inp.stderr, inp.max_errors))
                 .map_err(|e| e.to_string())
+        }
+
+        "diff_compiler_resources" => {
+            #[derive(Deserialize)]
+            struct In {
+                control_stderr: String,
+                candidate_stderr: String,
+                #[serde(default)]
+                arch_spec: Option<ArchSpec>,
+                #[serde(default)]
+                threads_per_block: Option<u64>,
+                #[serde(default)]
+                grid_ctas: Option<u64>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(diff_compiler_resources(
+                &inp.control_stderr,
+                &inp.candidate_stderr,
+                inp.arch_spec.as_ref(),
+                inp.threads_per_block,
+                inp.grid_ctas,
+            ))
+            .map_err(|e| e.to_string())
+        }
+
+        "diagnose_numerical" => {
+            let inp: NumericalDiagRequest =
+                serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(diagnose_numerical_failure(&inp)).map_err(|e| e.to_string())
         }
 
         "lint_kernel" => {

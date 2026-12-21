@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -151,6 +152,53 @@ func applyNCUMetric(k *verify.ProfileKernelInput, name, unit, valStr string) {
 		k.MemoryPct = floatPtr(v)
 	case strings.Contains(nl, "lts__t_sector_hit_rate") || strings.Contains(nl, "l2 cache hit rate"):
 		k.L2HitPct = floatPtr(v)
+	case strings.Contains(nl, "smsp__warp_issue_stalled_"):
+		// Extract reason between `smsp__warp_issue_stalled_` and next `.` or `_per_`.
+		rest := strings.TrimPrefix(nl[strings.Index(nl, "smsp__warp_issue_stalled_"):], "smsp__warp_issue_stalled_")
+		reason := rest
+		if idx := strings.IndexAny(reason, ". "); idx > 0 {
+			reason = reason[:idx]
+		}
+		if idx := strings.Index(reason, "_per_"); idx > 0 {
+			reason = reason[:idx]
+		}
+		if reason != "" && v > 0 {
+			upsertStallSample(k, reason, v)
+		}
+	case strings.HasPrefix(nl, "stall_") || strings.HasPrefix(nl, "stall "):
+		reason := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(nl, "stall_"), "stall "))
+		if reason != "" && v > 0 {
+			upsertStallSample(k, reason, v)
+		}
+	}
+}
+
+func upsertStallSample(k *verify.ProfileKernelInput, reason string, pct float64) {
+	if pct <= 0 {
+		return
+	}
+	for i := range k.StallTop {
+		if strings.EqualFold(k.StallTop[i].Reason, reason) {
+			if pct > k.StallTop[i].Pct {
+				k.StallTop[i].Pct = pct
+			}
+			trimTopStalls(k)
+			return
+		}
+	}
+	k.StallTop = append(k.StallTop, verify.StallSample{Reason: reason, Pct: pct})
+	trimTopStalls(k)
+}
+
+func trimTopStalls(k *verify.ProfileKernelInput) {
+	sort.Slice(k.StallTop, func(i, j int) bool {
+		if k.StallTop[i].Pct != k.StallTop[j].Pct {
+			return k.StallTop[i].Pct > k.StallTop[j].Pct
+		}
+		return k.StallTop[i].Reason < k.StallTop[j].Reason
+	})
+	if len(k.StallTop) > 5 {
+		k.StallTop = k.StallTop[:5]
 	}
 }
 

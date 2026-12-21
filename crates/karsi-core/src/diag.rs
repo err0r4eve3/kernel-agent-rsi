@@ -310,6 +310,8 @@ pub struct CompilerResourceInfo {
     pub name: String,
     pub registers_per_thread: Option<u64>,
     pub sgprs: Option<u64>,
+    #[serde(default)]
+    pub agprs: Option<u64>,
     pub smem_bytes: u64,
     pub spill_bytes: u64,
 }
@@ -339,6 +341,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             .unwrap();
     let re_vgpr = Regex::new(r"(?i)\b(?:vgpr|mtreg|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
     let re_sgpr = Regex::new(r"(?i)\bsgpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_agpr = Regex::new(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
     let re_lds = Regex::new(r"(?i)\b(?:lds|smem|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(?:bytes?|b)?\b").unwrap();
     let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
 
@@ -370,12 +373,14 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         if !line.contains("Used ")
             && (low.contains("vgpr")
                 || low.contains("sgpr")
+                || low.contains("agpr")
                 || low.contains("mtreg")
                 || low.contains("lds")
                 || low.contains("scratch"))
         {
             let regs = re_vgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
             let sgprs = re_sgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
+            let agprs = re_agpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
             let smem = re_lds
                 .captures(line)
                 .and_then(|c| c[1].parse::<u64>().ok())
@@ -384,13 +389,14 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 .captures(line)
                 .and_then(|c| c[1].parse::<u64>().ok())
                 .unwrap_or(0);
-            if regs.is_some() || sgprs.is_some() || smem > 0 || spill > 0 {
+            if regs.is_some() || sgprs.is_some() || agprs.is_some() || smem > 0 || spill > 0 {
                 generic_resources.push(CompilerResourceInfo {
                     name: cur_name
                         .clone()
                         .unwrap_or_else(|| format!("kernel_{}", generic_resources.len())),
                     registers_per_thread: regs,
                     sgprs,
+                    agprs,
                     smem_bytes: smem,
                     spill_bytes: spill,
                 });
@@ -486,6 +492,373 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         errors,
         compressed_digest: digest_lines.join("\n"),
         omitted_lines: omitted,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceDiffReport {
+    pub control_regs: Option<u64>,
+    pub candidate_regs: Option<u64>,
+    pub delta_regs: Option<i64>,
+    pub control_smem_bytes: u64,
+    pub candidate_smem_bytes: u64,
+    pub delta_smem_bytes: i64,
+    pub control_spill_bytes: u64,
+    pub candidate_spill_bytes: u64,
+    pub delta_spill_bytes: i64,
+    pub control_occupancy_pct: Option<f64>,
+    pub candidate_occupancy_pct: Option<f64>,
+    pub delta_occupancy_pct: Option<f64>,
+    pub control_resident_ctas: Option<u64>,
+    pub candidate_resident_ctas: Option<u64>,
+    pub regressed_spill: bool,
+    pub regressed_occupancy: bool,
+    pub summary: String,
+}
+
+fn summarize_resources(rep: &CompilerDiagReport) -> (Option<u64>, u64, u64) {
+    let regs = rep.max_registers_per_thread;
+    let mut smem = rep.ptxas.kernels.iter().map(|k| k.smem_bytes).max().unwrap_or(0);
+    for g in &rep.generic_resources {
+        smem = smem.max(g.smem_bytes);
+    }
+    let spill = rep.ptxas.total_spill_bytes
+        + rep.generic_resources.iter().map(|g| g.spill_bytes).sum::<u64>();
+    (regs, smem, spill)
+}
+
+fn eval_occupancy_from_resources(
+    regs: Option<u64>,
+    smem: u64,
+    arch: Option<&crate::profiler::ArchSpec>,
+    threads_per_block: Option<u64>,
+    grid_ctas: Option<u64>,
+) -> (Option<f64>, Option<u64>) {
+    let (Some(a), Some(tpb)) = (arch, threads_per_block) else {
+        return (None, None);
+    };
+    let req = crate::profiler::ProfileAnalyzeRequest {
+        backend: "compiler_diff".into(),
+        arch_spec: Some(a.clone()),
+        kernels: vec![crate::profiler::ProfileKernelInput {
+            name: "k".into(),
+            threads_per_block: Some(tpb),
+            grid_ctas,
+            registers_per_thread: regs,
+            shared_mem_bytes: Some(smem),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    match crate::profiler::analyze_profile(&req) {
+        Ok(pr) if !pr.kernels.is_empty() => (
+            pr.kernels[0].occupancy.occupancy_pct,
+            pr.kernels[0].occupancy.resident_ctas_per_cu,
+        ),
+        _ => (None, None),
+    }
+}
+
+/// Diffs compiler resource usage (ptxas / LLVM / HIP / MACA) between control and candidate
+/// and optionally evaluates occupancy delta against an external `ArchSpec`.
+pub fn diff_compiler_resources(
+    control_stderr: &str,
+    candidate_stderr: &str,
+    arch: Option<&crate::profiler::ArchSpec>,
+    threads_per_block: Option<u64>,
+    grid_ctas: Option<u64>,
+) -> ResourceDiffReport {
+    let ctrl_diag = parse_compiler_diag(control_stderr, 4);
+    let cand_diag = parse_compiler_diag(candidate_stderr, 4);
+    let (c_regs, c_smem, c_spill) = summarize_resources(&ctrl_diag);
+    let (n_regs, n_smem, n_spill) = summarize_resources(&cand_diag);
+
+    let delta_regs = match (c_regs, n_regs) {
+        (Some(a), Some(b)) => Some(b as i64 - a as i64),
+        _ => None,
+    };
+    let delta_smem = n_smem as i64 - c_smem as i64;
+    let delta_spill = n_spill as i64 - c_spill as i64;
+
+    let (c_occ, c_ctas) =
+        eval_occupancy_from_resources(c_regs, c_smem, arch, threads_per_block, grid_ctas);
+    let (n_occ, n_ctas) =
+        eval_occupancy_from_resources(n_regs, n_smem, arch, threads_per_block, grid_ctas);
+    let delta_occ = match (c_occ, n_occ) {
+        (Some(a), Some(b)) => Some(b - a),
+        _ => None,
+    };
+    let regressed_spill = n_spill > c_spill;
+    let regressed_occupancy = delta_occ.map(|d| d < -1e-6).unwrap_or(false);
+
+    let mut parts = Vec::new();
+    match (c_regs, n_regs, delta_regs) {
+        (Some(a), Some(b), Some(d)) => parts.push(format!("regs: {a}->{b} ({d:+})")),
+        (None, Some(b), _) => parts.push(format!("regs: ?->{b}")),
+        (Some(a), None, _) => parts.push(format!("regs: {a}->?")),
+        _ => {}
+    }
+    parts.push(format!("smem: {c_smem}->{n_smem}B ({delta_smem:+}B)"));
+    if regressed_spill {
+        parts.push(format!("spill: {c_spill}->{n_spill}B (REGRESSED)"));
+    } else {
+        parts.push(format!("spill: {c_spill}->{n_spill}B ({delta_spill:+}B)"));
+    }
+    if let (Some(a), Some(b), Some(d)) = (c_occ, n_occ, delta_occ) {
+        parts.push(format!("occ: {a:.1}%->{b:.1}% ({d:+.1}pp)"));
+    }
+
+    ResourceDiffReport {
+        control_regs: c_regs,
+        candidate_regs: n_regs,
+        delta_regs,
+        control_smem_bytes: c_smem,
+        candidate_smem_bytes: n_smem,
+        delta_smem_bytes: delta_smem,
+        control_spill_bytes: c_spill,
+        candidate_spill_bytes: n_spill,
+        delta_spill_bytes: delta_spill,
+        control_occupancy_pct: c_occ,
+        candidate_occupancy_pct: n_occ,
+        delta_occupancy_pct: delta_occ,
+        control_resident_ctas: c_ctas,
+        candidate_resident_ctas: n_ctas,
+        regressed_spill,
+        regressed_occupancy,
+        summary: parts.join(", "),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NumericalDiagRequest {
+    #[serde(default)]
+    pub check_stderr: String,
+    #[serde(default)]
+    pub actual: Option<Vec<f64>>,
+    #[serde(default)]
+    pub expected: Option<Vec<f64>>,
+    #[serde(default)]
+    pub target_warp_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NumericalDiagReport {
+    pub category: String,
+    pub confidence: String,
+    pub summary: String,
+    pub hints: Vec<String>,
+}
+
+/// Classifies correctness/numerical failure modes from check stderr and/or optional sample vectors,
+/// emitting concise repair hints tailored for FlashMLA / DSA / CUDA / MACA kernels.
+pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagReport {
+    // 1. Vector-level deterministic diagnosis when actual & expected are supplied.
+    if let (Some(actual), Some(expected)) = (req.actual.as_deref(), req.expected.as_deref()) {
+        if !actual.is_empty() && actual.len() == expected.len() {
+            let n = actual.len();
+            if actual.iter().any(|v| !v.is_finite()) {
+                return NumericalDiagReport {
+                    category: "NAN_OR_INF".into(),
+                    confidence: "high".into(),
+                    summary: "candidate output contains NaN or Inf values".into(),
+                    hints: vec![
+                        "Guard online-softmax max-subtraction (initialize m_i = -FLT_MAX) and check masked causal rows where l_i == 0 before dividing".into(),
+                        "Check for uninitialized shared memory or out-of-bounds KV tile loads".into(),
+                    ],
+                };
+            }
+            let norm_a = actual.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let norm_e = expected.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm_a == 0.0 && norm_e > 0.0 {
+                return NumericalDiagReport {
+                    category: "ALL_ZERO_OUTPUT".into(),
+                    confidence: "high".into(),
+                    summary: "candidate output is identically zero while reference is non-zero".into(),
+                    hints: vec![
+                        "Verify launch grid/block indices and early-return bounds guards".into(),
+                        "Check output pointer offset calculation and final writeback store predicate".into(),
+                    ],
+                };
+            }
+            let dot: f64 = actual.iter().zip(expected.iter()).map(|(a, e)| a * e).sum();
+            let cosine = if norm_a > 0.0 && norm_e > 0.0 {
+                (dot / (norm_a * norm_e)).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let norm_ratio = if norm_e > 0.0 { norm_a / norm_e } else { 0.0 };
+
+            let errs: Vec<f64> = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, e)| (a - e).abs())
+                .collect();
+            let max_err = errs.iter().copied().fold(0.0_f64, f64::max);
+
+            // Boundary/tail check: last 25% of elements vs prefix 75% (checked before global scale).
+            if n >= 8 {
+                let split = (n * 3) / 4;
+                let prefix_max = errs[..split].iter().copied().fold(0.0_f64, f64::max);
+                let prefix_mean = errs[..split].iter().sum::<f64>() / (split as f64);
+                let tail_mean = errs[split..].iter().sum::<f64>() / ((n - split) as f64);
+                if prefix_max <= 1e-3 && tail_mean > 1e-3 && tail_mean > prefix_mean * 5.0 {
+                    return NumericalDiagReport {
+                        category: "BOUNDARY_TAIL_ERROR".into(),
+                        confidence: "high".into(),
+                        summary: format!(
+                            "errors localized to tail 25% (prefix_max={prefix_max:.2e}, tail_mean={tail_mean:.2e})"
+                        ),
+                        hints: vec![
+                            "Check non-multiple-of-BLOCK_N KV tail masking and boundary predicates".into(),
+                            "Verify causal mask edge and DSA sparse top-K -1 sentinel handling".into(),
+                        ],
+                    };
+                }
+            }
+
+            // Periodic warp/split reduction check: 64-lane second-half errors or stride-32 pattern
+            // (checked before global scale because small localized skew can still have high cosine).
+            if n >= 64 {
+                let first_half_err: f64 = errs
+                    .chunks(64)
+                    .flat_map(|ch| ch.iter().take(32))
+                    .copied()
+                    .sum::<f64>();
+                let second_half_err: f64 = errs
+                    .chunks(64)
+                    .flat_map(|ch| ch.iter().skip(32))
+                    .copied()
+                    .sum::<f64>();
+                let half_skew = second_half_err > 1e-2 && second_half_err > first_half_err * 5.0;
+                let warp64_skew = req.target_warp_size == Some(64) && half_skew;
+                let stride32_err = errs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 32 == 31)
+                    .map(|(_, e)| *e)
+                    .sum::<f64>();
+                let other_err = errs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 32 != 31)
+                    .map(|(_, e)| *e)
+                    .sum::<f64>()
+                    / 31.0;
+                if warp64_skew || half_skew || (stride32_err > 1e-2 && stride32_err > other_err * 5.0)
+                {
+                    return NumericalDiagReport {
+                        category: "WARP_OR_SPLIT_REDUCTION_ERROR".into(),
+                        confidence: "high".into(),
+                        summary: "periodic lane/chunk error pattern indicates incomplete warp or split reduction".into(),
+                        hints: vec![
+                            "Ensure 64-lane wavefront reductions include shuffle offset 32 (or loop from warpSize >> 1)".into(),
+                            "Check Split-KV partial output / LSE reduction order and barrier placement".into(),
+                        ],
+                    };
+                }
+            }
+
+            if cosine >= 0.995 && (norm_ratio - 1.0).abs() > 0.02 {
+                return NumericalDiagReport {
+                    category: "CONSTANT_SCALE_ERROR".into(),
+                    confidence: "high".into(),
+                    summary: format!(
+                        "high cosine ({cosine:.5}) with constant scale drift (norm_ratio={norm_ratio:.4})"
+                    ),
+                    hints: vec![
+                        "Check softmax scale factor (1/sqrt(d)) and missing LOG2E multiplier when switching expf -> exp2f".into(),
+                        "Check Split-KV LSE combine rescale factor exp(m_part - m_global) / l_global".into(),
+                    ],
+                };
+            }
+
+            if max_err < 0.05 && cosine >= 0.99 {
+                return NumericalDiagReport {
+                    category: "PRECISION_DRIFT".into(),
+                    confidence: "medium".into(),
+                    summary: format!(
+                        "small global precision drift (max_err={max_err:.5}, cosine={cosine:.5})"
+                    ),
+                    hints: vec![
+                        "Keep online-softmax running max/sum and MMA accumulators in FP32".into(),
+                        "Verify FP8/BF16 dequantization block-scale alignment and rounding mode".into(),
+                    ],
+                };
+            }
+        }
+    }
+
+    // 2. Text-based fallback from check_stderr.
+    let low = req.check_stderr.to_ascii_lowercase();
+    if low.contains("nan") || low.contains("inf") {
+        return NumericalDiagReport {
+            category: "NAN_OR_INF".into(),
+            confidence: "medium".into(),
+            summary: "check stderr reports NaN or Inf values".into(),
+            hints: vec![
+                "Guard online-softmax max-subtraction and masked causal rows where l_i == 0".into(),
+                "Check uninitialized shared memory or invalid KV indices".into(),
+            ],
+        };
+    }
+    if low.contains("all zero") || low.contains("actual vector is zero") || low.contains("norm=0") {
+        return NumericalDiagReport {
+            category: "ALL_ZERO_OUTPUT".into(),
+            confidence: "medium".into(),
+            summary: "check stderr reports all-zero output".into(),
+            hints: vec![
+                "Verify launch grid bounds and output writeback index".into(),
+            ],
+        };
+    }
+    if low.contains("norm_ratio") || low.contains("scale") {
+        return NumericalDiagReport {
+            category: "CONSTANT_SCALE_ERROR".into(),
+            confidence: "medium".into(),
+            summary: "check stderr reports scale/norm ratio drift".into(),
+            hints: vec![
+                "Check 1/sqrt(d) scaling, LOG2E factor for exp2f, and Split-KV LSE rescaling".into(),
+            ],
+        };
+    }
+    if low.contains("tail") || low.contains("boundary") || low.contains("oob") || low.contains("out of range") {
+        return NumericalDiagReport {
+            category: "BOUNDARY_TAIL_ERROR".into(),
+            confidence: "medium".into(),
+            summary: "check stderr indicates boundary/tail indexing mismatch".into(),
+            hints: vec![
+                "Check non-multiple-of-BLOCK_N tail guard and causal/sparse -1 sentinel mask".into(),
+            ],
+        };
+    }
+    if low.contains("lse") || low.contains("split") || low.contains("warp") || low.contains("shuffle") || low.contains("reduction") {
+        return NumericalDiagReport {
+            category: "WARP_OR_SPLIT_REDUCTION_ERROR".into(),
+            confidence: "medium".into(),
+            summary: "check stderr references warp/split/LSE reduction mismatch".into(),
+            hints: vec![
+                "Ensure 64-lane wavefront reductions include offset 32 (or warpSize >> 1) and verify Split-KV combine math".into(),
+            ],
+        };
+    }
+    if low.contains("stride") || low.contains("index") || low.contains("mismatch at") {
+        return NumericalDiagReport {
+            category: "STRIDE_OR_INDEX_ERROR".into(),
+            confidence: "medium".into(),
+            summary: "check stderr indicates stride or indexing mismatch".into(),
+            hints: vec![
+                "Check paged-KV block stride, head offset, and batch indexing arithmetic".into(),
+            ],
+        };
+    }
+
+    NumericalDiagReport {
+        category: "UNKNOWN".into(),
+        confidence: "low".into(),
+        summary: "could not classify numerical failure from available evidence".into(),
+        hints: vec![
+            "Run single-tile minimal case and compare intermediate QK logits, softmax LSE, and O tile against reference".into(),
+        ],
     }
 }
 
@@ -586,5 +959,95 @@ VGPR: 144, SGPR: 48, LDS: 32768 bytes, Scratch: 64
         assert!(rep.compressed_digest.lines().count() <= 15);
         assert!(rep.compressed_digest.contains("smem_tile"));
         assert!(rep.compressed_digest.contains("resource_warning"));
+    }
+
+    #[test]
+    fn test_diff_compiler_resources_ptxas_and_generic() {
+        let arch = crate::profiler::ArchSpec {
+            num_cus: Some(80),
+            max_threads_per_cu: Some(2048),
+            max_regs_per_cu: Some(65536),
+            max_shared_mem_per_cu_bytes: Some(65536),
+            max_blocks_per_cu: Some(16),
+            ..Default::default()
+        };
+        let ctrl = "ptxas info : Compiling entry function 'mla_k'\nptxas info : Used 64 registers, 16384 bytes smem, 0 bytes cmem[0]\n";
+        let cand = "ptxas info : Compiling entry function 'mla_k'\nptxas info : Used 128 registers, 32768 bytes smem, 64 bytes spill stores, 32 bytes spill loads\n";
+        let d = diff_compiler_resources(ctrl, cand, Some(&arch), Some(256), Some(160));
+        assert_eq!(d.delta_regs, Some(64));
+        assert_eq!(d.delta_smem_bytes, 16384);
+        assert_eq!(d.delta_spill_bytes, 96);
+        assert!(d.regressed_spill);
+        assert!(d.regressed_occupancy);
+        assert!(d.summary.contains("REGRESSED"), "{}", d.summary);
+
+        let gen_ctrl = "VGPR: 64, SGPR: 32, AGPR: 16, LDS: 8192 bytes, Scratch: 0\n";
+        let gen_cand = "VGPR: 96, SGPR: 32, AGPR: 32, LDS: 16384 bytes, Scratch: 0\n";
+        let gd = diff_compiler_resources(gen_ctrl, gen_cand, Some(&arch), Some(128), None);
+        assert_eq!(gd.delta_regs, Some(32));
+        assert_eq!(gd.delta_smem_bytes, 8192);
+        assert!(!gd.regressed_spill);
+        let parsed = parse_compiler_diag(gen_cand, 4);
+        assert_eq!(parsed.generic_resources[0].agprs, Some(32));
+    }
+
+    #[test]
+    fn test_diagnose_numerical_failure_categories() {
+        let base: Vec<f64> = (0..128).map(|i| ((i as f64) * 0.1).sin() + 1.5).collect();
+
+        // 1. ALL_ZERO_OUTPUT
+        let r_zero = diagnose_numerical_failure(&NumericalDiagRequest {
+            actual: Some(vec![0.0; 128]),
+            expected: Some(base.clone()),
+            ..Default::default()
+        });
+        assert_eq!(r_zero.category, "ALL_ZERO_OUTPUT");
+
+        // 2. NAN_OR_INF
+        let mut nan_v = base.clone();
+        nan_v[5] = f64::NAN;
+        let r_nan = diagnose_numerical_failure(&NumericalDiagRequest {
+            actual: Some(nan_v),
+            expected: Some(base.clone()),
+            ..Default::default()
+        });
+        assert_eq!(r_nan.category, "NAN_OR_INF");
+
+        // 3. CONSTANT_SCALE_ERROR
+        let sc: Vec<f64> = base.iter().map(|v| v * 1.442695).collect();
+        let r_sc = diagnose_numerical_failure(&NumericalDiagRequest {
+            actual: Some(sc),
+            expected: Some(base.clone()),
+            ..Default::default()
+        });
+        assert_eq!(r_sc.category, "CONSTANT_SCALE_ERROR");
+        assert!(r_sc.summary.contains("1.4427"), "{}", r_sc.summary);
+
+        // 4. BOUNDARY_TAIL_ERROR
+        let mut tail = base.clone();
+        for v in &mut tail[96..] {
+            *v += 0.5;
+        }
+        let r_tail = diagnose_numerical_failure(&NumericalDiagRequest {
+            actual: Some(tail),
+            expected: Some(base.clone()),
+            ..Default::default()
+        });
+        assert_eq!(r_tail.category, "BOUNDARY_TAIL_ERROR");
+
+        // 5. WARP_OR_SPLIT_REDUCTION_ERROR
+        let mut warp = base.clone();
+        for chunk in warp.chunks_mut(64) {
+            for v in &mut chunk[32..] {
+                *v += 0.25;
+            }
+        }
+        let r_warp = diagnose_numerical_failure(&NumericalDiagRequest {
+            actual: Some(warp),
+            expected: Some(base),
+            target_warp_size: Some(64),
+            ..Default::default()
+        });
+        assert_eq!(r_warp.category, "WARP_OR_SPLIT_REDUCTION_ERROR");
     }
 }

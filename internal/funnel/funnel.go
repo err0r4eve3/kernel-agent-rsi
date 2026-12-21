@@ -145,6 +145,7 @@ type ScreenConfig struct {
 	CacheFile        string
 	UQStateFile      string
 	CaseSpecs        map[int]CasePhysicsSpec
+	ArchSpec         *verify.ArchSpec
 	EnvFingerprint   string
 	OutputDir        string
 	Mode             string
@@ -200,6 +201,9 @@ type ScreenReport struct {
 	ByteFloorReports    map[int]verify.ByteFloorResult  `json:"byte_floor_reports,omitempty"`
 	RooflineReports     map[int]verify.RooflineResult   `json:"roofline_reports,omitempty"`
 	PtxasReport         *verify.PtxasReport             `json:"ptxas_report,omitempty"`
+	CompilerDiag        *verify.CompilerDiagReport      `json:"compiler_diag,omitempty"`
+	ResourceDiff        *verify.ResourceDiffReport      `json:"resource_diff,omitempty"`
+	NumericalDiag       *verify.NumericalDiagReport     `json:"numerical_diag,omitempty"`
 	DiagnosticTrace     string                          `json:"diagnostic_trace,omitempty"`
 	ErrorStage          string                          `json:"error_stage,omitempty"`
 	UQResetTriggered    bool                            `json:"uq_reset_triggered,omitempty"`
@@ -387,6 +391,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 	t1Rejected := false
 	t1RejectReason := ""
 	var pairs [][2]*float64
+	ctrlCompileLog := ""
 
 	for _, caseID := range cfg.Cases {
 		key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
@@ -413,6 +418,11 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			})
 			if err != nil {
 				return rep, err
+			}
+			if res.PtxasRaw != "" {
+				ctrlCompileLog = res.PtxasRaw
+			} else if res.CompileStderr != "" {
+				ctrlCompileLog = res.CompileStderr
 			}
 			if res.CompileOK != nil && !*res.CompileOK {
 				rep.StageReached = "T1"
@@ -460,6 +470,20 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 				rep.PtxasReport = &pr
 			}
 		}
+		candCompileLog := candRes.PtxasRaw
+		if candCompileLog == "" {
+			candCompileLog = candRes.CompileStderr
+		}
+		if candCompileLog != "" {
+			if cd, derr := cfg.Verifier.ParseCompilerDiag(candCompileLog, 8); derr == nil {
+				rep.CompilerDiag = &cd
+			}
+			if ctrlCompileLog != "" {
+				if rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlCompileLog, candCompileLog, cfg.ArchSpec, nil, nil); rerr == nil {
+					rep.ResourceDiff = &rd
+				}
+			}
+		}
 		if candRes.CompileOK != nil && !*candRes.CompileOK {
 			t1Rejected = true
 			rep.ErrorStage = "compile"
@@ -480,6 +504,19 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 			t1Rejected = true
 			rep.ErrorStage = "check"
 			rep.DiagnosticTrace = candRes.CheckStderr
+			if candRes.CheckStderr != "" {
+				var warpPtr *uint64
+				if cfg.ArchSpec != nil && cfg.ArchSpec.WarpSize != nil && *cfg.ArchSpec.WarpSize > 0 {
+					w := *cfg.ArchSpec.WarpSize
+					warpPtr = &w
+				}
+				if nd, nerr := cfg.Verifier.DiagnoseNumerical(verify.NumericalDiagRequest{
+					CheckStderr:    candRes.CheckStderr,
+					TargetWarpSize: warpPtr,
+				}); nerr == nil {
+					rep.NumericalDiag = &nd
+				}
+			}
 			rep.PromotionStats.T1Incorrect = 1
 			t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
 			break

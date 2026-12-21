@@ -563,6 +563,18 @@ pub struct AttentionWorkloadSpec {
     pub measured_us: f64,
     #[serde(default)]
     pub tolerance: Option<f64>,
+    #[serde(default)]
+    pub head_dim_rope: Option<u64>,
+    #[serde(default)]
+    pub rope_dtype_bytes: Option<u64>,
+    #[serde(default)]
+    pub num_splits: Option<u64>,
+    #[serde(default)]
+    pub gather_amplification: Option<f64>,
+    #[serde(default)]
+    pub grid_ctas: Option<u64>,
+    #[serde(default)]
+    pub resident_ctas_per_cu: Option<u64>,
 }
 
 fn default_attention_op() -> String {
@@ -585,6 +597,9 @@ pub struct AttentionRooflineReport {
     pub headroom_us: f64,
     pub headroom_pct: f64,
     pub regime: String, // decode_memory | prefill_compute | launch_bound | balanced
+    pub split_kv_overhead_bytes: u64,
+    pub wave_efficiency: Option<f64>,
+    pub suggested_num_splits: Option<u64>,
 }
 
 /// Analytical FlashMLA / FlashAttention / DSA sparse attention Roofline & byte-floor model.
@@ -656,17 +671,92 @@ pub fn attention_roofline(
     let flops = 2.0 * b * hq * sq * eff_kv * (dqk + dv);
     let q_bytes = b * hq * sq * dqk * db;
     let o_bytes = b * hq * sq * dv * db;
+    let gather_amp = spec
+        .gather_amplification
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or(1.0);
+    let splits = spec.num_splits.unwrap_or(1).max(1);
+    let split_kv_overhead_f = if splits > 1 {
+        // Write + read FP32 partial output and FP32 LSE per split.
+        2.0 * b * hq * sq * (splits as f64) * (dv * 4.0 + 4.0)
+    } else {
+        0.0
+    };
+    let split_kv_overhead_bytes = split_kv_overhead_f.round().max(0.0) as u64;
+
+    let mla_kv_bytes = if let Some(d_rope) = spec.head_dim_rope {
+        let d_rope_clamped = d_rope.min(spec.head_dim_qk) as f64;
+        let d_nope = (spec.head_dim_qk.saturating_sub(d_rope)) as f64;
+        let rope_db = spec.rope_dtype_bytes.unwrap_or(spec.dtype_bytes).max(1) as f64;
+        // FP8 KV stores one 4-byte scale per 128 latent elements.
+        let scale_bytes = if spec.kv_dtype_bytes.unwrap_or(spec.dtype_bytes) == 1 {
+            (d_nope / 128.0).ceil() * 4.0
+        } else {
+            0.0
+        };
+        b * eff_kv * (d_nope * kv_db + d_rope_clamped * rope_db + scale_bytes)
+    } else {
+        b * eff_kv * dqk * kv_db
+    };
+
     let min_hbm_f = match op.as_str() {
         // MLA shares one compressed KV latent vector per token across all query heads.
-        "flash_mla" => q_bytes + (b * eff_kv * dqk * kv_db) + o_bytes,
-        "flash_attn" => q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes,
-        // Sparse attention additionally reads 4-byte token indices per (batch, seq_q, eff_kv).
+        "flash_mla" => q_bytes + mla_kv_bytes + o_bytes + split_kv_overhead_f,
+        "flash_attn" => {
+            q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes + split_kv_overhead_f
+        }
+        // Sparse attention additionally reads 4-byte token indices per (batch, seq_q, eff_kv)
+        // and optionally applies irregular paged/block KV gather amplification.
         "sparse_attn" => {
-            q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes + (4.0 * b * sq * eff_kv)
+            q_bytes
+                + (b * hkv * eff_kv * (dqk + dv) * kv_db * gather_amp)
+                + o_bytes
+                + (4.0 * b * sq * eff_kv)
+                + split_kv_overhead_f
         }
         _ => unreachable!(),
     };
     let min_hbm_bytes = min_hbm_f.round().max(1.0) as u64;
+
+    let base_hbm_no_split = (min_hbm_f - split_kv_overhead_f).max(1.0);
+    let wave_efficiency = arch.num_cus.filter(|&c| c > 0).map(|cus| {
+        let grid = spec
+            .grid_ctas
+            .filter(|&g| g > 0)
+            .unwrap_or_else(|| (spec.batch.saturating_mul(spec.num_heads_kv).saturating_mul(splits)).max(1));
+        let slots = cus.saturating_mul(spec.resident_ctas_per_cu.unwrap_or(1).max(1));
+        let waves = (grid as f64 / slots as f64).ceil().max(1.0);
+        (grid as f64) / (waves * slots as f64)
+    });
+    let suggested_num_splits = if let (Some(cus), Some(we)) = (arch.num_cus.filter(|&c| c > 0), wave_efficiency) {
+        if we < 0.65 && spec.seq_kv >= 512 {
+            let slots = cus.saturating_mul(spec.resident_ctas_per_cu.unwrap_or(1).max(1));
+            let base_grid = spec
+                .grid_ctas
+                .filter(|&g| g > 0)
+                .map(|g| (g / splits).max(1))
+                .unwrap_or_else(|| spec.batch.saturating_mul(spec.num_heads_kv).max(1));
+            let mut chosen = 1u64;
+            for cand_s in [2u64, 4, 8, 16] {
+                let oh = 2.0 * b * hq * sq * (cand_s as f64) * (dv * 4.0 + 4.0);
+                if oh / base_hbm_no_split > 0.15 {
+                    break;
+                }
+                let g = base_grid.saturating_mul(cand_s);
+                let waves = (g as f64 / slots as f64).ceil().max(1.0);
+                let eff = (g as f64) / (waves * slots as f64);
+                if eff >= 0.75 {
+                    chosen = cand_s;
+                    break;
+                }
+            }
+            Some(chosen)
+        } else {
+            Some(1)
+        }
+    } else {
+        None
+    };
 
     let byte_floor = byte_floor_check(spec.measured_us, min_hbm_bytes, bw, launch_us, tol)?;
     let roofline = roofline_check(spec.measured_us, flops, min_hbm_bytes as f64, peak, bw, launch_us)?;
@@ -695,6 +785,9 @@ pub fn attention_roofline(
         headroom_us,
         headroom_pct,
         regime: regime.into(),
+        split_kv_overhead_bytes,
+        wave_efficiency,
+        suggested_num_splits,
     })
 }
 
@@ -774,6 +867,12 @@ mod tests {
             causal: false,
             measured_us: 350.0,
             tolerance: Some(0.05),
+            head_dim_rope: None,
+            rope_dtype_bytes: None,
+            num_splits: None,
+            gather_amplification: None,
+            grid_ctas: None,
+            resident_ctas_per_cu: None,
         };
         let rep = attention_roofline(&decode_mla_mem, &arch).unwrap();
         assert_eq!(rep.regime, "decode_memory");
@@ -806,9 +905,70 @@ mod tests {
             causal: true,
             measured_us: 5000.0,
             tolerance: Some(0.05),
+            head_dim_rope: None,
+            rope_dtype_bytes: None,
+            num_splits: None,
+            gather_amplification: None,
+            grid_ctas: None,
+            resident_ctas_per_cu: None,
         };
         let srep = attention_roofline(&sparse, &arch).unwrap();
         assert!((srep.effective_seq_kv - 2048.0).abs() < 1e-9);
         assert_eq!(srep.regime, "prefill_compute");
+    }
+
+    #[test]
+    fn test_attention_roofline_fp8_nope_rope_split_kv_and_waves() {
+        let arch = crate::profiler::ArchSpec {
+            num_cus: Some(80),
+            peak_gflops: Some(100_000.0),
+            copy_bandwidth_gbps: Some(2_000.0),
+            launch_floor_us: Some(2.0),
+            ..Default::default()
+        };
+        // Plain FP8 KV without RoPE separation vs FP8 NoPE (512) + BF16 RoPE (64) + 4B/128 scale.
+        let base_mla = AttentionWorkloadSpec {
+            op_type: "flash_mla".into(),
+            batch: 8,
+            num_heads_q: 8,
+            num_heads_kv: 1,
+            seq_q: 1,
+            seq_kv: 16384,
+            top_k: None,
+            head_dim_qk: 576,
+            head_dim_v: 512,
+            dtype_bytes: 2,
+            kv_dtype_bytes: Some(1),
+            causal: false,
+            measured_us: 200.0,
+            tolerance: Some(0.05),
+            head_dim_rope: None,
+            rope_dtype_bytes: None,
+            num_splits: None,
+            gather_amplification: None,
+            grid_ctas: None,
+            resident_ctas_per_cu: Some(1),
+        };
+        let plain = attention_roofline(&base_mla, &arch).unwrap();
+        assert_eq!(plain.split_kv_overhead_bytes, 0);
+        // 8 CTAs on 80 CUs -> wave_efficiency = 0.10 -> should suggest splits > 1.
+        assert!((plain.wave_efficiency.unwrap() - 0.10).abs() < 1e-9);
+        assert!(plain.suggested_num_splits.unwrap() >= 2);
+
+        let mixed = AttentionWorkloadSpec {
+            head_dim_rope: Some(64),
+            rope_dtype_bytes: Some(2),
+            num_splits: Some(4),
+            ..base_mla
+        };
+        let mrep = attention_roofline(&mixed, &arch).unwrap();
+        // Extra per token: 64*(2-1) + ceil(512/128)*4 = 64 + 16 = 80 bytes.
+        let expected_rope_delta = 8 * 16384 * 80;
+        let expected_split_oh = 2 * 8 * 8 * 1 * 4 * (512 * 4 + 4);
+        assert_eq!(mrep.split_kv_overhead_bytes, expected_split_oh);
+        assert_eq!(
+            mrep.min_hbm_bytes,
+            plain.min_hbm_bytes + expected_rope_delta + expected_split_oh
+        );
     }
 }

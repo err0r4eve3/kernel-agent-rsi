@@ -299,6 +299,10 @@ type PreflightPolicy struct {
 	BannedSubstrings      []string `json:"banned_substrings,omitempty"`
 	AllowPrivateAttrNames []string `json:"allow_private_attr_names,omitempty"`
 	AllowDynamicTokens    []string `json:"allow_dynamic_tokens,omitempty"`
+	AllowCUDATokens       []string `json:"allow_cuda_tokens,omitempty"`
+	Language              string   `json:"language,omitempty"`
+	TargetWarpSize        *uint64  `json:"target_warp_size,omitempty"`
+	StrictPortability     bool     `json:"strict_portability,omitempty"`
 }
 
 type MemoryLintConfig struct {
@@ -795,33 +799,42 @@ func (c *Client) SelectRouter(router map[string]any, features []float64, extrapo
 }
 
 type AttentionWorkloadSpec struct {
-	OpType       string   `json:"op_type"` // flash_mla | flash_attn | sparse_attn
-	Batch        uint64   `json:"batch"`
-	NumHeadsQ    uint64   `json:"num_heads_q"`
-	NumHeadsKV   uint64   `json:"num_heads_kv"`
-	SeqQ         uint64   `json:"seq_q"`
-	SeqKV        uint64   `json:"seq_kv"`
-	TopK         *uint64  `json:"top_k,omitempty"`
-	HeadDimQK    uint64   `json:"head_dim_qk"`
-	HeadDimV     uint64   `json:"head_dim_v"`
-	DtypeBytes   uint64   `json:"dtype_bytes"`
-	KVDtypeBytes *uint64  `json:"kv_dtype_bytes,omitempty"`
-	Causal       bool     `json:"causal"`
-	MeasuredUs   float64  `json:"measured_us"`
-	Tolerance    *float64 `json:"tolerance,omitempty"`
+	OpType              string   `json:"op_type"` // flash_mla | flash_attn | sparse_attn
+	Batch               uint64   `json:"batch"`
+	NumHeadsQ           uint64   `json:"num_heads_q"`
+	NumHeadsKV          uint64   `json:"num_heads_kv"`
+	SeqQ                uint64   `json:"seq_q"`
+	SeqKV               uint64   `json:"seq_kv"`
+	TopK                *uint64  `json:"top_k,omitempty"`
+	HeadDimQK           uint64   `json:"head_dim_qk"`
+	HeadDimV            uint64   `json:"head_dim_v"`
+	DtypeBytes          uint64   `json:"dtype_bytes"`
+	KVDtypeBytes        *uint64  `json:"kv_dtype_bytes,omitempty"`
+	Causal              bool     `json:"causal"`
+	MeasuredUs          float64  `json:"measured_us"`
+	Tolerance           *float64 `json:"tolerance,omitempty"`
+	HeadDimRoPE         *uint64  `json:"head_dim_rope,omitempty"`
+	RoPEDtypeBytes      *uint64  `json:"rope_dtype_bytes,omitempty"`
+	NumSplits           *uint64  `json:"num_splits,omitempty"`
+	GatherAmplification *float64 `json:"gather_amplification,omitempty"`
+	GridCTAs            *uint64  `json:"grid_ctas,omitempty"`
+	ResidentCTAsPerCU   *uint64  `json:"resident_ctas_per_cu,omitempty"`
 }
 
 type AttentionRooflineReport struct {
-	OpType              string          `json:"op_type"`
-	EffectiveSeqKV      float64         `json:"effective_seq_kv"`
-	FLOPs               float64         `json:"flops"`
-	MinHBMBytes         uint64          `json:"min_hbm_bytes"`
-	ArithmeticIntensity float64         `json:"arithmetic_intensity"`
-	ByteFloor           ByteFloorResult `json:"byte_floor"`
-	Roofline            RooflineResult  `json:"roofline"`
-	HeadroomUs          float64         `json:"headroom_us"`
-	HeadroomPct         float64         `json:"headroom_pct"`
-	Regime              string          `json:"regime"`
+	OpType               string          `json:"op_type"`
+	EffectiveSeqKV       float64         `json:"effective_seq_kv"`
+	FLOPs                float64         `json:"flops"`
+	MinHBMBytes          uint64          `json:"min_hbm_bytes"`
+	ArithmeticIntensity  float64         `json:"arithmetic_intensity"`
+	ByteFloor            ByteFloorResult `json:"byte_floor"`
+	Roofline             RooflineResult  `json:"roofline"`
+	HeadroomUs           float64         `json:"headroom_us"`
+	HeadroomPct          float64         `json:"headroom_pct"`
+	Regime               string          `json:"regime"`
+	SplitKVOverheadBytes uint64          `json:"split_kv_overhead_bytes"`
+	WaveEfficiency       *float64        `json:"wave_efficiency,omitempty"`
+	SuggestedNumSplits   *uint64         `json:"suggested_num_splits,omitempty"`
 }
 
 func (c *Client) AttentionRoofline(workload AttentionWorkloadSpec, arch ArchSpec) (AttentionRooflineReport, error) {
@@ -845,6 +858,7 @@ type CompilerResourceInfo struct {
 	Name               string  `json:"name"`
 	RegistersPerThread *uint64 `json:"registers_per_thread"`
 	SGPRs              *uint64 `json:"sgprs"`
+	AGPRs              *uint64 `json:"agprs,omitempty"`
 	SmemBytes          uint64  `json:"smem_bytes"`
 	SpillBytes         uint64  `json:"spill_bytes"`
 }
@@ -869,5 +883,66 @@ func (c *Client) ParseCompilerDiag(stderr string, maxErrors int) (CompilerDiagRe
 		"stderr":     stderr,
 		"max_errors": maxErrors,
 	}, &out)
+	return out, err
+}
+
+// --- v0.7 Resource Diff & Numerical Diagnostics IPC types ---
+
+type ResourceDiffReport struct {
+	ControlRegs          *uint64  `json:"control_regs"`
+	CandidateRegs        *uint64  `json:"candidate_regs"`
+	DeltaRegs            *int64   `json:"delta_regs"`
+	ControlSmemBytes     uint64   `json:"control_smem_bytes"`
+	CandidateSmemBytes   uint64   `json:"candidate_smem_bytes"`
+	DeltaSmemBytes       int64    `json:"delta_smem_bytes"`
+	ControlSpillBytes    uint64   `json:"control_spill_bytes"`
+	CandidateSpillBytes  uint64   `json:"candidate_spill_bytes"`
+	DeltaSpillBytes      int64    `json:"delta_spill_bytes"`
+	ControlOccupancyPct  *float64 `json:"control_occupancy_pct"`
+	CandidateOccupancyPct *float64 `json:"candidate_occupancy_pct"`
+	DeltaOccupancyPct    *float64 `json:"delta_occupancy_pct"`
+	ControlResidentCTAs  *uint64  `json:"control_resident_ctas"`
+	CandidateResidentCTAs *uint64 `json:"candidate_resident_ctas"`
+	RegressedSpill       bool     `json:"regressed_spill"`
+	RegressedOccupancy   bool     `json:"regressed_occupancy"`
+	Summary              string   `json:"summary"`
+}
+
+func (c *Client) DiffCompilerResources(controlStderr, candidateStderr string, arch *ArchSpec, threadsPerBlock, gridCTAs *uint64) (ResourceDiffReport, error) {
+	payload := map[string]any{
+		"control_stderr":   controlStderr,
+		"candidate_stderr": candidateStderr,
+	}
+	if arch != nil {
+		payload["arch_spec"] = arch
+	}
+	if threadsPerBlock != nil {
+		payload["threads_per_block"] = *threadsPerBlock
+	}
+	if gridCTAs != nil {
+		payload["grid_ctas"] = *gridCTAs
+	}
+	var out ResourceDiffReport
+	err := c.Call("diff_compiler_resources", payload, &out)
+	return out, err
+}
+
+type NumericalDiagRequest struct {
+	CheckStderr    string    `json:"check_stderr,omitempty"`
+	Actual         []float64 `json:"actual,omitempty"`
+	Expected       []float64 `json:"expected,omitempty"`
+	TargetWarpSize *uint64   `json:"target_warp_size,omitempty"`
+}
+
+type NumericalDiagReport struct {
+	Category   string   `json:"category"`
+	Confidence string   `json:"confidence"`
+	Summary    string   `json:"summary"`
+	Hints      []string `json:"hints"`
+}
+
+func (c *Client) DiagnoseNumerical(req NumericalDiagRequest) (NumericalDiagReport, error) {
+	var out NumericalDiagReport
+	err := c.Call("diagnose_numerical", req, &out)
 	return out, err
 }

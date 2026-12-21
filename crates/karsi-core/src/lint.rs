@@ -131,6 +131,10 @@ pub struct PreflightPolicy {
     pub allow_cuda_tokens: Vec<String>,
     #[serde(default = "default_auto_lang")]
     pub language: String,
+    #[serde(default)]
+    pub target_warp_size: Option<u64>,
+    #[serde(default)]
+    pub strict_portability: bool,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -172,6 +176,8 @@ impl Default for PreflightPolicy {
             allow_dynamic_tokens: Vec::new(),
             allow_cuda_tokens: Vec::new(),
             language: default_auto_lang(),
+            target_warp_size: None,
+            strict_portability: false,
         }
     }
 }
@@ -181,6 +187,13 @@ impl Default for PreflightPolicy {
 /// trailing code (e.g. `x = "#"; import subprocess`), and removes `#`, `//`, and
 /// `/* ... */` comments outside strings.
 pub fn strip_comments_and_strings(source: &str) -> Vec<(usize, String)> {
+    strip_comments_and_strings_for_lang(source, false)
+}
+
+/// Language-aware comment and string literal stripper preserving line numbers.
+/// When `c_like` is true, `#` is preserved so C/C++/CUDA/MACA/HIP preprocessor
+/// directives (`#include`, `#pragma`) remain visible to static lint rules.
+pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(usize, String)> {
     let chars: Vec<char> = source.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
@@ -208,7 +221,7 @@ pub fn strip_comments_and_strings(source: &str) -> Vec<(usize, String)> {
                     out.push((lineno, std::mem::take(&mut cur)));
                     lineno += 1;
                     i += 1;
-                } else if ch == '#' {
+                } else if !c_like && ch == '#' {
                     state = State::LineComment;
                     i += 1;
                 } else if ch == '/' && next == '/' {
@@ -292,20 +305,27 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let allowed_cuda: BTreeSet<&str> = policy.allow_cuda_tokens.iter().map(String::as_str).collect();
 
     let raw_lines: Vec<&str> = source.lines().collect();
-    let code_lines = strip_comments_and_strings(source);
-
-    let is_cuda_cpp = match policy.language.as_str() {
-        "cuda" | "cpp" | "c" => true,
+    let is_cuda_cpp = match policy.language.to_ascii_lowercase().as_str() {
+        "cuda" | "cpp" | "c" | "maca" | "hip" => true,
         "python" => false,
-        _ => code_lines.iter().any(|(_, c)| {
-            c.contains("#include")
-                || c.contains("__global__")
-                || c.contains("__device__")
-                || c.contains("cudaError_t")
-                || c.contains("hipLaunchKernel")
-        }),
+        _ => {
+            source.contains("#include")
+                || source.contains("#pragma")
+                || source.contains("__global__")
+                || source.contains("__device__")
+                || source.contains("cudaError_t")
+                || source.contains("hipLaunchKernel")
+                || source.contains("mcError_t")
+                || source.contains("threadIdx")
+                || source.contains("blockIdx")
+        }
     };
-    let _ = is_cuda_cpp;
+    let code_lines = strip_comments_and_strings_for_lang(source, is_cuda_cpp);
+    let port_sev = if policy.strict_portability {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
 
     let re_cuda_host: Vec<(&'static str, Regex)> = vec![
         ("system(", Regex::new(r"\bsystem\s*\(").unwrap()),
@@ -574,6 +594,126 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     message: format!("disallowed substring '{needle}'"),
                     excerpt: excerpt_of(line),
                 });
+            }
+        }
+    }
+
+    // KP11–KP14: C/CUDA/MACA/HIP portability & FlashMLA/attention heuristics.
+    if is_cuda_cpp {
+        let re_mask32 = Regex::new(r"(?i)\b0xffffffff(?:u|ul|ull)?\b").unwrap();
+        let re_ballot32 = Regex::new(r"(?i)__ballot(?:_sync)?\s*\(\s*0xffffffff").unwrap();
+        let re_lane_div = Regex::new(r"(?i)\b(?:lane|lane_?id|threadIdx\.[xyz]|tid)\b.{0,24}(?:>>\s*5\b|&\s*31\b|%\s*32\b)").unwrap();
+        let re_warp32_eq = Regex::new(r"\bwarpSize\s*==\s*32\b").unwrap();
+        let re_shfl_16 = Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*16\s*[,)]").unwrap();
+        let re_shfl_32 = Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*32\s*[,)]").unwrap();
+        let re_shfl_loop = Regex::new(r"warpSize\s*(?:/\s*2|>>\s*1)").unwrap();
+        let re_div_if = Regex::new(r"\bif\s*\([^)]*(?:threadIdx\.[xyz]|lane|lane_?id)[^)]*\)").unwrap();
+        let re_expf = Regex::new(r"\bexpf\s*\(").unwrap();
+        let re_half_acc = Regex::new(r"\b(?:__half|half|__nv_bfloat16|bfloat16)\s+([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        let re_attn_hint = Regex::new(r"(?i)(?:softmax|attn|attention|mla)").unwrap();
+
+        let is_attn_kernel = code_lines.iter().any(|(_, c)| re_attn_hint.is_match(c));
+        let has_shfl_32_or_loop = code_lines
+            .iter()
+            .any(|(_, c)| re_shfl_32.is_match(c) || re_shfl_loop.is_match(c));
+        let mut half_vars: BTreeSet<String> = BTreeSet::new();
+        for (_, c) in &code_lines {
+            for caps in re_half_acc.captures_iter(c) {
+                half_vars.insert(caps[1].to_string());
+            }
+        }
+
+        let mut div_block_depth: Option<isize> = None;
+        let mut brace_depth: isize = 0;
+
+        for (lineno, code_part) in &code_lines {
+            let lineno = *lineno;
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let c = code_part.as_str();
+
+            if policy.target_warp_size == Some(64) {
+                if re_ballot32.is_match(c)
+                    || re_mask32.is_match(c)
+                    || re_lane_div.is_match(c)
+                    || re_warp32_eq.is_match(c)
+                {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP11".into(),
+                        severity: port_sev,
+                        line: lineno,
+                        message: "warp64-mask-hazard: 32-lane mask/assumption detected on target_warp_size=64; use uint64_t masks, __activemask(), or warpSize".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+                if re_shfl_16.is_match(c) && !has_shfl_32_or_loop {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP12".into(),
+                        severity: port_sev,
+                        line: lineno,
+                        message: "warp64-shuffle-width: shuffle offset 16 without offset 32 or warpSize>>1 loop omits lanes 32-63 on 64-lane wavefronts".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+            }
+
+            // KP13: divergent barrier risk (single-line or block-level if on threadIdx/lane).
+            let if_div_here = re_div_if.is_match(c);
+            let has_sync = c.contains("__syncthreads(");
+            if if_div_here && has_sync {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP13".into(),
+                    severity: port_sev,
+                    line: lineno,
+                    message: "divergent-barrier-risk: __syncthreads() inside a threadIdx/lane conditional may deadlock".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            } else if div_block_depth.is_some() && has_sync {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP13".into(),
+                    severity: port_sev,
+                    line: lineno,
+                    message: "divergent-barrier-risk: __syncthreads() inside a threadIdx/lane conditional block may deadlock".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+
+            let opens = c.chars().filter(|&ch| ch == '{').count() as isize;
+            let closes = c.chars().filter(|&ch| ch == '}').count() as isize;
+            if if_div_here && opens > closes && div_block_depth.is_none() {
+                div_block_depth = Some(brace_depth);
+            }
+            brace_depth += opens - closes;
+            if let Some(d) = div_block_depth {
+                if brace_depth <= d {
+                    div_block_depth = None;
+                }
+            }
+
+            // KP14: attention precision / SFU optimization hints.
+            if is_attn_kernel && re_expf.is_match(c) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP14".into(),
+                    severity: Severity::Warning,
+                    line: lineno,
+                    message: "attention-sfu-hint: consider exp2f(x * LOG2E) with pre-scaled logits to avoid extra SFU multiply overhead".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+            if is_attn_kernel && c.contains("+=") && !c.contains("float") {
+                for hv in &half_vars {
+                    let needle = format!("{hv} +=");
+                    let needle_tight = format!("{hv}+=");
+                    if c.contains(&needle) || c.contains(&needle_tight) {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP14".into(),
+                            severity: Severity::Warning,
+                            line: lineno,
+                            message: format!("attention-precision-hint: accumulating directly into low-precision variable '{hv}'; prefer float accumulator"),
+                            excerpt: excerpt_of(orig),
+                        });
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1280,8 +1420,70 @@ mod tests {
         let r9 = lint_kernel_source(bad_host, &pol);
         assert!(!r9.passed && r9.diagnostics.iter().any(|d| d.rule_id == "KP09"), "{r9:?}");
 
+        // Regression: #include <fstream> alone (without popen/system) and #pragma GCC optimize
+        // must survive the C/CUDA preprocessor-preserving stripper.
+        let inc_only = "__global__ void k(float* x) { x[0] = 1.0f; }\n#include <fstream>\n";
+        let r_inc = lint_kernel_source(inc_only, &pol);
+        assert!(
+            !r_inc.passed && r_inc.diagnostics.iter().any(|d| d.rule_id == "KP09" && d.message.contains("fstream")),
+            "expected KP09 on #include <fstream>, got {r_inc:?}"
+        );
+
+        let pragma_only = "#pragma GCC optimize(\"O0\")\n__global__ void k(float* x) { x[0] = 1.0f; }\n";
+        let r_prg = lint_kernel_source(pragma_only, &pol);
+        assert!(
+            !r_prg.passed && r_prg.diagnostics.iter().any(|d| d.rule_id == "KP10" && d.message.contains("GCC optimize")),
+            "expected KP10 on #pragma GCC optimize, got {r_prg:?}"
+        );
+
         let bad_timing = "void replay() { cudaStreamBeginCapture(s, m); cudaGraphLaunch(g, s); setenv(\"CUDA_VISIBLE_DEVICES\", \"0\", 1); }\n";
         let r10 = lint_kernel_source(bad_timing, &pol);
         assert!(!r10.passed && r10.diagnostics.iter().any(|d| d.rule_id == "KP10"), "{r10:?}");
+    }
+
+    #[test]
+    fn test_warp64_kp11_kp12_and_kp13_kp14() {
+        let pol64 = PreflightPolicy {
+            language: "maca".into(),
+            target_warp_size: Some(64),
+            strict_portability: false,
+            ..Default::default()
+        };
+
+        let bad64 = r#"
+__global__ void mla_softmax(float* out, float x) {
+    unsigned int mask = 0xffffffff;
+    float v = __shfl_xor_sync(mask, x, 16);
+    if (threadIdx.x < 16) {
+        __syncthreads();
+    }
+    out[threadIdx.x] = expf(v);
+}
+"#;
+        let rep = lint_kernel_source(bad64, &pol64);
+        assert!(rep.passed, "warnings only when strict_portability=false: {rep:?}");
+        let ids: BTreeSet<&str> = rep.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
+        for want in ["KP11", "KP12", "KP13", "KP14"] {
+            assert!(ids.contains(want), "missing {want} in {rep:?}");
+        }
+
+        let safe64 = r#"
+__global__ void reduce_k(float* out, float v) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off);
+    }
+    __syncthreads();
+    out[threadIdx.x] = v;
+}
+"#;
+        let rep_ok = lint_kernel_source(safe64, &pol64);
+        assert!(rep_ok.passed && rep_ok.warning_count == 0, "unexpected diagnostics on safe warp64 kernel: {rep_ok:?}");
+
+        let pol_strict = PreflightPolicy {
+            strict_portability: true,
+            ..pol64
+        };
+        let rep_strict = lint_kernel_source(bad64, &pol_strict);
+        assert!(!rep_strict.passed, "strict_portability should promote KP11-KP13 to errors");
     }
 }

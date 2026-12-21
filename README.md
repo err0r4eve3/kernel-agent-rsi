@@ -53,7 +53,7 @@ make check
 ## Why Go + Rust (Zero Python) + 3-Layer Memory + RSI-Lint?
 
 When cost-effective / smaller models drive iterative kernel search, prose rules are routinely skipped and dual-language Python/Rust implementations drift:
-- **Single-Source-of-Truth Core (`karsi-verify`)**: Rust owns all verdicts, FWER Bonferroni scaling, Variant Zoo oracle checks, UQ math, secret redaction, repository leak scanning (`leak-check`), and lexer-based linting (`KP01–KP08`, `ML01–ML10`, `LL01–LL05`). Both Rust and Go verify against `testdata/golden_vectors.json`.
+- **Single-Source-of-Truth Core (`karsi-verify`)**: Rust owns all verdicts, FWER Bonferroni scaling, Variant Zoo oracle checks, UQ math, secret redaction, repository leak scanning (`leak-check`), and lexer-based linting (`KP01–KP14`, `ML01–ML10`, `LL01–LL05`). Both Rust and Go verify against `testdata/golden_vectors.json`.
 - **Hardened IPC & Subprocess Boundaries (`internal/verify`, `internal/adapter`, `internal/runner`)**: Every worker runs in its own POSIX process group (`Setpgid`), enforces timeouts with `-pgid` `SIGKILL` cleanup, and restarts cleanly on crash. Cross-process `flock` protects L2 episodes, L1 note writes, queue state, and the BM25 search index.
 - **3-Layer Provenance Memory (`internal/memory`)**: File-truth `episodes/` (L2 immutable JSONL + snapshots + SHA-256) back derived `notes/` (L1 Markdown with `sources:` validated by `memlint`) and a tight `index.md` (L0 injection budget). `recall` attaches verbatim L2 excerpts to L1 hits, and `regrade` re-evaluates historical `paired.json` artifacts non-destructively when oracle thresholds tighten.
 - **Tiered Feedback Funnel (`internal/funnel`)**: `T0` lexer preflight rejects cheat patterns (comment-in-string truncation, reflection, `gc.get_objects`, inline C++ hijacks, tolerance relaxations) before touching a GPU; `T1` reuses a baseline cache and `ShapeEarlyStopper` to drop slow candidates quickly; `T2` always runs a **fresh** process-isolated ABBA/BAAB paired benchmark.
@@ -97,11 +97,13 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./bin/kernel-agent-rsi queue status --dir .karsi-queue
 ./bin/kernel-agent-rsi queue pool-status --dir .karsi-pool --slots gpu0,gpu1
 ./bin/kernel-agent-rsi diag compiler --file build.err
+./bin/kernel-agent-rsi diag resource-diff --control-log ctrl.log --candidate-log cand.log --arch-spec my-arch.json --threads 256
+./bin/kernel-agent-rsi diag numerical --file check.err --warp-size 64
 ./bin/kernel-agent-rsi brief --memory-root .karsi-memory --kb-dir kb --family split-kv --cases 1,2 --max-bytes 3600
 ./bin/kernel-agent-rsi patch --control parent.cu --out cand.cu --param BLOCK_M=128 --param NUM_WARPS=8
 ./bin/kernel-agent-rsi bench attention-roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
 ./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
-./bin/kernel-agent-rsi optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --proposer openai --llm-base-url http://127.0.0.1:8000/v1 --allow-no-api-key --stream --prefetch 1 --batch-size 2
+./bin/kernel-agent-rsi optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --proposer openai --llm-base-url http://127.0.0.1:8000/v1 --allow-no-api-key --stream --disable-thinking-on-repair --enable-crossover --devices 0 --prefetch 1 --batch-size 2
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi-memory
 ./bin/kernel-agent-rsi mcp --root .karsi-memory --queue-dir .karsi-queue
 ```
@@ -109,8 +111,14 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ## Real GPU, MACA/FlashMLA & Official Profiler Integration (Zero Python)
 
 - [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md): wire `adapter-cmd` to `nvcc`/CUDA (or ROCm/HIP) with isolated compile, reference, check, and benchmark OS process groups, strict artifact signature checks, real cold flush proof, and optional host memory guard.
-- [examples/maca_adapter/README.md](examples/maca_adapter/README.md): compliant public CLI template for `mxcc` + `mx-smi` + `mcprofiler` with placeholder `arch-spec.template.json` (no undisclosed hardware specs).
-- [examples/flash_mla_playbook/README.md](examples/flash_mla_playbook/README.md): turnkey slow self-hosted LLM playbook for DeepSeek FlashMLA / FlashAttention / DSA sparse attention (SSE sliding keepalive, surgical edits, zero-LLM-turn multi-fidelity autotune, async prefetch, per-shape portfolio routing + `dispatch_router.h`).
+- [examples/maca_adapter/README.md](examples/maca_adapter/README.md): compliant public CLI template for `mxcc` + `mx-smi` + `mcprofiler`, `sandbox-bwrap.json`, `remote-ssh-worker.sh`, `{device_index}`, `KP11–KP14` warp64 lint, and placeholder `arch-spec.template.json` (no undisclosed hardware specs).
+- [examples/flash_mla_playbook/README.md](examples/flash_mla_playbook/README.md): turnkey slow self-hosted LLM playbook for DeepSeek FlashMLA / FlashAttention / DSA sparse attention (APC prefix caching, SSE sliding keepalive, `--disable-thinking-on-repair`, non-blind error windows, IDW surrogate autotune, zero-LLM orthogonal crossover, multi-GPU `--devices`, and C11/C++17 `dispatch_router.h`).
+- **v0.7–v0.9 Highlights**:
+  - **C/CUDA preprocessor fix & warp64/FlashMLA lint (`KP11–KP14`)**: preserves `#include`/`#pragma` during linting and catches 32-lane masks, missing `offset=32` shuffles, divergent `__syncthreads()`, and `expf`/half-accumulator hazards.
+  - **Hardware diagnostics**: NCU/mcProfiler stall-reason + L2 hit-rate lever routing, multi-compiler `diag resource-diff` (`ptxas`/VGPR/SGPR/AGPR/LDS/spill/occupancy), and `diag numerical` failure classification (`ALL_ZERO_OUTPUT`, `NAN_OR_INF`, `CONSTANT_SCALE_ERROR`, `BOUNDARY_TAIL_ERROR`, `WARP_OR_SPLIT_REDUCTION_ERROR`).
+  - **High-fidelity FlashMLA/DSA Roofline**: FP8 NoPE + BF16 RoPE + FP8 scale bytes, Split-KV partial `(O, LSE)` overhead, `gather_amplification`, `wave_efficiency`, and `suggested_num_splits`.
+  - **Slow-LLM & zero-LLM evolution**: APC-friendly prompt ordering + `prefix_cache_hit_pct` telemetry, adaptive thinking budget, last-to-first multi-JSON parser, non-blind repair `ErrorWindow`, Bandit mixed-effect deduplication, IDW surrogate autotune (with `regs` static pruning & no duplicate T2 re-run), orthogonal diff crossover (`A ⊕ B`), and multi-GPU `--devices` T1 sweeps.
+  - **Cross-checked artifacts**: 60-point C11/C++17 `dispatch_router.h` parity test against Rust `route_select` and a real compiled C FlashMLA micro-kernel E2E test.
 - [examples/profilers/README.md](examples/profilers/README.md): wire `ncu`, `nsys`, `mcprofiler`, `rocprofv3`, or `custom` profilers with external `--arch-spec`, 3-limit occupancy + single-wave diagnosis, missing-dimension upper-bound self-reporting, and `mcprofiler` fixed-window `Total Cycles` warnings.
 
 ## Sanitized Empirical Grounding

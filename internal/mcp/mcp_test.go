@@ -303,3 +303,37 @@ func TestMCPV06SlowLLMAndFlashMLATools(t *testing.T) {
 		t.Fatalf("expected dispatch_router.h generated, err=%v", herr)
 	}
 }
+
+func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	srv := &Server{Verifier: c}
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diag_resource_diff","arguments":{"control_stderr":"ptxas info : Used 64 registers, 16384 bytes smem","candidate_stderr":"ptxas info : Used 128 registers, 32768 bytes smem, 32 bytes spill stores"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_numerical","arguments":{"actual":[0,0,0,0],"expected":[1,2,3,4]}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+	textOf := func(line string) string {
+		var r map[string]any
+		_ = json.Unmarshal([]byte(line), &r)
+		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	if !strings.Contains(textOf(lines[0]), `"regressed_spill":true`) || !strings.Contains(textOf(lines[0]), `"delta_regs":64`) {
+		t.Fatalf("expected resource diff regression: %s", lines[0])
+	}
+	if !strings.Contains(textOf(lines[1]), `"category":"ALL_ZERO_OUTPUT"`) {
+		t.Fatalf("expected ALL_ZERO_OUTPUT: %s", lines[1])
+	}
+}

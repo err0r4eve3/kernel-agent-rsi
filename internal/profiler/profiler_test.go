@@ -199,4 +199,23 @@ func TestMcProfilerDirectoryAndCustomTemplate(t *testing.T) {
 	if err != nil || len(npProf.Kernels) != 1 || npProf.Kernels[0].FLOPs == nil || *npProf.Kernels[0].FLOPs != 1e9 {
 		t.Fatalf("expected nested mcprofiler metrics to preserve flops=1e9, got %+v err=%v", npProf, err)
 	}
+
+	// Stall-reason parsing on NCU details CSV and mcProfiler JSON.
+	stallCSV := []byte("ID,Kernel Name,Metric Name,Metric Unit,Metric Value\n0,mla_k,smsp__warp_issue_stalled_long_scoreboard_per_issue_active.ratio,%,36.5\n0,mla_k,smsp__warp_issue_stalled_barrier_per_issue_active.ratio,%,18.0\n0,mla_k,Duration,usecond,20.0\n")
+	stProf, err := ParseNCUCSV(stallCSV)
+	if err != nil || len(stProf.Kernels) != 1 || len(stProf.Kernels[0].StallTop) != 2 {
+		t.Fatalf("expected 2 parsed NCU stalls, got %+v err=%v", stProf, err)
+	}
+	if stProf.Kernels[0].StallTop[0].Reason != "long_scoreboard" || stProf.Kernels[0].StallTop[0].Pct != 36.5 {
+		t.Fatalf("unexpected top NCU stall: %+v", stProf.Kernels[0].StallTop)
+	}
+
+	mcStallJSON := []byte(`{"name":"mla_mc","device_time_us":12.0,"stall_top":[{"reason":"bank_conflict","pct":28.0}],"Stall long_scoreboard":19.5}`)
+	mcsProf, err := ParseMcProfilerJSON(mcStallJSON)
+	if err != nil || len(mcsProf.Kernels) != 1 || len(mcsProf.Kernels[0].StallTop) != 2 {
+		t.Fatalf("expected 2 parsed mcProfiler stalls, got %+v err=%v", mcsProf, err)
+	}
+	if mcsProf.Kernels[0].StallTop[0].Reason != "bank_conflict" {
+		t.Fatalf("expected bank_conflict as top stall, got %+v", mcsProf.Kernels[0].StallTop)
+	}
 }

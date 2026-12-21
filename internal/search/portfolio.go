@@ -166,13 +166,29 @@ type FamilyStats struct {
 // Bandit schedules (parent, target_cases, mechanism_family) using UCB1 weighted by headroom,
 // hard-excluding CLOSED_REFUTED cells and prioritizing open MixedEffectHit specialization.
 type Bandit struct {
-	ExploreC float64                 `json:"explore_c"`
-	Steps    int                     `json:"steps"`
-	Stats    map[string]*FamilyStats `json:"stats"`
+	ExploreC       float64                 `json:"explore_c"`
+	Steps          int                     `json:"steps"`
+	Stats          map[string]*FamilyStats `json:"stats"`
+	AttemptedMixed map[string]bool         `json:"attempted_mixed,omitempty"`
 }
 
 func NewBandit() *Bandit {
-	return &Bandit{ExploreC: 1.25, Stats: make(map[string]*FamilyStats)}
+	return &Bandit{
+		ExploreC:       1.25,
+		Stats:          make(map[string]*FamilyStats),
+		AttemptedMixed: make(map[string]bool),
+	}
+}
+
+// MarkMixedAttempted records a mixed-effects episode as already scheduled so the bandit never loops on it.
+func (b *Bandit) MarkMixedAttempted(episodeID string) {
+	if episodeID == "" {
+		return
+	}
+	if b.AttemptedMixed == nil {
+		b.AttemptedMixed = make(map[string]bool)
+	}
+	b.AttemptedMixed[episodeID] = true
 }
 
 func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
@@ -223,6 +239,9 @@ func LoadBandit(path string) (*Bandit, error) {
 	if b.Stats == nil {
 		b.Stats = make(map[string]*FamilyStats)
 	}
+	if b.AttemptedMixed == nil {
+		b.AttemptedMixed = make(map[string]bool)
+	}
 	if b.ExploreC <= 0 {
 		b.ExploreC = 1.25
 	}
@@ -231,10 +250,11 @@ func LoadBandit(path string) (*Bandit, error) {
 
 // ActionRecommendation is emitted by Bandit.RecommendNext and consumed by brief.Build.
 type ActionRecommendation struct {
-	ParentID    string `json:"parent_id"`
-	TargetCases []int  `json:"target_cases"`
-	Family      string `json:"family"`
-	Rationale   string `json:"rationale"`
+	ParentID       string `json:"parent_id"`
+	TargetCases    []int  `json:"target_cases"`
+	Family         string `json:"family"`
+	Rationale      string `json:"rationale"`
+	MixedEpisodeID string `json:"mixed_episode_id,omitempty"`
 }
 
 func (b *Bandit) RecommendNext(
@@ -270,9 +290,11 @@ func (b *Bandit) RecommendNext(
 		targetCases = targetCases[:2]
 	}
 
-	// Prioritize open mixed-effects shape specialization clue first.
-	if len(mixed) > 0 {
-		mh := mixed[0]
+	// Prioritize the first unattempted open mixed-effects shape specialization clue.
+	for _, mh := range mixed {
+		if b.AttemptedMixed != nil && b.AttemptedMixed[mh.EpisodeID] {
+			continue
+		}
 		var gCases []int
 		for _, cs := range mh.GainCases {
 			var cid int
@@ -286,10 +308,11 @@ func (b *Bandit) RecommendNext(
 				fam = "shape-gate"
 			}
 			return ActionRecommendation{
-				ParentID:    parentID,
-				TargetCases: gCases,
-				Family:      fam,
-				Rationale:   fmt.Sprintf("mixed-effects clue %s showed GAIN on %v and REGRESSION on %v; specialize with shape gate", mh.EpisodeID, mh.GainCases, mh.RegressionCases),
+				ParentID:       parentID,
+				TargetCases:    gCases,
+				Family:         fam,
+				MixedEpisodeID: mh.EpisodeID,
+				Rationale:      fmt.Sprintf("mixed-effects clue %s showed GAIN on %v and REGRESSION on %v; specialize with shape gate", mh.EpisodeID, mh.GainCases, mh.RegressionCases),
 			}
 		}
 	}
@@ -456,7 +479,7 @@ func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs [
 
 	sb.WriteString("static const double karsi_router_bounds[KARSI_ROUTER_DIM][2] = {\n")
 	for _, b := range r.Bounds {
-		sb.WriteString(fmt.Sprintf("  {%.12g, %.12g},\n", b[0], b[1]))
+		sb.WriteString(fmt.Sprintf("  {%.17g, %.17g},\n", b[0], b[1]))
 	}
 	sb.WriteString("};\n\n")
 
@@ -464,7 +487,7 @@ func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs [
 	for _, s := range r.Sites {
 		parts := make([]string, len(s))
 		for i, v := range s {
-			parts[i] = fmt.Sprintf("%.12g", v)
+			parts[i] = fmt.Sprintf("%.17g", v)
 		}
 		sb.WriteString("  {" + strings.Join(parts, ", ") + "},\n")
 	}
@@ -545,6 +568,17 @@ func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs [
 		sb.WriteString("  }\n")
 		sb.WriteString("  return karsi_router_winners[nearest];\n")
 	}
+	sb.WriteString("}\n\n")
+	sb.WriteString("static const char* const karsi_router_variant_names[KARSI_ROUTER_NUM_ARMS] = {\n")
+	for _, name := range variantIDs {
+		escaped := strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), `"`, `\"`)
+		sb.WriteString(fmt.Sprintf("  \"%s\",\n", escaped))
+	}
+	sb.WriteString("};\n\n")
+	sb.WriteString("static inline const char* karsi_select_variant_name(const double* raw_features, int extrapolate) {\n")
+	sb.WriteString("  int idx = karsi_select_variant(raw_features, extrapolate);\n")
+	sb.WriteString("  if (idx < 0 || idx >= KARSI_ROUTER_NUM_ARMS) idx = KARSI_ROUTER_FALLBACK;\n")
+	sb.WriteString("  return karsi_router_variant_names[idx];\n")
 	sb.WriteString("}\n")
 	return sb.String()
 }

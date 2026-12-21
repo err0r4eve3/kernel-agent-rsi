@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
@@ -29,7 +30,11 @@ type ProposalRequest struct {
 	KBContext         string `json:"kb_context,omitempty"`
 	MemoryContext     string `json:"memory_context,omitempty"`
 	ProfileSummary    string `json:"profile_summary,omitempty"`
+	StaticPrefix      string `json:"static_prefix,omitempty"`
 	Brief             string `json:"brief,omitempty"`
+	BrokenSource      string `json:"broken_source,omitempty"`
+	ErrorWindow       string `json:"error_window,omitempty"`
+	MaxSourceBytes    int    `json:"max_source_bytes,omitempty"`
 	TargetCases       []int  `json:"target_cases,omitempty"`
 	RecommendedFamily string `json:"recommended_family,omitempty"`
 	AllowPatch        bool   `json:"allow_patch,omitempty"`
@@ -49,9 +54,10 @@ type ProposalResponse struct {
 	Hypothesis      string             `json:"hypothesis,omitempty"`
 	FeatureX        int                `json:"feature_x,omitempty"`
 	FeatureY        int                `json:"feature_y,omitempty"`
-	Thinking        string             `json:"thinking,omitempty"`
-	InputTokens     int                `json:"input_tokens,omitempty"`
-	OutputTokens    int                `json:"output_tokens,omitempty"`
+	Thinking           string  `json:"thinking,omitempty"`
+	InputTokens        int     `json:"input_tokens,omitempty"`
+	CachedPromptTokens int     `json:"cached_prompt_tokens,omitempty"`
+	OutputTokens       int     `json:"output_tokens,omitempty"`
 	CostUSD         float64            `json:"cost_usd,omitempty"`
 	TTFTMs          int64              `json:"ttft_ms,omitempty"`
 	TotalMs         int64              `json:"total_ms,omitempty"`
@@ -130,18 +136,20 @@ func extractThink(raw string) (thinking, clean string) {
 	return strings.Join(parts, "\n---\n"), clean
 }
 
-func extractJSONObject(s string) string {
-	if m := fencedJSONRe.FindStringSubmatch(s); len(m) > 1 {
-		return m[1]
+func extractAllJSONObjects(s string) []string {
+	var cands []string
+	// Collect fenced JSON blocks first.
+	for _, m := range fencedJSONRe.FindAllStringSubmatch(s, -1) {
+		if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+			cands = append(cands, m[1])
+		}
 	}
-	start := strings.IndexByte(s, '{')
-	if start < 0 {
-		return ""
-	}
-	depth := 0
+	// Collect all balanced top-level {...} spans.
 	inStr := false
 	esc := false
-	for i := start; i < len(s); i++ {
+	depth := 0
+	start := -1
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if inStr {
 			if esc {
@@ -162,44 +170,49 @@ func extractJSONObject(s string) string {
 			continue
 		}
 		if c == '{' {
-			depth++
-		} else if c == '}' {
-			depth--
 			if depth == 0 {
-				return s[start : i+1]
+				start = i
+			}
+			depth++
+		} else if c == '}' && depth > 0 {
+			depth--
+			if depth == 0 && start >= 0 {
+				cands = append(cands, s[start:i+1])
+				start = -1
 			}
 		}
 	}
-	return ""
+	return cands
 }
 
 // ParseLLMProposal resiliently parses LLM output into ProposalResponse:
 //   - strips/captures <think>...</think>
-//   - accepts fenced JSON, bare JSON, trailing commas, or {"proposals": [...]}
+//   - scans all fenced and balanced JSON objects from LAST to FIRST (skipping prose like `{BLOCK_M}`)
+//   - repairs trailing commas and supports `{"proposals": [...]}`
 //   - falls back to git-style SEARCH/REPLACE blocks
 func ParseLLMProposal(raw string) (ProposalResponse, error) {
 	thinking, clean := extractThink(raw)
-	candJSON := extractJSONObject(clean)
-	if candJSON != "" {
-		repaired := trailingCommaRe.ReplaceAllString(candJSON, "$1")
+	cands := extractAllJSONObjects(clean)
+	var lastJSONErr error
+	for i := len(cands) - 1; i >= 0; i-- {
+		repaired := trailingCommaRe.ReplaceAllString(cands[i], "$1")
 		var out ProposalResponse
-		if err := json.Unmarshal([]byte(repaired), &out); err == nil && out.HasAction() {
+		if err := json.Unmarshal([]byte(repaired), &out); err != nil {
+			lastJSONErr = err
+			continue
+		}
+		if out.HasAction() {
 			if out.Thinking == "" {
 				out.Thinking = thinking
 			}
 			return out, nil
 		}
-		// Fallback: {"proposals": [...]} already handled above; check single proposal error clearly.
-		if err := json.Unmarshal([]byte(repaired), &out); err != nil {
-			// Still try SEARCH/REPLACE below before failing.
-			if edits, eerr := patch.ParseSearchReplaceBlocks(clean); eerr == nil {
-				return ProposalResponse{Edits: edits, Thinking: thinking, Hypothesis: "search-replace fallback"}, nil
-			}
-			return ProposalResponse{}, fmt.Errorf("invalid proposal JSON: %w", err)
-		}
 	}
 	if edits, eerr := patch.ParseSearchReplaceBlocks(clean); eerr == nil {
 		return ProposalResponse{Edits: edits, Thinking: thinking, Hypothesis: "search-replace blocks"}, nil
+	}
+	if lastJSONErr != nil {
+		return ProposalResponse{}, fmt.Errorf("invalid proposal JSON: %w", lastJSONErr)
 	}
 	return ProposalResponse{}, fmt.Errorf("could not parse JSON proposal or SEARCH/REPLACE blocks")
 }
@@ -211,17 +224,38 @@ func ParseLLMProposal(raw string) (ProposalResponse, error) {
 //   - Optional key-free mode for localhost/self-hosted endpoints
 //   - Never logs or persists resolved API keys
 type OpenAICompatProposer struct {
-	BaseURL       string
-	Model         string
-	APIKeyEnv     string            // defaults to KARSI_LLM_API_KEY
-	AllowNoAPIKey bool              // auto-enabled for localhost / 127.0.0.1 / [::1]
-	Stream        bool              // SSE streaming with sliding ChunkTimeout
-	ChunkTimeout  time.Duration     // per-chunk sliding deadline (default 120s)
-	Timeout       time.Duration     // overall request ceiling (0 = no fixed cap in stream mode when ChunkTimeout is set)
-	MaxRetries    int               // transient 429/502/503/504/EOF retries (default 2)
-	MaxTokens     int               // optional max_tokens cap
-	Temperature   *float64          // optional temperature (default 0.3)
-	ExtraHeaders  map[string]string // optional custom headers (values never logged)
+	BaseURL                 string
+	Model                   string
+	APIKeyEnv               string            // defaults to KARSI_LLM_API_KEY
+	AllowNoAPIKey           bool              // auto-enabled for localhost / 127.0.0.1 / [::1]
+	Stream                  bool              // SSE streaming with sliding ChunkTimeout
+	ChunkTimeout            time.Duration     // per-chunk sliding deadline (default 120s)
+	Timeout                 time.Duration     // overall request ceiling (0 = no fixed cap in stream mode when ChunkTimeout is set)
+	MaxRetries              int               // transient 429/502/503/504/EOF retries (default 2)
+	MaxTokens               int               // optional max_tokens cap
+	Temperature             *float64          // optional temperature (default 0.3)
+	ExtraHeaders            map[string]string // optional custom headers (values never logged)
+	ResponseFormatJSON      bool              // request response_format: {"type":"json_object"}
+	DisableThinkingOnRepair bool              // disable reasoning tokens on repair turns for fast recovery
+	ThinkingBudget          int               // optional max_tokens on proposal turns when MaxTokens == 0
+	RepairThinkingBudget    int               // optional max_tokens on repair turns
+	ExtraBody               map[string]any    // optional extra request body fields (never clobbers model/messages/stream)
+
+	clientOnce sync.Once
+	httpClient *http.Client
+}
+
+func (p *OpenAICompatProposer) getClient() *http.Client {
+	p.clientOnce.Do(func() {
+		p.httpClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy:           http.ProxyFromEnvironment,
+				MaxIdleConns:    16,
+				IdleConnTimeout: 90 * time.Second,
+			},
+		}
+	})
+	return p.httpClient
 }
 
 func isLocalEndpoint(base string) bool {
@@ -249,15 +283,25 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 		model = "gpt-4.1-mini"
 	}
 	sys := "You are an expert GPU kernel optimization engineer. Return ONLY valid JSON with keys: hypothesis, family, target_cases, edits ([{search, replace}]), param_overrides ({K:V}), or optional tune_space ({params, strategy, max_trials}) / proposals ([...]). Keep each change minimal and single-variable. Never weaken correctness checks."
+	if strings.TrimSpace(req.StaticPrefix) != "" {
+		sys += "\n\n" + strings.TrimSpace(req.StaticPrefix)
+	}
 	userMsg := ""
 	if req.Brief != "" {
 		var sb strings.Builder
+		// APC-friendly layout: place cache-stable parent source FIRST, dynamic brief & repair context AFTER.
+		srcText := patch.FormatFocusedSource(req.ParentSource, req.MaxSourceBytes, nil)
+		sb.WriteString("## Parent Source (apply minimal edits against this)\n```\n")
+		sb.WriteString(srcText)
+		sb.WriteString("\n```\n\n")
 		sb.WriteString(req.Brief)
-		sb.WriteString("\n\n## Parent Source (apply minimal edits against this)\n```\n")
-		sb.WriteString(req.ParentSource)
-		sb.WriteString("\n```\n")
+		if req.ErrorWindow != "" {
+			sb.WriteString("\n\n## Error Window (broken candidate)\n```\n")
+			sb.WriteString(req.ErrorWindow)
+			sb.WriteString("\n```\n")
+		}
 		if req.DiagnosticTrace != "" {
-			sb.WriteString("\n## Repair Diagnostic (fix these exact errors)\n```\n")
+			sb.WriteString("\n\n## Repair Diagnostic (fix these exact errors)\n```\n")
 			sb.WriteString(req.DiagnosticTrace)
 			sb.WriteString("\n```\n")
 		}
@@ -271,16 +315,42 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	if p.Temperature != nil {
 		temp = *p.Temperature
 	}
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "system", "content": sys},
-			{"role": "user", "content": userMsg},
-		},
-		"temperature": temp,
+	payload := map[string]any{}
+	for k, v := range p.ExtraBody {
+		if k == "model" || k == "messages" || k == "stream" {
+			continue
+		}
+		payload[k] = v
+	}
+	payload["model"] = model
+	payload["messages"] = []map[string]string{
+		{"role": "system", "content": sys},
+		{"role": "user", "content": userMsg},
+	}
+	payload["temperature"] = temp
+	if p.ResponseFormatJSON {
+		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
 	if p.MaxTokens > 0 {
 		payload["max_tokens"] = p.MaxTokens
+	}
+	if req.RepairAttempt > 0 {
+		if p.DisableThinkingOnRepair {
+			kwargs := map[string]any{}
+			if existing, ok := payload["chat_template_kwargs"].(map[string]any); ok {
+				for k, v := range existing {
+					kwargs[k] = v
+				}
+			}
+			kwargs["enable_thinking"] = false
+			payload["chat_template_kwargs"] = kwargs
+			payload["reasoning_effort"] = "low"
+		}
+		if p.RepairThinkingBudget > 0 {
+			payload["max_tokens"] = p.RepairThinkingBudget
+		}
+	} else if p.ThinkingBudget > 0 && p.MaxTokens == 0 {
+		payload["max_tokens"] = p.ThinkingBudget
 	}
 	if p.Stream {
 		payload["stream"] = true
@@ -359,8 +429,7 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 	}
 
 	start := time.Now()
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
-	hresp, err := client.Do(hreq)
+	hresp, err := p.getClient().Do(hreq)
 	if err != nil {
 		retryable := ctx.Err() == nil
 		return ProposalResponse{}, retryable, err
@@ -376,7 +445,7 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 
 	ct := strings.ToLower(hresp.Header.Get("Content-Type"))
 	var content, reasoning string
-	var promptTok, compTok int
+	var promptTok, cachedTok, compTok int
 	var ttftMs int64
 
 	if p.Stream && strings.Contains(ct, "text/event-stream") {
@@ -406,8 +475,12 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 					} `json:"message"`
 				} `json:"choices"`
 				Usage struct {
-					PromptTokens     int `json:"prompt_tokens"`
-					CompletionTokens int `json:"completion_tokens"`
+					PromptTokens        int `json:"prompt_tokens"`
+					CompletionTokens    int `json:"completion_tokens"`
+					CachedTokens        int `json:"cached_tokens"`
+					PromptTokensDetails struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"prompt_tokens_details"`
 				} `json:"usage"`
 			}
 			if jerr := json.Unmarshal([]byte(data), &chunk); jerr != nil {
@@ -415,6 +488,11 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 			}
 			if chunk.Usage.PromptTokens > 0 {
 				promptTok = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CachedTokens > 0 {
+				cachedTok = chunk.Usage.CachedTokens
+			} else if chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				cachedTok = chunk.Usage.PromptTokensDetails.CachedTokens
 			}
 			if chunk.Usage.CompletionTokens > 0 {
 				compTok = chunk.Usage.CompletionTokens
@@ -488,8 +566,12 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				CachedTokens        int `json:"cached_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
@@ -498,6 +580,11 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 		content = parsed.Choices[0].Message.Content
 		reasoning = parsed.Choices[0].Message.ReasoningContent
 		promptTok = parsed.Usage.PromptTokens
+		if parsed.Usage.CachedTokens > 0 {
+			cachedTok = parsed.Usage.CachedTokens
+		} else if parsed.Usage.PromptTokensDetails.CachedTokens > 0 {
+			cachedTok = parsed.Usage.PromptTokensDetails.CachedTokens
+		}
 		compTok = parsed.Usage.CompletionTokens
 		ttftMs = time.Since(start).Milliseconds()
 	}
@@ -524,6 +611,7 @@ func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, 
 		}
 	}
 	out.InputTokens = promptTok
+	out.CachedPromptTokens = cachedTok
 	out.OutputTokens = compTok
 	out.TTFTMs = ttftMs
 	out.TotalMs = totalMs

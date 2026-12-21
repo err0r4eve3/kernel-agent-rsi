@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -21,37 +22,48 @@ import (
 // `#define KEY`, `constexpr ... KEY = ...;`, or `/* KARSI_PARAM:KEY */`.
 type TuneSpace struct {
 	Params       map[string][]string `json:"params"`
-	Strategy     string              `json:"strategy"` // grid | random | coordinate
+	Strategy     string              `json:"strategy"` // grid | random | coordinate | surrogate
 	MaxTrials    int                 `json:"max_trials,omitempty"`
 	Seed         int64               `json:"seed,omitempty"`
 	ThreadsParam string              `json:"threads_param,omitempty"`
+	RegsParam    string              `json:"regs_param,omitempty"`
 	SmemParam    string              `json:"smem_param,omitempty"`
 }
 
 // TuneTrial records one screened parameter assignment.
 type TuneTrial struct {
-	Params     map[string]string `json:"params"`
-	Stage      string            `json:"stage"`
-	Passed     bool              `json:"passed"`
-	Pruned     bool              `json:"pruned,omitempty"`
-	PruneWhy   string            `json:"prune_reason,omitempty"`
-	SpeedupPct float64           `json:"speedup_pct"`
-	Verdict    string            `json:"verdict"`
-	CandPath   string            `json:"cand_path,omitempty"`
+	Params          map[string]string      `json:"params"`
+	Stage           string                 `json:"stage"`
+	Passed          bool                   `json:"passed"`
+	Pruned          bool                   `json:"pruned,omitempty"`
+	PruneWhy        string                 `json:"prune_reason,omitempty"`
+	SpeedupPct      float64                `json:"speedup_pct"`
+	Verdict         string                 `json:"verdict"`
+	CandPath        string                 `json:"cand_path,omitempty"`
+	EpisodeID       string                 `json:"episode_id,omitempty"`
+	Verdicts        []verify.VerdictResult `json:"verdicts,omitempty"`
+	CaseLatenciesUs map[int]float64        `json:"case_latencies_us,omitempty"`
+	CaseVerdicts    map[int]string         `json:"case_verdicts,omitempty"`
+	CaseBaselineUs  map[int]float64        `json:"case_baseline_us,omitempty"`
 }
 
 // TuneReport summarizes an autotune sweep (including static feasibility pruning & multi-fidelity promotion).
 type TuneReport struct {
-	Strategy     string            `json:"strategy"`
-	TotalSpace   int               `json:"total_space"`
-	PrunedStatic int               `json:"pruned_static"`
-	TrialsRun    int               `json:"trials_run"`
-	T1Screened   int               `json:"t1_screened"`
-	T2Verified   int               `json:"t2_verified"`
-	BestParams   map[string]string `json:"best_params,omitempty"`
-	BestGain     float64           `json:"best_gain_pct"`
-	BestCandPath string            `json:"best_cand_path,omitempty"`
-	Trials       []TuneTrial       `json:"trials"`
+	Strategy            string                 `json:"strategy"`
+	TotalSpace          int                    `json:"total_space"`
+	PrunedStatic        int                    `json:"pruned_static"`
+	TrialsRun           int                    `json:"trials_run"`
+	T1Screened          int                    `json:"t1_screened"`
+	T2Verified          int                    `json:"t2_verified"`
+	BestParams          map[string]string      `json:"best_params,omitempty"`
+	BestGain            float64                `json:"best_gain_pct"`
+	BestCandPath        string                 `json:"best_cand_path,omitempty"`
+	BestEpisodeID       string                 `json:"best_episode_id,omitempty"`
+	BestVerdicts        []verify.VerdictResult `json:"best_verdicts,omitempty"`
+	BestCaseLatenciesUs map[int]float64        `json:"best_case_latencies_us,omitempty"`
+	BestCaseVerdicts    map[int]string         `json:"best_case_verdicts,omitempty"`
+	BestCaseBaselineUs  map[int]float64        `json:"best_case_baseline_us,omitempty"`
+	Trials              []TuneTrial            `json:"trials"`
 }
 
 type TuneConfig struct {
@@ -74,6 +86,7 @@ type TuneConfig struct {
 	PairedProcs   int
 	PairedSample  int
 	Monitor       string
+	DeviceIndices []int
 }
 
 func renderTemplate(tmpl string, params map[string]string) string {
@@ -141,6 +154,20 @@ func checkStaticFeasibility(params map[string]string, space TuneSpace, arch *ver
 			}
 			if arch.MaxSharedMemPerCUBytes != nil && *arch.MaxSharedMemPerCUBytes > 0 && s > *arch.MaxSharedMemPerCUBytes {
 				return false, fmt.Sprintf("%s=%d > max_shared_mem_per_cu_bytes=%d", space.SmemParam, s, *arch.MaxSharedMemPerCUBytes)
+			}
+		}
+	}
+	if space.RegsParam != "" && space.ThreadsParam != "" && arch.MaxRegsPerCU != nil && *arch.MaxRegsPerCU > 0 {
+		rawR, okR := params[space.RegsParam]
+		rawT, okT := params[space.ThreadsParam]
+		if okR && okT {
+			r, errR := strconv.ParseUint(strings.TrimSpace(rawR), 10, 64)
+			t, errT := strconv.ParseUint(strings.TrimSpace(rawT), 10, 64)
+			if errR != nil || errT != nil || r == 0 || t == 0 {
+				return false, fmt.Sprintf("invalid %s=%q or %s=%q", space.ThreadsParam, rawT, space.RegsParam, rawR)
+			}
+			if t > (*arch.MaxRegsPerCU)/r {
+				return false, fmt.Sprintf("%s*%s=%d > max_regs_per_cu=%d", space.ThreadsParam, space.RegsParam, t*r, *arch.MaxRegsPerCU)
 			}
 		}
 	}
@@ -307,10 +334,17 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 	if promoteK <= 0 {
 		promoteK = 2
 	}
+	defaultDev := 0
+	if len(cfg.DeviceIndices) > 0 {
+		defaultDev = cfg.DeviceIndices[0]
+	}
 
-	evalOne := func(idx int, params map[string]string, t1Only bool) (TuneTrial, error) {
+	var repMu sync.Mutex
+	evalOne := func(idx int, params map[string]string, t1Only bool, devIdx int) (TuneTrial, error) {
 		if ok, why := checkStaticFeasibility(params, cfg.Space, cfg.ArchSpec); !ok {
+			repMu.Lock()
 			rep.PrunedStatic++
+			repMu.Unlock()
 			return TuneTrial{
 				Params:   params,
 				Stage:    "STATIC_PRUNE",
@@ -334,6 +368,7 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 			T1Resident:      cfg.T1Resident,
 			Verifier:        cfg.Verifier,
 			MemoryStore:     func() *memory.Store { if t1Only { return nil }; return cfg.MemoryStore }(),
+			ArchSpec:        cfg.ArchSpec,
 			Family:          "autotune",
 			CacheFile:       cacheFile,
 			OutputDir:       filepath.Join(outDir, fmt.Sprintf("out_%03d", idx)),
@@ -344,13 +379,16 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 			PairedProcs:     cfg.PairedProcs,
 			PairedSamples:   cfg.PairedSample,
 			Monitor:         cfg.Monitor,
+			DeviceIndex:     devIdx,
 			EarlyStopLambda: &lam,
 		})
 		if err != nil {
 			return TuneTrial{}, err
 		}
 		if t1Only {
+			repMu.Lock()
 			rep.T1Screened++
+			repMu.Unlock()
 			g := meanT1GainPct(srep.T1Summary)
 			verdict := "T1_SCREENED"
 			if !srep.Passed {
@@ -365,19 +403,38 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 				CandPath:   candPath,
 			}, nil
 		}
+		repMu.Lock()
 		rep.T2Verified++
+		repMu.Unlock()
 		gain, verdict := meanVerdictGain(srep.Verdicts)
 		if len(srep.Verdicts) == 0 {
 			verdict = "REJECTED_" + srep.StageReached
 		}
+		caseLats, caseVerds, caseBases := extractCaseMetrics(srep.Verdicts)
 		return TuneTrial{
-			Params:     params,
-			Stage:      srep.StageReached,
-			Passed:     srep.Passed,
-			SpeedupPct: gain,
-			Verdict:    verdict,
-			CandPath:   candPath,
+			Params:          params,
+			Stage:           srep.StageReached,
+			Passed:          srep.Passed,
+			SpeedupPct:      gain,
+			Verdict:         verdict,
+			CandPath:        candPath,
+			EpisodeID:       srep.EpisodeRecorded,
+			Verdicts:        srep.Verdicts,
+			CaseLatenciesUs: caseLats,
+			CaseVerdicts:    caseVerds,
+			CaseBaselineUs:  caseBases,
 		}, nil
+	}
+
+	setBest := func(tr TuneTrial) {
+		rep.BestGain = tr.SpeedupPct
+		rep.BestParams = tr.Params
+		rep.BestCandPath = tr.CandPath
+		rep.BestEpisodeID = tr.EpisodeID
+		rep.BestVerdicts = tr.Verdicts
+		rep.BestCaseLatenciesUs = tr.CaseLatenciesUs
+		rep.BestCaseVerdicts = tr.CaseVerdicts
+		rep.BestCaseBaselineUs = tr.CaseBaselineUs
 	}
 
 	promoteWinners := func(screened []TuneTrial) error {
@@ -400,16 +457,14 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 		}
 		bestGain := math.Inf(-1)
 		for i, c := range cands {
-			verified, err := evalOne(1000+i, c.Params, false)
+			verified, err := evalOne(1000+i, c.Params, false, defaultDev)
 			if err != nil {
 				return err
 			}
 			rep.Trials = append(rep.Trials, verified)
 			if verified.Passed && verified.SpeedupPct > bestGain {
 				bestGain = verified.SpeedupPct
-				rep.BestGain = verified.SpeedupPct
-				rep.BestParams = verified.Params
-				rep.BestCandPath = verified.CandPath
+				setBest(verified)
 			}
 		}
 		return nil
@@ -436,7 +491,7 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 					trialParams[ck] = cv
 				}
 				trialParams[k] = v
-				tr, err := evalOne(idx, trialParams, cfg.MultiFidelity)
+				tr, err := evalOne(idx, trialParams, cfg.MultiFidelity, defaultDev)
 				if err != nil {
 					return rep, err
 				}
@@ -450,12 +505,169 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 					bestGain = tr.SpeedupPct
 					cur[k] = v
 					if !cfg.MultiFidelity {
-						rep.BestGain = tr.SpeedupPct
-						rep.BestParams = trialParams
-						rep.BestCandPath = tr.CandPath
+						setBest(tr)
 					}
 				}
 			}
+		}
+		if cfg.MultiFidelity {
+			if err := promoteWinners(screened); err != nil {
+				return rep, err
+			}
+		}
+		return rep, nil
+	}
+
+	if strat == "surrogate" {
+		keys := orderedParamKeys(cfg.Space.Params)
+		enumSpace := cfg.Space
+		enumSpace.MaxTrials = 256
+		allCfgs := expandGrid(enumSpace)
+		var feasible []map[string]string
+		for _, params := range allCfgs {
+			if ok, why := checkStaticFeasibility(params, cfg.Space, cfg.ArchSpec); !ok {
+				rep.PrunedStatic++
+				rep.Trials = append(rep.Trials, TuneTrial{
+					Params:   params,
+					Stage:    "STATIC_PRUNE",
+					Passed:   false,
+					Pruned:   true,
+					PruneWhy: why,
+					Verdict:  "PRUNED_STATIC",
+				})
+				continue
+			}
+			feasible = append(feasible, params)
+		}
+		if len(feasible) == 0 {
+			return rep, nil
+		}
+		encode := func(p map[string]string) []float64 {
+			vec := make([]float64, len(keys))
+			for i, k := range keys {
+				vals := cfg.Space.Params[k]
+				if len(vals) <= 1 {
+					vec[i] = 0.0
+					continue
+				}
+				for j, v := range vals {
+					if v == p[k] {
+						vec[i] = float64(j) / float64(len(vals)-1)
+						break
+					}
+				}
+			}
+			return vec
+		}
+		dist := func(a, b []float64) float64 {
+			sum := 0.0
+			for i := range a {
+				d := a[i] - b[i]
+				sum += d * d
+			}
+			return math.Sqrt(sum)
+		}
+		feats := make([][]float64, len(feasible))
+		for i, p := range feasible {
+			feats[i] = encode(p)
+		}
+
+		maxTrials := cfg.Space.MaxTrials
+		if maxTrials <= 0 || maxTrials > len(feasible) {
+			maxTrials = len(feasible)
+		}
+		seedN := 4
+		if seedN > maxTrials {
+			seedN = maxTrials
+		}
+		visited := make([]bool, len(feasible))
+		type obsPoint struct {
+			idx  int
+			gain float64
+			ok   bool
+		}
+		var obs []obsPoint
+		var screened []TuneTrial
+		bestGain := math.Inf(-1)
+		evalIdx := func(candIdx, trialNum int) error {
+			visited[candIdx] = true
+			tr, err := evalOne(trialNum, feasible[candIdx], cfg.MultiFidelity, defaultDev)
+			if err != nil {
+				return err
+			}
+			if !tr.Pruned {
+				rep.TrialsRun++
+			}
+			rep.Trials = append(rep.Trials, tr)
+			screened = append(screened, tr)
+			obs = append(obs, obsPoint{idx: candIdx, gain: tr.SpeedupPct, ok: tr.Passed})
+			if !cfg.MultiFidelity && tr.Passed && tr.SpeedupPct > bestGain {
+				bestGain = tr.SpeedupPct
+				setBest(tr)
+			}
+			return nil
+		}
+
+		// Evenly spaced initial seeds across the feasible parameter space.
+		trialNum := 0
+		for s := 0; s < seedN; s++ {
+			pick := (s * (len(feasible) - 1)) / maxInt(1, seedN-1)
+			if seedN == 1 {
+				pick = 0
+			}
+			for pick < len(feasible) && visited[pick] {
+				pick++
+			}
+			if pick >= len(feasible) {
+				break
+			}
+			if err := evalIdx(pick, trialNum); err != nil {
+				return rep, err
+			}
+			trialNum++
+		}
+
+		// IDW surrogate mean + min-distance exploration bonus.
+		for trialNum < maxTrials {
+			bestIdx := -1
+			bestScore := math.Inf(-1)
+			for i := range feasible {
+				if visited[i] {
+					continue
+				}
+				wsum := 0.0
+				vsum := 0.0
+				minD := math.Inf(1)
+				for _, op := range obs {
+					d := dist(feats[i], feats[op.idx])
+					if d < minD {
+						minD = d
+					}
+					w := 1.0 / (d*d + 1e-3)
+					val := op.gain
+					if !op.ok {
+						val = -20.0
+					}
+					wsum += w
+					vsum += w * val
+				}
+				mu := 0.0
+				if wsum > 0 {
+					mu = vsum / wsum
+				}
+				score := mu + 0.35*minD
+				if score > bestScore {
+					bestScore = score
+					bestIdx = i
+				}
+			}
+			if bestIdx < 0 {
+				break
+			}
+			if err := evalIdx(bestIdx, trialNum); err != nil {
+				return rep, err
+			}
+			trialNum++
 		}
 		if cfg.MultiFidelity {
 			if err := promoteWinners(screened); err != nil {
@@ -473,21 +685,65 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 	}
 	bestGain := math.Inf(-1)
 	var screened []TuneTrial
-	for i, params := range cfgs {
-		tr, err := evalOne(i, params, cfg.MultiFidelity)
-		if err != nil {
-			return rep, err
+	if len(cfg.DeviceIndices) > 1 && cfg.MultiFidelity && len(cfgs) > 1 {
+		// Bounded multi-GPU T1 worker pool: each worker exclusively owns one GPU device index.
+		type workItem struct {
+			idx    int
+			params map[string]string
 		}
-		if !tr.Pruned {
-			rep.TrialsRun++
+		results := make([]TuneTrial, len(cfgs))
+		var firstErr error
+		var errMu sync.Mutex
+		jobs := make(chan workItem, len(cfgs))
+		for i, params := range cfgs {
+			jobs <- workItem{idx: i, params: params}
 		}
-		rep.Trials = append(rep.Trials, tr)
-		screened = append(screened, tr)
-		if !cfg.MultiFidelity && tr.Passed && tr.SpeedupPct > bestGain {
-			bestGain = tr.SpeedupPct
-			rep.BestGain = tr.SpeedupPct
-			rep.BestParams = params
-			rep.BestCandPath = tr.CandPath
+		close(jobs)
+		var wg sync.WaitGroup
+		for _, dev := range cfg.DeviceIndices {
+			wg.Add(1)
+			go func(devID int) {
+				defer wg.Done()
+				for item := range jobs {
+					tr, err := evalOne(item.idx, item.params, true, devID)
+					if err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+						continue
+					}
+					results[item.idx] = tr
+				}
+			}(dev)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return rep, firstErr
+		}
+		for _, tr := range results {
+			if !tr.Pruned {
+				rep.TrialsRun++
+			}
+			rep.Trials = append(rep.Trials, tr)
+			screened = append(screened, tr)
+		}
+	} else {
+		for i, params := range cfgs {
+			tr, err := evalOne(i, params, cfg.MultiFidelity, defaultDev)
+			if err != nil {
+				return rep, err
+			}
+			if !tr.Pruned {
+				rep.TrialsRun++
+			}
+			rep.Trials = append(rep.Trials, tr)
+			screened = append(screened, tr)
+			if !cfg.MultiFidelity && tr.Passed && tr.SpeedupPct > bestGain {
+				bestGain = tr.SpeedupPct
+				setBest(tr)
+			}
 		}
 	}
 	if cfg.MultiFidelity {

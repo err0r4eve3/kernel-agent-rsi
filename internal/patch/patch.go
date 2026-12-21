@@ -89,7 +89,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 		if count > 0 {
 			return "", fmt.Errorf("edit[%d]: ambiguous match (found %d, expected %d)", i, count, want)
 		}
-		// Fallback: unique whitespace-trimmed line-block match (only when want == 1).
+		// Fallback: unique whitespace-trimmed or collapsed-whitespace line-block match (only when want == 1).
 		if want == 1 {
 			next, matched := replaceTrimmedBlock(cur, op.Search, op.Replace)
 			if matched == 1 {
@@ -99,10 +99,60 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 			if matched > 1 {
 				return "", fmt.Errorf("edit[%d]: ambiguous trimmed-block match (%d hits)", i, matched)
 			}
+			next, matched = replaceCollapsedWSBlock(cur, op.Search, op.Replace)
+			if matched == 1 {
+				cur = next
+				continue
+			}
+			if matched > 1 {
+				return "", fmt.Errorf("edit[%d]: ambiguous collapsed-ws match (%d hits)", i, matched)
+			}
 		}
 		return "", fmt.Errorf("edit[%d]: search target not found", i)
 	}
 	return cur, nil
+}
+
+func replaceCollapsedWSBlock(source, search, replace string) (string, int) {
+	srcLines := strings.Split(source, "\n")
+	patLines := strings.Split(search, "\n")
+	if len(patLines) == 0 || len(patLines) > len(srcLines) {
+		return source, 0
+	}
+	norm := func(s string) string {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	normPat := make([]string, len(patLines))
+	for i, l := range patLines {
+		normPat[i] = norm(l)
+	}
+	hitIdx := -1
+	hits := 0
+	for i := 0; i <= len(srcLines)-len(patLines); i++ {
+		ok := true
+		for j := 0; j < len(patLines); j++ {
+			if norm(srcLines[i+j]) != normPat[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			hits++
+			hitIdx = i
+			if hits > 1 {
+				return source, hits
+			}
+		}
+	}
+	if hits != 1 {
+		return source, hits
+	}
+	repLines := strings.Split(replace, "\n")
+	out := make([]string, 0, len(srcLines)-len(patLines)+len(repLines))
+	out = append(out, srcLines[:hitIdx]...)
+	out = append(out, repLines...)
+	out = append(out, srcLines[hitIdx+len(patLines):]...)
+	return strings.Join(out, "\n"), 1
 }
 
 func replaceTrimmedBlock(source, search, replace string) (string, int) {

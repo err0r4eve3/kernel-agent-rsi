@@ -30,17 +30,19 @@ type Directive struct {
 
 // Config configures single-turn compressed context generation for slow/small LLMs.
 type Config struct {
-	MemoryStore    *memory.Store
-	KBStore        *kb.Store
-	Portfolio      *PortfolioView
-	Directive      *Directive
-	ProfileSummary string
-	HeadroomLines  []string
-	FailureDigests []string
-	Query          string
-	MaxBytes       int
-	AllowBatch     int
-	AllowTuneSpace bool
+	MemoryStore          *memory.Store
+	KBStore              *kb.Store
+	Portfolio            *PortfolioView
+	Directive            *Directive
+	ProfileSummary       string
+	ResourceDiffSummary  string
+	NumericalDiagSummary string
+	HeadroomLines        []string
+	FailureDigests       []string
+	Query                string
+	MaxBytes             int
+	AllowBatch           int
+	AllowTuneSpace       bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -119,6 +121,18 @@ func Build(cfg Config) (Report, error) {
 				break
 			}
 			sb.WriteString("- " + oneLine(hl, 160) + "\n")
+		}
+		coreSections = append(coreSections, sb.String())
+	}
+
+	if cfg.ResourceDiffSummary != "" || cfg.NumericalDiagSummary != "" {
+		var sb strings.Builder
+		sb.WriteString("## Last Eval Diagnostics\n")
+		if cfg.ResourceDiffSummary != "" {
+			sb.WriteString("- resources: " + oneLine(cfg.ResourceDiffSummary, 220) + "\n")
+		}
+		if cfg.NumericalDiagSummary != "" {
+			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 260) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -261,4 +275,38 @@ func oneLine(s string, maxRunes int) string {
 		return string(r[:maxRunes]) + "..."
 	}
 	return flat
+}
+
+// BuildStaticPrefix constructs a deterministic, byte-capped static prefix of top KB cards
+// and immutable protocol guidance suitable for vLLM/SGLang Automatic Prefix Caching (APC).
+func BuildStaticPrefix(kbStore *kb.Store, query string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 1024
+	}
+	var sb strings.Builder
+	sb.WriteString("## Immutable Rules\n")
+	sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
+	sb.WriteString("- Prefer param_overrides or tune_space for knob sweeps to avoid extra LLM turns.\n")
+	if kbStore != nil {
+		q := strings.TrimSpace(query)
+		if q == "" {
+			q = "flash_mla attention occupancy register coalescing"
+		}
+		hits := kbStore.Search(q, 3)
+		if len(hits) > 0 {
+			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
+			for _, h := range hits {
+				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 180))
+				if sb.Len()+len(line) > maxBytes {
+					break
+				}
+				sb.WriteString(line)
+			}
+		}
+	}
+	out := sb.String()
+	if len(out) > maxBytes {
+		return out[:maxBytes]
+	}
+	return out
 }

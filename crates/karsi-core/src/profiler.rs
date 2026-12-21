@@ -289,8 +289,8 @@ fn classify_bottleneck(
     occ: &OccupancyAnalysis,
     roof: Option<&RooflineResult>,
 ) -> (String, Vec<String>, Vec<String>) {
-    let mut levers = Vec::new();
-    let mut anti = Vec::new();
+    let mut levers: Vec<String> = Vec::new();
+    let mut anti: Vec<String> = Vec::new();
 
     let comp = k.compute_pct.unwrap_or(0.0);
     let mem = k.memory_pct.unwrap_or(0.0);
@@ -349,6 +349,93 @@ fn classify_bottleneck(
     } else {
         "balanced_or_latency_bound"
     };
+
+    if occ.single_wave == Some(true) {
+        if let Some(wlc) = k.wave_life_cycles {
+            levers.push(format!(
+                "Shorten per-CTA critical dependency chain (wave_life_cycles={wlc:.0}: prefetch, instruction scheduling, reduce serial steps)"
+            ));
+        }
+    }
+
+    // Stall-reason driven concrete lever routing (sorted descending by percentage).
+    let mut stalls: Vec<&StallSample> = k
+        .stall_top
+        .iter()
+        .filter(|s| s.pct.is_finite() && s.pct > 0.0)
+        .collect();
+    stalls.sort_by(|a, b| b.pct.total_cmp(&a.pct));
+    for (idx, s) in stalls.iter().enumerate() {
+        if (idx > 0 && s.pct < 12.0) || s.pct < 10.0 {
+            continue;
+        }
+        let r = s.reason.to_ascii_lowercase();
+        let pct = s.pct;
+        if r.contains("long_scoreboard")
+            || r.contains("tex_throttle")
+            || r.contains("lg_throttle")
+            || r.contains("mem_dep")
+            || r.contains("vm_cnt")
+        {
+            levers.push(format!(
+                "Stall '{}' ({pct:.1}%): overlap global/paged KV loads via double-buffered async prefetch (cp.async / software pipelining) and widen vectorized loads (float4/int4)",
+                s.reason
+            ));
+            anti.push(
+                "Avoid adding ALU micro-tweaks while memory dependency stalls dominate".into(),
+            );
+        } else if r.contains("barrier") || r.contains("cta_waiting") || r.contains("sync") {
+            levers.push(format!(
+                "Stall '{}' ({pct:.1}%): reduce __syncthreads() frequency, balance warp work (e.g. FlashMLA O_L/O_R vertical split), or use warp specialization",
+                s.reason
+            ));
+            anti.push("Avoid extra intra-tile barriers in the inner K/V loop".into());
+        } else if r.contains("short_scoreboard")
+            || r.contains("mio_throttle")
+            || r.contains("shared")
+            || r.contains("bank")
+            || r.contains("lds")
+        {
+            levers.push(format!(
+                "Stall '{}' ({pct:.1}%): eliminate shared-memory/LDS bank conflicts via XOR swizzling or +8 padding",
+                s.reason
+            ));
+            anti.push("Avoid unpadded row-major shared tiles with power-of-two strides".into());
+        } else if r.contains("math_pipe")
+            || r.contains("exec_dep")
+            || r.contains("sfu")
+            || r.contains("mte")
+            || r.contains("valu")
+        {
+            levers.push(format!(
+                "Stall '{}' ({pct:.1}%): interleave independent MMA/accumulator chains and replace expf/div with pre-scaled exp2f/rcp",
+                s.reason
+            ));
+        } else if r.contains("not_selected")
+            || r.contains("no_instruction")
+            || r.contains("imc")
+            || r.contains("icache")
+        {
+            levers.push(format!(
+                "Stall '{}' ({pct:.1}%): tune unroll factor / occupancy to balance warp scheduling and I-cache footprint",
+                s.reason
+            ));
+        }
+    }
+
+    if let Some(hit) = k.l2_hit_pct {
+        if hit.is_finite() && hit < 50.0 {
+            levers.push(format!(
+                "Low L2 hit rate ({hit:.1}%): swizzle CTA rasterization order or tile KV-cache blocks for L2 locality"
+            ));
+        }
+    }
+
+    // Deduplicate while preserving order.
+    let mut seen_l = BTreeSet::new();
+    levers.retain(|x| seen_l.insert(x.clone()));
+    let mut seen_a = BTreeSet::new();
+    anti.retain(|x| seen_a.insert(x.clone()));
 
     (bound.to_string(), levers, anti)
 }
@@ -697,5 +784,38 @@ mod tests {
             "0-byte shared mem should not be named as limiting_factor, got {}",
             k.occupancy.limiting_factor
         );
+    }
+
+    #[test]
+    fn test_stall_reason_and_l2_hit_lever_routing() {
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "ncu".into(),
+            arch_spec: Some(sample_arch()),
+            kernels: vec![ProfileKernelInput {
+                name: "flash_mla_decode".into(),
+                device_time_us: Some(45.0),
+                grid_ctas: Some(1024),
+                threads_per_block: Some(128),
+                registers_per_thread: Some(64),
+                shared_mem_bytes: Some(16384),
+                l2_hit_pct: Some(32.5),
+                stall_top: vec![
+                    StallSample { reason: "long_scoreboard".into(), pct: 34.0 },
+                    StallSample { reason: "barrier".into(), pct: 21.0 },
+                    StallSample { reason: "short_scoreboard".into(), pct: 15.0 },
+                    StallSample { reason: "not_selected".into(), pct: 4.0 },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let k = &rep.kernels[0];
+        let joined = k.recommended_levers.join("\n");
+        assert!(joined.contains("cp.async"), "expected long_scoreboard lever: {joined}");
+        assert!(joined.contains("O_L/O_R"), "expected barrier lever: {joined}");
+        assert!(joined.contains("XOR swizzling"), "expected bank conflict lever: {joined}");
+        assert!(joined.contains("Low L2 hit rate"), "expected L2 hit lever: {joined}");
+        assert!(!joined.contains("not_selected"), "low-pct stall should be ignored: {joined}");
     }
 }

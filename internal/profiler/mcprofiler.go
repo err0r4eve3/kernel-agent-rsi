@@ -182,6 +182,28 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 		k.TotalCycles = floatPtr(v)
 	}
 
+	// Parse explicit JSON stall_top array when present.
+	if rawStalls, ok := m["stall_top"].([]any); ok {
+		for _, elem := range rawStalls {
+			if sm, ok2 := elem.(map[string]any); ok2 {
+				r := mcprofString(sm, "reason", "name", "stall")
+				if p, okp := mcprofNumeric(sm, "pct", "percent", "value"); okp && r != "" && p > 0 {
+					upsertStallSample(&k, r, p)
+				}
+			}
+		}
+	}
+	// Parse flat stall metrics (stall_<reason> / Stall <reason>).
+	for key, val := range k.RawMetrics {
+		kl := strings.ToLower(strings.TrimSpace(key))
+		if strings.HasPrefix(kl, "stall_") || strings.HasPrefix(kl, "stall ") {
+			r := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(kl, "stall_"), "stall "))
+			if r != "" && val > 0 {
+				upsertStallSample(&k, r, val)
+			}
+		}
+	}
+
 	// Parse nested metrics map if present (common in event_batch_*.json).
 	if nested, ok := m["metrics"].(map[string]any); ok {
 		sub, _ := parseMcProfKernelMap(nested)
@@ -220,6 +242,9 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 		}
 		if k.TotalCycles == nil {
 			k.TotalCycles = sub.TotalCycles
+		}
+		for _, st := range sub.StallTop {
+			upsertStallSample(&k, st.Reason, st.Pct)
 		}
 		for rk, rv := range sub.RawMetrics {
 			k.RawMetrics[rk] = rv

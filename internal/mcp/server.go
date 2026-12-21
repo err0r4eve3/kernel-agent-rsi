@@ -265,6 +265,34 @@ func (s *Server) toolDefs() []map[string]any {
 			},
 		},
 		{
+			"name":        "diag_resource_diff",
+			"description": "Diff compiler register/smem/spill usage and occupancy between control and candidate logs.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"control_stderr":    map[string]any{"type": "string"},
+					"candidate_stderr":  map[string]any{"type": "string"},
+					"arch_spec":         map[string]any{"type": "object"},
+					"threads_per_block": map[string]any{"type": "integer"},
+					"grid_ctas":         map[string]any{"type": "integer"},
+				},
+				"required": []string{"control_stderr", "candidate_stderr"},
+			},
+		},
+		{
+			"name":        "diag_numerical",
+			"description": "Classify correctness/numerical failures from check stderr and/or sample vectors.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"check_stderr":     map[string]any{"type": "string"},
+					"actual":           map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
+					"expected":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
+					"target_warp_size": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
 			"name":        "router_fit",
 			"description": "Fit a minimal-probe shape dispatch router and optionally emit C/C++ dispatch_router.h.",
 			"inputSchema": map[string]any{
@@ -671,6 +699,40 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 		rep, err := s.Verifier.ParseCompilerDiag(args.Stderr, args.MaxErrors)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "diag_resource_diff":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			ControlStderr   string           `json:"control_stderr"`
+			CandidateStderr string           `json:"candidate_stderr"`
+			ArchSpec        *verify.ArchSpec `json:"arch_spec"`
+			ThreadsPerBlock *uint64          `json:"threads_per_block"`
+			GridCTAs        *uint64          `json:"grid_ctas"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.DiffCompilerResources(args.ControlStderr, args.CandidateStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "diag_numerical":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args verify.NumericalDiagRequest
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.DiagnoseNumerical(args)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}

@@ -25,19 +25,23 @@ import (
 // batch proposals, async producer-consumer prefetch, bandit scheduling, in-loop multi-fidelity
 // autotune, periodic RSI dream->gate->apply, checkpoint resume, and dispatch router codegen.
 type OptimizeConfig struct {
-	ControlPath       string                   `json:"control_path,omitempty"`
-	Cases             []int                    `json:"cases,omitempty"`
-	CaseFeatures      [][]float64              `json:"case_features,omitempty"`
-	Strategy          Strategy                 `json:"strategy,omitempty"`
-	BeamWidth         int                      `json:"beam_width,omitempty"`
-	NumIslands        int                      `json:"num_islands,omitempty"`
-	MigrationInterval int                      `json:"migration_interval,omitempty"`
-	Budget            int                      `json:"budget,omitempty"`
-	BatchSize         int                      `json:"batch_size,omitempty"`
-	PrefetchDepth     int                      `json:"prefetch_depth,omitempty"` // >= 1 overlaps slow LLM generation N+1 with GPU evaluation N
-	MaxRepairAttempts int                      `json:"max_repair_attempts,omitempty"`
-	MaxBriefBytes     int                      `json:"max_brief_bytes,omitempty"`
-	AvailableFamilies []string                 `json:"available_families,omitempty"`
+	ControlPath          string                         `json:"control_path,omitempty"`
+	Cases                []int                          `json:"cases,omitempty"`
+	CaseFeatures         [][]float64                    `json:"case_features,omitempty"`
+	CaseWorkloads        []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	Strategy             Strategy                       `json:"strategy,omitempty"`
+	BeamWidth            int                            `json:"beam_width,omitempty"`
+	NumIslands           int                            `json:"num_islands,omitempty"`
+	MigrationInterval    int                            `json:"migration_interval,omitempty"`
+	Budget               int                            `json:"budget,omitempty"`
+	BatchSize            int                            `json:"batch_size,omitempty"`
+	PrefetchDepth        int                            `json:"prefetch_depth,omitempty"` // >= 1 overlaps slow LLM generation N+1 with GPU evaluation N
+	MaxRepairAttempts    int                            `json:"max_repair_attempts,omitempty"`
+	MaxBriefBytes        int                            `json:"max_brief_bytes,omitempty"`
+	MaxSourcePromptBytes int                            `json:"max_source_prompt_bytes,omitempty"`
+	DisableEarlyStop     bool                           `json:"disable_early_stop,omitempty"`
+	EnableCrossover      bool                           `json:"enable_crossover,omitempty"`
+	AvailableFamilies    []string                       `json:"available_families,omitempty"`
 	Proposer          Proposer                 `json:"-"`
 	Adapter           *adapter.Runner          `json:"-"`
 	T1Resident        *adapter.ResidentWorker  `json:"-"`
@@ -59,8 +63,9 @@ type OptimizeConfig struct {
 	FlushBytes        int64                    `json:"flush_bytes,omitempty"`
 	PairedProcs       int                      `json:"paired_procs,omitempty"`
 	PairedSamples     int                      `json:"paired_samples,omitempty"`
-	Monitor           string                   `json:"monitor,omitempty"`
-	GPUCostPerSecUSD  float64                  `json:"gpu_cost_per_sec_usd,omitempty"`
+	Monitor              string                         `json:"monitor,omitempty"`
+	DeviceIndices        []int                          `json:"devices,omitempty"`
+	GPUCostPerSecUSD     float64                        `json:"gpu_cost_per_sec_usd,omitempty"`
 	ProfileSummary    string                   `json:"profile_summary,omitempty"`
 }
 
@@ -70,7 +75,12 @@ type SlowLLMTelemetry struct {
 	CandidatesEvaluated   int     `json:"candidates_evaluated"`
 	EvaluationsPerLLMCall float64 `json:"evaluations_per_llm_call"`
 	MeanTokensPerSec      float64 `json:"mean_tokens_per_sec"`
+	PrefixCacheHitPct     float64 `json:"prefix_cache_hit_pct"`
 	OverlapSavedMs        int64   `json:"overlap_saved_ms"`
+	ZeroLLMEvals          int     `json:"zero_llm_evals"`
+	CrossoverAttempts     int     `json:"crossover_attempts"`
+	CrossoverWins         int     `json:"crossover_wins"`
+	AutotuneTrials        int     `json:"autotune_trials"`
 	PortfolioSpeedup      float64 `json:"portfolio_speedup"`
 	RouterSynthesized     bool    `json:"router_synthesized"`
 	RouterHeaderPath      string  `json:"router_header_path,omitempty"`
@@ -138,28 +148,37 @@ func extractCaseMetrics(verdicts []verify.VerdictResult) (lats map[int]float64, 
 	return lats, vmap, base
 }
 
-func materializeProposal(parentSource string, prop ProposalResponse) (string, error) {
+func materializeProposal(parentSource, brokenSource string, prop ProposalResponse) (string, error) {
 	if strings.TrimSpace(prop.CandidateSource) != "" {
 		return prop.CandidateSource, nil
 	}
-	cur := parentSource
-	var err error
-	if len(prop.Edits) > 0 {
-		cur, err = patch.ApplyEdits(cur, prop.Edits)
-		if err != nil {
-			return "", fmt.Errorf("patch apply failed: %w", err)
+	applyAgainst := func(base string) (string, error) {
+		cur := base
+		var err error
+		if len(prop.Edits) > 0 {
+			cur, err = patch.ApplyEdits(cur, prop.Edits)
+			if err != nil {
+				return "", fmt.Errorf("patch apply failed: %w", err)
+			}
+		}
+		if len(prop.ParamOverrides) > 0 {
+			cur, _, err = patch.ApplyParamOverrides(cur, prop.ParamOverrides)
+			if err != nil {
+				return "", fmt.Errorf("param override failed: %w", err)
+			}
+		}
+		if strings.TrimSpace(cur) == "" {
+			return "", fmt.Errorf("proposal produced empty source")
+		}
+		return cur, nil
+	}
+	out, err := applyAgainst(parentSource)
+	if err != nil && brokenSource != "" && brokenSource != parentSource {
+		if out2, err2 := applyAgainst(brokenSource); err2 == nil {
+			return out2, nil
 		}
 	}
-	if len(prop.ParamOverrides) > 0 {
-		cur, _, err = patch.ApplyParamOverrides(cur, prop.ParamOverrides)
-		if err != nil {
-			return "", fmt.Errorf("param override failed: %w", err)
-		}
-	}
-	if strings.TrimSpace(cur) == "" {
-		return "", fmt.Errorf("proposal produced empty source")
-	}
-	return cur, nil
+	return out, err
 }
 
 // RunOptimize executes the autonomous search loop (kopt) strictly decoupled from the judge (funnel).
@@ -236,13 +255,47 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	}
 
 	var mu sync.Mutex
+	defaultDev := 0
+	if len(cfg.DeviceIndices) > 0 {
+		defaultDev = cfg.DeviceIndices[0]
+	}
 	baselineUs := make(map[int]float64)
+	headroomUs := make(map[int]float64)
+	var headroomLines []string
+	var lastResourceDiffSummary string
+	var lastNumericalDiagSummary string
 	var failureDigests []string
 	var points []CostPoint
+	triedCrossovers := make(map[string]bool)
 	sum := OptimizeSummary{Strategy: arch.Strategy}
 	var tpsSum float64
 	var tpsCnt int
+	var totalPromptTok, totalCachedTok int
 	episodesSinceDream := 0
+
+	// Precompute analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
+	if cfg.ArchSpec != nil && len(cfg.CaseWorkloads) > 0 && cfg.Verifier != nil {
+		for i, wl := range cfg.CaseWorkloads {
+			if i >= len(cfg.Cases) {
+				break
+			}
+			cid := cfg.Cases[i]
+			if arep, aerr := cfg.Verifier.AttentionRoofline(wl, *cfg.ArchSpec); aerr == nil {
+				headroomUs[cid] = arep.HeadroomUs
+				line := fmt.Sprintf("case %d (%s): headroom=%.1fus (%.0f%%)", cid, arep.Regime, arep.HeadroomUs, arep.HeadroomPct)
+				if arep.WaveEfficiency != nil {
+					line += fmt.Sprintf(", wave_eff=%.2f", *arep.WaveEfficiency)
+				}
+				if arep.SuggestedNumSplits != nil && *arep.SuggestedNumSplits > 1 {
+					line += fmt.Sprintf(", suggested_splits=%d", *arep.SuggestedNumSplits)
+				}
+				headroomLines = append(headroomLines, line)
+			}
+		}
+	}
+
+	// Build APC-friendly static prefix once across the entire run.
+	staticPrefix := brief.BuildStaticPrefix(cfg.KBStore, cfg.ProfileSummary, 1024)
 
 	buildSnapshotLocked := func(iter int) loopSnapshot {
 		var closed *memory.ClosedIndexReport
@@ -255,7 +308,10 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				mixed = m
 			}
 		}
-		rec := bandit.RecommendNext(arch, cfg.Cases, closed, mixed, nil, cfg.AvailableFamilies)
+		rec := bandit.RecommendNext(arch, cfg.Cases, closed, mixed, headroomUs, cfg.AvailableFamilies)
+		if rec.MixedEpisodeID != "" {
+			bandit.MarkMixedAttempted(rec.MixedEpisodeID)
+		}
 		parentID := rec.ParentID
 		parentNode := arch.byID[parentID]
 		if parentNode == nil {
@@ -281,16 +337,19 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			}
 		}
 		bRep, _ := brief.Build(brief.Config{
-			MemoryStore:    cfg.MemoryStore,
-			KBStore:        cfg.KBStore,
-			Portfolio:      pv,
-			Directive:      &brief.Directive{ParentID: parentID, TargetCases: rec.TargetCases, Family: rec.Family, Rationale: rec.Rationale},
-			ProfileSummary: cfg.ProfileSummary,
-			FailureDigests: append([]string{}, failureDigests...),
-			Query:          rec.Family + " " + cfg.ProfileSummary,
-			MaxBytes:       cfg.MaxBriefBytes,
-			AllowBatch:     cfg.BatchSize,
-			AllowTuneSpace: true,
+			MemoryStore:          cfg.MemoryStore,
+			KBStore:              cfg.KBStore,
+			Portfolio:            pv,
+			Directive:            &brief.Directive{ParentID: parentID, TargetCases: rec.TargetCases, Family: rec.Family, Rationale: rec.Rationale},
+			ProfileSummary:       cfg.ProfileSummary,
+			ResourceDiffSummary:  lastResourceDiffSummary,
+			NumericalDiagSummary: lastNumericalDiagSummary,
+			HeadroomLines:        headroomLines,
+			FailureDigests:       append([]string{}, failureDigests...),
+			Query:                rec.Family + " " + cfg.ProfileSummary,
+			MaxBytes:             cfg.MaxBriefBytes,
+			AllowBatch:           cfg.BatchSize,
+			AllowTuneSpace:       true,
 		})
 		return loopSnapshot{
 			iter:         iter,
@@ -301,14 +360,29 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 	}
 
-	compressDiag := func(rawTrace string) string {
+	compressDiag := func(rawTrace string) (string, []int) {
 		if cfg.Verifier == nil || rawTrace == "" {
-			return rawTrace
+			return rawTrace, nil
 		}
 		if diag, derr := cfg.Verifier.ParseCompilerDiag(rawTrace, 8); derr == nil && diag.CompressedDigest != "" {
-			return diag.CompressedDigest
+			var lines []int
+			for _, e := range diag.Errors {
+				if e.Line > 0 {
+					lines = append(lines, e.Line)
+				}
+			}
+			return diag.CompressedDigest, lines
 		}
-		return rawTrace
+		return rawTrace, nil
+	}
+
+	recordPromptTokens := func(p ProposalResponse) {
+		if p.InputTokens > 0 {
+			totalPromptTok += p.InputTokens
+		}
+		if p.CachedPromptTokens > 0 {
+			totalCachedTok += p.CachedPromptTokens
+		}
 	}
 
 	recordFailureDigest := func(msg string) {
@@ -338,27 +412,35 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				fam = snap.rec.Family
 			}
 			diagTrace := ""
+			var lastBrokenSrc string
+			var lastErrorLines []int
 			curProp := item
 			for repair := 0; repair <= cfg.MaxRepairAttempts; repair++ {
 				if repair > 0 {
 					sum.RepairTries++
 					sum.Telemetry.LLMCalls++
+					errWin := patch.ExtractErrorWindow(lastBrokenSrc, lastErrorLines, 8)
 					rReq := ProposalRequest{
-						Iteration:       snap.iter,
-						RepairAttempt:   repair,
-						ParentID:        snap.parentID,
-						ParentSource:    snap.parentSource,
-						DiagnosticTrace: diagTrace,
-						Brief:           snap.briefText,
-						TargetCases:     curProp.TargetCases,
+						Iteration:         snap.iter,
+						RepairAttempt:     repair,
+						ParentID:          snap.parentID,
+						ParentSource:      snap.parentSource,
+						BrokenSource:      lastBrokenSrc,
+						ErrorWindow:       errWin,
+						DiagnosticTrace:   diagTrace,
+						StaticPrefix:      staticPrefix,
+						Brief:             snap.briefText,
+						MaxSourceBytes:    cfg.MaxSourcePromptBytes,
+						TargetCases:       curProp.TargetCases,
 						RecommendedFamily: fam,
-						AllowPatch:      true,
+						AllowPatch:        true,
 					}
 					repaired, rerr := cfg.Proposer.Propose(ctx, rReq)
 					if rerr != nil {
 						recordFailureDigest("repair proposer error: " + rerr.Error())
 						break
 					}
+					recordPromptTokens(repaired)
 					if repaired.TokensPerSec > 0 {
 						tpsSum += repaired.TokensPerSec
 						tpsCnt++
@@ -366,7 +448,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					curProp = repaired
 				}
 
-				candSrc, merr := materializeProposal(snap.parentSource, curProp)
+				candSrc, merr := materializeProposal(snap.parentSource, lastBrokenSrc, curProp)
 				if merr != nil {
 					diagTrace = merr.Error()
 					recordFailureDigest(diagTrace)
@@ -374,6 +456,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				if ext != ".json" && ext != ".md" && ext != ".txt" {
 					if berr := patch.CheckDelimiterBalance(candSrc); berr != nil {
+						lastBrokenSrc = candSrc
+						lastErrorLines = parseLineFromErr(berr.Error())
 						diagTrace = berr.Error()
 						recordFailureDigest("syntax: " + diagTrace)
 						continue
@@ -402,6 +486,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 
 				// If proposal carries a TuneSpace, run zero-LLM-turn multi-fidelity autotune first!
+				var synthesizedFromTune *funnel.ScreenReport
 				if curProp.TuneSpace != nil && len(curProp.TuneSpace.Params) > 0 {
 					tr, terr := RunAutotune(TuneConfig{
 						TemplatePath:  candPath,
@@ -423,9 +508,15 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						PairedProcs:   cfg.PairedProcs,
 						PairedSample:  cfg.PairedSamples,
 						Monitor:       cfg.Monitor,
+						DeviceIndices: cfg.DeviceIndices,
 					})
 					if terr == nil {
-						sum.TuneReport = &tr
+						if sum.TuneReport == nil || tr.BestGain > sum.TuneReport.BestGain {
+							trCopy := tr
+							sum.TuneReport = &trCopy
+						}
+						sum.Telemetry.AutotuneTrials += tr.TrialsRun
+						sum.Telemetry.ZeroLLMEvals += tr.TrialsRun
 						sum.Telemetry.CandidatesEvaluated += tr.TrialsRun
 						if tr.BestCandPath != "" {
 							candPath = tr.BestCandPath
@@ -433,43 +524,63 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 								candSrc = string(bb)
 							}
 						}
+						// Eliminate duplicate T2 run when autotune already verified the winner at T2.
+						if tr.T2Verified > 0 && len(tr.BestVerdicts) > 0 {
+							synthesizedFromTune = &funnel.ScreenReport{
+								StageReached:    "T2",
+								Passed:          tr.BestGain > 0,
+								Verdicts:        tr.BestVerdicts,
+								EpisodeRecorded: tr.BestEpisodeID,
+							}
+						}
 					}
 				}
 
 				t0 := time.Now()
-				var earlyLam *float64
-				if len(curProp.TargetCases) == 0 && len(prop.Batch) == 0 {
-					lv := 0.5
-					earlyLam = &lv
+				var srep funnel.ScreenReport
+				var serr error
+				if synthesizedFromTune != nil {
+					srep = *synthesizedFromTune
+				} else {
+					var earlyLam *float64
+					if !cfg.DisableEarlyStop && !(cfg.EnableAutoRouter && len(cfg.Cases) > 1) && len(curProp.TargetCases) == 0 && len(prop.Batch) == 0 {
+						lv := 0.5
+						earlyLam = &lv
+					}
+					srep, serr = funnel.RunScreen(funnel.ScreenConfig{
+						ControlPath:     cfg.ControlPath,
+						CandidatePath:   candPath,
+						Cases:           cfg.Cases,
+						Adapter:         cfg.Adapter,
+						T1Resident:      cfg.T1Resident,
+						Verifier:        cfg.Verifier,
+						MemoryStore:     cfg.MemoryStore,
+						ArchSpec:        cfg.ArchSpec,
+						EpisodeID:       "opt-" + candID,
+						Family:          fam,
+						CacheFile:       cacheFile,
+						OutputDir:       filepath.Join(outDir, "screen-"+candID),
+						SkipT0:          cfg.SkipT0,
+						TimingMode:      cfg.TimingMode,
+						FlushBytes:      cfg.FlushBytes,
+						PairedProcs:     cfg.PairedProcs,
+						PairedSamples:   cfg.PairedSamples,
+						Monitor:         cfg.Monitor,
+						DeviceIndex:     defaultDev,
+						EarlyStopLambda: earlyLam,
+					})
+					if serr != nil {
+						lastBrokenSrc = candSrc
+						var eLines []int
+						diagTrace, eLines = compressDiag(serr.Error())
+						lastErrorLines = eLines
+						recordFailureDigest(diagTrace)
+						continue
+					}
+					sum.Telemetry.CandidatesEvaluated++
 				}
-				srep, serr := funnel.RunScreen(funnel.ScreenConfig{
-					ControlPath:     cfg.ControlPath,
-					CandidatePath:   candPath,
-					Cases:           cfg.Cases,
-					Adapter:         cfg.Adapter,
-					T1Resident:      cfg.T1Resident,
-					Verifier:        cfg.Verifier,
-					MemoryStore:     cfg.MemoryStore,
-					EpisodeID:       "opt-" + candID,
-					Family:          fam,
-					CacheFile:       cacheFile,
-					OutputDir:       filepath.Join(outDir, "screen-"+candID),
-					SkipT0:          cfg.SkipT0,
-					TimingMode:      cfg.TimingMode,
-					FlushBytes:      cfg.FlushBytes,
-					PairedProcs:     cfg.PairedProcs,
-					PairedSamples:   cfg.PairedSamples,
-					Monitor:         cfg.Monitor,
-					EarlyStopLambda: earlyLam,
-				})
 				wall := time.Since(t0).Seconds()
-				if serr != nil {
-					diagTrace = compressDiag(serr.Error())
-					recordFailureDigest(diagTrace)
-					continue
-				}
 
-				sum.Telemetry.CandidatesEvaluated++
 				gainPct, verdict := meanVerdictGain(srep.Verdicts)
 				caseLats, caseVerds, caseBases := extractCaseMetrics(srep.Verdicts)
 				if len(srep.Verdicts) == 0 {
@@ -490,13 +601,28 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					speedupRatio = 100.0 / (100.0 - gainPct)
 				}
 
+				featX := curProp.FeatureX
+				featY := curProp.FeatureY
+				if featX == 0 && srep.CompilerDiag != nil && srep.CompilerDiag.MaxRegistersPerThread != nil {
+					featX = int(*srep.CompilerDiag.MaxRegistersPerThread / 32)
+				}
+				if featY == 0 && gainPct != 0 {
+					featY = int(gainPct / 5.0)
+				}
+
 				mu.Lock()
+				if srep.ResourceDiff != nil && srep.ResourceDiff.Summary != "" {
+					lastResourceDiffSummary = srep.ResourceDiff.Summary
+				}
+				if srep.NumericalDiag != nil && srep.NumericalDiag.Summary != "" {
+					lastNumericalDiagSummary = srep.NumericalDiag.Category + ": " + srep.NumericalDiag.Summary
+				}
 				for cid, bu := range caseBases {
 					if _, exists := baselineUs[cid]; !exists && bu > 0 {
 						baselineUs[cid] = bu
 					}
 				}
-				arch.Record(Candidate{
+				candRec := Candidate{
 					ID:              candID,
 					ParentID:        snap.parentID,
 					Family:          fam,
@@ -506,11 +632,12 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					SpeedupPct:      gainPct,
 					CaseLatenciesUs: caseLats,
 					CaseVerdicts:    caseVerds,
-					FeatureX:        curProp.FeatureX,
-					FeatureY:        curProp.FeatureY,
+					FeatureX:        featX,
+					FeatureY:        featY,
 					Island:          snap.iter % maxInt(1, arch.NumIslands),
 					Valid:           valid,
-				}, candSrc)
+				}
+				arch.Record(candRec, candSrc)
 				bandit.Observe(fam, gainPct, valid && gainPct > 0)
 				if archPath != "" {
 					_ = arch.Save(archPath)
@@ -528,6 +655,100 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					OutputTokens: curProp.OutputTokens,
 					Valid:        valid,
 				})
+
+				// Zero-LLM-turn orthogonal winner crossover (A ⊕ B).
+				if cfg.EnableCrossover && valid && gainPct > 0 {
+					var bestPartner *Candidate
+					mu.Lock()
+					for _, other := range arch.All {
+						if other == nil || !other.Valid || other.ID == "root" || other.ID == candID {
+							continue
+						}
+						if other.Family == fam || other.SpeedupPct <= 0 {
+							continue
+						}
+						key := pairKey(candID, other.ID)
+						if triedCrossovers[key] {
+							continue
+						}
+						if bestPartner == nil || other.SpeedupPct > bestPartner.SpeedupPct {
+							bestPartner = other
+						}
+					}
+					if bestPartner != nil {
+						triedCrossovers[pairKey(candID, bestPartner.ID)] = true
+					}
+					mu.Unlock()
+
+					if bestPartner != nil {
+						if partnerBytes, rerr := os.ReadFile(bestPartner.SourcePath); rerr == nil {
+							if merged, ok, _ := patch.RecombineDiffs(string(ctrlRaw), candSrc, string(partnerBytes)); ok {
+								mu.Lock()
+								seen := arch.Seen(merged)
+								mu.Unlock()
+								if !seen {
+									xID := fmt.Sprintf("x-%s-%s", candID, bestPartner.ID)
+									xPath := filepath.Join(outDir, xID+ext)
+									if werr := os.WriteFile(xPath, []byte(merged), 0o644); werr == nil {
+										sum.Telemetry.CrossoverAttempts++
+										sum.Telemetry.ZeroLLMEvals++
+										xrep, xerr := funnel.RunScreen(funnel.ScreenConfig{
+											ControlPath:   cfg.ControlPath,
+											CandidatePath: xPath,
+											Cases:         cfg.Cases,
+											Adapter:       cfg.Adapter,
+											T1Resident:    cfg.T1Resident,
+											Verifier:      cfg.Verifier,
+											MemoryStore:   cfg.MemoryStore,
+											ArchSpec:      cfg.ArchSpec,
+											EpisodeID:     "opt-" + xID,
+											Family:        fam + "+" + bestPartner.Family,
+											CacheFile:     cacheFile,
+											OutputDir:     filepath.Join(outDir, "screen-"+xID),
+											SkipT0:        cfg.SkipT0,
+											TimingMode:    cfg.TimingMode,
+											FlushBytes:    cfg.FlushBytes,
+											PairedProcs:   cfg.PairedProcs,
+											PairedSamples: cfg.PairedSamples,
+											Monitor:       cfg.Monitor,
+											DeviceIndex:   defaultDev,
+										})
+										if xerr == nil {
+											sum.Telemetry.CandidatesEvaluated++
+											xg, xv := meanVerdictGain(xrep.Verdicts)
+											xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
+											mu.Lock()
+											arch.Record(Candidate{
+												ID:              xID,
+												ParentID:        candID,
+												Family:          fam + "+" + bestPartner.Family,
+												EpisodeID:       xrep.EpisodeRecorded,
+												SourcePath:      xPath,
+												Verdict:         xv,
+												SpeedupPct:      xg,
+												CaseLatenciesUs: xLats,
+												CaseVerdicts:    xVerds,
+												FeatureX:        featX,
+												FeatureY:        int(xg / 5.0),
+												Island:          snap.iter % maxInt(1, arch.NumIslands),
+												Valid:           xrep.Passed,
+											}, merged)
+											if xrep.Passed && xg > gainPct && xg > bestPartner.SpeedupPct {
+												sum.Telemetry.CrossoverWins++
+												bandit.Observe(fam+"+"+bestPartner.Family, xg, true)
+											}
+											if archPath != "" {
+												_ = arch.Save(archPath)
+												_ = bandit.Save(banditPath)
+											}
+											mu.Unlock()
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 
 				// Periodic RSI self-evolution: dream -> gate (outside $HOME) -> apply.
 				episodesSinceDream++
@@ -547,11 +768,23 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 
 				if srep.ErrorStage == "compile" || srep.ErrorStage == "sanitizer" || srep.ErrorStage == "check" {
+					lastBrokenSrc = candSrc
 					raw := srep.DiagnosticTrace
 					if raw == "" {
 						raw = srep.Reason
 					}
-					diagTrace = compressDiag(raw)
+					var eLines []int
+					diagTrace, eLines = compressDiag(raw)
+					lastErrorLines = eLines
+					if srep.NumericalDiag != nil && srep.NumericalDiag.Summary != "" {
+						diagTrace += "\nnumerical_diag[" + srep.NumericalDiag.Category + "]: " + srep.NumericalDiag.Summary
+						if len(srep.NumericalDiag.Hints) > 0 {
+							diagTrace += "\nhint: " + srep.NumericalDiag.Hints[0]
+						}
+					}
+					if srep.ResourceDiff != nil && srep.ResourceDiff.Summary != "" {
+						diagTrace += "\nresource_diff: " + srep.ResourceDiff.Summary
+					}
 					recordFailureDigest(srep.ErrorStage + ": " + diagTrace)
 					continue
 				}
@@ -582,7 +815,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					Iteration:         iter,
 					ParentID:          snap.parentID,
 					ParentSource:      snap.parentSource,
+					StaticPrefix:      staticPrefix,
 					Brief:             snap.briefText,
+					MaxSourceBytes:    cfg.MaxSourcePromptBytes,
 					TargetCases:       snap.rec.TargetCases,
 					RecommendedFamily: snap.rec.Family,
 					AllowPatch:        true,
@@ -613,6 +848,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				recordFailureDigest("proposer error: " + item.err.Error())
 				continue
 			}
+			recordPromptTokens(item.prop)
 			if item.prop.TokensPerSec > 0 {
 				tpsSum += item.prop.TokensPerSec
 				tpsCnt++
@@ -638,7 +874,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				Iteration:         iter,
 				ParentID:          snap.parentID,
 				ParentSource:      snap.parentSource,
+				StaticPrefix:      staticPrefix,
 				Brief:             snap.briefText,
+				MaxSourceBytes:    cfg.MaxSourcePromptBytes,
 				TargetCases:       snap.rec.TargetCases,
 				RecommendedFamily: snap.rec.Family,
 				AllowPatch:        true,
@@ -651,6 +889,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				recordFailureDigest("proposer error: " + perr.Error())
 				continue
 			}
+			recordPromptTokens(prop)
 			if prop.TokensPerSec > 0 {
 				tpsSum += prop.TokensPerSec
 				tpsCnt++
@@ -685,6 +924,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			PairedProcs:   cfg.PairedProcs,
 			PairedSample:  cfg.PairedSamples,
 			Monitor:       cfg.Monitor,
+			DeviceIndices: cfg.DeviceIndices,
 		}); terr == nil {
 			sum.TuneReport = &tr
 		}
@@ -700,6 +940,9 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	}
 	if tpsCnt > 0 {
 		sum.Telemetry.MeanTokensPerSec = tpsSum / float64(tpsCnt)
+	}
+	if totalPromptTok > 0 {
+		sum.Telemetry.PrefixCacheHitPct = 100.0 * float64(totalCachedTok) / float64(totalPromptTok)
 	}
 
 	// Optional shape dispatch router synthesis + C/C++ header generation.
@@ -727,4 +970,21 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func pairKey(a, b string) string {
+	if a < b {
+		return a + "|" + b
+	}
+	return b + "|" + a
+}
+
+func parseLineFromErr(msg string) []int {
+	var ln int
+	if idx := strings.Index(msg, "line "); idx >= 0 {
+		if _, err := fmt.Sscanf(msg[idx+5:], "%d", &ln); err == nil && ln > 0 {
+			return []int{ln}
+		}
+	}
+	return nil
 }

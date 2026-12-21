@@ -260,11 +260,15 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		"artifact":    artifact,
 		"ref_out":     refOut,
 		"samples":     strconv.Itoa(*samples),
-		"timing_mode": *timingMode,
-		"flush_bytes": strconv.FormatInt(*flushBytes, 10),
+		"timing_mode":  *timingMode,
+		"flush_bytes":  strconv.FormatInt(*flushBytes, 10),
+		"device_index": strconv.Itoa(*deviceIndex),
 	}
 
-	env := append([]string{"KARSI_CACHE_DIR=" + workCache}, spec.IsolateEnv...)
+	env := append([]string{
+		"KARSI_CACHE_DIR=" + workCache,
+		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*deviceIndex),
+	}, spec.IsolateEnv...)
 
 	// 1. Optional host resource guard before compile, then isolated compile step.
 	guardCfg := HostGuardConfig{
@@ -302,7 +306,15 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 			_, cErr, err := runCmdWithProcessGroup(cctx, cArgs[0], cArgs[1:], env)
 			ccancel()
 			compileStderr = boundDiag(cErr)
-			if strings.Contains(compileStderr, "ptxas") {
+			lowStderr := strings.ToLower(compileStderr)
+			if strings.Contains(lowStderr, "ptxas") ||
+				strings.Contains(lowStderr, "vgpr") ||
+				strings.Contains(lowStderr, "sgpr") ||
+				strings.Contains(lowStderr, "agpr") ||
+				strings.Contains(lowStderr, "mtreg") ||
+				strings.Contains(lowStderr, "lds") ||
+				strings.Contains(lowStderr, "scratch") ||
+				strings.Contains(lowStderr, "registers") {
 				ptxasRaw = compileStderr
 			}
 			if err != nil {

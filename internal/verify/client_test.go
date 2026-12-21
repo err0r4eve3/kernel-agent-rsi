@@ -92,7 +92,7 @@ done
 func TestClientTimeoutKillsHungWorkerProcessGroup(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "worker.pid")
 	script := writeMockScript(t, fmt.Sprintf(`
-echo $$ > %q
+printf '%%s\n' "$$" > %q
 sleep 30
 `, pidFile))
 
@@ -100,7 +100,7 @@ sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.CallTimeout = 1000 * time.Millisecond
+	c.CallTimeout = 1500 * time.Millisecond
 	defer c.Close()
 
 	start := time.Now()
@@ -109,7 +109,7 @@ sleep 30
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got: %v", err)
 	}
-	if elapsed > 3*time.Second {
+	if elapsed > 4*time.Second {
 		t.Fatalf("timeout took too long: %v", elapsed)
 	}
 

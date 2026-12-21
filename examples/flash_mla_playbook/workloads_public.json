@@ -1,0 +1,48 @@
+[
+  {
+    "name": "mla_decode_tp8_bf16_16k",
+    "op_type": "flash_mla",
+    "batch": 16,
+    "num_heads_q": 8,
+    "num_heads_kv": 1,
+    "seq_q": 1,
+    "seq_kv": 16384,
+    "head_dim_qk": 576,
+    "head_dim_v": 512,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 2,
+    "causal": false,
+    "measured_us": 200.0
+  },
+  {
+    "name": "mla_decode_high_hq_fp8_32k",
+    "op_type": "flash_mla",
+    "batch": 16,
+    "num_heads_q": 64,
+    "num_heads_kv": 1,
+    "seq_q": 1,
+    "seq_kv": 32768,
+    "head_dim_qk": 576,
+    "head_dim_v": 512,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 1,
+    "causal": false,
+    "measured_us": 900.0
+  },
+  {
+    "name": "dsa_sparse_topk2048_64k",
+    "op_type": "sparse_attn",
+    "batch": 1,
+    "num_heads_q": 32,
+    "num_heads_kv": 8,
+    "seq_q": 4096,
+    "seq_kv": 65536,
+    "top_k": 2048,
+    "head_dim_qk": 128,
+    "head_dim_v": 128,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 2,
+    "causal": true,
+    "measured_us": 4500.0
+  }
+]

@@ -1,0 +1,372 @@
+package patch
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// EditOp describes one surgical exact-or-trimmed replacement against a parent source file.
+type EditOp struct {
+	Search      string `json:"search"`
+	Replace     string `json:"replace"`
+	ExpectCount int    `json:"expect_count,omitempty"` // defaults to 1; fails closed if mismatch
+}
+
+var thinkBlockRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
+
+// StripThinkBlocks removes reasoning traces wrapped in <think>...</think>.
+func StripThinkBlocks(s string) string {
+	return strings.TrimSpace(thinkBlockRe.ReplaceAllString(s, ""))
+}
+
+// ParseSearchReplaceBlocks parses git-conflict-style SEARCH/REPLACE blocks emitted by LLMs.
+// Ignores surrounding prose and <think>...</think> blocks.
+func ParseSearchReplaceBlocks(text string) ([]EditOp, error) {
+	clean := StripThinkBlocks(text)
+	lines := strings.Split(clean, "\n")
+	var ops []EditOp
+	inSearch := false
+	inReplace := false
+	var searchBuf, replaceBuf []string
+	for _, raw := range lines {
+		trim := strings.TrimSpace(raw)
+		if !inSearch && !inReplace && strings.HasPrefix(trim, "<<<<<<<") && strings.Contains(strings.ToUpper(trim), "SEARCH") {
+			inSearch = true
+			searchBuf = searchBuf[:0]
+			replaceBuf = replaceBuf[:0]
+			continue
+		}
+		if inSearch && trim == "=======" {
+			inSearch = false
+			inReplace = true
+			continue
+		}
+		if inReplace && strings.HasPrefix(trim, ">>>>>>>") && strings.Contains(strings.ToUpper(trim), "REPLACE") {
+			inReplace = false
+			s := strings.Join(searchBuf, "\n")
+			r := strings.Join(replaceBuf, "\n")
+			if s == "" {
+				return nil, fmt.Errorf("empty SEARCH block encountered")
+			}
+			ops = append(ops, EditOp{Search: s, Replace: r, ExpectCount: 1})
+			continue
+		}
+		if inSearch {
+			searchBuf = append(searchBuf, raw)
+		} else if inReplace {
+			replaceBuf = append(replaceBuf, raw)
+		}
+	}
+	if inSearch || inReplace {
+		return nil, fmt.Errorf("unterminated SEARCH/REPLACE block")
+	}
+	if len(ops) == 0 {
+		return nil, fmt.Errorf("no SEARCH/REPLACE blocks found")
+	}
+	return ops, nil
+}
+
+// ApplyEdits applies surgical edits sequentially, failing closed on missing or ambiguous targets.
+func ApplyEdits(source string, edits []EditOp) (string, error) {
+	cur := source
+	for i, op := range edits {
+		if op.Search == "" {
+			return "", fmt.Errorf("edit[%d]: empty search text", i)
+		}
+		want := op.ExpectCount
+		if want <= 0 {
+			want = 1
+		}
+		count := strings.Count(cur, op.Search)
+		if count == want {
+			cur = strings.Replace(cur, op.Search, op.Replace, want)
+			continue
+		}
+		if count > 0 {
+			return "", fmt.Errorf("edit[%d]: ambiguous match (found %d, expected %d)", i, count, want)
+		}
+		// Fallback: unique whitespace-trimmed line-block match (only when want == 1).
+		if want == 1 {
+			next, matched := replaceTrimmedBlock(cur, op.Search, op.Replace)
+			if matched == 1 {
+				cur = next
+				continue
+			}
+			if matched > 1 {
+				return "", fmt.Errorf("edit[%d]: ambiguous trimmed-block match (%d hits)", i, matched)
+			}
+		}
+		return "", fmt.Errorf("edit[%d]: search target not found", i)
+	}
+	return cur, nil
+}
+
+func replaceTrimmedBlock(source, search, replace string) (string, int) {
+	srcLines := strings.Split(source, "\n")
+	patLines := strings.Split(search, "\n")
+	if len(patLines) == 0 || len(patLines) > len(srcLines) {
+		return source, 0
+	}
+	trimPat := make([]string, len(patLines))
+	for i, l := range patLines {
+		trimPat[i] = strings.TrimSpace(l)
+	}
+	hitIdx := -1
+	hits := 0
+	for i := 0; i <= len(srcLines)-len(patLines); i++ {
+		ok := true
+		for j := 0; j < len(patLines); j++ {
+			if strings.TrimSpace(srcLines[i+j]) != trimPat[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			hits++
+			hitIdx = i
+			if hits > 1 {
+				return source, hits
+			}
+		}
+	}
+	if hits != 1 {
+		return source, hits
+	}
+	repLines := strings.Split(replace, "\n")
+	out := make([]string, 0, len(srcLines)-len(patLines)+len(repLines))
+	out = append(out, srcLines[:hitIdx]...)
+	out = append(out, repLines...)
+	out = append(out, srcLines[hitIdx+len(patLines):]...)
+	return strings.Join(out, "\n"), 1
+}
+
+// ApplyParamOverrides applies deterministic knob substitutions supporting:
+//   - template placeholders `{{KEY}}`
+//   - C/C++/CUDA macros `#define KEY <val>`
+//   - C++ `constexpr <type> KEY = <val>;`
+//   - inline markers `/* KARSI_PARAM:KEY */ <val>`
+func ApplyParamOverrides(source string, overrides map[string]string) (string, int, error) {
+	if len(overrides) == 0 {
+		return source, 0, nil
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	cur := source
+	totalReplaced := 0
+	for _, k := range keys {
+		v := overrides[k]
+		if !isSafeIdent(k) {
+			return "", totalReplaced, fmt.Errorf("invalid parameter identifier %q", k)
+		}
+		replaced := 0
+
+		placeholder := "{{" + k + "}}"
+		if c := strings.Count(cur, placeholder); c > 0 {
+			cur = strings.ReplaceAll(cur, placeholder, v)
+			replaced += c
+		}
+
+		qk := regexp.QuoteMeta(k)
+		reMarker := regexp.MustCompile(`(/\*\s*KARSI_PARAM:` + qk + `\s*\*/\s*)([A-Za-z0-9_.+-]+)`)
+		if reMarker.MatchString(cur) {
+			cur = reMarker.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := reMarker.FindStringSubmatch(m)
+				return sub[1] + v
+			})
+		}
+
+		reDefine := regexp.MustCompile(`(?m)^([ \t]*#[ \t]*define[ \t]+` + qk + `[ \t]+)([^/\r\n]+?)([ \t]*(?://.*|/\*.*\*/)?)$`)
+		if replaced == 0 && reDefine.MatchString(cur) {
+			cur = reDefine.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := reDefine.FindStringSubmatch(m)
+				return sub[1] + v + sub[3]
+			})
+		}
+
+		reConstexpr := regexp.MustCompile(`(?m)^([ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+` + qk + `[ \t]*=[ \t]*)([^;\r\n]+)(;)`)
+		if replaced == 0 && reConstexpr.MatchString(cur) {
+			cur = reConstexpr.ReplaceAllStringFunc(cur, func(m string) string {
+				replaced++
+				sub := reConstexpr.FindStringSubmatch(m)
+				return sub[1] + v + sub[3]
+			})
+		}
+
+		if replaced == 0 {
+			return "", totalReplaced, fmt.Errorf("parameter %q not found in source", k)
+		}
+		totalReplaced += replaced
+	}
+	return cur, totalReplaced, nil
+}
+
+func isSafeIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 && r >= '0' && r <= '9' {
+			return false
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.
+func CheckDelimiterBalance(source string) error {
+	type frame struct {
+		ch   byte
+		line int
+	}
+	var stack []frame
+	n := len(source)
+	line := 1
+	for i := 0; i < n; i++ {
+		c := source[i]
+		if c == '\n' {
+			line++
+			continue
+		}
+		// Skip // line comments (C/CUDA/Go/Rust).
+		if c == '/' && i+1 < n && source[i+1] == '/' {
+			for i < n && source[i] != '\n' {
+				i++
+			}
+			line++
+			continue
+		}
+		// Skip /* ... */ block comments.
+		if c == '/' && i+1 < n && source[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+				if source[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			i++
+			continue
+		}
+		// Skip # comments only for Python-style lines (not C preprocessor directives).
+		if c == '#' && isPythonLineComment(source, i) {
+			for i < n && source[i] != '\n' {
+				i++
+			}
+			line++
+			continue
+		}
+		// Skip string and char literals.
+		if c == '"' || c == '\'' {
+			quote := c
+			i++
+			for i < n {
+				if source[i] == '\\' && i+1 < n {
+					if source[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if source[i] == '\n' {
+					line++
+				}
+				if source[i] == quote {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '{', '(', '[':
+			stack = append(stack, frame{ch: c, line: line})
+		case '}', ')', ']':
+			if len(stack) == 0 {
+				return fmt.Errorf("unmatched closing '%c' at line %d", c, line)
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if !pairs(top.ch, c) {
+				return fmt.Errorf("mismatched delimiter: '%c' (line %d) closed by '%c' (line %d)", top.ch, top.line, c, line)
+			}
+		}
+	}
+	if len(stack) > 0 {
+		top := stack[len(stack)-1]
+		return fmt.Errorf("unclosed '%c' opened at line %d", top.ch, top.line)
+	}
+	return nil
+}
+
+func isPythonLineComment(source string, idx int) bool {
+	// Skip C/C++ token-pasting `##`.
+	if idx+1 < len(source) && source[idx+1] == '#' {
+		return false
+	}
+	if idx > 0 && source[idx-1] == '#' {
+		return false
+	}
+	rest := strings.TrimLeft(source[idx+1:], " \t")
+	cPreprocs := []string{"include", "define", "ifdef", "ifndef", "if ", "if(", "elif", "else", "endif", "pragma", "undef", "error", "warning", "line"}
+	for _, kw := range cPreprocs {
+		if strings.HasPrefix(rest, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+func pairs(open, closeCh byte) bool {
+	return (open == '{' && closeCh == '}') ||
+		(open == '(' && closeCh == ')') ||
+		(open == '[' && closeCh == ']')
+}
+
+// ApplyToFile reads controlPath, applies surgical edits and/or param overrides,
+// validates delimiter balance, and atomically writes candidatePath without mutating controlPath.
+func ApplyToFile(controlPath, candidatePath string, edits []EditOp, overrides map[string]string) error {
+	raw, err := os.ReadFile(controlPath)
+	if err != nil {
+		return err
+	}
+	next := string(raw)
+	if len(edits) > 0 {
+		next, err = ApplyEdits(next, edits)
+		if err != nil {
+			return err
+		}
+	}
+	if len(overrides) > 0 {
+		next, _, err = ApplyParamOverrides(next, overrides)
+		if err != nil {
+			return err
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(candidatePath))
+	if ext != ".json" && ext != ".md" && ext != ".txt" {
+		if err := CheckDelimiterBalance(next); err != nil {
+			return fmt.Errorf("syntax balance check failed: %w", err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(candidatePath), 0o755); err != nil {
+		return err
+	}
+	tmp := candidatePath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, candidatePath)
+}

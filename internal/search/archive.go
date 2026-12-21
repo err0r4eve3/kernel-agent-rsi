@@ -3,8 +3,11 @@ package search
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -20,19 +23,23 @@ const (
 
 // Candidate represents one node in the search lineage / evolutionary archive.
 type Candidate struct {
-	ID         string  `json:"id"`
-	ParentID   string  `json:"parent_id,omitempty"`
-	Family     string  `json:"family,omitempty"`
-	SourcePath string  `json:"source_path"`
-	SourceHash string  `json:"source_hash"`
-	Verdict    string  `json:"verdict"`
-	SpeedupPct float64 `json:"speedup_pct"` // mean latency reduction % (higher is better)
-	FeatureX   int     `json:"feature_x"`   // e.g. code-size / register bin
-	FeatureY   int     `json:"feature_y"`   // e.g. memory/compute intensity bin
-	Island     int     `json:"island"`
-	Visits     int     `json:"visits"`
-	TotalValue float64 `json:"total_value"`
-	Valid      bool    `json:"valid"`
+	ID              string          `json:"id"`
+	ParentID        string          `json:"parent_id,omitempty"`
+	Family          string          `json:"family,omitempty"`
+	Bottleneck      string          `json:"bottleneck,omitempty"`
+	EpisodeID       string          `json:"episode_id,omitempty"`
+	SourcePath      string          `json:"source_path"`
+	SourceHash      string          `json:"source_hash"`
+	Verdict         string          `json:"verdict"`
+	SpeedupPct      float64         `json:"speedup_pct"` // mean latency reduction % (higher is better)
+	CaseLatenciesUs map[int]float64 `json:"case_latencies_us,omitempty"`
+	CaseVerdicts    map[int]string  `json:"case_verdicts,omitempty"`
+	FeatureX        int             `json:"feature_x"` // e.g. code-size / register bin
+	FeatureY        int             `json:"feature_y"` // e.g. memory/compute intensity bin
+	Island          int             `json:"island"`
+	Visits          int             `json:"visits"`
+	TotalValue      float64         `json:"total_value"`
+	Valid           bool            `json:"valid"`
 }
 
 func hashContent(s string) string {
@@ -49,11 +56,12 @@ type Archive struct {
 	MigrationInterval int
 	ExploreC          float64
 
-	All      []*Candidate
-	byID     map[string]*Candidate
-	seenHash map[string]bool
-	islands  []map[string]*Candidate // per-island MAP-Elites grid keyed by "x:y"
-	step     int
+	All         []*Candidate
+	PerCaseBest map[int]*Candidate
+	byID        map[string]*Candidate
+	seenHash    map[string]bool
+	islands     []map[string]*Candidate // per-island MAP-Elites grid keyed by "x:y"
+	step        int
 }
 
 func NewArchive(strategy Strategy, beamWidth, numIslands, migrationInterval int) *Archive {
@@ -79,6 +87,7 @@ func NewArchive(strategy Strategy, beamWidth, numIslands, migrationInterval int)
 		NumIslands:        numIslands,
 		MigrationInterval: migrationInterval,
 		ExploreC:          1.414,
+		PerCaseBest:       make(map[int]*Candidate),
 		byID:              make(map[string]*Candidate),
 		seenHash:          make(map[string]bool),
 		islands:           islands,
@@ -134,6 +143,35 @@ func (a *Archive) Record(c Candidate, sourceContent string) {
 		prev, ok := a.islands[isl][cell]
 		if !ok || node.SpeedupPct > prev.SpeedupPct {
 			a.islands[isl][cell] = node
+		}
+	}
+
+	// Update per-case specialists even for mixed-effects candidates (only GAIN/CONTROL_ONLY shapes with valid latency).
+	if a.PerCaseBest == nil {
+		a.PerCaseBest = make(map[int]*Candidate)
+	}
+	for cid, lat := range node.CaseLatenciesUs {
+		if lat <= 0 {
+			continue
+		}
+		if v, hasV := node.CaseVerdicts[cid]; hasV {
+			if v == "INCORRECT" || v == "CHECK_MEASUREMENT" {
+				continue
+			}
+			// Do not replace a specialist with an unverified regression; allow root/CONTROL_ONLY or GAIN.
+			if v != "GAIN" && v != "CONTROL_ONLY" && !node.Valid {
+				continue
+			}
+		} else if !node.Valid {
+			continue
+		}
+		prev, ok := a.PerCaseBest[cid]
+		if !ok || prev == nil {
+			a.PerCaseBest[cid] = node
+			continue
+		}
+		if prevLat, pok := prev.CaseLatenciesUs[cid]; !pok || lat < prevLat {
+			a.PerCaseBest[cid] = node
 		}
 	}
 
@@ -262,4 +300,140 @@ func (a *Archive) GridSize() int {
 		total += len(g)
 	}
 	return total
+}
+
+type persistedArchive struct {
+	Strategy          Strategy       `json:"strategy"`
+	BeamWidth         int            `json:"beam_width"`
+	NumIslands        int            `json:"num_islands"`
+	MigrationInterval int            `json:"migration_interval"`
+	ExploreC          float64        `json:"explore_c"`
+	Step              int            `json:"step"`
+	All               []*Candidate   `json:"all"`
+	PerCaseBestIDs    map[int]string `json:"per_case_best_ids,omitempty"`
+}
+
+// Save atomically persists the archive (including lineage & per-case specialists) for resume.
+func (a *Archive) Save(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	bestIDs := make(map[int]string, len(a.PerCaseBest))
+	for cid, c := range a.PerCaseBest {
+		if c != nil {
+			bestIDs[cid] = c.ID
+		}
+	}
+	doc := persistedArchive{
+		Strategy:          a.Strategy,
+		BeamWidth:         a.BeamWidth,
+		NumIslands:        a.NumIslands,
+		MigrationInterval: a.MigrationInterval,
+		ExploreC:          a.ExploreC,
+		Step:              a.step,
+		All:               a.All,
+		PerCaseBestIDs:    bestIDs,
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// LoadArchive restores a previously saved archive and rebuilds lookup maps and island grids.
+func LoadArchive(path string) (*Archive, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc persistedArchive
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	a := NewArchive(doc.Strategy, doc.BeamWidth, doc.NumIslands, doc.MigrationInterval)
+	if doc.ExploreC > 0 {
+		a.ExploreC = doc.ExploreC
+	}
+	a.step = doc.Step
+	for _, c := range doc.All {
+		if c == nil {
+			continue
+		}
+		a.All = append(a.All, c)
+		a.byID[c.ID] = c
+		if c.SourceHash != "" {
+			a.seenHash[c.SourceHash] = true
+		}
+		if c.Valid {
+			isl := c.Island % a.NumIslands
+			if isl < 0 {
+				isl = 0
+			}
+			cell := fmt.Sprintf("%d:%d", c.FeatureX, c.FeatureY)
+			prev, ok := a.islands[isl][cell]
+			if !ok || c.SpeedupPct > prev.SpeedupPct {
+				a.islands[isl][cell] = c
+			}
+		}
+	}
+	for cid, id := range doc.PerCaseBestIDs {
+		if c, ok := a.byID[id]; ok {
+			a.PerCaseBest[cid] = c
+		}
+	}
+	return a, nil
+}
+
+// CloneSnapshot returns a deep-enough copy for safe concurrent read by an async LLM producer.
+func (a *Archive) CloneSnapshot() *Archive {
+	cp := NewArchive(a.Strategy, a.BeamWidth, a.NumIslands, a.MigrationInterval)
+	cp.ExploreC = a.ExploreC
+	cp.step = a.step
+	for _, c := range a.All {
+		if c == nil {
+			continue
+		}
+		node := *c
+		if c.CaseLatenciesUs != nil {
+			node.CaseLatenciesUs = make(map[int]float64, len(c.CaseLatenciesUs))
+			for k, v := range c.CaseLatenciesUs {
+				node.CaseLatenciesUs[k] = v
+			}
+		}
+		if c.CaseVerdicts != nil {
+			node.CaseVerdicts = make(map[int]string, len(c.CaseVerdicts))
+			for k, v := range c.CaseVerdicts {
+				node.CaseVerdicts[k] = v
+			}
+		}
+		cp.All = append(cp.All, &node)
+		cp.byID[node.ID] = &node
+		if node.SourceHash != "" {
+			cp.seenHash[node.SourceHash] = true
+		}
+		if node.Valid {
+			isl := node.Island % cp.NumIslands
+			if isl < 0 {
+				isl = 0
+			}
+			cell := fmt.Sprintf("%d:%d", node.FeatureX, node.FeatureY)
+			prev, ok := cp.islands[isl][cell]
+			if !ok || node.SpeedupPct > prev.SpeedupPct {
+				cp.islands[isl][cell] = &node
+			}
+		}
+	}
+	for cid, c := range a.PerCaseBest {
+		if c != nil {
+			if n, ok := cp.byID[c.ID]; ok {
+				cp.PerCaseBest[cid] = n
+			}
+		}
+	}
+	return cp
 }

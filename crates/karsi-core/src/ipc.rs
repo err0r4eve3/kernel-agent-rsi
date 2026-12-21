@@ -6,20 +6,22 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::diag::{amdahl_rank, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput};
+use crate::diag::{
+    amdahl_rank, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput,
+};
 use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
     MemoryLintConfig, PreflightPolicy,
 };
 use crate::oracle::{
-    byte_floor_check, roofline_check, run_variant_zoo_audit, selftest_variant_zoo,
-    OracleGateConfig, ZooVariant,
+    attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit,
+    selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
 };
-use crate::profiler::{analyze_profile, selftest_profiler, ProfileAnalyzeRequest};
+use crate::profiler::{analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest};
 use crate::uq::{
     calibrate_shape_stopper, fit_router, BettingEProcessMonitor, ConformalRiskCalibrator,
-    ShapeEarlyStopper,
+    ShapeEarlyStopper, ShapeRouter,
 };
 use crate::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
@@ -370,7 +372,84 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 inp.fallback,
                 &inp.strategy,
             )?;
-            serde_json::to_value(router).map_err(|e| e.to_string())
+            let mut selected_arms = Vec::with_capacity(inp.features.len());
+            let mut portfolio_latency_us = 0.0;
+            for (i, feat) in inp.features.iter().enumerate() {
+                let arm = router.select(feat, true)?;
+                selected_arms.push(arm);
+                portfolio_latency_us += lat[i][arm];
+            }
+            let baseline_latency_us: f64 = lat.iter().map(|r| r[inp.fallback]).sum();
+            let mut best_single_latency_us = f64::INFINITY;
+            for a in 0..candidates {
+                let tot: f64 = lat.iter().map(|r| r[a]).sum();
+                if tot < best_single_latency_us {
+                    best_single_latency_us = tot;
+                }
+            }
+            let mut out = serde_json::to_value(&router).map_err(|e| e.to_string())?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("selected_arms".into(), json!(selected_arms));
+                obj.insert("portfolio_latency_us".into(), json!(portfolio_latency_us));
+                obj.insert("best_single_latency_us".into(), json!(best_single_latency_us));
+                obj.insert("baseline_latency_us".into(), json!(baseline_latency_us));
+                obj.insert(
+                    "portfolio_speedup_vs_baseline".into(),
+                    json!(if portfolio_latency_us > 0.0 {
+                        baseline_latency_us / portfolio_latency_us
+                    } else {
+                        1.0
+                    }),
+                );
+                obj.insert(
+                    "portfolio_speedup_vs_best_single".into(),
+                    json!(if portfolio_latency_us > 0.0 {
+                        best_single_latency_us / portfolio_latency_us
+                    } else {
+                        1.0
+                    }),
+                );
+            }
+            Ok(out)
+        }
+
+        "route_select" => {
+            #[derive(Deserialize)]
+            struct In {
+                router: ShapeRouter,
+                features: Vec<f64>,
+                #[serde(default)]
+                extrapolate: bool,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let selected = inp.router.select(&inp.features, inp.extrapolate)?;
+            Ok(json!({ "selected": selected }))
+        }
+
+        "attention_roofline" => {
+            #[derive(Deserialize)]
+            struct In {
+                workload: AttentionWorkloadSpec,
+                arch_spec: ArchSpec,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = attention_roofline(&inp.workload, &inp.arch_spec)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "parse_compiler_diag" => {
+            #[derive(Deserialize)]
+            struct In {
+                stderr: String,
+                #[serde(default = "default_max_errors")]
+                max_errors: usize,
+            }
+            fn default_max_errors() -> usize {
+                8
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(parse_compiler_diag(&inp.stderr, inp.max_errors))
+                .map_err(|e| e.to_string())
         }
 
         "lint_kernel" => {

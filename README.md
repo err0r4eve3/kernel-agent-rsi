@@ -96,13 +96,21 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./bin/kernel-agent-rsi bench flashinfer-import --file trace.json
 ./bin/kernel-agent-rsi queue status --dir .karsi-queue
 ./bin/kernel-agent-rsi queue pool-status --dir .karsi-pool --slots gpu0,gpu1
+./bin/kernel-agent-rsi diag compiler --file build.err
+./bin/kernel-agent-rsi brief --memory-root .karsi-memory --kb-dir kb --family split-kv --cases 1,2 --max-bytes 3600
+./bin/kernel-agent-rsi patch --control parent.cu --out cand.cu --param BLOCK_M=128 --param NUM_WARPS=8
+./bin/kernel-agent-rsi bench attention-roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
+./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
+./bin/kernel-agent-rsi optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --proposer openai --llm-base-url http://127.0.0.1:8000/v1 --allow-no-api-key --stream --prefetch 1 --batch-size 2
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi-memory
 ./bin/kernel-agent-rsi mcp --root .karsi-memory --queue-dir .karsi-queue
 ```
 
-## Real GPU & Official Profiler Integration (Zero Python)
+## Real GPU, MACA/FlashMLA & Official Profiler Integration (Zero Python)
 
 - [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md): wire `adapter-cmd` to `nvcc`/CUDA (or ROCm/HIP) with isolated compile, reference, check, and benchmark OS process groups, strict artifact signature checks, real cold flush proof, and optional host memory guard.
+- [examples/maca_adapter/README.md](examples/maca_adapter/README.md): compliant public CLI template for `mxcc` + `mx-smi` + `mcprofiler` with placeholder `arch-spec.template.json` (no undisclosed hardware specs).
+- [examples/flash_mla_playbook/README.md](examples/flash_mla_playbook/README.md): turnkey slow self-hosted LLM playbook for DeepSeek FlashMLA / FlashAttention / DSA sparse attention (SSE sliding keepalive, surgical edits, zero-LLM-turn multi-fidelity autotune, async prefetch, per-shape portfolio routing + `dispatch_router.h`).
 - [examples/profilers/README.md](examples/profilers/README.md): wire `ncu`, `nsys`, `mcprofiler`, `rocprofv3`, or `custom` profilers with external `--arch-spec`, 3-limit occupancy + single-wave diagnosis, missing-dimension upper-bound self-reporting, and `mcprofiler` fixed-window `Total Cycles` warnings.
 
 ## Sanitized Empirical Grounding

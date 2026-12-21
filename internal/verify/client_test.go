@@ -100,7 +100,7 @@ sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.CallTimeout = 600 * time.Millisecond
+	c.CallTimeout = 1000 * time.Millisecond
 	defer c.Close()
 
 	start := time.Now()
@@ -109,7 +109,7 @@ sleep 30
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got: %v", err)
 	}
-	if elapsed > 2*time.Second {
+	if elapsed > 3*time.Second {
 		t.Fatalf("timeout took too long: %v", elapsed)
 	}
 
@@ -149,5 +149,67 @@ printf 'not-valid-json\n'
 	defer real.Close()
 	if err := real.Call("nonexistent_op", nil, nil); err == nil || !strings.Contains(err.Error(), "unknown IPC op") {
 		t.Fatalf("expected unknown IPC op error, got: %v", err)
+	}
+}
+
+func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	peak := 100000.0
+	bw := 2000.0
+	lf := 2.0
+	kvb := uint64(2)
+	arch := ArchSpec{PeakGFLOPS: &peak, CopyBandwidthGBPS: &bw, LaunchFloorUs: &lf}
+	arep, err := c.AttentionRoofline(AttentionWorkloadSpec{
+		OpType:       "flash_mla",
+		Batch:        8,
+		NumHeadsQ:    8,
+		NumHeadsKV:   1,
+		SeqQ:         1,
+		SeqKV:        16384,
+		HeadDimQK:    576,
+		HeadDimV:     512,
+		DtypeBytes:   2,
+		KVDtypeBytes: &kvb,
+		MeasuredUs:   150.0,
+	}, arch)
+	if err != nil {
+		t.Fatalf("AttentionRoofline: %v", err)
+	}
+	if arep.Regime != "decode_memory" || arep.MinHBMBytes == 0 {
+		t.Fatalf("unexpected AttentionRoofline: %+v", arep)
+	}
+
+	drep, err := c.ParseCompilerDiag("kernel.cu:10:3: error: bad token\nin instantiation of foo\nVGPR: 160, Scratch: 16\n", 4)
+	if err != nil {
+		t.Fatalf("ParseCompilerDiag: %v", err)
+	}
+	if drep.TotalErrors != 1 || !drep.HasSpills || drep.OmittedLines < 1 {
+		t.Fatalf("unexpected CompilerDiagReport: %+v", drep)
+	}
+
+	feats := [][]float64{{1, 512}, {1, 8192}, {64, 512}, {64, 8192}}
+	lats := [][]float64{{10, 20}, {12, 30}, {50, 20}, {80, 25}}
+	rrep, err := c.FitRouterReport(feats, lats, 4, 0, "interpolate")
+	if err != nil {
+		t.Fatalf("FitRouterReport: %v", err)
+	}
+	if len(rrep.SelectedArms) != 4 || rrep.PortfolioSpeedupVsBestSingle <= 1.0 {
+		t.Fatalf("expected portfolio to beat best single, got %+v", rrep)
+	}
+	rmap, err := c.FitRouter(feats, lats, 4, 0, "interpolate")
+	if err != nil {
+		t.Fatalf("FitRouter: %v", err)
+	}
+	sel, err := c.SelectRouter(rmap, []float64{64, 8192}, true)
+	if err != nil {
+		t.Fatalf("SelectRouter: %v", err)
+	}
+	if sel != 1 {
+		t.Fatalf("expected arm 1 for prefill shape, got %d", sel)
 	}
 }

@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use karsi_core::diag::{amdahl_rank, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput};
+use karsi_core::diag::{
+    amdahl_rank, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput,
+};
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
 use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use karsi_core::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
 };
-use karsi_core::oracle::{byte_floor_check, roofline_check};
-use karsi_core::profiler::{analyze_profile, ProfileAnalyzeRequest};
+use karsi_core::oracle::{attention_roofline, byte_floor_check, roofline_check, AttentionWorkloadSpec};
+use karsi_core::profiler::{analyze_profile, ArchSpec, ProfileAnalyzeRequest};
 use karsi_core::uq::{BettingEProcessMonitor, ConformalRiskCalibrator};
 use karsi_core::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
@@ -125,6 +127,17 @@ enum Cmd {
     /// Rank operators by Amdahl end-to-end speedup ceiling.
     Amdahl {
         ops_json: PathBuf,
+    },
+    /// Parse generic compiler stderr (ptxas/LLVM/HIP/MACA) into a compressed <=15-line digest.
+    CompilerDiag {
+        stderr_file: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        max_errors: usize,
+    },
+    /// Analytical FlashMLA / FlashAttention / sparse attention Roofline and byte-floor check.
+    AttentionRoofline {
+        workload_json: PathBuf,
+        arch_spec_json: PathBuf,
     },
     /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
     Ipc,
@@ -335,6 +348,26 @@ fn run() -> Result<u8, String> {
             let rep = amdahl_rank(&ops)?;
             print_json(&rep)?;
             Ok(0)
+        }
+        Cmd::CompilerDiag {
+            stderr_file,
+            max_errors,
+        } => {
+            let rep = parse_compiler_diag(&read_text(&stderr_file)?, max_errors);
+            print_json(&rep)?;
+            Ok(if rep.total_errors > 0 || rep.has_spills { 1 } else { 0 })
+        }
+        Cmd::AttentionRoofline {
+            workload_json,
+            arch_spec_json,
+        } => {
+            let w: AttentionWorkloadSpec =
+                serde_json::from_str(&read_text(&workload_json)?).map_err(|e| e.to_string())?;
+            let a: ArchSpec =
+                serde_json::from_str(&read_text(&arch_spec_json)?).map_err(|e| e.to_string())?;
+            let rep = attention_roofline(&w, &a)?;
+            print_json(&rep)?;
+            Ok(if rep.byte_floor.suspicious { 2 } else { 0 })
         }
         Cmd::Ipc => {
             let stdin = io::stdin();

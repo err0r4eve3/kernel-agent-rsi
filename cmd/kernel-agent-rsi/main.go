@@ -7,16 +7,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/mcp"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
@@ -50,6 +53,10 @@ func main() {
 		err = cmdDiag(args)
 	case "kb":
 		err = cmdKB(args)
+	case "brief":
+		err = cmdBrief(args)
+	case "patch":
+		err = cmdPatch(args)
 	case "screen":
 		err = cmdScreen(args)
 	case "autotune":
@@ -92,12 +99,14 @@ Commands:
   lint kernel|memory|ledger      Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
-  diag ptxas|sanitizer           Parse ptxas -v spill info or compute-sanitizer hazard logs
+  diag ptxas|sanitizer|compiler  Parse ptxas, compute-sanitizer, or generic compiler stderr digest
   kb search|list                 Search read-only hardware/Kernel-Zoo knowledge base cards
+  brief                          Build single-turn byte-capped context pack for slow LLMs
+  patch                          Apply surgical SEARCH/REPLACE edits or --param K=V overrides
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
-  autotune                       Discrete {{PARAM}} template sweep via tiered funnel
-  optimize                       Autonomous search loop (hillclimb|beam|mcts|map-elites) + Bounded Reflector
-  bench amdahl|flashinfer-import|byte-floor|roofline|router-fit
+  autotune                       Hardware-pruned multi-fidelity parameter sweep
+  optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
+  bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit
   queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server
@@ -128,13 +137,30 @@ func cmdSelftest() error {
 }
 
 func cmdLeakCheck(args []string) error {
+	// Accept flags either before or after positional [path] (e.g. `leak-check . --patterns-file f`).
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--patterns-file" && i+1 < len(args) {
+			flagArgs = append(flagArgs, a, args[i+1])
+			i++
+		} else if strings.HasPrefix(a, "--patterns-file=") || a == "--selftest" || strings.HasPrefix(a, "--selftest=") {
+			flagArgs = append(flagArgs, a)
+		} else if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
 	fs := flag.NewFlagSet("leak-check", flag.ExitOnError)
 	patternsFile := fs.String("patterns-file", "", "optional regex patterns file")
 	selftest := fs.Bool("selftest", false, "run leak scanner self-test")
-	_ = fs.Parse(args)
+	_ = fs.Parse(flagArgs)
 
 	target := "."
-	if fs.NArg() > 0 {
+	if len(posArgs) > 0 {
+		target = posArgs[0]
+	} else if fs.NArg() > 0 {
 		target = fs.Arg(0)
 	}
 	c, err := verify.NewClient("")
@@ -588,9 +614,114 @@ func cmdDiag(args []string) error {
 			return err
 		}
 		return printJSON(rep)
+	case "compiler":
+		rep, err := c.ParseCompilerDiag(string(raw), 8)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
 	default:
 		return fmt.Errorf("unknown diag subcommand %q", sub)
 	}
+}
+
+func cmdBrief(args []string) error {
+	fs := flag.NewFlagSet("brief", flag.ExitOnError)
+	memRoot := fs.String("memory-root", ".karsi-memory", "memory store root")
+	kbDir := fs.String("kb-dir", "kb", "read-only knowledge base directory")
+	profileSummary := fs.String("profile-summary", "", "latest profiler bottleneck summary")
+	query := fs.String("query", "", "search query for provenance memory/KB")
+	family := fs.String("family", "", "recommended mechanism family")
+	parentID := fs.String("parent", "root", "active parent ID")
+	casesStr := fs.String("cases", "", "comma-separated target case IDs")
+	maxBytes := fs.Int("max-bytes", brief.DefaultMaxBytes, "strict max output bytes")
+	allowBatch := fs.Int("allow-batch", 2, "max proposals per LLM turn")
+	allowTune := fs.Bool("allow-tune-space", true, "allow tune_space sweeps in reply format")
+	_ = fs.Parse(args)
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		if _, serr := os.Stat(*memRoot); serr == nil {
+			st, _ = memory.Open(*memRoot, c)
+			if st != nil {
+				defer st.Close()
+			}
+		}
+	}
+	var kbs *kb.Store
+	if *kbDir != "" {
+		if _, serr := os.Stat(*kbDir); serr == nil {
+			kbs, _ = kb.Load(*kbDir)
+		}
+	}
+	cases, _ := parseCaseList(*casesStr)
+	rep, err := brief.Build(brief.Config{
+		MemoryStore:    st,
+		KBStore:        kbs,
+		Directive:      &brief.Directive{ParentID: *parentID, TargetCases: cases, Family: *family},
+		ProfileSummary: *profileSummary,
+		Query:          *query,
+		MaxBytes:       *maxBytes,
+		AllowBatch:     *allowBatch,
+		AllowTuneSpace: *allowTune,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Print(rep.Markdown)
+	return nil
+}
+
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+func (f *stringListFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+func cmdPatch(args []string) error {
+	fs := flag.NewFlagSet("patch", flag.ExitOnError)
+	ctrl := fs.String("control", "", "control source path (never mutated)")
+	out := fs.String("out", "", "output candidate path")
+	editsFile := fs.String("edits-file", "", "optional JSON edits array or SEARCH/REPLACE text file")
+	var params stringListFlag
+	fs.Var(&params, "param", "parameter override K=V (repeatable)")
+	_ = fs.Parse(args)
+	if *ctrl == "" || *out == "" {
+		return fmt.Errorf("--control and --out are required")
+	}
+	var edits []patch.EditOp
+	if *editsFile != "" {
+		raw, err := os.ReadFile(*editsFile)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &edits); err != nil {
+			parsed, perr := patch.ParseSearchReplaceBlocks(string(raw))
+			if perr != nil {
+				return fmt.Errorf("parse --edits-file: json=%v; blocks=%v", err, perr)
+			}
+			edits = parsed
+		}
+	}
+	overrides := make(map[string]string, len(params))
+	for _, kv := range params {
+		parts := strings.SplitN(kv, "=", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("invalid --param %q (expected K=V)", kv)
+		}
+		overrides[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+	}
+	if err := patch.ApplyToFile(*ctrl, *out, edits, overrides); err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"ok": true, "out": *out, "edits": len(edits), "overrides": len(overrides)})
 }
 
 func cmdKB(args []string) error {
@@ -646,6 +777,10 @@ func cmdAutotune(args []string) error {
 	skipT0 := fs.Bool("skip-t0", false, "skip T0 lint")
 	timingMode := fs.String("timing-mode", "cold", "cold|warm")
 	flushBytes := fs.Int64("flush-bytes", 256<<20, "cold flush bytes")
+	archSpecPath := fs.String("arch-spec", "", "optional external hardware ArchSpec JSON for static pruning")
+	multiFidelity := fs.Bool("multi-fidelity", false, "screen all feasible configs with T1 then promote top-K to T2")
+	promoteTopK := fs.Int("promote-top-k", 2, "top-K distinct configs promoted to fresh T2 in multi-fidelity mode")
+	threadsParam := fs.String("threads-param", "", "override TuneSpace threads_param for static pruning")
 	_ = fs.Parse(args)
 
 	sb, err := os.ReadFile(*spaceFile)
@@ -654,6 +789,13 @@ func cmdAutotune(args []string) error {
 	}
 	var space search.TuneSpace
 	if err := json.Unmarshal(sb, &space); err != nil {
+		return err
+	}
+	if *threadsParam != "" {
+		space.ThreadsParam = *threadsParam
+	}
+	arch, err := profiler.LoadArchSpec(*archSpecPath)
+	if err != nil {
 		return err
 	}
 	cases, err := parseCaseList(*casesStr)
@@ -678,17 +820,20 @@ func cmdAutotune(args []string) error {
 		return err
 	}
 	rep, err := search.RunAutotune(search.TuneConfig{
-		TemplatePath: *tmpl,
-		ControlPath:  *ctrl,
-		Cases:        cases,
-		Space:        space,
-		Adapter:      ar,
-		Verifier:     c,
-		MemoryStore:  st,
-		OutputDir:    *outDir,
-		SkipT0:       *skipT0,
-		TimingMode:   *timingMode,
-		FlushBytes:   *flushBytes,
+		TemplatePath:  *tmpl,
+		ControlPath:   *ctrl,
+		Cases:         cases,
+		Space:         space,
+		Adapter:       ar,
+		Verifier:      c,
+		MemoryStore:   st,
+		ArchSpec:      arch,
+		MultiFidelity: *multiFidelity,
+		PromoteTopK:   *promoteTopK,
+		OutputDir:     *outDir,
+		SkipT0:        *skipT0,
+		TimingMode:    *timingMode,
+		FlushBytes:    *flushBytes,
 	})
 	if err != nil {
 		return err
@@ -715,11 +860,37 @@ func cmdOptimize(args []string) error {
 	skipT0 := fs.Bool("skip-t0", false, "skip T0 lint")
 	timingMode := fs.String("timing-mode", "cold", "cold|warm")
 	flushBytes := fs.Int64("flush-bytes", 256<<20, "cold flush bytes")
+	cfgFile := fs.String("config", "", "optional JSON file with OptimizeConfig fields")
+	stream := fs.Bool("stream", true, "enable SSE streaming with sliding chunk timeout for slow self-hosted LLMs")
+	chunkTimeout := fs.Duration("chunk-timeout", 120*time.Second, "per-chunk SSE idle deadline")
+	apiKeyEnv := fs.String("api-key-env", "KARSI_LLM_API_KEY", "env var holding LLM API key")
+	allowNoKey := fs.Bool("allow-no-api-key", false, "allow key-free self-hosted endpoints")
+	prefetch := fs.Int("prefetch", 0, "async LLM prefetch depth (1 overlaps slow LLM generation N+1 with GPU eval N)")
+	batchSize := fs.Int("batch-size", 2, "max proposals requested per LLM turn")
+	maxBriefBytes := fs.Int("max-brief-bytes", brief.DefaultMaxBytes, "strict byte cap for single-turn brief")
+	archSpecPath := fs.String("arch-spec", "", "optional external hardware ArchSpec JSON")
+	enableRouter := fs.Bool("enable-auto-router", false, "synthesize dispatch_router.json and dispatch_router.h")
+	rsiInterval := fs.Int("rsi-dream-interval", 0, "run RSI dream->gate->apply every N episodes (0 disables)")
+	stateFile := fs.String("state-file", "", "optional checkpoint path for resume")
 	_ = fs.Parse(args)
+
+	var ocfg search.OptimizeConfig
+	if *cfgFile != "" {
+		rawCfg, rerr := os.ReadFile(*cfgFile)
+		if rerr != nil {
+			return rerr
+		}
+		if jerr := json.Unmarshal(rawCfg, &ocfg); jerr != nil {
+			return fmt.Errorf("parse --config: %w", jerr)
+		}
+	}
 
 	cases, err := parseCaseList(*casesStr)
 	if err != nil {
 		return err
+	}
+	if len(ocfg.Cases) == 0 {
+		ocfg.Cases = cases
 	}
 	var prop search.Proposer
 	switch *proposerKind {
@@ -730,7 +901,14 @@ func cmdOptimize(args []string) error {
 		}
 		prop = &search.CmdProposer{Cmd: cmd}
 	case "openai":
-		prop = &search.OpenAICompatProposer{BaseURL: *baseURL, Model: *model}
+		prop = &search.OpenAICompatProposer{
+			BaseURL:       *baseURL,
+			Model:         *model,
+			APIKeyEnv:     *apiKeyEnv,
+			AllowNoAPIKey: *allowNoKey,
+			Stream:        *stream,
+			ChunkTimeout:  *chunkTimeout,
+		}
 	case "mock":
 		prop = &search.MockProposer{}
 	default:
@@ -755,26 +933,63 @@ func cmdOptimize(args []string) error {
 			kbs, _ = kb.Load(*kbDir)
 		}
 	}
+	arch, err := profiler.LoadArchSpec(*archSpecPath)
+	if err != nil {
+		return err
+	}
 	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
 	if err != nil {
 		return err
 	}
-	sum, err := search.RunOptimize(context.Background(), search.OptimizeConfig{
-		ControlPath:       *ctrl,
-		Cases:             cases,
-		Strategy:          search.Strategy(*strategy),
-		Budget:            *budget,
-		MaxRepairAttempts: *maxRepairs,
-		Proposer:          prop,
-		Adapter:           ar,
-		Verifier:          c,
-		MemoryStore:       st,
-		KBStore:           kbs,
-		OutputDir:         *outDir,
-		SkipT0:            *skipT0,
-		TimingMode:        *timingMode,
-		FlushBytes:        *flushBytes,
-	})
+	if ocfg.ControlPath == "" {
+		ocfg.ControlPath = *ctrl
+	}
+	if ocfg.Strategy == "" {
+		ocfg.Strategy = search.Strategy(*strategy)
+	}
+	if ocfg.Budget == 0 {
+		ocfg.Budget = *budget
+	}
+	if ocfg.MaxRepairAttempts == 0 {
+		ocfg.MaxRepairAttempts = *maxRepairs
+	}
+	if ocfg.PrefetchDepth == 0 {
+		ocfg.PrefetchDepth = *prefetch
+	}
+	if ocfg.BatchSize == 0 {
+		ocfg.BatchSize = *batchSize
+	}
+	if ocfg.MaxBriefBytes == 0 {
+		ocfg.MaxBriefBytes = *maxBriefBytes
+	}
+	if ocfg.OutputDir == "" {
+		ocfg.OutputDir = *outDir
+	}
+	if ocfg.StateFile == "" {
+		ocfg.StateFile = *stateFile
+	}
+	if ocfg.RSIDreamInterval == 0 {
+		ocfg.RSIDreamInterval = *rsiInterval
+	}
+	if *enableRouter {
+		ocfg.EnableAutoRouter = true
+	}
+	if arch != nil {
+		ocfg.ArchSpec = arch
+	}
+	ocfg.Proposer = prop
+	ocfg.Adapter = ar
+	ocfg.Verifier = c
+	ocfg.MemoryStore = st
+	ocfg.KBStore = kbs
+	ocfg.SkipT0 = ocfg.SkipT0 || *skipT0
+	if ocfg.TimingMode == "" {
+		ocfg.TimingMode = *timingMode
+	}
+	if ocfg.FlushBytes == 0 {
+		ocfg.FlushBytes = *flushBytes
+	}
+	sum, err := search.RunOptimize(context.Background(), ocfg)
 	if err != nil {
 		return err
 	}
@@ -796,6 +1011,8 @@ func cmdBench(args []string) error {
 	launchUs := fs.Float64("launch-us", 0, "launch floor us")
 	tol := fs.Float64("tolerance", 0.05, "byte-floor tolerance")
 	budget := fs.Int("budget", 2, "router fit budget")
+	archSpecPath := fs.String("arch-spec", "", "external hardware ArchSpec JSON for attention-roofline")
+	emitHeader := fs.String("emit-header", "", "optional output path for C/C++ dispatch_router.h")
 	_ = fs.Parse(args[1:])
 
 	c, err := verify.NewClient("")
@@ -838,19 +1055,88 @@ func cmdBench(args []string) error {
 			return err
 		}
 		var inp struct {
-			Features  [][]float64 `json:"features"`
-			Latencies [][]float64 `json:"latencies"`
-			Fallback  int         `json:"fallback"`
-			Strategy  string      `json:"strategy"`
+			Features     [][]float64 `json:"features"`
+			Latencies    [][]float64 `json:"latencies"`
+			Fallback     int         `json:"fallback"`
+			Strategy     string      `json:"strategy"`
+			FeatureNames []string    `json:"feature_names"`
+			VariantIDs   []string    `json:"variant_ids"`
 		}
 		if err := json.Unmarshal(raw, &inp); err != nil {
 			return err
 		}
-		res, err := c.FitRouter(inp.Features, inp.Latencies, *budget, inp.Fallback, inp.Strategy)
+		res, err := c.FitRouterReport(inp.Features, inp.Latencies, *budget, inp.Fallback, inp.Strategy)
 		if err != nil {
 			return err
 		}
+		if *emitHeader != "" {
+			vids := inp.VariantIDs
+			if len(vids) == 0 && len(inp.Latencies) > 0 {
+				vids = make([]string, len(inp.Latencies[0]))
+				for i := range vids {
+					vids[i] = fmt.Sprintf("variant_%d", i)
+				}
+			}
+			fnames := inp.FeatureNames
+			if len(fnames) == 0 && len(inp.Features) > 0 {
+				fnames = make([]string, len(inp.Features[0]))
+				for i := range fnames {
+					fnames[i] = fmt.Sprintf("f%d", i)
+				}
+			}
+			hdr := search.RenderDispatchHeader(res, fnames, vids)
+			if err := os.WriteFile(*emitHeader, []byte(hdr), 0o644); err != nil {
+				return err
+			}
+		}
 		return printJSON(res)
+	case "attention-roofline":
+		raw, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		arch, err := profiler.LoadArchSpec(*archSpecPath)
+		if err != nil {
+			return err
+		}
+		if arch == nil {
+			return fmt.Errorf("--arch-spec is required for attention-roofline")
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, "[") {
+			var items []struct {
+				Name string `json:"name,omitempty"`
+				verify.AttentionWorkloadSpec
+			}
+			if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+				return err
+			}
+			type rankedItem struct {
+				Name   string                         `json:"name,omitempty"`
+				Report verify.AttentionRooflineReport `json:"report"`
+			}
+			results := make([]rankedItem, 0, len(items))
+			for _, it := range items {
+				rep, rerr := c.AttentionRoofline(it.AttentionWorkloadSpec, *arch)
+				if rerr != nil {
+					return fmt.Errorf("workload %q: %w", it.Name, rerr)
+				}
+				results = append(results, rankedItem{Name: it.Name, Report: rep})
+			}
+			sort.Slice(results, func(i, j int) bool {
+				return results[i].Report.HeadroomUs > results[j].Report.HeadroomUs
+			})
+			return printJSON(results)
+		}
+		var w verify.AttentionWorkloadSpec
+		if err := json.Unmarshal([]byte(trimmed), &w); err != nil {
+			return err
+		}
+		rep, err := c.AttentionRoofline(w, *arch)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
 	default:
 		return fmt.Errorf("unknown bench subcommand %q", sub)
 	}

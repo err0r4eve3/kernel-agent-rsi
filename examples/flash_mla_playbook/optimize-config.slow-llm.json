@@ -1,0 +1,32 @@
+{
+  "control_path": "./parent_mla.cu",
+  "cases": [1, 2, 3, 4],
+  "case_features": [
+    [1, 4096],
+    [1, 32768],
+    [16, 4096],
+    [64, 32768]
+  ],
+  "strategy": "map-elites",
+  "budget": 12,
+  "batch_size": 2,
+  "prefetch_depth": 1,
+  "max_repair_attempts": 2,
+  "max_brief_bytes": 3600,
+  "multi_fidelity_tune": true,
+  "promote_top_k": 2,
+  "rsi_dream_interval": 8,
+  "enable_auto_router": true,
+  "state_file": ".karsi-run/archive.json",
+  "output_dir": ".karsi-run/out",
+  "timing_mode": "cold",
+  "monitor": "mx-smi",
+  "available_families": [
+    "split-kv",
+    "load-width",
+    "pipeline-prefetch",
+    "tiling-smem",
+    "register-pressure",
+    "shape-gate"
+  ]
+}

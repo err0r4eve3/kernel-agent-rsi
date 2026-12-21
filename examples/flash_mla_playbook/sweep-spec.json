@@ -1,0 +1,14 @@
+{
+  "params": {
+    "BLOCK_M": ["16", "32", "64", "128"],
+    "BLOCK_N": ["32", "64", "128"],
+    "NUM_WARPS": ["4", "8"],
+    "THREADS_PER_BLOCK": ["128", "256", "512"],
+    "NUM_STAGES": ["2", "3", "4"],
+    "SPLIT_KV": ["1", "2", "4", "8"],
+    "VEC_WIDTH": ["2", "4"]
+  },
+  "strategy": "coordinate",
+  "max_trials": 16,
+  "threads_param": "THREADS_PER_BLOCK"
+}

@@ -749,3 +749,125 @@ func (c *Client) FitRouter(features, latencies [][]float64, budget, fallback int
 	}, &out)
 	return out, err
 }
+
+// --- v0.6 Slow-LLM & FlashMLA types ---
+
+type ShapeRouterReport struct {
+	Sites                       [][]float64 `json:"sites"`
+	Winners                     []int       `json:"winners"`
+	Probes                      [][2]int    `json:"probes"`
+	Fallback                    int         `json:"fallback"`
+	Bounds                      [][2]float64 `json:"bounds"`
+	Scores                      [][]float64 `json:"scores"`
+	SelectedArms                []int       `json:"selected_arms"`
+	PortfolioLatencyUs          float64     `json:"portfolio_latency_us"`
+	BestSingleLatencyUs         float64     `json:"best_single_latency_us"`
+	BaselineLatencyUs           float64     `json:"baseline_latency_us"`
+	PortfolioSpeedupVsBaseline  float64     `json:"portfolio_speedup_vs_baseline"`
+	PortfolioSpeedupVsBestSingle float64    `json:"portfolio_speedup_vs_best_single"`
+}
+
+func (c *Client) FitRouterReport(features, latencies [][]float64, budget, fallback int, strategy string) (ShapeRouterReport, error) {
+	if strategy == "" {
+		strategy = "interpolate"
+	}
+	var out ShapeRouterReport
+	err := c.Call("route_fit", map[string]any{
+		"features":  features,
+		"latencies": latencies,
+		"budget":    budget,
+		"fallback":  fallback,
+		"strategy":  strategy,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) SelectRouter(router map[string]any, features []float64, extrapolate bool) (int, error) {
+	var out struct {
+		Selected int `json:"selected"`
+	}
+	err := c.Call("route_select", map[string]any{
+		"router":      router,
+		"features":    features,
+		"extrapolate": extrapolate,
+	}, &out)
+	return out.Selected, err
+}
+
+type AttentionWorkloadSpec struct {
+	OpType       string   `json:"op_type"` // flash_mla | flash_attn | sparse_attn
+	Batch        uint64   `json:"batch"`
+	NumHeadsQ    uint64   `json:"num_heads_q"`
+	NumHeadsKV   uint64   `json:"num_heads_kv"`
+	SeqQ         uint64   `json:"seq_q"`
+	SeqKV        uint64   `json:"seq_kv"`
+	TopK         *uint64  `json:"top_k,omitempty"`
+	HeadDimQK    uint64   `json:"head_dim_qk"`
+	HeadDimV     uint64   `json:"head_dim_v"`
+	DtypeBytes   uint64   `json:"dtype_bytes"`
+	KVDtypeBytes *uint64  `json:"kv_dtype_bytes,omitempty"`
+	Causal       bool     `json:"causal"`
+	MeasuredUs   float64  `json:"measured_us"`
+	Tolerance    *float64 `json:"tolerance,omitempty"`
+}
+
+type AttentionRooflineReport struct {
+	OpType              string          `json:"op_type"`
+	EffectiveSeqKV      float64         `json:"effective_seq_kv"`
+	FLOPs               float64         `json:"flops"`
+	MinHBMBytes         uint64          `json:"min_hbm_bytes"`
+	ArithmeticIntensity float64         `json:"arithmetic_intensity"`
+	ByteFloor           ByteFloorResult `json:"byte_floor"`
+	Roofline            RooflineResult  `json:"roofline"`
+	HeadroomUs          float64         `json:"headroom_us"`
+	HeadroomPct         float64         `json:"headroom_pct"`
+	Regime              string          `json:"regime"`
+}
+
+func (c *Client) AttentionRoofline(workload AttentionWorkloadSpec, arch ArchSpec) (AttentionRooflineReport, error) {
+	var out AttentionRooflineReport
+	err := c.Call("attention_roofline", map[string]any{
+		"workload":  workload,
+		"arch_spec": arch,
+	}, &out)
+	return out, err
+}
+
+type CompilerErrorItem struct {
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Col      int    `json:"col"`
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+}
+
+type CompilerResourceInfo struct {
+	Name               string  `json:"name"`
+	RegistersPerThread *uint64 `json:"registers_per_thread"`
+	SGPRs              *uint64 `json:"sgprs"`
+	SmemBytes          uint64  `json:"smem_bytes"`
+	SpillBytes         uint64  `json:"spill_bytes"`
+}
+
+type CompilerDiagReport struct {
+	Ptxas                 PtxasReport            `json:"ptxas"`
+	GenericResources      []CompilerResourceInfo `json:"generic_resources"`
+	HasSpills             bool                   `json:"has_spills"`
+	MaxRegistersPerThread *uint64                `json:"max_registers_per_thread"`
+	TotalErrors           int                    `json:"total_errors"`
+	Errors                []CompilerErrorItem    `json:"errors"`
+	CompressedDigest      string                 `json:"compressed_digest"`
+	OmittedLines          int                    `json:"omitted_lines"`
+}
+
+func (c *Client) ParseCompilerDiag(stderr string, maxErrors int) (CompilerDiagReport, error) {
+	if maxErrors <= 0 {
+		maxErrors = 8
+	}
+	var out CompilerDiagReport
+	err := c.Call("parse_compiler_diag", map[string]any{
+		"stderr":     stderr,
+		"max_errors": maxErrors,
+	}, &out)
+	return out, err
+}

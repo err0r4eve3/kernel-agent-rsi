@@ -293,6 +293,202 @@ pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompilerErrorItem {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default)]
+    pub col: usize,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompilerResourceInfo {
+    pub name: String,
+    pub registers_per_thread: Option<u64>,
+    pub sgprs: Option<u64>,
+    pub smem_bytes: u64,
+    pub spill_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompilerDiagReport {
+    pub ptxas: PtxasReport,
+    pub generic_resources: Vec<CompilerResourceInfo>,
+    pub has_spills: bool,
+    pub max_registers_per_thread: Option<u64>,
+    pub total_errors: usize,
+    pub errors: Vec<CompilerErrorItem>,
+    pub compressed_digest: String,
+    pub omitted_lines: usize,
+}
+
+/// Parses compiler diagnostics across `nvcc/ptxas` and Clang/LLVM/HIP/MACA (`mxcc`/`hipcc`/`amdgpu`),
+/// deduplicating actionable errors and compressing output to <= 15 lines for slow-LLM repair loops.
+pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagReport {
+    let cap = if max_errors == 0 { 8 } else { max_errors };
+    let ptxas = parse_ptxas_output(stderr);
+
+    let re_diag =
+        Regex::new(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$").unwrap();
+    let re_fn_hdr =
+        Regex::new(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?")
+            .unwrap();
+    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr|mtreg|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_sgpr = Regex::new(r"(?i)\bsgpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_lds = Regex::new(r"(?i)\b(?:lds|smem|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(?:bytes?|b)?\b").unwrap();
+    let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
+
+    let mut generic_resources: Vec<CompilerResourceInfo> = Vec::new();
+    let mut errors: Vec<CompilerErrorItem> = Vec::new();
+    let mut seen_errors: BTreeSet<String> = BTreeSet::new();
+    let mut cur_name: Option<String> = None;
+    let mut omitted = 0usize;
+    let mut total_errors = 0usize;
+
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.starts_with("in instantiation of")
+            || low.starts_with("required from")
+            || low.starts_with("note: candidate")
+            || low.contains("in file included from")
+        {
+            omitted += 1;
+            continue;
+        }
+        if let Some(c) = re_fn_hdr.captures(line) {
+            cur_name = Some(c[1].to_string());
+        }
+        // Parse non-ptxas resource lines (LLVM/HIP/MACA verbose resource output).
+        if !line.contains("Used ")
+            && (low.contains("vgpr")
+                || low.contains("sgpr")
+                || low.contains("mtreg")
+                || low.contains("lds")
+                || low.contains("scratch"))
+        {
+            let regs = re_vgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
+            let sgprs = re_sgpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
+            let smem = re_lds
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+                .unwrap_or(0);
+            let spill = re_scratch
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+                .unwrap_or(0);
+            if regs.is_some() || sgprs.is_some() || smem > 0 || spill > 0 {
+                generic_resources.push(CompilerResourceInfo {
+                    name: cur_name
+                        .clone()
+                        .unwrap_or_else(|| format!("kernel_{}", generic_resources.len())),
+                    registers_per_thread: regs,
+                    sgprs,
+                    smem_bytes: smem,
+                    spill_bytes: spill,
+                });
+            }
+        }
+        if let Some(caps) = re_diag.captures(line) {
+            let file = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let lineno = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(0);
+            let col = caps
+                .get(3)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(0);
+            let sev = caps[4].to_string();
+            let msg = caps[5].trim().to_string();
+            let dedup_key = format!("{file}:{lineno}:{msg}");
+            if seen_errors.insert(dedup_key) {
+                total_errors += 1;
+                if errors.len() < cap {
+                    errors.push(CompilerErrorItem {
+                        file,
+                        line: lineno,
+                        col,
+                        severity: sev,
+                        message: msg,
+                    });
+                } else {
+                    omitted += 1;
+                }
+            } else {
+                omitted += 1;
+            }
+        }
+    }
+
+    let has_spills = ptxas.has_spills || generic_resources.iter().any(|r| r.spill_bytes > 0);
+    let mut max_regs = ptxas.max_registers_per_thread;
+    for r in &generic_resources {
+        if let Some(v) = r.registers_per_thread {
+            max_regs = Some(max_regs.map_or(v, |m| m.max(v)));
+        }
+    }
+
+    let mut digest_lines: Vec<String> = Vec::new();
+    for e in &errors {
+        if digest_lines.len() >= 12 {
+            break;
+        }
+        let loc = if e.file.is_empty() {
+            String::new()
+        } else if e.col > 0 {
+            format!("{}:{}:{}: ", e.file, e.line, e.col)
+        } else {
+            format!("{}:{}: ", e.file, e.line)
+        };
+        digest_lines.push(format!("{loc}{}: {}", e.severity, e.message));
+    }
+    if has_spills && digest_lines.len() < 14 {
+        digest_lines.push(format!(
+            "resource_warning: register spill detected (ptxas_spill={}B, generic_spills={})",
+            ptxas.total_spill_bytes,
+            generic_resources.iter().filter(|r| r.spill_bytes > 0).count()
+        ));
+    }
+    if let Some(mr) = max_regs {
+        if mr >= 128 && digest_lines.len() < 14 {
+            digest_lines.push(format!(
+                "resource_warning: high register pressure max_regs={mr}/thread"
+            ));
+        }
+    }
+    if digest_lines.is_empty() {
+        for raw in stderr.lines() {
+            let t = raw.trim();
+            if !t.is_empty() {
+                digest_lines.push(t.chars().take(180).collect());
+                if digest_lines.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    digest_lines.truncate(15);
+
+    CompilerDiagReport {
+        ptxas,
+        generic_resources,
+        has_spills,
+        max_registers_per_thread: max_regs,
+        total_errors,
+        errors,
+        compressed_digest: digest_lines.join("\n"),
+        omitted_lines: omitted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +559,32 @@ ptxas info    : Used 32 registers, 4096 bytes smem, 320 bytes cmem[0]
         assert!((rep.ranked[0].theoretical_ceiling - 2.5).abs() < 1e-9);
         assert!((rep.ranked[0].capped_ceiling - (1.0 / 0.55)).abs() < 1e-9);
         assert!(rep.ranked[2].below_launch_floor);
+    }
+
+    #[test]
+    fn test_parse_compiler_diag_compresses_and_parses_generic_resources() {
+        let stderr = r#"
+In file included from kernel.cu:4:
+kernel.cu:12:5: error: use of undeclared identifier 'smem_tile'
+in instantiation of function template specialization 'foo<16>'
+required from here
+note: candidate function not viable
+kernel.cu:12:5: error: use of undeclared identifier 'smem_tile'
+kernel.cu:28:9: fatal error: expected ';' before '}' token
+Compiling entry function 'mla_decode_k'
+VGPR: 144, SGPR: 48, LDS: 32768 bytes, Scratch: 64
+"#;
+        let rep = parse_compiler_diag(stderr, 8);
+        assert_eq!(rep.total_errors, 2);
+        assert_eq!(rep.errors.len(), 2);
+        assert!(rep.omitted_lines >= 4);
+        assert!(rep.has_spills);
+        assert_eq!(rep.max_registers_per_thread, Some(144));
+        assert_eq!(rep.generic_resources.len(), 1);
+        assert_eq!(rep.generic_resources[0].sgprs, Some(48));
+        assert_eq!(rep.generic_resources[0].smem_bytes, 32768);
+        assert!(rep.compressed_digest.lines().count() <= 15);
+        assert!(rep.compressed_digest.contains("smem_tile"));
+        assert!(rep.compressed_digest.contains("resource_warning"));
     }
 }

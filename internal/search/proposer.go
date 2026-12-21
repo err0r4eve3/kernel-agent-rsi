@@ -6,38 +6,65 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"math/rand"
 	"net/http"
 	"os"
-	"os/exec"
+	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // ProposalRequest is the low-entropy structured input sent to any Proposer (karsi-propose/v1).
 type ProposalRequest struct {
-	Schema          string `json:"schema"`
-	Iteration       int    `json:"iteration"`
-	RepairAttempt   int    `json:"repair_attempt"`
-	ParentID        string `json:"parent_id"`
-	ParentSource    string `json:"parent_source"`
-	DiagnosticTrace string `json:"diagnostic_trace,omitempty"`
-	ClosedFamilies  string `json:"closed_families,omitempty"`
-	KBContext       string `json:"kb_context,omitempty"`
-	MemoryContext   string `json:"memory_context,omitempty"`
-	ProfileSummary  string `json:"profile_summary,omitempty"`
+	Schema            string `json:"schema"`
+	Iteration         int    `json:"iteration"`
+	RepairAttempt     int    `json:"repair_attempt"`
+	ParentID          string `json:"parent_id"`
+	ParentSource      string `json:"parent_source"`
+	DiagnosticTrace   string `json:"diagnostic_trace,omitempty"`
+	ClosedFamilies    string `json:"closed_families,omitempty"`
+	KBContext         string `json:"kb_context,omitempty"`
+	MemoryContext     string `json:"memory_context,omitempty"`
+	ProfileSummary    string `json:"profile_summary,omitempty"`
+	Brief             string `json:"brief,omitempty"`
+	TargetCases       []int  `json:"target_cases,omitempty"`
+	RecommendedFamily string `json:"recommended_family,omitempty"`
+	AllowPatch        bool   `json:"allow_patch,omitempty"`
+	AllowBatch        int    `json:"allow_batch,omitempty"`
+	AllowTuneSpace    bool   `json:"allow_tune_space,omitempty"`
 }
 
-// ProposalResponse contains one proposed single-variable candidate edit.
+// ProposalResponse contains one proposed single-variable candidate edit (or a batch / tune space).
 type ProposalResponse struct {
-	CandidateSource string  `json:"candidate_source"`
-	Family          string  `json:"family,omitempty"`
-	Hypothesis      string  `json:"hypothesis,omitempty"`
-	FeatureX        int     `json:"feature_x,omitempty"`
-	FeatureY        int     `json:"feature_y,omitempty"`
-	InputTokens     int     `json:"input_tokens,omitempty"`
-	OutputTokens    int     `json:"output_tokens,omitempty"`
-	CostUSD         float64 `json:"cost_usd,omitempty"`
+	CandidateSource string             `json:"candidate_source,omitempty"`
+	Edits           []patch.EditOp     `json:"edits,omitempty"`
+	ParamOverrides  map[string]string  `json:"param_overrides,omitempty"`
+	TargetCases     []int              `json:"target_cases,omitempty"`
+	TuneSpace       *TuneSpace         `json:"tune_space,omitempty"`
+	Batch           []ProposalResponse `json:"proposals,omitempty"`
+	Family          string             `json:"family,omitempty"`
+	Hypothesis      string             `json:"hypothesis,omitempty"`
+	FeatureX        int                `json:"feature_x,omitempty"`
+	FeatureY        int                `json:"feature_y,omitempty"`
+	Thinking        string             `json:"thinking,omitempty"`
+	InputTokens     int                `json:"input_tokens,omitempty"`
+	OutputTokens    int                `json:"output_tokens,omitempty"`
+	CostUSD         float64            `json:"cost_usd,omitempty"`
+	TTFTMs          int64              `json:"ttft_ms,omitempty"`
+	TotalMs         int64              `json:"total_ms,omitempty"`
+	TokensPerSec    float64            `json:"tokens_per_sec,omitempty"`
+}
+
+// HasAction returns true if the proposal carries source, surgical edits, param overrides, a tune space, or a batch.
+func (r ProposalResponse) HasAction() bool {
+	return strings.TrimSpace(r.CandidateSource) != "" ||
+		len(r.Edits) > 0 ||
+		len(r.ParamOverrides) > 0 ||
+		(r.TuneSpace != nil && len(r.TuneSpace.Params) > 0) ||
+		len(r.Batch) > 0
 }
 
 // Proposer decouples candidate synthesis (external command, LLM API, or mock) from the evaluator.
@@ -68,117 +95,440 @@ func (p *CmdProposer) Propose(ctx context.Context, req ProposalRequest) (Proposa
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.Command(p.Cmd[0], p.Cmd[1:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	out, err := runCmdPGID(cctx, p.Cmd, payload)
+	if err != nil {
 		return ProposalResponse{}, err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case werr := <-done:
-		if werr != nil {
-			return ProposalResponse{}, fmt.Errorf("proposer failed: %w (stderr=%s)", werr, stderr.String())
-		}
-	case <-cctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-done
-		return ProposalResponse{}, cctx.Err()
+	resp, err := ParseLLMProposal(string(out))
+	if err != nil {
+		return ProposalResponse{}, fmt.Errorf("invalid proposer output: %w", err)
 	}
-
-	var resp ProposalResponse
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &resp); err != nil {
-		return ProposalResponse{}, fmt.Errorf("invalid proposer JSON: %w (raw=%s)", err, stdout.String())
-	}
-	if strings.TrimSpace(resp.CandidateSource) == "" {
-		return ProposalResponse{}, fmt.Errorf("proposer returned empty candidate_source")
+	if !resp.HasAction() {
+		return ProposalResponse{}, fmt.Errorf("proposer returned empty action")
 	}
 	return resp, nil
 }
 
+var (
+	thinkTagRe      = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
+	fencedJSONRe    = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	trailingCommaRe = regexp.MustCompile(`,(\s*[}\]])`)
+)
+
+func extractThink(raw string) (thinking, clean string) {
+	matches := thinkTagRe.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return "", strings.TrimSpace(raw)
+	}
+	var parts []string
+	for _, m := range matches {
+		if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+			parts = append(parts, strings.TrimSpace(m[1]))
+		}
+	}
+	clean = strings.TrimSpace(thinkTagRe.ReplaceAllString(raw, ""))
+	return strings.Join(parts, "\n---\n"), clean
+}
+
+func extractJSONObject(s string) string {
+	if m := fencedJSONRe.FindStringSubmatch(s); len(m) > 1 {
+		return m[1]
+	}
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return ""
+}
+
+// ParseLLMProposal resiliently parses LLM output into ProposalResponse:
+//   - strips/captures <think>...</think>
+//   - accepts fenced JSON, bare JSON, trailing commas, or {"proposals": [...]}
+//   - falls back to git-style SEARCH/REPLACE blocks
+func ParseLLMProposal(raw string) (ProposalResponse, error) {
+	thinking, clean := extractThink(raw)
+	candJSON := extractJSONObject(clean)
+	if candJSON != "" {
+		repaired := trailingCommaRe.ReplaceAllString(candJSON, "$1")
+		var out ProposalResponse
+		if err := json.Unmarshal([]byte(repaired), &out); err == nil && out.HasAction() {
+			if out.Thinking == "" {
+				out.Thinking = thinking
+			}
+			return out, nil
+		}
+		// Fallback: {"proposals": [...]} already handled above; check single proposal error clearly.
+		if err := json.Unmarshal([]byte(repaired), &out); err != nil {
+			// Still try SEARCH/REPLACE below before failing.
+			if edits, eerr := patch.ParseSearchReplaceBlocks(clean); eerr == nil {
+				return ProposalResponse{Edits: edits, Thinking: thinking, Hypothesis: "search-replace fallback"}, nil
+			}
+			return ProposalResponse{}, fmt.Errorf("invalid proposal JSON: %w", err)
+		}
+	}
+	if edits, eerr := patch.ParseSearchReplaceBlocks(clean); eerr == nil {
+		return ProposalResponse{Edits: edits, Thinking: thinking, Hypothesis: "search-replace blocks"}, nil
+	}
+	return ProposalResponse{}, fmt.Errorf("could not parse JSON proposal or SEARCH/REPLACE blocks")
+}
+
 // OpenAICompatProposer calls any OpenAI-compatible /v1/chat/completions endpoint using stdlib net/http.
-// API key is read strictly from env var KARSI_LLM_API_KEY and never persisted or logged.
+// Hardened for very slow self-hosted models (e.g. local vLLM/SGLang OpenAI-compatible endpoints):
+//   - SSE streaming with sliding per-chunk read deadline (never hits fixed read timeout while tokens arrive)
+//   - Separates delta.reasoning_content / <think> blocks from clean JSON output
+//   - Optional key-free mode for localhost/self-hosted endpoints
+//   - Never logs or persists resolved API keys
 type OpenAICompatProposer struct {
-	BaseURL string
-	Model   string
-	Timeout time.Duration
+	BaseURL       string
+	Model         string
+	APIKeyEnv     string            // defaults to KARSI_LLM_API_KEY
+	AllowNoAPIKey bool              // auto-enabled for localhost / 127.0.0.1 / [::1]
+	Stream        bool              // SSE streaming with sliding ChunkTimeout
+	ChunkTimeout  time.Duration     // per-chunk sliding deadline (default 120s)
+	Timeout       time.Duration     // overall request ceiling (0 = no fixed cap in stream mode when ChunkTimeout is set)
+	MaxRetries    int               // transient 429/502/503/504/EOF retries (default 2)
+	MaxTokens     int               // optional max_tokens cap
+	Temperature   *float64          // optional temperature (default 0.3)
+	ExtraHeaders  map[string]string // optional custom headers (values never logged)
+}
+
+func isLocalEndpoint(base string) bool {
+	low := strings.ToLower(base)
+	return strings.Contains(low, "://127.0.0.1") ||
+		strings.Contains(low, "://localhost") ||
+		strings.Contains(low, "://[::1]")
 }
 
 func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest) (ProposalResponse, error) {
-	apiKey := os.Getenv("KARSI_LLM_API_KEY")
-	if apiKey == "" {
-		return ProposalResponse{}, fmt.Errorf("KARSI_LLM_API_KEY environment variable is required")
-	}
 	base := strings.TrimRight(p.BaseURL, "/")
 	if base == "" {
 		base = "https://api.openai.com/v1"
+	}
+	keyEnv := p.APIKeyEnv
+	if keyEnv == "" {
+		keyEnv = "KARSI_LLM_API_KEY"
+	}
+	apiKey := os.Getenv(keyEnv)
+	if apiKey == "" && !p.AllowNoAPIKey && !isLocalEndpoint(base) {
+		return ProposalResponse{}, fmt.Errorf("%s environment variable is required (or set AllowNoAPIKey for self-hosted endpoints)", keyEnv)
 	}
 	model := p.Model
 	if model == "" {
 		model = "gpt-4.1-mini"
 	}
-	sys := "Return ONLY a JSON object with keys: candidate_source, family, hypothesis, feature_x, feature_y."
-	user, _ := json.Marshal(req)
-	body, _ := json.Marshal(map[string]any{
+	sys := "You are an expert GPU kernel optimization engineer. Return ONLY valid JSON with keys: hypothesis, family, target_cases, edits ([{search, replace}]), param_overrides ({K:V}), or optional tune_space ({params, strategy, max_trials}) / proposals ([...]). Keep each change minimal and single-variable. Never weaken correctness checks."
+	userMsg := ""
+	if req.Brief != "" {
+		var sb strings.Builder
+		sb.WriteString(req.Brief)
+		sb.WriteString("\n\n## Parent Source (apply minimal edits against this)\n```\n")
+		sb.WriteString(req.ParentSource)
+		sb.WriteString("\n```\n")
+		if req.DiagnosticTrace != "" {
+			sb.WriteString("\n## Repair Diagnostic (fix these exact errors)\n```\n")
+			sb.WriteString(req.DiagnosticTrace)
+			sb.WriteString("\n```\n")
+		}
+		userMsg = sb.String()
+	} else {
+		ub, _ := json.Marshal(req)
+		userMsg = string(ub)
+	}
+
+	temp := 0.3
+	if p.Temperature != nil {
+		temp = *p.Temperature
+	}
+	payload := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
 			{"role": "system", "content": sys},
-			{"role": "user", "content": string(user)},
+			{"role": "user", "content": userMsg},
 		},
-		"temperature": 0.4,
-	})
-	timeout := p.Timeout
-	if timeout <= 0 {
-		timeout = 90 * time.Second
+		"temperature": temp,
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
+	if p.MaxTokens > 0 {
+		payload["max_tokens"] = p.MaxTokens
+	}
+	if p.Stream {
+		payload["stream"] = true
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return ProposalResponse{}, err
+	}
+
+	maxRetries := p.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if maxRetries == 0 && p.MaxRetries == 0 {
+		maxRetries = 2
+	}
+	chunkTimeout := p.ChunkTimeout
+	if chunkTimeout <= 0 {
+		chunkTimeout = 120 * time.Second
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(250*(1<<(attempt-1)))*time.Millisecond + time.Duration(rand.Intn(150))*time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ProposalResponse{}, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		resp, retryable, callErr := p.doOnce(ctx, base, apiKey, body, chunkTimeout)
+		if callErr == nil {
+			return resp, nil
+		}
+		lastErr = callErr
+		if !retryable || ctx.Err() != nil {
+			return ProposalResponse{}, lastErr
+		}
+	}
+	return ProposalResponse{}, lastErr
+}
+
+func (p *OpenAICompatProposer) doOnce(ctx context.Context, base, apiKey string, body []byte, chunkTimeout time.Duration) (ProposalResponse, bool, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if p.Timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, p.Timeout)
+	} else if !p.Stream {
+		reqCtx, cancel = context.WithTimeout(ctx, 180*time.Second)
+	} else {
+		reqCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
-	hreq, err := http.NewRequestWithContext(cctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return ProposalResponse{}, err
+
+	// Sliding idle timer for SSE streaming so slow token generation never times out prematurely.
+	idleTimer := time.AfterFunc(chunkTimeout, func() { cancel() })
+	defer idleTimer.Stop()
+	resetIdle := func() {
+		idleTimer.Reset(chunkTimeout)
 	}
-	hreq.Header.Set("Authorization", "Bearer "+apiKey)
-	hreq.Header.Set("Content-Type", "application/json")
-	hresp, err := http.DefaultClient.Do(hreq)
+
+	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return ProposalResponse{}, err
+		return ProposalResponse{}, false, err
+	}
+	if apiKey != "" {
+		hreq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	if p.Stream {
+		hreq.Header.Set("Accept", "text/event-stream")
+	}
+	for k, v := range p.ExtraHeaders {
+		hreq.Header.Set(k, v)
+	}
+
+	start := time.Now()
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+	hresp, err := client.Do(hreq)
+	if err != nil {
+		retryable := ctx.Err() == nil
+		return ProposalResponse{}, retryable, err
 	}
 	defer hresp.Body.Close()
-	raw, _ := io.ReadAll(hresp.Body)
+
+	if hresp.StatusCode == 429 || hresp.StatusCode == 502 || hresp.StatusCode == 503 || hresp.StatusCode == 504 {
+		return ProposalResponse{}, true, fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
+	}
 	if hresp.StatusCode >= 300 {
-		return ProposalResponse{}, fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
+		return ProposalResponse{}, false, fmt.Errorf("LLM endpoint HTTP %d", hresp.StatusCode)
 	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
+
+	ct := strings.ToLower(hresp.Header.Get("Content-Type"))
+	var content, reasoning string
+	var promptTok, compTok int
+	var ttftMs int64
+
+	if p.Stream && strings.Contains(ct, "text/event-stream") {
+		var cBuf, rBuf strings.Builder
+		var scanErr error
+		// Read line-by-line via io.Reader loop supporting arbitrarily large SSE lines.
+		buf := make([]byte, 0, 64*1024)
+		tmp := make([]byte, 8192)
+		processLine := func(line string) bool {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				return false
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" || data == "[DONE]" {
+				return data == "[DONE]"
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content          string `json:"content"`
+						ReasoningContent string `json:"reasoning_content"`
+					} `json:"delta"`
+					Message struct {
+						Content          string `json:"content"`
+						ReasoningContent string `json:"reasoning_content"`
+					} `json:"message"`
+				} `json:"choices"`
+				Usage struct {
+					PromptTokens     int `json:"prompt_tokens"`
+					CompletionTokens int `json:"completion_tokens"`
+				} `json:"usage"`
+			}
+			if jerr := json.Unmarshal([]byte(data), &chunk); jerr != nil {
+				return false
+			}
+			if chunk.Usage.PromptTokens > 0 {
+				promptTok = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				compTok = chunk.Usage.CompletionTokens
+			}
+			for _, ch := range chunk.Choices {
+				piece := ch.Delta.Content
+				if piece == "" {
+					piece = ch.Message.Content
+				}
+				rpiece := ch.Delta.ReasoningContent
+				if rpiece == "" {
+					rpiece = ch.Message.ReasoningContent
+				}
+				if (piece != "" || rpiece != "") && ttftMs == 0 {
+					ttftMs = time.Since(start).Milliseconds()
+				}
+				if piece != "" {
+					cBuf.WriteString(piece)
+				}
+				if rpiece != "" {
+					rBuf.WriteString(rpiece)
+				}
+			}
+			return false
+		}
+		doneStream := false
+		for !doneStream {
+			n, rerr := hresp.Body.Read(tmp)
+			if n > 0 {
+				resetIdle()
+				buf = append(buf, tmp[:n]...)
+				for {
+					idx := bytes.IndexByte(buf, '\n')
+					if idx < 0 {
+						break
+					}
+					line := string(buf[:idx])
+					buf = buf[idx+1:]
+					if processLine(line) {
+						doneStream = true
+						break
+					}
+				}
+			}
+			if rerr != nil {
+				if rerr == io.EOF {
+					if len(buf) > 0 {
+						processLine(string(buf))
+					}
+					break
+				}
+				scanErr = rerr
+				break
+			}
+		}
+		if scanErr != nil && cBuf.Len() == 0 {
+			return ProposalResponse{}, true, fmt.Errorf("SSE stream read error: %w", scanErr)
+		}
+		content = cBuf.String()
+		reasoning = rBuf.String()
+	} else {
+		raw, rerr := io.ReadAll(hresp.Body)
+		if rerr != nil {
+			return ProposalResponse{}, true, rerr
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
+			return ProposalResponse{}, false, fmt.Errorf("failed to parse LLM response")
+		}
+		content = parsed.Choices[0].Message.Content
+		reasoning = parsed.Choices[0].Message.ReasoningContent
+		promptTok = parsed.Usage.PromptTokens
+		compTok = parsed.Usage.CompletionTokens
+		ttftMs = time.Since(start).Milliseconds()
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return ProposalResponse{}, fmt.Errorf("failed to parse LLM response")
+
+	totalMs := time.Since(start).Milliseconds()
+	if compTok == 0 {
+		// Rough fallback estimate (~4 chars/tok) when self-hosted SSE omits usage chunk.
+		compTok = (len(content) + len(reasoning) + 3) / 4
 	}
-	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(content, "```")
-	var out ProposalResponse
-	if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &out); err != nil {
-		return ProposalResponse{}, fmt.Errorf("LLM content was not valid ProposalResponse JSON: %w", err)
+	var tps float64
+	if totalMs > 0 && compTok > 0 {
+		tps = float64(compTok) / (float64(totalMs) / 1000.0)
 	}
-	out.InputTokens = parsed.Usage.PromptTokens
-	out.OutputTokens = parsed.Usage.CompletionTokens
-	return out, nil
+
+	out, err := ParseLLMProposal(content)
+	if err != nil {
+		return ProposalResponse{}, false, fmt.Errorf("LLM content invalid: %w", err)
+	}
+	if reasoning != "" {
+		if out.Thinking != "" {
+			out.Thinking = reasoning + "\n---\n" + out.Thinking
+		} else {
+			out.Thinking = reasoning
+		}
+	}
+	out.InputTokens = promptTok
+	out.OutputTokens = compTok
+	out.TTFTMs = ttftMs
+	out.TotalMs = totalMs
+	out.TokensPerSec = math.Round(tps*100) / 100
+	return out, false, nil
 }
 
 // MockProposer executes deterministic scripted proposals for zero-GPU CI and demo runs.

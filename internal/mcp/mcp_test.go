@@ -240,3 +240,66 @@ func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
 		t.Fatalf("expected export_rlvr exported=1: %s", lines[4])
 	}
 }
+
+func TestMCPV06SlowLLMAndFlashMLATools(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tmp := t.TempDir()
+	st, err := memory.Open(filepath.Join(tmp, "mem"), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-reg-1", Family: "unroll8", Cases: []string{"1"}, Verdict: "REGRESSION", Summary: "spilled regs",
+	})
+	ctrl := filepath.Join(tmp, "ctrl.cu")
+	outCand := filepath.Join(tmp, "cand.cu")
+	hdrOut := filepath.Join(tmp, "dispatch_router.h")
+	_ = os.WriteFile(ctrl, []byte("#define BLOCK_M 64\nvoid k(){ int x = BLOCK_M; }\n"), 0o644)
+
+	srv := &Server{Memory: st, Verifier: c}
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"family":"vec4","parent_id":"root","target_cases":[1],"max_bytes":1800}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_patch","arguments":{"control_path":"` + ctrl + `","out_path":"` + outCand + `","param_overrides":{"BLOCK_M":"128"}}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"attention_roofline","arguments":{"workload":{"op_type":"flash_mla","batch":8,"num_heads_q":8,"num_heads_kv":1,"seq_q":1,"seq_kv":16384,"head_dim_qk":576,"head_dim_v":512,"dtype_bytes":2,"measured_us":150},"arch_spec":{"peak_gflops":100000,"copy_bandwidth_gbps":2000,"launch_floor_us":2}}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diag_compiler","arguments":{"stderr":"k.cu:9:2: error: missing semi\nVGPR: 140, Scratch: 32\n"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"router_fit","arguments":{"features":[[1,512],[64,4096]],"latencies":[[10,20],[50,20]],"variant_ids":["decode_opt","prefill_opt"],"emit_header_path":"` + hdrOut + `"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
+	}
+	textOf := func(line string) string {
+		var r map[string]any
+		_ = json.Unmarshal([]byte(line), &r)
+		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	if !strings.Contains(textOf(lines[0]), "CLOSED_REFUTED") {
+		t.Fatalf("expected context_pack guardrail: %s", lines[0])
+	}
+	if !strings.Contains(textOf(lines[1]), `"ok":true`) {
+		t.Fatalf("expected apply_patch ok: %s", lines[1])
+	}
+	if !strings.Contains(textOf(lines[2]), `"regime":"decode_memory"`) {
+		t.Fatalf("expected attention_roofline decode_memory: %s", lines[2])
+	}
+	if !strings.Contains(textOf(lines[3]), `"has_spills":true`) {
+		t.Fatalf("expected diag_compiler spill: %s", lines[3])
+	}
+	if !strings.Contains(textOf(lines[4]), `"portfolio_speedup_vs_best_single"`) {
+		t.Fatalf("expected router_fit portfolio metric: %s", lines[4])
+	}
+	hb, herr := os.ReadFile(hdrOut)
+	if herr != nil || !strings.Contains(string(hb), "karsi_select_variant") {
+		t.Fatalf("expected dispatch_router.h generated, err=%v", herr)
+	}
+}

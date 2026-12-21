@@ -541,6 +541,163 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
     run_variant_zoo_audit(&expected, None, &variants, &cfg)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionWorkloadSpec {
+    #[serde(default = "default_attention_op")]
+    pub op_type: String, // flash_mla | flash_attn | sparse_attn
+    pub batch: u64,
+    pub num_heads_q: u64,
+    pub num_heads_kv: u64,
+    pub seq_q: u64,
+    pub seq_kv: u64,
+    #[serde(default)]
+    pub top_k: Option<u64>,
+    pub head_dim_qk: u64,
+    pub head_dim_v: u64,
+    #[serde(default = "default_dtype_bytes")]
+    pub dtype_bytes: u64,
+    #[serde(default)]
+    pub kv_dtype_bytes: Option<u64>,
+    #[serde(default)]
+    pub causal: bool,
+    pub measured_us: f64,
+    #[serde(default)]
+    pub tolerance: Option<f64>,
+}
+
+fn default_attention_op() -> String {
+    "flash_mla".into()
+}
+
+fn default_dtype_bytes() -> u64 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionRooflineReport {
+    pub op_type: String,
+    pub effective_seq_kv: f64,
+    pub flops: f64,
+    pub min_hbm_bytes: u64,
+    pub arithmetic_intensity: f64,
+    pub byte_floor: ByteFloorResult,
+    pub roofline: RooflineResult,
+    pub headroom_us: f64,
+    pub headroom_pct: f64,
+    pub regime: String, // decode_memory | prefill_compute | launch_bound | balanced
+}
+
+/// Analytical FlashMLA / FlashAttention / DSA sparse attention Roofline & byte-floor model.
+/// All hardware peak numbers are injected externally via `ArchSpec`.
+pub fn attention_roofline(
+    spec: &AttentionWorkloadSpec,
+    arch: &crate::profiler::ArchSpec,
+) -> Result<AttentionRooflineReport, String> {
+    if spec.batch == 0
+        || spec.num_heads_q == 0
+        || spec.num_heads_kv == 0
+        || spec.seq_q == 0
+        || spec.seq_kv == 0
+        || spec.head_dim_qk == 0
+        || spec.head_dim_v == 0
+        || spec.dtype_bytes == 0
+    {
+        return Err("all attention workload dimensions and dtype_bytes must be > 0".into());
+    }
+    if !spec.measured_us.is_finite() || spec.measured_us <= 0.0 {
+        return Err("measured_us must be finite and positive".into());
+    }
+    let bw = arch
+        .copy_bandwidth_gbps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| "arch_spec.copy_bandwidth_gbps must be finite and positive".to_string())?;
+    let peak = arch
+        .peak_gflops
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| "arch_spec.peak_gflops must be finite and positive".to_string())?;
+    let launch_us = arch.launch_floor_us.unwrap_or(0.0).max(0.0);
+    let tol = spec.tolerance.unwrap_or(0.05).clamp(0.0, 0.99);
+
+    let op = spec.op_type.trim().to_ascii_lowercase();
+    let eff_kv = match op.as_str() {
+        "sparse_attn" => {
+            if let Some(k) = spec.top_k {
+                (k.min(spec.seq_kv).max(1)) as f64
+            } else if spec.causal && spec.seq_q > 1 {
+                ((spec.seq_kv as f64) * 0.5).max(1.0)
+            } else {
+                spec.seq_kv as f64
+            }
+        }
+        "flash_mla" | "flash_attn" => {
+            if spec.causal && spec.seq_q > 1 {
+                ((spec.seq_kv as f64) * 0.5).max(1.0)
+            } else {
+                spec.seq_kv as f64
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unsupported op_type '{}' (expected flash_mla, flash_attn, or sparse_attn)",
+                spec.op_type
+            ))
+        }
+    };
+
+    let b = spec.batch as f64;
+    let hq = spec.num_heads_q as f64;
+    let hkv = spec.num_heads_kv as f64;
+    let sq = spec.seq_q as f64;
+    let dqk = spec.head_dim_qk as f64;
+    let dv = spec.head_dim_v as f64;
+    let db = spec.dtype_bytes as f64;
+    let kv_db = spec.kv_dtype_bytes.unwrap_or(spec.dtype_bytes).max(1) as f64;
+
+    let flops = 2.0 * b * hq * sq * eff_kv * (dqk + dv);
+    let q_bytes = b * hq * sq * dqk * db;
+    let o_bytes = b * hq * sq * dv * db;
+    let min_hbm_f = match op.as_str() {
+        // MLA shares one compressed KV latent vector per token across all query heads.
+        "flash_mla" => q_bytes + (b * eff_kv * dqk * kv_db) + o_bytes,
+        "flash_attn" => q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes,
+        // Sparse attention additionally reads 4-byte token indices per (batch, seq_q, eff_kv).
+        "sparse_attn" => {
+            q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes + (4.0 * b * sq * eff_kv)
+        }
+        _ => unreachable!(),
+    };
+    let min_hbm_bytes = min_hbm_f.round().max(1.0) as u64;
+
+    let byte_floor = byte_floor_check(spec.measured_us, min_hbm_bytes, bw, launch_us, tol)?;
+    let roofline = roofline_check(spec.measured_us, flops, min_hbm_bytes as f64, peak, bw, launch_us)?;
+    let headroom_us = (spec.measured_us - roofline.ideal_us).max(0.0);
+    let headroom_pct = 100.0 * headroom_us / spec.measured_us;
+
+    let regime = if launch_us > 0.0 && launch_us >= roofline.compute_us.max(roofline.memory_us) * 0.8
+    {
+        "launch_bound"
+    } else if roofline.bound == "memory" {
+        "decode_memory"
+    } else if roofline.bound == "compute" {
+        "prefill_compute"
+    } else {
+        "balanced"
+    };
+
+    Ok(AttentionRooflineReport {
+        op_type: op,
+        effective_seq_kv: eff_kv,
+        flops,
+        min_hbm_bytes,
+        arithmetic_intensity: roofline.arithmetic_intensity,
+        byte_floor,
+        roofline,
+        headroom_us,
+        headroom_pct,
+        regime: regime.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +748,67 @@ mod tests {
         assert!(res.passed, "zoo selftest failed: {res:?}");
         assert_eq!(res.legal_passed, res.legal_total);
         assert_eq!(res.illegal_killed, res.illegal_total);
+    }
+
+    #[test]
+    fn test_attention_roofline_mla_vs_sparse_and_regimes() {
+        let arch = crate::profiler::ArchSpec {
+            peak_gflops: Some(100_000.0),
+            copy_bandwidth_gbps: Some(2_000.0),
+            launch_floor_us: Some(2.0),
+            ..Default::default()
+        };
+        // With small num_heads_q (e.g. TP=8) and BF16 KV, MLA decode is memory-bound.
+        let decode_mla_mem = AttentionWorkloadSpec {
+            op_type: "flash_mla".into(),
+            batch: 16,
+            num_heads_q: 8,
+            num_heads_kv: 1,
+            seq_q: 1,
+            seq_kv: 32768,
+            top_k: None,
+            head_dim_qk: 576,
+            head_dim_v: 512,
+            dtype_bytes: 2,
+            kv_dtype_bytes: Some(2),
+            causal: false,
+            measured_us: 350.0,
+            tolerance: Some(0.05),
+        };
+        let rep = attention_roofline(&decode_mla_mem, &arch).unwrap();
+        assert_eq!(rep.regime, "decode_memory");
+        assert!(rep.headroom_us > 0.0);
+        assert!(rep.min_hbm_bytes > 0);
+        assert!(!rep.byte_floor.suspicious);
+
+        // With high num_heads_q and FP8 KV, shared-latent MLA decode crosses the ridge point into compute-bound.
+        let decode_mla_cmp = AttentionWorkloadSpec {
+            num_heads_q: 64,
+            kv_dtype_bytes: Some(1),
+            measured_us: 900.0,
+            ..decode_mla_mem
+        };
+        let crep = attention_roofline(&decode_mla_cmp, &arch).unwrap();
+        assert_eq!(crep.regime, "prefill_compute");
+
+        let sparse = AttentionWorkloadSpec {
+            op_type: "sparse_attn".into(),
+            batch: 1,
+            num_heads_q: 32,
+            num_heads_kv: 8,
+            seq_q: 4096,
+            seq_kv: 65536,
+            top_k: Some(2048),
+            head_dim_qk: 128,
+            head_dim_v: 128,
+            dtype_bytes: 2,
+            kv_dtype_bytes: Some(2),
+            causal: true,
+            measured_us: 5000.0,
+            tolerance: Some(0.05),
+        };
+        let srep = attention_roofline(&sparse, &arch).unwrap();
+        assert!((srep.effective_seq_kv - 2048.0).abs() < 1e-9);
+        assert_eq!(srep.regime, "prefill_compute");
     }
 }

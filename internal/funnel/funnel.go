@@ -141,6 +141,7 @@ type ScreenConfig struct {
 	Policy           *verify.PreflightPolicy
 	SkipT0           bool
 	CompileOnly      bool
+	T1Only           bool
 	CacheFile        string
 	UQStateFile      string
 	CaseSpecs        map[int]CasePhysicsSpec
@@ -522,6 +523,11 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		rep.StageReached = "T1"
 		rep.Reason = t1RejectReason
 		recordEpisodeIfEnabled(&cfg, &rep, string(ctrlBytes), string(candBytes), nil)
+		return rep, nil
+	}
+	if cfg.T1Only {
+		rep.StageReached = "T1"
+		rep.Passed = !t1Rejected
 		return rep, nil
 	}
 

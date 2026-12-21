@@ -44,6 +44,10 @@ Query past truth via `kernel-agent-rsi memory closed-index`, `kernel-agent-rsi m
    - Parse compiler spills and sanitizer hazards via `diag ptxas` / `diag sanitizer` and rank model bottlenecks via `bench amdahl`.
    - Run `optimize --strategy map-elites` (with Bounded Reflector) + `autotune` for decoupled parameter sweeps.
    - Export redacted RLVR/GRPO trajectories (preserving anti-hack negatives) via `memory export-rlvr`.
+9. **Slow self-hosted LLM & FlashMLA/DSA loop (v0.6)**:
+   - Check analytical regime/headroom via `bench attention-roofline --file workload.json --arch-spec arch.json`.
+   - Build single-turn context via `brief` (<= 3.6 KB) or MCP `context_pack`, apply minimal edits via `patch` / MCP `apply_patch`, and compress compiler stderr via `diag compiler`.
+   - Launch `optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --stream --chunk-timeout 180s --prefetch 1 --batch-size 2 --enable-auto-router` (uses multi-fidelity hardware-pruned autotune, UCB1 bandit scheduling, per-case specialist banking, and C++ `dispatch_router.h` emission).
 
 ## Hard Rules
 

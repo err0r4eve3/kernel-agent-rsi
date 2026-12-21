@@ -20,6 +20,10 @@
   - `internal/kb` + `kb/`：纯 Go 只读硬件约束与 Kernel Zoo 知识库检索（7 张脱敏通用参考卡）。
   - `internal/bench`：FlashInfer-Bench trace 导入、Amdahl 端到端瓶颈排序与等预算工具消融报告。
   - `internal/queue/pool.go`：多卡 GPU Pool（每槽位独立 `flock` 单写者锁，支持并行 T1 筛查）。
+  - **v0.6 慢模型自主引擎 & FlashMLA/MACA 增强**：
+    - `internal/patch` & `internal/brief`：极简 `SEARCH/REPLACE` / `param_overrides` 手术刀补丁引擎（注释/字符串感知括号平衡校验、原子写）与字节上限单轮压缩简报（`<= 3600 B`，优先保留 `CLOSED_REFUTED` / 混合效应 / 瓶颈与 Bandit 指令）。
+    - `internal/search` 升级：SSE 流式滑窗超时（`--stream --chunk-timeout`）、`reasoning_content` + `<think>` 剥离、本地免密自部署端点、批量提案 + 零 LLM 回合硬件静态剪枝多保真 `autotune`、`PrefetchDepth` 异步流水线（重叠加速慢模型生成与单卡评测）、`PerCaseBest` 专家组合 + UCB1 Bandit 调度、C/C++ `dispatch_router.h` 代码生成与断点续跑。
+    - Rust 核心：`oracle::attention_roofline`（FlashMLA 共享潜在 KV / FlashAttention / DSA 稀疏注意力 Roofline）、`diag::parse_compiler_diag`（`ptxas`/LLVM/HIP/MACA ≤15 行去重错误摘要）、`route_fit` 组合收益增强与 `route_select`。
 
 ## 快速开始
 
@@ -40,6 +44,8 @@ make check
 ## 真实 GPU 与官方 Profiler 接入（零 Python）
 
 - [examples/cuda_adapter/README.md](examples/cuda_adapter/README.md)：通过 `--adapter-spec` 接入 `nvcc`/CUDA 或 ROCm/HIP 二进制评测流程。
+- [examples/maca_adapter/README.md](examples/maca_adapter/README.md)：`mxcc` / `mx-smi` / `mcprofiler` 公开 CLI 接入模板与占位 `arch-spec.template.json`。
+- [examples/flash_mla_playbook/README.md](examples/flash_mla_playbook/README.md)：面向极慢自部署 OpenAI 兼容模型的 DeepSeek FlashMLA / DSA 算子优化实战配置。
 - [examples/profilers/README.md](examples/profilers/README.md)：通过 `profile --backend ncu|nsys|mcprofiler|rocprofv3|custom --arch-spec <spec.json>` 接入公开官方 profiler。
 
 ## 脱敏实战基线

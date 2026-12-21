@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -205,6 +209,76 @@ func (s *Server) toolDefs() []map[string]any {
 					"drop_zero_variance_group": map[string]any{"type": "boolean"},
 				},
 				"required": []string{"out_path"},
+			},
+		},
+		{
+			"name":        "context_pack",
+			"description": "Build a strictly byte-capped single-turn optimization brief for slow LLMs.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":           map[string]any{"type": "string"},
+					"profile_summary": map[string]any{"type": "string"},
+					"family":          map[string]any{"type": "string"},
+					"parent_id":       map[string]any{"type": "string"},
+					"target_cases":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"max_bytes":       map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "apply_patch",
+			"description": "Apply surgical SEARCH/REPLACE edits or param_overrides atomically without mutating control source.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"control_path":    map[string]any{"type": "string"},
+					"out_path":        map[string]any{"type": "string"},
+					"edits":           map[string]any{"type": "array"},
+					"param_overrides": map[string]any{"type": "object"},
+				},
+				"required": []string{"control_path", "out_path"},
+			},
+		},
+		{
+			"name":        "attention_roofline",
+			"description": "Analytical FlashMLA / FlashAttention / DSA sparse attention Roofline and byte-floor check.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workload":  map[string]any{"type": "object"},
+					"arch_spec": map[string]any{"type": "object"},
+				},
+				"required": []string{"workload", "arch_spec"},
+			},
+		},
+		{
+			"name":        "diag_compiler",
+			"description": "Parse ptxas/LLVM/HIP/MACA compiler stderr into a deduplicated <=15-line digest.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"stderr":     map[string]any{"type": "string"},
+					"max_errors": map[string]any{"type": "integer", "default": 8},
+				},
+				"required": []string{"stderr"},
+			},
+		},
+		{
+			"name":        "router_fit",
+			"description": "Fit a minimal-probe shape dispatch router and optionally emit C/C++ dispatch_router.h.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"features":         map[string]any{"type": "array"},
+					"latencies":        map[string]any{"type": "array"},
+					"budget":           map[string]any{"type": "integer"},
+					"fallback":         map[string]any{"type": "integer"},
+					"strategy":         map[string]any{"type": "string"},
+					"variant_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"emit_header_path": map[string]any{"type": "string"},
+				},
+				"required": []string{"features", "latencies"},
 			},
 		},
 	}
@@ -522,6 +596,129 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		}
 		return wrapToolResult(sum, false)
 
+	case "context_pack":
+		var args struct {
+			Query          string `json:"query"`
+			ProfileSummary string `json:"profile_summary"`
+			Family         string `json:"family"`
+			ParentID       string `json:"parent_id"`
+			TargetCases    []int  `json:"target_cases"`
+			MaxBytes       int    `json:"max_bytes"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		var kbs *kb.Store
+		if s.KBDir != "" {
+			kbs, _ = kb.Load(s.KBDir)
+		}
+		rep, err := brief.Build(brief.Config{
+			MemoryStore:    s.Memory,
+			KBStore:        kbs,
+			Directive:      &brief.Directive{ParentID: args.ParentID, TargetCases: args.TargetCases, Family: args.Family},
+			ProfileSummary: args.ProfileSummary,
+			Query:          args.Query,
+			MaxBytes:       args.MaxBytes,
+			AllowBatch:     2,
+			AllowTuneSpace: true,
+		})
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "apply_patch":
+		var args struct {
+			ControlPath    string            `json:"control_path"`
+			OutPath        string            `json:"out_path"`
+			Edits          []patch.EditOp    `json:"edits"`
+			ParamOverrides map[string]string `json:"param_overrides"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		if err := patch.ApplyToFile(args.ControlPath, args.OutPath, args.Edits, args.ParamOverrides); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(map[string]any{"ok": true, "out_path": args.OutPath}, false)
+
+	case "attention_roofline":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Workload verify.AttentionWorkloadSpec `json:"workload"`
+			ArchSpec verify.ArchSpec              `json:"arch_spec"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.AttentionRoofline(args.Workload, args.ArchSpec)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "diag_compiler":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Stderr    string `json:"stderr"`
+			MaxErrors int    `json:"max_errors"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		rep, err := s.Verifier.ParseCompilerDiag(args.Stderr, args.MaxErrors)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+
+	case "router_fit":
+		if s.Verifier == nil {
+			return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+		}
+		var args struct {
+			Features       [][]float64 `json:"features"`
+			Latencies      [][]float64 `json:"latencies"`
+			Budget         int         `json:"budget"`
+			Fallback       int         `json:"fallback"`
+			Strategy       string      `json:"strategy"`
+			VariantIDs     []string    `json:"variant_ids"`
+			EmitHeaderPath string      `json:"emit_header_path"`
+		}
+		if err := json.Unmarshal(argsRaw, &args); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		budget := args.Budget
+		if budget <= 0 && len(args.Latencies) > 0 {
+			budget = len(args.Latencies) * len(args.Latencies[0])
+		}
+		rep, err := s.Verifier.FitRouterReport(args.Features, args.Latencies, budget, args.Fallback, args.Strategy)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		if args.EmitHeaderPath != "" {
+			vids := args.VariantIDs
+			if len(vids) == 0 && len(args.Latencies) > 0 {
+				vids = make([]string, len(args.Latencies[0]))
+				for i := range vids {
+					vids[i] = fmt.Sprintf("variant_%d", i)
+				}
+			}
+			fnames := make([]string, len(args.Features[0]))
+			for i := range fnames {
+				fnames[i] = fmt.Sprintf("f%d", i)
+			}
+			hdr := search.RenderDispatchHeader(rep, fnames, vids)
+			if werr := os.WriteFile(args.EmitHeaderPath, []byte(hdr), 0o644); werr != nil {
+				return wrapToolResult(map[string]any{"error": werr.Error()}, true)
+			}
+		}
+		return wrapToolResult(rep, false)
+
 	default:
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
 	}
@@ -560,7 +757,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 			resp.Result = map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "kernel-agent-rsi", "version": "0.5.0"},
+				"serverInfo":      map[string]any{"name": "kernel-agent-rsi", "version": "0.6.0"},
 			}
 		case "ping":
 			resp.Result = map[string]any{}

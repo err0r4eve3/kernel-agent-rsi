@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -55,6 +56,11 @@ func (p *PlanProposer) Propose(ctx context.Context, req search.ProposalRequest) 
 		var err error
 		resp, err = p.Inner.Propose(ctx, r)
 		if err != nil {
+			if card != nil && req.RepairAttempt == 0 {
+				if rerr := p.Queue.Release(card.ID); rerr != nil {
+					err = errors.Join(err, rerr)
+				}
+			}
 			p.log(card, req, nil, err)
 			return resp, err
 		}

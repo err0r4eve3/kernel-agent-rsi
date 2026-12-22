@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
 
@@ -133,8 +134,8 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 	if strings.TrimSpace(r.CandidateSource) != "" && !cfg.AllowWholeFile {
 		add("whole-file rewrite (candidate_source) is disabled; send SEARCH/REPLACE edits instead")
 	}
-	if len(r.Edits) > cfg.MaxEdits {
-		add("%d edits exceed the limit of %d; make one small change", len(r.Edits), cfg.MaxEdits)
+	if n := len(r.Edits) + len(r.HashlineEdits); n > cfg.MaxEdits {
+		add("%d edits exceed the limit of %d; make one small change", n, cfg.MaxEdits)
 	}
 	editable := regions(parent, EditableBegin, EditableEnd)
 	protected := regions(parent, ProtectedBegin, ProtectedEnd)
@@ -170,6 +171,10 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 			add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
 		}
 	}
+	for _, h := range r.HashlineEdits {
+		total += len(h.Content)
+	}
+	checkApplied(parent, r, cfg, pats, add)
 	if total > cfg.MaxReplaceBytes {
 		add("replace text totals %d bytes, limit %d", total, cfg.MaxReplaceBytes)
 	}
@@ -184,6 +189,126 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 	for i, b := range r.Batch {
 		check(parent, b, cfg, pats, v, fmt.Sprintf("batch[%d]: ", i))
 	}
+}
+
+// checkApplied applies the proposal the way the evaluator does and checks the resulting
+// source, which covers hashline edits and param overrides as well as SEARCH/REPLACE.
+func checkApplied(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*regexp.Regexp, add func(string, ...any)) {
+	if strings.TrimSpace(r.CandidateSource) != "" {
+		if cfg.AllowWholeFile && !sameProtected(parent, r.CandidateSource) {
+			add("candidate_source changes a %s region or a region marker", ProtectedBegin)
+		}
+		return
+	}
+	cur := parent
+	if len(r.HashlineEdits) > 0 {
+		next, err := patch.ApplyHashlineEdits(cur, r.HashlineEdits)
+		if err != nil {
+			add("hashline_edits do not apply to the parent source: %v", err)
+			return
+		}
+		checkHashlineSpans(parent, r.HashlineEdits, add)
+		if line := protectedChange(parent, next, pats); line != "" {
+			add("hashline_edits change protected line %q (tolerance/timing/IO code is off limits)", clip(line, 80))
+		}
+		cur = next
+	}
+	if len(r.Edits) > 0 {
+		next, err := patch.ApplyEdits(cur, r.Edits)
+		if err != nil {
+			fixed, _ := patch.AutoRepairEdits(cur, r.Edits)
+			next, err = patch.ApplyEdits(cur, fixed)
+		}
+		if err == nil { // unmatched SEARCH text is reported per edit
+			cur = next
+		}
+	}
+	if len(regions(parent, EditableBegin, EditableEnd)) > 0 &&
+		outsideRegions(parent, EditableBegin, EditableEnd) != outsideRegions(cur, EditableBegin, EditableEnd) {
+		add("edits change source outside every %s/%s region", EditableBegin, EditableEnd)
+	}
+	if len(r.ParamOverrides) > 0 {
+		if next, _, err := patch.ApplyParamOverrides(cur, r.ParamOverrides); err == nil {
+			cur = next
+		}
+	}
+	if !sameProtected(parent, cur) {
+		add("proposal changes a %s region or a region marker", ProtectedBegin)
+	}
+}
+
+// checkHashlineSpans applies the region rules to each hashline op by line number.
+func checkHashlineSpans(parent string, ops []patch.HashlineOp, add func(string, ...any)) {
+	lineRegions := func(begin, end string) []span {
+		var out []span
+		for _, s := range regions(parent, begin, end) {
+			out = append(out, span{1 + strings.Count(parent[:s.start], "\n"), 1 + strings.Count(parent[:s.end], "\n")})
+		}
+		return out
+	}
+	protected := lineRegions(ProtectedBegin, ProtectedEnd)
+	editable := lineRegions(EditableBegin, EditableEnd)
+	for i, op := range ops {
+		first, last := op.StartLine, max(op.EndLine, op.StartLine)
+		// An insert touches the gap below line `gap`; it is inside a region when both
+		// neighbouring lines belong to it.
+		gap := -1
+		switch strings.ToLower(strings.TrimSpace(op.Op)) {
+		case "ins_after":
+			gap = op.StartLine
+		case "ins_before":
+			gap = op.StartLine - 1
+		}
+		for _, p := range protected {
+			if (gap < 0 && first <= p.end && p.start <= last) || (gap >= p.start && gap < p.end) {
+				add("hashline_edit %d: touches a %s region", i+1, ProtectedBegin)
+			}
+		}
+		if len(editable) == 0 {
+			continue
+		}
+		inside := false
+		for _, e := range editable {
+			if (gap < 0 && first > e.start && last < e.end) || (gap >= e.start && gap < e.end) {
+				inside = true
+			}
+		}
+		if !inside {
+			add("hashline_edit %d: outside every %s/%s region", i+1, EditableBegin, EditableEnd)
+		}
+	}
+}
+
+// sameProtected reports whether the protected regions and the number of region markers
+// are unchanged.
+func sameProtected(before, after string) bool {
+	for _, m := range []string{EditableBegin, EditableEnd, ProtectedBegin, ProtectedEnd} {
+		if strings.Count(before, m) != strings.Count(after, m) {
+			return false
+		}
+	}
+	a, b := regions(before, ProtectedBegin, ProtectedEnd), regions(after, ProtectedBegin, ProtectedEnd)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if before[a[i].start:a[i].end] != after[b[i].start:b[i].end] {
+			return false
+		}
+	}
+	return true
+}
+
+func outsideRegions(src, begin, end string) string {
+	var b strings.Builder
+	off := 0
+	for _, s := range regions(src, begin, end) {
+		b.WriteString(src[off:s.start])
+		b.WriteByte(0)
+		off = s.end
+	}
+	b.WriteString(src[off:])
+	return b.String()
 }
 
 // protectedChange returns the first protected line removed, altered, or added by the edit.

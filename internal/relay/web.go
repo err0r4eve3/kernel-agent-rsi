@@ -3,7 +3,10 @@ package relay
 import (
 	_ "embed"
 	"encoding/json"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -15,9 +18,13 @@ var indexHTML []byte
 type Server struct {
 	Digest      DigestInput
 	SummaryPath string
+	// AllowedHosts are the non-loopback host names or IPs the console may be addressed by.
+	AllowedHosts []string
 }
 
 // Handler returns the HTTP routes. Bind it to loopback only; it has no authentication.
+// Requests are limited to this origin so other web pages in the operator's browser cannot
+// read the digest or write cards into the intranet model's prompt.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
@@ -81,7 +88,70 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusNotFound)
 		reply(w, nil, errNotFound)
 	})
-	return mux
+	return s.guard(mux)
+}
+
+func (s *Server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.hostAllowed(r.Host) {
+			deny(w, http.StatusForbidden, "host not allowed (see serve --allow-host)")
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && !sameOrigin(r) {
+			deny(w, http.StatusForbidden, "cross-origin request")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if ct, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || ct != "application/json" {
+				deny(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hostAllowed accepts loopback names and the configured hosts on any port, which defeats
+// DNS rebinding: a rebound page still sends its own host name.
+func (s *Server) hostAllowed(hostport string) bool {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	for _, h := range s.AllowedHosts {
+		if strings.EqualFold(host, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOrigin rejects browser requests made by other origins. Non-browser clients send
+// neither header and are accepted.
+func sameOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+	default:
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	return err == nil && strings.EqualFold(u.Host, r.Host)
+}
+
+func deny(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
 }
 
 type relayErr string

@@ -93,29 +93,31 @@ func TestClientTimeoutKillsHungWorkerProcessGroup(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "worker.pid")
 	script := writeMockScript(t, fmt.Sprintf(`
 printf '%%s\n' "$$" > %q
-sleep 30
+sleep 60
 `, pidFile))
 
-	c, err := NewClient(script)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.CallTimeout = 1500 * time.Millisecond
-	defer c.Close()
-
-	start := time.Now()
-	_, err = c.Selftest()
-	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected timeout error, got: %v", err)
-	}
-	if elapsed > 4*time.Second {
-		t.Fatalf("timeout took too long: %v", elapsed)
-	}
-
-	b, rerr := os.ReadFile(pidFile)
-	if rerr != nil {
-		t.Fatalf("expected worker pid file: %v", rerr)
+	// On a loaded machine the worker can be killed before it writes its pid, which proves nothing
+	// about the kill. Retry with a longer timeout until the worker has really started.
+	var b []byte
+	for _, timeout := range []time.Duration{1500 * time.Millisecond, 6 * time.Second, 20 * time.Second} {
+		c, err := NewClient(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.CallTimeout = timeout
+		start := time.Now()
+		_, err = c.Selftest()
+		elapsed := time.Since(start)
+		c.Close()
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got: %v", err)
+		}
+		if elapsed > timeout+2500*time.Millisecond {
+			t.Fatalf("timeout %v took too long: %v", timeout, elapsed)
+		}
+		if b, err = os.ReadFile(pidFile); err == nil && len(b) > 0 {
+			break
+		}
 	}
 	pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
 	if perr != nil {

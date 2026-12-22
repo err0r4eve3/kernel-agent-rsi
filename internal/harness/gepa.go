@@ -167,9 +167,24 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		res.Errors = append(res.Errors, fmt.Sprintf("false positives on legal samples: %v", candFPs))
 		return res, nil
 	}
-	if totalBad > 0 && candHits <= baseHits {
+	if totalBad == 0 {
+		res.Errors = append(res.Errors, "no negative replay cases to validate recall gain")
+		return res, nil
+	}
+	if candHits <= baseHits {
 		res.Errors = append(res.Errors, fmt.Sprintf("proposed rules do not improve recall (%d -> %d / %d)", baseHits, candHits, totalBad))
 		return res, nil
+	}
+	// Prevent any override from weakening an existing rule's recall on bad cases.
+	for _, r := range proposed {
+		if idx, ok := byID[r.ID]; ok && idx < len(existing) {
+			oldHits, _ := countHits(baseCompiled[idx:idx+1], replaySuite)
+			newHits, _ := countHits(mergedCompiled[idx:idx+1], replaySuite)
+			if newHits < oldHits {
+				res.Errors = append(res.Errors, fmt.Sprintf("override for rule %q weakens recall (%d -> %d)", r.ID, oldHits, newHits))
+				return res, nil
+			}
+		}
 	}
 	res.Approved = true
 	res.MergedRules = merged

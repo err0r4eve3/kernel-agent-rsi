@@ -626,9 +626,32 @@ func (d *DB) PutExperience(ctx context.Context, e ExperienceEntry) error {
 	})
 }
 
+func sanitizeFTS5Query(q string) string {
+	fields := strings.Fields(q)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for i, f := range fields {
+		upper := strings.ToUpper(f)
+		if (upper == "OR" || upper == "AND" || upper == "NOT") && i > 0 && i < len(fields)-1 {
+			quoted = append(quoted, upper)
+			continue
+		}
+		f = strings.Trim(f, `"`)
+		f = strings.ReplaceAll(f, `"`, `""`)
+		if f == "" {
+			continue
+		}
+		quoted = append(quoted, `"`+f+`"`)
+	}
+	return strings.Join(quoted, " ")
+}
+
 // SearchExperience queries experience_fts using SQLite FTS5 BM25 ranking.
 func (d *DB) SearchExperience(ctx context.Context, query string, limit int) ([]ExperienceEntry, error) {
-	if strings.TrimSpace(query) == "" {
+	safeQ := sanitizeFTS5Query(query)
+	if safeQ == "" {
 		return nil, nil
 	}
 	if limit <= 0 {
@@ -643,7 +666,7 @@ func (d *DB) SearchExperience(ctx context.Context, query string, limit int) ([]E
 		WHERE experience_fts MATCH ?
 		ORDER BY rank ASC
 		LIMIT ?`,
-		query, limit,
+		safeQ, limit,
 	)
 	if err != nil {
 		return nil, err

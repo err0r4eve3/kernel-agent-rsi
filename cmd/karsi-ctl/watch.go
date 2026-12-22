@@ -150,6 +150,9 @@ func RenderWatchSnapshot(opts WatchOptions) (string, error) {
 }
 
 func renderDBSection(b *strings.Builder, dbPath string) error {
+	if _, err := os.Stat(dbPath); err != nil {
+		return err
+	}
 	db, err := store.Open(dbPath)
 	if err != nil {
 		return err

@@ -208,6 +208,11 @@ func (s *Store) l0Path() string {
 
 var unsafeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
+// SafeID sanitizes an identifier into a safe single path component.
+func SafeID(id string) string {
+	return safeID(id)
+}
+
 func safeID(id string) string {
 	clean := unsafeIDRe.ReplaceAllString(strings.TrimSpace(id), "_")
 	clean = strings.Trim(clean, "._")
@@ -248,9 +253,13 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	if err != nil {
 		return Episode{}, err
 	}
+	safe := safeID(id)
 	for _, e := range existing {
 		if e.ID == id {
 			return Episode{}, fmt.Errorf("episode %q already exists (L2 episodes are append-only)", id)
+		}
+		if safeID(e.ID) == safe {
+			return Episode{}, fmt.Errorf("episode %q collides with existing episode %q on sanitized blob path %q", id, e.ID, safe)
 		}
 	}
 
@@ -309,7 +318,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 		}
 		blobHashes = make(map[string]string)
 		writeBlob := func(name string, data []byte) error {
-			if err := os.WriteFile(filepath.Join(bdir, name), data, 0o644); err != nil {
+			if err := atomicWriteFile(filepath.Join(bdir, name), data, 0o644); err != nil {
 				return err
 			}
 			sum := sha256.Sum256(data)
@@ -978,17 +987,18 @@ func (s *Store) RebuildL0Index(maxLines int) (string, verify.LintReport, error) 
 // Reindex wipes and rebuilds the search cache purely from file-truth L1/L2 files.
 // Notes that fail memlint stay quarantined out of the rebuilt search index.
 func (s *Store) Reindex() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.index != nil {
 		_ = s.index.Close()
 		s.index = nil
 	}
 	cacheDir := filepath.Join(s.Root, "cache")
-	if err := os.RemoveAll(cacheDir); err != nil {
-		return err
-	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
+	// Replace only the index payload without unlinking the directory or flock file.
+	_ = os.Remove(filepath.Join(cacheDir, "bm25-index.json"))
 	idx, err := openSearchIndex(cacheDir)
 	if err != nil {
 		return err
@@ -1006,15 +1016,16 @@ func (s *Store) Reindex() error {
 		}
 	}
 
-	s.mu.Lock()
 	s.noteCache = make(map[string]noteState)
 	s.quarantined = make(map[string][]verify.LintDiagnostic)
 	s.tainted = make(map[string]bool)
 	s.lastPolicyHash = ""
 	s.lastEpCount = -1
-	s.mu.Unlock()
 
+	// Unlock before SyncNotes because SyncNotes acquires s.mu internally.
+	s.mu.Unlock()
 	_, err = s.SyncNotes()
+	s.mu.Lock()
 	return err
 }
 

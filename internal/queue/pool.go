@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +23,7 @@ type Pool struct {
 	Root   string
 	Queues map[string]*Queue
 	order  []string
+	mu     sync.Mutex
 }
 
 // OpenPool opens or initializes one Queue per named slot under root/<slot>.
@@ -37,6 +40,9 @@ func OpenPool(root string, slots []string) (*Pool, error) {
 		if s == "" || seen[s] {
 			continue
 		}
+		if s == "." || s == ".." || strings.ContainsAny(s, `/\`) || strings.Contains(s, "..") {
+			return nil, fmt.Errorf("invalid GPU slot name %q", s)
+		}
 		seen[s] = true
 		q, err := Open(filepath.Join(root, s))
 		if err != nil {
@@ -44,6 +50,9 @@ func OpenPool(root string, slots []string) (*Pool, error) {
 		}
 		p.Queues[s] = q
 		p.order = append(p.order, s)
+	}
+	if len(p.order) == 0 {
+		return nil, fmt.Errorf("pool must contain at least one valid GPU slot")
 	}
 	sort.Strings(p.order)
 	return p, nil
@@ -61,6 +70,8 @@ func (p *Pool) EnqueueSlot(slot string, req EnqueueRequest) (string, Job, error)
 
 // EnqueueLeastLoaded selects the slot with the fewest active (RUNNING + QUEUED) jobs.
 func (p *Pool) EnqueueLeastLoaded(req EnqueueRequest) (string, Job, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	bestSlot := ""
 	bestLoad := 1 << 30
 	for _, name := range p.order {
@@ -81,20 +92,24 @@ func (p *Pool) EnqueueLeastLoaded(req EnqueueRequest) (string, Job, error) {
 	return bestSlot, job, err
 }
 
-// TickAll advances every slot by one tick.
+// TickAll advances every slot by one tick, aggregating errors without starving healthy slots.
 func (p *Pool) TickAll() (PoolStatus, error) {
 	out := PoolStatus{Slots: make(map[string]StatusReport, len(p.order))}
+	var firstErr error
 	for _, name := range p.order {
 		st, err := p.Queues[name].Tick()
 		if err != nil {
-			return out, fmt.Errorf("tick slot %q: %w", name, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("tick slot %q: %w", name, err)
+			}
+			continue
 		}
 		out.Slots[name] = st
 		out.TotalRunning += st.RunningCount
 		out.TotalQueued += st.QueuedCount
 		out.TotalDone += st.DoneCount
 	}
-	return out, nil
+	return out, firstErr
 }
 
 // DrainAll ticks every slot until all queued and running jobs complete or timeout expires.

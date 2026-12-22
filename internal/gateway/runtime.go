@@ -51,6 +51,9 @@ func (m *RuntimeManager) CreateTask(ctx context.Context, spec TaskSpec) (store.T
 	if spec.ID == "" {
 		return store.TaskRecord{}, fmt.Errorf("task id is required")
 	}
+	if existing, gerr := m.DB.GetTask(ctx, spec.ID); gerr == nil && existing.ID != "" {
+		return store.TaskRecord{}, fmt.Errorf("task %q already exists (state=%s)", spec.ID, existing.State)
+	}
 	sess := spec.SessionID
 	if sess == "" {
 		sess = spec.ID
@@ -74,11 +77,14 @@ func (m *RuntimeManager) CreateTask(ctx context.Context, spec TaskSpec) (store.T
 	return m.DB.GetTask(ctx, spec.ID)
 }
 
-// ResumeTask transitions a task into "running" state.
+// ResumeTask transitions a suspended task into "running" state.
 func (m *RuntimeManager) ResumeTask(ctx context.Context, taskID string) (store.TaskRecord, error) {
 	t, err := m.DB.GetTask(ctx, taskID)
 	if err != nil {
 		return store.TaskRecord{}, err
+	}
+	if t.State != "suspended" {
+		return store.TaskRecord{}, fmt.Errorf("cannot resume task %q from state %q (expected suspended)", taskID, t.State)
 	}
 	t.State = "running"
 	if err := m.DB.UpsertTask(ctx, t); err != nil {
@@ -87,11 +93,14 @@ func (m *RuntimeManager) ResumeTask(ctx context.Context, taskID string) (store.T
 	return m.DB.GetTask(ctx, taskID)
 }
 
-// SuspendTask checkpoints task state and transitions back to "suspended".
+// SuspendTask checkpoints task state and transitions a running/suspended task back to "suspended".
 func (m *RuntimeManager) SuspendTask(ctx context.Context, taskID string, checkpoint map[string]any) (store.TaskRecord, error) {
 	t, err := m.DB.GetTask(ctx, taskID)
 	if err != nil {
 		return store.TaskRecord{}, err
+	}
+	if t.State != "running" && t.State != "suspended" {
+		return store.TaskRecord{}, fmt.Errorf("cannot suspend task %q from terminal state %q", taskID, t.State)
 	}
 	cj := t.CheckpointJSON
 	if checkpoint != nil {

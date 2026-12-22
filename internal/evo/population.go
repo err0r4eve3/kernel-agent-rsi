@@ -340,10 +340,14 @@ func (p *Population) Record(n Node) (accepted bool, reason string) {
 	return true, "accepted"
 }
 
-// evictAged removes old non-elite members from clusters (PyGlove Regularized Evolution).
+// evictAged removes old non-elite members from clusters (PyGlove Regularized Evolution)
+// and recomputes island statistics so ResetWeakIslands never resurrects evicted nodes.
 func (p *Population) evictAged() {
 	cutoff := p.seq - p.cfg.MaxPopulationAge
 	for _, isl := range p.islands {
+		isl.numPrograms = 0
+		isl.bestScore = math.Inf(-1)
+		isl.bestNode = nil
 		for sig, cl := range isl.clusters {
 			kept := cl.programs[:0]
 			for _, pr := range cl.programs {
@@ -353,8 +357,19 @@ func (p *Population) evictAged() {
 			}
 			if len(kept) == 0 {
 				delete(isl.clusters, sig)
-			} else {
-				cl.programs = kept
+				continue
+			}
+			cl.programs = kept
+			cl.score = math.Inf(-1)
+			for _, pr := range kept {
+				isl.numPrograms++
+				if pr.Objective > cl.score {
+					cl.score = pr.Objective
+				}
+				if isl.bestNode == nil || pr.Objective > isl.bestScore {
+					isl.bestScore = pr.Objective
+					isl.bestNode = pr
+				}
 			}
 		}
 	}
@@ -394,6 +409,9 @@ func (p *Population) ResetWeakIslands() int {
 
 // IslandTemperature exposes FunSearch's cyclic annealing schedule for islandID.
 func (p *Population) IslandTemperature(islandID int) float64 {
+	if islandID < 0 {
+		islandID = 0
+	}
 	isl := p.islands[islandID%len(p.islands)]
 	period := p.cfg.TempPeriod
 	rem := isl.numPrograms % period
@@ -409,6 +427,9 @@ func (p *Population) IslandTemperature(islandID int) float64 {
 func (p *Population) SamplePromptBatch(islandID, k int) []*Node {
 	if k <= 0 {
 		k = 2
+	}
+	if islandID < 0 {
+		islandID = 0
 	}
 	isl := p.islands[islandID%len(p.islands)]
 	if len(isl.clusters) == 0 {

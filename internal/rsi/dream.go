@@ -29,6 +29,12 @@ type DreamResult struct {
 	StagedNotes []string `json:"staged_notes"`
 }
 
+func oneLineField(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
 // DeterministicSynthesizer groups recent GAIN/REGRESSION/INCORRECT episodes by family
 // into compact, provenance-linked L1 notes with explicit YYYY-MM-DD verified dates.
 func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([]StagedNote, error) {
@@ -54,7 +60,7 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		var bodyLines []string
 		var gains, fails int
 		for _, ep := range eps {
-			srcLines = append(srcLines, "  - "+ep.ID)
+			srcLines = append(srcLines, "  - "+oneLineField(ep.ID))
 			v := ep.Verdict
 			if v == "" {
 				v = "UNKNOWN"
@@ -65,7 +71,7 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
 				fails++
 			}
-			bodyLines = append(bodyLines, fmt.Sprintf("- [%s] `%s`: %s", ep.ID, v, ep.Summary))
+			bodyLines = append(bodyLines, fmt.Sprintf("- [%s] `%s`: %s", oneLineField(ep.ID), v, oneLineField(ep.Summary)))
 		}
 		var sb strings.Builder
 		sb.WriteString("---\n")
@@ -76,7 +82,7 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n\n", fam, gains, fails))
 		sb.WriteString(strings.Join(bodyLines, "\n") + "\n")
 		out = append(out, StagedNote{
-			Slug:    "family-" + fam,
+			Slug:    "family-" + memory.SafeID(fam),
 			Content: sb.String(),
 		})
 	}
@@ -88,6 +94,9 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, error) {
 	if runID == "" {
 		runID = fmt.Sprintf("dream-%d", time.Now().UTC().UnixNano())
+	}
+	if !isSafeRunID(runID) {
+		return DreamResult{}, fmt.Errorf("invalid dream runID %q", runID)
 	}
 	if synth == nil {
 		synth = DeterministicSynthesizer
@@ -114,7 +123,8 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 	var diffParts []string
 	var stagedNames []string
 	for _, cand := range candidates {
-		name := strings.TrimSuffix(cand.Slug, ".md") + ".md"
+		slug := memory.SafeID(strings.TrimSuffix(cand.Slug, ".md"))
+		name := slug + ".md"
 		target := filepath.Join(notesDir, name)
 		if err := os.WriteFile(target, []byte(cand.Content), 0o644); err != nil {
 			return DreamResult{}, err

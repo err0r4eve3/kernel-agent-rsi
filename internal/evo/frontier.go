@@ -199,7 +199,7 @@ func NewBehaviorGrid() *BehaviorGrid {
 
 // Insert places node into coords if valid and strictly better than the current occupant.
 func (g *BehaviorGrid) Insert(node *Node, coords BehaviorCoords) bool {
-	if node == nil || !node.Valid || node.Regressed {
+	if node == nil || !node.Valid || node.Regressed || math.IsNaN(node.Objective) || math.IsInf(node.Objective, 0) {
 		return false
 	}
 	g.mu.Lock()
@@ -280,8 +280,11 @@ func ParetoFrontByCase(nodes []*Node) (front []*Node, perCaseBest map[int]*Node)
 func strictlyDominates(b, a map[int]float64) bool {
 	strictBetter := false
 	for cid, va := range a {
+		if math.IsNaN(va) {
+			return false
+		}
 		vb, ok := b[cid]
-		if !ok || vb < va {
+		if !ok || math.IsNaN(vb) || vb < va {
 			return false
 		}
 		if vb > va {
@@ -295,27 +298,33 @@ func strictlyDominates(b, a map[int]float64) bool {
 // J_beta = (1/beta) * log(mean(exp(beta * r_i))). As beta -> 0, it converges to the mean;
 // larger beta exponentially favors rare tail breakthroughs.
 func EntropicUtility(rewards []float64, beta float64) float64 {
-	if len(rewards) == 0 {
+	var finite []float64
+	for _, r := range rewards {
+		if !math.IsNaN(r) && !math.IsInf(r, 0) {
+			finite = append(finite, r)
+		}
+	}
+	if len(finite) == 0 {
 		return 0.0
 	}
 	if math.Abs(beta) < 1e-6 {
 		sum := 0.0
-		for _, r := range rewards {
+		for _, r := range finite {
 			sum += r
 		}
-		return sum / float64(len(rewards))
+		return sum / float64(len(finite))
 	}
-	maxScaled := beta * rewards[0]
-	for _, r := range rewards[1:] {
+	maxScaled := beta * finite[0]
+	for _, r := range finite[1:] {
 		if sr := beta * r; sr > maxScaled {
 			maxScaled = sr
 		}
 	}
 	sumExp := 0.0
-	for _, r := range rewards {
+	for _, r := range finite {
 		sumExp += math.Exp(beta*r - maxScaled)
 	}
-	return (maxScaled + math.Log(sumExp/float64(len(rewards)))) / beta
+	return (maxScaled + math.Log(sumExp/float64(len(finite)))) / beta
 }
 
 // EntropicPUCTScore combines TTT-Discover entropic utility with PUCT exploration bonus.

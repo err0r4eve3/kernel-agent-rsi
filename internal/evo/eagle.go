@@ -98,8 +98,8 @@ func (sc Scalarizer) ScalarObjective(objectives []float64) float64 {
 		// Ref: scalarized(v) = min_i(v_i / max(w_i, eps)) would invert preference; instead
 		// for maximization over non-negative gains with reference 0 we use the weighted linear
 		// projection adjusted by weighted worst shortfall from the ideal 1.0*max.
-		maxV := 0.0
-		for _, v := range objectives {
+		maxV := objectives[0]
+		for _, v := range objectives[1:] {
 			if v > maxV {
 				maxV = v
 			}
@@ -307,6 +307,9 @@ func (e *EagleOptimizer) Update(trialID, parentFlyID int, dna DNA, objective flo
 		return
 	}
 
+	if math.IsNaN(objective) || math.IsInf(objective, 0) {
+		return
+	}
 	if e.bestFly == nil || objective > e.bestFly.Objective {
 		bf := Firefly{
 			ID:           parentFlyID,

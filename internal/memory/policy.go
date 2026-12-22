@@ -81,10 +81,14 @@ func (s *Store) SetPolicy(p Policy) error {
 }
 
 // DreamOnlyNotes returns whether store policy restricts note authoring to dream passes.
+// Fails closed (returns true) when policy.json exists but cannot be read or parsed.
 func (s *Store) DreamOnlyNotes() bool {
 	p, err := s.Policy()
 	if err != nil {
-		return false
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		return true
 	}
 	return p.DreamOnlyNotes()
 }

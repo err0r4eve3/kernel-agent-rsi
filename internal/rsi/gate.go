@@ -301,8 +301,19 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	return rec, nil
 }
 
+// isSafeRunID rejects path separators and dot-traversal segments in run IDs and filenames.
+func isSafeRunID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	return !strings.ContainsAny(id, `/\`) && !strings.Contains(id, "..")
+}
+
 // Apply promotes a gate-PASSED staging run into live L1 notes, taking a backup for Rollback.
 func Apply(live *memory.Store, runID string) error {
+	if !isSafeRunID(runID) {
+		return fmt.Errorf("invalid runID %q", runID)
+	}
 	recPath := filepath.Join(live.Root, "gates", runID+".json")
 	b, err := os.ReadFile(recPath)
 	if err != nil {
@@ -316,7 +327,38 @@ func Apply(live *memory.Store, runID string) error {
 		return fmt.Errorf("refusing to apply run %q: gate did not pass (%v)", runID, rec.Reasons)
 	}
 
-	backupDir := filepath.Join(live.Root, "backups", runID, "notes")
+	// Verify staged files were not modified or added between Gate and Apply BEFORE taking a backup.
+	stagedNotesDir := filepath.Join(rec.StagingDir, "notes")
+	for name, wantHash := range rec.StagedHashes {
+		if !isSafeRunID(name) {
+			return fmt.Errorf("unsafe staged note name %q in gate receipt", name)
+		}
+		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, name))
+		if err != nil {
+			return fmt.Errorf("staged note %q missing after gate: %w", name, err)
+		}
+		if sha256Hex(nb) != wantHash {
+			return fmt.Errorf("staged note %q changed after gate passed; re-run rsi gate", name)
+		}
+	}
+	entries, err := os.ReadDir(stagedNotesDir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		if _, approved := rec.StagedHashes[ent.Name()]; !approved {
+			return fmt.Errorf("unapproved note %q added to staging after gate passed", ent.Name())
+		}
+	}
+
+	backupRoot := filepath.Join(live.Root, "backups", runID)
+	if _, err := os.Stat(backupRoot); err == nil {
+		return fmt.Errorf("backup %q already exists; refusing to overwrite original rollback snapshot", runID)
+	}
+	backupDir := filepath.Join(backupRoot, "notes")
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return err
 	}
@@ -332,41 +374,27 @@ func Apply(live *memory.Store, runID string) error {
 			return err
 		}
 	}
-	eb, _ := json.Marshal(existed)
-	_ = os.WriteFile(filepath.Join(live.Root, "backups", runID, "manifest.json"), eb, 0o644)
-
-	// Verify staged files were not modified between Gate and Apply.
-	stagedNotesDir := filepath.Join(rec.StagingDir, "notes")
-	for name, wantHash := range rec.StagedHashes {
-		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, name))
-		if err != nil {
-			return fmt.Errorf("staged note %q missing after gate: %w", name, err)
-		}
-		if sha256Hex(nb) != wantHash {
-			return fmt.Errorf("staged note %q changed after gate passed; re-run rsi gate", name)
-		}
-	}
-
-	// Apply staged notes via mandatory Rust memlint write gate.
-	entries, err := os.ReadDir(stagedNotesDir)
+	eb, err := json.Marshal(existed)
 	if err != nil {
 		return err
 	}
+	if err := os.WriteFile(filepath.Join(backupRoot, "manifest.json"), eb, 0o644); err != nil {
+		return err
+	}
+
+	// Apply staged notes via mandatory Rust memlint write gate.
 	var applied []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 			continue
 		}
-		if len(rec.StagedHashes) > 0 {
-			if _, approved := rec.StagedHashes[ent.Name()]; !approved {
-				return fmt.Errorf("unapproved note %q added to staging after gate passed", ent.Name())
-			}
-		}
 		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, ent.Name()))
 		if err != nil {
+			_ = Rollback(live, runID)
 			return err
 		}
 		if _, err := live.WriteNote(strings.TrimSuffix(ent.Name(), ".md"), string(nb), verify.MemoryLintConfig{StrictSources: rec.StrictSources}); err != nil {
+			_ = Rollback(live, runID)
 			return err
 		}
 		applied = append(applied, ent.Name())

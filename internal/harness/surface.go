@@ -114,12 +114,20 @@ func ApplyDiff(base, updates Tree, removals []string) Tree {
 	return next
 }
 
-// AlwaysOnText concatenates all always-on components in spec order.
+// AlwaysOnText concatenates all always-on components in spec order (normalizing keys).
 func AlwaysOnText(spec SurfaceSpec, tree Tree) string {
+	normed := make(Tree, len(tree))
+	for k, v := range tree {
+		if nk, err := NormalizeRel(k); err == nil {
+			normed[nk] = v
+		}
+	}
 	parts := make([]string, 0, len(spec.AlwaysOn))
 	for _, k := range spec.AlwaysOn {
-		if v := tree[k]; v != "" {
-			parts = append(parts, v)
+		if nk, err := NormalizeRel(k); err == nil {
+			if v := normed[nk]; v != "" {
+				parts = append(parts, v)
+			}
 		}
 	}
 	return strings.Join(parts, "\n\n")

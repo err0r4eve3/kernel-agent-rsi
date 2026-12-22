@@ -579,7 +579,11 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		if ep.Kind == "profile" {
 			continue
 		}
-		bdir := filepath.Join(st.Root, "episodes", "blobs", ep.ID)
+		blobsRoot := filepath.Join(st.Root, "episodes", "blobs")
+		bdir := filepath.Join(blobsRoot, memory.SafeID(ep.ID))
+		if rel, rerr := filepath.Rel(blobsRoot, bdir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
 		var before, after, diff string
 		var speedupPct, solScore, solDelta float64
 		if b, rerr := os.ReadFile(filepath.Join(bdir, "control.src")); rerr == nil {
@@ -590,7 +594,9 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		}
 		diff = ep.Diff
 		if diff == "" {
-			if b, rerr := os.ReadFile(filepath.Join(bdir, "diff.patch")); rerr == nil {
+			if b, rerr := os.ReadFile(filepath.Join(bdir, "change.diff")); rerr == nil {
+				diff = string(b)
+			} else if b, rerr := os.ReadFile(filepath.Join(bdir, "diff.patch")); rerr == nil {
 				diff = string(b)
 			}
 		}

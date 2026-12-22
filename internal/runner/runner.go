@@ -283,10 +283,10 @@ func Start(attemptDir string) (StatusResult, error) {
 	}
 
 	// SSH transport
-	if err := exec.Command("ssh", spec.SSHHost, "mkdir -p "+shellQuote(spec.RemoteDir)).Run(); err != nil {
+	if err := exec.Command("ssh", "--", spec.SSHHost, "mkdir -p "+shellQuote(spec.RemoteDir)+" && rm -f "+shellQuote(spec.RemoteDir+"/exit_code")+" "+shellQuote(spec.RemoteDir+"/exit_code.tmp")+" "+shellQuote(spec.RemoteDir+"/job.pid")).Run(); err != nil {
 		return StatusResult{}, err
 	}
-	if err := exec.Command("scp", "-r", filepath.Join(abs, "inputs")+"/.", spec.SSHHost+":"+spec.RemoteDir+"/").Run(); err != nil {
+	if err := exec.Command("scp", "-r", "--", filepath.Join(abs, "inputs")+"/.", spec.SSHHost+":"+shellQuote(spec.RemoteDir+"/")).Run(); err != nil {
 		return StatusResult{}, err
 	}
 	quoted := make([]string, len(spec.Command))
@@ -299,7 +299,7 @@ func Start(attemptDir string) (StatusResult, error) {
 	}
 	inner := prefix + strings.Join(quoted, " ") + "; echo $? > exit_code.tmp && mv exit_code.tmp exit_code"
 	remote := fmt.Sprintf("cd %s && nohup sh -c %s > job.log 2>&1 < /dev/null & echo $! > job.pid", shellQuote(spec.RemoteDir), shellQuote(inner))
-	if err := exec.Command("ssh", spec.SSHHost, remote).Run(); err != nil {
+	if err := exec.Command("ssh", "--", spec.SSHHost, remote).Run(); err != nil {
 		return StatusResult{}, err
 	}
 	return StatusResult{State: "RUNNING"}, nil

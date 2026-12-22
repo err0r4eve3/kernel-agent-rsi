@@ -179,6 +179,9 @@ func (d *DB) AdmitSlowFastPair(ctx context.Context, p SlowFastPair) (int64, bool
 	if !p.MonotoneAllShapes {
 		return 0, false, "not monotone across all shapes", nil
 	}
+	if p.LibEffPct < 0 || p.RooflineRho < 0 {
+		return 0, false, fmt.Sprintf("negative anti-poisoning metric rejected (lib_eff_pct=%.1f%% roofline_rho=%.2f)", p.LibEffPct, p.RooflineRho), nil
+	}
 	if p.LibEffPct > 0 || p.RooflineRho > 0 {
 		if p.LibEffPct < 105.0 {
 			return 0, false, fmt.Sprintf("lib_eff_pct %.1f%% < 105.0%%", p.LibEffPct), nil
@@ -419,7 +422,8 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 				ch := normalizeContentHash(content)
 				id := strings.TrimSpace(dl.ID)
 				if id == "" {
-					id = fmt.Sprintf("pb-%s-%s", section, ch[:10])
+					scopeTag := normalizeContentHash(scope)[:6]
+					id = fmt.Sprintf("pb-%s-%s-%s", scopeTag, section, ch[:10])
 				}
 				if _, err := conn.ExecContext(ctx, `
 					INSERT INTO playbook_bullets (
@@ -427,7 +431,6 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 					) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?)
 					ON CONFLICT(scope, section, content_hash) DO UPDATE SET
 						helpful_count = playbook_bullets.helpful_count + 1,
-						active = 1,
 						updated_at = excluded.updated_at`,
 					id, scope, section, content, ch, ts,
 				); err != nil {

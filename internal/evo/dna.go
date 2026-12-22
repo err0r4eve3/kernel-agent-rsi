@@ -160,7 +160,11 @@ func sampleSpecRandom(rng *rand.Rand, sp ParamSpec) any {
 		if hi <= lo {
 			return float64(lo)
 		}
-		return float64(lo + rng.Intn(hi-lo+1))
+		span := hi - lo + 1
+		if span <= 0 {
+			return float64(lo)
+		}
+		return float64(lo + rng.Intn(span))
 	case ParamFloat:
 		return sp.Min + rng.Float64()*(sp.Max-sp.Min)
 	case ParamOneOf:
@@ -172,10 +176,10 @@ func sampleSpecRandom(rng *rand.Rand, sp ParamSpec) any {
 }
 
 func sampleSpecUnit(u float64, sp ParamSpec) any {
-	if u < 0 {
+	if math.IsNaN(u) || u < 0 {
 		u = 0
 	}
-	if u >= 1 {
+	if u >= 1 || math.IsInf(u, 1) {
 		u = math.Nextafter(1.0, 0.0)
 	}
 	switch sp.Type {

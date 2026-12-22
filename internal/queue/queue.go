@@ -84,7 +84,11 @@ func (q *Queue) withLock(fn func(jobs *[]Job) error) error {
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 
 	var jobs []Job
-	if b, err := os.ReadFile(q.statePath()); err == nil {
+	b, err := os.ReadFile(q.statePath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read queue state: %w", err)
+	}
+	if err == nil {
 		if err := json.Unmarshal(b, &jobs); err != nil {
 			return fmt.Errorf("corrupt queue state: %w", err)
 		}
@@ -92,7 +96,7 @@ func (q *Queue) withLock(fn func(jobs *[]Job) error) error {
 	if err := fn(&jobs); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(jobs, "", "  ")
+	b, err = json.MarshalIndent(jobs, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -167,6 +171,9 @@ func (q *Queue) Tick() (StatusReport, error) {
 				j.State = StateFailed
 				j.ExitCode = st.ExitCode
 				j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			case "PREPARED":
+				j.State = StateFailed
+				j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			}
 		}
 
@@ -185,7 +192,9 @@ func (q *Queue) Tick() (StatusReport, error) {
 					j := &(*jobs)[i]
 					if j.State == StateQueued {
 						if _, err := runner.Start(j.AttemptDir); err != nil {
-							return err
+							j.State = StateFailed
+							j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+							continue
 						}
 						j.State = StateRunning
 						j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -223,12 +232,28 @@ func (q *Queue) Drain(timeout, poll time.Duration) (StatusReport, error) {
 }
 
 func (q *Queue) Status() (StatusReport, error) {
-	var rep StatusReport
-	err := q.withLock(func(jobs *[]Job) error {
-		rep = buildStatus(*jobs)
-		return nil
-	})
-	return rep, err
+	lockPath := filepath.Join(q.Dir, "queue.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return StatusReport{}, err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		return StatusReport{}, err
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+
+	var jobs []Job
+	b, err := os.ReadFile(q.statePath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return StatusReport{}, fmt.Errorf("read queue state: %w", err)
+	}
+	if err == nil {
+		if err := json.Unmarshal(b, &jobs); err != nil {
+			return StatusReport{}, fmt.Errorf("corrupt queue state: %w", err)
+		}
+	}
+	return buildStatus(jobs), nil
 }
 
 func (q *Queue) Cancel(jobID string) error {

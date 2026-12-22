@@ -145,13 +145,16 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 	regradeMap := map[string]string{}
 	if opts.OracleVersion != "" {
 		rp := filepath.Join(s.Root, "regrades", safeID(opts.OracleVersion)+".json")
-		if b, rerr := os.ReadFile(rp); rerr == nil {
-			var art RegradeArtifact
-			if jerr := json.Unmarshal(b, &art); jerr == nil {
-				for k, v := range art.NewVerdicts {
-					regradeMap[k] = v
-				}
-			}
+		b, rerr := os.ReadFile(rp)
+		if rerr != nil {
+			return RLVRExportSummary{}, fmt.Errorf("load regrade artifact %q: %w", opts.OracleVersion, rerr)
+		}
+		var art RegradeArtifact
+		if jerr := json.Unmarshal(b, &art); jerr != nil {
+			return RLVRExportSummary{}, fmt.Errorf("parse regrade artifact %q: %w", opts.OracleVersion, jerr)
+		}
+		for k, v := range art.NewVerdicts {
+			regradeMap[k] = v
 		}
 	}
 
@@ -378,11 +381,37 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		if ratio <= 0 || ratio >= 1 {
 			ratio = 0.2
 		}
-		for i := range recs {
-			key := strings.TrimSpace(recs[i].Parent)
-			if key == "" {
-				key = recs[i].GroupKey
+		// Build parent lookup to resolve multi-hop lineages to a single root.
+		parentByID := make(map[string]string, len(recs))
+		groupByID := make(map[string]string, len(recs))
+		for _, r := range recs {
+			parentByID[r.EpisodeID] = strings.TrimSpace(r.Parent)
+			groupByID[r.EpisodeID] = r.GroupKey
+		}
+		lineageRoot := func(r RLVRRecord) string {
+			cur := r.EpisodeID
+			seen := map[string]bool{}
+			for {
+				if seen[cur] {
+					break
+				}
+				seen[cur] = true
+				p := parentByID[cur]
+				if p == "" || p == "root" {
+					if g := groupByID[cur]; g != "" {
+						return g
+					}
+					return cur
+				}
+				if _, ok := parentByID[p]; !ok {
+					return p
+				}
+				cur = p
 			}
+			return cur
+		}
+		for i := range recs {
+			key := lineageRoot(recs[i])
 			h := fnv.New64a()
 			_, _ = h.Write([]byte(key))
 			bucket := float64(h.Sum64()%10000) / 10000.0

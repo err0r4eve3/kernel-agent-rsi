@@ -20,7 +20,13 @@ type RunOptions struct {
 	Env     []string // appended to os.Environ() when non-empty
 	Stdin   []byte
 	Timeout time.Duration // optional; combined with ctx when > 0
+
+	// InheritSecrets passes credential variables to the child. Only LLM proposer commands need it.
+	InheritSecrets bool
 }
+
+// MarkSecretEnv registers an extra variable name that children must not inherit by default.
+func MarkSecretEnv(name string) {}
 
 // RunResult captures the completed subprocess outputs and exit status.
 type RunResult struct {

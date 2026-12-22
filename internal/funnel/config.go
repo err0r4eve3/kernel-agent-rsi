@@ -1,6 +1,7 @@
 package funnel
 
 import (
+	"context"
 	"os"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -20,6 +21,8 @@ type CasePhysicsSpec struct {
 }
 
 type ScreenConfig struct {
+	// Ctx cancels the screen and every process it started; nil means context.Background().
+	Ctx            context.Context
 	ControlPath    string
 	CandidatePath  string
 	Cases          []int

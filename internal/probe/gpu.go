@@ -93,7 +93,7 @@ func (g *GPUProbe) Backend() string { return g.Config.Backend }
 
 // SupportsForeignProcs reports whether the backend can list foreign compute processes.
 func (g *GPUProbe) SupportsForeignProcs() bool {
-	return g.Config.Backend == "nvidia-smi" || g.Config.Backend == "rocm-smi"
+	return g.Config.Backend == "nvidia-smi" || g.Config.Backend == "rocm-smi" || g.Config.Backend == "mx-smi"
 }
 
 func (g *GPUProbe) timeout() time.Duration {
@@ -247,6 +247,9 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 		}
 	case "rocm-smi":
 		cmd = []string{"rocm-smi", "--showpids"}
+	case "mx-smi":
+		// Never pass -o CSV here: mx-smi -o only supports a 9-query whitelist that excludes --show-process.
+		cmd = []string{"mx-smi", "--show-process", "-i", strconv.Itoa(g.Config.DeviceIndex)}
 	default:
 		return 0, fmt.Errorf("%s does not support process listing", g.Config.Backend)
 	}
@@ -256,6 +259,9 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	}
 	if g.Config.Backend == "rocm-smi" {
 		return ParseRocmPids(string(res.Stdout), string(res.Stderr))
+	}
+	if g.Config.Backend == "mx-smi" {
+		return ParseMxSmiPids(string(res.Stdout), string(res.Stderr))
 	}
 	return CountPIDLines(string(res.Stdout)), nil
 }
@@ -280,6 +286,230 @@ func ParseRocmPids(stdout, stderr string) (int, error) {
 		return 0, fmt.Errorf("rocm-smi unavailable: %s", strings.TrimSpace(stderr))
 	}
 	return CountPIDLines(stdout), nil
+}
+
+var (
+	mxPidKVRe       = regexp.MustCompile(`(?i)\bpid\s*[:=]\s*(\d+)`)
+	mxVFCountRe     = regexp.MustCompile(`(?i)\b(?:vf\s*count|vfs?|num(?:ber)?\s+of\s+vfs?)\s*[:=]\s*(\d+)`)
+	mxOpModeValueRe = regexp.MustCompile(`(?i)\bop[-_\s]*mode\s*[:=]\s*([^\r\n]+)`)
+)
+
+// ParseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
+func ParseMxSmiPids(stdout, stderr string) (int, error) {
+	errLow := strings.ToLower(stderr)
+	if strings.Contains(errLow, "driver not initialized") ||
+		strings.Contains(errLow, "error:") ||
+		strings.Contains(errLow, "failed to") ||
+		strings.Contains(errLow, "unavailable") ||
+		strings.TrimSpace(stdout) == "" {
+		return 0, fmt.Errorf("mx-smi unavailable: %s", strings.TrimSpace(stderr))
+	}
+	outLow := strings.ToLower(stdout)
+	if strings.Contains(outLow, "no running process") ||
+		strings.Contains(outLow, "no process") ||
+		strings.Contains(outLow, "no active process") ||
+		strings.TrimSpace(outLow) == "none" {
+		return 0, nil
+	}
+	pids := make(map[int]struct{})
+	for _, m := range mxPidKVRe.FindAllStringSubmatch(stdout, -1) {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 {
+			pids[pid] = struct{}{}
+		}
+	}
+	if len(pids) > 0 {
+		return len(pids), nil
+	}
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "=") {
+			continue
+		}
+		low := strings.ToLower(line)
+		if strings.Contains(low, "pid") && (strings.Contains(low, "process") || strings.Contains(low, "gpu") || strings.Contains(low, "name")) {
+			continue
+		}
+		if strings.Contains(line, "|") {
+			cols := strings.Split(line, "|")
+			var vals []string
+			for _, c := range cols {
+				cv := strings.TrimSpace(c)
+				if cv != "" {
+					vals = append(vals, cv)
+				}
+			}
+			// Typical row: | GPU | PID | Type | Process Name | ...
+			if len(vals) >= 2 {
+				if pid, err := strconv.Atoi(vals[1]); err == nil && pid > 0 {
+					pids[pid] = struct{}{}
+					continue
+				}
+			}
+			if len(vals) >= 1 {
+				if pid, err := strconv.Atoi(vals[0]); err == nil && pid > 0 {
+					pids[pid] = struct{}{}
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(strings.ReplaceAll(line, ",", " "))
+		if len(fields) >= 2 {
+			// Skip leading GPU index (often 0) when second field is a positive PID.
+			if _, err0 := strconv.Atoi(fields[0]); err0 == nil {
+				if pid, err1 := strconv.Atoi(fields[1]); err1 == nil && pid > 0 {
+					pids[pid] = struct{}{}
+					continue
+				}
+			}
+		} else if len(fields) == 1 {
+			if pid, err := strconv.Atoi(fields[0]); err == nil && pid > 0 {
+				pids[pid] = struct{}{}
+			}
+		}
+	}
+	return len(pids), nil
+}
+
+// ParseMxSmiOpMode parses `mx-smi misc --show-op-mode -i <idx>` output.
+// Returns the raw mode label and whether the device is in maintenance mode (1 / Maintenance).
+func ParseMxSmiOpMode(stdout string) (string, bool) {
+	text := strings.TrimSpace(stdout)
+	if text == "" {
+		return "", false
+	}
+	mode := text
+	if m := mxOpModeValueRe.FindStringSubmatch(text); len(m) >= 2 {
+		mode = strings.TrimSpace(m[1])
+	}
+	low := strings.ToLower(mode)
+	if strings.Contains(low, "maintenance") {
+		return mode, true
+	}
+	if strings.Contains(low, "normal") {
+		return mode, false
+	}
+	if f := firstIntRe.FindString(mode); f != "" {
+		if n, err := strconv.Atoi(f); err == nil {
+			return mode, n == 1
+		}
+	}
+	return mode, false
+}
+
+// ParseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output.
+// Returns an empty string when the device is available/normal.
+func ParseMxSmiUnavailableReason(stdout string) string {
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "=") {
+			continue
+		}
+		val := line
+		if idx := strings.IndexAny(line, ":="); idx >= 0 {
+			val = strings.TrimSpace(line[idx+1:])
+		}
+		low := strings.ToLower(val)
+		if low == "" || low == "none" || low == "n/a" || low == "na" || low == "normal" ||
+			low == "available" || low == "0" || low == "no" || low == "ok" ||
+			strings.Contains(low, "not support") {
+			continue
+		}
+		return val
+	}
+	return ""
+}
+
+// ParseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode -i <idx>` shows active sGPU slicing.
+func ParseMxSmiSGPUSliced(stdout string) bool {
+	low := strings.ToLower(strings.TrimSpace(stdout))
+	if low == "" || strings.Contains(low, "not support") || strings.Contains(low, "disabled") ||
+		strings.Contains(low, "not enabled") || strings.Contains(low, "no sgpu") ||
+		strings.Contains(low, "mode: off") || strings.Contains(low, "mode=off") ||
+		strings.Contains(low, "mode: none") || strings.Contains(low, "mode=none") {
+		return false
+	}
+	if strings.Contains(low, "best effort") || strings.Contains(low, "fixed share") ||
+		strings.Contains(low, "burst share") || strings.Contains(low, "enabled") {
+		return true
+	}
+	for _, line := range strings.Split(low, "\n") {
+		if idx := strings.IndexAny(line, ":="); idx >= 0 && strings.Contains(line[:idx], "mode") {
+			val := strings.TrimSpace(line[idx+1:])
+			if val == "" || val == "0" || val == "off" || val == "none" || val == "disabled" {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ParseMxSmiSRIOVActive reports whether `mx-smi vm --show-vf -i <idx>` shows active SR-IOV virtual functions.
+func ParseMxSmiSRIOVActive(stdout string) bool {
+	low := strings.ToLower(strings.TrimSpace(stdout))
+	if low == "" || strings.Contains(low, "not support") || strings.Contains(low, "no vf") ||
+		strings.Contains(low, "disabled") || strings.Contains(low, "none") {
+		return false
+	}
+	if m := mxVFCountRe.FindStringSubmatch(stdout); len(m) >= 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			return n > 0
+		}
+	}
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		ll := strings.ToLower(line)
+		if strings.HasPrefix(ll, "vf") && strings.Contains(line, ":") {
+			return true
+		}
+		if strings.Contains(line, "|") && strings.Contains(ll, "vf") && !strings.Contains(ll, "vf count") && !strings.Contains(ll, "vf id") {
+			return true
+		}
+	}
+	return false
+}
+
+// MxSmiExclusiveStatus summarizes read-only exclusive-use checks for a MetaX GPU.
+type MxSmiExclusiveStatus struct {
+	OpMode            string
+	Maintenance       bool
+	UnavailableReason string
+	SGPUSliced        bool
+	SRIOVActive       bool
+	MissingChecks     []string
+}
+
+// CheckMxSmiExclusive runs the read-only mx-smi exclusive-use checks without mutating DPM/power or killing processes.
+func (g *GPUProbe) CheckMxSmiExclusive(ctx context.Context) MxSmiExclusiveStatus {
+	var st MxSmiExclusiveStatus
+	dev := strconv.Itoa(g.Config.DeviceIndex)
+	run := func(name string, args ...string) (string, bool) {
+		res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: append([]string{"mx-smi"}, args...), Timeout: g.timeout()})
+		out := string(res.Stdout)
+		combined := strings.ToLower(out + "\n" + string(res.Stderr))
+		if err != nil {
+			if strings.Contains(combined, "not support") || strings.Contains(combined, "unknown") {
+				return "", true
+			}
+			st.MissingChecks = append(st.MissingChecks, name)
+			return "", false
+		}
+		return out, true
+	}
+
+	if out, ok := run("mx_op_mode", "misc", "--show-op-mode", "-i", dev); ok {
+		st.OpMode, st.Maintenance = ParseMxSmiOpMode(out)
+	}
+	if out, ok := run("mx_unavailable_reason", "--show-unavailable-reason", "-i", dev); ok {
+		st.UnavailableReason = ParseMxSmiUnavailableReason(out)
+	}
+	if out, ok := run("mx_sgpu_mode", "sgpu", "--show-mode", "-i", dev); ok {
+		st.SGPUSliced = ParseMxSmiSGPUSliced(out)
+	}
+	if out, ok := run("mx_sriov_vf", "vm", "--show-vf", "-i", dev); ok {
+		st.SRIOVActive = ParseMxSmiSRIOVActive(out)
+	}
+	return st
 }
 
 // CountPIDLines counts output lines whose first field is a decimal PID.
@@ -331,6 +561,42 @@ func (g *GPUProbe) Check(ctx context.Context) Report {
 				rep.Status = StatusFail
 				rep.Reasons = append(rep.Reasons, fmt.Sprintf("foreign_compute_procs=%d > max_foreign_procs=%d", n, maxForeign))
 			}
+		}
+	}
+
+	if g.Config.Backend == "mx-smi" {
+		ex := g.CheckMxSmiExclusive(ctx)
+		if ex.OpMode != "" {
+			rep.Metrics["mx_op_mode"] = ex.OpMode
+		}
+		rep.Metrics["mx_sgpu_sliced"] = ex.SGPUSliced
+		rep.Metrics["mx_sriov_active"] = ex.SRIOVActive
+		if ex.UnavailableReason != "" {
+			rep.Metrics["mx_unavailable_reason"] = ex.UnavailableReason
+		}
+		if ex.Maintenance {
+			rep.Status = StatusFail
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("mx-smi op-mode in maintenance: %s", ex.OpMode))
+		}
+		if ex.UnavailableReason != "" {
+			rep.Status = StatusFail
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("mx-smi device unavailable: %s", ex.UnavailableReason))
+		}
+		if ex.SGPUSliced {
+			rep.Status = StatusFail
+			rep.Reasons = append(rep.Reasons, "mx-smi sGPU slicing is active (device not exclusive)")
+		}
+		if ex.SRIOVActive {
+			rep.Status = StatusFail
+			rep.Reasons = append(rep.Reasons, "mx-smi SR-IOV VF is active (device not exclusive)")
+		}
+		if len(ex.MissingChecks) > 0 {
+			rep.Coverage = CoveragePartial
+			rep.MissingDimensions = append(rep.MissingDimensions, ex.MissingChecks...)
+			if rep.Status == StatusPass {
+				rep.Status = StatusWarn
+			}
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("mx-smi auxiliary checks unavailable: %s", strings.Join(ex.MissingChecks, ", ")))
 		}
 	}
 

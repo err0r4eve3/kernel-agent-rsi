@@ -12,14 +12,17 @@ build:
 
 test: build
 	cargo test --workspace
-	CGO_ENABLED=0 go test ./...
+	CGO_ENABLED=0 go test -timeout 120s ./...
 
 test-race: build
-	go test -race ./internal/...
+	go test -race -timeout 120s ./internal/...
 
 check: build
 	./scripts/arch_lint.sh
+	./scripts/arch_lint.sh --selftest
 	./scripts/real_boundary_audit.sh
+	./scripts/real_boundary_audit.sh --selftest
+	CGO_ENABLED=0 go vet ./...
 	./$(RUST_BIN) selftest > /dev/null
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .

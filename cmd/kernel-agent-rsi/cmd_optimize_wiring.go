@@ -80,7 +80,7 @@ func mergeAgentFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags m
 		v := o.autoDay0Tune
 		ocfg.AutoDay0Tune = &v
 	}
-	if setFlags["day0-max-trials"] || ocfg.Day0MaxTrials == 0 {
+	if o.useFlag(setFlags, "day0-max-trials", "day0_max_trials") {
 		ocfg.Day0MaxTrials = o.day0MaxTrials
 	}
 	if o.useFlag(setFlags, "t1-prune-pct", "t1_prune_max_regression_pct") {

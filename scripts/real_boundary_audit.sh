@@ -60,16 +60,30 @@ run_audit() {
   c2_bad=0
   c2_checked=0
   if [ -x "$verify_bin" ]; then
-    for cu in "$root"/examples/cuda_*/*kernel*.cu "$root"/examples/cuda_*/*candidate*.cu; do
+    for cu in "$root"/examples/*/*.cu "$root"/examples/*/*.c; do
       [ -f "$cu" ] || continue
       base=$(basename -- "$cu")
       case "$base" in
-        *harness*|*ref*|*bench*|*check*) continue ;;
+        *harness*|*ref*|*bench*|*check*|*broken*) continue ;;
       esac
       c2_checked=$((c2_checked + 1))
       out=$("$verify_bin" lint kernel "$cu" 2>&1 || true)
       if ! printf '%s\n' "$out" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
         echo "FAIL [C2 t0-lint] ${cu#$root/}: failed karsi-verify lint kernel"
+        c2_bad=$((c2_bad + 1))
+      fi
+    done
+    triton_policy="$root/examples/flashinfer_trace_adapter/lint-policy.triton.json"
+    for py in "$root"/examples/flashinfer_trace_adapter/candidates/*.py; do
+      [ -f "$py" ] || continue
+      c2_checked=$((c2_checked + 1))
+      if [ -f "$triton_policy" ]; then
+        out=$("$verify_bin" lint kernel --policy "$triton_policy" "$py" 2>&1 || true)
+      else
+        out=$("$verify_bin" lint kernel "$py" 2>&1 || true)
+      fi
+      if ! printf '%s\n' "$out" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
+        echo "FAIL [C2 t0-lint] ${py#$root/}: failed karsi-verify lint kernel"
         c2_bad=$((c2_bad + 1))
       fi
     done
@@ -86,7 +100,7 @@ run_audit() {
   # Check 3: core verification APIs must have >=1 non-test production caller.
   c3_bad=0
   c3_checked=0
-  for sym in ZooAudit CheckEnvironment ParseNCU; do
+  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads; do
     # Only enforce if the symbol is defined in internal/ or cmd/ non-test Go code.
     def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
     [ -n "$def_files" ] || continue
@@ -182,7 +196,9 @@ run_selftest() {
   bad_root="$tmp/bad"
   mkdir -p "$bad_root/examples/flash_mla_playbook" \
            "$bad_root/examples/cuda_adapter" \
+           "$bad_root/examples/maca_adapter" \
            "$bad_root/internal/verify" \
+           "$bad_root/internal/adapter" \
            "$bad_root/cmd/app" \
            "$bad_root/specs/archive"
 
@@ -190,9 +206,14 @@ run_selftest() {
   printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$bad_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
   # Bad C2: parent_kernel.cu using fopen( (tonight's real KP09 issue)
   printf '#include <stdio.h>\n__global__ void k() {}\nint helper() { FILE *f = fopen("ref.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/cuda_adapter/parent_kernel.cu"
+  # Bad C2 (expanded): non-cuda_* example using fopen( (KP09)
+  printf '#include <stdio.h>\n__global__ void mla() {}\nint bad_io() { FILE *f = fopen("kv.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/maca_adapter/parent_mla.cu"
   # Bad C3: ZooAudit defined, called only in *_test.go (tonight's real issue)
   printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$bad_root/internal/verify/client.go"
   printf 'package verify\nfunc TestZoo() { var c Client; c.ZooAudit() }\n' > "$bad_root/internal/verify/client_test.go"
+  # Bad C3 (expanded): CheckHostGuard defined, called only in *_test.go
+  printf 'package adapter\nfunc CheckHostGuard() {}\n' > "$bad_root/internal/adapter/host_guard.go"
+  printf 'package adapter\nfunc TestHG() { CheckHostGuard() }\n' > "$bad_root/internal/adapter/host_guard_test.go"
   # Bad C4: go.mod requires modernc.org/sqlite while spec claims 零外部依赖
   printf 'module demo\n\ngo 1.26.0\n\nrequire (\n\tmodernc.org/sqlite v1.64.0\n)\n' > "$bad_root/go.mod"
   printf '# Demo\n\n## 约束\n- 保持零外部依赖。\n' > "$bad_root/specs/2026-12-22-a.md"
@@ -201,7 +222,7 @@ run_selftest() {
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller]" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"
@@ -209,11 +230,13 @@ run_selftest() {
     fi
   done
   if [ -n "$VERIFY_BIN_OVERRIDE" ]; then
-    if ! printf '%s\n' "$bad_out" | grep -qF "FAIL [C2 t0-lint]"; then
-      echo "SELFTEST FAIL: expected 'FAIL [C2 t0-lint]'"
-      echo "$bad_out"
-      st_fail=1
-    fi
+    for m in "FAIL [C2 t0-lint] examples/cuda_adapter/parent_kernel.cu" "FAIL [C2 t0-lint] examples/maca_adapter/parent_mla.cu"; do
+      if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
+        echo "SELFTEST FAIL: expected '$m'"
+        echo "$bad_out"
+        st_fail=1
+      fi
+    done
   fi
 
   # Good fixture: all 4 checks must pass with 0 fails and 0 warns.

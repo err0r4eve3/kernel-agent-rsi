@@ -24,6 +24,7 @@ const (
 type RunConfig struct {
 	Backend      string
 	ProfilerBin  string
+	WorkDir      string
 	ParseFile    string
 	ArchSpecPath string
 	ArchSpec     *verify.ArchSpec

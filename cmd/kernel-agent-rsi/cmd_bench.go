@@ -45,7 +45,7 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)

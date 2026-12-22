@@ -100,3 +100,140 @@ func TestLivenessProbeLocal(t *testing.T) {
 		t.Fatalf("expected SUCCEEDED(0), got %+v err=%v", st, err)
 	}
 }
+
+func TestMxSmiExclusiveParsers(t *testing.T) {
+	if n, err := ParseMxSmiPids("No running processes found\n", ""); err != nil || n != 0 {
+		t.Fatalf("expected 0 pids, got %d err=%v", n, err)
+	}
+	if _, err := ParseMxSmiPids("", "ERROR: driver not initialized"); err == nil {
+		t.Fatalf("expected error on driver failure")
+	}
+	table := "+-----+-------+------+--------------+\n| GPU | PID   | Type | Process Name |\n+-----+-------+------+--------------+\n| 0   | 43210 | C    | python3      |\n| 0   | 43211 | C    | bench        |\n+-----+-------+------+--------------+\n"
+	if n, err := ParseMxSmiPids(table, ""); err != nil || n != 2 {
+		t.Fatalf("expected 2 unique pids from table, got %d err=%v", n, err)
+	}
+	if n, err := ParseMxSmiPids("GPU 0 PID: 12345\nGPU 0 PID: 12345\n", ""); err != nil || n != 1 {
+		t.Fatalf("expected 1 deduped pid, got %d err=%v", n, err)
+	}
+	if mode, maint := ParseMxSmiOpMode("Op-Mode: 0 (Normal)\n"); maint || mode == "" {
+		t.Fatalf("expected normal op-mode, got mode=%q maint=%v", mode, maint)
+	}
+	if _, maint := ParseMxSmiOpMode("Op-Mode: 1 (Maintenance)\n"); !maint {
+		t.Fatalf("expected maintenance op-mode")
+	}
+	if r := ParseMxSmiUnavailableReason("Unavailable Reason: None\n"); r != "" {
+		t.Fatalf("expected empty unavailable reason, got %q", r)
+	}
+	if r := ParseMxSmiUnavailableReason("Unavailable Reason: ECC Error\n"); r != "ECC Error" {
+		t.Fatalf("expected ECC Error, got %q", r)
+	}
+	if ParseMxSmiSGPUSliced("sGPU Mode: Disabled\n") {
+		t.Fatalf("expected sGPU disabled")
+	}
+	if !ParseMxSmiSGPUSliced("sGPU Mode: Fixed Share\n") {
+		t.Fatalf("expected sGPU slicing active")
+	}
+	if ParseMxSmiSRIOVActive("VF Count: 0\n") {
+		t.Fatalf("expected no active VF")
+	}
+	if !ParseMxSmiSRIOVActive("VF Count: 2\n") {
+		t.Fatalf("expected active VF")
+	}
+}
+
+func TestGPUProbeMxSmiExclusiveGate(t *testing.T) {
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+case "$*" in
+  *"--show-process"*)
+    if [ "${MOCK_MX_PID:-0}" = "1" ]; then
+      printf '| GPU | PID | Type | Process |\n| 0 | 43210 | C | python |\n'
+    else
+      printf 'No running processes found\n'
+    fi
+    ;;
+  *"--show-op-mode"*)
+    if [ "${MOCK_MX_MAINT:-0}" = "1" ]; then
+      printf 'Op-Mode: 1 (Maintenance)\n'
+    else
+      printf 'Op-Mode: 0 (Normal)\n'
+    fi
+    ;;
+  *"--show-unavailable-reason"*)
+    printf 'Unavailable Reason: None\n'
+    ;;
+  *"sgpu --show-mode"*)
+    if [ "${MOCK_MX_SGPU:-0}" = "1" ]; then
+      printf 'sGPU Mode: Fixed Share\n'
+    else
+      printf 'sGPU Mode: Disabled\n'
+    fi
+    ;;
+  *"vm --show-vf"*)
+    if [ "${MOCK_MX_VF:-0}" = "1" ]; then
+      printf 'VF Count: 2\n'
+    else
+      printf 'VF Count: 0\n'
+    fi
+    ;;
+  *"--show-usage"*)
+    printf 'GPU Usage: 0%%\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "mx-smi"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	gp, err := NewGPUProbe(GPUConfig{Backend: "mx-smi", DeviceIndex: 0, MaxUtilPct: 10})
+	if err != nil {
+		t.Fatalf("NewGPUProbe: %v", err)
+	}
+	if !gp.SupportsForeignProcs() {
+		t.Fatalf("expected mx-smi SupportsForeignProcs=true")
+	}
+
+	// Clean idle card -> Pass + Complete.
+	rep := gp.Check(context.Background())
+	if rep.Status != StatusPass || rep.Coverage != CoverageComplete {
+		t.Fatalf("expected clean mx-smi pass+complete, got %+v", rep)
+	}
+	if rep.Metrics["foreign_compute_procs"] != 0 {
+		t.Fatalf("expected 0 foreign procs, got %+v", rep.Metrics)
+	}
+
+	// Foreign process -> Fail.
+	t.Setenv("MOCK_MX_PID", "1")
+	rep = gp.Check(context.Background())
+	if rep.Status != StatusFail || rep.Metrics["foreign_compute_procs"] != 1 {
+		t.Fatalf("expected fail with foreign_compute_procs=1, got %+v", rep)
+	}
+	t.Setenv("MOCK_MX_PID", "0")
+
+	// Maintenance op-mode -> Fail.
+	t.Setenv("MOCK_MX_MAINT", "1")
+	rep = gp.Check(context.Background())
+	if rep.Status != StatusFail {
+		t.Fatalf("expected fail on maintenance op-mode, got %+v", rep)
+	}
+	t.Setenv("MOCK_MX_MAINT", "0")
+
+	// sGPU slicing -> Fail.
+	t.Setenv("MOCK_MX_SGPU", "1")
+	rep = gp.Check(context.Background())
+	if rep.Status != StatusFail {
+		t.Fatalf("expected fail on active sGPU slicing, got %+v", rep)
+	}
+	t.Setenv("MOCK_MX_SGPU", "0")
+
+	// SR-IOV VF active -> Fail.
+	t.Setenv("MOCK_MX_VF", "1")
+	rep = gp.Check(context.Background())
+	if rep.Status != StatusFail {
+		t.Fatalf("expected fail on active SR-IOV VF, got %+v", rep)
+	}
+}

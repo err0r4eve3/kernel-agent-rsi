@@ -43,6 +43,10 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"fnuz exponent bias dp-attention", "flash-mla-split-kv-lse"},
 		{"mtreg streg shared_memeory_occupancy STALL_001", "maca-xcore-occupancy-and-stalls"},
 		{"TRAP_06 mcMalloc interleave4 block_m=8", "maca-porting-traps-and-dsl"},
+		{"half128_skip k_scale butterfly-shuffle H_idx", "zoo-sparse-attention-dsa"},
+		{"656B empty-split lse=-inf swizzle", "flash-mla-split-kv-lse"},
+		{"ETAP symmetric 16x16 MACA disable", "flash-mla-etap-and-anti-cheat"},
+		{"TRAP_09 swizzle_bytes KP26 FlagTree", "maca-porting-traps-and-dsl"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)

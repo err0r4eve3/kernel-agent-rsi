@@ -62,6 +62,12 @@
     "internal/adapter/resident.go",
     "internal/runner/runner.go"
   ],
+  "exec_allowlist": [
+    "internal/proc",
+    "internal/verify",
+    "internal/adapter/resident.go",
+    "internal/runner/runner.go"
+  ],
   "spec_rules": {
     "require_design_matrix": true,
     "max_active_specs": 2,

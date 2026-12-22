@@ -228,19 +228,19 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 	if setFlags["strategy"] || ocfg.Strategy == "" {
 		ocfg.Strategy = search.Strategy(o.strategy)
 	}
-	if setFlags["budget"] || ocfg.Budget == 0 {
+	if o.useFlag(setFlags, "budget", "budget") {
 		ocfg.Budget = o.budget
 	}
-	if setFlags["max-repairs"] || ocfg.MaxRepairAttempts == 0 {
+	if o.useFlag(setFlags, "max-repairs", "max_repair_attempts") {
 		ocfg.MaxRepairAttempts = o.maxRepairs
 	}
 	if setFlags["prefetch"] || ocfg.PrefetchDepth == 0 {
 		ocfg.PrefetchDepth = o.prefetch
 	}
-	if setFlags["batch-size"] || ocfg.BatchSize == 0 {
+	if o.useFlag(setFlags, "batch-size", "batch_size") {
 		ocfg.BatchSize = o.batchSize
 	}
-	if setFlags["max-brief-bytes"] || ocfg.MaxBriefBytes == 0 {
+	if o.useFlag(setFlags, "max-brief-bytes", "max_brief_bytes") {
 		ocfg.MaxBriefBytes = o.maxBriefBytes
 	}
 	if setFlags["output-dir"] || ocfg.OutputDir == "" {
@@ -273,11 +273,13 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 
 // mergeRuntimeFlags applies timing, lint policy and orchestration flags.
 func mergeRuntimeFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags map[string]bool) error {
-	ocfg.SkipT0 = ocfg.SkipT0 || o.skipT0
+	if setFlags["skip-t0"] {
+		ocfg.SkipT0 = o.skipT0
+	}
 	if setFlags["timing-mode"] || ocfg.TimingMode == "" {
 		ocfg.TimingMode = o.timingMode
 	}
-	if setFlags["flush-bytes"] || ocfg.FlushBytes == 0 {
+	if o.useFlag(setFlags, "flush-bytes", "flush_bytes") {
 		ocfg.FlushBytes = o.flushBytes
 	}
 	if o.lintPolicyPath != "" {

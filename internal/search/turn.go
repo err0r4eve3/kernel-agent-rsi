@@ -10,7 +10,7 @@ import (
 
 const (
 	maxParentDiffBytes  = 1200
-	maxRepairDiffBytes  = 3000
+	maxRepairDiffBytes  = 8000
 	parentDiffContext   = 3
 	maxFeedbackLogItems = 64
 	maxFeedbackResults  = 3

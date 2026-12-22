@@ -113,3 +113,33 @@ func TestLintRejectionNamesTheRuleAndIsRepaired(t *testing.T) {
 		t.Fatalf("expected T0LintRejects=1, got %d", sum.Telemetry.T0LintRejects)
 	}
 }
+
+func TestRepairKeepsAnchorsForLargeTritonKernel(t *testing.T) {
+	parent := "import torch\nclass Model:\n    def forward(self, x):\n        return x\n"
+	var sb strings.Builder
+	sb.WriteString("import torch\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef big_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr):\n")
+	for i := 0; i < 55; i++ {
+		sb.WriteString("    acc = tl.load(x_ptr + tl.arange(0, BLOCK), mask=tl.arange(0, BLOCK) < N, other=0.0)\n")
+	}
+	sb.WriteString("    tl.store(out_ptr + tl.arange(0, BLOCK), acc)\n\nclass Model:\n    def forward(self, x):\n        return big_kernel_broken_tail(x)\n")
+	broken := sb.String()
+	if len(broken) < 4600 {
+		t.Fatalf("test kernel should be >=4600 bytes, got %d", len(broken))
+	}
+	s := NewPrefixSessionWithOptions("sys", parent, 0, 8, true)
+	turn := s.Prepare(DeltaInput{ParentID: "root", RepairAttempt: 1, BrokenSource: broken, DiagnosticTrace: "NameError: big_kernel_broken_tail"}, parent, nil)
+	if !strings.Contains(turn.Delta, "big_kernel_broken_tail(x)") {
+		t.Fatalf("tail of large Triton kernel was truncated in repair prompt")
+	}
+	foundTailAnchor := false
+	for _, row := range strings.Split(turn.Delta, "\n") {
+		if anchor, text, ok := strings.Cut(row, "| "); ok && strings.Contains(text, "big_kernel_broken_tail(x)") {
+			if ln, hash, err := patch.ParseHashlineAnchor(anchor); err == nil && ln > 55 && hash != "" {
+				foundTailAnchor = true
+			}
+		}
+	}
+	if !foundTailAnchor {
+		t.Fatalf("expected usable LINE#HASH anchor for tail line of 4KB+ Triton kernel")
+	}
+}

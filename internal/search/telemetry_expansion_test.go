@@ -1,6 +1,9 @@
 package search
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -71,8 +74,29 @@ func TestTelemetryAggregationForReasoningAndTruncations(t *testing.T) {
 }
 
 func TestPurePyTorchControlBootstrapPrefixLength(t *testing.T) {
-	const hint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
-	if len(strings.TrimSpace(hint)) > 300 {
-		t.Fatalf("bootstrap hint too long: %d bytes", len(hint))
+	if len(strings.TrimSpace(purePyTorchBootstrapHint)) > 300 {
+		t.Fatalf("bootstrap hint too long: %d bytes", len(purePyTorchBootstrapHint))
+	}
+	// Regression: BuildImmutablePrefix fills up to 2400 bytes when profile + KB are present;
+	// Kernel Bootstrap must still be appended rather than silently dropped.
+	tmp := t.TempDir()
+	ctrl := filepath.Join(tmp, "ctrl.py")
+	src := "import torch\nimport torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x):\n        return x\n"
+	if err := os.WriteFile(ctrl, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longProfile := strings.Repeat("case 1: median 120.0us warm, 100 GB/s (10% of 960 GB/s peak)\n", 40)
+	r, err := newOptimizeRun(context.Background(), OptimizeConfig{
+		ControlPath:    ctrl,
+		Cases:          []int{1},
+		OutputDir:      filepath.Join(tmp, "out"),
+		ProfileSummary: longProfile,
+		Proposer:       &MockProposer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.staticPrefix, "## Kernel Bootstrap") {
+		t.Fatalf("expected Kernel Bootstrap hint even with full 2400-byte immutable prefix (len=%d)", len(r.staticPrefix))
 	}
 }

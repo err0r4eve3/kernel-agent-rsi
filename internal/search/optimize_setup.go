@@ -19,6 +19,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+const purePyTorchBootstrapHint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
+
 // newOptimizeRun applies defaults, loads or creates the search state, and wires every collaborator.
 func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	runStart := time.Now()
@@ -55,10 +57,7 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.applyProposerOptions()
 	r.staticPrefix = brief.BuildImmutablePrefix(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, r.headroomLines, 2400)
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
-		const hint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
-		if len(r.staticPrefix)+len(hint) <= 2600 {
-			r.staticPrefix += hint
-		}
+		r.staticPrefix += purePyTorchBootstrapHint
 	}
 	r.initMode()
 	r.initSessions()

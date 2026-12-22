@@ -241,13 +241,17 @@ func (a *Archive) rebuildDerived() {
 // code. A file that cannot be read may come back, so its candidate stays as it is; missing lists the
 // errors of those that a search could still build on.
 func (a *Archive) dropStaleSources(keep func(source string)) (dropped int, missing []string) {
+	specialist := make(map[*Candidate]bool, len(a.PerCaseBest))
+	for _, c := range a.PerCaseBest {
+		specialist[c] = true
+	}
 	for _, c := range a.All {
 		if c.ID == "root" || c.SourceHash == "" || c.StaleSource != "" {
 			continue
 		}
 		b, err := os.ReadFile(c.SourcePath)
 		if err != nil {
-			if c.Valid || c.Staged {
+			if c.Valid || c.Staged || specialist[c] {
 				missing = append(missing, err.Error())
 			}
 			continue

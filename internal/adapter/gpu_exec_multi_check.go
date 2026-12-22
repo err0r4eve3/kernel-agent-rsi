@@ -73,7 +73,7 @@ func (r *multiRun) reject(cid int, stage, diag string) {
 // check verifies uncached cases (one check_multi_cmd subprocess if configured).
 func (r *multiRun) check() error {
 	if usesVar(r.spec.CheckMultiCmd, "oracle_out") {
-		return infraf("adapter spec: check_multi_cmd cannot use {oracle_out}; write {oracle_dir}/case_<case>_seed_<seed>.oracle.json")
+		return setupf("adapter spec: check_multi_cmd cannot use {oracle_out}; write {oracle_dir}/case_<case>_seed_<seed>.oracle.json")
 	}
 	if len(r.uncached) == 0 || (len(r.spec.CheckMultiCmd) == 0 && len(r.spec.CheckCmd) == 0) {
 		return nil

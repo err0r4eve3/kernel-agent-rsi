@@ -29,7 +29,7 @@ func (r *Runner) Fingerprint() (string, error) {
 	if ok {
 		harness, err := HarnessDigest(spec.HarnessFiles, filepath.Dir(specPath))
 		if err != nil {
-			return "", infraf("%w", err)
+			return "", setupf("%w", err)
 		}
 		parts = append(parts, harness)
 	}

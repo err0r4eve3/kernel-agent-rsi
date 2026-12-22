@@ -64,7 +64,7 @@ func (w *ResidentWorker) ensureLocked() error {
 		return nil
 	}
 	if len(w.Cmd) == 0 {
-		return infraf("resident worker Cmd is empty")
+		return setupf("resident worker Cmd is empty")
 	}
 	cmd := exec.Command(w.Cmd[0], w.Cmd[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -80,7 +80,7 @@ func (w *ResidentWorker) ensureLocked() error {
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return infraf("start resident worker: %w", err)
+		return startf("resident worker", err)
 	}
 	w.proc = cmd
 	w.stdin = stdin
@@ -138,8 +138,8 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	if !resp.OK || resp.Result == nil {
 		return MeasureResult{}, fmt.Errorf("resident worker error: %s", resp.Error)
 	}
-	if resp.Result.ErrorStage == infraStage {
-		return MeasureResult{}, infraf("%s", resp.Result.CheckStderr)
+	if err := replyFault(resp.Result.ErrorStage, resp.Result.CheckStderr); err != nil {
+		return MeasureResult{}, err
 	}
 	return *resp.Result, nil
 }
@@ -178,8 +178,8 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		if cerr != nil {
 			continue
 		}
-		if v.ErrorStage == infraStage {
-			return nil, infraf("%s", v.CheckStderr)
+		if err := replyFault(v.ErrorStage, v.CheckStderr); err != nil {
+			return nil, err
 		}
 		if v.SourceSHA256 == "" {
 			v.SourceSHA256 = sha

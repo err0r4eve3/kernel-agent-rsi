@@ -178,8 +178,13 @@ func TestMissingExecutablesAreInfra(t *testing.T) {
 func TestInfraCrossesBridgeProcess(t *testing.T) {
 	f := newFixture(t, map[string]any{"check_cmd": []string{"/nonexistent/checker"}})
 	_, err := f.runner(t).Preflight(MeasureRequest{SourcePath: f.src, Mode: "public"})
-	if !errors.Is(err, ErrInfra) {
-		t.Fatalf("want ErrInfra, got %v", err)
+	if !errors.Is(err, ErrInfra) || !errors.Is(err, ErrSetup) {
+		t.Fatalf("a missing checker is a setup fault, got %v", err)
+	}
+	f = newFixture(t, map[string]any{"flush_cmd": []string{"/bin/sh", "-c", "exit 1"}, "reference_cmd": []string{"/bin/sh", "-c", "exit 1"}})
+	_, err = f.runner(t).Preflight(MeasureRequest{SourcePath: f.src, Mode: "public"})
+	if !errors.Is(err, ErrInfra) || errors.Is(err, ErrSetup) {
+		t.Fatalf("a failing reference command may recover, got %v", err)
 	}
 }
 

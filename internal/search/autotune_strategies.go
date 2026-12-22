@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"maps"
 	"math"
 	"sync"
@@ -62,6 +63,11 @@ func (t *tuner) sweepParallel(cfgs []map[string]string) error {
 		jobs <- i
 	}
 	close(jobs)
+	parent := t.cfg.Ctx
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	t.cfg.Ctx = ctx // the first failure also ends the trials and retry waits on the other GPUs
+	defer func() { t.cfg.Ctx = parent }()
 	var wg sync.WaitGroup
 	for _, dev := range t.cfg.DeviceIndices {
 		wg.Add(1)
@@ -75,7 +81,8 @@ func (t *tuner) sweepParallel(cfgs []map[string]string) error {
 						firstErr = err
 					}
 					errMu.Unlock()
-					continue
+					cancel()
+					return
 				}
 				results[i] = tr
 			}

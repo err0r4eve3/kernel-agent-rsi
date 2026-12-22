@@ -599,6 +599,11 @@ func TestRetryInfraStopsOnCancelAndOtherErrors(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("a canceled run must not try again: calls=%d", calls)
 	}
+	calls = 0
+	_ = retryInfra(context.Background(), func() error { calls++; return fmt.Errorf("%w: %w", adapter.ErrInfra, adapter.ErrSetup) })
+	if calls != 1 {
+		t.Fatalf("waiting does not fix a setup fault: calls=%d", calls)
+	}
 }
 
 func TestBusyHostIsWaitedFor(t *testing.T) {
@@ -698,5 +703,40 @@ func TestProfilerHoldsTheDevice(t *testing.T) {
 	unlock()
 	if out := runProfileCmd(context.Background(), show, "k.c", 1, "", 7); out != "held=7" {
 		t.Fatalf("a nested adapter must see the held device, got %q", out)
+	}
+}
+
+func TestParallelSweepStopsAtTheFirstFault(t *testing.T) {
+	t.Parallel()
+	cfg, tmp := lifecycleConfig(t)
+	log := filepath.Join(tmp, "calls")
+	cfg.Adapter.BridgeCmd = []string{"/bin/sh", "-c", `echo x >> "$0"; exit 1`, log}
+	var values []string
+	for i := 1; i <= 12; i++ {
+		values = append(values, fmt.Sprint(i))
+	}
+	_, err := RunAutotune(TuneConfig{
+		TemplatePath: cfg.ControlPath, ControlPath: cfg.ControlPath, Cases: cfg.Cases, Adapter: cfg.Adapter, Verifier: cfg.Verifier,
+		SkipT0: true, MultiFidelity: true, OutputDir: filepath.Join(tmp, "tune"), TimingMode: "warm",
+		DeviceIndices: []int{cfg.DeviceIndices[0], int(lifecycleDevice.Add(1)) + 1000},
+		Space:         TuneSpace{Params: map[string][]string{"A": values}, Strategy: "grid"},
+	})
+	raw, _ := os.ReadFile(log)
+	perTrial := len(infraRetryDelays) + 1
+	if calls := strings.Count(string(raw), "x"); !errors.Is(err, adapter.ErrInfra) || calls == 0 || calls > 2*perTrial {
+		t.Fatalf("each GPU may try one trial only: %d adapter calls, err=%v", calls, err)
+	}
+}
+
+func TestUnreadableSpecialistIsReported(t *testing.T) {
+	t.Parallel()
+	a := NewArchive(StrategyHillClimb, 1, 1, 1)
+	a.Record(Candidate{ID: "root", Valid: true, CaseLatenciesUs: map[int]float64{1: 100}}, "root")
+	a.Record(Candidate{
+		ID: "mixed", ParentID: "root", SourcePath: filepath.Join(t.TempDir(), "gone.c"),
+		CaseLatenciesUs: map[int]float64{1: 50}, CaseVerdicts: map[int]string{1: "GAIN"},
+	}, "mixed")
+	if _, missing := a.dropStaleSources(func(string) {}); a.PerCaseBest[1].ID != "mixed" || len(missing) != 1 {
+		t.Fatalf("the router would use this source, so it must be reported: missing=%v", missing)
 	}
 }

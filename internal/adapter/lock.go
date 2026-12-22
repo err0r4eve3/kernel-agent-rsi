@@ -116,7 +116,7 @@ func gpuLockDir() (string, error) {
 func lockDeviceFile(ctx context.Context, token string) (func(), error) {
 	dir, err := gpuLockDir()
 	if err != nil {
-		return nil, infraf("GPU lock dir (set %s to use another one): %w", gpuLockDirEnv, err)
+		return nil, setupf("GPU lock dir (set %s to use another one): %w", gpuLockDirEnv, err)
 	}
 	unlock, err := lockFile(ctx, filepath.Join(dir, "gpu-"+token+".lock"))
 	if err != nil && ctx.Err() == nil {

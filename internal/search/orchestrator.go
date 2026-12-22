@@ -143,10 +143,11 @@ func stopsRun(ctx context.Context, err error) bool {
 var infraRetryDelays = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute}
 
 // retryInfra calls fn again while it fails with adapter.ErrInfra, up to one attempt per delay.
+// Setup faults are returned at once, because waiting does not fix them.
 func retryInfra(ctx context.Context, fn func() error) error {
 	err := fn()
 	for _, delay := range infraRetryDelays {
-		if ctx.Err() != nil || !errors.Is(err, adapter.ErrInfra) {
+		if ctx.Err() != nil || !errors.Is(err, adapter.ErrInfra) || errors.Is(err, adapter.ErrSetup) {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "evaluation infrastructure failed, next attempt in %s: %v\n", delay, err)

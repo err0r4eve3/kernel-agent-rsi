@@ -142,8 +142,8 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 		if cerr != nil {
 			continue
 		}
-		if v.ErrorStage == infraStage {
-			return nil, infraf("%s", v.CheckStderr)
+		if err := replyFault(v.ErrorStage, v.CheckStderr); err != nil {
+			return nil, err
 		}
 		if v.SourceSHA256 == "" {
 			v.SourceSHA256 = sha
@@ -184,14 +184,14 @@ func (r *Runner) invoke(ctx context.Context, requested time.Duration, call bridg
 		GuardOrphans: true,
 	})
 	var startErr *proc.StartError
-	reason, infra := infraReply(res.Stdout)
+	fault := stdoutFault(res.Stdout)
 	switch {
 	case ctx.Err() != nil:
 		return nil, fmt.Errorf("adapter %s canceled: %w", call.action, ctx.Err())
 	case errors.As(err, &startErr):
-		return nil, infraf("cannot start adapter bridge: %w", err)
-	case infra:
-		return nil, infraf("adapter %s: %s", call.action, strings.TrimPrefix(reason, ErrInfra.Error()+": "))
+		return nil, startf("adapter bridge", err)
+	case fault != nil:
+		return nil, fmt.Errorf("adapter %s: %w", call.action, fault)
 	case err != nil:
 		return nil, fmt.Errorf("adapter %s failed: %w (stderr=%s)", call.action, err, tailDiag(res.Stderr))
 	case res.StdoutTruncated:
@@ -200,15 +200,15 @@ func (r *Runner) invoke(ctx context.Context, requested time.Duration, call bridg
 	return res.Stdout, nil
 }
 
-func infraReply(stdout []byte) (reason string, ok bool) {
+func stdoutFault(stdout []byte) error {
 	var reply struct {
 		ErrorStage  string `json:"error_stage"`
 		CheckStderr string `json:"check_stderr"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(stdout), &reply) != nil || reply.ErrorStage != infraStage {
-		return "", false
+	if json.Unmarshal(bytes.TrimSpace(stdout), &reply) != nil {
+		return nil
 	}
-	return reply.CheckStderr, true
+	return replyFault(reply.ErrorStage, reply.CheckStderr)
 }
 
 // deviceArgs keeps preflight on the device the caller locked.

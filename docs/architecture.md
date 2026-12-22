@@ -41,7 +41,7 @@ L4: cmd/kernel-agent-rsi, cmd/karsi-ctl, cmd/karsi-relay, cmd/karsi-rsi
 
 ## Run Lifecycle & Process Environment
 
-- **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. The run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops with an error and stays resumable.
+- **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. Setup faults (a missing program, a bad spec, an unusable lock directory) stop the run at once. For the others the run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops. A stopped run stays resumable.
 - **LLM outages**: five consecutive failed calls of the LLM that writes candidates stop the run. A failing planner does not; direct executor steps replace the plan. A complete reply without a usable proposal does not count as an outage (`karsi-propose/v1` commands report it with exit status 65).
 - **Resume (`--state-file`)**: the file is bound to the control source by hash. A run refuses to resume when a source file that it could build on cannot be read, and leaves the state file unchanged. A candidate whose source file was edited after the measurement is dropped.
 - **Child processes**: every step runs in its own process group, which is killed when the step exits, times out, or loses its parent.

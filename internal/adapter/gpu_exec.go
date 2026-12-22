@@ -98,7 +98,7 @@ func (e *cmdExec) loadSource() error {
 func (e *cmdExec) loadHarnessAndTimeout() error {
 	harnessSHA, herr := HarnessDigest(e.spec.HarnessFiles, filepath.Dir(e.specPath))
 	if herr != nil {
-		return infraf("%w", herr)
+		return setupf("%w", herr)
 	}
 	e.harnessSHA = harnessSHA
 	s := &e.spec
@@ -151,7 +151,7 @@ func (e *cmdExec) buildEnv(allocOffsetBytes int) {
 func (e *cmdExec) runStep(tmpl []string, vars map[string]string) (stdout, stderr []byte, err error) {
 	args := wrapSandbox(e.spec.SandboxWrapper, expandArgs(tmpl, vars), vars)
 	if len(args) == 0 {
-		return nil, nil, infraf("adapter step has an empty command")
+		return nil, nil, setupf("adapter step has an empty command")
 	}
 	res, err := proc.RunIsolated(e.ctx, proc.RunOptions{
 		Command:      args,
@@ -165,7 +165,7 @@ func (e *cmdExec) runStep(tmpl []string, vars map[string]string) (stdout, stderr
 	case e.ctx.Err() != nil:
 		err = fmt.Errorf("adapter-cmd interrupted: %w", e.ctx.Err())
 	case errors.As(err, &startErr):
-		err = infraf("cannot start %s: %w", args[0], err)
+		err = startf(args[0], err)
 	case errors.Is(err, context.DeadlineExceeded):
 		err = fmt.Errorf("timed out after %v: %w", e.timeout, err)
 	}
@@ -253,7 +253,11 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 	defer stop()
 	err := dispatchCmdAdapter(ctx, args, stdout)
 	if errors.Is(err, ErrInfra) {
-		_ = json.NewEncoder(stdout).Encode(map[string]string{"error_stage": infraStage, "check_stderr": err.Error()})
+		stage := infraStage
+		if errors.Is(err, ErrSetup) {
+			stage = setupStage
+		}
+		_ = json.NewEncoder(stdout).Encode(map[string]string{"error_stage": stage, "check_stderr": err.Error()})
 	}
 	return err
 }

@@ -50,4 +50,60 @@ func TestAggregateVerdictsTotalTimeAndRegression(t *testing.T) {
 	if agg.Pass() || agg.WorstVerdict != "CHECK_MEASUREMENT" {
 		t.Fatalf("CHECK_MEASUREMENT must block: %+v", agg)
 	}
+
+	// NOISY anywhere blocks promotion.
+	agg = AggregateVerdicts([]verify.VerdictResult{
+		vr(1, "GAIN", 1000, 500),
+		vr(2, "NOISY", 100, 99),
+	}, nil)
+	if agg.Pass() || !agg.HasNoisy {
+		t.Fatalf("NOISY must block promotion: %+v", agg)
+	}
+}
+
+func TestRound2PhysicsCRCAndBalancedOrderOffset(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	// 1. checkPhysics downgrades GAIN to CHECK_MEASUREMENT when candidate is impossibly fast.
+	ctrlUs, candUs := 100.0, 0.5
+	s := screenRun{
+		cfg: ScreenConfig{
+			Verifier: vc,
+			CaseSpecs: map[int]CasePhysicsSpec{
+				1: {Bytes: 16 * 1024 * 1024, BandwidthGbps: 1000, LaunchUs: 2.0, Tolerance: 0.05},
+			},
+		},
+		rep: ScreenReport{
+			Passed:   true,
+			Verdicts: []verify.VerdictResult{{Case: float64(1), Verdict: "GAIN", ControlUs: &ctrlUs, CandidateUs: &candUs}},
+		},
+	}
+	s.checkPhysics()
+	if s.rep.Passed || s.rep.Verdicts[0].Verdict != "CHECK_MEASUREMENT" {
+		t.Fatalf("expected SUSPICIOUS_TOO_FAST downgraded to CHECK_MEASUREMENT, got %+v", s.rep)
+	}
+
+	// 2. CalibrateCRC accepts 2-element monotone grid with fnLoss == 1.0 (from updateUQ).
+	if _, err := vc.CalibrateCRC([][]float64{{0.0, 1.0}, {0.0, 0.0}}, 0.1, false, 42); err != nil {
+		t.Fatalf("expected CalibrateCRC to succeed on 2-element monotone grid: %v", err)
+	}
+
+	// 3. BalancedOrderOffset continues alternating schedule without bias.
+	off := BalancedOrderOffset(4, 8)
+	if len(off) != 8 {
+		t.Fatalf("expected 8 entries, got %d", len(off))
+	}
+	zeros := 0
+	for _, x := range off {
+		if x == 0 {
+			zeros++
+		}
+	}
+	if zeros != 4 {
+		t.Fatalf("expected 50/50 balance in BalancedOrderOffset, got %v", off)
+	}
 }

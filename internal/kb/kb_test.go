@@ -140,3 +140,27 @@ func TestDiscoverDir(t *testing.T) {
 		t.Fatalf("fallback: got %q, want %q", got, "kb")
 	}
 }
+
+func TestLoadSkipsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	ext := filepath.Join(outside, "ext.md")
+	if err := os.WriteFile(ext, []byte("---\nid: ext\ntitle: External\n---\nExternal card.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "local.md"), []byte("---\nid: local\ntitle: Local\n---\nLocal card.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ext, filepath.Join(dir, "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, c := range st.List() {
+		if c.ID == "ext" {
+			t.Fatalf("expected symlink card to be skipped, found %+v", c)
+		}
+	}
+}

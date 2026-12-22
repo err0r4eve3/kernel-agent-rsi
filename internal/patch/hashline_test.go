@@ -89,3 +89,18 @@ func TestHashlineRejectsDriftAndOverlap(t *testing.T) {
 		t.Fatalf("expected overlap rejection, got: %v", err)
 	}
 }
+
+func TestHashlineRejectsNegativeAndMismatchedEndLine(t *testing.T) {
+	src := "line A\nline B\nline C"
+	hB := ComputeLineHash("line B")
+	if _, err := ApplyHashlineEdits(src, []HashlineOp{
+		{Op: "replace", StartLine: 2, StartHash: hB, EndLine: -1, Content: "X"},
+	}); err == nil {
+		t.Fatalf("expected negative end_line rejection")
+	}
+	if _, err := ApplyHashlineEdits(src, []HashlineOp{
+		{Op: "ins_after", StartLine: 2, StartHash: hB, EndLine: 3, Content: "X"},
+	}); err == nil {
+		t.Fatalf("expected mismatched end_line rejection on ins_after")
+	}
+}

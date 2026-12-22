@@ -125,3 +125,18 @@ func TestParamOverridesPythonTriton(t *testing.T) {
 		}
 	}
 }
+
+func TestDelimiterBalanceUnclosedCommentRawStringAndTripleQuotes(t *testing.T) {
+	if err := CheckDelimiterBalance("void k() { /* unclosed"); err == nil {
+		t.Fatalf("expected unclosed block comment error")
+	}
+	if err := CheckDelimiterBalance(`const char* s = R"tok({[( unmatched)tok"; void k() {}`); err != nil {
+		t.Fatalf("expected C++ raw string delimiters ignored: %v", err)
+	}
+	if err := CheckDelimiterBalance("def f():\n    \"\"\"unmatched { ( [\"\"\"\n    return 1\n"); err != nil {
+		t.Fatalf("expected Python triple-quoted delimiters ignored: %v", err)
+	}
+	if _, _, err := ApplyParamOverrides("#define BLOCK_M 16\n", map[string]string{"BLOCK_M": "32\n#define BAD 1"}); err == nil {
+		t.Fatalf("expected newline injection rejected in ApplyParamOverrides")
+	}
+}

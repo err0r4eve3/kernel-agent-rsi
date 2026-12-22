@@ -1287,4 +1287,22 @@ mod tests {
         assert_eq!(normal.verdict, Verdict::Gain);
         assert!(!normal.anomaly_speedup_audit);
     }
+
+    #[test]
+    fn test_round2_idle_clock_fallback_and_timing_mode_rejection() {
+        // Unsupported timing_mode must fail closed with CHECK_MEASUREMENT.
+        let mut bad_mode = base_row();
+        bad_mode.timing_mode = Some("lukewarm".into());
+        let r_mode = evaluate_case(&bad_mode, &VerdictOptions::default());
+        assert_eq!(r_mode.verdict, Verdict::CheckMeasurement);
+        assert!(r_mode.reasons.iter().any(|s| s.contains("unsupported timing_mode")));
+
+        // Idle clock fallback detects severe SM clock drop between idle_before and idle_after.
+        let mut clk_row = base_row();
+        let env = clk_row.environment_protocols.as_mut().unwrap();
+        env["candidate"][0]["sm_clock_mhz_idle_before"] = json!(1800);
+        env["candidate"][0]["sm_clock_mhz_idle_after"] = json!(1200);
+        let r_clk = evaluate_case(&clk_row, &VerdictOptions::default());
+        assert_eq!(r_clk.verdict, Verdict::CheckMeasurement, "expected clock drift caught via idle fallback: {r_clk:?}");
+    }
 }

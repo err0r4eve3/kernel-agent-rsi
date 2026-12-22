@@ -124,3 +124,22 @@ def fused_kernel(
 		t.Fatalf("expected SIGNATURE_MUTATED for @triton.jit, got %+v", vs)
 	}
 }
+
+func TestValidateLockedRegionsBlockCommentAndPythonHash(t *testing.T) {
+	pCU := "// header\n// KARSI-EVOLVE-BEGIN\nint x = 1;\n// KARSI-EVOLVE-END\n// locked\n"
+	cCU := "// header\n// KARSI-EVOLVE-BEGIN\n/* swallow locked\n// KARSI-EVOLVE-END\n// locked\n"
+	if vs := ValidateLockedRegions(pCU, cCU, LockPolicy{}); len(vs) == 0 {
+		t.Fatalf("expected unclosed /* inside evolve block rejected")
+	}
+
+	pPy := "# header\n# KARSI-EVOLVE-BEGIN\nx = 1\n# KARSI-EVOLVE-END\n# locked\n"
+	cPy := "# header\n# KARSI-EVOLVE-BEGIN\n# /* comment in python is safe\nx = 2\n# KARSI-EVOLVE-END\n# locked\n"
+	if vs := ValidateLockedRegions(pPy, cPy, LockPolicy{}); len(vs) != 0 {
+		t.Fatalf("expected Python comment containing /* allowed, got %+v", vs)
+	}
+
+	cPyTQ := "# header\n# KARSI-EVOLVE-BEGIN\n\"\"\"unclosed\n# KARSI-EVOLVE-END\n# locked\n"
+	if vs := ValidateLockedRegions(pPy, cPyTQ, LockPolicy{}); len(vs) == 0 {
+		t.Fatalf("expected unclosed triple-quoted string inside evolve block rejected")
+	}
+}

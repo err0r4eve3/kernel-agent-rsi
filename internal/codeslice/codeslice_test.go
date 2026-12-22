@@ -282,3 +282,27 @@ func findRepoRoot(t *testing.T) string {
 		dir = parent
 	}
 }
+
+func TestBuildSkipsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "ext.cu")
+	if err := os.WriteFile(secretFile, []byte("__global__ void leaked_sym() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "real.cu"), []byte("__global__ void real_sym() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(dir, "link.cu")); err != nil {
+		t.Fatal(err)
+	}
+	g, err := Build(dir)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	for _, sym := range g.Symbols {
+		if sym.Name == "leaked_sym" {
+			t.Fatalf("expected symlink target to be skipped, found %+v", sym)
+		}
+	}
+}

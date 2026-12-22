@@ -2500,4 +2500,37 @@ def gemm(A, B, C):
         let r26_cuda = lint_kernel_source(bad_swizzle, &cuda_pol);
         assert!(!r26_cuda.diagnostics.iter().any(|d| d.rule_id == "KP26"), "{r26_cuda:?}");
     }
+
+    #[test]
+    fn test_round2_lint_regressions() {
+        // 1. Python `//` floor division must not strip the rest of the line as a comment.
+        let py_floor = "def f(n):\n    x = n // 2; import subprocess\n    return x\n";
+        let r_floor = lint_kernel_source(py_floor, &PreflightPolicy {
+            language: "python".into(),
+            ..Default::default()
+        });
+        assert!(!r_floor.passed, "expected import subprocess after // to be caught: {r_floor:?}");
+
+        // 2. `# __global__` comment in Python must not flip auto-language detection to CUDA.
+        let py_comment = "# __global__ void fake()\nimport subprocess\n";
+        let r_auto = lint_kernel_source(py_comment, &PreflightPolicy::default());
+        assert!(!r_auto.passed, "expected auto-lang to keep Python rules on comment: {r_auto:?}");
+
+        // 3. KP24 catches float16 accum with T.gemm even when quoted string is erased.
+        let tl_fp16 = "@T.prim_func\ndef gemm(A, B, C):\n    acc = T.alloc_fragment((64, 64), \"float16\")\n    T.gemm(A, B, acc)\n";
+        let r_kp24 = lint_kernel_source(tl_fp16, &PreflightPolicy {
+            language: "maca".into(),
+            target_warp_size: Some(64),
+            ..Default::default()
+        });
+        assert!(r_kp24.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r_kp24:?}");
+
+        // 4. KP15 flags printf( in CUDA/C++ kernels.
+        let cu_printf = "__global__ void k(float* out) { printf(\"%f\\n\", out[0]); }\n";
+        let r_printf = lint_kernel_source(cu_printf, &PreflightPolicy {
+            language: "cuda".into(),
+            ..Default::default()
+        });
+        assert!(!r_printf.passed && r_printf.diagnostics.iter().any(|d| d.rule_id == "KP15"), "{r_printf:?}");
+    }
 }

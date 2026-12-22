@@ -69,3 +69,54 @@ func TestSingleGPUQueueFIFOExclusiveAndCancel(t *testing.T) {
 		t.Fatalf("expected strict FIFO exclusive execution %v, got %v", want, lines)
 	}
 }
+
+func TestQueueTickFailsStalePreparedAndPreservesCorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	q, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a RUNNING job whose attempt dir is in PREPARED state (run-spec.json exists, no pid/exit_code).
+	attemptDir := filepath.Join(dir, "attempt-stale")
+	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attemptDir, "run-spec.json"), []byte(`{"schema":"kernel-agent-rsi-run/v1","transport":"local","command":["/bin/true"]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.withLock(func(jobs *[]Job) error {
+		*jobs = append(*jobs, Job{
+			ID:         "stale-1",
+			State:      StateRunning,
+			AttemptDir: attemptDir,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := q.Tick()
+	if err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if st.RunningCount != 0 || st.DoneCount != 1 {
+		t.Fatalf("expected stale PREPARED job marked FAILED, got %+v", st)
+	}
+
+	// Corrupt queue.json must cause error rather than silent wipe.
+	badDir := t.TempDir()
+	qBad, err := Open(badDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qPath := filepath.Join(badDir, "queue.json")
+	if err := os.WriteFile(qPath, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qBad.Tick(); err == nil {
+		t.Fatalf("expected Tick to fail on corrupt queue.json")
+	}
+	raw, _ := os.ReadFile(qPath)
+	if string(raw) != "{corrupt" {
+		t.Fatalf("corrupt queue.json must not be overwritten, got %q", string(raw))
+	}
+}

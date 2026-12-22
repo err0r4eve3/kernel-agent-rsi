@@ -1,6 +1,7 @@
 package rsi
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,6 +136,53 @@ func TestDreamGateApplyAndRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(st.Root, "notes", "load-width-best.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected rolled-back note removed from live store")
+	}
+}
+
+func TestApplyRejectsUnapprovedStagedFileWithoutBackup(t *testing.T) {
+	client, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	st, err := memory.Open(t.TempDir(), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	runID := "run-empty-hashes"
+	stagingDir := filepath.Join(st.Root, "staging", runID)
+	notesDir := filepath.Join(stagingDir, "notes")
+	if err := os.MkdirAll(notesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "smuggled.md"), []byte("---\nverified: 2026-12-21\n---\nInjected.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := GateReceipt{
+		RunID:      runID,
+		StagingDir: stagingDir,
+		Passed:     true,
+		// Intentionally empty StagedHashes.
+	}
+	gatesDir := filepath.Join(st.Root, "gates")
+	if err := os.MkdirAll(gatesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rb, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gatesDir, runID+".json"), rb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Apply(st, runID); err == nil {
+		t.Fatalf("expected Apply to reject unapproved staged file when StagedHashes is empty")
+	}
+	if _, err := os.Stat(filepath.Join(st.Root, "backups", runID)); !os.IsNotExist(err) {
+		t.Fatalf("expected no partial backup directory created on failed validation")
 	}
 }
 

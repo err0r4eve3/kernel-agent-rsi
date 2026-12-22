@@ -255,3 +255,35 @@ func TestDiscoverBinaryRelativeToExecutable(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, verifyPath)
 	}
 }
+
+func TestSyncBufferCapsTailAndResponseIDMismatch(t *testing.T) {
+	var sb syncBuffer
+	head := strings.Repeat("A", maxStderrBytes)
+	tail := "TAIL_MARKER_END"
+	if _, err := sb.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sb.Write([]byte(tail)); err != nil {
+		t.Fatal(err)
+	}
+	got := sb.String()
+	if len(got) != maxStderrBytes {
+		t.Fatalf("expected capped len %d, got %d", maxStderrBytes, len(got))
+	}
+	if !strings.HasSuffix(got, tail) {
+		t.Fatalf("expected tail marker preserved")
+	}
+
+	mismatch := writeMockScript(t, `
+IFS= read -r line
+printf '{"schema":"karsi-ipc/v1","id":999,"ok":true,"result":{"passed":true}}\n'
+`)
+	c, err := NewClient(mismatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Selftest(); err == nil || !strings.Contains(err.Error(), "ID mismatch") {
+		t.Fatalf("expected response ID mismatch error, got: %v", err)
+	}
+}

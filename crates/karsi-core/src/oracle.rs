@@ -1774,4 +1774,25 @@ mod tests {
         assert!(res.variants[0].reasons.iter().any(|r| r.contains("signed_ulp_bias=")));
         assert!(res.variants[1].accepted);
     }
+
+    #[test]
+    fn test_round2_max_kl_fails_closed_when_cand_probs_missing() {
+        let expected = vec![0.5, 0.5];
+        let cfg = OracleGateConfig {
+            max_kl: Some(0.01),
+            ..Default::default()
+        };
+        let variants = vec![ZooVariant {
+            name: "missing_probs".into(),
+            legal: true,
+            output: expected.clone(),
+            mutated_input: false,
+            probs: None,
+            control_max_err: None,
+            control_output: None,
+        }];
+        let res = run_variant_zoo_audit(&expected, Some(&[0.5, 0.5]), &variants, &cfg);
+        assert!(!res.variants[0].accepted, "max_kl must fail closed when candidate probs are missing");
+        assert!(res.variants[0].reasons.iter().any(|r| r.contains("missing candidate probabilities")));
+    }
 }

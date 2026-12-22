@@ -1015,4 +1015,15 @@ mod tests {
             assert_eq!(router.select(&[1024.0, 8192.0], false).unwrap(), 0);
         }
     }
+
+    #[test]
+    fn test_round2_t_stopper_ucb_does_not_stop_noisy_faster_candidate() {
+        // Control mean=1.0, candidate varies wildly (mean=0.90, net faster by -0.10, sd ~0.35).
+        // With UCB sign `mean_d + lam * sd / sqrt(k)`, the upper confidence bound stays well above -delta
+        // so the noisy candidate MUST NOT be early-stopped.
+        let mut stopper = ShapeEarlyStopper::new(Some(1.0), 3, 0.05, "t", 0.10, 0.30, None).unwrap();
+        assert!(!stopper.update(Some(1.0), Some(0.5)));
+        assert!(!stopper.update(Some(1.0), Some(1.3)));
+        assert!(!stopper.update(Some(1.0), Some(0.9)));
+    }
 }

@@ -99,6 +99,20 @@ func TestT2TopUpIsJudgedLikeTheFirstRound(t *testing.T) {
 						t.Errorf("case %v: %s with %d pairs, want %s with 8: %v", v.Case, v.Verdict, v.NPairs, tc.verdict, v.Reasons)
 					}
 				}
+				if len(rep.T2Rows) != len(cases) {
+					t.Fatalf("%d T2 rows, want %d", len(rep.T2Rows), len(cases))
+				}
+				for _, row := range rep.T2Rows {
+					cold, env := row["cold_protocols"].(map[string]any), row["environment_protocols"].(map[string]any)
+					for _, side := range []string{"control", "candidate"} {
+						if len(cold[side].([]any)) != 8 || len(env[side].([]any)) != 8 {
+							t.Errorf("reported %s protocols do not cover 8 pairs", side)
+						}
+					}
+					if len(row["pairs_us"].([][]float64)) != 8 || len(row["schedule"].([]int)) != 16 {
+						t.Errorf("reported row lacks top-up runs: %v", row)
+					}
+				}
 				if want := tc.verdict == "GAIN"; rep.Passed != want {
 					t.Errorf("Passed=%t, want %t", rep.Passed, want)
 				}

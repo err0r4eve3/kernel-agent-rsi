@@ -137,12 +137,20 @@ func (s *screenRun) pairedMultiCase() error {
 	for side := 0; side < 2; side++ {
 		rep.AdapterCalls++
 		mres, err := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
-			SourcePath: sources[side],
-			Cases:      cfg.Cases,
-			Mode:       cfg.Mode,
-			Seed:       cfg.Seed,
-			CacheRoot:  s.cacheRoot,
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  sources[side],
+			Cases:       cfg.Cases,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed,
+			CacheRoot:   s.cacheRoot,
 		})
+		if side == 0 {
+			err = s.controlCall(err)
+			for i := 0; err == nil && i < len(cfg.Cases); i++ {
+				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -164,6 +172,8 @@ func (s *screenRun) timeMultiCase(schedule []int) error {
 	for _, side := range schedule {
 		s.rep.AdapterCalls++
 		mres, err := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],
 			Cases:       cfg.Cases,
 			Mode:        cfg.Mode,
@@ -172,9 +182,14 @@ func (s *screenRun) timeMultiCase(schedule []int) error {
 			TimingMode:  cfg.TimingMode,
 			FlushBytes:  cfg.FlushBytes,
 			Monitor:     cfg.Monitor,
-			DeviceIndex: cfg.DeviceIndex,
 			CacheRoot:   s.cacheRoot,
 		})
+		if side == 0 {
+			err = s.controlCall(err)
+			for i := 0; err == nil && i < len(cfg.Cases); i++ {
+				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -193,12 +208,19 @@ func (s *screenRun) pairedPerCase() error {
 		for side := 0; side < 2; side++ {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
-				SourcePath: sources[side],
-				Case:       caseID,
-				Mode:       cfg.Mode,
-				Seed:       cfg.Seed + caseID,
-				CacheRoot:  s.cacheRoot,
+				Ctx:         cfg.Ctx,
+				DeviceIndex: cfg.DeviceIndex,
+				SourcePath:  sources[side],
+				Case:        caseID,
+				Mode:        cfg.Mode,
+				Seed:        cfg.Seed + caseID,
+				CacheRoot:   s.cacheRoot,
 			})
+			if side == 0 {
+				if err = s.controlCall(err); err == nil {
+					err = controlFault(caseID, r)
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -219,6 +241,8 @@ func (s *screenRun) timeCase(p *pairedCase, schedule []int) error {
 	for _, side := range schedule {
 		s.rep.AdapterCalls++
 		r, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],
 			Case:        p.caseID,
 			Mode:        cfg.Mode,
@@ -227,9 +251,13 @@ func (s *screenRun) timeCase(p *pairedCase, schedule []int) error {
 			TimingMode:  cfg.TimingMode,
 			FlushBytes:  cfg.FlushBytes,
 			Monitor:     cfg.Monitor,
-			DeviceIndex: cfg.DeviceIndex,
 			CacheRoot:   s.cacheRoot,
 		})
+		if side == 0 {
+			if err = s.controlCall(err); err == nil {
+				err = controlFault(p.caseID, r)
+			}
+		}
 		if err != nil {
 			return err
 		}

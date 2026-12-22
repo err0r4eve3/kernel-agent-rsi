@@ -1,8 +1,11 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -132,4 +135,30 @@ func stderrThenStdout(stderr, stdout []byte) string {
 	combined := append(append([]byte{}, stderr...), '\n')
 	combined = append(combined, stdout...)
 	return boundDiag(combined)
+}
+
+// stepDiag is the candidate-facing diagnostic of a finished step; timeouts say so.
+func stepDiag(stderr, stdout []byte, err error) string {
+	diag := stderrThenStdout(stderr, stdout)
+	if errors.Is(err, context.DeadlineExceeded) {
+		diag = strings.TrimSpace(diag + "\n" + err.Error())
+	}
+	return diag
+}
+
+// flushError: the flush step never depends on the candidate.
+func (e *cmdExec) flushError(err error, stderr []byte) error {
+	if e.fatal(err) {
+		return err
+	}
+	return infraf("flush_cmd failed: %w (stderr=%s)", err, tailDiag(stderr))
+}
+
+func nonEmptyFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Size() > 0
+}
+
+func errNoOracle(path string) error {
+	return infraf("check passed but wrote no oracle samples to %s ({oracle_out}/{oracle_dir} referenced)", path)
 }

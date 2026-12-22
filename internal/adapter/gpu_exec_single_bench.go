@@ -55,7 +55,10 @@ func (r *singleRun) measure() error {
 func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput, error) {
 	bOut, bErr, err := r.runStep(tmpl, vars)
 	if err != nil {
-		return benchOutput{}, fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, string(bErr))
+		return benchOutput{}, fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, tailDiag(bErr))
+	}
+	if r.truncated {
+		return benchOutput{}, fmt.Errorf("bench_cmd stdout exceeds the capture limit")
 	}
 	parsed, perr := parseBenchOutput(bOut)
 	if perr != nil {
@@ -72,7 +75,7 @@ func (r *singleRun) benchFlushed() error {
 	for i := 0; i < *r.samples; i++ {
 		_, fErr, err := r.runStep(r.spec.FlushCmd, r.vars)
 		if err != nil {
-			return fmt.Errorf("flush_cmd failed: %w (stderr=%s)", err, string(fErr))
+			return r.flushError(err, fErr)
 		}
 		r.flushes++
 

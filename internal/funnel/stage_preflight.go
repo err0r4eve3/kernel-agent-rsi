@@ -3,6 +3,7 @@ package funnel
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 )
@@ -21,6 +22,15 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	envFP := cfg.EnvFingerprint
 	if envFP == "" {
 		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
+	}
+	// Baselines from another adapter spec, harness or worker are different measurements.
+	protocol, err := cfg.Adapter.Fingerprint()
+	if err != nil {
+		return false, err
+	}
+	envFP += "|" + protocol
+	if cfg.T1Resident != nil {
+		envFP += "|" + strings.Join(cfg.T1Resident.Cmd, "\x00")
 	}
 	s.cache, s.ctrlSHA, s.envFP = cache, ctrlSHA, envFP
 	return false, nil
@@ -81,14 +91,21 @@ func (s *screenRun) identicalMultiCase() (allSame bool, sig string, err error) {
 		rep.AdapterCalls++
 		rep.PromotionStats.T1MultiBatches++
 		cRes, cerr := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
-			SourcePath: cfg.ControlPath,
-			Cases:      uncachedCtrl,
-			Mode:       cfg.Mode,
-			Seed:       cfg.Seed,
-			CacheRoot:  cacheRoot,
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  cfg.ControlPath,
+			Cases:       uncachedCtrl,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed,
+			CacheRoot:   cacheRoot,
 		})
 		if cerr != nil {
-			return false, "", cerr
+			return false, "", s.controlCall(cerr)
+		}
+		for _, cid := range uncachedCtrl {
+			if err := controlFault(cid, cRes[cid]); err != nil {
+				return false, "", err
+			}
 		}
 		for cid, r := range cRes {
 			ctrlSigs[cid] = r.NativeSignature
@@ -97,11 +114,13 @@ func (s *screenRun) identicalMultiCase() (allSame bool, sig string, err error) {
 	rep.AdapterCalls++
 	rep.PromotionStats.T1MultiBatches++
 	dRes, derr := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
-		SourcePath: cfg.CandidatePath,
-		Cases:      cfg.Cases,
-		Mode:       cfg.Mode,
-		Seed:       cfg.Seed,
-		CacheRoot:  cacheRoot,
+		Ctx:         cfg.Ctx,
+		DeviceIndex: cfg.DeviceIndex,
+		SourcePath:  cfg.CandidatePath,
+		Cases:       cfg.Cases,
+		Mode:        cfg.Mode,
+		Seed:        cfg.Seed,
+		CacheRoot:   cacheRoot,
 	})
 	if derr != nil {
 		return false, "", derr
@@ -131,24 +150,31 @@ func (s *screenRun) identicalPerCase() (allSame bool, sig string, err error) {
 		} else {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
-				SourcePath: cfg.ControlPath,
-				Case:       caseID,
-				Mode:       cfg.Mode,
-				Seed:       cfg.Seed + caseID,
-				CacheRoot:  cacheRoot,
+				Ctx:         cfg.Ctx,
+				DeviceIndex: cfg.DeviceIndex,
+				SourcePath:  cfg.ControlPath,
+				Case:        caseID,
+				Mode:        cfg.Mode,
+				Seed:        cfg.Seed + caseID,
+				CacheRoot:   cacheRoot,
 			})
 			if err != nil {
+				return false, "", s.controlCall(err)
+			}
+			if err := controlFault(caseID, r); err != nil {
 				return false, "", err
 			}
 			a = r.NativeSignature
 		}
 		rep.AdapterCalls++
 		r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
-			SourcePath: cfg.CandidatePath,
-			Case:       caseID,
-			Mode:       cfg.Mode,
-			Seed:       cfg.Seed + caseID,
-			CacheRoot:  cacheRoot,
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  cfg.CandidatePath,
+			Case:        caseID,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed + caseID,
+			CacheRoot:   cacheRoot,
 		})
 		if err != nil {
 			return false, "", err

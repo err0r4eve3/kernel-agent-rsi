@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // singleRun carries one single-case preflight/measure invocation across its steps.
@@ -21,7 +21,6 @@ type singleRun struct {
 	refOut       string
 	artifact     string
 	vars         map[string]string
-	guardCfg     HostGuardConfig
 
 	// Check and sanitizer step results.
 	checkStamp      string
@@ -41,8 +40,8 @@ type singleRun struct {
 	usedGraphReps   int
 }
 
-func runCmdAdapterSingle(specPath, action string, args []string, stdout io.Writer) error {
-	r := &singleRun{cmdExec: cmdExec{stdout: stdout, specPath: specPath}, action: action}
+func runCmdAdapterSingle(ctx context.Context, specPath, action string, args []string, stdout io.Writer) error {
+	r := &singleRun{cmdExec: cmdExec{ctx: ctx, stdout: stdout, specPath: specPath}, action: action}
 	if err := r.parse(args); err != nil {
 		return err
 	}
@@ -78,8 +77,12 @@ func runCmdAdapterSingle(specPath, action string, args []string, stdout io.Write
 
 	// 3. Correctness check, sanitizer and thread guard.
 	r.prepareCheck()
-	r.check()
-	r.sanitize()
+	if err := r.check(); err != nil {
+		return err
+	}
+	if err := r.sanitize(); err != nil {
+		return err
+	}
 	r.guardThreads(threadsBefore)
 	r.recordCheckOutcome()
 
@@ -129,9 +132,6 @@ func (r *singleRun) prepareDirs() (cleanupRefDir bool, err error) {
 			cleanupRefDir = true
 		}
 	}
-	if err := os.MkdirAll(refDir, 0o755); err != nil {
-		return false, err
-	}
 	r.refDir = refDir
 	return cleanupRefDir, nil
 }
@@ -144,6 +144,10 @@ func (r *singleRun) prepareVars() error {
 		r.artifact = filepath.Join(r.workCache, "kernel_shared")
 	}
 	if err := r.loadHarnessAndTimeout(); err != nil {
+		return err
+	}
+	r.refDir = r.refCacheDir(r.refDir)
+	if err := os.MkdirAll(r.refDir, 0o755); err != nil {
 		return err
 	}
 	r.refOut = filepath.Join(r.refDir, refFileName(*r.caseID, *r.mode, *r.seed))
@@ -170,20 +174,6 @@ func (r *singleRun) prepareVars() error {
 	}
 	r.vars["alloc_offset_bytes"] = strconv.Itoa(allocOffsetBytes)
 	r.buildEnv(allocOffsetBytes)
-
-	r.guardCfg = HostGuardConfig{
-		MinFreeMemMB:     r.spec.MinFreeMemMB,
-		MaxRunnableProcs: r.spec.MaxRunnableProcs,
-	}
-	return nil
-}
-
-func (r *singleRun) guardHost(phase string) error {
-	if r.guardCfg.MinFreeMemMB > 0 || r.guardCfg.MaxRunnableProcs > 0 {
-		if grep := CheckHostGuard(r.guardCfg); !grep.Passed {
-			return fmt.Errorf("host guard blocked %s: %s", phase, strings.Join(grep.Reasons, "; "))
-		}
-	}
 	return nil
 }
 
@@ -193,9 +183,9 @@ func (r *singleRun) compile() (done bool, err error) {
 		return false, nil
 	}
 	stampPath := r.artifact + ".karsi-stamp"
-	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd)
+	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd, r.buildFP)
 	// Early error returns below leave the lock to process exit (adapter-cmd is short-lived).
-	unlockCompile, lerr := lockCompile(r.artifact)
+	unlockCompile, lerr := lockFile(r.ctx, r.artifact+".lock")
 	if lerr != nil {
 		return false, lerr
 	}
@@ -220,7 +210,7 @@ func (r *singleRun) compile() (done bool, err error) {
 			r.ptxasRaw = r.compileStderr
 		}
 		if err != nil {
-			if r.spec.StructuredErrors {
+			if r.spec.StructuredErrors && !r.fatal(err) {
 				f := false
 				return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
 					SourceSHA256:  r.srcSHA,
@@ -246,7 +236,7 @@ func (r *singleRun) compile() (done bool, err error) {
 	return false, nil
 }
 
-func (r *singleRun) snapshotThreads() int {
+func (r *cmdExec) snapshotThreads() int {
 	threadsBefore := 0
 	if r.spec.EnforceThreadGuard {
 		if b, terr := probeReadProcessThreads(); terr == nil {
@@ -263,6 +253,9 @@ func (r *singleRun) candidatePreflight() (done bool, err error) {
 		return false, nil
 	}
 	_, pErr, err := r.runStep(r.spec.CandidatePreflightCmd, r.vars)
+	if r.fatal(err) {
+		return false, err
+	}
 	if err != nil {
 		if r.spec.StructuredErrors {
 			return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
@@ -285,71 +278,67 @@ func (r *singleRun) ensureReference() error {
 	if len(r.spec.ReferenceCmd) == 0 {
 		return nil
 	}
-	refLockPath := r.refOut + ".lock"
-	lf, lerr := os.OpenFile(refLockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if lerr != nil {
-		return lerr
-	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		_ = lf.Close()
-		return err
-	}
-	_, statErr := os.Stat(r.refOut)
-	if statErr != nil {
-		_, rErr, err := r.runStep(r.spec.ReferenceCmd, r.vars)
-		if err != nil {
-			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-			_ = lf.Close()
-			return fmt.Errorf("reference_cmd failed: %w (stderr=%s)", err, boundDiag(rErr))
-		}
-	}
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	_ = lf.Close()
-	return nil
+	return r.generateReference(r.refOut, r.vars)
 }
 
 // prepareCheck locates the pass stamp. A passing check+sanitizer result is cached per native
 // binary so timing processes do not re-validate the same binary 2*paired_procs times.
 func (r *singleRun) prepareCheck() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
-	r.checkStamp, r.oraclePath = checkStampPaths(r.workCache, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.harnessSHA, r.spec.CheckCmd, r.spec.SanitizerCmd))
+	r.checkStamp, r.oraclePath = checkStampPaths(r.workCache, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
 	r.vars["oracle_out"] = r.oraclePath
 	if !r.spec.RecheckEveryMeasure && (len(r.spec.CheckCmd) > 0 || len(r.spec.SanitizerCmd) > 0) {
 		if _, serr := os.Stat(r.checkStamp); serr == nil {
-			r.checkCached = true
+			r.checkCached = !usesVar(r.spec.CheckCmd, "oracle_out") || nonEmptyFile(r.oraclePath)
 		}
 	}
 	r.correct = true
 }
 
 // check runs the correctness check in a separate subprocess (capturing diagnostics).
-func (r *singleRun) check() {
-	if len(r.spec.CheckCmd) > 0 && !r.checkCached {
-		kOut, kErr, err := r.runStep(r.spec.CheckCmd, r.vars)
-		if err != nil {
-			r.correct = false
-			r.errorStage = "check"
-			r.checkStderr = stderrThenStdout(kErr, kOut)
-		}
+func (r *singleRun) check() error {
+	if len(r.spec.CheckCmd) == 0 || r.checkCached {
+		return nil
 	}
+	wantsOracle := usesVar(r.spec.CheckCmd, "oracle_out")
+	if wantsOracle {
+		_ = os.Remove(r.oraclePath) // a stale sample must not stand in for this run
+	}
+	kOut, kErr, err := r.runStep(r.spec.CheckCmd, r.vars)
+	if r.fatal(err) {
+		return err
+	}
+	if err != nil {
+		r.correct = false
+		r.errorStage = "check"
+		r.checkStderr = stepDiag(kErr, kOut, err)
+		return nil
+	}
+	if wantsOracle && !nonEmptyFile(r.oraclePath) {
+		return errNoOracle(r.oraclePath)
+	}
+	return nil
 }
 
 // sanitize is the optional compute-sanitizer / memory-safety gate.
-func (r *singleRun) sanitize() {
-	if r.correct && len(r.spec.SanitizerCmd) > 0 && r.checkCached {
-		ok := true
-		r.sanitizerPassed = &ok
+func (r *singleRun) sanitize() error {
+	if !r.correct || len(r.spec.SanitizerCmd) == 0 {
+		return nil
 	}
-	if r.correct && len(r.spec.SanitizerCmd) > 0 && !r.checkCached {
+	ok := true
+	if !r.checkCached {
 		sOut, sErr, err := r.runStep(r.spec.SanitizerCmd, r.vars)
-		r.sanitizerStderr = stderrThenStdout(sErr, sOut)
-		ok := (err == nil)
-		r.sanitizerPassed = &ok
-		if !ok {
+		if r.fatal(err) {
+			return err
+		}
+		r.sanitizerStderr = stepDiag(sErr, sOut, err)
+		if ok = err == nil; !ok {
 			r.correct = false
 			r.errorStage = "sanitizer"
 		}
 	}
+	r.sanitizerPassed = &ok
+	return nil
 }
 
 func (r *singleRun) guardThreads(threadsBefore int) {
@@ -371,7 +360,7 @@ func (r *singleRun) recordCheckOutcome() {
 		writeCheckStamp(r.checkStamp)
 	}
 	if usesVar(r.spec.CheckCmd, "oracle_out") {
-		if _, oerr := os.Stat(r.oraclePath); oerr == nil {
+		if nonEmptyFile(r.oraclePath) {
 			r.oracleOut = r.oraclePath
 		}
 	}

@@ -7,34 +7,49 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"syscall"
 	"time"
 )
 
+// waitDelay bounds how long Wait lingers on pipes held by descendants of an exited child.
+const waitDelay = 2 * time.Second
+
 // RunOptions configures one isolated subprocess execution.
 type RunOptions struct {
 	Command []string
 	Dir     string
-	Env     []string // appended to os.Environ() when non-empty
+	Env     []string // appended to the inherited environment
 	Stdin   []byte
 	Timeout time.Duration // optional; combined with ctx when > 0
 
 	// InheritSecrets passes credential variables to the child. Only LLM proposer commands need it.
 	InheritSecrets bool
+	// TermGrace, when > 0, sends SIGTERM first so the child can stop its own process
+	// groups, and SIGKILLs after this long.
+	TermGrace time.Duration
+	// GuardOrphans kills the child's group even if this process is SIGKILLed.
+	GuardOrphans bool
+	// MaxOutputBytes caps each captured stream (0 = DefaultMaxOutputBytes).
+	MaxOutputBytes int
 }
-
-// MarkSecretEnv registers an extra variable name that children must not inherit by default.
-func MarkSecretEnv(name string) {}
 
 // RunResult captures the completed subprocess outputs and exit status.
 type RunResult struct {
-	Stdout   []byte
+	Stdout   []byte // the last MaxOutputBytes bytes
 	Stderr   []byte
 	ExitCode int
 	Duration time.Duration
+
+	StdoutTruncated bool
+	StderrTruncated bool
 }
+
+// StartError reports that the command never ran (missing, not executable, ...).
+type StartError struct{ Err error }
+
+func (e *StartError) Error() string { return e.Err.Error() }
+func (e *StartError) Unwrap() error { return e.Err }
 
 // KillGroup sends SIGKILL to the process group leader and its descendants.
 // A non-positive pid is ignored cleanly.
@@ -60,30 +75,42 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 		ctx = context.Background()
 	}
 	runCtx := ctx
-	var cancel context.CancelFunc
 	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
+	}
+	if err := runCtx.Err(); err != nil {
+		return RunResult{ExitCode: -1}, fmt.Errorf("process timed out/canceled: %w", err)
 	}
 
 	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if opts.Dir != "" {
-		cmd.Dir = opts.Dir
-	}
-	if len(opts.Env) > 0 {
-		cmd.Env = append(os.Environ(), opts.Env...)
-	}
+	cmd.Dir = opts.Dir
+	cmd.Env = ChildEnv(opts.InheritSecrets, opts.Env)
+	cmd.WaitDelay = waitDelay
 	if len(opts.Stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(opts.Stdin)
 	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	limit := opts.MaxOutputBytes
+	if limit <= 0 {
+		limit = DefaultMaxOutputBytes
+	}
+	outBuf, errBuf := &tailBuffer{max: limit}, &tailBuffer{max: limit}
+	cmd.Stdout, cmd.Stderr = outBuf, errBuf
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
-		return RunResult{Duration: time.Since(start)}, err
+		return RunResult{Duration: time.Since(start)}, &StartError{err}
+	}
+	if opts.GuardOrphans {
+		defer GuardGroup(cmd.Process.Pid)()
+	}
+	collect := func() RunResult {
+		res := RunResult{Duration: time.Since(start)}
+		res.Stdout, res.StdoutTruncated = outBuf.result()
+		res.Stderr, res.StderrTruncated = errBuf.result()
+		return res
 	}
 
 	done := make(chan error, 1)
@@ -93,11 +120,11 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 
 	select {
 	case waitErr := <-done:
-		res := RunResult{
-			Stdout:   outBuf.Bytes(),
-			Stderr:   errBuf.Bytes(),
-			Duration: time.Since(start),
+		if errors.Is(waitErr, exec.ErrWaitDelay) { // exited 0, a descendant kept a pipe open
+			_ = KillGroup(cmd.Process.Pid)
+			waitErr = nil
 		}
+		res := collect()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
@@ -105,20 +132,40 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 			} else {
 				res.ExitCode = -1
 			}
-			return res, waitErr
 		}
-		return res, nil
+		return res, waitErr
 	case <-runCtx.Done():
-		if cmd.Process != nil {
-			_ = KillGroup(cmd.Process.Pid)
-			_ = cmd.Process.Kill()
+		stopGroup(cmd, done, opts.TermGrace)
+		res := collect()
+		res.ExitCode = -1
+		return res, fmt.Errorf("process timed out/canceled: %w", runCtx.Err())
+	}
+}
+
+// stopGroup terminates the child's group and returns once the child is reaped.
+func stopGroup(cmd *exec.Cmd, done <-chan error, grace time.Duration) {
+	pid := cmd.Process.Pid
+	reaped := false
+	if grace > 0 && syscall.Kill(-pid, syscall.SIGTERM) == nil {
+		deadline := time.After(grace)
+	wait:
+		for {
+			select {
+			case <-done:
+				reaped = true
+			case <-deadline:
+				break wait
+			case <-time.After(20 * time.Millisecond):
+			}
+			// Members may outlive the leader while they clean up.
+			if reaped && syscall.Kill(-pid, 0) != nil {
+				return
+			}
 		}
+	}
+	_ = KillGroup(pid)
+	_ = cmd.Process.Kill()
+	if !reaped {
 		<-done
-		return RunResult{
-			Stdout:   outBuf.Bytes(),
-			Stderr:   errBuf.Bytes(),
-			ExitCode: -1,
-			Duration: time.Since(start),
-		}, fmt.Errorf("process timed out/canceled: %w", runCtx.Err())
 	}
 }

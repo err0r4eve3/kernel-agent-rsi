@@ -17,9 +17,9 @@ type t1Baseline struct {
 }
 
 func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]adapter.MeasureResult) (bool, error) {
-	ctrl, done, err := s.t1Control(t, caseID, ctrlBatch)
-	if done || err != nil {
-		return done, err
+	ctrl, err := s.t1Control(t, caseID, ctrlBatch)
+	if err != nil {
+		return false, err
 	}
 	candRes, err := s.t1Candidate(caseID, candBatch)
 	if err != nil {
@@ -37,10 +37,9 @@ func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]a
 	return false, s.t1Record(t, caseID, ctrl, candRes, candUs)
 }
 
-func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.MeasureResult) (b t1Baseline, done bool, err error) {
+func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.MeasureResult) (b t1Baseline, err error) {
 	cfg, rep := &s.cfg, &s.rep
 	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
 	if ent, ok := cache.Entries[key]; ok {
 		b.us = ent.MedianUs
@@ -56,6 +55,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 			rep.AdapterCalls++
 			var rerr error
 			res, rerr = s.measureT1(adapter.MeasureRequest{
+				Ctx:         cfg.Ctx,
 				SourcePath:  cfg.ControlPath,
 				Case:        caseID,
 				Mode:        cfg.Mode,
@@ -68,7 +68,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 				CacheRoot:   cacheRoot,
 			})
 			if rerr != nil {
-				return b, false, rerr
+				return b, s.controlCall(rerr)
 			}
 		}
 		if res.PtxasRaw != "" {
@@ -76,21 +76,11 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		} else if res.CompileStderr != "" {
 			t.ctrlCompileLog = res.CompileStderr
 		}
-		if res.CompileOK != nil && !*res.CompileOK {
-			rep.StageReached = "T1"
-			rep.ErrorStage = "compile"
-			rep.DiagnosticTrace = res.CompileStderr
-			rep.Reason = fmt.Sprintf("T1 control compile failed on case=%d", caseID)
-			if res.PtxasRaw != "" {
-				if pr, perr := cfg.Verifier.ParsePtxas(res.PtxasRaw); perr == nil {
-					rep.PtxasReport = &pr
-				}
-			}
-			recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
-			return b, true, nil
+		if err := controlFault(caseID, res); err != nil {
+			return b, err // before the cache write: a broken control is no baseline
 		}
 		if res.MedianUs == nil || *res.MedianUs <= 0 {
-			return b, false, fmt.Errorf("T1 control returned invalid median_us for case=%d", caseID)
+			return b, fmt.Errorf("%w: T1 control returned invalid median_us for case=%d", adapter.ErrInfra, caseID)
 		}
 		b.us = *res.MedianUs
 		b.nativeSig = res.NativeSignature
@@ -101,7 +91,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 			Timestamp:       time.Now().UTC().Format(time.RFC3339),
 		}
 	}
-	return b, false, nil
+	return b, nil
 }
 
 func (s *screenRun) t1Candidate(caseID int, candBatch map[int]adapter.MeasureResult) (adapter.MeasureResult, error) {
@@ -114,6 +104,7 @@ func (s *screenRun) t1Candidate(caseID int, candBatch map[int]adapter.MeasureRes
 		rep.AdapterCalls++
 		var rerr error
 		candRes, rerr = s.measureT1(adapter.MeasureRequest{
+			Ctx:         cfg.Ctx,
 			SourcePath:  cfg.CandidatePath,
 			Case:        caseID,
 			Mode:        cfg.Mode,

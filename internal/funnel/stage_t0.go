@@ -70,12 +70,19 @@ func (s *screenRun) compileImpact() (bool, error) {
 		for side := 0; side < 2; side++ {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
-				SourcePath: sources[side],
-				Case:       caseID,
-				Mode:       cfg.Mode,
-				Seed:       cfg.Seed + caseID,
-				CacheRoot:  cacheRoot,
+				Ctx:         cfg.Ctx,
+				DeviceIndex: cfg.DeviceIndex,
+				SourcePath:  sources[side],
+				Case:        caseID,
+				Mode:        cfg.Mode,
+				Seed:        cfg.Seed + caseID,
+				CacheRoot:   cacheRoot,
 			})
+			if side == 0 {
+				if err = s.controlCall(err); err == nil {
+					err = controlFault(caseID, r)
+				}
+			}
 			if err != nil {
 				return false, err
 			}

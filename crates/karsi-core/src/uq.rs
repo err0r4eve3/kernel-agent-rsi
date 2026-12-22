@@ -515,13 +515,16 @@ impl ShapeEarlyStopper {
             return false;
         }
         let mean_d = self.diffs.iter().sum::<f64>() / (k as f64);
+        if !mean_d.is_finite() {
+            return false;
+        }
         let sd = sample_stdev(&self.diffs);
         let eff_sd = self.sd_floor.max(sd);
         if self.rule == "t" {
-            if lam == f64::NEG_INFINITY {
+            if !lam.is_finite() {
                 return false;
             }
-            return (mean_d - lam * eff_sd / (k as f64).sqrt()) < -self.delta;
+            return (mean_d + lam * eff_sd / (k as f64).sqrt()) < -self.delta;
         }
         let prec = (1.0 / (self.prior_sd * self.prior_sd)) + ((k as f64) / (eff_sd * eff_sd));
         let post_mean = ((k as f64) * mean_d / (eff_sd * eff_sd)) / prec;
@@ -622,6 +625,9 @@ pub struct ShapeRouter {
 impl ShapeRouter {
     pub fn select(&self, features: &[f64], extrapolate: bool) -> Result<usize, String> {
         let point = transform_point(features)?;
+        if self.sites.is_empty() {
+            return Err("router has no sites".into());
+        }
         if point.len() != self.bounds.len() {
             return Err("feature dimension mismatch".into());
         }
@@ -634,6 +640,12 @@ impl ShapeRouter {
             return Ok(self.fallback);
         }
         if !self.scores.is_empty() {
+            if self.scores.len() != self.sites.len()
+                || self.scores[0].is_empty()
+                || self.scores.iter().any(|r| r.len() != self.scores[0].len())
+            {
+                return Err("router scores shape mismatch".into());
+            }
             let blended = idw_blend(&point, &self.sites, &self.scores);
             let best = blended
                 .iter()
@@ -650,6 +662,9 @@ impl ShapeRouter {
             .min_by(|a, b| euclid(&point, a.1).total_cmp(&euclid(&point, b.1)))
             .map(|(i, _)| i)
             .unwrap_or(0);
+        if nearest >= self.winners.len() {
+            return Err("router winners length mismatch".into());
+        }
         Ok(self.winners[nearest])
     }
 }

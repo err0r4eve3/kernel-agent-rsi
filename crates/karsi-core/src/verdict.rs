@@ -413,18 +413,29 @@ pub fn throttle_is_active(reason: &str) -> bool {
 
 fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
     // Optional v0.5 telemetry / stability guards (backward-compatible when absent).
-    if let Some(reason) = obj.get("throttle_reasons").and_then(Value::as_str) {
-        if throttle_is_active(reason) {
-            return Err(format!("GPU throttling detected during timing: {reason}"));
+    if let Some(val) = obj.get("throttle_reasons") {
+        if let Some(reason) = val.as_str() {
+            if throttle_is_active(reason) {
+                return Err(format!("GPU throttling detected during timing: {reason}"));
+            }
+        } else if let Some(bits) = exact_int(val) {
+            if bits != 0 && throttle_is_active(&format!("0x{bits:x}")) {
+                return Err(format!("GPU throttling detected during timing: 0x{bits:x}"));
+            }
         }
     }
     if obj.get("host_guard_ok").and_then(Value::as_bool) == Some(false) {
         return Err("host memory/process guard failed".into());
     }
-    if let (Some(c_before), Some(c_after)) = (
-        obj.get("sm_clock_mhz_before").and_then(Value::as_f64),
-        obj.get("sm_clock_mhz_after").and_then(Value::as_f64),
-    ) {
+    let c_before = obj
+        .get("sm_clock_mhz_before")
+        .or_else(|| obj.get("sm_clock_mhz_idle_before"))
+        .and_then(Value::as_f64);
+    let c_after = obj
+        .get("sm_clock_mhz_after")
+        .or_else(|| obj.get("sm_clock_mhz_idle_after"))
+        .and_then(Value::as_f64);
+    if let (Some(c_before), Some(c_after)) = (c_before, c_after) {
         if c_before.is_finite() && c_after.is_finite() && c_before > 0.0 {
             let drift = (c_after - c_before).abs() / c_before;
             if drift > 0.10 {
@@ -443,14 +454,20 @@ fn check_native_identity(row: &PairedRow, allow_identical: &[Value]) -> Vec<Stri
     let ctrl_sha = row.control_source_sha256.as_deref().filter(|s| !s.is_empty());
     let cand_sha = row.candidate_source_sha256.as_deref().filter(|s| !s.is_empty());
 
-    if let (Some(a), Some(b)) = (ctrl_sha, cand_sha) {
-        if a != b {
-            if let (Some(ca), Some(cb)) =
-                (row.control_cache_dir.as_deref(), row.candidate_cache_dir.as_deref())
-            {
-                if ca == cb {
+    let unchanged = row.unchanged_control_case.unwrap_or(false)
+        || allow_identical.iter().any(|c| c == &row.case);
+    if let (Some(ca), Some(cb)) =
+        (row.control_cache_dir.as_deref(), row.candidate_cache_dir.as_deref())
+    {
+        if ca == cb && !unchanged {
+            match (ctrl_sha, cand_sha) {
+                (Some(a), Some(b)) if a != b => {
                     issues.push("distinct sources shared the same compilation cache directory".into());
                 }
+                (None, _) | (_, None) => {
+                    issues.push("missing source_sha256 for shared cache directory check".into());
+                }
+                _ => {}
             }
         }
     }
@@ -598,8 +615,17 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
 
     let expected_count = pairs_raw.len();
 
-    // 1. Cold-flush protocol check.
-    if row.timing_mode.as_deref() == Some("cold") {
+    // 1. Cold-flush protocol check (normalize timing_mode).
+    let norm_timing_mode = row
+        .timing_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(ref m) = norm_timing_mode {
+        if !m.is_empty() && m != "cold" && m != "warm" {
+            measurement_issues.push(format!("unsupported timing_mode '{m}'"));
+        }
+    }
+    if norm_timing_mode.as_deref() == Some("cold") {
         match row.cold_protocols.as_ref().and_then(Value::as_object) {
             None => measurement_issues.push("timing_mode='cold' requires per-process cold_protocols".into()),
             Some(cold_map) => {

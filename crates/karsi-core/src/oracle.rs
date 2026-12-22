@@ -989,11 +989,15 @@ fn eval_single_output(
     if !cr.passed {
         reasons.push(format!("cosine_scale: {}", cr.reason));
     }
-    if let (Some(max_kl), Some(cp), Some(rp)) = (cfg.max_kl, cand_probs, ref_probs) {
-        match kl_divergence(rp, cp, 1e-12) {
-            Ok(kl) if kl <= max_kl => {}
-            Ok(kl) => reasons.push(format!("kl={kl:.6} > {max_kl:.6}")),
-            Err(e) => reasons.push(format!("kl error: {e}")),
+    if let (Some(max_kl), Some(rp)) = (cfg.max_kl, ref_probs) {
+        if let Some(cp) = cand_probs {
+            match kl_divergence(rp, cp, 1e-12) {
+                Ok(kl) if kl <= max_kl => {}
+                Ok(kl) => reasons.push(format!("kl={kl:.6} > {max_kl:.6}")),
+                Err(e) => reasons.push(format!("kl error: {e}")),
+            }
+        } else {
+            reasons.push("kl: missing candidate probabilities".into());
         }
     }
     (reasons.is_empty(), reasons)

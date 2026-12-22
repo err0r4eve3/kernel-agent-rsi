@@ -69,8 +69,24 @@ func isHardwarePrimitiveIdent(id string) bool {
 		strings.HasPrefix(id, "__mxc_")
 }
 
-// lexCodeWithoutComments strips //, /* */, and # comments (preserving #pragma / #define / #include directives).
+func looksLikePythonSource(src string) bool {
+	for _, raw := range strings.Split(src, "\n") {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "def ") ||
+			strings.HasPrefix(t, "@triton.jit") ||
+			strings.HasPrefix(t, "@T.prim_func") ||
+			strings.HasPrefix(t, "import ") ||
+			(strings.HasPrefix(t, "from ") && strings.Contains(t, " import ")) {
+			return true
+		}
+	}
+	return false
+}
+
+// lexCodeWithoutComments strips language-appropriate comments (preserving C preprocessor directives
+// and Python `//` floor division).
 func lexCodeWithoutComments(src string) []lexTok {
+	isPy := looksLikePythonSource(src)
 	var toks []lexTok
 	n := len(src)
 	i := 0
@@ -80,15 +96,15 @@ func lexCodeWithoutComments(src string) []lexTok {
 			i++
 			continue
 		}
-		// C++ line comment
-		if c == '/' && i+1 < n && src[i+1] == '/' {
+		// C++ line comment (never strip Python floor division `//`)
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '/' {
 			for i < n && src[i] != '\n' {
 				i++
 			}
 			continue
 		}
-		// C block comment
-		if c == '/' && i+1 < n && src[i+1] == '*' {
+		// C block comment (only in C-like sources)
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
 				i++

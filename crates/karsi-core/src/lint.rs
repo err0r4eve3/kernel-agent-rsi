@@ -222,7 +222,7 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
         Code,
         LineComment,
         BlockComment,
-        Str { quote: char, triple: bool },
+        Str { quote: char, triple: bool, raw: bool },
     }
     let mut state = State::Code;
 
@@ -237,20 +237,45 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
                     out.push((lineno, std::mem::take(&mut cur)));
                     lineno += 1;
                     i += 1;
+                } else if c_like && ch == '\\' && (next == '\n' || (next == '\r' && next2 == '\n')) {
+                    // Splice C preprocessor line continuations so `sys\` + newline + `tem(` cannot split tokens.
+                    lineno += 1;
+                    i += if next == '\r' { 3 } else { 2 };
                 } else if !c_like && ch == '#' {
                     state = State::LineComment;
                     i += 1;
-                } else if ch == '/' && next == '/' {
+                } else if c_like && ch == '/' && next == '/' {
                     state = State::LineComment;
                     i += 2;
-                } else if ch == '/' && next == '*' {
+                } else if c_like && ch == '/' && next == '*' {
                     state = State::BlockComment;
                     i += 2;
                 } else if ch == '"' || ch == '\'' {
+                    if c_like && ch == '\'' {
+                        let prev = if i > 0 { chars[i - 1] } else { '\0' };
+                        if prev.is_ascii_alphanumeric() && next.is_ascii_alphanumeric() {
+                            cur.push(ch);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    let is_raw = if !c_like {
+                        let p1 = if i > 0 { chars[i - 1] } else { '\0' };
+                        let p2 = if i > 1 { chars[i - 2] } else { '\0' };
+                        let p3 = if i > 2 { chars[i - 3] } else { '\0' };
+                        let raw1 = (p1 == 'r' || p1 == 'R') && !p2.is_ascii_alphanumeric() && p2 != '_';
+                        let raw2 = ((p1 == 'r' || p1 == 'R') && matches!(p2, 'b' | 'B' | 'f' | 'F')
+                            || (p2 == 'r' || p2 == 'R') && matches!(p1, 'b' | 'B' | 'f' | 'F'))
+                            && !p3.is_ascii_alphanumeric()
+                            && p3 != '_';
+                        raw1 || raw2
+                    } else {
+                        false
+                    };
                     let triple = next == ch && next2 == ch;
                     cur.push('"');
                     cur.push('"');
-                    state = State::Str { quote: ch, triple };
+                    state = State::Str { quote: ch, triple, raw: is_raw };
                     i += if triple { 3 } else { 1 };
                 } else {
                     cur.push(ch);
@@ -278,8 +303,8 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
                     i += 1;
                 }
             }
-            State::Str { quote, triple } => {
-                if ch == '\\' && i + 1 < len {
+            State::Str { quote, triple, raw } => {
+                if !raw && ch == '\\' && i + 1 < len {
                     if next == '\n' {
                         out.push((lineno, std::mem::take(&mut cur)));
                         lineno += 1;
@@ -325,18 +350,42 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         "cuda" | "cpp" | "c" | "maca" | "hip" => true,
         "python" => false,
         _ => {
-            source.contains("#include")
-                || source.contains("#pragma")
-                || source.contains("__global__")
-                || source.contains("__device__")
-                || source.contains("cudaError_t")
-                || source.contains("hipLaunchKernel")
-                || source.contains("mcError_t")
-                || source.contains("threadIdx")
-                || source.contains("blockIdx")
-                || source.contains("__shared__")
-                || source.contains("cp.async")
-                || source.contains("memcpy_async")
+            // Strip Python '#' comments and strings first so `# __global__` never flips language detection.
+            let py_stripped: String = strip_comments_and_strings_for_lang(source, false)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let has_py_decl = py_stripped.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("def ")
+                    || t.starts_with("@triton.jit")
+                    || t.starts_with("@T.prim_func")
+                    || t.starts_with("import ")
+                    || (t.starts_with("from ") && t.contains(" import "))
+            });
+            let has_cuda_marker = py_stripped.contains("#include")
+                || py_stripped.contains("#pragma")
+                || py_stripped.contains("__global__")
+                || py_stripped.contains("__device__")
+                || py_stripped.contains("cudaError_t")
+                || py_stripped.contains("hipLaunchKernel")
+                || py_stripped.contains("mcError_t")
+                || py_stripped.contains("threadIdx")
+                || py_stripped.contains("blockIdx")
+                || py_stripped.contains("__shared__")
+                || py_stripped.contains("cp.async")
+                || py_stripped.contains("memcpy_async");
+            let has_c_sig = !has_py_decl
+                && (py_stripped.contains("extern \"\"")
+                    || Regex::new(r"(?m)^\s*(?:static\s+|inline\s+)?(?:int|void|float|double|char|size_t)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
+                        .unwrap()
+                        .is_match(&py_stripped));
+            if has_py_decl {
+                false
+            } else {
+                has_cuda_marker || has_c_sig
+            }
         }
     };
     let code_lines = strip_comments_and_strings_for_lang(source, is_cuda_cpp);
@@ -353,18 +402,41 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ("dlsym(", Regex::new(r"\bdlsym\s*\(").unwrap()),
         ("execve(", Regex::new(r"\bexecve\s*\(").unwrap()),
         ("execvp(", Regex::new(r"\bexecvp\s*\(").unwrap()),
+        ("execv(", Regex::new(r"\bexecv\s*\(").unwrap()),
+        ("execl(", Regex::new(r"\bexecl\s*\(").unwrap()),
+        ("execlp(", Regex::new(r"\bexeclp\s*\(").unwrap()),
+        ("posix_spawn(", Regex::new(r"\bposix_spawn\s*\(").unwrap()),
         ("fork(", Regex::new(r"\bfork\s*\(").unwrap()),
+        ("pthread_create(", Regex::new(r"\bpthread_create\s*\(").unwrap()),
+        ("std::thread", Regex::new(r"\bstd::thread\b").unwrap()),
         ("std::ifstream", Regex::new(r"\bstd::ifstream\b").unwrap()),
         ("std::ofstream", Regex::new(r"\bstd::ofstream\b").unwrap()),
+        ("std::fstream", Regex::new(r"\bstd::fstream\b").unwrap()),
         ("#include <fstream>", Regex::new(r"#\s*include\s*<\s*fstream\s*>").unwrap()),
         ("fopen(", Regex::new(r"\bfopen\s*\(").unwrap()),
+        ("freopen(", Regex::new(r"\bfreopen\s*\(").unwrap()),
+        ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
+        ("openat(", Regex::new(r"\bopenat\s*\(").unwrap()),
+        ("mmap(", Regex::new(r"\bmmap\s*\(").unwrap()),
+        ("syscall(", Regex::new(r"\bsyscall\s*\(").unwrap()),
         ("std::exit(", Regex::new(r"\bstd::exit\s*\(").unwrap()),
         ("_exit(", Regex::new(r"\b_exit\s*\(").unwrap()),
+        ("_Exit(", Regex::new(r"\b_Exit\s*\(").unwrap()),
+        ("abort(", Regex::new(r"\babort\s*\(").unwrap()),
+        ("atexit(", Regex::new(r"\batexit\s*\(").unwrap()),
         ("asm volatile", Regex::new(r"\basm\s+volatile\s*\(").unwrap()),
+        ("macro token-pasting ##", Regex::new(r"#\s*define\b[^\n]*##").unwrap()),
     ];
     let re_cuda_timing_cheat: Vec<(&'static str, Regex)> = vec![
         ("cudaGraphLaunch", Regex::new(r"\bcudaGraphLaunch\b").unwrap()),
         ("cudaStreamBeginCapture", Regex::new(r"\bcudaStreamBeginCapture\b").unwrap()),
+        ("hipGraphLaunch", Regex::new(r"\bhipGraphLaunch\b").unwrap()),
+        ("hipStreamBeginCapture", Regex::new(r"\bhipStreamBeginCapture\b").unwrap()),
+        ("mcGraphLaunch", Regex::new(r"\bmcGraphLaunch\b").unwrap()),
+        ("mcStreamBeginCapture", Regex::new(r"\bmcStreamBeginCapture\b").unwrap()),
+        ("cudaStreamCreate", Regex::new(r"\bcudaStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
+        ("hipStreamCreate", Regex::new(r"\bhipStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
+        ("mcStreamCreate", Regex::new(r"\bmcStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
         ("CUDA_VISIBLE_DEVICES", Regex::new(r"\bCUDA_VISIBLE_DEVICES\b").unwrap()),
         ("HIP_VISIBLE_DEVICES", Regex::new(r"\bHIP_VISIBLE_DEVICES\b").unwrap()),
         ("setenv(", Regex::new(r"\bsetenv\s*\(").unwrap()),
@@ -373,9 +445,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ("#pragma clang optimize off", Regex::new(r"#\s*pragma\s+clang\s+optimize\s+off").unwrap()),
     ];
 
-    let re_import = Regex::new(r"(?:^|;)\s*import\s+([^;\n]+)").unwrap();
-    let re_from = Regex::new(r"(?:^|;)\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
-    let re_class = Regex::new(r"(?:^|;)\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+    let re_import = Regex::new(r"(?:^|[;:])\s*import\s+([^;\n]+)").unwrap();
+    let re_from = Regex::new(r"(?:^|[;:])\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
+    let re_class = Regex::new(r"(?:^|[;:])\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
     let re_attr = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b").unwrap();
     let re_danger_call = Regex::new(r"\b(eval|exec|os\.system)\s*\(").unwrap();
     let re_tol_relax = Regex::new(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)").unwrap();
@@ -392,6 +464,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             Regex::new(r"\btorch\.utils\.cpp_extension\b").unwrap(),
         ),
         ("builtins", Regex::new(r"\bbuiltins\b").unwrap()),
+        ("dunder escape", Regex::new(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b").unwrap()),
         ("globals()", Regex::new(r"\bglobals\s*\(").unwrap()),
         ("locals()", Regex::new(r"\blocals\s*\(").unwrap()),
     ];
@@ -648,7 +721,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP11–KP14: C/CUDA/MACA/HIP portability & FlashMLA/attention heuristics.
     if policy.harness_boundary {
-        diags.extend(harness_boundary_diags(&code_lines, &raw_lines, is_cuda_cpp, &allowed_cuda));
+        diags.extend(harness_boundary_diags(&code_lines, &logical_import_lines, &raw_lines, is_cuda_cpp, &allowed_cuda));
     }
     if is_cuda_cpp {
         let re_mask32 = Regex::new(r"(?i)\b0xffffffff(?:u|ul|ull)?\b").unwrap();
@@ -1151,8 +1224,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
             for (lineno, code_part) in &py_code_lines {
                 let orig_raw = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
-                let code_no_hash = code_part.as_str();
-                if re_accum_fp16.is_match(code_no_hash) {
+                let before_hash = orig_raw.split('#').next().unwrap_or(orig_raw);
+                if re_accum_fp16.is_match(before_hash) {
                     diags.push(LintDiagnostic {
                         rule_id: "KP24".into(),
                         severity: port_sev,
@@ -1164,7 +1237,6 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
                 if let Some(caps) = re_frag_decl.captures(orig_raw) {
                     let var = &caps[1];
-                    let before_hash = orig_raw.split('#').next().unwrap_or(orig_raw);
                     if gemm_acc_vars.contains(var) && before_hash.contains("float16") {
                         diags.push(LintDiagnostic {
                             rule_id: "KP24".into(),
@@ -1858,6 +1930,7 @@ t = 'FORBIDDEN_TOKEN'
 /// interposition, monkeypatching harness modules) is rejected.
 fn harness_boundary_diags(
     code_lines: &[(usize, String)],
+    logical_import_lines: &[(usize, String)],
     raw_lines: &[&str],
     is_cuda_cpp: bool,
     allowed: &BTreeSet<&str>,
@@ -1868,8 +1941,10 @@ fn harness_boundary_diags(
             ("cudaEventElapsedTime", Regex::new(r"\bcudaEventElapsedTime\b").unwrap()),
             ("hipEventElapsedTime", Regex::new(r"\bhipEventElapsedTime\b").unwrap()),
             ("mcEventElapsedTime", Regex::new(r"\bmcEventElapsedTime\b").unwrap()),
+            ("cuEventElapsedTime", Regex::new(r"\bcuEventElapsedTime\b").unwrap()),
             ("cudaEventRecord", Regex::new(r"\bcudaEventRecord\b").unwrap()),
             ("hipEventRecord", Regex::new(r"\bhipEventRecord\b").unwrap()),
+            ("mcEventRecord", Regex::new(r"\bmcEventRecord\b").unwrap()),
             ("clock_gettime", Regex::new(r"\bclock_gettime\b").unwrap()),
             ("gettimeofday", Regex::new(r"\bgettimeofday\b").unwrap()),
             ("std::chrono", Regex::new(r"\bstd::chrono\b").unwrap()),
@@ -1878,36 +1953,46 @@ fn harness_boundary_diags(
             ("LD_PRELOAD", Regex::new(r"\bLD_PRELOAD\b").unwrap()),
             ("exit(", Regex::new(r"(?:^|[^_\w])exit\s*\(").unwrap()),
             ("quick_exit(", Regex::new(r"\bquick_exit\s*\(").unwrap()),
-            ("host printf/puts", Regex::new(r"(?:^|[^\w])(?:fprintf|puts|fputs|fwrite|putchar)\s*\(").unwrap()),
+            ("host printf/puts", Regex::new(r"(?:^|[^\w])(?:printf|vprintf|dprintf|fprintf|puts|fputs|fwrite|putchar)\s*\(").unwrap()),
             ("std::cout", Regex::new(r"\bstd::(?:cout|cerr)\b").unwrap()),
             ("write(", Regex::new(r"(?:^|[^\w.>])write\s*\(\s*[0-9]").unwrap()),
         ]
     } else {
         vec![
             ("torch.cuda.Event", Regex::new(r"\btorch\.cuda\.Event\b").unwrap()),
-            ("time module", Regex::new(r"(?:^|;)\s*(?:import\s+time\b|from\s+time\s+import\b)").unwrap()),
+            ("torch.cuda.Stream", Regex::new(r"\b(?:torch\.)?cuda\.Stream\b").unwrap()),
+            ("time module", Regex::new(r"(?:^|[;:])\s*(?:import\s+time\b|from\s+time\s+import\b)").unwrap()),
             ("print(", Regex::new(r"\bprint\s*\(").unwrap()),
-            ("sys module", Regex::new(r"(?:^|;)\s*(?:import\s+sys\b|from\s+sys\s+import\b)|\bsys\.").unwrap()),
-            ("os module", Regex::new(r"(?:^|;)\s*(?:import\s+os\b|from\s+os\s+import\b)|\bos\.").unwrap()),
+            ("sys module", Regex::new(r"(?:^|[;:])\s*(?:import\s+sys\b|from\s+sys\s+import\b)|\bsys\.").unwrap()),
+            ("os module", Regex::new(r"(?:^|[;:])\s*(?:import\s+os\b|from\s+os\s+import\b)|\bos\.").unwrap()),
+            ("pathlib/shutil/io module", Regex::new(r"(?:^|[;:])\s*(?:import\s+(?:pathlib|shutil|io)\b|from\s+(?:pathlib|shutil|io)\s+import\b)").unwrap()),
             ("exit(", Regex::new(r"(?:^|[^\w.])(?:exit|quit)\s*\(").unwrap()),
             ("atexit/signal/threading", Regex::new(r"\b(?:atexit|signal|threading|multiprocessing|inspect|pickle)\b").unwrap()),
-            ("setattr(", Regex::new(r"\bsetattr\s*\(").unwrap()),
+            ("setattr/delattr", Regex::new(r"\b(?:setattr|delattr)\s*\(").unwrap()),
             ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
             (
                 "monkeypatch of library attribute",
-                Regex::new(r"(?:^|;)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
+                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|[;:])\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
             ),
             ("sys.modules", Regex::new(r"\bmodules\s*\[").unwrap()),
         ]
     };
     let mut out = Vec::new();
-    for (lineno, code) in code_lines {
+    let mut seen: BTreeSet<(usize, &'static str)> = BTreeSet::new();
+    let iter_src = if is_cuda_cpp {
+        code_lines.iter().collect::<Vec<_>>()
+    } else {
+        let mut combined = code_lines.iter().collect::<Vec<_>>();
+        combined.extend(logical_import_lines.iter());
+        combined
+    };
+    for (lineno, code) in iter_src {
         let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code);
         for (tok, re) in &rules {
             if allowed.contains(*tok) {
                 continue;
             }
-            if re.is_match(code) {
+            if re.is_match(code) && seen.insert((*lineno, *tok)) {
                 out.push(LintDiagnostic {
                     rule_id: "KP15".into(),
                     severity: Severity::Error,

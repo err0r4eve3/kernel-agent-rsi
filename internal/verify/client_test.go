@@ -98,36 +98,38 @@ sleep 60
 
 	// On a loaded machine the worker can be killed before it writes its pid, which proves nothing
 	// about the kill. Retry with a longer timeout until the worker has really started.
-	var b []byte
 	for _, timeout := range []time.Duration{1500 * time.Millisecond, 6 * time.Second, 20 * time.Second} {
 		c, err := NewClient(script)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer c.Close() // only after the liveness probe: the timeout itself must kill the worker
 		c.CallTimeout = timeout
 		start := time.Now()
 		_, err = c.Selftest()
 		elapsed := time.Since(start)
-		c.Close()
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("expected timeout error, got: %v", err)
 		}
 		if elapsed > timeout+2500*time.Millisecond {
 			t.Fatalf("timeout %v took too long: %v", timeout, elapsed)
 		}
-		if b, err = os.ReadFile(pidFile); err == nil && len(b) > 0 {
-			break
+		b, err := os.ReadFile(pidFile)
+		if err != nil || len(b) == 0 {
+			continue
 		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil {
+			t.Fatalf("invalid pid: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if err := syscall.Kill(pid, 0); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("hung worker pid %d is still alive after timeout", pid)
+		}
+		return
 	}
-	pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
-	if perr != nil {
-		t.Fatalf("invalid pid: %v", perr)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(pid, 0); err == nil {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		t.Fatalf("hung worker pid %d is still alive after timeout", pid)
-	}
+	t.Fatal("worker never wrote its pid")
 }
 
 func TestClientMalformedJSONAndUnknownOp(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,8 +19,12 @@ import (
 
 const DefaultAdapterTimeout = 120 * time.Second
 
+// bridgeTermGrace is how long a bridge gets after SIGTERM before SIGKILL.
+const bridgeTermGrace = 2 * time.Second
+
 // MeasureRequest describes a single isolated (source, case) subprocess run.
 type MeasureRequest struct {
+	Ctx         context.Context `json:"-"` // cancels the run; nil means context.Background()
 	SourcePath  string
 	Case        int
 	Mode        string
@@ -77,6 +82,7 @@ type Runner struct {
 
 // MultiMeasureRequest describes a single isolated multi-case subprocess run (same source, N cases).
 type MultiMeasureRequest struct {
+	Ctx         context.Context `json:"-"`
 	SourcePath  string
 	Cases       []int
 	Mode        string
@@ -119,31 +125,25 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	}
 	args = append(args, extra...)
 
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = DefaultAdapterTimeout
-		if v, perr := strconv.Atoi(os.Getenv("KARSI_ADAPTER_TIMEOUT_SEC")); perr == nil && v > 0 {
-			timeout = time.Duration(v) * time.Second
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	stdout, stderr, err := runCmdWithProcessGroup(ctx, r.BridgeCmd[0], args, nil)
+	call := bridgeCall{action: action, cases: len(req.Cases), samples: sampleCount(action, req.Samples), timingMode: req.TimingMode}
+	stdout, err := r.invoke(req.Ctx, req.Timeout, call, args)
 	if err != nil {
-		return nil, fmt.Errorf("adapter %s failed: %w (stderr=%s)", action, err, string(stderr))
+		return nil, err
 	}
 	var env struct {
 		Results map[string]MeasureResult `json:"results"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &env); err != nil {
-		return nil, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, string(stdout))
+		return nil, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, tailDiag(stdout))
 	}
 	out := make(map[int]MeasureResult, len(env.Results))
 	for k, v := range env.Results {
 		cid, cerr := strconv.Atoi(k)
 		if cerr != nil {
 			continue
+		}
+		if v.ErrorStage == infraStage {
+			return nil, infraf("%s", v.CheckStderr)
 		}
 		if v.SourceSHA256 == "" {
 			v.SourceSHA256 = sha
@@ -156,8 +156,71 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	return out, nil
 }
 
+// bridgeCall describes one bridge invocation for timeout budgeting and errors.
+type bridgeCall struct {
+	action     string
+	cases      int
+	samples    int // 0 for preflight
+	timingMode string
+}
+
+func sampleCount(action string, samples int) int {
+	if strings.HasPrefix(action, "preflight") {
+		return 0
+	}
+	return max(samples, 1)
+}
+
+// invoke runs the bridge once and classifies its failure.
+func (r *Runner) invoke(ctx context.Context, requested time.Duration, call bridgeCall, args []string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{
+		Command:      append([]string{r.BridgeCmd[0]}, args...),
+		Env:          heldEnv(ctx),
+		Timeout:      r.callTimeout(requested, call),
+		TermGrace:    bridgeTermGrace, // lets adapter-cmd kill its own step groups
+		GuardOrphans: true,
+	})
+	var startErr *proc.StartError
+	reason, infra := infraReply(res.Stdout)
+	switch {
+	case ctx.Err() != nil:
+		return nil, fmt.Errorf("adapter %s canceled: %w", call.action, ctx.Err())
+	case errors.As(err, &startErr):
+		return nil, infraf("cannot start adapter bridge: %w", err)
+	case infra:
+		return nil, infraf("adapter %s: %s", call.action, strings.TrimPrefix(reason, ErrInfra.Error()+": "))
+	case err != nil:
+		return nil, fmt.Errorf("adapter %s failed: %w (stderr=%s)", call.action, err, tailDiag(res.Stderr))
+	case res.StdoutTruncated:
+		return nil, fmt.Errorf("adapter %s output exceeds %d bytes", call.action, proc.DefaultMaxOutputBytes)
+	}
+	return res.Stdout, nil
+}
+
+func infraReply(stdout []byte) (reason string, ok bool) {
+	var reply struct {
+		ErrorStage  string `json:"error_stage"`
+		CheckStderr string `json:"check_stderr"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(stdout), &reply) != nil || reply.ErrorStage != infraStage {
+		return "", false
+	}
+	return reply.CheckStderr, true
+}
+
+// deviceArgs keeps preflight on the device the caller locked.
+func deviceArgs(index int) []string {
+	if index == 0 {
+		return nil
+	}
+	return []string{"--device-index", strconv.Itoa(index)}
+}
+
 func (r *Runner) PreflightMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
-	return r.runMultiJSON("preflight-multi", req, nil)
+	return r.runMultiJSON("preflight-multi", req, deviceArgs(req.DeviceIndex))
 }
 
 func (r *Runner) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
@@ -184,22 +247,7 @@ func (r *Runner) cacheDirFor(cacheRoot, sha string) string {
 	if cacheRoot == "" {
 		return ""
 	}
-	short := sha
-	if len(short) > 16 {
-		short = short[:16]
-	}
-	return filepath.Join(cacheRoot, "cache-"+short)
-}
-
-func runCmdWithProcessGroup(ctx context.Context, name string, args []string, extraEnv []string) (stdout, stderr []byte, err error) {
-	cmd := make([]string, 0, 1+len(args))
-	cmd = append(cmd, name)
-	cmd = append(cmd, args...)
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: cmd,
-		Env:     extraEnv,
-	})
-	return res.Stdout, res.Stderr, err
+	return filepath.Join(cacheRoot, "cache-"+sha[:min(16, len(sha))])
 }
 
 func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (MeasureResult, error) {
@@ -228,24 +276,15 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 	}
 	args = append(args, extra...)
 
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = DefaultAdapterTimeout
-		if v, perr := strconv.Atoi(os.Getenv("KARSI_ADAPTER_TIMEOUT_SEC")); perr == nil && v > 0 {
-			timeout = time.Duration(v) * time.Second
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	stdout, stderr, err := runCmdWithProcessGroup(ctx, r.BridgeCmd[0], args, nil)
+	call := bridgeCall{action: action, cases: 1, samples: sampleCount(action, req.Samples), timingMode: req.TimingMode}
+	stdout, err := r.invoke(req.Ctx, req.Timeout, call, args)
 	if err != nil {
-		return MeasureResult{}, fmt.Errorf("adapter %s failed for case=%d: %w (stderr=%s)", action, req.Case, err, string(stderr))
+		return MeasureResult{}, fmt.Errorf("case=%d: %w", req.Case, err)
 	}
 
 	var res MeasureResult
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &res); err != nil {
-		return MeasureResult{}, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, string(stdout))
+		return MeasureResult{}, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, tailDiag(stdout))
 	}
 	if res.SourceSHA256 == "" {
 		res.SourceSHA256 = sha
@@ -257,7 +296,7 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 }
 
 func (r *Runner) Preflight(req MeasureRequest) (MeasureResult, error) {
-	return r.runJSON("preflight", req, nil)
+	return r.runJSON("preflight", req, deviceArgs(req.DeviceIndex))
 }
 
 func (r *Runner) Measure(req MeasureRequest) (MeasureResult, error) {

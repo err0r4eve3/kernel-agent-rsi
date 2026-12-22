@@ -81,8 +81,9 @@ func (s *screenRun) measureT1(req adapter.MeasureRequest) (adapter.MeasureResult
 	cfg := &s.cfg
 
 	if cfg.T1Resident != nil {
-		if r, rerr := cfg.T1Resident.Measure(req); rerr == nil {
-			return r, nil
+		r, rerr := cfg.T1Resident.Measure(req)
+		if rerr == nil || cfg.Ctx.Err() != nil {
+			return r, rerr
 		}
 		// Graceful fallback to isolated Runner if resident worker crashes.
 	}
@@ -105,6 +106,7 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 		if len(uncachedCtrl) > 0 {
 			if cfg.T1Resident != nil {
 				if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+					Ctx:         cfg.Ctx,
 					SourcePath:  cfg.ControlPath,
 					Cases:       uncachedCtrl,
 					Mode:        cfg.Mode,
@@ -122,6 +124,7 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 				}
 			} else if cfg.Adapter.SupportsMultiCase {
 				mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+					Ctx:         cfg.Ctx,
 					SourcePath:  cfg.ControlPath,
 					Cases:       uncachedCtrl,
 					Mode:        cfg.Mode,
@@ -134,7 +137,7 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 					CacheRoot:   cacheRoot,
 				})
 				if merr != nil {
-					return nil, nil, merr
+					return nil, nil, s.controlCall(merr)
 				}
 				ctrlBatch = mres
 				rep.AdapterCalls++
@@ -144,6 +147,7 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 		// Only run candidate batch if control cases succeeded or were cached.
 		if cfg.T1Resident != nil {
 			if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+				Ctx:         cfg.Ctx,
 				SourcePath:  cfg.CandidatePath,
 				Cases:       chunk,
 				Mode:        cfg.Mode,
@@ -161,6 +165,7 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 			}
 		} else if cfg.Adapter.SupportsMultiCase {
 			mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+				Ctx:         cfg.Ctx,
 				SourcePath:  cfg.CandidatePath,
 				Cases:       chunk,
 				Mode:        cfg.Mode,

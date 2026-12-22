@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // multiRun carries one multi-case preflight-multi/measure-multi invocation across its steps.
@@ -30,12 +30,13 @@ type multiRun struct {
 	uncached           []int
 	correctMap         map[int]bool
 	checkErrMap        map[int]string
+	stageMap           map[int]string // error_stage of rejected cases
 	sanitizerPassedMap map[int]*bool
 	sanitizerErrMap    map[int]string
 }
 
-func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer) error {
-	r := &multiRun{cmdExec: cmdExec{stdout: stdout, specPath: specPath}, action: action}
+func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []string, stdout io.Writer) error {
+	r := &multiRun{cmdExec: cmdExec{ctx: ctx, stdout: stdout, specPath: specPath}, action: action}
 	if err := r.parse(args); err != nil {
 		return err
 	}
@@ -43,8 +44,16 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		return err
 	}
 
-	// 1. Compile once (reusing existing kernel_shared + flock stamp).
+	// 1. Host guard, then compile once (reusing existing kernel_shared + flock stamp).
+	if err := r.guardHost("compile"); err != nil {
+		return err
+	}
 	if done, err := r.compile(); done || err != nil {
+		return err
+	}
+
+	threadsBefore := r.snapshotThreads()
+	if done, err := r.candidatePreflight(); done || err != nil {
 		return err
 	}
 
@@ -53,10 +62,15 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		return err
 	}
 
-	// 3. Check uncached cases, then sanitizer gate and pass stamps.
+	// 3. Check uncached cases, then sanitizer gate, thread guard and pass stamps.
 	r.prepareChecks()
-	r.check()
-	r.sanitize()
+	if err := r.check(); err != nil {
+		return err
+	}
+	if err := r.sanitize(); err != nil {
+		return err
+	}
+	r.guardThreads(threadsBefore)
 	r.writeStamps()
 
 	if r.action == "preflight-multi" {
@@ -67,6 +81,28 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
 	}
 	return r.measure()
+}
+
+// candidatePreflight optionally runs the candidate on every case before any reference exists.
+// done means structured failures were already emitted.
+func (r *multiRun) candidatePreflight() (done bool, err error) {
+	if !r.spec.CandidateBeforeRef || len(r.spec.CandidatePreflightCmd) == 0 {
+		return false, nil
+	}
+	for _, cid := range r.cases {
+		_, pErr, err := r.runStep(r.spec.CandidatePreflightCmd, r.caseVars(cid))
+		if r.fatal(err) {
+			return false, err
+		}
+		if err == nil {
+			continue
+		}
+		if !r.spec.StructuredErrors {
+			return false, fmt.Errorf("candidate_preflight_cmd failed for case %d: %w (stderr=%s)", cid, err, boundDiag(pErr))
+		}
+		return true, r.emitFailure(MeasureResult{CompileOK: r.compileOK, CheckStderr: boundDiag(pErr), ErrorStage: "candidate_preflight"})
+	}
+	return false, nil
 }
 
 func (r *multiRun) parse(args []string) error {
@@ -103,15 +139,18 @@ func (r *multiRun) prepare() error {
 	if err := r.loadSource(); err != nil {
 		return err
 	}
-	r.refDir = r.spec.RefCacheDir
-	if r.refDir == "" {
-		r.refDir = filepath.Join(filepath.Dir(r.workCache), "refs")
-	}
-	_ = os.MkdirAll(r.refDir, 0o755)
 	r.oracleDir = filepath.Join(r.workCache, "oracles")
 	_ = os.MkdirAll(r.oracleDir, 0o755)
 
 	if err := r.loadHarnessAndTimeout(); err != nil {
+		return err
+	}
+	r.refDir = r.spec.RefCacheDir
+	if r.refDir == "" {
+		r.refDir = filepath.Join(filepath.Dir(r.workCache), "refs")
+	}
+	r.refDir = r.refCacheDir(r.refDir)
+	if err := os.MkdirAll(r.refDir, 0o755); err != nil {
 		return err
 	}
 	allocOffsetBytes := 0
@@ -147,8 +186,8 @@ func (r *multiRun) compile() (done bool, err error) {
 		return false, nil
 	}
 	stampPath := artifact + ".karsi-stamp"
-	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd)
-	unlock, lerr := lockCompile(artifact)
+	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
+	unlock, lerr := lockFile(r.ctx, artifact+".lock")
 	if lerr != nil {
 		return false, lerr
 	}
@@ -165,8 +204,9 @@ func (r *multiRun) compile() (done bool, err error) {
 		r.compileStderr = boundDiag(cErr)
 		if err != nil {
 			unlock()
-			if r.spec.StructuredErrors {
-				return true, r.emitCompileFailure()
+			if r.spec.StructuredErrors && !r.fatal(err) {
+				f := false
+				return true, r.emitFailure(MeasureResult{CompileOK: &f, CompileStderr: r.compileStderr, ErrorStage: "compile"})
 			}
 			return false, fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, r.compileStderr)
 		}
@@ -183,18 +223,12 @@ func (r *multiRun) compile() (done bool, err error) {
 	return false, nil
 }
 
-func (r *multiRun) emitCompileFailure() error {
-	f := false
+// emitFailure reports the same structured failure for every case.
+func (r *multiRun) emitFailure(base MeasureResult) error {
+	base.SourceSHA256, base.NativeSignature, base.CacheDir = r.srcSHA, r.nativeSig, r.workCache
 	res := map[string]MeasureResult{}
 	for _, cid := range r.cases {
-		res[strconv.Itoa(cid)] = MeasureResult{
-			SourceSHA256:  r.srcSHA,
-			Correct:       false,
-			CacheDir:      r.workCache,
-			CompileOK:     &f,
-			CompileStderr: r.compileStderr,
-			ErrorStage:    "compile",
-		}
+		res[strconv.Itoa(cid)] = base
 	}
 	return json.NewEncoder(r.stdout).Encode(map[string]any{"results": res})
 }
@@ -214,35 +248,19 @@ func (r *multiRun) ensureReferences() error {
 		return nil
 	}
 	for _, cid := range r.cases {
-		refOut := filepath.Join(r.refDir, refFileName(cid, *r.mode, *r.seed+cid))
-		lf, lerr := os.OpenFile(refOut+".lock", os.O_CREATE|os.O_RDWR, 0o644)
-		if lerr != nil {
-			return lerr
+		vars := r.caseVars(cid)
+		if err := r.generateReference(vars["ref_out"], vars); err != nil {
+			return fmt.Errorf("case %d: %w", cid, err)
 		}
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
-		if _, serr := os.Stat(refOut); serr != nil {
-			_, rErr, err := r.runStep(r.spec.ReferenceCmd, r.caseVars(cid))
-			if err != nil {
-				_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-				_ = lf.Close()
-				return fmt.Errorf("reference_cmd failed for case %d: %w (stderr=%s)", cid, err, boundDiag(rErr))
-			}
-		}
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-		_ = lf.Close()
 	}
 	return nil
 }
 
 // result is the check-phase payload for one case; measure extends it with benchmark fields.
 func (r *multiRun) result(cid int) MeasureResult {
-	errStage := ""
-	if !r.correctMap[cid] {
-		if r.sanitizerPassedMap[cid] != nil && !*r.sanitizerPassedMap[cid] {
-			errStage = "sanitizer"
-		} else {
-			errStage = "check"
-		}
+	oraclePath := ""
+	if nonEmptyFile(r.oraclePaths[cid]) {
+		oraclePath = r.oraclePaths[cid]
 	}
 	return MeasureResult{
 		SourceSHA256:    r.srcSHA,
@@ -255,9 +273,10 @@ func (r *multiRun) result(cid int) MeasureResult {
 		SanitizerPassed: r.sanitizerPassedMap[cid],
 		SanitizerStderr: r.sanitizerErrMap[cid],
 		PtxasRaw:        r.ptxasRaw,
-		ErrorStage:      errStage,
+		ErrorStage:      r.stageMap[cid],
 		ArtifactReused:  r.artifactReused,
 		CheckCached:     r.checkCachedMap[cid],
 		HarnessSHA256:   r.harnessSHA,
+		OracleOutPath:   oraclePath,
 	}
 }

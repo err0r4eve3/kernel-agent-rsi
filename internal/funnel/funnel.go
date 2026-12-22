@@ -1,6 +1,8 @@
 package funnel
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -12,6 +14,7 @@ type screenRun struct {
 	cfg       ScreenConfig
 	rep       ScreenReport
 	cacheRoot string
+	unlock    func() // releases the GPU lock
 	ctrlBytes []byte
 	candBytes []byte
 
@@ -45,15 +48,18 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 
 	s := &screenRun{
 		cfg:       cfg,
+		unlock:    func() {},
 		cacheRoot: cacheRoot,
 		rep: ScreenReport{
 			PromotionStats: PromotionStats{Screened: 1},
 		},
 	}
+	defer func() { s.unlock() }()
 	// Each stage returns done=true when the screen ends there.
 	for _, stage := range []func() (bool, error){
 		s.readSources,
 		s.lintT0,
+		s.lockDevice,
 		s.compileImpact,
 		s.loadBaseline,
 		s.shortCircuitIdentical,
@@ -61,7 +67,14 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		s.gateT1,
 		s.benchmarkT2,
 	} {
-		if done, err := stage(); done || err != nil {
+		if err := s.cfg.Ctx.Err(); err != nil {
+			return s.rep, fmt.Errorf("screen canceled: %w", err)
+		}
+		done, err := stage()
+		if cerr := s.cfg.Ctx.Err(); err != nil && cerr != nil && !errors.Is(err, cerr) {
+			err = fmt.Errorf("screen canceled: %w (%v)", cerr, err)
+		}
+		if done || err != nil {
 			return s.rep, err
 		}
 	}

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -50,10 +49,10 @@ func checkStampKey(binaryID string, caseID int, mode string, seed int, harness s
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func compileCacheKey(srcSHA string, caseID int, compileCmd []string) string {
+func compileCacheKey(srcSHA string, caseID int, compileCmd []string, buildFP string) string {
 	h := sha256.New()
 	h.Write([]byte(srcSHA))
-	h.Write([]byte("|"))
+	h.Write([]byte("|" + buildFP + "|"))
 	if compilePerCase(compileCmd) {
 		h.Write([]byte(strconv.Itoa(caseID)))
 	}
@@ -85,20 +84,6 @@ func resolveWorkCache(cacheDir, srcSHA string) (string, error) {
 		workCache, _ = filepath.Abs(workCache)
 	}
 	return workCache, nil
-}
-
-// lockCompile serializes compiles of the same artifact (multi-GPU pools may race on one source).
-// The caller decides whether to unlock on each return path.
-func lockCompile(artifact string) (unlock func(), err error) {
-	compileLock, lerr := os.OpenFile(artifact+".lock", os.O_CREATE|os.O_RDWR, 0o644)
-	if lerr != nil {
-		return nil, lerr
-	}
-	_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_EX)
-	return func() {
-		_ = syscall.Flock(int(compileLock.Fd()), syscall.LOCK_UN)
-		_ = compileLock.Close()
-	}, nil
 }
 
 // reusableArtifactSig returns the artifact signature when the stamp matches both cache key and artifact.

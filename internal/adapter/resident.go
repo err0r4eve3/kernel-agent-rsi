@@ -2,15 +2,18 @@ package adapter
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // ResidentWorker keeps a single persistent JSON-lines worker subprocess alive
@@ -24,8 +27,14 @@ type ResidentWorker struct {
 	proc   *exec.Cmd
 	stdin  io.WriteCloser
 	reader *bufio.Reader
+	disarm func() // disarms the orphan guard of the worker group
 	seq    int64
 }
+
+const (
+	maxResidentLine = 64 << 20 // one reply line
+	maxStaleReplies = 16       // extra lines skipped while looking for the current id
+)
 
 type residentRequest struct {
 	ID          int64  `json:"id"`
@@ -55,10 +64,11 @@ func (w *ResidentWorker) ensureLocked() error {
 		return nil
 	}
 	if len(w.Cmd) == 0 {
-		return fmt.Errorf("resident worker Cmd is empty")
+		return infraf("resident worker Cmd is empty")
 	}
 	cmd := exec.Command(w.Cmd[0], w.Cmd[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = proc.ChildEnv(false, nil)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -70,11 +80,12 @@ func (w *ResidentWorker) ensureLocked() error {
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return err
+		return infraf("start resident worker: %w", err)
 	}
 	w.proc = cmd
 	w.stdin = stdin
 	w.reader = bufio.NewReaderSize(stdout, 64*1024)
+	w.disarm = proc.GuardGroup(cmd.Process.Pid)
 	return nil
 }
 
@@ -85,9 +96,10 @@ func (w *ResidentWorker) resetLocked() {
 	}
 	if w.proc != nil {
 		if w.proc.Process != nil {
-			_ = syscall.Kill(-w.proc.Process.Pid, syscall.SIGKILL)
+			_ = proc.KillGroup(w.proc.Process.Pid)
 			_ = w.proc.Process.Kill()
 		}
+		w.disarm()
 		_ = w.proc.Wait()
 		w.proc = nil
 	}
@@ -107,18 +119,8 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if err := w.ensureLocked(); err != nil {
-		return MeasureResult{}, err
-	}
-	w.seq++
-	cacheDir := ""
-	if req.CacheRoot != "" {
-		if sha, serr := SHA256File(req.SourcePath); serr == nil && len(sha) >= 16 {
-			cacheDir = filepath.Join(req.CacheRoot, "cache-"+sha[:16])
-		}
-	}
-	wire := residentRequest{
-		ID:          w.seq,
+	_, cacheDir := residentCache(req.CacheRoot, req.SourcePath)
+	resp, err := w.exchangeLocked(req.Ctx, req.Timeout, residentRequest{
 		SourcePath:  req.SourcePath,
 		Case:        req.Case,
 		Mode:        req.Mode,
@@ -129,54 +131,17 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 		Monitor:     req.Monitor,
 		DeviceIndex: req.DeviceIndex,
 		CacheDir:    cacheDir,
-	}
-	b, err := json.Marshal(wire)
+	})
 	if err != nil {
 		return MeasureResult{}, err
 	}
-	if _, err := w.stdin.Write(append(b, '\n')); err != nil {
-		w.resetLocked()
-		return MeasureResult{}, fmt.Errorf("resident worker write failed: %w", err)
+	if !resp.OK || resp.Result == nil {
+		return MeasureResult{}, fmt.Errorf("resident worker error: %s", resp.Error)
 	}
-
-	timeout := w.Timeout
-	if timeout <= 0 {
-		timeout = req.Timeout
+	if resp.Result.ErrorStage == infraStage {
+		return MeasureResult{}, infraf("%s", resp.Result.CheckStderr)
 	}
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-
-	type readRes struct {
-		line []byte
-		err  error
-	}
-	ch := make(chan readRes, 1)
-	r := w.reader
-	go func() {
-		line, rerr := r.ReadBytes('\n')
-		ch <- readRes{line: line, err: rerr}
-	}()
-
-	select {
-	case rr := <-ch:
-		if rr.err != nil {
-			w.resetLocked()
-			return MeasureResult{}, fmt.Errorf("resident worker read failed: %w", rr.err)
-		}
-		var resp residentResponse
-		if err := json.Unmarshal(rr.line, &resp); err != nil {
-			w.resetLocked()
-			return MeasureResult{}, fmt.Errorf("resident worker invalid JSON: %w", err)
-		}
-		if !resp.OK || resp.Result == nil {
-			return MeasureResult{}, fmt.Errorf("resident worker error: %s", resp.Error)
-		}
-		return *resp.Result, nil
-	case <-time.After(timeout):
-		w.resetLocked()
-		return MeasureResult{}, fmt.Errorf("resident worker timed out after %v", timeout)
-	}
+	return *resp.Result, nil
 }
 
 // MeasureMulti sends a single batched multi-case T1 request to the persistent worker.
@@ -188,20 +153,8 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 	if len(req.Cases) == 0 {
 		return nil, fmt.Errorf("resident worker MeasureMulti: empty cases")
 	}
-	if err := w.ensureLocked(); err != nil {
-		return nil, err
-	}
-	w.seq++
-	cacheDir := ""
-	sha := ""
-	if s, serr := SHA256File(req.SourcePath); serr == nil {
-		sha = s
-		if req.CacheRoot != "" && len(sha) >= 16 {
-			cacheDir = filepath.Join(req.CacheRoot, "cache-"+sha[:16])
-		}
-	}
-	wire := residentRequest{
-		ID:          w.seq,
+	sha, cacheDir := residentCache(req.CacheRoot, req.SourcePath)
+	resp, err := w.exchangeLocked(req.Ctx, req.Timeout, residentRequest{
 		SourcePath:  req.SourcePath,
 		Cases:       req.Cases,
 		Mode:        req.Mode,
@@ -212,65 +165,130 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		Monitor:     req.Monitor,
 		DeviceIndex: req.DeviceIndex,
 		CacheDir:    cacheDir,
-	}
-	b, err := json.Marshal(wire)
+	})
 	if err != nil {
 		return nil, err
 	}
+	if !resp.OK || len(resp.Results) == 0 {
+		return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
+	}
+	out := make(map[int]MeasureResult, len(resp.Results))
+	for k, v := range resp.Results {
+		cid, cerr := strconv.Atoi(k)
+		if cerr != nil {
+			continue
+		}
+		if v.ErrorStage == infraStage {
+			return nil, infraf("%s", v.CheckStderr)
+		}
+		if v.SourceSHA256 == "" {
+			v.SourceSHA256 = sha
+		}
+		if v.CacheDir == "" {
+			v.CacheDir = cacheDir
+		}
+		out[cid] = v
+	}
+	return out, nil
+}
+
+func residentCache(cacheRoot, source string) (sha, cacheDir string) {
+	sha, err := SHA256File(source)
+	if err != nil {
+		return "", ""
+	}
+	return sha, (&Runner{}).cacheDirFor(cacheRoot, sha)
+}
+
+// exchangeLocked sends one request and waits for the reply carrying its id. Any protocol
+// error, timeout or cancellation kills the worker so that no later request reads old data.
+func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Duration, wire residentRequest) (residentResponse, error) {
+	var none residentResponse
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return none, err
+	}
+	if err := w.ensureLocked(); err != nil {
+		return none, err
+	}
+	w.seq++
+	wire.ID = w.seq
+	b, err := json.Marshal(wire)
+	if err != nil {
+		return none, err
+	}
 	if _, err := w.stdin.Write(append(b, '\n')); err != nil {
 		w.resetLocked()
-		return nil, fmt.Errorf("resident worker write failed: %w", err)
+		return none, fmt.Errorf("resident worker write failed: %w", err)
 	}
 
 	timeout := w.Timeout
 	if timeout <= 0 {
-		timeout = req.Timeout
+		timeout = reqTimeout
 	}
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
 	type readRes struct {
-		line []byte
+		resp residentResponse
 		err  error
 	}
 	ch := make(chan readRes, 1)
 	r := w.reader
 	go func() {
-		line, rerr := r.ReadBytes('\n')
-		ch <- readRes{line: line, err: rerr}
+		resp, rerr := readReply(r, wire.ID)
+		ch <- readRes{resp, rerr}
 	}()
 
 	select {
 	case rr := <-ch:
 		if rr.err != nil {
 			w.resetLocked()
-			return nil, fmt.Errorf("resident worker read failed: %w", rr.err)
 		}
-		var resp residentResponse
-		if err := json.Unmarshal(rr.line, &resp); err != nil {
-			w.resetLocked()
-			return nil, fmt.Errorf("resident worker invalid JSON: %w", err)
-		}
-		if !resp.OK || len(resp.Results) == 0 {
-			return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
-		}
-		out := make(map[int]MeasureResult, len(resp.Results))
-		for k, v := range resp.Results {
-			cid, cerr := strconv.Atoi(k)
-			if cerr != nil {
-				continue
-			}
-			if v.SourceSHA256 == "" {
-				v.SourceSHA256 = sha
-			}
-			if v.CacheDir == "" {
-				v.CacheDir = cacheDir
-			}
-			out[cid] = v
-		}
-		return out, nil
+		return rr.resp, rr.err
+	case <-ctx.Done():
+		w.resetLocked()
+		return none, fmt.Errorf("resident worker canceled: %w", ctx.Err())
 	case <-time.After(timeout):
 		w.resetLocked()
-		return nil, fmt.Errorf("resident worker timed out after %v", timeout)
+		return none, fmt.Errorf("resident worker timed out after %v", timeout)
+	}
+}
+
+// readReply skips replies to older requests. A reply without an id (0) is accepted for
+// workers that do not echo it.
+func readReply(r *bufio.Reader, id int64) (residentResponse, error) {
+	for range maxStaleReplies + 1 {
+		line, err := readLine(r, maxResidentLine)
+		if err != nil {
+			return residentResponse{}, fmt.Errorf("resident worker read failed: %w", err)
+		}
+		var resp residentResponse
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return residentResponse{}, fmt.Errorf("resident worker invalid JSON: %w", err)
+		}
+		switch {
+		case resp.ID == 0 || resp.ID == id:
+			return resp, nil
+		case resp.ID > id:
+			return residentResponse{}, fmt.Errorf("resident worker replied to unknown id %d (want %d)", resp.ID, id)
+		}
+	}
+	return residentResponse{}, fmt.Errorf("resident worker sent too many stale replies before id %d", id)
+}
+
+func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line) > limit {
+			return nil, fmt.Errorf("line exceeds %d bytes", limit)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
 	}
 }

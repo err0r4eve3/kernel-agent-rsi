@@ -83,6 +83,9 @@ type ScreenConfig struct {
 
 // withDefaults fills zero-valued knobs; OutputDir is created on demand.
 func (cfg *ScreenConfig) withDefaults() error {
+	if cfg.Ctx == nil {
+		cfg.Ctx = context.Background()
+	}
 	if cfg.Mode == "" {
 		cfg.Mode = "public"
 	}

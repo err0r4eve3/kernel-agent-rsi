@@ -218,7 +218,7 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	plan.TotalMs = raw.totalMs
 	plan.TokensPerSec = raw.tps
 	if perr != nil {
-		return plan, fmt.Errorf("planner content invalid: %w", perr)
+		return plan, fmt.Errorf("planner: %w: %w", errUnusableReply, perr)
 	}
 	if len(plan.Steps) > horizon {
 		plan.Steps = plan.Steps[:horizon]

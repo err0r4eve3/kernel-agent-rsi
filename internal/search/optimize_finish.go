@@ -9,25 +9,39 @@ import (
 	"time"
 )
 
-// finish confirms the champion, runs the optional final sweep, and writes the summary.
-func (r *optimizeRun) finish(ctx context.Context) {
-	r.sum.Best = r.arch.Best()
-	confirmChampion(ctx, &r.cfg, r.arch, &r.sum, r.outDir, r.sharedCache, r.defaultDev)
-	r.sum.Best = r.arch.Best()
+// finish confirms the champion, runs the optional final sweep, and writes the state and the summary.
+// runErr is what stopped the search loop, if anything; finish returns it, or its own first error.
+func (r *optimizeRun) finish(ctx context.Context, runErr error) error {
+	if !stopsRun(ctx, runErr) {
+		if err := r.confirmChampion(ctx); runErr == nil {
+			runErr = err
+		}
+	}
+	r.sum.Best = r.best()
 	// Optional autotune when the caller supplied a global TuneSpace.
-	if r.cfg.TuneSpace != nil && r.sum.Best != nil && r.sum.Best.ID != "root" && r.sum.TuneReport == nil {
-		tc := r.tuneConfig(r.sum.Best.SourcePath, *r.cfg.TuneSpace, "autotune")
+	if runErr == nil && r.cfg.TuneSpace != nil && r.sum.Best != nil && r.sum.Best.ID != "root" && r.sum.TuneReport == nil {
+		tc := r.tuneConfig(ctx, r.sum.Best.SourcePath, *r.cfg.TuneSpace, "autotune")
 		tc.MultiFidelity = r.cfg.MultiFidelityTune
 		tc.PromoteTopK = r.cfg.PromoteTopK
-		if tr, err := RunAutotune(tc); err == nil {
+		tr, err := RunAutotune(tc)
+		if err == nil {
 			r.sum.TuneReport = &tr
+		} else if stopsRun(ctx, err) {
+			runErr = err
 		}
+	}
+	r.mu.Lock()
+	r.saveSearchStateLocked()
+	r.mu.Unlock()
+	if runErr != nil {
+		r.sum.StopReason = runErr.Error()
 	}
 	r.fillTelemetry()
 	r.synthesizeRouter()
 	if b, err := json.MarshalIndent(r.sum, "", "  "); err == nil {
 		_ = os.WriteFile(filepath.Join(r.outDir, "optimize-summary.json"), append(b, '\n'), 0o644)
 	}
+	return runErr
 }
 
 func (r *optimizeRun) fillTelemetry() {

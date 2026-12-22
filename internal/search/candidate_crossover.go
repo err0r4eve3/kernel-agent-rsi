@@ -1,45 +1,46 @@
 package search
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
 // tryCrossover merges a winner with the best winner of another family (A ⊕ B) at zero LLM cost.
-func (r *optimizeRun) tryCrossover(c *candidateEval) attemptResult {
+// A non-nil error means the run must stop.
+func (r *optimizeRun) tryCrossover(ctx context.Context, c *candidateEval) error {
 	if !r.cfg.EnableCrossover || !c.rep.Passed || c.gainPct <= 0 {
-		return attemptProceed
+		return nil
 	}
 	partner := r.pickCrossoverPartner(c)
 	if partner == nil {
-		return attemptProceed
+		return nil
 	}
 	partnerBytes, err := os.ReadFile(partner.SourcePath)
 	if err != nil {
-		return attemptProceed
+		return nil
 	}
 	merged, ok, _ := patch.RecombineDiffs(string(r.ctrlRaw), c.src, string(partnerBytes))
 	if !ok {
-		return attemptProceed
+		return nil
 	}
 	if !r.cfg.SkipT0 {
 		if gErr := tools.CheckProtectedDiff(string(r.ctrlRaw), merged, r.cfg.ProtectedPatterns); gErr != "" {
-			return attemptRepair
+			return nil // the merge is unusable, but the candidate itself is fine
 		}
 	}
 	r.mu.Lock()
 	seen := r.arch.Seen(merged)
 	r.mu.Unlock()
-	if !seen {
-		r.evalCrossover(c, partner, merged)
+	if seen {
+		return nil
 	}
-	return attemptProceed
+	return r.evalCrossover(ctx, c, partner, merged)
 }
 
 func (r *optimizeRun) pickCrossoverPartner(c *candidateEval) *Candidate {
@@ -67,20 +68,23 @@ func (r *optimizeRun) pickCrossoverPartner(c *candidateEval) *Candidate {
 	return bestPartner
 }
 
-func (r *optimizeRun) evalCrossover(c *candidateEval, partner *Candidate, merged string) {
-	xID := fmt.Sprintf("x-%s-%s", c.id, partner.ID)
-	xPath := filepath.Join(r.outDir, xID+r.ext)
+func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partner *Candidate, merged string) error {
+	xID := crossoverID(c.id, partner.ID)
+	xPath := unusedPath(filepath.Join(r.outDir, xID), r.ext)
 	if err := os.WriteFile(xPath, []byte(merged), 0o644); err != nil {
-		return
+		return nil
 	}
 	family := c.fam + "+" + partner.Family
 	r.sum.Telemetry.CrossoverAttempts++
 	r.sum.Telemetry.ZeroLLMEvals++
 	start := time.Now()
-	xrep, err := funnel.RunScreen(r.screenConfig(xID, xPath, family))
+	xrep, err := r.screen(ctx, r.screenConfig(xID, xPath, family))
 	r.totalEvalMs += time.Since(start).Milliseconds()
+	if stopsRun(ctx, err) {
+		return err
+	}
 	if err != nil {
-		return
+		return nil
 	}
 	r.sum.Telemetry.CandidatesEvaluated++
 	xg, xv := weightedVerdictGain(xrep.Verdicts, r.cfg.CaseWeights)
@@ -108,6 +112,17 @@ func (r *optimizeRun) evalCrossover(c *candidateEval, partner *Candidate, merged
 	}
 	r.saveSearchStateLocked()
 	r.mu.Unlock()
+	return nil
+}
+
+// crossoverID names a merge after both parents. A merge of merges grows with every generation, so a
+// long name is cut and closed with a hash to stay a valid file name.
+func crossoverID(a, b string) string {
+	id := "x-" + a + "-" + b
+	if len(id) > 100 {
+		id = id[:80] + "-" + hashContent(id)[:12]
+	}
+	return id
 }
 
 func pairKey(a, b string) string {

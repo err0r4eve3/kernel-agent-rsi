@@ -9,8 +9,11 @@ import (
 // runSequential alternates one LLM call with one evaluation.
 func (r *optimizeRun) runSequential(ctx context.Context) error {
 	for iter := 0; iter < r.cfg.Budget; iter++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		r.mu.Lock()
-		snap := r.buildSnapshotLocked(iter)
+		snap := r.reserveSnapshotLocked(iter)
 		r.mu.Unlock()
 		req, turn := r.buildTurn(r.execSession, turnSpec{iter: iter, snap: snap})
 		r.sum.Telemetry.LLMCalls++
@@ -20,8 +23,13 @@ func (r *optimizeRun) runSequential(ctx context.Context) error {
 		if perr != nil {
 			r.sum.Telemetry.FailedLLMCalls++
 			r.recordFailureDigest("proposer error: " + perr.Error())
+			r.releaseSnapshot(snap)
+			if err := r.noteLLMResult(ctx, roleExecutor, perr); err != nil {
+				return err
+			}
 			continue
 		}
+		r.llmFailures[roleExecutor] = 0
 		if r.execSession != nil {
 			r.execSession.CommitPrepared(turn, CompactAssistantJSON(prop))
 		}
@@ -61,7 +69,7 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 				return
 			}
 			r.mu.Lock()
-			snap := r.buildSnapshotLocked(iter)
+			snap := r.reserveSnapshotLocked(iter)
 			r.mu.Unlock()
 			req, turn := r.buildTurn(r.execSession, turnSpec{iter: iter, snap: snap})
 			t0 := time.Now()
@@ -89,8 +97,15 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 		if item.err != nil {
 			r.sum.Telemetry.FailedLLMCalls++
 			r.recordFailureDigest("proposer error: " + item.err.Error())
+			r.releaseSnapshot(item.snap)
+			if err := r.noteLLMResult(ctx, roleExecutor, item.err); err != nil {
+				pcancel()
+				wg.Wait()
+				return err
+			}
 			continue
 		}
+		r.llmFailures[roleExecutor] = 0
 		if r.execSession != nil {
 			r.execSession.CommitPrepared(item.turn, CompactAssistantJSON(item.prop))
 		}
@@ -106,5 +121,5 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 		r.sum.IterationsRun++
 	}
 	wg.Wait()
-	return nil
+	return ctx.Err()
 }

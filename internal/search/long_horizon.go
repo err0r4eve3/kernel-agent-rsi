@@ -25,6 +25,8 @@ type longHorizonEngine struct {
 	inPlateauActive     bool
 	activeHint          string
 	lastRecalledPairIDs []int64
+	baselineUs          map[int]float64 // shared with optimizeRun, guarded by its mu
+	deferGains          bool            // gains are stored by storeGain after the champion re-test
 }
 
 func newLongHorizonEngine(ctx context.Context, db *store.DB, campaignID, archTag string, numIslands int) *longHorizonEngine {
@@ -149,7 +151,7 @@ func (lh *longHorizonEngine) Observe(
 		Strategy:     cand.Family,
 		Code:         candSrc,
 		CodeLen:      len(candSrc),
-		CaseSpeedups: cand.CaseLatenciesUs,
+		CaseSpeedups: caseSpeedups(cand, lh.baselineUs),
 		Objective:    cand.SpeedupPct,
 		Valid:        cand.Valid,
 	}
@@ -187,52 +189,10 @@ func (lh *longHorizonEngine) Observe(
 			lh.lastRecalledPairIDs = nil
 		}
 
-		// 2. Anti-poisoning admission check for slow-fast pairs.
+		// 2. A gain becomes experience now, or after the champion re-test when that is on.
 		if cand.Valid && cand.SpeedupPct > 0 {
-			diffHunk := memory.UnifiedDiff(cand.ParentID, cand.ID, parentSrc, candSrc)
-			if len(diffHunk) > 1000 {
-				diffHunk = diffHunk[:1000] + "\n...[truncated]"
-			}
-			monotone := true
-			for _, v := range cand.CaseVerdicts {
-				uv := strings.ToUpper(strings.TrimSpace(v))
-				if uv == "REGRESSION" || uv == "INCORRECT" {
-					monotone = false
-					break
-				}
-			}
-			if _, admitted, _, err := lh.storeDB.AdmitSlowFastPair(ctx, store.SlowFastPair{
-				CampaignID:        lh.campaignID,
-				BottleneckTag:     cand.Family,
-				ArchTag:           lh.archTag,
-				WaveWidth:         lh.waveWidth,
-				DiffHunk:          diffHunk,
-				SOLDelta:          cand.SpeedupPct / 100.0,
-				SpeedupPct:        cand.SpeedupPct,
-				Verified:          true,
-				MonotoneAllShapes: monotone,
-				AnomalyAudit:      cand.AnomalyAudit,
-				LibEffPct:         cand.LibEffPct,
-				RooflineRho:       cand.RooflineRho,
-			}); err == nil && admitted {
-				sum.Telemetry.SlowFastPairsSaved++
-			}
-			_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
-				CampaignID:     lh.campaignID,
-				BottleneckTag:  cand.Family,
-				Strategy:       cand.Family,
-				Outcome:        "gain",
-				SOLDelta:       cand.SpeedupPct / 100.0,
-				EvidenceNodeID: cand.ID,
-			})
-			bullet := "Verified gain via " + cand.Family + " (node " + cand.ID + ")"
-			if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
-				Action:  "add",
-				Scope:   "global",
-				Section: cand.Family,
-				Content: bullet,
-			}}); err == nil {
-				sum.Telemetry.PlaybookBulletsApplied++
+			if !lh.deferGains {
+				lh.storeGain(ctx, cand, parentSrc, candSrc, sum)
 			}
 		} else if !cand.Valid || cand.SpeedupPct < 0 {
 			outcome := "loss"
@@ -267,6 +227,83 @@ func (lh *longHorizonEngine) Observe(
 		lh.inPlateauActive = false
 		lh.activeHint = ""
 	}
+}
+
+// storeGain writes a verified gain to the slow-fast pairs (after the anti-poisoning admission check),
+// the experience edges, and the playbook.
+func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, parentSrc, candSrc string, sum *OptimizeSummary) {
+	if lh == nil || lh.storeDB == nil || lh.campaignID == "" {
+		return
+	}
+	diffHunk := memory.UnifiedDiff(cand.ParentID, cand.ID, parentSrc, candSrc)
+	if len(diffHunk) > 1000 {
+		diffHunk = diffHunk[:1000] + "\n...[truncated]"
+	}
+	monotone := true
+	for _, v := range cand.CaseVerdicts {
+		uv := strings.ToUpper(strings.TrimSpace(v))
+		if uv == "REGRESSION" || uv == "INCORRECT" {
+			monotone = false
+			break
+		}
+	}
+	if _, admitted, _, err := lh.storeDB.AdmitSlowFastPair(ctx, store.SlowFastPair{
+		CampaignID:        lh.campaignID,
+		BottleneckTag:     cand.Family,
+		ArchTag:           lh.archTag,
+		WaveWidth:         lh.waveWidth,
+		DiffHunk:          diffHunk,
+		SOLDelta:          cand.SpeedupPct / 100.0,
+		SpeedupPct:        cand.SpeedupPct,
+		Verified:          true,
+		MonotoneAllShapes: monotone,
+		AnomalyAudit:      cand.AnomalyAudit,
+		LibEffPct:         cand.LibEffPct,
+		RooflineRho:       cand.RooflineRho,
+	}); err == nil && admitted {
+		sum.Telemetry.SlowFastPairsSaved++
+	}
+	_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
+		CampaignID:     lh.campaignID,
+		BottleneckTag:  cand.Family,
+		Strategy:       cand.Family,
+		Outcome:        "gain",
+		SOLDelta:       cand.SpeedupPct / 100.0,
+		EvidenceNodeID: cand.ID,
+	})
+	bullet := "Verified gain via " + cand.Family + " (node " + cand.ID + ")"
+	if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
+		Action:  "add",
+		Scope:   "global",
+		Section: cand.Family,
+		Content: bullet,
+	}}); err == nil {
+		sum.Telemetry.PlaybookBulletsApplied++
+	}
+}
+
+// caseSpeedups converts latencies to speedup ratios (baseline / candidate, higher is better). A case
+// without a measured baseline uses the candidate's overall gain.
+func caseSpeedups(cand Candidate, baselineUs map[int]float64) map[int]float64 {
+	if len(cand.CaseLatenciesUs) == 0 {
+		return nil
+	}
+	overall := 1.0
+	if cand.SpeedupPct < 100 {
+		overall = 100 / (100 - cand.SpeedupPct)
+	}
+	out := make(map[int]float64, len(cand.CaseLatenciesUs))
+	for cid, lat := range cand.CaseLatenciesUs {
+		if lat <= 0 {
+			continue
+		}
+		if base := baselineUs[cid]; base > 0 {
+			out[cid] = base / lat
+		} else {
+			out[cid] = overall
+		}
+	}
+	return out
 }
 
 // RecallForMode fetches hardware/wave-width gated context ranked by Q1 (feasibility/fix)

@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,11 +30,15 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		headroomUs:      make(map[int]float64),
 		triedCrossovers: make(map[string]bool),
 		seenCanonical:   make(map[string]bool),
+		seenSweeps:      make(map[string]bool),
+		llmFailures:     make(map[string]int),
 	}
 	if err := r.initPaths(); err != nil {
 		return nil, err
 	}
-	r.initArchive()
+	if err := r.initArchive(); err != nil {
+		return nil, err
+	}
 	r.initProbes()
 	if err := r.initCampaign(ctx); err != nil {
 		return nil, err
@@ -52,7 +57,6 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.staticPrefix = brief.BuildImmutablePrefix(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, r.headroomLines, 2400)
 	r.initMode()
 	r.initSessions()
-	r.runDay0Tune(ctx)
 	return r, nil
 }
 
@@ -120,15 +124,12 @@ func (r *optimizeRun) sourceCacheDir(srcPath string) string {
 }
 
 // initArchive resumes the archive and bandit from StateFile, or starts from the control.
-func (r *optimizeRun) initArchive() {
+func (r *optimizeRun) initArchive() error {
 	r.archPath = r.cfg.StateFile
 	if r.archPath != "" {
 		r.banditPath = r.archPath + ".bandit.json"
-		if loaded, err := LoadArchive(r.archPath); err == nil {
-			r.arch = loaded
-		}
-		if loaded, err := LoadBandit(r.banditPath); err == nil {
-			r.bandit = loaded
+		if err := r.resumeState(); err != nil {
+			return err
 		}
 	}
 	if r.arch == nil {
@@ -143,10 +144,51 @@ func (r *optimizeRun) initArchive() {
 			Valid:      true,
 		}, string(r.ctrlRaw))
 	}
+	r.arch.ControlHash = hashContent(string(r.ctrlRaw))
+	r.arch.RunSeq++
+	if r.arch.RunSeq > 1 {
+		r.idPrefix = fmt.Sprintf("s%d-", r.arch.RunSeq)
+	}
 	if r.bandit == nil {
 		r.bandit = NewBandit()
 	}
 	r.sum = OptimizeSummary{Strategy: r.arch.Strategy}
+	return nil
+}
+
+// resumeState loads the archive and bandit. A missing file means a new search; a file that exists but
+// cannot be used is an error, because starting over would overwrite the recorded candidates.
+func (r *optimizeRun) resumeState() error {
+	loaded, err := LoadArchive(r.archPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("state file %s is unreadable (move it away to start a new search): %w", r.archPath, err)
+	}
+	root := loaded.byID["root"]
+	if root == nil {
+		return fmt.Errorf("state file %s has no root candidate; move it away to start a new search", r.archPath)
+	}
+	want := loaded.ControlHash
+	if want == "" {
+		want = root.SourceHash // state files written before control_hash existed
+	}
+	if got := hashContent(string(r.ctrlRaw)); want != "" && want != got {
+		return fmt.Errorf("state file %s was recorded for another control source (sha256 %.12s, %s has %.12s): "+
+			"restore the old control or use a new state file", r.archPath, want, r.cfg.ControlPath, got)
+	}
+	root.SourcePath = r.cfg.ControlPath
+	loaded.RunSeq = maxInt(loaded.RunSeq, 1)
+	if n := loaded.dropStaleSources(func(src string) { r.seenCanonical[CanonicalCodeHash(src)] = true }); n > 0 {
+		r.recordFailureDigest(fmt.Sprintf("%d earlier candidates were dropped on resume: their source files changed or are missing", n))
+	}
+	r.arch = loaded
+	r.bandit, err = LoadBandit(r.banditPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("bandit state %s is unreadable (move it away to reset it): %w", r.banditPath, err)
+	}
+	return nil
 }
 
 // initProbes assembles the canonical probe registry and unified resource scheduler.
@@ -292,6 +334,8 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 		}
 		r.lh = newLongHorizonEngine(ctx, r.cfg.Store, r.campaignID, lhArchTag, r.cfg.NumIslands)
 		r.lh.waveWidth = r.cfg.WaveWidth
+		r.lh.baselineUs = r.baselineUs
+		r.lh.deferGains = r.confirmsChampion()
 		if r.lh.waveWidth == 0 && r.cfg.ArchSpec != nil && r.cfg.ArchSpec.WarpSize != nil {
 			r.lh.waveWidth = int(*r.cfg.ArchSpec.WarpSize)
 		}
@@ -365,7 +409,7 @@ func (r *optimizeRun) initSessions() {
 	if usePrefixSession {
 		sysPrompt := buildSystemPrompt(r.staticPrefix)
 		if r.sessionPath != "" {
-			if loaded, lerr := LoadPrefixSession(r.sessionPath); lerr == nil {
+			if loaded, lerr := LoadPrefixSession(r.sessionPath); lerr == nil && loaded.baselineSrc == string(r.ctrlRaw) {
 				r.execSession = loaded
 			}
 		}

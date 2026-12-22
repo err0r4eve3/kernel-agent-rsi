@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -64,6 +65,7 @@ type TuneReport struct {
 }
 
 type TuneConfig struct {
+	Ctx             context.Context // nil means context.Background()
 	TemplatePath    string
 	ControlPath     string
 	Cases           []int
@@ -130,6 +132,9 @@ type tuner struct {
 }
 
 func newTuner(cfg TuneConfig) (*tuner, error) {
+	if cfg.Ctx == nil {
+		cfg.Ctx = context.Background()
+	}
 	raw, err := os.ReadFile(cfg.TemplatePath)
 	if err != nil {
 		return nil, err
@@ -179,6 +184,9 @@ func prunedTrial(params map[string]string, why string) TuneTrial {
 
 // eval renders and screens one parameter assignment. It is safe to call from several goroutines.
 func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int) (TuneTrial, error) {
+	if err := t.cfg.Ctx.Err(); err != nil {
+		return TuneTrial{}, err
+	}
 	if ok, why := checkStaticFeasibility(params, t.cfg.Space, t.cfg.ArchSpec); !ok {
 		t.mu.Lock()
 		t.rep.PrunedStatic++
@@ -221,6 +229,7 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) funnel.ScreenConfig {
 	lam := 0.5
 	sc := funnel.ScreenConfig{
+		Ctx:             t.cfg.Ctx,
 		ControlPath:     t.cfg.ControlPath,
 		CandidatePath:   candPath,
 		Cases:           t.cfg.Cases,

@@ -126,7 +126,10 @@ func cmdScreen(args []string) error {
 		defer resWorker.Close()
 	}
 	lVal := *lam
+	ctx, stop := interruptContext()
+	defer stop()
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
+		Ctx:             ctx,
 		ControlPath:     *ctrl,
 		CandidatePath:   *cand,
 		Cases:           cases,
@@ -262,7 +265,10 @@ func cmdAutotune(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, stop := interruptContext()
+	defer stop()
 	rep, err := search.RunAutotune(search.TuneConfig{
+		Ctx:           ctx,
 		TemplatePath:  *tmpl,
 		ControlPath:   *ctrl,
 		Cases:         cases,

@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,7 +46,7 @@ type candidateEval struct {
 	stepInstr  string
 	stagingTTL int
 	expectRes  string
-	tag        string
+	tag        string // candidate ID without the repair suffix
 	fam        string
 	outcome    *evalOutcome
 
@@ -57,6 +58,7 @@ type candidateEval struct {
 	errorLines []int
 
 	// Result of the current attempt.
+	sweepOnly bool // the proposal only sweeps parameters of the unchanged parent
 	id        string
 	path      string
 	src       string
@@ -85,24 +87,28 @@ func (r *optimizeRun) evalProposal(ctx context.Context, req evalRequest) evalOut
 			stepInstr:  req.stepInstr,
 			stagingTTL: req.stagingTTL,
 			expectRes:  req.expectRes,
-			tag:        fmt.Sprintf("it%02d", req.snap.iter),
+			tag:        fmt.Sprintf("%sit%02d", r.idPrefix, req.snap.iter),
 			fam:        item.Family,
 			outcome:    &outcome,
 			prop:       item,
 		}
 		if len(req.prop.Batch) > 0 {
-			c.tag = fmt.Sprintf("it%02d-b%d", req.snap.iter, bIdx)
+			c.tag = fmt.Sprintf("%sit%02d-b%d", r.idPrefix, req.snap.iter, bIdx)
 		}
 		if c.fam == "" {
 			c.fam = req.snap.rec.Family
 		}
 		for ; c.attempt <= r.cfg.MaxRepairAttempts; c.attempt++ {
-			if r.runAttempt(ctx, c) == attemptDone {
+			res := r.runAttempt(ctx, c)
+			if outcome.err == nil {
+				outcome.err = ctx.Err()
+			}
+			if outcome.err != nil {
+				return outcome
+			}
+			if res == attemptDone {
 				break
 			}
-		}
-		if outcome.err != nil {
-			return outcome
 		}
 	}
 	return outcome
@@ -122,7 +128,10 @@ func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptR
 		c.outcome.err = err
 		return attemptDone
 	}
-	tuned := r.tuneCandidate(c)
+	tuned, res := r.tuneCandidate(ctx, c)
+	if res != attemptProceed {
+		return res
+	}
 	c.evalStart = time.Now()
 	if tuned != nil {
 		c.rep = *tuned
@@ -131,8 +140,9 @@ func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptR
 	}
 	r.scoreCandidate(ctx, c)
 	r.recordCandidate(ctx, c)
-	if res := r.tryCrossover(c); res != attemptProceed {
-		return res
+	if err := r.tryCrossover(ctx, c); err != nil {
+		c.outcome.err = err
+		return attemptDone
 	}
 	r.maybeDream()
 	return r.diagnoseFailure(c)
@@ -158,10 +168,12 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 	r.recordPromptTokens(repaired)
 	if rerr != nil {
 		r.sum.Telemetry.FailedLLMCalls++
+		c.outcome.err = r.noteLLMResult(ctx, roleExecutor, rerr)
 		r.recordFailureDigest("repair proposer error: " + rerr.Error())
 		c.outcome.summary = "repair error"
 		return false
 	}
+	r.llmFailures[roleExecutor] = 0
 	if r.execSession != nil {
 		r.execSession.CommitPrepared(rTurn, CompactAssistantJSON(repaired))
 	}
@@ -183,7 +195,14 @@ func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 		return attemptRepair
 	}
 	c.src = src
+	c.sweepOnly = c.prop.TuneSpace != nil && len(c.prop.TuneSpace.Params) > 0 && r.sameCode(src, c.snap.parentSource)
 	return attemptProceed
+}
+
+// sameCode compares two sources. Real kernels are compared without comments; with SkipT0 the
+// comments count, because synthetic adapters are configured through them.
+func (r *optimizeRun) sameCode(a, b string) bool {
+	return a == b || (!r.cfg.SkipT0 && CanonicalCodeHash(a) == CanonicalCodeHash(b))
 }
 
 // checkEditRules rejects sources that break an edit policy, before any compile or GPU time.
@@ -219,8 +238,9 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 		c.outcome.summary = "lock reject: " + lvs[0].Rule
 		return attemptRepair
 	}
-	// Deterministic anti-trivial diff gate (comment/whitespace/rename no-op).
-	if !r.cfg.SkipT0 && !r.cfg.DisableAntiTrivialGate {
+	// Deterministic anti-trivial diff gate (comment/whitespace/rename no-op). A pure sweep leaves the
+	// source unchanged on purpose.
+	if !c.sweepOnly && !r.cfg.SkipT0 && !r.cfg.DisableAntiTrivialGate {
 		if tr := CheckTrivialDiff(c.snap.parentSource, c.src); tr.Trivial {
 			r.mu.Lock()
 			r.sum.Telemetry.TrivialNoopRejects++
@@ -239,6 +259,9 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 
 // checkNovelty skips sources that were already evaluated or are near copies of one.
 func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
+	if c.sweepOnly {
+		return r.checkSweepNovelty(c)
+	}
 	// Check duplicate sources on BOTH initial and repair turns.
 	// Use comment-stripping CanonicalCodeHash when T0 lint is active (real kernel mode);
 	// when SkipT0 is set, fall back to exact arch.Seen so comment-configured synthetic adapters still work.
@@ -280,6 +303,21 @@ func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
 	return attemptProceed
 }
 
+// checkSweepNovelty skips a parameter sweep that already ran on the same parent.
+func (r *optimizeRun) checkSweepNovelty(c *candidateEval) attemptResult {
+	space, _ := json.Marshal(c.prop.TuneSpace)
+	key := hashContent(c.src) + string(space)
+	if r.seenSweeps[key] {
+		r.sum.Duplicates++
+		c.outcome.hadDup = true
+		c.outcome.summary = "duplicate sweep skipped"
+		r.recordFailureDigest(c.tag + " (" + c.fam + "): this parameter sweep already ran on this parent; change the parameters or their values")
+		return attemptDone
+	}
+	r.seenSweeps[key] = true
+	return attemptProceed
+}
+
 func (r *optimizeRun) writeCandidate(ctx context.Context, c *candidateEval) error {
 	if len(r.preflightIDs) > 0 {
 		if _, err := r.probeReg.Preflight(ctx, r.preflightIDs...); err != nil {
@@ -287,6 +325,6 @@ func (r *optimizeRun) writeCandidate(ctx context.Context, c *candidateEval) erro
 		}
 	}
 	c.id = fmt.Sprintf("%s-r%d", c.tag, c.attempt)
-	c.path = filepath.Join(r.outDir, c.id+r.ext)
+	c.path = unusedPath(filepath.Join(r.outDir, c.id), r.ext)
 	return os.WriteFile(c.path, []byte(c.src), 0o644)
 }

@@ -50,6 +50,8 @@ type Candidate struct {
 	Confirmed      *bool    `json:"confirmed,omitempty"`
 	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`
 	ConfirmReason  string   `json:"confirm_reason,omitempty"`
+	// StaleSource says why the source file no longer holds the measured code (set on resume).
+	StaleSource string `json:"stale_source,omitempty"`
 	// Non-monotonic staging metadata (inspired by K-Search multi-step structural refactors).
 	Staged           bool   `json:"staged,omitempty"`
 	StagingTTL       int    `json:"staging_ttl,omitempty"`
@@ -71,6 +73,11 @@ type Archive struct {
 	NumIslands        int
 	MigrationInterval int
 	ExploreC          float64
+
+	// ControlHash is the SHA-256 of the control source that every gain here is relative to.
+	ControlHash string
+	// RunSeq counts the RunOptimize calls that shared this archive; it keeps candidate IDs unique.
+	RunSeq int
 
 	All         []*Candidate
 	PerCaseBest map[int]*Candidate
@@ -116,8 +123,12 @@ func (a *Archive) Seen(sourceContent string) bool {
 }
 
 // Record adds a candidate to the archive, updates lineage MCTS value, MAP-Elites cell,
-// and triggers periodic cross-island elite migration.
-func (a *Archive) Record(c Candidate, sourceContent string) {
+// and triggers periodic cross-island elite migration. It returns false and changes nothing when
+// the ID is empty or already taken: a second node with the same ID would corrupt the lineage.
+func (a *Archive) Record(c Candidate, sourceContent string) bool {
+	if _, taken := a.byID[c.ID]; taken || c.ID == "" {
+		return false
+	}
 	if c.SourceHash == "" && sourceContent != "" {
 		c.SourceHash = hashContent(sourceContent)
 	}
@@ -135,9 +146,12 @@ func (a *Archive) Record(c Candidate, sourceContent string) {
 	a.All = append(a.All, node)
 	a.byID[node.ID] = node
 
-	// Backpropagate MCTS statistics along ancestor chain.
+	// Backpropagate MCTS statistics along ancestor chain. State files written before IDs were
+	// unique across runs can hold a cycle, so every ancestor is visited at most once.
 	curID := node.ParentID
-	for curID != "" {
+	visited := map[string]bool{node.ID: true}
+	for curID != "" && !visited[curID] {
+		visited[curID] = true
 		parent, ok := a.byID[curID]
 		if !ok {
 			break
@@ -149,22 +163,40 @@ func (a *Archive) Record(c Candidate, sourceContent string) {
 		curID = parent.ParentID
 	}
 
-	// Update island MAP-Elites cell.
-	if node.Valid {
-		isl := node.Island % a.NumIslands
-		if isl < 0 {
-			isl = 0
-		}
-		cell := fmt.Sprintf("%d:%d", node.FeatureX, node.FeatureY)
-		prev, ok := a.islands[isl][cell]
-		if !ok || node.SpeedupPct > prev.SpeedupPct {
-			a.islands[isl][cell] = node
-		}
-	}
+	a.placeInGrid(node)
+	a.updateSpecialists(node)
 
-	// Update per-case specialists even for mixed-effects candidates (only GAIN/CONTROL_ONLY shapes with valid latency).
+	a.step++
+	if a.Strategy == StrategyMAPElites && a.NumIslands > 1 && a.step%a.MigrationInterval == 0 {
+		a.Migrate()
+	}
+	return true
+}
+
+// placeInGrid updates the island MAP-Elites cell of a valid node.
+func (a *Archive) placeInGrid(node *Candidate) {
+	if !node.Valid {
+		return
+	}
+	isl := node.Island % a.NumIslands
+	if isl < 0 {
+		isl = 0
+	}
+	cell := fmt.Sprintf("%d:%d", node.FeatureX, node.FeatureY)
+	prev, ok := a.islands[isl][cell]
+	if !ok || node.SpeedupPct > prev.SpeedupPct {
+		a.islands[isl][cell] = node
+	}
+}
+
+// updateSpecialists updates the per-case best even for mixed-effects candidates (only GAIN/CONTROL_ONLY
+// shapes with valid latency). Demoted and stale candidates never qualify.
+func (a *Archive) updateSpecialists(node *Candidate) {
 	if a.PerCaseBest == nil {
 		a.PerCaseBest = make(map[int]*Candidate)
+	}
+	if node.StaleSource != "" || (node.Confirmed != nil && !*node.Confirmed) {
+		return
 	}
 	for cid, lat := range node.CaseLatenciesUs {
 		if lat <= 0 {
@@ -190,11 +222,49 @@ func (a *Archive) Record(c Candidate, sourceContent string) {
 			a.PerCaseBest[cid] = node
 		}
 	}
+}
 
-	a.step++
-	if a.Strategy == StrategyMAPElites && a.NumIslands > 1 && a.step%a.MigrationInterval == 0 {
-		a.Migrate()
+// rebuildDerived recomputes the island grids and the per-case bests after a candidate lost its place.
+func (a *Archive) rebuildDerived() {
+	for i := range a.islands {
+		a.islands[i] = make(map[string]*Candidate)
 	}
+	a.PerCaseBest = make(map[int]*Candidate)
+	for _, c := range a.All {
+		a.placeInGrid(c)
+		a.updateSpecialists(c)
+	}
+}
+
+// dropStaleSources invalidates candidates whose source file is missing or no longer matches the
+// recorded hash, and returns how many valid ones it dropped. It calls keep for every file that still
+// holds the measured code.
+func (a *Archive) dropStaleSources(keep func(source string)) int {
+	dropped := 0
+	for _, c := range a.All {
+		if c.ID == "root" || c.SourceHash == "" || c.StaleSource != "" {
+			continue
+		}
+		b, err := os.ReadFile(c.SourcePath)
+		switch {
+		case err != nil:
+			c.StaleSource = "source file is unreadable: " + err.Error()
+		case hashContent(string(b)) != c.SourceHash:
+			c.StaleSource = "source file was changed after the measurement"
+		default:
+			keep(string(b))
+			continue
+		}
+		if c.Valid {
+			dropped++
+		}
+		c.Valid = false
+		c.Staged = false
+		c.StagingRemaining = 0
+		delete(a.seenHash, c.SourceHash) // the code may be proposed and measured again
+	}
+	a.rebuildDerived()
+	return dropped
 }
 
 // Migrate copies each island's overall elite candidate to the next island ring neighbor.
@@ -231,6 +301,23 @@ func (a *Archive) Best() *Candidate {
 		if best == nil || c.SpeedupPct > best.SpeedupPct {
 			best = c
 		}
+	}
+	return best
+}
+
+// BestConfirmed returns the highest-speedup candidate that passed the fresh re-test, or the root.
+func (a *Archive) BestConfirmed() *Candidate {
+	var best *Candidate
+	for _, c := range a.All {
+		if !c.Valid || c.Confirmed == nil || !*c.Confirmed || c.SpeedupPct <= 0 {
+			continue
+		}
+		if best == nil || c.SpeedupPct > best.SpeedupPct {
+			best = c
+		}
+	}
+	if best == nil {
+		best = a.byID["root"]
 	}
 	return best
 }
@@ -347,6 +434,13 @@ func (a *Archive) PeekActiveStaged() *Candidate {
 	return nil
 }
 
+// ReleaseStaged gives back one staging turn that was reserved but never evaluated.
+func (a *Archive) ReleaseStaged(id string) {
+	if c := a.byID[id]; c != nil && c.Staged && c.StagingRemaining < c.StagingTTL {
+		c.StagingRemaining++
+	}
+}
+
 // PopActiveStaged returns the most recent active staged candidate and decrements its remaining TTL.
 func (a *Archive) PopActiveStaged() *Candidate {
 	c := a.PeekActiveStaged()
@@ -389,6 +483,8 @@ type persistedArchive struct {
 	MigrationInterval int            `json:"migration_interval"`
 	ExploreC          float64        `json:"explore_c"`
 	Step              int            `json:"step"`
+	ControlHash       string         `json:"control_hash,omitempty"`
+	RunSeq            int            `json:"run_seq,omitempty"`
 	All               []*Candidate   `json:"all"`
 	PerCaseBestIDs    map[int]string `json:"per_case_best_ids,omitempty"`
 }
@@ -411,6 +507,8 @@ func (a *Archive) Save(path string) error {
 		MigrationInterval: a.MigrationInterval,
 		ExploreC:          a.ExploreC,
 		Step:              a.step,
+		ControlHash:       a.ControlHash,
+		RunSeq:            a.RunSeq,
 		All:               a.All,
 		PerCaseBestIDs:    bestIDs,
 	}
@@ -440,26 +538,18 @@ func LoadArchive(path string) (*Archive, error) {
 		a.ExploreC = doc.ExploreC
 	}
 	a.step = doc.Step
+	a.ControlHash = doc.ControlHash
+	a.RunSeq = doc.RunSeq
 	for _, c := range doc.All {
 		if c == nil {
 			continue
 		}
 		a.All = append(a.All, c)
 		a.byID[c.ID] = c
-		if c.SourceHash != "" {
+		if c.SourceHash != "" && c.StaleSource == "" {
 			a.seenHash[c.SourceHash] = true
 		}
-		if c.Valid {
-			isl := c.Island % a.NumIslands
-			if isl < 0 {
-				isl = 0
-			}
-			cell := fmt.Sprintf("%d:%d", c.FeatureX, c.FeatureY)
-			prev, ok := a.islands[isl][cell]
-			if !ok || c.SpeedupPct > prev.SpeedupPct {
-				a.islands[isl][cell] = c
-			}
-		}
+		a.placeInGrid(c)
 	}
 	for cid, id := range doc.PerCaseBestIDs {
 		if c, ok := a.byID[id]; ok {
@@ -474,6 +564,8 @@ func (a *Archive) CloneSnapshot() *Archive {
 	cp := NewArchive(a.Strategy, a.BeamWidth, a.NumIslands, a.MigrationInterval)
 	cp.ExploreC = a.ExploreC
 	cp.step = a.step
+	cp.ControlHash = a.ControlHash
+	cp.RunSeq = a.RunSeq
 	for _, c := range a.All {
 		if c == nil {
 			continue

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 )
@@ -69,6 +72,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// interruptContext is canceled by Ctrl-C or SIGTERM, so that a command stops its evaluation processes
+// before it exits. They run in their own process groups and do not receive the terminal's signal.
+func interruptContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 func usage() {

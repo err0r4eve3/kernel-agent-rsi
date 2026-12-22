@@ -2,11 +2,14 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -28,6 +31,7 @@ type optimizeRun struct {
 	sessionPath string
 	ctrlRaw     []byte
 	defaultDev  int
+	idPrefix    string // "" in the first run, "s<n>-" when run n resumes a state file
 
 	probeReg     *probe.Registry
 	preflightIDs []string
@@ -46,6 +50,8 @@ type optimizeRun struct {
 	episodesSinceDream int
 	totalEvalMs        int64
 	points             []CostPoint
+	seenSweeps         map[string]bool
+	llmFailures        map[string]int // consecutive failed LLM calls by role
 
 	mu             sync.Mutex
 	sum            OptimizeSummary
@@ -81,24 +87,77 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	if err != nil {
 		return OptimizeSummary{}, err
 	}
+	err = r.runDay0Tune(ctx)
+	if err == nil {
+		err = r.runLoop(ctx)
+	}
+	// A stopped run still reports what it measured and stays resumable.
+	err = r.finish(ctx, err)
+	return r.sum, err
+}
+
+func (r *optimizeRun) runLoop(ctx context.Context) error {
 	switch {
 	case r.orchMode == "plan-execute" && r.cfg.Planner != nil:
-		err = newPlanExecutor(r).run(ctx)
+		return newPlanExecutor(r).run(ctx)
 	case r.orchMode == "pipelined" && r.cfg.Budget > 1:
-		err = r.runPipelined(ctx)
+		return r.runPipelined(ctx)
 	default:
-		err = r.runSequential(ctx)
+		return r.runSequential(ctx)
 	}
-	if err != nil {
-		return r.sum, err
+}
+
+// maxConsecutiveLLMFailures stops a run whose LLM endpoint is down or rejects the key.
+const maxConsecutiveLLMFailures = 5
+
+const (
+	rolePlanner  = "planner"
+	roleExecutor = "executor"
+)
+
+// noteLLMResult tracks consecutive LLM failures. A non-nil result means the run must stop: it was
+// canceled, or the LLM is unusable. A reply that arrived but could not be parsed is neither a
+// failure of the endpoint nor proof of progress, so it leaves the count unchanged. The planner and the
+// executor may use different endpoints, so each role has its own count.
+func (r *optimizeRun) noteLLMResult(ctx context.Context, role string, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
-	r.finish(ctx)
-	return r.sum, nil
+	if err == nil {
+		r.llmFailures[role] = 0
+		return nil
+	}
+	if errors.Is(err, errUnusableReply) {
+		return nil
+	}
+	r.llmFailures[role]++
+	if n := r.llmFailures[role]; n >= maxConsecutiveLLMFailures {
+		return fmt.Errorf("stopped after %d consecutive %s LLM failures: %w", n, role, err)
+	}
+	return nil
+}
+
+// stopsRun reports whether an evaluation error says nothing about the candidate: the run was canceled,
+// or the evaluation infrastructure itself is broken.
+func stopsRun(ctx context.Context, err error) bool {
+	return err != nil && (ctx.Err() != nil || errors.Is(err, adapter.ErrInfra))
+}
+
+// screen runs the funnel and retries once when the infrastructure failed, because a neighbor on the
+// same GPU can break one control run.
+func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funnel.ScreenReport, error) {
+	cfg.Ctx = ctx
+	rep, err := funnel.RunScreen(cfg)
+	if err != nil && ctx.Err() == nil && errors.Is(err, adapter.ErrInfra) {
+		rep, err = funnel.RunScreen(cfg)
+	}
+	return rep, err
 }
 
 // tuneConfig is the shared autotune setup; it verifies the top trials at T2.
-func (r *optimizeRun) tuneConfig(templatePath string, space TuneSpace, outName string) TuneConfig {
+func (r *optimizeRun) tuneConfig(ctx context.Context, templatePath string, space TuneSpace, outName string) TuneConfig {
 	return TuneConfig{
+		Ctx:             ctx,
 		TemplatePath:    templatePath,
 		ControlPath:     r.cfg.ControlPath,
 		Cases:           r.cfg.Cases,
@@ -111,7 +170,7 @@ func (r *optimizeRun) tuneConfig(templatePath string, space TuneSpace, outName s
 		MultiFidelity:   true,
 		PromoteTopK:     maxInt(1, r.cfg.PromoteTopK),
 		CacheFile:       r.cacheFile,
-		OutputDir:       filepath.Join(r.outDir, outName),
+		OutputDir:       unusedPath(filepath.Join(r.outDir, outName), ""),
 		SharedCacheRoot: r.sharedCache,
 		Policy:          r.cfg.LintPolicy,
 		CaseWeights:     r.cfg.CaseWeights,
@@ -163,6 +222,18 @@ func (r *optimizeRun) saveSearchStateLocked() {
 	if r.archPath != "" {
 		_ = r.arch.Save(r.archPath)
 		_ = r.bandit.Save(r.banditPath)
+	}
+}
+
+// unusedPath returns base+ext, or base.2+ext, base.3+ext, ... when that name exists. Archived
+// candidates point at their source files, so a later run must not write over them.
+func unusedPath(base, ext string) string {
+	path := base + ext
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(path); err != nil {
+			return path
+		}
+		path = fmt.Sprintf("%s.%d%s", base, n, ext)
 	}
 }
 

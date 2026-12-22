@@ -131,7 +131,10 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 		return err
 	}
 	lam := 0.5
+	ctx, stop := interruptContext()
+	defer stop()
 	srep, err := funnel.RunScreen(funnel.ScreenConfig{
+		Ctx:             ctx,
 		ControlPath:     ctrlFile,
 		CandidatePath:   fastFile,
 		Cases:           []int{1, 2, 3},

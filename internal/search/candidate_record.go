@@ -62,6 +62,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		Family:          c.fam,
 		EpisodeID:       c.rep.EpisodeRecorded,
 		SourcePath:      c.path,
+		SourceHash:      hashContent(c.src),
 		Verdict:         c.verdict,
 		SpeedupPct:      c.gainPct,
 		CaseLatenciesUs: c.caseLats,
@@ -80,20 +81,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	if r.lh != nil {
 		r.lh.Observe(ctx, candRec, c.snap.parentSource, c.src, c.rep.ErrorStage, c.rep.CompilerDiag, &r.sum)
 	}
-	if r.cfg.Store != nil {
-		_ = r.cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
-			CampaignID: r.campaignID,
-			NodeID:     candRec.ID,
-			ParentID:   candRec.ParentID,
-			IslandID:   candRec.Island,
-			Family:     candRec.Family,
-			Strategy:   string(r.arch.Strategy),
-			CodeHash:   candRec.SourceHash,
-			CodeLen:    len(c.src),
-			SpeedupPct: candRec.SpeedupPct,
-			Valid:      candRec.Valid,
-		})
-	}
+	r.storeNodeLocked(ctx, candRec, len(c.src))
 	r.updateStagingLocked(c)
 	r.bandit.Observe(c.fam, c.gainPct, valid && c.gainPct > 0)
 	r.saveSearchStateLocked()
@@ -108,6 +96,25 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		InputTokens:  c.prop.InputTokens,
 		OutputTokens: c.prop.OutputTokens,
 		Valid:        valid,
+	})
+}
+
+// storeNodeLocked writes the candidate's search node when a campaign store is attached.
+func (r *optimizeRun) storeNodeLocked(ctx context.Context, cand Candidate, codeLen int) {
+	if r.cfg.Store == nil {
+		return
+	}
+	_ = r.cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
+		CampaignID: r.campaignID,
+		NodeID:     cand.ID,
+		ParentID:   cand.ParentID,
+		IslandID:   cand.Island,
+		Family:     cand.Family,
+		Strategy:   string(r.arch.Strategy),
+		CodeHash:   cand.SourceHash,
+		CodeLen:    codeLen,
+		SpeedupPct: cand.SpeedupPct,
+		Valid:      cand.Valid,
 	})
 }
 

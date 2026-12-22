@@ -9,6 +9,7 @@ import (
 
 // prefetchedExec is the result of an executor call that ran ahead of its plan step.
 type prefetchedExec struct {
+	snap loopSnapshot // the edits only apply to this parent
 	turn *PreparedTurn
 	prop ProposalResponse
 	err  error
@@ -45,25 +46,31 @@ func newPlanExecutor(r *optimizeRun) *planExecutor {
 func (p *planExecutor) run(ctx context.Context) error {
 	maxAttempts := p.cfg.Budget * 3
 	for attempt := 0; attempt < maxAttempts && p.evalsCompleted < p.cfg.Budget; attempt++ {
-		if ctx.Err() != nil {
-			break
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if len(p.queue) == 0 && p.planCooldown == 0 && !p.refillQueue(ctx) {
-			continue
+		if len(p.queue) == 0 && p.planCooldown == 0 {
+			ready, err := p.refillQueue(ctx)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				continue
+			}
 		}
 		if err := p.runStep(ctx, p.nextStep()); err != nil {
 			return err
 		}
 	}
 	if p.pending != nil {
-		p.stopPrefetch()
-		p.countDiscarded(p.receivePrefetch())
+		p.releaseSnapshot(p.receivePrefetch().snap)
 	}
-	return nil
+	return ctx.Err()
 }
 
-// refillQueue asks the planner for the next steps; false means there is nothing to run yet.
-func (p *planExecutor) refillQueue(ctx context.Context) bool {
+// refillQueue asks the planner for the next steps. It returns false when there is nothing to run yet,
+// and an error when the run must stop.
+func (p *planExecutor) refillQueue(ctx context.Context) (bool, error) {
 	p.mu.Lock()
 	snap := p.buildSnapshotLocked(p.evalsCompleted)
 	p.mu.Unlock()
@@ -82,8 +89,9 @@ func (p *planExecutor) refillQueue(ctx context.Context) bool {
 		p.consecPlanFails++
 		p.recordFailureDigest("planner error: " + err.Error())
 		p.replanReason = "previous planner call failed"
-		return false
+		return false, p.noteLLMResult(ctx, rolePlanner, err)
 	}
+	p.llmFailures[rolePlanner] = 0
 	p.consecPlanFails = 0
 	if p.planSession != nil {
 		p.planSession.CommitPrepared(turn, CompactPlanJSON(plan))
@@ -91,7 +99,7 @@ func (p *planExecutor) refillQueue(ctx context.Context) bool {
 	p.queue = append(p.queue, plan.Steps...)
 	p.replanReason = "plan horizon exhausted"
 	p.consecFails = 0
-	return len(p.queue) > 0
+	return len(p.queue) > 0, nil
 }
 
 // nextStep pops the queue, or falls back to a direct executor step while the planner cools down.
@@ -113,40 +121,40 @@ func (s PlanStep) needsNoLLM() bool {
 }
 
 func (p *planExecutor) runStep(ctx context.Context, step PlanStep) error {
-	p.mu.Lock()
-	snap := p.buildSnapshotLocked(p.evalsCompleted)
-	p.mu.Unlock()
 	req := evalRequest{
-		snap:       snap,
 		stepInstr:  FormatStepInstruction(step),
 		stagingTTL: step.StagingTTL,
 		expectRes:  step.ExpectResourceDelta,
 	}
 	if step.needsNoLLM() {
+		req.snap = p.reserve(p.evalsCompleted)
 		return p.runSweepStep(ctx, step, req)
 	}
 
-	prop, turn, err := p.obtainProposal(ctx, step, req)
-	if err != nil {
+	pf := p.obtainProposal(ctx, step)
+	if err := pf.err; err != nil {
+		p.releaseSnapshot(pf.snap)
 		p.sum.Telemetry.FailedLLMCalls++
 		p.recordFailureDigest("executor error: " + err.Error())
 		p.history = append(p.history, fmt.Sprintf("%s: executor error (%s)", step.StepID, err.Error()))
 		p.noteFailure("%d consecutive failures")
-		return nil
+		return p.noteLLMResult(ctx, roleExecutor, err)
 	}
+	p.llmFailures[roleExecutor] = 0
 	if p.execSession != nil {
-		p.execSession.CommitPrepared(turn, CompactAssistantJSON(prop))
+		p.execSession.CommitPrepared(pf.turn, CompactAssistantJSON(pf.prop))
 	}
-	req.prop = applyStepDefaults(prop, step)
+	req.snap = pf.snap
+	req.prop = applyStepDefaults(pf.prop, step)
 
-	p.startPrefetch(ctx)
+	p.startPrefetch(ctx, step)
 	evalStart := time.Now()
 	out := p.evalProposal(ctx, req)
 	evalDur := time.Since(evalStart)
 	if out.err != nil {
 		if p.pending != nil {
 			p.cancelPrefetch()
-			p.receivePrefetch()
+			p.countDiscarded(p.receivePrefetch())
 		}
 		return out.err
 	}
@@ -241,35 +249,41 @@ func (p *planExecutor) executorTurn(iter int, snap loopSnapshot, step PlanStep) 
 }
 
 // obtainProposal uses the prefetched answer when it belongs to this step, else calls the executor.
-func (p *planExecutor) obtainProposal(ctx context.Context, step PlanStep, req evalRequest) (ProposalResponse, *PreparedTurn, error) {
+// The answer carries the snapshot it was written for.
+func (p *planExecutor) obtainProposal(ctx context.Context, step PlanStep) prefetchedExec {
 	if p.pending != nil && p.pending.stepID == step.StepID {
-		pf := p.receivePrefetch()
-		return pf.prop, pf.turn, pf.err
+		return p.receivePrefetch()
 	}
 	if p.pending != nil {
 		p.cancelPrefetch()
 		p.countDiscarded(p.receivePrefetch())
 	}
-	preq, turn := p.executorTurn(p.evalsCompleted, req.snap, step)
+	snap := p.reserve(p.evalsCompleted)
+	preq, turn := p.executorTurn(p.evalsCompleted, snap, step)
 	p.sum.Telemetry.LLMCalls++
 	p.sum.Telemetry.ExecutorCalls++
 	prop, err := p.cfg.Proposer.Propose(ctx, preq)
 	p.recordPromptTokens(prop)
-	return prop, turn, err
+	return prefetchedExec{snap: snap, turn: turn, prop: prop, err: err}
 }
 
-// startPrefetch asks the executor for the next step while the current one is on the GPU.
-func (p *planExecutor) startPrefetch(ctx context.Context) {
-	if p.cfg.PrefetchDepth < 1 || p.evalsCompleted+1 >= p.cfg.Budget || len(p.queue) == 0 {
+func (p *planExecutor) reserve(iter int) loopSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reserveSnapshotLocked(iter)
+}
+
+// startPrefetch asks the executor for the next step while the current one is on the GPU. A step that
+// may be staged is waited for, because the next step has to build on it.
+func (p *planExecutor) startPrefetch(ctx context.Context, current PlanStep) {
+	if current.StagingTTL > 0 || p.cfg.PrefetchDepth < 1 || p.evalsCompleted+1 >= p.cfg.Budget || len(p.queue) == 0 {
 		return
 	}
 	next := p.queue[0]
 	if next.needsNoLLM() {
 		return
 	}
-	p.mu.Lock()
-	snap := p.buildSnapshotLocked(p.evalsCompleted + 1)
-	p.mu.Unlock()
+	snap := p.reserve(p.evalsCompleted + 1)
 	req, turn := p.executorTurn(p.evalsCompleted+1, snap, next)
 	ch := make(chan prefetchedExec, 1)
 	pfCtx, cancel := context.WithCancel(ctx)
@@ -277,7 +291,7 @@ func (p *planExecutor) startPrefetch(ctx context.Context) {
 	go func() {
 		start := time.Now()
 		prop, err := p.cfg.Proposer.Propose(pfCtx, req)
-		ch <- prefetchedExec{turn: turn, prop: prop, err: err, dur: time.Since(start)}
+		ch <- prefetchedExec{snap: snap, turn: turn, prop: prop, err: err, dur: time.Since(start)}
 	}()
 }
 
@@ -327,6 +341,7 @@ func (p *planExecutor) cancelPrefetch() {
 }
 
 func (p *planExecutor) countDiscarded(pf prefetchedExec) {
+	p.releaseSnapshot(pf.snap)
 	p.sum.Telemetry.LLMCalls++
 	p.sum.Telemetry.ExecutorCalls++
 	p.recordPromptTokens(pf.prop)

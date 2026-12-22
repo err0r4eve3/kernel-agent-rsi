@@ -179,6 +179,7 @@ type OptimizeSummary struct {
 	RepairTries   int               `json:"repair_tries"`
 	Duplicates    int               `json:"duplicates_skipped"`
 	Best          *Candidate        `json:"best,omitempty"`
+	StopReason    string            `json:"stop_reason,omitempty"` // set when the run ended early
 	Portfolio     PortfolioSummary  `json:"portfolio"`
 	Telemetry     SlowLLMTelemetry  `json:"telemetry"`
 	GridOccupied  int               `json:"grid_occupied"`

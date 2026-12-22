@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -90,8 +90,15 @@ func cmdOptimize(args []string) error {
 	if rw != nil {
 		defer rw.Close()
 	}
-	sum, err := search.RunOptimize(context.Background(), ocfg)
+	proc.MarkSecretEnv(o.apiKeyEnv)
+	proc.MarkSecretEnv(o.plannerAPIKeyEnv)
+	ctx, stop := interruptContext()
+	defer stop()
+	sum, err := search.RunOptimize(ctx, ocfg)
 	if err != nil {
+		if sum.StopReason != "" { // the run started, so report what it measured before it stopped
+			_ = printJSON(sum)
+		}
 		return err
 	}
 	return printJSON(sum)

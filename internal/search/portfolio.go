@@ -20,6 +20,8 @@ func runCmdPGID(ctx context.Context, argv []string, stdinData []byte) ([]byte, e
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: argv,
 		Stdin:   stdinData,
+		// The proposer command calls the LLM itself, so it needs the API key.
+		InheritSecrets: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("proposer failed: %w (stderr=%s)", err, string(res.Stderr))

@@ -14,6 +14,31 @@ type loopSnapshot struct {
 	parentSource string
 	briefText    string
 	rec          ActionRecommendation
+	stagedID     string // set when the parent is a staged candidate
+}
+
+// reserveSnapshotLocked builds the snapshot of a turn that will be evaluated, and takes its staging
+// turn and its mixed-effect episode out of the pool. Requests that evaluate nothing (planning) use
+// buildSnapshotLocked alone.
+func (r *optimizeRun) reserveSnapshotLocked(iter int) loopSnapshot {
+	snap := r.buildSnapshotLocked(iter)
+	if snap.stagedID != "" {
+		r.arch.PopActiveStaged()
+	}
+	r.bandit.MarkMixedAttempted(snap.rec.MixedEpisodeID)
+	return snap
+}
+
+// releaseSnapshot returns what reserveSnapshotLocked took when the turn ends without an evaluation.
+func (r *optimizeRun) releaseSnapshot(snap loopSnapshot) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if snap.stagedID != "" {
+		r.arch.ReleaseStaged(snap.stagedID)
+	}
+	if snap.rec.MixedEpisodeID != "" {
+		delete(r.bandit.AttemptedMixed, snap.rec.MixedEpisodeID)
+	}
 }
 
 // turnSpec names what differs between LLM turns; everything else comes from the snapshot.
@@ -32,7 +57,7 @@ type turnSpec struct {
 }
 
 // buildSnapshotLocked picks the next parent and family and freezes what the model will be told.
-// It consumes one staging turn when a staged parent is active.
+// It does not change the archive or the bandit.
 func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	var closed *memory.ClosedIndexReport
 	var mixed []memory.MixedEffectHit
@@ -45,17 +70,14 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		}
 	}
 	rec := r.bandit.RecommendNext(r.arch, r.cfg.Cases, closed, mixed, r.headroomUs, r.cfg.AvailableFamilies)
-	if rec.MixedEpisodeID != "" {
-		r.bandit.MarkMixedAttempted(rec.MixedEpisodeID)
-	}
 	parentID := rec.ParentID
 	var parentNode *Candidate
-	if staged := r.arch.PopActiveStaged(); staged != nil {
+	stagedID := ""
+	if staged := r.arch.PeekActiveStaged(); staged != nil {
 		parentNode = staged
-		parentID = staged.ID
+		stagedID = staged.ID
 	} else if esc := r.lh.SelectEscapeParent(r.arch); esc != nil {
 		parentNode = esc
-		parentID = esc.ID
 	} else {
 		parentNode = r.arch.byID[parentID]
 		if parentNode == nil {
@@ -63,11 +85,12 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		}
 	}
 	parentBytes := r.ctrlRaw
-	if parentNode != nil {
+	parentID = "root"
+	if parentNode != nil && parentNode.ID != "root" {
 		if b, rerr := os.ReadFile(parentNode.SourcePath); rerr == nil {
 			parentBytes = b
+			parentID = parentNode.ID
 		}
-		parentID = parentNode.ID
 	}
 	ps := r.arch.PortfolioSummary(r.baselineUs)
 	var pv *brief.PortfolioView
@@ -109,6 +132,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		parentSource: string(parentBytes),
 		briefText:    bRep.Markdown,
 		rec:          rec,
+		stagedID:     stagedID,
 	}
 }
 

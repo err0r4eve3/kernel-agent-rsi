@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,84 +29,120 @@ func joinNonEmpty(parts ...string) string {
 	return strings.Join(out, "\n")
 }
 
+// confirmsChampion reports whether this run re-tests its best candidate before reporting it.
+func (r *optimizeRun) confirmsChampion() bool {
+	return !r.cfg.SkipChampionConfirm && r.cfg.Adapter != nil && r.cfg.Verifier != nil
+}
+
+// best returns the candidate to report: a confirmed one or the root when the re-test is on.
+func (r *optimizeRun) best() *Candidate {
+	if r.confirmsChampion() {
+		return r.arch.BestConfirmed()
+	}
+	return r.arch.Best()
+}
+
 // confirmChampion re-screens the best candidate with fresh inputs and twice the paired
 // processes. A champion that fails is demoted (Valid=false) and the next best is tried.
 // Selecting the maximum of N noisy estimates biases the winner upward; only a confirmed
-// champion is reported as an improvement.
-func confirmChampion(ctx context.Context, cfg *OptimizeConfig, arch *Archive, sum *OptimizeSummary, outDir, sharedCache string, dev int) {
-	if cfg.SkipChampionConfirm || cfg.Adapter == nil || cfg.Verifier == nil {
-		return
+// champion is reported as an improvement. A non-nil error means that the re-test could not run,
+// which says nothing about the candidate.
+func (r *optimizeRun) confirmChampion(ctx context.Context) error {
+	if !r.confirmsChampion() {
+		return nil
 	}
-	procs := cfg.PairedProcs
-	if procs < 4 {
-		procs = 4
-	}
-	procs *= 2
-	seed := cfg.Seed
+	procs := maxInt(r.cfg.PairedProcs, 4) * 2
+	seed := r.cfg.Seed
 	if seed == 0 {
 		seed = 20260101
 	}
+	seed += confirmSeedOffset
 	for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		best := arch.Best()
+		best := r.arch.Best()
 		if best == nil || best.ID == "root" || best.SpeedupPct <= 0 {
-			return
+			return nil
 		}
-		sum.Telemetry.ChampionConfirmRuns++
-		rep, err := funnel.RunScreen(funnel.ScreenConfig{
-			ControlPath:   cfg.ControlPath,
-			CandidatePath: best.SourcePath,
-			Cases:         cfg.Cases,
-			Adapter:       cfg.Adapter,
-			Verifier:      cfg.Verifier,
-			ArchSpec:      cfg.ArchSpec,
-			EpisodeID:     "confirm-" + best.ID,
-			Family:        best.Family,
-			CacheFile:       filepath.Join(outDir, "confirm-t1-cache.json"),
-			OutputDir:       filepath.Join(outDir, "confirm-"+best.ID),
-			SharedCacheRoot: sharedCache,
-			SkipT0:          true, // already passed T0 in the loop
-			Policy:          cfg.LintPolicy,
-			TimingMode:    cfg.TimingMode,
-			FlushBytes:    cfg.FlushBytes,
-			PairedProcs:   procs,
-			PairedSamples: cfg.PairedSamples,
-			Monitor:       cfg.Monitor,
-			DeviceIndex:   dev,
-			Seed:          seed + confirmSeedOffset,
-			CaseWeights:   cfg.CaseWeights,
-		})
-		if err == nil && rep.Passed && rep.Aggregate != nil {
-			t := true
-			g := rep.Aggregate.GainPct
-			best.Confirmed = &t
-			best.ConfirmGainPct = &g
-			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, procs)
-			sum.Telemetry.ChampionConfirmed = true
-			return
+		if best.Confirmed != nil { // by an earlier run on the same state file; a failed one is not valid
+			r.sum.Telemetry.ChampionConfirmed = true
+			return nil
 		}
-		f := false
-		best.Confirmed = &f
-		best.Valid = false
-		switch {
-		case err != nil:
-			best.ConfirmReason = "confirmation error: " + err.Error()
-		case rep.Reason != "":
-			best.ConfirmReason = "confirmation failed: " + rep.Reason
-		default:
-			worst := "UNKNOWN"
-			if rep.Aggregate != nil {
-				worst = rep.Aggregate.WorstVerdict
-			}
-			best.ConfirmReason = "confirmation failed: worst verdict " + worst
+		r.sum.Telemetry.ChampionConfirmRuns++
+		cfg := r.screenConfig(best.ID, best.SourcePath, best.Family)
+		cfg.EpisodeID = "confirm-" + best.ID
+		cfg.CacheFile = filepath.Join(r.outDir, "confirm-t1-cache.json")
+		cfg.OutputDir = filepath.Join(r.outDir, "confirm-"+best.ID)
+		cfg.SkipT0 = true // already passed T0 in the loop
+		cfg.PairedProcs = procs
+		cfg.Seed = seed
+		// The re-test is a plain full measurement: no memory episode and no shortcuts.
+		cfg.MemoryStore = nil
+		cfg.T1Resident = nil
+		cfg.T1PruneMaxRegressionPct = 0
+		cfg.T1PruneAuditRate = 0
+		cfg.AdaptiveT2 = false
+		rep, err := r.screen(ctx, cfg)
+		if stopsRun(ctx, err) {
+			return fmt.Errorf("champion re-test of %s: %w", best.ID, err)
 		}
+		confirmed := err == nil && rep.Passed && rep.Aggregate != nil
+		best.Confirmed = &confirmed
 		if rep.Aggregate != nil {
 			g := rep.Aggregate.GainPct
 			best.ConfirmGainPct = &g
 		}
+		if confirmed {
+			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, procs)
+			r.sum.Telemetry.ChampionConfirmed = true
+			r.storeConfirmedGain(ctx, best)
+			return nil
+		}
+		best.ConfirmReason = confirmFailure(rep, err)
+		r.demote(ctx, best)
 	}
+	return nil
+}
+
+func confirmFailure(rep funnel.ScreenReport, err error) string {
+	switch {
+	case err != nil:
+		return "confirmation error: " + err.Error()
+	case rep.Reason != "":
+		return "confirmation failed: " + rep.Reason
+	case rep.Aggregate != nil:
+		return "confirmation failed: worst verdict " + rep.Aggregate.WorstVerdict
+	default:
+		return "confirmation failed: worst verdict UNKNOWN"
+	}
+}
+
+// demote removes a candidate that failed the re-test from every place that offers it as a parent.
+func (r *optimizeRun) demote(ctx context.Context, c *Candidate) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c.Valid = false
+	r.arch.rebuildDerived()
+	src, _ := os.ReadFile(c.SourcePath)
+	r.storeNodeLocked(ctx, *c, len(src))
+}
+
+// storeConfirmedGain writes the long-term experience of a gain once the re-test has passed.
+func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
+	if r.lh == nil {
+		return
+	}
+	src, err := os.ReadFile(c.SourcePath)
+	if err != nil {
+		return
+	}
+	parentSrc := r.ctrlRaw
+	if p := r.arch.byID[c.ParentID]; p != nil && p.ID != "root" {
+		if parentSrc, err = os.ReadFile(p.SourcePath); err != nil {
+			return
+		}
+	}
+	gain := *c
+	gain.SpeedupPct = *c.ConfirmGainPct // the in-loop value is biased upward
+	r.lh.storeGain(ctx, gain, string(parentSrc), string(src), &r.sum)
 }
 
 // runProfileCmd runs the optional per-candidate profiler and returns a bounded summary.

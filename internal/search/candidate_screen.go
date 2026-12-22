@@ -8,20 +8,29 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
 // tuneCandidate runs the proposal's own parameter sweep at zero LLM cost and switches the
 // candidate to its winner. A non-nil report means the winner already passed T2.
-func (r *optimizeRun) tuneCandidate(c *candidateEval) *funnel.ScreenReport {
+func (r *optimizeRun) tuneCandidate(ctx context.Context, c *candidateEval) (*funnel.ScreenReport, attemptResult) {
 	if c.prop.TuneSpace == nil || len(c.prop.TuneSpace.Params) == 0 {
-		return nil
+		return nil, attemptProceed
+	}
+	if why := r.checkTuneParams(*c.prop.TuneSpace); why != "" {
+		return nil, r.noSweepWinner(c, why)
 	}
 	start := time.Now()
-	tr, err := RunAutotune(r.tuneConfig(c.path, *c.prop.TuneSpace, "tune-"+c.id))
+	tr, err := RunAutotune(r.tuneConfig(ctx, c.path, *c.prop.TuneSpace, "tune-"+c.id))
 	r.totalEvalMs += time.Since(start).Milliseconds()
+	if stopsRun(ctx, err) {
+		c.outcome.err = err
+		return nil, attemptDone
+	}
 	if err != nil {
-		return nil
+		return nil, r.noSweepWinner(c, "sweep error: "+err.Error())
 	}
 	if r.sum.TuneReport == nil || tr.BestGain > r.sum.TuneReport.BestGain {
 		trCopy := tr
@@ -30,12 +39,17 @@ func (r *optimizeRun) tuneCandidate(c *candidateEval) *funnel.ScreenReport {
 	r.sum.Telemetry.AutotuneTrials += tr.TrialsRun
 	r.sum.Telemetry.ZeroLLMEvals += tr.TrialsRun
 	r.sum.Telemetry.CandidatesEvaluated += tr.TrialsRun
-	if tr.BestCandPath != "" {
-		c.path = tr.BestCandPath
-		if bb, rerr := os.ReadFile(c.path); rerr == nil {
-			c.src = string(bb)
-		}
+	if tr.BestCandPath == "" {
+		return nil, r.noSweepWinner(c, fmt.Sprintf("none of %d trials beat the control", tr.TrialsRun))
 	}
+	bb, err := os.ReadFile(tr.BestCandPath)
+	if err != nil {
+		return nil, r.noSweepWinner(c, "sweep winner is unreadable: "+err.Error())
+	}
+	if why := r.checkSweepWinner(c, string(bb)); why != "" {
+		return nil, r.noSweepWinner(c, why)
+	}
+	c.path, c.src = tr.BestCandPath, string(bb)
 	// Eliminate duplicate T2 run when autotune already verified the winner at T2.
 	if tr.T2Verified > 0 && len(tr.BestVerdicts) > 0 {
 		return &funnel.ScreenReport{
@@ -43,9 +57,64 @@ func (r *optimizeRun) tuneCandidate(c *candidateEval) *funnel.ScreenReport {
 			Passed:          tr.BestGain > 0,
 			Verdicts:        tr.BestVerdicts,
 			EpisodeRecorded: tr.BestEpisodeID,
+		}, attemptProceed
+	}
+	return nil, attemptProceed
+}
+
+// checkTuneParams rejects sweeps over protected settings; it returns the reason or "".
+func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
+	if r.cfg.SkipT0 {
+		return ""
+	}
+	names := make(map[string]string, len(space.Params))
+	for k := range space.Params {
+		names[k] = ""
+	}
+	return tools.CheckProtectedParamOverrides(names, r.cfg.ProtectedPatterns)
+}
+
+// checkSweepWinner applies the edit rules to the tuned source, which the gates before the sweep did
+// not see, and registers it as evaluated. It returns the reason for a rejection or "".
+func (r *optimizeRun) checkSweepWinner(c *candidateEval, src string) string {
+	if src == c.src && !c.sweepOnly {
+		return "" // the proposed values won; this source passed every gate already
+	}
+	if r.sameCode(src, c.snap.parentSource) {
+		return "the parent's current values are still the best"
+	}
+	if !r.cfg.SkipT0 {
+		if why := tools.CheckProtectedDiff(c.snap.parentSource, src, r.cfg.ProtectedPatterns); why != "" {
+			return "patch guard rejected the sweep winner: " + why
 		}
 	}
-	return nil
+	if lvs := patch.ValidateLockedRegions(c.snap.parentSource, src, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures}); len(lvs) > 0 {
+		return "the sweep winner changes a locked region: " + lvs[0].Message
+	}
+	canon := CanonicalCodeHash(src)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.arch.Seen(src) || (!r.cfg.SkipT0 && r.seenCanonical[canon]) {
+		return "the sweep winner was already evaluated"
+	}
+	r.seenCanonical[canon] = true
+	return ""
+}
+
+// noSweepWinner reports a sweep without a usable winner. A pure sweep ends there: its template is the
+// parent, not a new candidate. A structural edit goes on with the values it was proposed with.
+func (r *optimizeRun) noSweepWinner(c *candidateEval, why string) attemptResult {
+	r.recordFailureDigest(c.id + " (" + c.fam + "): parameter sweep: " + why)
+	if !c.sweepOnly {
+		return attemptProceed
+	}
+	c.outcome.summary = c.id + " (" + c.fam + "): sweep without a winner: " + why
+	r.mu.Lock()
+	r.lastOutcomeLine = c.outcome.summary
+	r.bandit.Observe(c.fam, 0, false)
+	r.saveSearchStateLocked()
+	r.mu.Unlock()
+	return attemptDone
 }
 
 // screenCandidate runs the evaluation funnel in the candidate's GPU slot.
@@ -66,13 +135,17 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 		Kind:       scheduler.ResourceGPU,
 		Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
 		Preflight:  r.preflightIDs,
-		Execute: func(_ context.Context) error {
+		Execute: func(sctx context.Context) error {
 			var ferr error
-			c.rep, ferr = funnel.RunScreen(screenCfg)
+			c.rep, ferr = r.screen(sctx, screenCfg)
 			return ferr
 		},
 	})
 	r.totalEvalMs += time.Since(c.evalStart).Milliseconds()
+	if stopsRun(ctx, err) {
+		c.outcome.err = err
+		return attemptDone
+	}
 	if err != nil {
 		if len(r.preflightIDs) > 0 && strings.Contains(err.Error(), "preflight probe") {
 			c.outcome.err = fmt.Errorf("host guard blocked GPU eval: %w", err)

@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -509,7 +510,7 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	out.TotalMs = raw.totalMs
 	out.TokensPerSec = raw.tps
 	if perr != nil {
-		return out, fmt.Errorf("LLM content invalid: %w", perr)
+		return out, fmt.Errorf("%w: %w", errUnusableReply, perr)
 	}
 	if raw.reasoning != "" {
 		if out.Thinking != "" {
@@ -520,6 +521,9 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	}
 	return out, nil
 }
+
+// errUnusableReply marks a complete LLM reply that holds no usable proposal.
+var errUnusableReply = errors.New("LLM content invalid")
 
 // MockProposer executes deterministic scripted proposals for zero-GPU CI and demo runs.
 type MockProposer struct {

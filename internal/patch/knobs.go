@@ -23,10 +23,10 @@ var (
 	reKnobConstexpr  = regexp.MustCompile(`^[ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*;`)
 	reKnobPyConst    = regexp.MustCompile(`^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
 	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
-	reProtectedStart = regexp.MustCompile(`(?i)KARSI-PROTECTED-START`)
-	reProtectedEnd   = regexp.MustCompile(`(?i)KARSI-PROTECTED-END`)
-	reEvolveStart    = regexp.MustCompile(`(?i)EVOLVE-BLOCK-START`)
-	reEvolveEnd      = regexp.MustCompile(`(?i)EVOLVE-BLOCK-END`)
+	reProtectedStart = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-(?:START|BEGIN)\b`)
+	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)
+	reEvolveStart    = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-(?:START|BEGIN)\b`)
+	reEvolveEnd      = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-END\b`)
 )
 
 func isTunableKnobName(name string) bool {

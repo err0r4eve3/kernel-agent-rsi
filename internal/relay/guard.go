@@ -167,9 +167,12 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 				add("edit %d: outside every %s/%s region", i+1, EditableBegin, EditableEnd)
 			}
 		}
-		if line := protectedChange(e.Search, e.Replace, pats); line != "" {
-			add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
-		}
+	if line := protectedChange(e.Search, e.Replace, pats); line != "" {
+		add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
+	}
+	if hit := addedCollapsedProtected(e.Search, e.Replace, pats); hit != "" {
+		add("edit %d: introduces protected pattern across comment/continuation %q", i+1, clip(hit, 80))
+	}
 	}
 	for _, h := range r.HashlineEdits {
 		total += len(h.Content)
@@ -340,6 +343,34 @@ func protectedChange(search, replace string, pats []*regexp.Regexp) string {
 	for l, n := range after {
 		if before[l] < n {
 			return l
+		}
+	}
+	return ""
+}
+
+var (
+	reLineCont     = regexp.MustCompile(`\\\r?\n`)
+	reBlockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+)
+
+func addedCollapsedProtected(before, after string, pats []*regexp.Regexp) string {
+	cb := reBlockComment.ReplaceAllString(reLineCont.ReplaceAllString(before, ""), " ")
+	ca := reBlockComment.ReplaceAllString(reLineCont.ReplaceAllString(after, ""), " ")
+	for _, re := range pats {
+		bm := re.FindAllString(cb, -1)
+		am := re.FindAllString(ca, -1)
+		if len(am) > len(bm) {
+			bCount := make(map[string]int, len(bm))
+			for _, m := range bm {
+				bCount[m]++
+			}
+			for _, m := range am {
+				if bCount[m] > 0 {
+					bCount[m]--
+					continue
+				}
+				return m
+			}
 		}
 	}
 	return ""

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -203,11 +204,27 @@ func (s *Server) toolRouterFit(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	if args.EmitHeaderPath != "" {
+		if len(args.Features) == 0 || len(args.Features[0]) == 0 {
+			return wrapToolResult(map[string]any{"error": "features must be non-empty when emit_header_path is set"}, true)
+		}
+		nVariants := 0
+		if len(args.Latencies) > 0 {
+			nVariants = len(args.Latencies[0])
+		}
 		vids := args.VariantIDs
-		if len(vids) == 0 && len(args.Latencies) > 0 {
-			vids = make([]string, len(args.Latencies[0]))
+		if len(vids) == 0 {
+			vids = make([]string, nVariants)
 			for i := range vids {
 				vids[i] = fmt.Sprintf("variant_%d", i)
+			}
+		} else {
+			if nVariants > 0 && len(vids) != nVariants {
+				return wrapToolResult(map[string]any{"error": fmt.Sprintf("variant_ids length %d does not match latencies width %d", len(vids), nVariants)}, true)
+			}
+			for i, vid := range vids {
+				if strings.ContainsAny(vid, "\r\n") {
+					return wrapToolResult(map[string]any{"error": fmt.Sprintf("variant_ids[%d] must not contain newlines", i)}, true)
+				}
 			}
 		}
 		fnames := make([]string, len(args.Features[0]))

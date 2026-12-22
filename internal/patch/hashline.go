@@ -167,6 +167,11 @@ func ApplyHashlineEdits(source string, ops []HashlineOp) (string, error) {
 			}
 		} else if kind != "ins_after" && kind != "ins_before" {
 			return "", fmt.Errorf("hashline_edit[%d]: unsupported op %q", i, raw.Op)
+		} else {
+			if raw.EndLine < 0 || (raw.EndLine != 0 && raw.EndLine != raw.StartLine) {
+				return "", fmt.Errorf("hashline_edit[%d]: %s cannot have end_line %d (start_line=%d)", i, kind, raw.EndLine, raw.StartLine)
+			}
+			endLine = raw.StartLine
 		}
 
 		var contentLines []string
@@ -189,7 +194,10 @@ func ApplyHashlineEdits(source string, ops []HashlineOp) (string, error) {
 		if sorted[i].start != sorted[j].start {
 			return sorted[i].start < sorted[j].start
 		}
-		return sorted[i].end < sorted[j].end
+		if sorted[i].end != sorted[j].end {
+			return sorted[i].end < sorted[j].end
+		}
+		return sorted[i].op < sorted[j].op
 	})
 	for i := 1; i < len(sorted); i++ {
 		prev := sorted[i-1]

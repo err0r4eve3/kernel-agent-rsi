@@ -16,11 +16,17 @@ import (
 
 func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
 	var meta struct {
+		Source       string `json:"source"`
 		ParentSource string `json:"parent_source"`
 		Path         string `json:"path"`
+		FilePath     string `json:"file_path"`
 	}
 	_ = json.Unmarshal(argsRaw, &meta)
-	parent := meta.ParentSource
+	parent := meta.Source
+	if parent == "" {
+		parent = meta.ParentSource
+	}
+	filePath := meta.FilePath
 	if parent == "" && meta.Path != "" {
 		resolved, err := s.resolveReadPath(meta.Path)
 		if err != nil {
@@ -31,8 +37,11 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 		parent = string(b)
+		if filePath == "" {
+			filePath = resolved
+		}
 	}
-	reg := s.sharedToolRegistry(parent)
+	reg := s.sharedToolRegistry(parent, filePath)
 	tr := reg.Dispatch(context.Background(), name, argsRaw)
 	if !tr.OK && tr.Error != "" {
 		return wrapToolResult(map[string]any{"error": tr.Error}, true)
@@ -174,6 +183,9 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if args.ParseFile == "" {
+		return wrapToolResult(map[string]any{"error": "parse_file is required"}, true)
+	}
 	if err := s.confine(&args.ParseFile, &args.ArchSpecPath); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
@@ -258,6 +270,9 @@ func (s *Server) toolApplyPatch(argsRaw json.RawMessage) map[string]any {
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if args.ControlPath == "" || args.OutPath == "" {
+		return wrapToolResult(map[string]any{"error": "control_path and out_path are required"}, true)
 	}
 	ctrl, out := args.ControlPath, args.OutPath
 	if err := s.confine(&ctrl, &out); err != nil {

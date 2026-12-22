@@ -85,7 +85,22 @@ func ParseNCUCSV(raw []byte) (RawProfile, error) {
 	return parseNCURaw(rows, headerLow, prof)
 }
 
-func applyNCUMetric(k *verify.ProfileKernelInput, name, unit, valStr string) {
+type sharedMemTracker struct {
+	hasTotal bool
+	total    uint64
+	static   uint64
+	dynamic  uint64
+}
+
+func (s *sharedMemTracker) apply(k *verify.ProfileKernelInput) {
+	if s.hasTotal {
+		k.SharedMemBytes = uintPtr(s.total)
+	} else if s.static > 0 || s.dynamic > 0 {
+		k.SharedMemBytes = uintPtr(s.static + s.dynamic)
+	}
+}
+
+func applyNCUMetric(k *verify.ProfileKernelInput, smt *sharedMemTracker, name, unit, valStr string) {
 	nl := strings.ToLower(strings.TrimSpace(name))
 	if nl == "kernel name" {
 		if k.Name == "" {
@@ -116,7 +131,7 @@ func applyNCUMetric(k *verify.ProfileKernelInput, name, unit, valStr string) {
 	k.RawMetrics[strings.TrimSpace(name)] = v
 
 	switch {
-	case strings.Contains(nl, "gpu__time_duration") || nl == "duration":
+	case (strings.Contains(nl, "gpu__time_duration") || nl == "duration") && !strings.Contains(nl, ".per_second"):
 		if us, ok := convertToMicros(v, unit); ok {
 			k.DeviceTimeUs = floatPtr(us)
 		} else if unit == "" {
@@ -126,21 +141,23 @@ func applyNCUMetric(k *verify.ProfileKernelInput, name, unit, valStr string) {
 		if v > 0 {
 			k.RegistersPerThread = uintPtr(uint64(v + 0.5))
 		}
-	case strings.Contains(nl, "shared_mem_per_block") || strings.Contains(nl, "static shared memory per block") || strings.Contains(nl, "dynamic shared memory per block"):
+	case strings.Contains(nl, "shared_mem_per_block") || strings.Contains(nl, "shared memory per block"):
 		bval := v
 		if bb, ok := convertToBytes(v, unit); ok {
 			bval = bb
 		}
-		if strings.Contains(nl, "static shared") || strings.Contains(nl, "dynamic shared") {
-			prev := uint64(0)
-			if k.SharedMemBytes != nil {
-				prev = *k.SharedMemBytes
+		if bval >= 0 {
+			u := uint64(bval + 0.5)
+			if strings.Contains(nl, "static shared") {
+				smt.static = u
+			} else if strings.Contains(nl, "dynamic shared") {
+				smt.dynamic = u
+			} else {
+				smt.hasTotal = true
+				smt.total = u
 			}
-			k.SharedMemBytes = uintPtr(prev + uint64(bval+0.5))
-		} else {
-			k.SharedMemBytes = uintPtr(uint64(bval + 0.5))
 		}
-	case strings.Contains(nl, "dram__bytes"):
+	case strings.Contains(nl, "dram__bytes") && !strings.Contains(nl, ".per_second"):
 		if bb, ok := convertToBytes(v, unit); ok {
 			k.DRAMBytes = floatPtr(bb)
 		} else {
@@ -210,7 +227,13 @@ func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfi
 		isUnitsRow := false
 		for i, cell := range rows[1] {
 			cl := strings.ToLower(strings.TrimSpace(cell))
-			if cl == "nsecond" || cl == "usecond" || cl == "msecond" || cl == "second" || cl == "byte" || cl == "kbyte" || cl == "mbyte" || cl == "%" || cl == "register/thread" || cl == "cycle" {
+			switch cl {
+			case "nsecond", "usecond", "msecond", "second",
+				"byte", "bytes", "kbyte", "mbyte", "gbyte",
+				"gbyte/second", "tbyte/second", "cycle/nsecond",
+				"%", "register/thread", "register", "cycle",
+				"inst", "sector", "request", "block", "thread", "warp",
+				"hz", "khz", "mhz", "ghz":
 				isUnitsRow = true
 			}
 			if i < len(units) {
@@ -227,6 +250,7 @@ func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfi
 			continue
 		}
 		k := verify.ProfileKernelInput{}
+		var smt sharedMemTracker
 		for i, val := range rec {
 			if i >= len(rows[0]) {
 				break
@@ -235,7 +259,11 @@ func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfi
 			if i < len(units) {
 				unit = units[i]
 			}
-			applyNCUMetric(&k, rows[0][i], unit, val)
+			applyNCUMetric(&k, &smt, rows[0][i], unit, val)
+		}
+		smt.apply(&k)
+		if k.Name == "" && len(k.RawMetrics) == 0 && k.GridCTAs == nil && k.ThreadsPerBlock == nil {
+			continue
 		}
 		if k.Name == "" {
 			k.Name = fmt.Sprintf("kernel_%d", len(prof.Kernels))
@@ -259,6 +287,7 @@ func parseNCUDetails(rows [][]string, prof RawProfile) (RawProfile, error) {
 	}
 
 	byKernel := map[string]*verify.ProfileKernelInput{}
+	smByKernel := map[string]*sharedMemTracker{}
 	var order []string
 	for _, rec := range rows[1:] {
 		if mNameCol >= len(rec) || mValCol >= len(rec) {
@@ -272,16 +301,19 @@ func parseNCUDetails(rows [][]string, prof RawProfile) (RawProfile, error) {
 		if !exists {
 			k = &verify.ProfileKernelInput{Name: kname}
 			byKernel[kname] = k
+			smByKernel[kname] = &sharedMemTracker{}
 			order = append(order, kname)
 		}
 		unit := ""
 		if okU && mUnitCol < len(rec) {
 			unit = rec[mUnitCol]
 		}
-		applyNCUMetric(k, rec[mNameCol], unit, rec[mValCol])
+		applyNCUMetric(k, smByKernel[kname], rec[mNameCol], unit, rec[mValCol])
 	}
 	for _, kname := range order {
-		prof.Kernels = append(prof.Kernels, *byKernel[kname])
+		k := byKernel[kname]
+		smByKernel[kname].apply(k)
+		prof.Kernels = append(prof.Kernels, *k)
 	}
 	return prof, nil
 }

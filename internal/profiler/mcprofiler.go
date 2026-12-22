@@ -416,6 +416,9 @@ func ParseMcProfilerCSV(raw []byte) (RawProfile, error) {
 		}
 	}
 	prof.Warnings = dedupStrings(prof.Warnings)
+	if len(prof.Kernels) == 0 {
+		return prof, fmt.Errorf("no kernel records found in mcprofiler CSV")
+	}
 	return prof, nil
 }
 

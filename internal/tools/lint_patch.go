@@ -172,15 +172,18 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			res.MatchErrors = append(res.MatchErrors, "provide non-empty edits, hashline_edits, or param_overrides")
 			return res
 		}
-		if len(req.Edits) > maxEdits {
+		if n := len(req.Edits) + len(req.HashlineEdits); n > maxEdits {
 			res.ExactOK = false
 			res.WSOK = false
-			res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("%d edits exceed limit of %d; keep each patch minimal", len(req.Edits), maxEdits))
+			res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("%d edits exceed limit of %d; keep each patch minimal", n, maxEdits))
 			return res
 		}
 		totalReplace := 0
 		for _, e := range req.Edits {
 			totalReplace += len(e.Replace)
+		}
+		for _, e := range req.HashlineEdits {
+			totalReplace += len(e.Content)
 		}
 		if totalReplace > maxReplace {
 			res.ExactOK = false
@@ -203,88 +206,36 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			return res
 		}
 
-		// Hashline edits take precedence when supplied (content-hash-anchored, fail-loud on drift).
-		if len(req.HashlineEdits) > 0 {
-			if len(req.HashlineEdits) > maxEdits {
-				res.ExactOK = false
-				res.WSOK = false
-				res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("hashline edit count %d exceeds limit %d", len(req.HashlineEdits), maxEdits))
-				return res
+		// Try applying against ParentSource first, then BrokenSource on repair turns.
+		// Apply hashline_edits -> edits -> param_overrides (matching relay/guard.go).
+		base := req.ParentSource
+		appliedOn := "parent"
+		patched, exactOK, err := applyCandidateAll(base, req.HashlineEdits, req.Edits, req.ParamOverrides)
+		if err != nil && req.BrokenSource != "" && req.BrokenSource != req.ParentSource {
+			if patched2, exactOK2, err2 := applyCandidateAll(req.BrokenSource, req.HashlineEdits, req.Edits, req.ParamOverrides); err2 == nil {
+				base = req.BrokenSource
+				appliedOn = "broken"
+				patched, exactOK, err = patched2, exactOK2, nil
 			}
-			totalReplace := 0
-			for _, e := range req.HashlineEdits {
-				totalReplace += len(e.Content)
+		}
+		if err != nil {
+			res.ExactOK = false
+			res.WSOK = false
+			res.MatchErrors = append(res.MatchErrors, err.Error())
+			if len(req.Edits) > 0 {
+				res.NearestSnippet = findNearestSnippet(req.ParentSource, req.Edits[0].Search, 4)
 			}
-			if totalReplace > maxReplace {
-				res.ExactOK = false
-				res.WSOK = false
-				res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("hashline content totals %d bytes, limit %d", totalReplace, maxReplace))
-				return res
-			}
-			base := req.ParentSource
-			appliedOn := "parent"
-			patched, err := patch.ApplyHashlineEdits(base, req.HashlineEdits)
-			if err == nil && len(req.ParamOverrides) > 0 {
-				patched, _, err = patch.ApplyParamOverrides(patched, req.ParamOverrides)
-			}
-			if err != nil && req.BrokenSource != "" && req.BrokenSource != req.ParentSource {
-				if patched2, err2 := patch.ApplyHashlineEdits(req.BrokenSource, req.HashlineEdits); err2 == nil {
-					if len(req.ParamOverrides) > 0 {
-						patched2, _, err2 = patch.ApplyParamOverrides(patched2, req.ParamOverrides)
-					}
-					if err2 == nil {
-						base = req.BrokenSource
-						appliedOn = "broken"
-						patched, err = patched2, nil
-					}
-				}
-			}
-			if err != nil {
-				res.ExactOK = false
-				res.WSOK = false
-				res.MatchErrors = append(res.MatchErrors, err.Error())
-				return res
-			}
-			res.ExactOK = true
-			res.WSOK = true
-			res.AppliedOn = appliedOn
-			res.PatchedSource = patched
-			if pErr := checkProtectedWholeFile(base, patched, pats); pErr != "" {
-				res.ProtectedOK = false
-				res.MatchErrors = append(res.MatchErrors, pErr)
-				return res
-			}
-		} else {
-			// Try applying against ParentSource first, then BrokenSource on repair turns.
-			base := req.ParentSource
-			appliedOn := "parent"
-			patched, exactOK, err := applyCandidate(base, req.Edits, req.ParamOverrides)
-			if err != nil && req.BrokenSource != "" && req.BrokenSource != req.ParentSource {
-				if patched2, exactOK2, err2 := applyCandidate(req.BrokenSource, req.Edits, req.ParamOverrides); err2 == nil {
-					base = req.BrokenSource
-					appliedOn = "broken"
-					patched, exactOK, err = patched2, exactOK2, nil
-				}
-			}
-			if err != nil {
-				res.ExactOK = false
-				res.WSOK = false
-				res.MatchErrors = append(res.MatchErrors, err.Error())
-				if len(req.Edits) > 0 {
-					res.NearestSnippet = findNearestSnippet(req.ParentSource, req.Edits[0].Search, 4)
-				}
-				return res
-			}
-			res.ExactOK = exactOK
-			res.WSOK = true
-			res.AppliedOn = appliedOn
-			res.PatchedSource = patched
+			return res
+		}
+		res.ExactOK = exactOK
+		res.WSOK = true
+		res.AppliedOn = appliedOn
+		res.PatchedSource = patched
 
-			if pErr := checkProtectedWholeFile(base, patched, pats); pErr != "" {
-				res.ProtectedOK = false
-				res.MatchErrors = append(res.MatchErrors, pErr)
-				return res
-			}
+		if pErr := checkProtectedWholeFile(base, patched, pats); pErr != "" {
+			res.ProtectedOK = false
+			res.MatchErrors = append(res.MatchErrors, pErr)
+			return res
 		}
 	}
 
@@ -328,12 +279,19 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 	return res
 }
 
-func applyCandidate(base string, edits []patch.EditOp, overrides map[string]string) (string, bool, error) {
+func applyCandidateAll(base string, hashlineEdits []patch.HashlineOp, edits []patch.EditOp, overrides map[string]string) (string, bool, error) {
 	exactOK := true
 	cur := base
+	if len(hashlineEdits) > 0 {
+		var err error
+		cur, err = patch.ApplyHashlineEdits(cur, hashlineEdits)
+		if err != nil {
+			return "", false, err
+		}
+	}
 	if len(edits) > 0 {
 		// Probe exact single-hit match independently from patch.ApplyEdits' ws fallback.
-		probe := base
+		probe := cur
 		for _, e := range edits {
 			want := e.ExpectCount
 			if want <= 0 {
@@ -420,9 +378,50 @@ func checkProtectedWholeFile(before, after string, pats []*regexp.Regexp) string
 			return fmt.Sprintf("edit modifies code outside %s/%s region", EditableBegin, EditableEnd)
 		}
 	}
-	// 3. Protected line patterns (tolerance, timing, IO, exec) cannot be removed, altered, or added.
+	// 3. Enforce evolve-block, KARSI-LOCKED/PROTECTED, and block-comment balance across regions.
+	if vs := patch.ValidateLockedRegions(before, after, patch.LockPolicy{}); len(vs) > 0 {
+		return fmt.Sprintf("%s: %s", vs[0].Rule, vs[0].Message)
+	}
+	// 4. Protected line patterns (tolerance, timing, IO, exec) cannot be removed, altered, or added.
 	if line := changedProtectedLine(before, after, pats); line != "" {
 		return fmt.Sprintf("changes protected line %q (tolerance/timing/IO code is off limits)", clipStr(line, 80))
+	}
+	// 5. Detect banned calls split across line continuations or block comments.
+	if hit := addedCollapsedProtectedCall(before, after, pats); hit != "" {
+		return fmt.Sprintf("protected call added across comment/continuation: %q", clipStr(hit, 80))
+	}
+	return ""
+}
+
+var (
+	reLineCont     = regexp.MustCompile(`\\\r?\n`)
+	reBlockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+)
+
+func collapseForPatternCheck(s string) string {
+	s = reLineCont.ReplaceAllString(s, "")
+	return reBlockComment.ReplaceAllString(s, " ")
+}
+
+func addedCollapsedProtectedCall(before, after string, pats []*regexp.Regexp) string {
+	cb := collapseForPatternCheck(before)
+	ca := collapseForPatternCheck(after)
+	for _, re := range pats {
+		bm := re.FindAllString(cb, -1)
+		am := re.FindAllString(ca, -1)
+		if len(am) > len(bm) {
+			bCount := make(map[string]int, len(bm))
+			for _, m := range bm {
+				bCount[m]++
+			}
+			for _, m := range am {
+				if bCount[m] > 0 {
+					bCount[m]--
+					continue
+				}
+				return m
+			}
+		}
 	}
 	return ""
 }

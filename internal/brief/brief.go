@@ -3,6 +3,7 @@ package brief
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -245,7 +246,7 @@ func Build(cfg Config) (Report, error) {
 			rep.Truncated = true
 			rem := maxB - out.Len()
 			if rem > 4 {
-				out.WriteString(sec[:rem-4])
+				out.WriteString(truncateUTF8(sec, rem-4))
 				out.WriteString("...\n")
 			}
 			break
@@ -260,7 +261,7 @@ func Build(cfg Config) (Report, error) {
 				rep.Truncated = true
 				rem := maxB - out.Len()
 				if rem > 32 {
-					out.WriteString(sec[:rem-4])
+					out.WriteString(truncateUTF8(sec, rem-4))
 					out.WriteString("...\n")
 				}
 			}
@@ -269,12 +270,26 @@ func Build(cfg Config) (Report, error) {
 
 	md := out.String()
 	if len(md) > maxB {
-		md = md[:maxB]
+		md = truncateUTF8(md, maxB)
 		rep.Truncated = true
 	}
 	rep.Markdown = md
 	rep.Bytes = len(md)
 	return rep, nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func oneLine(s string, maxRunes int) string {
@@ -336,7 +351,7 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 	}
 	out := sb.String()
 	if len(out) > maxBytes {
-		return out[:maxBytes]
+		return truncateUTF8(out, maxBytes)
 	}
 	return out
 }
@@ -406,7 +421,7 @@ func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile st
 	}
 	out := sb.String()
 	if len(out) > maxBytes {
-		return out[:maxBytes]
+		return truncateUTF8(out, maxBytes)
 	}
 	return out
 }

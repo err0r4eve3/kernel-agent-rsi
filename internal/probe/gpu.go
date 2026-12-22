@@ -246,7 +246,7 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 			"--format=csv,noheader",
 		}
 	case "rocm-smi":
-		cmd = []string{"rocm-smi", "--showpids"}
+		cmd = []string{"rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showpids"}
 	case "mx-smi":
 		// Never pass -o CSV here: mx-smi -o only supports a 9-query whitelist that excludes --show-process.
 		cmd = []string{"mx-smi", "--show-process", "-i", strconv.Itoa(g.Config.DeviceIndex)}

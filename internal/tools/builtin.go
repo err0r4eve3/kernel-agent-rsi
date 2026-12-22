@@ -292,6 +292,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				"type": "object",
 				"properties": map[string]any{
 					"check_stderr":     map[string]any{"type": "string"},
+					"actual":           map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
+					"expected":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
 					"target_warp_size": map[string]any{"type": "integer"},
 				},
 			},

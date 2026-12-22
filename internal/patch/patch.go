@@ -216,6 +216,9 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 		if !isSafeIdent(k) {
 			return "", totalReplaced, fmt.Errorf("invalid parameter identifier %q", k)
 		}
+		if strings.ContainsAny(v, "\r\n") {
+			return "", totalReplaced, fmt.Errorf("parameter %q value must not contain newlines", k)
+		}
 		replaced := 0
 
 		placeholder := "{{" + k + "}}"
@@ -234,12 +237,13 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 			})
 		}
 
-		reDefine := regexp.MustCompile(`(?m)^([ \t]*#[ \t]*define[ \t]+` + qk + `[ \t]+)([^/\r\n]+?)([ \t]*(?://.*|/\*.*\*/)?)$`)
+		reDefine := regexp.MustCompile(`(?m)^([ \t]*#[ \t]*define[ \t]+` + qk + `[ \t]+)([^\r\n]*?)(\r?)$`)
 		if replaced == 0 && reDefine.MatchString(cur) {
 			cur = reDefine.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++
 				sub := reDefine.FindStringSubmatch(m)
-				return sub[1] + v + sub[3]
+				_, trailWS, comment := splitDefineValueAndComment(sub[2])
+				return sub[1] + v + trailWS + comment + sub[3]
 			})
 		}
 
@@ -253,12 +257,12 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 		}
 
 		// Python/Triton inline marker: `BLOCK_TOK = 16  # KARSI_PARAM:BLOCK_TOK` or `# KARSI_PARAM:KEY <val>`.
-		rePyMarkerAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*#[ \t]*KARSI_PARAM:` + qk + `\b.*)$`)
+		rePyMarkerAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*#[ \t]*KARSI_PARAM:` + qk + `\b[^\r\n]*)(\r?)$`)
 		if replaced == 0 && rePyMarkerAssign.MatchString(cur) {
 			cur = rePyMarkerAssign.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++
 				sub := rePyMarkerAssign.FindStringSubmatch(m)
-				return sub[1] + v + sub[3]
+				return sub[1] + v + sub[3] + sub[4]
 			})
 		}
 		rePyMarker := regexp.MustCompile(`(#[ \t]*KARSI_PARAM:` + qk + `[ \t]+)([A-Za-z0-9_.+-]+)`)
@@ -271,12 +275,12 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 		}
 
 		// Python/Triton constant assignment: `BLOCK_TOK = 32` (with optional trailing comment).
-		rePyAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*(?:#.*)?)$`)
+		rePyAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*(?:#[^\r\n]*)?)(\r?)$`)
 		if replaced == 0 && rePyAssign.MatchString(cur) {
 			cur = rePyAssign.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++
 				sub := rePyAssign.FindStringSubmatch(m)
-				return sub[1] + v + sub[3]
+				return sub[1] + v + sub[3] + sub[4]
 			})
 		}
 
@@ -313,6 +317,34 @@ func isSafeIdent(s string) bool {
 	return true
 }
 
+func splitDefineValueAndComment(rest string) (val, trailWS, comment string) {
+	inQuote := byte(0)
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(rest) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == '/' && i+1 < len(rest) && (rest[i+1] == '/' || rest[i+1] == '*') {
+			before := rest[:i]
+			trimmed := strings.TrimRight(before, " \t")
+			return trimmed, before[len(trimmed):], rest[i:]
+		}
+	}
+	trimmed := strings.TrimRight(rest, " \t")
+	return trimmed, rest[len(trimmed):], ""
+}
+
 // CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.
 func CheckDelimiterBalance(source string) error {
 	type frame struct {
@@ -322,10 +354,25 @@ func CheckDelimiterBalance(source string) error {
 	var stack []frame
 	n := len(source)
 	line := 1
+	inPreproc := false
+	atLineStart := true
 	for i := 0; i < n; i++ {
 		c := source[i]
 		if c == '\n' {
+			if inPreproc && i > 0 {
+				prev := source[i-1]
+				if prev == '\r' && i > 1 {
+					prev = source[i-2]
+				}
+				if prev != '\\' {
+					inPreproc = false
+				}
+			}
 			line++
+			atLineStart = true
+			continue
+		}
+		if atLineStart && (c == ' ' || c == '\t' || c == '\r') {
 			continue
 		}
 		// Skip // line comments (C/CUDA/Go/Rust).
@@ -333,27 +380,93 @@ func CheckDelimiterBalance(source string) error {
 			for i < n && source[i] != '\n' {
 				i++
 			}
-			line++
+			if inPreproc && i > 0 {
+				prev := source[i-1]
+				if prev == '\r' && i > 1 {
+					prev = source[i-2]
+				}
+				if prev != '\\' {
+					inPreproc = false
+				}
+			}
+			if i < n {
+				line++
+				atLineStart = true
+			}
 			continue
 		}
-		// Skip /* ... */ block comments.
+		// Skip /* ... */ block comments and fail on unclosed block comment.
 		if c == '/' && i+1 < n && source[i+1] == '*' {
+			openLine := line
 			i += 2
-			for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+			closed := false
+			for i+1 < n {
+				if source[i] == '*' && source[i+1] == '/' {
+					i++
+					closed = true
+					break
+				}
 				if source[i] == '\n' {
 					line++
 				}
 				i++
 			}
-			i++
+			if !closed {
+				return fmt.Errorf("unclosed block comment opened at line %d", openLine)
+			}
+			atLineStart = false
 			continue
 		}
-		// Skip # comments only for Python-style lines (not C preprocessor directives).
-		if c == '#' && isPythonLineComment(source, i) {
-			for i < n && source[i] != '\n' {
+		// Handle # directives vs Python # comments.
+		if c == '#' {
+			if atLineStart && !isPythonLineComment(source, i) {
+				inPreproc = true
+				atLineStart = false
+				continue
+			}
+			if !inPreproc && isPythonLineComment(source, i) {
+				for i < n && source[i] != '\n' {
+					i++
+				}
+				if i < n {
+					line++
+					atLineStart = true
+				}
+				continue
+			}
+			atLineStart = false
+			continue
+		}
+		atLineStart = false
+		// Skip C++ raw string literals R"delim(...)delim".
+		if c == 'R' && i+1 < n && source[i+1] == '"' {
+			if endIdx, linesAdded, ok := skipCppRawString(source, i); ok {
+				i = endIdx
+				line += linesAdded
+				continue
+			}
+		}
+		// Skip Python triple-quoted strings ("""...""" / '''...''').
+		if (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
+			q := c
+			i += 3
+			for i < n {
+				if source[i] == '\\' && i+1 < n {
+					if source[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if source[i] == '\n' {
+					line++
+				}
+				if i+2 < n && source[i] == q && source[i+1] == q && source[i+2] == q {
+					i += 2
+					break
+				}
 				i++
 			}
-			line++
 			continue
 		}
 		// Skip string and char literals.
@@ -397,6 +510,33 @@ func CheckDelimiterBalance(source string) error {
 		return fmt.Errorf("unclosed '%c' opened at line %d", top.ch, top.line)
 	}
 	return nil
+}
+
+func skipCppRawString(source string, rIdx int) (endIdx int, linesAdded int, ok bool) {
+	// Parse delimiter between R" and ( (max 16 chars, no whitespace/backslash/paren).
+	n := len(source)
+	start := rIdx + 2
+	delimEnd := -1
+	for j := start; j < n && j-start <= 16; j++ {
+		ch := source[j]
+		if ch == '(' {
+			delimEnd = j
+			break
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\\' || ch == ')' {
+			return 0, 0, false
+		}
+	}
+	if delimEnd < 0 {
+		return 0, 0, false
+	}
+	closeSeq := ")" + source[start:delimEnd] + `"`
+	body := source[delimEnd+1:]
+	if pos := strings.Index(body, closeSeq); pos >= 0 {
+		consumed := body[:pos+len(closeSeq)]
+		return delimEnd + pos + len(closeSeq), strings.Count(consumed, "\n"), true
+	}
+	return n - 1, strings.Count(body, "\n"), true
 }
 
 func isPythonLineComment(source string, idx int) bool {
@@ -452,9 +592,27 @@ func ApplyToFile(controlPath, candidatePath string, edits []EditOp, overrides ma
 	if err := os.MkdirAll(filepath.Dir(candidatePath), 0o755); err != nil {
 		return err
 	}
-	tmp := candidatePath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(candidatePath), ".karsi-patch-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, candidatePath)
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.WriteString(next); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, candidatePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

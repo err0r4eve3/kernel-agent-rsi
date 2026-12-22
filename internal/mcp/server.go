@@ -130,7 +130,7 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-func (s *Server) sharedToolRegistry(parentSource string) *tools.Registry {
+func (s *Server) sharedToolRegistry(parentSource, filePath string) *tools.Registry {
 	var kbs *kb.Store
 	if kbDir := kb.DiscoverDir(s.KBDir); kbDir != "" {
 		if _, err := os.Stat(kbDir); err == nil {
@@ -142,7 +142,7 @@ func (s *Server) sharedToolRegistry(parentSource string) *tools.Registry {
 		Memory:   s.Memory,
 		KB:       kbs,
 		SourceProvider: func() tools.SourceSnapshot {
-			return tools.SourceSnapshot{ParentSource: parentSource}
+			return tools.SourceSnapshot{ParentSource: parentSource, FilePath: filePath}
 		},
 	})
 }
@@ -214,25 +214,47 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 
 // Serve runs the JSON-RPC 2.0 MCP loop until EOF on r.
 func (s *Server) Serve(r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	const maxLineBytes = 16 * 1024 * 1024
+	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	for {
+		line, tooLong, err := readBoundedLine(br, maxLineBytes)
+		if tooLong {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("request exceeds %d byte limit", maxLineBytes)},
+			})
+			if err != nil {
+				return nil
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
 		if len(line) == 0 {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			continue
 		}
 		var req rpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
+		if jerr := json.Unmarshal(line, &req); jerr != nil {
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + jerr.Error()},
 			})
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			continue
 		}
 		// Notifications have no ID and receive no response.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			continue
 		}
 
@@ -256,8 +278,8 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`
 			}
-			if err := json.Unmarshal(req.Params, &p); err != nil {
-				resp.Error = &rpcError{Code: -32602, Message: err.Error()}
+			if jerr := json.Unmarshal(req.Params, &p); jerr != nil {
+				resp.Error = &rpcError{Code: -32602, Message: jerr.Error()}
 			} else {
 				resp.Result = s.callTool(p.Name, p.Arguments)
 			}
@@ -265,9 +287,29 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 			resp.Error = &rpcError{Code: -32601, Message: "method not found: " + req.Method}
 		}
 
-		if err := enc.Encode(resp); err != nil {
-			return err
+		if eerr := enc.Encode(resp); eerr != nil {
+			return eerr
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
 	}
-	return scanner.Err()
+}
+
+func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var out []byte
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(out)+len(chunk) > maxBytes {
+			// Drain remainder of the oversized line so subsequent requests stay aligned.
+			for isPrefix && err == nil {
+				_, isPrefix, err = br.ReadLine()
+			}
+			return nil, true, err
+		}
+		out = append(out, chunk...)
+		if !isPrefix || err != nil {
+			return out, false, err
+		}
+	}
 }

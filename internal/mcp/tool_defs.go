@@ -15,7 +15,7 @@ func (s *Server) toolDefs() []map[string]any {
 // so the schemas also offer path as a way to name the parent source.
 func (s *Server) sharedToolDefs() []map[string]any {
 	var defs []map[string]any
-	for _, def := range s.sharedToolRegistry("").MCPTools() {
+	for _, def := range s.sharedToolRegistry("", "").MCPTools() {
 		if def["name"] != "lint_and_check_patch" && def["name"] != "read_hashlines" {
 			continue
 		}

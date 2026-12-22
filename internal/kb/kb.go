@@ -116,6 +116,9 @@ func Load(dirs ...string) (*Store, error) {
 			if d.IsDir() {
 				return nil
 			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
 			ext := strings.ToLower(filepath.Ext(d.Name()))
 			if ext != ".md" && ext != ".json" {
 				return nil

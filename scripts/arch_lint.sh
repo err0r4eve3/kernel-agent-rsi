@@ -76,9 +76,15 @@ run_lint() {
 
   tmp_layers=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-layers-XXXXXX")
   tmp_deps=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-deps-XXXXXX")
-  trap 'rm -f "$tmp_layers" "$tmp_deps"' EXIT INT TERM
+  tmp_files=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-files-XXXXXX")
+  trap 'rm -f "$tmp_layers" "$tmp_deps" "$tmp_files"' EXIT INT TERM
 
   json_layers "$contract" > "$tmp_layers"
+  if [ -d "$root/internal" ]; then
+    find "$root/internal" -name '*.go' -not -name '*_test.go' | sort > "$tmp_files"
+  else
+    : > "$tmp_files"
+  fi
 
   # A1: Lower-triangular L0->L4 dependency check & complete registration.
   a1_bad=0
@@ -122,17 +128,17 @@ run_lint() {
 
   # A2: Single outbound HTTP gate inside internal/ (allow gateway + relay/web.go).
   a2_bad=0
-  if [ -d "$root/internal" ]; then
-    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
         internal/gateway/*|internal/relay/web.go) continue ;;
       esac
-      if grep -qE '(^[[:space:]]*|import[[:space:]]+)"net/http"|/chat/completions' "$f"; then
+      if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"net/http"|/chat/completions' "$f"; then
         echo "FAIL [A2 direct-http] $rel must route HTTP/LLM calls through internal/gateway"
         a2_bad=$((a2_bad + 1))
       fi
-    done
+    done < "$tmp_files"
   fi
   if [ "$a2_bad" -eq 0 ]; then
     echo "PASS [A2 single-http-gate]"
@@ -142,8 +148,8 @@ run_lint() {
 
   # A3: Canonical probe boundary (no SMI exec or /proc meminfo/loadavg/vm_stat outside internal/probe).
   a3_bad=0
-  if [ -d "$root/internal" ]; then
-    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
         internal/probe/*) continue ;;
@@ -152,7 +158,7 @@ run_lint() {
         echo "FAIL [A3 direct-probe-exec] $rel executes SMI or reads /proc/vm_stat outside internal/probe"
         a3_bad=$((a3_bad + 1))
       fi
-    done
+    done < "$tmp_files"
   fi
   if [ "$a3_bad" -eq 0 ]; then
     echo "PASS [A3 single-probe-boundary]"
@@ -162,8 +168,8 @@ run_lint() {
 
   # A4: Canonical PGID process isolation (no ad-hoc Setpgid / Kill(-pid) outside allowlist).
   a4_bad=0
-  if [ -d "$root/internal" ]; then
-    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
         internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
@@ -172,7 +178,7 @@ run_lint() {
         echo "FAIL [A4 adhoc-pgid] $rel must reuse internal/proc.RunIsolated or KillGroup"
         a4_bad=$((a4_bad + 1))
       fi
-    done
+    done < "$tmp_files"
   fi
   if [ "$a4_bad" -eq 0 ]; then
     echo "PASS [A4 single-pgid-primitive]"
@@ -235,8 +241,8 @@ run_lint() {
 
   # A7: Single os/exec boundary inside internal/ (route subprocesses through internal/proc.RunIsolated).
   a7_bad=0
-  if [ -d "$root/internal" ]; then
-    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
         internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
@@ -245,7 +251,7 @@ run_lint() {
         echo "FAIL [A7 direct-exec] $rel imports os/exec outside allowlist; route subprocesses through internal/proc.RunIsolated"
         a7_bad=$((a7_bad + 1))
       fi
-    done
+    done < "$tmp_files"
   fi
   if [ "$a7_bad" -eq 0 ]; then
     echo "PASS [A7 single-exec-boundary]"
@@ -253,7 +259,7 @@ run_lint() {
     fails=$((fails + a7_bad))
   fi
 
-  rm -f "$tmp_layers" "$tmp_deps"
+  rm -f "$tmp_layers" "$tmp_deps" "$tmp_files"
   trap - EXIT INT TERM
 
   echo "ARCH_LINT_SUMMARY: fails=$fails"

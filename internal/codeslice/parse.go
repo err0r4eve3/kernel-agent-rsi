@@ -89,6 +89,9 @@ func Build(target string) (*Graph, error) {
 			}
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
 		if !supportedExts[ext] {
 			return nil

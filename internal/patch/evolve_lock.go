@@ -18,19 +18,294 @@ type LockViolation struct {
 }
 
 var (
-	evolveBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-BEGIN|EVOLVE-BLOCK-START)\b`)
-	evolveEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-END|EVOLVE-BLOCK-END)\b`)
-	lockedBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*KARSI-LOCKED-BEGIN\b`)
-	lockedEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*KARSI-LOCKED-END\b`)
+	evolveBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-BEGIN|KARSI-EDITABLE-BEGIN|EVOLVE-BLOCK-START)\b`)
+	evolveEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-END|KARSI-EDITABLE-END|EVOLVE-BLOCK-END)\b`)
+	lockedBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-BEGIN|KARSI-PROTECTED-BEGIN)\b`)
+	lockedEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-END|KARSI-PROTECTED-END)\b`)
 
 	wsCollapseRe  = regexp.MustCompile(`\s+`)
 	tritonDecoRe  = regexp.MustCompile(`^\s*@triton\.jit\b`)
 	cudaGlobalRe  = regexp.MustCompile(`\b__global__\b`)
-	pyDefHeaderRe = regexp.MustCompile(`(?s)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*(?:->\s*[^:]+)?\s*:`)
+	cudaAttrRe    = regexp.MustCompile(`^\s*(?:__launch_bounds__|__cluster_dims__|__grid_constant__)\b`)
+	pyDefStartRe  = regexp.MustCompile(`^def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
 )
 
 func normalizeNL(s string) string {
 	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+// stripCommentsPreserveLines blanks out C/C++ (//, /* */) and Python (#) comments
+// while preserving string literals and line boundaries so commented-out entry points
+// are not mistaken for active kernel signatures.
+func stripCommentsPreserveLines(src string) string {
+	n := len(src)
+	var b strings.Builder
+	b.Grow(n)
+	inPreproc := false
+	atLineStart := true
+	for i := 0; i < n; i++ {
+		c := src[i]
+		if c == '\n' {
+			if inPreproc && i > 0 && src[i-1] != '\\' {
+				inPreproc = false
+			}
+			b.WriteByte('\n')
+			atLineStart = true
+			continue
+		}
+		if atLineStart && (c == ' ' || c == '\t') {
+			b.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			if i < n {
+				if inPreproc && src[i-1] != '\\' {
+					inPreproc = false
+				}
+				b.WriteByte('\n')
+				atLineStart = true
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			i++
+			atLineStart = false
+			continue
+		}
+		if c == '#' {
+			if atLineStart && !isPythonLineComment(src, i) {
+				inPreproc = true
+				b.WriteByte(c)
+				atLineStart = false
+				continue
+			}
+			if !inPreproc && isPythonLineComment(src, i) {
+				for i < n && src[i] != '\n' {
+					i++
+				}
+				if i < n {
+					b.WriteByte('\n')
+					atLineStart = true
+				}
+				continue
+			}
+		}
+		atLineStart = false
+		if (c == '"' || c == '\'') && i+2 < n && src[i+1] == c && src[i+2] == c {
+			q := c
+			b.WriteByte(q)
+			b.WriteByte(q)
+			b.WriteByte(q)
+			i += 3
+			for i < n {
+				b.WriteByte(src[i])
+				if src[i] == '\\' && i+1 < n {
+					i++
+					b.WriteByte(src[i])
+					i++
+					continue
+				}
+				if i+2 < n && src[i] == q && src[i+1] == q && src[i+2] == q {
+					b.WriteByte(q)
+					b.WriteByte(q)
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			q := c
+			b.WriteByte(q)
+			i++
+			for i < n {
+				b.WriteByte(src[i])
+				if src[i] == '\\' && i+1 < n {
+					i++
+					b.WriteByte(src[i])
+					i++
+					continue
+				}
+				if src[i] == q {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func checkBlockCommentBalance(block string) error {
+	n := len(block)
+	inPreproc := false
+	atLineStart := true
+	for i := 0; i < n; i++ {
+		c := block[i]
+		if c == '\n' {
+			if inPreproc && i > 0 {
+				prev := block[i-1]
+				if prev == '\r' && i > 1 {
+					prev = block[i-2]
+				}
+				if prev != '\\' {
+					inPreproc = false
+				}
+			}
+			atLineStart = true
+			continue
+		}
+		if atLineStart && (c == ' ' || c == '\t' || c == '\r') {
+			continue
+		}
+		if c == '/' && i+1 < n && block[i+1] == '/' {
+			for i < n && block[i] != '\n' {
+				i++
+			}
+			if i < n {
+				if inPreproc && block[i-1] != '\\' {
+					inPreproc = false
+				}
+				atLineStart = true
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && block[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if block[i] == '*' && block[i+1] == '/' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return fmt.Errorf("unclosed block comment /* inside evolve block")
+			}
+			atLineStart = false
+			continue
+		}
+		if c == '*' && i+1 < n && block[i+1] == '/' {
+			return fmt.Errorf("stray closing block comment */ inside evolve block")
+		}
+		if c == '#' {
+			if atLineStart && !isPythonLineComment(block, i) {
+				inPreproc = true
+				atLineStart = false
+				continue
+			}
+			if !inPreproc && isPythonLineComment(block, i) {
+				for i < n && block[i] != '\n' {
+					i++
+				}
+				if i < n {
+					atLineStart = true
+				}
+				continue
+			}
+			atLineStart = false
+			continue
+		}
+		atLineStart = false
+		if (c == '"' || c == '\'') && i+2 < n && block[i+1] == c && block[i+2] == c {
+			q := c
+			i += 3
+			closed := false
+			for i < n {
+				if block[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if i+2 < n && block[i] == q && block[i+1] == q && block[i+2] == q {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return fmt.Errorf("unclosed triple-quoted string %c%c%c inside evolve block", q, q, q)
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			q := c
+			i++
+			for i < n {
+				if block[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if block[i] == q {
+					break
+				}
+				i++
+			}
+		}
+	}
+	return nil
+}
+
+func findBalancedParenEnd(s string, openIdx int) int {
+	depth := 0
+	for j := openIdx; j < len(s); j++ {
+		switch s[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
+func findPyDefHeader(rest string) (int, int, bool) {
+	lines := strings.Split(rest, "\n")
+	offset := 0
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "@") {
+			offset += len(line) + 1
+			continue
+		}
+		lead := len(line) - len(strings.TrimLeft(line, " \t"))
+		start := offset + lead
+		if !pyDefStartRe.MatchString(rest[start:]) {
+			return 0, 0, false
+		}
+		openRel := strings.IndexByte(rest[start:], '(')
+		if openRel < 0 {
+			return 0, 0, false
+		}
+		closeIdx := findBalancedParenEnd(rest, start+openRel)
+		if closeIdx < 0 {
+			return 0, 0, false
+		}
+		colonRel := strings.IndexByte(rest[closeIdx+1:], ':')
+		if colonRel < 0 {
+			return 0, 0, false
+		}
+		return start, closeIdx + 1 + colonRel + 1, true
+	}
+	return 0, 0, false
 }
 
 // HasLockMarkers reports whether src contains any KARSI/EVOLVE lock or evolve-block markers.
@@ -82,7 +357,7 @@ func splitByMarkers(src string, beginRe, endRe *regexp.Regexp) (outside []string
 // extractEntrySignatures returns normalized entry-point signatures for CUDA/MACA/HIP
 // __global__ kernels and Python @triton.jit functions.
 func extractEntrySignatures(src string) []string {
-	norm := normalizeNL(src)
+	norm := stripCommentsPreserveLines(normalizeNL(src))
 	var sigs []string
 
 	// 1. Python @triton.jit def ...(...):
@@ -92,13 +367,9 @@ func extractEntrySignatures(src string) []string {
 			continue
 		}
 		rest := strings.Join(lines[i+1:], "\n")
-		// Skip optional blank lines / additional decorators before def.
-		if loc := pyDefHeaderRe.FindStringIndex(rest); loc != nil {
-			prefix := strings.TrimSpace(rest[:loc[0]])
-			if prefix == "" || strings.HasPrefix(prefix, "@") {
-				sig := strings.TrimSpace(wsCollapseRe.ReplaceAllString(rest[loc[0]:loc[1]], " "))
-				sigs = append(sigs, sig)
-			}
+		if s, e, ok := findPyDefHeader(rest); ok {
+			sig := strings.TrimSpace(wsCollapseRe.ReplaceAllString(rest[s:e], " "))
+			sigs = append(sigs, sig)
 		}
 	}
 
@@ -114,26 +385,31 @@ func extractEntrySignatures(src string) []string {
 			}
 		}
 		tail := norm[loc[1]:]
-		openIdx := strings.IndexByte(tail, '(')
-		if openIdx < 0 {
+		scan := 0
+		for scan < len(tail) {
+			if m := cudaAttrRe.FindStringIndex(tail[scan:]); m != nil {
+				afterAttr := scan + m[1]
+				wsTrim := len(tail[afterAttr:]) - len(strings.TrimLeft(tail[afterAttr:], " \t\n"))
+				if afterAttr+wsTrim < len(tail) && tail[afterAttr+wsTrim] == '(' {
+					endAttr := findBalancedParenEnd(tail, afterAttr+wsTrim)
+					if endAttr < 0 {
+						scan = len(tail)
+						break
+					}
+					scan = endAttr + 1
+					continue
+				}
+				scan = afterAttr
+				continue
+			}
+			break
+		}
+		openRel := strings.IndexByte(tail[scan:], '(')
+		if openRel < 0 {
 			continue
 		}
-		depth := 0
-		closeIdx := -1
-		for j := openIdx; j < len(tail); j++ {
-			switch tail[j] {
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 {
-					closeIdx = j
-				}
-			}
-			if closeIdx >= 0 {
-				break
-			}
-		}
+		openIdx := scan + openRel
+		closeIdx := findBalancedParenEnd(tail, openIdx)
 		if closeIdx < 0 {
 			continue
 		}
@@ -175,6 +451,15 @@ func ValidateLockedRegions(parent, candidate string, policy LockPolicy) []LockVi
 					out = append(out, LockViolation{
 						Rule:    "EVOLVE_BLOCK_BREACH",
 						Message: fmt.Sprintf("immutable region #%d outside EVOLVE-BLOCK was modified", i+1),
+					})
+					break
+				}
+			}
+			for i, blk := range cIn {
+				if err := checkBlockCommentBalance(blk); err != nil {
+					out = append(out, LockViolation{
+						Rule:    "MARKER_TAMPERED",
+						Message: fmt.Sprintf("evolve block #%d: %s", i+1, err.Error()),
 					})
 					break
 				}

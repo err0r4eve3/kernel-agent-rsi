@@ -69,6 +69,11 @@ func SelectProfileCentroids(points []ClusterBehavior5D, k int) ([]string, map[st
 	}
 	for i, p := range sorted {
 		v := p.vec()
+		for d := 0; d < 5; d++ {
+			if math.IsNaN(v[d]) || math.IsInf(v[d], 0) {
+				v[d] = 0
+			}
+		}
 		raw[i] = v
 		for d := 0; d < 5; d++ {
 			if v[d] < mins[d] {
@@ -83,8 +88,11 @@ func SelectProfileCentroids(points []ClusterBehavior5D, k int) ([]string, map[st
 	for i := range raw {
 		for d := 0; d < 5; d++ {
 			span := maxs[d] - mins[d]
-			if span > 0 {
-				norm[i][d] = (raw[i][d] - mins[d]) / span
+			if span > 0 && !math.IsNaN(span) && !math.IsInf(span, 0) {
+				val := (raw[i][d] - mins[d]) / span
+				if !math.IsNaN(val) && !math.IsInf(val, 0) {
+					norm[i][d] = val
+				}
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 const (
 	IPCSchema          = "karsi-ipc/v1"
 	DefaultCallTimeout = 30 * time.Second
+	maxStderrBytes     = 256 * 1024
 )
 
 type syncBuffer struct {
@@ -30,7 +31,20 @@ type syncBuffer struct {
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	origLen := len(p)
+	if len(p) >= maxStderrBytes {
+		b.buf.Reset()
+		_, _ = b.buf.Write(p[len(p)-maxStderrBytes:])
+		return origLen, nil
+	}
+	if b.buf.Len()+len(p) > maxStderrBytes {
+		keep := maxStderrBytes - len(p)
+		tail := append([]byte(nil), b.buf.Bytes()[b.buf.Len()-keep:]...)
+		b.buf.Reset()
+		_, _ = b.buf.Write(tail)
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
 }
 
 func (b *syncBuffer) Reset() {
@@ -169,21 +183,29 @@ func (c *Client) ensureLocked() error {
 	return nil
 }
 
-func (c *Client) resetLocked() {
+func (c *Client) killLocked() {
 	if c.stdin != nil {
 		_ = c.stdin.Close()
 		c.stdin = nil
 	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		// Kill entire process group so wedged children never deadlock Wait().
+		_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		_ = c.cmd.Process.Kill()
+	}
+}
+
+func (c *Client) waitLocked() {
 	if c.cmd != nil {
-		if c.cmd.Process != nil {
-			// Kill entire process group so wedged children never deadlock Wait().
-			_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
-			_ = c.cmd.Process.Kill()
-		}
 		_ = c.cmd.Wait()
 		c.cmd = nil
 	}
 	c.stdout = nil
+}
+
+func (c *Client) resetLocked() {
+	c.killLocked()
+	c.waitLocked()
 }
 
 // Close terminates the underlying IPC worker process if running.
@@ -248,12 +270,26 @@ func (c *Client) CallContext(ctx context.Context, op string, payload any, out an
 		if err := c.ensureLocked(); err != nil {
 			return err
 		}
-		if _, err := c.stdin.Write(line); err != nil {
-			c.resetLocked()
-			if attempt == 1 {
-				return fmt.Errorf("karsi-verify write failed for %s: %w", op, err)
+		writeCh := make(chan error, 1)
+		writer := c.stdin
+		go func() {
+			_, werr := writer.Write(line)
+			writeCh <- werr
+		}()
+		select {
+		case werr := <-writeCh:
+			if werr != nil {
+				c.resetLocked()
+				if attempt == 1 {
+					return fmt.Errorf("karsi-verify write failed for %s: %w", op, werr)
+				}
+				continue
 			}
-			continue
+		case <-ctx.Done():
+			c.killLocked()
+			<-writeCh
+			c.waitLocked()
+			return fmt.Errorf("karsi-verify %s timed out/canceled while writing: %w", op, ctx.Err())
 		}
 
 		reader := c.stdout
@@ -279,8 +315,10 @@ func (c *Client) CallContext(ctx context.Context, op string, payload any, out an
 			}
 			respLine = r.data
 		case <-ctx.Done():
-			c.resetLocked()
+			// Kill process group and wait for pipe reader to finish BEFORE calling cmd.Wait().
+			c.killLocked()
 			<-ch
+			c.waitLocked()
 			return fmt.Errorf("karsi-verify %s timed out/canceled: %w", op, ctx.Err())
 		}
 		break
@@ -289,6 +327,10 @@ func (c *Client) CallContext(ctx context.Context, op string, payload any, out an
 	var resp ipcResponse
 	if err := json.Unmarshal(respLine, &resp); err != nil {
 		return fmt.Errorf("karsi-verify invalid response for %s: %w", op, err)
+	}
+	if resp.ID != req.ID {
+		c.resetLocked()
+		return fmt.Errorf("karsi-verify response ID mismatch for %s: got %d want %d", op, resp.ID, req.ID)
 	}
 	if !resp.OK {
 		return fmt.Errorf("karsi-verify %s error: %s", op, resp.Error)

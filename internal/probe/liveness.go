@@ -89,7 +89,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	}
 	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", shellQuote(p.Config.RemoteDir))
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: []string{"ssh", p.Config.SSHHost, script},
+		Command: []string{"ssh", "--", p.Config.SSHHost, script},
 		Timeout: timeout,
 	})
 	if err != nil {

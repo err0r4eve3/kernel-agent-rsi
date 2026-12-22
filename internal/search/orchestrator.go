@@ -241,6 +241,21 @@ type loopSnapshot struct {
 	rec          ActionRecommendation
 }
 
+// turnSpec names what differs between LLM turns; everything else comes from the snapshot.
+type turnSpec struct {
+	iter         int
+	snap         loopSnapshot
+	cases        []int
+	family       string
+	stepInstr    string
+	plan         bool
+	replanReason string
+	repair       int
+	brokenSource string
+	errorWindow  string
+	diagnostic   string
+}
+
 type prefetchedItem struct {
 	snap loopSnapshot
 	prop ProposalResponse
@@ -460,6 +475,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 	var lastNumericalDiagSummary string
 	var lastCandidateEvidence string
 	var failureDigests []string
+	var feedback feedbackLog
+	var lastPortfolioLine string
 	var points []CostPoint
 	triedCrossovers := make(map[string]bool)
 	sum := OptimizeSummary{Strategy: arch.Strategy}
@@ -770,6 +787,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 							}
 							arch.Record(rec, bestSrc)
 							lastOutcomeLine = fmt.Sprintf("day0-best (day0-autotune): GAIN %.2f%%", tr.BestGain)
+							feedback.push(feedbackResult, lastOutcomeLine)
 							if lh != nil {
 								lh.Observe(ctx, rec, string(ctrlRaw), bestSrc, "", nil, &sum)
 							}
@@ -826,6 +844,11 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				PortfolioSpeedup:  ps.PortfolioSpeedup,
 				LaggingCases:      ps.LaggingCases,
 				PerCaseBestUs:     ps.PerCaseBestUs,
+			}
+			line := fmt.Sprintf("baseline %.2fus, best single %.2fus, per-case best %.2fus; lagging cases %v", ps.BaselineTotalUs, ps.BestSingleTotalUs, ps.PortfolioTotalUs, ps.LaggingCases)
+			if line != lastPortfolioLine {
+				lastPortfolioLine = line
+				feedback.push(feedbackState, line)
 			}
 		}
 		bRep, _ := brief.Build(brief.Config{
@@ -943,6 +966,65 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		if len(failureDigests) > 5 {
 			failureDigests = failureDigests[:5]
 		}
+		feedback.push(feedbackFailure, msg)
+	}
+
+	// buildTurn is the only place that assembles an LLM request. Every orchestrator mode, the
+	// Planner, and repairs go through it, so none of them can silently drop parent or feedback.
+	buildTurn := func(session *PrefixSession, ts turnSpec) (ProposalRequest, *PreparedTurn) {
+		snap := ts.snap
+		cases, fam := ts.cases, ts.family
+		if len(cases) == 0 && ts.repair == 0 {
+			cases = snap.rec.TargetCases
+		}
+		if fam == "" {
+			fam = snap.rec.Family
+		}
+		req := ProposalRequest{
+			Iteration:           ts.iter,
+			RepairAttempt:       ts.repair,
+			ParentID:            snap.parentID,
+			ParentSource:        snap.parentSource,
+			BrokenSource:        ts.brokenSource,
+			ErrorWindow:         ts.errorWindow,
+			DiagnosticTrace:     ts.diagnostic,
+			StaticPrefix:        staticPrefix,
+			Brief:               snap.briefText,
+			MaxSourceBytes:      cfg.MaxSourcePromptBytes,
+			TargetCases:         cases,
+			RecommendedFamily:   fam,
+			AllowPatch:          !ts.plan,
+			PlanStepInstruction: ts.stepInstr,
+		}
+		if !ts.plan && ts.repair == 0 {
+			req.AllowBatch = cfg.BatchSize
+			req.AllowTuneSpace = true
+		}
+		if session == nil {
+			return req, nil
+		}
+		mu.Lock()
+		in := DeltaInput{
+			Iteration:           ts.iter,
+			ParentID:            snap.parentID,
+			Family:              fam,
+			TargetCases:         cases,
+			LastOutcome:         lastOutcomeLine,
+			GuardrailLine:       lastGuardrailLine,
+			ActiveLessons:       lh.ActiveHint(),
+			PlanStepInstruction: ts.stepInstr,
+			ReplanReason:        ts.replanReason,
+			PlanHorizon:         cfg.PlanHorizon,
+			IsPlanTurn:          ts.plan,
+			RepairAttempt:       ts.repair,
+			ErrorWindow:         ts.errorWindow,
+			DiagnosticTrace:     ts.diagnostic,
+		}
+		events := feedback.snapshot()
+		mu.Unlock()
+		turn := session.Prepare(in, snap.parentSource, events)
+		req.Messages = turn.Messages
+		return req, turn
 	}
 
 	type evalOutcome struct {
@@ -978,39 +1060,17 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					sum.RepairTries++
 					sum.Telemetry.LLMCalls++
 					errWin := patch.ExtractErrorWindow(lastBrokenSrc, lastErrorLines, 8)
-					rReq := ProposalRequest{
-						Iteration:           snap.iter,
-						RepairAttempt:       repair,
-						ParentID:            snap.parentID,
-						ParentSource:        snap.parentSource,
-						BrokenSource:        lastBrokenSrc,
-						ErrorWindow:         errWin,
-						DiagnosticTrace:     diagTrace,
-						StaticPrefix:        staticPrefix,
-						Brief:               snap.briefText,
-						MaxSourceBytes:      cfg.MaxSourcePromptBytes,
-						TargetCases:         curProp.TargetCases,
-						RecommendedFamily:   fam,
-						AllowPatch:          true,
-						PlanStepInstruction: stepInstr,
-					}
-					var repairDelta string
-					if execSession != nil {
-						repairDelta = FormatCompactDelta(DeltaInput{
-							Iteration:           snap.iter,
-							ParentID:            snap.parentID,
-							Family:              fam,
-							TargetCases:         curProp.TargetCases,
-							LastOutcome:         lastOutcomeLine,
-							GuardrailLine:       lastGuardrailLine,
-							ActiveLessons:       lh.ActiveHint(),
-							PlanStepInstruction: stepInstr,
-							RepairAttempt:       repair,
-							ErrorWindow:         errWin,
-							DiagnosticTrace:     diagTrace,
-						})
-						rReq.Messages = execSession.SnapshotForTurn(repairDelta)
-					}
+					rReq, rTurn := buildTurn(execSession, turnSpec{
+						iter:         snap.iter,
+						snap:         snap,
+						cases:        curProp.TargetCases,
+						family:       fam,
+						stepInstr:    stepInstr,
+						repair:       repair,
+						brokenSource: lastBrokenSrc,
+						errorWindow:  errWin,
+						diagnostic:   diagTrace,
+					})
 					repaired, rerr := cfg.Proposer.Propose(ctx, rReq)
 					recordPromptTokens(repaired)
 					if rerr != nil {
@@ -1020,7 +1080,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 						break
 					}
 					if execSession != nil {
-						execSession.CommitTurn(fmt.Sprintf("it%02d repair#%d fam=%s", snap.iter, repair, fam), CompactAssistantJSON(repaired))
+						execSession.CommitPrepared(rTurn, CompactAssistantJSON(repaired))
 					}
 					curProp = repaired
 				}
@@ -1094,6 +1154,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					outcome.hadDup = true
 					if repair == 0 {
 						outcome.summary = "duplicate source skipped"
+						recordFailureDigest(candTag + " (" + fam + "): duplicate of an already evaluated source, skipped; propose a different change")
 						break
 					}
 					diagTrace = "repair produced an unchanged or already-seen source; emit a distinct edit that changes generated code"
@@ -1309,7 +1370,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					mu.Unlock()
 					recordFailureDigest(candID + ": " + srep.Reason)
 				}
-				// Per-candidate evidence for the next brief: per-case outcome + optional profile.
+				// Per-candidate evidence for the next turn: per-case outcome + optional profile.
+				evidence := ""
 				if len(srep.Verdicts) > 0 {
 					line := fmt.Sprintf("%s (%s): total %+.2f%%", candID, verdict, -gainPct)
 					for _, v := range srep.Verdicts {
@@ -1338,6 +1400,29 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 					mu.Lock()
 					lastCandidateEvidence = line
+					mu.Unlock()
+					evidence = line
+				} else if srep.ErrorStage == "" {
+					evidence = fmt.Sprintf("%s (%s): %s", candID, verdict, srep.Reason)
+				}
+				if evidence != "" {
+					// Diagnostics first: a long profile must not push them past the size cap.
+					var diags []string
+					if srep.ResourceDiff != nil && srep.ResourceDiff.Summary != "" {
+						diags = append(diags, "resources: "+trimMax(srep.ResourceDiff.Summary, 200))
+					}
+					if srep.NumericalDiag != nil && srep.NumericalDiag.Summary != "" {
+						diags = append(diags, "numerical: "+trimMax(srep.NumericalDiag.Category+": "+srep.NumericalDiag.Summary, 200))
+					}
+					if len(diags) > 0 {
+						head, prof, hasProf := strings.Cut(evidence, "\nprofile: ")
+						evidence = head + "; " + strings.Join(diags, "; ")
+						if hasProf {
+							evidence += "\nprofile: " + prof
+						}
+					}
+					mu.Lock()
+					feedback.push(feedbackResult, evidence)
 					mu.Unlock()
 				}
 				valid := srep.Passed
@@ -1586,6 +1671,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 												Island:          snap.iter % maxInt(1, arch.NumIslands),
 												Valid:           xrep.Passed,
 											}, merged)
+											feedback.push(feedbackResult, fmt.Sprintf("%s (crossover of %s and %s): %s %.2f%%", xID, candID, bestPartner.ID, xv, xg))
 											if xrep.Passed && xg > gainPct && xg > bestPartner.SpeedupPct {
 												sum.Telemetry.CrossoverWins++
 												bandit.Observe(fam+"+"+bestPartner.Family, xg, true)
@@ -1660,59 +1746,18 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		maxAttempts := cfg.Budget * 3
 
 		type prefetchedExec struct {
-			step  PlanStep
-			delta string
-			prop  ProposalResponse
-			err   error
-			dur   time.Duration
+			step PlanStep
+			turn *PreparedTurn
+			prop ProposalResponse
+			err  error
+			dur  time.Duration
 		}
 		var pendingPrefetch chan prefetchedExec
 		var pendingPrefetchCancel context.CancelFunc
 		var pendingStepID string
 
-		makeExecReq := func(iter int, snap loopSnapshot, step PlanStep, stepInstr string) (ProposalRequest, string) {
-			tCases := step.TargetCases
-			if len(tCases) == 0 {
-				tCases = snap.rec.TargetCases
-			}
-			fam := step.Family
-			if fam == "" {
-				fam = snap.rec.Family
-			}
-			req := ProposalRequest{
-				Iteration:           iter,
-				ParentID:            snap.parentID,
-				ParentSource:        snap.parentSource,
-				StaticPrefix:        staticPrefix,
-				Brief:               snap.briefText,
-				MaxSourceBytes:      cfg.MaxSourcePromptBytes,
-				TargetCases:         tCases,
-				RecommendedFamily:   fam,
-				AllowPatch:          true,
-				AllowBatch:          cfg.BatchSize,
-				AllowTuneSpace:      true,
-				PlanStepInstruction: stepInstr,
-			}
-			var delta string
-			if execSession != nil {
-				mu.Lock()
-				lo, gl := lastOutcomeLine, lastGuardrailLine
-				mu.Unlock()
-				pSync := execSession.SyncParent(snap.parentID, snap.parentSource)
-				delta = FormatCompactDelta(DeltaInput{
-					Iteration:           iter,
-					ParentID:            snap.parentID,
-					Family:              fam,
-					TargetCases:         tCases,
-					LastOutcome:         lo,
-					GuardrailLine:       gl,
-					ParentSync:          pSync,
-					ActiveLessons:       lh.ActiveHint(),
-					PlanStepInstruction: stepInstr,
-				})
-				req.Messages = execSession.SnapshotForTurn(delta)
-			}
-			return req, delta
+		makeExecReq := func(iter int, snap loopSnapshot, step PlanStep, stepInstr string) (ProposalRequest, *PreparedTurn) {
+			return buildTurn(execSession, turnSpec{iter: iter, snap: snap, cases: step.TargetCases, family: step.Family, stepInstr: stepInstr})
 		}
 
 		for attempt := 0; attempt < maxAttempts && evalsCompleted < cfg.Budget; attempt++ {
@@ -1722,34 +1767,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			if len(planQueue) == 0 && planCooldown == 0 {
 				mu.Lock()
 				psnap := buildSnapshotLocked(evalsCompleted)
-				lo, gl := lastOutcomeLine, lastGuardrailLine
 				mu.Unlock()
-				preq := ProposalRequest{
-					Iteration:         evalsCompleted,
-					ParentID:          psnap.parentID,
-					ParentSource:      psnap.parentSource,
-					StaticPrefix:      staticPrefix,
-					Brief:             psnap.briefText,
-					MaxSourceBytes:    cfg.MaxSourcePromptBytes,
-					TargetCases:       psnap.rec.TargetCases,
-					RecommendedFamily: psnap.rec.Family,
-				}
-				var planDelta string
-				if planSession != nil {
-					pSync := planSession.SyncParent(psnap.parentID, psnap.parentSource)
-					planDelta = FormatCompactDelta(DeltaInput{
-						Iteration:     evalsCompleted,
-						ParentID:      psnap.parentID,
-						LastOutcome:   lo,
-						GuardrailLine: gl,
-						ParentSync:    pSync,
-						ActiveLessons: lh.ActiveHint(),
-						ReplanReason:  replanReason,
-						PlanHorizon:   cfg.PlanHorizon,
-						IsPlanTurn:    true,
-					})
-					preq.Messages = planSession.SnapshotForTurn(planDelta)
-				}
+				preq, planTurn := buildTurn(planSession, turnSpec{iter: evalsCompleted, snap: psnap, plan: true, replanReason: replanReason})
 				sum.Telemetry.LLMCalls++
 				sum.Telemetry.PlannerCalls++
 				if evalsCompleted > 0 {
@@ -1774,7 +1793,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				consecPlanFails = 0
 				if planSession != nil {
-					planSession.CommitTurn(planDelta, CompactPlanJSON(plan))
+					planSession.CommitPrepared(planTurn, CompactPlanJSON(plan))
 				}
 				planQueue = append(planQueue, plan.Steps...)
 				replanReason = "plan horizon exhausted"
@@ -1851,7 +1870,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 			// Obtain Executor proposal (consume prefetched result when available).
 			var prop ProposalResponse
 			var perr error
-			var execDelta string
+			var execTurn *PreparedTurn
 			if pendingPrefetch != nil && pendingStepID == step.StepID {
 				pf := <-pendingPrefetch
 				if pendingPrefetchCancel != nil {
@@ -1860,7 +1879,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				pendingPrefetch = nil
 				pendingStepID = ""
-				prop, perr, execDelta = pf.prop, pf.err, pf.delta
+				prop, perr, execTurn = pf.prop, pf.err, pf.turn
 			} else {
 				if pendingPrefetch != nil {
 					if pendingPrefetchCancel != nil {
@@ -1879,7 +1898,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					}
 				}
 				var req ProposalRequest
-				req, execDelta = makeExecReq(evalsCompleted, snap, step, stepInstr)
+				req, execTurn = makeExecReq(evalsCompleted, snap, step, stepInstr)
 				sum.Telemetry.LLMCalls++
 				sum.Telemetry.ExecutorCalls++
 				prop, perr = cfg.Proposer.Propose(ctx, req)
@@ -1897,7 +1916,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				continue
 			}
 			if execSession != nil {
-				execSession.CommitTurn(execDelta, CompactAssistantJSON(prop))
+				execSession.CommitPrepared(execTurn, CompactAssistantJSON(prop))
 			}
 			if prop.Family == "" && step.Family != "" {
 				prop.Family = step.Family
@@ -1917,18 +1936,18 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 					mu.Lock()
 					nsnap := buildSnapshotLocked(evalsCompleted + 1)
 					mu.Unlock()
-					nreq, ndelta := makeExecReq(evalsCompleted+1, nsnap, nextStep, FormatStepInstruction(nextStep))
+					nreq, nturn := makeExecReq(evalsCompleted+1, nsnap, nextStep, FormatStepInstruction(nextStep))
 					ch := make(chan prefetchedExec, 1)
 					pfCtx, pfCancel := context.WithCancel(ctx)
 					pendingPrefetch = ch
 					pendingPrefetchCancel = pfCancel
 					pendingStepID = nextStep.StepID
 					prefetchStart = time.Now()
-					go func(st PlanStep, req ProposalRequest, delta string) {
+					go func(st PlanStep, req ProposalRequest, turn *PreparedTurn) {
 						t0 := time.Now()
 						p, err := cfg.Proposer.Propose(pfCtx, req)
-						ch <- prefetchedExec{step: st, delta: delta, prop: p, err: err, dur: time.Since(t0)}
-					}(nextStep, nreq, ndelta)
+						ch <- prefetchedExec{step: st, turn: turn, prop: p, err: err, dur: time.Since(t0)}
+					}(nextStep, nreq, nturn)
 				}
 			}
 
@@ -2040,7 +2059,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		}
 		type pfItem struct {
 			prefetchedItem
-			delta string
+			turn *PreparedTurn
 		}
 		ch := make(chan pfItem, maxInt(0, depth-1))
 		pctx, pcancel := context.WithCancel(ctx)
@@ -2056,41 +2075,13 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				}
 				mu.Lock()
 				snap := buildSnapshotLocked(iter)
-				lo, gl := lastOutcomeLine, lastGuardrailLine
 				mu.Unlock()
-				req := ProposalRequest{
-					Iteration:         iter,
-					ParentID:          snap.parentID,
-					ParentSource:      snap.parentSource,
-					StaticPrefix:      staticPrefix,
-					Brief:             snap.briefText,
-					MaxSourceBytes:    cfg.MaxSourcePromptBytes,
-					TargetCases:       snap.rec.TargetCases,
-					RecommendedFamily: snap.rec.Family,
-					AllowPatch:        true,
-					AllowBatch:        cfg.BatchSize,
-					AllowTuneSpace:    true,
-				}
-				var delta string
-				if execSession != nil {
-					pSync := execSession.SyncParent(snap.parentID, snap.parentSource)
-					delta = FormatCompactDelta(DeltaInput{
-						Iteration:     iter,
-						ParentID:      snap.parentID,
-						Family:        snap.rec.Family,
-						TargetCases:   snap.rec.TargetCases,
-						LastOutcome:   lo,
-						GuardrailLine: gl,
-						ParentSync:    pSync,
-						ActiveLessons: lh.ActiveHint(),
-					})
-					req.Messages = execSession.SnapshotForTurn(delta)
-				}
+				req, turn := buildTurn(execSession, turnSpec{iter: iter, snap: snap})
 				t0 := time.Now()
 				prop, perr := cfg.Proposer.Propose(pctx, req)
 				dur := time.Since(t0)
 				select {
-				case ch <- pfItem{prefetchedItem: prefetchedItem{snap: snap, prop: prop, err: perr, dur: dur}, delta: delta}:
+				case ch <- pfItem{prefetchedItem: prefetchedItem{snap: snap, prop: prop, err: perr, dur: dur}, turn: turn}:
 				case <-pctx.Done():
 					return
 				}
@@ -2114,7 +2105,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				continue
 			}
 			if execSession != nil {
-				execSession.CommitTurn(item.delta, CompactAssistantJSON(item.prop))
+				execSession.CommitPrepared(item.turn, CompactAssistantJSON(item.prop))
 			}
 			if prevEvalDone && item.dur > waited {
 				sum.Telemetry.OverlapSavedMs += (item.dur - waited).Milliseconds()
@@ -2132,33 +2123,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 		for iter := 0; iter < cfg.Budget; iter++ {
 			mu.Lock()
 			snap := buildSnapshotLocked(iter)
-			lo, gl := lastOutcomeLine, lastGuardrailLine
 			mu.Unlock()
-			req := ProposalRequest{
-				Iteration:         iter,
-				ParentID:          snap.parentID,
-				ParentSource:      snap.parentSource,
-				StaticPrefix:      staticPrefix,
-				Brief:             snap.briefText,
-				MaxSourceBytes:    cfg.MaxSourcePromptBytes,
-				TargetCases:       snap.rec.TargetCases,
-				RecommendedFamily: snap.rec.Family,
-				AllowPatch:        true,
-				AllowBatch:        cfg.BatchSize,
-				AllowTuneSpace:    true,
-			}
-			var delta string
-			if execSession != nil {
-				delta = FormatCompactDelta(DeltaInput{
-					Iteration:     iter,
-					ParentID:      snap.parentID,
-					Family:        snap.rec.Family,
-					TargetCases:   snap.rec.TargetCases,
-					LastOutcome:   lo,
-					GuardrailLine: gl,
-				})
-				req.Messages = execSession.SnapshotForTurn(delta)
-			}
+			req, turn := buildTurn(execSession, turnSpec{iter: iter, snap: snap})
 			sum.Telemetry.LLMCalls++
 			sum.Telemetry.ExecutorCalls++
 			prop, perr := cfg.Proposer.Propose(ctx, req)
@@ -2169,7 +2135,7 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 				continue
 			}
 			if execSession != nil {
-				execSession.CommitTurn(delta, CompactAssistantJSON(prop))
+				execSession.CommitPrepared(turn, CompactAssistantJSON(prop))
 			}
 			if out := evalProposal(snap, 0, prop, "", 0, ""); out.err != nil {
 				return sum, out.err

@@ -60,22 +60,23 @@ func TestV4PrefixSessionEpochCompactionAndResume(t *testing.T) {
 	var prevV4 []ChatMessage
 	var warmPromptV4, warmCachedV4 int
 	for turn := 0; turn < 50; turn++ {
-		pSync := ""
-		if turn == 10 {
-			pSync = sessV4.SyncParent("it09", "#define BLOCK_M 64\n#define NUM_WARPS 2\n__global__ void k() {\n    int x = BLOCK_M;\n}\n")
-			if !strings.Contains(pSync, "Parent Sync") || !strings.Contains(pSync, "+#define BLOCK_M 64") {
-				t.Fatalf("expected Parent Sync diff on turn 10, got %q", pSync)
-			}
+		parentID, parentSrc := "root", root
+		if turn >= 10 {
+			parentID = "it09"
+			parentSrc = "#define BLOCK_M 64\n#define NUM_WARPS 2\n__global__ void k() {\n    int x = BLOCK_M;\n}\n"
 		}
-		delta := FormatCompactDelta(DeltaInput{Iteration: turn, ParentID: "it09", Family: "tiling", ParentSync: pSync})
-		cur := sessV4.SnapshotForTurn(delta)
+		prepared := sessV4.Prepare(DeltaInput{Iteration: turn, ParentID: parentID, Family: "tiling"}, parentSrc, nil)
+		if turn == 10 && (!strings.Contains(prepared.Delta, "Parent Sync") || !strings.Contains(prepared.Delta, "+#define BLOCK_M 64")) {
+			t.Fatalf("expected Parent Sync diff on turn 10, got %q", prepared.Delta)
+		}
+		cur := prepared.Messages
 		pt, ct := simulatedKVHit(prevV4, cur)
 		if turn > 0 {
 			warmPromptV4 += pt
 			warmCachedV4 += ct
 		}
 		prevV4 = cur
-		sessV4.CommitTurn(delta, `{"family":"tiling","hypothesis":"step","hashline_count":1}`)
+		sessV4.CommitPrepared(prepared, `{"family":"tiling","hypothesis":"step","hashline_count":1}`)
 	}
 
 	warmHitPct := 100.0 * float64(warmCachedV4) / float64(warmPromptV4)

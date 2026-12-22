@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // ChatMessage is a single OpenAI-compatible role/content message in an append-only prefix session.
@@ -35,6 +32,8 @@ type PrefixSession struct {
 	baselineSrc    string
 	lastParentID   string
 	lastParentSrc  string
+	feedbackSeq    int // newest feedback event already in history; per process, never persisted
+	maxSourceBytes int
 	hashlineBase   bool
 	milestoneNotes []string
 }
@@ -50,21 +49,19 @@ func NewPrefixSessionWithOptions(systemPrompt, baselineSource string, maxSourceB
 	if maxTurns <= 0 {
 		maxTurns = 32
 	}
-	focused := patch.FormatFocusedSource(baselineSource, maxSourceBytes, nil)
-	if hashlineBase {
-		focused = patch.FormatHashlines(focused, 1, 0)
-	}
+	focused := formatSessionSource(baselineSource, maxSourceBytes, hashlineBase)
 	baseUser := "## Baseline Source (root, immutable)\n```\n" + focused + "\n```"
 	return &PrefixSession{
 		base: []ChatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: baseUser},
 		},
-		maxTurns:      maxTurns,
-		baselineSrc:   baselineSource,
-		lastParentID:  "root",
-		lastParentSrc: baselineSource,
-		hashlineBase:  hashlineBase,
+		maxTurns:       maxTurns,
+		baselineSrc:    baselineSource,
+		lastParentID:   "root",
+		lastParentSrc:  baselineSource,
+		maxSourceBytes: maxSourceBytes,
+		hashlineBase:   hashlineBase,
 	}
 }
 
@@ -72,6 +69,10 @@ func NewPrefixSessionWithOptions(systemPrompt, baselineSource string, maxSourceB
 func (s *PrefixSession) SnapshotForTurn(deltaUser string) []ChatMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.snapshotLocked(deltaUser)
+}
+
+func (s *PrefixSession) snapshotLocked(deltaUser string) []ChatMessage {
 	out := make([]ChatMessage, 0, len(s.base)+len(s.history)+1)
 	out = append(out, s.base...)
 	out = append(out, s.history...)
@@ -86,6 +87,10 @@ func (s *PrefixSession) SnapshotForTurn(deltaUser string) []ChatMessage {
 func (s *PrefixSession) CommitTurn(deltaUser, compactAssistant string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.commitLocked(deltaUser, compactAssistant)
+}
+
+func (s *PrefixSession) commitLocked(deltaUser, compactAssistant string) {
 	if strings.TrimSpace(deltaUser) == "" && strings.TrimSpace(compactAssistant) == "" {
 		return
 	}
@@ -118,6 +123,10 @@ func (s *PrefixSession) CommitTurn(deltaUser, compactAssistant string) {
 			newestU,
 			newestA,
 		}
+		// Compaction dropped earlier syncs and results: resend them on the next turn.
+		// The parent is unknown (not root), because the retained turn may carry an older sync.
+		s.lastParentID, s.lastParentSrc = "", ""
+		s.feedbackSeq = 0
 	}
 }
 
@@ -135,27 +144,6 @@ func (s *PrefixSession) Compactions() int {
 	return s.compactions
 }
 
-// SyncParent emits a compact unified diff when the active parent kernel switches,
-// keeping the immutable baseline intact while grounding the model on the exact new parent.
-func (s *PrefixSession) SyncParent(parentID, parentSource string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if parentID == "" || parentID == s.lastParentID || parentSource == "" || parentSource == s.lastParentSrc {
-		return ""
-	}
-	prevID := s.lastParentID
-	diff := memory.UnifiedDiff(prevID, parentID, s.lastParentSrc, parentSource)
-	s.lastParentID = parentID
-	s.lastParentSrc = parentSource
-	if strings.TrimSpace(diff) == "" {
-		return ""
-	}
-	if len(diff) > 1200 {
-		diff = diff[:1200] + "\n...[diff truncated]"
-	}
-	return fmt.Sprintf("\n## Parent Sync (%s -> %s)\n```diff\n%s\n```", prevID, parentID, strings.TrimSpace(diff))
-}
-
 type persistedPrefixSession struct {
 	Base           []ChatMessage `json:"base"`
 	History        []ChatMessage `json:"history"`
@@ -165,6 +153,7 @@ type persistedPrefixSession struct {
 	BaselineSrc    string        `json:"baseline_src,omitempty"`
 	LastParentID   string        `json:"last_parent_id,omitempty"`
 	LastParentSrc  string        `json:"last_parent_src,omitempty"`
+	MaxSourceBytes int           `json:"max_source_bytes,omitempty"`
 	HashlineBase   bool          `json:"hashline_base,omitempty"`
 	MilestoneNotes []string      `json:"milestone_notes,omitempty"`
 }
@@ -181,6 +170,7 @@ func (s *PrefixSession) Save(path string) error {
 		BaselineSrc:    s.baselineSrc,
 		LastParentID:   s.lastParentID,
 		LastParentSrc:  s.lastParentSrc,
+		MaxSourceBytes: s.maxSourceBytes,
 		HashlineBase:   s.hashlineBase,
 		MilestoneNotes: s.milestoneNotes,
 	}
@@ -221,6 +211,7 @@ func LoadPrefixSession(path string) (*PrefixSession, error) {
 		baselineSrc:    doc.BaselineSrc,
 		lastParentID:   doc.LastParentID,
 		lastParentSrc:  doc.LastParentSrc,
+		maxSourceBytes: doc.MaxSourceBytes,
 		hashlineBase:   doc.HashlineBase,
 		milestoneNotes: doc.MilestoneNotes,
 	}, nil
@@ -321,11 +312,13 @@ type DeltaInput struct {
 	ErrorWindow         string
 	DiagnosticTrace     string
 	ParentSync          string
+	Feedback            string
 	ActiveLessons       string
 }
 
-// FormatCompactDelta builds an ultra-terse per-turn user message (<~60 tokens for normal turns)
-// while preserving the literal "## Repair Diagnostic" header on repair turns.
+// FormatCompactDelta builds a terse per-turn user message. Parent sync and feedback only appear
+// when they are new to the session, so an uneventful turn stays under ~60 tokens. Repair turns
+// keep the literal "## Repair Diagnostic" header.
 func FormatCompactDelta(in DeltaInput) string {
 	var sb strings.Builder
 	if in.IsPlanTurn {
@@ -343,6 +336,10 @@ func FormatCompactDelta(in DeltaInput) string {
 		if in.GuardrailLine != "" {
 			sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 120))
 		}
+		if strings.TrimSpace(in.ActiveLessons) != "" {
+			sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 220))
+		}
+		writeEvidence(&sb, in)
 		sb.WriteString("\nPlan JSON only.")
 		return sb.String()
 	}
@@ -363,24 +360,31 @@ func FormatCompactDelta(in DeltaInput) string {
 	if strings.TrimSpace(in.ActiveLessons) != "" {
 		sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 220))
 	}
-	if strings.TrimSpace(in.ParentSync) != "" {
-		sb.WriteString(in.ParentSync)
-	}
+	writeEvidence(&sb, in)
 	if strings.TrimSpace(in.PlanStepInstruction) != "" {
 		sb.WriteString("\nStep: " + trimMax(in.PlanStepInstruction, 240))
 	}
 	if in.RepairAttempt > 0 {
 		sb.WriteString(fmt.Sprintf("\nRepair #%d:", in.RepairAttempt))
 		if in.ErrorWindow != "" {
-			sb.WriteString("\n## Error Window\n```\n" + trimMax(in.ErrorWindow, 600) + "\n```")
+			sb.WriteString("\n## Error Window\n```\n" + clipBlock(in.ErrorWindow, 600) + "\n```")
 		}
 		if in.DiagnosticTrace != "" {
-			sb.WriteString("\n## Repair Diagnostic\n```\n" + trimMax(in.DiagnosticTrace, 600) + "\n```")
+			sb.WriteString("\n## Repair Diagnostic\n```\n" + clipBlock(in.DiagnosticTrace, 600) + "\n```")
 		}
 	} else {
 		sb.WriteString("\nJSON only.")
 	}
 	return sb.String()
+}
+
+func writeEvidence(sb *strings.Builder, in DeltaInput) {
+	if strings.TrimSpace(in.ParentSync) != "" {
+		sb.WriteString(in.ParentSync)
+	}
+	if strings.TrimSpace(in.Feedback) != "" {
+		sb.WriteString("\n## Feedback (new since your last turn)\n" + in.Feedback)
+	}
 }
 
 // CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)

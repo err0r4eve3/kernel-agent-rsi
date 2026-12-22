@@ -1,0 +1,135 @@
+package adapter
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+const maxDiagBytes = 8192
+
+func boundDiag(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > maxDiagBytes {
+		return s[:maxDiagBytes] + "\n...[truncated]"
+	}
+	return s
+}
+
+func wrapSandbox(wrapper, cmd []string, vars map[string]string) []string {
+	if len(wrapper) == 0 {
+		return cmd
+	}
+	expanded := expandArgs(wrapper, vars)
+	out := make([]string, 0, len(expanded)+len(cmd))
+	out = append(out, expanded...)
+	out = append(out, cmd...)
+	return out
+}
+
+func expandArgs(tmpl []string, vars map[string]string) []string {
+	out := make([]string, len(tmpl))
+	for i, part := range tmpl {
+		s := part
+		for k, v := range vars {
+			s = strings.ReplaceAll(s, "{"+k+"}", v)
+		}
+		out[i] = s
+	}
+	return out
+}
+
+type benchOutput struct {
+	SamplesUs       []float64 `json:"samples_us"`
+	PreCallFlushes  *int      `json:"pre_call_flushes,omitempty"`
+	NativeSignature *string   `json:"native_signature,omitempty"`
+}
+
+func parseBenchOutput(raw []byte) (benchOutput, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return benchOutput{}, fmt.Errorf("bench command produced empty stdout")
+	}
+	// Accept JSON object {"samples_us": [...], "pre_call_flushes": N?, "native_signature": "..."?},
+	// JSON array [...], or whitespace-separated floats.
+	if strings.HasPrefix(trimmed, "{") {
+		var obj benchOutput
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return benchOutput{}, fmt.Errorf("parse bench JSON object: %w", err)
+		}
+		if len(obj.SamplesUs) == 0 {
+			return benchOutput{}, fmt.Errorf("bench JSON object missing samples_us")
+		}
+		if obj.NativeSignature != nil {
+			sig := strings.TrimSpace(*obj.NativeSignature)
+			if sig == "" {
+				obj.NativeSignature = nil
+			} else {
+				obj.NativeSignature = &sig
+			}
+		}
+		return obj, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []float64
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return benchOutput{}, fmt.Errorf("parse bench JSON array: %w", err)
+		}
+		if len(arr) == 0 {
+			return benchOutput{}, fmt.Errorf("bench JSON array is empty")
+		}
+		return benchOutput{SamplesUs: arr}, nil
+	}
+	var vals []float64
+	for _, tok := range strings.Fields(trimmed) {
+		v, err := strconv.ParseFloat(tok, 64)
+		if err != nil {
+			return benchOutput{}, fmt.Errorf("parse bench float %q: %w", tok, err)
+		}
+		vals = append(vals, v)
+	}
+	if len(vals) == 0 {
+		return benchOutput{}, fmt.Errorf("no timing samples parsed from bench stdout")
+	}
+	return benchOutput{SamplesUs: vals}, nil
+}
+
+func usesVar(tmpl []string, name string) bool {
+	for _, a := range tmpl {
+		if strings.Contains(a, "{"+name+"}") {
+			return true
+		}
+	}
+	return false
+}
+
+func safeFileToken(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
+
+func cloneVars(vars map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range vars {
+		out[k] = v
+	}
+	return out
+}
+
+// stderrThenStdout joins subprocess diagnostics with a newline and bounds the result.
+func stderrThenStdout(stderr, stdout []byte) string {
+	combined := append(append([]byte{}, stderr...), '\n')
+	combined = append(combined, stdout...)
+	return boundDiag(combined)
+}

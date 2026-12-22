@@ -1,0 +1,105 @@
+package adapter
+
+import (
+	"strings"
+)
+
+// CmdAdapterSpec configures a pure-Go, process-isolated external GPU adapter
+// (e.g. nvcc/CUDA, ROCm/HIP, Triton CLI) where compile, reference generation,
+// correctness checking, and timing each run in separate OS process groups.
+type CmdAdapterSpec struct {
+	CompileCmd         []string `json:"compile_cmd,omitempty"`
+	ReferenceCmd       []string `json:"reference_cmd,omitempty"`
+	CheckCmd           []string `json:"check_cmd,omitempty"`
+	CheckMultiCmd      []string `json:"check_multi_cmd,omitempty"`
+	SanitizerCmd       []string `json:"sanitizer_cmd,omitempty"`
+	BenchCmd           []string `json:"bench_cmd"`
+	BenchMultiCmd      []string `json:"bench_multi_cmd,omitempty"`
+	BenchGraphCmd      []string `json:"bench_graph_cmd,omitempty"`
+	BenchGraphMultiCmd []string `json:"bench_graph_multi_cmd,omitempty"`
+	GraphReplayReps    int      `json:"graph_replay_reps,omitempty"`
+	GraphReplayCases   []int    `json:"graph_replay_cases,omitempty"`
+	FlushCmd           []string `json:"flush_cmd,omitempty"`
+	SandboxWrapper     []string `json:"sandbox_wrapper,omitempty"`
+	RefCacheDir        string   `json:"ref_cache_dir,omitempty"`
+	StructuredErrors   bool     `json:"structured_errors,omitempty"`
+	TimeoutSec         int      `json:"timeout_sec,omitempty"`
+	IsolateEnv         []string `json:"isolate_env,omitempty"`
+	MinFreeMemMB       int      `json:"min_free_mem_mb,omitempty"`
+	MaxRunnableProcs   int      `json:"max_runnable_procs,omitempty"`
+	// HarnessFiles lists framework-owned files (check/bench drivers, tolerances, reference
+	// data generators). Their combined SHA-256 is part of every check cache key and is
+	// reported as harness_sha256, so the candidate cannot silently ship its own judge.
+	HarnessFiles []string `json:"harness_files,omitempty"`
+	// RecheckEveryMeasure restores the pre-v0.10 behaviour of re-running check_cmd and
+	// sanitizer_cmd inside every timing process. Off by default: a passing check is cached
+	// per (native binary, case, mode, seed, harness) and reused by later measure calls.
+	RecheckEveryMeasure bool `json:"recheck_every_measure,omitempty"`
+	// CandidateBeforeRef runs CandidatePreflightCmd (when set) before ReferenceCmd on ref cache miss,
+	// preventing candidate code from reading residual reference outputs left in device memory.
+	CandidateBeforeRef    bool     `json:"candidate_before_ref,omitempty"`
+	CandidatePreflightCmd []string `json:"candidate_preflight_cmd,omitempty"`
+	// ShiftingAllocSeed > 0 injects a deterministic 256B-aligned KARSI_ALLOC_OFFSET_BYTES per run
+	// to defeat data_ptr() address-keyed memoization caches.
+	ShiftingAllocSeed int `json:"shifting_alloc_seed,omitempty"`
+	// EnforceThreadGuard snapshots process threads before/after candidate execution via internal/probe.
+	EnforceThreadGuard bool `json:"enforce_thread_guard,omitempty"`
+}
+
+func graphReplayReps(spec CmdAdapterSpec) int {
+	if spec.GraphReplayReps > 0 {
+		return spec.GraphReplayReps
+	}
+	return 20
+}
+
+func caseAllowedForGraphReplay(spec CmdAdapterSpec, caseID int) bool {
+	if len(spec.GraphReplayCases) == 0 {
+		return true
+	}
+	for _, id := range spec.GraphReplayCases {
+		if id == caseID {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldUseGraphReplay returns true ONLY in warm timing mode when a graph replay command
+// is configured and the case is eligible. Cold timing strictly forbids graph replay.
+func ShouldUseGraphReplay(spec CmdAdapterSpec, timingMode string, caseID int) bool {
+	if strings.ToLower(strings.TrimSpace(timingMode)) != "warm" {
+		return false
+	}
+	if len(spec.BenchGraphCmd) == 0 {
+		return false
+	}
+	return caseAllowedForGraphReplay(spec, caseID)
+}
+
+// ShouldUseGraphReplayMulti returns true ONLY in warm timing mode when a multi-case graph
+// replay command is configured and every case in the batch is eligible.
+func ShouldUseGraphReplayMulti(spec CmdAdapterSpec, timingMode string, cases []int) bool {
+	if strings.ToLower(strings.TrimSpace(timingMode)) != "warm" {
+		return false
+	}
+	if len(spec.BenchGraphMultiCmd) == 0 || len(cases) == 0 {
+		return false
+	}
+	for _, cid := range cases {
+		if !caseAllowedForGraphReplay(spec, cid) {
+			return false
+		}
+	}
+	return true
+}
+
+// compilePerCase reports whether the compile command specializes on the case ID.
+func compilePerCase(compileCmd []string) bool {
+	for _, a := range compileCmd {
+		if strings.Contains(a, "{case}") {
+			return true
+		}
+	}
+	return false
+}

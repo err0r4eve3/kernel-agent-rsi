@@ -90,7 +90,7 @@ func (s *screenRun) measureT1(req adapter.MeasureRequest) (adapter.MeasureResult
 }
 
 // t1Batches measures one chunk in a single adapter call per side when supported.
-// A nil entry leaves that case to the per-case fallback.
+// A case missing from the returned map is measured on its own by the caller.
 func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatch map[int]adapter.MeasureResult, err error) {
 	cfg, rep := &s.cfg, &s.rep
 	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot

@@ -168,8 +168,19 @@ type SlowLLMTelemetry struct {
 	PlateauEscapes          int     `json:"plateau_escapes,omitempty"`
 	BanditWarmPriorsLoaded  int     `json:"bandit_warm_priors_loaded,omitempty"`
 	SlowFastPairsSaved      int     `json:"slow_fast_pairs_saved,omitempty"`
-	PlaybookBulletsApplied  int     `json:"playbook_bullets_applied,omitempty"`
-	BestRooflinePct         float64 `json:"best_roofline_pct,omitempty"`
+	PlaybookBulletsApplied    int     `json:"playbook_bullets_applied,omitempty"`
+	BestRooflinePct           float64 `json:"best_roofline_pct,omitempty"`
+	TotalReasoningTokens      int     `json:"total_reasoning_tokens,omitempty"`
+	ReasoningTokenPct         float64 `json:"reasoning_token_pct,omitempty"`
+	LengthTruncations         int     `json:"length_truncations,omitempty"`
+	ThinkingStarvationRetries int     `json:"thinking_starvation_retries,omitempty"`
+	T0LintRejects             int     `json:"t0_lint_rejects,omitempty"`
+	PatchGuardRejects         int     `json:"patch_guard_rejects,omitempty"`
+	OracleRejects             int     `json:"oracle_rejects,omitempty"`
+	CheckMeasurementCount     int     `json:"check_measurement_count,omitempty"`
+	ParseFailures             int     `json:"parse_failures,omitempty"`
+	RealKernelCandidates      int     `json:"real_kernel_candidates,omitempty"`
+	BestHasDeviceKernel       bool    `json:"best_has_device_kernel,omitempty"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.

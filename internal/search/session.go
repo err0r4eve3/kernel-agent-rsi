@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -311,6 +312,8 @@ type DeltaInput struct {
 	RepairAttempt       int
 	ErrorWindow         string
 	DiagnosticTrace     string
+	BrokenSource        string // failed candidate; empty when the edits could not be applied
+	RepairBase          string // rendered by Prepare
 	ParentSync          string
 	Feedback            string
 	ActiveLessons       string
@@ -366,12 +369,14 @@ func FormatCompactDelta(in DeltaInput) string {
 	}
 	if in.RepairAttempt > 0 {
 		sb.WriteString(fmt.Sprintf("\nRepair #%d:", in.RepairAttempt))
+		sb.WriteString(in.RepairBase)
 		if in.ErrorWindow != "" {
 			sb.WriteString("\n## Error Window\n```\n" + clipBlock(in.ErrorWindow, 600) + "\n```")
 		}
 		if in.DiagnosticTrace != "" {
 			sb.WriteString("\n## Repair Diagnostic\n```\n" + clipBlock(in.DiagnosticTrace, 600) + "\n```")
 		}
+		sb.WriteString("\nJSON only.")
 	} else {
 		sb.WriteString("\nJSON only.")
 	}
@@ -387,10 +392,9 @@ func writeEvidence(sb *strings.Builder, in DeltaInput) {
 	}
 }
 
-// CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)
-// while preserving string literals, trimming whitespace, and dropping blank lines, then returns
-// its SHA-256 hex digest. Detects comment-only or whitespace-only no-op edits before GPU runs.
-func CanonicalCodeHash(src string) string {
+// stripSourceComments removes line and block comments while preserving string literals.
+// Used by CanonicalCodeHash and hasRealDeviceKernel so comments like "# @triton.jit" are ignored.
+func stripSourceComments(src string) string {
 	var b strings.Builder
 	n := len(src)
 	for i := 0; i < n; i++ {
@@ -474,8 +478,37 @@ func CanonicalCodeHash(src string) string {
 		}
 		b.WriteByte(c)
 	}
+	return b.String()
+}
+
+// hasRealDeviceKernel reports whether src defines a real GPU kernel outside comments.
+func hasRealDeviceKernel(src string) bool {
+	code := stripSourceComments(src)
+	return strings.Contains(code, "@triton.jit") ||
+		strings.Contains(code, "@triton.autotune") ||
+		strings.Contains(code, "__global__") ||
+		strings.Contains(code, "@T.prim_func")
+}
+
+// isPurePyTorchControl reports whether a Python baseline contains no custom device kernel yet.
+func isPurePyTorchControl(ext, src string) bool {
+	if !strings.EqualFold(ext, ".py") {
+		return false
+	}
+	code := stripSourceComments(src)
+	if !strings.Contains(code, "import torch") && !strings.Contains(code, "from torch") {
+		return false
+	}
+	return !hasRealDeviceKernel(src)
+}
+
+// CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)
+// while preserving string literals, trimming whitespace, and dropping blank lines, then returns
+// its SHA-256 hex digest. Detects comment-only or whitespace-only no-op edits before GPU runs.
+func CanonicalCodeHash(src string) string {
+	stripped := stripSourceComments(src)
 	var lines []string
-	for _, ln := range strings.Split(b.String(), "\n") {
+	for _, ln := range strings.Split(stripped, "\n") {
 		flat := strings.Join(strings.Fields(ln), " ")
 		if flat != "" {
 			lines = append(lines, flat)
@@ -491,4 +524,9 @@ func trimMax(s string, maxChars int) string {
 		return s
 	}
 	return s[:maxChars] + "..."
+}
+
+// isParseFailureError reports whether err came from an unusable LLM reply payload.
+func isParseFailureError(err error) bool {
+	return errors.Is(err, ErrUnusableReply)
 }

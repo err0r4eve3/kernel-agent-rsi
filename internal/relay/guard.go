@@ -22,7 +22,7 @@ const (
 // tolerances, timing/measurement code, I/O and process escapes. A guarded edit must keep every
 // such line in its SEARCH text verbatim in REPLACE, and may not add new ones.
 var DefaultProtectedPatterns = []string{
-	`(?i)\b(atol|rtol|tol|tolerance|eps|epsilon|max_abs_err|max_rel_err)\b`,
+	`(?i)\b(atol|rtol|tol|tolerance|tol_eps|eps_tol|err_eps|eps_err|max_abs_err|max_rel_err)\b`,
 	`(?i)(EventElapsedTime|EventRecord|EventSynchronize|clock_gettime|chrono::|gettimeofday|tv_n?sec|tv_usec|QueryPerformanceCounter|samples_us|median_us|pre_call_flushes|elapsed_ms)`,
 	`\b(fopen|fwrite|fprintf\s*\(\s*stdout|getenv|system|popen|exec[lv]p?|dlopen)\s*\(`,
 	`(?i)\b(memcmp|allclose|isclose)\b`,

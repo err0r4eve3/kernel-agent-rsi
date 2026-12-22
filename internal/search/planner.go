@@ -2,13 +2,10 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // PlanStep is one ordered, single-hypothesis optimization step emitted by a Planner
@@ -36,6 +33,9 @@ type ExecutionPlan struct {
 	InputTokens        int        `json:"input_tokens,omitempty"`
 	CachedPromptTokens int        `json:"cached_prompt_tokens,omitempty"`
 	OutputTokens       int        `json:"output_tokens,omitempty"`
+	ReasoningTokens    int        `json:"reasoning_tokens,omitempty"`
+	FinishReason       string     `json:"finish_reason,omitempty"`
+	RetriedNoThinking  bool       `json:"retried_without_thinking,omitempty"`
 	TTFTMs             int64      `json:"ttft_ms,omitempty"`
 	TotalMs            int64      `json:"total_ms,omitempty"`
 	TokensPerSec       float64    `json:"tokens_per_sec,omitempty"`
@@ -55,9 +55,8 @@ func ParseExecutionPlan(raw string) (ExecutionPlan, error) {
 	cands := extractAllJSONObjects(clean)
 	var lastErr error
 	for i := len(cands) - 1; i >= 0; i-- {
-		repaired := patch.AutoRepairJSONText(cands[i])
 		var plan ExecutionPlan
-		if err := json.Unmarshal([]byte(repaired), &plan); err != nil {
+		if err := decodeLLMJSON(cands[i], &plan); err != nil {
 			lastErr = err
 			continue
 		}
@@ -197,16 +196,17 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 		return ExecutionPlan{}, err
 	}
 	plan, perr := ParseExecutionPlan(raw.content)
+	if perr != nil && schema != nil && strings.TrimSpace(raw.content) != "" {
+		schema = nil
+		if raw2, err2 := p.retryUnconstrained(ctx, msgs, false, fbBudget, raw); err2 == nil {
+			raw = raw2
+			plan, perr = ParseExecutionPlan(raw.content)
+		}
+	}
 	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
 		if raw2, err2 := p.chatThroughGatewayWithSchema(ctx, msgs, true, fbBudget, schema); err2 == nil {
-			raw2.promptTok += raw.promptTok
-			raw2.cachedTok += raw.cachedTok
-			raw2.compTok += raw.compTok
-			raw2.totalMs += raw.totalMs
+			raw2.addUsage(raw)
 			raw = raw2
-			if raw.totalMs > 0 && raw.compTok > 0 {
-				raw.tps = math.Round((float64(raw.compTok)/(float64(raw.totalMs)/1000.0))*100) / 100
-			}
 			plan, perr = ParseExecutionPlan(raw.content)
 		}
 	}
@@ -214,6 +214,9 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	plan.InputTokens = raw.promptTok
 	plan.CachedPromptTokens = raw.cachedTok
 	plan.OutputTokens = raw.compTok
+	plan.ReasoningTokens = raw.reasoningTok
+	plan.FinishReason = raw.finishReason
+	plan.RetriedNoThinking = raw.retriedNoThink
 	plan.TTFTMs = raw.ttftMs
 	plan.TotalMs = raw.totalMs
 	plan.TokensPerSec = raw.tps

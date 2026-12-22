@@ -148,6 +148,6 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.Float64Var(&o.t1AuditRate, "t1-audit-rate", 0.10, "deterministic fraction of T1-pruned candidates audited at T2")
 	fs.BoolVar(&o.adaptiveT2, "adaptive-t2", true, "auto-escalate <2% gains to >=8 pairs and fast-path >=20% gains")
 	fs.BoolVar(&o.hashlineEdits, "hashline-edits", true, "enable LINE#HASH anchors in PrefixSession for compact edits")
-	fs.BoolVar(&o.guidedJSON, "guided-json", true, "enable json_schema -> guided_json -> json_object auto-strip cascade")
+	fs.BoolVar(&o.guidedJSON, "guided-json", false, "constrain replies with json_schema/guided_json; off by default because some backends corrupt keys under a schema")
 	fs.BoolVar(&o.longHorizon, "long-horizon", true, "enable evo Population/BehaviorGrid/PUCT & Bandit warm-start")
 }

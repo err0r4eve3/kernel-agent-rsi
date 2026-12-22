@@ -54,6 +54,12 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
 	r.staticPrefix = brief.BuildImmutablePrefix(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, r.headroomLines, 2400)
+	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
+		const hint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
+		if len(r.staticPrefix)+len(hint) <= 2600 {
+			r.staticPrefix += hint
+		}
+	}
 	r.initMode()
 	r.initSessions()
 	return r, nil
@@ -368,6 +374,12 @@ func (r *optimizeRun) addIRDiagnosis() {
 func (r *optimizeRun) applyProposerOptions() {
 	if r.cfg.RooflineRho > 0 {
 		r.bandit.SetHardwareSaturation(r.cfg.RooflineRho, 0.0, 0.75)
+	}
+	tracePath := filepath.Join(r.outDir, "llm-trace.jsonl")
+	for _, client := range []any{r.cfg.Proposer, r.cfg.Planner} {
+		if op, ok := client.(*OpenAICompatProposer); ok && op.TracePath == "" {
+			op.TracePath = tracePath
+		}
 	}
 	if r.cfg.EnableGuidedJSON {
 		if op, ok := r.cfg.Proposer.(*OpenAICompatProposer); ok {

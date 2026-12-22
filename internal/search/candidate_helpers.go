@@ -110,13 +110,17 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 		}
 		return cur, repairs, nil
 	}
-	out, rep, err := applyAgainst(parentSource)
-	if err != nil && brokenSource != "" && brokenSource != parentSource {
-		if out2, rep2, err2 := applyAgainst(brokenSource); err2 == nil {
-			return out2, rep2, nil
+	var firstErr error
+	for _, base := range repairBases(parentSource, brokenSource) {
+		out, rep, err := applyAgainst(base)
+		if err == nil {
+			return out, rep, nil
+		}
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-	return out, rep, err
+	return "", 0, firstErr
 }
 func parseLineFromErr(msg string) []int {
 	var ln int

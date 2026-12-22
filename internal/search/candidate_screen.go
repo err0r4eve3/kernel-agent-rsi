@@ -250,7 +250,7 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 	evidence := ""
 	if len(c.rep.Verdicts) > 0 {
 		evidence = r.describeVerdicts(ctx, c)
-	} else if c.rep.ErrorStage == "" {
+	} else if c.rep.ErrorStage == "" && (c.rep.T0Lint == nil || c.rep.T0Lint.Passed) {
 		evidence = fmt.Sprintf("%s (%s): %s", c.id, c.verdict, c.rep.Reason)
 	}
 	if evidence != "" {

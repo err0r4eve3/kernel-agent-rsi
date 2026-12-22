@@ -4,6 +4,8 @@ package search
 // which can never hit the prefix cache.
 type llmUsage struct {
 	totalPromptTok, totalCachedTok, totalOutputTok int
+	totalReasoningTok                              int
+	lengthTruncations, starvationRetries           int
 	warmPromptTok, warmCachedTok                   int
 	execWarmPromptTok, execWarmCachedTok           int
 	firstCallRecorded, firstExecRecorded           bool
@@ -39,6 +41,15 @@ func (r *optimizeRun) recordPromptTokens(p ProposalResponse) {
 	if p.OutputTokens > 0 {
 		u.totalOutputTok += p.OutputTokens
 	}
+	if p.ReasoningTokens > 0 {
+		u.totalReasoningTok += p.ReasoningTokens
+	}
+	if p.FinishReason == "length" {
+		u.lengthTruncations++
+	}
+	if p.RetriedNoThinking {
+		u.starvationRetries++
+	}
 	if p.TotalMs > 0 {
 		u.totalLLMMs += p.TotalMs
 	}
@@ -67,6 +78,15 @@ func (r *optimizeRun) recordPlanTokens(pl ExecutionPlan) {
 	}
 	if pl.OutputTokens > 0 {
 		u.totalOutputTok += pl.OutputTokens
+	}
+	if pl.ReasoningTokens > 0 {
+		u.totalReasoningTok += pl.ReasoningTokens
+	}
+	if pl.FinishReason == "length" {
+		u.lengthTruncations++
+	}
+	if pl.RetriedNoThinking {
+		u.starvationRetries++
 	}
 	if pl.TotalMs > 0 {
 		u.totalLLMMs += pl.TotalMs

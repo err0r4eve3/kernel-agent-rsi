@@ -89,7 +89,7 @@ func NewDualIntensityProfiles(baseURL, model string, dialect ThinkingDialect, ap
 			APIKeyEnv:       apiKeyEnv,
 			ThinkingDialect: dialect,
 			ThinkingMode:    ThinkingHigh,
-			MaxTokens:       3072,
+			MaxTokens:       8192,
 			Concurrency:     1,
 			Stream:          true,
 			ChunkTimeout:    120 * time.Second,
@@ -138,7 +138,7 @@ func NewDualModelProfiles(baseURL, strongModel, fastModel string, strongDialect,
 			APIKeyEnv:       apiKeyEnv,
 			ThinkingDialect: strongDialect,
 			ThinkingMode:    ThinkingHigh,
-			MaxTokens:       3072,
+			MaxTokens:       8192,
 			Concurrency:     1,
 			Stream:          true,
 			ChunkTimeout:    120 * time.Second,
@@ -308,6 +308,7 @@ type LLMClient struct {
 	Roles      map[string]RoleProfile
 	Caps       *CapabilityCache
 	HTTPClient *http.Client
+	TracePath  string // optional JSONL file that receives every request and raw reply
 
 	mu      sync.Mutex
 	sems    map[string]chan struct{}
@@ -722,6 +723,15 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			return ChatResponse{}, merr
 		}
 		resp, status, errBody, callErr := c.doHTTP(ctx, profile, base, apiKey, body, stream, mode)
+		trace := TraceRecord{
+			Role: profile.Name, Model: profile.Model, Status: status, Request: body,
+			Content: resp.Content, Reasoning: resp.Reasoning, FinishReason: resp.FinishReason,
+			AbortedReason: resp.AbortedReason, Usage: resp.Usage, TotalMs: resp.TotalMs,
+		}
+		if callErr != nil {
+			trace.Error = callErr.Error()
+		}
+		appendTrace(c.TracePath, trace)
 		if callErr == nil {
 			resp.Usage.add(spent)
 			resp.StrippedParams = stripped

@@ -167,7 +167,12 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 	repaired, rerr := r.cfg.Proposer.Propose(ctx, rReq)
 	r.recordPromptTokens(repaired)
 	if rerr != nil {
+		r.mu.Lock()
 		r.sum.Telemetry.FailedLLMCalls++
+		if isParseFailureError(rerr) {
+			r.sum.Telemetry.ParseFailures++
+		}
+		r.mu.Unlock()
 		c.outcome.err = r.noteLLMResult(ctx, rerr)
 		r.recordFailureDigest("repair proposer error: " + rerr.Error())
 		c.outcome.summary = "repair error"
@@ -208,6 +213,9 @@ func (r *optimizeRun) sameCode(a, b string) bool {
 // checkEditRules rejects sources that break an edit policy, before any compile or GPU time.
 func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 	if gErr := checkSearchPatchGuard(c.snap.parentSource, c.src, c.prop, r.cfg); gErr != "" {
+		r.mu.Lock()
+		r.sum.Telemetry.PatchGuardRejects++
+		r.mu.Unlock()
 		c.brokenSrc = c.src
 		c.diagTrace = "patch guard rejected candidate: " + gErr
 		r.recordFailureDigest("guard: " + gErr)

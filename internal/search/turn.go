@@ -10,6 +10,7 @@ import (
 
 const (
 	maxParentDiffBytes  = 1200
+	maxRepairDiffBytes  = 3000
 	parentDiffContext   = 3
 	maxFeedbackLogItems = 64
 	maxFeedbackResults  = 3
@@ -102,6 +103,8 @@ func (s *PrefixSession) Prepare(in DeltaInput, parentSource string, events []fee
 	in.ParentSync = t.parentSync
 	if in.RepairAttempt == 0 {
 		in.Feedback, t.feedbackSeq = renderFeedback(events, s.feedbackSeq)
+	} else {
+		in.RepairBase = renderRepairBase(in.ParentID, parentSource, in.BrokenSource, s.hashlineBase)
 	}
 	t.Delta = FormatCompactDelta(in)
 	t.commitDelta = t.Delta
@@ -225,4 +228,30 @@ func clipBlock(s string, maxBytes int) string {
 		return s
 	}
 	return strings.ToValidUTF8(s[:maxBytes], "") + "\n...[truncated]"
+}
+
+// renderRepairBase shows the source that a repair must edit. The history only keeps a shortened
+// form of the failed edits, so without this the model cannot tell what it wrote or which text
+// its next edits are matched against. It must agree with repairBases.
+func renderRepairBase(parentID, parent, broken string, hashlines bool) string {
+	if broken == "" || broken == parent {
+		return fmt.Sprintf("\nYour last edits are NOT in effect. Send complete corrected edits against parent %s.", parentID)
+	}
+	diff, anchors, _ := compactParentDiff(parent, broken)
+	out := fmt.Sprintf("\nThe broken candidate below was built from %s with your edits. Send only the fix, as edits against the broken candidate.", parentID)
+	out += "\n## Broken Candidate (diff from " + parentID + ")\n```diff\n" + clipBlock(diff, maxRepairDiffBytes) + "\n```"
+	if hashlines {
+		out += "\nAnchors of the broken candidate:\n```\n" + clipBlock(anchors, maxRepairDiffBytes) + "\n```"
+	}
+	return out
+}
+
+// repairBases lists the sources that repair edits are tried against, in order. The broken candidate
+// comes first because the repair request asks for edits against it; the parent still accepts a model
+// that resends its whole change.
+func repairBases(parent, broken string) []string {
+	if broken == "" || broken == parent {
+		return []string{parent}
+	}
+	return []string{broken, parent}
 }

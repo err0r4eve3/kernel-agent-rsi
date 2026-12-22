@@ -22,6 +22,9 @@ func (r *optimizeRun) runSequential(ctx context.Context) error {
 		r.recordPromptTokens(prop)
 		if perr != nil {
 			r.sum.Telemetry.FailedLLMCalls++
+			if isParseFailureError(perr) {
+				r.sum.Telemetry.ParseFailures++
+			}
 			r.recordFailureDigest("proposer error: " + perr.Error())
 			r.releaseSnapshot(snap)
 			if err := r.noteLLMResult(ctx, perr); err != nil {
@@ -96,6 +99,9 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 		r.recordPromptTokens(item.prop)
 		if item.err != nil {
 			r.sum.Telemetry.FailedLLMCalls++
+			if isParseFailureError(item.err) {
+				r.sum.Telemetry.ParseFailures++
+			}
 			r.recordFailureDigest("proposer error: " + item.err.Error())
 			r.releaseSnapshot(item.snap)
 			if err := r.noteLLMResult(ctx, item.err); err != nil {

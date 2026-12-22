@@ -216,6 +216,7 @@ func (r *optimizeRun) buildTurn(session *PrefixSession, ts turnSpec) (ProposalRe
 		RepairAttempt:       ts.repair,
 		ErrorWindow:         ts.errorWindow,
 		DiagnosticTrace:     ts.diagnostic,
+		BrokenSource:        ts.brokenSource,
 	}
 	events := r.feedback.snapshot()
 	r.mu.Unlock()

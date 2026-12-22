@@ -55,9 +55,20 @@ func (r *optimizeRun) fillTelemetry() {
 	r.sum.Telemetry.TotalCachedTokens = u.totalCachedTok
 	r.sum.Telemetry.UncachedInputTokens = maxInt(0, u.totalPromptTok-u.totalCachedTok)
 	r.sum.Telemetry.TotalOutputTokens = u.totalOutputTok
+	r.sum.Telemetry.TotalReasoningTokens = u.totalReasoningTok
+	if u.totalOutputTok > 0 && u.totalReasoningTok > 0 {
+		r.sum.Telemetry.ReasoningTokenPct = 100.0 * float64(u.totalReasoningTok) / float64(u.totalOutputTok)
+	}
+	r.sum.Telemetry.LengthTruncations = u.lengthTruncations
+	r.sum.Telemetry.ThinkingStarvationRetries = u.starvationRetries
 	r.sum.Telemetry.TotalLLMMs = u.totalLLMMs
 	r.sum.Telemetry.TotalEvalMs = r.totalEvalMs
 	r.sum.Telemetry.WallSec = math.Round(time.Since(r.runStart).Seconds()*100) / 100
+	if r.sum.Best != nil && r.sum.Best.SourcePath != "" {
+		if bb, berr := os.ReadFile(r.sum.Best.SourcePath); berr == nil {
+			r.sum.Telemetry.BestHasDeviceKernel = hasRealDeviceKernel(string(bb))
+		}
+	}
 	validNonRoot := 0
 	for _, c := range r.arch.All {
 		if c != nil && c.ID != "root" && c.Valid {

@@ -57,7 +57,7 @@ func TestOptimizeConfigFalseAndZeroOverrideFlagDefaults(t *testing.T) {
 	const null = `{"enable_crossover":null,"adaptive_t2":null,"enable_hashline_edits":null,
 		"enable_guided_json":null,"enable_long_horizon":null,
 		"t1_prune_max_regression_pct":null,"t1_prune_audit_rate":null}`
-	defaults := optimizeGates{true, true, true, true, true, -2.0, 0.10}
+	defaults := optimizeGates{true, true, true, false, true, -2.0, 0.10}
 	for _, tc := range []struct {
 		name, cfg string
 		args      []string
@@ -67,12 +67,12 @@ func TestOptimizeConfigFalseAndZeroOverrideFlagDefaults(t *testing.T) {
 		{"config silent", `{}`, nil, defaults},
 		{"config null", null, nil, defaults},
 		{"config key in other case", `{"Adaptive_T2":false}`, nil,
-			optimizeGates{true, false, true, true, true, -2.0, 0.10}},
+			optimizeGates{true, false, true, false, true, -2.0, 0.10}},
 		{"flags beat config", off, []string{"--enable-crossover", "--adaptive-t2", "--hashline-edits",
 			"--guided-json", "--long-horizon", "--t1-prune-pct=-5", "--t1-audit-rate=0.5"},
 			optimizeGates{true, true, true, true, true, -5, 0.5}},
 		{"flag off beats config on", `{"adaptive_t2":true}`, []string{"--adaptive-t2=false"},
-			optimizeGates{true, false, true, true, true, -2.0, 0.10}},
+			optimizeGates{true, false, true, false, true, -2.0, 0.10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := gatesOf(mergedOptimizeConfig(t, tc.cfg, tc.args...)); got != tc.want {

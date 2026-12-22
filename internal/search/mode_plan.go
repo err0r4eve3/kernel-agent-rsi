@@ -84,6 +84,9 @@ func (p *planExecutor) refillQueue(ctx context.Context) (bool, error) {
 	p.recordPlanTokens(plan)
 	if err != nil {
 		p.sum.Telemetry.FailedLLMCalls++
+		if isParseFailureError(err) {
+			p.sum.Telemetry.ParseFailures++
+		}
 		// Back off 1, 2, 4, then 8 direct executor steps before the planner is called again.
 		p.planCooldown = 1 << min(p.consecPlanFails, 3)
 		p.consecPlanFails++
@@ -134,6 +137,9 @@ func (p *planExecutor) runStep(ctx context.Context, step PlanStep) error {
 	if err := pf.err; err != nil {
 		p.releaseSnapshot(pf.snap)
 		p.sum.Telemetry.FailedLLMCalls++
+		if isParseFailureError(err) {
+			p.sum.Telemetry.ParseFailures++
+		}
 		p.recordFailureDigest("executor error: " + err.Error())
 		p.history = append(p.history, fmt.Sprintf("%s: executor error (%s)", step.StepID, err.Error()))
 		p.noteFailure("%d consecutive failures")
@@ -346,5 +352,8 @@ func (p *planExecutor) countDiscarded(pf prefetchedExec) {
 	p.recordPromptTokens(pf.prop)
 	if pf.err != nil {
 		p.sum.Telemetry.FailedLLMCalls++
+		if isParseFailureError(pf.err) {
+			p.sum.Telemetry.ParseFailures++
+		}
 	}
 }

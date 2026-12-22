@@ -41,7 +41,25 @@ func (s *screenRun) lintT0() (bool, error) {
 		if !lintRep.Passed {
 			rep.StageReached = "T0"
 			rep.PromotionStats.T0Rejected = 1
+			var details []string
+			for _, d := range lintRep.Diagnostics {
+				if !strings.EqualFold(d.Severity, "error") {
+					continue
+				}
+				entry := fmt.Sprintf("line %d %s: %s", d.Line, d.RuleID, d.Message)
+				if ex := strings.TrimSpace(d.Excerpt); ex != "" {
+					entry += " | " + ex
+				}
+				details = append(details, entry)
+				if len(details) >= 6 {
+					break
+				}
+			}
 			rep.Reason = fmt.Sprintf("T0 preflight rejected candidate (%d error(s))", lintRep.ErrorCount)
+			if len(details) > 0 {
+				rep.DiagnosticTrace = strings.Join(details, "; ")
+				rep.Reason += ": " + rep.DiagnosticTrace
+			}
 			recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
 			return true, nil
 		}

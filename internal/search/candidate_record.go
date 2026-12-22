@@ -3,10 +3,12 @@ package search
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // recordCandidate stores the scored candidate in the archive, store, bandit, and cost log.
@@ -27,6 +29,18 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	}
 
 	r.mu.Lock()
+	if hasRealDeviceKernel(c.src) {
+		r.sum.Telemetry.RealKernelCandidates++
+	}
+	if c.rep.T0Lint != nil && !c.rep.T0Lint.Passed {
+		r.sum.Telemetry.T0LintRejects++
+	}
+	if c.rep.ErrorStage == "oracle" {
+		r.sum.Telemetry.OracleRejects++
+	}
+	if c.verdict == "CHECK_MEASUREMENT" {
+		r.sum.Telemetry.CheckMeasurementCount++
+	}
 	if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
 		r.lastResourceDiffSummary = c.rep.ResourceDiff.Summary
 	}
@@ -176,6 +190,13 @@ func (r *optimizeRun) maybeDream() {
 
 // diagnoseFailure prepares the diagnostic for a repair, or ends the proposal when none is needed.
 func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
+	if c.rep.T0Lint != nil && !c.rep.T0Lint.Passed {
+		// A lint rejection costs no GPU time and names the exact rule, so it is worth a repair.
+		c.brokenSrc = c.src
+		c.diagTrace, c.errorLines = describeLint(c.rep.T0Lint)
+		r.recordFailureDigest(c.id + " " + c.diagTrace)
+		return attemptRepair
+	}
 	if c.rep.ErrorStage == "compile" || c.rep.ErrorStage == "sanitizer" || c.rep.ErrorStage == "check" || c.rep.ErrorStage == "oracle" {
 		c.brokenSrc = c.src
 		raw := c.rep.DiagnosticTrace
@@ -198,4 +219,26 @@ func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
 		return attemptRepair
 	}
 	return attemptDone
+}
+
+// describeLint lists the violated T0 rules for the model, together with their source lines and excerpts.
+func describeLint(rep *verify.LintReport) (string, []int) {
+	var msgs []string
+	var lines []int
+	for _, d := range rep.Diagnostics {
+		if !strings.EqualFold(d.Severity, "error") {
+			continue
+		}
+		if len(msgs) < 6 {
+			entry := fmt.Sprintf("line %d %s: %s", d.Line, d.RuleID, trimMax(d.Message, 160))
+			if ex := strings.TrimSpace(d.Excerpt); ex != "" {
+				entry += " | " + trimMax(ex, 120)
+			}
+			msgs = append(msgs, entry)
+		}
+		if d.Line > 0 {
+			lines = append(lines, int(d.Line))
+		}
+	}
+	return "T0 lint rejected: " + strings.Join(msgs, "; "), lines
 }

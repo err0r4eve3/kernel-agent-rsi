@@ -59,6 +59,9 @@ type ProposalResponse struct {
 	InputTokens        int                `json:"input_tokens,omitempty"`
 	CachedPromptTokens int                `json:"cached_prompt_tokens,omitempty"`
 	OutputTokens       int                `json:"output_tokens,omitempty"`
+	ReasoningTokens    int                `json:"reasoning_tokens,omitempty"`
+	FinishReason       string             `json:"finish_reason,omitempty"`
+	RetriedNoThinking  bool               `json:"retried_without_thinking,omitempty"`
 	CostUSD            float64            `json:"cost_usd,omitempty"`
 	TTFTMs             int64              `json:"ttft_ms,omitempty"`
 	TotalMs            int64              `json:"total_ms,omitempty"`
@@ -123,9 +126,8 @@ func (p *CmdProposer) Propose(ctx context.Context, req ProposalRequest) (Proposa
 }
 
 var (
-	thinkTagRe      = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
-	fencedJSONRe    = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-	trailingCommaRe = regexp.MustCompile(`,(\s*[}\]])`)
+	thinkTagRe   = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
+	fencedJSONRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 )
 
 func extractThink(raw string) (thinking, clean string) {
@@ -200,9 +202,8 @@ func ParseLLMProposal(raw string) (ProposalResponse, error) {
 	cands := extractAllJSONObjects(clean)
 	var lastJSONErr error
 	for i := len(cands) - 1; i >= 0; i-- {
-		repaired := patch.AutoRepairJSONText(cands[i])
 		var out ProposalResponse
-		if err := json.Unmarshal([]byte(repaired), &out); err != nil {
+		if err := decodeLLMJSON(cands[i], &out); err != nil {
 			lastJSONErr = err
 			continue
 		}
@@ -220,9 +221,8 @@ func ParseLLMProposal(raw string) (ProposalResponse, error) {
 		if idx := strings.Index(clean, "["); idx >= 0 {
 			inner := extractAllJSONObjects(clean[idx:])
 			for _, obj := range inner {
-				repaired := trailingCommaRe.ReplaceAllString(obj, "$1")
 				var item ProposalResponse
-				if err := json.Unmarshal([]byte(repaired), &item); err == nil && item.HasAction() {
+				if err := decodeLLMJSON(obj, &item); err == nil && item.HasAction() {
 					if item.Thinking == "" {
 						item.Thinking = thinking
 					}
@@ -265,6 +265,7 @@ type OpenAICompatProposer struct {
 
 	// Optional shared gateway client injected by upper layers.
 	GatewayClient *gateway.LLMClient
+	TracePath     string // optional JSONL file for raw LLM requests and replies
 
 	gwMu   sync.Mutex
 	gwCaps *gateway.CapabilityCache
@@ -371,6 +372,7 @@ func (p *OpenAICompatProposer) gatewayFor(base, model string, isRepair bool, sch
 	}
 	client := gateway.NewLLMClient(map[string]gateway.RoleProfile{role: profile})
 	client.Caps = p.gwCaps
+	client.TracePath = p.TracePath
 	return client, role
 }
 
@@ -387,9 +389,11 @@ type rawLLMResult struct {
 	reasoning        string
 	finishReason     string
 	abortedReasoning bool
+	retriedNoThink   bool
 	promptTok        int
 	cachedTok        int
 	compTok          int
+	reasoningTok     int
 	ttftMs           int64
 	totalMs          int64
 	tps              float64
@@ -416,13 +420,45 @@ func (p *OpenAICompatProposer) chatThroughGatewayWithSchema(ctx context.Context,
 		reasoning:        resp.Reasoning,
 		finishReason:     resp.FinishReason,
 		abortedReasoning: resp.AbortedReason != "",
+		retriedNoThink:   resp.RetriedWithoutThinking,
 		promptTok:        resp.Usage.PromptTokens,
 		cachedTok:        resp.Usage.CachedTokens,
 		compTok:          resp.Usage.CompletionTokens,
+		reasoningTok:     resp.Usage.ReasoningTokens,
 		ttftMs:           resp.TTFTMs,
 		totalMs:          resp.TotalMs,
 		tps:              resp.TokensPerSec,
 	}, nil
+}
+
+// retryUnconstrained repeats a call without a response schema after the constrained reply was
+// unusable, and stops sending schemas to this model. Some backends accept json_schema with HTTP 200
+// but corrupt the keys, so the HTTP 400 capability cascade never notices.
+func (p *OpenAICompatProposer) retryUnconstrained(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int, first rawLLMResult) (rawLLMResult, error) {
+	base, model := p.resolveEndpoint()
+	client, _ := p.gatewayFor(base, model, isRepair, nil)
+	for _, param := range []string{"response_format_schema", "guided_json"} {
+		client.Caps.MarkUnsupported(base, model, param)
+	}
+	next, err := p.chatThroughGatewayWithSchema(ctx, msgs, isRepair, fallbackMaxTokens, nil)
+	if err != nil {
+		return first, err
+	}
+	next.addUsage(first)
+	return next, nil
+}
+
+// addUsage charges an earlier attempt of the same turn to this result.
+func (r *rawLLMResult) addUsage(prev rawLLMResult) {
+	r.promptTok += prev.promptTok
+	r.cachedTok += prev.cachedTok
+	r.compTok += prev.compTok
+	r.reasoningTok += prev.reasoningTok
+	r.retriedNoThink = r.retriedNoThink || prev.retriedNoThink
+	r.totalMs += prev.totalMs
+	if r.totalMs > 0 && r.compTok > 0 {
+		r.tps = math.Round((float64(r.compTok)/(float64(r.totalMs)/1000.0))*100) / 100
+	}
 }
 
 // buildSystemPrompt is byte-identical across Planner, Executor, and Repair turns for APC cache hits.
@@ -491,22 +527,26 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 		return ProposalResponse{}, err
 	}
 	out, perr := ParseLLMProposal(raw.content)
+	if perr != nil && schema != nil && strings.TrimSpace(raw.content) != "" {
+		schema = nil
+		if raw2, err2 := p.retryUnconstrained(ctx, msgs, isRepair, 0, raw); err2 == nil {
+			raw = raw2
+			out, perr = ParseLLMProposal(raw.content)
+		}
+	}
 	if perr != nil && (raw.finishReason == "length" || raw.abortedReasoning) {
 		if raw2, err2 := p.chatThroughGatewayWithSchema(ctx, msgs, true, p.MaxTokens, schema); err2 == nil {
-			raw2.promptTok += raw.promptTok
-			raw2.cachedTok += raw.cachedTok
-			raw2.compTok += raw.compTok
-			raw2.totalMs += raw.totalMs
+			raw2.addUsage(raw)
 			raw = raw2
-			if raw.totalMs > 0 && raw.compTok > 0 {
-				raw.tps = math.Round((float64(raw.compTok)/(float64(raw.totalMs)/1000.0))*100) / 100
-			}
 			out, perr = ParseLLMProposal(raw.content)
 		}
 	}
 	out.InputTokens = raw.promptTok
 	out.CachedPromptTokens = raw.cachedTok
 	out.OutputTokens = raw.compTok
+	out.ReasoningTokens = raw.reasoningTok
+	out.FinishReason = raw.finishReason
+	out.RetriedNoThinking = raw.retriedNoThink
 	out.TTFTMs = raw.ttftMs
 	out.TotalMs = raw.totalMs
 	out.TokensPerSec = raw.tps

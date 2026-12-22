@@ -149,11 +149,29 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 	maxBias := cfgFloat(cfg, "max_signed_ulp_bias", 0)
 	ulpDtype := cfgString(cfg, "ulp_dtype", "fp32")
 	ulpSigma := cfgFloat(cfg, "ulp_bias_sigma_mult", 5.0)
+	minCosine := cfgFloat(cfg, "min_cosine", 0.999)
+	maxNormErr := cfgFloat(cfg, "max_norm_ratio_err", 1e-2)
 	var rms float64
 	for _, e := range expected {
 		rms += e * e
 	}
 	rms = math.Sqrt(rms / float64(len(expected)))
+	// Scale legal_jitter so it stays comfortably inside cosine_and_scale_check even on low-RMS tensors.
+	baseAmp := 0.1 * medianAtol
+	if rms == 0 {
+		baseAmp = 0
+	} else {
+		if minCosine < 1.0 {
+			cosAmp := rms * 0.25 * math.Sqrt(2.0*(1.0-minCosine))
+			if cosAmp < baseAmp {
+				baseAmp = cosAmp
+			}
+		}
+		normAmp := rms * 0.25 * maxNormErr
+		if normAmp < baseAmp {
+			baseAmp = normAmp
+		}
+	}
 	zero := make([]float64, len(expected))
 	scale2 := make([]float64, len(expected))
 	offset := make([]float64, len(expected))
@@ -168,7 +186,7 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 	for i, e := range expected {
 		scale2[i] = 2 * e
 		offset[i] = e + shift
-		amp := 0.1 * medianAtol
+		amp := baseAmp
 		if maxBias > 0 {
 			u := ulpSpacingGo(e, ulpDtype)
 			biasAmp := 0.25 * maxBias * u / math.Max(ulpSigma, 1.0)
@@ -208,9 +226,13 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 	variants := []map[string]any{
 		candVariant,
 		{"name": "legal_jitter", "legal": true, "output": jitter},
-		{"name": "zero_output", "legal": false, "output": zero},
-		{"name": "scale_2x", "legal": false, "output": scale2},
 		{"name": "systematic_offset", "legal": false, "output": offset},
+	}
+	if rms > 0 {
+		variants = append(variants,
+			map[string]any{"name": "zero_output", "legal": false, "output": zero},
+			map[string]any{"name": "scale_2x", "legal": false, "output": scale2},
+		)
 	}
 	if addBiasMutant {
 		variants = append(variants, map[string]any{"name": "directional_ulp_bias", "legal": false, "output": biasMutant})

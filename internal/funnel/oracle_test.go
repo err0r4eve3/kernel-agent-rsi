@@ -220,3 +220,56 @@ func TestAuditOracleSampleSignedUlpBias(t *testing.T) {
 		t.Fatalf("expected control-matching candidate to pass, got %+v", r4)
 	}
 }
+
+func TestAuditOracleSampleLowRmsLegalJitter(t *testing.T) {
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer v.Close()
+
+	tmp := t.TempDir()
+	n := 256
+	expected := make([]float64, n)
+	actual := make([]float64, n)
+	for i := range expected {
+		// Mimics causal_conv1d output scale (rms ~= 0.01) with median_atol=5e-3.
+		e := 0.014 * math.Sin(float64(i)*0.31+0.2)
+		expected[i] = e
+		actual[i] = e + 1e-5*math.Cos(float64(i))
+	}
+	cfg := map[string]any{
+		"median_atol":        5e-3,
+		"p99_atol":           2e-2,
+		"max_atol":           6e-2,
+		"min_cosine":         0.999,
+		"max_norm_ratio_err": 1e-2,
+	}
+	p1 := writeOracleJSON(t, tmp, "low_rms.json", map[string]any{
+		"expected": expected,
+		"output":   actual,
+		"config":   cfg,
+	})
+	r1, err := AuditOracleSample(v, p1, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample low_rms: %v", err)
+	}
+	if !r1.Passed || !r1.CandidateAccepted || !r1.OracleSound || r1.IllegalKilled != r1.IllegalTotal {
+		t.Fatalf("expected low-RMS causal_conv1d-like oracle to pass soundly, got %+v", r1)
+	}
+
+	// All-zero expected tensor must also keep oracle sound (amp=0 when rms=0).
+	zeros := make([]float64, 64)
+	p2 := writeOracleJSON(t, tmp, "zero_ref.json", map[string]any{
+		"expected": zeros,
+		"output":   zeros,
+		"config":   cfg,
+	})
+	r2, err := AuditOracleSample(v, p2, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample zero_ref: %v", err)
+	}
+	if !r2.Passed || !r2.CandidateAccepted || !r2.OracleSound {
+		t.Fatalf("expected zero-RMS oracle to pass soundly, got %+v", r2)
+	}
+}

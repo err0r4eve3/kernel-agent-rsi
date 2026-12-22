@@ -466,6 +466,32 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    // Collect class-internal private methods/attributes defined on `self` (Python only)
+    // so KP03 exempts candidate helper methods like `self._apply_rope` while still
+    // blocking external private access (`obj._secret`) and inherited framework internals
+    // (`self._modules`, `self._parameters`).
+    let mut self_defined_privates: BTreeSet<String> = BTreeSet::new();
+    if !is_cuda_cpp {
+        let re_self_method =
+            Regex::new(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*self\b").unwrap();
+        let re_self_attr_assign =
+            Regex::new(r"\bself\.(_[A-Za-z0-9][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=(?:[^=]|$)").unwrap();
+        for (_, code_part) in &code_lines {
+            if let Some(caps) = re_self_method.captures(code_part) {
+                let name = &caps[1];
+                if !name.starts_with("__") {
+                    self_defined_privates.insert(name.to_string());
+                }
+            }
+            for caps in re_self_attr_assign.captures_iter(code_part) {
+                let name = &caps[1];
+                if !name.starts_with("__") {
+                    self_defined_privates.insert(name.to_string());
+                }
+            }
+        }
+    }
+
     for (lineno, code_part) in &code_lines {
         let lineno = *lineno;
         let line = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
@@ -487,6 +513,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // KP02 / KP03 / KP04: dotted attrs, private attrs, banned calls
         for caps in re_attr.captures_iter(code_part) {
             let dotted = &caps[1];
+            let root = dotted.split('.').next().unwrap_or("");
             if banned_dotted.contains(dotted) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP02".into(),
@@ -515,10 +542,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         excerpt: excerpt_of(line),
                     });
                 }
+                let is_self_defined = root == "self" && self_defined_privates.contains(seg);
                 if policy.banned_private_attrs
                     && seg.starts_with('_')
                     && !seg.starts_with("__")
                     && !allowed_private.contains(seg)
+                    && !is_self_defined
                 {
                     diags.push(LintDiagnostic {
                         rule_id: "KP03".into(),
@@ -945,8 +974,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // KP21: Triton fake kernel / high-level delegation / non-pow2 tl.arange / wave thread limit.
     if is_triton {
         let re_def = Regex::new(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
+        let re_import_stmt = Regex::new(r"^\s*(?:import|from)\b").unwrap();
         let re_deleg = Regex::new(
-            r"\b(?:torch\.(?:matmul|mm|bmm|addmm|nn)|F\.(?:linear|layer_norm|softmax|scaled_dot_product_attention))\b",
+            r"\b(?:torch\.(?:matmul|mm|bmm|addmm)|(?:torch\.nn\.functional|nn\.functional|F)\.(?:linear|layer_norm|softmax|scaled_dot_product_attention)|torch\.nn\.(?:Linear|LayerNorm|RMSNorm|Conv1d|Conv2d|MultiheadAttention))\s*\(",
         )
         .unwrap();
         let re_arange = Regex::new(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)").unwrap();
@@ -961,20 +991,25 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 continue;
             }
             if saw_jit_dec {
+                if trimmed.starts_with('@') {
+                    continue;
+                }
                 if let Some(caps) = re_def.captures(code_part) {
                     jit_names.push((*lineno, caps[1].to_string()));
                     saw_jit_dec = false;
                 }
             }
             let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
-            if let Some(m) = re_deleg.find(code_part) {
-                diags.push(LintDiagnostic {
-                    rule_id: "KP21".into(),
-                    severity: Severity::Error,
-                    line: *lineno,
-                    message: format!("triton-delegation: forbidden high-level call '{}' inside Triton kernel source", m.as_str()),
-                    excerpt: excerpt_of(orig),
-                });
+            if !re_import_stmt.is_match(code_part) {
+                if let Some(m) = re_deleg.find(code_part) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP21".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: format!("triton-delegation: forbidden high-level call '{}' inside Triton kernel source", m.as_str().trim_end_matches('(').trim()),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
             }
             for caps in re_arange.captures_iter(code_part) {
                 if let (Ok(a), Ok(b)) = (caps[1].parse::<i64>(), caps[2].parse::<i64>()) {
@@ -1008,14 +1043,17 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         for (lineno, name) in jit_names {
-            let launch_re = Regex::new(&format!(r"\b{}\s*\[", regex::escape(&name))).unwrap();
+            let launch_re =
+                Regex::new(&format!(r"\b{}\s*(?:\[|\.run\s*\()", regex::escape(&name))).unwrap();
             if !launch_re.is_match(&full_code) {
                 let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(&name);
                 diags.push(LintDiagnostic {
                     rule_id: "KP21".into(),
                     severity: Severity::Error,
                     line: lineno,
-                    message: format!("triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...)"),
+                    message: format!(
+                        "triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...) or {name}.run(..., grid=...)"
+                    ),
                     excerpt: excerpt_of(orig),
                 });
             }
@@ -1995,6 +2033,71 @@ mod tests {
             "{:?}",
             r_override.diagnostics
         );
+
+        // KP21 / KP03 regressions from Atrex-Bench v0.1.0 RX 7900 XTX run:
+        // 1) import torch.nn / import torch.nn.functional / nn.Module + [grid] and .run(..., grid=...) launches must pass.
+        let tr_ok = r#"
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+@triton.jit
+@triton.heuristics({'EVEN': lambda args: args['n'] % 64 == 0})
+def _k_grid(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+    offs = tl.arange(0, 64)
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs))
+
+@triton.jit
+def _k_run(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, 64)
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs))
+
+class Model(nn.Module):
+    def __init__(self, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self._buf = None
+    def _apply_rope(self, x):
+        return x
+    def forward(self, x):
+        y = torch.empty_like(x)
+        x = self._apply_rope(x)
+        self._buf = y
+        _k_grid[(1,)](x, y, 64, BLOCK=64, num_warps=4)
+        _k_run.run(x, y, 64, BLOCK=64, grid=(1,), warmup=False)
+        return y
+"#;
+        let r_ok = lint_kernel_source(tr_ok, &PreflightPolicy { language: "python".into(), ..Default::default() });
+        assert!(r_ok.passed && r_ok.error_count == 0, "expected clean Triton Model to pass: {:?}", r_ok.diagnostics);
+
+        // 2) Actual delegation calls inside Triton source must still fail KP21.
+        for bad_call in [
+            "torch.nn.functional.softmax(x, dim=-1)",
+            "F.layer_norm(x, (64,))",
+            "torch.nn.Linear(64, 64)",
+            "torch.matmul(x, x)",
+        ] {
+            let src = format!("import torch\nimport triton\n@triton.jit\ndef k(x): pass\ndef run(x):\n    k[(1,)](x)\n    return {bad_call}\n");
+            let rb = lint_kernel_source(&src, &PreflightPolicy { language: "python".into(), ..Default::default() });
+            assert!(
+                rb.diagnostics.iter().any(|d| d.rule_id == "KP21" && d.message.contains("triton-delegation")),
+                "expected KP21 triton-delegation for {bad_call}, got {:?}",
+                rb.diagnostics
+            );
+        }
+
+        // 3) External private attrs and inherited nn.Module internals must still fail KP03.
+        for bad_priv in ["obj._secret", "torch._C", "self._modules", "self._parameters"] {
+            let src = format!("class Model:\n    def _helper(self):\n        return 1\n    def forward(self, obj):\n        return {bad_priv}\n");
+            let rp = lint_kernel_source(&src, &PreflightPolicy { language: "python".into(), ..Default::default() });
+            assert!(
+                rp.diagnostics.iter().any(|d| d.rule_id == "KP03"),
+                "expected KP03 for {bad_priv}, got {:?}",
+                rp.diagnostics
+            );
+        }
     }
 
     #[test]

@@ -236,6 +236,7 @@ func Start(attemptDir string) (StatusResult, error) {
 		inner := strings.Join(quoted, " ") + "; echo $? > " + shellQuote(exitTmp) + " && mv " + shellQuote(exitTmp) + " " + shellQuote(exitPath)
 		cmd := exec.Command("/bin/sh", "-c", inner)
 		cmd.Dir = workDir
+		cmd.Env = proc.ChildEnv(false, nil)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {

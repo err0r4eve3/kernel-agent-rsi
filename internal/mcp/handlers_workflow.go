@@ -1,0 +1,257 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
+	var meta struct {
+		ParentSource string `json:"parent_source"`
+		Path         string `json:"path"`
+	}
+	_ = json.Unmarshal(argsRaw, &meta)
+	parent := meta.ParentSource
+	if parent == "" && meta.Path != "" {
+		resolved, err := s.resolveReadPath(meta.Path)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		b, err := os.ReadFile(resolved)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		parent = string(b)
+	}
+	reg := s.sharedToolRegistry(parent)
+	tr := reg.Dispatch(context.Background(), name, argsRaw)
+	if !tr.OK && tr.Error != "" {
+		return wrapToolResult(map[string]any{"error": tr.Error}, true)
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(tr.RawJSON), &parsed); err != nil {
+		parsed = map[string]any{"raw": tr.RawJSON}
+	}
+	return wrapToolResult(parsed, !tr.OK)
+}
+
+func (s *Server) toolCodeOutline(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	safePath, err := s.resolveReadPath(args.Path)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	g, err := codeslice.Build(safePath)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(g.Outline(), false)
+}
+
+func (s *Server) toolCodeSlice(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		Path           string `json:"path"`
+		Symbol         string `json:"symbol"`
+		Query          string `json:"query"`
+		Depth          int    `json:"depth"`
+		MaxBytes       int    `json:"max_bytes"`
+		ExcludeCallers bool   `json:"exclude_callers"`
+		ExcludeCallees bool   `json:"exclude_callees"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	safePath, err := s.resolveReadPath(args.Path)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	g, err := codeslice.Build(safePath)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep := g.Slice(codeslice.SliceOptions{
+		Symbol:         args.Symbol,
+		Query:          args.Query,
+		Depth:          args.Depth,
+		MaxBytes:       args.MaxBytes,
+		ExcludeCallers: args.ExcludeCallers,
+		ExcludeCallees: args.ExcludeCallees,
+	})
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolQueueStatus() map[string]any {
+	if s.Queue == nil {
+		return wrapToolResult(map[string]any{"error": "queue not configured"}, true)
+	}
+	st, err := s.Queue.Status()
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(st, false)
+}
+
+func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil || s.Adapter == nil {
+		return wrapToolResult(map[string]any{"error": "verifier and adapter must be configured for screen"}, true)
+	}
+	var args struct {
+		ControlPath         string   `json:"control_path"`
+		CandidatePath       string   `json:"candidate_path"`
+		Cases               []int    `json:"cases"`
+		CacheFile           string   `json:"cache_file"`
+		CompileOnly         bool     `json:"compile_only"`
+		AllowIdenticalCases []int    `json:"allow_identical_cases"`
+		Monitor             string   `json:"monitor"`
+		TimingMode          string   `json:"timing_mode"`
+		FlushBytes          int64    `json:"flush_bytes"`
+		Family              string   `json:"family"`
+		OracleVersion       string   `json:"oracle_version"`
+		EarlyStopLambda     *float64 `json:"early_stop_lambda"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	lam := 0.5
+	if args.EarlyStopLambda != nil {
+		lam = *args.EarlyStopLambda
+	}
+	var allowIdent []any
+	for _, cid := range args.AllowIdenticalCases {
+		allowIdent = append(allowIdent, cid)
+	}
+	rep, err := funnel.RunScreen(funnel.ScreenConfig{
+		ControlPath:     args.ControlPath,
+		CandidatePath:   args.CandidatePath,
+		Cases:           args.Cases,
+		CacheFile:       args.CacheFile,
+		CompileOnly:     args.CompileOnly,
+		Monitor:         args.Monitor,
+		TimingMode:      args.TimingMode,
+		FlushBytes:      args.FlushBytes,
+		Family:          args.Family,
+		OracleVersion:   args.OracleVersion,
+		Adapter:         s.Adapter,
+		Verifier:        s.Verifier,
+		MemoryStore:     s.Memory,
+		EarlyStopLambda: &lam,
+		VerdictOpts:     verify.VerdictOptions{AllowIdenticalCases: allowIdent},
+	})
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, !rep.Passed)
+}
+
+func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Backend      string   `json:"backend"`
+		ParseFile    string   `json:"parse_file"`
+		ArchSpecPath string   `json:"arch_spec_path"`
+		Family       string   `json:"family"`
+		Cases        []string `json:"cases"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := profiler.Run(profiler.RunConfig{
+		Backend:      args.Backend,
+		ParseFile:    args.ParseFile,
+		ArchSpecPath: args.ArchSpecPath,
+		Family:       args.Family,
+		Cases:        args.Cases,
+		MemoryStore:  s.Memory,
+		Verifier:     s.Verifier,
+	})
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		Query string `json:"query"`
+		Dir   string `json:"dir"`
+		Limit int    `json:"limit"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	dir := args.Dir
+	if dir == "" {
+		dir = kb.DiscoverDir(s.KBDir)
+	}
+	st, err := kb.Load(dir)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(map[string]any{"hits": st.Search(args.Query, args.Limit)}, false)
+}
+
+func (s *Server) toolContextPack(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		Query          string `json:"query"`
+		ProfileSummary string `json:"profile_summary"`
+		Family         string `json:"family"`
+		ParentID       string `json:"parent_id"`
+		TargetCases    []int  `json:"target_cases"`
+		MaxBytes       int    `json:"max_bytes"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	var kbs *kb.Store
+	if kbDir := kb.DiscoverDir(s.KBDir); kbDir != "" {
+		if _, serr := os.Stat(kbDir); serr == nil {
+			kbs, _ = kb.Load(kbDir)
+		}
+	}
+	rep, err := brief.Build(brief.Config{
+		MemoryStore:    s.Memory,
+		KBStore:        kbs,
+		Directive:      &brief.Directive{ParentID: args.ParentID, TargetCases: args.TargetCases, Family: args.Family},
+		ProfileSummary: args.ProfileSummary,
+		Query:          args.Query,
+		MaxBytes:       args.MaxBytes,
+		AllowBatch:     2,
+		AllowTuneSpace: true,
+	})
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolApplyPatch(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		ControlPath    string            `json:"control_path"`
+		OutPath        string            `json:"out_path"`
+		Edits          []patch.EditOp    `json:"edits"`
+		ParamOverrides map[string]string `json:"param_overrides"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if err := patch.ApplyToFile(args.ControlPath, args.OutPath, args.Edits, args.ParamOverrides); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(map[string]any{"ok": true, "out_path": args.OutPath}, false)
+}

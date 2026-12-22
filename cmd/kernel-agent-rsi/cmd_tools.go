@@ -1,0 +1,260 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func cmdProfile(args []string) error {
+	fs := flag.NewFlagSet("profile", flag.ExitOnError)
+	backend := fs.String("backend", "", "ncu|nsys|mcprofiler|rocprofv3|custom")
+	profilerBin := fs.String("profiler-bin", "", "optional explicit profiler binary path")
+	parseFile := fs.String("parse-file", "", "offline report file or directory (zero GPU)")
+	archSpec := fs.String("arch-spec", "", "external hardware arch spec JSON")
+	configPath := fs.String("config", "", "optional profiler config path (e.g. mcprofiler --config)")
+	metrics := fs.String("metrics", "", "optional comma-separated metric list (ncu)")
+	kernelName := fs.String("kernel-name", "", "optional kernel name regex filter")
+	launchSkip := fs.Int("launch-skip", 0, "optional launch skip count (ncu)")
+	launchCount := fs.Int("launch-count", 0, "optional launch count (ncu)")
+	timeoutSec := fs.Int("timeout-sec", 180, "profiler timeout in seconds")
+	memRoot := fs.String("memory-root", "", "optional memory store root to archive profile episode")
+	epID := fs.String("episode-id", "", "optional L2 episode ID")
+	family := fs.String("family", "", "optional mechanism family tag")
+	casesStr := fs.String("cases", "", "optional comma-separated case IDs")
+	customCmdJSON := fs.String("custom-cmd", "", "JSON array command template for custom backend")
+	_ = fs.Parse(args)
+
+	var cases []string
+	for _, s := range strings.Split(*casesStr, ",") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			cases = append(cases, s)
+		}
+	}
+	var customCmd []string
+	if *customCmdJSON != "" {
+		if err := json.Unmarshal([]byte(*customCmdJSON), &customCmd); err != nil {
+			return fmt.Errorf("invalid --custom-cmd JSON: %w", err)
+		}
+	}
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		st, err = memory.Open(*memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
+
+	rep, err := profiler.Run(profiler.RunConfig{
+		Backend:      *backend,
+		ProfilerBin:  *profilerBin,
+		ParseFile:    *parseFile,
+		ArchSpecPath: *archSpec,
+		Command:      fs.Args(),
+		CustomCmd:    customCmd,
+		ConfigPath:   *configPath,
+		Metrics:      *metrics,
+		KernelName:   *kernelName,
+		LaunchSkip:   *launchSkip,
+		LaunchCount:  *launchCount,
+		TimeoutSec:   *timeoutSec,
+		MemoryStore:  st,
+		EpisodeID:    *epID,
+		Family:       *family,
+		Cases:        cases,
+		Verifier:     c,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdBrief(args []string) error {
+	fs := flag.NewFlagSet("brief", flag.ExitOnError)
+	memRoot := fs.String("memory-root", ".karsi-memory", "memory store root")
+	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
+	profileSummary := fs.String("profile-summary", "", "latest profiler bottleneck summary")
+	query := fs.String("query", "", "search query for provenance memory/KB")
+	family := fs.String("family", "", "recommended mechanism family")
+	parentID := fs.String("parent", "root", "active parent ID")
+	casesStr := fs.String("cases", "", "comma-separated target case IDs")
+	maxBytes := fs.Int("max-bytes", brief.DefaultMaxBytes, "strict max output bytes")
+	allowBatch := fs.Int("allow-batch", 2, "max proposals per LLM turn")
+	allowTune := fs.Bool("allow-tune-space", true, "allow tune_space sweeps in reply format")
+	_ = fs.Parse(args)
+
+	c, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var st *memory.Store
+	if *memRoot != "" {
+		if _, serr := os.Stat(*memRoot); serr == nil {
+			st, _ = memory.Open(*memRoot, c)
+			if st != nil {
+				defer st.Close()
+			}
+		}
+	}
+	var kbs *kb.Store
+	if resolvedKB := kb.DiscoverDir(*kbDir); resolvedKB != "" {
+		if _, serr := os.Stat(resolvedKB); serr == nil {
+			kbs, _ = kb.Load(resolvedKB)
+		}
+	}
+	cases, _ := parseCaseList(*casesStr)
+	rep, err := brief.Build(brief.Config{
+		MemoryStore:    st,
+		KBStore:        kbs,
+		Directive:      &brief.Directive{ParentID: *parentID, TargetCases: cases, Family: *family},
+		ProfileSummary: *profileSummary,
+		Query:          *query,
+		MaxBytes:       *maxBytes,
+		AllowBatch:     *allowBatch,
+		AllowTuneSpace: *allowTune,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Print(rep.Markdown)
+	return nil
+}
+
+func cmdPatch(args []string) error {
+	fs := flag.NewFlagSet("patch", flag.ExitOnError)
+	ctrl := fs.String("control", "", "control source path (never mutated)")
+	out := fs.String("out", "", "output candidate path")
+	editsFile := fs.String("edits-file", "", "optional JSON edits array or SEARCH/REPLACE text file")
+	var params stringListFlag
+	fs.Var(&params, "param", "parameter override K=V (repeatable)")
+	_ = fs.Parse(args)
+	if *ctrl == "" || *out == "" {
+		return fmt.Errorf("--control and --out are required")
+	}
+	var edits []patch.EditOp
+	if *editsFile != "" {
+		raw, err := os.ReadFile(*editsFile)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &edits); err != nil {
+			parsed, perr := patch.ParseSearchReplaceBlocks(string(raw))
+			if perr != nil {
+				return fmt.Errorf("parse --edits-file: json=%v; blocks=%v", err, perr)
+			}
+			edits = parsed
+		}
+	}
+	overrides := make(map[string]string, len(params))
+	for _, kv := range params {
+		parts := strings.SplitN(kv, "=", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("invalid --param %q (expected K=V)", kv)
+		}
+		overrides[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+	}
+	if err := patch.ApplyToFile(*ctrl, *out, edits, overrides); err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"ok": true, "out": *out, "edits": len(edits), "overrides": len(overrides)})
+}
+
+func cmdKB(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: kb <search|list> [--dir kb] [--query q] [--limit 5]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
+	dir := fs.String("dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
+	query := fs.String("query", "", "search query")
+	limit := fs.Int("limit", 5, "max hits")
+	_ = fs.Parse(args[1:])
+	st, err := kb.Load(kb.DiscoverDir(*dir))
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "list":
+		return printJSON(st.List())
+	case "search":
+		return printJSON(st.Search(*query, *limit))
+	default:
+		return fmt.Errorf("unknown kb subcommand %q", sub)
+	}
+}
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	runHost := fs.Bool("host", true, "run host resource probe")
+	minFreeMem := fs.Int("min-free-mem-mb", 0, "minimum free RAM threshold in MB")
+	maxRunProcs := fs.Int("max-runnable-procs", 0, "maximum runnable processes threshold")
+	gpuBackend := fs.String("gpu", "noop", "GPU probe backend: noop|mock|nvidia-smi|rocm-smi|mx-smi")
+	device := fs.Int("device", 0, "GPU device index")
+	maxUtil := fs.Int("max-util-pct", 0, "optional max GPU utilization threshold (0 disables)")
+	dbPath := fs.String("db", "", "optional SQLite DB path to persist probe_events")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	reg := probe.NewRegistry()
+	if *dbPath != "" {
+		db, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		reg.WithStore(db)
+	}
+	if *runHost {
+		reg.Register(probe.HostProbe{Config: probe.HostConfig{
+			ID:               "host",
+			MinFreeMemMB:     *minFreeMem,
+			MaxRunnableProcs: *maxRunProcs,
+		}})
+	}
+	if *gpuBackend != "" {
+		gp, err := probe.NewGPUProbe(probe.GPUConfig{
+			ID:          fmt.Sprintf("gpu-%d", *device),
+			Backend:     *gpuBackend,
+			DeviceIndex: *device,
+			MaxUtilPct:  *maxUtil,
+		})
+		if err != nil {
+			return err
+		}
+		reg.Register(gp)
+	}
+
+	reps := reg.RunAll(context.Background())
+	if err := printJSON(reps); err != nil {
+		return err
+	}
+	for _, rep := range reps {
+		if !rep.Passed() {
+			return fmt.Errorf("probe %q failed (%s)", rep.ProbeID, rep.Status)
+		}
+	}
+	return nil
+}

@@ -1,0 +1,220 @@
+package mcp
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Domain  string `json:"domain"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	var (
+		rep verify.LintReport
+		err error
+	)
+	switch args.Domain {
+	case "kernel":
+		rep, err = s.Verifier.LintKernel(args.Content, nil)
+	case "memory":
+		cfg := verify.MemoryLintConfig{}
+		if s.Memory != nil {
+			ids, err := s.Memory.KnownEpisodeIDs()
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			if len(ids) == 0 {
+				cfg.KnownEpisodeIDs = []string{"__empty_store_no_episodes__"}
+			} else {
+				cfg.KnownEpisodeIDs = ids
+			}
+		}
+		rep, err = s.Verifier.LintMemory(args.Content, cfg)
+	case "ledger":
+		rep, err = s.Verifier.LintLedger(args.Content, 40, 64)
+	default:
+		return wrapToolResult(map[string]any{"error": "unknown lint domain: " + args.Domain}, true)
+	}
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, !rep.Passed)
+}
+
+func (s *Server) toolDiagPtxas(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Stderr string `json:"stderr"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.ParsePtxas(args.Stderr)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolDiagSanitizer(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Output string `json:"output"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.ParseSanitizer(args.Output)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, !rep.Passed)
+}
+
+func (s *Server) toolDiagCompiler(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Stderr    string `json:"stderr"`
+		MaxErrors int    `json:"max_errors"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.ParseCompilerDiag(args.Stderr, args.MaxErrors)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolDiagResourceDiff(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		ControlStderr   string           `json:"control_stderr"`
+		CandidateStderr string           `json:"candidate_stderr"`
+		ArchSpec        *verify.ArchSpec `json:"arch_spec"`
+		ThreadsPerBlock *uint64          `json:"threads_per_block"`
+		GridCTAs        *uint64          `json:"grid_ctas"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.DiffCompilerResources(args.ControlStderr, args.CandidateStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolDiagNumerical(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args verify.NumericalDiagRequest
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.DiagnoseNumerical(args)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolAmdahlRank(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Ops []verify.AmdahlOpInput `json:"ops"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.AmdahlRank(args.Ops)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolAttentionRoofline(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Workload verify.AttentionWorkloadSpec `json:"workload"`
+		ArchSpec verify.ArchSpec              `json:"arch_spec"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	rep, err := s.Verifier.AttentionRoofline(args.Workload, args.ArchSpec)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
+func (s *Server) toolRouterFit(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Features       [][]float64 `json:"features"`
+		Latencies      [][]float64 `json:"latencies"`
+		Budget         int         `json:"budget"`
+		Fallback       int         `json:"fallback"`
+		Strategy       string      `json:"strategy"`
+		VariantIDs     []string    `json:"variant_ids"`
+		EmitHeaderPath string      `json:"emit_header_path"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	budget := args.Budget
+	if budget <= 0 && len(args.Latencies) > 0 {
+		budget = len(args.Latencies) * len(args.Latencies[0])
+	}
+	rep, err := s.Verifier.FitRouterReport(args.Features, args.Latencies, budget, args.Fallback, args.Strategy)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if args.EmitHeaderPath != "" {
+		vids := args.VariantIDs
+		if len(vids) == 0 && len(args.Latencies) > 0 {
+			vids = make([]string, len(args.Latencies[0]))
+			for i := range vids {
+				vids[i] = fmt.Sprintf("variant_%d", i)
+			}
+		}
+		fnames := make([]string, len(args.Features[0]))
+		for i := range fnames {
+			fnames[i] = fmt.Sprintf("f%d", i)
+		}
+		hdr := search.RenderDispatchHeader(rep, fnames, vids)
+		if werr := os.WriteFile(args.EmitHeaderPath, []byte(hdr), 0o644); werr != nil {
+			return wrapToolResult(map[string]any{"error": werr.Error()}, true)
+		}
+	}
+	return wrapToolResult(rep, false)
+}

@@ -1,8 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 )
 
 // headerFlags collects repeatable "Name: value" HTTP header flags.
@@ -31,4 +36,59 @@ func (h *headerFlags) Set(v string) error {
 	}
 	h.m[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 	return nil
+}
+
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+func (f *stringListFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+func parseCaseList(raw string) ([]int, error) {
+	var cases []int
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, err
+		}
+		cases = append(cases, n)
+	}
+	return cases, nil
+}
+
+func resolveAdapterRunner(adapterSpec, adapterCmdJSON string) (*adapter.Runner, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if adapterCmdJSON != "" {
+		var cmd []string
+		if err := json.Unmarshal([]byte(adapterCmdJSON), &cmd); err != nil {
+			return nil, fmt.Errorf("invalid --adapter-cmd JSON array: %w", err)
+		}
+		if len(cmd) == 0 {
+			return nil, fmt.Errorf("--adapter-cmd must be nonempty")
+		}
+		return &adapter.Runner{BridgeCmd: cmd}, nil
+	}
+	if adapterSpec != "" {
+		supportsMulti := false
+		if sb, rerr := os.ReadFile(adapterSpec); rerr == nil {
+			var spec adapter.CmdAdapterSpec
+			if jerr := json.Unmarshal(sb, &spec); jerr == nil {
+				supportsMulti = len(spec.BenchMultiCmd) > 0 || len(spec.CheckMultiCmd) > 0
+			}
+		}
+		return &adapter.Runner{
+			BridgeCmd:         []string{self, "adapter-cmd", "--spec", adapterSpec},
+			SupportsMultiCase: supportsMulti,
+		}, nil
+	}
+	return &adapter.Runner{BridgeCmd: []string{self, "adapter-synthetic"}}, nil
 }

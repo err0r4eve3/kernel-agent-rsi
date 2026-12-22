@@ -55,19 +55,19 @@ type RoleProfile struct {
 	ThinkingMode       ThinkingMode      `json:"thinking_mode,omitempty"`
 	MaxTokens          int               `json:"max_tokens,omitempty"`
 	Temperature        *float64          `json:"temperature,omitempty"`
-	ThinkingCharCap    int               `json:"thinking_char_cap,omitempty"`   // abort runaway reasoning > cap
-	RepetitionWindow   int               `json:"repetition_window,omitempty"`   // sliding repetition check width
-	Concurrency        int               `json:"concurrency,omitempty"`         // per-(baseURL, model) semaphore limit, default 1
-	Stream             bool              `json:"stream,omitempty"`              // SSE streaming with sliding ChunkTimeout
-	ChunkTimeout       time.Duration     `json:"chunk_timeout,omitempty"`       // sliding idle timeout per chunk
-	Timeout            time.Duration     `json:"timeout,omitempty"`             // hard ceiling per request
-	MaxRetries         int               `json:"max_retries,omitempty"`         // transient 429/502/503/504/network retries (default 2)
+	ThinkingCharCap    int               `json:"thinking_char_cap,omitempty"` // abort runaway reasoning > cap
+	RepetitionWindow   int               `json:"repetition_window,omitempty"` // sliding repetition check width
+	Concurrency        int               `json:"concurrency,omitempty"`       // per-(baseURL, model) semaphore limit, default 1
+	Stream             bool              `json:"stream,omitempty"`            // SSE streaming with sliding ChunkTimeout
+	ChunkTimeout       time.Duration     `json:"chunk_timeout,omitempty"`     // sliding idle timeout per chunk
+	Timeout            time.Duration     `json:"timeout,omitempty"`           // hard ceiling per request
+	MaxRetries         int               `json:"max_retries,omitempty"`       // transient 429/502/503/504/network retries (default 2)
 	ResponseFormatJSON bool              `json:"response_format_json,omitempty"`
 	ResponseSchema     map[string]any    `json:"response_schema,omitempty"`
-	GuidedJSON         bool              `json:"guided_json,omitempty"` // fallback to vLLM/SGLang guided_json when json_schema rejected
-	SessionHeader      string            `json:"session_header,omitempty"`      // e.g. x-opencode-session
-	StickySessionID    string            `json:"sticky_session_id,omitempty"`   // preserves APC prefix cache
-	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`       // values never logged
+	GuidedJSON         bool              `json:"guided_json,omitempty"`       // fallback to vLLM/SGLang guided_json when json_schema rejected
+	SessionHeader      string            `json:"session_header,omitempty"`    // e.g. x-opencode-session
+	StickySessionID    string            `json:"sticky_session_id,omitempty"` // preserves APC prefix cache
+	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`     // values never logged
 	ExtraBody          map[string]any    `json:"extra_body,omitempty"`
 	FallbackRole       string            `json:"fallback_role,omitempty"`
 }
@@ -299,10 +299,10 @@ type LLMClient struct {
 	Caps       *CapabilityCache
 	HTTPClient *http.Client
 
-	mu       sync.Mutex
-	sems     map[string]chan struct{}
-	history  []CallTelemetry
-	maxHist  int
+	mu      sync.Mutex
+	sems    map[string]chan struct{}
+	history []CallTelemetry
+	maxHist int
 }
 
 // NewLLMClient creates an LLMClient with the given role profiles.

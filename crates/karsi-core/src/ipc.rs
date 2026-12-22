@@ -413,6 +413,9 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 return Err("latencies must match features length and be nonempty".into());
             }
             let candidates = inp.latencies[0].len();
+            if inp.latencies.iter().any(|r| r.len() != candidates) {
+                return Err("latency rows must have equal length".into());
+            }
             let lat = &inp.latencies;
             let router = fit_router(
                 &inp.features,

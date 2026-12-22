@@ -180,8 +180,11 @@ func demoProfiler(c *verify.Client, tmp string) error {
 func demoKBDiagExport(c *verify.Client, store *memory.Store, tmp string) error {
 	fmt.Println("\n=== 6. KB Search + ptxas Spill Diag + RLVR Export ===")
 	if kbs, kerr := kb.Load(kb.DiscoverDir("")); kerr == nil {
-		khits := kbs.Search("register spill occupancy", 2)
-		fmt.Printf("  kb cards=%d top_hit=%s\n", len(kbs.List()), khits[0].ID)
+		topHit := "none"
+		if khits := kbs.Search("register spill occupancy", 2); len(khits) > 0 {
+			topHit = khits[0].ID
+		}
+		fmt.Printf("  kb cards=%d top_hit=%s\n", len(kbs.List()), topHit)
 	}
 	ptx, err := c.ParsePtxas("ptxas info : Compiling entry function 'demo_k'\nptxas info : Used 168 registers, 8192 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n")
 	if err != nil {

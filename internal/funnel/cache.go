@@ -34,6 +34,9 @@ func LoadBaselineCache(path string) (*BaselineCache, error) {
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &c.Entries)
 	}
+	if c.Entries == nil { // a JSON null replaces the map
+		c.Entries = make(map[string]BaselineEntry)
+	}
 	return c, nil
 }
 

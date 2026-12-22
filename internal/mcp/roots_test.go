@@ -1,0 +1,155 @@
+package mcp
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func resultText(res map[string]any) string {
+	return res["content"].([]map[string]any)[0]["text"].(string)
+}
+
+func isPathArg(tool, arg string) bool {
+	if tool == "lint_and_check_patch" && arg == "file_path" {
+		return false // only names the file type; nothing is opened
+	}
+	return arg == "path" || arg == "dir" || strings.HasSuffix(arg, "_path") || strings.HasSuffix(arg, "_file")
+}
+
+func newRootedServer(t *testing.T, root string) *Server {
+	t.Helper()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vc.Close() })
+	st, err := memory.Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return &Server{Verifier: vc, Memory: st, Adapter: &adapter.Runner{BridgeCmd: []string{"false"}}, Roots: []string{root}}
+}
+
+// Every path argument in a published schema must be confined to the allowed roots, for a plain
+// outside path and for a symlink inside the root that points outside.
+func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	secret := filepath.Join(outside, "secret.json")
+	for _, p := range []string{secret, filepath.Join(root, "ok.json")} {
+		if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"file": secret, "dir": outside, "dangling": filepath.Join(outside, "new.json"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := []string{
+		secret,
+		outside,
+		filepath.Join(outside, "new", "x.json"),
+		filepath.Join(root, "file"),
+		filepath.Join(root, "dir", "new", "x.json"),
+		filepath.Join(root, "dangling"),
+	}
+	s := newRootedServer(t, root)
+	checked := 0
+	for _, def := range s.toolDefs() {
+		name := def["name"].(string)
+		props, _ := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for arg := range props {
+			if !isPathArg(name, arg) {
+				continue
+			}
+			checked++
+			for _, p := range bad {
+				args := map[string]any{"cases": []any{}, "backend": "mcprofiler",
+					"features": [][]float64{{1}, {2}}, "latencies": [][]float64{{1, 2}, {2, 1}}}
+				for other := range props {
+					if isPathArg(name, other) {
+						args[other] = filepath.Join(root, "ok.json")
+					}
+				}
+				args[arg] = p
+				raw, _ := json.Marshal(args)
+				res := s.callTool(name, raw)
+				if res["isError"] != true || !strings.Contains(resultText(res), "outside the allowed roots") {
+					t.Errorf("%s accepted %s=%s: %.200s", name, arg, p, resultText(res))
+				}
+			}
+		}
+	}
+	if checked < 11 {
+		t.Errorf("checked only %d path arguments", checked)
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 1 {
+		t.Errorf("a tool wrote outside the root: %v", ents)
+	}
+	if b, _ := os.ReadFile(secret); string(b) != "{}" {
+		t.Errorf("a tool overwrote a file outside the root: %s", b)
+	}
+}
+
+func TestWritesInsideRootStillWork(t *testing.T) {
+	root := t.TempDir()
+	ctrl := filepath.Join(root, "k.cu")
+	if err := os.WriteFile(ctrl, []byte("#define BLOCK_M 64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(root, "new", "dir", "cand.cu")
+	raw, _ := json.Marshal(map[string]any{"control_path": ctrl, "out_path": out, "param_overrides": map[string]string{"BLOCK_M": "128"}})
+	if res := newRootedServer(t, root).callTool("apply_patch", raw); res["isError"] != false {
+		t.Fatalf("apply_patch inside root failed: %v", res)
+	}
+	if b, _ := os.ReadFile(out); string(b) != "#define BLOCK_M 128\n" {
+		t.Errorf("candidate = %q", b)
+	}
+}
+
+func TestKBSearchDirAcceptsConfiguredKB(t *testing.T) {
+	s := newRootedServer(t, t.TempDir())
+	s.KBDir = filepath.Join(repoRoot(t), "kb")
+	raw, _ := json.Marshal(map[string]any{"query": "FlashMLA", "dir": s.KBDir})
+	if res := s.callTool("kb_search", raw); res["isError"] != false {
+		t.Errorf("configured KB dir rejected: %v", res)
+	}
+}
+
+func TestRouterFitRejectsMalformedInput(t *testing.T) {
+	root := t.TempDir()
+	s := newRootedServer(t, root)
+	hdr := filepath.Join(root, "router.h")
+	for _, in := range []string{
+		`"features":[],"latencies":[]`,
+		`"features":[],"latencies":[[1,2]]`,
+		`"features":[[]],"latencies":[[1,2]]`,
+		`"features":[[1],[2]],"latencies":[[1,2]]`,
+		`"features":[[1],[2]],"latencies":[[1,2],[1]]`,
+		`"features":[[1],[2]],"latencies":[[],[]]`,
+		`"features":[[1],[2]],"latencies":[[1,2],[2,1]],"fallback":-1`,
+	} {
+		raw := json.RawMessage(`{` + in + `,"emit_header_path":"` + hdr + `"}`)
+		res := s.callTool("router_fit", raw)
+		if text := resultText(res); res["isError"] != true || strings.Contains(text, "panicked") {
+			t.Errorf("router_fit did not reject %s cleanly: %.200s", in, text)
+		}
+		if _, err := os.Stat(hdr); err == nil {
+			t.Fatalf("router_fit wrote a header for %s", in)
+		}
+	}
+	good := json.RawMessage(`{"features":[[1],[2]],"latencies":[[1,2],[2,1]],"emit_header_path":"` + hdr + `"}`)
+	if res := s.callTool("router_fit", good); res["isError"] != false {
+		t.Errorf("router_fit unusable after malformed input: %v", res)
+	}
+}

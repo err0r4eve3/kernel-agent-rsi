@@ -81,7 +81,7 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 		BridgeCmd: []string{cliBin, "adapter-synthetic"},
 	}
 
-	srv := &Server{Memory: st, Verifier: client, Queue: q, Adapter: ar}
+	srv := &Server{Memory: st, Verifier: client, Queue: q, Adapter: ar, Roots: []string{tmp, root}}
 	screenReq, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      9,
@@ -201,7 +201,7 @@ func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
 	_ = os.MkdirAll(kbDir, 0o755)
 	_ = os.WriteFile(filepath.Join(kbDir, "vec4.md"), []byte("# Vec4\nUse aligned float4 loads for coalesced memory bandwidth.\n"), 0o644)
 
-	srv := &Server{Memory: st, Verifier: c, KBDir: kbDir}
+	srv := &Server{Memory: st, Verifier: c, KBDir: kbDir, Roots: []string{tmp}}
 	rlvrOut := filepath.Join(tmp, "rlvr.jsonl")
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"float4 bandwidth"}}}`,
@@ -261,7 +261,7 @@ func TestMCPV06SlowLLMAndFlashMLATools(t *testing.T) {
 	hdrOut := filepath.Join(tmp, "dispatch_router.h")
 	_ = os.WriteFile(ctrl, []byte("#define BLOCK_M 64\nvoid k(){ int x = BLOCK_M; }\n"), 0o644)
 
-	srv := &Server{Memory: st, Verifier: c}
+	srv := &Server{Memory: st, Verifier: c, Roots: []string{tmp}}
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"family":"vec4","parent_id":"root","target_cases":[1],"max_bytes":1800}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_patch","arguments":{"control_path":"` + ctrl + `","out_path":"` + outCand + `","param_overrides":{"BLOCK_M":"128"}}}}`,

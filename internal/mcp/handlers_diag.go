@@ -191,6 +191,9 @@ func (s *Server) toolRouterFit(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if err := s.confine(&args.EmitHeaderPath); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	budget := args.Budget
 	if budget <= 0 && len(args.Latencies) > 0 {
 		budget = len(args.Latencies) * len(args.Latencies[0])

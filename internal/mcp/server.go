@@ -3,11 +3,13 @@ package mcp
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
@@ -24,15 +26,32 @@ type Server struct {
 	Queue    *queue.Queue
 	Adapter  *adapter.Runner
 	KBDir    string
-	// Roots limits which files/directories code_outline and code_slice may read.
+	// Roots limits which files and directories the tools' path arguments may read or write.
 	// Empty means the server's working directory at call time.
 	Roots []string
 }
 
 // resolveReadPath returns the absolute, symlink-resolved path if it lies inside an allowed root.
 func (s *Server) resolveReadPath(p string) (string, error) {
+	abs, err := s.resolvePath(p)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+// resolvePath is resolveReadPath for a file that may not exist yet: it resolves the symlinks of
+// the part that exists and requires the whole path to lie inside an allowed root.
+func (s *Server) resolvePath(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", fmt.Errorf("path is required")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
 	}
 	roots := s.Roots
 	if len(roots) == 0 {
@@ -42,14 +61,7 @@ func (s *Server) resolveReadPath(p string) (string, error) {
 		}
 		roots = []string{wd}
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", err
-	}
+	real, ok := resolveExisting(abs)
 	for _, r := range roots {
 		ra, err := filepath.Abs(r)
 		if err != nil {
@@ -58,11 +70,45 @@ func (s *Server) resolveReadPath(p string) (string, error) {
 		if rr, err := filepath.EvalSymlinks(ra); err == nil {
 			ra = rr
 		}
-		if rel, err := filepath.Rel(ra, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel, err := filepath.Rel(ra, real); ok && err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return real, nil
 		}
 	}
-	return "", fmt.Errorf("path %q is outside the allowed roots %v", p, roots)
+	return "", fmt.Errorf("path %q is outside the allowed roots %v (start mcp with --allow-root DIR to add one)", p, roots)
+}
+
+// resolveExisting resolves symlinks in the longest existing prefix of abs and appends the rest.
+// It reports false for a symlink that cannot be followed, because its target is unknown.
+func resolveExisting(abs string) (string, bool) {
+	rest := ""
+	for cur := abs; ; cur = filepath.Dir(cur) {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(real, rest), true
+		}
+		if _, err := os.Lstat(cur); err == nil || !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", false
+		}
+		if cur == filepath.Dir(cur) {
+			return "", false
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+	}
+}
+
+// confine replaces each non-empty path argument with its resolved path, or fails if one lies
+// outside the allowed roots.
+func (s *Server) confine(paths ...*string) error {
+	for _, p := range paths {
+		if *p == "" {
+			continue
+		}
+		abs, err := s.resolvePath(*p)
+		if err != nil {
+			return err
+		}
+		*p = abs
+	}
+	return nil
 }
 
 type rpcRequest struct {

@@ -149,6 +149,9 @@ func (s *Server) toolExportRLVR(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if err := s.confine(&args.OutPath); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	sum, err := s.Memory.ExportRLVR(memory.RLVRExportOptions{
 		OutPath:               args.OutPath,
 		OracleVersion:         args.OracleVersion,

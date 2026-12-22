@@ -126,6 +126,9 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if err := s.confine(&args.ControlPath, &args.CandidatePath, &args.CacheFile); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	lam := 0.5
 	if args.EarlyStopLambda != nil {
 		lam = *args.EarlyStopLambda
@@ -171,6 +174,9 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if err := s.confine(&args.ParseFile, &args.ArchSpecPath); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	rep, err := profiler.Run(profiler.RunConfig{
 		Backend:      args.Backend,
 		ParseFile:    args.ParseFile,
@@ -195,9 +201,12 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	dir := args.Dir
-	if dir == "" {
-		dir = kb.DiscoverDir(s.KBDir)
+	dir := kb.DiscoverDir(s.KBDir)
+	if args.Dir != "" && args.Dir != dir {
+		if err := s.confine(&args.Dir); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		dir = args.Dir
 	}
 	st, err := kb.Load(dir)
 	if err != nil {
@@ -250,7 +259,11 @@ func (s *Server) toolApplyPatch(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if err := patch.ApplyToFile(args.ControlPath, args.OutPath, args.Edits, args.ParamOverrides); err != nil {
+	ctrl, out := args.ControlPath, args.OutPath
+	if err := s.confine(&ctrl, &out); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if err := patch.ApplyToFile(ctrl, out, args.Edits, args.ParamOverrides); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	return wrapToolResult(map[string]any{"ok": true, "out_path": args.OutPath}, false)

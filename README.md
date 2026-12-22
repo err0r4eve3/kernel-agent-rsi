@@ -117,7 +117,8 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
 ./bin/kernel-agent-rsi optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --proposer openai --llm-base-url http://127.0.0.1:8000/v1 --allow-no-api-key --stream --disable-thinking-on-repair --enable-crossover --devices 0 --prefetch 1 --batch-size 2
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi-memory
-./bin/kernel-agent-rsi mcp --root .karsi-memory --queue-dir .karsi-queue
+# Tool path arguments are confined to the working directory; repeat --allow-root to name other directories instead
+./bin/kernel-agent-rsi mcp --root .karsi-memory --queue-dir .karsi-queue --allow-root . --allow-root /data/kernels
 ```
 
 ## Real GPU, MACA/FlashMLA & Official Profiler Integration (Zero Python)

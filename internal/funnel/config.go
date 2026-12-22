@@ -1,0 +1,121 @@
+package funnel
+
+import (
+	"os"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// CasePhysicsSpec supplies optional theoretical hardware/workload bounds per case
+// so T2 verdicts are automatically cross-checked against ByteFloor and Roofline.
+type CasePhysicsSpec struct {
+	Flops         float64 `json:"flops,omitempty"`
+	Bytes         float64 `json:"bytes,omitempty"`
+	PeakGflops    float64 `json:"peak_gflops,omitempty"`
+	BandwidthGbps float64 `json:"bandwidth_gbps,omitempty"`
+	LaunchUs      float64 `json:"launch_us,omitempty"`
+	Tolerance     float64 `json:"tolerance,omitempty"`
+}
+
+type ScreenConfig struct {
+	ControlPath    string
+	CandidatePath  string
+	Cases          []int
+	Adapter        *adapter.Runner
+	T1Resident     *adapter.ResidentWorker // optional persistent T1 worker; T2 ALWAYS uses Adapter
+	Verifier       *verify.Client
+	MemoryStore    *memory.Store
+	EpisodeID      string
+	Family         string
+	OracleVersion  string
+	Policy         *verify.PreflightPolicy
+	SkipT0         bool
+	CompileOnly    bool
+	T1Only         bool
+	CacheFile      string
+	UQStateFile    string
+	CaseSpecs      map[int]CasePhysicsSpec
+	ArchSpec       *verify.ArchSpec
+	EnvFingerprint string
+	OutputDir      string
+	// SharedCacheRoot reuses compile artifacts, references, and check stamps across screens
+	// (isolated by source SHA, case, mode, seed, and harness SHA under flock).
+	SharedCacheRoot  string
+	Mode             string
+	Seed             int
+	TimingMode       string
+	FlushBytes       int64
+	Monitor          string
+	DeviceIndex      int
+	ScreenSamples    int
+	PairedProcs      int
+	PairedSamples    int
+	EarlyStopLambda  *float64
+	EarlyStopKMin    int
+	EarlyStopDelta   float64
+	AuditAllRejected bool
+	AuditLosses      []float64
+	DriftAlpha       float64
+	DriftDelta       float64
+	VerdictOpts      verify.VerdictOptions
+	// CaseWeights weights each case's latency in the objective (default 1 = total time).
+	CaseWeights map[int]float64
+	// DisableIdenticalBinaryShortCircuit keeps timing candidates whose native binary
+	// equals the control's (for adapters whose signature does not cover the whole binary).
+	DisableIdenticalBinaryShortCircuit bool
+	// OracleConfig overrides the harness-provided tolerance for oracle samples.
+	OracleConfig map[string]any
+	// T1PruneMaxRegressionPct prunes candidates at T1 when weighted T1 gain % is below this
+	// negative threshold (e.g. -2.0). Zero disables regression pruning (legacy behavior).
+	T1PruneMaxRegressionPct float64
+	// T1PruneAuditRate is the deterministic fraction [0,1] of T1-pruned candidates still
+	// promoted to T2 as CRC/BettingEProcess audit checks.
+	T1PruneAuditRate float64
+	// AdaptiveT2 escalates small (<2%) T1 gains to >=8 T2 pairs and starts huge (>=20%)
+	// gains with 3 pairs (topping up automatically if INCONCLUSIVE/NOISY).
+	AdaptiveT2 bool
+}
+
+// withDefaults fills zero-valued knobs; OutputDir is created on demand.
+func (cfg *ScreenConfig) withDefaults() error {
+	if cfg.Mode == "" {
+		cfg.Mode = "public"
+	}
+	if cfg.Seed == 0 {
+		cfg.Seed = 20260101
+	}
+	if cfg.TimingMode == "" {
+		cfg.TimingMode = "cold"
+	}
+	if cfg.FlushBytes <= 0 {
+		cfg.FlushBytes = 256 << 20
+	}
+	if cfg.Monitor == "" {
+		cfg.Monitor = "noop"
+	}
+	if cfg.ScreenSamples <= 0 {
+		cfg.ScreenSamples = 4
+	}
+	if cfg.PairedProcs < 2 {
+		cfg.PairedProcs = 4
+	}
+	if cfg.PairedSamples <= 0 {
+		cfg.PairedSamples = 10
+	}
+	if cfg.EarlyStopKMin < 2 {
+		cfg.EarlyStopKMin = 3
+	}
+	if cfg.EarlyStopDelta <= 0 {
+		cfg.EarlyStopDelta = 0.05
+	}
+	if cfg.OutputDir == "" {
+		dir, err := os.MkdirTemp("", "karsi-screen-*")
+		if err != nil {
+			return err
+		}
+		cfg.OutputDir = dir
+	}
+	return nil
+}

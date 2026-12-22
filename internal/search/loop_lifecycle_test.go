@@ -18,9 +18,21 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func init() {
+func TestMain(m *testing.M) {
 	infraRetryDelays = []time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
+	// Private GPU locks: other test packages and real runs on this machine must not delay these tests.
+	dir, err := os.MkdirTemp("", "karsi-search-locks-*")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("KARSI_GPU_LOCK_DIR", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
+
+// lifecycleDevice gives every test its own fake GPU, so parallel tests do not queue for one device lock.
+var lifecycleDevice atomic.Int32
 
 // The synthetic kernel's latency is A+B+C microseconds, so every edit has a known effect.
 const lifecycleCtrl = "#define A 40\n#define B 40\n#define C 20\nint k(){return A+B+C;}\n"
@@ -50,6 +62,7 @@ func lifecycleConfig(t *testing.T) (OptimizeConfig, string) {
 		Adapter: &adapter.Runner{BridgeCmd: []string{cli, "adapter-cmd", "--spec", sp}}, Verifier: c,
 		OutputDir: filepath.Join(tmp, "opt"), SkipT0: true, PairedProcs: 4, PairedSamples: 4,
 		TimingMode: "warm", DisableEarlyStop: true, SkipChampionConfirm: true,
+		DeviceIndices: []int{1000 + int(lifecycleDevice.Add(1))},
 	}, tmp
 }
 
@@ -626,10 +639,8 @@ func TestDeadPlannerLeavesTheExecutorRunning(t *testing.T) {
 	cfg.OrchestratorMode = "plan-execute"
 	pl := &deadPlanner{}
 	cfg.Planner = pl
-	n := 0
-	cfg.Proposer = &MockProposer{Fn: func(ProposalRequest) ProposalResponse {
-		n++
-		return ProposalResponse{Family: "f", CandidateSource: strings.Replace(lifecycleCtrl, "A 40", fmt.Sprintf("A %d", 40-n), 1)}
+	cfg.Proposer = &MockProposer{Fn: func(ProposalRequest) ProposalResponse { // repeats are skipped, which keeps the test short
+		return ProposalResponse{Family: "f", CandidateSource: strings.Replace(lifecycleCtrl, "A 40", "A 20", 1)}
 	}}
 	if s := runLimited(t, cfg); s.IterationsRun != cfg.Budget || pl.calls < maxConsecutiveLLMFailures {
 		t.Fatalf("want the whole budget used, got %d iterations after %d planner calls", s.IterationsRun, pl.calls)

@@ -300,6 +300,33 @@ func (a *Archive) Migrate() int {
 	return migrated
 }
 
+// RebuildPerCaseBest recomputes PerCaseBest from currently valid/GAIN candidates (for example,
+// after a champion fails confirmation and is marked invalid).
+func (a *Archive) RebuildPerCaseBest() {
+	a.PerCaseBest = make(map[int]*Candidate)
+	for _, node := range a.All {
+		if node == nil || !node.Valid {
+			continue
+		}
+		for cid, lat := range node.CaseLatenciesUs {
+			if lat <= 0 {
+				continue
+			}
+			if v, hasV := node.CaseVerdicts[cid]; hasV && (v == "INCORRECT" || v == "CHECK_MEASUREMENT" || v == "NOISY") {
+				continue
+			}
+			prev, ok := a.PerCaseBest[cid]
+			if !ok || prev == nil {
+				a.PerCaseBest[cid] = node
+				continue
+			}
+			if prevLat, pok := prev.CaseLatenciesUs[cid]; !pok || lat < prevLat {
+				a.PerCaseBest[cid] = node
+			}
+		}
+	}
+}
+
 // Best returns the highest-speedup valid candidate seen so far.
 func (a *Archive) Best() *Candidate {
 	var best *Candidate

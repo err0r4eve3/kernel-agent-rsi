@@ -2,7 +2,7 @@
   "sandbox_wrapper": [
     "bwrap",
     "--ro-bind", "/", "/",
-    "--dev", "/dev",
+    "--dev-bind", "/dev", "/dev",
     "--proc", "/proc",
     "--tmpfs", "/tmp",
     "--bind", "{cache_dir}", "{cache_dir}",

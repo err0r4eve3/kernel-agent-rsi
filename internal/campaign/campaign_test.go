@@ -212,10 +212,10 @@ func TestCriticalReviewClaimAndStop(t *testing.T) {
 		t.Fatalf("expected NOT_SUPPORTED for exaggerated claim, got %+v err=%v", exag, err)
 	}
 
-	// Honest claim must pass CONFIRMED.
+	// Honest claim must pass CONFIRMED (minimize latency reduction: (100 - 90) / 100 = 10.00%).
 	honest, err := ReviewClaim(ctx, db, ClaimReviewRequest{
-		CampaignID: "c-rev", TargetID: "cand-1", Claim: "Measured 11.1% speedup",
-		ClaimedDeltaPct: 11.11, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		CampaignID: "c-rev", TargetID: "cand-1", Claim: "Measured 10.0% latency reduction",
+		ClaimedDeltaPct: 10.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
 		SealRoot: root, Protocol: proto, Cells: cells,
 	})
 	if err != nil || !honest.Passed || honest.Verdict != "CONFIRMED" {

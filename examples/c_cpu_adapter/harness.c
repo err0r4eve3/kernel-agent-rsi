@@ -105,12 +105,30 @@ int main(int argc, char **argv) {
     if (flush_bytes < 4096) flush_bytes = 4096;
     if (flush_bytes > (32u << 20)) flush_bytes = (32u << 20);
     unsigned char *flush = (unsigned char *)malloc(flush_bytes);
+    double ref_sum = 0.0;
+    int have_ref_sum = 0;
     printf("{\"samples_us\":[");
     for (int s = 0; s < samples; s++) {
+        for (size_t i = 0; i < n; i++) out[i] = NAN;
         memset(flush, s & 0xff, flush_bytes);
         double t0 = now_us();
         kernel_run(a, b, out, n);
         double dt = now_us() - t0;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (isnan(out[i]) || isinf(out[i])) {
+                fprintf(stderr, "bench sample %d produced NaN/Inf\n", s);
+                free(flush); free(a); free(b); free(out);
+                return 1;
+            }
+            sum += (double)out[i];
+        }
+        if (!have_ref_sum) { ref_sum = sum; have_ref_sum = 1; }
+        else if (fabs(sum - ref_sum) > 1e-2 * (1.0 + fabs(ref_sum))) {
+            fprintf(stderr, "bench sample %d output diverged from sample 0\n", s);
+            free(flush); free(a); free(b); free(out);
+            return 1;
+        }
         if (s > 0) printf(",");
         printf("%.3f", dt > 0.001 ? dt : 0.001);
     }

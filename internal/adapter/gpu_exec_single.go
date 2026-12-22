@@ -18,6 +18,7 @@ type singleRun struct {
 	action       string
 	caseID, seed *int
 	refDir       string
+	evalStateDir string
 	refOut       string
 	artifact     string
 	vars         map[string]string
@@ -133,6 +134,11 @@ func (r *singleRun) prepareDirs() (cleanupRefDir bool, err error) {
 		}
 	}
 	r.refDir = refDir
+	// Keep evaluator-owned stamps and oracle output outside candidate-writable workCache.
+	r.evalStateDir = filepath.Join(filepath.Dir(r.workCache), ".karsi-eval-"+filepath.Base(r.workCache))
+	if err := os.MkdirAll(r.evalStateDir, 0o755); err != nil {
+		return cleanupRefDir, err
+	}
 	return cleanupRefDir, nil
 }
 
@@ -182,13 +188,13 @@ func (r *singleRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
-	stampPath := r.artifact + ".karsi-stamp"
+	stampPath := filepath.Join(r.evalStateDir, filepath.Base(r.artifact)+".karsi-stamp")
 	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd, r.buildFP)
-	// Early error returns below leave the lock to process exit (adapter-cmd is short-lived).
 	unlockCompile, lerr := lockFile(r.ctx, r.artifact+".lock")
 	if lerr != nil {
 		return false, lerr
 	}
+	defer unlockCompile()
 	if sig, ok := reusableArtifactSig(r.artifact, stampPath, cKey); ok {
 		r.nativeSig = &sig
 		t := true
@@ -285,7 +291,7 @@ func (r *singleRun) ensureReference() error {
 // binary so timing processes do not re-validate the same binary 2*paired_procs times.
 func (r *singleRun) prepareCheck() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
-	r.checkStamp, r.oraclePath = checkStampPaths(r.workCache, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
+	r.checkStamp, r.oraclePath = checkStampPaths(r.evalStateDir, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
 	r.vars["oracle_out"] = r.oraclePath
 	if !r.spec.RecheckEveryMeasure && (len(r.spec.CheckCmd) > 0 || len(r.spec.SanitizerCmd) > 0) {
 		if _, serr := os.Stat(r.checkStamp); serr == nil {

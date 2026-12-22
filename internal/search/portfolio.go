@@ -95,12 +95,8 @@ func (a *Archive) PortfolioSummary(baselineUs map[int]float64) PortfolioSummary 
 		for _, c := range cases {
 			lat, ok := cand.CaseLatenciesUs[c]
 			if !ok || lat <= 0 {
-				if base, bok := baselineUs[c]; bok && base > 0 {
-					lat = base
-				} else {
-					complete = false
-					break
-				}
+				complete = false
+				break
 			}
 			tot += lat
 		}
@@ -513,6 +509,12 @@ func SynthesizeDispatchRouter(
 	}, nil
 }
 
+func sanitizeHeaderComment(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.ReplaceAll(s, "*/", "* /")
+}
+
 // RenderDispatchHeader generates a standalone, zero-dependency C/C++ header implementing
 // log1p inverse-distance-weighted shape routing with strict out-of-bounds fallback.
 func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs []string) string {
@@ -526,10 +528,14 @@ func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs [
 
 	sb.WriteString("// Variant index mapping:\n")
 	for i, name := range variantIDs {
-		sb.WriteString(fmt.Sprintf("//   %d -> %s\n", i, name))
+		sb.WriteString(fmt.Sprintf("//   %d -> %s\n", i, sanitizeHeaderComment(name)))
 	}
 	if len(featureNames) > 0 {
-		sb.WriteString(fmt.Sprintf("// Input features: [%s]\n", strings.Join(featureNames, ", ")))
+		clean := make([]string, len(featureNames))
+		for i, fn := range featureNames {
+			clean[i] = sanitizeHeaderComment(fn)
+		}
+		sb.WriteString(fmt.Sprintf("// Input features: [%s]\n", strings.Join(clean, ", ")))
 	}
 	sb.WriteByte('\n')
 

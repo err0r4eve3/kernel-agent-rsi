@@ -12,7 +12,7 @@
   "--source",
   "{source}",
   "--cases",
-  "6,10,21,40",
+  "{cases}",
   "--cache-dir",
   "{cache_dir}",
   "--artifact",

@@ -318,8 +318,9 @@ func (t *tuner) promoteWinners() error {
 		cands = cands[:promoteK]
 	}
 	bestGain := math.Inf(-1)
+	nextIdx := len(t.rep.Trials) + 1
 	for i, c := range cands {
-		verified, err := t.eval(1000+i, c.Params, false, t.defaultDev)
+		verified, err := t.eval(nextIdx+i, c.Params, false, t.defaultDev)
 		if err != nil {
 			return err
 		}

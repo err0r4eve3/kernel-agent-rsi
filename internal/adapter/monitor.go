@@ -119,7 +119,7 @@ func ThrottleActive(reason string) bool {
 
 func recordTelemetryExtras(proto map[string]any, tel Telemetry, phase string) {
 	if tel.SMClockMHz != nil {
-		proto["sm_clock_mhz_idle_"+phase] = *tel.SMClockMHz
+		proto["sm_clock_mhz_"+phase] = *tel.SMClockMHz
 	}
 	if tel.TempC != nil {
 		proto["temp_c_"+phase] = *tel.TempC

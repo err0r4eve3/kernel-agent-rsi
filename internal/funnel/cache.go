@@ -7,7 +7,48 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
+
+func atomicLockedWrite(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
 
 // BaselineEntry caches a T1 fast-screen control measurement ONLY (never used for T2).
 type BaselineEntry struct {
@@ -44,14 +85,11 @@ func (c *BaselineCache) Save() error {
 	if c.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(c.path), 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(c.Entries, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.path, append(b, '\n'), 0o644)
+	return atomicLockedWrite(c.path, append(b, '\n'))
 }
 
 func CacheKey(sourceSHA string, caseID int, mode string, seed int, timingMode string, flushBytes int64, envFP string) string {
@@ -92,8 +130,7 @@ func saveUQState(path string, st UQState) {
 	if path == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	if b, err := json.MarshalIndent(st, "", "  "); err == nil {
-		_ = os.WriteFile(path, append(b, '\n'), 0o644)
+		_ = atomicLockedWrite(path, append(b, '\n'))
 	}
 }

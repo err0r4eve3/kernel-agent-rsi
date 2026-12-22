@@ -38,6 +38,8 @@ func (s *screenRun) judge() (Aggregate, error) {
 	rep.Verdicts = vres.Verdicts
 
 	agg := AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
+	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
+	agg = AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
 	// Adaptive T2 top-up: if huge-gain fast path returned INCONCLUSIVE/NOISY, run extra pairs up to max(PairedProcs, 8).
 	if s.fastPathHuge && (agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY") {
 		vres, agg, err = s.topUpT2(opts, vres, agg)
@@ -61,7 +63,7 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 		return vres, agg, nil
 	}
 	extraProcs := targetProcs - effectiveProcs
-	extraSched := BalancedOrder(extraProcs)
+	extraSched := BalancedOrderOffset(extraProcs, len(s.schedule))
 	rep.PromotionStats.T2ProcsSaved = 0
 	rep.PromotionStats.T2ProcsExecuted += len(extraSched)
 	rep.PromotionStats.T2AdaptiveEscalated = true
@@ -71,13 +73,64 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	s.schedule = append(s.schedule, extraSched...)
 	s.buildRows()
 	rep.T2Rows = s.rows
-	vres, err := cfg.Verifier.Verdict(s.rows, opts)
+	// Account for the additional look when topping up from the AdaptiveT2 fast path.
+	topUpOpts := opts
+	if topUpOpts.FWERComparisons <= 0 {
+		topUpOpts.FWERComparisons = 2
+	} else {
+		topUpOpts.FWERComparisons *= 2
+	}
+	vres, err := cfg.Verifier.Verdict(s.rows, topUpOpts)
 	if err != nil {
 		return vres, agg, err
 	}
+	applyOrderBiasGuard(vres.Verdicts, s.schedule, topUpOpts.FloorPct)
 	rep.Verdicts = vres.Verdicts
 	agg = AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
 	return vres, agg, nil
+}
+
+// applyOrderBiasGuard downgrades GAIN/REGRESSION to NOISY when AB pairs and BA pairs
+// show opposing average reductions exceeding floorPct.
+func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorPct float64) {
+	if len(schedule) < 8 || floorPct <= 0 {
+		return
+	}
+	// Classify each pair by whether control ran first (AB: 0,1) or candidate ran first (BA: 1,0).
+	nPairs := len(schedule) / 2
+	pairIsAB := make([]bool, nPairs)
+	for p := 0; p < nPairs; p++ {
+		pairIsAB[p] = schedule[2*p] == 0
+	}
+	for i := range verdicts {
+		v := &verdicts[i]
+		if v.Verdict != "GAIN" && v.Verdict != "REGRESSION" {
+			continue
+		}
+		if len(v.PairReductionsPct) < 4 || len(v.PairReductionsPct) > len(pairIsAB) {
+			continue
+		}
+		var abSum, baSum float64
+		var abN, baN int
+		for p, red := range v.PairReductionsPct {
+			if pairIsAB[p] {
+				abSum += red
+				abN++
+			} else {
+				baSum += red
+				baN++
+			}
+		}
+		if abN < 2 || baN < 2 {
+			continue
+		}
+		abMean := abSum / float64(abN)
+		baMean := baSum / float64(baN)
+		if (abMean > floorPct && baMean < -floorPct) || (abMean < -floorPct && baMean > floorPct) {
+			v.Verdict = "NOISY"
+			v.Reasons = append(v.Reasons, fmt.Sprintf("AB/BA order bias: AB mean %+.2f%% opposes BA mean %+.2f%%", abMean, baMean))
+		}
+	}
 }
 
 // timeExtra appends more timing runs to every case.
@@ -97,12 +150,14 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 	rep := &s.rep
 	rep.Aggregate = &agg
 	hasGain = agg.HasGain
-	hasBad = agg.HasBad || agg.HasRegression || agg.GainPct <= 0
+	hasBad = agg.HasBad || agg.HasNoisy || agg.HasRegression || agg.GainPct <= 0
 	rep.Passed = agg.Pass()
 	if !rep.Passed && agg.HasGain {
 		switch {
 		case agg.HasBad:
 			rep.Reason = "GAIN on some case but another case is INCORRECT or CHECK_MEASUREMENT"
+		case agg.HasNoisy:
+			rep.Reason = "GAIN on some case but another case is NOISY"
 		case agg.HasRegression:
 			rep.Reason = "GAIN on some case but another case REGRESSED"
 		default:

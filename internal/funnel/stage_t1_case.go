@@ -84,11 +84,13 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		}
 		b.us = *res.MedianUs
 		b.nativeSig = res.NativeSignature
-		cache.Entries[key] = BaselineEntry{
-			MedianUs:        b.us,
-			NativeSignature: res.NativeSignature,
-			Correct:         res.Correct,
-			Timestamp:       time.Now().UTC().Format(time.RFC3339),
+		if res.Correct {
+			cache.Entries[key] = BaselineEntry{
+				MedianUs:        b.us,
+				NativeSignature: res.NativeSignature,
+				Correct:         res.Correct,
+				Timestamp:       time.Now().UTC().Format(time.RFC3339),
+			}
 		}
 	}
 	return b, nil
@@ -214,6 +216,9 @@ func (s *screenRun) t1Record(t *t1Loop, caseID int, ctrl t1Baseline, candRes ada
 		} else {
 			t.lastIdenticalSig = *ctrl.nativeSig
 		}
+	}
+	if ctrl.us <= 0 || candUs <= 0 || math.IsNaN(ctrl.us) || math.IsNaN(candUs) {
+		return fmt.Errorf("invalid T1 latency pair for case=%d (ctrl=%v cand=%v)", caseID, ctrl.us, candUs)
 	}
 	logSp := math.Log(ctrl.us / candUs)
 	rep.T1Summary = append(rep.T1Summary, T1CaseResult{

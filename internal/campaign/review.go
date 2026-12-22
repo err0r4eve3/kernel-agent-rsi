@@ -82,6 +82,9 @@ func loadArtifactMetrics(path string) (map[int]CellMetric, error) {
 		}
 		sum := 0.0
 		for _, v := range vals {
+			if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return nil, fmt.Errorf("artifact %q cell %d contains non-positive or non-finite sample %v", path, idx, v)
+			}
 			sum += v
 		}
 		out[idx] = CellMetric{Value: sum / float64(len(vals)), Replicates: len(vals)}

@@ -28,14 +28,15 @@ type Aggregate struct {
 	WorstVerdict  string  `json:"worst_verdict"`
 	HasGain       bool    `json:"has_gain"`
 	HasRegression bool    `json:"has_regression"`
+	HasNoisy      bool    `json:"has_noisy"`
 	HasBad        bool    `json:"has_bad"`
 	CasesTimed    int     `json:"cases_timed"`
 }
 
-// Pass is the promotion rule: at least one significant GAIN, no case REGRESSION, no
-// INCORRECT/CHECK_MEASUREMENT, and a positive weighted total-time reduction.
+// Pass is the promotion rule: at least one significant GAIN, no case REGRESSION, no NOISY,
+// no INCORRECT/CHECK_MEASUREMENT, and a positive weighted total-time reduction.
 func (a Aggregate) Pass() bool {
-	return a.HasGain && !a.HasRegression && !a.HasBad && a.GainPct > 0
+	return a.HasGain && !a.HasRegression && !a.HasNoisy && !a.HasBad && a.GainPct > 0
 }
 
 func caseIDOf(v any) (int, bool) {
@@ -68,6 +69,8 @@ func AggregateVerdicts(verdicts []verify.VerdictResult, weights map[int]float64)
 			agg.HasGain = true
 		case "REGRESSION":
 			agg.HasRegression = true
+		case "NOISY":
+			agg.HasNoisy = true
 		case "INCORRECT", "CHECK_MEASUREMENT":
 			agg.HasBad = true
 		}

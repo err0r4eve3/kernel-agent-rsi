@@ -69,9 +69,14 @@ func ComputePareto(points []CostPoint) ParetoReport {
 		}
 	}
 
-	// Normalized step-function area above speedup=1.0 across [0, total_cost].
+	// Normalized step-function area above speedup=1.0 across [0, max_cost].
 	if len(rep.Frontier) > 0 {
-		maxCost := rep.TotalCostUSD
+		maxCost := rep.Frontier[len(rep.Frontier)-1].TotalCostUSD
+		for _, p := range valid {
+			if p.TotalCostUSD > maxCost {
+				maxCost = p.TotalCostUSD
+			}
+		}
 		if maxCost <= 0 || len(rep.Frontier) == 1 && rep.Frontier[0].TotalCostUSD >= maxCost {
 			lift := rep.BestSpeedup - 1.0
 			if lift < 0 {

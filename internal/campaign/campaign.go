@@ -97,14 +97,23 @@ func EvaluateDecision(
 		}
 		w := c.Weight
 		if w <= 0 {
-			w = 1.0
+			continue
 		}
 		sumW += w
 		sumWLogRatio += w * math.Log(ratio)
 	}
+	if sumW <= 0 {
+		return DecisionEval{Verdict: VerdictInvalid, Reason: "Invalid: total positive cell weight must be > 0"}
+	}
 
-	geomeanRatio := math.Exp(sumWLogRatio / sumW)
-	geomeanDeltaPct := (geomeanRatio - 1.0) * 100.0
+	var geomeanDeltaPct float64
+	if proto.Direction == "maximize" {
+		geomeanRatio := math.Exp(sumWLogRatio / sumW)
+		geomeanDeltaPct = (geomeanRatio - 1.0) * 100.0
+	} else {
+		// Match perCell latency-reduction % units: 100 * (1 - geomean(sub/ref)).
+		geomeanDeltaPct = (1.0 - math.Exp(-sumWLogRatio/sumW)) * 100.0
+	}
 
 	res := DecisionEval{
 		WeightedGeomeanDeltaPct: &geomeanDeltaPct,

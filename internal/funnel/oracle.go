@@ -62,6 +62,32 @@ func cloneCfg(cfg map[string]any) map[string]any {
 	return out
 }
 
+// clampOracleConfig prevents a candidate-writable oracle JSON from loosening tolerances beyond
+// framework defaults when no explicit override config is supplied.
+func clampOracleConfig(raw map[string]any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	defaults := map[string]float64{
+		"median_atol":        1e-3,
+		"p99_atol":           1e-2,
+		"max_atol":           5e-2,
+		"max_norm_ratio_err": 1e-2,
+		"max_kl":             1e-2,
+		"max_error_ratio":    10.0,
+	}
+	out := cloneCfg(raw)
+	for k, capVal := range defaults {
+		if v, ok := out[k].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > capVal) {
+			out[k] = capVal
+		}
+	}
+	if v, ok := out["min_cosine"].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v < 0.999 || v > 1.0) {
+		out["min_cosine"] = 0.999
+	}
+	return out
+}
+
 func validateFiniteOutput(raw []*float64) ([]float64, int) {
 	out := make([]float64, len(raw))
 	bad := 0
@@ -233,6 +259,12 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 			map[string]any{"name": "zero_output", "legal": false, "output": zero},
 			map[string]any{"name": "scale_2x", "legal": false, "output": scale2},
 		)
+	} else {
+		ones := make([]float64, len(expected))
+		for i := range ones {
+			ones[i] = 1.0
+		}
+		variants = append(variants, map[string]any{"name": "all_ones", "legal": false, "output": ones})
 	}
 	if addBiasMutant {
 		variants = append(variants, map[string]any{"name": "directional_ulp_bias", "legal": false, "output": biasMutant})
@@ -300,7 +332,7 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 		return res, fmt.Errorf("oracle sample needs equal-length expected/output, got %d/%d", len(s.Expected), len(s.Output))
 	}
 	res.Points = len(s.Expected)
-	cfg := s.Config
+	cfg := clampOracleConfig(s.Config)
 	if override != nil {
 		cfg = override
 	}

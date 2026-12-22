@@ -46,6 +46,7 @@ def parse_args():
     ap.add_argument("--source")
     ap.add_argument("--case", type=int, default=1)
     ap.add_argument("--cases", default="")
+    ap.add_argument("--mode", default="public")
     ap.add_argument("--seed", type=int, default=20260101)
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--artifact", default="")
@@ -257,6 +258,10 @@ def cmd_reference(defn):
 def compare(name, got, want):
     if got.shape != want.shape:
         return f"{name}: shape {tuple(got.shape)} != {tuple(want.shape)}"
+    if got.dtype != want.dtype:
+        return f"{name}: dtype {got.dtype} != {want.dtype}"
+    if got.device.type != DEVICE:
+        return f"{name}: device {got.device} != {DEVICE}"
     g = got.detach().float().cpu()
     w = want.float()
     both_inf = torch.isinf(g) & torch.isinf(w) & (torch.sign(g) == torch.sign(w))
@@ -289,9 +294,16 @@ def sample_oracle_pair(ref_t, out_t):
     return e_s, g_s
 
 
+def _load_ref(path):
+    try:
+        return torch.load(path, weights_only=True)
+    except TypeError:
+        return torch.load(path)
+
+
 def cmd_check(defn):
     wl = load_workload(ARGS.case)
-    ref = torch.load(ARGS.ref)
+    ref = _load_ref(ARGS.ref)
     inputs, fresh = build_inputs(defn, wl, ARGS.seed)
     big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
     sums_before = {k: checksum(inputs[k]) for k in big}
@@ -332,6 +344,16 @@ def cmd_check(defn):
         die("check failed: " + " | ".join(errors))
 
 
+def _bench_output_sig(res, defn):
+    outs = as_tuple(res, defn)
+    if not outs:
+        return 0.0
+    t = outs[0].detach().float().cpu()
+    if not bool(torch.isfinite(t).all()):
+        return float("nan")
+    return float(t.sum().item())
+
+
 def cmd_bench(defn):
     wl = load_workload(ARGS.case)
     inputs, fresh = build_inputs(defn, wl, ARGS.seed)
@@ -342,8 +364,11 @@ def cmd_bench(defn):
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
     samples = []
     with torch.no_grad():
-        for _ in range(3):  # warm-up (JIT already done by compile)
-            fn(**inputs)
+        warm_sig = None
+        for wi in range(3):  # warm-up (JIT already done by compile)
+            res = fn(**inputs)
+            if wi == 0:
+                warm_sig = _bench_output_sig(res, defn)
         _SYNC()
         for s in range(ARGS.samples):
             src = set_a if s % 2 == 0 else set_b
@@ -352,10 +377,15 @@ def cmd_bench(defn):
             flush.zero_()
             _SYNC()
             _RECORD(e0)
-            fn(**inputs)
+            res = fn(**inputs)
+            _SYNC()
             _RECORD(e1)
             _EV_SYNC(e1)
             samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+            if s == ARGS.samples - 1 and (s % 2 == 0) and warm_sig is not None:
+                last_sig = _bench_output_sig(res, defn)
+                if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
+                    die(f"bench output diverged from warmup: warmup={warm_sig:.6g} last={last_sig:.6g}")
     print(json.dumps({"samples_us": samples, "pre_call_flushes": len(samples)}))
 
 
@@ -391,6 +421,7 @@ def cmd_profile(defn):
         for _ in range(20):
             _RECORD(e0)
             fn(**inputs)
+            _SYNC()
             _RECORD(e1)
             _EV_SYNC(e1)
             times.append(float(_ELAPSED(e0, e1)) * 1000.0)
@@ -587,6 +618,7 @@ def cmd_resident(defn):
                     _SYNC()
                     _RECORD(e0)
                     fn(**inputs)
+                    _SYNC()
                     _RECORD(e1)
                     _EV_SYNC(e1)
                     times.append(float(_ELAPSED(e0, e1)) * 1000.0)
@@ -645,8 +677,8 @@ def cmd_check_multi(defn):
     for case in cases:
         case_seed = ARGS.seed + case
         wl = load_workload(case)
-        ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_public_seed_{case_seed}.bin")
-        ref = torch.load(ref_path)
+        ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{case_seed}.bin")
+        ref = _load_ref(ref_path)
         inputs, fresh = build_inputs(defn, wl, case_seed)
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
         sums_before = {k: checksum(inputs[k]) for k in big}
@@ -711,6 +743,7 @@ def cmd_bench_multi(defn):
                 _SYNC()
                 _RECORD(e0)
                 fn(**inputs)
+                _SYNC()
                 _RECORD(e1)
                 _EV_SYNC(e1)
                 samples.append(float(_ELAPSED(e0, e1)) * 1000.0)

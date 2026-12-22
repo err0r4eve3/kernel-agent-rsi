@@ -104,18 +104,41 @@ int main(int argc, char **argv) {
     cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     launch_kernel(da, db, dout, n, 0); /* warm-up launch outside timing */
     cudaDeviceSynchronize();
+    float *hcheck = (float *)malloc(n * sizeof(float));
+    float *hpoison = (float *)malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) hpoison[i] = NAN;
+    cudaMemcpy(hcheck, dout, n * sizeof(float), cudaMemcpyDeviceToHost);
+    double warm_sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        if (isnan(hcheck[i]) || isinf(hcheck[i])) { fprintf(stderr, "bench warmup produced NaN/Inf\n"); return 1; }
+        warm_sum += (double)hcheck[i];
+    }
     printf("{\"samples_us\":[");
     for (int s = 0; s < samples; s++) {
+        cudaMemcpy(dout, hpoison, n * sizeof(float), cudaMemcpyHostToDevice); /* re-poison before every sample */
         cudaMemset(dflush, s & 0xff, flush_bytes);
+        cudaDeviceSynchronize();
         cudaEventRecord(ev0);
         launch_kernel(da, db, dout, n, 0);
+        cudaDeviceSynchronize();
         cudaEventRecord(ev1);
         cudaEventSynchronize(ev1);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, ev0, ev1);
+        cudaMemcpy(hcheck, dout, n * sizeof(float), cudaMemcpyDeviceToHost);
+        double sample_sum = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (isnan(hcheck[i]) || isinf(hcheck[i])) { fprintf(stderr, "bench sample %d produced NaN/Inf\n", s); return 1; }
+            sample_sum += (double)hcheck[i];
+        }
+        if (fabs(sample_sum - warm_sum) > 1e-2 * (1.0 + fabs(warm_sum))) {
+            fprintf(stderr, "bench sample %d output diverged from warmup\n", s);
+            return 1;
+        }
         if (s > 0) printf(",");
         printf("%.3f", ms * 1000.0f);
     }
     printf("],\"pre_call_flushes\":%d}\n", samples);
+    free(hcheck); free(hpoison);
     return 0;
 }

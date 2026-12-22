@@ -99,6 +99,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
 		r.demote(ctx, best)
+		r.arch.RebuildPerCaseBest()
 	}
 	return nil
 }

@@ -11,12 +11,21 @@ func BalancedOrder(procs int) []int {
 	if procs < 2 {
 		procs = 2
 	}
+	return BalancedOrderOffset(procs, 0)
+}
+
+// BalancedOrderOffset continues the ABBA/BAAB schedule starting from `offset` individual runs
+// so topped-up schedules preserve 50/50 AB vs BA balance.
+func BalancedOrderOffset(procs, offset int) []int {
+	if procs <= 0 {
+		return nil
+	}
 	pat := []int{0, 1, 1, 0, 1, 0, 0, 1}
 	out := make([]int, 0, 2*procs)
-	for len(out) < 2*procs {
-		out = append(out, pat...)
+	for i := 0; i < 2*procs; i++ {
+		out = append(out, pat[(offset+i)%len(pat)])
 	}
-	return out[:2*procs]
+	return out
 }
 
 // benchmarkT2 is the fresh process-isolated ABBA/BAAB paired benchmark (no cached baseline).

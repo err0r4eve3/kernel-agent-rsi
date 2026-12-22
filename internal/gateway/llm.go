@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -12,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -55,19 +58,19 @@ type RoleProfile struct {
 	ThinkingMode       ThinkingMode      `json:"thinking_mode,omitempty"`
 	MaxTokens          int               `json:"max_tokens,omitempty"`
 	Temperature        *float64          `json:"temperature,omitempty"`
-	ThinkingCharCap    int               `json:"thinking_char_cap,omitempty"`   // abort runaway reasoning > cap
-	RepetitionWindow   int               `json:"repetition_window,omitempty"`   // sliding repetition check width
-	Concurrency        int               `json:"concurrency,omitempty"`         // per-(baseURL, model) semaphore limit, default 1
-	Stream             bool              `json:"stream,omitempty"`              // SSE streaming with sliding ChunkTimeout
-	ChunkTimeout       time.Duration     `json:"chunk_timeout,omitempty"`       // sliding idle timeout per chunk
-	Timeout            time.Duration     `json:"timeout,omitempty"`             // hard ceiling per request
-	MaxRetries         int               `json:"max_retries,omitempty"`         // transient 429/502/503/504/network retries (default 2)
+	ThinkingCharCap    int               `json:"thinking_char_cap,omitempty"` // abort runaway reasoning > cap
+	RepetitionWindow   int               `json:"repetition_window,omitempty"` // sliding repetition check width
+	Concurrency        int               `json:"concurrency,omitempty"`       // per-(baseURL, model) semaphore limit, default 1
+	Stream             bool              `json:"stream,omitempty"`            // SSE streaming with sliding ChunkTimeout
+	ChunkTimeout       time.Duration     `json:"chunk_timeout,omitempty"`     // sliding idle timeout per chunk
+	Timeout            time.Duration     `json:"timeout,omitempty"`           // hard ceiling per request
+	MaxRetries         int               `json:"max_retries,omitempty"`       // transient 429/502/503/504/network retries (default 2)
 	ResponseFormatJSON bool              `json:"response_format_json,omitempty"`
 	ResponseSchema     map[string]any    `json:"response_schema,omitempty"`
-	GuidedJSON         bool              `json:"guided_json,omitempty"` // fallback to vLLM/SGLang guided_json when json_schema rejected
-	SessionHeader      string            `json:"session_header,omitempty"`      // e.g. x-opencode-session
-	StickySessionID    string            `json:"sticky_session_id,omitempty"`   // preserves APC prefix cache
-	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`       // values never logged
+	GuidedJSON         bool              `json:"guided_json,omitempty"`       // fallback to vLLM/SGLang guided_json when json_schema rejected
+	SessionHeader      string            `json:"session_header,omitempty"`    // e.g. x-opencode-session
+	StickySessionID    string            `json:"sticky_session_id,omitempty"` // preserves APC prefix cache
+	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`     // values never logged
 	ExtraBody          map[string]any    `json:"extra_body,omitempty"`
 	FallbackRole       string            `json:"fallback_role,omitempty"`
 }
@@ -198,6 +201,13 @@ type LLMUsage struct {
 	ReasoningTokens  int `json:"reasoning_tokens"`
 }
 
+func (u *LLMUsage) add(o LLMUsage) {
+	u.PromptTokens += o.PromptTokens
+	u.CachedTokens += o.CachedTokens
+	u.CompletionTokens += o.CompletionTokens
+	u.ReasoningTokens += o.ReasoningTokens
+}
+
 // ChatRequest is the unified L2 request sent to any logical role.
 type ChatRequest struct {
 	Role               string           `json:"role"`
@@ -299,10 +309,11 @@ type LLMClient struct {
 	Caps       *CapabilityCache
 	HTTPClient *http.Client
 
-	mu       sync.Mutex
-	sems     map[string]chan struct{}
-	history  []CallTelemetry
-	maxHist  int
+	mu      sync.Mutex
+	sems    map[string]chan struct{}
+	history []CallTelemetry
+	maxHist int
+	sleep   func(context.Context, time.Duration) error // test seam; nil waits on a timer
 }
 
 // NewLLMClient creates an LLMClient with the given role profiles.
@@ -383,6 +394,7 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, er
 		if fb, exists := c.Roles[profile.FallbackRole]; exists {
 			fbResp, fbErr := c.chatWithProfile(ctx, fb, req, true)
 			if fbErr == nil {
+				fbResp.Usage.add(resp.Usage)
 				fbResp.UsedFallback = true
 				return fbResp, nil
 			}
@@ -412,15 +424,16 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 		if rerr == nil {
 			retryResp.RetriedWithoutThinking = true
 			retryResp.StrippedParams = append(resp.StrippedParams, retryResp.StrippedParams...)
-			retryResp.Usage.PromptTokens += resp.Usage.PromptTokens
-			retryResp.Usage.CachedTokens += resp.Usage.CachedTokens
-			retryResp.Usage.CompletionTokens += resp.Usage.CompletionTokens
-			retryResp.Usage.ReasoningTokens += resp.Usage.ReasoningTokens
+			retryResp.Usage.add(resp.Usage)
 			retryResp.TotalMs += resp.TotalMs
 			if retryResp.TotalMs > 0 && retryResp.Usage.CompletionTokens > 0 {
 				retryResp.TokensPerSec = math.Round((float64(retryResp.Usage.CompletionTokens)/(float64(retryResp.TotalMs)/1000.0))*100) / 100
 			}
 			return retryResp, nil
+		}
+		resp.Usage.add(retryResp.Usage)
+		if ctx.Err() != nil {
+			return ChatResponse{Role: resp.Role, Model: resp.Model, ThinkingMode: resp.ThinkingMode, Usage: resp.Usage}, ctx.Err()
 		}
 		if resp.AbortedReason == "" {
 			resp.AbortedReason = "length_starved"
@@ -700,8 +713,9 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 		maxRetries = 2
 	}
 	var stripped []string
+	var spent LLMUsage // tokens consumed by attempts that did not produce a complete response
 	transientAttempt := 0
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt := 0; attempt < 6+maxRetries; attempt++ {
 		payload := c.buildPayload(profile, req, mode, stream)
 		body, merr := json.Marshal(payload)
 		if merr != nil {
@@ -709,6 +723,7 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 		}
 		resp, status, errBody, callErr := c.doHTTP(ctx, profile, base, apiKey, body, stream, mode)
 		if callErr == nil {
+			resp.Usage.add(spent)
 			resp.StrippedParams = stripped
 			resp.ConstrainedMode = payloadConstrainedMode(payload)
 			c.recordTelemetry(CallTelemetry{
@@ -725,6 +740,8 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			})
 			return resp, nil
 		}
+		spent.add(resp.Usage)
+		failed := ChatResponse{Role: profile.Name, Model: profile.Model, ThinkingMode: mode, Usage: spent}
 		if status == http.StatusBadRequest {
 			badParam := detectRejectedParam(errBody, payload)
 			if badParam != "" {
@@ -736,14 +753,15 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 				continue
 			}
 		}
-		retryable := (status == http.StatusTooManyRequests || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout || status == 0) && ctx.Err() == nil
-		if retryable && transientAttempt < maxRetries {
-			backoff := time.Duration(100*(1<<transientAttempt))*time.Millisecond + time.Duration(rand.Intn(80))*time.Millisecond
+		var ce *callError
+		if errors.As(callErr, &ce) && ce.retryable && ctx.Err() == nil && transientAttempt < maxRetries {
+			delay := ce.retryAfter
+			if !ce.hasRetryAfter {
+				delay = time.Duration(100*(1<<min(transientAttempt, 10)))*time.Millisecond + time.Duration(rand.Intn(80))*time.Millisecond
+			}
 			transientAttempt++
-			select {
-			case <-ctx.Done():
-				return ChatResponse{}, ctx.Err()
-			case <-time.After(backoff):
+			if err := c.wait(ctx, min(delay, maxRetryWait)); err != nil {
+				return failed, err
 			}
 			continue
 		}
@@ -753,11 +771,102 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			ThinkingMode:   mode,
 			Status:         status,
 			StrippedParams: stripped,
+			Usage:          spent,
 			Error:          callErr.Error(),
 		})
-		return ChatResponse{}, callErr
+		if ctx.Err() != nil {
+			return failed, ctx.Err()
+		}
+		return failed, callErr
 	}
-	return ChatResponse{}, fmt.Errorf("exceeded HTTP retry budget for role %q", profile.Name)
+	return ChatResponse{Role: profile.Name, Model: profile.Model, ThinkingMode: mode, Usage: spent},
+		fmt.Errorf("exceeded HTTP retry budget for role %q", profile.Name)
+}
+
+// maxRetryWait caps both Retry-After and exponential backoff.
+const maxRetryWait = 120 * time.Second
+
+// callError is a failed attempt together with whether and when it may be retried.
+type callError struct {
+	err           error
+	retryable     bool
+	retryAfter    time.Duration
+	hasRetryAfter bool
+}
+
+func (e *callError) Error() string { return e.err.Error() }
+func (e *callError) Unwrap() error { return e.err }
+
+func retryableStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
+		return true
+	}
+	return false
+}
+
+// parseRetryAfter reads delta-seconds or an HTTP date, clamped to [0, maxRetryWait].
+func parseRetryAfter(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil && secs >= 0 {
+		return time.Duration(min(secs, int64(maxRetryWait/time.Second))) * time.Second, true
+	}
+	if at, err := http.ParseTime(v); err == nil {
+		return min(max(time.Until(at), 0), maxRetryWait), true
+	}
+	return 0, false
+}
+
+// sameHostRedirects keeps prompts and credentials on the configured endpoint: a redirect
+// to another host, or from https to http, is returned as the response instead of followed.
+func sameHostRedirects(hc *http.Client) *http.Client {
+	cp := *hc
+	prev := cp.CheckRedirect
+	cp.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		first := via[0].URL
+		if !strings.EqualFold(r.URL.Host, first.Host) || (first.Scheme == "https" && r.URL.Scheme != "https") {
+			return http.ErrUseLastResponse
+		}
+		if prev != nil {
+			return prev(r, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cp
+}
+
+// timerResetReader restarts the idle timer on every chunk received.
+type timerResetReader struct {
+	r     io.Reader
+	timer *time.Timer
+	d     time.Duration
+}
+
+func (t timerResetReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 && t.timer != nil {
+		t.timer.Reset(t.d)
+	}
+	return n, err
+}
+
+// wait blocks for d or until ctx is done.
+func (c *LLMClient) wait(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // NewEndpointProbe adapts a gateway role's configuration, stripped capabilities,
@@ -831,8 +940,20 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 	if chunkTimeout <= 0 {
 		chunkTimeout = 120 * time.Second
 	}
-	idleTimer := time.AfterFunc(chunkTimeout, func() { cancel() })
-	defer idleTimer.Stop()
+	// The idle timer applies to streamed calls only; non-stream calls are bounded by Timeout.
+	var idleTimer *time.Timer
+	var idled atomic.Bool
+	if stream {
+		idleTimer = time.AfterFunc(chunkTimeout, func() { idled.Store(true); cancel() })
+		defer idleTimer.Stop()
+	}
+	transportErr := func(err error) error {
+		if idled.Load() {
+			// %v, not %w: an idle timeout must not look like a caller cancellation.
+			err = fmt.Errorf("LLM stream idle for %s: %v", chunkTimeout, err)
+		}
+		return &callError{err: err, retryable: true}
+	}
 
 	endpoint := base + "/chat/completions"
 	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -858,16 +979,23 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		hc = http.DefaultClient
 	}
 	start := time.Now()
-	hresp, err := hc.Do(hreq)
+	hresp, err := sameHostRedirects(hc).Do(hreq)
 	if err != nil {
-		return ChatResponse{}, 0, "", err
+		return ChatResponse{}, 0, "", transportErr(err)
 	}
 	defer hresp.Body.Close()
 
 	if hresp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(hresp.Body, 4096))
 		errText := strings.TrimSpace(string(rawErr))
-		return ChatResponse{}, hresp.StatusCode, errText, fmt.Errorf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText, 240))
+		ce := &callError{
+			err:       fmt.Errorf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText, 240)),
+			retryable: retryableStatus(hresp.StatusCode),
+		}
+		if hresp.StatusCode == http.StatusTooManyRequests || hresp.StatusCode == http.StatusServiceUnavailable {
+			ce.retryAfter, ce.hasRetryAfter = parseRetryAfter(hresp.Header.Get("Retry-After"))
+		}
+		return ChatResponse{}, hresp.StatusCode, errText, ce
 	}
 
 	out := ChatResponse{
@@ -886,6 +1014,8 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			repWin = 80
 		}
 
+		var sawDone bool
+		var streamErr string
 		processLine := func(line string) bool {
 			line = strings.TrimSpace(line)
 			if !strings.HasPrefix(line, "data:") {
@@ -893,9 +1023,11 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "" || data == "[DONE]" {
+				sawDone = sawDone || data == "[DONE]"
 				return data == "[DONE]"
 			}
 			var chunk struct {
+				Error   json.RawMessage `json:"error"`
 				Choices []struct {
 					FinishReason string `json:"finish_reason"`
 					Delta        struct {
@@ -926,6 +1058,10 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			}
 			if jerr := json.Unmarshal([]byte(data), &chunk); jerr != nil {
 				return false
+			}
+			if hasJSONError(chunk.Error) {
+				streamErr = clipErr(string(chunk.Error), 240)
+				return true
 			}
 			if chunk.Usage.PromptTokens > 0 {
 				out.Usage.PromptTokens = chunk.Usage.PromptTokens
@@ -977,6 +1113,7 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			return false
 		}
 
+		var readErr error
 		done := false
 		for !done {
 			n, rerr := hresp.Body.Read(tmp)
@@ -1011,8 +1148,29 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 				if rerr == io.EOF && len(buf) > 0 {
 					processLine(string(buf))
 				}
+				if rerr != io.EOF {
+					readErr = rerr
+				}
 				break
 			}
+		}
+		// A deliberate abort keeps its partial output; anything else must have been completed
+		// by [DONE] or a finish_reason (compatible servers may send only one of them).
+		if out.AbortedReason == "" && (streamErr != "" || (!sawDone && out.FinishReason == "")) {
+			spent := ChatResponse{Usage: out.Usage}
+			if ctx.Err() != nil {
+				return spent, hresp.StatusCode, "", ctx.Err()
+			}
+			var cause error
+			switch {
+			case streamErr != "":
+				cause = fmt.Errorf("LLM stream error event: %s", streamErr)
+			case readErr != nil:
+				cause = fmt.Errorf("LLM stream ended before completion: %w", readErr)
+			default:
+				cause = errors.New("LLM stream ended before completion: connection closed without [DONE] or finish_reason")
+			}
+			return spent, hresp.StatusCode, "", transportErr(cause)
 		}
 		out.Content = cBuf.String()
 		out.Reasoning = rBuf.String()
@@ -1030,11 +1188,15 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			}
 		}
 	} else {
-		raw, rerr := io.ReadAll(hresp.Body)
+		raw, rerr := io.ReadAll(timerResetReader{hresp.Body, idleTimer, chunkTimeout})
 		if rerr != nil {
-			return ChatResponse{}, hresp.StatusCode, "", rerr
+			if ctx.Err() != nil {
+				return ChatResponse{}, hresp.StatusCode, "", ctx.Err()
+			}
+			return ChatResponse{}, hresp.StatusCode, "", transportErr(rerr)
 		}
 		var parsed struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Message      struct {
@@ -1057,6 +1219,12 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return ChatResponse{}, hresp.StatusCode, "", fmt.Errorf("invalid LLM gateway JSON: %w", err)
+		}
+		if len(parsed.Choices) == 0 && hasJSONError(parsed.Error) {
+			return ChatResponse{}, hresp.StatusCode, "", &callError{
+				err:       fmt.Errorf("LLM gateway error: %s", clipErr(string(parsed.Error), 240)),
+				retryable: true,
+			}
 		}
 		out.TTFTMs = time.Since(start).Milliseconds()
 		out.Usage.PromptTokens = parsed.Usage.PromptTokens
@@ -1085,6 +1253,11 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		out.TokensPerSec = math.Round((float64(comp)/(float64(out.TotalMs)/1000.0))*100) / 100
 	}
 	return out, hresp.StatusCode, "", nil
+}
+
+func hasJSONError(raw json.RawMessage) bool {
+	s := string(raw)
+	return s != "" && s != "null" && s != `""`
 }
 
 // detectRepetition returns true when a >=32-byte substring repeats >=4 times inside

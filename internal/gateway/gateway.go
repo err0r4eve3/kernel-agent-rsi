@@ -33,6 +33,9 @@ type EgressRule struct {
 	// credentials elsewhere: a client-supplied X-Karsi-Upstream must itself match the rule.
 	Upstream       string            `json:"upstream,omitempty"`
 	ReplaceHeaders []HeaderInjection `json:"replace_headers,omitempty"`
+	// AllowHTTP lets a client-supplied X-Karsi-Upstream use cleartext http for this rule.
+	// It never permits downgrading an https Upstream.
+	AllowHTTP bool `json:"allow_http,omitempty"`
 }
 
 // AuditEvent records redacted egress decisions.
@@ -115,7 +118,13 @@ type Config struct {
 	DefaultUpstream  string // optional upstream when X-Karsi-Upstream is absent; used only when exactly one rule exists
 	PlaceholderToken string // inbound credential headers must equal Prefix+PlaceholderToken; random when empty
 	Client           *http.Client
+	// ResponseHeaderTimeout bounds the wait for upstream response headers (default 30m).
+	// Bodies have no time limit: they end when the request context is canceled.
+	ResponseHeaderTimeout time.Duration
 }
+
+// Slow models answer non-stream requests only after generating the whole reply.
+const defaultResponseHeaderTimeout = 30 * time.Minute
 
 // Gateway listens on 127.0.0.1:0, blocks non-allowlisted hosts with 403, and injects
 // real credentials on authorized egress requests outside the agent sandbox.
@@ -143,7 +152,14 @@ func Start(cfg Config) (*Gateway, error) {
 		}
 		cfg.PlaceholderToken = "karsi-ph-" + hex.EncodeToString(buf)
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	// No overall client timeout: it would cut long streams. Dialing and response headers are
+	// bounded, and the body lives as long as the inbound request context.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
+	if transport.ResponseHeaderTimeout <= 0 {
+		transport.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	client := &http.Client{Transport: transport}
 	if cfg.Client != nil {
 		c := *cfg.Client
 		client = &c
@@ -260,8 +276,37 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-	g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: resp.StatusCode, Injected: injected})
+	ev := AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: resp.StatusCode, Injected: injected}
+	if err := forwardBody(w, resp.Body); err != nil {
+		ev.Reason = "upstream body failed: " + redactErr(err)
+		g.record(ev)
+		// Abort the connection so the client cannot mistake a truncated body for a complete one.
+		panic(http.ErrAbortHandler)
+	}
+	g.record(ev)
+}
+
+// forwardBody copies src to w, flushing each chunk. It returns only upstream read errors;
+// a failed write means the client is gone and there is nobody left to tell.
+func forwardBody(w http.ResponseWriter, src io.Reader) error {
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return nil
+			}
+			_ = rc.Flush()
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // route picks the egress rule and upstream. Credentials only ever go to (a) the
@@ -279,6 +324,9 @@ func (g *Gateway) route(r *http.Request) (*EgressRule, *url.URL, string, int, st
 		rule := g.matchRule(upURL.Host)
 		if rule == nil {
 			return nil, nil, upURL.Host, http.StatusForbidden, "host not in gateway allowlist"
+		}
+		if msg := g.clientUpstreamViolation(rule, upURL); msg != "" {
+			return nil, nil, upURL.Host, http.StatusForbidden, msg
 		}
 		return rule, upURL, upURL.Host, 0, ""
 	}
@@ -309,6 +357,53 @@ func (g *Gateway) route(r *http.Request) (*EgressRule, *url.URL, string, int, st
 	default:
 		return rule, &url.URL{Scheme: "https", Host: logical}, logical, 0, ""
 	}
+}
+
+// clientUpstreamViolation keeps a client-chosen upstream from weakening the operator's
+// transport choice: no https-to-http downgrade and no port other than the rule's Upstream.
+func (g *Gateway) clientUpstreamViolation(rule *EgressRule, up *url.URL) string {
+	if up.Scheme != "http" && up.Scheme != "https" {
+		return "client upstream must use http or https"
+	}
+	if rule.Upstream != "" {
+		ru, err := url.Parse(rule.Upstream)
+		if err != nil {
+			return "invalid rule upstream"
+		}
+		if effectivePort(up) != effectivePort(ru) {
+			return "client upstream port differs from the rule upstream"
+		}
+		if up.Scheme == "https" {
+			return ""
+		}
+		if ru.Scheme != "http" {
+			return "client upstream may not downgrade the rule upstream to http"
+		}
+		if !strings.EqualFold(up.Hostname(), ru.Hostname()) && !rule.AllowHTTP {
+			return "cleartext http is not allowed for this host"
+		}
+		return ""
+	}
+	if up.Scheme == "https" || rule.AllowHTTP {
+		return ""
+	}
+	if len(g.cfg.Rules) == 1 {
+		if d, err := url.Parse(g.cfg.DefaultUpstream); err == nil && d.Scheme == "http" &&
+			strings.EqualFold(d.Hostname(), up.Hostname()) && effectivePort(d) == effectivePort(up) {
+			return ""
+		}
+	}
+	return "cleartext http requires allow_http on the rule"
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "http" {
+		return "80"
+	}
+	return "443"
 }
 
 // redactErr drops the request URL (which may carry query-string secrets) from client errors.

@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -65,7 +66,7 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `karsi-relay: human relay between an intranet weak model and an external strong model
 
-  serve    local web console (digest, paste reply, queue)      --addr 127.0.0.1:8765
+  serve    local web console (digest, paste reply, queue)      --addr 127.0.0.1:8765 [--allow-host NAME]
   digest   print the redacted consult package for the external model
   ingest   parse an advisor reply from stdin (or --file) into queued cards
   queue    list cards
@@ -123,14 +124,30 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	c := commonFlags(fs)
 	addr := fs.String("addr", "127.0.0.1:8765", "listen address (keep it on loopback: no authentication)")
+	allow := fs.String("allow-host", "", "comma-separated extra host names or IPs browsers may use to reach the console")
 	_ = fs.Parse(args)
 	in, err := c.digestInput()
 	if err != nil {
 		return err
 	}
-	srv := &relay.Server{Digest: in, SummaryPath: c.summary}
+	srv := &relay.Server{Digest: in, SummaryPath: c.summary, AllowedHosts: allowedHosts(*addr, *allow)}
 	fmt.Fprintf(os.Stderr, "karsi-relay console: http://%s\n", *addr)
 	return (&http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}).ListenAndServe()
+}
+
+// allowedHosts lists the listen host (when it names one) and the operator's --allow-host values.
+// A wildcard listen address names no host, so remote access then needs --allow-host.
+func allowedHosts(addr, allow string) []string {
+	var out []string
+	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" && host != "0.0.0.0" && host != "::" {
+		out = append(out, host)
+	}
+	for _, h := range strings.Split(allow, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func cmdDigest(args []string) error {

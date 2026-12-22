@@ -166,6 +166,25 @@ func (q Queue) Reserve(repair bool) (*Card, error) {
 	return picked, err
 }
 
+// Release refunds the attempt Reserve counted when the model call itself failed, so an
+// outage cannot use up a card that was never tried. Cards closed meanwhile are left alone.
+func (q Queue) Release(id string) error {
+	return q.Update(func(all *[]Card, _ *int) error {
+		for i := range *all {
+			c := &(*all)[i]
+			if c.ID != id || c.Attempts <= 0 || (c.Status != StatusActive && c.Status != StatusTried) {
+				continue
+			}
+			c.Attempts--
+			c.Status = StatusActive
+			if c.Attempts == 0 {
+				c.Status = StatusPending
+			}
+		}
+		return nil
+	})
+}
+
 // SetStatus changes one card's status (e.g. skip). Returns an error for unknown IDs.
 func (q Queue) SetStatus(id, status string) error {
 	return q.Update(func(all *[]Card, _ *int) error {

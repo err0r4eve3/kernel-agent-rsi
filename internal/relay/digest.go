@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -55,8 +56,16 @@ func LoadSummary(path string) (summaryView, error) {
 }
 
 // Sync folds evaluated candidates into their cards and closes cards whose budget is spent.
-// It returns the number of cards whose result changed.
+// A card without evaluated candidates in the summary keeps its status. It returns the number
+// of cards whose result changed.
 func (q Queue) Sync(summaryPath string) (int, error) {
+	// LoadSummary tolerates a missing file for the digest; syncing needs real results.
+	if summaryPath == "" {
+		return 0, errors.New("sync: no optimize summary configured (pass --summary)")
+	}
+	if _, err := os.Stat(summaryPath); err != nil {
+		return 0, fmt.Errorf("sync: optimize summary: %w", err)
+	}
 	s, err := LoadSummary(summaryPath)
 	if err != nil {
 		return 0, err
@@ -89,10 +98,6 @@ func (q Queue) Sync(summaryPath string) (int, error) {
 			c := &(*all)[i]
 			r := agg[c.ID]
 			if r == nil {
-				if c.Status == StatusTried {
-					c.Status = StatusNoGain
-					changed++
-				}
 				continue
 			}
 			c.Result = r

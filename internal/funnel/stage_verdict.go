@@ -3,7 +3,6 @@ package funnel
 import (
 	"fmt"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -53,7 +52,7 @@ func (s *screenRun) judge() (Aggregate, error) {
 // topUpT2 runs extra pairs up to max(PairedProcs, 8) when the huge-gain fast path was inconclusive.
 func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate) (verify.VerdictResponse, Aggregate, error) {
 	cfg, rep := &s.cfg, &s.rep
-	rows, effectiveProcs := s.rows, s.effectiveProcs
+	effectiveProcs := s.effectiveProcs
 	targetProcs := cfg.PairedProcs
 	if targetProcs < 8 {
 		targetProcs = 8
@@ -66,15 +65,13 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	rep.PromotionStats.T2ProcsSaved = 0
 	rep.PromotionStats.T2ProcsExecuted += len(extraSched)
 	rep.PromotionStats.T2AdaptiveEscalated = true
-	topUp := s.topUpPerCase
-	if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
-		topUp = s.topUpMultiCase
-	}
-	err := topUp(extraSched)
-	if err != nil {
+	if err := s.timeExtra(extraSched); err != nil {
 		return vres, agg, err
 	}
-	vres, err = cfg.Verifier.Verdict(rows, opts)
+	s.schedule = append(s.schedule, extraSched...)
+	s.buildRows()
+	rep.T2Rows = s.rows
+	vres, err := cfg.Verifier.Verdict(s.rows, opts)
 	if err != nil {
 		return vres, agg, err
 	}
@@ -83,80 +80,14 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	return vres, agg, nil
 }
 
-func (s *screenRun) topUpMultiCase(extraSched []int) error {
-	cfg, rep := &s.cfg, &s.rep
-	sources, rows, cacheRoot := s.sources(), s.rows, s.cacheRoot
-	var extraMulti [2][]map[int]adapter.MeasureResult
-	for _, side := range extraSched {
-		rep.AdapterCalls++
-		mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
-			SourcePath:  sources[side],
-			Cases:       cfg.Cases,
-			Mode:        cfg.Mode,
-			Seed:        cfg.Seed,
-			Samples:     cfg.PairedSamples,
-			TimingMode:  cfg.TimingMode,
-			FlushBytes:  cfg.FlushBytes,
-			Monitor:     cfg.Monitor,
-			DeviceIndex: cfg.DeviceIndex,
-			CacheRoot:   cacheRoot,
-		})
-		if merr != nil {
-			return merr
-		}
-		extraMulti[side] = append(extraMulti[side], mres)
+// timeExtra appends more timing runs to every case.
+func (s *screenRun) timeExtra(schedule []int) error {
+	if s.cfg.Adapter.SupportsMultiCase && len(s.cfg.Cases) > 1 {
+		return s.timeMultiCase(schedule)
 	}
-	for i, row := range rows {
-		cid, _ := caseIDOf(row["case"])
-		prevPairs, _ := row["pairs_us"].([][]float64)
-		for j := 0; j < len(extraMulti[0]) && j < len(extraMulti[1]); j++ {
-			r0, r1 := extraMulti[0][j][cid], extraMulti[1][j][cid]
-			if r0.MedianUs != nil && r1.MedianUs != nil {
-				prevPairs = append(prevPairs, []float64{*r0.MedianUs, *r1.MedianUs})
-			}
-		}
-		rows[i]["pairs_us"] = prevPairs
-		if prevSched, ok := row["schedule"].([]int); ok {
-			rows[i]["schedule"] = append(prevSched, extraSched...)
-		}
-	}
-	return nil
-}
-
-func (s *screenRun) topUpPerCase(extraSched []int) error {
-	cfg, rep := &s.cfg, &s.rep
-	sources, rows, cacheRoot := s.sources(), s.rows, s.cacheRoot
-	for i, row := range rows {
-		cid, _ := caseIDOf(row["case"])
-		var extraRuns [2][]adapter.MeasureResult
-		for _, side := range extraSched {
-			rep.AdapterCalls++
-			r, rerr := cfg.Adapter.Measure(adapter.MeasureRequest{
-				SourcePath:  sources[side],
-				Case:        cid,
-				Mode:        cfg.Mode,
-				Seed:        cfg.Seed + cid,
-				Samples:     cfg.PairedSamples,
-				TimingMode:  cfg.TimingMode,
-				FlushBytes:  cfg.FlushBytes,
-				Monitor:     cfg.Monitor,
-				DeviceIndex: cfg.DeviceIndex,
-				CacheRoot:   cacheRoot,
-			})
-			if rerr != nil {
-				return rerr
-			}
-			extraRuns[side] = append(extraRuns[side], r)
-		}
-		prevPairs, _ := row["pairs_us"].([][]float64)
-		for j := 0; j < len(extraRuns[0]) && j < len(extraRuns[1]); j++ {
-			if extraRuns[0][j].MedianUs != nil && extraRuns[1][j].MedianUs != nil {
-				prevPairs = append(prevPairs, []float64{*extraRuns[0][j].MedianUs, *extraRuns[1][j].MedianUs})
-			}
-		}
-		rows[i]["pairs_us"] = prevPairs
-		if prevSched, ok := row["schedule"].([]int); ok {
-			rows[i]["schedule"] = append(prevSched, extraSched...)
+	for _, p := range s.paired {
+		if err := s.timeCase(p, schedule); err != nil {
+			return err
 		}
 	}
 	return nil

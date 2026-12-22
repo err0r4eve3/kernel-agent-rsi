@@ -30,6 +30,7 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	if err := measure(); err != nil {
 		return false, err
 	}
+	s.buildRows()
 	agg, err := s.judge()
 	if err != nil {
 		return false, err
@@ -67,12 +68,72 @@ func (s *screenRun) planT2() {
 	s.effectiveProcs, s.fastPathHuge, s.schedule = effectiveProcs, fastPathHuge, schedule
 }
 
+// pairedCase holds every T2 run of one case, so that a top-up is judged by the same rules as the
+// first round. Index 0 is the control, 1 is the candidate.
+type pairedCase struct {
+	caseID int
+	pre    [2]adapter.MeasureResult
+	runs   [2][]adapter.MeasureResult
+}
+
+// row renders the evidence that the Rust verdict checks.
+func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
+	nativeDrifted := false
+	allCorrect := p.pre[0].Correct && p.pre[1].Correct
+	var cold, env [2][]any
+	for side := 0; side < 2; side++ {
+		cold[side] = make([]any, 0, len(p.runs[side]))
+		env[side] = make([]any, 0, len(p.runs[side]))
+		for _, r := range p.runs[side] {
+			if !r.Correct {
+				allCorrect = false
+			}
+			if !strPtrEq(r.NativeSignature, p.pre[side].NativeSignature) {
+				nativeDrifted = true
+			}
+			cold[side] = append(cold[side], r.ColdProtocol)
+			env[side] = append(env[side], r.EnvironmentProtocol)
+		}
+	}
+	pairsUs := make([][]float64, 0, len(p.runs[0]))
+	for i := 0; i < len(p.runs[0]) && i < len(p.runs[1]); i++ {
+		if p.runs[0][i].MedianUs != nil && p.runs[1][i].MedianUs != nil {
+			pairsUs = append(pairsUs, []float64{*p.runs[0][i].MedianUs, *p.runs[1][i].MedianUs})
+		}
+	}
+	return map[string]any{
+		"case":                       p.caseID,
+		"mode":                       cfg.Mode,
+		"timing_mode":                cfg.TimingMode,
+		"evidence_schema":            "kernel-agent-rsi-paired/v1",
+		"control_source_sha256":      p.pre[0].SourceSHA256,
+		"candidate_source_sha256":    p.pre[1].SourceSHA256,
+		"control_cache_dir":          p.pre[0].CacheDir,
+		"candidate_cache_dir":        p.pre[1].CacheDir,
+		"control_native_signature":   p.pre[0].NativeSignature,
+		"candidate_native_signature": p.pre[1].NativeSignature,
+		"native_changed_between_preflight_and_timing": nativeDrifted,
+		"native_preflight_passed":                     true,
+		"correct":                                     allCorrect,
+		"schedule":                                    schedule,
+		"pairs_us":                                    pairsUs,
+		"cold_protocols":                              map[string]any{"control": cold[0], "candidate": cold[1]},
+		"environment_protocols":                       map[string]any{"control": env[0], "candidate": env[1]},
+	}
+}
+
+// buildRows refreshes the verdict rows from all runs measured so far.
+func (s *screenRun) buildRows() {
+	s.rows = make([]map[string]any, 0, len(s.paired))
+	for _, p := range s.paired {
+		s.rows = append(s.rows, p.row(&s.cfg, s.schedule))
+	}
+}
+
 func (s *screenRun) pairedMultiCase() error {
 	cfg, rep := &s.cfg, &s.rep
-	sources, schedule, cacheRoot := s.sources(), s.schedule, s.cacheRoot
-	var rows []map[string]any
-
-	var preMulti [2]map[int]adapter.MeasureResult
+	sources := s.sources()
+	var pre [2]map[int]adapter.MeasureResult
 	for side := 0; side < 2; side++ {
 		rep.AdapterCalls++
 		mres, err := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
@@ -80,16 +141,28 @@ func (s *screenRun) pairedMultiCase() error {
 			Cases:      cfg.Cases,
 			Mode:       cfg.Mode,
 			Seed:       cfg.Seed,
-			CacheRoot:  cacheRoot,
+			CacheRoot:  s.cacheRoot,
 		})
 		if err != nil {
 			return err
 		}
-		preMulti[side] = mres
+		pre[side] = mres
 	}
-	runsMulti := make([][]map[int]adapter.MeasureResult, 2)
+	for _, caseID := range cfg.Cases {
+		s.paired = append(s.paired, &pairedCase{
+			caseID: caseID,
+			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
+		})
+	}
+	return s.timeMultiCase(s.schedule)
+}
+
+// timeMultiCase runs one fresh process per schedule slot, each covering all cases.
+func (s *screenRun) timeMultiCase(schedule []int) error {
+	cfg := &s.cfg
+	sources := s.sources()
 	for _, side := range schedule {
-		rep.AdapterCalls++
+		s.rep.AdapterCalls++
 		mres, err := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
 			SourcePath:  sources[side],
 			Cases:       cfg.Cases,
@@ -100,88 +173,23 @@ func (s *screenRun) pairedMultiCase() error {
 			FlushBytes:  cfg.FlushBytes,
 			Monitor:     cfg.Monitor,
 			DeviceIndex: cfg.DeviceIndex,
-			CacheRoot:   cacheRoot,
+			CacheRoot:   s.cacheRoot,
 		})
 		if err != nil {
 			return err
 		}
-		runsMulti[side] = append(runsMulti[side], mres)
+		for _, p := range s.paired {
+			p.runs[side] = append(p.runs[side], mres[p.caseID])
+		}
 	}
-	for _, caseID := range cfg.Cases {
-		pre0 := preMulti[0][caseID]
-		pre1 := preMulti[1][caseID]
-		nativeDrifted := false
-		allCorrect := pre0.Correct && pre1.Correct
-		var r0, r1 []adapter.MeasureResult
-		for _, m := range runsMulti[0] {
-			r := m[caseID]
-			r0 = append(r0, r)
-			if !r.Correct {
-				allCorrect = false
-			}
-			if !strPtrEq(r.NativeSignature, pre0.NativeSignature) {
-				nativeDrifted = true
-			}
-		}
-		for _, m := range runsMulti[1] {
-			r := m[caseID]
-			r1 = append(r1, r)
-			if !r.Correct {
-				allCorrect = false
-			}
-			if !strPtrEq(r.NativeSignature, pre1.NativeSignature) {
-				nativeDrifted = true
-			}
-		}
-		pairsUs := make([][]float64, 0, cfg.PairedProcs)
-		for i := 0; i < len(r0) && i < len(r1); i++ {
-			if r0[i].MedianUs != nil && r1[i].MedianUs != nil {
-				pairsUs = append(pairsUs, []float64{*r0[i].MedianUs, *r1[i].MedianUs})
-			}
-		}
-		coldCtrl := make([]any, 0, len(r0))
-		coldCand := make([]any, 0, len(r1))
-		envCtrl := make([]any, 0, len(r0))
-		envCand := make([]any, 0, len(r1))
-		for _, r := range r0 {
-			coldCtrl = append(coldCtrl, r.ColdProtocol)
-			envCtrl = append(envCtrl, r.EnvironmentProtocol)
-		}
-		for _, r := range r1 {
-			coldCand = append(coldCand, r.ColdProtocol)
-			envCand = append(envCand, r.EnvironmentProtocol)
-		}
-		rows = append(rows, map[string]any{
-			"case":                       caseID,
-			"mode":                       cfg.Mode,
-			"timing_mode":                cfg.TimingMode,
-			"evidence_schema":            "kernel-agent-rsi-paired/v1",
-			"control_source_sha256":      pre0.SourceSHA256,
-			"candidate_source_sha256":    pre1.SourceSHA256,
-			"control_cache_dir":          pre0.CacheDir,
-			"candidate_cache_dir":        pre1.CacheDir,
-			"control_native_signature":   pre0.NativeSignature,
-			"candidate_native_signature": pre1.NativeSignature,
-			"native_changed_between_preflight_and_timing": nativeDrifted,
-			"native_preflight_passed":                     true,
-			"correct":                                     allCorrect,
-			"schedule":                                    schedule,
-			"pairs_us":                                    pairsUs,
-			"cold_protocols":                              map[string]any{"control": coldCtrl, "candidate": coldCand},
-			"environment_protocols":                       map[string]any{"control": envCtrl, "candidate": envCand},
-		})
-	}
-	s.rows = rows
 	return nil
 }
 
 func (s *screenRun) pairedPerCase() error {
 	cfg, rep := &s.cfg, &s.rep
-	sources, schedule, cacheRoot := s.sources(), s.schedule, s.cacheRoot
-	var rows []map[string]any
-
+	sources := s.sources()
 	for _, caseID := range cfg.Cases {
-		var pre [2]adapter.MeasureResult
+		p := &pairedCase{caseID: caseID}
 		for side := 0; side < 2; side++ {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
@@ -189,89 +197,44 @@ func (s *screenRun) pairedPerCase() error {
 				Case:       caseID,
 				Mode:       cfg.Mode,
 				Seed:       cfg.Seed + caseID,
-				CacheRoot:  cacheRoot,
+				CacheRoot:  s.cacheRoot,
 			})
 			if err != nil {
 				return err
 			}
-			pre[side] = r
+			p.pre[side] = r
 		}
-
-		var runs [2][]adapter.MeasureResult
-		for _, side := range schedule {
-			rep.AdapterCalls++
-			r, err := cfg.Adapter.Measure(adapter.MeasureRequest{
-				SourcePath:  sources[side],
-				Case:        caseID,
-				Mode:        cfg.Mode,
-				Seed:        cfg.Seed + caseID,
-				Samples:     cfg.PairedSamples,
-				TimingMode:  cfg.TimingMode,
-				FlushBytes:  cfg.FlushBytes,
-				Monitor:     cfg.Monitor,
-				DeviceIndex: cfg.DeviceIndex,
-				CacheRoot:   cacheRoot,
-			})
-			if err != nil {
-				return err
-			}
-			runs[side] = append(runs[side], r)
+		if err := s.timeCase(p, s.schedule); err != nil {
+			return err
 		}
-
-		nativeDrifted := false
-		allCorrect := pre[0].Correct && pre[1].Correct
-		for side := 0; side < 2; side++ {
-			for _, r := range runs[side] {
-				if !r.Correct {
-					allCorrect = false
-				}
-				if !strPtrEq(r.NativeSignature, pre[side].NativeSignature) {
-					nativeDrifted = true
-				}
-			}
-		}
-
-		pairsUs := make([][]float64, 0, cfg.PairedProcs)
-		for i := 0; i < len(runs[0]) && i < len(runs[1]); i++ {
-			if runs[0][i].MedianUs != nil && runs[1][i].MedianUs != nil {
-				pairsUs = append(pairsUs, []float64{*runs[0][i].MedianUs, *runs[1][i].MedianUs})
-			}
-		}
-
-		coldCtrl := make([]any, 0, len(runs[0]))
-		coldCand := make([]any, 0, len(runs[1]))
-		envCtrl := make([]any, 0, len(runs[0]))
-		envCand := make([]any, 0, len(runs[1]))
-		for _, r := range runs[0] {
-			coldCtrl = append(coldCtrl, r.ColdProtocol)
-			envCtrl = append(envCtrl, r.EnvironmentProtocol)
-		}
-		for _, r := range runs[1] {
-			coldCand = append(coldCand, r.ColdProtocol)
-			envCand = append(envCand, r.EnvironmentProtocol)
-		}
-
-		rows = append(rows, map[string]any{
-			"case":                       caseID,
-			"mode":                       cfg.Mode,
-			"timing_mode":                cfg.TimingMode,
-			"evidence_schema":            "kernel-agent-rsi-paired/v1",
-			"control_source_sha256":      pre[0].SourceSHA256,
-			"candidate_source_sha256":    pre[1].SourceSHA256,
-			"control_cache_dir":          pre[0].CacheDir,
-			"candidate_cache_dir":        pre[1].CacheDir,
-			"control_native_signature":   pre[0].NativeSignature,
-			"candidate_native_signature": pre[1].NativeSignature,
-			"native_changed_between_preflight_and_timing": nativeDrifted,
-			"native_preflight_passed":                     true,
-			"correct":                                     allCorrect,
-			"schedule":                                    schedule,
-			"pairs_us":                                    pairsUs,
-			"cold_protocols":                              map[string]any{"control": coldCtrl, "candidate": coldCand},
-			"environment_protocols":                       map[string]any{"control": envCtrl, "candidate": envCand},
-		})
+		s.paired = append(s.paired, p)
 	}
-	s.rows = rows
+	return nil
+}
+
+// timeCase runs one fresh process per schedule slot for a single case.
+func (s *screenRun) timeCase(p *pairedCase, schedule []int) error {
+	cfg := &s.cfg
+	sources := s.sources()
+	for _, side := range schedule {
+		s.rep.AdapterCalls++
+		r, err := cfg.Adapter.Measure(adapter.MeasureRequest{
+			SourcePath:  sources[side],
+			Case:        p.caseID,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed + p.caseID,
+			Samples:     cfg.PairedSamples,
+			TimingMode:  cfg.TimingMode,
+			FlushBytes:  cfg.FlushBytes,
+			Monitor:     cfg.Monitor,
+			DeviceIndex: cfg.DeviceIndex,
+			CacheRoot:   s.cacheRoot,
+		})
+		if err != nil {
+			return err
+		}
+		p.runs[side] = append(p.runs[side], r)
+	}
 	return nil
 }
 

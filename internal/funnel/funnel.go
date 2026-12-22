@@ -25,6 +25,7 @@ type screenRun struct {
 	effectiveProcs int
 	fastPathHuge   bool
 	schedule       []int
+	paired         []*pairedCase
 	rows           []map[string]any
 	vres           verify.VerdictResponse
 }

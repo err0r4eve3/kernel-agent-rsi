@@ -447,7 +447,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 		if stBytes, rerr := os.ReadFile(stampPath); rerr == nil {
 			parts := strings.Split(strings.TrimSpace(string(stBytes)), "\n")
 			if len(parts) == 2 && parts[0] == cKey {
-				if sig, serr := SHA256File(artifact); serr == nil && sig == parts[1] {
+				if sig, serr := NativeArtifactSignature(artifact); serr == nil && sig == parts[1] {
 					nativeSig = &sig
 					t := true
 					compileOK = &t
@@ -487,7 +487,7 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 				}
 				return fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, compileStderr)
 			}
-			sig, serr := SHA256File(artifact)
+			sig, serr := NativeArtifactSignature(artifact)
 			if serr != nil {
 				return fmt.Errorf("compile_cmd did not produce artifact %q: %w", artifact, serr)
 			}
@@ -943,7 +943,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 		if stBytes, rerr := os.ReadFile(stampPath); rerr == nil {
 			parts := strings.Split(strings.TrimSpace(string(stBytes)), "\n")
 			if len(parts) == 2 && parts[0] == cKey {
-				if sig, serr := SHA256File(artifact); serr == nil && sig == parts[1] {
+				if sig, serr := NativeArtifactSignature(artifact); serr == nil && sig == parts[1] {
 					nativeSig = &sig
 					t := true
 					compileOK = &t
@@ -981,7 +981,7 @@ func runCmdAdapterMulti(specPath, action string, args []string, stdout io.Writer
 				}
 				return fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, compileStderr)
 			}
-			sig, serr := SHA256File(artifact)
+			sig, serr := NativeArtifactSignature(artifact)
 			if serr != nil {
 				unlock()
 				return fmt.Errorf("compile_cmd did not produce artifact %q: %w", artifact, serr)

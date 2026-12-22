@@ -1,0 +1,194 @@
+package search
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// recordCandidate stores the scored candidate in the archive, store, bandit, and cost log.
+func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
+	valid := c.rep.Passed
+	speedupRatio := 1.0
+	if valid && c.gainPct < 100.0 {
+		speedupRatio = 100.0 / (100.0 - c.gainPct)
+	}
+
+	c.featX = c.prop.FeatureX
+	c.featY = c.prop.FeatureY
+	if c.featX == 0 && c.rep.CompilerDiag != nil && c.rep.CompilerDiag.MaxRegistersPerThread != nil {
+		c.featX = int(*c.rep.CompilerDiag.MaxRegistersPerThread / 32)
+	}
+	if c.featY == 0 && c.gainPct != 0 {
+		c.featY = int(c.gainPct / 5.0)
+	}
+
+	r.mu.Lock()
+	if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
+		r.lastResourceDiffSummary = c.rep.ResourceDiff.Summary
+	}
+	if c.rep.NumericalDiag != nil && c.rep.NumericalDiag.Summary != "" {
+		r.lastNumericalDiagSummary = c.rep.NumericalDiag.Category + ": " + c.rep.NumericalDiag.Summary
+	}
+	for cid, bu := range c.caseBases {
+		if _, exists := r.baselineUs[cid]; !exists && bu > 0 {
+			r.baselineUs[cid] = bu
+		}
+	}
+	anomalyAudit := false
+	for _, v := range c.rep.Verdicts {
+		if v.AnomalySpeedupAudit {
+			anomalyAudit = true
+			break
+		}
+	}
+	candRegs, candSmem := 0, 0
+	if c.rep.CompilerDiag != nil {
+		if c.rep.CompilerDiag.MaxRegistersPerThread != nil {
+			candRegs = int(*c.rep.CompilerDiag.MaxRegistersPerThread)
+		}
+		for _, gr := range c.rep.CompilerDiag.GenericResources {
+			if int(gr.SmemBytes) > candSmem {
+				candSmem = int(gr.SmemBytes)
+			}
+		}
+	}
+	candRec := Candidate{
+		ID:              c.id,
+		ParentID:        c.snap.parentID,
+		Family:          c.fam,
+		EpisodeID:       c.rep.EpisodeRecorded,
+		SourcePath:      c.path,
+		Verdict:         c.verdict,
+		SpeedupPct:      c.gainPct,
+		CaseLatenciesUs: c.caseLats,
+		CaseVerdicts:    c.caseVerds,
+		FeatureX:        c.featX,
+		FeatureY:        c.featY,
+		Island:          c.snap.iter % maxInt(1, r.arch.NumIslands),
+		Valid:           valid,
+		AnomalyAudit:    anomalyAudit,
+		LibEffPct:       r.libEffPct(c.caseLats),
+		RooflineRho:     r.cfg.RooflineRho,
+		RegsPerThread:   candRegs,
+		SMemBytes:       candSmem,
+	}
+	r.arch.Record(candRec, c.src)
+	if r.lh != nil {
+		r.lh.Observe(ctx, candRec, c.snap.parentSource, c.src, c.rep.ErrorStage, c.rep.CompilerDiag, &r.sum)
+	}
+	if r.cfg.Store != nil {
+		_ = r.cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
+			CampaignID: r.campaignID,
+			NodeID:     candRec.ID,
+			ParentID:   candRec.ParentID,
+			IslandID:   candRec.Island,
+			Family:     candRec.Family,
+			Strategy:   string(r.arch.Strategy),
+			CodeHash:   candRec.SourceHash,
+			CodeLen:    len(c.src),
+			SpeedupPct: candRec.SpeedupPct,
+			Valid:      candRec.Valid,
+		})
+	}
+	r.updateStagingLocked(c)
+	r.bandit.Observe(c.fam, c.gainPct, valid && c.gainPct > 0)
+	r.saveSearchStateLocked()
+	r.mu.Unlock()
+
+	r.points = append(r.points, CostPoint{
+		ID:           c.id,
+		Speedup:      speedupRatio,
+		TotalCostUSD: c.prop.CostUSD + c.wallSec*r.cfg.GPUCostPerSecUSD,
+		GPUSec:       c.wallSec,
+		WallSec:      c.wallSec,
+		InputTokens:  c.prop.InputTokens,
+		OutputTokens: c.prop.OutputTokens,
+		Valid:        valid,
+	})
+}
+
+// libEffPct compares the candidate with the vendor library baseline over the shared cases.
+func (r *optimizeRun) libEffPct(caseLats map[int]float64) float64 {
+	var baseSum, candSum float64
+	for cid, lat := range caseLats {
+		if b, ok := r.cfg.LibEffBaselineUs[cid]; ok && b > 0 && lat > 0 {
+			baseSum += b
+			candSum += lat
+		}
+	}
+	if baseSum > 0 && candSum > 0 {
+		return (baseSum / candSum) * 100.0
+	}
+	return 0
+}
+
+// updateStagingLocked promotes a staged parent on a gain, or keeps a near-miss alive for a follow-up step.
+func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
+	valid := c.rep.Passed
+	if valid && c.gainPct > 0 && r.arch.PromoteStagedParent(c.snap.parentID) {
+		r.sum.Telemetry.StagedPromotions++
+	} else if !valid && c.stagingTTL > 0 && isStageableVerdict(c.verdict) {
+		maxReg := r.cfg.MaxStagingRegressionPct
+		if maxReg <= 0 {
+			maxReg = 10.0
+		}
+		if c.gainPct >= -maxReg {
+			resOK, resImproved := checkStagingResourceExpect(c.rep.ResourceDiff, c.expectRes)
+			if resOK {
+				if r.arch.StageCandidate(c.id, c.stagingTTL, c.verdict, resImproved) {
+					r.sum.Telemetry.StagedCandidates++
+					c.outcome.staged = true
+				}
+			}
+		}
+	}
+}
+
+// maybeDream runs the periodic memory self-evolution: dream -> gate (outside $HOME) -> apply.
+func (r *optimizeRun) maybeDream() {
+	r.episodesSinceDream++
+	if r.cfg.MemoryStore != nil && r.cfg.RSIDreamInterval > 0 && r.episodesSinceDream >= r.cfg.RSIDreamInterval {
+		r.episodesSinceDream = 0
+		runID := fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano())
+		if dr, derr := rsi.Dream(r.cfg.MemoryStore, runID, rsi.DeterministicSynthesizer); derr == nil {
+			if gr, gerr := rsi.RunGate(r.cfg.MemoryStore, rsi.GateConfig{
+				RunID:      runID,
+				StagingDir: dr.StagingDir,
+			}); gerr == nil && gr.Passed {
+				if aerr := rsi.Apply(r.cfg.MemoryStore, runID); aerr == nil {
+					r.sum.Telemetry.RSIGatesPassed++
+				}
+			}
+		}
+	}
+}
+
+// diagnoseFailure prepares the diagnostic for a repair, or ends the proposal when none is needed.
+func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
+	if c.rep.ErrorStage == "compile" || c.rep.ErrorStage == "sanitizer" || c.rep.ErrorStage == "check" || c.rep.ErrorStage == "oracle" {
+		c.brokenSrc = c.src
+		raw := c.rep.DiagnosticTrace
+		if raw == "" {
+			raw = c.rep.Reason
+		}
+		var eLines []int
+		c.diagTrace, eLines = r.compressDiag(raw)
+		c.errorLines = eLines
+		if c.rep.NumericalDiag != nil && c.rep.NumericalDiag.Summary != "" {
+			c.diagTrace += "\nnumerical_diag[" + c.rep.NumericalDiag.Category + "]: " + c.rep.NumericalDiag.Summary
+			if len(c.rep.NumericalDiag.Hints) > 0 {
+				c.diagTrace += "\nhint: " + c.rep.NumericalDiag.Hints[0]
+			}
+		}
+		if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
+			c.diagTrace += "\nresource_diff: " + c.rep.ResourceDiff.Summary
+		}
+		r.recordFailureDigest(c.rep.ErrorStage + ": " + c.diagTrace)
+		return attemptRepair
+	}
+	return attemptDone
+}

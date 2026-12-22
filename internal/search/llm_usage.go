@@ -1,0 +1,78 @@
+package search
+
+// llmUsage accumulates token and latency totals. "Warm" excludes the first call of the run,
+// which can never hit the prefix cache.
+type llmUsage struct {
+	totalPromptTok, totalCachedTok, totalOutputTok int
+	warmPromptTok, warmCachedTok                   int
+	execWarmPromptTok, execWarmCachedTok           int
+	firstCallRecorded, firstExecRecorded           bool
+	totalLLMMs                                     int64
+	tpsSum                                         float64
+	tpsCnt                                         int
+}
+
+func (r *optimizeRun) recordPromptTokens(p ProposalResponse) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u := &r.usage
+	if p.InputTokens > 0 {
+		u.totalPromptTok += p.InputTokens
+		if u.firstCallRecorded {
+			u.warmPromptTok += p.InputTokens
+			if p.CachedPromptTokens > 0 {
+				u.warmCachedTok += p.CachedPromptTokens
+			}
+		}
+		u.firstCallRecorded = true
+		if u.firstExecRecorded {
+			u.execWarmPromptTok += p.InputTokens
+			if p.CachedPromptTokens > 0 {
+				u.execWarmCachedTok += p.CachedPromptTokens
+			}
+		}
+		u.firstExecRecorded = true
+	}
+	if p.CachedPromptTokens > 0 {
+		u.totalCachedTok += p.CachedPromptTokens
+	}
+	if p.OutputTokens > 0 {
+		u.totalOutputTok += p.OutputTokens
+	}
+	if p.TotalMs > 0 {
+		u.totalLLMMs += p.TotalMs
+	}
+	if p.TokensPerSec > 0 {
+		u.tpsSum += p.TokensPerSec
+		u.tpsCnt++
+	}
+}
+
+func (r *optimizeRun) recordPlanTokens(pl ExecutionPlan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u := &r.usage
+	if pl.InputTokens > 0 {
+		u.totalPromptTok += pl.InputTokens
+		if u.firstCallRecorded {
+			u.warmPromptTok += pl.InputTokens
+			if pl.CachedPromptTokens > 0 {
+				u.warmCachedTok += pl.CachedPromptTokens
+			}
+		}
+		u.firstCallRecorded = true
+	}
+	if pl.CachedPromptTokens > 0 {
+		u.totalCachedTok += pl.CachedPromptTokens
+	}
+	if pl.OutputTokens > 0 {
+		u.totalOutputTok += pl.OutputTokens
+	}
+	if pl.TotalMs > 0 {
+		u.totalLLMMs += pl.TotalMs
+	}
+	if pl.TokensPerSec > 0 {
+		u.tpsSum += pl.TokensPerSec
+		u.tpsCnt++
+	}
+}

@@ -1,0 +1,229 @@
+package search
+
+import (
+	"maps"
+	"math"
+	"sync"
+)
+
+// sweepCoordinate varies one parameter at a time and keeps the best value found so far.
+func (t *tuner) sweepCoordinate() error {
+	space := t.cfg.Space
+	keys := orderedParamKeys(space.Params)
+	cur := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if len(space.Params[k]) > 0 {
+			cur[k] = space.Params[k][0]
+		}
+	}
+	idx := 0
+	for _, k := range keys {
+		for _, v := range space.Params[k] {
+			if space.MaxTrials > 0 && t.rep.TrialsRun >= space.MaxTrials {
+				return nil
+			}
+			params := maps.Clone(cur)
+			params[k] = v
+			tr, err := t.eval(idx, params, t.cfg.MultiFidelity, t.defaultDev)
+			if err != nil {
+				return err
+			}
+			idx++
+			if t.record(tr) {
+				cur[k] = v
+			}
+		}
+	}
+	return nil
+}
+
+// sweepList screens a fixed list of assignments, on all GPUs when several are available.
+func (t *tuner) sweepList(cfgs []map[string]string) error {
+	if len(t.cfg.DeviceIndices) > 1 && t.cfg.MultiFidelity && len(cfgs) > 1 {
+		return t.sweepParallel(cfgs)
+	}
+	for i, params := range cfgs {
+		tr, err := t.eval(i, params, t.cfg.MultiFidelity, t.defaultDev)
+		if err != nil {
+			return err
+		}
+		t.record(tr)
+	}
+	return nil
+}
+
+// sweepParallel is a bounded multi-GPU T1 worker pool: each worker exclusively owns one GPU device index.
+func (t *tuner) sweepParallel(cfgs []map[string]string) error {
+	results := make([]TuneTrial, len(cfgs))
+	var firstErr error
+	var errMu sync.Mutex
+	jobs := make(chan int, len(cfgs))
+	for i := range cfgs {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for _, dev := range t.cfg.DeviceIndices {
+		wg.Add(1)
+		go func(devID int) {
+			defer wg.Done()
+			for i := range jobs {
+				tr, err := t.eval(i, cfgs[i], true, devID)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					continue
+				}
+				results[i] = tr
+			}
+		}(dev)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	for _, tr := range results {
+		t.record(tr)
+	}
+	return nil
+}
+
+// surrogate predicts the gain of untried assignments from the measured ones.
+type surrogate struct {
+	feats   [][]float64
+	visited []bool
+	obs     []surrogateObs
+}
+
+type surrogateObs struct {
+	idx  int
+	gain float64
+	ok   bool
+}
+
+// sweepSurrogate measures evenly spaced seeds, then follows the surrogate until MaxTrials.
+func (t *tuner) sweepSurrogate() error {
+	feasible := t.enumerateFeasible(256)
+	if len(feasible) == 0 {
+		return nil
+	}
+	maxTrials := t.cfg.Space.MaxTrials
+	if maxTrials <= 0 || maxTrials > len(feasible) {
+		maxTrials = len(feasible)
+	}
+	sg := &surrogate{visited: make([]bool, len(feasible))}
+	keys := orderedParamKeys(t.cfg.Space.Params)
+	for _, p := range feasible {
+		sg.feats = append(sg.feats, encodeParams(keys, t.cfg.Space.Params, p))
+	}
+	seeds := min(4, maxTrials)
+	for trial := 0; trial < maxTrials; trial++ {
+		var pick int
+		if trial < seeds {
+			pick = sg.seed(trial, seeds)
+		} else {
+			pick = sg.next()
+		}
+		if pick < 0 {
+			break
+		}
+		sg.visited[pick] = true
+		tr, err := t.eval(trial, feasible[pick], t.cfg.MultiFidelity, t.defaultDev)
+		if err != nil {
+			return err
+		}
+		t.record(tr)
+		sg.obs = append(sg.obs, surrogateObs{idx: pick, gain: tr.SpeedupPct, ok: tr.Passed})
+	}
+	return nil
+}
+
+// enumerateFeasible lists up to limit grid points and reports the statically infeasible ones as pruned.
+func (t *tuner) enumerateFeasible(limit int) []map[string]string {
+	space := t.cfg.Space
+	space.MaxTrials = limit
+	var feasible []map[string]string
+	for _, params := range expandGrid(space) {
+		if ok, why := checkStaticFeasibility(params, t.cfg.Space, t.cfg.ArchSpec); !ok {
+			t.rep.PrunedStatic++
+			t.rep.Trials = append(t.rep.Trials, prunedTrial(params, why))
+			continue
+		}
+		feasible = append(feasible, params)
+	}
+	return feasible
+}
+
+// encodeParams maps each value to its position in the parameter's list, scaled to 0..1.
+func encodeParams(keys []string, space map[string][]string, p map[string]string) []float64 {
+	vec := make([]float64, len(keys))
+	for i, k := range keys {
+		vals := space[k]
+		if len(vals) <= 1 {
+			continue
+		}
+		for j, v := range vals {
+			if v == p[k] {
+				vec[i] = float64(j) / float64(len(vals)-1)
+				break
+			}
+		}
+	}
+	return vec
+}
+
+// seed returns the n-th of count evenly spaced points, or the next free one after it.
+func (sg *surrogate) seed(n, count int) int {
+	pick := (n * (len(sg.feats) - 1)) / maxInt(1, count-1)
+	for ; pick < len(sg.feats); pick++ {
+		if !sg.visited[pick] {
+			return pick
+		}
+	}
+	return -1
+}
+
+// next maximizes the inverse-distance-weighted mean plus a min-distance exploration bonus.
+func (sg *surrogate) next() int {
+	bestIdx := -1
+	bestScore := math.Inf(-1)
+	for i := range sg.feats {
+		if sg.visited[i] {
+			continue
+		}
+		wsum, vsum := 0.0, 0.0
+		minD := math.Inf(1)
+		for _, op := range sg.obs {
+			d := euclidean(sg.feats[i], sg.feats[op.idx])
+			minD = min(minD, d)
+			w := 1.0 / (d*d + 1e-3)
+			val := op.gain
+			if !op.ok {
+				val = -20.0
+			}
+			wsum += w
+			vsum += w * val
+		}
+		mu := 0.0
+		if wsum > 0 {
+			mu = vsum / wsum
+		}
+		if score := mu + 0.35*minD; score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func euclidean(a, b []float64) float64 {
+	sum := 0.0
+	for i := range a {
+		d := a[i] - b[i]
+		sum += d * d
+	}
+	return math.Sqrt(sum)
+}

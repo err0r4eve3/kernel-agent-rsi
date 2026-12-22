@@ -699,3 +699,33 @@ pub fn serve_jsonl<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::R
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_fit_rejects_malformed_inputs_without_panic() {
+        let bad_cases = vec![
+            json!({ "features": [], "latencies": [], "budget": 1 }),
+            json!({ "features": [], "latencies": [[1.0, 2.0]], "budget": 1 }),
+            json!({ "features": [[]], "latencies": [[1.0, 2.0]], "budget": 1 }),
+            json!({ "features": [[1.0], [2.0]], "latencies": [[1.0, 2.0]], "budget": 1 }),
+            json!({ "features": [[1.0], [2.0]], "latencies": [[1.0, 2.0], [1.0]], "budget": 1 }),
+            json!({ "features": [[1.0], [2.0]], "latencies": [[], []], "budget": 1 }),
+            json!({ "features": [[1.0], [2.0]], "latencies": [[1.0, 2.0], [2.0, 1.0]], "budget": 1, "fallback": 99 }),
+        ];
+        for (idx, payload) in bad_cases.into_iter().enumerate() {
+            let res = handle_op("route_fit", payload);
+            assert!(res.is_err(), "case {idx} should return Err, got {res:?}");
+        }
+
+        let good = json!({
+            "features": [[1.0], [2.0]],
+            "latencies": [[1.0, 2.0], [2.0, 1.0]],
+            "budget": 2,
+            "fallback": 0
+        });
+        assert!(handle_op("route_fit", good).is_ok());
+    }
+}

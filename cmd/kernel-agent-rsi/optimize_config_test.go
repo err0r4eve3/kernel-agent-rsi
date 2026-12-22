@@ -1,8 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
@@ -22,7 +28,13 @@ func mergedOptimizeConfig(t *testing.T, cfgJSON string, args ...string) search.O
 	if err := mergeSearchFlags(&ocfg, o, setFlags); err != nil {
 		t.Fatal(err)
 	}
+	if err := mergeRuntimeFlags(&ocfg, o, setFlags); err != nil {
+		t.Fatal(err)
+	}
 	mergeAgentFlags(&ocfg, o, setFlags)
+	if setFlags["use-tool-loop"] {
+		ocfg.UseToolMicroLoop = o.optUseToolLoop
+	}
 	return ocfg
 }
 
@@ -67,5 +79,221 @@ func TestOptimizeConfigFalseAndZeroOverrideFlagDefaults(t *testing.T) {
 				t.Errorf("got %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// flagToConfigField maps every optimize CLI flag backed by search.OptimizeConfig to its struct field name.
+var flagToConfigField = map[string]string{
+	"control":             "ControlPath",
+	"cases":               "Cases",
+	"strategy":            "Strategy",
+	"budget":              "Budget",
+	"max-repairs":         "MaxRepairAttempts",
+	"prefetch":            "PrefetchDepth",
+	"batch-size":          "BatchSize",
+	"max-brief-bytes":     "MaxBriefBytes",
+	"output-dir":          "OutputDir",
+	"state-file":          "StateFile",
+	"rsi-dream-interval":  "RSIDreamInterval",
+	"enable-auto-router":  "EnableAutoRouter",
+	"enable-crossover":    "EnableCrossover",
+	"disable-early-stop":  "DisableEarlyStop",
+	"devices":             "DeviceIndices",
+	"skip-t0":             "SkipT0",
+	"timing-mode":         "TimingMode",
+	"flush-bytes":         "FlushBytes",
+	"orchestrator-mode":   "OrchestratorMode",
+	"prefix-session":      "EnablePrefixSession",
+	"plan-horizon":        "PlanHorizon",
+	"auto-day0-tune":      "AutoDay0Tune",
+	"day0-max-trials":     "Day0MaxTrials",
+	"t1-prune-pct":        "T1PruneMaxRegressionPct",
+	"t1-audit-rate":       "T1PruneAuditRate",
+	"adaptive-t2":         "AdaptiveT2",
+	"hashline-edits":      "EnableHashlineEdits",
+	"guided-json":         "EnableGuidedJSON",
+	"long-horizon":        "EnableLongHorizon",
+	"use-tool-loop":       "UseToolMicroLoop",
+	"campaign-id":         "CampaignID",
+	"seal-root":           "SealRoot",
+	"arch-spec":           "ArchSpec",
+	"lint-policy":         "LintPolicy",
+	"resident-cmd":        "ResidentCmd",
+}
+
+// nonConfigFlags lists optimize CLI flags that are consumed by CLI wiring rather than stored directly in OptimizeConfig JSON.
+var nonConfigFlags = map[string]bool{
+	"config":                     true,
+	"proposer":                   true,
+	"proposer-cmd":               true,
+	"llm-base-url":               true,
+	"llm-model":                  true,
+	"llm-header":                 true,
+	"llm-max-tokens":             true,
+	"llm-temperature":            true,
+	"llm-extra-body":             true,
+	"kb-dir":                     true,
+	"memory-root":                true,
+	"adapter-spec":               true,
+	"adapter-cmd":                true,
+	"stream":                     true,
+	"chunk-timeout":              true,
+	"api-key-env":                true,
+	"allow-no-api-key":           true,
+	"disable-thinking":           true,
+	"planner-disable-thinking":   true,
+	"disable-thinking-on-repair": true,
+	"response-format-json":       true,
+	"thinking-budget":            true,
+	"repair-thinking-budget":     true,
+	"reasoning-effort":           true,
+	"planner-model":              true,
+	"planner-base-url":           true,
+	"planner-api-key-env":        true,
+	"planner-reasoning-effort":   true,
+	"planner-thinking-budget":    true,
+	"thinking-dialect":           true,
+	"planner-thinking-dialect":   true,
+	"max-reasoning-chars":        true,
+	"db":                         true,
+}
+
+func jsonTagName(f reflect.StructField) string {
+	tag := f.Tag.Get("json")
+	if tag == "" || tag == "-" {
+		return ""
+	}
+	name, _, _ := strings.Cut(tag, ",")
+	return name
+}
+
+func TestEveryOptimizeConfigFlagHonorsZeroAndOverride(t *testing.T) {
+	fs := flag.NewFlagSet("optimize-contract", flag.ContinueOnError)
+	opts := &optimizeOptions{}
+	defineOptimizeFlags(fs, opts)
+
+	cfgType := reflect.TypeOf(search.OptimizeConfig{})
+	byJSON := map[string]string{}
+	for i := 0; i < cfgType.NumField(); i++ {
+		f := cfgType.Field(i)
+		if name := jsonTagName(f); name != "" {
+			byJSON[name] = f.Name
+		}
+	}
+
+	// 1. Completeness: every registered flag must be classified, and no JSON-matching flag may be misclassified.
+	flags := map[string]*flag.Flag{}
+	fs.VisitAll(func(f *flag.Flag) {
+		flags[f.Name] = f
+		_, mapped := flagToConfigField[f.Name]
+		nonCfg := nonConfigFlags[f.Name]
+		if !mapped && !nonCfg {
+			t.Fatalf("optimize flag %q is neither in flagToConfigField nor nonConfigFlags; classify it so zero/override checks stay complete", f.Name)
+		}
+		if mapped && nonCfg {
+			t.Fatalf("optimize flag %q appears in both flagToConfigField and nonConfigFlags", f.Name)
+		}
+		norm := strings.ReplaceAll(f.Name, "-", "_")
+		if field, ok := byJSON[norm]; ok && !mapped {
+			t.Fatalf("optimize flag %q matches OptimizeConfig JSON field %q (%s) but is missing from flagToConfigField", f.Name, norm, field)
+		}
+	})
+
+	// 2. Zero preservation, explicit false override, and explicit CLI override for every mapped flag.
+	for flagName, fieldName := range flagToConfigField {
+		f, ok := flags[flagName]
+		if !ok {
+			t.Fatalf("flagToConfigField references unknown flag %q", flagName)
+		}
+		sf, ok := cfgType.FieldByName(fieldName)
+		if !ok {
+			t.Fatalf("flagToConfigField[%q] references unknown OptimizeConfig field %q", flagName, fieldName)
+		}
+		jsonKey := jsonTagName(sf)
+		if jsonKey == "" {
+			// CLI-only fields wired separately (e.g. use-tool-loop? No, all mapped fields have json tags except if omitted).
+			continue
+		}
+		if flagName == "campaign-id" || flagName == "seal-root" {
+			// Wired in attachOptimizeStore when --db is set.
+			continue
+		}
+
+		// Zero / false preservation when --config explicitly sets zero and CLI omits the flag.
+		switch sf.Type.Kind() {
+		case reflect.Bool:
+			cfgTrue, _ := json.Marshal(map[string]any{jsonKey: true})
+			cfgFalse, _ := json.Marshal(map[string]any{jsonKey: false})
+			gotFalse := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgFalse))).FieldByName(fieldName).Bool()
+			if gotFalse {
+				t.Errorf("flag %q: --config {%q:false} was overwritten to true", flagName, jsonKey)
+			}
+			gotOff := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgTrue), fmt.Sprintf("--%s=false", flagName))).FieldByName(fieldName).Bool()
+			if gotOff {
+				t.Errorf("flag %q: CLI --%s=false failed to override --config {%q:true}", flagName, flagName, jsonKey)
+			}
+			gotOn := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgFalse), fmt.Sprintf("--%s=true", flagName))).FieldByName(fieldName).Bool()
+			if !gotOn {
+				t.Errorf("flag %q: CLI --%s=true failed to override --config {%q:false}", flagName, flagName, jsonKey)
+			}
+		case reflect.Ptr:
+			if sf.Type.Elem().Kind() == reflect.Bool {
+				cfgTrue, _ := json.Marshal(map[string]any{jsonKey: true})
+				cfgFalse, _ := json.Marshal(map[string]any{jsonKey: false})
+				gotFalse := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgFalse))).FieldByName(fieldName)
+				if gotFalse.IsNil() || gotFalse.Elem().Bool() {
+					t.Errorf("flag %q: --config {%q:false} was not preserved", flagName, jsonKey)
+				}
+				gotOff := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgTrue), fmt.Sprintf("--%s=false", flagName))).FieldByName(fieldName)
+				if gotOff.IsNil() || gotOff.Elem().Bool() {
+					t.Errorf("flag %q: CLI --%s=false failed to override --config {%q:true}", flagName, flagName, jsonKey)
+				}
+				gotOn := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgFalse), fmt.Sprintf("--%s=true", flagName))).FieldByName(fieldName)
+				if gotOn.IsNil() || !gotOn.Elem().Bool() {
+					t.Errorf("flag %q: CLI --%s=true failed to override --config {%q:false}", flagName, flagName, jsonKey)
+				}
+			}
+		case reflect.Int, reflect.Int64:
+			if f.DefValue != "0" && f.DefValue != "" {
+				cfgZero, _ := json.Marshal(map[string]any{jsonKey: 0})
+				gotZero := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgZero))).FieldByName(fieldName).Int()
+				if gotZero != 0 {
+					t.Errorf("flag %q (default %s): --config {%q:0} was overwritten to %d", flagName, f.DefValue, jsonKey, gotZero)
+				}
+			}
+			cfgBase, _ := json.Marshal(map[string]any{jsonKey: 7})
+			gotCLI := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgBase), fmt.Sprintf("--%s=13", flagName))).FieldByName(fieldName).Int()
+			if gotCLI != 13 {
+				t.Errorf("flag %q: CLI --%s=13 got %d, want 13", flagName, flagName, gotCLI)
+			}
+		case reflect.Float64:
+			if dv, err := strconv.ParseFloat(f.DefValue, 64); err == nil && dv != 0 {
+				cfgZero, _ := json.Marshal(map[string]any{jsonKey: 0})
+				gotZero := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgZero))).FieldByName(fieldName).Float()
+				if gotZero != 0 {
+					t.Errorf("flag %q (default %s): --config {%q:0} was overwritten to %v", flagName, f.DefValue, jsonKey, gotZero)
+				}
+			}
+			cfgBase, _ := json.Marshal(map[string]any{jsonKey: -1.5})
+			gotCLI := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgBase), fmt.Sprintf("--%s=0.25", flagName))).FieldByName(fieldName).Float()
+			if gotCLI != 0.25 {
+				t.Errorf("flag %q: CLI --%s=0.25 got %v, want 0.25", flagName, flagName, gotCLI)
+			}
+		case reflect.String:
+			cfgBase, _ := json.Marshal(map[string]any{jsonKey: "from-cfg"})
+			gotCLI := reflect.ValueOf(mergedOptimizeConfig(t, string(cfgBase), fmt.Sprintf("--%s=from-cli", flagName))).FieldByName(fieldName).String()
+			if gotCLI != "from-cli" {
+				t.Errorf("flag %q: CLI --%s=from-cli got %q, want from-cli", flagName, flagName, gotCLI)
+			}
+		case reflect.Slice:
+			if sf.Type.Elem().Kind() == reflect.Int {
+				cfgBase, _ := json.Marshal(map[string]any{jsonKey: []int{1, 2}})
+				got := mergedOptimizeConfig(t, string(cfgBase), fmt.Sprintf("--%s=3,4", flagName))
+				sl := reflect.ValueOf(got).FieldByName(fieldName).Interface().([]int)
+				if len(sl) != 2 || sl[0] != 3 || sl[1] != 4 {
+					t.Errorf("flag %q: CLI --%s=3,4 got %v, want [3 4]", flagName, flagName, sl)
+				}
+			}
+		}
 	}
 }

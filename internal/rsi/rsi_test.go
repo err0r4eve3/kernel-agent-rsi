@@ -3,6 +3,7 @@ package rsi
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -135,4 +136,54 @@ func TestDreamGateApplyAndRollback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(st.Root, "notes", "load-width-best.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected rolled-back note removed from live store")
 	}
+}
+
+var enforcerPathPrefixes = []string{
+	"scripts/", "docs/", "internal/", "cmd/", "crates/", "skills/", "examples/",
+}
+
+func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
+	var missing []string
+	for _, e := range entries {
+		for _, tok := range strings.Fields(e.Enforcer) {
+			tok = strings.Trim(tok, "(),;:")
+			isRef := tok == "Makefile"
+			if !isRef {
+				for _, pfx := range enforcerPathPrefixes {
+					if strings.HasPrefix(tok, pfx) {
+						isRef = true
+						break
+					}
+				}
+			}
+			if !isRef {
+				continue
+			}
+			matches, err := filepath.Glob(filepath.Join(root, tok))
+			if err != nil || len(matches) == 0 {
+				missing = append(missing, e.RuleID+": "+tok)
+			}
+		}
+	}
+	return missing
+}
+
+func TestDefaultEnforcersReferenceRealFiles(t *testing.T) {
+	root := filepath.Join("..", "..")
+	if missing := checkEnforcerRefs(root, DefaultEnforcers()); len(missing) > 0 {
+		t.Fatalf("DefaultEnforcers references missing files:\n%s", strings.Join(missing, "\n"))
+	}
+
+	t.Run("catches_deleted_file_ref", func(t *testing.T) {
+		bad := []EnforcerEntry{{
+			RuleID:   "stale-ref",
+			Title:    "Deleted file regression",
+			Tier:     TierGuard,
+			Enforcer: "internal/adapter/gpu_exec_deleted.go",
+		}}
+		missing := checkEnforcerRefs(root, bad)
+		if len(missing) != 1 || !strings.Contains(missing[0], "gpu_exec_deleted.go") {
+			t.Fatalf("expected missing ref for gpu_exec_deleted.go, got %v", missing)
+		}
+	})
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # arch_lint.sh - Zero-Python architecture boundary enforcer for kernel-agent-rsi.
-# Reads docs/arch-contract.json and enforces rules A1-A6.
+# Reads docs/arch-contract.json and enforces rules A1-A7.
 #
 # Usage:
 #   ./scripts/arch_lint.sh [repo_root]
@@ -233,6 +233,26 @@ run_lint() {
     fails=$((fails + a6_bad))
   fi
 
+  # A7: Single os/exec boundary inside internal/ (route subprocesses through internal/proc.RunIsolated).
+  a7_bad=0
+  if [ -d "$root/internal" ]; then
+    for f in $(find "$root/internal" -name '*.go' -not -name '*_test.go' | sort); do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
+      esac
+      if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"os/exec"' "$f"; then
+        echo "FAIL [A7 direct-exec] $rel imports os/exec outside allowlist; route subprocesses through internal/proc.RunIsolated"
+        a7_bad=$((a7_bad + 1))
+      fi
+    done
+  fi
+  if [ "$a7_bad" -eq 0 ]; then
+    echo "PASS [A7 single-exec-boundary]"
+  else
+    fails=$((fails + a7_bad))
+  fi
+
   rm -f "$tmp_layers" "$tmp_deps"
   trap - EXIT INT TERM
 
@@ -268,7 +288,7 @@ EOF
 
   bad_out=$(run_lint "$bad" 2>&1 || true)
   st_fail=0
-  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]"; do
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
       echo "SELFTEST FAIL: expected '$m'"
       echo "$bad_out"
@@ -306,7 +326,7 @@ EOF
   fi
 
   if [ "$st_fail" -eq 0 ]; then
-    echo "arch_lint selftest OK (A1-A6 bad samples caught, good fixture clean)"
+    echo "arch_lint selftest OK (A1-A7 bad samples caught, good fixture clean)"
     return 0
   fi
   return 1

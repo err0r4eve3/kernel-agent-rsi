@@ -60,7 +60,6 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 	if c.stagingTTL > 0 {
 		screenCfg.T1PruneMaxRegressionPct = 0
 	}
-	screenCfg.AdaptiveT2 = r.cfg.AdaptiveT2 || (r.cfg.EnableLongHorizon && c.snap.parentID != "root")
 	_, err := r.sched.Submit(ctx, scheduler.WorkItem{
 		ID:         c.id,
 		CampaignID: r.campaignID,

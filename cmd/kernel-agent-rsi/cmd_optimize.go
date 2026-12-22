@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -119,6 +120,9 @@ func loadOptimizeConfig(o *optimizeOptions, setFlags map[string]bool) (search.Op
 		if jerr := json.Unmarshal(rawCfg, &ocfg); jerr != nil {
 			return ocfg, fmt.Errorf("parse --config: %w", jerr)
 		}
+		if o.cfgKeys, rerr = configKeys(rawCfg); rerr != nil {
+			return ocfg, fmt.Errorf("parse --config: %w", rerr)
+		}
 	}
 
 	cases, err := parseCaseList(o.casesStr)
@@ -129,6 +133,28 @@ func loadOptimizeConfig(o *optimizeOptions, setFlags map[string]bool) (search.Op
 		ocfg.Cases = cases
 	}
 	return ocfg, nil
+}
+
+// configKeys lists the keys set in a JSON object. Keys are lower-cased because encoding/json
+// matches field names case-insensitively; null counts as not set.
+func configKeys(raw []byte) (map[string]bool, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	keys := make(map[string]bool, len(fields))
+	for k, v := range fields {
+		if string(v) != "null" {
+			keys[strings.ToLower(k)] = true
+		}
+	}
+	return keys, nil
+}
+
+// useFlag reports whether the flag value (explicit or default) wins over the config file.
+// It is for fields where false or 0 in the config file is a real setting.
+func (o *optimizeOptions) useFlag(setFlags map[string]bool, flagName, cfgKey string) bool {
+	return setFlags[flagName] || !o.cfgKeys[cfgKey]
 }
 
 func newOptimizeProposer(o *optimizeOptions) (search.Proposer, error) {
@@ -222,9 +248,7 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 	if setFlags["enable-auto-router"] || o.enableRouter {
 		ocfg.EnableAutoRouter = o.enableRouter
 	}
-	if setFlags["enable-crossover"] {
-		ocfg.EnableCrossover = o.enableCrossover
-	} else if !ocfg.EnableCrossover {
+	if o.useFlag(setFlags, "enable-crossover", "enable_crossover") {
 		ocfg.EnableCrossover = o.enableCrossover
 	}
 	if setFlags["disable-early-stop"] || o.disableEarlyStop {

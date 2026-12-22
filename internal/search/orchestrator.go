@@ -154,6 +154,7 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		Policy:                  r.cfg.LintPolicy,
 		T1PruneMaxRegressionPct: r.cfg.T1PruneMaxRegressionPct,
 		T1PruneAuditRate:        r.cfg.T1PruneAuditRate,
+		AdaptiveT2:              r.cfg.AdaptiveT2,
 	}
 }
 

@@ -77,9 +77,7 @@ func (r *optimizeRun) evalCrossover(c *candidateEval, partner *Candidate, merged
 	r.sum.Telemetry.CrossoverAttempts++
 	r.sum.Telemetry.ZeroLLMEvals++
 	start := time.Now()
-	screenCfg := r.screenConfig(xID, xPath, family)
-	screenCfg.AdaptiveT2 = true
-	xrep, err := funnel.RunScreen(screenCfg)
+	xrep, err := funnel.RunScreen(r.screenConfig(xID, xPath, family))
 	r.totalEvalMs += time.Since(start).Milliseconds()
 	if err != nil {
 		return

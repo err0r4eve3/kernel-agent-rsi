@@ -9,6 +9,8 @@ import (
 
 // optimizeOptions holds the parsed `optimize` flag values.
 type optimizeOptions struct {
+	// cfgKeys holds the lower-cased top-level keys that --config sets to a non-null value.
+	cfgKeys                 map[string]bool
 	ctrl                    string
 	casesStr                string
 	strategy                string

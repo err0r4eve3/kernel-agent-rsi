@@ -83,22 +83,22 @@ func mergeAgentFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags m
 	if setFlags["day0-max-trials"] || ocfg.Day0MaxTrials == 0 {
 		ocfg.Day0MaxTrials = o.day0MaxTrials
 	}
-	if setFlags["t1-prune-pct"] || ocfg.T1PruneMaxRegressionPct == 0 {
+	if o.useFlag(setFlags, "t1-prune-pct", "t1_prune_max_regression_pct") {
 		ocfg.T1PruneMaxRegressionPct = o.t1PrunePct
 	}
-	if setFlags["t1-audit-rate"] || ocfg.T1PruneAuditRate == 0 {
+	if o.useFlag(setFlags, "t1-audit-rate", "t1_prune_audit_rate") {
 		ocfg.T1PruneAuditRate = o.t1AuditRate
 	}
-	if setFlags["adaptive-t2"] || !ocfg.AdaptiveT2 {
+	if o.useFlag(setFlags, "adaptive-t2", "adaptive_t2") {
 		ocfg.AdaptiveT2 = o.adaptiveT2
 	}
-	if setFlags["hashline-edits"] || !ocfg.EnableHashlineEdits {
+	if o.useFlag(setFlags, "hashline-edits", "enable_hashline_edits") {
 		ocfg.EnableHashlineEdits = o.hashlineEdits
 	}
-	if setFlags["guided-json"] || !ocfg.EnableGuidedJSON {
+	if o.useFlag(setFlags, "guided-json", "enable_guided_json") {
 		ocfg.EnableGuidedJSON = o.guidedJSON
 	}
-	if setFlags["long-horizon"] || !ocfg.EnableLongHorizon {
+	if o.useFlag(setFlags, "long-horizon", "enable_long_horizon") {
 		ocfg.EnableLongHorizon = o.longHorizon
 	}
 }

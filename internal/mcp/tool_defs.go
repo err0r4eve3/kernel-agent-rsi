@@ -1,14 +1,30 @@
 package mcp
 
 // toolDefs returns the tools/list entries in their published order.
-// The shared-registry tools lint_and_check_patch and read_hashlines are callable
-// via tools/call but are not listed here.
+// Every tool that callTool accepts must be listed; only note_write is hidden, under dream policy.
 func (s *Server) toolDefs() []map[string]any {
 	defs := s.memoryWriteToolDefs()
 	defs = append(defs, evaluationToolDefs()...)
 	defs = append(defs, knowledgeToolDefs()...)
 	defs = append(defs, diagnosisToolDefs()...)
-	return append(defs, codeToolDefs()...)
+	defs = append(defs, codeToolDefs()...)
+	return append(defs, s.sharedToolDefs()...)
+}
+
+// sharedToolDefs lists the shared-registry tools served by toolShared. MCP has no active kernel,
+// so the schemas also offer path as a way to name the parent source.
+func (s *Server) sharedToolDefs() []map[string]any {
+	var defs []map[string]any
+	for _, def := range s.sharedToolRegistry("").MCPTools() {
+		if def["name"] != "lint_and_check_patch" && def["name"] != "read_hashlines" {
+			continue
+		}
+		props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		props["path"] = map[string]any{"type": "string", "description": "File to read the parent source from. Give either path or source."}
+		props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
+		defs = append(defs, def)
+	}
+	return defs
 }
 
 // memoryWriteToolDefs lists recall plus the append/note write tools allowed by store policy.

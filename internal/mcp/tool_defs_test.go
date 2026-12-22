@@ -1,0 +1,99 @@
+package mcp
+
+import (
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// callableTools reads the tool names from the switch in callTool.
+func callableTools(t *testing.T) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "server.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "callTool" {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			if cc, ok := n.(*ast.CaseClause); ok {
+				for _, e := range cc.List {
+					if lit, ok := e.(*ast.BasicLit); ok {
+						name, _ := strconv.Unquote(lit.Value)
+						names = append(names, name)
+					}
+				}
+			}
+			return true
+		})
+	}
+	if len(names) < 20 {
+		t.Fatalf("found only %d callable tools: %v", len(names), names)
+	}
+	return names
+}
+
+func TestEveryCallableToolIsListedOnce(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	listed := map[string]int{}
+	for _, d := range (&Server{Verifier: vc}).toolDefs() {
+		listed[d["name"].(string)]++
+	}
+	callable := callableTools(t)
+	for _, name := range callable {
+		if listed[name] != 1 {
+			t.Errorf("tool %s is callable but listed %d times", name, listed[name])
+		}
+	}
+	if len(listed) != len(callable) {
+		t.Errorf("%d tools listed, %d callable", len(listed), len(callable))
+	}
+}
+
+func TestSharedToolsAdvertiseAndAcceptPath(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "k.cu")
+	if err := os.WriteFile(src, []byte("int a;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Verifier: vc, Roots: []string{dir}}
+	found := 0
+	for _, d := range s.toolDefs() {
+		name := d["name"].(string)
+		if name != "lint_and_check_patch" && name != "read_hashlines" {
+			continue
+		}
+		found++
+		props := d["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if props["path"] == nil || props["source"] == nil {
+			t.Errorf("%s schema lacks path or source: %v", name, props)
+		}
+	}
+	if found != 2 {
+		t.Fatalf("found %d shared tools, want 2", found)
+	}
+	args, _ := json.Marshal(map[string]any{"path": src})
+	if res := s.callTool("read_hashlines", args); res["isError"] != false {
+		t.Errorf("read_hashlines by path failed: %v", res)
+	}
+}

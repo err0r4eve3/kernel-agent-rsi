@@ -205,8 +205,8 @@ func cmdMCP(args []string) error {
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
-	var roots []string
-	fs.Func("allow-root", "directory that tool path arguments may read and write (repeatable; default: working directory)", func(v string) error {
+	roots := []string{"."}
+	fs.Func("allow-root", "extra directory that tool path arguments may read and write, besides the working directory (repeatable)", func(v string) error {
 		if v == "" {
 			return fmt.Errorf("directory is empty")
 		}

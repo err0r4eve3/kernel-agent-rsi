@@ -16,11 +16,43 @@ func resultText(res map[string]any) string {
 	return res["content"].([]map[string]any)[0]["text"].(string)
 }
 
-func isPathArg(tool, arg string) bool {
-	if tool == "lint_and_check_patch" && arg == "file_path" {
-		return false // only names the file type; nothing is opened
-	}
-	return arg == "path" || arg == "dir" || strings.HasSuffix(arg, "_path") || strings.HasSuffix(arg, "_file")
+// nonPathArgs lists string arguments that no tool opens as a file. Any other string argument is
+// treated as a path, so a new one fails the test until it is confined or listed here.
+var nonPathArgs = map[string]bool{
+	"backend":          true,
+	"candidate_stderr": true,
+	"case":             true,
+	"check_stderr":     true,
+	"content":          true,
+	"control_stderr":   true,
+	"domain":           true,
+	"family":           true,
+	"file_path":        true,
+	"hypothesis":       true,
+	"id":               true,
+	"id_a":             true,
+	"id_b":             true,
+	"keyword":          true,
+	"kind":             true,
+	"monitor":          true,
+	"oracle_version":   true,
+	"output":           true,
+	"parent_id":        true,
+	"profile_summary":  true,
+	"query":            true,
+	"slug":             true,
+	"source":           true,
+	"stderr":           true,
+	"strategy":         true,
+	"summary":          true,
+	"symbol":           true,
+	"timing_mode":      true,
+	"verdict":          true,
+}
+
+func isPathArg(arg string, schema any) bool {
+	m, _ := schema.(map[string]any)
+	return m["type"] == "string" && !nonPathArgs[arg]
 }
 
 func newRootedServer(t *testing.T, root string) *Server {
@@ -68,16 +100,16 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 	for _, def := range s.toolDefs() {
 		name := def["name"].(string)
 		props, _ := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
-		for arg := range props {
-			if !isPathArg(name, arg) {
+		for arg, schema := range props {
+			if !isPathArg(arg, schema) {
 				continue
 			}
 			checked++
 			for _, p := range bad {
 				args := map[string]any{"cases": []any{}, "backend": "mcprofiler",
 					"features": [][]float64{{1}, {2}}, "latencies": [][]float64{{1, 2}, {2, 1}}}
-				for other := range props {
-					if isPathArg(name, other) {
+				for other, otherSchema := range props {
+					if isPathArg(other, otherSchema) {
 						args[other] = filepath.Join(root, "ok.json")
 					}
 				}
@@ -90,7 +122,7 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 			}
 		}
 	}
-	if checked < 11 {
+	if checked < 14 {
 		t.Errorf("checked only %d path arguments", checked)
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 1 {

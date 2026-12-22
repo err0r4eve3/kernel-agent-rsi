@@ -119,6 +119,9 @@ func (s *Server) toolClosedIndex(argsRaw json.RawMessage) map[string]any {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 	}
+	if err := s.confine(&args.LedgerTSV); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	rep, err := s.Memory.ClosedIndex(args)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)

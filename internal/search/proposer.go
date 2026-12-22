@@ -113,6 +113,7 @@ func (p *CmdProposer) Propose(ctx context.Context, req ProposalRequest) (Proposa
 	}
 	resp, err := ParseLLMProposal(string(out))
 	if err != nil {
+		err = fmt.Errorf("%w: %w", ErrUnusableReply, err)
 		return ProposalResponse{}, fmt.Errorf("invalid proposer output: %w", err)
 	}
 	if !resp.HasAction() {
@@ -510,7 +511,7 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	out.TotalMs = raw.totalMs
 	out.TokensPerSec = raw.tps
 	if perr != nil {
-		return out, fmt.Errorf("%w: %w", errUnusableReply, perr)
+		return out, fmt.Errorf("%w: %w", ErrUnusableReply, perr)
 	}
 	if raw.reasoning != "" {
 		if out.Thinking != "" {
@@ -522,8 +523,12 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	return out, nil
 }
 
-// errUnusableReply marks a complete LLM reply that holds no usable proposal.
-var errUnusableReply = errors.New("LLM content invalid")
+// ErrUnusableReply marks a complete LLM reply that holds no usable proposal. The endpoint works, so
+// these errors do not count toward the limit that stops a run with a dead LLM.
+var ErrUnusableReply = errors.New("LLM reply is unusable")
+
+// ExitUnusableReply is the exit status by which a karsi-propose/v1 command reports ErrUnusableReply.
+const ExitUnusableReply = 65
 
 // MockProposer executes deterministic scripted proposals for zero-GPU CI and demo runs.
 type MockProposer struct {

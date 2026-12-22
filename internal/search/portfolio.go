@@ -23,6 +23,9 @@ func runCmdPGID(ctx context.Context, argv []string, stdinData []byte) ([]byte, e
 		// The proposer command calls the LLM itself, so it needs the API key.
 		InheritSecrets: true,
 	})
+	if err != nil && res.ExitCode == ExitUnusableReply {
+		err = fmt.Errorf("%w: %w", ErrUnusableReply, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("proposer failed: %w (stderr=%s)", err, string(res.Stderr))
 	}

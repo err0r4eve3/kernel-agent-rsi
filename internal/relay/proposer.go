@@ -73,7 +73,7 @@ func (p *PlanProposer) Propose(ctx context.Context, req search.ProposalRequest) 
 			"\nResend a compliant proposal." + optionalSuffix(req.ErrorWindow)
 	}
 	if len(violations) > 0 {
-		err := fmt.Errorf("guard rejected proposal: %s", strings.Join(violations, "; "))
+		err := fmt.Errorf("%w: guard rejected proposal: %s", search.ErrUnusableReply, strings.Join(violations, "; "))
 		p.log(card, req, violations, err)
 		return search.ProposalResponse{}, err
 	}

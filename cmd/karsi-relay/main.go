@@ -15,6 +15,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -59,6 +60,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "karsi-relay:", err)
+		if errors.Is(err, search.ErrUnusableReply) {
+			os.Exit(search.ExitUnusableReply)
+		}
 		os.Exit(1)
 	}
 }

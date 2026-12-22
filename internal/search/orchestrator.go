@@ -127,7 +127,7 @@ func (r *optimizeRun) noteLLMResult(ctx context.Context, role string, err error)
 		r.llmFailures[role] = 0
 		return nil
 	}
-	if errors.Is(err, errUnusableReply) {
+	if errors.Is(err, ErrUnusableReply) {
 		return nil
 	}
 	r.llmFailures[role]++

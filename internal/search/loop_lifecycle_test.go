@@ -458,8 +458,14 @@ func TestUnusableRepliesDoNotStopTheRun(t *testing.T) {
 	t.Parallel()
 	r := &optimizeRun{llmFailures: map[string]int{}}
 	for i := 0; i < 3*maxConsecutiveLLMFailures; i++ {
-		if err := r.noteLLMResult(context.Background(), roleExecutor, fmt.Errorf("%w: no JSON", errUnusableReply)); err != nil {
+		if err := r.noteLLMResult(context.Background(), roleExecutor, fmt.Errorf("%w: no JSON", ErrUnusableReply)); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for script, want := range map[string]bool{"exit 65": true, "echo hello": true, "exit 1": false} {
+		_, err := (&CmdProposer{Cmd: []string{"/bin/sh", "-c", script}}).Propose(context.Background(), ProposalRequest{})
+		if err == nil || errors.Is(err, ErrUnusableReply) != want {
+			t.Errorf("%s: want unusable=%v, got %v", script, want, err)
 		}
 	}
 }
@@ -517,5 +523,28 @@ func TestEscapeParentPrefersFasterCandidate(t *testing.T) {
 	}
 	if got := lh.SelectEscapeParent(arch); got == nil || got.ID != "lat40" {
 		t.Fatalf("want the fastest candidate as the escape parent, got %+v", got)
+	}
+}
+
+// A missing checker is not the candidate's fault: no repair, no recorded candidate, no bandit penalty.
+func TestBrokenInfrastructureStopsTheRun(t *testing.T) {
+	t.Parallel()
+	cfg, tmp := lifecycleConfig(t)
+	specPath := filepath.Join(tmp, "spec.json")
+	var spec map[string]any
+	raw, _ := os.ReadFile(specPath)
+	_ = json.Unmarshal(raw, &spec)
+	spec["check_cmd"] = []string{filepath.Join(tmp, "missing-checker"), "{source}"}
+	raw, _ = json.Marshal(spec)
+	mustWrite(t, specPath, string(raw))
+	cfg.Budget = 5
+	var calls atomic.Int32
+	cfg.Proposer = &MockProposer{Fn: func(ProposalRequest) ProposalResponse {
+		n := calls.Add(1)
+		return ProposalResponse{Family: "f", CandidateSource: strings.Replace(lifecycleCtrl, "A 40", fmt.Sprintf("A %d", 40-n), 1)}
+	}}
+	s, err := RunOptimize(context.Background(), cfg)
+	if !errors.Is(err, adapter.ErrInfra) || calls.Load() != 1 || len(s.Candidates) != 1 {
+		t.Fatalf("want one LLM call and an infrastructure error, got err=%v calls=%d candidates=%d", err, calls.Load(), len(s.Candidates))
 	}
 }

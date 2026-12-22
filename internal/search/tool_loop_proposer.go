@@ -26,7 +26,7 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 		return ProposalResponse{}, err
 	}
 	if !res.Accepted || strings.TrimSpace(res.FinalSource) == "" {
-		return ProposalResponse{}, fmt.Errorf("orchestrate micro-loop did not produce an accepted candidate (%s)", res.StopReason)
+		return ProposalResponse{}, fmt.Errorf("%w: orchestrate micro-loop did not produce an accepted candidate (%s)", ErrUnusableReply, res.StopReason)
 	}
 	return ProposalResponse{
 		CandidateSource: res.FinalSource,

@@ -3,6 +3,7 @@ package proc
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,8 +21,8 @@ func TestHelperEscape(t *testing.T) {
 }
 
 func TestSecretsStrippedFromChildren(t *testing.T) {
-	secret := []string{"KARSI_LLM_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "OPENAI_APIKEY", "MY_PRIVATE_KEY", "CUSTOM_MARKED_CRED"}
-	plain := []string{"TOKENIZERS_PARALLELISM", "MAX_TOKENS", "CUDA_VISIBLE_DEVICES"}
+	secret := []string{"KARSI_LLM_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "OPENAI_APIKEY", "LITELLM_MASTER_KEY", "OPENAI_KEY", "MY_PRIVATE_KEY", "CUSTOM_MARKED_CRED"}
+	plain := []string{"TOKENIZERS_PARALLELISM", "MAX_TOKENS", "KEY_CACHE_DIR", "KEYBOARD", "CUDA_VISIBLE_DEVICES"}
 	for _, n := range append(append([]string{}, secret...), plain...) {
 		t.Setenv(n, "v-"+n)
 	}
@@ -87,5 +88,26 @@ func TestOutputIsCapped(t *testing.T) {
 	}
 	if !strings.HasSuffix(string(res.Stdout), "END\n") {
 		t.Fatal("cap must keep the tail")
+	}
+}
+
+// A crashed or finished step must not leave workers behind that keep the GPU busy.
+func TestExitedLeaderLeavesNoGroupMembers(t *testing.T) {
+	t.Parallel()
+	for _, exit := range []string{"0", "3"} {
+		res, _ := RunIsolated(context.Background(), RunOptions{
+			Command: []string{"/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!; exit " + exit},
+			Timeout: 20 * time.Second,
+		})
+		pid, err := strconv.Atoi(strings.TrimSpace(string(res.Stdout)))
+		if err != nil || strconv.Itoa(res.ExitCode) != exit {
+			t.Fatalf("exit %s: got %+v err=%v", exit, res, err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("exit %s: child %d outlived its leader", exit, pid)
+			}
+		}
 	}
 }

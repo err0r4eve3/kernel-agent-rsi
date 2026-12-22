@@ -60,8 +60,8 @@ func heldDevices(ctx context.Context) []string {
 	return held
 }
 
-// heldEnv tells child processes which devices are already locked on their behalf.
-func heldEnv(ctx context.Context) []string {
+// HeldEnv tells child processes which devices are already locked on their behalf.
+func HeldEnv(ctx context.Context) []string {
 	if held := heldDevices(ctx); len(held) > 0 {
 		return []string{gpuLockHeldEnv + "=" + strings.Join(held, ",")}
 	}
@@ -93,13 +93,30 @@ func LockDevice(ctx context.Context, device int) (context.Context, func(), error
 	return ctx, func() { unlock(); <-slot }, nil
 }
 
-func lockDeviceFile(ctx context.Context, token string) (func(), error) {
-	dir := os.Getenv(gpuLockDirEnv)
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("karsi-gpu-locks-%d", os.Getuid()))
+// gpuLockDir creates the lock directory. The default does not follow TMPDIR, which differs between
+// batch jobs and login shells of one user. /tmp is shared, so another user's directory is refused.
+func gpuLockDir() (string, error) {
+	if dir := os.Getenv(gpuLockDirEnv); dir != "" {
+		return dir, os.MkdirAll(dir, 0o700)
 	}
+	dir := fmt.Sprintf("/tmp/karsi-gpu-locks-%d", os.Getuid())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, infraf("GPU lock dir: %w", err)
+		return "", err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.IsDir() || !ok || int(st.Uid) != os.Getuid() {
+		return "", fmt.Errorf("%s is not a directory owned by this user", dir)
+	}
+	return dir, nil
+}
+
+func lockDeviceFile(ctx context.Context, token string) (func(), error) {
+	dir, err := gpuLockDir()
+	if err != nil {
+		return nil, infraf("GPU lock dir (set %s to use another one): %w", gpuLockDirEnv, err)
 	}
 	unlock, err := lockFile(ctx, filepath.Join(dir, "gpu-"+token+".lock"))
 	if err != nil && ctx.Err() == nil {

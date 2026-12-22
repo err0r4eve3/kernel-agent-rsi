@@ -95,3 +95,16 @@ func TestRunnerAndResidentCancel(t *testing.T) {
 	}
 	requireDead(t, readPID(rpf), 3*time.Second)
 }
+
+func TestLockDirDoesNotFollowTMPDIR(t *testing.T) {
+	t.Setenv(gpuLockDirEnv, "")
+	t.Setenv("TMPDIR", t.TempDir())
+	a, err := gpuLockDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", t.TempDir())
+	if b, err := gpuLockDir(); err != nil || a != b {
+		t.Fatalf("two sessions of one user must share the lock directory: %q %q err=%v", a, b, err)
+	}
+}

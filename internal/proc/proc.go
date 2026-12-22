@@ -66,7 +66,8 @@ func KillGroup(pid int) error {
 
 // RunIsolated executes opts.Command inside its own POSIX process group (Setpgid: true).
 // On context cancellation or timeout, it kills the entire process group via KillGroup
-// and waits for the child to be reaped before returning.
+// and waits for the child to be reaped before returning. Descendants that are still in the
+// group when the child exits are killed too, whatever its exit status.
 func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 	if len(opts.Command) == 0 {
 		return RunResult{}, fmt.Errorf("proc.RunIsolated: empty command")
@@ -120,8 +121,8 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 
 	select {
 	case waitErr := <-done:
+		_ = KillGroup(cmd.Process.Pid)
 		if errors.Is(waitErr, exec.ErrWaitDelay) { // exited 0, a descendant kept a pipe open
-			_ = KillGroup(cmd.Process.Pid)
 			waitErr = nil
 		}
 		res := collect()

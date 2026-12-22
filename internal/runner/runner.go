@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -198,6 +199,26 @@ func pidAlive(pid int) bool {
 	return err == nil
 }
 
+// JobPassthroughEnv lists (comma separated) credential variables that local jobs receive. It reaches
+// one level only: an optimize job gets its LLM key but still hides it from the kernels it evaluates.
+const JobPassthroughEnv = "KARSI_JOB_ENV_PASSTHROUGH"
+
+// jobEnv returns the environment of a local job and the names of the variables left out of it.
+func jobEnv() (env, withheld []string) {
+	allowed := proc.NameList(os.Getenv(JobPassthroughEnv))
+	var extra []string
+	for _, kv := range proc.WithheldEnv() {
+		name, _, _ := strings.Cut(kv, "=")
+		if allowed[name] {
+			extra = append(extra, kv)
+		} else {
+			withheld = append(withheld, name)
+		}
+	}
+	slices.Sort(withheld)
+	return proc.ChildEnv(false, extra), withheld
+}
+
 func Start(attemptDir string) (StatusResult, error) {
 	abs, err := filepath.Abs(attemptDir)
 	if err != nil {
@@ -236,11 +257,15 @@ func Start(attemptDir string) (StatusResult, error) {
 		inner := strings.Join(quoted, " ") + "; echo $? > " + shellQuote(exitTmp) + " && mv " + shellQuote(exitTmp) + " " + shellQuote(exitPath)
 		cmd := exec.Command("/bin/sh", "-c", inner)
 		cmd.Dir = workDir
-		cmd.Env = proc.ChildEnv(false, nil)
+		env, withheld := jobEnv()
+		cmd.Env = env
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return StatusResult{}, err
+		}
+		if len(withheld) > 0 {
+			fmt.Fprintf(logFile, "karsi: credential variables not passed to this job: %s (list the names it needs in %s)\n", strings.Join(withheld, ", "), JobPassthroughEnv)
 		}
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile

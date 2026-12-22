@@ -11,7 +11,7 @@ import (
 const PassthroughEnv = "KARSI_ENV_PASSTHROUGH"
 
 // secretPatterns are matched against whole "_"-separated segments of a variable name,
-// so TOKENIZERS_PARALLELISM and MAX_TOKENS survive.
+// so TOKENIZERS_PARALLELISM and MAX_TOKENS survive. A name that ends in _KEY is secret as well.
 var secretPatterns = []string{
 	"API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PGPASSWORD",
 	"CREDENTIAL", "CREDENTIALS", "ACCESS_KEY", "PRIVATE_KEY",
@@ -31,7 +31,7 @@ func isSecretEnv(name string) bool {
 		return true
 	}
 	padded := "_" + strings.ToUpper(name) + "_"
-	return slices.ContainsFunc(secretPatterns, func(p string) bool {
+	return strings.HasSuffix(padded, "_KEY_") || slices.ContainsFunc(secretPatterns, func(p string) bool {
 		return strings.Contains(padded, "_"+p+"_")
 	})
 }
@@ -39,16 +39,39 @@ func isSecretEnv(name string) bool {
 // ChildEnv builds the environment of a child process: os.Environ() without credential
 // variables (unless inheritSecrets), followed by the explicitly given extra entries.
 func ChildEnv(inheritSecrets bool, extra []string) []string {
-	allowed := map[string]bool{}
-	for _, n := range strings.Split(os.Getenv(PassthroughEnv), ",") {
-		allowed[strings.TrimSpace(n)] = true
+	kept, withheld := splitEnv()
+	if inheritSecrets {
+		kept = append(kept, withheld...)
 	}
-	var env []string
+	return append(kept, extra...)
+}
+
+// WithheldEnv returns the "NAME=value" entries that ChildEnv(false, nil) leaves out.
+func WithheldEnv() []string {
+	_, withheld := splitEnv()
+	return withheld
+}
+
+func splitEnv() (kept, withheld []string) {
+	allowed := NameList(os.Getenv(PassthroughEnv))
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
-		if inheritSecrets || allowed[name] || !isSecretEnv(name) {
-			env = append(env, kv)
+		if allowed[name] || !isSecretEnv(name) {
+			kept = append(kept, kv)
+		} else {
+			withheld = append(withheld, kv)
 		}
 	}
-	return append(env, extra...)
+	return kept, withheld
+}
+
+// NameList parses a comma separated list of variable names.
+func NameList(list string) map[string]bool {
+	names := map[string]bool{}
+	for _, n := range strings.Split(list, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names[n] = true
+		}
+	}
+	return names
 }

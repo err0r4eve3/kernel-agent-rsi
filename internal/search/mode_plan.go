@@ -69,7 +69,7 @@ func (p *planExecutor) run(ctx context.Context) error {
 }
 
 // refillQueue asks the planner for the next steps. It returns false when there is nothing to run yet,
-// and an error when the run must stop.
+// and an error only when the run was canceled: direct executor steps stand in for a broken planner.
 func (p *planExecutor) refillQueue(ctx context.Context) (bool, error) {
 	p.mu.Lock()
 	snap := p.buildSnapshotLocked(p.evalsCompleted)
@@ -89,9 +89,8 @@ func (p *planExecutor) refillQueue(ctx context.Context) (bool, error) {
 		p.consecPlanFails++
 		p.recordFailureDigest("planner error: " + err.Error())
 		p.replanReason = "previous planner call failed"
-		return false, p.noteLLMResult(ctx, rolePlanner, err)
+		return false, ctx.Err()
 	}
-	p.llmFailures[rolePlanner] = 0
 	p.consecPlanFails = 0
 	if p.planSession != nil {
 		p.planSession.CommitPrepared(turn, CompactPlanJSON(plan))
@@ -138,9 +137,9 @@ func (p *planExecutor) runStep(ctx context.Context, step PlanStep) error {
 		p.recordFailureDigest("executor error: " + err.Error())
 		p.history = append(p.history, fmt.Sprintf("%s: executor error (%s)", step.StepID, err.Error()))
 		p.noteFailure("%d consecutive failures")
-		return p.noteLLMResult(ctx, roleExecutor, err)
+		return p.noteLLMResult(ctx, err)
 	}
-	p.llmFailures[roleExecutor] = 0
+	p.llmFailures = 0
 	if p.execSession != nil {
 		p.execSession.CommitPrepared(pf.turn, CompactAssistantJSON(pf.prop))
 	}

@@ -24,12 +24,12 @@ func (r *optimizeRun) runSequential(ctx context.Context) error {
 			r.sum.Telemetry.FailedLLMCalls++
 			r.recordFailureDigest("proposer error: " + perr.Error())
 			r.releaseSnapshot(snap)
-			if err := r.noteLLMResult(ctx, roleExecutor, perr); err != nil {
+			if err := r.noteLLMResult(ctx, perr); err != nil {
 				return err
 			}
 			continue
 		}
-		r.llmFailures[roleExecutor] = 0
+		r.llmFailures = 0
 		if r.execSession != nil {
 			r.execSession.CommitPrepared(turn, CompactAssistantJSON(prop))
 		}
@@ -98,14 +98,14 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 			r.sum.Telemetry.FailedLLMCalls++
 			r.recordFailureDigest("proposer error: " + item.err.Error())
 			r.releaseSnapshot(item.snap)
-			if err := r.noteLLMResult(ctx, roleExecutor, item.err); err != nil {
+			if err := r.noteLLMResult(ctx, item.err); err != nil {
 				pcancel()
 				wg.Wait()
 				return err
 			}
 			continue
 		}
-		r.llmFailures[roleExecutor] = 0
+		r.llmFailures = 0
 		if r.execSession != nil {
 			r.execSession.CommitPrepared(item.turn, CompactAssistantJSON(item.prop))
 		}

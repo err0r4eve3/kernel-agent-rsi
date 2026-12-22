@@ -51,7 +51,7 @@ type optimizeRun struct {
 	totalEvalMs        int64
 	points             []CostPoint
 	seenSweeps         map[string]bool
-	llmFailures        map[string]int // consecutive failed LLM calls by role
+	llmFailures        int // consecutive failed executor LLM calls
 
 	mu             sync.Mutex
 	sum            OptimizeSummary
@@ -110,29 +110,24 @@ func (r *optimizeRun) runLoop(ctx context.Context) error {
 // maxConsecutiveLLMFailures stops a run whose LLM endpoint is down or rejects the key.
 const maxConsecutiveLLMFailures = 5
 
-const (
-	rolePlanner  = "planner"
-	roleExecutor = "executor"
-)
-
-// noteLLMResult tracks consecutive LLM failures. A non-nil result means the run must stop: it was
-// canceled, or the LLM is unusable. A reply that arrived but could not be parsed is neither a
-// failure of the endpoint nor proof of progress, so it leaves the count unchanged. The planner and the
-// executor may use different endpoints, so each role has its own count.
-func (r *optimizeRun) noteLLMResult(ctx context.Context, role string, err error) error {
+// noteLLMResult tracks consecutive failures of the LLM that writes candidates. A non-nil result means
+// the run must stop: it was canceled, or that LLM is unusable. A reply that arrived but could not be
+// parsed is neither a failure of the endpoint nor proof of progress, so it leaves the count unchanged.
+// Planner failures do not count, because direct executor steps replace the plan.
+func (r *optimizeRun) noteLLMResult(ctx context.Context, err error) error {
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}
 	if err == nil {
-		r.llmFailures[role] = 0
+		r.llmFailures = 0
 		return nil
 	}
 	if errors.Is(err, ErrUnusableReply) {
 		return nil
 	}
-	r.llmFailures[role]++
-	if n := r.llmFailures[role]; n >= maxConsecutiveLLMFailures {
-		return fmt.Errorf("stopped after %d consecutive %s LLM failures: %w", n, role, err)
+	r.llmFailures++
+	if n := r.llmFailures; n >= maxConsecutiveLLMFailures {
+		return fmt.Errorf("stopped after %d consecutive LLM failures: %w", n, err)
 	}
 	return nil
 }
@@ -143,14 +138,45 @@ func stopsRun(ctx context.Context, err error) bool {
 	return err != nil && (ctx.Err() != nil || errors.Is(err, adapter.ErrInfra))
 }
 
-// screen runs the funnel and retries once when the infrastructure failed, because a neighbor on the
-// same GPU can break one control run.
+// infraRetryDelays are the waits before each new attempt after an infrastructure failure. Together they
+// outlast a neighbor that occupies the host or the GPU for some minutes.
+var infraRetryDelays = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute}
+
+// retryInfra calls fn again while it fails with adapter.ErrInfra, up to one attempt per delay.
+func retryInfra(ctx context.Context, fn func() error) error {
+	err := fn()
+	for _, delay := range infraRetryDelays {
+		if ctx.Err() != nil || !errors.Is(err, adapter.ErrInfra) {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "evaluation infrastructure failed, next attempt in %s: %v\n", delay, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		err = fn()
+	}
+	return err
+}
+
+// hostGuardFault marks a failed preflight probe as an infrastructure failure: the host is busy, and the
+// candidate has not run yet.
+func hostGuardFault(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: host guard blocked GPU eval: %w", adapter.ErrInfra, err)
+}
+
+// screen runs the funnel and tries again when the infrastructure failed.
 func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funnel.ScreenReport, error) {
 	cfg.Ctx = ctx
-	rep, err := funnel.RunScreen(cfg)
-	if err != nil && ctx.Err() == nil && errors.Is(err, adapter.ErrInfra) {
+	var rep funnel.ScreenReport
+	err := retryInfra(ctx, func() (err error) {
 		rep, err = funnel.RunScreen(cfg)
-	}
+		return err
+	})
 	return rep, err
 }
 

@@ -30,7 +30,7 @@ KARSI_PROPOSER_TIMEOUT=30m bin/kernel-agent-rsi optimize --config <optimize-conf
 ## 弱模型护栏（`propose`）
 
 - 每次请求的 brief 最前面注入当前卡（标题、family、目标 case、步骤、参数），并写明“只做这一条，一次一个小改动”。
-- 每张卡的次数用完（默认 4，卡上的 `max_attempts` 可改）自动换下一张。修复轮次不计次数。
+- 每张卡的次数用完（默认 4，卡上的 `max_attempts` 可改）自动换下一张。修复轮次不计次数。模型调用失败（超时、429）退还次数；模型答了但内容不可用时照样计一次，`karsi-relay propose` 以退出码 65 告诉 `optimize`。
 - 下面几类提案会被拒绝，拒绝理由写进 `error_window` 后再问一次（`--guard-retries`，默认 1 次）：
   - 整文件重写（`candidate_source`）。确实需要时加 `--allow-whole-file`。
   - SEARCH 文本在父代码里找不到原文。

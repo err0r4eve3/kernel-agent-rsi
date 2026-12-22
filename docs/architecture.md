@@ -38,3 +38,16 @@ L4: cmd/kernel-agent-rsi, cmd/karsi-ctl, cmd/karsi-relay, cmd/karsi-rsi
 - `./scripts/arch_lint.sh`（A1–A6）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
 - `./scripts/real_boundary_audit.sh`（C1–C5）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性与架构 lint。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
+
+## Run Lifecycle & Process Environment
+
+- **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. The run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops with an error and stays resumable.
+- **LLM outages**: five consecutive failed calls of the LLM that writes candidates stop the run. A failing planner does not; direct executor steps replace the plan. A complete reply without a usable proposal does not count as an outage (`karsi-propose/v1` commands report it with exit status 65).
+- **Resume (`--state-file`)**: the file is bound to the control source by hash. A run refuses to resume when a source file that it could build on cannot be read, and leaves the state file unchanged. A candidate whose source file was edited after the measurement is dropped.
+- **Child processes**: every step runs in its own process group, which is killed when the step exits, times out, or loses its parent.
+
+| Variable | Effect |
+|---|---|
+| `KARSI_ENV_PASSTHROUGH` | Comma-separated names of credential-like variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, ...) that child processes may inherit. Evaluated kernels can read them. |
+| `KARSI_JOB_ENV_PASSTHROUGH` | The same for local queue jobs, one level deep: a queued `optimize` gets its LLM key and still hides it from evaluated kernels. Set it for the process that starts the jobs. `job.log` names the withheld variables. |
+| `KARSI_GPU_LOCK_DIR` | Directory of the per-device lock files. Default: `/tmp/karsi-gpu-locks-<uid>`. All runs that share a GPU must use the same directory. |

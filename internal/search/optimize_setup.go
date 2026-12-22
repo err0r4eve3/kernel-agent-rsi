@@ -31,7 +31,6 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		triedCrossovers: make(map[string]bool),
 		seenCanonical:   make(map[string]bool),
 		seenSweeps:      make(map[string]bool),
-		llmFailures:     make(map[string]int),
 	}
 	if err := r.initPaths(); err != nil {
 		return nil, err
@@ -86,13 +85,15 @@ func applyOptimizeDefaults(cfg *OptimizeConfig) {
 
 // initPaths prepares the output directories and reads the control source.
 func (r *optimizeRun) initPaths() error {
-	r.outDir = r.cfg.OutputDir
-	if r.outDir == "" {
-		var err error
+	var err error
+	if r.cfg.OutputDir == "" {
 		r.outDir, err = os.MkdirTemp("", "karsi-opt-*")
-		if err != nil {
-			return err
-		}
+	} else {
+		// The state file records candidate paths, and a resumed run may start in another directory.
+		r.outDir, err = filepath.Abs(r.cfg.OutputDir)
+	}
+	if err != nil {
+		return err
 	}
 	_ = os.MkdirAll(r.outDir, 0o755)
 	r.sharedCache = filepath.Join(r.outDir, "shared-caches")
@@ -101,7 +102,6 @@ func (r *optimizeRun) initPaths() error {
 	if r.cacheFile == "" {
 		r.cacheFile = filepath.Join(r.outDir, "t1-cache.json")
 	}
-	var err error
 	r.ctrlRaw, err = os.ReadFile(r.cfg.ControlPath)
 	if err != nil {
 		return err
@@ -180,8 +180,13 @@ func (r *optimizeRun) resumeState() error {
 	}
 	root.SourcePath = r.cfg.ControlPath
 	loaded.RunSeq = maxInt(loaded.RunSeq, 1)
-	if n := loaded.dropStaleSources(func(src string) { r.seenCanonical[CanonicalCodeHash(src)] = true }); n > 0 {
-		r.recordFailureDigest(fmt.Sprintf("%d earlier candidates were dropped on resume: their source files changed or are missing", n))
+	dropped, missing := loaded.dropStaleSources(func(src string) { r.seenCanonical[CanonicalCodeHash(src)] = true })
+	if len(missing) > 0 {
+		return fmt.Errorf("state file %s refers to %d candidate source files that cannot be read (first: %s): "+
+			"restore them, start in the directory of the earlier run, or use a new state file", r.archPath, len(missing), missing[0])
+	}
+	if dropped > 0 {
+		r.recordFailureDigest(fmt.Sprintf("%d earlier candidates were dropped on resume: their source files changed", dropped))
 	}
 	r.arch = loaded
 	r.bandit, err = LoadBandit(r.banditPath)
@@ -289,7 +294,7 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 	if r.cfg.ProfileSummary == "" && len(r.cfg.ProfileCmd) > 0 && len(r.cfg.Cases) > 0 {
 		var prof string
 		r.probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
-			prof = runProfileCmd(pctx, r.cfg.ProfileCmd, r.cfg.ControlPath, r.cfg.Cases[0], r.sourceCacheDir(r.cfg.ControlPath))
+			prof = runProfileCmd(pctx, r.cfg.ProfileCmd, r.cfg.ControlPath, r.cfg.Cases[0], r.sourceCacheDir(r.cfg.ControlPath), r.defaultDev)
 			st := probe.StatusPass
 			if prof == "" {
 				st = probe.StatusWarn

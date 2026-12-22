@@ -236,25 +236,30 @@ func (a *Archive) rebuildDerived() {
 	}
 }
 
-// dropStaleSources invalidates candidates whose source file is missing or no longer matches the
-// recorded hash, and returns how many valid ones it dropped. It calls keep for every file that still
-// holds the measured code.
-func (a *Archive) dropStaleSources(keep func(source string)) int {
-	dropped := 0
+// dropStaleSources invalidates candidates whose source file no longer matches the recorded hash, and
+// returns how many valid ones it dropped. It calls keep for every file that still holds the measured
+// code. A file that cannot be read may come back, so its candidate stays as it is; missing lists the
+// errors of those that a search could still build on.
+func (a *Archive) dropStaleSources(keep func(source string)) (dropped int, missing []string) {
 	for _, c := range a.All {
 		if c.ID == "root" || c.SourceHash == "" || c.StaleSource != "" {
 			continue
 		}
 		b, err := os.ReadFile(c.SourcePath)
-		switch {
-		case err != nil:
-			c.StaleSource = "source file is unreadable: " + err.Error()
-		case hashContent(string(b)) != c.SourceHash:
-			c.StaleSource = "source file was changed after the measurement"
-		default:
+		if err != nil {
+			if c.Valid || c.Staged {
+				missing = append(missing, err.Error())
+			}
+			continue
+		}
+		if abs, aerr := filepath.Abs(c.SourcePath); aerr == nil {
+			c.SourcePath = abs
+		}
+		if hashContent(string(b)) == c.SourceHash {
 			keep(string(b))
 			continue
 		}
+		c.StaleSource = "source file was changed after the measurement"
 		if c.Valid {
 			dropped++
 		}
@@ -264,7 +269,7 @@ func (a *Archive) dropStaleSources(keep func(source string)) int {
 		delete(a.seenHash, c.SourceHash) // the code may be proposed and measured again
 	}
 	a.rebuildDerived()
-	return dropped
+	return dropped, missing
 }
 
 // Migrate copies each island's overall elite candidate to the next island ring neighbor.

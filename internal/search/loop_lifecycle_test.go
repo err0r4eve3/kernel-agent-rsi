@@ -13,9 +13,14 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+func init() {
+	infraRetryDelays = []time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
+}
 
 // The synthetic kernel's latency is A+B+C microseconds, so every edit has a known effect.
 const lifecycleCtrl = "#define A 40\n#define B 40\n#define C 20\nint k(){return A+B+C;}\n"
@@ -456,9 +461,9 @@ func TestDeadLLMStopsTheRun(t *testing.T) {
 // Weak models often send text that is not a proposal; that is not an outage.
 func TestUnusableRepliesDoNotStopTheRun(t *testing.T) {
 	t.Parallel()
-	r := &optimizeRun{llmFailures: map[string]int{}}
+	r := &optimizeRun{}
 	for i := 0; i < 3*maxConsecutiveLLMFailures; i++ {
-		if err := r.noteLLMResult(context.Background(), roleExecutor, fmt.Errorf("%w: no JSON", ErrUnusableReply)); err != nil {
+		if err := r.noteLLMResult(context.Background(), fmt.Errorf("%w: no JSON", ErrUnusableReply)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -546,5 +551,141 @@ func TestBrokenInfrastructureStopsTheRun(t *testing.T) {
 	s, err := RunOptimize(context.Background(), cfg)
 	if !errors.Is(err, adapter.ErrInfra) || calls.Load() != 1 || len(s.Candidates) != 1 {
 		t.Fatalf("want one LLM call and an infrastructure error, got err=%v calls=%d candidates=%d", err, calls.Load(), len(s.Candidates))
+	}
+}
+
+// The adapter fails its first two calls, like a GPU that needs a moment to recover.
+func TestShortInfrastructureFaultDoesNotEndTheSweep(t *testing.T) {
+	t.Parallel()
+	cfg, tmp := lifecycleConfig(t)
+	flaky := `for n in 1 2; do if mkdir "$0/fault$n" 2>/dev/null; then exit 1; fi; done; exec "$@"`
+	cfg.Adapter.BridgeCmd = append([]string{"/bin/sh", "-c", flaky, tmp}, cfg.Adapter.BridgeCmd...)
+	rep, err := RunAutotune(TuneConfig{
+		Ctx: context.Background(), TemplatePath: cfg.ControlPath, ControlPath: cfg.ControlPath, Cases: cfg.Cases, Adapter: cfg.Adapter,
+		Verifier: cfg.Verifier, SkipT0: true, OutputDir: filepath.Join(tmp, "tune"),
+		TimingMode: "warm", PairedProcs: 4, PairedSample: 4, Space: TuneSpace{Params: map[string][]string{"A": {"20"}}, Strategy: "grid"},
+	})
+	if err != nil || rep.BestGain < 15 {
+		t.Fatalf("the sweep must survive a short fault: gain=%v err=%v", rep.BestGain, err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "fault2")); err != nil {
+		t.Fatal("the test did not inject both faults")
+	}
+}
+
+func TestRetryInfraStopsOnCancelAndOtherErrors(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	plain := errors.New("candidate is wrong")
+	if err := retryInfra(context.Background(), func() error { calls++; return plain }); err != plain || calls != 1 {
+		t.Fatalf("only infrastructure errors are retried: calls=%d err=%v", calls, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	calls = 0
+	_ = retryInfra(ctx, func() error { calls++; cancel(); return adapter.ErrInfra })
+	if calls != 1 {
+		t.Fatalf("a canceled run must not try again: calls=%d", calls)
+	}
+}
+
+func TestBusyHostIsWaitedFor(t *testing.T) {
+	t.Parallel()
+	cfg, _ := lifecycleConfig(t)
+	cfg.Proposer = replaceProposer("f", "A 40", "A 20")
+	r, err := newOptimizeRun(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0 // the host is busy once before the candidate is written and once before it runs
+	r.probeReg.Register(probe.NewFuncProbe("host", probe.KindHost, func(context.Context) probe.Report {
+		if checks++; checks == 1 || checks == 3 {
+			return probe.Report{Status: probe.StatusFail}
+		}
+		return probe.Report{Status: probe.StatusPass}
+	}))
+	r.preflightIDs = []string{"host"}
+	if err := r.runLoop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if best := r.arch.Best(); best.Family != "f" || checks != 4 {
+		t.Fatalf("the candidate must be measured once the host is free: %+v checks=%d", best, checks)
+	}
+}
+
+type deadPlanner struct{ calls int }
+
+func (p *deadPlanner) Plan(context.Context, ProposalRequest, int, string, []string) (ExecutionPlan, error) {
+	p.calls++
+	return ExecutionPlan{}, errors.New("401 unauthorized")
+}
+
+func TestDeadPlannerLeavesTheExecutorRunning(t *testing.T) {
+	t.Parallel()
+	cfg, _ := lifecycleConfig(t)
+	cfg.Budget = 24 // the fifth planner failure comes after 15 direct steps
+	cfg.OrchestratorMode = "plan-execute"
+	pl := &deadPlanner{}
+	cfg.Planner = pl
+	n := 0
+	cfg.Proposer = &MockProposer{Fn: func(ProposalRequest) ProposalResponse {
+		n++
+		return ProposalResponse{Family: "f", CandidateSource: strings.Replace(lifecycleCtrl, "A 40", fmt.Sprintf("A %d", 40-n), 1)}
+	}}
+	if s := runLimited(t, cfg); s.IterationsRun != cfg.Budget || pl.calls < maxConsecutiveLLMFailures {
+		t.Fatalf("want the whole budget used, got %d iterations after %d planner calls", s.IterationsRun, pl.calls)
+	}
+}
+
+func TestResumeWithUnreadableSourceKeepsTheState(t *testing.T) {
+	t.Parallel()
+	cfg, tmp := lifecycleConfig(t)
+	cfg.StateFile = filepath.Join(tmp, "state.json")
+	cfg.Proposer = replaceProposer("f", "A 40", "A 20")
+	first := candidateByFamily(t, runLimited(t, cfg), "f")
+	before, _ := os.ReadFile(cfg.StateFile)
+	hidden := first.SourcePath + ".away"
+	if err := os.Rename(first.SourcePath, hidden); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Proposer = replaceProposer("g", "B 40", "B 35")
+	if _, err := RunOptimize(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), first.SourcePath) {
+		t.Fatalf("want an error that names the file, got %v", err)
+	}
+	if after, _ := os.ReadFile(cfg.StateFile); string(after) != string(before) {
+		t.Fatal("a refused resume must not change the state file")
+	}
+	if err := os.Rename(hidden, first.SourcePath); err != nil {
+		t.Fatal(err)
+	}
+	if g := candidateByFamily(t, runLimited(t, cfg), "g"); g.ParentID != first.ID {
+		t.Fatalf("the restored candidate must be the parent again, got %s", g.ParentID)
+	}
+}
+
+func TestRelativeOutputDirIsRecordedAbsolute(t *testing.T) {
+	cfg, tmp := lifecycleConfig(t)
+	t.Chdir(tmp)
+	cfg.OutputDir = "rel-out"
+	cfg.Proposer = replaceProposer("f", "A 40", "A 20")
+	if c := candidateByFamily(t, runLimited(t, cfg), "f"); !filepath.IsAbs(c.SourcePath) {
+		t.Fatalf("source path %q breaks a resume from another directory", c.SourcePath)
+	}
+}
+
+func TestProfilerHoldsTheDevice(t *testing.T) {
+	t.Setenv("KARSI_GPU_LOCK_DIR", t.TempDir())
+	_, unlock, err := adapter.LockDevice(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	show := []string{"/bin/sh", "-c", "echo held=$KARSI_GPU_LOCK_HELD"}
+	short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if out := runProfileCmd(short, show, "k.c", 1, "", 7); out != "" {
+		t.Fatalf("the profiler ran while another run held the GPU: %q", out)
+	}
+	unlock()
+	if out := runProfileCmd(context.Background(), show, "k.c", 1, "", 7); out != "held=7" {
+		t.Fatalf("a nested adapter must see the held device, got %q", out)
 	}
 }

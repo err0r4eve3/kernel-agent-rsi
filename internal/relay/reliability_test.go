@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -223,5 +224,22 @@ func TestGuardCoversHashlineEdits(t *testing.T) {
 	whole := search.ProposalResponse{CandidateSource: strings.Replace(parentSrc, "1e-2f", "1e9f", 1)}
 	if v := CheckProposal(parentSrc, whole, GuardConfig{AllowWholeFile: true}); len(v) == 0 {
 		t.Error("whole-file rewrite must not change a protected region")
+	}
+}
+
+func TestUnusableRepliesMoveOnToTheNextCard(t *testing.T) {
+	q := Queue{Path: filepath.Join(t.TempDir(), "q.json")}
+	if _, err := q.Enqueue([]Card{{Title: "one", MaxAttempts: 2}, {Title: "two", MaxAttempts: 2}}, "a"); err != nil {
+		t.Fatal(err)
+	}
+	p := &PlanProposer{Queue: q, Inner: fnProposer(func() (search.ProposalResponse, error) {
+		return search.ProposalResponse{}, fmt.Errorf("%w: prose instead of JSON", search.ErrUnusableReply)
+	})}
+	for i := 0; i < 3; i++ {
+		_, _ = p.Propose(context.Background(), search.ProposalRequest{ParentSource: parentSrc})
+	}
+	cards, _ := q.Load()
+	if cards[0].Status != StatusTried || cards[0].Attempts != 2 || cards[1].Attempts != 1 {
+		t.Fatalf("the second card must get its turn: %+v", cards)
 	}
 }

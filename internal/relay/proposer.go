@@ -56,7 +56,8 @@ func (p *PlanProposer) Propose(ctx context.Context, req search.ProposalRequest) 
 		var err error
 		resp, err = p.Inner.Propose(ctx, r)
 		if err != nil {
-			if card != nil && req.RepairAttempt == 0 {
+			// An unusable answer is still a try; a refund would keep this card at the head forever.
+			if card != nil && req.RepairAttempt == 0 && !errors.Is(err, search.ErrUnusableReply) {
 				if rerr := p.Queue.Release(card.ID); rerr != nil {
 					err = errors.Join(err, rerr)
 				}

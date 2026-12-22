@@ -129,17 +129,25 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 	if c.stagingTTL > 0 {
 		screenCfg.T1PruneMaxRegressionPct = 0
 	}
-	_, err := r.sched.Submit(ctx, scheduler.WorkItem{
-		ID:         c.id,
-		CampaignID: r.campaignID,
-		Kind:       scheduler.ResourceGPU,
-		Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
-		Preflight:  r.preflightIDs,
-		Execute: func(sctx context.Context) error {
-			var ferr error
-			c.rep, ferr = r.screen(sctx, screenCfg)
-			return ferr
-		},
+	// The retry covers the preflight probes too: a busy host is as temporary as a GPU fault.
+	err := retryInfra(ctx, func() error {
+		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
+			ID:         c.id,
+			CampaignID: r.campaignID,
+			Kind:       scheduler.ResourceGPU,
+			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
+			Preflight:  r.preflightIDs,
+			Execute: func(sctx context.Context) error {
+				screenCfg.Ctx = sctx
+				var ferr error
+				c.rep, ferr = funnel.RunScreen(screenCfg)
+				return ferr
+			},
+		})
+		if err != nil && strings.Contains(err.Error(), "preflight probe") {
+			err = hostGuardFault(err)
+		}
+		return err
 	})
 	r.totalEvalMs += time.Since(c.evalStart).Milliseconds()
 	if stopsRun(ctx, err) {
@@ -147,10 +155,6 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 		return attemptDone
 	}
 	if err != nil {
-		if len(r.preflightIDs) > 0 && strings.Contains(err.Error(), "preflight probe") {
-			c.outcome.err = fmt.Errorf("host guard blocked GPU eval: %w", err)
-			return attemptDone
-		}
 		c.brokenSrc = c.src
 		var eLines []int
 		c.diagTrace, eLines = r.compressDiag(err.Error())
@@ -289,7 +293,7 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 			r.mu.Unlock()
 		}
 		if shouldProfile {
-			if prof := runProfileCmd(ctx, r.cfg.ProfileCmd, c.path, r.cfg.Cases[0], r.sourceCacheDir(c.path)); prof != "" {
+			if prof := runProfileCmd(ctx, r.cfg.ProfileCmd, c.path, r.cfg.Cases[0], r.sourceCacheDir(c.path), r.defaultDev); prof != "" {
 				line += "\nprofile: " + prof
 				r.mu.Lock()
 				r.sum.Telemetry.ProfileRuns++

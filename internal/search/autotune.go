@@ -197,7 +197,11 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 	if err := os.WriteFile(candPath, []byte(renderTemplate(t.tmpl, params)), 0o644); err != nil {
 		return TuneTrial{}, err
 	}
-	srep, err := funnel.RunScreen(t.screenConfig(idx, candPath, t1Only, devIdx))
+	var srep funnel.ScreenReport
+	err := retryInfra(t.cfg.Ctx, func() (err error) {
+		srep, err = funnel.RunScreen(t.screenConfig(idx, candPath, t1Only, devIdx))
+		return err
+	})
 	if err != nil {
 		return TuneTrial{}, err
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
@@ -145,8 +146,9 @@ func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
 	r.lh.storeGain(ctx, gain, string(parentSrc), string(src), &r.sum)
 }
 
-// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary.
-func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string) string {
+// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
+// GPU, because a profiler would disturb the measurements of another run on the same device.
+func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int) string {
 	if len(tmpl) == 0 {
 		return ""
 	}
@@ -159,9 +161,16 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 		}
 		args[i] = a
 	}
+	ctx, unlock, err := adapter.LockDevice(ctx, device)
+	if err != nil {
+		return ""
+	}
+	defer unlock()
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: args,
-		Timeout: 300 * time.Second,
+		Command:      args,
+		Env:          adapter.HeldEnv(ctx),
+		Timeout:      300 * time.Second,
+		GuardOrphans: true,
 	})
 	if err != nil {
 		return ""

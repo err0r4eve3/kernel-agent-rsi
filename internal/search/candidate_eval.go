@@ -168,12 +168,12 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 	r.recordPromptTokens(repaired)
 	if rerr != nil {
 		r.sum.Telemetry.FailedLLMCalls++
-		c.outcome.err = r.noteLLMResult(ctx, roleExecutor, rerr)
+		c.outcome.err = r.noteLLMResult(ctx, rerr)
 		r.recordFailureDigest("repair proposer error: " + rerr.Error())
 		c.outcome.summary = "repair error"
 		return false
 	}
-	r.llmFailures[roleExecutor] = 0
+	r.llmFailures = 0
 	if r.execSession != nil {
 		r.execSession.CommitPrepared(rTurn, CompactAssistantJSON(repaired))
 	}
@@ -320,8 +320,12 @@ func (r *optimizeRun) checkSweepNovelty(c *candidateEval) attemptResult {
 
 func (r *optimizeRun) writeCandidate(ctx context.Context, c *candidateEval) error {
 	if len(r.preflightIDs) > 0 {
-		if _, err := r.probeReg.Preflight(ctx, r.preflightIDs...); err != nil {
-			return fmt.Errorf("host guard blocked GPU eval: %w", err)
+		err := retryInfra(ctx, func() error {
+			_, err := r.probeReg.Preflight(ctx, r.preflightIDs...)
+			return hostGuardFault(err)
+		})
+		if err != nil {
+			return err
 		}
 	}
 	c.id = fmt.Sprintf("%s-r%d", c.tag, c.attempt)

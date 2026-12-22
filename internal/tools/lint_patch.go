@@ -149,6 +149,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		maxReplace = DefaultMaxReplaceBytes
 	}
 	pats := compileProtectedPatterns(req.ProtectedPatterns)
+	lockBase := req.ParentSource
 
 	// Whole-file rewrite path.
 	if strings.TrimSpace(req.CandidateSource) != "" {
@@ -231,10 +232,20 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		res.WSOK = true
 		res.AppliedOn = appliedOn
 		res.PatchedSource = patched
+		lockBase = base
 
 		if pErr := checkProtectedWholeFile(base, patched, pats); pErr != "" {
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, pErr)
+			return res
+		}
+	}
+
+	// Enforce evolve-block, KARSI-LOCKED/PROTECTED, and block-comment balance for callers of LintAndCheckPatch.
+	if lockBase != "" {
+		if vs := patch.ValidateLockedRegions(lockBase, res.PatchedSource, patch.LockPolicy{}); len(vs) > 0 {
+			res.ProtectedOK = false
+			res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("%s: %s", vs[0].Rule, vs[0].Message))
 			return res
 		}
 	}
@@ -378,15 +389,11 @@ func checkProtectedWholeFile(before, after string, pats []*regexp.Regexp) string
 			return fmt.Sprintf("edit modifies code outside %s/%s region", EditableBegin, EditableEnd)
 		}
 	}
-	// 3. Enforce evolve-block, KARSI-LOCKED/PROTECTED, and block-comment balance across regions.
-	if vs := patch.ValidateLockedRegions(before, after, patch.LockPolicy{}); len(vs) > 0 {
-		return fmt.Sprintf("%s: %s", vs[0].Rule, vs[0].Message)
-	}
-	// 4. Protected line patterns (tolerance, timing, IO, exec) cannot be removed, altered, or added.
+	// 3. Protected line patterns (tolerance, timing, IO, exec) cannot be removed, altered, or added.
 	if line := changedProtectedLine(before, after, pats); line != "" {
 		return fmt.Sprintf("changes protected line %q (tolerance/timing/IO code is off limits)", clipStr(line, 80))
 	}
-	// 5. Detect banned calls split across line continuations or block comments.
+	// 4. Detect banned calls split across line continuations or block comments.
 	if hit := addedCollapsedProtectedCall(before, after, pats); hit != "" {
 		return fmt.Sprintf("protected call added across comment/continuation: %q", clipStr(hit, 80))
 	}

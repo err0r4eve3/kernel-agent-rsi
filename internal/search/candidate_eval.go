@@ -212,22 +212,6 @@ func (r *optimizeRun) sameCode(a, b string) bool {
 
 // checkEditRules rejects sources that break an edit policy, before any compile or GPU time.
 func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
-	// Deterministic evolve-block / locked-region / entry-signature guard (0 ms, pre-compile).
-	// Run before CheckProtectedDiff so region/signature breaches are attributed to LockRejects.
-	if lvs := patch.ValidateLockedRegions(c.snap.parentSource, c.src, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures}); len(lvs) > 0 {
-		r.mu.Lock()
-		r.sum.Telemetry.LockRejects++
-		r.mu.Unlock()
-		c.brokenSrc = c.src
-		msgs := make([]string, 0, len(lvs))
-		for _, lv := range lvs {
-			msgs = append(msgs, lv.Rule+": "+lv.Message)
-		}
-		c.diagTrace = "locked region violation: " + strings.Join(msgs, "; ")
-		r.recordFailureDigest(c.diagTrace)
-		c.outcome.summary = "lock reject: " + lvs[0].Rule
-		return attemptRepair
-	}
 	if gErr := checkSearchPatchGuard(c.snap.parentSource, c.src, c.prop, r.cfg); gErr != "" {
 		r.mu.Lock()
 		r.sum.Telemetry.PatchGuardRejects++
@@ -246,6 +230,21 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 			r.recordFailureDigest("syntax: " + c.diagTrace)
 			return attemptRepair
 		}
+	}
+	// Deterministic evolve-block / locked-region / entry-signature guard (0 ms, pre-compile).
+	if lvs := patch.ValidateLockedRegions(c.snap.parentSource, c.src, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures}); len(lvs) > 0 {
+		r.mu.Lock()
+		r.sum.Telemetry.LockRejects++
+		r.mu.Unlock()
+		c.brokenSrc = c.src
+		msgs := make([]string, 0, len(lvs))
+		for _, lv := range lvs {
+			msgs = append(msgs, lv.Rule+": "+lv.Message)
+		}
+		c.diagTrace = "locked region violation: " + strings.Join(msgs, "; ")
+		r.recordFailureDigest(c.diagTrace)
+		c.outcome.summary = "lock reject: " + lvs[0].Rule
+		return attemptRepair
 	}
 	// Deterministic anti-trivial diff gate (comment/whitespace/rename no-op). A pure sweep leaves the
 	// source unchanged on purpose.

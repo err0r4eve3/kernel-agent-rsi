@@ -2,11 +2,11 @@
 id: maca-porting-traps-and-dsl
 title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-08)
 backend: maca
-tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, kp22, kp23, kp24, kp25]
+tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26]
 ---
-# CUDA / Triton / TileLang → MXMACA Porting Traps (`TRAP_01–TRAP_08`)
+# CUDA / Triton / TileLang → MXMACA Porting Traps (`TRAP_01–TRAP_09`)
 
-Run static lint (`KP11–KP13`, `KP22–KP25`) before compiling or queuing any ported kernel on MACA.
+Run static lint (`KP11–KP13`, `KP22–KP26`) before compiling or queuing any ported kernel on MACA.
 
 | ID | Anti-Pattern | Consequence | Fix |
 | --- | --- | --- | --- |
@@ -17,7 +17,13 @@ Run static lint (`KP11–KP13`, `KP22–KP25`) before compiling or queuing any p
 | `TRAP_05` | Hardcoded NVIDIA SM grid constants (`108`, `132`, `216`, `264`, `78`) | Severe tail wave quantization (up to ~1.9× slower) (`KP23`) | Read `prop.multiProcessorCount` via `mcGetDeviceProperties`; for comm overlap use `k * (N_ap - N_comm)` |
 | `TRAP_06` | `mcMalloc`/`cudaMalloc`/`torch.empty` buffer `>= 2 MB` left unzeroed before `atomicAdd` / Split-K accum | Passes `< 2 MB` unit tests, produces random NaNs in large-context production (`KP22`) | MXMACA only auto-zeroes allocations `< 2 MB`; always call `mcMemsetAsync` or `torch.zeros` |
 | `TRAP_07` | TileLang `T.gemm` with `float16` accum or FlagTree `tl.dot` with `BLOCK_SIZE_M=8` | Compile error or backend ICE (`KP24`/`KP25`) | Force `float32` accumulator in TileLang `T.alloc_fragment`; enforce `BLOCK_M/N/K >= 16` (multiple of 16) in Triton `tl.dot`; avoid `T.serial` reductions |
-| `TRAP_08` | Running H100 native FP8 path blindly on XCORE 1.0 (`xcore1000`) | Unsupported op or slow software fallback | Route `xcore1500` to native FP8 Tensor MMA; on `xcore1000` use INT8 W8A8 (`16x16x32i8`) for Prefill and W8A8/W4A8 (or branchless register FP8→BF16) for Decode |
+| `TRAP_08` | Assuming native FP8 Tensor MMA on `xcore1000` or unverified `xcore1500` | Unsupported op or slow software fallback (public MXMACA manuals omit native FP8 MMA builtins) | Require a local Day-0 Probe before assuming native FP8 MMA on `xcore1500`; default to BF16/FP16 (`16x16x16` + FP32 accum), INT8 W8A8 (`16x16x32i8`), or branchless software FP8→BF16 decode |
+| `TRAP_09` | TileLang/MACA `swizzle_bytes > 256` (`512` or `1024`) | WSM shared-memory overflow or instability (`KP26`) | Restrict `swizzle_bytes` to `{64, 128, 256}` |
+
+## MACA DSL Priority (Autonomous Search)
+- **Stage 1 default**: target `FlagTree Triton/TLE` (also evaluate vendor `mcTriton` `pipeline="cpasync", scenario="mla"`).
+- **Stage 2 escalation**: drop to `McFlashInfer`-style `xcore1000`/`xcore1500` C++ templates only after profiling confirms a compiler ceiling.
+- **Avoid**: investing search effort in `tilelang-metax` FP8/V3.2 paths (publicly stalled with open backend gaps).
 
 ## Additional Wave64 P2P & Triton Safety Rules
 - **P2P AllReduce sync (`custom_all_reduce`)**: never assume 32-lane independent sliding-window signal publishing on Wave64. Have `threadIdx.x < world_size` in one wave issue `__threadfence_system()` + `atomicExch_system` + poll.

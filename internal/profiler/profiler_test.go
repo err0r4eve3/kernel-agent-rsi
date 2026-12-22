@@ -247,3 +247,99 @@ func TestMcProfilerDirectoryAndCustomTemplate(t *testing.T) {
 		t.Fatalf("expected STALL_001 lever from mctracer timeline, got: %s", traceLevers)
 	}
 }
+
+func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
+	argv := BuildMcProfilerCommand(RunConfig{
+		ProfilerBin: "/opt/linux-perf-kit/mcProfiler",
+		ConfigPath:  "config/default.json",
+		KernelName:  "flash_mla_decode",
+		LaunchCount: 1,
+		Command:     []string{"./bench", "--arg", "hello world"},
+	}, "/tmp/out")
+	joined := strings.Join(argv, " ")
+	if len(argv) < 2 || argv[1] != "perf_exec" {
+		t.Fatalf("expected perf_exec subcommand, got %v", argv)
+	}
+	if strings.Contains(joined, "--single-pass") {
+		t.Fatalf("must not emit --single-pass by default: %v", argv)
+	}
+	for _, want := range []string{"--config", "--kernelnames", "flash_mla_decode", "--counts", "1", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
+		found := false
+		for _, a := range argv {
+			if a == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing %q in mcProfiler argv: %v", want, argv)
+		}
+	}
+
+	targv := BuildMcTracerCommand(RunConfig{Command: []string{"./prog"}}, "/tmp/trace")
+	tjoined := strings.Join(targv, " ")
+	if !strings.Contains(tjoined, "--ip 127.0.0.1") || !strings.Contains(tjoined, "--odname /tmp/trace") {
+		t.Fatalf("expected --ip 127.0.0.1 and --odname in mcTracer argv: %v", targv)
+	}
+
+	// Fake mcProfiler verifies automatic CWD resolution into its install dir for relative config/.
+	kitDir := filepath.Join(t.TempDir(), "linux-perf-kit")
+	if err := os.MkdirAll(filepath.Join(kitDir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kitDir, "config", "batches.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(kitDir, "mcProfiler")
+	script := `#!/bin/sh
+if [ ! -f config/batches.json ]; then
+  echo "missing relative config/batches.json in cwd=$(pwd)" >&2
+  exit 2
+fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '{"name":"k_ok","device_time_us":12.0}\n' > "$out/report.json"
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	liveRep, err := Run(RunConfig{
+		Backend:     BackendMcProfiler,
+		ProfilerBin: fakeBin,
+		Command:     []string{"./prog"},
+		Verifier:    client,
+	})
+	if err != nil || len(liveRep.Kernels) != 1 || liveRep.Kernels[0].Name != "k_ok" {
+		t.Fatalf("expected fake mcProfiler live run to resolve relative config/, got %+v err=%v", liveRep, err)
+	}
+
+	// Overflow duty guard (>100%) must strip invalid ComputePct and warn.
+	overflowJSON := []byte(`{"name":"gemm_bad","device_time_us":20.0,"ap_mma_duty":1527.43,"ap_mte_duty":373.27}`)
+	ovProf, err := ParseMcProfilerJSON(overflowJSON)
+	if err != nil {
+		t.Fatalf("ParseMcProfilerJSON overflow failed: %v", err)
+	}
+	if ovProf.Kernels[0].ComputePct != nil {
+		t.Fatalf("expected invalid ComputePct stripped to nil, got %v", *ovProf.Kernels[0].ComputePct)
+	}
+	if _, exists := ovProf.Kernels[0].RawMetrics["ap_mte_duty"]; exists {
+		t.Fatalf("expected invalid ap_mte_duty removed from RawMetrics")
+	}
+	if !strings.Contains(strings.Join(ovProf.Warnings, "\n"), "mcprofiler_invalid_duty_overflow") {
+		t.Fatalf("expected mcprofiler_invalid_duty_overflow warning, got %v", ovProf.Warnings)
+	}
+}

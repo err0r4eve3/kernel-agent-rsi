@@ -6,11 +6,10 @@ tags: [flashmla, mla, etap, scheduling, cuda-graph, anti-cheat, audit]
 
 # FlashMLA-ETAP Scheduling & Three-Axis Anti-Cheat
 
-## 1. Transpose-Aligned MLA Pipeline (ETAP)
+## 1. Transpose-Aligned MLA Pipeline (ETAP) — Hopper Asymmetric WGMMA Only
 - Reference: `FlashMLA-ETAP` (`arXiv:2506.01969`).
-- Core bottleneck on small-batch / low-SM-head-count GPUs: naive GEMM/MMA layouts under-fill the M dimension and waste tensor-core compute on padding.
-- Optimization hypothesis: transpose the attention compute tile so the **KV context length** aligns directly with the matrix instruction's M dimension, eliminating padding waste and improving numerical stability (lower online-softmax error).
-- Apply only after verifying shape alignment and running two-sided numerical error-ratio checks (`cand_err / ctrl_err`).
+- **Scope**: applicable to **asymmetric Hopper WGMMA (`M >= 64, N >= 8/16`)**, where small-batch / TP=8 decode (`16` query rows) under-fills the M dimension and wastes up to 75% of Tensor Core compute on padding. Transposing KV length into M eliminates padding waste and can reduce online-softmax error.
+- **MACA / Symmetric 16×16 MMA Exclusion**: **disable ETAP transpose on MACA**. `__builtin_mxc_mma_16x16x16*` is symmetric (`M = N = 16`); TP=8 (`16` query rows) already has zero padding in standard non-transposed layout, and TP=16 (`8` rows) pads identically before and after transpose. Transposing on MACA only adds cross-wavefront Softmax reduction and 16–32 KiB WSM transpose buffers against the WSM ceiling. Keep standard non-transposed layout with `__builtin_mxc_load_shared_trans_*` and `cand_err / ctrl_err` checks.
 
 ## 2. On-Device Dynamic Work Scheduling & Graph Capture
 - **Dynamic balancing** (ThunderMLA pattern): for variable-length decode batches causing SM tail imbalance, consider persistent CTA work queues rather than static one-block-per-head launches.

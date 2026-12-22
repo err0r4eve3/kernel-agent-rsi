@@ -2,12 +2,12 @@
 id: flash-mla-split-kv-lse
 title: Kernel Zoo — FlashMLA Split-KV, LSE Merge, FP8 NoPE/RoPE & Numerical Triage
 backend: generic
-tags: [flash_mla, split-kv, lse, fp8, rope, nope, vertical-split, numerical-diag, tp, dp-attention, fnuz, w8a8]
+tags: [flash_mla, split-kv, lse, fp8, rope, nope, vertical-split, numerical-diag, tp, dp-attention, fnuz, w8a8, 656b, empty-split]
 ---
 # Kernel Zoo: FlashMLA Split-KV & Numerical Triage
 
-- **Mixed-precision latent accounting**: Model MLA KV bytes separately as `d_nope * kv_dtype_bytes + d_rope * rope_dtype_bytes + ceil(d_nope/128) * 4` (for FP8 scale factors).
-- **Split-KV trade-off**: When `wave_efficiency < 0.65` and `seq_kv >= 512`, split `seq_kv` across CTAs (e.g. `suggested_num_splits` from `attention-roofline`), writing FP32 partial `(O, LSE)` only when overhead stays under 15% of HBM traffic.
+- **Mixed-precision latent accounting & 656B WSM/swizzle alignment**: Model MLA KV bytes separately as `d_nope * kv_dtype_bytes + d_rope * rope_dtype_bytes + ceil(d_nope/128) * 4`. For the standard `656 B` token layout (`512 B` FP8 NoPE + `16 B` FP32 scale + `128 B` BF16 RoPE), a 64-token page occupies `41.0 KiB` (2-stage full-page double buffer = `82 KiB`, exceeding a 64 KiB AP WSM ceiling), and `656 = 41 * 16` is 128-bit global-aligned but not 64/128/256 B WSM swizzle-aligned. Shrink `B_c` to `{16, 32}` (relative to `wsm_bytes_per_ap` from `--arch-spec`) and decouple NoPE/Scale/RoPE buffers. Under software FP8→BF16 decode, `32` NoPE + `4` RoPE steps of `16x16x16bf16` accumulate seamlessly into one FP32 accumulator (apply each per-128 scale every 8 steps).
+- **Split-KV trade-off & empty-split guard**: When `wave_efficiency < 0.65` and `seq_kv >= 512`, split `seq_kv` across CTAs (e.g. `suggested_num_splits` from `attention-roofline`), writing FP32 partial `(O, LSE)` only when overhead stays under 15% of HBM traffic. In Combine kernels, explicitly skip all-invalid / `lse = -inf` empty splits to prevent ghost softmax denominator weights or `NaN`.
 - **Vertical accumulator split (`O_L / O_R`)**: Partition wide output tiles (e.g. `d_v = 512`) into two halves across warps/warpgroups to keep register pressure below spill thresholds.
 - **TP vs DP-Attention arithmetic intensity boundary**: Absorbed MLA decode arithmetic intensity scales linearly with `local_heads_q / kv_dtype_bytes`. Full-head single-rank (TP=1, e.g. 128 heads) crosses into compute-bound on many accelerators, but wide TP sharding (e.g. TP8 -> 16 local heads) divides AI by TP and drops the kernel back into memory-bandwidth-bound. Pair MLA with DP-Attention instead of wide TP when optimizing decode compute utilization.
 - **Numerical failure triage (`diag numerical`)**:

@@ -431,14 +431,6 @@ fn classify_bottleneck(
         }
     }
 
-    if let Some(hit) = k.l2_hit_pct {
-        if hit.is_finite() && hit < 50.0 {
-            levers.push(format!(
-                "Low L2 hit rate ({hit:.1}%): swizzle CTA rasterization order or tile KV-cache blocks for L2 locality"
-            ));
-        }
-    }
-
     // MACA mcTracer / mcProfiler PMU stall-tree rules (STALL_001, STALL_002, STALL_005).
     let raw_get = |target: &str| -> Option<f64> {
         k.raw_metrics
@@ -504,6 +496,7 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
     let mut diagnoses = Vec::with_capacity(req.kernels.len());
 
     let mut mcprof_window_warned = false;
+    let mut mcprof_duty_warned = false;
 
     for k in &req.kernels {
         let mut kwarnings = Vec::new();
@@ -534,6 +527,61 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
                 }
             }
         }
+
+        let sanitized_k;
+        let k_for_cls = if backend == "mcprofiler" {
+            let mut bad_duty = Vec::new();
+            if let Some(v) = k.compute_pct {
+                if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                    bad_duty.push(format!("compute_pct={v}"));
+                }
+            }
+            if let Some(v) = k.memory_pct {
+                if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                    bad_duty.push(format!("memory_pct={v}"));
+                }
+            }
+            let mut bad_raw_keys = Vec::new();
+            for (rk, &rv) in &k.raw_metrics {
+                if rk.to_ascii_lowercase().contains("duty")
+                    && (!rv.is_finite() || !(0.0..=100.0).contains(&rv))
+                {
+                    bad_duty.push(format!("{rk}={rv}"));
+                    bad_raw_keys.push(rk.clone());
+                }
+            }
+            if !bad_duty.is_empty() {
+                let mut sk = k.clone();
+                if let Some(v) = sk.compute_pct {
+                    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                        sk.compute_pct = None;
+                    }
+                }
+                if let Some(v) = sk.memory_pct {
+                    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                        sk.memory_pct = None;
+                    }
+                }
+                for rk in bad_raw_keys {
+                    sk.raw_metrics.remove(&rk);
+                }
+                let msg = format!(
+                    "mcprofiler_invalid_duty_overflow: out-of-range duty metrics [{}] ignored (disable --single-pass and rerun multi-pass)",
+                    bad_duty.join(", ")
+                );
+                kwarnings.push(msg.clone());
+                if !mcprof_duty_warned {
+                    global_warnings.push(msg);
+                    mcprof_duty_warned = true;
+                }
+                sanitized_k = sk;
+                &sanitized_k
+            } else {
+                k
+            }
+        } else {
+            k
+        };
 
         let byte_floor = match (
             k.device_time_us,
@@ -579,7 +627,7 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             }
         }
 
-        let (bottleneck, levers, anti) = classify_bottleneck(k, &occ, roofline.as_ref());
+        let (bottleneck, levers, anti) = classify_bottleneck(k_for_cls, &occ, roofline.as_ref());
         diagnoses.push(KernelDiagnosis {
             name: k.name.clone(),
             device_time_us: k.device_time_us,
@@ -916,5 +964,33 @@ mod tests {
         .unwrap();
         let joined_zero = rep_zero.kernels[0].recommended_levers.join("\n");
         assert!(!joined_zero.contains("STALL_005"), "0.0 WSM should not trigger STALL_005: {joined_zero}");
+    }
+
+    #[test]
+    fn test_mcprofiler_invalid_duty_overflow_sanitized() {
+        let mut raw = std::collections::BTreeMap::new();
+        raw.insert("ap_mte_duty".into(), 373.27);
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "mcprofiler".into(),
+            arch_spec: Some(sample_arch()),
+            kernels: vec![ProfileKernelInput {
+                name: "gemm_single_pass".into(),
+                device_time_us: Some(25.0),
+                compute_pct: Some(1527.43),
+                l2_hit_pct: Some(30.0),
+                raw_metrics: raw,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let k = &rep.kernels[0];
+        assert_ne!(k.bottleneck, "compute_mte_bound");
+        assert!(rep.warnings.iter().any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
+        assert!(k.warnings.iter().any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
+        assert_eq!(
+            k.recommended_levers.iter().filter(|l| l.contains("Low L2 hit rate")).count(),
+            1
+        );
     }
 }

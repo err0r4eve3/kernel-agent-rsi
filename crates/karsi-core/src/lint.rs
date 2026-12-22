@@ -1173,6 +1173,35 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    // KP26: MACA WSM swizzle_bytes > 256 (512/1024 risks shared-memory overflow or instability).
+    if is_maca_target {
+        let scan_lines = if is_python_dsl && is_cuda_cpp {
+            strip_comments_and_strings(source)
+        } else {
+            code_lines.clone()
+        };
+        let re_swizzle_bytes = Regex::new(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b").unwrap();
+        for (lineno, code_part) in &scan_lines {
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let no_py_comment = code_part.split('#').next().unwrap_or(code_part);
+            for caps in re_swizzle_bytes.captures_iter(no_py_comment) {
+                if let Ok(val) = caps[1].parse::<u64>() {
+                    if val > 256 {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP26".into(),
+                            severity: port_sev,
+                            line: *lineno,
+                            message: format!(
+                                "maca-wsm-swizzle-overflow: swizzle_bytes={val} exceeds safe MACA WSM swizzle set {{64, 128, 256}} and risks shared-memory overflow or instability; restrict swizzle_bytes <= 256"
+                            ),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     build_report("kernel", diags)
 }
 
@@ -2263,5 +2292,24 @@ def gemm(A, B, C):
 "#;
         let r24_in = lint_kernel_source(tl_fp16_in, &maca_pol);
         assert!(!r24_in.diagnostics.iter().any(|d| d.rule_id == "KP24"), "{r24_in:?}");
+
+        // KP26: swizzle_bytes > 256 on MACA/Wave64 triggers warning; <= 256, comments, and CUDA pass.
+        let bad_swizzle = "swizzle_bytes = 512\nconfig = dict(swizzle_bytes=1024)\n";
+        let r26 = lint_kernel_source(bad_swizzle, &maca_pol);
+        assert_eq!(r26.diagnostics.iter().filter(|d| d.rule_id == "KP26").count(), 2, "{r26:?}");
+        let r26_py64 = lint_kernel_source(bad_swizzle, &py64_pol);
+        assert_eq!(r26_py64.diagnostics.iter().filter(|d| d.rule_id == "KP26").count(), 2, "{r26_py64:?}");
+
+        let ok_swizzle = "# swizzle_bytes = 512\nswizzle_bytes = 256\ns2 = 128\ns3: int = 64\n";
+        let r26_ok = lint_kernel_source(ok_swizzle, &maca_pol);
+        assert!(!r26_ok.diagnostics.iter().any(|d| d.rule_id == "KP26"), "{r26_ok:?}");
+
+        let cuda_pol = PreflightPolicy {
+            language: "python".into(),
+            target_warp_size: Some(32),
+            ..Default::default()
+        };
+        let r26_cuda = lint_kernel_source(bad_swizzle, &cuda_pol);
+        assert!(!r26_cuda.diagnostics.iter().any(|d| d.rule_id == "KP26"), "{r26_cuda:?}");
     }
 }

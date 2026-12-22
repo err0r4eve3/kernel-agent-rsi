@@ -17,7 +17,11 @@ import (
 )
 
 func runIsolated(ctx context.Context, argv []string) (stdout, stderr []byte, err error) {
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv})
+	return runIsolatedInDir(ctx, "", argv)
+}
+
+func runIsolatedInDir(ctx context.Context, dir string, argv []string) (stdout, stderr []byte, err error) {
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv, Dir: dir})
 	return res.Stdout, res.Stderr, err
 }
 
@@ -98,7 +102,16 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 
 	case BackendMcProfiler:
 		argv := BuildMcProfilerCommand(cfg, outDir)
-		if _, stderr, err := runIsolated(ctx, argv); err != nil {
+		workDir := cfg.WorkDir
+		if workDir == "" && cfg.ProfilerBin != "" {
+			dir := filepath.Dir(cfg.ProfilerBin)
+			if dir != "." && dir != "" {
+				if info, serr := os.Stat(dir); serr == nil && info.IsDir() {
+					workDir = dir
+				}
+			}
+		}
+		if _, stderr, err := runIsolatedInDir(ctx, workDir, argv); err != nil {
 			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
 		}
 		return ParseMcProfilerPath(outDir)

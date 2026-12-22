@@ -5,27 +5,98 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// BuildMcProfilerCommand builds the MetaX mcProfiler CLI command using public flags.
+func joinShellCommand(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		if a == "" || strings.ContainsAny(a, " \t\n'\"\\$`!&;|<>()*?[]{}~") {
+			quoted[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		} else {
+			quoted[i] = a
+		}
+	}
+	return strings.Join(quoted, " ")
+}
+
+// BuildMcProfilerCommand builds the Linux mcProfiler CLI `perf_exec` command.
+// It intentionally never emits `--single-pass` because C500 `--single-pass` can
+// report invalid derived duty percentages (>100%).
 func BuildMcProfilerCommand(cfg RunConfig, outDir string) []string {
 	bin := cfg.ProfilerBin
 	if bin == "" {
-		bin = "mcprofiler"
+		bin = "mcProfiler"
 	}
-	args := []string{bin}
+	args := []string{bin, "perf_exec"}
 	if cfg.ConfigPath != "" {
 		args = append(args, "--config", cfg.ConfigPath)
 	}
-	args = append(args, "--output", outDir, "--")
+	if cfg.KernelName != "" {
+		args = append(args, "--kernelnames", cfg.KernelName)
+	}
+	if cfg.LaunchCount > 0 {
+		args = append(args, "--counts", strconv.Itoa(cfg.LaunchCount))
+	}
+	args = append(args, "--output", outDir)
+	if len(cfg.Command) > 0 {
+		args = append(args, "--cmdline", joinShellCommand(cfg.Command))
+	}
+	return args
+}
+
+// BuildMcTracerCommand builds the mcTracer CLI command with `--ip 127.0.0.1`
+// to avoid container RPC connect timeouts.
+func BuildMcTracerCommand(cfg RunConfig, outDir string) []string {
+	bin := cfg.ProfilerBin
+	if bin == "" {
+		bin = "mcTracer"
+	}
+	args := []string{bin, "--ip", "127.0.0.1", "--odname", outDir}
 	args = append(args, cfg.Command...)
 	return args
+}
+
+func isInvalidDutyPct(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100
+}
+
+func sanitizeMcProfDuty(k *verify.ProfileKernelInput) []string {
+	var warnings []string
+	warn := func(key string, v float64) {
+		warnings = append(warnings, fmt.Sprintf(
+			"mcprofiler_invalid_duty_overflow: metric %q=%v out of [0,100] (disable --single-pass and rerun multi-pass)",
+			key, v,
+		))
+	}
+	if k.ComputePct != nil && isInvalidDutyPct(*k.ComputePct) {
+		warn("compute_pct", *k.ComputePct)
+		k.ComputePct = nil
+	}
+	if k.MemoryPct != nil && isInvalidDutyPct(*k.MemoryPct) {
+		warn("memory_pct", *k.MemoryPct)
+		k.MemoryPct = nil
+	}
+	var badKeys []string
+	for rk, rv := range k.RawMetrics {
+		kl := strings.ToLower(rk)
+		if (strings.Contains(kl, "duty") || kl == "compute_pct" || kl == "memory_pct") && isInvalidDutyPct(rv) {
+			badKeys = append(badKeys, rk)
+		}
+	}
+	sort.Strings(badKeys)
+	for _, rk := range badKeys {
+		warn(rk, k.RawMetrics[rk])
+		delete(k.RawMetrics, rk)
+	}
+	return warnings
 }
 
 // ParseMcProfilerPath parses a single JSON/CSV file or an mcProfiler output directory.
@@ -307,9 +378,11 @@ func ParseMcProfilerJSON(raw []byte) (RawProfile, error) {
 
 	for _, item := range items {
 		if k, ok := parseMcProfKernelMap(item); ok {
+			prof.Warnings = append(prof.Warnings, sanitizeMcProfDuty(&k)...)
 			prof.Kernels = append(prof.Kernels, k)
 		}
 	}
+	prof.Warnings = dedupStrings(prof.Warnings)
 	if len(prof.Kernels) == 0 {
 		return prof, fmt.Errorf("no kernel records found in mcprofiler JSON")
 	}
@@ -338,9 +411,11 @@ func ParseMcProfilerCSV(raw []byte) (RawProfile, error) {
 			m[strings.TrimSpace(h)] = strings.TrimSpace(rec[i])
 		}
 		if k, ok := parseMcProfKernelMap(m); ok {
+			prof.Warnings = append(prof.Warnings, sanitizeMcProfDuty(&k)...)
 			prof.Kernels = append(prof.Kernels, k)
 		}
 	}
+	prof.Warnings = dedupStrings(prof.Warnings)
 	return prof, nil
 }
 

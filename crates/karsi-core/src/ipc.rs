@@ -18,7 +18,8 @@ use crate::lint::{
 };
 use crate::oracle::{
     attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit,
-    selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
+    selftest_ulp_bias, selftest_variant_zoo, signed_ulp_bias_check, stratified_ulp_bias_check,
+    AttentionWorkloadSpec, OracleGateConfig, StratifiedUlpBiasInput, ZooVariant,
 };
 use crate::profiler::{analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest};
 use crate::uq::{
@@ -90,7 +91,8 @@ pub fn run_full_selftest() -> Value {
     let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
     let uq_ok = locked && unlocked;
     let profiler_ok = selftest_profiler();
-    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok;
+    let ulp_bias_ok = selftest_ulp_bias();
+    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok && ulp_bias_ok;
     json!({
         "schema": IPC_SCHEMA,
         "passed": passed,
@@ -98,6 +100,7 @@ pub fn run_full_selftest() -> Value {
         "lint": lint,
         "uq_crc_floor_ok": uq_ok,
         "profiler_ok": profiler_ok,
+        "ulp_bias_ok": ulp_bias_ok,
     })
 }
 
@@ -194,6 +197,51 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 &inp.variants,
                 &inp.config,
             );
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "ulp_bias" => {
+            #[derive(Deserialize)]
+            struct In {
+                candidate: Vec<f64>,
+                reference: Vec<f64>,
+                #[serde(default)]
+                oracle: Option<Vec<f64>>,
+                #[serde(default = "default_ulp_dtype_ipc")]
+                dtype: String,
+                #[serde(default = "default_tol_ulp_ipc")]
+                tol_ulp: f64,
+                #[serde(default = "default_sigma_ulp_ipc")]
+                sigma_mult: f64,
+                #[serde(default)]
+                ulp_floor: Option<f64>,
+            }
+            fn default_ulp_dtype_ipc() -> String {
+                "fp32".into()
+            }
+            fn default_tol_ulp_ipc() -> f64 {
+                0.05
+            }
+            fn default_sigma_ulp_ipc() -> f64 {
+                5.0
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let res = signed_ulp_bias_check(
+                &inp.candidate,
+                &inp.reference,
+                inp.oracle.as_deref(),
+                &inp.dtype,
+                inp.tol_ulp,
+                inp.sigma_mult,
+                inp.ulp_floor,
+            )?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "stratified_ulp_bias" => {
+            let inp: StratifiedUlpBiasInput =
+                serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let res = stratified_ulp_bias_check(&inp)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
 

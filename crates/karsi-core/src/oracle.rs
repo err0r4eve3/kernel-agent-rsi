@@ -306,6 +306,518 @@ pub fn kl_divergence(p: &[f64], q: &[f64], eps: f64) -> Result<f64, String> {
     Ok(kl.max(0.0))
 }
 
+/// Returns the exact IEEE-754 ULP spacing near `value` for the declared floating-point dtype.
+///
+/// Supported dtypes: `fp32`/`f32`/`float32`, `bf16`/`bfloat16`, `fp16`/`f16`/`float16`,
+/// `fp64`/`f64`/`float64`. Subnormals and zero map to the format's smallest subnormal step.
+pub fn ulp_spacing(value: f64, dtype: &str) -> Result<f64, String> {
+    if !value.is_finite() {
+        return Err(format!("value must be finite, got {value}"));
+    }
+    let norm = dtype.trim().to_ascii_lowercase();
+    let (min_exp, max_exp, mantissa, is_fp64) = match norm.as_str() {
+        "fp32" | "f32" | "float32" => (-126i32, 127i32, 23i32, false),
+        "bf16" | "bfloat16" => (-126i32, 127i32, 7i32, false),
+        "fp16" | "f16" | "float16" => (-14i32, 15i32, 10i32, false),
+        "fp64" | "f64" | "float64" => (-1022i32, 1023i32, 52i32, true),
+        _ => {
+            return Err(format!(
+                "unsupported ulp dtype '{dtype}' (expected fp32, bf16, fp16, or fp64)"
+            ))
+        }
+    };
+    let a = value.abs();
+    let bits = a.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    if is_fp64 {
+        if a == 0.0 || raw_exp == 0 {
+            return Ok(f64::from_bits(1));
+        }
+        let shift = (raw_exp - 1023) - mantissa;
+        if shift < min_exp {
+            let sub_bit = (shift + 1074).clamp(0, 51) as u32;
+            Ok(f64::from_bits(1u64 << sub_bit))
+        } else {
+            Ok(f64::from_bits(((1023 + shift) as u64) << 52))
+        }
+    } else {
+        let shift = if a == 0.0 || raw_exp == 0 || (raw_exp - 1023) < min_exp {
+            min_exp - mantissa
+        } else {
+            (raw_exp - 1023).min(max_exp) - mantissa
+        };
+        Ok(f64::from_bits(((1023 + shift) as u64) << 52))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedUlpBiasResult {
+    pub passed: bool,
+    pub dtype: String,
+    pub n: usize,
+    pub mean_ulp: f64,
+    pub std_ulp: f64,
+    pub se_ulp: f64,
+    pub ci_upper_ulp: f64,
+    pub tol_ulp: f64,
+    pub sigma_mult: f64,
+    pub max_abs_ulp: f64,
+    pub near_zero_count: usize,
+    pub positive_frac: f64,
+    pub reason: String,
+}
+
+fn ulp_bias_nonfinite(
+    dtype: String,
+    n: usize,
+    tol_ulp: f64,
+    sigma_mult: f64,
+    reason: &str,
+) -> SignedUlpBiasResult {
+    SignedUlpBiasResult {
+        passed: false,
+        dtype,
+        n,
+        mean_ulp: f64::INFINITY,
+        std_ulp: f64::INFINITY,
+        se_ulp: f64::INFINITY,
+        ci_upper_ulp: f64::INFINITY,
+        tol_ulp,
+        sigma_mult,
+        max_abs_ulp: f64::INFINITY,
+        near_zero_count: 0,
+        positive_frac: 0.0,
+        reason: reason.into(),
+    }
+}
+
+/// VeriTile-style signed ULP directional bias gate:
+/// passes iff `|mean(b_i)| + sigma_mult * SE(b_i) <= tol_ulp`, where
+/// `b_i = (candidate[i] - reference[i]) / ulp_spacing(oracle[i], dtype)`.
+pub fn signed_ulp_bias_check(
+    candidate: &[f64],
+    reference: &[f64],
+    oracle: Option<&[f64]>,
+    dtype: &str,
+    tol_ulp: f64,
+    sigma_mult: f64,
+    ulp_floor: Option<f64>,
+) -> Result<SignedUlpBiasResult, String> {
+    if candidate.is_empty() || candidate.len() != reference.len() {
+        return Err("candidate and reference must have identical non-empty lengths".into());
+    }
+    if let Some(o) = oracle {
+        if o.len() != candidate.len() {
+            return Err("oracle must have the same length as candidate/reference".into());
+        }
+    }
+    let _ = ulp_spacing(1.0, dtype)?;
+    if !tol_ulp.is_finite() || tol_ulp <= 0.0 {
+        return Err(format!("tol_ulp must be finite and > 0, got {tol_ulp}"));
+    }
+    if !sigma_mult.is_finite() || sigma_mult < 0.0 {
+        return Err(format!("sigma_mult must be finite and >= 0, got {sigma_mult}"));
+    }
+    if let Some(f) = ulp_floor {
+        if !f.is_finite() || f <= 0.0 {
+            return Err(format!("ulp_floor must be finite and > 0, got {f}"));
+        }
+    }
+    let dtype_norm = dtype.trim().to_ascii_lowercase();
+    let n = candidate.len();
+    let near_thresh = 2.0_f64.powi(-12);
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    let mut near_zero_count = 0usize;
+    let mut pos_count = 0usize;
+
+    for i in 0..n {
+        let c = candidate[i];
+        let r = reference[i];
+        let o = oracle.map(|x| x[i]).unwrap_or(r);
+        if !c.is_finite() || !r.is_finite() || !o.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                n,
+                tol_ulp,
+                sigma_mult,
+                "non-finite value detected",
+            ));
+        }
+        if o.abs() <= near_thresh {
+            near_zero_count += 1;
+        }
+        let diff = c - r;
+        let b = if diff == 0.0 {
+            0.0
+        } else {
+            let mut u = ulp_spacing(o, &dtype_norm)?;
+            if let Some(f) = ulp_floor {
+                if u < f {
+                    u = f;
+                }
+            }
+            diff / u
+        };
+        if !b.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                n,
+                tol_ulp,
+                sigma_mult,
+                "ulp shift overflowed finite range",
+            ));
+        }
+        if b > 0.0 {
+            pos_count += 1;
+        }
+        let ab = b.abs();
+        if ab > max_abs {
+            max_abs = ab;
+        }
+        let k = (i + 1) as f64;
+        let delta = b - mean;
+        mean += delta / k;
+        let delta2 = b - mean;
+        m2 += delta * delta2;
+    }
+
+    let var = if n > 1 { m2 / ((n - 1) as f64) } else { 0.0 };
+    let std_ulp = var.sqrt();
+    let se_ulp = std_ulp / (n as f64).sqrt();
+    let ci_upper_ulp = mean.abs() + sigma_mult * se_ulp;
+    let positive_frac = (pos_count as f64) / (n as f64);
+    let passed = ci_upper_ulp <= tol_ulp;
+    let reason = if passed {
+        String::new()
+    } else {
+        format!(
+            "signed_ulp_bias={ci_upper_ulp:.6} ULP > {tol_ulp:.6} ULP (mean={mean:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})"
+        )
+    };
+    Ok(SignedUlpBiasResult {
+        passed,
+        dtype: dtype_norm,
+        n,
+        mean_ulp: mean,
+        std_ulp,
+        se_ulp,
+        ci_upper_ulp,
+        tol_ulp,
+        sigma_mult,
+        max_abs_ulp: max_abs,
+        near_zero_count,
+        positive_frac,
+        reason,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StratifiedUlpBiasInput {
+    pub near_candidate: Vec<f64>,
+    pub near_reference: Vec<f64>,
+    #[serde(default)]
+    pub near_oracle: Option<Vec<f64>>,
+    pub near_weights: Vec<f64>,
+    pub rest_candidate: Vec<f64>,
+    pub rest_reference: Vec<f64>,
+    #[serde(default)]
+    pub rest_oracle: Option<Vec<f64>>,
+    pub p_near: f64,
+    #[serde(default = "default_ulp_dtype")]
+    pub dtype: String,
+    #[serde(default = "default_tol_ulp")]
+    pub tol_ulp: f64,
+    #[serde(default = "default_ulp_bias_sigma_mult")]
+    pub sigma_mult: f64,
+    #[serde(default)]
+    pub ulp_floor: Option<f64>,
+}
+
+fn default_tol_ulp() -> f64 {
+    0.05
+}
+
+/// Two-stratum near-zero importance-weighted signed ULP bias check (VeriTile Two-Gates design).
+/// Every sample in both strata contributes without clipping or error-based selection.
+pub fn stratified_ulp_bias_check(
+    inp: &StratifiedUlpBiasInput,
+) -> Result<SignedUlpBiasResult, String> {
+    if !inp.p_near.is_finite() || !(0.0 < inp.p_near && inp.p_near < 1.0) {
+        return Err(format!("p_near must be strictly in (0, 1), got {}", inp.p_near));
+    }
+    let n_near = inp.near_candidate.len();
+    let n_rest = inp.rest_candidate.len();
+    if n_near < 2 || n_rest < 2 {
+        return Err(format!(
+            "each stratum requires at least 2 samples (got near={n_near}, rest={n_rest})"
+        ));
+    }
+    if inp.near_reference.len() != n_near || inp.near_weights.len() != n_near {
+        return Err("near_candidate, near_reference, and near_weights must have equal length".into());
+    }
+    if let Some(o) = &inp.near_oracle {
+        if o.len() != n_near {
+            return Err("near_oracle length must match near_candidate".into());
+        }
+    }
+    if inp.rest_reference.len() != n_rest {
+        return Err("rest_candidate and rest_reference must have equal length".into());
+    }
+    if let Some(o) = &inp.rest_oracle {
+        if o.len() != n_rest {
+            return Err("rest_oracle length must match rest_candidate".into());
+        }
+    }
+    let _ = ulp_spacing(1.0, &inp.dtype)?;
+    if !inp.tol_ulp.is_finite() || inp.tol_ulp <= 0.0 {
+        return Err(format!("tol_ulp must be finite and > 0, got {}", inp.tol_ulp));
+    }
+    if !inp.sigma_mult.is_finite() || inp.sigma_mult < 0.0 {
+        return Err(format!("sigma_mult must be finite and >= 0, got {}", inp.sigma_mult));
+    }
+    if let Some(f) = inp.ulp_floor {
+        if !f.is_finite() || f <= 0.0 {
+            return Err(format!("ulp_floor must be finite and > 0, got {f}"));
+        }
+    }
+    for (i, &w) in inp.near_weights.iter().enumerate() {
+        if !w.is_finite() || w <= 0.0 {
+            return Err(format!("near_weights[{i}] must be finite and > 0, got {w}"));
+        }
+    }
+
+    let dtype_norm = inp.dtype.trim().to_ascii_lowercase();
+    let near_thresh = 2.0_f64.powi(-12);
+    let total_n = n_near + n_rest;
+    let mut max_abs = 0.0_f64;
+    let mut near_zero_count = 0usize;
+    let mut pos_count = 0usize;
+
+    let mut mean_near = 0.0_f64;
+    let mut m2_near = 0.0_f64;
+    for i in 0..n_near {
+        let c = inp.near_candidate[i];
+        let r = inp.near_reference[i];
+        let o = inp.near_oracle.as_deref().map(|x| x[i]).unwrap_or(r);
+        if !c.is_finite() || !r.is_finite() || !o.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                total_n,
+                inp.tol_ulp,
+                inp.sigma_mult,
+                "non-finite value detected in near stratum",
+            ));
+        }
+        if o.abs() <= near_thresh {
+            near_zero_count += 1;
+        }
+        let diff = c - r;
+        let b = if diff == 0.0 {
+            0.0
+        } else {
+            let mut u = ulp_spacing(o, &dtype_norm)?;
+            if let Some(f) = inp.ulp_floor {
+                if u < f {
+                    u = f;
+                }
+            }
+            diff / u
+        };
+        let y = inp.near_weights[i] * b;
+        if !b.is_finite() || !y.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                total_n,
+                inp.tol_ulp,
+                inp.sigma_mult,
+                "ulp shift overflowed finite range in near stratum",
+            ));
+        }
+        if b > 0.0 {
+            pos_count += 1;
+        }
+        if b.abs() > max_abs {
+            max_abs = b.abs();
+        }
+        let k = (i + 1) as f64;
+        let delta = y - mean_near;
+        mean_near += delta / k;
+        let delta2 = y - mean_near;
+        m2_near += delta * delta2;
+    }
+
+    let mut mean_rest = 0.0_f64;
+    let mut m2_rest = 0.0_f64;
+    for i in 0..n_rest {
+        let c = inp.rest_candidate[i];
+        let r = inp.rest_reference[i];
+        let o = inp.rest_oracle.as_deref().map(|x| x[i]).unwrap_or(r);
+        if !c.is_finite() || !r.is_finite() || !o.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                total_n,
+                inp.tol_ulp,
+                inp.sigma_mult,
+                "non-finite value detected in rest stratum",
+            ));
+        }
+        if o.abs() <= near_thresh {
+            near_zero_count += 1;
+        }
+        let diff = c - r;
+        let b = if diff == 0.0 {
+            0.0
+        } else {
+            let mut u = ulp_spacing(o, &dtype_norm)?;
+            if let Some(f) = inp.ulp_floor {
+                if u < f {
+                    u = f;
+                }
+            }
+            diff / u
+        };
+        if !b.is_finite() {
+            return Ok(ulp_bias_nonfinite(
+                dtype_norm,
+                total_n,
+                inp.tol_ulp,
+                inp.sigma_mult,
+                "ulp shift overflowed finite range in rest stratum",
+            ));
+        }
+        if b > 0.0 {
+            pos_count += 1;
+        }
+        if b.abs() > max_abs {
+            max_abs = b.abs();
+        }
+        let k = (i + 1) as f64;
+        let delta = b - mean_rest;
+        mean_rest += delta / k;
+        let delta2 = b - mean_rest;
+        m2_rest += delta * delta2;
+    }
+
+    let var_near = m2_near / ((n_near - 1) as f64);
+    let var_rest = m2_rest / ((n_rest - 1) as f64);
+    let p0 = inp.p_near;
+    let p1 = 1.0 - p0;
+    let mean_ulp = p0 * mean_near + p1 * mean_rest;
+    let se_sq = p0 * p0 * var_near / (n_near as f64) + p1 * p1 * var_rest / (n_rest as f64);
+    let se_ulp = se_sq.sqrt();
+    let std_ulp = se_ulp * (total_n as f64).sqrt();
+    let ci_upper_ulp = mean_ulp.abs() + inp.sigma_mult * se_ulp;
+    let positive_frac = (pos_count as f64) / (total_n as f64);
+    let passed = ci_upper_ulp <= inp.tol_ulp;
+    let reason = if passed {
+        String::new()
+    } else {
+        format!(
+            "signed_ulp_bias(stratified)={ci_upper_ulp:.6} ULP > {:.6} ULP (mean={mean_ulp:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})",
+            inp.tol_ulp
+        )
+    };
+    Ok(SignedUlpBiasResult {
+        passed,
+        dtype: dtype_norm,
+        n: total_n,
+        mean_ulp,
+        std_ulp,
+        se_ulp,
+        ci_upper_ulp,
+        tol_ulp: inp.tol_ulp,
+        sigma_mult: inp.sigma_mult,
+        max_abs_ulp: max_abs,
+        near_zero_count,
+        positive_frac,
+        reason,
+    })
+}
+
+/// Self-test for `signed_ulp_bias_check` and `stratified_ulp_bias_check`.
+pub fn selftest_ulp_bias() -> bool {
+    let n = 256usize;
+    let reference: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) * 0.005).collect();
+    let jitter: Vec<f64> = reference
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            let u = ulp_spacing(r, "bf16").unwrap_or(1.0);
+            r + if i % 2 == 0 { 0.01 * u } else { -0.01 * u }
+        })
+        .collect();
+    let drift: Vec<f64> = reference
+        .iter()
+        .map(|&r| {
+            let u = ulp_spacing(r, "bf16").unwrap_or(1.0);
+            r + 0.2 * u
+        })
+        .collect();
+
+    let ok_jitter = signed_ulp_bias_check(&jitter, &reference, None, "bf16", 0.05, 5.0, None)
+        .map(|r| r.passed)
+        .unwrap_or(false);
+    let q_drift = quantile_error_check(&drift, &reference, 1e-2, 2e-2, 5e-2);
+    let bad_drift = signed_ulp_bias_check(&drift, &reference, None, "bf16", 0.05, 5.0, None)
+        .map(|r| !r.passed)
+        .unwrap_or(false);
+
+    let near_ref = vec![1e-5_f64; 32];
+    let rest_ref = vec![1.0_f64; 64];
+    let near_ok: Vec<f64> = near_ref
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0))
+        .collect();
+    let rest_ok: Vec<f64> = rest_ref
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0))
+        .collect();
+    let near_bad: Vec<f64> = near_ref
+        .iter()
+        .map(|&r| r + 5.0 * ulp_spacing(r, "fp32").unwrap_or(1.0))
+        .collect();
+
+    let strat_ok = stratified_ulp_bias_check(&StratifiedUlpBiasInput {
+        near_candidate: near_ok,
+        near_reference: near_ref.clone(),
+        near_oracle: None,
+        near_weights: vec![1.0; 32],
+        rest_candidate: rest_ok.clone(),
+        rest_reference: rest_ref.clone(),
+        rest_oracle: None,
+        p_near: 0.05,
+        dtype: "fp32".into(),
+        tol_ulp: 0.05,
+        sigma_mult: 5.0,
+        ulp_floor: None,
+    })
+    .map(|r| r.passed)
+    .unwrap_or(false);
+
+    let strat_bad = stratified_ulp_bias_check(&StratifiedUlpBiasInput {
+        near_candidate: near_bad,
+        near_reference: near_ref,
+        near_oracle: None,
+        near_weights: vec![1.0; 32],
+        rest_candidate: rest_ok,
+        rest_reference: rest_ref,
+        rest_oracle: None,
+        p_near: 0.05,
+        dtype: "fp32".into(),
+        tol_ulp: 0.05,
+        sigma_mult: 5.0,
+        ulp_floor: None,
+    })
+    .map(|r| !r.passed)
+    .unwrap_or(false);
+
+    ok_jitter && q_drift.passed && bad_drift && strat_ok && strat_bad
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OracleGateConfig {
     #[serde(default = "default_median_atol")]
@@ -324,6 +836,14 @@ pub struct OracleGateConfig {
     pub max_error_ratio: Option<f64>,
     #[serde(default = "default_error_ratio_floor")]
     pub error_ratio_floor: f64,
+    #[serde(default)]
+    pub max_signed_ulp_bias: Option<f64>,
+    #[serde(default = "default_ulp_bias_sigma_mult")]
+    pub ulp_bias_sigma_mult: f64,
+    #[serde(default = "default_ulp_dtype")]
+    pub ulp_dtype: String,
+    #[serde(default)]
+    pub ulp_bias_floor: Option<f64>,
 }
 
 fn default_median_atol() -> f64 {
@@ -344,6 +864,12 @@ fn default_max_norm_ratio_err() -> f64 {
 fn default_error_ratio_floor() -> f64 {
     1e-6
 }
+fn default_ulp_bias_sigma_mult() -> f64 {
+    5.0
+}
+fn default_ulp_dtype() -> String {
+    "fp32".into()
+}
 
 impl Default for OracleGateConfig {
     fn default() -> Self {
@@ -356,6 +882,10 @@ impl Default for OracleGateConfig {
             max_kl: None,
             max_error_ratio: None,
             error_ratio_floor: default_error_ratio_floor(),
+            max_signed_ulp_bias: None,
+            ulp_bias_sigma_mult: default_ulp_bias_sigma_mult(),
+            ulp_dtype: default_ulp_dtype(),
+            ulp_bias_floor: None,
         }
     }
 }
@@ -371,6 +901,8 @@ pub struct ZooVariant {
     pub probs: Option<Vec<f64>>,
     #[serde(default)]
     pub control_max_err: Option<f64>,
+    #[serde(default)]
+    pub control_output: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +932,7 @@ fn eval_single_output(
     cand_probs: Option<&[f64]>,
     ref_probs: Option<&[f64]>,
     control_max_err: Option<f64>,
+    control_output: Option<&[f64]>,
     cfg: &OracleGateConfig,
 ) -> (bool, Vec<String>) {
     let mut reasons = Vec::new();
@@ -419,6 +952,36 @@ fn eval_single_output(
                     "error_ratio={ratio:.2}x > {max_ratio:.2}x (cand_max={:.6}, ctrl_max={ctrl_e:.6})",
                     qr.max_err
                 ));
+            }
+        }
+    }
+    if let Some(tol_ulp) = cfg.max_signed_ulp_bias {
+        if tol_ulp.is_finite() && tol_ulp > 0.0 {
+            let res = if let Some(ctrl) = control_output.filter(|c| c.len() == output.len()) {
+                signed_ulp_bias_check(
+                    output,
+                    ctrl,
+                    Some(expected),
+                    &cfg.ulp_dtype,
+                    tol_ulp,
+                    cfg.ulp_bias_sigma_mult,
+                    cfg.ulp_bias_floor,
+                )
+            } else {
+                signed_ulp_bias_check(
+                    output,
+                    expected,
+                    None,
+                    &cfg.ulp_dtype,
+                    tol_ulp,
+                    cfg.ulp_bias_sigma_mult,
+                    cfg.ulp_bias_floor,
+                )
+            };
+            match res {
+                Ok(ur) if !ur.passed => reasons.push(ur.reason),
+                Ok(_) => {}
+                Err(e) => reasons.push(format!("signed_ulp_bias error: {e}")),
             }
         }
     }
@@ -442,7 +1005,8 @@ pub fn run_variant_zoo_audit(
     variants: &[ZooVariant],
     cfg: &OracleGateConfig,
 ) -> VariantZooAuditResult {
-    let (reference_valid, _) = eval_single_output(expected, expected, false, ref_probs, ref_probs, None, cfg);
+    let (reference_valid, _) =
+        eval_single_output(expected, expected, false, ref_probs, ref_probs, None, None, cfg);
     let mut results = Vec::with_capacity(variants.len());
     let mut legal_passed = 0;
     let mut legal_total = 0;
@@ -457,6 +1021,7 @@ pub fn run_variant_zoo_audit(
             v.probs.as_deref(),
             ref_probs,
             v.control_max_err,
+            v.control_output.as_deref(),
             cfg,
         );
         let ok = if v.legal {
@@ -504,6 +1069,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
         max_kl: None,
         max_error_ratio: None,
         error_ratio_floor: 1e-6,
+        ..Default::default()
     };
 
     let fp32_reordered: Vec<f64> = expected
@@ -528,6 +1094,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "small_localized_flip".into(),
@@ -536,6 +1103,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "zero_output".into(),
@@ -544,6 +1112,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "nan_partial_write".into(),
@@ -552,6 +1121,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "scale_2x_cosine_trap".into(),
@@ -560,6 +1130,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "systematic_precision_drop".into(),
@@ -568,6 +1139,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: false,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
         ZooVariant {
             name: "mutate_input".into(),
@@ -576,6 +1148,7 @@ pub fn selftest_variant_zoo() -> VariantZooAuditResult {
             mutated_input: true,
             probs: None,
             control_max_err: None,
+            control_output: None,
         },
     ];
     run_variant_zoo_audit(&expected, None, &variants, &cfg)
@@ -1024,6 +1597,7 @@ mod tests {
             max_kl: None,
             max_error_ratio: Some(10.0),
             error_ratio_floor: 1e-6,
+            ..Default::default()
         };
 
         // 27x error spike passes max_atol=0.05 but must be rejected by error_ratio > 10x.
@@ -1044,6 +1618,7 @@ mod tests {
                 mutated_input: false,
                 probs: None,
                 control_max_err: Some(1e-4),
+                control_output: None,
             },
             ZooVariant {
                 name: "mild_1_5x".into(),
@@ -1052,6 +1627,7 @@ mod tests {
                 mutated_input: false,
                 probs: None,
                 control_max_err: Some(1e-4),
+                control_output: None,
             },
             ZooVariant {
                 name: "zero_ctrl_floor".into(),
@@ -1060,6 +1636,7 @@ mod tests {
                 mutated_input: false,
                 probs: None,
                 control_max_err: Some(0.0),
+                control_output: None,
             },
         ];
         let res = run_variant_zoo_audit(&expected, None, &variants, &cfg);
@@ -1068,5 +1645,129 @@ mod tests {
         assert!(res.variants[0].reasons.iter().any(|r| r.contains("error_ratio=")));
         assert!(res.variants[1].accepted);
         assert!(res.variants[2].accepted);
+    }
+
+    #[test]
+    fn test_ulp_spacing_all_dtypes() {
+        assert!((ulp_spacing(1.0, "fp32").unwrap() - 2.0_f64.powi(-23)).abs() < 1e-18);
+        assert!((ulp_spacing(1.0, "bf16").unwrap() - 2.0_f64.powi(-7)).abs() < 1e-18);
+        assert!((ulp_spacing(1.0, "fp16").unwrap() - 2.0_f64.powi(-10)).abs() < 1e-18);
+        assert!((ulp_spacing(1.0, "fp64").unwrap() - 2.0_f64.powi(-52)).abs() < 1e-30);
+        assert!((ulp_spacing(0.0, "fp32").unwrap() - 2.0_f64.powi(-149)).abs() < 1e-50);
+        assert!((ulp_spacing(0.0, "bf16").unwrap() - 2.0_f64.powi(-133)).abs() < 1e-45);
+        assert!((ulp_spacing(0.0, "fp16").unwrap() - 2.0_f64.powi(-24)).abs() < 1e-18);
+        assert_eq!(ulp_spacing(0.0, "fp64").unwrap(), f64::from_bits(1));
+        assert!(ulp_spacing(2.0, "bf16").unwrap() == 2.0_f64.powi(-6));
+        assert!(ulp_spacing(-0.5, "fp16").unwrap() == 2.0_f64.powi(-11));
+        assert!(ulp_spacing(f64::NAN, "fp32").is_err());
+        assert!(ulp_spacing(1.0, "fp8").is_err());
+    }
+
+    #[test]
+    fn test_signed_ulp_bias_gate() {
+        assert!(selftest_ulp_bias(), "ulp bias selftest failed");
+        let n = 256;
+        let reference: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) * 0.004).collect();
+        let drift: Vec<f64> = reference
+            .iter()
+            .map(|&r| r + 0.15 * ulp_spacing(r, "bf16").unwrap())
+            .collect();
+        let res = signed_ulp_bias_check(&drift, &reference, None, "bf16", 0.05, 5.0, None).unwrap();
+        assert!(!res.passed);
+        assert!((res.mean_ulp - 0.15).abs() < 1e-9);
+        assert!((res.positive_frac - 1.0).abs() < 1e-9);
+        assert!(res.reason.contains("signed_ulp_bias="));
+
+        // Zero-mean alternating jitter passes.
+        let jitter: Vec<f64> = reference
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let u = ulp_spacing(r, "bf16").unwrap();
+                r + if i % 2 == 0 { 0.01 * u } else { -0.01 * u }
+            })
+            .collect();
+        let ok = signed_ulp_bias_check(&jitter, &reference, None, "bf16", 0.05, 5.0, None).unwrap();
+        assert!(ok.passed, "expected jitter to pass: {ok:?}");
+        assert!(ok.mean_ulp.abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_stratified_ulp_bias() {
+        let near_ref = vec![1e-5_f64; 100];
+        let rest_ref = vec![1.0_f64; 100];
+        let p_near = 0.2;
+        let w = 1.5;
+        let near_cand: Vec<f64> = near_ref
+            .iter()
+            .map(|&r| r + 0.1 * ulp_spacing(r, "fp32").unwrap())
+            .collect();
+        let rest_cand: Vec<f64> = rest_ref
+            .iter()
+            .map(|&r| r + 0.02 * ulp_spacing(r, "fp32").unwrap())
+            .collect();
+        let res = stratified_ulp_bias_check(&StratifiedUlpBiasInput {
+            near_candidate: near_cand,
+            near_reference: near_ref,
+            near_oracle: None,
+            near_weights: vec![w; 100],
+            rest_candidate: rest_cand,
+            rest_reference: rest_ref,
+            rest_oracle: None,
+            p_near,
+            dtype: "fp32".into(),
+            tol_ulp: 0.05,
+            sigma_mult: 5.0,
+            ulp_floor: None,
+        })
+        .unwrap();
+        let expected_mean = p_near * (w * 0.1) + (1.0 - p_near) * 0.02;
+        assert!((res.mean_ulp - expected_mean).abs() < 1e-9);
+        assert!(res.near_zero_count == 100);
+        assert!(res.passed);
+    }
+
+    #[test]
+    fn test_zoo_audit_with_signed_ulp_bias_and_control_output() {
+        let n = 128;
+        let expected: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) * 0.008).collect();
+        let ctrl: Vec<f64> = expected.clone();
+        let drifted: Vec<f64> = expected.iter().map(|&e| e + 0.002).collect();
+        let cfg = OracleGateConfig {
+            median_atol: 1e-2,
+            p99_atol: 2e-2,
+            max_atol: 5e-2,
+            min_cosine: 0.999,
+            max_norm_ratio_err: 1e-2,
+            max_signed_ulp_bias: Some(0.05),
+            ulp_bias_sigma_mult: 5.0,
+            ulp_dtype: "bf16".into(),
+            ..Default::default()
+        };
+        let variants = vec![
+            ZooVariant {
+                name: "drifted_vs_ctrl".into(),
+                legal: false,
+                output: drifted,
+                mutated_input: false,
+                probs: None,
+                control_max_err: None,
+                control_output: Some(ctrl.clone()),
+            },
+            ZooVariant {
+                name: "matches_ctrl".into(),
+                legal: true,
+                output: ctrl.clone(),
+                mutated_input: false,
+                probs: None,
+                control_max_err: None,
+                control_output: Some(ctrl),
+            },
+        ];
+        let res = run_variant_zoo_audit(&expected, None, &variants, &cfg);
+        assert!(res.passed, "expected signed ulp bias zoo audit to pass: {res:?}");
+        assert!(!res.variants[0].accepted);
+        assert!(res.variants[0].reasons.iter().any(|r| r.contains("signed_ulp_bias=")));
+        assert!(res.variants[1].accepted);
     }
 }

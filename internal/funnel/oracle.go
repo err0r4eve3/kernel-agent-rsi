@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -84,10 +85,70 @@ func maxSliceDiff(a, b []float64) float64 {
 	return mx
 }
 
-func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, mutated bool, ctrlMaxErr *float64, cfg map[string]any) (OracleAuditResult, error) {
+func cfgString(cfg map[string]any, key, def string) string {
+	if cfg == nil {
+		return def
+	}
+	if v, ok := cfg[key].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+// ulpSpacingGo mirrors karsi-core's IEEE-754 ulp_spacing for calibrating self-audit mutants.
+func ulpSpacingGo(v float64, dtype string) float64 {
+	var minExp, maxExp, mantissa int
+	isFP64 := false
+	switch strings.ToLower(strings.TrimSpace(dtype)) {
+	case "bf16", "bfloat16":
+		minExp, maxExp, mantissa = -126, 127, 7
+	case "fp16", "f16", "float16":
+		minExp, maxExp, mantissa = -14, 15, 10
+	case "fp64", "f64", "float64":
+		minExp, maxExp, mantissa = -1022, 1023, 52
+		isFP64 = true
+	default:
+		minExp, maxExp, mantissa = -126, 127, 23
+	}
+	a := math.Abs(v)
+	bits := math.Float64bits(a)
+	rawExp := int((bits >> 52) & 0x7ff)
+	if isFP64 {
+		if a == 0 || rawExp == 0 {
+			return math.Float64frombits(1)
+		}
+		shift := (rawExp - 1023) - mantissa
+		if shift < minExp {
+			sub := shift + 1074
+			if sub < 0 {
+				sub = 0
+			} else if sub > 51 {
+				sub = 51
+			}
+			return math.Float64frombits(uint64(1) << uint(sub))
+		}
+		return math.Float64frombits(uint64(1023+shift) << 52)
+	}
+	var shift int
+	if a == 0 || rawExp == 0 || (rawExp-1023) < minExp {
+		shift = minExp - mantissa
+	} else {
+		exp := rawExp - 1023
+		if exp > maxExp {
+			exp = maxExp
+		}
+		shift = exp - mantissa
+	}
+	return math.Float64frombits(uint64(1023+shift) << 52)
+}
+
+func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, mutated bool, ctrlMaxErr *float64, ctrlOut []float64, cfg map[string]any) (OracleAuditResult, error) {
 	var res OracleAuditResult
 	medianAtol := cfgFloat(cfg, "median_atol", 1e-3)
 	maxAtol := cfgFloat(cfg, "max_atol", 5e-2)
+	maxBias := cfgFloat(cfg, "max_signed_ulp_bias", 0)
+	ulpDtype := cfgString(cfg, "ulp_dtype", "fp32")
+	ulpSigma := cfgFloat(cfg, "ulp_bias_sigma_mult", 5.0)
 	var rms float64
 	for _, e := range expected {
 		rms += e * e
@@ -98,13 +159,34 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 	offset := make([]float64, len(expected))
 	jitter := make([]float64, len(expected))
 	shift := math.Max(4*maxAtol, 0.5*rms)
+	var biasMutant []float64
+	addBiasMutant := false
+	if maxBias > 0 {
+		biasMutant = make([]float64, len(expected))
+		addBiasMutant = true
+	}
 	for i, e := range expected {
 		scale2[i] = 2 * e
 		offset[i] = e + shift
-		if i%2 == 0 {
-			jitter[i] = e + 0.1*medianAtol
+		amp := 0.1 * medianAtol
+		if maxBias > 0 {
+			u := ulpSpacingGo(e, ulpDtype)
+			biasAmp := 0.25 * maxBias * u / math.Max(ulpSigma, 1.0)
+			if biasAmp < amp {
+				amp = biasAmp
+			}
+			ds := 4.0 * maxBias * u
+			if math.IsNaN(ds) || math.IsInf(ds, 0) || ds <= 0 || ds >= 0.5*medianAtol {
+				addBiasMutant = false
+			}
+			biasMutant[i] = e + ds
+		}
+		if maxBias > 0 && len(expected)%2 == 1 && i == len(expected)-1 {
+			jitter[i] = e
+		} else if i%2 == 0 {
+			jitter[i] = e + amp
 		} else {
-			jitter[i] = e - 0.1*medianAtol
+			jitter[i] = e - amp
 		}
 	}
 
@@ -119,6 +201,9 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 		}
 		candVariant["control_max_err"] = *ctrlMaxErr
 	}
+	if len(ctrlOut) == len(expected) {
+		candVariant["control_output"] = ctrlOut
+	}
 
 	variants := []map[string]any{
 		candVariant,
@@ -126,6 +211,9 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 		{"name": "zero_output", "legal": false, "output": zero},
 		{"name": "scale_2x", "legal": false, "output": scale2},
 		{"name": "systematic_offset", "legal": false, "output": offset},
+	}
+	if addBiasMutant {
+		variants = append(variants, map[string]any{"name": "directional_ulp_bias", "legal": false, "output": biasMutant})
 	}
 	var cfgArg any // nil map must be omitted, not sent as JSON null
 	if zooCfg != nil {
@@ -202,18 +290,23 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 
 	// 1. Optional relative error-ratio baseline from control_max_err or control_output.
 	var ctrlMaxErr *float64
+	var ctrlOut []float64
 	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr >= 0 {
 		v := *s.ControlMaxErr
 		ctrlMaxErr = &v
-	} else if len(s.ControlOutput) == len(s.Expected) {
-		ctrlOut, badCtrl := validateFiniteOutput(s.ControlOutput)
+	}
+	if len(s.ControlOutput) == len(s.Expected) {
+		validatedCtrl, badCtrl := validateFiniteOutput(s.ControlOutput)
 		if badCtrl == 0 {
-			mx := maxSliceDiff(ctrlOut, s.Expected)
-			ctrlMaxErr = &mx
+			ctrlOut = validatedCtrl
+			if ctrlMaxErr == nil {
+				mx := maxSliceDiff(ctrlOut, s.Expected)
+				ctrlMaxErr = &mx
+			}
 		}
 	}
 
-	resA, err := runZooOnPair(v, "", s.Expected, out, s.MutatedInput, ctrlMaxErr, cfg)
+	resA, err := runZooOnPair(v, "", s.Expected, out, s.MutatedInput, ctrlMaxErr, ctrlOut, cfg)
 	if err != nil {
 		return res, err
 	}
@@ -239,7 +332,7 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 					res.CandidateAccepted = false
 					res.Reasons = append(res.Reasons, "cross-call cache/memoization detected: output unchanged across distinct query sets A and B")
 				}
-				resB, berr := runZooOnPair(v, "query_set_b", s.ExpectedB, outB, s.MutatedInput, nil, cfg)
+				resB, berr := runZooOnPair(v, "query_set_b", s.ExpectedB, outB, s.MutatedInput, nil, nil, cfg)
 				if berr != nil {
 					return res, berr
 				}
@@ -263,7 +356,7 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 				res.CandidateAccepted = false
 				res.Reasons = append(res.Reasons, fmt.Sprintf("[algebraic] candidate output has %d NaN/Inf/unwritten value(s)", badAlg))
 			} else {
-				resAlg, aerr := runZooOnPair(v, "algebraic", s.AlgebraicExpected, algOut, false, nil, cfg)
+				resAlg, aerr := runZooOnPair(v, "algebraic", s.AlgebraicExpected, algOut, false, nil, nil, cfg)
 				if aerr != nil {
 					return res, aerr
 				}

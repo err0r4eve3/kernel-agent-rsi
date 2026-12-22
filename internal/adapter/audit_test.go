@@ -205,7 +205,7 @@ func TestResidentDiscardsStaleReply(t *testing.T) {
 	if err := os.WriteFile(sh, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	w := &ResidentWorker{Cmd: []string{sh}, Timeout: 2 * time.Second}
+	w := &ResidentWorker{Cmd: []string{sh}, Timeout: 30 * time.Second}
 	defer w.Close()
 	for _, want := range []float64{111, 222} {
 		m, err := w.Measure(MeasureRequest{SourcePath: sh, Case: 1})

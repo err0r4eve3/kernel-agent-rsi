@@ -525,7 +525,7 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 
 // ErrUnusableReply marks a complete LLM reply that holds no usable proposal. The endpoint works, so
 // these errors do not count toward the limit that stops a run with a dead LLM.
-var ErrUnusableReply = errors.New("LLM reply is unusable")
+var ErrUnusableReply = errors.New("LLM content invalid")
 
 // ExitUnusableReply is the exit status by which a karsi-propose/v1 command reports ErrUnusableReply.
 const ExitUnusableReply = 65

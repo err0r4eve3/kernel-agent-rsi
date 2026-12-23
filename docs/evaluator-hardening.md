@@ -58,3 +58,16 @@ See [campaign-lessons-flash-c600.md](campaign-lessons-flash-c600.md) for the ful
 - **Relative error-ratio check (`cand_err / ctrl_err`)**: Passing `max_abs < atol` is insufficient; flag candidates whose error jumps sharply relative to control (e.g. 27x on a half-Q skipped-read bug).
 - **Day-0 3-anchor local proxy calibration**: Validate every local timing proxy against at least 3 known target-environment pairwise deltas before using it to filter candidates.
 - **Final MIR canonical no-op gate**: Reject source edits or compiler flags that normalize to a byte-identical final machine instruction sequence before spending GPU time.
+
+## External Harness Timing & Cross-Vendor Guardrails
+
+Read-only audit of the external RX 7900 XTX (`winHome` WSL2 `Ubuntu-UQ`) Python harnesses on 2026-12-23 confirmed the following boundaries:
+
+- **`fast_dev_eval.py` (development-only smoke evaluator)**: runs `flush_buf.zero_()` (default 256 MB) + `torch.cuda.synchronize()` + `e0.record()` + `fn(**inputs)` + `e1.record()` + `e1.synchronize()` inside each timed iteration; uses a single seed/input dict per shape, sequential `ref` then `cand` (no AB/BA interleaving), and no input-mutation or `torch.equal` bitwise determinism check. Keep it strictly for rapid dev checks; never promote candidates from it.
+- **`karsi_official_adapter.py` (official adapter)**: already alternates 2 distinct inputs (`inputs_a`/`inputs_b`), checks input mutation (`checksum`), emits dual-input `expected_b`/`output_b` oracle JSON, and uses only the default stream. Inside `_bench_one`, `_SYNC()` + `_EV_SYNC(e1)` remain inside the per-iter loop: in `cold` mode this guards against post-`hipMemsetAsync` event ordering bugs on WSL2/RDNA3, but in `warm` mode (no flush) per-iter sync introduces avoidable CPU-GPU launch bubbles on microsecond (<15 us) kernels.
+
+Checklist for external Fast/Full leaf harnesses:
+1. **Batch timing in `warm` mode**: remove per-iteration `synchronize()` between `record()` calls; keep only post-warmup and post-loop syncs. In `cold` mode, verify `hipEventElapsedTime` against profiler timestamps before removing any post-flush barrier.
+2. **Low-overhead anti-hack checks**: rotate 2-3 distinct `rand_mix` input slots (defeats pointer and fingerprint caching), randomize warmup count (e.g. 2-4 instead of fixed 3), run a double same-input `torch.equal(out1, out2)` bitwise determinism check (catches LDS overflow garbage), and spot-check at least one timed-loop output against the corresponding slot reference.
+3. **Fast-eval throughput**: order 3 sentinel shapes (`min`, `median`, `max`) first to early-stop obvious regressions, and reuse a single non-blocking stream with zero background waiting streams.
+4. **MACA pre-kernel L2 flush lock**: explicitly set the runtime L2-flush env mode so `warm` Fast Eval keeps L2 hot while `cold` Full Eval flushes deterministically; calibrate flush bytes to the locally probed L2 size (2-4x L2).

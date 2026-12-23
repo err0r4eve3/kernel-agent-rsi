@@ -124,6 +124,9 @@ type OptimizeConfig struct {
 	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
 	HardwareProfileID       string          `json:"hardware_profile_id,omitempty"`
 	HardwareDir             string          `json:"hardware_dir,omitempty"`
+	// ShortBudget switches to single-tree lineage, disables the 6-arm +100.0 cold-start
+	// Bandit sweep, enables K=2 stagnation pruning, and defaults MaxRepairAttempts to 1.
+	ShortBudget bool `json:"short_budget,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.

@@ -113,8 +113,15 @@ func applyOptimizeDefaults(cfg *OptimizeConfig) {
 	if cfg.Budget <= 0 {
 		cfg.Budget = 3
 	}
+	if cfg.ShortBudget && cfg.Strategy == "" {
+		cfg.Strategy = StrategySingleTree
+	}
 	if cfg.MaxRepairAttempts <= 0 {
-		cfg.MaxRepairAttempts = 3
+		if cfg.ShortBudget {
+			cfg.MaxRepairAttempts = 1
+		} else {
+			cfg.MaxRepairAttempts = 3
+		}
 	}
 	if cfg.MaxBriefBytes <= 0 {
 		cfg.MaxBriefBytes = brief.DefaultMaxBytes
@@ -202,6 +209,7 @@ func (r *optimizeRun) initArchive() error {
 	if r.bandit == nil {
 		r.bandit = NewBandit()
 	}
+	r.bandit.ShortBudget = r.cfg.ShortBudget
 	r.sum = OptimizeSummary{Strategy: r.arch.Strategy}
 	return nil
 }

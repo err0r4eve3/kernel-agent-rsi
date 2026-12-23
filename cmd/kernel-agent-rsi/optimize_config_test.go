@@ -80,6 +80,48 @@ func gatesOf(c search.OptimizeConfig) optimizeGates {
 	}
 }
 
+func TestOptimizeShortBudgetPreset(t *testing.T) {
+	// Default without --short-budget stays unchanged.
+	defCfg := mergedOptimizeConfig(t, `{}`)
+	if defCfg.ShortBudget {
+		t.Fatalf("expected ShortBudget=false by default")
+	}
+	if defCfg.Strategy != search.StrategyMAPElites {
+		t.Fatalf("expected default strategy map-elites, got %q", defCfg.Strategy)
+	}
+	if !defCfg.EnableCrossover {
+		t.Fatalf("expected default EnableCrossover=true")
+	}
+	if defCfg.MaxRepairAttempts != 3 {
+		t.Fatalf("expected default MaxRepairAttempts=3, got %d", defCfg.MaxRepairAttempts)
+	}
+
+	// CLI --short-budget applies preset defaults when config is silent.
+	sbCfg := mergedOptimizeConfig(t, `{}`, "--short-budget")
+	if !sbCfg.ShortBudget || sbCfg.Strategy != search.StrategySingleTree || sbCfg.EnableCrossover || sbCfg.MaxRepairAttempts != 1 {
+		t.Fatalf("unexpected short-budget preset: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			sbCfg.ShortBudget, sbCfg.Strategy, sbCfg.EnableCrossover, sbCfg.MaxRepairAttempts)
+	}
+
+	// Explicit CLI overrides win over the preset.
+	ovCfg := mergedOptimizeConfig(t, `{}`, "--short-budget", "--strategy", "mcts", "--enable-crossover", "--max-repairs", "2")
+	if !ovCfg.ShortBudget || ovCfg.Strategy != search.StrategyMCTS || !ovCfg.EnableCrossover || ovCfg.MaxRepairAttempts != 2 {
+		t.Fatalf("explicit flags should override short-budget preset: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			ovCfg.ShortBudget, ovCfg.Strategy, ovCfg.EnableCrossover, ovCfg.MaxRepairAttempts)
+	}
+
+	// JSON short_budget=true preserves explicit JSON enable_crossover=true; short_budget=false changes nothing.
+	jsonOn := mergedOptimizeConfig(t, `{"short_budget":true,"enable_crossover":true}`)
+	if !jsonOn.ShortBudget || jsonOn.Strategy != search.StrategySingleTree || !jsonOn.EnableCrossover || jsonOn.MaxRepairAttempts != 1 {
+		t.Fatalf("unexpected JSON short_budget=true merge: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			jsonOn.ShortBudget, jsonOn.Strategy, jsonOn.EnableCrossover, jsonOn.MaxRepairAttempts)
+	}
+	jsonOff := mergedOptimizeConfig(t, `{"short_budget":false}`)
+	if jsonOff.ShortBudget || jsonOff.Strategy != search.StrategyMAPElites || !jsonOff.EnableCrossover || jsonOff.MaxRepairAttempts != 3 {
+		t.Fatalf("JSON short_budget=false should keep standard defaults: %+v", jsonOff)
+	}
+}
+
 func TestOptimizeConfigFalseAndZeroOverrideFlagDefaults(t *testing.T) {
 	const off = `{"enable_crossover":false,"adaptive_t2":false,"enable_hashline_edits":false,
 		"enable_guided_json":false,"enable_long_horizon":false,
@@ -159,6 +201,7 @@ var flagToConfigField = map[string]string{
 	"hardware-profile":   "HardwareProfileID",
 	"lint-policy":        "LintPolicy",
 	"resident-cmd":       "ResidentCmd",
+	"short-budget":       "ShortBudget",
 }
 
 // nonConfigFlags lists optimize CLI flags that are consumed by CLI wiring rather than stored directly in OptimizeConfig JSON.

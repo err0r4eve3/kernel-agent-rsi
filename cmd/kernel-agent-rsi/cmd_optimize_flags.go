@@ -88,12 +88,13 @@ type optimizeOptions struct {
 	hashlineEdits           bool
 	guidedJSON              bool
 	longHorizon             bool
+	shortBudget             bool
 }
 
 func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.ctrl, "control", "", "control source file")
 	fs.StringVar(&o.casesStr, "cases", "1", "comma-separated case IDs")
-	fs.StringVar(&o.strategy, "strategy", "map-elites", "hillclimb|beam|mcts|map-elites")
+	fs.StringVar(&o.strategy, "strategy", "map-elites", "hillclimb|beam|mcts|map-elites|single-tree")
 	fs.IntVar(&o.budget, "budget", 4, "outer search iterations")
 	fs.IntVar(&o.wallBudgetSec, "wall-budget-sec", 0, "soft wall-clock budget in seconds; stops new iterations early so confirmChampion finishes (0 disables)")
 	fs.IntVar(&o.maxRepairs, "max-repairs", 3, "bounded reflector max repair retries")
@@ -168,4 +169,5 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.BoolVar(&o.hashlineEdits, "hashline-edits", true, "enable LINE#HASH anchors in PrefixSession for compact edits")
 	fs.BoolVar(&o.guidedJSON, "guided-json", false, "constrain replies with json_schema/guided_json; off by default because some backends corrupt keys under a schema")
 	fs.BoolVar(&o.longHorizon, "long-horizon", true, "enable evo Population/BehaviorGrid/PUCT & Bandit warm-start")
+	fs.BoolVar(&o.shortBudget, "short-budget", false, "short-budget (8-15 steps) search preset: single-tree lineage, no 6-arm cold-start sweep, K=2 stagnation prune, crossover off by default")
 }

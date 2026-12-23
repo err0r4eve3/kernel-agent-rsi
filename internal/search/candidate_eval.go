@@ -149,7 +149,11 @@ func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptR
 		return attemptDone
 	}
 	r.maybeDream()
-	return r.diagnoseFailure(c)
+	res = r.diagnoseFailure(c)
+	if res == attemptRepair {
+		r.isolateFailure(ctx, c)
+	}
+	return res
 }
 
 // requestRepair asks the proposer to fix the previous attempt; false means the call failed.

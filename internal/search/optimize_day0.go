@@ -42,6 +42,7 @@ func (r *optimizeRun) runDay0Tune(ctx context.Context) error {
 	if err != nil || tr.TrialsRun == 0 {
 		return nil
 	}
+	r.countSweep(tr)
 	trCopy := tr
 	r.sum.TuneReport = &trCopy
 	r.sum.Telemetry.Day0TuneTrials = tr.TrialsRun

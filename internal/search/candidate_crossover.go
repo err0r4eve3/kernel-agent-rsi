@@ -87,7 +87,10 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 		return nil
 	}
 	r.sum.Telemetry.CandidatesEvaluated++
-	xg, xv := weightedVerdictGain(xrep.Verdicts, r.cfg.CaseWeights)
+	if xrep.ReusedFrom != "" {
+		r.sum.Telemetry.ResultReuses++
+	}
+	xg, xv := screenVerdictGain(xrep, r.cfg.CaseWeights)
 	xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
 	r.mu.Lock()
 	r.arch.Record(Candidate{

@@ -31,10 +31,13 @@ type screenRun struct {
 	paired         []*pairedCase
 	rows           []map[string]any
 	vres           verify.VerdictResponse
+	usedOpts       verify.VerdictOptions
+	multiT2        bool // T2 times all cases in one process; top-ups must use the same path
+	candSigs       map[int]string // native signature per case, from T1
 }
 
 // RunScreen executes the T0 -> T1 (cached + UQ early-stop) -> T2 (fresh ABBA/BAAB) funnel.
-func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
+func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
 	if err := cfg.withDefaults(); err != nil {
 		return ScreenReport{}, err
 	}
@@ -55,6 +58,13 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		},
 	}
 	defer func() { s.unlock() }()
+	defer func() {
+		if err != nil {
+			return // the evaluation broke; there is no decision to replay
+		}
+		s.record()
+		rep.RecordingError = s.rep.RecordingError
+	}()
 	// Each stage returns done=true when the screen ends there.
 	for _, stage := range []func() (bool, error){
 		s.readSources,
@@ -65,6 +75,7 @@ func RunScreen(cfg ScreenConfig) (ScreenReport, error) {
 		s.shortCircuitIdentical,
 		s.screenT1,
 		s.gateT1,
+		s.reuseBinary,
 		s.benchmarkT2,
 	} {
 		if err := s.cfg.Ctx.Err(); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -43,6 +44,7 @@ type TuneTrial struct {
 	CaseLatenciesUs map[int]float64        `json:"case_latencies_us,omitempty"`
 	CaseVerdicts    map[int]string         `json:"case_verdicts,omitempty"`
 	CaseBaselineUs  map[int]float64        `json:"case_baseline_us,omitempty"`
+	Aggregate       *funnel.Aggregate      `json:"aggregate,omitempty"`
 }
 
 // TuneReport summarizes an autotune sweep (including static feasibility pruning & multi-fidelity promotion).
@@ -61,6 +63,10 @@ type TuneReport struct {
 	BestCaseLatenciesUs map[int]float64        `json:"best_case_latencies_us,omitempty"`
 	BestCaseVerdicts    map[int]string         `json:"best_case_verdicts,omitempty"`
 	BestCaseBaselineUs  map[int]float64        `json:"best_case_baseline_us,omitempty"`
+	BestAggregate       *funnel.Aggregate      `json:"best_aggregate,omitempty"`
+	Precompiled         int                    `json:"precompiled,omitempty"` // trials compiled in parallel before timing
+	PrecompileMs        int64                  `json:"precompile_ms,omitempty"`
+	Reused              int                    `json:"reused,omitempty"` // T2 results taken from an identical binary
 	Trials              []TuneTrial            `json:"trials"`
 }
 
@@ -90,6 +96,13 @@ type TuneConfig struct {
 	CaseWeights     map[int]float64
 	Seed            int
 	SharedCacheRoot string
+	// Scheduler, together with SharedCacheRoot, compiles trials in parallel before they are timed.
+	Scheduler         *scheduler.Scheduler
+	RecordFile        string
+	ResultCacheFile   string
+	PromotionRule     string
+	GuardrailPct      float64
+	GuardrailMaxPairs int
 }
 
 // RunAutotune decouples discrete parameter sweeps from LLM structural edits,
@@ -193,7 +206,7 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 		t.mu.Unlock()
 		return prunedTrial(params, why), nil
 	}
-	candPath := filepath.Join(t.outDir, fmt.Sprintf("trial_%03d%s", idx, t.ext))
+	candPath := t.trialPath(idx)
 	if err := os.WriteFile(candPath, []byte(renderTemplate(t.tmpl, params)), 0o644); err != nil {
 		return TuneTrial{}, err
 	}
@@ -219,8 +232,12 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 	}
 	t.mu.Lock()
 	t.rep.T2Verified++
+	if srep.ReusedFrom != "" {
+		t.rep.Reused++
+	}
 	t.mu.Unlock()
-	trial.SpeedupPct, trial.Verdict = meanVerdictGain(srep.Verdicts)
+	trial.SpeedupPct, trial.Verdict = screenVerdictGain(srep, nil)
+	trial.Aggregate = srep.Aggregate
 	if len(srep.Verdicts) == 0 {
 		trial.Verdict = "REJECTED_" + srep.StageReached
 	}
@@ -258,6 +275,12 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		Monitor:         t.cfg.Monitor,
 		DeviceIndex:     devIdx,
 		EarlyStopLambda: &lam,
+
+		RecordFile:        t.cfg.RecordFile,
+		ResultCacheFile:   t.cfg.ResultCacheFile,
+		PromotionRule:     t.cfg.PromotionRule,
+		GuardrailPct:      t.cfg.GuardrailPct,
+		GuardrailMaxPairs: t.cfg.GuardrailMaxPairs,
 	}
 	if t1Only {
 		sc.MemoryStore = nil
@@ -292,6 +315,7 @@ func (t *tuner) setBest(tr TuneTrial) {
 	t.rep.BestCaseLatenciesUs = tr.CaseLatenciesUs
 	t.rep.BestCaseVerdicts = tr.CaseVerdicts
 	t.rep.BestCaseBaselineUs = tr.CaseBaselineUs
+	t.rep.BestAggregate = tr.Aggregate
 }
 
 // promoteWinners verifies the top T1 trials at T2.
@@ -331,6 +355,16 @@ func (t *tuner) promoteWinners() error {
 		}
 	}
 	return nil
+}
+
+// screenVerdictGain is weightedVerdictGain for a finished screen. The guardrail rule accepts a
+// candidate on its total time, so an undecided case does not name the result.
+func screenVerdictGain(rep funnel.ScreenReport, weights map[int]float64) (float64, string) {
+	gain, verdict := weightedVerdictGain(rep.Verdicts, weights)
+	if rep.Passed && rep.Aggregate != nil && rep.Aggregate.Guardrail != nil {
+		verdict = "GAIN"
+	}
+	return gain, verdict
 }
 
 // meanVerdictGain returns the total-time reduction across cases (not the mean of per-case

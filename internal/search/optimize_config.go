@@ -113,6 +113,17 @@ type OptimizeConfig struct {
 	RooflineRho             float64         `json:"roofline_rho,omitempty"`
 	IRFilePath              string          `json:"ir_file_path,omitempty"`
 	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
+	// PromotionRule is "strict" (default) or "guardrail"; see funnel.ScreenConfig.
+	PromotionRule     string  `json:"promotion_rule,omitempty"`
+	GuardrailPct      float64 `json:"guardrail_pct,omitempty"`
+	GuardrailMaxPairs int     `json:"guardrail_max_pairs,omitempty"`
+	// ReuseResults takes the T2 result of an earlier candidate with the same native binary. The
+	// champion re-test always measures.
+	ReuseResults bool `json:"reuse_results,omitempty"`
+	// ParallelCompile compiles the trials of a sweep in parallel before the first one is timed.
+	ParallelCompile bool `json:"parallel_compile,omitempty"`
+	// DdminMaxTests bounds the correctness checks that isolate the faulty part of a wrong edit (0 disables).
+	DdminMaxTests int `json:"ddmin_max_tests,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
@@ -182,6 +193,11 @@ type SlowLLMTelemetry struct {
 	ParseFailures             int     `json:"parse_failures,omitempty"`
 	RealKernelCandidates      int     `json:"real_kernel_candidates,omitempty"`
 	BestHasDeviceKernel       bool    `json:"best_has_device_kernel,omitempty"`
+	ResultReuses              int     `json:"result_reuses,omitempty"`
+	PrecompiledTrials         int     `json:"precompiled_trials,omitempty"`
+	PrecompileMs              int64   `json:"precompile_ms,omitempty"`
+	IsolationChecks           int     `json:"isolation_checks,omitempty"`
+	IsolatedFailures          int     `json:"isolated_failures,omitempty"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -192,6 +208,7 @@ type OptimizeSummary struct {
 	Duplicates    int               `json:"duplicates_skipped"`
 	Best          *Candidate        `json:"best,omitempty"`
 	StopReason    string            `json:"stop_reason,omitempty"` // set when the run ended early
+	RecordingPath string            `json:"recording_path,omitempty"`
 	Portfolio     PortfolioSummary  `json:"portfolio"`
 	Telemetry     SlowLLMTelemetry  `json:"telemetry"`
 	GridOccupied  int               `json:"grid_occupied"`

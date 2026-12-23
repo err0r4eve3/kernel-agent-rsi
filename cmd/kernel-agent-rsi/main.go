@@ -42,6 +42,8 @@ func main() {
 		err = cmdPatch(args)
 	case "screen":
 		err = cmdScreen(args)
+	case "replay":
+		err = cmdReplay(args)
 	case "autotune":
 		err = cmdAutotune(args)
 	case "optimize":
@@ -95,6 +97,7 @@ Commands:
   brief                          Build single-turn byte-capped context pack for slow LLMs
   patch                          Apply surgical SEARCH/REPLACE edits or --param K=V overrides
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
+  replay                         Judge recorded screens again under other promotion policies (zero GPU)
   autotune                       Hardware-pruned multi-fidelity parameter sweep
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite

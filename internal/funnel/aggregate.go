@@ -31,11 +31,16 @@ type Aggregate struct {
 	HasNoisy      bool    `json:"has_noisy"`
 	HasBad        bool    `json:"has_bad"`
 	CasesTimed    int     `json:"cases_timed"`
+	// Guardrail replaces the strict rule when it is set.
+	Guardrail *GuardrailReport `json:"guardrail,omitempty"`
 }
 
 // Pass is the promotion rule: at least one significant GAIN, no case REGRESSION, no NOISY,
 // no INCORRECT/CHECK_MEASUREMENT, and a positive weighted total-time reduction.
 func (a Aggregate) Pass() bool {
+	if a.Guardrail != nil {
+		return a.Guardrail.Passed
+	}
 	return a.HasGain && !a.HasRegression && !a.HasNoisy && !a.HasBad && a.GainPct > 0
 }
 

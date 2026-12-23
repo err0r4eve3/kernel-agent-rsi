@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -46,6 +48,11 @@ func cmdScreen(args []string) error {
 	lintPolicyPath := fs.String("lint-policy", "", "optional JSON PreflightPolicy for T0 lint")
 	seed := fs.Int("seed", 0, "adapter input seed base (0 = default 20260101)")
 	caseWeightsStr := fs.String("case-weights", "", "optional case=weight list for the total-time objective, e.g. 1=2,3=1")
+	promotionRule := fs.String("promotion-rule", "strict", "T2 acceptance rule: strict or guardrail")
+	guardrailPct := fs.Float64("guardrail-pct", 3.0, "guardrail rule: largest slowdown % that every case must exclude")
+	guardrailMaxPairs := fs.Int("guardrail-max-pairs", 16, "guardrail rule: max pairs per case after top-ups")
+	recordFile := fs.String("record-file", "", "optional JSONL file that collects the raw samples for replay")
+	resultCache := fs.String("result-cache", "", "optional JSON file to reuse T2 results of identical native binaries")
 	_ = fs.Parse(args)
 	policy, err := loadLintPolicy(*lintPolicyPath)
 	if err != nil {
@@ -157,6 +164,12 @@ func cmdScreen(args []string) error {
 		Policy:          policy,
 		Seed:            *seed,
 		CaseWeights:     caseWeights,
+
+		PromotionRule:     *promotionRule,
+		GuardrailPct:      *guardrailPct,
+		GuardrailMaxPairs: *guardrailMaxPairs,
+		RecordFile:        *recordFile,
+		ResultCacheFile:   *resultCache,
 	})
 	if err != nil {
 		return err
@@ -220,6 +233,7 @@ func cmdAutotune(args []string) error {
 	promoteTopK := fs.Int("promote-top-k", 2, "top-K distinct configs promoted to fresh T2 in multi-fidelity mode")
 	threadsParam := fs.String("threads-param", "", "override TuneSpace threads_param for static pruning")
 	devicesStr := fs.String("devices", "", "comma-separated GPU device indices (e.g. 0,1,2)")
+	parallelCompile := fs.Bool("parallel-compile", false, "share one compile cache between trials and compile them in parallel before the first one is timed (needs --output-dir)")
 	_ = fs.Parse(args)
 
 	sb, err := os.ReadFile(*spaceFile)
@@ -267,6 +281,17 @@ func cmdAutotune(args []string) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
+	sharedCache, recordFile := "", ""
+	if *outDir != "" {
+		recordFile = filepath.Join(*outDir, "recording.jsonl")
+	}
+	var sched *scheduler.Scheduler
+	if *parallelCompile {
+		sched = scheduler.New(nil, nil, nil, nil)
+		if *outDir != "" {
+			sharedCache = filepath.Join(*outDir, "shared-caches")
+		}
+	}
 	rep, err := search.RunAutotune(search.TuneConfig{
 		Ctx:           ctx,
 		TemplatePath:  *tmpl,
@@ -284,6 +309,10 @@ func cmdAutotune(args []string) error {
 		TimingMode:    *timingMode,
 		FlushBytes:    *flushBytes,
 		DeviceIndices: devIndices,
+
+		SharedCacheRoot: sharedCache,
+		RecordFile:      recordFile,
+		Scheduler:       sched,
 	})
 	if err != nil {
 		return err

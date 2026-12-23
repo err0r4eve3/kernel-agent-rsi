@@ -60,6 +60,7 @@ type MeasureResult struct {
 	HarnessSHA256       string         `json:"harness_sha256,omitempty"`
 	GraphReplay         bool           `json:"graph_replay,omitempty"`
 	GraphReplayReps     int            `json:"graph_replay_reps,omitempty"`
+	SharedArtifact      bool           `json:"shared_artifact,omitempty"` // compile action: one binary serves every case
 	// OracleOutPath points to {"expected": [...], "output": [...]} samples written by the
 	// framework-owned check harness; the funnel judges them with the Rust oracle.
 	OracleOutPath string `json:"oracle_out_path,omitempty"`
@@ -165,7 +166,7 @@ type bridgeCall struct {
 }
 
 func sampleCount(action string, samples int) int {
-	if strings.HasPrefix(action, "preflight") {
+	if !strings.HasPrefix(action, "measure") {
 		return 0
 	}
 	return max(samples, 1)

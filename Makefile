@@ -1,7 +1,9 @@
-.PHONY: build test test-race check release-bundle clean
+.PHONY: build install test test-race check release-bundle clean
 
 RUST_BIN := target/release/karsi-verify
 GO_BIN   := bin/kernel-agent-rsi
+ADAPTER_SPEC ?=
+INSTALL_ARGS ?=
 
 build:
 	cargo build --release --bin karsi-verify
@@ -30,6 +32,13 @@ check: build
 
 release-bundle: build
 	./scripts/package_release.sh --verify
+
+install: build
+	@if [ -n "$(ADAPTER_SPEC)" ]; then \
+		./scripts/install_codex_bundle.sh --adapter-spec "$(ADAPTER_SPEC)" $(INSTALL_ARGS); \
+	else \
+		./scripts/install_codex_bundle.sh --adapter-later $(INSTALL_ARGS); \
+	fi
 
 clean:
 	rm -rf $(GO_BIN) bin/karsi-relay bin/karsi-ctl bin/karsi-rsi coverage.out

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -208,17 +210,23 @@ func cmdMCP(args []string) error {
 	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
 	noFinish := fs.Bool("no-finish", false, "leave out campaign_finish; campaign run re-tests and closes the campaign itself")
+	writeCfg := fs.String("write-config", "", "upsert kernel-agent-rsi into an MCP JSON config file (e.g. ~/.gemini/config/mcp_config.json) and exit")
+	var extraRoots []string
 	roots := []string{"."}
 	fs.Func("allow-root", "extra directory that tool path arguments may read and write, besides the working directory (repeatable)", func(v string) error {
 		if v == "" {
 			return fmt.Errorf("directory is empty")
 		}
+		extraRoots = append(extraRoots, v)
 		roots = append(roots, v)
 		return nil
 	})
 	_ = fs.Parse(args)
 	if *toolSet != "campaign" && *toolSet != "all" {
 		return fmt.Errorf("--tools must be campaign or all, not %q", *toolSet)
+	}
+	if *writeCfg != "" {
+		return writeMCPClientConfig(fs, *writeCfg, *kbDir, *adapterSpec, *adapterCmdJSON, *toolSet, *noFinish, extraRoots)
 	}
 	campaigns, err := newCampaignService(*campaignRoot, campaignJudge{adapterSpec: *adapterSpec, adapterCmdJSON: *adapterCmdJSON, kbDir: *kbDir})
 	if err != nil {
@@ -248,4 +256,139 @@ func cmdMCP(args []string) error {
 	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), Roots: roots,
 		Campaigns: campaigns, Focused: *toolSet == "campaign", NoFinish: *noFinish}
 	return srv.Serve(os.Stdin, os.Stdout)
+}
+
+func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapterCmdJSON, toolSet string, noFinish bool, extraRoots []string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmdPath, err := filepath.Abs(exe)
+	if err != nil {
+		return err
+	}
+	if cmdOverride := strings.TrimSpace(os.Getenv("KARSI_MCP_COMMAND")); cmdOverride != "" {
+		if cmdPath, err = filepath.Abs(cmdOverride); err != nil {
+			return err
+		}
+	}
+	setFlags := map[string]string{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = f.Value.String() })
+
+	serverArgs := []string{"mcp"}
+	for _, name := range []string{"root", "queue-dir", "campaign-root", "kb-dir"} {
+		if v, ok := setFlags[name]; ok && v != "" {
+			abs, aerr := filepath.Abs(v)
+			if aerr != nil {
+				return aerr
+			}
+			serverArgs = append(serverArgs, "--"+name, abs)
+		}
+	}
+	if adapterSpec != "" {
+		absSpec, aerr := filepath.Abs(adapterSpec)
+		if aerr != nil {
+			return aerr
+		}
+		if _, serr := os.Stat(absSpec); serr != nil {
+			return fmt.Errorf("adapter spec not found: %w", serr)
+		}
+		serverArgs = append(serverArgs, "--adapter-spec", absSpec)
+	}
+	if adapterCmdJSON != "" {
+		serverArgs = append(serverArgs, "--adapter-cmd", adapterCmdJSON)
+	}
+	if _, ok := setFlags["tools"]; ok {
+		serverArgs = append(serverArgs, "--tools", toolSet)
+	}
+	if noFinish {
+		serverArgs = append(serverArgs, "--no-finish")
+	}
+	for _, r := range extraRoots {
+		absRoot, aerr := filepath.Abs(r)
+		if aerr != nil {
+			return aerr
+		}
+		serverArgs = append(serverArgs, "--allow-root", absRoot)
+	}
+
+	envMap := map[string]string{}
+	if home := strings.TrimSpace(os.Getenv("KARSI_HOME")); home != "" {
+		if abs, aerr := filepath.Abs(home); aerr == nil {
+			envMap["KARSI_HOME"] = abs
+		}
+	}
+	if resolvedKB := kb.DiscoverDir(kbDir); resolvedKB != "" {
+		if abs, aerr := filepath.Abs(resolvedKB); aerr == nil {
+			if info, serr := os.Stat(abs); serr == nil && info.IsDir() {
+				envMap["KARSI_KB_DIR"] = abs
+			}
+		}
+	}
+	if pubHW := memory.DiscoverPublicHardwareDir(""); pubHW != "" {
+		if abs, aerr := filepath.Abs(pubHW); aerr == nil {
+			if info, serr := os.Stat(abs); serr == nil && info.IsDir() {
+				envMap["KARSI_HARDWARE_DIR"] = abs
+			}
+		}
+	}
+	if vbin, verr := verify.DiscoverBinary(""); verr == nil && vbin != "" {
+		if abs, aerr := filepath.Abs(vbin); aerr == nil {
+			envMap["KARSI_VERIFY_BIN"] = abs
+		}
+	}
+
+	entry := map[string]any{"command": cmdPath, "args": serverArgs}
+	if len(envMap) > 0 {
+		entry["env"] = envMap
+	}
+	absCfg, err := upsertMCPServersJSON(cfgPath, mcpServerName, entry)
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"ok": true, "config": absCfg, "server": mcpServerName, "command": cmdPath, "args": serverArgs})
+}
+
+func upsertMCPServersJSON(cfgPath, serverName string, entry map[string]any) (string, error) {
+	absCfg, err := filepath.Abs(cfgPath)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(absCfg), 0o755); err != nil {
+		return "", err
+	}
+	doc := map[string]any{}
+	if _, lerr := os.Lstat(absCfg); lerr == nil {
+		raw, rerr := os.ReadFile(absCfg)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return "", rerr
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return "", fmt.Errorf("invalid JSON in %s: %w", absCfg, err)
+			}
+			if berr := os.WriteFile(absCfg+".bak.karsi", raw, 0o600); berr != nil {
+				return "", berr
+			}
+		}
+	}
+	var servers map[string]any
+	if existing, ok := doc["mcpServers"]; ok && existing != nil {
+		servers, ok = existing.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("%s: mcpServers must be a JSON object", absCfg)
+		}
+	} else {
+		servers = map[string]any{}
+	}
+	servers[serverName] = entry
+	doc["mcpServers"] = servers
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(absCfg, append(out, '\n'), 0o644); err != nil {
+		return "", err
+	}
+	return absCfg, nil
 }

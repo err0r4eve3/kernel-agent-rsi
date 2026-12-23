@@ -1,8 +1,10 @@
-# 离线安装包：接入 Codex、Claude Code 和其他编码代理
+# 离线安装包与源码安装：接入 Codex、Claude Code、Antigravity 和其他编码代理
 
-压缩包面向没有外网、Docker 和编译工具链的容器。编码代理负责写内核，本项目负责选方向、评测、复测和记账。
+离线压缩包面向没有外网、Docker 和编译工具链的容器；同一套安装脚本也支持在源码 `make build` 后直接本机接入。编码代理负责写内核，本项目负责选方向、评测、复测和记账。
 
 ## 安装
+
+从离线 Release 压缩包安装：
 
 ```bash
 tar -xzf kernel-agent-rsi-<ver>-linux-amd64.tar.gz
@@ -10,27 +12,44 @@ cd kernel-agent-rsi-<ver>-linux-amd64
 ./install.sh --adapter-spec /path/to/adapter-spec.json
 ```
 
-适配器告诉引擎怎样编译、校验和计时你的内核，所以安装时必须指定。还没有适配器时，先照 `examples/` 里的样例写一份：CUDA 用 `cuda_adapter`，MACA 用 `maca_adapter`，Triton 用 `flashinfer_trace_adapter`，C 用 `c_cpu_adapter`。也可以传 `--adapter-later`，之后由代理在 `campaign_start` 里给出 `adapter_spec`。
+从源码构建并安装：
+
+```bash
+make build
+./scripts/install_codex_bundle.sh --adapter-spec /path/to/adapter-spec.json
+# 或直接运行：make install ADAPTER_SPEC=/path/to/adapter-spec.json
+```
+
+适配器告诉引擎怎样编译、校验和计时你的内核，因此注册 MCP 时需要指定。还没有适配器时，先参照 `examples/` 里的样例写一份：CUDA 用 `cuda_adapter`，ROCm 用 `adapters/rocm-hip.json`，MACA 用 `maca_adapter`，Triton 用 `flashinfer_trace_adapter`，C 用 `c_cpu_adapter`。也可以传 `--adapter-later`，之后在 `campaign start` 里传 `--adapter-spec`。
 
 | 参数 | 作用 |
 |---|---|
-| `--client codex`、`claude`、`other` | 选择客户端，可重复。默认装 Codex；存在 `claude` 命令时也装 Claude Code |
-| `--project-dir <目录>` | 把 skill 也装进这个项目 |
-| `--in-place` | 直接使用解压目录，不拷贝 |
-| `--prefix <目录>` | 安装目录，默认 `~/.local/share/kernel-agent-rsi` |
+| `--client codex\|claude\|antigravity\|gemini\|other` | 选择客户端，可重复。默认装 Codex；检测到 `claude` 或 `~/.gemini/antigravity` 时一并配置 |
+| `--mcp-config <文件>` | 额外把 `kernel-agent-rsi` 合并写入任意 `mcpServers` JSON 文件（如 `~/.cursor/mcp.json`） |
+| `--project-dir <目录>` | 把 skill 同步装进目标项目（`.agents/skills` 或 `.claude/skills`） |
+| `--in-place` | 直接使用解压目录或源码目录，不拷贝到 `--prefix` |
+| `--prefix <目录>` | 安装根目录，默认 `~/.local/share/kernel-agent-rsi` |
 | `--no-mcp`、`--no-skill`、`--skip-verify` | 跳过对应步骤 |
 
-各客户端的接入位置：
+各客户端的接入位置（改写前自动备份为 `*.bak.karsi`，并保留 dotfiles 软链接）：
 
-| 客户端 | MCP | skill |
+| 客户端 | MCP 配置 | skill 目录 |
 |---|---|---|
-| Codex | `~/.codex/config.toml`，改前备份为 `config.toml.bak.karsi` | `~/.agents/skills/` |
-| Claude Code | 用户级，由 `claude mcp add` 写入 | `~/.claude/skills/` |
-| Antigravity、Gemini CLI 等 | 把 `~/.local/share/kernel-agent-rsi/mcp.json` 的内容加进客户端的 MCP 设置 | `~/.agents/skills/`，客户端不读这个目录时手工拷贝 |
+| Codex | `~/.codex/config.toml` | `~/.agents/skills/kernel-agent-rsi` |
+| Claude Code | 用户级，由 `claude mcp add` 写入 | `~/.claude/skills/kernel-agent-rsi` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `~/.agents/skills/kernel-agent-rsi` |
+| Gemini CLI | `~/.gemini/settings.json` | `~/.agents/skills/kernel-agent-rsi` |
+| Cursor 等其他客户端 | 传 `--mcp-config <文件>`，或读取 `~/.local/share/kernel-agent-rsi/mcp.json` | `~/.agents/skills/kernel-agent-rsi` |
+
+只更新某一个 JSON 客户端的 MCP 配置时，也可以直接执行：
+
+```bash
+kernel-agent-rsi mcp --adapter-spec /path/to/adapter-spec.json --write-config ~/.gemini/config/mcp_config.json
+```
 
 ## 开始一场战役
 
-由人锁定基线、case 和预算。开始后，这些设置和评测脚本都不能再改：
+由人锁定基线、case 和预算。开始后，这些设置和评测脚本都会封存：
 
 ```bash
 kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec.json --cases 1,2,3 --max-submissions 40 --max-wall-seconds 28800
@@ -52,7 +71,7 @@ kernel-agent-rsi campaign run --agent codex --workspace ./work
 
 启动器拉起代理。会话结束、崩溃或断流后，它用新会话接着跑，预算累计计算；预算用完后复测冠军并输出报告。`--agent claude` 同理。其他代理用 `--agent custom -- <命令> {prompt} {mcp_config}`。每个会话的日志和 token 用量在 `.karsi-campaigns/<战役>/sessions/`。
 
-Codex 只把 `HOME`、`PATH` 等少数环境变量传给 MCP 服务。安装脚本已在 `env_vars` 里放行常见的显卡与工具链变量；你的工具链还需要别的变量时，把名字加进 `~/.codex/config.toml` 的这一项。`campaign run` 会自动放行全部非密钥变量。
+Codex 只把 `HOME`、`PATH` 等少数环境变量传给 MCP 服务。安装脚本已在 `env_vars` 里放行常见的显卡、硬件库与工具链变量；你的工具链还需要别的变量时，把名字加进 `~/.codex/config.toml` 的这一项。`campaign run` 会自动放行全部非密钥变量。
 
 ## 内网慢模型
 
@@ -84,4 +103,4 @@ request_max_retries = 6
 - **提示 `command not found`？** 执行 `export PATH="$HOME/.local/bin:$PATH"`。
 - **需要外网强模型帮忙规划？** 用随包的 `karsi-relay` 脱敏中继，见 `docs/relay.md`。
 
-安装包内容见 `MANIFEST.json`，文件校验和见 `SHA256SUMS`。
+安装包内容见 `MANIFEST.json`（含 `kb/` 与 `hardware/profiles/` 计数），文件校验和见 `SHA256SUMS`。

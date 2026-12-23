@@ -10,8 +10,11 @@ PREFIX="${HOME}/.local/share/kernel-agent-rsi"
 BIN_DIR="${HOME}/.local/bin"
 CODEX_HOME_DIR="${CODEX_HOME:-${HOME}/.codex}"
 CLAUDE_HOME_DIR="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}"
+AGY_CONFIG_DIR="${AGY_CONFIG_DIR:-${HOME}/.gemini/config}"
+GEMINI_HOME_DIR="${GEMINI_CONFIG_DIR:-${HOME}/.gemini}"
 SKILLS_DIR="${HOME}/.agents/skills"
 PROJECT_DIR=""
+EXTRA_MCP_CONFIGS=""
 IN_PLACE=0
 INSTALL_MCP=1
 CLIENTS=""
@@ -24,27 +27,32 @@ PREFIX_SET=0
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
+   or: ./scripts/install_codex_bundle.sh [options]   (after `make build` in a source checkout)
 
-Install kernel-agent-rsi binaries, knowledge base (kb/), docs, templates,
-examples, the agent skill, and the MCP server from an unpacked bundle.
+Install kernel-agent-rsi binaries, knowledge base (kb/), hardware profiles (hardware/),
+docs, templates, examples, the agent skill, and the MCP server from an unpacked bundle
+or a built source repository.
 
 Name the evaluation adapter, because without one no kernel can be measured:
   --adapter-spec <file>  Adapter spec that compiles, checks and times your kernels
   --adapter-later        Install without one; the agent then passes adapter_spec to campaign_start
 
 Options:
-  --client <name>      codex, claude or other; repeat it for several
-                       (default: codex, and claude when its command exists)
+  --client <name>      codex, claude, antigravity, gemini or other; repeat for several
+                       (default: codex, plus claude when on PATH and antigravity when ~/.gemini/antigravity exists)
+  --mcp-config <file>  Also upsert kernel-agent-rsi into this mcpServers JSON file (e.g. ~/.cursor/mcp.json)
   --prefix <dir>       Install root (default: $HOME/.local/share/kernel-agent-rsi)
   --bin-dir <dir>      Directory for CLI symlinks (default: $HOME/.local/bin)
   --codex-home <dir>   Codex config directory (default: ${CODEX_HOME:-$HOME/.codex})
-  --skills-dir <dir>   Skills directory of Codex and others (default: $HOME/.agents/skills);
+  --agy-config-dir <d> Antigravity config directory (default: ${AGY_CONFIG_DIR:-$HOME/.gemini/config})
+  --gemini-home <dir>  Gemini CLI config directory (default: ${GEMINI_CONFIG_DIR:-$HOME/.gemini})
+  --skills-dir <dir>   Skills directory of Codex, Antigravity and others (default: $HOME/.agents/skills);
                        Claude Code uses ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills
   --project-dir <dir>  Also install the skill into this project (.agents/skills, .claude/skills)
-  --in-place           Use the unpacked directory directly without copying
+  --in-place           Use the unpacked/repo directory directly without copying
   --no-mcp             Skip MCP server registration
   --no-skill           Skip skill installation
-  --skip-verify        Skip post-install selftest and KB auto-discovery check
+  --skip-verify        Skip post-install selftest and KB/hardware auto-discovery check
   -h, --help           Show this help
 EOF
 }
@@ -64,6 +72,19 @@ while [ "$#" -gt 0 ]; do
       CODEX_HOME_DIR="$2"
       shift 2
       ;;
+    --agy-config-dir)
+      AGY_CONFIG_DIR="$2"
+      shift 2
+      ;;
+    --gemini-home)
+      GEMINI_HOME_DIR="$2"
+      shift 2
+      ;;
+    --mcp-config)
+      EXTRA_MCP_CONFIGS="${EXTRA_MCP_CONFIGS}
+$2"
+      shift 2
+      ;;
     --skills-dir)
       SKILLS_DIR="$2"
       shift 2
@@ -74,8 +95,8 @@ while [ "$#" -gt 0 ]; do
       ;;
     --client)
       case "$2" in
-        codex|claude|other) CLIENTS="$CLIENTS $2" ;;
-        *) echo "error: --client must be codex, claude or other, not $2" >&2; exit 2 ;;
+        codex|claude|antigravity|gemini|other) CLIENTS="$CLIENTS $2" ;;
+        *) echo "error: --client must be codex, claude, antigravity, gemini or other, not $2" >&2; exit 2 ;;
       esac
       shift 2
       ;;
@@ -118,7 +139,10 @@ done
 if [ -z "$CLIENTS" ]; then
   CLIENTS="codex"
   if command -v claude >/dev/null 2>&1; then
-    CLIENTS="codex claude"
+    CLIENTS="$CLIENTS claude"
+  fi
+  if [ -d "${HOME}/.gemini/antigravity" ] || [ -f "$AGY_CONFIG_DIR/mcp_config.json" ]; then
+    CLIENTS="$CLIENTS antigravity"
   fi
 fi
 case " $CLIENTS " in
@@ -129,6 +153,18 @@ case " $CLIENTS " in
     fi
     ;;
 esac
+
+BUNDLE_ROOT="$SCRIPT_DIR"
+VERIFY_BIN_SRC="$BUNDLE_ROOT/bin/karsi-verify"
+if [ ! -f "$BUNDLE_ROOT/bin/kernel-agent-rsi" ] && [ -f "$SCRIPT_DIR/../bin/kernel-agent-rsi" ] && [ -d "$SCRIPT_DIR/../kb" ]; then
+  BUNDLE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+  if [ -f "$BUNDLE_ROOT/target/release/karsi-verify" ]; then
+    VERIFY_BIN_SRC="$BUNDLE_ROOT/target/release/karsi-verify"
+  else
+    VERIFY_BIN_SRC="$BUNDLE_ROOT/bin/karsi-verify"
+  fi
+fi
+
 if [ -n "$ADAPTER_SPEC" ]; then
   if [ ! -f "$ADAPTER_SPEC" ]; then
     echo "error: adapter spec not found: $ADAPTER_SPEC" >&2
@@ -137,36 +173,48 @@ if [ -n "$ADAPTER_SPEC" ]; then
   ADAPTER_SPEC=$(CDPATH= cd -- "$(dirname -- "$ADAPTER_SPEC")" && pwd)/$(basename -- "$ADAPTER_SPEC")
 elif [ "$INSTALL_MCP" -eq 1 ] && [ "$ADAPTER_LATER" -eq 0 ]; then
   echo "error: name the evaluation adapter with --adapter-spec <file>, or pass --adapter-later" >&2
-  echo "       examples: $SCRIPT_DIR/examples/{cuda,maca,c_cpu,flashinfer_trace}_adapter" >&2
+  echo "       examples: $BUNDLE_ROOT/examples/{cuda,maca,c_cpu,flashinfer_trace}_adapter" >&2
   exit 2
 fi
 
-for req in "$SCRIPT_DIR/bin/kernel-agent-rsi" "$SCRIPT_DIR/bin/karsi-verify" "$SCRIPT_DIR/kb"; do
+for req in "$BUNDLE_ROOT/bin/kernel-agent-rsi" "$VERIFY_BIN_SRC" "$BUNDLE_ROOT/kb"; do
   if [ ! -e "$req" ]; then
-    echo "error: incomplete bundle; missing $req" >&2
+    echo "error: incomplete bundle or unbuilt checkout; missing $req (run 'make build' first if installing from source)" >&2
     exit 1
   fi
 done
 
 if [ "$IN_PLACE" -eq 1 ]; then
   if [ "$PREFIX_SET" -eq 1 ]; then
-    echo "note: --in-place ignores --prefix; using $SCRIPT_DIR"
+    echo "note: --in-place ignores --prefix; using $BUNDLE_ROOT"
   fi
-  INSTALL_ROOT="$SCRIPT_DIR"
+  INSTALL_ROOT="$BUNDLE_ROOT"
+  if [ "$VERIFY_BIN_SRC" != "$INSTALL_ROOT/bin/karsi-verify" ]; then
+    if ! ln -sf "$VERIFY_BIN_SRC" "$INSTALL_ROOT/bin/karsi-verify" 2>/dev/null; then
+      cp -f "$VERIFY_BIN_SRC" "$INSTALL_ROOT/bin/karsi-verify"
+      chmod +x "$INSTALL_ROOT/bin/karsi-verify"
+    fi
+  fi
 else
   INSTALL_ROOT="$PREFIX"
   mkdir -p "$INSTALL_ROOT"
-  for item in bin kb docs templates examples skills; do
-    if [ -d "$SCRIPT_DIR/$item" ]; then
+  for item in bin kb hardware docs templates examples skills; do
+    if [ -d "$BUNDLE_ROOT/$item" ]; then
       rm -rf "${INSTALL_ROOT:?}/$item"
-      cp -R "$SCRIPT_DIR/$item" "$INSTALL_ROOT/$item"
+      cp -R "$BUNDLE_ROOT/$item" "$INSTALL_ROOT/$item"
     fi
   done
+  if [ ! -f "$INSTALL_ROOT/bin/karsi-verify" ] || [ "$VERIFY_BIN_SRC" != "$BUNDLE_ROOT/bin/karsi-verify" ]; then
+    cp -f "$VERIFY_BIN_SRC" "$INSTALL_ROOT/bin/karsi-verify"
+  fi
   for f in CODEX-START.md MANIFEST.json SHA256SUMS README.md README.zh-CN.md LICENSE; do
-    if [ -f "$SCRIPT_DIR/$f" ]; then
-      cp "$SCRIPT_DIR/$f" "$INSTALL_ROOT/$f"
+    if [ -f "$BUNDLE_ROOT/$f" ]; then
+      cp "$BUNDLE_ROOT/$f" "$INSTALL_ROOT/$f"
     fi
   done
+  if [ ! -f "$INSTALL_ROOT/CODEX-START.md" ] && [ -f "$BUNDLE_ROOT/docs/codex-bundle.md" ]; then
+    cp "$BUNDLE_ROOT/docs/codex-bundle.md" "$INSTALL_ROOT/CODEX-START.md"
+  fi
   chmod +x "$INSTALL_ROOT"/bin/* 2>/dev/null || true
 fi
 
@@ -198,7 +246,7 @@ install_skill_to() {
   rm -rf "$dest"
   cp -R "$skill_src" "$dest"
   mkdir -p "$dest/references"
-  for ref in kb docs templates examples CODEX-START.md; do
+  for ref in kb hardware docs templates examples CODEX-START.md; do
     if [ -e "$INSTALL_ROOT/$ref" ]; then
       if ! ln -sf "$INSTALL_ROOT/$ref" "$dest/references/$ref" 2>/dev/null; then
         cp -R "$INSTALL_ROOT/$ref" "$dest/references/$ref"
@@ -209,10 +257,16 @@ install_skill_to() {
 }
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
+  installed_default_skill=0
   for client in $CLIENTS; do
     case "$client" in
       claude) install_skill_to "$CLAUDE_HOME_DIR/skills" ;;
-      *) install_skill_to "$SKILLS_DIR" ;;
+      *)
+        if [ "$installed_default_skill" -eq 0 ]; then
+          install_skill_to "$SKILLS_DIR"
+          installed_default_skill=1
+        fi
+        ;;
     esac
   done
   if [ -n "$PROJECT_DIR" ]; then
@@ -221,10 +275,16 @@ if [ "$INSTALL_SKILL" -eq 1 ]; then
       exit 1
     fi
     PROJECT_ABS=$(CDPATH= cd -- "$PROJECT_DIR" && pwd)
+    installed_proj_skill=0
     for client in $CLIENTS; do
       case "$client" in
         claude) install_skill_to "$PROJECT_ABS/.claude/skills" ;;
-        *) install_skill_to "$PROJECT_ABS/.agents/skills" ;;
+        *)
+          if [ "$installed_proj_skill" -eq 0 ]; then
+            install_skill_to "$PROJECT_ABS/.agents/skills"
+            installed_proj_skill=1
+          fi
+          ;;
       esac
     done
   fi
@@ -273,11 +333,12 @@ command = "$(toml_escape "$SERVER_BIN")"
 args = [$(quoted_args "$@")]
 tool_timeout_sec = 120
 # Codex passes only HOME, PATH and the like to a server. Name here what else your toolchain needs.
-env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_CAMPAIGN_ROOT", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
+env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_CAMPAIGN_ROOT", "KARSI_HARDWARE_DIR", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
 
 [mcp_servers.kernel-agent-rsi.env]
 KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"
 KARSI_KB_DIR = "$(toml_escape "$INSTALL_ROOT/kb")"
+KARSI_HARDWARE_DIR = "$(toml_escape "$INSTALL_ROOT/hardware/profiles")"
 KARSI_VERIFY_BIN = "$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")"
 EOF
   if [ -e "$cfg_file" ] || [ -L "$cfg_file" ]; then
@@ -299,12 +360,22 @@ if [ "$INSTALL_MCP" -eq 1 ]; then
       "env": {
         "KARSI_HOME": "$(toml_escape "$INSTALL_ROOT")",
         "KARSI_KB_DIR": "$(toml_escape "$INSTALL_ROOT/kb")",
+        "KARSI_HARDWARE_DIR": "$(toml_escape "$INSTALL_ROOT/hardware/profiles")",
         "KARSI_VERIFY_BIN": "$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")"
       }
     }
   }
 }
 EOF
+  write_json_mcp_cfg() {
+    label="$1"
+    target_cfg="$2"
+    shift 2
+    KARSI_MCP_COMMAND="$SERVER_BIN" KARSI_HOME="$INSTALL_ROOT" KARSI_KB_DIR="$INSTALL_ROOT/kb" \
+      KARSI_HARDWARE_DIR="$INSTALL_ROOT/hardware/profiles" KARSI_VERIFY_BIN="$INSTALL_ROOT/bin/karsi-verify" \
+      "$SERVER_BIN" "$@" --write-config "$target_cfg" >/dev/null
+    echo "$label: MCP server written to $target_cfg"
+  }
   for client in $CLIENTS; do
     case "$client" in
       codex)
@@ -313,15 +384,28 @@ EOF
       claude)
         claude mcp remove --scope user kernel-agent-rsi >/dev/null 2>&1 || true
         claude mcp add --scope user kernel-agent-rsi \
-          -e "KARSI_HOME=$INSTALL_ROOT" -e "KARSI_KB_DIR=$INSTALL_ROOT/kb" -e "KARSI_VERIFY_BIN=$INSTALL_ROOT/bin/karsi-verify" \
+          -e "KARSI_HOME=$INSTALL_ROOT" -e "KARSI_KB_DIR=$INSTALL_ROOT/kb" \
+          -e "KARSI_HARDWARE_DIR=$INSTALL_ROOT/hardware/profiles" -e "KARSI_VERIFY_BIN=$INSTALL_ROOT/bin/karsi-verify" \
           -- "$SERVER_BIN" "$@" >/dev/null
         echo "claude: MCP server registered for this user"
         ;;
+      antigravity)
+        write_json_mcp_cfg "antigravity" "$AGY_CONFIG_DIR/mcp_config.json" "$@"
+        ;;
+      gemini)
+        write_json_mcp_cfg "gemini" "$GEMINI_HOME_DIR/settings.json" "$@"
+        ;;
       other)
-        echo "other clients: add the server from $INSTALL_ROOT/mcp.json to the client's MCP settings"
+        echo "other clients: add the server from $INSTALL_ROOT/mcp.json (or pass --mcp-config <file>)"
         ;;
     esac
   done
+  if [ -n "$EXTRA_MCP_CONFIGS" ]; then
+    printf '%s\n' "$EXTRA_MCP_CONFIGS" | while IFS= read -r cfg_path; do
+      [ -n "$cfg_path" ] || continue
+      write_json_mcp_cfg "mcp-config" "$cfg_path" "$@"
+    done
+  fi
 fi
 
 if [ "$SKIP_VERIFY" -eq 0 ]; then
@@ -329,18 +413,25 @@ if [ "$SKIP_VERIFY" -eq 0 ]; then
   trap 'rm -rf "$verify_tmp"' EXIT INT TERM
   (
     cd "$verify_tmp"
-    env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$BIN_DIR/kernel-agent-rsi" selftest >/dev/null
-    kb_out=$(env -u KARSI_KB_DIR -u KARSI_VERIFY_BIN "$BIN_DIR/kernel-agent-rsi" kb list)
+    env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$BIN_DIR/kernel-agent-rsi" selftest >/dev/null
+    kb_out=$(env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$BIN_DIR/kernel-agent-rsi" kb list)
     for card in maca-toolchain-and-arch-tuning flash-mla-split-kv-lse; do
       if ! printf '%s\n' "$kb_out" | grep -qF "$card"; then
         echo "error: post-install KB auto-discovery check missing card: $card" >&2
         exit 1
       fi
     done
+    if [ -d "$INSTALL_ROOT/hardware/profiles" ]; then
+      hw_out=$(env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$BIN_DIR/kernel-agent-rsi" hw list --memory-root "$verify_tmp/.mem")
+      if ! printf '%s\n' "$hw_out" | grep -qF '"id":'; then
+        echo "error: post-install hardware profile auto-discovery check returned no profiles" >&2
+        exit 1
+      fi
+    fi
   )
   rm -rf "$verify_tmp"
   trap - EXIT INT TERM
-  echo "verify ok: selftest + offline KB auto-discovery passed"
+  echo "verify ok: selftest + offline KB & hardware auto-discovery passed"
 fi
 
 echo ""

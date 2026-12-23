@@ -30,6 +30,8 @@ func main() {
 		err = cmdLint(args)
 	case "memory":
 		err = cmdMemory(args)
+	case "hw":
+		err = cmdHW(args)
 	case "profile":
 		err = cmdProfile(args)
 	case "diag":
@@ -89,6 +91,7 @@ Commands:
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import
+  hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR
   kb search|list                 Search read-only hardware/Kernel-Zoo knowledge base cards

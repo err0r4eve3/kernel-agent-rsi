@@ -23,9 +23,10 @@ import (
 type Server struct {
 	Memory   *memory.Store
 	Verifier *verify.Client
-	Queue    *queue.Queue
-	Adapter  *adapter.Runner
-	KBDir    string
+	Queue       *queue.Queue
+	Adapter     *adapter.Runner
+	KBDir       string
+	HardwareDir string
 	// Roots limits which files and directories the tools' path arguments may read or write.
 	// Empty means the server's working directory at call time.
 	Roots []string
@@ -138,9 +139,10 @@ func (s *Server) sharedToolRegistry(parentSource, filePath string) *tools.Regist
 		}
 	}
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
-		Verifier: s.Verifier,
-		Memory:   s.Memory,
-		KB:       kbs,
+		Verifier:           s.Verifier,
+		Memory:             s.Memory,
+		KB:                 kbs,
+		PublicHardwareDirs: []string{memory.DiscoverPublicHardwareDir(s.HardwareDir)},
 		SourceProvider: func() tools.SourceSnapshot {
 			return tools.SourceSnapshot{ParentSource: parentSource, FilePath: filePath}
 		},
@@ -207,6 +209,10 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return s.toolDiagNumerical(argsRaw)
 	case "router_fit":
 		return s.toolRouterFit(argsRaw)
+	case "hw_get":
+		return s.toolHWGet(argsRaw)
+	case "hw_record":
+		return s.toolHWRecord(argsRaw)
 	default:
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
 	}

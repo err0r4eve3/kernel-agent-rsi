@@ -38,9 +38,10 @@ type optimizeRun struct {
 	sched        *scheduler.Scheduler
 	campaignID   string
 
-	headroomUs    map[int]float64
-	headroomLines []string
-	staticPrefix  string
+	headroomUs      map[int]float64
+	headroomLines   []string
+	hardwareSummary string
+	staticPrefix    string
 	orchMode      string
 	execSession   *PrefixSession
 	planSession   *PrefixSession

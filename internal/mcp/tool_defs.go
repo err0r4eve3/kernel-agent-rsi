@@ -188,6 +188,42 @@ func knowledgeToolDefs() []map[string]any {
 				"required": []string{"query"},
 			},
 		},
+		{
+			"name":        "hw_get",
+			"description": "Look up hardware fingerprint profiles (public seed + local .karsi-memory/hardware/) and compact verified summary.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":  map[string]any{"type": "string"},
+					"arch":        map[string]any{"type": "string"},
+					"device_name": map[string]any{"type": "string"},
+					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
+				},
+			},
+		},
+		{
+			"name":        "hw_record",
+			"description": "Record a measured hardware metric or qualitative finding. Verified entries require episode_id or raw_evidence.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":   map[string]any{"type": "string"},
+					"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
+					"key":          map[string]any{"type": "string"},
+					"value":        map[string]any{"type": "number"},
+					"unit":         map[string]any{"type": "string"},
+					"scope":        map[string]any{"type": "string", "enum": []string{"hardware", "toolchain"}},
+					"method":       map[string]any{"type": "string"},
+					"status":       map[string]any{"type": "string", "enum": []string{"verified", "tentative", "stale", "refuted"}},
+					"category":     map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"notes":        map[string]any{"type": "string"},
+					"episode_id":   map[string]any{"type": "string"},
+					"raw_evidence": map[string]any{"type": "string"},
+				},
+				"required": []string{"profile_id", "kind"},
+			},
+		},
 	}
 }
 

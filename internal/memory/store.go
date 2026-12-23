@@ -158,6 +158,7 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		"episodes",
 		filepath.Join("episodes", "blobs"),
 		"notes",
+		"hardware",
 		"cache",
 		"regrades",
 	} {
@@ -200,6 +201,10 @@ func (s *Store) blobsDir(id string) string {
 
 func (s *Store) notesDir() string {
 	return filepath.Join(s.Root, "notes")
+}
+
+func (s *Store) hardwareDir() string {
+	return filepath.Join(s.Root, "hardware")
 }
 
 func (s *Store) l0Path() string {
@@ -1013,6 +1018,11 @@ func (s *Store) Reindex() error {
 		docText := strings.Join([]string{ep.ID, ep.Family, ep.Verdict, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
 		if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
 			return err
+		}
+	}
+	if hps, herr := s.ListHardwareProfiles(); herr == nil {
+		for _, hp := range hps {
+			_ = s.index.Upsert("hardware", hp.ID, hardwareIndexTitle(hp), hardwareIndexText(hp), hardwareEpisodeSources(hp))
 		}
 	}
 

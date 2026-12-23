@@ -29,13 +29,13 @@ func TestQuickEvalWithoutMultiCaseAdapter(t *testing.T) {
 	}
 	fast := strings.Replace(lifecycleCtrl, "A 40", "A 10", 1)
 	res := eval(fast, nil)
-	if res["passed"] != true || res["all_cases"] != true || len(res["per_case"].(map[string]any)) != 2 {
+	if res["passed"] != true || res["subset_only"] != false || res["verdict"] != "PASS_FASTER" {
 		t.Fatalf("full evaluation: %v", res)
 	}
 	if sp, _ := res["objective_speedup"].(float64); sp <= 1.2 {
 		t.Fatalf("objective_speedup=%v", res["objective_speedup"])
 	}
-	if res = eval(fast, []int{2}); res["passed"] != true || res["all_cases"] != false || res["note"] == nil {
+	if res = eval(fast, []int{2}); res["passed"] != true || res["subset_only"] != true || res["note"] == nil {
 		t.Fatalf("partial evaluation must be marked: %v", res)
 	}
 }
@@ -44,12 +44,12 @@ func TestQuickEvalReportExplainsEveryFailedCase(t *testing.T) {
 	r := &optimizeRun{cfg: OptimizeConfig{Cases: []int{1, 2, 3}}}
 	us := 50.0
 	trace := "Traceback:\n" + strings.Repeat("  frame\n", 600) + "NameError: head_dim"
-	res := r.quickEvalReport([]int{1, 2, 3}, caseMeasurements{
+	res := r.quickEvalReport("", []int{1, 2, 3}, caseMeasurements{
 		results: map[int]adapter.MeasureResult{1: {Correct: true, MedianUs: &us}, 2: {CheckStderr: trace}},
 		missing: map[int]string{3: "adapter timed out"},
 	}, map[int]float64{1: 100})
 	errs := strings.Join(res["errors"].([]string), "\n")
-	if res["passed"] != false || res["all_cases"] != false || len(res["per_case"].(map[string]any)) != 3 {
+	if res["passed"] != false || res["subset_only"] != true || len(res["worst_cases"].([]caseReceipt)) != 3 {
 		t.Fatalf("report: %v", res)
 	}
 	for _, want := range []string{"cases [2]: Traceback:\n", "NameError: head_dim", "cases [3]: adapter timed out"} {

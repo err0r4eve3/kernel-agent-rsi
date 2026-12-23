@@ -178,16 +178,21 @@ func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
 	}
 }
 
-// maybeDream runs the periodic memory self-evolution: dream -> gate (outside $HOME) -> apply.
+// maybeDream runs the periodic memory self-evolution: dream -> gate (outside $HOME, real replay cases) -> apply.
 func (r *optimizeRun) maybeDream() {
 	r.episodesSinceDream++
 	if r.cfg.MemoryStore != nil && r.cfg.RSIDreamInterval > 0 && r.episodesSinceDream >= r.cfg.RSIDreamInterval {
 		r.episodesSinceDream = 0
 		runID := fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano())
 		if dr, derr := rsi.Dream(r.cfg.MemoryStore, runID, rsi.DeterministicSynthesizer); derr == nil {
+			eps, _ := r.cfg.MemoryStore.ListEpisodes()
+			cases := rsi.BuildAutoReplayCases(eps)
 			if gr, gerr := rsi.RunGate(r.cfg.MemoryStore, rsi.GateConfig{
-				RunID:      runID,
-				StagingDir: dr.StagingDir,
+				RunID:               runID,
+				StagingDir:          dr.StagingDir,
+				Cases:               cases,
+				RequireNoMemoryFail: len(cases) > 0,
+				StrictSources:       len(eps) > 0,
 			}); gerr == nil && gr.Passed {
 				if aerr := rsi.Apply(r.cfg.MemoryStore, runID); aerr == nil {
 					r.sum.Telemetry.RSIGatesPassed++

@@ -28,6 +28,7 @@ func (r *optimizeRun) finish(ctx context.Context, runErr error) error {
 		tr, err := RunAutotune(tc)
 		if err == nil {
 			r.sum.TuneReport = &tr
+			r.countSweep(tr)
 		} else if stopsRun(ctx, err) {
 			runErr = err
 		}

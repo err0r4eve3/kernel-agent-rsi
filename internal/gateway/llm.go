@@ -70,6 +70,7 @@ type RoleProfile struct {
 	GuidedJSON         bool              `json:"guided_json,omitempty"`       // fallback to vLLM/SGLang guided_json when json_schema rejected
 	SessionHeader      string            `json:"session_header,omitempty"`    // e.g. x-opencode-session
 	StickySessionID    string            `json:"sticky_session_id,omitempty"` // preserves APC prefix cache
+	CacheSalt          string            `json:"cache_salt,omitempty"`        // optional vLLM prefix-cache isolation salt
 	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`     // values never logged
 	ExtraBody          map[string]any    `json:"extra_body,omitempty"`
 	FallbackRole       string            `json:"fallback_role,omitempty"`
@@ -221,6 +222,7 @@ type ChatRequest struct {
 	ResponseFormatJSON *bool            `json:"response_format_json,omitempty"`
 	ResponseSchema     map[string]any   `json:"response_schema,omitempty"`
 	GuidedJSON         *bool            `json:"guided_json,omitempty"`
+	StructuralTag      map[string]any   `json:"structural_tag,omitempty"` // optional vLLM XGrammar tool-mask tag
 	Stream             *bool            `json:"stream,omitempty"`
 }
 
@@ -382,6 +384,23 @@ func (c *LLMClient) acquire(ctx context.Context, p RoleProfile) (func(), error) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// WarmPrefix issues a single non-streaming MaxTokens=1 request through the unified L2 gateway
+// so the backend can prefill and cache a static operator prefix during idle windows.
+func (c *LLMClient) WarmPrefix(ctx context.Context, role string, messages []Message, tools []map[string]any) error {
+	if c == nil {
+		return fmt.Errorf("gateway client is nil")
+	}
+	streamOff := false
+	_, err := c.Chat(ctx, ChatRequest{
+		Role:      role,
+		Messages:  messages,
+		Tools:     tools,
+		MaxTokens: 1,
+		Stream:    &streamOff,
+	})
+	return err
 }
 
 // Chat executes one role-routed request with adaptive 400 param stripping, watchdog abort,
@@ -629,6 +648,12 @@ func (c *LLMClient) buildPayload(profile RoleProfile, req ChatRequest, mode Thin
 	} else if wantJSON && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "response_format") {
 		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
+	if profile.CacheSalt != "" && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "cache_salt") {
+		payload["cache_salt"] = profile.CacheSalt
+	}
+	if len(req.StructuralTag) > 0 && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "structured_outputs") {
+		payload["structured_outputs"] = map[string]any{"structural_tag": req.StructuralTag}
+	}
 	if len(req.Tools) > 0 && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "tools") {
 		payload["tools"] = req.Tools
 		if req.ToolChoice != nil && !c.Caps.IsUnsupported(profile.BaseURL, profile.Model, "tool_choice") {
@@ -647,6 +672,8 @@ func (c *LLMClient) buildPayload(profile RoleProfile, req ChatRequest, mode Thin
 
 var optionalStripOrder = []string{
 	"stream_options",
+	"cache_salt",
+	"structured_outputs",
 	"thinking",
 	"chat_template_kwargs",
 	"reasoning_effort",
@@ -685,6 +712,12 @@ func detectRejectedParam(errBody string, payload map[string]any) string {
 		if strings.Contains(low, "guided_json") || strings.Contains(low, "extra") || strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") {
 			return "guided_json"
 		}
+	}
+	if _, ok := payload["structured_outputs"]; ok && (strings.Contains(low, "structured_outputs") || strings.Contains(low, "structural_tag")) {
+		return "structured_outputs"
+	}
+	if _, ok := payload["cache_salt"]; ok && strings.Contains(low, "cache_salt") {
+		return "cache_salt"
 	}
 	for _, p := range optionalStripOrder {
 		if _, present := payload[p]; present && strings.Contains(low, p) {

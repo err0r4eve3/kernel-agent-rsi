@@ -92,22 +92,23 @@ type OptimizeConfig struct {
 	MaxReplaceBytes         int      `json:"max_replace_bytes,omitempty"`
 
 	// Unified architecture wiring (optional; zero values keep legacy behavior).
-	Store             *store.DB            `json:"-"`
-	CampaignID        string               `json:"campaign_id,omitempty"`
-	SealRoot          string               `json:"seal_root,omitempty"`
-	VerifierRulesDir  string               `json:"verifier_rules_dir,omitempty"`
-	MemoryRoot        string               `json:"memory_root,omitempty"`
-	DBPath            string               `json:"db_path,omitempty"`
-	Scheduler         *scheduler.Scheduler `json:"-"`
-	Probes            *probe.Registry      `json:"-"`
-	OrchestrateClient *gateway.LLMClient   `json:"-"`
-	UseToolMicroLoop  bool                 `json:"use_tool_micro_loop,omitempty"`
-	MaxToolTurns      int                  `json:"max_tool_turns,omitempty"`
-	ProfilerBackend   string               `json:"profiler_backend,omitempty"`
-	SearchResidentT2  bool                 `json:"search_resident_t2,omitempty"`
-	ObjectiveMode     string               `json:"objective_mode,omitempty"`
-	EnableDropout     bool                 `json:"enable_dropout,omitempty"`
-	NoveltyMaxSim     float64              `json:"novelty_max_sim,omitempty"`
+	Store              *store.DB            `json:"-"`
+	CampaignID         string               `json:"campaign_id,omitempty"`
+	SealRoot           string               `json:"seal_root,omitempty"`
+	VerifierRulesDir   string               `json:"verifier_rules_dir,omitempty"`
+	MemoryRoot         string               `json:"memory_root,omitempty"`
+	DBPath             string               `json:"db_path,omitempty"`
+	Scheduler          *scheduler.Scheduler `json:"-"`
+	Probes             *probe.Registry      `json:"-"`
+	OrchestrateClient  *gateway.LLMClient   `json:"-"`
+	UseToolMicroLoop   bool                 `json:"use_tool_micro_loop,omitempty"`
+	MaxToolTurns       int                  `json:"max_tool_turns,omitempty"`
+	ProfilerBackend    string               `json:"profiler_backend,omitempty"`
+	SearchResidentT2   bool                 `json:"search_resident_t2,omitempty"`
+	ObjectiveMode      string               `json:"objective_mode,omitempty"`
+	EnableDropout      bool                 `json:"enable_dropout,omitempty"`
+	EnablePrefixWarmup bool                 `json:"enable_prefix_warmup,omitempty"`
+	NoveltyMaxSim      float64              `json:"novelty_max_sim,omitempty"`
 
 	// v4 Token Efficiency, Speed & Long-Horizon options (all zero-value safe).
 	AutoDay0Tune            *bool   `json:"auto_day0_tune,omitempty"`
@@ -124,62 +125,78 @@ type OptimizeConfig struct {
 	RooflineRho             float64         `json:"roofline_rho,omitempty"`
 	IRFilePath              string          `json:"ir_file_path,omitempty"`
 	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
+	HardwareProfileID       string          `json:"hardware_profile_id,omitempty"`
+	HardwareDir             string          `json:"hardware_dir,omitempty"`
+	// ShortBudget switches to single-tree lineage, disables the 6-arm +100.0 cold-start
+	// Bandit sweep, enables K=2 stagnation pruning, and defaults MaxRepairAttempts to 1.
+	ShortBudget bool `json:"short_budget,omitempty"`
+	// PromotionRule is "strict" (default) or "guardrail"; see funnel.ScreenConfig.
+	PromotionRule     string  `json:"promotion_rule,omitempty"`
+	GuardrailPct      float64 `json:"guardrail_pct,omitempty"`
+	GuardrailMaxPairs int     `json:"guardrail_max_pairs,omitempty"`
+	// ReuseResults takes the T2 result of an earlier candidate with the same native binary. The
+	// champion re-test always measures.
+	ReuseResults bool `json:"reuse_results,omitempty"`
+	// ParallelCompile compiles the trials of a sweep in parallel before the first one is timed.
+	ParallelCompile bool `json:"parallel_compile,omitempty"`
+	// DdminMaxTests bounds the correctness checks that isolate the faulty part of a wrong edit (0 disables).
+	DdminMaxTests int `json:"ddmin_max_tests,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.
 type SlowLLMTelemetry struct {
-	OrchestratorMode        string  `json:"orchestrator_mode,omitempty"`
-	PrefixSessionActive     bool    `json:"prefix_session_active"`
-	LLMCalls                int     `json:"llm_calls"`
-	FailedLLMCalls          int     `json:"failed_llm_calls"`
-	PlannerCalls            int     `json:"planner_calls"`
-	ExecutorCalls           int     `json:"executor_calls"`
-	ReplanCount             int     `json:"replan_count"`
-	ZeroLLMSteps            int     `json:"zero_llm_steps"`
-	CandidatesEvaluated     int     `json:"candidates_evaluated"`
-	EvaluationsPerLLMCall   float64 `json:"evaluations_per_llm_call"`
-	TotalInputTokens        int     `json:"total_input_tokens"`
-	TotalCachedTokens       int     `json:"total_cached_tokens"`
-	UncachedInputTokens     int     `json:"uncached_input_tokens"`
-	TotalOutputTokens       int     `json:"total_output_tokens"`
-	TokensPerValidCandidate float64 `json:"tokens_per_valid_candidate"`
-	TotalLLMMs              int64   `json:"total_llm_ms"`
-	TotalEvalMs             int64   `json:"total_eval_ms"`
-	WallSec                 float64 `json:"wall_sec"`
-	MeanTokensPerSec        float64 `json:"mean_tokens_per_sec"`
-	PrefixCacheHitPct       float64 `json:"prefix_cache_hit_pct"`
-	WarmPrefixCacheHitPct   float64 `json:"warm_prefix_cache_hit_pct"`
-	ExecutorWarmCacheHitPct float64 `json:"executor_warm_cache_hit_pct"`
-	OverlapSavedMs          int64   `json:"overlap_saved_ms"`
-	ZeroLLMEvals            int     `json:"zero_llm_evals"`
-	CrossoverAttempts       int     `json:"crossover_attempts"`
-	CrossoverWins           int     `json:"crossover_wins"`
-	AutotuneTrials          int     `json:"autotune_trials"`
-	PortfolioSpeedup        float64 `json:"portfolio_speedup"`
-	RouterSynthesized       bool    `json:"router_synthesized"`
-	RouterHeaderPath        string  `json:"router_header_path,omitempty"`
-	RSIGatesPassed          int     `json:"rsi_gates_passed"`
-	ChampionConfirmRuns     int     `json:"champion_confirm_runs"`
-	ChampionConfirmed       bool    `json:"champion_confirmed"`
-	IdenticalBinarySkips    int     `json:"identical_binary_skips"`
-	ProfileRuns             int     `json:"profile_runs"`
-	LockRejects             int     `json:"lock_rejects"`
-	TrivialNoopRejects      int     `json:"trivial_noop_rejects"`
-	StagedCandidates        int     `json:"staged_candidates"`
-	StagedPromotions        int     `json:"staged_promotions"`
-	UncachedTokensPerValid  float64 `json:"uncached_tokens_per_valid,omitempty"`
-	TokensPerPctGain        float64 `json:"tokens_per_pct_gain,omitempty"`
-	ZeroLLMEvalPct          float64 `json:"zero_llm_eval_pct,omitempty"`
-	FirstTryValidPct        float64 `json:"first_try_valid_pct,omitempty"`
-	T1PrunedT2Skips         int     `json:"t1_pruned_t2_skips,omitempty"`
-	T2ProcsSaved            int     `json:"t2_procs_saved,omitempty"`
-	EpochCompactions        int     `json:"epoch_compactions,omitempty"`
-	SpeculativeCancels      int     `json:"speculative_cancels,omitempty"`
-	Day0TuneTrials          int     `json:"day0_tune_trials,omitempty"`
-	AutoRepairsApplied      int     `json:"auto_repairs_applied,omitempty"`
-	PlateauEscapes          int     `json:"plateau_escapes,omitempty"`
-	BanditWarmPriorsLoaded  int     `json:"bandit_warm_priors_loaded,omitempty"`
-	SlowFastPairsSaved      int     `json:"slow_fast_pairs_saved,omitempty"`
+	OrchestratorMode          string  `json:"orchestrator_mode,omitempty"`
+	PrefixSessionActive       bool    `json:"prefix_session_active"`
+	LLMCalls                  int     `json:"llm_calls"`
+	FailedLLMCalls            int     `json:"failed_llm_calls"`
+	PlannerCalls              int     `json:"planner_calls"`
+	ExecutorCalls             int     `json:"executor_calls"`
+	ReplanCount               int     `json:"replan_count"`
+	ZeroLLMSteps              int     `json:"zero_llm_steps"`
+	CandidatesEvaluated       int     `json:"candidates_evaluated"`
+	EvaluationsPerLLMCall     float64 `json:"evaluations_per_llm_call"`
+	TotalInputTokens          int     `json:"total_input_tokens"`
+	TotalCachedTokens         int     `json:"total_cached_tokens"`
+	UncachedInputTokens       int     `json:"uncached_input_tokens"`
+	TotalOutputTokens         int     `json:"total_output_tokens"`
+	TokensPerValidCandidate   float64 `json:"tokens_per_valid_candidate"`
+	TotalLLMMs                int64   `json:"total_llm_ms"`
+	TotalEvalMs               int64   `json:"total_eval_ms"`
+	WallSec                   float64 `json:"wall_sec"`
+	MeanTokensPerSec          float64 `json:"mean_tokens_per_sec"`
+	PrefixCacheHitPct         float64 `json:"prefix_cache_hit_pct"`
+	WarmPrefixCacheHitPct     float64 `json:"warm_prefix_cache_hit_pct"`
+	ExecutorWarmCacheHitPct   float64 `json:"executor_warm_cache_hit_pct"`
+	OverlapSavedMs            int64   `json:"overlap_saved_ms"`
+	ZeroLLMEvals              int     `json:"zero_llm_evals"`
+	CrossoverAttempts         int     `json:"crossover_attempts"`
+	CrossoverWins             int     `json:"crossover_wins"`
+	AutotuneTrials            int     `json:"autotune_trials"`
+	PortfolioSpeedup          float64 `json:"portfolio_speedup"`
+	RouterSynthesized         bool    `json:"router_synthesized"`
+	RouterHeaderPath          string  `json:"router_header_path,omitempty"`
+	RSIGatesPassed            int     `json:"rsi_gates_passed"`
+	ChampionConfirmRuns       int     `json:"champion_confirm_runs"`
+	ChampionConfirmed         bool    `json:"champion_confirmed"`
+	IdenticalBinarySkips      int     `json:"identical_binary_skips"`
+	ProfileRuns               int     `json:"profile_runs"`
+	LockRejects               int     `json:"lock_rejects"`
+	TrivialNoopRejects        int     `json:"trivial_noop_rejects"`
+	StagedCandidates          int     `json:"staged_candidates"`
+	StagedPromotions          int     `json:"staged_promotions"`
+	UncachedTokensPerValid    float64 `json:"uncached_tokens_per_valid,omitempty"`
+	TokensPerPctGain          float64 `json:"tokens_per_pct_gain,omitempty"`
+	ZeroLLMEvalPct            float64 `json:"zero_llm_eval_pct,omitempty"`
+	FirstTryValidPct          float64 `json:"first_try_valid_pct,omitempty"`
+	T1PrunedT2Skips           int     `json:"t1_pruned_t2_skips,omitempty"`
+	T2ProcsSaved              int     `json:"t2_procs_saved,omitempty"`
+	EpochCompactions          int     `json:"epoch_compactions,omitempty"`
+	SpeculativeCancels        int     `json:"speculative_cancels,omitempty"`
+	Day0TuneTrials            int     `json:"day0_tune_trials,omitempty"`
+	AutoRepairsApplied        int     `json:"auto_repairs_applied,omitempty"`
+	PlateauEscapes            int     `json:"plateau_escapes,omitempty"`
+	BanditWarmPriorsLoaded    int     `json:"bandit_warm_priors_loaded,omitempty"`
+	SlowFastPairsSaved        int     `json:"slow_fast_pairs_saved,omitempty"`
 	PlaybookBulletsApplied    int     `json:"playbook_bullets_applied,omitempty"`
 	BestRooflinePct           float64 `json:"best_roofline_pct,omitempty"`
 	TotalReasoningTokens      int     `json:"total_reasoning_tokens,omitempty"`
@@ -193,6 +210,11 @@ type SlowLLMTelemetry struct {
 	ParseFailures             int     `json:"parse_failures,omitempty"`
 	RealKernelCandidates      int     `json:"real_kernel_candidates,omitempty"`
 	BestHasDeviceKernel       bool    `json:"best_has_device_kernel,omitempty"`
+	ResultReuses              int     `json:"result_reuses,omitempty"`
+	PrecompiledTrials         int     `json:"precompiled_trials,omitempty"`
+	PrecompileMs              int64   `json:"precompile_ms,omitempty"`
+	IsolationChecks           int     `json:"isolation_checks,omitempty"`
+	IsolatedFailures          int     `json:"isolated_failures,omitempty"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
@@ -203,6 +225,7 @@ type OptimizeSummary struct {
 	Duplicates    int               `json:"duplicates_skipped"`
 	Best          *Candidate        `json:"best,omitempty"`
 	StopReason    string            `json:"stop_reason,omitempty"` // set when the run ended early
+	RecordingPath string            `json:"recording_path,omitempty"`
 	Portfolio     PortfolioSummary  `json:"portfolio"`
 	Telemetry     SlowLLMTelemetry  `json:"telemetry"`
 	GridOccupied  int               `json:"grid_occupied"`

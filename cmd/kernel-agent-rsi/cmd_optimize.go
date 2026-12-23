@@ -234,8 +234,15 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 	if setFlags["control"] || ocfg.ControlPath == "" {
 		ocfg.ControlPath = o.ctrl
 	}
+	if o.useFlag(setFlags, "short-budget", "short_budget") {
+		ocfg.ShortBudget = o.shortBudget
+	}
 	if setFlags["strategy"] || ocfg.Strategy == "" {
-		ocfg.Strategy = search.Strategy(o.strategy)
+		if ocfg.ShortBudget && !setFlags["strategy"] && !o.cfgKeys["strategy"] {
+			ocfg.Strategy = search.StrategySingleTree
+		} else {
+			ocfg.Strategy = search.Strategy(o.strategy)
+		}
 	}
 	if o.useFlag(setFlags, "budget", "budget") {
 		ocfg.Budget = o.budget
@@ -244,7 +251,11 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 		ocfg.WallBudgetSec = o.wallBudgetSec
 	}
 	if o.useFlag(setFlags, "max-repairs", "max_repair_attempts") {
-		ocfg.MaxRepairAttempts = o.maxRepairs
+		if ocfg.ShortBudget && !setFlags["max-repairs"] && !o.cfgKeys["max_repair_attempts"] {
+			ocfg.MaxRepairAttempts = 1
+		} else {
+			ocfg.MaxRepairAttempts = o.maxRepairs
+		}
 	}
 	if setFlags["prefetch"] || ocfg.PrefetchDepth == 0 {
 		ocfg.PrefetchDepth = o.prefetch
@@ -268,7 +279,11 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 		ocfg.EnableAutoRouter = o.enableRouter
 	}
 	if o.useFlag(setFlags, "enable-crossover", "enable_crossover") {
-		ocfg.EnableCrossover = o.enableCrossover
+		if ocfg.ShortBudget && !setFlags["enable-crossover"] && !o.cfgKeys["enable_crossover"] {
+			ocfg.EnableCrossover = false
+		} else {
+			ocfg.EnableCrossover = o.enableCrossover
+		}
 	}
 	if setFlags["disable-early-stop"] || o.disableEarlyStop {
 		ocfg.DisableEarlyStop = o.disableEarlyStop
@@ -307,6 +322,12 @@ func mergeRuntimeFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags
 	if setFlags["prefix-session"] || ocfg.EnablePrefixSession == nil {
 		ps := o.prefixSession
 		ocfg.EnablePrefixSession = &ps
+	}
+	if setFlags["hardware-dir"] || ocfg.HardwareDir == "" {
+		ocfg.HardwareDir = o.hardwareDir
+	}
+	if setFlags["hardware-profile"] || ocfg.HardwareProfileID == "" {
+		ocfg.HardwareProfileID = o.hardwareProfile
 	}
 	return nil
 }

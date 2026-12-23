@@ -1,9 +1,12 @@
 package search
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 
@@ -24,7 +27,7 @@ const (
 )
 
 const (
-	maxToolErrorBytes = 1500 // compiler or checker text per distinct error in a quick_eval reply
+	maxToolErrorBytes = 1200 // compiler or checker text per distinct error in a quick_eval reply
 	maxTrialBytes     = 600  // one unsubmitted draft in the feedback of the next turn
 	maxTrialDiffBytes = 360
 )
@@ -195,63 +198,66 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 	return out
 }
 
-// quickEvalReport turns raw case results into the reply that the model reads.
-func (r *optimizeRun) quickEvalReport(cases []int, m caseMeasurements, base map[int]float64) map[string]any {
-	passed := len(cases) > 0
-	perCase := make(map[string]any, len(cases))
+// caseReceipt is one case in the worst_cases list of a quick_eval reply.
+type caseReceipt struct {
+	ID      int     `json:"id"`
+	Correct bool    `json:"correct"`
+	Stage   string  `json:"stage,omitempty"`
+	Us      float64 `json:"us,omitempty"`
+	Speedup float64 `json:"speedup,omitempty"`
+}
+
+// quickEvalReport turns raw case results into the compact reply that the model reads. The full
+// per-case report goes to a file next to the draft when the reply leaves something out.
+func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasurements, base map[int]float64) map[string]any {
+	receipts := make([]caseReceipt, 0, len(cases))
 	var summary []funnel.T1CaseResult
+	var speedups []string
 	errCases := make(map[string][]int)
 	var errOrder []string
-	fail := func(cid int, msg string) {
-		passed = false
+	compileErr, correct, minSpeedup, logSum := false, 0, math.Inf(1), 0.0
+	fail := func(cid int, stage, msg string) {
+		receipts = append(receipts, caseReceipt{ID: cid, Stage: stage})
 		if _, seen := errCases[msg]; !seen {
 			errOrder = append(errOrder, msg)
 		}
 		errCases[msg] = append(errCases[msg], cid)
 	}
 	for _, cid := range cases {
-		key := fmt.Sprintf("%d", cid)
 		mr, ok := m.results[cid]
 		if !ok {
 			why := m.missing[cid]
 			if why == "" {
 				why = "no result"
 			}
-			perCase[key] = map[string]any{"correct": false, "error_stage": "not_measured"}
-			fail(cid, clipMiddle(why, maxToolErrorBytes))
+			fail(cid, "not_measured", why)
 			continue
 		}
-		entry := map[string]any{"correct": mr.Correct, "error_stage": mr.ErrorStage}
-		perCase[key] = entry
 		if !mr.Correct {
+			compileErr = compileErr || strings.Contains(strings.ToLower(mr.ErrorStage), "compile")
 			msg := strings.TrimSpace(strings.Join([]string{mr.CompileStderr, mr.CheckStderr, mr.SanitizerStderr}, "\n"))
 			if msg == "" {
 				msg = "incorrect result; the harness printed no detail"
 			}
-			fail(cid, clipMiddle(msg, maxToolErrorBytes))
+			fail(cid, mr.ErrorStage, msg)
 			continue
 		}
-		if mr.MedianUs == nil || *mr.MedianUs <= 0 {
-			continue
+		correct++
+		rc := caseReceipt{ID: cid, Correct: true}
+		if mr.MedianUs != nil && *mr.MedianUs > 0 {
+			rc.Us = math.Round(*mr.MedianUs*100) / 100
+			if b := base[cid]; b > 0 {
+				sp := b / *mr.MedianUs
+				rc.Speedup = round3(sp)
+				minSpeedup = math.Min(minSpeedup, sp)
+				logSum += math.Log(sp)
+				speedups = append(speedups, fmt.Sprintf("%d:%.2fx", cid, sp))
+				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *mr.MedianUs})
+			}
 		}
-		entry["median_us"] = *mr.MedianUs
-		if b := base[cid]; b > 0 {
-			entry["baseline_us"] = b
-			entry["speedup"] = round3(b / *mr.MedianUs)
-			summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *mr.MedianUs})
-		}
+		receipts = append(receipts, rc)
 	}
-	res := map[string]any{"passed": passed, "per_case": perCase, "all_cases": false}
-	if len(summary) > 0 {
-		var logSum float64
-		for _, s := range summary {
-			logSum += math.Log(s.ControlUs / s.CandidateUs)
-		}
-		res["geomean_speedup"] = round3(math.Exp(logSum / float64(len(summary))))
-		gain := funnel.WeightedT1GainPctWithMode(summary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
-		res["objective_speedup"] = round3(100 / (100 - gain))
-		res["objective"] = objectiveName(r.cfg.ObjectiveMode)
-	}
+	passed := len(cases) > 0 && correct == len(cases)
 	covered := make(map[int]bool, len(summary))
 	for _, s := range summary {
 		covered[s.Case] = true
@@ -260,16 +266,68 @@ func (r *optimizeRun) quickEvalReport(cases []int, m caseMeasurements, base map[
 	for _, cid := range r.cfg.Cases {
 		all = all && covered[cid]
 	}
-	res["all_cases"] = all
+	res := map[string]any{
+		"passed": passed, "all_cases": all, "subset_only": !all,
+		"gate": map[string]any{"all_correct": passed, "cases_passed": correct, "cases_total": len(cases)},
+	}
+	objective := 0.0
+	if len(summary) > 0 {
+		gain := funnel.WeightedT1GainPctWithMode(summary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
+		objective = round3(100 / (100 - gain))
+		res["objective"], res["objective_speedup"] = objectiveName(r.cfg.ObjectiveMode), objective
+		res["geomean_speedup"] = round3(math.Exp(logSum / float64(len(summary))))
+		res["min_speedup"] = round3(minSpeedup)
+		res["speedups"] = strings.Join(speedups, " ")
+	}
+	switch {
+	case compileErr:
+		res["error_stage"] = "compile"
+		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", "Fix the compiler error before tuning performance."
+	case !passed:
+		res["verdict"], res["diag_hint"] = "FAIL_CHECK", "At least one case is incorrect or was not measured; see errors."
+	case len(summary) == 0:
+		res["verdict"], res["diag_hint"] = "PASS_UNTIMED", "Correct, but there is no baseline timing to compare with."
+	case objective > 1 && minSpeedup < 0.99:
+		res["verdict"], res["diag_hint"] = "PASS_SLOWER_ON_TAIL", "Faster on the objective, but at least one case is slower than 0.99x; check worst_cases."
+	case objective > 1:
+		res["verdict"] = "PASS_FASTER"
+	default:
+		res["verdict"], res["diag_hint"] = "PASS_SLOWER", "Correct, but no faster than the baseline; profile it or try a structural change."
+	}
 	if passed && !all {
 		res["note"] = fmt.Sprintf("speedups cover %d of %d cases; run quick_eval without `cases` before you submit", len(covered), len(r.cfg.Cases))
 	}
-	if len(errOrder) > 0 {
-		errs := make([]string, 0, len(errOrder))
-		for _, msg := range errOrder {
-			errs = append(errs, fmt.Sprintf("cases %v: %s", errCases[msg], msg))
+	slices.SortStableFunc(receipts, func(a, b caseReceipt) int { // failures first, then the slowest
+		if a.Correct != b.Correct {
+			if b.Correct {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Speedup, b.Speedup)
+	})
+	res["worst_cases"] = receipts[:min(len(receipts), 3)]
+	var full []string
+	for _, msg := range errOrder {
+		full = append(full, fmt.Sprintf("cases %v: %s", errCases[msg], msg))
+	}
+	if len(full) > 0 { // the first cause gets the room; a second one only shows that it differs
+		errs := []string{clipMiddle(full[0], maxToolErrorBytes)}
+		if len(full) > 1 {
+			errs = append(errs, clipMiddle(full[1], maxToolErrorBytes/4))
 		}
 		res["errors"] = errs
+		if len(full) > 2 {
+			res["errors_omitted"] = len(full) - 2
+		}
+	}
+	if draftPath != "" && (len(cases) > 3 || len(full) > 2) {
+		if b, err := json.MarshalIndent(map[string]any{"verdict": res["verdict"], "cases": receipts, "errors": full}, "", "  "); err == nil {
+			path := draftPath + ".eval.json"
+			if os.WriteFile(path, b, 0o644) == nil {
+				res["full_report_path"] = path
+			}
+		}
 	}
 	return res
 }

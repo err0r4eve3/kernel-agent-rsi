@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.lds.64kib-padding-trap",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": ["gfx1100"],
+    "wave_mode": "wave32",
+    "dsl": ["hip", "triton"],
+    "operators": ["gemm", "attention", "fused_moe"],
+    "dtypes": ["fp16", "bf16", "fp32"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "Double-buffered LDS padding grows from 32 KiB to 48 KiB+ inside a single gfx1100 workgroup",
+    "when_broad": "Per-workgroup LDS ceiling is 64 KiB even though WGP physically holds 128 KiB across 2 CUs"
+  },
+  "index_summary": "Do not blindly pad double-buffered LDS past 32 KiB on gfx1100; workgroup addressable LDS is capped at 64 KiB, cutting block concurrency to 1.",
+  "payload": {
+    "failure_category": "hardware_limit",
+    "symptom_or_when_to_use": "Workgroup shared memory allocation exceeds 32768 bytes and stalls occupancy to 1 workgroup per WGP/CU.",
+    "mechanism": "Each gfx1100 WGP contains 2 CUs and 128 KiB LDS, yet a single workgroup can address at most 65536 bytes across 32 banks x 4 bytes.",
+    "procedure_or_alternative": "Keep double-buffered tiles <= 32 KiB when targeting >= 2 concurrent workgroups, or profile actual bank conflicts before adding padding.",
+    "memory_and_do_no_harm_contract": "Never copy CDNA or Hopper 164-228 KiB shared-memory multi-stage pipeline sizes into gfx1100 kernels."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/rx7900xtx-gfx1100.json"
+  }
+}

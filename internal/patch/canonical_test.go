@@ -1,0 +1,32 @@
+package patch
+
+import "testing"
+
+func TestCanonicalCodeHashStripsPythonAndCComments(t *testing.T) {
+	pyBase := "def f(x):\n    return x + 1\n"
+	pyComment := "# header comment\ndef f(x):  # inline note\n    \n    return x + 1\n"
+	if CanonicalCodeHash(pyBase) != CanonicalCodeHash(pyComment) {
+		t.Fatalf("Python comment-only edit changed canonical hash")
+	}
+
+	pyReal := "def f(x):\n    return x + 2\n"
+	if CanonicalCodeHash(pyBase) == CanonicalCodeHash(pyReal) {
+		t.Fatalf("real Python edit collided on canonical hash")
+	}
+
+	pyTriple1 := "s = \"\"\"# keep me\nline2\"\"\"\ndef f(): return 1\n"
+	pyTriple2 := "s = \"\"\"# changed\nline2\"\"\"\ndef f(): return 1\n"
+	if CanonicalCodeHash(pyTriple1) == CanonicalCodeHash(pyTriple2) {
+		t.Fatalf("triple-quoted string content should be preserved")
+	}
+
+	cBase := "#define BLOCK 64\n__global__ void k() {}\n"
+	cComment := "#define BLOCK 64\n// comment\n/* block */\n__global__ void k() {}\n"
+	cChanged := "#define BLOCK 128\n__global__ void k() {}\n"
+	if CanonicalCodeHash(cBase) != CanonicalCodeHash(cComment) {
+		t.Fatalf("C comment-only edit changed canonical hash")
+	}
+	if CanonicalCodeHash(cBase) == CanonicalCodeHash(cChanged) {
+		t.Fatalf("preprocessor #define change should change canonical hash")
+	}
+}

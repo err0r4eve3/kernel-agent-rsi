@@ -15,11 +15,12 @@ import (
 type Strategy string
 
 const (
-	StrategyHillClimb Strategy = "hillclimb"
-	StrategyBeam      Strategy = "beam"
-	StrategyMCTS      Strategy = "mcts"
-	StrategyMAPElites Strategy = "map-elites"
-	StrategyEvo       Strategy = "evo"
+	StrategyHillClimb  Strategy = "hillclimb"
+	StrategyBeam       Strategy = "beam"
+	StrategyMCTS       Strategy = "mcts"
+	StrategyMAPElites  Strategy = "map-elites"
+	StrategyEvo        Strategy = "evo"
+	StrategySingleTree Strategy = "single-tree"
 )
 
 // Candidate represents one node in the search lineage / evolutionary archive.
@@ -477,6 +478,47 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 			}
 		}
 		return best
+	case StrategySingleTree:
+		if !skipRoot {
+			return a.Best()
+		}
+		best := a.Best()
+		if best == nil {
+			return nil
+		}
+		if best.ID != "root" && best.SpeedupPct > 0 && best.Visits <= 2 {
+			return best
+		}
+		minFloor := 0.0
+		if best.SpeedupPct > 0 {
+			minFloor = 0.70 * best.SpeedupPct
+		}
+		var eligible []*Candidate
+		for _, c := range a.All {
+			if c != nil && c.Valid && c.ID != "root" && c.SpeedupPct >= minFloor {
+				eligible = append(eligible, c)
+			}
+		}
+		if len(eligible) == 0 {
+			for _, c := range a.All {
+				if c != nil && c.Valid && c.ID != "root" {
+					eligible = append(eligible, c)
+				}
+			}
+		}
+		if len(eligible) == 0 {
+			return best
+		}
+		sort.Slice(eligible, func(i, j int) bool {
+			if eligible[i].Visits != eligible[j].Visits {
+				return eligible[i].Visits < eligible[j].Visits
+			}
+			if eligible[i].SpeedupPct != eligible[j].SpeedupPct {
+				return eligible[i].SpeedupPct > eligible[j].SpeedupPct
+			}
+			return eligible[i].ID < eligible[j].ID
+		})
+		return eligible[0]
 	case StrategyMAPElites:
 		isl := iter % a.NumIslands
 		grid := a.islands[isl]

@@ -1,0 +1,30 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.flash-attention-split-kv",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": ["mla_decode_attention", "attention", "paged_attention"],
+    "dtypes": ["fp16", "bf16"],
+    "regimes": ["decode", "memory_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Decode attention with small batch x num_heads under-utilizes GPU CUs/SMs across long KV sequence",
+    "when_broad": "Memory-bound online-softmax reduction with low grid parallelism"
+  },
+  "index_summary": "Split long KV decode sequences across CTAs with partial (acc, m, l) / LSE reduction to saturate all CUs without hardcoding warps or stages.",
+  "payload": {
+    "symptom_or_when_to_use": "Small batch/head decode launches fewer CTAs than physical CUs/SMs, leaving memory bandwidth severely underutilized.",
+    "mechanism": "Decomposing the KV dimension into SPLIT_K independent tiles multiplies active CTAs while keeping online-softmax numerical stability via exact LSE combine.",
+    "procedure_or_alternative": "Stage 1 computes partial unnormalized output and log-sum-exp (lse = m + log(l)) per (batch, head, split). Stage 2 combines splits weighted by exp2(lse_s - lse_max). Initialize empty splits to lse=-inf so masked splits contribute zero.",
+    "memory_and_do_no_harm_contract": "Sweep tile sizes and num_warps/num_stages per target GPU instead of inheriting hardcoded vendor constants; verify LSE accumulation in float32."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-flash-mla-decode-prefill.md"
+  }
+}

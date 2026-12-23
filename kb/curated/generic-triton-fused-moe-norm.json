@@ -1,0 +1,30 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.fused-moe-norm",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": ["rmsnorm", "fused_add_rms_norm", "silu_and_mul", "moe_topk_gating_softmax", "rope"],
+    "dtypes": ["fp16", "bf16", "fp32"],
+    "regimes": ["decode", "prefill", "memory_bound", "launch_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Forward path runs chained PyTorch eager ops (.to, .contiguous, cumsum, cat) or multiple small kernels",
+    "when_broad": "Bandwidth- or launch-bound elementwise/reduction operators"
+  },
+  "index_summary": "Fuse elementwise/reduction chains into a single @triton.jit kernel using streaming cache hints and flattened grids; avoid extra eager tensor copies.",
+  "payload": {
+    "symptom_or_when_to_use": "Profiler shows low achieved bandwidth or kernel-launch overhead dominating small/medium shapes.",
+    "mechanism": "Each eager op triggers a full DRAM round-trip and launch floor penalty; single-pass register fusion eliminates intermediate materialization.",
+    "procedure_or_alternative": "Replace chained PyTorch ops with one fused @triton.jit kernel, compute exp via exp2(x * log2e) and normalization via tl.rsqrt, use streaming load/store cache modifiers where supported, and dispatch BLOCK sizes by tensor shape.",
+    "memory_and_do_no_harm_contract": "Retain float32 intermediate reductions for RMSNorm/softmax stability and keep exact shape/dtype contract with the reference."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-triton-fused-ops.md"
+  }
+}

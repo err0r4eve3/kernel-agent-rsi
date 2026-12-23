@@ -51,6 +51,9 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 	if done, err := r.compile(); done || err != nil {
 		return err
 	}
+	if r.action == "compile-multi" {
+		return r.emitSame(MeasureResult{CompileOK: r.compileOK, ArtifactReused: r.artifactReused, SharedArtifact: true})
+	}
 
 	threadsBefore := r.snapshotThreads()
 	if done, err := r.candidatePreflight(); done || err != nil {
@@ -100,7 +103,7 @@ func (r *multiRun) candidatePreflight() (done bool, err error) {
 		if !r.spec.StructuredErrors {
 			return false, fmt.Errorf("candidate_preflight_cmd failed for case %d: %w (stderr=%s)", cid, err, boundDiag(pErr))
 		}
-		return true, r.emitFailure(MeasureResult{CompileOK: r.compileOK, CheckStderr: boundDiag(pErr), ErrorStage: "candidate_preflight"})
+		return true, r.emitSame(MeasureResult{CompileOK: r.compileOK, CheckStderr: boundDiag(pErr), ErrorStage: "candidate_preflight"})
 	}
 	return false, nil
 }
@@ -206,7 +209,7 @@ func (r *multiRun) compile() (done bool, err error) {
 			unlock()
 			if r.spec.StructuredErrors && !r.fatal(err) {
 				f := false
-				return true, r.emitFailure(MeasureResult{CompileOK: &f, CompileStderr: r.compileStderr, ErrorStage: "compile"})
+				return true, r.emitSame(MeasureResult{CompileOK: &f, CompileStderr: r.compileStderr, ErrorStage: "compile"})
 			}
 			return false, fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, r.compileStderr)
 		}
@@ -223,8 +226,8 @@ func (r *multiRun) compile() (done bool, err error) {
 	return false, nil
 }
 
-// emitFailure reports the same structured failure for every case.
-func (r *multiRun) emitFailure(base MeasureResult) error {
+// emitSame reports the same result for every case.
+func (r *multiRun) emitSame(base MeasureResult) error {
 	base.SourceSHA256, base.NativeSignature, base.CacheDir = r.srcSHA, r.nativeSig, r.workCache
 	res := map[string]MeasureResult{}
 	for _, cid := range r.cases {

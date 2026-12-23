@@ -14,6 +14,36 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
 
+func TestEnableToolMicroLoopStickySession(t *testing.T) {
+	ocfg := &search.OptimizeConfig{ControlPath: "/tmp/op/mla_decode.py"}
+	prop := &search.OpenAICompatProposer{BaseURL: "http://127.0.0.1:8000/v1", Model: "glm-5.3"}
+	enableToolMicroLoop(ocfg, prop)
+	if ocfg.OrchestrateClient == nil {
+		t.Fatal("expected OrchestrateClient to be initialized")
+	}
+	sp := ocfg.OrchestrateClient.Roles["strong_proposer"]
+	fw := ocfg.OrchestrateClient.Roles["fast_worker"]
+	if sp.SessionHeader != "x-opencode-session" || !strings.HasPrefix(sp.StickySessionID, "karsi-tl-") {
+		t.Fatalf("expected auto sticky session, got header=%q id=%q", sp.SessionHeader, sp.StickySessionID)
+	}
+	if sp.StickySessionID != fw.StickySessionID {
+		t.Fatalf("expected all tool-loop roles to share sticky session ID: %q vs %q", sp.StickySessionID, fw.StickySessionID)
+	}
+
+	// Explicit session header must not be overwritten.
+	ocfg2 := &search.OptimizeConfig{ControlPath: "/tmp/op/mla_decode.py"}
+	prop2 := &search.OpenAICompatProposer{
+		BaseURL:      "http://127.0.0.1:8000/v1",
+		Model:        "glm-5.3",
+		ExtraHeaders: map[string]string{"X-OpenCode-Session": "custom-sess-123"},
+	}
+	enableToolMicroLoop(ocfg2, prop2)
+	sp2 := ocfg2.OrchestrateClient.Roles["strong_proposer"]
+	if sp2.StickySessionID != "" || sp2.ExtraHeaders["X-OpenCode-Session"] != "custom-sess-123" {
+		t.Fatalf("expected explicit session header to be preserved, got sticky=%q headers=%v", sp2.StickySessionID, sp2.ExtraHeaders)
+	}
+}
+
 func mergedOptimizeConfig(t *testing.T, cfgJSON string, args ...string) search.OptimizeConfig {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "optimize.json")
@@ -47,6 +77,48 @@ func gatesOf(c search.OptimizeConfig) optimizeGates {
 	return optimizeGates{
 		c.EnableCrossover, c.AdaptiveT2, c.EnableHashlineEdits, c.EnableGuidedJSON, c.EnableLongHorizon,
 		c.T1PruneMaxRegressionPct, c.T1PruneAuditRate,
+	}
+}
+
+func TestOptimizeShortBudgetPreset(t *testing.T) {
+	// Default without --short-budget stays unchanged.
+	defCfg := mergedOptimizeConfig(t, `{}`)
+	if defCfg.ShortBudget {
+		t.Fatalf("expected ShortBudget=false by default")
+	}
+	if defCfg.Strategy != search.StrategyMAPElites {
+		t.Fatalf("expected default strategy map-elites, got %q", defCfg.Strategy)
+	}
+	if !defCfg.EnableCrossover {
+		t.Fatalf("expected default EnableCrossover=true")
+	}
+	if defCfg.MaxRepairAttempts != 3 {
+		t.Fatalf("expected default MaxRepairAttempts=3, got %d", defCfg.MaxRepairAttempts)
+	}
+
+	// CLI --short-budget applies preset defaults when config is silent.
+	sbCfg := mergedOptimizeConfig(t, `{}`, "--short-budget")
+	if !sbCfg.ShortBudget || sbCfg.Strategy != search.StrategySingleTree || sbCfg.EnableCrossover || sbCfg.MaxRepairAttempts != 1 {
+		t.Fatalf("unexpected short-budget preset: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			sbCfg.ShortBudget, sbCfg.Strategy, sbCfg.EnableCrossover, sbCfg.MaxRepairAttempts)
+	}
+
+	// Explicit CLI overrides win over the preset.
+	ovCfg := mergedOptimizeConfig(t, `{}`, "--short-budget", "--strategy", "mcts", "--enable-crossover", "--max-repairs", "2")
+	if !ovCfg.ShortBudget || ovCfg.Strategy != search.StrategyMCTS || !ovCfg.EnableCrossover || ovCfg.MaxRepairAttempts != 2 {
+		t.Fatalf("explicit flags should override short-budget preset: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			ovCfg.ShortBudget, ovCfg.Strategy, ovCfg.EnableCrossover, ovCfg.MaxRepairAttempts)
+	}
+
+	// JSON short_budget=true preserves explicit JSON enable_crossover=true; short_budget=false changes nothing.
+	jsonOn := mergedOptimizeConfig(t, `{"short_budget":true,"enable_crossover":true}`)
+	if !jsonOn.ShortBudget || jsonOn.Strategy != search.StrategySingleTree || !jsonOn.EnableCrossover || jsonOn.MaxRepairAttempts != 1 {
+		t.Fatalf("unexpected JSON short_budget=true merge: ShortBudget=%v Strategy=%q Crossover=%v MaxRepairs=%d",
+			jsonOn.ShortBudget, jsonOn.Strategy, jsonOn.EnableCrossover, jsonOn.MaxRepairAttempts)
+	}
+	jsonOff := mergedOptimizeConfig(t, `{"short_budget":false}`)
+	if jsonOff.ShortBudget || jsonOff.Strategy != search.StrategyMAPElites || !jsonOff.EnableCrossover || jsonOff.MaxRepairAttempts != 3 {
+		t.Fatalf("JSON short_budget=false should keep standard defaults: %+v", jsonOff)
 	}
 }
 
@@ -125,8 +197,17 @@ var flagToConfigField = map[string]string{
 	"rsi-state-dir":       "VerifierRulesDir",
 	"memory-root":         "MemoryRoot",
 	"arch-spec":           "ArchSpec",
+	"hardware-dir":        "HardwareDir",
+	"hardware-profile":    "HardwareProfileID",
 	"lint-policy":         "LintPolicy",
 	"resident-cmd":        "ResidentCmd",
+	"short-budget":        "ShortBudget",
+	"promotion-rule":      "PromotionRule",
+	"guardrail-pct":       "GuardrailPct",
+	"guardrail-max-pairs": "GuardrailMaxPairs",
+	"reuse-results":       "ReuseResults",
+	"parallel-compile":    "ParallelCompile",
+	"ddmin-max-tests":     "DdminMaxTests",
 }
 
 // nonConfigFlags lists optimize CLI flags that are consumed by CLI wiring rather than stored directly in OptimizeConfig JSON.
@@ -318,5 +399,12 @@ func TestOptimizeDefaultCrossRunLearningPaths(t *testing.T) {
 	mem2, db2, rules2 := resolvePersistentLearningPaths(&ocfg, oOff, map[string]bool{"memory-root": true, "db": true, "rsi-state-dir": true})
 	if mem2 != "" || db2 != "" || rules2 != "" {
 		t.Fatalf("expected explicit 'none' to disable stores, got mem=%q db=%q rules=%q", mem2, db2, rules2)
+	}
+}
+
+func TestSystemsMethodsAreOffByDefault(t *testing.T) {
+	c := mergedOptimizeConfig(t, `{}`)
+	if c.PromotionRule != "strict" || c.ReuseResults || c.ParallelCompile || c.DdminMaxTests != 0 || c.PrefetchDepth != 0 {
+		t.Errorf("defaults changed: rule=%q reuse=%t parallel=%t ddmin=%d prefetch=%d", c.PromotionRule, c.ReuseResults, c.ParallelCompile, c.DdminMaxTests, c.PrefetchDepth)
 	}
 }

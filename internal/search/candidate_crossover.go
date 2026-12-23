@@ -88,7 +88,10 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 		return nil
 	}
 	r.sum.Telemetry.CandidatesEvaluated++
-	xg, xv := weightedVerdictGainMode(xrep.Verdicts, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
+	if xrep.ReusedFrom != "" {
+		r.sum.Telemetry.ResultReuses++
+	}
+	xg, xv := screenVerdictGain(xrep, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
 	xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
 	bestParentGain := math.Max(c.gainPct, partner.SpeedupPct)
 	deltaOverBest := computeParentDeltaPct("parents", bestParentGain, xg)

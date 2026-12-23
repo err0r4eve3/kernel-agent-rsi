@@ -20,7 +20,7 @@ type orchestrateProposer struct {
 // buildToolLoopSystemPrompt creates a dedicated system prompt for interactive native tool-loop runs
 // without rigid single-turn JSON or single-variable constraints.
 func buildToolLoopSystemPrompt(staticPrefix string) string {
-	sys := "You are an expert GPU kernel optimization engineer working inside an interactive tool loop. Use the provided tools (`read_hashlines`, `lint_and_check_patch`, `quick_eval`, `profile_kernel`, `kb_search`, `submit_candidate`) iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks. You are free to pick your own optimization strategy, optimize the stated objective over all cases, and rewrite the full kernel body via `candidate_source` in `lint_and_check_patch` when warranted. Never weaken correctness, numerical tolerances, or protected timing/harness checks."
+	sys := "You are an expert GPU kernel optimization engineer working inside an interactive tool loop. Use the provided tools (`read_hashlines`, `lint_and_check_patch`, `quick_eval`, `profile_kernel`, `kb_search`, `kb_get`, `submit_candidate`) iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks. You are free to pick your own optimization strategy, optimize the stated objective over all cases, and rewrite the full kernel body via `candidate_source` in `lint_and_check_patch` when warranted. Never weaken correctness, numerical tolerances, or protected timing/harness checks. When a KB index entry is shown, call `kb_get(id)` to read the full card before applying it."
 	if strings.TrimSpace(staticPrefix) != "" {
 		sys += "\n\n" + strings.TrimSpace(staticPrefix)
 	}

@@ -23,6 +23,8 @@ type optimizeOptions struct {
 	model                   string
 	kbDir                   string
 	memRoot                 string
+	hardwareDir             string
+	hardwareProfile         string
 	adapterSpec             string
 	adapterCmdJSON          string
 	outDir                  string
@@ -86,12 +88,19 @@ type optimizeOptions struct {
 	hashlineEdits           bool
 	guidedJSON              bool
 	longHorizon             bool
+	shortBudget             bool
+	promotionRule           string
+	guardrailPct            float64
+	guardrailMaxPairs       int
+	reuseResults            bool
+	parallelCompile         bool
+	ddminMaxTests           int
 }
 
 func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.ctrl, "control", "", "control source file")
 	fs.StringVar(&o.casesStr, "cases", "1", "comma-separated case IDs")
-	fs.StringVar(&o.strategy, "strategy", "map-elites", "hillclimb|beam|mcts|map-elites")
+	fs.StringVar(&o.strategy, "strategy", "map-elites", "hillclimb|beam|mcts|map-elites|single-tree")
 	fs.IntVar(&o.budget, "budget", 4, "outer search iterations")
 	fs.IntVar(&o.wallBudgetSec, "wall-budget-sec", 0, "soft wall-clock budget in seconds; stops new iterations early so confirmChampion finishes (0 disables)")
 	fs.IntVar(&o.maxRepairs, "max-repairs", 3, "bounded reflector max repair retries")
@@ -101,6 +110,8 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.model, "llm-model", "", "LLM model name")
 	fs.StringVar(&o.kbDir, "kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	fs.StringVar(&o.memRoot, "memory-root", "", "optional memory store root (defaults to <rsi-state-dir>/memory; 'none' disables)")
+	fs.StringVar(&o.hardwareDir, "hardware-dir", "", "optional public hardware/profiles directory")
+	fs.StringVar(&o.hardwareProfile, "hardware-profile", "", "optional hardware profile ID to merge into ArchSpec and ImmutablePrefix")
 	fs.StringVar(&o.adapterSpec, "adapter-spec", "", "JSON spec path for adapter-cmd")
 	fs.StringVar(&o.adapterCmdJSON, "adapter-cmd", "", "optional JSON array custom adapter")
 	fs.StringVar(&o.outDir, "output-dir", "", "output directory")
@@ -164,4 +175,11 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.BoolVar(&o.hashlineEdits, "hashline-edits", true, "enable LINE#HASH anchors in PrefixSession for compact edits")
 	fs.BoolVar(&o.guidedJSON, "guided-json", false, "constrain replies with json_schema/guided_json; off by default because some backends corrupt keys under a schema")
 	fs.BoolVar(&o.longHorizon, "long-horizon", true, "enable evo Population/BehaviorGrid/PUCT & Bandit warm-start")
+	fs.BoolVar(&o.shortBudget, "short-budget", false, "short-budget (8-15 steps) search preset: single-tree lineage, no 6-arm cold-start sweep, K=2 stagnation prune, crossover off by default")
+	fs.StringVar(&o.promotionRule, "promotion-rule", "strict", "T2 acceptance rule: strict (one NOISY case rejects) or guardrail (significant total gain, no case slower than --guardrail-pct)")
+	fs.Float64Var(&o.guardrailPct, "guardrail-pct", 3.0, "guardrail rule: largest slowdown % that every case must exclude")
+	fs.IntVar(&o.guardrailMaxPairs, "guardrail-max-pairs", 16, "guardrail rule: max pairs per case after top-ups")
+	fs.BoolVar(&o.reuseResults, "reuse-results", false, "reuse the T2 result of an earlier candidate with the same native binary (never for the champion re-test)")
+	fs.BoolVar(&o.parallelCompile, "parallel-compile", false, "compile sweep trials in parallel before the first one is timed")
+	fs.IntVar(&o.ddminMaxTests, "ddmin-max-tests", 0, "max correctness checks to isolate the faulty part of a wrong edit (0 disables; 8 is a good start)")
 }

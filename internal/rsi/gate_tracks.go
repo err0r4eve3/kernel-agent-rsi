@@ -1,0 +1,218 @@
+package rsi
+
+import (
+	"fmt"
+	"math"
+	"strings"
+)
+
+// GateVerdict classifies the deterministic admission outcome for one candidate KB card.
+type GateVerdict string
+
+const (
+	VerdictInsert   GateVerdict = "insert"
+	VerdictConfirm  GateVerdict = "confirm"
+	VerdictConflict GateVerdict = "conflict"
+	VerdictReject   GateVerdict = "reject"
+)
+
+// CandidateCard is the structured representation evaluated by the decoupled 4-track gate.
+type CandidateCard struct {
+	ID               string             `json:"id,omitempty"`
+	Source           string             `json:"source"`
+	SchemaVersion    string             `json:"schema_version,omitempty"`
+	Type             string             `json:"type"`   // technique-card | anti-strategy | symptom-card | doc
+	Status           string             `json:"status"` // validated | reference_only_needs_revalidation | stale_pending_probe_reverify
+	Vendor           string             `json:"vendor,omitempty"`
+	Arch             []string           `json:"arch"`
+	WaveMode         string             `json:"wave_mode,omitempty"`
+	DSL              []string           `json:"dsl,omitempty"`
+	Operators        []string           `json:"operators,omitempty"`
+	WhenNarrow       string             `json:"when_narrow,omitempty"`
+	WhenBroad        string             `json:"when_broad,omitempty"`
+	IndexSummary     string             `json:"index_summary,omitempty"`
+	FailureCategory  string             `json:"failure_category,omitempty"` // hardware_limit | toolchain_bug | perf_regression
+	SymptomOrWhen    string             `json:"symptom_or_when_to_use,omitempty"`
+	Mechanism        string             `json:"mechanism"`
+	Procedure        string             `json:"procedure_or_alternative,omitempty"`
+	DoNoHarm         string             `json:"memory_and_do_no_harm_contract,omitempty"`
+	Compiler         string             `json:"compiler,omitempty"`
+	SDKVersion       string             `json:"sdk_version,omitempty"`
+	MeasuredEvidence map[string]float64 `json:"measured_evidence,omitempty"`
+}
+
+// ExtractedEvidence holds objective measurements extracted deterministically from a run.
+type ExtractedEvidence struct {
+	CorrectnessPass          bool               `json:"correctness_pass"`
+	ErrRatio                 float64            `json:"err_ratio"`
+	EngagementVerified       bool               `json:"engagement_verified"`
+	OOMViolated              bool               `json:"oom_contract_violated"`
+	SpeedupMedian            float64            `json:"speedup_median"`
+	SpreadPct                float64            `json:"spread_pct"`
+	DeterministicCompileFail bool               `json:"deterministic_compile_fail"`
+	ScratchBytes             int64              `json:"scratch_bytes"`
+	LDSBytes                 int64              `json:"lds_bytes"`
+	VGPRPerThread            int64              `json:"vgpr_per_thread"`
+	IsSyntaxOrNameTypo       bool               `json:"is_syntax_or_name_typo"`
+	HasResourceOrCounterDrop bool               `json:"has_resource_or_counter_drop"`
+	IsKnobSweepLongtail      bool               `json:"is_knob_sweep_longtail"`
+	HasQuantifiedProfiler    bool               `json:"has_quantified_profiler_signature"`
+	BottleneckRelieved       bool               `json:"counter_bottleneck_relieved"`
+	MeasuredEvidence         map[string]float64 `json:"measured_evidence,omitempty"`
+}
+
+// HardwareLimits supplies dynamic per-architecture physical limits (zero hardcoded gfx1100 constants).
+type HardwareLimits struct {
+	MaxLDSBytes      int64   `json:"max_lds_bytes,omitempty"`
+	MaxVGPRPerThread int64   `json:"max_vgpr_per_thread,omitempty"`
+	MinSpeedup       float64 `json:"min_speedup,omitempty"` // default 1.05
+	MaxSpreadPct     float64 `json:"max_spread_pct,omitempty"`
+}
+
+// RuntimeEnv describes the active target hardware and toolchain stack for drift checks.
+type RuntimeEnv struct {
+	GPUArch    string `json:"gpu_arch"`
+	Compiler   string `json:"compiler"`
+	SDKVersion string `json:"sdk_version"`
+}
+
+// TrackGateResult reports the gate verdict and explicit rejection/admission reasons.
+type TrackGateResult struct {
+	Verdict GateVerdict `json:"verdict"`
+	Reasons []string    `json:"reasons,omitempty"`
+}
+
+// EvaluateCandidateCard enforces decoupled 4-track experience admission:
+//   - technique-card: verified gain above noise floor
+//   - anti-strategy: deterministic hard fault or clear regression (independent of winning baseline!)
+//   - symptom-card: quantified profiler signature relieved by change
+//   - drop/reject: syntax typos, unmeasured claims, cross-arch generic non-docs, or fabricated metrics
+func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits HardwareLimits) TrackGateResult {
+	minSpeedup := limits.MinSpeedup
+	if minSpeedup <= 0 {
+		minSpeedup = 1.05
+	}
+	maxSpread := limits.MaxSpreadPct
+	if maxSpread <= 0 {
+		maxSpread = 2.0
+	}
+
+	if strings.TrimSpace(card.Source) != "kernel_wiki" {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"source must be kernel_wiki"}}
+	}
+	if len(card.Arch) == 0 {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"applies_to.arch must be non-empty"}}
+	}
+	for _, a := range card.Arch {
+		if strings.EqualFold(strings.TrimSpace(a), "generic") && card.Type != "doc" {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"generic arch is forbidden for non-doc cards"}}
+		}
+	}
+	if len([]rune(strings.TrimSpace(card.Mechanism))) < 25 {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"mechanism must be at least 25 characters explaining the hardware/compiler cause"}}
+	}
+
+	// Anti-fabrication check: every numeric claim in card.MeasuredEvidence must match extracted evidence.
+	for k, claimed := range card.MeasuredEvidence {
+		actual, ok := ev.MeasuredEvidence[k]
+		if !ok {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("fabricated metric %q missing from extracted evidence", k)}}
+		}
+		if math.Abs(claimed-actual) > 1e-3 {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("fabricated metric %q: claimed=%v measured=%v", k, claimed, actual)}}
+		}
+	}
+
+	switch card.Type {
+	case "technique-card":
+		var miss []string
+		if !ev.CorrectnessPass {
+			miss = append(miss, "correctness_pass=false")
+		}
+		if ev.ErrRatio >= 0.05 {
+			miss = append(miss, fmt.Sprintf("err_ratio=%.4f>=0.05", ev.ErrRatio))
+		}
+		if !ev.EngagementVerified {
+			miss = append(miss, "engagement_verified=false")
+		}
+		if ev.OOMViolated {
+			miss = append(miss, "oom_contract_violated=true")
+		}
+		if ev.SpeedupMedian < minSpeedup {
+			miss = append(miss, fmt.Sprintf("speedup_median=%.3f<%.3f", ev.SpeedupMedian, minSpeedup))
+		}
+		if ev.SpreadPct >= maxSpread {
+			miss = append(miss, fmt.Sprintf("spread_pct=%.2f>=%.2f", ev.SpreadPct, maxSpread))
+		}
+		if len(miss) > 0 {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: miss}
+		}
+		return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"technique-card passed verified gain gate"}}
+
+	case "anti-strategy":
+		if ev.IsSyntaxOrNameTypo {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"syntax or name typo is not a reusable anti-strategy"}}
+		}
+		ldsOver := limits.MaxLDSBytes > 0 && ev.LDSBytes > limits.MaxLDSBytes
+		vgprOver := limits.MaxVGPRPerThread > 0 && ev.VGPRPerThread > limits.MaxVGPRPerThread
+		isHardFault := ev.DeterministicCompileFail || ev.ScratchBytes > 0 || ldsOver || vgprOver
+		isSoftRegression := ev.CorrectnessPass &&
+			ev.ErrRatio < 0.05 &&
+			ev.SpeedupMedian > 0 &&
+			ev.SpeedupMedian <= 0.92 &&
+			ev.SpreadPct < maxSpread &&
+			ev.HasResourceOrCounterDrop &&
+			!ev.IsKnobSweepLongtail
+		if isHardFault {
+			return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"anti-strategy admitted on deterministic hard fault"}}
+		}
+		if isSoftRegression {
+			return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"anti-strategy admitted on verified soft regression"}}
+		}
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"candidate does not meet hard-fault or soft-regression criteria"}}
+
+	case "symptom-card":
+		if ev.HasQuantifiedProfiler && ev.BottleneckRelieved {
+			return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"symptom-card admitted on relieved profiler signature"}}
+		}
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"symptom-card requires quantified profiler signature and relieved bottleneck"}}
+
+	default:
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("unsupported card type %q", card.Type)}}
+	}
+}
+
+// ReconcileToolchainLineage updates card status when compiler or SDK drifts on the same arch.
+// Hardware physics limits remain valid; compiler-bug anti-strategies queue for re-verification;
+// validated technique cards downgrade to reference-only until revalidated.
+func ReconcileToolchainLineage(card CandidateCard, env RuntimeEnv) string {
+	wantArch := strings.ToLower(strings.TrimSpace(env.GPUArch))
+	if wantArch == "" {
+		return card.Status
+	}
+	matched := false
+	for _, a := range card.Arch {
+		if strings.EqualFold(strings.TrimSpace(a), wantArch) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return card.Status
+	}
+	compilerDrifted := card.Compiler != "" && env.Compiler != "" && card.Compiler != env.Compiler
+	sdkDrifted := card.SDKVersion != "" && env.SDKVersion != "" && card.SDKVersion != env.SDKVersion
+	if !compilerDrifted && !sdkDrifted {
+		return card.Status
+	}
+	if card.Type == "anti-strategy" {
+		if strings.EqualFold(strings.TrimSpace(card.FailureCategory), "hardware_limit") {
+			return card.Status
+		}
+		return "stale_pending_probe_reverify"
+	}
+	if card.Type == "technique-card" && strings.EqualFold(strings.TrimSpace(card.Status), "validated") {
+		return "reference_only_needs_revalidation"
+	}
+	return card.Status
+}

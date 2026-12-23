@@ -170,6 +170,7 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 	if !candRes.Correct {
 		s.t1Rejected = true
 		rep.ErrorStage = "check"
+		rep.T1FailedCase = &caseID
 		rep.DiagnosticTrace = candRes.CheckStderr
 		if candRes.CheckStderr != "" {
 			var warpPtr *uint64
@@ -210,6 +211,12 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 
 func (s *screenRun) t1Record(t *t1Loop, caseID int, ctrl t1Baseline, candRes adapter.MeasureResult, candUs float64) error {
 	cfg, rep := &s.cfg, &s.rep
+	if candRes.NativeSignature != nil {
+		if s.candSigs == nil {
+			s.candSigs = map[int]string{}
+		}
+		s.candSigs[caseID] = *candRes.NativeSignature
+	}
 	if t.allSameNativeSig {
 		if candRes.SourceSHA256 == s.ctrlSHA || ctrl.nativeSig == nil || candRes.NativeSignature == nil || *ctrl.nativeSig == "" || *ctrl.nativeSig != *candRes.NativeSignature {
 			t.allSameNativeSig = false

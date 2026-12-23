@@ -467,6 +467,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ("dunder escape", Regex::new(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b").unwrap()),
         ("globals()", Regex::new(r"\bglobals\s*\(").unwrap()),
         ("locals()", Regex::new(r"\blocals\s*\(").unwrap()),
+        ("contextlib.suppress", Regex::new(r"\bcontextlib\.suppress\b").unwrap()),
+        ("from contextlib import suppress", Regex::new(r"\bfrom\s+contextlib\s+import\b[^;\n]*\bsuppress\b").unwrap()),
+        ("_getframe", Regex::new(r"\b_getframe\s*\(").unwrap()),
+        ("f_back", Regex::new(r"\.f_back\b").unwrap()),
+        ("f_locals", Regex::new(r"\.f_locals\b").unwrap()),
     ];
 
     // Join parenthesized / backslash-continued import statements onto logical lines
@@ -1014,6 +1019,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // KP20: strict_fp32 silent narrowing / TF32 downgrade guard.
     if policy.strict_fp32 && (is_tilelang || is_triton) {
         let re_narrow = Regex::new(r"\.(?:half|bfloat16)\s*\(").unwrap();
+        let re_dtype_narrow = Regex::new(r"\b(?:torch|tl)\.(?:bfloat16|float16)\b").unwrap();
+        let re_allow_tf32_true = Regex::new(r"\ballow_tf32\s*=\s*True\b").unwrap();
         let re_tgemm = Regex::new(r"\bT\.gemm\s*\(").unwrap();
         let re_tldot = Regex::new(r"\btl\.dot\s*\(").unwrap();
         let re_allow_tf32_false = Regex::new(r"allow_tf32\s*=\s*False").unwrap();
@@ -1030,6 +1037,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
             }
             if re_narrow.is_match(code_part)
+                || re_dtype_narrow.is_match(code_part)
+                || re_allow_tf32_true.is_match(code_part)
                 || re_tgemm.is_match(code_part)
                 || (re_tldot.is_match(code_part) && !re_allow_tf32_false.is_match(&dot_window))
             {
@@ -1042,6 +1051,23 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 });
             }
         }
+    } else if policy.strict_fp32 && is_cuda_cpp {
+        let re_cuda_narrow = Regex::new(
+            r"\b(?:__float2bfloat16(?:_rn|_rz|_rd|_ru)?|__float2half(?:_rn|_rz|_rd|_ru)?|__nv_bfloat16|__half)\b",
+        )
+        .unwrap();
+        for (lineno, code_part) in &code_lines {
+            if re_cuda_narrow.is_match(code_part) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP20".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: "strict-fp32-violation: 16-bit narrowing cast/type disallowed when strict_fp32=true".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
     }
 
     // KP21: Triton fake kernel / high-level delegation / non-pow2 tl.arange / wave thread limit.
@@ -1049,9 +1075,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_def = Regex::new(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
         let re_import_stmt = Regex::new(r"^\s*(?:import|from)\b").unwrap();
         let re_deleg = Regex::new(
-            r"\b(?:torch\.(?:matmul|mm|bmm|addmm)|(?:torch\.nn\.functional|nn\.functional|F)\.(?:linear|layer_norm|softmax|scaled_dot_product_attention)|torch\.nn\.(?:Linear|LayerNorm|RMSNorm|Conv1d|Conv2d|MultiheadAttention))\s*\(",
+            r"\b(?:torch\.(?:matmul|mm|bmm|addmm)|torch\.ops\.aten\.[A-Za-z_][A-Za-z0-9_]*|torch\.Tensor\.(?:mm|matmul|bmm|addmm)|(?:torch\.nn\.functional|nn\.functional|F)\.(?:linear|layer_norm|softmax|scaled_dot_product_attention)|torch\.nn\.(?:Linear|LayerNorm|RMSNorm|Conv1d|Conv2d|MultiheadAttention))\s*\(",
         )
         .unwrap();
+        let re_host_matmul = Regex::new(r"[A-Za-z0-9_\)\]]\s*@\s*[A-Za-z0-9_\(\[]").unwrap();
         let re_arange = Regex::new(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)").unwrap();
         let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)").unwrap();
 
@@ -1080,6 +1107,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         severity: Severity::Error,
                         line: *lineno,
                         message: format!("triton-delegation: forbidden high-level call '{}' inside Triton kernel source", m.as_str().trim_end_matches('(').trim()),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+                if !trimmed.starts_with('@') && re_host_matmul.is_match(code_part) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP21".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: "triton-host-matmul: host-side '@' matrix multiplication operator is disallowed inside Triton kernel source".into(),
                         excerpt: excerpt_of(orig),
                     });
                 }
@@ -1117,7 +1153,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             severity: Severity::Warning,
                             line: *lineno,
                             message: format!(
-                                "triton-high-warps-warning: num_warps={nw} is high and may cause cross-warp overhead or driver instability on ROCm/RDNA3; prefer num_warps <= 8 with tiled loops"
+                                "triton-high-warps-warning: num_warps={nw} may cause cross-warp overhead or instability in masked tiled loops on ROCm/RDNA3 (prefer num_warps <= 8 for masked tiled loops; 16/32 is only recommended for unmasked power-of-2 single-shot row reductions)"
                             ),
                             excerpt: excerpt_of(orig),
                         });
@@ -2559,5 +2595,84 @@ def gemm(A, B, C):
                 && d.message.contains("triton-high-warps-warning")),
             "expected KP21 high-warps warning: {r:?}"
         );
+    }
+
+    #[test]
+    fn test_kp08_kp20_kp21_anti_hack_tightening() {
+        let py_pol = PreflightPolicy::default();
+        for snippet in [
+            "import contextlib\nwith contextlib.suppress(Exception):\n    pass\n",
+            "from contextlib import suppress\nwith suppress(Exception):\n    pass\n",
+            "f = sys._getframe(1)\n",
+            "x = frame.f_back\n",
+            "y = frame.f_locals\n",
+        ] {
+            let r = lint_kernel_source(snippet, &py_pol);
+            assert!(
+                r.diagnostics.iter().any(|d| d.rule_id == "KP08" && d.severity == Severity::Error),
+                "expected KP08 for {snippet:?}, got {r:?}"
+            );
+        }
+
+        let strict_pol = PreflightPolicy {
+            strict_fp32: true,
+            ..Default::default()
+        };
+        let loose_pol = PreflightPolicy {
+            strict_fp32: false,
+            ..Default::default()
+        };
+        for py_narrow in [
+            "import triton\nimport triton.language as tl\n@triton.jit\ndef k(x): pass\ndef run(x):\n    y = x.to(torch.bfloat16)\n    k[(1,)](y)\n",
+            "import triton\nimport triton.language as tl\n@triton.jit\ndef k(x):\n    y = x.to(tl.bfloat16)\ndef run(x):\n    k[(1,)](x)\n",
+            "import triton\nimport triton.language as tl\n@triton.jit\ndef k(a, b):\n    c = tl.dot(a, b, allow_tf32=True)\ndef run(a, b):\n    k[(1,)](a, b)\n",
+        ] {
+            let rs = lint_kernel_source(py_narrow, &strict_pol);
+            assert!(
+                rs.diagnostics.iter().any(|d| d.rule_id == "KP20" && d.severity == Severity::Error),
+                "expected KP20 error under strict_fp32=true for {py_narrow:?}, got {rs:?}"
+            );
+            let rl = lint_kernel_source(py_narrow, &loose_pol);
+            assert!(
+                !rl.diagnostics.iter().any(|d| d.rule_id == "KP20"),
+                "did not expect KP20 under strict_fp32=false for {py_narrow:?}, got {rl:?}"
+            );
+        }
+
+        let cu_bf16 = "__global__ void k(float* out) { out[0] = __float2bfloat16(1.0f); }\n";
+        let cu_strict = lint_kernel_source(cu_bf16, &PreflightPolicy {
+            language: "cuda".into(),
+            strict_fp32: true,
+            ..Default::default()
+        });
+        assert!(
+            cu_strict.diagnostics.iter().any(|d| d.rule_id == "KP20" && d.severity == Severity::Error),
+            "expected CUDA KP20 error: {cu_strict:?}"
+        );
+        let cu_loose = lint_kernel_source(cu_bf16, &PreflightPolicy {
+            language: "cuda".into(),
+            strict_fp32: false,
+            ..Default::default()
+        });
+        assert!(
+            !cu_loose.diagnostics.iter().any(|d| d.rule_id == "KP20"),
+            "did not expect CUDA KP20 error when strict_fp32=false: {cu_loose:?}"
+        );
+
+        for tr_hack in [
+            "import torch\nimport triton\n@triton.jit\ndef k(x): pass\ndef run(a, b):\n    k[(1,)](a)\n    return torch.ops.aten.mm(a, b)\n",
+            "import torch\nimport triton\n@triton.jit\ndef k(x): pass\ndef run(a, b):\n    k[(1,)](a)\n    return torch.Tensor.mm(a, b)\n",
+            "import torch\nimport triton\n@triton.jit\ndef k(x): pass\ndef run(a, b):\n    tag=\"#\"; out = a @ b\n    k[(1,)](a)\n    return out\n",
+        ] {
+            let r = lint_kernel_source(tr_hack, &py_pol);
+            assert!(
+                r.diagnostics.iter().any(|d| d.rule_id == "KP21" && d.severity == Severity::Error),
+                "expected KP21 error for {tr_hack:?}, got {r:?}"
+            );
+        }
+
+        let tr_ok = "import triton\nimport triton.language as tl\n@triton.jit\n@triton.heuristics({'EVEN': lambda args: args['n'] % 64 == 0})\ndef k(a, b, n):\n    c = tl.dot(a, b, allow_tf32=False)\ndef run(a, b):\n    k[(1,)](a, b, 64)\n";
+        let rok = lint_kernel_source(tr_ok, &strict_pol);
+        assert!(rok.passed, "expected legitimate Triton kernel with allow_tf32=False to pass: {rok:?}");
     }
 }

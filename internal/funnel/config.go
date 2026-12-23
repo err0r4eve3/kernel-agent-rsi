@@ -84,10 +84,34 @@ type ScreenConfig struct {
 	AdaptiveT2 bool
 	// EvolvedRules carries promoted declarative verifier rules (verifier_rules.json) enforced at T0.
 	EvolvedRules []harness.VerifierRule
+	// PromotionRule is RuleStrict (default) or RuleGuardrail. GuardrailPct is the slowdown that a case
+	// must exclude; GuardrailMaxPairs caps the pairs per case after top-ups.
+	PromotionRule     string
+	GuardrailPct      float64
+	GuardrailMaxPairs int
+	// RecordFile appends every finished screen with its raw samples to a JSONL recording.
+	RecordFile string
+	// Confirmation marks the independent re-test of a champion in the recording.
+	Confirmation bool
+	// ResultCacheFile reuses the T2 result of an earlier candidate with the same native binary.
+	// Leave it empty for measurements that must be fresh.
+	ResultCacheFile string
 }
 
 // withDefaults fills zero-valued knobs; OutputDir is created on demand.
 func (cfg *ScreenConfig) withDefaults() error {
+	if err := CheckPromotionRule(cfg.PromotionRule); err != nil {
+		return err
+	}
+	if cfg.PromotionRule == "" {
+		cfg.PromotionRule = RuleStrict
+	}
+	if cfg.GuardrailPct <= 0 {
+		cfg.GuardrailPct = defaultGuardrailPct
+	}
+	if cfg.GuardrailMaxPairs <= 0 {
+		cfg.GuardrailMaxPairs = defaultGuardrailMaxPairs
+	}
 	if cfg.Ctx == nil {
 		cfg.Ctx = context.Background()
 	}

@@ -99,18 +99,19 @@ func TestDraftCannotBecomeItsOwnProtectionBaseline(t *testing.T) {
 		return map[string]any{"passed": true, "geomean_speedup": 9.0}, nil
 	}
 	loose := `"atol = 1.0\nBLOCK = 64\n"`
-	lr, bodies := runScript(t, LoopConfig{QuickEvalFn: eval, MaxToolTurns: 4},
-		LoopRequest{ParentSource: parent, BrokenSource: "atol = 1.0\nBLOCK = 32 +\n"},
-		[][2]string{
-			{"lint_and_check_patch", `{"edits":[{"search":"BLOCK = 32 +","replace":"BLOCK = 32"}]}`},
-			{"lint_and_check_patch", `{"source":` + loose + `,"edits":[{"search":"BLOCK = 64","replace":"BLOCK = 32"}]}`},
-			{"quick_eval", `{"source":` + loose + `}`},
-			{"submit_candidate", `{}`},
-		})
-	if lr.OK || called {
-		t.Fatalf("a loosened tolerance got through: ok=%v evaluated=%v source=%q", lr.OK, called, lr.PatchedSource)
-	}
-	if n := strings.Count(bodies[3], "changes protected line"); n != 3 {
-		t.Fatalf("want 3 protected-line rejections in the transcript, got %d", n)
+	req := LoopRequest{ParentSource: parent, BrokenSource: "atol = 1.0\nBLOCK = 32 +\n"}
+	// The loop stops after two consecutive rejected edits, so each route gets its own loop.
+	for _, call := range [][2]string{
+		{"lint_and_check_patch", `{"edits":[{"search":"BLOCK = 32 +","replace":"BLOCK = 32"}]}`},
+		{"lint_and_check_patch", `{"source":` + loose + `,"edits":[{"search":"BLOCK = 64","replace":"BLOCK = 32"}]}`},
+		{"quick_eval", `{"source":` + loose + `}`},
+	} {
+		lr, bodies := runScript(t, LoopConfig{QuickEvalFn: eval, MaxToolTurns: 2}, req, [][2]string{call, {"submit_candidate", `{}`}})
+		if lr.OK || called {
+			t.Fatalf("%s let a loosened tolerance through: ok=%v evaluated=%v source=%q", call[0], lr.OK, called, lr.PatchedSource)
+		}
+		if n := strings.Count(bodies[1], "changes protected line"); n != 1 {
+			t.Fatalf("%s: want 1 protected-line rejection in the transcript, got %d", call[0], n)
+		}
 	}
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
@@ -34,20 +36,19 @@ func (s SourceSnapshot) Active() string {
 
 // BuiltinConfig wires L0 deterministic primitives into the shared L1 tool registry.
 type BuiltinConfig struct {
-	Verifier        *verify.Client
-	Memory          *memory.Store
-	KB              *kb.Store
-	// KBExcludeBackends and KBPreferBackends keep kb_search on cards for the target hardware.
-	KBExcludeBackends []string
-	KBPreferBackends  []string
-	Policy          *verify.PreflightPolicy
-	ArchSpec        *verify.ArchSpec
-	EvolvedRules    []harness.VerifierRule
-	AllowWholeFile    bool
-	MaxEdits          int
-	MaxReplaceBytes   int
-	ProtectedPatterns []string
-	SourceProvider    func() SourceSnapshot
+	Verifier           *verify.Client
+	Memory             *memory.Store
+	KB                 *kb.Store
+	KBScope            kb.SearchOptions // backend and arch limits that apply to every kb_search
+	PublicHardwareDirs []string
+	Policy             *verify.PreflightPolicy
+	ArchSpec           *verify.ArchSpec
+	EvolvedRules       []harness.VerifierRule
+	AllowWholeFile     bool
+	MaxEdits           int
+	MaxReplaceBytes    int
+	ProtectedPatterns  []string
+	SourceProvider     func() SourceSnapshot
 	// OnPatchChecked is invoked on every lint_and_check_patch call (e.g. to cache the verified patch).
 	OnPatchChecked func(res LintPatchResult, edits []patch.EditOp, overrides map[string]string)
 	// Optional GPU execution and live profiling callbacks injected by upper layers (keeps L1 decoupled).
@@ -201,9 +202,10 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	})
 
 	// 1b. read_hashlines — compact content-hash-anchored source reader for weak models.
+	const maxReadHashlines = 120
 	reg.Register(ToolDef{
 		Name:        "read_hashlines",
-		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits.",
+		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits (max 120 lines per call).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -227,9 +229,39 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
 			src = cfg.SourceProvider().Active()
 		}
-		return map[string]any{
-			"lines": patch.FormatHashlines(src, args.StartLine, args.EndLine),
-		}, nil
+		totalLines := 0
+		if src != "" {
+			totalLines = len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
+		}
+		start := args.StartLine
+		if start < 1 {
+			start = 1
+		}
+		end := args.EndLine
+		truncated := false
+		if totalLines > 0 {
+			if end <= 0 || end > totalLines {
+				end = totalLines
+			}
+			if end-start+1 > maxReadHashlines {
+				end = start + maxReadHashlines - 1
+				if end > totalLines {
+					end = totalLines
+				}
+				truncated = end < totalLines
+			}
+		}
+		out := map[string]any{
+			"lines":       patch.FormatHashlines(src, start, end),
+			"start_line":  start,
+			"end_line":    end,
+			"total_lines": totalLines,
+		}
+		if truncated {
+			out["truncated"] = true
+			out["next_start_line"] = end + 1
+		}
+		return out, nil
 	})
 
 	// 2. lint — raw kernel/memory/ledger lint via Rust core.
@@ -420,23 +452,199 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			}
 			return cfg.Memory.ClosedIndex(opts)
 		})
+
+		reg.Register(ToolDef{
+			Name:        "hw_get",
+			Description: "Look up hardware fingerprint profiles (public seed + local .karsi-memory/hardware/) and compact verified summary.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":  map[string]any{"type": "string"},
+					"arch":        map[string]any{"type": "string"},
+					"device_name": map[string]any{"type": "string"},
+					"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
+					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
+				},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ProfileID  string `json:"profile_id"`
+				Arch       string `json:"arch"`
+				DeviceName string `json:"device_name"`
+				Strict     bool   `json:"strict"`
+				MaxBytes   int    `json:"max_bytes"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return nil, err
+				}
+			}
+			pubDirs := cfg.PublicHardwareDirs
+			if len(pubDirs) == 0 {
+				pubDirs = []string{memory.DiscoverPublicHardwareDir("")}
+			}
+			if args.MaxBytes <= 0 {
+				args.MaxBytes = 1200
+			}
+			if strings.TrimSpace(args.ProfileID) != "" {
+				p, ok, err := cfg.Memory.GetHardwareProfile(args.ProfileID, pubDirs...)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return map[string]any{"found": false, "profile_id": args.ProfileID}, nil
+				}
+				return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			}
+			if strings.TrimSpace(args.Arch) != "" || strings.TrimSpace(args.DeviceName) != "" {
+				fp := memory.EnvFingerprint{
+					Hardware: memory.HardwareFingerprint{
+						Arch:       args.Arch,
+						DeviceName: args.DeviceName,
+					},
+				}
+				if args.Strict {
+					p, err := cfg.Memory.MatchHardwareProfileExact(fp, pubDirs...)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"found": true, "strict": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+				}
+				p, ok, err := cfg.Memory.MatchHardwareProfile(fp, pubDirs...)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return map[string]any{"found": false}, nil
+				}
+				return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			}
+			profiles, err := cfg.Memory.ListHardwareProfiles(pubDirs...)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"profiles": profiles}, nil
+		})
+
+		reg.Register(ToolDef{
+			Name:        "hw_record",
+			Description: "Record a measured hardware metric or qualitative quirk/cliff finding. Verified entries require episode_id or raw_evidence (archived as an L2 benchmark episode).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":   map[string]any{"type": "string"},
+					"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
+					"key":          map[string]any{"type": "string"},
+					"value":        map[string]any{"type": "number"},
+					"unit":         map[string]any{"type": "string"},
+					"scope":        map[string]any{"type": "string", "enum": []string{"hardware", "toolchain"}},
+					"method":       map[string]any{"type": "string"},
+					"status":       map[string]any{"type": "string", "enum": []string{"verified", "tentative", "stale", "refuted"}},
+					"category":     map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"notes":        map[string]any{"type": "string"},
+					"episode_id":   map[string]any{"type": "string"},
+					"raw_evidence": map[string]any{"type": "string"},
+				},
+				"required": []string{"profile_id", "kind"},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ProfileID   string  `json:"profile_id"`
+				Kind        string  `json:"kind"`
+				Key         string  `json:"key"`
+				Value       float64 `json:"value"`
+				Unit        string  `json:"unit"`
+				Scope       string  `json:"scope"`
+				Method      string  `json:"method"`
+				Status      string  `json:"status"`
+				Category    string  `json:"category"`
+				Summary     string  `json:"summary"`
+				Notes       string  `json:"notes"`
+				EpisodeID   string  `json:"episode_id"`
+				RawEvidence string  `json:"raw_evidence"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return nil, err
+			}
+			epID := strings.TrimSpace(args.EpisodeID)
+			if epID == "" && strings.TrimSpace(args.RawEvidence) != "" {
+				autoID := fmt.Sprintf("hw-%d", time.Now().UTC().UnixNano())
+				sum := args.Summary
+				if sum == "" {
+					sum = fmt.Sprintf("hardware %s %s", args.Kind, args.Key)
+				}
+				ep, err := cfg.Memory.AppendEpisode(memory.EpisodeInput{
+					ID:      autoID,
+					Kind:    "benchmark",
+					Summary: sum,
+					Content: args.RawEvidence,
+				})
+				if err != nil {
+					return nil, err
+				}
+				epID = ep.ID
+			}
+			switch strings.ToLower(strings.TrimSpace(args.Kind)) {
+			case "metric":
+				p, err := cfg.Memory.RecordHardwareMetric(args.ProfileID, nil, memory.HardwareMetric{
+					Key:       args.Key,
+					Value:     args.Value,
+					Unit:      args.Unit,
+					Scope:     args.Scope,
+					Method:    args.Method,
+					Status:    args.Status,
+					EpisodeID: epID,
+					Notes:     args.Notes,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			case "finding":
+				p, err := cfg.Memory.RecordHardwareFinding(args.ProfileID, nil, memory.HardwareFinding{
+					Category:  args.Category,
+					Summary:   args.Summary,
+					Scope:     args.Scope,
+					Status:    args.Status,
+					EpisodeID: epID,
+					Evidence:  args.RawEvidence,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			default:
+				return nil, fmt.Errorf("unsupported hw_record kind %q (expected metric or finding)", args.Kind)
+			}
+		})
 	}
 	if cfg.KB != nil {
 		reg.Register(ToolDef{
 			Name:        "kb_search",
-			Description: "Search read-only hardware constraint and Kernel Zoo reference cards.",
+			Description: "Search read-only hardware constraint and Kernel Zoo reference cards with optional strict arch/wave isolation and single-line index mode.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer", "default": 5},
+					"query":            map[string]any{"type": "string"},
+					"limit":            map[string]any{"type": "integer", "default": 5},
+					"arch":             map[string]any{"type": "string"},
+					"wave_mode":        map[string]any{"type": "string"},
+					"exclude_backends": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"prefer_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"index_only":       map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
 			},
 		}, func(_ context.Context, raw json.RawMessage) (any, error) {
 			var args struct {
-				Query string `json:"query"`
-				Limit int    `json:"limit"`
+				Query           string   `json:"query"`
+				Limit           int      `json:"limit"`
+				Arch            string   `json:"arch"`
+				WaveMode        string   `json:"wave_mode"`
+				ExcludeBackends []string `json:"exclude_backends"`
+				PreferBackends  []string `json:"prefer_backends"`
+				IndexOnly       bool     `json:"index_only"`
 			}
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return nil, err
@@ -444,12 +652,55 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			if args.Limit <= 0 {
 				args.Limit = 5
 			}
-			return map[string]any{"hits": cfg.KB.SearchWithOptions(args.Query, kb.SearchOptions{
+			scope := cfg.KBScope
+			if len(args.PreferBackends) == 0 {
+				args.PreferBackends = scope.PreferBackends
+			}
+			if args.Arch == "" {
+				args.Arch = scope.RequireArch
+			}
+			if args.WaveMode == "" {
+				args.WaveMode = scope.RequireWaveMode
+			}
+			hits := cfg.KB.SearchWithOptions(args.Query, kb.SearchOptions{
 				Limit:           args.Limit,
-				MaxSnippetRunes: kb.DefaultSnippetRunes,
-				ExcludeBackends: cfg.KBExcludeBackends,
-				PreferBackends:  cfg.KBPreferBackends,
-			})}, nil
+				ExcludeBackends: append(slices.Clone(scope.ExcludeBackends), args.ExcludeBackends...),
+				PreferBackends:  args.PreferBackends,
+				RequireArch:     args.Arch,
+				RequireWaveMode: args.WaveMode,
+			})
+			resp := map[string]any{"hits": hits}
+			if args.IndexOnly {
+				resp["index_catalog"] = kb.FormatIndexCatalog(hits, 4096)
+			}
+			return resp, nil
+		})
+
+		reg.Register(ToolDef{
+			Name:        "kb_get",
+			Description: "Fetch the full untruncated KB card by ID (use after kb_search index mode so hardware/register constraints are never truncated).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string"},
+				},
+				"required": []string{"id"},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(args.ID) == "" {
+				return nil, fmt.Errorf("id is required")
+			}
+			card, ok := cfg.KB.Get(args.ID)
+			if !ok {
+				return map[string]any{"found": false, "error": fmt.Sprintf("kb card not found: %s", args.ID)}, nil
+			}
+			return map[string]any{"found": true, "card": card}, nil
 		})
 	}
 

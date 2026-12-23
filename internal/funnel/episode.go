@@ -54,6 +54,9 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 			verdict = "REGRESSION"
 		}
 	}
+	if rep.Passed && rep.Aggregate != nil && rep.Aggregate.Guardrail != nil {
+		verdict = "GAIN" // the guardrail judges the total; single cases may stay undecided
+	}
 	cases := make([]string, 0, len(cfg.Cases))
 	for _, c := range cfg.Cases {
 		cases = append(cases, strconv.Itoa(c))

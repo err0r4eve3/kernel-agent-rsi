@@ -30,6 +30,8 @@ func main() {
 		err = cmdLint(args)
 	case "memory":
 		err = cmdMemory(args)
+	case "hw":
+		err = cmdHW(args)
 	case "profile":
 		err = cmdProfile(args)
 	case "diag":
@@ -42,6 +44,8 @@ func main() {
 		err = cmdPatch(args)
 	case "screen":
 		err = cmdScreen(args)
+	case "replay":
+		err = cmdReplay(args)
 	case "autotune":
 		err = cmdAutotune(args)
 	case "optimize":
@@ -89,12 +93,14 @@ Commands:
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import
+  hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR
   kb search|list                 Search read-only hardware/Kernel-Zoo knowledge base cards
   brief                          Build single-turn byte-capped context pack for slow LLMs
   patch                          Apply surgical SEARCH/REPLACE edits or --param K=V overrides
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
+  replay                         Judge recorded screens again under other promotion policies (zero GPU)
   autotune                       Hardware-pruned multi-fidelity parameter sweep
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite

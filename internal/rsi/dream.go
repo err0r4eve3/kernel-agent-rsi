@@ -36,7 +36,8 @@ func oneLineField(s string) string {
 }
 
 // DeterministicSynthesizer groups recent GAIN/REGRESSION/INCORRECT episodes by family
-// into compact, provenance-linked L1 notes with explicit YYYY-MM-DD verified dates.
+// into compact, provenance-linked L1 notes split into technique-card and anti-strategy sections
+// with explicit YYYY-MM-DD verified dates.
 func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([]StagedNote, error) {
 	byFamily := make(map[string][]memory.Episode)
 	for _, ep := range episodes {
@@ -57,7 +58,9 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 	for _, fam := range families {
 		eps := byFamily[fam]
 		var srcLines []string
-		var bodyLines []string
+		var gainLines []string
+		var antiLines []string
+		var otherLines []string
 		var gains, fails int
 		for _, ep := range eps {
 			srcLines = append(srcLines, "  - "+oneLineField(ep.ID))
@@ -65,13 +68,25 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 			if v == "" {
 				v = "UNKNOWN"
 			}
+			arch := ""
+			if ep.Metadata != nil {
+				arch = oneLineField(ep.Metadata["arch"])
+			}
+			prefix := ""
+			if arch != "" {
+				prefix = "[" + arch + "] "
+			}
+			line := fmt.Sprintf("- %s[%s] `%s`: %s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary))
 			switch v {
 			case "GAIN":
 				gains++
+				gainLines = append(gainLines, line)
 			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
 				fails++
+				antiLines = append(antiLines, line)
+			default:
+				otherLines = append(otherLines, line)
 			}
-			bodyLines = append(bodyLines, fmt.Sprintf("- [%s] `%s`: %s", oneLineField(ep.ID), v, oneLineField(ep.Summary)))
 		}
 		var sb strings.Builder
 		sb.WriteString("---\n")
@@ -79,14 +94,58 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")
-		sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n\n", fam, gains, fails))
-		sb.WriteString(strings.Join(bodyLines, "\n") + "\n")
+		sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n", fam, gains, fails))
+		if len(gainLines) > 0 {
+			sb.WriteString("\n## Verified Gains (technique-card)\n")
+			sb.WriteString(strings.Join(gainLines, "\n") + "\n")
+		}
+		if len(antiLines) > 0 {
+			sb.WriteString("\n## Deterministic Anti-Strategies (anti-strategy)\n")
+			sb.WriteString(strings.Join(antiLines, "\n") + "\n")
+		}
+		if len(otherLines) > 0 {
+			sb.WriteString("\n## Observations\n")
+			sb.WriteString(strings.Join(otherLines, "\n") + "\n")
+		}
 		out = append(out, StagedNote{
 			Slug:    "family-" + memory.SafeID(fam),
 			Content: sb.String(),
 		})
 	}
 	return out, nil
+}
+
+// BuildAutoReplayCases synthesizes up to 6 non-empty recall cases from recent GAIN and
+// hard-failure/regression episodes so maybeDream runs a real 3-arm gate (baseline vs candidate vs no_memory).
+func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
+	if len(episodes) == 0 {
+		return nil
+	}
+	var cases []ReplayCase
+	seen := make(map[string]bool)
+	for i := len(episodes) - 1; i >= 0 && len(cases) < 6; i-- {
+		ep := episodes[i]
+		fam := strings.TrimSpace(ep.Family)
+		if fam == "" {
+			fam = "general"
+		}
+		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
+			continue
+		}
+		key := fam + "|" + v
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cases = append(cases, ReplayCase{
+			ID:       "auto-" + memory.SafeID(ep.ID),
+			Kind:     "recall",
+			Query:    fam + " " + v,
+			Contains: ep.ID,
+		})
+	}
+	return cases
 }
 
 // Dream writes candidate notes and a unified staging.diff under <store>/staging/<runID>/

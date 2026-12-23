@@ -108,6 +108,7 @@ type ActiveContextResult struct {
 	PairIDs       []int64
 	EdgesIncluded int
 	BulletsUsed   int
+	BulletIDs     []string
 	Truncated     bool
 }
 
@@ -678,6 +679,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		chunk := fmt.Sprintf("[PLAYBOOK %s +%d/-%d] %s\n", bl.Section, bl.HelpfulCount, bl.HarmfulCount, bl.Content)
 		if tryAppend(chunk) {
 			out.BulletsUsed++
+			out.BulletIDs = append(out.BulletIDs, bl.ID)
 		}
 	}
 

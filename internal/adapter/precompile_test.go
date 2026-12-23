@@ -1,0 +1,77 @@
+package adapter
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestPrecompileFillsTheCacheOfLaterRuns(t *testing.T) {
+	cli := filepath.Join(t.TempDir(), "karsi")
+	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/kernel-agent-rsi").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	if (&Runner{BridgeCmd: []string{cli, "adapter-synthetic"}}).CanPrecompile() || (*Runner)(nil).CanPrecompile() {
+		t.Fatal("an adapter without a compile step claims to have one")
+	}
+	for _, tc := range []struct {
+		name           string
+		multi, perCase bool
+		compiles       int
+	}{{"single shared", false, false, 1}, {"single per case", false, true, 2}, {"multi", true, false, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, log := filepath.Join(dir, "k.c"), filepath.Join(dir, "compiles")
+			_ = os.WriteFile(src, []byte("int k;\n"), 0o644)
+			script := fmt.Sprintf(`grep -q broken "$1" && exit 1; echo x >> %q; cp "$1" "$2"`, log)
+			spec := CmdAdapterSpec{
+				CompileCmd: []string{"/bin/sh", "-c", script, "sh", "{source}", "{artifact}"},
+				BenchCmd:   []string{"/bin/sh", "-c", `printf '{"samples_us":[10,10],"pre_call_flushes":2}\n'`},
+				CheckCmd:   []string{"/bin/sh", "-c", "echo c >> " + log + ".check"},
+			}
+			if tc.perCase {
+				spec.CompileCmd = append(spec.CompileCmd, "{case}")
+			}
+			raw, _ := json.Marshal(spec)
+			specPath := filepath.Join(dir, "spec.json")
+			_ = os.WriteFile(specPath, raw, 0o644)
+			r := &Runner{BridgeCmd: []string{cli, "adapter-cmd", "--spec", specPath}, SupportsMultiCase: tc.multi}
+			if !r.CanPrecompile() {
+				t.Fatal("compile step not found")
+			}
+			req := MultiMeasureRequest{SourcePath: src, Cases: []int{1, 2}, Mode: "public", Seed: 1, CacheRoot: filepath.Join(dir, "cache")}
+			if err := r.Precompile(req); err != nil {
+				t.Fatal(err)
+			}
+			if n := countLines(t, log); n != tc.compiles {
+				t.Fatalf("precompile ran the compiler %d times, want %d", n, tc.compiles)
+			}
+			if _, err := os.Stat(log + ".check"); err == nil {
+				t.Fatal("precompile ran the check")
+			}
+			if tc.multi {
+				res, err := r.PreflightMulti(req)
+				if err != nil || !res[1].Correct || !res[2].ArtifactReused {
+					t.Fatalf("err=%v res=%+v", err, res)
+				}
+			} else {
+				for _, id := range req.Cases {
+					res, err := r.Preflight(MeasureRequest{SourcePath: src, Case: id, Mode: "public", Seed: 1 + id, CacheRoot: req.CacheRoot})
+					if err != nil || !res.Correct || !res.ArtifactReused {
+						t.Fatalf("err=%v res=%+v", err, res)
+					}
+				}
+			}
+			if n := countLines(t, log); n != tc.compiles {
+				t.Errorf("later runs compiled again: %d", n)
+			}
+			_ = os.WriteFile(src, []byte("broken\n"), 0o644)
+			if err := r.Precompile(req); err == nil {
+				t.Error("a compile failure is not reported")
+			}
+		})
+	}
+}

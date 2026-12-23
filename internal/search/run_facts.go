@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -243,28 +242,12 @@ func describeQuickEval(m map[string]any) string {
 		}
 		return "FAILED " + trimMax(why, 200)
 	}
-	per, _ := m["per_case"].(map[string]any)
-	ids := make([]int, 0, len(per))
-	for k := range per {
-		if n, err := strconv.Atoi(k); err == nil {
-			ids = append(ids, n)
-		}
-	}
-	sort.Ints(ids)
-	var parts []string
-	for _, id := range ids {
-		if e, ok := per[strconv.Itoa(id)].(map[string]any); ok {
-			if sp, ok := e["speedup"].(float64); ok {
-				parts = append(parts, fmt.Sprintf("%d:%.2fx", id, sp))
-			}
-		}
-	}
 	s := "correct"
 	if sp, ok := m["objective_speedup"].(float64); ok && !math.IsNaN(sp) {
 		s += fmt.Sprintf(", %v speedup %.3fx", m["objective"], sp)
 	}
-	if len(parts) > 0 {
-		s += " [" + trimMax(strings.Join(parts, " "), 160) + "]"
+	if sps, ok := m["speedups"].(string); ok && sps != "" {
+		s += " [" + trimMax(sps, 160) + "]"
 	}
 	if all, _ := m["all_cases"].(bool); !all {
 		s += " (some cases only)"

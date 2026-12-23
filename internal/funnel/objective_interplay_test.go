@@ -1,0 +1,96 @@
+package funnel
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// pairRow builds a row whose candidate/control ratio wobbles a little around the given ratio.
+func pairRow(id int, control, ratio float64) map[string]any {
+	pairs := make([][]float64, 0, 8)
+	for i := range 8 {
+		wobble := 1 + 0.001*float64(i%2)
+		pairs = append(pairs, []float64{control, control * ratio * wobble})
+	}
+	return map[string]any{"case": id, "pairs_us": pairs}
+}
+
+func TestGuardrailJudgesTheConfiguredObjective(t *testing.T) {
+	// The large case is 1% slower and the small one 40% faster: total time loses, geomean gains.
+	rows := []map[string]any{pairRow(1, 10000, 1.01), pairRow(2, 10, 0.6)}
+	verdicts := []verify.VerdictResult{{Case: 1, Verdict: "GAIN"}, {Case: 2, Verdict: "GAIN"}}
+	if g := evaluateGuardrail(rows, verdicts, nil, "total_time", 3, verify.VerdictOptions{}, 1); g.Passed || g.PrimaryGainPct >= 0 {
+		t.Errorf("total_time: passed=%t gain=%.2f, want a rejected loss", g.Passed, g.PrimaryGainPct)
+	}
+	g := evaluateGuardrail(rows, verdicts, nil, "geomean", 3, verify.VerdictOptions{}, 1)
+	if !g.Passed || g.PrimaryGainPct < 21 || g.PrimaryGainPct > 23 { // 1 - sqrt(1.01*0.6) = 22.2%
+		t.Errorf("geomean: passed=%t gain=%.2f (%s), want a pass near 22%%", g.Passed, g.PrimaryGainPct, g.Reason)
+	}
+	// Weights: the slow case counts 99 times, so the geomean gain is not there any more.
+	if g := evaluateGuardrail(rows, verdicts, map[int]float64{1: 99, 2: 1}, "geomean", 3, verify.VerdictOptions{}, 1); g.Passed {
+		t.Errorf("weighted geomean passed with gain %.2f", g.PrimaryGainPct)
+	}
+}
+
+func TestReuseKeyCoversObjectiveAndTimingPath(t *testing.T) {
+	key := func(change func(*ScreenConfig)) string {
+		cfg := ScreenConfig{ResultCacheFile: "x", Cases: []int{1}}
+		change(&cfg)
+		return (&screenRun{cfg: cfg, candSigs: map[int]string{1: "k"}}).reuseKey()
+	}
+	base := key(func(*ScreenConfig) {})
+	if base == "" {
+		t.Fatal("no key")
+	}
+	if key(func(c *ScreenConfig) { c.ObjectiveMode = "geomean" }) == base {
+		t.Error("a geomean decision would be reused for total time")
+	}
+	if key(func(c *ScreenConfig) { c.ResidentT2, c.T1Resident = true, &adapter.ResidentWorker{} }) == base {
+		t.Error("a resident timing would be reused for a fresh-process timing")
+	}
+}
+
+func TestReplayUsesTheRecordedObjective(t *testing.T) {
+	vc := newVerifier(t)
+	for _, rule := range []string{RuleStrict, RuleGuardrail} {
+		cfg, _ := scriptedScreen(t, vc, true, "gain", 0)
+		cfg.ObjectiveMode, cfg.PromotionRule = "geomean", rule
+		rep, err := RunScreen(cfg)
+		if err != nil || !rep.Passed || rep.Aggregate.ObjectiveMode != "geomean" {
+			t.Fatalf("%s: %+v err=%v", rule, rep, err)
+		}
+		recs, err := LoadRecording(cfg.RecordFile)
+		if err != nil || len(recs) != 1 || recs[0].ObjectiveMode != "geomean" {
+			t.Fatalf("%s: recording %+v err=%v", rule, recs, err)
+		}
+		out, err := Replay(vc, recs, DefaultReplayPolicies())
+		if err != nil || len(out.Mismatches) != 0 {
+			t.Fatalf("%s: mismatches %v err=%v", rule, out.Mismatches, err)
+		}
+	}
+}
+
+// A dead resident worker makes T2 fall back to fresh processes. Top-ups must stay there: mixing
+// both paths in one paired series would compare different protocols.
+func TestTopUpAfterResidentFallbackUsesFreshProcesses(t *testing.T) {
+	cfg, log := scriptedScreen(t, newVerifier(t), true, "gain", 0)
+	cfg.ResidentT2 = true
+	cfg.T1Resident = &adapter.ResidentWorker{}
+	if err := cfg.withDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	s := &screenRun{cfg: cfg, cacheRoot: t.TempDir(), unlock: func() {}, residentT2: true, multiT2: true, schedule: BalancedOrder(2)}
+	if err := s.pairedResidentMultiCase(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.timeExtra(BalancedOrderOffset(2, 4)); err != nil {
+		t.Fatalf("top-up after the fallback: %v", err)
+	}
+	calls := readLog(t, log)
+	if len(calls) != 8 || !strings.HasSuffix(calls[7], ":1,2,3") {
+		t.Fatalf("want 8 fresh multi-case processes, got %v", calls)
+	}
+}

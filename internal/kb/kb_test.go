@@ -228,3 +228,111 @@ func containsFold(s, sub string) bool {
 		return false
 	}()
 }
+
+func TestStrictArchWaveIsolationGetAndIndex(t *testing.T) {
+	dir := t.TempDir()
+	// Skip index.json manifest.
+	_ = os.WriteFile(filepath.Join(dir, "index.json"), []byte(`{"schema":"clean-1.3","count":2}`), 0o644)
+	// gfx1100 clean-1.3 JSON card.
+	gfx1100Card := `{
+		"store": "gpu_wiki",
+		"wiki_id": "amd.gfx1100.wmma.test",
+		"source": "kernel_wiki",
+		"schema_version": "clean-1.3",
+		"type": "anti-strategy",
+		"status": "validated",
+		"applies_to": {"vendor": "amd", "arch": ["gfx1100"], "wave_mode": "wave32", "dsl": ["triton"], "operators": ["gemm"]},
+		"when_conditions": {"when_narrow": "WMMA tile > 16", "when_broad": "Wave32 dual VGPR"},
+		"ace_counters": {"helpful": 5, "harmful": 0},
+		"index_summary": "Avoid oversized WMMA accumulator grid on gfx1100.",
+		"payload": {"failure_category": "hardware_limit", "mechanism": "1536 VGPR per SIMD with 24-VGPR granule drops occupancy sharply."}
+	}`
+	_ = os.WriteFile(filepath.Join(dir, "gfx1100.json"), []byte(gfx1100Card), 0o644)
+	// gfx942 wave64 card (must NOT leak into gfx1100 queries).
+	_ = os.WriteFile(filepath.Join(dir, "gfx942.md"), []byte("---\nid: amd-cdna3-mfma\nbackend: rocm\narch: [gfx942]\nwave_mode: wave64\ncard_type: technique-card\ntags: [wmma, gemm, vgpr]\n---\nUse v_mfma_f32_32x32x8_f16 with AccVGPR pool.\n"), 0o644)
+	// generic Triton card (allowed on gfx1100).
+	_ = os.WriteFile(filepath.Join(dir, "generic.md"), []byte("---\nid: generic-triton-gemm\nbackend: triton\ncard_type: technique-card\ntags: [gemm, tiling]\n---\nGeneric tiled GEMM pattern.\n"), 0o644)
+
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(st.Cards) != 3 {
+		t.Fatalf("expected 3 cards (index.json skipped), got %d", len(st.Cards))
+	}
+
+	hits := st.SearchWithOptions("gemm vgpr wmma", SearchOptions{
+		Limit:           10,
+		RequireArch:     "gfx1100",
+		RequireWaveMode: "wave32",
+		ExcludeBackends: []string{"maca", "cuda"},
+	})
+	for _, h := range hits {
+		if h.ID == "amd-cdna3-mfma" {
+			t.Fatalf("cross-arch leak: gfx942 wave64 card returned for gfx1100 wave32: %+v", h)
+		}
+	}
+	if len(hits) == 0 || hits[0].ID != "amd.gfx1100.wmma.test" {
+		t.Fatalf("expected exact gfx1100 card ranked first, got %+v", hits)
+	}
+
+	// Untruncated Get by ID.
+	card, ok := st.Get("amd.gfx1100.wmma.test")
+	if !ok {
+		t.Fatalf("expected Get to find amd.gfx1100.wmma.test")
+	}
+	if card.WaveMode != "wave32" || card.FailureCategory != "hardware_limit" || card.Helpful != 5 {
+		t.Fatalf("unexpected structured card fields: %+v", card)
+	}
+	if card.Content == "" {
+		t.Fatalf("expected non-empty rendered content")
+	}
+
+	// Single-line index catalog.
+	catalog := FormatIndexCatalog(hits, 400)
+	if catalog == "" || len(catalog) > 400 {
+		t.Fatalf("unexpected catalog len=%d: %q", len(catalog), catalog)
+	}
+	for _, want := range []string{"amd.gfx1100.wmma.test", "anti-strategy", "gfx1100", "+5/-0", "WHEN:"} {
+		found := false
+		for i := 0; i+len(want) <= len(catalog); i++ {
+			if catalog[i:i+len(want)] == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("catalog missing %q: %q", want, catalog)
+		}
+	}
+}
+
+func TestExcludeBackendsKeepsCardsThatOnlyMentionTheBackend(t *testing.T) {
+	st, err := Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(hits []SearchHit, id string) bool {
+		for _, h := range hits {
+			if h.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	// MACA scope excludes rocm and cuda, but these cards only carry them as tags.
+	hits := st.SearchWithOptions("warp64 wavefront mask barrier shuffle ptx", SearchOptions{
+		Limit: 40, ExcludeBackends: []string{"cuda", "rocm", "rdna3"}, RequireArch: "maca", RequireWaveMode: "wave64",
+	})
+	for _, id := range []string{"wavefront64-portability", "karsi::maca.c600.wave64.mask-and-ptx-trap"} {
+		if !has(hits, id) {
+			t.Errorf("MACA scope dropped %s", id)
+		}
+	}
+	hits = st.SearchWithOptions("lds residency output reuse sparse attention", SearchOptions{
+		Limit: 40, ExcludeBackends: []string{"cuda", "cdna"}, RequireArch: "gfx1100",
+	})
+	if !has(hits, "lds-residency-and-output-reuse") {
+		t.Error("RDNA3 scope dropped a generic card")
+	}
+}

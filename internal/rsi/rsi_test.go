@@ -235,3 +235,137 @@ func TestDefaultEnforcersReferenceRealFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
+	limits := HardwareLimits{MaxLDSBytes: 65536, MaxVGPRPerThread: 256, MinSpeedup: 1.05, MaxSpreadPct: 2.0}
+	mech := "RDNA3 gfx1100 has 1536 VGPRs per SIMD with 24-VGPR allocation granule and no dedicated AccVGPR pool."
+
+	// 1. technique-card admitted on verified gain.
+	tech := CandidateCard{
+		Source: "kernel_wiki", Type: "technique-card", Status: "validated",
+		Arch: []string{"gfx1100"}, Mechanism: mech,
+		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
+	}
+	res := EvaluateCandidateCard(tech, ExtractedEvidence{
+		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
+	}, limits)
+	if res.Verdict != VerdictInsert {
+		t.Fatalf("expected technique-card insert, got %+v", res)
+	}
+
+	// 2. Anti-fabrication rejects mismatched claimed metric.
+	fab := tech
+	fab.MeasuredEvidence = map[string]float64{"speedup_median": 2.50}
+	res = EvaluateCandidateCard(fab, ExtractedEvidence{
+		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
+	}, limits)
+	if res.Verdict != VerdictReject {
+		t.Fatalf("expected fabricated metric rejected, got %+v", res)
+	}
+
+	// 3. anti-strategy admitted on dynamic LDS overflow (independent of winning baseline!).
+	anti := CandidateCard{
+		Source: "kernel_wiki", Type: "anti-strategy", Status: "validated",
+		Arch: []string{"gfx1100"}, FailureCategory: "hardware_limit", Mechanism: mech,
+	}
+	res = EvaluateCandidateCard(anti, ExtractedEvidence{LDSBytes: 98304}, limits)
+	if res.Verdict != VerdictInsert {
+		t.Fatalf("expected anti-strategy insert on LDS overflow for 64KiB limit, got %+v", res)
+	}
+	// Same 96KiB LDS is legal on Hopper (228KiB limit) -> NOT admitted as hard fault!
+	resH100 := EvaluateCandidateCard(anti, ExtractedEvidence{LDSBytes: 98304}, HardwareLimits{MaxLDSBytes: 228 * 1024})
+	if resH100.Verdict != VerdictReject {
+		t.Fatalf("expected dynamic limit to allow 96KiB on H100, got %+v", resH100)
+	}
+
+	// 4. anti-strategy rejects syntax typos.
+	res = EvaluateCandidateCard(anti, ExtractedEvidence{DeterministicCompileFail: true, IsSyntaxOrNameTypo: true}, limits)
+	if res.Verdict != VerdictReject {
+		t.Fatalf("expected syntax typo rejected, got %+v", res)
+	}
+
+	// 5. symptom-card admitted when quantified profiler signature relieved.
+	sym := CandidateCard{
+		Source: "kernel_wiki", Type: "symptom-card", Status: "validated",
+		Arch: []string{"gfx1100"}, Mechanism: mech,
+	}
+	if got := EvaluateCandidateCard(sym, ExtractedEvidence{HasQuantifiedProfiler: true, BottleneckRelieved: true}, limits); got.Verdict != VerdictInsert {
+		t.Fatalf("expected symptom-card insert, got %+v", got)
+	}
+
+	// 6. generic arch forbidden for non-doc cards.
+	badArch := tech
+	badArch.Arch = []string{"generic"}
+	if got := EvaluateCandidateCard(badArch, ExtractedEvidence{CorrectnessPass: true, EngagementVerified: true, SpeedupMedian: 1.5}, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected generic arch rejected for non-doc card, got %+v", got)
+	}
+}
+
+func TestReconcileToolchainLineage(t *testing.T) {
+	env := RuntimeEnv{GPUArch: "gfx1100", Compiler: "triton-3.6.0", SDKVersion: "rocm-7.2"}
+
+	hwLimit := CandidateCard{Type: "anti-strategy", FailureCategory: "hardware_limit", Status: "validated", Arch: []string{"gfx1100"}, Compiler: "triton-3.5.1"}
+	if got := ReconcileToolchainLineage(hwLimit, env); got != "validated" {
+		t.Fatalf("hardware_limit should stay validated, got %q", got)
+	}
+
+	bug := CandidateCard{Type: "anti-strategy", FailureCategory: "toolchain_bug", Status: "validated", Arch: []string{"gfx1100"}, Compiler: "triton-3.5.1"}
+	if got := ReconcileToolchainLineage(bug, env); got != "stale_pending_probe_reverify" {
+		t.Fatalf("toolchain_bug should drift to stale_pending_probe_reverify, got %q", got)
+	}
+
+	tech := CandidateCard{Type: "technique-card", Status: "validated", Arch: []string{"gfx1100"}, Compiler: "triton-3.5.1"}
+	if got := ReconcileToolchainLineage(tech, env); got != "reference_only_needs_revalidation" {
+		t.Fatalf("technique-card should downgrade on drift, got %q", got)
+	}
+}
+
+func TestBuildAutoReplayCasesAndRunGate(t *testing.T) {
+	dir := t.TempDir()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(dir, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-gain-1", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
+		Summary: "Tile 64x64 improved latency by 22%", Metadata: map[string]string{"arch": "gfx1100"},
+	})
+	_, _ = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-fail-1", Kind: "experiment", Family: "wmma_grid", Verdict: "COMPILE_ERROR",
+		Summary: "LDS overflow over 65536B", Metadata: map[string]string{"arch": "gfx1100"},
+	})
+
+	eps, _ := st.ListEpisodes()
+	cases := BuildAutoReplayCases(eps)
+	if len(cases) != 2 {
+		t.Fatalf("expected 2 auto replay cases, got %+v", cases)
+	}
+	dr, err := Dream(st, "auto-test", DeterministicSynthesizer)
+	if err != nil {
+		t.Fatalf("Dream failed: %v", err)
+	}
+	rec, err := RunGate(st, GateConfig{
+		RunID:               "auto-test",
+		StagingDir:          dr.StagingDir,
+		Cases:               cases,
+		RequireNoMemoryFail: true,
+		StrictSources:       true,
+	})
+	if err != nil {
+		t.Fatalf("RunGate failed: %v", err)
+	}
+	if !rec.Passed || rec.CandidatePassed != len(cases) || rec.NoMemoryPassed != 0 {
+		t.Fatalf("expected auto replay gate pass with no_memory=0, got %+v", rec)
+	}
+}

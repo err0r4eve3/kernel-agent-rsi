@@ -583,3 +583,34 @@ func TestMCPKBAutoDiscoveryFromEnvInEmptyCwd(t *testing.T) {
 		t.Fatalf("expected context_pack to include FlashMLA KB hit via KARSI_KB_DIR: %s", lines[1])
 	}
 }
+
+func TestMCPHardwareToolsProvenanceAndGet(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	st, err := memory.Open(t.TempDir(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := &Server{
+		Verifier:    c,
+		Memory:      st,
+		HardwareDir: filepath.Join(repoRoot(t), "hardware", "profiles"),
+	}
+	badRes := srv.callTool("hw_record", json.RawMessage(`{"profile_id":"p-mcp","kind":"metric","key":"ceiling.copy_bandwidth_gbps","value":900,"status":"verified"}`))
+	if badRes["isError"] != true {
+		t.Fatalf("expected hw_record without evidence to return isError=true, got %+v", badRes)
+	}
+	goodRes := srv.callTool("hw_record", json.RawMessage(`{"profile_id":"p-mcp","kind":"metric","key":"ceiling.copy_bandwidth_gbps","value":912.5,"unit":"GB/s","status":"verified","raw_evidence":"bw=912.5"}`))
+	if goodRes["isError"] != false {
+		t.Fatalf("expected hw_record with raw_evidence to succeed, got %+v", goodRes)
+	}
+	getRes := srv.callTool("hw_get", json.RawMessage(`{"profile_id":"rx7900xtx-gfx1100"}`))
+	if getRes["isError"] != false {
+		t.Fatalf("expected hw_get public seed to succeed, got %+v", getRes)
+	}
+}

@@ -38,6 +38,7 @@ func kernelSource(latency int, extra string) string {
 type campaignFixture struct {
 	t                                *testing.T
 	bin, dir, root, spec, cfg, judge string
+	verify                           string
 }
 
 func newCampaignFixture(t *testing.T) *campaignFixture {
@@ -54,6 +55,12 @@ func newCampaignFixture(t *testing.T) *campaignFixture {
 	})
 	if out, err := exec.Command("go", "build", "-o", f.bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
+	}
+	// The CLI runs outside the repository, where it cannot find the verifier by itself.
+	if os.Getenv("KARSI_VERIFY_BIN") == "" {
+		if f.verify, err = filepath.Abs("../../target/release/karsi-verify"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.judge = f.write("harness.sh", harnessScript)
 	spec, err := json.Marshal(adapter.CmdAdapterSpec{
@@ -87,6 +94,9 @@ func (f *campaignFixture) command(args ...string) *exec.Cmd {
 		if !strings.Contains(kv, "API_KEY") && !strings.HasPrefix(kv, "KARSI_LLM") && !strings.HasPrefix(kv, "KARSI_MEMORY") {
 			cmd.Env = append(cmd.Env, kv)
 		}
+	}
+	if f.verify != "" {
+		cmd.Env = append(cmd.Env, "KARSI_VERIFY_BIN="+f.verify)
 	}
 	// A real campaign on this machine must not hold up the tests.
 	cmd.Env = append(cmd.Env, "KARSI_GPU_LOCK_DIR="+filepath.Join(f.dir, "gpu-locks"))

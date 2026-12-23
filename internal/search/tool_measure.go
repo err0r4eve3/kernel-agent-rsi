@@ -266,8 +266,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	for _, cid := range r.cfg.Cases {
 		all = all && covered[cid]
 	}
+	subset := len(cases) < len(r.cfg.Cases) // what the call asked for; all_cases also needs a pass and a baseline
 	res := map[string]any{
-		"passed": passed, "all_cases": all, "subset_only": !all,
+		"passed": passed, "all_cases": all, "subset_only": subset,
 		"gate": map[string]any{"all_correct": passed, "cases_passed": correct, "cases_total": len(cases)},
 	}
 	objective := 0.0
@@ -277,7 +278,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["objective"], res["objective_speedup"] = objectiveName(r.cfg.ObjectiveMode), objective
 		res["geomean_speedup"] = round3(math.Exp(logSum / float64(len(summary))))
 		res["min_speedup"] = round3(minSpeedup)
-		res["speedups"] = strings.Join(speedups, " ")
+		res["speedups"] = trimMax(strings.Join(speedups, " "), 400)
 	}
 	switch {
 	case compileErr:
@@ -294,7 +295,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	default:
 		res["verdict"], res["diag_hint"] = "PASS_SLOWER", "Correct, but no faster than the baseline; profile it or try a structural change."
 	}
-	if passed && !all {
+	if passed && subset {
 		res["note"] = fmt.Sprintf("speedups cover %d of %d cases; run quick_eval without `cases` before you submit", len(covered), len(r.cfg.Cases))
 	}
 	slices.SortStableFunc(receipts, func(a, b caseReceipt) int { // failures first, then the slowest

@@ -49,7 +49,7 @@ func TestQuickEvalReportExplainsEveryFailedCase(t *testing.T) {
 		missing: map[int]string{3: "adapter timed out"},
 	}, map[int]float64{1: 100})
 	errs := strings.Join(res["errors"].([]string), "\n")
-	if res["passed"] != false || res["subset_only"] != true || len(res["worst_cases"].([]caseReceipt)) != 3 {
+	if res["passed"] != false || res["subset_only"] != false || res["all_cases"] != false || res["note"] != nil || len(res["worst_cases"].([]caseReceipt)) != 3 {
 		t.Fatalf("report: %v", res)
 	}
 	for _, want := range []string{"cases [2]: Traceback:\n", "NameError: head_dim", "cases [3]: adapter timed out"} {

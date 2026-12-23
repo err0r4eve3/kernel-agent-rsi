@@ -13,7 +13,7 @@ import (
 
 // recordCandidate stores the scored candidate in the archive, store, bandit, and cost log.
 func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
-	valid := c.rep.Passed
+	valid := c.improvedParent
 	speedupRatio := 1.0
 	if valid && c.gainPct < 100.0 {
 		speedupRatio = 100.0 / (100.0 - c.gainPct)
@@ -51,6 +51,14 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		if _, exists := r.baselineUs[cid]; !exists && bu > 0 {
 			r.baselineUs[cid] = bu
 		}
+		if root := r.arch.byID["root"]; root != nil && bu > 0 {
+			if root.CaseLatenciesUs == nil {
+				root.CaseLatenciesUs = make(map[int]float64)
+			}
+			if root.CaseLatenciesUs[cid] <= 0 {
+				root.CaseLatenciesUs[cid] = bu
+			}
+		}
 	}
 	anomalyAudit := false
 	for _, v := range c.rep.Verdicts {
@@ -79,6 +87,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		SourceHash:      hashContent(c.src),
 		Verdict:         c.verdict,
 		SpeedupPct:      c.gainPct,
+		ParentDeltaPct:  c.parentDeltaPct,
 		CaseLatenciesUs: c.caseLats,
 		CaseVerdicts:    c.caseVerds,
 		FeatureX:        c.featX,
@@ -97,7 +106,8 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	}
 	r.storeNodeLocked(ctx, candRec, len(c.src))
 	r.updateStagingLocked(c)
-	r.bandit.Observe(c.fam, c.gainPct, valid && c.gainPct > 0)
+	r.arch.PruneExpiredStaged()
+	r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)
 	r.saveSearchStateLocked()
 	r.mu.Unlock()
 
@@ -149,10 +159,9 @@ func (r *optimizeRun) libEffPct(caseLats map[int]float64) float64 {
 
 // updateStagingLocked promotes a staged parent on a gain, or keeps a near-miss alive for a follow-up step.
 func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
-	valid := c.rep.Passed
-	if valid && c.gainPct > 0 && r.arch.PromoteStagedParent(c.snap.parentID) {
+	if c.improvedParent && c.parentDeltaPct > 0 && r.arch.PromoteStagedParent(c.snap.parentID) {
 		r.sum.Telemetry.StagedPromotions++
-	} else if !valid && c.stagingTTL > 0 && isStageableVerdict(c.verdict) {
+	} else if !c.improvedParent && c.stagingTTL > 0 && isStageableVerdict(c.verdict) {
 		maxReg := r.cfg.MaxStagingRegressionPct
 		if maxReg <= 0 {
 			maxReg = 10.0

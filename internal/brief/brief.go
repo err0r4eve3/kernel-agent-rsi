@@ -9,7 +9,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 )
 
-const DefaultMaxBytes = 3600
+const DefaultMaxBytes = 12000
 
 // PortfolioView summarizes current archive performance without creating package cycles.
 type PortfolioView struct {
@@ -48,6 +48,8 @@ type Config struct {
 	SkipKB bool
 	// SkipBaselineProfile omits duplicating static baseline profile lines already in StaticPrefix.
 	SkipBaselineProfile bool
+	// ToolLoopMode switches the brief from rigid JSON single-variable edits to advisory native tool-loop guidance.
+	ToolLoopMode bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -80,29 +82,40 @@ func Build(cfg Config) (Report, error) {
 	var coreSections []string
 	if cfg.Directive != nil {
 		var sb strings.Builder
-		sb.WriteString("## Next Action\n")
-		sb.WriteString(fmt.Sprintf("- parent: `%s` | family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
-		if len(cfg.Directive.TargetCases) > 0 {
-			sb.WriteString(fmt.Sprintf(" | target_cases: %v", cfg.Directive.TargetCases))
+		if cfg.ToolLoopMode {
+			sb.WriteString("## Suggested Starting Direction (Optional — free to choose any better optimization or rewrite the full kernel)\n")
+			sb.WriteString(fmt.Sprintf("- parent: `%s` | suggested_family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
+			if len(cfg.Directive.TargetCases) > 0 {
+				sb.WriteString(fmt.Sprintf(" | suggested_focus_cases: %v", cfg.Directive.TargetCases))
+			}
+			sb.WriteByte('\n')
+		} else {
+			sb.WriteString("## Next Action\n")
+			sb.WriteString(fmt.Sprintf("- parent: `%s` | family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
+			if len(cfg.Directive.TargetCases) > 0 {
+				sb.WriteString(fmt.Sprintf(" | target_cases: %v", cfg.Directive.TargetCases))
+			}
+			sb.WriteByte('\n')
 		}
-		sb.WriteByte('\n')
 		if cfg.Directive.Rationale != "" {
-			sb.WriteString("- rationale: " + oneLine(cfg.Directive.Rationale, 180) + "\n")
+			sb.WriteString("- rationale: " + oneLine(cfg.Directive.Rationale, 360) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
 
-	var proto strings.Builder
-	proto.WriteString("## Reply Format (JSON only, minimal diff)\n")
-	proto.WriteString("Emit `{hypothesis, family, target_cases, edits:[{search,replace}], param_overrides:{K:V}}`")
-	if cfg.AllowTuneSpace {
-		proto.WriteString(" or add `tune_space:{params:{K:[v1,v2]},strategy:\"coordinate\",max_trials:8}` (zero extra LLM turns!)")
+	if !cfg.ToolLoopMode {
+		var proto strings.Builder
+		proto.WriteString("## Reply Format (JSON only, minimal diff)\n")
+		proto.WriteString("Emit `{hypothesis, family, target_cases, edits:[{search,replace}], param_overrides:{K:V}}`")
+		if cfg.AllowTuneSpace {
+			proto.WriteString(" or add `tune_space:{params:{K:[v1,v2]},strategy:\"coordinate\",max_trials:8}` (zero extra LLM turns!)")
+		}
+		if cfg.AllowBatch > 1 {
+			proto.WriteString(fmt.Sprintf(". You may batch up to %d independent proposals via `{proposals:[...]}`, keeping each single-variable.", cfg.AllowBatch))
+		}
+		proto.WriteByte('\n')
+		coreSections = append(coreSections, proto.String())
 	}
-	if cfg.AllowBatch > 1 {
-		proto.WriteString(fmt.Sprintf(". You may batch up to %d independent proposals via `{proposals:[...]}`, keeping each single-variable.", cfg.AllowBatch))
-	}
-	proto.WriteByte('\n')
-	coreSections = append(coreSections, proto.String())
 
 	if cfg.Portfolio != nil && cfg.Portfolio.PortfolioTotalUs > 0 {
 		var sb strings.Builder
@@ -122,15 +135,15 @@ func Build(cfg Config) (Report, error) {
 			// Static profile text plus the last candidate's per-case outcome and profile.
 			for _, ln := range strings.Split(cfg.ProfileSummary, "\n") {
 				if strings.TrimSpace(ln) != "" {
-					sb.WriteString("- " + oneLine(ln, 700) + "\n")
+					sb.WriteString("- " + oneLine(ln, 1400) + "\n")
 				}
 			}
 		}
 		for i, hl := range cfg.HeadroomLines {
-			if i >= 4 {
+			if i >= 6 {
 				break
 			}
-			sb.WriteString("- " + oneLine(hl, 160) + "\n")
+			sb.WriteString("- " + oneLine(hl, 320) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -139,10 +152,10 @@ func Build(cfg Config) (Report, error) {
 		var sb strings.Builder
 		sb.WriteString("## Last Eval Diagnostics\n")
 		if cfg.ResourceDiffSummary != "" {
-			sb.WriteString("- resources: " + oneLine(cfg.ResourceDiffSummary, 220) + "\n")
+			sb.WriteString("- resources: " + oneLine(cfg.ResourceDiffSummary, 600) + "\n")
 		}
 		if cfg.NumericalDiagSummary != "" {
-			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 260) + "\n")
+			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 600) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -203,33 +216,33 @@ func Build(cfg Config) (Report, error) {
 		var sb strings.Builder
 		sb.WriteString("## Recent Failures (Isolated)\n")
 		for i, fd := range cfg.FailureDigests {
-			if i >= 3 {
+			if i >= 5 {
 				break
 			}
-			sb.WriteString("- " + oneLine(fd, 180) + "\n")
+			sb.WriteString("- " + oneLine(fd, 400) + "\n")
 		}
 		optionalSections = append(optionalSections, sb.String())
 	}
 
 	if cfg.MemoryStore != nil && searchQuery != "" {
-		if hits, err := cfg.MemoryStore.Recall(searchQuery, 3); err == nil && len(hits) > 0 {
+		if hits, err := cfg.MemoryStore.Recall(searchQuery, 4); err == nil && len(hits) > 0 {
 			rep.MemoryHits = len(hits)
 			var sb strings.Builder
 			sb.WriteString("## Provenance Memory\n")
 			for _, h := range hits {
-				sb.WriteString(fmt.Sprintf("- [%s] %s: %s\n", h.ID, oneLine(h.Title, 60), oneLine(h.Snippet, 140)))
+				sb.WriteString(fmt.Sprintf("- [%s] %s: %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 400)))
 			}
 			optionalSections = append(optionalSections, sb.String())
 		}
 	}
 
 	if cfg.KBStore != nil && !cfg.SkipKB && searchQuery != "" {
-		if hits := cfg.KBStore.Search(searchQuery, 3); len(hits) > 0 {
+		if hits := cfg.KBStore.Search(searchQuery, 4); len(hits) > 0 {
 			rep.KBHits = len(hits)
 			var sb strings.Builder
 			sb.WriteString("## Reference Patterns (KB)\n")
 			for _, h := range hits {
-				sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 60), oneLine(h.Snippet, 160)))
+				sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 1400)))
 			}
 			optionalSections = append(optionalSections, sb.String())
 		}
@@ -301,12 +314,6 @@ func oneLine(s string, maxRunes int) string {
 	return flat
 }
 
-// BuildStaticPrefix constructs a deterministic, byte-capped static prefix of top KB cards
-// and immutable protocol guidance suitable for vLLM/SGLang Automatic Prefix Caching (APC).
-func BuildStaticPrefix(kbStore *kb.Store, query string, maxBytes int) string {
-	return BuildStaticPrefixWithProfile(kbStore, query, "", maxBytes)
-}
-
 // BuildStaticPrefixWithProfile builds an APC-stable static prefix containing immutable rules,
 // optional baseline profile facts (constant across the whole run), and top KB cards.
 func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile string, maxBytes int) string {
@@ -356,52 +363,72 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 	return out
 }
 
-// BuildImmutablePrefix packs all campaign-constant facts (rules, compact JSON protocol,
-// ArchSpec summary, analytical headroom, baseline profile, and top static KB cards) ONCE
-// into the system message so append-only PrefixSession deltas never repeat them.
-func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile string, headroomLines []string, maxBytes int) string {
-	return BuildImmutablePrefixWithQuery(kbStore, archSpecSummary, baselineProfile, "", headroomLines, maxBytes)
+// ImmutablePrefixOptions configures BuildImmutablePrefixWithOptions.
+type ImmutablePrefixOptions struct {
+	ArchSpecSummary string
+	BaselineProfile string
+	KBQuery         string
+	HeadroomLines   []string
+	ExcludeBackends []string
+	PreferBackends  []string
+	MaxBytes        int
+	MaxKBHits       int
+	MaxSnippetRunes int
+	ToolLoopMode    bool
 }
 
-// BuildImmutablePrefixWithQuery behaves like BuildImmutablePrefix but uses kbQuery (when non-empty)
-// to match operator-specific hardware and kernel-zoo cards in the immutable prefix.
-func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineProfile, kbQuery string, headroomLines []string, maxBytes int) string {
+// BuildImmutablePrefixWithOptions builds the immutable prefix with backend filtering and full KB snippets.
+func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOptions) string {
+	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
-		maxBytes = 2400
+		maxBytes = 8192
+	}
+	maxKBHits := opts.MaxKBHits
+	if maxKBHits <= 0 {
+		maxKBHits = 4
+	}
+	maxSnippet := opts.MaxSnippetRunes
+	if maxSnippet <= 0 {
+		maxSnippet = 1400
 	}
 	var sb strings.Builder
 	sb.WriteString("## Immutable Rules\n")
-	sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
-	sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
-	sb.WriteString("- Keep reasoning brief and focused on the single bottleneck being changed.\n")
-	sb.WriteString("\n## Compact JSON Protocol\n")
-	sb.WriteString("- Execute: `{\"hypothesis\":\"...\",\"family\":\"...\",\"target_cases\":[...],\"edits\":[{\"search\":\"...\",\"replace\":\"...\"}],\"param_overrides\":{\"K\":\"V\"},\"tune_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4}}` (or `{\"proposals\":[...]}`).\n")
-	sb.WriteString("- Plan: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"...\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
-	if as := strings.TrimSpace(archSpecSummary); as != "" {
-		sb.WriteString("\n## Target ArchSpec (constant)\n")
-		sb.WriteString("- " + oneLine(as, 300) + "\n")
+	if opts.ToolLoopMode {
+		sb.WriteString("- Never weaken correctness, numerical tolerance, or protected timing/harness checks.\n")
+		sb.WriteString("- Use the provided tools iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks.\n")
+	} else {
+		sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
+		sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
+		sb.WriteString("- Keep reasoning focused on the bottleneck and concrete GPU measurements.\n")
+		sb.WriteString("\n## Compact JSON Protocol\n")
+		sb.WriteString("- Execute: `{\"hypothesis\":\"...\",\"family\":\"...\",\"target_cases\":[...],\"edits\":[{\"search\":\"...\",\"replace\":\"...\"}],\"param_overrides\":{\"K\":\"V\"},\"tune_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4}}` (or `{\"proposals\":[...]}`).\n")
+		sb.WriteString("- Plan: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"...\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
 	}
-	if len(headroomLines) > 0 {
+	if as := strings.TrimSpace(opts.ArchSpecSummary); as != "" {
+		sb.WriteString("\n## Target ArchSpec (constant)\n")
+		sb.WriteString("- " + oneLine(as, 400) + "\n")
+	}
+	if len(opts.HeadroomLines) > 0 {
 		sb.WriteString("\n## Analytical Headroom (constant)\n")
-		for i, hl := range headroomLines {
+		for i, hl := range opts.HeadroomLines {
 			if i >= 6 {
 				break
 			}
-			line := "- " + oneLine(hl, 160) + "\n"
+			line := "- " + oneLine(hl, 320) + "\n"
 			if sb.Len()+len(line) > maxBytes {
 				break
 			}
 			sb.WriteString(line)
 		}
 	}
-	if bp := strings.TrimSpace(baselineProfile); bp != "" {
+	if bp := strings.TrimSpace(opts.BaselineProfile); bp != "" {
 		sb.WriteString("\n## Baseline Profile (constant)\n")
 		for _, ln := range strings.Split(bp, "\n") {
 			ln = strings.TrimSpace(ln)
 			if ln == "" {
 				continue
 			}
-			line := "- " + oneLine(ln, 400) + "\n"
+			line := "- " + oneLine(ln, 1200) + "\n"
 			if sb.Len()+len(line) > maxBytes {
 				break
 			}
@@ -409,19 +436,28 @@ func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineP
 		}
 	}
 	if kbStore != nil {
-		q := strings.TrimSpace(kbQuery)
+		q := strings.TrimSpace(opts.KBQuery)
 		if q == "" {
-			q = strings.TrimSpace(baselineProfile)
+			q = strings.TrimSpace(opts.BaselineProfile)
 		}
 		if q == "" {
 			q = "flash_mla attention occupancy register coalescing"
 		}
-		hits := kbStore.Search(q, 3)
+		hits := kbStore.SearchWithOptions(q, kb.SearchOptions{
+			Limit:           maxKBHits,
+			MaxSnippetRunes: maxSnippet,
+			ExcludeBackends: opts.ExcludeBackends,
+			PreferBackends:  opts.PreferBackends,
+		})
 		if len(hits) > 0 {
 			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
 			for _, h := range hits {
-				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 260))
+				line := fmt.Sprintf("- %s (%s):\n%s\n", h.ID, h.Backend, h.Snippet)
 				if sb.Len()+len(line) > maxBytes {
+					rem := maxBytes - sb.Len()
+					if rem > 200 {
+						sb.WriteString(truncateUTF8(line, rem-4) + "...\n")
+					}
 					break
 				}
 				sb.WriteString(line)

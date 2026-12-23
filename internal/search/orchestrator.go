@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
@@ -37,6 +38,7 @@ type optimizeRun struct {
 	preflightIDs []string
 	sched        *scheduler.Scheduler
 	campaignID   string
+	evolvedRules []harness.VerifierRule
 
 	headroomUs    map[int]float64
 	headroomLines []string
@@ -230,7 +232,11 @@ func (r *optimizeRun) tuneConfig(ctx context.Context, templatePath string, space
 		T1Resident:      r.cfg.T1Resident,
 		Verifier:        r.cfg.Verifier,
 		MemoryStore:     r.cfg.MemoryStore,
+		Store:           r.cfg.Store,
+		StudyID:         r.campaignID + "-" + outName,
 		ArchSpec:        r.cfg.ArchSpec,
+		EvolvedRules:    r.evolvedRules,
+		ObjectiveMode:   r.cfg.ObjectiveMode,
 		MultiFidelity:   true,
 		PromoteTopK:     maxInt(1, r.cfg.PromoteTopK),
 		CacheFile:       r.cacheFile,
@@ -257,9 +263,12 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		Cases:                   r.cfg.Cases,
 		Adapter:                 r.cfg.Adapter,
 		T1Resident:              r.cfg.T1Resident,
+		ResidentT2:              r.cfg.SearchResidentT2,
+		ObjectiveMode:           r.cfg.ObjectiveMode,
 		Verifier:                r.cfg.Verifier,
 		MemoryStore:             r.cfg.MemoryStore,
 		ArchSpec:                r.cfg.ArchSpec,
+		EvolvedRules:            r.evolvedRules,
 		EpisodeID:               "opt-" + id,
 		Family:                  family,
 		CacheFile:               r.cacheFile,

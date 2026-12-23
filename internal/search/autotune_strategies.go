@@ -5,7 +5,63 @@ import (
 	"maps"
 	"math"
 	"sync"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 )
+
+// sweepEagle searches discrete/categorical knob spaces via derivative-free Eagle Strategy
+// (Halton warmup + firefly attraction) without requiring matrix inversion.
+func (t *tuner) sweepEagle() error {
+	keys := orderedParamKeys(t.cfg.Space.Params)
+	if len(keys) == 0 {
+		return nil
+	}
+	var specs []evo.ParamSpec
+	for _, k := range keys {
+		vals := t.cfg.Space.Params[k]
+		if len(vals) == 0 {
+			continue
+		}
+		specs = append(specs, evo.ParamSpec{
+			Name:       k,
+			Type:       evo.ParamCategorical,
+			Categories: append([]string(nil), vals...),
+		})
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+	space := evo.Space{Params: specs}
+	maxTrials := t.cfg.Space.MaxTrials
+	if maxTrials <= 0 {
+		maxTrials = min(16, maxInt(4, totalSpaceSize(t.cfg.Space)))
+	}
+	opt, err := evo.NewEagleOptimizer(space, evo.EagleConfig{
+		Seed:         t.cfg.Space.Seed,
+		WarmupTrials: min(4, maxTrials),
+	})
+	if err != nil {
+		return err
+	}
+	for i := 0; i < maxTrials; i++ {
+		trialID, parentFlyID, dna := opt.Suggest()
+		params := space.FlattenActive(dna)
+		tr, evalErr := t.eval(i, params, t.cfg.MultiFidelity, t.defaultDev)
+		if evalErr != nil {
+			return evalErr
+		}
+		t.record(tr)
+		opt.Update(trialID, parentFlyID, dna, tr.SpeedupPct, tr.Passed && !tr.Pruned)
+	}
+	if t.cfg.Store != nil {
+		studyID := t.cfg.StudyID
+		if studyID == "" {
+			studyID = "autotune-eagle"
+		}
+		_ = opt.SaveToStore(t.cfg.Ctx, t.cfg.Store, studyID)
+	}
+	return nil
+}
 
 // sweepCoordinate varies one parameter at a time and keeps the best value found so far.
 func (t *tuner) sweepCoordinate() error {

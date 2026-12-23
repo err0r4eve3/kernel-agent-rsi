@@ -18,14 +18,18 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
-	DefaultMaxToolTurns   = 3
-	DefaultMaxSourceBytes = 12000
+	DefaultMaxToolTurns   = 8
+	MaxAllowedToolTurns   = 16
+	DefaultMaxSourceBytes = 32000
 )
 
 // CanonicalSourceHash normalizes source code by stripping C/C++ comments (preserving
@@ -177,13 +181,22 @@ func extractBalancedJSON(s string) []string {
 
 // LoopConfig wires the L2 gateway client and L1 deterministic tools into the bounded proposal loop.
 type LoopConfig struct {
-	Client       *gateway.LLMClient
-	Registry     *tools.Registry
-	Verifier     *verify.Client
-	Policy       *verify.PreflightPolicy
-	ArchSpec     *verify.ArchSpec
-	MaxToolTurns int  // capped at 3
-	PreferTools  bool // use native OpenAI tools when backend supports them
+	Client          *gateway.LLMClient
+	Registry        *tools.Registry
+	Verifier        *verify.Client
+	KB              *kb.Store
+	Memory          *memory.Store
+	Policy          *verify.PreflightPolicy
+	ArchSpec        *verify.ArchSpec
+	EvolvedRules    []harness.VerifierRule
+	QuickEvalFn       func(ctx context.Context, source string, cases []int) (any, error)
+	ProfileKernelFn   func(ctx context.Context, source string, cases []int, backend string) (any, error)
+	AllowWholeFile    bool
+	MaxEdits          int
+	MaxReplaceBytes   int
+	ProtectedPatterns []string
+	MaxToolTurns      int  // default DefaultMaxToolTurns, capped at MaxAllowedToolTurns
+	PreferTools     bool // use native OpenAI tools when backend supports them
 }
 
 // LoopRequest defines one bounded synthesis/repair micro-loop invocation.
@@ -220,8 +233,9 @@ type LoopResult struct {
 	FailureReason  string                 `json:"failure_reason,omitempty"`
 }
 
-// RunProposalLoop runs a strictly bounded (<=3 turns) proposal micro-loop backed by
-// L1 lint_and_check_patch. Supports native tool calling and automatic bare SEARCH/REPLACE fallback.
+// RunProposalLoop runs a bounded proposal micro-loop backed by L1 tools.
+// In static-only mode it returns on the first passing lint_and_check_patch call.
+// When QuickEvalFn is wired, the agent may iterate lint -> quick_eval -> profile_kernel -> refine -> submit_candidate.
 func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (LoopResult, error) {
 	if cfg.Client == nil {
 		return LoopResult{}, fmt.Errorf("LoopConfig.Client is required")
@@ -230,8 +244,8 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxToolTurns
 	}
-	if maxTurns > DefaultMaxToolTurns {
-		maxTurns = DefaultMaxToolTurns
+	if maxTurns > MaxAllowedToolTurns {
+		maxTurns = MaxAllowedToolTurns
 	}
 	maxSrc := req.MaxSourceBytes
 	if maxSrc <= 0 {
@@ -255,16 +269,73 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		}
 	}
 
+	interactiveGPU := cfg.QuickEvalFn != nil
+	parentHash := CanonicalSourceHash(req.ParentSource)
+	allowWhole := cfg.AllowWholeFile
+	maxEdits := cfg.MaxEdits
+	maxReplace := cfg.MaxReplaceBytes
+	if interactiveGPU {
+		allowWhole = true
+		if maxEdits < 32 {
+			maxEdits = 32
+		}
+		if maxReplace < 65536 {
+			maxReplace = 65536
+		}
+	}
+	currentDraft := ""
+	bestEvalDraft := ""
+	bestEvalSpeedup := -1.0
+	submitted := false
+	submitHyp, submitFam := "", ""
+
 	tracker := &tools.SessionTracker{}
 	reg := cfg.Registry
 	if reg == nil {
+		wrappedEval := cfg.QuickEvalFn
+		if cfg.QuickEvalFn != nil {
+			origEval := cfg.QuickEvalFn
+			wrappedEval = func(ectx context.Context, src string, cases []int) (any, error) {
+				out, err := origEval(ectx, src, cases)
+				if err == nil && CanonicalSourceHash(src) != parentHash {
+					if m, ok := out.(map[string]any); ok {
+						if passed, _ := m["passed"].(bool); passed {
+							sp, _ := m["geomean_speedup"].(float64)
+							if bestEvalDraft == "" || sp > bestEvalSpeedup {
+								bestEvalDraft = src
+								bestEvalSpeedup = sp
+							}
+						}
+					}
+				}
+				return out, err
+			}
+		}
 		reg = tools.NewBuiltinRegistry(tools.BuiltinConfig{
-			Verifier: cfg.Verifier,
-			Policy:   cfg.Policy,
-			ArchSpec: cfg.ArchSpec,
+			Verifier:          cfg.Verifier,
+			KB:                cfg.KB,
+			Memory:            cfg.Memory,
+			Policy:            cfg.Policy,
+			ArchSpec:          cfg.ArchSpec,
+			EvolvedRules:      cfg.EvolvedRules,
+			AllowWholeFile:    allowWhole,
+			MaxEdits:          maxEdits,
+			MaxReplaceBytes:   maxReplace,
+			ProtectedPatterns: cfg.ProtectedPatterns,
+			QuickEvalFn:       wrappedEval,
+			ProfileKernelFn:   cfg.ProfileKernelFn,
+			OnSubmit: func(hyp, fam string) {
+				submitted = true
+				submitHyp = hyp
+				submitFam = fam
+			},
 			SourceProvider: func() tools.SourceSnapshot {
+				active := req.ParentSource
+				if currentDraft != "" {
+					active = currentDraft
+				}
 				return tools.SourceSnapshot{
-					ParentSource: req.ParentSource,
+					ParentSource: active,
 					BrokenSource: req.BrokenSource,
 					FilePath:     filePath,
 				}
@@ -282,7 +353,11 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		userPrompt = fmt.Sprintf("Propose a minimal fix against the source below.\n\n```cuda\n%s\n```", srcView)
 	}
 	if cfg.PreferTools {
-		userPrompt += "\n\nUse the `lint_and_check_patch` tool to validate your edits. If tools are unavailable, emit:\nfamily: <name>\nhypothesis: <short>\n<<<<<<< SEARCH\n<exact>\n=======\n<replacement>\n>>>>>>> REPLACE"
+		if interactiveGPU {
+			userPrompt += "\n\nUse the provided tools iteratively. Treat any suggested family/focus cases as optional hints: you may choose any better optimization direction, optimize for overall geomean speedup across all shapes, and either patch incrementally or rewrite the full kernel via `candidate_source` in `lint_and_check_patch`. Verify with `quick_eval` (lint and protected-region checks run automatically), inspect bottlenecks with `profile_kernel`, consult `kb_search`, and call `submit_candidate` when done."
+		} else {
+			userPrompt += "\n\nUse the `lint_and_check_patch` tool to validate your edits. If tools are unavailable, emit:\nfamily: <name>\nhypothesis: <short>\n<<<<<<< SEARCH\n<exact>\n=======\n<replacement>\n>>>>>>> REPLACE"
+		}
 	}
 
 	msgs := []gateway.Message{
@@ -292,7 +367,22 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 
 	var toolSpecs []map[string]any
 	if cfg.PreferTools {
-		if sliced {
+		if interactiveGPU {
+			names := []string{"lint_and_check_patch", "read_hashlines", "quick_eval", "submit_candidate"}
+			if cfg.ProfileKernelFn != nil {
+				names = append(names, "profile_kernel")
+			}
+			if cfg.KB != nil {
+				names = append(names, "kb_search")
+			}
+			if cfg.Memory != nil {
+				names = append(names, "closed_index")
+			}
+			if sliced {
+				names = append(names, "code_slice")
+			}
+			toolSpecs = reg.OpenAITools(names...)
+		} else if sliced {
 			toolSpecs = reg.OpenAITools("lint_and_check_patch", "code_slice")
 		} else {
 			toolSpecs = reg.OpenAITools("lint_and_check_patch")
@@ -300,7 +390,19 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 	}
 
 	res := LoopResult{RoleUsed: req.Role}
-	parentHash := CanonicalSourceHash(req.ParentSource)
+
+	finalizeDraft := func(src string) LoopResult {
+		h := CanonicalSourceHash(src)
+		res.PatchedSource = src
+		res.CanonicalHash = h
+		if h == parentHash || (req.SeenHashes != nil && req.SeenHashes[h]) {
+			res.IsNoopRevert = true
+			res.FailureReason = "patch reverts to already-seen canonical source"
+			return res
+		}
+		res.OK = true
+		return res
+	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		res.TurnsUsed = turn
@@ -325,32 +427,44 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		// Path A: native tool_calls.
 		if len(resp.ToolCalls) > 0 {
 			msgs = append(msgs, gateway.Message{
-				Role:      "assistant",
-				Content:   resp.Content,
-				ToolCalls: resp.ToolCalls,
+				Role:             "assistant",
+				Content:          resp.Content,
+				ReasoningContent: resp.Reasoning,
+				ToolCalls:        resp.ToolCalls,
 			})
 			for _, tc := range resp.ToolCalls {
 				res.ToolCallsUsed++
 				var args struct {
-					Hypothesis     string            `json:"hypothesis"`
-					Family         string            `json:"family"`
-					Edits          []patch.EditOp    `json:"edits"`
-					ParamOverrides map[string]string `json:"param_overrides"`
+					Hypothesis      string            `json:"hypothesis"`
+					Family          string            `json:"family"`
+					CandidateSource string            `json:"candidate_source"`
+					Edits           []patch.EditOp    `json:"edits"`
+					ParamOverrides  map[string]string `json:"param_overrides"`
 				}
 				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 				tr := reg.Dispatch(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 				if tc.Function.Name == "lint_and_check_patch" {
 					// If caller supplied a custom registry without tracker hook, run LintAndCheckPatch once to recover PatchedSource.
 					calls, _, last, edits, ovr := tracker.Snapshot()
-					if calls == 0 && len(args.Edits) > 0 {
+					if calls == 0 && (len(args.Edits) > 0 || strings.TrimSpace(args.CandidateSource) != "") {
+						active := req.ParentSource
+						if currentDraft != "" {
+							active = currentDraft
+						}
 						last = tools.LintAndCheckPatch(cfg.Verifier, tools.LintPatchRequest{
-							ParentSource:   req.ParentSource,
-							BrokenSource:   req.BrokenSource,
-							FilePath:       filePath,
-							Edits:          args.Edits,
-							ParamOverrides: args.ParamOverrides,
-							Policy:         cfg.Policy,
-							ArchSpec:       cfg.ArchSpec,
+							ParentSource:      active,
+							BrokenSource:      req.BrokenSource,
+							FilePath:          filePath,
+							CandidateSource:   args.CandidateSource,
+							Edits:             args.Edits,
+							ParamOverrides:    args.ParamOverrides,
+							AllowWholeFile:    allowWhole,
+							MaxEdits:          maxEdits,
+							MaxReplaceBytes:   maxReplace,
+							ProtectedPatterns: cfg.ProtectedPatterns,
+							Policy:            cfg.Policy,
+							ArchSpec:          cfg.ArchSpec,
+							EvolvedRules:      cfg.EvolvedRules,
 						})
 						edits = args.Edits
 						ovr = args.ParamOverrides
@@ -365,16 +479,25 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 					res.Edits = edits
 					res.ParamOverrides = ovr
 					if last.OK {
-						h := CanonicalSourceHash(last.PatchedSource)
-						res.PatchedSource = last.PatchedSource
-						res.CanonicalHash = h
-						if h == parentHash || (req.SeenHashes != nil && req.SeenHashes[h]) {
-							res.IsNoopRevert = true
-							res.FailureReason = "patch reverts to already-seen canonical source"
-							return res, nil
+						if interactiveGPU {
+							currentDraft = last.PatchedSource
+						} else {
+							return finalizeDraft(last.PatchedSource), nil
 						}
-						res.OK = true
-						return res, nil
+					}
+				}
+				if tc.Function.Name == "submit_candidate" && submitted {
+					if submitHyp != "" {
+						res.Hypothesis = submitHyp
+					}
+					if submitFam != "" {
+						res.Family = submitFam
+					}
+					if bestEvalDraft != "" {
+						return finalizeDraft(bestEvalDraft), nil
+					}
+					if currentDraft != "" {
+						return finalizeDraft(currentDraft), nil
 					}
 				}
 				msgs = append(msgs, gateway.Message{
@@ -389,6 +512,13 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		// Path B: bare SEARCH/REPLACE or JSON text fallback.
 		hyp, fam, edits, ovr, parsed := ParseBareProposal(resp.Content)
 		if !parsed {
+			if interactiveGPU && (bestEvalDraft != "" || currentDraft != "") {
+				chosen := bestEvalDraft
+				if chosen == "" {
+					chosen = currentDraft
+				}
+				return finalizeDraft(chosen), nil
+			}
 			msgs = append(msgs,
 				gateway.Message{Role: "assistant", Content: resp.Content},
 				gateway.Message{Role: "user", Content: "Could not parse edits. Call `lint_and_check_patch` or emit a bare `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` block."},
@@ -396,14 +526,19 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 			res.FailureReason = "unparseable proposal output"
 			continue
 		}
+		active := req.ParentSource
+		if currentDraft != "" {
+			active = currentDraft
+		}
 		lr := tools.LintAndCheckPatch(cfg.Verifier, tools.LintPatchRequest{
-			ParentSource:   req.ParentSource,
+			ParentSource:   active,
 			BrokenSource:   req.BrokenSource,
 			FilePath:       filePath,
 			Edits:          edits,
 			ParamOverrides: ovr,
 			Policy:         cfg.Policy,
 			ArchSpec:       cfg.ArchSpec,
+			EvolvedRules:   cfg.EvolvedRules,
 		})
 		res.LintResult = lr
 		res.Hypothesis = hyp
@@ -411,16 +546,15 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		res.Edits = edits
 		res.ParamOverrides = ovr
 		if lr.OK {
-			h := CanonicalSourceHash(lr.PatchedSource)
-			res.PatchedSource = lr.PatchedSource
-			res.CanonicalHash = h
-			if h == parentHash || (req.SeenHashes != nil && req.SeenHashes[h]) {
-				res.IsNoopRevert = true
-				res.FailureReason = "patch reverts to already-seen canonical source"
-				return res, nil
+			if interactiveGPU {
+				currentDraft = lr.PatchedSource
+				msgs = append(msgs,
+					gateway.Message{Role: "assistant", Content: resp.Content},
+					gateway.Message{Role: "user", Content: "Edits passed lint. Now call `quick_eval` to benchmark or `submit_candidate` to finish."},
+				)
+				continue
 			}
-			res.OK = true
-			return res, nil
+			return finalizeDraft(lr.PatchedSource), nil
 		}
 		summaryBytes, _ := json.Marshal(lr.ToolSummary())
 		msgs = append(msgs,
@@ -428,6 +562,13 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 			gateway.Message{Role: "user", Content: "Patch failed static verification:\n" + string(summaryBytes) + "\nFix the exact errors and resubmit minimal edits."},
 		)
 		res.FailureReason = "lint_and_check_patch failed"
+	}
+	if interactiveGPU && (bestEvalDraft != "" || currentDraft != "") {
+		chosen := bestEvalDraft
+		if chosen == "" {
+			chosen = currentDraft
+		}
+		return finalizeDraft(chosen), nil
 	}
 	if res.FailureReason == "" {
 		res.FailureReason = fmt.Sprintf("exhausted %d tool turns without passing lint", maxTurns)

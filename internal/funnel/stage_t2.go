@@ -28,12 +28,15 @@ func BalancedOrderOffset(procs, offset int) []int {
 	return out
 }
 
-// benchmarkT2 is the fresh process-isolated ABBA/BAAB paired benchmark (no cached baseline).
+// benchmarkT2 runs paired T2 timing. Search phase may opt into ResidentT2 when T1Resident
+// is set; confirmChampion always disables ResidentT2 so final confirmation is fresh-process isolated.
 func (s *screenRun) benchmarkT2() (bool, error) {
 	cfg := &s.cfg
 	s.planT2()
 	measure := s.pairedPerCase
-	if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+	if cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0 {
+		measure = s.pairedResidentMultiCase
+	} else if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
 		measure = s.pairedMultiCase
 	}
 	if err := measure(); err != nil {
@@ -62,7 +65,7 @@ func (s *screenRun) planT2() {
 	effectiveProcs := cfg.PairedProcs
 	fastPathHuge := false
 	if cfg.AdaptiveT2 && !s.t1Rejected && len(rep.T1Summary) > 0 {
-		t1Gain := weightedT1GainPct(rep.T1Summary, cfg.CaseWeights)
+		t1Gain := WeightedT1GainPctWithMode(rep.T1Summary, cfg.CaseWeights, cfg.ObjectiveMode)
 		if math.Abs(t1Gain) < 2.0 && effectiveProcs < 8 {
 			effectiveProcs = 8
 			rep.PromotionStats.T2AdaptiveEscalated = true
@@ -137,6 +140,86 @@ func (s *screenRun) buildRows() {
 	for _, p := range s.paired {
 		s.rows = append(s.rows, p.row(&s.cfg, s.schedule))
 	}
+}
+
+func (s *screenRun) pairedResidentMultiCase() error {
+	cfg, rep := &s.cfg, &s.rep
+	sources := s.sources()
+	var pre [2]map[int]adapter.MeasureResult
+	for side := 0; side < 2; side++ {
+		rep.AdapterCalls++
+		mres, err := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  sources[side],
+			Cases:       cfg.Cases,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed,
+			Samples:     2,
+			TimingMode:  cfg.TimingMode,
+			FlushBytes:  cfg.FlushBytes,
+			Monitor:     cfg.Monitor,
+			CacheRoot:   s.cacheRoot,
+		})
+		if err != nil {
+			// Seamless fallback to fresh-process isolated T2 if resident worker fails or lacks MeasureMulti.
+			s.paired = nil
+			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+				return s.pairedMultiCase()
+			}
+			return s.pairedPerCase()
+		}
+		if side == 0 {
+			for i := 0; err == nil && i < len(cfg.Cases); i++ {
+				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			}
+			if err != nil {
+				return s.controlCall(err)
+			}
+		}
+		pre[side] = mres
+	}
+	for _, caseID := range cfg.Cases {
+		s.paired = append(s.paired, &pairedCase{
+			caseID: caseID,
+			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
+		})
+	}
+	return s.timeResidentMultiCase(s.schedule)
+}
+
+func (s *screenRun) timeResidentMultiCase(schedule []int) error {
+	cfg := &s.cfg
+	sources := s.sources()
+	for _, side := range schedule {
+		s.rep.AdapterCalls++
+		mres, err := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  sources[side],
+			Cases:       cfg.Cases,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed,
+			Samples:     cfg.PairedSamples,
+			TimingMode:  cfg.TimingMode,
+			FlushBytes:  cfg.FlushBytes,
+			Monitor:     cfg.Monitor,
+			CacheRoot:   s.cacheRoot,
+		})
+		if side == 0 {
+			err = s.controlCall(err)
+			for i := 0; err == nil && i < len(cfg.Cases); i++ {
+				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			}
+		}
+		if err != nil {
+			return err
+		}
+		for _, p := range s.paired {
+			p.runs[side] = append(p.runs[side], mres[p.caseID])
+		}
+	}
+	return nil
 }
 
 func (s *screenRun) pairedMultiCase() error {

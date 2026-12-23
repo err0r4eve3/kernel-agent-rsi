@@ -248,17 +248,52 @@ func tokenize(s string) []string {
 	return toks
 }
 
+// SearchOptions controls BM25 ranking, backend filtering, and snippet extraction.
+type SearchOptions struct {
+	Limit           int
+	MaxSnippetRunes int
+	ExcludeBackends []string
+	PreferBackends  []string
+}
+
+const DefaultSnippetRunes = 1600
+
 // Search ranks KB cards with BM25 (k1=1.2, b=0.75) and returns up to limit hits.
 func (s *Store) Search(query string, limit int) []SearchHit {
+	return s.SearchWithOptions(query, SearchOptions{Limit: limit, MaxSnippetRunes: DefaultSnippetRunes})
+}
+
+func cardMatchesBackend(c Card, backend string) bool {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	if b == "" {
+		return false
+	}
+	cb := strings.ToLower(strings.TrimSpace(c.Backend))
+	id := strings.ToLower(strings.TrimSpace(c.ID))
+	return cb == b || strings.HasPrefix(id, b+"-") || strings.HasPrefix(id, b+"_")
+}
+
+// SearchWithOptions ranks KB cards with BM25, filters out excluded backends (unless explicitly
+// named in the query), boosts preferred backends, and extracts query-relevant paragraphs.
+func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit {
 	if s == nil || len(s.Cards) == 0 {
 		return nil
 	}
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 5
+	}
+	maxRunes := opts.MaxSnippetRunes
+	if maxRunes <= 0 {
+		maxRunes = DefaultSnippetRunes
 	}
 	qtoks := tokenize(query)
 	if len(qtoks) == 0 {
 		return nil
+	}
+	qset := make(map[string]bool, len(qtoks))
+	for _, qt := range qtoks {
+		qset[qt] = true
 	}
 	n := float64(len(s.Cards))
 	k1 := 1.2
@@ -270,6 +305,17 @@ func (s *Store) Search(query string, limit int) []SearchHit {
 
 	var hits []SearchHit
 	for i, c := range s.Cards {
+		excluded := false
+		for _, eb := range opts.ExcludeBackends {
+			ebl := strings.ToLower(strings.TrimSpace(eb))
+			if ebl != "" && !qset[ebl] && cardMatchesBackend(c, ebl) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
 		score := 0.0
 		seen := make(map[string]bool)
 		for _, qt := range qtoks {
@@ -287,13 +333,19 @@ func (s *Store) Search(query string, limit int) []SearchHit {
 			score += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*dl/avgDL))
 		}
 		if score > 0 {
+			for _, pb := range opts.PreferBackends {
+				if cardMatchesBackend(c, pb) {
+					score *= 1.35
+					break
+				}
+			}
 			hits = append(hits, SearchHit{
 				ID:      c.ID,
 				Title:   c.Title,
 				Tags:    c.Tags,
 				Backend: c.Backend,
 				Score:   score,
-				Snippet: compactSnippet(c.Content, 240),
+				Snippet: extractRelevantSnippet(c.Content, qtoks, maxRunes),
 				Path:    c.Path,
 			})
 		}
@@ -322,11 +374,83 @@ func (s *Store) List() []SearchHit {
 			Title:   c.Title,
 			Tags:    c.Tags,
 			Backend: c.Backend,
-			Snippet: compactSnippet(c.Content, 140),
+			Snippet: compactSnippet(c.Content, 240),
 			Path:    c.Path,
 		})
 	}
 	return out
+}
+
+func extractRelevantSnippet(text string, qtoks []string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if len([]rune(trimmed)) <= maxRunes {
+		return trimmed
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= 1 {
+		return compactSnippet(trimmed, maxRunes)
+	}
+	qset := make(map[string]bool, len(qtoks))
+	for _, qt := range qtoks {
+		qset[qt] = true
+	}
+	type scoredLine struct {
+		idx   int
+		text  string
+		score int
+	}
+	var heading string
+	var candidates []scoredLine
+	for i, ln := range lines {
+		lnTrim := strings.TrimSpace(ln)
+		if lnTrim == "" {
+			continue
+		}
+		if heading == "" && strings.HasPrefix(lnTrim, "#") {
+			heading = lnTrim
+			continue
+		}
+		sc := 0
+		for _, tok := range tokenize(lnTrim) {
+			if qset[tok] {
+				sc++
+			}
+		}
+		candidates = append(candidates, scoredLine{idx: i, text: lnTrim, score: sc})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].idx < candidates[j].idx
+	})
+	chosen := make(map[int]string)
+	used := 0
+	if heading != "" {
+		used = len([]rune(heading)) + 1
+	}
+	for _, c := range candidates {
+		need := len([]rune(c.text)) + 1
+		if used+need > maxRunes {
+			continue
+		}
+		chosen[c.idx] = c.text
+		used += need
+	}
+	if len(chosen) == 0 {
+		return compactSnippet(trimmed, maxRunes)
+	}
+	var out []string
+	if heading != "" {
+		out = append(out, heading)
+	}
+	for i, ln := range lines {
+		if txt, ok := chosen[i]; ok {
+			out = append(out, txt)
+			_ = ln
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func compactSnippet(text string, maxRunes int) string {

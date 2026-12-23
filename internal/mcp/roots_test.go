@@ -42,6 +42,7 @@ var nonPathArgs = map[string]bool{
 	"query":            true,
 	"slug":             true,
 	"source":           true,
+	"candidate_source": true,
 	"stderr":           true,
 	"strategy":         true,
 	"summary":          true,

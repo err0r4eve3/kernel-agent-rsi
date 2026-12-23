@@ -194,22 +194,47 @@ func verdictForStage(rep funnel.ScreenReport) string {
 	}
 }
 
+// computeParentDeltaPct returns the candidate's relative latency reduction % vs its parent.
+// Both parentSpeedupPct and candGainPct are measured relative to root (higher = faster).
+// Positive iff the candidate is faster than its parent.
+func computeParentDeltaPct(parentID string, parentSpeedupPct, candGainPct float64) float64 {
+	if parentID == "" || parentID == "root" || parentSpeedupPct <= 0 {
+		return candGainPct
+	}
+	if parentSpeedupPct < 100.0 {
+		return 100.0 * (1.0 - (100.0-candGainPct)/(100.0-parentSpeedupPct))
+	}
+	return candGainPct - parentSpeedupPct
+}
+
 // scoreCandidate turns the funnel report into a verdict and the feedback for the next turn.
 func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
-	if c.attempt == 0 {
-		r.mu.Lock()
-		r.firstTryAttempts++
-		if c.rep.Passed {
-			r.firstTryValid++
-		}
-		r.mu.Unlock()
-	}
 	c.wallSec = time.Since(c.evalStart).Seconds()
 
-	c.gainPct, c.verdict = weightedVerdictGain(c.rep.Verdicts, r.cfg.CaseWeights)
+	c.gainPct, c.verdict = weightedVerdictGainMode(c.rep.Verdicts, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
 	c.caseLats, c.caseVerds, c.caseBases = extractCaseMetrics(c.rep.Verdicts)
 	if len(c.rep.Verdicts) == 0 {
 		c.verdict = verdictForStage(c.rep)
+	}
+	r.mu.Lock()
+	var parentSpeedupPct float64
+	if p := r.arch.byID[c.snap.parentID]; p != nil {
+		parentSpeedupPct = p.SpeedupPct
+	}
+	r.mu.Unlock()
+	c.parentSpeedupPct = parentSpeedupPct
+	c.parentDeltaPct = computeParentDeltaPct(c.snap.parentID, parentSpeedupPct, c.gainPct)
+	c.improvedParent = c.rep.Passed && (c.snap.parentID == "" || c.snap.parentID == "root" || parentSpeedupPct <= 0 || c.parentDeltaPct > 0)
+	if c.rep.Passed && !c.improvedParent {
+		c.verdict = "REGRESSION_VS_PARENT"
+	}
+	if c.attempt == 0 {
+		r.mu.Lock()
+		r.firstTryAttempts++
+		if c.improvedParent {
+			r.firstTryValid++
+		}
+		r.mu.Unlock()
 	}
 	if c.rep.ErrorStage == "identical_binary" {
 		r.mu.Lock()
@@ -218,14 +243,17 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 		r.recordFailureDigest(c.id + ": " + c.rep.Reason)
 	}
 	r.publishEvidence(ctx, c)
-	valid := c.rep.Passed
-	if valid {
+	if c.improvedParent {
 		c.outcome.hadValid = true
 		if c.gainPct > c.outcome.bestGainPct {
 			c.outcome.bestGainPct = c.gainPct
 		}
 	}
-	c.outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%%", c.id, c.fam, c.verdict, c.gainPct)
+	if c.snap.parentID != "" && c.snap.parentID != "root" {
+		c.outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%% (vs parent %+.2f%%)", c.id, c.fam, c.verdict, c.gainPct, c.parentDeltaPct)
+	} else {
+		c.outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%%", c.id, c.fam, c.verdict, c.gainPct)
+	}
 	r.mu.Lock()
 	r.lastOutcomeLine = c.outcome.summary
 	if len(c.caseLats) > 0 {
@@ -239,7 +267,7 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 			r.lastOutcomeLine += " [" + strings.Join(parts, " ") + "us]"
 		}
 	}
-	if c.verdict == "REGRESSION" || c.verdict == "INCORRECT" || c.verdict == "COMPILE_ERROR" {
+	if c.verdict == "REGRESSION" || c.verdict == "REGRESSION_VS_PARENT" || c.verdict == "INCORRECT" || c.verdict == "COMPILE_ERROR" {
 		r.lastGuardrailLine = fmt.Sprintf("avoid %s (%s)", c.fam, c.verdict)
 	}
 	r.mu.Unlock()
@@ -254,6 +282,18 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 		evidence = fmt.Sprintf("%s (%s): %s", c.id, c.verdict, c.rep.Reason)
 	}
 	if evidence != "" {
+		if !c.improvedParent {
+			pid := c.snap.parentID
+			if pid == "" {
+				pid = "root"
+			}
+			if c.rep.Passed && c.snap.parentID != "" && c.snap.parentID != "root" && c.parentSpeedupPct > 0 {
+				evidence = fmt.Sprintf("[NOT ACCEPTED — slower than parent %s (root %.1f%% vs parent %.1f%%, %+.1f%% vs parent); parent remains %s] %s",
+					pid, c.gainPct, c.parentSpeedupPct, c.parentDeltaPct, pid, evidence)
+			} else {
+				evidence = fmt.Sprintf("[NOT ACCEPTED — parent remains %s] %s", pid, evidence)
+			}
+		}
 		// Diagnostics first: a long profile must not push them past the size cap.
 		var diags []string
 		if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
@@ -267,6 +307,16 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 			evidence = head + "; " + strings.Join(diags, "; ")
 			if hasProf {
 				evidence += "\nprofile: " + prof
+			}
+		}
+		if c.rep.ResourceDiff != nil {
+			bn := c.fam + " " + r.cfg.ProfileSummary
+			if tr := CheckBottleneckAlignment(c.snap.parentSource, c.src, bn, c.rep.ResourceDiff); tr.Trivial {
+				r.mu.Lock()
+				r.sum.Telemetry.TrivialNoopRejects++
+				r.lastGuardrailLine = tr.Reason + ": " + tr.Detail
+				r.mu.Unlock()
+				evidence += "\nbottleneck_alignment: " + tr.Detail
 			}
 		}
 		r.mu.Lock()
@@ -285,7 +335,7 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 		}
 	}
 	line += " (latency change, negative = faster)"
-	if len(r.cfg.ProfileCmd) > 0 && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
+	if (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil || r.cfg.ProfilerBackend != "") && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
 		shouldProfile := true
 		if r.cfg.EnableProfileClustering && r.sum.Telemetry.ProfileRuns > 1 {
 			r.mu.Lock()
@@ -294,7 +344,8 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 		}
 		if shouldProfile {
 			profCases := selectProfileCases(r.cfg.Cases, c.caseLats)
-			if prof := runProfileCases(ctx, r.cfg.ProfileCmd, c.path, profCases, r.sourceCacheDir(c.path), r.defaultDev); prof != "" {
+			_, prof := r.runProfile(ctx, c.path, profCases, "")
+			if prof != "" {
 				line += "\nprofile: " + prof
 				r.mu.Lock()
 				r.sum.Telemetry.ProfileRuns++

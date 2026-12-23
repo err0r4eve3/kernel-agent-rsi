@@ -57,6 +57,8 @@ type AttemptTrace struct {
 // StepInput holds the context for one hypothesis card or optimization iteration.
 type StepInput struct {
 	ParentSource   string
+	BrokenSource   string
+	IsRepair       bool
 	FilePath       string
 	Brief          string
 	FocusSymbol    string
@@ -68,12 +70,15 @@ type StepInput struct {
 
 // StepResult is the final decision of RunStep.
 type StepResult struct {
-	Accepted      bool           `json:"accepted"`
-	FinalSource   string         `json:"-"`
-	FinalHash     string         `json:"final_hash,omitempty"`
-	Attempts      []AttemptTrace `json:"attempts"`
-	TotalLLMCalls int            `json:"total_llm_calls"`
-	StopReason    string         `json:"stop_reason"`
+	Accepted        bool                   `json:"accepted"`
+	FinalSource     string                 `json:"-"`
+	FinalHash       string                 `json:"final_hash,omitempty"`
+	FinalFamily     string                 `json:"final_family,omitempty"`
+	FinalHypothesis string                 `json:"final_hypothesis,omitempty"`
+	Attempts        []AttemptTrace         `json:"attempts"`
+	TotalLLMCalls   int                    `json:"total_llm_calls"`
+	Calls           []gateway.ChatResponse `json:"-"`
+	StopReason      string                 `json:"stop_reason"`
 }
 
 // Orchestrator drives deterministic propose -> repair -> cross-escalate -> stop transitions.
@@ -83,8 +88,8 @@ type Orchestrator struct {
 	Seen  map[string]bool
 }
 
-func (o *Orchestrator) roleForAttempt(attempt int, cfg StateConfig) string {
-	if attempt == 0 {
+func (o *Orchestrator) roleForAttempt(attempt int, isRepair bool, cfg StateConfig) string {
+	if attempt == 0 && !isRepair {
 		return cfg.StrongRole
 	}
 	repairRole := cfg.RepairRole
@@ -93,7 +98,7 @@ func (o *Orchestrator) roleForAttempt(attempt int, cfg StateConfig) string {
 			repairRole = cfg.FastRole
 		}
 	}
-	if attempt == 1 || !cfg.CrossEscalate {
+	if attempt == 0 || attempt == 1 || !cfg.CrossEscalate {
 		return repairRole
 	}
 	// Cross-escalate on final repair: alternate away from the previous repair role.
@@ -103,22 +108,36 @@ func (o *Orchestrator) roleForAttempt(attempt int, cfg StateConfig) string {
 	return cfg.FastRole
 }
 
+func (o *Orchestrator) sameEndpoint(roleA, roleB string) bool {
+	if o.Loop.Client == nil || roleA == roleB {
+		return true
+	}
+	pa, okA := o.Loop.Client.Roles[roleA]
+	pb, okB := o.Loop.Client.Roles[roleB]
+	if !okA || !okB {
+		return true
+	}
+	return strings.TrimRight(pa.BaseURL, "/") == strings.TrimRight(pb.BaseURL, "/") && pa.Model == pb.Model
+}
+
 // RunStep executes one deterministic optimization/repair step:
-//   - Attempt 0: StrongRole (strong model or high thinking intensity)
+//   - Attempt 0: StrongRole (or RepairRole when IsRepair is true)
 //   - Attempt 1: RepairRole / FastRole (fast model or off/low thinking intensity)
 //   - Attempt 2+: alternate role when CrossEscalate is true
-// Stops immediately on eval pass or canonical no-op revert.
+// Stops immediately on eval pass, canonical no-op revert, or unrecoverable LLM endpoint error.
 func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (StepResult, error) {
 	cfg := o.State.withDefaults()
 	if o.Seen == nil {
 		o.Seen = make(map[string]bool)
 	}
 	var out StepResult
-	brokenSrc := ""
+	brokenSrc := in.BrokenSource
 	lastDiag := ""
+	var lastCallErr error
+	hadNonCallErr := false
 
 	for attempt := 0; attempt <= cfg.MaxRepairs; attempt++ {
-		role := o.roleForAttempt(attempt, cfg)
+		role := o.roleForAttempt(attempt, in.IsRepair, cfg)
 		var prompt strings.Builder
 		if strings.TrimSpace(in.HypothesisCard) != "" {
 			prompt.WriteString(strings.TrimSpace(in.HypothesisCard))
@@ -131,6 +150,11 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 		prompt.WriteString("## Parent Source\n```cuda\n")
 		prompt.WriteString(in.ParentSource)
 		prompt.WriteString("\n```\n")
+		if brokenSrc != "" && brokenSrc != in.ParentSource && !strings.Contains(in.Brief, "## Broken Candidate") {
+			prompt.WriteString("\n## Broken Candidate Source\n```\n")
+			prompt.WriteString(brokenSrc)
+			prompt.WriteString("\n```\n")
+		}
 		if brokenSrc != "" && lastDiag != "" {
 			prompt.WriteString("\n## Previous Attempt Failed\n")
 			prompt.WriteString(lastDiag)
@@ -150,6 +174,7 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 			MaxTokens:      in.MaxTokens,
 		})
 		out.TotalLLMCalls += len(lr.Calls)
+		out.Calls = append(out.Calls, lr.Calls...)
 		tr := AttemptTrace{
 			Attempt:      attempt,
 			Role:         role,
@@ -163,9 +188,21 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 		if err != nil {
 			tr.DiagTrace = err.Error()
 			out.Attempts = append(out.Attempts, tr)
+			if cerr := ctx.Err(); cerr != nil {
+				out.StopReason = "canceled"
+				return out, cerr
+			}
+			lastCallErr = err
 			lastDiag = err.Error()
+			// Only retry another attempt if the next role routes to a different endpoint/model.
+			// Single-endpoint gateway calls already performed MaxRetries internally.
+			if attempt >= cfg.MaxRepairs || o.sameEndpoint(role, o.roleForAttempt(attempt+1, in.IsRepair, cfg)) {
+				out.StopReason = "llm_error"
+				return out, fmt.Errorf("orchestrate llm call failed: %w", lastCallErr)
+			}
 			continue
 		}
+		hadNonCallErr = true
 		if lr.IsNoopRevert {
 			tr.DiagTrace = lr.FailureReason
 			out.Attempts = append(out.Attempts, tr)
@@ -179,14 +216,14 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 			continue
 		}
 
-		// Record canonical hash so future repairs reverting to this broken version stop early.
-		o.Seen[lr.CanonicalHash] = true
 		if eval == nil {
 			tr.EvalPassed = true
 			out.Attempts = append(out.Attempts, tr)
 			out.Accepted = true
 			out.FinalSource = lr.PatchedSource
 			out.FinalHash = lr.CanonicalHash
+			out.FinalFamily = lr.Family
+			out.FinalHypothesis = lr.Hypothesis
 			out.StopReason = "lint_passed"
 			return out, nil
 		}
@@ -202,11 +239,20 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 			out.Accepted = true
 			out.FinalSource = lr.PatchedSource
 			out.FinalHash = lr.CanonicalHash
+			out.FinalFamily = lr.Family
+			out.FinalHypothesis = lr.Hypothesis
 			out.StopReason = "eval_passed"
 			return out, nil
 		}
+		// Only record failed eval hashes inside the repair loop so accepted candidates are not
+		// pre-marked as duplicates before the outer search archive evaluates them.
+		o.Seen[lr.CanonicalHash] = true
 		brokenSrc = lr.PatchedSource
 		lastDiag = diag
+	}
+	if !hadNonCallErr && lastCallErr != nil {
+		out.StopReason = "llm_error"
+		return out, fmt.Errorf("orchestrate llm call failed: %w", lastCallErr)
 	}
 	out.StopReason = "max_repairs_exhausted"
 	return out, nil

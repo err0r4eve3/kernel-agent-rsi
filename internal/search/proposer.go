@@ -39,6 +39,10 @@ type ProposalRequest struct {
 	AllowBatch          int           `json:"allow_batch,omitempty"`
 	AllowTuneSpace      bool          `json:"allow_tune_space,omitempty"`
 	PlanStepInstruction string        `json:"plan_step_instruction,omitempty"`
+	LastOutcome         string        `json:"last_outcome,omitempty"`
+	GuardrailLine       string        `json:"guardrail_line,omitempty"`
+	ActiveLessons       string        `json:"active_lessons,omitempty"`
+	RecentFeedback      string        `json:"recent_feedback,omitempty"`
 	Messages            []ChatMessage `json:"messages,omitempty"`
 }
 
@@ -67,6 +71,8 @@ type ProposalResponse struct {
 	TTFTMs             int64              `json:"ttft_ms,omitempty"`
 	TotalMs            int64              `json:"total_ms,omitempty"`
 	TokensPerSec       float64            `json:"tokens_per_sec,omitempty"`
+	LLMCallCount       int                `json:"llm_call_count,omitempty"`
+	FailedLLMCallCount int                `json:"failed_llm_call_count,omitempty"`
 }
 
 // HasAction returns true if the proposal carries source, surgical edits, param overrides, a tune space, or a batch.
@@ -272,11 +278,6 @@ type OpenAICompatProposer struct {
 	gwCaps *gateway.CapabilityCache
 }
 
-// isSelfHostedEndpoint delegates to gateway.IsSelfHostedEndpoint.
-func isSelfHostedEndpoint(base string) bool {
-	return gateway.IsSelfHostedEndpoint(base)
-}
-
 func (p *OpenAICompatProposer) resolveEndpoint() (base, model string) {
 	base = strings.TrimRight(p.BaseURL, "/")
 	if base == "" {
@@ -399,10 +400,6 @@ type rawLLMResult struct {
 	ttftMs           int64
 	totalMs          int64
 	tps              float64
-}
-
-func (p *OpenAICompatProposer) chatThroughGateway(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int) (rawLLMResult, error) {
-	return p.chatThroughGatewayWithSchema(ctx, msgs, isRepair, fallbackMaxTokens, nil)
 }
 
 func (p *OpenAICompatProposer) chatThroughGatewayWithSchema(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int, schema map[string]any) (rawLLMResult, error) {

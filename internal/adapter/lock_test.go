@@ -75,6 +75,7 @@ func TestDefaultTimeoutCoversSpecSteps(t *testing.T) {
 }
 
 func TestRunnerAndResidentCancel(t *testing.T) {
+	t.Setenv(gpuLockDirEnv, t.TempDir())
 	pf := filepath.Join(t.TempDir(), "pid")
 	f := newFixture(t, map[string]any{"bench_cmd": sleeper(pf), "timeout_sec": 60})
 	ctx, cancel := context.WithCancel(context.Background())

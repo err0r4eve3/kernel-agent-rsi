@@ -37,11 +37,14 @@ func (s *screenRun) judge() (Aggregate, error) {
 	rep.T2Rows = rows
 	rep.Verdicts = vres.Verdicts
 
-	agg := AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
+	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
-	agg = AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
-	// Adaptive T2 top-up: if huge-gain fast path returned INCONCLUSIVE/NOISY, run extra pairs up to max(PairedProcs, 8).
-	if s.fastPathHuge && (agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY") {
+	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
+	// Adaptive T2 top-up: run extra pairs up to max(PairedProcs, 8) when either the huge-gain
+	// fast path was inconclusive, or a majority-GAIN candidate hit NOISY/INCONCLUSIVE under jitter.
+	shouldTopUp := (s.fastPathHuge && (agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY")) ||
+		(agg.HasGain && !agg.HasBad && !agg.HasRegression && agg.GainPct > 0 && (agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE") && s.effectiveProcs < 8)
+	if shouldTopUp {
 		vres, agg, err = s.topUpT2(opts, vres, agg)
 		if err != nil {
 			return Aggregate{}, err
@@ -86,7 +89,7 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	}
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, topUpOpts.FloorPct)
 	rep.Verdicts = vres.Verdicts
-	agg = AggregateVerdicts(vres.Verdicts, cfg.CaseWeights)
+	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	return vres, agg, nil
 }
 
@@ -135,6 +138,9 @@ func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorP
 
 // timeExtra appends more timing runs to every case.
 func (s *screenRun) timeExtra(schedule []int) error {
+	if s.cfg.ResidentT2 && s.cfg.T1Resident != nil && len(s.cfg.Cases) > 0 {
+		return s.timeResidentMultiCase(schedule)
+	}
 	if s.cfg.Adapter.SupportsMultiCase && len(s.cfg.Cases) > 1 {
 		return s.timeMultiCase(schedule)
 	}

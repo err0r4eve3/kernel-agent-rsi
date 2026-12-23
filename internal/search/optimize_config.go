@@ -92,10 +92,18 @@ type OptimizeConfig struct {
 	Store             *store.DB            `json:"-"`
 	CampaignID        string               `json:"campaign_id,omitempty"`
 	SealRoot          string               `json:"seal_root,omitempty"`
+	VerifierRulesDir  string               `json:"verifier_rules_dir,omitempty"`
+	MemoryRoot        string               `json:"memory_root,omitempty"`
+	DBPath            string               `json:"db_path,omitempty"`
 	Scheduler         *scheduler.Scheduler `json:"-"`
 	Probes            *probe.Registry      `json:"-"`
 	OrchestrateClient *gateway.LLMClient   `json:"-"`
 	UseToolMicroLoop  bool                 `json:"use_tool_micro_loop,omitempty"`
+	MaxToolTurns      int                  `json:"max_tool_turns,omitempty"`
+	ProfilerBackend   string               `json:"profiler_backend,omitempty"`
+	SearchResidentT2  bool                 `json:"search_resident_t2,omitempty"`
+	ObjectiveMode     string               `json:"objective_mode,omitempty"`
+	EnableDropout     bool                 `json:"enable_dropout,omitempty"`
 	NoveltyMaxSim     float64              `json:"novelty_max_sim,omitempty"`
 
 	// v4 Token Efficiency, Speed & Long-Horizon options (all zero-value safe).

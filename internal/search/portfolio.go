@@ -304,8 +304,11 @@ func (b *Bandit) RecommendNext(
 		families = []string{"load-width", "tiling-smem", "pipeline-prefetch", "register-pressure", "split-kv", "fusion"}
 	}
 
-	// Sort target cases by physical headroom (or lagging order fallback).
+	// Select target cases by real physical headroom when available; otherwise fall back to
+	// measured lagging cases (slowest remaining per-case best or root latency); only when
+	// neither exists yet, pick representative spread instead of falsely claiming headroom.
 	targetCases := append([]int{}, cases...)
+	targetLabel := "representative unmeasured cases"
 	if len(headroomUs) > 0 {
 		sort.Slice(targetCases, func(i, j int) bool {
 			hi := headroomUs[targetCases[i]]
@@ -315,9 +318,52 @@ func (b *Bandit) RecommendNext(
 			}
 			return targetCases[i] < targetCases[j]
 		})
-	}
-	if len(targetCases) > 2 {
-		targetCases = targetCases[:2]
+		if len(targetCases) > 2 {
+			targetCases = targetCases[:2]
+		}
+		targetLabel = "high-headroom cases"
+	} else if arch != nil && len(targetCases) > 0 {
+		remLat := make(map[int]float64, len(targetCases))
+		hasMeasured := false
+		var rootLats map[int]float64
+		if root := arch.byID["root"]; root != nil {
+			rootLats = root.CaseLatenciesUs
+		}
+		for _, cid := range targetCases {
+			lat := 0.0
+			if spec, ok := arch.PerCaseBest[cid]; ok && spec != nil {
+				if l, lok := spec.CaseLatenciesUs[cid]; lok && l > 0 {
+					lat = l
+				}
+			}
+			if lat <= 0 && rootLats != nil {
+				if l, lok := rootLats[cid]; lok && l > 0 {
+					lat = l
+				}
+			}
+			if lat > 0 {
+				hasMeasured = true
+				remLat[cid] = lat
+			}
+		}
+		if hasMeasured {
+			sort.Slice(targetCases, func(i, j int) bool {
+				li := remLat[targetCases[i]]
+				lj := remLat[targetCases[j]]
+				if li != lj {
+					return li > lj
+				}
+				return targetCases[i] < targetCases[j]
+			})
+			if len(targetCases) > 2 {
+				targetCases = targetCases[:2]
+			}
+			targetLabel = "lagging cases"
+		} else if len(targetCases) > 2 {
+			targetCases = []int{targetCases[0], targetCases[len(targetCases)-1]}
+		}
+	} else if len(targetCases) > 2 {
+		targetCases = []int{targetCases[0], targetCases[len(targetCases)-1]}
 	}
 
 	// Prioritize the first unattempted open mixed-effects shape specialization clue.
@@ -418,9 +464,9 @@ func (b *Bandit) RecommendNext(
 			bestFam = fam
 		}
 	}
-	rat := fmt.Sprintf("UCB1 selected open family '%s' targeting high-headroom cases %v", bestFam, targetCases)
+	rat := fmt.Sprintf("UCB1 selected open family '%s' targeting %s %v", bestFam, targetLabel, targetCases)
 	if maskedAny && b.Saturation != nil {
-		rat = fmt.Sprintf("Masked-UCB (sat thr=%.2f, IOU=%.2f, MFU=%.2f) selected '%s' targeting %v", b.Saturation.Threshold, b.Saturation.IOU, b.Saturation.MFU, bestFam, targetCases)
+		rat = fmt.Sprintf("Masked-UCB (sat thr=%.2f, IOU=%.2f, MFU=%.2f) selected '%s' targeting %s %v", b.Saturation.Threshold, b.Saturation.IOU, b.Saturation.MFU, bestFam, targetLabel, targetCases)
 	}
 	return ActionRecommendation{
 		ParentID:    parentID,

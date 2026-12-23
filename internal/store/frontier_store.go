@@ -639,9 +639,40 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		}
 	}
 
-	bullets, err := d.ListActivePlaybookBullets(ctx, req.Scope, req.MaxBullets)
-	if err != nil {
-		return out, err
+	// Query playbook bullets across campaign, explicit scope, and global in priority order
+	// so bullets curated under campaign scope and verified global gains are both visible.
+	var scopes []string
+	seenScope := make(map[string]bool)
+	addScope := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seenScope[s] {
+			seenScope[s] = true
+			scopes = append(scopes, s)
+		}
+	}
+	addScope(req.CampaignID)
+	addScope(req.Scope)
+	addScope("global")
+	seenBullet := make(map[string]bool)
+	var bullets []PlaybookBullet
+	for _, sc := range scopes {
+		if len(bullets) >= req.MaxBullets {
+			break
+		}
+		list, err := d.ListActivePlaybookBullets(ctx, sc, req.MaxBullets)
+		if err != nil {
+			return out, err
+		}
+		for _, bl := range list {
+			if seenBullet[bl.ID] {
+				continue
+			}
+			seenBullet[bl.ID] = true
+			bullets = append(bullets, bl)
+			if len(bullets) >= req.MaxBullets {
+				break
+			}
+		}
 	}
 	for _, bl := range bullets {
 		chunk := fmt.Sprintf("[PLAYBOOK %s +%d/-%d] %s\n", bl.Section, bl.HelpfulCount, bl.HarmfulCount, bl.Content)

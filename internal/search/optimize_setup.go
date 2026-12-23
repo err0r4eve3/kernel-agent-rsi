@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,9 +15,14 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -41,6 +47,14 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	if err := r.initArchive(); err != nil {
 		return nil, err
 	}
+	if r.cfg.T1Resident != nil {
+		r.cfg.T1Resident.DeviceIndex = r.defaultDev
+	}
+	if r.cfg.VerifierRulesDir != "" {
+		if rules, rerr := harness.LoadVerifierRules(r.cfg.VerifierRulesDir); rerr == nil {
+			r.evolvedRules = rules
+		}
+	}
 	r.initProbes()
 	if err := r.initCampaign(ctx); err != nil {
 		return nil, err
@@ -51,13 +65,29 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		r.noveltyArchive = append(r.noveltyArchive, string(r.ctrlRaw))
 	}
 	r.initToolLoop()
+	if r.cfg.Proposer == nil {
+		return nil, fmt.Errorf("OptimizeConfig.Proposer is required")
+	}
 	r.computeHeadroom()
+	r.seedBaselineTimings(ctx)
 	r.profileBaseline(ctx)
 	r.initLongHorizon(ctx)
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
 	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
-	r.staticPrefix = brief.BuildImmutablePrefixWithQuery(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, kbQuery, r.headroomLines, 3200)
+	exclBackends, prefBackends := deriveKBBackends(r.cfg.ArchSpec, r.ext)
+	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(cfg.KBStore, brief.ImmutablePrefixOptions{
+		ArchSpecSummary: archSummary(r.cfg.ArchSpec),
+		BaselineProfile: r.cfg.ProfileSummary,
+		KBQuery:         kbQuery,
+		HeadroomLines:   r.headroomLines,
+		ExcludeBackends: exclBackends,
+		PreferBackends:  prefBackends,
+		MaxBytes:        8192,
+		MaxKBHits:       4,
+		MaxSnippetRunes: 1400,
+		ToolLoopMode:    r.cfg.UseToolMicroLoop,
+	})
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
 	}
@@ -229,6 +259,9 @@ func (r *optimizeRun) initProbes() {
 			r.probeReg.Register(gp)
 		}
 	}
+	if r.cfg.OrchestrateClient != nil {
+		r.probeReg.Register(gateway.NewEndpointProbe(r.cfg.OrchestrateClient, "strong_proposer"))
+	}
 	r.sched = r.cfg.Scheduler
 	if r.sched == nil {
 		r.sched = scheduler.New(r.probeReg, nil, r.cfg.OrchestrateClient, r.cfg.Store)
@@ -257,19 +290,28 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 
 // initToolLoop wires the optional L3 dual-model tool micro-loop orchestrator when caller supplies OrchestrateClient.
 // Leave Loop.Registry nil so orchestrate.RunProposalLoop constructs a per-step registry with
-// live SourceProvider and OnPatchChecked tracker bound to the current candidate.
+// live SourceProvider, OnPatchChecked, and GPU quick_eval/profile_kernel callbacks bound to the active run.
 func (r *optimizeRun) initToolLoop() {
 	if r.cfg.UseToolMicroLoop && r.cfg.OrchestrateClient != nil && r.cfg.Proposer == nil {
 		toolOrch := orchestrate.Orchestrator{
 			Loop: orchestrate.LoopConfig{
-				Client:   r.cfg.OrchestrateClient,
-				Verifier: r.cfg.Verifier,
-				Policy:   r.cfg.LintPolicy,
-				ArchSpec: r.cfg.ArchSpec,
+				Client:            r.cfg.OrchestrateClient,
+				Verifier:          r.cfg.Verifier,
+				KB:                r.cfg.KBStore,
+				Memory:            r.cfg.MemoryStore,
+				Policy:            r.cfg.LintPolicy,
+				ArchSpec:          r.cfg.ArchSpec,
+				EvolvedRules:      r.evolvedRules,
+				ProtectedPatterns: r.cfg.ProtectedPatterns,
+				MaxToolTurns:      r.cfg.MaxToolTurns,
+				PreferTools:       true,
+				QuickEvalFn:       r.toolQuickEval,
+				ProfileKernelFn:   r.toolProfileKernel,
 			},
 		}
 		r.cfg.Proposer = &orchestrateProposer{
 			orch: toolOrch,
+			ext:  r.ext,
 			seenSnapshot: func() map[string]bool {
 				r.mu.Lock()
 				defer r.mu.Unlock()
@@ -277,6 +319,310 @@ func (r *optimizeRun) initToolLoop() {
 			},
 		}
 	}
+}
+
+func (r *optimizeRun) writeToolDraft(src string) (string, error) {
+	dir := filepath.Join(r.outDir, "tool-drafts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	h := hashContent(src)
+	if len(h) > 12 {
+		h = h[:12]
+	}
+	p := filepath.Join(dir, "draft-"+h+r.ext)
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (r *optimizeRun) seedBaselineTimings(ctx context.Context) {
+	if !r.cfg.UseToolMicroLoop || len(r.cfg.Cases) == 0 || (r.cfg.T1Resident == nil && r.cfg.Adapter == nil) {
+		return
+	}
+	r.ensureBaselineCases(ctx, r.cfg.Cases)
+}
+
+func (r *optimizeRun) ensureBaselineCases(ctx context.Context, cases []int) {
+	r.mu.Lock()
+	var missing []int
+	for _, cid := range cases {
+		if r.baselineUs[cid] <= 0 {
+			missing = append(missing, cid)
+		}
+	}
+	r.mu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	lctx, unlock, lerr := adapter.LockDevice(ctx, r.defaultDev)
+	if lerr != nil {
+		return
+	}
+	defer unlock()
+	cacheRoot := r.sourceCacheDir(r.cfg.ControlPath)
+	req := adapter.MultiMeasureRequest{
+		Ctx:         lctx,
+		DeviceIndex: r.defaultDev,
+		SourcePath:  r.cfg.ControlPath,
+		Cases:       missing,
+		Mode:        "public",
+		Seed:        r.cfg.Seed,
+		Samples:     maxInt(2, r.cfg.PairedSamples),
+		TimingMode:  r.cfg.TimingMode,
+		FlushBytes:  r.cfg.FlushBytes,
+		Monitor:     r.cfg.Monitor,
+		CacheRoot:   cacheRoot,
+	}
+	var mres map[int]adapter.MeasureResult
+	var err error
+	if r.cfg.T1Resident != nil {
+		mres, err = r.cfg.T1Resident.MeasureMulti(req)
+	}
+	if (err != nil || len(mres) == 0) && r.cfg.Adapter != nil && r.cfg.Adapter.SupportsMultiCase {
+		mres, err = r.cfg.Adapter.MeasureMulti(req)
+	}
+	if (err != nil || len(mres) == 0) && r.cfg.Adapter != nil {
+		mres = make(map[int]adapter.MeasureResult, len(missing))
+		for _, cid := range missing {
+			if mr, merr := r.cfg.Adapter.Measure(adapter.MeasureRequest{
+				Ctx:         lctx,
+				DeviceIndex: r.defaultDev,
+				SourcePath:  r.cfg.ControlPath,
+				Case:        cid,
+				Mode:        "public",
+				Seed:        r.cfg.Seed + cid,
+				Samples:     maxInt(2, r.cfg.PairedSamples),
+				TimingMode:  r.cfg.TimingMode,
+				FlushBytes:  r.cfg.FlushBytes,
+				Monitor:     r.cfg.Monitor,
+				CacheRoot:   cacheRoot,
+			}); merr == nil {
+				mres[cid] = mr
+			}
+		}
+	}
+	if len(mres) == 0 {
+		return
+	}
+	r.mu.Lock()
+	var root *Candidate
+	if r.arch != nil {
+		root = r.arch.byID["root"]
+		if root != nil && root.CaseLatenciesUs == nil {
+			root.CaseLatenciesUs = make(map[int]float64)
+		}
+	}
+	for cid, mr := range mres {
+		if mr.MedianUs != nil && *mr.MedianUs > 0 {
+			r.baselineUs[cid] = *mr.MedianUs
+			if root != nil {
+				root.CaseLatenciesUs[cid] = *mr.MedianUs
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int) (any, error) {
+	if r.cfg.T1Resident == nil && r.cfg.Adapter == nil {
+		return map[string]any{"passed": false, "error": "no GPU adapter configured"}, nil
+	}
+	if len(cases) == 0 {
+		cases = r.cfg.Cases
+	}
+	// Extra defense-in-depth: validate lint & locked regions if toolQuickEval is invoked directly.
+	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
+		if lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
+			ParentSource:      string(r.ctrlRaw),
+			FilePath:          "candidate" + r.ext,
+			CandidateSource:   src,
+			AllowWholeFile:    true,
+			ProtectedPatterns: r.cfg.ProtectedPatterns,
+			Policy:            r.cfg.LintPolicy,
+			ArchSpec:          r.cfg.ArchSpec,
+			EvolvedRules:      r.evolvedRules,
+		}); !lres.OK {
+			return map[string]any{
+				"passed":      false,
+				"error_stage": "lint",
+				"lint_result": lres.ToolSummary(),
+			}, nil
+		}
+	}
+	if r.cfg.LockKernelSignatures {
+		if lvs := patch.ValidateLockedRegions(string(r.ctrlRaw), src, patch.LockPolicy{LockSignatures: true}); len(lvs) > 0 {
+			return map[string]any{
+				"passed":      false,
+				"error_stage": "lock",
+				"error":       lvs[0].Rule + ": " + lvs[0].Message,
+			}, nil
+		}
+	}
+	lctx, unlock, lerr := adapter.LockDevice(ctx, r.defaultDev)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
+	r.ensureBaselineCases(lctx, cases)
+	p, err := r.writeToolDraft(src)
+	if err != nil {
+		return nil, err
+	}
+	cacheRoot := r.sourceCacheDir(p)
+	req := adapter.MultiMeasureRequest{
+		Ctx:         lctx,
+		DeviceIndex: r.defaultDev,
+		SourcePath:  p,
+		Cases:       cases,
+		Mode:        "public",
+		Seed:        r.cfg.Seed,
+		Samples:     maxInt(2, r.cfg.PairedSamples),
+		TimingMode:  r.cfg.TimingMode,
+		FlushBytes:  r.cfg.FlushBytes,
+		Monitor:     r.cfg.Monitor,
+		CacheRoot:   cacheRoot,
+	}
+	var mres map[int]adapter.MeasureResult
+	if r.cfg.T1Resident != nil {
+		mres, err = r.cfg.T1Resident.MeasureMulti(req)
+	}
+	if (err != nil || len(mres) == 0) && r.cfg.Adapter != nil && r.cfg.Adapter.SupportsMultiCase {
+		mres, err = r.cfg.Adapter.MeasureMulti(req)
+	}
+	if err != nil {
+		return map[string]any{"passed": false, "error": trimMax(err.Error(), 2000)}, nil
+	}
+	allOK := len(mres) > 0
+	perCase := make(map[string]any, len(mres))
+	var logSum float64
+	var cnt int
+	var errs []string
+	r.mu.Lock()
+	baseSnap := maps.Clone(r.baselineUs)
+	r.mu.Unlock()
+	for _, cid := range cases {
+		mr, ok := mres[cid]
+		if !ok {
+			allOK = false
+			continue
+		}
+		entry := map[string]any{"correct": mr.Correct, "error_stage": mr.ErrorStage}
+		if !mr.Correct {
+			allOK = false
+			msg := strings.TrimSpace(mr.CompileStderr + " " + mr.CheckStderr)
+			if msg != "" {
+				errs = append(errs, fmt.Sprintf("case %d: %s", cid, trimMax(msg, 600)))
+			}
+			entry["error"] = trimMax(msg, 600)
+		} else if mr.MedianUs != nil && *mr.MedianUs > 0 {
+			entry["median_us"] = *mr.MedianUs
+			if base := baseSnap[cid]; base > 0 {
+				sp := base / *mr.MedianUs
+				entry["baseline_us"] = base
+				entry["speedup"] = math.Round(sp*1000) / 1000
+				logSum += math.Log(sp)
+				cnt++
+			}
+		}
+		perCase[fmt.Sprintf("%d", cid)] = entry
+	}
+	res := map[string]any{
+		"passed":   allOK,
+		"per_case": perCase,
+	}
+	if cnt > 0 {
+		res["geomean_speedup"] = math.Round(math.Exp(logSum/float64(cnt))*1000) / 1000
+	}
+	if len(errs) > 0 {
+		res["errors"] = errs
+	}
+	return res, nil
+}
+
+func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []int, backendOverride string) (usedBackend, text string) {
+	eff := strings.ToLower(strings.TrimSpace(backendOverride))
+	if eff == "" {
+		eff = strings.ToLower(strings.TrimSpace(r.cfg.ProfilerBackend))
+	}
+	if len(cases) == 0 {
+		cases = selectProfileCases(r.cfg.Cases, nil)
+	}
+	cacheDir := r.sourceCacheDir(srcPath)
+	lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
+	if err != nil {
+		return "none", ""
+	}
+	defer unlock()
+
+	if eff == "resident" {
+		if r.cfg.T1Resident != nil {
+			if p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, cacheDir); perr == nil && p != "" {
+				return "resident", p
+			}
+		}
+		return "resident", ""
+	}
+	if eff != "" && eff != "auto" {
+		if len(r.cfg.ProfileCmd) > 0 {
+			tmpl := make([]string, len(r.cfg.ProfileCmd))
+			for i, a := range r.cfg.ProfileCmd {
+				tmpl[i] = strings.ReplaceAll(a, "{backend}", eff)
+			}
+			if p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev); p != "" {
+				return eff, p
+			}
+		}
+		if r.cfg.Verifier != nil {
+			caseStrs := make([]string, len(cases))
+			for i, cid := range cases {
+				caseStrs[i] = fmt.Sprintf("%d", cid)
+			}
+			pp := profiler.NewProfilerProbe("prof-"+eff, profiler.RunConfig{
+				Backend:     eff,
+				Verifier:    r.cfg.Verifier,
+				ArchSpec:    r.cfg.ArchSpec,
+				Cases:       caseStrs,
+				MemoryStore: r.cfg.MemoryStore,
+			})
+			if rep := pp.Check(lctx); rep.Status != probe.StatusFail && len(rep.Metrics) > 0 {
+				return eff, fmt.Sprintf("backend=%s metrics=%v", eff, rep.Metrics)
+			}
+		}
+		if r.cfg.T1Resident != nil {
+			if p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, cacheDir); perr == nil && p != "" {
+				return "resident", p
+			}
+		}
+		return eff, ""
+	}
+	if r.cfg.T1Resident != nil {
+		if p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, cacheDir); perr == nil && p != "" {
+			return "resident", p
+		}
+	}
+	if len(r.cfg.ProfileCmd) > 0 {
+		if p := runProfileCases(lctx, r.cfg.ProfileCmd, srcPath, cases, cacheDir, r.defaultDev); p != "" {
+			return "profile_cmd", p
+		}
+	}
+	return "none", ""
+}
+
+func (r *optimizeRun) toolProfileKernel(ctx context.Context, src string, cases []int, backend string) (any, error) {
+	if len(cases) == 0 {
+		cases = selectProfileCases(r.cfg.Cases, nil)
+	}
+	p, err := r.writeToolDraft(src)
+	if err != nil {
+		return nil, err
+	}
+	used, text := r.runProfile(ctx, p, cases, backend)
+	if text == "" {
+		return map[string]any{"backend": used, "cases": cases, "profile": "no profiler output available"}, nil
+	}
+	return map[string]any{"backend": used, "cases": cases, "profile": text}, nil
 }
 
 // computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
@@ -304,11 +650,11 @@ func (r *optimizeRun) computeHeadroom() {
 
 // profileBaseline profiles the baseline once before iteration 0 when no static ProfileSummary is supplied.
 func (r *optimizeRun) profileBaseline(ctx context.Context) {
-	if r.cfg.ProfileSummary == "" && len(r.cfg.ProfileCmd) > 0 && len(r.cfg.Cases) > 0 {
+	if r.cfg.ProfileSummary == "" && (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil) && len(r.cfg.Cases) > 0 {
 		var prof string
 		r.probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
 			profCases := selectProfileCases(r.cfg.Cases, nil)
-			prof = runProfileCases(pctx, r.cfg.ProfileCmd, r.cfg.ControlPath, profCases, r.sourceCacheDir(r.cfg.ControlPath), r.defaultDev)
+			_, prof = r.runProfile(pctx, r.cfg.ControlPath, profCases, "")
 			st := probe.StatusPass
 			if prof == "" {
 				st = probe.StatusWarn
@@ -321,6 +667,30 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 			r.sum.Telemetry.ProfileRuns++
 		}
 	}
+}
+
+// deriveKBBackends infers which KB backends to exclude/prefer based on target ArchSpec and file ext.
+func deriveKBBackends(arch *verify.ArchSpec, ext string) (exclude, prefer []string) {
+	name := ""
+	if arch != nil {
+		name = strings.ToLower(arch.Name)
+	}
+	isMACA := strings.Contains(name, "maca") || strings.Contains(name, "c600") || strings.Contains(name, "c500") || strings.Contains(name, "xcore")
+	isROCm := strings.Contains(name, "rocm") || strings.Contains(name, "gfx") || strings.Contains(name, "rdna") || strings.Contains(name, "rx7900") || strings.Contains(name, "cdna") || strings.Contains(name, "mi300")
+	isCUDA := strings.Contains(name, "cuda") || strings.Contains(name, "sm_") || strings.Contains(name, "h100") || strings.Contains(name, "b200") || strings.Contains(name, "a100")
+	if isROCm && !isMACA {
+		exclude = append(exclude, "maca")
+		prefer = append(prefer, "triton", "rocm", "generic")
+	} else if isCUDA && !isMACA {
+		exclude = append(exclude, "maca")
+		prefer = append(prefer, "triton", "cuda", "generic")
+	} else if isMACA {
+		prefer = append(prefer, "maca", "generic")
+	} else if strings.ToLower(ext) == ".py" {
+		exclude = append(exclude, "maca")
+		prefer = append(prefer, "triton", "generic")
+	}
+	return exclude, prefer
 }
 
 // deriveControlKBQuery extracts operator and backend keywords from the control path,

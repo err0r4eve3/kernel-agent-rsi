@@ -15,6 +15,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const verifierRulesFile = "verifier_rules.json"
@@ -134,7 +135,48 @@ func RollbackVerifierRules(stateDir, runID string) error {
 	return os.WriteFile(target, b, 0o644)
 }
 
-var coreRuleIDRe = regexp.MustCompile(`(?i)^kp(0[1-9]|1[0-7])$`)
+var coreRuleIDRe = regexp.MustCompile(`(?i)^kp(0[1-9]|[1-9][0-9])$`)
+
+// CheckVerifierRules evaluates promoted declarative rules against candidate source code.
+// It emits standard verify.LintDiagnostic entries so T0 and L1 patch checks share one format.
+func CheckVerifierRules(src string, rules []VerifierRule) []verify.LintDiagnostic {
+	if len(rules) == 0 || src == "" {
+		return nil
+	}
+	lines := strings.Split(src, "\n")
+	var diags []verify.LintDiagnostic
+	for _, r := range rules {
+		pat := strings.TrimSpace(r.Pattern)
+		if pat == "" {
+			continue
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			continue
+		}
+		sev := strings.ToLower(strings.TrimSpace(r.Severity))
+		if sev != "warning" && sev != "warn" {
+			sev = "error"
+		}
+		for i, line := range lines {
+			if re.MatchString(line) {
+				ex := strings.TrimSpace(line)
+				if len(ex) > 160 {
+					ex = ex[:160]
+				}
+				diags = append(diags, verify.LintDiagnostic{
+					RuleID:   r.ID,
+					Severity: sev,
+					Line:     i + 1,
+					Message:  r.Description,
+					Excerpt:  ex,
+				})
+				break
+			}
+		}
+	}
+	return diags
+}
 
 func validateRuleSafety(r VerifierRule) error {
 	if coreRuleIDRe.MatchString(strings.TrimSpace(r.ID)) {
@@ -329,6 +371,9 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 					Enforcer:         "verifier_rules.json:" + r.ID,
 					EvidenceEpisodes: r.SourceEpisodeIDs,
 				}, false)
+			}
+			for _, esc := range reg.FindEscalationCandidates(cfg.MinRepeats) {
+				rec.EscalatedIDs = append(rec.EscalatedIDs, "escalate:"+esc.RuleID)
 			}
 			_ = reg.Save()
 		}

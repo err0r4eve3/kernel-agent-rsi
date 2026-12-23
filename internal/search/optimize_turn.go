@@ -125,6 +125,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		AllowTuneSpace:       true,
 		SkipKB:               true,
 		SkipBaselineProfile:  true,
+		ToolLoopMode:         r.cfg.UseToolMicroLoop,
 	})
 	return loopSnapshot{
 		iter:         iter,
@@ -197,18 +198,29 @@ func (r *optimizeRun) buildTurn(session *PrefixSession, ts turnSpec) (ProposalRe
 		req.AllowBatch = r.cfg.BatchSize
 		req.AllowTuneSpace = true
 	}
+	r.mu.Lock()
+	lastOutcome := r.lastOutcomeLine
+	guardrailLine := r.lastGuardrailLine
+	activeLessons := r.lh.ActiveHint()
+	events := r.feedback.snapshot()
+	r.mu.Unlock()
+	req.LastOutcome = lastOutcome
+	req.GuardrailLine = guardrailLine
+	req.ActiveLessons = activeLessons
+	if ts.repair == 0 {
+		req.RecentFeedback, _ = renderFeedback(events, 0)
+	}
 	if session == nil {
 		return req, nil
 	}
-	r.mu.Lock()
 	in := DeltaInput{
 		Iteration:           ts.iter,
 		ParentID:            snap.parentID,
 		Family:              fam,
 		TargetCases:         cases,
-		LastOutcome:         r.lastOutcomeLine,
-		GuardrailLine:       r.lastGuardrailLine,
-		ActiveLessons:       r.lh.ActiveHint(),
+		LastOutcome:         lastOutcome,
+		GuardrailLine:       guardrailLine,
+		ActiveLessons:       activeLessons,
 		PlanStepInstruction: ts.stepInstr,
 		ReplanReason:        ts.replanReason,
 		PlanHorizon:         r.cfg.PlanHorizon,
@@ -218,8 +230,6 @@ func (r *optimizeRun) buildTurn(session *PrefixSession, ts turnSpec) (ProposalRe
 		DiagnosticTrace:     ts.diagnostic,
 		BrokenSource:        ts.brokenSource,
 	}
-	events := r.feedback.snapshot()
-	r.mu.Unlock()
 	turn := session.Prepare(in, snap.parentSource, events)
 	req.Messages = turn.Messages
 	return req, turn

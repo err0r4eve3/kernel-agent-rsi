@@ -30,14 +30,6 @@ func cmdOptimize(args []string) error {
 		return err
 	}
 	defer c.Close()
-	var st *memory.Store
-	if o.memRoot != "" {
-		st, err = memory.Open(o.memRoot, c)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-	}
 	kbs := loadOptimizeKB(o.kbDir)
 	arch, err := profiler.LoadArchSpec(o.archSpecPath)
 	if err != nil {
@@ -49,6 +41,20 @@ func cmdOptimize(args []string) error {
 	}
 	if err := mergeSearchFlags(&ocfg, o, setFlags); err != nil {
 		return err
+	}
+	memRoot, dbPath, rulesDir := resolvePersistentLearningPaths(&ocfg, o, setFlags)
+	o.memRoot = memRoot
+	o.optDBPath = dbPath
+	ocfg.MemoryRoot = memRoot
+	ocfg.DBPath = dbPath
+	ocfg.VerifierRulesDir = rulesDir
+	var st *memory.Store
+	if o.memRoot != "" {
+		st, err = memory.Open(o.memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
 	}
 	if arch != nil {
 		ocfg.ArchSpec = arch
@@ -76,7 +82,7 @@ func cmdOptimize(args []string) error {
 		}
 		defer db.Close()
 	}
-	if o.optUseToolLoop {
+	if o.optUseToolLoop || ocfg.UseToolMicroLoop {
 		enableToolMicroLoop(&ocfg, prop)
 	}
 	configDir, specDir := optimizeVarDirs(o)

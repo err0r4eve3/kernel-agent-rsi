@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 )
 
 func (s *screenRun) readSources() (bool, error) {
@@ -36,6 +37,17 @@ func (s *screenRun) lintT0() (bool, error) {
 		lintRep, err := cfg.Verifier.LintKernel(string(candBytes), cfg.Policy)
 		if err != nil {
 			return false, err
+		}
+		if len(cfg.EvolvedRules) > 0 {
+			for _, d := range harness.CheckVerifierRules(string(candBytes), cfg.EvolvedRules) {
+				lintRep.Diagnostics = append(lintRep.Diagnostics, d)
+				if strings.EqualFold(d.Severity, "error") {
+					lintRep.ErrorCount++
+					lintRep.Passed = false
+				} else {
+					lintRep.WarningCount++
+				}
+			}
 		}
 		rep.T0Lint = &lintRep
 		if !lintRep.Passed {

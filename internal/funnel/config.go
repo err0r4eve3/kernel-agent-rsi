@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -27,7 +28,9 @@ type ScreenConfig struct {
 	CandidatePath  string
 	Cases          []int
 	Adapter        *adapter.Runner
-	T1Resident     *adapter.ResidentWorker // optional persistent T1 worker; T2 ALWAYS uses Adapter
+	T1Resident     *adapter.ResidentWorker // optional persistent T1 worker; T2 uses Adapter unless ResidentT2 is true
+	ResidentT2     bool                    // allow search-phase T2 to reuse T1Resident (confirmChampion always sets false)
+	ObjectiveMode  string                  // "total_time" (default) | "geomean"
 	Verifier       *verify.Client
 	MemoryStore    *memory.Store
 	EpisodeID      string
@@ -79,6 +82,8 @@ type ScreenConfig struct {
 	// AdaptiveT2 escalates small (<2%) T1 gains to >=8 T2 pairs and starts huge (>=20%)
 	// gains with 3 pairs (topping up automatically if INCONCLUSIVE/NOISY).
 	AdaptiveT2 bool
+	// EvolvedRules carries promoted declarative verifier rules (verifier_rules.json) enforced at T0.
+	EvolvedRules []harness.VerifierRule
 }
 
 // withDefaults fills zero-valued knobs; OutputDir is created on demand.

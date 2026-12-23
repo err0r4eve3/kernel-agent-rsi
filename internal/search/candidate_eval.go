@@ -64,14 +64,17 @@ type candidateEval struct {
 	src       string
 	evalStart time.Time
 	wallSec   float64
-	rep       funnel.ScreenReport
-	gainPct   float64
-	verdict   string
-	caseLats  map[int]float64
-	caseVerds map[int]string
-	caseBases map[int]float64
-	featX     int
-	featY     int
+	rep              funnel.ScreenReport
+	gainPct          float64
+	parentSpeedupPct float64
+	parentDeltaPct   float64
+	improvedParent   bool
+	verdict          string
+	caseLats         map[int]float64
+	caseVerds        map[int]string
+	caseBases        map[int]float64
+	featX            int
+	featY            int
 }
 
 // evalProposal evaluates a proposal (or each item of its batch) with bounded repairs.
@@ -155,7 +158,6 @@ func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptR
 // requestRepair asks the proposer to fix the previous attempt; false means the call failed.
 func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool {
 	r.sum.RepairTries++
-	r.sum.Telemetry.LLMCalls++
 	errWin := patch.ExtractErrorWindow(c.brokenSrc, c.errorLines, 8)
 	rReq, rTurn := r.buildTurn(r.execSession, turnSpec{
 		iter:         c.snap.iter,
@@ -169,10 +171,10 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 		diagnostic:   c.diagTrace,
 	})
 	repaired, rerr := r.cfg.Proposer.Propose(ctx, rReq)
+	r.recordLLMCallCounts(repaired, rerr, false)
 	r.recordPromptTokens(repaired)
 	if rerr != nil {
 		r.mu.Lock()
-		r.sum.Telemetry.FailedLLMCalls++
 		if isParseFailureError(rerr) {
 			r.sum.Telemetry.ParseFailures++
 		}
@@ -205,6 +207,11 @@ func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 	}
 	c.src = src
 	c.sweepOnly = c.prop.TuneSpace != nil && len(c.prop.TuneSpace.Params) > 0 && r.sameCode(src, c.snap.parentSource)
+	if c.sweepOnly && c.snap.parentID == "root" && isPurePyTorchControl(r.ext, c.snap.parentSource) {
+		c.diagTrace = "parent is still pure PyTorch root; parameter sweep has no kernel knobs — emit edits to add a fused @triton.jit kernel first"
+		r.recordFailureDigest(c.snap.parentID + ": " + c.diagTrace)
+		return attemptRepair
+	}
 	return attemptProceed
 }
 

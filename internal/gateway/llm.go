@@ -524,6 +524,9 @@ func applyThinkingDialect(payload map[string]any, baseURL, model string, caps *C
 			}
 			payload["thinking"] = map[string]string{"type": t}
 		}
+		if (mode == ThinkingLow || mode == ThinkingMedium || mode == ThinkingHigh) && !caps.IsUnsupported(baseURL, model, "reasoning_effort") {
+			payload["reasoning_effort"] = string(mode)
+		}
 	case DialectVLLMKwargs:
 		if !caps.IsUnsupported(baseURL, model, "chat_template_kwargs") {
 			en := mode != ThinkingOff

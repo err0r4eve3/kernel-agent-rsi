@@ -71,7 +71,13 @@ type optimizeOptions struct {
 	optDBPath               string
 	optCampaignID           string
 	optSealRoot             string
+	rsiStateDir             string
 	optUseToolLoop          bool
+	maxToolTurns            int
+	profilerBackend         string
+	searchResidentT2        bool
+	objectiveMode           string
+	enableDropout           bool
 	autoDay0Tune            bool
 	day0MaxTrials           int
 	t1PrunePct              float64
@@ -94,7 +100,7 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.baseURL, "llm-base-url", "", "OpenAI-compatible base URL")
 	fs.StringVar(&o.model, "llm-model", "", "LLM model name")
 	fs.StringVar(&o.kbDir, "kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
-	fs.StringVar(&o.memRoot, "memory-root", "", "optional memory store root")
+	fs.StringVar(&o.memRoot, "memory-root", "", "optional memory store root (defaults to <rsi-state-dir>/memory; 'none' disables)")
 	fs.StringVar(&o.adapterSpec, "adapter-spec", "", "JSON spec path for adapter-cmd")
 	fs.StringVar(&o.adapterCmdJSON, "adapter-cmd", "", "optional JSON array custom adapter")
 	fs.StringVar(&o.outDir, "output-dir", "", "output directory")
@@ -140,10 +146,16 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.plannerThinkingDialect, "planner-thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")
 	fs.IntVar(&o.maxReasoningChars, "max-reasoning-chars", 0, "abort runaway reasoning streams after N chars with no content (0 disables)")
 	fs.StringVar(&o.optResidentCmdJSON, "resident-cmd", "", "optional JSON array persistent T1 worker (T2 stays isolated)")
-	fs.StringVar(&o.optDBPath, "db", "", "optional SQLite store DB path for search nodes, probe_events, and scheduler_jobs")
+	fs.StringVar(&o.optDBPath, "db", "", "optional SQLite store DB path (defaults to <rsi-state-dir>/karsi.db; 'none' disables)")
 	fs.StringVar(&o.optCampaignID, "campaign-id", "default", "campaign ID used when --db is set")
 	fs.StringVar(&o.optSealRoot, "seal-root", "", "optional root dir to verify sealed campaign manifest before running")
-	fs.BoolVar(&o.optUseToolLoop, "use-tool-loop", false, "enable unified L3 tool micro-loop orchestrator when using gateway client")
+	fs.StringVar(&o.rsiStateDir, "rsi-state-dir", "", "state directory for evolved verifier_rules.json and default learning stores (default .karsi-rsi-state; 'none' disables)")
+	fs.BoolVar(&o.optUseToolLoop, "use-tool-loop", false, "enable unified L3 tool micro-loop orchestrator with quick_eval/profile_kernel tools")
+	fs.IntVar(&o.maxToolTurns, "max-tool-turns", 8, "max tool micro-loop turns per iteration (1..16)")
+	fs.StringVar(&o.profilerBackend, "profiler-backend", "", "optional profiler backend for profile_kernel tool (rocprofv3|ncu|nsys|mcprofiler|resident)")
+	fs.BoolVar(&o.searchResidentT2, "resident-t2", false, "use persistent resident worker for in-loop T2 timing (confirmChampion stays fresh-process isolated)")
+	fs.StringVar(&o.objectiveMode, "objective-mode", "total_time", "selection objective mode: total_time|geomean")
+	fs.BoolVar(&o.enableDropout, "enable-dropout", false, "run Optimization Dropout pass to prune zero-gain hunks before confirmChampion")
 	fs.BoolVar(&o.autoDay0Tune, "auto-day0-tune", true, "run Day-0 zero-LLM knob discovery sweep before LLM Turn 0")
 	fs.IntVar(&o.day0MaxTrials, "day0-max-trials", 12, "max trials for Day-0 zero-LLM knob sweep")
 	fs.Float64Var(&o.t1PrunePct, "t1-prune-pct", -2.0, "T1 regression pruning threshold % (0 disables)")

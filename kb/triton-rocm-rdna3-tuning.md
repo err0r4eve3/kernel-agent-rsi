@@ -6,7 +6,7 @@ tags: [triton, rocm, rdna3, gfx1100, wave32, num_warps, cache_modifier, launch, 
 ---
 # Triton ROCm RDNA3 (gfx1100) & Launch Tuning
 
-- Keep `num_warps <= 8` (prefer `1, 2, 4, 8`): on WSL2 ROCm `gfx1100`, `num_warps=16` risks cross-warp barrier overhead and intermittent `SIGSEGV` at large `BLOCK_N`. Use a loop tile instead of giant single-shot blocks.
+- Use `num_warps` in `1, 2, 4, 8` for general masked tiled loops on WSL2 ROCm `gfx1100`. For exact power-of-2 single-shot row reductions (e.g., RMSNorm where `N_COLS == BLOCK >= 2048`), you may also test `num_warps=16` (for `BLOCK >= 2048`) or `32` (for `BLOCK >= 8192`) with an `N_COLS == BLOCK` unmasked branch, `cache_modifier=".cg"`/`".cs"`, and `tl.rsqrt`.
 - Use `cache_modifier=".cg"` on read-once streaming loads and `cache_modifier=".cs"` on write-once outputs for bandwidth-bound kernels; prefer `tl.exp2(x * 1.4426950408889634)` over `tl.exp(x)`.
 - Eliminate extra host/GPU copies in `forward`: avoid unnecessary `.to(dtype)`, `.contiguous()`, `torch.cumsum`, or `torch.cat` before launching `@triton.jit`.
 - Dispatch `(BLOCK, num_warps)` by tensor shape (small/launch-bound vs large/bandwidth-bound) and flatten grids so small rows saturate all 96 CUs.

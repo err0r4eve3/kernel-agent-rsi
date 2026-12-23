@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 )
 
 // Regression (review 2026-12-22): --disable-thinking-on-repair silently stopped
@@ -24,8 +26,8 @@ func TestIsSelfHostedEndpoint(t *testing.T) {
 		"https://api.deepseek.com/v1":      false,
 		"https://8.8.8.8/v1":               false,
 	} {
-		if got := isSelfHostedEndpoint(base); got != want {
-			t.Errorf("isSelfHostedEndpoint(%q)=%v want %v", base, got, want)
+		if got := gateway.IsSelfHostedEndpoint(base); got != want {
+			t.Errorf("IsSelfHostedEndpoint(%q)=%v want %v", base, got, want)
 		}
 	}
 }

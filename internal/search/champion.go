@@ -20,16 +20,6 @@ const confirmSeedOffset = 7919
 // maxConfirmAttempts bounds how many runner-ups are re-tested when the champion fails.
 const maxConfirmAttempts = 3
 
-func joinNonEmpty(parts ...string) string {
-	var out []string
-	for _, p := range parts {
-		if strings.TrimSpace(p) != "" {
-			out = append(out, strings.TrimSpace(p))
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
 // confirmsChampion reports whether this run re-tests its best candidate before reporting it.
 func (r *optimizeRun) confirmsChampion() bool {
 	return !r.cfg.SkipChampionConfirm && r.cfg.Adapter != nil && r.cfg.Verifier != nil
@@ -60,12 +50,23 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 	seed += confirmSeedOffset
 	for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
 		best := r.arch.Best()
+		isFallback := false
 		if best == nil || best.ID == "root" || best.SpeedupPct <= 0 {
-			return nil
+			if fb := r.arch.BestFallbackForConfirm(); fb != nil {
+				best = fb
+				isFallback = true
+			} else {
+				return nil
+			}
 		}
 		if best.Confirmed != nil { // by an earlier run on the same state file; a failed one is not valid
 			r.sum.Telemetry.ChampionConfirmed = true
 			return nil
+		}
+		if r.cfg.EnableDropout && !isFallback {
+			if pruned, ok := r.runOptimizationDropout(ctx, best); ok && pruned != nil {
+				best = pruned
+			}
 		}
 		r.sum.Telemetry.ChampionConfirmRuns++
 		cfg := r.screenConfig(best.ID, best.SourcePath, best.Family)
@@ -78,6 +79,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		// The re-test is a plain full measurement: no memory episode and no shortcuts.
 		cfg.MemoryStore = nil
 		cfg.T1Resident = nil
+		cfg.ResidentT2 = false
 		cfg.T1PruneMaxRegressionPct = 0
 		cfg.T1PruneAuditRate = 0
 		cfg.AdaptiveT2 = false
@@ -92,13 +94,27 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			best.ConfirmGainPct = &g
 		}
 		if confirmed {
+			best.Valid = true
+			if isFallback {
+				best.Verdict = "GAIN"
+				best.SpeedupPct = *best.ConfirmGainPct
+				r.mu.Lock()
+				r.arch.rebuildDerived()
+				r.mu.Unlock()
+			}
 			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, procs)
 			r.sum.Telemetry.ChampionConfirmed = true
 			r.storeConfirmedGain(ctx, best)
 			return nil
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
-		r.demote(ctx, best)
+		if !isFallback {
+			r.demote(ctx, best)
+		} else {
+			r.mu.Lock()
+			r.arch.rebuildDerived()
+			r.mu.Unlock()
+		}
 		r.arch.RebuildPerCaseBest()
 	}
 	return nil
@@ -187,14 +203,14 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 		if s == "" {
 			continue
 		}
-		if len(s) > 560 {
-			s = s[:560] + " ...[truncated]"
+		if len(s) > 2000 {
+			s = s[:2000] + " ...[truncated]"
 		}
 		parts = append(parts, s)
 	}
 	joined := strings.Join(parts, "\n")
-	if len(joined) > 1200 {
-		joined = joined[:1200] + " ...[truncated]"
+	if len(joined) > 4000 {
+		joined = joined[:4000] + " ...[truncated]"
 	}
 	return joined
 }

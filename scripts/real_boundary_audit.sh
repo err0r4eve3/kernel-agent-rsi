@@ -97,10 +97,10 @@ run_audit() {
     warns=$((warns + 1))
   fi
 
-  # Check 3: core verification APIs must have >=1 non-test production caller.
+  # Check 3: core verification and optimization APIs must have >=1 non-test production caller.
   c3_bad=0
   c3_checked=0
-  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads; do
+  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules; do
     # Only enforce if the symbol is defined in internal/ or cmd/ non-test Go code.
     def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
     [ -n "$def_files" ] || continue
@@ -170,13 +170,34 @@ run_audit() {
     fails=$((fails + c4_bad))
   fi
 
-  # Check 5: Architecture boundary lint (A1-A6) when scripts/arch_lint.sh is present.
+  # Check 5: Architecture boundary lint (A1-A7) when scripts/arch_lint.sh is present.
   if [ -x "$root/scripts/arch_lint.sh" ]; then
     if "$root/scripts/arch_lint.sh" "$root"; then
       echo "PASS [C5 arch-lint]"
     else
       echo "FAIL [C5 arch-lint] scripts/arch_lint.sh failed"
       fails=$((fails + 1))
+    fi
+  fi
+
+  # Check 6: Key OptimizeConfig fields must be consumed in internal/search outside optimize_config.go.
+  c6_bad=0
+  c6_checked=0
+  opt_cfg="$root/internal/search/optimize_config.go"
+  if [ -f "$opt_cfg" ]; then
+    for fld in ProfilerBackend ObjectiveMode VerifierRulesDir SearchResidentT2 EnableDropout; do
+      grep -qE "^[[:space:]]*${fld}[[:space:]]+" "$opt_cfg" || continue
+      c6_checked=$((c6_checked + 1))
+      hits=$(grep -rnE "(^|[^A-Za-z0-9_])${fld}([^A-Za-z0-9_]|$)" "$root/internal/search" --include='*.go' --exclude='*_test.go' --exclude='optimize_config.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' || true)
+      if [ -z "$hits" ]; then
+        echo "FAIL [C6 unread-optimize-config] $fld declared in optimize_config.go but never consumed in internal/search/"
+        c6_bad=$((c6_bad + 1))
+      fi
+    done
+    if [ "$c6_bad" -eq 0 ]; then
+      echo "PASS [C6 optimize-config-consumed] ($c6_checked field(s))"
+    else
+      fails=$((fails + c6_bad))
     fi
   fi
 
@@ -199,6 +220,9 @@ run_selftest() {
            "$bad_root/examples/maca_adapter" \
            "$bad_root/internal/verify" \
            "$bad_root/internal/adapter" \
+           "$bad_root/internal/evo" \
+           "$bad_root/internal/search" \
+           "$bad_root/internal/harness" \
            "$bad_root/cmd/app" \
            "$bad_root/specs/archive"
 
@@ -214,6 +238,12 @@ run_selftest() {
   # Bad C3 (expanded): CheckHostGuard defined, called only in *_test.go
   printf 'package adapter\nfunc CheckHostGuard() {}\n' > "$bad_root/internal/adapter/host_guard.go"
   printf 'package adapter\nfunc TestHG() { CheckHostGuard() }\n' > "$bad_root/internal/adapter/host_guard_test.go"
+  # Bad C3 (2026-12-23 audit): unwired optimizer/bandit/alignment/rules APIs
+  printf 'package evo\nfunc NewEagleOptimizer() {}\nfunc NewEnsembleBandit() {}\n' > "$bad_root/internal/evo/eagle.go"
+  printf 'package search\nfunc CheckBottleneckAlignment() {}\n' > "$bad_root/internal/search/antitrivial.go"
+  printf 'package harness\nfunc LoadVerifierRules() {}\nfunc CheckVerifierRules() {}\n' > "$bad_root/internal/harness/rule_miner.go"
+  # Bad C6 (2026-12-23 audit): ProfilerBackend declared in OptimizeConfig but never read
+  printf 'package search\ntype OptimizeConfig struct {\n\tProfilerBackend string\n}\n' > "$bad_root/internal/search/optimize_config.go"
   # Bad C4: go.mod requires modernc.org/sqlite while spec claims 零外部依赖
   printf 'module demo\n\ngo 1.26.0\n\nrequire (\n\tmodernc.org/sqlite v1.64.0\n)\n' > "$bad_root/go.mod"
   printf '# Demo\n\n## 约束\n- 保持零外部依赖。\n' > "$bad_root/specs/2026-12-22-a.md"
@@ -222,7 +252,7 @@ run_selftest() {
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"

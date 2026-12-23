@@ -14,6 +14,30 @@ type llmUsage struct {
 	tpsCnt                                         int
 }
 
+func (r *optimizeRun) recordLLMCallCounts(prop ProposalResponse, err error, isExecutor bool) {
+	succeeded := prop.LLMCallCount
+	failed := prop.FailedLLMCallCount
+	if succeeded == 0 && failed == 0 {
+		if err == nil {
+			succeeded = 1
+		} else {
+			failed = 1
+		}
+	}
+	total := succeeded + failed
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sum.Telemetry.LLMCalls += total
+	if isExecutor {
+		r.sum.Telemetry.ExecutorCalls += total
+	}
+	if failed > 0 {
+		r.sum.Telemetry.FailedLLMCalls += failed
+	} else if err != nil {
+		r.sum.Telemetry.FailedLLMCalls++
+	}
+}
+
 func (r *optimizeRun) recordPromptTokens(p ProposalResponse) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

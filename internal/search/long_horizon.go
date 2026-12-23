@@ -17,6 +17,8 @@ type longHorizonEngine struct {
 	pop                 *evo.Population
 	grid                *evo.BehaviorGrid
 	puct                evo.EntropicPUCTPolicy
+	ensemble            *evo.EnsembleBandit
+	lastEscapeArm       string
 	storeDB             *store.DB
 	campaignID          string
 	archTag             string
@@ -43,15 +45,20 @@ func newLongHorizonEngine(ctx context.Context, db *store.DB, campaignID, archTag
 	if db != nil && campaignID != "" {
 		_ = pop.LoadFromStore(ctx, db, campaignID)
 	}
-	return &longHorizonEngine{
+	lh := &longHorizonEngine{
 		pop:        pop,
 		grid:       evo.NewBehaviorGrid(),
 		puct:       evo.EntropicPUCTPolicy{Beta: 2.0, CPUCT: 1.2},
+		ensemble:   evo.NewEnsembleBandit([]string{"entropic_puct", "deep_sweep", "bandit_explore"}, 1.414),
 		storeDB:    db,
 		campaignID: campaignID,
 		archTag:    archTag,
 		lastResets: pop.ResetsCount(),
 	}
+	if db != nil {
+		lh.activeHint = lh.RecallForMode(ctx, "", "q2")
+	}
+	return lh
 }
 
 // WarmStartBandit seeds Bandit family priors from historical L2 episodes and cross-campaign
@@ -178,6 +185,17 @@ func (lh *longHorizonEngine) Observe(
 		sum.Telemetry.PlateauEscapes++
 	}
 
+	if lh.lastEscapeArm != "" && lh.ensemble != nil {
+		reward := cand.SpeedupPct
+		if cand.ParentID != "" && cand.ParentID != "root" {
+			reward = cand.ParentDeltaPct
+		}
+		if !cand.Valid {
+			reward = -1.0
+		}
+		lh.ensemble.Record(lh.lastEscapeArm, reward)
+		lh.lastEscapeArm = ""
+	}
 	if lh.storeDB != nil && lh.campaignID != "" {
 		// 1. Feed back retrieval outcome for previously recalled pairs (Q1/Q2 update + 3-fail deactivation).
 		if len(lh.lastRecalledPairIDs) > 0 {
@@ -190,13 +208,17 @@ func (lh *longHorizonEngine) Observe(
 		}
 
 		// 2. A gain becomes experience now, or after the champion re-test when that is on.
-		if cand.Valid && cand.SpeedupPct > 0 {
+		marginalPct := cand.SpeedupPct
+		if cand.ParentID != "" && cand.ParentID != "root" {
+			marginalPct = cand.ParentDeltaPct
+		}
+		if cand.Valid && marginalPct > 0 {
 			if !lh.deferGains {
 				lh.storeGain(ctx, cand, parentSrc, candSrc, sum)
 			}
-		} else if !cand.Valid || cand.SpeedupPct < 0 {
+		} else if !cand.Valid || marginalPct < 0 {
 			outcome := "loss"
-			if !cand.Valid {
+			if !cand.Valid && cand.Verdict != "REGRESSION_VS_PARENT" {
 				outcome = "fail"
 			}
 			_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
@@ -205,7 +227,7 @@ func (lh *longHorizonEngine) Observe(
 				Strategy:       cand.Family,
 				Outcome:        outcome,
 				FailClass:      failClass,
-				SOLDelta:       cand.SpeedupPct / 100.0,
+				SOLDelta:       marginalPct / 100.0,
 				EvidenceNodeID: cand.ID,
 			})
 		}
@@ -225,7 +247,13 @@ func (lh *longHorizonEngine) Observe(
 		}
 	} else {
 		lh.inPlateauActive = false
-		lh.activeHint = ""
+		if lh.storeDB != nil {
+			if hint := lh.RecallForMode(ctx, cand.Family, "q2"); hint != "" {
+				lh.activeHint = hint
+			}
+		} else {
+			lh.activeHint = ""
+		}
 	}
 }
 
@@ -323,13 +351,29 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 		RetrievalMode:      mode,
 		StrictHardwareVeto: lh.archTag != "" || lh.waveWidth > 0,
 		Scope:              "global",
-		MaxBytes:           480,
-		MaxPairs:           1,
-		MaxPitfalls:        2,
-		MaxBullets:         3,
+		MaxBytes:           2400,
+		MaxPairs:           3,
+		MaxPitfalls:        4,
+		MaxBullets:         5,
 	})
 	if err != nil {
 		return ""
+	}
+	if strings.TrimSpace(ctxRes.Rendered) == "" && lh.campaignID != "" && lh.archTag != "" {
+		if crossRes, cerr := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
+			BottleneckTag:      bottleneck,
+			ArchTag:            lh.archTag,
+			WaveWidth:          lh.waveWidth,
+			RetrievalMode:      mode,
+			StrictHardwareVeto: true,
+			Scope:              "global",
+			MaxBytes:           2400,
+			MaxPairs:           3,
+			MaxPitfalls:        4,
+			MaxBullets:         5,
+		}); cerr == nil && strings.TrimSpace(crossRes.Rendered) != "" {
+			ctxRes = crossRes
+		}
 	}
 	lh.lastRecalledPairIDs = ctxRes.PairIDs
 	return strings.TrimSpace(ctxRes.Rendered)
@@ -341,8 +385,29 @@ func (lh *longHorizonEngine) SelectEscapeParent(arch *Archive) *Candidate {
 	}
 	elites := lh.grid.Elites()
 	if len(elites) > 0 {
-		if picked := lh.puct.SelectParent(elites, nil); picked != nil {
+		pool := elites
+		if front, _ := evo.ParetoFrontByCase(elites); len(front) > 0 {
+			pool = front
+		}
+		arm := "entropic_puct"
+		if lh.ensemble != nil {
+			arm = lh.ensemble.Select()
+		}
+		var picked *evo.Node
+		switch arm {
+		case "deep_sweep":
+			picked = (evo.DeepSweepPolicy{}).SelectParent(pool, nil)
+		case "bandit_explore":
+			picked = (evo.BanditExplorePolicy{C: 1.414}).SelectParent(pool, nil)
+		default:
+			picked = lh.puct.SelectParent(pool, nil)
+		}
+		if picked == nil {
+			picked = lh.grid.SampleElite(nil)
+		}
+		if picked != nil {
 			if c, ok := arch.byID[picked.ID]; ok && c != nil && c.Valid {
+				lh.lastEscapeArm = arm
 				return c
 			}
 		}

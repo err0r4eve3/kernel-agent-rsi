@@ -142,7 +142,6 @@ func (p *planExecutor) runStep(ctx context.Context, step PlanStep) error {
 	pf := p.obtainProposal(ctx, step)
 	if err := pf.err; err != nil {
 		p.releaseSnapshot(pf.snap)
-		p.sum.Telemetry.FailedLLMCalls++
 		if isParseFailureError(err) {
 			p.sum.Telemetry.ParseFailures++
 		}
@@ -271,9 +270,8 @@ func (p *planExecutor) obtainProposal(ctx context.Context, step PlanStep) prefet
 	}
 	snap := p.reserve(p.evalsCompleted)
 	preq, turn := p.executorTurn(p.evalsCompleted, snap, step)
-	p.sum.Telemetry.LLMCalls++
-	p.sum.Telemetry.ExecutorCalls++
 	prop, err := p.cfg.Proposer.Propose(ctx, preq)
+	p.recordLLMCallCounts(prop, err, true)
 	p.recordPromptTokens(prop)
 	return prefetchedExec{snap: snap, turn: turn, prop: prop, err: err}
 }
@@ -319,8 +317,7 @@ func (p *planExecutor) settlePrefetch(replan bool, evalDur time.Duration) {
 	}
 	stepID := p.pending.stepID
 	pf := p.receivePrefetch()
-	p.sum.Telemetry.LLMCalls++
-	p.sum.Telemetry.ExecutorCalls++
+	p.recordLLMCallCounts(pf.prop, pf.err, true)
 	p.recordPromptTokens(pf.prop)
 	p.sum.Telemetry.OverlapSavedMs += min(pf.dur, evalDur).Milliseconds()
 	ready := make(chan prefetchedExec, 1)
@@ -353,11 +350,9 @@ func (p *planExecutor) cancelPrefetch() {
 
 func (p *planExecutor) countDiscarded(pf prefetchedExec) {
 	p.releaseSnapshot(pf.snap)
-	p.sum.Telemetry.LLMCalls++
-	p.sum.Telemetry.ExecutorCalls++
+	p.recordLLMCallCounts(pf.prop, pf.err, true)
 	p.recordPromptTokens(pf.prop)
 	if pf.err != nil {
-		p.sum.Telemetry.FailedLLMCalls++
 		if isParseFailureError(pf.err) {
 			p.sum.Telemetry.ParseFailures++
 		}

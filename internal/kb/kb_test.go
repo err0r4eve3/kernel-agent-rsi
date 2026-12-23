@@ -164,3 +164,67 @@ func TestLoadSkipsSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *testing.T) {
+	kbDir := filepath.Join("..", "..", "kb")
+	st, err := Load(kbDir)
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", kbDir, err)
+	}
+	checks := []struct {
+		query string
+		want  string
+	}{
+		{"causal_conv1d initial_state depthwise triton", "initial_state"},
+		{"moe_topk_gating_softmax expert_groups topk triton", "expert_groups"},
+		{"mla_decode_attention kv_lora_rank split-kv triton", "BLOCK_H=16"},
+	}
+	for _, tc := range checks {
+		hits := st.SearchWithOptions(tc.query, SearchOptions{
+			Limit:           4,
+			MaxSnippetRunes: 1600,
+			ExcludeBackends: []string{"maca"},
+			PreferBackends:  []string{"triton", "rocm", "generic"},
+		})
+		if len(hits) == 0 {
+			t.Fatalf("query %q returned no hits", tc.query)
+		}
+		foundWant := false
+		for _, h := range hits {
+			if h.Backend == "maca" {
+				t.Fatalf("query %q returned excluded maca card %q", tc.query, h.ID)
+			}
+			if len(h.Snippet) > 0 && containsFold(h.Snippet, tc.want) {
+				foundWant = true
+			}
+		}
+		if !foundWant {
+			t.Fatalf("query %q expected %q in returned snippets, got %+v", tc.query, tc.want, hits)
+		}
+	}
+}
+
+func containsFold(s, sub string) bool {
+	return len(sub) == 0 || len(s) >= len(sub) && func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			match := true
+			for j := 0; j < len(sub); j++ {
+				a, b := s[i+j], sub[j]
+				if a >= 'A' && a <= 'Z' {
+					a += 'a' - 'A'
+				}
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				if a != b {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}()
+}

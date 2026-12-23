@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -101,6 +102,33 @@ func mergeAgentFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags m
 	if o.useFlag(setFlags, "long-horizon", "enable_long_horizon") {
 		ocfg.EnableLongHorizon = o.longHorizon
 	}
+	if o.useFlag(setFlags, "use-tool-loop", "use_tool_micro_loop") {
+		ocfg.UseToolMicroLoop = o.optUseToolLoop
+	}
+	if o.useFlag(setFlags, "max-tool-turns", "max_tool_turns") {
+		ocfg.MaxToolTurns = o.maxToolTurns
+	}
+	if o.useFlag(setFlags, "profiler-backend", "profiler_backend") {
+		ocfg.ProfilerBackend = o.profilerBackend
+	}
+	if o.useFlag(setFlags, "resident-t2", "search_resident_t2") {
+		ocfg.SearchResidentT2 = o.searchResidentT2
+	}
+	if o.useFlag(setFlags, "objective-mode", "objective_mode") {
+		ocfg.ObjectiveMode = o.objectiveMode
+	}
+	if o.useFlag(setFlags, "enable-dropout", "enable_dropout") {
+		ocfg.EnableDropout = o.enableDropout
+	}
+	if o.useFlag(setFlags, "rsi-state-dir", "verifier_rules_dir") && o.rsiStateDir != "" {
+		ocfg.VerifierRulesDir = o.rsiStateDir
+	}
+	if setFlags["memory-root"] && o.memRoot != "" {
+		ocfg.MemoryRoot = o.memRoot
+	}
+	if setFlags["db"] && o.optDBPath != "" {
+		ocfg.DBPath = o.optDBPath
+	}
 }
 
 // attachOptimizeStore opens --db into ocfg. The caller closes the returned DB.
@@ -119,6 +147,83 @@ func attachOptimizeStore(ocfg *search.OptimizeConfig, o *optimizeOptions) (*stor
 		ocfg.SealRoot = o.optSealRoot
 	}
 	return db, nil
+}
+
+func isDisabledPath(v string) bool {
+	s := strings.ToLower(strings.TrimSpace(v))
+	return s == "none" || s == "off" || s == "false"
+}
+
+func isInsideTempDir(p string) bool {
+	if p == "" {
+		return false
+	}
+	absP, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	tmp := os.TempDir()
+	absTmp, err := filepath.Abs(tmp)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absTmp, absP)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolvePersistentLearningPaths auto-enables cross-run memory, SQLite DB, and evolved verifier rules
+// unless explicitly disabled via "none"/"off". Temp output dirs keep their stores inside OutputDir so
+// automated tests never pollute the repo root.
+func resolvePersistentLearningPaths(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags map[string]bool) (memRoot, dbPath, rulesDir string) {
+	if o.useFlag(setFlags, "rsi-state-dir", "verifier_rules_dir") && o.rsiStateDir != "" {
+		rulesDir = o.rsiStateDir
+	} else if ocfg.VerifierRulesDir != "" {
+		rulesDir = ocfg.VerifierRulesDir
+	} else if env := os.Getenv("KARSI_RSI_STATE_DIR"); env != "" {
+		rulesDir = env
+	} else {
+		rulesDir = ".karsi-rsi-state"
+	}
+	if isDisabledPath(rulesDir) {
+		rulesDir = ""
+	}
+
+	tempOut := isInsideTempDir(ocfg.OutputDir)
+
+	if setFlags["memory-root"] {
+		memRoot = o.memRoot
+	} else if ocfg.MemoryRoot != "" {
+		memRoot = ocfg.MemoryRoot
+	} else if env := os.Getenv("KARSI_MEMORY_ROOT"); env != "" {
+		memRoot = env
+	} else if tempOut {
+		memRoot = filepath.Join(ocfg.OutputDir, ".karsi-memory")
+	} else if rulesDir != "" {
+		memRoot = filepath.Join(rulesDir, "memory")
+	} else {
+		memRoot = ".karsi-memory"
+	}
+	if isDisabledPath(memRoot) {
+		memRoot = ""
+	}
+
+	if setFlags["db"] {
+		dbPath = o.optDBPath
+	} else if ocfg.DBPath != "" {
+		dbPath = ocfg.DBPath
+	} else if env := os.Getenv("KARSI_DB_PATH"); env != "" {
+		dbPath = env
+	} else if tempOut {
+		dbPath = filepath.Join(ocfg.OutputDir, "karsi.db")
+	} else if rulesDir != "" {
+		dbPath = filepath.Join(rulesDir, "karsi.db")
+	} else {
+		dbPath = ".karsi-rsi-state/karsi.db"
+	}
+	if isDisabledPath(dbPath) {
+		dbPath = ""
+	}
+	return memRoot, dbPath, rulesDir
 }
 
 // enableToolMicroLoop switches to the tool micro-loop; an openai proposer is
@@ -140,7 +245,23 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 		if !op.DisableThinking && !op.DisableThinkingOnRepair {
 			repairMode = strongMode
 		}
-		ocfg.OrchestrateClient = gateway.NewLLMClient(map[string]gateway.RoleProfile{
+		maxTok := op.MaxTokens
+		if maxTok <= 0 {
+			maxTok = op.ThinkingBudget
+		}
+		if maxTok <= 0 {
+			maxTok = 16384
+		}
+		repairMaxTok := maxTok
+		if op.RepairThinkingBudget > 0 {
+			repairMaxTok = op.RepairThinkingBudget
+		}
+		var tempPtr *float64
+		if op.Temperature != nil {
+			t := *op.Temperature
+			tempPtr = &t
+		}
+		cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
 			"strong_proposer": {
 				Name:               "strong_proposer",
 				BaseURL:            op.BaseURL,
@@ -149,11 +270,14 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				AllowNoAPIKey:      op.AllowNoAPIKey,
 				ThinkingDialect:    dialect,
 				ThinkingMode:       strongMode,
-				MaxTokens:          op.MaxTokens,
+				MaxTokens:          maxTok,
+				Temperature:        tempPtr,
 				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        1,
+				Concurrency:        4,
 				Stream:             op.Stream,
 				ChunkTimeout:       op.ChunkTimeout,
+				Timeout:            op.Timeout,
+				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
@@ -166,11 +290,14 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				AllowNoAPIKey:      op.AllowNoAPIKey,
 				ThinkingDialect:    dialect,
 				ThinkingMode:       repairMode,
-				MaxTokens:          op.MaxTokens,
+				MaxTokens:          repairMaxTok,
+				Temperature:        tempPtr,
 				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        1,
+				Concurrency:        4,
 				Stream:             op.Stream,
 				ChunkTimeout:       op.ChunkTimeout,
+				Timeout:            op.Timeout,
+				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
@@ -183,16 +310,23 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				AllowNoAPIKey:      op.AllowNoAPIKey,
 				ThinkingDialect:    dialect,
 				ThinkingMode:       repairMode,
-				MaxTokens:          op.MaxTokens,
+				MaxTokens:          repairMaxTok,
+				Temperature:        tempPtr,
 				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        1,
+				Concurrency:        4,
 				Stream:             op.Stream,
 				ChunkTimeout:       op.ChunkTimeout,
+				Timeout:            op.Timeout,
+				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
 			},
 		})
+		if ocfg.OutputDir != "" {
+			cl.TracePath = filepath.Join(ocfg.OutputDir, "llm-trace.jsonl")
+		}
+		ocfg.OrchestrateClient = cl
 		ocfg.Proposer = nil
 	}
 }

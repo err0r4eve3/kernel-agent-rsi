@@ -107,6 +107,14 @@ func TestThinkingDialectsAndDualConstructors(t *testing.T) {
 	if p3["reasoning_effort"] != "high" {
 		t.Fatalf("expected reasoning_effort=high, got %#v", p3)
 	}
+	p4 := map[string]any{}
+	applyThinkingDialect(p4, "http://x", "deepseek-v4.1-flash", caps, DialectThinkingObj, ThinkingLow)
+	if th, ok := p4["thinking"].(map[string]string); !ok || th["type"] != "enabled" {
+		t.Fatalf("expected thinking.type=enabled, got %#v", p4)
+	}
+	if p4["reasoning_effort"] != "low" {
+		t.Fatalf("expected reasoning_effort=low with DialectThinkingObj, got %#v", p4)
+	}
 }
 
 func TestSSEAssemblyWatchdogAndStarvationRetry(t *testing.T) {

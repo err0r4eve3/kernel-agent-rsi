@@ -3,7 +3,9 @@ package funnel
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -23,8 +25,9 @@ var verdictSeverity = map[string]int{
 type Aggregate struct {
 	TotalControlUs   float64 `json:"total_control_us"`
 	TotalCandidateUs float64 `json:"total_candidate_us"`
-	// GainPct is the weighted total-time reduction: 100*(1 - sum w*cand / sum w*ctrl).
+	// GainPct is the weighted total-time or geomean latency reduction %.
 	GainPct       float64 `json:"gain_pct"`
+	ObjectiveMode string  `json:"objective_mode,omitempty"`
 	WorstVerdict  string  `json:"worst_verdict"`
 	HasGain       bool    `json:"has_gain"`
 	HasRegression bool    `json:"has_regression"`
@@ -34,7 +37,7 @@ type Aggregate struct {
 }
 
 // Pass is the promotion rule: at least one significant GAIN, no case REGRESSION, no NOISY,
-// no INCORRECT/CHECK_MEASUREMENT, and a positive weighted total-time reduction.
+// no INCORRECT/CHECK_MEASUREMENT, and a positive weighted objective reduction.
 func (a Aggregate) Pass() bool {
 	return a.HasGain && !a.HasRegression && !a.HasNoisy && !a.HasBad && a.GainPct > 0
 }
@@ -56,9 +59,19 @@ func caseIDOf(v any) (int, bool) {
 
 // AggregateVerdicts computes the weighted total-time objective and the worst verdict.
 func AggregateVerdicts(verdicts []verify.VerdictResult, weights map[int]float64) Aggregate {
-	agg := Aggregate{WorstVerdict: "UNKNOWN"}
+	return AggregateVerdictsWithMode(verdicts, weights, "total_time")
+}
+
+// AggregateVerdictsWithMode computes either weighted "total_time" or "geomean" objective reduction.
+func AggregateVerdictsWithMode(verdicts []verify.VerdictResult, weights map[int]float64, mode string) Aggregate {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m != "geomean" {
+		m = "total_time"
+	}
+	agg := Aggregate{WorstVerdict: "UNKNOWN", ObjectiveMode: m}
 	worstSev := -1
 	var wCtrl, wCand float64
+	var logRatioSum, wSum float64
 	for _, v := range verdicts {
 		if sev, ok := verdictSeverity[v.Verdict]; ok && sev > worstSev {
 			worstSev = sev
@@ -87,16 +100,22 @@ func AggregateVerdicts(verdicts []verify.VerdictResult, weights map[int]float64)
 		agg.TotalCandidateUs += *v.CandidateUs
 		wCtrl += w * *v.ControlUs
 		wCand += w * *v.CandidateUs
+		logRatioSum += w * math.Log(*v.CandidateUs / *v.ControlUs)
+		wSum += w
 		agg.CasesTimed++
 	}
-	if wCtrl > 0 {
+	if m == "geomean" && wSum > 0 {
+		agg.GainPct = 100.0 * (1.0 - math.Exp(logRatioSum/wSum))
+	} else if wCtrl > 0 {
 		agg.GainPct = 100.0 * (1.0 - wCand/wCtrl)
 	}
 	return agg
 }
 
-func weightedT1GainPct(summary []T1CaseResult, weights map[int]float64) float64 {
-	var wCtrl, wCand float64
+// WeightedT1GainPctWithMode computes T1 gain % using either weighted "total_time" or "geomean".
+func WeightedT1GainPctWithMode(summary []T1CaseResult, weights map[int]float64, mode string) float64 {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	var wCtrl, wCand, logRatioSum, wSum float64
 	for _, s := range summary {
 		if s.ControlUs <= 0 || s.CandidateUs <= 0 {
 			continue
@@ -109,9 +128,21 @@ func weightedT1GainPct(summary []T1CaseResult, weights map[int]float64) float64 
 		}
 		wCtrl += w * s.ControlUs
 		wCand += w * s.CandidateUs
+		logRatioSum += w * math.Log(s.CandidateUs/s.ControlUs)
+		wSum += w
+	}
+	if m == "geomean" {
+		if wSum <= 0 {
+			return 0
+		}
+		return 100.0 * (1.0 - math.Exp(logRatioSum/wSum))
 	}
 	if wCtrl <= 0 {
 		return 0
 	}
 	return 100.0 * (1.0 - wCand/wCtrl)
+}
+
+func weightedT1GainPct(summary []T1CaseResult, weights map[int]float64) float64 {
+	return WeightedT1GainPctWithMode(summary, weights, "total_time")
 }

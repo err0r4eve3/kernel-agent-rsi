@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -87,8 +88,14 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 		return nil
 	}
 	r.sum.Telemetry.CandidatesEvaluated++
-	xg, xv := weightedVerdictGain(xrep.Verdicts, r.cfg.CaseWeights)
+	xg, xv := weightedVerdictGainMode(xrep.Verdicts, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
 	xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
+	bestParentGain := math.Max(c.gainPct, partner.SpeedupPct)
+	deltaOverBest := computeParentDeltaPct("parents", bestParentGain, xg)
+	xValid := xrep.Passed && deltaOverBest > 0
+	if xrep.Passed && deltaOverBest <= 0 {
+		xv = "REGRESSION_VS_PARENT"
+	}
 	r.mu.Lock()
 	r.arch.Record(Candidate{
 		ID:              xID,
@@ -98,17 +105,20 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 		SourcePath:      xPath,
 		Verdict:         xv,
 		SpeedupPct:      xg,
+		ParentDeltaPct:  deltaOverBest,
 		CaseLatenciesUs: xLats,
 		CaseVerdicts:    xVerds,
 		FeatureX:        c.featX,
 		FeatureY:        int(xg / 5.0),
 		Island:          c.snap.iter % maxInt(1, r.arch.NumIslands),
-		Valid:           xrep.Passed,
+		Valid:           xValid,
 	}, merged)
-	r.feedback.push(feedbackResult, fmt.Sprintf("%s (crossover of %s and %s): %s %.2f%%", xID, c.id, partner.ID, xv, xg))
-	if xrep.Passed && xg > c.gainPct && xg > partner.SpeedupPct {
+	r.feedback.push(feedbackResult, fmt.Sprintf("%s (crossover of %s and %s): %s %.2f%% (vs best parent %+.2f%%)", xID, c.id, partner.ID, xv, xg, deltaOverBest))
+	if xValid {
 		r.sum.Telemetry.CrossoverWins++
-		r.bandit.Observe(family, xg, true)
+		r.bandit.Observe(family, deltaOverBest, true)
+	} else {
+		r.bandit.Observe(family, deltaOverBest, false)
 	}
 	r.saveSearchStateLocked()
 	r.mu.Unlock()

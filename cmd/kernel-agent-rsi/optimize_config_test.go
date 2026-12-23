@@ -115,8 +115,15 @@ var flagToConfigField = map[string]string{
 	"guided-json":         "EnableGuidedJSON",
 	"long-horizon":        "EnableLongHorizon",
 	"use-tool-loop":       "UseToolMicroLoop",
+	"max-tool-turns":      "MaxToolTurns",
+	"profiler-backend":    "ProfilerBackend",
+	"resident-t2":         "SearchResidentT2",
+	"objective-mode":      "ObjectiveMode",
+	"enable-dropout":      "EnableDropout",
 	"campaign-id":         "CampaignID",
 	"seal-root":           "SealRoot",
+	"rsi-state-dir":       "VerifierRulesDir",
+	"memory-root":         "MemoryRoot",
 	"arch-spec":           "ArchSpec",
 	"lint-policy":         "LintPolicy",
 	"resident-cmd":        "ResidentCmd",
@@ -134,7 +141,6 @@ var nonConfigFlags = map[string]bool{
 	"llm-temperature":            true,
 	"llm-extra-body":             true,
 	"kb-dir":                     true,
-	"memory-root":                true,
 	"adapter-spec":               true,
 	"adapter-cmd":                true,
 	"stream":                     true,
@@ -215,8 +221,8 @@ func TestEveryOptimizeConfigFlagHonorsZeroAndOverride(t *testing.T) {
 			// CLI-only fields wired separately (e.g. use-tool-loop? No, all mapped fields have json tags except if omitted).
 			continue
 		}
-		if flagName == "campaign-id" || flagName == "seal-root" {
-			// Wired in attachOptimizeStore when --db is set.
+		if flagName == "campaign-id" || flagName == "seal-root" || flagName == "rsi-state-dir" || flagName == "memory-root" {
+			// Wired in attachOptimizeStore / resolvePersistentLearningPaths.
 			continue
 		}
 
@@ -296,5 +302,21 @@ func TestEveryOptimizeConfigFlagHonorsZeroAndOverride(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestOptimizeDefaultCrossRunLearningPaths(t *testing.T) {
+	tmp := t.TempDir()
+	var ocfg search.OptimizeConfig
+	ocfg.OutputDir = tmp
+	o := &optimizeOptions{}
+	mem, db, rules := resolvePersistentLearningPaths(&ocfg, o, map[string]bool{})
+	if !strings.HasPrefix(mem, tmp) || !strings.HasPrefix(db, tmp) || rules != ".karsi-rsi-state" {
+		t.Fatalf("expected temp-isolated default stores and .karsi-rsi-state rules, got mem=%q db=%q rules=%q", mem, db, rules)
+	}
+	oOff := &optimizeOptions{memRoot: "none", optDBPath: "none", rsiStateDir: "none"}
+	mem2, db2, rules2 := resolvePersistentLearningPaths(&ocfg, oOff, map[string]bool{"memory-root": true, "db": true, "rsi-state-dir": true})
+	if mem2 != "" || db2 != "" || rules2 != "" {
+		t.Fatalf("expected explicit 'none' to disable stores, got mem=%q db=%q rules=%q", mem2, db2, rules2)
 	}
 }

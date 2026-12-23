@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
@@ -28,12 +29,19 @@ type BuiltinConfig struct {
 	KB              *kb.Store
 	Policy          *verify.PreflightPolicy
 	ArchSpec        *verify.ArchSpec
-	AllowWholeFile  bool
-	MaxEdits        int
-	MaxReplaceBytes int
-	SourceProvider  func() SourceSnapshot
+	EvolvedRules    []harness.VerifierRule
+	AllowWholeFile    bool
+	MaxEdits          int
+	MaxReplaceBytes   int
+	ProtectedPatterns []string
+	SourceProvider    func() SourceSnapshot
 	// OnPatchChecked is invoked on every lint_and_check_patch call (e.g. to cache the verified patch).
 	OnPatchChecked func(res LintPatchResult, edits []patch.EditOp, overrides map[string]string)
+	// Optional GPU execution and live profiling callbacks injected by upper layers (keeps L1 decoupled).
+	QuickEvalFn     func(ctx context.Context, source string, cases []int) (any, error)
+	ProfileKernelFn func(ctx context.Context, source string, cases []int, backend string) (any, error)
+	// OnSubmit is invoked when the agent explicitly submits its finalized candidate in a GPU tool loop.
+	OnSubmit func(hypothesis, family string)
 }
 
 // SessionTracker records the latest lint_and_check_patch call in a micro-loop.
@@ -87,13 +95,17 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	// 1. lint_and_check_patch — single most valuable tool for weak models.
 	reg.Register(ToolDef{
 		Name:        "lint_and_check_patch",
-		Description: "Apply minimal SEARCH/REPLACE edits (or param_overrides) in memory, verify protected regions and delimiter balance, and run karsi-verify lint kernel.",
+		Description: "Apply SEARCH/REPLACE edits, hashline_edits, param_overrides, or full-file candidate_source (when allowed) in memory, verify protected regions and delimiter balance, and run karsi-verify lint kernel.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"candidate_source": map[string]any{
+					"type":        "string",
+					"description": "Optional full rewritten kernel source (allowed in interactive GPU tool-loop mode).",
+				},
 				"edits": map[string]any{
 					"type":        "array",
-					"description": "Ordered minimal search/replace operations against the parent source.",
+					"description": "Ordered search/replace operations against the active source.",
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -131,11 +143,12 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		},
 	}, func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
-			Edits          []patch.EditOp     `json:"edits"`
-			HashlineEdits  []patch.HashlineOp `json:"hashline_edits"`
-			ParamOverrides map[string]string  `json:"param_overrides"`
-			Source         string             `json:"source"`
-			FilePath       string             `json:"file_path"`
+			CandidateSource string             `json:"candidate_source"`
+			Edits           []patch.EditOp     `json:"edits"`
+			HashlineEdits   []patch.HashlineOp `json:"hashline_edits"`
+			ParamOverrides  map[string]string  `json:"param_overrides"`
+			Source          string             `json:"source"`
+			FilePath        string             `json:"file_path"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, fmt.Errorf("invalid lint_and_check_patch arguments: %w", err)
@@ -151,17 +164,20 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			snap.FilePath = args.FilePath
 		}
 		res := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
-			ParentSource:    snap.ParentSource,
-			BrokenSource:    snap.BrokenSource,
-			FilePath:        snap.FilePath,
-			Edits:           args.Edits,
-			HashlineEdits:   args.HashlineEdits,
-			ParamOverrides:  args.ParamOverrides,
-			AllowWholeFile:  cfg.AllowWholeFile,
-			MaxEdits:        cfg.MaxEdits,
-			MaxReplaceBytes: cfg.MaxReplaceBytes,
-			Policy:          cfg.Policy,
-			ArchSpec:        cfg.ArchSpec,
+			ParentSource:      snap.ParentSource,
+			BrokenSource:      snap.BrokenSource,
+			FilePath:          snap.FilePath,
+			CandidateSource:   args.CandidateSource,
+			Edits:             args.Edits,
+			HashlineEdits:     args.HashlineEdits,
+			ParamOverrides:    args.ParamOverrides,
+			AllowWholeFile:    cfg.AllowWholeFile,
+			MaxEdits:          cfg.MaxEdits,
+			MaxReplaceBytes:   cfg.MaxReplaceBytes,
+			ProtectedPatterns: cfg.ProtectedPatterns,
+			Policy:            cfg.Policy,
+			ArchSpec:          cfg.ArchSpec,
+			EvolvedRules:      cfg.EvolvedRules,
 		})
 		if cfg.OnPatchChecked != nil {
 			cfg.OnPatchChecked(res, args.Edits, args.ParamOverrides)
@@ -414,6 +430,113 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				args.Limit = 5
 			}
 			return map[string]any{"hits": cfg.KB.Search(args.Query, args.Limit)}, nil
+		})
+	}
+
+	// 5. Optional GPU evaluation, profiling, and explicit submission tools (injected via callbacks).
+	if cfg.QuickEvalFn != nil {
+		reg.Register(ToolDef{
+			Name:        "quick_eval",
+			Description: "Compile, check correctness, and time the current draft kernel (or explicit source) across selected or all cases. Returns per-case latencies, speedups, geomean speedup, and exact error stderr on failure.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cases":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional case IDs to evaluate (omit for all cases)."},
+					"source": map[string]any{"type": "string", "description": "Optional explicit kernel source (defaults to active draft/parent)."},
+				},
+			},
+		}, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				Cases  []int  `json:"cases"`
+				Source string `json:"source"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return nil, fmt.Errorf("invalid quick_eval arguments: %w", err)
+				}
+			}
+			var snap SourceSnapshot
+			if cfg.SourceProvider != nil {
+				snap = cfg.SourceProvider()
+			}
+			src := args.Source
+			if strings.TrimSpace(src) == "" {
+				src = snap.ParentSource
+			}
+			// Mandatory lint & protected-region check before running candidate code on GPU.
+			lres := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
+				ParentSource:      snap.ParentSource,
+				FilePath:          snap.FilePath,
+				CandidateSource:   src,
+				AllowWholeFile:    true,
+				ProtectedPatterns: cfg.ProtectedPatterns,
+				Policy:            cfg.Policy,
+				ArchSpec:          cfg.ArchSpec,
+				EvolvedRules:      cfg.EvolvedRules,
+			})
+			if !lres.OK {
+				return map[string]any{
+					"passed":      false,
+					"error_stage": "lint",
+					"lint_result": lres.ToolSummary(),
+				}, nil
+			}
+			return cfg.QuickEvalFn(ctx, src, args.Cases)
+		})
+	}
+	if cfg.ProfileKernelFn != nil {
+		reg.Register(ToolDef{
+			Name:        "profile_kernel",
+			Description: "Profile the current draft kernel (or explicit source) to inspect achieved bandwidth, SOL%, Triton launch metadata (warps/stages/LDS/waves_per_eu/regs), or hardware counters.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cases":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional case IDs to profile (omit for representative shapes)."},
+					"backend": map[string]any{"type": "string", "description": "Optional profiler backend override (rocprofv3, ncu, nsys, mcprofiler, resident)."},
+					"source":  map[string]any{"type": "string", "description": "Optional explicit kernel source (defaults to active draft/parent)."},
+				},
+			},
+		}, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				Cases   []int  `json:"cases"`
+				Backend string `json:"backend"`
+				Source  string `json:"source"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return nil, fmt.Errorf("invalid profile_kernel arguments: %w", err)
+				}
+			}
+			src := args.Source
+			if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
+				src = cfg.SourceProvider().ParentSource
+			}
+			return cfg.ProfileKernelFn(ctx, src, args.Cases, args.Backend)
+		})
+	}
+	if cfg.QuickEvalFn != nil || cfg.ProfileKernelFn != nil {
+		reg.Register(ToolDef{
+			Name:        "submit_candidate",
+			Description: "Finalize and submit the best validated draft from this tool micro-loop for full paired evaluation.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"hypothesis": map[string]any{"type": "string"},
+					"family":     map[string]any{"type": "string"},
+				},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				Hypothesis string `json:"hypothesis"`
+				Family     string `json:"family"`
+			}
+			if len(raw) > 0 {
+				_ = json.Unmarshal(raw, &args)
+			}
+			if cfg.OnSubmit != nil {
+				cfg.OnSubmit(args.Hypothesis, args.Family)
+			}
+			return map[string]any{"submitted": true, "hypothesis": args.Hypothesis, "family": args.Family}, nil
 		})
 	}
 

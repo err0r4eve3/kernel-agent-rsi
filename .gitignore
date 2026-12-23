@@ -7,6 +7,7 @@ attempts/
 results/
 .state/
 .karsi-memory/
+.karsi-rsi-state/
 .karsi-queue/
 .karsi-cache.json
 /target/

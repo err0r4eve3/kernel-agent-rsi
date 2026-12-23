@@ -12,7 +12,9 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -74,7 +76,11 @@ type TuneConfig struct {
 	T1Resident      *adapter.ResidentWorker
 	Verifier        *verify.Client
 	MemoryStore     *memory.Store
+	Store           *store.DB
+	StudyID         string
 	ArchSpec        *verify.ArchSpec
+	EvolvedRules    []harness.VerifierRule
+	ObjectiveMode   string
 	MultiFidelity   bool
 	PromoteTopK     int
 	CacheFile       string
@@ -101,6 +107,8 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 		return TuneReport{}, err
 	}
 	switch t.rep.Strategy {
+	case "eagle":
+		err = t.sweepEagle()
 	case "coordinate":
 		err = t.sweepCoordinate()
 	case "surrogate":
@@ -210,7 +218,7 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 		t.mu.Lock()
 		t.rep.T1Screened++
 		t.mu.Unlock()
-		trial.SpeedupPct = meanT1GainPct(srep.T1Summary)
+		trial.SpeedupPct = funnel.WeightedT1GainPctWithMode(srep.T1Summary, t.cfg.CaseWeights, t.cfg.ObjectiveMode)
 		trial.Verdict = "T1_SCREENED"
 		if !srep.Passed {
 			trial.Verdict = "REJECTED_" + srep.StageReached
@@ -220,7 +228,7 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 	t.mu.Lock()
 	t.rep.T2Verified++
 	t.mu.Unlock()
-	trial.SpeedupPct, trial.Verdict = meanVerdictGain(srep.Verdicts)
+	trial.SpeedupPct, trial.Verdict = weightedVerdictGainMode(srep.Verdicts, t.cfg.CaseWeights, t.cfg.ObjectiveMode)
 	if len(srep.Verdicts) == 0 {
 		trial.Verdict = "REJECTED_" + srep.StageReached
 	}
@@ -242,6 +250,8 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		Verifier:        t.cfg.Verifier,
 		MemoryStore:     t.cfg.MemoryStore,
 		ArchSpec:        t.cfg.ArchSpec,
+		EvolvedRules:    t.cfg.EvolvedRules,
+		ObjectiveMode:   t.cfg.ObjectiveMode,
 		Family:          "autotune",
 		CacheFile:       t.cacheFile,
 		OutputDir:       filepath.Join(t.outDir, fmt.Sprintf("out_%03d", idx)),
@@ -333,34 +343,12 @@ func (t *tuner) promoteWinners() error {
 	return nil
 }
 
-// meanVerdictGain returns the total-time reduction across cases (not the mean of per-case
-// percentages, which lets a small case dominate) and the worst verdict by severity.
-func meanVerdictGain(verdicts []verify.VerdictResult) (float64, string) {
-	return weightedVerdictGain(verdicts, nil)
-}
-
-func weightedVerdictGain(verdicts []verify.VerdictResult, weights map[int]float64) (float64, string) {
+// weightedVerdictGainMode returns the weighted objective reduction (total_time or geomean)
+// across cases and the worst verdict by severity.
+func weightedVerdictGainMode(verdicts []verify.VerdictResult, weights map[int]float64, mode string) (float64, string) {
 	if len(verdicts) == 0 {
 		return 0, "UNKNOWN"
 	}
-	agg := funnel.AggregateVerdicts(verdicts, weights)
+	agg := funnel.AggregateVerdictsWithMode(verdicts, weights, mode)
 	return agg.GainPct, agg.WorstVerdict
-}
-
-func meanT1GainPct(summary []funnel.T1CaseResult) float64 {
-	if len(summary) == 0 {
-		return 0
-	}
-	sum := 0.0
-	cnt := 0
-	for _, s := range summary {
-		if s.ControlUs > 0 && s.CandidateUs > 0 {
-			sum += 100.0 * (1.0 - s.CandidateUs/s.ControlUs)
-			cnt++
-		}
-	}
-	if cnt == 0 {
-		return 0
-	}
-	return sum / float64(cnt)
 }

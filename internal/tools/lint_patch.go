@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -46,6 +47,7 @@ type LintPatchRequest struct {
 	ProtectedPatterns []string                `json:"protected_patterns,omitempty"`
 	Policy            *verify.PreflightPolicy `json:"policy,omitempty"`
 	ArchSpec          *verify.ArchSpec        `json:"arch_spec,omitempty"`
+	EvolvedRules      []harness.VerifierRule  `json:"-"`
 	ThreadsPerBlock   int                     `json:"threads_per_block,omitempty"`
 }
 
@@ -281,6 +283,19 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			if strings.EqualFold(d.Severity, "error") {
 				res.Errors = append(res.Errors, d)
 			} else {
+				res.Warnings = append(res.Warnings, d)
+			}
+		}
+	}
+
+	if len(req.EvolvedRules) > 0 {
+		for _, d := range harness.CheckVerifierRules(res.PatchedSource, req.EvolvedRules) {
+			if strings.EqualFold(d.Severity, "error") {
+				res.LintPassed = false
+				res.ErrorCount++
+				res.Errors = append(res.Errors, d)
+			} else {
+				res.WarningCount++
 				res.Warnings = append(res.Warnings, d)
 			}
 		}

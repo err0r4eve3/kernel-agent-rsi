@@ -19,12 +19,10 @@ func (r *optimizeRun) runSequential(ctx context.Context) error {
 		snap := r.reserveSnapshotLocked(iter)
 		r.mu.Unlock()
 		req, turn := r.buildTurn(r.execSession, turnSpec{iter: iter, snap: snap})
-		r.sum.Telemetry.LLMCalls++
-		r.sum.Telemetry.ExecutorCalls++
 		prop, perr := r.cfg.Proposer.Propose(ctx, req)
+		r.recordLLMCallCounts(prop, perr, true)
 		r.recordPromptTokens(prop)
 		if perr != nil {
-			r.sum.Telemetry.FailedLLMCalls++
 			if isParseFailureError(perr) {
 				r.sum.Telemetry.ParseFailures++
 			}
@@ -100,11 +98,9 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 		if !ok {
 			break
 		}
-		r.sum.Telemetry.LLMCalls++
-		r.sum.Telemetry.ExecutorCalls++
+		r.recordLLMCallCounts(item.prop, item.err, true)
 		r.recordPromptTokens(item.prop)
 		if item.err != nil {
-			r.sum.Telemetry.FailedLLMCalls++
 			if isParseFailureError(item.err) {
 				r.sum.Telemetry.ParseFailures++
 			}

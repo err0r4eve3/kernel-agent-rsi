@@ -109,8 +109,36 @@ func TestBuildImmutablePrefixWithQueryHitsOperatorCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := BuildImmutablePrefixWithQuery(kbs, "", "case 1: 100 GB/s", "causal conv1d depthwise", nil, 3200)
+	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+		BaselineProfile: "case 1: 100 GB/s",
+		KBQuery:         "causal conv1d depthwise",
+		MaxBytes:        3200,
+	})
 	if !strings.Contains(prefix, "zoo-conv") {
 		t.Fatalf("expected zoo-conv card in immutable prefix:\n%s", prefix)
+	}
+}
+
+func TestBuildImmutablePrefixWithOptionsFiltersBackends(t *testing.T) {
+	dir := t.TempDir()
+	kbDir := filepath.Join(dir, "kb")
+	_ = os.MkdirAll(kbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(kbDir, "maca-x.md"), []byte("---\nid: maca-x\nbackend: maca\ntags: [triton, conv1d]\n---\n# MACA\nmaca specific"), 0o644)
+	_ = os.WriteFile(filepath.Join(kbDir, "triton-conv.md"), []byte("---\nid: triton-conv\nbackend: triton\ntags: [triton, conv1d]\n---\n# Triton Conv1d\n"+strings.Repeat("keep this line ", 30)), 0o644)
+	kbs, err := kb.Load(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+		KBQuery:         "triton conv1d",
+		ExcludeBackends: []string{"maca"},
+		PreferBackends:  []string{"triton"},
+		MaxBytes:        8192,
+	})
+	if strings.Contains(prefix, "maca-x") {
+		t.Fatalf("expected maca-x excluded:\n%s", prefix)
+	}
+	if !strings.Contains(prefix, "triton-conv") || len(prefix) < 400 {
+		t.Fatalf("expected full triton-conv card in prefix:\n%s", prefix)
 	}
 }

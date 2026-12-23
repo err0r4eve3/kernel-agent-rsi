@@ -32,7 +32,8 @@ type Candidate struct {
 	SourcePath      string          `json:"source_path"`
 	SourceHash      string          `json:"source_hash"`
 	Verdict         string          `json:"verdict"`
-	SpeedupPct      float64         `json:"speedup_pct"` // mean latency reduction % (higher is better)
+	SpeedupPct      float64         `json:"speedup_pct"` // mean latency reduction % vs root (higher is better)
+	ParentDeltaPct  float64         `json:"parent_delta_pct,omitempty"`
 	CaseLatenciesUs map[int]float64 `json:"case_latencies_us,omitempty"`
 	CaseVerdicts    map[int]string  `json:"case_verdicts,omitempty"`
 	FeatureX        int             `json:"feature_x"` // e.g. code-size / register bin
@@ -140,15 +141,25 @@ func (a *Archive) Record(c Candidate, sourceContent string) bool {
 		cp.Visits = 1
 	}
 	if cp.Valid {
-		cp.TotalValue = cp.SpeedupPct
+		val := cp.SpeedupPct
+		if cp.ParentID != "" && cp.ParentID != "root" {
+			val = cp.ParentDeltaPct
+		}
+		if val > 0 {
+			cp.TotalValue = val
+		}
 	}
 	node := &cp
 	a.All = append(a.All, node)
 	a.byID[node.ID] = node
 
-	// Backpropagate MCTS statistics along ancestor chain. State files written before IDs were
-	// unique across runs can hold a cycle, so every ancestor is visited at most once.
+	// Backpropagate MCTS statistics along ancestor chain using marginal parent delta.
+	// State files written before IDs were unique across runs can hold a cycle, so every ancestor is visited at most once.
 	curID := node.ParentID
+	val := node.SpeedupPct
+	if node.ParentID != "" && node.ParentID != "root" {
+		val = node.ParentDeltaPct
+	}
 	visited := map[string]bool{node.ID: true}
 	for curID != "" && !visited[curID] {
 		visited[curID] = true
@@ -157,8 +168,8 @@ func (a *Archive) Record(c Candidate, sourceContent string) bool {
 			break
 		}
 		parent.Visits++
-		if node.Valid && node.SpeedupPct > 0 {
-			parent.TotalValue += node.SpeedupPct
+		if node.Valid && val > 0 {
+			parent.TotalValue += val
 		}
 		curID = parent.ParentID
 	}
@@ -354,6 +365,44 @@ func (a *Archive) BestConfirmed() *Candidate {
 	}
 	if best == nil {
 		best = a.byID["root"]
+	}
+	return best
+}
+
+// BestFallbackForConfirm returns the highest-speedup non-root candidate that either:
+//   - had NOISY/INCONCLUSIVE jitter on some cases (>= 5% gain, >= 1 GAIN case, no bad/regression cases), or
+//   - beat root overall (REGRESSION_VS_PARENT with > 0% gain, >= 1 GAIN case, no bad/regression/noisy cases),
+// so confirmChampion can re-test it under strict fresh-process 8-proc isolation after demoting a higher candidate.
+func (a *Archive) BestFallbackForConfirm() *Candidate {
+	var best *Candidate
+	for _, c := range a.All {
+		if c == nil || c.ID == "root" || c.Confirmed != nil {
+			continue
+		}
+		isNoisyRescue := (c.Verdict == "NOISY" || c.Verdict == "INCONCLUSIVE") && c.SpeedupPct >= 5.0
+		isRunnerUp := c.Verdict == "REGRESSION_VS_PARENT" && c.SpeedupPct > 0
+		if !isNoisyRescue && !isRunnerUp {
+			continue
+		}
+		hasGain, hasBad := false, false
+		for _, cv := range c.CaseVerdicts {
+			switch cv {
+			case "GAIN":
+				hasGain = true
+			case "INCORRECT", "CHECK_MEASUREMENT", "REGRESSION":
+				hasBad = true
+			case "NOISY":
+				if isRunnerUp {
+					hasBad = true
+				}
+			}
+		}
+		if !hasGain || hasBad {
+			continue
+		}
+		if best == nil || c.SpeedupPct > best.SpeedupPct {
+			best = c
+		}
 	}
 	return best
 }
@@ -660,55 +709,4 @@ func LoadArchive(path string) (*Archive, error) {
 		}
 	}
 	return a, nil
-}
-
-// CloneSnapshot returns a deep-enough copy for safe concurrent read by an async LLM producer.
-func (a *Archive) CloneSnapshot() *Archive {
-	cp := NewArchive(a.Strategy, a.BeamWidth, a.NumIslands, a.MigrationInterval)
-	cp.ExploreC = a.ExploreC
-	cp.step = a.step
-	cp.ControlHash = a.ControlHash
-	cp.RunSeq = a.RunSeq
-	for _, c := range a.All {
-		if c == nil {
-			continue
-		}
-		node := *c
-		if c.CaseLatenciesUs != nil {
-			node.CaseLatenciesUs = make(map[int]float64, len(c.CaseLatenciesUs))
-			for k, v := range c.CaseLatenciesUs {
-				node.CaseLatenciesUs[k] = v
-			}
-		}
-		if c.CaseVerdicts != nil {
-			node.CaseVerdicts = make(map[int]string, len(c.CaseVerdicts))
-			for k, v := range c.CaseVerdicts {
-				node.CaseVerdicts[k] = v
-			}
-		}
-		cp.All = append(cp.All, &node)
-		cp.byID[node.ID] = &node
-		if node.SourceHash != "" {
-			cp.seenHash[node.SourceHash] = true
-		}
-		if node.Valid {
-			isl := node.Island % cp.NumIslands
-			if isl < 0 {
-				isl = 0
-			}
-			cell := fmt.Sprintf("%d:%d", node.FeatureX, node.FeatureY)
-			prev, ok := cp.islands[isl][cell]
-			if !ok || node.SpeedupPct > prev.SpeedupPct {
-				cp.islands[isl][cell] = &node
-			}
-		}
-	}
-	for cid, c := range a.PerCaseBest {
-		if c != nil {
-			if n, ok := cp.byID[c.ID]; ok {
-				cp.PerCaseBest[cid] = n
-			}
-		}
-	}
-	return cp
 }

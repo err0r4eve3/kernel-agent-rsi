@@ -88,6 +88,8 @@ func (f *campaignFixture) command(args ...string) *exec.Cmd {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
+	// A real campaign on this machine must not hold up the tests.
+	cmd.Env = append(cmd.Env, "KARSI_GPU_LOCK_DIR="+filepath.Join(f.dir, "gpu-locks"))
 	return cmd
 }
 

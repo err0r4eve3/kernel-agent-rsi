@@ -250,6 +250,10 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	default: // the funnel failed without blaming the environment, for example a candidate that hangs
 		out.Verdict, retryable = "EVALUATION_ERROR", true
 	}
+	if out.Accepted {
+		// c.verdict is the worst case. An accepted kernel gained in total, and its cases carry their own verdicts.
+		out.Verdict, retryable = "GAIN", false
+	}
 	for _, cid := range r.cfg.Cases {
 		v, ok := c.caseVerds[cid]
 		if !ok {

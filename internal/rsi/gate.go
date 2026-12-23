@@ -200,12 +200,12 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		_, _ = baseStore.AppendEpisode(memory.EpisodeInput{
 			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
 			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
-			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content,
+			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
 		})
 		_, _ = candStore.AppendEpisode(memory.EpisodeInput{
 			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
 			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
-			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content,
+			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
 		})
 	}
 	liveNames, liveNotes, err := live.ListNotes()

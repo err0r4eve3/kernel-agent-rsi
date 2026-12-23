@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -141,6 +142,7 @@ func (r *optimizeRun) historyLines(query string) []string {
 	}
 	var out []string
 	if eps, err := r.cfg.MemoryStore.ListEpisodes(); err == nil {
+		eps = memory.EffectiveEpisodes(eps)
 		control := filepath.Base(r.cfg.ControlPath)
 		left := map[bool]int{true: maxHistoryPerOutcome, false: maxHistoryPerOutcome}
 		for i := len(eps) - 1; i >= 0; i-- {

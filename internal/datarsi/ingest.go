@@ -574,6 +574,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 	if err != nil {
 		return IngestReport{}, err
 	}
+	eps = memory.EffectiveEpisodes(eps)
 	trajs := make([]Trajectory, 0, len(eps))
 	for _, ep := range eps {
 		if ep.Kind == "profile" {

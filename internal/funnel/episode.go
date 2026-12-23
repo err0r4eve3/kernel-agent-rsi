@@ -9,6 +9,39 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 )
 
+// EpisodeVerdict is the verdict that long-term memory keeps for a finished screen. It is GAIN only for a
+// promoted candidate; otherwise it is the worst case verdict, so the order of the cases does not matter.
+func EpisodeVerdict(rep ScreenReport) string {
+	if len(rep.Verdicts) == 0 {
+		switch {
+		case rep.StageReached == "COMPILE_ONLY" && rep.Passed:
+			return "COMPILE_ONLY_OK"
+		case rep.StageReached == "COMPILE_ONLY":
+			return "COMPILE_ONLY_FAILED"
+		case rep.ErrorStage == "compile":
+			return "COMPILE_ERROR"
+		case rep.ErrorStage == "sanitizer":
+			return "SANITIZER_ERROR"
+		case rep.ErrorStage == "check":
+			return "INCORRECT"
+		}
+		return "REJECTED_" + rep.StageReached
+	}
+	if rep.Passed {
+		return "GAIN"
+	}
+	agg := AggregateVerdicts(rep.Verdicts, nil)
+	switch {
+	case agg.HasBad:
+		return agg.WorstVerdict
+	case agg.HasGain && agg.HasRegression:
+		return "MIXED"
+	case agg.WorstVerdict == "GAIN" || agg.WorstVerdict == "UNKNOWN":
+		return "INCONCLUSIVE" // significant cases, but no net gain on the objective
+	}
+	return agg.WorstVerdict
+}
+
 func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candSrc string, pairedJSON []byte) {
 	if cfg.MemoryStore == nil {
 		return
@@ -17,46 +50,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 	if id == "" {
 		id = fmt.Sprintf("scr-%d", time.Now().UTC().UnixNano())
 	}
-	verdict := "REJECTED_" + rep.StageReached
-	if rep.StageReached == "COMPILE_ONLY" {
-		if rep.Passed {
-			verdict = "COMPILE_ONLY_OK"
-		} else {
-			verdict = "COMPILE_ONLY_FAILED"
-		}
-	} else if rep.ErrorStage == "compile" {
-		verdict = "COMPILE_ERROR"
-	} else if rep.ErrorStage == "sanitizer" {
-		verdict = "SANITIZER_ERROR"
-	} else if rep.ErrorStage == "check" {
-		verdict = "INCORRECT"
-	}
-	if len(rep.Verdicts) > 0 {
-		verdict = rep.Verdicts[0].Verdict
-		hasGain := false
-		hasReg := false
-		for _, v := range rep.Verdicts {
-			if v.Verdict == "CHECK_MEASUREMENT" || v.Verdict == "INCORRECT" {
-				verdict = v.Verdict
-				hasGain, hasReg = false, false
-				break
-			}
-			if v.Verdict == "GAIN" {
-				hasGain = true
-			}
-			if v.Verdict == "REGRESSION" {
-				hasReg = true
-			}
-		}
-		if hasGain && hasReg {
-			verdict = "MIXED"
-		} else if hasReg && verdict != "CHECK_MEASUREMENT" && verdict != "INCORRECT" {
-			verdict = "REGRESSION"
-		}
-	}
-	if rep.Passed && rep.Aggregate != nil && rep.Aggregate.Guardrail != nil {
-		verdict = "GAIN" // the guardrail judges the total; single cases may stay undecided
-	}
+	verdict := EpisodeVerdict(*rep)
 	cases := make([]string, 0, len(cfg.Cases))
 	for _, c := range cfg.Cases {
 		cases = append(cases, strconv.Itoa(c))

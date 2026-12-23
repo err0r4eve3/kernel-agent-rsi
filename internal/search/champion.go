@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
@@ -79,7 +81,8 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		cfg.SkipT0 = true // already passed T0 in the loop
 		cfg.PairedProcs = procs
 		cfg.Seed = seed
-		// The re-test is a plain full measurement: no memory episode and no shortcuts.
+		// The re-test is a plain full measurement without shortcuts. Only a failure reaches the memory,
+		// as a correction (recordFailedRetest).
 		cfg.MemoryStore = nil
 		cfg.T1Resident = nil
 		cfg.ResidentT2 = false
@@ -113,6 +116,9 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			return nil
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
+		if err == nil { // a re-test that did not run refutes nothing
+			r.recordFailedRetest(best, rep, cfg.OutputDir)
+		}
 		if !isFallback {
 			r.demote(ctx, best)
 		} else {
@@ -148,24 +154,114 @@ func (r *optimizeRun) demote(ctx context.Context, c *Candidate) {
 	r.storeNodeLocked(ctx, *c, len(src))
 }
 
-// storeConfirmedGain writes the long-term experience of a gain once the re-test has passed.
-func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
-	if r.lh == nil {
+// recordFailedRetest corrects the memory after a failed re-test. The ledger is append-only, so the new
+// episode names the one that it replaces, and memory.EffectiveEpisodes resolves the pair.
+func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, outDir string) {
+	if r.cfg.MemoryStore == nil || c.EpisodeID == "" {
+		return
+	}
+	orig, ok, err := r.cfg.MemoryStore.GetEpisode(c.EpisodeID)
+	if err != nil || !ok {
 		return
 	}
 	src, err := os.ReadFile(c.SourcePath)
 	if err != nil {
 		return
 	}
-	parentSrc := r.ctrlRaw
-	if p := r.arch.byID[c.ParentID]; p != nil && p.ID != "root" {
-		if parentSrc, err = os.ReadFile(p.SourcePath); err != nil {
-			return
+	paired, _ := os.ReadFile(filepath.Join(outDir, "paired.json")) // absent when the re-test ended before T2
+	verdict := funnel.EpisodeVerdict(rep)
+	summary := fmt.Sprintf("re-test of %s with fresh inputs: stage=%s verdict=%s", c.ID, rep.StageReached, verdict)
+	if rep.Aggregate != nil {
+		summary += fmt.Sprintf(" latency=%+.1f%%", -rep.Aggregate.GainPct)
+	}
+	_, _ = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
+		ID:            orig.ID + "-retest",
+		Kind:          orig.Kind,
+		Parent:        orig.Parent,
+		Cases:         orig.Cases,
+		Family:        orig.Family,
+		Verdict:       verdict,
+		OracleVersion: orig.OracleVersion,
+		Summary:       summary + " (" + c.ConfirmReason + ")",
+		ControlSrc:    string(r.ctrlRaw),
+		CandidateSrc:  string(src),
+		Trace:         rep.DiagnosticTrace,
+		PairedJSON:    paired,
+		Metadata:      map[string]string{memory.SupersedesKey: orig.ID},
+	})
+}
+
+// storeConfirmedGain writes the long-term experience of a gain once the re-test has passed. The
+// re-tested gain is relative to the root, so it is shared among the steps of the lineage in proportion
+// to their in-loop log speedups: each family gets its own part, and the parts multiply to the re-test.
+func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
+	if r.lh == nil {
+		return
+	}
+	// An ancestor that was refuted or never accepted (a staged parent) is skipped: its change counts as part of the next step. An ancestor that an
+	// earlier run confirmed has been credited, so the lineage starts there.
+	lineage := []*Candidate{c}
+	seen := map[string]bool{c.ID: true}
+	base := r.arch.byID["root"]
+	for p := r.arch.byID[c.ParentID]; p != nil && p.ID != "root" && !seen[p.ID]; p = r.arch.byID[p.ParentID] {
+		seen[p.ID] = true
+		if p.Confirmed != nil && *p.Confirmed {
+			base = p
+			break
+		}
+		if p.Confirmed == nil && p.Valid {
+			lineage = append(lineage, p)
 		}
 	}
-	gain := *c
-	gain.SpeedupPct = *c.ConfirmGainPct // the in-loop value is biased upward
-	r.lh.storeGain(ctx, gain, string(parentSrc), string(src), &r.sum)
+	total := logSpeedup(c.confirmedGainPct())
+	prev := 0.0
+	if base != nil && base.ID != "root" {
+		total -= logSpeedup(base.confirmedGainPct())
+		prev = logSpeedup(base.SpeedupPct)
+	}
+	steps := make([]float64, len(lineage))
+	sum := 0.0
+	for i := len(lineage) - 1; i >= 0; i-- {
+		cur := logSpeedup(lineage[i].SpeedupPct)
+		steps[i] = math.Max(0, cur-prev)
+		sum += steps[i]
+		prev = cur
+	}
+	if total <= 0 || sum <= 0 {
+		return
+	}
+	parent := base
+	for i := len(lineage) - 1; i >= 0; i-- {
+		node := lineage[i]
+		if steps[i] > 0 {
+			src, ok := r.measuredSource(node)
+			parentSrc, pok := r.measuredSource(parent)
+			if ok && pok {
+				gain := *node
+				gain.SpeedupPct = 100 * (1 - math.Exp(-total*steps[i]/sum))
+				r.lh.storeGain(ctx, gain, parentSrc, src, &r.sum)
+			}
+		}
+		parent = node
+	}
+}
+
+// logSpeedup turns a latency reduction in % into a log speedup, which adds up along a lineage. A
+// candidate that is slower than the root counts as 0, like in computeParentDeltaPct.
+func logSpeedup(gainPct float64) float64 {
+	return -math.Log1p(-math.Min(math.Max(gainPct, 0), 99.9) / 100)
+}
+
+// measuredSource reads the source that was measured, or fails when the file no longer holds it.
+func (r *optimizeRun) measuredSource(c *Candidate) (string, bool) {
+	if c == nil || c.ID == "root" {
+		return string(r.ctrlRaw), true
+	}
+	if c.StaleSource != "" {
+		return "", false
+	}
+	b, err := os.ReadFile(c.SourcePath)
+	return string(b), err == nil
 }
 
 // selectProfileCases picks up to two representative cases so profiling never sees only the

@@ -192,6 +192,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	pruned.SourcePath = outPath
 	pruned.SourceHash = hashContent(currentSrc)
 	pruned.Confirmed = nil
+	pruned.EpisodeID = "" // the episode measured the original
 	r.mu.Lock()
 	r.arch.Record(pruned, currentSrc)
 	stored := r.arch.byID[pruned.ID]

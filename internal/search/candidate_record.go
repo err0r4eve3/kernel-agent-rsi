@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -186,7 +187,7 @@ func (r *optimizeRun) maybeDream() {
 		runID := fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano())
 		if dr, derr := rsi.Dream(r.cfg.MemoryStore, runID, rsi.DeterministicSynthesizer); derr == nil {
 			eps, _ := r.cfg.MemoryStore.ListEpisodes()
-			cases := rsi.BuildAutoReplayCases(eps)
+			cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
 			if gr, gerr := rsi.RunGate(r.cfg.MemoryStore, rsi.GateConfig{
 				RunID:               runID,
 				StagingDir:          dr.StagingDir,

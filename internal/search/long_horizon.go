@@ -93,12 +93,12 @@ func WarmStartBandit(ctx context.Context, bandit *Bandit, mem *memory.Store, db 
 
 	if mem != nil {
 		if eps, err := mem.ListEpisodes(); err == nil {
-			for _, ep := range eps {
+			for _, ep := range memory.EffectiveEpisodes(eps) {
 				v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 				switch {
 				case strings.Contains(v, "GAIN"):
 					add(ep.Family, 5.0, true)
-				case strings.Contains(v, "REGRESSION") || strings.Contains(v, "INCORRECT") || strings.Contains(v, "COMPILE"):
+				case strings.Contains(v, "REGRESSION") || strings.Contains(v, "INCORRECT") || (strings.Contains(v, "COMPILE") && v != "COMPILE_ONLY_OK"):
 					add(ep.Family, -2.0, false)
 				}
 			}
@@ -139,6 +139,19 @@ func WarmStartBandit(ctx context.Context, bandit *Bandit, mem *memory.Store, db 
 		loaded++
 	}
 	return loaded
+}
+
+// undecided reports whether the candidate was measured without a result. Like an open cell of the
+// coverage index, that is neither a success nor a failure of its family or of the recalled advice.
+func undecided(c Candidate) bool {
+	if c.Valid {
+		return false
+	}
+	switch c.Verdict {
+	case "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", "CONTROL_ONLY":
+		return true
+	}
+	return false
 }
 
 func (lh *longHorizonEngine) Observe(
@@ -186,6 +199,10 @@ func (lh *longHorizonEngine) Observe(
 		sum.Telemetry.PlateauEscapes++
 	}
 
+	open := undecided(cand)
+	if open {
+		lh.lastEscapeArm, lh.lastRecalledPairIDs, lh.lastRecalledBulletIDs = "", nil, nil
+	}
 	if lh.lastEscapeArm != "" && lh.ensemble != nil {
 		reward := cand.SpeedupPct
 		if cand.ParentID != "" && cand.ParentID != "root" {
@@ -197,7 +214,7 @@ func (lh *longHorizonEngine) Observe(
 		lh.ensemble.Record(lh.lastEscapeArm, reward)
 		lh.lastEscapeArm = ""
 	}
-	if lh.storeDB != nil && lh.campaignID != "" {
+	if lh.storeDB != nil && lh.campaignID != "" && !open {
 		// 1. Feed back retrieval outcome for previously recalled pairs (Q1/Q2 update + 3-fail deactivation).
 		if len(lh.lastRecalledPairIDs) > 0 {
 			compiledOK := failClass != "compile"
@@ -235,7 +252,9 @@ func (lh *longHorizonEngine) Observe(
 		}
 		if cand.Valid && marginalPct > 0 {
 			if !lh.deferGains {
-				lh.storeGain(ctx, cand, parentSrc, candSrc, sum)
+				step := cand
+				step.SpeedupPct = marginalPct
+				lh.storeGain(ctx, step, parentSrc, candSrc, sum)
 			}
 		} else if !cand.Valid || marginalPct < 0 {
 			outcome := "loss"
@@ -299,7 +318,7 @@ func (lh *longHorizonEngine) Observe(
 	}
 }
 
-// storeGain writes a verified gain to the slow-fast pairs (after the anti-poisoning admission check),
+// storeGain writes a verified gain, with SpeedupPct relative to the parent, to the slow-fast pairs (after the anti-poisoning admission check),
 // the experience edges, and the playbook.
 func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, parentSrc, candSrc string, sum *OptimizeSummary) {
 	if lh == nil || lh.storeDB == nil || lh.campaignID == "" {

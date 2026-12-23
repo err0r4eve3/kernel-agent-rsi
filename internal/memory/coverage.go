@@ -132,7 +132,7 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		return ClosedIndexReport{}, err
 	}
 	var all []CoverageEntry
-	for _, ep := range eps {
+	for _, ep := range EffectiveEpisodes(eps) {
 		if ep.Kind == "profile" {
 			continue
 		}
@@ -296,7 +296,7 @@ func (s *Store) FindMixedEffects() ([]MixedEffectHit, error) {
 		return nil, err
 	}
 	var hits []MixedEffectHit
-	for _, ep := range eps {
+	for _, ep := range EffectiveEpisodes(eps) {
 		perCase := s.loadPerCaseVerdicts(ep.ID)
 		if len(perCase) == 0 {
 			continue

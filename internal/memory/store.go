@@ -1051,13 +1051,20 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 	} else {
 		_, _ = s.SyncNotes()
 	}
-	hits, err := s.index.Search(query, limit)
-	if err != nil {
-		return nil, err
-	}
 	eps, err := s.ListEpisodes()
 	if err != nil {
 		return nil, err
+	}
+	old := supersededIDs(eps)
+	found, err := s.index.Search(query, limit+len(old))
+	if err != nil {
+		return nil, err
+	}
+	hits := found[:0]
+	for _, h := range found {
+		if len(hits) < limit && !(h.Layer == "episode" && old[h.ID]) {
+			hits = append(hits, h)
+		}
 	}
 	epMap := make(map[string]Episode, len(eps))
 	for _, ep := range eps {

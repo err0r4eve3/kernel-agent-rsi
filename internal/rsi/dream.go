@@ -168,7 +168,7 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 	if err != nil {
 		return DreamResult{}, err
 	}
-	candidates, err := synth(eps, liveNotes)
+	candidates, err := synth(memory.EffectiveEpisodes(eps), liveNotes)
 	if err != nil {
 		return DreamResult{}, err
 	}

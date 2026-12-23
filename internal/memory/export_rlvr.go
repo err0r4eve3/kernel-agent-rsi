@@ -159,7 +159,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 	}
 
 	var recs []RLVRRecord
-	for _, ep := range eps {
+	for _, ep := range EffectiveEpisodes(eps) {
 		if ep.Kind == "profile" {
 			continue
 		}

@@ -116,6 +116,7 @@ func emitSSE(w http.ResponseWriter, reasoning, content string) {
 }
 
 func TestSlowLLMAsyncE2EFlashMLAPortfolioAndRouter(t *testing.T) {
+	t.Parallel()
 	var genNum int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var bodyBuf strings.Builder
@@ -214,6 +215,7 @@ __global__ void mla_k() { int t = THREADS_PER_BLOCK; }
 		StateFile:         stateFile,
 		OutputDir:         filepath.Join(tmp, "out"),
 		SkipT0:            true,
+		DeviceIndices:     []int{1000 + int(lifecycleDevice.Add(1))},
 		TimingMode:        "cold",
 		FlushBytes:        1024 * 1024,
 		PairedProcs:       3,

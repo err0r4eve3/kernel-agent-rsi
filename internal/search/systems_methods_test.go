@@ -75,6 +75,7 @@ func batchCheckAdapter(t *testing.T, dir, check string) *adapter.Runner {
 }
 
 func TestWrongEditIsIsolatedForTheRepair(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		tests int
 		multi bool
@@ -102,7 +103,7 @@ func TestWrongEditIsIsolatedForTheRepair(t *testing.T) {
 		sum, err := RunOptimize(context.Background(), OptimizeConfig{
 			ControlPath: ctrl, Cases: cases, Strategy: StrategyHillClimb, Budget: 1, MaxRepairAttempts: 1,
 			Proposer: mock, Adapter: ar, Verifier: searchVerifier(t), OutputDir: filepath.Join(tmp, "opt"), SkipT0: true,
-			PairedProcs: 2, PairedSamples: 4, TimingMode: "warm", DdminMaxTests: tests,
+			PairedProcs: 2, PairedSamples: 4, DeviceIndices: []int{1000 + int(lifecycleDevice.Add(1))}, TimingMode: "warm", DdminMaxTests: tests,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -199,6 +200,7 @@ func TestGuardrailRuleReachesTheSearch(t *testing.T) {
 }
 
 func TestSweepCompilesInParallelBeforeTiming(t *testing.T) {
+	t.Parallel()
 	if runtime.NumCPU() < 4 {
 		t.Skip("needs 4 CPUs")
 	}
@@ -221,7 +223,7 @@ func TestSweepCompilesInParallelBeforeTiming(t *testing.T) {
 					}},
 					Adapter: ar, Verifier: searchVerifier(t), OutputDir: filepath.Join(tmp, "opt"),
 					LintPolicy:  &verify.PreflightPolicy{Language: "cuda", BannedSubstrings: []string{"W 3"}},
-					PairedProcs: 4, PairedSamples: 4, TimingMode: "warm", ParallelCompile: parallel, SkipChampionConfirm: true,
+					PairedProcs: 4, PairedSamples: 4, DeviceIndices: []int{1000 + int(lifecycleDevice.Add(1))}, TimingMode: "warm", ParallelCompile: parallel, SkipChampionConfirm: true,
 				}
 				sum, err := RunOptimize(context.Background(), cfg)
 				if err != nil {

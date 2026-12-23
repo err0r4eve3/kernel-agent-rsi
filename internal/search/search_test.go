@@ -2,10 +2,12 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -13,27 +15,26 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func buildCLIForSearch(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
+// searchCLI links the CLI once for the whole package. TestMain removes its directory.
+var searchCLI = sync.OnceValues(func() (string, error) {
+	dir, err := filepath.Abs("../..") // go test starts in the package directory
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			break
-		}
-		p := filepath.Dir(dir)
-		if p == dir {
-			t.Fatal("go.mod not found")
-		}
-		dir = p
-	}
-	bin := filepath.Join(t.TempDir(), "kernel-agent-rsi")
+	bin := filepath.Join(searchTestDir, "kernel-agent-rsi")
 	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build CLI failed: %v\n%s", err, string(out))
+		return "", fmt.Errorf("build CLI: %w\n%s", err, out)
+	}
+	return bin, nil
+})
+
+func buildCLIForSearch(t *testing.T) string {
+	t.Helper()
+	bin, err := searchCLI()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return bin
 }

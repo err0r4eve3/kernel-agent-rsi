@@ -275,6 +275,7 @@ func linesFirst(s string) string {
 }
 
 func TestV4LongHorizon50StepAB(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctrlSrc := "#define BLOCK_M 32\n#define NUM_WARPS 2\n__global__ void k(float* a) {\n    a[0] = BLOCK_M + NUM_WARPS;\n}\n"
 	ctrl := filepath.Join(dir, "control.cu")
@@ -366,6 +367,7 @@ esac
 		SkipT0:              true,
 		SkipChampionConfirm: true,
 		TimingMode:          "warm",
+		DeviceIndices:       []int{1000 + int(lifecycleDevice.Add(1))},
 		EnablePrefixSession: &prefixOn,
 		AutoDay0Tune:        &autoOff,
 	})
@@ -392,6 +394,7 @@ esac
 		SkipT0:                  true,
 		SkipChampionConfirm:     true,
 		TimingMode:              "warm",
+		DeviceIndices:           []int{1000 + int(lifecycleDevice.Add(1))},
 		EnablePrefixSession:     &prefixOn,
 		AutoDay0Tune:            &autoOn,
 		Day0MaxTrials:           6,

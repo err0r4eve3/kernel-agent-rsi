@@ -18,14 +18,18 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// searchTestDir holds files shared by the tests of this package.
+var searchTestDir string
+
 func TestMain(m *testing.M) {
 	infraRetryDelays = []time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
 	// Private GPU locks: other test packages and real runs on this machine must not delay these tests.
-	dir, err := os.MkdirTemp("", "karsi-search-locks-*")
+	dir, err := os.MkdirTemp("", "karsi-search-test-*")
 	if err != nil {
 		panic(err)
 	}
-	os.Setenv("KARSI_GPU_LOCK_DIR", dir)
+	searchTestDir = dir
+	os.Setenv("KARSI_GPU_LOCK_DIR", filepath.Join(dir, "locks"))
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

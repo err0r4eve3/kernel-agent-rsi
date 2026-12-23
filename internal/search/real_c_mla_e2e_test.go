@@ -208,15 +208,7 @@ int main(int argc, char** argv) {
 	}))
 	defer srv.Close()
 
-	selfExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Build real CLI binary path if present; otherwise compile into tmp so adapter-cmd runs zero-Python.
-	cliBin := filepath.Join(tmp, "karsi-cli")
-	if b, berr := exec.Command("go", "build", "-o", cliBin, "../../cmd/kernel-agent-rsi").CombinedOutput(); berr != nil {
-		t.Fatalf("failed to build kernel-agent-rsi for adapter-cmd: %v\n%s (self=%s)", berr, string(b), selfExe)
-	}
+	cliBin := buildCLIForSearch(t)
 	ar := &adapter.Runner{BridgeCmd: []string{cliBin, "adapter-cmd", "--spec", specPath}}
 
 	c, err := verify.NewClient("")

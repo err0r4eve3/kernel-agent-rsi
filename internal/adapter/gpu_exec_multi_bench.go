@@ -47,6 +47,7 @@ func (r *multiRun) measure() error {
 		}
 		res.SamplesUs = samples
 		res.MedianUs = medianFloat64(samples)
+		applyMeasureExtras(&res, &bo)
 		if *r.timingMode == "cold" {
 			res.ColdProtocol = r.coldProtocol(len(samples), b.flushes[cid])
 		}

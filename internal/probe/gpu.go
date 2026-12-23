@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -17,10 +18,12 @@ type GPUConfig struct {
 	ID              string        `json:"id,omitempty"`
 	Backend         string        `json:"backend"` // noop | mock | nvidia-smi | rocm-smi | mx-smi
 	DeviceIndex     int           `json:"device_index"`
+	ExcludePGID     int           `json:"exclude_pgid,omitempty"`
 	MaxUtilPct      int           `json:"max_util_pct,omitempty"`
 	MaxForeignProcs *int          `json:"max_foreign_procs,omitempty"`
 	Timeout         time.Duration `json:"timeout,omitempty"`
 	MockEnvKey      string        `json:"mock_env_key,omitempty"`
+	MockClockEnvKey string        `json:"mock_clock_env_key,omitempty"`
 }
 
 // GPUTelemetry holds utilization and optional extended GPU stability signals.
@@ -72,6 +75,9 @@ func NewGPUProbe(cfg GPUConfig) (*GPUProbe, error) {
 	}
 	if cfg.MockEnvKey == "" {
 		cfg.MockEnvKey = "KARSI_MOCK_GPU_UTIL"
+	}
+	if cfg.MockClockEnvKey == "" {
+		cfg.MockClockEnvKey = "KARSI_MOCK_GPU_CLOCK_MHZ"
 	}
 	if cfg.ID == "" {
 		cfg.ID = fmt.Sprintf("gpu-%d", cfg.DeviceIndex)
@@ -192,9 +198,48 @@ func parseLastPercent(backend, raw string) (int, error) {
 }
 
 // ReadTelemetryBestEffort queries extended clock/temp/throttle on nvidia-smi
-// and falls back to ReadUsage on other backends or older drivers.
+// and best-effort clock telemetry on rocm-smi / mx-smi / mock backends.
 func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, error) {
-	if g.Config.Backend != "nvidia-smi" {
+	switch g.Config.Backend {
+	case "mock":
+		u, err := g.ReadUsage(ctx)
+		tel := GPUTelemetry{UtilPercent: u}
+		clkKey := g.Config.MockClockEnvKey
+		if clkKey == "" {
+			clkKey = "KARSI_MOCK_GPU_CLOCK_MHZ"
+		}
+		if raw := strings.TrimSpace(os.Getenv(clkKey)); raw != "" {
+			if clk, cerr := strconv.Atoi(raw); cerr == nil && clk > 0 {
+				tel.SMClockMHz = &clk
+			}
+		}
+		return tel, err
+	case "rocm-smi":
+		u, err := g.ReadUsage(ctx)
+		tel := GPUTelemetry{UtilPercent: u}
+		if res, cerr := proc.RunIsolated(ctx, proc.RunOptions{
+			Command: []string{"rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showsclk"},
+			Timeout: g.timeout(),
+		}); cerr == nil {
+			if clk := parseClockMHz(string(res.Stdout)); clk > 0 {
+				tel.SMClockMHz = &clk
+			}
+		}
+		return tel, err
+	case "mx-smi":
+		u, err := g.ReadUsage(ctx)
+		tel := GPUTelemetry{UtilPercent: u}
+		if res, cerr := proc.RunIsolated(ctx, proc.RunOptions{
+			Command: []string{"mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-clock"},
+			Timeout: g.timeout(),
+		}); cerr == nil {
+			if clk := parseClockMHz(string(res.Stdout)); clk > 0 {
+				tel.SMClockMHz = &clk
+			}
+		}
+		return tel, err
+	case "nvidia-smi":
+	default:
 		u, err := g.ReadUsage(ctx)
 		return GPUTelemetry{UtilPercent: u}, err
 	}
@@ -234,7 +279,58 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 	return tel, nil
 }
 
-// ForeignComputeProcs counts compute processes currently holding a context on the device.
+var clockMHzRe = regexp.MustCompile(`(?i)(\d+)\s*mhz`)
+
+func parseClockMHz(raw string) int {
+	matches := clockMHzRe.FindAllStringSubmatch(raw, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		if v, err := strconv.Atoi(matches[i][1]); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// pidBelongsToPGID reports whether pid is in process group pgid (via /proc/<pid>/stat on Linux or syscall.Getpgid).
+func pidBelongsToPGID(pid, pgid int) bool {
+	if pid <= 0 || pgid <= 0 {
+		return false
+	}
+	if pid == pgid {
+		return true
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		s := string(b)
+		if rpar := strings.LastIndexByte(s, ')'); rpar >= 0 && rpar+2 < len(s) {
+			fields := strings.Fields(s[rpar+2:])
+			// fields[0] = state, fields[1] = ppid, fields[2] = pgrp
+			if len(fields) >= 3 {
+				if pgrp, perr := strconv.Atoi(fields[2]); perr == nil {
+					return pgrp == pgid
+				}
+			}
+		}
+	}
+	gotPGID, err := syscall.Getpgid(pid)
+	return err == nil && gotPGID == pgid
+}
+
+func countForeignPIDs(pids []int, excludePGID int) int {
+	if excludePGID <= 0 {
+		return len(pids)
+	}
+	n := 0
+	for _, pid := range pids {
+		if pid <= 0 || pidBelongsToPGID(pid, excludePGID) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// ForeignComputeProcs counts compute processes currently holding a context on the device,
+// excluding processes in g.Config.ExcludePGID when configured (e.g. a persistent resident worker).
 func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	var cmd []string
 	switch g.Config.Backend {
@@ -257,13 +353,19 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%s process query failed: %w (stderr=%s)", g.Config.Backend, err, strings.TrimSpace(string(res.Stderr)))
 	}
-	if g.Config.Backend == "rocm-smi" {
-		return ParseRocmPids(string(res.Stdout), string(res.Stderr))
+	var pids []int
+	switch g.Config.Backend {
+	case "rocm-smi":
+		pids, err = ParseRocmPIDList(string(res.Stdout), string(res.Stderr))
+	case "mx-smi":
+		pids, err = ParseMxSmiPIDList(string(res.Stdout), string(res.Stderr))
+	default:
+		pids = ParsePIDLines(string(res.Stdout))
 	}
-	if g.Config.Backend == "mx-smi" {
-		return ParseMxSmiPids(string(res.Stdout), string(res.Stderr))
+	if err != nil {
+		return 0, err
 	}
-	return CountPIDLines(string(res.Stdout)), nil
+	return countForeignPIDs(pids, g.Config.ExcludePGID), nil
 }
 
 // ForeignProcsSettled re-reads up to 3 times so a tearing-down context is not miscounted.
@@ -280,12 +382,21 @@ func (g *GPUProbe) ForeignProcsSettled(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// ParseRocmPIDList validates `rocm-smi --showpids` output and returns decimal PIDs.
+func ParseRocmPIDList(stdout, stderr string) ([]int, error) {
+	if strings.Contains(stderr, "Driver not initialized") || strings.Contains(stderr, "ERROR:") || strings.TrimSpace(stdout) == "" {
+		return nil, fmt.Errorf("rocm-smi unavailable: %s", strings.TrimSpace(stderr))
+	}
+	return ParsePIDLines(stdout), nil
+}
+
 // ParseRocmPids validates `rocm-smi --showpids` output before counting PIDs.
 func ParseRocmPids(stdout, stderr string) (int, error) {
-	if strings.Contains(stderr, "Driver not initialized") || strings.Contains(stderr, "ERROR:") || strings.TrimSpace(stdout) == "" {
-		return 0, fmt.Errorf("rocm-smi unavailable: %s", strings.TrimSpace(stderr))
+	pids, err := ParseRocmPIDList(stdout, stderr)
+	if err != nil {
+		return 0, err
 	}
-	return CountPIDLines(stdout), nil
+	return len(pids), nil
 }
 
 var (
@@ -294,31 +405,40 @@ var (
 	mxOpModeValueRe = regexp.MustCompile(`(?i)\bop[-_\s]*mode\s*[:=]\s*([^\r\n]+)`)
 )
 
-// ParseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
-func ParseMxSmiPids(stdout, stderr string) (int, error) {
+// ParseMxSmiPIDList validates `mx-smi --show-process -i <idx>` output and returns unique positive PIDs.
+func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 	errLow := strings.ToLower(stderr)
 	if strings.Contains(errLow, "driver not initialized") ||
 		strings.Contains(errLow, "error:") ||
 		strings.Contains(errLow, "failed to") ||
 		strings.Contains(errLow, "unavailable") ||
 		strings.TrimSpace(stdout) == "" {
-		return 0, fmt.Errorf("mx-smi unavailable: %s", strings.TrimSpace(stderr))
+		return nil, fmt.Errorf("mx-smi unavailable: %s", strings.TrimSpace(stderr))
 	}
 	outLow := strings.ToLower(stdout)
 	if strings.Contains(outLow, "no running process") ||
 		strings.Contains(outLow, "no process") ||
 		strings.Contains(outLow, "no active process") ||
 		strings.TrimSpace(outLow) == "none" {
-		return 0, nil
+		return nil, nil
 	}
 	pids := make(map[int]struct{})
-	for _, m := range mxPidKVRe.FindAllStringSubmatch(stdout, -1) {
-		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 {
-			pids[pid] = struct{}{}
+	var ordered []int
+	add := func(pid int) {
+		if pid > 0 {
+			if _, ok := pids[pid]; !ok {
+				pids[pid] = struct{}{}
+				ordered = append(ordered, pid)
+			}
 		}
 	}
-	if len(pids) > 0 {
-		return len(pids), nil
+	for _, m := range mxPidKVRe.FindAllStringSubmatch(stdout, -1) {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 {
+			add(pid)
+		}
+	}
+	if len(ordered) > 0 {
+		return ordered, nil
 	}
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -341,13 +461,13 @@ func ParseMxSmiPids(stdout, stderr string) (int, error) {
 			// Typical row: | GPU | PID | Type | Process Name | ...
 			if len(vals) >= 2 {
 				if pid, err := strconv.Atoi(vals[1]); err == nil && pid > 0 {
-					pids[pid] = struct{}{}
+					add(pid)
 					continue
 				}
 			}
 			if len(vals) >= 1 {
 				if pid, err := strconv.Atoi(vals[0]); err == nil && pid > 0 {
-					pids[pid] = struct{}{}
+					add(pid)
 				}
 			}
 			continue
@@ -357,15 +477,24 @@ func ParseMxSmiPids(stdout, stderr string) (int, error) {
 			// Skip leading GPU index (often 0) when second field is a positive PID.
 			if _, err0 := strconv.Atoi(fields[0]); err0 == nil {
 				if pid, err1 := strconv.Atoi(fields[1]); err1 == nil && pid > 0 {
-					pids[pid] = struct{}{}
+					add(pid)
 					continue
 				}
 			}
 		} else if len(fields) == 1 {
 			if pid, err := strconv.Atoi(fields[0]); err == nil && pid > 0 {
-				pids[pid] = struct{}{}
+				add(pid)
 			}
 		}
+	}
+	return ordered, nil
+}
+
+// ParseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
+func ParseMxSmiPids(stdout, stderr string) (int, error) {
+	pids, err := ParseMxSmiPIDList(stdout, stderr)
+	if err != nil {
+		return 0, err
 	}
 	return len(pids), nil
 }
@@ -512,19 +641,24 @@ func (g *GPUProbe) CheckMxSmiExclusive(ctx context.Context) MxSmiExclusiveStatus
 	return st
 }
 
-// CountPIDLines counts output lines whose first field is a decimal PID.
-func CountPIDLines(out string) int {
-	n := 0
+// ParsePIDLines returns positive decimal PIDs from lines whose first field is a PID.
+func ParsePIDLines(out string) []int {
+	var pids []int
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(strings.ReplaceAll(line, ",", " "))
 		if len(f) == 0 {
 			continue
 		}
-		if _, err := strconv.Atoi(f[0]); err == nil {
-			n++
+		if pid, err := strconv.Atoi(f[0]); err == nil && pid > 0 {
+			pids = append(pids, pid)
 		}
 	}
-	return n
+	return pids
+}
+
+// CountPIDLines counts output lines whose first field is a decimal PID.
+func CountPIDLines(out string) int {
+	return len(ParsePIDLines(out))
 }
 
 // Check executes the unified GPU probe and returns a Report.

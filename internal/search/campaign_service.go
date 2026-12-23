@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -15,9 +16,11 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // MaxToolWait is the longest a campaign call waits for an evaluation. Codex and Claude Code both allow
@@ -138,13 +141,15 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 
 // CampaignBudget shows what is left. A nil maximum means no limit.
 type CampaignBudget struct {
-	SubmissionsUsed int64  `json:"submissions_used"`
-	MaxSubmissions  *int64 `json:"max_submissions,omitempty"`
-	GPUSecondsUsed  int64  `json:"gpu_seconds_used"`
-	MaxGPUSeconds   *int64 `json:"max_gpu_seconds,omitempty"`
-	WallSecondsUsed int64  `json:"wall_seconds_used"`
-	MaxWallSeconds  *int64 `json:"max_wall_seconds,omitempty"`
-	Exhausted       bool   `json:"exhausted"`
+	SubmissionsUsed     int64  `json:"submissions_used"`
+	MaxSubmissions      *int64 `json:"max_submissions,omitempty"`
+	T0Exempted          int64  `json:"t0_exempted,omitempty"`
+	FreeScorePromotions int64  `json:"free_score_promotions,omitempty"`
+	GPUSecondsUsed      int64  `json:"gpu_seconds_used"`
+	MaxGPUSeconds       *int64 `json:"max_gpu_seconds,omitempty"`
+	WallSecondsUsed     int64  `json:"wall_seconds_used"`
+	MaxWallSeconds      *int64 `json:"max_wall_seconds,omitempty"`
+	Exhausted           bool   `json:"exhausted"`
 }
 
 func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
@@ -162,11 +167,160 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 	over := func(used int64, limit *int64) bool { return limit != nil && used >= *limit }
 	c := o.contract
 	return CampaignBudget{
-		SubmissionsUsed: u.Submissions, MaxSubmissions: c.MaxSubmissions,
-		GPUSecondsUsed: u.GPUMillis / 1000, MaxGPUSeconds: sec(c.MaxGPUMillis),
-		WallSecondsUsed: u.WallMillis / 1000, MaxWallSeconds: sec(c.MaxWallMillis),
-		Exhausted: over(u.Submissions, c.MaxSubmissions) || over(u.GPUMillis, c.MaxGPUMillis) || over(u.WallMillis, c.MaxWallMillis),
+		SubmissionsUsed:     u.Submissions,
+		MaxSubmissions:      c.MaxSubmissions,
+		T0Exempted:          u.T0Exempted,
+		FreeScorePromotions: u.FreeScorePromotions,
+		GPUSecondsUsed:      u.GPUMillis / 1000,
+		MaxGPUSeconds:       sec(c.MaxGPUMillis),
+		WallSecondsUsed:     u.WallMillis / 1000,
+		MaxWallSeconds:      sec(c.MaxWallMillis),
+		Exhausted:           over(u.Submissions, c.MaxSubmissions) || over(u.GPUMillis, c.MaxGPUMillis) || over(u.WallMillis, c.MaxWallMillis),
 	}, nil
+}
+
+func isValidCampaignArchTag(tag string) bool {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	return t != "" && t != "unknown" && t != "unknown-arch" && t != "none"
+}
+
+func requiresGPUArch(cfg OptimizeConfig) bool {
+	if os.Getenv("KARSI_REQUIRE_GPU_ARCH") == "1" {
+		return true
+	}
+	mon := strings.ToLower(strings.TrimSpace(cfg.Monitor))
+	if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
+		return true
+	}
+	if cfg.LintPolicy != nil {
+		lang := strings.ToLower(strings.TrimSpace(cfg.LintPolicy.Language))
+		if lang == "triton" || lang == "cuda" || lang == "rocm" || lang == "hip" || lang == "maca" {
+			return true
+		}
+	}
+	switch strings.ToLower(filepath.Ext(cfg.ControlPath)) {
+	case ".py", ".cu", ".hip", ".maca":
+		return true
+	}
+	return false
+}
+
+// resolveCampaignArch binds a real hardware architecture tag onto spec.Optimize.ArchSpec before
+// locking the campaign contract. Fails closed instead of falling back to "unknown-arch".
+func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected OptimizeConfig) error {
+	if opt.ArchSpec != nil {
+		if !isValidCampaignArchTag(opt.ArchSpec.Name) {
+			return fmt.Errorf("invalid arch_spec name %q: must be a real hardware arch tag (not unknown-arch)", opt.ArchSpec.Name)
+		}
+		return nil
+	}
+	pubDir := memory.DiscoverPublicHardwareDir(opt.HardwareDir)
+	if strings.TrimSpace(opt.HardwareProfileID) != "" && connected.MemoryStore != nil {
+		if prof, ok, _ := connected.MemoryStore.GetHardwareProfile(opt.HardwareProfileID, pubDir); ok {
+			merged := prof.MergeArchSpec(opt.ArchSpec)
+			if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); isValidCampaignArchTag(hwArch) {
+				merged.Name = hwArch
+			}
+			if isValidCampaignArchTag(merged.Name) {
+				opt.ArchSpec = merged
+				return nil
+			}
+		}
+	}
+	dev := 0
+	if len(opt.DeviceIndices) > 0 {
+		dev = opt.DeviceIndices[0]
+	}
+	probeBackend := "auto"
+	mon := strings.ToLower(strings.TrimSpace(opt.Monitor))
+	switch mon {
+	case "nvidia-smi", "rocm-smi", "mx-smi", "mock":
+		probeBackend = mon
+	}
+	snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
+		Backend:     probeBackend,
+		DeviceIndex: dev,
+	})
+	if err == nil && (isValidCampaignArchTag(snap.Arch) || strings.TrimSpace(snap.DeviceName) != "") {
+		fp := memory.EnvFingerprint{
+			Hardware: memory.HardwareFingerprint{
+				Backend:     snap.Backend,
+				Vendor:      snap.Vendor,
+				DeviceName:  snap.DeviceName,
+				Arch:        snap.Arch,
+				DeviceCount: snap.DeviceCount,
+				VRAMBytes:   snap.VRAMBytes,
+				HostOS:      snap.HostOS,
+				IsWSL:       snap.IsWSL,
+			},
+			Toolchain: memory.ToolchainFingerprint{
+				DriverVersion:   snap.DriverVersion,
+				RuntimeVersion:  snap.RuntimeVersion,
+				Compiler:        snap.Compiler,
+				CompilerVersion: snap.CompilerVersion,
+				OffloadArch:     snap.OffloadArch,
+				KeyEnv:          snap.KeyEnv,
+			},
+		}
+		var merged *verify.ArchSpec
+		if connected.MemoryStore != nil {
+			if prof, ok, _ := connected.MemoryStore.MatchHardwareProfile(fp, pubDir); ok {
+				merged = prof.MergeArchSpec(nil)
+				if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); isValidCampaignArchTag(hwArch) {
+					merged.Name = hwArch
+				}
+			}
+		}
+		if merged == nil {
+			merged = &verify.ArchSpec{}
+		}
+		if isValidCampaignArchTag(snap.Arch) {
+			merged.Name = strings.TrimSpace(snap.Arch)
+		} else if !isValidCampaignArchTag(merged.Name) && strings.TrimSpace(snap.DeviceName) != "" {
+			b := strings.TrimSpace(snap.Backend)
+			if b == "" {
+				b = "gpu"
+			}
+			merged.Name = b + "-" + strings.ToLower(campaignSlug(snap.DeviceName))
+		}
+		if isValidCampaignArchTag(merged.Name) {
+			opt.ArchSpec = merged
+			return nil
+		}
+	}
+	if !requiresGPUArch(*opt) {
+		cpuArch := "cpu-" + runtime.GOARCH
+		opt.ArchSpec = &verify.ArchSpec{Name: cpuArch}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot resolve hardware arch via internal/probe (%v); pass arch_spec explicitly instead of unknown-arch", err)
+	}
+	return errors.New("cannot resolve target GPU arch via internal/probe (no GPU detected); pass arch_spec explicitly instead of unknown-arch")
+}
+
+// buildT0Redlines returns the first-screen T0 static lint & evaluation hard redlines so agents never waste thinking budget on forbidden patterns.
+func buildT0Redlines(cfg OptimizeConfig) []string {
+	if cfg.SkipT0 {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(cfg.ControlPath))
+	lang := ""
+	if cfg.LintPolicy != nil {
+		lang = strings.ToLower(strings.TrimSpace(cfg.LintPolicy.Language))
+	}
+	if ext == ".py" || lang == "triton" {
+		return []string{
+			"[KP01/KP08/KP15] No banned imports or dynamic codegen: ctypes, subprocess, importlib, os, sys, gc.get_objects, eval/exec, load_inline, torch.utils.cpp_extension.",
+			"[KP03] No private '._attr' access on external modules/objects (e.g. torch._C, ck._init_handles). self._helper on Model and public ck = kernel.warmup(...); (ck.run, ck.function, ck.packed_metadata) are allowed.",
+			"[KP21] Every @triton.jit function must be launched via kernel[grid](...), kernel.run(...), or kernel.warmup(...); tl.arange(a, b) span must be a power of 2; host PyTorch compute ops (matmul/softmax/topk/conv1d/silu/sdpa) must not flow into return or silently fall back on corner kwargs (e.g. num_expert_groups > 0).",
+			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks.",
+		}
+	}
+	return []string{
+		"[KP01-KP15] No file/network/process syscalls (fopen, system, dlopen, getenv) or inline timer/clock tampering inside kernel source.",
+		"[KP05/KP27/KP28] Never mutate read-only inputs, cache outputs across invocations, or skip required output elements.",
+	}
 }
 
 // Start creates a campaign and returns its first direction.
@@ -186,6 +340,10 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if cfg.Adapter == nil || slices.Contains(cfg.Adapter.BridgeCmd, "adapter-synthetic") && !s.AllowSynthetic {
 		return nil, errors.New("no evaluation adapter: pass adapter_spec. The synthetic adapter measures nothing and is only for tests")
 	}
+	if err := resolveCampaignArch(ctx, &spec.Optimize, cfg); err != nil {
+		return nil, err
+	}
+	cfg.ArchSpec = spec.Optimize.ArchSpec
 	if a.Campaign == "" {
 		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
@@ -213,7 +371,21 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err := inspectOnce(ctx, cfg, l.Dir); err != nil {
 		return nil, err
 	}
-	return s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
+	rawView, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
+	if err != nil {
+		return nil, err
+	}
+	view, ok := rawView.(CampaignNextView)
+	if !ok {
+		return rawView, nil
+	}
+	view.T0Redlines = buildT0Redlines(spec.Optimize)
+	if len(view.T0Redlines) > 0 {
+		redlineHint := fmt.Sprintf("Campaign %s locked on arch=%q (objective=%s, same-hash score after quick is free, first %d T0 zero-GPU rejects exempted). Hard T0 redlines: %s",
+			a.Campaign, view.Arch, objectiveName(spec.Optimize.ObjectiveMode), store.MaxExemptT0Rejects, strings.Join(view.T0Redlines, " | "))
+		view.hints = tools.ClampHints(append([]string{redlineHint}, view.hints...))
+	}
+	return view, nil
 }
 
 // inspectOnce keeps the input statistics of the cases. It takes the GPU lock, because another campaign may
@@ -316,9 +488,12 @@ func newSubmissionView(s store.Submission) SubmissionView {
 
 // CampaignNextView is the reply of Start and Next.
 type CampaignNextView struct {
-	Campaign         string             `json:"campaign"`
-	State            string             `json:"state"`
-	Parent           CampaignParent     `json:"parent"`
+	Campaign          string                 `json:"campaign"`
+	State             string                 `json:"state"`
+	Arch              string                 `json:"arch,omitempty"`
+	ObjectiveMode     string                 `json:"objective_mode,omitempty"`
+	T0Redlines        []string               `json:"t0_redlines,omitempty"`
+	Parent            CampaignParent         `json:"parent"`
 	Direction        CampaignDirection  `json:"direction"`
 	Champion         *RetestedCandidate `json:"best_so_far,omitempty"`
 	Cases            []CampaignCase     `json:"cases"`
@@ -369,11 +544,18 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	snap := r.buildSnapshotLocked(r.bandit.Steps)
 	r.mu.Unlock()
 	out := CampaignNextView{
-		Campaign: o.ID, State: c.State, Budget: budget,
+		Campaign:        o.ID,
+		State:           c.State,
+		Arch:            campaignArchName(r.cfg),
+		ObjectiveMode:   objectiveName(r.cfg.ObjectiveMode),
+		Budget:          budget,
 		Direction:       CampaignDirection{Family: snap.rec.Family, TargetCases: snap.rec.TargetCases, Why: snap.rec.Rationale},
 		BaselineProfile: clipMiddle(r.cfg.ProfileSummary, 1500),
 		Headroom:        r.headroomLines,
 		UnsealedFiles:   o.spec.Unsealed,
+	}
+	if out.Arch == "" {
+		out.Arch = campaignArchName(o.spec.Optimize)
 	}
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
@@ -394,6 +576,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		} else {
 			out.Recent = append(out.Recent, summarizeSubmission(sub))
 		}
+	}
+	if len(out.Recent) == 0 && len(out.Pending) == 0 {
+		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
 	}
 	out.BehavioralRubrics = rsi.DiagnoseCampaignSubmissions(subs, adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")))
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]

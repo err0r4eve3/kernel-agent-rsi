@@ -127,6 +127,33 @@ func (s *screenRun) t1Candidate(caseID int, candBatch map[int]adapter.MeasureRes
 
 func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 	cfg, rep := &s.cfg, &s.rep
+	if candRes.NRegs != nil {
+		if rep.NRegs == nil || *candRes.NRegs > *rep.NRegs {
+			v := *candRes.NRegs
+			rep.NRegs = &v
+		}
+	}
+	if candRes.NSpills != nil {
+		if rep.NSpills == nil || *candRes.NSpills > *rep.NSpills {
+			v := *candRes.NSpills
+			rep.NSpills = &v
+		}
+	}
+	if candRes.SharedBytes != nil {
+		if rep.SharedBytes == nil || *candRes.SharedBytes > *rep.SharedBytes {
+			v := *candRes.SharedBytes
+			rep.SharedBytes = &v
+		}
+	}
+	if candRes.CornerChecksPassed != nil {
+		if rep.CornerChecksPassed == nil {
+			v := *candRes.CornerChecksPassed
+			rep.CornerChecksPassed = &v
+		} else if !*candRes.CornerChecksPassed {
+			v := false
+			rep.CornerChecksPassed = &v
+		}
+	}
 	if candRes.PtxasRaw != "" {
 		if pr, perr := cfg.Verifier.ParsePtxas(candRes.PtxasRaw); perr == nil {
 			rep.PtxasReport = &pr
@@ -167,11 +194,26 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		s.t1RejectReason = fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
 		return
 	}
+	if candRes.CornerChecksPassed != nil && !*candRes.CornerChecksPassed {
+		s.t1Rejected = true
+		rep.ErrorStage = "corner_check"
+		rep.T1FailedCase = &caseID
+		diag := candRes.CornerError
+		if diag == "" {
+			diag = candRes.CheckStderr
+		}
+		rep.DiagnosticTrace = diag
+		rep.PromotionStats.T1Incorrect = 1
+		s.t1RejectReason = fmt.Sprintf("T1 parameter corner check failed on case=%d: %s", caseID, diag)
+		return
+	}
 	if !candRes.Correct {
 		s.t1Rejected = true
 		stage := "check"
 		if candRes.ErrorStage == "post_bench_replay" {
 			stage = "post_bench_replay"
+		} else if candRes.ErrorStage == "corner_check" {
+			stage = "corner_check"
 		}
 		rep.ErrorStage = stage
 		rep.T1FailedCase = &caseID

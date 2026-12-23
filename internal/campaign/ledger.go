@@ -540,7 +540,7 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	}
 	start := time.Now()
 	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
-	if out.GPUMillis == 0 {
+	if out.GPUMillis == 0 && !out.ZeroGPUT0 {
 		out.GPUMillis = time.Since(start).Milliseconds()
 	}
 	switch sealErr := l.VerifySealed(ctx, s); {

@@ -121,7 +121,41 @@ func (w *ResidentWorker) Close() error {
 	return nil
 }
 
-// Measure sends one T1 fast-screen request to the persistent worker, restarting on crash or timeout.
+// PGID returns the active resident worker process-group ID, or 0 when no worker is running.
+func (w *ResidentWorker) PGID() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pgidLocked()
+}
+
+func (w *ResidentWorker) pgidLocked() int {
+	if w.proc != nil && w.proc.Process != nil {
+		return w.proc.Process.Pid
+	}
+	return 0
+}
+
+func (w *ResidentWorker) startResidentEnvLocked(backend string, dev int) (Monitor, map[string]any, error) {
+	b := backend
+	if b == "" {
+		b = "noop"
+	}
+	if b == "noop" {
+		return nil, nil, nil
+	}
+	if err := w.ensureLocked(); err != nil {
+		return nil, nil, err
+	}
+	mon, err := GetMonitorExcludingPGID(b, dev, w.pgidLocked())
+	if err != nil {
+		return nil, nil, err
+	}
+	envProto := MakeEnvironmentProtocol(b)
+	RecordEnvironmentTelemetry(envProto, mon, "before")
+	return mon, envProto, nil
+}
+
+// Measure sends one T1/T2 request to the persistent worker, restarting on crash or timeout.
 // It acquires the per-device GPU lock BEFORE w.mu to keep lock ordering consistent with funnel.RunScreen.
 func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	ctx := req.Ctx
@@ -141,6 +175,10 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	mon, envProto, err := w.startResidentEnvLocked(req.Monitor, dev)
+	if err != nil {
+		return MeasureResult{}, err
+	}
 	_, cacheDir := residentCache(req.CacheRoot, req.SourcePath)
 	resp, err := w.exchangeLocked(ctx, req.Timeout, residentRequest{
 		SourcePath:  req.SourcePath,
@@ -157,16 +195,24 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 	if err != nil {
 		return MeasureResult{}, err
 	}
+	if mon != nil && envProto != nil {
+		RecordEnvironmentTelemetry(envProto, mon, "after")
+	}
 	if !resp.OK || resp.Result == nil {
 		return MeasureResult{}, fmt.Errorf("resident worker error: %s", resp.Error)
 	}
 	if err := replyFault(resp.Result.ErrorStage, resp.Result.CheckStderr); err != nil {
 		return MeasureResult{}, err
 	}
-	return *resp.Result, nil
+	res := *resp.Result
+	applyMeasureExtras(&res, nil)
+	if envProto != nil {
+		res.EnvironmentProtocol = envProto
+	}
+	return res, nil
 }
 
-// MeasureMulti sends a single batched multi-case T1 request to the persistent worker.
+// MeasureMulti sends a single batched multi-case T1/T2 request to the persistent worker.
 // Callers fall back to per-case Measure if the worker does not support batched replies.
 // It acquires the per-device GPU lock BEFORE w.mu to keep lock ordering consistent with funnel.RunScreen.
 func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
@@ -190,6 +236,10 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 	if len(req.Cases) == 0 {
 		return nil, fmt.Errorf("resident worker MeasureMulti: empty cases")
 	}
+	mon, envProto, err := w.startResidentEnvLocked(req.Monitor, dev)
+	if err != nil {
+		return nil, err
+	}
 	sha, cacheDir := residentCache(req.CacheRoot, req.SourcePath)
 	resp, err := w.exchangeLocked(ctx, req.Timeout, residentRequest{
 		SourcePath:  req.SourcePath,
@@ -205,6 +255,9 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 	})
 	if err != nil {
 		return nil, err
+	}
+	if mon != nil && envProto != nil {
+		RecordEnvironmentTelemetry(envProto, mon, "after")
 	}
 	if !resp.OK || len(resp.Results) == 0 {
 		return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
@@ -224,6 +277,10 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		if v.CacheDir == "" {
 			v.CacheDir = cacheDir
 		}
+		if envProto != nil {
+			v.EnvironmentProtocol = envProto
+		}
+		applyMeasureExtras(&v, nil)
 		out[cid] = v
 	}
 	return out, nil

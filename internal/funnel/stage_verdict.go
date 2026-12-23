@@ -43,6 +43,9 @@ func (s *screenRun) judge() (Aggregate, error) {
 	rep.T2Rows = rows
 	rep.Verdicts = vres.Verdicts
 
+	if s.residentT2 {
+		downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
+	}
 	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
 	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
@@ -94,10 +97,96 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	if err != nil {
 		return vres, agg, err
 	}
+	if s.residentT2 {
+		downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
+	}
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, topUpOpts.FloorPct)
 	rep.Verdicts = vres.Verdicts
 	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	return vres, agg, nil
+}
+
+// downgradeResidentEnvJitterToNoisy converts CHECK_MEASUREMENT verdicts caused purely by
+// transient GPU frequency drift, throttling, or external compute-process intrusion during
+// resident T2 evaluation — as well as GAIN/REGRESSION verdicts tainted by >10% cross-slot
+// ABBA SM clock drift — into NOISY (preventing false REGRESSION/HasBad attribution while
+// keeping structural measurement errors fail-closed as CHECK_MEASUREMENT).
+func downgradeResidentEnvJitterToNoisy(rows []map[string]any, verdicts []verify.VerdictResult) {
+	for i := range verdicts {
+		v := &verdicts[i]
+		if v.Verdict == "CHECK_MEASUREMENT" && len(v.Reasons) > 0 {
+			envHits := 0
+			structuralFault := false
+			for _, r := range v.Reasons {
+				if strings.HasPrefix(r, "FWER Bonferroni") {
+					continue
+				}
+				if strings.Contains(r, "foreign compute process") ||
+					strings.Contains(r, "SM clock drift exceeded") ||
+					strings.Contains(r, "GPU throttling detected") ||
+					strings.Contains(r, "external physical GPU activity") {
+					envHits++
+				} else {
+					structuralFault = true
+					break
+				}
+			}
+			if envHits > 0 && !structuralFault {
+				v.Verdict = "NOISY"
+			}
+		}
+		if i < len(rows) && (v.Verdict == "GAIN" || v.Verdict == "REGRESSION") {
+			if minClk, maxClk, drifted := rowCrossSlotClockDrift(rows[i]); drifted {
+				v.Verdict = "NOISY"
+				v.Reasons = append(v.Reasons, fmt.Sprintf(
+					"cross-slot SM clock drift exceeded 10%% during resident T2 (%.0f..%.0f MHz, %.1f%%)",
+					minClk, maxClk, 100.0*(maxClk-minClk)/maxClk,
+				))
+			}
+		}
+	}
+}
+
+func rowCrossSlotClockDrift(row map[string]any) (minClk, maxClk float64, drifted bool) {
+	envMap, ok := row["environment_protocols"].(map[string]any)
+	if !ok {
+		return 0, 0, false
+	}
+	for _, side := range []string{"control", "candidate"} {
+		protos, ok := envMap[side].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range protos {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, k := range []string{"sm_clock_mhz_before", "sm_clock_mhz_after", "sm_clock_mhz_idle_before", "sm_clock_mhz_idle_after"} {
+				var clk float64
+				switch val := p[k].(type) {
+				case int:
+					clk = float64(val)
+				case int64:
+					clk = float64(val)
+				case float64:
+					clk = val
+				}
+				if clk > 0 {
+					if minClk == 0 || clk < minClk {
+						minClk = clk
+					}
+					if clk > maxClk {
+						maxClk = clk
+					}
+				}
+			}
+		}
+	}
+	if minClk > 0 && maxClk > 0 && (maxClk-minClk)/maxClk > 0.10 {
+		return minClk, maxClk, true
+	}
+	return minClk, maxClk, false
 }
 
 // applyOrderBiasGuard downgrades GAIN/REGRESSION to NOISY when AB pairs and BA pairs

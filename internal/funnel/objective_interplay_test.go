@@ -97,9 +97,9 @@ func TestTopUpAfterResidentFallbackUsesFreshProcesses(t *testing.T) {
 	}
 }
 
-// The worker cannot read a GPU monitor, so a real one must keep T2 in fresh processes. The stub
-// refuses every request: T1 falls back the same way in both runs, and only noop adds a T2 attempt.
-func TestResidentT2NeedsTheNoopMonitor(t *testing.T) {
+// ResidentT2 probes GPU telemetry via internal/probe on both noop and real monitors; if the
+// resident worker fails, both paths attempt ResidentT2 once and fall back cleanly to fresh processes.
+func TestResidentT2SupportsMonitorsAndFallsBackCleanly(t *testing.T) {
 	requests := func(monitor string) int {
 		log := filepath.Join(t.TempDir(), "requests.log")
 		cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
@@ -116,7 +116,7 @@ func TestResidentT2NeedsTheNoopMonitor(t *testing.T) {
 		}
 		return strings.Count(string(b), "x")
 	}
-	if noop, mock := requests("noop"), requests("mock"); noop != mock+1 {
-		t.Errorf("requests: noop=%d mock=%d, want one T2 attempt with noop only", noop, mock)
+	if noop, mock := requests("noop"), requests("mock"); noop != mock || noop == 0 {
+		t.Errorf("requests: noop=%d mock=%d, want equal non-zero attempts on both monitors", noop, mock)
 	}
 }

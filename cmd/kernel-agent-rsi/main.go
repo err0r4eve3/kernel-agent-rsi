@@ -104,7 +104,7 @@ Commands:
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
   replay                         Judge recorded screens again under other promotion policies (zero GPU)
   autotune                       Hardware-pruned multi-fidelity parameter sweep
-  campaign start|next|submit|result|finish|run|hook|worker  Kernel campaign driven by an external coding agent
+  campaign start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
   bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit|calibrate-proxy

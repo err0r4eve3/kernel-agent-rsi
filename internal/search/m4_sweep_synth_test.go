@@ -1,0 +1,309 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func writeM4ResidentAndBridge(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	// Physics model of 4 shape buckets:
+	// Case 1 (shape [1, 128]): small decode shape -> BLOCK = 128 is fastest (6.0 us vs 18.0 us for BLOCK=512, control=30.0 us)
+	// Case 2 (shape [16, 128]): small-medium -> BLOCK = 128 is fastest (8.0 us vs 16.0 us for BLOCK=512, control=32.0 us)
+	// Case 3 (shape [512, 1024]): medium-large -> BLOCK = 512 is fastest (15.0 us vs 35.0 us for BLOCK=128, control=60.0 us)
+	// Case 4 (shape [4096, 1024]): large streaming -> BLOCK = 512 is fastest (40.0 us vs 95.0 us for BLOCK=128, control=160.0 us)
+	// A synthesized Python per-bucket router combining BLOCK=128 (for small shapes) and BLOCK=512 (for large shapes)
+	// achieves [6.0, 8.0, 15.0, 40.0] us -> geomean 4.16x vs ~2.7x for any single kernel!
+	logic := `
+def eval_latency_for_case(src: str, cid: int) -> float:
+    ctrl = {1: 30.0, 2: 32.0, 3: 60.0, 4: 160.0}[cid]
+    if "CONTROL_KERNEL" in src:
+        return ctrl
+    # Synthesized per-bucket router contains both BucketVariant0Model and BucketVariant1Model + EXACT_SHAPE_ROUTE!
+    if "EXACT_SHAPE_ROUTE" in src and "BucketVariant0Model" in src and "BucketVariant1Model" in src:
+        return {1: 6.0, 2: 8.0, 3: 15.0, 4: 40.0}[cid]
+    if "BLOCK = 128" in src or "SPEC_V0_BLOCK = 128" in src or "SPEC_V1_BLOCK = 128" in src:
+        return {1: 6.0, 2: 8.0, 3: 35.0, 4: 95.0}[cid]
+    if "BLOCK = 512" in src or "SPEC_V0_BLOCK = 512" in src or "SPEC_V1_BLOCK = 512" in src:
+        return {1: 18.0, 2: 16.0, 3: 15.0, 4: 40.0}[cid]
+    # Default BLOCK = 256
+    return {1: 12.0, 2: 12.0, 3: 24.0, 4: 65.0}[cid]
+`
+	resPy := filepath.Join(dir, "m4_resident.py")
+	resBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + logic + `
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id", 0)
+    src = open(req["source_path"]).read()
+    # Execute real Python syntax compile check on every candidate (including synthesized router!).
+    try:
+        compile(src, req["source_path"], "exec")
+    except SyntaxError as exc:
+        err = {"source_sha256": "bad", "correct": False, "compile_ok": False, "compile_stderr": str(exc), "error_stage": "compile"}
+        print(json.dumps({"id": rid, "ok": True, "results": {str(c): err for c in (req.get("cases") or [1])}}))
+        sys.stdout.flush()
+        continue
+    sha = hashlib.sha256(src.encode()).hexdigest()
+    samples = max(2, int(req.get("samples") or 2))
+    flush = int(req.get("flush_bytes") or 1024)
+    def mk(c):
+        c = int(c)
+        us = eval_latency_for_case(src, c)
+        return {
+            "source_sha256": sha, "native_signature": "sig-" + sha[:12],
+            "correct": True, "compile_ok": True, "corner_checks_passed": True,
+            "n_regs": 48, "n_spills": 0, "shared_bytes": 4096,
+            "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
+            "cache_dir": req.get("cache_dir") or ("/tmp/" + sha[:8]),
+            "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
+            "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
+        }
+    if req.get("cases"):
+        print(json.dumps({"id": rid, "ok": True, "results": {str(c): mk(c) for c in req["cases"]}}))
+    else:
+        print(json.dumps({"id": rid, "ok": True, "result": mk(req.get("case", 1))}))
+    sys.stdout.flush()
+`
+	if err := os.WriteFile(resPy, []byte(resBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	bridgePy := filepath.Join(dir, "m4_bridge.py")
+	bridgeBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + logic + `
+args = sys.argv[1:]
+action = args[0]
+src_path = ""
+cases = [1]
+samples = 2
+flush = 1024
+i = 1
+while i < len(args):
+    if args[i] == "--source": src_path = args[i+1]; i += 2
+    elif args[i] == "--case": cases = [int(args[i+1])]; i += 2
+    elif args[i] == "--cases": cases = [int(x) for x in args[i+1].split(",") if x]; i += 2
+    elif args[i] == "--samples": samples = max(2, int(args[i+1])); i += 2
+    elif args[i] == "--flush-bytes": flush = int(args[i+1]); i += 2
+    else: i += 1
+src = open(src_path).read()
+compile(src, src_path, "exec")
+sha = hashlib.sha256(src.encode()).hexdigest()
+def mk(c):
+    us = eval_latency_for_case(src, c)
+    return {
+        "source_sha256": sha, "native_signature": "sig-" + sha[:12],
+        "correct": True, "compile_ok": True, "corner_checks_passed": True,
+        "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
+        "cache_dir": "/tmp/" + sha[:8],
+        "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
+        "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
+    }
+if action.endswith("-multi"):
+    print(json.dumps({"results": {str(c): mk(c) for c in cases}}))
+else:
+    print(json.dumps(mk(cases[0])))
+`
+	if err := os.WriteFile(bridgePy, []byte(bridgeBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return resPy, bridgePy
+}
+
+func TestM4ZeroLLMSweepAndPythonBucketRouterSynthesisPassT0AndFullShapes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	resPy, bridgePy := writeM4ResidentAndBridge(t, dir)
+	ctrlPath := filepath.Join(dir, "control.py")
+	ctrlSrc := `import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+# CONTROL_KERNEL
+@triton.jit
+def _base_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs))
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        _base_kern[(1,)](x, out, N=128)
+        return out
+`
+	if err := os.WriteFile(ctrlPath, []byte(ctrlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	candTemplate := `import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+BLOCK = 256
+
+@triton.jit
+def _silu_kern(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + offs, v, mask=mask)
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        n = x.numel()
+        grid = (triton.cdiv(n, BLOCK),)
+        _silu_kern[grid](x, out, n, BLOCK=BLOCK, num_warps=4)
+        return out
+`
+	candPath := filepath.Join(dir, "cand_tunable.py")
+	if err := os.WriteFile(candPath, []byte(candTemplate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(dir, "campaigns")
+	memRoot := filepath.Join(root, "memory")
+	hwDir, _ := filepath.Abs("../../hardware")
+	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"cuda","vendor":"NVIDIA","device_name":"NVIDIA L4","arch":"sm_89","device_count":1}`)
+
+	svc := &CampaignService{
+		Root:     root,
+		FastWait: -1,
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			return CampaignSpec{
+				Optimize: OptimizeConfig{
+					ControlPath:      ctrlPath,
+					Cases:            []int{1, 2, 3, 4},
+					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
+					HardwareDir:      hwDir,
+					MemoryRoot:       memRoot,
+					Monitor:          "mock",
+					SearchResidentT2: true,
+					TimingMode:       "cold",
+					FlushBytes:       1024,
+					PairedProcs:      3,
+					PairedSamples:    2,
+				},
+			}, []string{resPy, bridgePy}, nil
+		},
+		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := spec.Optimize
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
+			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
+			cfg.T1Resident = rw
+			cfg.Verifier = vc
+			ms, err := memory.Open(cfg.MemoryRoot, vc)
+			if err != nil {
+				rw.Close()
+				return cfg, nil, err
+			}
+			cfg.MemoryStore = ms
+			return cfg, func() {
+				ms.Close()
+				rw.Close()
+			}, nil
+		},
+		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+	}
+
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "l4-m4"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// Write realistic workloads.json so exact shape tuples & numel buckets are synthesized!
+	wl := adapter.WorkloadReport{
+		Available: true,
+		Cases: []adapter.WorkloadCase{
+			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
+			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
+			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
+			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
+		},
+	}
+	wb, _ := json.MarshalIndent(wl, "", "  ")
+	if err := os.WriteFile(filepath.Join(root, "l4-m4", "workloads.json"), wb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Call campaign_sweep via tools.Registry (zero LLM gateway configured!).
+	reg := tools.NewRegistry()
+	tools.RegisterCampaignTools(reg, svc, nil)
+	outSynthPath := filepath.Join(dir, "synthesized_winner.py")
+	rawArgs, _ := json.Marshal(tools.CampaignSweepArgs{
+		Campaign: "l4-m4",
+		Mode:     "auto",
+		Path:     candPath,
+		Parent:   "root",
+		OutPath:  outSynthPath,
+		Promote:  true,
+	})
+	tres := reg.Dispatch(ctx, "campaign_sweep", rawArgs)
+	if !tres.OK {
+		t.Fatalf("campaign_sweep failed: %s", tres.Error)
+	}
+	rep := tres.Data.(CampaignSweepReply)
+	if !rep.Synthesized || !rep.T0LintPassed || !rep.AllShapesCorrect || !rep.CornerChecksPassed {
+		t.Fatalf("expected synthesized, T0-clean, full-shape-verified router, got %+v", rep)
+	}
+	// Portfolio geomean: ((30/6)*(32/8)*(60/15)*(160/40))^0.25 = (5 * 4 * 4 * 4)^0.25 = 320^0.25 = 4.229x!
+	if rep.GeomeanSpeedup < 4.20 {
+		t.Fatalf("expected synthesized geomean >= 4.20x (beating single BLOCK=128/256/512 ~2.7x), got %.3fx (%+v)", rep.GeomeanSpeedup, rep)
+	}
+	if len(rep.RoutingTable) != 4 || rep.RoutingTable[1] == rep.RoutingTable[4] {
+		t.Fatalf("expected small shape 1 and large shape 4 routed to distinct specialists, got %+v", rep.RoutingTable)
+	}
+
+	// Double-check the synthesized .py file directly against karsi-verify T0 lint!
+	synthBytes, err := os.ReadFile(outSynthPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lrep, err := vc.LintKernel(string(synthBytes), &verify.PreflightPolicy{Language: "triton"})
+	if err != nil {
+		t.Fatalf("LintKernel error: %v", err)
+	}
+	if !lrep.Passed || lrep.ErrorCount != 0 {
+		t.Fatalf("synthesized Python router failed karsi-verify T0 lint: %+v\nsource:\n%s", lrep, string(synthBytes))
+	}
+
+	// Pump the inline worker to finish the promoted T2 score submission and verify GAIN!
+	if rep.PromotedSubmission == nil {
+		t.Fatalf("expected PromotedSubmission when promote=true")
+	}
+	if err := svc.Worker(ctx, "l4-m4", "inline-m4"); err != nil {
+		t.Fatal(err)
+	}
+	scoreDoneRaw, err := svc.Result(ctx, tools.CampaignResultArgs{Campaign: "l4-m4", Submission: rep.PromotedSubmission.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoreDone := scoreDoneRaw.(SubmissionReply)
+	if !strings.Contains(string(scoreDone.Result), `"accepted":true`) {
+		t.Fatalf("expected promoted synthesized router accepted in full T2 score, got %s", string(scoreDone.Result))
+	}
+}

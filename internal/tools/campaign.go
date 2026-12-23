@@ -52,11 +52,25 @@ type CampaignFinishArgs struct {
 	Abandon  bool   `json:"abandon,omitempty"`
 }
 
+// CampaignSweepArgs runs a zero-LLM hyperparameter sweep and/or Python per-bucket static router synthesis.
+type CampaignSweepArgs struct {
+	Campaign   string              `json:"campaign,omitempty"`
+	Mode       string              `json:"mode,omitempty"`       // auto | knobs | synthesize
+	Path       string              `json:"path,omitempty"`       // optional candidate source path to sweep
+	Parent     string              `json:"parent,omitempty"`     // parent candidate ID or "root"
+	Params     map[string][]string `json:"params,omitempty"`     // optional explicit parameter grid
+	Candidates []string            `json:"candidates,omitempty"` // optional candidate/submission IDs for synthesis
+	MaxTrials  *int                `json:"max_trials,omitempty"` // max knob trials (default 8, cap 24)
+	OutPath    string              `json:"out_path,omitempty"`   // optional path to write winning source
+	Promote    bool                `json:"promote,omitempty"`    // submit winner for full paired T2 score
+}
+
 // CampaignOps is the campaign engine. internal/search implements it; MCP and the CLI only call it.
 type CampaignOps interface {
 	Start(ctx context.Context, a CampaignStartArgs) (any, error)
 	Next(ctx context.Context, a CampaignNextArgs) (any, error)
 	Submit(ctx context.Context, a CampaignSubmitArgs) (any, error)
+	Sweep(ctx context.Context, a CampaignSweepArgs) (any, error)
 	Result(ctx context.Context, a CampaignResultArgs) (any, error)
 	Finish(ctx context.Context, a CampaignFinishArgs) (any, error)
 }
@@ -102,11 +116,13 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 	}
 	var startPaths func(*CampaignStartArgs) error
 	var submitPaths func(*CampaignSubmitArgs) error
+	var sweepPaths func(*CampaignSweepArgs) error
 	if confine != nil {
 		startPaths = func(a *CampaignStartArgs) error {
 			return confine(&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy)
 		}
 		submitPaths = func(a *CampaignSubmitArgs) error { return confine(&a.Path) }
+		sweepPaths = func(a *CampaignSweepArgs) error { return confine(&a.Path, &a.OutPath) }
 	}
 
 	reg.Register(ToolDef{
@@ -147,6 +163,22 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"wait_seconds": num("Optional seconds to wait for completion, at most 25. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
+
+	reg.Register(ToolDef{
+		Name:        "campaign_sweep",
+		Description: "Zero-LLM compile hyperparameter sweep and Python per-bucket static router synthesis. Discovers or sweeps discrete knobs (BLOCK_*, num_warps, num_stages, maxnreg) across shape buckets and/or synthesizes a single T0-clean, full-shape-verified Python dispatcher routing each shape bucket to the fastest verified Triton kernel in the campaign ledger.",
+		Annotations: StateToolAnnotations(false),
+		Parameters: object(map[string]any{
+			"mode":       map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize per-bucket router if specialists diverge across shape buckets. knobs: knob sweep only. synthesize: synthesize Python per-bucket static router across ledger candidates."},
+			"path":       str("Optional path of the candidate source file to sweep (default: parent's source)."),
+			"parent":     str("Parent candidate ID or \"root\" (default: current best candidate)."),
+			"params":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional explicit knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"],\"num_warps\":[\"4\",\"8\"]}."},
+			"candidates": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate or submission IDs to include in per-bucket synthesis."},
+			"max_trials": num("Maximum knob combinations to screen (default 8, max 24)."),
+			"out_path":   str("Optional file path where the winning swept or synthesized source will be written."),
+			"promote":    flag("When true, automatically submit the verified winner for official paired T2 scoring."),
+		}),
+	}, campaignTool(sweepPaths, ops.Sweep))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_result",

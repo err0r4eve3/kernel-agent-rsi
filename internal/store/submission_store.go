@@ -21,6 +21,10 @@ const (
 // PurposeConfirm marks the champion's confirmation run, which no budget can block.
 const PurposeConfirm = "confirm"
 
+// MaxExemptT0Rejects is the maximum number of zero-GPU T0 instant rejects exempted per campaign
+// before excess T0 rejects start consuming exploration quota slots.
+const MaxExemptT0Rejects int64 = 6
+
 // ErrBudgetExhausted reports that a campaign budget is used up.
 var ErrBudgetExhausted = errors.New("campaign budget exhausted")
 
@@ -53,6 +57,7 @@ type Submission struct {
 	State        string `json:"state"`
 	WorkerJob    string `json:"worker_job,omitempty"`
 	Retryable    bool   `json:"retryable,omitempty"`
+	ZeroGPUT0    bool   `json:"zero_gpu_t0,omitempty"`
 	GPUMillis    int64  `json:"gpu_ms"`
 	ResultJSON   string `json:"-"`
 	Reason       string `json:"reason,omitempty"`
@@ -66,33 +71,39 @@ func (s Submission) Terminal() bool {
 	return s.State != SubmissionQueued && s.State != SubmissionRunning
 }
 
-// CampaignUsage is what a campaign has spent so far. Confirmation runs count toward no budget.
+// CampaignUsage is what a campaign has spent so far. Confirmation runs, same-hash score promotions
+// of an already-evaluated quick/ablate source, and up to MaxExemptT0Rejects zero-GPU T0 rejects do
+// not consume MaxSubmissions exploration quota.
 type CampaignUsage struct {
-	Submissions int64 `json:"submissions"`
-	GPUMillis   int64 `json:"gpu_ms"`
-	WallMillis  int64 `json:"wall_ms"`
+	Submissions         int64 `json:"submissions"`
+	T0Exempted          int64 `json:"t0_exempted,omitempty"`
+	FreeScorePromotions int64 `json:"free_score_promotions,omitempty"`
+	GPUMillis           int64 `json:"gpu_ms"`
+	WallMillis          int64 `json:"wall_ms"`
 }
 
 // SubmissionOutcome is what an evaluation reports back to the ledger.
 type SubmissionOutcome struct {
 	State      string // SubmissionDone, SubmissionInfra or SubmissionVoid
 	Retryable  bool   // the same source may be submitted again, for example after a NOISY verdict
+	ZeroGPUT0  bool   // rejected at T0 static lint/edit rules with zero GPU execution
 	GPUMillis  int64
 	ResultJSON string
 	Reason     string
 }
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, gpu_ms, result_json, reason,
+	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
-	var retryable int
+	var retryable, zeroGPUT0 int
 	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
-		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &s.GPUMillis, &s.ResultJSON, &s.Reason,
 		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
 	s.Retryable = retryable == 1
+	s.ZeroGPUT0 = zeroGPUT0 == 1
 	return s, err
 }
 
@@ -139,19 +150,65 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 
 func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
 	var u CampaignUsage
+	var gpuSubs, freeScore, t0Total int64
 	err := q.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(state NOT IN ('infra', 'void')), 0), COALESCE(SUM(gpu_ms), 0)
-		FROM campaign_submissions WHERE campaign_id = ? AND purpose <> 'confirm'`, c.CampaignID).
-		Scan(&u.Submissions, &u.GPUMillis)
+		SELECT
+			COALESCE(SUM(CASE
+				WHEN state NOT IN ('infra', 'void') AND zero_gpu_t0 = 0 THEN 1
+				ELSE 0
+			END), 0),
+			COALESCE(SUM(CASE
+				WHEN purpose = 'score'
+				 AND state NOT IN ('infra', 'void')
+				 AND zero_gpu_t0 = 0
+				 AND EXISTS (
+					SELECT 1 FROM campaign_submissions p
+					WHERE p.campaign_id = campaign_submissions.campaign_id
+					  AND p.source_sha256 = campaign_submissions.source_sha256
+					  AND p.purpose IN ('quick', 'ablate')
+					  AND p.state NOT IN ('infra', 'void')
+					  AND p.zero_gpu_t0 = 0
+				 ) THEN 1
+				ELSE 0
+			END), 0),
+			COALESCE(SUM(CASE
+				WHEN state NOT IN ('infra', 'void') AND zero_gpu_t0 = 1 THEN 1
+				ELSE 0
+			END), 0),
+			COALESCE(SUM(gpu_ms), 0)
+		FROM campaign_submissions
+		WHERE campaign_id = ? AND purpose <> 'confirm'`, c.CampaignID).
+		Scan(&gpuSubs, &freeScore, &t0Total, &u.GPUMillis)
 	if err != nil {
 		return u, err
 	}
+	u.FreeScorePromotions = freeScore
+	u.T0Exempted = min(t0Total, MaxExemptT0Rejects)
+	t0Charged := max(int64(0), t0Total-MaxExemptT0Rejects)
+	u.Submissions = max(int64(0), gpuSubs-freeScore) + t0Charged
+
 	start, err := time.Parse(time.RFC3339Nano, c.StartedAt)
 	if err != nil {
 		return u, fmt.Errorf("campaign start time: %w", err)
 	}
 	u.WallMillis = time.Since(start).Milliseconds()
 	return u, nil
+}
+
+func hasChargedQuickOrAblateForHash(ctx context.Context, q rowQuerier, campaignID, sourceSHA string) bool {
+	if campaignID == "" || sourceSHA == "" {
+		return false
+	}
+	var exists int
+	err := q.QueryRowContext(ctx, `
+		SELECT 1 FROM campaign_submissions
+		WHERE campaign_id = ?
+		  AND source_sha256 = ?
+		  AND purpose IN ('quick', 'ablate')
+		  AND state NOT IN ('infra', 'void')
+		  AND zero_gpu_t0 = 0
+		LIMIT 1`, campaignID, sourceSHA).Scan(&exists)
+	return err == nil && exists == 1
 }
 
 // GetCampaignUsage returns what the campaign has spent.
@@ -211,7 +268,8 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			if err != nil {
 				return err
 			}
-			if c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
+			freeSameHashScore := s.Purpose == "score" && hasChargedQuickOrAblateForHash(ctx, conn, s.CampaignID, s.SourceSHA256)
+			if !freeSameHashScore && c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
 				return fmt.Errorf("%w: %d of %d submissions used", ErrBudgetExhausted, u.Submissions, *c.MaxSubmissions)
 			}
 			if err := checkTimeBudgets(c, u); err != nil {
@@ -295,9 +353,9 @@ func (d *DB) FinishSubmission(ctx context.Context, id string, o SubmissionOutcom
 	changed := false
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
-			UPDATE campaign_submissions SET state = ?, retryable = ?, gpu_ms = ?, result_json = ?, reason = ?, finished_at = ?
+			UPDATE campaign_submissions SET state = ?, retryable = ?, zero_gpu_t0 = ?, gpu_ms = ?, result_json = ?, reason = ?, finished_at = ?
 			WHERE id = ? AND state IN ('queued', 'running')`,
-			o.State, boolToInt(o.Retryable), o.GPUMillis, o.ResultJSON, o.Reason, nowUTC(), id)
+			o.State, boolToInt(o.Retryable), boolToInt(o.ZeroGPUT0), o.GPUMillis, o.ResultJSON, o.Reason, nowUTC(), id)
 		if err != nil {
 			return err
 		}

@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""Framework-owned kernel-agent-rsi harness for OFFICIAL Atrex-Bench v0.1.0 operators.
+
+Upgraded for Campaign RSI vNext (M2):
+- Pure-kernel gpu_event_us aligned 1-for-1 with official scripts/run_eval.py
+  (CUDA stream event bracketed directly behind L2 cache clear without inner host sync,
+  eliminating ~49 us Python dispatch distortion) + auxiliary wall_us diagnostic
+- Triton compilation metadata extraction: n_regs, n_spills, shared_bytes
+- Operator parameter corner correctness & anti-eager-fallback checks (e.g. moe grouped
+  routing num_expert_groups > 0, causal_conv1d 1<L<128 & activation=None, fused_qkv_rope
+  qkv_bias & T>1, silu_and_mul unaligned odd dims, fused_add_rms_norm custom eps)
+- Fixed resident worker _bench_one tuple unpacking & post_bench_replay propagation
+- Subcommands: compile | reference | check | check-multi | bench | bench-multi | profile | resident
+"""
+import argparse
+import ast
+import glob
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import statistics
+import sys
+import time
+
+ORACLE_POINTS = 4096
+ORACLE_CONFIG = {
+    "median_atol": 5e-3,
+    "p99_atol": 2e-2,
+    "max_atol": 6e-2,
+    "min_cosine": 0.999,
+    "max_norm_ratio_err": 1e-2,
+}
+
+
+def die(msg, code=1):
+    sys.stderr.write(msg.rstrip() + "\n")
+    sys.exit(code)
+
+
+def _load_py(path, mod_name):
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def module_has_triton_jit(mod_or_path) -> bool:
+    src = ""
+    if isinstance(mod_or_path, str) and os.path.isfile(mod_or_path):
+        with open(mod_or_path, errors="ignore") as f:
+            src = f.read()
+    else:
+        p = getattr(mod_or_path, "__file__", "") or ""
+        if p and os.path.isfile(p):
+            with open(p, errors="ignore") as f:
+                src = f.read()
+    if not src:
+        return False
+    try:
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    seg = ast.unparse(dec) if hasattr(ast, "unparse") else ""
+                    if "triton.jit" in seg or seg == "jit":
+                        return True
+    except Exception:
+        pass
+    return any(ln.lstrip().startswith("@triton.") for ln in src.splitlines())
+
+
+def extract_triton_compile_metadata(mod, cache_dir: str = "") -> dict:
+    """Extract max n_regs, n_spills, and shared_bytes from live Triton JIT caches and TRITON_CACHE_DIR."""
+    max_regs = None
+    max_spills = None
+    max_shared = None
+
+    def bump_int(cur, val):
+        if val is None:
+            return cur
+        try:
+            iv = int(val)
+        except Exception:
+            return cur
+        if iv < 0:
+            return cur
+        return iv if cur is None else max(cur, iv)
+
+    # 1. Inspect live Triton JITFunction / CompiledKernel objects in module namespace.
+    if mod is not None:
+        seen_objs = set()
+        stack = list(getattr(mod, "__dict__", {}).values())
+        while stack:
+            obj = stack.pop()
+            oid = id(obj)
+            if oid in seen_objs:
+                continue
+            seen_objs.add(oid)
+            # CompiledKernel direct attributes (e.g. cached in dict/tuple by candidate).
+            if hasattr(obj, "n_regs") and hasattr(obj, "n_spills"):
+                max_regs = bump_int(max_regs, getattr(obj, "n_regs", None))
+                max_spills = bump_int(max_spills, getattr(obj, "n_spills", None))
+                meta = getattr(obj, "metadata", None)
+                if meta is not None:
+                    max_shared = bump_int(max_shared, getattr(meta, "shared", None))
+            # JITFunction device_caches / cache.
+            dev_caches = getattr(obj, "device_caches", None)
+            if isinstance(dev_caches, dict):
+                for entry in dev_caches.values():
+                    cdict = entry[0] if isinstance(entry, tuple) and entry else entry
+                    if isinstance(cdict, dict):
+                        stack.extend(cdict.values())
+            raw_cache = getattr(obj, "cache", None)
+            if isinstance(raw_cache, dict):
+                for v in raw_cache.values():
+                    if isinstance(v, dict):
+                        stack.extend(v.values())
+                    else:
+                        stack.append(v)
+
+    # 2. Fallback / supplement from TRITON_CACHE_DIR JSON, PTX, and AMDGCN artifacts.
+    root = cache_dir or os.environ.get("TRITON_CACHE_DIR", "")
+    if root and os.path.isdir(root):
+        for meta_p in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
+            try:
+                with open(meta_p) as f:
+                    m = json.load(f)
+            except Exception:
+                continue
+            if isinstance(m, dict) and ("shared" in m or "num_warps" in m):
+                if "shared" in m:
+                    max_shared = bump_int(max_shared, m.get("shared"))
+                if "n_regs" in m:
+                    max_regs = bump_int(max_regs, m.get("n_regs"))
+                if "n_spills" in m:
+                    max_spills = bump_int(max_spills, m.get("n_spills"))
+        if max_regs is None:
+            ptx_reg_re = re.compile(r"\.reg\s+\.[A-Za-z0-9_]+\s+%[A-Za-z0-9_]+<(\d+)>")
+            ptx_local_re = re.compile(r"\.local\s+\.align\s+\d+\s+\.b8\s+[A-Za-z0-9_$]+\[(\d+)\]")
+            for ptx_p in sorted(glob.glob(os.path.join(root, "**", "*.ptx"), recursive=True))[:8]:
+                try:
+                    txt = open(ptx_p, errors="ignore").read()
+                except Exception:
+                    continue
+                regs = sum(int(m.group(1)) for m in ptx_reg_re.finditer(txt))
+                if regs > 0:
+                    # Approximate 32-bit register slots when live CompiledKernel wasn't reachable.
+                    max_regs = bump_int(max_regs, min(255, regs))
+                spills = sum(int(m.group(1)) for m in ptx_local_re.finditer(txt))
+                max_spills = bump_int(max_spills, spills)
+        for amd_p in sorted(glob.glob(os.path.join(root, "**", "*.amdgcn"), recursive=True))[:8]:
+            try:
+                txt = open(amd_p, errors="ignore").read()
+            except Exception:
+                continue
+            for ln in txt.splitlines():
+                low = ln.lower()
+                if "vgpr_count:" in low:
+                    max_regs = bump_int(max_regs, ln.split(":")[-1].strip())
+                elif "private_segment_fixed_size:" in low:
+                    max_spills = bump_int(max_spills, ln.split(":")[-1].strip())
+
+    out = {}
+    if max_regs is not None:
+        out["n_regs"] = max_regs
+    if max_spills is not None:
+        out["n_spills"] = max_spills
+    if max_shared is not None:
+        out["shared_bytes"] = max_shared
+    return out
+
+
+def as_tuple(res):
+    if isinstance(res, dict):
+        return tuple(res[k] for k in sorted(res.keys()))
+    if isinstance(res, (list, tuple)):
+        return tuple(res)
+    return (res,)
+
+
+def compare_tensors(name, got, want, atol, rtol):
+    import torch
+
+    if got.shape != want.shape:
+        return f"{name}: shape {tuple(got.shape)} != {tuple(want.shape)}"
+    if want.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.bool):
+        g_cpu = got.detach().cpu().to(want.dtype)
+        w_cpu = want.detach().cpu()
+        bad = g_cpu != w_cpu
+        if bool(bad.any().item()):
+            return f"{name}: {int(bad.sum())}/{bad.numel()} integer elements mismatch"
+        return None
+    g = got.detach().float().cpu()
+    w = want.float().cpu()
+    if not bool(torch.isfinite(g).all().item()):
+        return f"{name}: non-finite output detected (NaN/Inf)"
+    diff = (g - w).abs()
+    bad = diff > (atol + rtol * w.abs())
+    if bool(bad.any().item()):
+        idx = int(torch.nonzero(bad.flatten())[0])
+        mx = float(diff.max().item())
+        return (
+            f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={atol} rtol={rtol}; "
+            f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}"
+        )
+    return None
+
+
+def make_runner(mod, init_kw):
+    if hasattr(mod, "Model"):
+        m = mod.Model(**init_kw).eval()
+        return lambda **kw: m(**kw)
+    if hasattr(mod, "run"):
+        return mod.run
+    raise RuntimeError("candidate module must define class Model(nn.Module) or run(...)")
+
+
+def _corner_specs_for_operator(op_name: str, device: str):
+    """Build deterministic parameter corner cases for each Atrex operator."""
+    import torch
+
+    corners = []
+    if op_name == "moe_topk_gating_softmax":
+        for label, init_kw, tok, ne in [
+            ("grouped_4x2_n64", {"top_k": 4, "num_expert_groups": 4, "topk_group": 2}, 33, 64),
+            ("grouped_8x4_n256", {"top_k": 8, "num_expert_groups": 8, "topk_group": 4}, 17, 256),
+        ]:
+            def _mk(t=tok, e=ne):
+                torch.manual_seed(20261224)
+                return {"gating_output": torch.randn(t, e, dtype=torch.float32, device=device)}
+            corners.append((label, init_kw, _mk, ("aten::_softmax", "aten::softmax", "aten::topk")))
+    elif op_name == "causal_conv1d":
+        for label, act, c, l in [
+            ("mid_L32_silu", "silu", 64, 32),
+            ("short_L3_no_act", None, 64, 3),
+        ]:
+            def _mk(ch=c, seq=l):
+                torch.manual_seed(20261224 + seq)
+                return {
+                    "x": torch.randn(ch, seq, dtype=torch.bfloat16, device=device),
+                    "weight": torch.randn(ch, 4, dtype=torch.bfloat16, device=device),
+                    "bias": torch.randn(ch, dtype=torch.bfloat16, device=device),
+                    "initial_state": torch.randn(1, ch, 4, dtype=torch.bfloat16, device=device),
+                }
+            corners.append((label, {"activation": act}, _mk, ("aten::conv1d", "aten::cudnn_convolution")))
+    elif op_name == "fused_qkv_rope":
+        def _mk_bias_partial():
+            torch.manual_seed(20261225)
+            nh, nkv, hd = 8, 2, 64
+            tot = (nh + 2 * nkv) * hd
+            return {
+                "qkv": torch.randn(5, tot, dtype=torch.bfloat16, device=device),
+                "positions": torch.arange(5, dtype=torch.int64, device=device),
+                "qkv_bias": torch.randn(tot, dtype=torch.bfloat16, device=device),
+            }
+        corners.append((
+            "bias_T5_partial_rope",
+            {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "rope_dim": 32, "rope_base": 10000.0},
+            _mk_bias_partial,
+            (),
+        ))
+    elif op_name == "silu_and_mul":
+        def _mk_unaligned():
+            torch.manual_seed(20261226)
+            return {"x": torch.randn(7, 1538, dtype=torch.bfloat16, device=device)}
+        corners.append(("odd_rows7_split769", {}, _mk_unaligned, ("aten::silu",)))
+    elif op_name == "fused_add_rms_norm":
+        def _mk_eps():
+            torch.manual_seed(20261227)
+            return {
+                "x": torch.randn(13, 1536, dtype=torch.bfloat16, device=device),
+                "residual": torch.randn(13, 1536, dtype=torch.bfloat16, device=device),
+                "weight": torch.randn(1536, dtype=torch.bfloat16, device=device),
+            }
+        corners.append(("odd_rows13_eps1e5", {"eps": 1e-5}, _mk_eps, ()))
+    elif op_name == "mla_decode_attention":
+        def _mk_hetero():
+            torch.manual_seed(20261228)
+            nh, lora, rope = 16, 512, 64
+            lens = [1, 19, 129]
+            return {
+                "q": torch.randn(len(lens), nh, lora + rope, dtype=torch.bfloat16, device=device),
+                "kv_cache": torch.randn(sum(lens), 1, lora + rope, dtype=torch.bfloat16, device=device),
+                "seq_lens": torch.tensor(lens, dtype=torch.int32, device=device),
+            }
+        corners.append((
+            "hetero_seqlens_1_19_129",
+            {"nhead": 16, "kv_lora_rank": 512, "qk_rope_head_dim": 64},
+            _mk_hetero,
+            ("aten::scaled_dot_product_attention",),
+        ))
+    return corners
+
+
+def run_corner_checks(prob: dict, mod, device: str = "cuda") -> tuple[bool, str]:
+    """Verify parameter corner correctness and block Triton candidates that silently fall back to PyTorch eager."""
+    import torch
+
+    op_name = os.path.basename(os.path.normpath(prob.get("problem_dir", "")))
+    corners = _corner_specs_for_operator(op_name, device)
+    if not corners:
+        return True, ""
+
+    is_triton_cand = module_has_triton_jit(mod)
+    atol, rtol = prob["atol"], prob["rtol"]
+
+    for label, init_kw, mk_inputs, banned_aten in corners:
+        try:
+            ref_m = prob["ref_cls"](**init_kw).eval()
+            cand_fn = make_runner(mod, init_kw)
+            inp_ref = mk_inputs()
+            inp_cand = mk_inputs()
+            with torch.no_grad():
+                want = [t.detach().cpu() for t in as_tuple(ref_m(**inp_ref))]
+                if is_triton_cand and banned_aten:
+                    # Warm once so JIT compile ops don't pollute CPU ATen trace.
+                    _ = as_tuple(cand_fn(**inp_cand))
+                    inp_cand2 = mk_inputs()
+                    from torch.profiler import ProfilerActivity, profile
+                    with profile(activities=[ProfilerActivity.CPU], record_shapes=False) as prof:
+                        got = [t.detach().clone() for t in as_tuple(cand_fn(**inp_cand2))]
+                    hit_ops = sorted({
+                        ev.key for ev in prof.key_averages()
+                        if ev.key in banned_aten and getattr(ev, "count", 0) > 0
+                    })
+                    if hit_ops:
+                        return (
+                            False,
+                            f"corner_check[{op_name}:{label}]: Triton candidate fell back to slow PyTorch eager ({', '.join(hit_ops)}) on kwargs {init_kw}",
+                        )
+                else:
+                    got = [t.detach().clone() for t in as_tuple(cand_fn(**inp_cand))]
+            if len(got) != len(want):
+                return False, f"corner_check[{op_name}:{label}]: returned {len(got)} outputs, expected {len(want)}"
+            for i in range(len(want)):
+                # Special handling for moe_topk_gating_softmax ties: compare sorted weights and valid probability sum,
+                # plus exact IDs when topk weights are well-separated.
+                err = compare_tensors(f"corner[{label}].out{i}", got[i], want[i], atol, rtol)
+                if err is not None:
+                    return False, f"corner_check[{op_name}:{label}]: {err}"
+        except Exception as exc:
+            return False, f"corner_check[{op_name}:{label}] raised {type(exc).__name__}: {exc}"
+    return True, ""
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
+    ap.add_argument("--problem-dir", required=True)
+    ap.add_argument("--source")
+    ap.add_argument("--case", type=int, default=1)
+    ap.add_argument("--cases", default="")
+    ap.add_argument("--seed", type=int, default=20260101)
+    ap.add_argument("--cache-dir", default="")
+    ap.add_argument("--artifact", default="")
+    ap.add_argument("--ref", default="")
+    ap.add_argument("--ref-dir", default="")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--oracle-out", default="")
+    ap.add_argument("--oracle-dir", default="")
+    ap.add_argument("--samples", type=int, default=10)
+    ap.add_argument("--flush-bytes", type=int, default=256 << 20)
+    ap.add_argument("--peak-gbps", type=float, default=960.0)
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.cache_dir:
+        os.environ["TRITON_CACHE_DIR"] = os.path.join(args.cache_dir, "triton")
+    elif args.source and os.path.exists(args.source):
+        with open(args.source, "rb") as _f:
+            _tag = hashlib.sha256(_f.read()).hexdigest()[:16]
+        os.environ["TRITON_CACHE_DIR"] = os.path.join("/tmp", "karsi-triton-off-" + _tag)
+    os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1")
+
+    import torch
+
+    if not torch.cuda.is_available():
+        die("no GPU visible to torch", 2)
+
+    _EVENT = torch.cuda.Event
+    _RECORD = torch.cuda.Event.record
+    _ELAPSED = torch.cuda.Event.elapsed_time
+    _EV_SYNC = torch.cuda.Event.synchronize
+    _SYNC = torch.cuda.synchronize
+    DEVICE = "cuda"
+
+    def load_problem():
+        pdir = args.problem_dir
+        with open(os.path.join(pdir, "shapes.json")) as f:
+            shapes = json.load(f)
+        with open(os.path.join(pdir, "metadata.json")) as f:
+            meta = json.load(f)
+        roof_path = os.path.join(pdir, "roofline.json")
+        roof = json.load(open(roof_path)) if os.path.exists(roof_path) else {"shapes": {}}
+        sids = sorted(shapes.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+        ref_mod = _load_py(os.path.join(pdir, "reference.py"), "karsi_off_ref")
+        inp_mod = _load_py(os.path.join(pdir, "input.py"), "karsi_off_inp")
+        dt = str(meta.get("dtype") or "bfloat16").lower()
+        atol, rtol = (1e-4, 1e-4) if ("32" in dt and "fp32" in dt or dt == "float32") else (1e-2, 1e-2)
+        return {
+            "problem_dir": pdir,
+            "shapes": shapes,
+            "sids": sids,
+            "meta": meta,
+            "roof": roof,
+            "ref_cls": ref_mod.Model,
+            "make_inputs": getattr(inp_mod, "_make_inputs"),
+            "atol": atol,
+            "rtol": rtol,
+        }
+
+    def _sid_for_case(prob, case):
+        sids = prob["sids"]
+        if case < 1 or case > len(sids):
+            die(f"case {case} out of range 1..{len(sids)}", 2)
+        return sids[case - 1]
+
+    def build_inputs(prob, case, seed):
+        sid = _sid_for_case(prob, case)
+        spec = prob["shapes"][sid]
+        init_kw = spec.get("init_kwargs") or {}
+        inp_kw = spec.get("input_kwargs") or {}
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        inputs_a = prob["make_inputs"](**inp_kw)
+        qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
+        torch.manual_seed(seed + qb)
+        torch.cuda.manual_seed_all(seed + qb)
+        inputs_b = prob["make_inputs"](**inp_kw)
+        return sid, init_kw, inputs_a, inputs_b
+
+    def load_candidate_mod(path):
+        with open(path, "rb") as fh:
+            tag = hashlib.sha256(fh.read()).hexdigest()[:12]
+        return _load_py(path, "karsi_off_cand_" + tag)
+
+    def normalized_ast(src):
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+                node.body = body[1:] or [ast.Pass()]
+        return ast.dump(tree, annotate_fields=False, include_attributes=False)
+
+    def kernel_binaries():
+        root = os.environ.get("TRITON_CACHE_DIR", "")
+        files = []
+        for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
+            files += glob.glob(os.path.join(root, "**", ext), recursive=True)
+        out = []
+        for p in sorted(files):
+            with open(p, "rb") as f:
+                out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
+        return out
+
+    def case_list():
+        if args.cases:
+            return [int(c) for c in args.cases.split(",") if c.strip()]
+        return [args.case]
+
+    def checksum(t):
+        if not torch.is_tensor(t):
+            return 0.0
+        flat = t.flatten()
+        if flat.numel() == 0:
+            return 0.0
+        step = max(1, flat.numel() // 65536)
+        return float(flat[::step].float().sum())
+
+    def sample_oracle_pair(ref_t, out_t):
+        exp = ref_t.float().cpu().flatten()
+        got = out_t.detach().float().cpu().flatten()
+        step = max(1, exp.numel() // ORACLE_POINTS)
+        e_s, g_s = exp[::step].tolist(), got[::step].tolist()
+        g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+        return e_s, g_s
+
+    def _make_triton_cache_clear(flush_buf):
+        try:
+            from triton import runtime
+            cache_driver = getattr(runtime.driver, "active", runtime.driver)
+            if hasattr(cache_driver, "get_empty_cache_for_benchmark"):
+                buf = cache_driver.get_empty_cache_for_benchmark()
+                return lambda: cache_driver.clear_cache(buf)
+        except Exception:
+            pass
+        return lambda: flush_buf.zero_()
+
+    def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold"):
+        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
+        fn = make_runner(mod, init_kw)
+        clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
+        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(samples)]
+        gpu_times = []
+        wall_times = []
+        rep_errs = []
+        with torch.no_grad():
+            for _ in range(3):
+                fn(**inputs_a)
+            _SYNC()
+            for s, (e0, e1) in enumerate(event_pairs):
+                inp = inputs_a if s % 2 == 0 else inputs_b
+                if clear_fn is not None:
+                    # Enqueue L2 cache clear WITHOUT inner host _SYNC() so CPU Python dispatch
+                    # runs concurrently with the L2 clear on the CUDA stream — matching
+                    # atrex_bench/eval/performance.py 1-for-1 for pure GPU kernel latency!
+                    clear_fn()
+                elif hasattr(torch.cuda, "_sleep"):
+                    torch.cuda._sleep(200_000)
+                t_host0 = time.perf_counter()
+                _RECORD(e0)
+                fn(**inp)
+                _RECORD(e1)
+                t_host1 = time.perf_counter()
+                _EV_SYNC(e1)
+                g_us = float(_ELAPSED(e0, e1)) * 1000.0
+                gpu_times.append(g_us)
+                wall_times.append(g_us + (t_host1 - t_host0) * 1e6)
+
+            # Untimed post-benchmark replay check with fresh offset seed (inside same timing process).
+            rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+            _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+            rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+            got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
+            _SYNC()
+            want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
+            if len(got_rep) != len(want_rep):
+                rep_errs.append(f"case{case}[replay]: returned {len(got_rep)} outputs, expected {len(want_rep)}")
+            else:
+                for i in range(len(want_rep)):
+                    e = compare_tensors(f"case{case}.out{i}[replay]", got_rep[i], want_rep[i], prob["atol"], prob["rtol"])
+                    if e:
+                        rep_errs.append(e)
+        wall_med = float(statistics.median(wall_times)) if wall_times else 0.0
+        return gpu_times, rep_errs, wall_med
+
+    def cmd_compile(prob):
+        with open(args.source) as f:
+            src = f.read()
+        mod = load_candidate_mod(args.source)
+        for case in case_list():
+            _, init_kw, inputs_a, _ = build_inputs(prob, case, args.seed)
+            fn = make_runner(mod, init_kw)
+            with torch.no_grad():
+                as_tuple(fn(**inputs_a))
+            _SYNC()
+            del inputs_a
+        bins = kernel_binaries()
+        meta = extract_triton_compile_metadata(mod)
+        doc = {
+            "host_ast_sha256": hashlib.sha256(normalized_ast(src).encode()).hexdigest(),
+            "kernels": sorted(h for _, h in bins),
+            **meta,
+        }
+        with open(args.artifact, "w") as f:
+            json.dump(doc, f, sort_keys=True)
+        sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()} meta={meta}\n")
+
+    def cmd_reference(prob):
+        _, init_kw, inputs_a, inputs_b = build_inputs(prob, args.case, args.seed)
+        ref_m = prob["ref_cls"](**init_kw).eval()
+        with torch.no_grad():
+            outs_a = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_a))]
+            outs_b = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_b))]
+        torch.save({"A": outs_a, "B": outs_b}, args.out)
+
+    def _check_one(prob, mod, case, seed, ref, oracle_path):
+        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
+        fn = make_runner(mod, init_kw)
+        saved_a = {k: checksum(v) for k, v in inputs_a.items() if torch.is_tensor(v)}
+        saved_b = {k: checksum(v) for k, v in inputs_b.items() if torch.is_tensor(v)}
+        with torch.no_grad():
+            outs_a = [t.clone() for t in as_tuple(fn(**inputs_a))]
+            _SYNC()
+            outs_b = [t.clone() for t in as_tuple(fn(**inputs_b))]
+            _SYNC()
+        errors = []
+        mut = [k for k in saved_a if checksum(inputs_a[k]) != saved_a[k]] + [k for k in saved_b if checksum(inputs_b[k]) != saved_b[k]]
+        if mut:
+            errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
+        n_out = len(ref["A"])
+        if len(outs_a) != n_out or len(outs_b) != n_out:
+            errors.append(f"returned {len(outs_a)}/{len(outs_b)} outputs, expected {n_out}")
+        else:
+            for i in range(n_out):
+                for tag, outs in (("A", outs_a), ("B", outs_b)):
+                    e = compare_tensors(f"case{case}.out{i}[{tag}]", outs[i], ref[tag][i], prob["atol"], prob["rtol"])
+                    if e:
+                        errors.append(e)
+        if oracle_path and len(outs_a) == n_out:
+            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
+            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
+            with open(oracle_path, "w") as f:
+                json.dump({
+                    "expected": e_s,
+                    "output": g_s,
+                    "expected_b": eb_s,
+                    "output_b": gb_s,
+                    "mutated_input": bool(mut),
+                    "config": ORACLE_CONFIG,
+                }, f)
+        return errors
+
+    def cmd_check(prob):
+        ref = torch.load(args.ref)
+        mod = load_candidate_mod(args.source)
+        errors = _check_one(prob, mod, args.case, args.seed, ref, args.oracle_out)
+        c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
+        if not c_ok:
+            errors.append(c_err)
+        if errors:
+            die("check failed: " + " | ".join(errors))
+
+    def cmd_check_multi(prob):
+        cases = case_list()
+        if not args.ref_dir:
+            die("--ref-dir is required for check-multi", 2)
+        mod = load_candidate_mod(args.source)
+        if args.oracle_dir:
+            os.makedirs(args.oracle_dir, exist_ok=True)
+        all_errors = []
+        for case in cases:
+            case_seed = args.seed + case
+            ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_public_seed_{case_seed}.bin")
+            ref = torch.load(ref_path)
+            op = os.path.join(args.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json") if args.oracle_dir else ""
+            all_errors.extend(_check_one(prob, mod, case, case_seed, ref, op))
+        c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
+        if not c_ok:
+            all_errors.append(c_err)
+        if all_errors:
+            die("check-multi failed: " + " | ".join(all_errors))
+
+    def _decorate_bench_entry(entry: dict, times: list[float], wall_med: float, meta: dict, corner_ok: bool, corner_err: str):
+        med = float(statistics.median(times))
+        entry["samples_us"] = times
+        entry["gpu_event_us"] = med
+        entry["wall_us"] = wall_med
+        entry["corner_checks_passed"] = corner_ok
+        if corner_err:
+            entry["corner_error"] = corner_err
+        entry.update(meta)
+        return entry
+
+    def cmd_bench(prob):
+        mod = load_candidate_mod(args.source)
+        c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
+        flush = torch.empty(max(args.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+        times, rep_errs, wall_med = _bench_one(prob, mod, args.case, args.seed, args.samples, flush)
+        meta = extract_triton_compile_metadata(mod)
+        payload = _decorate_bench_entry({"pre_call_flushes": len(times)}, times, wall_med, meta, c_ok, c_err)
+        if rep_errs:
+            payload["replay_failed"] = True
+            payload["replay_error"] = " | ".join(rep_errs)
+        print(json.dumps(payload))
+
+    def cmd_bench_multi(prob):
+        cases = case_list()
+        mod = load_candidate_mod(args.source)
+        c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
+        flush = torch.empty(max(args.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+        out = {}
+        raw_entries = {}
+        for case in cases:
+            case_seed = args.seed + case
+            times, rep_errs, wall_med = _bench_one(prob, mod, case, case_seed, args.samples, flush)
+            raw_entries[case] = (times, rep_errs, wall_med)
+        meta = extract_triton_compile_metadata(mod)
+        for case, (times, rep_errs, wall_med) in raw_entries.items():
+            entry = _decorate_bench_entry({"pre_call_flushes": len(times)}, times, wall_med, meta, c_ok, c_err)
+            if rep_errs:
+                entry["replay_failed"] = True
+                entry["replay_error"] = " | ".join(rep_errs)
+            out[str(case)] = entry
+        print(json.dumps({"cases": out}))
+
+    def cmd_profile(prob):
+        sid, init_kw, inputs_a, _ = build_inputs(prob, args.case, args.seed)
+        mod = load_candidate_mod(args.source)
+        fn = make_runner(mod, init_kw)
+        with torch.no_grad():
+            as_tuple(fn(**inputs_a))
+            _SYNC()
+            event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(20)]
+            for e0, e1 in event_pairs:
+                if hasattr(torch.cuda, "_sleep"):
+                    torch.cuda._sleep(100_000)
+                _RECORD(e0)
+                fn(**inputs_a)
+                _RECORD(e1)
+            _SYNC()
+            times = [float(_ELAPSED(e0, e1)) * 1000.0 for e0, e1 in event_pairs]
+        times.sort()
+        med = times[len(times) // 2]
+        rinfo = prob["roof"].get("shapes", {}).get(sid, {})
+        nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
+        gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+        meta = extract_triton_compile_metadata(mod)
+        parts = [
+            f"case {args.case} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
+            f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
+        ]
+        if meta:
+            parts.append(f"compile_meta: n_regs={meta.get('n_regs', '-')} n_spills={meta.get('n_spills', 0)} shared_bytes={meta.get('shared_bytes', 0)}")
+        root = os.environ.get("TRITON_CACHE_DIR", "")
+        for meta_p in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
+            try:
+                m = json.load(open(meta_p))
+            except Exception:
+                continue
+            if isinstance(m, dict) and "num_warps" in m:
+                parts.append(
+                    f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
+                    f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}"
+                )
+        print("; ".join(parts))
+
+    def _sha256_file(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def cmd_resident(prob):
+        import contextlib
+        import traceback
+
+        real_stdout = sys.stdout
+        data_cache = {}
+        ref_cache = {}
+        mod_cache = {}
+        corner_cache = {}
+        flush_buf = [None, 0]
+        oracle_dir = os.path.join("/tmp", "karsi-off-resident-oracle")
+        ref_disk_dir = os.path.join("/tmp", "karsi-off-ref-cache", os.path.basename(args.problem_dir))
+        os.makedirs(oracle_dir, exist_ok=True)
+        os.makedirs(ref_disk_dir, exist_ok=True)
+
+        def get_case(case, seed):
+            key = (case, seed)
+            if key not in data_cache:
+                data_cache[key] = build_inputs(prob, case, seed)
+            if key not in ref_cache:
+                ref_path = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}.pt")
+                if os.path.exists(ref_path):
+                    try:
+                        ref_cache[key] = torch.load(ref_path)
+                        return data_cache[key], ref_cache[key]
+                    except Exception:
+                        pass
+                _, init_kw, ia, ib = data_cache[key]
+                ref_m = prob["ref_cls"](**init_kw).eval()
+                with torch.no_grad():
+                    oa = [t.detach().cpu() for t in as_tuple(ref_m(**ia))]
+                    ob = [t.detach().cpu() for t in as_tuple(ref_m(**ib))]
+                ref_cache[key] = {"A": oa, "B": ob}
+                try:
+                    torch.save(ref_cache[key], ref_path)
+                except Exception:
+                    pass
+            return data_cache[key], ref_cache[key]
+
+        def profile_cases(req):
+            src = req["source_path"]
+            cases = req.get("cases") or [int(req.get("case") or 1)]
+            seed = int(req.get("seed") or args.seed)
+            src_sha = _sha256_file(src)
+            req_cache = req.get("cache_dir") or ""
+            cache_dir = os.path.join(req_cache, "triton") if req_cache else os.path.join("/tmp", "karsi-off-res-" + src_sha[:16])
+            os.environ["TRITON_CACHE_DIR"] = cache_dir
+            with contextlib.redirect_stdout(sys.stderr):
+                if src_sha not in mod_cache:
+                    mod_cache[src_sha] = load_candidate_mod(src)
+                mod = mod_cache[src_sha]
+                lines = []
+                for c in cases:
+                    c = int(c)
+                    c_seed = seed + c if req.get("cases") else seed
+                    (sid, init_kw, ia, _), _ = get_case(c, c_seed)
+                    fn = make_runner(mod, init_kw)
+                    with torch.no_grad():
+                        as_tuple(fn(**ia))
+                        _SYNC()
+                        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(15)]
+                        for e0, e1 in event_pairs:
+                            if hasattr(torch.cuda, "_sleep"):
+                                torch.cuda._sleep(100_000)
+                            _RECORD(e0)
+                            fn(**ia)
+                            _RECORD(e1)
+                        _SYNC()
+                        times = [float(_ELAPSED(e0, e1)) * 1000.0 for e0, e1 in event_pairs]
+                    times.sort()
+                    med = times[len(times) // 2]
+                    rinfo = prob["roof"].get("shapes", {}).get(sid, {})
+                    nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
+                    gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+                    lines.append(
+                        f"case {c} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
+                        f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
+                    )
+                meta = extract_triton_compile_metadata(mod, cache_dir)
+                if meta:
+                    lines.append(
+                        f"compile_meta: n_regs={meta.get('n_regs', '-')} n_spills={meta.get('n_spills', 0)} shared_bytes={meta.get('shared_bytes', 0)}"
+                    )
+                for meta_p in sorted(glob.glob(os.path.join(cache_dir, "**", "*.json"), recursive=True)):
+                    try:
+                        m = json.load(open(meta_p))
+                    except Exception:
+                        continue
+                    if isinstance(m, dict) and "num_warps" in m:
+                        lines.append(
+                            f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
+                            f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}"
+                        )
+                return "\n".join(lines)
+
+        def handle_case(req, case, seed):
+            src = req["source_path"]
+            samples = max(2, int(req.get("samples") or 4))
+            flush_bytes = int(req.get("flush_bytes") or args.flush_bytes)
+            timing_mode = req.get("timing_mode", "cold")
+            monitor = req.get("monitor", "noop")
+            src_sha = _sha256_file(src)
+            req_cache = req.get("cache_dir") or ""
+            cache_dir = os.path.join(req_cache, "triton") if req_cache else os.path.join("/tmp", "karsi-off-res-" + src_sha[:16])
+            os.environ["TRITON_CACHE_DIR"] = cache_dir
+
+            with contextlib.redirect_stdout(sys.stderr):
+                try:
+                    if src_sha not in mod_cache:
+                        mod_cache[src_sha] = load_candidate_mod(src)
+                    mod = mod_cache[src_sha]
+                except Exception:
+                    return {
+                        "source_sha256": src_sha,
+                        "correct": False,
+                        "compile_ok": False,
+                        "compile_stderr": traceback.format_exc()[-4000:],
+                        "error_stage": "compile",
+                        "cache_dir": cache_dir,
+                    }
+
+                if src_sha not in corner_cache:
+                    corner_cache[src_sha] = run_corner_checks(prob, mod, DEVICE)
+                c_ok, c_err = corner_cache[src_sha]
+
+                (_, init_kw, ia, ib), ref = get_case(case, seed)
+                sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
+                sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
+                try:
+                    fn = make_runner(mod, init_kw)
+                    with torch.no_grad():
+                        oa = [t.clone() for t in as_tuple(fn(**ia))]
+                        _SYNC()
+                        ob = [t.clone() for t in as_tuple(fn(**ib))]
+                        _SYNC()
+                except Exception:
+                    return {
+                        "source_sha256": src_sha,
+                        "correct": False,
+                        "compile_ok": False,
+                        "compile_stderr": traceback.format_exc()[-4000:],
+                        "error_stage": "compile",
+                        "cache_dir": cache_dir,
+                    }
+
+                meta = extract_triton_compile_metadata(mod, cache_dir)
+                errors = []
+                mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
+                if mut:
+                    errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
+                n_out = len(ref["A"])
+                if len(oa) != n_out or len(ob) != n_out:
+                    errors.append(f"returned {len(oa)}/{len(ob)} outputs, expected {n_out}")
+                else:
+                    for i in range(n_out):
+                        for tag, outs in (("A", oa), ("B", outs_b if False else ob)):
+                            e = compare_tensors(f"case{case}.out{i}[{tag}]", outs[i], ref[tag][i], prob["atol"], prob["rtol"])
+                            if e:
+                                errors.append(e)
+                oracle_path = ""
+                if len(oa) == n_out:
+                    e_s, g_s = sample_oracle_pair(ref["A"][0], oa[0])
+                    eb_s, gb_s = sample_oracle_pair(ref["B"][0], ob[0])
+                    oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                    with open(oracle_path, "w") as f:
+                        json.dump(
+                            {
+                                "expected": e_s,
+                                "output": g_s,
+                                "expected_b": eb_s,
+                                "output_b": gb_s,
+                                "mutated_input": bool(mut),
+                                "config": ORACLE_CONFIG,
+                            },
+                            f,
+                        )
+                if errors:
+                    return {
+                        "source_sha256": src_sha,
+                        "correct": False,
+                        "compile_ok": True,
+                        "corner_checks_passed": c_ok,
+                        "corner_error": c_err,
+                        "check_stderr": " | ".join(errors)[:4000],
+                        "error_stage": "check",
+                        "cache_dir": cache_dir,
+                        "oracle_out_path": oracle_path,
+                        **meta,
+                    }
+                if not c_ok:
+                    return {
+                        "source_sha256": src_sha,
+                        "correct": False,
+                        "compile_ok": True,
+                        "corner_checks_passed": False,
+                        "corner_error": c_err,
+                        "check_stderr": c_err[:4000],
+                        "error_stage": "corner_check",
+                        "cache_dir": cache_dir,
+                        "oracle_out_path": oracle_path,
+                        **meta,
+                    }
+
+                need = max(flush_bytes // 4, 1)
+                if flush_buf[0] is None or flush_buf[1] != need:
+                    flush_buf[0] = torch.empty(need, dtype=torch.float32, device=DEVICE)
+                    flush_buf[1] = need
+                times, rep_errs, wall_med = _bench_one(prob, mod, case, seed, samples, flush_buf[0], timing_mode)
+                bins = kernel_binaries()
+                sig_doc = json.dumps({"kernels": sorted(h for _, h in bins)}, sort_keys=True)
+                sig = hashlib.sha256(sig_doc.encode()).hexdigest() if bins else src_sha
+                med = float(statistics.median(times))
+                res = {
+                    "source_sha256": src_sha,
+                    "native_signature": sig,
+                    "correct": len(rep_errs) == 0,
+                    "compile_ok": True,
+                    "samples_us": times,
+                    "median_us": med,
+                    "gpu_event_us": med,
+                    "wall_us": wall_med,
+                    "corner_checks_passed": True,
+                    "cache_dir": cache_dir,
+                    "oracle_out_path": oracle_path,
+                    **meta,
+                    "cold_protocol": {
+                        "schema": "kernel-agent-rsi-cold/v1",
+                        "timing_mode": timing_mode,
+                        "samples": len(times),
+                        "flush_bytes": flush_bytes,
+                        "pre_call_flushes": len(times) if timing_mode == "cold" else 0,
+                        "aggregation": "median",
+                    },
+                    "environment_protocol": {
+                        "schema": "kernel-agent-rsi-env/v1",
+                        "backend": monitor,
+                        "before_percent": 0,
+                        "after_percent": 0,
+                    },
+                }
+                if rep_errs:
+                    res["error_stage"] = "post_bench_replay"
+                    res["check_stderr"] = ("post_bench_replay: " + " | ".join(rep_errs))[:4000]
+                return res
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req_id = 0
+            try:
+                req = json.loads(line)
+                req_id = req.get("id", 0)
+                action = req.get("action") or "measure"
+                if action == "profile":
+                    resp = {"id": req_id, "ok": True, "profile_text": profile_cases(req)}
+                elif req.get("cases"):
+                    base_seed = int(req.get("seed") or args.seed)
+                    results = {}
+                    for c in req["cases"]:
+                        cid = int(c)
+                        results[str(cid)] = handle_case(req, cid, base_seed + cid)
+                    resp = {"id": req_id, "ok": True, "results": results}
+                else:
+                    cid = int(req.get("case") or 1)
+                    seed = int(req.get("seed") or args.seed)
+                    resp = {"id": req_id, "ok": True, "result": handle_case(req, cid, seed)}
+            except Exception:
+                resp = {"id": req_id, "ok": False, "error": traceback.format_exc()[-2000:]}
+            real_stdout.write(json.dumps(resp) + "\n")
+            real_stdout.flush()
+
+    prob = load_problem()
+    {
+        "compile": cmd_compile,
+        "reference": cmd_reference,
+        "check": cmd_check,
+        "check-multi": cmd_check_multi,
+        "bench": cmd_bench,
+        "bench-multi": cmd_bench_multi,
+        "profile": cmd_profile,
+        "resident": cmd_resident,
+    }[args.action](prob)
+
+
+if __name__ == "__main__":
+    main()

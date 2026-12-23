@@ -284,11 +284,13 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 
 // caseReceipt is one case in the worst_cases list of a quick_eval reply.
 type caseReceipt struct {
-	ID      int     `json:"id"`
-	Correct bool    `json:"correct"`
-	Stage   string  `json:"stage,omitempty"`
-	Us      float64 `json:"us,omitempty"`
-	Speedup float64 `json:"speedup,omitempty"`
+	ID         int     `json:"id"`
+	Correct    bool    `json:"correct"`
+	Stage      string  `json:"stage,omitempty"`
+	Us         float64 `json:"us,omitempty"`
+	GPUEventUs float64 `json:"gpu_event_us,omitempty"`
+	WallUs     float64 `json:"wall_us,omitempty"`
+	Speedup    float64 `json:"speedup,omitempty"`
 }
 
 // quickEvalReport turns raw case results into the compact reply that the model reads. The full
@@ -299,7 +301,13 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	var speedups []string
 	errCases := make(map[string][]int)
 	var errOrder []string
-	compileErr, correct, minSpeedup, parentMinSpeedup, logSum := false, 0, math.Inf(1), math.Inf(1), 0.0
+	compileErr, cornerErr, correct, minSpeedup, parentMinSpeedup, logSum := false, false, 0, math.Inf(1), math.Inf(1), 0.0
+	var gpuEventLogSum, wallLogSum float64
+	var gpuEventCnt, wallCnt int
+	var maxRegs, maxSpills *int
+	var maxShared *int64
+	var cornerPassed *bool
+	var cornerErrMsg string
 	fail := func(cid int, stage, msg string) {
 		receipts = append(receipts, caseReceipt{ID: cid, Stage: stage})
 		if _, seen := errCases[msg]; !seen {
@@ -317,9 +325,34 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			fail(cid, "not_measured", why)
 			continue
 		}
+		if mr.NRegs != nil && (maxRegs == nil || *mr.NRegs > *maxRegs) {
+			v := *mr.NRegs
+			maxRegs = &v
+		}
+		if mr.NSpills != nil && (maxSpills == nil || *mr.NSpills > *maxSpills) {
+			v := *mr.NSpills
+			maxSpills = &v
+		}
+		if mr.SharedBytes != nil && (maxShared == nil || *mr.SharedBytes > *maxShared) {
+			v := *mr.SharedBytes
+			maxShared = &v
+		}
+		if mr.CornerChecksPassed != nil {
+			if cornerPassed == nil {
+				v := *mr.CornerChecksPassed
+				cornerPassed = &v
+			} else if !*mr.CornerChecksPassed {
+				v := false
+				cornerPassed = &v
+			}
+		}
+		if mr.CornerError != "" && cornerErrMsg == "" {
+			cornerErrMsg = mr.CornerError
+		}
 		if !mr.Correct {
 			compileErr = compileErr || strings.Contains(strings.ToLower(mr.ErrorStage), "compile")
-			msg := strings.TrimSpace(strings.Join([]string{mr.CompileStderr, mr.CheckStderr, mr.SanitizerStderr}, "\n"))
+			cornerErr = cornerErr || mr.ErrorStage == "corner_check" || (mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed)
+			msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, mr.CompileStderr, mr.CheckStderr, mr.SanitizerStderr}, "\n"))
 			if msg == "" {
 				msg = "incorrect result; the harness printed no detail"
 			}
@@ -328,19 +361,36 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		}
 		correct++
 		rc := caseReceipt{ID: cid, Correct: true}
-		if mr.MedianUs != nil && *mr.MedianUs > 0 {
-			rc.Us = math.Round(*mr.MedianUs*100) / 100
+		effUs := mr.MedianUs
+		if mr.GPUEventUs != nil && *mr.GPUEventUs > 0 {
+			effUs = mr.GPUEventUs
+			rc.GPUEventUs = math.Round(*mr.GPUEventUs*100) / 100
+			gpuEventLogSum += math.Log(*mr.GPUEventUs)
+			gpuEventCnt++
+		}
+		if mr.WallUs != nil && *mr.WallUs > 0 {
+			rc.WallUs = math.Round(*mr.WallUs*100) / 100
+			wallLogSum += math.Log(*mr.WallUs)
+			wallCnt++
+		}
+		if effUs != nil && *effUs > 0 {
+			rc.Us = math.Round(*effUs*100) / 100
+			if rc.GPUEventUs == 0 {
+				rc.GPUEventUs = rc.Us
+				gpuEventLogSum += math.Log(*effUs)
+				gpuEventCnt++
+			}
 			if b := base[cid]; b > 0 {
-				sp := b / *mr.MedianUs
+				sp := b / *effUs
 				rc.Speedup = round3(sp)
 				minSpeedup = math.Min(minSpeedup, sp)
 				logSum += math.Log(sp)
 				speedups = append(speedups, fmt.Sprintf("%d:%.2fx", cid, sp))
-				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *mr.MedianUs})
+				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *effUs})
 			}
 			if pb := parentBase[cid]; pb > 0 {
-				parentMinSpeedup = math.Min(parentMinSpeedup, pb / *mr.MedianUs)
-				parentSummary = append(parentSummary, funnel.T1CaseResult{Case: cid, ControlUs: pb, CandidateUs: *mr.MedianUs})
+				parentMinSpeedup = math.Min(parentMinSpeedup, pb / *effUs)
+				parentSummary = append(parentSummary, funnel.T1CaseResult{Case: cid, ControlUs: pb, CandidateUs: *effUs})
 			}
 		}
 		receipts = append(receipts, rc)
@@ -358,6 +408,27 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	res := map[string]any{
 		"passed": passed, "all_cases": all, "subset_only": subset,
 		"gate": map[string]any{"all_correct": passed, "cases_passed": correct, "cases_total": len(cases)},
+	}
+	if gpuEventCnt > 0 {
+		res["gpu_event_us"] = round3(math.Exp(gpuEventLogSum / float64(gpuEventCnt)))
+	}
+	if wallCnt > 0 {
+		res["wall_us"] = round3(math.Exp(wallLogSum / float64(wallCnt)))
+	}
+	if maxRegs != nil {
+		res["n_regs"] = *maxRegs
+	}
+	if maxSpills != nil {
+		res["n_spills"] = *maxSpills
+	}
+	if maxShared != nil {
+		res["shared_bytes"] = *maxShared
+	}
+	if cornerPassed != nil {
+		res["corner_checks_passed"] = *cornerPassed
+	}
+	if cornerErrMsg != "" {
+		res["corner_error"] = cornerErrMsg
 	}
 	objective := 0.0
 	if len(summary) > 0 {
@@ -385,6 +456,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		if len(buckets) > 0 {
 			res["buckets"] = buckets
 			res["weighted_sol"] = overallSOL
+			res["weighted_sol_pct"] = math.Round(overallSOL*10000) / 100
 		}
 		if len(tailRegs) > 0 {
 			res["tail_regression_cases"] = tailRegs
@@ -394,6 +466,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	case compileErr:
 		res["error_stage"] = "compile"
 		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", "Fix the compiler error before tuning performance."
+	case cornerErr:
+		res["error_stage"] = "corner_check"
+		res["verdict"], res["diag_hint"] = "FAIL_CORNER_CHECK", "Candidate failed parameter corner correctness or fell back to slow PyTorch eager on uncovered kwargs; see corner_error / errors."
 	case !passed:
 		res["verdict"], res["diag_hint"] = "FAIL_CHECK", "At least one case is incorrect or was not measured; see errors."
 	case len(summary) == 0:

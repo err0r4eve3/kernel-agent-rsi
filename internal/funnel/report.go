@@ -60,6 +60,10 @@ type ScreenReport struct {
 	T1FailedCase        *int                           `json:"t1_failed_case,omitempty"` // first case with a wrong result
 	ReusedFrom          string                         `json:"reused_from,omitempty"`    // earlier screen of the same native binary
 	RecordingError      string                         `json:"recording_error,omitempty"`
+	NRegs               *int                           `json:"n_regs,omitempty"`
+	NSpills             *int                           `json:"n_spills,omitempty"`
+	SharedBytes         *int64                         `json:"shared_bytes,omitempty"`
+	CornerChecksPassed  *bool                          `json:"corner_checks_passed,omitempty"`
 }
 
 type T1CaseResult struct {

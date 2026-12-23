@@ -44,6 +44,7 @@ var nonPathArgs = map[string]bool{
 	"keyword":          true,
 	"kind":             true,
 	"method":           true,
+	"mode":             true,
 	"monitor":          true,
 	"notes":            true,
 	"oracle_version":   true,
@@ -82,6 +83,7 @@ type okCampaigns struct{}
 func (okCampaigns) Start(context.Context, tools.CampaignStartArgs) (any, error)   { return "ok", nil }
 func (okCampaigns) Next(context.Context, tools.CampaignNextArgs) (any, error)     { return "ok", nil }
 func (okCampaigns) Submit(context.Context, tools.CampaignSubmitArgs) (any, error) { return "ok", nil }
+func (okCampaigns) Sweep(context.Context, tools.CampaignSweepArgs) (any, error)   { return "ok", nil }
 func (okCampaigns) Result(context.Context, tools.CampaignResultArgs) (any, error) { return "ok", nil }
 func (okCampaigns) Finish(context.Context, tools.CampaignFinishArgs) (any, error) { return "ok", nil }
 

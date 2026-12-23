@@ -44,11 +44,68 @@ func expandArgs(tmpl []string, vars map[string]string) []string {
 }
 
 type benchOutput struct {
-	SamplesUs       []float64 `json:"samples_us"`
-	PreCallFlushes  *int      `json:"pre_call_flushes,omitempty"`
-	NativeSignature *string   `json:"native_signature,omitempty"`
-	ReplayFailed    bool      `json:"replay_failed,omitempty"`
-	ReplayError     string    `json:"replay_error,omitempty"`
+	SamplesUs          []float64 `json:"samples_us"`
+	GPUEventUs         *float64  `json:"gpu_event_us,omitempty"`
+	WallUs             *float64  `json:"wall_us,omitempty"`
+	NRegs              *int      `json:"n_regs,omitempty"`
+	NSpills            *int      `json:"n_spills,omitempty"`
+	SharedBytes        *int64    `json:"shared_bytes,omitempty"`
+	CornerChecksPassed *bool     `json:"corner_checks_passed,omitempty"`
+	CornerError        string    `json:"corner_error,omitempty"`
+	PreCallFlushes     *int      `json:"pre_call_flushes,omitempty"`
+	NativeSignature    *string   `json:"native_signature,omitempty"`
+	ReplayFailed       bool      `json:"replay_failed,omitempty"`
+	ReplayError        string    `json:"replay_error,omitempty"`
+}
+
+func formatCornerError(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return "corner_check: parameter corner correctness check failed"
+	}
+	if strings.HasPrefix(msg, "corner_check") {
+		return msg
+	}
+	return "corner_check: " + msg
+}
+
+func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
+	if bo != nil {
+		if bo.GPUEventUs != nil {
+			res.GPUEventUs = bo.GPUEventUs
+		}
+		if bo.WallUs != nil {
+			res.WallUs = bo.WallUs
+		}
+		if bo.NRegs != nil {
+			res.NRegs = bo.NRegs
+		}
+		if bo.NSpills != nil {
+			res.NSpills = bo.NSpills
+		}
+		if bo.SharedBytes != nil {
+			res.SharedBytes = bo.SharedBytes
+		}
+		if bo.CornerChecksPassed != nil {
+			res.CornerChecksPassed = bo.CornerChecksPassed
+		}
+		if bo.CornerError != "" {
+			res.CornerError = bo.CornerError
+		}
+	}
+	if res.GPUEventUs == nil && res.MedianUs != nil {
+		v := *res.MedianUs
+		res.GPUEventUs = &v
+	}
+	if res.CornerChecksPassed != nil && !*res.CornerChecksPassed {
+		res.Correct = false
+		if res.ErrorStage == "" {
+			res.ErrorStage = "corner_check"
+		}
+		if res.CheckStderr == "" {
+			res.CheckStderr = formatCornerError(res.CornerError)
+		}
+	}
 }
 
 func formatReplayError(msg string) string {

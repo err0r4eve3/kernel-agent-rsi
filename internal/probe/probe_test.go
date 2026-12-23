@@ -238,3 +238,14 @@ esac
 		t.Fatalf("expected fail on active SR-IOV VF, got %+v", rep)
 	}
 }
+
+func TestGPUProbeExcludePGID(t *testing.T) {
+	selfPID := os.Getpid()
+	// Own PID matches ExcludePGID=selfPID (or its PGID), while PID 1 is outside.
+	if n := countForeignPIDs([]int{selfPID}, selfPID); n != 0 {
+		t.Fatalf("expected own PID excluded, got %d", n)
+	}
+	if n := countForeignPIDs([]int{selfPID, 1}, selfPID); n != 1 {
+		t.Fatalf("expected only PID 1 counted as foreign, got %d", n)
+	}
+}

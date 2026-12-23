@@ -1,0 +1,132 @@
+{
+  "schema": "karsi-hardware-profile/v1",
+  "id": "nvidia-l4-sm89",
+  "public": true,
+  "fingerprint": {
+    "hardware": {
+      "backend": "cuda",
+      "vendor": "NVIDIA",
+      "device_name": "NVIDIA L4",
+      "arch": "sm_89",
+      "device_count": 1,
+      "vram_bytes": 24159191040,
+      "hardware_id": "ad104l4sm890"
+    },
+    "toolchain": {
+      "offload_arch": "sm_89",
+      "toolchain_id": "cuda13sm8901"
+    },
+    "profile_id": "nvidia-l4-sm89"
+  },
+  "arch_spec": {
+    "name": "sm_89",
+    "num_cus": 58,
+    "warp_size": 32,
+    "max_threads_per_cu": 1536,
+    "max_regs_per_cu": 65536,
+    "max_shared_mem_per_cu_bytes": 102400,
+    "max_shared_mem_per_workgroup_bytes": 101376,
+    "reg_alloc_granularity": 8,
+    "max_blocks_per_cu": 24,
+    "peak_gflops": 121000.0,
+    "copy_bandwidth_gbps": 300.0,
+    "launch_floor_us": 6.0
+  },
+  "metrics": {
+    "topology.num_cus": {
+      "key": "topology.num_cus",
+      "value": 58,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "NVIDIA L4 (AD104 Ada Lovelace sm_89) 58 SMs."
+    },
+    "topology.warp_size": {
+      "key": "topology.warp_size",
+      "value": 32,
+      "unit": "lanes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_threads_per_cu": {
+      "key": "topology.max_threads_per_cu",
+      "value": 1536,
+      "unit": "threads",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "48 warps/SM max on sm_89 (1536 threads/SM)."
+    },
+    "topology.max_regs_per_cu": {
+      "key": "topology.max_regs_per_cu",
+      "value": 65536,
+      "unit": "regs",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_shared_mem_per_cu_bytes": {
+      "key": "topology.max_shared_mem_per_cu_bytes",
+      "value": 102400,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "100 KB per SM configurable L1/shared; 99 KB max opt-in per thread block."
+    },
+    "topology.l2_cache_bytes": {
+      "key": "topology.l2_cache_bytes",
+      "value": 50331648,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "48 MiB L2 cache on NVIDIA L4 — tensors <= 40 MiB remain L2-resident unless streaming (.cs) eviction is requested."
+    },
+    "ceiling.peak_gflops": {
+      "key": "ceiling.peak_gflops",
+      "value": 121000.0,
+      "unit": "GFLOPS",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Dense FP16/BF16 Tensor Core peak (121 TFLOPS)."
+    },
+    "ceiling.copy_bandwidth_gbps": {
+      "key": "ceiling.copy_bandwidth_gbps",
+      "value": 300.0,
+      "unit": "GB/s",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "ceiling.launch_floor_us": {
+      "key": "ceiling.launch_floor_us",
+      "value": 6.0,
+      "unit": "us",
+      "scope": "toolchain",
+      "method": "empirical",
+      "status": "verified",
+      "notes": "Pure CUDA event kernel launch floor (~6.1 us observed on Colab L4)."
+    }
+  },
+  "findings": [
+    {
+      "category": "l2_cache_residency",
+      "scope": "hardware",
+      "method": "empirical",
+      "status": "verified",
+      "summary": "L4 has 48 MiB L2 vs 300 GB/s GDDR6 DRAM: streaming cache eviction (.cs) helps only when working set exceeds ~22-40 MiB; keep default L2 caching on small/medium shapes."
+    },
+    {
+      "category": "occupancy_cliffs",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "summary": "sm_89 allows at most 48 warps/SM (1536 threads/SM) and 65536 32-bit registers/SM (<= 42 regs/thread for full 48-warp occupancy; <= 64 regs/thread for 32 warps/SM)."
+    }
+  ],
+  "updated_at": "2026-12-24T00:00:00Z"
+}

@@ -50,6 +50,13 @@ type MeasureResult struct {
 	Correct             bool           `json:"correct"`
 	SamplesUs           []float64      `json:"samples_us"`
 	MedianUs            *float64       `json:"median_us"`
+	GPUEventUs          *float64       `json:"gpu_event_us,omitempty"`
+	WallUs              *float64       `json:"wall_us,omitempty"`
+	NRegs               *int           `json:"n_regs,omitempty"`
+	NSpills             *int           `json:"n_spills,omitempty"`
+	SharedBytes         *int64         `json:"shared_bytes,omitempty"`
+	CornerChecksPassed  *bool          `json:"corner_checks_passed,omitempty"`
+	CornerError         string         `json:"corner_error,omitempty"`
 	ColdProtocol        map[string]any `json:"cold_protocol"`
 	EnvironmentProtocol map[string]any `json:"environment_protocol"`
 	CacheDir            string         `json:"cache_dir"`

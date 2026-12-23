@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -86,6 +86,10 @@ func Open(path string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v4: %w", err)
 	}
+	if err := migrateToV6(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v6: %w", err)
+	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("set user_version: %w", err)
@@ -138,6 +142,36 @@ func migrateToV4(sqlDB *sql.DB) error {
 		if _, err := sqlDB.Exec("ALTER TABLE slow_fast_pairs ADD COLUMN " + a.name + " " + a.ddl + ";"); err != nil {
 			return fmt.Errorf("add column %s: %w", a.name, err)
 		}
+	}
+	return nil
+}
+
+// migrateToV6 idempotently adds zero_gpu_t0 to existing campaign_submissions tables.
+func migrateToV6(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_submissions);`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(cols) == 0 || cols["zero_gpu_t0"] {
+		return nil
+	}
+	if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1));`); err != nil {
+		return fmt.Errorf("add column zero_gpu_t0: %w", err)
 	}
 	return nil
 }

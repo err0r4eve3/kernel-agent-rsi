@@ -36,6 +36,7 @@ type singleRun struct {
 
 	// Benchmark step results.
 	samplesUs       []float64
+	lastBench       benchOutput
 	flushes         int
 	usedGraphReplay bool
 	usedGraphReps   int

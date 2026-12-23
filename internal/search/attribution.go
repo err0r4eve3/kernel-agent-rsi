@@ -25,6 +25,7 @@ type BucketPerf struct {
 	SpeedupVsRoot   float64 `json:"speedup_vs_root"`
 	SpeedupVsParent float64 `json:"speedup_vs_parent,omitempty"`
 	WeightedSOL     float64 `json:"weighted_sol"`
+	SOLPct          float64 `json:"sol_pct"`
 }
 
 // HunkAttribution prices one independent diff hunk during Optimization Dropout ablation.
@@ -219,10 +220,12 @@ func ComputeBucketPerf(
 		if len(validCases) == 0 {
 			continue
 		}
+		wsol := round3(campaign.ComputeWeightedSOL(bSOL).WeightedSOL)
 		bp := BucketPerf{
 			Bucket:      names[bIdx],
 			Cases:       validCases,
-			WeightedSOL: round3(campaign.ComputeWeightedSOL(bSOL).WeightedSOL),
+			WeightedSOL: wsol,
+			SOLPct:      math.Round(wsol*10000) / 100,
 		}
 		if wSum > 0 {
 			bp.SpeedupVsRoot = round3(math.Exp(logRoot / wSum))

@@ -1024,3 +1024,121 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 	})
 	return rep, err
 }
+
+// ArchMigrationReport summarizes an explicit unknown-arch migration on a campaign/experience store.
+type ArchMigrationReport struct {
+	ArchTag              string `json:"arch_tag"`
+	PlaybookUpdated      int    `json:"playbook_updated"`
+	PlaybookMergedDupes  int    `json:"playbook_merged_dupes"`
+	SlowFastPairsUpdated int    `json:"slow_fast_pairs_updated"`
+	TrajectoriesUpdated  int    `json:"trajectories_updated"`
+	RemainingUnknownArch int    `json:"remaining_unknown_arch"`
+}
+
+// MigrateUnknownArch replaces legacy [unknown-arch] / empty arch_tag entries in an evolution store
+// with a concrete hardware arch tag (e.g. "sm_89"), rejecting empty or "unknown-arch" targets.
+func (d *DB) MigrateUnknownArch(ctx context.Context, archTag string) (ArchMigrationReport, error) {
+	tag := strings.TrimSpace(archTag)
+	low := strings.ToLower(tag)
+	if tag == "" || low == "unknown" || low == "unknown-arch" || low == "none" {
+		return ArchMigrationReport{}, fmt.Errorf("invalid migration arch tag %q", archTag)
+	}
+	rep := ArchMigrationReport{ArchTag: tag}
+	ts := nowUTC()
+	err := d.WithTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `
+			SELECT id, scope, section, content, helpful_count, harmful_count
+			FROM playbook_bullets
+			WHERE content LIKE '%[unknown-arch]%'`)
+		if err != nil {
+			return err
+		}
+		type pbRow struct {
+			id, scope, section, content string
+			helpful, harmful            int
+		}
+		var targets []pbRow
+		for rows.Next() {
+			var r pbRow
+			if err := rows.Scan(&r.id, &r.scope, &r.section, &r.content, &r.helpful, &r.harmful); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			targets = append(targets, r)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		for _, r := range targets {
+			newContent := strings.ReplaceAll(r.content, "[unknown-arch]", "["+tag+"]")
+			newHash := normalizeContentHash(newContent)
+			var existingID string
+			err := conn.QueryRowContext(ctx, `
+				SELECT id FROM playbook_bullets
+				WHERE scope = ? AND section = ? AND content_hash = ? AND id <> ?`,
+				r.scope, r.section, newHash, r.id).Scan(&existingID)
+			if err == nil && existingID != "" {
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE playbook_bullets
+					SET helpful_count = helpful_count + ?, harmful_count = harmful_count + ?, updated_at = ?
+					WHERE id = ?`,
+					r.helpful, r.harmful, ts, existingID); err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(ctx, `DELETE FROM playbook_bullets WHERE id = ?`, r.id); err != nil {
+					return err
+				}
+				rep.PlaybookMergedDupes++
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) && err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE playbook_bullets
+				SET content = ?, content_hash = ?, updated_at = ?
+				WHERE id = ?`,
+				newContent, newHash, ts, r.id); err != nil {
+				return err
+			}
+			rep.PlaybookUpdated++
+		}
+
+		resPairs, err := conn.ExecContext(ctx, `
+			UPDATE slow_fast_pairs
+			SET arch_tag = ?
+			WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`, tag)
+		if err != nil {
+			return err
+		}
+		if n, _ := resPairs.RowsAffected(); n > 0 {
+			rep.SlowFastPairsUpdated = int(n)
+		}
+
+		resTraj, err := conn.ExecContext(ctx, `
+			UPDATE datarsi_trajectories
+			SET arch_tag = ?
+			WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`, tag)
+		if err != nil {
+			return err
+		}
+		if n, _ := resTraj.RowsAffected(); n > 0 {
+			rep.TrajectoriesUpdated = int(n)
+		}
+
+		var remPB, remPairs, remTraj int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%[unknown-arch]%'`).Scan(&remPB); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`).Scan(&remPairs); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM datarsi_trajectories WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`).Scan(&remTraj); err != nil {
+			return err
+		}
+		rep.RemainingUnknownArch = remPB + remPairs + remTraj
+		return nil
+	})
+	return rep, err
+}

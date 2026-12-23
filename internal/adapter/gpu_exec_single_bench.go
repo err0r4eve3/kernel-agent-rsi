@@ -49,6 +49,7 @@ func (r *singleRun) measure() error {
 	res := r.result()
 	res.SamplesUs = r.samplesUs
 	res.MedianUs = medianFloat64(r.samplesUs)
+	applyMeasureExtras(&res, &r.lastBench)
 	res.ColdProtocol = coldProto
 	res.GraphReplay = r.usedGraphReplay
 	res.GraphReplayReps = r.usedGraphReps
@@ -78,6 +79,7 @@ func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput
 			r.replayError = parsed.ReplayError
 		}
 	}
+	r.lastBench = parsed
 	return parsed, nil
 }
 

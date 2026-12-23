@@ -26,9 +26,16 @@ func (m gpuMonitorAdapter) ReadUsage() (int, error) {
 
 // GetMonitor constructs a GPU utilization monitor backed by the canonical L0 probe.GPUProbe.
 func GetMonitor(backend string, deviceIndex int) (Monitor, error) {
+	return GetMonitorExcludingPGID(backend, deviceIndex, 0)
+}
+
+// GetMonitorExcludingPGID constructs a GPU monitor that excludes processes belonging to excludePGID
+// (such as an active ResidentWorker subprocess group) when counting foreign compute processes.
+func GetMonitorExcludingPGID(backend string, deviceIndex, excludePGID int) (Monitor, error) {
 	gp, err := probe.NewGPUProbe(probe.GPUConfig{
 		Backend:     backend,
 		DeviceIndex: deviceIndex,
+		ExcludePGID: excludePGID,
 	})
 	if err != nil {
 		return nil, err

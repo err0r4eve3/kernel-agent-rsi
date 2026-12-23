@@ -373,8 +373,7 @@ CREATE INDEX IF NOT EXISTS idx_probe_events_kind ON probe_events(kind, created_a
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_state ON scheduler_jobs(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_campaign ON scheduler_jobs(campaign_id, updated_at DESC);
 
--- SCHEMA_VERSION = 5 additions: the locked contract and the submission ledger of a campaign that an
--- external agent drives. A NULL budget means unlimited; 0 means nothing may be spent.
+-- SCHEMA_VERSION = 6 additions: exploration quota exemption metadata (zero_gpu_t0) on campaign_submissions.
 CREATE TABLE IF NOT EXISTS campaign_contracts (
     campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
     config_json TEXT NOT NULL DEFAULT '{}',
@@ -402,6 +401,7 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'infra', 'void')),
     worker_job TEXT NOT NULL DEFAULT '',
     retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
+    zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1)),
     gpu_ms INTEGER NOT NULL DEFAULT 0,
     result_json TEXT NOT NULL DEFAULT '{}',
     reason TEXT NOT NULL DEFAULT '',

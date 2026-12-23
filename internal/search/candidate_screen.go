@@ -189,7 +189,7 @@ func verdictForStage(rep funnel.ScreenReport) string {
 		return "COMPILE_ERROR"
 	case "sanitizer":
 		return "SANITIZER_ERROR"
-	case "check":
+	case "check", "corner_check", "post_bench_replay":
 		return "INCORRECT"
 	case "oracle":
 		return "INCORRECT_ORACLE"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,20 +22,31 @@ type CaseOutcome struct {
 	Verdict     string  `json:"verdict"`
 	BaselineUs  float64 `json:"baseline_us,omitempty"`
 	CandidateUs float64 `json:"candidate_us,omitempty"`
+	GPUEventUs  float64 `json:"gpu_event_us,omitempty"`
 	GainPct     float64 `json:"gain_pct"`
 }
 
 // ScoreOutcome is the full judgement of a submission.
 type ScoreOutcome struct {
-	Verdict       string        `json:"verdict"`
-	Accepted      bool          `json:"accepted"` // correct and faster than its parent
-	GainPct       float64       `json:"gain_vs_baseline_pct"`
-	ParentGainPct float64       `json:"gain_vs_parent_pct"`
-	Stage         string        `json:"stage,omitempty"`
-	Reason        string        `json:"reason,omitempty"`
-	Diagnostic    string        `json:"diagnostic,omitempty"`
-	Cases         []CaseOutcome `json:"cases,omitempty"`
-	Evidence      string        `json:"evidence,omitempty"`
+	Verdict            string        `json:"verdict"`
+	Accepted           bool          `json:"accepted"` // correct and faster than its parent
+	ObjectiveMode      string        `json:"objective_mode,omitempty"`
+	GainPct            float64       `json:"gain_vs_baseline_pct"`
+	ParentGainPct      float64       `json:"gain_vs_parent_pct"`
+	GeomeanSpeedup     float64       `json:"geomean_speedup,omitempty"`
+	GPUEventUs         float64       `json:"gpu_event_us,omitempty"`
+	NRegs              *int          `json:"n_regs,omitempty"`
+	NSpills            *int          `json:"n_spills,omitempty"`
+	SharedBytes        *int64        `json:"shared_bytes,omitempty"`
+	CornerChecksPassed *bool         `json:"corner_checks_passed,omitempty"`
+	WeightedSOL        float64       `json:"weighted_sol,omitempty"`
+	WeightedSOLPct     float64       `json:"weighted_sol_pct,omitempty"`
+	Buckets            []BucketPerf  `json:"buckets,omitempty"`
+	Stage              string        `json:"stage,omitempty"`
+	Reason             string        `json:"reason,omitempty"`
+	Diagnostic         string        `json:"diagnostic,omitempty"`
+	Cases              []CaseOutcome `json:"cases,omitempty"`
+	Evidence           string        `json:"evidence,omitempty"`
 }
 
 // AblationCase bounds what a stage can cost in one case.
@@ -77,6 +89,9 @@ type ConfirmOutcome struct {
 // campaignRunConfig turns the locked settings of a campaign into the config of its judge. Everything that
 // calls a model, or evaluates sources nobody submitted, is off.
 func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA string) OptimizeConfig {
+	if strings.TrimSpace(cfg.ObjectiveMode) == "" {
+		cfg.ObjectiveMode = "geomean"
+	}
 	cfg.ControlPath = l.SourcePath(baselineSHA, filepath.Ext(cfg.ControlPath))
 	cfg.StateFile = filepath.Join(l.Dir, "state.json")
 	cfg.OutputDir = filepath.Join(l.Dir, "eval")
@@ -301,15 +316,30 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		return store.SubmissionOutcome{}, err
 	}
 	out := ScoreOutcome{
-		Verdict: c.verdict, Accepted: c.improvedParent, GainPct: round3(c.gainPct), ParentGainPct: round3(c.parentDeltaPct),
-		Stage: c.rep.StageReached, Reason: c.rep.Reason, Diagnostic: clipMiddle(c.diagTrace, 3000),
+		Verdict:            c.verdict,
+		Accepted:           c.improvedParent,
+		ObjectiveMode:      objectiveName(r.cfg.ObjectiveMode),
+		GainPct:            round3(c.gainPct),
+		ParentGainPct:      round3(c.parentDeltaPct),
+		NRegs:              c.rep.NRegs,
+		NSpills:            c.rep.NSpills,
+		SharedBytes:        c.rep.SharedBytes,
+		CornerChecksPassed: c.rep.CornerChecksPassed,
+		Stage:              c.rep.StageReached,
+		Reason:             c.rep.Reason,
+		Diagnostic:         clipMiddle(c.diagTrace, 3000),
 	}
 	retryable := c.verdict == "NOISY" || c.verdict == "CHECK_MEASUREMENT"
+	isZeroGPUT0 := false
 	switch {
 	case c.verdict != "":
 		out.Evidence = clipMiddle(r.lastCandidateEvidence, 2500)
+		if c.rep.StageReached == "T0" || c.verdict == "REJECTED_T0" {
+			isZeroGPUT0 = true
+		}
 	case c.evalStart.IsZero():
 		out.Verdict, out.Stage = "REJECTED_BY_EDIT_RULES", "T0"
+		isZeroGPUT0 = true
 	default: // the funnel failed without blaming the environment, for example a candidate that hangs
 		out.Verdict, retryable = "EVALUATION_ERROR", true
 	}
@@ -317,18 +347,55 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		// c.verdict is the worst case. An accepted kernel gained in total, and its cases carry their own verdicts.
 		out.Verdict, retryable = "GAIN", false
 	}
+	var logSpSum, logCandSum float64
+	var spCnt, candCnt int
+	var parentLats map[int]float64
+	if p := r.arch.byID[parentID]; p != nil {
+		parentLats = p.CaseLatenciesUs
+	}
 	for _, cid := range r.cfg.Cases {
 		v, ok := c.caseVerds[cid]
 		if !ok {
 			continue
 		}
-		co := CaseOutcome{Case: cid, Verdict: v, BaselineUs: round3(c.caseBases[cid]), CandidateUs: round3(c.caseLats[cid])}
+		co := CaseOutcome{
+			Case:        cid,
+			Verdict:     v,
+			BaselineUs:  round3(c.caseBases[cid]),
+			CandidateUs: round3(c.caseLats[cid]),
+			GPUEventUs:  round3(c.caseLats[cid]),
+		}
+		if c.caseLats[cid] > 0 {
+			logCandSum += math.Log(c.caseLats[cid])
+			candCnt++
+		}
 		if co.BaselineUs > 0 && co.CandidateUs > 0 {
 			co.GainPct = round3(100 * (1 - co.CandidateUs/co.BaselineUs))
+			logSpSum += math.Log(c.caseBases[cid] / c.caseLats[cid])
+			spCnt++
 		}
 		out.Cases = append(out.Cases, co)
 	}
-	return outcomeJSON(store.SubmissionDone, retryable, start, out)
+	if spCnt > 0 {
+		out.GeomeanSpeedup = round3(math.Exp(logSpSum / float64(spCnt)))
+	}
+	if candCnt > 0 {
+		out.GPUEventUs = round3(math.Exp(logCandSum / float64(candCnt)))
+	}
+	if len(c.caseLats) > 0 && len(c.caseBases) > 0 {
+		buckets, wsol, _ := ComputeBucketPerf(r.cfg.Cases, c.caseBases, parentLats, c.caseLats, r.solFloorsUs(), r.cfg.CaseWeights)
+		if len(buckets) > 0 {
+			out.Buckets = buckets
+			out.WeightedSOL = wsol
+			out.WeightedSOLPct = math.Round(wsol*10000) / 100
+		}
+	}
+	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)
+	if isZeroGPUT0 {
+		so.ZeroGPUT0 = true
+		so.GPUMillis = 0
+	}
+	return so, err
 }
 
 // scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
@@ -365,7 +432,10 @@ func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, 
 func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (store.SubmissionOutcome, error) {
 	start := time.Now()
 	if rejected := r.rejectDraft(src); rejected != nil {
-		return outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so.ZeroGPUT0 = true
+		so.GPUMillis = 0
+		return so, err
 	}
 	draft, err := r.writeToolDraft(src)
 	if err != nil {
@@ -407,7 +477,10 @@ func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) e
 func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, cases []int) (store.SubmissionOutcome, error) {
 	start := time.Now()
 	if rejected := r.rejectDraft(src); rejected != nil {
-		return outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so.ZeroGPUT0 = true
+		so.GPUMillis = 0
+		return so, err
 	}
 	draft, err := r.writeToolDraft(src)
 	if err != nil {

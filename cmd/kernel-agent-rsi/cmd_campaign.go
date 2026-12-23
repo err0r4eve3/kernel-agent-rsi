@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -93,6 +94,10 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	cfg.Cases = slices.Compact(cfg.Cases)
 	if err := errors.Join(mergeSearchFlags(&cfg, o, setFlags), mergeRuntimeFlags(&cfg, o, setFlags)); err != nil {
 		return fail(err)
+	}
+	// Campaigns default to geomean objective (matching multi-shape benchmark evaluation) unless the config explicitly overrides objective_mode.
+	if !o.cfgKeys["objective_mode"] && !setFlags["objective-mode"] {
+		cfg.ObjectiveMode = "geomean"
 	}
 	mergeAgentFlags(&cfg, o, setFlags)
 	configDir, specDir := optimizeVarDirs(o)
@@ -202,7 +207,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|result|finish|run|hook|worker")
+		return errors.New("usage: campaign start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -277,6 +282,31 @@ func cmdCampaign(args []string) error {
 			}
 			return s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: out.(search.SubmissionReply).ID})
 		}
+	case "sweep":
+		var a tools.CampaignSweepArgs
+		fs.StringVar(&a.Mode, "mode", "auto", "auto|knobs|synthesize")
+		fs.StringVar(&a.Path, "path", "", "optional candidate source file to sweep")
+		fs.StringVar(&a.Parent, "parent", "", "parent candidate ID or root")
+		fs.StringVar(&a.OutPath, "out", "", "optional output path for winning swept/synthesized source")
+		fs.BoolVar(&a.Promote, "promote", false, "submit verified winner for full paired T2 score")
+		paramsJSON := fs.String("params", "", "optional JSON object of knob arrays, e.g. '{\"BLOCK\":[\"128\",\"256\"]}'")
+		candsCSV := fs.String("candidates", "", "optional comma-separated candidate/submission IDs for synthesis")
+		maxTrials := fs.Int("max-trials", 8, "maximum knob trials to evaluate (1..24)")
+		call = func(s *search.CampaignService) (any, error) {
+			a.Campaign = *id
+			a.MaxTrials = maxTrials
+			if strings.TrimSpace(*paramsJSON) != "" {
+				if err := json.Unmarshal([]byte(*paramsJSON), &a.Params); err != nil {
+					return nil, fmt.Errorf("invalid --params JSON: %w", err)
+				}
+			}
+			for _, tok := range strings.Split(*candsCSV, ",") {
+				if tok = strings.TrimSpace(tok); tok != "" {
+					a.Candidates = append(a.Candidates, tok)
+				}
+			}
+			return s.Sweep(ctx, a)
+		}
 	case "result":
 		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 25, "how long to wait for the result")}
 		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
@@ -301,8 +331,23 @@ func cmdCampaign(args []string) error {
 		}
 	case "hook": // installed by the launcher as the agent's Stop hook
 		call = func(s *search.CampaignService) (any, error) { return cmdCampaignHook(ctx, s, *id) }
+	case "migrate-arch":
+		targetArch := fs.String("arch", "", "real hardware arch tag to replace unknown-arch (e.g. sm_89)")
+		dbPath := fs.String("db", "", "SQLite campaigns.db path (defaults to <root>/campaigns.db)")
+		call = func(s *search.CampaignService) (any, error) {
+			p := *dbPath
+			if p == "" {
+				p = filepath.Join(s.Root, "campaigns.db")
+			}
+			db, err := store.Open(p)
+			if err != nil {
+				return nil, err
+			}
+			defer db.Close()
+			return db.MigrateUnknownArch(ctx, *targetArch)
+		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|run|hook|worker)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

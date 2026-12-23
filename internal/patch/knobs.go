@@ -21,8 +21,8 @@ var (
 	reKnobMarkerPy   = regexp.MustCompile(`#\s*KARSI_PARAM:([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)`)
 	reKnobDefine     = regexp.MustCompile(`^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([0-9]+)\b`)
 	reKnobConstexpr  = regexp.MustCompile(`^[ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*;`)
-	reKnobPyConst    = regexp.MustCompile(`^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
-	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
+	reKnobPyConst    = regexp.MustCompile(`^[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
+	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages|maxnreg)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
 	reProtectedStart = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-(?:START|BEGIN)\b`)
 	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)
 	reEvolveStart    = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-(?:START|BEGIN)\b`)
@@ -32,11 +32,11 @@ var (
 func isTunableKnobName(name string) bool {
 	up := strings.ToUpper(name)
 	switch up {
-	case "BM", "BN", "BK", "BD", "THREADS", "WARPS", "STAGES":
+	case "BM", "BN", "BK", "BD", "BLOCK", "THREADS", "WARPS", "STAGES", "MAXNREG":
 		return true
 	}
 	for _, pref := range []string{
-		"BLOCK_", "TILE_", "WARP", "NUM_", "SPLIT", "STAGE", "UNROLL", "VEC", "CHUNK", "GROUP_", "THREADS_",
+		"BLOCK_", "TILE_", "WARP", "NUM_", "SPLIT", "STAGE", "UNROLL", "VEC", "CHUNK", "GROUP_", "THREADS_", "MAXNREG",
 	} {
 		if strings.HasPrefix(up, pref) {
 			return true
@@ -94,6 +94,10 @@ func candidateValuesForKnob(name string, current int) []string {
 			if v >= current-1 && v <= current+2 {
 				add(v)
 			}
+		}
+	case strings.HasPrefix(up, "MAXNREG"):
+		for _, v := range []int{64, 96, 128, 168, 255} {
+			add(v)
 		}
 	case strings.HasPrefix(up, "SPLIT") || strings.HasPrefix(up, "UNROLL"):
 		if isPow2(current) {

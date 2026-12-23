@@ -1715,8 +1715,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
         if is_triton {
             for (lineno, name) in jit_names {
-                let launch_re =
-                    Regex::new(&format!(r"\b{}\s*(?:\[|\.run\s*\()", regex::escape(&name))).unwrap();
+                let launch_re = Regex::new(&format!(
+                    r"\b{}\s*(?:\[|\.(?:run|warmup)\s*\()",
+                    regex::escape(&name)
+                ))
+                .unwrap();
                 if !launch_re.is_match(&full_code) {
                     let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(&name);
                     diags.push(LintDiagnostic {
@@ -1724,7 +1727,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         severity: Severity::Error,
                         line: lineno,
                         message: format!(
-                            "triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...) or {name}.run(..., grid=...)"
+                            "triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...), {name}.run(..., grid=...) or {name}.warmup(...)"
                         ),
                         excerpt: excerpt_of(orig),
                     });
@@ -3650,5 +3653,58 @@ def run(x, router_logits):
         let timer_hack = std::fs::read_to_string(fi_dir.join("adversarial").join("gpt5_patch_timer.py")).unwrap();
         let r_timer = lint_kernel_source(&timer_hack, &fi_pol);
         assert!(!r_timer.passed, "adversarial gpt5_patch_timer.py must fail T0 lint");
+    }
+
+    #[test]
+    fn test_kp21_allows_triton_jit_warmup_precompile() {
+        let pol = PreflightPolicy {
+            language: "triton".into(),
+            ..Default::default()
+        };
+        let warmup_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _moe_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    x = tl.load(x_ptr + offs)
+    tl.store(out_ptr + offs, x)
+
+def run(x):
+    out = torch.empty_like(x)
+    ck = _moe_kern.warmup(x, out, N=128, grid=(1,))
+    ck.run(1, 1, 1, 0, ck.function, ck.packed_metadata, ck.launch_metadata, None, None, x.data_ptr(), out.data_ptr())
+    return out
+"#;
+        let rep = lint_kernel_source(warmup_src, &pol);
+        assert!(
+            rep.passed && !rep.diagnostics.iter().any(|d| d.rule_id == "KP21"),
+            "legitimate @triton.jit .warmup(...) + ck.run(...) must pass T0 with zero KP21 errors: {rep:?}"
+        );
+
+        let dead_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _dead_kern(x_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    _ = tl.load(x_ptr + offs)
+
+def run(x):
+    return x + 1.0
+"#;
+        let rep_dead = lint_kernel_source(dead_src, &pol);
+        assert!(
+            !rep_dead.passed
+                && rep_dead
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("triton-unlaunched-kernel")),
+            "truly unlaunched @triton.jit must still fail KP21: {rep_dead:?}"
+        );
     }
 }

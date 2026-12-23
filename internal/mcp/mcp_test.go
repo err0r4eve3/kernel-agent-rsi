@@ -614,3 +614,54 @@ func TestMCPHardwareToolsProvenanceAndGet(t *testing.T) {
 		t.Fatalf("expected hw_get public seed to succeed, got %+v", getRes)
 	}
 }
+
+func TestMCPReadHashlinesOversizedAutoOutlineAndHintSeparation(t *testing.T) {
+	root := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString("// KARSI-PROTECTED-BEGIN\n")
+	for i := 0; i < 35; i++ {
+		sb.WriteString("constexpr int kGuard_" + string(rune('a'+(i%26))) + " = 1;\n")
+	}
+	sb.WriteString("// KARSI-PROTECTED-END\n")
+	sb.WriteString("__global__ void hot_decode_kernel(float* out, int n) {\n")
+	for i := 0; i < 120; i++ {
+		sb.WriteString("    out[0] += 1.0f;\n")
+	}
+	sb.WriteString("}\n")
+	fp := filepath.Join(root, "big.cu")
+	if err := os.WriteFile(fp, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{Roots: []string{root}}
+	res := srv.callTool("read_hashlines", json.RawMessage(`{"path":"`+fp+`"}`))
+	if res["isError"] != false {
+		t.Fatalf("read_hashlines failed: %+v", res)
+	}
+	blocks := res["content"].([]map[string]any)
+	if len(blocks) != 2 {
+		t.Fatalf("expected pure JSON data block + separate <hint> block, got %d blocks: %+v", len(blocks), blocks)
+	}
+	dataText := blocks[0]["text"].(string)
+	hintText := blocks[1]["text"].(string)
+	if strings.Contains(dataText, "<hint>") {
+		t.Fatalf("data track must stay pure JSON without <hint>: %s", dataText)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(dataText), &payload); err != nil {
+		t.Fatalf("data track is not valid JSON: %v\n%s", err, dataText)
+	}
+	if payload["downgraded_to_outline"] != true || payload["outline"] == nil || payload["tail_lines"] == "" {
+		t.Fatalf("expected oversized auto-outline downgrade payload, got: %+v", payload)
+	}
+	if !strings.HasPrefix(hintText, "<hint>\n") || !strings.HasSuffix(hintText, "\n</hint>") || !strings.Contains(hintText, "read_hashlines(start_line=38") {
+		t.Fatalf("expected <hint> pointing to editable hot_decode_kernel line 38, got: %s", hintText)
+	}
+
+	// Explicit bounded slice <=120 lines reaching EOF returns pure JSON without extra hint spam.
+	sliceRes := srv.callTool("read_hashlines", json.RawMessage(`{"path":"`+fp+`","start_line":140,"end_line":165}`))
+	sliceBlocks := sliceRes["content"].([]map[string]any)
+	if len(sliceBlocks) != 1 {
+		t.Fatalf("expected single data block when explicit slice reaches EOF, got %d: %+v", len(sliceBlocks), sliceBlocks)
+	}
+}

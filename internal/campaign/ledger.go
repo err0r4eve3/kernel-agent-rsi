@@ -386,7 +386,36 @@ func logTail(attemptDir string) string {
 	return strings.TrimSpace(string(b[max(0, len(b)-keep):]))
 }
 
-// Wait returns the submission once it is terminal or wait has passed, whichever comes first.
+func (l *Ledger) settlingPath(id string) string {
+	return filepath.Join(l.Dir, "settling", id)
+}
+
+func (l *Ledger) markSettling(id, jobID string) func() {
+	p := l.settlingPath(id)
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	_ = os.WriteFile(p, []byte(jobID), 0o644)
+	return func() { _ = os.Remove(p) }
+}
+
+func (l *Ledger) isSettling(id string) bool {
+	p := l.settlingPath(id)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	jobID := strings.TrimSpace(string(b))
+	if q, qerr := l.queue(); qerr == nil {
+		if st, serr := q.Status(); serr == nil {
+			if !slices.ContainsFunc(st.Jobs, func(j queue.Job) bool { return j.ID == jobID && j.State == queue.StateRunning }) {
+				_ = os.Remove(p)
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Wait returns the submission once it is terminal (and its post-acceptance hooks settled) or wait has passed.
 func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store.Submission, error) {
 	deadline := time.Now().Add(wait)
 	for {
@@ -400,13 +429,13 @@ func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store
 		if s.CampaignID != l.ID {
 			return store.Submission{}, fmt.Errorf("submission %q belongs to another campaign", id)
 		}
-		if s.Terminal() || !time.Now().Before(deadline) {
+		if (s.Terminal() && !l.isSettling(id)) || !time.Now().Before(deadline) {
 			return s, nil
 		}
 		select {
 		case <-ctx.Done():
 			return s, ctx.Err()
-		case <-time.After(min(200*time.Millisecond, time.Until(deadline))):
+		case <-time.After(min(50*time.Millisecond, time.Until(deadline))):
 		}
 	}
 }
@@ -471,12 +500,22 @@ func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) err
 		if err != nil {
 			return err
 		}
+		var clearSettling func()
+		if out.State == store.SubmissionDone && out.OnAccepted != nil {
+			clearSettling = l.markSettling(s.ID, jobID)
+		}
 		settled, err := l.DB.FinishSubmission(ctx, s.ID, out.SubmissionOutcome)
 		if err != nil {
+			if clearSettling != nil {
+				clearSettling()
+			}
 			return err
 		}
 		if settled && out.State == store.SubmissionDone && out.OnAccepted != nil {
 			out.OnAccepted(ctx)
+		}
+		if clearSettling != nil {
+			clearSettling()
 		}
 	}
 	return ctx.Err()

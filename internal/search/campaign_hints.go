@@ -1,0 +1,302 @@
+package search
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+)
+
+// RelatedEpisode points a failed submission to a verified or informative historical L2 episode on compatible hardware.
+type RelatedEpisode struct {
+	ID      string `json:"id"`
+	Family  string `json:"family,omitempty"`
+	Verdict string `json:"verdict,omitempty"`
+	Summary string `json:"summary"`
+}
+
+type watermarkEntry struct {
+	LastCount int `json:"last_count"`
+	Step      int `json:"step"`
+}
+
+func campaignArchName(cfg OptimizeConfig) string {
+	if cfg.ArchSpec != nil {
+		return strings.TrimSpace(cfg.ArchSpec.Name)
+	}
+	return ""
+}
+
+func isDisabledMemoryRoot(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", "none", "off", "false", "/dev/null":
+		return true
+	}
+	return false
+}
+
+// matchRelatedEpisodes performs zero-subprocess, arch-isolated matching against effective L2 episodes.
+func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, limit int) []RelatedEpisode {
+	if limit <= 0 || isDisabledMemoryRoot(memRoot) {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(memRoot, "episodes", "episodes.jsonl"))
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	var raw []memory.Episode
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ep memory.Episode
+		if json.Unmarshal([]byte(line), &ep) == nil && ep.ID != "" {
+			raw = append(raw, ep)
+		}
+	}
+	effective := memory.EffectiveEpisodes(raw)
+	if len(effective) == 0 {
+		return nil
+	}
+	qTokens := extractDiagTokens(family + " " + diagText)
+	type scored struct {
+		ep    memory.Episode
+		score int
+		idx   int
+	}
+	var hits []scored
+	for idx, ep := range effective {
+		if ep.ID == excludeID || ep.Metadata["submission_id"] == excludeID {
+			continue
+		}
+		if epArch := strings.TrimSpace(ep.Metadata["arch"]); arch != "" && epArch != "" && !strings.EqualFold(epArch, arch) {
+			continue
+		}
+		verdict := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+		switch verdict {
+		case "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", "CONTROL_ONLY", "":
+			continue
+		}
+		famMatch := family != "" && strings.EqualFold(strings.TrimSpace(ep.Family), strings.TrimSpace(family))
+		hay := strings.ToLower(ep.Family + " " + ep.Summary + " " + ep.Content)
+		tokHits := 0
+		for _, tok := range qTokens {
+			if strings.Contains(hay, tok) {
+				tokHits++
+			}
+		}
+		if !famMatch && tokHits < 2 {
+			continue
+		}
+		sc := min(tokHits, 4)
+		if famMatch {
+			sc += 3
+		}
+		switch verdict {
+		case "GAIN":
+			sc += 4
+		case "CLOSED_REFUTED", "INCORRECT", "COMPILE_ERROR":
+			sc += 1
+		}
+		if sc >= 4 {
+			hits = append(hits, scored{ep: ep, score: sc, idx: idx})
+		}
+	}
+	slices.SortFunc(hits, func(a, b scored) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return b.idx - a.idx
+	})
+	out := make([]RelatedEpisode, 0, min(limit, len(hits)))
+	for _, h := range hits[:min(limit, len(hits))] {
+		out = append(out, RelatedEpisode{
+			ID:      h.ep.ID,
+			Family:  h.ep.Family,
+			Verdict: h.ep.Verdict,
+			Summary: compactRecentField(h.ep.Summary, 160, "..."),
+		})
+	}
+	return out
+}
+
+func extractDiagTokens(text string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	cur := strings.Builder{}
+	flush := func() {
+		if cur.Len() >= 4 {
+			tok := strings.ToLower(cur.String())
+			if !seen[tok] && tok != "error" && tok != "kernel" && tok != "line" && tok != "case" && tok != "failed" {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
+		cur.Reset()
+	}
+	for _, r := range text {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+// throttleNextHints emits stepped watermark <hint> guidance for campaign_next so repeated reads never spam.
+func throttleNextHints(dir string, v CampaignNextView) []string {
+	wmPath := filepath.Join(dir, "hint_watermarks.json")
+	wm := make(map[string]watermarkEntry)
+	if b, err := os.ReadFile(wmPath); err == nil {
+		_ = json.Unmarshal(b, &wm)
+	}
+	dirty := false
+	var hints []string
+	for _, r := range v.BehavioralRubrics {
+		key := "rubric:" + r.ID
+		n := len(r.EvidenceIDs)
+		cur := wm[key]
+		emit := false
+		if cur.Step == 0 || n < cur.LastCount {
+			emit = true
+			wm[key] = watermarkEntry{LastCount: n, Step: 1}
+		} else if n >= cur.LastCount+(1<<min(cur.Step, 4)) {
+			emit = true
+			wm[key] = watermarkEntry{LastCount: n, Step: cur.Step + 1}
+		}
+		if emit {
+			dirty = true
+			hints = append(hints, formatRubricHint(v, r))
+		}
+	}
+	if !v.Budget.Exhausted && budgetNearLimit(v.Budget) && wm["budget:80pct"].Step == 0 {
+		wm["budget:80pct"] = watermarkEntry{LastCount: int(v.Budget.SubmissionsUsed), Step: 1}
+		dirty = true
+		hints = append(hints, fmt.Sprintf(
+			"Campaign %s has consumed >=80%% of its budget (%d submissions, %ds GPU). If you have an unconfirmed gain or final high-confidence edit, prioritize full scoring now: campaign_submit(path=<kernel>, parent=%q, purpose=\"score\")",
+			v.Campaign, v.Budget.SubmissionsUsed, v.Budget.GPUSecondsUsed, v.Parent.ID,
+		))
+	}
+	if dirty {
+		if b, err := json.Marshal(wm); err == nil {
+			tmp := wmPath + ".tmp"
+			if os.WriteFile(tmp, b, 0o644) == nil {
+				_ = os.Rename(tmp, wmPath)
+			}
+		}
+	}
+	return tools.ClampHints(hints)
+}
+
+func budgetNearLimit(b CampaignBudget) bool {
+	near := func(used int64, max *int64) bool { return max != nil && *max > 0 && used*5 >= *max*4 }
+	return near(b.SubmissionsUsed, b.MaxSubmissions) || near(b.GPUSecondsUsed, b.MaxGPUSeconds) || near(b.WallSecondsUsed, b.MaxWallSeconds)
+}
+
+func formatRubricHint(v CampaignNextView, r rsi.BehavioralRubric) string {
+	ev := strings.Join(r.EvidenceIDs, ", ")
+	switch r.ID {
+	case "promote-verified-quick-winner":
+		return fmt.Sprintf("Quick submission(s) [%s] beat both parent and baseline without a matching score run. To lock in an official champion candidate before editing further, submit the unchanged source: campaign_submit(path=<winner_path>, parent=%q, purpose=\"score\")", ev, v.Parent.ID)
+	case "pivot-after-three-failed-repairs":
+		return fmt.Sprintf("Three consecutive submissions [%s] failed compilation or correctness on the same direction. If another minor tweak cannot resolve the root fault, pivot to suggested family %q on parent %q: campaign_submit(path=<copy>, parent=%q, family=%q)", ev, v.Direction.Family, v.Parent.ID, v.Parent.ID, v.Direction.Family)
+	case "ablate-stage-ceiling-before-rewrite":
+		return fmt.Sprintf("Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting a complex stage, bound its maximum latency ceiling first: campaign_submit(path=<ablated_copy>, parent=%q, purpose=\"ablate\")", ev, v.Parent.ID)
+	default:
+		return fmt.Sprintf("[%s on %s] %s. Boundary (%s): campaign_submit(path=<copy>, parent=%q, family=%q)", r.ID, ev, r.Behavior, r.Boundary, v.Parent.ID, v.Direction.Family)
+	}
+}
+
+// buildSubmissionHints produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
+func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode) []string {
+	if !s.Terminal() {
+		return nil
+	}
+	verdict, stage, diag := parseSubmissionDiag(s)
+	srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
+	parent := s.ParentID
+	if parent == "" {
+		parent = "root"
+	}
+	var hints []string
+	if s.Purpose == campaign.PurposeQuick && verdict == "PASS_FASTER" {
+		hints = append(hints, fmt.Sprintf(
+			"Quick submission %s beat both parent and baseline (%d submissions used), but quick runs cannot become champion. To record an official score, submit the unchanged file now: campaign_submit(path=%q, parent=%q, purpose=\"score\", family=%q)",
+			s.ID, budget.SubmissionsUsed, srcPath, parent, s.Family,
+		))
+	}
+	switch {
+	case verdict == "COMPILE_ERROR" || verdict == "REJECTED_T0" || stage == "T0" || stage == "compile":
+		q := s.Family
+		if q == "" {
+			q = verdict
+		}
+		hints = append(hints, fmt.Sprintf(
+			"Submission %s failed at %s (%s). Before spending another GPU evaluation, check hardware/toolchain constraints in the knowledge base: kb_search(query=%q, index_only=true)",
+			s.ID, nonEmpty(stage, "compile"), verdict, q,
+		))
+	case verdict == "INCORRECT" || stage == "post_bench_replay" || stage == "check" || stage == "T1":
+		firstCase := 1
+		if len(o.spec.Optimize.Cases) > 0 {
+			firstCase = o.spec.Optimize.Cases[0]
+		}
+		hints = append(hints, fmt.Sprintf(
+			"Submission %s failed correctness check (%s). To isolate the broken hunk fast without full paired cost, test on a single case in quick mode: campaign_submit(path=%q, parent=%q, purpose=\"quick\", cases=[%d])",
+			s.ID, nonEmpty(stage, "T1"), srcPath, parent, firstCase,
+		))
+	}
+	lowerDiag := strings.ToLower(diag + " " + s.Reason)
+	if strings.Contains(lowerDiag, "spill") || strings.Contains(lowerDiag, "occupancy") || strings.Contains(lowerDiag, "vgpr") {
+		hints = append(hints, fmt.Sprintf(
+			"Diagnostic for %s indicates register or spill pressure. To verify exact register and shared-memory cliffs for this target GPU, inspect the hardware profile: hw_get(strict=false)",
+			s.ID,
+		))
+	}
+	if len(related) > 0 {
+		top := related[0]
+		q := nonEmpty(top.Family, s.Family)
+		if q == "" {
+			q = top.ID
+		}
+		hints = append(hints, fmt.Sprintf(
+			"Found %d related historical record(s) on compatible hardware (top: %s [%s] %q). If you want the full excerpt or provenance, query memory: recall(query=%q, limit=3)",
+			len(related), top.ID, top.Verdict, top.Summary, q,
+		))
+	}
+	return tools.ClampHints(hints)
+}
+
+func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {
+	var parsed struct {
+		Verdict    string `json:"verdict"`
+		Stage      string `json:"stage"`
+		ErrorStage string `json:"error_stage"`
+		Diagnostic string `json:"diagnostic"`
+		Reason     string `json:"reason"`
+	}
+	_ = json.Unmarshal([]byte(s.ResultJSON), &parsed)
+	stage = parsed.Stage
+	if stage == "" {
+		stage = parsed.ErrorStage
+	}
+	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + s.Reason)
+	return strings.ToUpper(strings.TrimSpace(parsed.Verdict)), stage, diag
+}
+
+func nonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}

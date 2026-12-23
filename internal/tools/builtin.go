@@ -111,6 +111,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	reg.Register(ToolDef{
 		Name:        "lint_and_check_patch",
 		Description: "Apply SEARCH/REPLACE edits, hashline_edits, param_overrides, or full-file candidate_source (when allowed) in memory, verify protected regions and delimiter balance, and run karsi-verify lint kernel.",
+		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -216,7 +217,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	const maxReadHashlines = 120
 	reg.Register(ToolDef{
 		Name:        "read_hashlines",
-		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits (max 120 lines per call).",
+		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits (max 120 lines per call; oversized files without explicit bounds auto-downgrade to symbol outline plus head/tail preview).",
+		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -230,6 +232,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			StartLine int    `json:"start_line"`
 			EndLine   int    `json:"end_line"`
 			Source    string `json:"source"`
+			Path      string `json:"path"`
+			FilePath  string `json:"file_path"`
 		}
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &args); err != nil {
@@ -237,42 +241,20 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			}
 		}
 		src := args.Source
-		if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
-			src = cfg.SourceProvider().Active()
+		fileName := args.FilePath
+		if fileName == "" {
+			fileName = args.Path
 		}
-		totalLines := 0
-		if src != "" {
-			totalLines = len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
-		}
-		start := args.StartLine
-		if start < 1 {
-			start = 1
-		}
-		end := args.EndLine
-		truncated := false
-		if totalLines > 0 {
-			if end <= 0 || end > totalLines {
-				end = totalLines
+		if cfg.SourceProvider != nil {
+			snap := cfg.SourceProvider()
+			if strings.TrimSpace(src) == "" {
+				src = snap.Active()
 			}
-			if end-start+1 > maxReadHashlines {
-				end = start + maxReadHashlines - 1
-				if end > totalLines {
-					end = totalLines
-				}
-				truncated = end < totalLines
+			if fileName == "" {
+				fileName = snap.FilePath
 			}
 		}
-		out := map[string]any{
-			"lines":       patch.FormatHashlines(src, start, end),
-			"start_line":  start,
-			"end_line":    end,
-			"total_lines": totalLines,
-		}
-		if truncated {
-			out["truncated"] = true
-			out["next_start_line"] = end + 1
-		}
-		return out, nil
+		return buildReadHashlinesResult(src, fileName, args.StartLine, args.EndLine, maxReadHashlines), nil
 	})
 
 	// 2. lint — raw kernel/memory/ledger lint via Rust core.
@@ -841,4 +823,83 @@ func buildGraph(path string, provider func() SourceSnapshot) (*codeslice.Graph, 
 		}
 	}
 	return nil, fmt.Errorf("path or active source is required")
+}
+
+func buildReadHashlinesResult(src, fileName string, reqStart, reqEnd, maxWindow int) any {
+	totalLines := 0
+	if src != "" {
+		totalLines = len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
+	}
+	// Oversized object auto-outline downgrade when caller omits both start_line and end_line.
+	if totalLines > maxWindow && reqStart <= 0 && reqEnd <= 0 {
+		if fileName == "" {
+			fileName = "kernel.cu"
+		}
+		const headPreview, tailPreview = 24, 16
+		tailStart := max(headPreview+1, totalLines-tailPreview+1)
+		out := map[string]any{
+			"lines":                 patch.FormatHashlines(src, 1, headPreview),
+			"tail_lines":            patch.FormatHashlines(src, tailStart, totalLines),
+			"start_line":            1,
+			"end_line":              headPreview,
+			"total_lines":           totalLines,
+			"truncated":             true,
+			"next_start_line":       headPreview + 1,
+			"downgraded_to_outline": true,
+		}
+		exStart, exEnd, symCount := 1, min(totalLines, maxWindow), 0
+		if g, err := codeslice.BuildFromSources(".", map[string]string{fileName: src}); err == nil {
+			rep := g.Outline()
+			out["outline"] = rep
+			symCount = rep.SymbolCount
+			found := false
+			for _, f := range rep.Files {
+				for _, sym := range f.Symbols {
+					if !sym.Protected && sym.StartLine > 0 {
+						exStart = sym.StartLine
+						exEnd = min(sym.EndLine, sym.StartLine+maxWindow-1)
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+		}
+		hint := fmt.Sprintf(
+			"Source has %d lines (> %d-line window), auto-downgraded to symbol outline (%d symbols) plus lines 1..%d and %d..%d preview. To read an editable symbol with hash anchors, pass explicit bounds: read_hashlines(start_line=%d, end_line=%d)",
+			totalLines, maxWindow, symCount, headPreview, tailStart, totalLines, exStart, exEnd,
+		)
+		return WithHints(out, hint)
+	}
+
+	start := max(1, reqStart)
+	end := reqEnd
+	truncated := false
+	if totalLines > 0 {
+		if end <= 0 || end > totalLines {
+			end = totalLines
+		}
+		if end-start+1 > maxWindow {
+			end = min(totalLines, start+maxWindow-1)
+			truncated = end < totalLines
+		}
+	}
+	out := map[string]any{
+		"lines":       patch.FormatHashlines(src, start, end),
+		"start_line":  start,
+		"end_line":    end,
+		"total_lines": totalLines,
+	}
+	if truncated {
+		out["truncated"] = true
+		out["next_start_line"] = end + 1
+		hint := fmt.Sprintf(
+			"Returned lines %d..%d of %d (%d lines remaining). If the target section lies further down, fetch the next slice: read_hashlines(start_line=%d, end_line=%d)",
+			start, end, totalLines, totalLines-end, end+1, min(totalLines, end+maxWindow),
+		)
+		return WithHints(out, hint)
+	}
+	return out
 }

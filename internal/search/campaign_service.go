@@ -24,6 +24,10 @@ import (
 // tool calls longer than this.
 const MaxToolWait = 25 * time.Second
 
+// DefaultFastSubmitWait is the server-directed synchronous window for quick and ablate submissions:
+// fast checks return a finished verdict in one call, while longer jobs fall back to background execution.
+const DefaultFastSubmitWait = 5 * time.Second
+
 const inspectTimeout = 60 * time.Second
 
 // CampaignSpec is what a campaign locks at its start. A worker rebuilds its judge from it alone.
@@ -47,6 +51,7 @@ type CampaignService struct {
 	Connect   func(CampaignSpec) (cfg OptimizeConfig, closeAll func(), err error)
 	WorkerCmd []string      // command prefix of a worker; the campaign ID and the job ID are appended
 	MaxWait   time.Duration // default MaxToolWait
+	FastWait  time.Duration // server-directed wait for quick/ablate when wait_seconds is nil (default DefaultFastSubmitWait; <0 disables)
 	// AllowSynthetic permits the built-in fake adapter, for tests and demos.
 	AllowSynthetic bool
 }
@@ -325,10 +330,14 @@ type CampaignNextView struct {
 	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
 	Recent            []SubmissionView       `json:"recent,omitempty"`
 	Pending          []string           `json:"pending,omitempty"`
-	Budget           CampaignBudget     `json:"budget"`
-	UnsealedFiles    []string           `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
-	NextStep         string             `json:"next_step"`
+	Budget            CampaignBudget         `json:"budget"`
+	UnsealedFiles     []string               `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
+	NextStep          string                 `json:"next_step"`
+	hints             []string
 }
+
+// ToolHints implements tools.HintCarrier so MCP hosts receive throttled guidance in a separate <hint> block.
+func (v CampaignNextView) ToolHints() []string { return v.hints }
 
 const recentSubmissions = 5
 
@@ -395,6 +404,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		out.NextStep = "The budget is used up. Call campaign_finish."
 	default:
 		out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
+	}
+	if c.State == "active" {
+		out.hints = throttleNextHints(o.Dir, out)
 	}
 	return out, nil
 }
@@ -545,10 +557,15 @@ func viewSubmission(s store.Submission) SubmissionView {
 // SubmissionReply is the reply of Submit and Result.
 type SubmissionReply struct {
 	SubmissionView
-	Created  *bool          `json:"created,omitempty"` // false: this source was submitted before
-	Budget   CampaignBudget `json:"budget"`
-	NextStep string         `json:"next_step"`
+	Created         *bool            `json:"created,omitempty"` // false: this source was submitted before
+	RelatedEpisodes []RelatedEpisode `json:"related_episodes,omitempty"`
+	Budget          CampaignBudget   `json:"budget"`
+	NextStep        string           `json:"next_step"`
+	hints           []string
 }
+
+// ToolHints implements tools.HintCarrier so MCP hosts receive Just-in-Time guidance in a separate <hint> block.
+func (r SubmissionReply) ToolHints() []string { return r.hints }
 
 func (o *openCampaign) reply(ctx context.Context, s store.Submission) (SubmissionReply, error) {
 	budget, err := o.budget(ctx)
@@ -568,6 +585,20 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "Correct and faster, but a quick result does not count. Submit the same file with purpose=score to make it the best candidate."
 	default:
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
+	}
+	if s.Terminal() && s.State == store.SubmissionDone {
+		verdict, _, diag := parseSubmissionDiag(s)
+		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
+			out.RelatedEpisodes = matchRelatedEpisodes(
+				o.spec.Optimize.MemoryRoot,
+				campaignArchName(o.spec.Optimize),
+				s.ID,
+				s.Family,
+				diag,
+				2,
+			)
+		}
+		out.hints = buildSubmissionHints(o, s, budget, out.RelatedEpisodes)
 	}
 	return out, err
 }
@@ -629,9 +660,33 @@ func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs
 	if err != nil {
 		return nil, err
 	}
+	if !sub.Terminal() {
+		var waitDur time.Duration
+		switch {
+		case a.WaitSeconds != nil:
+			waitDur = s.wait(a.WaitSeconds)
+		case a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeAblate:
+			waitDur = min(s.fastWait(), s.wait(nil))
+		}
+		if waitDur > 0 {
+			if waited, werr := o.Wait(ctx, sub.ID, waitDur); werr == nil {
+				sub = waited
+			}
+		}
+	}
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
 	return out, err
+}
+
+func (s *CampaignService) fastWait() time.Duration {
+	if s.FastWait < 0 {
+		return 0
+	}
+	if s.FastWait == 0 {
+		return DefaultFastSubmitWait
+	}
+	return s.FastWait
 }
 
 func (s *CampaignService) wait(seconds *int) time.Duration {

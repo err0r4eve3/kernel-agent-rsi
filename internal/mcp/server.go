@@ -177,10 +177,31 @@ func (s *Server) sharedToolRegistry(parentSource, filePath string) *tools.Regist
 }
 
 func wrapToolResult(data any, isError bool) map[string]any {
+	var hints []string
+	if !isError {
+		if hc, ok := data.(tools.HintCarrier); ok {
+			hints = hc.ToolHints()
+		}
+	}
+	return wrapToolResultWithHints(data, isError, hints)
+}
+
+// wrapToolResultWithHints keeps content[0] pure JSON (safe for JSON.parse / jq) and emits
+// Just-in-Time guidance in a physically separated content[1] <hint> block when present.
+func wrapToolResultWithHints(data any, isError bool, hints []string) map[string]any {
 	b, _ := json.Marshal(data)
+	content := []map[string]any{{"type": "text", "text": string(b)}}
+	if !isError {
+		if clamped := tools.ClampHints(hints); len(clamped) > 0 {
+			content = append(content, map[string]any{
+				"type": "text",
+				"text": "<hint>\n" + strings.Join(clamped, "\n") + "\n</hint>",
+			})
+		}
+	}
 	return map[string]any{
 		"isError": isError,
-		"content": []map[string]any{{"type": "text", "text": string(b)}},
+		"content": content,
 	}
 }
 
@@ -196,7 +217,7 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		if !res.OK {
 			return wrapToolResult(map[string]any{"error": res.Error}, true)
 		}
-		return wrapToolResult(res.Data, false)
+		return wrapToolResultWithHints(res.Data, false, res.Hints)
 	}
 	switch name {
 	case "lint_and_check_patch", "read_hashlines":

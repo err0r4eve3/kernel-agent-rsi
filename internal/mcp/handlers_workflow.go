@@ -52,7 +52,7 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 	if err := json.Unmarshal([]byte(tr.RawJSON), &parsed); err != nil {
 		parsed = map[string]any{"raw": tr.RawJSON}
 	}
-	return wrapToolResult(parsed, !tr.OK)
+	return wrapToolResultWithHints(parsed, !tr.OK, tr.Hints)
 }
 
 func (s *Server) toolCodeOutline(argsRaw json.RawMessage) map[string]any {

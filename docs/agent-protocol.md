@@ -26,6 +26,8 @@ stateDiagram-v2
 ```
 
 - The evaluation does not depend on the agent or the MCP process. Both may exit.
+- Server-directed timing: `quick` and `ablate` wait up to 5 seconds inside `campaign_submit` so fast checks return a verdict in one call; `score` returns an ID immediately for background execution (`wait_seconds` overrides either).
+- MCP tool responses keep `content[0]` pure JSON and emit watermark-throttled Just-in-Time `<hint>` guidance in `content[1]`; every listed MCP tool declares `annotations.readOnlyHint`.
 - The same source with the same purpose, parent and cases is evaluated once. `NOISY` results may be submitted again.
 - A result counts only if the adapter, its scripts, the baseline and the source copy have the same hashes before and after the evaluation.
 - When the submissions, the GPU seconds or the wall clock run out, new submissions are refused. The re-test still runs.

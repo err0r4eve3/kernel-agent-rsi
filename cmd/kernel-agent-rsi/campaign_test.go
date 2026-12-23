@@ -641,3 +641,95 @@ func TestCodexGetsTheEvaluationEnvironment(t *testing.T) {
 		t.Fatalf("codex command: %s", line)
 	}
 }
+
+func TestCampaignServerDirectedQuickDualTrackHintsAndArchIsolatedRelatedEpisodes(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	epDir := filepath.Join(f.root, "memory", "episodes")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedLines := []string{
+		`{"id":"ep-gfx1100-tile","family":"tiling","verdict":"GAIN","summary":"Shared tile padding fixed bank conflict and syntax macro guard","metadata":{"arch":"gfx1100"}}`,
+		`{"id":"ep-sm89-tile","family":"tiling","verdict":"GAIN","summary":"L4 sm_89 tensor core swizzle","metadata":{"arch":"sm_89"}}`,
+		`{"id":"ep-old-superseded","family":"tiling","verdict":"GAIN","summary":"Superseded broken measurement","metadata":{"arch":"gfx1100"}}`,
+		`{"id":"ep-superseder","family":"tiling","verdict":"INCONCLUSIVE","summary":"Correction","metadata":{"arch":"gfx1100","supersedes":"ep-old-superseded"}}`,
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "episodes.jsonl"), []byte(strings.Join(seedLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archPath := f.write("arch_gfx1100.json", `{"name":"gfx1100","warp_size":32}`)
+	f.start("--arch-spec", archPath)
+
+	c := f.mcp()
+	callBlocks := func(name string, args any, out any) []string {
+		t.Helper()
+		var res struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		c.request("tools/call", map[string]any{"name": name, "arguments": args}, &res)
+		if res.IsError {
+			t.Fatalf("%s error: %s", name, res.Content[0].Text)
+		}
+		if strings.Contains(res.Content[0].Text, "<hint>") {
+			t.Fatalf("%s polluted pure JSON data track with <hint>: %s", name, res.Content[0].Text)
+		}
+		if out != nil {
+			if err := json.Unmarshal([]byte(res.Content[0].Text), out); err != nil {
+				t.Fatalf("%s invalid JSON in content[0]: %v\n%s", name, err, res.Content[0].Text)
+			}
+		}
+		texts := make([]string, len(res.Content))
+		for i, blk := range res.Content {
+			texts[i] = blk.Text
+		}
+		return texts
+	}
+
+	// 1. Server-directed quick submission finishes in a single call and returns a separate <hint> block.
+	var quickWin search.SubmissionReply
+	winBlocks := callBlocks("campaign_submit", map[string]any{
+		"path":    f.write("fast.c", kernelSource(75, "a += 1;")),
+		"parent":  "root",
+		"purpose": "quick",
+		"family":  "tiling",
+	}, &quickWin)
+	if quickWin.State != "done" {
+		t.Fatalf("expected server-directed quick submit to complete in one call, got state=%s", quickWin.State)
+	}
+	if len(winBlocks) != 2 || !strings.Contains(winBlocks[1], "<hint>") || !strings.Contains(winBlocks[1], `purpose="score"`) {
+		t.Fatalf("expected separate <hint> block promoting quick winner to score, got: %v", winBlocks)
+	}
+
+	// 2. Failed submission attaches arch-isolated effective related_episodes and a diagnostic <hint>.
+	var brokenSub search.SubmissionReply
+	failBlocks := callBlocks("campaign_submit", map[string]any{
+		"path":    f.write("broken.c", kernelSource(70, "SYNTAX_ERROR")),
+		"parent":  "root",
+		"purpose": "quick",
+		"family":  "tiling",
+	}, &brokenSub)
+	if brokenSub.State != "done" {
+		t.Fatalf("expected quick compile failure to finish synchronously, got state=%s", brokenSub.State)
+	}
+	if len(brokenSub.RelatedEpisodes) != 1 || brokenSub.RelatedEpisodes[0].ID != "ep-gfx1100-tile" {
+		t.Fatalf("expected only arch-matched non-superseded ep-gfx1100-tile, got: %+v", brokenSub.RelatedEpisodes)
+	}
+	if len(failBlocks) != 2 || !strings.Contains(failBlocks[1], "kb_search") || !strings.Contains(failBlocks[1], "ep-gfx1100-tile") {
+		t.Fatalf("expected failure <hint> with kb_search and related episode pointer, got: %v", failBlocks)
+	}
+
+	// 3. Watermark throttling: first campaign_next emits rubric <hint>; immediate repeat without new evidence is silent.
+	var next1, next2 search.CampaignNextView
+	b1 := callBlocks("campaign_next", map[string]any{}, &next1)
+	if len(b1) != 2 || !strings.Contains(b1[1], "promote-verified-quick-winner") && !strings.Contains(b1[1], `purpose="score"`) {
+		t.Fatalf("expected first campaign_next to emit rubric <hint>, got: %v", b1)
+	}
+	b2 := callBlocks("campaign_next", map[string]any{}, &next2)
+	if len(b2) != 1 {
+		t.Fatalf("expected consecutive campaign_next with unchanged evidence to throttle <hint>, got: %v", b2)
+	}
+}

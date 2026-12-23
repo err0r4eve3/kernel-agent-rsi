@@ -130,3 +130,40 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 		t.Errorf("an agent under the launcher can close the campaign: %v", res)
 	}
 }
+
+func TestEveryListedToolCarriesAnnotations(t *testing.T) {
+	all := newRootedServer(t, t.TempDir())
+	wantReadOnly := map[string]bool{
+		"campaign_next":        true,
+		"campaign_result":      true,
+		"campaign_start":       false,
+		"campaign_submit":      false,
+		"campaign_finish":      false,
+		"read_hashlines":       true,
+		"lint_and_check_patch": true,
+		"kb_search":            true,
+		"kb_get":               true,
+		"hw_get":               true,
+		"hw_record":            false,
+		"episode_append":       false,
+		"apply_patch":          false,
+	}
+	for _, d := range all.toolDefs() {
+		name := d["name"].(string)
+		b, err := json.Marshal(d["annotations"])
+		if err != nil || d["annotations"] == nil {
+			t.Fatalf("tool %s lacks annotations: %v", name, d)
+		}
+		var ann struct {
+			ReadOnlyHint    *bool `json:"readOnlyHint"`
+			DestructiveHint *bool `json:"destructiveHint"`
+			IdempotentHint  *bool `json:"idempotentHint"`
+		}
+		if err := json.Unmarshal(b, &ann); err != nil || ann.ReadOnlyHint == nil || ann.DestructiveHint == nil || ann.IdempotentHint == nil {
+			t.Fatalf("tool %s has incomplete annotations %s: %v", name, b, err)
+		}
+		if want, ok := wantReadOnly[name]; ok && *ann.ReadOnlyHint != want {
+			t.Errorf("tool %s readOnlyHint=%v, want %v", name, *ann.ReadOnlyHint, want)
+		}
+	}
+}

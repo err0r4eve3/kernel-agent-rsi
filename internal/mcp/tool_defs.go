@@ -1,6 +1,10 @@
 package mcp
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+)
 
 // toolDefs returns the tools/list entries in their published order.
 // Every tool that callTool accepts must be listed; only note_write is hidden, under dream policy.
@@ -12,7 +16,28 @@ func (s *Server) toolDefs() []map[string]any {
 	defs = append(defs, codeToolDefs()...)
 	defs = append(defs, s.sharedToolDefs()...)
 	defs = append(s.campaignRegistry().MCPTools(), defs...)
+	for _, d := range defs {
+		if d["annotations"] == nil {
+			d["annotations"] = defaultMCPAnnotations(d["name"].(string))
+		}
+	}
 	return slices.DeleteFunc(defs, func(d map[string]any) bool { return !s.offers(d["name"].(string)) })
+}
+
+// defaultMCPAnnotations classifies every MCP tool as read-only or state-mutating so external hosts
+// can auto-approve pure queries and track rounds that modified persistent state.
+func defaultMCPAnnotations(name string) *tools.ToolAnnotations {
+	switch name {
+	case "episode_append", "screen", "export_rlvr", "apply_patch", "hw_record":
+		return tools.StateToolAnnotations(false)
+	case "note_write":
+		return tools.StateToolAnnotations(true)
+	case "router_fit":
+		// router_fit is read-only unless emit_header_path is set; mark non-readOnly conservatively.
+		return tools.StateToolAnnotations(true)
+	default:
+		return tools.ReadOnlyToolAnnotations()
+	}
 }
 
 // sharedToolDefs lists the shared-registry tools served by toolShared. MCP has no active kernel,

@@ -43,6 +43,7 @@ func SealedFiles(specPath string) ([]string, error) {
 	for _, cmd := range [][]string{
 		spec.CompileCmd, spec.ReferenceCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
 		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
+		spec.InspectCmd,
 	} {
 		for _, arg := range cmd {
 			// Only path-like arguments count: a bare word such as "check" is an option value.

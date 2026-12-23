@@ -15,7 +15,16 @@ type ClosedIndexOptions struct {
 	Keyword    string `json:"keyword,omitempty"`
 	ClosedOnly bool   `json:"closed_only,omitempty"`
 	LedgerTSV  string `json:"ledger_tsv,omitempty"`
+	// ParentSHA256 is the source the next change starts from. When set, a refutation measured on another
+	// parent, or on an unknown one, no longer closes the family: it becomes StatusRefutedElsewhere.
+	ParentSHA256 string `json:"parent_sha256,omitempty"`
 }
+
+// MetaParentSHA256 is the episode metadata key that holds the hash of the source an edit was made to.
+const MetaParentSHA256 = "parent_sha256"
+
+// StatusRefutedElsewhere marks a family that failed on a different parent. It is a hint, not a closure.
+const StatusRefutedElsewhere = "REFUTED_ON_OTHER_PARENT"
 
 // CoverageEntry represents one experiment/ledger row matched by ClosedIndex.
 type CoverageEntry struct {
@@ -26,6 +35,8 @@ type CoverageEntry struct {
 	Family   string   `json:"family"`
 	Verdict  string   `json:"verdict"`
 	Summary  string   `json:"summary"`
+	// ParentSHA256 is empty for ledger rows and for episodes recorded before the hash was kept.
+	ParentSHA256 string `json:"parent_sha256,omitempty"`
 }
 
 // ClosedIndexReport summarizes deduplicated priced coverage across families and cases.
@@ -77,6 +88,9 @@ func mergeCellStatus(prev, next string) string {
 	}
 	if prev == "CLOSED_REFUTED" || next == "CLOSED_REFUTED" {
 		return "CLOSED_REFUTED"
+	}
+	if prev == StatusRefutedElsewhere || next == StatusRefutedElsewhere {
+		return StatusRefutedElsewhere
 	}
 	return "INCONCLUSIVE_OPEN"
 }
@@ -148,6 +162,8 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 			Family:  fam,
 			Verdict: ep.Verdict,
 			Summary: ep.Summary,
+
+			ParentSHA256: ep.Metadata[MetaParentSHA256],
 		})
 	}
 	if opts.LedgerTSV != "" {
@@ -195,7 +211,14 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 			perCase = s.loadPerCaseVerdicts(ent.ID)
 		}
 
-		status := classifyCellStatus(ent.Verdict)
+		statusOf := func(verdict string) string {
+			st := classifyCellStatus(verdict)
+			if st == "CLOSED_REFUTED" && opts.ParentSHA256 != "" && ent.ParentSHA256 != opts.ParentSHA256 {
+				return StatusRefutedElsewhere
+			}
+			return st
+		}
+		status := statusOf(ent.Verdict)
 		if opts.ClosedOnly {
 			hasClosed := false
 			if len(perCase) > 0 {
@@ -203,7 +226,7 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 					if caseFilter != "" && cid != caseFilter {
 						continue
 					}
-					if classifyCellStatus(vstr) == "CLOSED_REFUTED" {
+					if statusOf(vstr) == "CLOSED_REFUTED" {
 						hasClosed = true
 						break
 					}
@@ -225,7 +248,7 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 				if caseFilter != "" && cid != caseFilter {
 					continue
 				}
-				cs := classifyCellStatus(vstr)
+				cs := statusOf(vstr)
 				if opts.ClosedOnly && cs != "CLOSED_REFUTED" {
 					continue
 				}

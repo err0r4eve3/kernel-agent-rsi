@@ -89,3 +89,45 @@ func TestClosedIndexAndMixedEffects(t *testing.T) {
 		t.Fatalf("expected ep-mix in FindMixedEffects, got %+v err=%v", mixed, err)
 	}
 }
+
+func TestRefutationIsBoundToItsParent(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	st, err := Open(filepath.Join(t.TempDir(), "mem"), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, ep := range []EpisodeInput{
+		{ID: "bound", Kind: "experiment", Cases: []string{"1"}, Family: "tiling", Verdict: "INCORRECT", Summary: "x", Metadata: map[string]string{MetaParentSHA256: "aaa"}},
+		{ID: "legacy", Kind: "experiment", Cases: []string{"1"}, Family: "fusion", Verdict: "REGRESSION", Summary: "x"},
+	} {
+		if _, err := st.AppendEpisode(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := func(parent, family string) string {
+		rep, err := st.ClosedIndex(ClosedIndexOptions{ParentSHA256: parent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep.Matrix[family]["1"]
+	}
+	for _, tc := range []struct{ parent, family, want string }{
+		{"", "tiling", "CLOSED_REFUTED"},
+		{"aaa", "tiling", "CLOSED_REFUTED"},
+		{"bbb", "tiling", StatusRefutedElsewhere},
+		{"aaa", "fusion", StatusRefutedElsewhere},
+	} {
+		if got := status(tc.parent, tc.family); got != tc.want {
+			t.Errorf("parent %q, family %s: %s, want %s", tc.parent, tc.family, got, tc.want)
+		}
+	}
+	rep, err := st.ClosedIndex(ClosedIndexOptions{ParentSHA256: "bbb", ClosedOnly: true})
+	if err != nil || len(rep.Entries) != 0 {
+		t.Fatalf("closed-only on a new parent: %+v err=%v", rep.Entries, err)
+	}
+}

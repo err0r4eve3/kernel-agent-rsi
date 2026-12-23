@@ -15,7 +15,7 @@ this file, outside the file the agent may edit:
   Cache flush before every sample, and per-sample query alternation.
 
 Subcommands: compile | reference | check | check-multi | bench | bench-multi | profile |
-resident | describe. ``resident`` serves the JSON-lines protocol of internal/adapter/resident.go.
+resident | describe | inspect. ``inspect`` prints statistics of the real inputs. ``resident`` serves the JSON-lines protocol of internal/adapter/resident.go.
 """
 import argparse
 import ast
@@ -40,7 +40,7 @@ FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for 
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident", "describe"])
+    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident", "describe", "inspect"])
     ap.add_argument("--definition", required=True)
     ap.add_argument("--workloads", required=True)
     ap.add_argument("--dataset-root", required=True)
@@ -756,6 +756,41 @@ def cmd_resident(defn):
         real_stdout.flush()
 
 
+def tensor_stats(name, t):
+    """Shape, stride and value facts of one input; CSR-style pointers also get their row lengths."""
+    out = {"name": name, "shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", ""), "stride": list(t.stride()), "numel": t.numel()}
+    if t.numel() == 0:
+        return out
+    if t.is_floating_point():
+        f = t.float()
+        out["valid_fraction"] = float((torch.isfinite(f) & (f != 0)).float().mean())
+        out["valid_rule"] = "finite and nonzero"
+    else:
+        out["valid_fraction"] = float((t >= 0).float().mean())
+        out["valid_rule"] = "index >= 0"
+        if t.dim() == 1 and t.numel() > 1:
+            d = t[1:] - t[:-1]
+            if bool((d >= 0).all()) and int(t[0]) == 0:
+                d = d.float()
+                out["row_length"] = {"min": float(d.min()), "median": float(d.median()), "max": float(d.max()), "mean": float(d.mean())}
+            out["consecutive_fraction"] = float((d == 1).float().mean())
+    out["min"], out["max"] = float(t.min()), float(t.max())
+    return out
+
+
+def cmd_inspect(defn):
+    cases = []
+    for case in case_list():
+        wl = load_workload(case)
+        inputs, fresh = build_inputs(defn, wl, ARGS.seed + case)
+        tensors = [tensor_stats(n, v) for n, v in inputs.items() if torch.is_tensor(v)]
+        for t in tensors:
+            t["synthetic_values"] = wl["inputs"][t["name"]]["type"] == "random"
+        cases.append({"case": case, "axes": resolve_axes(defn, wl), "scalars": {n: v for n, v in inputs.items() if not torch.is_tensor(v)}, "tensors": tensors})
+        del inputs
+    print(json.dumps({"cases": cases}))
+
+
 def cmd_check_multi(defn):
     """Check multiple cases in one process (each using seed = ARGS.seed + case_id)."""
     cases = case_list()
@@ -857,6 +892,7 @@ def main():
         "bench-multi": cmd_bench_multi,
         "profile": cmd_profile,
         "resident": cmd_resident,
+        "inspect": cmd_inspect,
     }[ARGS.action](defn)
 
 

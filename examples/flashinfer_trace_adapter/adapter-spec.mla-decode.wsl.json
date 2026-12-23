@@ -18,6 +18,19 @@
   "--artifact",
   "{artifact}"
  ],
+ "inspect_workloads_cmd": [
+  "/root/uq-venv/bin/python",
+  "{spec_dir}/fi_harness.py",
+  "inspect",
+  "--definition",
+  "/root/karsi/flashinfer_trace/definitions/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.json",
+  "--workloads",
+  "/root/karsi/flashinfer_trace/workloads/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.jsonl",
+  "--dataset-root",
+  "/root/karsi/flashinfer_trace",
+  "--cases",
+  "{cases}"
+ ],
  "reference_cmd": [
   "/root/uq-venv/bin/python",
   "{spec_dir}/fi_harness.py",

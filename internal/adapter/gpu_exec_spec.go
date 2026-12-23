@@ -39,6 +39,9 @@ type CmdAdapterSpec struct {
 	// preventing candidate code from reading residual reference outputs left in device memory.
 	CandidateBeforeRef    bool     `json:"candidate_before_ref,omitempty"`
 	CandidatePreflightCmd []string `json:"candidate_preflight_cmd,omitempty"`
+	// InspectCmd is optional. It prints a WorkloadReport as JSON for the comma-separated {cases}: the shape,
+	// stride, valid share and value range of the real inputs, which the agent cannot see otherwise.
+	InspectCmd []string `json:"inspect_workloads_cmd,omitempty"`
 	// ShiftingAllocSeed > 0 injects a deterministic 256B-aligned KARSI_ALLOC_OFFSET_BYTES per run
 	// to defeat data_ptr() address-keyed memoization caches.
 	ShiftingAllocSeed int `json:"shifting_alloc_seed,omitempty"`

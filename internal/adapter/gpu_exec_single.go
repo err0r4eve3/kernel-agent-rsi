@@ -70,6 +70,11 @@ func runCmdAdapterSingle(ctx context.Context, specPath, action string, args []st
 		return json.NewEncoder(r.stdout).Encode(res)
 	}
 
+	if *r.ablate && r.action == "measure" {
+		r.errorStage = AblationStage // correct stays false: no verdict may rest on this timing
+		return r.measure()
+	}
+
 	// 1b. Optional candidate-before-reference preflight (anti residual-memory read) + thread guard snapshot.
 	threadsBefore := r.snapshotThreads()
 	if done, err := r.candidatePreflight(); done || err != nil {

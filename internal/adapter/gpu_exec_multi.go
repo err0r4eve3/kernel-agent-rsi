@@ -55,6 +55,14 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 		return r.emitSame(MeasureResult{CompileOK: r.compileOK, ArtifactReused: r.artifactReused, SharedArtifact: true})
 	}
 
+	if *r.ablate && r.action == "measure-multi" {
+		r.stageMap = make(map[int]string, len(r.cases)) // correctMap stays empty: no verdict may rest on this timing
+		for _, cid := range r.cases {
+			r.stageMap[cid] = AblationStage
+		}
+		return r.measure()
+	}
+
 	threadsBefore := r.snapshotThreads()
 	if done, err := r.candidatePreflight(); done || err != nil {
 		return err

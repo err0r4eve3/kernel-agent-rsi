@@ -22,6 +22,10 @@ const DefaultAdapterTimeout = 120 * time.Second
 // bridgeTermGrace is how long a bridge gets after SIGTERM before SIGKILL.
 const bridgeTermGrace = 2 * time.Second
 
+// AblationStage is the error_stage of a timing taken with Ablate. The kernel left work out on purpose, so
+// its result was not checked and Correct is false: the timing bounds a stage, and never judges a candidate.
+const AblationStage = "ablation"
+
 // MeasureRequest describes a single isolated (source, case) subprocess run.
 type MeasureRequest struct {
 	Ctx         context.Context `json:"-"` // cancels the run; nil means context.Background()
@@ -36,6 +40,7 @@ type MeasureRequest struct {
 	DeviceIndex int
 	CacheRoot   string
 	Timeout     time.Duration
+	Ablate      bool // see AblationStage
 }
 
 // MeasureResult is the JSON contract emitted by any adapter command.
@@ -95,6 +100,7 @@ type MultiMeasureRequest struct {
 	DeviceIndex int
 	CacheRoot   string
 	Timeout     time.Duration
+	Ablate      bool // see AblationStage
 }
 
 func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []string) (map[int]MeasureResult, error) {
@@ -232,6 +238,9 @@ func (r *Runner) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, e
 		"--monitor", req.Monitor,
 		"--device-index", strconv.Itoa(req.DeviceIndex),
 	}
+	if req.Ablate {
+		extra = append(extra, "--ablate")
+	}
 	return r.runMultiJSON("measure-multi", req, extra)
 }
 
@@ -307,6 +316,9 @@ func (r *Runner) Measure(req MeasureRequest) (MeasureResult, error) {
 		"--flush-bytes", strconv.FormatInt(req.FlushBytes, 10),
 		"--monitor", req.Monitor,
 		"--device-index", strconv.Itoa(req.DeviceIndex),
+	}
+	if req.Ablate {
+		extra = append(extra, "--ablate")
 	}
 	return r.runJSON("measure", req, extra)
 }

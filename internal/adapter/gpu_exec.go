@@ -24,6 +24,7 @@ type cmdFlags struct {
 	source, cacheDir, timingMode, monitor, mode *string
 	samples, deviceIndex                        *int
 	flushBytes                                  *int64
+	ablate                                      *bool
 }
 
 func registerCmdFlags(fs *flag.FlagSet) cmdFlags {
@@ -36,6 +37,7 @@ func registerCmdFlags(fs *flag.FlagSet) cmdFlags {
 		flushBytes:  fs.Int64("flush-bytes", 256<<20, "L2 flush bytes"),
 		monitor:     fs.String("monitor", "noop", "GPU monitor backend"),
 		deviceIndex: fs.Int("device-index", 0, "GPU device index"),
+		ablate:      fs.Bool("ablate", false, "time a deliberately incomplete kernel: skip the reference, the check and the sanitizer"),
 	}
 }
 

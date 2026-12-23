@@ -1,5 +1,5 @@
 #!/bin/sh
-# package_release.sh - Build a self-contained offline Codex CLI release tarball
+# package_release.sh - Build a self-contained offline release tarball for coding agents
 # containing all 5 binaries, kb/, docs/, templates/, skills/, examples/, install.sh,
 # CODEX-START.md, MANIFEST.json, and SHA256SUMS. Pure POSIX sh, zero Python.
 
@@ -213,13 +213,20 @@ if [ "$VERIFY" -eq 1 ]; then
   tar -xzf "$OUT_DIR/$TARBALL" -C "$VERIFY_DIR/unpack"
   (
     cd "$VERIFY_DIR/unpack/$BUNDLE_NAME"
-    HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh >/dev/null
+    if HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh --client codex >/dev/null 2>&1; then
+      echo "error: install.sh registered an MCP server without an evaluation adapter" >&2
+      exit 1
+    fi
+    HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh --client codex --client other \
+      --adapter-spec examples/c_cpu_adapter/adapter-spec.json >/dev/null
   )
   KB_BIN="$VERIFY_HOME/.local/bin/kernel-agent-rsi"
   test -x "$KB_BIN"
   test -f "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/SKILL.md"
   test -d "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/references/kb"
   grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/codex/config.toml"
+  grep -q 'args = .*"--adapter-spec", ".*/c_cpu_adapter/adapter-spec.json"' "$VERIFY_DIR/codex/config.toml"
+  grep -q '"--adapter-spec"' "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"
 
   (
     cd "$VERIFY_DIR/empty-cwd"
@@ -243,5 +250,5 @@ if [ "$VERIFY" -eq 1 ]; then
       exit 1
     fi
   )
-  echo "verify ok: tarball checksum, install.sh, skill refs, config.toml, selftest, kb list ($KB_COUNT cards), kb search, MCP kb_search passed"
+  echo "verify ok: tarball checksum, install.sh, skill refs, config.toml with adapter, mcp.json, selftest, kb list ($KB_COUNT cards), kb search, MCP kb_search passed"
 fi

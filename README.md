@@ -4,8 +4,18 @@
 
 An evaluator-first, **Go + Rust (zero-CGO, zero-Python)** framework for agentic GPU kernel optimization with **three-layer provenance memory** and a **mechanical RSI-Lint loop** — designed so weaker/fast models (e.g. Flash-tier) cannot bypass verification, repeat dead-end ideas, or corrupt project memory.
 
+**It is not a coding agent.** Codex, Claude Code, Antigravity or any other agent writes the kernels. This project picks the direction, judges every kernel in the background, re-tests the winner and keeps the ledger:
+
+```bash
+kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec.json --cases 1,2,3 --max-submissions 40
+kernel-agent-rsi campaign run --agent codex --workspace ./work   # or: --agent claude, --agent custom -- <command>
+```
+
+The same five operations (`start`, `next`, `submit`, `result`, `finish`) are MCP tools and CLI commands. See [Agent Protocol](docs/agent-protocol.md).
+
 ```mermaid
 flowchart TB
+  A["External coding agent<br/>Codex · Claude Code · Antigravity · ..."]
   subgraph GO["Go Control Plane (kernel-agent-rsi, CGO_ENABLED=0)"]
     F["Tiered Funnel (internal/funnel)<br/>T0 Lint -> T1 Cached + EarlyStop -> T2 Fresh ABBA/BAAB"]
     Q["Single-GPU FIFO Queue (internal/queue)<br/>POSIX flock · max 1 RUNNING"]
@@ -13,6 +23,7 @@ flowchart TB
     R["RSI Loop (internal/rsi)<br/>enforcers ladder · dream staging · Gate outside $HOME · rollback"]
     AD["Pure-Go Adapters (internal/adapter)<br/>adapter-synthetic · adapter-cmd · GPU monitor"]
     MCP["stdio MCP Server (internal/mcp)"]
+    C["Campaign Service (internal/search)<br/>next · submit · result · finish · sealed ledger"]
   end
 
   subgraph RS["Rust Deterministic Core (karsi-verify, JSON-lines IPC)"]
@@ -26,7 +37,8 @@ flowchart TB
   GO <-->|"karsi-ipc/v1 (JSON-lines, zero CGO, pgid timeout)"| RS
   M -->|"mandatory write gate"| L
   R -->|"3-arm replay outside $HOME"| M
-  MCP --> F
+  A <-->|"five campaign operations"| MCP
+  MCP --> C --> F
   MCP --> M
   MCP --> Q
 ```
@@ -50,17 +62,17 @@ make test-race
 make check
 ```
 
-### Offline Release Bundle for Codex CLI
+### Offline Release Bundle for Coding Agents
 
 Prebuilt release tarballs (`linux-amd64`, `linux-arm64` static musl, `darwin-arm64`) bundle all 5 binaries plus `kb/`, `docs/`, `templates/`, `skills/kernel-agent-rsi/`, `examples/`, `install.sh`, and `CODEX-START.md`. After unpacking on an offline/intranet container:
 
 ```bash
 tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
 cd kernel-agent-rsi-<version>-linux-amd64
-./install.sh
+./install.sh --adapter-spec /path/to/adapter-spec.json
 ```
 
-See [docs/codex-bundle.md](docs/codex-bundle.md) for install flags, auto-discovered KB paths, and the first prompt to give Codex CLI.
+See [docs/codex-bundle.md](docs/codex-bundle.md) for the clients, the install flags, the first prompt and the settings for slow self-hosted models.
 
 ## Why Go + Rust (Zero Python) + 3-Layer Memory + RSI-Lint?
 
@@ -80,7 +92,6 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./target/release/karsi-verify leak-check .
 ./target/release/karsi-verify lint kernel examples/sparse_attention_demo/bad_kernel.txt
 ./target/release/karsi-verify lint memory note.md
-./target/release/karsi-verify lint ledger templates/EXPERIMENTS.tsv
 ./target/release/karsi-verify roofline --measured-us 1200 --flops 1e9 --bytes 4e6 --peak-gflops 1000 --bandwidth-gbps 1000
 
 # Go control plane

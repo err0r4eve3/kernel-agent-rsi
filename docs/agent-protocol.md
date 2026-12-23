@@ -1,41 +1,53 @@
-# Agent Protocol for Kernel Optimization
+# Agent Protocol
 
-These rules keep an autonomous coding agent fast, disciplined, and safe inside `kernel-agent-rsi`.
+Any coding agent can drive this project: Codex, Claude Code, Gemini CLI, Antigravity or your own. The agent reads and writes kernels. The engine selects parents, evaluates, re-tests and keeps the ledger.
 
-## 1. Roles & Ownership
+## Who does what
 
-- **Single writer rule**: one agent owns a given GPU, candidate source tree, and `EXPERIMENTS.tsv`. Do not spawn parallel subagents that fight over the same GPU or overwrite the same ledger.
-- **Human decides**: objective metric, compliance boundaries, evaluator relaxations, and final external submissions.
-- **Agent executes**: dedup check, single-variable edit, static preflight, isolated paired benchmark, hardened oracle, ledger update, and freeze package.
+| Task | Owner |
+|---|---|
+| Write, repair and restructure kernels | agent |
+| Suggest a parent and a direction, from the ledger and the closed directions | engine (`campaign_next`) |
+| Compile, check, time and judge | engine (`campaign_submit`, `campaign_result`) |
+| Re-test the winner with fresh inputs and close the campaign | engine (`campaign_finish`) |
+| Choose the baseline, adapter, cases and budget | whoever starts the campaign; locked from then on |
 
-## 2. Startup Recovery (Low Context)
+The agent needs no ledger, candidate list or status file for the engine's sake. A new session calls `campaign_next` and has everything.
 
-On session start or after compaction, read only:
-1. `AGENTS.md` (compliance and workflow boundaries)
-2. `NOTES.md` (<= 40 lines: active parent, in-flight jobs, banked components, next targets)
-3. `CANDIDATES.md` (keep >= 6 open/testing ideas)
+## Life of a submission
 
-Query `EXPERIMENTS.tsv` only by experiment ID or `kernel-agent-rsi closed-index`. Never dump full ledgers or generated kernel code into context.
+```mermaid
+stateDiagram-v2
+  [*] --> queued: campaign_submit copies and hashes the source
+  queued --> running: a worker outside the agent session takes the GPU
+  running --> done: verdict and diagnostic are in the ledger
+  running --> infra: the environment failed; not charged
+  running --> void: a sealed file changed, or it was cancelled; not charged
+```
 
-## 3. Single-Variable Experiment Loop
+- The evaluation does not depend on the agent or the MCP process. Both may exit.
+- The same source with the same purpose, parent and cases is evaluated once. `NOISY` results may be submitted again.
+- A result counts only if the adapter, its scripts, the baseline and the source copy have the same hashes before and after the evaluation.
+- When the submissions, the GPU seconds or the wall clock run out, new submissions are refused. The re-test still runs.
 
-1. **Deduplicate first**: run `kernel-agent-rsi closed-index EXPERIMENTS.tsv --case N --keyword <term> --closed-only` before writing code.
-2. **Check physical headroom**: run `kernel-agent-rsi byte-floor` or an ablation upper bound. Do not chase gains below the launch floor.
-3. **Edit one variable**: copy the explicit `--control` parent, make one isolated change, record the hypothesis (target case, mechanism, predicted effect) before running.
-4. **Static preflight**: run `kernel-agent-rsi preflight candidate.py --policy policy.json` before touching a GPU.
-5. **Isolated benchmark**: run `kernel-agent-rsi paired` in the background. Wait for completion notification — no `sleep` loops, no repeated polling.
-6. **Act on `VERDICT.md`**:
-   - `GAIN`: bank component; confirm the combined build directly against a fixed baseline (never sum individual percentages across runs).
-   - `REGRESSION` / `INCORRECT`: log one row, revert or discard.
-   - `INCONCLUSIVE`: record as undetected; do not claim a win and do not close the whole mechanism family. Increase pairs (e.g. 8 pairs for expected `< 2%` effects).
-   - `NOISY` / `CHECK_MEASUREMENT`: fix measurement setup first; do not draw performance conclusions.
-7. **Bounded Reflector loop**: on compile or correctness errors, feed only the concise error trace back and cap retries (e.g. 3 attempts) before switching strategy.
-8. **Log & checkpoint**: append one validated row to `EXPERIMENTS.tsv`, run `kernel-agent-rsi ledger-lint`, and update `NOTES.md` only when state changes.
+## Purposes
 
-## 4. What Not to Do
+| Purpose | Runs | Can win |
+|---|---|---|
+| `ablate` | compile and timing; wrong results are allowed | no; it gives the upper bound of a stage |
+| `quick` | one check and a short timing against the parent and the baseline | no |
+| `score` | lint, screening and the isolated paired benchmark | yes |
 
-- Do not load control and candidate kernels in the same timing process.
-- Do not infer gains from `INCONCLUSIVE` results or same-source A/A runs.
-- Do not accept a speedup faster than the physical byte floor without auditing for skipped reads.
-- Do not relax evaluator checks to turn a red verdict green.
-- Do not keep credentials, SSH passwords, or tokens inside prompts, logs, or committed files.
+## Without supervision
+
+`campaign run` starts the agent, waits for the session to end, and starts a new one until the budget is used up. Then it re-tests the best kernel and prints the report.
+
+```bash
+kernel-agent-rsi campaign run --agent codex --workspace ./work
+```
+
+`--agent claude` works the same way. Any other agent runs with `--agent custom -- <command> {prompt} {mcp_config}`. Arguments after `--` also reach Codex and Claude Code. Session logs and token counts are in `<campaign root>/<campaign>/sessions/`. Three sessions in a row without a submission stop the launcher (`--max-idle-sessions`).
+
+## Limits of the protection
+
+Sealing detects changed files. It does not stop an agent that runs as the same user and forges the ledger on purpose. Run the agent in its own sandbox when that matters.

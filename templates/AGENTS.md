@@ -1,30 +1,16 @@
-# Project Kernel-Optimization Guidelines
+# Kernel Optimization Guidelines
 
-Goal: achieve compliant, correct, and reproducible kernel speedups verified against an isolated Go + Rust evaluator (zero Python, zero CGO).
+Goal: correct kernels that are measurably faster than the baseline.
 
-## Startup Order
+- Work inside a campaign. Start every session with the `campaign_next` tool of the `kernel-agent-rsi` MCP server, or with `kernel-agent-rsi campaign next`. The `kernel-agent-rsi` skill explains the operations.
+- Submit complete source files with `campaign_submit`. Change one thing per submission and state the hypothesis.
+- Time an ablation before you rewrite a stage.
+- Report only the gain that `campaign_finish` returns.
+- Do not edit the evaluation adapter, its scripts, the baseline or the campaign directory (`.karsi-campaigns/`).
+- Do not relax a check or a tolerance. If a check looks wrong, tell the user and show the evidence.
+- One agent submits to a campaign.
 
-1. Read `NOTES.md` (active parent, in-flight jobs, banked components, next targets).
-2. Check `CANDIDATES.md` (keep >= 6 open ideas).
-3. Query priced history via `kernel-agent-rsi memory closed-index` / `mixed-effects` / `recall`.
+Fill in for this project:
 
-## Compliance Boundaries
-
-- Pass `karsi-verify lint kernel candidate.cu --policy policy.json` (or `kernel-agent-rsi screen`) before touching a GPU.
-- Always pass an explicit `--control` parent.
-- Never fabricate native signatures or cold flush counts (`CHECK_MEASUREMENT` fails closed).
-- Never relax correctness or measurement checks without explicit human approval.
-
-## Experiment Rules
-
-- One writer per GPU, source tree, and ledger (use `kernel-agent-rsi queue` with POSIX `flock` and optional host memory guard); never judge a host idle from GPU util = 0% alone.
-- Calibrate local timing proxies against >= 3 known target pairwise deltas before filtering, and measure the 4-way physical ceiling (native copy, MMA-only, full op, launch floor).
-- Profile bottleneck first via `kernel-agent-rsi profile --backend <ncu|nsys|mcprofiler|rocprofv3|custom> --arch-spec <spec.json>`.
-- Check compile impact radius cheaply with `kernel-agent-rsi screen --compile-only` and skip byte-identical final MIR/disassembly (`canonical no-op`) before timing.
-- One variable per candidate (never bundle two hypotheses); write the hypothesis before running and start `< 2%` micro-edits at `>= 8` pairs.
-- Check relative error ratio (`cand_err / ctrl_err`) alongside `atol` and test random indices whenever adding adjacent-token reuse.
-- Run `kernel-agent-rsi screen` in the background; read only `VERDICT.md` or summary JSON.
-- `INCONCLUSIVE` means undetected (not a win, does not close a mechanism family).
-- Verify combined builds directly against a fixed baseline; never sum single-step percentages.
-- Append one row per experiment to `EXPERIMENTS.tsv` (and run `karsi-verify lint ledger EXPERIMENTS.tsv`) or archive via `--memory-root`.
-- Run `kernel-agent-rsi leak-check .` before committing.
+- Build and test entry points:
+- Constraints the evaluator cannot check:

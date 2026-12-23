@@ -1,76 +1,43 @@
 ---
 name: kernel-agent-rsi
-description: Evaluator-first workflow for agentic GPU kernel optimization. Use when running single-variable kernel experiments, setting up process-isolated paired cold benchmarks, profiling with ncu/nsys/mcprofiler/rocprofv3, auditing correctness checks with mutants, checking physical byte floors, or hardening an evaluation harness.
+description: Optimize a GPU kernel in a measured campaign. Use when asked to make a CUDA, HIP, MACA or Triton kernel faster, to continue a kernel campaign, or to judge whether a kernel change is a real gain. The engine picks parents, checks correctness, times kernels and keeps the ledger; you write the kernels.
 ---
 
-# kernel-agent-rsi
+# Kernel optimization campaigns
 
-Deliver verified, compliant kernel speedups through a Go + Rust (zero-CGO, zero-Python) harness combining a fast single-variable funnel, official profiler bottleneck diagnosis, 3-layer provenance memory, and monotonic evaluator hardening.
+You write kernels. The engine judges them and remembers every result. Only numbers from the engine count.
 
-## Startup
+## Five operations
 
-Read only:
-- `AGENTS.md` (compliance boundaries and command entrypoints)
-- `NOTES.md` (<= 40 lines: active parent, in-flight jobs, banked components, next targets)
-- `CANDIDATES.md` (keep >= 6 open ideas)
+Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|result|finish` does the same in a shell.
 
-Query past truth via `kernel-agent-rsi memory closed-index`, `kernel-agent-rsi memory mixed-effects`, or `kernel-agent-rsi memory recall` (never dump the entire ledger or full generated code into context).
+1. `campaign_start` locks the baseline, the adapter, the cases and the budget. Skip it when a campaign is active.
+2. `campaign_next` returns the parent source, a suggested direction, statistics of the real inputs, failed directions, recent results and the budget. Call it at the start of every session: it replaces notes and ledgers of your own.
+3. `campaign_submit` takes a complete source file, its parent and a purpose, and returns at once:
+   - `ablate`: time the kernel with one stage removed. The time saved is the most that stage can give. Do this before a large rewrite.
+   - `quick`: short check and timing against the parent and the baseline.
+   - `score`: full judgement. Only a scored kernel can win.
+4. `campaign_result` waits up to 25 seconds. Call it again while the state is `queued` or `running`.
+5. `campaign_finish` re-tests the best kernel with fresh inputs and closes the campaign. Report this gain and no other.
 
-## Experiment Loop
+## How to work
 
-1. **Day-0 calibration & ceiling decomposition**:
-   - Calibrate any local timing proxy against >= 3 known target pairwise deltas before filtering; drop proxies that invert order.
-   - Measure 4 anchors: native DRAM copy, MMA-only staged once, full operator latency, and single-CTA launch floor.
-2. **Deduplicate, check mixed effects & bound upside**:
-   - `kernel-agent-rsi memory closed-index --root .karsi-memory --case N --keyword <term> --closed-only`
-   - `kernel-agent-rsi memory mixed-effects --root .karsi-memory`
-   - Run phase ablation to bound upside before writing a new structural kernel; sweep knobs with a single-source sweeper first.
-3. **Profile bottleneck first**:
-   - `kernel-agent-rsi profile --backend <ncu|nsys|mcprofiler|rocprofv3|custom> --arch-spec <spec.json> [--parse-file <report>] --memory-root .karsi-memory`
-   - Respect `coverage: "partial_upper_bound"` warnings and `mcprofiler_fixed_window_total_cycles` (never treat fixed-window `Total Cycles` as kernel duration).
-4. **One variable (never bundle two hypotheses)**: copy the explicit `--control` parent, make one change, record hypothesis and predicted effect. Use `>= 8` pairs directly for expected gains `< 2%`.
-5. **Static preflight, MIR no-op gate & impact radius**:
-   - `kernel-agent-rsi lint kernel candidate.cu` (or `karsi-verify lint kernel candidate.cu --policy policy.json`)
-   - `kernel-agent-rsi screen --compile-only --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec <spec.json>`
-   - Stop before touching the GPU if the final MIR/disassembly normalizes to a byte-identical instruction sequence (`canonical no-op`).
-5. **Tiered isolated screen**:
-   - `kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec <spec.json> --cache-file .karsi-cache.json --memory-root .karsi-memory [--allow-identical-cases N] [--fwer-comparisons M]`
-   - Single-GPU serialized jobs use `kernel-agent-rsi queue enqueue/tick/drain/status`.
-6. **Act on `VERDICT.md`**:
-   - `GAIN`: bank component; re-measure the combined build directly against a fixed baseline (never sum single-step gains).
-   - `REGRESSION` / `INCORRECT`: archive one episode and revert.
-   - `INCONCLUSIVE`: undetected (not a win, never closes a mechanism family).
-   - `NOISY` / `CHECK_MEASUREMENT`: fix the measurement setup (missing native signature, cold flush proof, GPU util) before drawing conclusions.
-7. **Memory & RSI loop**:
-   - Keep raw experiment/profile truth in L2 `episodes/`, write derived tips via `memory note` (gated by Rust `memlint`), keep L0 `index.md` compact (`memory l0`).
-   - Run `rsi dream` -> `rsi gate` (outside `$HOME` with `no_memory` control arm) -> `rsi apply` / `rsi rollback`.
-8. **Autonomous search, KB, diagnostics & RLVR export (v0.5)**:
-   - Search hardware/Kernel-Zoo guidance via `kernel-agent-rsi kb search --dir kb --query "..."`.
-   - Parse compiler spills and sanitizer hazards via `diag ptxas` / `diag sanitizer` and rank model bottlenecks via `bench amdahl`.
-   - Run `optimize --strategy map-elites` (with Bounded Reflector) + `autotune` for decoupled parameter sweeps.
-   - Export redacted RLVR/GRPO trajectories (preserving anti-hack negatives) via `memory export-rlvr`.
-9. **Slow self-hosted LLM & FlashMLA/DSA loop (v0.6–v0.9)**:
-   - Check analytical regime/headroom/waves/split-KV via `bench attention-roofline --file workload.json --arch-spec arch.json`.
-   - Lint 64-lane wavefront portability (`KP11–KP14`) with `target_warp_size: 64` in policy JSON.
-   - Build single-turn context via `brief` (<= 3.6 KB) or MCP `context_pack`, apply minimal edits via `patch` / MCP `apply_patch`, compress compiler stderr via `diag compiler`, compare register/smem/spill deltas via `diag resource-diff`, and classify correctness bugs via `diag numerical` (MCP: `diag_resource_diff`, `diag_numerical`).
-   - Launch `optimize --config examples/flash_mla_playbook/optimize-config.slow-llm.json --stream --chunk-timeout 180s --disable-thinking-on-repair --enable-crossover --devices 0 --prefetch 1 --batch-size 2 --enable-auto-router` (uses APC prefix caching, non-blind repair error windows, IDW surrogate autotune, zero-LLM orthogonal crossover, per-case specialist banking, and C11/C++17 `dispatch_router.h` emission).
+- Copy the parent source, then change one thing. State the hypothesis and the family when you submit.
+- Choose the stage by its share of the time: read the baseline profile and the input statistics first.
+- The suggested direction is a hint. Build on any earlier candidate if you have a better reason.
+- After a compile or check error, read `diagnostic`, fix that error and submit again. After three failed repairs, change the approach.
+- `REFUTED_ON_OTHER_PARENT` may work on the current parent. `CLOSED_REFUTED` failed on this one.
+- `NOISY` and `INCONCLUSIVE` are neither a gain nor a failure. Look for a larger effect.
+- When local edits stop paying, change the structure: data layout, work split, fusion, memory traffic.
+- `kb_search` and `kb_get` hold hardware limits and known patterns, `hw_get` the device data, and `profile_analyze` reads profiler reports.
 
-## Hard Rules
+## Limits
 
-- One writer owns a given GPU, source tree, and ledger.
-- Never load control and candidate modules in the same timing process.
-- Never fabricate native signatures or cold `pre_call_flushes` (missing measurements must fail closed as `CHECK_MEASUREMENT`).
-- Never relax evaluator thresholds or skip checks without explicit human approval.
-- Run `karsi-verify selftest` and `kernel-agent-rsi leak-check .` before committing.
+- Leave the adapter, the baseline and the campaign directory alone. The engine seals them and voids results when they change.
+- Never special-case the test inputs, cache results between calls, or write timing code into a kernel.
+- `infra` and `void` results are not your kernel's fault and cost no budget. Read `reason`; ask the user if it repeats.
+- Only one agent submits to a campaign. A helper agent may read and write one report file, and submits nothing.
 
-## Offline Bundle & Knowledge Base
+## Read when needed
 
-When installed from a release `.tar.gz` bundle (via `./install.sh`), all binaries, KB cards, docs, templates, and examples live under `$KARSI_HOME` (default `~/.local/share/kernel-agent-rsi`):
-
-- **Auto-discovered KB**: `kernel-agent-rsi kb list|search`, `brief`, `optimize`, and MCP tools (`kb_search`, `context_pack`) automatically discover `kb/` from `--kb-dir`, `$KARSI_KB_DIR`, `./kb`, or bundle-relative `<exe>/../kb`.
-- **Bundled References**: this skill's `references/` directory symlinks directly to:
-  - `references/kb/` — read-only optimization & hardware cards (MACA/C600, warp64, FlashMLA Split-KV/LSE, CSA/HCA, Kernel Zoo)
-  - `references/docs/` — `campaign-lessons-flash-c600.md`, `evaluator-hardening.md`, `relay.md`, `agent-protocol.md`, `architecture.md`, `uq-pruning.md`
-  - `references/templates/` — `AGENTS.md`, `CANDIDATES.md`, `NOTES.md`, `EXPERIMENTS.tsv`, `policy.json`
-  - `references/examples/` — `cuda_adapter`, `maca_adapter`, `flash_mla_playbook`, `profilers`, `c_cpu_adapter`
-  - `references/CODEX-START.md` — quickstart checklist for Codex CLI in offline/intranet containers
+After `install.sh`, `references/` holds `docs/campaign-lessons-flash-c600.md` (field lessons), `docs/evaluator-hardening.md` (how measurements fail), `examples/` (adapters for CUDA, MACA, C and Triton) and `kb/`.

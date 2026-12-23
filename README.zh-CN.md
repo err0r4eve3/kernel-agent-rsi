@@ -4,6 +4,15 @@
 
 面向 Agent 驱动 GPU 算子优化的 **Go + Rust（零 CGO、零 Python）评测底座**，内置**三层可溯源记忆**与 **RSI-Lint 机械闭环**——重点解决弱/快模型（如 Flash 级）容易绕过纯文字规则、反复重测基线和污染记忆的问题。
 
+**本项目不是编码代理。** 内核由 Codex、Claude Code、Antigravity 或其他代理编写；本项目选方向、在后台评测每个内核、复测冠军并记账：
+
+```bash
+kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec.json --cases 1,2,3 --max-submissions 40
+kernel-agent-rsi campaign run --agent codex --workspace ./work   # 也可以用 --agent claude 或 --agent custom -- <命令>
+```
+
+`start`、`next`、`submit`、`result`、`finish` 这 5 个操作同时是 MCP 工具和命令行命令，说明见 [Agent Protocol](docs/agent-protocol.md)。
+
 ## 核心架构（单真值，零 Python / 零 CGO）
 
 - **Rust 确定性核心（`crates/karsi-core` → `karsi-verify`）**：通过 `karsi-ipc/v1` JSON-lines IPC 提供 7 态判决引擎（含可选 Bonferroni FWER 多重检验缩放）与 `regrade_diff`、双向 Variant Zoo 数值核验（分位数误差、cosine+范数比、KL、字节下限与 Roofline）、纯 Rust UQ 原语（CRC、Betting E-Process、`ShapeEarlyStopper`、`ShapeRouter`）、原生仓库泄漏扫描（`leak-check`）以及词法级统一机械 Linter（内核预检 `KP01–KP08`、记忆写入门 `ML01–ML10`、台账校验 `LL01–LL05`、确定性密钥脱敏 `redact_secrets`）。
@@ -47,17 +56,17 @@ make test-race
 make check
 ```
 
-### 离线发布包与 Codex CLI 一键接入
+### 离线安装包与编码代理接入
 
 GitHub Release 压缩包（`linux-amd64` / `linux-arm64` musl 静态链接、`darwin-arm64`）已打包全部 5 个二进制、`kb/` 知识库、`docs/` 经验文档、`templates/` 模板、`skills/kernel-agent-rsi/`、`examples/` 适配器示例、`install.sh` 与 `CODEX-START.md`。解压后直接运行：
 
 ```bash
 tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
 cd kernel-agent-rsi-<version>-linux-amd64
-./install.sh
+./install.sh --adapter-spec /path/to/adapter-spec.json
 ```
 
-详见 [docs/codex-bundle.md](docs/codex-bundle.md)（含知识库自动发现、Codex MCP 挂载与首条开跑指令）。
+客户端、安装参数、首条指令和慢模型设置见 [docs/codex-bundle.md](docs/codex-bundle.md)。
 
 ## 真实 GPU 与官方 Profiler 接入（零 Python）
 

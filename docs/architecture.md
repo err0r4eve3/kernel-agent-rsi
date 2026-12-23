@@ -25,6 +25,38 @@ L4: cmd/kernel-agent-rsi, cmd/karsi-ctl, cmd/karsi-relay, cmd/karsi-rsi
 | LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口：方言、400 剥离、复读熔断、并发信号量与退避重试 |
 | 资源调度 | `internal/scheduler` | 统一 GPU/Profile/LLM 准入、槽位排他锁、自动 `probe.Registry.Preflight` 与作业收据落库 |
 
+## 战役服务：外部编码代理的入口
+
+代理负责写内核；引擎负责选方向、评测、复测和记账。代理侧的说明见 [agent-protocol.md](agent-protocol.md)。
+
+```mermaid
+flowchart LR
+  AG["编码代理<br/>Codex · Claude Code · 其他"] -->|MCP 或 CLI| OP["5 个战役操作<br/>internal/tools"]
+  RUN["启动器<br/>campaign run"] -->|会话结束就换新会话| AG
+  OP --> SV["CampaignService<br/>internal/search"]
+  SV --> LG["账本与封存<br/>internal/campaign · internal/store"]
+  LG -->|排队作业| Q["internal/queue"]
+  Q -->|独立进程| W["campaign worker"]
+  W --> F["漏斗与诊断<br/>internal/funnel · internal/adapter"]
+  W -->|结论| LG
+```
+
+- 服务没有常驻进程。每次调用都从战役根目录读状态，所以任何进程都能接着跑。
+- worker 按开始时锁定的设置重建评测器，与 `optimize` 走同一个 `judgeCandidate`。
+- `internal/tools` 只定义参数和 `CampaignOps` 接口，实现由 `internal/search` 提供，依赖方向保持 L0→L4。
+- `internal/orchestrate` 和 `openai` proposer 已冻结：只修缺陷，去留由外部代理与内层循环的对照数据决定。
+
+战役根目录默认是 `.karsi-campaigns`，用 `KARSI_CAMPAIGN_ROOT` 或 `--root` 改：
+
+| 路径 | 内容 |
+|---|---|
+| `campaigns.db` | 设置、预算、提交、封存哈希、结论 |
+| `<战役>/sources/` | 每个提交的只读副本，文件名是内容哈希 |
+| `<战役>/state.json`、`eval/`、`queue/` | 搜索状态、评测产物、作业日志 |
+| `<战役>/workloads.json`、`report.json` | 真实输入统计、最终报告 |
+| `<战役>/sessions/` | 启动器的会话日志与 token 用量 |
+| `memory/` | 各战役共用的经验库 |
+
 ## 扩展新功能规则
 
 1. 新增探针：实现 `internal/probe.Probe` 接口并注册到 `probe.Registry`，禁止在其他包直调 SMI 或直读 `/proc/meminfo`。

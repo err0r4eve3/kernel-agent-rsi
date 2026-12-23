@@ -132,20 +132,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > release-notes.md <<'EOF'
-          ## Offline Codex CLI Bundle
+          ## Offline Bundle for Coding Agents
 
           Each tarball is self-contained (zero Python, zero CGO, static musl binaries on Linux) and includes:
           - 5 binaries: `kernel-agent-rsi`, `karsi-verify`, `karsi-ctl`, `karsi-relay`, `karsi-rsi`
-          - Full read-only knowledge base (`kb/`), campaign & hardening docs (`docs/`), starter templates (`templates/`), Codex skill (`skills/kernel-agent-rsi/`), and adapter examples (`examples/`)
+          - Full read-only knowledge base (`kb/`), campaign & hardening docs (`docs/`), starter templates (`templates/`), agent skill (`skills/kernel-agent-rsi/`), and adapter examples (`examples/`)
           - One-shot POSIX installer `install.sh` and quickstart guide `CODEX-START.md`
 
           ### Quick Install (Offline / Intranet Container)
           ```bash
           tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
           cd kernel-agent-rsi-<version>-linux-amd64
-          ./install.sh
+          ./install.sh --adapter-spec /path/to/adapter-spec.json
           ```
-          See `CODEX-START.md` inside the tarball (or `docs/codex-bundle.md`) for the first prompt to give Codex CLI.
+          See `CODEX-START.md` inside the tarball (or `docs/codex-bundle.md`) for the supported clients and the first prompt.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/*.tar.gz release-assets/*.tar.gz.sha256 release-assets/SHA256SUMS.txt --clobber

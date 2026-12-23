@@ -1,5 +1,5 @@
 #!/bin/sh
-# install_codex_bundle.sh - Install a kernel-agent-rsi offline release bundle for Codex CLI.
+# install_codex_bundle.sh - Install a kernel-agent-rsi offline release bundle for coding agents (Codex, Claude Code and others).
 # Pure POSIX sh, zero Python. Safe to re-run idempotently.
 
 set -eu
@@ -9,10 +9,14 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PREFIX="${HOME}/.local/share/kernel-agent-rsi"
 BIN_DIR="${HOME}/.local/bin"
 CODEX_HOME_DIR="${CODEX_HOME:-${HOME}/.codex}"
+CLAUDE_HOME_DIR="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}"
 SKILLS_DIR="${HOME}/.agents/skills"
 PROJECT_DIR=""
 IN_PLACE=0
 INSTALL_MCP=1
+CLIENTS=""
+ADAPTER_SPEC=""
+ADAPTER_LATER=0
 INSTALL_SKILL=1
 SKIP_VERIFY=0
 PREFIX_SET=0
@@ -22,17 +26,24 @@ usage() {
 Usage: ./install.sh [options]
 
 Install kernel-agent-rsi binaries, knowledge base (kb/), docs, templates,
-examples, Codex Skill, and Codex MCP configuration from an unpacked bundle.
+examples, the agent skill, and the MCP server from an unpacked bundle.
+
+Name the evaluation adapter, because without one no kernel can be measured:
+  --adapter-spec <file>  Adapter spec that compiles, checks and times your kernels
+  --adapter-later        Install without one; the agent then passes adapter_spec to campaign_start
 
 Options:
+  --client <name>      codex, claude or other; repeat it for several
+                       (default: codex, and claude when its command exists)
   --prefix <dir>       Install root (default: $HOME/.local/share/kernel-agent-rsi)
   --bin-dir <dir>      Directory for CLI symlinks (default: $HOME/.local/bin)
   --codex-home <dir>   Codex config directory (default: ${CODEX_HOME:-$HOME/.codex})
-  --skills-dir <dir>   Global skills directory (default: $HOME/.agents/skills)
-  --project-dir <dir>  Also install the skill into <dir>/.agents/skills/kernel-agent-rsi
+  --skills-dir <dir>   Skills directory of Codex and others (default: $HOME/.agents/skills);
+                       Claude Code uses ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills
+  --project-dir <dir>  Also install the skill into this project (.agents/skills, .claude/skills)
   --in-place           Use the unpacked directory directly without copying
-  --no-mcp             Skip Codex MCP server registration
-  --no-skill           Skip Codex skill installation
+  --no-mcp             Skip MCP server registration
+  --no-skill           Skip skill installation
   --skip-verify        Skip post-install selftest and KB auto-discovery check
   -h, --help           Show this help
 EOF
@@ -61,6 +72,21 @@ while [ "$#" -gt 0 ]; do
       PROJECT_DIR="$2"
       shift 2
       ;;
+    --client)
+      case "$2" in
+        codex|claude|other) CLIENTS="$CLIENTS $2" ;;
+        *) echo "error: --client must be codex, claude or other, not $2" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    --adapter-spec)
+      ADAPTER_SPEC="$2"
+      shift 2
+      ;;
+    --adapter-later)
+      ADAPTER_LATER=1
+      shift
+      ;;
     --in-place)
       IN_PLACE=1
       shift
@@ -88,6 +114,32 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -z "$CLIENTS" ]; then
+  CLIENTS="codex"
+  if command -v claude >/dev/null 2>&1; then
+    CLIENTS="codex claude"
+  fi
+fi
+case " $CLIENTS " in
+  *" claude "*)
+    if [ "$INSTALL_MCP" -eq 1 ] && ! command -v claude >/dev/null 2>&1; then
+      echo "error: --client claude needs the claude command on PATH" >&2
+      exit 1
+    fi
+    ;;
+esac
+if [ -n "$ADAPTER_SPEC" ]; then
+  if [ ! -f "$ADAPTER_SPEC" ]; then
+    echo "error: adapter spec not found: $ADAPTER_SPEC" >&2
+    exit 1
+  fi
+  ADAPTER_SPEC=$(CDPATH= cd -- "$(dirname -- "$ADAPTER_SPEC")" && pwd)/$(basename -- "$ADAPTER_SPEC")
+elif [ "$INSTALL_MCP" -eq 1 ] && [ "$ADAPTER_LATER" -eq 0 ]; then
+  echo "error: name the evaluation adapter with --adapter-spec <file>, or pass --adapter-later" >&2
+  echo "       examples: $SCRIPT_DIR/examples/{cuda,maca,c_cpu,flashinfer_trace}_adapter" >&2
+  exit 2
+fi
 
 for req in "$SCRIPT_DIR/bin/kernel-agent-rsi" "$SCRIPT_DIR/bin/karsi-verify" "$SCRIPT_DIR/kb"; do
   if [ ! -e "$req" ]; then
@@ -157,14 +209,24 @@ install_skill_to() {
 }
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
-  install_skill_to "$SKILLS_DIR"
+  for client in $CLIENTS; do
+    case "$client" in
+      claude) install_skill_to "$CLAUDE_HOME_DIR/skills" ;;
+      *) install_skill_to "$SKILLS_DIR" ;;
+    esac
+  done
   if [ -n "$PROJECT_DIR" ]; then
     if [ ! -d "$PROJECT_DIR" ]; then
       echo "error: --project-dir does not exist: $PROJECT_DIR" >&2
       exit 1
     fi
     PROJECT_ABS=$(CDPATH= cd -- "$PROJECT_DIR" && pwd)
-    install_skill_to "$PROJECT_ABS/.agents/skills"
+    for client in $CLIENTS; do
+      case "$client" in
+        claude) install_skill_to "$PROJECT_ABS/.claude/skills" ;;
+        *) install_skill_to "$PROJECT_ABS/.agents/skills" ;;
+      esac
+    done
   fi
 fi
 
@@ -172,55 +234,88 @@ toml_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-write_mcp_toml_fallback() {
+SERVER_BIN="$INSTALL_ROOT/bin/kernel-agent-rsi"
+
+# Every client starts the same server: "$SERVER_BIN" "$@" with the three variables below.
+set -- mcp --kb-dir "$INSTALL_ROOT/kb"
+if [ -n "$ADAPTER_SPEC" ]; then
+  set -- "$@" --adapter-spec "$ADAPTER_SPEC"
+fi
+
+quoted_args() {
+  sep=""
+  for arg in "$@"; do
+    printf '%s"%s"' "$sep" "$(toml_escape "$arg")"
+    sep=", "
+  done
+}
+
+write_codex_toml() {
   cfg_dir="$1"
+  shift
   cfg_file="$cfg_dir/config.toml"
   mkdir -p "$cfg_dir"
   tmp_cfg=$(mktemp "${TMPDIR:-/tmp}/karsi-codex-cfg-XXXXXX")
   if [ -f "$cfg_file" ]; then
     cp "$cfg_file" "$cfg_file.bak.karsi"
     awk '
-      /^\[mcp_servers\.kernel-agent-rsi(\.env)?\][[:space:]]*$/ { skip = 1; next }
+      /^\[mcp_servers\.kernel-agent-rsi(\.[^]]*)?\][[:space:]]*$/ { skip = 1; next }
       /^\[/ { skip = 0 }
       !skip { print }
     ' "$cfg_file" > "$tmp_cfg"
   fi
-  esc_cmd=$(toml_escape "$INSTALL_ROOT/bin/kernel-agent-rsi")
-  esc_home=$(toml_escape "$INSTALL_ROOT")
-  esc_kb=$(toml_escape "$INSTALL_ROOT/kb")
-  esc_verify=$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")
   if [ -s "$tmp_cfg" ]; then
     printf '\n' >> "$tmp_cfg"
   fi
   cat >> "$tmp_cfg" <<EOF
 [mcp_servers.kernel-agent-rsi]
-command = "$esc_cmd"
-args = ["mcp", "--kb-dir", "$esc_kb"]
+command = "$(toml_escape "$SERVER_BIN")"
+args = [$(quoted_args "$@")]
+tool_timeout_sec = 120
 
 [mcp_servers.kernel-agent-rsi.env]
-KARSI_HOME = "$esc_home"
-KARSI_KB_DIR = "$esc_kb"
-KARSI_VERIFY_BIN = "$esc_verify"
+KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"
+KARSI_KB_DIR = "$(toml_escape "$INSTALL_ROOT/kb")"
+KARSI_VERIFY_BIN = "$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")"
 EOF
   mv "$tmp_cfg" "$cfg_file"
-  echo "mcp configured via TOML: $cfg_file"
+  echo "codex: MCP server written to $cfg_file"
 }
 
 if [ "$INSTALL_MCP" -eq 1 ]; then
-  if command -v codex >/dev/null 2>&1; then
-    CODEX_HOME="$CODEX_HOME_DIR" codex mcp remove kernel-agent-rsi >/dev/null 2>&1 || true
-    if CODEX_HOME="$CODEX_HOME_DIR" codex mcp add kernel-agent-rsi \
-      --env "KARSI_HOME=$INSTALL_ROOT" \
-      --env "KARSI_KB_DIR=$INSTALL_ROOT/kb" \
-      --env "KARSI_VERIFY_BIN=$INSTALL_ROOT/bin/karsi-verify" \
-      -- "$INSTALL_ROOT/bin/kernel-agent-rsi" mcp --kb-dir "$INSTALL_ROOT/kb" >/dev/null 2>&1; then
-      echo "mcp registered via codex CLI: kernel-agent-rsi (CODEX_HOME=$CODEX_HOME_DIR)"
-    else
-      write_mcp_toml_fallback "$CODEX_HOME_DIR"
-    fi
-  else
-    write_mcp_toml_fallback "$CODEX_HOME_DIR"
-  fi
+  # For clients without a command of their own: the common mcpServers format.
+  cat > "$INSTALL_ROOT/mcp.json" <<EOF
+{
+  "mcpServers": {
+    "kernel-agent-rsi": {
+      "command": "$(toml_escape "$SERVER_BIN")",
+      "args": [$(quoted_args "$@")],
+      "env": {
+        "KARSI_HOME": "$(toml_escape "$INSTALL_ROOT")",
+        "KARSI_KB_DIR": "$(toml_escape "$INSTALL_ROOT/kb")",
+        "KARSI_VERIFY_BIN": "$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")"
+      }
+    }
+  }
+}
+EOF
+  for client in $CLIENTS; do
+    case "$client" in
+      codex)
+        write_codex_toml "$CODEX_HOME_DIR" "$@"
+        ;;
+      claude)
+        claude mcp remove --scope user kernel-agent-rsi >/dev/null 2>&1 || true
+        claude mcp add --scope user kernel-agent-rsi \
+          -e "KARSI_HOME=$INSTALL_ROOT" -e "KARSI_KB_DIR=$INSTALL_ROOT/kb" -e "KARSI_VERIFY_BIN=$INSTALL_ROOT/bin/karsi-verify" \
+          -- "$SERVER_BIN" "$@" >/dev/null
+        echo "claude: MCP server registered for this user"
+        ;;
+      other)
+        echo "other clients: add the server from $INSTALL_ROOT/mcp.json to the client's MCP settings"
+        ;;
+    esac
+  done
 fi
 
 if [ "$SKIP_VERIFY" -eq 0 ]; then
@@ -247,7 +342,12 @@ echo "kernel-agent-rsi installed:"
 echo "  root:       $INSTALL_ROOT"
 echo "  bin dir:    $BIN_DIR"
 echo "  kb dir:     $INSTALL_ROOT/kb"
-echo "  codex home: $CODEX_HOME_DIR"
+echo "  clients:   $CLIENTS"
+if [ -n "$ADAPTER_SPEC" ]; then
+  echo "  adapter:    $ADAPTER_SPEC"
+else
+  echo "  adapter:    none yet; pass adapter_spec to campaign_start"
+fi
 if [ -f "$INSTALL_ROOT/CODEX-START.md" ]; then
   echo "  quickstart: $INSTALL_ROOT/CODEX-START.md"
 fi

@@ -1,65 +1,85 @@
-# kernel-agent-rsi 离线发布包（Codex CLI 开箱即用）
+# 离线安装包：接入 Codex、Claude Code 和其他编码代理
 
-本压缩包专为内网隔离容器（无外网、无 Docker、无 Go/Rust 工具链）设计：解压后运行一次 `./install.sh`，即可把全部静态二进制、知识库、经验文档、模板、Skill 和 MCP 服务挂载到 Codex CLI。
+压缩包面向没有外网、Docker 和编译工具链的容器。编码代理负责写内核，本项目负责选方向、评测、复测和记账。
 
-## 压缩包内容
-
-| 路径 | 内容 |
-|---|---|
-| `bin/` | 5 个静态二进制：`kernel-agent-rsi`、`karsi-verify`、`karsi-ctl`、`karsi-relay`、`karsi-rsi`（零 Python、零 CGO；Linux 为 musl 静态链接） |
-| `kb/` | 全量只读知识库卡（19+ 张：MACA/C600、warp64、FlashMLA Split-KV/LSE、CSA/HCA、反作弊、Kernel Zoo） |
-| `docs/` | 完整经验文档（`campaign-lessons-flash-c600.md`、`evaluator-hardening.md`、`relay.md`、`agent-protocol.md`、`architecture.md`、`uq-pruning.md`、`decisions.md`） |
-| `templates/` | 战役启动模板（`AGENTS.md`、`CANDIDATES.md`、`NOTES.md`、`EXPERIMENTS.tsv`、`policy.json`） |
-| `skills/kernel-agent-rsi/` | Codex Skill，安装时自动在 `references/` 下挂载 `kb/`、`docs/`、`templates/`、`examples/` 与本手册 |
-| `examples/` | 真实适配器与 playbook 模板（`maca_adapter`、`cuda_adapter`、`flash_mla_playbook`、`profilers`、`c_cpu_adapter`、`adapters`） |
-| `install.sh` | 纯 POSIX `sh` 一键安装脚本（装二进制 + 装 Skill + 注册 Codex MCP + 离线自检） |
-| `MANIFEST.json` / `SHA256SUMS` | 版本、平台、知识库卡片清单与文件校验和 |
-
-## 一键安装
+## 安装
 
 ```bash
 tar -xzf kernel-agent-rsi-<ver>-linux-amd64.tar.gz
 cd kernel-agent-rsi-<ver>-linux-amd64
-./install.sh
+./install.sh --adapter-spec /path/to/adapter-spec.json
 ```
 
-常用参数：
+适配器告诉引擎怎样编译、校验和计时你的内核，所以安装时必须指定。还没有适配器时，先照 `examples/` 里的样例写一份：CUDA 用 `cuda_adapter`，MACA 用 `maca_adapter`，Triton 用 `flashinfer_trace_adapter`，C 用 `c_cpu_adapter`。也可以传 `--adapter-later`，之后由代理在 `campaign_start` 里给出 `adapter_spec`。
 
-- `./install.sh --in-place`：不拷贝，直接从当前解压目录挂载二进制、知识库、Skill 和 MCP
-- `./install.sh --prefix "$HOME/opt/karsi"`：自定义安装目录（默认 `$HOME/.local/share/kernel-agent-rsi`）
-- `./install.sh --project-dir /path/to/kernel-repo`：额外把 Skill 安装到项目 `.agents/skills/kernel-agent-rsi`
-- `./install.sh --no-mcp` / `--no-skill` / `--skip-verify`：按需跳过对应步骤
+| 参数 | 作用 |
+|---|---|
+| `--client codex`、`claude`、`other` | 选择客户端，可重复。默认装 Codex；存在 `claude` 命令时也装 Claude Code |
+| `--project-dir <目录>` | 把 skill 也装进这个项目 |
+| `--in-place` | 直接使用解压目录，不拷贝 |
+| `--prefix <目录>` | 安装目录，默认 `~/.local/share/kernel-agent-rsi` |
+| `--no-mcp`、`--no-skill`、`--skip-verify` | 跳过对应步骤 |
 
-安装脚本会自动：
-1. 把 5 个二进制链接到 `$HOME/.local/bin`（若不在 `PATH`，会在结尾打印 `export PATH=...` 提示）；
-2. 把 Skill 安装到 `$HOME/.agents/skills/kernel-agent-rsi`，并在 `references/` 下挂好 `kb/`、`docs/`、`templates/`、`examples/`；
-3. 注册 Codex MCP 服务器 `kernel-agent-rsi`（优先调 `codex mcp add`，没有 `codex` 命令则幂等写入 `${CODEX_HOME:-$HOME/.codex}/config.toml` 并备份原文件）；
-4. 脱离源码和包目录执行 `selftest` 与 `kb list`，验证离线知识库自动发现生效。
+各客户端的接入位置：
 
-## 发给 Codex CLI 的第一条开跑指令
+| 客户端 | MCP | skill |
+|---|---|---|
+| Codex | `~/.codex/config.toml`，改前备份为 `config.toml.bak.karsi` | `~/.agents/skills/` |
+| Claude Code | 用户级，由 `claude mcp add` 写入 | `~/.claude/skills/` |
+| Antigravity、Gemini CLI 等 | 把 `~/.local/share/kernel-agent-rsi/mcp.json` 的内容加进客户端的 MCP 设置 | `~/.agents/skills/`，客户端不读这个目录时手工拷贝 |
 
-安装完成后，在你的算子仓库里直接把下面这段话发给 Codex CLI：
+## 开始一场战役
 
-```text
-请先使用 kernel-agent-rsi skill 和 MCP 工具完成初始化：
-1. 运行 `kernel-agent-rsi selftest`、`kernel-agent-rsi kb list` 和 `kernel-agent-rsi probe --host` 检查环境。
-2. 用 `kb_search` 或 `kernel-agent-rsi kb search --query "maca warp64 split-kv"` 查阅相关优化与硬件约束卡片，必要时读 skill 的 `references/docs/campaign-lessons-flash-c600.md`。
-3. 检查当前算子仓库的构建、正确性校验与测速入口，参考 `references/examples/`（MACA 用 `maca_adapter`，CUDA 用 `cuda_adapter`）生成本项目的 `adapter-spec.json`，不要编造硬件参数或放宽容差。
-4. 先把当前基线按单变量漏斗跑通一次 `screen`（T0 lint -> T1 -> T2），汇报瓶颈与下一步候选。
-```
-
-## 内网脱敏中继（可选）
-
-如果内网模型需要外网强模型协助规划假设卡，可用随包自带的 `karsi-relay`：
+由人锁定基线、case 和预算。开始后，这些设置和评测脚本都不能再改：
 
 ```bash
-karsi-relay serve --queue relay/queue.json --config <optimize-config.json> --summary <out>/optimize-summary.json
+kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec.json --cases 1,2,3 --max-submissions 40 --max-wall-seconds 28800
 ```
 
-详细用法见 `docs/relay.md`（安装后位于 `~/.local/share/kernel-agent-rsi/docs/relay.md`）。
+然后在同一目录打开代理，发一句话：
+
+```text
+用 kernel-agent-rsi skill 继续当前战役，直到预算用完，最后汇报 campaign_finish 给出的提速。
+```
+
+让代理自己开始也可以，把基线路径、case 和预算写进这句话。战役数据在当前目录的 `.karsi-campaigns/`，用环境变量 `KARSI_CAMPAIGN_ROOT` 改位置。
+
+## 无人值守
+
+```bash
+kernel-agent-rsi campaign run --agent codex --workspace ./work
+```
+
+启动器拉起代理。会话结束、崩溃或断流后，它用新会话接着跑，预算累计计算；预算用完后复测冠军并输出报告。`--agent claude` 同理。其他代理用 `--agent custom -- <命令> {prompt} {mcp_config}`。每个会话的日志和 token 用量在 `.karsi-campaigns/<战役>/sessions/`。
+
+## 内网慢模型
+
+Codex 不认识自部署模型时，会用很小的默认上下文并反复压缩；端点吐字慢时，会因流式空闲超时退出。在 `~/.codex/config.toml` 里写明这几项，数值按你的模型改：
+
+```toml
+model = "glm-5.3"
+model_provider = "litellm"
+model_context_window = 200000
+model_auto_compact_token_limit = 160000
+
+[model_providers.litellm]
+name = "litellm"
+base_url = "http://<litellm 地址>/v1"
+env_key = "LITELLM_API_KEY"
+wire_api = "responses"
+stream_idle_timeout_ms = 600000
+stream_max_retries = 10
+request_max_retries = 6
+```
+
+2026-12-23 用同类模型在 C 样例上各试 25 分钟：GLM-5.3 写出了结果正确的内核，没有提速；DeepSeek-Flash 没有写出候选。模型写不出候选时，改用单轮模式 `kernel-agent-rsi optimize --config <配置>`。
 
 ## 常见问题
 
-- **不在仓库根目录也能查知识库吗？** 可以。CLI 和 MCP 会按 `--kb-dir` → `$KARSI_KB_DIR` → `./kb` → 可执行文件同级/上级 `kb/` 顺序自动发现。
-- **需要手动设置 `KARSI_VERIFY_BIN` 吗？** 不需要。`kernel-agent-rsi` 会在可执行文件同级目录自动找到 `karsi-verify`；`install.sh` 也会在 MCP 配置里显式写好 `KARSI_HOME`、`KARSI_KB_DIR`、`KARSI_VERIFY_BIN`。
-- **提示 `kernel-agent-rsi: command not found`？** 把 `$HOME/.local/bin` 加入 `PATH`，或重新执行 `export PATH="$HOME/.local/bin:$PATH"`。
+- **代理会话断了，评测还在吗？** 在。评测由独立进程执行，新会话调用 `campaign_next` 就能看到结果。
+- **为什么列表里没有 `screen`？** 默认只开放战役、知识库、硬件和 profile 工具，避免绕过账本。需要全部工具时，给 `mcp` 加 `--tools all`。
+- **成绩变成 `void`？** 评测期间有封存文件被改动，`reason` 会写出文件名。恢复原文件后重新提交，这次不扣预算。
+- **提示 `command not found`？** 执行 `export PATH="$HOME/.local/bin:$PATH"`。
+- **需要外网强模型帮忙规划？** 用随包的 `karsi-relay` 脱敏中继，见 `docs/relay.md`。
+
+安装包内容见 `MANIFEST.json`，文件校验和见 `SHA256SUMS`。

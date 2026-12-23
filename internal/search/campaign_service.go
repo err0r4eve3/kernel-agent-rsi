@@ -500,9 +500,22 @@ func describeTensor(t adapter.WorkloadTensor) string {
 	return out
 }
 
+const maxRecentFieldRunes = 240
+
+func compactRecentField(s string, maxRunes int, suffix string) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	runes := []rune(flat)
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return flat
+	}
+	return strings.TrimSpace(string(runes[:maxRunes])) + suffix
+}
+
 // summarizeSubmission keeps the verdict and the numbers of a finished submission.
 func summarizeSubmission(s store.Submission) SubmissionView {
 	v := newSubmissionView(s)
+	v.Hypothesis = compactRecentField(v.Hypothesis, maxRecentFieldRunes, "...")
+	v.Reason = compactRecentField(v.Reason, maxRecentFieldRunes, "... (truncated; call campaign_result with submission="+s.ID+" for full reason)")
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)

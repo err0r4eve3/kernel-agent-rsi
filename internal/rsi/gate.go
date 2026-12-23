@@ -115,11 +115,15 @@ func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
 	}
 	var sb strings.Builder
 	for _, h := range hits {
+		sb.WriteString(h.ID)
+		sb.WriteByte(' ')
 		sb.WriteString(h.Title)
 		sb.WriteByte(' ')
 		sb.WriteString(h.Snippet)
 		sb.WriteByte(' ')
 		for _, ex := range h.SourceExcerpts {
+			sb.WriteString(ex.EpisodeID)
+			sb.WriteByte(' ')
 			sb.WriteString(ex.Excerpt)
 			sb.WriteByte(' ')
 		}

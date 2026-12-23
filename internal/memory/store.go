@@ -246,6 +246,14 @@ func safeID(id string) string {
 	return clean
 }
 
+func episodeIndexText(ep Episode) string {
+	arch := ""
+	if ep.Metadata != nil {
+		arch = strings.TrimSpace(ep.Metadata["arch"])
+	}
+	return strings.Join([]string{ep.ID, ep.Family, ep.Verdict, arch, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
+}
+
 func computeEpisodeHash(ep Episode) string {
 	cp := ep
 	cp.SHA256 = ""
@@ -468,7 +476,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	}
 
 	if s.index != nil {
-		docText := strings.Join([]string{ep.ID, ep.Family, ep.Verdict, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
+		docText := episodeIndexText(ep)
 		if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
 			return ep, err
 		}
@@ -1038,7 +1046,7 @@ func (s *Store) Reindex() error {
 		return err
 	}
 	for _, ep := range eps {
-		docText := strings.Join([]string{ep.ID, ep.Family, ep.Verdict, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
+		docText := episodeIndexText(ep)
 		if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
 			return err
 		}

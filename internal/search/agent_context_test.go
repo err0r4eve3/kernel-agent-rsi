@@ -15,6 +15,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -194,5 +195,35 @@ func TestSecondRunRemembersTheFirst(t *testing.T) {
 	requireAll(t, got[0], "Results of Earlier Runs", "GAIN (tiling) on cases [1]", "latency=-", "+#define A 10")
 	if first < 2 || episodes() <= first {
 		t.Fatalf("episodes: %d after the first run, %d after the second", first, episodes())
+	}
+}
+
+func TestSummarizeSubmissionBoundsRecentNoiseAndKeepsFullView(t *testing.T) {
+	rawHyp := strings.Repeat("Try warp-specialized tile schedule\nwith double buffering ", 15)
+	rawReason := "compile failed:\n" + strings.Repeat("error: register spill at line 42\n", 50)
+	sub := store.Submission{
+		ID:         "sub-07",
+		Purpose:    "score",
+		State:      store.SubmissionDone,
+		Hypothesis: rawHyp,
+		Reason:     rawReason,
+		ResultJSON: `{"verdict":"COMPILE_ERROR","error_stage":"compile","extra":"ignored"}`,
+	}
+
+	short := summarizeSubmission(sub)
+	if strings.Contains(short.Hypothesis, "\n") || strings.Contains(short.Reason, "\n") {
+		t.Fatalf("expected single-line recent fields, got hyp=%q reason=%q", short.Hypothesis, short.Reason)
+	}
+	if !strings.HasSuffix(short.Hypothesis, "...") || len([]rune(short.Hypothesis)) > maxRecentFieldRunes+3 {
+		t.Fatalf("expected bounded hypothesis ending with '...', got len=%d %q", len([]rune(short.Hypothesis)), short.Hypothesis)
+	}
+	wantPtr := "call campaign_result with submission=sub-07 for full reason"
+	if !strings.Contains(short.Reason, wantPtr) {
+		t.Fatalf("expected truncation pointer %q in reason, got %q", wantPtr, short.Reason)
+	}
+
+	full := viewSubmission(sub)
+	if full.Hypothesis != rawHyp || full.Reason != rawReason {
+		t.Fatalf("viewSubmission must keep full untruncated fields")
 	}
 }

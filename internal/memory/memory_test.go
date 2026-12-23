@@ -424,3 +424,53 @@ func TestChineseThreeTierRecall(t *testing.T) {
 		t.Fatalf("expected no match for 性能 against 线性, got %+v", perfHits)
 	}
 }
+
+func TestEpisodeArchMetadataIndexed(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID: "ep-gfx", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
+		Summary: "Tile 64x64 improved latency by 20%", Metadata: map[string]string{"arch": "gfx1100"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID: "ep-sm", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
+		Summary: "Tile 128x128 improved latency by 30%", Metadata: map[string]string{"arch": "sm90"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(phase string) {
+		hits, err := st.Recall("gfx1100 tiling_smem GAIN", 5)
+		if err != nil {
+			t.Fatalf("%s Recall: %v", phase, err)
+		}
+		var sawGfx, sawSm bool
+		for _, h := range hits {
+			if h.ID == "ep-gfx" {
+				sawGfx = true
+			}
+			if h.ID == "ep-sm" {
+				sawSm = true
+			}
+		}
+		if !sawGfx || sawSm {
+			t.Fatalf("%s expected ep-gfx without ep-sm, got %+v", phase, hits)
+		}
+	}
+	check("append")
+	if err := st.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	check("reindex")
+}

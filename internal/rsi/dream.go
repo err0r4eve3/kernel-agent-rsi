@@ -35,46 +35,79 @@ func oneLineField(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// DeterministicSynthesizer groups recent GAIN/REGRESSION/INCORRECT episodes by family
-// into compact, provenance-linked L1 notes split into technique-card and anti-strategy sections
-// with explicit YYYY-MM-DD verified dates.
+const maxDreamSectionLines = 8
+
+type dreamGroupKey struct {
+	arch string
+	fam  string
+}
+
+func episodeGroupKey(ep memory.Episode) dreamGroupKey {
+	fam := strings.TrimSpace(ep.Family)
+	if fam == "" {
+		fam = "general"
+	}
+	arch := ""
+	if ep.Metadata != nil {
+		arch = strings.ToLower(oneLineField(ep.Metadata["arch"]))
+	}
+	return dreamGroupKey{arch: arch, fam: fam}
+}
+
+func appendBoundedSection(sb *strings.Builder, heading string, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	sb.WriteString("\n" + heading + "\n")
+	shown := lines
+	if len(shown) > maxDreamSectionLines {
+		shown = shown[:maxDreamSectionLines]
+	}
+	sb.WriteString(strings.Join(shown, "\n") + "\n")
+	if omitted := len(lines) - len(shown); omitted > 0 {
+		sb.WriteString(fmt.Sprintf("- ... (%d older episode(s) omitted; inspect L2 sources in frontmatter)\n", omitted))
+	}
+}
+
+// DeterministicSynthesizer groups episodes by (arch, family) into compact,
+// newest-first provenance-linked L1 notes split into technique-card and
+// anti-strategy sections with explicit YYYY-MM-DD verified dates and L2 scope boundaries.
 func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([]StagedNote, error) {
-	byFamily := make(map[string][]memory.Episode)
+	groups := make(map[dreamGroupKey][]memory.Episode)
 	for _, ep := range episodes {
-		fam := ep.Family
-		if fam == "" {
-			fam = "general"
-		}
-		byFamily[fam] = append(byFamily[fam], ep)
+		k := episodeGroupKey(ep)
+		groups[k] = append(groups[k], ep)
 	}
 	today := time.Now().UTC().Format("2006-01-02")
-	var families []string
-	for f := range byFamily {
-		families = append(families, f)
+	keys := make([]dreamGroupKey, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
 	}
-	sort.Strings(families)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].fam != keys[j].fam {
+			return keys[i].fam < keys[j].fam
+		}
+		return keys[i].arch < keys[j].arch
+	})
 
 	var out []StagedNote
-	for _, fam := range families {
-		eps := byFamily[fam]
+	for _, k := range keys {
+		eps := groups[k]
 		var srcLines []string
 		var gainLines []string
 		var antiLines []string
 		var otherLines []string
 		var gains, fails int
-		for _, ep := range eps {
+		for i := len(eps) - 1; i >= 0; i-- {
+			ep := eps[i]
 			srcLines = append(srcLines, "  - "+oneLineField(ep.ID))
 			v := ep.Verdict
 			if v == "" {
 				v = "UNKNOWN"
 			}
-			arch := ""
-			if ep.Metadata != nil {
-				arch = oneLineField(ep.Metadata["arch"])
-			}
 			prefix := ""
-			if arch != "" {
-				prefix = "[" + arch + "] "
+			if k.arch != "" {
+				prefix = "[" + k.arch + "] "
 			}
 			line := fmt.Sprintf("- %s[%s] `%s`: %s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary))
 			switch v {
@@ -94,21 +127,19 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")
-		sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n", fam, gains, fails))
-		if len(gainLines) > 0 {
-			sb.WriteString("\n## Verified Gains (technique-card)\n")
-			sb.WriteString(strings.Join(gainLines, "\n") + "\n")
+		slug := "family-" + memory.SafeID(k.fam)
+		if k.arch == "" {
+			sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n", k.fam, gains, fails))
+		} else {
+			slug = "family-" + memory.SafeID(k.arch) + "-" + memory.SafeID(k.fam)
+			sb.WriteString(fmt.Sprintf("# Family: %s [arch=%s] (gains=%d, fails=%d)\n", k.fam, k.arch, gains, fails))
 		}
-		if len(antiLines) > 0 {
-			sb.WriteString("\n## Deterministic Anti-Strategies (anti-strategy)\n")
-			sb.WriteString(strings.Join(antiLines, "\n") + "\n")
-		}
-		if len(otherLines) > 0 {
-			sb.WriteString("\n## Observations\n")
-			sb.WriteString(strings.Join(otherLines, "\n") + "\n")
-		}
+		sb.WriteString("\n> Scope: directional summary only; inspect L2 sources in frontmatter for exact per-case timings and diffs.\n")
+		appendBoundedSection(&sb, "## Verified Gains (technique-card)", gainLines)
+		appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antiLines)
+		appendBoundedSection(&sb, "## Observations", otherLines)
 		out = append(out, StagedNote{
-			Slug:    "family-" + memory.SafeID(fam),
+			Slug:    slug,
 			Content: sb.String(),
 		})
 	}
@@ -117,32 +148,63 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 
 // BuildAutoReplayCases synthesizes up to 6 non-empty recall cases from recent GAIN and
 // hard-failure/regression episodes so maybeDream runs a real 3-arm gate (baseline vs candidate vs no_memory).
+// When multiple architectures share a family, each case excludes an episode from another architecture
+// to catch cross-arch bleed during offline consolidation.
 func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 	if len(episodes) == 0 {
 		return nil
 	}
-	var cases []ReplayCase
-	seen := make(map[string]bool)
-	for i := len(episodes) - 1; i >= 0 && len(cases) < 6; i-- {
-		ep := episodes[i]
-		fam := strings.TrimSpace(ep.Family)
-		if fam == "" {
-			fam = "general"
-		}
+	latestByFamArch := make(map[string]map[string]string)
+	for _, ep := range episodes {
 		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
 			continue
 		}
-		key := fam + "|" + v
+		k := episodeGroupKey(ep)
+		if k.arch == "" {
+			continue
+		}
+		if latestByFamArch[k.fam] == nil {
+			latestByFamArch[k.fam] = make(map[string]string)
+		}
+		latestByFamArch[k.fam][k.arch] = ep.ID
+	}
+
+	var cases []ReplayCase
+	seen := make(map[string]bool)
+	for i := len(episodes) - 1; i >= 0 && len(cases) < 6; i-- {
+		ep := episodes[i]
+		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
+			continue
+		}
+		k := episodeGroupKey(ep)
+		key := k.arch + "|" + k.fam + "|" + v
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		query := k.fam + " " + v
+		excludes := ""
+		if k.arch != "" {
+			query = k.arch + " " + k.fam + " " + v
+			var others []string
+			for otherArch := range latestByFamArch[k.fam] {
+				if otherArch != k.arch {
+					others = append(others, otherArch)
+				}
+			}
+			sort.Strings(others)
+			if len(others) > 0 {
+				excludes = latestByFamArch[k.fam][others[0]]
+			}
+		}
 		cases = append(cases, ReplayCase{
 			ID:       "auto-" + memory.SafeID(ep.ID),
 			Kind:     "recall",
-			Query:    fam + " " + v,
+			Query:    query,
 			Contains: ep.ID,
+			Excludes: excludes,
 		})
 	}
 	return cases

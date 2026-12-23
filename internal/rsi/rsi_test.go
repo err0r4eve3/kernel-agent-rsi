@@ -447,3 +447,196 @@ func TestBuildAutoReplayCasesAndRunGate(t *testing.T) {
 		t.Fatalf("expected auto replay gate pass with no_memory=0, got %+v", rec)
 	}
 }
+
+func TestDreamArchIsolationAndGateBlocksCrossArchBleed(t *testing.T) {
+	dir := t.TempDir()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(dir, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-gfx1100-1", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
+		Summary: "Tile 64x64 cut latency 20%", Metadata: map[string]string{"arch": "gfx1100"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-sm90-1", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
+		Summary: "TMA warp-specialized tile cut latency 35%", Metadata: map[string]string{"arch": "sm90"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eps, err := st.ListEpisodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := BuildAutoReplayCases(eps)
+	if len(cases) != 2 {
+		t.Fatalf("expected 2 arch-scoped replay cases, got %+v", cases)
+	}
+	for _, c := range cases {
+		if c.Contains == "ep-gfx1100-1" && c.Excludes != "ep-sm90-1" {
+			t.Fatalf("expected gfx1100 case to exclude ep-sm90-1, got %+v", c)
+		}
+		if c.Contains == "ep-sm90-1" && c.Excludes != "ep-gfx1100-1" {
+			t.Fatalf("expected sm90 case to exclude ep-gfx1100-1, got %+v", c)
+		}
+	}
+
+	badDream, err := Dream(st, "arch-bleed", func(_ []memory.Episode, _ map[string]string) ([]StagedNote, error) {
+		return []StagedNote{{
+			Slug: "family-tiling_smem",
+			Content: strings.Join([]string{
+				"---",
+				"verified: 2026-12-23",
+				"sources:",
+				"  - ep-gfx1100-1",
+				"  - ep-sm90-1",
+				"---",
+				"",
+				"# Family: tiling_smem (gains=2, fails=0)",
+				"- [gfx1100] [ep-gfx1100-1] `GAIN`: Tile 64x64 cut latency 20%",
+				"- [sm90] [ep-sm90-1] `GAIN`: TMA warp-specialized tile cut latency 35%",
+				"",
+			}, "\n"),
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("bad Dream failed: %v", err)
+	}
+	badRec, err := RunGate(st, GateConfig{
+		RunID:               "arch-bleed",
+		StagingDir:          badDream.StagingDir,
+		Cases:               cases,
+		RequireNoMemoryFail: true,
+		StrictSources:       true,
+	})
+	if err != nil {
+		t.Fatalf("bad RunGate failed: %v", err)
+	}
+	if badRec.Passed || badRec.Regressions == 0 {
+		t.Fatalf("expected mixed-arch synthesizer blocked as regression, got %+v", badRec)
+	}
+
+	goodDream, err := Dream(st, "arch-iso", DeterministicSynthesizer)
+	if err != nil {
+		t.Fatalf("good Dream failed: %v", err)
+	}
+	if len(goodDream.StagedNotes) != 2 ||
+		goodDream.StagedNotes[0] != "family-gfx1100-tiling_smem.md" ||
+		goodDream.StagedNotes[1] != "family-sm90-tiling_smem.md" {
+		t.Fatalf("expected arch-sharded staged notes, got %v", goodDream.StagedNotes)
+	}
+	goodRec, err := RunGate(st, GateConfig{
+		RunID:               "arch-iso",
+		StagingDir:          goodDream.StagingDir,
+		Cases:               cases,
+		RequireNoMemoryFail: true,
+		StrictSources:       true,
+	})
+	if err != nil {
+		t.Fatalf("good RunGate failed: %v", err)
+	}
+	if !goodRec.Passed || goodRec.CandidatePassed != len(cases) || goodRec.NoMemoryPassed != 0 || goodRec.Regressions != 0 {
+		t.Fatalf("expected arch-isolated dream gate pass, got %+v", goodRec)
+	}
+}
+
+func TestDeterministicSynthesizerNewestFirstAndOmissionBoundary(t *testing.T) {
+	dir := t.TempDir()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(dir, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for i := 1; i <= 11; i++ {
+		id := "ep-lw-" + strings.Repeat("0", 2-len(itoa(i))) + itoa(i)
+		if _, err := st.AppendEpisode(memory.EpisodeInput{
+			ID: id, Kind: "experiment", Family: "load_width", Verdict: "GAIN",
+			Summary: "Vectorized load variant " + itoa(i), Metadata: map[string]string{"arch": "gfx1100"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dr, err := Dream(st, "bounded-lw", DeterministicSynthesizer)
+	if err != nil {
+		t.Fatalf("Dream failed: %v", err)
+	}
+	rec, err := RunGate(st, GateConfig{
+		RunID:         "bounded-lw",
+		StagingDir:    dr.StagingDir,
+		StrictSources: true,
+	})
+	if err != nil {
+		t.Fatalf("RunGate failed: %v", err)
+	}
+	if !rec.Passed {
+		t.Fatalf("expected gate pass, got %+v", rec)
+	}
+	for _, ld := range rec.LintDetails {
+		if ld.ErrorCount != 0 || ld.WarningCount != 0 {
+			t.Fatalf("expected zero lint errors/warnings, got %+v", ld)
+		}
+	}
+	if err := Apply(st, "bounded-lw"); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(st.Root, "notes", "family-gfx1100-load_width.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := string(raw)
+	parts := strings.SplitN(note, "\n---\n", 2)
+	if len(parts) != 2 {
+		t.Fatalf("expected frontmatter separator in note:\n%s", note)
+	}
+	front, body := parts[0], parts[1]
+	if !strings.Contains(front, "ep-lw-01") {
+		t.Fatalf("expected ep-lw-01 preserved in frontmatter sources:\n%s", front)
+	}
+	idx11 := strings.Index(body, "ep-lw-11")
+	idx04 := strings.Index(body, "ep-lw-04")
+	if idx11 < 0 || idx04 < 0 || idx11 >= idx04 {
+		t.Fatalf("expected ep-lw-11 before ep-lw-04 in body:\n%s", body)
+	}
+	if strings.Contains(body, "ep-lw-01") {
+		t.Fatalf("expected ep-lw-01 omitted from body detail lines:\n%s", body)
+	}
+	if !strings.Contains(body, "3 older episode(s) omitted") {
+		t.Fatalf("expected explicit omission count in body:\n%s", body)
+	}
+	if !strings.Contains(body, "Scope: directional summary only") {
+		t.Fatalf("expected explicit scope boundary in body:\n%s", body)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

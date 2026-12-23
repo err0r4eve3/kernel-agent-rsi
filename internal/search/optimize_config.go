@@ -113,6 +113,9 @@ type OptimizeConfig struct {
 	RooflineRho             float64         `json:"roofline_rho,omitempty"`
 	IRFilePath              string          `json:"ir_file_path,omitempty"`
 	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
+	// ShortBudget switches to single-tree lineage, disables the 6-arm +100.0 cold-start
+	// Bandit sweep, enables K=2 stagnation pruning, and defaults MaxRepairAttempts to 1.
+	ShortBudget bool `json:"short_budget,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.

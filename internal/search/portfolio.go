@@ -162,6 +162,7 @@ type Bandit struct {
 	Stats          map[string]*FamilyStats `json:"stats"`
 	AttemptedMixed map[string]bool         `json:"attempted_mixed,omitempty"`
 	Saturation     *HardwareSaturation     `json:"saturation,omitempty"`
+	ShortBudget    bool                    `json:"short_budget,omitempty"`
 }
 
 func (b *Bandit) SetHardwareSaturation(iou, mfu, threshold float64) {
@@ -405,7 +406,18 @@ func (b *Bandit) RecommendNext(
 		}
 		st := b.Stats[fam]
 		var score float64
-		if st == nil || st.Attempts == 0 {
+		if b.ShortBudget {
+			if st == nil || st.Attempts == 0 {
+				score = 1.0 + 0.5*b.ExploreC*math.Sqrt(logN)
+			} else if st.ConsecutiveFails >= 2 {
+				score = -1e6 - float64(st.ConsecutiveFails)
+			} else {
+				mean := st.TotalReward / float64(st.Attempts)
+				bonus := 0.5 * b.ExploreC * math.Sqrt(logN/float64(st.Attempts))
+				penalty := float64(st.ConsecutiveFails) * 1.5
+				score = mean + bonus - penalty
+			}
+		} else if st == nil || st.Attempts == 0 {
 			score = 100.0 + b.ExploreC*math.Sqrt(logN)
 		} else {
 			mean := st.TotalReward / float64(st.Attempts)
@@ -419,8 +431,14 @@ func (b *Bandit) RecommendNext(
 		}
 	}
 	rat := fmt.Sprintf("UCB1 selected open family '%s' targeting high-headroom cases %v", bestFam, targetCases)
+	if b.ShortBudget {
+		rat = fmt.Sprintf("Short-budget selected open family '%s' targeting high-headroom cases %v", bestFam, targetCases)
+	}
 	if maskedAny && b.Saturation != nil {
 		rat = fmt.Sprintf("Masked-UCB (sat thr=%.2f, IOU=%.2f, MFU=%.2f) selected '%s' targeting %v", b.Saturation.Threshold, b.Saturation.IOU, b.Saturation.MFU, bestFam, targetCases)
+		if b.ShortBudget {
+			rat = "Short-budget " + rat
+		}
 	}
 	return ActionRecommendation{
 		ParentID:    parentID,

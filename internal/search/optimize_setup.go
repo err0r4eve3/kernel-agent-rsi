@@ -2,12 +2,14 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -498,7 +500,18 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 	perCase := make(map[string]any, len(mres))
 	var logSum float64
 	var cnt int
+	var casesPassed int
+	var minSpeedup float64
+	hasCompileErr := false
 	var errs []string
+	type caseSummary struct {
+		ID      int     `json:"id"`
+		Correct bool    `json:"correct"`
+		Stage   string  `json:"stage,omitempty"`
+		Us      float64 `json:"us,omitempty"`
+		Speedup float64 `json:"speedup,omitempty"`
+	}
+	var summaries []caseSummary
 	r.mu.Lock()
 	baseSnap := maps.Clone(r.baselineUs)
 	r.mu.Unlock()
@@ -506,37 +519,119 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 		mr, ok := mres[cid]
 		if !ok {
 			allOK = false
+			summaries = append(summaries, caseSummary{ID: cid, Correct: false, Stage: "missing"})
 			continue
 		}
 		entry := map[string]any{"correct": mr.Correct, "error_stage": mr.ErrorStage}
+		cs := caseSummary{ID: cid, Correct: mr.Correct, Stage: mr.ErrorStage}
 		if !mr.Correct {
 			allOK = false
+			if strings.Contains(strings.ToLower(mr.ErrorStage), "compile") {
+				hasCompileErr = true
+			}
 			msg := strings.TrimSpace(mr.CompileStderr + " " + mr.CheckStderr)
 			if msg != "" {
-				errs = append(errs, fmt.Sprintf("case %d: %s", cid, trimMax(msg, 600)))
+				errs = append(errs, fmt.Sprintf("case %d: %s", cid, trimMax(msg, 240)))
 			}
 			entry["error"] = trimMax(msg, 600)
-		} else if mr.MedianUs != nil && *mr.MedianUs > 0 {
-			entry["median_us"] = *mr.MedianUs
-			if base := baseSnap[cid]; base > 0 {
-				sp := base / *mr.MedianUs
-				entry["baseline_us"] = base
-				entry["speedup"] = math.Round(sp*1000) / 1000
-				logSum += math.Log(sp)
-				cnt++
+		} else {
+			casesPassed++
+			if mr.MedianUs != nil && *mr.MedianUs > 0 {
+				entry["median_us"] = *mr.MedianUs
+				cs.Us = math.Round(*mr.MedianUs*100) / 100
+				if base := baseSnap[cid]; base > 0 {
+					sp := base / *mr.MedianUs
+					entry["baseline_us"] = base
+					spRound := math.Round(sp*1000) / 1000
+					entry["speedup"] = spRound
+					cs.Speedup = spRound
+					if cnt == 0 || spRound < minSpeedup {
+						minSpeedup = spRound
+					}
+					logSum += math.Log(sp)
+					cnt++
+				}
 			}
 		}
+		summaries = append(summaries, cs)
 		perCase[fmt.Sprintf("%d", cid)] = entry
 	}
+	subsetOnly := len(cases) > 0 && len(r.cfg.Cases) > 0 && len(cases) < len(r.cfg.Cases)
+	geomean := 0.0
+	if cnt > 0 {
+		geomean = math.Round(math.Exp(logSum/float64(cnt))*1000) / 1000
+	}
+	verdict := "PASS_SLOWER"
+	diagHint := ""
+	switch {
+	case !allOK && hasCompileErr:
+		verdict = "FAIL_COMPILE"
+		diagHint = "Fix the compiler error before tuning performance."
+	case !allOK:
+		verdict = "FAIL_CHECK"
+		diagHint = "Correctness check failed; inspect full_report_path or worst_cases."
+	case geomean > 1.0 && minSpeedup > 0 && minSpeedup < 0.99:
+		verdict = "PASS_SLOWER_ON_TAIL"
+		diagHint = "Faster on geomean but at least one shape regressed below 0.99x; check worst_cases."
+	case geomean >= 1.0:
+		verdict = "PASS_FASTER"
+	default:
+		diagHint = "Correct but slower than parent; profile bottlenecks or try a structural change."
+	}
+	// Sort worst cases first: failing cases, then lowest speedup.
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].Correct != summaries[j].Correct {
+			return !summaries[i].Correct
+		}
+		return summaries[i].Speedup < summaries[j].Speedup
+	})
+	worst := summaries
+	if len(worst) > 3 {
+		worst = worst[:3]
+	}
 	res := map[string]any{
-		"passed":   allOK,
-		"per_case": perCase,
+		"passed":      allOK,
+		"verdict":     verdict,
+		"subset_only": subsetOnly,
+		"gate": map[string]any{
+			"all_correct":  allOK,
+			"cases_passed": casesPassed,
+			"cases_total":  len(cases),
+		},
+		"perf_vs_parent": map[string]any{
+			"geomean_speedup": geomean,
+			"min_speedup":     minSpeedup,
+			"worst_cases":     worst,
+		},
 	}
 	if cnt > 0 {
-		res["geomean_speedup"] = math.Round(math.Exp(logSum/float64(cnt))*1000) / 1000
+		res["geomean_speedup"] = geomean
+	}
+	if diagHint != "" {
+		res["diag_hint"] = diagHint
 	}
 	if len(errs) > 0 {
-		res["errors"] = errs
+		if len(errs) > 2 {
+			res["errors"] = errs[:2]
+			res["errors_omitted"] = len(errs) - 2
+		} else {
+			res["errors"] = errs
+		}
+	}
+	if len(cases) > 3 || len(errs) > 2 {
+		reportBytes, jerr := json.MarshalIndent(map[string]any{
+			"passed":      allOK,
+			"verdict":     verdict,
+			"subset_only": subsetOnly,
+			"per_case":    perCase,
+			"errors":      errs,
+		}, "", "  ")
+		if jerr == nil {
+			repPath := p + ".eval.json"
+			if os.WriteFile(repPath, reportBytes, 0o644) == nil {
+				res["full_report_path"] = repPath
+			}
+		}
 	}
 	return res, nil
 }
@@ -622,7 +717,15 @@ func (r *optimizeRun) toolProfileKernel(ctx context.Context, src string, cases [
 	if text == "" {
 		return map[string]any{"backend": used, "cases": cases, "profile": "no profiler output available"}, nil
 	}
-	return map[string]any{"backend": used, "cases": cases, "profile": text}, nil
+	out := map[string]any{"backend": used, "cases": cases, "profile": text}
+	if len(text) > 1200 {
+		profPath := p + ".profile.txt"
+		if os.WriteFile(profPath, []byte(text), 0o644) == nil {
+			out["full_profile_path"] = profPath
+		}
+		out["profile"] = text[:1200] + "\n...[truncated; see full_profile_path]"
+	}
+	return out, nil
 }
 
 // computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.

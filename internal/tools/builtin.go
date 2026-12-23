@@ -186,9 +186,10 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	})
 
 	// 1b. read_hashlines — compact content-hash-anchored source reader for weak models.
+	const maxReadHashlines = 120
 	reg.Register(ToolDef{
 		Name:        "read_hashlines",
-		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits.",
+		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits (max 120 lines per call).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -212,9 +213,39 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
 			src = cfg.SourceProvider().ParentSource
 		}
-		return map[string]any{
-			"lines": patch.FormatHashlines(src, args.StartLine, args.EndLine),
-		}, nil
+		totalLines := 0
+		if src != "" {
+			totalLines = len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
+		}
+		start := args.StartLine
+		if start < 1 {
+			start = 1
+		}
+		end := args.EndLine
+		truncated := false
+		if totalLines > 0 {
+			if end <= 0 || end > totalLines {
+				end = totalLines
+			}
+			if end-start+1 > maxReadHashlines {
+				end = start + maxReadHashlines - 1
+				if end > totalLines {
+					end = totalLines
+				}
+				truncated = end < totalLines
+			}
+		}
+		out := map[string]any{
+			"lines":       patch.FormatHashlines(src, start, end),
+			"start_line":  start,
+			"end_line":    end,
+			"total_lines": totalLines,
+		}
+		if truncated {
+			out["truncated"] = true
+			out["next_start_line"] = end + 1
+		}
+		return out, nil
 	})
 
 	// 2. lint — raw kernel/memory/ledger lint via Rust core.

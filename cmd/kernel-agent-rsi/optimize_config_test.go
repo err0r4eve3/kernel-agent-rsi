@@ -14,6 +14,36 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
 
+func TestEnableToolMicroLoopStickySession(t *testing.T) {
+	ocfg := &search.OptimizeConfig{ControlPath: "/tmp/op/mla_decode.py"}
+	prop := &search.OpenAICompatProposer{BaseURL: "http://127.0.0.1:8000/v1", Model: "glm-5.3"}
+	enableToolMicroLoop(ocfg, prop)
+	if ocfg.OrchestrateClient == nil {
+		t.Fatal("expected OrchestrateClient to be initialized")
+	}
+	sp := ocfg.OrchestrateClient.Roles["strong_proposer"]
+	fw := ocfg.OrchestrateClient.Roles["fast_worker"]
+	if sp.SessionHeader != "x-opencode-session" || !strings.HasPrefix(sp.StickySessionID, "karsi-tl-") {
+		t.Fatalf("expected auto sticky session, got header=%q id=%q", sp.SessionHeader, sp.StickySessionID)
+	}
+	if sp.StickySessionID != fw.StickySessionID {
+		t.Fatalf("expected all tool-loop roles to share sticky session ID: %q vs %q", sp.StickySessionID, fw.StickySessionID)
+	}
+
+	// Explicit session header must not be overwritten.
+	ocfg2 := &search.OptimizeConfig{ControlPath: "/tmp/op/mla_decode.py"}
+	prop2 := &search.OpenAICompatProposer{
+		BaseURL:      "http://127.0.0.1:8000/v1",
+		Model:        "glm-5.3",
+		ExtraHeaders: map[string]string{"X-OpenCode-Session": "custom-sess-123"},
+	}
+	enableToolMicroLoop(ocfg2, prop2)
+	sp2 := ocfg2.OrchestrateClient.Roles["strong_proposer"]
+	if sp2.StickySessionID != "" || sp2.ExtraHeaders["X-OpenCode-Session"] != "custom-sess-123" {
+		t.Fatalf("expected explicit session header to be preserved, got sticky=%q headers=%v", sp2.StickySessionID, sp2.ExtraHeaders)
+	}
+}
+
 func mergedOptimizeConfig(t *testing.T, cfgJSON string, args ...string) search.OptimizeConfig {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "optimize.json")

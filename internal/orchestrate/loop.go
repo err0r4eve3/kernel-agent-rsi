@@ -9,8 +9,6 @@ package orchestrate
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -32,58 +30,10 @@ const (
 	DefaultMaxSourceBytes = 32000
 )
 
-// CanonicalSourceHash normalizes source code by stripping C/C++ comments (preserving
-// string/char literals), trimming/collapsing whitespace, and dropping blank lines,
-// returning its SHA-256 hex digest. Detects comment-only edits and repair-reverts.
+// CanonicalSourceHash delegates to L0 patch.CanonicalCodeHash so Python #, triple-quoted strings,
+// and C/C++ comments are normalized identically across orchestrate and search.
 func CanonicalSourceHash(src string) string {
-	var b strings.Builder
-	n := len(src)
-	for i := 0; i < n; i++ {
-		c := src[i]
-		if c == '/' && i+1 < n && src[i+1] == '/' {
-			for i < n && src[i] != '\n' {
-				i++
-			}
-			b.WriteByte('\n')
-			continue
-		}
-		if c == '/' && i+1 < n && src[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
-				i++
-			}
-			i++
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '"' || c == '\'' {
-			q := c
-			b.WriteByte(c)
-			i++
-			for i < n {
-				ch := src[i]
-				b.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					b.WriteByte(src[i])
-				} else if ch == q {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		b.WriteByte(c)
-	}
-	var norm []string
-	for _, line := range strings.Split(b.String(), "\n") {
-		f := strings.Join(strings.Fields(line), " ")
-		if f != "" {
-			norm = append(norm, f)
-		}
-	}
-	sum := sha256.Sum256([]byte(strings.Join(norm, "\n")))
-	return hex.EncodeToString(sum[:])
+	return patch.CanonicalCodeHash(src)
 }
 
 var (
@@ -286,8 +236,14 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 	currentDraft := ""
 	bestEvalDraft := ""
 	bestEvalSpeedup := -1.0
+	bestSubsetDraft := ""
+	bestSubsetSpeedup := -1.0
 	submitted := false
 	submitHyp, submitFam := "", ""
+	var fsm *episodeFSM
+	if interactiveGPU {
+		fsm = newEpisodeFSM(maxTurns)
+	}
 
 	tracker := &tools.SessionTracker{}
 	reg := cfg.Registry
@@ -301,7 +257,16 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 					if m, ok := out.(map[string]any); ok {
 						if passed, _ := m["passed"].(bool); passed {
 							sp, _ := m["geomean_speedup"].(float64)
-							if bestEvalDraft == "" || sp > bestEvalSpeedup {
+							subsetOnly := len(cases) > 0
+							if sv, hasSV := m["subset_only"].(bool); hasSV {
+								subsetOnly = sv
+							}
+							if subsetOnly {
+								if bestSubsetDraft == "" || sp > bestSubsetSpeedup {
+									bestSubsetDraft = src
+									bestSubsetSpeedup = sp
+								}
+							} else if bestEvalDraft == "" || sp > bestEvalSpeedup {
 								bestEvalDraft = src
 								bestEvalSpeedup = sp
 							}
@@ -438,21 +403,43 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 					Hypothesis      string            `json:"hypothesis"`
 					Family          string            `json:"family"`
 					CandidateSource string            `json:"candidate_source"`
+					Source          string            `json:"source"`
+					Cases           []int             `json:"cases"`
 					Edits           []patch.EditOp    `json:"edits"`
 					ParamOverrides  map[string]string `json:"param_overrides"`
 				}
 				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				activeSrc := req.ParentSource
+				if currentDraft != "" {
+					activeSrc = currentDraft
+				}
+				activeHash := CanonicalSourceHash(activeSrc)
+				if fsm != nil {
+					dec := fsm.beforeToolCall(turn, tc.Function.Name, json.RawMessage(tc.Function.Arguments), activeHash, bestEvalDraft != "")
+					if dec.block {
+						errPayload, _ := json.Marshal(map[string]any{"ok": false, "blocked": true, "reason": dec.syntheticErr})
+						msgs = append(msgs, gateway.Message{
+							Role:       "tool",
+							ToolCallID: tc.ID,
+							Content:    string(errPayload),
+						})
+						if dec.terminate {
+							if bestEvalDraft != "" {
+								return finalizeDraft(bestEvalDraft), nil
+							}
+							res.FailureReason = dec.syntheticErr
+							return res, nil
+						}
+						continue
+					}
+				}
 				tr := reg.Dispatch(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 				if tc.Function.Name == "lint_and_check_patch" {
 					// If caller supplied a custom registry without tracker hook, run LintAndCheckPatch once to recover PatchedSource.
 					calls, _, last, edits, ovr := tracker.Snapshot()
 					if calls == 0 && (len(args.Edits) > 0 || strings.TrimSpace(args.CandidateSource) != "") {
-						active := req.ParentSource
-						if currentDraft != "" {
-							active = currentDraft
-						}
 						last = tools.LintAndCheckPatch(cfg.Verifier, tools.LintPatchRequest{
-							ParentSource:      active,
+							ParentSource:      activeSrc,
 							BrokenSource:      req.BrokenSource,
 							FilePath:          filePath,
 							CandidateSource:   args.CandidateSource,
@@ -478,12 +465,43 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 					}
 					res.Edits = edits
 					res.ParamOverrides = ovr
+					patchedHash := ""
 					if last.OK {
+						patchedHash = CanonicalSourceHash(last.PatchedSource)
 						if interactiveGPU {
 							currentDraft = last.PatchedSource
 						} else {
 							return finalizeDraft(last.PatchedSource), nil
 						}
+					}
+					if fsm != nil {
+						if dec := fsm.onLintChecked(last.OK, patchedHash); dec.terminate {
+							if bestEvalDraft != "" {
+								return finalizeDraft(bestEvalDraft), nil
+							}
+							res.FailureReason = dec.syntheticErr
+							return res, nil
+						}
+					}
+				}
+				if tc.Function.Name == "quick_eval" && fsm != nil {
+					explicitSrc := strings.TrimSpace(args.Source) != ""
+					targetHash := activeHash
+					if explicitSrc {
+						targetHash = CanonicalSourceHash(args.Source)
+					}
+					evalPassed := false
+					evalStage := ""
+					if m, ok := tr.Data.(map[string]any); ok {
+						evalPassed, _ = m["passed"].(bool)
+						evalStage, _ = m["error_stage"].(string)
+					}
+					if dec := fsm.onQuickEvalDone(explicitSrc, targetHash, args.Cases, evalPassed, evalStage); dec.terminate {
+						if bestEvalDraft != "" {
+							return finalizeDraft(bestEvalDraft), nil
+						}
+						res.FailureReason = dec.syntheticErr
+						return res, nil
 					}
 				}
 				if tc.Function.Name == "submit_candidate" && submitted {
@@ -499,11 +517,26 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 					if currentDraft != "" {
 						return finalizeDraft(currentDraft), nil
 					}
+					if bestSubsetDraft != "" {
+						return finalizeDraft(bestSubsetDraft), nil
+					}
+				}
+				toolJSON := tr.RawJSON
+				if fsm != nil {
+					if hint := fsm.finalTurnHint(turn); hint != "" {
+						var m map[string]any
+						if json.Unmarshal([]byte(toolJSON), &m) == nil && m != nil {
+							m["fsm_hint"] = hint
+							if nb, err := json.Marshal(m); err == nil {
+								toolJSON = string(nb)
+							}
+						}
+					}
 				}
 				msgs = append(msgs, gateway.Message{
 					Role:       "tool",
 					ToolCallID: tc.ID,
-					Content:    tr.RawJSON,
+					Content:    toolJSON,
 				})
 			}
 			continue
@@ -512,10 +545,13 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		// Path B: bare SEARCH/REPLACE or JSON text fallback.
 		hyp, fam, edits, ovr, parsed := ParseBareProposal(resp.Content)
 		if !parsed {
-			if interactiveGPU && (bestEvalDraft != "" || currentDraft != "") {
+			if interactiveGPU && (bestEvalDraft != "" || currentDraft != "" || bestSubsetDraft != "") {
 				chosen := bestEvalDraft
 				if chosen == "" {
 					chosen = currentDraft
+				}
+				if chosen == "" {
+					chosen = bestSubsetDraft
 				}
 				return finalizeDraft(chosen), nil
 			}
@@ -563,10 +599,13 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 		)
 		res.FailureReason = "lint_and_check_patch failed"
 	}
-	if interactiveGPU && (bestEvalDraft != "" || currentDraft != "") {
+	if interactiveGPU && (bestEvalDraft != "" || currentDraft != "" || bestSubsetDraft != "") {
 		chosen := bestEvalDraft
 		if chosen == "" {
 			chosen = currentDraft
+		}
+		if chosen == "" {
+			chosen = bestSubsetDraft
 		}
 		return finalizeDraft(chosen), nil
 	}

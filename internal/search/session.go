@@ -1,8 +1,6 @@
 package search
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // ChatMessage is a single OpenAI-compatible role/content message in an append-only prefix session.
@@ -392,93 +392,9 @@ func writeEvidence(sb *strings.Builder, in DeltaInput) {
 	}
 }
 
-// stripSourceComments removes line and block comments while preserving string literals.
-// Used by CanonicalCodeHash and hasRealDeviceKernel so comments like "# @triton.jit" are ignored.
+// stripSourceComments delegates to L0 patch.StripSourceComments.
 func stripSourceComments(src string) string {
-	var b strings.Builder
-	n := len(src)
-	for i := 0; i < n; i++ {
-		c := src[i]
-		// Triple-quoted strings in Python preserved as literals.
-		if (c == '"' || c == '\'') && i+2 < n && src[i+1] == c && src[i+2] == c {
-			q := c
-			b.WriteByte(q)
-			b.WriteByte(q)
-			b.WriteByte(q)
-			i += 3
-			for i < n {
-				ch := src[i]
-				b.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					b.WriteByte(src[i])
-				} else if ch == q && i+2 < n && src[i+1] == q && src[i+2] == q {
-					b.WriteByte(q)
-					b.WriteByte(q)
-					i += 2
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			q := c
-			b.WriteByte(c)
-			i++
-			for i < n {
-				ch := src[i]
-				b.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					b.WriteByte(src[i])
-				} else if ch == q {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < n && src[i+1] == '/' {
-			for i < n && src[i] != '\n' {
-				i++
-			}
-			b.WriteByte('\n')
-			continue
-		}
-		if c == '/' && i+1 < n && src[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
-				i++
-			}
-			i++
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '#' {
-			// Skip Python line comments (unless C preprocessor directive at line start).
-			trimmedSoFar := strings.TrimRight(b.String(), " \t")
-			isDirective := len(trimmedSoFar) == 0 || trimmedSoFar[len(trimmedSoFar)-1] == '\n'
-			if isDirective {
-				rest := src[i+1:]
-				if strings.HasPrefix(rest, "include") || strings.HasPrefix(rest, "define") ||
-					strings.HasPrefix(rest, "ifdef") || strings.HasPrefix(rest, "ifndef") ||
-					strings.HasPrefix(rest, "endif") || strings.HasPrefix(rest, "pragma") ||
-					strings.HasPrefix(rest, "if ") || strings.HasPrefix(rest, "else") ||
-					strings.HasPrefix(rest, "elif") || strings.HasPrefix(rest, "undef") {
-					b.WriteByte(c)
-					continue
-				}
-			}
-			for i < n && src[i] != '\n' {
-				i++
-			}
-			b.WriteByte('\n')
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
+	return patch.StripSourceComments(src)
 }
 
 // hasRealDeviceKernel reports whether src defines a real GPU kernel outside comments.
@@ -502,20 +418,9 @@ func isPurePyTorchControl(ext, src string) bool {
 	return !hasRealDeviceKernel(src)
 }
 
-// CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)
-// while preserving string literals, trimming whitespace, and dropping blank lines, then returns
-// its SHA-256 hex digest. Detects comment-only or whitespace-only no-op edits before GPU runs.
+// CanonicalCodeHash delegates to L0 patch.CanonicalCodeHash.
 func CanonicalCodeHash(src string) string {
-	stripped := stripSourceComments(src)
-	var lines []string
-	for _, ln := range strings.Split(stripped, "\n") {
-		flat := strings.Join(strings.Fields(ln), " ")
-		if flat != "" {
-			lines = append(lines, flat)
-		}
-	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return hex.EncodeToString(sum[:])
+	return patch.CanonicalCodeHash(src)
 }
 
 func trimMax(s string, maxChars int) string {

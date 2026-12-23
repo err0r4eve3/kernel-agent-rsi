@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -261,6 +263,18 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 			t := *op.Temperature
 			tempPtr = &t
 		}
+		sessionHeader, stickyID := "", ""
+		hasExplicitSession := false
+		for k, v := range op.ExtraHeaders {
+			if (strings.EqualFold(k, "x-opencode-session") || strings.EqualFold(k, "x-session-id")) && strings.TrimSpace(v) != "" {
+				hasExplicitSession = true
+				break
+			}
+		}
+		if !hasExplicitSession && (strings.TrimSpace(ocfg.ControlPath) != "" || strings.TrimSpace(op.Model) != "") {
+			sessionHeader = "x-opencode-session"
+			stickyID = deriveToolLoopStickySessionID(ocfg.ControlPath, op.Model)
+		}
 		cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
 			"strong_proposer": {
 				Name:               "strong_proposer",
@@ -279,6 +293,8 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				Timeout:            op.Timeout,
 				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
+				SessionHeader:      sessionHeader,
+				StickySessionID:    stickyID,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
 			},
@@ -299,6 +315,8 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				Timeout:            op.Timeout,
 				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
+				SessionHeader:      sessionHeader,
+				StickySessionID:    stickyID,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
 			},
@@ -319,6 +337,8 @@ func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 				Timeout:            op.Timeout,
 				MaxRetries:         op.MaxRetries,
 				ResponseFormatJSON: op.ResponseFormatJSON,
+				SessionHeader:      sessionHeader,
+				StickySessionID:    stickyID,
 				ExtraHeaders:       op.ExtraHeaders,
 				ExtraBody:          op.ExtraBody,
 			},
@@ -379,4 +399,9 @@ func expandProfileCmdVars(cmd []string, specDir, configDir string) []string {
 		out[i] = a
 	}
 	return out
+}
+
+func deriveToolLoopStickySessionID(controlPath, model string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(controlPath) + "|" + strings.TrimSpace(model)))
+	return "karsi-tl-" + hex.EncodeToString(sum[:])[:12]
 }

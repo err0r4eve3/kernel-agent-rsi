@@ -166,3 +166,148 @@ func TestQuickEvalBlockedByLintAndProtectedCheck(t *testing.T) {
 		t.Fatalf("expected quick_eval GPU callback to be blocked by lint/protected check, got %d calls", evalCalled)
 	}
 }
+
+func TestCanonicalSourceHashStripsPythonComments(t *testing.T) {
+	base := "def k():\n    x = 1\n    return x\n"
+	commentOnly := "# top note\ndef k():  # inline\n    x = 1\n    return x\n"
+	if CanonicalSourceHash(base) != CanonicalSourceHash(commentOnly) {
+		t.Fatalf("expected Python comment-only edit to keep CanonicalSourceHash identical")
+	}
+}
+
+func TestQuickEvalSubsetDoesNotOverwriteFullBestDraft(t *testing.T) {
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := call.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var toolName, argsJSON string
+		switch n {
+		case 1:
+			toolName = "lint_and_check_patch"
+			argsJSON = `{"hypothesis":"full","family":"tiling","candidate_source":"def f():\n    return 2\n"}`
+		case 2:
+			toolName = "quick_eval"
+			argsJSON = `{}`
+		case 3:
+			toolName = "lint_and_check_patch"
+			argsJSON = `{"hypothesis":"subset","family":"tiling","candidate_source":"def f():\n    return 3\n"}`
+		case 4:
+			toolName = "quick_eval"
+			argsJSON = `{"cases":[0]}`
+		default:
+			toolName = "submit_candidate"
+			argsJSON = `{"hypothesis":"done","family":"tiling"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "call_" + string(rune('0'+n)),
+						"type":     "function",
+						"function": map[string]any{"name": toolName, "arguments": argsJSON},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
+		"strong_proposer": {Name: "strong_proposer", BaseURL: srv.URL, Model: "m", AllowNoAPIKey: true},
+	})
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	lr, err := RunProposalLoop(context.Background(), LoopConfig{
+		Client:         cl,
+		Verifier:       v,
+		MaxToolTurns:   6,
+		PreferTools:    true,
+		AllowWholeFile: true,
+		QuickEvalFn: func(_ context.Context, src string, cases []int) (any, error) {
+			if len(cases) > 0 {
+				return map[string]any{"passed": true, "subset_only": true, "geomean_speedup": 9.9}, nil
+			}
+			return map[string]any{"passed": true, "subset_only": false, "geomean_speedup": 2.5}, nil
+		},
+	}, LoopRequest{
+		Role:         "strong_proposer",
+		FilePath:     "kernel.py",
+		ParentSource: "def f():\n    return 1\n",
+	})
+	if err != nil {
+		t.Fatalf("RunProposalLoop failed: %v", err)
+	}
+	if !strings.Contains(lr.PatchedSource, "return 2") {
+		t.Fatalf("expected full-eval draft (return 2) to win over subset-only draft (return 3), got: %s", lr.PatchedSource)
+	}
+}
+
+func TestEpisodeFSMBlocksDuplicateReadAndAbortsOnTwoStrikes(t *testing.T) {
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := call.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var toolName, argsJSON string
+		switch n {
+		case 1, 2:
+			toolName = "read_hashlines"
+			argsJSON = `{"start_line":1,"end_line":5}`
+		default:
+			toolName = "quick_eval"
+			argsJSON = `{}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "call_" + string(rune('0'+n)),
+						"type":     "function",
+						"function": map[string]any{"name": toolName, "arguments": argsJSON},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
+		"strong_proposer": {Name: "strong_proposer", BaseURL: srv.URL, Model: "m", AllowNoAPIKey: true},
+	})
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	evalCalls := 0
+	lr, err := RunProposalLoop(context.Background(), LoopConfig{
+		Client:       cl,
+		Verifier:     v,
+		MaxToolTurns: 6,
+		PreferTools:  true,
+		QuickEvalFn: func(_ context.Context, _ string, _ []int) (any, error) {
+			evalCalls++
+			return map[string]any{"passed": true, "geomean_speedup": 1.1}, nil
+		},
+	}, LoopRequest{
+		Role:         "strong_proposer",
+		FilePath:     "kernel.py",
+		ParentSource: "def f():\n    return 1\n",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if evalCalls != 0 {
+		t.Fatalf("expected unchanged quick_eval to be blocked, got %d calls", evalCalls)
+	}
+	if !strings.Contains(lr.FailureReason, "2 consecutive anti-idling blocks") {
+		t.Fatalf("expected 2-strike anti-idling abort, got %q", lr.FailureReason)
+	}
+}

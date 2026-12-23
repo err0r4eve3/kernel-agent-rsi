@@ -553,10 +553,14 @@ func SynthesizeDispatchRouter(
 			base = 1.0
 		}
 		for a, v := range variants {
-			if l, ok := v.CaseLatenciesUs[cid]; ok && l > 0 {
-				row[a] = l
-			} else {
+			l, ok := v.CaseLatenciesUs[cid]
+			switch verdict, judged := v.CaseVerdicts[cid]; {
+			case !ok || l <= 0:
 				row[a] = base
+			case judged && verdict != "GAIN" && verdict != "CONTROL_ONLY":
+				row[a] = math.Max(l, base) // no verified gain here, so it must not beat the control
+			default:
+				row[a] = l
 			}
 		}
 		latencies[i] = row

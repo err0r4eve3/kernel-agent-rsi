@@ -202,13 +202,19 @@ func (a *Archive) placeInGrid(node *Candidate) {
 }
 
 // updateSpecialists updates the per-case best even for mixed-effects candidates (only GAIN/CONTROL_ONLY
-// shapes with valid latency). Demoted and stale candidates never qualify.
+// shapes with valid latency). Demoted and stale candidates never qualify, and neither does a kernel that
+// is wrong on any case.
 func (a *Archive) updateSpecialists(node *Candidate) {
 	if a.PerCaseBest == nil {
 		a.PerCaseBest = make(map[int]*Candidate)
 	}
 	if node.StaleSource != "" || (node.Confirmed != nil && !*node.Confirmed) {
 		return
+	}
+	for _, v := range node.CaseVerdicts {
+		if v == "INCORRECT" {
+			return
+		}
 	}
 	for cid, lat := range node.CaseLatenciesUs {
 		if lat <= 0 {
@@ -353,14 +359,23 @@ func (a *Archive) Best() *Candidate {
 	return best
 }
 
-// BestConfirmed returns the highest-speedup candidate that passed the fresh re-test, or the root.
+// confirmedGainPct is the gain of the fresh re-test. The in-loop gain is the maximum of many noisy
+// estimates, so it must not rank candidates that have a re-test.
+func (c *Candidate) confirmedGainPct() float64 {
+	if c.ConfirmGainPct != nil {
+		return *c.ConfirmGainPct
+	}
+	return c.SpeedupPct
+}
+
+// BestConfirmed returns the candidate with the highest gain in the fresh re-test, or the root.
 func (a *Archive) BestConfirmed() *Candidate {
 	var best *Candidate
 	for _, c := range a.All {
-		if !c.Valid || c.Confirmed == nil || !*c.Confirmed || c.SpeedupPct <= 0 {
+		if !c.Valid || c.Confirmed == nil || !*c.Confirmed || c.confirmedGainPct() <= 0 {
 			continue
 		}
-		if best == nil || c.SpeedupPct > best.SpeedupPct {
+		if best == nil || c.confirmedGainPct() > best.confirmedGainPct() {
 			best = c
 		}
 	}

@@ -209,6 +209,26 @@ func computeParentDeltaPct(parentID string, parentSpeedupPct, candGainPct float6
 	return candGainPct - parentSpeedupPct
 }
 
+// trustedTiming reports whether the screen measured the candidate and the measurement counts. A compile
+// error, an early stop, a wrong result, or an invalid protocol says nothing about speed.
+func trustedTiming(rep funnel.ScreenReport) bool {
+	for _, v := range rep.Verdicts {
+		if v.Verdict == "INCORRECT" || v.Verdict == "CHECK_MEASUREMENT" {
+			return false
+		}
+	}
+	return len(rep.Verdicts) > 0
+}
+
+// screenParentDeltaPct is computeParentDeltaPct for a finished screen, and 0 without a trusted timing.
+// The untimed gain of 0% would otherwise look like a collapse against every fast parent.
+func screenParentDeltaPct(rep funnel.ScreenReport, parentID string, parentSpeedupPct, candGainPct float64) float64 {
+	if !trustedTiming(rep) {
+		return 0
+	}
+	return computeParentDeltaPct(parentID, parentSpeedupPct, candGainPct)
+}
+
 // scoreCandidate turns the funnel report into a verdict and the feedback for the next turn.
 func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	c.wallSec = time.Since(c.evalStart).Seconds()
@@ -225,7 +245,7 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	}
 	r.mu.Unlock()
 	c.parentSpeedupPct = parentSpeedupPct
-	c.parentDeltaPct = computeParentDeltaPct(c.snap.parentID, parentSpeedupPct, c.gainPct)
+	c.parentDeltaPct = screenParentDeltaPct(c.rep, c.snap.parentID, parentSpeedupPct, c.gainPct)
 	c.improvedParent = c.rep.Passed && (c.snap.parentID == "" || c.snap.parentID == "root" || parentSpeedupPct <= 0 || c.parentDeltaPct > 0)
 	if c.rep.Passed && !c.improvedParent {
 		c.verdict = "REGRESSION_VS_PARENT"
@@ -255,7 +275,9 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 			c.outcome.bestGainPct = c.gainPct
 		}
 	}
-	if c.snap.parentID != "" && c.snap.parentID != "root" {
+	if !trustedTiming(c.rep) {
+		c.outcome.summary = fmt.Sprintf("%s (%s): %s", c.id, c.fam, c.verdict)
+	} else if c.snap.parentID != "" && c.snap.parentID != "root" {
 		c.outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%% (vs parent %+.2f%%)", c.id, c.fam, c.verdict, c.gainPct, c.parentDeltaPct)
 	} else {
 		c.outcome.summary = fmt.Sprintf("%s (%s): %s %.2f%%", c.id, c.fam, c.verdict, c.gainPct)

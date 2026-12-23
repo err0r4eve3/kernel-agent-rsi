@@ -147,7 +147,3 @@ func WeightedT1GainPctWithMode(summary []T1CaseResult, weights map[int]float64, 
 	}
 	return 100.0 * (1.0 - wCand/wCtrl)
 }
-
-func weightedT1GainPct(summary []T1CaseResult, weights map[int]float64) float64 {
-	return WeightedT1GainPctWithMode(summary, weights, "total_time")
-}

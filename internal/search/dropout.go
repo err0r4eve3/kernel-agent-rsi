@@ -80,8 +80,49 @@ func revertHunk(pLines, cLines []string, h diffHunk) string {
 	return strings.Join(out, "\n")
 }
 
-// runOptimizationDropout ablates each independent diff hunk between best and its parent.
-// Any hunk whose removal stays correct and within 0.5% of best.SpeedupPct is dropped before confirmChampion.
+// dropoutTolerancePct is the slowdown that a shorter kernel may cost.
+const dropoutTolerancePct = 0.5
+
+// dropoutT1Gain screens a source at T1. Every variant goes through here, so their gains are comparable
+// with each other, but not with a T2 gain. A partial or failed screen has no gain.
+func (r *optimizeRun) dropoutT1Gain(ctx context.Context, id, path, family string) (float64, bool) {
+	scfg := r.screenConfig(id, path, family)
+	scfg.T1Only = true
+	scfg.MemoryStore = nil
+	rep, err := r.screen(ctx, scfg)
+	if err != nil || !rep.Passed || rep.ErrorStage != "" || len(rep.T1Summary) != len(r.cfg.Cases) {
+		return 0, false
+	}
+	return funnel.WeightedT1GainPctWithMode(rep.T1Summary, r.cfg.CaseWeights, r.cfg.ObjectiveMode), true
+}
+
+// notSlowerThan times a pruned kernel directly against the original in fresh paired processes. T1 only
+// proposes what to drop: a single short run cannot see a loss of a few percent.
+func (r *optimizeRun) notSlowerThan(ctx context.Context, original *Candidate, prunedPath string) bool {
+	id := "dropout-" + original.ID + "-paired"
+	scfg := r.screenConfig(id, prunedPath, original.Family)
+	scfg.ControlPath = original.SourcePath
+	scfg.MemoryStore = nil // the control is not the root, so the result is no experience
+	scfg.T1Resident = nil
+	scfg.ResidentT2 = false
+	scfg.T1PruneMaxRegressionPct = 0
+	scfg.AdaptiveT2 = false
+	scfg.ResultCacheFile = ""
+	scfg.PromotionRule = funnel.RuleStrict
+	rep, err := r.screen(ctx, scfg)
+	if err != nil {
+		return false
+	}
+	if rep.ErrorStage == "identical_binary" {
+		return true
+	}
+	agg := rep.Aggregate
+	return agg != nil && trustedTiming(rep) && !agg.HasBad && !agg.HasRegression && !agg.HasNoisy && agg.GainPct >= -dropoutTolerancePct
+}
+
+// runOptimizationDropout ablates each independent diff hunk between best and its parent. A hunk is
+// dropped when T1 sees no loss without it, and the result replaces best only when a paired timing
+// against best shows no loss either.
 func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidate) (*Candidate, bool) {
 	if best == nil || best.ID == "root" || r.cfg.Adapter == nil || r.cfg.Verifier == nil {
 		return nil, false
@@ -107,7 +148,10 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		return nil, false
 	}
 	currentSrc := candSrc
-	currentGain := best.SpeedupPct
+	refGain, ok := r.dropoutT1Gain(ctx, "dropout-"+best.ID+"-ref", best.SourcePath, best.Family)
+	if !ok {
+		return nil, false
+	}
 	dropped := 0
 	for idx := len(hunks) - 1; idx >= 0; idx-- {
 		if ctx.Err() != nil {
@@ -125,19 +169,9 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		if werr := os.WriteFile(trialPath, []byte(trialSrc), 0o644); werr != nil {
 			continue
 		}
-		scfg := r.screenConfig(fmt.Sprintf("dropout-%s-h%d", best.ID, idx), trialPath, best.Family)
-		scfg.T1Only = true
-		scfg.MemoryStore = nil
-		rep, serr := r.screen(ctx, scfg)
-		if serr != nil || rep.ErrorStage != "" || len(rep.T1Summary) == 0 {
-			continue
-		}
-		t1Gain := funnel.WeightedT1GainPctWithMode(rep.T1Summary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
-		if t1Gain >= currentGain-0.5 {
+		t1Gain, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d", best.ID, idx), trialPath, best.Family)
+		if ok && t1Gain >= refGain-dropoutTolerancePct {
 			currentSrc = trialSrc
-			if t1Gain > currentGain {
-				currentGain = t1Gain
-			}
 			dropped++
 		}
 	}
@@ -148,6 +182,9 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	}
 	outPath := filepath.Join(r.outDir, fmt.Sprintf("%s-dropout%s", best.ID, r.ext))
 	if err := os.WriteFile(outPath, []byte(currentSrc), 0o644); err != nil {
+		return nil, false
+	}
+	if !r.notSlowerThan(ctx, best, outPath) {
 		return nil, false
 	}
 	pruned := *best

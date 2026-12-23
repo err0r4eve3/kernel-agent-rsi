@@ -94,7 +94,7 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 	xg, xv := screenVerdictGain(xrep, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
 	xLats, xVerds, _ := extractCaseMetrics(xrep.Verdicts)
 	bestParentGain := math.Max(c.gainPct, partner.SpeedupPct)
-	deltaOverBest := computeParentDeltaPct("parents", bestParentGain, xg)
+	deltaOverBest := screenParentDeltaPct(xrep, "parents", bestParentGain, xg)
 	xValid := xrep.Passed && deltaOverBest > 0
 	if xrep.Passed && deltaOverBest <= 0 {
 		xv = "REGRESSION_VS_PARENT"

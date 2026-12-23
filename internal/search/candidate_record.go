@@ -161,7 +161,7 @@ func (r *optimizeRun) libEffPct(caseLats map[int]float64) float64 {
 func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
 	if c.improvedParent && c.parentDeltaPct > 0 && r.arch.PromoteStagedParent(c.snap.parentID) {
 		r.sum.Telemetry.StagedPromotions++
-	} else if !c.improvedParent && c.stagingTTL > 0 && isStageableVerdict(c.verdict) {
+	} else if !c.improvedParent && c.stagingTTL > 0 && trustedTiming(c.rep) && isStageableVerdict(c.verdict) {
 		maxReg := r.cfg.MaxStagingRegressionPct
 		if maxReg <= 0 {
 			maxReg = 10.0

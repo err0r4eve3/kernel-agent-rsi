@@ -14,7 +14,7 @@ func (s *screenRun) gateT1() (bool, error) {
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	prunedAuditSample := false
 	if !s.t1Rejected && !cfg.T1Only && cfg.T1PruneMaxRegressionPct < 0 && len(rep.T1Summary) > 0 {
-		t1Gain := weightedT1GainPct(rep.T1Summary, cfg.CaseWeights)
+		t1Gain := WeightedT1GainPctWithMode(rep.T1Summary, cfg.CaseWeights, cfg.ObjectiveMode)
 		if t1Gain < cfg.T1PruneMaxRegressionPct {
 			s.t1Rejected = true
 			rep.PromotionStats.T1RegressionPruned = 1

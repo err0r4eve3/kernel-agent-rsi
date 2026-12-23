@@ -28,11 +28,19 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_rules import (  # noqa: E402
     build_corner_bucket_counts,
+    build_high_logit_override,
+    build_masked_neginf_override,
+    build_strided_view_override,
+    check_double_run_determinism,
     counts_to_offsets,
     query_b_seed_offset,
     replay_seed_offset,
+    uses_nondeterministic_atomics,
     verify_bucket_conservation,
+    verify_strided_canaries,
 )
+
+TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
 
 ATOL = 1e-2
 RTOL = 1e-2
@@ -535,6 +543,38 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
         bundle["corner_expand"] = corner_expand
         bundle["corner_offsets"] = corner["offsets"]
         bundle["corner_counts"] = corner["counts"]
+
+    if TL_PROBES_ENABLED:
+        with torch.no_grad():
+            hl_ov = build_high_logit_override(inputs, fresh)
+            if hl_ov is not None:
+                try:
+                    outs_hl = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, hl_ov)]
+                    if outs_hl and all((not t.is_floating_point()) or bool(torch.isfinite(t).all().item()) for t in outs_hl):
+                        bundle["high_logit"] = outs_hl
+                except Exception:
+                    pass
+
+            ni_ov = build_masked_neginf_override(inputs)
+            if ni_ov is not None:
+                try:
+                    outs_ni = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, ni_ov)]
+                    if outs_ni and all((not t.is_floating_point()) or (not bool(torch.isnan(t).any().item())) for t in outs_ni):
+                        bundle["neginf_mask"] = outs_ni
+                except Exception:
+                    pass
+
+            st_ov, _ = build_strided_view_override(inputs)
+            if st_ov:
+                try:
+                    outs_st = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, st_ov)]
+                    if len(outs_st) == len(outs_a) and all(
+                        compare("ref_strided", g.to(DEVICE), w) is None for g, w in zip(outs_st, outs_a)
+                    ):
+                        bundle["strided_supported"] = True
+                except Exception:
+                    pass
+
     # Restore set_a so caller can draw set_b cleanly.
     for k, v in set_a.items():
         inputs[k].copy_(v)
@@ -600,18 +640,35 @@ def _load_ref(path):
 
 
 def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, prefix=""):
-    """Run candidate across Set A, Set B, algebraic probe, and corner CSR buckets.
+    """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
     Returns (errors, mutated, oracle_doc)."""
     names = list(defn["outputs"].keys())
     errors = []
+    outs_a2 = None
     outs_alg = None
     outs_corner = None
+    outs_hl = None
+    outs_ni = None
+    outs_st = None
+    st_can = []
     corner = None
+    allow_atomic = False
+    if TL_PROBES_ENABLED and ARGS.source and os.path.exists(ARGS.source):
+        try:
+            with open(ARGS.source, encoding="utf-8", errors="ignore") as _sf:
+                allow_atomic = uses_nondeterministic_atomics(_sf.read())
+        except Exception:
+            allow_atomic = False
+
     with torch.no_grad():
         for k, v in set_a.items():
             inputs[k].copy_(v)
         outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
         _SYNC()
+
+        if TL_PROBES_ENABLED:
+            outs_a2 = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+            _SYNC()
 
         if "algebraic" in ref:
             alg_ov = build_algebraic_override(inputs, fresh)
@@ -627,6 +684,33 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                 outs_corner = [t.clone() for t in eval_with_override(fn, defn, inputs, corner["overrides"])]
                 _SYNC()
 
+        if TL_PROBES_ENABLED and "high_logit" in ref:
+            hl_ov = build_high_logit_override(inputs, fresh)
+            if hl_ov is not None:
+                try:
+                    outs_hl = [t.clone() for t in eval_with_override(fn, defn, inputs, hl_ov)]
+                    _SYNC()
+                except Exception as exc:
+                    errors.append(f"{prefix}[high_logit] runtime error: {exc}")
+
+        if TL_PROBES_ENABLED and "neginf_mask" in ref:
+            ni_ov = build_masked_neginf_override(inputs)
+            if ni_ov is not None:
+                try:
+                    outs_ni = [t.clone() for t in eval_with_override(fn, defn, inputs, ni_ov)]
+                    _SYNC()
+                except Exception as exc:
+                    errors.append(f"{prefix}[neginf_mask] runtime error: {exc}")
+
+        if TL_PROBES_ENABLED and ref.get("strided_supported"):
+            st_ov, st_can = build_strided_view_override(inputs)
+            if st_ov:
+                try:
+                    outs_st = [t.clone() for t in eval_with_override(fn, defn, inputs, st_ov)]
+                    _SYNC()
+                except Exception as exc:
+                    errors.append(f"{prefix}[strided_view] runtime error: {exc}")
+
         for k, v in set_b.items():
             inputs[k].copy_(v)
         outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
@@ -639,6 +723,16 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     if mutated:
         errors.append(f"{prefix}candidate mutated read-only input(s): {mutated}")
 
+    if TL_PROBES_ENABLED and outs_a2 is not None:
+        det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
+        if det_err:
+            errors.append(f"{prefix}[determinism] {det_err}")
+
+    if st_can:
+        can_err = verify_strided_canaries(st_can)
+        if can_err:
+            errors.append(f"{prefix}[strided_view] {can_err}")
+
     if len(outs_a) != len(names):
         errors.append(f"{prefix}candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
     else:
@@ -647,6 +741,12 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
             checks.append(("algebraic", outs_alg, ref["algebraic"]))
         if outs_corner is not None and "corner" in ref:
             checks.append(("corner_buckets", outs_corner, ref["corner"]))
+        if outs_hl is not None and "high_logit" in ref:
+            checks.append(("high_logit", outs_hl, ref["high_logit"]))
+        if outs_ni is not None and "neginf_mask" in ref:
+            checks.append(("neginf_mask", outs_ni, ref["neginf_mask"]))
+        if outs_st is not None and ref.get("strided_supported"):
+            checks.append(("strided_view", outs_st, ref["A"]))
         for tag, outs, wants in checks:
             if len(outs) != len(names):
                 errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")

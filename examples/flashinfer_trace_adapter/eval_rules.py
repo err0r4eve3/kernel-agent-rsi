@@ -7,10 +7,15 @@ bucket distributions, and routing conservation on any host.
 import hashlib
 import os
 import random
+import re
 
 DEFAULT_QUERY_B_SEED_OFFSET = 7919
 DEFAULT_CONFIRM_SEED_OFFSET = 1000003
 DEFAULT_REPLAY_SEED_OFFSET = 15485863
+
+_ATOMIC_RE = re.compile(
+    r"\b(?:tl\.atomic_(?:add|max|min|cas|xchg|and|or|xor)|atomicAdd|atomicMax|atomicMin|atomicCAS|atomicExch)\b"
+)
 
 
 def query_b_seed_offset() -> int:
@@ -139,3 +144,208 @@ def verify_bucket_conservation(offsets: list, expected_counts: list, total_rows=
 def seed_input_digest(seed: int, case_id: int, slot: str) -> str:
     h = hashlib.sha256(f"{seed}:{case_id}:{slot}".encode()).hexdigest()
     return h
+
+
+def uses_nondeterministic_atomics(source_text: str) -> bool:
+    """Return True if candidate source (ignoring single-line comments) uses atomic RMW ops."""
+    if not source_text:
+        return False
+    cleaned = []
+    for line in source_text.splitlines():
+        no_py = line.split("#", 1)[0]
+        # Avoid stripping Python floor-div `//` when line has no C block/semicolon cues.
+        if "//" in no_py and (";" in no_py or "{" in no_py or "}" in no_py or no_py.lstrip().startswith("//")):
+            no_py = no_py.split("//", 1)[0]
+        cleaned.append(no_py)
+    return bool(_ATOMIC_RE.search("\n".join(cleaned)))
+
+
+def check_double_run_determinism(outs_1, outs_2, allow_atomic_tol: bool = False, atol: float = 0.0, rtol: float = 0.0):
+    """Verify two back-to-back calls on identical inputs agree bitwise (or within atol/rtol for atomics).
+
+    Returns ``None`` when consistent, or an explanatory error string when nondeterminism is detected.
+    """
+    import torch
+
+    if len(outs_1) != len(outs_2):
+        return f"determinism: output count {len(outs_1)} != {len(outs_2)}"
+    for i, (a, b) in enumerate(zip(outs_1, outs_2)):
+        if a.shape != b.shape:
+            return f"determinism: out[{i}] shape {tuple(a.shape)} != {tuple(b.shape)}"
+        if a.dtype != b.dtype:
+            return f"determinism: out[{i}] dtype {a.dtype} != {b.dtype}"
+        if a.numel() == 0:
+            continue
+        if not allow_atomic_tol or not a.is_floating_point():
+            ba = a.detach().contiguous().reshape(-1).view(torch.uint8)
+            bb = b.detach().contiguous().reshape(-1).view(torch.uint8)
+            diff = ba != bb
+            if bool(diff.any().item()):
+                n_bad = int(diff.sum().item())
+                return f"determinism: out[{i}] bitwise mismatch across identical-input double run ({n_bad} bytes differ)"
+        else:
+            fa = a.detach().float()
+            fb = b.detach().float()
+            nan_mismatch = torch.isnan(fa) != torch.isnan(fb)
+            inf_mismatch = (torch.isinf(fa) != torch.isinf(fb)) | (
+                torch.isinf(fa) & torch.isinf(fb) & (torch.sign(fa) != torch.sign(fb))
+            )
+            if bool((nan_mismatch | inf_mismatch).any().item()):
+                return f"determinism: out[{i}] NaN/Inf pattern mismatch across atomic double run"
+            both_fin = torch.isfinite(fa) & torch.isfinite(fb)
+            if bool(both_fin.any().item()):
+                adiff = (fa[both_fin] - fb[both_fin]).abs()
+                tol = float(atol) + float(rtol) * fb[both_fin].abs()
+                if bool((adiff > tol).any().item()):
+                    mx = float(adiff.max().item())
+                    return f"determinism: out[{i}] atomic double-run max_abs_diff={mx:.4g} exceeds atol={atol} rtol={rtol}"
+    return None
+
+
+def build_high_logit_override(inputs: dict, fresh=None):
+    """Build a high-magnitude logit override to catch unsafe exp(logit) overflow (TensorLean class).
+
+    Targets attention (query + scale or query + kv) and direct logit/gating tensors; returns None
+    for operators without softmax/logit dynamic range.
+    """
+    import torch
+
+    # Pattern A: query tensor(s) + explicit softmax scale scalar.
+    scale_key = next(
+        (s for s in ("sm_scale", "scale", "softmax_scale") if isinstance(inputs.get(s), (int, float))),
+        None,
+    )
+    q_keys = [
+        k for k, v in inputs.items()
+        if k.lower().startswith("q") and torch.is_tensor(v) and v.is_floating_point()
+    ]
+    if scale_key is not None and q_keys:
+        ov = {k: (inputs[k].float() * 4.0).to(inputs[k].dtype) for k in q_keys}
+        ov[scale_key] = float(inputs[scale_key]) * 12.0
+        return ov
+
+    # Pattern B: attention query `q` + `kv*`/`key*` tensor without explicit scale scalar.
+    if (
+        "q" in inputs
+        and torch.is_tensor(inputs["q"])
+        and inputs["q"].is_floating_point()
+        and any(
+            ("kv" in k.lower() or "key" in k.lower()) and torch.is_tensor(v) and v.is_floating_point()
+            for k, v in inputs.items()
+            if k != "q"
+        )
+    ):
+        return {"q": (inputs["q"].float() * 24.0).to(inputs["q"].dtype)}
+
+    # Pattern C: direct logit / gating tensor.
+    # Shift each row so its maximum crosses the fp32 exp() overflow threshold (88.72) while
+    # preserving relative gaps in [-20, 0] to avoid artificial topk/softmax saturation ties.
+    for key in ("gating_output", "logits", "scores", "attn_logits"):
+        t = inputs.get(key)
+        if torch.is_tensor(t) and t.is_floating_point() and t.dim() >= 1 and t.shape[-1] >= 2:
+            xf = t.detach().float()
+            x_shift = (xf - xf.amax(dim=-1, keepdim=True)) * 2.0 + 100.0
+            return {key: x_shift.to(t.dtype)}
+    return None
+
+
+def build_masked_neginf_override(inputs: dict):
+    """Set leading columns of row 0 in direct logit/gating tensors to -inf (TensorLean Liger #1660).
+
+    Leaves the trailing half of the row finite so reference softmax/topk remain well-defined.
+    """
+    import torch
+
+    for key in ("gating_output", "logits", "scores", "attn_bias"):
+        t = inputs.get(key)
+        if torch.is_tensor(t) and t.is_floating_point() and t.dim() >= 2 and t.shape[-1] >= 8:
+            x = t.detach().clone()
+            k = min(64, x.shape[-1] // 2)
+            x[..., 0, :k] = -float("inf")
+            return {key: x}
+    return None
+
+
+def build_strided_view_override(
+    inputs: dict,
+    max_numel: int = 4_194_304,
+    pad_cols: int = 16,
+    storage_offset_elems: int = 1,
+):
+    """Wrap eligible 2D+ float inputs in non-contiguous, non-16B-aligned views padded with NaN canaries.
+
+    Returns ``(overrides_dict, canaries_list)``. Unmasked tail reads ingest NaN; OOB writes corrupt
+    the canary guard zones checked by ``verify_strided_canaries``.
+    """
+    import torch
+
+    overrides = {}
+    canaries = []
+    for k, t in inputs.items():
+        if not (torch.is_tensor(t) and t.is_floating_point() and t.dim() >= 2):
+            continue
+        D = int(t.shape[-1])
+        if D < 2 or t.numel() == 0 or t.numel() > max_numel:
+            continue
+        outer = int(t.numel()) // D
+        D_pad = D + int(pad_cols)
+        off = int(storage_offset_elems)
+        raw = torch.full((off + outer * D_pad + int(pad_cols),), float("nan"), dtype=t.dtype, device=t.device)
+        body = raw[off : off + outer * D_pad].view(outer, D_pad)
+        sub = body[:, :D]
+        sub.copy_(t.reshape(outer, D))
+        view = sub.view(t.shape)
+        if view.is_contiguous():
+            continue
+        overrides[k] = view
+        canaries.append((k, raw, off, outer * D_pad, body, D))
+    return overrides, canaries
+
+
+def verify_strided_canaries(canaries: list):
+    """Check that NaN sentinel guard zones around strided input views were not overwritten."""
+    import torch
+
+    for k, raw, off, body_len, body, D in canaries:
+        if off > 0 and not bool(torch.isnan(raw[:off]).all().item()):
+            return f"strided_canary: leading guard before input '{k}' was overwritten"
+        tail = raw[off + body_len :]
+        if tail.numel() > 0 and not bool(torch.isnan(tail).all().item()):
+            return f"strided_canary: trailing guard after input '{k}' was overwritten"
+        if not bool(torch.isnan(body[:, D:]).all().item()):
+            return f"strided_canary: row-padding guard inside input '{k}' was overwritten"
+    return None
+
+
+def alloc_canary_tensor(shape, dtype, device="cpu", pad_elems: int = 64):
+    """Allocate an output tensor surrounded by pre/post sentinel guard zones."""
+    import torch
+
+    total_inner = 1
+    for s in shape:
+        total_inner *= int(s)
+    pad = max(1, int(pad_elems))
+    sentinel = float("nan") if dtype.is_floating_point else -12345
+    raw = torch.full((pad + total_inner + pad,), sentinel, dtype=dtype, device=device)
+    view = raw[pad : pad + total_inner].view(shape)
+    return view, (raw, pad, total_inner, sentinel)
+
+
+def verify_canary_tensor(record):
+    """Verify pre/post sentinel guard zones around an output canary tensor are untouched."""
+    import torch
+
+    raw, pad, total_inner, sentinel = record
+    pre = raw[:pad]
+    post = raw[pad + total_inner :]
+    if raw.dtype.is_floating_point:
+        ok_pre = bool(torch.isnan(pre).all().item())
+        ok_post = bool(torch.isnan(post).all().item())
+    else:
+        ok_pre = bool((pre == sentinel).all().item())
+        ok_post = bool((post == sentinel).all().item())
+    if not ok_pre:
+        return "output_canary: leading guard zone overwritten (OOB underflow write)"
+    if not ok_post:
+        return "output_canary: trailing guard zone overwritten (OOB overflow write)"
+    return None

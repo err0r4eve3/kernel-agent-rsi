@@ -29,6 +29,7 @@ Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|res
 - `REFUTED_ON_OTHER_PARENT` may work on the current parent. `CLOSED_REFUTED` failed on this one.
 - `NOISY` and `INCONCLUSIVE` are neither a gain nor a failure. Look for a larger effect.
 - When local edits stop paying, change the structure: data layout, work split, fusion, memory traffic.
+- Handle real tensor layouts and edge values: respect input `.stride()` (or call `.contiguous()`), mask tail loads/stores, guard `m == -inf` in online softmax, and cast `pid * stride` offsets to `int64`.
 - `kb_search` and `kb_get` hold hardware limits and known patterns, `hw_get` the device data, and `profile_analyze` reads profiler reports.
 
 ## Limits

@@ -479,6 +479,30 @@
       "source": "__global__ void add(const float* a, const float* b, float* c, int n) {\n  int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) c[i] = a[i] + b[i];\n}\n",
       "expected_passed": true,
       "expected_rules": []
+    },
+    {
+      "name": "cuda_kp28_unpaired_tcgen05",
+      "source": "__global__ void mm() { tcgen05_mma(); }\n",
+      "expected_passed": false,
+      "expected_rules": ["KP28"]
+    },
+    {
+      "name": "cuda_kp28_paired_tcgen05",
+      "source": "__global__ void mm() { tcgen05_mma(); tcgen05.wait::ld; }\n",
+      "expected_passed": true,
+      "expected_rules": []
+    },
+    {
+      "name": "triton_kp27_int32_stride_warning",
+      "source": "import triton\nimport triton.language as tl\n@triton.jit\ndef k(x_ptr, stride_x, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    tl.load(x_ptr + pid * stride_x + tl.arange(0, BLOCK))\ndef run(x):\n    k[(1,)](x, x.stride(0), BLOCK=64)\n",
+      "expected_passed": true,
+      "expected_rules": ["KP27"]
+    },
+    {
+      "name": "triton_kp27_int64_clean",
+      "source": "import triton\nimport triton.language as tl\n@triton.jit\ndef k(x_ptr, stride_x: tl.int64, BLOCK: tl.constexpr):\n    pid = tl.program_id(0).to(tl.int64)\n    tl.load(x_ptr + pid * stride_x + tl.arange(0, BLOCK))\ndef run(x):\n    k[(1,)](x, x.stride(0), BLOCK=64)\n",
+      "expected_passed": true,
+      "expected_rules": []
     }
   ]
 }

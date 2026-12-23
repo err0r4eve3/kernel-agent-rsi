@@ -1912,6 +1912,240 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    // KP27: Triton int32 program_id/index multiplied by stride (TensorLean int32 overflow class).
+    if is_triton {
+        let re_jit = Regex::new(r"^\s*@triton\.jit\b").unwrap();
+        let re_def = Regex::new(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(").unwrap();
+        let re_param_i64 = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*tl\.int64\b").unwrap();
+        let re_assign = Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$").unwrap();
+        let re_i64_cast = Regex::new(r"(?i)\.to\s*\(\s*tl\.int64\s*\)|tl\.full\s*\([^)]*tl\.int64").unwrap();
+        let re_idx_src = Regex::new(r"\btl\.(?:program_id|arange)\s*\(|\.to\s*\(\s*tl\.int32\s*\)").unwrap();
+        let re_ident = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        let re_stride_name = Regex::new(r"(?i)^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
+        let is_stride_ident = |s: &str| -> bool {
+            re_stride_name.is_match(s) && s.to_ascii_lowercase().contains("stride")
+        };
+        let re_mul = Regex::new(
+            r"(?P<lhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(?P<rhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap();
+
+        let mut i = 0usize;
+        while i < code_lines.len() {
+            if !re_jit.is_match(&code_lines[i].1) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < code_lines.len() && code_lines[j].1.trim().is_empty() {
+                j += 1;
+            }
+            while j < code_lines.len() && code_lines[j].1.trim_start().starts_with('@') {
+                j += 1;
+            }
+            if j >= code_lines.len() {
+                break;
+            }
+            let Some(def_caps) = re_def.captures(&code_lines[j].1) else {
+                i = j + 1;
+                continue;
+            };
+            let def_indent = def_caps[1].len();
+            let mut sig_buf = String::new();
+            let mut k = j;
+            while k < code_lines.len() {
+                sig_buf.push_str(&code_lines[k].1);
+                sig_buf.push('\n');
+                if code_lines[k].1.contains("):") || code_lines[k].1.trim_end().ends_with(':') {
+                    k += 1;
+                    break;
+                }
+                k += 1;
+            }
+            let mut int64_vars: BTreeSet<String> = BTreeSet::new();
+            for caps in re_param_i64.captures_iter(&sig_buf) {
+                int64_vars.insert(caps[1].to_string());
+            }
+            let mut int32_idx_vars: BTreeSet<String> = BTreeSet::new();
+            let mut warned = false;
+            while k < code_lines.len() {
+                let (ln, c) = &code_lines[k];
+                let trimmed = c.trim();
+                if !trimmed.is_empty() {
+                    let indent = c.len() - c.trim_start().len();
+                    if indent <= def_indent {
+                        break;
+                    }
+                    // Single-pass sequential check: inspect multiplications BEFORE applying
+                    // any reassignment on this line so a later `.to(tl.int64)` cannot mask
+                    // an earlier int32 `pid * stride` multiplication.
+                    if !warned {
+                        for mc in re_mul.captures_iter(c) {
+                            let lhs = &mc["lhs"];
+                            let rhs = &mc["rhs"];
+                            let m_end = mc.get(0).map(|m| m.end()).unwrap_or(c.len());
+                            let tail = &c[m_end..];
+                            let lhs_i64_inline = lhs.contains("tl.int64") || tail.trim_start().starts_with(".to(tl.int64)");
+                            let lhs_idx = (lhs.starts_with("tl.program_id") || int32_idx_vars.contains(lhs))
+                                && !int64_vars.contains(lhs)
+                                && !lhs_i64_inline;
+                            let rhs_idx = (rhs.starts_with("tl.program_id") || int32_idx_vars.contains(rhs))
+                                && !int64_vars.contains(rhs);
+                            let lhs_stride = is_stride_ident(lhs) && !int64_vars.contains(lhs);
+                            let rhs_stride = is_stride_ident(rhs) && !int64_vars.contains(rhs);
+                            if (lhs_idx && rhs_stride) || (rhs_idx && lhs_stride) {
+                                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                                diags.push(LintDiagnostic {
+                                    rule_id: "KP27".into(),
+                                    severity: Severity::Warning,
+                                    line: *ln,
+                                    message: "triton-int32-stride-overflow: 32-bit program_id/index multiplied by stride wraps past 2^31 elements; cast index or stride with .to(tl.int64)".into(),
+                                    excerpt: excerpt_of(orig),
+                                });
+                                warned = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ac) = re_assign.captures(c) {
+                        let lhs = ac[1].to_string();
+                        let rhs = &ac[2];
+                        if re_i64_cast.is_match(rhs) {
+                            int64_vars.insert(lhs.clone());
+                            int32_idx_vars.remove(&lhs);
+                        } else if !rhs.contains("tl.int64") && !rhs.contains("int64") {
+                            if re_idx_src.is_match(rhs) {
+                                int32_idx_vars.insert(lhs);
+                            } else if re_ident.find_iter(rhs).any(|m| int32_idx_vars.contains(m.as_str()))
+                                && (rhs.contains("//") || rhs.contains('%') || rhs.contains('+') || rhs.contains('-') || rhs.trim() == lhs || rhs.split_whitespace().count() == 1)
+                            {
+                                int32_idx_vars.insert(lhs);
+                            }
+                        }
+                    }
+                }
+                k += 1;
+            }
+            i = k;
+        }
+    }
+
+    // KP28: SM90/SM100 async primitive sync hazards (TensorLean FA4 / DeepGEMM / TileLang classes).
+    // Note: PTX instructions often appear inside inline asm string literals, so strip only comments
+    // (/* ... */ block comments, // and # line comments, preserving string contents and line numbers).
+    let kp28_source = if is_cuda_cpp {
+        let mut out = String::with_capacity(source.len());
+        let bytes = source.as_bytes();
+        let mut bi = 0usize;
+        let mut in_block_comment = false;
+        let mut in_str = false;
+        let mut escape = false;
+        while bi < bytes.len() {
+            let b = bytes[bi];
+            if in_block_comment {
+                if b == b'*' && bi + 1 < bytes.len() && bytes[bi + 1] == b'/' {
+                    out.push(' ');
+                    out.push(' ');
+                    bi += 2;
+                    in_block_comment = false;
+                } else if b == b'\n' {
+                    out.push('\n');
+                    bi += 1;
+                } else {
+                    out.push(' ');
+                    bi += 1;
+                }
+            } else if in_str {
+                out.push(b as char);
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                bi += 1;
+            } else if b == b'/' && bi + 1 < bytes.len() && bytes[bi + 1] == b'*' {
+                out.push(' ');
+                out.push(' ');
+                bi += 2;
+                in_block_comment = true;
+            } else if b == b'"' {
+                in_str = true;
+                out.push('"');
+                bi += 1;
+            } else {
+                out.push(b as char);
+                bi += 1;
+            }
+        }
+        out
+    } else {
+        source.to_string()
+    };
+    let kp28_lines: Vec<(usize, String)> = kp28_source
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            let trimmed = if is_cuda_cpp {
+                line.split("//").next().unwrap_or(line)
+            } else {
+                line.split('#').next().unwrap_or(line)
+            };
+            (idx + 1, trimmed.to_string())
+        })
+        .collect();
+    let kp28_full = kp28_lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+    if is_cuda_cpp || is_tilelang || kp28_full.contains("tcgen05") || kp28_full.contains("mbarrier") || kp28_full.contains("st.bulk") || kp28_full.contains("cp.async.bulk") {
+        let re_tcgen05_op = Regex::new(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b").unwrap();
+        let re_tcgen05_sync = Regex::new(r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b").unwrap();
+        let has_tcgen05_sync = kp28_lines.iter().any(|(_, c)| re_tcgen05_sync.is_match(c));
+        if !has_tcgen05_sync {
+            if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_tcgen05_op.is_match(c)) {
+                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP28".into(),
+                    severity: Severity::Error,
+                    line: *ln,
+                    message: "async-tcgen05-unpaired-wait: tcgen05 async MMA/TMEM operation detected with no tcgen05.wait/commit or barrier wait in file".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+
+        let re_bulk_op = Regex::new(r"\b(?:cp\.async\.bulk|st\.bulk)\b").unwrap();
+        let re_bulk_sync = Regex::new(r"\b(?:mbarrier[._](?:try_wait|test_wait|wait|arrive|complete_tx)|fence\.proxy\.async|cp\.async\.bulk\.wait_group|bar\.sync|__syncthreads|arrive_and_wait|wait_group)\b").unwrap();
+        let has_bulk_sync = kp28_lines.iter().any(|(_, c)| re_bulk_sync.is_match(c));
+        if !has_bulk_sync {
+            if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_bulk_op.is_match(c)) {
+                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP28".into(),
+                    severity: Severity::Error,
+                    line: *ln,
+                    message: "async-bulk-unpaired-sync: cp.async.bulk/st.bulk detected with no mbarrier/fence.proxy.async/wait_group/block sync in file".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+
+        let re_mbar_init = Regex::new(r"\bmbarrier(?:\.init|_init)\b").unwrap();
+        let re_elect_guard = Regex::new(r"\belect_one[A-Za-z0-9_]*\b|\b(?:threadIdx\.x|tid|lane|lane_id|laneid)\s*==\s*0\b|%\s*32\s*==\s*0\b").unwrap();
+        let has_elect_guard = kp28_lines.iter().any(|(_, c)| re_elect_guard.is_match(c));
+        if !has_elect_guard {
+            if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_mbar_init.is_match(c)) {
+                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP28".into(),
+                    severity: Severity::Warning,
+                    line: *ln,
+                    message: "mbarrier-init-without-elect: mbarrier initialization detected without elect_one or thread/lane-0 leader guard (PTX UB if executed by all lanes)".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
     build_report("kernel", diags)
 }
 
@@ -3099,6 +3333,106 @@ def gemm(A, B, C):
         };
         let r26_cuda = lint_kernel_source(bad_swizzle, &cuda_pol);
         assert!(!r26_cuda.diagnostics.iter().any(|d| d.rule_id == "KP26"), "{r26_cuda:?}");
+    }
+
+    #[test]
+    fn test_kp27_kp28_tensorlean_rules() {
+        let py_pol = PreflightPolicy {
+            language: "python".into(),
+            ..Default::default()
+        };
+        // KP27: warns on unpromoted int32 program_id/derived index * stride; stays passed=true.
+        let triton_i32 = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x_ptr, stride_x, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    row = pid // 2
+    offs = row * stride_x + tl.arange(0, BLOCK)
+    tl.load(x_ptr + offs)
+def run(x):
+    k[(1,)](x, x.stride(0), BLOCK=64)
+"#;
+        let r27 = lint_kernel_source(triton_i32, &py_pol);
+        assert!(r27.passed, "KP27 must be warning-only: {r27:?}");
+        assert_eq!(
+            r27.diagnostics.iter().filter(|d| d.rule_id == "KP27" && d.severity == Severity::Warning).count(),
+            1,
+            "{r27:?}"
+        );
+
+        let triton_i64 = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x_ptr, stride_x: tl.int64, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * stride_x + tl.arange(0, BLOCK)
+    tl.load(x_ptr + offs)
+def run(x):
+    k[(1,)](x, x.stride(0), BLOCK=64)
+"#;
+        let r27_ok = lint_kernel_source(triton_i64, &py_pol);
+        assert!(!r27_ok.diagnostics.iter().any(|d| d.rule_id == "KP27"), "{r27_ok:?}");
+
+        // KP28: unpaired tcgen05 and st.bulk are Error; paired pass.
+        let cu_pol = PreflightPolicy {
+            language: "cuda".into(),
+            allow_cuda_tokens: vec!["asm volatile".into()],
+            ..Default::default()
+        };
+        let bad_tcgen = "__global__ void k() { asm volatile(\"tcgen05.mma.cta_group::1\"); }\n";
+        let r28_tc = lint_kernel_source(bad_tcgen, &cu_pol);
+        assert!(!r28_tc.passed && r28_tc.diagnostics.iter().any(|d| d.rule_id == "KP28" && d.severity == Severity::Error), "{r28_tc:?}");
+
+        let ok_tcgen = "__global__ void k() { asm volatile(\"tcgen05.mma.cta_group::1\"); asm volatile(\"tcgen05.wait::ld\"); }\n";
+        let r28_tc_ok = lint_kernel_source(ok_tcgen, &cu_pol);
+        assert!(r28_tc_ok.passed && !r28_tc_ok.diagnostics.iter().any(|d| d.rule_id == "KP28"), "{r28_tc_ok:?}");
+
+        let bad_bulk = "__global__ void k() { asm volatile(\"st.bulk [smem], 128;\"); }\n";
+        let r28_bulk = lint_kernel_source(bad_bulk, &cu_pol);
+        assert!(!r28_bulk.passed && r28_bulk.diagnostics.iter().any(|d| d.rule_id == "KP28" && d.severity == Severity::Error), "{r28_bulk:?}");
+
+        let ok_bulk = "__global__ void k() { asm volatile(\"st.bulk [smem], 128;\"); asm volatile(\"fence.proxy.async.shared::cta;\"); }\n";
+        let r28_bulk_ok = lint_kernel_source(ok_bulk, &cu_pol);
+        assert!(r28_bulk_ok.passed && !r28_bulk_ok.diagnostics.iter().any(|d| d.rule_id == "KP28"), "{r28_bulk_ok:?}");
+
+        let bad_mbar = "__global__ void k() { mbarrier_init(&bar, 1); }\n";
+        let r28_mbar = lint_kernel_source(bad_mbar, &cu_pol);
+        assert!(r28_mbar.passed && r28_mbar.diagnostics.iter().any(|d| d.rule_id == "KP28" && d.severity == Severity::Warning), "{r28_mbar:?}");
+
+        let ok_mbar = "__global__ void k() { if (elect_one_sync()) mbarrier_init(&bar, 1); }\n";
+        let r28_mbar_ok = lint_kernel_source(ok_mbar, &cu_pol);
+        assert!(r28_mbar_ok.passed && !r28_mbar_ok.diagnostics.iter().any(|d| d.rule_id == "KP28"), "{r28_mbar_ok:?}");
+
+        let ok_block_comment = "/* tcgen05.mma.cta_group::1 */\n__global__ void k() {}\n";
+        let r28_bc_ok = lint_kernel_source(ok_block_comment, &cu_pol);
+        assert!(r28_bc_ok.passed && !r28_bc_ok.diagnostics.iter().any(|d| d.rule_id == "KP28"), "{r28_bc_ok:?}");
+
+        // Regression: later `.to(tl.int64)` must not mask an earlier int32 `pid * stride_x`.
+        let triton_late_cast = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x_ptr, stride_x, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    bad = pid * stride_x
+    pid = pid.to(tl.int64)
+    tl.load(x_ptr + bad + pid + tl.arange(0, BLOCK))
+def run(x):
+    k[(1,)](x, x.stride(0), BLOCK=64)
+"#;
+        let r27_late = lint_kernel_source(triton_late_cast, &py_pol);
+        assert!(r27_late.passed && r27_late.diagnostics.iter().any(|d| d.rule_id == "KP27"), "{r27_late:?}");
+
+        // Regression: `mbarrier.init` alone must NOT satisfy `st.bulk` sync pairing.
+        let bad_bulk_init_only = "__global__ void k() { asm volatile(\"mbarrier.init.shared [b], 1; st.bulk [smem], 128;\"); }\n";
+        let r28_init_only = lint_kernel_source(bad_bulk_init_only, &cu_pol);
+        assert!(
+            !r28_init_only.passed && r28_init_only.diagnostics.iter().any(|d| d.rule_id == "KP28" && d.severity == Severity::Error),
+            "{r28_init_only:?}"
+        );
     }
 
     #[test]

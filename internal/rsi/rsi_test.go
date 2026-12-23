@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -302,6 +303,83 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 	badArch.Arch = []string{"generic"}
 	if got := EvaluateCandidateCard(badArch, ExtractedEvidence{CorrectnessPass: true, EngagementVerified: true, SpeedupMedian: 1.5}, limits); got.Verdict != VerdictReject {
 		t.Fatalf("expected generic arch rejected for non-doc card, got %+v", got)
+	}
+
+	// 7. Boundary counter-condition enforcement under RequireBoundary / v2 and anti-copy check.
+	strictLimits := limits
+	strictLimits.RequireBoundary = true
+	evOK := ExtractedEvidence{
+		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
+	}
+	if got := EvaluateCandidateCard(tech, evOK, strictLimits); got.Verdict != VerdictReject {
+		t.Fatalf("expected missing boundary rejected when RequireBoundary=true, got %+v", got)
+	}
+	copied := tech
+	copied.WhenNarrow = "decode batch<=4 on gfx1100"
+	copied.Boundary = "decode batch<=4 on gfx1100"
+	if got := EvaluateCandidateCard(copied, evOK, strictLimits); got.Verdict != VerdictReject {
+		t.Fatalf("expected boundary duplicating when_narrow to be rejected, got %+v", got)
+	}
+	withBnd := copied
+	withBnd.Boundary = "Do not apply when prefill seq_len >= 1024 or LDS exceeds 48 KiB."
+	if got := EvaluateCandidateCard(withBnd, evOK, strictLimits); got.Verdict != VerdictInsert {
+		t.Fatalf("expected distinct >=10-char boundary admitted, got %+v", got)
+	}
+}
+
+func TestBehavioralRubricValidationAndCampaignDiagnosis(t *testing.T) {
+	coupled := BehavioralRubric{
+		ID:            "bad-coupled",
+		Behavior:      "Edit SKILL.md and internal/search/campaign_service.go before submitting.",
+		Applicability: "When running external agent campaigns on multi-stage kernels.",
+		Boundary:      "Do not apply on single-statement scalar kernels.",
+		EvidenceIDs:   []string{"sub-1"},
+	}
+	if err := ValidateBehavioralRubric(coupled); err == nil {
+		t.Fatalf("expected implementation-coupled rubric to fail validation")
+	}
+
+	subs := []store.Submission{
+		{
+			ID: "s1", Purpose: "quick", State: store.SubmissionDone,
+			ParentSHA256: "p0", SourceSHA256: "sha-fast", Family: "vectorize",
+			ResultJSON: `{"verdict":"PASS_FASTER","gain_vs_parent_pct":18.5,"gain_vs_baseline_pct":18.5}`,
+		},
+		{
+			ID: "s2", Purpose: "quick", State: store.SubmissionDone,
+			ParentSHA256: "p0", SourceSHA256: "sha-u1", Family: "unroll",
+			ResultJSON: `{"verdict":"COMPILE_ERROR","accepted":false}`,
+		},
+		{
+			ID: "s3", Purpose: "quick", State: store.SubmissionDone,
+			ParentSHA256: "p0", SourceSHA256: "sha-u2", Family: "unroll",
+			ResultJSON: `{"verdict":"INCORRECT","accepted":false}`,
+		},
+		{
+			ID: "s4", Purpose: "quick", State: store.SubmissionDone,
+			ParentSHA256: "p0", SourceSHA256: "sha-u3", Family: "unroll",
+			ResultJSON: `{"verdict":"COMPILE_ERROR","accepted":false}`,
+		},
+	}
+	rubrics := DiagnoseCampaignSubmissions(subs, []string{"sparse_valid", "non_unit_stride"})
+	if len(rubrics) != 3 {
+		t.Fatalf("expected top 3 active behavioral rubrics, got %d: %+v", len(rubrics), rubrics)
+	}
+	ids := map[string]bool{}
+	for _, r := range rubrics {
+		if err := ValidateBehavioralRubric(r); err != nil {
+			t.Fatalf("emitted invalid rubric %+v: %v", r, err)
+		}
+		ids[r.ID] = true
+	}
+	if !ids["promote-verified-quick-winner"] || !ids["pivot-after-three-failed-repairs"] || !ids["target-irregular-input-traffic"] {
+		t.Fatalf("unexpected rubric IDs: %+v", ids)
+	}
+	guidance := RenderRubricGuidance(rubrics)
+	if len(guidance) != 3 || !strings.Contains(guidance[0], "Not when:") {
+		t.Fatalf("expected guidance lines with explicit boundary, got %v", guidance)
 	}
 }
 

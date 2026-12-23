@@ -136,6 +136,7 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 		"   - symptom-card: quantified profiler signature relieved by the change.",
 		"   - should_emit_card=false: syntax/name typos or minor sweep jitter.",
 		"4. mechanism must explain the underlying hardware/compiler cause (>= 25 characters).",
+		"5. boundary must state counter-conditions where the card must NOT be applied (>= 10 characters, distinct from when_narrow).",
 	}, "\n")
 
 	pktJSON, _ := json.MarshalIndent(pkt, "", "  ")
@@ -168,6 +169,7 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 					"wave_mode":         map[string]any{"type": "string"},
 					"when_narrow":       map[string]any{"type": "string"},
 					"when_broad":        map[string]any{"type": "string"},
+					"boundary":          map[string]any{"type": "string"},
 					"index_summary":     map[string]any{"type": "string"},
 					"failure_category":  map[string]any{"type": "string"},
 					"mechanism":         map[string]any{"type": "string"},
@@ -372,6 +374,7 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 			Operators:        []string{op},
 			WhenNarrow:       fmt.Sprintf("%s on %s", op, arch),
 			WhenBroad:        fmt.Sprintf("Verified gain for %s family on %s", op, arch),
+			Boundary:         fmt.Sprintf("Do not apply outside %s or when input shape/stride lacks %s headroom.", arch, op),
 			IndexSummary:     fmt.Sprintf("Apply %s optimization on %s (measured %.2fx).", op, arch, ev.SpeedupMedian),
 			Mechanism:        fmt.Sprintf("Measured execution on %s confirmed %s achieved %.2fx speedup (SOL delta %+.3f) with valid output.", arch, op, ev.SpeedupMedian, t.SOLDelta),
 			Procedure:        clipChars(firstNonEmpty(t.DiffHunk, t.Summary), 400),
@@ -401,6 +404,7 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 			FailureCategory:  cat,
 			WhenNarrow:       fmt.Sprintf("%s triggers %s on %s", op, fc, arch),
 			WhenBroad:        fmt.Sprintf("Deterministic %s failure mode on %s", cat, arch),
+			Boundary:         fmt.Sprintf("Specific to %s (%s); re-evaluate if resource limits or toolchain change.", arch, cat),
 			IndexSummary:     fmt.Sprintf("Avoid %s pattern causing %s on %s.", op, fc, arch),
 			Mechanism:        fmt.Sprintf("Deterministic %s (%s) observed on %s during %s evaluation: %s", cat, fc, arch, op, clipChars(firstNonEmpty(t.TraceExcerpt, t.Summary), 200)),
 			MeasuredEvidence: pkt.MeasuredEvidence,
@@ -522,6 +526,7 @@ func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket) (
 		"when_conditions": map[string]any{
 			"when_narrow": c.WhenNarrow,
 			"when_broad":  c.WhenBroad,
+			"boundary":    c.Boundary,
 		},
 		"index_summary": c.IndexSummary,
 		"payload": map[string]any{

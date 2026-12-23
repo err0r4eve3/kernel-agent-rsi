@@ -30,6 +30,7 @@ func cmdDistill(ctx context.Context, args []string) error {
 	dryRun := fs.Bool("dry-run", false, "evaluate without writing cards or updating playbook counters")
 	detOnly := fs.Bool("deterministic-only", false, "force zero-LLM deterministic distillation")
 	maxLDS := fs.Int64("max-lds-bytes", 65536, "dynamic per-workgroup LDS/shared-memory limit for anti-strategy gate")
+	reqBoundary := fs.Bool("require-boundary", false, "reject candidate cards lacking an explicit >=10-char boundary counter-condition")
 	maxTraj := fs.Int("max-trajectories", 0, "optional cap on trajectories processed")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -95,7 +96,8 @@ func cmdDistill(ctx context.Context, args []string) error {
 			SDKVersion: *sdkVer,
 		},
 		Limits: rsi.HardwareLimits{
-			MaxLDSBytes: *maxLDS,
+			MaxLDSBytes:     *maxLDS,
+			RequireBoundary: *reqBoundary,
 		},
 		OutDir:          *outDir,
 		DryRun:          *dryRun,

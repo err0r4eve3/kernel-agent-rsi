@@ -30,6 +30,7 @@ type CandidateCard struct {
 	Operators        []string           `json:"operators,omitempty"`
 	WhenNarrow       string             `json:"when_narrow,omitempty"`
 	WhenBroad        string             `json:"when_broad,omitempty"`
+	Boundary         string             `json:"boundary,omitempty"`
 	IndexSummary     string             `json:"index_summary,omitempty"`
 	FailureCategory  string             `json:"failure_category,omitempty"` // hardware_limit | toolchain_bug | perf_regression
 	SymptomOrWhen    string             `json:"symptom_or_when_to_use,omitempty"`
@@ -67,6 +68,7 @@ type HardwareLimits struct {
 	MaxVGPRPerThread int64   `json:"max_vgpr_per_thread,omitempty"`
 	MinSpeedup       float64 `json:"min_speedup,omitempty"` // default 1.05
 	MaxSpreadPct     float64 `json:"max_spread_pct,omitempty"`
+	RequireBoundary  bool    `json:"require_boundary,omitempty"`
 }
 
 // RuntimeEnv describes the active target hardware and toolchain stack for drift checks.
@@ -110,6 +112,18 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	}
 	if len([]rune(strings.TrimSpace(card.Mechanism))) < 25 {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"mechanism must be at least 25 characters explaining the hardware/compiler cause"}}
+	}
+	bnd := strings.TrimSpace(card.Boundary)
+	if (limits.RequireBoundary || card.SchemaVersion == "karsi-kb-card/v2") && card.Type != "doc" && len([]rune(bnd)) < 10 {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must be at least 10 characters stating when NOT to apply this card"}}
+	}
+	if bnd != "" {
+		if len([]rune(bnd)) < 10 {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must be at least 10 characters when provided"}}
+		}
+		if strings.EqualFold(bnd, strings.TrimSpace(card.WhenNarrow)) || strings.EqualFold(bnd, strings.TrimSpace(card.WhenBroad)) {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must state counter-conditions rather than copying when_narrow or when_broad"}}
+		}
 	}
 
 	// Anti-fabrication check: every numeric claim in card.MeasuredEvidence must match extracted evidence.

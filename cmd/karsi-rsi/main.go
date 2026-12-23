@@ -8,9 +8,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -48,6 +50,10 @@ func run(args []string) error {
 		return cmdRollback(args[1:])
 	case "active-context":
 		return cmdActiveContext(ctx, args[1:])
+	case "transfer":
+		return cmdTransfer(ctx, args[1:])
+	case "rubrics":
+		return cmdRubrics(ctx, args[1:])
 	case "distill":
 		return cmdDistill(ctx, args[1:])
 	default:
@@ -62,6 +68,8 @@ Commands:
   ingest          Ingest L2 memory store and/or optimize-summary.json into SQLite Data RSI tables
   curate          Idempotently distill slow->fast pairs, experience edges, and ACE playbook bullets
   active-context  Render strictly byte-bounded active context for weak models
+  transfer        Screen cross-campaign playbook bullets by arch/workload applicability into provisional state
+  rubrics         Diagnose campaign submissions into implementation-agnostic behavioral rubrics + guidance
   distill         Offline Extract -> Distill -> 4-track gate into individual KB JSON cards (via gateway)
   audit           Run AutoSFT/Meta-Autodata dataset quality audit
   export          Export one redacted A/B/C/D dataset arm with manifest and SHA-256
@@ -172,6 +180,7 @@ func cmdActiveContext(ctx context.Context, args []string) error {
 	campaignID := fs.String("campaign", "default", "campaign ID")
 	bottleneck := fs.String("bottleneck", "", "optional bottleneck tag filter")
 	arch := fs.String("arch", "", "optional arch tag filter")
+	workloads := fs.String("workloads", "", "optional workloads.json path or comma-separated workload tags")
 	maxBytes := fs.Int("max-bytes", 1536, "strict output byte cap")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -186,12 +195,92 @@ func cmdActiveContext(ctx context.Context, args []string) error {
 		Scope:         *campaignID,
 		BottleneckTag: *bottleneck,
 		ArchTag:       *arch,
+		WorkloadTags:  resolveWorkloadTags(*workloads),
 		MaxBytes:      *maxBytes,
 	})
 	if err != nil {
 		return err
 	}
 	return printJSON(res)
+}
+
+func resolveWorkloadTags(spec string) []string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	if tags := adapter.LoadWorkloadTags(spec); len(tags) > 0 {
+		return tags
+	}
+	return splitCSV(spec)
+}
+
+func cmdTransfer(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("transfer", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	from := fs.String("from", "global", "comma-separated source scopes")
+	to := fs.String("to", "", "target campaign ID")
+	arch := fs.String("arch", "", "target GPU architecture tag")
+	bottleneck := fs.String("bottleneck", "", "target operator or bottleneck tag")
+	workloads := fs.String("workloads", "", "optional workloads.json path or comma-separated workload tags")
+	maxSelect := fs.Int("max-select", 6, "max applicable bullets imported as provisional (1..8)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var wPath string
+	var wTags []string
+	if st, err := os.Stat(strings.TrimSpace(*workloads)); err == nil && !st.IsDir() {
+		wPath = strings.TrimSpace(*workloads)
+	} else {
+		wTags = splitCSV(*workloads)
+	}
+	rep, err := datarsi.WarmStartCampaignPlaybook(ctx, db, store.PlaybookTransferRequest{
+		SourceScopes:     splitCSV(*from),
+		TargetCampaignID: *to,
+		TargetArch:       *arch,
+		TargetBottleneck: *bottleneck,
+		WorkloadTags:     wTags,
+		MaxSelect:        *maxSelect,
+	}, wPath)
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdRubrics(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("rubrics", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	campaignID := fs.String("campaign", "", "campaign ID")
+	workloads := fs.String("workloads", "", "optional workloads.json path or comma-separated workload tags")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*campaignID) == "" {
+		return fmt.Errorf("--campaign is required")
+	}
+	db, err := openDB(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	subs, err := db.ListSubmissions(ctx, *campaignID, "")
+	if err != nil {
+		return err
+	}
+	wTags := resolveWorkloadTags(*workloads)
+	rubrics := rsi.DiagnoseCampaignSubmissions(subs, wTags)
+	return printJSON(map[string]any{
+		"campaign_id":    *campaignID,
+		"workload_tags":  wTags,
+		"rubrics":        rubrics,
+		"guidance_lines": rsi.RenderRubricGuidance(rubrics),
+	})
 }
 
 func cmdAudit(ctx context.Context, args []string) error {

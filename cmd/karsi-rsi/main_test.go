@@ -38,6 +38,12 @@ func TestCLIFlywheelEndToEnd(t *testing.T) {
 	if err := run([]string{"active-context", "--db", dbPath, "--campaign", "cli-test", "--max-bytes", "512"}); err != nil {
 		t.Fatalf("active-context CLI failed: %v", err)
 	}
+	if err := run([]string{"transfer", "--db", dbPath, "--from", "cli-test", "--to", "cli-dst", "--arch", "gfx1100", "--bottleneck", "tiling-smem"}); err != nil {
+		t.Fatalf("transfer CLI failed: %v", err)
+	}
+	if err := run([]string{"rubrics", "--db", dbPath, "--campaign", "cli-test", "--workloads", "sparse_valid,non_unit_stride"}); err != nil {
+		t.Fatalf("rubrics CLI failed: %v", err)
+	}
 }
 
 func TestCLIDistillOfflineAndMockGateway(t *testing.T) {

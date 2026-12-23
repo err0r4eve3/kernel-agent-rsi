@@ -15,6 +15,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
@@ -319,9 +320,10 @@ type CampaignNextView struct {
 	Workloads        []string           `json:"workloads"`
 	WorkloadsPath    string             `json:"workloads_path,omitempty"`
 	BaselineProfile  string             `json:"baseline_profile,omitempty"`
-	Headroom         []string           `json:"headroom,omitempty"`
-	FailedDirections []FailedDirection  `json:"failed_directions,omitempty"`
-	Recent           []SubmissionView   `json:"recent,omitempty"`
+	Headroom          []string               `json:"headroom,omitempty"`
+	FailedDirections  []FailedDirection      `json:"failed_directions,omitempty"`
+	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
+	Recent            []SubmissionView       `json:"recent,omitempty"`
 	Pending          []string           `json:"pending,omitempty"`
 	Budget           CampaignBudget     `json:"budget"`
 	UnsealedFiles    []string           `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
@@ -384,6 +386,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.Recent = append(out.Recent, summarizeSubmission(sub))
 		}
 	}
+	out.BehavioralRubrics = rsi.DiagnoseCampaignSubmissions(subs, adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")))
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
 	switch {
 	case c.State != "active":

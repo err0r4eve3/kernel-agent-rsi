@@ -238,3 +238,95 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 		t.Fatalf("expected idFast auto-deactivated after 3 fails, got %+v (err=%v)", after, err)
 	}
 }
+
+func TestCrossCampaignApplicabilityScreeningAndProvisionalDemotion(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Seed a 15-bullet source bank mixing wrong archs, boundary exclusions, unrelated ops, and 8 valid matches.
+	deltas := []PlaybookDelta{
+		// Wrong arch (c600 / sm_90) -> must be blocked for gfx1100 target.
+		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [c600] mla_decode, warp64 async copy gained +42%"},
+		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [sm_90] mla_decode, TMA wgmma gained +55%"},
+		// Matching arch + op, but excluded by [boundary: sparse_valid] when target workload is sparse_valid!
+		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [gfx1100] mla_decode, dense unroll=8 gained +28% [boundary: sparse_valid, short_row]"},
+		// Unrelated operator with no workload overlap -> score=0, must be dropped rather than polluting context.
+		{Action: "add", Scope: "src_swe", Section: "win", Content: "For conv3d_fft, precompute twiddle table in host buffer"},
+		{Action: "add", Scope: "global", Section: "win", Content: "On [c600] rms_norm, warp128 shuffle reduce gained +19%"},
+	}
+	for i := 0; i < 8; i++ {
+		deltas = append(deltas, PlaybookDelta{
+			Action:  "add",
+			Scope:   "src_swe",
+			Section: "win",
+			Content: "On [gfx1100] mla_decode with sparse_valid inputs, skip masked KV tiles before dot variant " + string(rune('A'+i)),
+		})
+	}
+	if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. TransferPlaybookToCampaign screens out wrong archs, boundary conflicts, and unrelated ops,
+	// capping imported provisional bullets at default MaxSelect=6 (even though 8 match).
+	rep, err := db.TransferPlaybookToCampaign(ctx, PlaybookTransferRequest{
+		SourceScopes:     []string{"src_swe"},
+		TargetCampaignID: "dst_gfx",
+		TargetArch:       "gfx1100",
+		TargetBottleneck: "mla_decode",
+		WorkloadTags:     []string{"sparse_valid", "non_unit_stride"},
+	})
+	if err != nil {
+		t.Fatalf("TransferPlaybookToCampaign: %v", err)
+	}
+	if rep.BlockedConflict != 3 || rep.DroppedUnrelated != 1 || rep.Imported != 6 {
+		t.Fatalf("unexpected screening counts (want blocked=3 dropped=1 imported=6): %+v", rep)
+	}
+
+	// 2. AssembleActiveContext excludes the conflicting global [c600] bullet and renders the provisional ones.
+	actx, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		CampaignID:    "dst_gfx",
+		Scope:         "dst_gfx",
+		ArchTag:       "gfx1100",
+		BottleneckTag: "mla_decode",
+		WorkloadTags:  []string{"sparse_valid"},
+		MaxBytes:      4096,
+		MaxBullets:    10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actx.BulletsUsed != 6 {
+		t.Fatalf("expected 6 applicable provisional bullets, got %d:\n%s", actx.BulletsUsed, actx.Rendered)
+	}
+	for _, forbidden := range []string{"c600", "sm_90", "dense unroll=8", "conv3d_fft"} {
+		if containsTokenWord(actx.Rendered, forbidden) {
+			t.Fatalf("forbidden non-applicable token %q leaked into active context:\n%s", forbidden, actx.Rendered)
+		}
+	}
+
+	// 3. First harmful evidence on an unconfirmed provisional bullet immediately deactivates it!
+	firstProv := rep.ImportedIDs[0]
+	if err := db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{{Action: "bump_harmful", ID: firstProv}}); err != nil {
+		t.Fatal(err)
+	}
+	rem, err := db.ListActivePlaybookBullets(ctx, "dst_gfx", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstActive := 0
+	for _, b := range rem {
+		if b.ID == firstProv {
+			t.Fatalf("expected provisional bullet %s immediately deactivated on first harmful conflict, still active: %+v", firstProv, b)
+		}
+		if b.Scope == "dst_gfx" {
+			dstActive++
+		}
+	}
+	if dstActive != 5 {
+		t.Fatalf("expected 5 remaining dst_gfx provisional bullets after 1 conflict deactivation, got %d", dstActive)
+	}
+}

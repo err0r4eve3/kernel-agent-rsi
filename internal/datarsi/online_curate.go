@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -159,6 +160,9 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			}
 
 			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			if strings.TrimSpace(t.ArchTag) != "" {
+				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", strings.TrimSpace(t.ArchTag), t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			}
 			deltas = append(deltas, store.PlaybookDelta{
 				Action:  "add",
 				Scope:   cfg.Scope,
@@ -247,4 +251,22 @@ func AssembleWeakModelContext(ctx context.Context, db *store.DB, req store.Activ
 		res.Truncated = true
 	}
 	return res, nil
+}
+
+// WarmStartCampaignPlaybook enriches PlaybookTransferRequest with workload tags extracted from
+// an optional workloads.json file before screening and importing top 6-8 provisional bullets.
+func WarmStartCampaignPlaybook(ctx context.Context, db *store.DB, req store.PlaybookTransferRequest, workloadsPath string) (store.PlaybookTransferReport, error) {
+	if extra := adapter.LoadWorkloadTags(workloadsPath); len(extra) > 0 {
+		seen := make(map[string]bool, len(req.WorkloadTags)+len(extra))
+		for _, w := range req.WorkloadTags {
+			seen[strings.ToLower(strings.TrimSpace(w))] = true
+		}
+		for _, w := range extra {
+			if !seen[w] {
+				seen[w] = true
+				req.WorkloadTags = append(req.WorkloadTags, w)
+			}
+		}
+	}
+	return db.TransferPlaybookToCampaign(ctx, req)
 }

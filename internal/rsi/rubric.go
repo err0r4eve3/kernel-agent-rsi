@@ -1,0 +1,254 @@
+package rsi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// BehavioralRubric captures an implementation-agnostic operational requirement for an agent
+// driving kernel campaigns: (desired behavior, applicable context, non-applicable boundary, evidence IDs).
+// Unlike CandidateCard (which encodes GPU kernel techniques), a BehavioralRubric governs how the
+// external coding agent uses campaign operations and can be realized as either Structural engine hints
+// (in campaign_next) or Guidance lines (for compact skill refinement).
+type BehavioralRubric struct {
+	ID            string   `json:"id"`
+	Behavior      string   `json:"behavior"`
+	Applicability string   `json:"applicability"`
+	Boundary      string   `json:"boundary"`
+	EvidenceIDs   []string `json:"evidence_ids"`
+}
+
+var rubricImplCoupledRe = regexp.MustCompile(`(?i)(?:CLAUDE|AGENTS|SKILL|STATUS)\.md\b|\b[\w./-]+\.(?:go|rs|py|sh|cu|hip|json)\b`)
+
+// ValidateBehavioralRubric ensures a rubric is implementation-independent, specifies non-trivial
+// applicability and counter-condition boundary clauses, and cites concrete execution evidence.
+func ValidateBehavioralRubric(r BehavioralRubric) error {
+	if strings.TrimSpace(r.ID) == "" {
+		return errors.New("rubric id is required")
+	}
+	beh := strings.TrimSpace(r.Behavior)
+	app := strings.TrimSpace(r.Applicability)
+	bnd := strings.TrimSpace(r.Boundary)
+	if len([]rune(beh)) < 12 {
+		return errors.New("behavior must be at least 12 characters")
+	}
+	if rubricImplCoupledRe.MatchString(beh) {
+		return errors.New("behavior must remain independent of concrete source or prompt file names")
+	}
+	if len([]rune(app)) < 12 {
+		return errors.New("applicability must be at least 12 characters")
+	}
+	if len([]rune(bnd)) < 12 {
+		return errors.New("boundary must be at least 12 characters stating when NOT to apply")
+	}
+	if strings.EqualFold(app, bnd) {
+		return errors.New("boundary must not duplicate applicability")
+	}
+	hasEv := false
+	for _, e := range r.EvidenceIDs {
+		if strings.TrimSpace(e) != "" {
+			hasEv = true
+			break
+		}
+	}
+	if !hasEv {
+		return errors.New("evidence_ids must cite at least one submission or episode")
+	}
+	return nil
+}
+
+type parsedSubOutcome struct {
+	Verdict   string  `json:"verdict"`
+	Accepted  bool    `json:"accepted"`
+	GainVsPar float64 `json:"gain_vs_parent_pct"`
+	GainVsBas float64 `json:"gain_vs_baseline_pct"`
+}
+
+func parseSubOutcome(raw string) parsedSubOutcome {
+	var o parsedSubOutcome
+	_ = json.Unmarshal([]byte(raw), &o)
+	o.Verdict = strings.ToUpper(strings.TrimSpace(o.Verdict))
+	return o
+}
+
+func isHardFailureVerdict(v string) bool {
+	switch v {
+	case "COMPILE_ERROR", "INCORRECT", "REJECTED_T0", "SANITIZER_ERROR", "RUNTIME_ERROR", "TIMEOUT":
+		return true
+	}
+	return false
+}
+
+func isLocalArithmeticFamily(fam string) bool {
+	f := strings.ToLower(strings.TrimSpace(fam))
+	for _, kw := range []string{"unroll", "register", "fma", "math", "knob", "sweep", "flag"} {
+		if strings.Contains(f, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// DiagnoseCampaignSubmissions inspects finished campaign submissions and workload tags to surface
+// up to 3 active, evidence-grounded behavioral rubrics whose applicability holds and boundary is not triggered.
+func DiagnoseCampaignSubmissions(subs []store.Submission, workloadTags []string) []BehavioralRubric {
+	if len(subs) == 0 {
+		return nil
+	}
+	var finished []store.Submission
+	scoredSHAs := make(map[string]bool)
+	ablateCount := 0
+	for _, s := range subs {
+		if !s.Terminal() || s.State == store.SubmissionInfra || s.State == store.SubmissionVoid {
+			continue
+		}
+		if s.Purpose == "ablate" {
+			ablateCount++
+		}
+		if s.Purpose == "score" {
+			scoredSHAs[s.SourceSHA256] = true
+		}
+		finished = append(finished, s)
+	}
+	if len(finished) == 0 {
+		return nil
+	}
+
+	var out []BehavioralRubric
+	addIfValid := func(r BehavioralRubric) {
+		if len(out) >= 3 {
+			return
+		}
+		if ValidateBehavioralRubric(r) == nil {
+			out = append(out, r)
+		}
+	}
+
+	// 1. Quick winner never promoted via score submission.
+	var unscoredQuickIDs []string
+	for _, s := range finished {
+		if s.Purpose != "quick" || scoredSHAs[s.SourceSHA256] {
+			continue
+		}
+		o := parseSubOutcome(s.ResultJSON)
+		if o.Verdict == "PASS_FASTER" || (o.Verdict == "GAIN" && o.GainVsPar > 0) {
+			unscoredQuickIDs = append(unscoredQuickIDs, s.ID)
+		}
+	}
+	if len(unscoredQuickIDs) > 0 {
+		addIfValid(BehavioralRubric{
+			ID:            "promote-verified-quick-winner",
+			Behavior:      "Submit a quick-verified faster candidate unchanged for full scoring before exploring new edits.",
+			Applicability: "When a quick evaluation beats both parent and baseline without a matching full-score submission.",
+			Boundary:      "Do not promote quick evaluations whose verdict is noisy, inconclusive, slower, or already scored.",
+			EvidenceIDs:   unscoredQuickIDs,
+		})
+	}
+
+	// 2. Repeated hard failures (>= 3) on the same (parent_sha, family) tunnel vision.
+	type dirKey struct{ parent, family string }
+	failStreak := make(map[dirKey][]string)
+	for _, s := range finished {
+		if s.Purpose == "ablate" {
+			continue
+		}
+		k := dirKey{parent: s.ParentSHA256, family: strings.ToLower(strings.TrimSpace(s.Family))}
+		if k.family == "" {
+			continue
+		}
+		o := parseSubOutcome(s.ResultJSON)
+		if isHardFailureVerdict(o.Verdict) {
+			failStreak[k] = append(failStreak[k], s.ID)
+		} else if o.Accepted || o.Verdict == "PASS_FASTER" || o.Verdict == "GAIN" {
+			delete(failStreak, k)
+		}
+	}
+	var worstStreak []string
+	for _, ids := range failStreak {
+		if len(ids) >= 3 && len(ids) > len(worstStreak) {
+			worstStreak = ids
+		}
+	}
+	if len(worstStreak) >= 3 {
+		addIfValid(BehavioralRubric{
+			ID:            "pivot-after-three-failed-repairs",
+			Behavior:      "Abandon a failing edit approach or switch parent after three consecutive compile or correctness failures in the same direction.",
+			Applicability: "When three submissions on the same parent and family fail compilation, lint, or correctness checks.",
+			Boundary:      "Exclude transient infrastructure errors, voided runs, or directions retried on a structurally new parent.",
+			EvidenceIDs:   worstStreak[len(worstStreak)-3:],
+		})
+	}
+
+	// 3. Input sparsity / non-unit stride ignored while local arithmetic tweaks stall.
+	tagSet := make(map[string]bool, len(workloadTags))
+	for _, wt := range workloadTags {
+		tagSet[strings.ToLower(strings.TrimSpace(wt))] = true
+	}
+	hasIrregularInput := tagSet["sparse_valid"] || tagSet["non_unit_stride"] || tagSet["scattered_access"]
+	if hasIrregularInput {
+		var stalledLocal []string
+		for _, s := range finished {
+			if s.Purpose == "ablate" || !isLocalArithmeticFamily(s.Family) {
+				continue
+			}
+			o := parseSubOutcome(s.ResultJSON)
+			if !o.Accepted && o.Verdict != "PASS_FASTER" && o.Verdict != "GAIN" {
+				stalledLocal = append(stalledLocal, s.ID)
+			}
+		}
+		if len(stalledLocal) >= 2 {
+			addIfValid(BehavioralRubric{
+				ID:            "target-irregular-input-traffic",
+				Behavior:      "Restructure memory coalescing or skip invalid tiles when input statistics show sparse validity or non-unit strides.",
+				Applicability: "When real workload tensors exhibit sparse valid fractions or non-contiguous strides and arithmetic micro-tuning stalls.",
+				Boundary:      "Do not apply when input tensors are dense and unit-stride or when profiler confirms pure compute saturation.",
+				EvidenceIDs:   stalledLocal[len(stalledLocal)-2:],
+			})
+		}
+	}
+
+	// 4. Multiple unrewarded candidate edits without measuring stage upper bounds via ablate.
+	if ablateCount == 0 {
+		var unrewarded []string
+		for _, s := range finished {
+			if s.Purpose == "ablate" {
+				continue
+			}
+			o := parseSubOutcome(s.ResultJSON)
+			if !o.Accepted && o.Verdict != "PASS_FASTER" && o.Verdict != "GAIN" {
+				unrewarded = append(unrewarded, s.ID)
+			}
+		}
+		if len(unrewarded) >= 2 {
+			addIfValid(BehavioralRubric{
+				ID:            "ablate-stage-ceiling-before-rewrite",
+				Behavior:      "Measure a stage's maximum latency headroom with an ablation submission before investing in multi-step rewrites.",
+				Applicability: "When two or more candidate submissions fail to deliver speedup and no stage ablation has been measured yet.",
+				Boundary:      "Skip ablation for trivial single-loop kernels or stages whose latency ceiling was already measured.",
+				EvidenceIDs:   unrewarded[len(unrewarded)-2:],
+			})
+		}
+	}
+
+	slices.SortFunc(out, func(a, b BehavioralRubric) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// RenderRubricGuidance formats behavioral rubrics into concise single-line guidance items
+// suitable for compact skill or prompt review, keeping applicability and boundary explicit.
+func RenderRubricGuidance(rubrics []BehavioralRubric) []string {
+	if len(rubrics) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(rubrics))
+	for _, r := range rubrics {
+		lines = append(lines, fmt.Sprintf("[%s] %s (When: %s | Not when: %s)", r.ID, r.Behavior, r.Applicability, r.Boundary))
+	}
+	return lines
+}

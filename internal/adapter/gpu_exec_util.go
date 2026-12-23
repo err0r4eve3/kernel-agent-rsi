@@ -47,6 +47,19 @@ type benchOutput struct {
 	SamplesUs       []float64 `json:"samples_us"`
 	PreCallFlushes  *int      `json:"pre_call_flushes,omitempty"`
 	NativeSignature *string   `json:"native_signature,omitempty"`
+	ReplayFailed    bool      `json:"replay_failed,omitempty"`
+	ReplayError     string    `json:"replay_error,omitempty"`
+}
+
+func formatReplayError(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return "post_bench_replay: untimed post-benchmark replay check failed"
+	}
+	if strings.HasPrefix(msg, "post_bench_replay") {
+		return msg
+	}
+	return "post_bench_replay: " + msg
 }
 
 func parseBenchOutput(raw []byte) (benchOutput, error) {

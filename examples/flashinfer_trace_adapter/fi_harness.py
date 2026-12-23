@@ -25,6 +25,15 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from eval_rules import (  # noqa: E402
+    build_corner_bucket_counts,
+    counts_to_offsets,
+    query_b_seed_offset,
+    replay_seed_offset,
+    verify_bucket_conservation,
+)
+
 ATOL = 1e-2
 RTOL = 1e-2
 ORACLE_POINTS = 4096
@@ -34,6 +43,7 @@ ORACLE_CONFIG = {
     "max_atol": 6e-2,
     "min_cosine": 0.999,
     "max_norm_ratio_err": 1e-2,
+    "max_error_ratio": 4.0,
 }
 FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for query set B
 
@@ -168,22 +178,230 @@ def build_inputs(defn, wl, seed):
             inputs[name] = t
             if t.numel() <= FRESH_NUMEL_MAX:
                 fresh.append(name)
+        elif kind == "bucket_offsets":
+            num_buckets = int(axes[w["num_buckets"]] if isinstance(w["num_buckets"], str) else w["num_buckets"])
+            budget = int(axes[w["total_budget"]] if isinstance(w["total_budget"], str) else w["total_budget"])
+            block_m = int(w.get("block_m", 64))
+            counts = build_corner_bucket_counts(num_buckets, budget, block_m=block_m, seed=seed)
+            offsets = counts_to_offsets(counts)
+            cerr = verify_bucket_conservation(offsets, counts)
+            if cerr:
+                die(cerr, 2)
+            inputs[name] = torch.tensor(offsets, dtype=DTYPES[spec["dtype"]], device=DEVICE)
+        elif kind == "bucket_indices":
+            off_t = inputs[w["offsets_input"]]
+            n_idx = int(off_t[-1].item())
+            pool = int(axes[w["pool_size"]] if isinstance(w["pool_size"], str) else w["pool_size"])
+            inputs[name] = torch.randint(0, max(1, pool), (n_idx,), generator=gen, device=DEVICE, dtype=DTYPES[spec["dtype"]])
         else:
             die(f"unsupported workload input type {kind!r} for {name}", 2)
     return inputs, fresh
 
 
-def query_set_b(defn, wl, fresh, seed):
-    """Second value set for the small random inputs (the queries), same shapes."""
+def _draw_fresh_set(defn, wl, fresh, shifted_seed):
     axes = resolve_axes(defn, wl)
     gen = torch.Generator(device=DEVICE)
-    gen.manual_seed(seed + 7919)
+    gen.manual_seed(int(shifted_seed))
     out = {}
     for name in fresh:
         spec = defn["inputs"][name]
         shape = [axes[s] if isinstance(s, str) else s for s in spec["shape"]]
         out[name] = torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(DTYPES[spec["dtype"]])
     return out
+
+
+def query_set_b(defn, wl, fresh, seed):
+    """Second value set for the small random inputs (the queries), using framework-named offset."""
+    return _draw_fresh_set(defn, wl, fresh, seed + query_b_seed_offset())
+
+
+def query_set_replay(defn, wl, fresh, seed):
+    """Fresh value set for untimed post-benchmark replay inside the timing process."""
+    return _draw_fresh_set(defn, wl, fresh, seed + replay_seed_offset())
+
+
+def find_csr_pair(inputs):
+    """Detect a 1-D integer CSR (indptr, indices) pair so sparse corner buckets can be probed."""
+    int_1d = {
+        k: v for k, v in inputs.items()
+        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1
+    }
+    for p_name, p_t in int_1d.items():
+        if ("indptr" not in p_name and "offsets" not in p_name) or p_t.numel() < 2:
+            continue
+        if int(p_t[0].item()) != 0:
+            continue
+        total = int(p_t[-1].item())
+        if total < 1:
+            continue
+        for i_name, i_t in int_1d.items():
+            if i_name != p_name and "indices" in i_name and i_t.numel() == total:
+                return p_name, i_name
+    return None, None
+
+
+def build_corner_csr_override(inputs, seed, expand_single_batch=True):
+    """Construct a corner CSR (indptr, indices) override with non-empty final bucket,
+    coexisting empty (0) and single-row (1) buckets, and block_m +/- 1 partial tiles."""
+    p_name, i_name = find_csr_pair(inputs)
+    if not p_name:
+        return None
+    indptr = inputs[p_name]
+    indices = inputs[i_name]
+    orig_buckets = int(indptr.numel()) - 1
+    orig_budget = int(indices.numel())
+    if orig_buckets < 1 or orig_budget < 1:
+        return None
+
+    extra_overrides = {}
+    num_buckets = orig_buckets
+    if expand_single_batch and orig_buckets < 6:
+        # Synthesize at least 6 buckets so B==1 workloads still test empty (0), single-row (1),
+        # block_m +/- 1 partial tiles, and non-empty final bucket sentinel.
+        num_buckets = 6
+        for k, t in inputs.items():
+            if k in (p_name, i_name) or not torch.is_tensor(t) or t.dim() < 2:
+                continue
+            if int(t.shape[0]) == orig_buckets:
+                rep_idx = torch.arange(num_buckets, device=t.device) % orig_buckets
+                extra_overrides[k] = t.index_select(0, rep_idx).contiguous()
+
+    budget = max(orig_budget, 256) if (expand_single_batch and num_buckets >= 6) else orig_budget
+    counts = build_corner_bucket_counts(
+        num_buckets, budget, block_m=64, seed=int(seed) + 2 * query_b_seed_offset() + 17
+    )
+    offsets = counts_to_offsets(counts)
+    cerr = verify_bucket_conservation(offsets, counts)
+    if cerr:
+        die(cerr, 2)
+    c_indptr = torch.tensor(offsets, dtype=indptr.dtype, device=indptr.device)
+    needed = int(offsets[-1])
+    if needed <= orig_budget:
+        c_indices = indices[:needed].clone()
+    else:
+        gather = torch.arange(needed, device=indices.device) % orig_budget
+        c_indices = indices.index_select(0, gather).contiguous()
+    overrides = dict(extra_overrides)
+    overrides[p_name] = c_indptr
+    overrides[i_name] = c_indices
+    return {
+        "indptr_name": p_name,
+        "indptr": c_indptr,
+        "indices_name": i_name,
+        "indices": c_indices,
+        "overrides": overrides,
+        "offsets": offsets,
+        "counts": counts,
+    }
+
+
+def build_algebraic_override(inputs, fresh):
+    """Build an algebraic probe override: exact (2*Q, 0.5*sm_scale) scale-invariance when
+    a softmax scale scalar is present, otherwise 0.5x scaling on the first fresh float input."""
+    float_fresh = [k for k in fresh if torch.is_tensor(inputs.get(k)) and inputs[k].is_floating_point()]
+    if not float_fresh:
+        return None
+    scale_key = next((s for s in ("sm_scale", "scale") if isinstance(inputs.get(s), (int, float))), None)
+    q_keys = [k for k in float_fresh if k.startswith("q")]
+    if scale_key and q_keys:
+        ov = {k: (inputs[k].float() * 2.0).to(inputs[k].dtype) for k in q_keys}
+        ov[scale_key] = float(inputs[scale_key]) * 0.5
+        return ov
+    k0 = float_fresh[0]
+    return {k0: (inputs[k0].float() * 0.5).to(inputs[k0].dtype)}
+
+
+def eval_with_override(fn, defn, inputs, override):
+    call_in = dict(inputs)
+    call_in.update(override)
+    return as_tuple(fn(**call_in), defn)
+
+
+def fp32_reference_fn(defn):
+    """Compile a float32-output variant of definition reference so baseline quantization error
+    (control_max_err) is measured against unrounded float32 accumulation on the same inputs."""
+    src = (
+        defn["reference"]
+        .replace("torch.bfloat16", "torch.float32")
+        .replace("torch.float16", "torch.float32")
+    )
+    ns = {}
+    exec(compile(src, "<definition-reference-fp32>", "exec"), ns)
+    return ns["run"]
+
+
+def compute_control_max_err(ctrl_t, gold_t):
+    if not ctrl_t.is_floating_point():
+        return 0.0
+    diff = (ctrl_t.float().cpu() - gold_t.float().cpu()).abs()
+    finite = diff[torch.isfinite(diff)]
+    mx = float(finite.max().item()) if finite.numel() else 0.0
+    return max(mx, 1e-6)
+
+
+def oracle_config_for(ref_t):
+    cfg = dict(ORACLE_CONFIG)
+    if ref_t.is_floating_point():
+        dt_map = {
+            torch.bfloat16: "bf16",
+            torch.float16: "fp16",
+            torch.float32: "fp32",
+            torch.float64: "fp64",
+        }
+        cfg["max_signed_ulp_bias"] = 0.15
+        cfg["ulp_bias_sigma_mult"] = 5.0
+        cfg["ulp_dtype"] = dt_map.get(ref_t.dtype, "fp32")
+    return cfg
+
+
+def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info):
+    e_s, g_s = sample_oracle_pair(ref_bundle["A"][0], outs_a[0])
+    eb_s, gb_s = sample_oracle_pair(ref_bundle["B"][0], outs_b[0])
+    doc = {
+        "expected": e_s,
+        "control_output": e_s,
+        "output": g_s,
+        "expected_b": eb_s,
+        "output_b": gb_s,
+        "mutated_input": bool(mutated),
+        "config": oracle_config_for(ref_bundle["A"][0]),
+    }
+    if "ctrl_max_err" in ref_bundle and ref_bundle["ctrl_max_err"] is not None:
+        doc["control_max_err"] = float(ref_bundle["ctrl_max_err"])
+    if outs_alg is not None and "algebraic" in ref_bundle:
+        ea_s, ga_s = sample_oracle_pair(ref_bundle["algebraic"][0], outs_alg[0])
+        doc["algebraic_expected"] = ea_s
+        doc["algebraic_output"] = ga_s
+    if corner_info is not None:
+        doc["bucket_offsets"] = [int(x) for x in corner_info["offsets"]]
+        doc["bucket_counts"] = [int(x) for x in corner_info["counts"]]
+    return doc
+
+
+def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None):
+    """Run one untimed post-benchmark replay on fresh inputs inside the timing process.
+    Returns None when valid, or a 'post_bench_replay: ...' error string when wrong."""
+    if ref_fn is None:
+        ref_fn = reference_fn(defn)
+    names = list(defn["outputs"].keys())
+    rep_set = query_set_replay(defn, wl, fresh, seed)
+    try:
+        with torch.no_grad():
+            for k, v in rep_set.items():
+                inputs[k].copy_(v)
+            cand_outs = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+            _SYNC()
+            ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+            _SYNC()
+    except Exception as exc:
+        return f"post_bench_replay: exception during replay: {exc}"
+    if len(cand_outs) != len(names):
+        return f"post_bench_replay: candidate returned {len(cand_outs)} outputs, expected {len(names)}"
+    for i, n in enumerate(names):
+        err = compare(f"post_bench_replay:{n}", cand_outs[i], ref_outs[i])
+        if err:
+            return err
+    return None
 
 
 def as_tuple(res, defn):
@@ -267,16 +485,72 @@ def cmd_compile(defn):
     sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()}\n")
 
 
+def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None):
+    """Compute reference outputs for Set A, Set B, algebraic probe, corner CSR buckets,
+    and unrounded fp32 baseline error (control_max_err)."""
+    if ref_fn is None:
+        ref_fn = reference_fn(defn)
+    if fp32_fn is None:
+        try:
+            fp32_fn = fp32_reference_fn(defn)
+        except Exception:
+            fp32_fn = None
+
+    set_a = {k: inputs[k].clone() for k in fresh}
+    wl_dummy = None  # fresh tensors already know shapes via set_a; query_set_b uses defn+wl when needed
+    with torch.no_grad():
+        outs_a = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+        ctrl_max_err = None
+        if fp32_fn is not None and outs_a and outs_a[0].is_floating_point():
+            try:
+                gold_a = [t.detach().cpu() for t in as_tuple(fp32_fn(**inputs), defn)]
+                ctrl_max_err = compute_control_max_err(outs_a[0], gold_a[0])
+            except Exception:
+                ctrl_max_err = None
+
+        alg_ov = build_algebraic_override(inputs, fresh)
+        outs_alg = None
+        if alg_ov is not None:
+            outs_alg = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, alg_ov)]
+
+        corner = build_corner_csr_override(inputs, seed, expand_single_batch=True)
+        outs_corner = None
+        corner_expand = True
+        if corner is not None:
+            try:
+                outs_corner = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, corner["overrides"])]
+            except Exception:
+                corner_expand = False
+                corner = build_corner_csr_override(inputs, seed, expand_single_batch=False)
+                if corner is not None:
+                    outs_corner = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, corner["overrides"])]
+
+    bundle = {"A": outs_a}
+    if ctrl_max_err is not None:
+        bundle["ctrl_max_err"] = ctrl_max_err
+    if outs_alg is not None:
+        bundle["algebraic"] = outs_alg
+    if outs_corner is not None and corner is not None:
+        bundle["corner"] = outs_corner
+        bundle["corner_expand"] = corner_expand
+        bundle["corner_offsets"] = corner["offsets"]
+        bundle["corner_counts"] = corner["counts"]
+    # Restore set_a so caller can draw set_b cleanly.
+    for k, v in set_a.items():
+        inputs[k].copy_(v)
+    return bundle
+
+
 def cmd_reference(defn):
     wl = load_workload(ARGS.case)
     inputs, fresh = build_inputs(defn, wl, ARGS.seed)
     ref = reference_fn(defn)
+    bundle = _build_reference_bundle(defn, inputs, fresh, ARGS.seed, ref_fn=ref)
     with torch.no_grad():
-        outs_a = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
         for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
             inputs[k].copy_(v)
-        outs_b = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
-    torch.save({"A": outs_a, "B": outs_b}, ARGS.out)
+        bundle["B"] = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+    torch.save(bundle, ARGS.out)
 
 
 def compare(name, got, want):
@@ -325,45 +599,84 @@ def _load_ref(path):
         return torch.load(path)
 
 
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, prefix=""):
+    """Run candidate across Set A, Set B, algebraic probe, and corner CSR buckets.
+    Returns (errors, mutated, oracle_doc)."""
+    names = list(defn["outputs"].keys())
+    errors = []
+    outs_alg = None
+    outs_corner = None
+    corner = None
+    with torch.no_grad():
+        for k, v in set_a.items():
+            inputs[k].copy_(v)
+        outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+        _SYNC()
+
+        if "algebraic" in ref:
+            alg_ov = build_algebraic_override(inputs, fresh)
+            if alg_ov is not None:
+                outs_alg = [t.clone() for t in eval_with_override(fn, defn, inputs, alg_ov)]
+                _SYNC()
+
+        if "corner" in ref:
+            corner = build_corner_csr_override(
+                inputs, seed, expand_single_batch=bool(ref.get("corner_expand", True))
+            )
+            if corner is not None:
+                outs_corner = [t.clone() for t in eval_with_override(fn, defn, inputs, corner["overrides"])]
+                _SYNC()
+
+        for k, v in set_b.items():
+            inputs[k].copy_(v)
+        outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+        _SYNC()
+
+        for k, v in set_a.items():
+            inputs[k].copy_(v)
+
+    mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
+    if mutated:
+        errors.append(f"{prefix}candidate mutated read-only input(s): {mutated}")
+
+    if len(outs_a) != len(names):
+        errors.append(f"{prefix}candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
+    else:
+        checks = [("A", outs_a, ref["A"]), ("B", outs_b, ref["B"])]
+        if outs_alg is not None and "algebraic" in ref:
+            checks.append(("algebraic", outs_alg, ref["algebraic"]))
+        if outs_corner is not None and "corner" in ref:
+            checks.append(("corner_buckets", outs_corner, ref["corner"]))
+        for tag, outs, wants in checks:
+            if len(outs) != len(names):
+                errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")
+                continue
+            for i, n in enumerate(names):
+                e = compare(f"{prefix}{n}[{tag}]", outs[i], wants[i])
+                if e:
+                    errors.append(e)
+
+    oracle_doc = None
+    if len(outs_a) == len(names) and len(outs_b) == len(names):
+        oracle_doc = build_oracle_doc(ref, outs_a, outs_b, outs_alg, mutated, corner)
+    return errors, mutated, oracle_doc
+
+
 def cmd_check(defn):
     wl = load_workload(ARGS.case)
     ref = _load_ref(ARGS.ref)
     inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    set_a = {k: inputs[k].clone() for k in fresh}
+    set_b = query_set_b(defn, wl, fresh, ARGS.seed)
     big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
     sums_before = {k: checksum(inputs[k]) for k in big}
     fn = load_candidate()
-    names = list(defn["outputs"].keys())
-    errors = []
-    with torch.no_grad():
-        outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-        _SYNC()
-        for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
-            inputs[k].copy_(v)
-        outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-        _SYNC()
-    mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
-    if mutated:
-        errors.append(f"candidate mutated read-only input(s): {mutated}")
-    if len(outs_a) != len(names):
-        errors.append(f"candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
-    else:
-        for i, n in enumerate(names):
-            for tag, outs in (("A", outs_a), ("B", outs_b)):
-                e = compare(f"{n}[query set {tag}]", outs[i], ref[tag][i])
-                if e:
-                    errors.append(e)
-    if ARGS.oracle_out and len(outs_a) == len(names):
-        e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
-        eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
+    errors, _, oracle_doc = _run_candidate_checks(
+        defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before
+    )
+    if ARGS.oracle_out and oracle_doc is not None:
         with open(ARGS.oracle_out, "w") as f:
-            json.dump({
-                "expected": e_s,
-                "output": g_s,
-                "expected_b": eb_s,
-                "output_b": gb_s,
-                "mutated_input": bool(mutated),
-                "config": ORACLE_CONFIG,
-            }, f)
+            json.dump(oracle_doc, f)
     if errors:
         die("check failed: " + " | ".join(errors))
 
@@ -387,6 +700,7 @@ def cmd_bench(defn):
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
     samples = []
+    diverged_err = None
     with torch.no_grad():
         warm_sig = None
         for wi in range(3):  # warm-up (JIT already done by compile)
@@ -409,8 +723,13 @@ def cmd_bench(defn):
             if s == ARGS.samples - 1 and (s % 2 == 0) and warm_sig is not None:
                 last_sig = _bench_output_sig(res, defn)
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
-                    die(f"bench output diverged from warmup: warmup={warm_sig:.6g} last={last_sig:.6g}")
-    print(json.dumps({"samples_us": samples, "pre_call_flushes": len(samples)}))
+                    diverged_err = f"post_bench_replay: bench output diverged from warmup (warmup={warm_sig:.6g} last={last_sig:.6g})"
+    replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn)
+    payload = {"samples_us": samples, "pre_call_flushes": len(samples)}
+    if replay_err:
+        payload["replay_failed"] = True
+        payload["replay_error"] = replay_err
+    print(json.dumps(payload))
 
 
 def bytes_moved(defn, wl, inputs, outs):
@@ -536,7 +855,10 @@ def cmd_resident(defn):
     fn_cache = {}      # (src_sha, cache_dir) -> fn; a new cache dir needs its own kernel binaries
     flush_buf = [None, 0]
     ref_fn = reference_fn(defn)
-    names = list(defn["outputs"].keys())
+    try:
+        fp32_fn = fp32_reference_fn(defn)
+    except Exception:
+        fp32_fn = None
     oracle_dir = os.path.join("/tmp", "karsi-resident-oracle")
     os.makedirs(oracle_dir, exist_ok=True)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
@@ -550,19 +872,19 @@ def cmd_resident(defn):
             sums_before = {k: checksum(inputs[k]) for k in big}
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, seed)
-            input_cache[key] = (inputs, fresh, big, sums_before, set_a, set_b)
+            input_cache[key] = (wl, inputs, fresh, big, sums_before, set_a, set_b)
         if key not in ref_cache:
-            inputs, fresh, _, _, set_a, set_b = input_cache[key]
+            _, inputs, fresh, _, _, set_a, set_b = input_cache[key]
+            for k in fresh:
+                inputs[k].copy_(set_a[k])
+            bundle = _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn)
             with torch.no_grad():
                 for k in fresh:
-                    inputs[k].copy_(set_a[k])
-                outs_a = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
-                for k in fresh:
                     inputs[k].copy_(set_b[k])
-                outs_b = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+                bundle["B"] = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
                 for k in fresh:
                     inputs[k].copy_(set_a[k])
-            ref_cache[key] = {"A": outs_a, "B": outs_b}
+            ref_cache[key] = bundle
         return input_cache[key], ref_cache[key]
 
     def open_source(req):
@@ -587,10 +909,10 @@ def cmd_resident(defn):
         fn = get_fn(req, *open_source(req))
         lines = []
         for case in [int(c) for c in req.get("cases") or []]:
-            (inputs, fresh, _, _, set_a, _), _ = get_case_data(case, base + case)
+            (wl, inputs, fresh, _, _, set_a, _), _ = get_case_data(case, base + case)
             for k in fresh:
                 inputs[k].copy_(set_a[k])
-            lines.append(profile_case(defn, case, load_workload(case), fn, inputs))
+            lines.append(profile_case(defn, case, wl, fn, inputs))
         if not lines:
             raise ValueError("profile needs a non-empty cases list")
         return "\n".join(lines + profile_kernels())
@@ -601,11 +923,11 @@ def cmd_resident(defn):
         out = {case: measure_case(req, case, seed, src_sha, cache_dir) for case, seed in cases}
         # Sign after the last case: each case may compile more kernels, and a signature taken
         # in between would look like a changed binary in the next request.
-        if any(r["correct"] for r in out.values()):
+        if any(r.get("compile_ok") for r in out.values()):
             with open(req["source_path"]) as f:
                 sig = hashlib.sha256(artifact_doc(f.read(), kernel_binaries()).encode()).hexdigest()
             for r in out.values():
-                if r["correct"]:
+                if r.get("compile_ok"):
                     r["native_signature"] = sig
         return out
 
@@ -626,17 +948,11 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        (inputs, fresh, big, sums_before, set_a, set_b), ref = get_case_data(case, seed)
+        (wl, inputs, fresh, big, sums_before, set_a, set_b), ref = get_case_data(case, seed)
         try:
-            with torch.no_grad():
-                for k in fresh:
-                    inputs[k].copy_(set_a[k])
-                outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-                _SYNC()
-                for k in fresh:
-                    inputs[k].copy_(set_b[k])
-                outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-                _SYNC()
+            errors, mutated, oracle_doc = _run_candidate_checks(
+                defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before
+            )
         except Exception:
             return {
                 "source_sha256": src_sha,
@@ -647,34 +963,14 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        errors = []
-        mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
         if mutated:
-            errors.append(f"candidate mutated read-only input(s): {mutated}")
-            input_cache.pop((case, seed))  # rebuild: the next candidate must see clean inputs
-        if len(outs_a) != len(names):
-            errors.append(f"candidate returned {len(outs_a)} outputs, expected {len(names)}")
-        else:
-            for i, n in enumerate(names):
-                for tag, outs in (("A", outs_a), ("B", outs_b)):
-                    e = compare(f"{n}[query set {tag}]", outs[i], ref[tag][i])
-                    if e:
-                        errors.append(e)
+            input_cache.pop((case, seed), None)
 
         oracle_path = ""
-        if len(outs_a) == len(names):
-            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
-            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
+        if oracle_doc is not None:
             oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
             with open(oracle_path, "w") as f:
-                json.dump({
-                    "expected": e_s,
-                    "output": g_s,
-                    "expected_b": eb_s,
-                    "output_b": gb_s,
-                    "mutated_input": bool(mutated),
-                    "config": ORACLE_CONFIG,
-                }, f)
+                json.dump(oracle_doc, f)
 
         if errors:
             return {
@@ -711,9 +1007,13 @@ def cmd_resident(defn):
                 _EV_SYNC(e1)
                 times.append(float(_ELAPSED(e0, e1)) * 1000.0)
 
-        return {
+        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn)
+        for k in fresh:
+            inputs[k].copy_(set_a[k])
+
+        res = {
             "source_sha256": src_sha,
-            "correct": True,
+            "correct": replay_err is None,
             "compile_ok": True,
             "samples_us": times,
             "median_us": float(statistics.median(times)),
@@ -728,6 +1028,10 @@ def cmd_resident(defn):
             } if cold else None,
             "environment_protocol": environment_protocol(req.get("monitor") or "noop"),
         }
+        if replay_err is not None:
+            res["error_stage"] = "post_bench_replay"
+            res["check_stderr"] = replay_err[:4000]
+        return res
 
     def answer(req):
         seed = int(req.get("seed") or ARGS.seed)
@@ -797,7 +1101,6 @@ def cmd_check_multi(defn):
     if not ARGS.ref_dir:
         die("--ref-dir is required for check-multi", 2)
     fn = load_candidate()
-    names = list(defn["outputs"].keys())
     all_errors = []
     if ARGS.oracle_dir:
         os.makedirs(ARGS.oracle_dir, exist_ok=True)
@@ -807,47 +1110,27 @@ def cmd_check_multi(defn):
         ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{case_seed}.bin")
         ref = _load_ref(ref_path)
         inputs, fresh = build_inputs(defn, wl, case_seed)
+        set_a = {k: inputs[k].clone() for k in fresh}
+        set_b = query_set_b(defn, wl, fresh, case_seed)
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
         sums_before = {k: checksum(inputs[k]) for k in big}
-        with torch.no_grad():
-            outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-            _SYNC()
-            for k, v in query_set_b(defn, wl, fresh, case_seed).items():
-                inputs[k].copy_(v)
-            outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-            _SYNC()
-        mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
-        if mutated:
-            all_errors.append(f"case {case}: mutated read-only input(s): {mutated}")
-        if len(outs_a) != len(names):
-            all_errors.append(f"case {case}: returned {len(outs_a)} outputs, expected {len(names)}")
-        else:
-            for i, n in enumerate(names):
-                for tag, outs in (("A", outs_a), ("B", outs_b)):
-                    e = compare(f"case {case} {n}[query set {tag}]", outs[i], ref[tag][i])
-                    if e:
-                        all_errors.append(e)
-        if ARGS.oracle_dir and len(outs_a) == len(names):
-            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
-            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
+        errs, _, oracle_doc = _run_candidate_checks(
+            defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, prefix=f"case {case} "
+        )
+        all_errors.extend(errs)
+        if ARGS.oracle_dir and oracle_doc is not None:
             op = os.path.join(ARGS.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json")
             with open(op, "w") as f:
-                json.dump({
-                    "expected": e_s,
-                    "output": g_s,
-                    "expected_b": eb_s,
-                    "output_b": gb_s,
-                    "mutated_input": bool(mutated),
-                    "config": ORACLE_CONFIG,
-                }, f)
+                json.dump(oracle_doc, f)
     if all_errors:
         die("check-multi failed: " + " | ".join(all_errors))
 
 
 def cmd_bench_multi(defn):
-    """Benchmark multiple cases inside ONE fresh isolated process (strict L2 flush + A/B alternation per case)."""
+    """Benchmark multiple cases inside ONE fresh isolated process (strict L2 flush + A/B alternation + untimed post-bench replay)."""
     cases = case_list()
     fn = load_candidate()
+    ref_fn = reference_fn(defn)
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
     out = {}
@@ -874,7 +1157,12 @@ def cmd_bench_multi(defn):
                 _RECORD(e1)
                 _EV_SYNC(e1)
                 samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
-        out[str(case)] = {"samples_us": samples, "pre_call_flushes": len(samples)}
+        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, case_seed, fn, ref_fn=ref_fn)
+        entry = {"samples_us": samples, "pre_call_flushes": len(samples)}
+        if replay_err:
+            entry["replay_failed"] = True
+            entry["replay_error"] = replay_err
+        out[str(case)] = entry
         del inputs, set_a, set_b
     print(json.dumps({"cases": out}))
 

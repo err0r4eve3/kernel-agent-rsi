@@ -428,6 +428,9 @@ pub fn signed_ulp_bias_check(
     let near_thresh = 2.0_f64.powi(-12);
     let mut mean = 0.0_f64;
     let mut m2 = 0.0_f64;
+    let mut mag_n = 0usize;
+    let mut mag_mean = 0.0_f64;
+    let mut mag_m2 = 0.0_f64;
     let mut max_abs = 0.0_f64;
     let mut near_zero_count = 0usize;
     let mut pos_count = 0usize;
@@ -445,7 +448,8 @@ pub fn signed_ulp_bias_check(
                 "non-finite value detected",
             ));
         }
-        if o.abs() <= near_thresh {
+        let is_near_zero = o.abs() <= near_thresh;
+        if is_near_zero {
             near_zero_count += 1;
         }
         let diff = c - r;
@@ -481,16 +485,46 @@ pub fn signed_ulp_bias_check(
         mean += delta / k;
         let delta2 = b - mean;
         m2 += delta * delta2;
+
+        // Track radial (toward-zero / away-from-zero) ULP bias on non-near-zero elements so
+        // IEEE-754 sign-magnitude mantissa truncation (`bits & 0xFFFE`, arXiv:2612.16993 b1-b3)
+        // cannot cancel out across zero-mean symmetric positive/negative outputs.
+        if !is_near_zero {
+            mag_n += 1;
+            let mb = if o >= 0.0 { b } else { -b };
+            let mk = mag_n as f64;
+            let mdelta = mb - mag_mean;
+            mag_mean += mdelta / mk;
+            let mdelta2 = mb - mag_mean;
+            mag_m2 += mdelta * mdelta2;
+        }
     }
 
     let var = if n > 1 { m2 / ((n - 1) as f64) } else { 0.0 };
     let std_ulp = var.sqrt();
     let se_ulp = std_ulp / (n as f64).sqrt();
-    let ci_upper_ulp = mean.abs() + sigma_mult * se_ulp;
+    let dir_ci_upper = mean.abs() + sigma_mult * se_ulp;
+
+    let (mag_se_ulp, mag_ci_upper) = if mag_n > 1 {
+        let mvar = mag_m2 / ((mag_n - 1) as f64);
+        let mse = mvar.sqrt() / (mag_n as f64).sqrt();
+        (mse, mag_mean.abs() + sigma_mult * mse)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let radial_dominant = mag_ci_upper > dir_ci_upper;
+    let ci_upper_ulp = dir_ci_upper.max(mag_ci_upper);
+    let eff_mean = if radial_dominant { mag_mean } else { mean };
+    let eff_se = if radial_dominant { mag_se_ulp } else { se_ulp };
     let positive_frac = (pos_count as f64) / (n as f64);
     let passed = ci_upper_ulp <= tol_ulp;
     let reason = if passed {
         String::new()
+    } else if radial_dominant {
+        format!(
+            "signed_ulp_bias={ci_upper_ulp:.6} ULP > {tol_ulp:.6} ULP (radial_mean={mag_mean:.6}, dir_mean={mean:.6}, se={mag_se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})"
+        )
     } else {
         format!(
             "signed_ulp_bias={ci_upper_ulp:.6} ULP > {tol_ulp:.6} ULP (mean={mean:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})"
@@ -500,9 +534,9 @@ pub fn signed_ulp_bias_check(
         passed,
         dtype: dtype_norm,
         n,
-        mean_ulp: mean,
+        mean_ulp: eff_mean,
         std_ulp,
-        se_ulp,
+        se_ulp: eff_se,
         ci_upper_ulp,
         tol_ulp,
         sigma_mult,
@@ -1794,5 +1828,62 @@ mod tests {
         let res = run_variant_zoo_audit(&expected, Some(&[0.5, 0.5]), &variants, &cfg);
         assert!(!res.variants[0].accepted, "max_kl must fail closed when candidate probs are missing");
         assert!(res.variants[0].reasons.iter().any(|r| r.contains("missing candidate probabilities")));
+    }
+
+    #[test]
+    fn test_signed_ulp_bias_catches_symmetric_bf16_mantissa_lsb_truncation() {
+        // Reproduce arXiv:2612.16993 b1-b3 on a zero-mean symmetric (+/-) bf16 tensor:
+        // clearing 1 bf16 mantissa bit (`bits & 0xFFFE`) shrinks positive values by 1 ULP
+        // and raises negative values by +1 ULP (toward zero), cancelling directional mean
+        // while staying well inside elementwise tolerances.
+        fn f32_to_bf16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+        }
+        fn bf16_bits_to_f64(b: u16) -> f64 {
+            f32::from_bits((b as u32) << 16) as f64
+        }
+
+        let n = 2048usize;
+        let mut ctrl = Vec::with_capacity(n);
+        let mut trunc_b3 = Vec::with_capacity(n);
+        let mut sym_jitter = Vec::with_capacity(n);
+        let mut rng = 0x20261223u32;
+        for i in 0..n {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let mag = 0.25_f32 + ((rng & 0xffff) as f32 / 65535.0_f32) * 1.75_f32;
+            let signed = if i % 2 == 0 { mag } else { -mag };
+            let b_ref = f32_to_bf16_bits(signed);
+            let r = bf16_bits_to_f64(b_ref);
+            ctrl.push(r);
+            // b3: clear 1 bf16 mantissa bit (`& 0xFFFE`), shrinking magnitude toward 0 on ~50% of elements.
+            trunc_b3.push(bf16_bits_to_f64(b_ref & 0xfffe));
+            // Legitimate reduction-order rounding noise: unbiased +/- 1 ULP on ~25% of elements.
+            let step: i16 = match (rng >> 16) & 3 {
+                0 => 1,
+                1 => -1,
+                _ => 0,
+            };
+            let b_jit = (b_ref as i32 + step as i32) as u16;
+            sym_jitter.push(bf16_bits_to_f64(b_jit));
+        }
+
+        // Elementwise quantile & cosine checks miss b3 completely (paper Table 4: 0/35 rejected).
+        let q = quantile_error_check(&trunc_b3, &ctrl, 5e-3, 2e-2, 6e-2);
+        let cs = cosine_and_scale_check(&trunc_b3, &ctrl, 0.999, 1e-2);
+        assert!(q.passed && cs.passed, "elementwise checks should miss 1-bit bf16 truncation: q={q:?} cs={cs:?}");
+
+        // Radial-aware signed_ulp_bias_check catches b3 decisively at 0.15 ULP while accepting symmetric jitter.
+        let bad = signed_ulp_bias_check(&trunc_b3, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
+        assert!(
+            !bad.passed && bad.reason.contains("signed_ulp_bias="),
+            "expected 1-bit bf16 mantissa truncation to fail signed_ulp_bias: {bad:?}"
+        );
+
+        let good = signed_ulp_bias_check(&sym_jitter, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
+        assert!(good.passed, "expected unbiased +/-1 ULP reduction jitter to pass: {good:?}");
     }
 }

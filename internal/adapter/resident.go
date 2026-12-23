@@ -71,7 +71,11 @@ func (w *ResidentWorker) ensureLocked() error {
 	}
 	cmd := exec.Command(w.Cmd[0], w.Cmd[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = proc.ChildEnv(false, nil)
+	cmd.Env = proc.ChildEnv(false, []string{
+		EnvQueryBSeedOffset + "=" + strconv.Itoa(QueryBSeedOffset),
+		EnvConfirmSeedOffset + "=" + strconv.Itoa(ConfirmSeedOffset),
+		EnvReplaySeedOffset + "=" + strconv.Itoa(ReplaySeedOffset),
+	})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

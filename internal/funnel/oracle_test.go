@@ -273,3 +273,173 @@ func TestAuditOracleSampleLowRmsLegalJitter(t *testing.T) {
 		t.Fatalf("expected zero-RMS oracle to pass soundly, got %+v", r2)
 	}
 }
+
+func TestAuditOracleSampleMantissaTruncationAndBucketConservation(t *testing.T) {
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer v.Close()
+
+	f32ToBF16Bits := func(x float32) uint16 {
+		bits := math.Float32bits(x)
+		lsb := (bits >> 16) & 1
+		return uint16((bits + 0x7fff + lsb) >> 16)
+	}
+	bf16BitsToF64 := func(b uint16) float64 {
+		return float64(math.Float32frombits(uint32(b) << 16))
+	}
+
+	tmp := t.TempDir()
+	n := 1024
+	expected := make([]float64, n)
+	ctrlOut := make([]float64, n)
+	truncB3 := make([]float64, n)
+	legalJitter := make([]float64, n)
+	rng := uint32(0x20261223)
+	ctrlMaxErr := 0.0
+	for i := 0; i < n; i++ {
+		rng ^= rng << 13
+		rng ^= rng >> 17
+		rng ^= rng << 5
+		mag := float32(0.05) + float32(rng&0xffff)/65535.0*float32(0.40)
+		val := mag
+		if i%2 == 1 {
+			val = -mag
+		}
+		bRef := f32ToBF16Bits(val)
+		ctrlOut[i] = bf16BitsToF64(bRef)
+		expected[i] = ctrlOut[i]
+		if d := math.Abs(ctrlOut[i] - float64(val)); d > ctrlMaxErr {
+			ctrlMaxErr = d
+		}
+		truncB3[i] = bf16BitsToF64(bRef & 0xfffe)
+		step := int32(0)
+		switch (rng >> 16) & 7 {
+		case 0:
+			step = 1
+		case 1:
+			step = -1
+		}
+		legalJitter[i] = bf16BitsToF64(uint16(int32(bRef) + step))
+	}
+
+	cfg := map[string]any{
+		"median_atol":         5e-3,
+		"p99_atol":            2e-2,
+		"max_atol":            5e-2,
+		"min_cosine":          0.999,
+		"max_norm_ratio_err":  1e-2,
+		"max_error_ratio":     4.0,
+		"max_signed_ulp_bias": 0.15,
+		"ulp_bias_sigma_mult": 5.0,
+		"ulp_dtype":           "bf16",
+	}
+
+	// 1. 1-bit bf16 mantissa truncation (b1-b3) is rejected by signed_ulp_bias even on symmetric +/- values.
+	pTrunc := writeOracleJSON(t, tmp, "b3_trunc.json", map[string]any{
+		"expected":        expected,
+		"control_output":  ctrlOut,
+		"control_max_err": ctrlMaxErr,
+		"output":          truncB3,
+		"bucket_offsets":  []int64{0, 0, 1, 64, 129, 192},
+		"bucket_counts":   []int64{0, 1, 63, 65, 63},
+		"config":          cfg,
+	})
+	rTrunc, err := AuditOracleSample(v, pTrunc, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample b3_trunc: %v", err)
+	}
+	if rTrunc.Passed || rTrunc.CandidateAccepted || !rTrunc.OracleSound || !strings.Contains(strings.Join(rTrunc.Reasons, "; "), "signed_ulp_bias") {
+		t.Fatalf("expected 1-bit bf16 mantissa truncation to be rejected by signed_ulp_bias, got %+v", rTrunc)
+	}
+
+	// 2. Unbiased reduction jitter within 4x baseline error passes all checks including bucket conservation.
+	pGood := writeOracleJSON(t, tmp, "good_jitter.json", map[string]any{
+		"expected":        expected,
+		"control_output":  ctrlOut,
+		"control_max_err": ctrlMaxErr,
+		"output":          legalJitter,
+		"bucket_offsets":  []int64{0, 0, 1, 64, 129, 192},
+		"bucket_counts":   []int64{0, 1, 63, 65, 63},
+		"config":          cfg,
+	})
+	rGood, err := AuditOracleSample(v, pGood, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample good_jitter: %v", err)
+	}
+	if !rGood.Passed || !rGood.CandidateAccepted || !rGood.OracleSound {
+		t.Fatalf("expected unbiased reduction jitter to pass, got %+v", rGood)
+	}
+
+	// 3. Default 4x error_ratio rejects a 4.5x spike when control_max_err is supplied.
+	spike45 := append([]float64(nil), ctrlOut...)
+	spike45[0] = expected[0] + 4.5*ctrlMaxErr
+	pRatio := writeOracleJSON(t, tmp, "ratio_45x.json", map[string]any{
+		"expected":        expected,
+		"control_output":  ctrlOut,
+		"control_max_err": ctrlMaxErr,
+		"output":          spike45,
+		"config": map[string]any{
+			"median_atol":        5e-3,
+			"p99_atol":           2e-2,
+			"max_atol":           5e-2,
+			"min_cosine":         0.999,
+			"max_norm_ratio_err": 1e-2,
+		},
+	})
+	rRatio, err := AuditOracleSample(v, pRatio, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample ratio_45x: %v", err)
+	}
+	if rRatio.Passed || rRatio.CandidateAccepted || !strings.Contains(strings.Join(rRatio.Reasons, "; "), "error_ratio=") {
+		t.Fatalf("expected default 4x error_ratio rejection on 4.5x error spike, got %+v", rRatio)
+	}
+
+	// 4. b5/b7 bucket offset off-by-one (monotone + same endpoint 192, but last bucket width != count) is rejected.
+	pBadBucket := writeOracleJSON(t, tmp, "b5_bucket.json", map[string]any{
+		"expected":        expected,
+		"control_output":  ctrlOut,
+		"control_max_err": ctrlMaxErr,
+		"output":          legalJitter,
+		"bucket_offsets":  []int64{0, 0, 1, 64, 130, 192},
+		"bucket_counts":   []int64{0, 1, 63, 65, 63},
+		"config":          cfg,
+	})
+	rBucket, err := AuditOracleSample(v, pBadBucket, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample b5_bucket: %v", err)
+	}
+	if rBucket.Passed || rBucket.CandidateAccepted || !strings.Contains(strings.Join(rBucket.Reasons, "; "), "[bucket_conservation]") {
+		t.Fatalf("expected bucket conservation rejection for b5 offset shift, got %+v", rBucket)
+	}
+
+	// 5. Supplying control_output == expected without control_max_err must NOT fabricate a 4e-6 error_ratio kill,
+	// while still catching 1-bit bf16 mantissa truncation via signed_ulp_bias.
+	pNoCtrlErrGood := writeOracleJSON(t, tmp, "no_ctrl_err_good.json", map[string]any{
+		"expected":       expected,
+		"control_output": ctrlOut,
+		"output":         legalJitter,
+		"config":         cfg,
+	})
+	rNoCtrlGood, err := AuditOracleSample(v, pNoCtrlErrGood, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample no_ctrl_err_good: %v", err)
+	}
+	if !rNoCtrlGood.Passed || !rNoCtrlGood.CandidateAccepted {
+		t.Fatalf("expected control_output==expected without control_max_err to pass legal jitter, got %+v", rNoCtrlGood)
+	}
+	pNoCtrlErrBad := writeOracleJSON(t, tmp, "no_ctrl_err_b3.json", map[string]any{
+		"expected":       expected,
+		"control_output": ctrlOut,
+		"output":         truncB3,
+		"config":         cfg,
+	})
+	rNoCtrlBad, err := AuditOracleSample(v, pNoCtrlErrBad, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample no_ctrl_err_b3: %v", err)
+	}
+	if rNoCtrlBad.Passed || rNoCtrlBad.CandidateAccepted {
+		t.Fatalf("expected control_output==expected without control_max_err to still reject b3 truncation, got %+v", rNoCtrlBad)
+	}
+}

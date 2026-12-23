@@ -37,8 +37,14 @@ func (r *multiRun) measure() error {
 
 	results := map[string]MeasureResult{}
 	for _, cid := range r.cases {
-		samples := b.cases[cid].SamplesUs
+		bo := b.cases[cid]
+		samples := bo.SamplesUs
 		res := r.result(cid)
+		if bo.ReplayFailed {
+			res.Correct = false
+			res.ErrorStage = "post_bench_replay"
+			res.CheckStderr = formatReplayError(bo.ReplayError)
+		}
 		res.SamplesUs = samples
 		res.MedianUs = medianFloat64(samples)
 		if *r.timingMode == "cold" {
@@ -67,6 +73,12 @@ func (r *multiRun) benchFlushed(b *multiBench) error {
 		for cid, bo := range round {
 			have := b.cases[cid]
 			have.SamplesUs = append(have.SamplesUs, bo.SamplesUs[0])
+			if bo.ReplayFailed {
+				have.ReplayFailed = true
+				if have.ReplayError == "" {
+					have.ReplayError = bo.ReplayError
+				}
+			}
 			b.cases[cid] = have
 			b.flushes[cid] = i
 		}

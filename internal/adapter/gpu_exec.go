@@ -145,6 +145,9 @@ func (e *cmdExec) buildEnv(allocOffsetBytes int) {
 		"KARSI_CACHE_DIR=" + e.workCache,
 		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*e.deviceIndex),
 		"KARSI_ALLOC_OFFSET_BYTES=" + strconv.Itoa(allocOffsetBytes),
+		EnvQueryBSeedOffset + "=" + strconv.Itoa(QueryBSeedOffset),
+		EnvConfirmSeedOffset + "=" + strconv.Itoa(ConfirmSeedOffset),
+		EnvReplaySeedOffset + "=" + strconv.Itoa(ReplaySeedOffset),
 	}, e.spec.IsolateEnv...)
 }
 

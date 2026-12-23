@@ -97,6 +97,10 @@ type pairedCase struct {
 func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 	nativeDrifted := false
 	allCorrect := p.pre[0].Correct && p.pre[1].Correct
+	correctnessReason := ""
+	if !p.pre[1].Correct && p.pre[1].CheckStderr != "" {
+		correctnessReason = p.pre[1].CheckStderr
+	}
 	var cold, env [2][]any
 	for side := 0; side < 2; side++ {
 		cold[side] = make([]any, 0, len(p.runs[side]))
@@ -104,6 +108,13 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		for _, r := range p.runs[side] {
 			if !r.Correct {
 				allCorrect = false
+				if side == 1 && correctnessReason == "" {
+					if r.ErrorStage == "post_bench_replay" && r.CheckStderr == "" {
+						correctnessReason = "post_bench_replay: untimed post-benchmark replay check failed"
+					} else if r.CheckStderr != "" {
+						correctnessReason = r.CheckStderr
+					}
+				}
 			}
 			if !strPtrEq(r.NativeSignature, p.pre[side].NativeSignature) {
 				nativeDrifted = true
@@ -118,7 +129,7 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 			pairsUs = append(pairsUs, []float64{*p.runs[0][i].MedianUs, *p.runs[1][i].MedianUs})
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"case":                       p.caseID,
 		"mode":                       cfg.Mode,
 		"timing_mode":                cfg.TimingMode,
@@ -137,6 +148,10 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		"cold_protocols":                              map[string]any{"control": cold[0], "candidate": cold[1]},
 		"environment_protocols":                       map[string]any{"control": env[0], "candidate": env[1]},
 	}
+	if correctnessReason != "" {
+		out["correctness_reason"] = correctnessReason
+	}
+	return out
 }
 
 // buildRows refreshes the verdict rows from all runs measured so far.

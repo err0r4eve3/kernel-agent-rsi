@@ -40,6 +40,11 @@ func (r *singleRun) measure() error {
 	if *r.timingMode == "cold" {
 		coldProto = r.coldProtocol(len(r.samplesUs), r.flushes)
 	}
+	if r.replayFailed {
+		r.correct = false
+		r.errorStage = "post_bench_replay"
+		r.checkStderr = formatReplayError(r.replayError)
+	}
 
 	res := r.result()
 	res.SamplesUs = r.samplesUs
@@ -66,6 +71,12 @@ func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput
 	}
 	if r.nativeSig == nil && parsed.NativeSignature != nil {
 		r.nativeSig = parsed.NativeSignature
+	}
+	if parsed.ReplayFailed {
+		r.replayFailed = true
+		if r.replayError == "" {
+			r.replayError = parsed.ReplayError
+		}
 	}
 	return parsed, nil
 }

@@ -94,7 +94,7 @@ func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 		TimingMode:      "warm",
 		PairedProcs:     2,
 		PairedSamples:   4,
-		Seed:            20260101 + 7919,
+		Seed:            20260101 + adapter.ConfirmSeedOffset,
 	}); err != nil {
 		t.Fatalf("confirm screen: %v", err)
 	}

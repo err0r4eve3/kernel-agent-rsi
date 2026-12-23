@@ -39,6 +39,8 @@ type oracleSample struct {
 	OutputB           []*float64     `json:"output_b,omitempty"`
 	AlgebraicExpected []float64      `json:"algebraic_expected,omitempty"`
 	AlgebraicOutput   []*float64     `json:"algebraic_output,omitempty"`
+	BucketOffsets     []int64        `json:"bucket_offsets,omitempty"`
+	BucketCounts      []int64        `json:"bucket_counts,omitempty"`
 }
 
 func cfgFloat(cfg map[string]any, key string, def float64) float64 {
@@ -64,12 +66,13 @@ func cloneCfg(cfg map[string]any) map[string]any {
 
 // oracleLimits are the loosest tolerances that a harness-written oracle file can ask for.
 var oracleLimits = map[string]float64{
-	"median_atol":        1e-3,
-	"p99_atol":           1e-2,
-	"max_atol":           5e-2,
-	"max_norm_ratio_err": 1e-2,
-	"max_kl":             1e-2,
-	"max_error_ratio":    10.0,
+	"median_atol":         1e-3,
+	"p99_atol":            1e-2,
+	"max_atol":            5e-2,
+	"max_norm_ratio_err":  1e-2,
+	"max_kl":              1e-2,
+	"max_error_ratio":     10.0,
+	"max_signed_ulp_bias": 0.5,
 }
 
 const oracleMinCosine = 0.999
@@ -251,7 +254,7 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 			zooCfg = map[string]any{}
 		}
 		if _, ok := zooCfg["max_error_ratio"]; !ok {
-			zooCfg["max_error_ratio"] = 10.0
+			zooCfg["max_error_ratio"] = 4.0
 		}
 		candVariant["control_max_err"] = *ctrlMaxErr
 	}
@@ -322,6 +325,7 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 			res.Reasons = append(res.Reasons, fmt.Sprintf("%soracle self-audit: %s (legal=%t) misclassified", prefix, vr.Name, vr.Legal))
 		}
 	}
+
 	res.Passed = res.CandidateAccepted && res.OracleSound
 	return res, nil
 }
@@ -353,9 +357,12 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 	}
 
 	// 1. Optional relative error-ratio baseline from control_max_err or control_output.
+	// Note: when control_output equals expected (mx == 0) and no positive control_max_err
+	// was supplied, keep ctrlMaxErr nil so control_output still feeds signed_ulp_bias without
+	// fabricating a 0.0 -> 4e-6 error_ratio false kill.
 	var ctrlMaxErr *float64
 	var ctrlOut []float64
-	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr >= 0 {
+	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr > 0 {
 		v := *s.ControlMaxErr
 		ctrlMaxErr = &v
 	}
@@ -364,8 +371,9 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 		if badCtrl == 0 {
 			ctrlOut = validatedCtrl
 			if ctrlMaxErr == nil {
-				mx := maxSliceDiff(ctrlOut, s.Expected)
-				ctrlMaxErr = &mx
+				if mx := maxSliceDiff(ctrlOut, s.Expected); mx > 0 {
+					ctrlMaxErr = &mx
+				}
 			}
 		}
 	}
@@ -433,8 +441,43 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 		}
 	}
 
+	// 4. Optional sparse/routed bucket width conservation check (arXiv:2612.16993 token reservation rule).
+	if len(s.BucketOffsets) > 0 || len(s.BucketCounts) > 0 {
+		if reason := checkBucketConservation(s.BucketOffsets, s.BucketCounts); reason != "" {
+			res.CandidateAccepted = false
+			res.Reasons = append(res.Reasons, "[bucket_conservation] "+reason)
+		}
+	}
+
 	res.Passed = res.CandidateAccepted && res.OracleSound
 	return res, nil
+}
+
+func checkBucketConservation(offsets, counts []int64) string {
+	if len(offsets) != len(counts)+1 {
+		return fmt.Sprintf("len(bucket_offsets)=%d != len(bucket_counts)+1=%d", len(offsets), len(counts)+1)
+	}
+	if offsets[0] != 0 {
+		return fmt.Sprintf("bucket_offsets[0]=%d != 0", offsets[0])
+	}
+	var total int64
+	for e, want := range counts {
+		if want < 0 {
+			return fmt.Sprintf("negative bucket_counts[%d]=%d", e, want)
+		}
+		lo, hi := offsets[e], offsets[e+1]
+		if hi < lo {
+			return fmt.Sprintf("non-monotone bucket_offsets[%d..%d]=[%d,%d]", e, e+1, lo, hi)
+		}
+		if hi-lo != want {
+			return fmt.Sprintf("bucket %d width %d != routed count %d (offsets=[%d,%d])", e, hi-lo, want, lo, hi)
+		}
+		total += want
+	}
+	if offsets[len(offsets)-1] != total {
+		return fmt.Sprintf("final offset %d != total routed rows %d", offsets[len(offsets)-1], total)
+	}
+	return ""
 }
 
 func joinReasons(r []string) string {

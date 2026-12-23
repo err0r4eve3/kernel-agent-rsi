@@ -169,7 +169,11 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 	}
 	if !candRes.Correct {
 		s.t1Rejected = true
-		rep.ErrorStage = "check"
+		stage := "check"
+		if candRes.ErrorStage == "post_bench_replay" {
+			stage = "post_bench_replay"
+		}
+		rep.ErrorStage = stage
 		rep.T1FailedCase = &caseID
 		rep.DiagnosticTrace = candRes.CheckStderr
 		if candRes.CheckStderr != "" {
@@ -186,7 +190,11 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 			}
 		}
 		rep.PromotionStats.T1Incorrect = 1
-		s.t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
+		if stage == "post_bench_replay" {
+			s.t1RejectReason = fmt.Sprintf("T1 post_bench_replay correctness failed on case=%d: %s", caseID, candRes.CheckStderr)
+		} else {
+			s.t1RejectReason = fmt.Sprintf("T1 correctness failed on case=%d", caseID)
+		}
 		return
 	}
 	if candRes.OracleOutPath != "" && cfg.Verifier != nil {

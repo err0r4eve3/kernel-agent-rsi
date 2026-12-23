@@ -39,6 +39,8 @@ type singleRun struct {
 	flushes         int
 	usedGraphReplay bool
 	usedGraphReps   int
+	replayFailed    bool
+	replayError     string
 }
 
 func runCmdAdapterSingle(ctx context.Context, specPath, action string, args []string, stdout io.Writer) error {
@@ -169,19 +171,22 @@ func (r *singleRun) prepareVars() error {
 	r.refOut = filepath.Join(r.refDir, refFileName(*r.caseID, *r.mode, *r.seed))
 
 	r.vars = map[string]string{
-		"spec_dir":     filepath.Dir(mustAbs(r.specPath)),
-		"source":       r.absSource,
-		"source_sha":   r.srcSHA,
-		"case":         strconv.Itoa(*r.caseID),
-		"mode":         *r.mode,
-		"seed":         strconv.Itoa(*r.seed),
-		"cache_dir":    r.workCache,
-		"artifact":     r.artifact,
-		"ref_out":      r.refOut,
-		"samples":      strconv.Itoa(*r.samples),
-		"timing_mode":  *r.timingMode,
-		"flush_bytes":  strconv.FormatInt(*r.flushBytes, 10),
-		"device_index": strconv.Itoa(*r.deviceIndex),
+		"spec_dir":            filepath.Dir(mustAbs(r.specPath)),
+		"source":              r.absSource,
+		"source_sha":          r.srcSHA,
+		"case":                strconv.Itoa(*r.caseID),
+		"cases":               strconv.Itoa(*r.caseID),
+		"mode":                *r.mode,
+		"seed":                strconv.Itoa(*r.seed),
+		"query_b_seed_offset": strconv.Itoa(QueryBSeedOffset),
+		"replay_seed_offset":  strconv.Itoa(ReplaySeedOffset),
+		"cache_dir":           r.workCache,
+		"artifact":            r.artifact,
+		"ref_out":             r.refOut,
+		"samples":             strconv.Itoa(*r.samples),
+		"timing_mode":         *r.timingMode,
+		"flush_bytes":         strconv.FormatInt(*r.flushBytes, 10),
+		"device_index":        strconv.Itoa(*r.deviceIndex),
 	}
 
 	allocOffsetBytes := 0

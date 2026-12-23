@@ -26,8 +26,8 @@ func TestChampionConfirmationDemotesUnconfirmedWinner(t *testing.T) {
 
 	ctrl := filepath.Join(tmp, "ctrl.txt")
 	_ = os.WriteFile(ctrl, []byte("ctrl kernel\n"), 0o644)
-	// Loop seeds are 20260101+case; confirmation adds 7919. Only loop seeds see the "gain".
-	bench := `seed="$2"; if grep -q lucky "$1" && [ "$seed" -lt 20268000 ]; then base=80; else base=100; fi; ` +
+	// Loop seeds are 20260101+case; confirmation adds adapter.ConfirmSeedOffset (1000003). Only loop seeds see the "gain".
+	bench := `seed="$2"; if grep -q lucky "$1" && [ "$seed" -lt 21000000 ]; then base=80; else base=100; fi; ` +
 		`printf '{"samples_us":[%s.0,%s.1,%s.2,%s.0],"pre_call_flushes":4}\n' $base $base $base $base`
 	spec := adapter.CmdAdapterSpec{
 		CompileCmd: []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},

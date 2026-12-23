@@ -2,6 +2,7 @@ package funnel
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -184,6 +185,22 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 	}
 	if s.t1Rejected && hasGain && !hasBad {
 		rep.PromotionStats.AuditFalseNegatives = 1
+	}
+	for _, v := range rep.Verdicts {
+		if v.Verdict == "INCORRECT" {
+			for _, r := range v.Reasons {
+				if strings.Contains(r, "post_bench_replay") {
+					rep.ErrorStage = "post_bench_replay"
+					if rep.DiagnosticTrace == "" {
+						rep.DiagnosticTrace = r
+					}
+					if rep.Reason == "" {
+						rep.Reason = fmt.Sprintf("case %v failed post_bench_replay: %s", v.Case, r)
+					}
+					break
+				}
+			}
+		}
 	}
 	return hasGain, hasBad
 }

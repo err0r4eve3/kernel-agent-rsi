@@ -156,6 +156,8 @@ pub struct PairedRow {
     #[serde(default)]
     pub correct: Option<bool>,
     #[serde(default)]
+    pub correctness_reason: Option<String>,
+    #[serde(default)]
     pub pairs_us: Option<Vec<Value>>,
     #[serde(default)]
     pub cold_protocols: Option<Value>,
@@ -707,10 +709,14 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
             );
         }
         if row.correct == Some(false) {
-            return emit(
-                Verdict::Incorrect,
-                vec!["correctness check failed on same-source A/A".into()],
-            );
+            let msg = row
+                .correctness_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("correctness check failed on same-source A/A")
+                .to_string();
+            return emit(Verdict::Incorrect, vec![msg]);
         }
         return emit(
             Verdict::ControlOnly,
@@ -720,10 +726,14 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
 
     // 5. Correctness gate.
     if row.correct != Some(true) {
-        return emit(
-            Verdict::Incorrect,
-            vec!["correctness check failed or missing".into()],
-        );
+        let msg = row
+            .correctness_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("correctness check failed or missing")
+            .to_string();
+        return emit(Verdict::Incorrect, vec![msg]);
     }
 
     // 6. Explicitly unchanged control case.
@@ -926,6 +936,7 @@ mod tests {
             native_preflight_passed: Some(true),
             unchanged_control_case: Some(false),
             correct: Some(true),
+            correctness_reason: None,
             pairs_us: Some(vec![
                 json!([50.0, 46.0]),
                 json!([50.2, 46.1]),

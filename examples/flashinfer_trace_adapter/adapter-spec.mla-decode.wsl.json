@@ -142,6 +142,7 @@
   ],
  "harness_files": [
   "fi_harness.py",
+  "eval_rules.py",
   "/root/karsi/flashinfer_trace/definitions/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.json",
   "/root/karsi/flashinfer_trace/workloads/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.jsonl"
  ],

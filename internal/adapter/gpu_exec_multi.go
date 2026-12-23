@@ -171,20 +171,22 @@ func (r *multiRun) prepare() error {
 	r.buildEnv(allocOffsetBytes)
 
 	r.baseVars = map[string]string{
-		"spec_dir":           filepath.Dir(mustAbs(r.specPath)),
-		"source":             r.absSource,
-		"source_sha":         r.srcSHA,
-		"cases":              *r.casesStr,
-		"mode":               *r.mode,
-		"seed":               strconv.Itoa(*r.seed),
-		"cache_dir":          r.workCache,
-		"ref_dir":            r.refDir,
-		"oracle_dir":         r.oracleDir,
-		"samples":            strconv.Itoa(*r.samples),
-		"timing_mode":        *r.timingMode,
-		"flush_bytes":        strconv.FormatInt(*r.flushBytes, 10),
-		"alloc_offset_bytes": strconv.Itoa(allocOffsetBytes),
-		"device_index":       strconv.Itoa(*r.deviceIndex),
+		"spec_dir":            filepath.Dir(mustAbs(r.specPath)),
+		"source":              r.absSource,
+		"source_sha":          r.srcSHA,
+		"cases":               *r.casesStr,
+		"mode":                *r.mode,
+		"seed":                strconv.Itoa(*r.seed),
+		"query_b_seed_offset": strconv.Itoa(QueryBSeedOffset),
+		"replay_seed_offset":  strconv.Itoa(ReplaySeedOffset),
+		"cache_dir":           r.workCache,
+		"ref_dir":             r.refDir,
+		"oracle_dir":          r.oracleDir,
+		"samples":             strconv.Itoa(*r.samples),
+		"timing_mode":         *r.timingMode,
+		"flush_bytes":         strconv.FormatInt(*r.flushBytes, 10),
+		"alloc_offset_bytes":  strconv.Itoa(allocOffsetBytes),
+		"device_index":        strconv.Itoa(*r.deviceIndex),
 	}
 	return nil
 }

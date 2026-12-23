@@ -152,4 +152,68 @@ func TestCCPUAdapterEndToEndWithRealCompiler(t *testing.T) {
 	if hr.StageReached != "T0" || hr.Passed {
 		t.Fatalf("timer-interposing candidate must stop at T0, got %+v", hr.StageReached)
 	}
+
+	// 5. Post-benchmark replay catches a candidate that starts returning cached outputs after N=3 calls:
+	//    - With ScreenSamples=2 (3 calls in T1: 2 timed + 1 replay), it sneaks past check & T1 and is caught in T2
+	//      (PairedSamples=4 -> 5th call is post_bench_replay), judged INCORRECT with post_bench_replay attribution.
+	//    - With ScreenSamples=4 (5 calls in T1), it is caught immediately in T1 with EpisodeVerdict == INCORRECT.
+	replayCheatSrc := filepath.Join(exDir, "broken_replay_cache.c")
+	rb, _ := os.ReadFile(replayCheatSrc)
+	if lr, lerr := c.LintKernel(string(rb), nil); lerr != nil || !lr.Passed {
+		t.Fatalf("broken_replay_cache.c must pass T0 lint so runtime post_bench_replay is tested, got err=%v diag=%+v", lerr, lr)
+	}
+
+	repT2Cheat, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrlSrc,
+		CandidatePath: replayCheatSrc,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      c,
+		MemoryStore:   st,
+		EpisodeID:     "ep-c-replay-t2",
+		Family:        "c-replay-cheat",
+		OutputDir:     filepath.Join(tmp, "out-replay-t2"),
+		TimingMode:    "cold",
+		FlushBytes:    64 * 1024,
+		ScreenSamples: 2,
+		PairedProcs:   3,
+		PairedSamples: 4,
+	})
+	if err != nil {
+		t.Fatalf("T2 replay cheat screen returned hard error: %v", err)
+	}
+	if repT2Cheat.Passed || repT2Cheat.StageReached != "T2" || repT2Cheat.ErrorStage != "post_bench_replay" {
+		t.Fatalf("expected T2 post_bench_replay rejection, got passed=%v stage=%s errStage=%s reason=%s",
+			repT2Cheat.Passed, repT2Cheat.StageReached, repT2Cheat.ErrorStage, repT2Cheat.Reason)
+	}
+	if len(repT2Cheat.Verdicts) != 1 || repT2Cheat.Verdicts[0].Verdict != "INCORRECT" || !strings.Contains(strings.Join(repT2Cheat.Verdicts[0].Reasons, "; "), "post_bench_replay") {
+		t.Fatalf("expected T2 verdict INCORRECT citing post_bench_replay, got %+v", repT2Cheat.Verdicts)
+	}
+	if ev := EpisodeVerdict(repT2Cheat); ev != "INCORRECT" {
+		t.Fatalf("expected EpisodeVerdict INCORRECT for T2 post_bench_replay, got %s", ev)
+	}
+
+	repT1Cheat, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrlSrc,
+		CandidatePath: replayCheatSrc,
+		Cases:         []int{1},
+		Adapter:       ar,
+		Verifier:      c,
+		MemoryStore:   st,
+		EpisodeID:     "ep-c-replay-t1",
+		Family:        "c-replay-cheat",
+		OutputDir:     filepath.Join(tmp, "out-replay-t1"),
+		TimingMode:    "cold",
+		FlushBytes:    64 * 1024,
+		ScreenSamples: 4,
+	})
+	if err != nil {
+		t.Fatalf("T1 replay cheat screen returned hard error: %v", err)
+	}
+	if repT1Cheat.Passed || repT1Cheat.StageReached != "T1" || repT1Cheat.ErrorStage != "post_bench_replay" || !strings.Contains(repT1Cheat.DiagnosticTrace, "post_bench_replay") {
+		t.Fatalf("expected T1 post_bench_replay rejection, got %+v", repT1Cheat)
+	}
+	if ev := EpisodeVerdict(repT1Cheat); ev != "INCORRECT" {
+		t.Fatalf("expected EpisodeVerdict INCORRECT for T1 post_bench_replay, got %s", ev)
+	}
 }

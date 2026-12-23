@@ -22,7 +22,7 @@ func EpisodeVerdict(rep ScreenReport) string {
 			return "COMPILE_ERROR"
 		case rep.ErrorStage == "sanitizer":
 			return "SANITIZER_ERROR"
-		case rep.ErrorStage == "check":
+		case rep.ErrorStage == "check" || rep.ErrorStage == "oracle" || rep.ErrorStage == "post_bench_replay":
 			return "INCORRECT"
 		}
 		return "REJECTED_" + rep.StageReached

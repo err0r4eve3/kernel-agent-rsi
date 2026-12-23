@@ -16,8 +16,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
-// confirmSeedOffset shifts the adapter seed so the confirmation run uses fresh inputs.
-const confirmSeedOffset = 7919
+// confirmSeedOffset shifts the adapter seed so the confirmation run uses fresh inputs
+// disjoint from search-phase Set A, Set B, and post-benchmark replay inputs.
+const confirmSeedOffset = adapter.ConfirmSeedOffset
 
 // maxConfirmAttempts bounds how many runner-ups are re-tested when the champion fails.
 const maxConfirmAttempts = 3

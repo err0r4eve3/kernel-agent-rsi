@@ -35,6 +35,7 @@ type ScreenConfig struct {
 	MemoryStore    *memory.Store
 	EpisodeID      string
 	Family         string
+	Parent         *EpisodeParent // candidate that this one was edited from; nil means the control
 	OracleVersion  string
 	Policy         *verify.PreflightPolicy
 	SkipT0         bool

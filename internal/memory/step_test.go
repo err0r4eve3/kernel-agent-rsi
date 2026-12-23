@@ -1,0 +1,39 @@
+package memory
+
+import (
+	"math"
+	"testing"
+)
+
+// A refuted parent is no baseline: the child is measured against the nearest accepted ancestor.
+func TestStepSkipsARefutedParent(t *testing.T) {
+	step := func(parent, gain string) map[string]string {
+		return map[string]string{ParentEpisodeKey: parent, StepGainKey: gain}
+	}
+	eps := []Episode{
+		{ID: "g", Verdict: "GAIN"}, // 10% against the root
+		{ID: "p", Verdict: "GAIN", Metadata: step("g", "20")},
+		{ID: "c", Verdict: "GAIN", Metadata: step("p", "-5")},
+		{ID: "q", Verdict: "GAIN"},
+		{ID: "d", Verdict: "GAIN", Metadata: step("q", "-6")},
+		{ID: "k", Verdict: "GAIN", Metadata: step("g", "-3")},
+		{ID: "p-retest", Verdict: "NOISY", Metadata: map[string]string{SupersedesKey: "p"}},
+		{ID: "q-retest", Verdict: "NOISY", Metadata: map[string]string{SupersedesKey: "q"}},
+	}
+	got := map[string]Episode{}
+	for _, ep := range EffectiveEpisodes(eps) {
+		got[ep.ID] = ep
+	}
+	if g, ok := got["c"].StepGainPct(); !ok || math.Abs(g-16) > 1e-6 || got["c"].Metadata[ParentEpisodeKey] != "g" || got["c"].StepVerdict() != "GAIN" {
+		t.Errorf("c: want 16%% against g, got %v %v", g, got["c"].Metadata)
+	}
+	if _, ok := got["d"].StepGainPct(); ok || got["d"].StepVerdict() != "GAIN" {
+		t.Errorf("d: want the root as its baseline, got %v", got["d"].Metadata)
+	}
+	if got["k"].StepVerdict() != "REGRESSION_VS_PARENT" {
+		t.Errorf("k: an accepted parent stays the baseline, got %v", got["k"].Metadata)
+	}
+	if eps[2].Metadata[ParentEpisodeKey] != "p" || eps[4].Metadata[StepGainKey] != "-6" {
+		t.Error("the ledger records must not change")
+	}
+}

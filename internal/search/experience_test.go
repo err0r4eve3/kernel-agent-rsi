@@ -8,10 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func experienceRun(t *testing.T) (*optimizeRun, *store.DB) {
@@ -247,5 +249,90 @@ func TestCompileOnlySuccessIsNoFailure(t *testing.T) {
 	WarmStartBandit(context.Background(), b, mem, nil)
 	if b.Stats["ok"] != nil && b.Stats["ok"].Attempts > 0 || b.Stats["bad"] == nil || b.Stats["bad"].TotalReward >= 0 {
 		t.Errorf("want a penalty only for the failed compile, got ok=%+v bad=%+v", b.Stats["ok"], b.Stats["bad"])
+	}
+}
+
+// Memory episodes time every candidate against the root, so the import needs the parent to credit a step.
+func TestMemoryImportCreditsEachStep(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg, tmp := lifecycleConfig(t)
+	mem, err := memory.Open(filepath.Join(tmp, "mem"), cfg.Verifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	cfg.MemoryStore, cfg.Budget = mem, 3
+	steps := [][3]string{{"tiling", "A 40", "A 20"}, {"unroll", "B 40", "B 38"}, {"slow", "B 38", "B 48"}}
+	n := 0
+	cfg.Proposer = &MockProposer{Fn: func(req ProposalRequest) ProposalResponse {
+		s := steps[n%len(steps)]
+		n++
+		return ProposalResponse{Family: s[0], CandidateSource: strings.Replace(req.ParentSource, s[1], s[2], 1)}
+	}}
+	runLimited(t, cfg)
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := datarsi.IngestMemoryStore(ctx, db, mem, datarsi.IngestOptions{CampaignID: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	trajs, err := datarsi.ListTrajectories(ctx, db, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]datarsi.Trajectory{}
+	for _, tr := range trajs {
+		got[tr.Family] = tr
+	}
+	for fam, want := range map[string]float64{"tiling": 20, "unroll": 2.5, "slow": 100 * (1 - 88.0/78)} {
+		if math.Abs(got[fam].SpeedupPct-want) > 0.2 {
+			t.Errorf("%s: want a step of %.2f%%, got %.2f%%", fam, want, got[fam].SpeedupPct)
+		}
+	}
+	if got["slow"].Verdict != "REGRESSION_VS_PARENT" || got["unroll"].Verdict != "GAIN" {
+		t.Errorf("want slow refuted and unroll kept, got %s and %s", got["slow"].Verdict, got["unroll"].Verdict)
+	}
+	if b := got["unroll"].BeforeSlice; !strings.Contains(b, "A 20") || strings.Contains(got["unroll"].DiffHunk, "A 40") {
+		t.Errorf("the step must be shown against its parent: before=%q diff=%q", b, got["unroll"].DiffHunk)
+	}
+	b := NewBandit()
+	WarmStartBandit(ctx, b, mem, nil)
+	if st := b.Stats["slow"]; st == nil || st.Gains != 0 {
+		t.Errorf("warm start must not reward a step that is slower than its parent: %+v", st)
+	}
+}
+
+// The merge beats c but not its partner p, so the memory must not keep it as a gain of the pair.
+func TestCrossoverEpisodeComparesWithTheBetterParent(t *testing.T) {
+	t.Parallel()
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	r := negOptRun(t)
+	if r.cfg.MemoryStore, err = memory.Open(filepath.Join(r.outDir, "mem"), v); err != nil {
+		t.Fatal(err)
+	}
+	defer r.cfg.MemoryStore.Close()
+	ctrl := filepath.Join(r.outDir, "kernel.json")
+	mustWrite(t, ctrl, `{"latency_us": 100.0, "jitter_pct": 0.2, "correct": true}`)
+	r.cfg.ControlPath, r.cfg.Verifier, r.cfg.SkipT0, r.cfg.PairedProcs = ctrl, v, true, 4
+	r.cfg.Adapter = &adapter.Runner{BridgeCmd: []string{buildCLIForSearch(t), "adapter-synthetic"}}
+	r.ext, r.cacheFile, r.sharedCache = ".json", filepath.Join(r.outDir, "t1.json"), filepath.Join(r.outDir, "shared")
+	r.arch.Record(Candidate{ID: "c", ParentID: "root", Family: "tiling", Valid: true, SpeedupPct: 60}, "c")
+	c := &candidateEval{id: "c", fam: "tiling", gainPct: 60}
+	if err := r.evalCrossover(context.Background(), c, r.arch.byID["p"], `{"latency_us": 30.0, "jitter_pct": 0.2, "correct": true}`); err != nil {
+		t.Fatal(err)
+	}
+	eps, err := r.cfg.MemoryStore.ListEpisodes()
+	if err != nil || len(eps) != 1 {
+		t.Fatalf("want one episode, got %+v err=%v", eps, err)
+	}
+	if g, ok := eps[0].StepGainPct(); !ok || g >= 0 || eps[0].Verdict != "GAIN" || eps[0].StepVerdict() != "REGRESSION_VS_PARENT" {
+		t.Errorf("want a loss against p, got step %.2f verdict %s", g, eps[0].Verdict)
 	}
 }

@@ -91,7 +91,7 @@ func IsAntiHackVerdict(v string) bool {
 // ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
 func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature string) {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
-	if v == "GAIN" || v == "CONTROL_ONLY" || v == "" {
+	if v == "GAIN" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" || v == "" {
 		return "", ""
 	}
 	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)
@@ -114,7 +114,7 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 		return "numerical_mismatch", "numerical correctness or memory error"
 	case v == "CHECK_MEASUREMENT" || v == "REJECTED_T0" || v == "SUSPICIOUS_TOO_FAST":
 		return "measurement_invalid", "invalid measurement or T0 gate rejection"
-	case v == "REGRESSION" || v == "REJECTED_T1":
+	case v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1":
 		return "regression", "candidate slower than baseline"
 	default:
 		return "other_failure", strings.ToLower(v)
@@ -167,7 +167,7 @@ func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
 		return r
 	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY":
 		return 0.0
-	case "REGRESSION", "REJECTED_T1":
+	case "REGRESSION", "REGRESSION_VS_PARENT", "REJECTED_T1":
 		return -0.25
 	case "COMPILE_ERROR":
 		return -0.40
@@ -609,6 +609,19 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 				solDelta = solScore - 0.5
 			}
 		}
+		verdict := ep.StepVerdict()
+		if step, ok := ep.StepGainPct(); ok {
+			// The blobs compare with the root; the family only made the last step.
+			speedupPct = step
+			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !IsAntiHackVerdict(verdict))
+			before, diff = "", ""
+			if pid := ep.Metadata[memory.ParentEpisodeKey]; pid != "" {
+				if b, rerr := os.ReadFile(filepath.Join(blobsRoot, memory.SafeID(pid), "candidate.src")); rerr == nil {
+					before = string(b)
+					diff = memory.UnifiedDiff("parent", "candidate", before, after)
+				}
+			}
+		}
 		trajs = append(trajs, Trajectory{
 			EpisodeID:       ep.ID,
 			CampaignID:      opts.CampaignID,
@@ -616,8 +629,8 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			Family:          ep.Family,
 			ArchTag:         opts.ArchTag,
 			OracleVersion:   firstNonEmpty(ep.OracleVersion, opts.OracleVersion),
-			Verdict:         ep.Verdict,
-			OriginalVerdict: ep.Verdict,
+			Verdict:         verdict,
+			OriginalVerdict: verdict,
 			SOLScore:        solScore,
 			SOLDelta:        solDelta,
 			SpeedupPct:      speedupPct,
@@ -645,22 +658,92 @@ type optimizeSummaryDoc struct {
 		BaselineTotalUs float64 `json:"baseline_total_us"`
 		BestSingleID    string  `json:"best_single_id"`
 	} `json:"portfolio"`
-	Candidates []struct {
-		ID              string             `json:"id"`
-		ParentID        string             `json:"parent_id"`
-		Family          string             `json:"family"`
-		SourcePath      string             `json:"source_path"`
-		SourceHash      string             `json:"source_hash"`
-		Verdict         string             `json:"verdict"`
-		SpeedupPct      float64            `json:"speedup_pct"`
-		CaseLatenciesUs map[string]float64 `json:"case_latencies_us"`
-		CaseVerdicts    map[string]string  `json:"case_verdicts"`
-		Valid           bool               `json:"valid"`
-		Confirmed       bool               `json:"confirmed"`
-		ConfirmGainPct  float64            `json:"confirm_gain_pct"`
-		Error           string             `json:"error"`
-		Reason          string             `json:"reason"`
-	} `json:"candidates"`
+	Candidates []summaryCandidate `json:"candidates"`
+}
+
+type summaryCandidate struct {
+	ID              string             `json:"id"`
+	ParentID        string             `json:"parent_id"`
+	Family          string             `json:"family"`
+	SourcePath      string             `json:"source_path"`
+	SourceHash      string             `json:"source_hash"`
+	Verdict         string             `json:"verdict"`
+	SpeedupPct      float64            `json:"speedup_pct"`      // relative to the root
+	ParentDeltaPct  float64            `json:"parent_delta_pct"` // relative to the parent, or to the better one of two
+	CaseLatenciesUs map[string]float64 `json:"case_latencies_us"`
+	CaseVerdicts    map[string]string  `json:"case_verdicts"`
+	Valid           bool               `json:"valid"`
+	Confirmed       *bool              `json:"confirmed"` // nil: not re-tested
+	ConfirmGainPct  float64            `json:"confirm_gain_pct"`
+	Error           string             `json:"error"`
+	Reason          string             `json:"reason"`
+}
+
+func (c summaryCandidate) confirmed() bool { return c.Confirmed != nil && *c.Confirmed }
+func (c summaryCandidate) refuted() bool   { return c.Confirmed != nil && !*c.Confirmed }
+
+// totalGain is the gain relative to the root, from the re-test when it passed.
+func (c summaryCandidate) totalGain() float64 {
+	if c.confirmed() && c.ConfirmGainPct != 0 {
+		return c.ConfirmGainPct
+	}
+	return c.SpeedupPct
+}
+
+// stepGain is the part of the gain that c's own family earned: the reduction relative to the nearest
+// accepted ancestor. A refuted or never accepted ancestor is skipped, so its change counts for c.
+func (c summaryCandidate) stepGain(byID map[string]summaryCandidate) float64 {
+	seen := map[string]bool{c.ID: true}
+	p, ok := byID[c.ParentID]
+	for ok && p.ID != "root" && (!p.Valid || p.refuted()) && !seen[p.ID] {
+		seen[p.ID] = true
+		p, ok = byID[p.ParentID]
+	}
+	if !ok || p.ID == "root" || seen[p.ID] {
+		return c.totalGain()
+	}
+	if !c.confirmed() {
+		return memory.StepGainPct(p.SpeedupPct, c.SpeedupPct)
+	}
+	if p.confirmed() {
+		return memory.StepGainPct(p.totalGain(), c.totalGain())
+	}
+	// Only the child was re-tested, and in-loop gains are biased upward: scale its share of the in-loop
+	// log speedup to the re-test, as the search does for its own experience.
+	loop := memory.StepGainPct(p.SpeedupPct, c.SpeedupPct)
+	if loop <= 0 || loop >= 100 || c.SpeedupPct <= 0 || c.SpeedupPct >= 100 || c.totalGain() >= 100 {
+		return loop
+	}
+	scale := math.Log1p(-c.totalGain()/100) / math.Log1p(-c.SpeedupPct/100)
+	return 100 * (1 - math.Pow(1-loop/100, scale))
+}
+
+// lesson returns the verdict and the gain that the candidate teaches about its family.
+func (c summaryCandidate) lesson(byID map[string]summaryCandidate) (string, float64) {
+	verdict := strings.ToUpper(strings.TrimSpace(c.Verdict))
+	if verdict == "" {
+		if c.Valid {
+			verdict = "CONTROL_ONLY"
+		} else {
+			verdict = "INCORRECT"
+		}
+	}
+	switch verdict {
+	case "GAIN", "REGRESSION", "REGRESSION_VS_PARENT", "INCONCLUSIVE", "NOISY", "CONTROL_ONLY":
+	default:
+		return verdict, c.SpeedupPct // no trusted timing, so no step to compute
+	}
+	if verdict == "GAIN" && c.refuted() {
+		return "INCONCLUSIVE", 0 // the summary does not say what the re-test found instead
+	}
+	step := c.stepGain(byID)
+	switch {
+	case verdict == "GAIN" && step <= 0:
+		verdict = "REGRESSION_VS_PARENT"
+	case verdict == "REGRESSION_VS_PARENT" && step > 0:
+		step = math.Min(0, c.ParentDeltaPct) // a merge that loses to its other parent
+	}
+	return verdict, step
 }
 
 // IngestOptimizeSummary parses a real optimize-summary.json artifact into datarsi tables.
@@ -678,6 +761,10 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 	if runPrefix == "default" {
 		runPrefix = strings.TrimSuffix(filepath.Base(summaryPath), filepath.Ext(summaryPath))
 	}
+	byID := make(map[string]summaryCandidate, len(doc.Candidates))
+	for _, c := range doc.Candidates {
+		byID[c.ID] = c
+	}
 	trajs := make([]Trajectory, 0, len(doc.Candidates))
 	for _, c := range doc.Candidates {
 		if c.ID == "" {
@@ -689,21 +776,10 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 		}
 		sort.Strings(cases)
 
-		verdict := strings.ToUpper(strings.TrimSpace(c.Verdict))
-		if verdict == "" {
-			if c.Valid {
-				verdict = "CONTROL_ONLY"
-			} else {
-				verdict = "INCORRECT"
-			}
-		}
-		speedup := c.SpeedupPct
-		if c.Confirmed && c.ConfirmGainPct != 0 {
-			speedup = c.ConfirmGainPct
-		}
+		verdict, speedup := c.lesson(byID)
 		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !IsAntiHackVerdict(verdict))
-		summary := fmt.Sprintf("candidate=%s parent=%s family=%s verdict=%s speedup=%.2f%% strategy=%s",
-			c.ID, c.ParentID, c.Family, verdict, speedup, doc.Strategy)
+		summary := fmt.Sprintf("candidate=%s parent=%s family=%s verdict=%s step=%.2f%% total=%.2f%% strategy=%s",
+			c.ID, c.ParentID, c.Family, verdict, speedup, c.totalGain(), doc.Strategy)
 		if c.Error != "" {
 			summary += " error=" + c.Error
 		}

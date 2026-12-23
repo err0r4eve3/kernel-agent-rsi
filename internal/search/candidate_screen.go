@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -23,7 +24,9 @@ func (r *optimizeRun) tuneCandidate(ctx context.Context, c *candidateEval) (*fun
 		return nil, r.noSweepWinner(c, why)
 	}
 	start := time.Now()
-	tr, err := RunAutotune(r.tuneConfig(ctx, c.path, *c.prop.TuneSpace, "tune-"+c.id))
+	tc := r.tuneConfig(ctx, c.path, *c.prop.TuneSpace, "tune-"+c.id)
+	tc.EpisodeParent = r.episodeParent(c.snap.parentID)
+	tr, err := RunAutotune(tc)
 	r.totalEvalMs += time.Since(start).Milliseconds()
 	if stopsRun(ctx, err) {
 		c.outcome.err = err
@@ -122,6 +125,7 @@ func (r *optimizeRun) noSweepWinner(c *candidateEval, why string) attemptResult 
 // screenCandidate runs the evaluation funnel in the candidate's GPU slot.
 func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) attemptResult {
 	screenCfg := r.screenConfig(c.id, c.path, c.fam)
+	screenCfg.Parent = r.episodeParent(c.snap.parentID)
 	// Only disable T1 early stopping when the proposal explicitly targets a strict subset of cases.
 	isSubset := len(c.prop.TargetCases) > 0 && len(c.prop.TargetCases) < len(r.cfg.Cases)
 	if !r.cfg.DisableEarlyStop && !(r.cfg.EnableAutoRouter && len(r.cfg.Cases) > 1) && !isSubset {
@@ -200,13 +204,21 @@ func verdictForStage(rep funnel.ScreenReport) string {
 // Both parentSpeedupPct and candGainPct are measured relative to root (higher = faster).
 // Positive iff the candidate is faster than its parent.
 func computeParentDeltaPct(parentID string, parentSpeedupPct, candGainPct float64) float64 {
-	if parentID == "" || parentID == "root" || parentSpeedupPct <= 0 {
+	if parentID == "" || parentID == "root" {
 		return candGainPct
 	}
-	if parentSpeedupPct < 100.0 {
-		return 100.0 * (1.0 - (100.0-candGainPct)/(100.0-parentSpeedupPct))
+	return memory.StepGainPct(parentSpeedupPct, candGainPct)
+}
+
+// episodeParent describes an accepted, non-root parent for the memory episode of its child.
+func (r *optimizeRun) episodeParent(id string) *funnel.EpisodeParent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.arch.byID[id]
+	if p == nil || p.ID == "root" || !p.Valid || p.SpeedupPct <= 0 {
+		return nil
 	}
-	return candGainPct - parentSpeedupPct
+	return &funnel.EpisodeParent{EpisodeID: p.EpisodeID, GainPct: p.SpeedupPct}
 }
 
 // trustedTiming reports whether the screen measured the candidate and the measurement counts. A compile

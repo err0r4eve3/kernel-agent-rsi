@@ -79,7 +79,12 @@ func (r *optimizeRun) evalCrossover(ctx context.Context, c *candidateEval, partn
 	r.sum.Telemetry.CrossoverAttempts++
 	r.sum.Telemetry.ZeroLLMEvals++
 	start := time.Now()
-	xrep, err := r.screen(ctx, r.screenConfig(xID, xPath, family))
+	xcfg := r.screenConfig(xID, xPath, family)
+	xcfg.Parent = r.episodeParent(c.id)
+	if pp := r.episodeParent(partner.ID); pp != nil && (xcfg.Parent == nil || pp.GainPct > xcfg.Parent.GainPct) {
+		xcfg.Parent = pp // a merge must beat the better one of its parents
+	}
+	xrep, err := r.screen(ctx, xcfg)
 	r.totalEvalMs += time.Since(start).Milliseconds()
 	if stopsRun(ctx, err) {
 		return err

@@ -42,6 +42,25 @@ func EpisodeVerdict(rep ScreenReport) string {
 	return agg.WorstVerdict
 }
 
+// EpisodeParent names the accepted candidate that a screened one was edited from.
+type EpisodeParent struct {
+	EpisodeID string
+	GainPct   float64 // relative to the control
+}
+
+// stepMetadata relates a timed candidate to its parent.
+func stepMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
+	if cfg.Parent == nil || rep.Aggregate == nil || rep.Aggregate.HasBad || rep.Aggregate.CasesTimed == 0 {
+		return nil
+	}
+	step := memory.StepGainPct(cfg.Parent.GainPct, rep.Aggregate.GainPct)
+	meta := map[string]string{memory.StepGainKey: strconv.FormatFloat(step, 'f', 4, 64)}
+	if cfg.Parent.EpisodeID != "" {
+		meta[memory.ParentEpisodeKey] = cfg.Parent.EpisodeID
+	}
+	return meta
+}
+
 func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candSrc string, pairedJSON []byte) {
 	if cfg.MemoryStore == nil {
 		return
@@ -75,6 +94,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		CandidateSrc:  candSrc,
 		Trace:         rep.DiagnosticTrace,
 		PairedJSON:    pairedJSON,
+		Metadata:      stepMetadata(cfg, rep),
 	})
 	if err == nil {
 		rep.EpisodeRecorded = ep.ID

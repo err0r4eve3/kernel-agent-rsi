@@ -35,6 +35,16 @@ func pairKey(bottleneck, before, after, diff string) string {
 	return strings.TrimSpace(bottleneck) + "\x00" + strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
 }
 
+// undecided reports whether a measurement ended without a result, which neither supports nor refutes
+// the family. An invalid measurement still counts in the failure clusters, whose rules address the cause.
+func undecided(verdict string) bool {
+	switch verdict {
+	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT":
+		return true
+	}
+	return false
+}
+
 // CurateOnline idempotently populates AccelOpt slow->fast pairs, KOPE experience edges,
 // and ACE incremental delta-bullet playbook entries from datarsi_trajectories and failure clusters.
 func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (OnlineCurateReport, error) {
@@ -94,12 +104,15 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	var deltas []store.PlaybookDelta
 	for _, t := range trajs {
 		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
-		if v == "CONTROL_ONLY" {
+		if undecided(v) {
 			continue
 		}
 
 		// 1. Verified GAIN -> AdmitSlowFastPair (anti-poisoning gate) + positive edge + helpful bullet.
-		if v == "GAIN" && (t.SOLDelta >= cfg.MinSOLDelta || t.SpeedupPct >= cfg.MinSpeedupPct) {
+		if v == "GAIN" {
+			if t.SOLDelta < cfg.MinSOLDelta && t.SpeedupPct < cfg.MinSpeedupPct {
+				continue // too small to teach, but no failure
+			}
 			pk := pairKey(t.BottleneckTag, t.BeforeSlice, t.AfterSlice, t.DiffHunk)
 			if !seenPair[pk] {
 				_, admitted, _, err := db.AdmitSlowFastPair(ctx, store.SlowFastPair{
@@ -157,7 +170,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 
 		// 2. Failures & regressions -> negative KOPE experience edge + decoupled anti-strategy bullet.
 		outcome := "fail"
-		if v == "REGRESSION" || v == "REJECTED_T1" {
+		if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1" {
 			outcome = "loss"
 		}
 		if !seenEdge[t.EpisodeID] {

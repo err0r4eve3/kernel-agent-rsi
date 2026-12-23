@@ -94,7 +94,7 @@ func WarmStartBandit(ctx context.Context, bandit *Bandit, mem *memory.Store, db 
 	if mem != nil {
 		if eps, err := mem.ListEpisodes(); err == nil {
 			for _, ep := range memory.EffectiveEpisodes(eps) {
-				v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+				v := strings.ToUpper(strings.TrimSpace(ep.StepVerdict()))
 				switch {
 				case strings.Contains(v, "GAIN"):
 					add(ep.Family, 5.0, true)

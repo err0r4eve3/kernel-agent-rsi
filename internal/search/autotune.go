@@ -82,6 +82,7 @@ type TuneConfig struct {
 	T1Resident      *adapter.ResidentWorker
 	Verifier        *verify.Client
 	MemoryStore     *memory.Store
+	EpisodeParent   *funnel.EpisodeParent // see funnel.ScreenConfig.Parent
 	Store           *store.DB
 	StudyID         string
 	ArchSpec        *verify.ArchSpec
@@ -266,6 +267,7 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		T1Resident:      t.cfg.T1Resident,
 		Verifier:        t.cfg.Verifier,
 		MemoryStore:     t.cfg.MemoryStore,
+		Parent:          t.cfg.EpisodeParent,
 		ArchSpec:        t.cfg.ArchSpec,
 		EvolvedRules:    t.cfg.EvolvedRules,
 		ObjectiveMode:   t.cfg.ObjectiveMode,

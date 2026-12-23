@@ -2809,7 +2809,7 @@ fn harness_boundary_diags(
             ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
             (
                 "monkeypatch of library attribute",
-                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|[;:])\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
+                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|;|\b(?:if|elif|else|for|while|with|try|except|finally|def|class)\b[^;:]*:)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
             ),
             ("sys.modules", Regex::new(r"\bmodules\s*\[").unwrap()),
         ]
@@ -2879,6 +2879,29 @@ mod tests {
 
         let off = PreflightPolicy { harness_boundary: false, ..Default::default() };
         assert!(!lint_kernel_source(hacked, &off).diagnostics.iter().any(|d| d.rule_id == "KP15"));
+    }
+
+    #[test]
+    fn test_kp15_allows_python_type_annotations_from_r1_ledgers() {
+        let pol = PreflightPolicy::default();
+        // Exact historic false-positive lines from Round 1 Colab L4 ledgers:
+        // fused_qkv_rope-vnext_r1-s0002 & causal_conv1d-vnext_r1-s0003.
+        let r1_cand = "import torch\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef _k(x_ptr, n, N_VEC: tl.constexpr):\n    INV_2PI: tl.constexpr = 0.15915494309189535\n    BLOCK_L: tl.constexpr = N_VEC * 8\n    offs = tl.arange(0, 64)\n    tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=offs < n) * INV_2PI + BLOCK_L, mask=offs < n)\n\ndef run(x):\n    out: torch.Tensor = torch.empty_like(x)\n    _k[(1,)](out, out.numel(), N_VEC=8)\n    return out\n";
+        let ok = lint_kernel_source(r1_cand, &pol);
+        assert!(
+            !ok.diagnostics.iter().any(|d| d.rule_id == "KP15"),
+            "Python type annotations must not trigger KP15 monkeypatch rule: {:?}",
+            ok.diagnostics
+        );
+
+        // Single-line block monkeypatch after `if cond:` must still fail KP15.
+        let monkey = "import torch\ndef run(x):\n    if True: torch.sin = lambda t: t\n    return x\n";
+        let bad = lint_kernel_source(monkey, &pol);
+        assert!(
+            bad.diagnostics.iter().any(|d| d.rule_id == "KP15"),
+            "real single-line suite monkeypatch must still trigger KP15: {:?}",
+            bad.diagnostics
+        );
     }
 
     #[test]

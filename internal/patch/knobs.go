@@ -36,13 +36,28 @@ func isTunableKnobName(name string) bool {
 		return true
 	}
 	for _, pref := range []string{
-		"BLOCK_", "TILE_", "WARP", "NUM_", "SPLIT", "STAGE", "UNROLL", "VEC", "CHUNK", "GROUP_", "THREADS_", "MAXNREG",
+		"BLOCK_", "TILE_", "WARP", "NW_", "ROWS_", "NUM_", "SPLIT", "STAGE", "UNROLL", "VEC", "CHUNK", "GROUP_", "THREADS_", "MAXNREG",
 	} {
 		if strings.HasPrefix(up, pref) {
 			return true
 		}
 	}
+	for _, suf := range []string{
+		"_WARPS", "_WARP", "_STAGES", "_STAGE", "_BLOCK", "_TILE", "_SPLITS", "_SPLIT", "_THREADS", "_UNROLL", "_CHUNK",
+	} {
+		if strings.HasSuffix(up, suf) {
+			return true
+		}
+	}
 	return false
+}
+
+func isWarpKnobName(up string) bool {
+	return up == "NUM_WARPS" || up == "WARPS" || strings.HasPrefix(up, "NW_") || strings.HasSuffix(up, "_WARPS") || strings.HasSuffix(up, "_WARP")
+}
+
+func isStageKnobName(up string) bool {
+	return up == "NUM_STAGES" || up == "STAGES" || strings.HasSuffix(up, "_STAGES") || strings.HasSuffix(up, "_STAGE")
 }
 
 func knobPriority(k DiscoveredKnob) int {
@@ -50,15 +65,15 @@ func knobPriority(k DiscoveredKnob) int {
 	switch {
 	case k.Kind == "marker":
 		return 0
-	case up == "NUM_WARPS":
+	case isWarpKnobName(up):
 		return 1
-	case up == "NUM_STAGES":
+	case isStageKnobName(up):
 		return 2
-	case strings.HasPrefix(up, "BLOCK_") || strings.HasPrefix(up, "TILE_") || up == "BM" || up == "BN" || up == "BK" || up == "BD":
+	case strings.HasPrefix(up, "BLOCK_") || strings.HasPrefix(up, "TILE_") || strings.HasSuffix(up, "_BLOCK") || strings.HasSuffix(up, "_TILE") || up == "BM" || up == "BN" || up == "BK" || up == "BD":
 		return 3
-	case strings.HasPrefix(up, "SPLIT"):
+	case strings.HasPrefix(up, "SPLIT") || strings.HasSuffix(up, "_SPLITS") || strings.HasSuffix(up, "_SPLIT"):
 		return 4
-	case strings.HasPrefix(up, "THREADS") || strings.HasPrefix(up, "WARP"):
+	case strings.HasPrefix(up, "THREADS") || strings.HasPrefix(up, "WARP") || strings.HasPrefix(up, "ROWS_"):
 		return 5
 	default:
 		return 6
@@ -82,14 +97,11 @@ func candidateValuesForKnob(name string, current int) []string {
 	add(current)
 
 	switch {
-	case up == "NUM_WARPS":
-		for _, v := range []int{2, 4, 8} {
+	case isWarpKnobName(up):
+		for _, v := range []int{1, 2, 4, 8, 16} {
 			add(v)
 		}
-		if current == 1 {
-			add(1)
-		}
-	case up == "NUM_STAGES":
+	case isStageKnobName(up):
 		for _, v := range []int{1, 2, 3, 4} {
 			if v >= current-1 && v <= current+2 {
 				add(v)
@@ -99,25 +111,25 @@ func candidateValuesForKnob(name string, current int) []string {
 		for _, v := range []int{64, 96, 128, 168, 255} {
 			add(v)
 		}
-	case strings.HasPrefix(up, "SPLIT") || strings.HasPrefix(up, "UNROLL"):
+	case strings.HasPrefix(up, "SPLIT") || strings.HasSuffix(up, "_SPLITS") || strings.HasSuffix(up, "_SPLIT") || strings.HasPrefix(up, "UNROLL") || strings.HasSuffix(up, "_UNROLL"):
 		if isPow2(current) {
 			if current/2 >= 1 {
 				add(current / 2)
 			}
-			if current*2 <= 16 {
+			if current*2 <= 32 {
 				add(current * 2)
 			}
 		} else {
 			if current-1 >= 1 {
 				add(current - 1)
 			}
-			if current+1 <= 16 {
+			if current+1 <= 32 {
 				add(current + 1)
 			}
 		}
 	case isPow2(current):
 		lo := 8
-		hi := 512
+		hi := 4096
 		if current < 8 {
 			lo = 1
 		}

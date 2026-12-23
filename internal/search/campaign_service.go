@@ -456,6 +456,7 @@ type CampaignCase struct {
 	Case       int     `json:"case"`
 	BaselineUs float64 `json:"baseline_us,omitempty"`
 	BestUs     float64 `json:"best_us,omitempty"`
+	Speedup    float64 `json:"speedup,omitempty"`
 	HeadroomUs float64 `json:"headroom_us,omitempty"`
 }
 
@@ -495,9 +496,10 @@ type CampaignNextView struct {
 	T0Redlines        []string               `json:"t0_redlines,omitempty"`
 	Parent            CampaignParent         `json:"parent"`
 	Direction        CampaignDirection  `json:"direction"`
-	Champion         *RetestedCandidate `json:"best_so_far,omitempty"`
-	Cases            []CampaignCase     `json:"cases"`
-	Workloads        []string           `json:"workloads"`
+	Champion          *RetestedCandidate     `json:"best_so_far,omitempty"`
+	Cases             []CampaignCase         `json:"cases"`
+	LaggingCases      []CampaignCase         `json:"lagging_cases,omitempty"`
+	Workloads         []string               `json:"workloads"`
 	WorkloadsPath    string             `json:"workloads_path,omitempty"`
 	BaselineProfile  string             `json:"baseline_profile,omitempty"`
 	Headroom          []string               `json:"headroom,omitempty"`
@@ -563,6 +565,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		out.Champion = &RetestedCandidate{ID: best.ID, GainPct: round3(best.SpeedupPct), Confirmed: best.Confirmed != nil && *best.Confirmed}
 	}
 	out.Cases = r.caseProgress()
+	out.LaggingCases = laggingCampaignCases(out.Cases, out.Champion != nil)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
@@ -608,9 +611,40 @@ func (r *optimizeRun) caseProgress() []CampaignCase {
 		if best != nil {
 			cc.BestUs = round3(best.CaseLatenciesUs[cid])
 		}
+		if cc.BaselineUs > 0 && cc.BestUs > 0 {
+			cc.Speedup = round3(cc.BaselineUs / cc.BestUs)
+		}
 		out = append(out, cc)
 	}
 	return out
+}
+
+// laggingCampaignCases spotlights up to 5 lowest-speedup shapes once a non-root champion exists,
+// so multi-shape geomean campaigns immediately surface tail shapes dragging down the geomean.
+func laggingCampaignCases(cases []CampaignCase, hasNonRootBest bool) []CampaignCase {
+	if !hasNonRootBest || len(cases) <= 1 {
+		return nil
+	}
+	scored := make([]CampaignCase, 0, len(cases))
+	for _, cc := range cases {
+		if cc.Speedup > 0 {
+			scored = append(scored, cc)
+		}
+	}
+	if len(scored) <= 1 {
+		return nil
+	}
+	slices.SortFunc(scored, func(a, b CampaignCase) int {
+		if a.Speedup < b.Speedup {
+			return -1
+		}
+		if a.Speedup > b.Speedup {
+			return 1
+		}
+		return a.Case - b.Case
+	})
+	limit := min(len(scored), 5)
+	return scored[:limit]
 }
 
 func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {

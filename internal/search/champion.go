@@ -159,7 +159,11 @@ func confirmFailure(rep funnel.ScreenReport, err error) string {
 	case err != nil:
 		return "confirmation error: " + err.Error()
 	case rep.Reason != "":
-		return "confirmation failed: " + rep.Reason
+		msg := "confirmation failed: " + rep.Reason
+		if diag := compactRecentField(rep.DiagnosticTrace, 280, "..."); diag != "" && !strings.Contains(msg, diag) {
+			msg += " (" + diag + ")"
+		}
+		return msg
 	case rep.Aggregate != nil:
 		return "confirmation failed: worst verdict " + rep.Aggregate.WorstVerdict
 	default:

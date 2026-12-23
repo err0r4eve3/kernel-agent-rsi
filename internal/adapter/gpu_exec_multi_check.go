@@ -4,9 +4,38 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var reFailedCaseID = regexp.MustCompile(`(?i)\bcase[_\s]*(\d+)\b`)
+
+// ParseNamedFailedCases extracts specific uncached case IDs mentioned in a batch check diagnostic
+// (e.g. "check-multi failed: case6.out0[B]: ... | case9.out0[A]: ...") so T1 reports the true
+// failing case rather than blaming the first uncached case in the batch.
+func ParseNamedFailedCases(diag string, uncached []int) []int {
+	if diag == "" || len(uncached) == 0 {
+		return nil
+	}
+	allow := make(map[int]bool, len(uncached))
+	for _, cid := range uncached {
+		allow[cid] = true
+	}
+	seen := make(map[int]bool)
+	var out []int
+	for _, m := range reFailedCaseID.FindAllStringSubmatch(diag, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		cid, err := strconv.Atoi(m[1])
+		if err == nil && allow[cid] && !seen[cid] {
+			seen[cid] = true
+			out = append(out, cid)
+		}
+	}
+	return out
+}
 
 // prepareChecks locates pass stamps and seeds the per-case verdict maps.
 func (r *multiRun) prepareChecks() {
@@ -110,8 +139,14 @@ func (r *multiRun) checkBatch() error {
 		return err
 	}
 	if err != nil {
-		for _, cid := range r.uncached {
-			r.reject(cid, "check", stepDiag(kErr, kOut, err))
+		r.batchCheckFailed = true
+		diag := stepDiag(kErr, kOut, err)
+		targets := ParseNamedFailedCases(diag, r.uncached)
+		if len(targets) == 0 {
+			targets = r.uncached
+		}
+		for _, cid := range targets {
+			r.reject(cid, "check", diag)
 		}
 	}
 	return nil
@@ -172,7 +207,7 @@ func (r *multiRun) guardThreads(threadsBefore int) {
 }
 
 func (r *multiRun) writeStamps() {
-	if r.hasCheckGate() {
+	if r.hasCheckGate() && !r.batchCheckFailed {
 		for _, cid := range r.uncached {
 			if r.correctMap[cid] {
 				writeCheckStamp(r.checkStamps[cid])

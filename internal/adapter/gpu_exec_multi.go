@@ -28,6 +28,7 @@ type multiRun struct {
 	checkCachedMap     map[int]bool
 	oraclePaths        map[int]string
 	uncached           []int
+	batchCheckFailed   bool
 	correctMap         map[int]bool
 	checkErrMap        map[int]string
 	stageMap           map[int]string // error_stage of rejected cases

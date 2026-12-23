@@ -147,6 +147,58 @@ func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
 	r.lh.storeGain(ctx, gain, string(parentSrc), string(src), &r.sum)
 }
 
+// selectProfileCases picks up to two representative cases so profiling never sees only the
+// smallest shape: baseline gets [first, last]; measured candidates get [first, slowest] (or
+// [first, last] when first is already the slowest).
+func selectProfileCases(cases []int, caseLats map[int]float64) []int {
+	if len(cases) == 0 {
+		return nil
+	}
+	if len(cases) == 1 {
+		return []int{cases[0]}
+	}
+	first := cases[0]
+	last := cases[len(cases)-1]
+	if len(caseLats) == 0 {
+		return []int{first, last}
+	}
+	slowest := -1
+	slowestLat := -1.0
+	for _, cid := range cases {
+		if lat, ok := caseLats[cid]; ok && lat > slowestLat {
+			slowestLat = lat
+			slowest = cid
+		}
+	}
+	if slowest < 0 || slowest == first {
+		return []int{first, last}
+	}
+	return []int{first, slowest}
+}
+
+// runProfileCases runs runProfileCmd on each selected representative case and joins the outputs.
+func runProfileCases(ctx context.Context, tmpl []string, source string, cases []int, cacheDir string, device int) string {
+	if len(tmpl) == 0 || len(cases) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, cid := range cases {
+		s := runProfileCmd(ctx, tmpl, source, cid, cacheDir, device)
+		if s == "" {
+			continue
+		}
+		if len(s) > 560 {
+			s = s[:560] + " ...[truncated]"
+		}
+		parts = append(parts, s)
+	}
+	joined := strings.Join(parts, "\n")
+	if len(joined) > 1200 {
+		joined = joined[:1200] + " ...[truncated]"
+	}
+	return joined
+}
+
 // runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
 // GPU, because a profiler would disturb the measurements of another run on the same device.
 func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int) string {

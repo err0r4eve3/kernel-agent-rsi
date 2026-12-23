@@ -241,6 +241,7 @@ type ChatResponse struct {
 	TotalMs                int64        `json:"total_ms"`
 	TokensPerSec           float64      `json:"tokens_per_sec"`
 	RetriedWithoutThinking bool         `json:"retried_without_thinking,omitempty"`
+	LengthTruncations      int          `json:"length_truncations,omitempty"`
 	UsedFallback           bool         `json:"used_fallback,omitempty"`
 }
 
@@ -396,6 +397,7 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, er
 			fbResp, fbErr := c.chatWithProfile(ctx, fb, req, true)
 			if fbErr == nil {
 				fbResp.Usage.add(resp.Usage)
+				fbResp.LengthTruncations += resp.LengthTruncations
 				fbResp.UsedFallback = true
 				return fbResp, nil
 			}
@@ -413,6 +415,9 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 	if err != nil {
 		return resp, err
 	}
+	if resp.FinishReason == "length" {
+		resp.LengthTruncations++
+	}
 	// Thinking-starvation / runaway-loop recovery: retry once with ThinkingOff.
 	starved := resp.FinishReason == "length" && strings.TrimSpace(resp.Content) == "" && len(resp.ToolCalls) == 0
 	aborted := resp.AbortedReason != ""
@@ -423,6 +428,10 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 		}
 		retryResp, rerr := c.executeOnceWithStrip(ctx, profile, retryReq, ThinkingOff)
 		if rerr == nil {
+			if retryResp.FinishReason == "length" {
+				retryResp.LengthTruncations++
+			}
+			retryResp.LengthTruncations += resp.LengthTruncations
 			retryResp.RetriedWithoutThinking = true
 			retryResp.StrippedParams = append(resp.StrippedParams, retryResp.StrippedParams...)
 			retryResp.Usage.add(resp.Usage)
@@ -433,8 +442,11 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 			return retryResp, nil
 		}
 		resp.Usage.add(retryResp.Usage)
+		if retryResp.FinishReason == "length" {
+			resp.LengthTruncations++
+		}
 		if ctx.Err() != nil {
-			return ChatResponse{Role: resp.Role, Model: resp.Model, ThinkingMode: resp.ThinkingMode, Usage: resp.Usage}, ctx.Err()
+			return ChatResponse{Role: resp.Role, Model: resp.Model, ThinkingMode: resp.ThinkingMode, Usage: resp.Usage, LengthTruncations: resp.LengthTruncations}, ctx.Err()
 		}
 		if resp.AbortedReason == "" {
 			resp.AbortedReason = "length_starved"

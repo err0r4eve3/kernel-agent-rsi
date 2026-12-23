@@ -293,7 +293,8 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 			r.mu.Unlock()
 		}
 		if shouldProfile {
-			if prof := runProfileCmd(ctx, r.cfg.ProfileCmd, c.path, r.cfg.Cases[0], r.sourceCacheDir(c.path), r.defaultDev); prof != "" {
+			profCases := selectProfileCases(r.cfg.Cases, c.caseLats)
+			if prof := runProfileCases(ctx, r.cfg.ProfileCmd, c.path, profCases, r.sourceCacheDir(c.path), r.defaultDev); prof != "" {
 				line += "\nprofile: " + prof
 				r.mu.Lock()
 				r.sum.Telemetry.ProfileRuns++

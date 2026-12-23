@@ -377,6 +377,21 @@ func (b *Bandit) RecommendNext(
 	}
 	maskedAny := false
 
+	// On the very first step from root, prefer "fusion" if available and open so pure-PyTorch
+	// baselines immediately fuse into a custom GPU kernel instead of micro-tuning.
+	if parentID == "root" && b.Steps == 0 {
+		for _, fam := range families {
+			if fam == "fusion" && !isClosedOnAll(fam) && !(hasUnmaskedOpen && b.IsFamilyMasked(fam)) {
+				return ActionRecommendation{
+					ParentID:    parentID,
+					TargetCases: targetCases,
+					Family:      fam,
+					Rationale:   fmt.Sprintf("first step from root prioritizes '%s' targeting cases %v", fam, targetCases),
+				}
+			}
+		}
+	}
+
 	logN := math.Log(float64(b.Steps) + 2.0)
 	bestFam := families[0]
 	bestScore := math.Inf(-1)

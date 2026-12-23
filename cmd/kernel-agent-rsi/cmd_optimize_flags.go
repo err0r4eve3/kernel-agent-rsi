@@ -15,6 +15,7 @@ type optimizeOptions struct {
 	casesStr                string
 	strategy                string
 	budget                  int
+	wallBudgetSec           int
 	maxRepairs              int
 	proposerKind            string
 	proposerCmdJSON         string
@@ -86,6 +87,7 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.casesStr, "cases", "1", "comma-separated case IDs")
 	fs.StringVar(&o.strategy, "strategy", "map-elites", "hillclimb|beam|mcts|map-elites")
 	fs.IntVar(&o.budget, "budget", 4, "outer search iterations")
+	fs.IntVar(&o.wallBudgetSec, "wall-budget-sec", 0, "soft wall-clock budget in seconds; stops new iterations early so confirmChampion finishes (0 disables)")
 	fs.IntVar(&o.maxRepairs, "max-repairs", 3, "bounded reflector max repair retries")
 	fs.StringVar(&o.proposerKind, "proposer", "cmd", "cmd|openai|mock")
 	fs.StringVar(&o.proposerCmdJSON, "proposer-cmd", "", "JSON array command for --proposer cmd")

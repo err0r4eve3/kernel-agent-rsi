@@ -132,6 +132,43 @@ func (r *optimizeRun) noteLLMResult(ctx context.Context, err error) error {
 	return nil
 }
 
+// errWallBudgetReached stops starting new search iterations early enough for confirmChampion to finish.
+var errWallBudgetReached = errors.New("wall_budget_reached")
+
+// confirmReserveSec reserves wall-clock time at the end of a budgeted run for confirmChampion.
+func (r *optimizeRun) confirmReserveSec() int {
+	if !r.confirmsChampion() || r.cfg.WallBudgetSec <= 0 {
+		return 0
+	}
+	if r.cfg.WallBudgetSec < 30 {
+		return r.cfg.WallBudgetSec / 3
+	}
+	res := r.cfg.WallBudgetSec / 4
+	if res < 15 {
+		res = 15
+	}
+	if res > 120 {
+		res = 120
+	}
+	return res
+}
+
+func (r *optimizeRun) wallBudgetReached() bool {
+	if r.cfg.WallBudgetSec <= 0 {
+		return false
+	}
+	cutoff := maxInt(1, r.cfg.WallBudgetSec-r.confirmReserveSec())
+	return time.Since(r.runStart) >= time.Duration(cutoff)*time.Second
+}
+
+func (r *optimizeRun) repairWallBudgetReached() bool {
+	if r.cfg.WallBudgetSec <= 0 {
+		return false
+	}
+	cutoff := maxInt(1, r.cfg.WallBudgetSec-r.confirmReserveSec()/2)
+	return time.Since(r.runStart) >= time.Duration(cutoff)*time.Second
+}
+
 // stopsRun reports whether an evaluation error says nothing about the candidate: the run was canceled,
 // or the evaluation infrastructure itself is broken.
 func stopsRun(ctx context.Context, err error) bool {

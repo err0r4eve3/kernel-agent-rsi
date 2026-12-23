@@ -382,3 +382,44 @@ func TestIdleTimeoutIsNotReportedAsCancellation(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestChatWithProfilePreservesLengthTruncationsOnRetry(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","reasoning_content":"loop"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer srv.Close()
+
+	cl := NewLLMClient(map[string]RoleProfile{
+		"strong_proposer": {
+			Name:            "strong_proposer",
+			BaseURL:         srv.URL,
+			Model:           "m",
+			AllowNoAPIKey:   true,
+			ThinkingDialect: DialectThinkingObj,
+			ThinkingMode:    ThinkingHigh,
+		},
+	})
+	resp, err := cl.Chat(context.Background(), ChatRequest{
+		Role:     "strong_proposer",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if !resp.RetriedWithoutThinking {
+		t.Fatal("expected RetriedWithoutThinking=true")
+	}
+	if resp.FinishReason != "stop" {
+		t.Fatalf("expected final FinishReason=stop, got %q", resp.FinishReason)
+	}
+	if resp.LengthTruncations != 1 {
+		t.Fatalf("expected LengthTruncations=1 preserved across retry, got %d", resp.LengthTruncations)
+	}
+}

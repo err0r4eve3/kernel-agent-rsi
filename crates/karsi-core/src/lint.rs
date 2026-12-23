@@ -1111,6 +1111,16 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             ),
                             excerpt: excerpt_of(orig),
                         });
+                    } else if nw >= 16 {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP21".into(),
+                            severity: Severity::Warning,
+                            line: *lineno,
+                            message: format!(
+                                "triton-high-warps-warning: num_warps={nw} is high and may cause cross-warp overhead or driver instability on ROCm/RDNA3; prefer num_warps <= 8 with tiled loops"
+                            ),
+                            excerpt: excerpt_of(orig),
+                        });
                     }
                 }
             }
@@ -2532,5 +2542,22 @@ def gemm(A, B, C):
             ..Default::default()
         });
         assert!(!r_printf.passed && r_printf.diagnostics.iter().any(|d| d.rule_id == "KP15"), "{r_printf:?}");
+    }
+
+    #[test]
+    fn test_kp21_high_warps_warns_without_blocking() {
+        let src = "import triton\nimport triton.language as tl\n@triton.jit\ndef k(x_ptr):\n    pass\ndef run(x):\n    k[(1,)](x, num_warps=16)\n";
+        let r = lint_kernel_source(src, &PreflightPolicy {
+            language: "python".into(),
+            target_warp_size: Some(32),
+            ..Default::default()
+        });
+        assert!(r.passed, "num_warps=16 must warn, not block: {r:?}");
+        assert!(
+            r.diagnostics.iter().any(|d| d.rule_id == "KP21"
+                && d.severity == Severity::Warning
+                && d.message.contains("triton-high-warps-warning")),
+            "expected KP21 high-warps warning: {r:?}"
+        );
     }
 }

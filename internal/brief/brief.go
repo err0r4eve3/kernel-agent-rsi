@@ -360,6 +360,12 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 // ArchSpec summary, analytical headroom, baseline profile, and top static KB cards) ONCE
 // into the system message so append-only PrefixSession deltas never repeat them.
 func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile string, headroomLines []string, maxBytes int) string {
+	return BuildImmutablePrefixWithQuery(kbStore, archSpecSummary, baselineProfile, "", headroomLines, maxBytes)
+}
+
+// BuildImmutablePrefixWithQuery behaves like BuildImmutablePrefix but uses kbQuery (when non-empty)
+// to match operator-specific hardware and kernel-zoo cards in the immutable prefix.
+func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineProfile, kbQuery string, headroomLines []string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 2400
 	}
@@ -403,7 +409,10 @@ func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile st
 		}
 	}
 	if kbStore != nil {
-		q := strings.TrimSpace(baselineProfile)
+		q := strings.TrimSpace(kbQuery)
+		if q == "" {
+			q = strings.TrimSpace(baselineProfile)
+		}
 		if q == "" {
 			q = "flash_mla attention occupancy register coalescing"
 		}
@@ -411,7 +420,7 @@ func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile st
 		if len(hits) > 0 {
 			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
 			for _, h := range hits {
-				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 180))
+				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 260))
 				if sb.Len()+len(line) > maxBytes {
 					break
 				}

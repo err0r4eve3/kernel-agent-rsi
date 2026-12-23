@@ -44,9 +44,11 @@ func (r *optimizeRun) recordPromptTokens(p ProposalResponse) {
 	if p.ReasoningTokens > 0 {
 		u.totalReasoningTok += p.ReasoningTokens
 	}
-	if p.FinishReason == "length" {
-		u.lengthTruncations++
+	n := p.LengthTruncations
+	if n == 0 && p.FinishReason == "length" {
+		n = 1
 	}
+	u.lengthTruncations += n
 	if p.RetriedNoThinking {
 		u.starvationRetries++
 	}
@@ -82,9 +84,11 @@ func (r *optimizeRun) recordPlanTokens(pl ExecutionPlan) {
 	if pl.ReasoningTokens > 0 {
 		u.totalReasoningTok += pl.ReasoningTokens
 	}
-	if pl.FinishReason == "length" {
-		u.lengthTruncations++
+	n := pl.LengthTruncations
+	if n == 0 && pl.FinishReason == "length" {
+		n = 1
 	}
+	u.lengthTruncations += n
 	if pl.RetriedNoThinking {
 		u.starvationRetries++
 	}

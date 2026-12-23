@@ -62,6 +62,7 @@ type ProposalResponse struct {
 	ReasoningTokens    int                `json:"reasoning_tokens,omitempty"`
 	FinishReason       string             `json:"finish_reason,omitempty"`
 	RetriedNoThinking  bool               `json:"retried_without_thinking,omitempty"`
+	LengthTruncations  int                `json:"length_truncations,omitempty"`
 	CostUSD            float64            `json:"cost_usd,omitempty"`
 	TTFTMs             int64              `json:"ttft_ms,omitempty"`
 	TotalMs            int64              `json:"total_ms,omitempty"`
@@ -387,9 +388,10 @@ func toGatewayMessages(msgs []ChatMessage) []gateway.Message {
 type rawLLMResult struct {
 	content          string
 	reasoning        string
-	finishReason     string
-	abortedReasoning bool
-	retriedNoThink   bool
+	finishReason      string
+	abortedReasoning  bool
+	retriedNoThink    bool
+	lengthTruncations int
 	promptTok        int
 	cachedTok        int
 	compTok          int
@@ -415,19 +417,24 @@ func (p *OpenAICompatProposer) chatThroughGatewayWithSchema(ctx context.Context,
 	if err != nil {
 		return rawLLMResult{}, err
 	}
+	lt := resp.LengthTruncations
+	if lt == 0 && resp.FinishReason == "length" {
+		lt = 1
+	}
 	return rawLLMResult{
-		content:          resp.Content,
-		reasoning:        resp.Reasoning,
-		finishReason:     resp.FinishReason,
-		abortedReasoning: resp.AbortedReason != "",
-		retriedNoThink:   resp.RetriedWithoutThinking,
-		promptTok:        resp.Usage.PromptTokens,
-		cachedTok:        resp.Usage.CachedTokens,
-		compTok:          resp.Usage.CompletionTokens,
-		reasoningTok:     resp.Usage.ReasoningTokens,
-		ttftMs:           resp.TTFTMs,
-		totalMs:          resp.TotalMs,
-		tps:              resp.TokensPerSec,
+		content:           resp.Content,
+		reasoning:         resp.Reasoning,
+		finishReason:      resp.FinishReason,
+		abortedReasoning:  resp.AbortedReason != "",
+		retriedNoThink:    resp.RetriedWithoutThinking,
+		lengthTruncations: lt,
+		promptTok:         resp.Usage.PromptTokens,
+		cachedTok:         resp.Usage.CachedTokens,
+		compTok:           resp.Usage.CompletionTokens,
+		reasoningTok:      resp.Usage.ReasoningTokens,
+		ttftMs:            resp.TTFTMs,
+		totalMs:           resp.TotalMs,
+		tps:               resp.TokensPerSec,
 	}, nil
 }
 
@@ -455,6 +462,7 @@ func (r *rawLLMResult) addUsage(prev rawLLMResult) {
 	r.compTok += prev.compTok
 	r.reasoningTok += prev.reasoningTok
 	r.retriedNoThink = r.retriedNoThink || prev.retriedNoThink
+	r.lengthTruncations += prev.lengthTruncations
 	r.totalMs += prev.totalMs
 	if r.totalMs > 0 && r.compTok > 0 {
 		r.tps = math.Round((float64(r.compTok)/(float64(r.totalMs)/1000.0))*100) / 100
@@ -547,6 +555,7 @@ func (p *OpenAICompatProposer) Propose(ctx context.Context, req ProposalRequest)
 	out.ReasoningTokens = raw.reasoningTok
 	out.FinishReason = raw.finishReason
 	out.RetriedNoThinking = raw.retriedNoThink
+	out.LengthTruncations = raw.lengthTruncations
 	out.TTFTMs = raw.ttftMs
 	out.TotalMs = raw.totalMs
 	out.TokensPerSec = raw.tps

@@ -98,3 +98,19 @@ func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
 		t.Fatalf("expected KBHits=0, got %d", rep.KBHits)
 	}
 }
+
+func TestBuildImmutablePrefixWithQueryHitsOperatorCard(t *testing.T) {
+	dir := t.TempDir()
+	kbDir := filepath.Join(dir, "kb")
+	_ = os.MkdirAll(kbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(kbDir, "zoo-mla.md"), []byte("---\nid: zoo-mla\ntags: [mla, attention]\n---\n# MLA\nsplit kv dot product"), 0o644)
+	_ = os.WriteFile(filepath.Join(kbDir, "zoo-conv.md"), []byte("---\nid: zoo-conv\ntags: [conv1d, causal]\n---\n# Conv1d\ndepthwise silu"), 0o644)
+	kbs, err := kb.Load(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := BuildImmutablePrefixWithQuery(kbs, "", "case 1: 100 GB/s", "causal conv1d depthwise", nil, 3200)
+	if !strings.Contains(prefix, "zoo-conv") {
+		t.Fatalf("expected zoo-conv card in immutable prefix:\n%s", prefix)
+	}
+}

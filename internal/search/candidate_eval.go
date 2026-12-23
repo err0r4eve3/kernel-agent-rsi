@@ -99,6 +99,10 @@ func (r *optimizeRun) evalProposal(ctx context.Context, req evalRequest) evalOut
 			c.fam = req.snap.rec.Family
 		}
 		for ; c.attempt <= r.cfg.MaxRepairAttempts; c.attempt++ {
+			if c.attempt > 0 && r.repairWallBudgetReached() {
+				outcome.err = errWallBudgetReached
+				return outcome
+			}
 			res := r.runAttempt(ctx, c)
 			if outcome.err == nil {
 				outcome.err = ctx.Err()

@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHasRealDeviceKernelIgnoresComments(t *testing.T) {
@@ -98,5 +100,88 @@ func TestPurePyTorchControlBootstrapPrefixLength(t *testing.T) {
 	}
 	if !strings.Contains(r.staticPrefix, "## Kernel Bootstrap") {
 		t.Fatalf("expected Kernel Bootstrap hint even with full 2400-byte immutable prefix (len=%d)", len(r.staticPrefix))
+	}
+}
+
+func TestSelectProfileCasesCoversSmallAndLargeOrSlowest(t *testing.T) {
+	if got := selectProfileCases(nil, nil); got != nil {
+		t.Fatalf("empty cases: got %v", got)
+	}
+	if got := selectProfileCases([]int{3}, nil); !reflect.DeepEqual(got, []int{3}) {
+		t.Fatalf("single case: got %v", got)
+	}
+	if got := selectProfileCases([]int{1, 5, 10, 19}, nil); !reflect.DeepEqual(got, []int{1, 19}) {
+		t.Fatalf("baseline cases: got %v, want [1 19]", got)
+	}
+	if got := selectProfileCases([]int{1, 5, 10, 19}, map[int]float64{1: 20, 5: 30, 10: 99, 19: 50}); !reflect.DeepEqual(got, []int{1, 10}) {
+		t.Fatalf("slowest candidate case: got %v, want [1 10]", got)
+	}
+	if got := selectProfileCases([]int{1, 5, 10, 19}, map[int]float64{1: 120, 5: 30, 10: 40, 19: 50}); !reflect.DeepEqual(got, []int{1, 19}) {
+		t.Fatalf("when first is slowest, pair with last: got %v, want [1 19]", got)
+	}
+}
+
+func TestWallBudgetStopsGracefullyAndConfirmsChampion(t *testing.T) {
+	tmp := t.TempDir()
+	ctrl := filepath.Join(tmp, "ctrl.json")
+	_ = os.WriteFile(ctrl, []byte(`{"latency_us": 50.0}`), 0o644)
+	r, err := newOptimizeRun(context.Background(), OptimizeConfig{
+		ControlPath:   ctrl,
+		Cases:         []int{1},
+		Budget:        10,
+		WallBudgetSec: 1,
+		OutputDir:     filepath.Join(tmp, "out"),
+		Proposer:      &MockProposer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.runStart = time.Now().Add(-2 * time.Second)
+	if !r.wallBudgetReached() {
+		t.Fatal("expected wallBudgetReached() to return true after elapsed > WallBudgetSec")
+	}
+	runErr := r.runSequential(context.Background())
+	if runErr != errWallBudgetReached {
+		t.Fatalf("expected errWallBudgetReached, got %v", runErr)
+	}
+	if finErr := r.finish(context.Background(), runErr); finErr != nil {
+		t.Fatalf("expected graceful nil error from finish on wall budget, got %v", finErr)
+	}
+	if r.sum.StopReason != "wall_budget_reached" {
+		t.Fatalf("expected StopReason=wall_budget_reached, got %q", r.sum.StopReason)
+	}
+}
+
+func TestLengthTruncationsPreservedAcrossRetry(t *testing.T) {
+	r := &optimizeRun{}
+	r.recordPromptTokens(ProposalResponse{
+		InputTokens:       500,
+		OutputTokens:      200,
+		FinishReason:      "stop",
+		RetriedNoThinking: true,
+		LengthTruncations: 1,
+	})
+	r.recordPlanTokens(ExecutionPlan{
+		InputTokens:       300,
+		OutputTokens:      100,
+		FinishReason:      "length",
+		LengthTruncations: 0,
+	})
+	r.arch = NewArchive(StrategyHillClimb, 2, 1, 0)
+	r.fillTelemetry()
+	if r.sum.Telemetry.LengthTruncations != 2 {
+		t.Fatalf("LengthTruncations=%d, want 2", r.sum.Telemetry.LengthTruncations)
+	}
+	if r.sum.Telemetry.ThinkingStarvationRetries != 1 {
+		t.Fatalf("ThinkingStarvationRetries=%d, want 1", r.sum.Telemetry.ThinkingStarvationRetries)
+	}
+}
+
+func TestDeriveControlKBQueryMatchesOperatorCards(t *testing.T) {
+	q := deriveControlKBQuery("/tmp/fused_add_rms_norm.py", "import triton\nclass Model:\n  def forward(self, x, residual, weight): pass\n", "case 19: 500 GB/s")
+	for _, want := range []string{"fused add rms norm", "rms_norm", "residual", "triton"} {
+		if !strings.Contains(strings.ToLower(q), want) {
+			t.Fatalf("query %q missing %q", q, want)
+		}
 	}
 }

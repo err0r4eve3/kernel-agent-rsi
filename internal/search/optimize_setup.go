@@ -55,7 +55,8 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.initLongHorizon(ctx)
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
-	r.staticPrefix = brief.BuildImmutablePrefix(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, r.headroomLines, 2400)
+	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
+	r.staticPrefix = brief.BuildImmutablePrefixWithQuery(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, kbQuery, r.headroomLines, 3200)
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
 	}
@@ -299,12 +300,13 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 	if r.cfg.ProfileSummary == "" && len(r.cfg.ProfileCmd) > 0 && len(r.cfg.Cases) > 0 {
 		var prof string
 		r.probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
-			prof = runProfileCmd(pctx, r.cfg.ProfileCmd, r.cfg.ControlPath, r.cfg.Cases[0], r.sourceCacheDir(r.cfg.ControlPath), r.defaultDev)
+			profCases := selectProfileCases(r.cfg.Cases, nil)
+			prof = runProfileCases(pctx, r.cfg.ProfileCmd, r.cfg.ControlPath, profCases, r.sourceCacheDir(r.cfg.ControlPath), r.defaultDev)
 			st := probe.StatusPass
 			if prof == "" {
 				st = probe.StatusWarn
 			}
-			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof)}}
+			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof), "cases": len(profCases)}}
 		}))
 		_, _ = r.probeReg.RunOne(ctx, "baseline-profile")
 		if prof != "" {
@@ -312,6 +314,40 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 			r.sum.Telemetry.ProfileRuns++
 		}
 	}
+}
+
+// deriveControlKBQuery extracts operator and backend keywords from the control path,
+// control source, and baseline profile so BuildImmutablePrefixWithQuery selects matching KB cards.
+func deriveControlKBQuery(controlPath, ctrlSrc, baselineProfile string) string {
+	rawBase := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
+	base := strings.NewReplacer("_", " ", "-", " ", ".", " ").Replace(rawBase)
+	lower := strings.ToLower(rawBase + " " + base + " " + ctrlSrc)
+	keywords := []string{
+		"mla", "kv_lora_rank", "qk_rope", "attention", "split_kv",
+		"rms_norm", "rmsnorm", "residual", "fused_add",
+		"silu", "swiglu", "silu_and_mul",
+		"rope", "qkv", "fused_qkv",
+		"moe", "topk", "gating", "softmax", "expert_groups",
+		"conv1d", "causal", "depthwise", "initial_state",
+		"triton", "rocm", "rdna3", "gfx1100", "cuda", "maca",
+	}
+	var parts []string
+	if strings.TrimSpace(base) != "" {
+		parts = append(parts, base)
+	}
+	for _, kw := range keywords {
+		if strings.Contains(lower, kw) {
+			parts = append(parts, kw)
+		}
+	}
+	if strings.TrimSpace(baselineProfile) != "" {
+		bp := strings.Join(strings.Fields(baselineProfile), " ")
+		if len(bp) > 160 {
+			bp = bp[:160]
+		}
+		parts = append(parts, bp)
+	}
+	return strings.Join(parts, " ")
 }
 
 // archSummary renders the hardware limits that belong in the static prompt prefix.

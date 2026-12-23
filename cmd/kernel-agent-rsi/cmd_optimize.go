@@ -231,6 +231,9 @@ func mergeSearchFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags 
 	if o.useFlag(setFlags, "budget", "budget") {
 		ocfg.Budget = o.budget
 	}
+	if o.useFlag(setFlags, "wall-budget-sec", "wall_budget_sec") {
+		ocfg.WallBudgetSec = o.wallBudgetSec
+	}
 	if o.useFlag(setFlags, "max-repairs", "max_repair_attempts") {
 		ocfg.MaxRepairAttempts = o.maxRepairs
 	}

@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,8 +13,9 @@ import (
 // finish confirms the champion, runs the optional final sweep, and writes the state and the summary.
 // runErr is what stopped the search loop, if anything; finish returns it, or its own first error.
 func (r *optimizeRun) finish(ctx context.Context, runErr error) error {
+	budgetHit := errors.Is(runErr, errWallBudgetReached)
 	if !stopsRun(ctx, runErr) {
-		if err := r.confirmChampion(ctx); runErr == nil {
+		if err := r.confirmChampion(ctx); runErr == nil || (budgetHit && err != nil) {
 			runErr = err
 		}
 	}
@@ -33,7 +35,10 @@ func (r *optimizeRun) finish(ctx context.Context, runErr error) error {
 	r.mu.Lock()
 	r.saveSearchStateLocked()
 	r.mu.Unlock()
-	if runErr != nil {
+	if budgetHit && errors.Is(runErr, errWallBudgetReached) {
+		r.sum.StopReason = "wall_budget_reached"
+		runErr = nil
+	} else if runErr != nil {
 		r.sum.StopReason = runErr.Error()
 	}
 	r.fillTelemetry()

@@ -88,6 +88,7 @@ var flagToConfigField = map[string]string{
 	"cases":               "Cases",
 	"strategy":            "Strategy",
 	"budget":              "Budget",
+	"wall-budget-sec":     "WallBudgetSec",
 	"max-repairs":         "MaxRepairAttempts",
 	"prefetch":            "PrefetchDepth",
 	"batch-size":          "BatchSize",

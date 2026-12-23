@@ -358,13 +358,25 @@ func (a *Archive) BestConfirmed() *Candidate {
 	return best
 }
 
+// hasPositiveNonRoot reports whether any valid non-root candidate achieved positive speedup.
+func (a *Archive) hasPositiveNonRoot() bool {
+	for _, c := range a.All {
+		if c != nil && c.Valid && c.ID != "root" && c.SpeedupPct > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // BeamFrontier returns the top BeamWidth valid candidates sorted by speedup descending.
 func (a *Archive) BeamFrontier() []*Candidate {
+	skipRoot := a.hasPositiveNonRoot()
 	var valid []*Candidate
 	for _, c := range a.All {
-		if c.Valid {
-			valid = append(valid, c)
+		if !c.Valid || (skipRoot && c.ID == "root") {
+			continue
 		}
+		valid = append(valid, c)
 	}
 	sort.Slice(valid, func(i, j int) bool {
 		if valid[i].SpeedupPct != valid[j].SpeedupPct {
@@ -380,6 +392,7 @@ func (a *Archive) BeamFrontier() []*Candidate {
 
 // SelectParent chooses the next parent to mutate according to Strategy and iteration index.
 func (a *Archive) SelectParent(iter int) *Candidate {
+	skipRoot := a.hasPositiveNonRoot()
 	switch a.Strategy {
 	case StrategyHillClimb:
 		return a.Best()
@@ -392,7 +405,7 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 	case StrategyMCTS:
 		totalVisits := 1
 		for _, c := range a.All {
-			if c.Valid {
+			if c.Valid && !(skipRoot && c.ID == "root") {
 				totalVisits += c.Visits
 			}
 		}
@@ -400,7 +413,7 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 		var best *Candidate
 		bestUCB := math.Inf(-1)
 		for _, c := range a.All {
-			if !c.Valid {
+			if !c.Valid || (skipRoot && c.ID == "root") {
 				continue
 			}
 			v := float64(c.Visits)
@@ -418,6 +431,60 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 	case StrategyMAPElites:
 		isl := iter % a.NumIslands
 		grid := a.islands[isl]
+		if skipRoot {
+			sortElites := func(list []*Candidate) {
+				sort.Slice(list, func(i, j int) bool {
+					if list[i].SpeedupPct != list[j].SpeedupPct {
+						return list[i].SpeedupPct > list[j].SpeedupPct
+					}
+					return list[i].ID < list[j].ID
+				})
+			}
+			var elites []*Candidate
+			seen := make(map[string]bool)
+			for _, c := range grid {
+				if c != nil && c.Valid && c.ID != "root" && c.SpeedupPct > 0 && !seen[c.ID] {
+					seen[c.ID] = true
+					elites = append(elites, c)
+				}
+			}
+			sortElites(elites)
+			globalBest := a.Best()
+			minFloor := 0.0
+			if globalBest != nil {
+				minFloor = 0.70 * globalBest.SpeedupPct
+			}
+			if len(elites) == 0 || (globalBest != nil && elites[0].SpeedupPct < minFloor) {
+				elites = nil
+				seen = make(map[string]bool)
+				for _, g := range a.islands {
+					for _, c := range g {
+						if c != nil && c.Valid && c.ID != "root" && c.SpeedupPct > 0 && c.SpeedupPct >= minFloor && !seen[c.ID] {
+							seen[c.ID] = true
+							elites = append(elites, c)
+						}
+					}
+				}
+				sortElites(elites)
+			} else if globalBest != nil {
+				filtered := elites[:0]
+				for _, c := range elites {
+					if c.SpeedupPct >= minFloor {
+						filtered = append(filtered, c)
+					}
+				}
+				if len(filtered) > 0 {
+					elites = filtered
+				}
+			}
+			if len(elites) > 0 {
+				topK := maxInt(a.BeamWidth, 2)
+				if len(elites) > topK {
+					elites = elites[:topK]
+				}
+				return elites[iter%len(elites)]
+			}
+		}
 		if len(grid) == 0 {
 			return a.Best()
 		}

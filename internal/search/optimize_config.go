@@ -25,6 +25,7 @@ type OptimizeConfig struct {
 	NumIslands           int                            `json:"num_islands,omitempty"`
 	MigrationInterval    int                            `json:"migration_interval,omitempty"`
 	Budget               int                            `json:"budget,omitempty"`
+	WallBudgetSec        int                            `json:"wall_budget_sec,omitempty"` // soft wall-clock budget; stops new iterations early so confirmChampion completes
 	BatchSize            int                            `json:"batch_size,omitempty"`
 	PrefetchDepth        int                            `json:"prefetch_depth,omitempty"` // >= 1 overlaps slow LLM generation N+1 with GPU evaluation N
 	MaxRepairAttempts    int                            `json:"max_repair_attempts,omitempty"`

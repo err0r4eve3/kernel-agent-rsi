@@ -12,6 +12,9 @@ func (r *optimizeRun) runSequential(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if r.wallBudgetReached() {
+			return errWallBudgetReached
+		}
 		r.mu.Lock()
 		snap := r.reserveSnapshotLocked(iter)
 		r.mu.Unlock()
@@ -71,6 +74,9 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 			if pctx.Err() != nil {
 				return
 			}
+			if r.wallBudgetReached() {
+				return
+			}
 			r.mu.Lock()
 			snap := r.reserveSnapshotLocked(iter)
 			r.mu.Unlock()
@@ -127,5 +133,11 @@ func (r *optimizeRun) runPipelined(ctx context.Context) error {
 		r.sum.IterationsRun++
 	}
 	wg.Wait()
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.wallBudgetReached() {
+		return errWallBudgetReached
+	}
+	return nil
 }

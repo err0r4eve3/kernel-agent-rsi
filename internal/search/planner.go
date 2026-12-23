@@ -36,6 +36,7 @@ type ExecutionPlan struct {
 	ReasoningTokens    int        `json:"reasoning_tokens,omitempty"`
 	FinishReason       string     `json:"finish_reason,omitempty"`
 	RetriedNoThinking  bool       `json:"retried_without_thinking,omitempty"`
+	LengthTruncations  int        `json:"length_truncations,omitempty"`
 	TTFTMs             int64      `json:"ttft_ms,omitempty"`
 	TotalMs            int64      `json:"total_ms,omitempty"`
 	TokensPerSec       float64    `json:"tokens_per_sec,omitempty"`
@@ -217,6 +218,7 @@ func (p *OpenAICompatProposer) Plan(ctx context.Context, req ProposalRequest, ho
 	plan.ReasoningTokens = raw.reasoningTok
 	plan.FinishReason = raw.finishReason
 	plan.RetriedNoThinking = raw.retriedNoThink
+	plan.LengthTruncations = raw.lengthTruncations
 	plan.TTFTMs = raw.ttftMs
 	plan.TotalMs = raw.totalMs
 	plan.TokensPerSec = raw.tps

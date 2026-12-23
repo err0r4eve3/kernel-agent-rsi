@@ -49,6 +49,12 @@ func (p *planExecutor) run(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if p.wallBudgetReached() {
+			if p.pending != nil {
+				p.releaseSnapshot(p.receivePrefetch().snap)
+			}
+			return errWallBudgetReached
+		}
 		if len(p.queue) == 0 && p.planCooldown == 0 {
 			ready, err := p.refillQueue(ctx)
 			if err != nil {

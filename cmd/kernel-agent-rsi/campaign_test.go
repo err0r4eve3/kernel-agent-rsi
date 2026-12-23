@@ -158,9 +158,9 @@ func TestCampaignWithoutAnyLLM(t *testing.T) {
 	}
 
 	var quick map[string]any
-	f.judged(&quick, kernelSource(80, "a += 1;"), "quick", "root", "tiling")
-	if quick["verdict"] != "PASS_FASTER" {
-		t.Fatalf("quick: %v", quick)
+	tried := f.judged(&quick, kernelSource(80, "a += 1;"), "quick", "root", "tiling")
+	if quick["verdict"] != "PASS_FASTER" || !strings.Contains(tried.NextStep, "purpose=score") {
+		t.Fatalf("quick: %v, next step %q", quick, tried.NextStep)
 	}
 
 	var won search.ScoreOutcome

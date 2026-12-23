@@ -548,10 +548,20 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "The budget is used up. Call campaign_finish."
 	case s.Retryable && s.Purpose == campaign.PurposeScore:
 		out.NextStep = "The measurement was not conclusive. You may submit the same file once more, or go on with another change."
+	case s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER":
+		out.NextStep = "Correct and faster, but a quick result does not count. Submit the same file with purpose=score to make it the best candidate."
 	default:
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
 	}
 	return out, err
+}
+
+func resultVerdict(s store.Submission) string {
+	var res struct {
+		Verdict string `json:"verdict"`
+	}
+	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+	return res.Verdict
 }
 
 // Submit queues one source file.
@@ -792,14 +802,11 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 		return out, err
 	}
 	for _, sub := range subs {
-		var res struct {
-			Verdict string `json:"verdict"`
+		verdict := resultVerdict(sub)
+		if sub.State != store.SubmissionDone || verdict == "" {
+			verdict = sub.State
 		}
-		_ = json.Unmarshal([]byte(sub.ResultJSON), &res)
-		if sub.State != store.SubmissionDone || res.Verdict == "" {
-			res.Verdict = sub.State
-		}
-		out.Counts[sub.Purpose+" "+res.Verdict]++
+		out.Counts[sub.Purpose+" "+verdict]++
 		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
 			var conf ConfirmOutcome
 			if err := json.Unmarshal([]byte(sub.ResultJSON), &conf); err != nil {

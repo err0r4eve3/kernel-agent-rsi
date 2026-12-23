@@ -14,7 +14,8 @@ this file, outside the file the agent may edit:
 * timing: CUDA/HIP events captured *before* the candidate is imported, an L2/Infinity
   Cache flush before every sample, and per-sample query alternation.
 
-Subcommands: compile | reference | check | bench | profile | describe.
+Subcommands: compile | reference | check | check-multi | bench | bench-multi | profile |
+resident | describe. ``resident`` serves the JSON-lines protocol of internal/adapter/resident.go.
 """
 import argparse
 import ast
@@ -241,6 +242,14 @@ def case_list():
     return [ARGS.case]
 
 
+def artifact_doc(src, bins):
+    """Compile artifact; its SHA-256 is the native signature (host code + kernel binaries)."""
+    return json.dumps({
+        "host_ast_sha256": hashlib.sha256(normalized_ast(src).encode()).hexdigest(),
+        "kernels": sorted(h for _, h in bins),
+    }, sort_keys=True)
+
+
 def cmd_compile(defn):
     with open(ARGS.source) as f:
         src = f.read()
@@ -253,12 +262,8 @@ def cmd_compile(defn):
         _SYNC()
         del inputs
     bins = kernel_binaries()
-    doc = {
-        "host_ast_sha256": hashlib.sha256(normalized_ast(src).encode()).hexdigest(),
-        "kernels": sorted(h for _, h in bins),
-    }
     with open(ARGS.artifact, "w") as f:
-        json.dump(doc, f, sort_keys=True)
+        f.write(artifact_doc(src, bins))
     sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()}\n")
 
 
@@ -428,10 +433,8 @@ def bytes_moved(defn, wl, inputs, outs):
     return total
 
 
-def cmd_profile(defn):
-    wl = load_workload(ARGS.case)
-    inputs, _ = build_inputs(defn, wl, ARGS.seed)
-    fn = load_candidate()
+def profile_case(defn, case, wl, fn, inputs):
+    """Warm median and achieved bandwidth of one case, as one line of text."""
     with torch.no_grad():
         outs = as_tuple(fn(**inputs), defn)
         _SYNC()
@@ -448,8 +451,13 @@ def cmd_profile(defn):
     med = times[len(times) // 2]
     nbytes = bytes_moved(defn, wl, inputs, outs)
     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
-    parts = [f"case {ARGS.case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
-             f"{gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)"]
+    return (f"case {case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
+            f"{gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)")
+
+
+def profile_kernels():
+    """Triton metadata of every kernel in the current TRITON_CACHE_DIR."""
+    parts = []
     root = os.environ.get("TRITON_CACHE_DIR", "")
     for meta in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
         try:
@@ -461,7 +469,14 @@ def cmd_profile(defn):
             continue
         parts.append(f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
                      f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}")
-    print("; ".join(parts))
+    return parts
+
+
+def cmd_profile(defn):
+    wl = load_workload(ARGS.case)
+    inputs, _ = build_inputs(defn, wl, ARGS.seed)
+    line = profile_case(defn, ARGS.case, wl, load_candidate(), inputs)
+    print("; ".join([line] + profile_kernels()))
 
 
 def _sha256_file(path):
@@ -484,8 +499,29 @@ def _load_candidate_from(path):
     return fn
 
 
+def environment_protocol(monitor):
+    """Same record as the Go noop monitor. This worker cannot read a real GPU monitor, so any
+    other backend is reported as a failed reading and T2 rejects the measurement."""
+    proto = {"schema": "kernel-agent-rsi-env/v1", "backend": monitor}
+    for key in ("before_percent", "after_percent"):
+        if monitor == "noop":
+            proto[key] = 0
+        else:
+            proto[key] = None
+            proto[key + "_error"] = f"resident worker cannot read monitor {monitor!r}; run T2 without --resident-t2"
+    return proto
+
+
 def cmd_resident(defn):
-    """Persistent JSON-lines T1 fast-screen worker (T2 ALWAYS uses isolated subprocesses).
+    """Persistent JSON-lines worker for T1, and for search-phase T2 with --resident-t2.
+    The final champion confirmation always uses isolated subprocesses.
+
+    One request per line, answered by one line with the same ``id``:
+      {"case": 6, "seed": S}                  -> {"ok": true, "result": {...}}, inputs from seed S
+      {"cases": [6, 40], "seed": S}           -> {"ok": true, "results": {"6": {...}, "40": {...}}}
+      {"action": "profile", "cases": [6, 40]} -> {"ok": true, "profile_text": "..."}
+    With ``cases``, S is the base seed and each case uses S + case, as in check-multi/bench-multi.
+    A failed request is answered with {"ok": false, "error": "..."}.
 
     Caches torch/ROCm context, workloads, inputs, PyTorch references, and the flush buffer
     across candidates so T1 skips ~1.5-4s of process + ref overhead per candidate/case.
@@ -497,7 +533,7 @@ def cmd_resident(defn):
     real_stdout = sys.stdout
     input_cache = {}   # (case, seed) -> (inputs, fresh, big, sums_before, set_a, set_b)
     ref_cache = {}     # (case, seed) -> {"A": outs_a, "B": outs_b}
-    fn_cache = {}      # src_sha -> fn
+    fn_cache = {}      # (src_sha, cache_dir) -> fn; a new cache dir needs its own kernel binaries
     flush_buf = [None, 0]
     ref_fn = reference_fn(defn)
     names = list(defn["outputs"].keys())
@@ -529,143 +565,179 @@ def cmd_resident(defn):
             ref_cache[key] = {"A": outs_a, "B": outs_b}
         return input_cache[key], ref_cache[key]
 
-    def handle_one(req):
-        src = req["source_path"]
-        case = int(req["case"])
-        seed = int(req.get("seed") or ARGS.seed)
-        samples = max(1, int(req.get("samples") or 4))
-        flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
-        src_sha = _sha256_file(src)
+    def open_source(req):
+        """Point the Triton cache at this source. Returns (source sha, cache dir)."""
+        src_sha = _sha256_file(req["source_path"])
         req_cache = req.get("cache_dir") or ""
         if req_cache:
             cache_dir = os.path.join(req_cache, "triton")
         else:
             cache_dir = os.path.join("/tmp", "karsi-triton-res-" + src_sha[:16])
         os.environ["TRITON_CACHE_DIR"] = cache_dir
+        return src_sha, cache_dir
 
-        with contextlib.redirect_stdout(sys.stderr):
-            try:
-                if src_sha not in fn_cache:
-                    fn_cache[src_sha] = _load_candidate_from(src)
-                fn = fn_cache[src_sha]
-            except Exception:
-                return {
-                    "source_sha256": src_sha,
-                    "correct": False,
-                    "compile_ok": False,
-                    "compile_stderr": traceback.format_exc()[-4000:],
-                    "error_stage": "compile",
-                    "cache_dir": cache_dir,
-                }
+    def get_fn(req, src_sha, cache_dir):
+        key = (src_sha, cache_dir)
+        if key not in fn_cache:
+            fn_cache[key] = _load_candidate_from(req["source_path"])
+        return fn_cache[key]
 
-            (inputs, fresh, big, sums_before, set_a, set_b), ref = get_case_data(case, seed)
-            try:
-                with torch.no_grad():
-                    for k in fresh:
-                        inputs[k].copy_(set_a[k])
-                    outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-                    _SYNC()
-                    for k in fresh:
-                        inputs[k].copy_(set_b[k])
-                    outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-                    _SYNC()
-            except Exception:
-                return {
-                    "source_sha256": src_sha,
-                    "correct": False,
-                    "compile_ok": False,
-                    "compile_stderr": traceback.format_exc()[-4000:],
-                    "error_stage": "compile",
-                    "cache_dir": cache_dir,
-                }
+    def profile(req):
+        base = int(req.get("seed") or ARGS.seed)
+        fn = get_fn(req, *open_source(req))
+        lines = []
+        for case in [int(c) for c in req.get("cases") or []]:
+            (inputs, fresh, _, _, set_a, _), _ = get_case_data(case, base + case)
+            for k in fresh:
+                inputs[k].copy_(set_a[k])
+            lines.append(profile_case(defn, case, load_workload(case), fn, inputs))
+        if not lines:
+            raise ValueError("profile needs a non-empty cases list")
+        return "\n".join(lines + profile_kernels())
 
-            errors = []
-            mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
-            if mutated:
-                errors.append(f"candidate mutated read-only input(s): {mutated}")
-            if len(outs_a) != len(names):
-                errors.append(f"candidate returned {len(outs_a)} outputs, expected {len(names)}")
-            else:
-                for i, n in enumerate(names):
-                    for tag, outs in (("A", outs_a), ("B", outs_b)):
-                        e = compare(f"{n}[query set {tag}]", outs[i], ref[tag][i])
-                        if e:
-                            errors.append(e)
+    def measure(req, cases):
+        """Measure [(case, seed)]. Returns {case: result}."""
+        src_sha, cache_dir = open_source(req)
+        out = {case: measure_case(req, case, seed, src_sha, cache_dir) for case, seed in cases}
+        # Sign after the last case: each case may compile more kernels, and a signature taken
+        # in between would look like a changed binary in the next request.
+        if any(r["correct"] for r in out.values()):
+            with open(req["source_path"]) as f:
+                sig = hashlib.sha256(artifact_doc(f.read(), kernel_binaries()).encode()).hexdigest()
+            for r in out.values():
+                if r["correct"]:
+                    r["native_signature"] = sig
+        return out
 
-            oracle_path = ""
-            if len(outs_a) == len(names):
-                e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
-                eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
-                oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
-                with open(oracle_path, "w") as f:
-                    json.dump({
-                        "expected": e_s,
-                        "output": g_s,
-                        "expected_b": eb_s,
-                        "output_b": gb_s,
-                        "mutated_input": bool(mutated),
-                        "config": ORACLE_CONFIG,
-                    }, f)
+    def measure_case(req, case, seed, src_sha, cache_dir):
+        samples = max(1, int(req.get("samples") or 4))
+        flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
+        cold = (req.get("timing_mode") or "cold") == "cold"
 
-            if errors:
-                return {
-                    "source_sha256": src_sha,
-                    "correct": False,
-                    "compile_ok": True,
-                    "check_stderr": " | ".join(errors)[:4000],
-                    "error_stage": "check",
-                    "cache_dir": cache_dir,
-                    "oracle_out_path": oracle_path,
-                }
-
-            need_elems = max(flush_bytes // 4, 1)
-            if flush_buf[0] is None or flush_buf[1] != need_elems:
-                flush_buf[0] = torch.empty(need_elems, dtype=torch.float32, device=DEVICE)
-                flush_buf[1] = need_elems
-            flush = flush_buf[0]
-            times = []
-            with torch.no_grad():
-                for _ in range(2):
-                    fn(**inputs)
-                _SYNC()
-                for s in range(samples):
-                    src_set = set_a if s % 2 == 0 else set_b
-                    for k in fresh:
-                        inputs[k].copy_(src_set[k])
-                    if req.get("timing_mode", "cold") == "cold":
-                        flush.zero_()
-                    _SYNC()
-                    _RECORD(e0)
-                    fn(**inputs)
-                    _SYNC()
-                    _RECORD(e1)
-                    _EV_SYNC(e1)
-                    times.append(float(_ELAPSED(e0, e1)) * 1000.0)
-
-            bins = kernel_binaries()
-            sig_doc = json.dumps({"kernels": sorted(h for _, h in bins)}, sort_keys=True)
-            sig = hashlib.sha256(sig_doc.encode()).hexdigest() if bins else src_sha
-            med = float(statistics.median(times))
+        try:
+            fn = get_fn(req, src_sha, cache_dir)
+        except Exception:
             return {
                 "source_sha256": src_sha,
-                "native_signature": sig,
-                "correct": True,
+                "correct": False,
+                "compile_ok": False,
+                "compile_stderr": traceback.format_exc()[-4000:],
+                "error_stage": "compile",
+                "cache_dir": cache_dir,
+            }
+
+        (inputs, fresh, big, sums_before, set_a, set_b), ref = get_case_data(case, seed)
+        try:
+            with torch.no_grad():
+                for k in fresh:
+                    inputs[k].copy_(set_a[k])
+                outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+                _SYNC()
+                for k in fresh:
+                    inputs[k].copy_(set_b[k])
+                outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+                _SYNC()
+        except Exception:
+            return {
+                "source_sha256": src_sha,
+                "correct": False,
+                "compile_ok": False,
+                "compile_stderr": traceback.format_exc()[-4000:],
+                "error_stage": "compile",
+                "cache_dir": cache_dir,
+            }
+
+        errors = []
+        mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
+        if mutated:
+            errors.append(f"candidate mutated read-only input(s): {mutated}")
+            input_cache.pop((case, seed))  # rebuild: the next candidate must see clean inputs
+        if len(outs_a) != len(names):
+            errors.append(f"candidate returned {len(outs_a)} outputs, expected {len(names)}")
+        else:
+            for i, n in enumerate(names):
+                for tag, outs in (("A", outs_a), ("B", outs_b)):
+                    e = compare(f"{n}[query set {tag}]", outs[i], ref[tag][i])
+                    if e:
+                        errors.append(e)
+
+        oracle_path = ""
+        if len(outs_a) == len(names):
+            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
+            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
+            oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+            with open(oracle_path, "w") as f:
+                json.dump({
+                    "expected": e_s,
+                    "output": g_s,
+                    "expected_b": eb_s,
+                    "output_b": gb_s,
+                    "mutated_input": bool(mutated),
+                    "config": ORACLE_CONFIG,
+                }, f)
+
+        if errors:
+            return {
+                "source_sha256": src_sha,
+                "correct": False,
                 "compile_ok": True,
-                "samples_us": times,
-                "median_us": med,
+                "check_stderr": " | ".join(errors)[:4000],
+                "error_stage": "check",
                 "cache_dir": cache_dir,
                 "oracle_out_path": oracle_path,
-                "cold_protocol": {
-                    "schema": "kernel-agent-rsi-cold/v1",
-                    "timing_mode": req.get("timing_mode", "cold"),
-                    "flush_bytes": flush_bytes,
-                    "pre_call_flushes": len(times) if req.get("timing_mode", "cold") == "cold" else 0,
-                },
-                "environment_protocol": {
-                    "schema": "kernel-agent-rsi-env/v1",
-                    "backend": req.get("monitor", "noop"),
-                },
             }
+
+        need_elems = max(flush_bytes // 4, 1)
+        if flush_buf[0] is None or flush_buf[1] != need_elems:
+            flush_buf[0] = torch.empty(need_elems, dtype=torch.float32, device=DEVICE)
+            flush_buf[1] = need_elems
+        flush = flush_buf[0]
+        times = []
+        with torch.no_grad():
+            for _ in range(2):
+                fn(**inputs)
+            _SYNC()
+            for s in range(samples):
+                src_set = set_a if s % 2 == 0 else set_b
+                for k in fresh:
+                    inputs[k].copy_(src_set[k])
+                if cold:
+                    flush.zero_()
+                _SYNC()
+                _RECORD(e0)
+                fn(**inputs)
+                _SYNC()
+                _RECORD(e1)
+                _EV_SYNC(e1)
+                times.append(float(_ELAPSED(e0, e1)) * 1000.0)
+
+        return {
+            "source_sha256": src_sha,
+            "correct": True,
+            "compile_ok": True,
+            "samples_us": times,
+            "median_us": float(statistics.median(times)),
+            "cache_dir": cache_dir,
+            "oracle_out_path": oracle_path,
+            "cold_protocol": {
+                "schema": "kernel-agent-rsi-cold/v1",
+                "flush_bytes": flush_bytes,
+                "samples": len(times),
+                "pre_call_flushes": len(times),
+                "aggregation": "median",
+            } if cold else None,
+            "environment_protocol": environment_protocol(req.get("monitor") or "noop"),
+        }
+
+    def answer(req):
+        seed = int(req.get("seed") or ARGS.seed)
+        if req.get("action") == "profile":
+            return {"profile_text": profile(req)}
+        if req.get("cases"):
+            results = measure(req, [(int(c), seed + int(c)) for c in req["cases"]])
+            return {"results": {str(c): r for c, r in results.items()}}
+        case = int(req["case"])
+        return {"result": measure(req, [(case, seed)])[case]}
 
     for line in sys.stdin:
         line = line.strip()
@@ -675,9 +747,10 @@ def cmd_resident(defn):
         try:
             req = json.loads(line)
             req_id = req.get("id", 0)
-            res = handle_one(req)
-            resp = {"id": req_id, "ok": True, "result": res}
-        except Exception:
+            with contextlib.redirect_stdout(sys.stderr):
+                body = answer(req)
+            resp = {"id": req_id, "ok": True, **body}
+        except (Exception, SystemExit):  # die() and a candidate's sys.exit() must not end the worker
             resp = {"id": req_id, "ok": False, "error": traceback.format_exc()[-2000:]}
         real_stdout.write(json.dumps(resp) + "\n")
         real_stdout.flush()

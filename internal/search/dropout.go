@@ -10,6 +10,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 )
 
+// dropoutSuffix marks the pruned variant of a candidate.
+const dropoutSuffix = "-dropout"
+
 // diffHunk is one contiguous line range where candidate differs from parent.
 type diffHunk struct {
 	pStart, pEnd int
@@ -83,6 +86,10 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	if best == nil || best.ID == "root" || r.cfg.Adapter == nil || r.cfg.Verifier == nil {
 		return nil, false
 	}
+	// One ablation per candidate: a pruned variant is final, also when an earlier run made it.
+	if strings.HasSuffix(best.ID, dropoutSuffix) || r.arch.byID[best.ID+dropoutSuffix] != nil {
+		return nil, false
+	}
 	parentNode := r.arch.byID[best.ParentID]
 	parentSrc := string(r.ctrlRaw)
 	if parentNode != nil && parentNode.ID != "root" {
@@ -144,7 +151,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		return nil, false
 	}
 	pruned := *best
-	pruned.ID = best.ID + "-dropout"
+	pruned.ID = best.ID + dropoutSuffix
 	pruned.SourcePath = outPath
 	pruned.SourceHash = hashContent(currentSrc)
 	pruned.Confirmed = nil
@@ -152,8 +159,5 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	r.arch.Record(pruned, currentSrc)
 	stored := r.arch.byID[pruned.ID]
 	r.mu.Unlock()
-	if stored != nil {
-		return stored, true
-	}
-	return &pruned, true
+	return stored, stored != nil
 }

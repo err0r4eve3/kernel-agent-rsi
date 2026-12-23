@@ -230,6 +230,9 @@ func (r *optimizeRun) buildTurn(session *PrefixSession, ts turnSpec) (ProposalRe
 		DiagnosticTrace:     ts.diagnostic,
 		BrokenSource:        ts.brokenSource,
 	}
+	if ts.repair == 0 && fam == snap.rec.Family {
+		in.Rationale = snap.rec.Rationale
+	}
 	turn := session.Prepare(in, snap.parentSource, events)
 	req.Messages = turn.Messages
 	return req, turn

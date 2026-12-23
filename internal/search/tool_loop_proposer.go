@@ -14,12 +14,13 @@ type orchestrateProposer struct {
 	orch         orchestrate.Orchestrator
 	ext          string
 	seenSnapshot func() map[string]bool
+	recordTrial  func(text string) // optional; receives the measured drafts that were not submitted
 }
 
 // buildToolLoopSystemPrompt creates a dedicated system prompt for interactive native tool-loop runs
 // without rigid single-turn JSON or single-variable constraints.
 func buildToolLoopSystemPrompt(staticPrefix string) string {
-	sys := "You are an expert GPU kernel optimization engineer working inside an interactive tool loop. Use the provided tools (`read_hashlines`, `lint_and_check_patch`, `quick_eval`, `profile_kernel`, `kb_search`, `submit_candidate`) iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks. You are free to pick your own optimization strategy, optimize for overall geomean speedup across all shapes, and rewrite the full kernel body via `candidate_source` in `lint_and_check_patch` when warranted. Never weaken correctness, numerical tolerances, or protected timing/harness checks."
+	sys := "You are an expert GPU kernel optimization engineer working inside an interactive tool loop. Use the provided tools (`read_hashlines`, `lint_and_check_patch`, `quick_eval`, `profile_kernel`, `kb_search`, `submit_candidate`) iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks. You are free to pick your own optimization strategy, optimize the stated objective over all cases, and rewrite the full kernel body via `candidate_source` in `lint_and_check_patch` when warranted. Never weaken correctness, numerical tolerances, or protected timing/harness checks."
 	if strings.TrimSpace(staticPrefix) != "" {
 		sys += "\n\n" + strings.TrimSpace(staticPrefix)
 	}
@@ -65,6 +66,8 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 	} else {
 		orch.Seen = make(map[string]bool)
 	}
+	var trials trialLog
+	orch.Loop.QuickEvalFn = trials.wrap(orch.Loop.QuickEvalFn)
 	res, err := orch.RunStep(ctx, orchestrate.StepInput{
 		ParentSource:   req.ParentSource,
 		BrokenSource:   req.BrokenSource,
@@ -77,6 +80,11 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 	}, func(_ context.Context, candSrc string) (bool, string, error) {
 		return strings.TrimSpace(candSrc) != "", "", nil
 	})
+	if p.recordTrial != nil {
+		for _, ln := range trials.lines(req.ParentID, req.ParentSource, res.FinalSource) {
+			p.recordTrial(ln)
+		}
+	}
 	var out ProposalResponse
 	aggregateLoopCalls(&out, orchestrate.LoopResult{Calls: res.Calls})
 	out.LLMCallCount = len(res.Calls)

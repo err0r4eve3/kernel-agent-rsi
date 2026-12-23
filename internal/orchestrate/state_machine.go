@@ -150,12 +150,12 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 		prompt.WriteString("## Parent Source\n```cuda\n")
 		prompt.WriteString(in.ParentSource)
 		prompt.WriteString("\n```\n")
-		if brokenSrc != "" && brokenSrc != in.ParentSource && !strings.Contains(in.Brief, "## Broken Candidate") {
+		if brokenSrc != "" && brokenSrc != in.ParentSource && (brokenSrc != in.BrokenSource || !strings.Contains(in.Brief, "## Broken Candidate")) {
 			prompt.WriteString("\n## Broken Candidate Source\n```\n")
 			prompt.WriteString(brokenSrc)
 			prompt.WriteString("\n```\n")
 		}
-		if brokenSrc != "" && lastDiag != "" {
+		if lastDiag != "" && (brokenSrc != "" || hadNonCallErr) {
 			prompt.WriteString("\n## Previous Attempt Failed\n")
 			prompt.WriteString(lastDiag)
 			prompt.WriteString("\n")

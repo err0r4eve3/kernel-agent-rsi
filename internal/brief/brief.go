@@ -135,7 +135,7 @@ func Build(cfg Config) (Report, error) {
 			// Static profile text plus the last candidate's per-case outcome and profile.
 			for _, ln := range strings.Split(cfg.ProfileSummary, "\n") {
 				if strings.TrimSpace(ln) != "" {
-					sb.WriteString("- " + oneLine(ln, 1400) + "\n")
+					sb.WriteString("- " + oneLine(ln, 2000) + "\n")
 				}
 			}
 		}
@@ -368,6 +368,9 @@ type ImmutablePrefixOptions struct {
 	ArchSpecSummary string
 	BaselineProfile string
 	KBQuery         string
+	EvaluationLines []string // objective, timing protocol, correctness limits
+	CaseLines       []string // one line per case: shape and dtype
+	HistoryLines    []string // recalled results of earlier runs
 	HeadroomLines   []string
 	ExcludeBackends []string
 	PreferBackends  []string
@@ -408,6 +411,22 @@ func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOpti
 		sb.WriteString("\n## Target ArchSpec (constant)\n")
 		sb.WriteString("- " + oneLine(as, 400) + "\n")
 	}
+	section := func(title string, lines []string, maxLines, maxRunes int) {
+		if len(lines) == 0 {
+			return
+		}
+		sb.WriteString("\n## " + title + "\n")
+		for i, ln := range lines {
+			line := "- " + oneLine(ln, maxRunes) + "\n"
+			if i >= maxLines || sb.Len()+len(line) > maxBytes {
+				sb.WriteString(fmt.Sprintf("- (%d more)\n", len(lines)-i))
+				return
+			}
+			sb.WriteString(line)
+		}
+	}
+	section("Evaluation (constant)", opts.EvaluationLines, 6, 480)
+	section("Cases (constant)", opts.CaseLines, 32, 240)
 	if len(opts.HeadroomLines) > 0 {
 		sb.WriteString("\n## Analytical Headroom (constant)\n")
 		for i, hl := range opts.HeadroomLines {
@@ -428,13 +447,14 @@ func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOpti
 			if ln == "" {
 				continue
 			}
-			line := "- " + oneLine(ln, 1200) + "\n"
+			line := "- " + oneLine(ln, 2000) + "\n"
 			if sb.Len()+len(line) > maxBytes {
 				break
 			}
 			sb.WriteString(line)
 		}
 	}
+	section("Results of Earlier Runs", opts.HistoryLines, 6, 560)
 	if kbStore != nil {
 		q := strings.TrimSpace(opts.KBQuery)
 		if q == "" {

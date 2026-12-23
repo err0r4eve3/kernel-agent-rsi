@@ -48,6 +48,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		seed = 20260101
 	}
 	seed += confirmSeedOffset
+	pruneTried := make(map[string]bool)
 	for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
 		best := r.arch.Best()
 		isFallback := false
@@ -63,9 +64,11 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			r.sum.Telemetry.ChampionConfirmed = true
 			return nil
 		}
-		if r.cfg.EnableDropout && !isFallback {
+		if r.cfg.EnableDropout && !isFallback && !pruneTried[best.ID] {
+			pruneTried[best.ID] = true
 			if pruned, ok := r.runOptimizationDropout(ctx, best); ok && pruned != nil {
 				best = pruned
+				attempt-- // if the pruned variant fails, its unpruned original is still due a re-test
 			}
 		}
 		r.sum.Telemetry.ChampionConfirmRuns++
@@ -215,12 +218,8 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 	return joined
 }
 
-// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
-// GPU, because a profiler would disturb the measurements of another run on the same device.
-func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int) string {
-	if len(tmpl) == 0 {
-		return ""
-	}
+// expandProfileCmd fills the {source}, {case} and {cache_dir} placeholders.
+func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string) []string {
 	args := make([]string, len(tmpl))
 	for i, a := range tmpl {
 		a = strings.ReplaceAll(a, "{source}", source)
@@ -230,6 +229,16 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 		}
 		args[i] = a
 	}
+	return args
+}
+
+// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
+// GPU, because a profiler would disturb the measurements of another run on the same device.
+func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int) string {
+	if len(tmpl) == 0 {
+		return ""
+	}
+	args := expandProfileCmd(tmpl, source, caseID, cacheDir)
 	ctx, unlock, err := adapter.LockDevice(ctx, device)
 	if err != nil {
 		return ""
@@ -245,8 +254,8 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 		return ""
 	}
 	s := strings.TrimSpace(string(res.Stdout))
-	if len(s) > 1200 {
-		s = s[:1200] + " ...[truncated]"
+	if len(s) > 2000 {
+		s = s[:2000] + " ...[truncated]"
 	}
 	return s
 }

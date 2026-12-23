@@ -62,28 +62,38 @@ func cloneCfg(cfg map[string]any) map[string]any {
 	return out
 }
 
+// oracleLimits are the loosest tolerances that a harness-written oracle file can ask for.
+var oracleLimits = map[string]float64{
+	"median_atol":        1e-3,
+	"p99_atol":           1e-2,
+	"max_atol":           5e-2,
+	"max_norm_ratio_err": 1e-2,
+	"max_kl":             1e-2,
+	"max_error_ratio":    10.0,
+}
+
+const oracleMinCosine = 0.999
+
+// OracleLimits states the limits that every harness config is clamped to, for the prompt.
+func OracleLimits() string {
+	return fmt.Sprintf("absolute error median <= %g, p99 <= %g, max <= %g, cosine >= %g, norm ratio error <= %g (a harness can be stricter)",
+		oracleLimits["median_atol"], oracleLimits["p99_atol"], oracleLimits["max_atol"], oracleMinCosine, oracleLimits["max_norm_ratio_err"])
+}
+
 // clampOracleConfig prevents a candidate-writable oracle JSON from loosening tolerances beyond
 // framework defaults when no explicit override config is supplied.
 func clampOracleConfig(raw map[string]any) map[string]any {
 	if raw == nil {
 		return nil
 	}
-	defaults := map[string]float64{
-		"median_atol":        1e-3,
-		"p99_atol":           1e-2,
-		"max_atol":           5e-2,
-		"max_norm_ratio_err": 1e-2,
-		"max_kl":             1e-2,
-		"max_error_ratio":    10.0,
-	}
 	out := cloneCfg(raw)
-	for k, capVal := range defaults {
+	for k, capVal := range oracleLimits {
 		if v, ok := out[k].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > capVal) {
 			out[k] = capVal
 		}
 	}
-	if v, ok := out["min_cosine"].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v < 0.999 || v > 1.0) {
-		out["min_cosine"] = 0.999
+	if v, ok := out["min_cosine"].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v < oracleMinCosine || v > 1.0) {
+		out["min_cosine"] = oracleMinCosine
 	}
 	return out
 }

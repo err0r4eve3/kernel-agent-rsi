@@ -86,6 +86,9 @@ func cmdOptimize(args []string) error {
 		enableToolMicroLoop(&ocfg, prop)
 	}
 	configDir, specDir := optimizeVarDirs(o)
+	if len(ocfg.CaseInfoCmd) > 0 {
+		ocfg.CaseInfoCmd = expandProfileCmdVars(ocfg.CaseInfoCmd, specDir, configDir)
+	}
 	if len(ocfg.ProfileCmd) > 0 {
 		ocfg.ProfileCmd = expandProfileCmdVars(ocfg.ProfileCmd, specDir, configDir)
 	}

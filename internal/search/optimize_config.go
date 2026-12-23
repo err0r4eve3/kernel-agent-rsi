@@ -20,6 +20,9 @@ type OptimizeConfig struct {
 	Cases                []int                          `json:"cases,omitempty"`
 	CaseFeatures         [][]float64                    `json:"case_features,omitempty"`
 	CaseWorkloads        []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	// CaseInfoCmd prints one line per case (shape, dtype, sparsity) for the prompt. {cases} expands to the
+	// comma-separated case IDs. Without it, CaseWorkloads or CaseFeatures describe the cases.
+	CaseInfoCmd          []string                       `json:"case_info_cmd,omitempty"`
 	Strategy             Strategy                       `json:"strategy,omitempty"`
 	BeamWidth            int                            `json:"beam_width,omitempty"`
 	NumIslands           int                            `json:"num_islands,omitempty"`

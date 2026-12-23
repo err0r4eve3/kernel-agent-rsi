@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -189,7 +190,7 @@ esac
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	gp, err := NewGPUProbe(GPUConfig{Backend: "mx-smi", DeviceIndex: 0, MaxUtilPct: 10})
+	gp, err := NewGPUProbe(GPUConfig{Backend: "mx-smi", DeviceIndex: 0, MaxUtilPct: 10, Timeout: 30 * time.Second})
 	if err != nil {
 		t.Fatalf("NewGPUProbe: %v", err)
 	}

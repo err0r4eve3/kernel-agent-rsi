@@ -59,6 +59,9 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		cases = append(cases, strconv.Itoa(c))
 	}
 	summary := fmt.Sprintf("screen %s stage=%s verdict=%s", filepath.Base(cfg.CandidatePath), rep.StageReached, verdict)
+	if rep.Aggregate != nil {
+		summary += fmt.Sprintf(" latency=%+.1f%%", -rep.Aggregate.GainPct)
+	}
 	if rep.Reason != "" {
 		summary += " (" + rep.Reason + ")"
 	}

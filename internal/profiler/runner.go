@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,12 +17,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func runIsolated(ctx context.Context, argv []string) (stdout, stderr []byte, err error) {
-	return runIsolatedInDir(ctx, "", argv)
-}
-
-func runIsolatedInDir(ctx context.Context, dir string, argv []string) (stdout, stderr []byte, err error) {
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv, Dir: dir})
+func (cfg RunConfig) runIsolated(ctx context.Context, dir string, argv []string) (stdout, stderr []byte, err error) {
+	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv, Dir: dir, Env: cfg.Env})
 	return res.Stdout, res.Stderr, err
 }
 
@@ -74,13 +71,17 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	}
 	defer os.RemoveAll(outDir)
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parent := cfg.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	switch cfg.Backend {
 	case BackendNCU:
 		argv := BuildNCUCommand(cfg)
-		stdout, stderr, err := runIsolated(ctx, argv)
+		stdout, stderr, err := cfg.runIsolated(ctx, "", argv)
 		if err != nil {
 			return RawProfile{}, fmt.Errorf("ncu failed: %w (stderr=%s)", err, string(stderr))
 		}
@@ -89,12 +90,12 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	case BackendNSys:
 		prefix := filepath.Join(outDir, "capture")
 		profArgv := BuildNSysProfileCommand(cfg, prefix)
-		if _, stderr, err := runIsolated(ctx, profArgv); err != nil {
+		if _, stderr, err := cfg.runIsolated(ctx, "", profArgv); err != nil {
 			return RawProfile{}, fmt.Errorf("nsys profile failed: %w (stderr=%s)", err, string(stderr))
 		}
 		repPath := prefix + ".nsys-rep"
 		statsArgv := BuildNSysStatsCommand(cfg, repPath)
-		stdout, stderr, err := runIsolated(ctx, statsArgv)
+		stdout, stderr, err := cfg.runIsolated(ctx, "", statsArgv)
 		if err != nil {
 			return RawProfile{}, fmt.Errorf("nsys stats failed: %w (stderr=%s)", err, string(stderr))
 		}
@@ -111,14 +112,14 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 				}
 			}
 		}
-		if _, stderr, err := runIsolatedInDir(ctx, workDir, argv); err != nil {
+		if _, stderr, err := cfg.runIsolated(ctx, workDir, argv); err != nil {
 			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
 		}
 		return ParseMcProfilerPath(outDir)
 
 	case BackendRocprofV3:
 		argv := BuildRocprofV3Command(cfg, outDir)
-		if _, stderr, err := runIsolated(ctx, argv); err != nil {
+		if _, stderr, err := cfg.runIsolated(ctx, "", argv); err != nil {
 			return RawProfile{}, fmt.Errorf("rocprofv3 failed: %w (stderr=%s)", err, string(stderr))
 		}
 		matches, _ := filepath.Glob(filepath.Join(outDir, "*kernel_stats.csv"))
@@ -145,7 +146,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 			s = strings.ReplaceAll(s, "{out_file}", outFile)
 			argv[i] = s
 		}
-		stdout, stderr, err := runIsolated(ctx, argv)
+		stdout, stderr, err := cfg.runIsolated(ctx, "", argv)
 		if err != nil {
 			return RawProfile{}, fmt.Errorf("custom profiler failed: %w (stderr=%s)", err, string(stderr))
 		}
@@ -261,6 +262,7 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			"backend":          rep.Backend,
 			"kernels_analyzed": rep.Coverage.KernelsAnalyzed,
 			"overall_coverage": rep.Coverage.Overall,
+			"summary":          summarizeReport(rep),
 		}
 		if len(rep.Kernels) > 0 {
 			metrics["primary_kernel"] = rep.Kernels[0].Name
@@ -284,4 +286,41 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			ArtifactRef: rep.EpisodeID,
 		}
 	})
+}
+
+// summarizeReport renders the diagnosis of the slowest kernels in a few lines.
+func summarizeReport(rep verify.ProfileAnalysisReport) string {
+	kernels := append([]verify.KernelDiagnosis(nil), rep.Kernels...)
+	sort.SliceStable(kernels, func(i, j int) bool { return deviceUs(kernels[i]) > deviceUs(kernels[j]) })
+	var lines []string
+	for i, k := range kernels {
+		if i >= 3 {
+			break
+		}
+		line := fmt.Sprintf("%s: bottleneck=%s", k.Name, k.Bottleneck)
+		if us := deviceUs(k); us > 0 {
+			line += fmt.Sprintf(", %.1fus", us)
+		}
+		if k.Occupancy.OccupancyPct != nil {
+			line += fmt.Sprintf(", occupancy=%.0f%% (limit: %s)", *k.Occupancy.OccupancyPct, k.Occupancy.LimitingFactor)
+		}
+		if len(k.RecommendedLevers) > 0 {
+			line += "; levers: " + strings.Join(k.RecommendedLevers, ", ")
+		}
+		if len(k.AntiPatterns) > 0 {
+			line += "; anti-patterns: " + strings.Join(k.AntiPatterns, ", ")
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) > 0 && len(rep.Coverage.MissingDimensions) > 0 {
+		lines = append(lines, "not measured: "+strings.Join(rep.Coverage.MissingDimensions, ", "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func deviceUs(k verify.KernelDiagnosis) float64 {
+	if k.DeviceTimeUs == nil {
+		return 0
+	}
+	return *k.DeviceTimeUs
 }

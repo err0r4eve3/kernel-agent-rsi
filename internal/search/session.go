@@ -33,6 +33,7 @@ type PrefixSession struct {
 	baselineSrc    string
 	lastParentID   string
 	lastParentSrc  string
+	lastLessons    string // lessons already in history; resent after compaction
 	feedbackSeq    int // newest feedback event already in history; per process, never persisted
 	maxSourceBytes int
 	hashlineBase   bool
@@ -128,6 +129,7 @@ func (s *PrefixSession) commitLocked(deltaUser, compactAssistant string) {
 		// The parent is unknown (not root), because the retained turn may carry an older sync.
 		s.lastParentID, s.lastParentSrc = "", ""
 		s.feedbackSeq = 0
+		s.lastLessons = ""
 	}
 }
 
@@ -317,6 +319,7 @@ type DeltaInput struct {
 	ParentSync          string
 	Feedback            string
 	ActiveLessons       string
+	Rationale           string // why the search picked this parent and family
 }
 
 // FormatCompactDelta builds a terse per-turn user message. Parent sync and feedback only appear
@@ -334,13 +337,13 @@ func FormatCompactDelta(in DeltaInput) string {
 			sb.WriteString(" | reason: " + trimMax(in.ReplanReason, 100))
 		}
 		if in.LastOutcome != "" {
-			sb.WriteString("\nLast: " + trimMax(in.LastOutcome, 220))
+			sb.WriteString("\nLast: " + trimMax(in.LastOutcome, 400))
 		}
 		if in.GuardrailLine != "" {
-			sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 120))
+			sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 240))
 		}
 		if strings.TrimSpace(in.ActiveLessons) != "" {
-			sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 220))
+			sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 800))
 		}
 		writeEvidence(&sb, in)
 		sb.WriteString("\nPlan JSON only.")
@@ -354,18 +357,21 @@ func FormatCompactDelta(in DeltaInput) string {
 	if len(in.TargetCases) > 0 {
 		sb.WriteString(fmt.Sprintf(" cases=%v", in.TargetCases))
 	}
+	if strings.TrimSpace(in.Rationale) != "" {
+		sb.WriteString("\nWhy: " + trimMax(in.Rationale, 240))
+	}
 	if in.LastOutcome != "" {
-		sb.WriteString("\nLast: " + trimMax(in.LastOutcome, 220))
+		sb.WriteString("\nLast: " + trimMax(in.LastOutcome, 400))
 	}
 	if in.GuardrailLine != "" {
-		sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 120))
+		sb.WriteString("\nGuard: " + trimMax(in.GuardrailLine, 240))
 	}
 	if strings.TrimSpace(in.ActiveLessons) != "" {
-		sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 220))
+		sb.WriteString("\nLessons: " + trimMax(in.ActiveLessons, 800))
 	}
 	writeEvidence(&sb, in)
 	if strings.TrimSpace(in.PlanStepInstruction) != "" {
-		sb.WriteString("\nStep: " + trimMax(in.PlanStepInstruction, 240))
+		sb.WriteString("\nStep: " + trimMax(in.PlanStepInstruction, 600))
 	}
 	if in.RepairAttempt > 0 {
 		sb.WriteString(fmt.Sprintf("\nRepair #%d:", in.RepairAttempt))

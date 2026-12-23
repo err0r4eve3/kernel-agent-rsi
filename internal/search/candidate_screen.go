@@ -344,7 +344,7 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 		}
 		if shouldProfile {
 			profCases := selectProfileCases(r.cfg.Cases, c.caseLats)
-			_, prof := r.runProfile(ctx, c.path, profCases, "")
+			_, prof, _ := r.runProfile(ctx, c.path, profCases, "")
 			if prof != "" {
 				line += "\nprofile: " + prof
 				r.mu.Lock()

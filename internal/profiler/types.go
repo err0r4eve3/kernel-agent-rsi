@@ -1,6 +1,7 @@
 package profiler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +23,8 @@ const (
 
 // RunConfig configures live capture or offline zero-GPU parsing for official profilers.
 type RunConfig struct {
+	Ctx          context.Context // cancels a live capture (default: background)
+	Env          []string        // extra environment of the profiled command
 	Backend      string
 	ProfilerBin  string
 	WorkDir      string

@@ -20,6 +20,16 @@ type SourceSnapshot struct {
 	ParentSource string
 	BrokenSource string
 	FilePath     string
+	// ProtectBase is the source whose protected regions every draft must keep (default: ParentSource).
+	ProtectBase string
+}
+
+// Active returns the source that the next edit applies to: the broken candidate on a repair, else the parent.
+func (s SourceSnapshot) Active() string {
+	if s.BrokenSource != "" {
+		return s.BrokenSource
+	}
+	return s.ParentSource
 }
 
 // BuiltinConfig wires L0 deterministic primitives into the shared L1 tool registry.
@@ -27,6 +37,9 @@ type BuiltinConfig struct {
 	Verifier        *verify.Client
 	Memory          *memory.Store
 	KB              *kb.Store
+	// KBExcludeBackends and KBPreferBackends keep kb_search on cards for the target hardware.
+	KBExcludeBackends []string
+	KBPreferBackends  []string
 	Policy          *verify.PreflightPolicy
 	ArchSpec        *verify.ArchSpec
 	EvolvedRules    []harness.VerifierRule
@@ -159,6 +172,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		}
 		if strings.TrimSpace(args.Source) != "" {
 			snap.ParentSource = args.Source
+			snap.BrokenSource = ""
 		}
 		if strings.TrimSpace(args.FilePath) != "" {
 			snap.FilePath = args.FilePath
@@ -166,6 +180,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		res := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
 			ParentSource:      snap.ParentSource,
 			BrokenSource:      snap.BrokenSource,
+			ProtectBase:       snap.ProtectBase,
 			FilePath:          snap.FilePath,
 			CandidateSource:   args.CandidateSource,
 			Edits:             args.Edits,
@@ -210,7 +225,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		}
 		src := args.Source
 		if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
-			src = cfg.SourceProvider().ParentSource
+			src = cfg.SourceProvider().Active()
 		}
 		return map[string]any{
 			"lines": patch.FormatHashlines(src, args.StartLine, args.EndLine),
@@ -429,7 +444,12 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			if args.Limit <= 0 {
 				args.Limit = 5
 			}
-			return map[string]any{"hits": cfg.KB.Search(args.Query, args.Limit)}, nil
+			return map[string]any{"hits": cfg.KB.SearchWithOptions(args.Query, kb.SearchOptions{
+				Limit:           args.Limit,
+				MaxSnippetRunes: kb.DefaultSnippetRunes,
+				ExcludeBackends: cfg.KBExcludeBackends,
+				PreferBackends:  cfg.KBPreferBackends,
+			})}, nil
 		})
 	}
 
@@ -437,7 +457,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	if cfg.QuickEvalFn != nil {
 		reg.Register(ToolDef{
 			Name:        "quick_eval",
-			Description: "Compile, check correctness, and time the current draft kernel (or explicit source) across selected or all cases. Returns per-case latencies, speedups, geomean speedup, and exact error stderr on failure.",
+			Description: "Compile, check correctness, and time the current draft kernel (or explicit source) across selected or all cases. Returns per-case latencies and speedups, objective_speedup (what the search selects by), and exact error stderr on failure. Evaluate all cases before you submit: a result on some cases never outranks one on all cases.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -461,11 +481,12 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			}
 			src := args.Source
 			if strings.TrimSpace(src) == "" {
-				src = snap.ParentSource
+				src = snap.Active()
 			}
 			// Mandatory lint & protected-region check before running candidate code on GPU.
 			lres := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
 				ParentSource:      snap.ParentSource,
+				ProtectBase:       snap.ProtectBase,
 				FilePath:          snap.FilePath,
 				CandidateSource:   src,
 				AllowWholeFile:    true,
@@ -509,7 +530,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			}
 			src := args.Source
 			if strings.TrimSpace(src) == "" && cfg.SourceProvider != nil {
-				src = cfg.SourceProvider().ParentSource
+				src = cfg.SourceProvider().Active()
 			}
 			return cfg.ProfileKernelFn(ctx, src, args.Cases, args.Backend)
 		})
@@ -549,12 +570,12 @@ func buildGraph(path string, provider func() SourceSnapshot) (*codeslice.Graph, 
 	}
 	if provider != nil {
 		snap := provider()
-		if snap.ParentSource != "" {
+		if snap.Active() != "" {
 			name := snap.FilePath
 			if name == "" {
 				name = "kernel.cu"
 			}
-			return codeslice.BuildFromSources(".", map[string]string{name: snap.ParentSource})
+			return codeslice.BuildFromSources(".", map[string]string{name: snap.Active()})
 		}
 	}
 	return nil, fmt.Errorf("path or active source is required")

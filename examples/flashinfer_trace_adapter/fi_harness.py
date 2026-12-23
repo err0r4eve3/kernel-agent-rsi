@@ -14,7 +14,7 @@ this file, outside the file the agent may edit:
 * timing: CUDA/HIP events captured *before* the candidate is imported, an L2/Infinity
   Cache flush before every sample, and per-sample query alternation.
 
-Subcommands: compile | reference | check | bench | profile.
+Subcommands: compile | reference | check | bench | profile | describe.
 """
 import argparse
 import ast
@@ -39,7 +39,7 @@ FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for 
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
+    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident", "describe"])
     ap.add_argument("--definition", required=True)
     ap.add_argument("--workloads", required=True)
     ap.add_argument("--dataset-root", required=True)
@@ -61,7 +61,26 @@ def parse_args():
     return ap.parse_args()
 
 
+def describe_cases():
+    """Print the shape of each case and the check tolerance. Needs no GPU and no torch."""
+    with open(ARGS.definition) as f:
+        defn = json.load(f)
+    with open(ARGS.workloads) as f:
+        rows = [json.loads(ln) for ln in f if ln.strip()]
+    consts = {n: s["value"] for n, s in defn["axes"].items() if s.get("type") == "const"}
+    dtypes = {n: s["dtype"] for n, s in defn["inputs"].items() if s.get("shape") is not None and "dtype" in s}
+    print(f"constant axes: {consts}; input dtypes: {dtypes}; check tolerance: atol={ATOL} rtol={RTOL}")
+    for case in [int(c) for c in ARGS.cases.split(",") if c]:
+        if not 1 <= case <= len(rows):
+            sys.exit(f"case {case} out of range 1..{len(rows)}")
+        wl = rows[case - 1].get("workload", rows[case - 1])
+        print(f"case {case}: axes={wl.get('axes')}")
+
+
 ARGS = parse_args()
+if ARGS.action == "describe":
+    describe_cases()
+    sys.exit(0)
 # Per-source JIT cache and no line info: the binary signature must not change when only
 # comments or line numbers move.
 if ARGS.cache_dir:

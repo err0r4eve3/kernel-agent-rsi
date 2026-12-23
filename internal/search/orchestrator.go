@@ -72,7 +72,9 @@ type optimizeRun struct {
 	feedback                 feedbackLog
 	failureDigests           []string
 	lastPortfolioLine        string
+	episodePrefix            string // prefix of the memory episode IDs of this run
 	lastCandidateEvidence    string
+	routeBaselineUs          map[measureRoute]map[int]float64 // tool-loop baselines, per timing route
 	lastResourceDiffSummary  string
 	lastNumericalDiagSummary string
 	lastOutcomeLine          string
@@ -269,7 +271,7 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		MemoryStore:             r.cfg.MemoryStore,
 		ArchSpec:                r.cfg.ArchSpec,
 		EvolvedRules:            r.evolvedRules,
-		EpisodeID:               "opt-" + id,
+		EpisodeID:               r.episodePrefix + id,
 		Family:                  family,
 		CacheFile:               r.cacheFile,
 		OutputDir:               filepath.Join(r.outDir, "screen-"+id),

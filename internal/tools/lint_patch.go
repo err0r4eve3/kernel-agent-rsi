@@ -36,6 +36,9 @@ var DefaultProtectedPatterns = []string{
 type LintPatchRequest struct {
 	ParentSource      string                  `json:"parent_source,omitempty"`
 	BrokenSource      string                  `json:"broken_source,omitempty"`
+	// ProtectBase is the source whose protected and locked regions must survive (default: ParentSource).
+	// Callers that move ParentSource along with a draft set it, so that no draft becomes its own judge.
+	ProtectBase       string                  `json:"-"`
 	FilePath          string                  `json:"file_path,omitempty"`
 	CandidateSource   string                  `json:"candidate_source,omitempty"`
 	Edits             []patch.EditOp          `json:"edits,omitempty"`
@@ -151,7 +154,10 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		maxReplace = DefaultMaxReplaceBytes
 	}
 	pats := compileProtectedPatterns(req.ProtectedPatterns)
-	lockBase := req.ParentSource
+	protectBase := req.ProtectBase
+	if protectBase == "" {
+		protectBase = req.ParentSource
+	}
 
 	// Whole-file rewrite path.
 	if strings.TrimSpace(req.CandidateSource) != "" {
@@ -163,7 +169,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		}
 		res.AppliedOn = "whole_file"
 		res.PatchedSource = req.CandidateSource
-		if err := checkProtectedWholeFile(req.ParentSource, req.CandidateSource, pats); err != "" {
+		if err := checkProtectedWholeFile(protectBase, req.CandidateSource, pats); err != "" {
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, err)
 			return res
@@ -209,15 +215,18 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			return res
 		}
 
-		// Try applying against ParentSource first, then BrokenSource on repair turns.
+		// A repair edits the broken candidate, so try it first. The parent still accepts a model that
+		// resends its whole change.
 		// Apply hashline_edits -> edits -> param_overrides (matching relay/guard.go).
-		base := req.ParentSource
-		appliedOn := "parent"
+		base, appliedOn := req.ParentSource, "parent"
+		repair := req.BrokenSource != "" && req.BrokenSource != req.ParentSource
+		if repair {
+			base, appliedOn = req.BrokenSource, "broken"
+		}
 		patched, exactOK, err := applyCandidateAll(base, req.HashlineEdits, req.Edits, req.ParamOverrides)
-		if err != nil && req.BrokenSource != "" && req.BrokenSource != req.ParentSource {
-			if patched2, exactOK2, err2 := applyCandidateAll(req.BrokenSource, req.HashlineEdits, req.Edits, req.ParamOverrides); err2 == nil {
-				base = req.BrokenSource
-				appliedOn = "broken"
+		if err != nil && repair {
+			if patched2, exactOK2, err2 := applyCandidateAll(req.ParentSource, req.HashlineEdits, req.Edits, req.ParamOverrides); err2 == nil {
+				appliedOn = "parent"
 				patched, exactOK, err = patched2, exactOK2, nil
 			}
 		}
@@ -226,7 +235,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			res.WSOK = false
 			res.MatchErrors = append(res.MatchErrors, err.Error())
 			if len(req.Edits) > 0 {
-				res.NearestSnippet = findNearestSnippet(req.ParentSource, req.Edits[0].Search, 4)
+				res.NearestSnippet = findNearestSnippet(base, req.Edits[0].Search, 4)
 			}
 			return res
 		}
@@ -234,9 +243,8 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		res.WSOK = true
 		res.AppliedOn = appliedOn
 		res.PatchedSource = patched
-		lockBase = base
 
-		if pErr := checkProtectedWholeFile(base, patched, pats); pErr != "" {
+		if pErr := checkProtectedWholeFile(protectBase, patched, pats); pErr != "" {
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, pErr)
 			return res
@@ -244,8 +252,8 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 	}
 
 	// Enforce evolve-block, KARSI-LOCKED/PROTECTED, and block-comment balance for callers of LintAndCheckPatch.
-	if lockBase != "" {
-		if vs := patch.ValidateLockedRegions(lockBase, res.PatchedSource, patch.LockPolicy{}); len(vs) > 0 {
+	if protectBase != "" {
+		if vs := patch.ValidateLockedRegions(protectBase, res.PatchedSource, patch.LockPolicy{}); len(vs) > 0 {
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("%s: %s", vs[0].Rule, vs[0].Message))
 			return res

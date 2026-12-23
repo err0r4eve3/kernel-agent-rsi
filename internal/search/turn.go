@@ -15,6 +15,7 @@ const (
 	maxFeedbackLogItems = 64
 	maxFeedbackResults  = 3
 	maxFeedbackFailures = 3
+	maxFeedbackTrials   = 4
 )
 
 type feedbackKind int
@@ -22,6 +23,7 @@ type feedbackKind int
 const (
 	feedbackResult  feedbackKind = iota // measured candidate: per-case verdicts, profile, diagnostics
 	feedbackFailure                     // rejected or failed proposal
+	feedbackTrial                       // draft measured inside a tool loop but not submitted
 	feedbackState                       // current portfolio standing; only the newest one matters
 )
 
@@ -56,9 +58,9 @@ func (l *feedbackLog) snapshot() []feedbackEvent {
 // renderFeedback formats the newest unseen events in chronological order within fixed caps.
 func renderFeedback(events []feedbackEvent, afterSeq int) (string, int) {
 	seen := afterSeq
-	left := map[feedbackKind]int{feedbackResult: maxFeedbackResults, feedbackFailure: maxFeedbackFailures, feedbackState: 1}
-	limit := map[feedbackKind]int{feedbackResult: 900, feedbackFailure: 240, feedbackState: 240}
-	label := map[feedbackKind]string{feedbackResult: "result", feedbackFailure: "failed", feedbackState: "portfolio"}
+	left := map[feedbackKind]int{feedbackResult: maxFeedbackResults, feedbackFailure: maxFeedbackFailures, feedbackTrial: maxFeedbackTrials, feedbackState: 1}
+	limit := map[feedbackKind]int{feedbackResult: 2400, feedbackFailure: 600, feedbackTrial: maxTrialBytes, feedbackState: 240}
+	label := map[feedbackKind]string{feedbackResult: "result", feedbackFailure: "failed", feedbackTrial: "tried, not submitted", feedbackState: "portfolio"}
 	dup := make(map[string]bool)
 	var lines []string
 	for i := len(events) - 1; i >= 0; i-- {
@@ -69,7 +71,11 @@ func renderFeedback(events []feedbackEvent, afterSeq int) (string, int) {
 		if e.seq > seen {
 			seen = e.seq
 		}
-		line := "- " + label[e.kind] + ": " + trimMax(e.text, limit[e.kind])
+		text := trimMax(e.text, limit[e.kind])
+		if e.kind == feedbackTrial {
+			text = clipBlock(e.text, limit[e.kind]) // a diff is unreadable on one line
+		}
+		line := "- " + label[e.kind] + ": " + text
 		if left[e.kind] == 0 || dup[line] {
 			continue
 		}
@@ -92,15 +98,21 @@ type PreparedTurn struct {
 	parentSrc   string
 	parentSync  string
 	feedbackSeq int
+	lessons     string
 }
 
 // Prepare renders the next user turn: parent sync, unseen feedback, and the step or repair payload.
 func (s *PrefixSession) Prepare(in DeltaInput, parentSource string, events []feedbackEvent) *PreparedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := &PreparedTurn{parentID: in.ParentID, parentSrc: parentSource, feedbackSeq: s.feedbackSeq}
+	t := &PreparedTurn{parentID: in.ParentID, parentSrc: parentSource, feedbackSeq: s.feedbackSeq, lessons: s.lastLessons}
 	t.parentSync = s.renderParentSyncLocked(in.ParentID, parentSource)
 	in.ParentSync = t.parentSync
+	if in.ActiveLessons == s.lastLessons {
+		in.ActiveLessons = "" // already in this history
+	} else if in.RepairAttempt == 0 {
+		t.lessons = in.ActiveLessons
+	}
 	if in.RepairAttempt == 0 {
 		in.Feedback, t.feedbackSeq = renderFeedback(events, s.feedbackSeq)
 	} else {
@@ -129,6 +141,7 @@ func (s *PrefixSession) CommitPrepared(t *PreparedTurn, compactAssistant string)
 	if t.feedbackSeq > s.feedbackSeq {
 		s.feedbackSeq = t.feedbackSeq
 	}
+	s.lastLessons = t.lessons
 	s.commitLocked(t.commitDelta, compactAssistant)
 }
 

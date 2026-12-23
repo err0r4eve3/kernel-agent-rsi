@@ -150,8 +150,8 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	}
 	defer db.Close()
 	var ver int
-	if err := db.Raw().QueryRow("PRAGMA user_version;").Scan(&ver); err != nil || ver != 4 {
-		t.Fatalf("expected user_version=4, got %d (err=%v)", ver, err)
+	if err := db.Raw().QueryRow("PRAGMA user_version;").Scan(&ver); err != nil || ver != SchemaVersion {
+		t.Fatalf("expected user_version=%d, got %d (err=%v)", SchemaVersion, ver, err)
 	}
 	leg, err := db.QuerySlowFastPairs(ctx, "legacy", "vec", "cuda", 5)
 	if err != nil || len(leg) != 1 || leg[0].Q1Feasibility != 0.5 || leg[0].Q2LatencyGain != 0.5 {

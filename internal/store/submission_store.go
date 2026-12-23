@@ -1,0 +1,337 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Submission states. An infra submission failed for a reason that is not the candidate's fault, so it
+// gives its submission slot back. A void one was refused after it was queued.
+const (
+	SubmissionQueued  = "queued"
+	SubmissionRunning = "running"
+	SubmissionDone    = "done"
+	SubmissionInfra   = "infra"
+	SubmissionVoid    = "void"
+)
+
+// PurposeConfirm marks the champion's confirmation run, which no budget can block.
+const PurposeConfirm = "confirm"
+
+// ErrBudgetExhausted reports that a campaign budget is used up.
+var ErrBudgetExhausted = errors.New("campaign budget exhausted")
+
+// CampaignContract holds what a campaign locks at its start. A nil budget is unlimited; 0 allows nothing.
+type CampaignContract struct {
+	CampaignID     string
+	ConfigJSON     string
+	BaselineSHA256 string
+	MaxSubmissions *int64
+	MaxGPUMillis   *int64
+	MaxWallMillis  *int64
+	StartedAt      string
+}
+
+// Submission mirrors a row in campaign_submissions.
+type Submission struct {
+	ID           string `json:"id"`
+	CampaignID   string `json:"campaign_id"`
+	Seq          int64  `json:"seq"`
+	DedupKey     string `json:"-"`
+	Attempt      int    `json:"attempt"`
+	Purpose      string `json:"purpose"`
+	ParentID     string `json:"parent_id,omitempty"`
+	ParentSHA256 string `json:"parent_sha256,omitempty"`
+	SourceSHA256 string `json:"source_sha256"`
+	SourceExt    string `json:"source_ext,omitempty"`
+	Family       string `json:"family,omitempty"`
+	Hypothesis   string `json:"hypothesis,omitempty"`
+	CasesJSON    string `json:"-"`
+	State        string `json:"state"`
+	WorkerJob    string `json:"worker_job,omitempty"`
+	Retryable    bool   `json:"retryable,omitempty"`
+	GPUMillis    int64  `json:"gpu_ms"`
+	ResultJSON   string `json:"-"`
+	Reason       string `json:"reason,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	StartedAt    string `json:"started_at,omitempty"`
+	FinishedAt   string `json:"finished_at,omitempty"`
+}
+
+// Terminal reports whether the submission can no longer change.
+func (s Submission) Terminal() bool {
+	return s.State != SubmissionQueued && s.State != SubmissionRunning
+}
+
+// CampaignUsage is what a campaign has spent so far. Confirmation runs count toward no budget.
+type CampaignUsage struct {
+	Submissions int64 `json:"submissions"`
+	GPUMillis   int64 `json:"gpu_ms"`
+	WallMillis  int64 `json:"wall_ms"`
+}
+
+// SubmissionOutcome is what an evaluation reports back to the ledger.
+type SubmissionOutcome struct {
+	State      string // SubmissionDone, SubmissionInfra or SubmissionVoid
+	Retryable  bool   // the same source may be submitted again, for example after a NOISY verdict
+	GPUMillis  int64
+	ResultJSON string
+	Reason     string
+}
+
+const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
+	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, gpu_ms, result_json, reason,
+	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
+
+func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
+	var s Submission
+	var retryable int
+	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
+		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
+	s.Retryable = retryable == 1
+	return s, err
+}
+
+// CreateCampaignContract locks the contract of an existing campaign. A second call for the same campaign fails.
+func (d *DB) CreateCampaignContract(ctx context.Context, c CampaignContract) error {
+	if c.CampaignID == "" || c.BaselineSHA256 == "" {
+		return errors.New("campaign contract needs a campaign id and a baseline hash")
+	}
+	if c.ConfigJSON == "" {
+		c.ConfigJSON = "{}"
+	}
+	if c.StartedAt == "" {
+		c.StartedAt = nowUTC()
+	}
+	return d.WithTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO campaign_contracts (campaign_id, config_json, baseline_sha256, max_submissions, max_gpu_ms, max_wall_ms, started_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			c.CampaignID, c.ConfigJSON, c.BaselineSHA256, c.MaxSubmissions, c.MaxGPUMillis, c.MaxWallMillis, c.StartedAt)
+		return err
+	})
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func getContract(ctx context.Context, q rowQuerier, campaignID string) (CampaignContract, error) {
+	var c CampaignContract
+	err := q.QueryRowContext(ctx, `
+		SELECT campaign_id, config_json, baseline_sha256, max_submissions, max_gpu_ms, max_wall_ms, started_at
+		FROM campaign_contracts WHERE campaign_id = ?`, campaignID).
+		Scan(&c.CampaignID, &c.ConfigJSON, &c.BaselineSHA256, &c.MaxSubmissions, &c.MaxGPUMillis, &c.MaxWallMillis, &c.StartedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, fmt.Errorf("campaign %q has no contract: start it first", campaignID)
+	}
+	return c, err
+}
+
+// GetCampaignContract returns the contract locked at the campaign's start.
+func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (CampaignContract, error) {
+	return getContract(ctx, d.sql, campaignID)
+}
+
+func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
+	var u CampaignUsage
+	err := q.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(state NOT IN ('infra', 'void')), 0), COALESCE(SUM(gpu_ms), 0)
+		FROM campaign_submissions WHERE campaign_id = ? AND purpose <> 'confirm'`, c.CampaignID).
+		Scan(&u.Submissions, &u.GPUMillis)
+	if err != nil {
+		return u, err
+	}
+	start, err := time.Parse(time.RFC3339Nano, c.StartedAt)
+	if err != nil {
+		return u, fmt.Errorf("campaign start time: %w", err)
+	}
+	u.WallMillis = time.Since(start).Milliseconds()
+	return u, nil
+}
+
+// GetCampaignUsage returns what the campaign has spent.
+func (d *DB) GetCampaignUsage(ctx context.Context, campaignID string) (CampaignUsage, error) {
+	c, err := d.GetCampaignContract(ctx, campaignID)
+	if err != nil {
+		return CampaignUsage{}, err
+	}
+	return getUsage(ctx, d.sql, c)
+}
+
+// checkTimeBudgets covers the budgets that running work consumes.
+func checkTimeBudgets(c CampaignContract, u CampaignUsage) error {
+	if c.MaxGPUMillis != nil && u.GPUMillis >= *c.MaxGPUMillis {
+		return fmt.Errorf("%w: GPU time %d ms of %d ms used", ErrBudgetExhausted, u.GPUMillis, *c.MaxGPUMillis)
+	}
+	if c.MaxWallMillis != nil && u.WallMillis >= *c.MaxWallMillis {
+		return fmt.Errorf("%w: wall clock %d ms of %d ms used", ErrBudgetExhausted, u.WallMillis, *c.MaxWallMillis)
+	}
+	return nil
+}
+
+// ReserveSubmission queues s and charges its submission slot in one transaction. When the same work is
+// already in the ledger and cannot be repeated, it returns that row and created=false.
+func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submission, created bool, err error) {
+	if s.CampaignID == "" || s.DedupKey == "" || s.SourceSHA256 == "" {
+		return out, false, errors.New("submission needs a campaign, a dedup key and a source hash")
+	}
+	if s.CasesJSON == "" {
+		s.CasesJSON = "[]"
+	}
+	err = d.WithTx(ctx, func(conn *sql.Conn) error {
+		c, err := getContract(ctx, conn, s.CampaignID)
+		if err != nil {
+			return err
+		}
+		last, err := scanSubmission(conn.QueryRowContext(ctx, `SELECT `+submissionCols+`
+			FROM campaign_submissions WHERE campaign_id = ? AND dedup_key = ? ORDER BY attempt DESC LIMIT 1`, s.CampaignID, s.DedupKey))
+		switch {
+		case err == nil:
+			if !last.Terminal() || last.State == SubmissionDone && !last.Retryable {
+				out = last
+				return nil
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		var state string
+		if err := conn.QueryRowContext(ctx, `SELECT state FROM campaigns WHERE id = ?`, s.CampaignID).Scan(&state); err != nil {
+			return err
+		}
+		if state != "active" {
+			return fmt.Errorf("campaign %q is %s", s.CampaignID, state)
+		}
+		if s.Purpose != PurposeConfirm {
+			u, err := getUsage(ctx, conn, c)
+			if err != nil {
+				return err
+			}
+			if c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
+				return fmt.Errorf("%w: %d of %d submissions used", ErrBudgetExhausted, u.Submissions, *c.MaxSubmissions)
+			}
+			if err := checkTimeBudgets(c, u); err != nil {
+				return err
+			}
+		}
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM campaign_submissions WHERE campaign_id = ?`, s.CampaignID).Scan(&s.Seq); err != nil {
+			return err
+		}
+		s.Attempt = last.Attempt + 1
+		s.ID = fmt.Sprintf("%s-s%04d", s.CampaignID, s.Seq)
+		s.State = SubmissionQueued
+		s.CreatedAt = nowUTC()
+		s.ResultJSON = "{}"
+		_, err = conn.ExecContext(ctx, `
+			INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
+				source_sha256, source_ext, family, hypothesis, cases_json, state, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			s.ID, s.CampaignID, s.Seq, s.DedupKey, s.Attempt, s.Purpose, s.ParentID, s.ParentSHA256,
+			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, s.CasesJSON, s.State, s.CreatedAt)
+		out, created = s, err == nil
+		return err
+	})
+	return out, created, err
+}
+
+// ClaimNextSubmission hands the oldest queued submission to a worker job. A submission that no longer fits
+// the time budgets becomes void instead. ok is false when the queue is empty.
+func (d *DB) ClaimNextSubmission(ctx context.Context, campaignID, workerJob string) (s Submission, ok bool, err error) {
+	err = d.WithTx(ctx, func(conn *sql.Conn) error {
+		c, err := getContract(ctx, conn, campaignID)
+		if err != nil {
+			return err
+		}
+		for {
+			s, err = scanSubmission(conn.QueryRowContext(ctx, `SELECT `+submissionCols+`
+				FROM campaign_submissions WHERE campaign_id = ? AND state = 'queued' ORDER BY seq LIMIT 1`, campaignID))
+			if errors.Is(err, sql.ErrNoRows) {
+				s = Submission{}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			now := nowUTC()
+			if s.Purpose != PurposeConfirm {
+				u, err := getUsage(ctx, conn, c)
+				if err != nil {
+					return err
+				}
+				if budgetErr := checkTimeBudgets(c, u); budgetErr != nil {
+					if _, err := conn.ExecContext(ctx, `UPDATE campaign_submissions SET state = 'void', reason = ?, finished_at = ? WHERE id = ?`,
+						budgetErr.Error(), now, s.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			s.State, s.WorkerJob, s.StartedAt = SubmissionRunning, workerJob, now
+			_, err = conn.ExecContext(ctx, `UPDATE campaign_submissions SET state = 'running', worker_job = ?, started_at = ? WHERE id = ?`,
+				workerJob, now, s.ID)
+			ok = err == nil
+			return err
+		}
+	})
+	return s, ok, err
+}
+
+// FinishSubmission records the outcome of a submission once. It returns false when the row was already
+// terminal, so a late or repeated report changes nothing.
+func (d *DB) FinishSubmission(ctx context.Context, id string, o SubmissionOutcome) (bool, error) {
+	if o.State != SubmissionDone && o.State != SubmissionInfra && o.State != SubmissionVoid {
+		return false, fmt.Errorf("invalid terminal submission state %q", o.State)
+	}
+	if o.State != SubmissionDone && o.Reason == "" {
+		return false, fmt.Errorf("submission %s: a %s outcome needs a reason", id, o.State)
+	}
+	if o.ResultJSON == "" {
+		o.ResultJSON = "{}"
+	}
+	changed := false
+	err := d.WithTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE campaign_submissions SET state = ?, retryable = ?, gpu_ms = ?, result_json = ?, reason = ?, finished_at = ?
+			WHERE id = ? AND state IN ('queued', 'running')`,
+			o.State, boolToInt(o.Retryable), o.GPUMillis, o.ResultJSON, o.Reason, nowUTC(), id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		changed = n == 1
+		return err
+	})
+	return changed, err
+}
+
+// GetSubmission returns one submission.
+func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
+	s, err := scanSubmission(d.sql.QueryRowContext(ctx, `SELECT `+submissionCols+` FROM campaign_submissions WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return s, fmt.Errorf("submission %q not found", id)
+	}
+	return s, err
+}
+
+// ListSubmissions returns the campaign's submissions in submission order, optionally in one state only.
+func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]Submission, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+submissionCols+`
+		FROM campaign_submissions WHERE campaign_id = ? AND (? = '' OR state = ?) ORDER BY seq`, campaignID, state, state)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Submission
+	for rows.Next() {
+		s, err := scanSubmission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}

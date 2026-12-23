@@ -278,7 +278,8 @@ func Start(attemptDir string) (StatusResult, error) {
 		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
 			return StatusResult{}, err
 		}
-		_ = cmd.Process.Release()
+		// Reap the child: a killed job left as a zombie would still look alive to Status.
+		go func() { _ = cmd.Wait() }()
 		return StatusResult{State: "RUNNING", PID: pid}, nil
 	}
 

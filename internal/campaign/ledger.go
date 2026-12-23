@@ -1,0 +1,465 @@
+package campaign
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// Submission purposes an agent may ask for. store.PurposeConfirm is reserved for the engine.
+const (
+	PurposeQuick  = "quick"  // short measurement against the parent and the baseline
+	PurposeScore  = "score"  // the full funnel; the only purpose that can move the champion
+	PurposeAblate = "ablate" // timing of a deliberately incomplete kernel; never a candidate
+)
+
+// ErrTampered reports that a file locked at the campaign's start, or a stored source copy, has changed.
+var ErrTampered = errors.New("sealed file changed")
+
+// campaignIDPattern keeps the ID usable as a directory name, a job ID and a submission ID prefix.
+var campaignIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// Budget limits a campaign. A nil field is unlimited; 0 allows nothing.
+type Budget struct {
+	MaxSubmissions *int64 `json:"max_submissions,omitempty"`
+	MaxGPUSeconds  *int64 `json:"max_gpu_seconds,omitempty"`
+	MaxWallSeconds *int64 `json:"max_wall_seconds,omitempty"`
+}
+
+// StartOptions describes a new externally driven campaign.
+type StartOptions struct {
+	ID           string
+	Dir          string // campaign directory: source copies and the worker queue
+	BaselinePath string
+	ConfigJSON   string   // locked evaluation settings; workers read them back from the ledger
+	SealFiles    []string // absolute paths of the adapter, harness and checker files
+	Budget       Budget
+}
+
+// Ledger is the durable state of one externally driven campaign. Any process may open it at any time.
+type Ledger struct {
+	DB  *store.DB
+	ID  string
+	Dir string
+	// WorkerCmd starts a process that calls RunWorker for this campaign. It outlives the submitter.
+	// The worker reads its job ID from the last argument, which Pump appends.
+	WorkerCmd []string
+}
+
+func millis(sec *int64) *int64 {
+	if sec == nil {
+		return nil
+	}
+	ms := *sec * 1000
+	return &ms
+}
+
+// StartLedger creates the campaign, stores the baseline copy and pins every judge file.
+func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, error) {
+	if !campaignIDPattern.MatchString(o.ID) {
+		return nil, fmt.Errorf("campaign id %q must be 1-64 letters, digits, '-' or '_'", o.ID)
+	}
+	if len(o.SealFiles) == 0 {
+		return nil, errors.New("a campaign needs at least one adapter file to seal")
+	}
+	for _, b := range []*int64{o.Budget.MaxSubmissions, o.Budget.MaxGPUSeconds, o.Budget.MaxWallSeconds} {
+		if b != nil && *b < 0 {
+			return nil, fmt.Errorf("a budget cannot be negative (%d)", *b)
+		}
+	}
+	dir, err := filepath.Abs(o.Dir)
+	if err != nil {
+		return nil, err
+	}
+	l := &Ledger{DB: db, ID: o.ID, Dir: dir}
+	sha, ext, err := l.putSource(o.BaselinePath)
+	if err != nil {
+		return nil, fmt.Errorf("store baseline: %w", err)
+	}
+	sealed := append(slices.Clone(o.SealFiles), l.SourcePath(sha, ext))
+	rels := make([]string, 0, len(sealed))
+	for _, f := range sealed {
+		if !filepath.IsAbs(f) {
+			return nil, fmt.Errorf("sealed file %q must be an absolute path", f)
+		}
+		rels = append(rels, strings.TrimPrefix(filepath.Clean(f), "/"))
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: o.ID, State: "active"}); err != nil {
+		return nil, fmt.Errorf("create campaign %q (does it already exist?): %w", o.ID, err)
+	}
+	if _, err := db.RecordSealedManifest(ctx, o.ID, "/", rels); err != nil {
+		return nil, err
+	}
+	// The contract row makes the campaign usable, so it is written last.
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: o.ID, ConfigJSON: o.ConfigJSON, BaselineSHA256: sha,
+		MaxSubmissions: o.Budget.MaxSubmissions, MaxGPUMillis: millis(o.Budget.MaxGPUSeconds), MaxWallMillis: millis(o.Budget.MaxWallSeconds),
+	}); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// OpenLedger attaches to a campaign that StartLedger created.
+func OpenLedger(ctx context.Context, db *store.DB, dir, id string) (*Ledger, store.CampaignContract, error) {
+	c, err := db.GetCampaignContract(ctx, id)
+	if err != nil {
+		return nil, c, err
+	}
+	abs, err := filepath.Abs(dir)
+	return &Ledger{DB: db, ID: id, Dir: abs}, c, err
+}
+
+func sourceHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// SourcePath is where the ledger keeps its read-only copy of a source.
+func (l *Ledger) SourcePath(sha, ext string) string {
+	return filepath.Join(l.Dir, "sources", sha+ext)
+}
+
+// putSource copies path into the content-addressed source store and returns its hash and extension.
+func (l *Ledger) putSource(path string) (sha, ext string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	if len(b) == 0 {
+		return "", "", fmt.Errorf("%s is empty", path)
+	}
+	sha, ext = sourceHash(b), filepath.Ext(path)
+	dst := l.SourcePath(sha, ext)
+	if old, err := os.ReadFile(dst); err == nil {
+		if sourceHash(old) != sha {
+			return "", "", fmt.Errorf("%w: %s", ErrTampered, dst)
+		}
+		return sha, ext, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".source-*")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return "", "", err
+	}
+	if err := tmp.Chmod(0o444); err != nil {
+		_ = tmp.Close()
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", err
+	}
+	return sha, ext, os.Rename(tmp.Name(), dst)
+}
+
+// VerifySealed fails with ErrTampered, naming the files, when a judge file, the baseline, or the source or
+// parent copy of a given submission differs from what the ledger recorded.
+func (l *Ledger) VerifySealed(ctx context.Context, sources ...store.Submission) error {
+	bad, err := l.DB.VerifySealedManifests(ctx, l.ID, "/")
+	if err != nil && len(bad) == 0 {
+		return err
+	}
+	for i := range bad {
+		bad[i] = "/" + bad[i]
+	}
+	check := func(sha, ext string) {
+		p := l.SourcePath(sha, ext)
+		if b, err := os.ReadFile(p); err != nil {
+			bad = append(bad, fmt.Sprintf("%s: unreadable (%v)", p, err))
+		} else if sourceHash(b) != sha {
+			bad = append(bad, p+": sha256 mismatch")
+		}
+	}
+	for _, s := range sources {
+		check(s.SourceSHA256, s.SourceExt)
+		if s.ParentSHA256 != "" {
+			check(s.ParentSHA256, s.SourceExt)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%w: %s", ErrTampered, strings.Join(bad, "; "))
+	}
+	return nil
+}
+
+// SubmitRequest is one piece of work for the campaign.
+type SubmitRequest struct {
+	Path       string
+	Purpose    string
+	ParentID   string
+	ParentSHA  string
+	Family     string
+	Hypothesis string
+	Cases      []int
+}
+
+// Submit copies the source, charges the budget, queues the work and makes sure a worker runs. Work that
+// is already in the ledger returns the existing submission and created=false.
+func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submission, created bool, err error) {
+	switch r.Purpose {
+	case PurposeQuick, PurposeScore, PurposeAblate, store.PurposeConfirm:
+	default:
+		return s, false, fmt.Errorf("purpose %q must be quick, score or ablate", r.Purpose)
+	}
+	if err := l.VerifySealed(ctx); err != nil {
+		return s, false, err
+	}
+	sha, ext, err := l.putSource(r.Path)
+	if err != nil {
+		return s, false, fmt.Errorf("store candidate: %w", err)
+	}
+	if r.ParentSHA != "" {
+		if _, err := os.Stat(l.SourcePath(r.ParentSHA, ext)); err != nil {
+			return s, false, fmt.Errorf("parent %s has no stored %q source in this campaign: %w", r.ParentSHA, ext, err)
+		}
+	}
+	cases := slices.Clone(r.Cases)
+	slices.Sort(cases)
+	cases = slices.Compact(cases)
+	cj, err := json.Marshal(cases)
+	if err != nil {
+		return s, false, err
+	}
+	s, created, err = l.DB.ReserveSubmission(ctx, store.Submission{
+		CampaignID: l.ID, DedupKey: strings.Join([]string{r.Purpose, sha, r.ParentSHA, string(cj)}, "|"),
+		Purpose: r.Purpose, ParentID: r.ParentID, ParentSHA256: r.ParentSHA, SourceSHA256: sha, SourceExt: ext,
+		Family: r.Family, Hypothesis: r.Hypothesis, CasesJSON: string(cj),
+	})
+	if err != nil {
+		return s, false, err
+	}
+	return s, created, l.Pump(ctx)
+}
+
+func (l *Ledger) queue() (*queue.Queue, error) {
+	return queue.Open(filepath.Join(l.Dir, "queue"))
+}
+
+// Pump settles submissions whose worker died and starts a worker when work is waiting. Every ledger call
+// from a client runs it, because no daemon does.
+func (l *Ledger) Pump(ctx context.Context) error {
+	q, err := l.queue()
+	if err != nil {
+		return err
+	}
+	// Read the running submissions before the job list. In the other order, a worker that another client
+	// starts in between would look unknown, and its live submission would be settled as dead.
+	running, err := l.DB.ListSubmissions(ctx, l.ID, store.SubmissionRunning)
+	if err != nil {
+		return err
+	}
+	st, err := q.Tick()
+	if err != nil {
+		return err
+	}
+	jobs := make(map[string]queue.Job, len(st.Jobs))
+	for _, j := range st.Jobs {
+		jobs[j.ID] = j
+	}
+	for _, s := range running {
+		j, known := jobs[s.WorkerJob]
+		if known && (j.State == queue.StateRunning || j.State == queue.StateQueued) {
+			continue
+		}
+		reason := fmt.Sprintf("worker %s ended before it reported a result", s.WorkerJob)
+		if tail := logTail(j.AttemptDir); tail != "" {
+			reason += ": " + tail
+		}
+		if _, err := l.DB.FinishSubmission(ctx, s.ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason, GPUMillis: spentSince(s)}); err != nil {
+			return err
+		}
+	}
+	waiting, err := l.DB.ListSubmissions(ctx, l.ID, store.SubmissionQueued)
+	if err != nil || len(waiting) == 0 || st.RunningCount+st.QueuedCount > 0 {
+		return err
+	}
+	if len(l.WorkerCmd) == 0 {
+		return errors.New("campaign ledger has no worker command")
+	}
+	// The job ID names the oldest waiting submission, so two clients that pump at once ask for the same
+	// job and the queue refuses the second.
+	jobID := fmt.Sprintf("%s-w%d", waiting[0].ID, len(st.Jobs)+1)
+	if _, err := q.Enqueue(queue.EnqueueRequest{ID: jobID, Command: append(slices.Clone(l.WorkerCmd), jobID)}); err != nil {
+		if now, serr := q.Status(); serr == nil && slices.ContainsFunc(now.Jobs, func(j queue.Job) bool { return j.ID == jobID }) {
+			return nil
+		}
+		return err
+	}
+	_, err = q.Tick()
+	return err
+}
+
+// spentSince estimates the GPU time of a submission whose worker never reported it.
+func spentSince(s store.Submission) int64 {
+	t, err := time.Parse(time.RFC3339Nano, s.StartedAt)
+	if err != nil {
+		return 0
+	}
+	return time.Since(t).Milliseconds()
+}
+
+func logTail(attemptDir string) string {
+	if attemptDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(attemptDir, "job.log"))
+	if err != nil {
+		return ""
+	}
+	const keep = 600
+	return strings.TrimSpace(string(b[max(0, len(b)-keep):]))
+}
+
+// Wait returns the submission once it is terminal or wait has passed, whichever comes first.
+func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store.Submission, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		if err := l.Pump(ctx); err != nil {
+			return store.Submission{}, err
+		}
+		s, err := l.DB.GetSubmission(ctx, id)
+		if err != nil {
+			return s, err
+		}
+		if s.CampaignID != l.ID {
+			return store.Submission{}, fmt.Errorf("submission %q belongs to another campaign", id)
+		}
+		if s.Terminal() || !time.Now().Before(deadline) {
+			return s, nil
+		}
+		select {
+		case <-ctx.Done():
+			return s, ctx.Err()
+		case <-time.After(min(200*time.Millisecond, time.Until(deadline))):
+		}
+	}
+}
+
+// Stop kills the running worker and voids everything still waiting.
+func (l *Ledger) Stop(ctx context.Context, reason string) error {
+	open, err := l.DB.ListSubmissions(ctx, l.ID, "")
+	if err != nil {
+		return err
+	}
+	for _, s := range open {
+		if s.State == store.SubmissionQueued {
+			if _, err := l.DB.FinishSubmission(ctx, s.ID, store.SubmissionOutcome{State: store.SubmissionVoid, Reason: reason}); err != nil {
+				return err
+			}
+		}
+	}
+	q, err := l.queue()
+	if err != nil {
+		return err
+	}
+	st, err := q.Tick()
+	if err != nil {
+		return err
+	}
+	for _, j := range st.Jobs {
+		if j.State == queue.StateRunning || j.State == queue.StateQueued {
+			if err := q.Kill(j.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return l.Pump(ctx)
+}
+
+// EvalFunc evaluates one submission from the ledger's copy of its source. An error means the environment
+// failed; everything the candidate did wrong belongs in the outcome.
+type EvalFunc func(ctx context.Context, s store.Submission, sourcePath string) (store.SubmissionOutcome, error)
+
+// RunWorker evaluates waiting submissions in order until none is left. It checks the seal before and after
+// each evaluation, and stops an evaluation that outlives the campaign's time budgets.
+func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) error {
+	c, err := l.DB.GetCampaignContract(ctx, l.ID)
+	if err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		s, ok, err := l.DB.ClaimNextSubmission(ctx, l.ID, jobID)
+		if err != nil || !ok {
+			return err
+		}
+		out, err := l.evalOne(ctx, c, s, eval)
+		if err != nil {
+			return err
+		}
+		if _, err := l.DB.FinishSubmission(ctx, s.ID, out); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.Submission, eval EvalFunc) (store.SubmissionOutcome, error) {
+	if err := l.VerifySealed(ctx, s); err != nil {
+		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: err.Error()}, nil
+	}
+	limit, bounded, err := l.timeLeft(ctx, c, s)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	runCtx := ctx
+	if bounded {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
+	start := time.Now()
+	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
+	if out.GPUMillis == 0 {
+		out.GPUMillis = time.Since(start).Milliseconds()
+	}
+	switch sealErr := l.VerifySealed(ctx, s); {
+	case sealErr != nil:
+		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: sealErr.Error(), GPUMillis: out.GPUMillis}, nil
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: "stopped: the campaign's time budget ran out during this evaluation", GPUMillis: out.GPUMillis}, nil
+	case evalErr != nil:
+		return store.SubmissionOutcome{State: store.SubmissionInfra, Reason: evalErr.Error(), GPUMillis: out.GPUMillis}, nil
+	case out.State == "":
+		out.State = store.SubmissionDone
+	}
+	return out, nil
+}
+
+// timeLeft is how long this submission may run. Confirmation runs have no limit.
+func (l *Ledger) timeLeft(ctx context.Context, c store.CampaignContract, s store.Submission) (time.Duration, bool, error) {
+	if s.Purpose == store.PurposeConfirm || c.MaxGPUMillis == nil && c.MaxWallMillis == nil {
+		return 0, false, nil
+	}
+	u, err := l.DB.GetCampaignUsage(ctx, l.ID)
+	if err != nil {
+		return 0, false, err
+	}
+	left := int64(1) << 53
+	if c.MaxGPUMillis != nil {
+		left = min(left, *c.MaxGPUMillis-u.GPUMillis)
+	}
+	if c.MaxWallMillis != nil {
+		left = min(left, *c.MaxWallMillis-u.WallMillis)
+	}
+	// The cap keeps the conversion to nanoseconds from overflowing.
+	return time.Duration(min(left, int64(365*24*time.Hour/time.Millisecond))) * time.Millisecond, true, nil
+}

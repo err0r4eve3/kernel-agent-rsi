@@ -372,3 +372,44 @@ CREATE INDEX IF NOT EXISTS idx_probe_events_lookup ON probe_events(probe_id, cre
 CREATE INDEX IF NOT EXISTS idx_probe_events_kind ON probe_events(kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_state ON scheduler_jobs(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_campaign ON scheduler_jobs(campaign_id, updated_at DESC);
+
+-- SCHEMA_VERSION = 5 additions: the locked contract and the submission ledger of a campaign that an
+-- external agent drives. A NULL budget means unlimited; 0 means nothing may be spent.
+CREATE TABLE IF NOT EXISTS campaign_contracts (
+    campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    baseline_sha256 TEXT NOT NULL,
+    max_submissions INTEGER CHECK (max_submissions >= 0),
+    max_gpu_ms INTEGER CHECK (max_gpu_ms >= 0),
+    max_wall_ms INTEGER CHECK (max_wall_ms >= 0),
+    started_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS campaign_submissions (
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL REFERENCES campaign_contracts(campaign_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    dedup_key TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    purpose TEXT NOT NULL CHECK (purpose IN ('quick', 'score', 'ablate', 'confirm')),
+    parent_id TEXT NOT NULL DEFAULT '',
+    parent_sha256 TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL,
+    source_ext TEXT NOT NULL DEFAULT '',
+    family TEXT NOT NULL DEFAULT '',
+    hypothesis TEXT NOT NULL DEFAULT '',
+    cases_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'infra', 'void')),
+    worker_job TEXT NOT NULL DEFAULT '',
+    retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
+    gpu_ms INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (campaign_id, seq),
+    UNIQUE (campaign_id, dedup_key, attempt)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_campaign_submissions_state ON campaign_submissions(campaign_id, state, seq);

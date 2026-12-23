@@ -277,6 +277,31 @@ func (q *Queue) Cancel(jobID string) error {
 	})
 }
 
+// Kill stops a queued or running local job and marks it CANCELED, so the next Tick can start another job.
+func (q *Queue) Kill(jobID string) error {
+	return q.withLock(func(jobs *[]Job) error {
+		for i := range *jobs {
+			j := &(*jobs)[i]
+			if j.ID != jobID {
+				continue
+			}
+			switch j.State {
+			case StateRunning:
+				if err := runner.Kill(j.AttemptDir); err != nil {
+					return fmt.Errorf("kill job %q: %w", jobID, err)
+				}
+			case StateQueued:
+			default:
+				return fmt.Errorf("job %q is already in terminal state %s", jobID, j.State)
+			}
+			j.State = StateCanceled
+			j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			return nil
+		}
+		return fmt.Errorf("job %q not found", jobID)
+	})
+}
+
 func buildStatus(jobs []Job) StatusReport {
 	rep := StatusReport{Jobs: make([]Job, len(jobs))}
 	copy(rep.Jobs, jobs)

@@ -37,12 +37,17 @@ type Server struct {
 	// Focused offers only the tools that an agent needs inside a campaign. The others can judge a kernel
 	// outside the ledger, so they are refused as well as unlisted.
 	Focused bool
+	// NoFinish leaves out campaign_finish, because the launcher closes the campaign when the budget is used up.
+	NoFinish bool
 }
 
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
 var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze"}
 
 func (s *Server) offers(name string) bool {
+	if s.NoFinish && name == "campaign_finish" {
+		return false
+	}
 	return !s.Focused || strings.HasPrefix(name, "campaign_") || slices.Contains(focusedTools, name)
 }
 
@@ -180,6 +185,9 @@ func wrapToolResult(data any, isError bool) map[string]any {
 }
 
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
+	if s.NoFinish && name == "campaign_finish" {
+		return wrapToolResult(map[string]any{"error": "the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session"}, true)
+	}
 	if !s.offers(name) {
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name)}, true)
 	}

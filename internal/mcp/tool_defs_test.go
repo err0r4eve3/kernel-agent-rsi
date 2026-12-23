@@ -97,3 +97,36 @@ func TestSharedToolsAdvertiseAndAcceptPath(t *testing.T) {
 		t.Errorf("read_hashlines by path failed: %v", res)
 	}
 }
+
+// Whatever a tool set lists it also serves, and the rest is refused.
+func TestToolSetsListWhatTheyServe(t *testing.T) {
+	all := newRootedServer(t, t.TempDir())
+	names := func(s *Server) map[string]bool {
+		out := map[string]bool{}
+		for _, d := range s.toolDefs() {
+			out[d["name"].(string)] = true
+		}
+		return out
+	}
+	everything := names(all)
+	focused, launched := *all, *all
+	focused.Focused = true
+	launched.Focused, launched.NoFinish = true, true
+	for _, c := range []struct {
+		s    *Server
+		want int
+	}{{all, 5 + len(callableTools(t))}, {&focused, 5 + len(focusedTools)}, {&launched, 4 + len(focusedTools)}} {
+		listed := names(c.s)
+		if len(listed) != c.want {
+			t.Errorf("listed %d tools, want %d: %v", len(listed), c.want, listed)
+		}
+		for name := range everything {
+			if refused := !c.s.offers(name); refused == listed[name] {
+				t.Errorf("tool %s: listed=%v refused=%v", name, listed[name], refused)
+			}
+		}
+	}
+	if res := launched.callTool("campaign_finish", nil); res["isError"] != true {
+		t.Errorf("an agent under the launcher can close the campaign: %v", res)
+	}
+}

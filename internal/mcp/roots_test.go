@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -21,6 +23,7 @@ func resultText(res map[string]any) string {
 var nonPathArgs = map[string]bool{
 	"arch":             true,
 	"backend":          true,
+	"campaign":         true,
 	"candidate_stderr": true,
 	"case":             true,
 	"category":         true,
@@ -44,9 +47,11 @@ var nonPathArgs = map[string]bool{
 	"notes":            true,
 	"oracle_version":   true,
 	"output":           true,
+	"parent":           true,
 	"parent_id":        true,
 	"profile_id":       true,
 	"profile_summary":  true,
+	"purpose":          true,
 	"query":            true,
 	"raw_evidence":     true,
 	"scope":            true,
@@ -56,6 +61,7 @@ var nonPathArgs = map[string]bool{
 	"status":           true,
 	"stderr":           true,
 	"strategy":         true,
+	"submission":       true,
 	"summary":          true,
 	"symbol":           true,
 	"timing_mode":      true,
@@ -69,6 +75,15 @@ func isPathArg(arg string, schema any) bool {
 	return m["type"] == "string" && !nonPathArgs[arg]
 }
 
+// okCampaigns accepts every call, so a path that reaches it was not confined.
+type okCampaigns struct{}
+
+func (okCampaigns) Start(context.Context, tools.CampaignStartArgs) (any, error)   { return "ok", nil }
+func (okCampaigns) Next(context.Context, tools.CampaignNextArgs) (any, error)     { return "ok", nil }
+func (okCampaigns) Submit(context.Context, tools.CampaignSubmitArgs) (any, error) { return "ok", nil }
+func (okCampaigns) Result(context.Context, tools.CampaignResultArgs) (any, error) { return "ok", nil }
+func (okCampaigns) Finish(context.Context, tools.CampaignFinishArgs) (any, error) { return "ok", nil }
+
 func newRootedServer(t *testing.T, root string) *Server {
 	t.Helper()
 	vc, err := verify.NewClient("")
@@ -81,7 +96,7 @@ func newRootedServer(t *testing.T, root string) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return &Server{Verifier: vc, Memory: st, Adapter: &adapter.Runner{BridgeCmd: []string{"false"}}, Roots: []string{root}}
+	return &Server{Verifier: vc, Memory: st, Adapter: &adapter.Runner{BridgeCmd: []string{"false"}}, Roots: []string{root}, Campaigns: okCampaigns{}}
 }
 
 // Every path argument in a published schema must be confined to the allowed roots, for a plain
@@ -122,6 +137,9 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 			for _, p := range bad {
 				args := map[string]any{"cases": []any{}, "backend": "mcprofiler",
 					"features": [][]float64{{1}, {2}}, "latencies": [][]float64{{1, 2}, {2, 1}}}
+				if strings.HasPrefix(name, "campaign_") { // these refuse unknown arguments
+					args = map[string]any{}
+				}
 				for other, otherSchema := range props {
 					if isPathArg(other, otherSchema) {
 						args[other] = filepath.Join(root, "ok.json")
@@ -136,7 +154,7 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 			}
 		}
 	}
-	if checked < 14 {
+	if checked < 20 {
 		t.Errorf("checked only %d path arguments", checked)
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 1 {

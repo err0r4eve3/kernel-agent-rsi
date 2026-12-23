@@ -190,9 +190,12 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|result|finish|worker")
+		return errors.New("usage: campaign start|next|submit|result|finish|run|worker")
 	}
 	sub := args[0]
+	if sub == "run" {
+		return cmdCampaignRun(args[1:])
+	}
 	fs := flag.NewFlagSet("campaign "+sub, flag.ExitOnError)
 	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	id := fs.String("campaign", "", "campaign ID (default: the only active one)")
@@ -285,7 +288,7 @@ func cmdCampaign(args []string) error {
 			return nil, s.Worker(ctx, fs.Arg(0), fs.Arg(1))
 		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|worker)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|run|worker)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

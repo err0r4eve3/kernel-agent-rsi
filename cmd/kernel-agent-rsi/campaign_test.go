@@ -410,3 +410,77 @@ func TestCampaignStartNeedsARealAdapter(t *testing.T) {
 		t.Fatalf("no cases: %v", err)
 	}
 }
+
+// fakeAgent works like a coding agent that dies: it submits one kernel per session, and the first session
+// kills its own process group while the evaluation runs.
+const fakeAgent = `#!/bin/sh
+case "$1" in *"campaign_next"*) ;; *) echo "no prompt" >&2; exit 9 ;; esac
+grep -q '"--no-finish"' "$2" || exit 8
+n=$(cat runs 2>/dev/null || echo 0); n=$((n+1)); echo $n > runs
+[ -n "$IDLE_AGENT" ] && { echo "nothing to say"; exit 1; }
+printf 'static const int latency_us = %d;\nint kernel_run(int a) {\n    int slow_bench = %d;\n    return a + latency_us;\n}\n' $((90 - 10 * n)) $n > k.c
+"$KARSI_BIN" campaign submit --root "$KARSI_ROOT" --campaign c1 --path k.c --parent root || exit 7
+echo '{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}'
+[ $n = 1 ] && kill -9 0
+exit 0
+`
+
+func TestLauncherContinuesAfterADeadSession(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-submissions", "2")
+	agent := f.write("agent.sh", fakeAgent)
+	ws := filepath.Join(f.dir, "ws")
+	launch := func() (search.CampaignReport, string, error) {
+		cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", ws, "--retry-delay", "1ms", "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
+		cmd.Env = append(cmd.Env, "KARSI_BIN="+f.bin, "KARSI_ROOT="+f.root)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		b, err := cmd.Output()
+		var rep search.CampaignReport
+		if len(b) > 0 {
+			if jerr := json.Unmarshal(b, &rep); jerr != nil {
+				t.Fatalf("report: %v\n%s", jerr, b)
+			}
+		}
+		return rep, stderr.String(), err
+	}
+	rep, stderr, err := launch()
+	if err != nil {
+		t.Fatalf("launcher: %v\n%s", err, stderr)
+	}
+	if rep.State != "closed" || rep.Champion == nil || rep.Champion.GainPct < 28 || rep.Budget.SubmissionsUsed != 2 {
+		t.Fatalf("report: %+v\n%s", rep, stderr)
+	}
+	b, err := os.ReadFile(filepath.Join(f.root, "c1", "sessions", "sessions.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []sessionRecord
+	for line := range strings.Lines(string(b)) {
+		var r sessionRecord
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		recs = append(recs, r)
+	}
+	if len(recs) != 2 || recs[0].ExitCode == 0 || recs[0].Submissions != 1 || recs[1].ExitCode != 0 || !strings.Contains(string(recs[1].Usage), "12") {
+		t.Fatalf("sessions: %s", b)
+	}
+}
+
+func TestLauncherStopsAnAgentThatDoesNothing(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-submissions", "2")
+	agent := f.write("agent.sh", fakeAgent)
+	cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", filepath.Join(f.dir, "ws"), "--retry-delay", "1ms", "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
+	cmd.Env = append(cmd.Env, "IDLE_AGENT=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "no submission in 2 sessions") {
+		t.Fatalf("idle agent: %v\n%s", err, out)
+	}
+	if log, _ := os.ReadFile(filepath.Join(f.root, "c1", "sessions", "002.log")); !strings.Contains(string(log), "nothing to say") {
+		t.Fatalf("the agent output is missing from the log: %q", log)
+	}
+}

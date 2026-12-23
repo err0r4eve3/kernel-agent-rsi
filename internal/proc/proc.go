@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"syscall"
 	"time"
@@ -32,6 +33,8 @@ type RunOptions struct {
 	GuardOrphans bool
 	// MaxOutputBytes caps each captured stream (0 = DefaultMaxOutputBytes).
 	MaxOutputBytes int
+	// Tee, when set, also receives both output streams as they arrive. Both write to it at the same time.
+	Tee io.Writer
 }
 
 // RunResult captures the completed subprocess outputs and exit status.
@@ -99,6 +102,9 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 	}
 	outBuf, errBuf := &tailBuffer{max: limit}, &tailBuffer{max: limit}
 	cmd.Stdout, cmd.Stderr = outBuf, errBuf
+	if opts.Tee != nil {
+		cmd.Stdout, cmd.Stderr = io.MultiWriter(outBuf, opts.Tee), io.MultiWriter(errBuf, opts.Tee)
+	}
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {

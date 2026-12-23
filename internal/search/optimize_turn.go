@@ -156,7 +156,9 @@ func (r *optimizeRun) compressDiag(rawTrace string) (string, []int) {
 	if r.cfg.Verifier == nil || rawTrace == "" {
 		return rawTrace, nil
 	}
-	if diag, derr := r.cfg.Verifier.ParseCompilerDiag(rawTrace, 8); derr == nil && diag.CompressedDigest != "" {
+	// Without a recognized compiler error the digest is only the first lines, which in a Python traceback
+	// is the call stack and not the exception.
+	if diag, derr := r.cfg.Verifier.ParseCompilerDiag(rawTrace, 8); derr == nil && diag.CompressedDigest != "" && len(diag.Errors) > 0 {
 		var lines []int
 		for _, e := range diag.Errors {
 			if e.Line > 0 {
@@ -165,16 +167,14 @@ func (r *optimizeRun) compressDiag(rawTrace string) (string, []int) {
 		}
 		return diag.CompressedDigest, lines
 	}
-	return rawTrace, nil
+	return clipMiddle(rawTrace, 2000), nil
 }
 
 func (r *optimizeRun) recordFailureDigest(msg string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// v0.10: keep enough of the diagnostic for the model to act on (was 3 x 200 bytes).
-	if len(msg) > 600 {
-		msg = msg[:600]
-	}
+	msg = clipMiddle(msg, 600)
 	r.failureDigests = append([]string{msg}, r.failureDigests...)
 	if len(r.failureDigests) > 5 {
 		r.failureDigests = r.failureDigests[:5]

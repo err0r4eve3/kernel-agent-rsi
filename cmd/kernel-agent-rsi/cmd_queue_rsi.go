@@ -207,6 +207,7 @@ func cmdMCP(args []string) error {
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
 	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
+	noFinish := fs.Bool("no-finish", false, "leave out campaign_finish; campaign run re-tests and closes the campaign itself")
 	roots := []string{"."}
 	fs.Func("allow-root", "extra directory that tool path arguments may read and write, besides the working directory (repeatable)", func(v string) error {
 		if v == "" {
@@ -245,6 +246,6 @@ func cmdMCP(args []string) error {
 		return err
 	}
 	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), Roots: roots,
-		Campaigns: campaigns, Focused: *toolSet == "campaign"}
+		Campaigns: campaigns, Focused: *toolSet == "campaign", NoFinish: *noFinish}
 	return srv.Serve(os.Stdin, os.Stdout)
 }

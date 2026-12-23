@@ -259,9 +259,22 @@ type FailedDirection struct {
 
 // SubmissionView is a submission as the agent sees it.
 type SubmissionView struct {
-	store.Submission
-	Cases  json.RawMessage `json:"cases,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
+	ID           string          `json:"id"`
+	Purpose      string          `json:"purpose"`
+	State        string          `json:"state"`
+	ParentID     string          `json:"parent_id,omitempty"`
+	SourceSHA256 string          `json:"source_sha256"`
+	Family       string          `json:"family,omitempty"`
+	Hypothesis   string          `json:"hypothesis,omitempty"`
+	Cases        json.RawMessage `json:"cases,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Reason       string          `json:"reason,omitempty"`
+	GPUMillis    int64           `json:"gpu_ms"`
+}
+
+func newSubmissionView(s store.Submission) SubmissionView {
+	return SubmissionView{ID: s.ID, Purpose: s.Purpose, State: s.State, ParentID: s.ParentID, SourceSHA256: s.SourceSHA256,
+		Family: s.Family, Hypothesis: s.Hypothesis, Reason: s.Reason, GPUMillis: s.GPUMillis}
 }
 
 // CampaignNextView is the reply of Start and Next.
@@ -450,7 +463,7 @@ func describeTensor(t adapter.WorkloadTensor) string {
 
 // summarizeSubmission keeps the verdict and the numbers of a finished submission.
 func summarizeSubmission(s store.Submission) SubmissionView {
-	v := SubmissionView{Submission: s}
+	v := newSubmissionView(s)
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)
@@ -467,7 +480,7 @@ func summarizeSubmission(s store.Submission) SubmissionView {
 }
 
 func viewSubmission(s store.Submission) SubmissionView {
-	v := SubmissionView{Submission: s}
+	v := newSubmissionView(s)
 	if s.CasesJSON != "" && s.CasesJSON != "[]" {
 		v.Cases = json.RawMessage(s.CasesJSON)
 	}
@@ -497,6 +510,8 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "Not judged and not charged; reason says why."
 	case budget.Exhausted:
 		out.NextStep = "The budget is used up. Call campaign_finish."
+	case s.Retryable && s.Purpose == campaign.PurposeScore:
+		out.NextStep = "The measurement was not conclusive. You may submit the same file once more, or go on with another change."
 	default:
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
 	}

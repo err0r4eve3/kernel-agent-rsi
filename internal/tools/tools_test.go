@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -190,5 +192,56 @@ func TestLowerTriangularImports(t *testing.T) {
 		if strings.Contains(imports, forbidden) {
 			t.Fatalf("L1 internal/tools must not import %s (imports: %s)", forbidden, imports)
 		}
+	}
+}
+
+func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	mem, err := memory.Open(filepath.Join(t.TempDir(), ".karsi-memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+
+	reg := NewBuiltinRegistry(BuiltinConfig{
+		Verifier:           vc,
+		Memory:             mem,
+		PublicHardwareDirs: []string{filepath.Join("..", "..", "hardware", "profiles")},
+	})
+
+	// Verified write without episode_id or raw_evidence must fail.
+	bad := reg.Dispatch(context.Background(), "hw_record", json.RawMessage(`{
+		"profile_id": "test-gpu",
+		"kind": "metric",
+		"key": "ceiling.copy_bandwidth_gbps",
+		"value": 800,
+		"unit": "GB/s",
+		"status": "verified"
+	}`))
+	if bad.OK {
+		t.Fatalf("expected verified hw_record without evidence to fail: %+v", bad)
+	}
+
+	// Providing raw_evidence auto-archives an L2 benchmark episode and succeeds.
+	good := reg.Dispatch(context.Background(), "hw_record", json.RawMessage(`{
+		"profile_id": "test-gpu",
+		"kind": "metric",
+		"key": "ceiling.copy_bandwidth_gbps",
+		"value": 842.5,
+		"unit": "GB/s",
+		"status": "verified",
+		"raw_evidence": "copy_bandwidth_gbps=842.5 GB/s"
+	}`))
+	if !good.OK || !strings.Contains(good.RawJSON, "842.5") {
+		t.Fatalf("expected hw_record with raw_evidence to succeed: %+v", good)
+	}
+
+	getRes := reg.Dispatch(context.Background(), "hw_get", json.RawMessage(`{"profile_id":"rx7900xtx-gfx1100"}`))
+	if !getRes.OK || !strings.Contains(getRes.RawJSON, "rx7900xtx-gfx1100") || !strings.Contains(getRes.RawJSON, "960") {
+		t.Fatalf("expected hw_get to load public seed rx7900xtx-gfx1100: %+v", getRes)
 	}
 }

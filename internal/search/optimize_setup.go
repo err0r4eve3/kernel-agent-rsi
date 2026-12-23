@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
@@ -51,13 +52,21 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		r.noveltyArchive = append(r.noveltyArchive, string(r.ctrlRaw))
 	}
 	r.initToolLoop()
+	r.resolveHardwareProfile(ctx)
 	r.computeHeadroom()
 	r.profileBaseline(ctx)
 	r.initLongHorizon(ctx)
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
 	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
-	r.staticPrefix = brief.BuildImmutablePrefixWithQuery(cfg.KBStore, archSummary(r.cfg.ArchSpec), r.cfg.ProfileSummary, kbQuery, r.headroomLines, 3200)
+	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(cfg.KBStore, brief.ImmutablePrefixOptions{
+		ArchSpecSummary:        archSummary(r.cfg.ArchSpec),
+		HardwareProfileSummary: r.hardwareSummary,
+		BaselineProfile:        r.cfg.ProfileSummary,
+		KBQuery:                kbQuery,
+		HeadroomLines:          r.headroomLines,
+		MaxBytes:               3200,
+	})
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
 	}
@@ -277,6 +286,62 @@ func (r *optimizeRun) initToolLoop() {
 			},
 		}
 	}
+}
+
+// resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
+// and public hardware/profiles/), merges verified metrics into ArchSpec, and caches a compact
+// summary for APC-stable ImmutablePrefix injection. Real SMI probing is skipped under noop/mock
+// monitors so zero-GPU tests never shell out unnecessarily.
+func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
+	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
+		return
+	}
+	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
+	var prof memory.HardwareProfile
+	var found bool
+	if strings.TrimSpace(r.cfg.HardwareProfileID) != "" {
+		prof, found, _ = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
+	} else {
+		mon := strings.ToLower(strings.TrimSpace(r.cfg.Monitor))
+		var fp memory.EnvFingerprint
+		if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
+			if snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
+				Backend:     mon,
+				DeviceIndex: r.defaultDev,
+			}); err == nil {
+				fp = memory.EnvFingerprint{
+					Hardware: memory.HardwareFingerprint{
+						Backend:     snap.Backend,
+						Vendor:      snap.Vendor,
+						DeviceName:  snap.DeviceName,
+						Arch:        snap.Arch,
+						DeviceCount: snap.DeviceCount,
+						VRAMBytes:   snap.VRAMBytes,
+						HostOS:      snap.HostOS,
+						IsWSL:       snap.IsWSL,
+					},
+					Toolchain: memory.ToolchainFingerprint{
+						DriverVersion:   snap.DriverVersion,
+						RuntimeVersion:  snap.RuntimeVersion,
+						Compiler:        snap.Compiler,
+						CompilerVersion: snap.CompilerVersion,
+						OffloadArch:     snap.OffloadArch,
+						KeyEnv:          snap.KeyEnv,
+					},
+				}
+			}
+		} else if r.cfg.ArchSpec != nil && strings.TrimSpace(r.cfg.ArchSpec.Name) != "" {
+			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name
+		}
+		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
+			prof, found, _ = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
+		}
+	}
+	if !found {
+		return
+	}
+	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+	r.hardwareSummary = prof.CompactSummary(1000)
 }
 
 // computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.

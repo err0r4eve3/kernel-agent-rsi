@@ -113,6 +113,8 @@ type OptimizeConfig struct {
 	RooflineRho             float64         `json:"roofline_rho,omitempty"`
 	IRFilePath              string          `json:"ir_file_path,omitempty"`
 	EnableProfileClustering bool            `json:"enable_profile_clustering,omitempty"`
+	HardwareProfileID       string          `json:"hardware_profile_id,omitempty"`
+	HardwareDir             string          `json:"hardware_dir,omitempty"`
 }
 
 // SlowLLMTelemetry tracks sample-efficiency and async overlap metrics for slow self-hosted LLMs.

@@ -208,6 +208,7 @@ func cmdKB(args []string) error {
 func cmdProbe(args []string) error {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	runHost := fs.Bool("host", true, "run host resource probe")
+	runEnv := fs.Bool("env", false, "run hardware/toolchain environment fingerprint probe")
 	minFreeMem := fs.Int("min-free-mem-mb", 0, "minimum free RAM threshold in MB")
 	maxRunProcs := fs.Int("max-runnable-procs", 0, "maximum runnable processes threshold")
 	gpuBackend := fs.String("gpu", "noop", "GPU probe backend: noop|mock|nvidia-smi|rocm-smi|mx-smi")
@@ -245,6 +246,17 @@ func cmdProbe(args []string) error {
 			return err
 		}
 		reg.Register(gp)
+	}
+	if *runEnv {
+		envBackend := *gpuBackend
+		if envBackend == "noop" {
+			envBackend = "auto"
+		}
+		reg.Register(probe.EnvProbe{Config: probe.EnvProbeConfig{
+			ID:          fmt.Sprintf("env-gpu-%d", *device),
+			Backend:     envBackend,
+			DeviceIndex: *device,
+		}})
 	}
 
 	reps := reg.RunAll(context.Background())

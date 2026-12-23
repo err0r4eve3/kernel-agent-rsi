@@ -17,11 +17,12 @@ import (
 type Kind string
 
 const (
-	KindHost     Kind = "host"
-	KindGPU      Kind = "gpu"
-	KindProfiler Kind = "profiler"
-	KindEndpoint Kind = "endpoint"
-	KindLiveness Kind = "liveness"
+	KindHost        Kind = "host"
+	KindGPU         Kind = "gpu"
+	KindEnvironment Kind = "environment"
+	KindProfiler    Kind = "profiler"
+	KindEndpoint    Kind = "endpoint"
+	KindLiveness    Kind = "liveness"
 )
 
 // Status reports the outcome of one probe check.

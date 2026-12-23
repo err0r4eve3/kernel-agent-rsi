@@ -1,0 +1,111 @@
+{
+  "schema": "karsi-hardware-profile/v1",
+  "id": "rx7900xtx-gfx1100",
+  "public": true,
+  "fingerprint": {
+    "hardware": {
+      "backend": "rocm",
+      "vendor": "AMD",
+      "device_name": "RX 7900 XTX",
+      "arch": "gfx1100",
+      "device_count": 1,
+      "vram_bytes": 25769803776,
+      "hardware_id": "2c8d1f47c18a"
+    },
+    "toolchain": {
+      "offload_arch": "gfx1100",
+      "toolchain_id": "e1a7f30c0001"
+    },
+    "profile_id": "rx7900xtx-gfx1100"
+  },
+  "arch_spec": {
+    "name": "rx7900xtx-gfx1100",
+    "num_cus": 96,
+    "warp_size": 32,
+    "max_threads_per_cu": 2048,
+    "max_regs_per_cu": 65536,
+    "max_shared_mem_per_cu_bytes": 65536,
+    "max_blocks_per_cu": 16,
+    "peak_gflops": 122000.0,
+    "copy_bandwidth_gbps": 960.0,
+    "launch_floor_us": 14.0
+  },
+  "metrics": {
+    "topology.num_cus": {
+      "key": "topology.num_cus",
+      "value": 96,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Public RDNA3 CU count matching examples/profilers/arch_rx7900xtx.json"
+    },
+    "topology.warp_size": {
+      "key": "topology.warp_size",
+      "value": 32,
+      "unit": "lanes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_threads_per_cu": {
+      "key": "topology.max_threads_per_cu",
+      "value": 2048,
+      "unit": "threads",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_regs_per_cu": {
+      "key": "topology.max_regs_per_cu",
+      "value": 65536,
+      "unit": "regs",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_shared_mem_per_cu_bytes": {
+      "key": "topology.max_shared_mem_per_cu_bytes",
+      "value": 65536,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.max_blocks_per_cu": {
+      "key": "topology.max_blocks_per_cu",
+      "value": 16,
+      "unit": "blocks",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "ceiling.peak_gflops": {
+      "key": "ceiling.peak_gflops",
+      "value": 122000.0,
+      "unit": "GFLOPS",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "ceiling.copy_bandwidth_gbps": {
+      "key": "ceiling.copy_bandwidth_gbps",
+      "value": 960.0,
+      "unit": "GB/s",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "ceiling.launch_floor_us": {
+      "key": "ceiling.launch_floor_us",
+      "value": 14.0,
+      "unit": "us",
+      "scope": "toolchain",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Baseline kernel launch floor; re-measure under active ROCm/WSL2 stack."
+    }
+  },
+  "findings": [],
+  "updated_at": "2026-12-23T00:00:00Z"
+}

@@ -114,3 +114,31 @@ func TestBuildImmutablePrefixWithQueryHitsOperatorCard(t *testing.T) {
 		t.Fatalf("expected zoo-conv card in immutable prefix:\n%s", prefix)
 	}
 }
+
+func TestBuildImmutablePrefixInjectsHardwareKnowledgeBaseAndCapsBytes(t *testing.T) {
+	prefix := BuildImmutablePrefixWithOptions(nil, ImmutablePrefixOptions{
+		ArchSpecSummary:        "rx7900xtx-gfx1100",
+		HardwareProfileSummary: "- profile: `rx7900xtx-gfx1100`\n- ceiling.copy_bandwidth_gbps: 960 GB/s (datasheet)\n- latency.l2_cycles: 195 cycles (microbench)",
+		MaxBytes:               1400,
+	})
+	if !strings.Contains(prefix, "## Hardware Knowledge Base (Verified)") {
+		t.Fatalf("missing hardware KB section:\n%s", prefix)
+	}
+	if !strings.Contains(prefix, "960 GB/s") || !strings.Contains(prefix, "195 cycles") {
+		t.Fatalf("missing hardware metrics in prefix:\n%s", prefix)
+	}
+	if len(prefix) > 1400 {
+		t.Fatalf("immutable prefix exceeded maxBytes: %d", len(prefix))
+	}
+	rep, err := Build(Config{
+		HardwareSummary: "- ceiling.copy_bandwidth_gbps: 960 GB/s",
+		Directive:       &Directive{ParentID: "root", Family: "tiling"},
+		MaxBytes:        1200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rep.Markdown, "## Hardware Knowledge Base") {
+		t.Fatalf("missing hardware section in brief:\n%s", rep.Markdown)
+	}
+}

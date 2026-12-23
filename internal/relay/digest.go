@@ -117,8 +117,9 @@ func (q Queue) Sync(summaryPath string) (int, error) {
 
 // DigestInput collects everything the outbound digest may describe.
 type DigestInput struct {
-	Goal         string   // free text from the human: target, hardware class, constraints
-	ConfigPath   string   // optimize config (cases, workloads)
+	Goal                   string   // free text from the human: target, hardware class, constraints
+	HardwareProfileSummary string   // optional hardware fingerprint / empirical metrics summary
+	ConfigPath             string   // optimize config (cases, workloads)
 	SummaryPath  string   // optimize-summary.json
 	Queue        Queue    // hypothesis cards and their results
 	RedactTerms  []string // extra words to mask (project code names, chip SKUs, ...)
@@ -150,6 +151,9 @@ func BuildDigest(in DigestInput) (string, error) {
 	head.WriteString("# Kernel optimization consult (karsi-relay/v1)\n\n")
 	if strings.TrimSpace(in.Goal) != "" {
 		fmt.Fprintf(&head, "## Goal\n%s\n\n", strings.TrimSpace(in.Goal))
+	}
+	if strings.TrimSpace(in.HardwareProfileSummary) != "" {
+		fmt.Fprintf(&head, "## Hardware Profile\n%s\n\n", strings.TrimSpace(in.HardwareProfileSummary))
 	}
 
 	if len(cfg.Cases) > 0 || len(cfg.CaseWorkloads) > 0 {

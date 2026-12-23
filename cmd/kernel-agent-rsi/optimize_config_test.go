@@ -118,6 +118,8 @@ var flagToConfigField = map[string]string{
 	"campaign-id":         "CampaignID",
 	"seal-root":           "SealRoot",
 	"arch-spec":           "ArchSpec",
+	"hardware-dir":        "HardwareDir",
+	"hardware-profile":    "HardwareProfileID",
 	"lint-policy":         "LintPolicy",
 	"resident-cmd":        "ResidentCmd",
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
@@ -24,9 +25,10 @@ type SourceSnapshot struct {
 // BuiltinConfig wires L0 deterministic primitives into the shared L1 tool registry.
 type BuiltinConfig struct {
 	Verifier        *verify.Client
-	Memory          *memory.Store
-	KB              *kb.Store
-	Policy          *verify.PreflightPolicy
+	Memory             *memory.Store
+	KB                 *kb.Store
+	PublicHardwareDirs []string
+	Policy             *verify.PreflightPolicy
 	ArchSpec        *verify.ArchSpec
 	AllowWholeFile  bool
 	MaxEdits        int
@@ -388,6 +390,162 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				return nil, err
 			}
 			return cfg.Memory.ClosedIndex(opts)
+		})
+
+		reg.Register(ToolDef{
+			Name:        "hw_get",
+			Description: "Look up hardware fingerprint profiles (public seed + local .karsi-memory/hardware/) and compact verified summary.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":  map[string]any{"type": "string"},
+					"arch":        map[string]any{"type": "string"},
+					"device_name": map[string]any{"type": "string"},
+					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
+				},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ProfileID  string `json:"profile_id"`
+				Arch       string `json:"arch"`
+				DeviceName string `json:"device_name"`
+				MaxBytes   int    `json:"max_bytes"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return nil, err
+				}
+			}
+			pubDirs := cfg.PublicHardwareDirs
+			if len(pubDirs) == 0 {
+				pubDirs = []string{memory.DiscoverPublicHardwareDir("")}
+			}
+			if args.MaxBytes <= 0 {
+				args.MaxBytes = 1200
+			}
+			if strings.TrimSpace(args.ProfileID) != "" {
+				p, ok, err := cfg.Memory.GetHardwareProfile(args.ProfileID, pubDirs...)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return map[string]any{"found": false, "profile_id": args.ProfileID}, nil
+				}
+				return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			}
+			if strings.TrimSpace(args.Arch) != "" || strings.TrimSpace(args.DeviceName) != "" {
+				p, ok, err := cfg.Memory.MatchHardwareProfile(memory.EnvFingerprint{
+					Hardware: memory.HardwareFingerprint{
+						Arch:       args.Arch,
+						DeviceName: args.DeviceName,
+					},
+				}, pubDirs...)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return map[string]any{"found": false}, nil
+				}
+				return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			}
+			profiles, err := cfg.Memory.ListHardwareProfiles(pubDirs...)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"profiles": profiles}, nil
+		})
+
+		reg.Register(ToolDef{
+			Name:        "hw_record",
+			Description: "Record a measured hardware metric or qualitative quirk/cliff finding. Verified entries require episode_id or raw_evidence (archived as an L2 benchmark episode).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":   map[string]any{"type": "string"},
+					"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
+					"key":          map[string]any{"type": "string"},
+					"value":        map[string]any{"type": "number"},
+					"unit":         map[string]any{"type": "string"},
+					"scope":        map[string]any{"type": "string", "enum": []string{"hardware", "toolchain"}},
+					"method":       map[string]any{"type": "string"},
+					"status":       map[string]any{"type": "string", "enum": []string{"verified", "tentative", "stale", "refuted"}},
+					"category":     map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"notes":        map[string]any{"type": "string"},
+					"episode_id":   map[string]any{"type": "string"},
+					"raw_evidence": map[string]any{"type": "string"},
+				},
+				"required": []string{"profile_id", "kind"},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ProfileID   string  `json:"profile_id"`
+				Kind        string  `json:"kind"`
+				Key         string  `json:"key"`
+				Value       float64 `json:"value"`
+				Unit        string  `json:"unit"`
+				Scope       string  `json:"scope"`
+				Method      string  `json:"method"`
+				Status      string  `json:"status"`
+				Category    string  `json:"category"`
+				Summary     string  `json:"summary"`
+				Notes       string  `json:"notes"`
+				EpisodeID   string  `json:"episode_id"`
+				RawEvidence string  `json:"raw_evidence"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return nil, err
+			}
+			epID := strings.TrimSpace(args.EpisodeID)
+			if epID == "" && strings.TrimSpace(args.RawEvidence) != "" {
+				autoID := fmt.Sprintf("hw-%d", time.Now().UTC().UnixNano())
+				sum := args.Summary
+				if sum == "" {
+					sum = fmt.Sprintf("hardware %s %s", args.Kind, args.Key)
+				}
+				ep, err := cfg.Memory.AppendEpisode(memory.EpisodeInput{
+					ID:      autoID,
+					Kind:    "benchmark",
+					Summary: sum,
+					Content: args.RawEvidence,
+				})
+				if err != nil {
+					return nil, err
+				}
+				epID = ep.ID
+			}
+			switch strings.ToLower(strings.TrimSpace(args.Kind)) {
+			case "metric":
+				p, err := cfg.Memory.RecordHardwareMetric(args.ProfileID, nil, memory.HardwareMetric{
+					Key:       args.Key,
+					Value:     args.Value,
+					Unit:      args.Unit,
+					Scope:     args.Scope,
+					Method:    args.Method,
+					Status:    args.Status,
+					EpisodeID: epID,
+					Notes:     args.Notes,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			case "finding":
+				p, err := cfg.Memory.RecordHardwareFinding(args.ProfileID, nil, memory.HardwareFinding{
+					Category:  args.Category,
+					Summary:   args.Summary,
+					Scope:     args.Scope,
+					Status:    args.Status,
+					EpisodeID: epID,
+					Evidence:  args.RawEvidence,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			default:
+				return nil, fmt.Errorf("unsupported hw_record kind %q (expected metric or finding)", args.Kind)
+			}
 		})
 	}
 	if cfg.KB != nil {

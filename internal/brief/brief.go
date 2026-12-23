@@ -36,6 +36,7 @@ type Config struct {
 	Portfolio            *PortfolioView
 	Directive            *Directive
 	ProfileSummary       string
+	HardwareSummary      string
 	ResourceDiffSummary  string
 	NumericalDiagSummary string
 	HeadroomLines        []string
@@ -111,6 +112,17 @@ func Build(cfg Config) (Report, error) {
 			cfg.Portfolio.BaselineTotalUs, cfg.Portfolio.BestSingleTotalUs, cfg.Portfolio.PortfolioTotalUs, cfg.Portfolio.PortfolioSpeedup))
 		if len(cfg.Portfolio.LaggingCases) > 0 {
 			sb.WriteString(fmt.Sprintf("- lagging_cases: %v\n", cfg.Portfolio.LaggingCases))
+		}
+		coreSections = append(coreSections, sb.String())
+	}
+
+	if cfg.HardwareSummary != "" {
+		var sb strings.Builder
+		sb.WriteString("## Hardware Knowledge Base\n")
+		for _, ln := range strings.Split(strings.TrimSpace(cfg.HardwareSummary), "\n") {
+			if strings.TrimSpace(ln) != "" {
+				sb.WriteString(oneLine(ln, 400) + "\n")
+			}
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -356,16 +368,43 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 	return out
 }
 
+// ImmutablePrefixOptions configures BuildImmutablePrefixWithOptions.
+type ImmutablePrefixOptions struct {
+	ArchSpecSummary        string
+	HardwareProfileSummary string
+	BaselineProfile        string
+	KBQuery                string
+	HeadroomLines          []string
+	MaxBytes               int
+}
+
 // BuildImmutablePrefix packs all campaign-constant facts (rules, compact JSON protocol,
 // ArchSpec summary, analytical headroom, baseline profile, and top static KB cards) ONCE
 // into the system message so append-only PrefixSession deltas never repeat them.
 func BuildImmutablePrefix(kbStore *kb.Store, archSpecSummary, baselineProfile string, headroomLines []string, maxBytes int) string {
-	return BuildImmutablePrefixWithQuery(kbStore, archSpecSummary, baselineProfile, "", headroomLines, maxBytes)
+	return BuildImmutablePrefixWithOptions(kbStore, ImmutablePrefixOptions{
+		ArchSpecSummary: archSpecSummary,
+		BaselineProfile: baselineProfile,
+		HeadroomLines:   headroomLines,
+		MaxBytes:        maxBytes,
+	})
 }
 
 // BuildImmutablePrefixWithQuery behaves like BuildImmutablePrefix but uses kbQuery (when non-empty)
 // to match operator-specific hardware and kernel-zoo cards in the immutable prefix.
 func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineProfile, kbQuery string, headroomLines []string, maxBytes int) string {
+	return BuildImmutablePrefixWithOptions(kbStore, ImmutablePrefixOptions{
+		ArchSpecSummary: archSpecSummary,
+		BaselineProfile: baselineProfile,
+		KBQuery:         kbQuery,
+		HeadroomLines:   headroomLines,
+		MaxBytes:        maxBytes,
+	})
+}
+
+// BuildImmutablePrefixWithOptions builds an APC-stable immutable prefix with optional verified hardware facts.
+func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOptions) string {
+	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 2400
 	}
@@ -377,13 +416,30 @@ func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineP
 	sb.WriteString("\n## Compact JSON Protocol\n")
 	sb.WriteString("- Execute: `{\"hypothesis\":\"...\",\"family\":\"...\",\"target_cases\":[...],\"edits\":[{\"search\":\"...\",\"replace\":\"...\"}],\"param_overrides\":{\"K\":\"V\"},\"tune_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4}}` (or `{\"proposals\":[...]}`).\n")
 	sb.WriteString("- Plan: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"...\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
-	if as := strings.TrimSpace(archSpecSummary); as != "" {
+	if as := strings.TrimSpace(opts.ArchSpecSummary); as != "" {
 		sb.WriteString("\n## Target ArchSpec (constant)\n")
 		sb.WriteString("- " + oneLine(as, 300) + "\n")
 	}
-	if len(headroomLines) > 0 {
+	if hw := strings.TrimSpace(opts.HardwareProfileSummary); hw != "" {
+		sb.WriteString("\n## Hardware Knowledge Base (Verified)\n")
+		for _, ln := range strings.Split(hw, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			line := oneLine(ln, 400) + "\n"
+			if !strings.HasPrefix(line, "- ") {
+				line = "- " + line
+			}
+			if sb.Len()+len(line) > maxBytes {
+				break
+			}
+			sb.WriteString(line)
+		}
+	}
+	if len(opts.HeadroomLines) > 0 {
 		sb.WriteString("\n## Analytical Headroom (constant)\n")
-		for i, hl := range headroomLines {
+		for i, hl := range opts.HeadroomLines {
 			if i >= 6 {
 				break
 			}
@@ -394,7 +450,7 @@ func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineP
 			sb.WriteString(line)
 		}
 	}
-	if bp := strings.TrimSpace(baselineProfile); bp != "" {
+	if bp := strings.TrimSpace(opts.BaselineProfile); bp != "" {
 		sb.WriteString("\n## Baseline Profile (constant)\n")
 		for _, ln := range strings.Split(bp, "\n") {
 			ln = strings.TrimSpace(ln)
@@ -409,9 +465,9 @@ func BuildImmutablePrefixWithQuery(kbStore *kb.Store, archSpecSummary, baselineP
 		}
 	}
 	if kbStore != nil {
-		q := strings.TrimSpace(kbQuery)
+		q := strings.TrimSpace(opts.KBQuery)
 		if q == "" {
-			q = strings.TrimSpace(baselineProfile)
+			q = strings.TrimSpace(opts.BaselineProfile)
 		}
 		if q == "" {
 			q = "flash_mla attention occupancy register coalescing"

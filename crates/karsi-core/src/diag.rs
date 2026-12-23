@@ -351,6 +351,14 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     )
     .unwrap();
     let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
+    // ROCm .amdgpu_metadata YAML / llvm-readelf --notes fields.
+    let re_amd_name = Regex::new(r"^\.?name\s*:\s*'?([^'\s]+)'?$").unwrap();
+    let re_amd_vgpr = Regex::new(r"^\.?vgpr_count\s*:\s*(\d+)").unwrap();
+    let re_amd_sgpr = Regex::new(r"^\.?sgpr_count\s*:\s*(\d+)").unwrap();
+    let re_amd_agpr = Regex::new(r"^\.?agpr_count\s*:\s*(\d+)").unwrap();
+    let re_amd_vspill = Regex::new(r"^\.?vgpr_spill_count\s*:\s*(\d+)").unwrap();
+    let re_amd_grp = Regex::new(r"^\.?group_segment_fixed_size\s*:\s*(\d+)").unwrap();
+    let re_amd_priv = Regex::new(r"^\.?private_segment_fixed_size\s*:\s*(\d+)").unwrap();
     let re_mma_inst = Regex::new(
         r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bmma\.sync\b)",
     )
@@ -373,6 +381,23 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let mut cur_name: Option<String> = None;
     let mut omitted = 0usize;
     let mut total_errors = 0usize;
+    let mut amd_cur: Option<CompilerResourceInfo> = None;
+    let mut amd_has_name = false;
+    let flush_amd = |amd_cur: &mut Option<CompilerResourceInfo>,
+                     amd_has_name: &mut bool,
+                     out: &mut Vec<CompilerResourceInfo>| {
+        *amd_has_name = false;
+        if let Some(info) = amd_cur.take() {
+            if info.registers_per_thread.is_some()
+                || info.sgprs.is_some()
+                || info.agprs.is_some()
+                || info.smem_bytes > 0
+                || info.spill_bytes > 0
+            {
+                out.push(info);
+            }
+        }
+    };
 
     for raw in stderr.lines() {
         let line = raw.trim();
@@ -387,6 +412,93 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         {
             omitted += 1;
             continue;
+        }
+        let amd_line = if let Some(rest) = line.strip_prefix("- ") {
+            flush_amd(&mut amd_cur, &mut amd_has_name, &mut generic_resources);
+            rest.trim()
+        } else {
+            line
+        };
+        let amd_low = amd_line.to_ascii_lowercase();
+        if let Some(c) = re_amd_name.captures(amd_line) {
+            if let Some(ref mut existing) = amd_cur {
+                if !amd_has_name {
+                    existing.name = c[1].to_string();
+                    amd_has_name = true;
+                    cur_name = Some(c[1].to_string());
+                    continue;
+                }
+            }
+            flush_amd(&mut amd_cur, &mut amd_has_name, &mut generic_resources);
+            amd_cur = Some(CompilerResourceInfo {
+                name: c[1].to_string(),
+                registers_per_thread: None,
+                sgprs: None,
+                agprs: None,
+                smem_bytes: 0,
+                spill_bytes: 0,
+            });
+            amd_has_name = true;
+            cur_name = Some(c[1].to_string());
+            continue;
+        }
+        if amd_line.starts_with('.') || amd_low.starts_with("vgpr_count:") || amd_low.starts_with("sgpr_count:")
+            || amd_low.starts_with("agpr_count:") || amd_low.starts_with("vgpr_spill_count:")
+            || amd_low.starts_with("group_segment_fixed_size:") || amd_low.starts_with("private_segment_fixed_size:")
+        {
+            let mut matched_amd = false;
+            fn ensure_amd<'a>(
+                amd_cur: &'a mut Option<CompilerResourceInfo>,
+                cur_name: &Option<String>,
+                len: usize,
+            ) -> &'a mut CompilerResourceInfo {
+                amd_cur.get_or_insert_with(|| CompilerResourceInfo {
+                    name: cur_name.clone().unwrap_or_else(|| format!("kernel_{len}")),
+                    registers_per_thread: None,
+                    sgprs: None,
+                    agprs: None,
+                    smem_bytes: 0,
+                    spill_bytes: 0,
+                })
+            }
+            if let Some(c) = re_amd_vgpr.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    ensure_amd(&mut amd_cur, &cur_name, generic_resources.len()).registers_per_thread = Some(v);
+                    matched_amd = true;
+                }
+            } else if let Some(c) = re_amd_sgpr.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    ensure_amd(&mut amd_cur, &cur_name, generic_resources.len()).sgprs = Some(v);
+                    matched_amd = true;
+                }
+            } else if let Some(c) = re_amd_agpr.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    ensure_amd(&mut amd_cur, &cur_name, generic_resources.len()).agprs = Some(v);
+                    matched_amd = true;
+                }
+            } else if let Some(c) = re_amd_vspill.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    let info = ensure_amd(&mut amd_cur, &cur_name, generic_resources.len());
+                    info.spill_bytes = info.spill_bytes.max(v);
+                    matched_amd = true;
+                }
+            } else if let Some(c) = re_amd_grp.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    let info = ensure_amd(&mut amd_cur, &cur_name, generic_resources.len());
+                    info.smem_bytes = info.smem_bytes.max(v);
+                    matched_amd = true;
+                }
+            } else if let Some(c) = re_amd_priv.captures(amd_line) {
+                if let Ok(v) = c[1].parse::<u64>() {
+                    // ROCm LLVM may omit .vgpr_spill_count when 0; non-zero private_segment_fixed_size indicates spill/scratch.
+                    let info = ensure_amd(&mut amd_cur, &cur_name, generic_resources.len());
+                    info.spill_bytes = info.spill_bytes.max(v);
+                    matched_amd = true;
+                }
+            }
+            if matched_amd {
+                continue;
+            }
         }
         if let Some(c) = re_fn_hdr.captures(line) {
             cur_name = Some(c[1].to_string());
@@ -474,6 +586,8 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             }
         }
     }
+
+    flush_amd(&mut amd_cur, &mut amd_has_name, &mut generic_resources);
 
     let has_spills = ptxas.has_spills || generic_resources.iter().any(|r| r.spill_bytes > 0);
     let mut max_regs = ptxas.max_registers_per_thread;
@@ -1239,6 +1353,40 @@ resource summary: 96 MT + 40 ST, WSM: 32 KiB, scratch: 0
         assert_eq!(rep.generic_resources[0].sgprs, Some(40));
         assert_eq!(rep.generic_resources[0].smem_bytes, 32 * 1024);
         assert_eq!(rep.mma_inst_count, Some(2));
+    }
+
+    #[test]
+    fn test_parse_amdgpu_metadata_spill_without_vgpr_spill_count() {
+        let no_spill = r#"
+---
+amdhsa.kernels:
+  - .group_segment_fixed_size: 65536
+    .name: k_mla_ok
+    .private_segment_fixed_size: 0
+    .sgpr_count: 32
+    .vgpr_count: 97
+...
+"#;
+        let rep = parse_compiler_diag(no_spill, 4);
+        assert!(!rep.has_spills);
+        assert_eq!(rep.max_registers_per_thread, Some(97));
+        assert_eq!(rep.generic_resources.len(), 1);
+        assert_eq!(rep.generic_resources[0].name, "k_mla_ok");
+        assert_eq!(rep.generic_resources[0].sgprs, Some(32));
+        assert_eq!(rep.generic_resources[0].smem_bytes, 65536);
+        assert_eq!(rep.generic_resources[0].spill_bytes, 0);
+
+        let with_priv_spill = r#"
+  - .name: k_mla_spill
+    .vgpr_count: 144
+    .private_segment_fixed_size: 128
+    .group_segment_fixed_size: 8192
+"#;
+        let rep2 = parse_compiler_diag(with_priv_spill, 4);
+        assert!(rep2.has_spills);
+        assert_eq!(rep2.generic_resources.len(), 1);
+        assert_eq!(rep2.generic_resources[0].spill_bytes, 128);
+        assert_eq!(rep2.generic_resources[0].smem_bytes, 8192);
     }
 
     #[test]

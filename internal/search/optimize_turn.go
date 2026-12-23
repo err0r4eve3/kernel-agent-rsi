@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -109,6 +110,12 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 			r.feedback.push(feedbackState, line)
 		}
 	}
+	diagQ := brief.SelectDiagnosticQuestion(brief.QuestionContext{
+		PlateauTurns:          r.lh.PlateauTurns(),
+		HasRegisterOrOccFloor: strings.Contains(strings.ToLower(r.lastResourceDiffSummary), "spill") || strings.Contains(strings.ToLower(r.lastResourceDiffSummary), "occ:"),
+		HasTailRegression:     ps.PortfolioTotalUs > 0 && len(ps.LaggingCases) > 0 && ps.PortfolioSpeedup > 1.0,
+		HasAnomalySpeedup:     strings.Contains(r.lastOutcomeLine, "ANOMALY"),
+	})
 	bRep, _ := brief.Build(brief.Config{
 		MemoryStore:          r.cfg.MemoryStore,
 		KBStore:              r.cfg.KBStore,
@@ -117,6 +124,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		ProfileSummary:       r.lastCandidateEvidence,
 		ResourceDiffSummary:  r.lastResourceDiffSummary,
 		NumericalDiagSummary: r.lastNumericalDiagSummary,
+		DiagnosticQuestion:   diagQ,
 		HeadroomLines:        r.headroomLines,
 		FailureDigests:       append([]string{}, r.failureDigests...),
 		Query:                rec.Family + " " + r.cfg.ProfileSummary,

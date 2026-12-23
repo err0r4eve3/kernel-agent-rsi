@@ -23,6 +23,10 @@ pub struct ArchSpec {
     #[serde(default)]
     pub max_shared_mem_per_cu_bytes: Option<u64>,
     #[serde(default)]
+    pub max_shared_mem_per_workgroup_bytes: Option<u64>,
+    #[serde(default)]
+    pub reg_alloc_granularity: Option<u64>,
+    #[serde(default)]
     pub max_blocks_per_cu: Option<u64>,
     #[serde(default)]
     pub peak_gflops: Option<f64>,
@@ -172,7 +176,13 @@ fn analyze_occupancy(
         threads,
         k.registers_per_thread.filter(|&v| v > 0),
     ) {
-        (Some(max_r), Some(t), Some(r)) => Some(max_r / (t.saturating_mul(r))),
+        (Some(max_r), Some(t), Some(r)) => {
+            let alloc_r = match arch.reg_alloc_granularity {
+                Some(g) if g > 1 => r.div_ceil(g).saturating_mul(g),
+                _ => r,
+            };
+            Some(max_r / (t.saturating_mul(alloc_r)))
+        }
         (None, _, _) => {
             missing.insert("arch.max_regs_per_cu".into());
             None
@@ -185,6 +195,15 @@ fn analyze_occupancy(
     };
 
     let shared_limit = match (arch.max_shared_mem_per_cu_bytes.filter(|&v| v > 0), k.shared_mem_bytes) {
+        (Some(_), Some(s))
+            if arch
+                .max_shared_mem_per_workgroup_bytes
+                .filter(|&cap| cap > 0)
+                .map(|cap| s > cap)
+                .unwrap_or(false) =>
+        {
+            Some(0)
+        }
         (Some(max_s), Some(s)) if s > 0 => Some(max_s / s),
         (Some(_), Some(0)) => arch.max_blocks_per_cu.filter(|&v| v > 0).or(thread_limit),
         (None, _) => {
@@ -676,6 +695,8 @@ pub fn selftest_profiler() -> bool {
             max_threads_per_cu: Some(2048),
             max_regs_per_cu: Some(65536),
             max_shared_mem_per_cu_bytes: Some(65536),
+            max_shared_mem_per_workgroup_bytes: None,
+            reg_alloc_granularity: None,
             max_blocks_per_cu: Some(16),
             peak_gflops: Some(50000.0),
             copy_bandwidth_gbps: Some(1000.0),
@@ -722,6 +743,8 @@ mod tests {
             max_threads_per_cu: Some(2048),
             max_regs_per_cu: Some(131072),
             max_shared_mem_per_cu_bytes: Some(65536),
+            max_shared_mem_per_workgroup_bytes: None,
+            reg_alloc_granularity: None,
             max_blocks_per_cu: Some(16),
             peak_gflops: Some(50000.0),
             copy_bandwidth_gbps: Some(1000.0),
@@ -992,5 +1015,62 @@ mod tests {
             k.recommended_levers.iter().filter(|l| l.contains("Low L2 hit rate")).count(),
             1
         );
+    }
+
+    #[test]
+    fn test_reg_alloc_granularity_and_workgroup_lds_cap() {
+        let mut arch = sample_arch();
+        arch.num_cus = Some(96);
+        arch.warp_size = Some(32);
+        arch.max_threads_per_cu = Some(1024);
+        arch.max_regs_per_cu = Some(98304); // 2 SIMDs/CU * 1536 VGPR * 32 lanes
+        arch.max_shared_mem_per_cu_bytes = Some(131072);
+        arch.max_shared_mem_per_workgroup_bytes = Some(65536);
+        arch.max_blocks_per_cu = Some(16);
+        arch.reg_alloc_granularity = Some(24);
+
+        let rep96 = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "rocprofv3".into(),
+            arch_spec: Some(arch.clone()),
+            kernels: vec![ProfileKernelInput {
+                name: "k96".into(),
+                threads_per_block: Some(32),
+                registers_per_thread: Some(96),
+                shared_mem_bytes: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let rep97 = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "rocprofv3".into(),
+            arch_spec: Some(arch.clone()),
+            kernels: vec![ProfileKernelInput {
+                name: "k97".into(),
+                threads_per_block: Some(32),
+                registers_per_thread: Some(97), // rounds up to 120 with granule=24
+                shared_mem_bytes: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rep96.kernels[0].occupancy.register_limit_ctas, Some(32));
+        assert_eq!(rep97.kernels[0].occupancy.register_limit_ctas, Some(25));
+
+        let rep_over = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "rocprofv3".into(),
+            arch_spec: Some(arch),
+            kernels: vec![ProfileKernelInput {
+                name: "k_over_lds".into(),
+                threads_per_block: Some(256),
+                registers_per_thread: Some(32),
+                shared_mem_bytes: Some(65537),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rep_over.kernels[0].occupancy.shared_mem_limit_ctas, Some(0));
     }
 }

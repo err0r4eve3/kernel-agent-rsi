@@ -633,8 +633,10 @@ type ArchSpec struct {
 	WarpSize               *uint64  `json:"warp_size,omitempty"`
 	MaxThreadsPerCU        *uint64  `json:"max_threads_per_cu,omitempty"`
 	MaxRegsPerCU           *uint64  `json:"max_regs_per_cu,omitempty"`
-	MaxSharedMemPerCUBytes *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
-	MaxBlocksPerCU         *uint64  `json:"max_blocks_per_cu,omitempty"`
+	MaxSharedMemPerCUBytes        *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
+	MaxSharedMemPerWorkgroupBytes *uint64  `json:"max_shared_mem_per_workgroup_bytes,omitempty"`
+	RegAllocGranularity           *uint64  `json:"reg_alloc_granularity,omitempty"`
+	MaxBlocksPerCU                *uint64  `json:"max_blocks_per_cu,omitempty"`
 	PeakGFLOPS             *float64 `json:"peak_gflops,omitempty"`
 	CopyBandwidthGBPS      *float64 `json:"copy_bandwidth_gbps,omitempty"`
 	LaunchFloorUs          *float64 `json:"launch_floor_us,omitempty"`

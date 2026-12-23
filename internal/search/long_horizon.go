@@ -427,6 +427,14 @@ func (lh *longHorizonEngine) ActiveHint() string {
 	return lh.activeHint
 }
 
+// PlateauTurns returns consecutive evaluations without improving Best (0 when disabled).
+func (lh *longHorizonEngine) PlateauTurns() int {
+	if lh == nil || lh.pop == nil {
+		return 0
+	}
+	return lh.pop.PlateauTurns()
+}
+
 func shouldProfileCandidateByCluster(arch *Archive, candID string, gainPct float64, diag *verify.CompilerDiagReport, k int) bool {
 	if arch == nil || len(arch.All) < k {
 		return true

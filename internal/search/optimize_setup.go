@@ -93,6 +93,11 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
 	}
+	if r.cfg.EnablePrefixWarmup && r.cfg.OrchestrateClient != nil && r.staticPrefix != "" {
+		_ = r.cfg.OrchestrateClient.WarmPrefix(ctx, "strong_proposer", []gateway.Message{
+			{Role: "system", Content: buildToolLoopSystemPrompt(r.staticPrefix)},
+		}, nil)
+	}
 	r.initMode()
 	r.initSessions()
 	return r, nil

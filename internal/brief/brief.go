@@ -38,6 +38,7 @@ type Config struct {
 	ProfileSummary       string
 	ResourceDiffSummary  string
 	NumericalDiagSummary string
+	DiagnosticQuestion   string
 	HeadroomLines        []string
 	FailureDigests       []string
 	Query                string
@@ -157,6 +158,13 @@ func Build(cfg Config) (Report, error) {
 		if cfg.NumericalDiagSummary != "" {
 			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 600) + "\n")
 		}
+		coreSections = append(coreSections, sb.String())
+	}
+
+	if q := strings.TrimSpace(cfg.DiagnosticQuestion); q != "" {
+		var sb strings.Builder
+		sb.WriteString("## Diagnostic Question\n")
+		sb.WriteString("- " + oneLine(q, 240) + "\n")
 		coreSections = append(coreSections, sb.String())
 	}
 

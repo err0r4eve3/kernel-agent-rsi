@@ -57,6 +57,7 @@ type ProposalResponse struct {
 	Batch              []ProposalResponse `json:"proposals,omitempty"`
 	Family             string             `json:"family,omitempty"`
 	Hypothesis         string             `json:"hypothesis,omitempty"`
+	EvidenceRefs       []string           `json:"evidence_refs,omitempty"`
 	FeatureX           int                `json:"feature_x,omitempty"`
 	FeatureY           int                `json:"feature_y,omitempty"`
 	Thinking           string             `json:"thinking,omitempty"`
@@ -73,6 +74,8 @@ type ProposalResponse struct {
 	TokensPerSec       float64            `json:"tokens_per_sec,omitempty"`
 	LLMCallCount       int                `json:"llm_call_count,omitempty"`
 	FailedLLMCallCount int                `json:"failed_llm_call_count,omitempty"`
+	AutofixCount       int                `json:"autofix_count,omitempty"`
+	precheckedDraft    bool
 }
 
 // HasAction returns true if the proposal carries source, surgical edits, param overrides, a tune space, or a batch.

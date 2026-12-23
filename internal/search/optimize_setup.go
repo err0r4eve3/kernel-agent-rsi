@@ -70,7 +70,8 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		r.noveltyArchive = append(r.noveltyArchive, string(r.ctrlRaw))
 	}
 	r.initToolLoop()
-	if r.cfg.Proposer == nil {
+	isAgentMode := strings.EqualFold(strings.TrimSpace(r.cfg.OrchestratorMode), "agent")
+	if r.cfg.Proposer == nil && !(isAgentMode && r.cfg.OrchestrateClient != nil) {
 		return nil, fmt.Errorf("OptimizeConfig.Proposer is required")
 	}
 	r.resolveHardwareProfile(ctx)
@@ -95,11 +96,11 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		PreferBackends:         prefBackends,
 		RequireArch:            reqArch,
 		RequireWaveMode:        reqWave,
-		UseKBIndexCatalog:      r.cfg.UseToolMicroLoop,
+		UseKBIndexCatalog:      r.cfg.UseToolMicroLoop || isAgentMode,
 		MaxBytes:               12288,
 		MaxKBHits:              4,
 		MaxSnippetRunes:        1400,
-		ToolLoopMode:           r.cfg.UseToolMicroLoop,
+		ToolLoopMode:           r.cfg.UseToolMicroLoop || isAgentMode,
 	})
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
@@ -376,7 +377,8 @@ func (r *optimizeRun) writeToolDraft(src string) (string, error) {
 }
 
 func (r *optimizeRun) seedBaselineTimings(ctx context.Context) {
-	if !r.cfg.UseToolMicroLoop || len(r.cfg.Cases) == 0 || (r.cfg.T1Resident == nil && r.cfg.Adapter == nil) {
+	isAgent := strings.EqualFold(strings.TrimSpace(r.cfg.OrchestratorMode), "agent")
+	if (!r.cfg.UseToolMicroLoop && !isAgent) || len(r.cfg.Cases) == 0 || (r.cfg.T1Resident == nil && r.cfg.Adapter == nil) {
 		return
 	}
 	lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)

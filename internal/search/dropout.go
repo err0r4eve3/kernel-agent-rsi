@@ -153,6 +153,26 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		return nil, false
 	}
 	dropped := 0
+	hunkAttrs := make([]HunkAttribution, len(hunks))
+	for idx, h := range hunks {
+		excerpt := ""
+		for k := h.cStart; k < h.cEnd && k < len(cLines); k++ {
+			if s := strings.TrimSpace(cLines[k]); s != "" {
+				if len(s) > 60 {
+					s = s[:57] + "..."
+				}
+				excerpt = s
+				break
+			}
+		}
+		hunkAttrs[idx] = HunkAttribution{
+			HunkIndex:      idx,
+			ParentLines:    [2]int{h.pStart, h.pEnd},
+			CandidateLines: [2]int{h.cStart, h.cEnd},
+			Excerpt:        excerpt,
+			Kept:           true,
+		}
+	}
 	for idx := len(hunks) - 1; idx >= 0; idx-- {
 		if ctx.Err() != nil {
 			break
@@ -162,7 +182,11 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 			continue
 		}
 		trialSrc := revertHunk(pLinesCur, cLinesCur, hunksCur[idx])
-		if trialSrc == currentSrc || trialSrc == parentSrc {
+		if trialSrc == currentSrc {
+			continue
+		}
+		if trialSrc == parentSrc {
+			hunkAttrs[idx].MarginalGainPct = round3(refGain)
 			continue
 		}
 		trialPath := filepath.Join(r.outDir, fmt.Sprintf("dropout-%s-h%d%s", best.ID, idx, r.ext))
@@ -170,14 +194,30 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 			continue
 		}
 		t1Gain, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d", best.ID, idx), trialPath, best.Family)
-		if ok && t1Gain >= refGain-dropoutTolerancePct {
-			currentSrc = trialSrc
-			dropped++
+		if ok {
+			hunkAttrs[idx].MarginalGainPct = round3(refGain - t1Gain)
+			if t1Gain >= refGain-dropoutTolerancePct {
+				currentSrc = trialSrc
+				hunkAttrs[idx].Kept = false
+				dropped++
+			}
 		}
 	}
 	if dropped == 0 {
 		_ = pLines
-		_ = cLines
+		r.mu.Lock()
+		r.sum.DropoutHunks = hunkAttrs
+		r.mu.Unlock()
+		r.appendAttribution(ctx, AttributionRecord{
+			Kind:         "dropout",
+			StepID:       best.ID + dropoutSuffix,
+			ParentID:     best.ParentID,
+			MechanismTag: best.Family,
+			Verdict:      fmt.Sprintf("DROPPED_0_OF_%d", len(hunks)),
+			Valid:        true,
+			HunkCount:    len(hunks),
+			Hunks:        hunkAttrs,
+		})
 		return nil, false
 	}
 	outPath := filepath.Join(r.outDir, fmt.Sprintf("%s-dropout%s", best.ID, r.ext))
@@ -185,8 +225,37 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		return nil, false
 	}
 	if !r.notSlowerThan(ctx, best, outPath) {
+		for i := range hunkAttrs {
+			hunkAttrs[i].Kept = true
+		}
+		r.mu.Lock()
+		r.sum.DropoutHunks = hunkAttrs
+		r.mu.Unlock()
+		r.appendAttribution(ctx, AttributionRecord{
+			Kind:         "dropout",
+			StepID:       best.ID + dropoutSuffix,
+			ParentID:     best.ParentID,
+			MechanismTag: best.Family,
+			Verdict:      "PAIRED_REJECTED_KEPT_ALL",
+			Valid:        false,
+			HunkCount:    len(hunks),
+			Hunks:        hunkAttrs,
+		})
 		return nil, false
 	}
+	r.mu.Lock()
+	r.sum.DropoutHunks = hunkAttrs
+	r.mu.Unlock()
+	r.appendAttribution(ctx, AttributionRecord{
+		Kind:         "dropout",
+		StepID:       best.ID + dropoutSuffix,
+		ParentID:     best.ParentID,
+		MechanismTag: best.Family,
+		Verdict:      fmt.Sprintf("DROPPED_%d_OF_%d", dropped, len(hunks)),
+		Valid:        true,
+		HunkCount:    len(hunks),
+		Hunks:        hunkAttrs,
+	})
 	pruned := *best
 	pruned.ID = best.ID + dropoutSuffix
 	pruned.SourcePath = outPath

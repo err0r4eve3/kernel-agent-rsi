@@ -264,4 +264,20 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 	if !kbGet.OK || !strings.Contains(kbGet.RawJSON, "1536 VGPRs") {
 		t.Fatalf("expected kb_get to return full untruncated curated card: %+v", kbGet)
 	}
+
+	w64 := uint64(64)
+	afReg := NewBuiltinRegistry(BuiltinConfig{
+		Verifier:       vc,
+		DefaultAutoFix: true,
+		AllowWholeFile: true,
+		Policy:         &verify.PreflightPolicy{TargetWarpSize: &w64},
+	})
+	afRes := afReg.Dispatch(context.Background(), "lint_and_check_patch", json.RawMessage(`{
+		"file_path": "k.cu",
+		"candidate_source": "__device__ float warp_sum(float v) {\n  v += __shfl_down_sync(0xffffffffu, v, 16);\n  return uint32_t(v);\n}\n",
+		"diagnostic": "k.cu:3:10: error: unknown type name 'uint32_t'"
+	}`))
+	if !afRes.OK || !strings.Contains(afRes.RawJSON, `"autofixed":true`) {
+		t.Fatalf("expected DefaultAutoFix + diagnostic + Policy.TargetWarpSize=64 to autofix shuffle mask and stdint.h: %+v", afRes)
+	}
 }

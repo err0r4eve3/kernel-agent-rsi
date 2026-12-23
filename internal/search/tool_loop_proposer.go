@@ -116,6 +116,8 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 	out.CandidateSource = res.FinalSource
 	out.Family = fam
 	out.Hypothesis = hyp
+	out.AutofixCount = res.AutofixCount
+	out.precheckedDraft = true
 	for _, a := range res.Attempts {
 		if a.Model != "" && a.LoopOK && out.FinishReason == "" {
 			out.FinishReason = "stop"

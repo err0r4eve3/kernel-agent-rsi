@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -86,7 +87,8 @@ type optimizeRun struct {
 // RunOptimize executes the autonomous search loop (kopt) strictly decoupled from the judge (funnel).
 // When PrefetchDepth >= 1, LLM generation overlaps with single-GPU evaluation in a safe producer-consumer pipeline.
 func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, error) {
-	if cfg.Proposer == nil && !(cfg.UseToolMicroLoop && cfg.OrchestrateClient != nil) {
+	isAgentOrTool := cfg.UseToolMicroLoop || strings.EqualFold(strings.TrimSpace(cfg.OrchestratorMode), "agent")
+	if cfg.Proposer == nil && !(isAgentOrTool && cfg.OrchestrateClient != nil) {
 		return OptimizeSummary{}, fmt.Errorf("OptimizeConfig.Proposer is required")
 	}
 	r, err := newOptimizeRun(ctx, cfg)
@@ -104,6 +106,8 @@ func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, erro
 
 func (r *optimizeRun) runLoop(ctx context.Context) error {
 	switch {
+	case r.orchMode == "agent":
+		return r.runAgentMode(ctx)
 	case r.orchMode == "plan-execute" && r.cfg.Planner != nil:
 		return newPlanExecutor(r).run(ctx)
 	case r.orchMode == "pipelined" && r.cfg.Budget > 1:

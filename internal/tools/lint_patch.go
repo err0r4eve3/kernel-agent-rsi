@@ -44,6 +44,8 @@ type LintPatchRequest struct {
 	Edits             []patch.EditOp          `json:"edits,omitempty"`
 	HashlineEdits     []patch.HashlineOp      `json:"hashline_edits,omitempty"`
 	ParamOverrides    map[string]string       `json:"param_overrides,omitempty"`
+	AutoFix           bool                    `json:"autofix,omitempty"`
+	Diagnostic        string                  `json:"diagnostic,omitempty"`
 	AllowWholeFile    bool                    `json:"allow_whole_file,omitempty"`
 	MaxEdits          int                     `json:"max_edits,omitempty"`
 	MaxReplaceBytes   int                     `json:"max_replace_bytes,omitempty"`
@@ -69,6 +71,8 @@ type LintPatchResult struct {
 	WarningCount   int                     `json:"warning_count"`
 	Errors         []verify.LintDiagnostic `json:"errors,omitempty"`
 	Warnings       []verify.LintDiagnostic `json:"warnings,omitempty"`
+	Autofixed      bool                    `json:"autofixed,omitempty"`
+	AutofixActions []patch.AutofixAction   `json:"autofix_actions,omitempty"`
 	PatchedSource  string                  `json:"-"`
 }
 
@@ -96,6 +100,12 @@ func (r LintPatchResult) ToolSummary() map[string]any {
 	}
 	if len(r.Warnings) > 0 {
 		out["warnings"] = r.Warnings
+	}
+	if r.Autofixed {
+		out["autofixed"] = true
+	}
+	if len(r.AutofixActions) > 0 {
+		out["autofix_actions"] = r.AutofixActions
 	}
 	return out
 }
@@ -248,6 +258,28 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, pErr)
 			return res
+		}
+	}
+
+	// Optional zero-LLM mechanical repair (64-lane shuffle mask/width, tl.constexpr, indentation, headers).
+	if req.AutoFix {
+		targetWarp := 0
+		if req.ArchSpec != nil && req.ArchSpec.WarpSize != nil {
+			targetWarp = int(*req.ArchSpec.WarpSize)
+		} else if req.Policy != nil && req.Policy.TargetWarpSize != nil {
+			targetWarp = int(*req.Policy.TargetWarpSize)
+		}
+		af := patch.AutoFix(res.PatchedSource, patch.AutofixOptions{
+			FilePath:       req.FilePath,
+			Diagnostic:     req.Diagnostic,
+			TargetWarpSize: targetWarp,
+		})
+		if af.Changed && checkProtectedWholeFile(protectBase, af.Source, pats) == "" {
+			if protectBase == "" || len(patch.ValidateLockedRegions(protectBase, af.Source, patch.LockPolicy{})) == 0 {
+				res.PatchedSource = af.Source
+				res.Autofixed = true
+				res.AutofixActions = af.Actions
+			}
 		}
 	}
 

@@ -5,21 +5,39 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+var (
+	cliBinOnce sync.Once
+	cliBinPath string
+	cliBinErr  string
+)
+
 func buildCLIBin(t *testing.T, root string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "kernel-agent-rsi")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
-	cmd.Dir = root
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build CLI failed: %v\n%s", err, string(out))
+	cliBinOnce.Do(func() {
+		dir := funnelTestDir
+		if dir == "" {
+			dir = t.TempDir()
+		}
+		bin := filepath.Join(dir, "kernel-agent-rsi")
+		cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			cliBinErr = err.Error() + "\n" + string(out)
+			return
+		}
+		cliBinPath = bin
+	})
+	if cliBinErr != "" {
+		t.Fatalf("build CLI failed: %s", cliBinErr)
 	}
-	return bin
+	return cliBinPath
 }
 
 func repoRoot(t *testing.T) string {

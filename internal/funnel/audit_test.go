@@ -19,6 +19,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+var funnelTestDir string
+
 // TestMain lets the test binary act as the adapter-cmd bridge process.
 func TestMain(m *testing.M) {
 	if os.Getenv("KARSI_TEST_BRIDGE") == "1" && len(os.Args) > 1 && os.Args[1] == "adapter-cmd" {
@@ -28,7 +30,15 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	dir, err := os.MkdirTemp("", "karsi-funnel-test-*")
+	if err != nil {
+		panic(err)
+	}
+	funnelTestDir = dir
+	_ = os.Setenv("KARSI_GPU_LOCK_DIR", filepath.Join(dir, "locks"))
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // auditScreen builds a T1-only screen over a shell adapter. The control source holds "control".

@@ -226,7 +226,9 @@ func (lh *longHorizonEngine) Observe(
 		}
 
 		// 1b. Feed back retrieval outcome for previously recalled ACE playbook bullets and prune harmful entries.
-		if len(lh.lastRecalledBulletIDs) > 0 {
+		// When explicit white-box attribution (agent mode or explicit evidence_refs) is active, only cited bullets
+		// are credited or blamed in appendAttribution so unrelated explorations never wipe out valid bullets.
+		if len(lh.lastRecalledBulletIDs) > 0 && !cand.HasExplicitRefs && (sum == nil || sum.Telemetry.OrchestratorMode != "agent") {
 			action := ""
 			if cand.Valid && cand.SpeedupPct > 0 {
 				action = "bump_helpful"
@@ -242,8 +244,8 @@ func (lh *longHorizonEngine) Observe(
 				_, _ = lh.storeDB.PrunePlaybook(ctx, lh.campaignID, 24, 2)
 				_, _ = lh.storeDB.PrunePlaybook(ctx, "global", 24, 2)
 			}
-			lh.lastRecalledBulletIDs = nil
 		}
+		lh.lastRecalledBulletIDs = nil
 
 		// 2. A gain becomes experience now, or after the champion re-test when that is on.
 		marginalPct := cand.SpeedupPct

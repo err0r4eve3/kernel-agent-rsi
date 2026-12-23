@@ -72,6 +72,10 @@ type ScreenConfig struct {
 	// DisableIdenticalBinaryShortCircuit keeps timing candidates whose native binary
 	// equals the control's (for adapters whose signature does not cover the whole binary).
 	DisableIdenticalBinaryShortCircuit bool
+	// DisableISAGate skips post-compile canonical ISA no-op and resource-cliff pre-gating.
+	DisableISAGate bool
+	// ISAGate configures spill-explosion and shared/LDS residency-cliff thresholds.
+	ISAGate ISAGateConfig
 	// OracleConfig overrides the harness-provided tolerance for oracle samples.
 	OracleConfig map[string]any
 	// T1PruneMaxRegressionPct prunes candidates at T1 when weighted T1 gain % is below this

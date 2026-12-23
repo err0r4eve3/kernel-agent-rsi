@@ -112,6 +112,24 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			}
 			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, procs)
 			r.sum.Telemetry.ChampionConfirmed = true
+			spRatio := 1.0
+			if best.ConfirmGainPct != nil && *best.ConfirmGainPct < 100 {
+				spRatio = round3(100.0 / (100.0 - *best.ConfirmGainPct))
+			}
+			cg := 0.0
+			if best.ConfirmGainPct != nil {
+				cg = round3(*best.ConfirmGainPct)
+			}
+			r.appendAttribution(ctx, AttributionRecord{
+				Kind:          "confirm",
+				StepID:        "confirm-" + best.ID,
+				ParentID:      best.ParentID,
+				MechanismTag:  best.Family,
+				Verdict:       "CONFIRMED_GAIN",
+				Valid:         true,
+				GainVsRootPct: cg,
+				SpeedupVsRoot: spRatio,
+			})
 			r.storeConfirmedGain(ctx, best)
 			return nil
 		}

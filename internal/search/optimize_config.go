@@ -215,22 +215,26 @@ type SlowLLMTelemetry struct {
 	PrecompileMs              int64   `json:"precompile_ms,omitempty"`
 	IsolationChecks           int     `json:"isolation_checks,omitempty"`
 	IsolatedFailures          int     `json:"isolated_failures,omitempty"`
+	AttributionSteps          int     `json:"attribution_steps,omitempty"`
+	AgentEpochResets          int     `json:"agent_epoch_resets,omitempty"`
 }
 
 // OptimizeSummary is persisted to output_dir/optimize-summary.json.
 type OptimizeSummary struct {
-	Strategy      Strategy          `json:"strategy"`
-	IterationsRun int               `json:"iterations_run"`
-	RepairTries   int               `json:"repair_tries"`
-	Duplicates    int               `json:"duplicates_skipped"`
-	Best          *Candidate        `json:"best,omitempty"`
-	StopReason    string            `json:"stop_reason,omitempty"` // set when the run ended early
-	RecordingPath string            `json:"recording_path,omitempty"`
-	Portfolio     PortfolioSummary  `json:"portfolio"`
-	Telemetry     SlowLLMTelemetry  `json:"telemetry"`
-	GridOccupied  int               `json:"grid_occupied"`
-	Pareto        ParetoReport      `json:"pareto"`
-	Candidates    []*Candidate      `json:"candidates"`
-	TuneReport    *TuneReport       `json:"tune_report,omitempty"`
-	Dispatch      *DispatchArtifact `json:"dispatch,omitempty"`
+	Strategy        Strategy          `json:"strategy"`
+	IterationsRun   int               `json:"iterations_run"`
+	RepairTries     int               `json:"repair_tries"`
+	Duplicates      int               `json:"duplicates_skipped"`
+	Best            *Candidate        `json:"best,omitempty"`
+	StopReason      string            `json:"stop_reason,omitempty"` // set when the run ended early
+	RecordingPath   string            `json:"recording_path,omitempty"`
+	AttributionPath string            `json:"attribution_path,omitempty"`
+	DropoutHunks    []HunkAttribution `json:"dropout_hunks,omitempty"`
+	Portfolio       PortfolioSummary  `json:"portfolio"`
+	Telemetry       SlowLLMTelemetry  `json:"telemetry"`
+	GridOccupied    int               `json:"grid_occupied"`
+	Pareto          ParetoReport      `json:"pareto"`
+	Candidates      []*Candidate      `json:"candidates"`
+	TuneReport      *TuneReport       `json:"tune_report,omitempty"`
+	Dispatch        *DispatchArtifact `json:"dispatch,omitempty"`
 }

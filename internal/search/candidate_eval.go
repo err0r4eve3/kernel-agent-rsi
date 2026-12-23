@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
 // attemptResult says how the bounded repair loop continues after one step.
@@ -51,11 +52,12 @@ type candidateEval struct {
 	outcome    *evalOutcome
 
 	// Carried from a failed attempt into the next repair request.
-	attempt    int
-	prop       ProposalResponse
-	diagTrace  string
-	brokenSrc  string
-	errorLines []int
+	attempt      int
+	autofixCount int
+	prop         ProposalResponse
+	diagTrace    string
+	brokenSrc    string
+	errorLines   []int
 
 	// Result of the current attempt.
 	sweepOnly bool // the proposal only sweeps parameters of the unchanged parent
@@ -91,9 +93,10 @@ func (r *optimizeRun) evalProposal(ctx context.Context, req evalRequest) evalOut
 			stagingTTL: req.stagingTTL,
 			expectRes:  req.expectRes,
 			tag:        fmt.Sprintf("%sit%02d", r.idPrefix, req.snap.iter),
-			fam:        item.Family,
-			outcome:    &outcome,
-			prop:       item,
+			fam:          item.Family,
+			outcome:      &outcome,
+			autofixCount: item.AutofixCount,
+			prop:         item,
 		}
 		if len(req.prop.Batch) > 0 {
 			c.tag = fmt.Sprintf("%sit%02d-b%d", r.idPrefix, req.snap.iter, bIdx)
@@ -161,6 +164,41 @@ func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptR
 
 // requestRepair asks the proposer to fix the previous attempt; false means the call failed.
 func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool {
+	if c.brokenSrc != "" {
+		targetWarp := 0
+		if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.WarpSize != nil {
+			targetWarp = int(*r.cfg.ArchSpec.WarpSize)
+		} else if r.cfg.LintPolicy != nil && r.cfg.LintPolicy.TargetWarpSize != nil {
+			targetWarp = int(*r.cfg.LintPolicy.TargetWarpSize)
+		}
+		af := patch.AutoFix(c.brokenSrc, patch.AutofixOptions{
+			FilePath:       "candidate" + r.ext,
+			Diagnostic:     c.diagTrace,
+			TargetWarpSize: targetWarp,
+		})
+		if af.Changed && af.Source != c.brokenSrc &&
+			tools.CheckProtectedDiff(c.snap.parentSource, af.Source, r.cfg.ProtectedPatterns) == "" &&
+			len(patch.ValidateLockedRegions(c.snap.parentSource, af.Source, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures})) == 0 {
+			r.sum.RepairTries++
+			r.mu.Lock()
+			r.sum.Telemetry.AutoRepairsApplied += len(af.Actions)
+			r.mu.Unlock()
+			c.autofixCount += len(af.Actions)
+			c.prop = ProposalResponse{
+				CandidateSource: af.Source,
+				Family:          c.fam,
+				Hypothesis:      c.prop.Hypothesis,
+				EvidenceRefs:    c.prop.EvidenceRefs,
+				TargetCases:     c.prop.TargetCases,
+				AutofixCount:    c.autofixCount,
+				precheckedDraft: true,
+			}
+			return true
+		}
+	}
+	if r.cfg.Proposer == nil {
+		return false
+	}
 	r.sum.RepairTries++
 	errWin := patch.ExtractErrorWindow(c.brokenSrc, c.errorLines, 8)
 	rReq, rTurn := r.buildTurn(r.execSession, turnSpec{
@@ -192,6 +230,7 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 	if r.execSession != nil {
 		r.execSession.CommitPrepared(rTurn, CompactAssistantJSON(repaired))
 	}
+	c.autofixCount += repaired.AutofixCount
 	c.prop = repaired
 	return true
 }
@@ -200,6 +239,7 @@ func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool 
 func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 	src, autoRepCnt, merr := materializeProposal(c.snap.parentSource, c.brokenSrc, c.prop)
 	if autoRepCnt > 0 {
+		c.autofixCount += autoRepCnt
 		r.mu.Lock()
 		r.sum.Telemetry.AutoRepairsApplied += autoRepCnt
 		r.mu.Unlock()

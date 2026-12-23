@@ -43,6 +43,13 @@ func (t *tuner) sweepEagle() error {
 	if err != nil {
 		return err
 	}
+	studyID := t.cfg.StudyID
+	if studyID == "" {
+		studyID = "autotune-eagle"
+	}
+	if t.cfg.Store != nil {
+		_ = opt.LoadFromStore(t.cfg.Ctx, t.cfg.Store, studyID)
+	}
 	for i := 0; i < maxTrials; i++ {
 		trialID, parentFlyID, dna := opt.Suggest()
 		params := space.FlattenActive(dna)
@@ -54,10 +61,6 @@ func (t *tuner) sweepEagle() error {
 		opt.Update(trialID, parentFlyID, dna, tr.SpeedupPct, tr.Passed && !tr.Pruned)
 	}
 	if t.cfg.Store != nil {
-		studyID := t.cfg.StudyID
-		if studyID == "" {
-			studyID = "autotune-eagle"
-		}
 		_ = opt.SaveToStore(t.cfg.Ctx, t.cfg.Store, studyID)
 	}
 	return nil

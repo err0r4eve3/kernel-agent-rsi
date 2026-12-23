@@ -45,6 +45,7 @@ type ScreenReport struct {
 	PtxasReport         *verify.PtxasReport            `json:"ptxas_report,omitempty"`
 	CompilerDiag        *verify.CompilerDiagReport     `json:"compiler_diag,omitempty"`
 	ResourceDiff        *verify.ResourceDiffReport     `json:"resource_diff,omitempty"`
+	ISAGate             *ISAGateReport                 `json:"isa_gate,omitempty"`
 	NumericalDiag       *verify.NumericalDiagReport    `json:"numerical_diag,omitempty"`
 	DiagnosticTrace     string                         `json:"diagnostic_trace,omitempty"`
 	ErrorStage          string                         `json:"error_stage,omitempty"`

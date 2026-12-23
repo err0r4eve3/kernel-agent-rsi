@@ -28,6 +28,7 @@ var nonPathArgs = map[string]bool{
 	"content":          true,
 	"control_stderr":   true,
 	"device_name":      true,
+	"diagnostic":       true,
 	"domain":           true,
 	"episode_id":       true,
 	"family":           true,

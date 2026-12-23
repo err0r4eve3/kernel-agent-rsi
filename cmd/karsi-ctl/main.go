@@ -41,6 +41,8 @@ func run(args []string) error {
 		return cmdTask(args[1:])
 	case "watch":
 		return cmdWatch(args[1:])
+	case "explain":
+		return cmdExplain(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -55,7 +57,8 @@ Commands:
   harness  validate|experience-put|experience-search
   gateway  serve
   task     create|resume|suspend|branch|list
-  watch    live terminal monitor (--db/--summary/--queue/--guard-log --once)`)
+  watch    live terminal monitor (--db/--summary/--queue/--guard-log --once)
+  explain  render white-box causal attribution waterfall (--run-dir [--json])`)
 }
 
 func printJSON(v any) error {

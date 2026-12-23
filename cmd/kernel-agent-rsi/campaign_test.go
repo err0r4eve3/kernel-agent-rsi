@@ -14,6 +14,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // harnessScript stands in for a compiler, a checker and a timer. A kernel states its own latency, so the
@@ -435,7 +436,7 @@ func TestCampaignRefusesAChangedJudge(t *testing.T) {
 func TestExhaustedBudgetStillConfirms(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
-	f.start("--max-submissions", "1")
+	f.start("--max-submissions", "1", "--max-wall-seconds", "600", "--max-gpu-seconds", "600")
 	var won search.ScoreOutcome
 	rep := f.judged(&won, kernelSource(60, "a += 1;"), "score", "root", "tiling")
 	if !rep.Budget.Exhausted {
@@ -449,6 +450,14 @@ func TestExhaustedBudgetStillConfirms(t *testing.T) {
 	f.run(&out, "finish")
 	if out.State != "closed" || out.Champion == nil || out.Champion.Champion != rep.ID {
 		t.Fatalf("the re-test must not depend on the budget: %+v", out)
+	}
+	db, err := store.Open(filepath.Join(f.root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if edges, err := db.QueryExperienceEdges(t.Context(), "c1", "", "", 10); err != nil || len(edges) == 0 {
+		t.Fatalf("a campaign with a time budget kept no experience: %v %v", edges, err)
 	}
 }
 

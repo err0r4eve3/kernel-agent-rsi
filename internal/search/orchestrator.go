@@ -35,9 +35,9 @@ type optimizeRun struct {
 	defaultDev  int
 
 	holdLessons bool // learn collects in lessons instead of running at once
-	lessons     []func()
+	lessons     []func(context.Context)
 
-	idPrefix    string // "" in the first run, "s<n>-" when run n resumes a state file
+	idPrefix string // "" in the first run, "s<n>-" when run n resumes a state file
 
 	probeReg     *probe.Registry
 	preflightIDs []string

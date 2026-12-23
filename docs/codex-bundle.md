@@ -52,6 +52,8 @@ kernel-agent-rsi campaign run --agent codex --workspace ./work
 
 启动器拉起代理。会话结束、崩溃或断流后，它用新会话接着跑，预算累计计算；预算用完后复测冠军并输出报告。`--agent claude` 同理。其他代理用 `--agent custom -- <命令> {prompt} {mcp_config}`。每个会话的日志和 token 用量在 `.karsi-campaigns/<战役>/sessions/`。
 
+Codex 只把 `HOME`、`PATH` 等少数环境变量传给 MCP 服务。安装脚本已在 `env_vars` 里放行常见的显卡与工具链变量；你的工具链还需要别的变量时，把名字加进 `~/.codex/config.toml` 的这一项。`campaign run` 会自动放行全部非密钥变量。
+
 ## 内网慢模型
 
 Codex 不认识自部署模型时，会用很小的默认上下文并反复压缩；端点吐字慢时，会因流式空闲超时退出。在 `~/.codex/config.toml` 里写明这几项，数值按你的模型改：

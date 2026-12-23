@@ -104,7 +104,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	}
 	r.arch.Record(candRec, c.src)
 	if r.lh != nil {
-		r.learn(func() {
+		r.learn(ctx, func(ctx context.Context) {
 			r.lh.Observe(ctx, candRec, c.snap.parentSource, c.src, c.rep.ErrorStage, c.rep.CompilerDiag, &r.sum)
 		})
 	}

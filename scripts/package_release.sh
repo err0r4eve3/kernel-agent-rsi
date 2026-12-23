@@ -230,6 +230,7 @@ if [ "$VERIFY" -eq 1 ]; then
   [ -L "$VERIFY_DIR/codex/config.toml" ] || { echo "install.sh replaced the linked config.toml" >&2; exit 1; }
   grep -qF 'model = "kept"' "$VERIFY_DIR/dotfile.toml"
   grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/dotfile.toml"
+  grep -q '^env_vars = .*"CUDA_VISIBLE_DEVICES"' "$VERIFY_DIR/dotfile.toml"
   grep -q 'args = .*"--adapter-spec", ".*/c_cpu_adapter/adapter-spec.json"' "$VERIFY_DIR/codex/config.toml"
   grep -q '"--adapter-spec"' "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"
 

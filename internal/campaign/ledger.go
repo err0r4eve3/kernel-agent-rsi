@@ -445,8 +445,9 @@ func (l *Ledger) Stop(ctx context.Context, reason string) error {
 // Evaluation is the outcome of one submission, together with what may only happen once it counts.
 type Evaluation struct {
 	store.SubmissionOutcome
-	// OnAccepted runs after the ledger recorded the outcome as done. A refused result never gets there.
-	OnAccepted func()
+	// OnAccepted runs after the ledger recorded the outcome as done. A refused result never gets there. It
+	// gets a context of its own, because the one of the evaluation has ended with the time limit.
+	OnAccepted func(ctx context.Context)
 }
 
 // EvalFunc evaluates one submission from the ledger's copy of its source. An error means the environment
@@ -475,7 +476,7 @@ func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) err
 			return err
 		}
 		if settled && out.State == store.SubmissionDone && out.OnAccepted != nil {
-			out.OnAccepted()
+			out.OnAccepted(ctx)
 		}
 	}
 	return ctx.Err()

@@ -272,6 +272,8 @@ write_codex_toml() {
 command = "$(toml_escape "$SERVER_BIN")"
 args = [$(quoted_args "$@")]
 tool_timeout_sec = 120
+# Codex passes only HOME, PATH and the like to a server. Name here what else your toolchain needs.
+env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_CAMPAIGN_ROOT", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
 
 [mcp_servers.kernel-agent-rsi.env]
 KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"

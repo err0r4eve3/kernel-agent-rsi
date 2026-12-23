@@ -156,7 +156,7 @@ func (r *optimizeRun) baselineProfilePath() string {
 }
 
 // loadBaselineProfile reads the profile that an earlier worker kept. Without one, measure lets this worker
-// take it. A profiler that fails leaves no file, so the next worker tries again.
+// take it. When the profiler fails, later submissions try again, but only a few times: each try costs GPU time.
 func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
 	if r.cfg.ProfileSummary != "" {
 		return
@@ -164,20 +164,28 @@ func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
 	if b, err := os.ReadFile(r.baselineProfilePath()); err == nil {
 		r.cfg.ProfileSummary = string(b)
 	} else if measure {
+		const maxTries = 3
+		failures := r.baselineProfilePath() + ".failures"
+		tried, _ := os.ReadFile(failures)
+		if len(tried) >= maxTries {
+			return
+		}
 		if r.profileBaseline(ctx); r.cfg.ProfileSummary != "" {
 			_ = os.WriteFile(r.baselineProfilePath(), []byte(r.cfg.ProfileSummary), 0o644)
+		} else if ctx.Err() == nil {
+			_ = os.WriteFile(failures, append(tried, 'x'), 0o644)
 		}
 	}
 }
 
 // learn runs f, which teaches later work something from a result. In a campaign it waits until the ledger
 // has accepted the result.
-func (r *optimizeRun) learn(f func()) {
+func (r *optimizeRun) learn(ctx context.Context, f func(context.Context)) {
 	if r.holdLessons {
 		r.lessons = append(r.lessons, f)
 		return
 	}
-	f()
+	f(ctx)
 }
 
 // evalSubmission judges one submission. An error means that the environment failed. Nothing it learns
@@ -193,12 +201,12 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 	}
 	r.holdLessons = true
 	out, err := r.judgeSubmission(ctx, s, path)
-	return campaign.Evaluation{SubmissionOutcome: out, OnAccepted: func() {
+	return campaign.Evaluation{SubmissionOutcome: out, OnAccepted: func(ctx context.Context) {
 		if err := release(); err != nil {
 			fmt.Fprintf(os.Stderr, "submission %s: its experience was not kept: %v\n", s.ID, err)
 		}
 		for _, f := range r.lessons {
-			f()
+			f(ctx)
 		}
 	}}, err
 }

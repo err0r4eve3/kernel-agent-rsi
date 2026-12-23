@@ -261,7 +261,7 @@ func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
 			if ok && pok {
 				gain := *node
 				gain.SpeedupPct = 100 * (1 - math.Exp(-total*steps[i]/sum))
-				r.learn(func() { r.lh.storeGain(ctx, gain, parentSrc, src, &r.sum) })
+				r.learn(ctx, func(ctx context.Context) { r.lh.storeGain(ctx, gain, parentSrc, src, &r.sum) })
 			}
 		}
 		parent = node

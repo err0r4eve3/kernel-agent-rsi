@@ -87,7 +87,11 @@ func workerMain(dir, id, job string) error {
 		}
 		return Evaluation{
 			SubmissionOutcome: store.SubmissionOutcome{GPUMillis: 1000, ResultJSON: `{"verdict":"GAIN"}`},
-			OnAccepted:        func() { _ = os.WriteFile(filepath.Join(dir, "learned-"+s.ID), nil, 0o644) },
+			OnAccepted: func(ctx context.Context) {
+				if ctx.Err() == nil {
+					_ = os.WriteFile(filepath.Join(dir, "learned-"+s.ID), nil, 0o644)
+				}
+			},
 		}, nil
 	})
 }
@@ -233,7 +237,7 @@ func TestInfraFailureKeepsTheSlotAndTheReason(t *testing.T) {
 }
 
 func TestWorkerThatCannotStartIsReported(t *testing.T) {
-	l, dir := newLedger(t, Budget{MaxSubmissions: ptr(1)})
+	l, dir := newLedger(t, Budget{MaxSubmissions: ptr(1), MaxWallSeconds: ptr(600)})
 	starts := filepath.Join(dir, "starts.log")
 	good := l.WorkerCmd
 	l.WorkerCmd = []string{"/bin/sh", "-c", "echo x >> '" + starts + "'; echo no verifier here >&2; exit 3"}

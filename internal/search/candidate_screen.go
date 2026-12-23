@@ -195,6 +195,10 @@ func verdictForStage(rep funnel.ScreenReport) string {
 		return "INCORRECT_ORACLE"
 	case "identical_binary":
 		return "UNCHANGED_BINARY"
+	case "isa_noop":
+		return "UNCHANGED_ISA"
+	case "resource_cliff":
+		return "RESOURCE_CLIFF"
 	default:
 		return "REJECTED_" + rep.StageReached
 	}

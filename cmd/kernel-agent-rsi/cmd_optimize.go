@@ -84,6 +84,8 @@ func cmdOptimize(args []string) error {
 	}
 	if o.optUseToolLoop || ocfg.UseToolMicroLoop {
 		enableToolMicroLoop(&ocfg, prop)
+	} else if strings.EqualFold(strings.TrimSpace(ocfg.OrchestratorMode), "agent") {
+		attachGatewayClientFromProposer(&ocfg, prop)
 	}
 	configDir, specDir := optimizeVarDirs(o)
 	if len(ocfg.CaseInfoCmd) > 0 {

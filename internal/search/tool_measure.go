@@ -376,6 +376,20 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["parent_speedup"] = parentObjective
 		res["parent_min_speedup"] = round3(parentMinSpeedup)
 	}
+	if len(summary) > 0 {
+		candUs := make(map[int]float64, len(summary))
+		for _, s := range summary {
+			candUs[s.Case] = s.CandidateUs
+		}
+		buckets, overallSOL, tailRegs := ComputeBucketPerf(cases, base, parentBase, candUs, r.solFloorsUs(), r.cfg.CaseWeights)
+		if len(buckets) > 0 {
+			res["buckets"] = buckets
+			res["weighted_sol"] = overallSOL
+		}
+		if len(tailRegs) > 0 {
+			res["tail_regression_cases"] = tailRegs
+		}
+	}
 	switch {
 	case compileErr:
 		res["error_stage"] = "compile"

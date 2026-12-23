@@ -1,0 +1,512 @@
+package search
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// BucketPerf summarizes performance and SOL score on one physical shape bucket.
+type BucketPerf struct {
+	Bucket          string  `json:"bucket"` // B0_TINY | B1_SMALL | B2_MEDIUM | B3_LARGE
+	Cases           []int   `json:"cases"`
+	SpeedupVsRoot   float64 `json:"speedup_vs_root"`
+	SpeedupVsParent float64 `json:"speedup_vs_parent,omitempty"`
+	WeightedSOL     float64 `json:"weighted_sol"`
+}
+
+// HunkAttribution prices one independent diff hunk during Optimization Dropout ablation.
+type HunkAttribution struct {
+	HunkIndex       int     `json:"hunk_index"`
+	ParentLines     [2]int  `json:"parent_lines"`
+	CandidateLines  [2]int  `json:"candidate_lines"`
+	Excerpt         string  `json:"excerpt,omitempty"`
+	MarginalGainPct float64 `json:"marginal_gain_pct"`
+	Kept            bool    `json:"kept"`
+}
+
+// AttributionRecord is one white-box causal ledger entry persisted to attribution.jsonl.
+type AttributionRecord struct {
+	Kind      string `json:"kind"` // quick_eval | screen | dropout | confirm | epoch_reset
+	Timestamp string `json:"timestamp"`
+	StepID    string `json:"step_id"`
+	Iteration int    `json:"iteration"`
+	Epoch     int    `json:"epoch,omitempty"`
+
+	// 1. Causal intent triple (pre-execution).
+	ParentID     string   `json:"parent_id"`
+	MechanismTag string   `json:"mechanism_tag,omitempty"`
+	Hypothesis   string   `json:"hypothesis,omitempty"`
+	EvidenceRefs []string `json:"evidence_refs,omitempty"`
+
+	// 2. Code & static hardware diff.
+	CanonicalCodeHash string `json:"canonical_code_hash,omitempty"`
+	HunkCount         int    `json:"hunk_count,omitempty"`
+	LinesAdded        int    `json:"lines_added,omitempty"`
+	LinesRemoved      int    `json:"lines_removed,omitempty"`
+	ISACanonicalHash  string `json:"isa_canonical_hash,omitempty"`
+	ISANoOp           bool   `json:"isa_noop,omitempty"`
+	DeltaVGPR         int    `json:"delta_vgpr,omitempty"`
+	DeltaLDSBytes     int64  `json:"delta_lds_bytes,omitempty"`
+	DeltaSpillBytes   int64  `json:"delta_spill_bytes,omitempty"`
+	AutofixCount      int    `json:"autofix_count,omitempty"`
+
+	// 3. Bucketed performance & SOL diff.
+	Verdict             string       `json:"verdict"`
+	Valid               bool         `json:"valid"`
+	GainVsRootPct       float64      `json:"gain_vs_root_pct,omitempty"`
+	DeltaVsParentPct    float64      `json:"delta_vs_parent_pct,omitempty"`
+	SpeedupVsRoot       float64      `json:"speedup_vs_root,omitempty"`
+	SpeedupVsParent     float64      `json:"speedup_vs_parent,omitempty"`
+	WeightedSOL         float64      `json:"weighted_sol,omitempty"`
+	Buckets             []BucketPerf `json:"buckets,omitempty"`
+	TailRegressionCases []int        `json:"tail_regression_cases,omitempty"`
+
+	// 4. Cost, gating & post-ablation hunk pricing.
+	LLMThinkMs      int64             `json:"llm_think_ms,omitempty"`
+	GPUEvalMs       int64             `json:"gpu_eval_ms,omitempty"`
+	InputTokens     int               `json:"input_tokens,omitempty"`
+	OutputTokens    int               `json:"output_tokens,omitempty"`
+	ReasoningTokens int               `json:"reasoning_tokens,omitempty"`
+	GateBlockedBy   string            `json:"gate_blocked_by,omitempty"`
+	Hunks           []HunkAttribution `json:"hunks,omitempty"`
+}
+
+func (r *optimizeRun) attributionFile() string {
+	return filepath.Join(r.outDir, "attribution.jsonl")
+}
+
+func (r *optimizeRun) appendAttribution(ctx context.Context, rec AttributionRecord) {
+	if rec.Timestamp == "" {
+		rec.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	path := r.attributionFile()
+	if f, ferr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
+		_, _ = f.Write(append(b, '\n'))
+		_ = f.Close()
+		r.sum.AttributionPath = path
+		r.sum.Telemetry.AttributionSteps++
+	}
+	db := r.cfg.Store
+	campID := r.campaignID
+	r.mu.Unlock()
+
+	// Feed explicitly cited playbook bullets back to SQLite store when a screen verdict is decided.
+	if db != nil && rec.Kind == "screen" && len(rec.EvidenceRefs) > 0 {
+		action := ""
+		if rec.Valid && (rec.DeltaVsParentPct > 0 || (rec.ParentID == "root" && rec.GainVsRootPct > 0)) {
+			action = "bump_helpful"
+		} else if !rec.Valid && rec.Verdict != "NOISY" && rec.Verdict != "INCONCLUSIVE" && rec.Verdict != "CONTROL_ONLY" {
+			action = "bump_harmful"
+		}
+		if action != "" {
+			var deltas []store.PlaybookDelta
+			for _, ref := range rec.EvidenceRefs {
+				ref = strings.TrimSpace(ref)
+				if strings.HasPrefix(ref, "pb-") {
+					deltas = append(deltas, store.PlaybookDelta{Action: action, ID: ref})
+				} else if ref != "" && campID != "" && action == "bump_helpful" {
+					deltas = append(deltas, store.PlaybookDelta{
+						Action:  "add",
+						Scope:   campID,
+						Section: "verified-evidence",
+						Content: fmt.Sprintf("Evidence %s drove %s (+%.2f%% vs parent on %s)", ref, rec.MechanismTag, rec.DeltaVsParentPct, rec.StepID),
+					})
+				}
+			}
+			if len(deltas) > 0 {
+				_ = db.ApplyPlaybookDeltas(ctx, deltas)
+			}
+		}
+	}
+}
+
+// ComputeBucketPerf partitions cases into up to 4 physical scale buckets (B0_TINY..B3_LARGE),
+// evaluates traffic-weighted SOL score via campaign.ComputeWeightedSOL, and lists tail regressions.
+func ComputeBucketPerf(
+	cases []int,
+	rootUs, parentUs, candUs, solFloorUs map[int]float64,
+	weights map[int]float64,
+) (buckets []BucketPerf, overallSOL float64, tailRegCases []int) {
+	if len(cases) == 0 || len(candUs) == 0 {
+		return nil, 0, nil
+	}
+	ordered := slices.Clone(cases)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		bi, bj := rootUs[ordered[i]], rootUs[ordered[j]]
+		if bi > 0 && bj > 0 && bi != bj {
+			return bi < bj
+		}
+		return ordered[i] < ordered[j]
+	})
+
+	names := []string{"B0_TINY", "B1_SMALL", "B2_MEDIUM", "B3_LARGE"}
+	numBuckets := min(4, len(ordered))
+	var allSOL []campaign.SOLCase
+
+	for bIdx := 0; bIdx < numBuckets; bIdx++ {
+		lo := (bIdx * len(ordered)) / numBuckets
+		hi := ((bIdx + 1) * len(ordered)) / numBuckets
+		if lo >= hi {
+			continue
+		}
+		slice := ordered[lo:hi]
+		var bSOL []campaign.SOLCase
+		var logRoot, logParent, wSum, wParentSum float64
+		var validCases []int
+
+		for _, cid := range slice {
+			cu := candUs[cid]
+			if cu <= 0 {
+				continue
+			}
+			validCases = append(validCases, cid)
+			w := 1.0
+			if weights != nil && weights[cid] > 0 {
+				w = weights[cid]
+			}
+			ru := rootUs[cid]
+			if ru > 0 {
+				logRoot += w * math.Log(ru/cu)
+				wSum += w
+			}
+			pu := parentUs[cid]
+			if pu > 0 {
+				logParent += w * math.Log(pu/cu)
+				wParentSum += w
+				if cu > pu*1.01 {
+					tailRegCases = append(tailRegCases, cid)
+				}
+			} else if ru > 0 && cu > ru*1.01 {
+				tailRegCases = append(tailRegCases, cid)
+			}
+			floorMs := 0.0
+			if solFloorUs != nil && solFloorUs[cid] > 0 {
+				floorMs = solFloorUs[cid] / 1000.0
+			}
+			baseMs := ru / 1000.0
+			if baseMs <= 0 {
+				baseMs = cu / 1000.0
+			}
+			sc := campaign.SOLCase{
+				Name:       strconv.Itoa(cid),
+				Weight:     w,
+				CandMs:     cu / 1000.0,
+				BaseMs:     baseMs,
+				SOLFloorMs: floorMs,
+				Valid:      true,
+			}
+			bSOL = append(bSOL, sc)
+			allSOL = append(allSOL, sc)
+		}
+		if len(validCases) == 0 {
+			continue
+		}
+		bp := BucketPerf{
+			Bucket:      names[bIdx],
+			Cases:       validCases,
+			WeightedSOL: round3(campaign.ComputeWeightedSOL(bSOL).WeightedSOL),
+		}
+		if wSum > 0 {
+			bp.SpeedupVsRoot = round3(math.Exp(logRoot / wSum))
+		}
+		if wParentSum > 0 {
+			bp.SpeedupVsParent = round3(math.Exp(logParent / wParentSum))
+		}
+		buckets = append(buckets, bp)
+	}
+	if len(allSOL) > 0 {
+		overallSOL = round3(campaign.ComputeWeightedSOL(allSOL).WeightedSOL)
+	}
+	sort.Ints(tailRegCases)
+	return buckets, overallSOL, tailRegCases
+}
+
+func countSourceDiffStats(parentSrc, candSrc string) (hunks, added, removed int) {
+	_, _, hs := computeDiffHunks(parentSrc, candSrc)
+	hunks = len(hs)
+	for _, h := range hs {
+		removed += maxInt(0, h.pEnd-h.pStart)
+		added += maxInt(0, h.cEnd-h.cStart)
+	}
+	return hunks, added, removed
+}
+
+func (r *optimizeRun) solFloorsUs() map[int]float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[int]float64, len(r.baselineUs))
+	for cid, base := range r.baselineUs {
+		if base <= 0 {
+			continue
+		}
+		if hr, ok := r.headroomUs[cid]; ok && hr > 0 && base > hr {
+			out[cid] = base - hr
+		}
+	}
+	return out
+}
+
+// LoadAttributionLedger reads every JSONL entry from attribution.jsonl.
+func LoadAttributionLedger(path string) ([]AttributionRecord, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var out []AttributionRecord
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec AttributionRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return out, err
+		}
+		out = append(out, rec)
+	}
+	return out, sc.Err()
+}
+
+// EvidenceAttribution summarizes causal effectiveness of one cited KB card, profiler stall, or bullet.
+type EvidenceAttribution struct {
+	Ref              string  `json:"ref"`
+	Uses             int     `json:"uses"`
+	Wins             int     `json:"wins"`
+	Regressions      int     `json:"regressions"`
+	MeanParentDelta  float64 `json:"mean_parent_delta_pct"`
+}
+
+// ExplainReport is the white-box causal waterfall view rendered by `karsi-ctl explain`.
+type ExplainReport struct {
+	RunDir           string                `json:"run_dir"`
+	Mode             string                `json:"mode,omitempty"`
+	StopReason       string                `json:"stop_reason,omitempty"`
+	BestID           string                `json:"best_id,omitempty"`
+	BestSpeedupPct   float64               `json:"best_speedup_pct,omitempty"`
+	Confirmed        bool                  `json:"confirmed"`
+	TotalSteps       int                   `json:"total_steps"`
+	TotalLLMThinkMs  int64                 `json:"total_llm_think_ms"`
+	TotalGPUEvalMs   int64                 `json:"total_gpu_eval_ms"`
+	TotalInputTok    int                   `json:"total_input_tokens"`
+	TotalOutputTok   int                   `json:"total_output_tokens"`
+	TotalReasonTok   int                   `json:"total_reasoning_tokens"`
+	EpochResets      int                   `json:"epoch_resets"`
+	GateRejectCounts map[string]int        `json:"gate_reject_counts,omitempty"`
+	LineageSteps     []AttributionRecord   `json:"lineage_steps"`
+	EvidenceStats    []EvidenceAttribution `json:"evidence_stats,omitempty"`
+	DropoutHunks     []HunkAttribution     `json:"dropout_hunks,omitempty"`
+}
+
+// ExplainRunDir builds a complete white-box causal attribution report from a run output directory.
+func ExplainRunDir(runDir string) (ExplainReport, error) {
+	rep := ExplainReport{
+		RunDir:           runDir,
+		GateRejectCounts: make(map[string]int),
+	}
+	sumPath := filepath.Join(runDir, "optimize-summary.json")
+	if sb, err := os.ReadFile(sumPath); err == nil {
+		var sum OptimizeSummary
+		if json.Unmarshal(sb, &sum) == nil {
+			rep.Mode = sum.Telemetry.OrchestratorMode
+			rep.StopReason = sum.StopReason
+			rep.Confirmed = sum.Telemetry.ChampionConfirmed
+			rep.TotalLLMThinkMs = sum.Telemetry.TotalLLMMs
+			rep.TotalGPUEvalMs = sum.Telemetry.TotalEvalMs
+			rep.TotalInputTok = sum.Telemetry.TotalInputTokens
+			rep.TotalOutputTok = sum.Telemetry.TotalOutputTokens
+			rep.TotalReasonTok = sum.Telemetry.TotalReasoningTokens
+			if sum.Best != nil {
+				rep.BestID = sum.Best.ID
+				rep.BestSpeedupPct = sum.Best.SpeedupPct
+			}
+			if len(sum.DropoutHunks) > 0 {
+				rep.DropoutHunks = sum.DropoutHunks
+			}
+		}
+	}
+	attrPath := filepath.Join(runDir, "attribution.jsonl")
+	recs, err := LoadAttributionLedger(attrPath)
+	if err != nil {
+		return rep, err
+	}
+	type evAcc struct {
+		uses, wins, regs int
+		sumDelta         float64
+	}
+	evMap := map[string]*evAcc{}
+	var thinkSum, evalSum int64
+	var inSum, outSum, reasonSum int
+
+	for _, r := range recs {
+		rep.TotalSteps++
+		thinkSum += r.LLMThinkMs
+		evalSum += r.GPUEvalMs
+		inSum += r.InputTokens
+		outSum += r.OutputTokens
+		reasonSum += r.ReasoningTokens
+		if r.GateBlockedBy != "" {
+			rep.GateRejectCounts[r.GateBlockedBy]++
+		}
+		switch r.Kind {
+		case "epoch_reset":
+			rep.EpochResets++
+		case "dropout":
+			if len(r.Hunks) > 0 {
+				rep.DropoutHunks = r.Hunks
+			}
+		case "screen", "confirm", "quick_eval":
+			rep.LineageSteps = append(rep.LineageSteps, r)
+		}
+		if r.Kind == "screen" {
+			for _, ref := range r.EvidenceRefs {
+				ref = strings.TrimSpace(ref)
+				if ref == "" {
+					continue
+				}
+				a := evMap[ref]
+				if a == nil {
+					a = &evAcc{}
+					evMap[ref] = a
+				}
+				a.uses++
+				a.sumDelta += r.DeltaVsParentPct
+				if r.Valid && (r.DeltaVsParentPct > 0 || (r.ParentID == "root" && r.GainVsRootPct > 0)) {
+					a.wins++
+				} else if !r.Valid || r.DeltaVsParentPct < 0 {
+					a.regs++
+				}
+			}
+		}
+	}
+	if rep.TotalLLMThinkMs == 0 {
+		rep.TotalLLMThinkMs = thinkSum
+	}
+	if evalSum > rep.TotalGPUEvalMs {
+		rep.TotalGPUEvalMs = evalSum
+	}
+	if rep.TotalInputTok == 0 {
+		rep.TotalInputTok = inSum
+	}
+	if rep.TotalOutputTok == 0 {
+		rep.TotalOutputTok = outSum
+	}
+	if rep.TotalReasonTok == 0 {
+		rep.TotalReasonTok = reasonSum
+	}
+	for ref, a := range evMap {
+		rep.EvidenceStats = append(rep.EvidenceStats, EvidenceAttribution{
+			Ref:             ref,
+			Uses:            a.uses,
+			Wins:            a.wins,
+			Regressions:     a.regs,
+			MeanParentDelta: math.Round((a.sumDelta/float64(a.uses))*100) / 100,
+		})
+	}
+	sort.Slice(rep.EvidenceStats, func(i, j int) bool {
+		if rep.EvidenceStats[i].Wins != rep.EvidenceStats[j].Wins {
+			return rep.EvidenceStats[i].Wins > rep.EvidenceStats[j].Wins
+		}
+		return rep.EvidenceStats[i].Ref < rep.EvidenceStats[j].Ref
+	})
+	return rep, nil
+}
+
+// Markdown renders a self-explanatory white-box causal waterfall report.
+func (rep ExplainReport) Markdown() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Causal Attribution Report (`%s`)\n\n", rep.RunDir)
+	fmt.Fprintf(&sb, "- **Best**: `%s` (`%+.2f%%` vs root, confirmed=`%v`) | **Mode**: `%s` | **Steps**: `%d` (epoch resets=`%d`)\n",
+		rep.BestID, rep.BestSpeedupPct, rep.Confirmed, rep.Mode, rep.TotalSteps, rep.EpochResets)
+	reasonPct := 0.0
+	if rep.TotalOutputTok > 0 {
+		reasonPct = 100.0 * float64(rep.TotalReasonTok) / float64(rep.TotalOutputTok)
+	}
+	fmt.Fprintf(&sb, "- **Budget Breakdown**: LLM=`%dms` | GPU Eval=`%dms` | Input=`%d` tok | Output=`%d` tok (reasoning=`%.1f%%`)\n",
+		rep.TotalLLMThinkMs, rep.TotalGPUEvalMs, rep.TotalInputTok, rep.TotalOutputTok, reasonPct)
+	if rep.StopReason != "" {
+		fmt.Fprintf(&sb, "- **Stop Reason**: `%s`\n", rep.StopReason)
+	}
+
+	if len(rep.LineageSteps) > 0 {
+		sb.WriteString("\n## 1. Lineage & Bucket Waterfall\n\n")
+		sb.WriteString("| Kind | Step | Parent -> Mechanism | Verdict | vs Parent | vs Root | SOL | Static Diff | Blocked/Hypothesis |\n")
+		sb.WriteString("| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |\n")
+		for _, s := range rep.LineageSteps {
+			st := fmt.Sprintf("hunks=%d +%d/-%d", s.HunkCount, s.LinesAdded, s.LinesRemoved)
+			if s.DeltaVGPR != 0 || s.DeltaLDSBytes != 0 || s.DeltaSpillBytes != 0 {
+				st += fmt.Sprintf(" vgpr=%+d lds=%+dB spill=%+dB", s.DeltaVGPR, s.DeltaLDSBytes, s.DeltaSpillBytes)
+			}
+			if s.ISANoOp {
+				st += " [ISA_NOOP]"
+			}
+			note := s.Hypothesis
+			if s.GateBlockedBy != "" {
+				note = "[" + s.GateBlockedBy + "] " + note
+			}
+			if len(note) > 64 {
+				note = note[:61] + "..."
+			}
+			fmt.Fprintf(&sb, "| %s | `%s` | `%s` -> `%s` | `%s` | %+.2f%% | %.3fx | %.3f | %s | %s |\n",
+				s.Kind, s.StepID, s.ParentID, s.MechanismTag, s.Verdict,
+				s.DeltaVsParentPct, s.SpeedupVsRoot, s.WeightedSOL, st, strings.ReplaceAll(note, "|", "/"))
+		}
+	}
+
+	if len(rep.EvidenceStats) > 0 {
+		sb.WriteString("\n## 2. Evidence & Knowledge Card Attribution\n\n")
+		sb.WriteString("| Cited Evidence / Card ID | Uses | Wins | Regressions | Mean vs Parent |\n")
+		sb.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+		for _, ev := range rep.EvidenceStats {
+			fmt.Fprintf(&sb, "| `%s` | %d | %d | %d | %+.2f%% |\n",
+				ev.Ref, ev.Uses, ev.Wins, ev.Regressions, ev.MeanParentDelta)
+		}
+	}
+
+	if len(rep.DropoutHunks) > 0 {
+		sb.WriteString("\n## 3. Hunk-Level Ablation Net Contribution (Optimization Dropout)\n\n")
+		sb.WriteString("| Hunk | Candidate Lines | Marginal Net Gain | Decision | Excerpt |\n")
+		sb.WriteString("| ---: | --- | ---: | --- | --- |\n")
+		for _, h := range rep.DropoutHunks {
+			dec := "DROPPED (0/negative gain)"
+			if h.Kept {
+				dec = "KEPT (essential)"
+			}
+			fmt.Fprintf(&sb, "| #%d | L%d..L%d | %+.2f%% | %s | `%s` |\n",
+				h.HunkIndex, h.CandidateLines[0]+1, h.CandidateLines[1], h.MarginalGainPct, dec, strings.ReplaceAll(h.Excerpt, "|", "/"))
+		}
+	}
+
+	if len(rep.GateRejectCounts) > 0 {
+		sb.WriteString("\n## 4. Gate & Guardrail Intercept Breakdown\n\n")
+		keys := make([]string, 0, len(rep.GateRejectCounts))
+		for k := range rep.GateRejectCounts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "- `%s`: %d\n", k, rep.GateRejectCounts[k])
+		}
+	}
+	return sb.String()
+}

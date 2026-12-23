@@ -44,6 +44,7 @@ type BuiltinConfig struct {
 	Policy             *verify.PreflightPolicy
 	ArchSpec           *verify.ArchSpec
 	EvolvedRules       []harness.VerifierRule
+	DefaultAutoFix     bool
 	AllowWholeFile     bool
 	MaxEdits           int
 	MaxReplaceBytes    int
@@ -151,6 +152,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				},
 				"hypothesis": map[string]any{"type": "string"},
 				"family":     map[string]any{"type": "string"},
+				"autofix":    map[string]any{"type": "boolean", "description": "Apply zero-LLM mechanical repairs (64-lane masks, tl.constexpr, indentation, headers) before lint."},
+				"diagnostic": map[string]any{"type": "string", "description": "Optional compiler/runtime error message used by autofix to target indentation or missing header fixes."},
 				"source":     map[string]any{"type": "string", "description": "Optional explicit parent source (defaults to active kernel)."},
 				"file_path":  map[string]any{"type": "string"},
 			},
@@ -161,6 +164,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			Edits           []patch.EditOp     `json:"edits"`
 			HashlineEdits   []patch.HashlineOp `json:"hashline_edits"`
 			ParamOverrides  map[string]string  `json:"param_overrides"`
+			AutoFix         *bool              `json:"autofix"`
+			Diagnostic      string             `json:"diagnostic"`
 			Source          string             `json:"source"`
 			FilePath        string             `json:"file_path"`
 		}
@@ -178,6 +183,10 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if strings.TrimSpace(args.FilePath) != "" {
 			snap.FilePath = args.FilePath
 		}
+		autoFix := cfg.DefaultAutoFix
+		if args.AutoFix != nil {
+			autoFix = *args.AutoFix
+		}
 		res := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
 			ParentSource:      snap.ParentSource,
 			BrokenSource:      snap.BrokenSource,
@@ -187,6 +196,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			Edits:             args.Edits,
 			HashlineEdits:     args.HashlineEdits,
 			ParamOverrides:    args.ParamOverrides,
+			AutoFix:           autoFix,
+			Diagnostic:        args.Diagnostic,
 			AllowWholeFile:    cfg.AllowWholeFile,
 			MaxEdits:          cfg.MaxEdits,
 			MaxReplaceBytes:   cfg.MaxReplaceBytes,

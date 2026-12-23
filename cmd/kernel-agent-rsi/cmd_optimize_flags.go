@@ -151,7 +151,7 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.plannerEffort, "planner-reasoning-effort", "", "optional Planner reasoning_effort (low|medium|high)")
 	fs.IntVar(&o.plannerThinkingBudget, "planner-thinking-budget", 0, "optional Planner max_tokens cap")
 	fs.IntVar(&o.planHorizon, "plan-horizon", 0, "steps per plan in Plan-Execute mode (default 3)")
-	fs.StringVar(&o.orchestratorMode, "orchestrator-mode", "auto", "auto|plan-execute|pipelined|sequential")
+	fs.StringVar(&o.orchestratorMode, "orchestrator-mode", "auto", "auto|agent|plan-execute|pipelined|sequential")
 	fs.BoolVar(&o.prefixSession, "prefix-session", true, "enable append-only PrefixSession for >=97% warm KV cache hit")
 	fs.StringVar(&o.thinkingDialect, "thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")
 	fs.StringVar(&o.plannerThinkingDialect, "planner-thinking-dialect", "auto", "auto|thinking_obj|vllm_kwargs|reasoning_effort|none")

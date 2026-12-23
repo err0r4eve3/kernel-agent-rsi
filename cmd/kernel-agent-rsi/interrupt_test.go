@@ -46,7 +46,7 @@ echo '{"family":"f","candidate_source":"int k(){return 2;}"}'
 	cmd := exec.Command(bin, "optimize", "--control", ctrl, "--cases", "1", "--budget", "3", "--skip-t0",
 		"--adapter-spec", write("spec.json", string(spec)), "--proposer-cmd", `["`+proposer+`"]`,
 		"--api-key-env", "MY_LLM_CRED", "--output-dir", out)
-	cmd.Env = append(os.Environ(), "MY_LLM_CRED=secret-value")
+	cmd.Env = append(os.Environ(), "MY_LLM_CRED=secret-value", "KARSI_GPU_LOCK_DIR="+filepath.Join(dir, "locks"))
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {

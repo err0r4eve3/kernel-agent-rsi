@@ -2,6 +2,7 @@ package funnel
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -36,9 +37,8 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	return false, nil
 }
 
-// shortCircuitIdentical stops with zero GPU timing when the candidate's native binary equals
-// the control's: it cannot change latency, and timing it only produces noise and a
-// CHECK_MEASUREMENT verdict 2*paired_procs processes later.
+// shortCircuitIdentical stops with zero GPU timing when the candidate's native binary or canonical ISA
+// equals the control's, or when compiler resource diagnostics show a hard spill/SMEM cliff.
 func (s *screenRun) shortCircuitIdentical() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
@@ -50,39 +50,139 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 	if ctrlSHA == "" || ctrlSHA == ds {
 		return false, nil
 	}
-	identical := s.identicalPerCase
+	check := s.identicalPerCase
 	if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
-		identical = s.identicalMultiCase
+		check = s.identicalMultiCase
 	}
-	allSame, sig, err := identical()
+	res, err := check()
 	if err != nil {
 		return false, err
 	}
-	if !allSame {
-		return false, nil
+	if res.allBinarySame {
+		sig := res.sig
+		if len(sig) > 12 {
+			sig = sig[:12]
+		}
+		rep.StageReached = "PREFLIGHT"
+		rep.ErrorStage = "identical_binary"
+		rep.ISAGate = &ISAGateReport{
+			NoOp:          true,
+			Method:        "native_signature",
+			CanonicalHash: res.sig,
+			Action:        "block",
+			Blocked:       true,
+			Cases:         res.isaRows,
+		}
+		rep.Reason = fmt.Sprintf("candidate source differs but compiles to the same native binary as control (sig %s) on all %d case(s); timing skipped", sig, len(cfg.Cases))
+		rep.DiagnosticTrace = "identical native binary: the edit did not change generated code (comment, dead code, or a no-op parameter). Change the kernel's actual instructions."
+		recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
+		return true, nil
 	}
-	if len(sig) > 12 {
-		sig = sig[:12]
+	if res.allISASame {
+		shortHash := res.isaHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		reason := fmt.Sprintf("candidate compiles to identical canonical ISA (%s hash %s) as control on all %d case(s) despite differing binary bytes; GPU timing skipped", res.isaMethod, shortHash, len(cfg.Cases))
+		rep.StageReached = "PREFLIGHT"
+		rep.ErrorStage = "isa_noop"
+		rep.ISAGate = &ISAGateReport{
+			NoOp:          true,
+			Method:        res.isaMethod,
+			CanonicalHash: res.isaHash,
+			Action:        "block",
+			Blocked:       true,
+			Summary:       reason,
+			Cases:         res.isaRows,
+		}
+		rep.Reason = reason
+		rep.DiagnosticTrace = "canonical no-op: the edit altered only non-instruction bytes (comment, debug info, UUID, metadata, dead data, or equivalent lowering). Change the kernel's actual instructions."
+		recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
+		return true, nil
 	}
-	rep.StageReached = "PREFLIGHT"
-	rep.ErrorStage = "identical_binary"
-	rep.Reason = fmt.Sprintf("candidate source differs but compiles to the same native binary as control (sig %s) on all %d case(s); timing skipped", sig, len(cfg.Cases))
-	rep.DiagnosticTrace = "identical native binary: the edit did not change generated code (comment, dead code, or a no-op parameter). Change the kernel's actual instructions."
-	recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
-	return true, nil
+	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil && res.candLog != "" && res.ctrlLog == "" && len(cfg.Cases) > 0 {
+		rep.AdapterCalls++
+		if cr, cerr := cfg.Adapter.Preflight(adapter.MeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  cfg.ControlPath,
+			Case:        cfg.Cases[0],
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed + cfg.Cases[0],
+			CacheRoot:   s.cacheRoot,
+		}); cerr == nil {
+			res.ctrlLog = firstCompilerLog(cr)
+		}
+	}
+	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil && res.ctrlLog != "" && res.candLog != "" {
+		if rd, rerr := cfg.Verifier.DiffCompilerResources(res.ctrlLog, res.candLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock, nil); rerr == nil {
+			rep.ResourceDiff = &rd
+			gateRep := EvaluateResourceCliff(&rd, cfg.ArchSpec, cfg.ISAGate)
+			gateRep.Cases = res.isaRows
+			if len(res.isaRows) > 0 {
+				gateRep.Method = res.isaRows[len(res.isaRows)-1].Method
+				gateRep.CanonicalHash = res.isaRows[len(res.isaRows)-1].CandidateHash
+			}
+			rep.ISAGate = &gateRep
+			if gateRep.Blocked {
+				rep.StageReached = "PREFLIGHT"
+				rep.ErrorStage = "resource_cliff"
+				rep.Reason = "resource cliff pre-gate blocked candidate: " + gateRep.Summary
+				rep.DiagnosticTrace = strings.Join(gateRep.Reasons(), "; ")
+				recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
+				return true, nil
+			}
+		}
+	} else if len(res.isaRows) > 0 && !cfg.DisableISAGate {
+		last := res.isaRows[len(res.isaRows)-1]
+		rep.ISAGate = &ISAGateReport{
+			Action:        "pass",
+			Method:        last.Method,
+			CanonicalHash: last.CandidateHash,
+			Cases:         res.isaRows,
+		}
+	}
+	return false, nil
 }
 
-func (s *screenRun) identicalMultiCase() (allSame bool, sig string, err error) {
+type preflightCompare struct {
+	allBinarySame bool
+	allISASame    bool
+	compileOKBoth bool
+	sig           string
+	isaHash       string
+	isaMethod     string
+	ctrlLog       string
+	candLog       string
+	isaRows       []ISACaseCheck
+}
+
+func firstCompilerLog(r adapter.MeasureResult) string {
+	if r.PtxasRaw != "" {
+		return r.PtxasRaw
+	}
+	return r.CompileStderr
+}
+
+func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 	cfg, rep := &s.cfg, &s.rep
 	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	allSame = len(cfg.Cases) > 0
+	out := preflightCompare{
+		allBinarySame: len(cfg.Cases) > 0,
+		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
+		compileOKBoth: true,
+	}
 	var uncachedCtrl []int
 	ctrlSigs := make(map[int]*string, len(cfg.Cases))
+	ctrlDirs := make(map[int]string, len(cfg.Cases))
 	for _, cid := range cfg.Cases {
 		key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
 		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
 			s := *ent.NativeSignature
 			ctrlSigs[cid] = &s
+			if cacheRoot != "" && ctrlSHA != "" {
+				ctrlDirs[cid] = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
+			}
 		} else {
 			uncachedCtrl = append(uncachedCtrl, cid)
 		}
@@ -100,15 +200,19 @@ func (s *screenRun) identicalMultiCase() (allSame bool, sig string, err error) {
 			CacheRoot:   cacheRoot,
 		})
 		if cerr != nil {
-			return false, "", s.controlCall(cerr)
+			return out, s.controlCall(cerr)
 		}
 		for _, cid := range uncachedCtrl {
 			if err := controlFault(cid, cRes[cid]); err != nil {
-				return false, "", err
+				return out, err
 			}
 		}
 		for cid, r := range cRes {
 			ctrlSigs[cid] = r.NativeSignature
+			ctrlDirs[cid] = r.CacheDir
+			if log := firstCompilerLog(r); log != "" {
+				out.ctrlLog = log
+			}
 		}
 	}
 	rep.AdapterCalls++
@@ -123,30 +227,64 @@ func (s *screenRun) identicalMultiCase() (allSame bool, sig string, err error) {
 		CacheRoot:   cacheRoot,
 	})
 	if derr != nil {
-		return false, "", derr
+		return out, derr
 	}
 	for _, cid := range cfg.Cases {
-		a := ctrlSigs[cid]
-		b := dRes[cid].NativeSignature
-		if a == nil || b == nil || *a == "" || *a != *b {
-			allSame = false
+		dr := dRes[cid]
+		if dr.CompileOK != nil && !*dr.CompileOK {
+			out.compileOKBoth = false
+			out.allBinarySame = false
+			out.allISASame = false
 			break
 		}
-		sig = *a
+		if log := firstCompilerLog(dr); log != "" {
+			out.candLog = log
+		}
+		a := ctrlSigs[cid]
+		b := dr.NativeSignature
+		if a != nil && b != nil && *a != "" && *a == *b {
+			out.sig = *a
+			out.isaRows = append(out.isaRows, ISACaseCheck{
+				Case: cid, Comparable: true, CanonicalSame: true,
+				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
+			})
+			continue
+		}
+		out.allBinarySame = false
+		if cfg.DisableISAGate || ctrlDirs[cid] == "" {
+			out.allISASame = false
+			continue
+		}
+		chk := CompareCaseArtifacts(ctrlDirs[cid], dr.CacheDir, cid, cfg.ISAGate)
+		out.isaRows = append(out.isaRows, chk)
+		if !chk.Comparable || !chk.CanonicalSame {
+			out.allISASame = false
+		} else {
+			out.isaHash = chk.CandidateHash
+			out.isaMethod = chk.Method
+		}
 	}
-	return allSame, sig, nil
+	return out, nil
 }
 
-func (s *screenRun) identicalPerCase() (allSame bool, sig string, err error) {
+func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 	cfg, rep := &s.cfg, &s.rep
 	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	allSame = len(cfg.Cases) > 0
+	out := preflightCompare{
+		allBinarySame: len(cfg.Cases) > 0,
+		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
+		compileOKBoth: true,
+	}
 	for _, caseID := range cfg.Cases {
 		var a, b *string
+		var ctrlDir string
 		key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
 		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
 			s := *ent.NativeSignature
 			a = &s
+			if cacheRoot != "" && ctrlSHA != "" {
+				ctrlDir = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
+			}
 		} else {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
@@ -159,12 +297,16 @@ func (s *screenRun) identicalPerCase() (allSame bool, sig string, err error) {
 				CacheRoot:   cacheRoot,
 			})
 			if err != nil {
-				return false, "", s.controlCall(err)
+				return out, s.controlCall(err)
 			}
 			if err := controlFault(caseID, r); err != nil {
-				return false, "", err
+				return out, err
 			}
 			a = r.NativeSignature
+			ctrlDir = r.CacheDir
+			if log := firstCompilerLog(r); log != "" {
+				out.ctrlLog = log
+			}
 		}
 		rep.AdapterCalls++
 		r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
@@ -177,14 +319,39 @@ func (s *screenRun) identicalPerCase() (allSame bool, sig string, err error) {
 			CacheRoot:   cacheRoot,
 		})
 		if err != nil {
-			return false, "", err
+			return out, err
 		}
-		b = r.NativeSignature
-		if a == nil || b == nil || *a == "" || *a != *b {
-			allSame = false
+		if r.CompileOK != nil && !*r.CompileOK {
+			out.compileOKBoth = false
+			out.allBinarySame = false
+			out.allISASame = false
 			break
 		}
-		sig = *a
+		if log := firstCompilerLog(r); log != "" {
+			out.candLog = log
+		}
+		b = r.NativeSignature
+		if a != nil && b != nil && *a != "" && *a == *b {
+			out.sig = *a
+			out.isaRows = append(out.isaRows, ISACaseCheck{
+				Case: caseID, Comparable: true, CanonicalSame: true,
+				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
+			})
+			continue
+		}
+		out.allBinarySame = false
+		if cfg.DisableISAGate || ctrlDir == "" {
+			out.allISASame = false
+			break
+		}
+		chk := CompareCaseArtifacts(ctrlDir, r.CacheDir, caseID, cfg.ISAGate)
+		out.isaRows = append(out.isaRows, chk)
+		if !chk.Comparable || !chk.CanonicalSame {
+			out.allISASame = false
+			break
+		}
+		out.isaHash = chk.CandidateHash
+		out.isaMethod = chk.Method
 	}
-	return allSame, sig, nil
+	return out, nil
 }

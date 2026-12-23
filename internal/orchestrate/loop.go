@@ -354,6 +354,7 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 			Policy:            cfg.Policy,
 			ArchSpec:          cfg.ArchSpec,
 			EvolvedRules:      cfg.EvolvedRules,
+			DefaultAutoFix:    interactiveGPU,
 			AllowWholeFile:    allowWhole,
 			MaxEdits:          maxEdits,
 			MaxReplaceBytes:   maxReplace,

@@ -246,125 +246,134 @@ func resolvePersistentLearningPaths(ocfg *search.OptimizeConfig, o *optimizeOpti
 	return memRoot, dbPath, rulesDir
 }
 
+// attachGatewayClientFromProposer builds a sticky-session gateway.LLMClient from an OpenAICompatProposer.
+func attachGatewayClientFromProposer(ocfg *search.OptimizeConfig, prop search.Proposer) bool {
+	op, ok := prop.(*search.OpenAICompatProposer)
+	if !ok {
+		return false
+	}
+	dialect := gateway.ThinkingDialect(strings.ToLower(strings.TrimSpace(op.ThinkingDialect)))
+	if dialect == "" {
+		dialect = gateway.DialectAuto
+	}
+	strongMode := gateway.ThinkingHigh
+	if op.DisableThinking {
+		strongMode = gateway.ThinkingOff
+	} else if op.ReasoningEffort != "" {
+		strongMode = gateway.ThinkingMode(strings.ToLower(strings.TrimSpace(op.ReasoningEffort)))
+	}
+	repairMode := gateway.ThinkingOff
+	if !op.DisableThinking && !op.DisableThinkingOnRepair {
+		repairMode = strongMode
+	}
+	maxTok := op.MaxTokens
+	if maxTok <= 0 {
+		maxTok = op.ThinkingBudget
+	}
+	if maxTok <= 0 {
+		maxTok = 16384
+	}
+	repairMaxTok := maxTok
+	if op.RepairThinkingBudget > 0 {
+		repairMaxTok = op.RepairThinkingBudget
+	}
+	var tempPtr *float64
+	if op.Temperature != nil {
+		t := *op.Temperature
+		tempPtr = &t
+	}
+	sessionHeader, stickyID := "", ""
+	hasExplicitSession := false
+	for k, v := range op.ExtraHeaders {
+		if (strings.EqualFold(k, "x-opencode-session") || strings.EqualFold(k, "x-session-id")) && strings.TrimSpace(v) != "" {
+			hasExplicitSession = true
+			break
+		}
+	}
+	if !hasExplicitSession && (strings.TrimSpace(ocfg.ControlPath) != "" || strings.TrimSpace(op.Model) != "") {
+		sessionHeader = "x-opencode-session"
+		stickyID = deriveToolLoopStickySessionID(ocfg.ControlPath, op.Model)
+	}
+	cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
+		"strong_proposer": {
+			Name:               "strong_proposer",
+			BaseURL:            op.BaseURL,
+			Model:              op.Model,
+			APIKeyEnv:          op.APIKeyEnv,
+			AllowNoAPIKey:      op.AllowNoAPIKey,
+			ThinkingDialect:    dialect,
+			ThinkingMode:       strongMode,
+			MaxTokens:          maxTok,
+			Temperature:        tempPtr,
+			ThinkingCharCap:    op.MaxReasoningChars,
+			Concurrency:        4,
+			Stream:             op.Stream,
+			ChunkTimeout:       op.ChunkTimeout,
+			Timeout:            op.Timeout,
+			MaxRetries:         op.MaxRetries,
+			ResponseFormatJSON: op.ResponseFormatJSON,
+			SessionHeader:      sessionHeader,
+			StickySessionID:    stickyID,
+			ExtraHeaders:       op.ExtraHeaders,
+			ExtraBody:          op.ExtraBody,
+		},
+		"fast_worker": {
+			Name:               "fast_worker",
+			BaseURL:            op.BaseURL,
+			Model:              op.Model,
+			APIKeyEnv:          op.APIKeyEnv,
+			AllowNoAPIKey:      op.AllowNoAPIKey,
+			ThinkingDialect:    dialect,
+			ThinkingMode:       repairMode,
+			MaxTokens:          repairMaxTok,
+			Temperature:        tempPtr,
+			ThinkingCharCap:    op.MaxReasoningChars,
+			Concurrency:        4,
+			Stream:             op.Stream,
+			ChunkTimeout:       op.ChunkTimeout,
+			Timeout:            op.Timeout,
+			MaxRetries:         op.MaxRetries,
+			ResponseFormatJSON: op.ResponseFormatJSON,
+			SessionHeader:      sessionHeader,
+			StickySessionID:    stickyID,
+			ExtraHeaders:       op.ExtraHeaders,
+			ExtraBody:          op.ExtraBody,
+		},
+		"repairer": {
+			Name:               "repairer",
+			BaseURL:            op.BaseURL,
+			Model:              op.Model,
+			APIKeyEnv:          op.APIKeyEnv,
+			AllowNoAPIKey:      op.AllowNoAPIKey,
+			ThinkingDialect:    dialect,
+			ThinkingMode:       repairMode,
+			MaxTokens:          repairMaxTok,
+			Temperature:        tempPtr,
+			ThinkingCharCap:    op.MaxReasoningChars,
+			Concurrency:        4,
+			Stream:             op.Stream,
+			ChunkTimeout:       op.ChunkTimeout,
+			Timeout:            op.Timeout,
+			MaxRetries:         op.MaxRetries,
+			ResponseFormatJSON: op.ResponseFormatJSON,
+			SessionHeader:      sessionHeader,
+			StickySessionID:    stickyID,
+			ExtraHeaders:       op.ExtraHeaders,
+			ExtraBody:          op.ExtraBody,
+		},
+	})
+	if ocfg.OutputDir != "" {
+		cl.TracePath = filepath.Join(ocfg.OutputDir, "llm-trace.jsonl")
+	}
+	ocfg.OrchestrateClient = cl
+	return true
+}
+
 // enableToolMicroLoop switches to the tool micro-loop; an openai proposer is
 // replaced by an OrchestrateClient built from its settings.
 func enableToolMicroLoop(ocfg *search.OptimizeConfig, prop search.Proposer) {
 	ocfg.UseToolMicroLoop = true
-	if op, ok := prop.(*search.OpenAICompatProposer); ok {
-		dialect := gateway.ThinkingDialect(strings.ToLower(strings.TrimSpace(op.ThinkingDialect)))
-		if dialect == "" {
-			dialect = gateway.DialectAuto
-		}
-		strongMode := gateway.ThinkingHigh
-		if op.DisableThinking {
-			strongMode = gateway.ThinkingOff
-		} else if op.ReasoningEffort != "" {
-			strongMode = gateway.ThinkingMode(strings.ToLower(strings.TrimSpace(op.ReasoningEffort)))
-		}
-		repairMode := gateway.ThinkingOff
-		if !op.DisableThinking && !op.DisableThinkingOnRepair {
-			repairMode = strongMode
-		}
-		maxTok := op.MaxTokens
-		if maxTok <= 0 {
-			maxTok = op.ThinkingBudget
-		}
-		if maxTok <= 0 {
-			maxTok = 16384
-		}
-		repairMaxTok := maxTok
-		if op.RepairThinkingBudget > 0 {
-			repairMaxTok = op.RepairThinkingBudget
-		}
-		var tempPtr *float64
-		if op.Temperature != nil {
-			t := *op.Temperature
-			tempPtr = &t
-		}
-		sessionHeader, stickyID := "", ""
-		hasExplicitSession := false
-		for k, v := range op.ExtraHeaders {
-			if (strings.EqualFold(k, "x-opencode-session") || strings.EqualFold(k, "x-session-id")) && strings.TrimSpace(v) != "" {
-				hasExplicitSession = true
-				break
-			}
-		}
-		if !hasExplicitSession && (strings.TrimSpace(ocfg.ControlPath) != "" || strings.TrimSpace(op.Model) != "") {
-			sessionHeader = "x-opencode-session"
-			stickyID = deriveToolLoopStickySessionID(ocfg.ControlPath, op.Model)
-		}
-		cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
-			"strong_proposer": {
-				Name:               "strong_proposer",
-				BaseURL:            op.BaseURL,
-				Model:              op.Model,
-				APIKeyEnv:          op.APIKeyEnv,
-				AllowNoAPIKey:      op.AllowNoAPIKey,
-				ThinkingDialect:    dialect,
-				ThinkingMode:       strongMode,
-				MaxTokens:          maxTok,
-				Temperature:        tempPtr,
-				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        4,
-				Stream:             op.Stream,
-				ChunkTimeout:       op.ChunkTimeout,
-				Timeout:            op.Timeout,
-				MaxRetries:         op.MaxRetries,
-				ResponseFormatJSON: op.ResponseFormatJSON,
-				SessionHeader:      sessionHeader,
-				StickySessionID:    stickyID,
-				ExtraHeaders:       op.ExtraHeaders,
-				ExtraBody:          op.ExtraBody,
-			},
-			"fast_worker": {
-				Name:               "fast_worker",
-				BaseURL:            op.BaseURL,
-				Model:              op.Model,
-				APIKeyEnv:          op.APIKeyEnv,
-				AllowNoAPIKey:      op.AllowNoAPIKey,
-				ThinkingDialect:    dialect,
-				ThinkingMode:       repairMode,
-				MaxTokens:          repairMaxTok,
-				Temperature:        tempPtr,
-				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        4,
-				Stream:             op.Stream,
-				ChunkTimeout:       op.ChunkTimeout,
-				Timeout:            op.Timeout,
-				MaxRetries:         op.MaxRetries,
-				ResponseFormatJSON: op.ResponseFormatJSON,
-				SessionHeader:      sessionHeader,
-				StickySessionID:    stickyID,
-				ExtraHeaders:       op.ExtraHeaders,
-				ExtraBody:          op.ExtraBody,
-			},
-			"repairer": {
-				Name:               "repairer",
-				BaseURL:            op.BaseURL,
-				Model:              op.Model,
-				APIKeyEnv:          op.APIKeyEnv,
-				AllowNoAPIKey:      op.AllowNoAPIKey,
-				ThinkingDialect:    dialect,
-				ThinkingMode:       repairMode,
-				MaxTokens:          repairMaxTok,
-				Temperature:        tempPtr,
-				ThinkingCharCap:    op.MaxReasoningChars,
-				Concurrency:        4,
-				Stream:             op.Stream,
-				ChunkTimeout:       op.ChunkTimeout,
-				Timeout:            op.Timeout,
-				MaxRetries:         op.MaxRetries,
-				ResponseFormatJSON: op.ResponseFormatJSON,
-				SessionHeader:      sessionHeader,
-				StickySessionID:    stickyID,
-				ExtraHeaders:       op.ExtraHeaders,
-				ExtraBody:          op.ExtraBody,
-			},
-		})
-		if ocfg.OutputDir != "" {
-			cl.TracePath = filepath.Join(ocfg.OutputDir, "llm-trace.jsonl")
-		}
-		ocfg.OrchestrateClient = cl
+	if attachGatewayClientFromProposer(ocfg, prop) {
 		ocfg.Proposer = nil
 	}
 }

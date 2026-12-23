@@ -100,6 +100,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		RooflineRho:     r.cfg.RooflineRho,
 		RegsPerThread:   candRegs,
 		SMemBytes:       candSmem,
+		HasExplicitRefs: len(c.prop.EvidenceRefs) > 0,
 	}
 	r.arch.Record(candRec, c.src)
 	if r.lh != nil {
@@ -127,6 +128,91 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		InputTokens:  c.prop.InputTokens,
 		OutputTokens: c.prop.OutputTokens,
 		Valid:        valid,
+	})
+	r.recordScreenAttribution(ctx, c, candRec, speedupRatio)
+}
+
+func (r *optimizeRun) recordScreenAttribution(ctx context.Context, c *candidateEval, candRec Candidate, speedupRatio float64) {
+	hunks, added, removed := countSourceDiffStats(c.snap.parentSource, c.src)
+	var parentLats map[int]float64
+	r.mu.Lock()
+	if p := r.arch.byID[c.snap.parentID]; p != nil && len(p.CaseLatenciesUs) > 0 {
+		parentLats = make(map[int]float64, len(p.CaseLatenciesUs))
+		for k, v := range p.CaseLatenciesUs {
+			parentLats[k] = v
+		}
+	}
+	rootLats := make(map[int]float64, len(r.baselineUs))
+	for k, v := range r.baselineUs {
+		rootLats[k] = v
+	}
+	r.mu.Unlock()
+	for k, v := range c.caseBases {
+		if rootLats[k] <= 0 && v > 0 {
+			rootLats[k] = v
+		}
+	}
+	buckets, overallSOL, tailRegs := ComputeBucketPerf(r.cfg.Cases, rootLats, parentLats, c.caseLats, r.solFloorsUs(), r.cfg.CaseWeights)
+	var deltaVGPR int
+	var deltaLDS, deltaSpill int64
+	if rd := c.rep.ResourceDiff; rd != nil {
+		if rd.DeltaRegs != nil {
+			deltaVGPR = int(*rd.DeltaRegs)
+		}
+		deltaLDS = rd.DeltaSmemBytes
+		deltaSpill = rd.DeltaSpillBytes
+	}
+	var isaHash string
+	var isaNoOp bool
+	if ig := c.rep.ISAGate; ig != nil {
+		isaHash = ig.CanonicalHash
+		isaNoOp = ig.NoOp
+	}
+	blockedBy := ""
+	if c.rep.T0Lint != nil && !c.rep.T0Lint.Passed && len(c.rep.T0Lint.Diagnostics) > 0 {
+		blockedBy = "T0:" + c.rep.T0Lint.Diagnostics[0].RuleID
+	} else if c.rep.ErrorStage != "" {
+		blockedBy = c.rep.ErrorStage
+	}
+	vsParentRatio := 0.0
+	if c.parentDeltaPct < 100.0 && c.parentDeltaPct != 0 {
+		vsParentRatio = round3(100.0 / (100.0 - c.parentDeltaPct))
+	} else if c.rep.Passed {
+		vsParentRatio = 1.0
+	}
+	r.appendAttribution(ctx, AttributionRecord{
+		Kind:                "screen",
+		StepID:              c.id,
+		Iteration:           c.snap.iter,
+		ParentID:            c.snap.parentID,
+		MechanismTag:        c.fam,
+		Hypothesis:          c.prop.Hypothesis,
+		EvidenceRefs:        c.prop.EvidenceRefs,
+		CanonicalCodeHash:   CanonicalCodeHash(c.src),
+		HunkCount:           hunks,
+		LinesAdded:          added,
+		LinesRemoved:        removed,
+		ISACanonicalHash:    isaHash,
+		ISANoOp:             isaNoOp,
+		DeltaVGPR:           deltaVGPR,
+		DeltaLDSBytes:       deltaLDS,
+		DeltaSpillBytes:     deltaSpill,
+		AutofixCount:        c.autofixCount,
+		Verdict:             c.verdict,
+		Valid:               candRec.Valid,
+		GainVsRootPct:       round3(c.gainPct),
+		DeltaVsParentPct:    round3(c.parentDeltaPct),
+		SpeedupVsRoot:       round3(speedupRatio),
+		SpeedupVsParent:     vsParentRatio,
+		WeightedSOL:         overallSOL,
+		Buckets:             buckets,
+		TailRegressionCases: tailRegs,
+		LLMThinkMs:          c.prop.TotalMs,
+		GPUEvalMs:           int64(c.wallSec * 1000),
+		InputTokens:         c.prop.InputTokens,
+		OutputTokens:        c.prop.OutputTokens,
+		ReasoningTokens:     c.prop.ReasoningTokens,
+		GateBlockedBy:       blockedBy,
 	})
 }
 

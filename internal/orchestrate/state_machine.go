@@ -77,6 +77,7 @@ type StepResult struct {
 	FinalHypothesis string                 `json:"final_hypothesis,omitempty"`
 	Attempts        []AttemptTrace         `json:"attempts"`
 	TotalLLMCalls   int                    `json:"total_llm_calls"`
+	AutofixCount    int                    `json:"autofix_count,omitempty"`
 	Calls           []gateway.ChatResponse `json:"-"`
 	StopReason      string                 `json:"stop_reason"`
 }
@@ -174,6 +175,7 @@ func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (
 			MaxTokens:      in.MaxTokens,
 		})
 		out.TotalLLMCalls += len(lr.Calls)
+		out.AutofixCount += len(lr.LintResult.AutofixActions)
 		out.Calls = append(out.Calls, lr.Calls...)
 		tr := AttemptTrace{
 			Attempt:      attempt,

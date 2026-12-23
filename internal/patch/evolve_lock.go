@@ -39,6 +39,7 @@ func normalizeNL(s string) string {
 // are not mistaken for active kernel signatures.
 func stripCommentsPreserveLines(src string) string {
 	n := len(src)
+	isPy := IsPython(src)
 	var b strings.Builder
 	b.Grow(n)
 	inPreproc := false
@@ -57,7 +58,7 @@ func stripCommentsPreserveLines(src string) string {
 			b.WriteByte(c)
 			continue
 		}
-		if c == '/' && i+1 < n && src[i+1] == '/' {
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '/' {
 			for i < n && src[i] != '\n' {
 				i++
 			}
@@ -70,7 +71,7 @@ func stripCommentsPreserveLines(src string) string {
 			}
 			continue
 		}
-		if c == '/' && i+1 < n && src[i+1] == '*' {
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
 				if src[i] == '\n' {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 // stripCommentsForShingles drops C/C++ line and block comments so comment-only edits
@@ -16,15 +18,16 @@ func stripCommentsForShingles(code string) string {
 	var b strings.Builder
 	b.Grow(len(code))
 	n := len(code)
+	isPy := patch.IsPython(code)
 	for i := 0; i < n; {
-		if i+1 < n && code[i] == '/' && code[i+1] == '/' {
+		if !isPy && i+1 < n && code[i] == '/' && code[i+1] == '/' {
 			for i < n && code[i] != '\n' {
 				i++
 			}
 			b.WriteByte(' ')
 			continue
 		}
-		if i+1 < n && code[i] == '/' && code[i+1] == '*' {
+		if !isPy && i+1 < n && code[i] == '/' && code[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(code[i] == '*' && code[i+1] == '/') {
 				i++

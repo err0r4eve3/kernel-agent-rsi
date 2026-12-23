@@ -12,6 +12,7 @@ import (
 func StripSourceComments(src string) string {
 	var b strings.Builder
 	n := len(src)
+	isPy := IsPython(src)
 	for i := 0; i < n; i++ {
 		c := src[i]
 		// Triple-quoted strings in Python preserved as literals.
@@ -54,14 +55,14 @@ func StripSourceComments(src string) string {
 			}
 			continue
 		}
-		if c == '/' && i+1 < n && src[i+1] == '/' {
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '/' {
 			for i < n && src[i] != '\n' {
 				i++
 			}
 			b.WriteByte('\n')
 			continue
 		}
-		if c == '/' && i+1 < n && src[i+1] == '*' {
+		if !isPy && c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
 				i++

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -69,24 +70,10 @@ func isHardwarePrimitiveIdent(id string) bool {
 		strings.HasPrefix(id, "__mxc_")
 }
 
-func looksLikePythonSource(src string) bool {
-	for _, raw := range strings.Split(src, "\n") {
-		t := strings.TrimSpace(raw)
-		if strings.HasPrefix(t, "def ") ||
-			strings.HasPrefix(t, "@triton.jit") ||
-			strings.HasPrefix(t, "@T.prim_func") ||
-			strings.HasPrefix(t, "import ") ||
-			(strings.HasPrefix(t, "from ") && strings.Contains(t, " import ")) {
-			return true
-		}
-	}
-	return false
-}
-
 // lexCodeWithoutComments strips language-appropriate comments (preserving C preprocessor directives
 // and Python `//` floor division).
 func lexCodeWithoutComments(src string) []lexTok {
-	isPy := looksLikePythonSource(src)
+	isPy := patch.IsPython(src)
 	var toks []lexTok
 	n := len(src)
 	i := 0

@@ -345,6 +345,21 @@ func splitDefineValueAndComment(rest string) (val, trailWS, comment string) {
 	return trimmed, rest[len(trimmed):], ""
 }
 
+// IsPython reports whether source is Python, for example a Triton kernel, and not a C dialect.
+func IsPython(source string) bool {
+	for raw := range strings.Lines(source) {
+		t := strings.TrimSpace(raw)
+		if strings.HasSuffix(t, ";") { // C++20 has import declarations
+			continue
+		}
+		if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "@triton.jit") || strings.HasPrefix(t, "@T.prim_func") ||
+			strings.HasPrefix(t, "import ") || (strings.HasPrefix(t, "from ") && strings.Contains(t, " import ")) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.
 func CheckDelimiterBalance(source string) error {
 	type frame struct {
@@ -353,6 +368,7 @@ func CheckDelimiterBalance(source string) error {
 	}
 	var stack []frame
 	n := len(source)
+	isPy := IsPython(source) // there // is floor division, not a comment
 	line := 1
 	inPreproc := false
 	atLineStart := true
@@ -376,7 +392,7 @@ func CheckDelimiterBalance(source string) error {
 			continue
 		}
 		// Skip // line comments (C/CUDA/Go/Rust).
-		if c == '/' && i+1 < n && source[i+1] == '/' {
+		if !isPy && c == '/' && i+1 < n && source[i+1] == '/' {
 			for i < n && source[i] != '\n' {
 				i++
 			}
@@ -396,7 +412,7 @@ func CheckDelimiterBalance(source string) error {
 			continue
 		}
 		// Skip /* ... */ block comments and fail on unclosed block comment.
-		if c == '/' && i+1 < n && source[i+1] == '*' {
+		if !isPy && c == '/' && i+1 < n && source[i+1] == '*' {
 			openLine := line
 			i += 2
 			closed := false

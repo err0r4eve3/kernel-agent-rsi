@@ -140,3 +140,21 @@ func TestDelimiterBalanceUnclosedCommentRawStringAndTripleQuotes(t *testing.T) {
 		t.Fatalf("expected newline injection rejected in ApplyParamOverrides")
 	}
 }
+
+// A Codex submission on real hardware was refused with "unclosed '('", because // was read as a comment.
+func TestPythonFloorDivisionIsNotAComment(t *testing.T) {
+	src := "import triton.language as tl\n\ndef merge(H, S):\n    rows = (pid // H * S + tl.arange(0, S)) * H\n    return rows  # ( not code\n"
+	if err := CheckDelimiterBalance(src); err != nil {
+		t.Fatalf("valid Python refused: %v", err)
+	}
+	if err := CheckDelimiterBalance(strings.Replace(src, "S)) * H", "S) * H", 1)); err == nil {
+		t.Fatal("a missing parenthesis after // was not found")
+	}
+	other := strings.Replace(src, "H * S", "H * 2", 1)
+	if CanonicalCodeHash(src) == CanonicalCodeHash(other) {
+		t.Fatal("two kernels that differ after // count as the same code")
+	}
+	if CanonicalCodeHash(src) != CanonicalCodeHash(strings.Replace(src, "# ( not code", "# note", 1)) {
+		t.Fatal("a changed comment counts as new code")
+	}
+}

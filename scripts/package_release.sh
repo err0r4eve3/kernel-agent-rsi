@@ -217,6 +217,9 @@ if [ "$VERIFY" -eq 1 ]; then
       echo "error: install.sh registered an MCP server without an evaluation adapter" >&2
       exit 1
     fi
+    # A config kept in a dotfiles repository must stay a link.
+    printf 'model = "kept"\n' > "$VERIFY_DIR/dotfile.toml"
+    ln -s "$VERIFY_DIR/dotfile.toml" "$VERIFY_DIR/codex/config.toml"
     HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh --client codex --client other \
       --adapter-spec examples/c_cpu_adapter/adapter-spec.json >/dev/null
   )
@@ -224,7 +227,9 @@ if [ "$VERIFY" -eq 1 ]; then
   test -x "$KB_BIN"
   test -f "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/SKILL.md"
   test -d "$VERIFY_HOME/.agents/skills/kernel-agent-rsi/references/kb"
-  grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/codex/config.toml"
+  [ -L "$VERIFY_DIR/codex/config.toml" ] || { echo "install.sh replaced the linked config.toml" >&2; exit 1; }
+  grep -qF 'model = "kept"' "$VERIFY_DIR/dotfile.toml"
+  grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/dotfile.toml"
   grep -q 'args = .*"--adapter-spec", ".*/c_cpu_adapter/adapter-spec.json"' "$VERIFY_DIR/codex/config.toml"
   grep -q '"--adapter-spec"' "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"
 

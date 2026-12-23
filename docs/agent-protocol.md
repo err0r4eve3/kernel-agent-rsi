@@ -40,7 +40,7 @@ stateDiagram-v2
 
 ## Without supervision
 
-`campaign run` starts the agent, waits for the session to end, and starts a new one until the budget is used up. Then it re-tests the best kernel and prints the report.
+`campaign run` starts the agent, waits for the session to end, and starts a new one until the budget is used up. Then it re-tests the best kernel, closes the campaign and prints the report. When something else stops it, such as an agent that cannot start or `--max-sessions`, the campaign stays active: run the same command to continue.
 
 ```bash
 kernel-agent-rsi campaign run --agent codex --workspace ./work

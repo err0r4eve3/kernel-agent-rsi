@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
@@ -99,7 +100,7 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 		return fail(errors.New("name the baseline kernel: pass baseline, or a config with control_path"))
 	}
 	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
-		if *p != "" && !filepath.IsAbs(*p) {
+		if *p != "" && !filepath.IsAbs(*p) && !isDisabledPath(*p) {
 			*p = filepath.Join(configDir, *p) // a relative path in a config file is relative to that file
 		}
 	}
@@ -118,21 +119,32 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	cfg.ResidentCmd = expandProfileCmdVars(cfg.ResidentCmd, specDir, configDir)
 
 	spec := search.CampaignSpec{Optimize: cfg, AdapterSpec: a.AdapterSpec, KBDir: judge.kbDir}
-	var seal []string
+	var seal, missing []string
 	switch {
 	case judge.adapterCmdJSON != "":
 		if err := json.Unmarshal([]byte(judge.adapterCmdJSON), &spec.AdapterCmd); err != nil {
 			return fail(fmt.Errorf("invalid --adapter-cmd JSON array: %w", err))
 		}
-		seal = adapter.CommandFiles("", spec.AdapterCmd)
+		seal, missing = adapter.CommandFiles("", spec.AdapterCmd)
 	case a.AdapterSpec != "":
-		if seal, err = adapter.SealedFiles(a.AdapterSpec); err != nil {
+		if seal, missing, err = adapter.SealedFiles(a.AdapterSpec); err != nil {
 			return fail(err)
 		}
 	default:
 		return fail(errors.New("no evaluation adapter: pass adapter_spec (CLI: --adapter-spec)"))
 	}
-	seal = append(seal, adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd)...)
+	others, gone := adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd, cfg.CaseInfoCmd)
+	seal, missing = append(seal, others...), append(missing, gone...)
+	if dir := cfg.VerifierRulesDir; dir != "" && !isDisabledPath(dir) {
+		rules := harness.VerifierRulesPath(dir)
+		if _, err := os.Stat(rules); err == nil {
+			seal = append(seal, rules)
+		} else {
+			missing = append(missing, rules)
+		}
+	}
+	slices.Sort(missing)
+	spec.Unsealed = slices.Compact(missing)
 	slices.Sort(seal)
 	return spec, slices.Compact(seal), nil
 }

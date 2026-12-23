@@ -179,6 +179,15 @@ func TestCampaignWithoutAnyLLM(t *testing.T) {
 		t.Fatalf("quick against the parent: %v", quick)
 	}
 
+	// Only a comment differs: refused, and refused again when the same file comes back.
+	for range 2 {
+		var twin search.SubmissionReply
+		f.run(&twin, "submit", "--path", f.write("twin.c", kernelSource(80, "a += 1; // again")), "--parent", "root", "--wait")
+		if twin.State != "void" || !strings.Contains(twin.Reason, first.ID) {
+			t.Fatalf("a copy was measured: %+v", twin)
+		}
+	}
+
 	// A wrong kernel returns its diagnostic, and closes the family for this parent only.
 	var wrong search.ScoreOutcome
 	f.judged(&wrong, kernelSource(50, "/* wrong_result */ a += 3;"), "score", "root", "fusion")
@@ -372,6 +381,16 @@ func TestCampaignRefusesAChangedJudge(t *testing.T) {
 	if next.Champion != nil || next.Parent.ID != "root" {
 		t.Fatalf("the voided candidate is still in the search: %+v", next)
 	}
+	episodes := func() string {
+		b, err := os.ReadFile(filepath.Join(f.root, "memory", "episodes", "episodes.jsonl"))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if strings.Contains(episodes(), sub.ID) {
+		t.Fatal("the voided result is in the shared memory")
+	}
 	if err := f.try(&sub, "submit", "--path", f.write("other.c", kernelSource(70, "")), "--parent", "root"); err == nil || !strings.Contains(err.Error(), "harness.sh") {
 		t.Fatalf("submit with a changed judge: %v", err)
 	}
@@ -381,8 +400,35 @@ func TestCampaignRefusesAChangedJudge(t *testing.T) {
 	// The judge comes back: the campaign goes on, and the same source may be submitted again.
 	f.write("harness.sh", harnessScript)
 	var won search.ScoreOutcome
-	if rep := f.judged(&won, kernelSource(20, "int slow_bench = 1;"), "score", "root", "tiling"); !won.Accepted {
+	rep := f.judged(&won, kernelSource(20, "int slow_bench = 1;"), "score", "root", "tiling")
+	if !won.Accepted {
 		t.Fatalf("resubmission after the judge was restored: %+v %+v", rep, won)
+	}
+	if !strings.Contains(episodes(), rep.ID) {
+		t.Fatal("the accepted result is missing from the shared memory")
+	}
+
+	// The judge changes during the final re-test. That re-test must not decide anything.
+	finished := make(chan string)
+	go func() {
+		out, _ := f.command("campaign", "finish", "--root", f.root).CombinedOutput()
+		finished <- string(out)
+	}()
+	for deadline := time.Now().Add(30 * time.Second); len(next.Pending) == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the re-test did not start")
+		}
+		f.run(&next, "next")
+	}
+	f.write("harness.sh", harnessScript+"# edited during the re-test\n")
+	if out := <-finished; !strings.Contains(out, "could not run") {
+		t.Fatalf("a re-test with a changed judge counts: %s", out)
+	}
+	f.write("harness.sh", harnessScript)
+	var final search.CampaignReport
+	f.run(&final, "finish")
+	if final.State != "closed" || final.Champion == nil || final.Champion.Champion != rep.ID {
+		t.Fatalf("the voided re-test cost the campaign its champion: %+v", final)
 	}
 }
 
@@ -522,7 +568,67 @@ func TestLauncherStopsAnAgentThatDoesNothing(t *testing.T) {
 	if err == nil || !strings.Contains(string(out), "no submission in 2 sessions") {
 		t.Fatalf("idle agent: %v\n%s", err, out)
 	}
+	var next search.CampaignNextView
+	if f.run(&next, "next"); next.State != "active" {
+		t.Fatalf("a failing agent closed the campaign: %s", next.State)
+	}
 	if log, _ := os.ReadFile(filepath.Join(f.root, "c1", "sessions", "002.log")); !strings.Contains(string(log), "nothing to say") {
 		t.Fatalf("the agent output is missing from the log: %q", log)
+	}
+}
+
+func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	rules := filepath.Join(f.dir, "rules")
+	if err := os.Mkdir(rules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("rules/verifier_rules.json", "[]")
+	f.write("ir.txt", "define void @kernel() {\n  ret void\n}\n")
+	// The first run of the profiler fails, the second one works.
+	f.write("prof.sh", "#!/bin/sh\nd=$(dirname \"$0\"); [ -e \"$d/tried\" ] && echo hot_loop=93% && exit 0; touch \"$d/tried\"; exit 1\n")
+	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,
+		"memory_root":"none","verifier_rules_dir":"rules","ir_file_path":"ir.txt","enable_dropout":true,
+		"profile_cmd":["/bin/sh","-c","{config_dir}/prof.sh {config_dir}/later.sh"]}`)
+	next := f.start()
+	if len(next.UnsealedFiles) != 1 || filepath.Base(next.UnsealedFiles[0]) != "later.sh" {
+		t.Fatalf("unsealed files: %v", next.UnsealedFiles)
+	}
+	var quick map[string]any
+	f.judged(&quick, kernelSource(80, "a += 1;"), "quick", "root", "tiling")
+	f.judged(&quick, kernelSource(80, "a += 2;"), "quick", "root", "tiling")
+	f.run(&next, "next")
+	if strings.Count(next.BaselineProfile, "hot_loop=93%") != 1 {
+		t.Fatalf("baseline profile: %q", next.BaselineProfile)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "none")); err == nil {
+		t.Fatal("memory_root none became a directory")
+	}
+	var rep search.SubmissionReply
+	for name, content := range map[string]string{"rules/verifier_rules.json": "[]", "prof.sh": ""} {
+		old, err := os.ReadFile(filepath.Join(f.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write(name, content+"\n")
+		if err := f.try(&rep, "submit", "--path", f.write("x.c", kernelSource(70, "")), "--parent", "root"); err == nil || !strings.Contains(err.Error(), filepath.Base(name)) {
+			t.Fatalf("submit after a change of %s: %v", name, err)
+		}
+		f.write(name, string(old))
+	}
+}
+
+func TestCodexGetsTheEvaluationEnvironment(t *testing.T) {
+	t.Setenv("CUDA_VISIBLE_DEVICES", "3")
+	t.Setenv("SOME_API_KEY", "x")
+	l := &agentLauncher{agent: "codex", campaign: "c1", service: &search.CampaignService{Root: "/r", WorkerCmd: []string{"/karsi"}}}
+	cmd, err := l.command("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(cmd, " ")
+	if !strings.Contains(line, ".env_vars=[") || !strings.Contains(line, `"CUDA_VISIBLE_DEVICES"`) || strings.Contains(line, "SOME_API_KEY") {
+		t.Fatalf("codex command: %s", line)
 	}
 }

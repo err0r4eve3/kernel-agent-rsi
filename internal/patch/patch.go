@@ -345,19 +345,17 @@ func splitDefineValueAndComment(rest string) (val, trailWS, comment string) {
 	return trimmed, rest[len(trimmed):], ""
 }
 
+var (
+	cInclude = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*include[ \t]*[<"]`)
+	// Whole statements only: prose in a C comment may start with "import the ..." or "from the ... import".
+	pyStatement = regexp.MustCompile(`(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+\w+[ \t]*\(|@triton\.jit|@T\.prim_func|` +
+		`from[ \t]+[\w.]+[ \t]+import[ \t]+[\w(*]|` +
+		`import[ \t]+[\w.]+(?:[ \t]+as[ \t]+\w+)?(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as[ \t]+\w+)?)*[ \t]*(?:#.*)?\r?$)`)
+)
+
 // IsPython reports whether source is Python, for example a Triton kernel, and not a C dialect.
 func IsPython(source string) bool {
-	for raw := range strings.Lines(source) {
-		t := strings.TrimSpace(raw)
-		if strings.HasSuffix(t, ";") { // C++20 has import declarations
-			continue
-		}
-		if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "@triton.jit") || strings.HasPrefix(t, "@T.prim_func") ||
-			strings.HasPrefix(t, "import ") || (strings.HasPrefix(t, "from ") && strings.Contains(t, " import ")) {
-			return true
-		}
-	}
-	return false
+	return !cInclude.MatchString(source) && pyStatement.MatchString(source)
 }
 
 // CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.

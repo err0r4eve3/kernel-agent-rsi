@@ -32,6 +32,10 @@ type optimizeRun struct {
 	sessionPath string
 	ctrlRaw     []byte
 	defaultDev  int
+
+	holdLessons bool // learn collects in lessons instead of running at once
+	lessons     []func()
+
 	idPrefix    string // "" in the first run, "s<n>-" when run n resumes a state file
 
 	probeReg     *probe.Registry

@@ -58,22 +58,22 @@ func workerMain(dir, id, job string) error {
 	if err != nil {
 		return err
 	}
-	return l.RunWorker(context.Background(), job, func(ctx context.Context, s store.Submission, path string) (store.SubmissionOutcome, error) {
+	return l.RunWorker(context.Background(), job, func(ctx context.Context, s store.Submission, path string) (Evaluation, error) {
 		f, err := os.OpenFile(filepath.Join(dir, "evals.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
-			return store.SubmissionOutcome{}, err
+			return Evaluation{}, err
 		}
 		fmt.Fprintln(f, s.ID)
 		_ = f.Close()
 		src, err := os.ReadFile(path)
 		if err != nil {
-			return store.SubmissionOutcome{}, err
+			return Evaluation{}, err
 		}
 		switch text := string(src); {
 		case strings.HasPrefix(text, "sleep"):
 			select {
 			case <-ctx.Done():
-				return store.SubmissionOutcome{}, ctx.Err()
+				return Evaluation{}, ctx.Err()
 			case <-time.After(1200 * time.Millisecond):
 			}
 		case strings.HasPrefix(text, "crash"):
@@ -81,11 +81,14 @@ func workerMain(dir, id, job string) error {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 			time.Sleep(time.Minute)
 		case strings.HasPrefix(text, "infra"):
-			return store.SubmissionOutcome{}, errors.New("device lock is busy")
+			return Evaluation{}, errors.New("device lock is busy")
 		case strings.HasPrefix(text, "noisy"):
-			return store.SubmissionOutcome{Retryable: true, GPUMillis: 1000, ResultJSON: `{"verdict":"NOISY"}`}, nil
+			return Evaluation{SubmissionOutcome: store.SubmissionOutcome{Retryable: true, GPUMillis: 1000, ResultJSON: `{"verdict":"NOISY"}`}}, nil
 		}
-		return store.SubmissionOutcome{GPUMillis: 1000, ResultJSON: `{"verdict":"GAIN"}`}, nil
+		return Evaluation{
+			SubmissionOutcome: store.SubmissionOutcome{GPUMillis: 1000, ResultJSON: `{"verdict":"GAIN"}`},
+			OnAccepted:        func() { _ = os.WriteFile(filepath.Join(dir, "learned-"+s.ID), nil, 0o644) },
+		}, nil
 	})
 }
 
@@ -229,6 +232,43 @@ func TestInfraFailureKeepsTheSlotAndTheReason(t *testing.T) {
 	}
 }
 
+func TestWorkerThatCannotStartIsReported(t *testing.T) {
+	l, dir := newLedger(t, Budget{MaxSubmissions: ptr(1)})
+	starts := filepath.Join(dir, "starts.log")
+	good := l.WorkerCmd
+	l.WorkerCmd = []string{"/bin/sh", "-c", "echo x >> '" + starts + "'; echo no verifier here >&2; exit 3"}
+	s := wait(t, l, submit(t, l, dir, "a.c", "ok").ID)
+	if s.State != store.SubmissionInfra || !strings.Contains(s.Reason, "no verifier here") {
+		t.Fatalf("state=%s reason=%q", s.State, s.Reason)
+	}
+	if b, _ := os.ReadFile(starts); strings.Count(string(b), "x") != maxWorkerStarts {
+		t.Fatalf("worker starts: %q", b)
+	}
+	l.WorkerCmd = good
+	again := wait(t, l, submit(t, l, dir, "a.c", "ok").ID)
+	if again.State != store.SubmissionDone {
+		t.Fatalf("after the repair: %s %s", again.State, again.Reason)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "learned-"+again.ID)); err != nil {
+		t.Fatal("an accepted result taught nothing")
+	}
+}
+
+// The time between a worker's death and the next look at the campaign is not GPU time.
+func TestIdleTimeAfterACrashIsNotCharged(t *testing.T) {
+	l, dir := newLedger(t, Budget{})
+	s := submit(t, l, dir, "crash.c", "crash")
+	for deadline := time.Now().Add(10 * time.Second); evals(t, dir) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("evaluation did not start")
+		}
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if s = wait(t, l, s.ID); s.State != store.SubmissionInfra || s.GPUMillis >= 1000 {
+		t.Fatalf("state=%s charged %d ms", s.State, s.GPUMillis)
+	}
+}
+
 func TestNoisyResultMayBeRetried(t *testing.T) {
 	l, dir := newLedger(t, Budget{})
 	first := wait(t, l, submit(t, l, dir, "n.c", "noisy").ID)
@@ -262,6 +302,9 @@ func TestTamperingVoidsTheResult(t *testing.T) {
 			write(t, path, "tampered")
 			if got := wait(t, l, s.ID); got.State != store.SubmissionVoid || !strings.Contains(got.Reason, path) {
 				t.Fatalf("state=%s reason=%q", got.State, got.Reason)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "learned-"+s.ID)); err == nil {
+				t.Fatal("a refused result was learned from")
 			}
 			if target != "candidate" {
 				if _, _, err := l.Submit(context.Background(), SubmitRequest{Path: write(t, filepath.Join(dir, "b.c"), "b"), Purpose: PurposeScore}); !errors.Is(err, ErrTampered) {

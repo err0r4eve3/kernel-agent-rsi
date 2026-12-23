@@ -140,6 +140,25 @@ type Store struct {
 	epCacheValid bool
 	epDiskReads  atomic.Int64
 	pairedCache  map[string]map[string]string
+
+	holding bool
+	held    []EpisodeInput
+}
+
+// Hold makes AppendEpisode keep new episodes back until the returned function writes them. Episodes that
+// an earlier Hold kept back and never released are dropped. It is not safe for concurrent evaluations.
+func (s *Store) Hold() (release func() error) {
+	s.holding, s.held = true, nil
+	return func() error {
+		held := s.held
+		s.holding, s.held = false, nil
+		var errs []error
+		for _, in := range held {
+			_, err := s.AppendEpisode(in)
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
+	}
 }
 
 // Open initializes directory structure under root and attaches a Rust verifier client.
@@ -241,6 +260,10 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
 		return Episode{}, errors.New("episode ID must be nonempty")
+	}
+	if s.holding {
+		s.held = append(s.held, in)
+		return Episode{ID: id}, nil
 	}
 
 	lockPath := filepath.Join(s.Root, "episodes", "episodes.lock")

@@ -20,6 +20,9 @@ import (
 
 const verifierRulesFile = "verifier_rules.json"
 
+// VerifierRulesPath is the file that LoadVerifierRules reads.
+func VerifierRulesPath(stateDir string) string { return filepath.Join(stateDir, verifierRulesFile) }
+
 // RuleEvolutionConfig configures CAKE-style declarative rule mining and two-sided gating.
 type RuleEvolutionConfig struct {
 	RunID             string
@@ -54,7 +57,7 @@ func LoadVerifierRules(stateDir string) ([]VerifierRule, error) {
 	if stateDir == "" {
 		return nil, nil
 	}
-	b, err := os.ReadFile(filepath.Join(stateDir, verifierRulesFile))
+	b, err := os.ReadFile(VerifierRulesPath(stateDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -72,7 +75,7 @@ func saveVerifierRules(stateDir string, rules []VerifierRule) (string, error) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return "", err
 	}
-	p := filepath.Join(stateDir, verifierRulesFile)
+	p := VerifierRulesPath(stateDir)
 	b, err := json.MarshalIndent(rules, "", "  ")
 	if err != nil {
 		return "", err

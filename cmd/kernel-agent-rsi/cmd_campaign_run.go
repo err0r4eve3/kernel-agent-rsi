@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -126,10 +127,20 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		for _, a := range l.mcpArgs() {
 			args = append(args, q(a))
 		}
+		// Codex gives a server only HOME, PATH and the like. The evaluation needs the rest of the user's
+		// environment as well, for example CUDA_VISIBLE_DEVICES and LD_LIBRARY_PATH.
+		var names []string
+		for _, kv := range proc.ChildEnv(false, nil) {
+			if name, _, _ := strings.Cut(kv, "="); name != "" {
+				names = append(names, q(name))
+			}
+		}
+		slices.Sort(names)
 		prefix := "mcp_servers." + mcpServerName + "."
 		cmd := []string{"codex", "exec", "--skip-git-repo-check", "--json", "-s", "workspace-write",
 			"-c", prefix + "command=" + q(l.service.WorkerCmd[0]),
 			"-c", prefix + "args=[" + strings.Join(args, ",") + "]",
+			"-c", prefix + "env_vars=[" + strings.Join(names, ",") + "]",
 			"-c", prefix + "tool_timeout_sec=120",
 			"-c", prefix + `default_tools_approval_mode="approve"`}
 		if l.model != "" {
@@ -303,7 +314,8 @@ func appendJSONLine(path string, v any) error {
 	return errors.Join(err, f.Close())
 }
 
-// cmdCampaignRun works through a campaign without supervision and prints the final report.
+// cmdCampaignRun works through a campaign without supervision. Once the budget is used up, it re-tests the
+// best kernel, closes the campaign and prints the final report.
 func cmdCampaignRun(args []string) error {
 	fs := flag.NewFlagSet("campaign run", flag.ExitOnError)
 	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
@@ -343,6 +355,14 @@ func cmdCampaignRun(args []string) error {
 	runErr := l.run(ctx)
 	if ctx.Err() != nil {
 		return fmt.Errorf("interrupted; campaign %s is still active, run the same command to continue it", l.campaign)
+	}
+	// Only a used-up budget ends the campaign. Whatever else stopped the sessions can be put right.
+	if st, err = l.status(ctx); err != nil {
+		return errors.Join(runErr, err)
+	}
+	if st.State == "active" && !st.Budget.Exhausted {
+		fmt.Fprintf(os.Stderr, "campaign %s is still active: run the same command to continue it, or campaign finish to re-test the best kernel and close it\n", l.campaign)
+		return runErr
 	}
 	for {
 		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: l.campaign})

@@ -83,47 +83,68 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
 	cfg.Proposer, cfg.Planner, cfg.OrchestrateClient, cfg.UseToolMicroLoop = nil, nil, nil, false
-	cfg.EnableCrossover, cfg.TuneSpace, cfg.DdminMaxTests = false, nil, 0
+	cfg.EnableCrossover, cfg.EnableDropout, cfg.TuneSpace, cfg.DdminMaxTests = false, false, nil, 0
 	cfg.ForbidWholeFile = false // a submission is always a whole file; protected regions still apply
 	cfg.SkipChampionConfirm = false
 	return cfg
 }
 
-// openCampaignRun loads the state of a campaign without measuring anything.
-func openCampaignRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
+// openCampaignRun loads the state of a campaign. It measures nothing, except that measure allows it to
+// profile a baseline that has no profile yet.
+func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*optimizeRun, error) {
 	r, err := newRunState(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	if b, err := os.ReadFile(r.baselineProfilePath()); err == nil && r.cfg.ProfileSummary == "" {
-		r.cfg.ProfileSummary = string(b)
-	}
-	if err := r.dropUnvouched(ctx); err != nil {
+	if err := r.applyLedger(ctx); err != nil {
 		return nil, err
 	}
 	r.resolveHardwareProfile(ctx)
 	r.computeHeadroom()
+	r.loadBaselineProfile(ctx, measure)
 	r.initLongHorizon(ctx)
 	r.addIRDiagnosis()
 	return r, nil
 }
 
-// dropUnvouched ignores every archived candidate whose submission did not end as done in the ledger. The
-// archive is saved before the final seal check, so it can hold a result that the ledger then refused.
-func (r *optimizeRun) dropUnvouched(ctx context.Context) error {
+// applyLedger limits the archive to what the ledger accepted. The archive is saved before the final seal
+// check, so it can hold a candidate that the ledger then refused. Re-tests are not saved in it at all: they
+// come from the ledger alone.
+func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	done, err := r.cfg.Store.ListSubmissions(ctx, r.campaignID, store.SubmissionDone)
 	if err != nil {
 		return err
 	}
 	vouched := make(map[string]bool, len(done))
+	retests := make(map[string]RetestedCandidate)
 	for _, s := range done {
 		vouched[s.ID] = true
+		if s.Purpose != store.PurposeConfirm {
+			continue
+		}
+		var out ConfirmOutcome
+		if err := json.Unmarshal([]byte(s.ResultJSON), &out); err != nil {
+			return fmt.Errorf("submission %s has an unreadable result: %w", s.ID, err)
+		}
+		for _, t := range out.Retested {
+			retests[t.ID] = t
+		}
 	}
 	for _, c := range r.arch.All {
 		if c.ID != "root" && !vouched[c.ID] {
 			c.StaleSource = "the ledger has no accepted result for it"
 			c.Valid, c.Staged, c.Confirmed, c.CaseVerdicts = false, false, nil, nil
+			continue
 		}
+		t, ok := retests[c.ID]
+		if !ok {
+			continue
+		}
+		c.Confirmed, c.ConfirmGainPct, c.ConfirmReason = &t.Confirmed, &t.GainPct, t.Reason
+		if t.Confirmed && !c.Valid { // a runner-up that only the re-test accepted
+			c.Verdict, c.SpeedupPct = "GAIN", t.GainPct
+		}
+		c.Valid = t.Confirmed
 	}
 	r.arch.rebuildDerived()
 	r.arch.RebuildPerCaseBest()
@@ -134,23 +155,55 @@ func (r *optimizeRun) baselineProfilePath() string {
 	return filepath.Join(r.outDir, "baseline-profile.txt")
 }
 
-// profileBaselineOnce profiles the baseline in the first worker of a campaign and keeps the result.
-func (r *optimizeRun) profileBaselineOnce(ctx context.Context) {
-	if _, err := os.Stat(r.baselineProfilePath()); err == nil {
+// loadBaselineProfile reads the profile that an earlier worker kept. Without one, measure lets this worker
+// take it. A profiler that fails leaves no file, so the next worker tries again.
+func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
+	if r.cfg.ProfileSummary != "" {
 		return
 	}
-	r.profileBaseline(ctx)
-	if ctx.Err() == nil {
-		_ = os.WriteFile(r.baselineProfilePath(), []byte(r.cfg.ProfileSummary), 0o644)
+	if b, err := os.ReadFile(r.baselineProfilePath()); err == nil {
+		r.cfg.ProfileSummary = string(b)
+	} else if measure {
+		if r.profileBaseline(ctx); r.cfg.ProfileSummary != "" {
+			_ = os.WriteFile(r.baselineProfilePath(), []byte(r.cfg.ProfileSummary), 0o644)
+		}
 	}
 }
 
-// evalSubmission judges one submission. An error means that the environment failed.
-func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission, path string) (store.SubmissionOutcome, error) {
-	r, err := openCampaignRun(ctx, cfg)
-	if err != nil {
-		return store.SubmissionOutcome{}, err
+// learn runs f, which teaches later work something from a result. In a campaign it waits until the ledger
+// has accepted the result.
+func (r *optimizeRun) learn(f func()) {
+	if r.holdLessons {
+		r.lessons = append(r.lessons, f)
+		return
 	}
+	f()
+}
+
+// evalSubmission judges one submission. An error means that the environment failed. Nothing it learns
+// reaches the shared memory before the ledger has accepted the result.
+func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission, path string) (campaign.Evaluation, error) {
+	r, err := openCampaignRun(ctx, cfg, s.Purpose != store.PurposeConfirm)
+	if err != nil {
+		return campaign.Evaluation{}, err
+	}
+	release := func() error { return nil }
+	if cfg.MemoryStore != nil {
+		release = cfg.MemoryStore.Hold()
+	}
+	r.holdLessons = true
+	out, err := r.judgeSubmission(ctx, s, path)
+	return campaign.Evaluation{SubmissionOutcome: out, OnAccepted: func() {
+		if err := release(); err != nil {
+			fmt.Fprintf(os.Stderr, "submission %s: its experience was not kept: %v\n", s.ID, err)
+		}
+		for _, f := range r.lessons {
+			f()
+		}
+	}}, err
+}
+
+func (r *optimizeRun) judgeSubmission(ctx context.Context, s store.Submission, path string) (store.SubmissionOutcome, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return store.SubmissionOutcome{}, err
@@ -158,7 +211,7 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 	if s.Purpose == store.PurposeConfirm {
 		return r.evalConfirm(ctx)
 	}
-	parentID, parentPath, err := findParent(r.arch, cfg.ControlPath, s.ParentID)
+	parentID, parentPath, err := findParent(r.arch, r.cfg.ControlPath, s.ParentID)
 	if err != nil {
 		return store.SubmissionOutcome{}, err
 	}
@@ -173,7 +226,6 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 	if len(cases) == 0 {
 		cases = r.cfg.Cases
 	}
-	r.profileBaselineOnce(ctx)
 	switch s.Purpose {
 	case campaign.PurposeScore:
 		return r.evalScore(ctx, s, path, string(src), parentID, string(parentSrc))
@@ -214,6 +266,14 @@ func outcomeJSON(state string, retryable bool, start time.Time, v any) (store.Su
 
 func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, src, parentID, parentSrc string) (store.SubmissionOutcome, error) {
 	start := time.Now()
+	same, err := r.scoredTwin(ctx, s, path, src)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	if same != "" {
+		return store.SubmissionOutcome{State: store.SubmissionVoid, GPUMillis: 1,
+			Reason: "same code as an earlier candidate apart from comments and spacing: " + same}, nil
+	}
 	fam := strings.TrimSpace(s.Family)
 	if fam == "" {
 		fam = "unspecified"
@@ -225,17 +285,12 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		outcome:   &evalOutcome{},
 		prop:      ProposalResponse{CandidateSource: src, Family: fam},
 		submitted: true,
-		retry:     s.Attempt > 1,
 		id:        s.ID,
 		path:      path,
 	}
 	r.judgeCandidate(ctx, c)
 	if err := errors.Join(c.outcome.err, ctx.Err()); err != nil {
 		return store.SubmissionOutcome{}, err
-	}
-	if c.outcome.hadDup {
-		return store.SubmissionOutcome{State: store.SubmissionVoid, GPUMillis: 1,
-			Reason: "same code as an earlier candidate apart from comments and spacing" + r.sameCodeAs(src)}, nil
 	}
 	out := ScoreOutcome{
 		Verdict: c.verdict, Accepted: c.improvedParent, GainPct: round3(c.gainPct), ParentGainPct: round3(c.parentDeltaPct),
@@ -268,15 +323,34 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	return outcomeJSON(store.SubmissionDone, retryable, start, out)
 }
 
-// sameCodeAs names the candidate that already holds this code.
-func (r *optimizeRun) sameCodeAs(src string) string {
-	want := CanonicalCodeHash(src)
-	for _, c := range r.arch.All {
-		if b, err := os.ReadFile(c.SourcePath); err == nil && CanonicalCodeHash(string(b)) == want {
-			return ": " + c.ID
+// scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
+// repeated, for example NOISY, does not count, and neither does one that the ledger refused.
+func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, src string) (string, error) {
+	hash := CanonicalCodeHash
+	if r.cfg.SkipT0 {
+		hash = hashContent // a synthetic adapter may read its settings from comments
+	}
+	want := hash(src)
+	if hash(string(r.ctrlRaw)) == want {
+		return "root", nil
+	}
+	done, err := r.cfg.Store.ListSubmissions(ctx, r.campaignID, store.SubmissionDone)
+	if err != nil {
+		return "", err
+	}
+	for _, d := range done {
+		if d.Purpose != campaign.PurposeScore || d.Retryable {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(filepath.Dir(path), d.SourceSHA256+d.SourceExt))
+		if err != nil {
+			return "", fmt.Errorf("source of submission %s: %w", d.ID, err)
+		}
+		if hash(string(b)) == want {
+			return d.ID, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // evalQuick is the short check. It leaves no trace in the archive or the memory.
@@ -379,15 +453,13 @@ func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, 
 	return outcomeJSON(store.SubmissionDone, true, start, out)
 }
 
-// evalConfirm runs the same champion re-test as RunOptimize.
+// evalConfirm runs the same champion re-test as RunOptimize. It leaves the saved archive alone: applyLedger
+// reads the re-test from the ledger, so a refused or interrupted one leaves no trace.
 func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome, error) {
 	start := time.Now()
 	if err := r.confirmChampion(ctx); err != nil {
 		return store.SubmissionOutcome{}, err
 	}
-	r.mu.Lock()
-	r.saveSearchStateLocked()
-	r.mu.Unlock()
 	out := ConfirmOutcome{Verdict: "NOT_CONFIRMED"}
 	for _, c := range r.arch.All {
 		if c.Confirmed != nil {

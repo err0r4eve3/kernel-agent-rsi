@@ -284,13 +284,38 @@ func (l *Ledger) Pump(ctx context.Context) error {
 		if tail := logTail(j.AttemptDir); tail != "" {
 			reason += ": " + tail
 		}
-		if _, err := l.DB.FinishSubmission(ctx, s.ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason, GPUMillis: spentSince(s)}); err != nil {
+		if _, err := l.DB.FinishSubmission(ctx, s.ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason, GPUMillis: l.spentBeforeDeath(s)}); err != nil {
 			return err
 		}
 	}
 	waiting, err := l.DB.ListSubmissions(ctx, l.ID, store.SubmissionQueued)
-	if err != nil || len(waiting) == 0 || st.RunningCount+st.QueuedCount > 0 {
+	if err != nil || st.RunningCount+st.QueuedCount > 0 {
 		return err
+	}
+	// A worker job is named after the oldest submission that waited for it. While that one still waits, its
+	// ended jobs are workers that could not even start.
+	for len(waiting) > 0 {
+		prefix, failed, last := waiting[0].ID+"-w", 0, queue.Job{}
+		for _, j := range st.Jobs {
+			if strings.HasPrefix(j.ID, prefix) {
+				failed++
+				last = j
+			}
+		}
+		if failed < maxWorkerStarts {
+			break
+		}
+		reason := fmt.Sprintf("the evaluation worker could not start %d times", failed)
+		if tail := logTail(last.AttemptDir); tail != "" {
+			reason += ": " + tail
+		}
+		if _, err := l.DB.FinishSubmission(ctx, waiting[0].ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason}); err != nil {
+			return err
+		}
+		waiting = waiting[1:]
+	}
+	if len(waiting) == 0 {
+		return nil
 	}
 	if len(l.WorkerCmd) == 0 {
 		return errors.New("campaign ledger has no worker command")
@@ -308,13 +333,45 @@ func (l *Ledger) Pump(ctx context.Context) error {
 	return err
 }
 
-// spentSince estimates the GPU time of a submission whose worker never reported it.
-func spentSince(s store.Submission) int64 {
-	t, err := time.Parse(time.RFC3339Nano, s.StartedAt)
+// maxWorkerStarts is how many workers may fail before they claim anything.
+const maxWorkerStarts = 3
+
+const heartbeatInterval = 2 * time.Second
+
+func (l *Ledger) heartbeatPath() string { return filepath.Join(l.Dir, "worker.alive") }
+
+// beat shows until stop is called that the worker lives.
+func (l *Ledger) beat() (stop func()) {
+	touch := func() { _ = os.WriteFile(l.heartbeatPath(), nil, 0o644) }
+	touch()
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(heartbeatInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				touch()
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// spentBeforeDeath estimates the GPU time of a submission whose worker never reported it. It ends at the
+// last heartbeat, because the campaign may have been left alone for hours since then.
+func (l *Ledger) spentBeforeDeath(s store.Submission) int64 {
+	start, err := time.Parse(time.RFC3339Nano, s.StartedAt)
 	if err != nil {
 		return 0
 	}
-	return time.Since(t).Milliseconds()
+	st, err := os.Stat(l.heartbeatPath())
+	if err != nil {
+		return 0
+	}
+	return max(0, st.ModTime().Sub(start).Milliseconds())
 }
 
 func logTail(attemptDir string) string {
@@ -385,9 +442,16 @@ func (l *Ledger) Stop(ctx context.Context, reason string) error {
 	return l.Pump(ctx)
 }
 
+// Evaluation is the outcome of one submission, together with what may only happen once it counts.
+type Evaluation struct {
+	store.SubmissionOutcome
+	// OnAccepted runs after the ledger recorded the outcome as done. A refused result never gets there.
+	OnAccepted func()
+}
+
 // EvalFunc evaluates one submission from the ledger's copy of its source. An error means the environment
 // failed; everything the candidate did wrong belongs in the outcome.
-type EvalFunc func(ctx context.Context, s store.Submission, sourcePath string) (store.SubmissionOutcome, error)
+type EvalFunc func(ctx context.Context, s store.Submission, sourcePath string) (Evaluation, error)
 
 // RunWorker evaluates waiting submissions in order until none is left. It checks the seal before and after
 // each evaluation, and stops an evaluation that outlives the campaign's time budgets.
@@ -396,6 +460,7 @@ func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) err
 	if err != nil {
 		return err
 	}
+	defer l.beat()()
 	for ctx.Err() == nil {
 		s, ok, err := l.DB.ClaimNextSubmission(ctx, l.ID, jobID)
 		if err != nil || !ok {
@@ -405,20 +470,27 @@ func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) err
 		if err != nil {
 			return err
 		}
-		if _, err := l.DB.FinishSubmission(ctx, s.ID, out); err != nil {
+		settled, err := l.DB.FinishSubmission(ctx, s.ID, out.SubmissionOutcome)
+		if err != nil {
 			return err
+		}
+		if settled && out.State == store.SubmissionDone && out.OnAccepted != nil {
+			out.OnAccepted()
 		}
 	}
 	return ctx.Err()
 }
 
-func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.Submission, eval EvalFunc) (store.SubmissionOutcome, error) {
+func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.Submission, eval EvalFunc) (Evaluation, error) {
+	refuse := func(state, reason string, gpuMillis int64) (Evaluation, error) {
+		return Evaluation{SubmissionOutcome: store.SubmissionOutcome{State: state, Reason: reason, GPUMillis: gpuMillis}}, nil
+	}
 	if err := l.VerifySealed(ctx, s); err != nil {
-		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: err.Error()}, nil
+		return refuse(store.SubmissionVoid, err.Error(), 0)
 	}
 	limit, bounded, err := l.timeLeft(ctx, c, s)
 	if err != nil {
-		return store.SubmissionOutcome{}, err
+		return Evaluation{}, err
 	}
 	runCtx := ctx
 	if bounded {
@@ -433,11 +505,11 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	}
 	switch sealErr := l.VerifySealed(ctx, s); {
 	case sealErr != nil:
-		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: sealErr.Error(), GPUMillis: out.GPUMillis}, nil
+		return refuse(store.SubmissionVoid, sealErr.Error(), out.GPUMillis)
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-		return store.SubmissionOutcome{State: store.SubmissionVoid, Reason: "stopped: the campaign's time budget ran out during this evaluation", GPUMillis: out.GPUMillis}, nil
+		return refuse(store.SubmissionVoid, "stopped: the campaign's time budget ran out during this evaluation", out.GPUMillis)
 	case evalErr != nil:
-		return store.SubmissionOutcome{State: store.SubmissionInfra, Reason: evalErr.Error(), GPUMillis: out.GPUMillis}, nil
+		return refuse(store.SubmissionInfra, evalErr.Error(), out.GPUMillis)
 	case out.State == "":
 		out.State = store.SubmissionDone
 	}

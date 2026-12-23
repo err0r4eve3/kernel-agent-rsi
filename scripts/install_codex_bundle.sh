@@ -278,7 +278,11 @@ KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"
 KARSI_KB_DIR = "$(toml_escape "$INSTALL_ROOT/kb")"
 KARSI_VERIFY_BIN = "$(toml_escape "$INSTALL_ROOT/bin/karsi-verify")"
 EOF
-  mv "$tmp_cfg" "$cfg_file"
+  if [ -e "$cfg_file" ] || [ -L "$cfg_file" ]; then
+    cat "$tmp_cfg" > "$cfg_file" && rm -f "$tmp_cfg" # keeps a symlink and the file mode
+  else
+    mv "$tmp_cfg" "$cfg_file"
+  fi
   echo "codex: MCP server written to $cfg_file"
 }
 

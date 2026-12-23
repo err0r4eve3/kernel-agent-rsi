@@ -31,6 +31,9 @@ type CampaignSpec struct {
 	AdapterSpec string         `json:"adapter_spec,omitempty"`
 	AdapterCmd  []string       `json:"adapter_cmd,omitempty"`
 	KBDir       string         `json:"kb_dir,omitempty"`
+	// Unsealed names the files of the judge's commands that did not exist at the start, so nobody notices
+	// when they change.
+	Unsealed []string `json:"unsealed,omitempty"`
 }
 
 // CampaignService implements the five campaign operations for MCP and the CLI. It keeps no state between
@@ -119,7 +122,7 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256))
+	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256), false)
 	if err != nil {
 		closeAll()
 		return nil, nil, err
@@ -181,10 +184,6 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
 	}
-	workloads, err := cfg.Adapter.InspectWorkloads(ctx, spec.Optimize.Cases, inspectTimeout)
-	if err != nil {
-		workloads = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
-	}
 	specJSON, err := json.Marshal(spec)
 	if err != nil {
 		return nil, err
@@ -205,14 +204,46 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err != nil {
 		return nil, err
 	}
-	wb, err := json.MarshalIndent(workloads, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(l.Dir, "workloads.json"), wb, 0o644); err != nil {
+	if err := inspectOnce(ctx, cfg, l.Dir); err != nil {
 		return nil, err
 	}
 	return s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
+}
+
+// inspectOnce keeps the input statistics of the cases. It takes the GPU lock, because another campaign may
+// be timing a kernel. When the GPU stays busy it keeps nothing, and the first worker tries again.
+func inspectOnce(ctx context.Context, cfg OptimizeConfig, dir string) error {
+	path := filepath.Join(dir, "workloads.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	device := 0
+	if len(cfg.DeviceIndices) > 0 {
+		device = cfg.DeviceIndices[0]
+	}
+	lockCtx, cancel := context.WithCancel(ctx) // no deadline: the inspection itself runs under this context
+	defer cancel()
+	timer := time.AfterFunc(inspectTimeout/2, cancel)
+	held, unlock, err := adapter.LockDevice(lockCtx, device)
+	if !timer.Stop() && ctx.Err() == nil {
+		if err == nil {
+			unlock()
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	rep, err := cfg.Adapter.InspectWorkloads(held, cfg.Cases, inspectTimeout)
+	if err != nil {
+		rep = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
 }
 
 func campaignSlug(s string) string {
@@ -293,6 +324,7 @@ type CampaignNextView struct {
 	Recent           []SubmissionView   `json:"recent,omitempty"`
 	Pending          []string           `json:"pending,omitempty"`
 	Budget           CampaignBudget     `json:"budget"`
+	UnsealedFiles    []string           `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
 	NextStep         string             `json:"next_step"`
 }
 
@@ -330,6 +362,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		Direction:       CampaignDirection{Family: snap.rec.Family, TargetCases: snap.rec.TargetCases, Why: snap.rec.Rationale},
 		BaselineProfile: clipMiddle(r.cfg.ProfileSummary, 1500),
 		Headroom:        r.headroomLines,
+		UnsealedFiles:   o.spec.Unsealed,
 	}
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
@@ -415,6 +448,9 @@ func (o *openCampaign) workloads() (lines []string, path string) {
 	path = filepath.Join(o.Dir, "workloads.json")
 	var rep adapter.WorkloadReport
 	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{"The GPU was busy at the start. The input statistics come with the first evaluation."}, ""
+	}
 	if err == nil {
 		err = json.Unmarshal(b, &rep)
 	}
@@ -798,8 +834,11 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 		return err
 	}
 	defer closeAll()
+	if err := inspectOnce(ctx, cfg, o.Dir); err != nil {
+		return err
+	}
 	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
-	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (store.SubmissionOutcome, error) {
+	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (campaign.Evaluation, error) {
 		return evalSubmission(ctx, cfg, sub, path)
 	})
 }

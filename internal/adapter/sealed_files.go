@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,57 +12,80 @@ import (
 
 // SealedFiles lists the absolute paths that decide how a spec judges a candidate: the spec itself, its
 // harness_files, and every existing file its commands name. A campaign pins their hashes at its start.
-func SealedFiles(specPath string) ([]string, error) {
+// missing lists files that the commands name but that do not exist yet, so nothing can pin them.
+func SealedFiles(specPath string) (files, missing []string, err error) {
 	abs, err := filepath.Abs(specPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	raw, err := os.ReadFile(abs)
 	if err != nil {
-		return nil, fmt.Errorf("read adapter spec: %w", err)
+		return nil, nil, fmt.Errorf("read adapter spec: %w", err)
 	}
 	var spec CmdAdapterSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
-		return nil, fmt.Errorf("parse adapter spec %s: %w", abs, err)
+		return nil, nil, fmt.Errorf("parse adapter spec %s: %w", abs, err)
 	}
 	dir := filepath.Dir(abs)
-	files := []string{abs}
+	files, missing = CommandFiles(dir,
+		spec.CompileCmd, spec.ReferenceCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
+		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
+		spec.InspectCmd)
+	files = append(files, abs)
 	for _, h := range spec.HarnessFiles {
 		p := resolveIn(dir, h)
 		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
-			return nil, fmt.Errorf("harness file %s is not a readable file", p)
+			return nil, nil, fmt.Errorf("harness file %s is not a readable file", p)
 		}
 		files = append(files, p)
 	}
-	files = append(files, CommandFiles(dir,
-		spec.CompileCmd, spec.ReferenceCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
-		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
-		spec.InspectCmd)...)
 	slices.Sort(files)
-	return slices.Compact(files), nil
+	return slices.Compact(files), missing, nil
 }
 
-// CommandFiles lists the existing regular files that commands name, resolved against dir.
-func CommandFiles(dir string, cmds ...[]string) []string {
-	var files []string
+// CommandFiles lists the regular files that commands name, resolved against dir. A file may also be part of
+// an argument, as in "sh -c" lines and --option=path. missing holds the absolute paths that do not exist.
+func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
+	add := func(word string) {
+		// A bare word such as "check" is an option value, but "check.py" may be a script.
+		if !strings.Contains(word, "/") && filepath.Ext(word) == "" {
+			return
+		}
+		explicit := strings.HasPrefix(word, "/") && !strings.HasPrefix(word, "//") || strings.HasPrefix(word, "{spec_dir}/")
+		p := resolveIn(dir, word)
+		if strings.Contains(p, "{") {
+			return
+		}
+		p, err := filepath.Abs(p)
+		if err != nil {
+			return
+		}
+		st, err := os.Stat(p)
+		switch {
+		case err == nil && st.Mode().IsRegular():
+			files = append(files, p)
+		case errors.Is(err, os.ErrNotExist) && explicit:
+			missing = append(missing, p)
+		}
+	}
 	for _, cmd := range cmds {
 		for _, arg := range cmd {
-			// Only path-like arguments count: a bare word such as "check" is an option value.
-			if !strings.Contains(arg, "/") {
+			words := strings.FieldsFunc(arg, func(r rune) bool { return strings.ContainsRune(" \t\r\n'\"`;|&()<>=,:$", r) })
+			if len(words) == 1 && words[0] == arg {
+				add(arg)
 				continue
 			}
-			p := resolveIn(dir, arg)
-			if strings.Contains(p, "{") {
+			if st, err := os.Stat(resolveIn(dir, arg)); err == nil && st.Mode().IsRegular() {
+				add(arg) // a path with a space or another separator in it
 				continue
 			}
-			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-				if p, err = filepath.Abs(p); err == nil {
-					files = append(files, p)
-				}
+			for _, w := range words {
+				add(w)
 			}
 		}
 	}
-	return files
+	slices.Sort(missing)
+	return files, slices.Compact(missing)
 }
 
 func resolveIn(dir, p string) string {

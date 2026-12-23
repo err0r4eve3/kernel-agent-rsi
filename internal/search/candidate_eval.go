@@ -60,7 +60,6 @@ type candidateEval struct {
 	// Result of the current attempt.
 	sweepOnly bool // the proposal only sweeps parameters of the unchanged parent
 	submitted bool // id and path come from a campaign submission, whose stored copy is evaluated in place
-	retry     bool // the campaign ledger repeats a source on purpose, so it is not a duplicate
 	id        string
 	path      string
 	src       string
@@ -290,7 +289,7 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 
 // checkNovelty skips sources that were already evaluated or are near copies of one.
 func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
-	if c.retry {
+	if c.submitted { // evalScore has asked the ledger, which knows the results that count
 		return attemptProceed
 	}
 	if c.sweepOnly {

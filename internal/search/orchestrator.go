@@ -80,7 +80,7 @@ type optimizeRun struct {
 // RunOptimize executes the autonomous search loop (kopt) strictly decoupled from the judge (funnel).
 // When PrefetchDepth >= 1, LLM generation overlaps with single-GPU evaluation in a safe producer-consumer pipeline.
 func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, error) {
-	if cfg.Proposer == nil {
+	if cfg.Proposer == nil && !(cfg.UseToolMicroLoop && cfg.OrchestrateClient != nil) {
 		return OptimizeSummary{}, fmt.Errorf("OptimizeConfig.Proposer is required")
 	}
 	r, err := newOptimizeRun(ctx, cfg)

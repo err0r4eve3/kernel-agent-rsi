@@ -10,11 +10,20 @@ import (
 
 // orchestrateProposer adapts the canonical L3 orchestrate.Orchestrator into search.Proposer.
 type orchestrateProposer struct {
-	orch *orchestrate.Orchestrator
+	orch         orchestrate.Orchestrator
+	seenSnapshot func() map[string]bool
 }
 
 func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) (ProposalResponse, error) {
-	res, err := p.orch.RunStep(ctx, orchestrate.StepInput{
+	// RunStep records drafts before checkNovelty admits them to the search.
+	// Keep repair history local to this call, including concurrent proposals.
+	orch := p.orch
+	if p.seenSnapshot != nil {
+		orch.Seen = p.seenSnapshot()
+	} else {
+		orch.Seen = make(map[string]bool)
+	}
+	res, err := orch.RunStep(ctx, orchestrate.StepInput{
 		ParentSource:   req.ParentSource,
 		Brief:          req.Brief,
 		MaxSourceBytes: req.MaxSourceBytes,

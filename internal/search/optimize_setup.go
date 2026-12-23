@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,16 +260,22 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 // live SourceProvider and OnPatchChecked tracker bound to the current candidate.
 func (r *optimizeRun) initToolLoop() {
 	if r.cfg.UseToolMicroLoop && r.cfg.OrchestrateClient != nil && r.cfg.Proposer == nil {
-		toolOrch := &orchestrate.Orchestrator{
+		toolOrch := orchestrate.Orchestrator{
 			Loop: orchestrate.LoopConfig{
 				Client:   r.cfg.OrchestrateClient,
 				Verifier: r.cfg.Verifier,
 				Policy:   r.cfg.LintPolicy,
 				ArchSpec: r.cfg.ArchSpec,
 			},
-			Seen: r.seenCanonical,
 		}
-		r.cfg.Proposer = &orchestrateProposer{orch: toolOrch}
+		r.cfg.Proposer = &orchestrateProposer{
+			orch: toolOrch,
+			seenSnapshot: func() map[string]bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return maps.Clone(r.seenCanonical)
+			},
+		}
 	}
 }
 

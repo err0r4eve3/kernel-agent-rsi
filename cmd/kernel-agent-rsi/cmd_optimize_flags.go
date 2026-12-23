@@ -164,7 +164,7 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.BoolVar(&o.optUseToolLoop, "use-tool-loop", false, "enable unified L3 tool micro-loop orchestrator with quick_eval/profile_kernel tools")
 	fs.IntVar(&o.maxToolTurns, "max-tool-turns", 8, "max tool micro-loop turns per iteration (1..16)")
 	fs.StringVar(&o.profilerBackend, "profiler-backend", "", "optional profiler backend for profile_kernel tool (rocprofv3|ncu|nsys|mcprofiler|resident)")
-	fs.BoolVar(&o.searchResidentT2, "resident-t2", false, "use persistent resident worker for in-loop T2 timing (confirmChampion stays fresh-process isolated)")
+	fs.BoolVar(&o.searchResidentT2, "resident-t2", false, "use persistent resident worker for in-loop T2 timing; needs --monitor noop, other monitors keep fresh processes (confirmChampion stays fresh-process isolated)")
 	fs.StringVar(&o.objectiveMode, "objective-mode", "total_time", "selection objective mode: total_time|geomean")
 	fs.BoolVar(&o.enableDropout, "enable-dropout", false, "run Optimization Dropout pass to prune zero-gain hunks before confirmChampion")
 	fs.BoolVar(&o.autoDay0Tune, "auto-day0-tune", true, "run Day-0 zero-LLM knob discovery sweep before LLM Turn 0")

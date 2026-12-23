@@ -1,6 +1,8 @@
 package funnel
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -92,5 +94,29 @@ func TestTopUpAfterResidentFallbackUsesFreshProcesses(t *testing.T) {
 	calls := readLog(t, log)
 	if len(calls) != 8 || !strings.HasSuffix(calls[7], ":1,2,3") {
 		t.Fatalf("want 8 fresh multi-case processes, got %v", calls)
+	}
+}
+
+// The worker cannot read a GPU monitor, so a real one must keep T2 in fresh processes. The stub
+// refuses every request: T1 falls back the same way in both runs, and only noop adds a T2 attempt.
+func TestResidentT2NeedsTheNoopMonitor(t *testing.T) {
+	requests := func(monitor string) int {
+		log := filepath.Join(t.TempDir(), "requests.log")
+		cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
+		cfg.ResidentT2, cfg.Monitor = true, monitor
+		cfg.T1Resident = &adapter.ResidentWorker{Cmd: []string{"sh", "-c", `while read -r l; do echo x >> "$0"; echo '{"ok":false}'; done`, log}}
+		defer cfg.T1Resident.Close()
+		rep, err := RunScreen(cfg)
+		if err != nil || !rep.Passed {
+			t.Fatalf("%s: passed=%t reason=%q err=%v", monitor, rep.Passed, rep.Reason, err)
+		}
+		b, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(b), "x")
+	}
+	if noop, mock := requests("noop"), requests("mock"); noop != mock+1 {
+		t.Errorf("requests: noop=%d mock=%d, want one T2 attempt with noop only", noop, mock)
 	}
 }

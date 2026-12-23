@@ -34,7 +34,9 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	cfg := &s.cfg
 	s.planT2()
 	measure := s.pairedPerCase
-	s.residentT2 = cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0
+	// The resident worker cannot read a GPU monitor. With a real one its rows would all end as
+	// CHECK_MEASUREMENT, which the archive and the memory count against the candidate.
+	s.residentT2 = cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0 && cfg.Monitor == "noop"
 	s.multiT2 = cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
 	if s.residentT2 {
 		measure = s.pairedResidentMultiCase

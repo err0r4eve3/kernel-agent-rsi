@@ -232,7 +232,7 @@ func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submissio
 			return s, false, fmt.Errorf("parent %s has no stored %q source in this campaign: %w", r.ParentSHA, ext, err)
 		}
 	}
-	cases := slices.Clone(r.Cases)
+	cases := append([]int{}, r.Cases...) // never null in the ledger
 	slices.Sort(cases)
 	cases = slices.Compact(cases)
 	cj, err := json.Marshal(cases)

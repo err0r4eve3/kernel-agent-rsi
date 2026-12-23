@@ -52,15 +52,9 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 	seed += confirmSeedOffset
 	pruneTried := make(map[string]bool)
 	for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
-		best := r.arch.Best()
-		isFallback := false
-		if best == nil || best.ID == "root" || best.SpeedupPct <= 0 {
-			if fb := r.arch.BestFallbackForConfirm(); fb != nil {
-				best = fb
-				isFallback = true
-			} else {
-				return nil
-			}
+		best, isFallback := r.arch.confirmTarget()
+		if best == nil {
+			return nil
 		}
 		if best.Confirmed != nil { // by an earlier run on the same state file; a failed one is not valid
 			r.sum.Telemetry.ChampionConfirmed = true
@@ -129,6 +123,16 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		r.arch.RebuildPerCaseBest()
 	}
 	return nil
+}
+
+// confirmTarget returns the candidate that the next re-test is about, or nil when nothing beat the
+// baseline. isFallback marks one that was not accepted in the loop.
+func (a *Archive) confirmTarget() (best *Candidate, isFallback bool) {
+	if best = a.Best(); best != nil && best.ID != "root" && best.SpeedupPct > 0 {
+		return best, false
+	}
+	best = a.BestFallbackForConfirm()
+	return best, best != nil
 }
 
 func confirmFailure(rep funnel.ScreenReport, err error) string {

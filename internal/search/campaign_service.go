@@ -1,0 +1,789 @@
+package search
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+)
+
+// MaxToolWait is the longest a campaign call waits for an evaluation. Codex and Claude Code both allow
+// tool calls longer than this.
+const MaxToolWait = 25 * time.Second
+
+const inspectTimeout = 60 * time.Second
+
+// CampaignSpec is what a campaign locks at its start. A worker rebuilds its judge from it alone.
+type CampaignSpec struct {
+	Optimize    OptimizeConfig `json:"optimize"`
+	AdapterSpec string         `json:"adapter_spec,omitempty"`
+	AdapterCmd  []string       `json:"adapter_cmd,omitempty"`
+	KBDir       string         `json:"kb_dir,omitempty"`
+}
+
+// CampaignService implements the five campaign operations for MCP and the CLI. It keeps no state between
+// calls: everything is in Root, so any process may continue a campaign.
+type CampaignService struct {
+	Root string // campaigns.db, and one directory per campaign
+	// Prepare turns the arguments of a start into the settings to lock and the judge files to seal.
+	Prepare func(tools.CampaignStartArgs) (spec CampaignSpec, sealFiles []string, err error)
+	// Connect attaches the adapter, the verifier and the stores that a spec names.
+	Connect   func(CampaignSpec) (cfg OptimizeConfig, closeAll func(), err error)
+	WorkerCmd []string      // command prefix of a worker; the campaign ID and the job ID are appended
+	MaxWait   time.Duration // default MaxToolWait
+	// AllowSynthetic permits the built-in fake adapter, for tests and demos.
+	AllowSynthetic bool
+}
+
+var _ tools.CampaignOps = (*CampaignService)(nil)
+
+// openCampaign is one attached campaign.
+type openCampaign struct {
+	*campaign.Ledger
+	contract store.CampaignContract
+	spec     CampaignSpec
+	baseline string
+}
+
+func (s *CampaignService) openDB() (*store.DB, error) {
+	return store.Open(filepath.Join(s.Root, "campaigns.db"))
+}
+
+func (s *CampaignService) attach(l *campaign.Ledger) {
+	l.WorkerCmd = append(slices.Clone(s.WorkerCmd), l.ID)
+}
+
+// open attaches to a campaign. An empty ID means the only active one.
+func (s *CampaignService) open(ctx context.Context, id string) (*openCampaign, func(), error) {
+	if _, err := os.Stat(filepath.Join(s.Root, "campaigns.db")); err != nil {
+		return nil, nil, fmt.Errorf("no campaign in %s; start one with campaign_start", s.Root)
+	}
+	db, err := s.openDB()
+	if err != nil {
+		return nil, nil, err
+	}
+	o, err := s.load(ctx, db, id)
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return o, func() { db.Close() }, nil
+}
+
+func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*openCampaign, error) {
+	if id == "" {
+		active, err := db.ActiveCampaigns(ctx)
+		if err != nil {
+			return nil, err
+		}
+		switch len(active) {
+		case 0:
+			return nil, errors.New("no active campaign; start one with campaign_start, or pass the ID of a closed one")
+		case 1:
+			id = active[0]
+		default:
+			return nil, fmt.Errorf("several campaigns are active, pass one as campaign: %v", active)
+		}
+	}
+	l, contract, err := campaign.OpenLedger(ctx, db, filepath.Join(s.Root, id), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("campaign %q does not exist", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.attach(l)
+	o := &openCampaign{Ledger: l, contract: contract}
+	if err := json.Unmarshal([]byte(contract.ConfigJSON), &o.spec); err != nil {
+		return nil, fmt.Errorf("campaign %q has unreadable settings: %w", id, err)
+	}
+	o.baseline = l.SourcePath(contract.BaselineSHA256, filepath.Ext(o.spec.Optimize.ControlPath))
+	return o, nil
+}
+
+// run loads the search state behind a campaign, limited to what the ledger vouches for.
+func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRun, func(), error) {
+	cfg, closeAll, err := s.Connect(o.spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256))
+	if err != nil {
+		closeAll()
+		return nil, nil, err
+	}
+	return r, closeAll, nil
+}
+
+// CampaignBudget shows what is left. A nil maximum means no limit.
+type CampaignBudget struct {
+	SubmissionsUsed int64  `json:"submissions_used"`
+	MaxSubmissions  *int64 `json:"max_submissions,omitempty"`
+	GPUSecondsUsed  int64  `json:"gpu_seconds_used"`
+	MaxGPUSeconds   *int64 `json:"max_gpu_seconds,omitempty"`
+	WallSecondsUsed int64  `json:"wall_seconds_used"`
+	MaxWallSeconds  *int64 `json:"max_wall_seconds,omitempty"`
+	Exhausted       bool   `json:"exhausted"`
+}
+
+func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
+	u, err := o.DB.GetCampaignUsage(ctx, o.ID)
+	if err != nil {
+		return CampaignBudget{}, err
+	}
+	sec := func(ms *int64) *int64 {
+		if ms == nil {
+			return nil
+		}
+		v := *ms / 1000
+		return &v
+	}
+	over := func(used int64, limit *int64) bool { return limit != nil && used >= *limit }
+	c := o.contract
+	return CampaignBudget{
+		SubmissionsUsed: u.Submissions, MaxSubmissions: c.MaxSubmissions,
+		GPUSecondsUsed: u.GPUMillis / 1000, MaxGPUSeconds: sec(c.MaxGPUMillis),
+		WallSecondsUsed: u.WallMillis / 1000, MaxWallSeconds: sec(c.MaxWallMillis),
+		Exhausted: over(u.Submissions, c.MaxSubmissions) || over(u.GPUMillis, c.MaxGPUMillis) || over(u.WallMillis, c.MaxWallMillis),
+	}, nil
+}
+
+// Start creates a campaign and returns its first direction.
+func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) (any, error) {
+	spec, seal, err := s.Prepare(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(spec.Optimize.Cases) == 0 {
+		return nil, errors.New("the campaign has no cases; pass cases or a config that lists them")
+	}
+	cfg, closeAll, err := s.Connect(spec)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll()
+	if cfg.Adapter == nil || slices.Contains(cfg.Adapter.BridgeCmd, "adapter-synthetic") && !s.AllowSynthetic {
+		return nil, errors.New("no evaluation adapter: pass adapter_spec. The synthetic adapter measures nothing and is only for tests")
+	}
+	if a.Campaign == "" {
+		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
+		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
+	}
+	workloads, err := cfg.Adapter.InspectWorkloads(ctx, spec.Optimize.Cases, inspectTimeout)
+	if err != nil {
+		workloads = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
+	}
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+		return nil, err
+	}
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	l, err := campaign.StartLedger(ctx, db, campaign.StartOptions{
+		ID: a.Campaign, Dir: filepath.Join(s.Root, a.Campaign), BaselinePath: spec.Optimize.ControlPath,
+		ConfigJSON: string(specJSON), SealFiles: seal,
+		Budget: campaign.Budget{MaxSubmissions: a.MaxSubmissions, MaxGPUSeconds: a.MaxGPUSeconds, MaxWallSeconds: a.MaxWallSeconds},
+	})
+	if err != nil {
+		return nil, err
+	}
+	wb, err := json.MarshalIndent(workloads, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(l.Dir, "workloads.json"), wb, 0o644); err != nil {
+		return nil, err
+	}
+	return s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
+}
+
+func campaignSlug(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, s)
+	if s = strings.Trim(s, "-_"); s == "" {
+		s = "campaign"
+	}
+	return s[:min(len(s), 40)]
+}
+
+// CampaignParent is the source to edit next.
+type CampaignParent struct {
+	ID         string  `json:"id"`
+	SourcePath string  `json:"source_path"` // read-only: copy it, then edit the copy
+	GainPct    float64 `json:"gain_vs_baseline_pct"`
+}
+
+// CampaignDirection is the suggestion of the search policy.
+type CampaignDirection struct {
+	Family      string `json:"family"`
+	TargetCases []int  `json:"target_cases"`
+	Why         string `json:"why"`
+}
+
+// CampaignCase shows how far a case has come.
+type CampaignCase struct {
+	Case       int     `json:"case"`
+	BaselineUs float64 `json:"baseline_us,omitempty"`
+	BestUs     float64 `json:"best_us,omitempty"`
+	HeadroomUs float64 `json:"headroom_us,omitempty"`
+}
+
+// FailedDirection is a family that earlier measurements speak against.
+type FailedDirection struct {
+	Family string   `json:"family"`
+	Status string   `json:"status"` // CLOSED_REFUTED: failed on this parent. REFUTED_ON_OTHER_PARENT: may work here
+	Cases  []string `json:"cases"`
+}
+
+// SubmissionView is a submission as the agent sees it.
+type SubmissionView struct {
+	store.Submission
+	Cases  json.RawMessage `json:"cases,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+}
+
+// CampaignNextView is the reply of Start and Next.
+type CampaignNextView struct {
+	Campaign         string             `json:"campaign"`
+	State            string             `json:"state"`
+	Parent           CampaignParent     `json:"parent"`
+	Direction        CampaignDirection  `json:"direction"`
+	Champion         *RetestedCandidate `json:"best_so_far,omitempty"`
+	Cases            []CampaignCase     `json:"cases"`
+	Workloads        []string           `json:"workloads"`
+	WorkloadsPath    string             `json:"workloads_path,omitempty"`
+	BaselineProfile  string             `json:"baseline_profile,omitempty"`
+	Headroom         []string           `json:"headroom,omitempty"`
+	FailedDirections []FailedDirection  `json:"failed_directions,omitempty"`
+	Recent           []SubmissionView   `json:"recent,omitempty"`
+	Pending          []string           `json:"pending,omitempty"`
+	Budget           CampaignBudget     `json:"budget"`
+	NextStep         string             `json:"next_step"`
+}
+
+const recentSubmissions = 5
+
+// Next suggests a parent and a direction from the current ledger. It changes nothing.
+func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (any, error) {
+	o, closeDB, err := s.open(ctx, a.Campaign)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDB()
+	if err := o.Pump(ctx); err != nil {
+		return nil, err
+	}
+	c, err := o.DB.GetCampaign(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	budget, err := o.budget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll()
+
+	r.mu.Lock()
+	snap := r.buildSnapshotLocked(r.bandit.Steps)
+	r.mu.Unlock()
+	out := CampaignNextView{
+		Campaign: o.ID, State: c.State, Budget: budget,
+		Direction:       CampaignDirection{Family: snap.rec.Family, TargetCases: snap.rec.TargetCases, Why: snap.rec.Rationale},
+		BaselineProfile: clipMiddle(r.cfg.ProfileSummary, 1500),
+		Headroom:        r.headroomLines,
+	}
+	parent := r.arch.byID[snap.parentID]
+	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
+	if best := r.arch.Best(); best != nil && best.ID != "root" {
+		out.Champion = &RetestedCandidate{ID: best.ID, GainPct: round3(best.SpeedupPct), Confirmed: best.Confirmed != nil && *best.Confirmed}
+	}
+	out.Cases = r.caseProgress()
+	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
+	out.Workloads, out.WorkloadsPath = o.workloads()
+
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, sub := range subs {
+		if !sub.Terminal() {
+			out.Pending = append(out.Pending, sub.ID)
+		} else {
+			out.Recent = append(out.Recent, summarizeSubmission(sub))
+		}
+	}
+	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
+	switch {
+	case c.State != "active":
+		out.NextStep = "This campaign is closed. campaign_finish returns its report."
+	case budget.Exhausted:
+		out.NextStep = "The budget is used up. Call campaign_finish."
+	default:
+		out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
+	}
+	return out, nil
+}
+
+func (r *optimizeRun) caseProgress() []CampaignCase {
+	root := r.arch.byID["root"]
+	best := r.arch.Best()
+	out := make([]CampaignCase, 0, len(r.cfg.Cases))
+	for _, cid := range r.cfg.Cases {
+		cc := CampaignCase{Case: cid, HeadroomUs: round3(r.headroomUs[cid])}
+		if root != nil {
+			cc.BaselineUs = round3(root.CaseLatenciesUs[cid])
+		}
+		if best != nil {
+			cc.BestUs = round3(best.CaseLatenciesUs[cid])
+		}
+		out = append(out, cc)
+	}
+	return out
+}
+
+func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
+	if r.cfg.MemoryStore == nil {
+		return nil
+	}
+	rep, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ParentSHA256: parentSHA})
+	if err != nil {
+		return nil
+	}
+	want := make(map[string]bool, len(r.cfg.Cases))
+	for _, c := range r.cfg.Cases {
+		want[fmt.Sprint(c)] = true
+	}
+	found := make(map[[2]string][]string)
+	for fam, row := range rep.Matrix {
+		for cid, status := range row {
+			if want[cid] && (status == "CLOSED_REFUTED" || status == memory.StatusRefutedElsewhere) {
+				k := [2]string{fam, status}
+				found[k] = append(found[k], cid)
+			}
+		}
+	}
+	out := make([]FailedDirection, 0, len(found))
+	for k, cases := range found {
+		slices.Sort(cases)
+		out = append(out, FailedDirection{Family: k[0], Status: k[1], Cases: cases})
+	}
+	slices.SortFunc(out, func(a, b FailedDirection) int { return strings.Compare(a.Status+a.Family, b.Status+b.Family) })
+	return out[:min(len(out), 12)]
+}
+
+// workloads renders the input statistics taken at the start, one line per tensor.
+func (o *openCampaign) workloads() (lines []string, path string) {
+	path = filepath.Join(o.Dir, "workloads.json")
+	var rep adapter.WorkloadReport
+	b, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(b, &rep)
+	}
+	if err != nil {
+		return []string{adapter.NoWorkloadData + ": " + err.Error()}, ""
+	}
+	if !rep.Available {
+		note := rep.Note
+		if note == "" {
+			note = adapter.NoWorkloadData
+		}
+		return []string{note}, ""
+	}
+	const maxLines = 24
+	for _, c := range rep.Cases {
+		for _, t := range c.Tensors {
+			if len(lines) == maxLines {
+				return append(lines, "... the rest is in workloads_path"), path
+			}
+			lines = append(lines, fmt.Sprintf("case %d: %s", c.Case, describeTensor(t)))
+		}
+	}
+	return lines, path
+}
+
+func describeTensor(t adapter.WorkloadTensor) string {
+	out := fmt.Sprintf("%s %s%v", t.Name, t.DType, t.Shape)
+	if len(t.Stride) > 0 {
+		out += fmt.Sprintf(" stride%v", t.Stride)
+	}
+	if t.ValidFraction != nil {
+		out += fmt.Sprintf(" valid=%.1f%%", 100**t.ValidFraction)
+	}
+	if len(t.RowLength) > 0 {
+		b, _ := json.Marshal(t.RowLength)
+		out += " row_length=" + string(b)
+	}
+	if t.ConsecutiveFraction != nil {
+		out += fmt.Sprintf(" consecutive=%.1f%%", 100**t.ConsecutiveFraction)
+	}
+	if t.SyntheticValues {
+		out += " (random values)"
+	}
+	return out
+}
+
+// summarizeSubmission keeps the verdict and the numbers of a finished submission.
+func summarizeSubmission(s store.Submission) SubmissionView {
+	v := SubmissionView{Submission: s}
+	var full map[string]any
+	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
+		short := make(map[string]any)
+		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "error_stage"} {
+			if x, ok := full[k]; ok {
+				short[k] = x
+			}
+		}
+		if len(short) > 0 {
+			v.Result, _ = json.Marshal(short)
+		}
+	}
+	return v
+}
+
+func viewSubmission(s store.Submission) SubmissionView {
+	v := SubmissionView{Submission: s}
+	if s.CasesJSON != "" && s.CasesJSON != "[]" {
+		v.Cases = json.RawMessage(s.CasesJSON)
+	}
+	if s.ResultJSON != "" && s.ResultJSON != "{}" {
+		v.Result = json.RawMessage(s.ResultJSON)
+	}
+	return v
+}
+
+// SubmissionReply is the reply of Submit and Result.
+type SubmissionReply struct {
+	SubmissionView
+	Created  *bool          `json:"created,omitempty"` // false: this source was submitted before
+	Budget   CampaignBudget `json:"budget"`
+	NextStep string         `json:"next_step"`
+}
+
+func (o *openCampaign) reply(ctx context.Context, s store.Submission) (SubmissionReply, error) {
+	budget, err := o.budget(ctx)
+	out := SubmissionReply{SubmissionView: viewSubmission(s), Budget: budget}
+	switch {
+	case !s.Terminal():
+		out.NextStep = "Call campaign_result with submission=" + s.ID + " to wait for the result."
+	case s.State == store.SubmissionInfra:
+		out.NextStep = "The environment failed, not your kernel, and the submission was not charged. Read reason, then submit the same file again."
+	case s.State == store.SubmissionVoid:
+		out.NextStep = "Not judged and not charged; reason says why."
+	case budget.Exhausted:
+		out.NextStep = "The budget is used up. Call campaign_finish."
+	default:
+		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
+	}
+	return out, err
+}
+
+// Submit queues one source file.
+func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs) (any, error) {
+	o, closeDB, err := s.open(ctx, a.Campaign)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDB()
+	if a.Purpose == "" {
+		a.Purpose = campaign.PurposeScore
+	}
+	switch a.Purpose {
+	case campaign.PurposeScore:
+		if len(a.Cases) > 0 {
+			return nil, errors.New("score always runs every case; use purpose quick for a subset")
+		}
+	case campaign.PurposeQuick, campaign.PurposeAblate:
+		for _, c := range a.Cases {
+			if !slices.Contains(o.spec.Optimize.Cases, c) {
+				return nil, fmt.Errorf("case %d is not part of this campaign; its cases are %v", c, o.spec.Optimize.Cases)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("purpose %q must be quick, score or ablate", a.Purpose)
+	}
+	if a.Path == "" || a.Parent == "" {
+		return nil, errors.New("path and parent are required; parent is a candidate ID, or \"root\" for the baseline")
+	}
+	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {
+		return nil, fmt.Errorf("the source must be a %q file like the baseline, not %q", want, got)
+	}
+	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
+	}
+	parentID, parentPath, err := findParent(arch, o.baseline, a.Parent)
+	if err != nil {
+		return nil, err
+	}
+	parentSrc, err := os.ReadFile(parentPath)
+	if err != nil {
+		return nil, err
+	}
+	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
+		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: hashContent(string(parentSrc)),
+		Family: a.Family, Hypothesis: a.Hypothesis, Cases: a.Cases,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out, err := o.reply(ctx, sub)
+	out.Created = &created
+	return out, err
+}
+
+func (s *CampaignService) wait(seconds *int) time.Duration {
+	limit := s.MaxWait
+	if limit <= 0 {
+		limit = MaxToolWait
+	}
+	if seconds == nil {
+		return limit
+	}
+	return min(limit, time.Duration(max(0, *seconds))*time.Second)
+}
+
+// Result reads a submission, by default the latest one.
+func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs) (any, error) {
+	o, closeDB, err := s.open(ctx, a.Campaign)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDB()
+	if a.Submission == "" {
+		subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+		if err != nil {
+			return nil, err
+		}
+		if len(subs) == 0 {
+			return nil, errors.New("this campaign has no submission yet")
+		}
+		a.Submission = subs[len(subs)-1].ID
+	}
+	sub, err := o.Wait(ctx, a.Submission, s.wait(a.WaitSeconds))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("submission %q does not exist in campaign %q", a.Submission, o.ID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return o.reply(ctx, sub)
+}
+
+// CampaignReport is the reply of Finish.
+type CampaignReport struct {
+	Campaign   string          `json:"campaign"`
+	State      string          `json:"state"` // active until the re-test is done, then closed
+	Conclusion string          `json:"conclusion"`
+	Champion   *ConfirmOutcome `json:"champion,omitempty"`
+	Pending    []string        `json:"pending,omitempty"`
+	Counts     map[string]int  `json:"submissions_by_purpose_and_verdict,omitempty"`
+	Budget     CampaignBudget  `json:"budget"`
+	NextStep   string          `json:"next_step,omitempty"`
+}
+
+// Finish re-tests the best candidate and closes the campaign. It is safe to call it any number of times.
+func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs) (any, error) {
+	o, closeDB, err := s.open(ctx, a.Campaign)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDB()
+	c, err := o.DB.GetCampaign(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	if c.State != "active" {
+		return o.report(ctx, c)
+	}
+	if a.Stop || a.Abandon {
+		if err := o.Stop(ctx, "stopped by campaign_finish"); err != nil {
+			return nil, err
+		}
+	}
+	if a.Abandon {
+		return s.close(ctx, o, "abandoned without a re-test")
+	}
+	if err := o.VerifySealed(ctx); err != nil {
+		return nil, fmt.Errorf("the campaign cannot be confirmed, because its judge changed: %w; restore the files, or pass abandon=true", err)
+	}
+	deadline := time.Now().Add(s.wait(nil))
+	for tried := ""; ; {
+		confirm, waiting, err := o.awaitConfirm(ctx, time.Until(deadline))
+		if err != nil {
+			return nil, err
+		}
+		if len(waiting) > 0 {
+			out, err := o.report(ctx, c)
+			out.Pending = waiting
+			if confirm {
+				out.NextStep = "The re-test is running. Call campaign_finish again."
+			} else {
+				out.NextStep = "Submissions are still being evaluated. Call campaign_finish again, or pass stop=true to cancel them."
+			}
+			return out, err
+		}
+		target, err := s.confirmTarget(ctx, o)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil || target.Confirmed != nil {
+			return s.close(ctx, o, "finished")
+		}
+		if target.ID == tried {
+			return nil, fmt.Errorf("the re-test of %s ended without a verdict; call campaign_finish again to repeat it", tried)
+		}
+		tried = target.ID
+		sub, _, err := o.Submit(ctx, campaign.SubmitRequest{Path: target.SourcePath, Purpose: store.PurposeConfirm, ParentID: target.ID, Family: target.Family})
+		if err != nil {
+			return nil, err
+		}
+		if sub, err = o.Wait(ctx, sub.ID, time.Until(deadline)); err != nil {
+			return nil, err
+		}
+		if sub.State == store.SubmissionInfra || sub.State == store.SubmissionVoid {
+			out, err := o.report(ctx, c)
+			out.Conclusion = "The re-test could not run: " + sub.Reason
+			out.NextStep = "Fix the environment and call campaign_finish again."
+			return out, err
+		}
+	}
+}
+
+// awaitConfirm waits for open submissions. confirm says that the re-test is among them.
+func (o *openCampaign) awaitConfirm(ctx context.Context, wait time.Duration) (confirm bool, waiting []string, err error) {
+	if err := o.Pump(ctx); err != nil {
+		return false, nil, err
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return false, nil, err
+	}
+	deadline := time.Now().Add(wait)
+	for _, sub := range subs {
+		if sub.Terminal() {
+			continue
+		}
+		if sub, err = o.Wait(ctx, sub.ID, time.Until(deadline)); err != nil {
+			return false, nil, err
+		}
+		if !sub.Terminal() {
+			waiting = append(waiting, sub.ID)
+			confirm = confirm || sub.Purpose == store.PurposeConfirm
+		}
+	}
+	return confirm, waiting, nil
+}
+
+func (s *CampaignService) confirmTarget(ctx context.Context, o *openCampaign) (*Candidate, error) {
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll()
+	target, _ := r.arch.confirmTarget()
+	return target, nil
+}
+
+func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason string) (any, error) {
+	rep, err := o.report(ctx, store.Campaign{State: "closed", CloseReason: &reason})
+	if err != nil {
+		return nil, err
+	}
+	var champion *string
+	if rep.Champion != nil {
+		champion = &rep.Champion.Champion
+	}
+	if err := o.DB.UpdateCampaignProgress(ctx, o.ID, champion, 0, "closed", &reason); err != nil {
+		return nil, err
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return rep, os.WriteFile(filepath.Join(o.Dir, "report.json"), append(b, '\n'), 0o644)
+}
+
+// report builds the result of the campaign from the ledger alone.
+func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignReport, error) {
+	out := CampaignReport{Campaign: o.ID, State: c.State, Counts: make(map[string]int), Conclusion: "No verified improvement over the baseline."}
+	var err error
+	if out.Budget, err = o.budget(ctx); err != nil {
+		return out, err
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return out, err
+	}
+	for _, sub := range subs {
+		var res struct {
+			Verdict string `json:"verdict"`
+		}
+		_ = json.Unmarshal([]byte(sub.ResultJSON), &res)
+		if sub.State != store.SubmissionDone || res.Verdict == "" {
+			res.Verdict = sub.State
+		}
+		out.Counts[sub.Purpose+" "+res.Verdict]++
+		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
+			var conf ConfirmOutcome
+			if err := json.Unmarshal([]byte(sub.ResultJSON), &conf); err != nil {
+				return out, fmt.Errorf("submission %s has an unreadable result: %w", sub.ID, err)
+			}
+			if out.Champion = nil; conf.Champion != "" {
+				out.Champion = &conf
+			}
+		}
+	}
+	switch {
+	case out.Champion != nil:
+		out.Conclusion = fmt.Sprintf("%s is %.2f%% faster than the baseline in a fresh re-test (%.2f%% in the search).", out.Champion.Champion, out.Champion.GainPct, out.Champion.InLoopPct)
+	case c.State == "active":
+		out.Conclusion = "Not re-tested yet."
+	case c.CloseReason != nil && strings.HasPrefix(*c.CloseReason, "abandoned"):
+		out.Conclusion = "Abandoned: no candidate was re-tested."
+	}
+	return out, nil
+}
+
+// Worker evaluates the waiting submissions of a campaign. The queue starts it in its own process.
+func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
+	o, closeDB, err := s.open(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+	cfg, closeAll, err := s.Connect(o.spec)
+	if err != nil {
+		return err
+	}
+	defer closeAll()
+	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
+	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (store.SubmissionOutcome, error) {
+		return evalSubmission(ctx, cfg, sub, path)
+	})
+}

@@ -205,6 +205,8 @@ func cmdMCP(args []string) error {
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
+	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
+	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
 	roots := []string{"."}
 	fs.Func("allow-root", "extra directory that tool path arguments may read and write, besides the working directory (repeatable)", func(v string) error {
 		if v == "" {
@@ -214,6 +216,15 @@ func cmdMCP(args []string) error {
 		return nil
 	})
 	_ = fs.Parse(args)
+	if *toolSet != "campaign" && *toolSet != "all" {
+		return fmt.Errorf("--tools must be campaign or all, not %q", *toolSet)
+	}
+	campaigns, err := newCampaignService(*campaignRoot, campaignJudge{adapterSpec: *adapterSpec, adapterCmdJSON: *adapterCmdJSON, kbDir: *kbDir})
+	if err != nil {
+		return err
+	}
+	// Agents read the parent sources and full reports there.
+	roots = append(roots, campaigns.Root)
 
 	c, err := verify.NewClient("")
 	if err != nil {
@@ -233,6 +244,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), Roots: roots}
+	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), Roots: roots,
+		Campaigns: campaigns, Focused: *toolSet == "campaign"}
 	return srv.Serve(os.Stdin, os.Stdout)
 }

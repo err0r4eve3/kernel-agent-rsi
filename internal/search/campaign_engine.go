@@ -1,0 +1,398 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// CaseOutcome is the final measurement of one case.
+type CaseOutcome struct {
+	Case        int     `json:"case"`
+	Verdict     string  `json:"verdict"`
+	BaselineUs  float64 `json:"baseline_us,omitempty"`
+	CandidateUs float64 `json:"candidate_us,omitempty"`
+	GainPct     float64 `json:"gain_pct"`
+}
+
+// ScoreOutcome is the full judgement of a submission.
+type ScoreOutcome struct {
+	Verdict       string        `json:"verdict"`
+	Accepted      bool          `json:"accepted"` // correct and faster than its parent
+	GainPct       float64       `json:"gain_vs_baseline_pct"`
+	ParentGainPct float64       `json:"gain_vs_parent_pct"`
+	Stage         string        `json:"stage,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Diagnostic    string        `json:"diagnostic,omitempty"`
+	Cases         []CaseOutcome `json:"cases,omitempty"`
+	Evidence      string        `json:"evidence,omitempty"`
+}
+
+// AblationCase bounds what a stage can cost in one case.
+type AblationCase struct {
+	Case      int     `json:"case"`
+	ParentUs  float64 `json:"parent_us"`
+	AblatedUs float64 `json:"ablated_us"`
+	SavedUs   float64 `json:"saved_us"`
+	SavedPct  float64 `json:"saved_pct"`
+}
+
+// AblationOutcome is the timing of a deliberately incomplete kernel.
+type AblationOutcome struct {
+	Verdict    string         `json:"verdict"` // ABLATION_TIMED | ABLATION_FAILED
+	SavedPct   float64        `json:"max_gain_pct"`
+	Cases      []AblationCase `json:"cases,omitempty"`
+	Diagnostic string         `json:"diagnostic,omitempty"`
+	Note       string         `json:"note,omitempty"`
+}
+
+// RetestedCandidate is one candidate that got a fresh re-test.
+type RetestedCandidate struct {
+	ID        string  `json:"id"`
+	Confirmed bool    `json:"confirmed"`
+	GainPct   float64 `json:"gain_vs_baseline_pct"`
+	Reason    string  `json:"reason,omitempty"`
+}
+
+// ConfirmOutcome is the result of the final re-test.
+type ConfirmOutcome struct {
+	Verdict    string              `json:"verdict"` // CONFIRMED | NOT_CONFIRMED
+	Champion   string              `json:"champion,omitempty"`
+	SourceSHA  string              `json:"source_sha256,omitempty"`
+	SourcePath string              `json:"source_path,omitempty"`
+	GainPct    float64             `json:"gain_vs_baseline_pct"`
+	InLoopPct  float64             `json:"in_loop_gain_pct"`
+	Retested   []RetestedCandidate `json:"retested,omitempty"`
+}
+
+// campaignRunConfig turns the locked settings of a campaign into the config of its judge. Everything that
+// calls a model, or evaluates sources nobody submitted, is off.
+func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA string) OptimizeConfig {
+	cfg.ControlPath = l.SourcePath(baselineSHA, filepath.Ext(cfg.ControlPath))
+	cfg.StateFile = filepath.Join(l.Dir, "state.json")
+	cfg.OutputDir = filepath.Join(l.Dir, "eval")
+	cfg.CacheFile = ""
+	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
+	cfg.Proposer, cfg.Planner, cfg.OrchestrateClient, cfg.UseToolMicroLoop = nil, nil, nil, false
+	cfg.EnableCrossover, cfg.TuneSpace, cfg.DdminMaxTests = false, nil, 0
+	cfg.ForbidWholeFile = false // a submission is always a whole file; protected regions still apply
+	cfg.SkipChampionConfirm = false
+	return cfg
+}
+
+// openCampaignRun loads the state of a campaign without measuring anything.
+func openCampaignRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
+	r, err := newRunState(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if b, err := os.ReadFile(r.baselineProfilePath()); err == nil && r.cfg.ProfileSummary == "" {
+		r.cfg.ProfileSummary = string(b)
+	}
+	if err := r.dropUnvouched(ctx); err != nil {
+		return nil, err
+	}
+	r.resolveHardwareProfile(ctx)
+	r.computeHeadroom()
+	r.initLongHorizon(ctx)
+	r.addIRDiagnosis()
+	return r, nil
+}
+
+// dropUnvouched ignores every archived candidate whose submission did not end as done in the ledger. The
+// archive is saved before the final seal check, so it can hold a result that the ledger then refused.
+func (r *optimizeRun) dropUnvouched(ctx context.Context) error {
+	done, err := r.cfg.Store.ListSubmissions(ctx, r.campaignID, store.SubmissionDone)
+	if err != nil {
+		return err
+	}
+	vouched := make(map[string]bool, len(done))
+	for _, s := range done {
+		vouched[s.ID] = true
+	}
+	for _, c := range r.arch.All {
+		if c.ID != "root" && !vouched[c.ID] {
+			c.StaleSource = "the ledger has no accepted result for it"
+			c.Valid, c.Staged, c.Confirmed, c.CaseVerdicts = false, false, nil, nil
+		}
+	}
+	r.arch.rebuildDerived()
+	r.arch.RebuildPerCaseBest()
+	return nil
+}
+
+func (r *optimizeRun) baselineProfilePath() string {
+	return filepath.Join(r.outDir, "baseline-profile.txt")
+}
+
+// profileBaselineOnce profiles the baseline in the first worker of a campaign and keeps the result.
+func (r *optimizeRun) profileBaselineOnce(ctx context.Context) {
+	if _, err := os.Stat(r.baselineProfilePath()); err == nil {
+		return
+	}
+	r.profileBaseline(ctx)
+	if ctx.Err() == nil {
+		_ = os.WriteFile(r.baselineProfilePath(), []byte(r.cfg.ProfileSummary), 0o644)
+	}
+}
+
+// evalSubmission judges one submission. An error means that the environment failed.
+func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission, path string) (store.SubmissionOutcome, error) {
+	r, err := openCampaignRun(ctx, cfg)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	if s.Purpose == store.PurposeConfirm {
+		return r.evalConfirm(ctx)
+	}
+	parentID, parentPath, err := findParent(r.arch, cfg.ControlPath, s.ParentID)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	parentSrc, err := os.ReadFile(parentPath)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	var cases []int
+	if err := json.Unmarshal([]byte(s.CasesJSON), &cases); err != nil {
+		return store.SubmissionOutcome{}, fmt.Errorf("submission %s has invalid cases: %w", s.ID, err)
+	}
+	if len(cases) == 0 {
+		cases = r.cfg.Cases
+	}
+	r.profileBaselineOnce(ctx)
+	switch s.Purpose {
+	case campaign.PurposeScore:
+		return r.evalScore(ctx, s, path, string(src), parentID, string(parentSrc))
+	case campaign.PurposeQuick:
+		return r.evalQuick(withQuickEvalParent(ctx, parentID, string(parentSrc)), string(src), cases)
+	case campaign.PurposeAblate:
+		return r.evalAblation(ctx, string(src), parentPath, cases)
+	}
+	return store.SubmissionOutcome{}, fmt.Errorf("submission %s has unknown purpose %q", s.ID, s.Purpose)
+}
+
+// findParent resolves a candidate ID to the source file it was measured from.
+func findParent(arch *Archive, baselinePath, id string) (string, string, error) {
+	if id == "root" || id == "baseline" {
+		return "root", baselinePath, nil
+	}
+	var known []string
+	if arch != nil {
+		if c := arch.byID[id]; c != nil && c.StaleSource == "" {
+			return c.ID, c.SourcePath, nil
+		}
+		for _, c := range arch.All {
+			if c.ID != "root" && c.StaleSource == "" {
+				known = append(known, c.ID)
+			}
+		}
+	}
+	if len(known) > 8 {
+		known = known[len(known)-8:]
+	}
+	return "", "", fmt.Errorf("parent %q is not a scored candidate; use \"root\" or one of %v", id, known)
+}
+
+func outcomeJSON(state string, retryable bool, start time.Time, v any) (store.SubmissionOutcome, error) {
+	b, err := json.Marshal(v)
+	return store.SubmissionOutcome{State: state, Retryable: retryable, GPUMillis: time.Since(start).Milliseconds(), ResultJSON: string(b)}, err
+}
+
+func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, src, parentID, parentSrc string) (store.SubmissionOutcome, error) {
+	start := time.Now()
+	fam := strings.TrimSpace(s.Family)
+	if fam == "" {
+		fam = "unspecified"
+	}
+	c := &candidateEval{
+		snap:      loopSnapshot{iter: int(s.Seq), parentID: parentID, parentSource: parentSrc},
+		tag:       s.ID,
+		fam:       fam,
+		outcome:   &evalOutcome{},
+		prop:      ProposalResponse{CandidateSource: src, Family: fam},
+		submitted: true,
+		retry:     s.Attempt > 1,
+		id:        s.ID,
+		path:      path,
+	}
+	r.judgeCandidate(ctx, c)
+	if err := errors.Join(c.outcome.err, ctx.Err()); err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	if c.outcome.hadDup {
+		return store.SubmissionOutcome{State: store.SubmissionVoid, GPUMillis: 1,
+			Reason: "same code as an earlier candidate apart from comments and spacing" + r.sameCodeAs(src)}, nil
+	}
+	out := ScoreOutcome{
+		Verdict: c.verdict, Accepted: c.improvedParent, GainPct: round3(c.gainPct), ParentGainPct: round3(c.parentDeltaPct),
+		Stage: c.rep.StageReached, Reason: c.rep.Reason, Diagnostic: clipMiddle(c.diagTrace, 3000),
+	}
+	retryable := c.verdict == "NOISY" || c.verdict == "CHECK_MEASUREMENT"
+	switch {
+	case c.verdict != "":
+		out.Evidence = clipMiddle(r.lastCandidateEvidence, 2500)
+	case c.evalStart.IsZero():
+		out.Verdict, out.Stage = "REJECTED_BY_EDIT_RULES", "T0"
+	default: // the funnel failed without blaming the environment, for example a candidate that hangs
+		out.Verdict, retryable = "EVALUATION_ERROR", true
+	}
+	for _, cid := range r.cfg.Cases {
+		v, ok := c.caseVerds[cid]
+		if !ok {
+			continue
+		}
+		co := CaseOutcome{Case: cid, Verdict: v, BaselineUs: round3(c.caseBases[cid]), CandidateUs: round3(c.caseLats[cid])}
+		if co.BaselineUs > 0 && co.CandidateUs > 0 {
+			co.GainPct = round3(100 * (1 - co.CandidateUs/co.BaselineUs))
+		}
+		out.Cases = append(out.Cases, co)
+	}
+	return outcomeJSON(store.SubmissionDone, retryable, start, out)
+}
+
+// sameCodeAs names the candidate that already holds this code.
+func (r *optimizeRun) sameCodeAs(src string) string {
+	want := CanonicalCodeHash(src)
+	for _, c := range r.arch.All {
+		if b, err := os.ReadFile(c.SourcePath); err == nil && CanonicalCodeHash(string(b)) == want {
+			return ": " + c.ID
+		}
+	}
+	return ""
+}
+
+// evalQuick is the short check. It leaves no trace in the archive or the memory.
+func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (store.SubmissionOutcome, error) {
+	start := time.Now()
+	if rejected := r.rejectDraft(src); rejected != nil {
+		return outcomeJSON(store.SubmissionDone, false, start, rejected)
+	}
+	draft, err := r.writeToolDraft(src)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	var rep map[string]any
+	err = r.withDevice(ctx, func(lctx context.Context) error {
+		rep, err = r.measureDraft(lctx, draft, src, cases)
+		return err
+	})
+	switch {
+	case stopsRun(ctx, err):
+		return store.SubmissionOutcome{}, err
+	case err != nil:
+		return outcomeJSON(store.SubmissionDone, true, start, map[string]any{
+			"passed": false, "verdict": "EVALUATION_ERROR", "errors": []string{clipMiddle(err.Error(), 2000)},
+		})
+	case rep["verdict"] == "PASS_UNTIMED":
+		return store.SubmissionOutcome{}, fmt.Errorf("%w: the baseline has no timing on cases %v", adapter.ErrInfra, cases)
+	}
+	// One pair of samples is a hint, so the agent may ask again.
+	return outcomeJSON(store.SubmissionDone, rep["passed"] == true, start, rep)
+}
+
+// withDevice runs fn with the GPU lock and repeats it while the environment fails.
+func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) error) error {
+	return retryInfra(ctx, func() error {
+		lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
+		if err != nil {
+			return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
+		}
+		defer unlock()
+		return fn(lctx)
+	})
+}
+
+// evalAblation times a kernel with a stage removed next to its parent. The time saved bounds what any
+// optimization of this stage can gain.
+func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, cases []int) (store.SubmissionOutcome, error) {
+	start := time.Now()
+	if rejected := r.rejectDraft(src); rejected != nil {
+		return outcomeJSON(store.SubmissionDone, false, start, rejected)
+	}
+	draft, err := r.writeToolDraft(src)
+	if err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	route := routeSingle
+	if r.routeAvailable(routeMulti) {
+		route = routeMulti // a resident worker always checks results, so it cannot time an ablation
+	}
+	var parent, ablated caseMeasurements
+	err = r.withDevice(ctx, func(lctx context.Context) error {
+		var err error
+		if parent, err = r.measureVia(lctx, route, parentPath, cases, false); err != nil {
+			return fmt.Errorf("%w: parent measurement failed: %w", adapter.ErrInfra, err)
+		}
+		ablated, err = r.measureVia(lctx, route, draft, cases, true)
+		return err
+	})
+	if stopsRun(ctx, err) {
+		return store.SubmissionOutcome{}, err
+	}
+	out := AblationOutcome{Verdict: "ABLATION_TIMED", Note: "The result may be wrong on purpose. max_gain_pct is the upper bound for this stage, not a gain."}
+	if err != nil {
+		out.Diagnostic = clipMiddle(err.Error(), 2000)
+	}
+	var parentUs, ablatedUs float64
+	for _, cid := range cases {
+		p, a := parent.results[cid], ablated.results[cid]
+		if p.MedianUs == nil || *p.MedianUs <= 0 || !p.Correct {
+			return store.SubmissionOutcome{}, fmt.Errorf("%w: the parent has no valid timing on case %d: %s", adapter.ErrInfra, cid, parent.missing[cid])
+		}
+		if a.MedianUs == nil || *a.MedianUs <= 0 {
+			out.Verdict = "ABLATION_FAILED"
+			if out.Diagnostic == "" {
+				out.Diagnostic = clipMiddle(strings.TrimSpace(strings.Join([]string{ablated.missing[cid], a.CompileStderr, a.CheckStderr, a.SanitizerStderr}, "\n")), 2000)
+			}
+			continue
+		}
+		parentUs += *p.MedianUs
+		ablatedUs += *a.MedianUs
+		saved := *p.MedianUs - *a.MedianUs
+		out.Cases = append(out.Cases, AblationCase{
+			Case: cid, ParentUs: round3(*p.MedianUs), AblatedUs: round3(*a.MedianUs), SavedUs: round3(saved), SavedPct: round3(100 * saved / *p.MedianUs),
+		})
+	}
+	if out.Verdict == "ABLATION_TIMED" {
+		out.SavedPct = round3(100 * (parentUs - ablatedUs) / parentUs)
+	} else {
+		out.Note = ""
+	}
+	return outcomeJSON(store.SubmissionDone, true, start, out)
+}
+
+// evalConfirm runs the same champion re-test as RunOptimize.
+func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome, error) {
+	start := time.Now()
+	if err := r.confirmChampion(ctx); err != nil {
+		return store.SubmissionOutcome{}, err
+	}
+	r.mu.Lock()
+	r.saveSearchStateLocked()
+	r.mu.Unlock()
+	out := ConfirmOutcome{Verdict: "NOT_CONFIRMED"}
+	for _, c := range r.arch.All {
+		if c.Confirmed != nil {
+			out.Retested = append(out.Retested, RetestedCandidate{ID: c.ID, Confirmed: *c.Confirmed, GainPct: round3(c.confirmedGainPct()), Reason: c.ConfirmReason})
+		}
+	}
+	if best := r.arch.BestConfirmed(); best != nil && best.ID != "root" {
+		out.Verdict, out.Champion, out.SourceSHA, out.SourcePath = "CONFIRMED", best.ID, best.SourceHash, best.SourcePath
+		out.GainPct, out.InLoopPct = round3(best.confirmedGainPct()), round3(best.SpeedupPct)
+	}
+	return outcomeJSON(store.SubmissionDone, false, start, out)
+}

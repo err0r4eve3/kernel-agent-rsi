@@ -1,5 +1,7 @@
 package mcp
 
+import "slices"
+
 // toolDefs returns the tools/list entries in their published order.
 // Every tool that callTool accepts must be listed; only note_write is hidden, under dream policy.
 func (s *Server) toolDefs() []map[string]any {
@@ -8,7 +10,9 @@ func (s *Server) toolDefs() []map[string]any {
 	defs = append(defs, knowledgeToolDefs()...)
 	defs = append(defs, diagnosisToolDefs()...)
 	defs = append(defs, codeToolDefs()...)
-	return append(defs, s.sharedToolDefs()...)
+	defs = append(defs, s.sharedToolDefs()...)
+	defs = slices.DeleteFunc(defs, func(d map[string]any) bool { return !s.offers(d["name"].(string)) })
+	return append(s.campaignRegistry().MCPTools(), defs...)
 }
 
 // sharedToolDefs lists the shared-registry tools served by toolShared. MCP has no active kernel,

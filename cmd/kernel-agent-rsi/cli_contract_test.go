@@ -36,6 +36,7 @@ var cliSubcmdSpecs = []subcmdSpec{
 	{TopCmd: "bench", File: "cmd_bench.go", Funcs: []string{"cmdBench"}},
 	{TopCmd: "queue", File: "cmd_queue_rsi.go", Funcs: []string{"cmdQueue"}},
 	{TopCmd: "rsi", File: "cmd_queue_rsi.go", Funcs: []string{"cmdRSI"}},
+	{TopCmd: "campaign", File: "cmd_campaign.go", Funcs: []string{"cmdCampaign"}},
 	{TopCmd: "kb", File: "cmd_tools.go", Funcs: []string{"cmdKB"}},
 }
 

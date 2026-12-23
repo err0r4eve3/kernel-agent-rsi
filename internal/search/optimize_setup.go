@@ -29,8 +29,9 @@ import (
 
 const purePyTorchBootstrapHint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
 
-// newOptimizeRun applies defaults, loads or creates the search state, and wires every collaborator.
-func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
+// newRunState applies defaults, loads or creates the search state, and wires the judge. It needs no
+// proposer: campaigns driven by an external agent stop here.
+func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	runStart := time.Now()
 	if err := funnel.CheckPromotionRule(cfg.PromotionRule); err != nil {
 		return nil, err
@@ -69,6 +70,15 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 		r.seenCanonical[CanonicalCodeHash(string(r.ctrlRaw))] = true
 		r.noveltyArchive = append(r.noveltyArchive, string(r.ctrlRaw))
 	}
+	return r, nil
+}
+
+// newOptimizeRun prepares a run in which a proposer writes the candidates.
+func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
+	r, err := newRunState(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
 	r.initToolLoop()
 	if r.cfg.Proposer == nil {
 		return nil, fmt.Errorf("OptimizeConfig.Proposer is required")
@@ -82,7 +92,7 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.applyProposerOptions()
 	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
 	exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
-	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(cfg.KBStore, brief.ImmutablePrefixOptions{
+	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(r.cfg.KBStore, brief.ImmutablePrefixOptions{
 		ArchSpecSummary:        archSummary(r.cfg.ArchSpec),
 		HardwareProfileSummary: r.hardwareSummary,
 		BaselineProfile:        r.cfg.ProfileSummary,
@@ -396,7 +406,28 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 	if len(cases) == 0 {
 		cases = r.cfg.Cases
 	}
-	// Extra defense-in-depth: validate lint & locked regions if toolQuickEval is invoked directly.
+	if rejected := r.rejectDraft(src); rejected != nil {
+		return rejected, nil
+	}
+	lctx, unlock, lerr := adapter.LockDevice(ctx, r.defaultDev)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
+	p, err := r.writeToolDraft(src)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := r.measureDraft(lctx, p, src, cases)
+	if err != nil {
+		return map[string]any{"passed": false, "all_cases": false, "error": clipMiddle(err.Error(), 2000)}, nil
+	}
+	return rep, nil
+}
+
+// rejectDraft applies the lint and locked-region rules to a draft before it runs on the GPU. Nil means
+// that the draft may run.
+func (r *optimizeRun) rejectDraft(src string) map[string]any {
 	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
 		if lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
 			ParentSource:      string(r.ctrlRaw),
@@ -412,7 +443,7 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 				"passed":      false,
 				"error_stage": "lint",
 				"lint_result": lres.ToolSummary(),
-			}, nil
+			}
 		}
 	}
 	if r.cfg.LockKernelSignatures {
@@ -421,27 +452,24 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 				"passed":      false,
 				"error_stage": "lock",
 				"error":       lvs[0].Rule + ": " + lvs[0].Message,
-			}, nil
+			}
 		}
 	}
-	lctx, unlock, lerr := adapter.LockDevice(ctx, r.defaultDev)
-	if lerr != nil {
-		return nil, lerr
-	}
-	defer unlock()
-	p, err := r.writeToolDraft(src)
-	if err != nil {
-		return nil, err
-	}
+	return nil
+}
+
+// measureDraft times a draft and compares it with the baseline and, when ctx names one, its parent.
+// The caller holds the GPU lock.
+func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []int) (map[string]any, error) {
 	m, err := r.measureCases(lctx, p, cases)
 	if err != nil {
-		return map[string]any{"passed": false, "all_cases": false, "error": clipMiddle(err.Error(), 2000)}, nil
+		return nil, err
 	}
 	r.storeSourceTimings(src, m)
 	rootBase := r.baselineFor(lctx, m.route, cases)
 	var parentID string
 	var parentBase map[int]float64
-	if pInfo, ok := ctx.Value(quickEvalParentKey{}).(quickEvalParent); ok {
+	if pInfo, ok := lctx.Value(quickEvalParentKey{}).(quickEvalParent); ok {
 		parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
 	}
 	return r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase), nil

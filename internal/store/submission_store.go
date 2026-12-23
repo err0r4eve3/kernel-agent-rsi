@@ -335,3 +335,22 @@ func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]S
 	}
 	return out, rows.Err()
 }
+
+// ActiveCampaigns lists the externally driven campaigns that still accept work, newest first.
+func (d *DB) ActiveCampaigns(ctx context.Context) ([]string, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT c.id FROM campaigns c JOIN campaign_contracts k ON k.campaign_id = c.id
+		WHERE c.state = 'active' ORDER BY c.created_at DESC, c.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

@@ -42,19 +42,29 @@ func EpisodeVerdict(rep ScreenReport) string {
 	return agg.WorstVerdict
 }
 
-// EpisodeParent names the accepted candidate that a screened one was edited from.
+// EpisodeParent names the source that a screened candidate was edited from.
 type EpisodeParent struct {
+	SHA256 string // hash of the parent source; a failure only counts against this parent
+	// EpisodeID and GainPct are set for an accepted candidate that is not the control.
 	EpisodeID string
 	GainPct   float64 // relative to the control
 }
 
-// stepMetadata relates a timed candidate to its parent.
+// stepMetadata relates a candidate to its parent: the parent's source always, the step gain when both
+// were timed.
 func stepMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
-	if cfg.Parent == nil || rep.Aggregate == nil || rep.Aggregate.HasBad || rep.Aggregate.CasesTimed == 0 {
+	if cfg.Parent == nil {
 		return nil
 	}
+	meta := map[string]string{}
+	if cfg.Parent.SHA256 != "" {
+		meta[memory.MetaParentSHA256] = cfg.Parent.SHA256
+	}
+	if cfg.Parent.GainPct <= 0 || rep.Aggregate == nil || rep.Aggregate.HasBad || rep.Aggregate.CasesTimed == 0 {
+		return meta
+	}
 	step := memory.StepGainPct(cfg.Parent.GainPct, rep.Aggregate.GainPct)
-	meta := map[string]string{memory.StepGainKey: strconv.FormatFloat(step, 'f', 4, 64)}
+	meta[memory.StepGainKey] = strconv.FormatFloat(step, 'f', 4, 64)
 	if cfg.Parent.EpisodeID != "" {
 		meta[memory.ParentEpisodeKey] = cfg.Parent.EpisodeID
 	}

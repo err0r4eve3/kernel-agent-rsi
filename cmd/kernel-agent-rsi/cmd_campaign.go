@@ -1,0 +1,304 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// campaignJudge holds the judge settings that whoever starts the server or the CLI decides. An agent
+// that starts a campaign cannot replace them.
+type campaignJudge struct {
+	adapterSpec    string
+	adapterCmdJSON string
+	kbDir          string
+}
+
+func defaultCampaignRoot() string {
+	if root := os.Getenv("KARSI_CAMPAIGN_ROOT"); root != "" {
+		return root
+	}
+	return ".karsi-campaigns"
+}
+
+// newCampaignService wires the campaign engine to this binary.
+func newCampaignService(root string, judge campaignJudge) (*search.CampaignService, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if root, err = filepath.Abs(root); err != nil {
+		return nil, err
+	}
+	return &search.CampaignService{
+		Root: root,
+		Prepare: func(a tools.CampaignStartArgs) (search.CampaignSpec, []string, error) {
+			return prepareCampaign(root, judge, a)
+		},
+		Connect:   connectCampaign,
+		WorkerCmd: []string{self, "campaign", "worker", "--root", root},
+	}, nil
+}
+
+// prepareCampaign reads the evaluation settings with the rules and defaults of the optimize command.
+func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs) (search.CampaignSpec, []string, error) {
+	fail := func(err error) (search.CampaignSpec, []string, error) { return search.CampaignSpec{}, nil, err }
+	for _, p := range []*string{&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy, &judge.adapterSpec, &judge.kbDir} {
+		if *p != "" {
+			abs, err := filepath.Abs(*p)
+			if err != nil {
+				return fail(err)
+			}
+			*p = abs
+		}
+	}
+	if judge.adapterSpec != "" || judge.adapterCmdJSON != "" {
+		if a.AdapterSpec != "" && a.AdapterSpec != judge.adapterSpec {
+			return fail(errors.New("this server already has an evaluation adapter; omit adapter_spec"))
+		}
+		a.AdapterSpec = judge.adapterSpec
+	}
+	var argv []string
+	for _, f := range [][2]string{{"--config", a.Config}, {"--control", a.Baseline}, {"--adapter-spec", a.AdapterSpec}, {"--arch-spec", a.ArchSpec}, {"--lint-policy", a.LintPolicy}} {
+		if f[1] != "" {
+			argv = append(argv, f[0], f[1])
+		}
+	}
+	o, setFlags := parseOptimizeFlags(argv)
+	cfg, err := loadOptimizeConfig(o, setFlags)
+	if err != nil {
+		return fail(err)
+	}
+	if len(a.Cases) > 0 {
+		cfg.Cases = a.Cases
+	} else if !o.cfgKeys["cases"] {
+		return fail(errors.New("name the cases to optimize: pass cases, or a config that lists them"))
+	}
+	slices.Sort(cfg.Cases)
+	cfg.Cases = slices.Compact(cfg.Cases)
+	if err := errors.Join(mergeSearchFlags(&cfg, o, setFlags), mergeRuntimeFlags(&cfg, o, setFlags)); err != nil {
+		return fail(err)
+	}
+	mergeAgentFlags(&cfg, o, setFlags)
+	configDir, specDir := optimizeVarDirs(o)
+	if cfg.ControlPath == "" {
+		return fail(errors.New("name the baseline kernel: pass baseline, or a config with control_path"))
+	}
+	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
+		if *p != "" && !filepath.IsAbs(*p) {
+			*p = filepath.Join(configDir, *p) // a relative path in a config file is relative to that file
+		}
+	}
+	if cfg.MemoryRoot == "" {
+		cfg.MemoryRoot = filepath.Join(root, "memory")
+	}
+	arch, err := profiler.LoadArchSpec(o.archSpecPath)
+	if err != nil {
+		return fail(err)
+	}
+	if arch != nil {
+		cfg.ArchSpec = arch
+	}
+	cfg.CaseInfoCmd = expandProfileCmdVars(cfg.CaseInfoCmd, specDir, configDir)
+	cfg.ProfileCmd = expandProfileCmdVars(cfg.ProfileCmd, specDir, configDir)
+	cfg.ResidentCmd = expandProfileCmdVars(cfg.ResidentCmd, specDir, configDir)
+
+	spec := search.CampaignSpec{Optimize: cfg, AdapterSpec: a.AdapterSpec, KBDir: judge.kbDir}
+	var seal []string
+	switch {
+	case judge.adapterCmdJSON != "":
+		if err := json.Unmarshal([]byte(judge.adapterCmdJSON), &spec.AdapterCmd); err != nil {
+			return fail(fmt.Errorf("invalid --adapter-cmd JSON array: %w", err))
+		}
+		seal = adapter.CommandFiles("", spec.AdapterCmd)
+	case a.AdapterSpec != "":
+		if seal, err = adapter.SealedFiles(a.AdapterSpec); err != nil {
+			return fail(err)
+		}
+	default:
+		return fail(errors.New("no evaluation adapter: pass adapter_spec (CLI: --adapter-spec)"))
+	}
+	seal = append(seal, adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd)...)
+	slices.Sort(seal)
+	return spec, slices.Compact(seal), nil
+}
+
+// connectCampaign opens what a locked spec names.
+func connectCampaign(spec search.CampaignSpec) (search.OptimizeConfig, func(), error) {
+	cfg := spec.Optimize
+	var closers []func()
+	closeAll := func() {
+		for _, c := range slices.Backward(closers) {
+			c()
+		}
+	}
+	fail := func(err error) (search.OptimizeConfig, func(), error) {
+		closeAll()
+		return cfg, nil, err
+	}
+	adapterCmd := ""
+	if len(spec.AdapterCmd) > 0 {
+		b, err := json.Marshal(spec.AdapterCmd)
+		if err != nil {
+			return fail(err)
+		}
+		adapterCmd = string(b)
+	}
+	var err error
+	if cfg.Adapter, err = resolveAdapterRunner(spec.AdapterSpec, adapterCmd); err != nil {
+		return fail(err)
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		return fail(err)
+	}
+	closers = append(closers, func() { c.Close() })
+	cfg.Verifier = c
+	if cfg.MemoryRoot != "" && !isDisabledPath(cfg.MemoryRoot) {
+		st, err := memory.Open(cfg.MemoryRoot, c)
+		if err != nil {
+			return fail(err)
+		}
+		closers = append(closers, func() { st.Close() })
+		cfg.MemoryStore = st
+	}
+	cfg.KBStore = loadOptimizeKB(kb.DiscoverDir(spec.KBDir))
+	if len(cfg.ResidentCmd) > 0 {
+		rw := &adapter.ResidentWorker{Cmd: cfg.ResidentCmd}
+		closers = append(closers, func() { rw.Close() })
+		cfg.T1Resident = rw
+	}
+	return cfg, closeAll, nil
+}
+
+// maxCLIWait lets a shell user wait for an evaluation in one command; MCP calls stay below client timeouts.
+const maxCLIWait = 30 * time.Minute
+
+func cmdCampaign(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: campaign start|next|submit|result|finish|worker")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("campaign "+sub, flag.ExitOnError)
+	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
+	id := fs.String("campaign", "", "campaign ID (default: the only active one)")
+	ctx, stop := interruptContext()
+	defer stop()
+
+	var judge campaignJudge
+	var call func(*search.CampaignService) (any, error)
+	switch sub {
+	case "start":
+		var a tools.CampaignStartArgs
+		fs.StringVar(&a.Baseline, "baseline", "", "kernel source to beat (default: control_path of --config)")
+		fs.StringVar(&judge.adapterSpec, "adapter-spec", "", "adapter spec that compiles, checks and times a kernel")
+		fs.StringVar(&judge.adapterCmdJSON, "adapter-cmd", "", "JSON array of a custom adapter command, instead of --adapter-spec")
+		fs.StringVar(&judge.kbDir, "kb-dir", "", "read-only knowledge base directory")
+		fs.StringVar(&a.Config, "config", "", "evaluation config in the format of optimize --config")
+		fs.StringVar(&a.ArchSpec, "arch-spec", "", "hardware spec JSON")
+		fs.StringVar(&a.LintPolicy, "lint-policy", "", "lint policy JSON")
+		cases := fs.String("cases", "", "comma-separated case IDs (default: the config's cases)")
+		budgets := map[string]*int64{
+			"max-submissions":  fs.Int64("max-submissions", 0, "submission budget (default: no limit)"),
+			"max-gpu-seconds":  fs.Int64("max-gpu-seconds", 0, "evaluation time budget (default: no limit)"),
+			"max-wall-seconds": fs.Int64("max-wall-seconds", 0, "wall-clock budget from the start (default: no limit)"),
+		}
+		synthetic := fs.Bool("allow-synthetic", false, "accept the built-in fake adapter (tests and demos)")
+		call = func(s *search.CampaignService) (any, error) {
+			var err error
+			if a.Cases, err = parseCaseList(*cases); err != nil {
+				return nil, fmt.Errorf("invalid --cases: %w", err)
+			}
+			a.Campaign = *id
+			fs.Visit(func(f *flag.Flag) { // an explicit 0 is a real limit
+				switch f.Name {
+				case "max-submissions":
+					a.MaxSubmissions = budgets[f.Name]
+				case "max-gpu-seconds":
+					a.MaxGPUSeconds = budgets[f.Name]
+				case "max-wall-seconds":
+					a.MaxWallSeconds = budgets[f.Name]
+				}
+			})
+			s.AllowSynthetic = *synthetic
+			return s.Start(ctx, a)
+		}
+	case "next":
+		call = func(s *search.CampaignService) (any, error) {
+			return s.Next(ctx, tools.CampaignNextArgs{Campaign: *id})
+		}
+	case "submit":
+		var a tools.CampaignSubmitArgs
+		fs.StringVar(&a.Path, "path", "", "kernel source file")
+		fs.StringVar(&a.Parent, "parent", "", "candidate ID that was edited, or root")
+		fs.StringVar(&a.Purpose, "purpose", "score", "quick|score|ablate")
+		fs.StringVar(&a.Family, "family", "", "direction of the change")
+		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
+		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
+		wait := fs.Bool("wait", false, "wait for the result")
+		call = func(s *search.CampaignService) (any, error) {
+			var err error
+			if a.Cases, err = parseCaseList(*cases); err != nil {
+				return nil, fmt.Errorf("invalid --cases: %w", err)
+			}
+			a.Campaign = *id
+			out, err := s.Submit(ctx, a)
+			if err != nil || !*wait {
+				return out, err
+			}
+			return s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: out.(search.SubmissionReply).ID})
+		}
+	case "result":
+		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 25, "how long to wait for the result")}
+		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
+		call = func(s *search.CampaignService) (any, error) {
+			a.Campaign = *id
+			return s.Result(ctx, a)
+		}
+	case "finish":
+		var a tools.CampaignFinishArgs
+		fs.BoolVar(&a.Stop, "stop", false, "cancel waiting and running submissions first")
+		fs.BoolVar(&a.Abandon, "abandon", false, "close without the re-test")
+		call = func(s *search.CampaignService) (any, error) {
+			a.Campaign = *id
+			return s.Finish(ctx, a)
+		}
+	case "worker": // started by the campaign's queue: worker --root DIR CAMPAIGN JOB
+		call = func(s *search.CampaignService) (any, error) {
+			if fs.NArg() != 2 {
+				return nil, errors.New("usage: campaign worker --root DIR CAMPAIGN JOB")
+			}
+			return nil, s.Worker(ctx, fs.Arg(0), fs.Arg(1))
+		}
+	default:
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|worker)", sub)
+	}
+	_ = fs.Parse(args[1:])
+	if sub != "worker" && fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	s, err := newCampaignService(*root, judge)
+	if err != nil {
+		return err
+	}
+	s.MaxWait = maxCLIWait
+	out, err := call(s)
+	if err != nil || out == nil {
+		return err
+	}
+	return printJSON(out)
+}

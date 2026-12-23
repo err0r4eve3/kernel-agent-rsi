@@ -210,15 +210,20 @@ func computeParentDeltaPct(parentID string, parentSpeedupPct, candGainPct float6
 	return memory.StepGainPct(parentSpeedupPct, candGainPct)
 }
 
-// episodeParent describes an accepted, non-root parent for the memory episode of its child.
+// episodeParent describes the parent for the memory episode of its child. Only an accepted parent other
+// than the root contributes its episode and gain.
 func (r *optimizeRun) episodeParent(id string) *funnel.EpisodeParent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.arch.byID[id]
-	if p == nil || p.ID == "root" || !p.Valid || p.SpeedupPct <= 0 {
+	if p == nil {
 		return nil
 	}
-	return &funnel.EpisodeParent{EpisodeID: p.EpisodeID, GainPct: p.SpeedupPct}
+	out := &funnel.EpisodeParent{SHA256: p.SourceHash}
+	if p.ID != "root" && p.Valid && p.SpeedupPct > 0 {
+		out.EpisodeID, out.GainPct = p.EpisodeID, p.SpeedupPct
+	}
+	return out
 }
 
 // trustedTiming reports whether the screen measured the candidate and the measurement counts. A compile

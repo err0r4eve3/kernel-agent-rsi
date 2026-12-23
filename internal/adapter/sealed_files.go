@@ -25,40 +25,49 @@ func SealedFiles(specPath string) ([]string, error) {
 		return nil, fmt.Errorf("parse adapter spec %s: %w", abs, err)
 	}
 	dir := filepath.Dir(abs)
-	resolve := func(p string) string {
-		p = strings.ReplaceAll(p, "{spec_dir}", dir)
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, p)
-		}
-		return filepath.Clean(p)
-	}
 	files := []string{abs}
 	for _, h := range spec.HarnessFiles {
-		p := resolve(h)
+		p := resolveIn(dir, h)
 		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
 			return nil, fmt.Errorf("harness file %s is not a readable file", p)
 		}
 		files = append(files, p)
 	}
-	for _, cmd := range [][]string{
+	files = append(files, CommandFiles(dir,
 		spec.CompileCmd, spec.ReferenceCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
 		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
-		spec.InspectCmd,
-	} {
+		spec.InspectCmd)...)
+	slices.Sort(files)
+	return slices.Compact(files), nil
+}
+
+// CommandFiles lists the existing regular files that commands name, resolved against dir.
+func CommandFiles(dir string, cmds ...[]string) []string {
+	var files []string
+	for _, cmd := range cmds {
 		for _, arg := range cmd {
 			// Only path-like arguments count: a bare word such as "check" is an option value.
 			if !strings.Contains(arg, "/") {
 				continue
 			}
-			p := resolve(arg)
+			p := resolveIn(dir, arg)
 			if strings.Contains(p, "{") {
 				continue
 			}
 			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-				files = append(files, p)
+				if p, err = filepath.Abs(p); err == nil {
+					files = append(files, p)
+				}
 			}
 		}
 	}
-	slices.Sort(files)
-	return slices.Compact(files), nil
+	return files
+}
+
+func resolveIn(dir, p string) string {
+	p = strings.ReplaceAll(p, "{spec_dir}", dir)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	return filepath.Clean(p)
 }

@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -30,6 +32,26 @@ type Server struct {
 	// Roots limits which files and directories the tools' path arguments may read or write.
 	// Empty means the server's working directory at call time.
 	Roots []string
+	// Campaigns serves the campaign_* tools; nil leaves them out.
+	Campaigns tools.CampaignOps
+	// Focused offers only the tools that an agent needs inside a campaign. The others can judge a kernel
+	// outside the ledger, so they are refused as well as unlisted.
+	Focused bool
+}
+
+// focusedTools are offered next to the campaign operations when Server.Focused is set.
+var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze"}
+
+func (s *Server) offers(name string) bool {
+	return !s.Focused || strings.HasPrefix(name, "campaign_") || slices.Contains(focusedTools, name)
+}
+
+func (s *Server) campaignRegistry() *tools.Registry {
+	reg := tools.NewRegistry()
+	if s.Campaigns != nil {
+		tools.RegisterCampaignTools(reg, s.Campaigns, s.confine)
+	}
+	return reg
 }
 
 // resolveReadPath returns the absolute, symlink-resolved path if it lies inside an allowed root.
@@ -158,6 +180,16 @@ func wrapToolResult(data any, isError bool) map[string]any {
 }
 
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
+	if !s.offers(name) {
+		return wrapToolResult(map[string]any{"error": fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name)}, true)
+	}
+	if reg := s.campaignRegistry(); reg.Has(name) {
+		res := reg.Dispatch(context.Background(), name, argsRaw)
+		if !res.OK {
+			return wrapToolResult(map[string]any{"error": res.Error}, true)
+		}
+		return wrapToolResult(res.Data, false)
+	}
 	switch name {
 	case "lint_and_check_patch", "read_hashlines":
 		return s.toolShared(name, argsRaw)

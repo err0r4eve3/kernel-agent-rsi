@@ -61,7 +61,7 @@ func (r *optimizeRun) measureCases(ctx context.Context, src string, cases []int)
 		if !r.routeAvailable(route) {
 			continue
 		}
-		m, err := r.measureVia(ctx, route, src, cases)
+		m, err := r.measureVia(ctx, route, src, cases, false)
 		if err == nil && len(m.results) > 0 {
 			return m, nil
 		}
@@ -92,7 +92,9 @@ func (r *optimizeRun) routeAvailable(route measureRoute) bool {
 	}
 }
 
-func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src string, cases []int) (caseMeasurements, error) {
+// measureVia times one source on one route. With ablate, the adapter skips the correctness check; the
+// resident route does not support this.
+func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src string, cases []int, ablate bool) (caseMeasurements, error) {
 	out := caseMeasurements{route: route, missing: make(map[int]string)}
 	samples := maxInt(2, r.cfg.PairedSamples)
 	cacheRoot := r.sourceCacheDir(src)
@@ -102,12 +104,12 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 			mr, err := r.cfg.Adapter.Measure(adapter.MeasureRequest{
 				Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Case: cid, Mode: "public",
 				Seed: r.cfg.Seed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
-				FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot,
+				FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 			})
 			if err != nil {
 				out.missing[cid] = err.Error()
-				if ctx.Err() != nil {
-					break
+				if stopsRun(ctx, err) { // says nothing about the source
+					return out, err
 				}
 				continue
 			}
@@ -124,7 +126,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 	req := adapter.MultiMeasureRequest{
 		Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Cases: cases, Mode: "public",
 		Seed: r.cfg.Seed, Samples: samples, TimingMode: r.cfg.TimingMode,
-		FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot,
+		FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 	}
 	var err error
 	if route == routeResident {
@@ -241,7 +243,7 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 	out, missing := known()
 	if len(missing) > 0 {
 		if pPath, err := r.writeToolDraft(parentSrc); err == nil {
-			if pm, merr := r.measureVia(ctx, route, pPath, missing); merr == nil {
+			if pm, merr := r.measureVia(ctx, route, pPath, missing, false); merr == nil {
 				r.storeSourceTimings(parentSrc, pm)
 			}
 		}
@@ -273,7 +275,7 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 	if len(missing) == 0 {
 		return out
 	}
-	if m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing); err == nil {
+	if m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing, false); err == nil {
 		r.storeBaseline(m)
 	}
 	out, _ = known()

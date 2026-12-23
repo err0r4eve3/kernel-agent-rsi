@@ -60,17 +60,16 @@ type turnSpec struct {
 // buildSnapshotLocked picks the next parent and family and freezes what the model will be told.
 // It does not change the archive or the bandit.
 func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
-	var closed *memory.ClosedIndexReport
 	var mixed []memory.MixedEffectHit
 	if r.cfg.MemoryStore != nil {
-		if c, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ClosedOnly: true}); err == nil {
-			closed = &c
-		}
 		if m, err := r.cfg.MemoryStore.FindMixedEffects(); err == nil {
 			mixed = m
 		}
 	}
-	rec := r.bandit.RecommendNext(r.arch, r.cfg.Cases, closed, mixed, r.headroomUs, r.cfg.AvailableFamilies)
+	recommend := func(closed *memory.ClosedIndexReport) ActionRecommendation {
+		return r.bandit.RecommendNext(r.arch, r.cfg.Cases, closed, mixed, r.headroomUs, r.cfg.AvailableFamilies)
+	}
+	rec := recommend(nil)
 	parentID := rec.ParentID
 	var parentNode *Candidate
 	stagedID := ""
@@ -91,6 +90,14 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		if b, rerr := os.ReadFile(parentNode.SourcePath); rerr == nil {
 			parentBytes = b
 			parentID = parentNode.ID
+		}
+	}
+	// A family is closed only by failures measured on this parent, so the parent comes first.
+	if r.cfg.MemoryStore != nil {
+		if closed, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{
+			ClosedOnly: true, ParentSHA256: hashContent(string(parentBytes)),
+		}); err == nil {
+			rec = recommend(&closed)
 		}
 	}
 	ps := r.arch.PortfolioSummary(r.baselineUs)

@@ -68,7 +68,8 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 	}
 	var trials trialLog
 	orch.Loop.QuickEvalFn = trials.wrap(orch.Loop.QuickEvalFn)
-	res, err := orch.RunStep(ctx, orchestrate.StepInput{
+	stepCtx := withQuickEvalParent(ctx, req.ParentID, req.ParentSource)
+	res, err := orch.RunStep(stepCtx, orchestrate.StepInput{
 		ParentSource:   req.ParentSource,
 		BrokenSource:   req.BrokenSource,
 		IsRepair:       req.RepairAttempt > 0,

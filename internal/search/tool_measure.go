@@ -32,6 +32,20 @@ const (
 	maxTrialDiffBytes = 360
 )
 
+type quickEvalParentKey struct{}
+
+type quickEvalParent struct {
+	id  string
+	src string
+}
+
+func withQuickEvalParent(ctx context.Context, id, src string) context.Context {
+	if strings.TrimSpace(src) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, quickEvalParentKey{}, quickEvalParent{id: strings.TrimSpace(id), src: src})
+}
+
 // caseMeasurements holds the results of one source over several cases.
 type caseMeasurements struct {
 	route   measureRoute
@@ -142,7 +156,6 @@ func sortedReasons(missing map[int]string) []string {
 // storeBaseline keeps correct baseline timings per route and fills the archive where it has none.
 func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.routeBaselineUs == nil {
 		r.routeBaselineUs = make(map[measureRoute]map[int]float64)
 	}
@@ -169,6 +182,75 @@ func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 			root.CaseLatenciesUs[cid] = *mr.MedianUs
 		}
 	}
+	r.mu.Unlock()
+	if len(r.ctrlRaw) > 0 {
+		r.storeSourceTimings(string(r.ctrlRaw), m)
+	}
+}
+
+// storeSourceTimings caches per-case latencies by canonical code hash on the measurement route,
+// so promoted drafts become zero-GPU-cost parent baselines in subsequent tool-loop iterations.
+func (r *optimizeRun) storeSourceTimings(srcText string, m caseMeasurements) {
+	canon := CanonicalCodeHash(srcText)
+	if canon == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.routeSourceUs == nil {
+		r.routeSourceUs = make(map[measureRoute]map[string]map[int]float64)
+	}
+	if r.routeSourceUs[m.route] == nil {
+		r.routeSourceUs[m.route] = make(map[string]map[int]float64)
+	}
+	if r.routeSourceUs[m.route][canon] == nil {
+		r.routeSourceUs[m.route][canon] = make(map[int]float64)
+	}
+	for cid, mr := range m.results {
+		if mr.Correct && mr.MedianUs != nil && *mr.MedianUs > 0 {
+			r.routeSourceUs[m.route][canon][cid] = *mr.MedianUs
+		}
+	}
+}
+
+// parentBaselineFor returns same-route latencies for a non-root parent source, measuring only missing cases.
+func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute, parentID, parentSrc string, cases []int) (string, map[int]float64) {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" || parentID == "root" || strings.TrimSpace(parentSrc) == "" {
+		return "", nil
+	}
+	canon := CanonicalCodeHash(parentSrc)
+	if len(r.ctrlRaw) > 0 && canon == CanonicalCodeHash(string(r.ctrlRaw)) {
+		return "", nil
+	}
+	known := func() (map[int]float64, []int) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		out := make(map[int]float64, len(cases))
+		var missing []int
+		cached := r.routeSourceUs[route][canon]
+		for _, cid := range cases {
+			if us := cached[cid]; us > 0 {
+				out[cid] = us
+			} else {
+				missing = append(missing, cid)
+			}
+		}
+		return out, missing
+	}
+	out, missing := known()
+	if len(missing) > 0 {
+		if pPath, err := r.writeToolDraft(parentSrc); err == nil {
+			if pm, merr := r.measureVia(ctx, route, pPath, missing); merr == nil {
+				r.storeSourceTimings(parentSrc, pm)
+			}
+		}
+		out, _ = known()
+	}
+	if len(out) == 0 {
+		return "", nil
+	}
+	return parentID, out
 }
 
 // baselineFor returns the baseline latency of each case on the given route and measures what is missing.
@@ -209,13 +291,13 @@ type caseReceipt struct {
 
 // quickEvalReport turns raw case results into the compact reply that the model reads. The full
 // per-case report goes to a file next to the draft when the reply leaves something out.
-func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasurements, base map[int]float64) map[string]any {
+func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasurements, base map[int]float64, parentID string, parentBase map[int]float64) map[string]any {
 	receipts := make([]caseReceipt, 0, len(cases))
-	var summary []funnel.T1CaseResult
+	var summary, parentSummary []funnel.T1CaseResult
 	var speedups []string
 	errCases := make(map[string][]int)
 	var errOrder []string
-	compileErr, correct, minSpeedup, logSum := false, 0, math.Inf(1), 0.0
+	compileErr, correct, minSpeedup, parentMinSpeedup, logSum := false, 0, math.Inf(1), math.Inf(1), 0.0
 	fail := func(cid int, stage, msg string) {
 		receipts = append(receipts, caseReceipt{ID: cid, Stage: stage})
 		if _, seen := errCases[msg]; !seen {
@@ -254,6 +336,10 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 				speedups = append(speedups, fmt.Sprintf("%d:%.2fx", cid, sp))
 				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *mr.MedianUs})
 			}
+			if pb := parentBase[cid]; pb > 0 {
+				parentMinSpeedup = math.Min(parentMinSpeedup, pb / *mr.MedianUs)
+				parentSummary = append(parentSummary, funnel.T1CaseResult{Case: cid, ControlUs: pb, CandidateUs: *mr.MedianUs})
+			}
 		}
 		receipts = append(receipts, rc)
 	}
@@ -280,6 +366,14 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["min_speedup"] = round3(minSpeedup)
 		res["speedups"] = trimMax(strings.Join(speedups, " "), 400)
 	}
+	parentObjective := 0.0
+	if len(parentSummary) > 0 {
+		pGain := funnel.WeightedT1GainPctWithMode(parentSummary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
+		parentObjective = round3(100 / (100 - pGain))
+		res["parent_id"] = parentID
+		res["parent_speedup"] = parentObjective
+		res["parent_min_speedup"] = round3(parentMinSpeedup)
+	}
 	switch {
 	case compileErr:
 		res["error_stage"] = "compile"
@@ -288,6 +382,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"], res["diag_hint"] = "FAIL_CHECK", "At least one case is incorrect or was not measured; see errors."
 	case len(summary) == 0:
 		res["verdict"], res["diag_hint"] = "PASS_UNTIMED", "Correct, but there is no baseline timing to compare with."
+	case objective > 1 && len(parentSummary) > 0 && parentObjective < 0.995:
+		res["verdict"] = "PASS_SLOWER_THAN_PARENT"
+		res["diag_hint"] = fmt.Sprintf("Faster than root baseline (%.3fx), but slower than current parent %s (%.3fx vs parent); improve over parent before submitting.", objective, parentID, parentObjective)
 	case objective > 1 && minSpeedup < 0.99:
 		res["verdict"], res["diag_hint"] = "PASS_SLOWER_ON_TAIL", "Faster on the objective, but at least one case is slower than 0.99x; check worst_cases."
 	case objective > 1:

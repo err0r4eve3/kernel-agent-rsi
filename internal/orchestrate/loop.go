@@ -136,6 +136,7 @@ type LoopConfig struct {
 	Verifier          *verify.Client
 	KB                *kb.Store
 	KBScope           kb.SearchOptions // keeps kb_search on cards for the target hardware
+	PublicHardwareDirs []string
 	Memory            *memory.Store
 	Policy            *verify.PreflightPolicy
 	ArchSpec          *verify.ArchSpec
@@ -345,10 +346,11 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 			}
 		}
 		reg = tools.NewBuiltinRegistry(tools.BuiltinConfig{
-			Verifier:          cfg.Verifier,
-			KB:                cfg.KB,
-			KBScope:           cfg.KBScope,
-			Memory:            cfg.Memory,
+			Verifier:           cfg.Verifier,
+			KB:                 cfg.KB,
+			KBScope:            cfg.KBScope,
+			PublicHardwareDirs: cfg.PublicHardwareDirs,
+			Memory:             cfg.Memory,
 			Policy:            cfg.Policy,
 			ArchSpec:          cfg.ArchSpec,
 			EvolvedRules:      cfg.EvolvedRules,
@@ -386,7 +388,7 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 	}
 	if cfg.PreferTools {
 		if interactiveGPU {
-			userPrompt += "\n\nUse the provided tools iteratively. Treat any suggested family/focus cases as optional hints: you may choose any better optimization direction, optimize the stated objective over all cases, and either patch incrementally or rewrite the full kernel via `candidate_source` in `lint_and_check_patch`. Verify with `quick_eval` (lint and protected-region checks run automatically), inspect bottlenecks with `profile_kernel`, consult `kb_search`, and call `submit_candidate` when done."
+			userPrompt += "\n\nUse the provided tools iteratively. Treat any suggested family/focus cases as optional hints: you may choose any better optimization direction, optimize the stated objective over all cases, and either patch incrementally or rewrite the full kernel via `candidate_source` in `lint_and_check_patch`. Verify with `quick_eval` (lint and protected-region checks run automatically), inspect bottlenecks with `profile_kernel`, consult `kb_search`/`kb_get`, and call `submit_candidate` when done."
 		} else {
 			userPrompt += "\n\nUse the `lint_and_check_patch` tool to validate your edits. If tools are unavailable, emit:\nfamily: <name>\nhypothesis: <short>\n<<<<<<< SEARCH\n<exact>\n=======\n<replacement>\n>>>>>>> REPLACE"
 		}
@@ -405,10 +407,10 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 				names = append(names, "profile_kernel")
 			}
 			if cfg.KB != nil {
-				names = append(names, "kb_search")
+				names = append(names, "kb_search", "kb_get")
 			}
 			if cfg.Memory != nil {
-				names = append(names, "closed_index")
+				names = append(names, "closed_index", "hw_get", "hw_record")
 			}
 			if sliced {
 				names = append(names, "code_slice")

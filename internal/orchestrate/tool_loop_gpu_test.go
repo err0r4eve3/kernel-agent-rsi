@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -309,5 +311,104 @@ func TestEpisodeFSMBlocksDuplicateReadAndAbortsOnTwoStrikes(t *testing.T) {
 	}
 	if !strings.Contains(lr.FailureReason, "2 consecutive anti-idling blocks") {
 		t.Fatalf("expected 2-strike anti-idling abort, got %q", lr.FailureReason)
+	}
+}
+
+func TestInteractiveGPUToolLoopExposesKBGetAndHardwareTools(t *testing.T) {
+	v, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	kbs, err := kb.Load("../../kb")
+	if err != nil {
+		t.Fatalf("kb.Load: %v", err)
+	}
+	mem, err := memory.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatalf("memory.Open: %v", err)
+	}
+	defer mem.Close()
+
+	var advertised map[string]bool
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := call.Add(1)
+		var body struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n == 1 {
+			advertised = make(map[string]bool, len(body.Tools))
+			for _, td := range body.Tools {
+				advertised[td.Function.Name] = true
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var toolName, argsJSON string
+		switch n {
+		case 1:
+			toolName = "kb_get"
+			argsJSON = `{"id":"karsi::amd.gfx1100.wmma.vgpr-cliff"}`
+		case 2:
+			toolName = "hw_get"
+			argsJSON = `{"profile_id":"rx7900xtx-gfx1100"}`
+		case 3:
+			toolName = "lint_and_check_patch"
+			argsJSON = `{"hypothesis":"use BLOCK=128","family":"tiling","edits":[{"search":"BLOCK = 64","replace":"BLOCK = 128"}]}`
+		default:
+			toolName = "submit_candidate"
+			argsJSON = `{"hypothesis":"done","family":"tiling"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "call_" + string(rune('0'+n)),
+						"type":     "function",
+						"function": map[string]any{"name": toolName, "arguments": argsJSON},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
+		"strong_proposer": {Name: "strong_proposer", BaseURL: srv.URL, Model: "m", AllowNoAPIKey: true},
+	})
+	lr, err := RunProposalLoop(context.Background(), LoopConfig{
+		Client:             cl,
+		Verifier:           v,
+		KB:                 kbs,
+		Memory:             mem,
+		PublicHardwareDirs: []string{"../../hardware/profiles"},
+		MaxToolTurns:       6,
+		PreferTools:        true,
+		QuickEvalFn: func(_ context.Context, _ string, _ []int) (any, error) {
+			return map[string]any{"passed": true, "geomean_speedup": 1.5}, nil
+		},
+	}, LoopRequest{
+		Role:         "strong_proposer",
+		FilePath:     "kernel.py",
+		ParentSource: "def f():\n    BLOCK = 64\n    return BLOCK\n",
+	})
+	if err != nil {
+		t.Fatalf("RunProposalLoop failed: %v", err)
+	}
+	if !lr.OK {
+		t.Fatalf("expected OK=true, got failure=%q", lr.FailureReason)
+	}
+	for _, want := range []string{"kb_search", "kb_get", "hw_get", "hw_record", "closed_index"} {
+		if !advertised[want] {
+			t.Errorf("missing tool %q in advertised tools schema: %v", want, advertised)
+		}
 	}
 }

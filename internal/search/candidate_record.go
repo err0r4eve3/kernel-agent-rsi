@@ -108,7 +108,11 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	r.storeNodeLocked(ctx, candRec, len(c.src))
 	r.updateStagingLocked(c)
 	r.arch.PruneExpiredStaged()
-	r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)
+	if !valid && (c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
+		r.bandit.ObserveNeutral(c.fam)
+	} else {
+		r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)
+	}
 	r.saveSearchStateLocked()
 	r.mu.Unlock()
 

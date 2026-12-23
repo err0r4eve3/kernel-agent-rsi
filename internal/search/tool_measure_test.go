@@ -2,12 +2,16 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func toolRun(cfg OptimizeConfig, dir, ext string) *optimizeRun {
@@ -47,7 +51,7 @@ func TestQuickEvalReportExplainsEveryFailedCase(t *testing.T) {
 	res := r.quickEvalReport("", []int{1, 2, 3}, caseMeasurements{
 		results: map[int]adapter.MeasureResult{1: {Correct: true, MedianUs: &us}, 2: {CheckStderr: trace}},
 		missing: map[int]string{3: "adapter timed out"},
-	}, map[int]float64{1: 100})
+	}, map[int]float64{1: 100}, "", nil)
 	errs := strings.Join(res["errors"].([]string), "\n")
 	if res["passed"] != false || res["subset_only"] != false || res["all_cases"] != false || res["note"] != nil || len(res["worst_cases"].([]caseReceipt)) != 3 {
 		t.Fatalf("report: %v", res)
@@ -122,5 +126,127 @@ printf 'Name,Calls,Total Duration (ns),Average (ns)\nmla_kernel,10,500000,50000\
 	}
 	if !strings.Contains(string(argv), "-- /bin/echo "+tmp+"/tool-drafts/draft-") {
 		t.Fatalf("the profiler did not get the candidate: %s", argv)
+	}
+}
+
+func TestQuickEvalFlagsRegressionAgainstNonRootParent(t *testing.T) {
+	cfg, tmp := lifecycleConfig(t)
+	cfg.Cases = []int{1, 2}
+	r := toolRun(cfg, tmp, ".c")
+
+	parentSrc := strings.Replace(lifecycleCtrl, "A 40", "A 10", 1)
+	if out, err := r.toolQuickEval(context.Background(), parentSrc, nil); err != nil {
+		t.Fatal(err)
+	} else if m := out.(map[string]any); m["verdict"] != "PASS_FASTER" {
+		t.Fatalf("expected parent vs root PASS_FASTER, got %v", m)
+	}
+
+	pctx := withQuickEvalParent(context.Background(), "it00", parentSrc)
+
+	// Child is faster than root (A 25 < A 40) but slower than parent (A 25 > A 10).
+	regressedChild := strings.Replace(lifecycleCtrl, "A 40", "A 25", 1)
+	out, err := r.toolQuickEval(pctx, regressedChild, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := out.(map[string]any)
+	if res["verdict"] != "PASS_SLOWER_THAN_PARENT" || res["parent_id"] != "it00" {
+		t.Fatalf("expected PASS_SLOWER_THAN_PARENT against it00, got %v", res)
+	}
+	if rootSp, _ := res["objective_speedup"].(float64); rootSp <= 1.0 {
+		t.Fatalf("expected root speedup > 1.0, got %v", rootSp)
+	}
+	if parentSp, _ := res["parent_speedup"].(float64); parentSp >= 1.0 {
+		t.Fatalf("expected parent_speedup < 1.0, got %v", parentSp)
+	}
+
+	// Better child beats both root and parent (A 2 < A 10 < A 40).
+	fasterChild := strings.Replace(lifecycleCtrl, "A 40", "A 2", 1)
+	out2, err := r.toolQuickEval(pctx, fasterChild, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2 := out2.(map[string]any)
+	if res2["verdict"] != "PASS_FASTER" {
+		t.Fatalf("expected PASS_FASTER when beating parent, got %v", res2)
+	}
+	if parentSp, _ := res2["parent_speedup"].(float64); parentSp <= 1.0 {
+		t.Fatalf("expected parent_speedup > 1.0, got %v", parentSp)
+	}
+}
+
+func TestSingleGPUToolLoopSerializesPipelinedMode(t *testing.T) {
+	r1 := &optimizeRun{cfg: OptimizeConfig{OrchestratorMode: "pipelined", PrefetchDepth: 1, Budget: 4, UseToolMicroLoop: true, DeviceIndices: []int{0}}}
+	r1.initMode()
+	if r1.orchMode != "sequential" {
+		t.Fatalf("single-GPU tool loop must serialize pipelined mode, got %q", r1.orchMode)
+	}
+
+	rAuto := &optimizeRun{cfg: OptimizeConfig{OrchestratorMode: "auto", PrefetchDepth: 1, Budget: 4, UseToolMicroLoop: true}}
+	rAuto.initMode()
+	if rAuto.orchMode != "sequential" {
+		t.Fatalf("single-GPU auto tool loop must pick sequential, got %q", rAuto.orchMode)
+	}
+
+	rMulti := &optimizeRun{cfg: OptimizeConfig{OrchestratorMode: "pipelined", PrefetchDepth: 1, Budget: 4, UseToolMicroLoop: true, DeviceIndices: []int{0, 1}}}
+	rMulti.initMode()
+	if rMulti.orchMode != "pipelined" {
+		t.Fatalf("multi-GPU tool loop may stay pipelined, got %q", rMulti.orchMode)
+	}
+
+	rNonTool := &optimizeRun{cfg: OptimizeConfig{OrchestratorMode: "pipelined", PrefetchDepth: 1, Budget: 4, UseToolMicroLoop: false, DeviceIndices: []int{0}}}
+	rNonTool.initMode()
+	if rNonTool.orchMode != "pipelined" {
+		t.Fatalf("non-tool-loop single-GPU run must keep pipelined, got %q", rNonTool.orchMode)
+	}
+}
+
+func TestNoisyVerdictDoesNotPoisonBanditAndRX7900XTXArchCalibrated(t *testing.T) {
+	r := negOptRun(t)
+	r.bandit.ShortBudget = true
+	ctrlUs, candUs := 100.0, 80.0
+	for i, verd := range []string{"NOISY", "INCONCLUSIVE"} {
+		c := &candidateEval{
+			snap:    loopSnapshot{iter: i + 1, parentID: "p", parentSource: "parent"},
+			fam:     "split-kv",
+			id:      "n" + verd,
+			src:     "child-" + verd,
+			path:    filepath.Join(r.outDir, verd+".txt"),
+			outcome: &evalOutcome{},
+			rep:     funnel.ScreenReport{StageReached: "T2", Verdicts: []verify.VerdictResult{{Case: 1, Verdict: verd, ControlUs: &ctrlUs, CandidateUs: &candUs}}},
+		}
+		r.scoreCandidate(context.Background(), c)
+		r.recordCandidate(context.Background(), c)
+	}
+	st := r.bandit.Stats["split-kv"]
+	if st == nil || st.Attempts != 2 || st.TotalReward != 0 || st.ConsecutiveFails != 0 {
+		t.Fatalf("expected neutral bandit stats (attempts=2, reward=0, fails=0), got %+v", st)
+	}
+
+	rawArch, err := os.ReadFile("../../examples/profilers/arch_rx7900xtx.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec verify.ArchSpec
+	if err := json.Unmarshal(rawArch, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.MaxRegsPerCU == nil || *spec.MaxRegsPerCU != 98304 || spec.RegAllocGranularity == nil || *spec.RegAllocGranularity != 24 {
+		t.Fatalf("unexpected arch_rx7900xtx.json spec: regs=%v gran=%v", spec.MaxRegsPerCU, spec.RegAllocGranularity)
+	}
+
+	rawProf, err := os.ReadFile("../../hardware/profiles/rx7900xtx-gfx1100.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof memory.HardwareProfile
+	if err := json.Unmarshal(rawProf, &prof); err != nil {
+		t.Fatal(err)
+	}
+	if prof.ArchSpec == nil || prof.ArchSpec.MaxRegsPerCU == nil || *prof.ArchSpec.MaxRegsPerCU != 98304 || prof.ArchSpec.RegAllocGranularity == nil || *prof.ArchSpec.RegAllocGranularity != 24 {
+		t.Fatalf("unexpected hardware profile arch_spec: %+v", prof.ArchSpec)
+	}
+	if m, ok := prof.Metrics["topology.max_regs_per_cu"]; !ok || m.Value != 98304 {
+		t.Fatalf("unexpected hardware profile topology.max_regs_per_cu: %+v", m)
 	}
 }

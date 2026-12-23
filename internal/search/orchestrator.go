@@ -75,7 +75,8 @@ type optimizeRun struct {
 	lastPortfolioLine        string
 	episodePrefix            string // prefix of the memory episode IDs of this run
 	lastCandidateEvidence    string
-	routeBaselineUs          map[measureRoute]map[int]float64 // tool-loop baselines, per timing route
+	routeBaselineUs          map[measureRoute]map[int]float64            // tool-loop root baselines, per timing route
+	routeSourceUs            map[measureRoute]map[string]map[int]float64 // tool-loop cached timings by canonical source hash
 	lastResourceDiffSummary  string
 	lastNumericalDiagSummary string
 	lastOutcomeLine          string

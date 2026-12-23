@@ -320,21 +320,26 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 func (r *optimizeRun) initToolLoop() {
 	if r.cfg.UseToolMicroLoop && r.cfg.OrchestrateClient != nil && r.cfg.Proposer == nil {
 		exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
+		var pubHWDirs []string
+		if pub := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir); pub != "" {
+			pubHWDirs = []string{pub}
+		}
 		toolOrch := orchestrate.Orchestrator{
 			Loop: orchestrate.LoopConfig{
-				Client:            r.cfg.OrchestrateClient,
-				Verifier:          r.cfg.Verifier,
-				KB:                r.cfg.KBStore,
-				KBScope:           kb.SearchOptions{ExcludeBackends: exclBackends, PreferBackends: prefBackends, RequireArch: reqArch, RequireWaveMode: reqWave},
-				Memory:            r.cfg.MemoryStore,
-				Policy:            r.cfg.LintPolicy,
-				ArchSpec:          r.cfg.ArchSpec,
-				EvolvedRules:      r.evolvedRules,
-				ProtectedPatterns: r.cfg.ProtectedPatterns,
-				MaxToolTurns:      r.cfg.MaxToolTurns,
-				PreferTools:       true,
-				QuickEvalFn:       r.toolQuickEval,
-				ProfileKernelFn:   r.toolProfileKernel,
+				Client:             r.cfg.OrchestrateClient,
+				Verifier:           r.cfg.Verifier,
+				KB:                 r.cfg.KBStore,
+				KBScope:            kb.SearchOptions{ExcludeBackends: exclBackends, PreferBackends: prefBackends, RequireArch: reqArch, RequireWaveMode: reqWave},
+				PublicHardwareDirs: pubHWDirs,
+				Memory:             r.cfg.MemoryStore,
+				Policy:             r.cfg.LintPolicy,
+				ArchSpec:           r.cfg.ArchSpec,
+				EvolvedRules:       r.evolvedRules,
+				ProtectedPatterns:  r.cfg.ProtectedPatterns,
+				MaxToolTurns:       r.cfg.MaxToolTurns,
+				PreferTools:        true,
+				QuickEvalFn:        r.toolQuickEval,
+				ProfileKernelFn:    r.toolProfileKernel,
 			},
 		}
 		r.cfg.Proposer = &orchestrateProposer{
@@ -432,7 +437,14 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 	if err != nil {
 		return map[string]any{"passed": false, "all_cases": false, "error": clipMiddle(err.Error(), 2000)}, nil
 	}
-	return r.quickEvalReport(p, cases, m, r.baselineFor(lctx, m.route, cases)), nil
+	r.storeSourceTimings(src, m)
+	rootBase := r.baselineFor(lctx, m.route, cases)
+	var parentID string
+	var parentBase map[int]float64
+	if pInfo, ok := ctx.Value(quickEvalParentKey{}).(quickEvalParent); ok {
+		parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
+	}
+	return r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase), nil
 }
 
 // runProfile profiles one source. When there is no output, reason tells why.
@@ -827,15 +839,21 @@ func (r *optimizeRun) applyProposerOptions() {
 // initMode picks the effective orchestrator mode.
 func (r *optimizeRun) initMode() {
 	r.orchMode = strings.ToLower(strings.TrimSpace(r.cfg.OrchestratorMode))
+	singleGPUToolLoop := r.cfg.UseToolMicroLoop && len(r.cfg.DeviceIndices) <= 1
 	if r.orchMode == "" || r.orchMode == "auto" {
 		switch {
 		case r.cfg.Planner != nil:
 			r.orchMode = "plan-execute"
-		case r.cfg.PrefetchDepth >= 1 && r.cfg.Budget > 1:
+		case r.cfg.PrefetchDepth >= 1 && r.cfg.Budget > 1 && !singleGPUToolLoop:
 			r.orchMode = "pipelined"
 		default:
 			r.orchMode = "sequential"
 		}
+	} else if r.orchMode == "pipelined" && singleGPUToolLoop {
+		// An interactive GPU tool loop benchmarks drafts on the same single GPU during Propose;
+		// overlapping Propose(N+1) with evalProposal(N) locks N+1 onto a stale pre-N parent
+		// (forcing iter=1 back to root) and contends on the single device lock.
+		r.orchMode = "sequential"
 	}
 	r.sum.Telemetry.OrchestratorMode = r.orchMode
 }

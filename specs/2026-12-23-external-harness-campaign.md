@@ -30,7 +30,7 @@
 - 后台评测用 `internal/queue` 的本地作业，GPU 准入走 `internal/scheduler`，一次性子进程走 `internal/proc`；`internal/gateway` 保留，`scheduler`、`karsi-rsi`、`karsi-ctl` 仍在引用。
 - `optimize` 的 CLI 参数、`--config` 覆写、`buildTurn` 唯一构造和真门禁测试保持有效（读自 `CLAUDE.md`）。
 - 冠军复测保持新种子、双倍配对进程、无缓存（读自 `internal/search/champion.go`）。
-- M0 实测：MCP 单次调用 Codex 0.167.0 等 90 秒、Claude Code 2.1.340 等 240 秒均正常返回；两者退出后本地作业都跑完；Antigravity 未测。实现期踩坑与对应检查见 `scratch/2026-12-23-external-harness/pitfalls.md`。
+- M0 实测：MCP 单次调用 Codex 0.167.0 等 90 秒、Claude Code 2.1.340 等 240 秒均正常返回；两者退出后本地作业都跑完；`Stop` 续跑在两者上都可用，Codex 需先信任 hook；弱模型接 Codex 各跑 1500 秒，GLM-5.3 写出正确内核但无提速，DeepSeek-Flash 未写出候选；Antigravity 未测。实现期踩坑与对应检查见 `scratch/2026-12-23-external-harness/pitfalls.md`。
 
 ## 关键决策
 
@@ -44,6 +44,7 @@
 | `Start` 默认拒绝合成适配器，测试需显式放行 | 直接堵住 f042 | 只改安装脚本：手工注册仍会踩坑 |
 | `Submit` 带用途：`quick` 快测并同时对比父代与基线，`score` 走完整漏斗，`ablate` 允许结果错误、只报阶段耗时上界 | 揭榜挂帅先测上界再写候选；现在结果错误就不计时 | 放开候选里的 `Event`/`print`：污染正式计时 |
 | 失败记录绑定父代哈希，父代改变后降为提示 | `INCORRECT` 现在会把方向标为 `CLOSED_REFUTED` 并跳过，矩阵丢掉了父代 | 永久跳过：一次实现错误封死整个方向 |
+| Claude Code 用 `Stop` hook 续跑，Codex 只用新会话接续（2026-12-23） | Codex 对未信任的 hook 静默跳过 | 给 Codex 加 `--dangerously-bypass-hook-trust`：会同时放行用户的其他 hook |
 | skill 最多 60 行，只写原则和 5 个操作；诊断子代理只读，只写一个文件 | auto-gpu-kernel 的主指令为 57 行；揭榜挂帅出现过多写者互相踩踏 | 把经验全文塞进 skill：占上下文 |
 | MCP 默认只列战役操作、知识库、硬件和 profile 工具，其余用 `--tools all` 打开 | 现有 29 个工具占上下文且入口不清 | 全部列出：代理容易绕过战役直接 `screen` |
 
@@ -56,7 +57,7 @@
 | 3 规则强制 | X | X | X | | | | |
 | 4 诊断 | X | X | | X | | | |
 | 5 任意 harness | X | X | X | X | X | | |
-| 6 无人值守 | | X | X | | X | X | |
+| 6 无人值守 | X | X | X | | X | X | |
 | 7 停用自研循环 | | | | | X | X | X |
 
 ## 验收标准
@@ -83,6 +84,5 @@
 ## 待决定
 
 - 已定（2026-12-23）：自研内层本次冻结；M5 用强模型和内网级弱模型各对照一次，两次都持平或更好才删。
-- 已定（2026-12-23）：首批真机验收用 Codex 与 Claude Code；本机没有找到 `agy` 命令，Antigravity 先只测接入。
-- 已定（2026-12-23）：防篡改先做封存加哈希校验；它能发现改动，挡不住同一用户蓄意伪造账本。
+- 已定（2026-12-23）：首批真机验收用 Codex 与 Claude Code；本机没有找到 `agy` 命令，Antigravity 先只测接入。防篡改先做封存加哈希校验；它能发现改动，挡不住同一用户蓄意伪造账本。
 - 已定（2026-12-23）：草案 `2026-12-22-six-papers-lint-rsi.md` 改写成第二份规格“评测规则修正”，并入 Gemini 的评测类建议；排在 M4 之后、M5 对照之前，因为 `KP21` 误拦和复测种子碰撞会影响对照结论。

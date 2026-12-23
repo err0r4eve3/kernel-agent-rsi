@@ -272,3 +272,43 @@ func TestPublicHardwareSeedExportAndRecall(t *testing.T) {
 		t.Fatalf("expected hardware profile in Recall hits, got %+v", hits)
 	}
 }
+
+func TestMatchHardwareProfileExact(t *testing.T) {
+	st := openTestMemoryStore(t)
+	pubDir := filepath.Join("..", "..", "hardware", "profiles")
+
+	// 1. Public seed has RX 7900 XTX microarch details intact.
+	p, err := st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "RX 7900 XTX"},
+	}, pubDir)
+	if err != nil {
+		t.Fatalf("exact match failed: %v", err)
+	}
+	if p.ID != "rx7900xtx-gfx1100" {
+		t.Fatalf("got ID %q, want rx7900xtx-gfx1100", p.ID)
+	}
+	if got := p.Metrics["topology.vgpr_alloc_granule_wave32"].Value; got != 24 {
+		t.Fatalf("expected vgpr_alloc_granule_wave32=24, got %v", got)
+	}
+	if got := p.Metrics["matrix.accum_vgpr_multiplier_vs_rdna4"].Value; got != 2 {
+		t.Fatalf("expected accum_vgpr_multiplier_vs_rdna4=2, got %v", got)
+	}
+	if p.Metrics["ceiling.launch_floor_us"].Status != HardwareStatusStale {
+		t.Fatalf("expected toolchain metric marked stale on drifted arch-only match, got %q", p.Metrics["ceiling.launch_floor_us"].Status)
+	}
+
+	// 2. Wrong product on same arch (W7900 vs RX 7900 XTX) MUST fail loudly.
+	if _, err := st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "Radeon PRO W7900"},
+	}, pubDir); err == nil {
+		t.Fatalf("expected exact miss error for W7900 vs RX 7900 XTX")
+	}
+
+	// 3. Unknown arch MUST fail loudly and name available profiles.
+	_, err = st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx942"},
+	}, pubDir)
+	if err == nil || !strings.Contains(err.Error(), "rx7900xtx-gfx1100") {
+		t.Fatalf("expected fail-loud error listing available profiles, got %v", err)
+	}
+}

@@ -23,9 +23,10 @@ type longHorizonEngine struct {
 	waveWidth           int
 	lastResets          int
 	inPlateauActive     bool
-	activeHint          string
-	lastRecalledPairIDs []int64
-	baselineUs          map[int]float64 // shared with optimizeRun, guarded by its mu
+	activeHint            string
+	lastRecalledPairIDs   []int64
+	lastRecalledBulletIDs []string
+	baselineUs            map[int]float64 // shared with optimizeRun, guarded by its mu
 	deferGains          bool            // gains are stored by storeGain after the champion re-test
 }
 
@@ -189,6 +190,26 @@ func (lh *longHorizonEngine) Observe(
 			lh.lastRecalledPairIDs = nil
 		}
 
+		// 1b. Feed back retrieval outcome for previously recalled ACE playbook bullets and prune harmful entries.
+		if len(lh.lastRecalledBulletIDs) > 0 {
+			action := ""
+			if cand.Valid && cand.SpeedupPct > 0 {
+				action = "bump_helpful"
+			} else if !cand.Valid || cand.SpeedupPct < -2.0 {
+				action = "bump_harmful"
+			}
+			if action != "" {
+				deltas := make([]store.PlaybookDelta, 0, len(lh.lastRecalledBulletIDs))
+				for _, bid := range lh.lastRecalledBulletIDs {
+					deltas = append(deltas, store.PlaybookDelta{Action: action, ID: bid})
+				}
+				_ = lh.storeDB.ApplyPlaybookDeltas(ctx, deltas)
+				_, _ = lh.storeDB.PrunePlaybook(ctx, lh.campaignID, 24, 2)
+				_, _ = lh.storeDB.PrunePlaybook(ctx, "global", 24, 2)
+			}
+			lh.lastRecalledBulletIDs = nil
+		}
+
 		// 2. A gain becomes experience now, or after the champion re-test when that is on.
 		if cand.Valid && cand.SpeedupPct > 0 {
 			if !lh.deferGains {
@@ -208,6 +229,27 @@ func (lh *longHorizonEngine) Observe(
 				SOLDelta:       cand.SpeedupPct / 100.0,
 				EvidenceNodeID: cand.ID,
 			})
+			isHardFault := failClass == "compile" || failClass == "sanitizer" || failClass == "t0_lint"
+			isClearReg := cand.SpeedupPct <= -8.0
+			if isHardFault || isClearReg {
+				archLabel := lh.archTag
+				if archLabel == "" {
+					archLabel = "unknown-arch"
+				}
+				tag := failClass
+				if tag == "" {
+					tag = cand.Verdict
+				}
+				anti := "Avoid [" + archLabel + "] " + cand.Family + " (" + tag + ", node " + cand.ID + ")"
+				if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
+					Action:  "add",
+					Scope:   lh.campaignID,
+					Section: "anti-strategy",
+					Content: anti,
+				}}); err == nil {
+					sum.Telemetry.PlaybookBulletsApplied++
+				}
+			}
 		}
 	}
 
@@ -271,7 +313,11 @@ func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, pare
 		SOLDelta:       cand.SpeedupPct / 100.0,
 		EvidenceNodeID: cand.ID,
 	})
-	bullet := "Verified gain via " + cand.Family + " (node " + cand.ID + ")"
+	archLabel := lh.archTag
+	if archLabel == "" {
+		archLabel = "unknown-arch"
+	}
+	bullet := "Verified gain [" + archLabel + "] via " + cand.Family + " (" + cand.ID + ")"
 	if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
 		Action:  "add",
 		Scope:   "global",
@@ -332,6 +378,7 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 		return ""
 	}
 	lh.lastRecalledPairIDs = ctxRes.PairIDs
+	lh.lastRecalledBulletIDs = ctxRes.BulletIDs
 	return strings.TrimSpace(ctxRes.Rendered)
 }
 

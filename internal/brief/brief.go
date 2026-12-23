@@ -49,6 +49,12 @@ type Config struct {
 	SkipKB bool
 	// SkipBaselineProfile omits duplicating static baseline profile lines already in StaticPrefix.
 	SkipBaselineProfile bool
+	// Optional KB isolation & lazy-loading index options.
+	ExcludeBackends   []string
+	PreferBackends    []string
+	RequireArch       string
+	RequireWaveMode   string
+	UseKBIndexCatalog bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -236,12 +242,25 @@ func Build(cfg Config) (Report, error) {
 	}
 
 	if cfg.KBStore != nil && !cfg.SkipKB && searchQuery != "" {
-		if hits := cfg.KBStore.Search(searchQuery, 3); len(hits) > 0 {
+		hits := cfg.KBStore.SearchWithOptions(searchQuery, kb.SearchOptions{
+			Limit:           4,
+			MaxSnippetRunes: 320,
+			ExcludeBackends: cfg.ExcludeBackends,
+			PreferBackends:  cfg.PreferBackends,
+			RequireArch:     cfg.RequireArch,
+			RequireWaveMode: cfg.RequireWaveMode,
+		})
+		if len(hits) > 0 {
 			rep.KBHits = len(hits)
 			var sb strings.Builder
-			sb.WriteString("## Reference Patterns (KB)\n")
-			for _, h := range hits {
-				sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 60), oneLine(h.Snippet, 160)))
+			if cfg.UseKBIndexCatalog {
+				sb.WriteString("## Reference Patterns (KB Index — call `kb_get(id)` for full untruncated card)\n")
+				sb.WriteString(kb.FormatIndexCatalog(hits, 900) + "\n")
+			} else {
+				sb.WriteString("## Reference Patterns (KB)\n")
+				for _, h := range hits {
+					sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 60), oneLine(h.Snippet, 160)))
+				}
 			}
 			optionalSections = append(optionalSections, sb.String())
 		}
@@ -375,6 +394,11 @@ type ImmutablePrefixOptions struct {
 	BaselineProfile        string
 	KBQuery                string
 	HeadroomLines          []string
+	ExcludeBackends        []string
+	PreferBackends         []string
+	RequireArch            string
+	RequireWaveMode        string
+	UseKBIndexCatalog      bool
 	MaxBytes               int
 }
 
@@ -472,15 +496,30 @@ func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOpti
 		if q == "" {
 			q = "flash_mla attention occupancy register coalescing"
 		}
-		hits := kbStore.Search(q, 3)
+		hits := kbStore.SearchWithOptions(q, kb.SearchOptions{
+			Limit:           4,
+			MaxSnippetRunes: 260,
+			ExcludeBackends: opts.ExcludeBackends,
+			PreferBackends:  opts.PreferBackends,
+			RequireArch:     opts.RequireArch,
+			RequireWaveMode: opts.RequireWaveMode,
+		})
 		if len(hits) > 0 {
-			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
-			for _, h := range hits {
-				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 260))
-				if sb.Len()+len(line) > maxBytes {
-					break
+			if opts.UseKBIndexCatalog {
+				sb.WriteString("\n## Static Hardware/Pattern Cards (Index — call `kb_get(id)` for full untruncated card)\n")
+				rem := maxBytes - sb.Len()
+				if rem > 64 {
+					sb.WriteString(kb.FormatIndexCatalog(hits, rem) + "\n")
 				}
-				sb.WriteString(line)
+			} else {
+				sb.WriteString("\n## Static Hardware/Pattern Cards\n")
+				for _, h := range hits {
+					line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 260))
+					if sb.Len()+len(line) > maxBytes {
+						break
+					}
+					sb.WriteString(line)
+				}
 			}
 		}
 	}

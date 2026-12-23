@@ -187,6 +187,8 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return s.toolMixedEffects()
 	case "kb_search":
 		return s.toolKBSearch(argsRaw)
+	case "kb_get":
+		return s.toolKBGet(argsRaw)
 	case "diag_ptxas":
 		return s.toolDiagPtxas(argsRaw)
 	case "diag_sanitizer":

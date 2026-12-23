@@ -401,6 +401,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 					"profile_id":  map[string]any{"type": "string"},
 					"arch":        map[string]any{"type": "string"},
 					"device_name": map[string]any{"type": "string"},
+					"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
 					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
 				},
 			},
@@ -409,6 +410,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				ProfileID  string `json:"profile_id"`
 				Arch       string `json:"arch"`
 				DeviceName string `json:"device_name"`
+				Strict     bool   `json:"strict"`
 				MaxBytes   int    `json:"max_bytes"`
 			}
 			if len(raw) > 0 {
@@ -434,12 +436,20 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
 			}
 			if strings.TrimSpace(args.Arch) != "" || strings.TrimSpace(args.DeviceName) != "" {
-				p, ok, err := cfg.Memory.MatchHardwareProfile(memory.EnvFingerprint{
+				fp := memory.EnvFingerprint{
 					Hardware: memory.HardwareFingerprint{
 						Arch:       args.Arch,
 						DeviceName: args.DeviceName,
 					},
-				}, pubDirs...)
+				}
+				if args.Strict {
+					p, err := cfg.Memory.MatchHardwareProfileExact(fp, pubDirs...)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"found": true, "strict": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+				}
+				p, ok, err := cfg.Memory.MatchHardwareProfile(fp, pubDirs...)
 				if err != nil {
 					return nil, err
 				}
@@ -551,19 +561,29 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	if cfg.KB != nil {
 		reg.Register(ToolDef{
 			Name:        "kb_search",
-			Description: "Search read-only hardware constraint and Kernel Zoo reference cards.",
+			Description: "Search read-only hardware constraint and Kernel Zoo reference cards with optional strict arch/wave isolation and single-line index mode.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer", "default": 5},
+					"query":            map[string]any{"type": "string"},
+					"limit":            map[string]any{"type": "integer", "default": 5},
+					"arch":             map[string]any{"type": "string"},
+					"wave_mode":        map[string]any{"type": "string"},
+					"exclude_backends": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"prefer_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"index_only":       map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
 			},
 		}, func(_ context.Context, raw json.RawMessage) (any, error) {
 			var args struct {
-				Query string `json:"query"`
-				Limit int    `json:"limit"`
+				Query           string   `json:"query"`
+				Limit           int      `json:"limit"`
+				Arch            string   `json:"arch"`
+				WaveMode        string   `json:"wave_mode"`
+				ExcludeBackends []string `json:"exclude_backends"`
+				PreferBackends  []string `json:"prefer_backends"`
+				IndexOnly       bool     `json:"index_only"`
 			}
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return nil, err
@@ -571,7 +591,45 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			if args.Limit <= 0 {
 				args.Limit = 5
 			}
-			return map[string]any{"hits": cfg.KB.Search(args.Query, args.Limit)}, nil
+			hits := cfg.KB.SearchWithOptions(args.Query, kb.SearchOptions{
+				Limit:           args.Limit,
+				ExcludeBackends: args.ExcludeBackends,
+				PreferBackends:  args.PreferBackends,
+				RequireArch:     args.Arch,
+				RequireWaveMode: args.WaveMode,
+			})
+			resp := map[string]any{"hits": hits}
+			if args.IndexOnly {
+				resp["index_catalog"] = kb.FormatIndexCatalog(hits, 4096)
+			}
+			return resp, nil
+		})
+
+		reg.Register(ToolDef{
+			Name:        "kb_get",
+			Description: "Fetch the full untruncated KB card by ID (use after kb_search index mode so hardware/register constraints are never truncated).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string"},
+				},
+				"required": []string{"id"},
+			},
+		}, func(_ context.Context, raw json.RawMessage) (any, error) {
+			var args struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(args.ID) == "" {
+				return nil, fmt.Errorf("id is required")
+			}
+			card, ok := cfg.KB.Get(args.ID)
+			if !ok {
+				return map[string]any{"found": false, "error": fmt.Sprintf("kb card not found: %s", args.ID)}, nil
+			}
+			return map[string]any{"found": true, "card": card}, nil
 		})
 	}
 

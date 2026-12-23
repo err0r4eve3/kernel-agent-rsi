@@ -60,6 +60,7 @@ var nonPathArgs = map[string]bool{
 	"timing_mode":      true,
 	"unit":             true,
 	"verdict":          true,
+	"wave_mode":        true,
 }
 
 func isPathArg(arg string, schema any) bool {
@@ -167,6 +168,15 @@ func TestKBSearchDirAcceptsConfiguredKB(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"query": "FlashMLA", "dir": s.KBDir})
 	if res := s.callTool("kb_search", raw); res["isError"] != false {
 		t.Errorf("configured KB dir rejected: %v", res)
+	}
+	getRaw, _ := json.Marshal(map[string]any{"id": "flash-mla-split-kv-lse", "dir": s.KBDir})
+	if res := s.callTool("kb_get", getRaw); res["isError"] != false {
+		t.Errorf("kb_get with configured KB dir rejected: %v", res)
+	}
+	badDir := filepath.Join(t.TempDir(), "outside")
+	badRaw, _ := json.Marshal(map[string]any{"id": "flash-mla-split-kv-lse", "dir": badDir})
+	if res := s.callTool("kb_get", badRaw); res["isError"] != true {
+		t.Errorf("kb_get accepted outside dir: %v", res)
 	}
 }
 

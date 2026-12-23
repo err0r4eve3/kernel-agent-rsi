@@ -48,6 +48,8 @@ func run(args []string) error {
 		return cmdRollback(args[1:])
 	case "active-context":
 		return cmdActiveContext(ctx, args[1:])
+	case "distill":
+		return cmdDistill(ctx, args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -60,6 +62,7 @@ Commands:
   ingest          Ingest L2 memory store and/or optimize-summary.json into SQLite Data RSI tables
   curate          Idempotently distill slow->fast pairs, experience edges, and ACE playbook bullets
   active-context  Render strictly byte-bounded active context for weak models
+  distill         Offline Extract -> Distill -> 4-track gate into individual KB JSON cards (via gateway)
   audit           Run AutoSFT/Meta-Autodata dataset quality audit
   export          Export one redacted A/B/C/D dataset arm with manifest and SHA-256
   regrade-rebuild Apply non-destructive oracle regrade and rebuild chained A/B/C/D datasets

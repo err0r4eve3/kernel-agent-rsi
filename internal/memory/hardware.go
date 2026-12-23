@@ -824,6 +824,60 @@ func (s *Store) MatchHardwareProfile(fp EnvFingerprint, publicDirs ...string) (H
 	return HardwareProfile{}, false, nil
 }
 
+// MatchHardwareProfileExact enforces "Exact and Fail-Loud" lookup for hardware facts:
+//  1. Exact HardwareID + ToolchainID match (prefer local over public).
+//  2. Exact HardwareID match with drifted toolchain (marks toolchain-scoped items stale).
+//  3. Exact normalized Arch match AND (empty requested DeviceName OR exact normalized DeviceName equality).
+//     Substring cross-product fallbacks are explicitly forbidden.
+// Zero match returns an explicit error listing available profile IDs.
+func (s *Store) MatchHardwareProfileExact(fp EnvFingerprint, publicDirs ...string) (HardwareProfile, error) {
+	fp = normalizeFingerprint(fp)
+	profiles, err := s.ListHardwareProfiles(publicDirs...)
+	if err != nil {
+		return HardwareProfile{}, err
+	}
+	wantArch := strings.ToLower(strings.TrimSpace(fp.Hardware.Arch))
+	wantDev := strings.ToLower(strings.TrimSpace(fp.Hardware.DeviceName))
+	if len(profiles) == 0 {
+		return HardwareProfile{}, fmt.Errorf("hardware_wiki exact miss: no profiles loaded for arch=%q device=%q", wantArch, wantDev)
+	}
+	if fp.Hardware.HardwareID != "" {
+		for _, p := range profiles {
+			if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID &&
+				p.Fingerprint.Toolchain.ToolchainID == fp.Toolchain.ToolchainID {
+				return p, nil
+			}
+		}
+		for _, p := range profiles {
+			if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID {
+				return markToolchainStale(p), nil
+			}
+		}
+	}
+	if wantArch != "" {
+		for _, p := range profiles {
+			pArch := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.Arch))
+			pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
+			if pArch == wantArch && (wantDev == "" || pDev == wantDev) {
+				return markToolchainStale(p), nil
+			}
+		}
+	}
+	if wantArch == "" && wantDev != "" {
+		for _, p := range profiles {
+			pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
+			if pDev == wantDev {
+				return markToolchainStale(p), nil
+			}
+		}
+	}
+	avail := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		avail = append(avail, p.ID)
+	}
+	return HardwareProfile{}, fmt.Errorf("hardware_wiki exact miss: no profile matches arch=%q device=%q (available: %s)", wantArch, wantDev, strings.Join(avail, ", "))
+}
+
 func (s *Store) verifyProvenance(status, method, episodeID string) error {
 	if status != HardwareStatusVerified {
 		return nil

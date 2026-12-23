@@ -59,12 +59,18 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
 	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
+	exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
 	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(cfg.KBStore, brief.ImmutablePrefixOptions{
 		ArchSpecSummary:        archSummary(r.cfg.ArchSpec),
 		HardwareProfileSummary: r.hardwareSummary,
 		BaselineProfile:        r.cfg.ProfileSummary,
 		KBQuery:                kbQuery,
 		HeadroomLines:          r.headroomLines,
+		ExcludeBackends:        exclBackends,
+		PreferBackends:         prefBackends,
+		RequireArch:            reqArch,
+		RequireWaveMode:        reqWave,
+		UseKBIndexCatalog:      r.cfg.UseToolMicroLoop,
 		MaxBytes:               3200,
 	})
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
@@ -386,6 +392,51 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 			r.sum.Telemetry.ProfileRuns++
 		}
 	}
+}
+
+// deriveKBScope infers backend filters and strict arch/wave boundaries from ArchSpec and file ext.
+func deriveKBScope(arch *verify.ArchSpec, ext string) (exclude, prefer []string, requireArch, requireWave string) {
+	name := ""
+	if arch != nil {
+		name = strings.ToLower(arch.Name)
+	}
+	isMACA := strings.Contains(name, "maca") || strings.Contains(name, "c600") || strings.Contains(name, "c500") || strings.Contains(name, "xcore")
+	isRDNA3 := strings.Contains(name, "gfx1100") || strings.Contains(name, "rdna3") || strings.Contains(name, "rx7900") || strings.Contains(name, "w7900")
+	isCDNA := strings.Contains(name, "gfx942") || strings.Contains(name, "gfx950") || strings.Contains(name, "cdna") || strings.Contains(name, "mi300") || strings.Contains(name, "mi355")
+	isROCm := strings.Contains(name, "rocm") || strings.Contains(name, "gfx") || isRDNA3 || isCDNA
+	isCUDA := strings.Contains(name, "cuda") || strings.Contains(name, "sm_") || strings.Contains(name, "h100") || strings.Contains(name, "b200") || strings.Contains(name, "a100")
+	switch {
+	case isMACA:
+		exclude = []string{"cuda", "rocm", "rdna3"}
+		prefer = []string{"maca", "generic"}
+		requireArch = "maca"
+		requireWave = "wave64"
+	case isRDNA3:
+		exclude = []string{"maca", "cuda", "cdna"}
+		prefer = []string{"triton", "rocm", "generic"}
+		requireArch = "gfx1100"
+		requireWave = "wave32"
+	case isCDNA:
+		exclude = []string{"maca", "cuda", "rdna3"}
+		prefer = []string{"triton", "rocm", "generic"}
+		if strings.Contains(name, "gfx950") {
+			requireArch = "gfx950"
+		} else {
+			requireArch = "gfx942"
+		}
+		requireWave = "wave64"
+	case isROCm:
+		exclude = []string{"maca", "cuda"}
+		prefer = []string{"triton", "rocm", "generic"}
+	case isCUDA:
+		exclude = []string{"maca", "rocm", "cdna", "rdna3"}
+		prefer = []string{"triton", "cuda", "generic"}
+		requireWave = "wave32"
+	case strings.ToLower(ext) == ".py":
+		exclude = []string{"maca"}
+		prefer = []string{"triton", "generic"}
+	}
+	return exclude, prefer, requireArch, requireWave
 }
 
 // deriveControlKBQuery extracts operator and backend keywords from the control path,

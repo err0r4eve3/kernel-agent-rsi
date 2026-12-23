@@ -27,7 +27,7 @@ func (p *orchestrateProposer) Propose(ctx context.Context, req ProposalRequest) 
 		ParentSource:   req.ParentSource,
 		Brief:          req.Brief,
 		MaxSourceBytes: req.MaxSourceBytes,
-		SystemPrompt:   buildSystemPrompt(req.StaticPrefix),
+		SystemPrompt:   buildSystemPrompt(req.StaticPrefix) + "\n\nWhen a KB index entry is shown, call `kb_get(id)` to read the full untruncated hardware/kernel constraints before applying.",
 	}, func(_ context.Context, candSrc string) (bool, string, error) {
 		return strings.TrimSpace(candSrc) != "", "", nil
 	})

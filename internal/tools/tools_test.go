@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -243,5 +244,24 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 	getRes := reg.Dispatch(context.Background(), "hw_get", json.RawMessage(`{"profile_id":"rx7900xtx-gfx1100"}`))
 	if !getRes.OK || !strings.Contains(getRes.RawJSON, "rx7900xtx-gfx1100") || !strings.Contains(getRes.RawJSON, "960") {
 		t.Fatalf("expected hw_get to load public seed rx7900xtx-gfx1100: %+v", getRes)
+	}
+
+	strictMiss := reg.Dispatch(context.Background(), "hw_get", json.RawMessage(`{"arch":"gfx1100","device_name":"Radeon PRO W7900","strict":true}`))
+	if strictMiss.OK {
+		t.Fatalf("expected strict hw_get miss for W7900 vs RX 7900 XTX to fail loudly: %+v", strictMiss)
+	}
+
+	kbs, err := kb.Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatalf("kb.Load: %v", err)
+	}
+	kbReg := NewBuiltinRegistry(BuiltinConfig{Verifier: vc, KB: kbs})
+	kbSearch := kbReg.Dispatch(context.Background(), "kb_search", json.RawMessage(`{"query":"WMMA VGPR","arch":"gfx1100","wave_mode":"wave32","index_only":true}`))
+	if !kbSearch.OK || !strings.Contains(kbSearch.RawJSON, "index_catalog") || !strings.Contains(kbSearch.RawJSON, "karsi::amd.gfx1100.wmma.vgpr-cliff") {
+		t.Fatalf("expected kb_search index_only to include curated gfx1100 card: %+v", kbSearch)
+	}
+	kbGet := kbReg.Dispatch(context.Background(), "kb_get", json.RawMessage(`{"id":"karsi::amd.gfx1100.wmma.vgpr-cliff"}`))
+	if !kbGet.OK || !strings.Contains(kbGet.RawJSON, "1536 VGPRs") {
+		t.Fatalf("expected kb_get to return full untruncated curated card: %+v", kbGet)
 	}
 }

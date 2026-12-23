@@ -177,15 +177,32 @@ func knowledgeToolDefs() []map[string]any {
 		},
 		{
 			"name":        "kb_search",
-			"description": "Search read-only hardware constraint and Kernel Zoo reference cards.",
+			"description": "Search read-only hardware constraint and Kernel Zoo reference cards with optional strict arch/wave isolation and single-line index mode.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"dir":   map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer", "default": 5},
+					"query":            map[string]any{"type": "string"},
+					"dir":              map[string]any{"type": "string"},
+					"limit":            map[string]any{"type": "integer", "default": 5},
+					"arch":             map[string]any{"type": "string"},
+					"wave_mode":        map[string]any{"type": "string"},
+					"exclude_backends": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"prefer_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"index_only":       map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "kb_get",
+			"description": "Fetch the full untruncated KB card by ID (use after kb_search index mode so hardware/register constraints are never truncated).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":  map[string]any{"type": "string"},
+					"dir": map[string]any{"type": "string"},
+				},
+				"required": []string{"id"},
 			},
 		},
 		{
@@ -197,6 +214,7 @@ func knowledgeToolDefs() []map[string]any {
 					"profile_id":  map[string]any{"type": "string"},
 					"arch":        map[string]any{"type": "string"},
 					"device_name": map[string]any{"type": "string"},
+					"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
 					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
 				},
 			},

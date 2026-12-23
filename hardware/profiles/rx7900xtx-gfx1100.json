@@ -104,8 +104,78 @@
       "method": "datasheet",
       "status": "verified",
       "notes": "Baseline kernel launch floor; re-measure under active ROCm/WSL2 stack."
+    },
+    "topology.vgprs_per_simd": {
+      "key": "topology.vgprs_per_simd",
+      "value": 1536,
+      "unit": "regs",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "RDNA3 gfx1100 VGPR pool per SIMD32 (no dedicated AccVGPR pool)."
+    },
+    "topology.vgpr_alloc_granule_wave32": {
+      "key": "topology.vgpr_alloc_granule_wave32",
+      "value": 24,
+      "unit": "regs",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Waves/SIMD drops at 96->97 VGPRs (16->12 waves) due to 24-VGPR allocation granule."
+    },
+    "topology.max_waves_per_simd": {
+      "key": "topology.max_waves_per_simd",
+      "value": 16,
+      "unit": "waves",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified"
+    },
+    "topology.lds_bytes_per_wgp": {
+      "key": "topology.lds_bytes_per_wgp",
+      "value": 131072,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "128 KiB per WGP (2 CUs), but single workgroup max addressable LDS remains 65536 bytes."
+    },
+    "topology.lds_banks_per_cu": {
+      "key": "topology.lds_banks_per_cu",
+      "value": 32,
+      "unit": "banks",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "32 banks x 4 bytes."
+    },
+    "matrix.wmma_tile_mnk": {
+      "key": "matrix.wmma_tile_mnk",
+      "value": 16,
+      "unit": "elements",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Fixed 16x16x16 WMMA tile (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)."
+    },
+    "matrix.accum_vgpr_multiplier_vs_rdna4": {
+      "key": "matrix.accum_vgpr_multiplier_vs_rdna4",
+      "value": 2,
+      "unit": "x",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "RDNA3 WMMA uses half16 lane layout with 2x accumulator VGPR pressure vs RDNA4 half8."
     }
   },
-  "findings": [],
+  "findings": [
+    {
+      "category": "matrix_dtypes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "summary": "No native FP8/FP4 WMMA on gfx1100; only fp16, bf16, int8, and iu4 inputs are natively supported. FP8/FP4 kernels must software-dequantize to fp16/bf16 before WMMA."
+    }
+  ],
   "updated_at": "2026-12-23T00:00:00Z"
 }

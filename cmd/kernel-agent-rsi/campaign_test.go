@@ -471,6 +471,36 @@ func TestLauncherContinuesAfterADeadSession(t *testing.T) {
 	}
 }
 
+func TestStopHookKeepsTheAgentAtWork(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-submissions", "2")
+	if err := os.MkdirAll(filepath.Join(f.root, "c1", "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	blocks := func() bool {
+		cmd := f.command("campaign", "hook", "--root", f.root, "--campaign", "c1")
+		cmd.Stdin = strings.NewReader(`{"hook_event_name":"Stop"}`)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(out), `"decision": "block"`)
+	}
+	var score search.ScoreOutcome
+	if !blocks() || !blocks() || blocks() {
+		t.Fatal("an agent without a submission must be sent back twice and then released")
+	}
+	f.judged(&score, kernelSource(80, "a += 1;"), "score", "root", "tiling")
+	if !blocks() {
+		t.Fatal("a submission must renew the patience of the hook")
+	}
+	f.judged(&score, kernelSource(70, "a += 2;"), "score", "root", "tiling")
+	if blocks() {
+		t.Fatal("an exhausted budget must let the agent stop")
+	}
+}
+
 func TestLauncherStopsAnAgentThatDoesNothing(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)

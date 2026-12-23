@@ -190,7 +190,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|result|finish|run|worker")
+		return errors.New("usage: campaign start|next|submit|result|finish|run|hook|worker")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -287,8 +287,10 @@ func cmdCampaign(args []string) error {
 			}
 			return nil, s.Worker(ctx, fs.Arg(0), fs.Arg(1))
 		}
+	case "hook": // installed by the launcher as the agent's Stop hook
+		call = func(s *search.CampaignService) (any, error) { return cmdCampaignHook(ctx, s, *id) }
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|run|worker)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|result|finish|run|hook|worker)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

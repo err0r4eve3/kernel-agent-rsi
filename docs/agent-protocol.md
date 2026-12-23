@@ -48,6 +48,8 @@ kernel-agent-rsi campaign run --agent codex --workspace ./work
 
 `--agent claude` works the same way. Any other agent runs with `--agent custom -- <command> {prompt} {mcp_config}`. Arguments after `--` also reach Codex and Claude Code. Session logs and token counts are in `<campaign root>/<campaign>/sessions/`. Three sessions in a row without a submission stop the launcher (`--max-idle-sessions`).
 
+Claude Code also gets a `Stop` hook that sends it back to work while the budget lasts, at most twice in a row without a submission. Codex runs a hook only after the user trusted it, so it continues in a new session instead.
+
 ## Limits of the protection
 
 Sealing detects changed files. It does not stop an agent that runs as the same user and forges the ledger on purpose. Run the agent in its own sandbox when that matters.

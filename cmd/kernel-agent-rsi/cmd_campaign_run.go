@@ -70,6 +70,53 @@ func (l *agentLauncher) mcpArgs() []string {
 		"--root", filepath.Join(l.service.Root, "memory"), "--queue-dir", filepath.Join(l.service.Root, "mcp-queue")}
 }
 
+// stopHookState counts how often the agent wanted to stop without a new submission in between.
+type stopHookState struct {
+	Submissions int64 `json:"submissions"`
+	Idle        int   `json:"idle"`
+}
+
+// maxIdleStops is how often in a row the stop hook sends an agent back to work that submits nothing.
+const maxIdleStops = 2
+
+// cmdCampaignHook answers the Stop hook of an agent: it keeps the session going while the campaign has
+// budget. The launcher installs it for Claude Code. Codex runs a hook only after the user trusted it or
+// with the trust check off for every hook, so Codex continues in a new session instead.
+func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) (any, error) {
+	out, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: id})
+	if err != nil {
+		return nil, err
+	}
+	next := out.(search.CampaignNextView)
+	if next.State != "active" || next.Budget.Exhausted {
+		return nil, nil // no output lets the agent stop
+	}
+	path := filepath.Join(s.Root, next.Campaign, "sessions", "stop-hook.json")
+	var st stopHookState
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &st) // an unreadable count starts again
+	}
+	if next.Budget.SubmissionsUsed > st.Submissions {
+		st = stopHookState{Submissions: next.Budget.SubmissionsUsed}
+	}
+	st.Idle++
+	b, err := json.Marshal(st)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		return nil, err
+	}
+	if st.Idle > maxIdleStops {
+		return nil, nil
+	}
+	reason := "The campaign still has budget. Call campaign_next and submit the next kernel."
+	if len(next.Pending) > 0 {
+		reason = "Submission " + next.Pending[0] + " is still being evaluated. Wait for it with campaign_result, then go on with campaign_next."
+	}
+	return map[string]string{"decision": "block", "reason": reason}, nil
+}
+
 // command builds one agent session. mcpConfig is a file in the common mcpServers format.
 func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 	switch l.agent {
@@ -90,8 +137,16 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		}
 		return append(append(cmd, l.extra...), l.prompt()), nil
 	case "claude":
+		q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+		hook := q(l.service.WorkerCmd[0]) + " campaign hook --root " + q(l.service.Root) + " --campaign " + q(l.campaign)
+		settings, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": []any{
+			map[string]any{"hooks": []any{map[string]any{"type": "command", "command": hook, "timeout": 30}}},
+		}}})
+		if err != nil {
+			return nil, err
+		}
 		cmd := []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-			"--strict-mcp-config", "--mcp-config=" + mcpConfig,
+			"--strict-mcp-config", "--mcp-config=" + mcpConfig, "--settings=" + string(settings),
 			"--allowedTools=mcp__" + mcpServerName + ",Read,Edit,Write,Glob,Grep,Bash(cp:*),Bash(diff:*)"}
 		if l.model != "" {
 			cmd = append(cmd, "--model", l.model)

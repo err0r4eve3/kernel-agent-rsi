@@ -223,7 +223,7 @@ func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funn
 
 // tuneConfig is the shared autotune setup; it verifies the top trials at T2.
 func (r *optimizeRun) tuneConfig(ctx context.Context, templatePath string, space TuneSpace, outName string) TuneConfig {
-	return TuneConfig{
+	tc := TuneConfig{
 		Ctx:             ctx,
 		TemplatePath:    templatePath,
 		ControlPath:     r.cfg.ControlPath,
@@ -253,7 +253,33 @@ func (r *optimizeRun) tuneConfig(ctx context.Context, templatePath string, space
 		PairedSample:    r.cfg.PairedSamples,
 		Monitor:         r.cfg.Monitor,
 		DeviceIndices:   r.cfg.DeviceIndices,
+
+		RecordFile:        r.recordFile(),
+		ResultCacheFile:   r.resultCacheFile(),
+		PromotionRule:     r.cfg.PromotionRule,
+		GuardrailPct:      r.cfg.GuardrailPct,
+		GuardrailMaxPairs: r.cfg.GuardrailMaxPairs,
 	}
+	if r.cfg.ParallelCompile {
+		tc.Scheduler = r.sched
+	}
+	return tc
+}
+
+// recordFile collects the raw samples of every screen of this run, for `kernel-agent-rsi replay`.
+func (r *optimizeRun) recordFile() string { return filepath.Join(r.outDir, "recording.jsonl") }
+
+func (r *optimizeRun) resultCacheFile() string {
+	if !r.cfg.ReuseResults {
+		return ""
+	}
+	return filepath.Join(r.outDir, "t2-results.json")
+}
+
+func (r *optimizeRun) countSweep(tr TuneReport) {
+	r.sum.Telemetry.PrecompiledTrials += tr.Precompiled
+	r.sum.Telemetry.PrecompileMs += tr.PrecompileMs
+	r.sum.Telemetry.ResultReuses += tr.Reused
 }
 
 // screenConfig is the shared funnel setup for one candidate file.
@@ -288,6 +314,11 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		T1PruneMaxRegressionPct: r.cfg.T1PruneMaxRegressionPct,
 		T1PruneAuditRate:        r.cfg.T1PruneAuditRate,
 		AdaptiveT2:              r.cfg.AdaptiveT2,
+		RecordFile:              r.recordFile(),
+		ResultCacheFile:         r.resultCacheFile(),
+		PromotionRule:           r.cfg.PromotionRule,
+		GuardrailPct:            r.cfg.GuardrailPct,
+		GuardrailMaxPairs:       r.cfg.GuardrailMaxPairs,
 	}
 }
 

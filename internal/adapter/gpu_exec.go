@@ -264,17 +264,17 @@ func RunCmdAdapterCLI(args []string, stdout io.Writer) error {
 
 func dispatchCmdAdapter(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: adapter-cmd --spec <file> <preflight|measure> [flags]")
+		return fmt.Errorf("usage: adapter-cmd --spec <file> <preflight|measure|compile> [flags]")
 	}
 	specPath, rest := splitSpecArg(args)
 	if len(rest) < 1 {
-		return fmt.Errorf("missing action (preflight|measure)")
+		return fmt.Errorf("missing action (preflight|measure|compile)")
 	}
 	action := rest[0]
-	if action == "preflight-multi" || action == "measure-multi" {
+	if action == "preflight-multi" || action == "measure-multi" || action == "compile-multi" {
 		return runCmdAdapterMulti(ctx, specPath, action, rest[1:], stdout)
 	}
-	if action != "preflight" && action != "measure" {
+	if action != "preflight" && action != "measure" && action != "compile" {
 		return fmt.Errorf("unknown adapter-cmd action %q", action)
 	}
 	return runCmdAdapterSingle(ctx, specPath, action, rest[1:], stdout)

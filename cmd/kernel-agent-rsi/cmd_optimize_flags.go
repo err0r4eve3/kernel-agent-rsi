@@ -89,6 +89,12 @@ type optimizeOptions struct {
 	guidedJSON              bool
 	longHorizon             bool
 	shortBudget             bool
+	promotionRule           string
+	guardrailPct            float64
+	guardrailMaxPairs       int
+	reuseResults            bool
+	parallelCompile         bool
+	ddminMaxTests           int
 }
 
 func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
@@ -170,4 +176,10 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.BoolVar(&o.guidedJSON, "guided-json", false, "constrain replies with json_schema/guided_json; off by default because some backends corrupt keys under a schema")
 	fs.BoolVar(&o.longHorizon, "long-horizon", true, "enable evo Population/BehaviorGrid/PUCT & Bandit warm-start")
 	fs.BoolVar(&o.shortBudget, "short-budget", false, "short-budget (8-15 steps) search preset: single-tree lineage, no 6-arm cold-start sweep, K=2 stagnation prune, crossover off by default")
+	fs.StringVar(&o.promotionRule, "promotion-rule", "strict", "T2 acceptance rule: strict (one NOISY case rejects) or guardrail (significant total gain, no case slower than --guardrail-pct)")
+	fs.Float64Var(&o.guardrailPct, "guardrail-pct", 3.0, "guardrail rule: largest slowdown % that every case must exclude")
+	fs.IntVar(&o.guardrailMaxPairs, "guardrail-max-pairs", 16, "guardrail rule: max pairs per case after top-ups")
+	fs.BoolVar(&o.reuseResults, "reuse-results", false, "reuse the T2 result of an earlier candidate with the same native binary (never for the champion re-test)")
+	fs.BoolVar(&o.parallelCompile, "parallel-compile", false, "compile sweep trials in parallel before the first one is timed")
+	fs.IntVar(&o.ddminMaxTests, "ddmin-max-tests", 0, "max correctness checks to isolate the faulty part of a wrong edit (0 disables; 8 is a good start)")
 }

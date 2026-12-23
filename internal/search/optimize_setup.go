@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -34,6 +35,9 @@ const purePyTorchBootstrapHint = "\n\n## Kernel Bootstrap\n- Baseline is pure Py
 // newOptimizeRun applies defaults, loads or creates the search state, and wires every collaborator.
 func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	runStart := time.Now()
+	if err := funnel.CheckPromotionRule(cfg.PromotionRule); err != nil {
+		return nil, err
+	}
 	applyOptimizeDefaults(&cfg)
 	r := &optimizeRun{
 		cfg:             cfg,
@@ -210,7 +214,7 @@ func (r *optimizeRun) initArchive() error {
 		r.bandit = NewBandit()
 	}
 	r.bandit.ShortBudget = r.cfg.ShortBudget
-	r.sum = OptimizeSummary{Strategy: r.arch.Strategy}
+	r.sum = OptimizeSummary{Strategy: r.arch.Strategy, RecordingPath: r.recordFile()}
 	return nil
 }
 

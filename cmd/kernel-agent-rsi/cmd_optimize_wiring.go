@@ -131,6 +131,24 @@ func mergeAgentFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags m
 	if setFlags["db"] && o.optDBPath != "" {
 		ocfg.DBPath = o.optDBPath
 	}
+	if o.useFlag(setFlags, "promotion-rule", "promotion_rule") {
+		ocfg.PromotionRule = o.promotionRule
+	}
+	if o.useFlag(setFlags, "guardrail-pct", "guardrail_pct") {
+		ocfg.GuardrailPct = o.guardrailPct
+	}
+	if o.useFlag(setFlags, "guardrail-max-pairs", "guardrail_max_pairs") {
+		ocfg.GuardrailMaxPairs = o.guardrailMaxPairs
+	}
+	if o.useFlag(setFlags, "reuse-results", "reuse_results") {
+		ocfg.ReuseResults = o.reuseResults
+	}
+	if o.useFlag(setFlags, "parallel-compile", "parallel_compile") {
+		ocfg.ParallelCompile = o.parallelCompile
+	}
+	if o.useFlag(setFlags, "ddmin-max-tests", "ddmin_max_tests") {
+		ocfg.DdminMaxTests = o.ddminMaxTests
+	}
 }
 
 // attachOptimizeStore opens --db into ocfg. The caller closes the returned DB.

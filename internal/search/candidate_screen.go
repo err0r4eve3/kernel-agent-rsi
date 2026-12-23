@@ -36,6 +36,7 @@ func (r *optimizeRun) tuneCandidate(ctx context.Context, c *candidateEval) (*fun
 		trCopy := tr
 		r.sum.TuneReport = &trCopy
 	}
+	r.countSweep(tr)
 	r.sum.Telemetry.AutotuneTrials += tr.TrialsRun
 	r.sum.Telemetry.ZeroLLMEvals += tr.TrialsRun
 	r.sum.Telemetry.CandidatesEvaluated += tr.TrialsRun
@@ -57,6 +58,7 @@ func (r *optimizeRun) tuneCandidate(ctx context.Context, c *candidateEval) (*fun
 			Passed:          tr.BestGain > 0,
 			Verdicts:        tr.BestVerdicts,
 			EpisodeRecorded: tr.BestEpisodeID,
+			Aggregate:       tr.BestAggregate,
 		}, attemptProceed
 	}
 	return nil, attemptProceed
@@ -211,7 +213,7 @@ func computeParentDeltaPct(parentID string, parentSpeedupPct, candGainPct float6
 func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	c.wallSec = time.Since(c.evalStart).Seconds()
 
-	c.gainPct, c.verdict = weightedVerdictGainMode(c.rep.Verdicts, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
+	c.gainPct, c.verdict = screenVerdictGain(c.rep, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
 	c.caseLats, c.caseVerds, c.caseBases = extractCaseMetrics(c.rep.Verdicts)
 	if len(c.rep.Verdicts) == 0 {
 		c.verdict = verdictForStage(c.rep)
@@ -241,6 +243,10 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 		r.sum.Telemetry.IdenticalBinarySkips++
 		r.mu.Unlock()
 		r.recordFailureDigest(c.id + ": " + c.rep.Reason)
+	}
+	if c.rep.ReusedFrom != "" {
+		r.sum.Telemetry.ResultReuses++
+		r.recordFailureDigest(c.id + ": " + c.rep.Reason + "; change the generated code")
 	}
 	r.publishEvidence(ctx, c)
 	if c.improvedParent {

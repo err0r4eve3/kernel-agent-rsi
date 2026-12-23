@@ -56,6 +56,9 @@ type ScreenReport struct {
 	Reason              string                         `json:"reason,omitempty"`
 	Aggregate           *Aggregate                     `json:"aggregate,omitempty"`
 	OracleAudits        map[int]OracleAuditResult      `json:"oracle_audits,omitempty"`
+	T1FailedCase        *int                           `json:"t1_failed_case,omitempty"` // first case with a wrong result
+	ReusedFrom          string                         `json:"reused_from,omitempty"`    // earlier screen of the same native binary
+	RecordingError      string                         `json:"recording_error,omitempty"`
 }
 
 type T1CaseResult struct {

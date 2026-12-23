@@ -29,6 +29,11 @@ func (s *screenRun) judge() (Aggregate, error) {
 		opts.ExpectedFlushBytes = &fb
 	}
 
+	if cfg.PromotionRule == RuleGuardrail {
+		return s.judgeGuardrail(opts)
+	}
+	s.usedOpts = opts
+
 	vres, err := cfg.Verifier.Verdict(rows, opts)
 	if err != nil {
 		return Aggregate{}, err
@@ -83,6 +88,7 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	} else {
 		topUpOpts.FWERComparisons *= 2
 	}
+	s.usedOpts = topUpOpts
 	vres, err := cfg.Verifier.Verdict(s.rows, topUpOpts)
 	if err != nil {
 		return vres, agg, err
@@ -138,10 +144,10 @@ func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorP
 
 // timeExtra appends more timing runs to every case.
 func (s *screenRun) timeExtra(schedule []int) error {
-	if s.cfg.ResidentT2 && s.cfg.T1Resident != nil && len(s.cfg.Cases) > 0 {
+	if s.residentT2 {
 		return s.timeResidentMultiCase(schedule)
 	}
-	if s.cfg.Adapter.SupportsMultiCase && len(s.cfg.Cases) > 1 {
+	if s.multiT2 {
 		return s.timeMultiCase(schedule)
 	}
 	for _, p := range s.paired {
@@ -158,7 +164,13 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 	hasGain = agg.HasGain
 	hasBad = agg.HasBad || agg.HasNoisy || agg.HasRegression || agg.GainPct <= 0
 	rep.Passed = agg.Pass()
-	if !rep.Passed && agg.HasGain {
+	if agg.Guardrail != nil {
+		hasGain, hasBad = rep.Passed, !rep.Passed
+		if hasBad {
+			rep.Reason = "guardrail: " + agg.Guardrail.Reason
+		}
+	}
+	if agg.Guardrail == nil && !rep.Passed && agg.HasGain {
 		switch {
 		case agg.HasBad:
 			rep.Reason = "GAIN on some case but another case is INCORRECT or CHECK_MEASUREMENT"

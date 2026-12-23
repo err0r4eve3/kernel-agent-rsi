@@ -64,6 +64,11 @@ func runCmdAdapterSingle(ctx context.Context, specPath, action string, args []st
 	if done, err := r.compile(); done || err != nil {
 		return err
 	}
+	if r.action == "compile" {
+		res := r.result()
+		res.SharedArtifact = !compilePerCase(r.spec.CompileCmd)
+		return json.NewEncoder(r.stdout).Encode(res)
+	}
 
 	// 1b. Optional candidate-before-reference preflight (anti residual-memory read) + thread guard snapshot.
 	threadsBefore := r.snapshotThreads()

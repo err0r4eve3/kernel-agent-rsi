@@ -90,6 +90,9 @@ When cost-effective / smaller models drive iterative kernel search, prose rules 
 ./bin/kernel-agent-rsi screen --control examples/sparse_attention_demo/control.json --candidate examples/sparse_attention_demo/fast.json --cases 1,2,3 --skip-t0 --cache-file .karsi-cache.json
 ./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --compile-only
 ./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --fwer-comparisons 20 --allow-identical-cases 3
+./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --promotion-rule guardrail --guardrail-pct 3 --record-file recording.jsonl
+# Judge recorded screens again under other rules, without a GPU (optimize writes <output-dir>/recording.jsonl)
+./bin/kernel-agent-rsi replay --recording recording.jsonl
 ./bin/kernel-agent-rsi profile --backend ncu --parse-file testdata/profilers/ncu_raw.csv --arch-spec examples/profilers/arch_generic_gpu.json --memory-root .karsi-memory
 ./bin/kernel-agent-rsi memory closed-index --root .karsi-memory --closed-only
 ./bin/kernel-agent-rsi memory mixed-effects --root .karsi-memory

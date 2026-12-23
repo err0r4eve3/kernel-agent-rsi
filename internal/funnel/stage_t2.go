@@ -34,9 +34,11 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	cfg := &s.cfg
 	s.planT2()
 	measure := s.pairedPerCase
-	if cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0 {
+	s.residentT2 = cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0
+	s.multiT2 = cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
+	if s.residentT2 {
 		measure = s.pairedResidentMultiCase
-	} else if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+	} else if s.multiT2 {
 		measure = s.pairedMultiCase
 	}
 	if err := measure(); err != nil {
@@ -51,6 +53,7 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	s.checkPhysics()
 	s.updateUQ(hasGain, hasBad)
 	s.writeVerdict()
+	s.storeResult()
 	return true, nil
 }
 
@@ -138,7 +141,8 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 func (s *screenRun) buildRows() {
 	s.rows = make([]map[string]any, 0, len(s.paired))
 	for _, p := range s.paired {
-		s.rows = append(s.rows, p.row(&s.cfg, s.schedule))
+		// A case that got fewer top-ups than others used a prefix of the common schedule.
+		s.rows = append(s.rows, p.row(&s.cfg, s.schedule[:min(len(s.schedule), 2*len(p.runs[0]))]))
 	}
 }
 
@@ -163,7 +167,7 @@ func (s *screenRun) pairedResidentMultiCase() error {
 		})
 		if err != nil {
 			// Seamless fallback to fresh-process isolated T2 if resident worker fails or lacks MeasureMulti.
-			s.paired = nil
+			s.paired, s.residentT2 = nil, false
 			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
 				return s.pairedMultiCase()
 			}

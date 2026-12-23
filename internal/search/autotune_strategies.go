@@ -75,6 +75,16 @@ func (t *tuner) sweepCoordinate() error {
 	}
 	idx := 0
 	for _, k := range keys {
+		// Only this key varies here, so its trials are known before the first one runs.
+		batch := make([]map[string]string, 0, len(space.Params[k]))
+		for _, v := range space.Params[k] {
+			if space.MaxTrials <= 0 || t.rep.TrialsRun+len(batch) < space.MaxTrials {
+				params := maps.Clone(cur)
+				params[k] = v
+				batch = append(batch, params)
+			}
+		}
+		t.precompile(idx, batch)
 		for _, v := range space.Params[k] {
 			if space.MaxTrials > 0 && t.rep.TrialsRun >= space.MaxTrials {
 				return nil
@@ -96,6 +106,7 @@ func (t *tuner) sweepCoordinate() error {
 
 // sweepList screens a fixed list of assignments, on all GPUs when several are available.
 func (t *tuner) sweepList(cfgs []map[string]string) error {
+	t.precompile(0, cfgs)
 	if len(t.cfg.DeviceIndices) > 1 && t.cfg.MultiFidelity && len(cfgs) > 1 {
 		return t.sweepParallel(cfgs)
 	}
@@ -183,6 +194,15 @@ func (t *tuner) sweepSurrogate() error {
 		sg.feats = append(sg.feats, encodeParams(keys, t.cfg.Space.Params, p))
 	}
 	seeds := min(4, maxTrials)
+	plan := &surrogate{feats: sg.feats, visited: make([]bool, len(feasible))}
+	var batch []map[string]string
+	for trial := range seeds {
+		if pick := plan.seed(trial, seeds); pick >= 0 {
+			plan.visited[pick] = true
+			batch = append(batch, feasible[pick])
+		}
+	}
+	t.precompile(0, batch)
 	for trial := 0; trial < maxTrials; trial++ {
 		var pick int
 		if trial < seeds {

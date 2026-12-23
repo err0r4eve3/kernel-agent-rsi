@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -70,6 +71,7 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	if r.cfg.Proposer == nil {
 		return nil, fmt.Errorf("OptimizeConfig.Proposer is required")
 	}
+	r.resolveHardwareProfile(ctx)
 	r.computeHeadroom()
 	r.seedBaselineTimings(ctx)
 	r.profileBaseline(ctx)
@@ -77,18 +79,22 @@ func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, erro
 	r.addIRDiagnosis()
 	r.applyProposerOptions()
 	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
-	exclBackends, prefBackends := deriveKBBackends(r.cfg.ArchSpec, r.ext)
+	exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
 	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(cfg.KBStore, brief.ImmutablePrefixOptions{
-		ArchSpecSummary: archSummary(r.cfg.ArchSpec),
-		BaselineProfile: r.cfg.ProfileSummary,
-		KBQuery:         kbQuery,
-		HeadroomLines:   r.headroomLines,
-		ExcludeBackends: exclBackends,
-		PreferBackends:  prefBackends,
-		MaxBytes:        8192,
-		MaxKBHits:       4,
-		MaxSnippetRunes: 1400,
-		ToolLoopMode:    r.cfg.UseToolMicroLoop,
+		ArchSpecSummary:        archSummary(r.cfg.ArchSpec),
+		HardwareProfileSummary: r.hardwareSummary,
+		BaselineProfile:        r.cfg.ProfileSummary,
+		KBQuery:                kbQuery,
+		HeadroomLines:          r.headroomLines,
+		ExcludeBackends:        exclBackends,
+		PreferBackends:         prefBackends,
+		RequireArch:            reqArch,
+		RequireWaveMode:        reqWave,
+		UseKBIndexCatalog:      r.cfg.UseToolMicroLoop,
+		MaxBytes:               8192,
+		MaxKBHits:              4,
+		MaxSnippetRunes:        1400,
+		ToolLoopMode:           r.cfg.UseToolMicroLoop,
 	})
 	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
 		r.staticPrefix += purePyTorchBootstrapHint
@@ -733,6 +739,62 @@ func (r *optimizeRun) toolProfileKernel(ctx context.Context, src string, cases [
 	return out, nil
 }
 
+// resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
+// and public hardware/profiles/), merges verified metrics into ArchSpec, and caches a compact
+// summary for APC-stable ImmutablePrefix injection. Real SMI probing is skipped under noop/mock
+// monitors so zero-GPU tests never shell out unnecessarily.
+func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
+	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
+		return
+	}
+	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
+	var prof memory.HardwareProfile
+	var found bool
+	if strings.TrimSpace(r.cfg.HardwareProfileID) != "" {
+		prof, found, _ = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
+	} else {
+		mon := strings.ToLower(strings.TrimSpace(r.cfg.Monitor))
+		var fp memory.EnvFingerprint
+		if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
+			if snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
+				Backend:     mon,
+				DeviceIndex: r.defaultDev,
+			}); err == nil {
+				fp = memory.EnvFingerprint{
+					Hardware: memory.HardwareFingerprint{
+						Backend:     snap.Backend,
+						Vendor:      snap.Vendor,
+						DeviceName:  snap.DeviceName,
+						Arch:        snap.Arch,
+						DeviceCount: snap.DeviceCount,
+						VRAMBytes:   snap.VRAMBytes,
+						HostOS:      snap.HostOS,
+						IsWSL:       snap.IsWSL,
+					},
+					Toolchain: memory.ToolchainFingerprint{
+						DriverVersion:   snap.DriverVersion,
+						RuntimeVersion:  snap.RuntimeVersion,
+						Compiler:        snap.Compiler,
+						CompilerVersion: snap.CompilerVersion,
+						OffloadArch:     snap.OffloadArch,
+						KeyEnv:          snap.KeyEnv,
+					},
+				}
+			}
+		} else if r.cfg.ArchSpec != nil && strings.TrimSpace(r.cfg.ArchSpec.Name) != "" {
+			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name
+		}
+		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
+			prof, found, _ = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
+		}
+	}
+	if !found {
+		return
+	}
+	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+	r.hardwareSummary = prof.CompactSummary(1000)
+}
+
 // computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
 func (r *optimizeRun) computeHeadroom() {
 	if r.cfg.ArchSpec != nil && len(r.cfg.CaseWorkloads) > 0 && r.cfg.Verifier != nil {
@@ -777,28 +839,49 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 	}
 }
 
-// deriveKBBackends infers which KB backends to exclude/prefer based on target ArchSpec and file ext.
-func deriveKBBackends(arch *verify.ArchSpec, ext string) (exclude, prefer []string) {
+// deriveKBScope infers backend filters and strict arch/wave boundaries from ArchSpec and file ext.
+func deriveKBScope(arch *verify.ArchSpec, ext string) (exclude, prefer []string, requireArch, requireWave string) {
 	name := ""
 	if arch != nil {
 		name = strings.ToLower(arch.Name)
 	}
 	isMACA := strings.Contains(name, "maca") || strings.Contains(name, "c600") || strings.Contains(name, "c500") || strings.Contains(name, "xcore")
-	isROCm := strings.Contains(name, "rocm") || strings.Contains(name, "gfx") || strings.Contains(name, "rdna") || strings.Contains(name, "rx7900") || strings.Contains(name, "cdna") || strings.Contains(name, "mi300")
+	isRDNA3 := strings.Contains(name, "gfx1100") || strings.Contains(name, "rdna3") || strings.Contains(name, "rx7900") || strings.Contains(name, "w7900")
+	isCDNA := strings.Contains(name, "gfx942") || strings.Contains(name, "gfx950") || strings.Contains(name, "cdna") || strings.Contains(name, "mi300") || strings.Contains(name, "mi355")
+	isROCm := strings.Contains(name, "rocm") || strings.Contains(name, "gfx") || strings.Contains(name, "rdna") || isRDNA3 || isCDNA
 	isCUDA := strings.Contains(name, "cuda") || strings.Contains(name, "sm_") || strings.Contains(name, "h100") || strings.Contains(name, "b200") || strings.Contains(name, "a100")
-	if isROCm && !isMACA {
-		exclude = append(exclude, "maca")
-		prefer = append(prefer, "triton", "rocm", "generic")
-	} else if isCUDA && !isMACA {
-		exclude = append(exclude, "maca")
-		prefer = append(prefer, "triton", "cuda", "generic")
-	} else if isMACA {
-		prefer = append(prefer, "maca", "generic")
-	} else if strings.ToLower(ext) == ".py" {
-		exclude = append(exclude, "maca")
-		prefer = append(prefer, "triton", "generic")
+	switch {
+	case isMACA:
+		exclude = []string{"cuda", "rocm", "rdna3"}
+		prefer = []string{"maca", "generic"}
+		requireArch = "maca"
+		requireWave = "wave64"
+	case isRDNA3:
+		exclude = []string{"maca", "cuda", "cdna"}
+		prefer = []string{"triton", "rocm", "generic"}
+		requireArch = "gfx1100"
+		requireWave = "wave32"
+	case isCDNA:
+		exclude = []string{"maca", "cuda", "rdna3"}
+		prefer = []string{"triton", "rocm", "generic"}
+		if strings.Contains(name, "gfx950") {
+			requireArch = "gfx950"
+		} else {
+			requireArch = "gfx942"
+		}
+		requireWave = "wave64"
+	case isROCm:
+		exclude = []string{"maca", "cuda"}
+		prefer = []string{"triton", "rocm", "generic"}
+	case isCUDA:
+		exclude = []string{"maca", "rocm", "cdna", "rdna3"}
+		prefer = []string{"triton", "cuda", "generic"}
+		requireWave = "wave32"
+	case strings.ToLower(ext) == ".py":
+		exclude = []string{"maca"}
+		prefer = []string{"triton", "generic"}
 	}
-	return exclude, prefer
+	return exclude, prefer, requireArch, requireWave
 }
 
 // deriveControlKBQuery extracts operator and backend keywords from the control path,

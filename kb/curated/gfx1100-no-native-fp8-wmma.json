@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.matrix.no-native-fp8-wmma",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": ["gfx1100"],
+    "wave_mode": "wave32",
+    "dsl": ["hip", "triton"],
+    "operators": ["gemm", "fused_moe", "quantized_matmul"],
+    "dtypes": ["fp8", "fp4"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "Porting CDNA fp8_e4m3_fnuz / mfma_scaled or Blackwell FP4 kernels to gfx1100",
+    "when_broad": "First-gen RDNA3 WMMA lacks native FP8/FP4 matrix instructions"
+  },
+  "index_summary": "Avoid native FP8/FP4 matrix instructions (mfma_scale, fp8_e4m3_fnuz) on gfx1100; software-dequantize to fp16/bf16 before 16x16x16 WMMA.",
+  "payload": {
+    "failure_category": "hardware_limit",
+    "symptom_or_when_to_use": "Compile failures or slow fallback when invoking v_mfma_*, mfma_scale, or native FP8 WMMA builtins on gfx1100.",
+    "mechanism": "gfx1100 supports only fp16, bf16, int8, and iu4 inputs on its fixed 16x16x16 Wave32 WMMA unit and has no CDNA MFMA or E8M0 hardware-scaled FP8/FP4 tensor path.",
+    "procedure_or_alternative": "Decode FP8/FP4 weights and scales in registers (software scale codec) to fp16 or bf16, then dispatch fp16/bf16 WMMA or tiled Triton tl.dot.",
+    "memory_and_do_no_harm_contract": "Verify numerical accuracy against the reference dtype after dequantization; never relax tolerances."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/rx7900xtx-gfx1100.json"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.wave64.mask-and-ptx-trap",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["cuda", "maca", "triton"],
+    "operators": ["attention", "rmsnorm", "gemm", "dsa"],
+    "dtypes": ["fp16", "bf16", "fp32"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "Porting CUDA kernels containing 0xffffffffu masks, /32 assumptions, or inline PTX asm volatile to MACA C600",
+    "when_broad": "Wave64 CUDA-compatible domestic GPU backends with 64 KiB shared-memory ceilings"
+  },
+  "index_summary": "Never keep 0xffffffffu 32-lane masks, inline PTX asm, or Hopper SMEM pipeline sizes on MACA C600 Wave64; use uint64_t dynamic masks and offset=32 shuffles.",
+  "payload": {
+    "failure_category": "hardware_limit",
+    "symptom_or_when_to_use": "Silent numerical errors in lanes 32-63 during warp reductions, cu-bridge compile failures on inline PTX, or shared-memory overflow.",
+    "mechanism": "MACA executes 64-lane wavefronts so a 32-bit 0xffffffffu mask drops upper 32 lanes silently; source-bridging toolchains cannot lower NVIDIA inline PTX asm.",
+    "procedure_or_alternative": "Replace 0xffffffffu with full-width uint64_t masks or __activemask(), include offset=32 in butterfly shuffle reductions, strip inline PTX asm volatile, and size shared memory within 64 KiB per block.",
+    "memory_and_do_no_harm_contract": "Do not import NVIDIA SM90+ wgmma/TMA/mbarrier kernels into MACA scopes; enforce KP11, KP12, KP13, and KP19 at T0."
+  },
+  "provenance": {
+    "source_ref": "kb/wavefront64-portability.md"
+  }
+}

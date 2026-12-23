@@ -119,6 +119,25 @@ func TestRedact(t *testing.T) {
 	}
 }
 
+func TestBuildDigestIncludesHardwareProfileAndHonorsRedactTerms(t *testing.T) {
+	q := Queue{Path: filepath.Join(t.TempDir(), "queue.json")}
+	digest, err := BuildDigest(DigestInput{
+		Goal:                   "Optimize MLA decode",
+		HardwareProfileSummary: "- arch: gfx1100\n- copy_bandwidth_gbps: 960 GB/s\n- note: secret-chip-codename",
+		Queue:                  q,
+		RedactTerms:            []string{"secret-chip-codename"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(digest, "## Hardware Profile") || !strings.Contains(digest, "960 GB/s") {
+		t.Fatalf("expected hardware profile metrics in digest:\n%s", digest)
+	}
+	if strings.Contains(digest, "secret-chip-codename") {
+		t.Fatalf("RedactTerms failed to mask hardware note:\n%s", digest)
+	}
+}
+
 func TestPlanProposerFlow(t *testing.T) {
 	dir := t.TempDir()
 	q := Queue{Path: filepath.Join(dir, "q.json")}

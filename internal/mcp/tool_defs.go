@@ -177,15 +177,69 @@ func knowledgeToolDefs() []map[string]any {
 		},
 		{
 			"name":        "kb_search",
-			"description": "Search read-only hardware constraint and Kernel Zoo reference cards.",
+			"description": "Search read-only hardware constraint and Kernel Zoo reference cards with optional strict arch/wave isolation and single-line index mode.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"dir":   map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer", "default": 5},
+					"query":            map[string]any{"type": "string"},
+					"dir":              map[string]any{"type": "string"},
+					"limit":            map[string]any{"type": "integer", "default": 5},
+					"arch":             map[string]any{"type": "string"},
+					"wave_mode":        map[string]any{"type": "string"},
+					"exclude_backends": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"prefer_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"index_only":       map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "kb_get",
+			"description": "Fetch the full untruncated KB card by ID (use after kb_search index mode so hardware/register constraints are never truncated).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":  map[string]any{"type": "string"},
+					"dir": map[string]any{"type": "string"},
+				},
+				"required": []string{"id"},
+			},
+		},
+		{
+			"name":        "hw_get",
+			"description": "Look up hardware fingerprint profiles (public seed + local .karsi-memory/hardware/) and compact verified summary.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":  map[string]any{"type": "string"},
+					"arch":        map[string]any{"type": "string"},
+					"device_name": map[string]any{"type": "string"},
+					"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
+					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
+				},
+			},
+		},
+		{
+			"name":        "hw_record",
+			"description": "Record a measured hardware metric or qualitative finding. Verified entries require episode_id or raw_evidence.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile_id":   map[string]any{"type": "string"},
+					"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
+					"key":          map[string]any{"type": "string"},
+					"value":        map[string]any{"type": "number"},
+					"unit":         map[string]any{"type": "string"},
+					"scope":        map[string]any{"type": "string", "enum": []string{"hardware", "toolchain"}},
+					"method":       map[string]any{"type": "string"},
+					"status":       map[string]any{"type": "string", "enum": []string{"verified", "tentative", "stale", "refuted"}},
+					"category":     map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"notes":        map[string]any{"type": "string"},
+					"episode_id":   map[string]any{"type": "string"},
+					"raw_evidence": map[string]any{"type": "string"},
+				},
+				"required": []string{"profile_id", "kind"},
 			},
 		},
 	}

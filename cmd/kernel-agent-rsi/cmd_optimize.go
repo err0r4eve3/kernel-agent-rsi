@@ -305,5 +305,11 @@ func mergeRuntimeFlags(ocfg *search.OptimizeConfig, o *optimizeOptions, setFlags
 		ps := o.prefixSession
 		ocfg.EnablePrefixSession = &ps
 	}
+	if setFlags["hardware-dir"] || ocfg.HardwareDir == "" {
+		ocfg.HardwareDir = o.hardwareDir
+	}
+	if setFlags["hardware-profile"] || ocfg.HardwareProfileID == "" {
+		ocfg.HardwareProfileID = o.hardwareProfile
+	}
 	return nil
 }

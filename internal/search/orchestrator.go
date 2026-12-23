@@ -40,12 +40,13 @@ type optimizeRun struct {
 	campaignID   string
 	evolvedRules []harness.VerifierRule
 
-	headroomUs    map[int]float64
-	headroomLines []string
-	staticPrefix  string
-	orchMode      string
-	execSession   *PrefixSession
-	planSession   *PrefixSession
+	headroomUs      map[int]float64
+	headroomLines   []string
+	hardwareSummary string
+	staticPrefix    string
+	orchMode        string
+	execSession     *PrefixSession
+	planSession     *PrefixSession
 
 	// Touched only by the goroutine that evaluates candidates.
 	triedCrossovers    map[string]bool

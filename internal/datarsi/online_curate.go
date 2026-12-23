@@ -98,25 +98,32 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			continue
 		}
 
-		// 1. Verified GAIN -> slow_fast_pairs + positive experience edge + helpful bullet.
+		// 1. Verified GAIN -> AdmitSlowFastPair (anti-poisoning gate) + positive edge + helpful bullet.
 		if v == "GAIN" && (t.SOLDelta >= cfg.MinSOLDelta || t.SpeedupPct >= cfg.MinSpeedupPct) {
 			pk := pairKey(t.BottleneckTag, t.BeforeSlice, t.AfterSlice, t.DiffHunk)
 			if !seenPair[pk] {
-				if _, err := db.SaveSlowFastPair(ctx, store.SlowFastPair{
-					CampaignID:    cfg.CampaignID,
-					BottleneckTag: t.BottleneckTag,
-					ArchTag:       t.ArchTag,
-					BeforeSlice:   t.BeforeSlice,
-					AfterSlice:    t.AfterSlice,
-					DiffHunk:      t.DiffHunk,
-					SOLDelta:      t.SOLDelta,
-					SpeedupPct:    t.SpeedupPct,
-					Verified:      true,
-				}); err != nil {
+				_, admitted, _, err := db.AdmitSlowFastPair(ctx, store.SlowFastPair{
+					CampaignID:        cfg.CampaignID,
+					BottleneckTag:     t.BottleneckTag,
+					ArchTag:           t.ArchTag,
+					BeforeSlice:       t.BeforeSlice,
+					AfterSlice:        t.AfterSlice,
+					DiffHunk:          t.DiffHunk,
+					SOLDelta:          t.SOLDelta,
+					SpeedupPct:        t.SpeedupPct,
+					Verified:          true,
+					MonotoneAllShapes: !t.IsAntiHackNegative,
+					AnomalyAudit:      false,
+				})
+				if err != nil {
 					return rep, err
 				}
-				seenPair[pk] = true
-				rep.PairsAdded++
+				if admitted {
+					seenPair[pk] = true
+					rep.PairsAdded++
+				} else {
+					rep.PairsSkipped++
+				}
 			} else {
 				rep.PairsSkipped++
 			}
@@ -148,7 +155,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			continue
 		}
 
-		// 2. Failures & regressions -> negative KOPE experience edge.
+		// 2. Failures & regressions -> negative KOPE experience edge + decoupled anti-strategy bullet.
 		outcome := "fail"
 		if v == "REGRESSION" || v == "REJECTED_T1" {
 			outcome = "loss"
@@ -169,6 +176,17 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			rep.EdgesAdded++
 		} else {
 			rep.EdgesSkipped++
+		}
+		isHardFault := v == "COMPILE_ERROR" || v == "SANITIZER_ERROR" || (v == "REJECTED_T0" && !strings.Contains(strings.ToLower(t.FailClass), "syntax"))
+		isClearRegression := (v == "REGRESSION" || v == "REJECTED_T1") && t.SpeedupPct <= -8.0
+		if isHardFault || isClearRegression {
+			archLabel := firstNonEmpty(t.ArchTag, "unknown-arch")
+			deltas = append(deltas, store.PlaybookDelta{
+				Action:  "add",
+				Scope:   cfg.Scope,
+				Section: "anti-strategy",
+				Content: fmt.Sprintf("Avoid [%s] %s/%s: %s (%+.1f%%)", archLabel, firstNonEmpty(t.Family, "opt"), firstNonEmpty(t.FailClass, v), v, t.SpeedupPct),
+			})
 		}
 	}
 

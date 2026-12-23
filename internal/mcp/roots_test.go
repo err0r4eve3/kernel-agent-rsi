@@ -19,36 +19,49 @@ func resultText(res map[string]any) string {
 // nonPathArgs lists string arguments that no tool opens as a file. Any other string argument is
 // treated as a path, so a new one fails the test until it is confined or listed here.
 var nonPathArgs = map[string]bool{
+	"arch":             true,
 	"backend":          true,
 	"candidate_stderr": true,
 	"case":             true,
+	"category":         true,
 	"check_stderr":     true,
 	"content":          true,
 	"control_stderr":   true,
+	"device_name":      true,
 	"domain":           true,
+	"episode_id":       true,
 	"family":           true,
 	"file_path":        true,
 	"hypothesis":       true,
 	"id":               true,
 	"id_a":             true,
 	"id_b":             true,
+	"key":              true,
 	"keyword":          true,
 	"kind":             true,
+	"method":           true,
 	"monitor":          true,
+	"notes":            true,
 	"oracle_version":   true,
 	"output":           true,
 	"parent_id":        true,
+	"profile_id":       true,
 	"profile_summary":  true,
 	"query":            true,
+	"raw_evidence":     true,
+	"scope":            true,
 	"slug":             true,
 	"source":           true,
 	"candidate_source": true,
+	"status":           true,
 	"stderr":           true,
 	"strategy":         true,
 	"summary":          true,
 	"symbol":           true,
 	"timing_mode":      true,
+	"unit":             true,
 	"verdict":          true,
+	"wave_mode":        true,
 }
 
 func isPathArg(arg string, schema any) bool {
@@ -156,6 +169,15 @@ func TestKBSearchDirAcceptsConfiguredKB(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"query": "FlashMLA", "dir": s.KBDir})
 	if res := s.callTool("kb_search", raw); res["isError"] != false {
 		t.Errorf("configured KB dir rejected: %v", res)
+	}
+	getRaw, _ := json.Marshal(map[string]any{"id": "flash-mla-split-kv-lse", "dir": s.KBDir})
+	if res := s.callTool("kb_get", getRaw); res["isError"] != false {
+		t.Errorf("kb_get with configured KB dir rejected: %v", res)
+	}
+	badDir := filepath.Join(t.TempDir(), "outside")
+	badRaw, _ := json.Marshal(map[string]any{"id": "flash-mla-split-kv-lse", "dir": badDir})
+	if res := s.callTool("kb_get", badRaw); res["isError"] != true {
+		t.Errorf("kb_get accepted outside dir: %v", res)
 	}
 }
 

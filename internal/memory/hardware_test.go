@@ -1,0 +1,314 @@
+package memory
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func openTestMemoryStore(t *testing.T) *Store {
+	t.Helper()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vc.Close() })
+	st, err := Open(filepath.Join(t.TempDir(), ".karsi-memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestHardwareFingerprintMatchAndStaleDrift(t *testing.T) {
+	st := openTestMemoryStore(t)
+	ep, err := st.AppendEpisode(EpisodeInput{
+		ID:      "ep-hw-1",
+		Kind:    "benchmark",
+		Summary: "Day-0 probe run on mock GPU",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp := EnvFingerprint{
+		Hardware: HardwareFingerprint{
+			Backend:    "maca",
+			Vendor:     "MetaX",
+			DeviceName: "Test-C600-Node",
+			Arch:       "xcore1500",
+			VRAMBytes:  64 * 1024 * 1024 * 1024,
+		},
+		Toolchain: ToolchainFingerprint{
+			DriverVersion:   "2.29.0",
+			Compiler:        "mxcc",
+			CompilerVersion: "3.1.0",
+			OffloadArch:     "xcore1500",
+		},
+	}
+
+	profID := CanonicalProfileID(fp)
+	if _, err := st.RecordHardwareMetric(profID, &fp, HardwareMetric{
+		Key:       "topology.num_cus",
+		Value:     104,
+		Unit:      "count",
+		Scope:     HardwareScopeHardware,
+		Method:    "microbench",
+		Status:    HardwareStatusVerified,
+		EpisodeID: ep.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordHardwareMetric(profID, &fp, HardwareMetric{
+		Key:       "ceiling.copy_bandwidth_gbps",
+		Value:     1480.5,
+		Unit:      "GB/s",
+		Scope:     HardwareScopeToolchain,
+		Method:    "microbench",
+		Status:    HardwareStatusVerified,
+		EpisodeID: ep.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordHardwareFinding(profID, &fp, HardwareFinding{
+		Category:  "compiler",
+		Summary:   "flag -fno-foo produces canonical identical MIR",
+		Scope:     HardwareScopeToolchain,
+		Status:    HardwareStatusVerified,
+		EpisodeID: ep.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact match keeps toolchain facts verified.
+	exact, ok, err := st.MatchHardwareProfile(fp)
+	if err != nil || !ok {
+		t.Fatalf("expected exact match, ok=%v err=%v", ok, err)
+	}
+	if exact.Metrics["ceiling.copy_bandwidth_gbps"].Status != HardwareStatusVerified {
+		t.Fatalf("exact match should keep verified status, got %s", exact.Metrics["ceiling.copy_bandwidth_gbps"].Status)
+	}
+	if exact.ArchSpec == nil || exact.ArchSpec.NumCUs == nil || *exact.ArchSpec.NumCUs != 104 {
+		t.Fatalf("expected synced ArchSpec.NumCUs=104, got %+v", exact.ArchSpec)
+	}
+
+	// Toolchain bump marks toolchain-scoped entries stale while keeping hardware-scoped verified.
+	drifted := fp
+	drifted.Toolchain.CompilerVersion = "3.2.0"
+	got, ok, err := st.MatchHardwareProfile(drifted)
+	if err != nil || !ok {
+		t.Fatalf("expected hardware drift match, ok=%v err=%v", ok, err)
+	}
+	if got.Metrics["topology.num_cus"].Status != HardwareStatusVerified {
+		t.Fatalf("hardware metric must remain verified, got %s", got.Metrics["topology.num_cus"].Status)
+	}
+	if got.Metrics["ceiling.copy_bandwidth_gbps"].Status != HardwareStatusStale {
+		t.Fatalf("toolchain metric must become stale, got %s", got.Metrics["ceiling.copy_bandwidth_gbps"].Status)
+	}
+	if len(got.Findings) != 1 || got.Findings[0].Status != HardwareStatusStale {
+		t.Fatalf("toolchain finding must become stale, got %+v", got.Findings)
+	}
+}
+
+func TestHardwareProvenanceGateAndOverwriteProtection(t *testing.T) {
+	st := openTestMemoryStore(t)
+	if _, err := st.RecordHardwareMetric("p1", nil, HardwareMetric{
+		Key:    "ceiling.copy_bandwidth_gbps",
+		Value:  900,
+		Status: HardwareStatusVerified,
+		Method: "microbench",
+	}); err == nil {
+		t.Fatal("expected verified metric without episode_id to be rejected")
+	}
+	if _, err := st.RecordHardwareMetric("p1", nil, HardwareMetric{
+		Key:       "ceiling.copy_bandwidth_gbps",
+		Value:     900,
+		Status:    HardwareStatusVerified,
+		Method:    "microbench",
+		EpisodeID: "does-not-exist",
+	}); err == nil {
+		t.Fatal("expected verified metric with unknown episode_id to be rejected")
+	}
+
+	// Datasheet seed is allowed without episode_id.
+	if _, err := st.RecordHardwareMetric("p1", nil, HardwareMetric{
+		Key:    "topology.warp_size",
+		Value:  64,
+		Status: HardwareStatusVerified,
+		Method: "datasheet",
+	}); err != nil {
+		t.Fatalf("datasheet verified metric should succeed: %v", err)
+	}
+	// Tentative write must not overwrite verified metric.
+	if _, err := st.RecordHardwareMetric("p1", nil, HardwareMetric{
+		Key:    "topology.warp_size",
+		Value:  32,
+		Status: HardwareStatusTentative,
+	}); err == nil {
+		t.Fatal("expected tentative write overwriting verified metric to fail")
+	}
+}
+
+func TestParseProbeOutputMergeArchSpecAndCompactSummary(t *testing.T) {
+	raw := strings.Join([]string{
+		"num_cus=96 warp_size=32 max_shared_mem_per_cu_bytes=65536",
+		"l1_latency_cycles=28 cycles",
+		"l2_latency_cycles=195 cycles",
+		"hbm_latency_cycles=420 cycles",
+		"copy_bandwidth_gbps=850.5 GB/s",
+		"finding: LDS > 32 KiB drops occupancy from 2 CTA to 1 CTA",
+	}, "\n")
+	metrics, findings := ParseProbeOutput(raw)
+	if len(metrics) != 7 {
+		t.Fatalf("expected 7 metrics, got %d: %+v", len(metrics), metrics)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+
+	p := HardwareProfile{
+		ID: "test-prof",
+		Fingerprint: EnvFingerprint{
+			Hardware: HardwareFingerprint{Backend: "rocm", DeviceName: "RX 7900 XTX", Arch: "gfx1100"},
+		},
+		Metrics: map[string]HardwareMetric{
+			"topology.num_cus":            {Key: "topology.num_cus", Value: 96, Unit: "count", Status: HardwareStatusVerified, Method: "microbench"},
+			"ceiling.copy_bandwidth_gbps": {Key: "ceiling.copy_bandwidth_gbps", Value: 850.5, Unit: "GB/s", Status: HardwareStatusVerified, Method: "microbench"},
+			"latency.l2_cycles":           {Key: "latency.l2_cycles", Value: 195, Unit: "cycles", Status: HardwareStatusStale, Method: "microbench"},
+			"ceiling.peak_gflops":         {Key: "ceiling.peak_gflops", Value: 999999, Unit: "GFLOPS", Status: HardwareStatusRefuted, Method: "manual"},
+		},
+		Findings: findings,
+	}
+	merged := p.MergeArchSpec(&verify.ArchSpec{Name: "custom", LaunchFloorUs: float64Ptr(12.0)})
+	if merged.NumCUs == nil || *merged.NumCUs != 96 {
+		t.Fatalf("expected merged NumCUs=96, got %+v", merged)
+	}
+	if merged.CopyBandwidthGBPS == nil || *merged.CopyBandwidthGBPS != 850.5 {
+		t.Fatalf("expected merged CopyBandwidthGBPS=850.5, got %+v", merged)
+	}
+	if merged.PeakGFLOPS != nil {
+		t.Fatalf("refuted metric must not merge into ArchSpec, got %+v", merged.PeakGFLOPS)
+	}
+	if merged.LaunchFloorUs == nil || *merged.LaunchFloorUs != 12.0 {
+		t.Fatalf("base ArchSpec LaunchFloorUs should be preserved, got %+v", merged.LaunchFloorUs)
+	}
+
+	sum := p.CompactSummary(240)
+	if len(sum) > 240 {
+		t.Fatalf("CompactSummary exceeded cap: %d > 240", len(sum))
+	}
+	if strings.Contains(sum, "999999") {
+		t.Fatalf("refuted metric leaked into CompactSummary: %s", sum)
+	}
+}
+
+func TestPublicHardwareSeedExportAndRecall(t *testing.T) {
+	st := openTestMemoryStore(t)
+	pubDir := filepath.Join("..", "..", "hardware", "profiles")
+	p, ok, err := st.GetHardwareProfile("rx7900xtx-gfx1100", pubDir)
+	if err != nil || !ok {
+		t.Fatalf("expected public seed rx7900xtx-gfx1100, ok=%v err=%v", ok, err)
+	}
+	if !p.Public || p.ArchSpec == nil || p.ArchSpec.NumCUs == nil || *p.ArchSpec.NumCUs != 96 {
+		t.Fatalf("unexpected public seed profile: %+v", p)
+	}
+
+	// Save a profile with a secret in free text and export it: secret scrubbed, numbers preserved.
+	fakeKey := "s" + "k-" + "1234567890abcdef1234567890"
+	saved, err := st.SaveHardwareProfile(HardwareProfile{
+		ID: "export-test",
+		Fingerprint: EnvFingerprint{
+			Hardware: HardwareFingerprint{Backend: "cuda", DeviceName: "TestGPU", Arch: "sm_90"},
+		},
+		Metrics: map[string]HardwareMetric{
+			"ceiling.copy_bandwidth_gbps": {
+				Key:    "ceiling.copy_bandwidth_gbps",
+				Value:  3000.25,
+				Unit:   "GB/s",
+				Scope:  HardwareScopeToolchain,
+				Method: "datasheet",
+				Status: HardwareStatusVerified,
+				Notes:  "measured with api_key=" + fakeKey,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Metrics["ceiling.copy_bandwidth_gbps"].Value != 3000.25 {
+		t.Fatalf("numeric hardware metric should remain unredacted")
+	}
+	outPath := filepath.Join(t.TempDir(), "exported.json")
+	if err := st.ExportHardwareProfile("export-test", outPath); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), fakeKey) {
+		t.Fatalf("secret leaked into exported profile: %s", string(data))
+	}
+	if !strings.Contains(string(data), "3000.25") {
+		t.Fatalf("real hardware number missing from exported profile: %s", string(data))
+	}
+
+	hits, err := st.Recall("TestGPU sm_90", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hits {
+		if h.Layer == "hardware" && h.ID == "export-test" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected hardware profile in Recall hits, got %+v", hits)
+	}
+}
+
+func TestMatchHardwareProfileExact(t *testing.T) {
+	st := openTestMemoryStore(t)
+	pubDir := filepath.Join("..", "..", "hardware", "profiles")
+
+	// 1. Public seed has RX 7900 XTX microarch details intact.
+	p, err := st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "RX 7900 XTX"},
+	}, pubDir)
+	if err != nil {
+		t.Fatalf("exact match failed: %v", err)
+	}
+	if p.ID != "rx7900xtx-gfx1100" {
+		t.Fatalf("got ID %q, want rx7900xtx-gfx1100", p.ID)
+	}
+	if got := p.Metrics["topology.vgpr_alloc_granule_wave32"].Value; got != 24 {
+		t.Fatalf("expected vgpr_alloc_granule_wave32=24, got %v", got)
+	}
+	if got := p.Metrics["matrix.accum_vgpr_multiplier_vs_rdna4"].Value; got != 2 {
+		t.Fatalf("expected accum_vgpr_multiplier_vs_rdna4=2, got %v", got)
+	}
+	if p.Metrics["ceiling.launch_floor_us"].Status != HardwareStatusStale {
+		t.Fatalf("expected toolchain metric marked stale on drifted arch-only match, got %q", p.Metrics["ceiling.launch_floor_us"].Status)
+	}
+
+	// 2. Wrong product on same arch (W7900 vs RX 7900 XTX) MUST fail loudly.
+	if _, err := st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "Radeon PRO W7900"},
+	}, pubDir); err == nil {
+		t.Fatalf("expected exact miss error for W7900 vs RX 7900 XTX")
+	}
+
+	// 3. Unknown arch MUST fail loudly and name available profiles.
+	_, err = st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "gfx942"},
+	}, pubDir)
+	if err == nil || !strings.Contains(err.Error(), "rx7900xtx-gfx1100") {
+		t.Fatalf("expected fail-loud error listing available profiles, got %v", err)
+	}
+}

@@ -23,6 +23,8 @@ type optimizeOptions struct {
 	model                   string
 	kbDir                   string
 	memRoot                 string
+	hardwareDir             string
+	hardwareProfile         string
 	adapterSpec             string
 	adapterCmdJSON          string
 	outDir                  string
@@ -101,6 +103,8 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.model, "llm-model", "", "LLM model name")
 	fs.StringVar(&o.kbDir, "kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	fs.StringVar(&o.memRoot, "memory-root", "", "optional memory store root (defaults to <rsi-state-dir>/memory; 'none' disables)")
+	fs.StringVar(&o.hardwareDir, "hardware-dir", "", "optional public hardware/profiles directory")
+	fs.StringVar(&o.hardwareProfile, "hardware-profile", "", "optional hardware profile ID to merge into ArchSpec and ImmutablePrefix")
 	fs.StringVar(&o.adapterSpec, "adapter-spec", "", "JSON spec path for adapter-cmd")
 	fs.StringVar(&o.adapterCmdJSON, "adapter-cmd", "", "optional JSON array custom adapter")
 	fs.StringVar(&o.outDir, "output-dir", "", "output directory")

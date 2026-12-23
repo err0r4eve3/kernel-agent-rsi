@@ -1,0 +1,31 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.triton.rocm-config-knobs",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": ["gfx1100"],
+    "wave_mode": "wave32",
+    "dsl": ["triton"],
+    "operators": ["gemm", "rmsnorm", "attention", "moe"],
+    "dtypes": ["fp16", "bf16", "fp32"],
+    "regimes": ["prefill", "decode", "memory_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Writing or autotuning @triton.jit kernels with AMD-specific knobs on ROCm gfx1100",
+    "when_broad": "ROCm Triton backend expects AMD WMMA hints inside triton.Config positional dict"
+  },
+  "index_summary": "Put AMD Triton knobs (matrix_instr_nonkdim=16, waves_per_eu, kpack) inside triton.Config's first dict; never use matrix_instr_nonkdim=32 on gfx1100.",
+  "payload": {
+    "symptom_or_when_to_use": "Autotuning Triton kernels on ROCm gfx1100 where matrix_instr_nonkdim passed as kwarg raises TypeError or gets silently ignored.",
+    "mechanism": "On ROCm Triton, matrix_instr_nonkdim, waves_per_eu, and kpack are read from the config mapping rather than top-level kwargs, and RDNA3 WMMA is fixed at MNK 16x16x16.",
+    "procedure_or_alternative": "Place {'matrix_instr_nonkdim': 16, 'waves_per_eu': 2} in the first positional dictionary of triton.Config. Use num_warps in {1,2,4,8} for general masked tiled loops, and test 16/32 only for exact power-of-2 unmasked single-shot row reductions.",
+    "memory_and_do_no_harm_contract": "Exclude CDNA-only knobs like xcd_swizzle and matrix_instr_nonkdim=32 on single-GCD gfx1100."
+  },
+  "provenance": {
+    "source_ref": "kb/triton-rocm-rdna3-tuning.md"
+  }
+}

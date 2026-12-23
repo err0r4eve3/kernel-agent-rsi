@@ -32,6 +32,7 @@ var cliSubcmdSpecs = []subcmdSpec{
 	{TopCmd: "lint", File: "cmd_check.go", Funcs: []string{"cmdLint"}},
 	{TopCmd: "diag", File: "cmd_check.go", Funcs: []string{"cmdDiag"}},
 	{TopCmd: "memory", File: "cmd_memory.go", Funcs: []string{"cmdMemory", "memoryEpisodeCmd", "memoryAnalysisCmd"}},
+	{TopCmd: "hw", File: "cmd_hw.go", Funcs: []string{"cmdHW"}},
 	{TopCmd: "bench", File: "cmd_bench.go", Funcs: []string{"cmdBench"}},
 	{TopCmd: "queue", File: "cmd_queue_rsi.go", Funcs: []string{"cmdQueue"}},
 	{TopCmd: "rsi", File: "cmd_queue_rsi.go", Funcs: []string{"cmdRSI"}},
@@ -318,10 +319,10 @@ func cmdDiag(args []string) error {
 		"cmd_check.go":  df,
 	})
 	want := map[string]bool{
-		"usage() memory omits \"rewind-import\"":                false,
-		"cmd_memory.go usage: memory omits \"rewind-import\"":   false,
-		"usage() diag omits \"ir\"":                             false,
-		"cmd_check.go usage: diag omits \"ir\"":                 false,
+		"usage() memory omits \"rewind-import\"":              false,
+		"cmd_memory.go usage: memory omits \"rewind-import\"": false,
+		"usage() diag omits \"ir\"":                           false,
+		"cmd_check.go usage: diag omits \"ir\"":               false,
 	}
 	for _, iss := range issues {
 		if _, ok := want[iss.String()]; ok {

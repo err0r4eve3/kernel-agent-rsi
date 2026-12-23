@@ -3,7 +3,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
@@ -206,9 +208,14 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 
 func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	var args struct {
-		Query string `json:"query"`
-		Dir   string `json:"dir"`
-		Limit int    `json:"limit"`
+		Query           string   `json:"query"`
+		Dir             string   `json:"dir"`
+		Limit           int      `json:"limit"`
+		Arch            string   `json:"arch"`
+		WaveMode        string   `json:"wave_mode"`
+		ExcludeBackends []string `json:"exclude_backends"`
+		PreferBackends  []string `json:"prefer_backends"`
+		IndexOnly       bool     `json:"index_only"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -224,7 +231,47 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	return wrapToolResult(map[string]any{"hits": st.Search(args.Query, args.Limit)}, false)
+	hits := st.SearchWithOptions(args.Query, kb.SearchOptions{
+		Limit:           args.Limit,
+		ExcludeBackends: args.ExcludeBackends,
+		PreferBackends:  args.PreferBackends,
+		RequireArch:     args.Arch,
+		RequireWaveMode: args.WaveMode,
+	})
+	resp := map[string]any{"hits": hits}
+	if args.IndexOnly {
+		resp["index_catalog"] = kb.FormatIndexCatalog(hits, 4096)
+	}
+	return wrapToolResult(resp, false)
+}
+
+func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
+	var args struct {
+		ID  string `json:"id"`
+		Dir string `json:"dir"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	dir := kb.DiscoverDir(s.KBDir)
+	if args.Dir != "" && args.Dir != dir {
+		if err := s.confine(&args.Dir); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		dir = args.Dir
+	}
+	if strings.TrimSpace(args.ID) == "" {
+		return wrapToolResult(map[string]any{"error": "id is required"}, true)
+	}
+	st, err := kb.Load(dir)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	card, ok := st.Get(args.ID)
+	if !ok {
+		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card not found: %s", args.ID)}, true)
+	}
+	return wrapToolResult(map[string]any{"found": true, "card": card}, false)
 }
 
 func (s *Server) toolContextPack(argsRaw json.RawMessage) map[string]any {

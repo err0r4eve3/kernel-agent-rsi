@@ -36,6 +36,7 @@ type Config struct {
 	Portfolio            *PortfolioView
 	Directive            *Directive
 	ProfileSummary       string
+	HardwareSummary      string
 	ResourceDiffSummary  string
 	NumericalDiagSummary string
 	DiagnosticQuestion   string
@@ -51,6 +52,12 @@ type Config struct {
 	SkipBaselineProfile bool
 	// ToolLoopMode switches the brief from rigid JSON single-variable edits to advisory native tool-loop guidance.
 	ToolLoopMode bool
+	// Optional KB isolation & lazy-loading index options.
+	ExcludeBackends   []string
+	PreferBackends    []string
+	RequireArch       string
+	RequireWaveMode   string
+	UseKBIndexCatalog bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -125,6 +132,17 @@ func Build(cfg Config) (Report, error) {
 			cfg.Portfolio.BaselineTotalUs, cfg.Portfolio.BestSingleTotalUs, cfg.Portfolio.PortfolioTotalUs, cfg.Portfolio.PortfolioSpeedup))
 		if len(cfg.Portfolio.LaggingCases) > 0 {
 			sb.WriteString(fmt.Sprintf("- lagging_cases: %v\n", cfg.Portfolio.LaggingCases))
+		}
+		coreSections = append(coreSections, sb.String())
+	}
+
+	if cfg.HardwareSummary != "" {
+		var sb strings.Builder
+		sb.WriteString("## Hardware Knowledge Base\n")
+		for _, ln := range strings.Split(strings.TrimSpace(cfg.HardwareSummary), "\n") {
+			if strings.TrimSpace(ln) != "" {
+				sb.WriteString(oneLine(ln, 400) + "\n")
+			}
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -245,12 +263,25 @@ func Build(cfg Config) (Report, error) {
 	}
 
 	if cfg.KBStore != nil && !cfg.SkipKB && searchQuery != "" {
-		if hits := cfg.KBStore.Search(searchQuery, 4); len(hits) > 0 {
+		hits := cfg.KBStore.SearchWithOptions(searchQuery, kb.SearchOptions{
+			Limit:           4,
+			MaxSnippetRunes: 1400,
+			ExcludeBackends: cfg.ExcludeBackends,
+			PreferBackends:  cfg.PreferBackends,
+			RequireArch:     cfg.RequireArch,
+			RequireWaveMode: cfg.RequireWaveMode,
+		})
+		if len(hits) > 0 {
 			rep.KBHits = len(hits)
 			var sb strings.Builder
-			sb.WriteString("## Reference Patterns (KB)\n")
-			for _, h := range hits {
-				sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 1400)))
+			if cfg.UseKBIndexCatalog {
+				sb.WriteString("## Reference Patterns (KB Index — call `kb_get(id)` for full untruncated card)\n")
+				sb.WriteString(kb.FormatIndexCatalog(hits, 900) + "\n")
+			} else {
+				sb.WriteString("## Reference Patterns (KB)\n")
+				for _, h := range hits {
+					sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 1400)))
+				}
 			}
 			optionalSections = append(optionalSections, sb.String())
 		}
@@ -373,16 +404,21 @@ func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile stri
 
 // ImmutablePrefixOptions configures BuildImmutablePrefixWithOptions.
 type ImmutablePrefixOptions struct {
-	ArchSpecSummary string
-	BaselineProfile string
-	KBQuery         string
-	HeadroomLines   []string
-	ExcludeBackends []string
-	PreferBackends  []string
-	MaxBytes        int
-	MaxKBHits       int
-	MaxSnippetRunes int
-	ToolLoopMode    bool
+	ArchSpecSummary        string
+	HardwareProfileSummary string
+	BaselineProfile        string
+	KBQuery                string
+	HeadroomLines          []string
+	ExcludeBackends        []string
+	PreferBackends         []string
+	RequireArch            string
+	RequireWaveMode        string
+	// UseKBIndexCatalog lists cards that do not fit as single index lines instead of cutting them.
+	UseKBIndexCatalog bool
+	MaxBytes          int
+	MaxKBHits         int
+	MaxSnippetRunes   int
+	ToolLoopMode      bool
 }
 
 // BuildImmutablePrefixWithOptions builds the immutable prefix with backend filtering and full KB snippets.
@@ -415,6 +451,23 @@ func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOpti
 	if as := strings.TrimSpace(opts.ArchSpecSummary); as != "" {
 		sb.WriteString("\n## Target ArchSpec (constant)\n")
 		sb.WriteString("- " + oneLine(as, 400) + "\n")
+	}
+	if hw := strings.TrimSpace(opts.HardwareProfileSummary); hw != "" {
+		sb.WriteString("\n## Hardware Knowledge Base (Verified)\n")
+		for _, ln := range strings.Split(hw, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			line := oneLine(ln, 400) + "\n"
+			if !strings.HasPrefix(line, "- ") {
+				line = "- " + line
+			}
+			if sb.Len()+len(line) > maxBytes {
+				break
+			}
+			sb.WriteString(line)
+		}
 	}
 	if len(opts.HeadroomLines) > 0 {
 		sb.WriteString("\n## Analytical Headroom (constant)\n")
@@ -456,14 +509,24 @@ func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOpti
 			MaxSnippetRunes: maxSnippet,
 			ExcludeBackends: opts.ExcludeBackends,
 			PreferBackends:  opts.PreferBackends,
+			RequireArch:     opts.RequireArch,
+			RequireWaveMode: opts.RequireWaveMode,
 		})
 		if len(hits) > 0 {
 			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
-			for _, h := range hits {
+			for i, h := range hits {
 				line := fmt.Sprintf("- %s (%s):\n%s\n", h.ID, h.Backend, h.Snippet)
 				if sb.Len()+len(line) > maxBytes {
 					rem := maxBytes - sb.Len()
-					if rem > 200 {
+					if opts.UseKBIndexCatalog {
+						// Cards that do not fit become index lines the model can expand with kb_get.
+						const head = "Index (call `kb_get(id)` for the full card):\n"
+						if rem > len(head)+64 {
+							if cat := kb.FormatIndexCatalog(hits[i:], rem-len(head)-1); cat != "" {
+								sb.WriteString(head + cat + "\n")
+							}
+						}
+					} else if rem > 200 {
 						sb.WriteString(truncateUTF8(line, rem-4) + "...\n")
 					}
 					break

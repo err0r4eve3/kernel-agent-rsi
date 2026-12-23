@@ -142,3 +142,56 @@ func TestBuildImmutablePrefixWithOptionsFiltersBackends(t *testing.T) {
 		t.Fatalf("expected full triton-conv card in prefix:\n%s", prefix)
 	}
 }
+
+func TestBuildImmutablePrefixInjectsHardwareKnowledgeBaseAndCapsBytes(t *testing.T) {
+	prefix := BuildImmutablePrefixWithOptions(nil, ImmutablePrefixOptions{
+		ArchSpecSummary:        "rx7900xtx-gfx1100",
+		HardwareProfileSummary: "- profile: `rx7900xtx-gfx1100`\n- ceiling.copy_bandwidth_gbps: 960 GB/s (datasheet)\n- latency.l2_cycles: 195 cycles (microbench)",
+		MaxBytes:               1400,
+	})
+	if !strings.Contains(prefix, "## Hardware Knowledge Base (Verified)") {
+		t.Fatalf("missing hardware KB section:\n%s", prefix)
+	}
+	if !strings.Contains(prefix, "960 GB/s") || !strings.Contains(prefix, "195 cycles") {
+		t.Fatalf("missing hardware metrics in prefix:\n%s", prefix)
+	}
+	if len(prefix) > 1400 {
+		t.Fatalf("immutable prefix exceeded maxBytes: %d", len(prefix))
+	}
+	rep, err := Build(Config{
+		HardwareSummary: "- ceiling.copy_bandwidth_gbps: 960 GB/s",
+		Directive:       &Directive{ParentID: "root", Family: "tiling"},
+		MaxBytes:        1200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rep.Markdown, "## Hardware Knowledge Base") {
+		t.Fatalf("missing hardware section in brief:\n%s", rep.Markdown)
+	}
+}
+
+func TestImmutablePrefixListsCardsThatDoNotFitAsIndexLines(t *testing.T) {
+	kbDir := t.TempDir()
+	for _, id := range []string{"triton-a", "triton-b"} {
+		body := "---\nid: " + id + "\nbackend: triton\ntags: [conv1d]\n---\n# " + id + "\n" + strings.Repeat("conv1d detail ", 90)
+		if err := os.WriteFile(filepath.Join(kbDir, id+".md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kbs, err := kb.Load(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ImmutablePrefixOptions{KBQuery: "conv1d", ToolLoopMode: true, UseKBIndexCatalog: true, MaxBytes: 2400}
+	prefix := BuildImmutablePrefixWithOptions(kbs, opts)
+	if len(prefix) > opts.MaxBytes {
+		t.Fatalf("prefix is %d bytes, limit %d", len(prefix), opts.MaxBytes)
+	}
+	if !strings.Contains(prefix, "conv1d detail conv1d detail") {
+		t.Fatalf("the first card must stay in full:\n%s", prefix)
+	}
+	if !strings.Contains(prefix, "kb_get(id)") || strings.Count(prefix, "- [triton-") != 1 {
+		t.Fatalf("the second card must become one index line:\n%s", prefix)
+	}
+}

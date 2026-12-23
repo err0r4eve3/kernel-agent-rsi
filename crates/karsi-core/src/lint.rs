@@ -1117,7 +1117,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             severity: Severity::Warning,
                             line: *lineno,
                             message: format!(
-                                "triton-high-warps-warning: num_warps={nw} is high and may cause cross-warp overhead or driver instability on ROCm/RDNA3; prefer num_warps <= 8 with tiled loops"
+                                "triton-high-warps-warning: num_warps={nw} may cause cross-warp overhead or instability in masked tiled loops on ROCm/RDNA3 (prefer num_warps <= 8 for masked tiled loops; 16/32 is only recommended for unmasked power-of-2 single-shot row reductions)"
                             ),
                             excerpt: excerpt_of(orig),
                         });

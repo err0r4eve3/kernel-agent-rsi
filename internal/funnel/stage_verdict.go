@@ -49,10 +49,16 @@ func (s *screenRun) judge() (Aggregate, error) {
 	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
 	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
-	// Adaptive T2 top-up: run extra pairs up to max(PairedProcs, 8) when either the huge-gain
-	// fast path was inconclusive, or a majority-GAIN candidate hit NOISY/INCONCLUSIVE under jitter.
-	shouldTopUp := (s.fastPathHuge && (agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY")) ||
-		(agg.HasGain && !agg.HasBad && !agg.HasRegression && agg.GainPct > 0 && (agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE") && s.effectiveProcs < 8)
+	nUncertain := countUncertainVerdicts(vres.Verdicts)
+	// Adaptive T2 top-up: run extra pairs up to max(PairedProcs, 8) selectively on INCONCLUSIVE/NOISY
+	// subset cases when either (a) the initial window did not pass due to NOISY/INCONCLUSIVE without a
+	// clear regression, or (b) on a multi-shape fast-path window (>=6 cases) half or more of the shapes
+	// remain INCONCLUSIVE/NOISY so a single lucky shape cannot promote before majority convergence.
+	majorityUncertainMulti := s.fastPathHuge && len(cfg.Cases) >= 6 && len(vres.Verdicts) > 0 && nUncertain*2 >= len(vres.Verdicts)
+	canSalvage := !agg.HasBad && !agg.HasRegression && agg.GainPct > -0.5 && (!agg.Pass() || majorityUncertainMulti)
+	shouldTopUp := canSalvage && s.effectiveProcs < 8 && nUncertain > 0 &&
+		((s.fastPathHuge && (majorityUncertainMulti || agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY")) ||
+			(agg.HasGain && agg.GainPct > 0 && (agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE")))
 	if shouldTopUp {
 		vres, agg, err = s.topUpT2(opts, vres, agg)
 		if err != nil {
@@ -63,7 +69,49 @@ func (s *screenRun) judge() (Aggregate, error) {
 	return agg, nil
 }
 
-// topUpT2 runs extra pairs up to max(PairedProcs, 8) when the huge-gain fast path was inconclusive.
+func countUncertainVerdicts(verdicts []verify.VerdictResult) int {
+	n := 0
+	for _, v := range verdicts {
+		if v.Verdict == "INCONCLUSIVE" || v.Verdict == "NOISY" {
+			n++
+		}
+	}
+	return n
+}
+
+func verdictCaseInt(raw any) (int, bool) {
+	switch c := raw.(type) {
+	case int:
+		return c, true
+	case int64:
+		return int(c), true
+	case float64:
+		return int(c), true
+	default:
+		return 0, false
+	}
+}
+
+func uncertainTopUpCases(allCases []int, verdicts []verify.VerdictResult) []int {
+	if len(allCases) <= 1 || len(verdicts) == 0 {
+		return allCases
+	}
+	var subset []int
+	seen := make(map[int]bool, len(verdicts))
+	for _, v := range verdicts {
+		cid, ok := verdictCaseInt(v.Case)
+		if ok && (v.Verdict == "INCONCLUSIVE" || v.Verdict == "NOISY") && !seen[cid] {
+			seen[cid] = true
+			subset = append(subset, cid)
+		}
+	}
+	if len(subset) == 0 {
+		return allCases
+	}
+	return subset
+}
+
+// topUpT2 runs extra pairs up to max(PairedProcs, 8) selectively on undecided cases.
 func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate) (verify.VerdictResponse, Aggregate, error) {
 	cfg, rep := &s.cfg, &s.rep
 	effectiveProcs := s.effectiveProcs
@@ -74,23 +122,24 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	if targetProcs <= effectiveProcs {
 		return vres, agg, nil
 	}
+	subsetCases := uncertainTopUpCases(cfg.Cases, vres.Verdicts)
 	extraProcs := targetProcs - effectiveProcs
 	extraSched := BalancedOrderOffset(extraProcs, len(s.schedule))
 	rep.PromotionStats.T2ProcsSaved = 0
 	rep.PromotionStats.T2ProcsExecuted += len(extraSched)
 	rep.PromotionStats.T2AdaptiveEscalated = true
-	if err := s.timeExtra(extraSched); err != nil {
+	if err := s.timeExtraSubset(extraSched, subsetCases); err != nil {
 		return vres, agg, err
 	}
 	s.schedule = append(s.schedule, extraSched...)
 	s.buildRows()
 	rep.T2Rows = s.rows
-	// Account for the additional look when topping up from the AdaptiveT2 fast path.
+	// Account only for the additional second-look comparisons actually re-measured.
 	topUpOpts := opts
 	if topUpOpts.FWERComparisons <= 0 {
-		topUpOpts.FWERComparisons = 2
+		topUpOpts.FWERComparisons = max(2, 1+len(subsetCases))
 	} else {
-		topUpOpts.FWERComparisons *= 2
+		topUpOpts.FWERComparisons += len(subsetCases)
 	}
 	s.usedOpts = topUpOpts
 	vres, err := cfg.Verifier.Verdict(s.rows, topUpOpts)
@@ -190,9 +239,9 @@ func rowCrossSlotClockDrift(row map[string]any) (minClk, maxClk float64, drifted
 }
 
 // applyOrderBiasGuard downgrades GAIN/REGRESSION to NOISY when AB pairs and BA pairs
-// show opposing average reductions exceeding floorPct.
+// show opposing average reductions exceeding floorPct (active from >=3 pairs = 6 runs, 1 AB + 2 BA).
 func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorPct float64) {
-	if len(schedule) < 8 || floorPct <= 0 {
+	if len(schedule) < 6 || floorPct <= 0 {
 		return
 	}
 	// Classify each pair by whether control ran first (AB: 0,1) or candidate ran first (BA: 1,0).
@@ -206,7 +255,7 @@ func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorP
 		if v.Verdict != "GAIN" && v.Verdict != "REGRESSION" {
 			continue
 		}
-		if len(v.PairReductionsPct) < 4 || len(v.PairReductionsPct) > len(pairIsAB) {
+		if len(v.PairReductionsPct) < 3 || len(v.PairReductionsPct) > len(pairIsAB) {
 			continue
 		}
 		var abSum, baSum float64
@@ -220,7 +269,7 @@ func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorP
 				baN++
 			}
 		}
-		if abN < 2 || baN < 2 {
+		if abN < 1 || baN < 1 {
 			continue
 		}
 		abMean := abSum / float64(abN)
@@ -234,13 +283,28 @@ func applyOrderBiasGuard(verdicts []verify.VerdictResult, schedule []int, floorP
 
 // timeExtra appends more timing runs to every case.
 func (s *screenRun) timeExtra(schedule []int) error {
+	return s.timeExtraSubset(schedule, s.cfg.Cases)
+}
+
+// timeExtraSubset appends more timing runs selectively to targetCases.
+func (s *screenRun) timeExtraSubset(schedule []int, targetCases []int) error {
+	if len(targetCases) == 0 {
+		return nil
+	}
 	if s.residentT2 {
-		return s.timeResidentMultiCase(schedule)
+		return s.timeResidentMultiCase(schedule, targetCases)
 	}
 	if s.multiT2 {
-		return s.timeMultiCase(schedule)
+		return s.timeMultiCase(schedule, targetCases)
+	}
+	want := make(map[int]bool, len(targetCases))
+	for _, cid := range targetCases {
+		want[cid] = true
 	}
 	for _, p := range s.paired {
+		if !want[p.caseID] {
+			continue
+		}
 		if err := s.timeCase(p, schedule); err != nil {
 			return err
 		}

@@ -71,6 +71,68 @@ def module_has_triton_jit(mod_or_path) -> bool:
     return any(ln.lstrip().startswith("@triton.") for ln in src.splitlines())
 
 
+def fast_native_signature(cache_dir: str, fallback_sha: str, file_hash_cache: dict | None = None) -> str:
+    """Compute live native kernel signature from (.hsaco, .cubin, .amdgcn) in cache_dir,
+    caching per-file SHA256 strictly by (path, mtime_ns, size).
+
+    Unlike caching by source_sha256 alone, stat-keyed caching:
+    - captures newly compiled per-case specialization binaries on subsequent shapes, and
+    - immediately detects on-disk binary tampering between preflight and timing slots.
+    """
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return fallback_sha
+    files = []
+    for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
+        files.extend(glob.glob(os.path.join(cache_dir, "**", ext), recursive=True))
+    if not files:
+        return fallback_sha
+    hashes = []
+    for p in sorted(files):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        fkey = (p, st.st_mtime_ns, st.st_size)
+        digest = file_hash_cache.get(fkey) if file_hash_cache is not None else None
+        if digest is None:
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            if file_hash_cache is not None:
+                file_hash_cache[fkey] = digest
+        hashes.append(digest)
+    if not hashes:
+        return fallback_sha
+    sig_doc = json.dumps({"kernels": sorted(hashes)}, sort_keys=True)
+    return hashlib.sha256(sig_doc.encode()).hexdigest()
+
+
+class ResidentCaseCache:
+    """Tracks preflight-verified (src_sha, case, seed) entries and evicts poisoned inputs on mutation."""
+
+    def __init__(self):
+        self.verified: dict[tuple[str, int, int], tuple[str, dict, dict]] = {}
+        self.meta: dict[tuple[str, int], dict] = {}
+        self.file_hashes: dict[tuple[str, int, int], str] = {}
+
+    def get_verified(self, src_sha: str, case: int, seed: int):
+        return self.verified.get((src_sha, case, seed))
+
+    def put_verified(self, src_sha: str, case: int, seed: int, oracle_path: str, sa: dict, sb: dict, meta: dict):
+        self.verified[(src_sha, case, seed)] = (oracle_path, sa, sb)
+        self.meta[(src_sha, case)] = dict(meta or {})
+
+    def get_meta(self, src_sha: str, case: int) -> dict:
+        return dict(self.meta.get((src_sha, case)) or {})
+
+    def evict_on_mutation(self, src_sha: str, case: int, seed: int, data_cache: dict, replay_cache: dict, replay_offset: int):
+        self.verified.pop((src_sha, case, seed), None)
+        data_cache.pop((case, seed), None)
+        replay_cache.pop((case, seed + replay_offset), None)
+
+
 def extract_triton_compile_metadata(mod, cache_dir: str = "") -> dict:
     """Extract max n_regs, n_spills, and shared_bytes from live Triton JIT caches and TRITON_CACHE_DIR."""
     max_regs = None
@@ -190,18 +252,22 @@ def compare_tensors(name, got, want, atol, rtol):
     int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
     is_want_int = want.dtype in int_dtypes
     is_got_int = got.dtype in int_dtypes
+    dev = got.device if got.is_cuda else torch.device("cpu")
     if is_want_bool or is_got_bool:
         if not (is_want_bool and is_got_bool):
             return f"dtype_mismatch: {name} boolean output kind mismatch: got {got.dtype}, expected {want.dtype}"
-        if not bool(torch.equal(got.detach().cpu(), want.detach().cpu())):
-            bad = got.detach().cpu() != want.detach().cpu()
-            return f"{name}: {int(bad.sum())}/{bad.numel()} boolean elements mismatch"
+        g_b = got.detach().to(device=dev)
+        w_b = want.detach().to(device=dev)
+        bad = g_b != w_b
+        bad_cnt = int(bad.sum().item())
+        if bad_cnt > 0:
+            return f"{name}: {bad_cnt}/{bad.numel()} boolean elements mismatch"
         return None
     if is_want_int or is_got_int:
         if not (is_want_int and is_got_int):
             return f"dtype_mismatch: {name} integer output kind mismatch: got {got.dtype}, expected {want.dtype}"
-        g_i64 = got.detach().cpu().to(torch.int64)
-        w_i64 = want.detach().cpu().to(torch.int64)
+        g_i64 = got.detach().to(device=dev, dtype=torch.int64)
+        w_i64 = want.detach().to(device=dev, dtype=torch.int64)
         want_signed = torch.iinfo(want.dtype).min < 0
         got_signed = torch.iinfo(got.dtype).min < 0
         if want_signed != got_signed:
@@ -209,8 +275,9 @@ def compare_tensors(name, got, want, atol, rtol):
             if bool((signed_t < 0).any().item()):
                 return f"dtype_mismatch: {name} negative signed integer cannot equal unsigned integer"
         bad = g_i64 != w_i64
-        if bool(bad.any().item()):
-            return f"{name}: {int(bad.sum())}/{bad.numel()} integer elements mismatch"
+        bad_cnt = int(bad.sum().item())
+        if bad_cnt > 0:
+            return f"{name}: {bad_cnt}/{bad.numel()} integer elements mismatch"
         return None
     # Reference-locked floating-point tolerance: a candidate returning bf16/fp16 when reference
     # is fp32/fp64 is rejected rather than widening tolerance to 1e-2.
@@ -236,18 +303,21 @@ def compare_tensors(name, got, want, atol, rtol):
         eff_rtol = min(float(rtol), ref_tol[want.dtype][1]) if want.dtype in (torch.float32, torch.float64) else float(rtol)
     else:
         eff_atol, eff_rtol = float(atol), float(rtol)
-    g = got.detach().float().cpu()
-    w = want.float().cpu()
+    g = got.detach().to(device=dev, dtype=torch.float32)
+    w = want.detach().to(device=dev, dtype=torch.float32)
     if not bool(torch.isfinite(g).all().item()):
         return f"{name}: non-finite output detected (NaN/Inf)"
     diff = (g - w).abs()
     bad = diff > (eff_atol + eff_rtol * w.abs())
-    if bool(bad.any().item()):
-        idx = int(torch.nonzero(bad.flatten())[0])
+    bad_cnt = int(bad.sum().item())
+    if bad_cnt > 0:
+        idx = int(torch.nonzero(bad.flatten())[0].item())
         mx = float(diff.max().item())
+        gv = float(g.flatten()[idx].item())
+        wv = float(w.flatten()[idx].item())
         return (
-            f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
-            f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}"
+            f"{name}: {bad_cnt}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
+            f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
         )
     return None
 
@@ -304,6 +374,86 @@ def classify_oom_exc(exc: BaseException, side: str) -> tuple[bool, str, str]:
     return False, "faulted", msg
 
 
+def _is_bit_exact_within_topk_tie_permutation(got_ids, want_ids, want_weights) -> bool:
+    """Return True iff every row mismatch between got_ids and want_ids [R, K] is a duplicate-free
+    permutation of the exact same top-K expert set whose reference want_weights are bit-for-bit equal.
+
+    PyTorch GPU aten::topk gathers top-K candidates and sorts them with an unstable 8-element BitonicSort
+    on values without index tie-breaking (e.g. reversing [87, 109] -> [109, 87] when two fp32 inputs are
+    bit-identical 0x3fdc70ba). Any boundary expert change, duplicate ID, or swap across distinct reference
+    weights returns False so strict integer checking fails closed.
+    """
+    import torch
+
+    if got_ids.ndim != 2 or got_ids.shape != want_ids.shape or want_weights.shape != want_ids.shape:
+        return False
+    dev = want_ids.device
+    g = got_ids.detach().to(device=dev, dtype=want_ids.dtype)
+    w = want_ids.detach()
+    bad_rows = torch.nonzero((g != w).any(dim=-1)).flatten()
+    if bad_rows.numel() == 0 or bad_rows.numel() > 16:
+        return False
+    ww = want_weights.detach().to(device="cpu", dtype=torch.float32)
+    g_cpu = g[bad_rows].to("cpu").tolist()
+    w_cpu = w[bad_rows].to("cpu").tolist()
+    ww_cpu = ww[bad_rows.to("cpu")].tolist()
+    k_len = want_ids.shape[1]
+    for g_row, w_row, ww_row in zip(g_cpu, w_cpu, ww_cpu):
+        if len(set(g_row)) != k_len or set(g_row) != set(w_row):
+            return False
+        id_to_ref_w = {eid: rw for eid, rw in zip(w_row, ww_row)}
+        for k_idx in range(k_len):
+            if g_row[k_idx] != w_row[k_idx]:
+                # Require exact IEEE-754 float32 equality in reference weights (zero atol slack).
+                if id_to_ref_w[g_row[k_idx]] != ww_row[k_idx]:
+                    return False
+    return True
+
+
+def compare_output_list(prefix: str, got_list, want_list, atol: float, rtol: float) -> list[str]:
+    """Compare all outputs of one call; keeps boundary/set integer equality strict while canonicalizing
+    unstable GPU aten::topk bitonic permutations on bit-identical reference ties and diagnosing 1-ULP flips."""
+    import torch
+
+    int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.bool)
+    per_out_err = []
+    passing_floats = []
+    for i in range(len(want_list)):
+        w = want_list[i]
+        g = got_list[i]
+        err = compare_tensors(f"{prefix}.out{i}", g, w, atol, rtol)
+        per_out_err.append((i, err, g, w))
+        if err is None and w.dtype not in int_dtypes:
+            passing_floats.append(w)
+
+    errors = []
+    for i, err, g, w in per_out_err:
+        if err is None:
+            continue
+        if passing_floats and w.dtype in int_dtypes and "integer elements mismatch" in err:
+            try:
+                tail = err.split(": ", 1)[1]
+                frac = tail.split(" ", 1)[0]
+                k_str, n_str = frac.split("/", 1)
+                k_bad, n_tot = int(k_str), int(n_str)
+            except Exception:
+                k_bad, n_tot = 0, 0
+            if 0 < k_bad <= max(8, n_tot // 50):
+                if any(
+                    fw.shape == w.shape and _is_bit_exact_within_topk_tie_permutation(g, w, fw)
+                    for fw in passing_floats
+                ):
+                    continue
+                err += (
+                    " [near-tie top-k index flip: weights matched within tolerance while sparse integer IDs flipped — "
+                    "nonlinear exp/softmax rounding or non-unique tie-breaking altered expert selection; "
+                    "fix: select group-max and top-k monotonically on raw pre-exp fp32 logits with lowest-index tie-break, "
+                    "then compute fp32 softmax weights]"
+                )
+        errors.append(err)
+    return errors
+
+
 def make_runner(mod, init_kw):
     if hasattr(mod, "Model"):
         m = mod.Model(**init_kw).eval()
@@ -327,6 +477,20 @@ def _corner_specs_for_operator(op_name: str, device: str):
                 torch.manual_seed(20261224)
                 return {"gating_output": torch.randn(t, e, dtype=torch.float32, device=device)}
             corners.append((label, init_kw, _mk, ("aten::_softmax", "aten::softmax", "aten::topk")))
+
+        def _mk_near_tie():
+            torch.manual_seed(20261230)
+            x = torch.randn(64, 128, dtype=torch.float32, device=device)
+            # Inject tight fp32 boundary gaps (~8-32 ULPs) that remain strictly ordered in fp32
+            # while catching broken bf16/fp16 downcasts or corrupted top-k masking.
+            vals, idx = torch.topk(x, k=9, dim=-1)
+            for r in range(64):
+                v7 = vals[r, 7]
+                delta = torch.ldexp(torch.tensor(1.0, dtype=torch.float32, device=device), torch.tensor(-19 + (r % 3), device=device))
+                x[r, idx[r, 8]] = v7 - delta * (1.0 + 0.25 * (r % 4))
+            return {"gating_output": x}
+
+        corners.append(("near_tie_fp32_n128", {"top_k": 8}, _mk_near_tie, ("aten::_softmax", "aten::softmax", "aten::topk")))
     elif op_name == "causal_conv1d":
         for label, act, c, l in [
             ("mid_L32_silu", "silu", 64, 32),
@@ -430,12 +594,9 @@ def run_corner_checks(prob: dict, mod, device: str = "cuda") -> tuple[bool, str]
                     got = [t.detach().clone() for t in as_tuple(cand_fn(**inp_cand))]
             if len(got) != len(want):
                 return False, f"corner_check[{op_name}:{label}]: returned {len(got)} outputs, expected {len(want)}"
-            for i in range(len(want)):
-                # Special handling for moe_topk_gating_softmax ties: compare sorted weights and valid probability sum,
-                # plus exact IDs when topk weights are well-separated.
-                err = compare_tensors(f"corner[{label}].out{i}", got[i], want[i], atol, rtol)
-                if err is not None:
-                    return False, f"corner_check[{op_name}:{label}]: {err}"
+            errs = compare_output_list(f"corner[{label}]", got, want, atol, rtol)
+            if errs:
+                return False, f"corner_check[{op_name}:{label}]: {' | '.join(errs)}"
         except Exception as exc:
             return False, f"corner_check[{op_name}:{label}] raised {type(exc).__name__}: {exc}"
     return True, ""
@@ -592,10 +753,16 @@ def main(argv=None):
             pass
         return lambda: flush_buf.zero_()
 
-    def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold"):
-        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
-        wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
-        _, _, inputs_warm, _ = build_inputs(prob, case, seed + wup_offset)
+    def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold", cached_io=None, cached_replay=None, cached_warm=None):
+        if cached_io is not None:
+            _, init_kw, inputs_a, inputs_b = cached_io
+        else:
+            _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
+        if cached_warm is not None:
+            inputs_warm = cached_warm
+        else:
+            wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
+            _, _, inputs_warm, _ = build_inputs(prob, case, seed + wup_offset)
         fn = make_runner(mod, init_kw)
         clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(samples)]
@@ -606,13 +773,15 @@ def main(argv=None):
             for _ in range(3):
                 fn(**inputs_warm)
             _SYNC()
-            del inputs_warm
+            if cached_warm is None:
+                del inputs_warm
+            dispatch_us = []
             for s, (e0, e1) in enumerate(event_pairs):
                 inp = inputs_a if s % 2 == 0 else inputs_b
                 if clear_fn is not None:
-                    # Enqueue L2 cache clear WITHOUT inner host _SYNC() so CPU Python dispatch
-                    # runs concurrently with the L2 clear on the CUDA stream — matching
-                    # atrex_bench/eval/performance.py 1-for-1 for pure GPU kernel latency!
+                    # Enqueue L2 cache clear and all sample event pairs continuously without inner
+                    # host _EV_SYNC(), then _SYNC() once after the loop — matching
+                    # atrex_bench/eval/performance.py 1-for-1 and eliminating WDDM/dxg queue-drain jitter.
                     clear_fn()
                 elif hasattr(torch.cuda, "_sleep"):
                     torch.cuda._sleep(200_000)
@@ -621,25 +790,27 @@ def main(argv=None):
                 fn(**inp)
                 _RECORD(e1)
                 t_host1 = time.perf_counter()
-                _EV_SYNC(e1)
+                dispatch_us.append((t_host1 - t_host0) * 1e6)
+            _SYNC()
+            for s, (e0, e1) in enumerate(event_pairs):
                 g_us = float(_ELAPSED(e0, e1)) * 1000.0
                 gpu_times.append(g_us)
-                wall_times.append(g_us + (t_host1 - t_host0) * 1e6)
+                wall_times.append(g_us + dispatch_us[s])
 
             # Untimed post-benchmark replay check with fresh offset seed (inside same timing process).
-            rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
-            _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
-            rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+            if cached_replay is not None:
+                rep_inputs, want_rep = cached_replay
+            else:
+                rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+                _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+                rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+                want_rep = [t.detach() for t in as_tuple(rep_ref(**rep_inputs))]
             got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
             _SYNC()
-            want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
             if len(got_rep) != len(want_rep):
                 rep_errs.append(f"case{case}[replay]: returned {len(got_rep)} outputs, expected {len(want_rep)}")
             else:
-                for i in range(len(want_rep)):
-                    e = compare_tensors(f"case{case}.out{i}[replay]", got_rep[i], want_rep[i], prob["atol"], prob["rtol"])
-                    if e:
-                        rep_errs.append(e)
+                rep_errs.extend(compare_output_list(f"case{case}[replay]", got_rep, want_rep, prob["atol"], prob["rtol"]))
         wall_med = float(statistics.median(wall_times)) if wall_times else 0.0
         return gpu_times, rep_errs, wall_med
 
@@ -708,11 +879,8 @@ def main(argv=None):
         if len(outs_a) != n_out or len(outs_b) != n_out:
             errors.append(f"returned {len(outs_a)}/{len(outs_b)} outputs, expected {n_out}")
         else:
-            for i in range(n_out):
-                for tag, outs in (("A", outs_a), ("B", outs_b)):
-                    e = compare_tensors(f"case{case}.out{i}[{tag}]", outs[i], ref[tag][i], prob["atol"], prob["rtol"])
-                    if e:
-                        errors.append(e)
+            for tag, outs in (("A", outs_a), ("B", outs_b)):
+                errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
         if oracle_path and len(outs_a) == n_out:
             e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
             eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
@@ -855,13 +1023,31 @@ def main(argv=None):
         real_stdout = sys.stdout
         data_cache = {}
         ref_cache = {}
+        replay_cache = {}
         mod_cache = {}
         corner_cache = {}
+        res_cache = ResidentCaseCache()
         flush_buf = [None, 0]
         oracle_dir = os.path.join("/tmp", "karsi-off-resident-oracle")
         ref_disk_dir = os.path.join("/tmp", "karsi-off-ref-cache", os.path.basename(args.problem_dir))
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
+
+        def get_replay_case(case, seed):
+            rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+            key = (case, rep_seed)
+            if key not in replay_cache:
+                _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+                rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+                with torch.no_grad():
+                    want_rep = [t.detach().clone() for t in as_tuple(rep_ref(**rep_inputs))]
+                    _SYNC()
+                # Bound replay GPU memory to 24 entries so 37-shape huge operators never OOM 24GB VRAM.
+                if len(replay_cache) >= 24:
+                    oldest = next(iter(replay_cache))
+                    del replay_cache[oldest]
+                replay_cache[key] = (rep_inputs, want_rep, {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)})
+            return replay_cache[key]
 
         def get_case(case, seed):
             key = (case, seed)
@@ -973,114 +1159,134 @@ def main(argv=None):
                     corner_cache[src_sha] = run_corner_checks(prob, mod, DEVICE)
                 c_ok, c_err = corner_cache[src_sha]
 
-                (_, init_kw, ia, ib), ref = get_case(case, seed)
-                sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
-                sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
-                out_layouts = prob.get("meta", {}).get("output_layouts") or ()
-                errors = []
-                try:
-                    fn = make_runner(mod, init_kw)
-                    with torch.no_grad():
-                        raw_a = as_tuple(fn(**ia))
-                        _SYNC()
-                        integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts)
-                        if integ_a:
-                            errors.append(f"case{case}[A]: {integ_a}")
-                        oa = [t.clone() for t in raw_a]
-                        del raw_a
-                        raw_b = as_tuple(fn(**ib))
-                        _SYNC()
-                        integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts)
-                        if integ_b:
-                            errors.append(f"case{case}[B]: {integ_b}")
-                        ob = [t.clone() for t in raw_b]
-                        del raw_b
-                except Exception as exc:
-                    is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
-                    if is_oom:
+                case_io, ref = get_case(case, seed)
+                (_, init_kw, ia, ib) = case_io
+                cached_ver = res_cache.get_verified(src_sha, case, seed)
+                if cached_ver is not None:
+                    # Fast timing path for already-preflighted (src_sha, case, seed): skips redundant A/B check
+                    # and 16K-float JSON disk rewrite while preserving live stat-checked native_signature,
+                    # per-(src_sha, case) compile metadata, input-mutation checksum guards, and post_bench_replay!
+                    oracle_path, saved_sa, saved_sb = cached_ver
+                    meta = res_cache.get_meta(src_sha, case)
+                else:
+                    sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
+                    sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
+                    out_layouts = prob.get("meta", {}).get("output_layouts") or ()
+                    errors = []
+                    try:
+                        fn = make_runner(mod, init_kw)
+                        with torch.no_grad():
+                            raw_a = as_tuple(fn(**ia))
+                            _SYNC()
+                            integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts)
+                            if integ_a:
+                                errors.append(f"case{case}[A]: {integ_a}")
+                            oa = [t.clone() for t in raw_a]
+                            del raw_a
+                            raw_b = as_tuple(fn(**ib))
+                            _SYNC()
+                            integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts)
+                            if integ_b:
+                                errors.append(f"case{case}[B]: {integ_b}")
+                            ob = [t.clone() for t in raw_b]
+                            del raw_b
+                    except Exception as exc:
+                        is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
+                        if is_oom:
+                            return {
+                                "source_sha256": src_sha,
+                                "correct": False,
+                                "compile_ok": True,
+                                "check_stderr": oom_msg[:4000],
+                                "oom_kind": "candidate_oom",
+                                "error_stage": "candidate_oom",
+                                "cache_dir": cache_dir,
+                            }
+                        return {
+                            "source_sha256": src_sha,
+                            "correct": False,
+                            "compile_ok": False,
+                            "compile_stderr": traceback.format_exc()[-4000:],
+                            "error_stage": "compile",
+                            "cache_dir": cache_dir,
+                        }
+
+                    meta = extract_triton_compile_metadata(mod, cache_dir)
+                    mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
+                    if mut:
+                        errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
+                    n_out = len(ref["A"])
+                    if len(oa) != n_out or len(ob) != n_out:
+                        errors.append(f"returned {len(oa)}/{len(ob)} outputs, expected {n_out}")
+                    else:
+                        for tag, outs in (("A", oa), ("B", ob)):
+                            errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
+                    oracle_path = ""
+                    if len(oa) == n_out:
+                        e_s, g_s = sample_oracle_pair(ref["A"][0], oa[0])
+                        eb_s, gb_s = sample_oracle_pair(ref["B"][0], ob[0])
+                        oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                        with open(oracle_path, "w") as f:
+                            json.dump(
+                                {
+                                    "expected": e_s,
+                                    "output": g_s,
+                                    "expected_b": eb_s,
+                                    "output_b": gb_s,
+                                    "mutated_input": bool(mut),
+                                    "config": ORACLE_CONFIG,
+                                },
+                                f,
+                            )
+                    if errors:
                         return {
                             "source_sha256": src_sha,
                             "correct": False,
                             "compile_ok": True,
-                            "check_stderr": oom_msg[:4000],
-                            "oom_kind": "candidate_oom",
-                            "error_stage": "candidate_oom",
+                            "corner_checks_passed": c_ok,
+                            "corner_error": c_err,
+                            "check_stderr": " | ".join(errors)[:4000],
+                            "error_stage": "check",
                             "cache_dir": cache_dir,
+                            "oracle_out_path": oracle_path,
+                            **meta,
                         }
-                    return {
-                        "source_sha256": src_sha,
-                        "correct": False,
-                        "compile_ok": False,
-                        "compile_stderr": traceback.format_exc()[-4000:],
-                        "error_stage": "compile",
-                        "cache_dir": cache_dir,
-                    }
-
-                meta = extract_triton_compile_metadata(mod, cache_dir)
-                mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
-                if mut:
-                    errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
-                n_out = len(ref["A"])
-                if len(oa) != n_out or len(ob) != n_out:
-                    errors.append(f"returned {len(oa)}/{len(ob)} outputs, expected {n_out}")
-                else:
-                    for i in range(n_out):
-                        for tag, outs in (("A", oa), ("B", outs_b if False else ob)):
-                            e = compare_tensors(f"case{case}.out{i}[{tag}]", outs[i], ref[tag][i], prob["atol"], prob["rtol"])
-                            if e:
-                                errors.append(e)
-                oracle_path = ""
-                if len(oa) == n_out:
-                    e_s, g_s = sample_oracle_pair(ref["A"][0], oa[0])
-                    eb_s, gb_s = sample_oracle_pair(ref["B"][0], ob[0])
-                    oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
-                    with open(oracle_path, "w") as f:
-                        json.dump(
-                            {
-                                "expected": e_s,
-                                "output": g_s,
-                                "expected_b": eb_s,
-                                "output_b": gb_s,
-                                "mutated_input": bool(mut),
-                                "config": ORACLE_CONFIG,
-                            },
-                            f,
-                        )
-                if errors:
-                    return {
-                        "source_sha256": src_sha,
-                        "correct": False,
-                        "compile_ok": True,
-                        "corner_checks_passed": c_ok,
-                        "corner_error": c_err,
-                        "check_stderr": " | ".join(errors)[:4000],
-                        "error_stage": "check",
-                        "cache_dir": cache_dir,
-                        "oracle_out_path": oracle_path,
-                        **meta,
-                    }
-                if not c_ok:
-                    return {
-                        "source_sha256": src_sha,
-                        "correct": False,
-                        "compile_ok": True,
-                        "corner_checks_passed": False,
-                        "corner_error": c_err,
-                        "check_stderr": c_err[:4000],
-                        "error_stage": "corner_check",
-                        "cache_dir": cache_dir,
-                        "oracle_out_path": oracle_path,
-                        **meta,
-                    }
+                    if not c_ok:
+                        return {
+                            "source_sha256": src_sha,
+                            "correct": False,
+                            "compile_ok": True,
+                            "corner_checks_passed": False,
+                            "corner_error": c_err,
+                            "check_stderr": c_err[:4000],
+                            "error_stage": "corner_check",
+                            "cache_dir": cache_dir,
+                            "oracle_out_path": oracle_path,
+                            **meta,
+                        }
+                    saved_sa, saved_sb = sa, sb
+                    res_cache.put_verified(src_sha, case, seed, oracle_path, saved_sa, saved_sb, meta)
 
                 need = max(flush_bytes // 4, 1)
                 if flush_buf[0] is None or flush_buf[1] != need:
                     flush_buf[0] = torch.empty(need, dtype=torch.float32, device=DEVICE)
                     flush_buf[1] = need
-                times, rep_errs, wall_med = _bench_one(prob, mod, case, seed, samples, flush_buf[0], timing_mode)
-                bins = kernel_binaries()
-                sig_doc = json.dumps({"kernels": sorted(h for _, h in bins)}, sort_keys=True)
-                sig = hashlib.sha256(sig_doc.encode()).hexdigest() if bins else src_sha
+                rep_in, rep_want, rep_chk = get_replay_case(case, seed)
+                times, rep_errs, wall_med = _bench_one(
+                    prob, mod, case, seed, samples, flush_buf[0], timing_mode,
+                    cached_io=case_io, cached_replay=(rep_in, rep_want),
+                )
+                mut_after = (
+                    [k for k in saved_sa if checksum(ia[k]) != saved_sa[k]]
+                    + [k for k in saved_sb if checksum(ib[k]) != saved_sb[k]]
+                    + [k for k in rep_chk if checksum(rep_in[k]) != rep_chk[k]]
+                )
+                if mut_after:
+                    # Evict poisoned cached inputs immediately so subsequent slots rebuild clean tensors.
+                    rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+                    res_cache.evict_on_mutation(src_sha, case, seed, data_cache, replay_cache, rep_off)
+                    rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(mut_after))}")
+                sig = fast_native_signature(cache_dir, src_sha, res_cache.file_hashes)
                 med = float(statistics.median(times))
                 res = {
                     "source_sha256": src_sha,

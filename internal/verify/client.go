@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -628,18 +629,68 @@ type LeakReport struct {
 // --- Profiler IPC types (karsi-profile/v1) ---
 
 type ArchSpec struct {
-	Name                   string   `json:"name,omitempty"`
-	NumCUs                 *uint64  `json:"num_cus,omitempty"`
-	WarpSize               *uint64  `json:"warp_size,omitempty"`
-	MaxThreadsPerCU        *uint64  `json:"max_threads_per_cu,omitempty"`
-	MaxRegsPerCU           *uint64  `json:"max_regs_per_cu,omitempty"`
+	Name                          string   `json:"name,omitempty"`
+	NumCUs                        *uint64  `json:"num_cus,omitempty"`
+	WarpSize                      *uint64  `json:"warp_size,omitempty"`
+	MaxThreadsPerCU               *uint64  `json:"max_threads_per_cu,omitempty"`
+	MaxRegsPerCU                  *uint64  `json:"max_regs_per_cu,omitempty"`
 	MaxSharedMemPerCUBytes        *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
 	MaxSharedMemPerWorkgroupBytes *uint64  `json:"max_shared_mem_per_workgroup_bytes,omitempty"`
+	L2CacheBytes                  *uint64  `json:"l2_cache_bytes,omitempty"`
 	RegAllocGranularity           *uint64  `json:"reg_alloc_granularity,omitempty"`
 	MaxBlocksPerCU                *uint64  `json:"max_blocks_per_cu,omitempty"`
-	PeakGFLOPS             *float64 `json:"peak_gflops,omitempty"`
-	CopyBandwidthGBPS      *float64 `json:"copy_bandwidth_gbps,omitempty"`
-	LaunchFloorUs          *float64 `json:"launch_floor_us,omitempty"`
+	PeakGFLOPS                    *float64 `json:"peak_gflops,omitempty"`
+	CopyBandwidthGBPS             *float64 `json:"copy_bandwidth_gbps,omitempty"`
+	LaunchFloorUs                 *float64 `json:"launch_floor_us,omitempty"`
+}
+
+func hasCUDAArchToken(low string) bool {
+	for _, tok := range strings.FieldsFunc(low, func(r rune) bool { return r == '-' || r == '_' || r == '/' }) {
+		if len(tok) >= 3 && strings.HasPrefix(tok, "sm") && tok[2] >= '0' && tok[2] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// InferBackendFromArch maps a hardware arch tag (e.g. "sm_89", "nvidia-l4-sm89", "gfx1100", "maca-c600") to a canonical backend name.
+func InferBackendFromArch(archName string) string {
+	low := strings.ToLower(strings.TrimSpace(archName))
+	switch {
+	case low == "":
+		return ""
+	case strings.HasPrefix(low, "sm_") || strings.Contains(low, "-sm_") || strings.HasPrefix(low, "cuda") || strings.HasPrefix(low, "nvidia") || hasCUDAArchToken(low):
+		return "cuda"
+	case strings.HasPrefix(low, "gfx") || strings.Contains(low, "-gfx") || strings.HasPrefix(low, "rocm") || strings.HasPrefix(low, "hip"):
+		return "rocm"
+	case strings.HasPrefix(low, "maca") || strings.Contains(low, "c600") || strings.Contains(low, "c500") || strings.Contains(low, "metax"):
+		return "maca"
+	default:
+		return ""
+	}
+}
+
+// PolicyWithArch returns a shallow copy of pol enriched with TargetBackend and TargetWarpSize from arch when unset.
+func PolicyWithArch(pol *PreflightPolicy, arch *ArchSpec) *PreflightPolicy {
+	if arch == nil {
+		return pol
+	}
+	backend := InferBackendFromArch(arch.Name)
+	if backend == "" && arch.WarpSize == nil {
+		return pol
+	}
+	var cp PreflightPolicy
+	if pol != nil {
+		cp = *pol
+	}
+	if cp.TargetBackend == "" && backend != "" {
+		cp.TargetBackend = backend
+	}
+	if cp.TargetWarpSize == nil && arch.WarpSize != nil && *arch.WarpSize > 0 {
+		w := *arch.WarpSize
+		cp.TargetWarpSize = &w
+	}
+	return &cp
 }
 
 type StallSample struct {

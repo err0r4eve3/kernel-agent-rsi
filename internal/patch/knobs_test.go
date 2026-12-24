@@ -34,18 +34,25 @@ func TestDiscoverKnobsTritonAndEvolveBlock(t *testing.T) {
 BLOCK_OUTSIDE = 16
 # EVOLVE-BLOCK-START
 BLOCK_TOK = 32
+TILE_N: int = 512  # typed constant
 def run(x):
+    group_size = 1
+    BLOCK_LOCAL = 64
     k[(1,)](x, num_warps=4, num_stages=2)
 # EVOLVE-BLOCK-END
 `
 	knobs := DiscoverKnobs(src)
-	if len(knobs) != 3 {
-		t.Fatalf("expected 3 knobs inside EVOLVE-BLOCK, got %d: %+v", len(knobs), knobs)
+	if len(knobs) != 4 {
+		t.Fatalf("expected 4 knobs inside EVOLVE-BLOCK, got %d: %+v", len(knobs), knobs)
 	}
-	names := []string{knobs[0].Name, knobs[1].Name, knobs[2].Name}
-	want := []string{"num_warps", "num_stages", "BLOCK_TOK"}
+	names := []string{knobs[0].Name, knobs[1].Name, knobs[2].Name, knobs[3].Name}
+	want := []string{"num_warps", "num_stages", "BLOCK_TOK", "TILE_N"}
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("names=%v want=%v", names, want)
+	}
+	out, n, err := ApplyParamOverrides(src, map[string]string{"TILE_N": "1024"})
+	if err != nil || n != 1 || !strings.Contains(out, "TILE_N: int = 1024  # typed constant") {
+		t.Fatalf("ApplyParamOverrides typed constant failed: n=%d err=%v out=%s", n, err, out)
 	}
 }
 

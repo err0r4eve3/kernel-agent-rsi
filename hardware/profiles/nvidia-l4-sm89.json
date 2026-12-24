@@ -26,6 +26,7 @@
     "max_regs_per_cu": 65536,
     "max_shared_mem_per_cu_bytes": 102400,
     "max_shared_mem_per_workgroup_bytes": 101376,
+    "l2_cache_bytes": 50331648,
     "reg_alloc_granularity": 8,
     "max_blocks_per_cu": 24,
     "peak_gflops": 121000.0,

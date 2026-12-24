@@ -733,3 +733,47 @@ func TestCampaignServerDirectedQuickDualTrackHintsAndArchIsolatedRelatedEpisodes
 		t.Fatalf("expected consecutive campaign_next with unchanged evidence to throttle <hint>, got: %v", b2)
 	}
 }
+
+func TestCampaignExportCLIRequiresConfirmed(t *testing.T) {
+	f := newCampaignFixture(t)
+	base := f.write("base.c", kernelSource(100, ""))
+	fast := f.write("fast.c", kernelSource(40, ""))
+
+	var started search.CampaignNextView
+	if err := f.try(&started, "start", "--campaign", "exp-cli", "--baseline", base, "--adapter-spec", f.spec, "--config", f.cfg); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	outPath := filepath.Join(f.dir, "exported.c")
+	if err := f.try(nil, "export", "--campaign", "exp-cli", "--out", outPath); err == nil {
+		t.Fatalf("expected campaign export CLI to reject unconfirmed active campaign")
+	}
+
+	var sub search.SubmissionReply
+	if err := f.try(&sub, "submit", "--campaign", "exp-cli", "--source", fast, "--parent", "root", "--purpose", "score", "--note", "60pct faster"); err != nil {
+		t.Fatalf("submit --source/--note aliases: %v", err)
+	}
+	var waited search.SubmissionReply
+	if err := f.try(&waited, "result", "--campaign", "exp-cli", "--submission", sub.ID, "--wait"); err != nil {
+		t.Fatalf("result --wait alias: %v", err)
+	}
+
+	var fin search.CampaignReport
+	if err := f.try(&fin, "finish", "--campaign", "exp-cli"); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if fin.Champion == nil || fin.Champion.Verdict != "CONFIRMED" {
+		t.Fatalf("expected CONFIRMED champion, got %+v", fin)
+	}
+
+	var exp search.CampaignExportReply
+	if err := f.try(&exp, "export", "--campaign", "exp-cli", "--out", outPath); err != nil {
+		t.Fatalf("export CONFIRMED campaign: %v", err)
+	}
+	if exp.Verdict != "CONFIRMED" {
+		t.Fatalf("expected CONFIRMED export reply, got %+v", exp)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil || !strings.Contains(string(got), "latency_us = 40") {
+		t.Fatalf("expected exported winner source on disk, err=%v got=%s", err, string(got))
+	}
+}

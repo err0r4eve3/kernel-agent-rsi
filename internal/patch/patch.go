@@ -257,7 +257,7 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 		}
 
 		// Python/Triton inline marker: `BLOCK_TOK = 16  # KARSI_PARAM:BLOCK_TOK` or `# KARSI_PARAM:KEY <val>`.
-		rePyMarkerAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*#[ \t]*KARSI_PARAM:` + qk + `\b[^\r\n]*)(\r?)$`)
+		rePyMarkerAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_.\[\] \t|]*[ \t]*)?=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*#[ \t]*KARSI_PARAM:` + qk + `\b[^\r\n]*)(\r?)$`)
 		if replaced == 0 && rePyMarkerAssign.MatchString(cur) {
 			cur = rePyMarkerAssign.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++
@@ -274,8 +274,8 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 			})
 		}
 
-		// Python/Triton constant assignment: `BLOCK_TOK = 32` (with optional trailing comment).
-		rePyAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*(?:#[^\r\n]*)?)(\r?)$`)
+		// Python/Triton constant assignment: `BLOCK_TOK = 32` or `BLOCK_TOK: int = 32` (with optional trailing comment).
+		rePyAssign := regexp.MustCompile(`(?m)^([ \t]*` + qk + `[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_.\[\] \t|]*[ \t]*)?=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*(?:#[^\r\n]*)?)(\r?)$`)
 		if replaced == 0 && rePyAssign.MatchString(cur) {
 			cur = rePyAssign.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++

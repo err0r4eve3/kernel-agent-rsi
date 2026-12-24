@@ -58,6 +58,7 @@ type Submission struct {
 	WorkerJob    string `json:"worker_job,omitempty"`
 	Retryable    bool   `json:"retryable,omitempty"`
 	ZeroGPUT0    bool   `json:"zero_gpu_t0,omitempty"`
+	QuotaExempt  bool   `json:"quota_exempt,omitempty"`
 	GPUMillis    int64  `json:"gpu_ms"`
 	ResultJSON   string `json:"-"`
 	Reason       string `json:"reason,omitempty"`
@@ -93,7 +94,7 @@ type SubmissionOutcome struct {
 }
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, gpu_ms, result_json, reason,
+	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
 const submissionColsLegacyV5 = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
@@ -102,12 +103,13 @@ const submissionColsLegacyV5 = `id, campaign_id, seq, dedup_key, attempt, purpos
 
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
-	var retryable, zeroGPUT0 int
+	var retryable, zeroGPUT0, quotaExempt int
 	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
-		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.GPUMillis, &s.ResultJSON, &s.Reason,
 		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
 	s.Retryable = retryable == 1
 	s.ZeroGPUT0 = zeroGPUT0 == 1
+	s.QuotaExempt = quotaExempt == 1
 	return s, err
 }
 
@@ -165,13 +167,16 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 				WHEN purpose = 'score'
 				 AND state NOT IN ('infra', 'void')
 				 AND zero_gpu_t0 = 0
-				 AND EXISTS (
-					SELECT 1 FROM campaign_submissions p
-					WHERE p.campaign_id = campaign_submissions.campaign_id
-					  AND p.source_sha256 = campaign_submissions.source_sha256
-					  AND p.purpose IN ('quick', 'ablate')
-					  AND p.state NOT IN ('infra', 'void')
-					  AND p.zero_gpu_t0 = 0
+				 AND (
+					quota_exempt = 1
+					OR EXISTS (
+						SELECT 1 FROM campaign_submissions p
+						WHERE p.campaign_id = campaign_submissions.campaign_id
+						  AND p.source_sha256 = campaign_submissions.source_sha256
+						  AND p.purpose IN ('quick', 'ablate')
+						  AND p.state NOT IN ('infra', 'void')
+						  AND p.zero_gpu_t0 = 0
+					)
 				 ) THEN 1
 				ELSE 0
 			END), 0),
@@ -272,7 +277,7 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			if err != nil {
 				return err
 			}
-			freeSameHashScore := s.Purpose == "score" && hasChargedQuickOrAblateForHash(ctx, conn, s.CampaignID, s.SourceSHA256)
+			freeSameHashScore := s.Purpose == "score" && (s.QuotaExempt || hasChargedQuickOrAblateForHash(ctx, conn, s.CampaignID, s.SourceSHA256))
 			if !freeSameHashScore && c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
 				return fmt.Errorf("%w: %d of %d submissions used", ErrBudgetExhausted, u.Submissions, *c.MaxSubmissions)
 			}
@@ -288,12 +293,16 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 		s.State = SubmissionQueued
 		s.CreatedAt = nowUTC()
 		s.ResultJSON = "{}"
+		quotaExemptInt := 0
+		if s.QuotaExempt {
+			quotaExemptInt = 1
+		}
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
-				source_sha256, source_ext, family, hypothesis, cases_json, state, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				source_sha256, source_ext, family, hypothesis, cases_json, state, quota_exempt, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.ID, s.CampaignID, s.Seq, s.DedupKey, s.Attempt, s.Purpose, s.ParentID, s.ParentSHA256,
-			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, s.CasesJSON, s.State, s.CreatedAt)
+			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, s.CasesJSON, s.State, quotaExemptInt, s.CreatedAt)
 		out, created = s, err == nil
 		return err
 	})

@@ -359,6 +359,12 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			fail(cid, mr.ErrorStage, msg)
 			continue
 		}
+		if mr.OracleOutPath != "" && r.cfg.Verifier != nil {
+			if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, mr.OracleOutPath, nil); oerr == nil && !oa.Passed {
+				fail(cid, "oracle", strings.Join(oa.Reasons, "; ")+" (hint: keep intermediate activations/products in float32 — e.g. use tl.sigmoid/tl.math.exp and cast to bf16/fp16 only once at final store)")
+				continue
+			}
+		}
 		correct++
 		rc := caseReceipt{ID: cid, Correct: true}
 		effUs := mr.MedianUs

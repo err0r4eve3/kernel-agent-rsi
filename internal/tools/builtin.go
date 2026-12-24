@@ -280,7 +280,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			}
 			switch args.Domain {
 			case "kernel":
-				return cfg.Verifier.LintKernel(args.Content, cfg.Policy)
+				return cfg.Verifier.LintKernel(args.Content, verify.PolicyWithArch(cfg.Policy, cfg.ArchSpec))
 			case "memory":
 				return cfg.Verifier.LintMemory(args.Content, verify.MemoryLintConfig{})
 			case "ledger":

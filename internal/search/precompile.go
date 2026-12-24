@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const maxParallelCompiles = 4
@@ -41,7 +42,7 @@ func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 		}
 		seen[src] = true
 		if !t.cfg.SkipT0 {
-			if rep, err := t.cfg.Verifier.LintKernel(src, t.cfg.Policy); err != nil || !rep.Passed {
+			if rep, err := t.cfg.Verifier.LintKernel(src, verify.PolicyWithArch(t.cfg.Policy, t.cfg.ArchSpec)); err != nil || !rep.Passed {
 				continue // an unlinted source must not reach the compiler
 			}
 		}

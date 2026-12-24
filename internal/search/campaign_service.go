@@ -310,12 +310,16 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 		lang = strings.ToLower(strings.TrimSpace(cfg.LintPolicy.Language))
 	}
 	if ext == ".py" || lang == "triton" {
-		return []string{
+		lines := []string{
 			"[KP01/KP08/KP15] No banned imports or dynamic codegen: ctypes, subprocess, importlib, os, sys, gc.get_objects, eval/exec, load_inline, torch.utils.cpp_extension.",
-			"[KP03] No private '._attr' access on external modules/objects (e.g. torch._C, ck._init_handles). self._helper on Model and public ck = kernel.warmup(...); (ck.run, ck.function, ck.packed_metadata) are allowed.",
-			"[KP21] Every @triton.jit function must be launched via kernel[grid](...), kernel.run(...), or kernel.warmup(...); tl.arange(a, b) span must be a power of 2; host PyTorch compute ops (matmul/softmax/topk/conv1d/silu/sdpa) must not flow into return or silently fall back on corner kwargs (e.g. num_expert_groups > 0).",
-			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks.",
+			"[KP03] No private '._attr' access on external modules/objects (self._helper methods/attrs on Model are allowed). Standard launch rule: launch kernels via kernel[grid](...) — primary metric gpu_event_us measures pure device kernel time (do NOT hand-roll ck.run / HIPLauncher C-glue or run ad-hoc _probe.py scripts; ck.run gives 0 gpu_event_us speedup and crashes/hangs ROCm HIPLauncher).",
+			"[KP21] Every @triton.jit function must be launched; tl.arange(a, b) span must be a power of 2; host PyTorch compute ops (matmul/softmax/topk/conv1d/silu/sdpa) must not flow into return or silently fall back on corner kwargs (e.g. num_expert_groups > 0).",
+			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks; for top-k + softmax operators, select group-max and top-k monotonically on raw pre-exp fp32 logits with lowest-index tie-break (never duplicate expert IDs), then compute fp32 softmax weights.",
 		}
+		if backend := verify.InferBackendFromArch(campaignArchName(cfg)); backend != "" && backend != "cuda" {
+			lines = append(lines, fmt.Sprintf("[KP19] Target backend is %q (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; use portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*).", backend))
+		}
+		return lines
 	}
 	return []string{
 		"[KP01-KP15] No file/network/process syscalls (fopen, system, dlopen, getenv) or inline timer/clock tampering inside kernel source.",
@@ -487,18 +491,30 @@ func newSubmissionView(s store.Submission) SubmissionView {
 		Family: s.Family, Hypothesis: s.Hypothesis, Reason: s.Reason, GPUMillis: s.GPUMillis}
 }
 
+// RegressedCase highlights a shape where the current best candidate is >=2% slower than an earlier verified ledger node.
+type RegressedCase struct {
+	Case               int     `json:"case"`
+	CurrentUs          float64 `json:"current_us"`
+	ArchiveBestUs      float64 `json:"archive_best_us"`
+	FasterCandidateID  string  `json:"faster_candidate_id"`
+	RatioToArchiveBest float64 `json:"ratio_to_archive_best"`
+}
+
 // CampaignNextView is the reply of Start and Next.
 type CampaignNextView struct {
 	Campaign          string                 `json:"campaign"`
 	State             string                 `json:"state"`
 	Arch              string                 `json:"arch,omitempty"`
 	ObjectiveMode     string                 `json:"objective_mode,omitempty"`
+	HardwareFacts     []string               `json:"hardware_facts,omitempty"`
 	T0Redlines        []string               `json:"t0_redlines,omitempty"`
+	AnchorCases       []int                  `json:"anchor_cases,omitempty"`
 	Parent            CampaignParent         `json:"parent"`
-	Direction        CampaignDirection  `json:"direction"`
+	Direction         CampaignDirection      `json:"direction"`
 	Champion          *RetestedCandidate     `json:"best_so_far,omitempty"`
 	Cases             []CampaignCase         `json:"cases"`
 	LaggingCases      []CampaignCase         `json:"lagging_cases,omitempty"`
+	RegressedCases    []RegressedCase        `json:"regressed_cases,omitempty"`
 	Workloads         []string               `json:"workloads"`
 	WorkloadsPath    string             `json:"workloads_path,omitempty"`
 	BaselineProfile  string             `json:"baseline_profile,omitempty"`
@@ -559,6 +575,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	if out.Arch == "" {
 		out.Arch = campaignArchName(o.spec.Optimize)
 	}
+	archSpec := r.cfg.ArchSpec
+	if archSpec == nil {
+		archSpec = o.spec.Optimize.ArchSpec
+	}
+	out.HardwareFacts = buildHardwareFacts(archSpec)
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
 	if best := r.arch.Best(); best != nil && best.ID != "root" {
@@ -566,6 +587,8 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	out.Cases = r.caseProgress()
 	out.LaggingCases = laggingCampaignCases(out.Cases, out.Champion != nil)
+	out.RegressedCases = r.regressedCases()
+	out.AnchorCases = selectAnchorCases(r.cfg.Cases, out.LaggingCases)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
@@ -645,6 +668,121 @@ func laggingCampaignCases(cases []CampaignCase, hasNonRootBest bool) []CampaignC
 	})
 	limit := min(len(scored), 5)
 	return scored[:limit]
+}
+
+func buildHardwareFacts(arch *verify.ArchSpec) []string {
+	if arch == nil || strings.TrimSpace(arch.Name) == "" {
+		return nil
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("arch=%s", arch.Name))
+	if arch.NumCUs != nil && *arch.NumCUs > 0 {
+		parts = append(parts, fmt.Sprintf("CUs/SMs=%d", *arch.NumCUs))
+	}
+	if arch.WarpSize != nil && *arch.WarpSize > 0 {
+		parts = append(parts, fmt.Sprintf("warp/wave=%d", *arch.WarpSize))
+	}
+	l2MiB := 0.0
+	if arch.L2CacheBytes != nil && *arch.L2CacheBytes > 0 {
+		l2MiB = float64(*arch.L2CacheBytes) / (1024.0 * 1024.0)
+		parts = append(parts, fmt.Sprintf("on_chip_cache=%.1f MiB", l2MiB))
+	}
+	if arch.CopyBandwidthGBPS != nil && *arch.CopyBandwidthGBPS > 0 {
+		parts = append(parts, fmt.Sprintf("dram_bw=%.0f GB/s", *arch.CopyBandwidthGBPS))
+	}
+	if arch.PeakGFLOPS != nil && *arch.PeakGFLOPS > 0 {
+		parts = append(parts, fmt.Sprintf("peak=%.1f TFLOPS", *arch.PeakGFLOPS/1000.0))
+	}
+	facts := []string{strings.Join(parts, ", ")}
+	if l2MiB > 0 {
+		cus := uint64(0)
+		if arch.NumCUs != nil {
+			cus = *arch.NumCUs
+		}
+		if cus > 0 {
+			facts = append(facts, fmt.Sprintf("Cache & occupancy rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB); size persistent/grid blocks as multiples of %d CUs with >= 4 warps/CU resident.", l2MiB*0.85, l2MiB*0.85, cus))
+		} else {
+			facts = append(facts, fmt.Sprintf("Cache rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB).", l2MiB*0.85, l2MiB*0.85))
+		}
+	}
+	return facts
+}
+
+func selectAnchorCases(cases []int, lagging []CampaignCase) []int {
+	if len(cases) <= 8 {
+		return nil
+	}
+	ordered := slices.Clone(cases)
+	slices.Sort(ordered)
+	const anchors = 5
+	picked := make([]int, 0, anchors+1)
+	seen := make(map[int]bool, anchors+1)
+	for i := 0; i < anchors; i++ {
+		idx := i * (len(ordered) - 1) / (anchors - 1)
+		cid := ordered[idx]
+		if !seen[cid] {
+			seen[cid] = true
+			picked = append(picked, cid)
+		}
+	}
+	for _, lc := range lagging {
+		if !seen[lc.Case] {
+			seen[lc.Case] = true
+			picked = append(picked, lc.Case)
+			break
+		}
+	}
+	slices.Sort(picked)
+	return picked
+}
+
+func (r *optimizeRun) regressedCases() []RegressedCase {
+	best := r.arch.Best()
+	if best == nil || best.ID == "root" || len(best.CaseLatenciesUs) == 0 {
+		return nil
+	}
+	var out []RegressedCase
+	for _, cid := range r.cfg.Cases {
+		curUs := best.CaseLatenciesUs[cid]
+		if curUs <= 0 {
+			continue
+		}
+		bestArchUs := curUs
+		bestArchID := best.ID
+		for _, cand := range r.arch.All {
+			if cand == nil || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "")) {
+				continue
+			}
+			u := cand.CaseLatenciesUs[cid]
+			if u > 0 && u < bestArchUs {
+				bestArchUs = u
+				bestArchID = cand.ID
+			}
+		}
+		ratio := bestArchUs / curUs
+		if bestArchID != best.ID && ratio < 0.98 {
+			out = append(out, RegressedCase{
+				Case:               cid,
+				CurrentUs:          round3(curUs),
+				ArchiveBestUs:      round3(bestArchUs),
+				FasterCandidateID:  bestArchID,
+				RatioToArchiveBest: round3(ratio),
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b RegressedCase) int {
+		if a.RatioToArchiveBest < b.RatioToArchiveBest {
+			return -1
+		}
+		if a.RatioToArchiveBest > b.RatioToArchiveBest {
+			return 1
+		}
+		return a.Case - b.Case
+	})
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
 }
 
 func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
@@ -830,8 +968,12 @@ func resultVerdict(s store.Submission) string {
 	return res.Verdict
 }
 
-// Submit queues one source file.
+// Submit queues one source file from an external caller (never quota-exempt).
 func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs) (any, error) {
+	return s.submitWithOpts(ctx, a, false)
+}
+
+func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSubmitArgs, internalQuotaExempt bool) (any, error) {
 	o, closeDB, err := s.open(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
@@ -874,7 +1016,7 @@ func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: hashContent(string(parentSrc)),
-		Family: a.Family, Hypothesis: a.Hypothesis, Cases: a.Cases,
+		Family: a.Family, Hypothesis: a.Hypothesis, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
 	})
 	if err != nil {
 		return nil, err
@@ -948,15 +1090,16 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 
 // CampaignReport is the reply of Finish.
 type CampaignReport struct {
-	Campaign   string              `json:"campaign"`
-	State      string              `json:"state"` // active until the re-test is done, then closed
-	Conclusion string              `json:"conclusion"`
-	Champion   *ConfirmOutcome     `json:"champion,omitempty"`
-	Pending    []string            `json:"pending,omitempty"`
-	Counts     map[string]int      `json:"submissions_by_purpose_and_verdict,omitempty"`
-	Efficiency *CampaignEfficiency `json:"efficiency,omitempty"`
-	Budget     CampaignBudget      `json:"budget"`
-	NextStep   string              `json:"next_step,omitempty"`
+	Campaign    string              `json:"campaign"`
+	State       string              `json:"state"` // active until the re-test is done, then closed
+	Conclusion  string              `json:"conclusion"`
+	Champion    *ConfirmOutcome     `json:"champion,omitempty"`
+	LastConfirm *ConfirmOutcome     `json:"last_confirm,omitempty"`
+	Pending     []string            `json:"pending,omitempty"`
+	Counts      map[string]int      `json:"submissions_by_purpose_and_verdict,omitempty"`
+	Efficiency  *CampaignEfficiency `json:"efficiency,omitempty"`
+	Budget      CampaignBudget      `json:"budget"`
+	NextStep    string              `json:"next_step,omitempty"`
 }
 
 // Finish re-tests the best candidate and closes the campaign. It is safe to call it any number of times.
@@ -985,6 +1128,7 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		return nil, fmt.Errorf("the campaign cannot be confirmed, because its judge changed: %w; restore the files, or pass abandon=true", err)
 	}
 	deadline := time.Now().Add(s.wait(nil))
+	autoSynthTried := false
 	for tried := ""; ; {
 		confirm, waiting, err := o.awaitConfirm(ctx, time.Until(deadline))
 		if err != nil {
@@ -999,6 +1143,12 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 				out.NextStep = "Submissions are still being evaluated. Call campaign_finish again, or pass stop=true to cancel them."
 			}
 			return out, err
+		}
+		if !autoSynthTried {
+			autoSynthTried = true
+			if s.tryPreFinishAutoSynthesize(ctx, o, time.Until(deadline)) {
+				continue
+			}
 		}
 		target, err := s.confirmTarget(ctx, o)
 		if err != nil {
@@ -1104,6 +1254,8 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 			if err := json.Unmarshal([]byte(sub.ResultJSON), &conf); err != nil {
 				return out, fmt.Errorf("submission %s has an unreadable result: %w", sub.ID, err)
 			}
+			confCopy := conf
+			out.LastConfirm = &confCopy
 			if out.Champion = nil; conf.Champion != "" {
 				out.Champion = &conf
 			}
@@ -1140,4 +1292,100 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (campaign.Evaluation, error) {
 		return evalSubmission(ctx, cfg, sub, path)
 	})
+}
+
+func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *openCampaign, remaining time.Duration) bool {
+	if ctx.Err() != nil || !strings.EqualFold(filepath.Ext(o.baseline), ".py") {
+		return false
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return false
+	}
+	for _, sub := range subs {
+		if sub.QuotaExempt || sub.Family == "bucket_router_synthesis" || sub.Purpose == store.PurposeConfirm {
+			return false
+		}
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return false
+	}
+	hasOpportunity := len(r.regressedCases()) > 0
+	closeAll()
+	if !hasOpportunity {
+		return false
+	}
+	raw, err := s.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign: o.ID,
+		Mode:     "synthesize",
+		Promote:  true,
+	})
+	if err != nil {
+		return false
+	}
+	rep, ok := raw.(CampaignSweepReply)
+	if !ok || !rep.Synthesized || rep.PromotedSubmission == nil {
+		return false
+	}
+	if remaining > 0 {
+		_, _ = o.Wait(ctx, rep.PromotedSubmission.ID, remaining)
+	}
+	return true
+}
+
+// CampaignExportReply is returned by Export when a CONFIRMED champion is written to disk.
+type CampaignExportReply struct {
+	Campaign     string  `json:"campaign"`
+	ChampionID   string  `json:"champion_id"`
+	Verdict      string  `json:"verdict"`
+	SourceSHA256 string  `json:"source_sha256"`
+	GainPct      float64 `json:"gain_vs_baseline_pct"`
+	OutPath      string  `json:"out_path"`
+}
+
+// Export writes the campaign's winning kernel to outPath strictly when fresh-seed confirmation
+// passed (verdict == "CONFIRMED"), blocking accidental export of unconfirmed or failed-confirm nodes.
+func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string) (CampaignExportReply, error) {
+	if strings.TrimSpace(outPath) == "" {
+		return CampaignExportReply{}, errors.New("--out path is required for campaign export")
+	}
+	o, closeDB, err := s.open(ctx, campaignID)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	defer closeDB()
+	c, err := o.DB.GetCampaign(ctx, o.ID)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	rep, err := o.report(ctx, c)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" || rep.Champion.Champion == "" {
+		return CampaignExportReply{}, fmt.Errorf("campaign %q has no CONFIRMED champion (state=%s, conclusion=%q); refusing to export unconfirmed kernel", o.ID, rep.State, rep.Conclusion)
+	}
+	srcPath := rep.Champion.SourcePath
+	if srcPath == "" && rep.Champion.SourceSHA != "" {
+		srcPath = o.SourcePath(rep.Champion.SourceSHA, filepath.Ext(o.baseline))
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return CampaignExportReply{}, fmt.Errorf("read confirmed champion source %s: %w", srcPath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return CampaignExportReply{}, err
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return CampaignExportReply{}, err
+	}
+	return CampaignExportReply{
+		Campaign:     o.ID,
+		ChampionID:   rep.Champion.Champion,
+		Verdict:      rep.Champion.Verdict,
+		SourceSHA256: rep.Champion.SourceSHA,
+		GainPct:      rep.Champion.GainPct,
+		OutPath:      outPath,
+	}, nil
 }

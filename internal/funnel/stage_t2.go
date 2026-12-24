@@ -71,7 +71,16 @@ func (s *screenRun) planT2() {
 	fastPathHuge := false
 	if cfg.AdaptiveT2 && !s.t1Rejected && len(rep.T1Summary) > 0 {
 		t1Gain := WeightedT1GainPctWithMode(rep.T1Summary, cfg.CaseWeights, cfg.ObjectiveMode)
-		if math.Abs(t1Gain) < 2.0 && effectiveProcs < 8 {
+		if len(cfg.Cases) >= 6 {
+			// Multi-shape operators (>=6 shapes): always start with a minimal 3-pair balanced window across all
+			// shapes, then selectively top up only INCONCLUSIVE/NOISY cases in judge() instead of running 16 slots
+			// across every already-decided shape.
+			if effectiveProcs > 3 {
+				rep.PromotionStats.T2ProcsSaved += 2 * (effectiveProcs - 3)
+				effectiveProcs = 3
+			}
+			fastPathHuge = true
+		} else if math.Abs(t1Gain) < 2.0 && effectiveProcs < 8 {
 			effectiveProcs = 8
 			rep.PromotionStats.T2AdaptiveEscalated = true
 		} else if t1Gain >= 20.0 && effectiveProcs > 3 {
@@ -220,11 +229,18 @@ func (s *screenRun) pairedResidentMultiCase() error {
 			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
 		})
 	}
-	return s.timeResidentMultiCase(s.schedule)
+	return s.timeResidentMultiCase(s.schedule, cfg.Cases)
 }
 
-func (s *screenRun) timeResidentMultiCase(schedule []int) error {
+func (s *screenRun) timeResidentMultiCase(schedule []int, targetCases []int) error {
 	cfg := &s.cfg
+	if len(targetCases) == 0 {
+		return nil
+	}
+	want := make(map[int]bool, len(targetCases))
+	for _, cid := range targetCases {
+		want[cid] = true
+	}
 	sources := s.sources()
 	for _, side := range schedule {
 		s.rep.AdapterCalls++
@@ -232,7 +248,7 @@ func (s *screenRun) timeResidentMultiCase(schedule []int) error {
 			Ctx:         cfg.Ctx,
 			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],
-			Cases:       cfg.Cases,
+			Cases:       targetCases,
 			Mode:        cfg.Mode,
 			Seed:        cfg.Seed,
 			Samples:     cfg.PairedSamples,
@@ -243,15 +259,17 @@ func (s *screenRun) timeResidentMultiCase(schedule []int) error {
 		})
 		if side == 0 {
 			err = s.controlCall(err)
-			for i := 0; err == nil && i < len(cfg.Cases); i++ {
-				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			for i := 0; err == nil && i < len(targetCases); i++ {
+				err = controlFault(targetCases[i], mres[targetCases[i]])
 			}
 		}
 		if err != nil {
 			return err
 		}
 		for _, p := range s.paired {
-			p.runs[side] = append(p.runs[side], mres[p.caseID])
+			if want[p.caseID] {
+				p.runs[side] = append(p.runs[side], mres[p.caseID])
+			}
 		}
 	}
 	return nil
@@ -289,12 +307,19 @@ func (s *screenRun) pairedMultiCase() error {
 			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
 		})
 	}
-	return s.timeMultiCase(s.schedule)
+	return s.timeMultiCase(s.schedule, cfg.Cases)
 }
 
-// timeMultiCase runs one fresh process per schedule slot, each covering all cases.
-func (s *screenRun) timeMultiCase(schedule []int) error {
+// timeMultiCase runs one fresh process per schedule slot, covering targetCases.
+func (s *screenRun) timeMultiCase(schedule []int, targetCases []int) error {
 	cfg := &s.cfg
+	if len(targetCases) == 0 {
+		return nil
+	}
+	want := make(map[int]bool, len(targetCases))
+	for _, cid := range targetCases {
+		want[cid] = true
+	}
 	sources := s.sources()
 	for _, side := range schedule {
 		s.rep.AdapterCalls++
@@ -302,7 +327,7 @@ func (s *screenRun) timeMultiCase(schedule []int) error {
 			Ctx:         cfg.Ctx,
 			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],
-			Cases:       cfg.Cases,
+			Cases:       targetCases,
 			Mode:        cfg.Mode,
 			Seed:        cfg.Seed,
 			Samples:     cfg.PairedSamples,
@@ -313,15 +338,17 @@ func (s *screenRun) timeMultiCase(schedule []int) error {
 		})
 		if side == 0 {
 			err = s.controlCall(err)
-			for i := 0; err == nil && i < len(cfg.Cases); i++ {
-				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+			for i := 0; err == nil && i < len(targetCases); i++ {
+				err = controlFault(targetCases[i], mres[targetCases[i]])
 			}
 		}
 		if err != nil {
 			return err
 		}
 		for _, p := range s.paired {
-			p.runs[side] = append(p.runs[side], mres[p.caseID])
+			if want[p.caseID] {
+				p.runs[side] = append(p.runs[side], mres[p.caseID])
+			}
 		}
 	}
 	return nil

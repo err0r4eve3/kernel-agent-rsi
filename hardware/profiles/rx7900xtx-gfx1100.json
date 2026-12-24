@@ -26,6 +26,7 @@
     "max_regs_per_cu": 98304,
     "max_shared_mem_per_cu_bytes": 65536,
     "max_shared_mem_per_workgroup_bytes": 65536,
+    "l2_cache_bytes": 67108864,
     "reg_alloc_granularity": 24,
     "max_blocks_per_cu": 16,
     "peak_gflops": 122000.0,
@@ -74,6 +75,15 @@
       "scope": "hardware",
       "method": "datasheet",
       "status": "verified"
+    },
+    "topology.l2_cache_bytes": {
+      "key": "topology.l2_cache_bytes",
+      "value": 67108864,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "RX 7900 XTX has 6 MiB L2 + 96 MiB Infinity Cache (effective >=64 MiB on-package cache residency before 960 GB/s GDDR6)."
     },
     "topology.max_blocks_per_cu": {
       "key": "topology.max_blocks_per_cu",
@@ -178,6 +188,13 @@
       "method": "datasheet",
       "status": "verified",
       "summary": "No native FP8/FP4 WMMA on gfx1100; only fp16, bf16, int8, and iu4 inputs are natively supported. FP8/FP4 kernels must software-dequantize to fp16/bf16 before WMMA."
+    },
+    {
+      "category": "cache_and_occupancy",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "summary": "96 CUs (wave32) + 96 MiB Infinity Cache: avoid evict_first on working sets < 64 MiB, keep >= 4-8 waves/CU (num_warps=4..8), and never use NVIDIA PTX inline_asm_elementwise."
     }
   ],
   "updated_at": "2026-12-23T00:00:00Z"

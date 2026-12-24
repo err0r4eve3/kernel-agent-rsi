@@ -188,6 +188,23 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 			v.Campaign, v.Budget.SubmissionsUsed, v.Budget.GPUSecondsUsed, v.Parent.ID,
 		))
 	}
+	if len(v.RegressedCases) > 0 && wm["synth:regressed"].LastCount != len(v.RegressedCases) {
+		wm["synth:regressed"] = watermarkEntry{LastCount: len(v.RegressedCases), Step: 1}
+		dirty = true
+		rc := v.RegressedCases[0]
+		hints = append(hints, fmt.Sprintf(
+			"Best candidate trails archive node %s on %d shape(s) (worst case %d: %.3fx). Eliminate per-shape regressions with zero-LLM per-bucket router synthesis: campaign_sweep(mode=\"synthesize\", promote=true)",
+			rc.FasterCandidateID, len(v.RegressedCases), rc.Case, rc.RatioToArchiveBest,
+		))
+	}
+	if len(v.AnchorCases) > 0 && wm["anchors:fast"].Step == 0 {
+		wm["anchors:fast"] = watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}
+		dirty = true
+		hints = append(hints, fmt.Sprintf(
+			"Multi-shape operator (%d shapes): screen new edits fast in 1 step on representative anchor_cases=%v via campaign_submit(purpose=\"quick\", cases=%v), then promote winners for free with purpose=\"score\".",
+			len(v.Cases), v.AnchorCases, v.AnchorCases,
+		))
+	}
 	if dirty {
 		if b, err := json.Marshal(wm); err == nil {
 			tmp := wmPath + ".tmp"

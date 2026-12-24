@@ -34,6 +34,45 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertEqual(meta["n_spills"], 0)
         self.assertEqual(meta["shared_bytes"], 32768)
 
+    def test_fast_native_signature_tracks_new_specializations_and_binary_tampering(self):
+        rc = adapter.ResidentCaseCache()
+        with tempfile.TemporaryDirectory() as td:
+            # Empty cache falls back to source_sha256.
+            self.assertEqual(adapter.fast_native_signature(td, "src-sha-1", rc.file_hashes), "src-sha-1")
+            # Case 1 compiles small-bucket binary.
+            hsaco1 = os.path.join(td, "small.hsaco")
+            with open(hsaco1, "wb") as f:
+                f.write(b"gfx1100-small-v1")
+            sig_case1 = adapter.fast_native_signature(td, "src-sha-1", rc.file_hashes)
+            self.assertNotEqual(sig_case1, "src-sha-1")
+            # Case 30 compiles an additional large-bucket specialization binary under same cache_dir: signature MUST update!
+            hsaco2 = os.path.join(td, "large.hsaco")
+            with open(hsaco2, "wb") as f:
+                f.write(b"gfx1100-large-v1")
+            sig_case30 = adapter.fast_native_signature(td, "src-sha-1", rc.file_hashes)
+            self.assertNotEqual(sig_case30, sig_case1)
+            # Tampering with small.hsaco between preflight and timing MUST change signature immediately.
+            with open(hsaco1, "wb") as f:
+                f.write(b"gfx1100-small-TAMPERED-payload")
+            sig_tampered = adapter.fast_native_signature(td, "src-sha-1", rc.file_hashes)
+            self.assertNotEqual(sig_tampered, sig_case30)
+
+    def test_resident_case_cache_per_case_metadata_and_mutation_eviction(self):
+        rc = adapter.ResidentCaseCache()
+        data_cache = {(1, 101): "io1", (2, 102): "io2"}
+        replay_cache = {(1, 101 + 15485863): "rep1", (2, 102 + 15485863): "rep2"}
+        rc.put_verified("shaA", 1, 101, "/tmp/o1.json", {"x": 1.0}, {"x": 2.0}, {"n_regs": 32})
+        rc.put_verified("shaA", 2, 102, "/tmp/o2.json", {"x": 3.0}, {"x": 4.0}, {"n_regs": 64})
+        self.assertEqual(rc.get_meta("shaA", 1)["n_regs"], 32)
+        self.assertEqual(rc.get_meta("shaA", 2)["n_regs"], 64)
+        self.assertIsNotNone(rc.get_verified("shaA", 1, 101))
+        # Evicting case 1 on benchmark input mutation must wipe verified, data, and replay caches for case 1 only.
+        rc.evict_on_mutation("shaA", 1, 101, data_cache, replay_cache, 15485863)
+        self.assertIsNone(rc.get_verified("shaA", 1, 101))
+        self.assertNotIn((1, 101), data_cache)
+        self.assertNotIn((1, 101 + 15485863), replay_cache)
+        self.assertIsNotNone(rc.get_verified("shaA", 2, 102))
+
     def test_moe_corner_check_catches_wrong_grouped_routing(self):
         try:
             import torch
@@ -109,6 +148,48 @@ class TestOfficialAdapterM2(unittest.TestCase):
         stride_err = adapter.check_raw_outputs_integrity((x.t(),), {}, [{"output_index": 0, "layout": "contiguous"}])
         self.assertIsNotNone(stride_err)
         self.assertIn("output_layout:", stride_err)
+
+    def test_compare_output_list_diagnoses_sparse_near_tie_topk_flip_strictly(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+
+        w_want = torch.full((64, 8), 0.125, dtype=torch.float32)
+        w_got = w_want.clone()
+        ids_want = torch.arange(512, dtype=torch.int32).reshape(64, 8)
+        ids_got = ids_want.clone()
+        # Flip a boundary expert (99 not in want top-k set) while weights match within tolerance: MUST fail strictly.
+        ids_got[3, 7] = 99
+        errs = adapter.compare_output_list("case6[A]", [ids_got, w_got], [ids_want, w_want], 1e-4, 1e-4)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("1/512 integer elements mismatch", errs[0])
+        self.assertIn("near-tie top-k index flip", errs[0])
+        self.assertIn("raw pre-exp fp32 logits", errs[0])
+
+        # Exact bit-identical reference-weight tie within the SAME top-k expert set (unstable GPU BitonicSort swap) passes.
+        ids_tied = ids_want.clone()
+        ids_tied[5, 2] = ids_want[5, 3]
+        ids_tied[5, 3] = ids_want[5, 2]
+        errs_tied = adapter.compare_output_list("case9[A]", [ids_tied, w_got], [ids_want, w_want], 1e-4, 1e-4)
+        self.assertEqual(errs_tied, [])
+
+        # Duplicate expert ID on a tied weight MUST still be rejected strictly.
+        ids_dup = ids_want.clone()
+        ids_dup[5, 3] = ids_want[5, 2]
+        errs_dup = adapter.compare_output_list("case9[A]", [ids_dup, w_got], [ids_want, w_want], 1e-4, 1e-4)
+        self.assertEqual(len(errs_dup), 1)
+
+        # Swapping two experts inside top-k whose reference weights are NOT bit-identical MUST be rejected strictly.
+        w_distinct = torch.linspace(0.30, 0.02, 8, dtype=torch.float32).unsqueeze(0).repeat(64, 1)
+        errs_nontied = adapter.compare_output_list("case9[A]", [ids_tied, w_distinct], [ids_want, w_distinct], 1e-2, 1e-2)
+        self.assertEqual(len(errs_nontied), 1)
+
+        # Gross integer corruption (>2% mismatch) must NOT claim near-tie flip.
+        ids_corrupt = torch.zeros_like(ids_want)
+        errs_gross = adapter.compare_output_list("case6[A]", [ids_corrupt, w_got], [ids_want, w_want], 1e-4, 1e-4)
+        self.assertEqual(len(errs_gross), 1)
+        self.assertNotIn("near-tie top-k index flip", errs_gross[0])
 
 
 if __name__ == "__main__":

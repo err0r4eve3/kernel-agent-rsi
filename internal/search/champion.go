@@ -76,8 +76,8 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		cfg.SkipT0 = true // already passed T0 in the loop
 		cfg.PairedProcs = procs
 		cfg.Seed = seed
-		// The re-test is a plain full measurement without shortcuts. Only a failure reaches the memory,
-		// as a correction (recordFailedRetest).
+		// The re-test runs in fresh isolated processes with fresh seed+1000003 (never reusing the search-phase
+		// resident worker or adaptive early-stop), preserving stage_t2.go's strict confirmation isolation contract.
 		cfg.MemoryStore = nil
 		cfg.T1Resident = nil
 		cfg.ResidentT2 = false

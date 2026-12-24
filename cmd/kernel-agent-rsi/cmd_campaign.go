@@ -207,7 +207,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch")
+		return errors.New("usage: campaign start|next|submit|sweep|result|finish|export|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -264,13 +264,21 @@ func cmdCampaign(args []string) error {
 	case "submit":
 		var a tools.CampaignSubmitArgs
 		fs.StringVar(&a.Path, "path", "", "kernel source file")
+		srcAlias := fs.String("source", "", "alias of --path")
 		fs.StringVar(&a.Parent, "parent", "", "candidate ID that was edited, or root")
 		fs.StringVar(&a.Purpose, "purpose", "score", "quick|score|ablate")
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
+		noteAlias := fs.String("note", "", "alias of --hypothesis")
 		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
 		wait := fs.Bool("wait", false, "wait for the result")
 		call = func(s *search.CampaignService) (any, error) {
+			if a.Path == "" && *srcAlias != "" {
+				a.Path = *srcAlias
+			}
+			if a.Hypothesis == "" && *noteAlias != "" {
+				a.Hypothesis = *noteAlias
+			}
 			var err error
 			if a.Cases, err = parseCaseList(*cases); err != nil {
 				return nil, fmt.Errorf("invalid --cases: %w", err)
@@ -310,6 +318,7 @@ func cmdCampaign(args []string) error {
 	case "result":
 		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 25, "how long to wait for the result")}
 		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
+		_ = fs.Bool("wait", true, "accepted alias for waiting up to --wait-seconds")
 		call = func(s *search.CampaignService) (any, error) {
 			a.Campaign = *id
 			return s.Result(ctx, a)
@@ -321,6 +330,11 @@ func cmdCampaign(args []string) error {
 		call = func(s *search.CampaignService) (any, error) {
 			a.Campaign = *id
 			return s.Finish(ctx, a)
+		}
+	case "export":
+		outPath := fs.String("out", "", "destination file path for the CONFIRMED winning kernel")
+		call = func(s *search.CampaignService) (any, error) {
+			return s.Export(ctx, *id, *outPath)
 		}
 	case "worker": // started by the campaign's queue: worker --root DIR CAMPAIGN JOB
 		call = func(s *search.CampaignService) (any, error) {
@@ -347,7 +361,7 @@ func cmdCampaign(args []string) error {
 			return db.MigrateUnknownArch(ctx, *targetArch)
 		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|export|run|hook|worker|migrate-arch)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

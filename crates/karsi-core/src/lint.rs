@@ -1074,13 +1074,29 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     if !is_cuda_cpp {
         let re_self_method =
             Regex::new(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*self\b").unwrap();
+        let re_multiline_def =
+            Regex::new(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*$").unwrap();
+        let re_leading_self = Regex::new(r"^\s*self\b").unwrap();
         let re_self_attr_assign =
             Regex::new(r"\bself\.(_[A-Za-z0-9][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=(?:[^=]|$)").unwrap();
-        for (_, code_part) in &code_lines {
+        for (idx, (_, code_part)) in code_lines.iter().enumerate() {
             if let Some(caps) = re_self_method.captures(code_part) {
                 let name = &caps[1];
                 if !name.starts_with("__") {
                     self_defined_privates.insert(name.to_string());
+                }
+            } else if let Some(caps) = re_multiline_def.captures(code_part) {
+                let name = &caps[1];
+                if !name.starts_with("__") {
+                    for (_, next_c) in code_lines.iter().skip(idx + 1).take(4) {
+                        if next_c.trim().is_empty() {
+                            continue;
+                        }
+                        if re_leading_self.is_match(next_c) {
+                            self_defined_privates.insert(name.to_string());
+                        }
+                        break;
+                    }
                 }
             }
             for caps in re_self_attr_assign.captures_iter(code_part) {
@@ -1449,8 +1465,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let is_non_cuda_backend = matches!(
+        backend_low.as_str(),
+        "metax" | "maca" | "musa" | "amd" | "amd_cdna" | "amd_rdna" | "rocm" | "hip" | "hcu" | "hygon" | "ascend"
+    ) || backend_low.starts_with("gfx")
+        || backend_low.contains("-gfx")
+        || backend_low.starts_with("rocm")
+        || backend_low.starts_with("maca")
+        || backend_low.contains("c600");
+
     let eff_warp_size: u64 = policy.target_warp_size.unwrap_or_else(|| {
-        if matches!(backend_low.as_str(), "metax" | "maca" | "hcu" | "hygon" | "amd_cdna" | "cdna") {
+        if matches!(backend_low.as_str(), "metax" | "maca" | "hcu" | "hygon" | "amd_cdna" | "cdna")
+            || backend_low.starts_with("maca")
+            || backend_low.contains("c600")
+        {
             64
         } else {
             32
@@ -1512,13 +1540,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
-    // KP19: Non-portable NVIDIA SM90+ primitives on non-NVIDIA backends.
-    if is_tilelang
-        && matches!(
-            backend_low.as_str(),
-            "metax" | "maca" | "musa" | "amd" | "amd_cdna" | "rocm" | "hcu" | "hygon" | "ascend"
-        )
-    {
+    // KP19: Non-portable NVIDIA SM90+ / PTX primitives on non-NVIDIA backends.
+    if is_tilelang && is_non_cuda_backend {
         let re_sm90 = Regex::new(r"\bT\.(?:tma_copy|mma_gemm_blockscaled)\b").unwrap();
         for (lineno, code_part) in &code_lines {
             if let Some(m) = re_sm90.find(code_part) {
@@ -1534,6 +1557,86 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     ),
                     excerpt: excerpt_of(orig),
                 });
+            }
+        }
+    }
+    if is_triton && is_non_cuda_backend {
+        let re_inline_asm = Regex::new(r"\binline_asm_elementwise\s*\(").unwrap();
+        let re_ptx_token = Regex::new(
+            r"(?i)(?:\b(?:cvt|cos|sin|ex2|lg2|rcp|rsqrt|fma|mma|ldmatrix|cp\.async|mov|lop3|prmt|shfl\.sync|bar\.sync|add|mul|sub|min|max|setp|selp|and|or|xor)\.[a-z0-9_.]+|=[rfhlc]\b)",
+        )
+        .unwrap();
+        let re_amdgcn_token =
+            Regex::new(r"(?i)\b(?:v_[a-z0-9_]+|s_[a-z0-9_]+|ds_[a-z0-9_]+|global_[a-z0-9_]+|buffer_[a-z0-9_]+)\b")
+                .unwrap();
+        let re_str_lit = Regex::new(r#"(?s)"""(.*?)"""|'''(.*?)'''|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'"#).unwrap();
+        for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
+            if re_inline_asm.is_match(code_part) {
+                let mut code_window = code_part.clone();
+                let mut span_lines = 1usize;
+                for (_, next_c) in code_lines.iter().skip(idx + 1).take(12) {
+                    code_window.push(' ');
+                    code_window.push_str(next_c);
+                    span_lines += 1;
+                    if next_c.contains(')') && code_window.matches('(').count() <= code_window.matches(')').count() {
+                        break;
+                    }
+                }
+                // Extract ONLY string literals inside the raw inline_asm_elementwise(...) call span
+                // (stripping `#` comments outside quotes) so Python variable names like `[v_even, s_scale]`
+                // can never spoof AMDGCN mnemonics while real assembly literals remain visible.
+                let start_raw = lineno.saturating_sub(1);
+                let mut raw_span = String::new();
+                for raw_ln in raw_lines.iter().skip(start_raw).take(span_lines) {
+                    let mut in_q: Option<char> = None;
+                    let mut prev_esc = false;
+                    for ch in raw_ln.chars() {
+                        if let Some(q) = in_q {
+                            raw_span.push(ch);
+                            if ch == q && !prev_esc {
+                                in_q = None;
+                            }
+                            prev_esc = ch == '\\' && !prev_esc;
+                        } else if ch == '#' {
+                            break;
+                        } else {
+                            if ch == '"' || ch == '\'' {
+                                in_q = Some(ch);
+                            }
+                            raw_span.push(ch);
+                        }
+                    }
+                    raw_span.push('\n');
+                }
+                let mut asm_literals = String::new();
+                for cap in re_str_lit.captures_iter(&raw_span) {
+                    for g in 1..=4 {
+                        if let Some(m) = cap.get(g) {
+                            asm_literals.push(' ');
+                            asm_literals.push_str(m.as_str());
+                        }
+                    }
+                }
+                let looks_amdgcn_only = (backend_low.starts_with("gfx")
+                    || backend_low.contains("-gfx")
+                    || backend_low.starts_with("rocm")
+                    || backend_low == "amd"
+                    || backend_low == "hip")
+                    && re_amdgcn_token.is_match(&asm_literals)
+                    && !re_ptx_token.is_match(&asm_literals);
+                if !looks_amdgcn_only {
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP19".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: format!(
+                            "unsupported-backend-primitive: NVIDIA PTX inline_asm_elementwise is not portable to backend '{}'; replace with portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*)",
+                            backend_low
+                        ),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
             }
         }
     }
@@ -3728,6 +3831,167 @@ def run(x):
                     .iter()
                     .any(|d| d.rule_id == "KP21" && d.message.contains("triton-unlaunched-kernel")),
             "truly unlaunched @triton.jit must still fail KP21: {rep_dead:?}"
+        );
+    }
+
+    #[test]
+    fn test_kp19_blocks_ptx_inline_asm_on_non_cuda_backends_only() {
+        let ptx_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _rope_ptx_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    c = tl.inline_asm_elementwise(
+        "cos.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(out_ptr + offs, c)
+
+def run(x):
+    out = torch.empty_like(x)
+    _rope_ptx_kern[(1,)](x, out, N=64)
+    return out
+"#;
+        let cuda_pol = PreflightPolicy {
+            language: "triton".into(),
+            target_backend: Some("cuda".into()),
+            ..Default::default()
+        };
+        let rep_cuda = lint_kernel_source(ptx_src, &cuda_pol);
+        assert!(
+            rep_cuda.passed && !rep_cuda.diagnostics.iter().any(|d| d.rule_id == "KP19"),
+            "CUDA sm_* backend must allow PTX inline_asm_elementwise: {rep_cuda:?}"
+        );
+
+        for backend in ["rocm", "gfx1100", "rx7900xtx-gfx1100", "maca", "c600"] {
+            let non_cuda_pol = PreflightPolicy {
+                language: "triton".into(),
+                target_backend: Some(backend.into()),
+                ..Default::default()
+            };
+            let rep = lint_kernel_source(ptx_src, &non_cuda_pol);
+            assert!(
+                !rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "KP19"),
+                "non-CUDA backend '{backend}' must reject PTX inline_asm_elementwise with KP19: {rep:?}"
+            );
+        }
+
+        // Regression test: Python variable names starting with `v_` / `s_` / `ds_` MUST NOT bypass KP19 on ROCm,
+        // whereas genuine AMDGCN mnemonics inside the assembly string MUST be accepted on ROCm and rejected on MACA.
+        let ptx_with_v_var = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _spoof_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    v_even = tl.load(x_ptr + offs)
+    s_out = tl.inline_asm_elementwise(
+        "cos.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [v_even],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(out_ptr + offs, s_out)
+
+def run(x):
+    out = torch.empty_like(x)
+    _spoof_kern[(1,)](x, out, N=64)
+    return out
+"#;
+        let rocm_pol = PreflightPolicy {
+            language: "triton".into(),
+            target_backend: Some("rocm".into()),
+            ..Default::default()
+        };
+        let rep_spoof = lint_kernel_source(ptx_with_v_var, &rocm_pol);
+        assert!(
+            !rep_spoof.passed && rep_spoof.diagnostics.iter().any(|d| d.rule_id == "KP19"),
+            "PTX inline_asm_elementwise with [v_even] variable name must NOT bypass KP19 on rocm: {rep_spoof:?}"
+        );
+
+        let amdgcn_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _amdgcn_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    val = tl.load(x_ptr + offs)
+    y = tl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1",
+        "=v,v",
+        [val],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(out_ptr + offs, y)
+
+def run(x):
+    out = torch.empty_like(x)
+    _amdgcn_kern[(1,)](x, out, N=64)
+    return out
+"#;
+        let rep_amdgcn_rocm = lint_kernel_source(amdgcn_src, &rocm_pol);
+        assert!(
+            rep_amdgcn_rocm.passed && !rep_amdgcn_rocm.diagnostics.iter().any(|d| d.rule_id == "KP19"),
+            "genuine AMDGCN inline_asm_elementwise without v_* Python vars must pass on rocm: {rep_amdgcn_rocm:?}"
+        );
+        let maca_pol = PreflightPolicy {
+            language: "triton".into(),
+            target_backend: Some("maca".into()),
+            ..Default::default()
+        };
+        let rep_amdgcn_maca = lint_kernel_source(amdgcn_src, &maca_pol);
+        assert!(
+            !rep_amdgcn_maca.passed && rep_amdgcn_maca.diagnostics.iter().any(|d| d.rule_id == "KP19"),
+            "AMDGCN inline_asm_elementwise must be rejected on maca: {rep_amdgcn_maca:?}"
+        );
+    }
+
+    #[test]
+    fn test_kp03_allows_multiline_self_private_helper_method() {
+        let src = r#"
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k(p, o, N: tl.constexpr):
+    i = tl.arange(0, N)
+    tl.store(o + i, tl.load(p + i))
+
+class Model(nn.Module):
+    def _compile_launcher(
+        self,
+        x,
+        out,
+    ):
+        _k[(1,)](x, out, N=64)
+
+    def forward(self, x):
+        out = torch.empty_like(x)
+        self._compile_launcher(x, out)
+        return out
+"#;
+        let rep = lint_kernel_source(src, &PreflightPolicy::default());
+        assert!(
+            rep.passed && !rep.diagnostics.iter().any(|d| d.rule_id == "KP03"),
+            "multiline def _compile_launcher(self, ...) must not trigger KP03: {rep:?}"
         );
     }
 }

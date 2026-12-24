@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const defaultScreenSeed = 20260101 // the funnel's default for Seed 0
@@ -94,7 +95,7 @@ const (
 // checks them in one process. The caller holds the device.
 func (r *optimizeRun) checkSource(ctx context.Context, path, src string, caseID int) (checkOutcome, error) {
 	if !r.cfg.SkipT0 {
-		if rep, err := r.cfg.Verifier.LintKernel(src, r.cfg.LintPolicy); err != nil || !rep.Passed {
+		if rep, err := r.cfg.Verifier.LintKernel(src, verify.PolicyWithArch(r.cfg.LintPolicy, r.cfg.ArchSpec)); err != nil || !rep.Passed {
 			return checkUnresolved, err
 		}
 	}

@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 6
+const SchemaVersion = 7
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -86,9 +86,9 @@ func Open(path string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v4: %w", err)
 	}
-	if err := migrateToV6(sqlDB); err != nil {
+	if err := migrateToV7(sqlDB); err != nil {
 		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v6: %w", err)
+		return nil, fmt.Errorf("migrate v7: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -184,8 +184,8 @@ func migrateToV4(sqlDB *sql.DB) error {
 	return nil
 }
 
-// migrateToV6 idempotently adds zero_gpu_t0 to existing campaign_submissions tables.
-func migrateToV6(sqlDB *sql.DB) error {
+// migrateToV7 idempotently adds zero_gpu_t0 and quota_exempt to existing campaign_submissions tables.
+func migrateToV7(sqlDB *sql.DB) error {
 	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_submissions);`)
 	if err != nil {
 		return err
@@ -205,11 +205,18 @@ func migrateToV6(sqlDB *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if len(cols) == 0 || cols["zero_gpu_t0"] {
+	if len(cols) == 0 {
 		return nil
 	}
-	if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1));`); err != nil {
-		return fmt.Errorf("add column zero_gpu_t0: %w", err)
+	if !cols["zero_gpu_t0"] {
+		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1));`); err != nil {
+			return fmt.Errorf("add column zero_gpu_t0: %w", err)
+		}
+	}
+	if !cols["quota_exempt"] {
+		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1));`); err != nil {
+			return fmt.Errorf("add column quota_exempt: %w", err)
+		}
 	}
 	return nil
 }

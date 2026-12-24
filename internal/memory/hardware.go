@@ -123,10 +123,16 @@ func DiscoverPublicHardwareDir(explicit string) string {
 func discoverPublicHardwareDirFrom(explicit, envDir, cwd, exePath string) string {
 	explicit = strings.TrimSpace(explicit)
 	if explicit != "" {
+		if sub := filepath.Join(explicit, "profiles"); isDirPath(sub) {
+			return sub
+		}
 		return explicit
 	}
 	envDir = strings.TrimSpace(envDir)
 	if envDir != "" && isDirPath(envDir) {
+		if sub := filepath.Join(envDir, "profiles"); isDirPath(sub) {
+			return sub
+		}
 		return envDir
 	}
 	if cwd != "" {
@@ -421,6 +427,9 @@ func copyArchSpec(src *verify.ArchSpec) *verify.ArchSpec {
 	cp.MaxThreadsPerCU = dupU(src.MaxThreadsPerCU)
 	cp.MaxRegsPerCU = dupU(src.MaxRegsPerCU)
 	cp.MaxSharedMemPerCUBytes = dupU(src.MaxSharedMemPerCUBytes)
+	cp.MaxSharedMemPerWorkgroupBytes = dupU(src.MaxSharedMemPerWorkgroupBytes)
+	cp.L2CacheBytes = dupU(src.L2CacheBytes)
+	cp.RegAllocGranularity = dupU(src.RegAllocGranularity)
 	cp.MaxBlocksPerCU = dupU(src.MaxBlocksPerCU)
 	cp.PeakGFLOPS = dupF(src.PeakGFLOPS)
 	cp.CopyBandwidthGBPS = dupF(src.CopyBandwidthGBPS)
@@ -471,6 +480,9 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 		case "topology.max_shared_mem_per_cu_bytes":
 			spec.MaxSharedMemPerCUBytes = uint64Ptr(uint64(math.Round(m.Value)))
 			changed = true
+		case "topology.l2_cache_bytes":
+			spec.L2CacheBytes = uint64Ptr(uint64(math.Round(m.Value)))
+			changed = true
 		case "topology.max_blocks_per_cu":
 			spec.MaxBlocksPerCU = uint64Ptr(uint64(math.Round(m.Value)))
 			changed = true
@@ -515,6 +527,9 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		}
 		if p.ArchSpec.MaxSharedMemPerCUBytes != nil && *p.ArchSpec.MaxSharedMemPerCUBytes > 0 {
 			out.MaxSharedMemPerCUBytes = uint64Ptr(*p.ArchSpec.MaxSharedMemPerCUBytes)
+		}
+		if p.ArchSpec.L2CacheBytes != nil && *p.ArchSpec.L2CacheBytes > 0 {
+			out.L2CacheBytes = uint64Ptr(*p.ArchSpec.L2CacheBytes)
 		}
 		if p.ArchSpec.MaxBlocksPerCU != nil && *p.ArchSpec.MaxBlocksPerCU > 0 {
 			out.MaxBlocksPerCU = uint64Ptr(*p.ArchSpec.MaxBlocksPerCU)
@@ -694,6 +709,9 @@ func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwarePro
 		if strings.TrimSpace(dir) == "" || !isDirPath(dir) {
 			continue
 		}
+		if sub := filepath.Join(dir, "profiles"); isDirPath(sub) {
+			dir = sub
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -720,6 +738,9 @@ func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, e
 	for _, dir := range publicDirs {
 		if strings.TrimSpace(dir) == "" || !isDirPath(dir) {
 			continue
+		}
+		if sub := filepath.Join(dir, "profiles"); isDirPath(sub) {
+			dir = sub
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {

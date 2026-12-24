@@ -21,7 +21,7 @@ var (
 	reKnobMarkerPy   = regexp.MustCompile(`#\s*KARSI_PARAM:([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)`)
 	reKnobDefine     = regexp.MustCompile(`^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([0-9]+)\b`)
 	reKnobConstexpr  = regexp.MustCompile(`^[ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*;`)
-	reKnobPyConst    = regexp.MustCompile(`^[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
+	reKnobPyConst    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_.\[\] \t|]*[ \t]*)?=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
 	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages|maxnreg)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
 	reProtectedStart = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-(?:START|BEGIN)\b`)
 	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)

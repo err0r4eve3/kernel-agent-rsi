@@ -287,3 +287,38 @@ printf '{"schema":"karsi-ipc/v1","id":999,"ok":true,"result":{"passed":true}}\n'
 		t.Fatalf("expected response ID mismatch error, got: %v", err)
 	}
 }
+
+func TestInferBackendFromArchAndPolicyWithArch(t *testing.T) {
+	cases := []struct {
+		arch string
+		want string
+	}{
+		{"gfx1100", "rocm"},
+		{"rx7900xtx-gfx1100", "rocm"},
+		{"rocm-radeon", "rocm"},
+		{"maca-c600", "maca"},
+		{"metax-c500", "maca"},
+		{"sm_89", "cuda"},
+		{"nvidia-l4-sm89", "cuda"},
+		{"cpu-arm64", ""},
+	}
+	for _, tc := range cases {
+		if got := InferBackendFromArch(tc.arch); got != tc.want {
+			t.Fatalf("InferBackendFromArch(%q) = %q, want %q", tc.arch, got, tc.want)
+		}
+	}
+
+	ws := uint64(32)
+	pol := PolicyWithArch(&PreflightPolicy{Language: "triton"}, &ArchSpec{Name: "gfx1100", WarpSize: &ws})
+	if pol == nil || pol.TargetBackend != "rocm" {
+		t.Fatalf("expected TargetBackend=rocm from gfx1100 ArchSpec, got %+v", pol)
+	}
+	if pol.TargetWarpSize == nil || *pol.TargetWarpSize != 32 {
+		t.Fatalf("expected TargetWarpSize=32 from ArchSpec, got %+v", pol)
+	}
+	// Explicit policy TargetBackend must not be overwritten.
+	keep := PolicyWithArch(&PreflightPolicy{TargetBackend: "maca"}, &ArchSpec{Name: "gfx1100"})
+	if keep.TargetBackend != "maca" {
+		t.Fatalf("expected explicit TargetBackend=maca preserved, got %+v", keep)
+	}
+}

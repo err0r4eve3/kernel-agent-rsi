@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -25,6 +26,7 @@ const (
 type SweepTrialSummary struct {
 	ID             string            `json:"id"`
 	Params         map[string]string `json:"params,omitempty"`
+	CasesEvaluated int               `json:"cases_evaluated,omitempty"`
 	T0Passed       bool              `json:"t0_passed"`
 	AllCorrect     bool              `json:"all_correct"`
 	CornerPassed   bool              `json:"corner_checks_passed"`
@@ -147,7 +149,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	specialists := make([]PythonSpecialist, 0, 12)
 	seenCanon := make(map[string]bool)
 
-	evalOneSource := func(lctx context.Context, id, src string, params map[string]string) (SweepTrialSummary, map[int]float64, bool) {
+	evalCasesSource := func(lctx context.Context, id, src string, params map[string]string, evalCases []int) (SweepTrialSummary, map[int]float64, bool) {
 		tr := SweepTrialSummary{ID: id, Params: params}
 		if rejected := r.rejectDraft(src); rejected != nil {
 			tr.T0Passed = false
@@ -162,7 +164,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			return tr, nil, false
 		}
 		tr.SourcePath = p
-		m, merr := r.measureCases(lctx, p, cases)
+		m, merr := r.measureCases(lctx, p, evalCases)
 		if merr != nil {
 			tr.Reason = trimMax(merr.Error(), 300)
 			return tr, nil, false
@@ -176,10 +178,10 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			_, parentBase = r.parentBaselineFor(lctx, m.route, parentID, parentSrc, cases)
 		}
 
-		lats := make(map[int]float64, len(cases))
+		lats := make(map[int]float64, len(evalCases))
 		cornerOK := true
 		var logSum float64
-		for _, cid := range cases {
+		for _, cid := range evalCases {
 			mr, ok := m.results[cid]
 			if !ok || !mr.Correct {
 				tr.AllCorrect = false
@@ -194,6 +196,13 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 				cornerOK = false
 				tr.Reason = trimMax(mr.CornerError, 240)
 				return tr, nil, false
+			}
+			if mr.OracleOutPath != "" && r.cfg.Verifier != nil {
+				if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, mr.OracleOutPath, nil); oerr == nil && !oa.Passed {
+					tr.AllCorrect = false
+					tr.Reason = fmt.Sprintf("case %d failed oracle: %s", cid, trimMax(strings.Join(oa.Reasons, "; "), 240))
+					return tr, nil, false
+				}
 			}
 			us := 0.0
 			if mr.GPUEventUs != nil && *mr.GPUEventUs > 0 {
@@ -212,10 +221,15 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 			logSum += math.Log(base / us)
 		}
+		tr.CasesEvaluated = len(evalCases)
 		tr.AllCorrect = true
 		tr.CornerPassed = cornerOK
-		tr.GeomeanSpeedup = round3(math.Exp(logSum / float64(len(cases))))
+		tr.GeomeanSpeedup = round3(math.Exp(logSum / float64(len(evalCases))))
 		return tr, lats, true
+	}
+
+	evalOneSource := func(lctx context.Context, id, src string, params map[string]string) (SweepTrialSummary, map[int]float64, bool) {
+		return evalCasesSource(lctx, id, src, params, cases)
 	}
 
 	var bestSrc, bestPath, bestLabel string
@@ -244,15 +258,30 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 
 	// Execute GPU screening under the device lock.
 	err = r.withDevice(ctx, func(lctx context.Context) error {
-		// Always evaluate the starting source first so we have a same-route anchor.
-		baseTrial, baseLats, ok := evalOneSource(lctx, "seed", baseSrc, nil)
-		reply.TrialsEvaluated++
-		reply.Trials = append(reply.Trials, baseTrial)
-		if ok {
-			recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseLats, baseTrial.GeomeanSpeedup)
+		// Seed rootBase from archive cache when synthesize-only has pre-measured specialists!
+		if rootCand := r.arch.byID["root"]; rootCand != nil && hasCompleteLatencies(rootCand.CaseLatenciesUs, cases) {
+			rootBase = copyCaseLatencies(rootCand.CaseLatenciesUs, cases)
+		}
+		// Reuse cached full-shape latencies for the starting source in synthesize mode; measure on GPU otherwise.
+		if mode == "synthesize" && strings.TrimSpace(a.Path) == "" {
+			if pCand := r.arch.byID[parentID]; pCand != nil && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 {
+				if parentID != "root" {
+					parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
+				}
+				geo := computeCachedGeomean(cases, rootBase, pCand.CaseLatenciesUs)
+				recordVerified(parentID, baseSrc, parentPath, copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
+			}
+		}
+		if bestGeo < 0 {
+			baseTrial, baseLats, ok := evalOneSource(lctx, "seed", baseSrc, nil)
+			reply.TrialsEvaluated++
+			reply.Trials = append(reply.Trials, baseTrial)
+			if ok {
+				recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseLats, baseTrial.GeomeanSpeedup)
+			}
 		}
 
-		// 1. Knob sweep phase (mode == "auto" or "knobs").
+		// 1. Knob sweep phase (mode == "auto" or "knobs") with two-stage anchor screening when len(cases) > 8.
 		if mode == "auto" || mode == "knobs" {
 			paramGrid := a.Params
 			if len(paramGrid) == 0 {
@@ -267,46 +296,103 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 			if len(paramGrid) > 0 && r.checkTuneParams(TuneSpace{Params: paramGrid}) == "" {
 				combos := expandSweepAssignments(baseSrc, paramGrid, maxTrials)
-				for idx, pmap := range combos {
-					if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
-						continue
+				anchors := selectAnchorCases(cases, nil)
+				if len(anchors) > 0 && len(combos) > 2 {
+					type anchorHit struct {
+						tid     string
+						candSrc string
+						pmap    map[string]string
+						geo     float64
 					}
-					candSrc := renderTemplate(baseSrc, pmap)
-					canon := CanonicalCodeHash(candSrc)
-					if seenCanon[canon] {
-						continue
+					var hits []anchorHit
+					for idx, pmap := range combos {
+						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
+							continue
+						}
+						candSrc := renderTemplate(baseSrc, pmap)
+						if seenCanon[CanonicalCodeHash(candSrc)] {
+							continue
+						}
+						tid := fmt.Sprintf("knob%02d", idx+1)
+						tr, _, ok := evalCasesSource(lctx, tid+"-anchor", candSrc, pmap, anchors)
+						reply.TrialsEvaluated++
+						reply.Trials = append(reply.Trials, tr)
+						if ok {
+							hits = append(hits, anchorHit{tid: tid, candSrc: candSrc, pmap: pmap, geo: tr.GeomeanSpeedup})
+						}
 					}
-					tid := fmt.Sprintf("knob%02d", idx+1)
-					tr, lats, ok := evalOneSource(lctx, tid, candSrc, pmap)
-					reply.TrialsEvaluated++
-					reply.Trials = append(reply.Trials, tr)
-					if ok {
-						recordVerified(tid, candSrc, tr.SourcePath, lats, tr.GeomeanSpeedup)
+					// Promote top-2 anchor winners to full all-shape verification.
+					for i := 0; i < len(hits); i++ {
+						for j := i + 1; j < len(hits); j++ {
+							if hits[j].geo > hits[i].geo {
+								hits[i], hits[j] = hits[j], hits[i]
+							}
+						}
+					}
+					for _, h := range hits[:min(2, len(hits))] {
+						if seenCanon[CanonicalCodeHash(h.candSrc)] {
+							continue
+						}
+						tr, lats, ok := evalOneSource(lctx, h.tid, h.candSrc, h.pmap)
+						reply.TrialsEvaluated++
+						reply.Trials = append(reply.Trials, tr)
+						if ok {
+							recordVerified(h.tid, h.candSrc, tr.SourcePath, lats, tr.GeomeanSpeedup)
+						}
+					}
+				} else {
+					for idx, pmap := range combos {
+						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
+							continue
+						}
+						candSrc := renderTemplate(baseSrc, pmap)
+						canon := CanonicalCodeHash(candSrc)
+						if seenCanon[canon] {
+							continue
+						}
+						tid := fmt.Sprintf("knob%02d", idx+1)
+						tr, lats, ok := evalOneSource(lctx, tid, candSrc, pmap)
+						reply.TrialsEvaluated++
+						reply.Trials = append(reply.Trials, tr)
+						if ok {
+							recordVerified(tid, candSrc, tr.SourcePath, lats, tr.GeomeanSpeedup)
+						}
 					}
 				}
 			}
 		}
 
-		// 2. Harvest additional ledger/archive specialist candidates for per-bucket router synthesis.
+		// 2. Harvest additional ledger/archive specialist candidates for per-bucket router synthesis
+		// directly reusing already-verified CaseLatenciesUs (zero redundant GPU re-runs!) whenever available.
 		if (mode == "auto" || mode == "synthesize") && strings.EqualFold(r.ext, ".py") {
 			wanted := make(map[string]bool, len(a.Candidates))
 			for _, cid := range a.Candidates {
 				wanted[strings.TrimSpace(cid)] = true
 			}
 			type ledgerSrc struct {
-				id  string
-				src string
+				id         string
+				src        string
+				path       string
+				cachedLats map[int]float64
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
-				if cand == nil || cand.ID == "root" || !cand.Valid || cand.StaleSource != "" {
+				if cand == nil || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "")) {
 					continue
 				}
 				if len(wanted) > 0 && !wanted[cand.ID] {
 					continue
 				}
-				if b, rerr := os.ReadFile(cand.SourcePath); rerr == nil {
-					pool = append(pool, ledgerSrc{id: cand.ID, src: string(b)})
+				cpath := cand.SourcePath
+				if cand.ID == "root" && cpath == "" {
+					cpath = o.baseline
+				}
+				if b, rerr := os.ReadFile(cpath); rerr == nil {
+					var cl map[int]float64
+					if hasCompleteLatencies(cand.CaseLatenciesUs, cases) {
+						cl = copyCaseLatencies(cand.CaseLatenciesUs, cases)
+					}
+					pool = append(pool, ledgerSrc{id: cand.ID, src: string(b), path: cpath, cachedLats: cl})
 				}
 			}
 			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
@@ -321,13 +407,25 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "REGRESSION_VS_PARENT" {
 						continue
 					}
-					if b, rerr := os.ReadFile(o.SourcePath(sub.SourceSHA256, sub.SourceExt)); rerr == nil {
-						pool = append(pool, ledgerSrc{id: sub.ID, src: string(b)})
+					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
+					if b, rerr := os.ReadFile(sp); rerr == nil {
+						var cl map[int]float64
+						if ac := r.arch.byID[sub.ID]; ac != nil && hasCompleteLatencies(ac.CaseLatenciesUs, cases) {
+							cl = copyCaseLatencies(ac.CaseLatenciesUs, cases)
+						} else if cl2 := extractSubmissionCaseLatencies(sub.ResultJSON, cases); len(cl2) == len(cases) {
+							cl = cl2
+						}
+						pool = append(pool, ledgerSrc{id: sub.ID, src: string(b), path: sp, cachedLats: cl})
 					}
 				}
 			}
 			for _, item := range pool {
 				if seenCanon[CanonicalCodeHash(item.src)] {
+					continue
+				}
+				if len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
+					geo := computeCachedGeomean(cases, rootBase, item.cachedLats)
+					recordVerified(item.id, item.src, item.path, item.cachedLats, geo)
 					continue
 				}
 				tr, lats, ok := evalOneSource(lctx, item.id, item.src, nil)
@@ -417,21 +515,21 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		reply.WeightedSOLPct = math.Round(wsol*10000) / 100
 	}
 
-	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) {
+	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && (reply.Synthesized || reply.ParentSpeedup > 1.003) {
 		fam := "knob_sweep"
-		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean)", bestLabel, bestGeo)
+		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
 		if reply.Synthesized {
 			fam = "bucket_router_synthesis"
 			hyp = fmt.Sprintf("Zero-LLM Python per-bucket static router over %v (%.3fx geomean)", reply.SelectedVariants, bestGeo)
 		}
-		subRaw, serr := s.Submit(ctx, tools.CampaignSubmitArgs{
+		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
 			Campaign:   o.ID,
 			Path:       bestPath,
 			Parent:     parentID,
 			Purpose:    campaign.PurposeScore,
 			Family:     fam,
 			Hypothesis: hyp,
-		})
+		}, reply.Synthesized)
 		if serr != nil {
 			return nil, serr
 		}
@@ -439,6 +537,10 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		reply.PromotedSubmission = &subRep
 		reply.Budget = subRep.Budget
 		reply.NextStep = "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
+		return reply, nil
+	}
+	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && reply.ParentSpeedup <= 1.003 {
+		reply.NextStep = fmt.Sprintf("Sweep candidate %s did not beat parent %s by >0.3%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}
 
@@ -489,4 +591,73 @@ func expandSweepAssignments(baseSrc string, params map[string][]string, maxTrial
 		}
 	}
 	return out
+}
+
+func hasCompleteLatencies(lats map[int]float64, cases []int) bool {
+	if len(lats) == 0 || len(cases) == 0 {
+		return false
+	}
+	for _, cid := range cases {
+		u := lats[cid]
+		if u <= 0 || math.IsNaN(u) || math.IsInf(u, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func copyCaseLatencies(lats map[int]float64, cases []int) map[int]float64 {
+	out := make(map[int]float64, len(cases))
+	for _, cid := range cases {
+		out[cid] = lats[cid]
+	}
+	return out
+}
+
+func computeCachedGeomean(cases []int, rootBase, lats map[int]float64) float64 {
+	if len(cases) == 0 {
+		return 0
+	}
+	var logSum float64
+	for _, cid := range cases {
+		u := lats[cid]
+		b := rootBase[cid]
+		if b <= 0 {
+			b = u
+		}
+		if u > 0 {
+			logSum += math.Log(b / u)
+		}
+	}
+	return round3(math.Exp(logSum / float64(len(cases))))
+}
+
+func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]float64 {
+	if strings.TrimSpace(resultJSON) == "" {
+		return nil
+	}
+	var doc struct {
+		Cases []struct {
+			Case        int     `json:"case"`
+			GPUEventUs  float64 `json:"gpu_event_us"`
+			CandidateUs float64 `json:"candidate_us"`
+		} `json:"cases"`
+	}
+	if json.Unmarshal([]byte(resultJSON), &doc) != nil || len(doc.Cases) == 0 {
+		return nil
+	}
+	m := make(map[int]float64, len(doc.Cases))
+	for _, row := range doc.Cases {
+		u := row.GPUEventUs
+		if u <= 0 {
+			u = row.CandidateUs
+		}
+		if u > 0 {
+			m[row.Case] = u
+		}
+	}
+	if !hasCompleteLatencies(m, cases) {
+		return nil
+	}
+	return copyCaseLatencies(m, cases)
 }

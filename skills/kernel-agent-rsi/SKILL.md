@@ -23,6 +23,10 @@ Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|swe
 
 ## How to work
 
+- **Fast iteration loop**: when `anchor_cases` is present (>8 shapes), screen structural edits in seconds with `campaign_submit(..., purpose="quick", cases=anchor_cases)`, then promote winners for free (`0` quota) with `purpose="score"`. Launch kernels via standard `kernel[grid](...)` only — `gpu_event_us` measures pure device kernel execution (`ck.run` / `HIPLauncher` glue gives 0 GPU speedup and hangs ROCm on mismatched args).
+- **Respect `hardware_facts`**: never force `evict_first` on working sets smaller than on-chip L2/Infinity Cache, size persistent grids as multiples of `CUs/SMs` with `>= 4` warps/CU resident, and never use NVIDIA PTX `inline_asm_elementwise` on non-CUDA (`rocm`/`gfx*`/`maca`) targets.
+- **Monotonic top-k + softmax ordering**: for `top-k + softmax` kernels, select `group-max` and `top-k` monotonically on raw pre-`exp` `fp32` logits with lowest-index tie-break (guaranteeing unique expert IDs per row), then compute `fp32` softmax weights (`tl.exp2((x - row_max) * LOG2E) / row_sum`).
+- **Eliminate per-shape regressions**: when `regressed_cases` is non-empty or you have complementary candidates, run `campaign_sweep(mode="synthesize", promote=true)` (zero LLM, zero re-measurement of cached specialists) and use `mode="knobs"` to tune `BLOCK_*`/`num_warps`/`num_stages`.
 - Copy the parent source, then change one thing. State the hypothesis and the family when you submit.
 - Choose the stage by its share of the time: read the baseline profile and the input statistics first.
 - The suggested direction is a hint. Build on any earlier candidate if you have a better reason.

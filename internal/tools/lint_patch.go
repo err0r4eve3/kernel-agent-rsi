@@ -304,7 +304,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 
 	// Run Rust unified linter when available.
 	if verifier != nil {
-		rep, err := verifier.LintKernel(res.PatchedSource, req.Policy)
+		rep, err := verifier.LintKernel(res.PatchedSource, verify.PolicyWithArch(req.Policy, req.ArchSpec))
 		if err != nil {
 			res.LintPassed = false
 			res.ErrorCount = 1

@@ -277,15 +277,20 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 	st := openTestMemoryStore(t)
 	pubDir := filepath.Join("..", "..", "hardware", "profiles")
 
-	// 1. Public seed has RX 7900 XTX microarch details intact.
+	// 1. Public seed has RX 7900 XTX microarch details intact (including 64 MiB L2/Infinity Cache and parent dir discovery).
+	parentHardwareDir := filepath.Join("..", "..", "hardware")
 	p, err := st.MatchHardwareProfileExact(EnvFingerprint{
 		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "RX 7900 XTX"},
-	}, pubDir)
+	}, parentHardwareDir)
 	if err != nil {
-		t.Fatalf("exact match failed: %v", err)
+		t.Fatalf("exact match from parent hardware dir failed: %v", err)
 	}
 	if p.ID != "rx7900xtx-gfx1100" {
 		t.Fatalf("got ID %q, want rx7900xtx-gfx1100", p.ID)
+	}
+	mergedArch := p.MergeArchSpec(nil)
+	if mergedArch.L2CacheBytes == nil || *mergedArch.L2CacheBytes != 67108864 {
+		t.Fatalf("expected merged L2CacheBytes=67108864 (64 MiB), got %+v", mergedArch.L2CacheBytes)
 	}
 	if got := p.Metrics["topology.vgpr_alloc_granule_wave32"].Value; got != 24 {
 		t.Fatalf("expected vgpr_alloc_granule_wave32=24, got %v", got)

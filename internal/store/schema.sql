@@ -373,7 +373,7 @@ CREATE INDEX IF NOT EXISTS idx_probe_events_kind ON probe_events(kind, created_a
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_state ON scheduler_jobs(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_campaign ON scheduler_jobs(campaign_id, updated_at DESC);
 
--- SCHEMA_VERSION = 6 additions: exploration quota exemption metadata (zero_gpu_t0) on campaign_submissions.
+-- SCHEMA_VERSION = 7 additions: exploration quota exemption metadata (zero_gpu_t0, quota_exempt) on campaign_submissions.
 CREATE TABLE IF NOT EXISTS campaign_contracts (
     campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
     config_json TEXT NOT NULL DEFAULT '{}',
@@ -402,6 +402,7 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
     worker_job TEXT NOT NULL DEFAULT '',
     retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
     zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1)),
+    quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1)),
     gpu_ms INTEGER NOT NULL DEFAULT 0,
     result_json TEXT NOT NULL DEFAULT '{}',
     reason TEXT NOT NULL DEFAULT '',

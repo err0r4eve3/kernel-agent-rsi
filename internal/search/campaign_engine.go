@@ -15,6 +15,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // CaseOutcome is the final measurement of one case.
@@ -419,6 +420,14 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		// c.verdict is the worst case. An accepted kernel gained in total, and its cases carry their own verdicts.
 		out.Verdict, retryable = "GAIN", false
 	}
+	if (out.Verdict == "NOISY" || out.Verdict == "CHECK_MEASUREMENT") && strings.TrimSpace(out.Reason) == "" {
+		if mr := summarizeMeasurementReasons(c.rep.Verdicts); mr != "" {
+			out.Reason = mr
+			if strings.TrimSpace(out.Diagnostic) == "" {
+				out.Diagnostic = mr
+			}
+		}
+	}
 	var logSpSum, logCandSum float64
 	var spCnt, candCnt int
 	var parentLats map[int]float64
@@ -472,6 +481,37 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 
 // scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
 // repeated, for example NOISY, does not count, and neither does one that the ledger refused.
+func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {
+	seen := make(map[string]bool)
+	var picked []string
+	for _, vr := range verdicts {
+		if vr.Verdict != "NOISY" && vr.Verdict != "CHECK_MEASUREMENT" {
+			continue
+		}
+		for _, raw := range vr.Reasons {
+			r := strings.TrimSpace(raw)
+			if r == "" || strings.HasPrefix(r, "FWER Bonferroni") {
+				continue
+			}
+			// Collapse slot indices like "control env[0]: " / "candidate env[3]: " to keep diagnostics concise.
+			norm := r
+			if idx := strings.Index(norm, "]: "); idx > 0 {
+				if lb := strings.LastIndex(norm[:idx], "["); lb > 0 {
+					norm = norm[:lb] + norm[idx+1:]
+				}
+			}
+			if !seen[norm] {
+				seen[norm] = true
+				picked = append(picked, fmt.Sprintf("case %v: %s", vr.Case, norm))
+				if len(picked) >= 3 {
+					return strings.Join(picked, "; ")
+				}
+			}
+		}
+	}
+	return strings.Join(picked, "; ")
+}
+
 func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, src string) (string, error) {
 	hash := CanonicalCodeHash
 	if r.cfg.SkipT0 {

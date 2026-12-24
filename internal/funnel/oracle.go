@@ -65,7 +65,8 @@ func cloneCfg(cfg map[string]any) map[string]any {
 	return out
 }
 
-// oracleLimits are the loosest tolerances that a harness-written oracle file can ask for.
+// oracleLimits are the loosest tolerances that a harness-written oracle file can ask for
+// on standard (>=16-bit) floating-point outputs.
 var oracleLimits = map[string]float64{
 	"median_atol":         1e-3,
 	"p99_atol":            1e-2,
@@ -74,6 +75,30 @@ var oracleLimits = map[string]float64{
 	"max_kl":              1e-2,
 	"max_error_ratio":     10.0,
 	"max_signed_ulp_bias": 0.5,
+}
+
+// fp8OracleLimits apply strictly when ulp_dtype declares an 8-bit FP8 format (3-bit E4M3 or
+// 2-bit E5M2 mantissa, normalized to [-1, 1] where 1 E4M3 ULP at full scale is 1/14 ≈ 0.0714).
+var fp8OracleLimits = map[string]float64{
+	"median_atol":         1e-2,
+	"p99_atol":            8e-2,
+	"max_atol":            0.15,
+	"max_norm_ratio_err":  1e-2,
+	"max_kl":              1e-2,
+	"max_error_ratio":     10.0,
+	"max_signed_ulp_bias": 0.5,
+}
+
+func isFP8Dtype(dtype string) bool {
+	switch strings.ToLower(strings.TrimSpace(dtype)) {
+	case "fp8_e4m3fn", "float8_e4m3fn", "e4m3fn",
+		"fp8_e4m3fnuz", "float8_e4m3fnuz", "e4m3fnuz",
+		"fp8_e5m2", "float8_e5m2", "e5m2",
+		"fp8_e5m2fnuz", "float8_e5m2fnuz", "e5m2fnuz":
+		return true
+	default:
+		return false
+	}
 }
 
 const oracleMinCosine = 0.999
@@ -91,7 +116,11 @@ func clampOracleConfig(raw map[string]any) map[string]any {
 		return nil
 	}
 	out := cloneCfg(raw)
-	for k, capVal := range oracleLimits {
+	limits := oracleLimits
+	if isFP8Dtype(cfgString(raw, "ulp_dtype", "")) {
+		limits = fp8OracleLimits
+	}
+	for k, capVal := range limits {
 		if v, ok := out[k].(float64); ok && (math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > capVal) {
 			out[k] = capVal
 		}
@@ -144,6 +173,14 @@ func ulpSpacingGo(v float64, dtype string) float64 {
 		minExp, maxExp, mantissa = -126, 127, 7
 	case "fp16", "f16", "float16":
 		minExp, maxExp, mantissa = -14, 15, 10
+	case "fp8_e4m3fn", "float8_e4m3fn", "e4m3fn":
+		minExp, maxExp, mantissa = -6, 8, 3
+	case "fp8_e4m3fnuz", "float8_e4m3fnuz", "e4m3fnuz":
+		minExp, maxExp, mantissa = -7, 7, 3
+	case "fp8_e5m2", "float8_e5m2", "e5m2":
+		minExp, maxExp, mantissa = -14, 15, 2
+	case "fp8_e5m2fnuz", "float8_e5m2fnuz", "e5m2fnuz":
+		minExp, maxExp, mantissa = -15, 15, 2
 	case "fp64", "f64", "float64":
 		minExp, maxExp, mantissa = -1022, 1023, 52
 		isFP64 = true

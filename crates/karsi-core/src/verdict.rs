@@ -398,37 +398,35 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
 /// GpuIdle (0x1) and ApplicationsClocksSetting (0x2).
 pub const BENIGN_THROTTLE_MASK: u64 = 0x1 | 0x2;
 
+/// NVML SwPowerCap bit (`nvmlClocksEventReasonSwPowerCap = 0x4`): normal TDP power-envelope
+/// regulation on datacenter Tensor Core workloads (e.g. A100 400W keeping 1380..1410 MHz at 47C).
+pub const SW_POWER_CAP_MASK: u64 = 0x4;
+
+fn parse_throttle_bits(reason: &str) -> Option<u64> {
+    let low = reason.trim().to_ascii_lowercase();
+    let hex = low.strip_prefix("0x")?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn is_sw_power_cap_only_bits(bits: u64) -> bool {
+    let active = bits & !BENIGN_THROTTLE_MASK;
+    active != 0 && (active & !SW_POWER_CAP_MASK) == 0
+}
+
 /// Returns true when a throttle-reason string reports real throttling after masking benign bits.
 pub fn throttle_is_active(reason: &str) -> bool {
     let low = reason.trim().to_ascii_lowercase();
     if low.is_empty() || low == "none" || low == "[n/a]" || low == "n/a" {
         return false;
     }
-    if let Some(hex) = low.strip_prefix("0x") {
-        if let Ok(bits) = u64::from_str_radix(hex, 16) {
-            return bits & !BENIGN_THROTTLE_MASK != 0;
-        }
+    if let Some(bits) = parse_throttle_bits(&low) {
+        return bits & !BENIGN_THROTTLE_MASK != 0;
     }
     // Unknown textual form: treat as active (fail closed) unless it names only idle states.
     !(low.contains("idle") && !low.contains("power") && !low.contains("thermal"))
 }
 
 fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
-    // Optional v0.5 telemetry / stability guards (backward-compatible when absent).
-    if let Some(val) = obj.get("throttle_reasons") {
-        if let Some(reason) = val.as_str() {
-            if throttle_is_active(reason) {
-                return Err(format!("GPU throttling detected during timing: {reason}"));
-            }
-        } else if let Some(bits) = exact_int(val) {
-            if bits != 0 && throttle_is_active(&format!("0x{bits:x}")) {
-                return Err(format!("GPU throttling detected during timing: 0x{bits:x}"));
-            }
-        }
-    }
-    if obj.get("host_guard_ok").and_then(Value::as_bool) == Some(false) {
-        return Err("host memory/process guard failed".into());
-    }
     let c_before = obj
         .get("sm_clock_mhz_before")
         .or_else(|| obj.get("sm_clock_mhz_idle_before"))
@@ -437,6 +435,38 @@ fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), Strin
         .get("sm_clock_mhz_after")
         .or_else(|| obj.get("sm_clock_mhz_idle_after"))
         .and_then(Value::as_f64);
+    let clocks_within_5pct = match (c_before, c_after) {
+        (Some(b), Some(a)) if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 => {
+            ((a - b).abs() / b) <= 0.05
+        }
+        _ => false,
+    };
+
+    // Optional v0.5 telemetry / stability guards (backward-compatible when absent).
+    // Pure SwPowerCap (0x4, with zero thermal/hardware slowdown bits) is normal TDP boost-clock
+    // regulation on datacenter Tensor Core kernels (e.g. A100 400W trimming 1410 -> 1380 MHz, 2.1%)
+    // and is permitted ONLY when positive SM clock readings bracket the slot within <= 5% drift.
+    if let Some(val) = obj.get("throttle_reasons") {
+        if let Some(reason) = val.as_str() {
+            if throttle_is_active(reason) {
+                let sw_power_cap_stable = parse_throttle_bits(reason)
+                    .is_some_and(|b| is_sw_power_cap_only_bits(b) && clocks_within_5pct);
+                if !sw_power_cap_stable {
+                    return Err(format!("GPU throttling detected during timing: {reason}"));
+                }
+            }
+        } else if let Some(bits) = exact_int(val) {
+            if bits != 0 && throttle_is_active(&format!("0x{bits:x}")) {
+                let u_bits = bits as u64;
+                if !(bits > 0 && is_sw_power_cap_only_bits(u_bits) && clocks_within_5pct) {
+                    return Err(format!("GPU throttling detected during timing: 0x{bits:x}"));
+                }
+            }
+        }
+    }
+    if obj.get("host_guard_ok").and_then(Value::as_bool) == Some(false) {
+        return Err("host memory/process guard failed".into());
+    }
     if let (Some(c_before), Some(c_after)) = (c_before, c_after) {
         if c_before.is_finite() && c_after.is_finite() && c_before > 0.0 {
             // In isolated subprocess timing, telemetry is sampled before the child process starts
@@ -1235,6 +1265,42 @@ mod tests {
         let r = evaluate_case(&shared, &VerdictOptions::default());
         assert_eq!(r.verdict, Verdict::CheckMeasurement);
         assert!(r.reasons.iter().any(|s| s.contains("foreign compute process")));
+
+        // Historical regression from Colab A100 fused_moe (fmoe-a100-s0005, 15.36x speedup):
+        // pure SwPowerCap (0x4) at 47C with verified <=5% SM clock trim (1410 -> 1380 MHz, 2.1%)
+        // is normal 400W TDP regulation and MUST preserve Verdict::Gain, whereas >5% clock drop
+        // under 0x4 or any thermal slowdown bit (0x24) MUST fail closed as CheckMeasurement.
+        let a100_tdp = json!({
+            "schema": crate::ENVIRONMENT_SCHEMA,
+            "activity_metric": "foreign_compute_procs",
+            "foreign_procs_before": 0,
+            "foreign_procs_after": 0,
+            "sm_clock_mhz_before": 1410,
+            "sm_clock_mhz_after": 1380,
+            "temp_c_before": 44,
+            "temp_c_after": 47,
+            "throttle_reasons": "0x0000000000000004"
+        });
+        let mut fmoe_ok = base_row();
+        let arr_tdp: Vec<Value> = (0..n).map(|_| a100_tdp.clone()).collect();
+        fmoe_ok.environment_protocols = Some(json!({"control": arr_tdp.clone(), "candidate": arr_tdp}));
+        assert_eq!(evaluate_case(&fmoe_ok, &VerdictOptions::default()).verdict, Verdict::Gain);
+
+        let mut fmoe_deep_drop = fmoe_ok.clone();
+        fmoe_deep_drop.environment_protocols.as_mut().unwrap()["candidate"][0]["sm_clock_mhz_after"] =
+            json!(1250); // 11.3% drop > 5%
+        assert_eq!(
+            evaluate_case(&fmoe_deep_drop, &VerdictOptions::default()).verdict,
+            Verdict::CheckMeasurement
+        );
+
+        let mut fmoe_thermal = fmoe_ok.clone();
+        fmoe_thermal.environment_protocols.as_mut().unwrap()["candidate"][0]["throttle_reasons"] =
+            json!("0x0000000000000024"); // SwPowerCap | SwThermalSlowdown
+        assert_eq!(
+            evaluate_case(&fmoe_thermal, &VerdictOptions::default()).verdict,
+            Verdict::CheckMeasurement
+        );
     }
 
     #[test]

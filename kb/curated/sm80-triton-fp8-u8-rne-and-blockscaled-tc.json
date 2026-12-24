@@ -1,0 +1,37 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm80.triton.fp8-u8-rne-and-blockscaled-tc",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": ["sm_80", "sm_86"],
+    "wave_mode": "wave32",
+    "dsl": ["triton", "cuda"],
+    "operators": [
+      "block_scaled_mm",
+      "fp8_blockscale_fused_moe",
+      "per_token_group_quant_fp8",
+      "fp8_dynamic_per_token_quant",
+      "fused_rmsnorm_quant"
+    ],
+    "dtypes": ["fp8", "bf16", "fp32"],
+    "regimes": ["decode", "prefill", "compute_bound", "bandwidth_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek-V3 128x128 block-scaled FP8 GEMM/MoE or FP8 dynamic quantizers (float8_e4m3fn / float8_e4m3fnuz) on NVIDIA Ampere sm_80 without native FP8 Tensor Cores",
+    "when_broad": "Executing or quantizing e4m3fn / e4m3fnuz tensors in Triton on pre-Ada/Hopper NVIDIA GPUs"
+  },
+  "index_summary": "Pass FP8 tensors as uint8 views on sm_80: use 16-bit uint16->bfloat16 lossless unpack (0x3C00 e4m3fn / 0x3B80 e4m3fnuz) with coalesced [BLOCK_N, BLOCK_K] loads + tl.trans (0 spills), pre-unpacking dense GEMM operands to unlock 139 TFLOPS cp.async BF16 Tensor Cores.",
+  "payload": {
+    "symptom_or_when_to_use": "Neither fp8e4nv (float8_e4m3fn) nor fp8e4b8 (float8_e4m3fnuz) is supported as a native Triton pointer dtype on Ampere sm_80, while 32-bit int32/float32 unpack inside tl.static_range inner loops plus uncoalesced [BLOCK_K, BLOCK_N] B loads triggers 938..1536B local-memory register spills (0.10x regression).",
+    "mechanism": "Every finite 8-bit E4M3 value embeds 100% losslessly into 16-bit BF16 using zero 32-bit registers: raw = (((u16 & 0x80) << 8) | (((u16 & 0x7F) << 4) + bias16)).to(tl.bfloat16, bitcast=True) (bias16 = 0x3C00 for e4m3fn, 0x3B80 for e4m3fnuz), with exact subnormals via diff = raw - (sign16 | bias16).to(tl.bfloat16, bitcast=True); tl.where((u16 & 0x78) == 0, diff + diff, raw) (254/254 finite bytes bit-exact). Always load row-major (N, K) weights as coalesced [BLOCK_N, BLOCK_K] tiles and apply tl.trans after unpack. For large dense block_scaled_mm (M >= 512), pre-unpacking A and B once (<0.1 ms) enables BLOCK_K == GROUP_K == 128 3-stage cp.async + ldmatrix BF16 Tensor Core MMA at 139 TFLOPS (spills=0, 4.0x faster than in-loop unpack).",
+    "procedure_or_alternative": "View FP8 inputs/outputs as torch.uint8 on host and view back to float8_e4m3fn / float8_e4m3fnuz on return. For quantization, round subnormals via FP32 magic addition (ax * inv_sub_step + 12582912.0 bitcast - 0x4B400000) and normals via RNE bias (abits + 0x7FFFF + ((abits >> 20) & 1)); for e4m3fnuz, map rounded zero magnitude strictly to 0x00 so negative underflow never emits 0x80 (NaN). Avoid tl.static_range unrolling of dual-accumulator block-scaled inner loops.",
+    "memory_and_do_no_harm_contract": "Never materialize full-model dequantized FP32/BF16 expert tensors in HBM for 128/256-expert MoE; only pre-unpack dense 2D GEMM matrices whose BF16 footprint is <= 128 MiB, and stream MoE weights directly via coalesced [BLOCK_N, BLOCK_K] 16-bit unpack."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-a100-sm80.json"
+  }
+}

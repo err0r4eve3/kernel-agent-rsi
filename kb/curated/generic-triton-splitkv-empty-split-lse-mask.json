@@ -1,0 +1,31 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.splitkv-empty-split-lse-mask",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton", "cuda", "hip"],
+    "operators": ["mla_decode_attention", "paged_attention_decode", "flash_mla", "flash_attention"],
+    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
+    "regimes": ["decode", "split_kv", "ragged_seqlens"]
+  },
+  "when_conditions": {
+    "when_narrow": "Two-stage Split-KV attention where mid_out is allocated via torch.empty and short/ragged sequences produce empty splits (t_start >= t_end)",
+    "when_broad": "Split-K / Split-KV Stage-2 LSE combine over uninitialized partial output buffers"
+  },
+  "index_summary": "In Split-KV Stage-2 LSE reduction, always mask the load of mid_out with (lse > -inf) (other=0.0); zeroing only the softmax weight w=0.0 still computes uninitialized_NaN_or_Inf * 0.0 = NaN.",
+  "payload": {
+    "failure_category": "numerical_nan",
+    "symptom_or_when_to_use": "Intermittent or deterministic NaN outputs on short or heterogeneous seq_lens (e.g. [1, 19, 129] with NUM_SPLITS=4..8) when mid_out is allocated via torch.empty.",
+    "mechanism": "When Stage-1 returns early on an empty split (t_start >= t_end) after writing mid_lse = -inf without writing mid_out, recycled VRAM bytes in mid_out frequently contain IEEE-754 NaN or +/-Inf bit patterns. In IEEE-754 floating-point arithmetic, Inf * 0.0 = NaN and NaN * 0.0 = NaN, so masking only w = tl.where(lse > -inf, exp2(lse - lse_max), 0.0) before vals * w_norm poisons tl.sum(vals * w_norm, axis=0) with NaN.",
+    "procedure_or_alternative": "In Stage-2 combine, guard all-empty sequences (if lse_max == -inf: store 0.0; return), compute s_valid = (lse > float('-inf'))[:, None], and pass mask=(s_valid & d_mask[None, :]), other=0.0 into tl.load(mid_out_ptr + ...) in addition to masking w.",
+    "memory_and_do_no_harm_contract": "Never replace torch.empty(mid_out) with torch.zeros(mid_out) on large decode batches (which wastes an extra full-buffer HBM write); load-masking mid_out by (lse > -inf) in Stage-2 costs zero extra HBM traffic and actually skips global memory transactions on empty splits."
+  },
+  "provenance": {
+    "source_ref": "kb/flash-mla-split-kv-lse.md"
+  }
+}

@@ -45,6 +45,42 @@ ORACLE_CONFIG = {
 }
 
 
+def _fp8_dtype_spec_map():
+    """Return {torch_fp8_dtype: (ulp_tag, mantissa_bits, min_normal_exp)} for available FP8 types."""
+    import torch
+
+    specs = {}
+    for attr, tag, mant, min_exp in (
+        ("float8_e4m3fn", "fp8_e4m3fn", 3, -6),
+        ("float8_e4m3fnuz", "fp8_e4m3fnuz", 3, -7),
+        ("float8_e5m2", "fp8_e5m2", 2, -14),
+        ("float8_e5m2fnuz", "fp8_e5m2fnuz", 2, -15),
+    ):
+        dt = getattr(torch, attr, None)
+        if dt is not None:
+            specs[dt] = (tag, mant, min_exp)
+    return specs
+
+
+def oracle_config_for_outputs(ref_list) -> dict:
+    """Return framework oracle tolerance config, tagging 8-bit FP8 outputs explicitly."""
+    import torch
+
+    fp8_specs = _fp8_dtype_spec_map()
+    for t in ref_list or ():
+        if torch.is_tensor(t) and t.dtype in fp8_specs:
+            tag = fp8_specs[t.dtype][0]
+            return {
+                "median_atol": 1e-2,
+                "p99_atol": 8e-2,
+                "max_atol": 0.15,
+                "min_cosine": 0.999,
+                "max_norm_ratio_err": 1e-2,
+                "ulp_dtype": tag,
+            }
+    return ORACLE_CONFIG
+
+
 def die(msg, code=1):
     sys.stderr.write(msg.rstrip() + "\n")
     sys.exit(code)
@@ -215,7 +251,7 @@ def as_tuple(res):
     return (res,)
 
 
-def compare_tensors(name, got, want, atol, rtol):
+def compare_tensors(name, got, want, atol, rtol, allow_fp32_from_16bit: bool = False):
     import torch
 
     if got.shape != want.shape:
@@ -252,6 +288,15 @@ def compare_tensors(name, got, want, atol, rtol):
         if bad_cnt > 0:
             return f"{name}: {bad_cnt}/{bad.numel()} integer elements mismatch"
         return None
+    fp8_specs = _fp8_dtype_spec_map()
+    is_want_fp8 = want.dtype in fp8_specs
+    is_got_fp8 = got.dtype in fp8_specs
+    if is_want_fp8 or is_got_fp8:
+        if got.dtype != want.dtype:
+            return (
+                f"dtype_mismatch: {name} FP8 dialect mismatch: got {got.dtype}, expected {want.dtype} "
+                "(exact FP8 format parity required)"
+            )
     # Reference-locked floating-point tolerance: a candidate returning bf16/fp16 when reference
     # is fp32/fp64 is rejected rather than widening tolerance to 1e-2.
     prec_rank = {
@@ -272,17 +317,44 @@ def compare_tensors(name, got, want, atol, rtol):
         torch.bfloat16: (1e-2, 1e-2),
     }
     if want.dtype in ref_tol:
-        eff_atol = min(float(atol), ref_tol[want.dtype][0]) if want.dtype in (torch.float32, torch.float64) else float(atol)
-        eff_rtol = min(float(rtol), ref_tol[want.dtype][1]) if want.dtype in (torch.float32, torch.float64) else float(rtol)
+        if want.dtype == torch.float32 and allow_fp32_from_16bit:
+            # Fused 16-bit normalization + FP8 quantization tuples (e.g. fused_rmsnorm_quant returning
+            # (fp8_q, fp32_scale, bf16_residual)) derive fp32 scale = amax(bf16_normed) / fp8_max from a
+            # 16-bit rounded intermediate, where a 1-BF16-ULP midpoint flip shifts scale by 2^-7 (~0.78% rel,
+            # ~1.3e-4 abs). Bound to (1e-3, 1e-2) while keeping dtype-downgrade rejection strict above.
+            eff_atol = min(float(atol), 1e-3)
+            eff_rtol = min(float(rtol), 1e-2)
+        elif want.dtype in (torch.float32, torch.float64):
+            eff_atol = min(float(atol), ref_tol[want.dtype][0])
+            eff_rtol = min(float(rtol), ref_tol[want.dtype][1])
+        else:
+            eff_atol, eff_rtol = float(atol), float(rtol)
     else:
         eff_atol, eff_rtol = float(atol), float(rtol)
     g = got.detach().to(device=dev, dtype=torch.float32)
     w = want.detach().to(device=dev, dtype=torch.float32)
-    if bool(torch.isnan(g).any().item()):
-        idx = int(torch.nonzero(torch.isnan(g).flatten())[0].item())
-        return f"{name}: NaN detected in output at flat idx {idx}"
-    if bool(torch.isnan(w).any().item()):
-        return f"{name}: reference output unexpectedly contains NaN"
+    g_nan = torch.isnan(g)
+    w_nan = torch.isnan(w)
+    nan_mismatch = g_nan != w_nan
+    if bool(nan_mismatch.any().item()):
+        # E4M3 formats (float8_e4m3fn max=448, float8_e4m3fnuz max=240) lack +/-Inf encodings and represent
+        # non-saturating overflow (> finfo.max + 0.5 ULP) as NaN. Permit NaN <-> top-bin finite discrepancy
+        # strictly at the overflow saturation cliff (|finite_side| >= finfo.max - 1_ULP); any interior NaN fails closed.
+        e4m3_cliff = None
+        if is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fn", None):
+            e4m3_cliff = 416.0
+        elif is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fnuz", None):
+            e4m3_cliff = 224.0
+        if e4m3_cliff is not None:
+            finite_side_abs = torch.where(w_nan, g.abs(), w.abs())
+            illegal_nan = nan_mismatch & ~(finite_side_abs >= e4m3_cliff)
+        else:
+            illegal_nan = nan_mismatch
+        if bool(illegal_nan.any().item()):
+            idx = int(torch.nonzero(illegal_nan.flatten())[0].item())
+            if bool(g_nan.flatten()[idx].item()):
+                return f"{name}: NaN detected in output at flat idx {idx} (want {float(w.flatten()[idx].item()):.5g})"
+            return f"{name}: expected NaN mask mismatch at flat idx {idx} (got {float(g.flatten()[idx].item()):.5g})"
     pos_inf_mismatch = torch.isposinf(g) != torch.isposinf(w)
     neg_inf_mismatch = torch.isneginf(g) != torch.isneginf(w)
     inf_bad = pos_inf_mismatch | neg_inf_mismatch
@@ -295,13 +367,27 @@ def compare_tensors(name, got, want, atol, rtol):
             f"{name}: {inf_bad_cnt}/{inf_bad.numel()} signed-infinity mask elements mismatch; "
             f"first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
         )
-    finite_mask = torch.isfinite(w)
+    finite_mask = torch.isfinite(w) & torch.isfinite(g)
     if not bool(finite_mask.any().item()):
         return None
     diff = torch.zeros_like(w)
     diff[finite_mask] = (g[finite_mask] - w[finite_mask]).abs()
     tol = torch.zeros_like(w)
-    tol[finite_mask] = eff_atol + eff_rtol * w[finite_mask].abs()
+    if is_want_fp8:
+        _, mant_bits, min_exp = fp8_specs[want.dtype]
+        wv_abs = w[finite_mask].abs()
+        exp_w = torch.where(
+            wv_abs > 0.0,
+            torch.floor(torch.log2(torch.clamp(wv_abs, min=2.0 ** -30))),
+            torch.full_like(wv_abs, float(min_exp)),
+        )
+        ulp_w = torch.ldexp(
+            torch.ones_like(wv_abs),
+            (torch.clamp(exp_w, min=float(min_exp)) - float(mant_bits)).to(torch.int32),
+        )
+        tol[finite_mask] = ulp_w + eff_atol + eff_rtol * wv_abs
+    else:
+        tol[finite_mask] = eff_atol + eff_rtol * w[finite_mask].abs()
     bad = finite_mask & (diff > tol)
     bad_cnt = int(bad.sum().item())
     if bad_cnt > 0:
@@ -358,12 +444,24 @@ def compare_output_list(prefix: str, got_list, want_list, atol: float, rtol: flo
     import torch
 
     int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.bool)
+    fp8_specs = _fp8_dtype_spec_map()
+    has_fp8_and_16bit = (
+        any(torch.is_tensor(w) and w.dtype in fp8_specs for w in want_list)
+        and any(torch.is_tensor(w) and w.dtype in (torch.bfloat16, torch.float16) for w in want_list)
+    )
     per_out_err = []
     passing_floats = []
     for i in range(len(want_list)):
         w = want_list[i]
         g = got_list[i]
-        err = compare_tensors(f"{prefix}.out{i}", g, w, atol, rtol)
+        err = compare_tensors(
+            f"{prefix}.out{i}",
+            g,
+            w,
+            atol,
+            rtol,
+            allow_fp32_from_16bit=(has_fp8_and_16bit and torch.is_tensor(w) and w.dtype == torch.float32),
+        )
         per_out_err.append((i, err, g, w))
         if err is None and w.dtype not in int_dtypes:
             passing_floats.append(w)
@@ -564,6 +662,207 @@ def _corner_specs_for_operator(op_name: str, device: str):
                 "k_weight": torch.randn(HD, dtype=torch.bfloat16, device=device),
             }
         corners.append(("multi_tok17_bf16_hd64_eps1e5", {"head_num": 16, "kv_head_num": 2, "size_per_head": 64, "eps": 1e-5}, _mk_qk_multi, ()))
+    elif op_name == "paged_attention_decode":
+        def _mk_paged_shuffled():
+            torch.manual_seed(20261237)
+            num_seqs, hq, hkv, hd, bs = 3, 8, 2, 128, 16
+            max_blks = 3
+            num_blocks = 16
+            x = 8
+            perm = torch.randperm(num_blocks, dtype=torch.int32, device=device)
+            bt = perm[: num_seqs * max_blks].reshape(num_seqs, max_blks)
+            return {
+                "query": torch.randn(num_seqs, hq, hd, dtype=torch.bfloat16, device=device),
+                "k_cache": torch.randn(num_blocks, hkv, hd // x, bs, x, dtype=torch.bfloat16, device=device),
+                "v_cache": torch.randn(num_blocks, hkv, hd, bs, dtype=torch.bfloat16, device=device),
+                "block_tables": bt,
+                "seq_lens": torch.tensor([0, 19, 37], dtype=torch.int32, device=device),
+            }
+        corners.append(("shuffled_blocks_ragged_0_19_37", {}, _mk_paged_shuffled, ("aten::scaled_dot_product_attention",)))
+    elif op_name == "reshape_and_cache":
+        def _mk_cache_neg_and_nonzero():
+            torch.manual_seed(20261238)
+            ntok, nh, hd, bs, nblks = 7, 4, 64, 16, 2
+            # Non-zero existing cache + shuffled non-contiguous slots + negative (-1) masked tokens.
+            slots = torch.tensor([19, -1, 3, 27, -1, 0, 14], dtype=torch.long, device=device)
+            return {
+                "key": torch.randn(ntok, nh, hd, dtype=torch.bfloat16, device=device),
+                "value": torch.randn(ntok, nh, hd, dtype=torch.bfloat16, device=device),
+                "key_cache": torch.randn(nblks, bs, nh, hd, dtype=torch.bfloat16, device=device),
+                "value_cache": torch.randn(nblks, bs, nh, hd, dtype=torch.bfloat16, device=device),
+                "slot_mapping": slots,
+            }
+        corners.append(("shuffled_slots_neg1_nonzero_cache", {}, _mk_cache_neg_and_nonzero, ()))
+    elif op_name == "moe_sum_reduce":
+        def _mk_sum_reduce_nonunit():
+            torch.manual_seed(20261239)
+            return {"expert_outputs": torch.randn(19, 5, 769, dtype=torch.bfloat16, device=device) * 0.1}
+        corners.append(("nonunit_scale2p5_topk5_oddH769", {"routed_scaling_factor": 2.5}, _mk_sum_reduce_nonunit, ()))
+    elif op_name == "moe_count_and_sort":
+        def _mk_count_sort_sparse():
+            torch.manual_seed(20261240)
+            return {"topk_ids": torch.randint(0, 32, (7, 3), dtype=torch.int32, device=device)}
+        corners.append(("sparse_empty_experts_e32_topk3", {"num_experts": 32, "block_size": 64}, _mk_count_sort_sparse, ("aten::nonzero", "aten::_bincount")))
+    elif op_name == "linear_sigmoid_mul":
+        def _mk_lin_sig_odd():
+            torch.manual_seed(20261241)
+            M, K, N = 7, 192, 320
+            return {
+                "hidden_states": torch.randn(M, K, dtype=torch.bfloat16, device=device) * 0.1,
+                "weight": torch.randn(N, K, dtype=torch.bfloat16, device=device) * (K ** -0.5),
+                "bias": torch.randn(N, dtype=torch.bfloat16, device=device) * 0.05,
+                "post_mul_mat": torch.randn(M, N, dtype=torch.bfloat16, device=device) * 0.2,
+            }
+        corners.append(("odd_M7_K192_N320", {}, _mk_lin_sig_odd, ("aten::sigmoid",)))
+    elif op_name == "fused_moe":
+        def _mk_fused_moe_unrouted():
+            torch.manual_seed(20261242)
+            T, H, I, E, K = 9, 128, 64, 8, 2
+            logits = torch.randn(T, E, dtype=torch.float32, device=device)
+            # Force experts 3 and 6 to remain completely unrouted.
+            logits[:, 3] = -1e9
+            logits[:, 6] = -1e9
+            tw, ti = torch.topk(logits.softmax(dim=-1), K, dim=-1)
+            tw = (tw / tw.sum(dim=-1, keepdim=True)).to(torch.float32)
+            return {
+                "hidden_states": torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.2,
+                "w1": torch.randn(E, 2 * I, H, dtype=torch.bfloat16, device=device) * (H ** -0.5),
+                "w2": torch.randn(E, H, I, dtype=torch.bfloat16, device=device) * (I ** -0.5),
+                "topk_weights": tw,
+                "topk_ids": ti.to(torch.int32),
+            }
+        corners.append(("unrouted_experts_T9_E8_K2", {"num_experts": 8, "intermediate_size": 64, "top_k": 2}, _mk_fused_moe_unrouted, ("aten::index_select",)))
+    elif op_name == "per_token_group_quant_fp8":
+        def _mk_ptgq_zero_grp():
+            torch.manual_seed(20261243)
+            x = torch.randn(9, 192, dtype=torch.bfloat16, device=device)
+            x[3, 64:128] = 0.0
+            return {"x": x}
+        corners.append(("odd_rows9_zero_group_g64", {"group_size": 64}, _mk_ptgq_zero_grp, ()))
+    elif op_name == "fp8_dynamic_per_token_quant":
+        def _mk_dyn_fp8_zero_row():
+            torch.manual_seed(20261244)
+            x = torch.randn(7, 320, dtype=torch.bfloat16, device=device)
+            x[2] = 0.0
+            return {"x": x}
+        corners.append(("odd_rows7_zero_row_h320", {}, _mk_dyn_fp8_zero_row, ()))
+    elif op_name == "fused_rmsnorm_quant":
+        def _mk_rmsnorm_quant_cancel():
+            torch.manual_seed(20261245)
+            x = torch.randn(11, 256, dtype=torch.bfloat16, device=device)
+            res = torch.randn(11, 256, dtype=torch.bfloat16, device=device)
+            res[4] = -x[4]
+            w = torch.randn(256, dtype=torch.bfloat16, device=device)
+            return {"x": x, "residual": res, "weight": w}
+        corners.append(("odd_rows11_zero_row_eps1e6", {"eps": 1e-6}, _mk_rmsnorm_quant_cancel, ()))
+    elif op_name == "block_scaled_mm":
+        def _mk_bsmm_odd():
+            torch.manual_seed(20261246)
+            m, n, k, gn, gk = 19, 256, 256, 128, 128
+            fmax = torch.finfo(torch.float8_e4m3fn).max
+            ar = torch.randn(m, k, dtype=torch.float32, device=device)
+            asc = torch.clamp(ar.abs().view(m, k // gk, gk).amax(dim=-1) / fmax, min=1e-10)
+            aq = (ar / asc.repeat_interleave(gk, dim=1)).clamp(-fmax, fmax).to(torch.float8_e4m3fn)
+            br = torch.randn(n, k, dtype=torch.float32, device=device)
+            bsc = torch.clamp(br.view(n // gn, gn, k // gk, gk).amax(dim=1).amax(dim=-1) / fmax, min=1e-10)
+            bq = (br / bsc.repeat_interleave(gn, dim=0).repeat_interleave(gk, dim=1)).clamp(-fmax, fmax).to(torch.float8_e4m3fn)
+            return {"a": aq, "b": bq, "a_scales": asc, "b_scales": bsc}
+        corners.append(("unaligned_m19_n256_k256_g128", {"group_n": 128, "group_k": 128}, _mk_bsmm_odd, ("aten::bmm",)))
+    elif op_name == "fp8_blockscale_fused_moe":
+        def _mk_fp8_fmoe_unrouted():
+            torch.manual_seed(20261247)
+            dt = torch.float8_e4m3fnuz
+            fmax = torch.finfo(dt).max
+            T, H, I, E, K = 5, 256, 128, 16, 2
+            h_bf = torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.03
+            hb = h_bf.float().view(T, H // 128, 128)
+            hs = hb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / fmax
+            hq = (hb / hs).clamp(-fmax, fmax).to(dt).view(T, H)
+            w1f = torch.randn(E, 2 * I, H, dtype=torch.float32, device=device)
+            w1b = w1f.view(E, (2 * I) // 128, 128, H // 128, 128)
+            w1s = w1b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
+            w1q = (w1b / w1s).clamp(-fmax, fmax).to(dt).view(E, 2 * I, H)
+            w2f = torch.randn(E, H, I, dtype=torch.float32, device=device)
+            w2b = w2f.view(E, H // 128, 128, I // 128, 128)
+            w2s = w2b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
+            w2q = (w2b / w2s).clamp(-fmax, fmax).to(dt).view(E, H, I)
+            logits = torch.rand(T, E, device=device)
+            logits[:, 0] = -1e9
+            logits[:, 7] = -1e9
+            ti = torch.topk(logits, K, dim=1).indices.to(torch.int32)
+            tw = torch.softmax(torch.randn(T, K, device=device), dim=-1).to(torch.float32)
+            return {
+                "hidden_states": hq,
+                "w1": w1q,
+                "w2": w2q,
+                "topk_weights": tw,
+                "topk_ids": ti,
+                "a_scale": hs.squeeze(-1).to(torch.float32),
+                "fc1_scale": w1s.squeeze(2).squeeze(-1).to(torch.float32),
+                "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
+            }
+        corners.append(("unrouted_experts_T5_E16_I128", {"num_experts": 16, "intermediate_size": 128, "top_k": 2}, _mk_fp8_fmoe_unrouted, ()))
+    elif op_name == "glm53_prefill_dense" and hasattr(torch, "float8_e4m3fn"):
+        def _mk_glm53_unaligned():
+            torch.manual_seed(20261250)
+            T, O, K = 37, 263, 256
+            x = (torch.randn(T, K, dtype=torch.float32, device=device) * 0.5).to(torch.bfloat16)
+            wf = torch.randn(O, K, dtype=torch.float32, device=device) * 0.25
+            wf[:16] *= 2.0 ** -7  # include FP8 subnormals
+            w_u8 = wf.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+            ws = torch.rand(((O + 127) // 128, K // 128), dtype=torch.float32, device=device) * 0.03 + 0.005
+            return {"x": x, "w_u8": w_u8, "w_scale": ws}
+        corners.append(("unaligned_O263_subnormal_fp8", {"out_features": 263, "in_features": 256}, _mk_glm53_unaligned, ("aten::mm",)))
+    elif op_name == "unified_attention":
+        def _mk_uattn_mixed():
+            torch.manual_seed(20261251)
+            # Mix causal prefill (q_len==kv_len==19), empty seq (q_len==0), and non-causal decode (q_len=1, kv_len=35)
+            # with non-power-of-2 head_size=72 and shuffled physical KV blocks.
+            q_lens = [19, 0, 1]
+            k_lens = [19, 5, 35]
+            hq, hkv, hd, bs = 8, 2, 72, 16
+            n_seqs = 3
+            max_blks = 4
+            num_blocks = 20
+            perm = torch.randperm(num_blocks, dtype=torch.int32, device=device)
+            bt = perm[: n_seqs * max_blks].reshape(n_seqs, max_blks)
+            cu_q = torch.tensor([0, 19, 19, 20], dtype=torch.int32, device=device)
+            seq_k = torch.tensor(k_lens, dtype=torch.int32, device=device)
+            return {
+                "q": torch.randn(sum(q_lens), hq, hd, dtype=torch.bfloat16, device=device),
+                "k_cache": torch.randn(num_blocks, bs, hkv, hd, dtype=torch.bfloat16, device=device),
+                "v_cache": torch.randn(num_blocks, bs, hkv, hd, dtype=torch.bfloat16, device=device),
+                "cu_seqlens_q": cu_q,
+                "seqused_k": seq_k,
+                "block_table": bt,
+            }
+        corners.append(("mixed_causal_empty_decode_hd72_shuffled", {}, _mk_uattn_mixed, ("aten::scaled_dot_product_attention",)))
+    elif op_name == "chunk_delta_rule_output":
+        def _mk_cdro_tail():
+            torch.manual_seed(20261252)
+            B, T, HQ, HV, K, V, CS = 2, 71, 2, 4, 128, 128, 64
+            nc = (T + CS - 1) // CS
+            return {
+                "q": torch.randn(B, T, HQ, K, dtype=torch.bfloat16, device=device) * 0.05,
+                "k": torch.randn(B, T, HQ, K, dtype=torch.bfloat16, device=device) * 0.05,
+                "v": torch.randn(B, T, HV, V, dtype=torch.bfloat16, device=device) * 0.05,
+                "h": torch.randn(B, nc, HV, K, V, dtype=torch.bfloat16, device=device) * 0.05,
+                "g": -torch.rand(B, T, HV, dtype=torch.float32, device=device),
+            }
+        corners.append(("tail_T71_custom_scale_nonmono_g", {"chunk_size": 64, "scale": 0.25}, _mk_cdro_tail, ("aten::bmm",)))
+    elif op_name == "chunk_gated_delta_rule_state":
+        def _mk_cgdrs_tail():
+            torch.manual_seed(20261253)
+            B, T, HK, HV, K, V, S = 2, 69, 2, 4, 128, 128, 4
+            return {
+                "k": torch.randn(B, T, HK, K, dtype=torch.bfloat16, device=device) * 0.02,
+                "w": torch.randn(B, T, HV, K, dtype=torch.bfloat16, device=device) * 0.02,
+                "u": torch.randn(B, T, HV, V, dtype=torch.bfloat16, device=device) * 0.02,
+                "g": -torch.rand(B, T, HV, dtype=torch.float32, device=device),
+                "initial_state": torch.randn(S, HV, K, V, dtype=torch.float32, device=device) * 0.05,
+                "initial_state_indices": torch.tensor([3, 1], dtype=torch.int32, device=device),
+            }
+        corners.append(("tail_T69_sparse_state_indices", {"chunk_size": 64}, _mk_cgdrs_tail, ("aten::bmm",)))
     return corners
 
 
@@ -634,21 +933,37 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
     discrete_pairs = []
     inf_bad_total = 0
     nan_bad_total = 0
+    fp8_specs = _fp8_dtype_spec_map()
 
     for ref_t, out_t in zip(ref_list, out_list):
         if not (torch.is_tensor(ref_t) and torch.is_tensor(out_t)):
             continue
         if ref_t.numel() == 0 or ref_t.shape != out_t.shape:
             continue
-        is_float = ref_t.is_floating_point() or out_t.is_floating_point()
+        is_fp8 = ref_t.dtype in fp8_specs or out_t.dtype in fp8_specs
+        is_float = is_fp8 or ref_t.is_floating_point() or out_t.is_floating_point()
         r_f = ref_t.detach().to(device="cpu", dtype=torch.float32).flatten()
         o_f = out_t.detach().to(device="cpu", dtype=torch.float32).flatten()
-        nan_mask = torch.isnan(o_f)
-        nan_cnt = int(nan_mask.sum().item())
+        g_nan = torch.isnan(o_f)
+        w_nan = torch.isnan(r_f)
+        nan_mm = g_nan != w_nan
+        if is_fp8 and ref_t.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
+            cliff = 416.0 if ref_t.dtype == getattr(torch, "float8_e4m3fn", None) else 224.0
+            fside = torch.where(w_nan, o_f.abs(), r_f.abs())
+            illegal_nan = nan_mm & ~(fside >= cliff)
+        else:
+            illegal_nan = nan_mm
+        nan_cnt = int(illegal_nan.sum().item())
         nan_bad_total += nan_cnt
         inf_mm = (torch.isposinf(o_f) != torch.isposinf(r_f)) | (torch.isneginf(o_f) != torch.isneginf(r_f))
         inf_bad_total += int(inf_mm.sum().item())
-        pair_item = (r_f, o_f, nan_mask)
+        both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
+        if is_fp8 and bool(both_finite.any().item()):
+            rmax = float(r_f[both_finite].abs().max().item())
+            if rmax > 1.0:
+                r_f = r_f / rmax
+                o_f = o_f / rmax
+        pair_item = (r_f, o_f, both_finite)
         if is_float:
             float_pairs.append(pair_item)
         else:
@@ -661,9 +976,8 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
     per_tensor = max(64, max_points // len(selected))
     e_all: list[float] = []
     g_all: list[float | None] = []
-    for r_f, o_f, _ in selected:
-        finite_r = torch.isfinite(r_f)
-        idx = torch.nonzero(finite_r).flatten()
+    for r_f, o_f, both_finite in selected:
+        idx = torch.nonzero(both_finite).flatten()
         if idx.numel() == 0:
             continue
         step = max(1, int(idx.numel()) // per_tensor)
@@ -941,12 +1255,19 @@ def main(argv=None):
             src = f.read()
         mod = load_candidate_mod(args.source)
         for case in case_list():
-            _, init_kw, inputs_a, _ = build_inputs(prob, case, args.seed)
+            sid = _sid_for_case(prob, case)
+            spec = prob["shapes"][sid]
+            init_kw = spec.get("init_kwargs") or {}
+            inp_kw = spec.get("input_kwargs") or {}
+            torch.manual_seed(args.seed)
+            torch.cuda.manual_seed_all(args.seed)
+            inputs_a = prob["make_inputs"](**inp_kw)
             fn = make_runner(mod, init_kw)
             with torch.no_grad():
-                as_tuple(fn(**inputs_a))
+                outs = as_tuple(fn(**inputs_a))
             _SYNC()
-            del inputs_a
+            del outs, inputs_a
+            torch.cuda.empty_cache()
         bins = kernel_binaries()
         meta = extract_triton_compile_metadata(mod)
         doc = {
@@ -1075,7 +1396,7 @@ def main(argv=None):
                         "output_b": gb_s,
                         "mutated_input": bool(mut),
                         "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                        "config": ORACLE_CONFIG,
+                        "config": oracle_config_for_outputs(ref["A"]),
                     }, f, allow_nan=False)
         return errors
 
@@ -1206,7 +1527,8 @@ def main(argv=None):
         import traceback
 
         real_stdout = sys.stdout
-        data_cache = {}
+        data_cache = collections.OrderedDict()
+        data_bytes = [0]
         ref_cache = {}
         replay_cache = collections.OrderedDict()
         replay_bytes = [0]
@@ -1221,8 +1543,9 @@ def main(argv=None):
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
 
-        max_replay_bytes = int(os.environ.get("KARSI_RESIDENT_REPLAY_MAX_MB", "3072")) * 1024 * 1024
-        max_warm_bytes = int(os.environ.get("KARSI_RESIDENT_WARM_MAX_MB", "2048")) * 1024 * 1024
+        max_data_bytes = int(os.environ.get("KARSI_RESIDENT_DATA_MAX_MB", "4096")) * 1024 * 1024
+        max_replay_bytes = int(os.environ.get("KARSI_RESIDENT_REPLAY_MAX_MB", "2048")) * 1024 * 1024
+        max_warm_bytes = int(os.environ.get("KARSI_RESIDENT_WARM_MAX_MB", "1536")) * 1024 * 1024
 
         def _tensors_nbytes(obj) -> int:
             if torch.is_tensor(obj):
@@ -1289,33 +1612,54 @@ def main(argv=None):
 
         def get_case(case, seed):
             key = (case, seed)
-            if key not in data_cache:
-                data_cache[key] = build_inputs(prob, case, seed)
+            if key in data_cache:
+                data_cache.move_to_end(key)
+                case_io, _ = data_cache[key]
+            else:
+                case_io = build_inputs(prob, case, seed)
+                entry_b = _tensors_nbytes(case_io[2]) + _tensors_nbytes(case_io[3])
+                evicted = False
+                while len(data_cache) >= 1 and (data_bytes[0] + entry_b > max_data_bytes):
+                    _, (_, old_b) = data_cache.popitem(last=False)
+                    data_bytes[0] = max(0, data_bytes[0] - old_b)
+                    evicted = True
+                if evicted or entry_b >= (512 << 20):
+                    torch.cuda.empty_cache()
+                data_cache[key] = (case_io, entry_b)
+                data_bytes[0] += entry_b
             if key not in ref_cache:
                 ref_path = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}.pt")
                 if os.path.exists(ref_path):
                     try:
                         ref_cache[key] = torch.load(ref_path)
-                        return data_cache[key], ref_cache[key]
+                        return case_io, ref_cache[key]
                     except Exception:
                         pass
-                _, init_kw, ia, ib = data_cache[key]
+                _, init_kw, ia, ib = case_io
+                if (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (512 << 20):
+                    warm_cache.clear()
+                    warm_bytes[0] = 0
+                    replay_cache.clear()
+                    replay_bytes[0] = 0
+                    torch.cuda.empty_cache()
                 ref_m = prob["ref_cls"](**init_kw).eval()
                 with torch.no_grad():
                     raw_a = as_tuple(ref_m(**ia))
                     allowed_a = sorted(detect_overlapping_output_indices(raw_a, ia))
                     oa = [t.detach().cpu() for t in raw_a]
                     del raw_a
+                    torch.cuda.empty_cache()
                     raw_b = as_tuple(ref_m(**ib))
                     allowed_b = sorted(detect_overlapping_output_indices(raw_b, ib))
                     ob = [t.detach().cpu() for t in raw_b]
                     del raw_b
+                    torch.cuda.empty_cache()
                 ref_cache[key] = {"A": oa, "B": ob, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}
                 try:
                     torch.save(ref_cache[key], ref_path)
                 except Exception:
                     pass
-            return data_cache[key], ref_cache[key]
+            return case_io, ref_cache[key]
 
         def profile_cases(req):
             src = req["source_path"]
@@ -1486,7 +1830,7 @@ def main(argv=None):
                                         "output_b": gb_s,
                                         "mutated_input": bool(mut),
                                         "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                                        "config": ORACLE_CONFIG,
+                                        "config": oracle_config_for_outputs(ref["A"]),
                                     },
                                     f,
                                     allow_nan=False,

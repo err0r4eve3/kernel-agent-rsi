@@ -49,6 +49,8 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"TRAP_09 swizzle_bytes KP26 FlagTree", "maca-porting-traps-and-dsl"},
 		{"gated_delta_rule_update mrope topk_filter moe_align_block_size", "zoo-linear-attention-and-routing"},
 		{"return_indices max.s64 shfl.sync pre-exp", "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack"},
+		{"mid_out torch.empty empty split NaN lse", "karsi::generic.triton.splitkv-empty-split-lse-mask"},
+		{"float8_e4m3fnuz block_scaled_mm uint8 bitshift 12582912", "karsi::nvidia.sm80.triton.fp8-u8-rne-and-blockscaled-tc"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)

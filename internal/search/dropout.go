@@ -126,6 +126,11 @@ func (r *optimizeRun) dropoutT1Gain(ctx context.Context, id, path, family string
 // proposes what to drop: a single short run cannot see a loss of a few percent. With dropoutHarmfulOnly the
 // pruned kernel has to be faster.
 func (r *optimizeRun) notSlowerThan(ctx context.Context, original *Candidate, prunedPath string) bool {
+	if r.cfg.T1Resident != nil {
+		// Release the T1 resident worker's cached GPU tensors/allocator pool before spawning isolated
+		// paired subprocesses (matching confirmChampion's VRAM isolation invariant).
+		_ = r.cfg.T1Resident.Close()
+	}
 	id := "dropout-" + original.ID + "-paired"
 	scfg := r.screenConfig(id, prunedPath, original.Family)
 	scfg.ControlPath = original.SourcePath

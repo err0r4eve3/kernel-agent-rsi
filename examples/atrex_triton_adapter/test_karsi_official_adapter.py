@@ -239,6 +239,77 @@ class TestOfficialAdapterM2(unittest.TestCase):
         _, _, inf_cnt_bad = adapter.sample_oracle_outputs([want], [got_bad_mask])
         self.assertEqual(inf_cnt_bad, 1)
 
+    def test_fp8_compare_tensors_and_normalized_oracle_config(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+        if not hasattr(torch, "float8_e4m3fn"):
+            self.skipTest("torch.float8_e4m3fn not available")
+
+        # 1. 1-ULP FP8 midpoint flip (416 vs 448) must pass, while 2-ULP (384 vs 448) and wrong dialect must fail.
+        want_f32 = torch.linspace(-400.0, 400.0, 64, dtype=torch.float32)
+        want_f32[0] = 448.0
+        want_fp8 = want_f32.to(torch.float8_e4m3fn)
+        got_1ulp_f32 = want_fp8.to(torch.float32)
+        got_1ulp_f32[0] = 416.0  # exact 1 FP8 E4M3FN ULP below 448.0
+        got_1ulp = got_1ulp_f32.to(torch.float8_e4m3fn)
+        self.assertIsNone(adapter.compare_tensors("q_fp8", got_1ulp, want_fp8, 1e-2, 1e-2))
+
+        got_2ulp_f32 = want_fp8.to(torch.float32)
+        got_2ulp_f32[0] = 384.0  # 2 ULPs below 448.0 (diff=64 > 32 + 4.49)
+        got_2ulp = got_2ulp_f32.to(torch.float8_e4m3fn)
+        err_2ulp = adapter.compare_tensors("q_fp8", got_2ulp, want_fp8, 1e-2, 1e-2)
+        self.assertIsNotNone(err_2ulp)
+
+        if hasattr(torch, "float8_e4m3fnuz"):
+            got_wrong_dialect = torch.zeros_like(want_f32).to(torch.float8_e4m3fnuz)
+            err_dialect = adapter.compare_tensors("q_fp8", got_wrong_dialect, want_fp8, 1e-2, 1e-2)
+            self.assertIsNotNone(err_dialect)
+            self.assertIn("FP8 dialect mismatch", err_dialect)
+
+        # 2. oracle_config_for_outputs tags ulp_dtype=fp8_e4m3fn and normalizes [-448, 448] into [-1, 1].
+        scales = torch.full((4,), 0.002, dtype=torch.float32)
+        cfg = adapter.oracle_config_for_outputs([want_fp8, scales])
+        self.assertEqual(cfg.get("ulp_dtype"), "fp8_e4m3fn")
+        e_s, g_s, _ = adapter.sample_oracle_outputs([want_fp8, scales], [got_1ulp, scales])
+        self.assertLessEqual(max(abs(v) for v in e_s), 1.0001)
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(e_s, g_s)), 32.0 / 448.0 + 1e-5)
+
+        # 3. Unclamped E4M3 overflow cliff: NaN <-> 448.0 passes, whereas interior NaN (e.g. want=12.0, got=NaN) fails closed.
+        ov_want_f32 = want_f32.clone()
+        ov_want_f32[1] = float("nan")
+        ov_want_fp8 = ov_want_f32.to(torch.float8_e4m3fn)
+        ov_got_f32 = ov_want_fp8.to(torch.float32)
+        ov_got_f32[1] = 448.0
+        ov_got_fp8 = ov_got_f32.to(torch.float8_e4m3fn)
+        self.assertIsNone(adapter.compare_tensors("ov_ok", ov_got_fp8, ov_want_fp8, 1e-2, 1e-2))
+
+        bad_nan_f32 = want_fp8.to(torch.float32)
+        bad_nan_f32[10] = float("nan")  # interior value (~-273 -> NaN, |want|<416) must fail!
+        bad_nan_fp8 = bad_nan_f32.to(torch.float8_e4m3fn)
+        self.assertIsNotNone(adapter.compare_tensors("ov_bad", bad_nan_fp8, want_fp8, 1e-2, 1e-2))
+
+        # 4. Fused (fp8, fp32_scale, bf16_residual) tuple allows 1-BF16-ULP midpoint shift on fp32 scale
+        # (e.g. 7.1875/240 vs 7.21875/240 = 0.0001302) while rejecting >1% drift and keeping non-FP8 fp32 strict.
+        res_bf16 = torch.ones((4, 8), dtype=torch.bfloat16)
+        w_scale = torch.tensor([[7.1875 / 240.0], [5.46875 / 240.0], [3.0 / 240.0], [6.0 / 240.0]], dtype=torch.float32)
+        g_scale_1ulp = torch.tensor([[7.21875 / 240.0], [5.50000 / 240.0], [3.0 / 240.0], [6.0 / 240.0]], dtype=torch.float32)
+        self.assertEqual(
+            adapter.compare_output_list("rmsq", [got_1ulp, g_scale_1ulp, res_bf16], [want_fp8, w_scale, res_bf16], 1e-2, 1e-2),
+            [],
+        )
+        # Without an FP8 sibling (e.g. gated_delta_rule_update returning (bf16_out, fp32_state)), fp32 stays locked at 1e-4!
+        self.assertNotEqual(
+            adapter.compare_output_list("gdn", [res_bf16, g_scale_1ulp], [res_bf16, w_scale], 1e-2, 1e-2),
+            [],
+        )
+        # Wrong scale divisor (e.g. /448 instead of /240) in (fp8, fp32, bf16) still fails closed.
+        self.assertNotEqual(
+            adapter.compare_output_list("rmsq_bad", [got_1ulp, w_scale * (240.0 / 448.0), res_bf16], [want_fp8, w_scale, res_bf16], 1e-2, 1e-2),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

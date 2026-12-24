@@ -309,7 +309,10 @@ pub fn kl_divergence(p: &[f64], q: &[f64], eps: f64) -> Result<f64, String> {
 /// Returns the exact IEEE-754 ULP spacing near `value` for the declared floating-point dtype.
 ///
 /// Supported dtypes: `fp32`/`f32`/`float32`, `bf16`/`bfloat16`, `fp16`/`f16`/`float16`,
-/// `fp64`/`f64`/`float64`. Subnormals and zero map to the format's smallest subnormal step.
+/// `fp64`/`f64`/`float64`, `fp8_e4m3fn`/`float8_e4m3fn`/`e4m3fn`,
+/// `fp8_e4m3fnuz`/`float8_e4m3fnuz`/`e4m3fnuz`, `fp8_e5m2`/`float8_e5m2`/`e5m2`,
+/// and `fp8_e5m2fnuz`/`float8_e5m2fnuz`/`e5m2fnuz`.
+/// Subnormals and zero map to the format's smallest subnormal step.
 pub fn ulp_spacing(value: f64, dtype: &str) -> Result<f64, String> {
     if !value.is_finite() {
         return Err(format!("value must be finite, got {value}"));
@@ -319,10 +322,14 @@ pub fn ulp_spacing(value: f64, dtype: &str) -> Result<f64, String> {
         "fp32" | "f32" | "float32" => (-126i32, 127i32, 23i32, false),
         "bf16" | "bfloat16" => (-126i32, 127i32, 7i32, false),
         "fp16" | "f16" | "float16" => (-14i32, 15i32, 10i32, false),
+        "fp8_e4m3fn" | "float8_e4m3fn" | "e4m3fn" => (-6i32, 8i32, 3i32, false),
+        "fp8_e4m3fnuz" | "float8_e4m3fnuz" | "e4m3fnuz" => (-7i32, 7i32, 3i32, false),
+        "fp8_e5m2" | "float8_e5m2" | "e5m2" => (-14i32, 15i32, 2i32, false),
+        "fp8_e5m2fnuz" | "float8_e5m2fnuz" | "e5m2fnuz" => (-15i32, 15i32, 2i32, false),
         "fp64" | "f64" | "float64" => (-1022i32, 1023i32, 52i32, true),
         _ => {
             return Err(format!(
-                "unsupported ulp dtype '{dtype}' (expected fp32, bf16, fp16, or fp64)"
+                "unsupported ulp dtype '{dtype}' (expected fp32, bf16, fp16, fp8_e4m3fn, fp8_e4m3fnuz, fp8_e5m2, or fp64)"
             ))
         }
     };
@@ -1934,5 +1941,16 @@ mod tests {
             mla_ok.passed,
             "zero-crossing FlashMLA output with 1e-6 near-zero FP32 reduction residue must pass: {mla_ok:?}"
         );
+    }
+
+    #[test]
+    fn fp8_ulp_spacing_matches_e4m3_and_e5m2_formats() {
+        assert_eq!(ulp_spacing(416.0, "fp8_e4m3fn").unwrap(), 32.0);
+        assert_eq!(ulp_spacing(1.0, "fp8_e4m3fn").unwrap(), 0.125);
+        assert_eq!(ulp_spacing(0.0, "fp8_e4m3fn").unwrap(), 2.0_f64.powi(-9));
+        assert_eq!(ulp_spacing(224.0, "fp8_e4m3fnuz").unwrap(), 16.0);
+        assert_eq!(ulp_spacing(0.0, "fp8_e4m3fnuz").unwrap(), 2.0_f64.powi(-10));
+        assert_eq!(ulp_spacing(1.0, "fp8_e5m2").unwrap(), 0.25);
+        assert_eq!(ulp_spacing(0.0, "fp8_e5m2").unwrap(), 2.0_f64.powi(-16));
     }
 }

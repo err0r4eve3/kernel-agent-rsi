@@ -489,3 +489,88 @@ func TestAuditOracleSampleSignedInfinityMaskParity(t *testing.T) {
 		t.Fatalf("expected inf_mismatch_count > 0 to fail closed, got %+v", rFail)
 	}
 }
+
+func TestAuditOracleSampleFP8MidpointULPvsDialectBias(t *testing.T) {
+	v := newVerifier(t)
+	tmp := t.TempDir()
+
+	if got := ulpSpacingGo(416.0, "fp8_e4m3fn"); got != 32.0 {
+		t.Fatalf("ulpSpacingGo(416, fp8_e4m3fn) = %v, want 32", got)
+	}
+	if got := ulpSpacingGo(224.0, "fp8_e4m3fnuz"); got != 16.0 {
+		t.Fatalf("ulpSpacingGo(224, fp8_e4m3fnuz) = %v, want 16", got)
+	}
+
+	// Normalized [-1, 1] E4M3FN quantized sample where 2 midpoint points flip by 1 FP8 ULP (32/448 ≈ 0.0714).
+	const n = 256
+	expected := make([]float64, n)
+	good1ULP := make([]float64, n)
+	bad2xBias := make([]float64, n)
+	for i := 0; i < n; i++ {
+		v0 := -0.95 + 1.90*float64(i)/float64(n-1)
+		expected[i] = v0
+		good1ULP[i] = v0
+		bad2xBias[i] = 0.5 * v0 // fn vs fnuz 1-exponent-bias 2x scale error
+	}
+	good1ULP[7] = expected[7] - (32.0 / 448.0)
+	good1ULP[241] = expected[241] + (32.0 / 448.0)
+
+	fp8Cfg := map[string]any{
+		"median_atol":        1e-2,
+		"p99_atol":           8e-2,
+		"max_atol":           0.15,
+		"min_cosine":         0.999,
+		"max_norm_ratio_err": 1e-2,
+		"ulp_dtype":          "fp8_e4m3fn",
+	}
+
+	// 1. Without fp8 ulp_dtype, clampOracleConfig caps max_atol at 0.05 and rejects 0.0714.
+	nonFP8Cfg := map[string]any{
+		"median_atol":        1e-2,
+		"p99_atol":           8e-2,
+		"max_atol":           0.15,
+		"min_cosine":         0.999,
+		"max_norm_ratio_err": 1e-2,
+		"ulp_dtype":          "bf16",
+	}
+	pClamped := writeOracleJSON(t, tmp, "bf16_clamped.json", map[string]any{
+		"expected": expected,
+		"output":   good1ULP,
+		"config":   nonFP8Cfg,
+	})
+	rClamped, err := AuditOracleSample(v, pClamped, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample bf16_clamped: %v", err)
+	}
+	if rClamped.Passed || rClamped.CandidateAccepted {
+		t.Fatalf("expected non-FP8 ulp_dtype to stay clamped at max_atol=0.05 and reject 0.0714 spike, got %+v", rClamped)
+	}
+
+	// 2. With fp8_e4m3fn ulp_dtype, sparse 1-ULP midpoint rounding passes AND self-audit kills all illegal mutants.
+	pGoodFP8 := writeOracleJSON(t, tmp, "fp8_good_1ulp.json", map[string]any{
+		"expected": expected,
+		"output":   good1ULP,
+		"config":   fp8Cfg,
+	})
+	rGoodFP8, err := AuditOracleSample(v, pGoodFP8, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample fp8_good_1ulp: %v", err)
+	}
+	if !rGoodFP8.Passed || !rGoodFP8.CandidateAccepted || !rGoodFP8.OracleSound {
+		t.Fatalf("expected sparse 1-ULP FP8 midpoint rounding to pass with sound oracle, got %+v", rGoodFP8)
+	}
+
+	// 3. fn vs fnuz 2x exponent-bias scale error fails strictly.
+	pBadBias := writeOracleJSON(t, tmp, "fp8_bad_2x_bias.json", map[string]any{
+		"expected": expected,
+		"output":   bad2xBias,
+		"config":   fp8Cfg,
+	})
+	rBadBias, err := AuditOracleSample(v, pBadBias, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample fp8_bad_2x_bias: %v", err)
+	}
+	if rBadBias.Passed || rBadBias.CandidateAccepted {
+		t.Fatalf("expected 2x FP8 exponent-bias error to be rejected, got %+v", rBadBias)
+	}
+}

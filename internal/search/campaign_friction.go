@@ -46,7 +46,11 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 	}
 	switch {
 	case verdict == "NOISY" || verdict == "CHECK_MEASUREMENT":
-		add("tool-failure", "noisy-timing", fmt.Sprintf("The timing was too unstable for a verdict (%s).", verdict))
+		msg := fmt.Sprintf("The timing was too unstable for a verdict (%s).", verdict)
+		if diag != "" {
+			msg = fmt.Sprintf("The timing was too unstable for a verdict (%s): %s", verdict, clipMiddle(diag, 200))
+		}
+		add("tool-failure", "noisy-timing", msg)
 	case failedVerdict(verdict):
 		if took := ranFor(s); took >= slowFailure {
 			add("wasted-effort", "slow-failure:"+strings.ToLower(verdict),
@@ -62,7 +66,7 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 	if s.ZeroGPUT0 && len(before) > 0 && before[len(before)-1].ZeroGPUT0 {
 		add("hook-false-positive", "t0-repeat", "Two submissions in a row were rejected by the static rules (T0).")
 	}
-	if s.Purpose == campaign.PurposeScore && verdict != "GAIN" && verdict != "NOISY" && verdict != "CHECK_MEASUREMENT" {
+	if s.Purpose == campaign.PurposeScore && verdict != "GAIN" && verdict != "NOISY" && verdict != "CHECK_MEASUREMENT" && verdict != "EVALUATION_ERROR" {
 		for _, p := range before {
 			if p.Purpose == campaign.PurposeQuick && p.SourceSHA256 == s.SourceSHA256 && resultVerdict(p) == "PASS_FASTER" {
 				add("tool-failure", "quick-score-flip", fmt.Sprintf("quick said PASS_FASTER (%s), but score said %s for the same source.", p.ID, verdict))
@@ -72,6 +76,7 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 	}
 	// StuckDetector: flag non-T0 identical-source resubmission with same purpose, or A-B-A-B source oscillation
 	// (ignoring intervening T0 instant rejects so a lint typo does not hide an oscillation loop).
+	// Retrying an explicitly Retryable/infra/void submission (e.g. NOISY or EVALUATION_ERROR) is legal and not a stuck loop.
 	if !s.ZeroGPUT0 && s.SourceSHA256 != "" {
 		var nonT0 []store.Submission
 		for _, p := range before {
@@ -81,7 +86,8 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 		}
 		if len(nonT0) > 0 {
 			prev := nonT0[len(nonT0)-1]
-			if prev.SourceSHA256 == s.SourceSHA256 && prev.Purpose == s.Purpose {
+			if prev.SourceSHA256 == s.SourceSHA256 && prev.Purpose == s.Purpose &&
+				!prev.Retryable && prev.State != store.SubmissionInfra && prev.State != store.SubmissionVoid {
 				add("wasted-effort", "stuck-loop:duplicate-source", fmt.Sprintf("Resubmitted identical source %s with the same purpose (%s) back-to-back.", prev.ID, s.Purpose))
 			} else if len(nonT0) >= 3 {
 				b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]

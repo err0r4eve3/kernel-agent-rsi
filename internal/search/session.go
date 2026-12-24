@@ -34,7 +34,7 @@ type PrefixSession struct {
 	lastParentID   string
 	lastParentSrc  string
 	lastLessons    string // lessons already in history; resent after compaction
-	feedbackSeq    int // newest feedback event already in history; per process, never persisted
+	feedbackSeq    int    // newest feedback event already in history; per process, never persisted
 	maxSourceBytes int
 	hashlineBase   bool
 	milestoneNotes []string

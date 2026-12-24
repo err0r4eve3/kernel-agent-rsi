@@ -16,52 +16,52 @@ import (
 // batch proposals, async producer-consumer prefetch, bandit scheduling, in-loop multi-fidelity
 // autotune, periodic RSI dream->gate->apply, checkpoint resume, and dispatch router codegen.
 type OptimizeConfig struct {
-	ControlPath          string                         `json:"control_path,omitempty"`
-	Cases                []int                          `json:"cases,omitempty"`
-	CaseFeatures         [][]float64                    `json:"case_features,omitempty"`
-	CaseWorkloads        []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	ControlPath   string                         `json:"control_path,omitempty"`
+	Cases         []int                          `json:"cases,omitempty"`
+	CaseFeatures  [][]float64                    `json:"case_features,omitempty"`
+	CaseWorkloads []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
 	// CaseInfoCmd prints one line per case (shape, dtype, sparsity) for the prompt. {cases} expands to the
 	// comma-separated case IDs. Without it, CaseWorkloads or CaseFeatures describe the cases.
-	CaseInfoCmd          []string                       `json:"case_info_cmd,omitempty"`
-	Strategy             Strategy                       `json:"strategy,omitempty"`
-	BeamWidth            int                            `json:"beam_width,omitempty"`
-	NumIslands           int                            `json:"num_islands,omitempty"`
-	MigrationInterval    int                            `json:"migration_interval,omitempty"`
-	Budget               int                            `json:"budget,omitempty"`
-	WallBudgetSec        int                            `json:"wall_budget_sec,omitempty"` // soft wall-clock budget; stops new iterations early so confirmChampion completes
-	BatchSize            int                            `json:"batch_size,omitempty"`
-	PrefetchDepth        int                            `json:"prefetch_depth,omitempty"` // >= 1 overlaps slow LLM generation N+1 with GPU evaluation N
-	MaxRepairAttempts    int                            `json:"max_repair_attempts,omitempty"`
-	MaxBriefBytes        int                            `json:"max_brief_bytes,omitempty"`
-	MaxSourcePromptBytes int                            `json:"max_source_prompt_bytes,omitempty"`
-	DisableEarlyStop     bool                           `json:"disable_early_stop,omitempty"`
-	EnableCrossover      bool                           `json:"enable_crossover,omitempty"`
-	AvailableFamilies    []string                       `json:"available_families,omitempty"`
-	Proposer             Proposer                       `json:"-"`
-	Adapter              *adapter.Runner                `json:"-"`
-	T1Resident           *adapter.ResidentWorker        `json:"-"`
-	Verifier             *verify.Client                 `json:"-"`
-	MemoryStore          *memory.Store                  `json:"-"`
-	KBStore              *kb.Store                      `json:"-"`
-	ArchSpec             *verify.ArchSpec               `json:"arch_spec,omitempty"`
-	HostGuard            *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
-	TuneSpace            *TuneSpace                     `json:"tune_space,omitempty"`
-	MultiFidelityTune    bool                           `json:"multi_fidelity_tune,omitempty"`
-	PromoteTopK          int                            `json:"promote_top_k,omitempty"`
-	RSIDreamInterval     int                            `json:"rsi_dream_interval,omitempty"`
-	EnableAutoRouter     bool                           `json:"enable_auto_router,omitempty"`
-	StateFile            string                         `json:"state_file,omitempty"`
-	OutputDir            string                         `json:"output_dir,omitempty"`
-	CacheFile            string                         `json:"cache_file,omitempty"`
-	SkipT0               bool                           `json:"skip_t0,omitempty"`
-	TimingMode           string                         `json:"timing_mode,omitempty"`
-	FlushBytes           int64                          `json:"flush_bytes,omitempty"`
-	PairedProcs          int                            `json:"paired_procs,omitempty"`
-	PairedSamples        int                            `json:"paired_samples,omitempty"`
-	Monitor              string                         `json:"monitor,omitempty"`
-	DeviceIndices        []int                          `json:"devices,omitempty"`
-	GPUCostPerSecUSD     float64                        `json:"gpu_cost_per_sec_usd,omitempty"`
-	ProfileSummary       string                         `json:"profile_summary,omitempty"`
+	CaseInfoCmd          []string                 `json:"case_info_cmd,omitempty"`
+	Strategy             Strategy                 `json:"strategy,omitempty"`
+	BeamWidth            int                      `json:"beam_width,omitempty"`
+	NumIslands           int                      `json:"num_islands,omitempty"`
+	MigrationInterval    int                      `json:"migration_interval,omitempty"`
+	Budget               int                      `json:"budget,omitempty"`
+	WallBudgetSec        int                      `json:"wall_budget_sec,omitempty"` // soft wall-clock budget; stops new iterations early so confirmChampion completes
+	BatchSize            int                      `json:"batch_size,omitempty"`
+	PrefetchDepth        int                      `json:"prefetch_depth,omitempty"` // >= 1 overlaps slow LLM generation N+1 with GPU evaluation N
+	MaxRepairAttempts    int                      `json:"max_repair_attempts,omitempty"`
+	MaxBriefBytes        int                      `json:"max_brief_bytes,omitempty"`
+	MaxSourcePromptBytes int                      `json:"max_source_prompt_bytes,omitempty"`
+	DisableEarlyStop     bool                     `json:"disable_early_stop,omitempty"`
+	EnableCrossover      bool                     `json:"enable_crossover,omitempty"`
+	AvailableFamilies    []string                 `json:"available_families,omitempty"`
+	Proposer             Proposer                 `json:"-"`
+	Adapter              *adapter.Runner          `json:"-"`
+	T1Resident           *adapter.ResidentWorker  `json:"-"`
+	Verifier             *verify.Client           `json:"-"`
+	MemoryStore          *memory.Store            `json:"-"`
+	KBStore              *kb.Store                `json:"-"`
+	ArchSpec             *verify.ArchSpec         `json:"arch_spec,omitempty"`
+	HostGuard            *adapter.HostGuardConfig `json:"host_guard,omitempty"`
+	TuneSpace            *TuneSpace               `json:"tune_space,omitempty"`
+	MultiFidelityTune    bool                     `json:"multi_fidelity_tune,omitempty"`
+	PromoteTopK          int                      `json:"promote_top_k,omitempty"`
+	RSIDreamInterval     int                      `json:"rsi_dream_interval,omitempty"`
+	EnableAutoRouter     bool                     `json:"enable_auto_router,omitempty"`
+	StateFile            string                   `json:"state_file,omitempty"`
+	OutputDir            string                   `json:"output_dir,omitempty"`
+	CacheFile            string                   `json:"cache_file,omitempty"`
+	SkipT0               bool                     `json:"skip_t0,omitempty"`
+	TimingMode           string                   `json:"timing_mode,omitempty"`
+	FlushBytes           int64                    `json:"flush_bytes,omitempty"`
+	PairedProcs          int                      `json:"paired_procs,omitempty"`
+	PairedSamples        int                      `json:"paired_samples,omitempty"`
+	Monitor              string                   `json:"monitor,omitempty"`
+	DeviceIndices        []int                    `json:"devices,omitempty"`
+	GPUCostPerSecUSD     float64                  `json:"gpu_cost_per_sec_usd,omitempty"`
+	ProfileSummary       string                   `json:"profile_summary,omitempty"`
 	// CaseWeights weights case latencies in the selection objective (default: total time).
 	CaseWeights map[int]float64 `json:"case_weights,omitempty"`
 	// SkipChampionConfirm disables the fresh confirmation re-test of the best candidate.
@@ -92,26 +92,26 @@ type OptimizeConfig struct {
 	MaxReplaceBytes         int      `json:"max_replace_bytes,omitempty"`
 
 	// Unified architecture wiring (optional; zero values keep legacy behavior).
-	Store              *store.DB            `json:"-"`
-	CampaignID         string               `json:"campaign_id,omitempty"`
-	SealRoot           string               `json:"seal_root,omitempty"`
-	VerifierRulesDir   string               `json:"verifier_rules_dir,omitempty"`
-	MemoryRoot         string               `json:"memory_root,omitempty"`
-	DBPath             string               `json:"db_path,omitempty"`
-	Scheduler          *scheduler.Scheduler `json:"-"`
-	Probes             *probe.Registry      `json:"-"`
-	OrchestrateClient  *gateway.LLMClient   `json:"-"`
-	UseToolMicroLoop   bool                 `json:"use_tool_micro_loop,omitempty"`
-	MaxToolTurns       int                  `json:"max_tool_turns,omitempty"`
-	ProfilerBackend    string               `json:"profiler_backend,omitempty"`
-	SearchResidentT2   bool                 `json:"search_resident_t2,omitempty"`
-	ObjectiveMode      string               `json:"objective_mode,omitempty"`
-	EnableDropout      bool                 `json:"enable_dropout,omitempty"`
+	Store             *store.DB            `json:"-"`
+	CampaignID        string               `json:"campaign_id,omitempty"`
+	SealRoot          string               `json:"seal_root,omitempty"`
+	VerifierRulesDir  string               `json:"verifier_rules_dir,omitempty"`
+	MemoryRoot        string               `json:"memory_root,omitempty"`
+	DBPath            string               `json:"db_path,omitempty"`
+	Scheduler         *scheduler.Scheduler `json:"-"`
+	Probes            *probe.Registry      `json:"-"`
+	OrchestrateClient *gateway.LLMClient   `json:"-"`
+	UseToolMicroLoop  bool                 `json:"use_tool_micro_loop,omitempty"`
+	MaxToolTurns      int                  `json:"max_tool_turns,omitempty"`
+	ProfilerBackend   string               `json:"profiler_backend,omitempty"`
+	SearchResidentT2  bool                 `json:"search_resident_t2,omitempty"`
+	ObjectiveMode     string               `json:"objective_mode,omitempty"`
+	EnableDropout     bool                 `json:"enable_dropout,omitempty"`
 	// dropoutHarmfulOnly keeps hunks that cost nothing measurable, compares with the baseline first, and
 	// explains itself in finalAblation. Campaigns set it: a neutral hunk may guard an input no case covers.
 	dropoutHarmfulOnly bool
-	EnablePrefixWarmup bool                 `json:"enable_prefix_warmup,omitempty"`
-	NoveltyMaxSim      float64              `json:"novelty_max_sim,omitempty"`
+	EnablePrefixWarmup bool    `json:"enable_prefix_warmup,omitempty"`
+	NoveltyMaxSim      float64 `json:"novelty_max_sim,omitempty"`
 
 	// v4 Token Efficiency, Speed & Long-Horizon options (all zero-value safe).
 	AutoDay0Tune            *bool   `json:"auto_day0_tune,omitempty"`

@@ -131,24 +131,24 @@ func extractBalancedJSON(s string) []string {
 
 // LoopConfig wires the L2 gateway client and L1 deterministic tools into the bounded proposal loop.
 type LoopConfig struct {
-	Client            *gateway.LLMClient
-	Registry          *tools.Registry
-	Verifier          *verify.Client
-	KB                *kb.Store
-	KBScope           kb.SearchOptions // keeps kb_search on cards for the target hardware
+	Client             *gateway.LLMClient
+	Registry           *tools.Registry
+	Verifier           *verify.Client
+	KB                 *kb.Store
+	KBScope            kb.SearchOptions // keeps kb_search on cards for the target hardware
 	PublicHardwareDirs []string
-	Memory            *memory.Store
-	Policy            *verify.PreflightPolicy
-	ArchSpec          *verify.ArchSpec
-	EvolvedRules      []harness.VerifierRule
-	QuickEvalFn       func(ctx context.Context, source string, cases []int) (any, error)
-	ProfileKernelFn   func(ctx context.Context, source string, cases []int, backend string) (any, error)
-	AllowWholeFile    bool
-	MaxEdits          int
-	MaxReplaceBytes   int
-	ProtectedPatterns []string
-	MaxToolTurns      int  // default DefaultMaxToolTurns, capped at MaxAllowedToolTurns
-	PreferTools       bool // use native OpenAI tools when backend supports them
+	Memory             *memory.Store
+	Policy             *verify.PreflightPolicy
+	ArchSpec           *verify.ArchSpec
+	EvolvedRules       []harness.VerifierRule
+	QuickEvalFn        func(ctx context.Context, source string, cases []int) (any, error)
+	ProfileKernelFn    func(ctx context.Context, source string, cases []int, backend string) (any, error)
+	AllowWholeFile     bool
+	MaxEdits           int
+	MaxReplaceBytes    int
+	ProtectedPatterns  []string
+	MaxToolTurns       int  // default DefaultMaxToolTurns, capped at MaxAllowedToolTurns
+	PreferTools        bool // use native OpenAI tools when backend supports them
 }
 
 // LoopRequest defines one bounded synthesis/repair micro-loop invocation.
@@ -351,16 +351,16 @@ func RunProposalLoop(ctx context.Context, cfg LoopConfig, req LoopRequest) (Loop
 			KBScope:            cfg.KBScope,
 			PublicHardwareDirs: cfg.PublicHardwareDirs,
 			Memory:             cfg.Memory,
-			Policy:            cfg.Policy,
-			ArchSpec:          cfg.ArchSpec,
-			EvolvedRules:      cfg.EvolvedRules,
-			DefaultAutoFix:    interactiveGPU,
-			AllowWholeFile:    allowWhole,
-			MaxEdits:          maxEdits,
-			MaxReplaceBytes:   maxReplace,
-			ProtectedPatterns: cfg.ProtectedPatterns,
-			QuickEvalFn:       wrappedEval,
-			ProfileKernelFn:   cfg.ProfileKernelFn,
+			Policy:             cfg.Policy,
+			ArchSpec:           cfg.ArchSpec,
+			EvolvedRules:       cfg.EvolvedRules,
+			DefaultAutoFix:     interactiveGPU,
+			AllowWholeFile:     allowWhole,
+			MaxEdits:           maxEdits,
+			MaxReplaceBytes:    maxReplace,
+			ProtectedPatterns:  cfg.ProtectedPatterns,
+			QuickEvalFn:        wrappedEval,
+			ProfileKernelFn:    cfg.ProfileKernelFn,
 			OnSubmit: func(hyp, fam string) {
 				submitted = true
 				submitHyp = hyp

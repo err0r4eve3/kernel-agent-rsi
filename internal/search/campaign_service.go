@@ -556,6 +556,7 @@ type CampaignNextView struct {
 	WorkloadsPath     string                 `json:"workloads_path,omitempty"`
 	BaselineProfile   string                 `json:"baseline_profile,omitempty"`
 	BestProfile       string                 `json:"best_profile,omitempty"` // only when best_so_far is not the parent
+	PriorExperience   string                 `json:"prior_experience,omitempty"`
 	Headroom          []string               `json:"headroom,omitempty"`
 	FailedDirections  []FailedDirection      `json:"failed_directions,omitempty"`
 	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
@@ -628,6 +629,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.RegressedCases = r.regressedCases()
 	out.AnchorCases = selectAnchorCases(r.cfg.Cases, out.LaggingCases)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
+	if r.lh != nil {
+		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), 1200)
+	}
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")

@@ -394,10 +394,10 @@ type MemoryLintConfig struct {
 }
 
 type VerdictOptions struct {
-	FloorPct            float64 `json:"floor_pct,omitempty"`
-	SigmaMult           float64 `json:"sigma_mult,omitempty"`
-	MinPairs            int     `json:"min_pairs,omitempty"`
-	ExpectedFlushBytes  *int64  `json:"expected_flush_bytes,omitempty"`
+	FloorPct                float64 `json:"floor_pct,omitempty"`
+	SigmaMult               float64 `json:"sigma_mult,omitempty"`
+	MinPairs                int     `json:"min_pairs,omitempty"`
+	ExpectedFlushBytes      *int64  `json:"expected_flush_bytes,omitempty"`
 	AllowIdenticalCases     []any   `json:"allow_identical_cases,omitempty"`
 	FWERComparisons         int     `json:"fwer_comparisons,omitempty"`
 	AnomalySpeedupThreshold float64 `json:"anomaly_speedup_threshold,omitempty"`

@@ -112,6 +112,18 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	if cfg.MemoryRoot == "" {
 		cfg.MemoryRoot = filepath.Join(root, "memory")
 	}
+	if cfg.VerifierRulesDir == "" {
+		for _, cand := range []string{filepath.Join(root, "rsi-state"), ".karsi-rsi-state"} {
+			if _, stErr := os.Stat(harness.VerifierRulesPath(cand)); stErr == nil {
+				if absCand, aerr := filepath.Abs(cand); aerr == nil {
+					cfg.VerifierRulesDir = absCand
+				} else {
+					cfg.VerifierRulesDir = cand
+				}
+				break
+			}
+		}
+	}
 	arch, err := profiler.LoadArchSpec(o.archSpecPath)
 	if err != nil {
 		return fail(err)
@@ -368,9 +380,12 @@ func cmdCampaign(args []string) error {
 		}
 	case "friction":
 		var a tools.CampaignFrictionArgs
-		fs.StringVar(&a.Kind, "kind", "", strings.Join(store.FrictionKinds, "|"))
-		fs.StringVar(&a.Text, "text", "", "root cause of the workflow problem, in one sentence")
+		fs.StringVar(&a.Kind, "kind", "", strings.Join(store.FrictionKinds, "|")+" (unknown values fall back to other)")
+		fs.StringVar(&a.Pattern, "pattern", "", "optional two-level pattern key area.symptom")
+		fs.StringVar(&a.Text, "text", "", "observable symptom of the workflow problem, in one sentence")
 		fs.StringVar(&a.Evidence, "evidence", "", "log line, file:line, command output or timing")
+		fs.StringVar(&a.Tried, "tried", "", "optional exact call or action tried (what_i_tried)")
+		fs.StringVar(&a.Workaround, "workaround", "", "optional temporary workaround used")
 		fs.Int64Var(&a.About, "about", 0, "number of the friction that this explains")
 		fs.StringVar(&a.Submission, "submission", "", "submission ID it concerns")
 		list := fs.Bool("list", false, "list the frictions instead of reporting one")

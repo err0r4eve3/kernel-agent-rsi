@@ -31,7 +31,7 @@ L4: cmd/kernel-agent-rsi, cmd/karsi-ctl, cmd/karsi-relay, cmd/karsi-rsi
 
 ```mermaid
 flowchart LR
-  AG["编码代理<br/>Codex · Claude Code · 其他"] -->|MCP 或 CLI| OP["5 个战役操作<br/>internal/tools"]
+  AG["编码代理<br/>Codex · Claude Code · 其他"] -->|MCP 或 CLI| OP["7 个战役操作<br/>internal/tools"]
   RUN["启动器<br/>campaign run"] -->|会话结束就换新会话| AG
   OP --> SV["CampaignService<br/>internal/search"]
   SV --> LG["账本与封存<br/>internal/campaign · internal/store"]
@@ -67,8 +67,8 @@ flowchart LR
 
 ## 机械门禁
 
-- `./scripts/arch_lint.sh`（A1–A6）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
-- `./scripts/real_boundary_audit.sh`（C1–C5）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性与架构 lint。
+- `./scripts/arch_lint.sh`（A1–A7）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
+- `./scripts/real_boundary_audit.sh`（C1–C7）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 
 ## Run Lifecycle & Process Environment

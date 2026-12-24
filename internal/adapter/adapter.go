@@ -45,42 +45,42 @@ type MeasureRequest struct {
 
 // MeasureResult is the JSON contract emitted by any adapter command.
 type MeasureResult struct {
-	SourceSHA256        string         `json:"source_sha256"`
-	NativeSignature     *string        `json:"native_signature"`
-	Correct             bool           `json:"correct"`
-	SamplesUs           []float64      `json:"samples_us"`
-	MedianUs            *float64       `json:"median_us"`
-	GPUEventUs          *float64       `json:"gpu_event_us,omitempty"`
-	WallUs              *float64       `json:"wall_us,omitempty"`
-	NRegs               *int           `json:"n_regs,omitempty"`
-	NSpills             *int           `json:"n_spills,omitempty"`
-	SharedBytes         *int64         `json:"shared_bytes,omitempty"`
-	CornerChecksPassed  *bool          `json:"corner_checks_passed,omitempty"`
-	CornerError         string         `json:"corner_error,omitempty"`
-	HistoryCanaryPassed    *bool  `json:"history_canary_passed,omitempty"`
-	RestoredReplayExact    *bool  `json:"restored_replay_exact,omitempty"`
-	ContinuousStepsChecked int    `json:"continuous_steps_checked,omitempty"`
-	ContinuousStepsPassed  *bool  `json:"continuous_steps_passed,omitempty"`
-	StatefulError          string `json:"stateful_error,omitempty"`
-	StorageAliasFree       *bool  `json:"storage_alias_free,omitempty"`
-	OutputLayoutPassed     *bool  `json:"output_layout_passed,omitempty"`
-	OOMKind                string `json:"oom_kind,omitempty"`
-	ColdProtocol        map[string]any `json:"cold_protocol"`
-	EnvironmentProtocol map[string]any `json:"environment_protocol"`
-	CacheDir            string         `json:"cache_dir"`
-	CompileOK           *bool          `json:"compile_ok,omitempty"`
-	CompileStderr       string         `json:"compile_stderr,omitempty"`
-	CheckStderr         string         `json:"check_stderr,omitempty"`
-	SanitizerPassed     *bool          `json:"sanitizer_passed,omitempty"`
-	SanitizerStderr     string         `json:"sanitizer_stderr,omitempty"`
-	PtxasRaw            string         `json:"ptxas_raw,omitempty"`
-	ErrorStage          string         `json:"error_stage,omitempty"`
-	ArtifactReused      bool           `json:"artifact_reused,omitempty"`
-	CheckCached         bool           `json:"check_cached,omitempty"`
-	HarnessSHA256       string         `json:"harness_sha256,omitempty"`
-	GraphReplay         bool           `json:"graph_replay,omitempty"`
-	GraphReplayReps     int            `json:"graph_replay_reps,omitempty"`
-	SharedArtifact      bool           `json:"shared_artifact,omitempty"` // compile action: one binary serves every case
+	SourceSHA256           string         `json:"source_sha256"`
+	NativeSignature        *string        `json:"native_signature"`
+	Correct                bool           `json:"correct"`
+	SamplesUs              []float64      `json:"samples_us"`
+	MedianUs               *float64       `json:"median_us"`
+	GPUEventUs             *float64       `json:"gpu_event_us,omitempty"`
+	WallUs                 *float64       `json:"wall_us,omitempty"`
+	NRegs                  *int           `json:"n_regs,omitempty"`
+	NSpills                *int           `json:"n_spills,omitempty"`
+	SharedBytes            *int64         `json:"shared_bytes,omitempty"`
+	CornerChecksPassed     *bool          `json:"corner_checks_passed,omitempty"`
+	CornerError            string         `json:"corner_error,omitempty"`
+	HistoryCanaryPassed    *bool          `json:"history_canary_passed,omitempty"`
+	RestoredReplayExact    *bool          `json:"restored_replay_exact,omitempty"`
+	ContinuousStepsChecked int            `json:"continuous_steps_checked,omitempty"`
+	ContinuousStepsPassed  *bool          `json:"continuous_steps_passed,omitempty"`
+	StatefulError          string         `json:"stateful_error,omitempty"`
+	StorageAliasFree       *bool          `json:"storage_alias_free,omitempty"`
+	OutputLayoutPassed     *bool          `json:"output_layout_passed,omitempty"`
+	OOMKind                string         `json:"oom_kind,omitempty"`
+	ColdProtocol           map[string]any `json:"cold_protocol"`
+	EnvironmentProtocol    map[string]any `json:"environment_protocol"`
+	CacheDir               string         `json:"cache_dir"`
+	CompileOK              *bool          `json:"compile_ok,omitempty"`
+	CompileStderr          string         `json:"compile_stderr,omitempty"`
+	CheckStderr            string         `json:"check_stderr,omitempty"`
+	SanitizerPassed        *bool          `json:"sanitizer_passed,omitempty"`
+	SanitizerStderr        string         `json:"sanitizer_stderr,omitempty"`
+	PtxasRaw               string         `json:"ptxas_raw,omitempty"`
+	ErrorStage             string         `json:"error_stage,omitempty"`
+	ArtifactReused         bool           `json:"artifact_reused,omitempty"`
+	CheckCached            bool           `json:"check_cached,omitempty"`
+	HarnessSHA256          string         `json:"harness_sha256,omitempty"`
+	GraphReplay            bool           `json:"graph_replay,omitempty"`
+	GraphReplayReps        int            `json:"graph_replay_reps,omitempty"`
+	SharedArtifact         bool           `json:"shared_artifact,omitempty"` // compile action: one binary serves every case
 	// OracleOutPath points to {"expected": [...], "output": [...]} samples written by the
 	// framework-owned check harness; the funnel judges them with the Rust oracle.
 	OracleOutPath string `json:"oracle_out_path,omitempty"`

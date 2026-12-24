@@ -235,12 +235,23 @@ func cmdMCP(args []string) error {
 	// Agents read the parent sources and full reports there.
 	roots = append(roots, campaigns.Root)
 
+	rootExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "root" {
+			rootExplicit = true
+		}
+	})
+	memRoot := *root
+	if !rootExplicit && *toolSet == "campaign" {
+		memRoot = filepath.Join(campaigns.Root, "memory")
+	}
+
 	c, err := verify.NewClient("")
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	st, err := memory.Open(*root, c)
+	st, err := memory.Open(memRoot, c)
 	if err != nil {
 		return err
 	}

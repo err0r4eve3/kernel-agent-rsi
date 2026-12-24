@@ -208,8 +208,8 @@ func TestNonDestructiveRegrade(t *testing.T) {
 				"control_source_sha256": strings.Repeat("a", 64), "candidate_source_sha256": strings.Repeat("b", 64),
 				"control_cache_dir": "/tmp/ca", "candidate_cache_dir": "/tmp/cb",
 				"control_native_signature": "s1", "candidate_native_signature": "s2",
-				"correct": true,
-				"pairs_us": [][]float64{{50.0, 49.0}, {50.0, 49.1}, {50.0, 48.9}}, // ~2% gain
+				"correct":               true,
+				"pairs_us":              [][]float64{{50.0, 49.0}, {50.0, 49.1}, {50.0, 48.9}}, // ~2% gain
 				"cold_protocols":        map[string]any{"control": []any{cold, cold, cold}, "candidate": []any{cold, cold, cold}},
 				"environment_protocols": map[string]any{"control": []any{env, env, env}, "candidate": []any{env, env, env}},
 			},

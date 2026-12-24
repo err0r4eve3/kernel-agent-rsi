@@ -11,12 +11,12 @@ import (
 // PlanStep is one ordered, single-hypothesis optimization step emitted by a Planner
 // (modeled after Antigravity's plan-execute dual-model/dual-effort architecture).
 type PlanStep struct {
-	StepID      string     `json:"step_id"`
-	Hypothesis  string     `json:"hypothesis"`
-	Family      string     `json:"family,omitempty"`
-	Instruction string     `json:"instruction"`
-	TargetCases []int      `json:"target_cases,omitempty"`
-	ParamSpace  *TuneSpace `json:"param_space,omitempty"`
+	StepID              string     `json:"step_id"`
+	Hypothesis          string     `json:"hypothesis"`
+	Family              string     `json:"family,omitempty"`
+	Instruction         string     `json:"instruction"`
+	TargetCases         []int      `json:"target_cases,omitempty"`
+	ParamSpace          *TuneSpace `json:"param_space,omitempty"`
 	ZeroLLM             bool       `json:"zero_llm,omitempty"`
 	StopIf              string     `json:"stop_if,omitempty"`
 	StagingTTL          int        `json:"staging_ttl,omitempty"`

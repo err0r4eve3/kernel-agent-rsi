@@ -13,16 +13,16 @@ func TestNeMoGymMaskSampleInfraDriftAndLineageFiltering(t *testing.T) {
 	trajs := []Trajectory{
 		// Place child BEFORE parent in slice to verify order-independent fixed-point lineage closure!
 		{
-			EpisodeID:   "ep-child-of-masked",
-			CampaignID:  "mask-camp",
-			ChainID:     "chain-1",
-			TurnIndex:   1,
-			ParentID:    "ep-infra-parent",
-			Cases:       []string{"1"},
-			Family:      "split-kv",
-			Verdict:     "REGRESSION",
-			SpeedupPct:  -5.0,
-			Summary:     "child built on truncated parent turn",
+			EpisodeID:  "ep-child-of-masked",
+			CampaignID: "mask-camp",
+			ChainID:    "chain-1",
+			TurnIndex:  1,
+			ParentID:   "ep-infra-parent",
+			Cases:      []string{"1"},
+			Family:     "split-kv",
+			Verdict:    "REGRESSION",
+			SpeedupPct: -5.0,
+			Summary:    "child built on truncated parent turn",
 		},
 		{
 			EpisodeID:    "ep-infra-parent",

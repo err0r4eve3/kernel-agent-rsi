@@ -18,21 +18,21 @@ import (
 
 // TopOptions configures the low-attention terminal experiment board (`karsi-ctl top`).
 type TopOptions struct {
-	DBInput   string
-	Campaign  string
-	Table     bool
-	Once      bool
-	Live      bool
-	AsJSON    bool
-	Interval  time.Duration
+	DBInput    string
+	Campaign   string
+	Table      bool
+	Once       bool
+	Live       bool
+	AsJSON     bool
+	Interval   time.Duration
 	Width      int
 	Detail     int
 	HideDetail bool
 	Steps      int
-	ForceCol  bool
-	NoColor   bool
-	Out       io.Writer
-	IsTTYFunc func() bool
+	ForceCol   bool
+	NoColor    bool
+	Out        io.Writer
+	IsTTYFunc  func() bool
 }
 
 func cmdTop(args []string) error {

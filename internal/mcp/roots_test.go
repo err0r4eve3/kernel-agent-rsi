@@ -53,6 +53,7 @@ var nonPathArgs = map[string]bool{
 	"output":           true,
 	"parent":           true,
 	"parent_id":        true,
+	"pattern":          true,
 	"profile_id":       true,
 	"profile_summary":  true,
 	"purpose":          true,
@@ -70,9 +71,11 @@ var nonPathArgs = map[string]bool{
 	"symbol":           true,
 	"text":             true,
 	"timing_mode":      true,
+	"tried":            true,
 	"unit":             true,
 	"verdict":          true,
 	"wave_mode":        true,
+	"workaround":       true,
 }
 
 func isPathArg(arg string, schema any) bool {

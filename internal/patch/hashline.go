@@ -50,12 +50,12 @@ func FormatHashlines(source string, startLine, endLine int) string {
 
 // HashlineOp describes one content-hash-anchored edit against the original snapshot.
 type HashlineOp struct {
-	Op        string `json:"op"`                  // "swap" | "replace" | "del" | "ins_after" | "ins_before"
+	Op        string `json:"op"` // "swap" | "replace" | "del" | "ins_after" | "ins_before"
 	StartLine int    `json:"start_line"`
 	StartHash string `json:"start_hash"`
-	EndLine   int    `json:"end_line,omitempty"`  // optional for replace/del; defaults to StartLine
+	EndLine   int    `json:"end_line,omitempty"` // optional for replace/del; defaults to StartLine
 	EndHash   string `json:"end_hash,omitempty"`
-	Content   string `json:"content,omitempty"`   // replacement or inserted text
+	Content   string `json:"content,omitempty"` // replacement or inserted text
 }
 
 // ParseHashlineAnchor parses anchors like "42#VK" or "42:VK" into (line, hash).

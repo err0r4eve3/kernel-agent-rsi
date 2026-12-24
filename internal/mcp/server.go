@@ -43,7 +43,7 @@ type Server struct {
 }
 
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
-var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze"}
+var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "recall"}
 
 func (s *Server) offers(name string) bool {
 	if s.NoFinish && name == "campaign_finish" {

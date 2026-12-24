@@ -284,7 +284,7 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 }
 
 var (
-	clockMHzRe      = regexp.MustCompile(`(?i)(\d+)\s*mhz`)
+	clockMHzRe       = regexp.MustCompile(`(?i)(\d+)\s*mhz`)
 	mxCoreClockLabel = regexp.MustCompile(`(?i)\b(xcore|sclk|core|graphics|shader|sm)\b`)
 )
 

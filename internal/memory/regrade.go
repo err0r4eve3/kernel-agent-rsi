@@ -12,14 +12,14 @@ import (
 
 // RegradeArtifact is persisted under regrades/<oracle_version>.json without mutating L2.
 type RegradeArtifact struct {
-	Schema        string               `json:"schema"`
-	OracleVersion string               `json:"oracle_version"`
-	Timestamp     string               `json:"timestamp"`
+	Schema        string                `json:"schema"`
+	OracleVersion string                `json:"oracle_version"`
+	Timestamp     string                `json:"timestamp"`
 	Options       verify.VerdictOptions `json:"options"`
-	OldVerdicts   map[string]string    `json:"old_verdicts"`
-	NewVerdicts   map[string]string    `json:"new_verdicts"`
-	Diff          verify.RegradeReport `json:"diff"`
-	Skipped       []string             `json:"skipped,omitempty"`
+	OldVerdicts   map[string]string     `json:"old_verdicts"`
+	NewVerdicts   map[string]string     `json:"new_verdicts"`
+	Diff          verify.RegradeReport  `json:"diff"`
+	Skipped       []string              `json:"skipped,omitempty"`
 }
 
 // Regrade re-evaluates every L2 episode with an archived paired.json using the

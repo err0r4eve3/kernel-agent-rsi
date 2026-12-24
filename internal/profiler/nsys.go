@@ -32,7 +32,7 @@ func BuildNSysStatsCommand(cfg RunConfig, reportPath string) []string {
 // ParseNSysCSV parses `nsys stats --report cuda_gpu_kern_sum --format csv` output.
 func ParseNSysCSV(raw []byte) (RawProfile, error) {
 	prof := RawProfile{
-		Backend: BackendNSys,
+		Backend:  BackendNSys,
 		RawBytes: raw,
 		MissingDimensions: []string{
 			"registers_per_thread",

@@ -22,14 +22,14 @@ type goldenFile struct {
 		ExpectedK int     `json:"expected_k"`
 	} `json:"uq_crc"`
 	UQEarlyStop []struct {
-		Name            string       `json:"name"`
-		Lambda          *float64     `json:"lambda"`
-		KMin            int          `json:"k_min"`
-		Delta           float64      `json:"delta"`
-		Rule            string       `json:"rule"`
+		Name            string        `json:"name"`
+		Lambda          *float64      `json:"lambda"`
+		KMin            int           `json:"k_min"`
+		Delta           float64       `json:"delta"`
+		Rule            string        `json:"rule"`
 		Pairs           [][2]*float64 `json:"pairs"`
-		ExpectedStopped bool         `json:"expected_stopped"`
-		ExpectedStopAt  *int         `json:"expected_stop_at"`
+		ExpectedStopped bool          `json:"expected_stopped"`
+		ExpectedStopAt  *int          `json:"expected_stop_at"`
 	} `json:"uq_early_stop"`
 	UQMonitorLoss []struct {
 		Name            string    `json:"name"`

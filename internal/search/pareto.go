@@ -8,7 +8,7 @@ import (
 // CostPoint records speedup achieved alongside compute/API cost for Pareto tracking.
 type CostPoint struct {
 	ID           string  `json:"id"`
-	Speedup      float64 `json:"speedup"`       // ratio (>1.0 is faster)
+	Speedup      float64 `json:"speedup"`        // ratio (>1.0 is faster)
 	TotalCostUSD float64 `json:"total_cost_usd"` // combined API + GPU cost
 	GPUSec       float64 `json:"gpu_sec"`
 	WallSec      float64 `json:"wall_sec"`

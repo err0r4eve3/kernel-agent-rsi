@@ -289,12 +289,33 @@ func cmdRubrics(ctx context.Context, args []string) error {
 	})
 }
 
+func loadHarnessMetricsFile(path string) (harness.HarnessArmOutcome, int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return harness.HarnessArmOutcome{}, 0, err
+	}
+	var metrics map[int]harness.HarnessCaseMetric
+	if err := json.Unmarshal(b, &metrics); err != nil {
+		return harness.HarnessArmOutcome{}, 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	maxIdx := -1
+	for idx := range metrics {
+		if idx > maxIdx {
+			maxIdx = idx
+		}
+	}
+	nTasks := max(len(metrics), maxIdx+1)
+	return harness.SummarizeCaseMetrics(path, metrics, nTasks), nTasks, nil
+}
+
 func cmdAuditTrajectory(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("audit-trajectory", flag.ContinueOnError)
 	dbSpec := fs.String("db", "", "comma-separated SQLite ledger file(s) or directory to scan read-only")
 	campaignID := fs.String("campaign", "", "optional campaign ID filter")
 	format := fs.String("format", "json", "output format: json|md")
 	outPath := fs.String("out", "", "optional output file path")
+	baseMetricsPath := fs.String("baseline-metrics", "", "optional baseline HarnessCaseMetric JSON map for EfficiencyGate check")
+	candMetricsPath := fs.String("candidate-metrics", "", "optional candidate HarnessCaseMetric JSON map for EfficiencyGate check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -305,6 +326,37 @@ func cmdAuditTrajectory(ctx context.Context, args []string) error {
 	suite, err := datarsi.AuditLedgerPaths(ctx, inputs, *campaignID)
 	if err != nil {
 		return err
+	}
+	var gateErr error
+	if strings.TrimSpace(*baseMetricsPath) != "" || strings.TrimSpace(*candMetricsPath) != "" {
+		if strings.TrimSpace(*baseMetricsPath) == "" || strings.TrimSpace(*candMetricsPath) == "" {
+			return fmt.Errorf("both --baseline-metrics and --candidate-metrics are required when running EfficiencyGate")
+		}
+		baseOut, nBase, err := loadHarnessMetricsFile(*baseMetricsPath)
+		if err != nil {
+			return err
+		}
+		candOut, nCand, err := loadHarnessMetricsFile(*candMetricsPath)
+		if err != nil {
+			return err
+		}
+		nTasks := max(nBase, nCand)
+		for i := range suite.Frictions {
+			g := &suite.Frictions[i]
+			if !g.EfficiencyGateRequired {
+				continue
+			}
+			label := g.PatternKey
+			if label == "" {
+				label = g.Signature
+			}
+			ok, _, reason := harness.CheckCandidateEfficiencyGate(label, baseOut, candOut, nTasks, harness.DefaultScreenCostCeilingRatio, false)
+			g.EfficiencyGatePassed = &ok
+			g.EfficiencyGateReason = reason
+			if !ok && gateErr == nil {
+				gateErr = fmt.Errorf("EfficiencyGate rejected %s: %s", label, reason)
+			}
+		}
 	}
 	var rendered string
 	switch strings.ToLower(strings.TrimSpace(*format)) {
@@ -325,7 +377,7 @@ func cmdAuditTrajectory(ctx context.Context, args []string) error {
 		}
 	}
 	fmt.Print(rendered)
-	return nil
+	return gateErr
 }
 
 func cmdAudit(ctx context.Context, args []string) error {

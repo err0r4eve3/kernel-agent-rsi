@@ -434,13 +434,13 @@ func exportSKBTaskBundle(task *SWEKernelTask, outRoot, pyBin string) error {
 
 	adapterRel := "{spec_dir}/../skb_karsi_adapter.py"
 	specDoc := map[string]any{
-		"compile_cmd":     []string{pyBin, adapterRel, "compile", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--cache-dir", "{cache_dir}", "--artifact", "{artifact}"},
-		"reference_cmd":   []string{pyBin, adapterRel, "reference", "--task-dir", "{spec_dir}", "--case", "{case}", "--seed", "{seed}", "--out", "{ref_out}"},
-		"check_cmd":       []string{pyBin, adapterRel, "check", "--task-dir", "{spec_dir}", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"},
-		"check_multi_cmd": []string{pyBin, adapterRel, "check-multi", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--ref-dir", "{ref_dir}", "--oracle-dir", "{oracle_dir}"},
-		"bench_cmd":       []string{pyBin, adapterRel, "bench", "--task-dir", "{spec_dir}", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"},
-		"bench_multi_cmd": []string{pyBin, adapterRel, "bench-multi", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"},
-		"harness_files":   []string{"../skb_karsi_adapter.py", "source.py", "infra.py", "task_meta.json"},
+		"compile_cmd":       []string{pyBin, adapterRel, "compile", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--cache-dir", "{cache_dir}", "--artifact", "{artifact}"},
+		"reference_cmd":     []string{pyBin, adapterRel, "reference", "--task-dir", "{spec_dir}", "--case", "{case}", "--seed", "{seed}", "--out", "{ref_out}"},
+		"check_cmd":         []string{pyBin, adapterRel, "check", "--task-dir", "{spec_dir}", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"},
+		"check_multi_cmd":   []string{pyBin, adapterRel, "check-multi", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--ref-dir", "{ref_dir}", "--oracle-dir", "{oracle_dir}"},
+		"bench_cmd":         []string{pyBin, adapterRel, "bench", "--task-dir", "{spec_dir}", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"},
+		"bench_multi_cmd":   []string{pyBin, adapterRel, "bench-multi", "--task-dir", "{spec_dir}", "--source", "{source}", "--cases", "{cases}", "--seed", "{seed}", "--cache-dir", "{cache_dir}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"},
+		"harness_files":     []string{"../skb_karsi_adapter.py", "source.py", "infra.py", "task_meta.json"},
 		"structured_errors": true,
 		"timeout_sec":       600,
 		"isolate_env":       []string{"PYTHONDONTWRITEBYTECODE=1"},

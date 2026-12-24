@@ -59,20 +59,20 @@ type OpHeadroom struct {
 
 // RegimeHeadroom summarizes headroom across one regime.
 type RegimeHeadroom struct {
-	Name          string       `json:"name"`
-	StepMs        float64      `json:"step_ms"`
-	Weight        float64      `json:"weight"`
-	TotalHeadMs   float64      `json:"total_headroom_ms"`
-	CeilingPct    float64      `json:"ceiling_pct"`
-	RelayoutMs    float64      `json:"relayout_ms"`
-	OpBreakdowns  []OpHeadroom `json:"op_breakdowns"`
+	Name         string       `json:"name"`
+	StepMs       float64      `json:"step_ms"`
+	Weight       float64      `json:"weight"`
+	TotalHeadMs  float64      `json:"total_headroom_ms"`
+	CeilingPct   float64      `json:"ceiling_pct"`
+	RelayoutMs   float64      `json:"relayout_ms"`
+	OpBreakdowns []OpHeadroom `json:"op_breakdowns"`
 }
 
 // RankedTarget ranks operators across all weighted regimes by recoverable end-to-end ceiling %.
 type RankedTarget struct {
-	Op                  OpKey   `json:"op"`
-	WeightedCeilingPct  float64 `json:"weighted_ceiling_pct"`
-	Status              string  `json:"status"`
+	Op                 OpKey   `json:"op"`
+	WeightedCeilingPct float64 `json:"weighted_ceiling_pct"`
+	Status             string  `json:"status"`
 }
 
 // HeadroomReport is the full dynamic Roofline headroom ledger used by scheduler & Stop reviewer.

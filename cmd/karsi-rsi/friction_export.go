@@ -18,16 +18,23 @@ import (
 
 // frictionLine has the fields of a line in the claude-rsi friction log.
 type frictionLine struct {
-	ID       string `json:"id"`
-	TS       string `json:"ts"`
-	Kind     string `json:"kind"`
-	Text     string `json:"text"`
-	Evidence string `json:"evidence"`
-	CWD      string `json:"cwd"`
-	Session  string `json:"session"`
-	Status   string `json:"status"`
-	Note     string `json:"note,omitempty"`
-	Resolved string `json:"resolved,omitempty"`
+	ID              string `json:"id"`
+	TS              string `json:"ts"`
+	PatternKey      string `json:"pattern_key"`
+	Kind            string `json:"kind"`
+	RawKind         string `json:"raw_kind,omitempty"`
+	Text            string `json:"text"`
+	Evidence        string `json:"evidence"`
+	WhatITried      string `json:"what_i_tried,omitempty"`
+	Workaround      string `json:"workaround,omitempty"`
+	CWD             string `json:"cwd"`
+	Session         string `json:"session"`
+	Status          string `json:"status"`
+	RecurrenceCount int64  `json:"recurrence_count"`
+	TierStatus      string `json:"tier_status"`
+	TargetAltitude  string `json:"target_altitude"`
+	Note            string `json:"note,omitempty"`
+	Resolved        string `json:"resolved,omitempty"`
 }
 
 // cmdFrictionExport writes the frictions of closed or running campaigns without changing a ledger. The file
@@ -71,8 +78,35 @@ func cmdFrictionExport(ctx context.Context, args []string) error {
 		}
 		for _, f := range rows {
 			n++
-			line := frictionLine{ID: fmt.Sprintf("k%03d", n), Kind: f.Kind, Text: mask(f.Text), Evidence: mask(f.Evidence),
-				CWD: mask(f.CampaignID), Session: f.Source, Status: f.Status, Note: mask(f.Resolution)}
+			hits := f.Hits
+			if hits < 1 {
+				hits = 1
+			}
+			tier := "incidental"
+			if hits >= 2 {
+				tier = "structural"
+			}
+			pkey := f.PatternKey
+			if pkey == "" {
+				pkey = store.DerivePatternKey(f.Kind, f.Tool, f.Signature, f.Text, "")
+			}
+			line := frictionLine{
+				ID:              fmt.Sprintf("k%03d", n),
+				PatternKey:      mask(pkey),
+				Kind:            f.Kind,
+				RawKind:         mask(f.RawKind),
+				Text:            mask(f.Text),
+				Evidence:        mask(f.Evidence),
+				WhatITried:      mask(f.WhatITried),
+				Workaround:      mask(f.Workaround),
+				CWD:             mask(f.CampaignID),
+				Session:         f.Source,
+				Status:          f.Status,
+				RecurrenceCount: hits,
+				TierStatus:      tier,
+				TargetAltitude:  store.DefaultFrictionAltitude(f.Kind, f.Signature),
+				Note:            mask(f.Resolution),
+			}
 			if t, err := time.Parse(time.RFC3339Nano, f.LastSeen); err == nil {
 				line.TS = t.Local().Format("2006-01-02T15:04:05")
 			}

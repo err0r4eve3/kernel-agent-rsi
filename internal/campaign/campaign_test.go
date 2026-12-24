@@ -147,7 +147,7 @@ func TestDynamicRooflineHeadroom(t *testing.T) {
 			},
 			ProfileBlocks: []ProfileBlock{
 				{Ops: []OpKey{{LayerKind: "attn", Operator: "mla_fused"}}, MeasuredMs: 4.0}, // floor=2.0 -> 2.0ms headroom
-				{Ops: []OpKey{{LayerKind: "ffn", Operator: "rms"}}, MeasuredMs: 0.8},       // floor=0.5 -> 0.3ms headroom
+				{Ops: []OpKey{{LayerKind: "ffn", Operator: "rms"}}, MeasuredMs: 0.8},        // floor=0.5 -> 0.3ms headroom
 			},
 			RelayoutBlocks: []RelayoutBlock{{Edge: "qk->pv", MeasuredMs: 0.2}},
 		},

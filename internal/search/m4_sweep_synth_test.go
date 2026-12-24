@@ -28,8 +28,8 @@ def eval_latency_for_case(src: str, cid: int) -> float:
     ctrl = {1: 30.0, 2: 32.0, 3: 60.0, 4: 160.0}[cid]
     if "CONTROL_KERNEL" in src:
         return ctrl
-    # Synthesized per-bucket router contains both BucketVariant0Model and BucketVariant1Model + EXACT_SHAPE_ROUTE!
-    if "EXACT_SHAPE_ROUTE" in src and "BucketVariant0Model" in src and "BucketVariant1Model" in src:
+    # Synthesized per-bucket router contains both BucketVariant0Model and BucketVariant1Model + monotonic thresholds (never EXACT_SHAPE_ROUTE)!
+    if "select_bucket_slot" in src and "BucketVariant0Model" in src and "BucketVariant1Model" in src:
         return {1: 6.0, 2: 8.0, 3: 15.0, 4: 40.0}[cid]
     if "BLOCK = 128" in src or "SPEC_V0_BLOCK = 128" in src or "SPEC_V1_BLOCK = 128" in src:
         return {1: 6.0, 2: 8.0, 3: 35.0, 4: 95.0}[cid]
@@ -278,10 +278,16 @@ class Model(nn.Module):
 		t.Fatalf("expected small shape 1 and large shape 4 routed to distinct specialists, got %+v", rep.RoutingTable)
 	}
 
-	// Double-check the synthesized .py file directly against karsi-verify T0 lint!
+	// Double-check the synthesized .py file directly against karsi-verify T0 lint and anti-overfitting rules!
 	synthBytes, err := os.ReadFile(outSynthPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(string(synthBytes), "EXACT_SHAPE_ROUTE") {
+		t.Fatalf("synthesized router must not emit EXACT_SHAPE_ROUTE dictionary:\n%s", string(synthBytes))
+	}
+	if !strings.Contains(string(synthBytes), "BUCKET_NUMEL_THRESHOLDS") {
+		t.Fatalf("expected monotonic BUCKET_NUMEL_THRESHOLDS in synthesized router:\n%s", string(synthBytes))
 	}
 	lrep, err := vc.LintKernel(string(synthBytes), &verify.PreflightPolicy{Language: "triton"})
 	if err != nil {
@@ -305,5 +311,68 @@ class Model(nn.Module):
 	scoreDone := scoreDoneRaw.(SubmissionReply)
 	if !strings.Contains(string(scoreDone.Result), `"accepted":true`) {
 		t.Fatalf("expected promoted synthesized router accepted in full T2 score, got %s", string(scoreDone.Result))
+	}
+}
+
+func TestSynthesizePythonBucketRouterDeduplicatesDeadNumStagesAndRejectsSawtoothNoise(t *testing.T) {
+	cases := []int{1, 2, 3, 4}
+	baseUs := map[int]float64{1: 40, 2: 40, 3: 40, 4: 40}
+	wls := []adapter.WorkloadCase{
+		{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, NumEl: 128}}},
+		{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{128, 128}, NumEl: 16384}}},
+		{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 128}, NumEl: 65536}}},
+		{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 128}, NumEl: 524288}}},
+	}
+
+	makeLoopFree := func(stages string) string {
+		return `import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+NUM_STAGES = ` + stages + `
+
+@triton.jit
+def _moe_row_kern(x_ptr, out_ptr, E: tl.constexpr):
+    offs = tl.arange(0, E)
+    v = tl.load(x_ptr + offs)
+    tl.store(out_ptr + offs, v)
+
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+    def forward(self, x):
+        out = torch.empty_like(x)
+        _moe_row_kern[(x.shape[0],)](x, out, E=128, num_warps=1, num_stages=NUM_STAGES)
+        return out
+`
+	}
+
+	// 1. Two loop-free @triton.jit kernels differing ONLY in dead NUM_STAGES (1 vs 3) must deduplicate (no router).
+	_, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+		{ID: "s1", Source: makeLoopFree("1"), CaseLatenciesUs: map[int]float64{1: 10, 2: 12, 3: 10, 4: 12}},
+		{ID: "s3", Source: makeLoopFree("3"), CaseLatenciesUs: map[int]float64{1: 12, 2: 10, 3: 12, 4: 10}},
+	})
+	if err != nil || ok {
+		t.Fatalf("expected loop-free dead NUM_STAGES clones to deduplicate without synthesizing router, got ok=%v err=%v", ok, err)
+	}
+
+	// 2. Two distinct sources sharing the same compiled NativeSignature (.text/.hsaco) must also deduplicate.
+	srcB := strings.ReplaceAll(makeLoopFree("1"), "num_warps=1", "num_warps=2")
+	_, ok, err = SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+		{ID: "binA", Source: makeLoopFree("1"), NativeSignature: "artifact:same-hsaco", CaseLatenciesUs: map[int]float64{1: 10, 2: 20, 3: 20, 4: 20}},
+		{ID: "binB", Source: srcB, NativeSignature: "artifact:same-hsaco", CaseLatenciesUs: map[int]float64{1: 20, 2: 10, 3: 10, 4: 10}},
+	})
+	if err != nil || ok {
+		t.Fatalf("expected identical NativeSignature specialists to deduplicate, got ok=%v err=%v", ok, err)
+	}
+
+	// 3. Alternating saw-tooth measurement jitter (+0.8% / -0.8% across shapes) must not be memorized.
+	_, ok, err = SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+		{ID: "vA", Source: makeLoopFree("1"), CaseLatenciesUs: map[int]float64{1: 9.92, 2: 10.08, 3: 9.92, 4: 10.08}},
+		{ID: "vB", Source: srcB, CaseLatenciesUs: map[int]float64{1: 10.08, 2: 9.92, 3: 10.08, 4: 9.92}},
+	})
+	if err != nil || ok {
+		t.Fatalf("expected saw-tooth jitter to be rejected without EXACT_SHAPE_ROUTE memorization, got ok=%v err=%v", ok, err)
 	}
 }

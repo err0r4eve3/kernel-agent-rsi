@@ -516,9 +516,9 @@ func ParseMcTracerJSON(raw []byte) (RawProfile, error) {
 		Name:         spans[0].name,
 		DeviceTimeUs: floatPtr(avgDur),
 		RawMetrics: map[string]float64{
-			"host_launch_gap_us":   medianGap,
-			"gpu_idle_ratio":       idleRatio,
-			"mctracer_kernel_cnt":  float64(len(spans)),
+			"host_launch_gap_us":    medianGap,
+			"gpu_idle_ratio":        idleRatio,
+			"mctracer_kernel_cnt":   float64(len(spans)),
 			"mctracer_wall_span_us": wall,
 		},
 	}

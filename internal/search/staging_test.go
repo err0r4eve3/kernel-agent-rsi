@@ -106,8 +106,8 @@ func TestOptimizeNonMonotonicStagingPromotion(t *testing.T) {
 				seenParents = append(seenParents, req.ParentID)
 				// Slight regression (-4% latency -> 52 us) but numerically correct -> should be staged!
 				return ProposalResponse{
-					Family:     "lds_layout",
-					Hypothesis: "step1 lower LDS",
+					Family:          "lds_layout",
+					Hypothesis:      "step1 lower LDS",
 					CandidateSource: `{"latency_us": 52.0, "jitter_pct": 0.2, "correct": true}`,
 				}
 			},
@@ -115,8 +115,8 @@ func TestOptimizeNonMonotonicStagingPromotion(t *testing.T) {
 				seenParents = append(seenParents, req.ParentID)
 				// Second step completes refactor on top of staged parent -> strong GAIN (40 us).
 				return ProposalResponse{
-					Family:     "reuse_r2",
-					Hypothesis: "step2 add R=2",
+					Family:          "reuse_r2",
+					Hypothesis:      "step2 add R=2",
 					CandidateSource: `{"latency_us": 40.0, "jitter_pct": 0.2, "correct": true}`,
 				}
 			},

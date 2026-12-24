@@ -28,21 +28,24 @@ type ReplayCase struct {
 
 // CaseOutcome records all 3 arms for a single ReplayCase.
 type CaseOutcome struct {
-	ID             string `json:"id"`
-	BaselinePass   bool   `json:"baseline_pass"`
-	CandidatePass  bool   `json:"candidate_pass"`
-	NoMemoryPass   bool   `json:"no_memory_pass"`
-	InvalidNoMem   bool   `json:"invalid_no_memory_pass"`
-	Regression     bool   `json:"regression"`
+	ID            string `json:"id"`
+	BaselinePass  bool   `json:"baseline_pass"`
+	CandidatePass bool   `json:"candidate_pass"`
+	NoMemoryPass  bool   `json:"no_memory_pass"`
+	InvalidNoMem  bool   `json:"invalid_no_memory_pass"`
+	Regression    bool   `json:"regression"`
 }
 
 type GateConfig struct {
-	RunID                string
-	StagingDir           string
-	Cases                []ReplayCase
-	RequireNoMemoryFail  bool
-	RequireImprovement   bool
-	StrictSources        bool
+	RunID                  string
+	StagingDir             string
+	Cases                  []ReplayCase
+	RequireNoMemoryFail    bool
+	RequireImprovement     bool
+	StrictSources          bool
+	Ratchet                RatchetConfig
+	RatchetItems           []RatchetItem
+	JudgeFalsePositiveRate float64
 }
 
 type GateReceipt struct {
@@ -62,6 +65,7 @@ type GateReceipt struct {
 	InvalidCases    int                 `json:"invalid_cases"`
 	Outcomes        []CaseOutcome       `json:"outcomes"`
 	StrictSources   bool                `json:"strict_sources,omitempty"`
+	RatchetEvicted  []string            `json:"ratchet_evicted,omitempty"`
 	StagedHashes    map[string]string   `json:"staged_hashes,omitempty"`
 	Reasons         []string            `json:"reasons,omitempty"`
 }
@@ -251,6 +255,28 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		_ = os.WriteFile(filepath.Join(candDir, "notes", ent.Name()), b, 0o644)
 	}
 
+	// Enforce Ratchet non-divergence (active capacity cap C, N_min negative-contribution eviction,
+	// and Curator Dead Region judge calibration) on the candidate note pool before evaluation.
+	ratchetPool := cfg.RatchetItems
+	if len(ratchetPool) == 0 {
+		if candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes")); rerr == nil {
+			for _, ce := range candEntries {
+				if !ce.IsDir() && strings.HasSuffix(ce.Name(), ".md") {
+					ratchetPool = append(ratchetPool, RatchetItem{ID: strings.TrimSuffix(ce.Name(), ".md")})
+				}
+			}
+		}
+	}
+	if _, evicted, rerr := RatchetEvict(ratchetPool, cfg.Ratchet, cfg.JudgeFalsePositiveRate); rerr != nil {
+		rec.Passed = false
+		rec.Reasons = append(rec.Reasons, rerr.Error())
+	} else {
+		for _, ev := range evicted {
+			rec.RatchetEvicted = append(rec.RatchetEvicted, ev.ID)
+			_ = os.Remove(filepath.Join(candDir, "notes", ev.ID+".md"))
+		}
+	}
+
 	_ = baseStore.Reindex()
 	_ = candStore.Reindex()
 	_ = emptyStore.Reindex()
@@ -332,6 +358,13 @@ func Apply(live *memory.Store, runID string) error {
 	}
 
 	// Verify staged files were not modified or added between Gate and Apply BEFORE taking a backup.
+	evictedSet := make(map[string]bool, len(rec.RatchetEvicted))
+	for _, id := range rec.RatchetEvicted {
+		if !isSafeRunID(id) {
+			return fmt.Errorf("unsafe ratchet-evicted note id %q in gate receipt", id)
+		}
+		evictedSet[id+".md"] = true
+	}
 	stagedNotesDir := filepath.Join(rec.StagingDir, "notes")
 	for name, wantHash := range rec.StagedHashes {
 		if !isSafeRunID(name) {
@@ -386,10 +419,16 @@ func Apply(live *memory.Store, runID string) error {
 		return err
 	}
 
-	// Apply staged notes via mandatory Rust memlint write gate.
+	// Remove live notes evicted by Ratchet, then apply surviving staged notes via mandatory Rust memlint write gate.
+	for _, id := range rec.RatchetEvicted {
+		if err := os.Remove(filepath.Join(live.Root, "notes", id+".md")); err != nil && !os.IsNotExist(err) {
+			_ = Rollback(live, runID)
+			return err
+		}
+	}
 	var applied []string
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || evictedSet[ent.Name()] {
 			continue
 		}
 		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, ent.Name()))
@@ -404,14 +443,16 @@ func Apply(live *memory.Store, runID string) error {
 		applied = append(applied, ent.Name())
 	}
 	_, _, _ = live.RebuildL0Index(40)
+	_ = live.Reindex()
 
 	// Append ledger entry.
 	ledgerPath := filepath.Join(live.Root, "rsi-ledger.jsonl")
 	row, _ := json.Marshal(map[string]any{
-		"run_id":    runID,
-		"action":    "apply",
-		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"applied":   applied,
+		"run_id":          runID,
+		"action":          "apply",
+		"timestamp":       time.Now().UTC().Format(time.RFC3339),
+		"applied":         applied,
+		"ratchet_evicted": rec.RatchetEvicted,
 	})
 	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err == nil {

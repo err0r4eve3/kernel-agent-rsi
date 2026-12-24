@@ -17,7 +17,7 @@ func TestRelayWebStripsURLQuerySecretsFromOriginAndErrors(t *testing.T) {
 
 	secret := "AIzaRelayQueryTokenSecret555"
 	body, _ := json.Marshal(map[string]string{
-		"Text": "### Card: Vec4 Load\n- Family: memory_bandwidth\n- Hypothesis: Load float4\n- Edit: use float4\n",
+		"Text":   "### Card: Vec4 Load\n- Family: memory_bandwidth\n- Hypothesis: Load float4\n- Edit: use float4\n",
 		"Origin": "https://advisor.example.com/session?api_key=" + secret + "#top",
 	})
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/enqueue", bytes.NewReader(body))

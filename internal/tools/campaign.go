@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -46,8 +47,11 @@ type CampaignSubmitArgs struct {
 type CampaignFrictionArgs struct {
 	Campaign   string `json:"campaign,omitempty"`
 	Kind       string `json:"kind"`
+	Pattern    string `json:"pattern,omitempty"`
 	Text       string `json:"text"`
 	Evidence   string `json:"evidence"`
+	Tried      string `json:"tried,omitempty"`
+	Workaround string `json:"workaround,omitempty"`
 	About      int64  `json:"about,omitempty"`
 	Submission string `json:"submission,omitempty"`
 }
@@ -222,12 +226,15 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_friction",
-		Description: "Report a problem of the workflow instead of working around it in silence: a misleading error, a slow or broken evaluation step, a missing capability, contradictory instructions, or a check that rejects a legal kernel. Free: it costs no submission. Do not report faults of your own kernel.",
+		Description: "You SHOULD call this non-blocking tool whenever you encounter a workflow obstacle (a misleading error, a slow or broken evaluation step, a missing capability, contradictory instructions, or a check that rejects a legal kernel), even if you already worked around it. Free: it costs no submission, unknown kinds never fail validation, and known issues return an immediate assist workaround. Do not report faults of your own kernel.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"kind":       map[string]any{"type": "string", "enum": store.FrictionKinds, "description": "tool-failure: a tool or the evaluation misbehaved. missing-capability: you needed something that does not exist. wasted-effort: time was lost for no result. ambiguous-instruction or rule-conflict: the instructions. hook-false-positive: a check rejected something legal."},
-			"text":       str("One sentence with the root cause, as a checkable fact."),
+			"kind":       str("Category (" + strings.Join(store.FrictionKinds, " | ") + "; unknown values fall back to other automatically)."),
+			"pattern":    str("Optional normalized two-level pattern key area.symptom (e.g. eval.slow-loader, no file names or line numbers)."),
+			"text":       str("One sentence describing the observable symptom, as a checkable fact."),
 			"evidence":   str("Where it shows: a log line, file:line, command output or timing."),
+			"tried":      str("Optional: the exact call or action you tried before hitting the obstacle (what_i_tried)."),
+			"workaround": str("Optional: any temporary workaround you used, even if it succeeded."),
 			"about":      num("Friction number from a <hint>, when this explains it."),
 			"submission": str("Submission ID it concerns, if any."),
 		}, "kind", "text", "evidence"),

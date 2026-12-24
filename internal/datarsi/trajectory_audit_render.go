@@ -79,9 +79,19 @@ func AuditLedgerPaths(ctx context.Context, dbPaths []string, campaignFilter stri
 		}
 		audits, err := AuditCampaignTrajectories(ctx, db, p, campaignFilter)
 		if err == nil {
+			subIndex := make(map[string]store.Submission)
+			if allCIDs, cerr := db.ListCampaignIDs(ctx); cerr == nil {
+				for _, cid := range allCIDs {
+					if subs, serr := db.ListSubmissions(ctx, cid, ""); serr == nil {
+						for _, s := range subs {
+							subIndex[s.ID] = s
+						}
+					}
+				}
+			}
 			var rows []store.Friction
 			rows, err = db.ListFrictions(ctx, campaignFilter)
-			groups.add(p, rows)
+			groups.add(p, rows, subIndex)
 		}
 		_ = db.Close()
 		if err != nil {

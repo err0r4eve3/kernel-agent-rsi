@@ -28,13 +28,13 @@ const StatusRefutedElsewhere = "REFUTED_ON_OTHER_PARENT"
 
 // CoverageEntry represents one experiment/ledger row matched by ClosedIndex.
 type CoverageEntry struct {
-	ID       string   `json:"id"`
-	Source   string   `json:"source"` // episode | ledger_tsv
-	Parent   string   `json:"parent,omitempty"`
-	Cases    []string `json:"cases,omitempty"`
-	Family   string   `json:"family"`
-	Verdict  string   `json:"verdict"`
-	Summary  string   `json:"summary"`
+	ID      string   `json:"id"`
+	Source  string   `json:"source"` // episode | ledger_tsv
+	Parent  string   `json:"parent,omitempty"`
+	Cases   []string `json:"cases,omitempty"`
+	Family  string   `json:"family"`
+	Verdict string   `json:"verdict"`
+	Summary string   `json:"summary"`
 	// ParentSHA256 is empty for ledger rows and for episodes recorded before the hash was kept.
 	ParentSHA256 string `json:"parent_sha256,omitempty"`
 }

@@ -69,12 +69,36 @@ func appendBoundedSection(sb *strings.Builder, heading string, lines []string) {
 	}
 }
 
+// IsDreamEligibleEpisode enforces Verifier-as-Gatekeeper (VaG, arXiv:2608.05810) pre-commit isolation:
+// provisional, staged, rejected, void, or control-only episodes must never enter L1 dream distillation
+// where they could contaminate downstream synthesized notes across generations.
+func IsDreamEligibleEpisode(ep memory.Episode) bool {
+	v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+	switch v {
+	case "VOID", "CONTROL_ONLY", "PROVISIONAL", "STAGED", "REJECTED", "REJECTED_GATE", "UNVERIFIED":
+		return false
+	}
+	if ep.Metadata != nil {
+		for _, k := range []string{"gate_status", "status", "tier"} {
+			st := strings.ToLower(strings.TrimSpace(ep.Metadata[k]))
+			switch st {
+			case "provisional", "staged", "rejected", "void", "unverified", "control_only":
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // DeterministicSynthesizer groups episodes by (arch, family) into compact,
 // newest-first provenance-linked L1 notes split into technique-card and
 // anti-strategy sections with explicit YYYY-MM-DD verified dates and L2 scope boundaries.
 func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([]StagedNote, error) {
 	groups := make(map[dreamGroupKey][]memory.Episode)
 	for _, ep := range episodes {
+		if !IsDreamEligibleEpisode(ep) {
+			continue
+		}
 		k := episodeGroupKey(ep)
 		groups[k] = append(groups[k], ep)
 	}
@@ -156,6 +180,9 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 	}
 	latestByFamArch := make(map[string]map[string]string)
 	for _, ep := range episodes {
+		if !IsDreamEligibleEpisode(ep) {
+			continue
+		}
 		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
 			continue
@@ -174,6 +201,9 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 	seen := make(map[string]bool)
 	for i := len(episodes) - 1; i >= 0 && len(cases) < 6; i-- {
 		ep := episodes[i]
+		if !IsDreamEligibleEpisode(ep) {
+			continue
+		}
 		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
 			continue

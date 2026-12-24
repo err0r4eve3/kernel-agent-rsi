@@ -60,13 +60,13 @@ type candidateEval struct {
 	errorLines   []int
 
 	// Result of the current attempt.
-	sweepOnly bool // the proposal only sweeps parameters of the unchanged parent
-	submitted bool // id and path come from a campaign submission, whose stored copy is evaluated in place
-	id        string
-	path      string
-	src       string
-	evalStart time.Time
-	wallSec   float64
+	sweepOnly        bool // the proposal only sweeps parameters of the unchanged parent
+	submitted        bool // id and path come from a campaign submission, whose stored copy is evaluated in place
+	id               string
+	path             string
+	src              string
+	evalStart        time.Time
+	wallSec          float64
 	rep              funnel.ScreenReport
 	gainPct          float64
 	parentSpeedupPct float64
@@ -89,11 +89,11 @@ func (r *optimizeRun) evalProposal(ctx context.Context, req evalRequest) evalOut
 	}
 	for bIdx, item := range items {
 		c := &candidateEval{
-			snap:       req.snap,
-			stepInstr:  req.stepInstr,
-			stagingTTL: req.stagingTTL,
-			expectRes:  req.expectRes,
-			tag:        fmt.Sprintf("%sit%02d", r.idPrefix, req.snap.iter),
+			snap:         req.snap,
+			stepInstr:    req.stepInstr,
+			stagingTTL:   req.stagingTTL,
+			expectRes:    req.expectRes,
+			tag:          fmt.Sprintf("%sit%02d", r.idPrefix, req.snap.iter),
 			fam:          item.Family,
 			outcome:      &outcome,
 			autofixCount: item.AutofixCount,

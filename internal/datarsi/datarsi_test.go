@@ -29,14 +29,14 @@ func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
 
 	trajs := []Trajectory{
 		{
-			EpisodeID:   "ep-0",
-			CampaignID:  "mla-test",
-			Family:      "tiling-smem",
-			Verdict:     "COMPILE_ERROR",
-			SpeedupPct:  0,
-			DiffHunk:    "__shared__ float tile[64]; // unsync write",
+			EpisodeID:    "ep-0",
+			CampaignID:   "mla-test",
+			Family:       "tiling-smem",
+			Verdict:      "COMPILE_ERROR",
+			SpeedupPct:   0,
+			DiffHunk:     "__shared__ float tile[64]; // unsync write",
 			TraceExcerpt: "KP17 shared memory write unsynced",
-			Summary:     "tile write unsynced",
+			Summary:      "tile write unsynced",
 		},
 		{
 			EpisodeID:   "ep-0-r1",
@@ -51,20 +51,20 @@ func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
 			Summary:     "vectorized LDS load with barrier",
 		},
 		{
-			EpisodeID:   "ep-1",
-			CampaignID:  "mla-test",
-			Family:      "warp-reduction",
-			Verdict:     "REJECTED_T0",
+			EpisodeID:    "ep-1",
+			CampaignID:   "mla-test",
+			Family:       "warp-reduction",
+			Verdict:      "REJECTED_T0",
 			TraceExcerpt: "KP11 0xffffffff mask on warp64",
-			Summary:     "32-lane warp mask on warp64",
+			Summary:      "32-lane warp mask on warp64",
 		},
 		{
-			EpisodeID:   "ep-2",
-			CampaignID:  "mla-test",
-			Family:      "warp-reduction",
-			Verdict:     "REJECTED_T0",
+			EpisodeID:    "ep-2",
+			CampaignID:   "mla-test",
+			Family:       "warp-reduction",
+			Verdict:      "REJECTED_T0",
 			TraceExcerpt: "KP11 0xffffffff mask on warp64",
-			Summary:     "32-lane warp mask repeated",
+			Summary:      "32-lane warp mask repeated",
 		},
 	}
 

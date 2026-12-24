@@ -162,3 +162,64 @@ func TestOldLedgersListTheirSubmissionsReadOnly(t *testing.T) {
 		ro.Close()
 	}
 }
+
+func TestNormalizeKindPatternAssistAndSchema8ReadOnly(t *testing.T) {
+	ctx := context.Background()
+	if k, raw := NormalizeFrictionKind("tool_bug"); k != "tool-failure" || raw != "" {
+		t.Errorf("tool_bug: got %q %q", k, raw)
+	}
+	if k, raw := NormalizeFrictionKind("custom_complaint"); k != "other" || raw != "custom_complaint" {
+		t.Errorf("unknown kind must fall back to other and preserve raw: %q %q", k, raw)
+	}
+	pk := DerivePatternKey("tool-failure", "campaign_submit", "", "loader failed in /tmp/foo.py line 42", "eval.slow_loader.py:42")
+	if pk != "eval.slow-loader" {
+		t.Errorf("DerivePatternKey = %q, want eval.slow-loader", pk)
+	}
+
+	p := filepath.Join(t.TempDir(), "v9.db")
+	db, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := db.RecordFriction(ctx, Friction{
+		CampaignID: "c1", Source: FrictionAgent, Kind: "other", RawKind: "custom_complaint",
+		PatternKey: "eval.slow-loader", Signature: "other:eval.slow-loader",
+		Text: "weights loaded before syntax check", Evidence: "adapter.py:19",
+		WhatITried: "campaign_submit(purpose=quick)", Workaround: "ran local syntax check first",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ResolveFriction(ctx, f.ID, "move import check before weight load"); err != nil {
+		t.Fatal(err)
+	}
+	if assist := db.FindFrictionAssist(ctx, "eval.slow-loader", ""); assist != "move import check before weight load" {
+		t.Errorf("FindFrictionAssist = %q", assist)
+	}
+	// If the resolved friction recurs and reopens, its failed resolution must no longer be offered as assist.
+	if _, _, err := db.RecordFriction(ctx, Friction{
+		CampaignID: "c1", Source: FrictionAgent, Kind: "other", PatternKey: "eval.slow-loader",
+		Signature: "other:eval.slow-loader", Text: "recurred after fix", Evidence: "adapter.py:25",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if assist := db.FindFrictionAssist(ctx, "eval.slow-loader", ""); assist != "" {
+		t.Errorf("reopened friction must not offer stale resolution as assist, got %q", assist)
+	}
+	// Simulate a Schema 8 ledger lacking v9 columns; OpenReadOnly must still list frictions cleanly.
+	for _, col := range []string{"raw_kind", "pattern_key", "what_i_tried", "workaround"} {
+		if _, err := db.Raw().Exec("ALTER TABLE campaign_frictions DROP COLUMN " + col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	ro, err := OpenReadOnly(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	rows, err := ro.ListFrictions(ctx, "c1")
+	if err != nil || len(rows) != 1 || rows[0].PatternKey == "" {
+		t.Fatalf("schema 8 read-only ListFrictions: err=%v rows=%+v", err, rows)
+	}
+}

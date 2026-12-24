@@ -39,14 +39,14 @@ type ScheduleValidationReport struct {
 }
 
 type CostTableSpec struct {
-	Base   string                        `json:"base,omitempty"`
-	Global map[string][]float64          `json:"global,omitempty"`
+	Base   string                          `json:"base,omitempty"`
+	Global map[string][]float64            `json:"global,omitempty"`
 	Layers map[string]map[string][]float64 `json:"layers,omitempty"`
 }
 
 type ScalarCostTable struct {
-	Base   string                       `json:"base,omitempty"`
-	Global map[string]float64           `json:"global,omitempty"`
+	Base   string                        `json:"base,omitempty"`
+	Global map[string]float64            `json:"global,omitempty"`
 	Layers map[string]map[string]float64 `json:"layers,omitempty"`
 }
 

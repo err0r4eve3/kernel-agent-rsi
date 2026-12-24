@@ -2,11 +2,15 @@ package search
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -148,26 +152,33 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	var activeRoute measureRoute
 	specialists := make([]PythonSpecialist, 0, 12)
 	seenCanon := make(map[string]bool)
+	seenNative := make(map[string]bool)
+	equivKey := func(src string) string {
+		if strings.EqualFold(r.ext, ".py") {
+			return CanonicalPythonKernelEquivHash(src)
+		}
+		return CanonicalCodeHash(src)
+	}
 
-	evalCasesSource := func(lctx context.Context, id, src string, params map[string]string, evalCases []int) (SweepTrialSummary, map[int]float64, bool) {
+	evalCasesSource := func(lctx context.Context, id, src string, params map[string]string, evalCases []int) (SweepTrialSummary, map[int]float64, string, bool) {
 		tr := SweepTrialSummary{ID: id, Params: params}
 		if rejected := r.rejectDraft(src); rejected != nil {
 			tr.T0Passed = false
 			b, _ := json.Marshal(rejected)
 			tr.Reason = "rejected by T0: " + trimMax(string(b), 400)
-			return tr, nil, false
+			return tr, nil, "", false
 		}
 		tr.T0Passed = true
 		p := filepath.Join(sweepsDir, fmt.Sprintf("%s-%s%s", id, hashContent(src)[:10], r.ext))
 		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
 			tr.Reason = err.Error()
-			return tr, nil, false
+			return tr, nil, "", false
 		}
 		tr.SourcePath = p
 		m, merr := r.measureCases(lctx, p, evalCases)
 		if merr != nil {
 			tr.Reason = trimMax(merr.Error(), 300)
-			return tr, nil, false
+			return tr, nil, "", false
 		}
 		activeRoute = m.route
 		r.storeSourceTimings(src, m)
@@ -190,18 +201,18 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 				}
 				msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, mr.CheckStderr, mr.CompileStderr}, " "))
 				tr.Reason = fmt.Sprintf("case %d failed (%s): %s", cid, mr.ErrorStage, trimMax(msg, 240))
-				return tr, nil, false
+				return tr, nil, "", false
 			}
 			if mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed {
 				cornerOK = false
 				tr.Reason = trimMax(mr.CornerError, 240)
-				return tr, nil, false
+				return tr, nil, "", false
 			}
 			if mr.OracleOutPath != "" && r.cfg.Verifier != nil {
 				if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, mr.OracleOutPath, nil); oerr == nil && !oa.Passed {
 					tr.AllCorrect = false
 					tr.Reason = fmt.Sprintf("case %d failed oracle: %s", cid, trimMax(strings.Join(oa.Reasons, "; "), 240))
-					return tr, nil, false
+					return tr, nil, "", false
 				}
 			}
 			us := 0.0
@@ -212,7 +223,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 			if us <= 0 {
 				tr.Reason = fmt.Sprintf("case %d missing positive gpu_event_us", cid)
-				return tr, nil, false
+				return tr, nil, "", false
 			}
 			lats[cid] = us
 			base := rootBase[cid]
@@ -225,10 +236,11 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		tr.AllCorrect = true
 		tr.CornerPassed = cornerOK
 		tr.GeomeanSpeedup = round3(math.Exp(logSum / float64(len(evalCases))))
-		return tr, lats, true
+		nativeSig := specialistCompiledSig(r.sourceCacheDir(p), m.results)
+		return tr, lats, nativeSig, true
 	}
 
-	evalOneSource := func(lctx context.Context, id, src string, params map[string]string) (SweepTrialSummary, map[int]float64, bool) {
+	evalOneSource := func(lctx context.Context, id, src string, params map[string]string) (SweepTrialSummary, map[int]float64, string, bool) {
 		return evalCasesSource(lctx, id, src, params, cases)
 	}
 
@@ -236,13 +248,17 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	var bestLats map[int]float64
 	bestGeo := -1.0
 
-	recordVerified := func(id, src, path string, lats map[int]float64, geo float64) {
-		canon := CanonicalCodeHash(src)
-		if !seenCanon[canon] {
+	recordVerified := func(id, src, path, nativeSig string, lats map[int]float64, geo float64) {
+		canon := equivKey(src)
+		if !seenCanon[canon] && (nativeSig == "" || !seenNative[nativeSig]) {
 			seenCanon[canon] = true
+			if nativeSig != "" {
+				seenNative[nativeSig] = true
+			}
 			specialists = append(specialists, PythonSpecialist{
 				ID:              id,
 				Source:          src,
+				NativeSignature: nativeSig,
 				CaseLatenciesUs: lats,
 				GeomeanSpeedup:  geo,
 			})
@@ -269,15 +285,15 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
 				}
 				geo := computeCachedGeomean(cases, rootBase, pCand.CaseLatenciesUs)
-				recordVerified(parentID, baseSrc, parentPath, copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
+				recordVerified(parentID, baseSrc, parentPath, specialistCompiledSig(r.sourceCacheDir(parentPath), nil), copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
 			}
 		}
 		if bestGeo < 0 {
-			baseTrial, baseLats, ok := evalOneSource(lctx, "seed", baseSrc, nil)
+			baseTrial, baseLats, baseSig, ok := evalOneSource(lctx, "seed", baseSrc, nil)
 			reply.TrialsEvaluated++
 			reply.Trials = append(reply.Trials, baseTrial)
 			if ok {
-				recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseLats, baseTrial.GeomeanSpeedup)
+				recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseSig, baseLats, baseTrial.GeomeanSpeedup)
 			}
 		}
 
@@ -310,11 +326,11 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 							continue
 						}
 						candSrc := renderTemplate(baseSrc, pmap)
-						if seenCanon[CanonicalCodeHash(candSrc)] {
+						if seenCanon[equivKey(candSrc)] {
 							continue
 						}
 						tid := fmt.Sprintf("knob%02d", idx+1)
-						tr, _, ok := evalCasesSource(lctx, tid+"-anchor", candSrc, pmap, anchors)
+						tr, _, _, ok := evalCasesSource(lctx, tid+"-anchor", candSrc, pmap, anchors)
 						reply.TrialsEvaluated++
 						reply.Trials = append(reply.Trials, tr)
 						if ok {
@@ -330,14 +346,14 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 						}
 					}
 					for _, h := range hits[:min(2, len(hits))] {
-						if seenCanon[CanonicalCodeHash(h.candSrc)] {
+						if seenCanon[equivKey(h.candSrc)] {
 							continue
 						}
-						tr, lats, ok := evalOneSource(lctx, h.tid, h.candSrc, h.pmap)
+						tr, lats, nsig, ok := evalOneSource(lctx, h.tid, h.candSrc, h.pmap)
 						reply.TrialsEvaluated++
 						reply.Trials = append(reply.Trials, tr)
 						if ok {
-							recordVerified(h.tid, h.candSrc, tr.SourcePath, lats, tr.GeomeanSpeedup)
+							recordVerified(h.tid, h.candSrc, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
 						}
 					}
 				} else {
@@ -346,16 +362,16 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 							continue
 						}
 						candSrc := renderTemplate(baseSrc, pmap)
-						canon := CanonicalCodeHash(candSrc)
+						canon := equivKey(candSrc)
 						if seenCanon[canon] {
 							continue
 						}
 						tid := fmt.Sprintf("knob%02d", idx+1)
-						tr, lats, ok := evalOneSource(lctx, tid, candSrc, pmap)
+						tr, lats, nsig, ok := evalOneSource(lctx, tid, candSrc, pmap)
 						reply.TrialsEvaluated++
 						reply.Trials = append(reply.Trials, tr)
 						if ok {
-							recordVerified(tid, candSrc, tr.SourcePath, lats, tr.GeomeanSpeedup)
+							recordVerified(tid, candSrc, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
 						}
 					}
 				}
@@ -420,19 +436,19 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 				}
 			}
 			for _, item := range pool {
-				if seenCanon[CanonicalCodeHash(item.src)] {
+				if seenCanon[equivKey(item.src)] {
 					continue
 				}
 				if len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
 					geo := computeCachedGeomean(cases, rootBase, item.cachedLats)
-					recordVerified(item.id, item.src, item.path, item.cachedLats, geo)
+					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), item.cachedLats, geo)
 					continue
 				}
-				tr, lats, ok := evalOneSource(lctx, item.id, item.src, nil)
+				tr, lats, nsig, ok := evalOneSource(lctx, item.id, item.src, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, tr)
 				if ok {
-					recordVerified(item.id, item.src, tr.SourcePath, lats, tr.GeomeanSpeedup)
+					recordVerified(item.id, item.src, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
 				}
 			}
 
@@ -442,7 +458,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 				_ = json.Unmarshal(wb, &wlRep)
 			}
 			if router, okSynth, serr := SynthesizePythonBucketRouter(cases, rootBase, wlRep.Cases, specialists); serr == nil && okSynth {
-				synthTrial, synthLats, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
+				synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, synthTrial)
 				// Promote synthesized router only when it passes T0 + all shapes + corners and beats best single variant
@@ -693,4 +709,61 @@ func isCorrectMixedScoreResult(resultJSON string, numCases int) bool {
 		}
 	}
 	return hasGain
+}
+
+// specialistCompiledSig extracts a deterministic compiled device-code (.text/.hsaco/.cubin/.ptx)
+// digest from cacheDir when present, or falls back to non-trivial adapter NativeSignatures.
+func specialistCompiledSig(cacheDir string, runRes map[int]adapter.MeasureResult) string {
+	if cacheDir != "" {
+		if info, err := os.Stat(cacheDir); err == nil && info.IsDir() {
+			var parts []string
+			_ = filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil || d.IsDir() {
+					return nil
+				}
+				name := strings.ToLower(d.Name())
+				if strings.Contains(name, "utils") || strings.Contains(name, "launcher") {
+					return nil
+				}
+				ext := filepath.Ext(name)
+				switch ext {
+				case ".hsaco", ".cubin", ".fatbin", ".ptx", ".amdgcn", ".so":
+					if sig, serr := adapter.NativeArtifactSignature(p); serr == nil && sig != "" {
+						parts = append(parts, ext+":"+sig)
+					}
+				}
+				return nil
+			})
+			if len(parts) > 0 {
+				sort.Strings(parts)
+				sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+				return "artifact:" + hex.EncodeToString(sum[:])
+			}
+		}
+	}
+	if len(runRes) > 0 {
+		var cids []int
+		for cid := range runRes {
+			cids = append(cids, cid)
+		}
+		sort.Ints(cids)
+		var sigs []string
+		for _, cid := range cids {
+			mr := runRes[cid]
+			if mr.NativeSignature == nil || strings.TrimSpace(*mr.NativeSignature) == "" {
+				continue
+			}
+			ns := strings.TrimSpace(*mr.NativeSignature)
+			// Ignore mock signatures that simply echo the source SHA prefix.
+			if len(mr.SourceSHA256) >= 8 && strings.Contains(ns, mr.SourceSHA256[:8]) {
+				continue
+			}
+			sigs = append(sigs, fmt.Sprintf("%d:%s", cid, ns))
+		}
+		if len(sigs) == len(runRes) {
+			sum := sha256.Sum256([]byte(strings.Join(sigs, "|")))
+			return "run:" + hex.EncodeToString(sum[:])
+		}
+	}
+	return ""
 }

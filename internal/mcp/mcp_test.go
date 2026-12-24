@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -663,5 +664,65 @@ func TestMCPReadHashlinesOversizedAutoOutlineAndHintSeparation(t *testing.T) {
 	sliceBlocks := sliceRes["content"].([]map[string]any)
 	if len(sliceBlocks) != 1 {
 		t.Fatalf("expected single data block when explicit slice reaches EOF, got %d: %+v", len(sliceBlocks), sliceBlocks)
+	}
+}
+
+type countToolErrorsOps struct {
+	okCampaigns
+	calls []string
+}
+
+func (c *countToolErrorsOps) ObserveToolError(_ context.Context, _, tool, msg string) string {
+	// Mirror CampaignService's 4xx/policy filter contract in end-to-end MCP serveTool testing.
+	if strings.Contains(msg, "arguments must be a JSON object") ||
+		strings.Contains(msg, "cannot unmarshal ") ||
+		strings.Contains(msg, " is off in this server") ||
+		strings.Contains(msg, "is outside the allowed roots") {
+		return ""
+	}
+	c.calls = append(c.calls, tool+":"+msg)
+	if len(c.calls) >= 2 {
+		return "repeated error hint"
+	}
+	return ""
+}
+
+func TestServeToolSkips4xxSyntaxAndPolicyErrorsAndStaysSilentOnSingleUnknownArg(t *testing.T) {
+	root := t.TempDir()
+	ops := &countToolErrorsOps{}
+	srv := &Server{Roots: []string{root}, Campaigns: ops, Focused: true}
+
+	// 1. Malformed JSON, type unmarshal error, disabled tool, and root escape produce 0 ledger calls and 0 <hint>.
+	for _, tc := range []struct {
+		tool string
+		raw  string
+	}{
+		{"campaign_submit", `"not-an-object"`},
+		{"campaign_submit", `{"path":"` + filepath.Join(root, "k.cu") + `","parent":"root","cases":"bad-type"}`},
+		{"screen", `{}`},
+		{"campaign_submit", `{"path":"/etc/passwd","parent":"root"}`},
+	} {
+		for range 2 {
+			res := srv.serveTool(tc.tool, json.RawMessage(tc.raw))
+			if res["isError"] != true {
+				t.Fatalf("expected isError=true for %s %s", tc.tool, tc.raw)
+			}
+			if blocks := res["content"].([]map[string]any); len(blocks) != 1 {
+				t.Fatalf("expected 0 <hint> on 4xx/policy error %s, got %+v", tc.tool, blocks)
+			}
+		}
+	}
+	if len(ops.calls) != 0 {
+		t.Fatalf("expected 0 recorded frictions for 4xx/policy errors, got %v", ops.calls)
+	}
+
+	// 2. Single unknown argument is silent on hit 1 (1 block), and only asks on repeat (2 blocks).
+	res1 := srv.serveTool("campaign_next", json.RawMessage(`{"typo_field":1}`))
+	if blocks := res1["content"].([]map[string]any); len(blocks) != 1 {
+		t.Fatalf("single unknown arg must not emit <hint>, got %+v", blocks)
+	}
+	res2 := srv.serveTool("campaign_next", json.RawMessage(`{"typo_field":1}`))
+	if blocks := res2["content"].([]map[string]any); len(blocks) != 2 {
+		t.Fatalf("repeated unknown arg should emit <hint>, got %+v", blocks)
 	}
 }

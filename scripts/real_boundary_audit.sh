@@ -100,7 +100,7 @@ run_audit() {
   # Check 3: core verification and optimization APIs must have >=1 non-test production caller.
   c3_bad=0
   c3_checked=0
-  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules; do
+  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules RatchetEvict; do
     # Only enforce if the symbol is defined in internal/ or cmd/ non-test Go code.
     def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
     [ -n "$def_files" ] || continue
@@ -201,6 +201,25 @@ run_audit() {
     fi
   fi
 
+  # Check 7: Go source files under cmd/ and internal/ must be gofmt-clean.
+  if command -v gofmt >/dev/null 2>&1; then
+    gf_targets=""
+    [ -d "$root/cmd" ] && gf_targets="$gf_targets $root/cmd"
+    [ -d "$root/internal" ] && gf_targets="$gf_targets $root/internal"
+    if [ -n "$gf_targets" ]; then
+      # shellcheck disable=SC2086
+      unfmt=$(gofmt -l $gf_targets 2>/dev/null || true)
+      if [ -n "$unfmt" ]; then
+        for uf in $unfmt; do
+          echo "FAIL [C7 gofmt] ${uf#$root/} is not gofmt-formatted"
+          fails=$((fails + 1))
+        done
+      else
+        echo "PASS [C7 gofmt]"
+      fi
+    fi
+  fi
+
   echo "SUMMARY: fails=$fails warns=$warns"
   [ "$fails" -eq 0 ]
 }
@@ -281,8 +300,8 @@ run_selftest() {
   printf '// clean kernel\n' > "$good_root/examples/flash_mla_playbook/parent_mla.cu"
   printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$good_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
   printf '__global__ void vec_add(const float *a, float *b, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) b[i] = a[i]; }\n' > "$good_root/examples/cuda_adapter/parent_kernel.cu"
-  printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
-  printf 'package funnel\nfunc Run(c *Client) { c.ZooAudit() }\n' > "$good_root/internal/funnel/oracle.go"
+  printf 'package verify\n\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
+  printf 'package funnel\n\nfunc Run(c *Client) { c.ZooAudit() }\n' > "$good_root/internal/funnel/oracle.go"
   printf 'module demo\n\ngo 1.26.0\n\nrequire modernc.org/sqlite v1.64.0\n' > "$good_root/go.mod"
   printf '# Demo\n\n## 约束\n- 允许纯 Go modernc.org/sqlite。\n\n## 非目标\n- 零外部依赖。\n' > "$good_root/specs/2026-12-22-a.md"
 

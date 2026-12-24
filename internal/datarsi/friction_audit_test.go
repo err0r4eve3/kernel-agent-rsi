@@ -69,11 +69,90 @@ func TestAuditEscalatesFrictionsThatRecurAcrossCampaigns(t *testing.T) {
 
 func TestEveryFrictionClassHasAValidRubric(t *testing.T) {
 	for _, src := range []string{store.FrictionEngine, store.FrictionAgent} {
-		for _, sig := range []string{"slow-failure:x", "noisy-timing", "t0-repeat", "quick-score-flip", "infra:x", "tool:campaign_submit:x"} {
+		for _, sig := range []string{"slow-failure:x", "noisy-timing", "t0-repeat", "quick-score-flip", "stuck-loop:abab-oscillation", "infra:x", "tool:campaign_submit:x"} {
 			if err := rsi.ValidateBehavioralRubric(frictionRubric(&FrictionGroup{Source: src, Signature: sig}, []string{"s1"})); err != nil {
 				t.Errorf("%s %s: %v", src, sig, err)
 			}
 		}
+	}
+}
+
+func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "campaigns.db")
+	seedAuditTestLedger(t, p) // seeds campaign "camp-audit-1" with real submissions
+	db, err := store.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a second campaign with one real submission so we can test cross-campaign fabricated submission IDs.
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-audit-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "camp-audit-2", BaselineSHA256: "base"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reserve a non-terminal (queued) submission and verify citing a non-terminal submission also fails trace check.
+	if _, _, err := db.ReserveSubmission(ctx, store.Submission{ID: "camp-audit-2-s0001", CampaignID: "camp-audit-2", DedupKey: "dk1", SourceSHA256: "sha1", Purpose: "quick"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.RecordFriction(ctx, store.Friction{
+		CampaignID: "camp-audit-2", Source: store.FrictionAgent, Kind: "tool-failure",
+		Signature: "tool-failure:non-terminal", Text: "claimed failure on queued sub",
+		Evidence: "wrong state", Submissions: []string{"camp-audit-2-s0001"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Oodle-style hallucinated submission IDs ("fabricated-sub") in both campaigns -> must fail trace verification, keep Hits=0, and NOT escalate.
+	for _, cid := range []string{"camp-audit-1", "camp-audit-2"} {
+		if _, _, err := db.RecordFriction(ctx, store.Friction{
+			CampaignID: cid, Source: store.FrictionAgent, Kind: "tool-failure",
+			Signature: "tool-failure:hallucinated", Text: "6h query returned 0 rows",
+			Evidence: "wrong trace", Submissions: []string{"fabricated-sub"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	suite, err := AuditLedgerPaths(ctx, []string{p}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range suite.Frictions {
+		if g.Signature == "tool-failure:hallucinated" {
+			if g.TraceVerified || g.TraceMismatchCount != 2 || g.Hits != 0 || g.Open || g.Escalation != nil {
+				t.Fatalf("expected fabricated trace to be rejected with Hits=0 and no escalation, got %+v", g)
+			}
+			if g.TargetAltitude != "tool_code" {
+				t.Errorf("TargetAltitude = %q, want tool_code", g.TargetAltitude)
+			}
+		}
+		if g.Signature == "tool-failure:non-terminal" {
+			if g.TraceVerified || g.TraceMismatchCount != 1 {
+				t.Fatalf("expected non-terminal submission trace to fail verification, got %+v", g)
+			}
+		}
+	}
+
+	// Empty ledger (0 submissions total) must ALSO reject agent frictions citing fabricated submission IDs.
+	emptyPath := filepath.Join(t.TempDir(), "empty_subs.db")
+	edb, err := store.Open(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = edb.RecordFriction(ctx, store.Friction{
+		CampaignID: "c-empty", Source: store.FrictionAgent, Kind: "tool-failure",
+		Signature: "tool-failure:empty-ledger-fake", Text: "fake sub on empty ledger",
+		Evidence: "x", Submissions: []string{"nonexistent-s1"},
+	})
+	edb.Close()
+	esuite, err := AuditLedgerPaths(ctx, []string{emptyPath}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(esuite.Frictions) != 1 || esuite.Frictions[0].TraceVerified {
+		t.Fatalf("expected empty-ledger fabricated submission ID to fail trace verification, got %+v", esuite.Frictions)
 	}
 }
 

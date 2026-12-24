@@ -34,8 +34,8 @@ var DefaultProtectedPatterns = []string{
 
 // LintPatchRequest is the structured input for in-memory patch application and static verification.
 type LintPatchRequest struct {
-	ParentSource      string                  `json:"parent_source,omitempty"`
-	BrokenSource      string                  `json:"broken_source,omitempty"`
+	ParentSource string `json:"parent_source,omitempty"`
+	BrokenSource string `json:"broken_source,omitempty"`
 	// ProtectBase is the source whose protected and locked regions must survive (default: ParentSource).
 	// Callers that move ParentSource along with a draft set it, so that no draft becomes its own judge.
 	ProtectBase       string                  `json:"-"`

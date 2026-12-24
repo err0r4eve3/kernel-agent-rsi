@@ -54,4 +54,3 @@ func TestCacheDirForIdempotentNoDoubleNesting(t *testing.T) {
 		t.Fatalf("from already-scoped dir: want idempotent %q, got %q", want, got)
 	}
 }
-

@@ -23,30 +23,30 @@ type TrajectoryAuditSuite struct {
 
 // TrajectorySuiteSummary rolls up cross-campaign counts for rapid triage.
 type TrajectorySuiteSummary struct {
-	TotalCampaigns           int `json:"total_campaigns"`
-	ConfirmedCampaigns       int `json:"confirmed_campaigns"`
-	NotConfirmedCampaigns    int `json:"not_confirmed_campaigns"`
-	TotalSubmissions         int `json:"total_submissions"`
-	T0SuspectFalsePositives  int `json:"t0_suspect_false_positives"`
-	QuickToScoreGateGaps     int `json:"quick_to_score_gate_gaps"`
-	AgentStallAlerts         int `json:"agent_stall_alerts"`
-	SynthesisReadyCampaigns  int `json:"synthesis_ready_campaigns"`
-	TotalRecommendedActions  int `json:"total_recommended_actions"`
-	OpenFrictions            int `json:"open_frictions"`
-	RecurringFrictions       int `json:"recurring_frictions"`
+	TotalCampaigns          int `json:"total_campaigns"`
+	ConfirmedCampaigns      int `json:"confirmed_campaigns"`
+	NotConfirmedCampaigns   int `json:"not_confirmed_campaigns"`
+	TotalSubmissions        int `json:"total_submissions"`
+	T0SuspectFalsePositives int `json:"t0_suspect_false_positives"`
+	QuickToScoreGateGaps    int `json:"quick_to_score_gate_gaps"`
+	AgentStallAlerts        int `json:"agent_stall_alerts"`
+	SynthesisReadyCampaigns int `json:"synthesis_ready_campaigns"`
+	TotalRecommendedActions int `json:"total_recommended_actions"`
+	OpenFrictions           int `json:"open_frictions"`
+	RecurringFrictions      int `json:"recurring_frictions"`
 }
 
 // CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.
 type CampaignTrajectoryAudit struct {
-	DBPath          string                  `json:"db_path,omitempty"`
-	CampaignID      string                  `json:"campaign_id"`
-	State           string                  `json:"state"`
-	T0Signals       []T0RuleSignal          `json:"t0_signals,omitempty"`
-	GateGaps        []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
-	Funnel          FunnelEfficiencyStats   `json:"funnel_efficiency"`
-	Shapes          ShapeTrajectoryAnalysis `json:"shape_analysis"`
-	Confirm         ConfirmDiagnostic       `json:"confirm_diagnostics"`
-	Actions         []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
+	DBPath     string                  `json:"db_path,omitempty"`
+	CampaignID string                  `json:"campaign_id"`
+	State      string                  `json:"state"`
+	T0Signals  []T0RuleSignal          `json:"t0_signals,omitempty"`
+	GateGaps   []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
+	Funnel     FunnelEfficiencyStats   `json:"funnel_efficiency"`
+	Shapes     ShapeTrajectoryAnalysis `json:"shape_analysis"`
+	Confirm    ConfirmDiagnostic       `json:"confirm_diagnostics"`
+	Actions    []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
 }
 
 // T0RuleSignal summarizes static T0 lint rejections and flags likely regex false positives.
@@ -96,16 +96,16 @@ type FunnelEfficiencyStats struct {
 
 // ShapeTrajectoryAnalysis detects single-shape regressions and zero-remeasurement bucket synthesis headroom.
 type ShapeTrajectoryAnalysis struct {
-	ChampionSubmissionID      string           `json:"champion_submission_id,omitempty"`
-	TotalCases                int              `json:"total_cases"`
-	InconclusiveCases         int              `json:"inconclusive_cases"`
-	ChampionGeomeanSpeedup    float64          `json:"champion_geomean_speedup"`
-	OracleSynthesizedSpeedup  float64          `json:"oracle_synthesized_geomean_speedup"`
-	SynthesisHeadroomPct      float64          `json:"synthesis_headroom_pct"`
-	WorstCaseSpeedupVsRoot    float64          `json:"worst_case_speedup_vs_root"`
-	WorstCaseID               int              `json:"worst_case_id,omitempty"`
-	RegressedVsBaselineCases  []int            `json:"regressed_vs_baseline_cases,omitempty"`
-	LaggingVsArchive          []ArchiveCaseGap `json:"lagging_vs_archive,omitempty"`
+	ChampionSubmissionID     string           `json:"champion_submission_id,omitempty"`
+	TotalCases               int              `json:"total_cases"`
+	InconclusiveCases        int              `json:"inconclusive_cases"`
+	ChampionGeomeanSpeedup   float64          `json:"champion_geomean_speedup"`
+	OracleSynthesizedSpeedup float64          `json:"oracle_synthesized_geomean_speedup"`
+	SynthesisHeadroomPct     float64          `json:"synthesis_headroom_pct"`
+	WorstCaseSpeedupVsRoot   float64          `json:"worst_case_speedup_vs_root"`
+	WorstCaseID              int              `json:"worst_case_id,omitempty"`
+	RegressedVsBaselineCases []int            `json:"regressed_vs_baseline_cases,omitempty"`
+	LaggingVsArchive         []ArchiveCaseGap `json:"lagging_vs_archive,omitempty"`
 }
 
 // ArchiveCaseGap pinpoints one case where an earlier valid candidate beat the final champion by >2%.
@@ -142,20 +142,20 @@ type FrameworkRSIAction struct {
 }
 
 type rawTrajectoryResult struct {
-	Verdict            string  `json:"verdict"`
-	Accepted           bool    `json:"accepted"`
-	Stage              string  `json:"stage"`
-	ErrorStage         string  `json:"error_stage"`
-	Reason             string  `json:"reason"`
-	Diagnostic         string  `json:"diagnostic"`
-	DiagHint           string  `json:"diag_hint"`
-	GainVsBaselinePct  float64 `json:"gain_vs_baseline_pct"`
-	InLoopGainPct      float64 `json:"in_loop_gain_pct"`
-	GeomeanSpeedup     float64 `json:"geomean_speedup"`
-	ObjectiveSpeedup   float64 `json:"objective_speedup"`
-	AllCases           bool    `json:"all_cases"`
-	Champion           string  `json:"champion"`
-	Gate               struct {
+	Verdict           string  `json:"verdict"`
+	Accepted          bool    `json:"accepted"`
+	Stage             string  `json:"stage"`
+	ErrorStage        string  `json:"error_stage"`
+	Reason            string  `json:"reason"`
+	Diagnostic        string  `json:"diagnostic"`
+	DiagHint          string  `json:"diag_hint"`
+	GainVsBaselinePct float64 `json:"gain_vs_baseline_pct"`
+	InLoopGainPct     float64 `json:"in_loop_gain_pct"`
+	GeomeanSpeedup    float64 `json:"geomean_speedup"`
+	ObjectiveSpeedup  float64 `json:"objective_speedup"`
+	AllCases          bool    `json:"all_cases"`
+	Champion          string  `json:"champion"`
+	Gate              struct {
 		AllCorrect  bool `json:"all_correct"`
 		CasesPassed int  `json:"cases_passed"`
 		CasesTotal  int  `json:"cases_total"`

@@ -281,3 +281,47 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 		t.Fatalf("expected DefaultAutoFix + diagnostic + Policy.TargetWarpSize=64 to autofix shuffle mask and stdint.h: %+v", afRes)
 	}
 }
+
+type captureFrictionOps struct {
+	got CampaignFrictionArgs
+}
+
+func (c *captureFrictionOps) Start(context.Context, CampaignStartArgs) (any, error) { return nil, nil }
+func (c *captureFrictionOps) Next(context.Context, CampaignNextArgs) (any, error)   { return nil, nil }
+func (c *captureFrictionOps) Submit(context.Context, CampaignSubmitArgs) (any, error) {
+	return nil, nil
+}
+func (c *captureFrictionOps) Sweep(context.Context, CampaignSweepArgs) (any, error) { return nil, nil }
+func (c *captureFrictionOps) Result(context.Context, CampaignResultArgs) (any, error) {
+	return nil, nil
+}
+func (c *captureFrictionOps) Finish(context.Context, CampaignFinishArgs) (any, error) {
+	return nil, nil
+}
+func (c *captureFrictionOps) ObserveToolError(context.Context, string, string, string) string {
+	return ""
+}
+func (c *captureFrictionOps) Friction(_ context.Context, a CampaignFrictionArgs) (any, error) {
+	c.got = a
+	return map[string]any{"accepted_kind": a.Kind, "pattern": a.Pattern}, nil
+}
+
+func TestCampaignFrictionRegistryAcceptsUnknownKindAndSymptomFields(t *testing.T) {
+	reg := NewRegistry()
+	ops := &captureFrictionOps{}
+	RegisterCampaignTools(reg, ops, nil)
+	res := reg.Dispatch(context.Background(), "campaign_friction", json.RawMessage(`{
+		"kind": "tool_bug",
+		"pattern": "eval.slow-loader",
+		"text": "loader runs before syntax check",
+		"evidence": "eval.py:14",
+		"tried": "campaign_submit(purpose=quick)",
+		"workaround": "ran py_compile locally"
+	}`))
+	if !res.OK {
+		t.Fatalf("Registry.Dispatch rejected unknown kind or symptom fields: %+v", res)
+	}
+	if ops.got.Kind != "tool_bug" || ops.got.Pattern != "eval.slow-loader" || ops.got.Tried == "" || ops.got.Workaround == "" {
+		t.Fatalf("unexpected decoded args: %+v", ops.got)
+	}
+}

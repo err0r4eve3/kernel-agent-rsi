@@ -389,6 +389,7 @@ func (a *Archive) BestConfirmed() *Candidate {
 // BestFallbackForConfirm returns the highest-speedup non-root candidate that either:
 //   - had NOISY/INCONCLUSIVE jitter on some cases (>= 5% gain, >= 1 GAIN case, no bad/regression cases), or
 //   - beat root overall (REGRESSION_VS_PARENT with > 0% gain, >= 1 GAIN case, no bad/regression/noisy cases),
+//
 // so confirmChampion can re-test it under strict fresh-process 8-proc isolation after demoting a higher candidate.
 func (a *Archive) BestFallbackForConfirm() *Candidate {
 	var best *Candidate

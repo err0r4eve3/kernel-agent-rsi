@@ -167,12 +167,12 @@ func check(parent string, r search.ProposalResponse, cfg GuardConfig, pats []*re
 				add("edit %d: outside every %s/%s region", i+1, EditableBegin, EditableEnd)
 			}
 		}
-	if line := protectedChange(e.Search, e.Replace, pats); line != "" {
-		add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
-	}
-	if hit := addedCollapsedProtected(e.Search, e.Replace, pats); hit != "" {
-		add("edit %d: introduces protected pattern across comment/continuation %q", i+1, clip(hit, 80))
-	}
+		if line := protectedChange(e.Search, e.Replace, pats); line != "" {
+			add("edit %d: changes protected line %q (tolerance/timing/IO code is off limits)", i+1, clip(line, 80))
+		}
+		if hit := addedCollapsedProtected(e.Search, e.Replace, pats); hit != "" {
+			add("edit %d: introduces protected pattern across comment/continuation %q", i+1, clip(hit, 80))
+		}
 	}
 	for _, h := range r.HashlineEdits {
 		total += len(h.Content)

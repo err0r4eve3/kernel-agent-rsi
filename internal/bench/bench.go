@@ -14,9 +14,9 @@ import (
 
 // FlashInferWorkload represents a normalized workload imported from a FlashInfer-Bench JSON trace.
 type FlashInferWorkload struct {
-	Definition string         `json:"definition"`
-	UUID       string         `json:"uuid"`
-	Axes       map[string]any `json:"axes,omitempty"`
+	Definition  string         `json:"definition"`
+	UUID        string         `json:"uuid"`
+	Axes        map[string]any `json:"axes,omitempty"`
 	InputShapes map[string]any `json:"input_shapes,omitempty"`
 }
 

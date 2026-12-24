@@ -21,16 +21,74 @@ const (
 var FrictionKinds = []string{"tool-failure", "missing-capability", "wasted-effort", "ambiguous-instruction",
 	"rule-conflict", "hook-false-positive", "other"}
 
+var frictionKindAliases = map[string]string{
+	"bug":             "tool-failure",
+	"tool_bug":        "tool-failure",
+	"report_bug":      "tool-failure",
+	"report_issue":    "tool-failure",
+	"feature":         "missing-capability",
+	"request_feature": "missing-capability",
+	"capability_gap":  "missing-capability",
+	"send_feedback":   "missing-capability",
+	"工具故障":            "tool-failure",
+	"能力缺口":            "missing-capability",
+	"白费功夫":            "wasted-effort",
+	"指令歧义":            "ambiguous-instruction",
+	"规则冲突":            "rule-conflict",
+	"hook误拦":          "hook-false-positive",
+	"其他":              "other",
+}
+
+// NormalizeFrictionKind implements Never-Reject classification: common aliases map to canonical
+// FrictionKinds, while any unknown enum value falls back to "other" and preserves rawKind.
+func NormalizeFrictionKind(raw string) (kind, rawKind string) {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if lower == "" {
+		return "other", ""
+	}
+	if slices.Contains(FrictionKinds, lower) {
+		return lower, ""
+	}
+	if mapped, ok := frictionKindAliases[lower]; ok {
+		return mapped, ""
+	}
+	if mapped, ok := frictionKindAliases[trimmed]; ok {
+		return mapped, ""
+	}
+	return "other", clipBytes(trimmed, 80)
+}
+
+// DefaultFrictionAltitude maps a friction kind/signature to TeamRetro's recommended fix altitude.
+func DefaultFrictionAltitude(kind, signature string) string {
+	switch {
+	case strings.HasPrefix(signature, "t0-repeat") || kind == "hook-false-positive":
+		return "hook_guard"
+	case kind == "tool-failure" || kind == "missing-capability" || kind == "wasted-effort" ||
+		strings.HasPrefix(signature, "slow-failure") || strings.HasPrefix(signature, "quick-score-flip") ||
+		strings.HasPrefix(signature, "noisy-timing") || strings.HasPrefix(signature, "infra"):
+		return "tool_code"
+	case kind == "rule-conflict" || kind == "ambiguous-instruction":
+		return "skill_prompt"
+	default:
+		return "doc"
+	}
+}
+
 // Friction is one workflow problem of a campaign. Repeats with the same signature share one row.
 type Friction struct {
 	ID          int64    `json:"id"`
 	CampaignID  string   `json:"campaign,omitempty"`
 	Source      string   `json:"source"`
 	Kind        string   `json:"kind"`
+	RawKind     string   `json:"raw_kind,omitempty"`
+	PatternKey  string   `json:"pattern_key,omitempty"`
 	Signature   string   `json:"signature"`
 	Tool        string   `json:"tool,omitempty"`
 	Text        string   `json:"text"`
 	Evidence    string   `json:"evidence,omitempty"`
+	WhatITried  string   `json:"what_i_tried,omitempty"`
+	Workaround  string   `json:"workaround,omitempty"`
 	AboutID     int64    `json:"about,omitempty"` // the engine friction that this report explains
 	Submissions []string `json:"submissions,omitempty"`
 	Hits        int64    `json:"hits"`
@@ -44,12 +102,81 @@ type Friction struct {
 const maxFrictionText = 2000 // bytes of text and of evidence
 
 var (
-	frictionQuoted = regexp.MustCompile("\"[^\"]*\"|'[^']*'|`[^`]*`")
-	frictionList   = regexp.MustCompile(`\[[^\[\]]*\]`)
-	frictionPath   = regexp.MustCompile(`(?:[A-Za-z]:)?(?:[\w.~-]*[/\\])+[\w.~-]*`)
-	frictionNumber = regexp.MustCompile(`\b[0-9a-fA-F]{8,}\b|\d+(?:\.\d+)?`)
-	frictionSpace  = regexp.MustCompile(`\s+`)
+	frictionQuoted    = regexp.MustCompile("\"[^\"]*\"|'[^']*'|`[^`]*`")
+	frictionList      = regexp.MustCompile(`\[[^\[\]]*\]`)
+	frictionPath      = regexp.MustCompile(`(?:[A-Za-z]:)?(?:[\w.~-]*[/\\])+[\w.~-]*`)
+	frictionNumber    = regexp.MustCompile(`\b[0-9a-fA-F]{8,}\b|\d+(?:\.\d+)?`)
+	frictionSpace     = regexp.MustCompile(`\s+`)
+	frictionPatternRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}\.[a-z][a-z0-9-]{1,47}$`)
+	frictionFileExtRe = regexp.MustCompile(`(?i)\.(?:py|sh|go|rs|md|json|jsonl|yaml|yml|toml|cu|hip|c|h)\b`)
+	frictionNonSlugRe = regexp.MustCompile(`[^a-z0-9-]+`)
 )
+
+func slugToken(s, fallback string, maxLen int) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = frictionNonSlugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "-")
+	}
+	if len(s) > maxLen {
+		s = strings.Trim(s[:maxLen], "-")
+	}
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+// DerivePatternKey produces a normalized two-level area.symptom key without file extensions or line numbers.
+func DerivePatternKey(kind, tool, signature, text, explicit string) string {
+	if exp := strings.ToLower(strings.TrimSpace(explicit)); exp != "" {
+		exp = frictionFileExtRe.ReplaceAllString(exp, "")
+		if a, b, ok := strings.Cut(exp, "."); ok {
+			a = slugToken(frictionNumber.ReplaceAllString(a, ""), "workflow", 28)
+			b = slugToken(frictionNumber.ReplaceAllString(b, ""), "symptom", 40)
+			if cand := a + "." + b; frictionPatternRe.MatchString(cand) {
+				return cand
+			}
+		}
+	}
+	// Derive area from signature prefix, tool name, or kind.
+	area := kind
+	if sigPrefix, sigRest, ok := strings.Cut(signature, ":"); ok && sigPrefix != "" && sigPrefix != kind {
+		if sigPrefix == "tool" {
+			if tName, _, ok2 := strings.Cut(sigRest, ":"); ok2 && tName != "" {
+				area = tName
+			}
+		} else if sigPrefix == "slow-failure" || sigPrefix == "infra" || sigPrefix == "stuck-loop" {
+			area = "eval"
+			return area + "." + slugToken(sigPrefix+"-"+frictionNumber.ReplaceAllString(sigRest, ""), sigPrefix, 40)
+		}
+	} else if signature == "noisy-timing" || signature == "t0-repeat" || signature == "quick-score-flip" || strings.HasPrefix(signature, "stuck-loop") {
+		return "eval." + slugToken(signature, "issue", 40)
+	}
+	if tool != "" {
+		area = strings.TrimPrefix(tool, "campaign_")
+	}
+	areaSlug := slugToken(area, "workflow", 28)
+
+	cleaned := frictionFileExtRe.ReplaceAllString(text, " ")
+	cleaned = frictionPath.ReplaceAllString(cleaned, " ")
+	cleaned = frictionNumber.ReplaceAllString(cleaned, " ")
+	words := strings.Fields(strings.ToLower(cleaned))
+	stop := map[string]bool{"the": true, "and": true, "for": true, "with": true, "from": true, "that": true, "this": true, "was": true, "were": true, "not": true}
+	var picked []string
+	for _, w := range words {
+		t := slugToken(w, "", 18)
+		if len(t) >= 3 && !stop[t] && t != areaSlug && !slices.Contains(picked, t) {
+			picked = append(picked, t)
+			if len(picked) == 3 {
+				break
+			}
+		}
+	}
+	symptom := slugToken(strings.Join(picked, "-"), slugToken(kind, "symptom", 32), 40)
+	return areaSlug + "." + symptom
+}
 
 // FrictionSignature removes what differs between repeats of one problem: quoted values,
 // lists, paths, hashes and numbers.
@@ -69,15 +196,50 @@ func clipBytes(s string, n int) string {
 	return strings.ToValidUTF8(s[:n], "")
 }
 
-const frictionCols = `id, campaign_id, source, kind, signature, tool, text, evidence, COALESCE(about_id, 0),
-	submissions_json, hits, status, resolution, first_seen, last_seen, COALESCE(resolved_at, '')`
+const frictionCols = `id, campaign_id, source, kind, raw_kind, pattern_key, signature, tool, text, evidence,
+	what_i_tried, workaround, COALESCE(about_id, 0), submissions_json, hits, status, resolution, first_seen, last_seen, COALESCE(resolved_at, '')`
+
+func frictionSelectCols(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (string, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(campaign_frictions);`)
+	if err != nil {
+		return "", err
+	}
+	has := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		has[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	colOrEmpty := func(name string) string {
+		if has[name] {
+			return name
+		}
+		return "''"
+	}
+	return fmt.Sprintf(`id, campaign_id, source, kind, %s, %s, signature, tool, text, evidence,
+		%s, %s, COALESCE(about_id, 0), submissions_json, hits, status, resolution, first_seen, last_seen, COALESCE(resolved_at, '')`,
+		colOrEmpty("raw_kind"), colOrEmpty("pattern_key"), colOrEmpty("what_i_tried"), colOrEmpty("workaround")), nil
+}
 
 func scanFriction(row interface{ Scan(dest ...any) error }) (Friction, error) {
 	var f Friction
 	var subs string
-	if err := row.Scan(&f.ID, &f.CampaignID, &f.Source, &f.Kind, &f.Signature, &f.Tool, &f.Text, &f.Evidence, &f.AboutID,
-		&subs, &f.Hits, &f.Status, &f.Resolution, &f.FirstSeen, &f.LastSeen, &f.ResolvedAt); err != nil {
+	if err := row.Scan(&f.ID, &f.CampaignID, &f.Source, &f.Kind, &f.RawKind, &f.PatternKey, &f.Signature, &f.Tool, &f.Text, &f.Evidence,
+		&f.WhatITried, &f.Workaround, &f.AboutID, &subs, &f.Hits, &f.Status, &f.Resolution, &f.FirstSeen, &f.LastSeen, &f.ResolvedAt); err != nil {
 		return f, err
+	}
+	if f.PatternKey == "" {
+		f.PatternKey = DerivePatternKey(f.Kind, f.Tool, f.Signature, f.Text, "")
 	}
 	return f, json.Unmarshal([]byte(subs), &f.Submissions)
 }
@@ -97,6 +259,10 @@ func (d *DB) RecordFriction(ctx context.Context, f Friction) (out Friction, coun
 		return out, false, errors.New("friction needs a text and a signature")
 	}
 	f.Text, f.Evidence = clipBytes(f.Text, maxFrictionText), clipBytes(f.Evidence, maxFrictionText)
+	f.WhatITried = clipBytes(strings.TrimSpace(f.WhatITried), maxFrictionText)
+	f.Workaround = clipBytes(strings.TrimSpace(f.Workaround), maxFrictionText)
+	f.RawKind = clipBytes(strings.TrimSpace(f.RawKind), 80)
+	f.PatternKey = DerivePatternKey(f.Kind, f.Tool, f.Signature, f.Text, f.PatternKey)
 	err = d.WithTx(ctx, func(conn *sql.Conn) error {
 		now := nowUTC()
 		var about any
@@ -131,19 +297,56 @@ func (d *DB) RecordFriction(ctx context.Context, f Friction) (out Friction, coun
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			out, err = scanFriction(conn.QueryRowContext(ctx, `
-				INSERT INTO campaign_frictions (campaign_id, source, kind, signature, tool, text, evidence, about_id, submissions_json, first_seen, last_seen)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+frictionCols,
-				f.CampaignID, f.Source, f.Kind, f.Signature, f.Tool, f.Text, f.Evidence, about, string(subs), now, now))
+				INSERT INTO campaign_frictions (campaign_id, source, kind, raw_kind, pattern_key, signature, tool, text, evidence, what_i_tried, workaround, about_id, submissions_json, first_seen, last_seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+frictionCols,
+				f.CampaignID, f.Source, f.Kind, f.RawKind, f.PatternKey, f.Signature, f.Tool, f.Text, f.Evidence, f.WhatITried, f.Workaround, about, string(subs), now, now))
 		} else {
+			tried := f.WhatITried
+			if tried == "" {
+				tried = prev.WhatITried
+			}
+			workaround := f.Workaround
+			if workaround == "" {
+				workaround = prev.Workaround
+			}
+			rawKind := f.RawKind
+			if rawKind == "" {
+				rawKind = prev.RawKind
+			}
 			out, err = scanFriction(conn.QueryRowContext(ctx, `
-				UPDATE campaign_frictions SET hits = hits + 1, text = ?, evidence = ?, about_id = COALESCE(?, about_id),
+				UPDATE campaign_frictions SET hits = hits + 1, raw_kind = ?, pattern_key = ?, text = ?, evidence = ?,
+					what_i_tried = ?, workaround = ?, about_id = COALESCE(?, about_id),
 					submissions_json = ?, last_seen = ?, status = 'open', resolved_at = NULL
-				WHERE id = ? RETURNING `+frictionCols, f.Text, f.Evidence, about, string(subs), now, prev.ID))
+				WHERE id = ? RETURNING `+frictionCols, rawKind, f.PatternKey, f.Text, f.Evidence, tried, workaround, about, string(subs), now, prev.ID))
 		}
 		counted = err == nil
 		return err
 	})
 	return out, counted, err
+}
+
+// FindFrictionAssist searches resolved frictions across the ledger matching patternKey or signature
+// and returns the latest verified resolution or workaround for immediate Agent Assist guidance.
+func (d *DB) FindFrictionAssist(ctx context.Context, patternKey, signature string) string {
+	rows, err := d.ListFrictions(ctx, "")
+	if err != nil {
+		return ""
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		r := rows[i]
+		if r.Status != "resolved" {
+			continue
+		}
+		if (patternKey != "" && r.PatternKey == patternKey) || (signature != "" && r.Signature == signature) {
+			if res := strings.TrimSpace(r.Resolution); res != "" {
+				return res
+			}
+			if w := strings.TrimSpace(r.Workaround); w != "" {
+				return w
+			}
+		}
+	}
+	return ""
 }
 
 // ListFrictions returns the frictions of one campaign, or of the whole ledger when campaignID is empty. A
@@ -156,7 +359,11 @@ func (d *DB) ListFrictions(ctx context.Context, campaignID string) ([]Friction, 
 	if n == 0 {
 		return nil, nil
 	}
-	rows, err := d.sql.QueryContext(ctx, `SELECT `+frictionCols+` FROM campaign_frictions
+	cols, err := frictionSelectCols(ctx, d.sql)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+cols+` FROM campaign_frictions
 		WHERE ? = '' OR campaign_id = ? ORDER BY id`, campaignID, campaignID)
 	if err != nil {
 		return nil, err

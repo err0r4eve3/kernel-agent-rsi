@@ -53,20 +53,20 @@ func TestRepairSkipsDuplicateWithoutEval(t *testing.T) {
 		return ProposalResponse{CandidateSource: "int k(){return 1;}\n", Family: "test"}
 	}}
 	sum, err := RunOptimize(context.Background(), OptimizeConfig{
-		ControlPath:       ctrl,
-		Cases:             []int{1},
-		Strategy:          StrategyHillClimb,
-		Budget:            1,
-		MaxRepairAttempts: 1,
-		Proposer:          mock,
-		Adapter:           ar,
-		Verifier:          c,
-		OutputDir:         filepath.Join(tmp, "opt"),
-		SkipT0:            true,
-		PairedProcs:       2,
-		PairedSamples:     4,
-		TimingMode:        "warm",
-		DisableEarlyStop:  true,
+		ControlPath:         ctrl,
+		Cases:               []int{1},
+		Strategy:            StrategyHillClimb,
+		Budget:              1,
+		MaxRepairAttempts:   1,
+		Proposer:            mock,
+		Adapter:             ar,
+		Verifier:            c,
+		OutputDir:           filepath.Join(tmp, "opt"),
+		SkipT0:              true,
+		PairedProcs:         2,
+		PairedSamples:       4,
+		TimingMode:          "warm",
+		DisableEarlyStop:    true,
 		SkipChampionConfirm: true,
 	})
 	if err != nil {
@@ -158,12 +158,12 @@ func TestPlanExecuteOrchestratorAndReplan(t *testing.T) {
 		planCalls++
 		replanReasons = append(replanReasons, reviewReason)
 		return ExecutionPlan{
-			Goal:         "cut latency",
-			Bottleneck:   "memory",
-			InputTokens:  500,
+			Goal:               "cut latency",
+			Bottleneck:         "memory",
+			InputTokens:        500,
 			CachedPromptTokens: 400,
-			OutputTokens: 120,
-			TotalMs:      100,
+			OutputTokens:       120,
+			TotalMs:            100,
 			Steps: []PlanStep{
 				{StepID: "s1", Hypothesis: "win big", Family: "tiling", Instruction: "make fast"},
 				{StepID: "s2", Hypothesis: "noop", Family: "unroll", Instruction: "do nothing"},

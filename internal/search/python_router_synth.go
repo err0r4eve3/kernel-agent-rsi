@@ -16,6 +16,7 @@ import (
 type PythonSpecialist struct {
 	ID              string
 	Source          string
+	NativeSignature string
 	CaseLatenciesUs map[int]float64
 	GeomeanSpeedup  float64
 }
@@ -33,13 +34,274 @@ type PythonRouterResult struct {
 }
 
 var (
-	pyTopDefRe    = regexp.MustCompile(`^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	pyTopClassRe  = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]`)
-	pyTopAssignRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^=]`)
+	pyTopDefRe       = regexp.MustCompile(`^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	pyTopClassRe     = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]`)
+	pyTopAssignRe    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^=]`)
+	pyIndentedLoopRe = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
+	pyTopNumStagesRe = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
+	pyKwNumStagesRe  = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
 )
 
+// hasTritonJITWithoutLoops reports whether src defines at least one @triton.jit function
+// and none of the @triton.jit function bodies contain a for/while loop (meaning software
+// pipelining num_stages is a compile-time no-op producing identical device machine code).
+func hasTritonJITWithoutLoops(src string) bool {
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	jitCount := 0
+	pendingJIT := false
+	inJITBody := false
+
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		isTop := ln[0] != ' ' && ln[0] != '\t'
+		if isTop {
+			if strings.HasPrefix(trimmed, "@triton.jit") {
+				pendingJIT = true
+				inJITBody = false
+				continue
+			}
+			if strings.HasPrefix(trimmed, "@") {
+				continue
+			}
+			if pendingJIT && strings.HasPrefix(trimmed, "def ") {
+				jitCount++
+				inJITBody = true
+				pendingJIT = false
+				continue
+			}
+			pendingJIT = false
+			inJITBody = false
+			continue
+		}
+		if inJITBody && pyIndentedLoopRe.MatchString(ln) {
+			return false
+		}
+	}
+	return jitCount > 0
+}
+
+// CanonicalPythonKernelEquivHash hashes Python kernel code after stripping comments/whitespace
+// and normalizing dead num_stages knobs on loop-free @triton.jit kernels.
+func CanonicalPythonKernelEquivHash(src string) string {
+	norm := src
+	if hasTritonJITWithoutLoops(norm) {
+		norm = pyTopNumStagesRe.ReplaceAllString(norm, "${1}1")
+		norm = pyKwNumStagesRe.ReplaceAllString(norm, "num_stages=1")
+	}
+	return CanonicalCodeHash(norm)
+}
+
+type physicalRouteKind string
+
+const (
+	routeByNumel physicalRouteKind = "numel"
+	routeByDim0  physicalRouteKind = "dim0"
+	routeByAlign physicalRouteKind = "align"
+)
+
+type physicalThreshold struct {
+	limit int64
+	eIdx  int
+}
+
+type physicalRoutePlan struct {
+	kind         physicalRouteKind
+	thresholds   []physicalThreshold // for routeByNumel and routeByDim0 (eIdx in pool)
+	alignTensor  int
+	alignAxis    int
+	alignMod     int64
+	alignedEIdx  int
+	fallbackEIdx int
+	caseToEIdx   map[int]int
+	score        float64 // penalized log-speedup sum for model selection
+	rawLogSum    float64 // unpenalized log-speedup sum
+}
+
+type caseMetricGroup struct {
+	val   int64
+	cases []int
+}
+
+// fitMonotonicThresholds finds up to maxSegs contiguous segments over sorted distinct metric values
+// maximizing sum(log(base/lat)) minus splitPenalty per extra segment.
+func fitMonotonicThresholds(
+	kind physicalRouteKind,
+	groups []caseMetricGroup,
+	pool []PythonSpecialist,
+	baselineUs map[int]float64,
+	maxSegs int,
+	splitPenalty float64,
+) (physicalRoutePlan, bool) {
+	G := len(groups)
+	P := len(pool)
+	if G < 2 || P < 2 || maxSegs < 2 {
+		return physicalRoutePlan{}, false
+	}
+	if maxSegs > G {
+		maxSegs = G
+	}
+
+	// Precompute prefix sums of log(base/lat) for each specialist p across groups 0..G-1.
+	pref := make([][]float64, P)
+	for p := range P {
+		pref[p] = make([]float64, G+1)
+		for g := range G {
+			var s float64
+			for _, cid := range groups[g].cases {
+				lat := pool[p].CaseLatenciesUs[cid]
+				base := baselineUs[cid]
+				if base <= 0 {
+					base = lat
+				}
+				s += math.Log(base / lat)
+			}
+			pref[p][g+1] = pref[p][g] + s
+		}
+	}
+
+	segBest := func(gStart, gEnd int) (bestP int, bestGain float64) {
+		bestP = 0
+		bestGain = pref[0][gEnd+1] - pref[0][gStart]
+		for p := 1; p < P; p++ {
+			v := pref[p][gEnd+1] - pref[p][gStart]
+			if v > bestGain+1e-12 {
+				bestGain = v
+				bestP = p
+			}
+		}
+		return bestP, bestGain
+	}
+
+	negInf := -1e30
+	dp := make([][]float64, maxSegs+1)
+	prevG := make([][]int, maxSegs+1)
+	pickP := make([][]int, maxSegs+1)
+	for k := 0; k <= maxSegs; k++ {
+		dp[k] = make([]float64, G+1)
+		prevG[k] = make([]int, G+1)
+		pickP[k] = make([]int, G+1)
+		for g := 0; g <= G; g++ {
+			dp[k][g] = negInf
+		}
+	}
+	dp[0][0] = 0
+
+	for k := 1; k <= maxSegs; k++ {
+		pen := float64(k-1) * splitPenalty
+		for gEnd := k - 1; gEnd < G; gEnd++ {
+			for gStart := k - 1; gStart <= gEnd; gStart++ {
+				if dp[k-1][gStart] <= negInf/2 {
+					continue
+				}
+				p, segGain := segBest(gStart, gEnd)
+				prevPen := float64(max(0, k-2)) * splitPenalty
+				candScore := (dp[k-1][gStart] + prevPen) + segGain - pen
+				if candScore > dp[k][gEnd+1]+1e-12 {
+					dp[k][gEnd+1] = candScore
+					prevG[k][gEnd+1] = gStart
+					pickP[k][gEnd+1] = p
+				}
+			}
+		}
+	}
+
+	bestK := -1
+	bestScore := negInf
+	for k := 2; k <= maxSegs; k++ {
+		if dp[k][G] > bestScore+1e-12 {
+			bestScore = dp[k][G]
+			bestK = k
+		}
+	}
+	if bestK < 2 {
+		return physicalRoutePlan{}, false
+	}
+
+	type rawSeg struct {
+		gStart int
+		gEnd   int
+		eIdx   int
+	}
+	var segs []rawSeg
+	cur := G
+	for k := bestK; k >= 1; k-- {
+		gs := prevG[k][cur]
+		p := pickP[k][cur]
+		segs = append(segs, rawSeg{gStart: gs, gEnd: cur - 1, eIdx: p})
+		cur = gs
+	}
+	slices.Reverse(segs)
+
+	// Merge adjacent segments that picked the same specialist.
+	var merged []rawSeg
+	for _, sg := range segs {
+		if n := len(merged); n > 0 && merged[n-1].eIdx == sg.eIdx {
+			merged[n-1].gEnd = sg.gEnd
+		} else {
+			merged = append(merged, sg)
+		}
+	}
+	if len(merged) < 2 {
+		return physicalRoutePlan{}, false
+	}
+
+	caseToEIdx := make(map[int]int)
+	var thresholds []physicalThreshold
+	var rawLogSum float64
+	for i, sg := range merged {
+		for g := sg.gStart; g <= sg.gEnd; g++ {
+			for _, cid := range groups[g].cases {
+				caseToEIdx[cid] = sg.eIdx
+				lat := pool[sg.eIdx].CaseLatenciesUs[cid]
+				base := baselineUs[cid]
+				if base <= 0 {
+					base = lat
+				}
+				rawLogSum += math.Log(base / lat)
+			}
+		}
+		if i+1 < len(merged) {
+			vA := groups[sg.gEnd].val
+			vB := groups[merged[i+1].gStart].val
+			thresholds = append(thresholds, physicalThreshold{
+				limit: vA + (vB-vA)/2,
+				eIdx:  sg.eIdx,
+			})
+		}
+	}
+	fallbackEIdx := merged[len(merged)-1].eIdx
+	return physicalRoutePlan{
+		kind:         kind,
+		thresholds:   thresholds,
+		fallbackEIdx: fallbackEIdx,
+		caseToEIdx:   caseToEIdx,
+		score:        rawLogSum - float64(len(merged)-1)*splitPenalty,
+		rawLogSum:    rawLogSum,
+	}, true
+}
+
+func workloadTotalNumel(wc adapter.WorkloadCase) int64 {
+	var numel int64
+	for _, t := range wc.Tensors {
+		if t.NumEl > 0 {
+			numel += t.NumEl
+			continue
+		}
+		prod := int64(1)
+		for _, d := range t.Shape {
+			prod *= max(int64(1), d)
+		}
+		numel += prod
+	}
+	return numel
+}
+
 // SynthesizePythonBucketRouter synthesizes a single standalone T0-compliant Python module that
-// statically dispatches each shape/bucket to the fastest verified Triton kernel specialist.
+// statically dispatches shapes by O(1) monotonic physical thresholds (never memorizing an
+// EXACT_SHAPE_ROUTE test-set dictionary) after deduplicating compiled-equivalent specialists.
 func SynthesizePythonBucketRouter(
 	cases []int,
 	baselineUs map[int]float64,
@@ -52,10 +314,21 @@ func SynthesizePythonBucketRouter(
 	orderedCases := slices.Clone(cases)
 	sort.Ints(orderedCases)
 
+	wlByCase := make(map[int]adapter.WorkloadCase, len(workloads))
+	for _, wc := range workloads {
+		wlByCase[wc.Case] = wc
+	}
+	for _, cid := range orderedCases {
+		wc, ok := wlByCase[cid]
+		if !ok || len(wc.Tensors) == 0 {
+			return PythonRouterResult{}, false, nil
+		}
+	}
+
 	// Keep only specialists that have valid positive latencies across all target cases and define class Model or def run.
-	var eligible []PythonSpecialist
+	var rawEligible []PythonSpecialist
 	useModelClass := true
-	for i, sp := range specialists {
+	for _, sp := range specialists {
 		if strings.TrimSpace(sp.Source) == "" {
 			continue
 		}
@@ -64,7 +337,7 @@ func SynthesizePythonBucketRouter(
 		if !hasModel && !hasRun {
 			continue
 		}
-		if i == 0 {
+		if len(rawEligible) == 0 {
 			useModelClass = hasModel
 		} else if hasModel != useModelClass {
 			continue
@@ -87,105 +360,239 @@ func SynthesizePythonBucketRouter(
 			continue
 		}
 		sp.GeomeanSpeedup = math.Exp(logSum / float64(len(orderedCases)))
+		rawEligible = append(rawEligible, sp)
+	}
+	if len(rawEligible) < 2 {
+		return PythonRouterResult{}, false, nil
+	}
+
+	sort.SliceStable(rawEligible, func(i, j int) bool {
+		if rawEligible[i].GeomeanSpeedup != rawEligible[j].GeomeanSpeedup {
+			return rawEligible[i].GeomeanSpeedup > rawEligible[j].GeomeanSpeedup
+		}
+		return len(rawEligible[i].Source) < len(rawEligible[j].Source)
+	})
+
+	// Deduplicate compiled-equivalent specialists (.text/NativeSignature identity or loop-free dead num_stages).
+	seenEquiv := make(map[string]bool, len(rawEligible))
+	seenNative := make(map[string]bool, len(rawEligible))
+	var eligible []PythonSpecialist
+	for _, sp := range rawEligible {
+		eq := CanonicalPythonKernelEquivHash(sp.Source)
+		ns := strings.TrimSpace(sp.NativeSignature)
+		if seenEquiv[eq] || (ns != "" && seenNative[ns]) {
+			continue
+		}
+		seenEquiv[eq] = true
+		if ns != "" {
+			seenNative[ns] = true
+		}
 		eligible = append(eligible, sp)
 	}
 	if len(eligible) < 2 {
 		return PythonRouterResult{}, false, nil
 	}
 
-	// Best single all-around specialist is the fallback for unseen corner shapes.
-	sort.SliceStable(eligible, func(i, j int) bool {
-		if eligible[i].GeomeanSpeedup != eligible[j].GeomeanSpeedup {
-			return eligible[i].GeomeanSpeedup > eligible[j].GeomeanSpeedup
-		}
-		return len(eligible[i].Source) < len(eligible[j].Source)
-	})
 	bestSingle := eligible[0]
+	pool := eligible[:min(len(eligible), 6)]
+	splitPenalty := 0.002 * float64(len(orderedCases)) // ~0.2% geomean penalty per extra split
 
-	// Pick up to 4 specialists (always including bestSingle) that win at least one case by >= 0.5%.
-	const minCaseWinRatio = 0.995 // at least 0.5% faster than bestSingle
-	winnerByCase := make(map[int]int, len(orderedCases))
-	usedFreq := map[int]int{0: 1}
+	var candidates []physicalRoutePlan
+
+	// 1. Monotonic contiguous numel buckets (<= 3 buckets).
+	numelMap := make(map[int64][]int)
 	for _, cid := range orderedCases {
-		bestIdx := 0
-		bestLat := bestSingle.CaseLatenciesUs[cid]
-		for idx := 1; idx < len(eligible); idx++ {
-			lat := eligible[idx].CaseLatenciesUs[cid]
-			if lat < bestLat && lat <= bestSingle.CaseLatenciesUs[cid]*minCaseWinRatio {
-				bestLat = lat
-				bestIdx = idx
+		n := workloadTotalNumel(wlByCase[cid])
+		numelMap[n] = append(numelMap[n], cid)
+	}
+	if len(numelMap) >= 2 {
+		groups := make([]caseMetricGroup, 0, len(numelMap))
+		for v, cids := range numelMap {
+			groups = append(groups, caseMetricGroup{val: v, cases: cids})
+		}
+		sort.Slice(groups, func(i, j int) bool { return groups[i].val < groups[j].val })
+		if plan, ok := fitMonotonicThresholds(routeByNumel, groups, pool, baselineUs, 3, splitPenalty); ok {
+			candidates = append(candidates, plan)
+		}
+	}
+
+	// 2. Monotonic contiguous primary-dimension (arg0.shape[0]) buckets (<= 3 buckets).
+	dim0Map := make(map[int64][]int)
+	dim0Valid := true
+	for _, cid := range orderedCases {
+		t0 := wlByCase[cid].Tensors[0]
+		if len(t0.Shape) == 0 {
+			dim0Valid = false
+			break
+		}
+		d0 := t0.Shape[0]
+		dim0Map[d0] = append(dim0Map[d0], cid)
+	}
+	if dim0Valid && len(dim0Map) >= 2 {
+		groups := make([]caseMetricGroup, 0, len(dim0Map))
+		for v, cids := range dim0Map {
+			groups = append(groups, caseMetricGroup{val: v, cases: cids})
+		}
+		sort.Slice(groups, func(i, j int) bool { return groups[i].val < groups[j].val })
+		if plan, ok := fitMonotonicThresholds(routeByDim0, groups, pool, baselineUs, 3, splitPenalty); ok {
+			candidates = append(candidates, plan)
+		}
+	}
+
+	// 3. Single-axis power-of-2 alignment split (e.g. tail N % 128 != 0 vs N % 128 == 0).
+	minTensors := len(wlByCase[orderedCases[0]].Tensors)
+	for _, cid := range orderedCases[1:] {
+		minTensors = min(minTensors, len(wlByCase[cid].Tensors))
+	}
+	for tIdx := 0; tIdx < minTensors; tIdx++ {
+		minRank := len(wlByCase[orderedCases[0]].Tensors[tIdx].Shape)
+		for _, cid := range orderedCases[1:] {
+			minRank = min(minRank, len(wlByCase[cid].Tensors[tIdx].Shape))
+		}
+		for ax := 0; ax < minRank; ax++ {
+			for _, align := range []int64{128, 64, 256} {
+				var alignedCases, unalignedCases []int
+				for _, cid := range orderedCases {
+					d := wlByCase[cid].Tensors[tIdx].Shape[ax]
+					if d > 0 && d%align == 0 {
+						alignedCases = append(alignedCases, cid)
+					} else {
+						unalignedCases = append(unalignedCases, cid)
+					}
+				}
+				if len(alignedCases) == 0 || len(unalignedCases) == 0 {
+					continue
+				}
+				bestSubset := func(cids []int) (int, float64) {
+					bestP := 0
+					bestS := -1e30
+					for p := range pool {
+						var s float64
+						for _, cid := range cids {
+							lat := pool[p].CaseLatenciesUs[cid]
+							base := baselineUs[cid]
+							if base <= 0 {
+								base = lat
+							}
+							s += math.Log(base / lat)
+						}
+						if s > bestS+1e-12 {
+							bestS = s
+							bestP = p
+						}
+					}
+					return bestP, bestS
+				}
+				pAligned, sAligned := bestSubset(alignedCases)
+				pUnaligned, sUnaligned := bestSubset(unalignedCases)
+				if pAligned == pUnaligned {
+					continue
+				}
+				cMap := make(map[int]int, len(orderedCases))
+				for _, cid := range alignedCases {
+					cMap[cid] = pAligned
+				}
+				for _, cid := range unalignedCases {
+					cMap[cid] = pUnaligned
+				}
+				rawSum := sAligned + sUnaligned
+				candidates = append(candidates, physicalRoutePlan{
+					kind:         routeByAlign,
+					alignTensor:  tIdx,
+					alignAxis:    ax,
+					alignMod:     align,
+					alignedEIdx:  pAligned,
+					fallbackEIdx: pUnaligned,
+					caseToEIdx:   cMap,
+					score:        rawSum - splitPenalty,
+					rawLogSum:    rawSum,
+				})
 			}
 		}
-		winnerByCase[cid] = bestIdx
-		usedFreq[bestIdx]++
 	}
 
-	var chosenIndices []int
-	for idx := range eligible {
-		if usedFreq[idx] > 0 {
-			chosenIndices = append(chosenIndices, idx)
-		}
-	}
-	if len(chosenIndices) < 2 {
+	if len(candidates) == 0 {
 		return PythonRouterResult{}, false, nil
 	}
-	if len(chosenIndices) > 4 {
-		// Keep index 0 (bestSingle) + top 3 specialists by case-win frequency and geomean.
-		rest := chosenIndices[1:]
-		sort.SliceStable(rest, func(i, j int) bool {
-			if usedFreq[rest[i]] != usedFreq[rest[j]] {
-				return usedFreq[rest[i]] > usedFreq[rest[j]]
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].kind == routeByNumel
+	})
+
+	const minCaseWinRatio = 0.995 // specialist must beat bestSingle by >= 0.5% on at least one routed case
+	var winPlan *physicalRoutePlan
+	for i := range candidates {
+		pl := &candidates[i]
+		used := map[int]bool{}
+		winsOnBucket := map[int]bool{0: true}
+		for _, cid := range orderedCases {
+			eIdx := pl.caseToEIdx[cid]
+			used[eIdx] = true
+			if eIdx != 0 && pool[eIdx].CaseLatenciesUs[cid] <= bestSingle.CaseLatenciesUs[cid]*minCaseWinRatio {
+				winsOnBucket[eIdx] = true
 			}
-			return eligible[rest[i]].GeomeanSpeedup > eligible[rest[j]].GeomeanSpeedup
-		})
-		chosenIndices = append([]int{0}, rest[:3]...)
+		}
+		if len(used) < 2 || len(used) > 4 {
+			continue
+		}
+		allJustified := true
+		for eIdx := range used {
+			if !winsOnBucket[eIdx] {
+				allJustified = false
+				break
+			}
+		}
+		if !allJustified {
+			continue
+		}
+		expectedGeo := math.Exp(pl.rawLogSum / float64(len(orderedCases)))
+		gainOverSinglePct := 100.0 * (1.0 - bestSingle.GeomeanSpeedup/expectedGeo)
+		if gainOverSinglePct < 0.5 {
+			continue
+		}
+		winPlan = pl
+		break
+	}
+	if winPlan == nil {
+		return PythonRouterResult{}, false, nil
 	}
 
-	chosen := make([]PythonSpecialist, len(chosenIndices))
-	for newIdx, oldIdx := range chosenIndices {
-		chosen[newIdx] = eligible[oldIdx]
+	// Build compact slot mapping: slot 0 is always winPlan.fallbackEIdx (default branch),
+	// followed by the remaining used specialists in deterministic pool order.
+	eIdxToSlot := map[int]int{winPlan.fallbackEIdx: 0}
+	chosen := []PythonSpecialist{pool[winPlan.fallbackEIdx]}
+	for eIdx := range pool {
+		if eIdx == winPlan.fallbackEIdx {
+			continue
+		}
+		used := false
+		for _, cid := range orderedCases {
+			if winPlan.caseToEIdx[cid] == eIdx {
+				used = true
+				break
+			}
+		}
+		if used {
+			eIdxToSlot[eIdx] = len(chosen)
+			chosen = append(chosen, pool[eIdx])
+		}
+	}
+	if len(chosen) < 2 {
+		return PythonRouterResult{}, false, nil
 	}
 
-	// Recompute final per-case assignment over chosen[0..K-1] and expected portfolio geomean.
-	caseToSlot := make(map[int]int, len(orderedCases))
 	caseToID := make(map[int]string, len(orderedCases))
-	distinctUsed := make(map[int]bool)
-	var portLogSum float64
 	for _, cid := range orderedCases {
-		bestSlot := 0
-		bestLat := chosen[0].CaseLatenciesUs[cid]
-		for sIdx := 1; sIdx < len(chosen); sIdx++ {
-			lat := chosen[sIdx].CaseLatenciesUs[cid]
-			if lat < bestLat && lat <= chosen[0].CaseLatenciesUs[cid]*minCaseWinRatio {
-				bestLat = lat
-				bestSlot = sIdx
-			}
-		}
-		caseToSlot[cid] = bestSlot
-		caseToID[cid] = chosen[bestSlot].ID
-		distinctUsed[bestSlot] = true
-		base := baselineUs[cid]
-		if base <= 0 {
-			base = bestLat
-		}
-		portLogSum += math.Log(base / bestLat)
+		slot := eIdxToSlot[winPlan.caseToEIdx[cid]]
+		caseToID[cid] = chosen[slot].ID
 	}
-	if len(distinctUsed) < 2 {
-		return PythonRouterResult{}, false, nil
-	}
-	expectedGeo := math.Exp(portLogSum / float64(len(orderedCases)))
+
+	expectedGeo := math.Exp(winPlan.rawLogSum / float64(len(orderedCases)))
 	gainOverSinglePct := 100.0 * (1.0 - bestSingle.GeomeanSpeedup/expectedGeo)
-	if gainOverSinglePct < 0.3 {
-		return PythonRouterResult{}, false, nil
-	}
 
-	// Build workload shape & numel map for static O(1) Python dispatch.
-	wlByCase := make(map[int]adapter.WorkloadCase, len(workloads))
-	for _, wc := range workloads {
-		wlByCase[wc.Case] = wc
-	}
-
-	src, err := renderPythonRouterSource(chosen, orderedCases, caseToSlot, wlByCase, useModelClass)
+	src, err := renderPythonRouterSource(chosen, winPlan, eIdxToSlot, orderedCases, wlByCase, useModelClass)
 	if err != nil {
 		return PythonRouterResult{}, false, err
 	}
@@ -400,7 +807,6 @@ func rewritePythonTopIdentifiers(src string, rename map[string]string) string {
 			lineStart = i
 			continue
 		}
-		// Line comment.
 		if c == '#' {
 			end := strings.IndexByte(src[i:], '\n')
 			if end < 0 {
@@ -411,7 +817,6 @@ func rewritePythonTopIdentifiers(src string, rename map[string]string) string {
 			i += end
 			continue
 		}
-		// String literal (including r/f/b/u prefixes and triple quotes).
 		if c == '\'' || c == '"' || ((c == 'r' || c == 'R' || c == 'f' || c == 'F' || c == 'b' || c == 'B' || c == 'u' || c == 'U') && i+1 < n && (src[i+1] == '\'' || src[i+1] == '"' || (i+2 < n && (src[i+1] == 'r' || src[i+1] == 'R' || src[i+1] == 'f' || src[i+1] == 'F') && (src[i+2] == '\'' || src[i+2] == '"')))) {
 			start := i
 			for i < n && src[i] != '\'' && src[i] != '"' {
@@ -454,7 +859,6 @@ func rewritePythonTopIdentifiers(src string, rename map[string]string) string {
 			out.WriteString(src[start:i])
 			continue
 		}
-		// Identifier token.
 		if isPyIdentStart(c) {
 			start := i
 			i++
@@ -480,24 +884,11 @@ func rewritePythonTopIdentifiers(src string, rename map[string]string) string {
 	return out.String()
 }
 
-func pyIntTupleLiteral(dims []int64) string {
-	if len(dims) == 0 {
-		return "()"
-	}
-	if len(dims) == 1 {
-		return fmt.Sprintf("(%d,)", dims[0])
-	}
-	parts := make([]string, len(dims))
-	for i, d := range dims {
-		parts[i] = strconv.FormatInt(d, 10)
-	}
-	return "(" + strings.Join(parts, ", ") + ")"
-}
-
 func renderPythonRouterSource(
 	chosen []PythonSpecialist,
+	plan *physicalRoutePlan,
+	eIdxToSlot map[int]int,
 	cases []int,
-	caseToSlot map[int]int,
 	wlByCase map[int]adapter.WorkloadCase,
 	useModelClass bool,
 ) (string, error) {
@@ -528,67 +919,18 @@ func renderPythonRouterSource(
 		variantBodies[slot] = namespacePythonVariant(body, slot, impSyms)
 	}
 
-	// Derive canonical tensor argument order and exact shape->slot entries from workloads.json when present.
 	var tensorKwOrder []string
 	seenTensorKw := map[string]bool{}
-	type shapeRoute struct {
-		sigLit string
-		slot   int
-		numel  int64
-	}
-	var routes []shapeRoute
-	seenSig := map[string]bool{}
-
 	for _, cid := range cases {
 		wc, ok := wlByCase[cid]
-		if !ok || len(wc.Tensors) == 0 {
+		if !ok {
 			continue
 		}
-		var sigParts []string
-		var numel int64
 		for _, t := range wc.Tensors {
 			if t.Name != "" && !seenTensorKw[t.Name] {
 				seenTensorKw[t.Name] = true
 				tensorKwOrder = append(tensorKwOrder, t.Name)
 			}
-			sigParts = append(sigParts, pyIntTupleLiteral(t.Shape))
-			if t.NumEl > 0 {
-				numel += t.NumEl
-			} else {
-				prod := int64(1)
-				for _, d := range t.Shape {
-					prod *= max(int64(1), d)
-				}
-				numel += prod
-			}
-		}
-		var sigLit string
-		if len(sigParts) == 1 {
-			sigLit = "(" + sigParts[0] + ",)"
-		} else {
-			sigLit = "(" + strings.Join(sigParts, ", ") + ")"
-		}
-		if !seenSig[sigLit] {
-			seenSig[sigLit] = true
-			routes = append(routes, shapeRoute{sigLit: sigLit, slot: caseToSlot[cid], numel: numel})
-		}
-	}
-
-	// Build monotonic numel bucket thresholds so unseen intermediate shapes route to the nearest bucket winner.
-	sortedByNumel := slices.Clone(routes)
-	sort.SliceStable(sortedByNumel, func(i, j int) bool { return sortedByNumel[i].numel < sortedByNumel[j].numel })
-	var bucketThresholds [][2]int64
-	for i, r := range sortedByNumel {
-		maxN := r.numel
-		if i+1 < len(sortedByNumel) {
-			maxN = (r.numel + sortedByNumel[i+1].numel) / 2
-		} else {
-			maxN = r.numel * 2
-		}
-		if n := len(bucketThresholds); n > 0 && bucketThresholds[n-1][1] == int64(r.slot) {
-			bucketThresholds[n-1][0] = maxN
-		} else {
-			bucketThresholds = append(bucketThresholds, [2]int64{maxN, int64(r.slot)})
 		}
 	}
 
@@ -599,7 +941,7 @@ func renderPythonRouterSource(
 	if len(allFuture) > 0 {
 		sb.WriteByte('\n')
 	}
-	sb.WriteString("# Synthesized by kernel-agent-rsi Python per-bucket static router (zero-LLM).\n")
+	sb.WriteString("# Synthesized by kernel-agent-rsi Python per-bucket static router (zero-LLM, monotonic physical thresholds).\n")
 	for _, imp := range allImports {
 		sb.WriteString(imp + "\n")
 	}
@@ -610,63 +952,50 @@ func renderPythonRouterSource(
 		sb.WriteString(strings.TrimSpace(b) + "\n\n")
 	}
 
-	// Render routing constants and O(1) shape signature helper.
-	sb.WriteString("ROUTER_TENSOR_KW_ORDER = (")
-	for i, kw := range tensorKwOrder {
-		if i > 0 {
-			sb.WriteString(", ")
+	switch plan.kind {
+	case routeByNumel:
+		sb.WriteString("BUCKET_NUMEL_THRESHOLDS = (\n")
+		for _, th := range plan.thresholds {
+			sb.WriteString(fmt.Sprintf("    (%d, %d),\n", th.limit, eIdxToSlot[th.eIdx]))
 		}
-		sb.WriteString(strconv.Quote(kw))
+		sb.WriteString(")\n\n")
 		if len(tensorKwOrder) == 1 {
-			sb.WriteString(",")
+			kw0 := strconv.Quote(tensorKwOrder[0])
+			sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t0 = args[0] if args else (kwargs.get(%s) if kwargs else None)\n    if t0 is None or not torch.is_tensor(t0):\n        return 0\n    numel = t0.numel()\n", kw0))
+		} else {
+			sb.WriteString("def select_bucket_slot(args, kwargs) -> int:\n    numel = 0\n    for a in args:\n        if torch.is_tensor(a):\n            numel += a.numel()\n    if numel == 0 and kwargs:\n        for a in kwargs.values():\n            if torch.is_tensor(a):\n                numel += a.numel()\n")
 		}
+		for _, th := range plan.thresholds {
+			sb.WriteString(fmt.Sprintf("    if numel <= %d:\n        return %d\n", th.limit, eIdxToSlot[th.eIdx]))
+		}
+		sb.WriteString("    return 0\n")
+
+	case routeByDim0:
+		sb.WriteString("BUCKET_DIM0_THRESHOLDS = (\n")
+		for _, th := range plan.thresholds {
+			sb.WriteString(fmt.Sprintf("    (%d, %d),\n", th.limit, eIdxToSlot[th.eIdx]))
+		}
+		sb.WriteString(")\n\n")
+		kw0 := `""`
+		if len(tensorKwOrder) > 0 {
+			kw0 = strconv.Quote(tensorKwOrder[0])
+		}
+		sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t0 = args[0] if args else (kwargs.get(%s) if kwargs else None)\n    if t0 is None or not torch.is_tensor(t0) or t0.ndim == 0:\n        return 0\n    d0 = t0.shape[0]\n", kw0))
+		for _, th := range plan.thresholds {
+			sb.WriteString(fmt.Sprintf("    if d0 <= %d:\n        return %d\n", th.limit, eIdxToSlot[th.eIdx]))
+		}
+		sb.WriteString("    return 0\n")
+
+	case routeByAlign:
+		alignedSlot := eIdxToSlot[plan.alignedEIdx]
+		sb.WriteString(fmt.Sprintf("BUCKET_ALIGN_RULE = (%d, %d, %d, %d, 0)\n\n", plan.alignTensor, plan.alignAxis, plan.alignMod, alignedSlot))
+		kw := `""`
+		if plan.alignTensor < len(tensorKwOrder) {
+			kw = strconv.Quote(tensorKwOrder[plan.alignTensor])
+		}
+		sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t = args[%d] if len(args) > %d else (kwargs.get(%s) if kwargs else None)\n    if t is not None and torch.is_tensor(t) and t.ndim > %d:\n        if t.shape[%d] %% %d == 0:\n            return %d\n    return 0\n",
+			plan.alignTensor, plan.alignTensor, kw, plan.alignAxis, plan.alignAxis, plan.alignMod, alignedSlot))
 	}
-	sb.WriteString(")\n\n")
-
-	sb.WriteString("EXACT_SHAPE_ROUTE = {\n")
-	for _, r := range routes {
-		sb.WriteString(fmt.Sprintf("    %s: %d,\n", r.sigLit, r.slot))
-	}
-	sb.WriteString("}\n\n")
-
-	sb.WriteString("BUCKET_NUMEL_THRESHOLDS = (\n")
-	for _, bt := range bucketThresholds {
-		sb.WriteString(fmt.Sprintf("    (%d, %d),\n", bt[0], bt[1]))
-	}
-	sb.WriteString(")\n\n")
-
-	sb.WriteString(`def extract_shape_sig(args, kwargs):
-    dims = []
-    numel = 0
-    for a in args:
-        if torch.is_tensor(a):
-            dims.append(tuple(a.shape))
-            numel += a.numel()
-    if kwargs:
-        for k in ROUTER_TENSOR_KW_ORDER:
-            a = kwargs.get(k)
-            if torch.is_tensor(a):
-                dims.append(tuple(a.shape))
-                numel += a.numel()
-        if not dims:
-            for k in sorted(kwargs.keys()):
-                a = kwargs[k]
-                if torch.is_tensor(a):
-                    dims.append(tuple(a.shape))
-                    numel += a.numel()
-    return tuple(dims), numel
-
-
-def select_bucket_slot(args, kwargs) -> int:
-    sig, numel = extract_shape_sig(args, kwargs)
-    slot = EXACT_SHAPE_ROUTE.get(sig, -1)
-    if slot >= 0:
-        return slot
-    for limit, bslot in BUCKET_NUMEL_THRESHOLDS:
-        if numel <= limit:
-            return bslot
-    return 0
-`)
 	sb.WriteByte('\n')
 
 	if useModelClass {

@@ -73,12 +73,12 @@ type RuleReplayCase struct {
 
 // RuleGateResult reports whether a proposed verifier rule update passed two-sided replay gating.
 type RuleGateResult struct {
-	Approved      bool
-	BaseHits      int
-	CandidateHits int
+	Approved       bool
+	BaseHits       int
+	CandidateHits  int
 	FalsePositives []string
-	Errors        []string
-	MergedRules   []VerifierRule
+	Errors         []string
+	MergedRules    []VerifierRule
 }
 
 func compileRules(rules []VerifierRule) ([]*regexp.Regexp, []string) {

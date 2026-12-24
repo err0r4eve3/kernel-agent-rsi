@@ -257,7 +257,7 @@ for line in sys.stdin:
     cases = req.get("cases") or [req.get("case", 1)]
     samples = max(2, int(req.get("samples") or 2))
 
-    is_router = "EXACT_SHAPE_ROUTE" in src
+    is_router = "select_bucket_slot" in src
     is_a = "BLOCK = 256" in src and not is_router
     is_b = "BLOCK = 512" in src and not is_router
 

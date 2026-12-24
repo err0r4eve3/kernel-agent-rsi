@@ -390,19 +390,19 @@ func toGatewayMessages(msgs []ChatMessage) []gateway.Message {
 }
 
 type rawLLMResult struct {
-	content          string
-	reasoning        string
+	content           string
+	reasoning         string
 	finishReason      string
 	abortedReasoning  bool
 	retriedNoThink    bool
 	lengthTruncations int
-	promptTok        int
-	cachedTok        int
-	compTok          int
-	reasoningTok     int
-	ttftMs           int64
-	totalMs          int64
-	tps              float64
+	promptTok         int
+	cachedTok         int
+	compTok           int
+	reasoningTok      int
+	ttftMs            int64
+	totalMs           int64
+	tps               float64
 }
 
 func (p *OpenAICompatProposer) chatThroughGatewayWithSchema(ctx context.Context, msgs []ChatMessage, isRepair bool, fallbackMaxTokens int, schema map[string]any) (rawLLMResult, error) {

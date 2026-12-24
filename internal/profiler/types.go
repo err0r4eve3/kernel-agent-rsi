@@ -23,29 +23,29 @@ const (
 
 // RunConfig configures live capture or offline zero-GPU parsing for official profilers.
 type RunConfig struct {
-	Ctx          context.Context // cancels a live capture (default: background)
-	Env          []string        // extra environment of the profiled command
-	Backend      string
-	ProfilerBin  string
-	WorkDir      string
+	Ctx            context.Context // cancels a live capture (default: background)
+	Env            []string        // extra environment of the profiled command
+	Backend        string
+	ProfilerBin    string
+	WorkDir        string
 	ParseFile      string
 	StageTracePath string
 	ArchSpecPath   string
-	ArchSpec     *verify.ArchSpec
-	Command      []string
-	CustomCmd    []string
-	ConfigPath   string
-	Metrics      string
-	KernelName   string
-	LaunchSkip   int
-	LaunchCount  int
-	TimeoutSec   int
-	HostGuard    *adapter.HostGuardConfig
-	MemoryStore  *memory.Store
-	EpisodeID    string
-	Family       string
-	Cases        []string
-	Verifier     *verify.Client
+	ArchSpec       *verify.ArchSpec
+	Command        []string
+	CustomCmd      []string
+	ConfigPath     string
+	Metrics        string
+	KernelName     string
+	LaunchSkip     int
+	LaunchCount    int
+	TimeoutSec     int
+	HostGuard      *adapter.HostGuardConfig
+	MemoryStore    *memory.Store
+	EpisodeID      string
+	Family         string
+	Cases          []string
+	Verifier       *verify.Client
 }
 
 // RawProfile is the backend-agnostic parsed output before Rust physical diagnosis.

@@ -47,6 +47,9 @@ func TestSubmissionFrictions(t *testing.T) {
 		"environment":       {[]store.Submission{infra}, "infra:gpu lock: timeout"},
 		"not finished":      {[]store.Submission{running}, ""},
 		"confirm is silent": {[]store.Submission{sub(1, "confirm", "a", "NOT_CONFIRMED", slow)}, ""},
+		"duplicate source":  {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaA", "PASS_SLOWER", fast)}, "stuck-loop:duplicate-source"},
+		"abab oscillation":  {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), sub(3, "quick", "shaA", "PASS_SLOWER", fast), sub(4, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
+		"abab across t0":    {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), t0(3), sub(4, "quick", "shaA", "PASS_SLOWER", fast), sub(5, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
 	} {
 		var got []string
 		for _, f := range submissionFrictions(c.subs, c.subs[len(c.subs)-1]) {
@@ -96,5 +99,79 @@ func TestObserveToolErrorNeverGetsInTheWay(t *testing.T) {
 	}
 	if ask := bad.ObserveToolError(ctx, "", "campaign_next", "boom"); ask != "" {
 		t.Errorf("asked with a broken ledger: %q", ask)
+	}
+}
+
+func TestFrictionNeverRejectAgentAssistAnd4xxFilter(t *testing.T) {
+	ctx := context.Background()
+	s := &CampaignService{Root: filepath.Join(t.TempDir(), "campaigns")}
+	// 1. Unknown kind enum never fails validation; it falls back to "other" and preserves raw_kind.
+	rawOut, err := s.Friction(ctx, tools.CampaignFrictionArgs{
+		Kind:       "brand_new_category",
+		Pattern:    "eval.slow-loader",
+		Text:       "weight loader runs before syntax check",
+		Evidence:   "eval.py:14",
+		Tried:      "campaign_submit(purpose=quick)",
+		Workaround: "ran py_compile locally first",
+	})
+	if err != nil {
+		t.Fatalf("Friction rejected unknown kind: %v", err)
+	}
+	rep := rawOut.(FrictionReply)
+	if rep.Friction.Kind != "other" || rep.Friction.RawKind != "brand_new_category" || rep.Friction.PatternKey != "eval.slow-loader" {
+		t.Fatalf("unexpected normalized friction: %+v", rep.Friction)
+	}
+	if rep.Friction.WhatITried == "" || rep.Friction.Workaround == "" {
+		t.Fatalf("missing symptom fields: %+v", rep.Friction)
+	}
+
+	// Resolve it, then report the same pattern again -> immediate Agent Assist reply + ToolHints.
+	db, err := s.openDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ResolveFriction(ctx, rep.Friction.ID, "import kernel module before loading checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	rawOut2, err := s.Friction(ctx, tools.CampaignFrictionArgs{
+		Kind:     "report_bug",
+		Pattern:  "eval.slow-loader",
+		Text:     "loader still slow on syntax failure",
+		Evidence: "eval.py:14",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep2 := rawOut2.(FrictionReply)
+	if rep2.Friction.Kind != "tool-failure" || !strings.Contains(rep2.Assist, "import kernel module") || len(rep2.ToolHints()) != 1 {
+		t.Fatalf("expected Agent Assist hint, got %+v hints=%v", rep2, rep2.ToolHints())
+	}
+
+	// 2. Malformed JSON, type unmarshal 4xx, disabled tools, and root-escape refusals never write rows or ask hints.
+	s4xx := &CampaignService{Root: filepath.Join(t.TempDir(), "clean4xx")}
+	for range 3 {
+		for _, msg := range []string{
+			"tool campaign_submit arguments must be a JSON object: invalid character '}'",
+			"invalid arguments: json: cannot unmarshal string into Go struct field CampaignSubmitArgs.cases of type []int",
+			"tool screen is off in this server; submit kernels with campaign_submit",
+			"the launcher finishes this campaign when the budget is used up",
+			`path "/etc/passwd" is outside the allowed roots`,
+		} {
+			if ask := s4xx.ObserveToolError(ctx, "", "campaign_start", msg); ask != "" {
+				t.Errorf("expected ignored 4xx/policy error for %q, got ask=%q", msg, ask)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s4xx.Root, "campaigns.db")); err == nil {
+		db4, err := s4xx.openDB()
+		if err == nil {
+			rows, _ := db4.ListFrictions(ctx, "")
+			db4.Close()
+			if len(rows) != 0 {
+				t.Errorf("expected 0 friction rows from ignored 4xx/policy errors, got %+v", rows)
+			}
+		}
 	}
 }

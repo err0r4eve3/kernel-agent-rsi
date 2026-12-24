@@ -230,8 +230,8 @@ class Model(nn.Module):
 		t.Fatalf("expected CONFIRMED export verdict, got %+v", expRep)
 	}
 	exportedBytes, err := os.ReadFile(expOut)
-	if err != nil || !strings.Contains(string(exportedBytes), "EXACT_SHAPE_ROUTE") {
-		t.Fatalf("expected exported file to contain synthesized per-bucket router")
+	if err != nil || !strings.Contains(string(exportedBytes), "BUCKET_NUMEL_THRESHOLDS") || strings.Contains(string(exportedBytes), "EXACT_SHAPE_ROUTE") {
+		t.Fatalf("expected exported file to contain monotonic BUCKET_NUMEL_THRESHOLDS router without EXACT_SHAPE_ROUTE")
 	}
 
 	// Second campaign with strict MaxSubmissions=2:
@@ -286,7 +286,7 @@ class Model(nn.Module):
 		t.Fatalf("Export auto-synthesized winner failed: %v", err)
 	}
 	autoBytes, err := os.ReadFile(autoExpOut)
-	if err != nil || !strings.Contains(string(autoBytes), "EXACT_SHAPE_ROUTE") {
-		t.Fatalf("expected auto-finished export to contain synthesized per-bucket router")
+	if err != nil || !strings.Contains(string(autoBytes), "BUCKET_NUMEL_THRESHOLDS") || strings.Contains(string(autoBytes), "EXACT_SHAPE_ROUTE") {
+		t.Fatalf("expected auto-finished export to contain monotonic BUCKET_NUMEL_THRESHOLDS router without EXACT_SHAPE_ROUTE")
 	}
 }

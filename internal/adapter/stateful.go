@@ -126,4 +126,3 @@ func mergeBenchStateful(dst *benchOutput, src benchOutput) {
 		dst.OOMKind = src.OOMKind
 	}
 }
-

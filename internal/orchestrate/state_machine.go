@@ -125,6 +125,7 @@ func (o *Orchestrator) sameEndpoint(roleA, roleB string) bool {
 //   - Attempt 0: StrongRole (or RepairRole when IsRepair is true)
 //   - Attempt 1: RepairRole / FastRole (fast model or off/low thinking intensity)
 //   - Attempt 2+: alternate role when CrossEscalate is true
+//
 // Stops immediately on eval pass, canonical no-op revert, or unrecoverable LLM endpoint error.
 func (o *Orchestrator) RunStep(ctx context.Context, in StepInput, eval EvalFn) (StepResult, error) {
 	cfg := o.State.withDefaults()

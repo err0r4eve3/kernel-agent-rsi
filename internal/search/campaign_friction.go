@@ -70,6 +70,28 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 			}
 		}
 	}
+	// StuckDetector: flag non-T0 identical-source resubmission with same purpose, or A-B-A-B source oscillation
+	// (ignoring intervening T0 instant rejects so a lint typo does not hide an oscillation loop).
+	if !s.ZeroGPUT0 && s.SourceSHA256 != "" {
+		var nonT0 []store.Submission
+		for _, p := range before {
+			if !p.ZeroGPUT0 {
+				nonT0 = append(nonT0, p)
+			}
+		}
+		if len(nonT0) > 0 {
+			prev := nonT0[len(nonT0)-1]
+			if prev.SourceSHA256 == s.SourceSHA256 && prev.Purpose == s.Purpose {
+				add("wasted-effort", "stuck-loop:duplicate-source", fmt.Sprintf("Resubmitted identical source %s with the same purpose (%s) back-to-back.", prev.ID, s.Purpose))
+			} else if len(nonT0) >= 3 {
+				b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]
+				if b1.SourceSHA256 != "" && b2.SourceSHA256 != "" && b1.SourceSHA256 != b2.SourceSHA256 &&
+					b3.SourceSHA256 == b1.SourceSHA256 && s.SourceSHA256 == b2.SourceSHA256 {
+					add("wasted-effort", "stuck-loop:abab-oscillation", fmt.Sprintf("Source oscillated A-B-A-B across %s, %s, %s and %s without net progress.", b1.ID, b2.ID, b3.ID, s.ID))
+				}
+			}
+		}
+	}
 	return out
 }
 
@@ -135,20 +157,47 @@ func askForCause(f store.Friction) string {
 		f.ID, f.Hits, clipMiddle(strings.ReplaceAll(f.Text, "\n", " "), 240), f.Kind, f.ID)
 }
 
-// agentFriction builds the ledger row of an agent's report.
+// agentFriction builds the ledger row of an agent's report using Never-Reject kind normalization.
 func agentFriction(campaignID string, a tools.CampaignFrictionArgs) store.Friction {
-	f := store.Friction{CampaignID: campaignID, Source: store.FrictionAgent, Kind: a.Kind, Text: a.Text, Evidence: a.Evidence,
-		AboutID: a.About, Signature: store.FrictionSignature(a.Kind, a.Text)}
+	normKind, rawKind := store.NormalizeFrictionKind(a.Kind)
+	sig := store.FrictionSignature(normKind, a.Text)
+	pkey := store.DerivePatternKey(normKind, "", sig, a.Text, a.Pattern)
+	if strings.TrimSpace(a.Pattern) != "" {
+		sig = normKind + ":" + pkey
+	}
+	f := store.Friction{
+		CampaignID: campaignID,
+		Source:     store.FrictionAgent,
+		Kind:       normKind,
+		RawKind:    rawKind,
+		PatternKey: pkey,
+		Text:       a.Text,
+		Evidence:   a.Evidence,
+		WhatITried: a.Tried,
+		Workaround: a.Workaround,
+		AboutID:    a.About,
+		Signature:  sig,
+	}
 	if a.Submission != "" {
 		f.Submissions = []string{a.Submission}
 	}
 	return f
 }
 
-// FrictionReply is the reply of Friction.
+// FrictionReply is the reply of Friction. Assist carries immediate verified workaround guidance when a
+// resolved friction in the ledger shares the same pattern_key or signature (PatchworkMCP Agent Assist).
 type FrictionReply struct {
 	Friction store.Friction `json:"friction"`
+	Assist   string         `json:"assist,omitempty"`
 	NextStep string         `json:"next_step"`
+}
+
+// ToolHints surfaces Agent Assist guidance in the physically separated MCP <hint> block when present.
+func (r FrictionReply) ToolHints() []string {
+	if strings.TrimSpace(r.Assist) == "" {
+		return nil
+	}
+	return []string{"[Agent Assist] Known resolution for " + r.Friction.PatternKey + ": " + r.Assist}
 }
 
 // Friction stores a report of the agent. It works in every state of a campaign and without one, because an
@@ -175,11 +224,13 @@ func (s *CampaignService) Friction(ctx context.Context, a tools.CampaignFriction
 			return nil, fmt.Errorf("submission %q does not exist in campaign %q", a.Submission, id)
 		}
 	}
-	f, _, err := db.RecordFriction(ctx, agentFriction(id, a))
+	row := agentFriction(id, a)
+	assist := db.FindFrictionAssist(ctx, row.PatternKey, row.Signature)
+	f, _, err := db.RecordFriction(ctx, row)
 	if err != nil {
 		return nil, err
 	}
-	return FrictionReply{Friction: f, NextStep: "Recorded. Go on with the campaign."}, nil
+	return FrictionReply{Friction: f, Assist: assist, NextStep: "Thank you. Do not wait for a reply: continue the campaign."}, nil
 }
 
 // frictionCampaign finds the campaign a friction belongs to. It returns "" when there is none, or no single one.
@@ -198,10 +249,18 @@ func frictionCampaign(ctx context.Context, db *store.DB, id string) (string, err
 	return active[0], nil
 }
 
+func isIgnoredClientSyntaxOrPolicyError(message string) bool {
+	return strings.Contains(message, "arguments must be a JSON object") ||
+		strings.Contains(message, "cannot unmarshal ") ||
+		strings.Contains(message, " is off in this server") ||
+		strings.Contains(message, "the launcher finishes this campaign") ||
+		strings.Contains(message, "is outside the allowed roots")
+}
+
 // ObserveToolError implements tools.CampaignOps.
 func (s *CampaignService) ObserveToolError(ctx context.Context, campaignID, tool, message string) string {
-	if strings.Contains(message, store.ErrBudgetExhausted.Error()) {
-		return "" // the planned end of a campaign
+	if strings.Contains(message, store.ErrBudgetExhausted.Error()) || isIgnoredClientSyntaxOrPolicyError(message) {
+		return ""
 	}
 	// Only a failed start may create the ledger. Other tools also run where nobody wants a campaign.
 	if _, err := os.Stat(filepath.Join(s.Root, "campaigns.db")); err != nil && tool != "campaign_start" {

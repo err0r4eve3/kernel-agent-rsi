@@ -34,6 +34,9 @@ func TestRealCompiledCFlashMLAEndToEnd(t *testing.T) {
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #define UNROLL_D 1
 #define USE_EXP2 0
@@ -44,7 +47,7 @@ static void run_mla_kernel(int seq_kv, int d, const double* q, const double* k, 
     double m = -1e30;
     double l = 0.0;
     double acc = 0.0;
-    int extra_passes = (UNROLL_D == 1 ? 8 : 1) * (USE_EXP2 ? 1 : 4);
+    int extra_passes = (UNROLL_D == 1 ? 16 : 1) * (USE_EXP2 ? 1 : 12);
     for (int p = 0; p < extra_passes; ++p) {
         m = -1e30;
         l = 0.0;
@@ -82,11 +85,18 @@ static void run_ref(int seq_kv, int d, const double* q, const double* k, double*
 
 static double now_us(void) {
     struct timespec ts;
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
 }
 
 int main(int argc, char** argv) {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     const char* mode = "bench";
     int case_id = 1, samples = 3;
     long long flush_bytes = 1048576;
@@ -118,14 +128,20 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    double warm = 0.0, w0 = now_us();
+    while (now_us() - w0 < 6000.0) {
+        run_mla_kernel(64, d, q, k, &warm);
+    }
     printf("{\"samples_us\":[");
     for (int s = 0; s < samples; ++s) {
         double got = 0.0;
         double t0 = now_us();
-        run_mla_kernel(seq_kv, d, q, k, &got);
+        for (int rep = 0; rep < 2; ++rep) {
+            run_mla_kernel(seq_kv, d, q, k, &got);
+        }
         double t1 = now_us();
         if (s > 0) printf(",");
-        printf("%.3f", (t1 - t0) + (got * 1e-9));
+        printf("%.3f", (t1 - t0) + ((got + warm) * 1e-12));
     }
     printf("],\"pre_call_flushes\":%d}\n", samples);
     free(q); free(k);
@@ -261,7 +277,7 @@ int main(int argc, char** argv) {
 		SkipT0:        true,
 		TimingMode:    "cold",
 		FlushBytes:    1024 * 1024,
-		PairedProcs:   3,
+		PairedProcs:   5,
 		PairedSamples: 3,
 	})
 	if err != nil {

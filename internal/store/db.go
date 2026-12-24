@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 8
+const SchemaVersion = 9
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -89,6 +89,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV7(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v7: %w", err)
+	}
+	if err := migrateToV9(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v9: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -216,6 +220,40 @@ func migrateToV7(sqlDB *sql.DB) error {
 	if !cols["quota_exempt"] {
 		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1));`); err != nil {
 			return fmt.Errorf("add column quota_exempt: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateToV9 idempotently adds symptom-first contract columns to existing v8 campaign_frictions tables.
+func migrateToV9(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_frictions);`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+	for _, c := range []string{"raw_kind", "pattern_key", "what_i_tried", "workaround"} {
+		if !cols[c] {
+			if _, err := sqlDB.Exec(`ALTER TABLE campaign_frictions ADD COLUMN ` + c + ` TEXT NOT NULL DEFAULT '';`); err != nil {
+				return fmt.Errorf("add column %s: %w", c, err)
+			}
 		}
 	}
 	return nil

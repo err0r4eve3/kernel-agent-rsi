@@ -23,11 +23,11 @@ var (
 	lockedBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-BEGIN|KARSI-PROTECTED-BEGIN)\b`)
 	lockedEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-END|KARSI-PROTECTED-END)\b`)
 
-	wsCollapseRe  = regexp.MustCompile(`\s+`)
-	tritonDecoRe  = regexp.MustCompile(`^\s*@triton\.jit\b`)
-	cudaGlobalRe  = regexp.MustCompile(`\b__global__\b`)
-	cudaAttrRe    = regexp.MustCompile(`^\s*(?:__launch_bounds__|__cluster_dims__|__grid_constant__)\b`)
-	pyDefStartRe  = regexp.MustCompile(`^def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
+	wsCollapseRe = regexp.MustCompile(`\s+`)
+	tritonDecoRe = regexp.MustCompile(`^\s*@triton\.jit\b`)
+	cudaGlobalRe = regexp.MustCompile(`\b__global__\b`)
+	cudaAttrRe   = regexp.MustCompile(`^\s*(?:__launch_bounds__|__cluster_dims__|__grid_constant__)\b`)
+	pyDefStartRe = regexp.MustCompile(`^def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
 )
 
 func normalizeNL(s string) string {

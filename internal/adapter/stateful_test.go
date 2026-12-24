@@ -182,4 +182,3 @@ func TestCmdAdapterBenchAndCompileOOMAttribution(t *testing.T) {
 		t.Fatalf("expected compile_cmd inputs_oom to return ErrInfra, got err=%v out=%s", err3, out3.String())
 	}
 }
-

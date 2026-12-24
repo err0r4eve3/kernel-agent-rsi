@@ -268,14 +268,14 @@ func (r *optimizeRun) runAgentMode(ctx context.Context) error {
 				barrenStreak++
 			}
 			reply := map[string]any{
-				"ok":                  true,
-				"improved_parent":     out.hadValid,
-				"staged_stepping":     out.staged,
-				"active_parent_id":    parentID,
-				"promotions_used":     promotions,
-				"promotions_budget":   maxPromotions,
-				"summary":             out.summary,
-				"barren_streak":       barrenStreak,
+				"ok":                true,
+				"improved_parent":   out.hadValid,
+				"staged_stepping":   out.staged,
+				"active_parent_id":  parentID,
+				"promotions_used":   promotions,
+				"promotions_budget": maxPromotions,
+				"summary":           out.summary,
+				"barren_streak":     barrenStreak,
 			}
 			if latest != nil {
 				reply["node_id"] = latest.ID
@@ -323,9 +323,9 @@ func (r *optimizeRun) runAgentMode(ctx context.Context) error {
 		}
 
 		resp, cerr := client.Chat(ctx, gateway.ChatRequest{
-			Role:     role,
-			Messages: msgs,
-			Tools:    toolSpecs,
+			Role:       role,
+			Messages:   msgs,
+			Tools:      toolSpecs,
 			ToolChoice: "auto",
 		})
 		var turnProp ProposalResponse

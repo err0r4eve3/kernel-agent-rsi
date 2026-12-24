@@ -278,23 +278,20 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 	for _, v := range rep.Verdicts {
 		if v.Verdict == "INCORRECT" {
 			for _, r := range v.Reasons {
-				if strings.Contains(r, StatefulIntegrityStage) {
-					rep.ErrorStage = StatefulIntegrityStage
-					if rep.DiagnosticTrace == "" {
-						rep.DiagnosticTrace = r
+				matchedStage := ""
+				for _, st := range []string{StatefulIntegrityStage, "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "post_bench_replay"} {
+					if strings.Contains(r, st) {
+						matchedStage = st
+						break
 					}
-					if rep.Reason == "" {
-						rep.Reason = fmt.Sprintf("case %v failed %s: %s", v.Case, StatefulIntegrityStage, r)
-					}
-					break
 				}
-				if strings.Contains(r, "post_bench_replay") {
-					rep.ErrorStage = "post_bench_replay"
+				if matchedStage != "" {
+					rep.ErrorStage = matchedStage
 					if rep.DiagnosticTrace == "" {
 						rep.DiagnosticTrace = r
 					}
 					if rep.Reason == "" {
-						rep.Reason = fmt.Sprintf("case %v failed post_bench_replay: %s", v.Case, r)
+						rep.Reason = fmt.Sprintf("case %v failed %s: %s", v.Case, matchedStage, r)
 					}
 					break
 				}

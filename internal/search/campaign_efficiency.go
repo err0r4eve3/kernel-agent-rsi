@@ -95,7 +95,7 @@ func isRejectedSubmissionVerdict(verdict, errStage string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(errStage)) {
-	case "t0_lint", "lint", "compile", "sanitizer", "check", "corner_check", "stateful_integrity", "post_bench_replay", "oracle", "identical_binary", "isa_noop", "resource_cliff", "thread_guard", "candidate_preflight":
+	case "t0_lint", "lint", "compile", "sanitizer", "check", "corner_check", "stateful_integrity", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "post_bench_replay", "oracle", "identical_binary", "isa_noop", "resource_cliff", "thread_guard", "candidate_preflight":
 		return true
 	}
 	return false

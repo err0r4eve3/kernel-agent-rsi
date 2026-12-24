@@ -34,9 +34,14 @@ from eval_rules import (  # noqa: E402
     build_masked_neginf_override,
     build_strided_view_override,
     check_double_run_determinism,
+    check_output_layouts,
+    check_reference_locked_dtype,
+    check_storage_disjoint,
+    classify_oom_exception,
     counts_to_offsets,
     query_b_seed_offset,
     replay_seed_offset,
+    resolve_reference_tolerance,
     snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
@@ -44,6 +49,7 @@ from eval_rules import (  # noqa: E402
     verify_readonly_history_intact,
     verify_restored_replay_idempotence,
     verify_strided_canaries,
+    warmup_seed_offset,
 )
 
 TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
@@ -589,36 +595,61 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
 
 def cmd_reference(defn):
     wl = load_workload(ARGS.case)
-    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    try:
+        inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+    except Exception as exc:
+        is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+        if is_oom:
+            die(oom_msg)
+        raise
     ref = reference_fn(defn)
-    bundle = _build_reference_bundle(defn, inputs, fresh, ARGS.seed, ref_fn=ref)
-    with torch.no_grad():
-        for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
-            inputs[k].copy_(v)
-        bundle["B"] = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+    try:
+        bundle = _build_reference_bundle(defn, inputs, fresh, ARGS.seed, ref_fn=ref)
+        with torch.no_grad():
+            for k, v in query_set_b(defn, wl, fresh, ARGS.seed).items():
+                inputs[k].copy_(v)
+            bundle["B"] = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+    except Exception as exc:
+        is_oom, _, oom_msg = classify_oom_exception(exc, "reference")
+        if is_oom:
+            die(oom_msg)
+        raise
     torch.save(bundle, ARGS.out)
 
 
 def compare(name, got, want):
     if got.shape != want.shape:
         return f"{name}: shape {tuple(got.shape)} != {tuple(want.shape)}"
+    dt_err = check_reference_locked_dtype(name, got.dtype, want.dtype)
+    if dt_err:
+        return dt_err
     if got.dtype != want.dtype:
         return f"{name}: dtype {got.dtype} != {want.dtype}"
     if got.device.type != DEVICE:
         return f"{name}: device {got.device} != {DEVICE}"
+    if want.dtype in (torch.bool, torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+        g_cpu = got.detach().cpu()
+        w_cpu = want.detach().cpu()
+        if not bool(torch.equal(g_cpu, w_cpu)):
+            bad = g_cpu != w_cpu
+            return f"{name}: {int(bad.sum())}/{bad.numel()} discrete elements mismatch (exact zero-tolerance required)"
+        return None
+    _, ref_atol, ref_rtol = resolve_reference_tolerance(want.dtype, ATOL, RTOL)
+    eff_atol = min(float(ATOL), float(ref_atol)) if want.dtype in (torch.float32, torch.float64) else float(ATOL)
+    eff_rtol = min(float(RTOL), float(ref_rtol)) if want.dtype in (torch.float32, torch.float64) else float(RTOL)
     g = got.detach().float().cpu()
     w = want.float()
     both_inf = torch.isinf(g) & torch.isinf(w) & (torch.sign(g) == torch.sign(w))
     nan = torch.isnan(g) & ~torch.isnan(w)
     diff = (g - w).abs()
     diff[both_inf] = 0
-    bad = (diff > ATOL + RTOL * w.abs()) | nan
+    bad = (diff > eff_atol + eff_rtol * w.abs()) | nan
     bad[both_inf] = False
     if bool(bad.any()):
         idx = int(torch.nonzero(bad.flatten())[0])
         finite = diff[torch.isfinite(diff)]
         mx = float(finite.max()) if finite.numel() else float("nan")
-        return (f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={ATOL} rtol={RTOL}; "
+        return (f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
                 f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}")
     return None
 
@@ -792,8 +823,25 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     with torch.no_grad():
         for k, v in set_a.items():
             inputs[k].copy_(v)
-        outs_a = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-        _SYNC()
+        try:
+            raw_outs_a = as_tuple(fn(**inputs), defn)
+            _SYNC()
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+            if is_oom:
+                die(oom_msg)
+            raise
+        out_layouts = defn.get("output_layouts") or ()
+        layout_err = check_output_layouts(raw_outs_a, out_layouts)
+        if layout_err:
+            errors.append(f"{prefix}{layout_err}")
+        writable_set = set(fresh) | set(carry_keys)
+        readonly_bufs = [v for k, v in inputs.items() if k not in writable_set and torch.is_tensor(v)]
+        alias_err = check_storage_disjoint(raw_outs_a, readonly_bufs, label="candidate_output[A]")
+        if alias_err:
+            errors.append(f"{prefix}{alias_err}")
+        outs_a = [t.clone() for t in raw_outs_a]
+        del raw_outs_a
 
         if TL_PROBES_ENABLED:
             outs_a2 = [t.clone() for t in as_tuple(fn(**inputs), defn)]
@@ -842,8 +890,22 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
 
         for k, v in set_b.items():
             inputs[k].copy_(v)
-        outs_b = [t.clone() for t in as_tuple(fn(**inputs), defn)]
-        _SYNC()
+        try:
+            raw_outs_b = as_tuple(fn(**inputs), defn)
+            _SYNC()
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+            if is_oom:
+                die(oom_msg)
+            raise
+        layout_err_b = check_output_layouts(raw_outs_b, out_layouts)
+        if layout_err_b:
+            errors.append(f"{prefix}[B] {layout_err_b}")
+        alias_err_b = check_storage_disjoint(raw_outs_b, readonly_bufs, label="candidate_output[B]")
+        if alias_err_b:
+            errors.append(f"{prefix}[B] {alias_err_b}")
+        outs_b = [t.clone() for t in raw_outs_b]
+        del raw_outs_b
 
         for k, v in set_a.items():
             inputs[k].copy_(v)
@@ -904,15 +966,23 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     if len(outs_a) == len(names) and len(outs_b) == len(names):
         oracle_doc = build_oracle_doc(ref, outs_a, outs_b, outs_alg, mutated, corner)
         oracle_doc.update(stateful_meta)
+        oracle_doc["storage_alias_free"] = not any("storage_overlap:" in e for e in errors)
+        oracle_doc["output_layout_passed"] = not any("output_layout:" in e for e in errors)
     return errors, mutated, oracle_doc, stateful_meta
 
 
 def cmd_check(defn):
     wl = load_workload(ARGS.case)
     ref = _load_ref(ARGS.ref)
-    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
-    set_a = {k: inputs[k].clone() for k in fresh}
-    set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+    try:
+        inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+        set_a = {k: inputs[k].clone() for k in fresh}
+        set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+    except Exception as exc:
+        is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+        if is_oom:
+            die(oom_msg)
+        raise
     big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
     sums_before, active_slots = _snapshot_history(inputs, fresh)
     fn = load_candidate()
@@ -938,9 +1008,18 @@ def _bench_output_sig(res, defn):
 
 def cmd_bench(defn):
     wl = load_workload(ARGS.case)
-    inputs, fresh = build_inputs(defn, wl, ARGS.seed)
-    set_a = {k: inputs[k].clone() for k in fresh}
-    set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+    try:
+        inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+        set_a = {k: inputs[k].clone() for k in fresh}
+        set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+        warm_inputs, _ = build_inputs(defn, wl, ARGS.seed + warmup_seed_offset())
+        set_warm = {k: warm_inputs[k].clone() for k in fresh}
+        del warm_inputs
+    except Exception as exc:
+        is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+        if is_oom:
+            die(oom_msg)
+        raise
     bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
     fn = load_candidate()
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
@@ -948,12 +1027,18 @@ def cmd_bench(defn):
     samples = []
     diverged_err = None
     with torch.no_grad():
-        warm_sig = None
-        for wi in range(3):  # warm-up (JIT already done by compile)
-            res = fn(**inputs)
-            if wi == 0:
-                warm_sig = _bench_output_sig(res, defn)
+        for wi in range(3):  # warm-up on disjoint warmup seed so output caches never hit timed inputs
+            for k in fresh:
+                inputs[k].copy_(set_warm[k])
+            try:
+                fn(**inputs)
+            except Exception as exc:
+                is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+                if is_oom:
+                    die(oom_msg)
+                raise
         _SYNC()
+        warm_sig = None
         for s in range(ARGS.samples):
             src = set_a if s % 2 == 0 else set_b
             for k in fresh:
@@ -961,15 +1046,23 @@ def cmd_bench(defn):
             flush.zero_()
             _SYNC()
             _RECORD(e0)
-            res = fn(**inputs)
-            _SYNC()
+            try:
+                res = fn(**inputs)
+                _SYNC()
+            except Exception as exc:
+                is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+                if is_oom:
+                    die(oom_msg)
+                raise
             _RECORD(e1)
             _EV_SYNC(e1)
             samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
-            if s == ARGS.samples - 1 and (s % 2 == 0) and warm_sig is not None:
+            if s == 0:
+                warm_sig = _bench_output_sig(res, defn)
+            elif s == ARGS.samples - 1 and (s % 2 == 0) and warm_sig is not None:
                 last_sig = _bench_output_sig(res, defn)
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
-                    diverged_err = f"post_bench_replay: bench output diverged from warmup (warmup={warm_sig:.6g} last={last_sig:.6g})"
+                    diverged_err = f"post_bench_replay: bench output diverged across Set A trials (first={warm_sig:.6g} last={last_sig:.6g})"
     replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn)
     hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
     payload = {
@@ -1247,9 +1340,14 @@ def cmd_resident(defn):
             flush_buf[0] = torch.empty(need_elems, dtype=torch.float32, device=DEVICE)
             flush_buf[1] = need_elems
         flush = flush_buf[0]
+        warm_res_in, _ = build_inputs(defn, wl, seed + warmup_seed_offset())
+        set_warm = {k: warm_res_in[k].clone() for k in fresh}
+        del warm_res_in
         times = []
         with torch.no_grad():
             for _ in range(2):
+                for k in fresh:
+                    inputs[k].copy_(set_warm[k])
                 fn(**inputs)
             _SYNC()
             for s in range(samples):
@@ -1378,9 +1476,15 @@ def cmd_check_multi(defn):
         wl = load_workload(case)
         ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{case_seed}.bin")
         ref = _load_ref(ref_path)
-        inputs, fresh = build_inputs(defn, wl, case_seed)
-        set_a = {k: inputs[k].clone() for k in fresh}
-        set_b = query_set_b(defn, wl, fresh, case_seed)
+        try:
+            inputs, fresh = build_inputs(defn, wl, case_seed)
+            set_a = {k: inputs[k].clone() for k in fresh}
+            set_b = query_set_b(defn, wl, fresh, case_seed)
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+            if is_oom:
+                die(oom_msg)
+            raise
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
         sums_before, active_slots = _snapshot_history(inputs, fresh)
         errs, _, oracle_doc, _ = _run_candidate_checks(
@@ -1406,27 +1510,44 @@ def cmd_bench_multi(defn):
     for case in cases:
         case_seed = ARGS.seed + case
         wl = load_workload(case)
-        inputs, fresh = build_inputs(defn, wl, case_seed)
-        set_a = {k: inputs[k].clone() for k in fresh}
-        set_b = query_set_b(defn, wl, fresh, case_seed)
+        try:
+            inputs, fresh = build_inputs(defn, wl, case_seed)
+            set_a = {k: inputs[k].clone() for k in fresh}
+            set_b = query_set_b(defn, wl, fresh, case_seed)
+            warm_in, _ = build_inputs(defn, wl, case_seed + warmup_seed_offset())
+            set_warm = {k: warm_in[k].clone() for k in fresh}
+            del warm_in
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+            if is_oom:
+                die(oom_msg)
+            raise
         bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
         samples = []
-        with torch.no_grad():
-            for _ in range(3):
-                fn(**inputs)
-            _SYNC()
-            for s in range(ARGS.samples):
-                src = set_a if s % 2 == 0 else set_b
-                for k in fresh:
-                    inputs[k].copy_(src[k])
-                flush.zero_()
+        try:
+            with torch.no_grad():
+                for _ in range(3):
+                    for k in fresh:
+                        inputs[k].copy_(set_warm[k])
+                    fn(**inputs)
                 _SYNC()
-                _RECORD(e0)
-                fn(**inputs)
-                _SYNC()
-                _RECORD(e1)
-                _EV_SYNC(e1)
-                samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+                for s in range(ARGS.samples):
+                    src = set_a if s % 2 == 0 else set_b
+                    for k in fresh:
+                        inputs[k].copy_(src[k])
+                    flush.zero_()
+                    _SYNC()
+                    _RECORD(e0)
+                    fn(**inputs)
+                    _SYNC()
+                    _RECORD(e1)
+                    _EV_SYNC(e1)
+                    samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+            if is_oom:
+                die(oom_msg)
+            raise
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, case_seed, fn, ref_fn=ref_fn)
         hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
         entry = {

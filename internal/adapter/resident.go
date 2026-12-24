@@ -199,6 +199,9 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 		RecordEnvironmentTelemetry(envProto, mon, "after")
 	}
 	if !resp.OK || resp.Result == nil {
+		if classifyCheckErrorStage(resp.Error) == infraStage {
+			return MeasureResult{}, infraf("resident worker OOM: %s", resp.Error)
+		}
 		return MeasureResult{}, fmt.Errorf("resident worker error: %s", resp.Error)
 	}
 	if err := replyFault(resp.Result.ErrorStage, resp.Result.CheckStderr); err != nil {
@@ -260,6 +263,9 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		RecordEnvironmentTelemetry(envProto, mon, "after")
 	}
 	if !resp.OK || len(resp.Results) == 0 {
+		if classifyCheckErrorStage(resp.Error) == infraStage {
+			return nil, infraf("resident worker multi-case OOM: %s", resp.Error)
+		}
 		return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
 	}
 	out := make(map[int]MeasureResult, len(resp.Results))

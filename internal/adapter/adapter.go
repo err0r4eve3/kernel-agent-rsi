@@ -62,6 +62,9 @@ type MeasureResult struct {
 	ContinuousStepsChecked int    `json:"continuous_steps_checked,omitempty"`
 	ContinuousStepsPassed  *bool  `json:"continuous_steps_passed,omitempty"`
 	StatefulError          string `json:"stateful_error,omitempty"`
+	StorageAliasFree       *bool  `json:"storage_alias_free,omitempty"`
+	OutputLayoutPassed     *bool  `json:"output_layout_passed,omitempty"`
+	OOMKind                string `json:"oom_kind,omitempty"`
 	ColdProtocol        map[string]any `json:"cold_protocol"`
 	EnvironmentProtocol map[string]any `json:"environment_protocol"`
 	CacheDir            string         `json:"cache_dir"`

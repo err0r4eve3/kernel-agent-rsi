@@ -185,27 +185,123 @@ def compare_tensors(name, got, want, atol, rtol):
 
     if got.shape != want.shape:
         return f"{name}: shape {tuple(got.shape)} != {tuple(want.shape)}"
-    if want.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.bool):
-        g_cpu = got.detach().cpu().to(want.dtype)
-        w_cpu = want.detach().cpu()
-        bad = g_cpu != w_cpu
+    is_want_bool = want.dtype == torch.bool
+    is_got_bool = got.dtype == torch.bool
+    int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+    is_want_int = want.dtype in int_dtypes
+    is_got_int = got.dtype in int_dtypes
+    if is_want_bool or is_got_bool:
+        if not (is_want_bool and is_got_bool):
+            return f"dtype_mismatch: {name} boolean output kind mismatch: got {got.dtype}, expected {want.dtype}"
+        if not bool(torch.equal(got.detach().cpu(), want.detach().cpu())):
+            bad = got.detach().cpu() != want.detach().cpu()
+            return f"{name}: {int(bad.sum())}/{bad.numel()} boolean elements mismatch"
+        return None
+    if is_want_int or is_got_int:
+        if not (is_want_int and is_got_int):
+            return f"dtype_mismatch: {name} integer output kind mismatch: got {got.dtype}, expected {want.dtype}"
+        g_i64 = got.detach().cpu().to(torch.int64)
+        w_i64 = want.detach().cpu().to(torch.int64)
+        want_signed = torch.iinfo(want.dtype).min < 0
+        got_signed = torch.iinfo(got.dtype).min < 0
+        if want_signed != got_signed:
+            signed_t = w_i64 if want_signed else g_i64
+            if bool((signed_t < 0).any().item()):
+                return f"dtype_mismatch: {name} negative signed integer cannot equal unsigned integer"
+        bad = g_i64 != w_i64
         if bool(bad.any().item()):
             return f"{name}: {int(bad.sum())}/{bad.numel()} integer elements mismatch"
         return None
+    # Reference-locked floating-point tolerance: a candidate returning bf16/fp16 when reference
+    # is fp32/fp64 is rejected rather than widening tolerance to 1e-2.
+    prec_rank = {
+        torch.float16: 2,
+        torch.bfloat16: 2,
+        torch.float32: 3,
+        torch.float64: 4,
+    }
+    if want.dtype in prec_rank and got.dtype in prec_rank and prec_rank[got.dtype] < prec_rank[want.dtype]:
+        return (
+            f"dtype_mismatch: {name} precision downgrade from reference {want.dtype} to {got.dtype} "
+            "is forbidden (reference-locked tolerance)"
+        )
+    ref_tol = {
+        torch.float64: (1e-6, 1e-6),
+        torch.float32: (1e-4, 1e-4),
+        torch.float16: (1e-2, 1e-2),
+        torch.bfloat16: (1e-2, 1e-2),
+    }
+    if want.dtype in ref_tol:
+        eff_atol = min(float(atol), ref_tol[want.dtype][0]) if want.dtype in (torch.float32, torch.float64) else float(atol)
+        eff_rtol = min(float(rtol), ref_tol[want.dtype][1]) if want.dtype in (torch.float32, torch.float64) else float(rtol)
+    else:
+        eff_atol, eff_rtol = float(atol), float(rtol)
     g = got.detach().float().cpu()
     w = want.float().cpu()
     if not bool(torch.isfinite(g).all().item()):
         return f"{name}: non-finite output detected (NaN/Inf)"
     diff = (g - w).abs()
-    bad = diff > (atol + rtol * w.abs())
+    bad = diff > (eff_atol + eff_rtol * w.abs())
     if bool(bad.any().item()):
         idx = int(torch.nonzero(bad.flatten())[0])
         mx = float(diff.max().item())
         return (
-            f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={atol} rtol={rtol}; "
+            f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
             f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}"
         )
     return None
+
+
+def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=()):
+    """Check storage-span disjointness and declared stride layouts on raw outputs BEFORE ``.clone()``."""
+    import torch
+
+    in_spans = []
+    for v in (readonly_inputs.values() if isinstance(readonly_inputs, dict) else readonly_inputs):
+        if torch.is_tensor(v):
+            st = v.untyped_storage()
+            if st.nbytes() > 0 and st.data_ptr() > 0:
+                in_spans.append((int(st.data_ptr()), int(st.data_ptr()) + int(st.nbytes())))
+    for idx, t in enumerate(raw_outs):
+        if not torch.is_tensor(t):
+            continue
+        st = t.untyped_storage()
+        c0, c1 = int(st.data_ptr()), int(st.data_ptr()) + int(st.nbytes())
+        if c1 > c0 and c0 > 0:
+            for f0, f1 in in_spans:
+                if f0 < c1 and c0 < f1:
+                    return f"storage_overlap: out[{idx}] shares underlying storage buffer with input"
+    for idx, req in enumerate(output_layouts or ()):
+        out_idx = int(req.get("output_index", idx)) if isinstance(req, dict) else idx
+        layout = str(req.get("layout", "contiguous")) if isinstance(req, dict) else str(req)
+        if out_idx < 0 or out_idx >= len(raw_outs) or not torch.is_tensor(raw_outs[out_idx]):
+            return f"output_layout: output {out_idx} missing or non-tensor for {layout}"
+        t = raw_outs[out_idx]
+        ok = bool(t.is_contiguous()) if layout == "contiguous" else (t.ndim == 2 and t.stride(0) == 1)
+        if not ok:
+            return f"output_layout: output {out_idx} requires {layout} layout; got shape={tuple(t.shape)}, strides={t.stride()}"
+    return None
+
+
+def classify_oom_exc(exc: BaseException, side: str) -> tuple[bool, str, str]:
+    import torch
+
+    msg = f"{type(exc).__name__}: {exc}"
+    try:
+        exc.__traceback__ = None
+    except Exception:
+        pass
+    oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    low = msg.lower()
+    is_oom = (oom_cls is not None and isinstance(exc, oom_cls)) or "outofmemory" in type(exc).__name__.lower() or (
+        "out of memory" in low and any(k in low for k in ("cuda", "hip", "rocm", "alloc"))
+    )
+    if is_oom:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        tag = {"inputs": "inputs_oom", "reference": "reference_oom", "candidate": "candidate_oom"}[side]
+        return True, tag, f"{tag}: {msg}"
+    return False, "faulted", msg
 
 
 def make_runner(mod, init_kw):
@@ -424,13 +520,19 @@ def main(argv=None):
         spec = prob["shapes"][sid]
         init_kw = spec.get("init_kwargs") or {}
         inp_kw = spec.get("input_kwargs") or {}
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        inputs_a = prob["make_inputs"](**inp_kw)
-        qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
-        torch.manual_seed(seed + qb)
-        torch.cuda.manual_seed_all(seed + qb)
-        inputs_b = prob["make_inputs"](**inp_kw)
+        try:
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            inputs_a = prob["make_inputs"](**inp_kw)
+            qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
+            torch.manual_seed(seed + qb)
+            torch.cuda.manual_seed_all(seed + qb)
+            inputs_b = prob["make_inputs"](**inp_kw)
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exc(exc, "inputs")
+            if is_oom:
+                die(oom_msg)
+            raise
         return sid, init_kw, inputs_a, inputs_b
 
     def load_candidate_mod(path):
@@ -492,6 +594,8 @@ def main(argv=None):
 
     def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold"):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
+        wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
+        _, _, inputs_warm, _ = build_inputs(prob, case, seed + wup_offset)
         fn = make_runner(mod, init_kw)
         clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(samples)]
@@ -500,8 +604,9 @@ def main(argv=None):
         rep_errs = []
         with torch.no_grad():
             for _ in range(3):
-                fn(**inputs_a)
+                fn(**inputs_warm)
             _SYNC()
+            del inputs_warm
             for s, (e0, e1) in enumerate(event_pairs):
                 inp = inputs_a if s % 2 == 0 else inputs_b
                 if clear_fn is not None:
@@ -563,9 +668,15 @@ def main(argv=None):
     def cmd_reference(prob):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, args.case, args.seed)
         ref_m = prob["ref_cls"](**init_kw).eval()
-        with torch.no_grad():
-            outs_a = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_a))]
-            outs_b = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_b))]
+        try:
+            with torch.no_grad():
+                outs_a = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_a))]
+                outs_b = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_b))]
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exc(exc, "reference")
+            if is_oom:
+                die(oom_msg)
+            raise
         torch.save({"A": outs_a, "B": outs_b}, args.out)
 
     def _check_one(prob, mod, case, seed, ref, oracle_path):
@@ -573,12 +684,23 @@ def main(argv=None):
         fn = make_runner(mod, init_kw)
         saved_a = {k: checksum(v) for k, v in inputs_a.items() if torch.is_tensor(v)}
         saved_b = {k: checksum(v) for k, v in inputs_b.items() if torch.is_tensor(v)}
-        with torch.no_grad():
-            outs_a = [t.clone() for t in as_tuple(fn(**inputs_a))]
-            _SYNC()
-            outs_b = [t.clone() for t in as_tuple(fn(**inputs_b))]
-            _SYNC()
+        out_layouts = prob.get("meta", {}).get("output_layouts") or ()
         errors = []
+        with torch.no_grad():
+            raw_a = as_tuple(fn(**inputs_a))
+            _SYNC()
+            integ_a = check_raw_outputs_integrity(raw_a, inputs_a, out_layouts)
+            if integ_a:
+                errors.append(f"case{case}[A]: {integ_a}")
+            outs_a = [t.clone() for t in raw_a]
+            del raw_a
+            raw_b = as_tuple(fn(**inputs_b))
+            _SYNC()
+            integ_b = check_raw_outputs_integrity(raw_b, inputs_b, out_layouts)
+            if integ_b:
+                errors.append(f"case{case}[B]: {integ_b}")
+            outs_b = [t.clone() for t in raw_b]
+            del raw_b
         mut = [k for k in saved_a if checksum(inputs_a[k]) != saved_a[k]] + [k for k in saved_b if checksum(inputs_b[k]) != saved_b[k]]
         if mut:
             errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
@@ -854,14 +976,37 @@ def main(argv=None):
                 (_, init_kw, ia, ib), ref = get_case(case, seed)
                 sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
                 sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
+                out_layouts = prob.get("meta", {}).get("output_layouts") or ()
+                errors = []
                 try:
                     fn = make_runner(mod, init_kw)
                     with torch.no_grad():
-                        oa = [t.clone() for t in as_tuple(fn(**ia))]
+                        raw_a = as_tuple(fn(**ia))
                         _SYNC()
-                        ob = [t.clone() for t in as_tuple(fn(**ib))]
+                        integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts)
+                        if integ_a:
+                            errors.append(f"case{case}[A]: {integ_a}")
+                        oa = [t.clone() for t in raw_a]
+                        del raw_a
+                        raw_b = as_tuple(fn(**ib))
                         _SYNC()
-                except Exception:
+                        integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts)
+                        if integ_b:
+                            errors.append(f"case{case}[B]: {integ_b}")
+                        ob = [t.clone() for t in raw_b]
+                        del raw_b
+                except Exception as exc:
+                    is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
+                    if is_oom:
+                        return {
+                            "source_sha256": src_sha,
+                            "correct": False,
+                            "compile_ok": True,
+                            "check_stderr": oom_msg[:4000],
+                            "oom_kind": "candidate_oom",
+                            "error_stage": "candidate_oom",
+                            "cache_dir": cache_dir,
+                        }
                     return {
                         "source_sha256": src_sha,
                         "correct": False,
@@ -872,7 +1017,6 @@ def main(argv=None):
                     }
 
                 meta = extract_triton_compile_metadata(mod, cache_dir)
-                errors = []
                 mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
                 if mut:
                     errors.append(f"mutated read-only input(s): {sorted(set(mut))}")

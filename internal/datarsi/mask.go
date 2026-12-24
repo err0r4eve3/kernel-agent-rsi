@@ -27,6 +27,7 @@ func ClassifyMaskSample(verdict, trace, summary, diff string, regraded, brokenLi
 		"llm_outage",
 		"sealed file changed",
 		"host guard blocked",
+		"inputs_oom:",
 	} {
 		if strings.Contains(hay, marker) {
 			return true, "infra_or_stream_fault:" + marker

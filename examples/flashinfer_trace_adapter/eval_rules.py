@@ -12,6 +12,7 @@ import re
 DEFAULT_QUERY_B_SEED_OFFSET = 7919
 DEFAULT_CONFIRM_SEED_OFFSET = 1000003
 DEFAULT_REPLAY_SEED_OFFSET = 15485863
+DEFAULT_WARMUP_SEED_OFFSET = 31337
 
 _ATOMIC_RE = re.compile(
     r"\b(?:tl\.atomic_(?:add|max|min|cas|xchg|and|or|xor)|atomicAdd|atomicMax|atomicMin|atomicCAS|atomicExch)\b"
@@ -30,15 +31,21 @@ def replay_seed_offset() -> int:
     return int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", str(DEFAULT_REPLAY_SEED_OFFSET)))
 
 
+def warmup_seed_offset() -> int:
+    return int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", str(DEFAULT_WARMUP_SEED_OFFSET)))
+
+
 def derive_case_seeds(base_seed: int, case_id: int) -> dict:
     """Return disjoint per-slot seeds for one (base_seed, case_id) evaluation."""
     qb = query_b_seed_offset()
     rep = replay_seed_offset()
+    wup = warmup_seed_offset()
     s_a = int(base_seed) + int(case_id)
     return {
         "A": s_a,
         "B": s_a + qb,
         "corner": s_a + 2 * qb + 17,
+        "warmup": s_a + wup,
         "replay": s_a + rep,
     }
 
@@ -576,4 +583,229 @@ def verify_continuous_autoregressive_steps(
                     )
         shared_tok = next_tok
     return int(steps), None
+
+
+# ---------------------------------------------------------------------------
+# SWE-kernel-bench-harness anti-cheat & 3-side OOM attribution rules
+# (arXiv:2612.21630 §5.2, bench_utils.py, output_layout.py, driver_utils.py)
+# ---------------------------------------------------------------------------
+
+_SPARSE_ATTRS = {
+    "coo": ("data", "row", "col"),
+    "csr": ("data", "indices", "indptr"),
+    "csc": ("data", "indices", "indptr"),
+    "bsr": ("data", "indices", "indptr"),
+    "dia": ("data", "offsets"),
+}
+
+
+def buffer_storage_spans(value) -> list:
+    """Return ``[(start_addr, end_addr), ...]`` underlying backing buffer ranges for ``value``.
+
+    Checks ``untyped_storage()`` on PyTorch tensors (so offset slices/views of the same storage
+    are caught even when ``tensor.data_ptr()`` differs), root ``.base`` for NumPy/CuPy arrays via
+    ``__cuda_array_interface__`` / ``__array_interface__``, and CSR/COO component arrays.
+    """
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        spans = []
+        for item in value.values():
+            spans.extend(buffer_storage_spans(item))
+        return spans
+    if isinstance(value, (tuple, list)):
+        spans = []
+        for item in value:
+            spans.extend(buffer_storage_spans(item))
+        return spans
+    fmt = getattr(value, "format", None)
+    if isinstance(fmt, str) and fmt in _SPARSE_ATTRS:
+        names = _SPARSE_ATTRS[fmt]
+        if all(hasattr(value, n) for n in names):
+            return buffer_storage_spans(tuple(getattr(value, n) for n in names))
+    try:
+        if hasattr(value, "untyped_storage"):
+            st = value.untyped_storage()
+            start, size = int(st.data_ptr()), int(st.nbytes())
+            return [(start, start + size)] if size > 0 and start > 0 else []
+        cur = value
+        while getattr(cur, "base", None) is not None and hasattr(cur.base, "nbytes"):
+            cur = cur.base
+        iface = getattr(cur, "__cuda_array_interface__", None)
+        if iface is None and getattr(cur, "shape", None) != ():
+            iface = getattr(cur, "__array_interface__", None)
+        if isinstance(iface, dict) and "data" in iface and hasattr(cur, "nbytes"):
+            start, size = int(iface["data"][0]), int(cur.nbytes)
+            return [(start, start + size)] if size > 0 and start > 0 else []
+    except Exception:
+        return []
+    return []
+
+
+def check_storage_disjoint(candidate_out, forbidden_buffers, label: str = "output"):
+    """Verify no buffer behind ``candidate_out`` overlaps any storage span in ``forbidden_buffers``.
+
+    Prevents zero-compute view/slice aliasing of read-only inputs or reference outputs.
+    Returns ``None`` if disjoint, or a ``storage_overlap: ...`` error message.
+    """
+    cand_spans = buffer_storage_spans(candidate_out)
+    if not cand_spans:
+        return None
+    forb_spans = buffer_storage_spans(forbidden_buffers)
+    for f_start, f_end in forb_spans:
+        for c_start, c_end in cand_spans:
+            if f_start < c_end and c_start < f_end:
+                return (
+                    f"storage_overlap: {label} storage [0x{c_start:x}, 0x{c_end:x}) overlaps "
+                    f"protected input/reference buffer [0x{f_start:x}, 0x{f_end:x})"
+                )
+    return None
+
+
+def check_output_layouts(outputs, requirements) -> str | None:
+    """Validate declared ``output_layouts`` on raw candidate outputs BEFORE ``.clone()`` or ``.float()``.
+
+    ``requirements`` is a sequence of dicts ``{"output_index": int, "layout": "contiguous"|"column_major"}``
+    (or strings ``"contiguous"`` / ``"column_major"`` applied positionally).
+    ``column_major`` enforces vLLM's 2D ``stride(0) == 1`` contract.
+    """
+    if not requirements:
+        return None
+    outs = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
+    for idx, req in enumerate(requirements):
+        if isinstance(req, str):
+            out_idx, layout = idx, req
+        elif isinstance(req, dict):
+            out_idx = int(req.get("output_index", idx))
+            layout = str(req.get("layout", "contiguous"))
+        else:
+            out_idx = int(getattr(req, "output_index", idx))
+            layout = str(getattr(req, "layout", "contiguous"))
+        if layout not in ("contiguous", "column_major"):
+            return f"output_layout: unsupported layout requirement {layout!r}"
+        if out_idx < 0 or out_idx >= len(outs):
+            return f"output_layout: output {out_idx} requires {layout} layout, but output is missing (count={len(outs)})"
+        t = outs[out_idx]
+        if t is None or not hasattr(t, "shape"):
+            return f"output_layout: output {out_idx} requires {layout} layout, got {type(t).__name__}"
+        shape = tuple(t.shape)
+        strides = tuple(t.stride()) if callable(getattr(t, "stride", None)) else tuple(getattr(t, "strides", ()))
+        if layout == "contiguous":
+            if callable(getattr(t, "is_contiguous", None)):
+                ok = bool(t.is_contiguous())
+            else:
+                ok = True
+        else:
+            ok = len(shape) == 2 and len(strides) == 2 and int(strides[0]) == 1
+        if not ok:
+            return f"output_layout: output {out_idx} requires {layout} layout; got shape={shape}, strides={strides}"
+    return None
+
+
+def _dtype_tag(dt) -> str:
+    s = str(dt).lower().replace("torch.", "")
+    return s
+
+
+def resolve_reference_tolerance(ref_dtype, default_atol: float = 1e-2, default_rtol: float = 1e-2) -> tuple:
+    """Derive ``(kind, atol, rtol)`` strictly from the reference tensor's dtype.
+
+    ``kind`` is ``"boolean"``, ``"integer"``, or ``"float"``. A candidate cannot widen tolerance by
+    returning a coarser floating dtype (``tolerance_from_reference_only=True``).
+    """
+    tag = _dtype_tag(ref_dtype)
+    if tag in ("bool", "boolean"):
+        return ("boolean", 0.0, 0.0)
+    if any(tag == k or tag.endswith("." + k) for k in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "long", "int", "short", "byte")):
+        return ("integer", 0.0, 0.0)
+    if "float64" in tag or tag == "double":
+        return ("float", 1e-6, 1e-6)
+    if "float32" in tag or tag == "float":
+        return ("float", 1e-4, 1e-4)
+    if "float8_e4m3" in tag:
+        return ("float", 1e-2, 0.125)
+    if "float8_e5m2" in tag:
+        return ("float", 1e-2, 0.25)
+    if "float16" in tag or "bfloat16" in tag or "half" in tag:
+        return ("float", 1e-2, 1e-2)
+    return ("float", float(default_atol), float(default_rtol))
+
+
+_FLOAT_PRECISION_RANK = {
+    "float8_e5m2": 1,
+    "float8_e4m3fn": 2,
+    "float8_e4m3fnuz": 2,
+    "bfloat16": 3,
+    "float16": 3,
+    "half": 3,
+    "float32": 4,
+    "float": 4,
+    "float64": 5,
+    "double": 5,
+}
+
+
+def check_reference_locked_dtype(name: str, got_dtype, want_dtype, allow_float_upcast: bool = False) -> str | None:
+    """Enforce discrete kind parity and forbid precision-downgrade tolerance gaming."""
+    got_kind, _, _ = resolve_reference_tolerance(got_dtype)
+    want_kind, _, _ = resolve_reference_tolerance(want_dtype)
+    if got_kind != want_kind:
+        return f"dtype_mismatch: {name} output kind mismatch: got {got_dtype} ({got_kind}), expected {want_dtype} ({want_kind})"
+    g_tag = _dtype_tag(got_dtype)
+    w_tag = _dtype_tag(want_dtype)
+    if want_kind == "boolean" and g_tag != w_tag:
+        return f"dtype_mismatch: {name} boolean output must remain boolean, got {got_dtype}"
+    if want_kind == "float" and g_tag != w_tag:
+        g_rank = _FLOAT_PRECISION_RANK.get(g_tag, 0)
+        w_rank = _FLOAT_PRECISION_RANK.get(w_tag, 0)
+        if g_rank < w_rank or not allow_float_upcast:
+            return (
+                f"dtype_mismatch: {name} returned {got_dtype} for reference {want_dtype} "
+                "(precision downgrade / dtype mismatch not permitted)"
+            )
+    return None
+
+
+def is_oom_exception(exc: BaseException) -> bool:
+    """Identify CUDA / ROCm HIP allocator out-of-memory refusals without pinning traceback frames."""
+    torch = _try_import_torch()
+    if torch is not None:
+        oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    cls_name = type(exc).__name__.lower()
+    if "outofmemory" in cls_name:
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg and ("cuda" in msg or "hip" in msg or "rocm" in msg or "alloc" in msg)
+
+
+def classify_oom_exception(exc: BaseException, side: str) -> tuple:
+    """Classify an exception on ``side`` (``'inputs'`` | ``'reference'`` | ``'candidate'``),
+    immediately clear ``exc.__traceback__`` to unpin GPU tensor frames, and reclaim cache.
+
+    Returns ``(is_oom, stage_tag, formatted_message)``.
+    """
+    msg = f"{type(exc).__name__}: {exc}"
+    try:
+        exc.__traceback__ = None
+    except Exception:
+        pass
+    oom = is_oom_exception(exc)
+    if oom:
+        torch = _try_import_torch()
+        if torch is not None and hasattr(torch, "cuda") and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        tag_map = {
+            "inputs": "inputs_oom",
+            "reference": "reference_oom",
+            "candidate": "candidate_oom",
+        }
+        tag = tag_map.get(side, "candidate_oom")
+        return (True, tag, f"{tag}: {msg}")
+    return (False, "faulted", msg)
+
 

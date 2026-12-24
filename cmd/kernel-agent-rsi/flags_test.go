@@ -63,3 +63,22 @@ func TestUpsertMCPServersJSONPreservesKeysAndSymlink(t *testing.T) {
 		t.Fatalf("missing upserted server: %v", servers)
 	}
 }
+
+func TestCmdBenchSWEKernelImportCLI(t *testing.T) {
+	root := t.TempDir()
+	eDir := filepath.Join(root, "sgl-project_sglang", "24728", "e0")
+	if err := os.MkdirAll(eDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(eDir, "metadata.yaml"), []byte("repo: sgl-project/sglang\nsource_type: pytorch\ntarget_type: triton\narchitecture: sm70+\ndescription: >\n  DeepSeek-V4 fused hash topk\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(eDir, "infra.py"), []byte("FULL_WORKLOADS = [Workload(\"w1\")]\ndef generate_inputs(w, device=\"cuda\"): return {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(eDir, "source.py"), []byte("def source_impl(**kw): return None\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(eDir, "target.py"), []byte("def optimized_impl(**kw): return None\n"), 0o644)
+	outDir := filepath.Join(t.TempDir(), "skb-out")
+	if err := cmdBench([]string{"swe-kernel-import", "--file", root, "--arch", "gfx1100", "--query", "fused hash topk", "--out-dir", outDir}); err != nil {
+		t.Fatalf("cmdBench swe-kernel-import: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "skb_karsi_adapter.py")); err != nil {
+		t.Fatalf("expected exported shared adapter: %v", err)
+	}
+}

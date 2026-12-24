@@ -2,9 +2,12 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 )
+
+var errCandidateBenchOOM = errors.New("candidate benchmark OOM")
 
 // measure runs the optional host guard and the isolated benchmark step with a GPU
 // utilization bracket, then emits the full payload.
@@ -31,6 +34,15 @@ func (r *singleRun) measure() error {
 		err = r.benchDirect()
 	}
 	if err != nil {
+		if errors.Is(err, errCandidateBenchOOM) && r.spec.StructuredErrors {
+			RecordEnvironmentTelemetry(envProto, mon, "after")
+			res := r.result()
+			res.Correct = false
+			res.OOMKind = "candidate_oom"
+			res.ErrorStage = "candidate_oom"
+			res.EnvironmentProtocol = envProto
+			return json.NewEncoder(r.stdout).Encode(res)
+		}
 		return err
 	}
 
@@ -61,6 +73,15 @@ func (r *singleRun) measure() error {
 func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput, error) {
 	bOut, bErr, err := r.runStep(tmpl, vars)
 	if err != nil {
+		diag := stepDiag(bErr, bOut, err)
+		bStage := classifyCheckErrorStage(diag)
+		if bStage == infraStage {
+			return benchOutput{}, infraf("bench_cmd OOM: %s", diag)
+		}
+		if bStage == "candidate_oom" && !r.fatal(err) {
+			r.checkStderr = diag
+			return benchOutput{}, fmt.Errorf("%w: %s", errCandidateBenchOOM, diag)
+		}
 		return benchOutput{}, fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, tailDiag(bErr))
 	}
 	if r.truncated {

@@ -84,6 +84,32 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertIn("corner_check[moe_topk_gating_softmax:", err_bad)
 
+    def test_compare_tensors_and_raw_output_integrity(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+
+        want_fp32 = torch.linspace(-1.0, 1.0, 32, dtype=torch.float32)
+        got_bf16 = want_fp32.to(torch.bfloat16)
+        err_down = adapter.compare_tensors("out0", got_bf16, want_fp32, 1e-2, 1e-2)
+        self.assertIsNotNone(err_down)
+        self.assertIn("dtype_mismatch:", err_down)
+
+        want_i32 = torch.tensor([1, 2, 3], dtype=torch.int32)
+        got_f32 = torch.tensor([1.9, 2.0, 3.0], dtype=torch.float32)
+        err_kind = adapter.compare_tensors("ids", got_f32, want_i32, 1e-2, 1e-2)
+        self.assertIsNotNone(err_kind)
+        self.assertIn("dtype_mismatch:", err_kind)
+
+        x = torch.randn(8, 8)
+        alias_err = adapter.check_raw_outputs_integrity((x[2:6],), {"x": x})
+        self.assertIsNotNone(alias_err)
+        self.assertIn("storage_overlap:", alias_err)
+        stride_err = adapter.check_raw_outputs_integrity((x.t(),), {}, [{"output_index": 0, "layout": "contiguous"}])
+        self.assertIsNotNone(stride_err)
+        self.assertIn("output_layout:", stride_err)
+
 
 if __name__ == "__main__":
     unittest.main()

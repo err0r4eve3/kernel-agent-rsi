@@ -1,0 +1,190 @@
+package harness
+
+import (
+	"fmt"
+	"math"
+)
+
+const (
+	DefaultScreenCostCeilingRatio = 1.03
+	DefaultSelectionCostRatio     = 1.00
+)
+
+// HarnessCaseMetric records quality and whole-trajectory token accounting (arXiv:2612.22689 §3.2 Eq. 1)
+// for a single task under one harness candidate.
+type HarnessCaseMetric struct {
+	Score        float64 `json:"score"`
+	InputTokens  int     `json:"input_tokens,omitempty"`
+	OutputTokens int     `json:"output_tokens,omitempty"`
+	Calls        int     `json:"calls,omitempty"`
+}
+
+// TotalTokens returns whole-episode input + output tokens across all calls of this task.
+func (m HarnessCaseMetric) TotalTokens() int {
+	return m.InputTokens + m.OutputTokens
+}
+
+// SummarizeCaseMetrics populates scores, passed counts, and mean token/call statistics on an outcome.
+func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTasks int) HarnessArmOutcome {
+	scores := make(map[int]float64, len(metrics))
+	passed := 0
+	var totIn, totOut, totCalls int
+	var sumScore float64
+	for idx, m := range metrics {
+		scores[idx] = m.Score
+		sumScore += m.Score
+		if m.Score >= 1.0 {
+			passed++
+		}
+		totIn += m.InputTokens
+		totOut += m.OutputTokens
+		totCalls += m.Calls
+	}
+	totTok := totIn + totOut
+	var meanTok, meanCalls, outPerCall float64
+	if nTasks > 0 {
+		meanTok = float64(totTok) / float64(nTasks)
+		meanCalls = float64(totCalls) / float64(nTasks)
+	}
+	if totCalls > 0 {
+		outPerCall = float64(totOut) / float64(totCalls)
+	}
+	return HarnessArmOutcome{
+		Label:             label,
+		CaseScores:        scores,
+		CaseMetrics:       metrics,
+		Passed:            passed,
+		TotalScore:        sumScore,
+		TotalInputTokens:  totIn,
+		TotalOutputTokens: totOut,
+		TotalTokens:       totTok,
+		TotalCalls:        totCalls,
+		MeanTokens:        meanTok,
+		MeanCalls:         meanCalls,
+		OutputPerCall:     outPerCall,
+	}
+}
+
+func combineArmOutcomes(label string, screen HarnessArmOutcome, nScreen int, expand HarnessArmOutcome, nExpand int) HarnessArmOutcome {
+	merged := make(map[int]HarnessCaseMetric, nScreen+nExpand)
+	for i := 0; i < nScreen; i++ {
+		if m, ok := screen.CaseMetrics[i]; ok {
+			merged[i] = m
+		} else {
+			merged[i] = HarnessCaseMetric{Score: screen.CaseScores[i]}
+		}
+	}
+	for j := 0; j < nExpand; j++ {
+		if m, ok := expand.CaseMetrics[j]; ok {
+			merged[nScreen+j] = m
+		} else {
+			merged[nScreen+j] = HarnessCaseMetric{Score: expand.CaseScores[j]}
+		}
+	}
+	return SummarizeCaseMetrics(label, merged, nScreen+nExpand)
+}
+
+// JointSolvedEfficiency compares candidate vs baseline token cost strictly on tasks solved by BOTH
+// policies (score >= 1.0), exposing AppWorld-style "fail-faster fake token savings" (arXiv:2612.22689 §5.4 & App. H.2).
+type JointSolvedEfficiency struct {
+	JointSolvedTasks int     `json:"joint_solved_tasks"`
+	BaselineTokens   int     `json:"baseline_tokens"`
+	CandidateTokens  int     `json:"candidate_tokens"`
+	TokenRatio       float64 `json:"token_ratio"`
+}
+
+func ComputeJointSolvedEfficiency(base, cand HarnessArmOutcome, nTasks int) JointSolvedEfficiency {
+	var res JointSolvedEfficiency
+	for i := 0; i < nTasks; i++ {
+		bm, bok := base.CaseMetrics[i]
+		cm, cok := cand.CaseMetrics[i]
+		if !bok || !cok {
+			continue
+		}
+		if bm.Score >= 1.0 && cm.Score >= 1.0 {
+			res.JointSolvedTasks++
+			res.BaselineTokens += bm.TotalTokens()
+			res.CandidateTokens += cm.TotalTokens()
+		}
+	}
+	if res.BaselineTokens > 0 {
+		res.TokenRatio = float64(res.CandidateTokens) / float64(res.BaselineTokens)
+	} else if res.JointSolvedTasks > 0 && res.CandidateTokens == 0 {
+		res.TokenRatio = 1.0
+	}
+	return res
+}
+
+// DetectCavemanParadox returns a non-empty reason when a candidate shortened per-call output
+// yet triggered more calls and increased whole-task token cost (arXiv:2612.22689 Fig. 1).
+func DetectCavemanParadox(base, cand HarnessArmOutcome) string {
+	if base.TotalTokens <= 0 || base.TotalCalls <= 0 || cand.TotalCalls <= 0 {
+		return ""
+	}
+	if cand.OutputPerCall < base.OutputPerCall && cand.TotalCalls > base.TotalCalls && cand.TotalTokens > base.TotalTokens {
+		return fmt.Sprintf(
+			"caveman_paradox: output/call fell (%.1f -> %.1f) while calls rose (%d -> %d) and whole-task tokens increased (%d -> %d)",
+			base.OutputPerCall, cand.OutputPerCall, base.TotalCalls, cand.TotalCalls, base.TotalTokens, cand.TotalTokens,
+		)
+	}
+	return ""
+}
+
+// CheckCandidateEfficiencyGate evaluates cost ceiling, Caveman paradox, and jointly-solved net savings.
+func CheckCandidateEfficiencyGate(
+	label string,
+	base, cand HarnessArmOutcome,
+	nTasks int,
+	maxCostRatio float64,
+	requireJointSavings bool,
+) (ok bool, joint JointSolvedEfficiency, reason string) {
+	joint = ComputeJointSolvedEfficiency(base, cand, nTasks)
+	if base.TotalTokens <= 0 && cand.TotalTokens <= 0 {
+		return true, joint, ""
+	}
+	if paradox := DetectCavemanParadox(base, cand); paradox != "" {
+		if maxCostRatio > 0 && float64(cand.TotalTokens) > maxCostRatio*float64(base.TotalTokens)+1e-9 {
+			return false, joint, fmt.Sprintf("candidate %s rejected (%s)", label, paradox)
+		}
+	}
+	if maxCostRatio > 0 && base.TotalTokens > 0 {
+		ratio := float64(cand.TotalTokens) / float64(base.TotalTokens)
+		if ratio > maxCostRatio+1e-9 {
+			return false, joint, fmt.Sprintf(
+				"candidate %s exceeded token cost ceiling (ratio=%.3f > %.3f; %d vs %d tokens)",
+				label, ratio, maxCostRatio, cand.TotalTokens, base.TotalTokens,
+			)
+		}
+	}
+	if requireJointSavings {
+		if joint.JointSolvedTasks == 0 {
+			return false, joint, fmt.Sprintf("candidate %s has 0 jointly-solved tasks with baseline for net-savings check", label)
+		}
+		if joint.CandidateTokens >= joint.BaselineTokens {
+			if cand.TotalTokens < base.TotalTokens {
+				return false, joint, fmt.Sprintf(
+					"candidate %s rejected (fail_fast_illusion: overall tokens %d < %d only from failed tasks; jointly-solved ratio=%.3f on %d tasks)",
+					label, cand.TotalTokens, base.TotalTokens, joint.TokenRatio, joint.JointSolvedTasks,
+				)
+			}
+			return false, joint, fmt.Sprintf(
+				"candidate %s did not reduce tokens on jointly-solved tasks (ratio=%.3f, %d vs %d tokens)",
+				label, joint.TokenRatio, joint.CandidateTokens, joint.BaselineTokens,
+			)
+		}
+	}
+	return true, joint, ""
+}
+
+// ComputeBreakEvenTasks computes ceil(searchTotalTokens / meanTokensSavedPerTask) (arXiv:2612.22689 §5.5).
+// Returns (breakEvenTasks, hasSavings). When meanTokensSavedPerTask <= 0, hasSavings is false.
+func ComputeBreakEvenTasks(searchTotalTokens int, baseMeanTokens, candMeanTokens float64) (int, bool) {
+	saved := baseMeanTokens - candMeanTokens
+	if saved <= 1e-9 {
+		return 0, false
+	}
+	if searchTotalTokens <= 0 {
+		return 0, true
+	}
+	return int(math.Ceil(float64(searchTotalTokens) / saved)), true
+}

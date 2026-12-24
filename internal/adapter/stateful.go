@@ -21,8 +21,38 @@ func (m MeasureResult) StatefulIntegrityViolation() string {
 	return strings.Join(reasons, "; ")
 }
 
+// OutputContractViolation returns a non-empty diagnostic reason when a candidate violated
+// SWE-kernel-bench output contracts (storage aliasing, stride layout, or candidate OOM).
+func (m MeasureResult) OutputContractViolation() (stage, reason string) {
+	if m.StorageAliasFree != nil && !*m.StorageAliasFree {
+		return "storage_overlap", "storage_overlap: output shares underlying storage buffer with input or reference"
+	}
+	if m.OutputLayoutPassed != nil && !*m.OutputLayoutPassed {
+		return "output_layout", "output_layout: output tensor violated declared contiguous/column_major stride contract"
+	}
+	if strings.EqualFold(strings.TrimSpace(m.OOMKind), "candidate_oom") {
+		return "candidate_oom", "candidate_oom: candidate exceeded GPU allocator memory limit"
+	}
+	return "", ""
+}
+
 func classifyCheckErrorStage(diag string) string {
 	low := strings.ToLower(diag)
+	if strings.Contains(low, "inputs_oom:") || strings.Contains(low, "reference_oom:") {
+		return infraStage
+	}
+	if strings.Contains(low, "candidate_oom:") {
+		return "candidate_oom"
+	}
+	if strings.Contains(low, "storage_overlap:") {
+		return "storage_overlap"
+	}
+	if strings.Contains(low, "output_layout:") {
+		return "output_layout"
+	}
+	if strings.Contains(low, "dtype_mismatch:") {
+		return "dtype_mismatch"
+	}
 	for _, marker := range []string{"stateful_integrity:", "history_canary:", "restored_replay_exact:", "continuous_steps["} {
 		if strings.Contains(low, marker) {
 			return "stateful_integrity"
@@ -89,6 +119,11 @@ func mergeBenchStateful(dst *benchOutput, src benchOutput) {
 	}
 	if dst.StatefulError == "" && src.StatefulError != "" {
 		dst.StatefulError = src.StatefulError
+	}
+	mergeStickyFalseBool(&dst.StorageAliasFree, src.StorageAliasFree)
+	mergeStickyFalseBool(&dst.OutputLayoutPassed, src.OutputLayoutPassed)
+	if dst.OOMKind == "" && src.OOMKind != "" {
+		dst.OOMKind = src.OOMKind
 	}
 }
 

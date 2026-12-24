@@ -10,14 +10,20 @@ import unittest
 from eval_rules import (
     alloc_canary_tensor,
     bitwise_tensor_digest,
+    buffer_storage_spans,
     build_corner_bucket_counts,
     build_high_logit_override,
     build_masked_neginf_override,
     build_strided_view_override,
     check_double_run_determinism,
+    check_output_layouts,
+    check_reference_locked_dtype,
+    check_storage_disjoint,
+    classify_oom_exception,
     confirm_seed_offset,
     counts_to_offsets,
     derive_case_seeds,
+    resolve_reference_tolerance,
     snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
@@ -269,6 +275,91 @@ class EvalRulesTest(unittest.TestCase):
         self.assertEqual(steps_done, 2)
         self.assertIsNotNone(cerr)
         self.assertIn("continuous_steps[step=1", cerr)
+
+    def test_skb_anticheat_storage_layout_tolerance_and_oom_zero_torch(self):
+        # 1. Storage span overlap (catches offset view into same backing storage even when data_ptr differs)
+        class FakeStorage:
+            def __init__(self, ptr, nbytes):
+                self._ptr = ptr
+                self._nbytes = nbytes
+
+            def data_ptr(self):
+                return self._ptr
+
+            def nbytes(self):
+                return self._nbytes
+
+        class FakeTensor:
+            def __init__(self, ptr, nbytes, shape, strides, dtype="torch.float32", contig=True):
+                self._storage = FakeStorage(ptr, nbytes)
+                self.shape = shape
+                self._strides = strides
+                self.dtype = dtype
+                self._contig = contig
+
+            def untyped_storage(self):
+                return self._storage
+
+            def stride(self):
+                return self._strides
+
+            def is_contiguous(self):
+                return self._contig
+
+        ref_in = FakeTensor(0x10000, 4096, (32, 32), (32, 1))
+        # Slice pointing into middle of ref_in's backing storage:
+        sliced_view = FakeTensor(0x10000, 4096, (16, 32), (32, 1))
+        fresh_out = FakeTensor(0x20000, 2048, (16, 32), (32, 1))
+        self.assertEqual(buffer_storage_spans(ref_in), [(0x10000, 0x11000)])
+        ov_err = check_storage_disjoint([sliced_view], {"x": ref_in}, label="out0")
+        self.assertIsNotNone(ov_err)
+        self.assertIn("storage_overlap:", ov_err)
+        self.assertIsNone(check_storage_disjoint([fresh_out], {"x": ref_in}, label="out0"))
+
+        # 2. Output stride layout contracts (contiguous & vLLM 2D column_major stride(0)==1)
+        transposed_view = FakeTensor(0x30000, 4096, (32, 32), (1, 32), contig=False)
+        self.assertIsNone(check_output_layouts([fresh_out], [{"output_index": 0, "layout": "contiguous"}]))
+        contig_err = check_output_layouts([transposed_view], [{"output_index": 0, "layout": "contiguous"}])
+        self.assertIsNotNone(contig_err)
+        self.assertIn("output_layout:", contig_err)
+        self.assertIsNone(check_output_layouts([transposed_view], [{"output_index": 0, "layout": "column_major"}]))
+        colmaj_err = check_output_layouts([fresh_out], [{"output_index": 0, "layout": "column_major"}])
+        self.assertIsNotNone(colmaj_err)
+        self.assertIn("column_major", colmaj_err)
+
+        # 3. Reference-locked tolerance & dtype downgrade blocking
+        self.assertEqual(resolve_reference_tolerance("torch.float32"), ("float", 1e-4, 1e-4))
+        self.assertEqual(resolve_reference_tolerance("torch.float8_e4m3fn"), ("float", 1e-2, 0.125))
+        self.assertEqual(resolve_reference_tolerance("torch.int32"), ("integer", 0.0, 0.0))
+        # Downgrading float32 -> bfloat16 or float -> int is rejected:
+        self.assertIn("dtype_mismatch:", check_reference_locked_dtype("out0", "torch.bfloat16", "torch.float32"))
+        self.assertIn("dtype_mismatch:", check_reference_locked_dtype("out0", "torch.float32", "torch.int32"))
+        self.assertIn("dtype_mismatch:", check_reference_locked_dtype("out0", "torch.int32", "torch.bool"))
+        self.assertIsNone(check_reference_locked_dtype("out0", "torch.float32", "torch.float32"))
+
+        # 4. 3-side OOM classification & traceback frame unpinning
+        def _raise_hip_oom():
+            local_marker = [1, 2, 3]  # noqa: F841
+            raise RuntimeError("HIP out of memory. Tried to allocate 4.00 GiB")
+
+        try:
+            _raise_hip_oom()
+        except RuntimeError as exc:
+            self.assertIsNotNone(exc.__traceback__)
+            is_oom_in, tag_in, msg_in = classify_oom_exception(exc, "inputs")
+            self.assertTrue(is_oom_in)
+            self.assertEqual(tag_in, "inputs_oom")
+            self.assertIn("inputs_oom:", msg_in)
+            self.assertIsNone(exc.__traceback__)
+
+        is_oom_cand, tag_cand, _ = classify_oom_exception(
+            RuntimeError("CUDA out of memory. Tried to allocate 512.00 MiB"), "candidate"
+        )
+        self.assertTrue(is_oom_cand)
+        self.assertEqual(tag_cand, "candidate_oom")
+        is_oom_bug, tag_bug, _ = classify_oom_exception(ValueError("bad shape"), "candidate")
+        self.assertFalse(is_oom_bug)
+        self.assertEqual(tag_bug, "faulted")
 
     def test_harness_and_adversarial_python_syntax_valid(self):
         here = os.path.dirname(os.path.abspath(__file__))

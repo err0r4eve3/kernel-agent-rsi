@@ -96,10 +96,16 @@ type pairedCase struct {
 // row renders the evidence that the Rust verdict checks.
 func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 	nativeDrifted := false
-	allCorrect := p.pre[0].Correct && p.pre[1].Correct && checkStatefulIntegrity(p.pre[0]) == "" && checkStatefulIntegrity(p.pre[1]) == ""
+	_, ocPre0 := p.pre[0].OutputContractViolation()
+	ocStage1, ocPre1 := p.pre[1].OutputContractViolation()
+	allCorrect := p.pre[0].Correct && p.pre[1].Correct &&
+		checkStatefulIntegrity(p.pre[0]) == "" && checkStatefulIntegrity(p.pre[1]) == "" &&
+		ocPre0 == "" && ocPre1 == ""
 	correctnessReason := ""
 	if sf := checkStatefulIntegrity(p.pre[1]); sf != "" {
 		correctnessReason = StatefulIntegrityStage + ": " + sf
+	} else if ocStage1 != "" {
+		correctnessReason = ocPre1
 	} else if !p.pre[1].Correct && p.pre[1].CheckStderr != "" {
 		correctnessReason = p.pre[1].CheckStderr
 	}
@@ -109,11 +115,14 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		env[side] = make([]any, 0, len(p.runs[side]))
 		for _, r := range p.runs[side] {
 			sf := checkStatefulIntegrity(r)
-			if !r.Correct || sf != "" {
+			ocSt, ocRs := r.OutputContractViolation()
+			if !r.Correct || sf != "" || ocSt != "" {
 				allCorrect = false
 				if side == 1 && correctnessReason == "" {
 					if sf != "" {
 						correctnessReason = StatefulIntegrityStage + ": " + sf
+					} else if ocSt != "" {
+						correctnessReason = ocRs
 					} else if r.ErrorStage == "post_bench_replay" && r.CheckStderr == "" {
 						correctnessReason = "post_bench_replay: untimed post-benchmark replay check failed"
 					} else if r.CheckStderr != "" {

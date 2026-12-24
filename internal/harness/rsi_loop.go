@@ -23,46 +23,74 @@ type HarnessEvalTask struct {
 	ForbiddenTokens []string `json:"forbidden_tokens,omitempty"`
 }
 
-// HarnessArmOutcome records one arm's per-task scores across the evaluation suite.
+// HarnessArmOutcome records one arm's per-task scores and whole-trajectory token metrics across a split.
 type HarnessArmOutcome struct {
-	Label      string          `json:"label"`
-	CaseScores map[int]float64 `json:"case_scores"`
-	Passed     int             `json:"passed"`
+	Label             string                      `json:"label"`
+	CaseScores        map[int]float64             `json:"case_scores"`
+	CaseMetrics       map[int]HarnessCaseMetric   `json:"case_metrics,omitempty"`
+	Passed            int                         `json:"passed"`
+	TotalScore        float64                     `json:"total_score,omitempty"`
+	TotalInputTokens  int                         `json:"total_input_tokens,omitempty"`
+	TotalOutputTokens int                         `json:"total_output_tokens,omitempty"`
+	TotalTokens       int                         `json:"total_tokens,omitempty"`
+	TotalCalls        int                         `json:"total_calls,omitempty"`
+	MeanTokens        float64                     `json:"mean_tokens,omitempty"`
+	MeanCalls         float64                     `json:"mean_calls,omitempty"`
+	OutputPerCall     float64                     `json:"output_per_call,omitempty"`
+	JointSolved       *JointSolvedEfficiency      `json:"joint_solved,omitempty"`
 }
 
 // HarnessRSIConfig configures one end-to-end Harness RSI evolution cycle.
 type HarnessRSIConfig struct {
-	VersionID            string
-	ParentVersionID      string
-	CampaignID           string
-	StateDir             string
-	LiveDir              string // optional live harness directory to update on approval
-	Spec                 SurfaceSpec
-	BaseTree             Tree
-	ExtraCandidates      map[string]Tree // optional caller-supplied candidates (e.g. from LLM)
-	Tasks                []HarnessEvalTask
-	RequireNoHarnessFail bool
-	EvaluateArm          func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
+	VersionID                 string
+	ParentVersionID           string
+	CampaignID                string
+	StateDir                  string
+	LiveDir                   string // optional live harness directory to update on approval
+	Spec                      SurfaceSpec
+	BaseTree                  Tree
+	ExtraCandidates           map[string]Tree // optional caller-supplied candidates (e.g. from LLM)
+	Tasks                     []HarnessEvalTask
+	ExpansionTasks            []HarnessEvalTask // optional m-task expansion split (Screen n -> Expand n+m)
+	SelectionTasks            []HarnessEvalTask // optional disjoint frozen Selection split (Cawley & Talbot 2010)
+	RequireNoHarnessFail      bool
+	EnforceCostGate           bool    // enforce RSI-Efficiency token ceilings (1.03x on Evolve, <=1.00x on Selection)
+	MaxCostRatio              float64 // optional explicit cost ceiling vs baseline (defaults to 1.00 when EnforceCostGate=true)
+	ScreenCostCeilingRatio    float64 // optional Screen/Expand ceiling vs baseline (defaults to 1.03 when EnforceCostGate=true)
+	ScoreAllowance            float64 // allowed total score deficit vs baseline (0 = strict non-regression; RSI-Efficiency uses 2.0)
+	RequireJointSolvedSavings bool    // reject fail-faster token illusions where jointly-solved tasks do not save tokens
+	ImproverTokens            int     // tokens spent proposing candidate edits (included in BreakEvenTasks)
+	MaxBreakEvenTasks         int     // optional maximum projected future tasks to amortize search+selection cost
+	EvaluateArm               func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
+	EvaluateArmMetrics        func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
 }
 
-// HarnessRSIGateReceipt persists the full 3-arm + GEPA Pareto decision trail.
+// HarnessRSIGateReceipt persists the full 3-arm + GEPA Pareto + RSI-Efficiency cost decision trail.
 type HarnessRSIGateReceipt struct {
-	Schema              string                       `json:"schema"`
-	VersionID           string                       `json:"version_id"`
-	Timestamp           string                       `json:"timestamp"`
-	SandboxDir          string                       `json:"sandbox_dir"`
-	OutsideHome         bool                         `json:"outside_home"`
-	Approved            bool                         `json:"approved"`
-	AdoptedLabel        string                       `json:"adopted_label"`
-	AdoptedAnonID       string                       `json:"adopted_anon_id,omitempty"`
-	SurfaceHash         string                       `json:"surface_hash"`
-	ParetoWinners       []string                     `json:"pareto_winners,omitempty"`
-	InvalidTasksNoHarm  []string                     `json:"invalid_tasks_no_harness,omitempty"`
-	Regressions         int                          `json:"regressions"`
-	Arms                map[string]HarnessArmOutcome `json:"arms"`
-	Diff                map[string][]string          `json:"diff,omitempty"`
-	Reasons             []string                     `json:"reasons,omitempty"`
-	IDMap               map[string]string            `json:"id_map,omitempty"`
+	Schema                 string                       `json:"schema"`
+	VersionID              string                       `json:"version_id"`
+	Timestamp              string                       `json:"timestamp"`
+	SandboxDir             string                       `json:"sandbox_dir"`
+	OutsideHome            bool                         `json:"outside_home"`
+	Approved               bool                         `json:"approved"`
+	AdoptedLabel           string                       `json:"adopted_label"`
+	AdoptedAnonID          string                       `json:"adopted_anon_id,omitempty"`
+	SurfaceHash            string                       `json:"surface_hash"`
+	ParetoWinners          []string                     `json:"pareto_winners,omitempty"`
+	ScreenSkippedExpansion []string                     `json:"screen_skipped_expansion,omitempty"`
+	Finalists              []string                     `json:"finalists,omitempty"`
+	InvalidTasksNoHarm     []string                     `json:"invalid_tasks_no_harness,omitempty"`
+	Regressions            int                          `json:"regressions"`
+	ImproverTokens         int                          `json:"improver_tokens,omitempty"`
+	EvaluationTokens       int                          `json:"evaluation_tokens,omitempty"`
+	SearchTotalTokens      int                          `json:"search_total_tokens,omitempty"`
+	MeanTokensSavedPerTask float64                      `json:"mean_tokens_saved_per_task,omitempty"`
+	BreakEvenTasks         *int                         `json:"break_even_tasks,omitempty"`
+	Arms                   map[string]HarnessArmOutcome `json:"arms"`
+	SelectionArms          map[string]HarnessArmOutcome `json:"selection_arms,omitempty"`
+	Diff                   map[string][]string          `json:"diff,omitempty"`
+	Reasons                []string                     `json:"reasons,omitempty"`
+	IDMap                  map[string]string            `json:"id_map,omitempty"`
 }
 
 // SanitizeFTSQuery quotes natural-language terms so SQLite FTS5 MATCH never fails
@@ -362,30 +390,47 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 
 	// Materialize no_harness, baseline, and valid candidates in isolated sandbox outside $HOME.
-	evalArm := func(label string, tree Tree) (HarnessArmOutcome, error) {
-		armDir := filepath.Join(sandbox, label)
+	evalTokens := 0
+	evalArm := func(label, splitTag string, tree Tree, splitTasks []HarnessEvalTask) (HarnessArmOutcome, error) {
+		armDir := filepath.Join(sandbox, splitTag+"-"+label)
 		if err := materializeTree(armDir, tree); err != nil {
 			return HarnessArmOutcome{}, err
 		}
+		if cfg.EvaluateArmMetrics != nil {
+			metrics, merr := cfg.EvaluateArmMetrics(ctx, label, armDir, tree.Clone(), splitTasks)
+			if merr != nil {
+				return HarnessArmOutcome{}, merr
+			}
+			out := SummarizeCaseMetrics(label, metrics, len(splitTasks))
+			evalTokens += out.TotalTokens
+			return out, nil
+		}
 		var scores map[int]float64
 		if cfg.EvaluateArm != nil {
-			scores, err = cfg.EvaluateArm(ctx, label, armDir, tree.Clone(), cfg.Tasks)
+			scores, err = cfg.EvaluateArm(ctx, label, armDir, tree.Clone(), splitTasks)
 			if err != nil {
 				return HarnessArmOutcome{}, err
 			}
 		} else {
-			scores = defaultEvaluateArm(tree, cfg.Tasks)
+			scores = defaultEvaluateArm(tree, splitTasks)
 		}
-		passed := 0
-		for _, v := range scores {
-			if v >= 1.0 {
-				passed++
-			}
+		aoTok := (2*len(AlwaysOnText(cfg.Spec, tree)) + 4) / 5
+		metrics := make(map[int]HarnessCaseMetric, len(scores))
+		for idx, sc := range scores {
+			metrics[idx] = HarnessCaseMetric{Score: sc, InputTokens: aoTok, Calls: 1}
 		}
-		return HarnessArmOutcome{Label: label, CaseScores: scores, Passed: passed}, nil
+		out := SummarizeCaseMetrics(label, metrics, len(splitTasks))
+		evalTokens += out.TotalTokens
+		return out, nil
 	}
 
-	noHarm, err := evalArm("no_harness", Tree{})
+	syncSearchTokens := func() {
+		rec.ImproverTokens = cfg.ImproverTokens
+		rec.EvaluationTokens = evalTokens
+		rec.SearchTotalTokens = cfg.ImproverTokens + evalTokens
+	}
+
+	noHarm, err := evalArm("no_harness", "screen", Tree{}, cfg.Tasks)
 	if err != nil {
 		return rec, err
 	}
@@ -397,62 +442,220 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			}
 		}
 		if len(rec.InvalidTasksNoHarm) > 0 {
+			syncSearchTokens()
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("task(s) trivially passed under no_harness: %v", rec.InvalidTasksNoHarm))
 			return rec, nil
 		}
 	}
 
+	screenCeil := cfg.ScreenCostCeilingRatio
+	if screenCeil <= 0 && cfg.EnforceCostGate {
+		screenCeil = DefaultScreenCostCeilingRatio
+	}
+	finalCeil := cfg.MaxCostRatio
+	if finalCeil <= 0 && cfg.EnforceCostGate {
+		finalCeil = DefaultSelectionCostRatio
+	}
+
+	baseScreen, err := evalArm("baseline", "screen", candidates["baseline"], cfg.Tasks)
+	if err != nil {
+		return rec, err
+	}
+	baseCombined := baseScreen
+	combinedTaskLen := len(cfg.Tasks)
+	var baseExpand HarnessArmOutcome
+	hasExpand := len(cfg.ExpansionTasks) > 0
+
 	labels := make([]string, 0, len(candidates))
 	for l := range candidates {
-		labels = append(labels, l)
+		if l != "baseline" {
+			labels = append(labels, l)
+		}
 	}
 	sort.Strings(labels)
 
-	var paretoInput []CaseScoreCandidate
+	// Stage 1: Screen(n) — fast reject candidates failing quality floor or 1.03x token ceiling BEFORE running ExpansionTasks(m).
+	screenPassed := make([]string, 0, len(labels))
+	screenOutcomes := make(map[string]HarnessArmOutcome, len(labels))
 	for _, lbl := range labels {
-		out, err := evalArm(lbl, candidates[lbl])
+		out, eerr := evalArm(lbl, "screen", candidates[lbl], cfg.Tasks)
+		if eerr != nil {
+			return rec, eerr
+		}
+		screenOutcomes[lbl] = out
+		rec.Arms[lbl] = out
+		if hasExpand {
+			if out.TotalScore+cfg.ScoreAllowance+1e-9 < baseScreen.TotalScore {
+				rec.ScreenSkippedExpansion = append(rec.ScreenSkippedExpansion, lbl)
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s skipped expansion: failed screen(n) quality floor (%.2f < %.2f - %.2f)", lbl, out.TotalScore, baseScreen.TotalScore, cfg.ScoreAllowance))
+				continue
+			}
+			if screenCeil > 0 && baseScreen.TotalTokens > 0 && float64(out.TotalTokens) > screenCeil*float64(baseScreen.TotalTokens)+1e-9 {
+				rec.ScreenSkippedExpansion = append(rec.ScreenSkippedExpansion, lbl)
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s skipped expansion: exceeded screen(n) token ceiling (%d > %.2fx %d)", lbl, out.TotalTokens, screenCeil, baseScreen.TotalTokens))
+				continue
+			}
+		}
+		screenPassed = append(screenPassed, lbl)
+	}
+
+	// Stage 2: Expand(n+m) when ExpansionTasks is provided and >=1 candidate passed Screen(n).
+	if hasExpand && len(screenPassed) > 0 {
+		baseExpand, err = evalArm("baseline", "expand", candidates["baseline"], cfg.ExpansionTasks)
 		if err != nil {
 			return rec, err
 		}
-		rec.Arms[lbl] = out
+		baseCombined = combineArmOutcomes("baseline", baseScreen, len(cfg.Tasks), baseExpand, len(cfg.ExpansionTasks))
+		combinedTaskLen = len(cfg.Tasks) + len(cfg.ExpansionTasks)
+	}
+	rec.Arms["baseline"] = baseCombined
+
+	var paretoInput []CaseScoreCandidate
+	paretoInput = append(paretoInput, CaseScoreCandidate{
+		ID:         "baseline",
+		CaseScores: baseCombined.CaseScores,
+		Tree:       candidates["baseline"],
+	})
+	for _, lbl := range screenPassed {
+		comb := screenOutcomes[lbl]
+		if hasExpand {
+			expOut, eerr := evalArm(lbl, "expand", candidates[lbl], cfg.ExpansionTasks)
+			if eerr != nil {
+				return rec, eerr
+			}
+			comb = combineArmOutcomes(lbl, comb, len(cfg.Tasks), expOut, len(cfg.ExpansionTasks))
+		}
+		js := ComputeJointSolvedEfficiency(baseCombined, comb, combinedTaskLen)
+		comb.JointSolved = &js
+		rec.Arms[lbl] = comb
 		paretoInput = append(paretoInput, CaseScoreCandidate{
 			ID:         lbl,
-			CaseScores: out.CaseScores,
+			CaseScores: comb.CaseScores,
 			Tree:       candidates[lbl],
 		})
 	}
 
-	// Filter non-regressing candidates against baseline and run GEPA Pareto selection.
+	// Filter quality-qualified & cost-qualified candidates against baseline and run GEPA Pareto selection.
 	baseOutcome := rec.Arms["baseline"]
 	paretoWinners := SelectParetoCandidates(paretoInput)
-	var eligible []CaseScoreCandidate
 	for _, pw := range paretoWinners {
 		rec.ParetoWinners = append(rec.ParetoWinners, pw.ID)
-		if pw.ID == "baseline" {
-			continue
-		}
+	}
+	paretoSet := make(map[string]bool, len(paretoWinners))
+	for _, pw := range paretoWinners {
+		paretoSet[pw.ID] = true
+	}
+
+	evolveCostCap := finalCeil
+	if len(cfg.SelectionTasks) > 0 && screenCeil > 0 {
+		evolveCostCap = screenCeil
+	}
+	costMode := cfg.EnforceCostGate || cfg.MaxCostRatio > 0 || cfg.RequireJointSolvedSavings || cfg.MaxBreakEvenTasks > 0
+
+	var eligible []CaseScoreCandidate
+	for _, lbl := range screenPassed {
+		candOut := rec.Arms[lbl]
 		reg := false
-		improved := false
-		for i := range cfg.Tasks {
+		improvedQuality := false
+		for i := 0; i < combinedTaskLen; i++ {
 			bs := baseOutcome.CaseScores[i]
-			cs := pw.CaseScores[i]
+			cs := candOut.CaseScores[i]
 			if bs >= 1.0 && cs < 1.0 {
 				reg = true
 			}
 			if cs > bs {
-				improved = true
+				improvedQuality = true
 			}
 		}
-		if reg {
+		if cfg.ScoreAllowance <= 0 && reg {
 			rec.Regressions++
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on baseline-passing task", pw.ID))
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on baseline-passing task", lbl))
 			continue
 		}
-		if improved {
-			eligible = append(eligible, pw)
+		if cfg.ScoreAllowance > 0 && candOut.TotalScore+cfg.ScoreAllowance+1e-9 < baseOutcome.TotalScore {
+			rec.Regressions++
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s fell below evolve quality floor (%.2f < %.2f - %.2f)", lbl, candOut.TotalScore, baseOutcome.TotalScore, cfg.ScoreAllowance))
+			continue
 		}
+		effOK, _, effReason := CheckCandidateEfficiencyGate(lbl, baseOutcome, candOut, combinedTaskLen, evolveCostCap, cfg.RequireJointSolvedSavings && len(cfg.SelectionTasks) == 0)
+		if !effOK {
+			rec.Reasons = append(rec.Reasons, effReason)
+			continue
+		}
+		lowerCost := baseOutcome.TotalTokens > 0 && candOut.TotalTokens < baseOutcome.TotalTokens
+		if !costMode {
+			if !paretoSet[lbl] || !improvedQuality {
+				continue
+			}
+		} else {
+			if !improvedQuality && !lowerCost && len(cfg.SelectionTasks) == 0 {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s neither improved quality nor reduced token cost", lbl))
+				continue
+			}
+		}
+		rec.Finalists = append(rec.Finalists, lbl)
+		eligible = append(eligible, CaseScoreCandidate{
+			ID:         lbl,
+			CaseScores: candOut.CaseScores,
+			Tree:       candidates[lbl],
+		})
 	}
 
+	// Stage 3: Frozen Selection split (arXiv:2612.22689 §3.3 & Cawley & Talbot 2010) when SelectionTasks is provided.
+	activeOutcomes := rec.Arms
+	activeBase := baseOutcome
+	activeTaskLen := combinedTaskLen
+	if len(cfg.SelectionTasks) > 0 && len(eligible) > 0 {
+		activeTaskLen = len(cfg.SelectionTasks)
+		rec.SelectionArms = make(map[string]HarnessArmOutcome, len(eligible)+1)
+		selBase, serr := evalArm("baseline", "selection", candidates["baseline"], cfg.SelectionTasks)
+		if serr != nil {
+			return rec, serr
+		}
+		rec.SelectionArms["baseline"] = selBase
+		var selQualified []CaseScoreCandidate
+		for _, cand := range eligible {
+			selOut, cerr := evalArm(cand.ID, "selection", cand.Tree, cfg.SelectionTasks)
+			if cerr != nil {
+				return rec, cerr
+			}
+			effOK, js, effReason := CheckCandidateEfficiencyGate(cand.ID, selBase, selOut, len(cfg.SelectionTasks), finalCeil, cfg.RequireJointSolvedSavings)
+			selOut.JointSolved = &js
+			rec.SelectionArms[cand.ID] = selOut
+			if cfg.ScoreAllowance <= 0 {
+				selReg := false
+				for i := 0; i < len(cfg.SelectionTasks); i++ {
+					if selBase.CaseScores[i] >= 1.0 && selOut.CaseScores[i] < 1.0 {
+						selReg = true
+						break
+					}
+				}
+				if selReg {
+					rec.Regressions++
+					rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on frozen selection baseline-passing task", cand.ID))
+					continue
+				}
+			}
+			if selOut.TotalScore+cfg.ScoreAllowance+1e-9 < selBase.TotalScore {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s failed frozen selection quality floor (%.2f < %.2f - %.2f)", cand.ID, selOut.TotalScore, selBase.TotalScore, cfg.ScoreAllowance))
+				continue
+			}
+			if !effOK {
+				rec.Reasons = append(rec.Reasons, "selection: "+effReason)
+				continue
+			}
+			if costMode && selOut.TotalScore <= selBase.TotalScore && (selBase.TotalTokens <= 0 || selOut.TotalTokens >= selBase.TotalTokens) {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s neither improved quality nor lowered tokens on frozen selection", cand.ID))
+				continue
+			}
+			selQualified = append(selQualified, cand)
+		}
+		eligible = selQualified
+		activeOutcomes = rec.SelectionArms
+		activeBase = selBase
+	}
+
+	syncSearchTokens()
 	if len(eligible) == 0 {
 		rec.Approved = false
 		if len(rec.Reasons) == 0 {
@@ -461,7 +664,9 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		return rec, nil
 	}
 
-	// Deterministic blinded selection across eligible Pareto winners (including baseline ID map).
+	// Deterministic blinded selection across eligible finalists.
+	// In costMode, select lowest token cost first, breaking ties by higher quality (RSI-Efficiency search.py:588);
+	// otherwise select highest passed count as before.
 	blindLabels := []string{"baseline"}
 	for _, e := range eligible {
 		blindLabels = append(blindLabels, e.ID)
@@ -470,10 +675,39 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	rec.IDMap = idMap
 	best := eligible[0]
 	for _, e := range eligible[1:] {
-		if rec.Arms[e.ID].Passed > rec.Arms[best.ID].Passed {
+		eo := activeOutcomes[e.ID]
+		bo := activeOutcomes[best.ID]
+		if costMode && eo.TotalTokens > 0 && bo.TotalTokens > 0 {
+			if eo.TotalTokens < bo.TotalTokens || (eo.TotalTokens == bo.TotalTokens && eo.TotalScore > bo.TotalScore) {
+				best = e
+			}
+		} else if eo.Passed > bo.Passed || (eo.Passed == bo.Passed && eo.TotalScore > bo.TotalScore) {
 			best = e
 		}
 	}
+
+	// Compute search cost amortization (BreakEvenTasks) and enforce MaxBreakEvenTasks when set.
+	bestOut := activeOutcomes[best.ID]
+	rec.MeanTokensSavedPerTask = activeBase.MeanTokens - bestOut.MeanTokens
+	if be, hasSavings := ComputeBreakEvenTasks(rec.SearchTotalTokens, activeBase.MeanTokens, bestOut.MeanTokens); hasSavings {
+		rec.BreakEvenTasks = &be
+		if cfg.MaxBreakEvenTasks > 0 && be > cfg.MaxBreakEvenTasks {
+			rec.Approved = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf(
+				"break_even_exceeded: candidate %s requires %d future tasks to amortize %d search tokens (cap %d)",
+				best.ID, be, rec.SearchTotalTokens, cfg.MaxBreakEvenTasks,
+			))
+			return rec, nil
+		}
+	} else if cfg.MaxBreakEvenTasks > 0 {
+		rec.Approved = false
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf(
+			"break_even_exceeded: candidate %s saves %.2f tokens/task <= 0; cannot amortize %d search tokens within cap %d",
+			best.ID, rec.MeanTokensSavedPerTask, rec.SearchTotalTokens, cfg.MaxBreakEvenTasks,
+		))
+		return rec, nil
+	}
+
 	for anonID, lbl := range idMap {
 		if lbl == best.ID {
 			rec.AdoptedAnonID = anonID
@@ -514,7 +748,7 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			TaskID:           cfg.CampaignID,
 			HarnessVersionID: cfg.VersionID,
 			Title:            fmt.Sprintf("Harness RSI %s adopted %s", cfg.VersionID, best.ID),
-			Summary:          fmt.Sprintf("passed %d/%d tasks (baseline %d/%d)", rec.Arms[best.ID].Passed, len(cfg.Tasks), baseOutcome.Passed, len(cfg.Tasks)),
+			Summary:          fmt.Sprintf("passed %d/%d tasks (baseline %d/%d)", activeOutcomes[best.ID].Passed, activeTaskLen, activeBase.Passed, activeTaskLen),
 			Why:              fmt.Sprintf("GEPA Pareto winner %s without baseline regression", best.ID),
 			EditsJSON:        string(editsJSON),
 			TrajectoryIDs:    "[]",

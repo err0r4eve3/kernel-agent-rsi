@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,6 +32,22 @@ func (r *multiRun) measure() error {
 		err = r.benchDirect(b)
 	}
 	if err != nil {
+		if errors.Is(err, errCandidateBenchOOM) && r.spec.StructuredErrors {
+			RecordEnvironmentTelemetry(envProto, mon, "after")
+			results := map[string]MeasureResult{}
+			for _, cid := range r.cases {
+				res := r.result(cid)
+				res.Correct = false
+				res.OOMKind = "candidate_oom"
+				res.ErrorStage = "candidate_oom"
+				if res.CheckStderr == "" {
+					res.CheckStderr = err.Error()
+				}
+				res.EnvironmentProtocol = envProto
+				results[strconv.Itoa(cid)] = res
+			}
+			return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
+		}
 		return err
 	}
 	RecordEnvironmentTelemetry(envProto, mon, "after")
@@ -151,6 +168,14 @@ func (r *multiRun) benchPerCase(samples string) (map[int]benchOutput, error) {
 func (r *multiRun) runBenchStep(name string, tmpl []string, vars map[string]string) ([]byte, error) {
 	bOut, bErr, err := r.runStep(tmpl, vars)
 	if err != nil {
+		diag := stepDiag(bErr, bOut, err)
+		bStage := classifyCheckErrorStage(diag)
+		if bStage == infraStage {
+			return nil, infraf("%s OOM: %s", name, diag)
+		}
+		if bStage == "candidate_oom" && !r.fatal(err) {
+			return nil, fmt.Errorf("%w: %s", errCandidateBenchOOM, diag)
+		}
 		return nil, fmt.Errorf("%s failed: %w (stderr=%s)", name, err, tailDiag(bErr))
 	}
 	if r.truncated {

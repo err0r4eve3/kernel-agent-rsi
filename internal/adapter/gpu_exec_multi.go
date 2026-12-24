@@ -92,6 +92,27 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 		}
 		return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
 	}
+	for _, cid := range r.cases {
+		if r.stageMap[cid] == infraStage {
+			return infraf("case %d check OOM: %s", cid, r.checkErrMap[cid])
+		}
+	}
+	if r.spec.StructuredErrors {
+		anyCorrect := false
+		for _, cid := range r.cases {
+			if r.correctMap[cid] {
+				anyCorrect = true
+				break
+			}
+		}
+		if !anyCorrect {
+			results := map[string]MeasureResult{}
+			for _, cid := range r.cases {
+				results[strconv.Itoa(cid)] = r.result(cid)
+			}
+			return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
+		}
+	}
 	return r.measure()
 }
 
@@ -218,7 +239,15 @@ func (r *multiRun) compile() (done bool, err error) {
 		r.compileStderr = boundDiag(cErr)
 		if err != nil {
 			unlock()
+			cStage := classifyCheckErrorStage(r.compileStderr)
+			if cStage == infraStage {
+				return false, infraf("compile_cmd OOM: %s", r.compileStderr)
+			}
 			if r.spec.StructuredErrors && !r.fatal(err) {
+				if cStage == "candidate_oom" {
+					t := true
+					return true, r.emitSame(MeasureResult{CompileOK: &t, CompileStderr: r.compileStderr, CheckStderr: r.compileStderr, OOMKind: "candidate_oom", ErrorStage: "candidate_oom"})
+				}
 				f := false
 				return true, r.emitSame(MeasureResult{CompileOK: &f, CompileStderr: r.compileStderr, ErrorStage: "compile"})
 			}

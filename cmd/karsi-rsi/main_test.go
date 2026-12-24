@@ -44,6 +44,9 @@ func TestCLIFlywheelEndToEnd(t *testing.T) {
 	if err := run([]string{"rubrics", "--db", dbPath, "--campaign", "cli-test", "--workloads", "sparse_valid,non_unit_stride"}); err != nil {
 		t.Fatalf("rubrics CLI failed: %v", err)
 	}
+	if err := run([]string{"evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--version-id", "hv-cost-cli", "--enforce-cost-gate", "--max-cost-ratio", "1.05", "--improver-tokens", "1000"}); err != nil {
+		t.Fatalf("evolve-harness cost gate CLI failed: %v", err)
+	}
 }
 
 func TestCLIDistillOfflineAndMockGateway(t *testing.T) {

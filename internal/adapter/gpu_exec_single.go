@@ -232,7 +232,24 @@ func (r *singleRun) compile() (done bool, err error) {
 			r.ptxasRaw = r.compileStderr
 		}
 		if err != nil {
+			cStage := classifyCheckErrorStage(r.compileStderr)
+			if cStage == infraStage {
+				return false, infraf("compile_cmd OOM: %s", r.compileStderr)
+			}
 			if r.spec.StructuredErrors && !r.fatal(err) {
+				if cStage == "candidate_oom" {
+					t := true
+					return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
+						SourceSHA256:  r.srcSHA,
+						Correct:       false,
+						CacheDir:      r.workCache,
+						CompileOK:     &t,
+						CompileStderr: r.compileStderr,
+						CheckStderr:   r.compileStderr,
+						OOMKind:       "candidate_oom",
+						ErrorStage:    "candidate_oom",
+					})
+				}
 				f := false
 				return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
 					SourceSHA256:  r.srcSHA,

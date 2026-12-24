@@ -87,3 +87,26 @@ func TestStatefulIntegrityFailClosedInT1AndT2(t *testing.T) {
 		t.Fatalf("expected T2 applyAggregate to set ErrorStage=%q, got %q", StatefulIntegrityStage, srT2.rep.ErrorStage)
 	}
 }
+
+func TestOutputContractFailClosedInT1AndEpisodeVerdict(t *testing.T) {
+	f := false
+	for _, tc := range []struct {
+		name  string
+		res   adapter.MeasureResult
+		stage string
+	}{
+		{"storage_overlap", adapter.MeasureResult{Correct: true, StorageAliasFree: &f}, "storage_overlap"},
+		{"output_layout", adapter.MeasureResult{Correct: true, OutputLayoutPassed: &f}, "output_layout"},
+		{"candidate_oom", adapter.MeasureResult{Correct: false, OOMKind: "candidate_oom", ErrorStage: "candidate_oom", CheckStderr: "candidate_oom: out of memory"}, "candidate_oom"},
+	} {
+		sr := &screenRun{cfg: ScreenConfig{}}
+		sr.rep.StageReached = "T1"
+		sr.t1CheckCandidate(3, tc.res)
+		if !sr.t1Rejected || sr.rep.ErrorStage != tc.stage {
+			t.Fatalf("%s: expected rejected with stage=%q, got rejected=%v stage=%q", tc.name, tc.stage, sr.t1Rejected, sr.rep.ErrorStage)
+		}
+		if got := EpisodeVerdict(sr.rep); got != "INCORRECT" {
+			t.Fatalf("%s: expected EpisodeVerdict=INCORRECT, got %q", tc.name, got)
+		}
+	}
+}

@@ -216,13 +216,24 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		s.t1RejectReason = fmt.Sprintf("T1 stateful integrity check failed on case=%d: %s", caseID, sfDiag)
 		return
 	}
+	if ocStage, ocDiag := candRes.OutputContractViolation(); ocStage != "" {
+		s.t1Rejected = true
+		rep.ErrorStage = ocStage
+		rep.T1FailedCase = &caseID
+		if candRes.CheckStderr != "" {
+			ocDiag = candRes.CheckStderr
+		}
+		rep.DiagnosticTrace = ocDiag
+		rep.PromotionStats.T1Incorrect = 1
+		s.t1RejectReason = fmt.Sprintf("T1 %s check failed on case=%d: %s", ocStage, caseID, ocDiag)
+		return
+	}
 	if !candRes.Correct {
 		s.t1Rejected = true
 		stage := "check"
-		if candRes.ErrorStage == "post_bench_replay" {
-			stage = "post_bench_replay"
-		} else if candRes.ErrorStage == "corner_check" {
-			stage = "corner_check"
+		switch candRes.ErrorStage {
+		case "post_bench_replay", "corner_check", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom":
+			stage = candRes.ErrorStage
 		}
 		rep.ErrorStage = stage
 		rep.T1FailedCase = &caseID

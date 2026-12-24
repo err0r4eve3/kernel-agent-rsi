@@ -398,6 +398,11 @@ func cmdEvolveHarness(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
 	liveDir := fs.String("live-dir", "", "optional live harness directory")
 	versionID := fs.String("version-id", "", "optional version ID")
+	enforceCost := fs.Bool("enforce-cost-gate", false, "enforce RSI-Efficiency token cost ceilings")
+	maxCostRatio := fs.Float64("max-cost-ratio", 0, "optional token cost ceiling ratio vs baseline")
+	requireJoint := fs.Bool("require-joint-savings", false, "require net token reduction on jointly-solved tasks")
+	maxBreakEven := fs.Int("max-break-even-tasks", 0, "optional maximum future tasks to amortize search cost")
+	improverTokens := fs.Int("improver-tokens", 0, "improver tokens spent generating harness proposals")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -407,11 +412,16 @@ func cmdEvolveHarness(ctx context.Context, args []string) error {
 	}
 	defer db.Close()
 	rec, err := harness.RunHarnessRSI(ctx, db, harness.HarnessRSIConfig{
-		VersionID:            *versionID,
-		CampaignID:           *campaignID,
-		StateDir:             *stateDir,
-		LiveDir:              *liveDir,
-		RequireNoHarnessFail: true,
+		VersionID:                 *versionID,
+		CampaignID:                *campaignID,
+		StateDir:                  *stateDir,
+		LiveDir:                   *liveDir,
+		RequireNoHarnessFail:      true,
+		EnforceCostGate:           *enforceCost,
+		MaxCostRatio:              *maxCostRatio,
+		RequireJointSolvedSavings: *requireJoint,
+		MaxBreakEvenTasks:         *maxBreakEven,
+		ImproverTokens:            *improverTokens,
 		BaseTree: harness.Tree{
 			"brief.md":      "Optimize GPU kernel with strict oracle checks.",
 			"guardrails.md": "Never relax tolerances or bypass verification.",

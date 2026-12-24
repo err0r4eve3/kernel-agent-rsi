@@ -57,6 +57,9 @@ type benchOutput struct {
 	ContinuousStepsChecked int       `json:"continuous_steps_checked,omitempty"`
 	ContinuousStepsPassed  *bool     `json:"continuous_steps_passed,omitempty"`
 	StatefulError          string    `json:"stateful_error,omitempty"`
+	StorageAliasFree       *bool     `json:"storage_alias_free,omitempty"`
+	OutputLayoutPassed     *bool     `json:"output_layout_passed,omitempty"`
+	OOMKind                string    `json:"oom_kind,omitempty"`
 	PreCallFlushes         *int      `json:"pre_call_flushes,omitempty"`
 	NativeSignature        *string   `json:"native_signature,omitempty"`
 	ReplayFailed           bool      `json:"replay_failed,omitempty"`
@@ -112,6 +115,15 @@ func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 		if bo.StatefulError != "" {
 			res.StatefulError = bo.StatefulError
 		}
+		if bo.StorageAliasFree != nil {
+			res.StorageAliasFree = bo.StorageAliasFree
+		}
+		if bo.OutputLayoutPassed != nil {
+			res.OutputLayoutPassed = bo.OutputLayoutPassed
+		}
+		if bo.OOMKind != "" {
+			res.OOMKind = bo.OOMKind
+		}
 	}
 	if res.GPUEventUs == nil && res.MedianUs != nil {
 		v := *res.MedianUs
@@ -133,6 +145,22 @@ func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 		}
 		if res.CheckStderr == "" {
 			res.CheckStderr = "stateful_integrity: " + sf
+		}
+	}
+	oomLow := strings.ToLower(strings.TrimSpace(res.OOMKind))
+	if oomLow == "inputs_oom" || oomLow == "reference_oom" {
+		res.Correct = false
+		res.ErrorStage = infraStage
+		if res.CheckStderr == "" {
+			res.CheckStderr = oomLow + ": workload inputs or reference exceeded GPU memory capacity"
+		}
+	} else if ocStage, ocReason := res.OutputContractViolation(); ocStage != "" {
+		res.Correct = false
+		if res.ErrorStage == "" || res.ErrorStage == "check" {
+			res.ErrorStage = ocStage
+		}
+		if res.CheckStderr == "" {
+			res.CheckStderr = ocReason
 		}
 	}
 }

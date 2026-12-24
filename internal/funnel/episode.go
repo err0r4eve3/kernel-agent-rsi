@@ -22,7 +22,7 @@ func EpisodeVerdict(rep ScreenReport) string {
 			return "COMPILE_ERROR"
 		case rep.ErrorStage == "sanitizer":
 			return "SANITIZER_ERROR"
-		case rep.ErrorStage == "check" || rep.ErrorStage == "oracle" || rep.ErrorStage == "post_bench_replay" || rep.ErrorStage == "corner_check" || rep.ErrorStage == StatefulIntegrityStage:
+		case rep.ErrorStage == "check" || rep.ErrorStage == "oracle" || rep.ErrorStage == "post_bench_replay" || rep.ErrorStage == "corner_check" || rep.ErrorStage == StatefulIntegrityStage || rep.ErrorStage == "storage_overlap" || rep.ErrorStage == "output_layout" || rep.ErrorStage == "dtype_mismatch" || rep.ErrorStage == "candidate_oom":
 			return "INCORRECT"
 		}
 		return "REJECTED_" + rep.StageReached

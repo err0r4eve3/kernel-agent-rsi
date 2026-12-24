@@ -28,10 +28,16 @@ type benchOptions struct {
 	archSpecPath string
 	emitHeader   string
 	planOut      string
+	outDir       string
+	archFilter   string
+	sourceType   string
+	targetType   string
+	query        string
+	pythonBin    string
 }
 
 func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
-	fs.StringVar(&o.file, "file", "", "input JSON/CSV file")
+	fs.StringVar(&o.file, "file", "", "input JSON/CSV file or SWE-kernel-bench path")
 	fs.Float64Var(&o.measuredUs, "measured-us", 0, "measured latency in us")
 	fs.Float64Var(&o.flops, "flops", 0, "FLOPs")
 	fs.Float64Var(&o.bytesVal, "bytes", 0, "bytes transferred")
@@ -43,11 +49,17 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.StringVar(&o.archSpecPath, "arch-spec", "", "external hardware ArchSpec JSON for attention-roofline")
 	fs.StringVar(&o.emitHeader, "emit-header", "", "optional output path for C/C++ dispatch_router.h")
 	fs.StringVar(&o.planOut, "plan-out", "", "optional output JSON path for selected worker FIFO schedule")
+	fs.StringVar(&o.outDir, "out-dir", "", "optional output directory for swe-kernel-import campaign bundles")
+	fs.StringVar(&o.archFilter, "arch", "", "optional target GPU arch filter for swe-kernel-import (e.g. sm89, gfx1100, c600)")
+	fs.StringVar(&o.sourceType, "source-type", "", "optional source_type filter for swe-kernel-import")
+	fs.StringVar(&o.targetType, "target-type", "", "optional target_type filter for swe-kernel-import")
+	fs.StringVar(&o.query, "query", "", "optional substring filter for swe-kernel-import")
+	fs.StringVar(&o.pythonBin, "python-bin", "python3", "Python executable for generated swe-kernel-import adapter specs")
 }
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
@@ -73,6 +85,20 @@ func cmdBench(args []string) error {
 		return printJSON(rep)
 	case "flashinfer-import":
 		sum, err := bench.ImportFlashInferTrace(o.file)
+		if err != nil {
+			return err
+		}
+		return printJSON(sum)
+	case "swe-kernel-import":
+		sum, err := bench.ImportSWEKernelBench(bench.SWEKernelImportConfig{
+			EntriesPath: o.file,
+			OutDir:      o.outDir,
+			TargetArch:  o.archFilter,
+			SourceType:  o.sourceType,
+			TargetType:  o.targetType,
+			Query:       o.query,
+			PythonBin:   o.pythonBin,
+		})
 		if err != nil {
 			return err
 		}

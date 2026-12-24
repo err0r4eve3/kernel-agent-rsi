@@ -182,11 +182,11 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_result",
-		Description: "Read a submission, waiting up to 25 seconds for it to finish. Call it again while the state is queued or running.",
+		Description: "Read a submission, waiting up to 90 seconds for it to finish (reporting live phase and elapsed_sec while running). Call it again while the state is queued or running.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: object(map[string]any{
 			"submission":   str("Submission ID (default: the latest one)."),
-			"wait_seconds": num("How long to wait, at most 25 (default 25)."),
+			"wait_seconds": num("How long to wait, at most 90 (default 90)."),
 		}),
 	}, campaignTool(nil, ops.Result))
 

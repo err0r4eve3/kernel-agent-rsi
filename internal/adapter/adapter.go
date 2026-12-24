@@ -272,7 +272,12 @@ func (r *Runner) cacheDirFor(cacheRoot, sha string) string {
 	if cacheRoot == "" {
 		return ""
 	}
-	return filepath.Join(cacheRoot, "cache-"+sha[:min(16, len(sha))])
+	cleanRoot := filepath.Clean(cacheRoot)
+	leaf := "cache-" + sha[:min(16, len(sha))]
+	if filepath.Base(cleanRoot) == leaf {
+		return cleanRoot
+	}
+	return filepath.Join(cleanRoot, leaf)
 }
 
 func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (MeasureResult, error) {

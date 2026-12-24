@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
@@ -23,9 +25,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// MaxToolWait is the longest a campaign call waits for an evaluation. Codex and Claude Code both allow
-// tool calls longer than this.
-const MaxToolWait = 25 * time.Second
+// MaxToolWait is the longest a campaign call waits for an evaluation, sized below the 120s MCP
+// tool_timeout_sec so typical compile+bench submissions return in one call instead of polling loops.
+const MaxToolWait = 90 * time.Second
 
 // DefaultFastSubmitWait is the server-directed synchronous window for quick and ablate submissions:
 // fast checks return a finished verdict in one call, while longer jobs fall back to background execution.
@@ -476,6 +478,8 @@ type SubmissionView struct {
 	ID           string          `json:"id"`
 	Purpose      string          `json:"purpose"`
 	State        string          `json:"state"`
+	Phase        string          `json:"phase,omitempty"`
+	ElapsedSec   float64         `json:"elapsed_sec,omitempty"`
 	ParentID     string          `json:"parent_id,omitempty"`
 	SourceSHA256 string          `json:"source_sha256"`
 	Family       string          `json:"family,omitempty"`
@@ -486,8 +490,30 @@ type SubmissionView struct {
 	GPUMillis    int64           `json:"gpu_ms"`
 }
 
+func submissionElapsedSec(s store.Submission, now time.Time) float64 {
+	startRaw := s.StartedAt
+	if startRaw == "" {
+		startRaw = s.CreatedAt
+	}
+	t0, err := time.Parse(time.RFC3339Nano, startRaw)
+	if err != nil {
+		return 0
+	}
+	end := now
+	if s.FinishedAt != "" {
+		if t1, ferr := time.Parse(time.RFC3339Nano, s.FinishedAt); ferr == nil {
+			end = t1
+		}
+	}
+	if end.Before(t0) {
+		return 0
+	}
+	return math.Round(end.Sub(t0).Seconds()*10) / 10
+}
+
 func newSubmissionView(s store.Submission) SubmissionView {
-	return SubmissionView{ID: s.ID, Purpose: s.Purpose, State: s.State, ParentID: s.ParentID, SourceSHA256: s.SourceSHA256,
+	return SubmissionView{ID: s.ID, Purpose: s.Purpose, State: s.State,
+		ElapsedSec: submissionElapsedSec(s, time.Now()), ParentID: s.ParentID, SourceSHA256: s.SourceSHA256,
 		Family: s.Family, Hypothesis: s.Hypothesis, Reason: s.Reason, GPUMillis: s.GPUMillis}
 }
 
@@ -924,12 +950,90 @@ type SubmissionReply struct {
 // ToolHints implements tools.HintCarrier so MCP hosts receive Just-in-Time guidance in a separate <hint> block.
 func (r SubmissionReply) ToolHints() []string { return r.hints }
 
+func (o *openCampaign) hasAdapterCompileStep() bool {
+	if strings.TrimSpace(o.spec.AdapterSpec) == "" {
+		return false
+	}
+	specPath := o.spec.AdapterSpec
+	if !filepath.IsAbs(specPath) {
+		specPath = filepath.Join(o.Dir, specPath)
+	}
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		raw, _ = os.ReadFile(o.spec.AdapterSpec)
+	}
+	if len(raw) == 0 {
+		return false
+	}
+	var spec adapter.CmdAdapterSpec
+	if json.Unmarshal(raw, &spec) != nil {
+		return false
+	}
+	return len(spec.CompileCmd) > 0
+}
+
+func dirHasSuffix(dir, suffix string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *openCampaign) liveSubmissionPhase(s store.Submission) string {
+	if s.State == store.SubmissionQueued {
+		return "queued"
+	}
+	if s.State != store.SubmissionRunning {
+		return ""
+	}
+	sharedRoot := filepath.Join(o.Dir, "eval", "shared-caches")
+	case0 := 0
+	if len(o.spec.Optimize.Cases) > 0 {
+		case0 = o.spec.Optimize.Cases[0]
+	}
+	shortSHA := func(sha string) string {
+		if len(sha) > 16 {
+			return sha[:16]
+		}
+		return sha
+	}
+	candLeaf := "cache-" + shortSHA(s.SourceSHA256)
+	candDir := filepath.Join(sharedRoot, candLeaf)
+	ctrlDir := filepath.Join(sharedRoot, "cache-"+shortSHA(o.contract.BaselineSHA256))
+	if dirHasSuffix(candDir, ".lock") || dirHasSuffix(ctrlDir, ".lock") {
+		return "compiling"
+	}
+	if o.hasAdapterCompileStep() {
+		if (o.contract.BaselineSHA256 != "" && funnel.FindArtifactInCache(ctrlDir, case0) == "") ||
+			(s.SourceSHA256 != "" && funnel.FindArtifactInCache(candDir, case0) == "") {
+			return "compiling"
+		}
+	}
+	evalStateDir := filepath.Join(sharedRoot, ".karsi-eval-"+candLeaf)
+	if s.Purpose != campaign.PurposeAblate && o.spec.AdapterSpec != "" && !dirHasSuffix(evalStateDir, ".ok") {
+		return "checking"
+	}
+	if s.Purpose == campaign.PurposeScore {
+		return "timing_paired"
+	}
+	return "timing"
+}
+
 func (o *openCampaign) reply(ctx context.Context, s store.Submission) (SubmissionReply, error) {
 	budget, err := o.budget(ctx)
 	out := SubmissionReply{SubmissionView: viewSubmission(s), Budget: budget}
+	if !s.Terminal() {
+		out.Phase = o.liveSubmissionPhase(s)
+	}
 	switch {
 	case !s.Terminal():
-		out.NextStep = "Call campaign_result with submission=" + s.ID + " to wait for the result."
+		out.NextStep = fmt.Sprintf("Still %s (phase=%s, elapsed=%.1fs; gpu_ms updates when timing completes). Call campaign_result with submission=%s to wait for the result — no need to inspect OS processes.", s.State, out.Phase, out.ElapsedSec, s.ID)
 	case s.State == store.SubmissionInfra:
 		out.NextStep = "The environment failed, not your kernel, and the submission was not charged. Read reason, then submit the same file again."
 	case s.State == store.SubmissionVoid:

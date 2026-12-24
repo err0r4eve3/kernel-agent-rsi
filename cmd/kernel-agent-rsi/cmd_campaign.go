@@ -316,7 +316,7 @@ func cmdCampaign(args []string) error {
 			return s.Sweep(ctx, a)
 		}
 	case "result":
-		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 25, "how long to wait for the result")}
+		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 90, "how long to wait for the result")}
 		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
 		_ = fs.Bool("wait", true, "accepted alias for waiting up to --wait-seconds")
 		call = func(s *search.CampaignService) (any, error) {

@@ -499,7 +499,7 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 			reasons = append(reasons, "no resident worker is configured (--resident-cmd)")
 			return ""
 		}
-		p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, cacheDir)
+		p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, r.sharedCache)
 		if perr != nil {
 			reasons = append(reasons, "resident worker: "+trimMax(perr.Error(), 400))
 			return ""

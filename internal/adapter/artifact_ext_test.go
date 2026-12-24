@@ -38,3 +38,20 @@ func TestResolvedArtifactExt(t *testing.T) {
 		t.Fatalf("expected .hsaco override, got %q", got)
 	}
 }
+
+func TestCacheDirForIdempotentNoDoubleNesting(t *testing.T) {
+	r := &Runner{}
+	sha := "f94a80403ec4224ef267a0051853fa461daf258cc3f2cd6e89899f70fc0451d8"
+	sharedRoot := "/tmp/eval/shared-caches"
+	want := "/tmp/eval/shared-caches/cache-f94a80403ec4224e"
+
+	if got := r.cacheDirFor(sharedRoot, sha); got != want {
+		t.Fatalf("from sharedRoot: want %q, got %q", want, got)
+	}
+	// Passing an already-scoped cache-<sha16> directory (as quick/measureVia did)
+	// must NOT nest a second cache-<sha16> directory.
+	if got := r.cacheDirFor(want, sha); got != want {
+		t.Fatalf("from already-scoped dir: want idempotent %q, got %q", want, got)
+	}
+}
+

@@ -96,9 +96,11 @@ type pairedCase struct {
 // row renders the evidence that the Rust verdict checks.
 func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 	nativeDrifted := false
-	allCorrect := p.pre[0].Correct && p.pre[1].Correct
+	allCorrect := p.pre[0].Correct && p.pre[1].Correct && checkStatefulIntegrity(p.pre[0]) == "" && checkStatefulIntegrity(p.pre[1]) == ""
 	correctnessReason := ""
-	if !p.pre[1].Correct && p.pre[1].CheckStderr != "" {
+	if sf := checkStatefulIntegrity(p.pre[1]); sf != "" {
+		correctnessReason = StatefulIntegrityStage + ": " + sf
+	} else if !p.pre[1].Correct && p.pre[1].CheckStderr != "" {
 		correctnessReason = p.pre[1].CheckStderr
 	}
 	var cold, env [2][]any
@@ -106,10 +108,13 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		cold[side] = make([]any, 0, len(p.runs[side]))
 		env[side] = make([]any, 0, len(p.runs[side]))
 		for _, r := range p.runs[side] {
-			if !r.Correct {
+			sf := checkStatefulIntegrity(r)
+			if !r.Correct || sf != "" {
 				allCorrect = false
 				if side == 1 && correctnessReason == "" {
-					if r.ErrorStage == "post_bench_replay" && r.CheckStderr == "" {
+					if sf != "" {
+						correctnessReason = StatefulIntegrityStage + ": " + sf
+					} else if r.ErrorStage == "post_bench_replay" && r.CheckStderr == "" {
 						correctnessReason = "post_bench_replay: untimed post-benchmark replay check failed"
 					} else if r.CheckStderr != "" {
 						correctnessReason = r.CheckStderr

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 )
 
 //go:embed web/index.html
@@ -59,7 +61,11 @@ func (s *Server) Handler() http.Handler {
 			reply(w, nil, err)
 			return
 		}
-		added, err := s.Digest.Queue.Enqueue(cards, firstNonEmpty(body.Origin, "web"))
+		origin := firstNonEmpty(body.Origin, "web")
+		if strings.HasPrefix(origin, "http://") || strings.HasPrefix(origin, "https://") {
+			origin = gateway.RedactURL(origin)
+		}
+		added, err := s.Digest.Queue.Enqueue(cards, origin)
 		reply(w, map[string]any{"added": added}, err)
 	})
 	mux.HandleFunc("GET /api/queue", func(w http.ResponseWriter, _ *http.Request) {
@@ -166,7 +172,7 @@ func reply(w http.ResponseWriter, v map[string]any, err error) {
 		if v == nil {
 			v = map[string]any{}
 		}
-		v["error"] = err.Error()
+		v["error"] = gateway.RedactErrorString(err.Error())
 	}
 	_ = json.NewEncoder(w).Encode(v)
 }

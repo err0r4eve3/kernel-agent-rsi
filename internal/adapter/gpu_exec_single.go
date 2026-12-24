@@ -332,8 +332,9 @@ func (r *singleRun) check() error {
 	}
 	if err != nil {
 		r.correct = false
-		r.errorStage = "check"
-		r.checkStderr = stepDiag(kErr, kOut, err)
+		diag := stepDiag(kErr, kOut, err)
+		r.errorStage = classifyCheckErrorStage(diag)
+		r.checkStderr = diag
 		return nil
 	}
 	if wantsOracle && !nonEmptyFile(r.oraclePath) {

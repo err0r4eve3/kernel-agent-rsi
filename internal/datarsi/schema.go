@@ -91,16 +91,57 @@ CREATE INDEX IF NOT EXISTS idx_datarsi_clusters_campaign
 `
 
 // EnsureSchema idempotently creates the additive STRICT tables required by Data RSI
-// without modifying internal/store/schema.sql.
+// without modifying internal/store/schema.sql, and migrates additive v0.7.1 mask columns.
 func EnsureSchema(ctx context.Context, db *store.DB) error {
 	if db == nil {
 		return fmt.Errorf("datarsi.EnsureSchema: db is nil")
 	}
-	_, err := db.Raw().ExecContext(ctx, datarsiSchemaSQL)
-	if err != nil {
+	if _, err := db.Raw().ExecContext(ctx, datarsiSchemaSQL); err != nil {
 		return fmt.Errorf("datarsi.EnsureSchema: %w", err)
 	}
+	for _, ddl := range []string{
+		`ALTER TABLE datarsi_trajectories ADD COLUMN mask_sample INTEGER NOT NULL DEFAULT 0 CHECK (mask_sample IN (0, 1))`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN mask_reason TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Raw().ExecContext(ctx, ddl); err != nil && !isDuplicateColumnErr(err) {
+			return fmt.Errorf("datarsi.EnsureSchema migrate: %w", err)
+		}
+	}
 	return nil
+}
+
+func isDuplicateColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return containsFold(msg, "duplicate column name")
+}
+
+func containsFold(s, sub string) bool {
+	if len(sub) == 0 || len(s) < len(sub) {
+		return len(sub) == 0
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			a, b := s[i+j], sub[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // Trajectory represents one normalized kernel optimization step stored in datarsi_trajectories.
@@ -123,6 +164,8 @@ type Trajectory struct {
 	DiscountedSOLReturn float64  `json:"discounted_sol_return"`
 	CompileRecovered    bool     `json:"compile_recovered"`
 	IsAntiHackNegative  bool     `json:"is_anti_hack_negative"`
+	MaskSample          bool     `json:"mask_sample,omitempty"`
+	MaskReason          string   `json:"mask_reason,omitempty"`
 	TemplateHash        string   `json:"template_hash"`
 	DifficultyBucket    string   `json:"difficulty_bucket"`
 	FailClass           string   `json:"fail_class,omitempty"`
@@ -174,6 +217,7 @@ type QualityAudit struct {
 	PositiveCount       int              `json:"positive_count"`
 	NegativeCount       int              `json:"negative_count"`
 	AntiHackNegatives   int              `json:"anti_hack_negatives"`
+	MaskedCount         int              `json:"masked_count"`
 	RegradedCount       int              `json:"regraded_count"`
 	ChainCount          int              `json:"chain_count"`
 	CompileRecoveries   int              `json:"compile_recoveries"`
@@ -209,6 +253,8 @@ type DataSampleV2 struct {
 	DiscountedSOLReturn float64  `json:"discounted_sol_return"`
 	CompileRecovered    bool     `json:"compile_recovered,omitempty"`
 	IsAntiHackNegative  bool     `json:"is_anti_hack_negative"`
+	MaskSample          bool     `json:"mask_sample,omitempty"`
+	MaskReason          string   `json:"mask_reason,omitempty"`
 	DifficultyBucket    string   `json:"difficulty_bucket"`
 	FailClass           string   `json:"fail_class,omitempty"`
 	Cases               []string `json:"cases,omitempty"`

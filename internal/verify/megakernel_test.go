@@ -1,0 +1,103 @@
+package verify
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestMegakernelScheduleAndStageTraceIPC(t *testing.T) {
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	layer0 := uint32(0)
+	graph := TaskGraphSpec{
+		Workers: 2,
+		Tasks: []TaskNode{
+			{ID: 0, Opcode: 1, Layer: &layer0, NominalBytes: 4_000_000},
+			{ID: 1, Opcode: 2, Layer: &layer0, NominalBytes: 1_000_000},
+			{ID: 2, Opcode: 3, Layer: &layer0, NominalBytes: 2_000_000, Parents: []int{0}},
+			{ID: 3, Opcode: 3, Layer: &layer0, NominalBytes: 2_000_000, Parents: []int{1}},
+		},
+	}
+
+	// 1. Cross-worker deadlock cycle witness.
+	bw := 1000.0
+	bad, err := c.ValidateSchedule(graph, [][]int{{2, 1}, {3, 0}}, &bw)
+	if err != nil {
+		t.Fatalf("ValidateSchedule: %v", err)
+	}
+	if bad.Valid || !strings.Contains(bad.CycleWitness, "DAG + FIFO cycle") {
+		t.Fatalf("expected DAG+FIFO cycle witness, got %+v", bad)
+	}
+
+	// 2. Deduplicated cost-grid search & rebasing.
+	grid, err := c.PlanScheduleGrid(graph, [][]int{{0, 1}, {2, 3}}, CostTableSpec{
+		Base: "bytes",
+		Global: map[string][]float64{
+			"2": {1.0, 4.0},
+			"3": {1.0, 1.0}, // intentional duplicate multiplier to verify dedup
+		},
+	}, &bw)
+	if err != nil {
+		t.Fatalf("PlanScheduleGrid: %v", err)
+	}
+	if grid.DuplicatesSkipped < 2 || grid.UniquePlans < 1 {
+		t.Fatalf("expected duplicate queue collapse, got %+v", grid)
+	}
+
+	splitGraph := TaskGraphSpec{
+		Workers: 2,
+		Tasks: []TaskNode{
+			{ID: 0, Opcode: 1, Layer: &layer0, NominalBytes: 2_000_000},
+			{ID: 1, Opcode: 1, Layer: &layer0, NominalBytes: 2_000_000},
+		},
+	}
+	rebased, err := c.RebaseScheduleCosts(graph, ScalarCostTable{
+		Base:   "unit",
+		Global: map[string]float64{"1": 6.0},
+	}, splitGraph)
+	if err != nil {
+		t.Fatalf("RebaseScheduleCosts: %v", err)
+	}
+	if got := rebased.Global["1"]; got < 2.99 || got > 3.01 {
+		t.Fatalf("expected rebased cost ~3.0 after 2x byte split, got %v", got)
+	}
+
+	// 3. Causal clock-offset envelope & stall localization.
+	hwStart := uint64(1_002_000)
+	hwEnd := uint64(1_106_000)
+	span := uint64(100_000)
+	disp0 := uint64(30_000)
+	sig0 := uint64(70_000)
+	wb1 := uint64(20_000)
+	wr1 := uint64(71_000)
+	sig1 := uint64(96_000)
+	pg := uint32(0)
+	aligned, err := c.AlignStageTrace(StageTraceAlignRequest{
+		OriginGlobaltimerNs: 1_000_000,
+		SoftwareSpanNs:      &span,
+		HWStartNs:           &hwStart,
+		HWEndNs:             &hwEnd,
+		PMSamples: []PMSampleInput{
+			{TimestampNs: 1_015_000, DRAMReadBytes: 20_000_000},
+			{TimestampNs: 1_055_000, DRAMReadBytes: 500_000},
+			{TimestampNs: 1_090_000, DRAMReadBytes: 20_000_000},
+		},
+		Events: []StageTraceEvent{
+			{TaskID: 0, WorkerID: 0, QueueIndex: 0, Opcode: 1, ControllerDispatchNs: &disp0, SignalPublishNs: &sig0, PhysicalPage: &pg, PageReleaseEndNs: &sig0},
+			{TaskID: 1, WorkerID: 1, QueueIndex: 0, Opcode: 2, DepWaitBeginNs: &wb1, DepReadyNs: &wr1, SignalPublishNs: &sig1, Parents: []int{0}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AlignStageTrace: %v", err)
+	}
+	if aligned.ClockHalfwidthUs == nil || *aligned.ClockHalfwidthUs != 2.0 {
+		t.Fatalf("expected clock_halfwidth_us=2.0, got %+v", aligned.ClockHalfwidthUs)
+	}
+	if len(aligned.TopBlockers) == 0 || aligned.TopBlockers[0].ProducerTaskID != 0 || aligned.TopBlockers[0].RecommendedGOSAxis != "S" {
+		t.Fatalf("unexpected top blockers: %+v", aligned.TopBlockers)
+	}
+}

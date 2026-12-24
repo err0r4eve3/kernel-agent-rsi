@@ -16,12 +16,19 @@ use crate::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
     MemoryLintConfig, PreflightPolicy,
 };
+use crate::megakernel::{
+    plan_schedule_grid, rebase_task_costs, selftest_megakernel, validate_task_schedule,
+    CostTableSpec, ScalarCostTable, TaskGraphSpec,
+};
 use crate::oracle::{
     attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit,
     selftest_ulp_bias, selftest_variant_zoo, signed_ulp_bias_check, stratified_ulp_bias_check,
     AttentionWorkloadSpec, OracleGateConfig, StratifiedUlpBiasInput, ZooVariant,
 };
-use crate::profiler::{analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest};
+use crate::profiler::{
+    align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
+    StageTraceAlignRequest,
+};
 use crate::uq::{
     calibrate_shape_stopper, fit_router, BettingEProcessMonitor, ConformalRiskCalibrator,
     ShapeEarlyStopper, ShapeRouter,
@@ -92,7 +99,8 @@ pub fn run_full_selftest() -> Value {
     let uq_ok = locked && unlocked;
     let profiler_ok = selftest_profiler();
     let ulp_bias_ok = selftest_ulp_bias();
-    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok && ulp_bias_ok;
+    let megakernel_ok = selftest_megakernel();
+    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok && ulp_bias_ok && megakernel_ok;
     json!({
         "schema": IPC_SCHEMA,
         "passed": passed,
@@ -101,6 +109,7 @@ pub fn run_full_selftest() -> Value {
         "uq_crc_floor_ok": uq_ok,
         "profiler_ok": profiler_ok,
         "ulp_bias_ok": ulp_bias_ok,
+        "megakernel_ok": megakernel_ok,
     })
 }
 
@@ -598,6 +607,59 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: ProfileAnalyzeRequest =
                 serde_json::from_value(payload).map_err(|e| e.to_string())?;
             let rep = analyze_profile(&inp)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "align_stage_trace" => {
+            let inp: StageTraceAlignRequest =
+                serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = align_stage_trace(&inp)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "validate_schedule" => {
+            #[derive(Deserialize)]
+            struct In {
+                graph: TaskGraphSpec,
+                queues: Vec<Vec<usize>>,
+                #[serde(default)]
+                bandwidth_gbps: Option<f64>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = validate_task_schedule(&inp.graph, &inp.queues, inp.bandwidth_gbps);
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "plan_schedule_grid" => {
+            #[derive(Deserialize)]
+            struct In {
+                graph: TaskGraphSpec,
+                #[serde(default)]
+                initial_queues: Option<Vec<Vec<usize>>>,
+                #[serde(default)]
+                cost_spec: CostTableSpec,
+                #[serde(default)]
+                bandwidth_gbps: Option<f64>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = plan_schedule_grid(
+                &inp.graph,
+                inp.initial_queues.as_deref(),
+                &inp.cost_spec,
+                inp.bandwidth_gbps,
+            )?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "rebase_schedule_costs" => {
+            #[derive(Deserialize)]
+            struct In {
+                old_graph: TaskGraphSpec,
+                old_table: ScalarCostTable,
+                new_graph: TaskGraphSpec,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let rep = rebase_task_costs(&inp.old_graph, &inp.old_table, &inp.new_graph)?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
 

@@ -45,6 +45,7 @@ type IngestReport struct {
 	ChainsLinked    int    `json:"chains_linked"`
 	CompileRecov    int    `json:"compile_recoveries"`
 	AntiHackCount   int    `json:"anti_hack_count"`
+	MaskedCount     int    `json:"masked_count"`
 	ClustersUpdated int    `json:"clusters_updated"`
 }
 
@@ -315,9 +316,15 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 			}
 		}
 		// Backward discounted SOL return: R_t = r_t + gamma * R_{t+1}.
+		// Masked steps (infra/stream faults, undecided noise, broken parent lineage) carry zero return
+		// and do not penalize or distort earlier valid steps in the same repair chain.
 		running := 0.0
 		for k := len(idxs) - 1; k >= 0; k-- {
 			idx := idxs[k]
+			if trajs[idx].MaskSample {
+				trajs[idx].DiscountedSOLReturn = 0.0
+				continue
+			}
 			r := immediateReward(trajs[idx].Verdict, trajs[idx].SOLDelta, trajs[idx].SpeedupPct)
 			running = r + gamma*running
 			trajs[idx].DiscountedSOLReturn = running
@@ -337,8 +344,31 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	copy(out, trajs)
 
 	antiHack := 0
+	maskedByID := make(map[string]bool, len(out))
+	maskReasonByID := make(map[string]string, len(out))
+	knownID := make(map[string]bool, len(out))
+	// Seed known parent IDs and mask states from previously ingested rows in this campaign.
+	if dbRows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, mask_sample, mask_reason FROM datarsi_trajectories WHERE campaign_id = ?`, opts.CampaignID); qerr == nil {
+		for dbRows.Next() {
+			var eid, mreason string
+			var msk int
+			if dbRows.Scan(&eid, &msk, &mreason) == nil {
+				knownID[eid] = true
+				if msk != 0 {
+					maskedByID[eid] = true
+					maskReasonByID[eid] = mreason
+				}
+			}
+		}
+		_ = dbRows.Close()
+	}
+	for i := range out {
+		knownID[out[i].EpisodeID] = true
+	}
+	explicitSOL := make([]bool, len(out))
 	for i := range out {
 		t := &out[i]
+		explicitSOL[i] = t.SOLScore != 0 || t.SOLDelta != 0
 		if t.CampaignID == "" {
 			t.CampaignID = opts.CampaignID
 		}
@@ -356,13 +386,56 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			t.OriginalVerdict = t.Verdict
 		}
 		t.OriginalVerdict = strings.ToUpper(strings.TrimSpace(t.OriginalVerdict))
-		t.IsAntiHackNegative = IsAntiHackVerdict(t.Verdict)
-		if t.IsAntiHackNegative {
-			antiHack++
+		brokenParent := isOrphanParentID(t.ParentID, knownID)
+		if !t.MaskSample {
+			m, reason := ClassifyMaskSample(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk, t.Regraded, brokenParent)
+			if brokenParent && reason == "broken_or_masked_parent_lineage" {
+				reason = "orphaned_missing_parent:" + t.ParentID
+			}
+			t.MaskSample, t.MaskReason = m, reason
 		}
-		if t.SOLScore == 0 && t.SOLDelta == 0 {
-			valid := !IsAntiHackVerdict(t.Verdict)
-			t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(t.SpeedupPct, opts.SOLFloorFactor, valid)
+		if t.MaskSample {
+			maskedByID[t.EpisodeID] = true
+			maskReasonByID[t.EpisodeID] = t.MaskReason
+		}
+	}
+
+	// Fixed-point transitive closure: propagate fail-closed lineage masking regardless of slice order
+	// whenever an ancestor failed with an infra/stream/void/lineage fault (undecided INCONCLUSIVE/NOISY
+	// timing steps keep intact source lineage and do not taint confirmed descendants).
+	for changed := true; changed; {
+		changed = false
+		for i := range out {
+			t := &out[i]
+			if t.MaskSample || isRootLikeParent(t.ParentID) {
+				continue
+			}
+			if maskedByID[t.ParentID] && isLineageBreakingMaskReason(maskReasonByID[t.ParentID]) {
+				t.MaskSample = true
+				t.MaskReason = "broken_or_masked_parent_lineage:" + t.ParentID
+				maskedByID[t.EpisodeID] = true
+				maskReasonByID[t.EpisodeID] = t.MaskReason
+				changed = true
+			}
+		}
+	}
+
+	maskedCnt := 0
+	for i := range out {
+		t := &out[i]
+		if t.MaskSample {
+			maskedCnt++
+			t.IsAntiHackNegative = false
+			t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(0, opts.SOLFloorFactor, false)
+		} else {
+			t.IsAntiHackNegative = IsAntiHackVerdict(t.Verdict)
+			if t.IsAntiHackNegative {
+				antiHack++
+			}
+			if !explicitSOL[i] {
+				valid := !IsAntiHackVerdict(t.Verdict)
+				t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(t.SpeedupPct, opts.SOLFloorFactor, valid)
+			}
 		}
 		if t.FailClass == "" {
 			fc, _ := ClassifyFailure(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk)
@@ -401,10 +474,10 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					episode_id, campaign_id, chain_id, turn_index, parent_id, family,
 					bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
 					regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
-					compile_recovered, is_anti_hack_negative, template_hash, difficulty_bucket,
+					compile_recovered, is_anti_hack_negative, mask_sample, mask_reason, template_hash, difficulty_bucket,
 					fail_class, cases_json, before_slice, after_slice, diff_hunk,
 					trace_excerpt, summary, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(episode_id) DO UPDATE SET
 					campaign_id = excluded.campaign_id,
 					chain_id = excluded.chain_id,
@@ -423,6 +496,8 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					discounted_sol_return = excluded.discounted_sol_return,
 					compile_recovered = excluded.compile_recovered,
 					is_anti_hack_negative = excluded.is_anti_hack_negative,
+					mask_sample = excluded.mask_sample,
+					mask_reason = excluded.mask_reason,
 					template_hash = excluded.template_hash,
 					difficulty_bucket = excluded.difficulty_bucket,
 					fail_class = excluded.fail_class,
@@ -435,7 +510,8 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 				t.EpisodeID, t.CampaignID, t.ChainID, t.TurnIndex, t.ParentID, t.Family,
 				t.BottleneckTag, t.ArchTag, t.OracleVersion, t.Verdict, t.OriginalVerdict,
 				boolToInt(t.Regraded), t.SOLScore, t.SOLDelta, t.SpeedupPct, t.DiscountedSOLReturn,
-				boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative), t.TemplateHash, t.DifficultyBucket,
+				boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative), boolToInt(t.MaskSample), t.MaskReason,
+				t.TemplateHash, t.DifficultyBucket,
 				t.FailClass, string(casesJSON), t.BeforeSlice, t.AfterSlice, t.DiffHunk,
 				t.TraceExcerpt, t.Summary, t.CreatedAt,
 			)
@@ -456,6 +532,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		ChainsLinked:    chainsLinked,
 		CompileRecov:    compileRecov,
 		AntiHackCount:   antiHack,
+		MaskedCount:     maskedCnt,
 		ClustersUpdated: clustersUpdated,
 	}, nil
 }

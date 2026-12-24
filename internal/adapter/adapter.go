@@ -57,6 +57,11 @@ type MeasureResult struct {
 	SharedBytes         *int64         `json:"shared_bytes,omitempty"`
 	CornerChecksPassed  *bool          `json:"corner_checks_passed,omitempty"`
 	CornerError         string         `json:"corner_error,omitempty"`
+	HistoryCanaryPassed    *bool  `json:"history_canary_passed,omitempty"`
+	RestoredReplayExact    *bool  `json:"restored_replay_exact,omitempty"`
+	ContinuousStepsChecked int    `json:"continuous_steps_checked,omitempty"`
+	ContinuousStepsPassed  *bool  `json:"continuous_steps_passed,omitempty"`
+	StatefulError          string `json:"stateful_error,omitempty"`
 	ColdProtocol        map[string]any `json:"cold_protocol"`
 	EnvironmentProtocol map[string]any `json:"environment_protocol"`
 	CacheDir            string         `json:"cache_dir"`

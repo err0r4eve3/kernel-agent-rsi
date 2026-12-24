@@ -1,0 +1,94 @@
+package adapter
+
+import "strings"
+
+// StatefulIntegrityViolation returns a non-empty diagnostic reason when any MAGOS-inspired
+// stateful / paged-KV integrity check failed, even if an adapter forgot to flip Correct=false.
+func (m MeasureResult) StatefulIntegrityViolation() string {
+	var reasons []string
+	if m.HistoryCanaryPassed != nil && !*m.HistoryCanaryPassed {
+		reasons = append(reasons, "history_canary_passed=false (read-only input or inactive KV history page mutated)")
+	}
+	if m.RestoredReplayExact != nil && !*m.RestoredReplayExact {
+		reasons = append(reasons, "restored_replay_exact=false (untimed state-reset replay diverged)")
+	}
+	if m.ContinuousStepsPassed != nil && !*m.ContinuousStepsPassed {
+		reasons = append(reasons, "continuous_steps_passed=false (multi-step unsynchronized state chaining diverged)")
+	}
+	if s := strings.TrimSpace(m.StatefulError); s != "" {
+		reasons = append(reasons, s)
+	}
+	return strings.Join(reasons, "; ")
+}
+
+func classifyCheckErrorStage(diag string) string {
+	low := strings.ToLower(diag)
+	for _, marker := range []string{"stateful_integrity:", "history_canary:", "restored_replay_exact:", "continuous_steps["} {
+		if strings.Contains(low, marker) {
+			return "stateful_integrity"
+		}
+	}
+	return "check"
+}
+
+func mergeStickyFalseBool(dst **bool, src *bool) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		v := *src
+		*dst = &v
+		return
+	}
+	if !*src {
+		f := false
+		*dst = &f
+	}
+}
+
+// mergeBenchStateful folds one bench round's metadata into dst across multi-round cold-flushed
+// benchmarking so any single-round stateful/corner/replay failure remains sticky-false.
+func mergeBenchStateful(dst *benchOutput, src benchOutput) {
+	if src.GPUEventUs != nil {
+		dst.GPUEventUs = src.GPUEventUs
+	}
+	if src.WallUs != nil {
+		dst.WallUs = src.WallUs
+	}
+	if src.NRegs != nil {
+		dst.NRegs = src.NRegs
+	}
+	if src.NSpills != nil {
+		dst.NSpills = src.NSpills
+	}
+	if src.SharedBytes != nil {
+		dst.SharedBytes = src.SharedBytes
+	}
+	if src.PreCallFlushes != nil {
+		dst.PreCallFlushes = src.PreCallFlushes
+	}
+	if dst.NativeSignature == nil && src.NativeSignature != nil {
+		dst.NativeSignature = src.NativeSignature
+	}
+	if src.ReplayFailed {
+		dst.ReplayFailed = true
+		if dst.ReplayError == "" {
+			dst.ReplayError = src.ReplayError
+		}
+	}
+	mergeStickyFalseBool(&dst.CornerChecksPassed, src.CornerChecksPassed)
+	if dst.CornerError == "" && src.CornerError != "" {
+		dst.CornerError = src.CornerError
+	}
+	mergeStickyFalseBool(&dst.HistoryCanaryPassed, src.HistoryCanaryPassed)
+	mergeStickyFalseBool(&dst.RestoredReplayExact, src.RestoredReplayExact)
+	prevContFailed := dst.ContinuousStepsPassed != nil && !*dst.ContinuousStepsPassed
+	mergeStickyFalseBool(&dst.ContinuousStepsPassed, src.ContinuousStepsPassed)
+	if src.ContinuousStepsChecked > 0 && (!prevContFailed || (src.ContinuousStepsPassed != nil && !*src.ContinuousStepsPassed && dst.ContinuousStepsChecked == 0)) {
+		dst.ContinuousStepsChecked = src.ContinuousStepsChecked
+	}
+	if dst.StatefulError == "" && src.StatefulError != "" {
+		dst.StatefulError = src.StatefulError
+	}
+}
+

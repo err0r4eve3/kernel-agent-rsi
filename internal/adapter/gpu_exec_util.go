@@ -44,18 +44,23 @@ func expandArgs(tmpl []string, vars map[string]string) []string {
 }
 
 type benchOutput struct {
-	SamplesUs          []float64 `json:"samples_us"`
-	GPUEventUs         *float64  `json:"gpu_event_us,omitempty"`
-	WallUs             *float64  `json:"wall_us,omitempty"`
-	NRegs              *int      `json:"n_regs,omitempty"`
-	NSpills            *int      `json:"n_spills,omitempty"`
-	SharedBytes        *int64    `json:"shared_bytes,omitempty"`
-	CornerChecksPassed *bool     `json:"corner_checks_passed,omitempty"`
-	CornerError        string    `json:"corner_error,omitempty"`
-	PreCallFlushes     *int      `json:"pre_call_flushes,omitempty"`
-	NativeSignature    *string   `json:"native_signature,omitempty"`
-	ReplayFailed       bool      `json:"replay_failed,omitempty"`
-	ReplayError        string    `json:"replay_error,omitempty"`
+	SamplesUs              []float64 `json:"samples_us"`
+	GPUEventUs             *float64  `json:"gpu_event_us,omitempty"`
+	WallUs                 *float64  `json:"wall_us,omitempty"`
+	NRegs                  *int      `json:"n_regs,omitempty"`
+	NSpills                *int      `json:"n_spills,omitempty"`
+	SharedBytes            *int64    `json:"shared_bytes,omitempty"`
+	CornerChecksPassed     *bool     `json:"corner_checks_passed,omitempty"`
+	CornerError            string    `json:"corner_error,omitempty"`
+	HistoryCanaryPassed    *bool     `json:"history_canary_passed,omitempty"`
+	RestoredReplayExact    *bool     `json:"restored_replay_exact,omitempty"`
+	ContinuousStepsChecked int       `json:"continuous_steps_checked,omitempty"`
+	ContinuousStepsPassed  *bool     `json:"continuous_steps_passed,omitempty"`
+	StatefulError          string    `json:"stateful_error,omitempty"`
+	PreCallFlushes         *int      `json:"pre_call_flushes,omitempty"`
+	NativeSignature        *string   `json:"native_signature,omitempty"`
+	ReplayFailed           bool      `json:"replay_failed,omitempty"`
+	ReplayError            string    `json:"replay_error,omitempty"`
 }
 
 func formatCornerError(msg string) string {
@@ -92,6 +97,21 @@ func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 		if bo.CornerError != "" {
 			res.CornerError = bo.CornerError
 		}
+		if bo.HistoryCanaryPassed != nil {
+			res.HistoryCanaryPassed = bo.HistoryCanaryPassed
+		}
+		if bo.RestoredReplayExact != nil {
+			res.RestoredReplayExact = bo.RestoredReplayExact
+		}
+		if bo.ContinuousStepsChecked > 0 {
+			res.ContinuousStepsChecked = bo.ContinuousStepsChecked
+		}
+		if bo.ContinuousStepsPassed != nil {
+			res.ContinuousStepsPassed = bo.ContinuousStepsPassed
+		}
+		if bo.StatefulError != "" {
+			res.StatefulError = bo.StatefulError
+		}
 	}
 	if res.GPUEventUs == nil && res.MedianUs != nil {
 		v := *res.MedianUs
@@ -104,6 +124,15 @@ func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 		}
 		if res.CheckStderr == "" {
 			res.CheckStderr = formatCornerError(res.CornerError)
+		}
+	}
+	if sf := res.StatefulIntegrityViolation(); sf != "" {
+		res.Correct = false
+		if res.ErrorStage == "" || res.ErrorStage == "check" {
+			res.ErrorStage = "stateful_integrity"
+		}
+		if res.CheckStderr == "" {
+			res.CheckStderr = "stateful_integrity: " + sf
 		}
 	}
 }

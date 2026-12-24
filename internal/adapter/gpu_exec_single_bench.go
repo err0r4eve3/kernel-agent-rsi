@@ -79,12 +79,14 @@ func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput
 			r.replayError = parsed.ReplayError
 		}
 	}
-	r.lastBench = parsed
+	r.lastBench.SamplesUs = parsed.SamplesUs
+	mergeBenchStateful(&r.lastBench, parsed)
 	return parsed, nil
 }
 
 // benchFlushed alternates flush_cmd and a one-sample bench_cmd for cold timing.
 func (r *singleRun) benchFlushed() error {
+	r.lastBench = benchOutput{}
 	for i := 0; i < *r.samples; i++ {
 		_, fErr, err := r.runStep(r.spec.FlushCmd, r.vars)
 		if err != nil {

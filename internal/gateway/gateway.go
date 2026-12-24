@@ -406,13 +406,16 @@ func effectivePort(u *url.URL) string {
 	return "443"
 }
 
-// redactErr drops the request URL (which may carry query-string secrets) from client errors.
+// redactErr drops the request URL query/userinfo secrets from client errors.
 func redactErr(err error) string {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return ue.Op + ": " + ue.Err.Error()
+		if ue.Err != nil {
+			return ue.Op + ": " + RedactErrorString(ue.Err.Error())
+		}
+		return ue.Op
 	}
-	return err.Error()
+	return RedactErrorString(err.Error())
 }
 
 func singleJoiningSlash(a, b string) string {

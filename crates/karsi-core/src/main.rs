@@ -14,8 +14,11 @@ use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use karsi_core::lint::{
     lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
 };
+use karsi_core::megakernel::{validate_task_schedule, TaskGraphSpec};
 use karsi_core::oracle::{attention_roofline, byte_floor_check, roofline_check, AttentionWorkloadSpec};
-use karsi_core::profiler::{analyze_profile, ArchSpec, ProfileAnalyzeRequest};
+use karsi_core::profiler::{
+    align_stage_trace, analyze_profile, ArchSpec, ProfileAnalyzeRequest, StageTraceAlignRequest,
+};
 use karsi_core::uq::{BettingEProcessMonitor, ConformalRiskCalibrator};
 use karsi_core::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
@@ -145,6 +148,16 @@ enum Cmd {
     AttentionRoofline {
         workload_json: PathBuf,
         arch_spec_json: PathBuf,
+    },
+    /// Validate DAG + worker FIFO schedule coverage and deadlock freedom (with optional bandwidth idle model).
+    ScheduleCheck {
+        schedule_json: PathBuf,
+        #[arg(long)]
+        bandwidth_gbps: Option<f64>,
+    },
+    /// Align software stage/role timestamps with single-pass hardware PM bandwidth samples.
+    AlignTrace {
+        trace_json: PathBuf,
     },
     /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
     Ipc,
@@ -380,6 +393,34 @@ fn run() -> Result<u8, String> {
             let rep = attention_roofline(&w, &a)?;
             print_json(&rep)?;
             Ok(if rep.byte_floor.suspicious { 2 } else { 0 })
+        }
+        Cmd::ScheduleCheck {
+            schedule_json,
+            bandwidth_gbps,
+        } => {
+            #[derive(serde::Deserialize)]
+            struct In {
+                graph: TaskGraphSpec,
+                queues: Vec<Vec<usize>>,
+                #[serde(default)]
+                bandwidth_gbps: Option<f64>,
+            }
+            let inp: In =
+                serde_json::from_str(&read_text(&schedule_json)?).map_err(|e| e.to_string())?;
+            let rep = validate_task_schedule(
+                &inp.graph,
+                &inp.queues,
+                bandwidth_gbps.or(inp.bandwidth_gbps),
+            );
+            print_json(&rep)?;
+            Ok(if rep.valid { 0 } else { 1 })
+        }
+        Cmd::AlignTrace { trace_json } => {
+            let req: StageTraceAlignRequest =
+                serde_json::from_str(&read_text(&trace_json)?).map_err(|e| e.to_string())?;
+            let rep = align_stage_trace(&req)?;
+            print_json(&rep)?;
+            Ok(0)
         }
         Cmd::Ipc => {
             let stdin = io::stdin();

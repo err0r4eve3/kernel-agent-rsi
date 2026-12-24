@@ -213,6 +213,20 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 		return verify.ProfileAnalysisReport{}, err
 	}
 
+	if strings.TrimSpace(cfg.StageTracePath) != "" {
+		stRep, stErr := LoadAndAlignStageTrace(cfg.Verifier, cfg.StageTracePath)
+		if stErr != nil {
+			return verify.ProfileAnalysisReport{}, stErr
+		}
+		rep.StageTrace = stRep
+		if len(rep.Kernels) > 0 && len(stRep.TopBlockers) > 0 {
+			rep.Kernels[0].RecommendedLevers = dedupStrings(append(
+				rep.Kernels[0].RecommendedLevers,
+				formatStageTraceLever(stRep.TopBlockers[0]),
+			))
+		}
+	}
+
 	if cfg.MemoryStore != nil {
 		id := cfg.EpisodeID
 		if id == "" {

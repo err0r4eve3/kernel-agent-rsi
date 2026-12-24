@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -205,12 +206,47 @@ func wrapToolResultWithHints(data any, isError bool, hints []string) map[string]
 	}
 }
 
+func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(argsRaw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("tool %s arguments must be a JSON object: %w", name, err)
+	}
+	for _, d := range s.toolDefs() {
+		dName, _ := d["name"].(string)
+		if dName != name {
+			continue
+		}
+		schema, ok := d["inputSchema"].(map[string]any)
+		if !ok {
+			return nil
+		}
+		props, ok := schema["properties"].(map[string]any)
+		if !ok {
+			return nil
+		}
+		for k := range obj {
+			if _, declared := props[k]; !declared {
+				return fmt.Errorf("unknown argument %q for tool %s (not declared in inputSchema)", k, name)
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	if s.NoFinish && name == "campaign_finish" {
 		return wrapToolResult(map[string]any{"error": "the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session"}, true)
 	}
 	if !s.offers(name) {
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name)}, true)
+	}
+	if err := s.validateToolArgs(name, argsRaw); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	if reg := s.campaignRegistry(); reg.Has(name) {
 		res := reg.Dispatch(context.Background(), name, argsRaw)

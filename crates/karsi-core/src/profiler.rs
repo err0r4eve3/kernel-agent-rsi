@@ -717,7 +717,7 @@ pub fn selftest_profiler() -> bool {
     match analyze_profile(&req) {
         Ok(rep) => {
             let k = &rep.kernels[0];
-            rep.coverage.overall == "complete"
+            let base_ok = rep.coverage.overall == "complete"
                 && k.occupancy.limiting_factor == "shared_mem"
                 && k.occupancy.resident_ctas_per_cu == Some(2)
                 && k.occupancy.resident_threads_per_cu == Some(256)
@@ -725,7 +725,510 @@ pub fn selftest_profiler() -> bool {
                 && rep
                     .warnings
                     .iter()
-                    .any(|w| w.contains("mcprofiler_fixed_window_total_cycles"))
+                    .any(|w| w.contains("mcprofiler_fixed_window_total_cycles"));
+            base_ok && selftest_stage_trace_alignment()
+        }
+        Err(_) => false,
+    }
+}
+
+// --- MAGOS-inspired causal clock-offset envelope & warp/stage trace alignment ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PMSampleInput {
+    pub timestamp_ns: u64,
+    #[serde(default)]
+    pub dram_read_bytes: f64,
+    #[serde(default)]
+    pub dram_write_bytes: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageTraceEvent {
+    pub task_id: usize,
+    #[serde(default)]
+    pub worker_id: usize,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub opcode: u32,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub dep_wait_begin_ns: Option<u64>,
+    #[serde(default)]
+    pub dep_ready_ns: Option<u64>,
+    #[serde(default)]
+    pub controller_dispatch_ns: Option<u64>,
+    #[serde(default)]
+    pub signal_publish_ns: Option<u64>,
+    #[serde(default)]
+    pub parents: Vec<usize>,
+    #[serde(default)]
+    pub physical_page: Option<u32>,
+    #[serde(default)]
+    pub page_wait_begin_ns: Option<u64>,
+    #[serde(default)]
+    pub page_ready_ns: Option<u64>,
+    #[serde(default)]
+    pub page_release_end_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageTraceAlignRequest {
+    pub origin_globaltimer_ns: u64,
+    #[serde(default)]
+    pub software_span_ns: Option<u64>,
+    #[serde(default)]
+    pub hw_start_ns: Option<u64>,
+    #[serde(default)]
+    pub hw_end_ns: Option<u64>,
+    #[serde(default = "default_replay_passes")]
+    pub replay_passes: u32,
+    #[serde(default)]
+    pub dropped_samples: u64,
+    #[serde(default)]
+    pub pm_samples: Vec<PMSampleInput>,
+    #[serde(default)]
+    pub events: Vec<StageTraceEvent>,
+    #[serde(default)]
+    pub window_us: Option<[f64; 2]>,
+}
+
+fn default_replay_passes() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlignedPMSample {
+    pub index: usize,
+    pub software_center_us: f64,
+    pub support_us: [f64; 2],
+    pub bandwidth_gbps: f64,
+    pub boundary_crossing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributedBlocker {
+    pub producer_task_id: usize,
+    pub opcode: u32,
+    pub waiter_overlap_us: f64,
+    pub waiter_count: usize,
+    pub inputs_ready_before_dispatch_us: f64,
+    pub recommended_gos_axis: String, // "S" | "O" | "G"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageHandoffWait {
+    pub task_id: usize,
+    pub worker_id: usize,
+    pub physical_page: u32,
+    pub previous_owner_task_id: Option<usize>,
+    pub wait_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageTraceAlignReport {
+    pub span_us: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_offset_bounds_ns: Option<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_halfwidth_us: Option<f64>,
+    pub target_window_us: [f64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_bandwidth_sample: Option<AlignedPMSample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aligned_pm_samples: Vec<AlignedPMSample>,
+    pub top_blockers: Vec<AttributedBlocker>,
+    pub wait_chain: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_page_waits: Vec<PageHandoffWait>,
+}
+
+/// Align software `globaltimer()` stage/role events with single-pass hardware PM bandwidth samples
+/// via causal kernel-span bounds, and walk `unique_latest` producer wait chains (MAGOS §4.3).
+pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlignReport, String> {
+    if req.replay_passes > 1 {
+        return Err(format!(
+            "PM alignment requires single-pass collection (replay_passes=1), got {}",
+            req.replay_passes
+        ));
+    }
+    if req.dropped_samples > 0 {
+        return Err(format!(
+            "PM alignment rejected capture with {} dropped samples",
+            req.dropped_samples
+        ));
+    }
+    if req.events.is_empty() {
+        return Err("stage trace events must not be empty".into());
+    }
+
+    let mut max_ev_ns = 0u64;
+    for ev in &req.events {
+        for ts in [
+            ev.dep_wait_begin_ns,
+            ev.dep_ready_ns,
+            ev.controller_dispatch_ns,
+            ev.signal_publish_ns,
+            ev.page_wait_begin_ns,
+            ev.page_ready_ns,
+            ev.page_release_end_ns,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if ts > max_ev_ns {
+                max_ev_ns = ts;
+            }
+        }
+    }
+    let span_ns = req.software_span_ns.unwrap_or(max_ev_ns);
+    if span_ns == 0 {
+        return Err("software trace span must be > 0 ns".into());
+    }
+    let span_us = (span_ns as f64) / 1000.0;
+
+    let mut clock_bounds_ns: Option<[i64; 2]> = None;
+    let mut halfwidth_us: Option<f64> = None;
+    let mut aligned_pm = Vec::new();
+    let mut min_pm: Option<AlignedPMSample> = None;
+
+    if let (Some(hw_start), Some(hw_end)) = (req.hw_start_ns, req.hw_end_ns) {
+        if hw_end < hw_start {
+            return Err(format!("hw_end_ns ({hw_end}) < hw_start_ns ({hw_start})"));
+        }
+        let hw_dur = hw_end - hw_start;
+        if hw_dur < span_ns {
+            return Err(format!(
+                "causal clock violation: hardware kernel duration ({hw_dur} ns) < software CTA span ({span_ns} ns)"
+            ));
+        }
+        let low = (hw_start as i128) - (req.origin_globaltimer_ns as i128);
+        let high = (hw_end as i128) - (req.origin_globaltimer_ns as i128) - (span_ns as i128);
+        let low_i64 = low.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let high_i64 = high.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let hw_us = ((high_i64 - low_i64) as f64) / 2000.0;
+        clock_bounds_ns = Some([low_i64, high_i64]);
+        halfwidth_us = Some(hw_us);
+
+        if req.pm_samples.len() >= 2 {
+            let mut sorted = req.pm_samples.clone();
+            sorted.sort_by_key(|s| s.timestamp_ns);
+            let m = sorted.len();
+            for i in 0..m {
+                let left_ts = if i == 0 {
+                    hw_start.min(sorted[0].timestamp_ns)
+                } else {
+                    (sorted[i - 1].timestamp_ns + sorted[i].timestamp_ns) / 2
+                };
+                let right_ts = if i + 1 == m {
+                    hw_end.max(sorted[i].timestamp_ns)
+                } else {
+                    (sorted[i].timestamp_ns + sorted[i + 1].timestamp_ns) / 2
+                };
+                let dt_ns = right_ts.saturating_sub(left_ts);
+                if dt_ns == 0 {
+                    continue;
+                }
+                let bytes = (sorted[i].dram_read_bytes + sorted[i].dram_write_bytes).max(0.0);
+                // bytes / ns == GB/s (1e9 B/s).
+                let bw_gbps = bytes / (dt_ns as f64);
+                let kernel_center_us = (sorted[i].timestamp_ns.saturating_sub(hw_start) as f64) / 1000.0;
+                let kernel_left_us = (left_ts.saturating_sub(hw_start) as f64) / 1000.0;
+                let kernel_right_us = (right_ts.saturating_sub(hw_start) as f64) / 1000.0;
+
+                // Causal support interval in software clock coordinates (MAGOS nsight.py:align_action):
+                // t_sw = t_hw - origin - delta, with delta in [low, high] = [hw_start - origin, hw_start - origin + 2*halfwidth].
+                // Thus kernel-relative t_k = t_hw - hw_start maps to [t_k - 2*hw_us, t_k], centered at t_k - hw_us.
+                let sw_center = kernel_center_us - hw_us;
+                let sup_start = kernel_left_us - 2.0 * hw_us;
+                let sup_end = kernel_right_us;
+                let boundary = sup_start < 0.0 || sup_end > span_us;
+
+                let sample = AlignedPMSample {
+                    index: i,
+                    software_center_us: sw_center,
+                    support_us: [sup_start.max(0.0), sup_end.min(span_us)],
+                    bandwidth_gbps: bw_gbps,
+                    boundary_crossing: boundary,
+                };
+                if !boundary {
+                    let take = match &min_pm {
+                        None => true,
+                        Some(cur) => sample.bandwidth_gbps < cur.bandwidth_gbps,
+                    };
+                    if take {
+                        min_pm = Some(sample.clone());
+                    }
+                }
+                aligned_pm.push(sample);
+            }
+        }
+    }
+
+    let target_win = if let Some(w) = req.window_us {
+        if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+            return Err("window_us must be finite with start < end".into());
+        }
+        w
+    } else if let Some(ref mp) = min_pm {
+        mp.support_us
+    } else {
+        [0.0, span_us]
+    };
+
+    // Index events by task_id for unique_latest attribution.
+    let mut by_task: BTreeMap<usize, &StageTraceEvent> = BTreeMap::new();
+    for ev in &req.events {
+        by_task.insert(ev.task_id, ev);
+    }
+
+    // Determine unique_latest blocking producer for each task with observed wait.
+    let mut unique_blocker: BTreeMap<usize, (usize, u64)> = BTreeMap::new(); // task_id -> (producer_id, signal_ns)
+    let mut blocker_accum: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
+
+    for ev in &req.events {
+        let (Some(w_begin_ns), Some(w_ready_ns)) = (ev.dep_wait_begin_ns, ev.dep_ready_ns) else {
+            continue;
+        };
+        if w_ready_ns <= w_begin_ns || ev.parents.is_empty() {
+            continue;
+        }
+        let mut all_observed = true;
+        let mut latest_ns = 0u64;
+        let mut latest_pid = 0usize;
+        let mut tied = false;
+
+        for (idx, &pid) in ev.parents.iter().enumerate() {
+            let Some(pev) = by_task.get(&pid) else {
+                all_observed = false;
+                break;
+            };
+            let Some(sig_ns) = pev.signal_publish_ns else {
+                all_observed = false;
+                break;
+            };
+            if idx == 0 || sig_ns > latest_ns {
+                latest_ns = sig_ns;
+                latest_pid = pid;
+                tied = false;
+            } else if sig_ns == latest_ns && pid != latest_pid {
+                tied = true;
+            }
+        }
+        if !all_observed || tied || latest_ns < w_begin_ns || latest_ns > w_ready_ns {
+            continue;
+        }
+        unique_blocker.insert(ev.task_id, (latest_pid, latest_ns));
+
+        let ov_start = ((w_begin_ns as f64) / 1000.0).max(target_win[0]);
+        let ov_end = ((latest_ns as f64) / 1000.0).min(target_win[1]);
+        if ov_end > ov_start {
+            let entry = blocker_accum.entry(latest_pid).or_insert((0.0, 0));
+            entry.0 += ov_end - ov_start;
+            entry.1 += 1;
+        }
+    }
+
+    let mut top_blockers: Vec<AttributedBlocker> = blocker_accum
+        .into_iter()
+        .map(|(pid, (wait_us, cnt))| {
+            let (opcode, slack_us, axis) = if let Some(pev) = by_task.get(&pid) {
+                let latest_in_ns = pev
+                    .parents
+                    .iter()
+                    .filter_map(|p| by_task.get(p).and_then(|x| x.signal_publish_ns))
+                    .max()
+                    .unwrap_or(0);
+                let disp_ns = pev
+                    .controller_dispatch_ns
+                    .or(pev.dep_wait_begin_ns)
+                    .unwrap_or(0);
+                let slack = if disp_ns > latest_in_ns {
+                    ((disp_ns - latest_in_ns) as f64) / 1000.0
+                } else {
+                    0.0
+                };
+                // Recommend GOS axis from causal timing slack (MAGOS §3.2):
+                // Large queue dispatch slack -> "S" (hoist/migrate in FIFO);
+                // Otherwise if producer has multiple consumers waiting on full tile -> "G"/"O".
+                let ax = if slack > 1.0 {
+                    "S"
+                } else if cnt >= 2 {
+                    "G"
+                } else {
+                    "O"
+                };
+                (pev.opcode, slack, ax.to_string())
+            } else {
+                (0, 0.0, "O".to_string())
+            };
+            AttributedBlocker {
+                producer_task_id: pid,
+                opcode,
+                waiter_overlap_us: wait_us,
+                waiter_count: cnt,
+                inputs_ready_before_dispatch_us: slack_us,
+                recommended_gos_axis: axis,
+            }
+        })
+        .collect();
+    top_blockers.sort_by(|a, b| {
+        b.waiter_overlap_us
+            .partial_cmp(&a.waiter_overlap_us)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.producer_task_id.cmp(&b.producer_task_id))
+    });
+    top_blockers.truncate(8);
+
+    // Walk backward wait chain starting from the heaviest waiter of the top blocking producer.
+    let mut wait_chain = Vec::new();
+    if let Some(top_prod) = top_blockers.first().map(|b| b.producer_task_id) {
+        let start_waiter = req
+            .events
+            .iter()
+            .filter(|ev| unique_blocker.get(&ev.task_id).map(|x| x.0) == Some(top_prod))
+            .max_by_key(|ev| {
+                ev.dep_ready_ns
+                    .unwrap_or(0)
+                    .saturating_sub(ev.dep_wait_begin_ns.unwrap_or(0))
+            })
+            .map(|ev| ev.task_id);
+        if let Some(mut cur) = start_waiter {
+            let mut visited = BTreeSet::new();
+            while visited.insert(cur) {
+                wait_chain.push(cur);
+                if let Some(&(prod, _)) = unique_blocker.get(&cur) {
+                    cur = prod;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Physical shared-page handoff waits on the same (worker_id, physical_page) ordered by queue_index.
+    let mut by_worker_page: BTreeMap<(usize, u32), Vec<&StageTraceEvent>> = BTreeMap::new();
+    for ev in &req.events {
+        if let Some(pg) = ev.physical_page {
+            by_worker_page
+                .entry((ev.worker_id, pg))
+                .or_default()
+                .push(ev);
+        }
+    }
+    let mut page_waits = Vec::new();
+    for ((wid, pg), mut list) in by_worker_page {
+        list.sort_by_key(|ev| ev.queue_index);
+        for idx in 0..list.len() {
+            let ev = list[idx];
+            let (Some(wb), Some(wr)) = (ev.page_wait_begin_ns, ev.page_ready_ns) else {
+                continue;
+            };
+            if wr <= wb {
+                continue;
+            }
+            let ov_s = ((wb as f64) / 1000.0).max(target_win[0]);
+            let ov_e = ((wr as f64) / 1000.0).min(target_win[1]);
+            if ov_e <= ov_s {
+                continue;
+            }
+            let prev_owner = if idx > 0 {
+                Some(list[idx - 1].task_id)
+            } else {
+                None
+            };
+            page_waits.push(PageHandoffWait {
+                task_id: ev.task_id,
+                worker_id: wid,
+                physical_page: pg,
+                previous_owner_task_id: prev_owner,
+                wait_us: ((wr - wb) as f64) / 1000.0,
+            });
+        }
+    }
+    page_waits.sort_by(|a, b| {
+        b.wait_us
+            .partial_cmp(&a.wait_us)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    page_waits.truncate(5);
+
+    Ok(StageTraceAlignReport {
+        span_us,
+        clock_offset_bounds_ns: clock_bounds_ns,
+        clock_halfwidth_us: halfwidth_us,
+        target_window_us: target_win,
+        minimum_bandwidth_sample: min_pm,
+        aligned_pm_samples: aligned_pm,
+        top_blockers,
+        wait_chain,
+        top_page_waits: page_waits,
+    })
+}
+
+fn selftest_stage_trace_alignment() -> bool {
+    let req = StageTraceAlignRequest {
+        origin_globaltimer_ns: 1_000_000,
+        software_span_ns: Some(100_000), // 100 us
+        hw_start_ns: Some(1_002_000),
+        hw_end_ns: Some(1_106_000), // 104 us -> halfwidth = 2.0 us
+        replay_passes: 1,
+        dropped_samples: 0,
+        pm_samples: vec![
+            PMSampleInput { timestamp_ns: 1_015_000, dram_read_bytes: 20_000_000.0, dram_write_bytes: 0.0 },
+            PMSampleInput { timestamp_ns: 1_055_000, dram_read_bytes: 1_000_000.0, dram_write_bytes: 0.0 }, // dip!
+            PMSampleInput { timestamp_ns: 1_090_000, dram_read_bytes: 20_000_000.0, dram_write_bytes: 0.0 },
+        ],
+        events: vec![
+            StageTraceEvent {
+                task_id: 10,
+                worker_id: 0,
+                queue_index: 0,
+                opcode: 1,
+                role: "storer".into(),
+                stage: "up_proj".into(),
+                dep_wait_begin_ns: None,
+                dep_ready_ns: None,
+                controller_dispatch_ns: Some(25_000), // 25 us queue delay before dispatch -> axis "S"
+                signal_publish_ns: Some(65_000),
+                parents: vec![],
+                physical_page: Some(0),
+                page_wait_begin_ns: None,
+                page_ready_ns: None,
+                page_release_end_ns: Some(65_000),
+            },
+            StageTraceEvent {
+                task_id: 20,
+                worker_id: 1,
+                queue_index: 0,
+                opcode: 2,
+                role: "dependent_loader".into(),
+                stage: "down_proj".into(),
+                dep_wait_begin_ns: Some(20_000),
+                dep_ready_ns: Some(66_000),
+                controller_dispatch_ns: Some(18_000),
+                signal_publish_ns: Some(95_000),
+                parents: vec![10],
+                physical_page: None,
+                page_wait_begin_ns: None,
+                page_ready_ns: None,
+                page_release_end_ns: None,
+            },
+        ],
+        window_us: None,
+    };
+    match align_stage_trace(&req) {
+        Ok(rep) => {
+            rep.clock_halfwidth_us == Some(2.0)
+                && rep.minimum_bandwidth_sample.as_ref().map(|s| s.index) == Some(1)
+                && rep.top_blockers.first().map(|b| b.producer_task_id) == Some(10)
+                && rep.top_blockers.first().map(|b| b.recommended_gos_axis.as_str()) == Some("S")
+                && rep.wait_chain == vec![20, 10]
         }
         Err(_) => false,
     }

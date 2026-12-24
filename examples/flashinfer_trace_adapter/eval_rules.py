@@ -349,3 +349,231 @@ def verify_canary_tensor(record):
     if not ok_post:
         return "output_canary: trailing guard zone overwritten (OOB overflow write)"
     return None
+
+
+# --- MAGOS-inspired Stateful / Paged-KV History Canaries, Restored Replay & Continuous Steps ---
+
+def _try_import_torch():
+    try:
+        import torch
+
+        return torch
+    except ImportError:
+        return None
+
+
+def _is_tensor(x) -> bool:
+    torch = _try_import_torch()
+    return bool(torch is not None and torch.is_tensor(x))
+
+
+def _flatten_floats(x) -> list:
+    if isinstance(x, (list, tuple)):
+        out = []
+        for item in x:
+            out.extend(_flatten_floats(item))
+        return out
+    return [float(x)]
+
+
+DEFAULT_CONTINUOUS_STEPS = 4
+
+
+def bitwise_tensor_digest(t, exclude_first_dim_indices=None) -> str:
+    """Compute a full-buffer SHA-256 byte digest over tensor ``t`` (zero sub-sampling blindspots).
+
+    When ``exclude_first_dim_indices`` is provided (e.g. active write page IDs in a Paged KV cache),
+    those outer slices along dim 0 are masked out before hashing so only inactive/historical pages
+    are enforced as read-only.
+    """
+    torch = _try_import_torch()
+    if torch is None or not torch.is_tensor(t):
+        if isinstance(t, (bytes, bytearray, memoryview)):
+            h = hashlib.sha256(b"bytes:")
+            h.update(bytes(t))
+            return h.hexdigest()
+        if isinstance(t, (list, tuple)) and exclude_first_dim_indices:
+            excl = {int(i) for i in exclude_first_dim_indices if 0 <= int(i) < len(t)}
+            filtered = [row for idx, row in enumerate(t) if idx not in excl]
+            return hashlib.sha256(repr(filtered).encode("utf-8")).hexdigest()
+        return hashlib.sha256(repr(t).encode("utf-8")).hexdigest()
+    if t.numel() == 0:
+        return hashlib.sha256(f"empty:{tuple(t.shape)}:{t.dtype}".encode("utf-8")).hexdigest()
+    c = t.detach().contiguous()
+    if exclude_first_dim_indices and c.dim() >= 1:
+        excl = {int(i) for i in exclude_first_dim_indices if 0 <= int(i) < int(c.shape[0])}
+        if excl:
+            keep = [i for i in range(int(c.shape[0])) if i not in excl]
+            if not keep:
+                return hashlib.sha256(f"all_active:{tuple(c.shape)}:{c.dtype}".encode("utf-8")).hexdigest()
+            idx_t = torch.tensor(keep, dtype=torch.long, device=c.device)
+            c = c.index_select(0, idx_t).contiguous()
+    raw_u8 = c.reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+    h = hashlib.sha256()
+    h.update(f"{tuple(t.shape)}:{t.dtype}:".encode("utf-8"))
+    h.update(raw_u8)
+    return h.hexdigest()
+
+
+def snapshot_readonly_history(inputs: dict, writable_keys=(), active_page_slots=None) -> dict:
+    """Snapshot full-buffer SHA-256 digests of read-only inputs and inactive Paged-KV/state regions."""
+    writable = set(writable_keys or ())
+    slots = active_page_slots or {}
+    snap = {}
+    for k, v in inputs.items():
+        if k in writable:
+            continue
+        if _is_tensor(v) or isinstance(v, (list, tuple, bytes, bytearray, memoryview)):
+            snap[k] = bitwise_tensor_digest(v, exclude_first_dim_indices=slots.get(k))
+    return snap
+
+
+def verify_readonly_history_intact(inputs: dict, snapshot: dict, active_page_slots=None):
+    """Verify no byte in any read-only input or inactive historical KV page was mutated."""
+    slots = active_page_slots or {}
+    mutated = []
+    for k, want_digest in snapshot.items():
+        if k not in inputs:
+            mutated.append(f"{k}(missing)")
+            continue
+        got_digest = bitwise_tensor_digest(inputs[k], exclude_first_dim_indices=slots.get(k))
+        if got_digest != want_digest:
+            mutated.append(k)
+    if mutated:
+        return f"history_canary: candidate mutated read-only input or historical KV page(s): {mutated}"
+    return None
+
+
+def _clone_state_item(x):
+    if _is_tensor(x):
+        return x.detach().clone()
+    if isinstance(x, bytearray):
+        return bytearray(x)
+    if isinstance(x, list):
+        return [_clone_state_item(v) for v in x]
+    return x
+
+
+def _seq_determinism_check(outs_1, outs_2, allow_atomic_tol: bool = False, atol: float = 0.0, rtol: float = 0.0):
+    if len(outs_1) != len(outs_2):
+        return f"determinism: output count {len(outs_1)} != {len(outs_2)}"
+    if outs_1 and _is_tensor(outs_1[0]):
+        return check_double_run_determinism(outs_1, outs_2, allow_atomic_tol=allow_atomic_tol, atol=atol, rtol=rtol)
+    for i, (a, b) in enumerate(zip(outs_1, outs_2)):
+        if not allow_atomic_tol:
+            if bitwise_tensor_digest(a) != bitwise_tensor_digest(b):
+                return f"determinism: out[{i}] bitwise digest mismatch across identical-input double run"
+        else:
+            fa = _flatten_floats(a)
+            fb = _flatten_floats(b)
+            if len(fa) != len(fb):
+                return f"determinism: out[{i}] length {len(fa)} != {len(fb)}"
+            for x, y in zip(fa, fb):
+                if abs(x - y) > float(atol) + float(rtol) * abs(y):
+                    return f"determinism: out[{i}] diff {abs(x - y):.4g} exceeds atol={atol} rtol={rtol}"
+    return None
+
+
+def verify_restored_replay_idempotence(
+    run_once_fn,
+    restore_state_fn,
+    state_tensors_fn=None,
+    allow_atomic_tol: bool = False,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+):
+    """Verify untimed state-restoration + double replay produces identical outputs and updated states."""
+    restore_state_fn()
+    outs_1 = [_clone_state_item(o) for o in run_once_fn()]
+    state_1 = [_clone_state_item(t) for t in (state_tensors_fn() if state_tensors_fn else ())]
+
+    restore_state_fn()
+    outs_2 = [_clone_state_item(o) for o in run_once_fn()]
+    state_2 = [_clone_state_item(t) for t in (state_tensors_fn() if state_tensors_fn else ())]
+
+    out_err = _seq_determinism_check(outs_1, outs_2, allow_atomic_tol=allow_atomic_tol, atol=atol, rtol=rtol)
+    if out_err:
+        return f"restored_replay_exact: output diverged after untimed state restore ({out_err})"
+    if state_1:
+        st_err = _seq_determinism_check(state_1, state_2, allow_atomic_tol=allow_atomic_tol, atol=atol, rtol=rtol)
+        if st_err:
+            return f"restored_replay_exact: updated state diverged after untimed state restore ({st_err})"
+    return None
+
+
+def verify_continuous_autoregressive_steps(
+    cand_step_fn,
+    ref_step_fn,
+    init_cand_state,
+    init_ref_state,
+    steps: int = DEFAULT_CONTINUOUS_STEPS,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+):
+    """Run ``steps`` consecutive stateful steps where candidate and reference evolve their own states
+    WITHOUT intermediate state resynchronization (MAGOS ``continuous_checks``)."""
+    import math
+
+    torch = _try_import_torch()
+    if steps <= 0:
+        return 0, None
+    c_state = init_cand_state
+    r_state = init_ref_state
+    shared_tok = None
+    for step_idx in range(int(steps)):
+        r_outs, r_state, next_tok = ref_step_fn(step_idx, r_state, shared_tok)
+        c_outs, c_state, _ = cand_step_fn(step_idx, c_state, shared_tok)
+        if len(c_outs) != len(r_outs):
+            return step_idx + 1, (
+                f"continuous_steps[step={step_idx}]: output count {len(c_outs)} != {len(r_outs)}"
+            )
+        for oi, (got, want) in enumerate(zip(c_outs, r_outs)):
+            if torch is not None and torch.is_tensor(got) and torch.is_tensor(want):
+                gf = got.detach().float().cpu()
+                wf = want.detach().float().cpu()
+                if gf.shape != wf.shape:
+                    return step_idx + 1, (
+                        f"continuous_steps[step={step_idx},out={oi}]: shape {tuple(gf.shape)} != {tuple(wf.shape)}"
+                    )
+                nan_bad = torch.isnan(gf) & ~torch.isnan(wf)
+                both_inf = torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) == torch.sign(wf))
+                diff = (gf - wf).abs()
+                diff[both_inf] = 0.0
+                bad = (diff > float(atol) + float(rtol) * wf.abs()) | nan_bad
+                bad[both_inf] = False
+                if bool(bad.any().item()):
+                    finite = diff[torch.isfinite(diff)]
+                    mx = float(finite.max().item()) if finite.numel() else float("nan")
+                    return step_idx + 1, (
+                        f"continuous_steps[step={step_idx},out={oi}]: unsynchronized state drift exceeded "
+                        f"atol={atol} rtol={rtol} (max_abs_err={mx:.4g})"
+                    )
+            else:
+                gf = _flatten_floats(got)
+                wf = _flatten_floats(want)
+                if len(gf) != len(wf):
+                    return step_idx + 1, (
+                        f"continuous_steps[step={step_idx},out={oi}]: len {len(gf)} != {len(wf)}"
+                    )
+                mx = 0.0
+                failed = False
+                for gv, wv in zip(gf, wf):
+                    if math.isnan(gv) and not math.isnan(wv):
+                        failed = True
+                        mx = float("nan")
+                        break
+                    if math.isinf(gv) and math.isinf(wv) and ((gv > 0) == (wv > 0)):
+                        continue
+                    d = abs(gv - wv)
+                    if d > mx:
+                        mx = d
+                    if d > float(atol) + float(rtol) * abs(wv):
+                        failed = True
+                if failed:
+                    return step_idx + 1, (
+                        f"continuous_steps[step={step_idx},out={oi}]: unsynchronized state drift exceeded "
+                        f"atol={atol} rtol={rtol} (max_abs_err={mx:.4g})"
+                    )
+        shared_tok = next_tok
+    return int(steps), None
+

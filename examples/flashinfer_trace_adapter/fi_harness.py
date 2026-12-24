@@ -27,6 +27,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_rules import (  # noqa: E402
+    DEFAULT_CONTINUOUS_STEPS,
+    bitwise_tensor_digest,
     build_corner_bucket_counts,
     build_high_logit_override,
     build_masked_neginf_override,
@@ -35,8 +37,12 @@ from eval_rules import (  # noqa: E402
     counts_to_offsets,
     query_b_seed_offset,
     replay_seed_offset,
+    snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
+    verify_continuous_autoregressive_steps,
+    verify_readonly_history_intact,
+    verify_restored_replay_idempotence,
     verify_strided_canaries,
 )
 
@@ -617,10 +623,130 @@ def compare(name, got, want):
     return None
 
 
+def _detect_active_page_slots(inputs):
+    """Identify explicit write-slot / page-index tensors for in-place Paged KV or pool updates."""
+    slot_vals = None
+    for sk in ("write_indices", "slot_mapping", "cache_loc", "write_page_indices"):
+        t = inputs.get(sk)
+        if torch.is_tensor(t) and t.dtype in (torch.int32, torch.int64) and t.numel() <= 4096:
+            slot_vals = [int(x) for x in t.detach().flatten().cpu().tolist() if int(x) >= 0]
+            break
+    if not slot_vals:
+        return {}
+    max_slot = max(slot_vals)
+    active = {}
+    for k, v in inputs.items():
+        low = k.lower()
+        if (
+            torch.is_tensor(v)
+            and v.dim() >= 2
+            and ("cache" in low or "pool" in low)
+            and int(v.shape[0]) > max_slot
+        ):
+            active[k] = slot_vals
+    return active
+
+
+def _find_stateful_carry_keys(inputs, fresh):
+    """Find mutable state tensors (e.g. conv_state, rec_state) updated across decode steps."""
+    fresh_set = set(fresh or ())
+    out = []
+    for k, v in inputs.items():
+        if k in fresh_set or not torch.is_tensor(v) or not v.is_floating_point():
+            continue
+        low = k.lower()
+        if low.endswith("_state") or low in ("state", "conv_state", "recurrent_state", "rec_state"):
+            out.append(k)
+    return out
+
+
+def _snapshot_history(inputs, fresh):
+    """Snapshot read-only inputs and inactive KV/pool pages with symmetric active-slot exclusions."""
+    writable = list(fresh) + _find_stateful_carry_keys(inputs, fresh)
+    active_slots = _detect_active_page_slots(inputs)
+    snap = snapshot_readonly_history(inputs, writable_keys=writable, active_page_slots=active_slots)
+    return snap, active_slots
+
+
+def _evaluate_stateful_gates(defn, inputs, fresh, set_a, fn, ref_fn, history_snap, active_slots, carry_init, allow_atomic):
+    """Execute MAGOS stateful integrity gates: full-buffer history canary, untimed restored-replay
+    idempotence, and K-step unsynchronized continuous step chaining when stateful carries exist."""
+    slots = active_slots or {}
+    hist_err = verify_readonly_history_intact(inputs, history_snap, active_page_slots=slots)
+    carry_keys = list(carry_init.keys())
+
+    def _restore():
+        for k, v in set_a.items():
+            inputs[k].copy_(v)
+        for k, v in carry_init.items():
+            inputs[k].copy_(v)
+
+    def _run_once():
+        outs = [t.clone() for t in as_tuple(fn(**inputs), defn)]
+        _SYNC()
+        return outs
+
+    replay_idemp_err = None
+    if TL_PROBES_ENABLED:
+        replay_idemp_err = verify_restored_replay_idempotence(
+            _run_once,
+            _restore,
+            state_tensors_fn=(lambda: [inputs[k] for k in carry_keys]) if carry_keys else None,
+            allow_atomic_tol=allow_atomic,
+            atol=ATOL,
+            rtol=RTOL,
+        )
+        _restore()
+
+    cont_steps = 0
+    cont_passed = None
+    cont_err = None
+    if TL_PROBES_ENABLED and carry_keys and ref_fn is not None:
+        float_fresh = [k for k in fresh if torch.is_tensor(inputs.get(k)) and inputs[k].is_floating_point()]
+
+        def _make_stepper(target_fn):
+            def _step(step_idx, state_map, _tok):
+                call_in = dict(inputs)
+                scale = 1.0 - 0.05 * float(step_idx)
+                for fk in float_fresh:
+                    call_in[fk] = (set_a[fk].float() * scale).to(set_a[fk].dtype)
+                for ck, cv in state_map.items():
+                    call_in[ck] = cv.clone()
+                outs = [t.clone() for t in as_tuple(target_fn(**call_in), defn)]
+                _SYNC()
+                next_state = {ck: call_in[ck].detach().clone() for ck in carry_keys}
+                return outs, next_state, step_idx
+
+            return _step
+
+        cont_steps, cont_err = verify_continuous_autoregressive_steps(
+            _make_stepper(fn),
+            _make_stepper(ref_fn),
+            {k: v.clone() for k, v in carry_init.items()},
+            {k: v.clone() for k, v in carry_init.items()},
+            steps=DEFAULT_CONTINUOUS_STEPS,
+            atol=ATOL,
+            rtol=RTOL,
+        )
+        cont_passed = cont_err is None
+        _restore()
+
+    errs = [e for e in (hist_err, replay_idemp_err, cont_err) if e]
+    meta = {
+        "history_canary_passed": hist_err is None,
+        "restored_replay_exact": replay_idemp_err is None,
+        "continuous_steps_checked": int(cont_steps),
+    }
+    if cont_passed is not None:
+        meta["continuous_steps_passed"] = bool(cont_passed)
+    if errs:
+        meta["stateful_error"] = " | ".join(errs)
+    return meta, errs
+
+
 def checksum(t):
-    flat = t.flatten()
-    step = max(1, flat.numel() // 65536)
-    return float(flat[::step].float().sum())
+    """Full-buffer SHA-256 byte digest (eliminates 1/512 sub-sampling & float-sum cancellation)."""
+    return bitwise_tensor_digest(t)
 
 
 def sample_oracle_pair(ref_t, out_t):
@@ -639,11 +765,14 @@ def _load_ref(path):
         return torch.load(path)
 
 
-def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, prefix=""):
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix=""):
     """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
-    Returns (errors, mutated, oracle_doc)."""
+    Returns (errors, mutated, oracle_doc, stateful_meta)."""
     names = list(defn["outputs"].keys())
     errors = []
+    slots = active_slots or {}
+    carry_keys = _find_stateful_carry_keys(inputs, fresh)
+    carry_init = {k: inputs[k].detach().clone() for k in carry_keys}
     outs_a2 = None
     outs_alg = None
     outs_corner = None
@@ -719,9 +848,24 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
         for k, v in set_a.items():
             inputs[k].copy_(v)
 
-    mutated = [k for k in big if checksum(inputs[k]) != sums_before[k]]
-    if mutated:
-        errors.append(f"{prefix}candidate mutated read-only input(s): {mutated}")
+    mutated = [
+        k for k, want_digest in sums_before.items()
+        if k in inputs and bitwise_tensor_digest(inputs[k], exclude_first_dim_indices=slots.get(k)) != want_digest
+    ]
+    stateful_meta, stateful_errs = _evaluate_stateful_gates(
+        defn,
+        inputs,
+        fresh,
+        set_a,
+        fn,
+        reference_fn(defn) if carry_keys else None,
+        sums_before,
+        slots,
+        carry_init,
+        allow_atomic,
+    )
+    if stateful_errs:
+        errors.extend(f"{prefix}{e}" for e in stateful_errs)
 
     if TL_PROBES_ENABLED and outs_a2 is not None:
         det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
@@ -759,7 +903,8 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     oracle_doc = None
     if len(outs_a) == len(names) and len(outs_b) == len(names):
         oracle_doc = build_oracle_doc(ref, outs_a, outs_b, outs_alg, mutated, corner)
-    return errors, mutated, oracle_doc
+        oracle_doc.update(stateful_meta)
+    return errors, mutated, oracle_doc, stateful_meta
 
 
 def cmd_check(defn):
@@ -769,10 +914,10 @@ def cmd_check(defn):
     set_a = {k: inputs[k].clone() for k in fresh}
     set_b = query_set_b(defn, wl, fresh, ARGS.seed)
     big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-    sums_before = {k: checksum(inputs[k]) for k in big}
+    sums_before, active_slots = _snapshot_history(inputs, fresh)
     fn = load_candidate()
-    errors, _, oracle_doc = _run_candidate_checks(
-        defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before
+    errors, _, oracle_doc, _ = _run_candidate_checks(
+        defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before, active_slots=active_slots
     )
     if ARGS.oracle_out and oracle_doc is not None:
         with open(ARGS.oracle_out, "w") as f:
@@ -796,6 +941,7 @@ def cmd_bench(defn):
     inputs, fresh = build_inputs(defn, wl, ARGS.seed)
     set_a = {k: inputs[k].clone() for k in fresh}
     set_b = query_set_b(defn, wl, fresh, ARGS.seed)
+    bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
     fn = load_candidate()
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
@@ -825,7 +971,14 @@ def cmd_bench(defn):
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
                     diverged_err = f"post_bench_replay: bench output diverged from warmup (warmup={warm_sig:.6g} last={last_sig:.6g})"
     replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn)
-    payload = {"samples_us": samples, "pre_call_flushes": len(samples)}
+    hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
+    payload = {
+        "samples_us": samples,
+        "pre_call_flushes": len(samples),
+        "history_canary_passed": hist_err is None,
+    }
+    if hist_err:
+        payload["stateful_error"] = hist_err
     if replay_err:
         payload["replay_failed"] = True
         payload["replay_error"] = replay_err
@@ -969,12 +1122,12 @@ def cmd_resident(defn):
             wl = load_workload(case)
             inputs, fresh = build_inputs(defn, wl, seed)
             big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-            sums_before = {k: checksum(inputs[k]) for k in big}
+            sums_before, active_slots = _snapshot_history(inputs, fresh)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, seed)
-            input_cache[key] = (wl, inputs, fresh, big, sums_before, set_a, set_b)
+            input_cache[key] = (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b)
         if key not in ref_cache:
-            _, inputs, fresh, _, _, set_a, set_b = input_cache[key]
+            _, inputs, fresh, _, _, _, set_a, set_b = input_cache[key]
             for k in fresh:
                 inputs[k].copy_(set_a[k])
             bundle = _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn)
@@ -1009,7 +1162,7 @@ def cmd_resident(defn):
         fn = get_fn(req, *open_source(req))
         lines = []
         for case in [int(c) for c in req.get("cases") or []]:
-            (wl, inputs, fresh, _, _, set_a, _), _ = get_case_data(case, base + case)
+            (wl, inputs, fresh, _, _, _, set_a, _), _ = get_case_data(case, base + case)
             for k in fresh:
                 inputs[k].copy_(set_a[k])
             lines.append(profile_case(defn, case, wl, fn, inputs))
@@ -1048,12 +1201,14 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        (wl, inputs, fresh, big, sums_before, set_a, set_b), ref = get_case_data(case, seed)
+        (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b), ref = get_case_data(case, seed)
+        has_stateful_slots = bool(active_slots or _find_stateful_carry_keys(inputs, fresh))
         try:
-            errors, mutated, oracle_doc = _run_candidate_checks(
-                defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before
+            errors, mutated, oracle_doc, stateful_meta = _run_candidate_checks(
+                defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=active_slots
             )
         except Exception:
+            input_cache.pop((case, seed), None)
             return {
                 "source_sha256": src_sha,
                 "correct": False,
@@ -1063,7 +1218,7 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        if mutated:
+        if mutated or has_stateful_slots:
             input_cache.pop((case, seed), None)
 
         oracle_path = ""
@@ -1073,15 +1228,19 @@ def cmd_resident(defn):
                 json.dump(oracle_doc, f)
 
         if errors:
-            return {
+            joined_err = " | ".join(errors)[:4000]
+            err_stage = "stateful_integrity" if stateful_meta.get("stateful_error") else "check"
+            err_res = {
                 "source_sha256": src_sha,
                 "correct": False,
                 "compile_ok": True,
-                "check_stderr": " | ".join(errors)[:4000],
-                "error_stage": "check",
+                "check_stderr": joined_err,
+                "error_stage": err_stage,
                 "cache_dir": cache_dir,
                 "oracle_out_path": oracle_path,
             }
+            err_res.update(stateful_meta)
+            return err_res
 
         need_elems = max(flush_bytes // 4, 1)
         if flush_buf[0] is None or flush_buf[1] != need_elems:
@@ -1108,12 +1267,18 @@ def cmd_resident(defn):
                 times.append(float(_ELAPSED(e0, e1)) * 1000.0)
 
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn)
+        bench_hist_err = verify_readonly_history_intact(inputs, sums_before, active_page_slots=active_slots)
         for k in fresh:
             inputs[k].copy_(set_a[k])
+        if bench_hist_err:
+            stateful_meta = dict(stateful_meta)
+            stateful_meta["history_canary_passed"] = False
+            prev_se = stateful_meta.get("stateful_error", "")
+            stateful_meta["stateful_error"] = f"{prev_se} | {bench_hist_err}".strip(" |")
 
         res = {
             "source_sha256": src_sha,
-            "correct": replay_err is None,
+            "correct": (replay_err is None) and (bench_hist_err is None),
             "compile_ok": True,
             "samples_us": times,
             "median_us": float(statistics.median(times)),
@@ -1128,7 +1293,11 @@ def cmd_resident(defn):
             } if cold else None,
             "environment_protocol": environment_protocol(req.get("monitor") or "noop"),
         }
-        if replay_err is not None:
+        res.update(stateful_meta)
+        if bench_hist_err is not None:
+            res["error_stage"] = "stateful_integrity"
+            res["check_stderr"] = bench_hist_err[:4000]
+        elif replay_err is not None:
             res["error_stage"] = "post_bench_replay"
             res["check_stderr"] = replay_err[:4000]
         return res
@@ -1213,9 +1382,9 @@ def cmd_check_multi(defn):
         set_a = {k: inputs[k].clone() for k in fresh}
         set_b = query_set_b(defn, wl, fresh, case_seed)
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-        sums_before = {k: checksum(inputs[k]) for k in big}
-        errs, _, oracle_doc = _run_candidate_checks(
-            defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, prefix=f"case {case} "
+        sums_before, active_slots = _snapshot_history(inputs, fresh)
+        errs, _, oracle_doc, _ = _run_candidate_checks(
+            defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, active_slots=active_slots, prefix=f"case {case} "
         )
         all_errors.extend(errs)
         if ARGS.oracle_dir and oracle_doc is not None:
@@ -1240,6 +1409,7 @@ def cmd_bench_multi(defn):
         inputs, fresh = build_inputs(defn, wl, case_seed)
         set_a = {k: inputs[k].clone() for k in fresh}
         set_b = query_set_b(defn, wl, fresh, case_seed)
+        bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
         samples = []
         with torch.no_grad():
             for _ in range(3):
@@ -1258,7 +1428,14 @@ def cmd_bench_multi(defn):
                 _EV_SYNC(e1)
                 samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, case_seed, fn, ref_fn=ref_fn)
-        entry = {"samples_us": samples, "pre_call_flushes": len(samples)}
+        hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
+        entry = {
+            "samples_us": samples,
+            "pre_call_flushes": len(samples),
+            "history_canary_passed": hist_err is None,
+        }
+        if hist_err:
+            entry["stateful_error"] = hist_err
         if replay_err:
             entry["replay_failed"] = True
             entry["replay_error"] = replay_err

@@ -948,14 +948,15 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 
 // CampaignReport is the reply of Finish.
 type CampaignReport struct {
-	Campaign   string          `json:"campaign"`
-	State      string          `json:"state"` // active until the re-test is done, then closed
-	Conclusion string          `json:"conclusion"`
-	Champion   *ConfirmOutcome `json:"champion,omitempty"`
-	Pending    []string        `json:"pending,omitempty"`
-	Counts     map[string]int  `json:"submissions_by_purpose_and_verdict,omitempty"`
-	Budget     CampaignBudget  `json:"budget"`
-	NextStep   string          `json:"next_step,omitempty"`
+	Campaign   string              `json:"campaign"`
+	State      string              `json:"state"` // active until the re-test is done, then closed
+	Conclusion string              `json:"conclusion"`
+	Champion   *ConfirmOutcome     `json:"champion,omitempty"`
+	Pending    []string            `json:"pending,omitempty"`
+	Counts     map[string]int      `json:"submissions_by_purpose_and_verdict,omitempty"`
+	Efficiency *CampaignEfficiency `json:"efficiency,omitempty"`
+	Budget     CampaignBudget      `json:"budget"`
+	NextStep   string              `json:"next_step,omitempty"`
 }
 
 // Finish re-tests the best candidate and closes the campaign. It is safe to call it any number of times.
@@ -1091,6 +1092,7 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	if err != nil {
 		return out, err
 	}
+	out.Efficiency = ComputeCampaignEfficiency(o.Dir, subs)
 	for _, sub := range subs {
 		verdict := resultVerdict(sub)
 		if sub.State != store.SubmissionDone || verdict == "" {

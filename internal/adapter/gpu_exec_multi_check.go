@@ -146,7 +146,7 @@ func (r *multiRun) checkBatch() error {
 			targets = r.uncached
 		}
 		for _, cid := range targets {
-			r.reject(cid, "check", diag)
+			r.reject(cid, classifyCheckErrorStage(diag), diag)
 		}
 	}
 	return nil
@@ -161,7 +161,8 @@ func (r *multiRun) checkEach() error {
 			return err
 		}
 		if err != nil {
-			r.reject(cid, "check", stepDiag(kErr, kOut, err))
+			diag := stepDiag(kErr, kOut, err)
+			r.reject(cid, classifyCheckErrorStage(diag), diag)
 		}
 	}
 	return nil

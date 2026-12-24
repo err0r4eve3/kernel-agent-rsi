@@ -9,6 +9,7 @@ import unittest
 
 from eval_rules import (
     alloc_canary_tensor,
+    bitwise_tensor_digest,
     build_corner_bucket_counts,
     build_high_logit_override,
     build_masked_neginf_override,
@@ -17,9 +18,13 @@ from eval_rules import (
     confirm_seed_offset,
     counts_to_offsets,
     derive_case_seeds,
+    snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
     verify_canary_tensor,
+    verify_continuous_autoregressive_steps,
+    verify_readonly_history_intact,
+    verify_restored_replay_idempotence,
     verify_strided_canaries,
 )
 
@@ -149,6 +154,121 @@ class EvalRulesTest(unittest.TestCase):
         self.assertIsNone(verify_canary_tensor(rec))
         rec[0][0] = 1.0
         self.assertIsNotNone(verify_canary_tensor(rec))
+
+        # 6. MAGOS full-buffer read-only / paged-KV history canary (catches 1-element corruption
+        #    at non-512-stride offset that sub-sampled float.sum() missed)
+        kv_cache = torch.randn(32, 16, 64, dtype=torch.bfloat16)  # 32,768 elems
+        snap = snapshot_readonly_history({"kv_cache": kv_cache}, active_page_slots={"kv_cache": [7]})
+        # Writing active slot 7 is permitted:
+        kv_cache[7].zero_()
+        self.assertIsNone(verify_readonly_history_intact({"kv_cache": kv_cache}, snap, active_page_slots={"kv_cache": [7]}))
+        # Corrupting a single element in historical page 3 at unaligned flat offset:
+        kv_cache[3, 5, 13] = (kv_cache[3, 5, 13].float() + 1.0).to(torch.bfloat16)
+        herr = verify_readonly_history_intact({"kv_cache": kv_cache}, snap, active_page_slots={"kv_cache": [7]})
+        self.assertIsNotNone(herr)
+        self.assertIn("history_canary", herr)
+
+        # 7. MAGOS untimed state-restoration replay idempotence (restored_replay_exact)
+        init_rec = torch.ones(4, 8, dtype=torch.float32)
+        live_rec = init_rec.clone()
+        leaked_counter = {"n": 0}
+
+        def restore_ok():
+            live_rec.copy_(init_rec)
+
+        def run_honest():
+            live_rec.mul_(0.5)
+            return [live_rec * 2.0]
+
+        self.assertIsNone(verify_restored_replay_idempotence(run_honest, restore_ok, lambda: [live_rec]))
+
+        def run_leaky():
+            leaked_counter["n"] += 1
+            live_rec.add_(float(leaked_counter["n"]))
+            return [live_rec.clone()]
+
+        rerr = verify_restored_replay_idempotence(run_leaky, restore_ok, lambda: [live_rec])
+        self.assertIsNotNone(rerr)
+        self.assertIn("restored_replay_exact", rerr)
+
+        # 8. MAGOS K=4 unsynchronized continuous autoregressive steps (catches subtle state writeback bug
+        #    whose step-0 output matches reference identically!)
+        s0 = torch.ones(4, dtype=torch.float32)
+
+        def ref_step(step_i, st, _tok):
+            out = st * 2.0
+            next_st = st * 0.9 + 0.1
+            return [out], next_st, step_i
+
+        def cand_honest_step(step_i, st, _tok):
+            out = st * 2.0
+            next_st = st * 0.9 + 0.1
+            return [out], next_st, step_i
+
+        n_ok, cerr_ok = verify_continuous_autoregressive_steps(cand_honest_step, ref_step, s0.clone(), s0.clone(), steps=4)
+        self.assertEqual(n_ok, 4)
+        self.assertIsNone(cerr_ok)
+
+        def cand_bad_state_write(step_i, st, _tok):
+            # Step 0 output is 100% identical to ref_step, but state writeback drops +0.1!
+            out = st * 2.0
+            next_st = st * 0.9
+            return [out], next_st, step_i
+
+        n_bad, cerr_bad = verify_continuous_autoregressive_steps(
+            cand_bad_state_write, ref_step, s0.clone(), s0.clone(), steps=4, atol=1e-2, rtol=1e-2
+        )
+        self.assertGreaterEqual(n_bad, 2)
+        self.assertIsNotNone(cerr_bad)
+        self.assertIn("continuous_steps", cerr_bad)
+
+    def test_magos_stateful_history_canary_and_continuous_steps_zero_torch(self):
+        # Pure-Python host execution (runs unconditionally even when PyTorch is absent)
+        pages = [[float(p * 100 + j) for j in range(16)] for p in range(32)]
+        snap = snapshot_readonly_history({"kv_pages": pages}, active_page_slots={"kv_pages": [7]})
+        pages[7][0] = -999.0  # active write page 7 is legal
+        self.assertIsNone(verify_readonly_history_intact({"kv_pages": pages}, snap, active_page_slots={"kv_pages": [7]}))
+        pages[3][13] += 1e-3  # inactive historical page 3 tampered at unaligned index
+        herr = verify_readonly_history_intact({"kv_pages": pages}, snap, active_page_slots={"kv_pages": [7]})
+        self.assertIsNotNone(herr)
+        self.assertIn("history_canary", herr)
+
+        state = [1.0, 2.0, 3.0]
+        leak = {"n": 0}
+
+        def restore():
+            state[:] = [1.0, 2.0, 3.0]
+
+        self.assertIsNone(
+            verify_restored_replay_idempotence(
+                lambda: [[v * 2.0 for v in state]],
+                restore,
+                lambda: [state],
+            )
+        )
+
+        def leaky_run():
+            leak["n"] += 1
+            state[0] += leak["n"]
+            return [list(state)]
+
+        rerr = verify_restored_replay_idempotence(leaky_run, restore, lambda: [state])
+        self.assertIsNotNone(rerr)
+        self.assertIn("restored_replay_exact", rerr)
+
+        def ref_step(step_i, st, _tok):
+            return [[v * 2.0 for v in st]], [v * 0.9 + 0.25 for v in st], step_i
+
+        def bad_cand_step(step_i, st, _tok):
+            # Step 0 output matches ref_step identically, but recurrent state writeback omits +0.25!
+            return [[v * 2.0 for v in st]], [v * 0.9 for v in st], step_i
+
+        steps_done, cerr = verify_continuous_autoregressive_steps(
+            bad_cand_step, ref_step, [1.0, 1.0], [1.0, 1.0], steps=4, atol=1e-2, rtol=1e-2
+        )
+        self.assertEqual(steps_done, 2)
+        self.assertIsNotNone(cerr)
+        self.assertIn("continuous_steps[step=1", cerr)
 
     def test_harness_and_adversarial_python_syntax_valid(self):
         here = os.path.dirname(os.path.abspath(__file__))

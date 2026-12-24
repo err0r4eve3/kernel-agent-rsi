@@ -27,6 +27,7 @@ type benchOptions struct {
 	budget       int
 	archSpecPath string
 	emitHeader   string
+	planOut      string
 }
 
 func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
@@ -41,11 +42,12 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.IntVar(&o.budget, "budget", 2, "router fit budget")
 	fs.StringVar(&o.archSpecPath, "arch-spec", "", "external hardware ArchSpec JSON for attention-roofline")
 	fs.StringVar(&o.emitHeader, "emit-header", "", "optional output path for C/C++ dispatch_router.h")
+	fs.StringVar(&o.planOut, "plan-out", "", "optional output JSON path for selected worker FIFO schedule")
 }
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
@@ -93,9 +95,62 @@ func cmdBench(args []string) error {
 		return benchAttentionRoofline(c, o)
 	case "calibrate-proxy":
 		return benchCalibrateProxy(o)
+	case "schedule-plan":
+		return benchSchedulePlan(c, o)
 	default:
 		return fmt.Errorf("unknown bench subcommand %q", sub)
 	}
+}
+
+func benchSchedulePlan(c *verify.Client, o *benchOptions) error {
+	if o.file == "" {
+		return fmt.Errorf("--file <schedule-spec.json> is required for bench schedule-plan")
+	}
+	raw, err := os.ReadFile(o.file)
+	if err != nil {
+		return err
+	}
+	var inp struct {
+		Graph         verify.TaskGraphSpec    `json:"graph"`
+		InitialQueues [][]int                 `json:"initial_queues,omitempty"`
+		CostSpec      verify.CostTableSpec    `json:"cost_spec,omitempty"`
+		OldGraph      *verify.TaskGraphSpec   `json:"old_graph,omitempty"`
+		OldCostTable  *verify.ScalarCostTable `json:"old_cost_table,omitempty"`
+		BandwidthGBPS *float64                `json:"bandwidth_gbps,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &inp); err != nil {
+		return fmt.Errorf("parse schedule-plan spec: %w", err)
+	}
+	bw := inp.BandwidthGBPS
+	if o.bwGbps > 0 {
+		v := o.bwGbps
+		bw = &v
+	}
+	res, err := search.RunSchedulePlan(search.SchedulePlanConfig{
+		Verifier:      c,
+		Graph:         inp.Graph,
+		InitialQueues: inp.InitialQueues,
+		CostSpec:      inp.CostSpec,
+		OldGraph:      inp.OldGraph,
+		OldCostTable:  inp.OldCostTable,
+		BandwidthGBPS: bw,
+	})
+	if err != nil {
+		return err
+	}
+	if o.planOut != "" {
+		planBytes, merr := json.MarshalIndent(map[string]any{
+			"queue_hash": res.SelectedQueueHash,
+			"queues":     res.SelectedQueues,
+		}, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		if err := os.WriteFile(o.planOut, append(planBytes, '\n'), 0o644); err != nil {
+			return err
+		}
+	}
+	return printJSON(res)
 }
 
 func benchRouterFit(c *verify.Client, o *benchOptions) error {

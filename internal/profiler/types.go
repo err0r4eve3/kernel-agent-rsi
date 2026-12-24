@@ -28,8 +28,9 @@ type RunConfig struct {
 	Backend      string
 	ProfilerBin  string
 	WorkDir      string
-	ParseFile    string
-	ArchSpecPath string
+	ParseFile      string
+	StageTracePath string
+	ArchSpecPath   string
 	ArchSpec     *verify.ArchSpec
 	Command      []string
 	CustomCmd    []string

@@ -107,7 +107,7 @@ Commands:
   campaign start|next|submit|sweep|result|finish|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
-  bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit|calibrate-proxy
+  bench amdahl|flashinfer-import|byte-floor|roofline|attention-roofline|router-fit|calibrate-proxy|schedule-plan
   queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server

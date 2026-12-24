@@ -5,6 +5,7 @@ pub mod diag;
 pub mod ipc;
 pub mod leak;
 pub mod lint;
+pub mod megakernel;
 pub mod oracle;
 pub mod profiler;
 pub mod uq;

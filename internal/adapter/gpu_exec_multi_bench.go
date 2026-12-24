@@ -74,12 +74,7 @@ func (r *multiRun) benchFlushed(b *multiBench) error {
 		for cid, bo := range round {
 			have := b.cases[cid]
 			have.SamplesUs = append(have.SamplesUs, bo.SamplesUs[0])
-			if bo.ReplayFailed {
-				have.ReplayFailed = true
-				if have.ReplayError == "" {
-					have.ReplayError = bo.ReplayError
-				}
-			}
+			mergeBenchStateful(&have, bo)
 			b.cases[cid] = have
 			b.flushes[cid] = i
 		}

@@ -372,6 +372,9 @@ func (c *LLMClient) acquire(ctx context.Context, p RoleProfile) (func(), error) 
 	}
 	key := capKey(p.BaseURL, p.Model)
 	c.mu.Lock()
+	if c.sems == nil {
+		c.sems = make(map[string]chan struct{})
+	}
 	sem, ok := c.sems[key]
 	if !ok {
 		sem = make(chan struct{}, limit)
@@ -954,6 +957,7 @@ func NewEndpointProbe(client *LLMClient, role string) probe.Probe {
 		metrics := map[string]any{
 			"role":        role,
 			"model":       profile.Model,
+			"endpoint":    RedactURL(profile.BaseURL),
 			"self_hosted": IsSelfHostedEndpoint(profile.BaseURL),
 		}
 		status := probe.StatusPass
@@ -968,7 +972,7 @@ func NewEndpointProbe(client *LLMClient, role string) probe.Probe {
 			}
 			if last.Error != "" {
 				status = probe.StatusWarn
-				reasons = append(reasons, last.Error)
+				reasons = append(reasons, RedactErrorString(last.Error))
 			}
 		}
 		return probe.Report{
@@ -1006,17 +1010,22 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		defer idleTimer.Stop()
 	}
 	transportErr := func(err error) error {
+		safeErr := RedactTransportError(err)
 		if idled.Load() {
 			// %v, not %w: an idle timeout must not look like a caller cancellation.
-			err = fmt.Errorf("LLM stream idle for %s: %v", chunkTimeout, err)
+			safeErr = fmt.Errorf("LLM stream idle for %s: %v", chunkTimeout, safeErr)
 		}
-		return &callError{err: err, retryable: true}
+		return &callError{err: safeErr, retryable: true}
 	}
 
 	endpoint := base + "/chat/completions"
+	if u, perr := url.Parse(base); perr == nil && u.Scheme != "" && u.Host != "" {
+		u.Path = singleJoiningSlash(u.Path, "/chat/completions")
+		endpoint = u.String()
+	}
 	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return ChatResponse{}, 0, "", err
+		return ChatResponse{}, 0, "", RedactTransportError(err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {

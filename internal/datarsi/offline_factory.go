@@ -26,7 +26,8 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	q := `SELECT episode_id, campaign_id, chain_id, turn_index, parent_id, family,
 	             bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
 	             regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
-	             compile_recovered, is_anti_hack_negative, template_hash, difficulty_bucket,
+	             compile_recovered, is_anti_hack_negative, mask_sample, mask_reason,
+	             template_hash, difficulty_bucket,
 	             fail_class, cases_json, before_slice, after_slice, diff_hunk,
 	             trace_excerpt, summary, created_at
 	      FROM datarsi_trajectories`
@@ -44,13 +45,13 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	var out []Trajectory
 	for rows.Next() {
 		var t Trajectory
-		var reg, rec, anti int
+		var reg, rec, anti, msk int
 		var casesJSON string
 		if err := rows.Scan(
 			&t.EpisodeID, &t.CampaignID, &t.ChainID, &t.TurnIndex, &t.ParentID, &t.Family,
 			&t.BottleneckTag, &t.ArchTag, &t.OracleVersion, &t.Verdict, &t.OriginalVerdict,
 			&reg, &t.SOLScore, &t.SOLDelta, &t.SpeedupPct, &t.DiscountedSOLReturn,
-			&rec, &anti, &t.TemplateHash, &t.DifficultyBucket,
+			&rec, &anti, &msk, &t.MaskReason, &t.TemplateHash, &t.DifficultyBucket,
 			&t.FailClass, &casesJSON, &t.BeforeSlice, &t.AfterSlice, &t.DiffHunk,
 			&t.TraceExcerpt, &t.Summary, &t.CreatedAt,
 		); err != nil {
@@ -59,6 +60,7 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 		t.Regraded = reg != 0
 		t.CompileRecovered = rec != 0
 		t.IsAntiHackNegative = anti != 0
+		t.MaskSample = msk != 0
 		_ = json.Unmarshal([]byte(casesJSON), &t.Cases)
 		out = append(out, t)
 	}
@@ -154,6 +156,9 @@ func AuditDatasetQuality(ctx context.Context, db *store.DB, campaignID string) (
 		}
 		if t.IsAntiHackNegative {
 			audit.AntiHackNegatives++
+		}
+		if t.MaskSample {
+			audit.MaskedCount++
 		}
 		if t.Regraded {
 			audit.RegradedCount++
@@ -372,6 +377,29 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	}
 	computeChainReturns(working, opts.DiscountGamma)
 
+	maskedDropped := 0
+	// Training arms B/C/D fail-closed drop samples flagged mask_sample=true (infra/stream faults,
+	// undecided noise, broken parent lineage); A_raw preserves every row with mask_sample annotated.
+	if opts.Arm != ArmRaw {
+		var clean []Trajectory
+		for _, t := range working {
+			// Recompute mask flag if a regrade override just changed Verdict on a non-regrade-cheat row.
+			if !t.Regraded && !t.MaskSample {
+				t.MaskSample, t.MaskReason = ClassifyMaskSample(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk, false, false)
+			} else if t.Regraded {
+				// Explicit regrade override (e.g. GAIN -> CHECK_MEASUREMENT anti-hack audit) stays unmasked.
+				t.MaskSample = false
+				t.MaskReason = ""
+			}
+			if t.MaskSample {
+				maskedDropped++
+				continue
+			}
+			clean = append(clean, t)
+		}
+		working = clean
+	}
+
 	dedupDropped := 0
 	zeroVarDropped := 0
 
@@ -503,6 +531,8 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			DiscountedSOLReturn: t.DiscountedSOLReturn,
 			CompileRecovered:    t.CompileRecovered,
 			IsAntiHackNegative:  t.IsAntiHackNegative,
+			MaskSample:          t.MaskSample,
+			MaskReason:          redactText(t.MaskReason, opts.Verifier),
 			DifficultyBucket:    t.DifficultyBucket,
 			FailClass:           t.FailClass,
 			Cases:               t.Cases,
@@ -546,6 +576,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		Stats: map[string]any{
 			"positive_count": posCnt,
 			"negative_count": len(working) - posCnt,
+			"masked_dropped": maskedDropped,
 		},
 		CreatedAt: now,
 	}

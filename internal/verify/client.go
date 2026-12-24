@@ -710,13 +710,14 @@ type CoverageSummary struct {
 }
 
 type ProfileAnalysisReport struct {
-	Schema    string            `json:"schema"`
-	Backend   string            `json:"backend"`
-	ArchName  *string           `json:"arch_name"`
-	Coverage  CoverageSummary   `json:"coverage"`
-	Warnings  []string          `json:"warnings"`
-	Kernels   []KernelDiagnosis `json:"kernels"`
-	EpisodeID string            `json:"episode_id,omitempty"`
+	Schema     string                 `json:"schema"`
+	Backend    string                 `json:"backend"`
+	ArchName   *string                `json:"arch_name"`
+	Coverage   CoverageSummary        `json:"coverage"`
+	Warnings   []string               `json:"warnings"`
+	Kernels    []KernelDiagnosis      `json:"kernels"`
+	StageTrace *StageTraceAlignReport `json:"stage_trace,omitempty"`
+	EpisodeID  string                 `json:"episode_id,omitempty"`
 }
 
 func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport, error) {

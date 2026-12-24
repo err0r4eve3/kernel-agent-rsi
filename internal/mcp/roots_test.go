@@ -138,10 +138,18 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 			}
 			checked++
 			for _, p := range bad {
-				args := map[string]any{"cases": []any{}, "backend": "mcprofiler",
-					"features": [][]float64{{1}, {2}}, "latencies": [][]float64{{1, 2}, {2, 1}}}
-				if strings.HasPrefix(name, "campaign_") { // these refuse unknown arguments
-					args = map[string]any{}
+				args := map[string]any{}
+				if !strings.HasPrefix(name, "campaign_") {
+					for k, v := range map[string]any{
+						"cases":     []any{},
+						"backend":   "mcprofiler",
+						"features":  [][]float64{{1}, {2}},
+						"latencies": [][]float64{{1, 2}, {2, 1}},
+					} {
+						if _, declared := props[k]; declared {
+							args[k] = v
+						}
+					}
 				}
 				for other, otherSchema := range props {
 					if isPathArg(other, otherSchema) {

@@ -23,6 +23,7 @@ func cmdProfile(args []string) error {
 	backend := fs.String("backend", "", "ncu|nsys|mcprofiler|rocprofv3|custom")
 	profilerBin := fs.String("profiler-bin", "", "optional explicit profiler binary path")
 	parseFile := fs.String("parse-file", "", "offline report file or directory (zero GPU)")
+	stageTrace := fs.String("stage-trace", "", "optional stage/role globaltimer trace JSON for causal PM stall alignment")
 	archSpec := fs.String("arch-spec", "", "external hardware arch spec JSON")
 	configPath := fs.String("config", "", "optional profiler config path (e.g. mcprofiler --config)")
 	metrics := fs.String("metrics", "", "optional comma-separated metric list (ncu)")
@@ -66,10 +67,11 @@ func cmdProfile(args []string) error {
 	}
 
 	rep, err := profiler.Run(profiler.RunConfig{
-		Backend:      *backend,
-		ProfilerBin:  *profilerBin,
-		ParseFile:    *parseFile,
-		ArchSpecPath: *archSpec,
+		Backend:        *backend,
+		ProfilerBin:    *profilerBin,
+		ParseFile:      *parseFile,
+		StageTracePath: *stageTrace,
+		ArchSpecPath:   *archSpec,
 		Command:      fs.Args(),
 		CustomCmd:    customCmd,
 		ConfigPath:   *configPath,

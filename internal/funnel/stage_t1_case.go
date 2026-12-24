@@ -207,6 +207,15 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		s.t1RejectReason = fmt.Sprintf("T1 parameter corner check failed on case=%d: %s", caseID, diag)
 		return
 	}
+	if sfDiag := checkStatefulIntegrity(candRes); sfDiag != "" {
+		s.t1Rejected = true
+		rep.ErrorStage = StatefulIntegrityStage
+		rep.T1FailedCase = &caseID
+		rep.DiagnosticTrace = sfDiag
+		rep.PromotionStats.T1Incorrect = 1
+		s.t1RejectReason = fmt.Sprintf("T1 stateful integrity check failed on case=%d: %s", caseID, sfDiag)
+		return
+	}
 	if !candRes.Correct {
 		s.t1Rejected = true
 		stage := "check"

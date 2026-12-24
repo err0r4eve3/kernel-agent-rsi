@@ -94,7 +94,7 @@ func TestGatewayCredentialInjectionAndBlock(t *testing.T) {
 	}
 
 	// Audit log must never contain the real secret.
-	auditJSON, _ := json.Marshal(gw.AuditEvents())
+	auditJSON, _ := json.Marshal(gw.auditEvents())
 	if strings.Contains(string(auditJSON), realSecret) {
 		t.Fatalf("real secret leaked into audit log: %s", auditJSON)
 	}

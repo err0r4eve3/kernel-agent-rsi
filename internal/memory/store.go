@@ -484,8 +484,8 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	return ep, nil
 }
 
-// EpisodeDiskReads returns how many times episodes.jsonl was parsed from disk (for cache diagnostics).
-func (s *Store) EpisodeDiskReads() int64 {
+// episodeDiskReads returns how many times episodes.jsonl was parsed from disk (for cache diagnostics).
+func (s *Store) episodeDiskReads() int64 {
 	return s.epDiskReads.Load()
 }
 
@@ -914,8 +914,8 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 	return audits, nil
 }
 
-// QuarantinedNotes returns a copy of notes currently quarantined by SyncNotes.
-func (s *Store) QuarantinedNotes() map[string][]verify.LintDiagnostic {
+// quarantinedNotes returns a copy of notes currently quarantined by SyncNotes.
+func (s *Store) quarantinedNotes() map[string][]verify.LintDiagnostic {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make(map[string][]verify.LintDiagnostic, len(s.quarantined))

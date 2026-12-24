@@ -55,7 +55,7 @@ func usage() {
 
 Commands:
   campaign init|seal|verify|round-open|round-close|headroom
-  review   claim|stop
+  review   claim|stop|list
   harness  validate|experience-put|experience-search
   gateway  serve
   task     create|resume|suspend|branch|list
@@ -259,15 +259,34 @@ func cmdCampaign(args []string) error {
 
 func cmdReview(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: karsi-ctl review claim|stop --request <json>")
+		return fmt.Errorf("usage: karsi-ctl review claim|stop|list [--db <sqlite>] [--campaign <id>] [--request <json>]")
 	}
 	ctx := context.Background()
 	sub := args[0]
 	fs := flag.NewFlagSet("review "+sub, flag.ContinueOnError)
 	dbPath := fs.String("db", "", "optional SQLite database path")
-	reqPath := fs.String("request", "", "JSON request path")
+	campID := fs.String("campaign", "", "optional campaign ID filter for review list")
+	reqPath := fs.String("request", "", "JSON request path (required for claim|stop)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if sub == "list" {
+		db, err := store.OpenReadOnly(*dbPath)
+		if err != nil {
+			db, err = openDB(*dbPath)
+			if err != nil {
+				return err
+			}
+		}
+		defer db.Close()
+		revs, err := db.ListReviews(ctx, *campID)
+		if err != nil {
+			return err
+		}
+		if revs == nil {
+			revs = []store.Review{}
+		}
+		return printJSON(revs)
 	}
 	b, err := os.ReadFile(*reqPath)
 	if err != nil {

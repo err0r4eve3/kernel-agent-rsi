@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestCLIFlywheelEndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "rsi.sqlite")
 	stateDir := filepath.Join(tmp, "state")
+	liveDir := filepath.Join(tmp, "live")
 	outDir := filepath.Join(tmp, "out")
 	sumPath := filepath.Join(tmp, "summary.json")
 
@@ -26,11 +29,54 @@ func TestCLIFlywheelEndToEnd(t *testing.T) {
 	if err := os.WriteFile(sumPath, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"flywheel", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--out-dir", outDir, "--summaries", sumPath, "--run-id", "cli-fw-1"}); err != nil {
+	if err := run([]string{"flywheel", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir, "--out-dir", outDir, "--summaries", sumPath, "--run-id", "cli-fw-1"}); err != nil {
 		t.Fatalf("flywheel CLI failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "flywheel-report.json")); err != nil {
 		t.Fatalf("expected flywheel-report.json: %v", err)
+	}
+	if err := run([]string{"rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "cli-fw-1"}); err != nil {
+		t.Fatalf("rollback --kind harness --db CLI failed: %v", err)
+	}
+	if err := run([]string{"rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "nonexistent-hv"}); err == nil {
+		t.Fatalf("expected rollback --db to reject unknown harness version")
+	}
+
+	// Verify CLI `karsi-rsi ingest` directly against SQLite campaign_submissions without --summaries.
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "cli-ledger", State: "active"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "cli-ledger", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b0",
+	}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk1", Purpose: "score", ParentID: "root", SourceSHA256: "s1", SourceExt: ".py", Family: "split_kv",
+	})
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, _ = db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":22.0,"weighted_sol":0.71}`,
+	})
+	conf, _, _ := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk2", Purpose: store.PurposeConfirm, ParentID: sub.ID, SourceSHA256: "s1", SourceExt: ".py",
+	})
+	_, _ = db.FinishSubmission(ctx, conf.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + sub.ID + `","gain_vs_baseline_pct":21.8}`,
+	})
+	_ = db.Close()
+	if err := run([]string{"ingest", "--db", dbPath, "--campaign", "cli-ledger"}); err != nil {
+		t.Fatalf("ingest campaign_submissions CLI failed: %v", err)
 	}
 	if err := run([]string{"audit", "--db", dbPath, "--campaign", "cli-test"}); err != nil {
 		t.Fatalf("audit CLI failed: %v", err)

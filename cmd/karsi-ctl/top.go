@@ -113,7 +113,10 @@ func runTop(ctx context.Context, opts TopOptions) error {
 		if opts.Table {
 			return datarsi.RenderBoardTable(suite, ropts), nil
 		}
-		return datarsi.RenderBoardTUIWithDetail(suite, ropts, detail), nil
+		if opts.HideDetail {
+			return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0), nil
+		}
+		return datarsi.RenderBoardTUI(suite, ropts), nil
 	}
 
 	singleShot := opts.Once || !isTTY || (opts.Table && !opts.Live)

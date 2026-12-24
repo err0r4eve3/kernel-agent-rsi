@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -213,9 +214,10 @@ func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
 	if len(rrep.SelectedArms) != 4 || rrep.PortfolioSpeedupVsBestSingle <= 1.0 {
 		t.Fatalf("expected portfolio to beat best single, got %+v", rrep)
 	}
-	rmap, err := c.FitRouter(feats, lats, 4, 0, "interpolate")
-	if err != nil {
-		t.Fatalf("FitRouter: %v", err)
+	var rmap map[string]any
+	rawRouter, _ := json.Marshal(rrep)
+	if err := json.Unmarshal(rawRouter, &rmap); err != nil {
+		t.Fatalf("unmarshal router report: %v", err)
 	}
 	sel, err := c.SelectRouter(rmap, []float64{64, 8192}, true)
 	if err != nil {

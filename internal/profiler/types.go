@@ -17,6 +17,7 @@ const (
 	BackendNCU        = "ncu"
 	BackendNSys       = "nsys"
 	BackendMcProfiler = "mcprofiler"
+	BackendMcTracer   = "mctracer"
 	BackendRocprofV3  = "rocprofv3"
 	BackendCustom     = "custom"
 )

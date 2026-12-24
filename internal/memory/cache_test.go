@@ -32,7 +32,7 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 		}
 	}
 
-	readsBefore := st.EpisodeDiskReads()
+	readsBefore := st.episodeDiskReads()
 	for i := 0; i < 50; i++ {
 		eps, err := st.ListEpisodes()
 		if err != nil || len(eps) != n {
@@ -46,7 +46,7 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 			t.Fatalf("FindMixedEffects iter %d: len=%d err=%v", i, len(hits), err)
 		}
 	}
-	readsDelta := st.EpisodeDiskReads() - readsBefore
+	readsDelta := st.episodeDiskReads() - readsBefore
 	if readsDelta > 0 {
 		t.Fatalf("expected 0 extra disk reads across 150 cached calls after appends, got %d", readsDelta)
 	}
@@ -70,7 +70,7 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 	if err != nil || len(eps2) != n {
 		t.Fatalf("ListEpisodes after out-of-band write: len=%d err=%v", len(eps2), err)
 	}
-	if st.EpisodeDiskReads() <= readsBefore {
+	if st.episodeDiskReads() <= readsBefore {
 		t.Fatalf("expected cache invalidation disk read after out-of-band file size change")
 	}
 }

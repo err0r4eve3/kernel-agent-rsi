@@ -15,8 +15,8 @@
 - 六大规范面：子进程隔离→`internal/proc`，存储→`internal/store`，探针→`internal/probe`，工具→`internal/tools`，LLM 网关→`internal/gateway`，资源调度→`internal/scheduler`。禁止在其他包另起平行栈、直发 LLM HTTP 或直调 SMI/读 `/proc`。
 
 ## 真边界与架构门禁
-- 新增功能或宣称完成前，必须通过：`make test`（含 `-timeout 120s`）、`make test-race`、`make check`（含 `arch_lint.sh` A1–A7 与 `real_boundary_audit.sh` C1–C5 及其 `--selftest`、`go vet`、原生 `leak-check` 0 命中、`demo`）。
-- 契约守卫：CLI `usage()`、MCP `tools/list` 与根目录限制、`optimize --config` 零值/覆写、单一 `buildTurn` 请求构造、`RunOptimize` 真门禁覆盖及 `DefaultEnforcers()` 路径有效性均由测试强校验，禁止绕过。
+- 新增功能或宣称完成前，必须通过：`make test`（含 `-timeout 120s`）、`make test-race`、`make check`（含 `arch_lint.sh` A1–A8 与 `real_boundary_audit.sh` C1–C11 及其 `--selftest`、`go vet`、原生 `leak-check` 0 命中、`demo`）。
+- 契约守卫：CLI `usage()`、MCP `tools/list` 与根目录限制、`optimize --config` 零值/覆写、单一 `buildTurn` 请求构造、`RunOptimize` 真门禁覆盖、冻结包（`internal/orchestrate`、`internal/relay`）导入隔离、SQLite 表读写闭环、`internal/*` 零孤儿导出、聚焦 MCP `<hint>` 工具可达及 `DefaultEnforcers()` 路径有效性均由脚本或测试强校验，禁止绕过。
 - 禁止把 mock 测试全绿、合成适配器或“改常数”测试脚本冒充真实 GPU 闭环；示例文件必须存在且自过 T0 `karsi-verify lint`，核心校验 API 与 `internal/` 包不得 0 生产调用方。
 - 遇到不确定的优化重点或硬件行为时，先读 `docs/campaign-lessons-flash-c600.md`、`scratch/2026-12-22-review/report.md` 与揭榜挂帅 / `UQ-agent` 原始记录，禁止盲猜。
 

@@ -301,7 +301,7 @@ func (r *optimizeRun) initProbes() {
 	}
 	r.sched = r.cfg.Scheduler
 	if r.sched == nil {
-		r.sched = scheduler.New(r.probeReg, nil, r.cfg.OrchestrateClient, r.cfg.Store)
+		r.sched = scheduler.New(r.probeReg, r.cfg.OrchestrateClient, r.cfg.Store)
 	}
 }
 

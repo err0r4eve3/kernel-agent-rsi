@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 9
+const SchemaVersion = 10
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -93,6 +93,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV9(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v9: %w", err)
+	}
+	if err := migrateToV10(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v10: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -220,6 +224,34 @@ func migrateToV7(sqlDB *sql.DB) error {
 	if !cols["quota_exempt"] {
 		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1));`); err != nil {
 			return fmt.Errorf("add column quota_exempt: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateToV10 idempotently adds evidence_refs_json to existing campaign_submissions tables.
+func migrateToV10(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_submissions);`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(cols) > 0 && !cols["evidence_refs_json"] {
+		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]';`); err != nil {
+			return fmt.Errorf("add column evidence_refs_json: %w", err)
 		}
 	}
 	return nil
@@ -461,8 +493,8 @@ const searchNodeCols = `
 	dna_json, code_hash, code_len, depth, speedup_pct, valid, regressed,
 	visits, total_value, case_speedups_json, phase_timing_json, seq, created_at`
 
-// GetSearchNode retrieves a single node by (campaignID, nodeID).
-func (d *DB) GetSearchNode(ctx context.Context, campaignID, nodeID string) (SearchNodeRecord, error) {
+// getSearchNode retrieves a single node by (campaignID, nodeID).
+func (d *DB) getSearchNode(ctx context.Context, campaignID, nodeID string) (SearchNodeRecord, error) {
 	row := d.sql.QueryRowContext(ctx,
 		`SELECT `+searchNodeCols+` FROM search_nodes WHERE campaign_id = ? AND node_id = ?`,
 		campaignID, nodeID,
@@ -491,8 +523,8 @@ func (d *DB) ListSearchNodes(ctx context.Context, campaignID string) ([]SearchNo
 	return out, rows.Err()
 }
 
-// BestSearchNode returns the highest-speedup valid, non-regressed node in campaignID.
-func (d *DB) BestSearchNode(ctx context.Context, campaignID string) (SearchNodeRecord, bool, error) {
+// bestSearchNode returns the highest-speedup valid, non-regressed node in campaignID.
+func (d *DB) bestSearchNode(ctx context.Context, campaignID string) (SearchNodeRecord, bool, error) {
 	row := d.sql.QueryRowContext(ctx,
 		`SELECT `+searchNodeCols+` FROM search_nodes
 		 WHERE campaign_id = ? AND valid = 1 AND regressed = 0

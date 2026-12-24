@@ -36,7 +36,7 @@ func TestBenchImportersAndAblationReport(t *testing.T) {
 		t.Fatalf("AmdahlRank failed: %+v err=%v", ranked, err)
 	}
 
-	md, arms := BuildAblationReport([]AblationArm{
+	md, arms := buildAblationReport([]AblationArm{
 		{Name: "bare", Points: []search.CostPoint{{ID: "a", Speedup: 1.2, TotalCostUSD: 1.0, Valid: true}}},
 		{Name: "karsi", Points: []search.CostPoint{{ID: "b", Speedup: 1.5, TotalCostUSD: 1.0, Valid: true}}},
 	})

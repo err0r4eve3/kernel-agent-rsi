@@ -58,18 +58,8 @@ func OpenPool(root string, slots []string) (*Pool, error) {
 	return p, nil
 }
 
-// EnqueueSlot submits a job explicitly to the named GPU slot.
-func (p *Pool) EnqueueSlot(slot string, req EnqueueRequest) (string, Job, error) {
-	q, ok := p.Queues[slot]
-	if !ok {
-		return "", Job{}, fmt.Errorf("unknown GPU slot %q", slot)
-	}
-	job, err := q.Enqueue(req)
-	return slot, job, err
-}
-
-// EnqueueLeastLoaded selects the slot with the fewest active (RUNNING + QUEUED) jobs.
-func (p *Pool) EnqueueLeastLoaded(req EnqueueRequest) (string, Job, error) {
+// enqueueLeastLoaded selects the slot with the fewest active (RUNNING + QUEUED) jobs.
+func (p *Pool) enqueueLeastLoaded(req EnqueueRequest) (string, Job, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	bestSlot := ""
@@ -112,8 +102,8 @@ func (p *Pool) TickAll() (PoolStatus, error) {
 	return out, firstErr
 }
 
-// DrainAll ticks every slot until all queued and running jobs complete or timeout expires.
-func (p *Pool) DrainAll(timeout, poll time.Duration) (PoolStatus, error) {
+// drainAll ticks every slot until all queued and running jobs complete or timeout expires.
+func (p *Pool) drainAll(timeout, poll time.Duration) (PoolStatus, error) {
 	if poll <= 0 {
 		poll = 40 * time.Millisecond
 	}

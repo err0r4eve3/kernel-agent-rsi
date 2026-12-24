@@ -134,7 +134,7 @@ func TestToolLoopRequestCarriesRunFactsAndUnsubmittedTrials(t *testing.T) {
 }
 
 func TestLessonsAreSentOnceUntilTheyChange(t *testing.T) {
-	s := NewPrefixSession("sys", "base", 0, 2)
+	s := newPrefixSession("sys", "base", 0, 2)
 	send := func(lesson string, repair int) string {
 		turn := s.Prepare(DeltaInput{ParentID: "root", ActiveLessons: lesson, RepairAttempt: repair}, "base", nil)
 		s.CommitPrepared(turn, "{}")

@@ -336,3 +336,39 @@ func TestExcludeBackendsKeepsCardsThatOnlyMentionTheBackend(t *testing.T) {
 		t.Error("RDNA3 scope dropped a generic card")
 	}
 }
+
+func TestArchFamilyMatchingRecallsGfx1100WithoutCrossVendorBleed(t *testing.T) {
+	st, err := Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasGfx1100Card := func(hits []SearchHit) bool {
+		for _, h := range hits {
+			for _, a := range h.Arch {
+				if a == "gfx1100" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, archAlias := range []string{"rocm", "rdna3", "gfx1100"} {
+		hits := st.SearchWithOptions("wave32 mla paged decode splitk vector load", SearchOptions{
+			Limit:       30,
+			RequireArch: archAlias,
+		})
+		if !hasGfx1100Card(hits) {
+			t.Fatalf("RequireArch=%q failed to recall gfx1100 JSON cards (got %d hits)", archAlias, len(hits))
+		}
+	}
+	// Cross-vendor or sibling AMD CDNA3 arch must NOT match RDNA3 gfx1100-only cards.
+	for _, foreignArch := range []string{"sm_89", "gfx942"} {
+		hits := st.SearchWithOptions("wave32 mla paged decode splitk vector load", SearchOptions{
+			Limit:       30,
+			RequireArch: foreignArch,
+		})
+		if hasGfx1100Card(hits) {
+			t.Fatalf("RequireArch=%q leaked a gfx1100-only card into foreign arch hits", foreignArch)
+		}
+	}
+}

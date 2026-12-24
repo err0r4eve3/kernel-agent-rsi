@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -11,6 +14,19 @@ func TestKarsiCtlEndToEnd(t *testing.T) {
 	dbPath := filepath.Join(dir, "karsi.sqlite")
 	script := filepath.Join(dir, "bench.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refArt := filepath.Join(dir, "ref.json")
+	subjArt := filepath.Join(dir, "subj.json")
+	if err := os.WriteFile(refArt, []byte(`{"cells":{"0":[100.0,100.0,100.0]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subjArt, []byte(`{"cells":{"0":[50.0,50.0,50.0]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revReq := filepath.Join(dir, "claim-req.json")
+	reqJSON := `{"campaign_id":"c1","target_id":"n1","claim":"50% latency reduction","claimed_delta_pct":-50.0,"subject_artifact":` + `"` + filepath.ToSlash(subjArt) + `"` + `,"reference_artifact":` + `"` + filepath.ToSlash(refArt) + `"` + `,"seal_root":` + `"` + filepath.ToSlash(dir) + `"` + `,"protocol":{"Name":"MLA","WorkloadKind":"attn","PrimaryMetric":"us","Direction":"minimize","MinReplicates":3,"MinWinPct":1.0},"cells":[{"CellIndex":0,"Label":"c0","Weight":1.0}]}`
+	if err := os.WriteFile(revReq, []byte(reqJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -26,10 +42,36 @@ func TestKarsiCtlEndToEnd(t *testing.T) {
 		{"task", "suspend", "--db", dbPath, "--id", "t1", "--checkpoint", `{"iter":3}`},
 		{"task", "branch", "--db", dbPath, "--parent", "t1", "--from-node", "n2", "--id", "t1-fork"},
 		{"task", "list", "--db", dbPath, "--session", "t1"},
+		{"review", "claim", "--db", dbPath, "--request", revReq},
 	}
 	for _, args := range steps {
 		if err := run(args); err != nil {
 			t.Fatalf("run(%v) failed: %v", args, err)
+		}
+	}
+
+	// Verify review list returns the persisted review both unfiltered and filtered by --campaign.
+	for _, listArgs := range [][]string{
+		{"review", "list", "--db", dbPath},
+		{"review", "list", "--db", dbPath, "--campaign", "c1"},
+	} {
+		origStdout := os.Stdout
+		rPipe, wPipe, perr := os.Pipe()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		os.Stdout = wPipe
+		rerr := run(listArgs)
+		_ = wPipe.Close()
+		os.Stdout = origStdout
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, rPipe)
+		_ = rPipe.Close()
+		if rerr != nil {
+			t.Fatalf("run(%v) failed: %v", listArgs, rerr)
+		}
+		if !strings.Contains(buf.String(), `"CampaignID": "c1"`) || !strings.Contains(buf.String(), `"TargetID": "n1"`) {
+			t.Fatalf("expected persisted review row in %v output, got:\n%s", listArgs, buf.String())
 		}
 	}
 

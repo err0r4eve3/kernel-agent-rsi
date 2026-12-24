@@ -14,7 +14,7 @@ __global__ void k(const float* a, float* b, int n) {
 }
 // footer locked`
 
-	if !HasLockMarkers(parent) {
+	if !hasLockMarkers(parent) {
 		t.Fatalf("expected HasLockMarkers=true")
 	}
 

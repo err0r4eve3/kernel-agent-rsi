@@ -135,13 +135,3 @@ func recordTelemetryExtras(proto map[string]any, tel Telemetry, phase string) {
 		proto["throttle_reasons"] = tel.ThrottleReasons
 	}
 }
-
-// ParseRocmPids delegates to probe.ParseRocmPids.
-func ParseRocmPids(stdout, stderr string) (int, error) {
-	return probe.ParseRocmPids(stdout, stderr)
-}
-
-// CountPIDLines delegates to probe.CountPIDLines.
-func CountPIDLines(out string) int {
-	return probe.CountPIDLines(out)
-}

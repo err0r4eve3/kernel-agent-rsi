@@ -212,21 +212,23 @@ type FailureCluster struct {
 
 // QualityAudit summarizes dataset health checks distilled from AutoSFT and Meta-Autodata.
 type QualityAudit struct {
-	CampaignID          string           `json:"campaign_id"`
-	TotalTrajectories   int              `json:"total_trajectories"`
-	PositiveCount       int              `json:"positive_count"`
-	NegativeCount       int              `json:"negative_count"`
-	AntiHackNegatives   int              `json:"anti_hack_negatives"`
-	MaskedCount         int              `json:"masked_count"`
-	RegradedCount       int              `json:"regraded_count"`
-	ChainCount          int              `json:"chain_count"`
-	CompileRecoveries   int              `json:"compile_recoveries"`
-	ChainRecoveryRate   float64          `json:"chain_recovery_rate"`
-	TemplateDupClusters int              `json:"template_dup_clusters"`
-	TemplateDupExcess   int              `json:"template_dup_excess"`
-	ZeroVarianceGroups  int              `json:"zero_variance_groups"`
-	DifficultyCounts    map[string]int   `json:"difficulty_counts"`
-	TopFailureClusters  []FailureCluster `json:"top_failure_clusters"`
+	CampaignID           string            `json:"campaign_id"`
+	TotalTrajectories    int               `json:"total_trajectories"`
+	PositiveCount        int               `json:"positive_count"`
+	NegativeCount        int               `json:"negative_count"`
+	AntiHackNegatives    int               `json:"anti_hack_negatives"`
+	MaskedCount          int               `json:"masked_count"`
+	RegradedCount        int               `json:"regraded_count"`
+	ChainCount           int               `json:"chain_count"`
+	CompileRecoveries    int               `json:"compile_recoveries"`
+	ChainRecoveryRate    float64           `json:"chain_recovery_rate"`
+	TemplateDupClusters  int               `json:"template_dup_clusters"`
+	TemplateDupExcess    int               `json:"template_dup_excess"`
+	ZeroVarianceGroups   int               `json:"zero_variance_groups"`
+	DifficultyCounts     map[string]int    `json:"difficulty_counts"`
+	TopFailureClusters   []FailureCluster  `json:"top_failure_clusters"`
+	DatasetManifests     []DatasetManifest `json:"dataset_manifests,omitempty"`
+	HarnessVersionsCount int               `json:"harness_versions_count,omitempty"`
 }
 
 // DataSampleV2 is one redacted JSONL row emitted by ExportDatasetArm.

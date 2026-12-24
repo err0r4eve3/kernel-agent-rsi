@@ -40,12 +40,6 @@ type PrefixSession struct {
 	milestoneNotes []string
 }
 
-// NewPrefixSession creates a new append-only session anchored on the immutable system prompt
-// and focused baseline root source.
-func NewPrefixSession(systemPrompt, baselineSource string, maxSourceBytes, maxTurns int) *PrefixSession {
-	return NewPrefixSessionWithOptions(systemPrompt, baselineSource, maxSourceBytes, maxTurns, false)
-}
-
 // NewPrefixSessionWithOptions creates a PrefixSession with optional hashline anchors on the baseline source.
 func NewPrefixSessionWithOptions(systemPrompt, baselineSource string, maxSourceBytes, maxTurns int, hashlineBase bool) *PrefixSession {
 	if maxTurns <= 0 {
@@ -67,29 +61,12 @@ func NewPrefixSessionWithOptions(systemPrompt, baselineSource string, maxSourceB
 	}
 }
 
-// SnapshotForTurn returns an immutable copy of base + history + {user: deltaUser}.
-func (s *PrefixSession) SnapshotForTurn(deltaUser string) []ChatMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.snapshotLocked(deltaUser)
-}
-
 func (s *PrefixSession) snapshotLocked(deltaUser string) []ChatMessage {
 	out := make([]ChatMessage, 0, len(s.base)+len(s.history)+1)
 	out = append(out, s.base...)
 	out = append(out, s.history...)
 	out = append(out, ChatMessage{Role: "user", Content: deltaUser})
 	return out
-}
-
-// CommitTurn appends one completed (user_delta, compact_assistant) pair to history.
-// When history exceeds maxTurns, it performs block/epoch compaction ONCE (preserving
-// the immutable base and the just-committed pair) instead of per-turn sliding-window
-// eviction that destroys KV prefix cache on every subsequent turn.
-func (s *PrefixSession) CommitTurn(deltaUser, compactAssistant string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.commitLocked(deltaUser, compactAssistant)
 }
 
 func (s *PrefixSession) commitLocked(deltaUser, compactAssistant string) {
@@ -218,13 +195,6 @@ func LoadPrefixSession(path string) (*PrefixSession, error) {
 		hashlineBase:   doc.HashlineBase,
 		milestoneNotes: doc.MilestoneNotes,
 	}, nil
-}
-
-// TurnCount returns the number of committed turns currently in history.
-func (s *PrefixSession) TurnCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.history) / 2
 }
 
 // CompactAssistantJSON strips thinking, token stats, and whitespace into a minimal single-line JSON.

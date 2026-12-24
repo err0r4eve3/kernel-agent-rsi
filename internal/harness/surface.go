@@ -288,9 +288,3 @@ func DiffTrees(base, next Tree) map[string][]string {
 		"removed":  removed,
 	}
 }
-
-// WrapEvidenceBoundary marks untrusted traces/outputs as data rather than instructions
-// (distilled from Harness2 EVIDENCE_BOUNDARY).
-func WrapEvidenceBoundary(label, data string) string {
-	return fmt.Sprintf("<evidence name=%q trust=\"data-only\">\n%s\n</evidence>\n", label, data)
-}

@@ -18,7 +18,7 @@ func TestLocalJobCredentials(t *testing.T) {
 		if _, err := Start(dir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Follow(dir, 20*time.Second, 20*time.Millisecond); err != nil {
+		if _, err := follow(dir, 20*time.Second, 20*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "work", "out"))

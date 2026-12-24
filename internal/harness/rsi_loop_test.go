@@ -254,3 +254,172 @@ func TestFlywheelClosedLoop(t *testing.T) {
 		t.Fatal("expected non-empty active context sample")
 	}
 }
+
+func TestHarnessRSIRejectsEmptyFilenameOnlyStubCandidate(t *testing.T) {
+	ctx := context.Background()
+	db := openHarnessTestDB(t)
+	stateDir := t.TempDir()
+
+	// Empty DB so ProposeReflectiveCandidates produces no domain/invariant tree,
+	// leaving only our ExtraCandidates filename-only stub.
+	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            "hv-empty-stub",
+		CampaignID:           "c-empty",
+		StateDir:             stateDir,
+		RequireNoHarnessFail: true,
+		ExtraCandidates: map[string]Tree{
+			"filename-only": {
+				"kb/slow-fast-lessons.md":       "",
+				"skills/failure-guard/SKILL.md": "",
+			},
+		},
+		Tasks: []HarnessEvalTask{
+			{ID: "t-content", RequiredTokens: []string{"slow-fast-lessons"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunHarnessRSI: %v", err)
+	}
+	if rec.Approved {
+		t.Fatalf("expected empty filename-only stub candidate rejected, got approved=%+v", rec)
+	}
+	if sc := rec.Arms["filename-only"].CaseScores[0]; sc != 0.0 {
+		t.Fatalf("expected filename-only empty file to score 0.0 on content check, got %v", sc)
+	}
+}
+
+func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T) {
+	ctx := context.Background()
+	db := openHarnessTestDB(t)
+	stateDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "fw-ledger")
+
+	// 1. Seed a NOT_CONFIRMED campaign with a high in-loop score GAIN.
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-unconf", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "c-unconf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "sha-u0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subU, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "c-unconf-s0001", CampaignID: "c-unconf", DedupKey: "dk-u1", Purpose: "score",
+		ParentID: "root", SourceSHA256: "sha-u1", SourceExt: ".py", Family: "tiling-smem", Hypothesis: "unconfirmed tile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, subU.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  1200,
+		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":45.0,"weighted_sol":0.78}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subUC, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "c-unconf-s0002", CampaignID: "c-unconf", DedupKey: "dk-u2", Purpose: store.PurposeConfirm,
+		ParentID: subU.ID, SourceSHA256: "sha-u1", SourceExt: ".py",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, subUC.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  1500,
+		ResultJSON: `{"verdict":"NOT_CONFIRMED","gain_vs_baseline_pct":-2.0}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	repUnconf, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
+		RunID:      "fw-unconf",
+		CampaignID: "c-unconf",
+		StateDir:   stateDir,
+		OutDir:     filepath.Join(outDir, "unconf"),
+	})
+	if err != nil {
+		t.Fatalf("RunFlywheelCycle(unconf): %v", err)
+	}
+	if repUnconf.CurateReport.PairsAdded != 0 {
+		t.Fatalf("unconfirmed campaign must admit 0 slow->fast pairs, got %+v", repUnconf.CurateReport)
+	}
+
+	// 2. Seed a CONFIRMED campaign with source files and verified friction.
+	campDir := filepath.Join(t.TempDir(), "camp-conf")
+	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(campDir, "sources", "sha-base.py"), []byte("BLOCK_M = 32\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(campDir, "sources", "sha-win.py"), []byte("BLOCK_M = 128\nnum_warps = 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-conf", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "c-conf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "sha-base",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subWin, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "c-conf-s0001", CampaignID: "c-conf", DedupKey: "dk-c1", Purpose: "score",
+		ParentID: "root", ParentSHA256: "sha-base", SourceSHA256: "sha-win", SourceExt: ".py",
+		Family: "tiling-smem", Hypothesis: "widen BLOCK_M to 128",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, subWin.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  1400,
+		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":38.0,"weighted_sol":0.76}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subConf, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "c-conf-s0002", CampaignID: "c-conf", DedupKey: "dk-c2", Purpose: store.PurposeConfirm,
+		ParentID: subWin.ID, SourceSHA256: "sha-win", SourceExt: ".py",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, subConf.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  1600,
+		ResultJSON: `{"verdict":"CONFIRMED","champion":"c-conf-s0001","gain_vs_baseline_pct":37.2}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.RecordFriction(ctx, store.Friction{
+		CampaignID:  "c-conf",
+		Source:      store.FrictionAgent,
+		Kind:        "missing-capability",
+		Signature:   "kb-arch-mismatch",
+		Text:        "kb_search arch=rocm missed gfx1100 cards",
+		Submissions: []string{"c-conf-s0001"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	liveDir := t.TempDir()
+	repConf, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
+		RunID:       "fw-conf",
+		CampaignID:  "c-conf",
+		CampaignDir: campDir,
+		StateDir:    stateDir,
+		LiveDir:     liveDir,
+		OutDir:      filepath.Join(outDir, "conf"),
+	})
+	if err != nil {
+		t.Fatalf("RunFlywheelCycle(conf): %v", err)
+	}
+	if repConf.CurateReport.PairsAdded != 1 {
+		t.Fatalf("expected 1 verified slow->fast pair from CONFIRMED campaign, got %+v", repConf.CurateReport)
+	}
+	if !repConf.HarnessRSI.Approved {
+		t.Fatalf("expected DB-synthesized content retrieval tasks to approve reflective candidate, got %+v", repConf.HarnessRSI)
+	}
+}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -41,30 +42,31 @@ type CampaignContract struct {
 
 // Submission mirrors a row in campaign_submissions.
 type Submission struct {
-	ID           string `json:"id"`
-	CampaignID   string `json:"campaign_id"`
-	Seq          int64  `json:"seq"`
-	DedupKey     string `json:"-"`
-	Attempt      int    `json:"attempt"`
-	Purpose      string `json:"purpose"`
-	ParentID     string `json:"parent_id,omitempty"`
-	ParentSHA256 string `json:"parent_sha256,omitempty"`
-	SourceSHA256 string `json:"source_sha256"`
-	SourceExt    string `json:"source_ext,omitempty"`
-	Family       string `json:"family,omitempty"`
-	Hypothesis   string `json:"hypothesis,omitempty"`
-	CasesJSON    string `json:"-"`
-	State        string `json:"state"`
-	WorkerJob    string `json:"worker_job,omitempty"`
-	Retryable    bool   `json:"retryable,omitempty"`
-	ZeroGPUT0    bool   `json:"zero_gpu_t0,omitempty"`
-	QuotaExempt  bool   `json:"quota_exempt,omitempty"`
-	GPUMillis    int64  `json:"gpu_ms"`
-	ResultJSON   string `json:"-"`
-	Reason       string `json:"reason,omitempty"`
-	CreatedAt    string `json:"created_at"`
-	StartedAt    string `json:"started_at,omitempty"`
-	FinishedAt   string `json:"finished_at,omitempty"`
+	ID           string   `json:"id"`
+	CampaignID   string   `json:"campaign_id"`
+	Seq          int64    `json:"seq"`
+	DedupKey     string   `json:"-"`
+	Attempt      int      `json:"attempt"`
+	Purpose      string   `json:"purpose"`
+	ParentID     string   `json:"parent_id,omitempty"`
+	ParentSHA256 string   `json:"parent_sha256,omitempty"`
+	SourceSHA256 string   `json:"source_sha256"`
+	SourceExt    string   `json:"source_ext,omitempty"`
+	Family       string   `json:"family,omitempty"`
+	Hypothesis   string   `json:"hypothesis,omitempty"`
+	EvidenceRefs []string `json:"evidence_refs,omitempty"`
+	CasesJSON    string   `json:"-"`
+	State        string   `json:"state"`
+	WorkerJob    string   `json:"worker_job,omitempty"`
+	Retryable    bool     `json:"retryable,omitempty"`
+	ZeroGPUT0    bool     `json:"zero_gpu_t0,omitempty"`
+	QuotaExempt  bool     `json:"quota_exempt,omitempty"`
+	GPUMillis    int64    `json:"gpu_ms"`
+	ResultJSON   string   `json:"-"`
+	Reason       string   `json:"reason,omitempty"`
+	CreatedAt    string   `json:"created_at"`
+	StartedAt    string   `json:"started_at,omitempty"`
+	FinishedAt   string   `json:"finished_at,omitempty"`
 }
 
 // Terminal reports whether the submission can no longer change.
@@ -98,14 +100,18 @@ type SubmissionOutcome struct {
 }
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
+	source_ext, family, hypothesis, evidence_refs_json, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
 const submissionColsFmt = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, %s, %s, gpu_ms, result_json, reason,
+	source_ext, family, hypothesis, %s, cases_json, state, worker_job, retryable, %s, %s, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
-func formatSubmissionCols(hasZeroGPUT0, hasQuotaExempt bool) string {
+func formatSubmissionCols(hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs bool) string {
+	eExpr := "'[]' AS evidence_refs_json"
+	if hasEvidenceRefs {
+		eExpr = "evidence_refs_json"
+	}
 	zExpr := "0 AS zero_gpu_t0"
 	if hasZeroGPUT0 {
 		zExpr = "zero_gpu_t0"
@@ -114,17 +120,21 @@ func formatSubmissionCols(hasZeroGPUT0, hasQuotaExempt bool) string {
 	if hasQuotaExempt {
 		qExpr = "quota_exempt"
 	}
-	return fmt.Sprintf(submissionColsFmt, zExpr, qExpr)
+	return fmt.Sprintf(submissionColsFmt, eExpr, zExpr, qExpr)
 }
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
 	var retryable, zeroGPUT0, quotaExempt int
+	var evidenceJSON string
 	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
-		&s.SourceExt, &s.Family, &s.Hypothesis, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.SourceExt, &s.Family, &s.Hypothesis, &evidenceJSON, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.GPUMillis, &s.ResultJSON, &s.Reason,
 		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
 	s.Retryable = retryable == 1
 	s.ZeroGPUT0 = zeroGPUT0 == 1
 	s.QuotaExempt = quotaExempt == 1
+	if evidenceJSON != "" && evidenceJSON != "[]" {
+		_ = json.Unmarshal([]byte(evidenceJSON), &s.EvidenceRefs)
+	}
 	return s, err
 }
 
@@ -171,10 +181,10 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 
 func queryTableHasCols(ctx context.Context, q interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}) (hasZeroGPUT0, hasQuotaExempt bool) {
+}) (hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs bool) {
 	rows, err := q.QueryContext(ctx, `PRAGMA table_info(campaign_submissions);`)
 	if err != nil {
-		return true, true
+		return true, true, true
 	}
 	defer rows.Close()
 	sawAny := false
@@ -189,20 +199,22 @@ func queryTableHasCols(ctx context.Context, q interface {
 				hasZeroGPUT0 = true
 			case "quota_exempt":
 				hasQuotaExempt = true
+			case "evidence_refs_json":
+				hasEvidenceRefs = true
 			}
 		}
 	}
 	if !sawAny {
-		return true, true
+		return true, true, true
 	}
-	return hasZeroGPUT0, hasQuotaExempt
+	return hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs
 }
 
 func getUsage(ctx context.Context, q interface {
 	rowQuerier
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }, c CampaignContract) (CampaignUsage, error) {
-	hasZero, hasExempt := queryTableHasCols(ctx, q)
+	hasZero, hasExempt, _ := queryTableHasCols(ctx, q)
 	zCol, pZCol, qCol := "0", "0", "0"
 	if hasZero {
 		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
@@ -360,12 +372,18 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 		if s.QuotaExempt {
 			quotaExemptInt = 1
 		}
+		evJSON := "[]"
+		if len(s.EvidenceRefs) > 0 {
+			if b, merr := json.Marshal(s.EvidenceRefs); merr == nil {
+				evJSON = string(b)
+			}
+		}
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
-				source_sha256, source_ext, family, hypothesis, cases_json, state, quota_exempt, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				source_sha256, source_ext, family, hypothesis, evidence_refs_json, cases_json, state, quota_exempt, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.ID, s.CampaignID, s.Seq, s.DedupKey, s.Attempt, s.Purpose, s.ParentID, s.ParentSHA256,
-			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, s.CasesJSON, s.State, quotaExemptInt, s.CreatedAt)
+			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, evJSON, s.CasesJSON, s.State, quotaExemptInt, s.CreatedAt)
 		out, created = s, err == nil
 		return err
 	})
@@ -455,8 +473,8 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 // submissionSelectCols replaces the columns that a ledger from before schema 6 or 7 lacks. A read-only audit
 // never migrates such a ledger.
 func (d *DB) submissionSelectCols(ctx context.Context) string {
-	hasZero, hasExempt := queryTableHasCols(ctx, d.sql)
-	return formatSubmissionCols(hasZero, hasExempt)
+	hasZero, hasExempt, hasEvidence := queryTableHasCols(ctx, d.sql)
+	return formatSubmissionCols(hasZero, hasExempt, hasEvidence)
 }
 
 // ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.
@@ -499,11 +517,13 @@ func (d *DB) ListCampaignIDs(ctx context.Context) ([]string, error) {
 	return out, srows.Err()
 }
 
-// ListSubmissions returns the campaign's submissions in submission order, optionally in one state only.
+// ListSubmissions returns submissions in submission order, optionally filtered by campaignID and/or state.
 func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]Submission, error) {
 	cols := d.submissionSelectCols(ctx)
 	rows, err := d.sql.QueryContext(ctx, `SELECT `+cols+`
-		FROM campaign_submissions WHERE campaign_id = ? AND (? = '' OR state = ?) ORDER BY seq`, campaignID, state, state)
+		FROM campaign_submissions
+		WHERE (? = '' OR campaign_id = ?) AND (? = '' OR state = ?)
+		ORDER BY campaign_id, seq`, campaignID, campaignID, state, state)
 	if err != nil {
 		return nil, err
 	}

@@ -294,74 +294,36 @@ func attachGatewayClientFromProposer(ocfg *search.OptimizeConfig, prop search.Pr
 		sessionHeader = "x-opencode-session"
 		stickyID = deriveToolLoopStickySessionID(ocfg.ControlPath, op.Model)
 	}
-	cl := gateway.NewLLMClient(map[string]gateway.RoleProfile{
-		"strong_proposer": {
-			Name:               "strong_proposer",
-			BaseURL:            op.BaseURL,
-			Model:              op.Model,
-			APIKeyEnv:          op.APIKeyEnv,
-			AllowNoAPIKey:      op.AllowNoAPIKey,
-			ThinkingDialect:    dialect,
-			ThinkingMode:       strongMode,
-			MaxTokens:          maxTok,
-			Temperature:        tempPtr,
-			ThinkingCharCap:    op.MaxReasoningChars,
-			Concurrency:        4,
-			Stream:             op.Stream,
-			ChunkTimeout:       op.ChunkTimeout,
-			Timeout:            op.Timeout,
-			MaxRetries:         op.MaxRetries,
-			ResponseFormatJSON: op.ResponseFormatJSON,
-			SessionHeader:      sessionHeader,
-			StickySessionID:    stickyID,
-			ExtraHeaders:       op.ExtraHeaders,
-			ExtraBody:          op.ExtraBody,
-		},
-		"fast_worker": {
-			Name:               "fast_worker",
-			BaseURL:            op.BaseURL,
-			Model:              op.Model,
-			APIKeyEnv:          op.APIKeyEnv,
-			AllowNoAPIKey:      op.AllowNoAPIKey,
-			ThinkingDialect:    dialect,
-			ThinkingMode:       repairMode,
-			MaxTokens:          repairMaxTok,
-			Temperature:        tempPtr,
-			ThinkingCharCap:    op.MaxReasoningChars,
-			Concurrency:        4,
-			Stream:             op.Stream,
-			ChunkTimeout:       op.ChunkTimeout,
-			Timeout:            op.Timeout,
-			MaxRetries:         op.MaxRetries,
-			ResponseFormatJSON: op.ResponseFormatJSON,
-			SessionHeader:      sessionHeader,
-			StickySessionID:    stickyID,
-			ExtraHeaders:       op.ExtraHeaders,
-			ExtraBody:          op.ExtraBody,
-		},
-		"repairer": {
-			Name:               "repairer",
-			BaseURL:            op.BaseURL,
-			Model:              op.Model,
-			APIKeyEnv:          op.APIKeyEnv,
-			AllowNoAPIKey:      op.AllowNoAPIKey,
-			ThinkingDialect:    dialect,
-			ThinkingMode:       repairMode,
-			MaxTokens:          repairMaxTok,
-			Temperature:        tempPtr,
-			ThinkingCharCap:    op.MaxReasoningChars,
-			Concurrency:        4,
-			Stream:             op.Stream,
-			ChunkTimeout:       op.ChunkTimeout,
-			Timeout:            op.Timeout,
-			MaxRetries:         op.MaxRetries,
-			ResponseFormatJSON: op.ResponseFormatJSON,
-			SessionHeader:      sessionHeader,
-			StickySessionID:    stickyID,
-			ExtraHeaders:       op.ExtraHeaders,
-			ExtraBody:          op.ExtraBody,
-		},
-	})
+	var profiles map[string]gateway.RoleProfile
+	if fastModel := strings.TrimSpace(os.Getenv("KARSI_FAST_WORKER_MODEL")); fastModel != "" && !strings.EqualFold(fastModel, op.Model) {
+		profiles = gateway.NewDualModelProfiles(op.BaseURL, op.Model, fastModel, dialect, dialect, op.APIKeyEnv)
+	} else {
+		profiles = gateway.NewDualIntensityProfiles(op.BaseURL, op.Model, dialect, op.APIKeyEnv)
+	}
+	for role, prof := range profiles {
+		prof.AllowNoAPIKey = op.AllowNoAPIKey
+		prof.Temperature = tempPtr
+		prof.ThinkingCharCap = op.MaxReasoningChars
+		prof.Concurrency = 4
+		prof.Stream = op.Stream
+		prof.ChunkTimeout = op.ChunkTimeout
+		prof.Timeout = op.Timeout
+		prof.MaxRetries = op.MaxRetries
+		prof.ResponseFormatJSON = op.ResponseFormatJSON
+		prof.SessionHeader = sessionHeader
+		prof.StickySessionID = stickyID
+		prof.ExtraHeaders = op.ExtraHeaders
+		prof.ExtraBody = op.ExtraBody
+		if role == "strong_proposer" {
+			prof.ThinkingMode = strongMode
+			prof.MaxTokens = maxTok
+		} else {
+			prof.ThinkingMode = repairMode
+			prof.MaxTokens = repairMaxTok
+		}
+		profiles[role] = prof
+	}
+	cl := gateway.NewLLMClient(profiles)
 	if ocfg.OutputDir != "" {
 		cl.TracePath = filepath.Join(ocfg.OutputDir, "llm-trace.jsonl")
 	}

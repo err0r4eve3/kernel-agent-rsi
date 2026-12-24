@@ -55,55 +55,6 @@ CREATE TABLE IF NOT EXISTS rounds (
     UNIQUE (campaign_id, round_number)
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS hypotheses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-    round_id INTEGER REFERENCES rounds(id) ON DELETE SET NULL,
-    family TEXT NOT NULL,
-    target_scope TEXT NOT NULL DEFAULT '',
-    claim TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'supported', 'refuted', 'archived')),
-    refutation_reason TEXT,
-    created_at TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS candidates (
-    id TEXT PRIMARY KEY,
-    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-    round_id INTEGER REFERENCES rounds(id) ON DELETE SET NULL,
-    hypothesis_id INTEGER REFERENCES hypotheses(id) ON DELETE SET NULL,
-    parent_id TEXT,
-    patch_sha TEXT NOT NULL DEFAULT '',
-    artifact_dir TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL,
-    created_at TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS measurements (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-    subject_id TEXT NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    protocol_id INTEGER REFERENCES protocols(id),
-    is_e2e INTEGER NOT NULL DEFAULT 0 CHECK (is_e2e IN (0, 1)),
-    trial_id TEXT NOT NULL DEFAULT '',
-    metrics_json TEXT NOT NULL DEFAULT '{}',
-    artifact_path TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS decisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-    is_e2e INTEGER NOT NULL DEFAULT 0 CHECK (is_e2e IN (0, 1)),
-    subject_measurement_id INTEGER NOT NULL REFERENCES measurements(id) ON DELETE CASCADE,
-    reference_measurement_id INTEGER NOT NULL REFERENCES measurements(id) ON DELETE CASCADE,
-    verdict TEXT NOT NULL,
-    weighted_delta_pct REAL,
-    worst_cell_delta_pct REAL,
-    reason TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-) STRICT;
-
 CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -208,12 +159,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_rounds_campaign ON rounds(campaign_id);
-CREATE INDEX IF NOT EXISTS idx_hypotheses_campaign ON hypotheses(campaign_id);
-CREATE INDEX IF NOT EXISTS idx_candidates_campaign ON candidates(campaign_id);
-CREATE INDEX IF NOT EXISTS idx_measurements_subject ON measurements(subject_id);
-CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(subject_measurement_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_unique_pair
-    ON decisions(is_e2e, subject_measurement_id, reference_measurement_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_campaign ON reviews(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_search_nodes_island ON search_nodes(campaign_id, island_id, cluster_sig);
 CREATE INDEX IF NOT EXISTS idx_search_nodes_parent ON search_nodes(campaign_id, parent_id);
@@ -397,6 +342,7 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
     source_ext TEXT NOT NULL DEFAULT '',
     family TEXT NOT NULL DEFAULT '',
     hypothesis TEXT NOT NULL DEFAULT '',
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
     cases_json TEXT NOT NULL DEFAULT '[]',
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'infra', 'void')),
     worker_job TEXT NOT NULL DEFAULT '',

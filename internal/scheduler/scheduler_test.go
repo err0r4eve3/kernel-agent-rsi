@@ -27,7 +27,7 @@ func TestSchedulerPreflightBlocksAndPersists(t *testing.T) {
 	reg.Register(probe.NewFuncProbe("host", probe.KindHost, func(_ context.Context) probe.Report {
 		return probe.Report{Status: probe.StatusFail, Reasons: []string{"low free memory"}}
 	}))
-	s := New(reg, nil, nil, db)
+	s := New(reg, nil, db)
 
 	ran := false
 	rec, err := s.Submit(context.Background(), WorkItem{
@@ -59,7 +59,7 @@ func TestSchedulerPreflightBlocksAndPersists(t *testing.T) {
 }
 
 func TestSchedulerGPUSlotMutualExclusionAndMultiSlotParallel(t *testing.T) {
-	s := New(probe.NewRegistry(), nil, nil, nil)
+	s := New(probe.NewRegistry(), nil, nil)
 	var inSlot atomic.Int32
 	var maxInSlot atomic.Int32
 
@@ -145,8 +145,8 @@ func TestSchedulerSubmitLLMAndCancel(t *testing.T) {
 	}
 	defer db.Close()
 
-	s := New(probe.NewRegistry(), nil, gw, db)
-	resp, rec, err := s.SubmitLLM(context.Background(), "c-llm", gateway.ChatRequest{
+	s := New(probe.NewRegistry(), gw, db)
+	resp, rec, err := s.submitLLM(context.Background(), "c-llm", gateway.ChatRequest{
 		Role:     "fast",
 		Messages: []gateway.Message{{Role: "user", Content: "ping"}},
 	})

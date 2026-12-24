@@ -96,8 +96,8 @@ func TestV4PrefixSessionEpochCompactionAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPrefixSession: %v", err)
 	}
-	if restored.Epoch() != sessV4.Epoch() || restored.Compactions() != sessV4.Compactions() || restored.TurnCount() != sessV4.TurnCount() {
-		t.Fatalf("restored session mismatch: got epoch=%d comp=%d turns=%d", restored.Epoch(), restored.Compactions(), restored.TurnCount())
+	if restored.Epoch() != sessV4.Epoch() || restored.Compactions() != sessV4.Compactions() || restored.turnCount() != sessV4.turnCount() {
+		t.Fatalf("restored session mismatch: got epoch=%d comp=%d turns=%d", restored.Epoch(), restored.Compactions(), restored.turnCount())
 	}
 	t.Logf("PrefixSession 50-turn EpochCompaction: warm_hit=%.2f%% compactions=%d epoch=%d", warmHitPct, sessV4.Compactions(), sessV4.Epoch())
 }
@@ -469,7 +469,7 @@ func TestV4SlidingWindowVsEpochCompaction100Steps(t *testing.T) {
 	var warmPromptV4, warmCachedV4, uncachedV4 int
 	for turn := 0; turn < 100; turn++ {
 		delta := FormatCompactDelta(DeltaInput{Iteration: turn, ParentID: "root", Family: "tiling", LastOutcome: "ok"})
-		cur := sessV4.SnapshotForTurn(delta)
+		cur := sessV4.snapshotForTurn(delta)
 		pt, ct := simulatedKVHit(prevV4, cur)
 		if turn > 0 {
 			warmPromptV4 += pt
@@ -477,7 +477,7 @@ func TestV4SlidingWindowVsEpochCompaction100Steps(t *testing.T) {
 			uncachedV4 += pt - ct
 		}
 		prevV4 = cur
-		sessV4.CommitTurn(delta, `{"family":"tiling","hypothesis":"step","hashline_count":1}`)
+		sessV4.commitTurn(delta, `{"family":"tiling","hypothesis":"step","hashline_count":1}`)
 	}
 
 	hitV3 := 100.0 * float64(warmCachedV3) / float64(warmPromptV3)

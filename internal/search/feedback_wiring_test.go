@@ -133,7 +133,7 @@ func TestFeedbackAndParentReachModelInEveryMode(t *testing.T) {
 
 func TestPreparedTurnResendsUntilCommitted(t *testing.T) {
 	root := "a\nLAT 100\nb\n"
-	s := NewPrefixSession("sys", root, 0, 3)
+	s := newPrefixSession("sys", root, 0, 3)
 	var log feedbackLog
 	log.push(feedbackResult, "it00-r0 (GAIN): total -10%")
 	in := DeltaInput{Iteration: 1, ParentID: "it00-r0"}

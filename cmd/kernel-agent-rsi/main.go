@@ -94,7 +94,7 @@ Commands:
   leak-check [path]              Scan path for secrets/home paths (--selftest, --patterns-file)
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
-  memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import
+  memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy
   hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR
@@ -107,7 +107,7 @@ Commands:
   campaign start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
   optimize                       Autonomous search loop (slow-LLM SSE, prefetch, bandit, router)
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
-  bench amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|attention-roofline|router-fit|calibrate-proxy|schedule-plan
+  bench amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|attention-roofline|router-fit|router-select|calibrate-proxy|schedule-plan
   queue enqueue|tick|drain|status|cancel|collect|pool-status
   rsi enforcers|dream|gate|apply|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server

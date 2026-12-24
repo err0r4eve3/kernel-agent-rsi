@@ -153,7 +153,7 @@ func renderDBSection(b *strings.Builder, dbPath string) error {
 	if _, err := os.Stat(dbPath); err != nil {
 		return err
 	}
-	db, err := store.Open(dbPath)
+	db, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		return err
 	}
@@ -205,6 +205,23 @@ func renderDBSection(b *strings.Builder, dbPath string) error {
 	}
 
 	ctx := context.Background()
+	if subs, err := db.ListSubmissions(ctx, "", ""); err == nil && len(subs) > 0 {
+		byState := map[string]int{}
+		for _, s := range subs {
+			byState[s.State]++
+		}
+		fmt.Fprintf(b, "  submissions: total=%d queued=%d running=%d done=%d infra=%d void=%d\n",
+			len(subs), byState[store.SubmissionQueued], byState[store.SubmissionRunning], byState[store.SubmissionDone], byState[store.SubmissionInfra], byState[store.SubmissionVoid])
+	}
+	if frics, err := db.ListFrictions(ctx, ""); err == nil && len(frics) > 0 {
+		openCnt := 0
+		for _, f := range frics {
+			if f.Status == "open" {
+				openCnt++
+			}
+		}
+		fmt.Fprintf(b, "  frictions: total=%d open=%d\n", len(frics), openCnt)
+	}
 	if evs, err := db.ListProbeEvents(ctx, "", 10); err == nil {
 		if len(evs) == 0 {
 			b.WriteString("  probes: (none)\n")

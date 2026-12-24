@@ -103,17 +103,17 @@ func TestLivenessProbeLocal(t *testing.T) {
 }
 
 func TestMxSmiExclusiveParsers(t *testing.T) {
-	if n, err := ParseMxSmiPids("No running processes found\n", ""); err != nil || n != 0 {
+	if n, err := parseMxSmiPids("No running processes found\n", ""); err != nil || n != 0 {
 		t.Fatalf("expected 0 pids, got %d err=%v", n, err)
 	}
-	if _, err := ParseMxSmiPids("", "ERROR: driver not initialized"); err == nil {
+	if _, err := parseMxSmiPids("", "ERROR: driver not initialized"); err == nil {
 		t.Fatalf("expected error on driver failure")
 	}
 	table := "+-----+-------+------+--------------+\n| GPU | PID   | Type | Process Name |\n+-----+-------+------+--------------+\n| 0   | 43210 | C    | python3      |\n| 0   | 43211 | C    | bench        |\n+-----+-------+------+--------------+\n"
-	if n, err := ParseMxSmiPids(table, ""); err != nil || n != 2 {
+	if n, err := parseMxSmiPids(table, ""); err != nil || n != 2 {
 		t.Fatalf("expected 2 unique pids from table, got %d err=%v", n, err)
 	}
-	if n, err := ParseMxSmiPids("GPU 0 PID: 12345\nGPU 0 PID: 12345\n", ""); err != nil || n != 1 {
+	if n, err := parseMxSmiPids("GPU 0 PID: 12345\nGPU 0 PID: 12345\n", ""); err != nil || n != 1 {
 		t.Fatalf("expected 1 deduped pid, got %d err=%v", n, err)
 	}
 	if mode, maint := ParseMxSmiOpMode("Op-Mode: 0 (Normal)\n"); maint || mode == "" {
@@ -122,16 +122,16 @@ func TestMxSmiExclusiveParsers(t *testing.T) {
 	if _, maint := ParseMxSmiOpMode("Op-Mode: 1 (Maintenance)\n"); !maint {
 		t.Fatalf("expected maintenance op-mode")
 	}
-	if r := ParseMxSmiUnavailableReason("Unavailable Reason: None\n"); r != "" {
+	if r := parseMxSmiUnavailableReason("Unavailable Reason: None\n"); r != "" {
 		t.Fatalf("expected empty unavailable reason, got %q", r)
 	}
-	if r := ParseMxSmiUnavailableReason("Unavailable Reason: ECC Error\n"); r != "ECC Error" {
+	if r := parseMxSmiUnavailableReason("Unavailable Reason: ECC Error\n"); r != "ECC Error" {
 		t.Fatalf("expected ECC Error, got %q", r)
 	}
-	if ParseMxSmiSGPUSliced("sGPU Mode: Disabled\n") {
+	if parseMxSmiSGPUSliced("sGPU Mode: Disabled\n") {
 		t.Fatalf("expected sGPU disabled")
 	}
-	if !ParseMxSmiSGPUSliced("sGPU Mode: Fixed Share\n") {
+	if !parseMxSmiSGPUSliced("sGPU Mode: Fixed Share\n") {
 		t.Fatalf("expected sGPU slicing active")
 	}
 	if ParseMxSmiSRIOVActive("VF Count: 0\n") {

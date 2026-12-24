@@ -417,15 +417,6 @@ func ParseRocmPIDList(stdout, stderr string) ([]int, error) {
 	return ParsePIDLines(stdout), nil
 }
 
-// ParseRocmPids validates `rocm-smi --showpids` output before counting PIDs.
-func ParseRocmPids(stdout, stderr string) (int, error) {
-	pids, err := ParseRocmPIDList(stdout, stderr)
-	if err != nil {
-		return 0, err
-	}
-	return len(pids), nil
-}
-
 var (
 	mxPidKVRe       = regexp.MustCompile(`(?i)\bpid\s*[:=]\s*(\d+)`)
 	mxVFCountRe     = regexp.MustCompile(`(?i)\b(?:vf\s*count|vfs?|num(?:ber)?\s+of\s+vfs?)\s*[:=]\s*(\d+)`)
@@ -582,8 +573,8 @@ func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 	return ordered, nil
 }
 
-// ParseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
-func ParseMxSmiPids(stdout, stderr string) (int, error) {
+// parseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
+func parseMxSmiPids(stdout, stderr string) (int, error) {
 	pids, err := ParseMxSmiPIDList(stdout, stderr)
 	if err != nil {
 		return 0, err
@@ -621,9 +612,9 @@ func ParseMxSmiOpMode(stdout string) (string, bool) {
 	return mode, false
 }
 
-// ParseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output for device 0.
+// parseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output for device 0.
 // Returns an empty string when the device is available/normal.
-func ParseMxSmiUnavailableReason(stdout string) string {
+func parseMxSmiUnavailableReason(stdout string) string {
 	return ParseMxSmiUnavailableReasonForDevice(stdout, 0)
 }
 
@@ -658,8 +649,8 @@ func ParseMxSmiUnavailableReasonForDevice(stdout string, deviceIdx int) string {
 	return ""
 }
 
-// ParseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for device 0.
-func ParseMxSmiSGPUSliced(stdout string) bool {
+// parseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for device 0.
+func parseMxSmiSGPUSliced(stdout string) bool {
 	return ParseMxSmiSGPUSlicedForDevice(stdout, 0)
 }
 
@@ -770,11 +761,6 @@ func ParsePIDLines(out string) []int {
 		}
 	}
 	return pids
-}
-
-// CountPIDLines counts output lines whose first field is a decimal PID.
-func CountPIDLines(out string) int {
-	return len(ParsePIDLines(out))
 }
 
 // Check executes the unified GPU probe and returns a Report.

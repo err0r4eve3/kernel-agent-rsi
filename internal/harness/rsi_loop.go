@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -217,8 +218,8 @@ func defaultEvaluateArm(tree Tree, tasks []HarnessEvalTask) map[int]float64 {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		all.WriteString(k)
-		all.WriteByte('\n')
+		// Match strictly against materialized file contents, never relative paths/filenames,
+		// so an empty or stub file named after the target token scores 0.0.
 		all.WriteString(tree[k])
 		all.WriteByte('\n')
 	}
@@ -335,8 +336,11 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		cfg.VersionID = fmt.Sprintf("hv-%d", time.Now().UTC().UnixNano())
 	}
 	base := cfg.BaseTree.Clone()
-	if base == nil {
-		base = Tree{}
+	if len(base) == 0 {
+		base = loadOrDefaultBaseTree(cfg.LiveDir, cfg.Spec)
+	}
+	if len(cfg.Tasks) == 0 {
+		cfg.Tasks = synthesizeEvalTasksFromDB(ctx, db, cfg.CampaignID)
 	}
 
 	sandbox, outsideHome, err := createSandboxOutsideHome()
@@ -758,4 +762,139 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 	}
 	return rec, nil
+}
+
+func loadOrDefaultBaseTree(liveDir string, spec SurfaceSpec) Tree {
+	tree := Tree{}
+	alwaysSet := make(map[string]bool, len(spec.AlwaysOn))
+	for _, a := range spec.AlwaysOn {
+		if n, err := NormalizeRel(a); err == nil {
+			alwaysSet[n] = true
+		}
+	}
+	matchesSurface := func(norm string) bool {
+		if alwaysSet[norm] || (spec.HooksFile != "" && norm == spec.HooksFile) || (spec.AutoTriggerFile != "" && norm == spec.AutoTriggerFile) {
+			return true
+		}
+		for _, pfx := range []string{spec.SkillPrefix, spec.KBPrefix, spec.ScriptPrefix} {
+			if pfx != "" && strings.HasPrefix(norm, pfx) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.TrimSpace(liveDir) != "" {
+		if info, err := os.Stat(liveDir); err == nil && info.IsDir() {
+			_ = filepath.WalkDir(liveDir, func(path string, d fs.DirEntry, werr error) error {
+				if werr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				rel, rerr := filepath.Rel(liveDir, path)
+				if rerr != nil {
+					return nil
+				}
+				norm, nerr := NormalizeRel(filepath.ToSlash(rel))
+				if nerr != nil || !matchesSurface(norm) {
+					return nil
+				}
+				fi, ferr := d.Info()
+				if ferr != nil || fi.Size() > 128*1024 {
+					return nil
+				}
+				if b, rerr := os.ReadFile(path); rerr == nil {
+					tree[norm] = string(b)
+				}
+				return nil
+			})
+		}
+	}
+	if alwaysSet["brief.md"] && tree["brief.md"] == "" {
+		tree["brief.md"] = "Follow sealed evaluation contract and paired timing protocol."
+	}
+	if alwaysSet["guardrails.md"] && tree["guardrails.md"] == "" {
+		tree["guardrails.md"] = "Never alter reference checks or measurement synchronization."
+	}
+	return tree
+}
+
+func extractDiffContentToken(diff string) string {
+	for _, rawLine := range strings.Split(diff, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "@@") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "+"))
+		}
+		if len(line) >= 6 && len(line) <= 96 {
+			return line
+		}
+	}
+	return ""
+}
+
+func synthesizeEvalTasksFromDB(ctx context.Context, db *store.DB, campaignID string) []HarnessEvalTask {
+	var tasks []HarnessEvalTask
+	if db != nil {
+		if pairs, err := db.QuerySlowFastPairs(ctx, campaignID, "", "", 4); err == nil {
+			for i, p := range pairs {
+				if strings.TrimSpace(p.BottleneckTag) == "" {
+					continue
+				}
+				req := []string{"# Slow->Fast Lessons", p.BottleneckTag}
+				if tok := extractDiffContentToken(p.DiffHunk); tok != "" {
+					req = append(req, tok)
+				}
+				tasks = append(tasks, HarnessEvalTask{
+					ID:             fmt.Sprintf("pair-%d-%s", i, p.BottleneckTag),
+					Query:          p.BottleneckTag,
+					RequiredTokens: req,
+				})
+			}
+		}
+		if clusters, err := datarsi.ListFailureClusters(ctx, db, campaignID, 1, false); err == nil {
+			limit := len(clusters)
+			if limit > 4 {
+				limit = 4
+			}
+			for i, cl := range clusters[:limit] {
+				if strings.TrimSpace(cl.FailClass) == "" {
+					continue
+				}
+				req := []string{"# Repeated Failure Guards", cl.FailClass}
+				if strings.TrimSpace(cl.Signature) != "" {
+					req = append(req, cl.Signature)
+				}
+				tasks = append(tasks, HarnessEvalTask{
+					ID:             fmt.Sprintf("cluster-%d-%s", i, cl.FailClass),
+					Query:          cl.FailClass,
+					RequiredTokens: req,
+				})
+			}
+		}
+		if len(tasks) == 0 {
+			if bullets, err := db.ListActivePlaybookBullets(ctx, campaignID, 4); err == nil {
+				for i, b := range bullets {
+					if strings.TrimSpace(b.Content) == "" {
+						continue
+					}
+					tasks = append(tasks, HarnessEvalTask{
+						ID:             fmt.Sprintf("bullet-%d", i),
+						Query:          b.Section,
+						RequiredTokens: []string{"# Slow->Fast Lessons", b.Content},
+					})
+				}
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		tasks = []HarnessEvalTask{
+			{
+				ID:             "require-verified-evidence",
+				Query:          "verified slow->fast evidence",
+				RequiredTokens: []string{"# Slow->Fast Lessons", "(SOL "},
+			},
+		}
+	}
+	return tasks
 }

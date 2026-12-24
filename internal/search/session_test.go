@@ -12,22 +12,44 @@ import (
 	"time"
 )
 
+func newPrefixSession(systemPrompt, baselineSource string, maxSourceBytes, maxTurns int) *PrefixSession {
+	return NewPrefixSessionWithOptions(systemPrompt, baselineSource, maxSourceBytes, maxTurns, false)
+}
+
+func (s *PrefixSession) snapshotForTurn(deltaUser string) []ChatMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(deltaUser)
+}
+
+func (s *PrefixSession) commitTurn(deltaUser, compactAssistant string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commitLocked(deltaUser, compactAssistant)
+}
+
+func (s *PrefixSession) turnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.history) / 2
+}
+
 func TestPrefixSessionByteIdenticalInvariant(t *testing.T) {
 	sys := "immutable system prefix"
 	root := "def run():\n    BLOCK_TOK = 32\n    return BLOCK_TOK\n"
-	sess := NewPrefixSession(sys, root, 4000, 12)
+	sess := newPrefixSession(sys, root, 4000, 12)
 
-	m0 := sess.SnapshotForTurn("it00 parent=root fam=tiling")
+	m0 := sess.snapshotForTurn("it00 parent=root fam=tiling")
 	if len(m0) != 3 || m0[0].Role != "system" || m0[0].Content != sys {
 		t.Fatalf("unexpected initial snapshot: %+v", m0)
 	}
-	sess.CommitTurn("it00 parent=root fam=tiling", CompactAssistantJSON(ProposalResponse{
+	sess.commitTurn("it00 parent=root fam=tiling", CompactAssistantJSON(ProposalResponse{
 		Hypothesis:     "halve block",
 		Family:         "tiling",
 		ParamOverrides: map[string]string{"BLOCK_TOK": "16"},
 	}))
 
-	m1 := sess.SnapshotForTurn("it01 parent=it00-r0 fam=load-width")
+	m1 := sess.snapshotForTurn("it01 parent=it00-r0 fam=load-width")
 	if len(m1) != 5 {
 		t.Fatalf("expected 5 messages on turn 1, got %d", len(m1))
 	}

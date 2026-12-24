@@ -353,55 +353,6 @@ func oneLine(s string, maxRunes int) string {
 	return flat
 }
 
-// BuildStaticPrefixWithProfile builds an APC-stable static prefix containing immutable rules,
-// optional baseline profile facts (constant across the whole run), and top KB cards.
-func BuildStaticPrefixWithProfile(kbStore *kb.Store, query, baselineProfile string, maxBytes int) string {
-	if maxBytes <= 0 {
-		maxBytes = 1024
-	}
-	var sb strings.Builder
-	sb.WriteString("## Immutable Rules\n")
-	sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
-	sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
-	sb.WriteString("- Keep reasoning brief and focused on the single bottleneck being changed.\n")
-	if bp := strings.TrimSpace(baselineProfile); bp != "" {
-		sb.WriteString("\n## Baseline Profile (constant)\n")
-		for _, ln := range strings.Split(bp, "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" {
-				continue
-			}
-			line := "- " + oneLine(ln, 400) + "\n"
-			if sb.Len()+len(line) > maxBytes {
-				break
-			}
-			sb.WriteString(line)
-		}
-	}
-	if kbStore != nil {
-		q := strings.TrimSpace(query)
-		if q == "" {
-			q = "flash_mla attention occupancy register coalescing"
-		}
-		hits := kbStore.Search(q, 3)
-		if len(hits) > 0 {
-			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
-			for _, h := range hits {
-				line := fmt.Sprintf("- %s: %s\n", h.ID, oneLine(h.Snippet, 180))
-				if sb.Len()+len(line) > maxBytes {
-					break
-				}
-				sb.WriteString(line)
-			}
-		}
-	}
-	out := sb.String()
-	if len(out) > maxBytes {
-		return truncateUTF8(out, maxBytes)
-	}
-	return out
-}
-
 // ImmutablePrefixOptions configures BuildImmutablePrefixWithOptions.
 type ImmutablePrefixOptions struct {
 	ArchSpecSummary        string

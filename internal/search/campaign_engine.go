@@ -13,6 +13,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -357,7 +358,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		tag:       s.ID,
 		fam:       fam,
 		outcome:   &evalOutcome{},
-		prop:      ProposalResponse{CandidateSource: src, Family: fam},
+		prop:      ProposalResponse{CandidateSource: src, Family: fam, Hypothesis: s.Hypothesis, EvidenceRefs: s.EvidenceRefs},
 		submitted: true,
 		id:        s.ID,
 		path:      path,
@@ -392,6 +393,19 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	case c.evalStart.IsZero():
 		out.Verdict, out.Stage = "REJECTED_BY_EDIT_RULES", "T0"
 		isZeroGPUT0 = true
+		if len(s.EvidenceRefs) > 0 {
+			r.appendAttribution(ctx, AttributionRecord{
+				Kind:         "screen",
+				StepID:       s.ID,
+				Iteration:    int(s.Seq),
+				ParentID:     parentID,
+				MechanismTag: fam,
+				Hypothesis:   s.Hypothesis,
+				EvidenceRefs: s.EvidenceRefs,
+				Verdict:      out.Verdict,
+				Valid:        false,
+			})
+		}
 	default: // the funnel failed without blaming the environment, for example a candidate that hangs
 		out.Verdict, retryable = "EVALUATION_ERROR", true
 	}
@@ -512,15 +526,32 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 	return outcomeJSON(store.SubmissionDone, rep["passed"] == true, start, rep)
 }
 
-// withDevice runs fn with the GPU lock and repeats it while the environment fails.
+// withDevice runs fn under the unified scheduler (slot lock, probe preflight, and scheduler_jobs receipt)
+// plus the OS-level GPU file lock, repeating while transient environment faults occur.
 func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) error) error {
 	return retryInfra(ctx, func() error {
-		lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
-		if err != nil {
-			return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
+		execLocked := func(sctx context.Context) error {
+			lctx, unlock, err := adapter.LockDevice(sctx, r.defaultDev)
+			if err != nil {
+				return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
+			}
+			defer unlock()
+			return fn(lctx)
 		}
-		defer unlock()
-		return fn(lctx)
+		if r.sched == nil {
+			return execLocked(ctx)
+		}
+		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
+			CampaignID: r.campaignID,
+			Kind:       scheduler.ResourceGPU,
+			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
+			Preflight:  r.preflightIDs,
+			Execute:    execLocked,
+		})
+		if err != nil && strings.Contains(err.Error(), "preflight probe") {
+			err = hostGuardFault(err)
+		}
+		return err
 	})
 }
 

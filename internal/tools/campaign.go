@@ -31,16 +31,17 @@ type CampaignNextArgs struct {
 
 // CampaignSubmitArgs hands one source file to the judge.
 type CampaignSubmitArgs struct {
-	Campaign    string `json:"campaign,omitempty"`
-	Path        string `json:"path"`
-	Parent      string `json:"parent"`
-	Purpose     string `json:"purpose,omitempty"`
-	Family      string `json:"family,omitempty"`
-	Hypothesis  string `json:"hypothesis,omitempty"`
-	Cases       []int  `json:"cases,omitempty"`
-	WaitSeconds *int   `json:"wait_seconds,omitempty"`
-	Friction    string `json:"friction,omitempty"`
-	AutoPromote bool   `json:"auto_promote,omitempty"`
+	Campaign     string   `json:"campaign,omitempty"`
+	Path         string   `json:"path"`
+	Parent       string   `json:"parent"`
+	Purpose      string   `json:"purpose,omitempty"`
+	Family       string   `json:"family,omitempty"`
+	Hypothesis   string   `json:"hypothesis,omitempty"`
+	EvidenceRefs []string `json:"evidence_refs,omitempty"`
+	Cases        []int    `json:"cases,omitempty"`
+	WaitSeconds  *int     `json:"wait_seconds,omitempty"`
+	Friction     string   `json:"friction,omitempty"`
+	AutoPromote  bool     `json:"auto_promote,omitempty"`
 }
 
 // CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
@@ -176,15 +177,16 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Description: "Submit a kernel source file for evaluation. Server-directed timing: quick and ablate wait up to 5 seconds so fast checks return a completed verdict in one call; score returns a submission ID at once while evaluation continues in the background and survives your session. Pass wait_seconds to override. The engine keeps its own copy, so you may go on editing the file.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"path":         str("Path of the complete kernel source."),
-			"parent":       str("ID of the candidate you edited (campaign_next shows it), or \"root\" for the baseline."),
-			"purpose":      map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: short check and timing against parent and baseline. score (default): full judgement, the only way to become the champion. ablate: time a kernel with a stage removed, in alternating pairs with its parent; the first 12 cost no submission, a wrong result is allowed, and the time saved is the most that optimizing this stage can gain."},
-			"family":       str("Direction of the change, for example one of the families in campaign_next."),
-			"hypothesis":   str("One sentence: what should get faster, and why."),
-			"cases":        ints("quick and ablate only: a subset of the case IDs."),
-			"wait_seconds": num("Optional seconds to wait for completion, at most 90. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
-			"friction":     str("Optional: what in the workflow slowed you down or made you work around it, for example a slow loader or a misleading error. campaign_friction takes the same report with evidence at any time."),
-			"auto_promote": flag("When true on purpose=\"quick\", automatically promote a winning candidate to free purpose=\"score\" (0 extra quota) in the same call."),
+			"path":          str("Path of the complete kernel source."),
+			"parent":        str("ID of the candidate you edited (campaign_next shows it), or \"root\" for the baseline."),
+			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: short check and timing against parent and baseline. score (default): full judgement, the only way to become the champion. ablate: time a kernel with a stage removed, in alternating pairs with its parent; the first 12 cost no submission, a wrong result is allowed, and the time saved is the most that optimizing this stage can gain."},
+			"family":        str("Direction of the change, for example one of the families in campaign_next."),
+			"hypothesis":    str("One sentence: what should get faster, and why."),
+			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional KB card IDs or playbook bullet IDs (e.g. pb-...) that motivated this change, for white-box attribution."},
+			"cases":         ints("quick and ablate only: a subset of the case IDs."),
+			"wait_seconds":  num("Optional seconds to wait for completion, at most 90. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
+			"friction":      str("Optional: what in the workflow slowed you down or made you work around it, for example a slow loader or a misleading error. campaign_friction takes the same report with evidence at any time."),
+			"auto_promote":  flag("When true on purpose=\"quick\", automatically promote a winning candidate to free purpose=\"score\" (0 extra quota) in the same call."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 

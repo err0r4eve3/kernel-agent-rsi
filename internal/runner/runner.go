@@ -366,7 +366,7 @@ func Kill(attemptDir string) error {
 	return nil
 }
 
-func Follow(attemptDir string, timeout time.Duration, poll time.Duration) (StatusResult, error) {
+func follow(attemptDir string, timeout time.Duration, poll time.Duration) (StatusResult, error) {
 	if poll <= 0 {
 		poll = 100 * time.Millisecond
 	}

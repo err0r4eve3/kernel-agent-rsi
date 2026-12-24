@@ -60,8 +60,8 @@ type Scalarizer struct {
 	Weights []float64 // positive weights summing to 1 (normalized automatically)
 }
 
-// ScalarObjective computes a scalar score (higher is better) for objectives.
-func (sc Scalarizer) ScalarObjective(objectives []float64) float64 {
+// scalarObjective computes a scalar score (higher is better) for objectives.
+func (sc Scalarizer) scalarObjective(objectives []float64) float64 {
 	if len(objectives) == 0 {
 		return 0
 	}
@@ -120,8 +120,8 @@ func (sc Scalarizer) ScalarObjective(objectives []float64) float64 {
 	return weightedSum
 }
 
-// RandomChebyshevScalarizer draws positive simplex weights for Pareto frontier sweeps.
-func RandomChebyshevScalarizer(rng *rand.Rand, n int) Scalarizer {
+// randomChebyshevScalarizer draws positive simplex weights for Pareto frontier sweeps.
+func randomChebyshevScalarizer(rng *rand.Rand, n int) Scalarizer {
 	w := make([]float64, n)
 	sum := 0.0
 	for i := range w {
@@ -243,8 +243,8 @@ func NewEagleOptimizer(space Space, cfg EagleConfig) (*EagleOptimizer, error) {
 	}, nil
 }
 
-// PoolSize returns the current number of active fireflies.
-func (e *EagleOptimizer) PoolSize() int { return len(e.pool) }
+// poolSize returns the current number of active fireflies.
+func (e *EagleOptimizer) poolSize() int { return len(e.pool) }
 
 // Best returns the highest-objective feasible firefly observed so far.
 func (e *EagleOptimizer) Best() (Firefly, bool) {

@@ -145,6 +145,20 @@ func ApplyHashlineEdits(source string, ops []HashlineOp) (string, error) {
 		if kind == "" {
 			return "", fmt.Errorf("hashline_edit[%d]: empty op", i)
 		}
+		if raw.StartLine == 0 && strings.ContainsAny(raw.StartHash, "#:") {
+			ln, h, perr := ParseHashlineAnchor(raw.StartHash)
+			if perr != nil {
+				return "", fmt.Errorf("hashline_edit[%d]: %w", i, perr)
+			}
+			raw.StartLine, raw.StartHash = ln, h
+		}
+		if raw.EndLine == 0 && strings.ContainsAny(raw.EndHash, "#:") {
+			ln, h, perr := ParseHashlineAnchor(raw.EndHash)
+			if perr != nil {
+				return "", fmt.Errorf("hashline_edit[%d]: %w", i, perr)
+			}
+			raw.EndLine, raw.EndHash = ln, h
+		}
 		if err := verifyAnchor(lines, raw.StartLine, raw.StartHash); err != nil {
 			return "", fmt.Errorf("hashline_edit[%d]: %w", i, err)
 		}

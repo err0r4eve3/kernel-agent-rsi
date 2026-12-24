@@ -69,7 +69,7 @@ func TestConditionalDNASpace(t *testing.T) {
 
 	// Mutate at rate=1.0 repeatedly; every child must contain only active branch keys.
 	for i := 0; i < 40; i++ {
-		child := space.Mutate(rng, dna, 1.0)
+		child := space.mutate(rng, dna, 1.0)
 		if child["SPLIT_KV"] == "on" {
 			if _, ok := child["NUM_SPLITS"]; !ok {
 				t.Fatal("expected NUM_SPLITS when SPLIT_KV=on")
@@ -149,7 +149,7 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 	if err := opt2.LoadFromStore(ctx, db, "eagle-study"); err != nil {
 		t.Fatalf("LoadFromStore: %v", err)
 	}
-	if opt2.PoolSize() == 0 {
+	if opt2.poolSize() == 0 {
 		t.Fatal("expected non-empty restored firefly pool")
 	}
 
@@ -172,7 +172,7 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 		rng := rand.New(rand.NewSource(s))
 		rBest := math.Inf(-1)
 		for i := 0; i < 80; i++ {
-			obj, feas := syntheticKernelObjective(space.SampleRandom(rng))
+			obj, feas := syntheticKernelObjective(space.sampleRandom(rng))
 			if feas && obj > rBest {
 				rBest = obj
 			}
@@ -194,17 +194,17 @@ func TestMultiObjectiveChebyshevScalarizer(t *testing.T) {
 	candSlowLowReg := []float64{2.0, 10.0}
 	candBalanced := []float64{7.0, 7.0}
 
-	if sLat.ScalarObjective(candFastHighReg) <= sLat.ScalarObjective(candSlowLowReg) {
+	if sLat.scalarObjective(candFastHighReg) <= sLat.scalarObjective(candSlowLowReg) {
 		t.Fatal("latency-heavy scalarizer should prefer fast candidate")
 	}
-	if sReg.ScalarObjective(candSlowLowReg) <= sReg.ScalarObjective(candFastHighReg) {
+	if sReg.scalarObjective(candSlowLowReg) <= sReg.scalarObjective(candFastHighReg) {
 		t.Fatal("register-heavy scalarizer should prefer low-reg candidate")
 	}
-	sBal := RandomChebyshevScalarizer(rng, 2)
+	sBal := randomChebyshevScalarizer(rng, 2)
 	if len(sBal.Weights) != 2 || math.Abs(sBal.Weights[0]+sBal.Weights[1]-1.0) > 1e-6 {
 		t.Fatalf("expected normalized random simplex weights, got %v", sBal.Weights)
 	}
-	if sBal.ScalarObjective(candBalanced) <= 0 {
+	if sBal.scalarObjective(candBalanced) <= 0 {
 		t.Fatal("expected positive scalar score for balanced candidate")
 	}
 }
@@ -225,7 +225,7 @@ func TestFunSearchIslandsClustersResetAndSimplicity(t *testing.T) {
 
 	conciseHits := 0
 	for i := 0; i < 200; i++ {
-		batch := pop.SamplePromptBatch(0, 1)
+		batch := pop.samplePromptBatch(0, 1)
 		if len(batch) == 1 && batch[0].ID == "concise" {
 			conciseHits++
 		}
@@ -252,7 +252,7 @@ func TestFunSearchIslandsClustersResetAndSimplicity(t *testing.T) {
 	})
 	promptPop.Record(Node{ID: "v0", Island: 0, Code: "base()", Objective: 10.0, CaseSpeedups: map[int]float64{1: 10.0}, Valid: true})
 	promptPop.Record(Node{ID: "v1", Island: 0, Code: "fast()", Objective: 15.0, CaseSpeedups: map[int]float64{1: 15.0}, Valid: true})
-	prompt := FormatProgressivePrompt(promptPop.SamplePromptBatch(0, 2))
+	prompt := formatProgressivePrompt(promptPop.samplePromptBatch(0, 2))
 	if !strings.Contains(prompt, "variant_v0") || !strings.Contains(prompt, "Improved version of variant_v0") {
 		t.Fatalf("unexpected progressive prompt:\n%s", prompt)
 	}
@@ -292,7 +292,7 @@ func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
 	}
 
 	// Beam branch assignment must skip already tried (root, vec2) and (root, vec4).
-	tasks := pop.SelectBeamBranches([]string{"vec2", "vec4", "swizzle", "splitkv"}, 1)
+	tasks := pop.selectBeamBranches([]string{"vec2", "vec4", "swizzle", "splitkv"}, 1)
 	for _, tk := range tasks {
 		if tk.Parent.ID == "root" && (tk.Strategy == "vec2" || tk.Strategy == "vec4") {
 			t.Fatalf("expected tried strategy %q skipped on root", tk.Strategy)
@@ -300,7 +300,7 @@ func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
 	}
 
 	// ResumeFromNode must find historical node including regressed ones.
-	resumed, err := pop.ResumeFromNode("bad-child")
+	resumed, err := pop.resumeFromNode("bad-child")
 	if err != nil || resumed.ID != "bad-child" {
 		t.Fatalf("ResumeFromNode(bad-child): %v %+v", err, resumed)
 	}
@@ -327,7 +327,7 @@ func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range pop.nodes {
-		if err := pop.SaveNodeToStore(ctx, db, "c-evo", *n); err != nil {
+		if err := pop.saveNodeToStore(ctx, db, "c-evo", *n); err != nil {
 			t.Fatalf("SaveNodeToStore(%s): %v", n.ID, err)
 		}
 	}

@@ -204,8 +204,8 @@ func sampleSpecUnit(u float64, sp ParamSpec) any {
 	}
 }
 
-// SampleRandom draws a complete, valid DNA containing only active branch genes.
-func (s Space) SampleRandom(rng *rand.Rand) DNA {
+// sampleRandom draws a complete, valid DNA containing only active branch genes.
+func (s Space) sampleRandom(rng *rand.Rand) DNA {
 	dna := make(DNA)
 	var walk func(specs []ParamSpec)
 	walk = func(specs []ParamSpec) {
@@ -337,9 +337,9 @@ func normalizeForSpec(sp ParamSpec, val any) any {
 	}
 }
 
-// Mutate perturbs active genes with probability rate; flipping a OneOf branch automatically
+// mutate perturbs active genes with probability rate; flipping a OneOf branch automatically
 // samples valid parameters for the new branch and discards genes from the old branch.
-func (s Space) Mutate(rng *rand.Rand, parent DNA, rate float64) DNA {
+func (s Space) mutate(rng *rand.Rand, parent DNA, rate float64) DNA {
 	if rate <= 0 {
 		rate = 0.25
 	}

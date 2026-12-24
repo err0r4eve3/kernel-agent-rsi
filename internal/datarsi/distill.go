@@ -226,6 +226,9 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	}
 
 	for _, t := range trajs {
+		if t.MaskSample {
+			continue
+		}
 		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
 		if v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
 			continue

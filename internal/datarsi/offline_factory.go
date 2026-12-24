@@ -209,7 +209,46 @@ func AuditDatasetQuality(ctx context.Context, db *store.DB, campaignID string) (
 		}
 		audit.TopFailureClusters = clusters
 	}
+	if manifests, merr := ListDatasetManifests(ctx, db); merr == nil && len(manifests) > 0 {
+		audit.DatasetManifests = manifests
+	}
+	if hvs, herr := db.ListHarnessVersions(ctx); herr == nil {
+		audit.HarnessVersionsCount = len(hvs)
+	}
 	return audit, nil
+}
+
+// ListDatasetManifests reads recorded export manifests from datarsi_dataset_manifests.
+func ListDatasetManifests(ctx context.Context, db *store.DB) ([]DatasetManifest, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return nil, err
+	}
+	rows, err := db.Raw().QueryContext(ctx, `
+		SELECT dataset_id, arm, oracle_version, parent_dataset_id, out_path, sha256,
+		       total_input, exported_count, dedup_dropped, zero_var_dropped,
+		       regrade_flipped, anti_hack_count, stats_json, created_at
+		FROM datarsi_dataset_manifests ORDER BY created_at ASC, dataset_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DatasetManifest
+	for rows.Next() {
+		var m DatasetManifest
+		var statsJSON string
+		if err := rows.Scan(
+			&m.DatasetID, &m.Arm, &m.OracleVersion, &m.ParentDatasetID, &m.OutPath, &m.SHA256,
+			&m.TotalInput, &m.ExportedCount, &m.DedupDropped, &m.ZeroVarDropped,
+			&m.RegradeFlipped, &m.AntiHackCount, &statsJSON, &m.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if statsJSON != "" {
+			_ = json.Unmarshal([]byte(statsJSON), &m.Stats)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 // ExportArmOptions controls one A/B/C/D dataset export.

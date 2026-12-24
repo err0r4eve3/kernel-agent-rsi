@@ -59,7 +59,7 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|router-select|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
@@ -117,6 +117,8 @@ func cmdBench(args []string) error {
 		return printJSON(res)
 	case "router-fit":
 		return benchRouterFit(c, o)
+	case "router-select":
+		return benchRouterSelect(c, o)
 	case "attention-roofline":
 		return benchAttentionRoofline(c, o)
 	case "calibrate-proxy":
@@ -220,6 +222,29 @@ func benchRouterFit(c *verify.Client, o *benchOptions) error {
 		}
 	}
 	return printJSON(res)
+}
+
+func benchRouterSelect(c *verify.Client, o *benchOptions) error {
+	if o.file == "" {
+		return fmt.Errorf("--file <router-select.json> is required for bench router-select")
+	}
+	raw, err := os.ReadFile(o.file)
+	if err != nil {
+		return err
+	}
+	var inp struct {
+		Router      map[string]any `json:"router"`
+		Features    []float64      `json:"features"`
+		Extrapolate bool           `json:"extrapolate"`
+	}
+	if err := json.Unmarshal(raw, &inp); err != nil {
+		return fmt.Errorf("parse router-select spec: %w", err)
+	}
+	selected, err := c.SelectRouter(inp.Router, inp.Features, inp.Extrapolate)
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"selected": selected})
 }
 
 func benchAttentionRoofline(c *verify.Client, o *benchOptions) error {

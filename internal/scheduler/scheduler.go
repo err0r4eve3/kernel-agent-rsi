@@ -13,7 +13,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -52,7 +51,6 @@ type Receipt struct {
 // LLM gateway calls, and SQLite job receipts behind a single L2 surface.
 type Scheduler struct {
 	Probes  *probe.Registry
-	Pool    *queue.Pool
 	Gateway *gateway.LLMClient
 	Store   *store.DB
 
@@ -61,14 +59,13 @@ type Scheduler struct {
 	seq   atomic.Int64
 }
 
-// New constructs a Scheduler wired to optional probe registry, pool, gateway, and store.
-func New(probes *probe.Registry, pool *queue.Pool, gw *gateway.LLMClient, db *store.DB) *Scheduler {
+// New constructs a Scheduler wired to optional probe registry, gateway, and store.
+func New(probes *probe.Registry, gw *gateway.LLMClient, db *store.DB) *Scheduler {
 	if probes != nil && db != nil {
 		probes.WithStore(db)
 	}
 	return &Scheduler{
 		Probes:  probes,
-		Pool:    pool,
 		Gateway: gw,
 		Store:   db,
 		slots:   make(map[string]chan struct{}),
@@ -193,8 +190,8 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	return rec, nil
 }
 
-// SubmitLLM routes an LLM chat request through the unified scheduler and gateway.
-func (s *Scheduler) SubmitLLM(ctx context.Context, campaignID string, req gateway.ChatRequest) (gateway.ChatResponse, Receipt, error) {
+// submitLLM routes an LLM chat request through the unified scheduler and gateway.
+func (s *Scheduler) submitLLM(ctx context.Context, campaignID string, req gateway.ChatRequest) (gateway.ChatResponse, Receipt, error) {
 	if s.Gateway == nil {
 		return gateway.ChatResponse{}, Receipt{}, errors.New("scheduler.SubmitLLM: Gateway is nil")
 	}
@@ -211,9 +208,9 @@ func (s *Scheduler) SubmitLLM(ctx context.Context, campaignID string, req gatewa
 	return resp, rec, err
 }
 
-// SubmitBatch executes multiple WorkItems concurrently across the provided slot names,
+// submitBatch executes multiple WorkItems concurrently across the provided slot names,
 // enforcing strict mutual exclusion within each slot while overlapping distinct slots.
-func (s *Scheduler) SubmitBatch(ctx context.Context, items []WorkItem, slots []string) ([]Receipt, []error) {
+func (s *Scheduler) submitBatch(ctx context.Context, items []WorkItem, slots []string) ([]Receipt, []error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

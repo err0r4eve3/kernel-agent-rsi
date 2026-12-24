@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"sync"
 )
 
@@ -131,32 +130,12 @@ func (r *Registry) Register(def ToolDef, h ToolHandler) {
 	r.entries[def.Name] = entry{def: def, handler: h}
 }
 
-// Defs returns registered tool definitions in registration order.
-func (r *Registry) Defs() []ToolDef {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]ToolDef, 0, len(r.order))
-	for _, name := range r.order {
-		out = append(out, r.entries[name].def)
-	}
-	return out
-}
-
 // Has reports whether a tool with the given name is registered.
 func (r *Registry) Has(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	_, ok := r.entries[name]
 	return ok
-}
-
-// Names returns all registered tool names sorted alphabetically.
-func (r *Registry) Names() []string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := append([]string{}, r.order...)
-	sort.Strings(out)
-	return out
 }
 
 // OpenAITools exports tools in OpenAI chat-completions `tools` format.

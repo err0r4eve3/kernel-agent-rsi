@@ -134,7 +134,9 @@ func (r *optimizeRun) appendAttribution(ctx context.Context, rec AttributionReco
 				}
 			}
 			if len(deltas) > 0 {
-				_ = db.ApplyPlaybookDeltas(ctx, deltas)
+				r.learn(ctx, func(lctx context.Context) {
+					_ = db.ApplyPlaybookDeltas(lctx, deltas)
+				})
 			}
 		}
 	}

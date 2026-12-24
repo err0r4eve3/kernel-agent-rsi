@@ -118,6 +118,7 @@ func cmdIngest(ctx context.Context, args []string) error {
 	campaignID := fs.String("campaign", "default", "campaign ID")
 	arch := fs.String("arch", "", "architecture tag (e.g. gfx1100, c600)")
 	oracleVer := fs.String("oracle-version", "oracle-v1", "oracle version tag")
+	campaignDir := fs.String("campaign-dir", "", "optional campaign directory containing sources/<sha><ext>")
 	memRoot := fs.String("memory-root", "", "optional memory.Store root")
 	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
 	if err := fs.Parse(args); err != nil {
@@ -131,6 +132,11 @@ func cmdIngest(ctx context.Context, args []string) error {
 
 	opts := datarsi.IngestOptions{CampaignID: *campaignID, ArchTag: *arch, OracleVersion: *oracleVer}
 	var reps []datarsi.IngestReport
+	if ir, err := datarsi.IngestCampaignLedger(ctx, db, *campaignDir, opts); err != nil {
+		return err
+	} else if ir.TotalIngested > 0 || ir.ClustersUpdated > 0 || *campaignDir != "" || (*memRoot == "" && strings.TrimSpace(*summaries) == "") {
+		reps = append(reps, ir)
+	}
 	if *memRoot != "" {
 		st, err := memory.Open(*memRoot, nil)
 		if err != nil {
@@ -519,14 +525,6 @@ func cmdEvolveHarness(ctx context.Context, args []string) error {
 		RequireJointSolvedSavings: *requireJoint,
 		MaxBreakEvenTasks:         *maxBreakEven,
 		ImproverTokens:            *improverTokens,
-		BaseTree: harness.Tree{
-			"brief.md":      "Optimize GPU kernel with strict oracle checks.",
-			"guardrails.md": "Never relax tolerances or bypass verification.",
-		},
-		Tasks: []harness.HarnessEvalTask{
-			{ID: "slow-fast-lessons", RequiredTokens: []string{"slow-fast-lessons"}},
-			{ID: "failure-guard", RequiredTokens: []string{"failure-guard"}},
-		},
 	})
 	if err != nil {
 		return err
@@ -543,6 +541,7 @@ func cmdFlywheel(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
 	liveDir := fs.String("live-dir", "", "optional live harness directory")
 	outDir := fs.String("out-dir", "", "output directory for flywheel report and A/B/C/D datasets")
+	campaignDir := fs.String("campaign-dir", "", "optional campaign directory containing sources/<sha><ext>")
 	memRoot := fs.String("memory-root", "", "optional memory.Store root")
 	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
 	regradeFile := fs.String("regrade-file", "", "optional memory.RegradeArtifact JSON")
@@ -566,6 +565,7 @@ func cmdFlywheel(ctx context.Context, args []string) error {
 		StateDir:            *stateDir,
 		LiveDir:             *liveDir,
 		OutDir:              *outDir,
+		CampaignDir:         *campaignDir,
 		MemoryRoot:          *memRoot,
 		SummaryPaths:        splitCSV(*summaries),
 		RegradeArtifactPath: *regradeFile,
@@ -585,6 +585,7 @@ func cmdRollback(args []string) error {
 	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory")
 	liveDir := fs.String("live-dir", "", "live harness directory (required for kind=harness)")
 	runID := fs.String("run-id", "", "run/version ID to roll back")
+	dbPath := fs.String("db", "", "optional SQLite database path to inspect recorded harness version")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -592,6 +593,16 @@ func cmdRollback(args []string) error {
 	case "rules":
 		return harness.RollbackVerifierRules(*stateDir, *runID)
 	case "harness":
+		if strings.TrimSpace(*dbPath) != "" {
+			db, err := openDB(*dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if _, err := db.GetHarnessVersion(context.Background(), *runID); err != nil {
+				return fmt.Errorf("harness version %q not recorded in %s: %w", *runID, *dbPath, err)
+			}
+		}
 		return harness.RollbackHarness(*stateDir, *liveDir, *runID)
 	default:
 		return fmt.Errorf("--kind must be rules or harness")

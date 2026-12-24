@@ -283,7 +283,7 @@ func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
 	if _, statErr := os.Stat(bypassPath); statErr != nil {
 		t.Fatalf("quarantined note must stay on disk, stat err=%v", statErr)
 	}
-	if q := st.QuarantinedNotes(); len(q["bypass-bad.md"]) == 0 {
+	if q := st.quarantinedNotes(); len(q["bypass-bad.md"]) == 0 {
 		t.Fatalf("expected bypass-bad.md in QuarantinedNotes, got %+v", q)
 	}
 	l0, _, err := st.RebuildL0Index(20)
@@ -303,7 +303,7 @@ func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
 	if err != nil || len(hits) == 0 || hits[0].ID != "bypass-bad.md" {
 		t.Fatalf("expected repaired note recovered in Recall, got hits=%+v err=%v", hits, err)
 	}
-	if q := st.QuarantinedNotes(); len(q) != 0 {
+	if q := st.quarantinedNotes(); len(q) != 0 {
 		t.Fatalf("expected QuarantinedNotes empty after repair, got %+v", q)
 	}
 	l0, _, err = st.RebuildL0Index(20)

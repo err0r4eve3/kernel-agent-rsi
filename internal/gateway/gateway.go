@@ -186,8 +186,8 @@ func (g *Gateway) URL() string { return "http://" + g.listener.Addr().String() }
 // PlaceholderToken returns the dummy credential value placed in subprocess environments.
 func (g *Gateway) PlaceholderToken() string { return g.cfg.PlaceholderToken }
 
-// AuditEvents returns a copy of all redacted audit records.
-func (g *Gateway) AuditEvents() []AuditEvent {
+// auditEvents returns a copy of all redacted audit records.
+func (g *Gateway) auditEvents() []AuditEvent {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make([]AuditEvent, len(g.events))

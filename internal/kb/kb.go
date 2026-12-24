@@ -614,6 +614,32 @@ func cardMatchesBackend(c Card, backend string) bool {
 	return false
 }
 
+func normalizeArchToken(s string) string {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(t, "sm_") && len(t) > 3 {
+		return "sm" + t[3:]
+	}
+	return t
+}
+
+func archFamilyContains(family, cardArch string) bool {
+	ca := normalizeArchToken(cardArch)
+	switch normalizeArchToken(family) {
+	case "rocm", "hip", "amd":
+		return strings.HasPrefix(ca, "gfx") || ca == "rocm" || ca == "rdna3" || ca == "cdna3"
+	case "rdna3":
+		return strings.HasPrefix(ca, "gfx11") || ca == "rdna3"
+	case "cdna3":
+		return strings.HasPrefix(ca, "gfx94") || ca == "cdna3"
+	case "cuda", "nvidia":
+		return strings.HasPrefix(ca, "sm") && len(ca) >= 4 && ca[2] >= '0' && ca[2] <= '9'
+	case "maca", "metax":
+		return ca == "maca" || ca == "c600" || strings.HasPrefix(ca, "mxc")
+	default:
+		return false
+	}
+}
+
 func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 	want := strings.ToLower(strings.TrimSpace(reqArch))
 	if want == "" {
@@ -623,11 +649,19 @@ func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 		// Hardware-neutral cards remain eligible unless excluded by backend.
 		return true, false
 	}
+	normWant := normalizeArchToken(want)
+	familyMatched := false
 	for _, a := range c.Arch {
 		al := strings.ToLower(strings.TrimSpace(a))
-		if al == want {
+		if al == want || normalizeArchToken(al) == normWant {
 			return true, true
 		}
+		if archFamilyContains(want, al) {
+			familyMatched = true
+		}
+	}
+	if familyMatched {
+		return true, false
 	}
 	// Never cross-fallback across explicit architecture boundaries.
 	return false, false

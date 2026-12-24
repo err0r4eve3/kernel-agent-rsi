@@ -76,7 +76,11 @@ func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := BuildStaticPrefixWithProfile(kbs, "FlashMLA occupancy", "case 6: 500 GB/s (52% peak)", 1600)
+	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+		KBQuery:         "FlashMLA occupancy",
+		BaselineProfile: "case 6: 500 GB/s (52% peak)",
+		MaxBytes:        1600,
+	})
 	if !strings.Contains(prefix, "500 GB/s") || !strings.Contains(prefix, "mla") {
 		t.Fatalf("expected baseline profile and KB card in static prefix:\n%s", prefix)
 	}

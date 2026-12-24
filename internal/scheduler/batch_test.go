@@ -21,7 +21,7 @@ func TestSubmitBatchMultiSlotParallelAndReceipts(t *testing.T) {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
 
-	sched := New(probe.NewRegistry(), nil, nil, db)
+	sched := New(probe.NewRegistry(), nil, db)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -47,7 +47,7 @@ func TestSubmitBatchMultiSlotParallelAndReceipts(t *testing.T) {
 
 	items := []WorkItem{makeItem("j1"), makeItem("j2"), makeItem("j3"), makeItem("j4")}
 	start := time.Now()
-	recs, errs := sched.SubmitBatch(context.Background(), items, []string{"slot-0", "slot-1"})
+	recs, errs := sched.submitBatch(context.Background(), items, []string{"slot-0", "slot-1"})
 	elapsed := time.Since(start)
 
 	for i := range items {

@@ -48,6 +48,27 @@ func TestRenderWatchSnapshotAllPanels(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertSchedulerJob: %v", err)
 	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "camp-mla", ConfigJSON: `{}`, BaselineSHA256: "base0",
+	}); err != nil {
+		t.Fatalf("CreateCampaignContract: %v", err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "camp-mla", DedupKey: "dk-w1", Purpose: "score", ParentID: "root", SourceSHA256: "sha1", SourceExt: ".py",
+	})
+	if err != nil {
+		t.Fatalf("ReserveSubmission: %v", err)
+	}
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, GPUMillis: 900, ResultJSON: `{"verdict":"GAIN"}`,
+	}); err != nil {
+		t.Fatalf("FinishSubmission: %v", err)
+	}
+	if _, _, err := db.RecordFriction(ctx, store.Friction{
+		CampaignID: "camp-mla", Source: store.FrictionEngine, Kind: "wasted-effort", Signature: "t0-repeat", Text: "repeated KP19",
+	}); err != nil {
+		t.Fatalf("RecordFriction: %v", err)
+	}
 	_ = db.Close()
 
 	queuePath := filepath.Join(dir, "queue.json")
@@ -73,6 +94,8 @@ func TestRenderWatchSnapshotAllPanels(t *testing.T) {
 		"camp-mla", "glm-5.3", "unified-l2",
 		"prefix_cache=87.2%", "it04-r0",
 		"active: H1 (1/4)", "passed=1 rejected=1", "protected region",
+		"submissions: total=1 queued=0 running=0 done=1 infra=0 void=0",
+		"frictions: total=1 open=1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("watch snapshot missing %q:\n%s", want, out)

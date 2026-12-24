@@ -23,7 +23,7 @@ func (cfg RunConfig) runIsolated(ctx context.Context, dir string, argv []string)
 }
 
 func parseOffline(backend, path string) (RawProfile, error) {
-	if backend == BackendMcProfiler {
+	if backend == BackendMcProfiler || backend == BackendMcTracer {
 		return ParseMcProfilerPath(path)
 	}
 	raw, err := os.ReadFile(path)
@@ -114,6 +114,13 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		}
 		if _, stderr, err := cfg.runIsolated(ctx, workDir, argv); err != nil {
 			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
+		}
+		return ParseMcProfilerPath(outDir)
+
+	case BackendMcTracer:
+		argv := BuildMcTracerCommand(cfg, outDir)
+		if _, stderr, err := cfg.runIsolated(ctx, cfg.WorkDir, argv); err != nil {
+			return RawProfile{}, fmt.Errorf("mctracer failed: %w (stderr=%s)", err, string(stderr))
 		}
 		return ParseMcProfilerPath(outDir)
 

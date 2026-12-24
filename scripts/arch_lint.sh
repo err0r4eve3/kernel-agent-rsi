@@ -1,6 +1,6 @@
 #!/bin/sh
 # arch_lint.sh - Zero-Python architecture boundary enforcer for kernel-agent-rsi.
-# Reads docs/arch-contract.json and enforces rules A1-A7.
+# Reads docs/arch-contract.json and enforces rules A1-A8.
 #
 # Usage:
 #   ./scripts/arch_lint.sh [repo_root]
@@ -259,6 +259,71 @@ run_lint() {
     fails=$((fails + a7_bad))
   fi
 
+  # A8: Frozen package import isolation (prevent new callers of frozen packages).
+  a8_bad=0
+  frozen_pkgs=$(json_str_array "$contract" "frozen_packages")
+  if [ -n "$frozen_pkgs" ] && [ -s "$tmp_deps" ]; then
+    tmp_frozen=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-frozen-XXXXXX")
+    awk '
+      /"frozen_importers_allowlist"[[:space:]]*:/ { in_blk = 1; next }
+      in_blk && /^[[:space:]]*\}[[:space:]]*,?[[:space:]]*$/ && cur == "" { in_blk = 0; next }
+      in_blk && /"[^"]+"[[:space:]]*:[[:space:]]*\[/ {
+        match($0, /"[^"]+"/)
+        cur = substr($0, RSTART + 1, RLENGTH - 2)
+        rest = $0
+        sub(/.*\[/, "", rest)
+        if (rest ~ /\]/) { sub(/\].*/, "", rest); emit(cur, rest); cur = "" }
+        else { emit(cur, rest) }
+        next
+      }
+      in_blk && cur != "" {
+        rest = $0
+        if (rest ~ /\]/) { sub(/\].*/, "", rest); emit(cur, rest); cur = "" }
+        else { emit(cur, rest) }
+      }
+      function emit(pkg, s,    arr, n, i, tok) {
+        n = split(s, arr, "\"")
+        for (i = 2; i <= n; i += 2) {
+          tok = arr[i]
+          if (tok != "") print pkg " " tok
+        }
+      }
+    ' "$contract" > "$tmp_frozen"
+    for fp in $frozen_pkgs; do
+      echo "FROZEN $fp" >> "$tmp_frozen"
+    done
+    a8_out=$(awk -v mod="$mod" '
+      NR == FNR {
+        if ($1 == "FROZEN") frozen[$2] = 1
+        else allow[$1 SUBSEP $2] = 1
+        next
+      }
+      {
+        src = $1
+        sub("^" mod "/", "", src)
+        for (i = 3; i <= NF; i++) {
+          dst = $i
+          if (index(dst, mod "/") != 1) continue
+          sub("^" mod "/", "", dst)
+          if (dst == src) continue
+          if ((dst in frozen) && !((dst SUBSEP src) in allow)) {
+            print "FAIL [A8 frozen-package-isolation] " src " imports frozen package " dst "; route external agent flows through internal/search.CampaignService or internal/mcp.Server instead"
+          }
+        }
+      }
+    ' "$tmp_frozen" "$tmp_deps" | sort)
+    rm -f "$tmp_frozen"
+    if [ -n "$a8_out" ]; then
+      printf '%s\n' "$a8_out"
+      n_a8=$(printf '%s\n' "$a8_out" | grep -c '^FAIL ' || true)
+      fails=$((fails + n_a8))
+    else
+      echo "PASS [A8 frozen-package-isolation]"
+    fi
+  else
+    echo "PASS [A8 frozen-package-isolation]"
+  fi
+
   rm -f "$tmp_layers" "$tmp_deps" "$tmp_files"
   trap - EXIT INT TERM
 
@@ -271,7 +336,7 @@ run_selftest() {
   trap 'rm -rf "$tmp"' EXIT INT TERM
 
   bad="$tmp/bad"
-  mkdir -p "$bad/docs" "$bad/internal/probe" "$bad/internal/search" "$bad/internal/adapter" "$bad/internal/orphan" "$bad/cmd/app" "$bad/cmd/extra"
+  mkdir -p "$bad/docs" "$bad/internal/probe" "$bad/internal/search" "$bad/internal/adapter" "$bad/internal/orphan" "$bad/internal/frozen" "$bad/cmd/app" "$bad/cmd/extra"
   printf 'module example.com/demo\n\ngo 1.24\n' > "$bad/go.mod"
   cat > "$bad/docs/arch-contract.json" <<'EOF'
 {
@@ -279,22 +344,28 @@ run_selftest() {
   "layers": {
     "L0": ["internal/probe", "internal/orphan"],
     "L1": ["internal/adapter"],
+    "L2": ["internal/frozen"],
     "L3": ["internal/search"],
     "L4": ["cmd/app", "cmd/extra"]
+  },
+  "frozen_packages": ["internal/frozen"],
+  "frozen_importers_allowlist": {
+    "internal/frozen": ["cmd/app"]
   }
 }
 EOF
   printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
-  printf 'package search\nimport "net/http"\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
+  printf 'package frozen\nfunc Legacy(){}\n' > "$bad/internal/frozen/f.go"
+  printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
   printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9) }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
-  printf 'package main\nimport _ "example.com/demo/internal/search"\nfunc main(){}\n' > "$bad/cmd/app/main.go"
+  printf 'package main\nimport (_ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){}\n' > "$bad/cmd/app/main.go"
   printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
   printf 'build:\n\tgo build ./cmd/app\n' > "$bad/Makefile"
 
   bad_out=$(run_lint "$bad" 2>&1 || true)
   st_fail=0
-  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]"; do
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
       echo "SELFTEST FAIL: expected '$m'"
       echo "$bad_out"
@@ -332,7 +403,7 @@ EOF
   fi
 
   if [ "$st_fail" -eq 0 ]; then
-    echo "arch_lint selftest OK (A1-A7 bad samples caught, good fixture clean)"
+    echo "arch_lint selftest OK (A1-A8 bad samples caught, good fixture clean)"
     return 0
   fi
   return 1

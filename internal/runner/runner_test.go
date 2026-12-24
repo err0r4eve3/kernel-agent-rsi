@@ -31,7 +31,7 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 	if _, err := Start(attempt); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	st, err := Follow(attempt, 5*time.Second, 20*time.Millisecond)
+	st, err := follow(attempt, 5*time.Second, 20*time.Millisecond)
 	if err != nil || st.State != "SUCCEEDED" {
 		t.Fatalf("Follow failed: st=%+v err=%v", st, err)
 	}
@@ -63,7 +63,7 @@ func TestRunnerFollowTimeoutReturnsDeadline(t *testing.T) {
 	if _, err := Start(attempt); err != nil {
 		t.Fatal(err)
 	}
-	st, err := Follow(attempt, 80*time.Millisecond, 20*time.Millisecond)
+	st, err := follow(attempt, 80*time.Millisecond, 20*time.Millisecond)
 	if err != nil || st.State != "DEADLINE_REACHED" || st.ExitCode == nil || *st.ExitCode != ExitDeadline {
 		t.Fatalf("expected DEADLINE_REACHED (75), got %+v err=%v", st, err)
 	}

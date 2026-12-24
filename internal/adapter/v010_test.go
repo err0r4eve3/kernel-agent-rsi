@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 )
 
 func countLines(t *testing.T, path string) int {
@@ -133,36 +135,36 @@ func TestThrottleActiveMasksIdleBits(t *testing.T) {
 
 func TestCountPIDLines(t *testing.T) {
 	nv := "12345\n23456\n"
-	if n := CountPIDLines(nv); n != 2 {
+	if n := len(probe.ParsePIDLines(nv)); n != 2 {
 		t.Fatalf("nvidia-smi pids: got %d", n)
 	}
-	if n := CountPIDLines(""); n != 0 {
+	if n := len(probe.ParsePIDLines("")); n != 0 {
 		t.Fatalf("empty: got %d", n)
 	}
 	rocm := "======= ROCm System Management Interface =======\nKFD process information:\nPID\tPROCESS NAME\tGPU(s)\tVRAM USED\n4242\tpython3\t1\t1024\n==== End ====\n"
-	if n := CountPIDLines(rocm); n != 1 {
+	if n := len(probe.ParsePIDLines(rocm)); n != 1 {
 		t.Fatalf("rocm-smi pids: got %d", n)
 	}
-	if n := CountPIDLines("No KFD PIDs currently running\n"); n != 0 {
+	if n := len(probe.ParsePIDLines("No KFD PIDs currently running\n")); n != 0 {
 		t.Fatalf("rocm idle: got %d", n)
 	}
 }
 
 func TestParseRocmPids(t *testing.T) {
-	if _, err := ParseRocmPids("", "ERROR:root:Driver not initialized (amdgpu not found in modules)\n"); err == nil {
+	if _, err := probe.ParseRocmPIDList("", "ERROR:root:Driver not initialized (amdgpu not found in modules)\n"); err == nil {
 		t.Fatalf("expected error on WSL2 driver-not-initialized output")
 	}
-	if _, err := ParseRocmPids("   \n", ""); err == nil {
+	if _, err := probe.ParseRocmPIDList("   \n", ""); err == nil {
 		t.Fatalf("expected error on empty stdout")
 	}
-	if _, err := ParseRocmPids("No KFD PIDs currently running\n", "ERROR: something failed"); err == nil {
+	if _, err := probe.ParseRocmPIDList("No KFD PIDs currently running\n", "ERROR: something failed"); err == nil {
 		t.Fatalf("expected error when stderr contains ERROR:")
 	}
-	if n, err := ParseRocmPids("No KFD PIDs currently running\n", ""); err != nil || n != 0 {
-		t.Fatalf("idle rocm-smi: got n=%d err=%v, want 0, nil", n, err)
+	if pids, err := probe.ParseRocmPIDList("No KFD PIDs currently running\n", ""); err != nil || len(pids) != 0 {
+		t.Fatalf("idle rocm-smi: got pids=%v err=%v, want [], nil", pids, err)
 	}
 	rocm := "======= ROCm System Management Interface =======\nKFD process information:\nPID\tPROCESS NAME\tGPU(s)\tVRAM USED\n4242\tpython3\t1\t1024\n==== End ====\n"
-	if n, err := ParseRocmPids(rocm, ""); err != nil || n != 1 {
-		t.Fatalf("active rocm-smi: got n=%d err=%v, want 1, nil", n, err)
+	if pids, err := probe.ParseRocmPIDList(rocm, ""); err != nil || len(pids) != 1 {
+		t.Fatalf("active rocm-smi: got pids=%v err=%v, want 1 pid, nil", pids, err)
 	}
 }

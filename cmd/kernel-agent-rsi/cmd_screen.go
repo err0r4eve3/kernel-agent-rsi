@@ -287,7 +287,7 @@ func cmdAutotune(args []string) error {
 	}
 	var sched *scheduler.Scheduler
 	if *parallelCompile {
-		sched = scheduler.New(nil, nil, nil, nil)
+		sched = scheduler.New(nil, nil, nil)
 		if *outDir != "" {
 			sharedCache = filepath.Join(*outDir, "shared-caches")
 		}

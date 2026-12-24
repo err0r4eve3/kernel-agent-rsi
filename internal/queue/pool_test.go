@@ -10,11 +10,11 @@ func TestPoolMultiSlotSingleWriterDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s1, _, err := p.EnqueueLeastLoaded(EnqueueRequest{ID: "j1", Command: []string{"/bin/sh", "-c", "sleep 0.15"}})
+	s1, _, err := p.enqueueLeastLoaded(EnqueueRequest{ID: "j1", Command: []string{"/bin/sh", "-c", "sleep 0.15"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, _, err := p.EnqueueLeastLoaded(EnqueueRequest{ID: "j2", Command: []string{"/bin/sh", "-c", "sleep 0.15"}})
+	s2, _, err := p.enqueueLeastLoaded(EnqueueRequest{ID: "j2", Command: []string{"/bin/sh", "-c", "sleep 0.15"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestPoolMultiSlotSingleWriterDispatch(t *testing.T) {
 	if st.TotalRunning != 2 || st.Slots["gpu0"].RunningCount != 1 || st.Slots["gpu1"].RunningCount != 1 {
 		t.Fatalf("expected 1 running per slot, got %+v", st)
 	}
-	done, err := p.DrainAll(5*time.Second, 30*time.Millisecond)
+	done, err := p.drainAll(5*time.Second, 30*time.Millisecond)
 	if err != nil || done.TotalDone != 2 {
 		t.Fatalf("expected 2 done, got %+v err=%v", done, err)
 	}

@@ -220,6 +220,52 @@ run_audit() {
     fi
   fi
 
+  # Checks 8-10: Go AST SQLite table read/write closure (C8), zero orphan internal/* exports (C9),
+  # and focused MCP <hint> tool reachability (C10).
+  if [ -f "$DEFAULT_ROOT/scripts/ast_boundary_check.go" ] && command -v go >/dev/null 2>&1; then
+    ast_out=$(cd "$DEFAULT_ROOT" && go run ./scripts/ast_boundary_check.go --root "$root" 2>&1) || true
+    printf '%s\n' "$ast_out"
+    ast_fails=$(printf '%s\n' "$ast_out" | grep -c '^FAIL ' || true)
+    if [ "$ast_fails" -gt 0 ]; then
+      fails=$((fails + ast_fails))
+    fi
+  fi
+
+  # Check 11: Anti-regression contract against known historical integration bugs (EXACT_SHAPE_ROUTE,
+  # 2D-grid SKILL.md drift, hardcoded 2-line toy BaseTree stub, and filename-haystack evaluation).
+  c11_bad=0
+  if [ -f "$root/internal/search/python_router_synth.go" ]; then
+    if grep -vE '^[[:space:]]*//' "$root/internal/search/python_router_synth.go" | grep -qF "EXACT_SHAPE_ROUTE"; then
+      echo "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go re-introduced EXACT_SHAPE_ROUTE shape table lookup; use monotonic O(1) physical numel/dim0/align predicates"
+      c11_bad=$((c11_bad + 1))
+    fi
+  fi
+  if [ -f "$root/skills/kernel-agent-rsi/SKILL.md" ]; then
+    if grep -qF "prefer loop-free 2D aligned static grids" "$root/skills/kernel-agent-rsi/SKILL.md"; then
+      echo "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md re-introduced 2D static grid prose conflicting with kb/triton-rocm-rdna3-tuning.md; recommend 1D single-row tiles"
+      c11_bad=$((c11_bad + 1))
+    fi
+  fi
+  for tf in "$root"/cmd/karsi-rsi/*.go "$root/internal/harness/flywheel.go"; do
+    [ -f "$tf" ] || continue
+    case "$tf" in *_test.go) continue ;; esac
+    if grep -vE '^[[:space:]]*//' "$tf" | grep -qF "Optimize GPU kernel with strict oracle checks."; then
+      echo "FAIL [C11 anti-regression-contract] ${tf#$root/} re-introduced hardcoded 2-line toy BaseTree stub; synthesize evaluation tasks from SQLite via harness.RunHarnessRSI"
+      c11_bad=$((c11_bad + 1))
+    fi
+  done
+  if [ -f "$root/internal/harness/rsi_loop.go" ]; then
+    if grep -vE '^[[:space:]]*//' "$root/internal/harness/rsi_loop.go" | grep -qF "all.WriteString(k)"; then
+      echo "FAIL [C11 anti-regression-contract] internal/harness/rsi_loop.go defaultEvaluateArm concatenates filename keys into evaluation haystack; evaluate file contents tree[k] only"
+      c11_bad=$((c11_bad + 1))
+    fi
+  fi
+  if [ "$c11_bad" -eq 0 ]; then
+    echo "PASS [C11 anti-regression-contract]"
+  else
+    fails=$((fails + c11_bad))
+  fi
+
   echo "SUMMARY: fails=$fails warns=$warns"
   [ "$fails" -eq 0 ]
 }
@@ -242,6 +288,12 @@ run_selftest() {
            "$bad_root/internal/evo" \
            "$bad_root/internal/search" \
            "$bad_root/internal/harness" \
+           "$bad_root/internal/store" \
+           "$bad_root/internal/campaign" \
+           "$bad_root/internal/mcp" \
+           "$bad_root/internal/tools" \
+           "$bad_root/skills/kernel-agent-rsi" \
+           "$bad_root/cmd/karsi-rsi" \
            "$bad_root/cmd/app" \
            "$bad_root/specs/archive"
 
@@ -268,10 +320,23 @@ run_selftest() {
   printf '# Demo\n\n## 约束\n- 保持零外部依赖。\n' > "$bad_root/specs/2026-12-22-a.md"
   printf '# B\n' > "$bad_root/specs/2026-12-22-b.md"
   printf '# C\n' > "$bad_root/specs/2026-12-22-c.md"
+  # Bad C8 (2026-12-24 audit): dead TPU hypotheses table (0 writers, 0 readers) + write-only reviews table (0 readers)
+  printf 'CREATE TABLE hypotheses (id INTEGER PRIMARY KEY) STRICT;\nCREATE TABLE reviews (id INTEGER PRIMARY KEY) STRICT;\n' > "$bad_root/internal/store/schema.sql"
+  printf 'package store\nfunc saveReview() string { return "INSERT INTO reviews (id) VALUES (1)" }\n' > "$bad_root/internal/store/db.go"
+  # Bad C9 (2026-12-24 audit): exported RunOptimizationDropout with 0 non-test callers
+  printf 'package campaign\nfunc RunOptimizationDropout() {}\n' > "$bad_root/internal/campaign/sol.go"
+  # Bad C10 (2026-12-24 audit): campaign_hints suggests recall(...) while focusedTools omits "recall"
+  printf 'package mcp\nvar focusedTools = []string{"kb_search", "hw_get"}\n' > "$bad_root/internal/mcp/server.go"
+  printf 'package tools\ntype ToolDef struct{ Name string }\nvar _ = ToolDef{Name: "recall"}\n' > "$bad_root/internal/tools/builtin.go"
+  printf 'package search\nconst badHint = "query memory: recall(query=\\"tile\\", limit=3)"\n' > "$bad_root/internal/search/campaign_hints.go"
+  # Bad C11 (2026-12-24 audit): EXACT_SHAPE_ROUTE lookup table, 2D static grid SKILL.md drift, and toy BaseTree stub
+  printf 'package search\nconst pyRouter = "EXACT_SHAPE_ROUTE = {}"\n' > "$bad_root/internal/search/python_router_synth.go"
+  printf '# Skill\n- prefer loop-free 2D aligned static grids for elementwise ops\n' > "$bad_root/skills/kernel-agent-rsi/SKILL.md"
+  printf 'package main\nconst toyBrief = "Optimize GPU kernel with strict oracle checks."\n' > "$bad_root/cmd/karsi-rsi/main.go"
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]"; do
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"
@@ -288,20 +353,31 @@ run_selftest() {
     done
   fi
 
-  # Good fixture: all 4 checks must pass with 0 fails and 0 warns.
+  # Good fixture: all checks C1-C11 must pass with 0 fails and 0 warns.
   good_root="$tmp/good"
   mkdir -p "$good_root/examples/flash_mla_playbook" \
            "$good_root/examples/cuda_adapter" \
            "$good_root/internal/verify" \
            "$good_root/internal/funnel" \
+           "$good_root/internal/store" \
+           "$good_root/internal/mcp" \
+           "$good_root/internal/search" \
            "$good_root/cmd/app" \
            "$good_root/specs"
 
   printf '// clean kernel\n' > "$good_root/examples/flash_mla_playbook/parent_mla.cu"
   printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$good_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
   printf '__global__ void vec_add(const float *a, float *b, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) b[i] = a[i]; }\n' > "$good_root/examples/cuda_adapter/parent_kernel.cu"
-  printf 'package verify\n\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
-  printf 'package funnel\n\nfunc Run(c *Client) { c.ZooAudit() }\n' > "$good_root/internal/funnel/oracle.go"
+  printf 'CREATE TABLE campaigns (id TEXT PRIMARY KEY) STRICT;\n' > "$good_root/internal/store/schema.sql"
+  printf 'package store\n\nfunc TouchCampaigns() (string, string) {\n\treturn "INSERT INTO campaigns (id) VALUES (?)", "SELECT id FROM campaigns"\n}\n' > "$good_root/internal/store/db.go"
+  printf 'package verify\n\ntype Client struct{}\n\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
+  printf 'package funnel\n\nimport (\n\t"demo/internal/store"\n\t"demo/internal/verify"\n)\n\nfunc Run(c *verify.Client) {\n\tc.ZooAudit()\n\t_, _ = store.TouchCampaigns()\n}\n' > "$good_root/internal/funnel/oracle.go"
+  printf 'package mcp\n\nvar focusedTools = []string{"kb_search", "hw_get", "recall"}\n\nfunc FocusedCount() int { return len(focusedTools) }\n' > "$good_root/internal/mcp/server.go"
+  printf 'package search\n\nfunc HintSample() string { return "query memory: recall(query=\\"tile\\", limit=3)" }\n' > "$good_root/internal/search/campaign_hints.go"
+  printf 'package main\n\nimport (\n\t"demo/internal/funnel"\n\t"demo/internal/mcp"\n\t"demo/internal/search"\n)\n\nfunc main() {\n\tfunnel.Run(nil)\n\t_ = mcp.FocusedCount()\n\t_ = search.HintSample()\n}\n' > "$good_root/cmd/app/main.go"
+  if command -v gofmt >/dev/null 2>&1; then
+    gofmt -w "$good_root/internal" "$good_root/cmd"
+  fi
   printf 'module demo\n\ngo 1.26.0\n\nrequire modernc.org/sqlite v1.64.0\n' > "$good_root/go.mod"
   printf '# Demo\n\n## 约束\n- 允许纯 Go modernc.org/sqlite。\n\n## 非目标\n- 零外部依赖。\n' > "$good_root/specs/2026-12-22-a.md"
 

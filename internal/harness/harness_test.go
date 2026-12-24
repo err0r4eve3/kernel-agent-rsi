@@ -1,12 +1,8 @@
 package harness
 
 import (
-	"context"
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestSurfaceValidationCapAndGraderLeak(t *testing.T) {
@@ -63,85 +59,5 @@ func TestAssignAnonIDsDeterministic(t *testing.T) {
 		if m2[k] != v {
 			t.Fatalf("expected deterministic anon mapping, got %v vs %v", m1, m2)
 		}
-	}
-}
-
-func TestRunPPCAdoptAndBaselineSelection(t *testing.T) {
-	ctx := context.Background()
-	db, err := store.Open(filepath.Join(t.TempDir(), "harness.sqlite"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer db.Close()
-
-	spec := DefaultKernelSurfaceSpec()
-	base := Tree{"brief.md": "Base instructions", "guardrails.md": "Strict oracle"}
-
-	// Case 1: domain edit adds a skill, invalid invariant is rejected and falls back cleanly, domain wins.
-	res, err := RunPPC(ctx, db, PPCConfig{
-		TaskID:    "mla-swizzle",
-		VersionID: "hv-1",
-		Spec:      spec,
-		BaseTree:  base,
-		ProposeInvariant: func(_ Tree, _ string) (Tree, []string, error) {
-			return Tree{"kb/bad.md": "bypass check_measurement"}, nil, nil
-		},
-		ProposeDomain: func(_ Tree, _ string) (Tree, []string, error) {
-			return Tree{"skills/bankconflict/SKILL.md": "Pad shared memory rows by +1"}, nil, nil
-		},
-		Probe: func(label string, _ Tree) (ProbeOutcome, error) {
-			if label == "domain" {
-				return ProbeOutcome{TrajectoryID: "tr-dom", Summary: "Eliminated shared memory bank conflicts"}, nil
-			}
-			return ProbeOutcome{TrajectoryID: "tr-" + label, Summary: "Baseline behavior"}, nil
-		},
-		Select: func(pool map[string]ProbeOutcome) (SelectionChoice, error) {
-			for id, po := range pool {
-				if strings.Contains(po.Summary, "Eliminated shared memory") {
-					return SelectionChoice{AnonID: id, Why: "bank conflict eliminated via padding skill"}, nil
-				}
-			}
-			t.Fatal("expected domain probe present in blinded pool")
-			return SelectionChoice{}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("RunPPC(adopt): %v", err)
-	}
-	if !res.Adopted || res.ChosenLabel != "domain" {
-		t.Fatalf("expected domain adopted, got %+v", res)
-	}
-	hits, err := RecallExperience(ctx, db, "bank conflict", 5)
-	if err != nil || len(hits) != 1 || hits[0].HarnessVersionID != "hv-1" {
-		t.Fatalf("expected FTS5 recall of hv-1 experience, got %+v err=%v", hits, err)
-	}
-
-	// Case 2: selecting the unmodified base must succeed without forcing adoption.
-	resBase, err := RunPPC(ctx, db, PPCConfig{
-		TaskID:    "mla-noop",
-		VersionID: "hv-2",
-		Spec:      spec,
-		BaseTree:  base,
-		ProposeDomain: func(_ Tree, _ string) (Tree, []string, error) {
-			return Tree{"kb/noise.md": "Unhelpful prose"}, nil, nil
-		},
-		Probe: func(label string, _ Tree) (ProbeOutcome, error) {
-			return ProbeOutcome{Summary: "marker:" + label}, nil
-		},
-		Select: func(pool map[string]ProbeOutcome) (SelectionChoice, error) {
-			for id, po := range pool {
-				if strings.Contains(po.Summary, "marker:base") {
-					return SelectionChoice{AnonID: id, Why: "base remained cleaner"}, nil
-				}
-			}
-			t.Fatal("base must be included in blinded pool")
-			return SelectionChoice{}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("RunPPC(base): %v", err)
-	}
-	if resBase.Adopted || !resBase.ChosenIsBase {
-		t.Fatalf("expected base chosen without adoption, got %+v", resBase)
 	}
 }

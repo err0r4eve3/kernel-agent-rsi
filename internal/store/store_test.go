@@ -79,9 +79,9 @@ func TestSearchNodesRoundTripAndBest(t *testing.T) {
 		}
 	}
 
-	got, err := db.GetSearchNode(ctx, "camp-1", "n4")
+	got, err := db.getSearchNode(ctx, "camp-1", "n4")
 	if err != nil {
-		t.Fatalf("GetSearchNode: %v", err)
+		t.Fatalf("getSearchNode: %v", err)
 	}
 	if got.Family != "splitkv" || got.SpeedupPct != 18.0 || !got.Valid || got.Regressed {
 		t.Fatalf("unexpected node n4: %+v", got)
@@ -95,9 +95,9 @@ func TestSearchNodesRoundTripAndBest(t *testing.T) {
 		t.Fatalf("unexpected list order: len=%d", len(list))
 	}
 
-	best, ok, err := db.BestSearchNode(ctx, "camp-1")
+	best, ok, err := db.bestSearchNode(ctx, "camp-1")
 	if err != nil || !ok {
-		t.Fatalf("BestSearchNode: ok=%v err=%v", ok, err)
+		t.Fatalf("bestSearchNode: ok=%v err=%v", ok, err)
 	}
 	if best.NodeID != "n4" {
 		t.Fatalf("expected best=n4 (ignoring regressed/invalid), got %s", best.NodeID)
@@ -278,27 +278,7 @@ func TestProtocolRoundDecisionAndTaskStore(t *testing.T) {
 	if err != nil || r2.RoundNumber != 2 {
 		t.Fatalf("OpenRound(2): %+v err=%v", r2, err)
 	}
-
-	if err := db.InsertCandidate(ctx, Candidate{ID: "base", CampaignID: "c-hc", RoundID: &r2.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertCandidate(ctx, Candidate{ID: "cand", CampaignID: "c-hc", RoundID: &r2.ID}); err != nil {
-		t.Fatal(err)
-	}
-	mRef, err := db.InsertMeasurement(ctx, Measurement{CampaignID: "c-hc", SubjectID: "base", ProtocolID: &pid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mSub, err := db.InsertMeasurement(ctx, Measurement{CampaignID: "c-hc", SubjectID: "cand", ProtocolID: &pid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.InsertDecision(ctx, Decision{CampaignID: "c-hc", SubjectMeasurementID: mSub, ReferenceMeasurementID: mRef, Verdict: "WIN"}); err != nil {
-		t.Fatalf("InsertDecision: %v", err)
-	}
-	if _, err := db.InsertDecision(ctx, Decision{CampaignID: "c-hc", SubjectMeasurementID: mSub, ReferenceMeasurementID: mRef, Verdict: "WIN"}); err == nil {
-		t.Fatal("expected duplicate decision pair rejected by unique index")
-	}
+	_ = r2
 
 	if err := db.UpsertTask(ctx, TaskRecord{ID: "t1", SessionID: "sess-1", CampaignID: "c-hc", State: "suspended"}); err != nil {
 		t.Fatalf("UpsertTask: %v", err)

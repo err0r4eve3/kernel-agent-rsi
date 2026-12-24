@@ -1191,7 +1191,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: hashContent(string(parentSrc)),
-		Family: a.Family, Hypothesis: a.Hypothesis, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
+		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: a.EvidenceRefs, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
 	})
 	if strings.TrimSpace(a.Friction) != "" {
 		// A refused submission has no ID, but its report still counts.

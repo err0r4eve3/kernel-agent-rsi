@@ -130,8 +130,8 @@ type AblationArm struct {
 	Pareto search.ParetoReport `json:"pareto"`
 }
 
-// BuildAblationReport compares multiple arms on equal-budget Speedup-Cost Pareto metrics.
-func BuildAblationReport(arms []AblationArm) (string, []AblationArm) {
+// buildAblationReport compares multiple arms on equal-budget Speedup-Cost Pareto metrics.
+func buildAblationReport(arms []AblationArm) (string, []AblationArm) {
 	out := make([]AblationArm, len(arms))
 	var sb strings.Builder
 	sb.WriteString("# Tool-Ablation Pareto Comparison\n\n")

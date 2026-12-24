@@ -153,9 +153,6 @@ func NewClient(binPath string) (*Client, error) {
 	return &Client{binPath: resolved}, nil
 }
 
-// BinPath returns the resolved path to `karsi-verify`.
-func (c *Client) BinPath() string { return c.binPath }
-
 func (c *Client) ensureLocked() error {
 	if c.cmd != nil && c.stdin != nil && c.stdout != nil {
 		return nil
@@ -856,34 +853,6 @@ func (c *Client) ParseSanitizer(output string) (SanitizerReport, error) {
 func (c *Client) AmdahlRank(ops []AmdahlOpInput) (AmdahlRankReport, error) {
 	var out AmdahlRankReport
 	err := c.Call("amdahl_rank", map[string]any{"ops": ops}, &out)
-	return out, err
-}
-
-func (c *Client) CalibrateStopper(lambdas []float64, lossMatrix [][]float64, alpha, bound float64) (*float64, error) {
-	var out struct {
-		Lambda *float64 `json:"lambda"`
-	}
-	err := c.Call("calibrate_stopper", map[string]any{
-		"lambdas":     lambdas,
-		"loss_matrix": lossMatrix,
-		"alpha":       alpha,
-		"bound":       bound,
-	}, &out)
-	return out.Lambda, err
-}
-
-func (c *Client) FitRouter(features, latencies [][]float64, budget, fallback int, strategy string) (map[string]any, error) {
-	if strategy == "" {
-		strategy = "interpolate"
-	}
-	var out map[string]any
-	err := c.Call("route_fit", map[string]any{
-		"features":  features,
-		"latencies": latencies,
-		"budget":    budget,
-		"fallback":  fallback,
-		"strategy":  strategy,
-	}, &out)
 	return out, err
 }
 

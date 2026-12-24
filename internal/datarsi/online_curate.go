@@ -104,6 +104,9 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 
 	var deltas []store.PlaybookDelta
 	for _, t := range trajs {
+		if t.MaskSample {
+			continue
+		}
 		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
 		if undecided(v) {
 			continue

@@ -422,9 +422,9 @@ func (p *Population) IslandTemperature(islandID int) float64 {
 	return temp
 }
 
-// SamplePromptBatch selects up to k programs from islandID via annealed cluster softmax
+// samplePromptBatch selects up to k programs from islandID via annealed cluster softmax
 // and intra-cluster simplicity bias, sorted ascending by Objective for _v0 -> _v1 prompting.
-func (p *Population) SamplePromptBatch(islandID, k int) []*Node {
+func (p *Population) samplePromptBatch(islandID, k int) []*Node {
 	if k <= 0 {
 		k = 2
 	}
@@ -474,8 +474,8 @@ func (p *Population) SamplePromptBatch(islandID, k int) []*Node {
 	return picked
 }
 
-// FormatProgressivePrompt emits FunSearch's ascending _v0 -> _v1 -> ... -> _vN few-shot context.
-func FormatProgressivePrompt(nodes []*Node) string {
+// formatProgressivePrompt emits FunSearch's ascending _v0 -> _v1 -> ... -> _vN few-shot context.
+func formatProgressivePrompt(nodes []*Node) string {
 	var sb strings.Builder
 	for i, n := range nodes {
 		if i == 0 {
@@ -516,9 +516,9 @@ func (p *Population) BeamFrontier() []*Node {
 	return valid
 }
 
-// SelectBeamBranches assigns up to branchesPerNode untried strategies per frontier node
+// selectBeamBranches assigns up to branchesPerNode untried strategies per frontier node
 // (distilled from MaxKernel auto_search/algorithms/beam_search.py).
-func (p *Population) SelectBeamBranches(strategies []string, branchesPerNode int) []BranchTask {
+func (p *Population) selectBeamBranches(strategies []string, branchesPerNode int) []BranchTask {
 	if branchesPerNode <= 0 {
 		branchesPerNode = 2
 	}
@@ -541,8 +541,8 @@ func (p *Population) SelectBeamBranches(strategies []string, branchesPerNode int
 	return tasks
 }
 
-// ResumeFromNode returns any historical node for branching (MaxKernel --resume_node_id).
-func (p *Population) ResumeFromNode(nodeID string) (*Node, error) {
+// resumeFromNode returns any historical node for branching (MaxKernel --resume_node_id).
+func (p *Population) resumeFromNode(nodeID string) (*Node, error) {
 	n, ok := p.byID[nodeID]
 	if !ok {
 		return nil, fmt.Errorf("node %q not found in population", nodeID)
@@ -550,8 +550,8 @@ func (p *Population) ResumeFromNode(nodeID string) (*Node, error) {
 	return n, nil
 }
 
-// SaveNodeToStore persists node n into SQLite search_nodes.
-func (p *Population) SaveNodeToStore(ctx context.Context, db *store.DB, campaignID string, n Node) error {
+// saveNodeToStore persists node n into SQLite search_nodes.
+func (p *Population) saveNodeToStore(ctx context.Context, db *store.DB, campaignID string, n Node) error {
 	dnaJSON, err := n.DNA.EncodeJSON()
 	if err != nil {
 		return err

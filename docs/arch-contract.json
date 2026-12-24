@@ -68,6 +68,19 @@
     "internal/adapter/resident.go",
     "internal/runner/runner.go"
   ],
+  "frozen_packages": [
+    "internal/orchestrate",
+    "internal/relay"
+  ],
+  "frozen_importers_allowlist": {
+    "internal/orchestrate": [
+      "internal/search"
+    ],
+    "internal/relay": [
+      "cmd/karsi-relay",
+      "cmd/karsi-rsi"
+    ]
+  },
   "spec_rules": {
     "require_design_matrix": true,
     "max_active_specs": 2,

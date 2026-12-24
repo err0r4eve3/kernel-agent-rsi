@@ -45,6 +45,7 @@ type memoryOptions struct {
 	keepAntiHack      bool
 	splitLeakageSafe  bool
 	valRatio          float64
+	noteWriter        string
 }
 
 func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
@@ -80,11 +81,12 @@ func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
 	fs.BoolVar(&o.keepAntiHack, "keep-anti-hack", true, "retain anti-hack negatives under --best-step-only")
 	fs.BoolVar(&o.splitLeakageSafe, "split-leakage-safe", false, "deterministic parent-hash train/val split")
 	fs.Float64Var(&o.valRatio, "val-ratio", 0.2, "validation ratio for --split-leakage-safe")
+	fs.StringVar(&o.noteWriter, "note-writer", "any", "note authoring policy for set-policy: any|dream")
 }
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
@@ -107,6 +109,11 @@ func cmdMemory(args []string) error {
 	}
 	defer st.Close()
 	switch sub {
+	case "set-policy":
+		if err := st.SetPolicy(memory.Policy{NoteWriter: o.noteWriter}); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"note_writer": o.noteWriter, "dream_only_notes": st.DreamOnlyNotes()})
 	case "append", "verify", "reindex", "note", "l0", "recall", "diff":
 		return memoryEpisodeCmd(st, sub, o)
 	default:

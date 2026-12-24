@@ -140,9 +140,3 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 	}
 	return kept, evicted, nil
 }
-
-// RatchetMaintain is the zero-FPR convenience wrapper around RatchetEvict for deterministic oracles.
-func RatchetMaintain(items []RatchetItem, cfg RatchetConfig) (kept, evicted []RatchetItem) {
-	kept, evicted, _ = RatchetEvict(items, cfg, 0)
-	return kept, evicted
-}

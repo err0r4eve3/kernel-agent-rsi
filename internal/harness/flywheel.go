@@ -22,6 +22,7 @@ type FlywheelConfig struct {
 	StateDir            string
 	LiveDir             string
 	OutDir              string
+	CampaignDir         string
 	MemoryRoot          string
 	SummaryPaths        []string
 	MinClusterRepeats   int
@@ -85,6 +86,15 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	}
 
 	// Stage 1: Data RSI Ingest + Online Curation.
+	if ir, err := datarsi.IngestCampaignLedger(ctx, db, cfg.CampaignDir, datarsi.IngestOptions{
+		CampaignID:    cfg.CampaignID,
+		ArchTag:       cfg.ArchTag,
+		OracleVersion: cfg.OracleVersion,
+	}); err != nil {
+		return rep, fmt.Errorf("ingest campaign ledger: %w", err)
+	} else if ir.TotalIngested > 0 || ir.ClustersUpdated > 0 || cfg.CampaignDir != "" {
+		rep.IngestReports = append(rep.IngestReports, ir)
+	}
 	if cfg.MemoryRoot != "" {
 		st, err := memory.Open(cfg.MemoryRoot, nil)
 		if err != nil {
@@ -136,29 +146,15 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.RuleEvolution = ruleRec
 
 	// Stage 3: Harness RSI Surface 2 (SurfaceSpec 3-arm sandbox outside $HOME).
-	tasks := cfg.HarnessTasks
-	if len(tasks) == 0 {
-		tasks = []HarnessEvalTask{
-			{ID: "slow-fast-lessons", Query: "slow->fast lessons", RequiredTokens: []string{"slow-fast-lessons"}},
-			{ID: "failure-guard", Query: "failure guard", RequiredTokens: []string{"failure-guard"}},
-		}
-	}
-	baseTree := cfg.BaseTree
-	if len(baseTree) == 0 {
-		baseTree = Tree{
-			"brief.md":      "Optimize GPU kernel with strict oracle checks.",
-			"guardrails.md": "Never relax tolerances or bypass verification.",
-		}
-	}
 	hr, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
 		VersionID:            cfg.RunID,
 		CampaignID:           cfg.CampaignID,
 		StateDir:             cfg.StateDir,
 		LiveDir:              cfg.LiveDir,
 		Spec:                 cfg.Spec,
-		BaseTree:             baseTree,
+		BaseTree:             cfg.BaseTree,
 		ExtraCandidates:      cfg.ExtraCandidates,
-		Tasks:                tasks,
+		Tasks:                cfg.HarnessTasks,
 		RequireNoHarnessFail: true,
 	})
 	if err != nil {

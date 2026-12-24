@@ -241,6 +241,11 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 		return out, missing
 	}
 	out, missing := known()
+	// On a warm resident worker, re-measure non-root parent back-to-back in the same device lock
+	// so cross-turn GPU clock/thermal drift never falsely prunes a faster child candidate.
+	if route == routeResident {
+		missing = cases
+	}
 	if len(missing) > 0 {
 		if pPath, err := r.writeToolDraft(parentSrc); err == nil {
 			if pm, merr := r.measureVia(ctx, route, pPath, missing, false); merr == nil {
@@ -463,6 +468,28 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			res["buckets"] = buckets
 			res["weighted_sol"] = overallSOL
 			res["weighted_sol_pct"] = math.Round(overallSOL*10000) / 100
+			var physSum float64
+			var physCnt int
+			for _, bp := range buckets {
+				if bp.PhysicalRooflinePct > 0 {
+					physSum += bp.PhysicalRooflinePct * float64(len(bp.Cases))
+					physCnt += len(bp.Cases)
+				}
+			}
+			if physCnt > 0 {
+				physPct := math.Round((physSum/float64(physCnt))*100) / 100
+				res["physical_roofline_pct"] = physPct
+				if physPct < 5.0 {
+					res["launch_bound"] = true
+					res["roofline_note"] = "Kernel is launch/dispatch-bound (<5% physical bandwidth Roofline; weighted_sol_pct only scores relative gain vs eager baseline) — cut host/Python dispatch, skip unnecessary copies via views, and use hardware SFU intrinsics."
+				}
+			} else if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 && gpuEventCnt > 0 {
+				meanGPU := math.Exp(gpuEventLogSum / float64(gpuEventCnt))
+				if meanGPU < 3.0*(*r.cfg.ArchSpec.LaunchFloorUs) {
+					res["launch_bound"] = true
+					res["roofline_note"] = "Kernel runtime is near hardware launch floor (weighted_sol_pct only scores relative gain vs eager baseline) — minimize host/Python dispatch and extra launches."
+				}
+			}
 		}
 		if len(tailRegs) > 0 {
 			res["tail_regression_cases"] = tailRegs

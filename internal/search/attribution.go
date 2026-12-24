@@ -20,12 +20,13 @@ import (
 
 // BucketPerf summarizes performance and SOL score on one physical shape bucket.
 type BucketPerf struct {
-	Bucket          string  `json:"bucket"` // B0_TINY | B1_SMALL | B2_MEDIUM | B3_LARGE
-	Cases           []int   `json:"cases"`
-	SpeedupVsRoot   float64 `json:"speedup_vs_root"`
-	SpeedupVsParent float64 `json:"speedup_vs_parent,omitempty"`
-	WeightedSOL     float64 `json:"weighted_sol"`
-	SOLPct          float64 `json:"sol_pct"`
+	Bucket              string  `json:"bucket"` // B0_TINY | B1_SMALL | B2_MEDIUM | B3_LARGE
+	Cases               []int   `json:"cases"`
+	SpeedupVsRoot       float64 `json:"speedup_vs_root"`
+	SpeedupVsParent     float64 `json:"speedup_vs_parent,omitempty"`
+	WeightedSOL         float64 `json:"weighted_sol"`
+	SOLPct              float64 `json:"sol_pct"`
+	PhysicalRooflinePct float64 `json:"physical_roofline_pct,omitempty"`
 }
 
 // HunkAttribution prices one independent diff hunk during Optimization Dropout ablation.
@@ -170,7 +171,7 @@ func ComputeBucketPerf(
 		}
 		slice := ordered[lo:hi]
 		var bSOL []campaign.SOLCase
-		var logRoot, logParent, wSum, wParentSum float64
+		var logRoot, logParent, wSum, wParentSum, physSum, physWSum float64
 		var validCases []int
 
 		for _, cid := range slice {
@@ -201,6 +202,9 @@ func ComputeBucketPerf(
 			floorMs := 0.0
 			if solFloorUs != nil && solFloorUs[cid] > 0 {
 				floorMs = solFloorUs[cid] / 1000.0
+				physPct := math.Min(100.0, 100.0*solFloorUs[cid]/cu)
+				physSum += w * physPct
+				physWSum += w
 			}
 			baseMs := ru / 1000.0
 			if baseMs <= 0 {
@@ -226,6 +230,9 @@ func ComputeBucketPerf(
 			Cases:       validCases,
 			WeightedSOL: wsol,
 			SOLPct:      math.Round(wsol*10000) / 100,
+		}
+		if physWSum > 0 {
+			bp.PhysicalRooflinePct = math.Round((physSum/physWSum)*100) / 100
 		}
 		if wSum > 0 {
 			bp.SpeedupVsRoot = round3(math.Exp(logRoot / wSum))
@@ -254,7 +261,6 @@ func countSourceDiffStats(parentSrc, candSrc string) (hunks, added, removed int)
 
 func (r *optimizeRun) solFloorsUs() map[int]float64 {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	out := make(map[int]float64, len(r.baselineUs))
 	for cid, base := range r.baselineUs {
 		if base <= 0 {
@@ -264,7 +270,67 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 			out[cid] = base - hr
 		}
 	}
+	outDir := r.outDir
+	arch := r.cfg.ArchSpec
+	r.mu.Unlock()
+
+	if arch != nil && arch.CopyBandwidthGBPS != nil && *arch.CopyBandwidthGBPS > 0 && outDir != "" {
+		bw := *arch.CopyBandwidthGBPS
+		for _, wp := range []string{
+			filepath.Join(filepath.Dir(outDir), "workloads.json"),
+			filepath.Join(outDir, "workloads.json"),
+		} {
+			b, err := os.ReadFile(wp)
+			if err != nil {
+				continue
+			}
+			var wl struct {
+				Cases []struct {
+					Case    int `json:"case"`
+					Tensors []struct {
+						DType string `json:"dtype"`
+						NumEl int64  `json:"numel"`
+					} `json:"tensors"`
+				} `json:"cases"`
+			}
+			if json.Unmarshal(b, &wl) != nil || len(wl.Cases) == 0 {
+				continue
+			}
+			for _, wc := range wl.Cases {
+				if out[wc.Case] > 0 {
+					continue
+				}
+				var readBytes int64
+				for _, t := range wc.Tensors {
+					if t.NumEl > 0 {
+						readBytes += t.NumEl * workloadDTypeBytes(t.DType)
+					}
+				}
+				if readBytes > 0 {
+					// Minimum read traffic / peak DRAM bandwidth gives a strict physical lower bound in us.
+					out[wc.Case] = float64(readBytes) / (bw * 1e3)
+				}
+			}
+			break
+		}
+	}
 	return out
+}
+
+func workloadDTypeBytes(dt string) int64 {
+	s := strings.ToLower(strings.TrimSpace(dt))
+	switch {
+	case strings.Contains(s, "64") || s == "double" || s == "long":
+		return 8
+	case strings.Contains(s, "32") || s == "float" || s == "int":
+		return 4
+	case strings.Contains(s, "16") || s == "half" || s == "bf16" || s == "fp16":
+		return 2
+	case strings.Contains(s, "8") || s == "bool":
+		return 1
+	default:
+		return 2
+	}
 }
 
 // LoadAttributionLedger reads every JSONL entry from attribution.jsonl.
@@ -293,11 +359,11 @@ func LoadAttributionLedger(path string) ([]AttributionRecord, error) {
 
 // EvidenceAttribution summarizes causal effectiveness of one cited KB card, profiler stall, or bullet.
 type EvidenceAttribution struct {
-	Ref              string  `json:"ref"`
-	Uses             int     `json:"uses"`
-	Wins             int     `json:"wins"`
-	Regressions      int     `json:"regressions"`
-	MeanParentDelta  float64 `json:"mean_parent_delta_pct"`
+	Ref             string  `json:"ref"`
+	Uses            int     `json:"uses"`
+	Wins            int     `json:"wins"`
+	Regressions     int     `json:"regressions"`
+	MeanParentDelta float64 `json:"mean_parent_delta_pct"`
 }
 
 // ExplainReport is the white-box causal waterfall view rendered by `karsi-ctl explain`.

@@ -250,6 +250,55 @@ func screenParentDeltaPct(rep funnel.ScreenReport, parentID string, parentSpeedu
 	return computeParentDeltaPct(parentID, parentSpeedupPct, candGainPct)
 }
 
+// recheckDirectParentABBA runs a direct interleaved paired T2 screen with the parent source as ControlPath
+// so thermal or clock drift between historical parent scoring and current candidate scoring never prunes a real improvement.
+func (r *optimizeRun) recheckDirectParentABBA(ctx context.Context, c *candidateEval, parentPath string) (float64, bool) {
+	if c.rep.ReusedFrom != "" || c.rep.ErrorStage == "identical_binary" || r.sameCode(c.src, c.snap.parentSource) {
+		return 0, false
+	}
+	if _, err := os.Stat(parentPath); err != nil {
+		return 0, false
+	}
+	h2hCfg := r.screenConfig(c.id+"-h2h-"+c.snap.parentID, c.path, c.fam)
+	h2hCfg.ControlPath = parentPath
+	h2hCfg.Parent = nil
+	h2hCfg.MemoryStore = nil
+	h2hCfg.CacheFile = ""
+	h2hCfg.RecordFile = ""
+	h2hCfg.ResultCacheFile = ""
+	h2hCfg.SkipT0 = true
+	h2hCfg.EarlyStopLambda = nil
+	h2hCfg.T1PruneMaxRegressionPct = 0
+	if h2hCfg.PairedProcs > 3 {
+		h2hCfg.PairedProcs = 3
+	}
+	var directRep funnel.ScreenReport
+	err := retryInfra(ctx, func() error {
+		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
+			ID:         c.id + "-h2h",
+			CampaignID: r.campaignID,
+			Kind:       scheduler.ResourceGPU,
+			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
+			Preflight:  r.preflightIDs,
+			Execute: func(sctx context.Context) error {
+				h2hCfg.Ctx = sctx
+				var ferr error
+				directRep, ferr = funnel.RunScreen(h2hCfg)
+				return ferr
+			},
+		})
+		if err != nil && strings.Contains(err.Error(), "preflight probe") {
+			err = hostGuardFault(err)
+		}
+		return err
+	})
+	if err != nil || !directRep.Passed || !trustedTiming(directRep) {
+		return 0, false
+	}
+	directGain, _ := screenVerdictGain(directRep, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
+	return directGain, true
+}
+
 // scoreCandidate turns the funnel report into a verdict and the feedback for the next turn.
 func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	c.wallSec = time.Since(c.evalStart).Seconds()
@@ -261,13 +310,26 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	}
 	r.mu.Lock()
 	var parentSpeedupPct float64
+	var parentSourcePath string
 	if p := r.arch.byID[c.snap.parentID]; p != nil {
 		parentSpeedupPct = p.SpeedupPct
+		parentSourcePath = p.SourcePath
 	}
 	r.mu.Unlock()
 	c.parentSpeedupPct = parentSpeedupPct
 	c.parentDeltaPct = screenParentDeltaPct(c.rep, c.snap.parentID, parentSpeedupPct, c.gainPct)
 	c.improvedParent = c.rep.Passed && (c.snap.parentID == "" || c.snap.parentID == "root" || parentSpeedupPct <= 0 || c.parentDeltaPct > 0)
+	// Guard against cross-turn GPU clock/thermal drift when comparing against a cached parent score:
+	// if the candidate beat root (gainPct > 0) and passed correctness, yet static cached comparison
+	// looks <= 0% vs parent, run a direct same-allocation paired ABBA (parent as control vs candidate).
+	if c.rep.Passed && !c.improvedParent && c.gainPct > 0 && c.snap.parentID != "" && c.snap.parentID != "root" && parentSourcePath != "" {
+		if directDelta, ok := r.recheckDirectParentABBA(ctx, c, parentSourcePath); ok && directDelta > 0 {
+			c.parentDeltaPct = directDelta
+			c.gainPct = 100.0 - (100.0-parentSpeedupPct)*(100.0-directDelta)/100.0
+			c.improvedParent = true
+			c.verdict = "GAIN"
+		}
+	}
 	if c.rep.Passed && !c.improvedParent {
 		c.verdict = "REGRESSION_VS_PARENT"
 	}

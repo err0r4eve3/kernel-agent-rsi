@@ -37,27 +37,27 @@ type SweepTrialSummary struct {
 
 // CampaignSweepReply is returned by campaign_sweep.
 type CampaignSweepReply struct {
-	Campaign           string                  `json:"campaign"`
-	Mode               string                  `json:"mode"`
-	ParentID           string                  `json:"parent_id"`
-	BestSourcePath     string                  `json:"best_source_path,omitempty"`
-	BestID             string                  `json:"best_id,omitempty"`
-	Synthesized        bool                    `json:"synthesized"`
-	SelectedVariants   []string                `json:"selected_variants,omitempty"`
-	RoutingTable       map[int]string          `json:"routing_table,omitempty"`
-	T0LintPassed       bool                    `json:"t0_lint_passed"`
-	AllShapesCorrect   bool                    `json:"all_shapes_correct"`
-	CornerChecksPassed bool                    `json:"corner_checks_passed"`
-	GeomeanSpeedup     float64                 `json:"geomean_speedup,omitempty"`
-	ParentSpeedup      float64                 `json:"parent_speedup,omitempty"`
-	WeightedSOLPct     float64                 `json:"weighted_sol_pct,omitempty"`
-	Buckets            []BucketPerf            `json:"buckets,omitempty"`
-	KnobsDiscovered    []patch.DiscoveredKnob  `json:"knobs_discovered,omitempty"`
-	TrialsEvaluated    int                     `json:"trials_evaluated"`
-	Trials             []SweepTrialSummary     `json:"trials,omitempty"`
-	PromotedSubmission *SubmissionReply        `json:"promoted_submission,omitempty"`
-	Budget             CampaignBudget          `json:"budget"`
-	NextStep           string                  `json:"next_step"`
+	Campaign           string                 `json:"campaign"`
+	Mode               string                 `json:"mode"`
+	ParentID           string                 `json:"parent_id"`
+	BestSourcePath     string                 `json:"best_source_path,omitempty"`
+	BestID             string                 `json:"best_id,omitempty"`
+	Synthesized        bool                   `json:"synthesized"`
+	SelectedVariants   []string               `json:"selected_variants,omitempty"`
+	RoutingTable       map[int]string         `json:"routing_table,omitempty"`
+	T0LintPassed       bool                   `json:"t0_lint_passed"`
+	AllShapesCorrect   bool                   `json:"all_shapes_correct"`
+	CornerChecksPassed bool                   `json:"corner_checks_passed"`
+	GeomeanSpeedup     float64                `json:"geomean_speedup,omitempty"`
+	ParentSpeedup      float64                `json:"parent_speedup,omitempty"`
+	WeightedSOLPct     float64                `json:"weighted_sol_pct,omitempty"`
+	Buckets            []BucketPerf           `json:"buckets,omitempty"`
+	KnobsDiscovered    []patch.DiscoveredKnob `json:"knobs_discovered,omitempty"`
+	TrialsEvaluated    int                    `json:"trials_evaluated"`
+	Trials             []SweepTrialSummary    `json:"trials,omitempty"`
+	PromotedSubmission *SubmissionReply       `json:"promoted_submission,omitempty"`
+	Budget             CampaignBudget         `json:"budget"`
+	NextStep           string                 `json:"next_step"`
 }
 
 // Sweep executes zero-LLM compile knob sweeping and/or Python per-bucket static dispatch router
@@ -445,8 +445,9 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 				synthTrial, synthLats, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, synthTrial)
-				// Promote synthesized router whenever it passes T0 + all shapes + corners and beats best single variant!
-				if okVerify && synthTrial.GeomeanSpeedup > bestGeo {
+				// Promote synthesized router only when it passes T0 + all shapes + corners and beats best single variant
+				// by >= 1.5% (preventing 700+ line homogeneous routers from overfitting single-run measurement noise).
+				if okVerify && synthTrial.GeomeanSpeedup > bestGeo*1.015 {
 					bestGeo = synthTrial.GeomeanSpeedup
 					bestSrc = router.Source
 					bestPath = synthTrial.SourcePath
@@ -515,7 +516,8 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		reply.WeightedSOLPct = math.Round(wsol*10000) / 100
 	}
 
-	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && (reply.Synthesized || reply.ParentSpeedup > 1.003) {
+	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup > 1.003)
+	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
 		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
 		if reply.Synthesized {
@@ -539,7 +541,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		reply.NextStep = "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
 		return reply, nil
 	}
-	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && reply.ParentSpeedup <= 1.003 {
+	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && !shouldPromote {
 		reply.NextStep = fmt.Sprintf("Sweep candidate %s did not beat parent %s by >0.3%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}

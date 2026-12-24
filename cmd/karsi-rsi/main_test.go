@@ -47,6 +47,13 @@ func TestCLIFlywheelEndToEnd(t *testing.T) {
 	if err := run([]string{"evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--version-id", "hv-cost-cli", "--enforce-cost-gate", "--max-cost-ratio", "1.05", "--improver-tokens", "1000"}); err != nil {
 		t.Fatalf("evolve-harness cost gate CLI failed: %v", err)
 	}
+	mdPath := filepath.Join(tmp, "traj-audit.md")
+	if err := run([]string{"audit-trajectory", "--db", dbPath, "--format", "md", "--out", mdPath}); err != nil {
+		t.Fatalf("audit-trajectory CLI failed: %v", err)
+	}
+	if _, err := os.Stat(mdPath); err != nil {
+		t.Fatalf("expected trajectory audit markdown file: %v", err)
+	}
 }
 
 func TestCLIDistillOfflineAndMockGateway(t *testing.T) {

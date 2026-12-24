@@ -241,7 +241,8 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 # 启动本地凭据注入出站网关（沙箱进程只拿占位 token，网关在边界注入真实密钥）
 ./bin/karsi-ctl gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
 
-# 导入战役结果至 SQLite Data RSI，提炼 ACE 经验条目、跨战役筛选迁移并运行四阶段演进流水线
+# 导入战役结果至 SQLite Data RSI，审计战役轨迹框架瓶颈，提炼 ACE 经验条目并运行四阶段演进流水线
+./bin/karsi-rsi audit-trajectory --db .karsi-campaigns --format md
 ./bin/karsi-rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi-memory --summaries out/optimize-summary.json
 ./bin/karsi-rsi curate --db karsi.db --campaign mla-r1
 ./bin/karsi-rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
@@ -260,7 +261,7 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 | `target/release/karsi-verify`（安装包内位于 `bin/karsi-verify`） | Rust | 单真值确定性核心（`karsi-ipc/v1`）：7 态判决、FWER、Variant Zoo、有符号与径向 ULP 偏置、Roofline、UQ 原语、词法 Linter（`KP01–KP28`、`ML01–ML10`、`LL01–LL05`）、密钥脱敏、`leak-check` |
 | `bin/karsi-ctl` | Go (`CGO_ENABLED=0`) | SQLite 战役治理（`init`、`seal`、`verify`、`headroom`）、宣称/停机 `review`、`watch` 实时看板、`explain` 归因瀑布、`harness` 校验、`task` 生命周期与 `gateway serve` |
 | `bin/karsi-relay` | Go (`CGO_ENABLED=0`) | 隔离网人工顾问中继（`serve`、`digest`、`ingest`、`queue`、`skip`、`sync`、`export --format aka`）与弱模型编辑护栏 `propose` |
-| `bin/karsi-rsi` | Go (`CGO_ENABLED=0`) | SQLite 数据与 Harness 双循环 RSI（`ingest`、`curate`、`active-context`、`transfer`、`rubrics`、`distill`、`audit`、`export`、`regrade-rebuild`、`evolve-rules`、`evolve-harness`、`flywheel`、`rollback`） |
+| `bin/karsi-rsi` | Go (`CGO_ENABLED=0`) | SQLite 数据与 Harness 双循环 RSI（`ingest`、`curate`、`active-context`、`transfer`、`rubrics`、`audit-trajectory`、`distill`、`audit`、`export`、`regrade-rebuild`、`evolve-rules`、`evolve-harness`、`flywheel`、`rollback`） |
 
 ### 仓库脚本与 Makefile 目标
 

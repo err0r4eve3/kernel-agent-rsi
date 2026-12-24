@@ -96,6 +96,10 @@ const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, paren
 	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
+const submissionColsLegacyV5 = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
+	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, 0 AS zero_gpu_t0, gpu_ms, result_json, reason,
+	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
+
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
 	var retryable, zeroGPUT0 int
@@ -375,9 +379,67 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 	return s, err
 }
 
+func (d *DB) submissionSelectCols(ctx context.Context) string {
+	rows, err := d.sql.QueryContext(ctx, `PRAGMA table_info(campaign_submissions);`)
+	if err != nil {
+		return submissionCols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "zero_gpu_t0" {
+			return submissionCols
+		}
+	}
+	return submissionColsLegacyV5
+}
+
+// ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.
+func (d *DB) ListCampaignIDs(ctx context.Context) ([]string, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT id FROM campaigns ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	srows, err := d.sql.QueryContext(ctx, `SELECT DISTINCT campaign_id FROM campaign_submissions ORDER BY campaign_id ASC`)
+	if err != nil {
+		return out, nil
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var id string
+		if err := srows.Scan(&id); err == nil && id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, srows.Err()
+}
+
 // ListSubmissions returns the campaign's submissions in submission order, optionally in one state only.
 func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]Submission, error) {
-	rows, err := d.sql.QueryContext(ctx, `SELECT `+submissionCols+`
+	cols := d.submissionSelectCols(ctx)
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+cols+`
 		FROM campaign_submissions WHERE campaign_id = ? AND (? = '' OR state = ?) ORDER BY seq`, campaignID, state, state)
 	if err != nil {
 		return nil, err

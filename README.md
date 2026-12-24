@@ -241,7 +241,8 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 # Local credential-injecting LLM egress gateway for sandboxed workers (workers see only a placeholder token)
 ./bin/karsi-ctl gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
 
-# Ingest campaign artifacts into SQLite Data RSI, curate ACE playbook bullets, and run the 4-stage flywheel
+# Audit campaign trajectories read-only, ingest into SQLite Data RSI, curate ACE bullets, and run the 4-stage flywheel
+./bin/karsi-rsi audit-trajectory --db .karsi-campaigns --format md
 ./bin/karsi-rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi-memory --summaries out/optimize-summary.json
 ./bin/karsi-rsi curate --db karsi.db --campaign mla-r1
 ./bin/karsi-rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
@@ -260,7 +261,7 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 | `target/release/karsi-verify` (`bin/karsi-verify` in bundles) | Rust | Single-source-of-truth verifier (`karsi-ipc/v1`): 7-state verdicts, FWER, Variant Zoo, signed/radial ULP bias, roofline, UQ primitives, lexer linter (`KP01–KP28`, `ML01–ML10`, `LL01–LL05`), secret redaction, `leak-check` |
 | `bin/karsi-ctl` | Go (`CGO_ENABLED=0`) | SQLite campaign governance (`init`, `seal`, `verify`, `headroom`), critical `review`, `watch` TUI monitor, `explain` causal waterfall, `harness` surface validator, `task` lifecycle, and `gateway serve` |
 | `bin/karsi-relay` | Go (`CGO_ENABLED=0`) | Air-gapped human advisor bridge (`serve`, `digest`, `ingest`, `queue`, `skip`, `sync`, `export --format aka`) and edit-guarded `propose` wrapper |
-| `bin/karsi-rsi` | Go (`CGO_ENABLED=0`) | SQLite Data & Harness RSI dual-loop (`ingest`, `curate`, `active-context`, `transfer`, `rubrics`, `distill`, `audit`, `export`, `regrade-rebuild`, `evolve-rules`, `evolve-harness`, `flywheel`, `rollback`) |
+| `bin/karsi-rsi` | Go (`CGO_ENABLED=0`) | SQLite Data & Harness RSI dual-loop (`ingest`, `curate`, `active-context`, `transfer`, `rubrics`, `audit-trajectory`, `distill`, `audit`, `export`, `regrade-rebuild`, `evolve-rules`, `evolve-harness`, `flywheel`, `rollback`) |
 
 ### Repository Scripts & Makefile Targets
 

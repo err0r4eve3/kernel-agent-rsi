@@ -97,6 +97,44 @@ func Open(path string) (*DB, error) {
 	return &DB{sql: sqlDB, path: path}, nil
 }
 
+// OpenReadOnly opens an existing SQLite ledger in strict query-only mode without running
+// DDL migrations or touching user_version, preserving sealed artifact hashes and mtimes.
+func OpenReadOnly(path string) (*DB, error) {
+	if path == "" || path == ":memory:" {
+		return nil, errors.New("read-only store path must point to an existing file")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat sqlite %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("sqlite path %q is a directory", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := "file:" + filepath.ToSlash(abs) + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(10000)"
+	sqlDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only sqlite %q: %w", path, err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	var probe int
+	if err := sqlDB.QueryRow("SELECT 1 FROM sqlite_master LIMIT 1;").Scan(&probe); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = sqlDB.Close()
+		immDSN := dsn + "&immutable=1"
+		sqlDB, err = sql.Open("sqlite", immDSN)
+		if err != nil {
+			return nil, fmt.Errorf("open immutable sqlite %q: %w", path, err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+	}
+	return &DB{sql: sqlDB, path: abs}, nil
+}
+
 // migrateToV4 idempotently adds v4 anti-poisoning and Q1/Q2 columns to existing v2/v3
 // slow_fast_pairs tables without losing historical rows.
 func migrateToV4(sqlDB *sql.DB) error {

@@ -54,6 +54,8 @@ func run(args []string) error {
 		return cmdTransfer(ctx, args[1:])
 	case "rubrics":
 		return cmdRubrics(ctx, args[1:])
+	case "audit-trajectory":
+		return cmdAuditTrajectory(ctx, args[1:])
 	case "distill":
 		return cmdDistill(ctx, args[1:])
 	default:
@@ -69,8 +71,9 @@ Commands:
   curate          Idempotently distill slow->fast pairs, experience edges, and ACE playbook bullets
   active-context  Render strictly byte-bounded active context for weak models
   transfer        Screen cross-campaign playbook bullets by arch/workload applicability into provisional state
-  rubrics         Diagnose campaign submissions into implementation-agnostic behavioral rubrics + guidance
-  distill         Offline Extract -> Distill -> 4-track gate into individual KB JSON cards (via gateway)
+  rubrics           Diagnose campaign submissions into implementation-agnostic behavioral rubrics + guidance
+  audit-trajectory  Read-only framework RSI audit across campaign SQLite ledgers (T0, gate gaps, shapes, confirm)
+  distill           Offline Extract -> Distill -> 4-track gate into individual KB JSON cards (via gateway)
   audit           Run AutoSFT/Meta-Autodata dataset quality audit
   export          Export one redacted A/B/C/D dataset arm with manifest and SHA-256
   regrade-rebuild Apply non-destructive oracle regrade and rebuild chained A/B/C/D datasets
@@ -281,6 +284,45 @@ func cmdRubrics(ctx context.Context, args []string) error {
 		"rubrics":        rubrics,
 		"guidance_lines": rsi.RenderRubricGuidance(rubrics),
 	})
+}
+
+func cmdAuditTrajectory(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("audit-trajectory", flag.ContinueOnError)
+	dbSpec := fs.String("db", "", "comma-separated SQLite ledger file(s) or directory to scan read-only")
+	campaignID := fs.String("campaign", "", "optional campaign ID filter")
+	format := fs.String("format", "json", "output format: json|md")
+	outPath := fs.String("out", "", "optional output file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	inputs := splitCSV(*dbSpec)
+	if len(inputs) == 0 {
+		return fmt.Errorf("--db is required (file, comma-separated files, or directory)")
+	}
+	suite, err := datarsi.AuditLedgerPaths(ctx, inputs, *campaignID)
+	if err != nil {
+		return err
+	}
+	var rendered string
+	switch strings.ToLower(strings.TrimSpace(*format)) {
+	case "json":
+		b, err := json.MarshalIndent(suite, "", "  ")
+		if err != nil {
+			return err
+		}
+		rendered = string(b) + "\n"
+	case "md", "markdown":
+		rendered = datarsi.RenderTrajectoryAuditMarkdown(suite)
+	default:
+		return fmt.Errorf("--format must be json or md, got %q", *format)
+	}
+	if strings.TrimSpace(*outPath) != "" {
+		if err := os.WriteFile(*outPath, []byte(rendered), 0o644); err != nil {
+			return err
+		}
+	}
+	fmt.Print(rendered)
+	return nil
 }
 
 func cmdAudit(ctx context.Context, args []string) error {

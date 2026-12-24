@@ -197,6 +197,48 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertEqual(len(errs_gross), 1)
         self.assertNotIn("near-tie top-k index flip", errs_gross[0])
 
+    def test_signed_infinity_mask_parity_and_multi_output_oracle_sampling(self):
+        try:
+            import json
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+
+        # 1. Exact -inf mask parity (e.g. topk_filter masked logits) must pass when both masks & finite values match.
+        want = torch.full((4, 32), float("-inf"), dtype=torch.float32)
+        want[:, :3] = torch.tensor([3.5, 2.0, 1.25], dtype=torch.float32)
+        got_ok = want.clone()
+        got_ok[:, :3] += 1e-5
+        self.assertIsNone(adapter.compare_tensors("topk", got_ok, want, 1e-4, 1e-4))
+
+        # 2. Masked threshold mismatch (got finite where want is -inf, or +inf instead of -inf) must fail strictly.
+        got_bad_mask = want.clone()
+        got_bad_mask[2, 3] = 1.24
+        err_mask = adapter.compare_tensors("topk", got_bad_mask, want, 1e-4, 1e-4)
+        self.assertIsNotNone(err_mask)
+        self.assertIn("signed-infinity mask elements mismatch", err_mask)
+
+        got_nan = want.clone()
+        got_nan[0, 1] = float("nan")
+        err_nan = adapter.compare_tensors("topk", got_nan, want, 1e-4, 1e-4)
+        self.assertIsNotNone(err_nan)
+        self.assertIn("NaN detected", err_nan)
+
+        # 3. sample_oracle_outputs samples finite values across ALL outputs and emits strict RFC-8259 JSON.
+        out_k_ref = torch.linspace(-1.0, 1.0, 128, dtype=torch.float32)
+        out_q_ref = torch.linspace(2.0, 4.0, 512, dtype=torch.float32)
+        e_ok, g_ok, inf_cnt = adapter.sample_oracle_outputs([want, out_k_ref, out_q_ref], [got_ok, out_k_ref, out_q_ref])
+        self.assertEqual(inf_cnt, 0)
+        self.assertGreater(len(e_ok), 128)
+        # Ensure strict RFC-8259 JSON serialization (allow_nan=False throws if any NaN/Inf leaked).
+        serialized = json.dumps({"expected": e_ok, "output": g_ok, "inf_mismatch_count": inf_cnt}, allow_nan=False)
+        self.assertNotIn("Infinity", serialized)
+        # Verify second/third output tensors (values >= 2.0 from out_q_ref) are actually represented!
+        self.assertTrue(any(v >= 2.5 for v in e_ok))
+
+        _, _, inf_cnt_bad = adapter.sample_oracle_outputs([want], [got_bad_mask])
+        self.assertEqual(inf_cnt_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

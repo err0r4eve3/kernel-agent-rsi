@@ -1,0 +1,30 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.recurrent-column-slice-deltanet",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": ["gated_delta_rule_update", "linear_attention", "ssm_state_update"],
+    "dtypes": ["bf16", "fp16", "fp32"],
+    "regimes": ["decode", "prefill", "stateful_recurrent"]
+  },
+  "when_conditions": {
+    "when_narrow": "Sequential token recurrence updating [B*HV, K, V] state matrix H via decay, h^T k projection, rank-1 delta outer product, and h^T q readout",
+    "when_broad": "Linear-attention or Gated DeltaNet recurrent state update over T >= 1 tokens"
+  },
+  "index_summary": "Tile recurrent [K, V] state along independent V columns ([BK, BV] per CTA) so the entire FP32 state slice stays in registers across all T tokens with zero HBM state traffic.",
+  "payload": {
+    "symptom_or_when_to_use": "Per-token eager recurrence launches O(T) small kernels and reads/writes the [B, HV, K, V] FP32 state tensor from HBM at every step.",
+    "mechanism": "In Gated DeltaNet (H_t = exp(g_t)*H_{t-1} + k_t @ ((v_t - H_{t-1}^T k_t)*beta_t)^T, o_t = H_t^T (q_t*scale)), every column j in 0..V-1 of H evolves independently given shared vectors q_t, k_t in R^K. Slicing V into BV=8..16 keeps [128, BV] in 8..16 FP32 registers per thread (at 4 warps) while launching (V/BV) * B * HV parallel CTAs.",
+    "procedure_or_alternative": "Launch grid (cdiv(V, BV), B * HV), load H[:, v0:v0+BV] once from initial_state[state_idx[b], hv], fuse softplus decay, exact L2 norm (1 / maximum(sqrt(sum(x*x)), 1e-6)), delta update, and readout inside one for t in range(0, T) loop, and write final H directly into final_state[state_idx[0]] when batch == 1 to avoid intermediate index_select/index_copy_ buffers.",
+    "memory_and_do_no_harm_contract": "Keep H and per-step reductions strictly in float32 to satisfy fp32 final_state tolerances (1e-4) over thousands of steps; preserve untouched slots in final_state when state_count > batch."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-linear-attention-and-routing.md"
+  }
+}

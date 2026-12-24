@@ -305,14 +305,35 @@ def compare_tensors(name, got, want, atol, rtol):
         eff_atol, eff_rtol = float(atol), float(rtol)
     g = got.detach().to(device=dev, dtype=torch.float32)
     w = want.detach().to(device=dev, dtype=torch.float32)
-    if not bool(torch.isfinite(g).all().item()):
-        return f"{name}: non-finite output detected (NaN/Inf)"
-    diff = (g - w).abs()
-    bad = diff > (eff_atol + eff_rtol * w.abs())
+    if bool(torch.isnan(g).any().item()):
+        idx = int(torch.nonzero(torch.isnan(g).flatten())[0].item())
+        return f"{name}: NaN detected in output at flat idx {idx}"
+    if bool(torch.isnan(w).any().item()):
+        return f"{name}: reference output unexpectedly contains NaN"
+    pos_inf_mismatch = torch.isposinf(g) != torch.isposinf(w)
+    neg_inf_mismatch = torch.isneginf(g) != torch.isneginf(w)
+    inf_bad = pos_inf_mismatch | neg_inf_mismatch
+    inf_bad_cnt = int(inf_bad.sum().item())
+    if inf_bad_cnt > 0:
+        idx = int(torch.nonzero(inf_bad.flatten())[0].item())
+        gv = float(g.flatten()[idx].item())
+        wv = float(w.flatten()[idx].item())
+        return (
+            f"{name}: {inf_bad_cnt}/{inf_bad.numel()} signed-infinity mask elements mismatch; "
+            f"first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
+        )
+    finite_mask = torch.isfinite(w)
+    if not bool(finite_mask.any().item()):
+        return None
+    diff = torch.zeros_like(w)
+    diff[finite_mask] = (g[finite_mask] - w[finite_mask]).abs()
+    tol = torch.zeros_like(w)
+    tol[finite_mask] = eff_atol + eff_rtol * w[finite_mask].abs()
+    bad = finite_mask & (diff > tol)
     bad_cnt = int(bad.sum().item())
     if bad_cnt > 0:
         idx = int(torch.nonzero(bad.flatten())[0].item())
-        mx = float(diff.max().item())
+        mx = float(diff[finite_mask].max().item())
         gv = float(g.flatten()[idx].item())
         wv = float(w.flatten()[idx].item())
         return (
@@ -568,6 +589,77 @@ def _corner_specs_for_operator(op_name: str, device: str):
             _mk_hetero,
             ("aten::scaled_dot_product_attention",),
         ))
+    elif op_name == "gated_delta_rule_update":
+        def _mk_gdn_sparse():
+            torch.manual_seed(20261231)
+            B, T, HQ, HV, K, V, S = 3, 5, 4, 8, 64, 64, 4
+            return {
+                "A_log": torch.randn(HV, dtype=torch.float32, device=device) * 0.1,
+                "a": torch.randn(B, T, HV, dtype=torch.bfloat16, device=device) * 0.5,
+                "dt_bias": torch.randn(HV, dtype=torch.bfloat16, device=device) * 0.5,
+                "q": torch.randn(B, T, HQ, K, dtype=torch.bfloat16, device=device) * 0.2,
+                "k": torch.randn(B, T, HQ, K, dtype=torch.bfloat16, device=device) * 0.2,
+                "v": torch.randn(B, T, HV, V, dtype=torch.bfloat16, device=device) * 0.2,
+                "b": torch.randn(B, T, HV, dtype=torch.bfloat16, device=device) * 0.5,
+                "initial_state": torch.randn(S, HV, K, V, dtype=torch.float32, device=device) * 0.1,
+                "initial_state_indices": torch.tensor([3, 0, 2], dtype=torch.int32, device=device),
+            }
+        corners.append((
+            "sparse_state_no_l2_custom_scale",
+            {"softplus_beta": 2.0, "softplus_threshold": 5.0, "scale": 0.125, "use_qk_l2norm": False},
+            _mk_gdn_sparse,
+            (),
+        ))
+    elif op_name == "mrope":
+        def _mk_mrope_interleaved():
+            torch.manual_seed(20261232)
+            T, HQ, HKV, HD, RD = 11, 8, 2, 128, 64
+            half = RD // 2
+            ang = torch.randn(3, T, half, dtype=torch.float32, device=device) * 0.2
+            return {
+                "q": torch.randn(T, HQ * HD, dtype=torch.bfloat16, device=device),
+                "k": torch.randn(T, HKV * HD, dtype=torch.bfloat16, device=device),
+                "cos": torch.cos(ang),
+                "sin": torch.sin(ang),
+            }
+        corners.append((
+            "interleaved_gptj_partial_rotary64",
+            {"head_size": 128, "rotary_dim": 64, "mrope_section": [8, 12, 12], "mrope_interleaved": True, "is_neox_style": False},
+            _mk_mrope_interleaved,
+            (),
+        ))
+    elif op_name == "topk_filter":
+        def _mk_topk_ties():
+            torch.manual_seed(20261233)
+            x = torch.randn(5, 257, dtype=torch.float32, device=device)
+            # Duplicate the top-4 boundary threshold across 3 columns to verify strict `< threshold` retention.
+            vals, idx = torch.topk(x, k=4, dim=-1)
+            for r in range(5):
+                thr = vals[r, 3]
+                x[r, (idx[r, 3].item() + 17) % 257] = thr
+                x[r, (idx[r, 3].item() + 89) % 257] = thr
+            return {"logits": x}
+        corners.append(("top4_boundary_ties_v257", {"top_k": 4}, _mk_topk_ties, ("aten::topk",)))
+        def _mk_topk_clamp():
+            torch.manual_seed(20261234)
+            return {"logits": torch.randn(3, 19, dtype=torch.float32, device=device)}
+        corners.append(("k_gt_vocab_clamp", {"top_k": 50}, _mk_topk_clamp, ("aten::topk",)))
+    elif op_name == "moe_align_block_size":
+        def _mk_moe_align_sparse():
+            torch.manual_seed(20261235)
+            # 5 tokens x top_k=3 across 16 experts => many empty experts + non-multiple-of-64 padding.
+            return {"topk_ids": torch.randint(0, 16, (5, 3), dtype=torch.int32, device=device)}
+        corners.append(("sparse_empty_experts_b64", {"block_size": 64, "num_experts": 16}, _mk_moe_align_sparse, ("aten::nonzero",)))
+    elif op_name == "fused_qk_rmsnorm":
+        def _mk_qk_multi():
+            torch.manual_seed(20261236)
+            T, HQ, HKV, HD = 17, 16, 2, 64
+            return {
+                "hidden_states": torch.randn(T, (HQ + 2 * HKV) * HD, dtype=torch.bfloat16, device=device),
+                "q_weight": torch.randn(HD, dtype=torch.bfloat16, device=device),
+                "k_weight": torch.randn(HD, dtype=torch.bfloat16, device=device),
+            }
+        corners.append(("multi_tok17_bf16_hd64_eps1e5", {"head_num": 16, "kv_head_num": 2, "size_per_head": 64, "eps": 1e-5}, _mk_qk_multi, ()))
     return corners
 
 
@@ -619,9 +711,86 @@ def run_corner_checks(prob: dict, mod, device: str = "cuda") -> tuple[bool, str]
     return True, ""
 
 
+def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -> tuple[list[float], list[float | None], int]:
+    """Sample finite (expected, got) pairs proportionally across ALL output tensors in RFC-8259 JSON form.
+
+    Returns ``(expected_samples, output_samples, inf_mismatch_count)``.
+    - Samples across every floating-point output tensor (e.g. both ``final_state`` and ``out`` in
+      ``gated_delta_rule_update``, both ``k`` and ``q`` in ``mrope``), falling back to integer/bool
+      outputs when an operator returns only discrete tensors (e.g. ``moe_align_block_size``).
+    - Tracks exact ``+inf`` / ``-inf`` mask mismatches across all outputs (``inf_mismatch_count``) and
+      samples finite positions so masked-logit operators (``topk_filter``) never emit invalid JSON ``-Infinity``.
+    """
+    import torch
+
+    if not ref_list or len(ref_list) != len(out_list):
+        return [], [], 0
+
+    float_pairs = []
+    discrete_pairs = []
+    inf_bad_total = 0
+    nan_bad_total = 0
+
+    for ref_t, out_t in zip(ref_list, out_list):
+        if not (torch.is_tensor(ref_t) and torch.is_tensor(out_t)):
+            continue
+        if ref_t.numel() == 0 or ref_t.shape != out_t.shape:
+            continue
+        is_float = ref_t.is_floating_point() or out_t.is_floating_point()
+        r_f = ref_t.detach().to(device="cpu", dtype=torch.float32).flatten()
+        o_f = out_t.detach().to(device="cpu", dtype=torch.float32).flatten()
+        nan_mask = torch.isnan(o_f)
+        nan_cnt = int(nan_mask.sum().item())
+        nan_bad_total += nan_cnt
+        inf_mm = (torch.isposinf(o_f) != torch.isposinf(r_f)) | (torch.isneginf(o_f) != torch.isneginf(r_f))
+        inf_bad_total += int(inf_mm.sum().item())
+        pair_item = (r_f, o_f, nan_mask)
+        if is_float:
+            float_pairs.append(pair_item)
+        else:
+            discrete_pairs.append(pair_item)
+
+    selected = float_pairs if float_pairs else discrete_pairs
+    if not selected:
+        return [], [], inf_bad_total
+
+    per_tensor = max(64, max_points // len(selected))
+    e_all: list[float] = []
+    g_all: list[float | None] = []
+    for r_f, o_f, _ in selected:
+        finite_r = torch.isfinite(r_f)
+        idx = torch.nonzero(finite_r).flatten()
+        if idx.numel() == 0:
+            continue
+        step = max(1, int(idx.numel()) // per_tensor)
+        sel = idx[::step][:per_tensor]
+        r_sub = r_f[sel].tolist()
+        o_sub = o_f[sel].tolist()
+        for rv, ov in zip(r_sub, o_sub):
+            e_all.append(float(rv))
+            if ov != ov or ov in (float("inf"), float("-inf")):
+                g_all.append(None)
+            else:
+                g_all.append(float(ov))
+
+    if nan_bad_total > 0 and all(x is not None for x in g_all):
+        e_all.append(0.0)
+        g_all.append(None)
+    elif not e_all and inf_bad_total > 0:
+        e_all.append(0.0)
+        g_all.append(0.0)
+
+    return e_all[:max_points], g_all[:max_points], inf_bad_total
+
+
+def sample_oracle_pair(ref_t, out_t):
+    e_s, g_s, _ = sample_oracle_outputs([ref_t], [out_t])
+    return e_s, g_s
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "reference-multi", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
+    ap.add_argument("action", choices=["compile", "reference", "reference-multi", "check", "check-multi", "bench", "bench-multi", "profile", "inspect", "resident"])
     ap.add_argument("--problem-dir", required=True)
     ap.add_argument("--source")
     ap.add_argument("--case", type=int, default=1)
@@ -752,14 +921,6 @@ def main(argv=None):
         step = max(1, flat.numel() // 65536)
         return float(flat[::step].float().sum())
 
-    def sample_oracle_pair(ref_t, out_t):
-        exp = ref_t.float().cpu().flatten()
-        got = out_t.detach().float().cpu().flatten()
-        step = max(1, exp.numel() // ORACLE_POINTS)
-        e_s, g_s = exp[::step].tolist(), got[::step].tolist()
-        g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
-        return e_s, g_s
-
     def _make_triton_cache_clear(flush_buf):
         try:
             from triton import runtime
@@ -783,16 +944,39 @@ def main(argv=None):
             _, _, inputs_warm, _ = build_inputs(prob, case, seed + wup_offset)
         fn = make_runner(mod, init_kw)
         clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
-        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(samples)]
         gpu_times = []
         wall_times = []
         rep_errs = []
         with torch.no_grad():
-            for _ in range(3):
-                fn(**inputs_warm)
+            # Warmup #1 runs untimed so Triton/PyTorch first-call JIT compilation never inflates
+            # the GPU execution duration estimate below.
+            fn(**inputs_warm)
             _SYNC()
+            ew0, ew1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+            _RECORD(ew0)
+            fn(**inputs_warm)
+            _RECORD(ew1)
+            _SYNC()
+            warm_gpu_us = float(_ELAPSED(ew0, ew1)) * 1000.0
+            if warm_gpu_us >= 50_000.0:
+                # Genuine ultra-slow GPU execution (>= 50 ms pure GPU time, e.g. multi-thousand-step eager loop):
+                # 2 warmups already completed; run 2 cold-flushed A/B samples to stay within fast-iteration budgets
+                # while satisfying Rust validate_cold_protocol (samples >= 2 && pre_call_flushes == samples).
+                extra_warmups = 0
+                eff_samples = min(samples, 2) if samples >= 2 else samples
+            elif warm_gpu_us >= 15_000.0:
+                extra_warmups = 0
+                eff_samples = min(samples, 4) if samples >= 2 else samples
+            else:
+                extra_warmups = 1
+                eff_samples = samples
+            for _ in range(extra_warmups):
+                fn(**inputs_warm)
+            if extra_warmups > 0:
+                _SYNC()
             if cached_warm is None:
                 del inputs_warm
+            event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(eff_samples)]
             dispatch_us = []
             for s, (e0, e1) in enumerate(event_pairs):
                 inp = inputs_a if s % 2 == 0 else inputs_b
@@ -976,17 +1160,19 @@ def main(argv=None):
             for tag, outs in (("A", outs_a), ("B", outs_b)):
                 errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
         if oracle_path and len(outs_a) == n_out:
-            e_s, g_s = sample_oracle_pair(ref["A"][0], outs_a[0])
-            eb_s, gb_s = sample_oracle_pair(ref["B"][0], outs_b[0])
-            with open(oracle_path, "w") as f:
-                json.dump({
-                    "expected": e_s,
-                    "output": g_s,
-                    "expected_b": eb_s,
-                    "output_b": gb_s,
-                    "mutated_input": bool(mut),
-                    "config": ORACLE_CONFIG,
-                }, f)
+            e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], outs_a)
+            eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], outs_b)
+            if e_s:
+                with open(oracle_path, "w") as f:
+                    json.dump({
+                        "expected": e_s,
+                        "output": g_s,
+                        "expected_b": eb_s,
+                        "output_b": gb_s,
+                        "mutated_input": bool(mut),
+                        "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
+                        "config": ORACLE_CONFIG,
+                    }, f, allow_nan=False)
         return errors
 
     def cmd_check(prob):
@@ -1383,21 +1569,24 @@ def main(argv=None):
                             errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
                     oracle_path = ""
                     if len(oa) == n_out:
-                        e_s, g_s = sample_oracle_pair(ref["A"][0], oa[0])
-                        eb_s, gb_s = sample_oracle_pair(ref["B"][0], ob[0])
-                        oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
-                        with open(oracle_path, "w") as f:
-                            json.dump(
-                                {
-                                    "expected": e_s,
-                                    "output": g_s,
-                                    "expected_b": eb_s,
-                                    "output_b": gb_s,
-                                    "mutated_input": bool(mut),
-                                    "config": ORACLE_CONFIG,
-                                },
-                                f,
-                            )
+                        e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], oa)
+                        eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
+                        if e_s:
+                            oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                            with open(oracle_path, "w") as f:
+                                json.dump(
+                                    {
+                                        "expected": e_s,
+                                        "output": g_s,
+                                        "expected_b": eb_s,
+                                        "output_b": gb_s,
+                                        "mutated_input": bool(mut),
+                                        "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
+                                        "config": ORACLE_CONFIG,
+                                    },
+                                    f,
+                                    allow_nan=False,
+                                )
                     if errors:
                         return {
                             "source_sha256": src_sha,
@@ -1546,6 +1735,52 @@ def main(argv=None):
             real_stdout.write(json.dumps(resp) + "\n")
             real_stdout.flush()
 
+    def cmd_inspect(prob):
+        cases = case_list()
+        out_cases = []
+        all_tags = set()
+        out_dtypes = prob.get("meta", {}).get("output_dtypes") or {}
+        if isinstance(out_dtypes, dict) and len(out_dtypes) > 1:
+            all_tags.add("multi_output")
+        for v in (out_dtypes.values() if isinstance(out_dtypes, dict) else ()):
+            if any(k in str(v).lower() for k in ("int", "bool")):
+                all_tags.add("int_output")
+        for case in cases:
+            sid, _, inputs_a, _ = build_inputs(prob, case, args.seed + case)
+            inp_kw = dict(prob["shapes"][sid].get("input_kwargs") or {})
+            tensors = []
+            case_tags = set()
+            for name, val in inputs_a.items():
+                if torch.is_tensor(val):
+                    tensors.append({
+                        "name": name,
+                        "dtype": str(val.dtype).replace("torch.", ""),
+                        "shape": list(val.shape),
+                        "stride": list(val.stride()),
+                        "numel": int(val.numel()),
+                    })
+                    if not val.is_contiguous():
+                        case_tags.add("non_unit_stride")
+                    if "state" in name.lower():
+                        case_tags.add("recurrent_state")
+                    if val.shape and val.shape[-1] >= 65536:
+                        case_tags.add("large_vocab")
+                    if val.shape and (val.shape[-1] % 16 != 0):
+                        case_tags.add("unaligned_tail")
+            if inp_kw.get("num_q_heads") and inp_kw.get("num_v_heads") and inp_kw["num_q_heads"] != inp_kw["num_v_heads"]:
+                case_tags.add("gqa_broadcast")
+            if inp_kw.get("num_query_heads") and inp_kw.get("num_kv_heads") and inp_kw["num_query_heads"] != inp_kw["num_kv_heads"]:
+                case_tags.add("gqa_broadcast")
+            all_tags.update(case_tags)
+            out_cases.append({
+                "case": case,
+                "axes": inp_kw,
+                "tensors": tensors,
+                "tags": sorted(case_tags),
+            })
+            del inputs_a
+        print(json.dumps({"available": True, "cases": out_cases, "tags": sorted(all_tags)}))
+
     prob = load_problem()
     {
         "compile": cmd_compile,
@@ -1556,6 +1791,7 @@ def main(argv=None):
         "bench": cmd_bench,
         "bench-multi": cmd_bench_multi,
         "profile": cmd_profile,
+        "inspect": cmd_inspect,
         "resident": cmd_resident,
     }[args.action](prob)
 

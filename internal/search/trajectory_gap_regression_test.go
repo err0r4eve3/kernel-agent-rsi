@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -381,5 +382,39 @@ for line in sys.stdin:
 	sw := swRaw.(CampaignSweepReply)
 	if sw.Synthesized || sw.PromotedSubmission != nil {
 		t.Fatalf("expected <1.5%% marginal router to be rejected (Synthesized=false, PromotedSubmission=nil), got %+v", sw)
+	}
+}
+
+func TestSolFloorsUsMapsNonContiguousSubsetCasesByOneBasedID(t *testing.T) {
+	dir := t.TempDir()
+	ctrlPath := filepath.Join(dir, "reference.py")
+	if err := os.WriteFile(ctrlPath, []byte("def run(x): return x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	roofJSON := `{
+  "shapes": {
+    "0": {"semantic_Q_read_bytes": 1000000, "semantic_Q_write_bytes": 0, "semantic_W_flops": 0},
+    "1": {"semantic_Q_read_bytes": 2000000, "semantic_Q_write_bytes": 0, "semantic_W_flops": 0},
+    "2": {"semantic_Q_read_bytes": 30000000, "semantic_Q_write_bytes": 0, "semantic_W_flops": 0},
+    "3": {"semantic_Q_read_bytes": 40000000, "semantic_Q_write_bytes": 0, "semantic_W_flops": 0},
+    "4": {"semantic_Q_read_bytes": 500000000, "semantic_Q_write_bytes": 0, "semantic_W_flops": 0}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "roofline.json"), []byte(roofJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bw := 1000.0 // 1000 GB/s => 1,000,000 B = 1.0 us
+	r := &optimizeRun{
+		baselineUs: map[int]float64{3: 100.0, 5: 1000.0},
+		headroomUs: map[int]float64{},
+		cfg: OptimizeConfig{
+			ControlPath: ctrlPath,
+			Cases:       []int{3, 5},
+			ArchSpec:    &verify.ArchSpec{CopyBandwidthGBPS: &bw},
+		},
+	}
+	floors := r.solFloorsUs()
+	if math.Abs(floors[3]-30.0) > 1e-6 || math.Abs(floors[5]-500.0) > 1e-6 {
+		t.Fatalf("expected 1-based subset cases [3,5] to map to 30.0 us and 500.0 us, got %+v", floors)
 	}
 }

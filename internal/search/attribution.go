@@ -307,11 +307,11 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 						}
 						return strings.Compare(a, b)
 					})
-					for idx, cid := range cases {
-						if out[cid] > 0 || idx >= len(sids) {
+					for _, cid := range cases {
+						if out[cid] > 0 || cid < 1 || cid > len(sids) {
 							continue
 						}
-						sh := roof.Shapes[sids[idx]]
+						sh := roof.Shapes[sids[cid-1]]
 						nbytes := sh.ReadBytes + sh.WriteBytes
 						flops := sumRooflineFlops(sh.Flops)
 						tMemUs := 0.0

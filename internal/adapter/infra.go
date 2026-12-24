@@ -54,8 +54,9 @@ const maxErrTail = 4096
 
 // tailDiag keeps the end of subprocess output for use inside error messages.
 func tailDiag(b []byte) string {
-	if len(b) > maxErrTail {
-		return "...[truncated]\n" + string(b[len(b)-maxErrTail:])
+	s := stripProfilerChatter(string(b))
+	if len(s) > maxErrTail {
+		return "...[truncated]\n" + s[len(s)-maxErrTail:]
 	}
-	return string(b)
+	return s
 }

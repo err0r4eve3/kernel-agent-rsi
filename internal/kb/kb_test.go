@@ -47,6 +47,8 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"656B empty-split lse=-inf swizzle", "flash-mla-split-kv-lse"},
 		{"ETAP symmetric 16x16 MACA disable", "flash-mla-etap-and-anti-cheat"},
 		{"TRAP_09 swizzle_bytes KP26 FlagTree", "maca-porting-traps-and-dsl"},
+		{"gated_delta_rule_update mrope topk_filter moe_align_block_size", "zoo-linear-attention-and-routing"},
+		{"return_indices max.s64 shfl.sync pre-exp", "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)
@@ -369,6 +371,32 @@ func TestArchFamilyMatchingRecallsGfx1100WithoutCrossVendorBleed(t *testing.T) {
 		})
 		if hasGfx1100Card(hits) {
 			t.Fatalf("RequireArch=%q leaked a gfx1100-only card into foreign arch hits", foreignArch)
+		}
+	}
+
+	// Verify sm_80 recalls NVIDIA PTX dual32 argmax card without leaking into gfx1100 or maca.
+	sm80Hits := st.SearchWithOptions("moe_topk_gating_softmax return_indices ptx int64", SearchOptions{
+		Limit:       20,
+		RequireArch: "sm_80",
+	})
+	foundSM80 := false
+	for _, h := range sm80Hits {
+		if h.ID == "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack" {
+			foundSM80 = true
+		}
+	}
+	if !foundSM80 {
+		t.Fatalf("RequireArch=sm_80 failed to recall sm80 PTX dual32 card: %+v", sm80Hits)
+	}
+	for _, nonNvidia := range []string{"gfx1100", "maca"} {
+		nhits := st.SearchWithOptions("moe_topk_gating_softmax return_indices ptx int64", SearchOptions{
+			Limit:       20,
+			RequireArch: nonNvidia,
+		})
+		for _, h := range nhits {
+			if h.ID == "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack" {
+				t.Fatalf("RequireArch=%q leaked sm_80 card into non-NVIDIA hits", nonNvidia)
+			}
 		}
 	}
 }

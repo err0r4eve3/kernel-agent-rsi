@@ -443,3 +443,49 @@ func TestAuditOracleSampleMantissaTruncationAndBucketConservation(t *testing.T) 
 		t.Fatalf("expected control_output==expected without control_max_err to still reject b3 truncation, got %+v", rNoCtrlBad)
 	}
 }
+
+func TestAuditOracleSampleSignedInfinityMaskParity(t *testing.T) {
+	v := newVerifier(t)
+	tmp := t.TempDir()
+	expected := make([]float64, 64)
+	goodOut := make([]float64, 64)
+	for i := range expected {
+		expected[i] = 1.5 + 0.05*float64(i)
+		goodOut[i] = expected[i] + 1e-6
+	}
+	cfg := map[string]any{
+		"median_atol":        1e-3,
+		"p99_atol":           1e-2,
+		"max_atol":           5e-2,
+		"min_cosine":         0.999,
+		"max_norm_ratio_err": 1e-2,
+	}
+
+	pPass := writeOracleJSON(t, tmp, "topk_filter_inf_ok.json", map[string]any{
+		"expected":           expected,
+		"output":             goodOut,
+		"inf_mismatch_count": 0,
+		"config":             cfg,
+	})
+	rPass, err := AuditOracleSample(v, pPass, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample inf_ok: %v", err)
+	}
+	if !rPass.Passed || !rPass.CandidateAccepted {
+		t.Fatalf("expected matching signed-infinity mask with finite top-k survivors to pass, got %+v", rPass)
+	}
+
+	pFail := writeOracleJSON(t, tmp, "topk_filter_inf_bad.json", map[string]any{
+		"expected":           expected,
+		"output":             goodOut,
+		"inf_mismatch_count": 3,
+		"config":             cfg,
+	})
+	rFail, err := AuditOracleSample(v, pFail, nil)
+	if err != nil {
+		t.Fatalf("AuditOracleSample inf_bad: %v", err)
+	}
+	if rFail.Passed || rFail.CandidateAccepted || !strings.Contains(strings.Join(rFail.Reasons, "; "), "signed infinity mask mismatch") {
+		t.Fatalf("expected inf_mismatch_count > 0 to fail closed, got %+v", rFail)
+	}
+}

@@ -12,10 +12,27 @@ import (
 
 const maxDiagBytes = 8192
 
+func stripProfilerChatter(s string) string {
+	if !strings.Contains(s, "SyncActivityProfilerHandler") && !strings.Contains(s, "USDT:") {
+		return strings.TrimSpace(s)
+	}
+	var kept []string
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.Contains(ln, "SyncActivityProfilerHandler.cpp:") || (strings.HasPrefix(strings.TrimSpace(ln), "USDT:") && strings.Contains(ln, "profiler_")) {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 func boundDiag(b []byte) string {
-	s := strings.TrimSpace(string(b))
+	s := stripProfilerChatter(string(b))
 	if len(s) > maxDiagBytes {
-		return s[:maxDiagBytes] + "\n...[truncated]"
+		const headKeep = 3584
+		const sep = "\n...[truncated]...\n"
+		tailKeep := maxDiagBytes - headKeep - len(sep)
+		return s[:headKeep] + sep + s[len(s)-tailKeep:]
 	}
 	return s
 }

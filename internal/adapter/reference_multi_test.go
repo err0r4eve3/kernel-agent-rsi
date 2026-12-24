@@ -86,3 +86,30 @@ IFS="$OLD_IFS"
 		t.Fatalf("expected single batch invocation for 1,2,3,4, got: %q", string(callsRaw))
 	}
 }
+
+func TestBoundDiagStripsProfilerChatterAndPreservesTracebackTail(t *testing.T) {
+	chatter := "USDT:2026-12-24 16:13:08 65188:65188 SyncActivityProfilerHandler.cpp:39] profiler_start\n" +
+		"USDT:2026-12-24 16:13:08 65188:65188 SyncActivityProfilerHandler.cpp:46] profiler_stop\n"
+	head := "Traceback (most recent call last):\n"
+	middle := strings.Repeat("  File \"/usr/local/lib/triton/compiler.py\", line 100, in pass_step\n", 180)
+	tail := "triton.runtime.errors.OutOfResources: out of resource: shared memory, Required: 262144, Hardware limit: 166912\n"
+
+	got := boundDiag([]byte(chatter + head + middle + tail))
+	if strings.Contains(got, "SyncActivityProfilerHandler") {
+		t.Fatalf("expected USDT profiler chatter stripped, got: %s", got[:200])
+	}
+	if !strings.HasPrefix(got, "Traceback (most recent call last):") {
+		t.Fatalf("expected traceback header preserved, got: %s", got[:120])
+	}
+	if !strings.Contains(got, "OutOfResources: out of resource: shared memory, Required: 262144") {
+		t.Fatalf("expected final exception tail preserved after middle truncation, got tail: %s", got[len(got)-200:])
+	}
+	if len(got) > maxDiagBytes {
+		t.Fatalf("expected boundDiag length <= %d, got %d", maxDiagBytes, len(got))
+	}
+
+	gotTail := tailDiag([]byte(chatter + tail))
+	if strings.Contains(gotTail, "SyncActivityProfilerHandler") || !strings.Contains(gotTail, "OutOfResources") {
+		t.Fatalf("unexpected tailDiag output: %q", gotTail)
+	}
+}

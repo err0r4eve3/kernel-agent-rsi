@@ -32,6 +32,7 @@ type oracleSample struct {
 	Expected          []float64      `json:"expected"`
 	Output            []*float64     `json:"output"`
 	MutatedInput      bool           `json:"mutated_input,omitempty"`
+	InfMismatchCount  int            `json:"inf_mismatch_count,omitempty"`
 	Config            map[string]any `json:"config,omitempty"`
 	ControlOutput     []*float64     `json:"control_output,omitempty"`
 	ControlMaxErr     *float64       `json:"control_max_err,omitempty"`
@@ -349,6 +350,10 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 	cfg := clampOracleConfig(s.Config)
 	if override != nil {
 		cfg = override
+	}
+	if s.InfMismatchCount > 0 {
+		res.Reasons = append(res.Reasons, fmt.Sprintf("signed infinity mask mismatch (%d element(s))", s.InfMismatchCount))
+		return res, nil
 	}
 	out, nanCount := validateFiniteOutput(s.Output)
 	if nanCount > 0 {

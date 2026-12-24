@@ -1,0 +1,31 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": ["sm_80", "sm_86", "sm_89", "sm_90"],
+    "wave_mode": "wave32",
+    "dsl": ["triton", "cuda"],
+    "operators": ["moe_topk_gating_softmax", "topk_filter", "topk"],
+    "dtypes": ["fp32", "bf16", "fp16"],
+    "regimes": ["decode", "prefill", "latency_bound", "reduction"]
+  },
+  "when_conditions": {
+    "when_narrow": "Short-row (E <= 256) iterative top-k + softmax reduction in 1D num_warps=1 on NVIDIA Ampere/Ada/Hopper PTX",
+    "when_broad": "Single-warp value+index argmax reduction on NVIDIA CUDA GPUs"
+  },
+  "index_summary": "On NVIDIA PTX (sm_80+), prefer native 32-bit tl.max(x, axis=0, return_indices=True) on raw pre-exp fp32 logits over 64-bit packed int64 tl.max to avoid emulated 64-bit integer compares and register bloat.",
+  "payload": {
+    "symptom_or_when_to_use": "64-bit packed int64 top-k reduction inflates PTX register pressure (58 regs vs 38 regs on warm profile) and regresses large-batch E=256 latency on NVIDIA GPUs.",
+    "mechanism": "Unlike AMD RDNA3 (where packed 64-bit reduction beats return_indices by ~6%), NVIDIA PTX has no single-instruction SIMD max.s64: 64-bit tl.max compiles to multi-instruction high/low 32-bit setp comparisons and dual 32-bit shfl.sync instructions while doubling per-element register footprint.",
+    "procedure_or_alternative": "Keep 1D (1 row/CTA, num_warps=1) single-warp reduction on raw pre-exp fp32 logits, merge k=0 row_max, idx0 = tl.max(x, axis=0, return_indices=True) with w_0 = 1.0 / row_sum, mask winners to -inf, and iterate k=1..TOP_K-1 with native 32-bit return_indices=True (which natively enforces lowest-index tie-breaking).",
+    "memory_and_do_no_harm_contract": "Always select group-max and top-k on raw pre-exp fp32 logits before exp2 softmax weighting; never select on post-exp probabilities where 1-ULP ex2.approx rounding flips near-ties."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-a100-sm80.json"
+  }
+}

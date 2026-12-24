@@ -404,7 +404,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 						continue
 					}
 					v := resultVerdict(sub)
-					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "REGRESSION_VS_PARENT" {
+					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
 						continue
 					}
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
@@ -662,4 +662,35 @@ func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]floa
 		return nil
 	}
 	return copyCaseLatencies(m, cases)
+}
+
+func isCorrectMixedScoreResult(resultJSON string, numCases int) bool {
+	if strings.TrimSpace(resultJSON) == "" || numCases <= 0 {
+		return false
+	}
+	var doc struct {
+		Cases []struct {
+			Case        int     `json:"case"`
+			Verdict     string  `json:"verdict"`
+			GPUEventUs  float64 `json:"gpu_event_us"`
+			CandidateUs float64 `json:"candidate_us"`
+		} `json:"cases"`
+	}
+	if json.Unmarshal([]byte(resultJSON), &doc) != nil || len(doc.Cases) < numCases {
+		return false
+	}
+	hasGain := false
+	for _, row := range doc.Cases {
+		v := strings.ToUpper(strings.TrimSpace(row.Verdict))
+		if v == "INCORRECT" || v == "CHECK_MEASUREMENT" {
+			return false
+		}
+		if row.GPUEventUs <= 0 && row.CandidateUs <= 0 {
+			return false
+		}
+		if v == "GAIN" {
+			hasGain = true
+		}
+	}
+	return hasGain
 }

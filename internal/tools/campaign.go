@@ -39,6 +39,7 @@ type CampaignSubmitArgs struct {
 	Cases       []int  `json:"cases,omitempty"`
 	WaitSeconds *int   `json:"wait_seconds,omitempty"`
 	Friction    string `json:"friction,omitempty"`
+	AutoPromote bool   `json:"auto_promote,omitempty"`
 }
 
 // CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
@@ -177,8 +178,9 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"family":       str("Direction of the change, for example one of the families in campaign_next."),
 			"hypothesis":   str("One sentence: what should get faster, and why."),
 			"cases":        ints("quick and ablate only: a subset of the case IDs."),
-			"wait_seconds": num("Optional seconds to wait for completion, at most 25. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
+			"wait_seconds": num("Optional seconds to wait for completion, at most 90. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
 			"friction":     str("Optional: what in the workflow slowed you down or made you work around it, for example a slow loader or a misleading error. campaign_friction takes the same report with evidence at any time."),
+			"auto_promote": flag("When true on purpose=\"quick\", automatically promote a winning candidate to free purpose=\"score\" (0 extra quota) in the same call."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 

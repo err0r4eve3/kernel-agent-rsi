@@ -11,6 +11,7 @@ import (
 type CmdAdapterSpec struct {
 	CompileCmd         []string `json:"compile_cmd,omitempty"`
 	ReferenceCmd       []string `json:"reference_cmd,omitempty"`
+	ReferenceMultiCmd  []string `json:"reference_multi_cmd,omitempty"`
 	CheckCmd           []string `json:"check_cmd,omitempty"`
 	CheckMultiCmd      []string `json:"check_multi_cmd,omitempty"`
 	SanitizerCmd       []string `json:"sanitizer_cmd,omitempty"`

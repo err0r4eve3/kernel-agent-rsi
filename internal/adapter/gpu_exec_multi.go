@@ -287,7 +287,47 @@ func (r *multiRun) caseVars(cid int) map[string]string {
 }
 
 func (r *multiRun) ensureReferences() error {
-	if len(r.spec.ReferenceCmd) == 0 {
+	if len(r.spec.ReferenceCmd) == 0 && len(r.spec.ReferenceMultiCmd) == 0 {
+		return nil
+	}
+	if len(r.spec.ReferenceMultiCmd) > 0 {
+		var missing []string
+		var missingIDs []int
+		for _, cid := range r.cases {
+			vars := r.caseVars(cid)
+			if st, err := os.Stat(vars["ref_out"]); err != nil || st.Size() == 0 {
+				missing = append(missing, strconv.Itoa(cid))
+				missingIDs = append(missingIDs, cid)
+			}
+		}
+		if len(missing) > 0 {
+			unlock, lerr := lockFile(r.ctx, filepath.Join(r.refDir, ".batch-ref.lock"))
+			if lerr != nil {
+				return lerr
+			}
+			bVars := cloneVars(r.baseVars)
+			bVars["cases"] = strings.Join(missing, ",")
+			_, rErr, err := r.runStep(r.spec.ReferenceMultiCmd, bVars)
+			unlock()
+			if err != nil {
+				if r.fatal(err) {
+					return err
+				}
+				return infraf("reference_multi_cmd failed: %w (stderr=%s)", err, tailDiag(rErr))
+			}
+			for _, cid := range missingIDs {
+				vars := r.caseVars(cid)
+				if st, serr := os.Stat(vars["ref_out"]); serr != nil || st.Size() == 0 {
+					if len(r.spec.ReferenceCmd) > 0 {
+						if gerr := r.generateReference(vars["ref_out"], vars); gerr != nil {
+							return fmt.Errorf("case %d: %w", cid, gerr)
+						}
+					} else {
+						return infraf("reference_multi_cmd did not write %s", vars["ref_out"])
+					}
+				}
+			}
+		}
 		return nil
 	}
 	for _, cid := range r.cases {

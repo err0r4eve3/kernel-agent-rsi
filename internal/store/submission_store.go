@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -102,6 +101,21 @@ const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, paren
 	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
+const submissionColsFmt = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
+	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, %s, %s, gpu_ms, result_json, reason,
+	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
+
+func formatSubmissionCols(hasZeroGPUT0, hasQuotaExempt bool) string {
+	zExpr := "0 AS zero_gpu_t0"
+	if hasZeroGPUT0 {
+		zExpr = "zero_gpu_t0"
+	}
+	qExpr := "0 AS quota_exempt"
+	if hasQuotaExempt {
+		qExpr = "quota_exempt"
+	}
+	return fmt.Sprintf(submissionColsFmt, zExpr, qExpr)
+}
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
 	var retryable, zeroGPUT0, quotaExempt int
@@ -155,43 +169,84 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 	return getContract(ctx, d.sql, campaignID)
 }
 
-func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
+func queryTableHasCols(ctx context.Context, q interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}) (hasZeroGPUT0, hasQuotaExempt bool) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(campaign_submissions);`)
+	if err != nil {
+		return true, true
+	}
+	defer rows.Close()
+	sawAny := false
+	for rows.Next() {
+		sawAny = true
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			switch name {
+			case "zero_gpu_t0":
+				hasZeroGPUT0 = true
+			case "quota_exempt":
+				hasQuotaExempt = true
+			}
+		}
+	}
+	if !sawAny {
+		return true, true
+	}
+	return hasZeroGPUT0, hasQuotaExempt
+}
+
+func getUsage(ctx context.Context, q interface {
+	rowQuerier
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}, c CampaignContract) (CampaignUsage, error) {
+	hasZero, hasExempt := queryTableHasCols(ctx, q)
+	zCol, pZCol, qCol := "0", "0", "0"
+	if hasZero {
+		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
+	}
+	if hasExempt {
+		qCol = "quota_exempt"
+	}
 	var u CampaignUsage
 	var gpuSubs, freeScore, t0Total, ablations int64
-	err := q.QueryRowContext(ctx, `
+	query := fmt.Sprintf(`
 		SELECT
 			COALESCE(SUM(CASE
-				WHEN state NOT IN ('infra', 'void') AND zero_gpu_t0 = 0 THEN 1
+				WHEN state NOT IN ('infra', 'void') AND %s = 0 THEN 1
 				ELSE 0
 			END), 0),
 			COALESCE(SUM(CASE
 				WHEN purpose = 'score'
 				 AND state NOT IN ('infra', 'void')
-				 AND zero_gpu_t0 = 0
+				 AND %s = 0
 				 AND (
-					quota_exempt = 1
+					%s = 1
 					OR EXISTS (
 						SELECT 1 FROM campaign_submissions p
 						WHERE p.campaign_id = campaign_submissions.campaign_id
 						  AND p.source_sha256 = campaign_submissions.source_sha256
 						  AND p.purpose = 'quick'
 						  AND p.state NOT IN ('infra', 'void')
-						  AND p.zero_gpu_t0 = 0
+						  AND %s = 0
 					)
 				 ) THEN 1
 				ELSE 0
 			END), 0),
 			COALESCE(SUM(CASE
-				WHEN state NOT IN ('infra', 'void') AND zero_gpu_t0 = 1 THEN 1
+				WHEN state NOT IN ('infra', 'void') AND %s = 1 THEN 1
 				ELSE 0
 			END), 0),
 			COALESCE(SUM(CASE
-				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND zero_gpu_t0 = 0 THEN 1
+				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND %s = 0 THEN 1
 				ELSE 0
 			END), 0),
 			COALESCE(SUM(gpu_ms), 0)
 		FROM campaign_submissions
-		WHERE campaign_id = ? AND purpose <> 'confirm'`, c.CampaignID).
+		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol)
+	err := q.QueryRowContext(ctx, query, c.CampaignID).
 		Scan(&gpuSubs, &freeScore, &t0Total, &ablations, &u.GPUMillis)
 	if err != nil {
 		return u, err
@@ -389,7 +444,8 @@ func (d *DB) FinishSubmission(ctx context.Context, id string, o SubmissionOutcom
 
 // GetSubmission returns one submission.
 func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
-	s, err := scanSubmission(d.sql.QueryRowContext(ctx, `SELECT `+submissionCols+` FROM campaign_submissions WHERE id = ?`, id))
+	cols := d.submissionSelectCols(ctx)
+	s, err := scanSubmission(d.sql.QueryRowContext(ctx, `SELECT `+cols+` FROM campaign_submissions WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, fmt.Errorf("submission %q not found", id)
 	}
@@ -399,25 +455,8 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 // submissionSelectCols replaces the columns that a ledger from before schema 6 or 7 lacks. A read-only audit
 // never migrates such a ledger.
 func (d *DB) submissionSelectCols(ctx context.Context) string {
-	rows, err := d.sql.QueryContext(ctx, `SELECT name FROM pragma_table_info('campaign_submissions')`)
-	if err != nil {
-		return submissionCols
-	}
-	defer rows.Close()
-	have := make(map[string]bool)
-	for rows.Next() {
-		var name string
-		if rows.Scan(&name) == nil {
-			have[name] = true
-		}
-	}
-	cols := submissionCols
-	for _, name := range []string{"zero_gpu_t0", "quota_exempt"} {
-		if !have[name] {
-			cols = strings.Replace(cols, name, "0 AS "+name, 1)
-		}
-	}
-	return cols
+	hasZero, hasExempt := queryTableHasCols(ctx, d.sql)
+	return formatSubmissionCols(hasZero, hasExempt)
 }
 
 // ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.

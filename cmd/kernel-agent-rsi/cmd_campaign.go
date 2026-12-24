@@ -272,6 +272,8 @@ func cmdCampaign(args []string) error {
 		noteAlias := fs.String("note", "", "alias of --hypothesis")
 		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
 		wait := fs.Bool("wait", false, "wait for the result")
+		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
+		fs.BoolVar(&a.AutoPromote, "auto-promote", false, "on purpose=quick, automatically promote a winner to free purpose=score in one call")
 		call = func(s *search.CampaignService) (any, error) {
 			if a.Path == "" && *srcAlias != "" {
 				a.Path = *srcAlias
@@ -283,12 +285,32 @@ func cmdCampaign(args []string) error {
 			if a.Cases, err = parseCaseList(*cases); err != nil {
 				return nil, fmt.Errorf("invalid --cases: %w", err)
 			}
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "wait-seconds" {
+					a.WaitSeconds = waitSec
+				}
+			})
+			if *wait && a.WaitSeconds == nil {
+				sec := int(maxCLIWait / time.Second)
+				a.WaitSeconds = &sec
+			}
 			a.Campaign = *id
 			out, err := s.Submit(ctx, a)
 			if err != nil || !*wait {
 				return out, err
 			}
-			return s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: out.(search.SubmissionReply).ID})
+			rep := out.(search.SubmissionReply)
+			if rep.State != store.SubmissionQueued && rep.State != store.SubmissionRunning {
+				return rep, nil
+			}
+			res, err := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: rep.ID})
+			if err == nil && rep.AutoPromotedFrom != "" {
+				if rrep, ok := res.(search.SubmissionReply); ok {
+					rrep.AutoPromotedFrom = rep.AutoPromotedFrom
+					return rrep, nil
+				}
+			}
+			return res, err
 		}
 	case "sweep":
 		var a tools.CampaignSweepArgs
@@ -297,6 +319,7 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Parent, "parent", "", "parent candidate ID or root")
 		fs.StringVar(&a.OutPath, "out", "", "optional output path for winning swept/synthesized source")
 		fs.BoolVar(&a.Promote, "promote", false, "submit verified winner for full paired T2 score")
+		wait := fs.Bool("wait", false, "when --promote is set, wait for the promoted score submission to finish")
 		paramsJSON := fs.String("params", "", "optional JSON object of knob arrays, e.g. '{\"BLOCK\":[\"128\",\"256\"]}'")
 		candsCSV := fs.String("candidates", "", "optional comma-separated candidate/submission IDs for synthesis")
 		maxTrials := fs.Int("max-trials", 8, "maximum knob trials to evaluate (1..24)")
@@ -313,7 +336,19 @@ func cmdCampaign(args []string) error {
 					a.Candidates = append(a.Candidates, tok)
 				}
 			}
-			return s.Sweep(ctx, a)
+			out, err := s.Sweep(ctx, a)
+			if err != nil || !*wait {
+				return out, err
+			}
+			if srep, ok := out.(search.CampaignSweepReply); ok && srep.PromotedSubmission != nil {
+				if waited, werr := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: srep.PromotedSubmission.ID}); werr == nil {
+					if wrep, wok := waited.(search.SubmissionReply); wok {
+						srep.PromotedSubmission = &wrep
+						return srep, nil
+					}
+				}
+			}
+			return out, nil
 		}
 	case "result":
 		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 90, "how long to wait for the result")}

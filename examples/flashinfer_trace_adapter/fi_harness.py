@@ -70,7 +70,7 @@ FRESH_NUMEL_MAX = 16 * 1024 * 1024  # random inputs this small are re-drawn for 
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident", "describe", "inspect"])
+    ap.add_argument("action", choices=["compile", "reference", "reference-multi", "check", "check-multi", "bench", "bench-multi", "profile", "resident", "describe", "inspect"])
     ap.add_argument("--definition", required=True)
     ap.add_argument("--workloads", required=True)
     ap.add_argument("--dataset-root", required=True)
@@ -398,21 +398,26 @@ def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info)
     return doc
 
 
-def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None):
+def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached_replay=None):
     """Run one untimed post-benchmark replay on fresh inputs inside the timing process.
     Returns None when valid, or a 'post_bench_replay: ...' error string when wrong."""
     if ref_fn is None:
         ref_fn = reference_fn(defn)
     names = list(defn["outputs"].keys())
-    rep_set = query_set_replay(defn, wl, fresh, seed)
+    if cached_replay is not None:
+        rep_set, ref_outs = cached_replay
+    else:
+        rep_set = query_set_replay(defn, wl, fresh, seed)
+        ref_outs = None
     try:
         with torch.no_grad():
             for k, v in rep_set.items():
                 inputs[k].copy_(v)
             cand_outs = [t.clone() for t in as_tuple(fn(**inputs), defn)]
             _SYNC()
-            ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
-            _SYNC()
+            if ref_outs is None:
+                ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+                _SYNC()
     except Exception as exc:
         return f"post_bench_replay: exception during replay: {exc}"
     if len(cand_outs) != len(names):
@@ -615,6 +620,42 @@ def cmd_reference(defn):
             die(oom_msg)
         raise
     torch.save(bundle, ARGS.out)
+
+
+def cmd_reference_multi(defn):
+    cases = case_list()
+    if not ARGS.ref_dir:
+        die("--ref-dir is required for reference-multi", 2)
+    os.makedirs(ARGS.ref_dir, exist_ok=True)
+    ref = reference_fn(defn)
+    for case in cases:
+        c_seed = ARGS.seed + case
+        out_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{c_seed}.bin")
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            continue
+        wl = load_workload(case)
+        try:
+            inputs, fresh = build_inputs(defn, wl, c_seed)
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
+            if is_oom:
+                die(oom_msg)
+            raise
+        try:
+            bundle = _build_reference_bundle(defn, inputs, fresh, c_seed, ref_fn=ref)
+            with torch.no_grad():
+                for k, v in query_set_b(defn, wl, fresh, c_seed).items():
+                    inputs[k].copy_(v)
+                bundle["B"] = [t.detach().cpu() for t in as_tuple(ref(**inputs), defn)]
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "reference")
+            if is_oom:
+                die(oom_msg)
+            raise
+        tmp_path = f"{out_path}.{os.getpid()}.tmp"
+        torch.save(bundle, tmp_path)
+        os.replace(tmp_path, out_path)
+        del inputs
 
 
 def compare(name, got, want):
@@ -1012,9 +1053,7 @@ def cmd_bench(defn):
         inputs, fresh = build_inputs(defn, wl, ARGS.seed)
         set_a = {k: inputs[k].clone() for k in fresh}
         set_b = query_set_b(defn, wl, fresh, ARGS.seed)
-        warm_inputs, _ = build_inputs(defn, wl, ARGS.seed + warmup_seed_offset())
-        set_warm = {k: warm_inputs[k].clone() for k in fresh}
-        del warm_inputs
+        set_warm = _draw_fresh_set(defn, wl, fresh, ARGS.seed + warmup_seed_offset())
     except Exception as exc:
         is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
         if is_oom:
@@ -1191,13 +1230,18 @@ def cmd_resident(defn):
     Caches torch/ROCm context, workloads, inputs, PyTorch references, and the flush buffer
     across candidates so T1 skips ~1.5-4s of process + ref overhead per candidate/case.
     """
+    import collections
     import contextlib
     import statistics
     import traceback
 
     real_stdout = sys.stdout
-    input_cache = {}   # (case, seed) -> (inputs, fresh, big, sums_before, set_a, set_b)
+    input_cache = collections.OrderedDict()   # (case, seed) -> (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, nbytes)
+    input_cache_bytes = [0]
+    max_input_cache_bytes = int(os.environ.get("KARSI_FI_INPUT_CACHE_MAX_MB", "8192")) * 1024 * 1024
     ref_cache = {}     # (case, seed) -> {"A": outs_a, "B": outs_b}
+    replay_cache = {}  # (case, seed) -> (rep_set, ref_outs)
+    verified_cache = {}  # (src_sha, case, seed) -> (oracle_path, stateful_meta)
     fn_cache = {}      # (src_sha, cache_dir) -> fn; a new cache dir needs its own kernel binaries
     flush_buf = [None, 0]
     ref_fn = reference_fn(defn)
@@ -1206,32 +1250,89 @@ def cmd_resident(defn):
     except Exception:
         fp32_fn = None
     oracle_dir = os.path.join("/tmp", "karsi-resident-oracle")
+    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache", defn.get("name", "fi_op"))
     os.makedirs(oracle_dir, exist_ok=True)
+    os.makedirs(ref_disk_dir, exist_ok=True)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+
+    def _evict_input_key(k):
+        old = input_cache.pop(k, None)
+        if old is not None:
+            input_cache_bytes[0] = max(0, input_cache_bytes[0] - old[9])
 
     def get_case_data(case, seed):
         key = (case, seed)
-        if key not in input_cache:
+        if key in input_cache:
+            input_cache.move_to_end(key)
+        else:
             wl = load_workload(case)
             inputs, fresh = build_inputs(defn, wl, seed)
             big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
             sums_before, active_slots = _snapshot_history(inputs, fresh)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, seed)
-            input_cache[key] = (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b)
+            set_warm = _draw_fresh_set(defn, wl, fresh, seed + warmup_seed_offset())
+            entry_b = sum(int(v.numel() * v.element_size()) for d in (inputs, set_a, set_b, set_warm) for v in d.values() if torch.is_tensor(v))
+            while len(input_cache) >= 1 and (input_cache_bytes[0] + entry_b > max_input_cache_bytes):
+                _, evicted = input_cache.popitem(last=False)
+                input_cache_bytes[0] = max(0, input_cache_bytes[0] - evicted[9])
+            input_cache[key] = (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, entry_b)
+            input_cache_bytes[0] += entry_b
         if key not in ref_cache:
-            _, inputs, fresh, _, _, _, set_a, set_b = input_cache[key]
-            for k in fresh:
-                inputs[k].copy_(set_a[k])
-            bundle = _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn)
-            with torch.no_grad():
-                for k in fresh:
-                    inputs[k].copy_(set_b[k])
-                bundle["B"] = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+            disk_ref = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}.pt")
+            loaded = None
+            if os.path.exists(disk_ref) and os.path.getsize(disk_ref) > 0:
+                try:
+                    loaded = _load_ref(disk_ref)
+                except Exception:
+                    loaded = None
+            if loaded is not None:
+                ref_cache[key] = loaded
+            else:
+                _, inputs, fresh, _, _, _, set_a, set_b, _, _ = input_cache[key]
                 for k in fresh:
                     inputs[k].copy_(set_a[k])
-            ref_cache[key] = bundle
+                bundle = _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn)
+                with torch.no_grad():
+                    for k in fresh:
+                        inputs[k].copy_(set_b[k])
+                    bundle["B"] = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+                    for k in fresh:
+                        inputs[k].copy_(set_a[k])
+                ref_cache[key] = bundle
+                try:
+                    tmp_r = f"{disk_ref}.{os.getpid()}.tmp"
+                    torch.save(bundle, tmp_r)
+                    os.replace(tmp_r, disk_ref)
+                except Exception:
+                    pass
         return input_cache[key], ref_cache[key]
+
+    def get_replay_data(case, seed, wl, inputs, fresh):
+        key = (case, seed)
+        if key not in replay_cache:
+            rep_set = query_set_replay(defn, wl, fresh, seed)
+            disk_rep = os.path.join(ref_disk_dir, f"replay_case_{case}_seed_{seed}.pt")
+            ref_outs = None
+            if os.path.exists(disk_rep) and os.path.getsize(disk_rep) > 0:
+                try:
+                    ref_outs = _load_ref(disk_rep)
+                except Exception:
+                    ref_outs = None
+            if ref_outs is None:
+                with torch.no_grad():
+                    for k, v in rep_set.items():
+                        inputs[k].copy_(v)
+                    ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+                    _SYNC()
+                try:
+                    tmp_rp = f"{disk_rep}.{os.getpid()}.tmp"
+                    torch.save(ref_outs, tmp_rp)
+                    os.replace(tmp_rp, disk_rep)
+                except Exception:
+                    pass
+            replay_cache[key] = (rep_set, ref_outs)
+        return replay_cache[key]
 
     def open_source(req):
         """Point the Triton cache at this source. Returns (source sha, cache dir)."""
@@ -1255,7 +1356,7 @@ def cmd_resident(defn):
         fn = get_fn(req, *open_source(req))
         lines = []
         for case in [int(c) for c in req.get("cases") or []]:
-            (wl, inputs, fresh, _, _, _, set_a, _), _ = get_case_data(case, base + case)
+            (wl, inputs, fresh, _, _, _, set_a, _, _, _), _ = get_case_data(case, base + case)
             for k in fresh:
                 inputs[k].copy_(set_a[k])
             lines.append(profile_case(defn, case, wl, fn, inputs))
@@ -1264,9 +1365,36 @@ def cmd_resident(defn):
         return "\n".join(lines + profile_kernels())
 
     def measure(req, cases):
-        """Measure [(case, seed)]. Returns {case: result}."""
+        """Measure [(case, seed)] with fail-fast short-circuit on compile/OOM or >=2 check errors."""
         src_sha, cache_dir = open_source(req)
-        out = {case: measure_case(req, case, seed, src_sha, cache_dir) for case, seed in cases}
+        out = {}
+        check_fails = 0
+        abort_template = None
+        for case, seed in cases:
+            if abort_template is not None:
+                out[case] = dict(abort_template)
+                continue
+            r_one = measure_case(req, case, seed, src_sha, cache_dir)
+            out[case] = r_one
+            if not r_one.get("correct", False):
+                try:
+                    _SYNC()
+                except Exception:
+                    pass
+                st = str(r_one.get("error_stage") or "")
+                check_fails += 1
+                if st in ("compile", "candidate_oom", "stateful_integrity") or check_fails >= 2:
+                    abort_template = {
+                        "source_sha256": src_sha,
+                        "correct": False,
+                        "compile_ok": r_one.get("compile_ok", False),
+                        "error_stage": st or "check",
+                        "cache_dir": cache_dir,
+                    }
+                    if r_one.get("compile_stderr"):
+                        abort_template["compile_stderr"] = f"skipped after case {case} {st} failure: " + str(r_one["compile_stderr"])[:1200]
+                    if r_one.get("check_stderr"):
+                        abort_template["check_stderr"] = f"skipped after case {case} {st} failure: " + str(r_one["check_stderr"])[:1200]
         # Sign after the last case: each case may compile more kernels, and a signature taken
         # in between would look like a changed binary in the next request.
         if any(r.get("compile_ok") for r in out.values()):
@@ -1294,55 +1422,59 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b), ref = get_case_data(case, seed)
+        (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, _), ref = get_case_data(case, seed)
         has_stateful_slots = bool(active_slots or _find_stateful_carry_keys(inputs, fresh))
-        try:
-            errors, mutated, oracle_doc, stateful_meta = _run_candidate_checks(
-                defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=active_slots
-            )
-        except Exception:
-            input_cache.pop((case, seed), None)
-            return {
-                "source_sha256": src_sha,
-                "correct": False,
-                "compile_ok": False,
-                "compile_stderr": traceback.format_exc()[-4000:],
-                "error_stage": "compile",
-                "cache_dir": cache_dir,
-            }
+        ver_key = (src_sha, case, seed)
+        if not has_stateful_slots and ver_key in verified_cache:
+            oracle_path, stateful_meta = verified_cache[ver_key]
+        else:
+            try:
+                errors, mutated, oracle_doc, stateful_meta = _run_candidate_checks(
+                    defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=active_slots
+                )
+            except Exception:
+                _evict_input_key((case, seed))
+                return {
+                    "source_sha256": src_sha,
+                    "correct": False,
+                    "compile_ok": False,
+                    "compile_stderr": traceback.format_exc()[-4000:],
+                    "error_stage": "compile",
+                    "cache_dir": cache_dir,
+                }
 
-        if mutated or has_stateful_slots:
-            input_cache.pop((case, seed), None)
+            if mutated or has_stateful_slots:
+                _evict_input_key((case, seed))
+                replay_cache.pop((case, seed), None)
 
-        oracle_path = ""
-        if oracle_doc is not None:
-            oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
-            with open(oracle_path, "w") as f:
-                json.dump(oracle_doc, f)
+            oracle_path = ""
+            if oracle_doc is not None:
+                oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                with open(oracle_path, "w") as f:
+                    json.dump(oracle_doc, f)
 
-        if errors:
-            joined_err = " | ".join(errors)[:4000]
-            err_stage = "stateful_integrity" if stateful_meta.get("stateful_error") else "check"
-            err_res = {
-                "source_sha256": src_sha,
-                "correct": False,
-                "compile_ok": True,
-                "check_stderr": joined_err,
-                "error_stage": err_stage,
-                "cache_dir": cache_dir,
-                "oracle_out_path": oracle_path,
-            }
-            err_res.update(stateful_meta)
-            return err_res
+            if errors:
+                joined_err = " | ".join(errors)[:4000]
+                err_stage = "stateful_integrity" if stateful_meta.get("stateful_error") else "check"
+                err_res = {
+                    "source_sha256": src_sha,
+                    "correct": False,
+                    "compile_ok": True,
+                    "check_stderr": joined_err,
+                    "error_stage": err_stage,
+                    "cache_dir": cache_dir,
+                    "oracle_out_path": oracle_path,
+                }
+                err_res.update(stateful_meta)
+                return err_res
+            if not has_stateful_slots and not mutated:
+                verified_cache[ver_key] = (oracle_path, dict(stateful_meta))
 
         need_elems = max(flush_bytes // 4, 1)
         if flush_buf[0] is None or flush_buf[1] != need_elems:
             flush_buf[0] = torch.empty(need_elems, dtype=torch.float32, device=DEVICE)
             flush_buf[1] = need_elems
         flush = flush_buf[0]
-        warm_res_in, _ = build_inputs(defn, wl, seed + warmup_seed_offset())
-        set_warm = {k: warm_res_in[k].clone() for k in fresh}
-        del warm_res_in
         times = []
         with torch.no_grad():
             for _ in range(2):
@@ -1356,16 +1488,19 @@ def cmd_resident(defn):
                     inputs[k].copy_(src_set[k])
                 if cold:
                     flush.zero_()
-                _SYNC()
                 _RECORD(e0)
                 fn(**inputs)
-                _SYNC()
                 _RECORD(e1)
                 _EV_SYNC(e1)
                 times.append(float(_ELAPSED(e0, e1)) * 1000.0)
 
-        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn)
+        cached_rep = get_replay_data(case, seed, wl, inputs, fresh) if not has_stateful_slots else None
+        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn, cached_replay=cached_rep)
         bench_hist_err = verify_readonly_history_intact(inputs, sums_before, active_page_slots=active_slots)
+        if bench_hist_err:
+            verified_cache.pop(ver_key, None)
+            _evict_input_key((case, seed))
+            replay_cache.pop((case, seed), None)
         for k in fresh:
             inputs[k].copy_(set_a[k])
         if bench_hist_err:
@@ -1374,12 +1509,14 @@ def cmd_resident(defn):
             prev_se = stateful_meta.get("stateful_error", "")
             stateful_meta["stateful_error"] = f"{prev_se} | {bench_hist_err}".strip(" |")
 
+        med_us = float(statistics.median(times))
         res = {
             "source_sha256": src_sha,
             "correct": (replay_err is None) and (bench_hist_err is None),
             "compile_ok": True,
             "samples_us": times,
-            "median_us": float(statistics.median(times)),
+            "median_us": med_us,
+            "gpu_event_us": med_us,
             "cache_dir": cache_dir,
             "oracle_out_path": oracle_path,
             "cold_protocol": {
@@ -1514,9 +1651,7 @@ def cmd_bench_multi(defn):
             inputs, fresh = build_inputs(defn, wl, case_seed)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, case_seed)
-            warm_in, _ = build_inputs(defn, wl, case_seed + warmup_seed_offset())
-            set_warm = {k: warm_in[k].clone() for k in fresh}
-            del warm_in
+            set_warm = _draw_fresh_set(defn, wl, fresh, case_seed + warmup_seed_offset())
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
             if is_oom:
@@ -1536,10 +1671,8 @@ def cmd_bench_multi(defn):
                     for k in fresh:
                         inputs[k].copy_(src[k])
                     flush.zero_()
-                    _SYNC()
                     _RECORD(e0)
                     fn(**inputs)
-                    _SYNC()
                     _RECORD(e1)
                     _EV_SYNC(e1)
                     samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
@@ -1572,6 +1705,7 @@ def main():
     {
         "compile": cmd_compile,
         "reference": cmd_reference,
+        "reference-multi": cmd_reference_multi,
         "check": cmd_check,
         "check-multi": cmd_check_multi,
         "bench": cmd_bench,

@@ -1817,20 +1817,90 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         if is_triton {
-            for (lineno, name) in jit_names {
+            let re_mod_constexpr_ann =
+                Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:tl\.)?constexpr\s*=").unwrap();
+            for (lineno, code_part) in &code_lines {
+                if let Some(caps) = re_mod_constexpr_ann.captures(code_part) {
+                    let ident = &caps[1];
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP21".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: format!(
+                            "triton-module-constexpr-annotation: module-scope '{ident}: tl.constexpr = ...' crashes Triton JIT; write '{ident} = tl.constexpr(...)' or plain '{ident} = ...'"
+                        ),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+            }
+
+            // Build @triton.jit body spans so device helper functions called inside a host-launched
+            // @triton.jit kernel are recognized as reachable rather than false-positive unlaunched kernels.
+            let mut jit_bodies: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut cur_jit: Option<String> = None;
+            for (lineno, code_part) in &code_lines {
+                if let Some((_, name)) = jit_names.iter().find(|(ln, _)| ln == lineno) {
+                    cur_jit = Some(name.clone());
+                    jit_bodies.entry(name.clone()).or_default();
+                    continue;
+                }
+                if let Some(ref active) = cur_jit {
+                    let leading = code_part.len() - code_part.trim_start().len();
+                    let trimmed = code_part.trim_start();
+                    if leading == 0
+                        && !trimmed.is_empty()
+                        && !trimmed.starts_with(')')
+                        && !trimmed.starts_with(']')
+                        && !trimmed.starts_with('}')
+                    {
+                        cur_jit = None;
+                    } else if let Some(buf) = jit_bodies.get_mut(active) {
+                        buf.push_str(code_part);
+                        buf.push('\n');
+                    }
+                }
+            }
+
+            let mut reachable_jit: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut queue: std::collections::VecDeque<String> =
+                std::collections::VecDeque::new();
+            for (_, name) in &jit_names {
                 let launch_re = Regex::new(&format!(
                     r"\b{}\s*(?:\[|\.(?:run|warmup)\s*\()",
-                    regex::escape(&name)
+                    regex::escape(name)
                 ))
                 .unwrap();
-                if !launch_re.is_match(&full_code) {
+                if launch_re.is_match(&full_code) && reachable_jit.insert(name.clone()) {
+                    queue.push_back(name.clone());
+                }
+            }
+            while let Some(caller) = queue.pop_front() {
+                if let Some(body) = jit_bodies.get(&caller) {
+                    for (_, callee) in &jit_names {
+                        if reachable_jit.contains(callee) {
+                            continue;
+                        }
+                        let call_re =
+                            Regex::new(&format!(r"\b{}\s*\(", regex::escape(callee))).unwrap();
+                        if call_re.is_match(body) && reachable_jit.insert(callee.clone()) {
+                            queue.push_back(callee.clone());
+                        }
+                    }
+                }
+            }
+
+            for (lineno, name) in jit_names {
+                if !reachable_jit.contains(&name) {
                     let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(&name);
                     diags.push(LintDiagnostic {
                         rule_id: "KP21".into(),
                         severity: Severity::Error,
                         line: lineno,
                         message: format!(
-                            "triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...), {name}.run(..., grid=...) or {name}.warmup(...)"
+                            "triton-unlaunched-kernel: @triton.jit function '{name}' is never launched via {name}[grid](...), {name}.run(..., grid=...) or {name}.warmup(...) (nor called by a launched @triton.jit kernel)"
                         ),
                         excerpt: excerpt_of(orig),
                     });
@@ -3831,6 +3901,58 @@ def run(x):
                     .iter()
                     .any(|d| d.rule_id == "KP21" && d.message.contains("triton-unlaunched-kernel")),
             "truly unlaunched @triton.jit must still fail KP21: {rep_dead:?}"
+        );
+
+        let helper_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _device_sfu_helper(v):
+    return tl.exp2(v)
+
+@triton.jit
+def _live_kern(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    v = tl.load(x_ptr + offs).to(tl.float32)
+    tl.store(out_ptr + offs, _device_sfu_helper(v))
+
+def run(x):
+    out = torch.empty_like(x)
+    _live_kern[(1,)](x, out, N=16)
+    return out
+"#;
+        let rep_helper = lint_kernel_source(helper_src, &pol);
+        assert!(
+            rep_helper.passed,
+            "@triton.jit device helper called by launched kernel must pass KP21: {rep_helper:?}"
+        );
+
+        let bad_mod_constexpr = r#"
+import torch
+import triton
+import triton.language as tl
+
+_LOG2E: tl.constexpr = 1.442695
+
+@triton.jit
+def _k(x_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    _ = tl.load(x_ptr + offs)
+
+def run(x):
+    _k[(1,)](x, N=16)
+    return x
+"#;
+        let rep_mod_cx = lint_kernel_source(bad_mod_constexpr, &pol);
+        assert!(
+            !rep_mod_cx.passed
+                && rep_mod_cx
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("triton-module-constexpr-annotation")),
+            "module-scope X: tl.constexpr = val must fail KP21: {rep_mod_cx:?}"
         );
     }
 

@@ -476,12 +476,17 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 					physCnt += len(bp.Cases)
 				}
 			}
+			launchFloor := 14.0
+			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 {
+				launchFloor = *r.cfg.ArchSpec.LaunchFloorUs
+			}
+			isShortKernel := gpuEventCnt == 0 || math.Exp(gpuEventLogSum/float64(gpuEventCnt)) <= math.Max(120.0, 6.0*launchFloor)
 			if physCnt > 0 {
 				physPct := math.Round((physSum/float64(physCnt))*100) / 100
 				res["physical_roofline_pct"] = physPct
-				if physPct < 5.0 {
+				if physPct < 5.0 && isShortKernel {
 					res["launch_bound"] = true
-					res["roofline_note"] = "Kernel is launch/dispatch-bound (<5% physical bandwidth Roofline; weighted_sol_pct only scores relative gain vs eager baseline) — cut host/Python dispatch, skip unnecessary copies via views, and use hardware SFU intrinsics."
+					res["roofline_note"] = "Kernel is launch/dispatch-bound (<5% physical Roofline and short device duration; weighted_sol_pct only scores relative gain vs eager baseline) — cut host/Python dispatch, skip unnecessary copies via views, and use hardware SFU intrinsics."
 				}
 			} else if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 && gpuEventCnt > 0 {
 				meanGPU := math.Exp(gpuEventLogSum / float64(gpuEventCnt))

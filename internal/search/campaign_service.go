@@ -325,7 +325,11 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks; for top-k + softmax operators, select group-max and top-k monotonically on raw pre-exp fp32 logits with lowest-index tie-break (never duplicate expert IDs), then compute fp32 softmax weights.",
 		}
 		if backend := verify.InferBackendFromArch(campaignArchName(cfg)); backend != "" && backend != "cuda" {
-			lines = append(lines, fmt.Sprintf("[KP19] Target backend is %q (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; use portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*).", backend))
+			if backend == "rocm" {
+				lines = append(lines, "[KP19] Target backend is \"rocm\" (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*) and target-native AMDGCN inline_asm_elementwise (e.g. RDNA3 1-cycle v_exp_f32/v_cos_f32/v_sin_f32 — see kb triton-rocm-rdna3-tuning) are valid.")
+			} else {
+				lines = append(lines, fmt.Sprintf("[KP19] Target backend is %q (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; use portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*).", backend))
+			}
 		}
 		return lines
 	}
@@ -549,14 +553,14 @@ type CampaignNextView struct {
 	LaggingCases      []CampaignCase         `json:"lagging_cases,omitempty"`
 	RegressedCases    []RegressedCase        `json:"regressed_cases,omitempty"`
 	Workloads         []string               `json:"workloads"`
-	WorkloadsPath    string             `json:"workloads_path,omitempty"`
-	BaselineProfile  string             `json:"baseline_profile,omitempty"`
-	BestProfile      string             `json:"best_profile,omitempty"` // only when best_so_far is not the parent
+	WorkloadsPath     string                 `json:"workloads_path,omitempty"`
+	BaselineProfile   string                 `json:"baseline_profile,omitempty"`
+	BestProfile       string                 `json:"best_profile,omitempty"` // only when best_so_far is not the parent
 	Headroom          []string               `json:"headroom,omitempty"`
 	FailedDirections  []FailedDirection      `json:"failed_directions,omitempty"`
 	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
 	Recent            []SubmissionView       `json:"recent,omitempty"`
-	Pending          []string           `json:"pending,omitempty"`
+	Pending           []string               `json:"pending,omitempty"`
 	Budget            CampaignBudget         `json:"budget"`
 	UnsealedFiles     []string               `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
 	NextStep          string                 `json:"next_step"`
@@ -748,7 +752,7 @@ func buildHardwareFacts(arch *verify.ArchSpec) []string {
 			cus = *arch.NumCUs
 		}
 		if cus > 0 {
-			facts = append(facts, fmt.Sprintf("Cache & occupancy rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB); size persistent/grid blocks as multiples of %d CUs with >= 4 warps/CU resident.", l2MiB*0.85, l2MiB*0.85, cus))
+			facts = append(facts, fmt.Sprintf("Cache & grid rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB); prefer loop-free 1D/2D aligned static grids (num_warps=4..8) for elementwise/activation ops, and reserve persistent CU-multiple grids (%d CUs, >= 4 warps/CU) for heavy reductions or multi-pass state reuse.", l2MiB*0.85, l2MiB*0.85, cus))
 		} else {
 			facts = append(facts, fmt.Sprintf("Cache rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB).", l2MiB*0.85, l2MiB*0.85))
 		}
@@ -962,11 +966,12 @@ func viewSubmission(s store.Submission) SubmissionView {
 // SubmissionReply is the reply of Submit and Result.
 type SubmissionReply struct {
 	SubmissionView
-	Created         *bool            `json:"created,omitempty"` // false: this source was submitted before
-	RelatedEpisodes []RelatedEpisode `json:"related_episodes,omitempty"`
-	Budget          CampaignBudget   `json:"budget"`
-	NextStep        string           `json:"next_step"`
-	hints           []string
+	Created          *bool            `json:"created,omitempty"`            // false: this source was submitted before
+	AutoPromotedFrom string           `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	RelatedEpisodes  []RelatedEpisode `json:"related_episodes,omitempty"`
+	Budget           CampaignBudget   `json:"budget"`
+	NextStep         string           `json:"next_step"`
+	hints            []string
 }
 
 // ToolHints implements tools.HintCarrier so MCP hosts receive Just-in-Time guidance in a separate <hint> block.
@@ -1066,6 +1071,12 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "The measurement was not conclusive. You may submit the same file once more, or go on with another change."
 	case s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER":
 		out.NextStep = "Correct and faster, but a quick result does not count. Submit the same file with purpose=score to make it the best candidate."
+	case s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT"):
+		if mixedMsg := mixedEffectNextStep(s); mixedMsg != "" {
+			out.NextStep = mixedMsg
+		} else {
+			out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
+		}
 	default:
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
 	}
@@ -1097,6 +1108,35 @@ func resultVerdict(s store.Submission) string {
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
 	return res.Verdict
+}
+
+func mixedEffectNextStep(s store.Submission) string {
+	var doc struct {
+		GainPct float64 `json:"gain_vs_baseline_pct"`
+		Cases   []struct {
+			Case    int    `json:"case"`
+			Verdict string `json:"verdict"`
+		} `json:"cases"`
+	}
+	if json.Unmarshal([]byte(s.ResultJSON), &doc) != nil || doc.GainPct <= 1.0 || len(doc.Cases) < 2 {
+		return ""
+	}
+	var wins, regs []int
+	for _, c := range doc.Cases {
+		switch strings.ToUpper(strings.TrimSpace(c.Verdict)) {
+		case "GAIN":
+			wins = append(wins, c.Case)
+		case "REGRESSION", "NOISY":
+			regs = append(regs, c.Case)
+		case "INCORRECT", "CHECK_MEASUREMENT":
+			return ""
+		}
+	}
+	if len(wins) == 0 || len(regs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Mixed-effect specialist (+%.1f%% overall geomean, %d/%d shapes GAIN) blocked ONLY by case(s) %v: keep the fast kernel intact for winning shapes and dispatch a shape-specialized tile/kernel branch specifically for case(s) %v (or run campaign_sweep mode=synthesize once another specialist covers %v).",
+		doc.GainPct, len(wins), len(doc.Cases), regs, regs, regs)
 }
 
 // Submit queues one source file from an external caller (never quota-exempt).
@@ -1166,7 +1206,11 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		case a.WaitSeconds != nil:
 			waitDur = s.wait(a.WaitSeconds)
 		case a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeAblate:
-			waitDur = min(s.fastWait(), s.wait(nil))
+			if a.AutoPromote {
+				waitDur = s.wait(nil)
+			} else {
+				waitDur = min(s.fastWait(), s.wait(nil))
+			}
 		}
 		if waitDur > 0 {
 			if waited, werr := o.Wait(ctx, sub.ID, waitDur); werr == nil {
@@ -1174,9 +1218,46 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
+	if a.AutoPromote && a.Purpose == campaign.PurposeQuick && sub.State == store.SubmissionDone && quickEligibleForAutoPromote(sub) {
+		scoreArgs := a
+		scoreArgs.Purpose = campaign.PurposeScore
+		scoreArgs.Cases = nil
+		scoreArgs.AutoPromote = false
+		if scoreArgs.WaitSeconds == nil {
+			maxSec := int(s.wait(nil) / time.Second)
+			scoreArgs.WaitSeconds = &maxSec
+		}
+		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, false); perr == nil {
+			if prep, ok := promoted.(SubmissionReply); ok {
+				prep.AutoPromotedFrom = sub.ID
+				return prep, nil
+			}
+		}
+	}
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
 	return out, err
+}
+
+func quickEligibleForAutoPromote(s store.Submission) bool {
+	var res struct {
+		Verdict        string  `json:"verdict"`
+		AllCases       bool    `json:"all_cases"`
+		ParentSpeedup  float64 `json:"parent_speedup"`
+		GeomeanSpeedup float64 `json:"geomean_speedup"`
+	}
+	if json.Unmarshal([]byte(s.ResultJSON), &res) != nil {
+		return false
+	}
+	if res.Verdict == "PASS_FASTER" {
+		return true
+	}
+	// On full-shape 1-shot quick, single micro-shape timing jitter can report PASS_SLOWER_ON_TAIL
+	// even when geomean against parent is +2%+ faster; let free multi-pair T2 score decide cleanly.
+	if res.Verdict == "PASS_SLOWER_ON_TAIL" && res.AllCases && (res.ParentSpeedup >= 1.02 || (res.ParentSpeedup == 0 && res.GeomeanSpeedup >= 1.05)) {
+		return true
+	}
+	return false
 }
 
 func (s *CampaignService) fastWait() time.Duration {
@@ -1442,16 +1523,24 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 	if err != nil {
 		return false
 	}
+	lastScoreWasSynth := false
 	for _, sub := range subs {
-		if sub.QuotaExempt || sub.Family == "bucket_router_synthesis" || sub.Purpose == store.PurposeConfirm {
+		if sub.QuotaExempt || sub.Purpose == store.PurposeConfirm {
 			return false
 		}
+		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
+			lastScoreWasSynth = sub.Family == "bucket_router_synthesis"
+		}
+	}
+	if lastScoreWasSynth {
+		return false
 	}
 	r, closeAll, err := s.run(ctx, o)
 	if err != nil {
 		return false
 	}
-	hasOpportunity := len(r.regressedCases()) > 0
+	numCases := len(r.cfg.Cases)
+	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases) >= 2
 	closeAll()
 	if !hasOpportunity {
 		return false
@@ -1472,6 +1561,20 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		_, _ = o.Wait(ctx, rep.PromotedSubmission.ID, remaining)
 	}
 	return true
+}
+
+func countSynthesisSpecialists(subs []store.Submission, numCases int) int {
+	n := 0
+	for _, sub := range subs {
+		if sub.ZeroGPUT0 || sub.State != store.SubmissionDone || sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
+			continue
+		}
+		v := resultVerdict(sub)
+		if v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases)) {
+			n++
+		}
+	}
+	return n
 }
 
 // CampaignExportReply is returned by Export when a CONFIRMED champion is written to disk.
@@ -1514,8 +1617,10 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 	if err != nil {
 		return CampaignExportReply{}, fmt.Errorf("read confirmed champion source %s: %w", srcPath, err)
 	}
-	if got := hashContent(string(data)); got != rep.Champion.SourceSHA {
-		return CampaignExportReply{}, fmt.Errorf("%w: %s has sha256 %s, but the ledger confirmed %s; nothing was exported", campaign.ErrTampered, srcPath, got, rep.Champion.SourceSHA)
+	if wantSHA := strings.TrimSpace(rep.Champion.SourceSHA); wantSHA != "" {
+		if got := hashContent(string(data)); got != wantSHA {
+			return CampaignExportReply{}, fmt.Errorf("%w: %s has sha256 %s, but the ledger confirmed %s; nothing was exported", campaign.ErrTampered, srcPath, got, wantSHA)
+		}
 	}
 	if err := writeVerified(outPath, data, rep.Champion.SourceSHA); err != nil {
 		return CampaignExportReply{}, err

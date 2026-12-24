@@ -28,7 +28,7 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 	}
 	dir := filepath.Dir(abs)
 	files, missing = CommandFiles(dir,
-		spec.CompileCmd, spec.ReferenceCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
+		spec.CompileCmd, spec.ReferenceCmd, spec.ReferenceMultiCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
 		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
 		spec.InspectCmd)
 	files = append(files, abs)

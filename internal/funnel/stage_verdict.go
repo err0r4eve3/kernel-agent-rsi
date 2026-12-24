@@ -56,9 +56,11 @@ func (s *screenRun) judge() (Aggregate, error) {
 	// remain INCONCLUSIVE/NOISY so a single lucky shape cannot promote before majority convergence.
 	majorityUncertainMulti := s.fastPathHuge && len(cfg.Cases) >= 6 && len(vres.Verdicts) > 0 && nUncertain*2 >= len(vres.Verdicts)
 	canSalvage := !agg.HasBad && !agg.HasRegression && agg.GainPct > -0.5 && (!agg.Pass() || majorityUncertainMulti)
-	shouldTopUp := canSalvage && s.effectiveProcs < 8 && nUncertain > 0 &&
+	confirmMinorityNoiseSalvage := cfg.Confirmation && canSalvage && agg.HasGain && agg.GainPct > 2.0 &&
+		(agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE") && nUncertain > 0 && nUncertain <= max(2, len(cfg.Cases)/4) && s.effectiveProcs < 12
+	shouldTopUp := confirmMinorityNoiseSalvage || (canSalvage && s.effectiveProcs < 8 && nUncertain > 0 &&
 		((s.fastPathHuge && (majorityUncertainMulti || agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE" || agg.WorstVerdict == "NOISY")) ||
-			(agg.HasGain && agg.GainPct > 0 && (agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE")))
+			(agg.HasGain && agg.GainPct > 0 && (agg.HasNoisy || agg.WorstVerdict == "INCONCLUSIVE"))))
 	if shouldTopUp {
 		vres, agg, err = s.topUpT2(opts, vres, agg)
 		if err != nil {
@@ -111,13 +113,17 @@ func uncertainTopUpCases(allCases []int, verdicts []verify.VerdictResult) []int 
 	return subset
 }
 
-// topUpT2 runs extra pairs up to max(PairedProcs, 8) selectively on undecided cases.
+// topUpT2 runs extra pairs up to max(PairedProcs, 8) (or +4 pairs up to 12 for confirmation
+// minority-noise salvage) selectively on undecided cases.
 func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate) (verify.VerdictResponse, Aggregate, error) {
 	cfg, rep := &s.cfg, &s.rep
 	effectiveProcs := s.effectiveProcs
 	targetProcs := cfg.PairedProcs
 	if targetProcs < 8 {
 		targetProcs = 8
+	}
+	if cfg.Confirmation && targetProcs <= effectiveProcs && effectiveProcs < 12 {
+		targetProcs = min(12, effectiveProcs+4)
 	}
 	if targetProcs <= effectiveProcs {
 		return vres, agg, nil

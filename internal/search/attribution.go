@@ -271,8 +271,63 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 		}
 	}
 	outDir := r.outDir
+	ctrlPath := r.cfg.ControlPath
+	cases := slices.Clone(r.cfg.Cases)
 	arch := r.cfg.ArchSpec
 	r.mu.Unlock()
+
+	if arch != nil && arch.CopyBandwidthGBPS != nil && *arch.CopyBandwidthGBPS > 0 {
+		bw := *arch.CopyBandwidthGBPS
+		peakGFLOPS := 0.0
+		if arch.PeakGFLOPS != nil && *arch.PeakGFLOPS > 0 {
+			peakGFLOPS = *arch.PeakGFLOPS
+		}
+		// 1. Prefer operator roofline.json (exact semantic Q_read + Q_write bytes AND W_flops) when present.
+		if ctrlPath != "" {
+			if rb, rerr := os.ReadFile(filepath.Join(filepath.Dir(ctrlPath), "roofline.json")); rerr == nil {
+				var roof struct {
+					Shapes map[string]struct {
+						ReadBytes  float64         `json:"semantic_Q_read_bytes"`
+						WriteBytes float64         `json:"semantic_Q_write_bytes"`
+						Flops      json.RawMessage `json:"semantic_W_flops"`
+					} `json:"shapes"`
+				}
+				if json.Unmarshal(rb, &roof) == nil && len(roof.Shapes) > 0 {
+					sids := make([]string, 0, len(roof.Shapes))
+					for k := range roof.Shapes {
+						sids = append(sids, k)
+					}
+					slices.SortFunc(sids, func(a, b string) int {
+						ai, aerr := strconv.Atoi(a)
+						bi, berr := strconv.Atoi(b)
+						if aerr == nil && berr == nil {
+							return ai - bi
+						}
+						return strings.Compare(a, b)
+					})
+					for idx, cid := range cases {
+						if out[cid] > 0 || idx >= len(sids) {
+							continue
+						}
+						sh := roof.Shapes[sids[idx]]
+						nbytes := sh.ReadBytes + sh.WriteBytes
+						flops := sumRooflineFlops(sh.Flops)
+						tMemUs := 0.0
+						if nbytes > 0 {
+							tMemUs = nbytes / (bw * 1e3)
+						}
+						tCmpUs := 0.0
+						if flops > 0 && peakGFLOPS > 0 {
+							tCmpUs = flops / (peakGFLOPS * 1e3)
+						}
+						if floor := math.Max(tMemUs, tCmpUs); floor > 0 {
+							out[cid] = floor
+						}
+					}
+				}
+			}
+		}
+	}
 
 	if arch != nil && arch.CopyBandwidthGBPS != nil && *arch.CopyBandwidthGBPS > 0 && outDir != "" {
 		bw := *arch.CopyBandwidthGBPS
@@ -286,10 +341,13 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 			}
 			var wl struct {
 				Cases []struct {
-					Case    int `json:"case"`
+					Case    int            `json:"case"`
+					Axes    map[string]any `json:"axes"`
 					Tensors []struct {
-						DType string `json:"dtype"`
-						NumEl int64  `json:"numel"`
+						Name  string  `json:"name"`
+						Shape []int64 `json:"shape"`
+						DType string  `json:"dtype"`
+						NumEl int64   `json:"numel"`
 					} `json:"tensors"`
 				} `json:"cases"`
 			}
@@ -300,11 +358,20 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 				if out[wc.Case] > 0 {
 					continue
 				}
+				attendedTokens := attendedKVTokensFromAxes(wc.Axes)
 				var readBytes int64
 				for _, t := range wc.Tensors {
-					if t.NumEl > 0 {
-						readBytes += t.NumEl * workloadDTypeBytes(t.DType)
+					if t.NumEl <= 0 {
+						continue
 					}
+					effEl := t.NumEl
+					if attendedTokens > 0 && strings.Contains(strings.ToLower(t.Name), "cache") && len(t.Shape) >= 2 && t.Shape[0] > 0 {
+						headDim := t.Shape[len(t.Shape)-1]
+						if headDim > 0 && attendedTokens*headDim < effEl {
+							effEl = attendedTokens * headDim
+						}
+					}
+					readBytes += effEl * workloadDTypeBytes(t.DType)
 				}
 				if readBytes > 0 {
 					// Minimum read traffic / peak DRAM bandwidth gives a strict physical lower bound in us.
@@ -315,6 +382,55 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 		}
 	}
 	return out
+}
+
+func sumRooflineFlops(raw json.RawMessage) float64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var f float64
+	if json.Unmarshal(raw, &f) == nil {
+		return f
+	}
+	var m map[string]float64
+	if json.Unmarshal(raw, &m) == nil {
+		var s float64
+		for _, v := range m {
+			s += v
+		}
+		return s
+	}
+	return 0
+}
+
+func attendedKVTokensFromAxes(axes map[string]any) int64 {
+	if len(axes) == 0 {
+		return 0
+	}
+	asInt := func(k string) int64 {
+		v, ok := axes[k]
+		if !ok {
+			return 0
+		}
+		switch x := v.(type) {
+		case float64:
+			return int64(x)
+		case int64:
+			return x
+		case int:
+			return int64(x)
+		default:
+			return 0
+		}
+	}
+	ps := max(int64(1), asInt("page_size"))
+	if nkv := asInt("num_kv_indices"); nkv > 0 {
+		return nkv * ps
+	}
+	if nt, tk := asInt("num_tokens"), asInt("topk"); nt > 0 && tk > 0 {
+		return nt * tk
+	}
+	return 0
 }
 
 func workloadDTypeBytes(dt string) int64 {

@@ -145,6 +145,12 @@ class TestOfficialAdapterM2(unittest.TestCase):
         alias_err = adapter.check_raw_outputs_integrity((x[2:6],), {"x": x})
         self.assertIsNotNone(alias_err)
         self.assertIn("storage_overlap:", alias_err)
+        # Reference-gated zero-copy slice (e.g. out[2] V pass-through in fused_qkv_rope):
+        # permitted ONLY on indices where reference.py itself returns an input view.
+        q_new, k_new = torch.randn(2, 4), torch.randn(2, 4)
+        self.assertEqual(adapter.detect_overlapping_output_indices((q_new, k_new, x[4:8]), {"x": x}), {2})
+        self.assertIsNone(adapter.check_raw_outputs_integrity((q_new, k_new, x[4:8]), {"x": x}, allowed_alias_indices={2}))
+        self.assertIsNotNone(adapter.check_raw_outputs_integrity((x[0:4], k_new, x[4:8]), {"x": x}, allowed_alias_indices={2}))
         stride_err = adapter.check_raw_outputs_integrity((x.t(),), {}, [{"output_index": 0, "layout": "contiguous"}])
         self.assertIsNotNone(stride_err)
         self.assertIn("output_layout:", stride_err)

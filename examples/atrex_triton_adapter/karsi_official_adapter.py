@@ -322,8 +322,8 @@ def compare_tensors(name, got, want, atol, rtol):
     return None
 
 
-def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=()):
-    """Check storage-span disjointness and declared stride layouts on raw outputs BEFORE ``.clone()``."""
+def detect_overlapping_output_indices(raw_outs, readonly_inputs) -> set[int]:
+    """Return output tuple indices whose untyped_storage overlaps any read-only input tensor."""
     import torch
 
     in_spans = []
@@ -332,6 +332,7 @@ def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=()):
             st = v.untyped_storage()
             if st.nbytes() > 0 and st.data_ptr() > 0:
                 in_spans.append((int(st.data_ptr()), int(st.data_ptr()) + int(st.nbytes())))
+    overlapped = set()
     for idx, t in enumerate(raw_outs):
         if not torch.is_tensor(t):
             continue
@@ -340,7 +341,23 @@ def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=()):
         if c1 > c0 and c0 > 0:
             for f0, f1 in in_spans:
                 if f0 < c1 and c0 < f1:
-                    return f"storage_overlap: out[{idx}] shares underlying storage buffer with input"
+                    overlapped.add(idx)
+                    break
+    return overlapped
+
+
+def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=(), allowed_alias_indices=()):
+    """Check storage-span disjointness and declared stride layouts on raw outputs BEFORE ``.clone()``.
+
+    ``allowed_alias_indices`` contains output indices where ``reference.py`` itself returns a zero-copy
+    view of an untouched input tensor (e.g. pass-through V in decode QKV+RoPE when ``qkv_bias is None``).
+    """
+    import torch
+
+    allowed = set(allowed_alias_indices or ())
+    for idx in sorted(detect_overlapping_output_indices(raw_outs, readonly_inputs)):
+        if idx not in allowed:
+            return f"storage_overlap: out[{idx}] shares underlying storage buffer with input"
     for idx, req in enumerate(output_layouts or ()):
         out_idx = int(req.get("output_index", idx)) if isinstance(req, dict) else idx
         layout = str(req.get("layout", "contiguous")) if isinstance(req, dict) else str(req)
@@ -604,11 +621,12 @@ def run_corner_checks(prob: dict, mod, device: str = "cuda") -> tuple[bool, str]
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["compile", "reference", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
+    ap.add_argument("action", choices=["compile", "reference", "reference-multi", "check", "check-multi", "bench", "bench-multi", "profile", "resident"])
     ap.add_argument("--problem-dir", required=True)
     ap.add_argument("--source")
     ap.add_argument("--case", type=int, default=1)
     ap.add_argument("--cases", default="")
+    ap.add_argument("--mode", default="public")
     ap.add_argument("--seed", type=int, default=20260101)
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--artifact", default="")
@@ -803,8 +821,24 @@ def main(argv=None):
             else:
                 rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
                 _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
-                rep_ref = prob["ref_cls"](**rep_init_kw).eval()
-                want_rep = [t.detach() for t in as_tuple(rep_ref(**rep_inputs))]
+                rep_disk_dir = os.path.join("/tmp", "karsi-off-ref-cache", os.path.basename(args.problem_dir))
+                rep_disk_path = os.path.join(rep_disk_dir, f"replay_case_{case}_seed_{rep_seed}.pt")
+                want_rep = None
+                if os.path.exists(rep_disk_path):
+                    try:
+                        want_rep = [t.to(DEVICE) for t in torch.load(rep_disk_path, map_location="cpu")]
+                    except Exception:
+                        want_rep = None
+                if want_rep is None:
+                    rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+                    want_rep = [t.detach().clone() for t in as_tuple(rep_ref(**rep_inputs))]
+                    try:
+                        os.makedirs(rep_disk_dir, exist_ok=True)
+                        tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
+                        torch.save([t.cpu() for t in want_rep], tmp_p)
+                        os.replace(tmp_p, rep_disk_path)
+                    except Exception:
+                        pass
             got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
             _SYNC()
             if len(got_rep) != len(want_rep):
@@ -836,19 +870,73 @@ def main(argv=None):
             json.dump(doc, f, sort_keys=True)
         sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()} meta={meta}\n")
 
+    _ref_alias_cache = {}
+
+    def get_ref_allowed_aliases(prob, case: int, init_kw: dict, sample_inputs: dict) -> frozenset[int]:
+        key = (case, tuple(sorted((k, v is not None) for k, v in sample_inputs.items())))
+        cached = _ref_alias_cache.get(key)
+        if cached is not None:
+            return cached
+        ref_m = prob["ref_cls"](**init_kw).eval()
+        with torch.no_grad():
+            ref_raw = as_tuple(ref_m(**sample_inputs))
+            _SYNC()
+            allowed = frozenset(detect_overlapping_output_indices(ref_raw, sample_inputs))
+            del ref_raw
+        _ref_alias_cache[key] = allowed
+        return allowed
+
     def cmd_reference(prob):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, args.case, args.seed)
         ref_m = prob["ref_cls"](**init_kw).eval()
         try:
             with torch.no_grad():
-                outs_a = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_a))]
-                outs_b = [t.detach().cpu() for t in as_tuple(ref_m(**inputs_b))]
+                raw_a = as_tuple(ref_m(**inputs_a))
+                allowed_a = sorted(detect_overlapping_output_indices(raw_a, inputs_a))
+                outs_a = [t.detach().cpu() for t in raw_a]
+                del raw_a
+                raw_b = as_tuple(ref_m(**inputs_b))
+                allowed_b = sorted(detect_overlapping_output_indices(raw_b, inputs_b))
+                outs_b = [t.detach().cpu() for t in raw_b]
+                del raw_b
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exc(exc, "reference")
             if is_oom:
                 die(oom_msg)
             raise
-        torch.save({"A": outs_a, "B": outs_b}, args.out)
+        torch.save({"A": outs_a, "B": outs_b, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}, args.out)
+
+    def cmd_reference_multi(prob):
+        cases = case_list()
+        if not args.ref_dir:
+            die("--ref-dir is required for reference-multi", 2)
+        os.makedirs(args.ref_dir, exist_ok=True)
+        for case in cases:
+            c_seed = args.seed + case
+            out_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{c_seed}.bin")
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                continue
+            _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, c_seed)
+            ref_m = prob["ref_cls"](**init_kw).eval()
+            try:
+                with torch.no_grad():
+                    raw_a = as_tuple(ref_m(**inputs_a))
+                    allowed_a = sorted(detect_overlapping_output_indices(raw_a, inputs_a))
+                    outs_a = [t.detach().cpu() for t in raw_a]
+                    del raw_a
+                    raw_b = as_tuple(ref_m(**inputs_b))
+                    allowed_b = sorted(detect_overlapping_output_indices(raw_b, inputs_b))
+                    outs_b = [t.detach().cpu() for t in raw_b]
+                    del raw_b
+            except Exception as exc:
+                is_oom, _, oom_msg = classify_oom_exc(exc, "reference")
+                if is_oom:
+                    die(oom_msg)
+                raise
+            tmp_path = f"{out_path}.{os.getpid()}.tmp"
+            torch.save({"A": outs_a, "B": outs_b, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}, tmp_path)
+            os.replace(tmp_path, out_path)
+            del inputs_a, inputs_b
 
     def _check_one(prob, mod, case, seed, ref, oracle_path):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
@@ -856,18 +944,24 @@ def main(argv=None):
         saved_a = {k: checksum(v) for k, v in inputs_a.items() if torch.is_tensor(v)}
         saved_b = {k: checksum(v) for k, v in inputs_b.items() if torch.is_tensor(v)}
         out_layouts = prob.get("meta", {}).get("output_layouts") or ()
+        allowed_a = ref.get("allowed_alias_a")
+        if allowed_a is None:
+            allowed_a = get_ref_allowed_aliases(prob, case, init_kw, inputs_a)
+        allowed_b = ref.get("allowed_alias_b")
+        if allowed_b is None:
+            allowed_b = get_ref_allowed_aliases(prob, case, init_kw, inputs_b)
         errors = []
         with torch.no_grad():
             raw_a = as_tuple(fn(**inputs_a))
             _SYNC()
-            integ_a = check_raw_outputs_integrity(raw_a, inputs_a, out_layouts)
+            integ_a = check_raw_outputs_integrity(raw_a, inputs_a, out_layouts, allowed_a)
             if integ_a:
                 errors.append(f"case{case}[A]: {integ_a}")
             outs_a = [t.clone() for t in raw_a]
             del raw_a
             raw_b = as_tuple(fn(**inputs_b))
             _SYNC()
-            integ_b = check_raw_outputs_integrity(raw_b, inputs_b, out_layouts)
+            integ_b = check_raw_outputs_integrity(raw_b, inputs_b, out_layouts, allowed_b)
             if integ_b:
                 errors.append(f"case{case}[B]: {integ_b}")
             outs_b = [t.clone() for t in raw_b]
@@ -1017,13 +1111,17 @@ def main(argv=None):
         return h.hexdigest()
 
     def cmd_resident(prob):
+        import collections
         import contextlib
         import traceback
 
         real_stdout = sys.stdout
         data_cache = {}
         ref_cache = {}
-        replay_cache = {}
+        replay_cache = collections.OrderedDict()
+        replay_bytes = [0]
+        warm_cache = collections.OrderedDict()
+        warm_bytes = [0]
         mod_cache = {}
         corner_cache = {}
         res_cache = ResidentCaseCache()
@@ -1033,21 +1131,71 @@ def main(argv=None):
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
 
+        max_replay_bytes = int(os.environ.get("KARSI_RESIDENT_REPLAY_MAX_MB", "3072")) * 1024 * 1024
+        max_warm_bytes = int(os.environ.get("KARSI_RESIDENT_WARM_MAX_MB", "2048")) * 1024 * 1024
+
+        def _tensors_nbytes(obj) -> int:
+            if torch.is_tensor(obj):
+                return int(obj.numel() * obj.element_size())
+            if isinstance(obj, dict):
+                return sum(_tensors_nbytes(v) for v in obj.values())
+            if isinstance(obj, (list, tuple)):
+                return sum(_tensors_nbytes(v) for v in obj)
+            return 0
+
+        def get_warm_case(case, seed):
+            wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
+            w_seed = seed + wup_offset
+            key = (case, w_seed)
+            if key in warm_cache:
+                warm_cache.move_to_end(key)
+                return warm_cache[key]
+            _, _, inputs_warm, _ = build_inputs(prob, case, w_seed)
+            entry_bytes = _tensors_nbytes(inputs_warm)
+            while len(warm_cache) >= 1 and (warm_bytes[0] + entry_bytes > max_warm_bytes):
+                _, (_, old_chk, old_b) = warm_cache.popitem(last=False)
+                warm_bytes[0] = max(0, warm_bytes[0] - old_b)
+            chk = {k: checksum(v) for k, v in inputs_warm.items() if torch.is_tensor(v)}
+            warm_cache[key] = (inputs_warm, chk, entry_bytes)
+            warm_bytes[0] += entry_bytes
+            return warm_cache[key]
+
         def get_replay_case(case, seed):
             rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
             key = (case, rep_seed)
-            if key not in replay_cache:
-                _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+            if key in replay_cache:
+                replay_cache.move_to_end(key)
+                rep_in, want_rep, rep_chk, _ = replay_cache[key]
+                return rep_in, want_rep, rep_chk
+            _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+            rep_disk_path = os.path.join(ref_disk_dir, f"replay_case_{case}_seed_{rep_seed}.pt")
+            want_rep = None
+            if os.path.exists(rep_disk_path):
+                try:
+                    want_rep = [t.to(DEVICE) for t in torch.load(rep_disk_path, map_location="cpu")]
+                except Exception:
+                    want_rep = None
+            if want_rep is None:
                 rep_ref = prob["ref_cls"](**rep_init_kw).eval()
                 with torch.no_grad():
                     want_rep = [t.detach().clone() for t in as_tuple(rep_ref(**rep_inputs))]
                     _SYNC()
-                # Bound replay GPU memory to 24 entries so 37-shape huge operators never OOM 24GB VRAM.
-                if len(replay_cache) >= 24:
-                    oldest = next(iter(replay_cache))
-                    del replay_cache[oldest]
-                replay_cache[key] = (rep_inputs, want_rep, {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)})
-            return replay_cache[key]
+                try:
+                    tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
+                    torch.save([t.cpu() for t in want_rep], tmp_p)
+                    os.replace(tmp_p, rep_disk_path)
+                except Exception:
+                    pass
+            entry_bytes = _tensors_nbytes(rep_inputs) + _tensors_nbytes(want_rep)
+            # Byte-bounded LRU cache (default 3 GiB) so multi-shape operators (e.g. 37-shape silu_and_mul)
+            # get 100% cache hit rate across ABBA pairs without cyclic FIFO thrashing or 24 GiB VRAM OOM.
+            while len(replay_cache) >= 1 and (replay_bytes[0] + entry_bytes > max_replay_bytes):
+                _, (_, _, _, old_b) = replay_cache.popitem(last=False)
+                replay_bytes[0] = max(0, replay_bytes[0] - old_b)
+            rep_chk = {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)}
+            replay_cache[key] = (rep_inputs, want_rep, rep_chk, entry_bytes)
+            replay_bytes[0] += entry_bytes
+            return rep_inputs, want_rep, rep_chk
 
         def get_case(case, seed):
             key = (case, seed)
@@ -1064,9 +1212,15 @@ def main(argv=None):
                 _, init_kw, ia, ib = data_cache[key]
                 ref_m = prob["ref_cls"](**init_kw).eval()
                 with torch.no_grad():
-                    oa = [t.detach().cpu() for t in as_tuple(ref_m(**ia))]
-                    ob = [t.detach().cpu() for t in as_tuple(ref_m(**ib))]
-                ref_cache[key] = {"A": oa, "B": ob}
+                    raw_a = as_tuple(ref_m(**ia))
+                    allowed_a = sorted(detect_overlapping_output_indices(raw_a, ia))
+                    oa = [t.detach().cpu() for t in raw_a]
+                    del raw_a
+                    raw_b = as_tuple(ref_m(**ib))
+                    allowed_b = sorted(detect_overlapping_output_indices(raw_b, ib))
+                    ob = [t.detach().cpu() for t in raw_b]
+                    del raw_b
+                ref_cache[key] = {"A": oa, "B": ob, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}
                 try:
                     torch.save(ref_cache[key], ref_path)
                 except Exception:
@@ -1172,20 +1326,26 @@ def main(argv=None):
                     sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
                     sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
                     out_layouts = prob.get("meta", {}).get("output_layouts") or ()
+                    allowed_a = ref.get("allowed_alias_a")
+                    if allowed_a is None:
+                        allowed_a = get_ref_allowed_aliases(prob, case, init_kw, ia)
+                    allowed_b = ref.get("allowed_alias_b")
+                    if allowed_b is None:
+                        allowed_b = get_ref_allowed_aliases(prob, case, init_kw, ib)
                     errors = []
                     try:
                         fn = make_runner(mod, init_kw)
                         with torch.no_grad():
                             raw_a = as_tuple(fn(**ia))
                             _SYNC()
-                            integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts)
+                            integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts, allowed_a)
                             if integ_a:
                                 errors.append(f"case{case}[A]: {integ_a}")
                             oa = [t.clone() for t in raw_a]
                             del raw_a
                             raw_b = as_tuple(fn(**ib))
                             _SYNC()
-                            integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts)
+                            integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts, allowed_b)
                             if integ_b:
                                 errors.append(f"case{case}[B]: {integ_b}")
                             ob = [t.clone() for t in raw_b]
@@ -1272,18 +1432,27 @@ def main(argv=None):
                     flush_buf[0] = torch.empty(need, dtype=torch.float32, device=DEVICE)
                     flush_buf[1] = need
                 rep_in, rep_want, rep_chk = get_replay_case(case, seed)
+                warm_in, warm_chk, warm_b = get_warm_case(case, seed)
                 times, rep_errs, wall_med = _bench_one(
                     prob, mod, case, seed, samples, flush_buf[0], timing_mode,
-                    cached_io=case_io, cached_replay=(rep_in, rep_want),
+                    cached_io=case_io, cached_replay=(rep_in, rep_want), cached_warm=warm_in,
                 )
                 mut_after = (
                     [k for k in saved_sa if checksum(ia[k]) != saved_sa[k]]
                     + [k for k in saved_sb if checksum(ib[k]) != saved_sb[k]]
                     + [k for k in rep_chk if checksum(rep_in[k]) != rep_chk[k]]
+                    + [k for k in warm_chk if checksum(warm_in[k]) != warm_chk[k]]
                 )
                 if mut_after:
                     # Evict poisoned cached inputs immediately so subsequent slots rebuild clean tensors.
                     rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+                    wup_off = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
+                    old_rep = replay_cache.pop((case, seed + rep_off), None)
+                    if old_rep is not None:
+                        replay_bytes[0] = max(0, replay_bytes[0] - old_rep[3])
+                    old_warm = warm_cache.pop((case, seed + wup_off), None)
+                    if old_warm is not None:
+                        warm_bytes[0] = max(0, warm_bytes[0] - warm_b)
                     res_cache.evict_on_mutation(src_sha, case, seed, data_cache, replay_cache, rep_off)
                     rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(mut_after))}")
                 sig = fast_native_signature(cache_dir, src_sha, res_cache.file_hashes)
@@ -1335,9 +1504,38 @@ def main(argv=None):
                 elif req.get("cases"):
                     base_seed = int(req.get("seed") or args.seed)
                     results = {}
+                    check_fails = 0
+                    abort_template = None
                     for c in req["cases"]:
                         cid = int(c)
-                        results[str(cid)] = handle_case(req, cid, base_seed + cid)
+                        if abort_template is not None:
+                            results[str(cid)] = dict(abort_template)
+                            continue
+                        r_one = handle_case(req, cid, base_seed + cid)
+                        results[str(cid)] = r_one
+                        if not r_one.get("correct", False):
+                            try:
+                                _SYNC()
+                            except Exception:
+                                pass
+                            st = str(r_one.get("error_stage") or "")
+                            check_fails += 1
+                            if st in ("compile", "corner_check", "candidate_oom") or check_fails >= 2:
+                                abort_template = {
+                                    "source_sha256": r_one.get("source_sha256", ""),
+                                    "correct": False,
+                                    "compile_ok": r_one.get("compile_ok", False),
+                                    "error_stage": st or "check",
+                                    "cache_dir": r_one.get("cache_dir", ""),
+                                }
+                                if "corner_checks_passed" in r_one:
+                                    abort_template["corner_checks_passed"] = r_one["corner_checks_passed"]
+                                if r_one.get("corner_error"):
+                                    abort_template["corner_error"] = r_one["corner_error"]
+                                if r_one.get("compile_stderr"):
+                                    abort_template["compile_stderr"] = f"skipped after case {cid} {st} failure: " + str(r_one["compile_stderr"])[:1200]
+                                if r_one.get("check_stderr"):
+                                    abort_template["check_stderr"] = f"skipped after case {cid} {st} failure: " + str(r_one["check_stderr"])[:1200]
                     resp = {"id": req_id, "ok": True, "results": results}
                 else:
                     cid = int(req.get("case") or 1)
@@ -1352,6 +1550,7 @@ def main(argv=None):
     {
         "compile": cmd_compile,
         "reference": cmd_reference,
+        "reference-multi": cmd_reference_multi,
         "check": cmd_check,
         "check-multi": cmd_check_multi,
         "bench": cmd_bench,

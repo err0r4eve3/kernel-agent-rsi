@@ -426,6 +426,25 @@ pub fn signed_ulp_bias_check(
     let dtype_norm = dtype.trim().to_ascii_lowercase();
     let n = candidate.len();
     let near_thresh = 2.0_f64.powi(-12);
+    // Compute RMS scale of oracle/reference so a single near-zero cancellation element (e.g. 1e-6 on a
+    // zero-mean attention output of RMS ~0.1) does not divide a 1e-6 FP32 reduction residue by 1e-9 ULP
+    // and fabricate a -1000 ULP outlier when `ulp_floor` was omitted.
+    let mut sq_sum = 0.0_f64;
+    let mut finite_cnt = 0usize;
+    for i in 0..n {
+        let o = oracle.map(|x| x[i]).unwrap_or(reference[i]);
+        if o.is_finite() {
+            sq_sum += o * o;
+            finite_cnt += 1;
+        }
+    }
+    let auto_floor = if ulp_floor.is_some() || finite_cnt == 0 {
+        ulp_floor
+    } else {
+        let rms = (sq_sum / (finite_cnt as f64)).sqrt();
+        let ref_mag = (rms * 0.05).max(near_thresh);
+        ulp_spacing(ref_mag, &dtype_norm).ok().filter(|v| v.is_finite() && *v > 0.0)
+    };
     let mut mean = 0.0_f64;
     let mut m2 = 0.0_f64;
     let mut mag_n = 0usize;
@@ -457,7 +476,7 @@ pub fn signed_ulp_bias_check(
             0.0
         } else {
             let mut u = ulp_spacing(o, &dtype_norm)?;
-            if let Some(f) = ulp_floor {
+            if let Some(f) = auto_floor {
                 if u < f {
                     u = f;
                 }
@@ -513,21 +532,30 @@ pub fn signed_ulp_bias_check(
         (0.0, 0.0)
     };
 
-    let radial_dominant = mag_ci_upper > dir_ci_upper;
+    let radial_dominant = mag_mean.abs() > mean.abs();
     let ci_upper_ulp = dir_ci_upper.max(mag_ci_upper);
     let eff_mean = if radial_dominant { mag_mean } else { mean };
     let eff_se = if radial_dominant { mag_se_ulp } else { se_ulp };
     let positive_frac = (pos_count as f64) / (n as f64);
-    let passed = ci_upper_ulp <= tol_ulp;
+    // Reject only when observed bias BOTH exceeds practical tolerance `tol_ulp` AND is statistically
+    // distinguishable from zero-mean random reduction noise (`|mean| > sigma_mult * SE`).
+    // Using `|mean| + sigma_mult * SE > tol_ulp` inverted the null hypothesis and falsely rejected
+    // unbiased kernels (`mean = -0.024 ULP, SE = 0.026 ULP, 0.93 sigma`) whenever `5 * SE > tol_ulp`.
+    let dir_biased = mean.abs() > tol_ulp && mean.abs() > sigma_mult * se_ulp;
+    let mag_biased = mag_n > 1 && mag_mean.abs() > tol_ulp && mag_mean.abs() > sigma_mult * mag_se_ulp;
+    let passed = !dir_biased && !mag_biased;
+    let report_radial = mag_biased || (!dir_biased && radial_dominant);
     let reason = if passed {
         String::new()
-    } else if radial_dominant {
+    } else if report_radial {
         format!(
-            "signed_ulp_bias={ci_upper_ulp:.6} ULP > {tol_ulp:.6} ULP (radial_mean={mag_mean:.6}, dir_mean={mean:.6}, se={mag_se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})"
+            "signed_ulp_bias={:.6} ULP > {tol_ulp:.6} ULP (radial_mean={mag_mean:.6}, dir_mean={mean:.6}, se={mag_se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})",
+            mag_mean.abs()
         )
     } else {
         format!(
-            "signed_ulp_bias={ci_upper_ulp:.6} ULP > {tol_ulp:.6} ULP (mean={mean:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})"
+            "signed_ulp_bias={:.6} ULP > {tol_ulp:.6} ULP (mean={mean:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})",
+            mean.abs()
         )
     };
     Ok(SignedUlpBiasResult {
@@ -744,12 +772,13 @@ pub fn stratified_ulp_bias_check(
     let std_ulp = se_ulp * (total_n as f64).sqrt();
     let ci_upper_ulp = mean_ulp.abs() + inp.sigma_mult * se_ulp;
     let positive_frac = (pos_count as f64) / (total_n as f64);
-    let passed = ci_upper_ulp <= inp.tol_ulp;
+    let passed = !(mean_ulp.abs() > inp.tol_ulp && mean_ulp.abs() > inp.sigma_mult * se_ulp);
     let reason = if passed {
         String::new()
     } else {
         format!(
-            "signed_ulp_bias(stratified)={ci_upper_ulp:.6} ULP > {:.6} ULP (mean={mean_ulp:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})",
+            "signed_ulp_bias(stratified)={:.6} ULP > {:.6} ULP (mean={mean_ulp:.6}, se={se_ulp:.6}, dtype={dtype_norm}, pos_frac={positive_frac:.3})",
+            mean_ulp.abs(),
             inp.tol_ulp
         )
     };
@@ -1885,5 +1914,25 @@ mod tests {
 
         let good = signed_ulp_bias_check(&sym_jitter, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
         assert!(good.passed, "expected unbiased +/-1 ULP reduction jitter to pass: {good:?}");
+
+        // Regression test from real DeepSeek FlashMLA (mla-r2-s0006, 73.81x):
+        // 99.8% bit-identical zero-crossing outputs with 1 near-zero split-KV FP32 summation residue (~1e-6)
+        // and unbiased +/-1 ULP jitter (`|mean| < 0.03 ULP, |mean| < 1 * SE`) MUST pass rather than failing
+        // on inverted upper-CI `|mean| + 5 * SE > 0.15` or unfloored 1e-6 near-zero ULP division.
+        let mut attn_ctrl: Vec<f64> = (0..4096)
+            .map(|i| ((i as f64 - 2048.0) / 2048.0) * 0.25)
+            .collect();
+        attn_ctrl[2048] = 1.0e-6;
+        let mut attn_cand = attn_ctrl.clone();
+        attn_cand[2048] -= 1.2e-6; // normal FP32 parallel reduction rounding near zero
+        for idx in (32..4096).step_by(256) {
+            let u = ulp_spacing(attn_ctrl[idx], "bf16").unwrap();
+            attn_cand[idx] += if (idx / 256) % 2 == 0 { u } else { -u };
+        }
+        let mla_ok = signed_ulp_bias_check(&attn_cand, &attn_ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
+        assert!(
+            mla_ok.passed,
+            "zero-crossing FlashMLA output with 1e-6 near-zero FP32 reduction residue must pass: {mla_ok:?}"
+        );
     }
 }

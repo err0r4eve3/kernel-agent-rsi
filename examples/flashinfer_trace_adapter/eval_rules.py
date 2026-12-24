@@ -415,10 +415,29 @@ def bitwise_tensor_digest(t, exclude_first_dim_indices=None) -> str:
                 return hashlib.sha256(f"all_active:{tuple(c.shape)}:{c.dtype}".encode("utf-8")).hexdigest()
             idx_t = torch.tensor(keep, dtype=torch.long, device=c.device)
             c = c.index_select(0, idx_t).contiguous()
-    raw_u8 = c.reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+    flat_u8 = c.reshape(-1).view(torch.uint8)
+    nbytes = int(flat_u8.numel())
+    if c.is_cuda and nbytes > (4 << 20):
+        n_i64 = nbytes // 8
+        lanes = 4096
+        n_rows = n_i64 // lanes
+        body_i64 = flat_u8[: n_rows * lanes * 8].view(torch.int64).reshape(n_rows, lanes)
+        row_idx = torch.arange(1, n_rows + 1, device=c.device, dtype=torch.int64).unsqueeze(1)
+        mixed = body_i64 * (row_idx * 2685821657736338717 + 1)
+        lane_sum = mixed.sum(dim=0)
+        lane_xor = (body_i64 ^ (row_idx * (-7046029254386353131))).sum(dim=0)
+        tail_bytes = flat_u8[n_rows * lanes * 8 :].cpu().numpy()
+        h = hashlib.sha256()
+        h.update(f"gpu64:{tuple(t.shape)}:{t.dtype}:{nbytes}:".encode("utf-8"))
+        h.update(lane_sum.view(torch.uint8).cpu().numpy())
+        h.update(lane_xor.view(torch.uint8).cpu().numpy())
+        if tail_bytes.size > 0:
+            h.update(tail_bytes)
+        return h.hexdigest()
+    raw_np = flat_u8.cpu().numpy()
     h = hashlib.sha256()
     h.update(f"{tuple(t.shape)}:{t.dtype}:".encode("utf-8"))
-    h.update(raw_u8)
+    h.update(raw_np)
     return h.hexdigest()
 
 

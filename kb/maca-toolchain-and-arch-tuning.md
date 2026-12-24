@@ -15,10 +15,12 @@ tags: [maca, mxcc, xcore1000, xcore1500, fp8, w8a8, w4a8, triton, mcprofiler, mc
   - Check all 4 read-only signals before timing: `misc --show-op-mode` (`0=Normal`, reject `1=Maintenance`), `--show-unavailable-reason`, `--show-process` (zero foreign PIDs), `sgpu --show-mode`, and `vm --show-vf`.
   - Never pass `-o` CSV to `--show-process` (`-o` only supports a 9-query whitelist). Never auto-run experimental `--kill-all-process` or mutate DPM/power limits.
 - **Inline PTX & MACA intrinsics**: NVIDIA inline PTX does not execute on MACA. Translate PTX via `cu-bridge` `tools_src/ptx2cpp` guarded by `#ifdef USE_MACA`, and use MACA builtins such as `__builtin_mxc_arrive_bsmcnt(0)` for shared-memory barrier transaction arrival counting.
-- **Mandatory runtime & Triton env vars**:
-  - Always set `MACA_SMALL_PAGESIZE_ENABLE=1` and `MACA_DEVICE_ORDER=PCI_BUS_ID` (avoids default `FASTEST_FIRST` multi-GPU rank drift).
-  - For Triton kernels on MACA, enable `TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1` and `TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1`.
+- **Runtime, page-table & Triton env vars**:
+  - Always set `MACA_DEVICE_ORDER=PCI_BUS_ID` (avoids default `FASTEST_FIRST` multi-GPU rank drift).
+  - Do **not** blindly set `MACA_SMALL_PAGESIZE_ENABLE=1` globally: on large-working-set (`>= 64 MiB`) dense GEMM or `1 GiB` D2D buffers, forcing 4 KB GPU page tables triggers cross-process TLB/page-coloring latency plateaus (or `SIGSEGV` on large allocations). Reserve `MACA_SMALL_PAGESIZE_ENABLE=1` strictly for fragmented small-allocation decode tests after paired A/B verification.
+  - For Triton kernels on MACA, enable `TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1` and `TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1`, and size tile configs for `wave64` (`warp_size=64`) rather than reusing `wave32` small tiles.
   - Test `MACA_GRAPH_LAUNCH_MODE=1` with accuracy re-verification for launch-bound kernels.
+  - When testing with offline/synthetic FP8 checkpoint fixtures, assert full-rank non-constant weights (`std(W) > 0`); constant rank-1 dummy weights (`W ≡ c`) collapse row outputs to zero-mean scalar walks (`cosine == 1.0`) and cause catastrophic cancellation false failures on row-wise relative-L2 gates.
 - **Two-stage profiling & host/container hygiene**:
   - Run `mcTracer --ip 127.0.0.1` (required inside containers to avoid RPC timeouts) first to separate host launch gaps from device kernel execution, then run `mcProfiler perf_exec` from its install directory CWD so relative `config/` resolves.
   - Never enable `--single-pass` by default (C500 can report invalid derived duty percentages >100%) and validate duty metrics within `[0, 100]`.

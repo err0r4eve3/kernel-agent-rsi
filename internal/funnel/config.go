@@ -103,6 +103,31 @@ type ScreenConfig struct {
 	ResultCacheFile string
 }
 
+const (
+	minAdaptiveFlushBytes     int64 = 8 << 20
+	defaultFallbackFlushBytes int64 = 256 << 20
+)
+
+// RecommendedFlushBytes sizes software cold-flush buffers to 4× the probed L2 cache capacity,
+// clamped to [8 MiB, 256 MiB], or falls back to 256 MiB when L2 capacity is unknown.
+func RecommendedFlushBytes(arch *verify.ArchSpec) int64 {
+	if arch == nil || arch.L2CacheBytes == nil || *arch.L2CacheBytes == 0 {
+		return defaultFallbackFlushBytes
+	}
+	l2 := *arch.L2CacheBytes
+	if l2 > uint64(defaultFallbackFlushBytes/4) {
+		return defaultFallbackFlushBytes
+	}
+	scaled := int64(l2) * 4
+	if scaled < minAdaptiveFlushBytes {
+		return minAdaptiveFlushBytes
+	}
+	if scaled > defaultFallbackFlushBytes {
+		return defaultFallbackFlushBytes
+	}
+	return scaled
+}
+
 // withDefaults fills zero-valued knobs; OutputDir is created on demand.
 func (cfg *ScreenConfig) withDefaults() error {
 	if err := CheckPromotionRule(cfg.PromotionRule); err != nil {
@@ -130,7 +155,7 @@ func (cfg *ScreenConfig) withDefaults() error {
 		cfg.TimingMode = "cold"
 	}
 	if cfg.FlushBytes <= 0 {
-		cfg.FlushBytes = 256 << 20
+		cfg.FlushBytes = RecommendedFlushBytes(cfg.ArchSpec)
 	}
 	if cfg.Monitor == "" {
 		cfg.Monitor = "noop"

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
@@ -58,6 +60,7 @@ type CampaignSweepReply struct {
 	Buckets            []BucketPerf           `json:"buckets,omitempty"`
 	KnobsDiscovered    []patch.DiscoveredKnob `json:"knobs_discovered,omitempty"`
 	TrialsEvaluated    int                    `json:"trials_evaluated"`
+	TimedOutPartial    bool                   `json:"timed_out_partial,omitempty"`
 	Trials             []SweepTrialSummary    `json:"trials,omitempty"`
 	PromotedSubmission *SubmissionReply       `json:"promoted_submission,omitempty"`
 	Budget             CampaignBudget         `json:"budget"`
@@ -160,6 +163,17 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		return CanonicalCodeHash(src)
 	}
 
+	// Execute GPU screening under the device lock, bounded by the MCP tool wait budget so
+	// compile-heavy knob sweeps return verified partial winners cleanly before the 120s MCP timeout.
+	sweepDeadline := time.Now().Add(s.wait(a.WaitSeconds))
+	budgetReached := func() bool {
+		if reply.TrialsEvaluated > 0 && time.Now().After(sweepDeadline) {
+			reply.TimedOutPartial = true
+			return true
+		}
+		return false
+	}
+
 	evalCasesSource := func(lctx context.Context, id, src string, params map[string]string, evalCases []int) (SweepTrialSummary, map[int]float64, string, bool) {
 		tr := SweepTrialSummary{ID: id, Params: params}
 		if rejected := r.rejectDraft(src); rejected != nil {
@@ -175,18 +189,34 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			return tr, nil, "", false
 		}
 		tr.SourcePath = p
-		m, merr := r.measureCases(lctx, p, evalCases)
+		callCtx := lctx
+		var cancelTrial context.CancelFunc
+		if reply.TrialsEvaluated > 0 {
+			if time.Now().After(sweepDeadline) {
+				reply.TimedOutPartial = true
+				tr.Reason = "sweep wait_seconds budget reached"
+				return tr, nil, "", false
+			}
+			callCtx, cancelTrial = context.WithDeadline(lctx, sweepDeadline)
+			defer cancelTrial()
+		}
+		m, merr := r.measureCases(callCtx, p, evalCases)
 		if merr != nil {
+			if reply.TrialsEvaluated > 0 && (errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) || time.Now().After(sweepDeadline)) {
+				reply.TimedOutPartial = true
+				tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
+				return tr, nil, "", false
+			}
 			tr.Reason = trimMax(merr.Error(), 300)
 			return tr, nil, "", false
 		}
 		activeRoute = m.route
 		r.storeSourceTimings(src, m)
 		if len(rootBase) == 0 {
-			rootBase = r.baselineFor(lctx, m.route, cases)
+			rootBase = r.baselineFor(callCtx, m.route, cases)
 		}
 		if parentID != "root" && len(parentBase) == 0 {
-			_, parentBase = r.parentBaselineFor(lctx, m.route, parentID, parentSrc, cases)
+			_, parentBase = r.parentBaselineFor(callCtx, m.route, parentID, parentSrc, cases)
 		}
 
 		lats := make(map[int]float64, len(evalCases))
@@ -272,7 +302,6 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		}
 	}
 
-	// Execute GPU screening under the device lock.
 	err = r.withDevice(ctx, func(lctx context.Context) error {
 		// Seed rootBase from archive cache when synthesize-only has pre-measured specialists!
 		if rootCand := r.arch.byID["root"]; rootCand != nil && hasCompleteLatencies(rootCand.CaseLatenciesUs, cases) {
@@ -322,6 +351,9 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					}
 					var hits []anchorHit
 					for idx, pmap := range combos {
+						if budgetReached() {
+							break
+						}
 						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
 							continue
 						}
@@ -346,6 +378,9 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 						}
 					}
 					for _, h := range hits[:min(2, len(hits))] {
+						if budgetReached() {
+							break
+						}
 						if seenCanon[equivKey(h.candSrc)] {
 							continue
 						}
@@ -358,6 +393,9 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					}
 				} else {
 					for idx, pmap := range combos {
+						if budgetReached() {
+							break
+						}
 						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
 							continue
 						}
@@ -444,6 +482,9 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), item.cachedLats, geo)
 					continue
 				}
+				if budgetReached() {
+					break
+				}
 				tr, lats, nsig, ok := evalOneSource(lctx, item.id, item.src, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, tr)
@@ -453,25 +494,27 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 
 			// Attempt Python per-bucket static router synthesis across all verified specialists!
-			var wlRep adapter.WorkloadReport
-			if wb, werr := os.ReadFile(filepath.Join(o.Dir, "workloads.json")); werr == nil {
-				_ = json.Unmarshal(wb, &wlRep)
-			}
-			if router, okSynth, serr := SynthesizePythonBucketRouter(cases, rootBase, wlRep.Cases, specialists); serr == nil && okSynth {
-				synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
-				reply.TrialsEvaluated++
-				reply.Trials = append(reply.Trials, synthTrial)
-				// Promote synthesized router only when it passes T0 + all shapes + corners and beats best single variant
-				// by >= 1.5% (preventing 700+ line homogeneous routers from overfitting single-run measurement noise).
-				if okVerify && synthTrial.GeomeanSpeedup > bestGeo*1.015 {
-					bestGeo = synthTrial.GeomeanSpeedup
-					bestSrc = router.Source
-					bestPath = synthTrial.SourcePath
-					bestLabel = "bucket-router"
-					bestLats = synthLats
-					reply.Synthesized = true
-					reply.SelectedVariants = router.SelectedIDs
-					reply.RoutingTable = router.CaseToVariantID
+			if !budgetReached() {
+				var wlRep adapter.WorkloadReport
+				if wb, werr := os.ReadFile(filepath.Join(o.Dir, "workloads.json")); werr == nil {
+					_ = json.Unmarshal(wb, &wlRep)
+				}
+				if router, okSynth, serr := SynthesizePythonBucketRouter(cases, rootBase, wlRep.Cases, specialists); serr == nil && okSynth && !budgetReached() {
+					synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
+					reply.TrialsEvaluated++
+					reply.Trials = append(reply.Trials, synthTrial)
+					// Promote synthesized router only when it passes T0 + all shapes + corners and beats best single variant
+					// by >= 1.5% (preventing 700+ line homogeneous routers from overfitting single-run measurement noise).
+					if okVerify && synthTrial.GeomeanSpeedup > bestGeo*1.015 {
+						bestGeo = synthTrial.GeomeanSpeedup
+						bestSrc = router.Source
+						bestPath = synthTrial.SourcePath
+						bestLabel = "bucket-router"
+						bestLats = synthLats
+						reply.Synthesized = true
+						reply.SelectedVariants = router.SelectedIDs
+						reply.RoutingTable = router.CaseToVariantID
+					}
 				}
 			}
 		}
@@ -532,6 +575,10 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		reply.WeightedSOLPct = math.Round(wsol*10000) / 100
 	}
 
+	partialPrefix := ""
+	if reply.TimedOutPartial {
+		partialPrefix = "Sweep reached wait_seconds budget and returned best verified partial result. "
+	}
 	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup > 1.003)
 	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
@@ -554,15 +601,15 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		subRep := subRaw.(SubmissionReply)
 		reply.PromotedSubmission = &subRep
 		reply.Budget = subRep.Budget
-		reply.NextStep = "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
+		reply.NextStep = partialPrefix + "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
 		return reply, nil
 	}
 	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && !shouldPromote {
-		reply.NextStep = fmt.Sprintf("Sweep candidate %s did not beat parent %s by >0.3%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
+		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >0.3%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}
 
-	reply.NextStep = fmt.Sprintf("Submit %s with campaign_submit(path=%q, parent=%q, purpose=\"score\") to lock in official paired T2 promotion.", bestLabel, bestPath, parentID)
+	reply.NextStep = partialPrefix + fmt.Sprintf("Submit %s with campaign_submit(path=%q, parent=%q, purpose=\"score\") to lock in official paired T2 promotion.", bestLabel, bestPath, parentID)
 	return reply, nil
 }
 

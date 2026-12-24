@@ -98,13 +98,17 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 	out := caseMeasurements{route: route, missing: make(map[int]string)}
 	samples := maxInt(2, r.cfg.PairedSamples)
 	cacheRoot := r.sourceCacheDir(src)
+	effFlush := r.cfg.FlushBytes
+	if effFlush <= 0 && (r.cfg.TimingMode == "" || strings.EqualFold(strings.TrimSpace(r.cfg.TimingMode), "cold")) {
+		effFlush = funnel.RecommendedFlushBytes(r.cfg.ArchSpec)
+	}
 	if route == routeSingle {
 		out.results = make(map[int]adapter.MeasureResult, len(cases))
 		for i, cid := range cases {
 			mr, err := r.cfg.Adapter.Measure(adapter.MeasureRequest{
 				Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Case: cid, Mode: "public",
 				Seed: r.cfg.Seed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
-				FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
+				FlushBytes: effFlush, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 			})
 			if err != nil {
 				out.missing[cid] = err.Error()
@@ -126,7 +130,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 	req := adapter.MultiMeasureRequest{
 		Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Cases: cases, Mode: "public",
 		Seed: r.cfg.Seed, Samples: samples, TimingMode: r.cfg.TimingMode,
-		FlushBytes: r.cfg.FlushBytes, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
+		FlushBytes: effFlush, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 	}
 	var err error
 	if route == routeResident {
@@ -262,6 +266,11 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 
 // baselineFor returns the baseline latency of each case on the given route and measures what is missing.
 func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases []int) map[int]float64 {
+	out, _ := r.baselineForWithCacheHit(ctx, route, cases)
+	return out
+}
+
+func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
 	known := func() (map[int]float64, []int) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -278,13 +287,38 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 	}
 	out, missing := known()
 	if len(missing) == 0 {
-		return out
+		return out, len(cases) > 0
 	}
 	if m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing, false); err == nil {
 		r.storeBaseline(m)
 	}
 	out, _ = known()
-	return out
+	return out, false
+}
+
+func quickNeedsPairedRootRecheck(rep map[string]any) bool {
+	if rep == nil {
+		return false
+	}
+	v, _ := rep["verdict"].(string)
+	if v == "PASS_FASTER" {
+		return true
+	}
+	allCases, _ := rep["all_cases"].(bool)
+	return v == "PASS_SLOWER_ON_TAIL" && allCases
+}
+
+func hasMeasuredCorrectCases(m caseMeasurements, cases []int) bool {
+	if len(cases) == 0 {
+		return false
+	}
+	for _, cid := range cases {
+		mr, ok := m.results[cid]
+		if !ok || !mr.Correct || mr.MedianUs == nil || *mr.MedianUs <= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // caseReceipt is one case in the worst_cases list of a quick_eval reply.

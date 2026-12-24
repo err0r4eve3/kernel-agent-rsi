@@ -65,6 +65,7 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 	if err := r.initCampaign(ctx); err != nil {
 		return nil, err
 	}
+	r.applyAdaptiveFlushBytes()
 	r.noveltyGate = evo.NoveltyGate{K: 4, MaxSimilarity: cfg.NoveltyMaxSim}
 	if len(r.ctrlRaw) > 0 {
 		r.seenCanonical[CanonicalCodeHash(string(r.ctrlRaw))] = true
@@ -468,13 +469,25 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 		return nil, err
 	}
 	r.storeSourceTimings(src, m)
-	rootBase := r.baselineFor(lctx, m.route, cases)
+	rootBase, rootCached := r.baselineForWithCacheHit(lctx, m.route, cases)
 	var parentID string
 	var parentBase map[int]float64
 	if pInfo, ok := lctx.Value(quickEvalParentKey{}).(quickEvalParent); ok {
 		parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
 	}
-	return r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase), nil
+	rep := r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
+	// Guard against cross-process bimodal drift false positives (e.g. cached slow-state root vs fast-state draft):
+	// when quick on a non-resident route tentatively claims PASS_FASTER (or promotion-eligible PASS_SLOWER_ON_TAIL)
+	// against an earlier cached root baseline, re-measure ControlPath back-to-back inside the same GPU lock.
+	if rootCached && m.route != routeResident && quickNeedsPairedRootRecheck(rep) {
+		if freshRoot, ferr := r.measureVia(lctx, m.route, r.cfg.ControlPath, cases, false); ferr == nil && hasMeasuredCorrectCases(freshRoot, cases) {
+			r.storeBaseline(freshRoot)
+			rootBase, _ = r.baselineForWithCacheHit(lctx, m.route, cases)
+			rep = r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
+			rep["paired_control_rechecked"] = true
+		}
+	}
+	return rep, nil
 }
 
 // runProfile profiles one source. When there is no output, reason tells why.
@@ -642,6 +655,20 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 	}
 	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
 	r.hardwareSummary = prof.CompactSummary(1000)
+	r.applyAdaptiveFlushBytes()
+}
+
+func (r *optimizeRun) applyAdaptiveFlushBytes() {
+	if r.cfg.FlushBytes > 0 {
+		return
+	}
+	tm := strings.ToLower(strings.TrimSpace(r.cfg.TimingMode))
+	if tm != "" && tm != "cold" {
+		return
+	}
+	if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.L2CacheBytes != nil && *r.cfg.ArchSpec.L2CacheBytes > 0 {
+		r.cfg.FlushBytes = funnel.RecommendedFlushBytes(r.cfg.ArchSpec)
+	}
 }
 
 // computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.

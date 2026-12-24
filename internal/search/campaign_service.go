@@ -1351,7 +1351,7 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, fmt.Errorf("the campaign cannot be confirmed, because its judge changed: %w; restore the files, or pass abandon=true", err)
 	}
-	deadline := time.Now().Add(s.wait(nil))
+	deadline := time.Now().Add(s.wait(a.WaitSeconds))
 	autoSynthTried := false
 	for tried := ""; ; {
 		confirm, waiting, err := o.awaitConfirm(ctx, time.Until(deadline))
@@ -1546,13 +1546,15 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 	numCases := len(r.cfg.Cases)
 	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases) >= 2
 	closeAll()
-	if !hasOpportunity {
+	if !hasOpportunity || remaining <= 0 {
 		return false
 	}
+	waitSec := max(1, int(remaining/time.Second))
 	raw, err := s.Sweep(ctx, tools.CampaignSweepArgs{
-		Campaign: o.ID,
-		Mode:     "synthesize",
-		Promote:  true,
+		Campaign:    o.ID,
+		Mode:        "synthesize",
+		WaitSeconds: &waitSec,
+		Promote:     true,
 	})
 	if err != nil {
 		return false

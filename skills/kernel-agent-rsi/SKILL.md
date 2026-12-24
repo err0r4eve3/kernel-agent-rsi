@@ -32,7 +32,8 @@ Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|swe
 - The suggested direction is a hint. Build on any earlier candidate if you have a better reason.
 - After a compile or check error, read `diagnostic`, fix that error and submit again. After three failed repairs, change the approach.
 - `REFUTED_ON_OTHER_PARENT` may work on the current parent. `CLOSED_REFUTED` failed on this one.
-- `NOISY` and `INCONCLUSIVE` are neither a gain nor a failure. Look for a larger effect.
+- `NOISY` and `INCONCLUSIVE` are neither a gain nor a failure. Look for a larger effect; if increasing statistical power in campaign config, `paired_procs` raises the number of process-isolated ABBA pairs (`n_pairs`), whereas `paired_samples` only raises within-process repetitions.
+- Measure hotspots before guessing: use `profile_analyze` / vendor profiler counters when installed; when PMU tools (such as `mcProfiler`) are absent in a container, audit static register/spill/waitcnt schedules (`ptxas -v` / `--dlink-asm`) and run a local offline cycle-timer scratch probe (e.g. `clock64()` / `__builtin_mxc_get_time()`, never submitted to the campaign) to separate exposed HBM/L2 wait, shared-memory barrier wait, compute, and epilogue cycles in seconds.
 - When local edits stop paying, change the structure: data layout, work split, fusion, memory traffic.
 - Handle real tensor layouts and edge values: respect input `.stride()` (or call `.contiguous()`), mask tail loads/stores, guard `m == -inf` in online softmax, and cast `pid * stride` offsets to `int64`.
 - `kb_search` and `kb_get` hold hardware limits and known patterns, `hw_get` the device data, and `profile_analyze` reads profiler reports.

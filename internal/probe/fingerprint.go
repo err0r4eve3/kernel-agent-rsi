@@ -370,10 +370,15 @@ var (
 	rocmDriverRe     = regexp.MustCompile(`(?i)driver version\s*:\s*(\S+)`)
 	rocmGFXRe        = regexp.MustCompile(`(?i)\b(gfx\d+[a-z0-9]*)\b`)
 	rocmVRAMRe       = regexp.MustCompile(`(?i)vram total memory\s*\(b\)\s*:\s*(\d+)`)
-	mxDevNameRe      = regexp.MustCompile(`(?i)(?:product name|device name|metax)\s*[:|]?\s*([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+){0,3})`)
-	mxDriverRe       = regexp.MustCompile(`(?i)(?:driver\s*version|mx-smi\s*version)\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxProductKVRe    = regexp.MustCompile(`(?i)(?:product\s+name|device\s+name|card\s+series|card\s+model)\s*[:=]\s*([^\r\n|]+)`)
+	mxTableDevRe     = regexp.MustCompile(`(?i)\|\s*\d+\s+((?:MetaX|MX)[A-Za-z0-9._ -]*?)\s*\|`)
+	mxHeaderDevRe    = regexp.MustCompile(`(?i)\bGPU#\s*\d+\s+([A-Za-z0-9._-]+)`)
+	mxInlineDevRe    = regexp.MustCompile(`(?i)\b(MetaX\s+[A-Z0-9][A-Za-z0-9._-]*)`)
+	mxDriverRe       = regexp.MustCompile(`(?i)(?:kernel\s*mode\s*driver\s*version|driver\s*version|mx-smi\s*version)\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxVRAMTotalRe    = regexp.MustCompile(`(?i)/\s*(\d+)\s*(MiB|GiB|MB|GB)\b`)
 	mxVRAMMBRe       = regexp.MustCompile(`(?i)\b(\d+)\s*(MiB|GiB|MB|GB)\b`)
 	mxArchRe         = regexp.MustCompile(`(?i)\b(xcore\d+)\b`)
+	macaSDKVerRe     = regexp.MustCompile(`(?i)\bmaca[-_ ]v?(\d+\.\d+(?:\.\d+){0,2})\b`)
 	semverRe         = regexp.MustCompile(`\b(?:release\s+|version\s+|V)?(\d+\.\d+(?:\.\d+)?)\b`)
 )
 
@@ -408,6 +413,21 @@ func ParseRocmSMIIdentity(stdout string) (EnvSnapshot, error) {
 	return s, nil
 }
 
+func parseMxDeviceName(stdout string) string {
+	isBanner := func(cand string) bool {
+		low := strings.ToLower(strings.TrimSpace(cand))
+		return low == "" || strings.Contains(low, "system") || strings.Contains(low, "management") || strings.Contains(low, "interface")
+	}
+	for _, re := range []*regexp.Regexp{mxProductKVRe, mxTableDevRe, mxHeaderDevRe, mxInlineDevRe} {
+		for _, m := range re.FindAllStringSubmatch(stdout, -1) {
+			if len(m) >= 2 && !isBanner(m[1]) {
+				return strings.TrimSpace(m[1])
+			}
+		}
+	}
+	return ""
+}
+
 // ParseMxSMIIdentity parses MetaX mx-smi summary output into an EnvSnapshot.
 func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 	if strings.TrimSpace(stdout) == "" {
@@ -418,9 +438,7 @@ func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 		Vendor:      "MetaX",
 		DeviceCount: 1,
 	}
-	if m := mxDevNameRe.FindStringSubmatch(stdout); len(m) == 2 {
-		s.DeviceName = strings.TrimSpace(m[1])
-	}
+	s.DeviceName = parseMxDeviceName(stdout)
 	if m := mxDriverRe.FindStringSubmatch(stdout); len(m) == 2 {
 		s.DriverVersion = strings.TrimSpace(m[1])
 	}
@@ -428,9 +446,13 @@ func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 		s.Arch = strings.ToLower(m[1])
 		s.OffloadArch = s.Arch
 	}
-	if m := mxVRAMMBRe.FindStringSubmatch(stdout); len(m) == 3 {
-		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
-			switch strings.ToUpper(m[2]) {
+	vramMatch := mxVRAMTotalRe.FindStringSubmatch(stdout)
+	if len(vramMatch) != 3 {
+		vramMatch = mxVRAMMBRe.FindStringSubmatch(stdout)
+	}
+	if len(vramMatch) == 3 {
+		if n, err := strconv.ParseInt(vramMatch[1], 10, 64); err == nil && n > 0 {
+			switch strings.ToUpper(vramMatch[2]) {
 			case "GIB", "GB":
 				s.VRAMBytes = n * 1024 * 1024 * 1024
 			default:
@@ -445,7 +467,14 @@ func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 }
 
 // ParseCompilerVersion extracts the semantic version number from compiler --version output.
-func ParseCompilerVersion(_, output string) string {
+func ParseCompilerVersion(compiler, output string) string {
+	lowComp := strings.ToLower(compiler)
+	lowOut := strings.ToLower(output)
+	if strings.Contains(lowComp, "mxcc") || strings.Contains(lowOut, "mxcc") {
+		if m := macaSDKVerRe.FindStringSubmatch(output); len(m) == 2 {
+			return m[1]
+		}
+	}
 	for _, line := range strings.Split(output, "\n") {
 		ln := strings.TrimSpace(line)
 		if ln == "" {

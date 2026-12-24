@@ -224,8 +224,21 @@ if [ "$VERIFY" -eq 1 ]; then
       echo "error: install.sh registered an MCP server without an evaluation adapter" >&2
       exit 1
     fi
-    # Configs kept in a dotfiles repository must stay symlinks.
-    printf 'model = "kept"\n' > "$VERIFY_DIR/dotfile.toml"
+    # Configs kept in a dotfiles repository must stay symlinks, and quoted
+    # TOML table headers emitted by Codex (`["mcp_servers"."kernel-agent-rsi"]`)
+    # must be replaced rather than duplicated.
+    cat > "$VERIFY_DIR/dotfile.toml" <<'EOF_TOML'
+model = "kept"
+
+["mcp_servers"."kernel-agent-rsi"]
+command = "/stale/bin/kernel-agent-rsi"
+
+["mcp_servers"."kernel-agent-rsi"."env"]
+KARSI_HOME = "/stale/home"
+
+[mcp_servers.kept_other]
+command = "other-mcp"
+EOF_TOML
     ln -s "$VERIFY_DIR/dotfile.toml" "$VERIFY_DIR/codex/config.toml"
     printf '{"mcpServers":{"kept":{"command":"kept-mcp"}}}\n' > "$VERIFY_DIR/dotfile-agy.json"
     ln -s "$VERIFY_DIR/dotfile-agy.json" "$VERIFY_DIR/agy/mcp_config.json"
@@ -242,6 +255,11 @@ if [ "$VERIFY" -eq 1 ]; then
   [ -L "$VERIFY_DIR/codex/config.toml" ] || { echo "install.sh replaced the linked config.toml" >&2; exit 1; }
   [ -L "$VERIFY_DIR/agy/mcp_config.json" ] || { echo "install.sh replaced the linked mcp_config.json" >&2; exit 1; }
   grep -qF 'model = "kept"' "$VERIFY_DIR/dotfile.toml"
+  grep -qF '[mcp_servers.kept_other]' "$VERIFY_DIR/dotfile.toml"
+  if grep -qF '["mcp_servers"."kernel-agent-rsi"]' "$VERIFY_DIR/dotfile.toml"; then
+    echo "install.sh left duplicate quoted mcp_servers.kernel-agent-rsi table" >&2
+    exit 1
+  fi
   grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/dotfile.toml"
   grep -q '^env_vars = .*"CUDA_VISIBLE_DEVICES"' "$VERIFY_DIR/dotfile.toml"
   grep -q 'args = .*"--adapter-spec", ".*/c_cpu_adapter/adapter-spec.json"' "$VERIFY_DIR/codex/config.toml"

@@ -95,7 +95,11 @@ func FindArtifactInCache(cacheDir string, caseID int) string {
 	}
 	candidates := []string{
 		filepath.Join(cacheDir, fmt.Sprintf("kernel_case_%d", caseID)),
+		filepath.Join(cacheDir, fmt.Sprintf("kernel_case_%d.so", caseID)),
+		filepath.Join(cacheDir, fmt.Sprintf("kernel_case_%d.pyd", caseID)),
 		filepath.Join(cacheDir, "kernel_shared"),
+		filepath.Join(cacheDir, "kernel_shared.so"),
+		filepath.Join(cacheDir, "kernel_shared.pyd"),
 	}
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {

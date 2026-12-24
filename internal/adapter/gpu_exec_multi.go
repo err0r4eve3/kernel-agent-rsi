@@ -215,7 +215,7 @@ func (r *multiRun) prepare() error {
 
 // compile builds or reuses the shared artifact. done means structured failures were already emitted.
 func (r *multiRun) compile() (done bool, err error) {
-	artifact := filepath.Join(r.workCache, "kernel_shared")
+	artifact := filepath.Join(r.workCache, "kernel_shared"+resolvedArtifactExt(r.spec))
 	r.baseVars["artifact"] = artifact
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil

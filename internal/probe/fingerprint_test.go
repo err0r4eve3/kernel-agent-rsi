@@ -39,6 +39,22 @@ func TestParseSMIIdentityAndCompilerVersion(t *testing.T) {
 	if v := ParseCompilerVersion("hipcc", "HIP version: 6.2.41133\n"); v != "6.2.41133" {
 		t.Fatalf("unexpected hipcc version: %q", v)
 	}
+	mxccOut := "mxcc version 1.0.0 (890c70f3aa)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /opt/maca-3.8.0.23/mxgpu_llvm/bin\n"
+	if v := ParseCompilerVersion("mxcc", mxccOut); v != "3.8.0.23" {
+		t.Fatalf("expected MACA SDK version 3.8.0.23 from mxcc InstalledDir, got %q", v)
+	}
+
+	realMxBox := "mx-smi  version: 2.3.4\n\n=================== MetaX System Management Interface Log ===================\nTimestamp                                         : Thu Dec 24 09:22:08 2026\n\nAttached GPUs                                     : 2\n+---------------------------------------------------------------------------------+\n| MX-SMI 2.3.4                       Kernel Mode Driver Version: 3.9.6            |\n| MACA Version: 3.8.0.23             BIOS Version: 2.3.3.0                        |\n|------------------+-----------------+---------------------+----------------------|\n| Board       Name | GPU   Persist-M | Bus-id              | GPU-Util      sGPU-M |\n| Pwr:Usage/Cap    | Temp       Perf | Memory-Usage        | GPU-State            |\n|==================+=================+=====================+======================|\n| 0   MetaX C600-A | 0           Off | 0000:ab:00.0        | 0%          Disabled |\n| NA / 850W        | 38C          P0 | 178/73728 MiB       | Available            |\n+------------------+-----------------+---------------------+----------------------+\n"
+	mxReal, err := ParseMxSMIIdentity(realMxBox)
+	if err != nil {
+		t.Fatalf("ParseMxSMIIdentity real table: %v", err)
+	}
+	if mxReal.DeviceName != "MetaX C600-A" {
+		t.Fatalf("expected DeviceName 'MetaX C600-A' (not log banner), got %q", mxReal.DeviceName)
+	}
+	if mxReal.VRAMBytes != 73728*1024*1024 {
+		t.Fatalf("expected VRAMBytes 73728 MiB, got %d", mxReal.VRAMBytes)
+	}
 }
 
 func TestCollectFilteredKeyEnvDropsSecrets(t *testing.T) {

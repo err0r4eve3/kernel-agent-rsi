@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"runtime"
 	"strings"
 )
 
@@ -45,8 +46,59 @@ type CmdAdapterSpec struct {
 	// ShiftingAllocSeed > 0 injects a deterministic 256B-aligned KARSI_ALLOC_OFFSET_BYTES per run
 	// to defeat data_ptr() address-keyed memoization caches.
 	ShiftingAllocSeed int `json:"shifting_alloc_seed,omitempty"`
+	// ArtifactExt overrides the filename extension appended to cached compiled artifacts
+	// (e.g. ".so"). When empty, Python harness bridges that pass {artifact} as an argument
+	// rather than executing it as argv[0] automatically receive ".so" (".pyd" on Windows)
+	// so stdlib importlib.util.spec_from_file_location discovers the C/CUDA/MACA extension.
+	ArtifactExt string `json:"artifact_ext,omitempty"`
 	// EnforceThreadGuard snapshots process threads before/after candidate execution via internal/probe.
 	EnforceThreadGuard bool `json:"enforce_thread_guard,omitempty"`
+}
+
+func resolvedArtifactExt(spec CmdAdapterSpec) string {
+	if ext := strings.TrimSpace(spec.ArtifactExt); ext != "" {
+		if !strings.HasPrefix(ext, ".") {
+			return "." + ext
+		}
+		return ext
+	}
+	if len(spec.CompileCmd) == 0 {
+		return ""
+	}
+	cmds := [][]string{
+		spec.CheckCmd,
+		spec.CheckMultiCmd,
+		spec.BenchCmd,
+		spec.BenchMultiCmd,
+		spec.BenchGraphCmd,
+		spec.BenchGraphMultiCmd,
+		spec.SanitizerCmd,
+	}
+	for _, cmd := range cmds {
+		if len(cmd) > 0 && strings.TrimSpace(cmd[0]) == "{artifact}" {
+			return ""
+		}
+	}
+	usesPython := false
+	passesArtifactArg := false
+	for _, cmd := range cmds {
+		for i, tok := range cmd {
+			low := strings.ToLower(strings.TrimSpace(tok))
+			if strings.Contains(low, "python") || strings.HasSuffix(low, ".py") {
+				usesPython = true
+			}
+			if i > 0 && strings.Contains(tok, "{artifact}") {
+				passesArtifactArg = true
+			}
+		}
+	}
+	if usesPython && passesArtifactArg {
+		if runtime.GOOS == "windows" {
+			return ".pyd"
+		}
+		return ".so"
+	}
+	return ""
 }
 
 func graphReplayReps(spec CmdAdapterSpec) int {

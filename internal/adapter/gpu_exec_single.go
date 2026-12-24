@@ -157,10 +157,11 @@ func (r *singleRun) prepareDirs() (cleanupRefDir bool, err error) {
 
 // prepareVars fixes artifact/reference paths, template vars and the subprocess env.
 func (r *singleRun) prepareVars() error {
-	r.artifact = filepath.Join(r.workCache, fmt.Sprintf("kernel_case_%d", *r.caseID))
+	ext := resolvedArtifactExt(r.spec)
+	r.artifact = filepath.Join(r.workCache, fmt.Sprintf("kernel_case_%d%s", *r.caseID, ext))
 	if len(r.spec.CompileCmd) > 0 && !compilePerCase(r.spec.CompileCmd) {
 		// One binary serves every case: compile once per source instead of once per case.
-		r.artifact = filepath.Join(r.workCache, "kernel_shared")
+		r.artifact = filepath.Join(r.workCache, "kernel_shared"+ext)
 	}
 	if err := r.loadHarnessAndTimeout(); err != nil {
 		return err

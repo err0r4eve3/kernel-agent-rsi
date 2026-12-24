@@ -319,8 +319,16 @@ write_codex_toml() {
   if [ -f "$cfg_file" ]; then
     cp "$cfg_file" "$cfg_file.bak.karsi"
     awk '
-      /^\[mcp_servers\.kernel-agent-rsi(\.[^]]*)?\][[:space:]]*$/ { skip = 1; next }
-      /^\[/ { skip = 0 }
+      /^[[:space:]]*\[/ {
+        hdr = $0
+        sub(/#.*$/, "", hdr)
+        gsub(/[[:space:]"\047]/, "", hdr)
+        if (hdr ~ /^\[mcp_servers\.kernel-agent-rsi(\.[^\]]*)?\]$/) {
+          skip = 1
+          next
+        }
+        skip = 0
+      }
       !skip { print }
     ' "$cfg_file" > "$tmp_cfg"
   fi

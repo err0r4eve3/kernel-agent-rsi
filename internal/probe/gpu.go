@@ -173,7 +173,11 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("mx-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
-		return parseLastPercent("mx-smi", string(res.Stdout))
+		sec := mxSmiDeviceSection(string(res.Stdout), g.Config.DeviceIndex)
+		if sec == "" {
+			sec = string(res.Stdout)
+		}
+		return parseLastPercent("mx-smi", sec)
 	default:
 		return 0, fmt.Errorf("unsupported GPU monitor backend %q", g.Config.Backend)
 	}
@@ -233,7 +237,7 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 			Command: []string{"mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-clock"},
 			Timeout: g.timeout(),
 		}); cerr == nil {
-			if clk := parseClockMHz(string(res.Stdout)); clk > 0 {
+			if clk := ParseMxSmiCoreClockMHz(string(res.Stdout), g.Config.DeviceIndex); clk > 0 {
 				tel.SMClockMHz = &clk
 			}
 		}
@@ -279,7 +283,10 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 	return tel, nil
 }
 
-var clockMHzRe = regexp.MustCompile(`(?i)(\d+)\s*mhz`)
+var (
+	clockMHzRe      = regexp.MustCompile(`(?i)(\d+)\s*mhz`)
+	mxCoreClockLabel = regexp.MustCompile(`(?i)\b(xcore|sclk|core|graphics|shader|sm)\b`)
+)
 
 func parseClockMHz(raw string) int {
 	matches := clockMHzRe.FindAllStringSubmatch(raw, -1)
@@ -289,6 +296,26 @@ func parseClockMHz(raw string) int {
 		}
 	}
 	return 0
+}
+
+// ParseMxSmiCoreClockMHz extracts the XCORE/compute core clock in MHz for deviceIdx from
+// `mx-smi --show-clock` output, avoiding the trailing `MC : 3200 MHz` memory-controller line.
+func ParseMxSmiCoreClockMHz(stdout string, deviceIdx int) int {
+	sec := mxSmiDeviceSection(stdout, deviceIdx)
+	if sec == "" {
+		sec = stdout
+	}
+	for _, line := range strings.Split(sec, "\n") {
+		if !mxCoreClockLabel.MatchString(line) {
+			continue
+		}
+		if m := clockMHzRe.FindStringSubmatch(line); len(m) >= 2 {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	return parseClockMHz(sec)
 }
 
 // pidBelongsToPGID reports whether pid is in process group pgid (via /proc/<pid>/stat on Linux or syscall.Getpgid).
@@ -402,8 +429,73 @@ func ParseRocmPids(stdout, stderr string) (int, error) {
 var (
 	mxPidKVRe       = regexp.MustCompile(`(?i)\bpid\s*[:=]\s*(\d+)`)
 	mxVFCountRe     = regexp.MustCompile(`(?i)\b(?:vf\s*count|vfs?|num(?:ber)?\s+of\s+vfs?)\s*[:=]\s*(\d+)`)
-	mxOpModeValueRe = regexp.MustCompile(`(?i)\bop[-_\s]*mode\s*[:=]\s*([^\r\n]+)`)
+	mxOpModeValueRe = regexp.MustCompile(`(?i)\b(?:system\s+operation\s+mode|op[-_\s]*mode)\s*[:=]\s*([^\r\n]+)`)
+	mxGPUHeaderRe   = regexp.MustCompile(`(?i)^gpu#\s*(\d+)\b`)
+	mxWordDisableRe = regexp.MustCompile(`(?i)\bdisabled?\b`)
 )
+
+func isMxSmiBannerLine(line string) bool {
+	if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "=") {
+		return true
+	}
+	low := strings.ToLower(line)
+	if low == "end of log" || strings.Contains(low, "system management interface log") {
+		return true
+	}
+	if strings.HasPrefix(low, "mx-smi") && strings.Contains(low, "version") {
+		return true
+	}
+	if strings.HasPrefix(low, "timestamp") && strings.Contains(line, ":") {
+		return true
+	}
+	if strings.HasPrefix(low, "attached gpus") && strings.Contains(line, ":") {
+		return true
+	}
+	return false
+}
+
+// mxSmiDeviceSection strips mx-smi log banners and, when `GPU#<N>` headers are present,
+// scopes output to the block for deviceIdx (or the sole GPU# block when only one is printed).
+func mxSmiDeviceSection(stdout string, deviceIdx int) string {
+	type gpuBlock struct {
+		idx   int
+		lines []string
+	}
+	var cleaned []string
+	var blocks []gpuBlock
+	cur := -1
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if isMxSmiBannerLine(line) {
+			continue
+		}
+		if m := mxGPUHeaderRe.FindStringSubmatch(line); len(m) >= 2 {
+			id, err := strconv.Atoi(m[1])
+			if err != nil {
+				id = -1
+			}
+			blocks = append(blocks, gpuBlock{idx: id})
+			cur = len(blocks) - 1
+			continue
+		}
+		cleaned = append(cleaned, line)
+		if cur >= 0 {
+			blocks[cur].lines = append(blocks[cur].lines, line)
+		}
+	}
+	if len(blocks) == 0 {
+		return strings.Join(cleaned, "\n")
+	}
+	for _, b := range blocks {
+		if b.idx == deviceIdx {
+			return strings.Join(b.lines, "\n")
+		}
+	}
+	if len(blocks) == 1 {
+		return strings.Join(blocks[0].lines, "\n")
+	}
+	return ""
+}
 
 // ParseMxSmiPIDList validates `mx-smi --show-process -i <idx>` output and returns unique positive PIDs.
 func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
@@ -506,9 +598,13 @@ func ParseMxSmiOpMode(stdout string) (string, bool) {
 	if text == "" {
 		return "", false
 	}
-	mode := text
+	mode := ""
 	if m := mxOpModeValueRe.FindStringSubmatch(text); len(m) >= 2 {
 		mode = strings.TrimSpace(m[1])
+	} else if sec := strings.TrimSpace(mxSmiDeviceSection(text, 0)); sec != "" {
+		mode = strings.TrimSpace(strings.Split(sec, "\n")[0])
+	} else {
+		mode = text
 	}
 	low := strings.ToLower(mode)
 	if strings.Contains(low, "maintenance") {
@@ -525,16 +621,30 @@ func ParseMxSmiOpMode(stdout string) (string, bool) {
 	return mode, false
 }
 
-// ParseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output.
+// ParseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output for device 0.
 // Returns an empty string when the device is available/normal.
 func ParseMxSmiUnavailableReason(stdout string) string {
-	for _, rawLine := range strings.Split(stdout, "\n") {
+	return ParseMxSmiUnavailableReasonForDevice(stdout, 0)
+}
+
+// ParseMxSmiUnavailableReasonForDevice parses `mx-smi --show-unavailable-reason` output scoped to deviceIdx.
+func ParseMxSmiUnavailableReasonForDevice(stdout string, deviceIdx int) string {
+	sec := mxSmiDeviceSection(stdout, deviceIdx)
+	for _, rawLine := range strings.Split(sec, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "=") {
+		if isMxSmiBannerLine(line) {
+			continue
+		}
+		lowLine := strings.ToLower(line)
+		if lowLine == "unavailable reason" || lowLine == "unavailable reason:" {
 			continue
 		}
 		val := line
 		if idx := strings.IndexAny(line, ":="); idx >= 0 {
+			key := strings.ToLower(strings.TrimSpace(line[:idx]))
+			if key == "suggestion" {
+				continue
+			}
 			val = strings.TrimSpace(line[idx+1:])
 		}
 		low := strings.ToLower(val)
@@ -548,10 +658,16 @@ func ParseMxSmiUnavailableReason(stdout string) string {
 	return ""
 }
 
-// ParseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode -i <idx>` shows active sGPU slicing.
+// ParseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for device 0.
 func ParseMxSmiSGPUSliced(stdout string) bool {
-	low := strings.ToLower(strings.TrimSpace(stdout))
-	if low == "" || strings.Contains(low, "not support") || strings.Contains(low, "disabled") ||
+	return ParseMxSmiSGPUSlicedForDevice(stdout, 0)
+}
+
+// ParseMxSmiSGPUSlicedForDevice reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for deviceIdx.
+func ParseMxSmiSGPUSlicedForDevice(stdout string, deviceIdx int) bool {
+	sec := strings.TrimSpace(mxSmiDeviceSection(stdout, deviceIdx))
+	low := strings.ToLower(sec)
+	if low == "" || strings.Contains(low, "not support") || mxWordDisableRe.MatchString(low) ||
 		strings.Contains(low, "not enabled") || strings.Contains(low, "no sgpu") ||
 		strings.Contains(low, "mode: off") || strings.Contains(low, "mode=off") ||
 		strings.Contains(low, "mode: none") || strings.Contains(low, "mode=none") {
@@ -564,7 +680,7 @@ func ParseMxSmiSGPUSliced(stdout string) bool {
 	for _, line := range strings.Split(low, "\n") {
 		if idx := strings.IndexAny(line, ":="); idx >= 0 && strings.Contains(line[:idx], "mode") {
 			val := strings.TrimSpace(line[idx+1:])
-			if val == "" || val == "0" || val == "off" || val == "none" || val == "disabled" {
+			if val == "" || val == "0" || val == "off" || val == "none" || val == "disable" || val == "disabled" {
 				return false
 			}
 			return true
@@ -630,10 +746,10 @@ func (g *GPUProbe) CheckMxSmiExclusive(ctx context.Context) MxSmiExclusiveStatus
 		st.OpMode, st.Maintenance = ParseMxSmiOpMode(out)
 	}
 	if out, ok := run("mx_unavailable_reason", "--show-unavailable-reason", "-i", dev); ok {
-		st.UnavailableReason = ParseMxSmiUnavailableReason(out)
+		st.UnavailableReason = ParseMxSmiUnavailableReasonForDevice(out, g.Config.DeviceIndex)
 	}
 	if out, ok := run("mx_sgpu_mode", "sgpu", "--show-mode", "-i", dev); ok {
-		st.SGPUSliced = ParseMxSmiSGPUSliced(out)
+		st.SGPUSliced = ParseMxSmiSGPUSlicedForDevice(out, g.Config.DeviceIndex)
 	}
 	if out, ok := run("mx_sriov_vf", "vm", "--show-vf", "-i", dev); ok {
 		st.SRIOVActive = ParseMxSmiSRIOVActive(out)

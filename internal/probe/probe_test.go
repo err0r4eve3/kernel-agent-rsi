@@ -142,6 +142,43 @@ func TestMxSmiExclusiveParsers(t *testing.T) {
 	}
 }
 
+func TestParseMxSmiRealHardware234Outputs(t *testing.T) {
+	opOut := "mx-smi  version: 2.3.4\n\n=================== MetaX System Management Interface Log ===================\nTimestamp                                         : Thu Dec 24 09:40:09 2026\n\nAttached GPUs                                     : 2\nSystem Operation Mode                             : Normal\nEnd of Log\n"
+	mode, maint := ParseMxSmiOpMode(opOut)
+	if mode != "Normal" || maint {
+		t.Fatalf("expected Normal/false, got mode=%q maint=%v", mode, maint)
+	}
+
+	unavailOut := "mx-smi  version: 2.3.4\n\n=================== MetaX System Management Interface Log ===================\nTimestamp                                         : Thu Dec 24 09:40:09 2026\n\nAttached GPUs                                     : 2\nGPU#0  MXC600-A  0000:ab:00.0\n    available\n\nGPU#1  MXC600-A  0000:e8:00.0\n    available\n\nGPU#2  MXC600-A  0000:06:00.0\n    unavailable reason\n        reason                                    : MetaX Sysfs File Unaccessible \n        suggestion                                : Please mount device if in a container scenairo \n\nEnd of Log\n"
+	if got := ParseMxSmiUnavailableReasonForDevice(unavailOut, 0); got != "" {
+		t.Fatalf("expected GPU#0 available (empty reason), got %q", got)
+	}
+	if got := ParseMxSmiUnavailableReasonForDevice(unavailOut, 1); got != "" {
+		t.Fatalf("expected GPU#1 available (empty reason), got %q", got)
+	}
+	if got := ParseMxSmiUnavailableReasonForDevice(unavailOut, 2); got != "MetaX Sysfs File Unaccessible" {
+		t.Fatalf("expected GPU#2 sysfs reason, got %q", got)
+	}
+
+	sgpuOut := "mx-smi  version: 2.3.4\n\n=================== MetaX System Management Interface Log ===================\nTimestamp                                         : Thu Dec 24 09:40:09 2026\n\nAttached GPUs                                     : 2\nGPU#0  MXC600-A  0000:ab:00.0\n        sgpu mode                                 : Disable \n\nGPU#1  MXC600-A  0000:e8:00.0\n        sgpu mode                                 : Disable \n\nEnd of Log\n"
+	if ParseMxSmiSGPUSlicedForDevice(sgpuOut, 0) || ParseMxSmiSGPUSlicedForDevice(sgpuOut, 1) {
+		t.Fatalf("expected sgpu mode 'Disable' (without trailing d) to be unsliced")
+	}
+
+	vfOut := "mx-smi  version: 2.3.4\nVirtualization mode has been disabled\n"
+	if ParseMxSmiSRIOVActive(vfOut) {
+		t.Fatalf("expected SR-IOV inactive on disabled virtualization message")
+	}
+
+	clkOut := "mx-smi  version: 2.3.4\n\n=================== MetaX System Management Interface Log ===================\nTimestamp                                         : Thu Dec 24 10:16:47 2026\n\nAttached GPUs                                     : 2\nGPU#0  MXC600-A  0000:ab:00.0\n    Clock\n        XCORE                                     : 504 MHz\n        MC                                        : 3200 MHz\n\nGPU#1  MXC600-A  0000:e8:00.0\n    Clock\n        XCORE                                     : 1475 MHz\n        MC                                        : 3200 MHz\n\nEnd of Log\n"
+	if c0 := ParseMxSmiCoreClockMHz(clkOut, 0); c0 != 504 {
+		t.Fatalf("expected GPU#0 XCORE clock 504 MHz (not MC 3200), got %d", c0)
+	}
+	if c1 := ParseMxSmiCoreClockMHz(clkOut, 1); c1 != 1475 {
+		t.Fatalf("expected GPU#1 XCORE clock 1475 MHz (not MC 3200), got %d", c1)
+	}
+}
+
 func TestGPUProbeMxSmiExclusiveGate(t *testing.T) {
 	binDir := t.TempDir()
 	script := `#!/bin/sh

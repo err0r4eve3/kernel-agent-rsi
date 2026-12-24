@@ -25,13 +25,15 @@ func VerifierRulesPath(stateDir string) string { return filepath.Join(stateDir, 
 
 // RuleEvolutionConfig configures CAKE-style declarative rule mining and two-sided gating.
 type RuleEvolutionConfig struct {
-	RunID             string
-	CampaignID        string
-	StateDir          string
-	MinRepeats        int // default 2
-	ProposedOverrides []VerifierRule
-	ExtraReplayCases  []RuleReplayCase
-	EnforcerPath      string // optional path to rsi.EnforcerRegistry JSON
+	RunID                string
+	CampaignID           string
+	StateDir             string
+	MinRepeats           int // default 2
+	ProposedOverrides    []VerifierRule
+	ExtraReplayCases     []RuleReplayCase
+	CleanKernelDir       string // optional real legal kernel corpus directory (zero-FP gate)
+	AdversarialKernelDir string // optional real adversarial kernel directory
+	EnforcerPath         string // optional path to rsi.EnforcerRegistry JSON
 }
 
 // RuleEvolutionReceipt captures the audit trail of one declarative rule evolution step.
@@ -321,7 +323,15 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 		}
 	}
 
-	replay, err := buildReplaySuiteFromTrajectories(ctx, db, cfg.CampaignID, cfg.ExtraReplayCases)
+	extraCases := append([]RuleReplayCase(nil), cfg.ExtraReplayCases...)
+	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
+		dirCases, derr := loadDirectoryReplayCases(cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		if derr != nil {
+			return rec, derr
+		}
+		extraCases = append(extraCases, dirCases...)
+	}
+	replay, err := buildReplaySuiteFromTrajectories(ctx, db, cfg.CampaignID, extraCases)
 	if err != nil {
 		return rec, err
 	}

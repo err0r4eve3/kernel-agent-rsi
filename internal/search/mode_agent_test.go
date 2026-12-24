@@ -16,6 +16,7 @@ import (
 )
 
 func TestAgentModeWhiteBoxLineageCheckoutSweepDropoutAndEpochReset(t *testing.T) {
+	t.Parallel()
 	cfg, tmp := lifecycleConfig(t)
 	cfg.Cases = []int{1, 2}
 	cfg.OrchestratorMode = "agent"

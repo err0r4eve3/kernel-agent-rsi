@@ -1,0 +1,110 @@
+import os
+import tempfile
+import time
+import unittest
+
+from karsi_py_eval import (
+    check_output_layouts,
+    check_raw_outputs_integrity,
+    check_reference_locked_dtype,
+    check_storage_disjoint,
+    classify_oom_exception,
+    derive_case_seeds,
+    fast_native_signature,
+)
+
+
+class _FakeStorage:
+    def __init__(self, ptr: int, nbytes: int):
+        self._ptr = ptr
+        self._nbytes = nbytes
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+    def nbytes(self) -> int:
+        return self._nbytes
+
+
+class _FakeTensor:
+    def __init__(self, ptr: int, nbytes: int, shape=(4, 8), strides=(8, 1), contiguous=True):
+        self._storage = _FakeStorage(ptr, nbytes)
+        self.shape = shape
+        self._strides = strides
+        self._contiguous = contiguous
+
+    def untyped_storage(self):
+        return self._storage
+
+    def stride(self):
+        return self._strides
+
+    def is_contiguous(self):
+        return self._contiguous
+
+
+class TestSharedPyEval(unittest.TestCase):
+    def test_seed_slots_disjoint(self):
+        slots = derive_case_seeds(20260101, 3)
+        self.assertEqual(len(set(slots.values())), 5)
+
+    def test_storage_overlap_and_allowed_alias(self):
+        inp = _FakeTensor(0x1000, 256)
+        sliced_view = _FakeTensor(0x1040, 128)  # non-zero byte-offset alias inside input storage
+        fresh_out = _FakeTensor(0x3000, 256)
+
+        err = check_storage_disjoint(sliced_view, {"x": inp})
+        self.assertIsNotNone(err)
+        self.assertIn("storage_overlap", err)
+        self.assertIsNone(check_storage_disjoint(fresh_out, {"x": inp}))
+
+        # Reference-gated pass-through view exemption (e.g. untouched V slice in QKV+RoPE).
+        self.assertIsNotNone(check_raw_outputs_integrity((fresh_out, sliced_view), {"x": inp}))
+        self.assertIsNone(
+            check_raw_outputs_integrity((fresh_out, sliced_view), {"x": inp}, allowed_alias_indices=(1,))
+        )
+
+    def test_output_layout_contracts(self):
+        contig = _FakeTensor(0x2000, 128, shape=(4, 8), strides=(8, 1), contiguous=True)
+        non_contig = _FakeTensor(0x2000, 128, shape=(4, 8), strides=(16, 1), contiguous=False)
+        col_major = _FakeTensor(0x2000, 128, shape=(4, 8), strides=(1, 4), contiguous=False)
+
+        self.assertIsNone(check_output_layouts((contig,), ["contiguous"]))
+        self.assertIn("output_layout", check_output_layouts((non_contig,), ["contiguous"]))
+        self.assertIsNone(check_output_layouts((col_major,), [{"output_index": 0, "layout": "column_major"}]))
+        self.assertIn("output_layout", check_output_layouts((contig,), ["column_major"]))
+
+    def test_reference_locked_dtype_blocks_precision_downgrade(self):
+        self.assertIsNone(check_reference_locked_dtype("out", "torch.float32", "torch.float32"))
+        self.assertIn("dtype_mismatch", check_reference_locked_dtype("out", "torch.bfloat16", "torch.float32"))
+        self.assertIn("dtype_mismatch", check_reference_locked_dtype("out", "torch.int32", "torch.float16"))
+
+    def test_oom_three_side_attribution(self):
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        is_oom, tag, _ = classify_oom_exception(OutOfMemoryError("CUDA out of memory"), "reference")
+        self.assertTrue(is_oom)
+        self.assertEqual(tag, "reference_oom")
+
+        is_oom2, tag2, _ = classify_oom_exception(ValueError("bad shape"), "candidate")
+        self.assertFalse(is_oom2)
+        self.assertEqual(tag2, "faulted")
+
+    def test_fast_native_signature_invalidates_on_binary_tamper(self):
+        with tempfile.TemporaryDirectory() as td:
+            cubin = os.path.join(td, "k.cubin")
+            with open(cubin, "wb") as f:
+                f.write(b"cubin-v1")
+            cache = {}
+            sig1 = fast_native_signature(td, "fallback", cache)
+            self.assertNotEqual(sig1, "fallback")
+            time.sleep(0.01)
+            with open(cubin, "wb") as f:
+                f.write(b"cubin-v2-tampered")
+            sig2 = fast_native_signature(td, "fallback", cache)
+            self.assertNotEqual(sig1, sig2)
+
+
+if __name__ == "__main__":
+    unittest.main()

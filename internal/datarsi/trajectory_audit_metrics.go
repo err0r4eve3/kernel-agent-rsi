@@ -137,6 +137,7 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 		st.CampaignSpanSeconds = lastFinished.Sub(firstCreated).Seconds()
 		if st.CampaignSpanSeconds > 0 {
 			st.GPUUtilizationPct = roundAudit(100.0 * st.TotalGPUSeconds / st.CampaignSpanSeconds)
+			st.EvalSlotOccupancyPct = roundAudit(100.0 * st.EvalWallSeconds / st.CampaignSpanSeconds)
 		}
 	}
 	if scoreWallN > 0 {
@@ -284,7 +285,38 @@ func analyzeShapeTrajectories(subs []store.Submission, parsed []rawTrajectoryRes
 		}
 	}
 	if champIdx < 0 {
-		champIdx = len(validNodes) - 1
+		ref := validNodes[len(validNodes)-1]
+		cases := make([]int, 0, len(ref.baseUs))
+		for cid := range ref.baseUs {
+			cases = append(cases, cid)
+		}
+		slices.Sort(cases)
+		out.TotalCases = len(cases)
+		for _, cid := range cases {
+			if v := ref.verdicts[cid]; v == "INCONCLUSIVE" || v == "NOISY" {
+				out.InconclusiveCases++
+			}
+		}
+		if len(cases) >= 2 {
+			var logOracleSum float64
+			anyBeatBase := false
+			for _, cid := range cases {
+				bu := ref.baseUs[cid]
+				bestUs := bu
+				for _, other := range validNodes {
+					if ou := other.candUs[cid]; ou > 0 && ou < bestUs {
+						bestUs = ou
+						anyBeatBase = true
+					}
+				}
+				logOracleSum += math.Log(bu / bestUs)
+			}
+			if anyBeatBase {
+				out.OracleSynthesizedSpeedup = roundAudit(math.Exp(logOracleSum / float64(len(cases))))
+				out.SynthesisHeadroomPct = roundAudit(100.0 * (out.OracleSynthesizedSpeedup - 1.0))
+			}
+		}
+		return out
 	}
 
 	champ := validNodes[champIdx]
@@ -414,11 +446,15 @@ func synthesizeFrameworkActions(
 		})
 	}
 	if funnel.MaxScoreWallSec >= heavyScoreWallThresholdSec {
+		occ := funnel.EvalSlotOccupancyPct
+		if occ <= 0 {
+			occ = funnel.GPUUtilizationPct
+		}
 		actions = append(actions, FrameworkRSIAction{
 			Layer:       "gate",
 			Category:    "heavy-t2-score-cost",
 			TargetOwner: "internal/funnel",
-			Summary:     fmt.Sprintf("Reduce score evaluation wall time (max %.1fs on %s, GPU util %.1f%%) via resident precheck cache and selective T2 top-up", funnel.MaxScoreWallSec, funnel.MaxScoreSubmissionID, funnel.GPUUtilizationPct),
+			Summary:     fmt.Sprintf("Reduce score evaluation wall time (max %.1fs on %s, eval-slot occupancy %.1f%%; likely cold subprocess startup or full header recompile) via resident precheck cache, precompiled FFI object cache, and selective T2 top-up", funnel.MaxScoreWallSec, funnel.MaxScoreSubmissionID, occ),
 			EvidenceIDs: []string{funnel.MaxScoreSubmissionID},
 		})
 	}
@@ -431,8 +467,13 @@ func synthesizeFrameworkActions(
 			EvidenceIDs: funnel.UnpromotedQuickWinners,
 		})
 	}
-	if shapes.SynthesisHeadroomPct >= synthesisHeadroomMinPct || len(shapes.RegressedVsBaselineCases) > 0 {
-		ev := []string{shapes.ChampionSubmissionID}
+	if shapes.TotalCases >= 2 && (shapes.SynthesisHeadroomPct >= synthesisHeadroomMinPct || (shapes.ChampionSubmissionID != "" && len(shapes.RegressedVsBaselineCases) > 0)) {
+		var ev []string
+		if shapes.ChampionSubmissionID != "" {
+			ev = append(ev, shapes.ChampionSubmissionID)
+		} else {
+			ev = append(ev, cid)
+		}
 		if len(shapes.LaggingVsArchive) > 0 {
 			ev = append(ev, shapes.LaggingVsArchive[0].FasterSubmission)
 		}

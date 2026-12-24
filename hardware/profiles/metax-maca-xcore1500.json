@@ -1,0 +1,101 @@
+{
+  "schema": "karsi-hardware-profile/v1",
+  "id": "metax-maca-xcore1500",
+  "public": true,
+  "fingerprint": {
+    "hardware": {
+      "backend": "maca",
+      "vendor": "MetaX",
+      "device_name": "MetaX MACA XCORE (Generic Public Profile)",
+      "arch": "xcore1500",
+      "device_count": 1,
+      "hardware_id": "macaxcore150"
+    },
+    "toolchain": {
+      "compiler": "mxcc",
+      "offload_arch": "xcore1500",
+      "toolchain_id": "mxccxcore150"
+    },
+    "profile_id": "metax-maca-xcore1500"
+  },
+  "arch_spec": {
+    "name": "xcore1500",
+    "num_cus": 0,
+    "warp_size": 64,
+    "max_threads_per_cu": 0,
+    "max_regs_per_cu": 0,
+    "max_shared_mem_per_cu_bytes": 65536,
+    "max_shared_mem_per_workgroup_bytes": 65536,
+    "l2_cache_bytes": 0,
+    "reg_alloc_granularity": 4,
+    "max_blocks_per_cu": 16,
+    "peak_gflops": 0.0,
+    "copy_bandwidth_gbps": 0.0,
+    "launch_floor_us": 6.0
+  },
+  "metrics": {
+    "topology.warp_size": {
+      "key": "topology.warp_size",
+      "value": 64,
+      "unit": "lanes",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "XCORE executes 64-lane wavefronts; full-wave shuffle/ballot masks must use 64-bit ~0ULL (0xffffffffffffffffULL)."
+    },
+    "topology.wsm_banks": {
+      "key": "topology.wsm_banks",
+      "value": 32,
+      "unit": "banks",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "WSM/BSM uses 32 banks x 4 B/bank; apply 256B XOR swizzle or +4 fp16 (+8 B) stride padding on 128-col tiles."
+    },
+    "topology.mtreg_full_occupancy_ceiling": {
+      "key": "topology.mtreg_full_occupancy_ceiling",
+      "value": 64,
+      "unit": "regs",
+      "scope": "toolchain",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "mtreg <= 64 stays in the full-occupancy zone; 65..128 targets ~50-87.5% occupancy (WSM <= 32 KiB for 2 CTAs/AP); >256 risks scratch spill."
+    },
+    "ceiling.launch_floor_us": {
+      "key": "ceiling.launch_floor_us",
+      "value": 6.0,
+      "unit": "us",
+      "scope": "toolchain",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Typical baseline launch floor; MACA_LAUNCH_MODE=1 drops ~1 us implicit L2 flush overhead on <10 us micro-kernels."
+    }
+  },
+  "findings": [
+    {
+      "id": "maca-local-probe-required",
+      "category": "env",
+      "summary": "Chip-specific AP count, HBM bandwidth, peak FLOPS, and L2 capacity are intentionally left at 0 in public profiles; run examples/maca_adapter/probes/probe_1a_props.cu..1c_mem_latency.cu and record local empirical facts via hw record.",
+      "scope": "hardware",
+      "status": "verified",
+      "evidence": "kb/maca-xcore-occupancy-and-stalls.md"
+    },
+    {
+      "id": "maca-dlink-asm-static-audit",
+      "category": "compiler",
+      "summary": "Compile with mxcc -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose to audit per-thread MT (mtreg), per-wave ST (streg), zero scratch spill, and native __builtin_mxc_mma_* emission before GPU queueing.",
+      "scope": "toolchain",
+      "status": "verified",
+      "evidence": "kb/maca-xcore-occupancy-and-stalls.md"
+    },
+    {
+      "id": "maca-2d-cta-l2-swizzle",
+      "category": "cliff",
+      "summary": "Plain 1D raster CTA launch thrushes small on-chip L2 across wide GEMM/Prefill tiles; group CTAs into 2D L2 tiles (GROUP_M = 4..6) and balance warps (2m x 4n or 4m x 2n) with 4-stage prefetch.",
+      "scope": "hardware",
+      "status": "verified",
+      "evidence": "kb/maca-xcore-occupancy-and-stalls.md"
+    }
+  ],
+  "updated_at": "2026-12-25T00:00:00Z"
+}

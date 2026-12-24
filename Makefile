@@ -1,4 +1,4 @@
-.PHONY: build install test test-race check release-bundle clean
+.PHONY: build install test test-py test-race check release-bundle clean
 
 RUST_BIN := target/release/karsi-verify
 GO_BIN   := bin/kernel-agent-rsi
@@ -12,7 +12,12 @@ build:
 	CGO_ENABLED=0 go build -o bin/karsi-ctl ./cmd/karsi-ctl
 	CGO_ENABLED=0 go build -o bin/karsi-rsi ./cmd/karsi-rsi
 
-test: build
+test-py:
+	python3 -m unittest discover -s examples/_shared -p 'test_*.py'
+	python3 -m unittest discover -s examples/flashinfer_trace_adapter -p 'test_*.py'
+	python3 -m unittest discover -s examples/atrex_triton_adapter -p 'test_*.py'
+
+test: build test-py
 	cargo test --workspace
 	CGO_ENABLED=0 go test -timeout 120s ./...
 

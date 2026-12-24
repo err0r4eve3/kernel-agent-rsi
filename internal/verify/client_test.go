@@ -324,3 +324,52 @@ func TestInferBackendFromArchAndPolicyWithArch(t *testing.T) {
 		t.Fatalf("expected explicit TargetBackend=maca preserved, got %+v", keep)
 	}
 }
+
+func TestAnalyzeProfileHandlesNilSlicesAndCeilingUnderestimation(t *testing.T) {
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	// 1. Nil slices/maps must serialize cleanly without Rust "invalid type: null, expected a sequence".
+	emptyRep, err := c.AnalyzeProfile(ProfileAnalyzeRequest{
+		Backend:  "mcprofiler",
+		ArchSpec: &ArchSpec{Name: "maca-c600"},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeProfile nil slices: %v", err)
+	}
+	if emptyRep.Schema == "" {
+		t.Fatalf("expected non-empty schema on empty profile, got %+v", emptyRep)
+	}
+
+	// 2. 105.1% of peak_gflops WITHOUT dram_bytes or copy_bandwidth_gbps must still emit arch_spec_ceiling_underestimated.
+	dt := 1000.0         // 1 ms
+	flops := 52.55 * 1e9 // 52,550 GFLOPS = 105.1% of 50,000 GFLOPS
+	peak := 50000.0
+	rep, err := c.AnalyzeProfile(ProfileAnalyzeRequest{
+		Backend: "mcprofiler",
+		Kernels: []ProfileKernelInput{{
+			Name:         "gemm_bf16",
+			DeviceTimeUs: &dt,
+			FLOPs:        &flops,
+		}},
+		ArchSpec: &ArchSpec{
+			Name:       "maca-c600",
+			PeakGFLOPS: &peak,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeProfile 105.1%% peak: %v", err)
+	}
+	found := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "arch_spec_ceiling_underestimated") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected arch_spec_ceiling_underestimated warning at 105.1%% peak without dram_bytes, got %+v", rep.Warnings)
+	}
+}

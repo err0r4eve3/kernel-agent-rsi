@@ -113,12 +113,12 @@ func (r *EnforcerRegistry) FindEscalationCandidates(minRepeats int) []EnforcerEn
 // DefaultEnforcers seeds the built-in kernel-agent-rsi rule -> enforcer table.
 func DefaultEnforcers() []EnforcerEntry {
 	return []EnforcerEntry{
-		{RuleID: "no-secret-leak", Title: "No credentials or home paths in L2/L1", Tier: TierGuard, Enforcer: "crates/karsi-core/src/leak.rs + crates/karsi-core/src/lint.rs (ML10)"},
+		{RuleID: "no-secret-leak", Title: "No credentials or home paths in L2/L1", Tier: TierGuard, Enforcer: "crates/karsi-core/src/leak.rs + crates/karsi-core/src/lint/artifact.rs (ML10)"},
 		{RuleID: "no-tampered-l2", Title: "L2 episodes are immutable append-only", Tier: TierGuard, Enforcer: "internal/memory/store.go (AppendEpisode + VerifyEpisodes)"},
 		{RuleID: "single-gpu-writer", Title: "At most 1 RUNNING job per GPU queue", Tier: TierGuard, Enforcer: "internal/queue/queue.go (syscall.Flock)"},
-		{RuleID: "no-broken-source", Title: "L1 sources must reference real L2 episode IDs", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint.rs (ML01)"},
-		{RuleID: "no-security-downgrade", Title: "Block skip-verification / relax-atol notes", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint.rs (ML02 + KP06)"},
-		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint.rs (ML09)"},
+		{RuleID: "no-broken-source", Title: "L1 sources must reference real L2 episode IDs", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML01)"},
+		{RuleID: "no-security-downgrade", Title: "Block skip-verification / relax-atol notes", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs + crates/karsi-core/src/lint/kernel.rs (ML02 + KP06)"},
+		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML09)"},
 		{RuleID: "two-sided-zoo", Title: "Oracle passes legal variants and kills illegal mutants", Tier: TierGate, Enforcer: "crates/karsi-core/src/oracle.rs (zoo_audit)"},
 		{RuleID: "memory-replay-gate", Title: "Staged memory passes zero-regression replay outside $HOME", Tier: TierGate, Enforcer: "internal/rsi/gate.go (RunGate)"},
 		{RuleID: "no-missing-native-sig", Title: "Missing native binary signature fails closed as CHECK_MEASUREMENT", Tier: TierGuard, Enforcer: "crates/karsi-core/src/verdict.rs + internal/adapter/gpu_exec*.go"},

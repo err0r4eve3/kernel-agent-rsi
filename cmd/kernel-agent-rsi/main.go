@@ -26,6 +26,10 @@ func main() {
 		err = cmdLeakCheck(args)
 	case "demo":
 		err = cmdDemo()
+	case "doctor":
+		err = cmdDoctor(args)
+	case "init":
+		err = cmdInit(args)
 	case "lint":
 		err = cmdLint(args)
 	case "memory":
@@ -93,8 +97,10 @@ Commands:
   selftest                       Run Rust Variant Zoo + lint + UQ self-tests
   leak-check [path]              Scan path for secrets/home paths (--selftest, --patterns-file)
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
+  doctor                         Run container/host environment, GPU lock, toolchain, SQLite, and adapter preflight checks
+  init                           Scaffold a T0-verified evaluation adapter and baseline kernel (--backend triton|cuda|maca|c)
   lint kernel|memory|ledger      Run unified Rust mechanical linter
-  memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy
+  memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy|export-bundle|import-bundle
   hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR

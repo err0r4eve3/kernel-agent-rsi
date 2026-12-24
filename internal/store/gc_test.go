@@ -1,0 +1,91 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestVacuumAndPruneTelemetry(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "gc.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	oldTS := time.Now().UTC().Add(-15 * 24 * time.Hour).Format(time.RFC3339Nano)
+	freshTS := time.Now().UTC().Format(time.RFC3339Nano)
+	bigPayload := strings.Repeat("telemetry-payload-", 400)
+
+	for i := 0; i < 40; i++ {
+		if _, err := db.RecordProbeEvent(ctx, ProbeEvent{
+			ProbeID:   "host",
+			Kind:      "host",
+			Status:    "pass",
+			Reasons:   []string{bigPayload},
+			CreatedAt: oldTS,
+		}); err != nil {
+			t.Fatalf("RecordProbeEvent old: %v", err)
+		}
+	}
+	if _, err := db.RecordProbeEvent(ctx, ProbeEvent{
+		ProbeID:   "host",
+		Kind:      "host",
+		Status:    "pass",
+		CreatedAt: freshTS,
+	}); err != nil {
+		t.Fatalf("RecordProbeEvent fresh: %v", err)
+	}
+
+	if err := db.UpsertSchedulerJob(ctx, SchedulerJob{
+		JobID:     "job-old-done",
+		Kind:      "gpu",
+		State:     "SUCCEEDED",
+		ErrorText: bigPayload,
+		CreatedAt: oldTS,
+		UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatalf("UpsertSchedulerJob old done: %v", err)
+	}
+	if err := db.UpsertSchedulerJob(ctx, SchedulerJob{
+		JobID:     "job-old-running",
+		Kind:      "gpu",
+		State:     "RUNNING",
+		CreatedAt: oldTS,
+		UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatalf("UpsertSchedulerJob old running: %v", err)
+	}
+
+	dryRep, err := db.VacuumAndPruneTelemetry(ctx, 7, true)
+	if err != nil {
+		t.Fatalf("VacuumAndPruneTelemetry dryRun: %v", err)
+	}
+	if dryRep.DeletedProbeEvents != 40 || dryRep.DeletedSchedulerJobs != 1 {
+		t.Fatalf("unexpected dryRun counts: %+v", dryRep)
+	}
+
+	rep, err := db.VacuumAndPruneTelemetry(ctx, 7, false)
+	if err != nil {
+		t.Fatalf("VacuumAndPruneTelemetry: %v", err)
+	}
+	if rep.DeletedProbeEvents != 40 || rep.DeletedSchedulerJobs != 1 {
+		t.Fatalf("unexpected prune counts: %+v", rep)
+	}
+	if rep.ReclaimedBytes <= 0 {
+		t.Fatalf("expected positive reclaimed bytes after VACUUM, got %+v", rep)
+	}
+
+	remProbes, err := db.ListProbeEvents(ctx, "", 10)
+	if err != nil || len(remProbes) != 1 {
+		t.Fatalf("expected 1 fresh probe event remaining, got %d (err=%v)", len(remProbes), err)
+	}
+	remJobs, err := db.ListSchedulerJobs(ctx, "", 10)
+	if err != nil || len(remJobs) != 1 || remJobs[0].JobID != "job-old-running" {
+		t.Fatalf("expected RUNNING job preserved, got %+v (err=%v)", remJobs, err)
+	}
+}

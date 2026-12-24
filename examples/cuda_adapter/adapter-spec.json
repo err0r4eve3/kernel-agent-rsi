@@ -1,9 +1,11 @@
 {
   "compile_cmd": ["nvcc", "-O3", "--ptxas-options=-v", "-arch=sm_89", "{spec_dir}/harness.cu", "{source}", "-o", "{artifact}"],
   "reference_cmd": ["{spec_dir}/build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
+  "reference_multi_cmd": ["{spec_dir}/build/reference_runner", "--cases", "{cases}", "--mode", "{mode}", "--seed", "{seed}", "--ref-dir", "{ref_dir}"],
+  "inspect_workloads_cmd": ["{spec_dir}/build/reference_runner", "--inspect-cases", "{cases}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
   "sanitizer_cmd": ["compute-sanitizer", "--error-exitcode", "1", "{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
   "harness_files": ["harness.cu", "reference_runner.cu"],
   "structured_errors": true,
   "timeout_sec": 120,

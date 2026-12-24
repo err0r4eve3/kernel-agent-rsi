@@ -99,6 +99,69 @@ func sanitizeMcProfDuty(k *verify.ProfileKernelInput) []string {
 	return warnings
 }
 
+func sanitizeMcProfCounters(k *verify.ProfileKernelInput) []string {
+	warnings := sanitizeMcProfDuty(k)
+	rawHas := func(key string) (float64, bool) {
+		for rk, rv := range k.RawMetrics {
+			if strings.EqualFold(rk, key) {
+				return rv, true
+			}
+		}
+		return 0, false
+	}
+
+	l2WriteQueries, hasL2Write := rawHas("l2_write_sector_queries")
+	if !hasL2Write {
+		q0, ok0 := rawHas("l2_subp0_total_write_sector_queries")
+		q1, ok1 := rawHas("l2_subp1_total_write_sector_queries")
+		if ok0 || ok1 {
+			l2WriteQueries = q0 + q1
+			hasL2Write = true
+		}
+	}
+	dramWriteSectors, hasDramWrite := rawHas("dram_write_sectors")
+	if !hasDramWrite {
+		w0, ok0 := rawHas("fb_subp0_write_sectors")
+		w1, ok1 := rawHas("fb_subp1_write_sectors")
+		if ok0 || ok1 {
+			dramWriteSectors = w0 + w1
+			hasDramWrite = true
+		}
+	}
+	if hasL2Write && l2WriteQueries > 0 {
+		l2WriteBytes := l2WriteQueries * 32.0
+		refBytes := float64(1 << 20)
+		if k.DRAMBytes != nil && *k.DRAMBytes > refBytes {
+			refBytes = *k.DRAMBytes
+		}
+		if hasDramWrite && dramWriteSectors == 0 && l2WriteBytes > 64.0*refBytes {
+			warnings = append(warnings, fmt.Sprintf(
+				"mcpti_unmapped_or_skewed_l2_write: l2_write_sector_queries=%.0f (%.1f MiB) with dram_write_sectors=0 exceeds 64x DRAM reference (%.1f MiB); counter offset or subpartition mux is likely unmapped — do not infer on-chip L2 write bottleneck",
+				l2WriteQueries, l2WriteBytes/float64(1<<20), refBytes/float64(1<<20),
+			))
+		}
+	}
+
+	instExec, hasInst := rawHas("inst_executed")
+	tpSum, hasTPSum := rawHas("tensor_pipe_active_cycles_sum")
+	if !hasTPSum {
+		anyTP := false
+		for i := 0; i < 4; i++ {
+			if v, ok := rawHas(fmt.Sprintf("tensor_pipe_active_cycles_s%d", i)); ok {
+				tpSum += v
+				anyTP = true
+			}
+		}
+		hasTPSum = anyTP
+	}
+	if hasTPSum && tpSum == 0 && hasInst && instExec > 0 {
+		warnings = append(warnings,
+			"mcpti_zero_tensor_pipe_counters: tensor_pipe_active_cycles read 0 while inst_executed > 0; tensor-pipe PMCs are unmapped or gated on this driver — do not infer 0% matrix-pipe utilization",
+		)
+	}
+	return warnings
+}
+
 // ParseMcProfilerPath parses a single JSON/CSV file or an mcProfiler output directory.
 func ParseMcProfilerPath(path string) (RawProfile, error) {
 	info, err := os.Stat(path)
@@ -198,20 +261,20 @@ func mcprofString(m map[string]any, keys ...string) string {
 
 func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 	k := verify.ProfileKernelInput{RawMetrics: map[string]float64{}}
-	k.Name = mcprofString(m, "name", "kernel_name", "kernel", "kernelName")
+	k.Name = mcprofString(m, "name", "kernel_name", "kernel", "kernelName", "case")
 	// Capture numeric metrics first so fixed-window keys are preserved for Rust warnings.
 	for key, val := range m {
 		if fv, ok := val.(float64); ok {
 			k.RawMetrics[key] = fv
 		} else if sv, ok := val.(string); ok {
-			if fv, ok2 := parseCleanFloat(sv); ok2 && !strings.Contains(strings.ToLower(key), "name") {
+			if fv, ok2 := parseCleanFloat(sv); ok2 && !strings.Contains(strings.ToLower(key), "name") && !strings.EqualFold(key, "case") {
 				k.RawMetrics[key] = fv
 			}
 		}
 	}
 
 	// Never derive device_time_us from total_cycles (mcProfiler fixed sampling window).
-	if v, ok := mcprofNumeric(m, "device_time_us", "duration_us", "kernel_time_us"); ok && v > 0 {
+	if v, ok := mcprofNumeric(m, "device_time_us", "duration_us", "kernel_time_us", "elapsed_us_per_iter"); ok && v > 0 {
 		k.DeviceTimeUs = floatPtr(v)
 	} else if v, ok := mcprofNumeric(m, "device_time_ns", "duration_ns"); ok && v > 0 {
 		k.DeviceTimeUs = floatPtr(v / 1000.0)
@@ -231,7 +294,7 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 	if v, ok := mcprofNumeric(m, "shared_mem_bytes", "lds_bytes", "smem_bytes", "wsm_bytes", "bsm_bytes"); ok && v >= 0 {
 		k.SharedMemBytes = uintPtr(uint64(v + 0.5))
 	}
-	if v, ok := mcprofNumeric(m, "dram_bytes", "global_bytes", "hbm_bytes"); ok && v >= 0 {
+	if v, ok := mcprofNumeric(m, "dram_bytes", "global_bytes", "hbm_bytes", "dram_bytes_per_iter"); ok && v >= 0 {
 		k.DRAMBytes = floatPtr(v)
 	}
 	if v, ok := mcprofNumeric(m, "flops"); ok && v >= 0 {
@@ -282,8 +345,8 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 		}
 	}
 
-	// Parse nested metrics map if present (common in event_batch_*.json).
-	if nested, ok := m["metrics"].(map[string]any); ok {
+	// Parse nested metrics / MCPTI derived & domain maps if present.
+	mergeNested := func(nested map[string]any) {
 		sub, _ := parseMcProfKernelMap(nested)
 		if k.DeviceTimeUs == nil {
 			k.DeviceTimeUs = sub.DeviceTimeUs
@@ -326,6 +389,19 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 		}
 		for rk, rv := range sub.RawMetrics {
 			k.RawMetrics[rk] = rv
+		}
+	}
+	if nested, ok := m["metrics"].(map[string]any); ok {
+		mergeNested(nested)
+	}
+	if derived, ok := m["derived"].(map[string]any); ok {
+		mergeNested(derived)
+	}
+	if counters, ok := m["counters"].(map[string]any); ok {
+		for _, dv := range counters {
+			if dm, ok2 := dv.(map[string]any); ok2 {
+				mergeNested(dm)
+			}
 		}
 	}
 
@@ -378,7 +454,7 @@ func ParseMcProfilerJSON(raw []byte) (RawProfile, error) {
 
 	for _, item := range items {
 		if k, ok := parseMcProfKernelMap(item); ok {
-			prof.Warnings = append(prof.Warnings, sanitizeMcProfDuty(&k)...)
+			prof.Warnings = append(prof.Warnings, sanitizeMcProfCounters(&k)...)
 			prof.Kernels = append(prof.Kernels, k)
 		}
 	}
@@ -411,7 +487,7 @@ func ParseMcProfilerCSV(raw []byte) (RawProfile, error) {
 			m[strings.TrimSpace(h)] = strings.TrimSpace(rec[i])
 		}
 		if k, ok := parseMcProfKernelMap(m); ok {
-			prof.Warnings = append(prof.Warnings, sanitizeMcProfDuty(&k)...)
+			prof.Warnings = append(prof.Warnings, sanitizeMcProfCounters(&k)...)
 			prof.Kernels = append(prof.Kernels, k)
 		}
 	}

@@ -149,3 +149,99 @@ func TestAuditLedgerPathsDetectsAllHistoricalPatternsReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditSingleCaseUnacceptedCampaignSkipsFalseChampionAndSynthesis(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "single_case.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	ctx := context.Background()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-1case", State: "active"}); err != nil {
+		t.Fatalf("create campaign: %v", err)
+	}
+	maxSubs := int64(8)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "camp-1case",
+		BaselineSHA256: strings.Repeat("b", 64),
+		MaxSubmissions: &maxSubs,
+		StartedAt:      "2026-12-24T02:00:00Z",
+	}); err != nil {
+		t.Fatalf("create contract: %v", err)
+	}
+	addScore := func(dedup, sha, created, started, finished string, gpuMS int64, res string) {
+		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID:   "camp-1case",
+			DedupKey:     dedup,
+			Purpose:      "score",
+			ParentID:     "root",
+			ParentSHA256: strings.Repeat("b", 64),
+			SourceSHA256: sha,
+			SourceExt:    ".cu",
+			Family:       "cta-swizzle",
+			Hypothesis:   "single case",
+		})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-1case", "w1"); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+			State:      store.SubmissionDone,
+			GPUMillis:  gpuMS,
+			ResultJSON: res,
+		}); ferr != nil {
+			t.Fatal(ferr)
+		}
+		if uerr := db.WithTx(ctx, func(conn *sql.Conn) error {
+			_, e := conn.ExecContext(ctx, `UPDATE campaign_submissions SET created_at=?, started_at=?, finished_at=? WHERE id=?`,
+				created, started, finished, sub.ID)
+			return e
+		}); uerr != nil {
+			t.Fatal(uerr)
+		}
+	}
+	// Two rejected 1-case score submissions with 300s host compile+eval wall time vs 20s GPU time.
+	addScore("s1", strings.Repeat("c", 64),
+		"2026-12-24T02:00:00Z", "2026-12-24T02:00:00Z", "2026-12-24T02:05:00Z", 20000,
+		`{"verdict":"NOISY","accepted":false,"gain_vs_baseline_pct":1.2,"cases":[{"case":2,"verdict":"NOISY","baseline_us":1520,"candidate_us":1502}]}`)
+	addScore("s2", strings.Repeat("d", 64),
+		"2026-12-24T02:05:10Z", "2026-12-24T02:05:10Z", "2026-12-24T02:10:10Z", 20000,
+		`{"verdict":"REGRESSION","accepted":false,"gain_vs_baseline_pct":-4.5,"cases":[{"case":2,"verdict":"REGRESSION","baseline_us":1520,"candidate_us":1588}]}`)
+	_ = db.Close()
+
+	suite, err := AuditLedgerPaths(ctx, []string{dbPath}, "")
+	if err != nil {
+		t.Fatalf("AuditLedgerPaths: %v", err)
+	}
+	if len(suite.Campaigns) != 1 {
+		t.Fatalf("expected 1 campaign, got %d", len(suite.Campaigns))
+	}
+	c := suite.Campaigns[0]
+	if c.Shapes.ChampionSubmissionID != "" {
+		t.Fatalf("expected empty ChampionSubmissionID when zero score submissions accepted, got %q", c.Shapes.ChampionSubmissionID)
+	}
+	if c.Shapes.TotalCases != 1 || c.Shapes.SynthesisHeadroomPct != 0 {
+		t.Fatalf("expected 1 case with 0 synthesis headroom, got %+v", c.Shapes)
+	}
+	if c.Funnel.EvalSlotOccupancyPct <= c.Funnel.GPUUtilizationPct || c.Funnel.EvalSlotOccupancyPct < 90 {
+		t.Fatalf("expected high EvalSlotOccupancyPct (>90%%) vs low GPUUtilizationPct, got slot=%.1f%% gpu=%.1f%%",
+			c.Funnel.EvalSlotOccupancyPct, c.Funnel.GPUUtilizationPct)
+	}
+	for _, act := range c.Actions {
+		if act.Category == "per-shape-regression-or-synthesis" {
+			t.Fatalf("single-case unaccepted campaign must not recommend per-shape-regression-or-synthesis: %+v", act)
+		}
+	}
+	foundHeavy := false
+	for _, act := range c.Actions {
+		if act.Category == "heavy-t2-score-cost" && strings.Contains(act.Summary, "eval-slot occupancy") {
+			foundHeavy = true
+		}
+	}
+	if !foundHeavy {
+		t.Fatalf("expected heavy-t2-score-cost action reporting eval-slot occupancy, got %+v", c.Actions)
+	}
+}

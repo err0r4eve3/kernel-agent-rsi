@@ -22,6 +22,7 @@ import (
 )
 
 func TestRealCompiledCFlashMLAEndToEnd(t *testing.T) {
+	t.Parallel()
 	ccPath, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skip("cc not available on PATH")
@@ -255,6 +256,7 @@ int main(int argc, char** argv) {
 			{OpType: "flash_mla", Batch: 1, NumHeadsQ: 8, NumHeadsKV: 1, SeqQ: 1, SeqKV: 1024, HeadDimQK: 576, HeadDimV: 512, DtypeBytes: 2, KVDtypeBytes: &kvb, MeasuredUs: 200},
 		},
 		Strategy:          StrategyHillClimb,
+		DeviceIndices:     []int{1000 + int(lifecycleDevice.Add(1))},
 		Budget:            3,
 		MaxRepairAttempts: 2,
 		DisableEarlyStop:  true,

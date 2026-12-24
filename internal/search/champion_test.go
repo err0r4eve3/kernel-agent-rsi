@@ -16,6 +16,7 @@ import (
 // lucky draw (winner's curse) became the reported champion. Here the candidate looks 20%
 // faster on the loop's inputs but is identical on the fresh confirmation inputs.
 func TestChampionConfirmationDemotesUnconfirmedWinner(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -53,6 +54,7 @@ func TestChampionConfirmationDemotesUnconfirmedWinner(t *testing.T) {
 		SkipT0:           true,
 		PairedProcs:      4,
 		PairedSamples:    4,
+		DeviceIndices:    []int{1000 + int(lifecycleDevice.Add(1))},
 		TimingMode:       "warm",
 		DisableEarlyStop: true,
 	})
@@ -80,6 +82,7 @@ func TestChampionConfirmationDemotesUnconfirmedWinner(t *testing.T) {
 }
 
 func TestBaselineProfileCmdPopulatesBriefAndTelemetry(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +122,7 @@ func TestBaselineProfileCmdPopulatesBriefAndTelemetry(t *testing.T) {
 		SkipT0:           true,
 		PairedProcs:      4,
 		PairedSamples:    4,
+		DeviceIndices:    []int{1000 + int(lifecycleDevice.Add(1))},
 		TimingMode:       "warm",
 		DisableEarlyStop: true,
 		ProfileCmd:       []string{"/bin/sh", "-c", "echo \"case $2: 512 GB/s baseline-prof\"", "sh", "{source}", "{case}"},
@@ -139,6 +143,7 @@ func TestBaselineProfileCmdPopulatesBriefAndTelemetry(t *testing.T) {
 // confirmation subprocesses so the lingering resident worker is not flagged as a foreign
 // GPU compute process (foreign_procs_before=1 -> CHECK_MEASUREMENT).
 func TestConfirmChampionClosesResidentWorkerBeforeIsolatedRetest(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +207,7 @@ func TestConfirmChampionClosesResidentWorkerBeforeIsolatedRetest(t *testing.T) {
 		SkipT0:           true,
 		PairedProcs:      4,
 		PairedSamples:    4,
+		DeviceIndices:    []int{1000 + int(lifecycleDevice.Add(1))},
 		TimingMode:       "warm",
 		DisableEarlyStop: true,
 	})

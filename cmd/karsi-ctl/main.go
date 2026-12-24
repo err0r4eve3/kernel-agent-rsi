@@ -45,6 +45,8 @@ func run(args []string) error {
 		return cmdTop(args[1:])
 	case "explain":
 		return cmdExplain(args[1:])
+	case "gc":
+		return cmdGC(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -54,14 +56,15 @@ func usage() {
 	fmt.Println(`karsi-ctl — SQLite campaign, critical review, Harness2 surface, and AX gateway CLI
 
 Commands:
-  campaign init|seal|verify|round-open|round-close|headroom
+  campaign init|seal|verify|round-open|round-close|headroom (legacy protocol rounds; for external-agent campaigns use 'kernel-agent-rsi campaign' & 'karsi-ctl top')
   review   claim|stop|list
   harness  validate|experience-put|experience-search
   gateway  serve
   task     create|resume|suspend|branch|list
   top      low-attention campaign TUI & summary table (--db [--table|--once|--json])
   watch    live terminal monitor (--db/--summary/--queue/--guard-log --once)
-  explain  render white-box causal attribution waterfall (--run-dir [--json])`)
+  explain  render white-box causal attribution waterfall (--run-dir [--json])
+  gc       prune closed-campaign scratch artifacts, stale telemetry rows, and VACUUM SQLite (--root|--db)`)
 }
 
 func printJSON(v any) error {

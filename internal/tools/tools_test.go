@@ -283,7 +283,9 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 }
 
 type captureFrictionOps struct {
-	got CampaignFrictionArgs
+	got       CampaignFrictionArgs
+	gotFinish CampaignFinishArgs
+	gotSweep  CampaignSweepArgs
 }
 
 func (c *captureFrictionOps) Start(context.Context, CampaignStartArgs) (any, error) { return nil, nil }
@@ -291,12 +293,16 @@ func (c *captureFrictionOps) Next(context.Context, CampaignNextArgs) (any, error
 func (c *captureFrictionOps) Submit(context.Context, CampaignSubmitArgs) (any, error) {
 	return nil, nil
 }
-func (c *captureFrictionOps) Sweep(context.Context, CampaignSweepArgs) (any, error) { return nil, nil }
+func (c *captureFrictionOps) Sweep(_ context.Context, a CampaignSweepArgs) (any, error) {
+	c.gotSweep = a
+	return map[string]any{"ok": true}, nil
+}
 func (c *captureFrictionOps) Result(context.Context, CampaignResultArgs) (any, error) {
 	return nil, nil
 }
-func (c *captureFrictionOps) Finish(context.Context, CampaignFinishArgs) (any, error) {
-	return nil, nil
+func (c *captureFrictionOps) Finish(_ context.Context, a CampaignFinishArgs) (any, error) {
+	c.gotFinish = a
+	return map[string]any{"ok": true}, nil
 }
 func (c *captureFrictionOps) ObserveToolError(context.Context, string, string, string) string {
 	return ""
@@ -323,5 +329,29 @@ func TestCampaignFrictionRegistryAcceptsUnknownKindAndSymptomFields(t *testing.T
 	}
 	if ops.got.Kind != "tool_bug" || ops.got.Pattern != "eval.slow-loader" || ops.got.Tried == "" || ops.got.Workaround == "" {
 		t.Fatalf("unexpected decoded args: %+v", ops.got)
+	}
+
+	schemas := make(map[string]map[string]any)
+	for _, td := range reg.MCPTools() {
+		name, _ := td["name"].(string)
+		if is, ok := td["inputSchema"].(map[string]any); ok {
+			if props, ok := is["properties"].(map[string]any); ok {
+				schemas[name] = props
+			}
+		}
+	}
+	for _, toolName := range []string{"campaign_finish", "campaign_sweep"} {
+		if schemas[toolName]["wait_seconds"] == nil {
+			t.Fatalf("%s schema missing wait_seconds: %+v", toolName, schemas[toolName])
+		}
+	}
+
+	finRes := reg.Dispatch(context.Background(), "campaign_finish", json.RawMessage(`{"wait_seconds":45}`))
+	if !finRes.OK || ops.gotFinish.WaitSeconds == nil || *ops.gotFinish.WaitSeconds != 45 {
+		t.Fatalf("campaign_finish wait_seconds decode failed: res=%+v got=%+v", finRes, ops.gotFinish)
+	}
+	swRes := reg.Dispatch(context.Background(), "campaign_sweep", json.RawMessage(`{"mode":"knobs","wait_seconds":60}`))
+	if !swRes.OK || ops.gotSweep.WaitSeconds == nil || *ops.gotSweep.WaitSeconds != 60 {
+		t.Fatalf("campaign_sweep wait_seconds decode failed: res=%+v got=%+v", swRes, ops.gotSweep)
 	}
 }

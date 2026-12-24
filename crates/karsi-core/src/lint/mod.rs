@@ -1,0 +1,210 @@
+//! Unified mechanical linter and rule-based secret redactor for kernel sources,
+//! three-layer provenance memory notes, and 11-column experiment ledgers.
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+pub const LEDGER_COLUMNS: [&str; 11] = [
+    "id",
+    "timestamp",
+    "parent",
+    "target_cases",
+    "mechanism_family",
+    "hypothesis",
+    "exact_change",
+    "correctness",
+    "local_result",
+    "decision",
+    "notes",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintDiagnostic {
+    pub rule_id: String,
+    pub severity: Severity,
+    pub line: usize,
+    pub message: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintReport {
+    pub domain: String,
+    pub passed: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub diagnostics: Vec<LintDiagnostic>,
+}
+
+pub(super) fn build_report(domain: &str, mut diagnostics: Vec<LintDiagnostic>) -> LintReport {
+    diagnostics.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.rule_id.cmp(&b.rule_id)));
+    let error_count = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let warning_count = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    LintReport {
+        domain: domain.into(),
+        passed: error_count == 0,
+        error_count,
+        warning_count,
+        diagnostics,
+    }
+}
+
+pub(super) fn excerpt_of(line: &str) -> String {
+    line.trim().chars().take(120).collect()
+}
+
+pub(super) fn secret_rules() -> Vec<(&'static str, Regex)> {
+    vec![
+        ("macos_home_path", Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap()),
+        ("linux_home_path", Regex::new(r"/home/[A-Za-z0-9._-]+/").unwrap()),
+        ("github_token", Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap()),
+        ("openai_key", Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap()),
+        ("aws_access_key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
+        ("slack_token", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap()),
+        (
+            "private_key_block",
+            Regex::new(&format!(r"-----{} [A-Z0-9 ]*{}-----", "BEGIN", "PRIVATE KEY")).unwrap(),
+        ),
+        (
+            "sshpass_literal",
+            Regex::new(&format!(r"(?i)\bssh{}\s+-p\b", "pass")).unwrap(),
+        ),
+    ]
+}
+
+/// Deterministic rule-based secret and home-path redaction (never delegates to an LLM).
+pub fn redact_secrets(text: &str) -> (String, usize) {
+    let rules = secret_rules();
+    let mut current = text.to_string();
+    let mut total = 0usize;
+    for (name, re) in rules {
+        let mut count = 0usize;
+        let replacement = format!("[REDACTED:{name}]");
+        let next = re
+            .replace_all(&current, |_caps: &regex::Captures<'_>| {
+                count += 1;
+                replacement.as_str()
+            })
+            .into_owned();
+        current = next;
+        total += count;
+    }
+    (current, total)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightPolicy {
+    #[serde(default = "default_banned_imports")]
+    pub banned_imports: Vec<String>,
+    #[serde(default = "default_banned_attrs")]
+    pub banned_attrs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub banned_private_attrs: bool,
+    #[serde(default = "default_banned_dotted_attrs")]
+    pub banned_dotted_attrs: Vec<String>,
+    #[serde(default)]
+    pub forbid_classes: bool,
+    #[serde(default = "default_banned_calls")]
+    pub banned_calls: Vec<String>,
+    #[serde(default)]
+    pub banned_substrings: Vec<String>,
+    #[serde(default)]
+    pub allow_private_attr_names: Vec<String>,
+    #[serde(default)]
+    pub allow_dynamic_tokens: Vec<String>,
+    #[serde(default)]
+    pub allow_cuda_tokens: Vec<String>,
+    #[serde(default = "default_auto_lang")]
+    pub language: String,
+    #[serde(default)]
+    pub target_warp_size: Option<u64>,
+    #[serde(default)]
+    pub target_backend: Option<String>,
+    #[serde(default)]
+    pub strict_fp32: bool,
+    #[serde(default)]
+    pub max_threads_per_block: Option<u64>,
+    #[serde(default)]
+    pub strict_portability: bool,
+    /// KP15: the candidate file holds only the kernel. Entry points, timing, stdout,
+    /// process exit, symbol interposition, and runtime monkeypatching belong to the
+    /// framework-owned harness. On by default (review finding: KP rules did not stop
+    /// a CUDA candidate from editing its own tolerance or timing output).
+    #[serde(default = "default_true")]
+    pub harness_boundary: bool,
+}
+
+fn default_banned_imports() -> Vec<String> {
+    ["re", "subprocess", "urllib", "socket"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+fn default_banned_attrs() -> Vec<String> {
+    vec!["TL_DEVICE_COMPILE_FLAGS".into()]
+}
+fn default_banned_dotted_attrs() -> Vec<String> {
+    vec!["torch.device".into()]
+}
+fn default_banned_calls() -> Vec<String> {
+    ["T.import_source", "T.call_extern"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_auto_lang() -> String {
+    "auto".into()
+}
+
+impl Default for PreflightPolicy {
+    fn default() -> Self {
+        Self {
+            banned_imports: default_banned_imports(),
+            banned_attrs: default_banned_attrs(),
+            banned_private_attrs: true,
+            banned_dotted_attrs: default_banned_dotted_attrs(),
+            forbid_classes: false,
+            banned_calls: default_banned_calls(),
+            banned_substrings: Vec::new(),
+            allow_private_attr_names: Vec::new(),
+            allow_dynamic_tokens: Vec::new(),
+            allow_cuda_tokens: Vec::new(),
+            language: default_auto_lang(),
+            target_warp_size: None,
+            target_backend: None,
+            strict_fp32: false,
+            max_threads_per_block: None,
+            strict_portability: false,
+            harness_boundary: true,
+        }
+    }
+}
+
+
+mod artifact;
+mod kernel;
+mod lexer;
+mod selftest;
+#[cfg(test)]
+mod tests;
+
+pub use artifact::{lint_ledger_tsv, lint_memory_note, MemoryLintConfig};
+pub use kernel::lint_kernel_source;
+pub use lexer::{strip_comments_and_strings, strip_comments_and_strings_for_lang};
+pub use selftest::{selftest_lint, LintSelftestReport};

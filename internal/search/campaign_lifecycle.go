@@ -1,0 +1,258 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+)
+
+// inspectOnce keeps the input statistics of the cases. It routes GPU acquisition through
+// internal/scheduler so inspection jobs are admitted and persisted in scheduler_jobs.
+// When the GPU stays busy it keeps nothing, and the first worker tries again.
+func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg OptimizeConfig, dir string) error {
+	path := filepath.Join(dir, "workloads.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	device := 0
+	if len(cfg.DeviceIndices) > 0 {
+		device = cfg.DeviceIndices[0]
+	}
+	runInspect := func(sctx context.Context) error {
+		lockCtx, cancel := context.WithCancel(sctx) // no deadline: the inspection itself runs under this context
+		defer cancel()
+		timer := time.AfterFunc(inspectTimeout/2, cancel)
+		held, unlock, err := adapter.LockDevice(lockCtx, device)
+		if !timer.Stop() && sctx.Err() == nil {
+			if err == nil {
+				unlock()
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		rep, err := cfg.Adapter.InspectWorkloads(held, cfg.Cases, inspectTimeout)
+		if err != nil {
+			rep = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
+		}
+		b, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(path, b, 0o644)
+	}
+	if db == nil {
+		return runInspect(ctx)
+	}
+	sched := scheduler.New(nil, nil, db)
+	_, err := sched.Submit(ctx, scheduler.WorkItem{
+		CampaignID: campaignID,
+		Kind:       scheduler.ResourceGPU,
+		Slot:       fmt.Sprintf("slot-%d", device),
+		Execute:    runInspect,
+	})
+	return err
+}
+
+func stageDreamOnConfirmedCampaign(root, explicitMemRoot, campaignID string) {
+	memDir := strings.TrimSpace(explicitMemRoot)
+	if memDir == "" || strings.EqualFold(memDir, "none") || strings.EqualFold(memDir, "off") || strings.EqualFold(memDir, "disabled") {
+		memDir = filepath.Join(root, "memory")
+	}
+	if st, err := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); err != nil || st.Size() == 0 {
+		return
+	}
+	ms, err := memory.Open(memDir, nil)
+	if err != nil {
+		return
+	}
+	defer ms.Close()
+	runID := "campaign-" + memory.SafeID(campaignID)
+	_, _ = rsi.Dream(ms, runID, rsi.DeterministicSynthesizer)
+}
+
+// Worker evaluates the waiting submissions of a campaign. The queue starts it in its own process.
+func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
+	o, closeDB, err := s.open(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+	cfg, closeAll, err := s.Connect(o.spec)
+	if err != nil {
+		return err
+	}
+	defer closeAll()
+	if err := inspectOnce(ctx, o.DB, o.ID, cfg, o.Dir); err != nil {
+		return err
+	}
+	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
+	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (campaign.Evaluation, error) {
+		return evalSubmission(ctx, cfg, sub, path)
+	})
+}
+
+func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *openCampaign, explicitWait bool, remaining time.Duration) bool {
+	if ctx.Err() != nil || !isSynthesizableExt(filepath.Ext(o.baseline)) {
+		return false
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return false
+	}
+	lastScoreWasSynth := false
+	for _, sub := range subs {
+		if sub.QuotaExempt || sub.Purpose == store.PurposeConfirm {
+			return false
+		}
+		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
+			lastScoreWasSynth = sub.Family == "bucket_router_synthesis"
+		}
+	}
+	if lastScoreWasSynth {
+		return false
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return false
+	}
+	numCases := len(r.cfg.Cases)
+	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases) >= 2
+	closeAll()
+	if !hasOpportunity || (explicitWait && remaining <= 0) {
+		return false
+	}
+	var sweepWait *int
+	if explicitWait {
+		waitSec := max(1, int(remaining/time.Second))
+		sweepWait = &waitSec
+	}
+	raw, err := s.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign:    o.ID,
+		Mode:        "synthesize",
+		WaitSeconds: sweepWait,
+		Promote:     true,
+	})
+	if err != nil {
+		return false
+	}
+	rep, ok := raw.(CampaignSweepReply)
+	if !ok || !rep.Synthesized || rep.PromotedSubmission == nil {
+		return false
+	}
+	if remaining > 0 {
+		_, _ = o.Wait(ctx, rep.PromotedSubmission.ID, remaining)
+	}
+	return true
+}
+
+func countSynthesisSpecialists(subs []store.Submission, numCases int) int {
+	n := 0
+	for _, sub := range subs {
+		if sub.ZeroGPUT0 || sub.State != store.SubmissionDone || sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
+			continue
+		}
+		v := resultVerdict(sub)
+		if v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases)) {
+			n++
+		}
+	}
+	return n
+}
+
+// CampaignExportReply is returned by Export when a CONFIRMED champion is written to disk.
+type CampaignExportReply struct {
+	Campaign     string  `json:"campaign"`
+	ChampionID   string  `json:"champion_id"`
+	Verdict      string  `json:"verdict"`
+	SourceSHA256 string  `json:"source_sha256"`
+	GainPct      float64 `json:"gain_vs_baseline_pct"`
+	OutPath      string  `json:"out_path"`
+}
+
+// Export writes the campaign's winning kernel to outPath strictly when fresh-seed confirmation
+// passed (verdict == "CONFIRMED"), blocking accidental export of unconfirmed or failed-confirm nodes.
+func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string) (CampaignExportReply, error) {
+	if strings.TrimSpace(outPath) == "" {
+		return CampaignExportReply{}, errors.New("--out path is required for campaign export")
+	}
+	o, closeDB, err := s.open(ctx, campaignID)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	defer closeDB()
+	c, err := o.DB.GetCampaign(ctx, o.ID)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	rep, err := o.report(ctx, c)
+	if err != nil {
+		return CampaignExportReply{}, err
+	}
+	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" || rep.Champion.Champion == "" {
+		return CampaignExportReply{}, fmt.Errorf("campaign %q has no CONFIRMED champion (state=%s, conclusion=%q); refusing to export unconfirmed kernel", o.ID, rep.State, rep.Conclusion)
+	}
+	srcPath := rep.Champion.SourcePath
+	if srcPath == "" && rep.Champion.SourceSHA != "" {
+		srcPath = o.SourcePath(rep.Champion.SourceSHA, filepath.Ext(o.baseline))
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return CampaignExportReply{}, fmt.Errorf("read confirmed champion source %s: %w", srcPath, err)
+	}
+	if wantSHA := strings.TrimSpace(rep.Champion.SourceSHA); wantSHA != "" {
+		if got := hashContent(string(data)); got != wantSHA {
+			return CampaignExportReply{}, fmt.Errorf("%w: %s has sha256 %s, but the ledger confirmed %s; nothing was exported", campaign.ErrTampered, srcPath, got, wantSHA)
+		}
+	}
+	if err := writeVerified(outPath, data, rep.Champion.SourceSHA); err != nil {
+		return CampaignExportReply{}, err
+	}
+	return CampaignExportReply{
+		Campaign:     o.ID,
+		ChampionID:   rep.Champion.Champion,
+		Verdict:      rep.Champion.Verdict,
+		SourceSHA256: rep.Champion.SourceSHA,
+		GainPct:      rep.Champion.GainPct,
+		OutPath:      outPath,
+	}, nil
+}
+
+// writeVerified puts data at path only after the bytes on disk have the wanted hash.
+func writeVerified(path string, data []byte, sha string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".export-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
+		return err
+	}
+	back, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		return err
+	}
+	if got := hashContent(string(back)); got != sha {
+		return fmt.Errorf("the exported file has sha256 %s instead of %s; nothing was exported", got, sha)
+	}
+	return os.Rename(tmp.Name(), path)
+}

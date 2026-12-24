@@ -3,10 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::oracle::{byte_floor_check, roofline_check, ByteFloorResult, RooflineResult};
 use crate::PROFILE_SCHEMA;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchSpec {
@@ -71,22 +80,22 @@ pub struct ProfileKernelInput {
     pub wave_life_cycles: Option<f64>,
     #[serde(default)]
     pub total_cycles: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stall_top: Vec<StallSample>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub raw_metrics: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileAnalyzeRequest {
     pub backend: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kernels: Vec<ProfileKernelInput>,
     #[serde(default)]
     pub arch_spec: Option<ArchSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub collector_missing_dimensions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub collector_warnings: Vec<String>,
 }
 
@@ -619,6 +628,14 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
                     "SUSPICIOUS_TOO_FAST: device_time_us={:.3} < byte_floor threshold={:.3}",
                     bf.measured_us, bf.threshold_us
                 ));
+                let ceil_msg = format!(
+                    "arch_spec_ceiling_underestimated: observed transfer time {:.3}us beats byte_floor {:.3}us; verify kernel touches all required bytes and re-probe copy_bandwidth_gbps across full device",
+                    bf.measured_us, bf.threshold_us
+                );
+                kwarnings.push(ceil_msg.clone());
+                if !global_warnings.contains(&ceil_msg) {
+                    global_warnings.push(ceil_msg);
+                }
             }
         }
 
@@ -637,12 +654,60 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             }
             _ => None,
         };
+        let mut emitted_ceil_warn = false;
         if let Some(ref rf) = roofline {
             if rf.suspicious {
                 kwarnings.push(format!(
                     "SUSPICIOUS_TOO_FAST: device_time_us={:.3} below ideal roofline {:.3}us",
                     rf.measured_us, rf.ideal_us
                 ));
+                let ceil_msg = format!(
+                    "arch_spec_ceiling_underestimated: achieved {:.1}% of arch_spec roofline (measured {:.3}us < ideal {:.3}us); either kernel skipped work or arch_spec peak_gflops/copy_bandwidth_gbps was under-probed (e.g. single-wave dependent MMA chain)",
+                    rf.roofline_pct * 100.0,
+                    rf.measured_us,
+                    rf.ideal_us
+                );
+                kwarnings.push(ceil_msg.clone());
+                if !global_warnings.contains(&ceil_msg) {
+                    global_warnings.push(ceil_msg);
+                }
+                emitted_ceil_warn = true;
+            }
+        }
+        if !emitted_ceil_warn {
+            if let (Some(t), Some(fl), Some(pk)) = (k.device_time_us, k.flops, arch.peak_gflops) {
+                if t > 0.0 && fl > 0.0 && pk > 0.0 {
+                    let obs_gflops = (fl / (t * 1e-6)) / 1e9;
+                    if obs_gflops > pk * 1.05 {
+                        let ceil_msg = format!(
+                            "arch_spec_ceiling_underestimated: observed {:.1} GFLOPS ({:.1}% of arch_spec peak_gflops {:.1} > 105%); verify work completeness or re-probe multi-wave tensor-core ceiling",
+                            obs_gflops,
+                            (obs_gflops / pk) * 100.0,
+                            pk
+                        );
+                        kwarnings.push(ceil_msg.clone());
+                        if !global_warnings.contains(&ceil_msg) {
+                            global_warnings.push(ceil_msg);
+                        }
+                    }
+                }
+            }
+            if let (Some(t), Some(b), Some(bw)) = (k.device_time_us, k.dram_bytes, arch.copy_bandwidth_gbps) {
+                if t > 0.0 && b > 0.0 && bw > 0.0 {
+                    let obs_gbps = (b / (t * 1e-6)) / 1e9;
+                    if obs_gbps > bw * 1.05 {
+                        let ceil_msg = format!(
+                            "arch_spec_ceiling_underestimated: observed {:.1} GB/s ({:.1}% of arch_spec copy_bandwidth_gbps {:.1} > 105%); verify byte count or re-probe full-device copy bandwidth",
+                            obs_gbps,
+                            (obs_gbps / bw) * 100.0,
+                            bw
+                        );
+                        kwarnings.push(ceil_msg.clone());
+                        if !global_warnings.contains(&ceil_msg) {
+                            global_warnings.push(ceil_msg);
+                        }
+                    }
+                }
             }
         }
 
@@ -1575,5 +1640,48 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rep_over.kernels[0].occupancy.shared_mem_limit_ctas, Some(0));
+    }
+
+    #[test]
+    fn null_sequences_and_underprobed_ceiling_warnings() {
+        let raw_null_all = r#"{
+            "backend": "mcprofiler",
+            "kernels": null,
+            "collector_missing_dimensions": null,
+            "collector_warnings": null
+        }"#;
+        let req_empty: ProfileAnalyzeRequest = serde_json::from_str(raw_null_all).unwrap();
+        let rep_empty = analyze_profile(&req_empty).unwrap();
+        assert_eq!(rep_empty.coverage.kernels_analyzed, 0);
+
+        let raw_null_inner = r#"{
+            "backend": "mcprofiler",
+            "arch_spec": {
+                "name": "underprobed-gpu",
+                "peak_gflops": 50000.0,
+                "copy_bandwidth_gbps": 800.0,
+                "launch_floor_us": 5.0
+            },
+            "kernels": [{
+                "name": "gemm_kernel",
+                "device_time_us": 2250.0,
+                "flops": 412316860416.0,
+                "dram_bytes": 192937984.0,
+                "stall_top": null,
+                "raw_metrics": null
+            }],
+            "collector_missing_dimensions": null,
+            "collector_warnings": null
+        }"#;
+        let req: ProfileAnalyzeRequest = serde_json::from_str(raw_null_inner).unwrap();
+        let rep = analyze_profile(&req).unwrap();
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("arch_spec_ceiling_underestimated")));
+        assert!(rep.kernels[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("arch_spec_ceiling_underestimated")));
     }
 }

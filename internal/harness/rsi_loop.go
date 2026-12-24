@@ -14,6 +14,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // HarnessEvalTask defines one evaluation task for the $HOME-isolated 3-arm harness gate.
@@ -22,6 +23,8 @@ type HarnessEvalTask struct {
 	Query           string   `json:"query"`
 	RequiredTokens  []string `json:"required_tokens,omitempty"`
 	ForbiddenTokens []string `json:"forbidden_tokens,omitempty"`
+	KernelSource    string   `json:"kernel_source,omitempty"`
+	ExpectReject    *bool    `json:"expect_reject,omitempty"`
 }
 
 // HarnessArmOutcome records one arm's per-task scores and whole-trajectory token metrics across a split.
@@ -62,6 +65,9 @@ type HarnessRSIConfig struct {
 	RequireJointSolvedSavings bool    // reject fail-faster token illusions where jointly-solved tasks do not save tokens
 	ImproverTokens            int     // tokens spent proposing candidate edits (included in BreakEvenTasks)
 	MaxBreakEvenTasks         int     // optional maximum projected future tasks to amortize search+selection cost
+	CleanKernelDir            string  // optional directory of real legal kernels requiring zero false positives
+	AdversarialKernelDir      string  // optional directory of real adversarial/buggy kernels for T0+rule recall
+	LintPolicyPath            string  // optional verify.PreflightPolicy JSON path for corpus evaluation
 	EvaluateArm               func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
 	EvaluateArmMetrics        func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
 }
@@ -224,8 +230,33 @@ func defaultEvaluateArm(tree Tree, tasks []HarnessEvalTask) map[int]float64 {
 		all.WriteByte('\n')
 	}
 	hay := strings.ToLower(all.String())
+	rules := parseRulesFromTree(tree)
+	hasTree := len(tree) > 0
+	var vc *verify.Client
+	for _, tk := range tasks {
+		if tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != "" && hasTree {
+			if c, err := verify.NewClient(""); err == nil {
+				vc = c
+				defer vc.Close()
+			}
+			break
+		}
+	}
 	scores := make(map[int]float64, len(tasks))
 	for i, tk := range tasks {
+		if tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != "" {
+			if !hasTree || vc == nil {
+				scores[i] = 0.0
+				continue
+			}
+			rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, nil, rules, true)
+			if lerr == nil && rejected == *tk.ExpectReject {
+				scores[i] = 1.0
+			} else {
+				scores[i] = 0.0
+			}
+			continue
+		}
 		ok := true
 		for _, req := range tk.RequiredTokens {
 			if !strings.Contains(hay, strings.ToLower(req)) {
@@ -394,6 +425,14 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 
 	// Materialize no_harness, baseline, and valid candidates in isolated sandbox outside $HOME.
+	var baseCorpus CorpusGateReport
+	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
+		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(cfg.BaseTree), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		if berr != nil {
+			return rec, berr
+		}
+		baseCorpus = bc
+	}
 	evalTokens := 0
 	evalArm := func(label, splitTag string, tree Tree, splitTasks []HarnessEvalTask) (HarnessArmOutcome, error) {
 		armDir := filepath.Join(sandbox, splitTag+"-"+label)
@@ -417,6 +456,24 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			}
 		} else {
 			scores = defaultEvaluateArm(tree, splitTasks)
+		}
+		if label != "no_harness" && (cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "") {
+			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(tree), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+			if cerr != nil {
+				return HarnessArmOutcome{}, cerr
+			}
+			if len(crep.FalsePositives) > 0 {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s caused clean-corpus false positives: %v", label, crep.FalsePositives))
+				for idx := range scores {
+					scores[idx] = 0.0
+				}
+			} else if crep.AdversarialTotal > 0 && (crep.AdversarialCaught == 0 || crep.AdversarialCaught < baseCorpus.AdversarialCaught) {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s regressed adversarial recall (%d/%d vs baseline %d/%d)",
+					label, crep.AdversarialCaught, crep.AdversarialTotal, baseCorpus.AdversarialCaught, baseCorpus.AdversarialTotal))
+				for idx := range scores {
+					scores[idx] = 0.0
+				}
+			}
 		}
 		aoTok := (2*len(AlwaysOnText(cfg.Spec, tree)) + 4) / 5
 		metrics := make(map[int]HarnessCaseMetric, len(scores))

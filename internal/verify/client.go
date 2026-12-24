@@ -782,6 +782,23 @@ func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport
 }
 
 func (c *Client) AnalyzeProfile(req ProfileAnalyzeRequest) (ProfileAnalysisReport, error) {
+	if req.Kernels == nil {
+		req.Kernels = []ProfileKernelInput{}
+	}
+	for i := range req.Kernels {
+		if req.Kernels[i].StallTop == nil {
+			req.Kernels[i].StallTop = []StallSample{}
+		}
+		if req.Kernels[i].RawMetrics == nil {
+			req.Kernels[i].RawMetrics = map[string]float64{}
+		}
+	}
+	if req.CollectorMissingDimensions == nil {
+		req.CollectorMissingDimensions = []string{}
+	}
+	if req.CollectorWarnings == nil {
+		req.CollectorWarnings = []string{}
+	}
 	var out ProfileAnalysisReport
 	err := c.Call("analyze_profile", req, &out)
 	return out, err

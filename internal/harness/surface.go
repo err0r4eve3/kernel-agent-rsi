@@ -84,7 +84,7 @@ func (s SurfaceSpec) IsAllowed(rel string) bool {
 	if s.SkillPrefix != "" && strings.HasPrefix(norm, s.SkillPrefix) && strings.HasSuffix(norm, "/SKILL.md") {
 		return true
 	}
-	if s.KBPrefix != "" && strings.HasPrefix(norm, s.KBPrefix) && strings.HasSuffix(norm, ".md") {
+	if s.KBPrefix != "" && strings.HasPrefix(norm, s.KBPrefix) && (strings.HasSuffix(norm, ".md") || norm == s.KBPrefix+"verifier_rules.json") {
 		return true
 	}
 	if s.ScriptPrefix != "" && strings.HasPrefix(norm, s.ScriptPrefix) && !strings.Contains(strings.TrimPrefix(norm, s.ScriptPrefix), "/") {

@@ -83,6 +83,7 @@ type FunnelEfficiencyStats struct {
 	EvalWallSeconds        float64  `json:"eval_wall_seconds"`
 	CampaignSpanSeconds    float64  `json:"campaign_span_seconds"`
 	GPUUtilizationPct      float64  `json:"gpu_utilization_pct"`
+	EvalSlotOccupancyPct   float64  `json:"eval_slot_occupancy_pct"`
 	MeanScoreWallSec       float64  `json:"mean_score_wall_seconds"`
 	MaxScoreWallSec        float64  `json:"max_score_wall_seconds"`
 	MaxScoreSubmissionID   string   `json:"max_score_submission_id,omitempty"`

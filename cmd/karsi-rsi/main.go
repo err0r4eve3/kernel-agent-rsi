@@ -60,6 +60,8 @@ func run(args []string) error {
 		return cmdFrictionExport(ctx, args[1:])
 	case "distill":
 		return cmdDistill(ctx, args[1:])
+	case "eval-corpus":
+		return cmdEvalCorpus(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -82,6 +84,7 @@ Commands:
   regrade-rebuild Apply non-destructive oracle regrade and rebuild chained A/B/C/D datasets
   evolve-rules    Mine failure clusters and gate declarative verifier_rules.json evolution
   evolve-harness  Run $HOME-outside 3-arm GEPA Pareto Harness RSI evolution
+  eval-corpus     Evaluate Rust T0 + declarative verifier_rules.json precision/recall on real kernel corpora
   flywheel        Run full 4-stage Data -> Rules -> Harness -> Data rebuild cycle
   rollback        Rollback promoted verifier rules or live harness surface`)
 }
@@ -472,6 +475,8 @@ func cmdEvolveRules(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory for verifier_rules.json and backups")
 	runID := fs.String("run-id", "", "optional run ID")
 	minRepeat := fs.Int("min-repeat", 2, "minimum repeat count to mine rule")
+	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (zero-FP gate)")
+	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory")
 	enforcerPath := fs.String("enforcers", "", "optional enforcer registry JSON path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -482,16 +487,44 @@ func cmdEvolveRules(ctx context.Context, args []string) error {
 	}
 	defer db.Close()
 	rec, err := harness.EvolveVerifierRules(ctx, db, harness.RuleEvolutionConfig{
-		RunID:        *runID,
-		CampaignID:   *campaignID,
-		StateDir:     *stateDir,
-		MinRepeats:   *minRepeat,
-		EnforcerPath: *enforcerPath,
+		RunID:                *runID,
+		CampaignID:           *campaignID,
+		StateDir:             *stateDir,
+		MinRepeats:           *minRepeat,
+		CleanKernelDir:       *cleanDir,
+		AdversarialKernelDir: *advDir,
+		EnforcerPath:         *enforcerPath,
 	})
 	if err != nil {
 		return err
 	}
 	return printJSON(rec)
+}
+
+func cmdEvalCorpus(args []string) error {
+	fs := flag.NewFlagSet("eval-corpus", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", ".karsi-rsi-state", "state directory containing verifier_rules.json")
+	cleanDir := fs.String("clean-dir", "", "directory of real legal kernels requiring zero false positives")
+	advDir := fs.String("adversarial-dir", "", "directory of real adversarial/buggy kernels")
+	policyPath := fs.String("lint-policy", "", "optional preflight lint policy JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rules, err := harness.LoadVerifierRules(*stateDir)
+	if err != nil {
+		return err
+	}
+	rep, err := harness.EvaluateKernelCorpus(nil, *policyPath, rules, *cleanDir, *advDir)
+	if err != nil {
+		return err
+	}
+	if err := printJSON(rep); err != nil {
+		return err
+	}
+	if len(rep.FalsePositives) > 0 {
+		return fmt.Errorf("clean kernel corpus had %d false positive(s): %v", len(rep.FalsePositives), rep.FalsePositives)
+	}
+	return nil
 }
 
 func cmdEvolveHarness(ctx context.Context, args []string) error {
@@ -506,6 +539,9 @@ func cmdEvolveHarness(ctx context.Context, args []string) error {
 	requireJoint := fs.Bool("require-joint-savings", false, "require net token reduction on jointly-solved tasks")
 	maxBreakEven := fs.Int("max-break-even-tasks", 0, "optional maximum future tasks to amortize search cost")
 	improverTokens := fs.Int("improver-tokens", 0, "improver tokens spent generating harness proposals")
+	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (zero-FP gate)")
+	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory")
+	policyPath := fs.String("lint-policy", "", "optional preflight lint policy JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -525,6 +561,9 @@ func cmdEvolveHarness(ctx context.Context, args []string) error {
 		RequireJointSolvedSavings: *requireJoint,
 		MaxBreakEvenTasks:         *maxBreakEven,
 		ImproverTokens:            *improverTokens,
+		CleanKernelDir:            *cleanDir,
+		AdversarialKernelDir:      *advDir,
+		LintPolicyPath:            *policyPath,
 	})
 	if err != nil {
 		return err

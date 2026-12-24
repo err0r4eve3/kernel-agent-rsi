@@ -66,22 +66,24 @@ type CampaignResultArgs struct {
 
 // CampaignFinishArgs ends a campaign.
 type CampaignFinishArgs struct {
-	Campaign string `json:"campaign,omitempty"`
-	Stop     bool   `json:"stop,omitempty"`
-	Abandon  bool   `json:"abandon,omitempty"`
+	Campaign    string `json:"campaign,omitempty"`
+	Stop        bool   `json:"stop,omitempty"`
+	Abandon     bool   `json:"abandon,omitempty"`
+	WaitSeconds *int   `json:"wait_seconds,omitempty"`
 }
 
 // CampaignSweepArgs runs a zero-LLM hyperparameter sweep and/or Python per-bucket static router synthesis.
 type CampaignSweepArgs struct {
-	Campaign   string              `json:"campaign,omitempty"`
-	Mode       string              `json:"mode,omitempty"`       // auto | knobs | synthesize
-	Path       string              `json:"path,omitempty"`       // optional candidate source path to sweep
-	Parent     string              `json:"parent,omitempty"`     // parent candidate ID or "root"
-	Params     map[string][]string `json:"params,omitempty"`     // optional explicit parameter grid
-	Candidates []string            `json:"candidates,omitempty"` // optional candidate/submission IDs for synthesis
-	MaxTrials  *int                `json:"max_trials,omitempty"` // max knob trials (default 8, cap 24)
-	OutPath    string              `json:"out_path,omitempty"`   // optional path to write winning source
-	Promote    bool                `json:"promote,omitempty"`    // submit winner for full paired T2 score
+	Campaign    string              `json:"campaign,omitempty"`
+	Mode        string              `json:"mode,omitempty"`       // auto | knobs | synthesize
+	Path        string              `json:"path,omitempty"`       // optional candidate source path to sweep
+	Parent      string              `json:"parent,omitempty"`     // parent candidate ID or "root"
+	Params      map[string][]string `json:"params,omitempty"`     // optional explicit parameter grid
+	Candidates  []string            `json:"candidates,omitempty"` // optional candidate/submission IDs for synthesis
+	MaxTrials   *int                `json:"max_trials,omitempty"` // max knob trials (default 8, cap 24)
+	WaitSeconds *int                `json:"wait_seconds,omitempty"`
+	OutPath     string              `json:"out_path,omitempty"` // optional path to write winning source
+	Promote     bool                `json:"promote,omitempty"`  // submit winner for full paired T2 score
 }
 
 // CampaignOps is the campaign engine. internal/search implements it; MCP and the CLI only call it.
@@ -195,14 +197,15 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Description: "Zero-LLM compile hyperparameter sweep and Python per-bucket static router synthesis. Discovers or sweeps discrete knobs (BLOCK_*, num_warps, num_stages, maxnreg) across shape buckets and/or synthesizes a single T0-clean, full-shape-verified Python dispatcher routing each shape bucket to the fastest verified Triton kernel in the campaign ledger.",
 		Annotations: StateToolAnnotations(false),
 		Parameters: object(map[string]any{
-			"mode":       map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize per-bucket router if specialists diverge across shape buckets. knobs: knob sweep only. synthesize: synthesize Python per-bucket static router across ledger candidates."},
-			"path":       str("Optional path of the candidate source file to sweep (default: parent's source)."),
-			"parent":     str("Parent candidate ID or \"root\" (default: current best candidate)."),
-			"params":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional explicit knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"],\"num_warps\":[\"4\",\"8\"]}."},
-			"candidates": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate or submission IDs to include in per-bucket synthesis."},
-			"max_trials": num("Maximum knob combinations to screen (default 8, max 24)."),
-			"out_path":   str("Optional file path where the winning swept or synthesized source will be written."),
-			"promote":    flag("When true, automatically submit the verified winner for official paired T2 scoring."),
+			"mode":         map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize per-bucket router if specialists diverge across shape buckets. knobs: knob sweep only. synthesize: synthesize Python per-bucket static router across ledger candidates."},
+			"path":         str("Optional path of the candidate source file to sweep (default: parent's source)."),
+			"parent":       str("Parent candidate ID or \"root\" (default: current best candidate)."),
+			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional explicit knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"],\"num_warps\":[\"4\",\"8\"]}."},
+			"candidates":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate or submission IDs to include in per-bucket synthesis."},
+			"max_trials":   num("Maximum knob combinations to screen (default 8, max 24)."),
+			"wait_seconds": num("Optional wall-clock budget in seconds for sweep trials, at most 90 (default 90, returning best partial winner before MCP timeout)."),
+			"out_path":     str("Optional file path where the winning swept or synthesized source will be written."),
+			"promote":      flag("When true, automatically submit the verified winner for official paired T2 scoring."),
 		}),
 	}, campaignTool(sweepPaths, ops.Sweep))
 
@@ -221,8 +224,9 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Description: "Re-test the best candidate with fresh inputs, then close the campaign and return the report. Call it again until the state is closed. Only the gain in this report counts.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"stop":    flag("Cancel submissions that are still waiting or running first."),
-			"abandon": flag("Close without the re-test. The report then has no champion."),
+			"stop":         flag("Cancel submissions that are still waiting or running first."),
+			"abandon":      flag("Close without the re-test. The report then has no champion."),
+			"wait_seconds": num("How long to wait for pending evaluations or the fresh re-test, at most 90 (default 90)."),
 		}),
 	}, campaignTool(nil, ops.Finish))
 

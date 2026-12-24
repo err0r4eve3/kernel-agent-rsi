@@ -141,6 +141,8 @@ for d in kb hardware docs templates skills examples; do
   cp -R "$REPO_ROOT/$d" "$STAGE/$d"
 done
 find "$STAGE" -name '.DS_Store' -delete
+find "$STAGE" -type d -name '__pycache__' -prune -exec rm -rf {} +
+find "$STAGE" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 
 cp "$REPO_ROOT/scripts/install_codex_bundle.sh" "$STAGE/install.sh"
 chmod +x "$STAGE/install.sh"
@@ -218,6 +220,11 @@ if [ "$VERIFY" -eq 1 ]; then
     sha256_check "${TARBALL}.sha256" >/dev/null
   )
   tar -xzf "$OUT_DIR/$TARBALL" -C "$VERIFY_DIR/unpack"
+  pyc_leaks=$(find "$VERIFY_DIR/unpack" -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__' || true)
+  if [ -n "$pyc_leaks" ]; then
+    echo "error: release tarball contains Python bytecode cache artifacts: $pyc_leaks" >&2
+    exit 1
+  fi
   (
     cd "$VERIFY_DIR/unpack/$BUNDLE_NAME"
     if HOME="$VERIFY_HOME" CODEX_HOME="$VERIFY_DIR/codex" ./install.sh --client codex >/dev/null 2>&1; then

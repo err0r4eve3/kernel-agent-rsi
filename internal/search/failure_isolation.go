@@ -23,7 +23,7 @@ const defaultScreenSeed = 20260101 // the funnel's default for Seed 0
 func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	budget := r.cfg.DdminMaxTests
 	if budget < 3 || c.rep.ErrorStage != "check" || c.rep.T1FailedCase == nil || r.cfg.Adapter == nil ||
-		c.attempt >= r.cfg.MaxRepairAttempts || r.repairWallBudgetReached() {
+		(!c.submitted && c.attempt >= r.cfg.MaxRepairAttempts) || r.repairWallBudgetReached() {
 		return
 	}
 	hunks := patch.SplitHunks(c.snap.parentSource, c.src)
@@ -31,56 +31,54 @@ func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	if n < 2 {
 		return
 	}
-	start := time.Now()
-	ctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
-	if err != nil {
-		return
-	}
-	defer func() {
-		unlock()
-		r.totalEvalMs += time.Since(start).Milliseconds()
-	}()
 	dir := filepath.Join(r.outDir, "isolate-"+c.id)
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
-	check := func(keep []int) (checkOutcome, error) {
-		if r.repairWallBudgetReached() {
-			return checkUnresolved, errWallBudgetReached
+	start := time.Now()
+	_ = r.withDevice(ctx, func(lctx context.Context) error {
+		defer func() {
+			r.totalEvalMs += time.Since(start).Milliseconds()
+		}()
+		check := func(keep []int) (checkOutcome, error) {
+			if r.repairWallBudgetReached() {
+				return checkUnresolved, errWallBudgetReached
+			}
+			r.sum.Telemetry.IsolationChecks++
+			path := unusedPath(filepath.Join(dir, "subset"), r.ext)
+			return r.checkSource(lctx, path, hunks.Apply(keep), *c.rep.T1FailedCase)
 		}
-		r.sum.Telemetry.IsolationChecks++
-		path := unusedPath(filepath.Join(dir, "subset"), r.ext)
-		return r.checkSource(ctx, path, hunks.Apply(keep), *c.rep.T1FailedCase)
-	}
-	all := make([]int, n)
-	for i := range all {
-		all[i] = i
-	}
-	// A failure that does not repeat cannot be isolated.
-	if got, err := check(all); err != nil || got != checkFailed {
-		return
-	}
-	minimal, complete, err := patch.MinimizeFailure(n, budget-2, func(keep []int) (bool, error) {
-		got, err := check(keep)
-		return got == checkFailed, err
+		all := make([]int, n)
+		for i := range all {
+			all[i] = i
+		}
+		// A failure that does not repeat cannot be isolated.
+		if got, err := check(all); err != nil || got != checkFailed {
+			return nil
+		}
+		minimal, complete, err := patch.MinimizeFailure(n, budget-2, func(keep []int) (bool, error) {
+			got, err := check(keep)
+			return got == checkFailed, err
+		})
+		if err != nil || len(minimal) == n {
+			return nil
+		}
+		rest := slices.DeleteFunc(all, func(i int) bool { return slices.Contains(minimal, i) })
+		restResult := ""
+		if got, err := check(rest); err == nil && got == checkPassed {
+			restResult = fmt.Sprintf(" The other %d change(s) together give correct results: keep them.", len(rest))
+		}
+		scope := "smallest part"
+		if !complete {
+			scope = "reduced part"
+		}
+		r.sum.Telemetry.IsolatedFailures++
+		note := fmt.Sprintf("fault isolation: %d of %d changes already give the wrong result.%s The %s that fails:\n%s",
+			len(minimal), n, restResult, scope, hunks.Render(minimal, 800))
+		c.diagTrace = note + "\n" + c.diagTrace
+		r.recordFailureDigest(c.id + " " + note)
+		return nil
 	})
-	if err != nil || len(minimal) == n {
-		return
-	}
-	rest := slices.DeleteFunc(all, func(i int) bool { return slices.Contains(minimal, i) })
-	restResult := ""
-	if got, err := check(rest); err == nil && got == checkPassed {
-		restResult = fmt.Sprintf(" The other %d change(s) together give correct results: keep them.", len(rest))
-	}
-	scope := "smallest part"
-	if !complete {
-		scope = "reduced part"
-	}
-	r.sum.Telemetry.IsolatedFailures++
-	note := fmt.Sprintf("fault isolation: %d of %d changes already give the wrong result.%s The %s that fails:\n%s",
-		len(minimal), n, restResult, scope, hunks.Render(minimal, 800))
-	c.diagTrace = note + "\n" + c.diagTrace
-	r.recordFailureDigest(c.id + " " + note)
 }
 
 type checkOutcome int

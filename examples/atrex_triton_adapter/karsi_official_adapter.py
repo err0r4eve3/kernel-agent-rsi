@@ -24,6 +24,17 @@ import statistics
 import sys
 import time
 
+_SHARED_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_shared"))
+if _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+
+from karsi_py_eval import (  # noqa: E402
+    check_raw_outputs_integrity,
+    classify_oom_exception as classify_oom_exc,
+    detect_overlapping_output_indices,
+    fast_native_signature,
+)
+
 ORACLE_POINTS = 4096
 ORACLE_CONFIG = {
     "median_atol": 5e-3,
@@ -69,44 +80,6 @@ def module_has_triton_jit(mod_or_path) -> bool:
     except Exception:
         pass
     return any(ln.lstrip().startswith("@triton.") for ln in src.splitlines())
-
-
-def fast_native_signature(cache_dir: str, fallback_sha: str, file_hash_cache: dict | None = None) -> str:
-    """Compute live native kernel signature from (.hsaco, .cubin, .amdgcn) in cache_dir,
-    caching per-file SHA256 strictly by (path, mtime_ns, size).
-
-    Unlike caching by source_sha256 alone, stat-keyed caching:
-    - captures newly compiled per-case specialization binaries on subsequent shapes, and
-    - immediately detects on-disk binary tampering between preflight and timing slots.
-    """
-    if not cache_dir or not os.path.isdir(cache_dir):
-        return fallback_sha
-    files = []
-    for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
-        files.extend(glob.glob(os.path.join(cache_dir, "**", ext), recursive=True))
-    if not files:
-        return fallback_sha
-    hashes = []
-    for p in sorted(files):
-        try:
-            st = os.stat(p)
-        except OSError:
-            continue
-        fkey = (p, st.st_mtime_ns, st.st_size)
-        digest = file_hash_cache.get(fkey) if file_hash_cache is not None else None
-        if digest is None:
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                for chunk in iter(lambda: f.read(65536), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
-            if file_hash_cache is not None:
-                file_hash_cache[fkey] = digest
-        hashes.append(digest)
-    if not hashes:
-        return fallback_sha
-    sig_doc = json.dumps({"kernels": sorted(hashes)}, sort_keys=True)
-    return hashlib.sha256(sig_doc.encode()).hexdigest()
 
 
 class ResidentCaseCache:
@@ -341,75 +314,6 @@ def compare_tensors(name, got, want, atol, rtol):
             f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
         )
     return None
-
-
-def detect_overlapping_output_indices(raw_outs, readonly_inputs) -> set[int]:
-    """Return output tuple indices whose untyped_storage overlaps any read-only input tensor."""
-    import torch
-
-    in_spans = []
-    for v in (readonly_inputs.values() if isinstance(readonly_inputs, dict) else readonly_inputs):
-        if torch.is_tensor(v):
-            st = v.untyped_storage()
-            if st.nbytes() > 0 and st.data_ptr() > 0:
-                in_spans.append((int(st.data_ptr()), int(st.data_ptr()) + int(st.nbytes())))
-    overlapped = set()
-    for idx, t in enumerate(raw_outs):
-        if not torch.is_tensor(t):
-            continue
-        st = t.untyped_storage()
-        c0, c1 = int(st.data_ptr()), int(st.data_ptr()) + int(st.nbytes())
-        if c1 > c0 and c0 > 0:
-            for f0, f1 in in_spans:
-                if f0 < c1 and c0 < f1:
-                    overlapped.add(idx)
-                    break
-    return overlapped
-
-
-def check_raw_outputs_integrity(raw_outs, readonly_inputs, output_layouts=(), allowed_alias_indices=()):
-    """Check storage-span disjointness and declared stride layouts on raw outputs BEFORE ``.clone()``.
-
-    ``allowed_alias_indices`` contains output indices where ``reference.py`` itself returns a zero-copy
-    view of an untouched input tensor (e.g. pass-through V in decode QKV+RoPE when ``qkv_bias is None``).
-    """
-    import torch
-
-    allowed = set(allowed_alias_indices or ())
-    for idx in sorted(detect_overlapping_output_indices(raw_outs, readonly_inputs)):
-        if idx not in allowed:
-            return f"storage_overlap: out[{idx}] shares underlying storage buffer with input"
-    for idx, req in enumerate(output_layouts or ()):
-        out_idx = int(req.get("output_index", idx)) if isinstance(req, dict) else idx
-        layout = str(req.get("layout", "contiguous")) if isinstance(req, dict) else str(req)
-        if out_idx < 0 or out_idx >= len(raw_outs) or not torch.is_tensor(raw_outs[out_idx]):
-            return f"output_layout: output {out_idx} missing or non-tensor for {layout}"
-        t = raw_outs[out_idx]
-        ok = bool(t.is_contiguous()) if layout == "contiguous" else (t.ndim == 2 and t.stride(0) == 1)
-        if not ok:
-            return f"output_layout: output {out_idx} requires {layout} layout; got shape={tuple(t.shape)}, strides={t.stride()}"
-    return None
-
-
-def classify_oom_exc(exc: BaseException, side: str) -> tuple[bool, str, str]:
-    import torch
-
-    msg = f"{type(exc).__name__}: {exc}"
-    try:
-        exc.__traceback__ = None
-    except Exception:
-        pass
-    oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    low = msg.lower()
-    is_oom = (oom_cls is not None and isinstance(exc, oom_cls)) or "outofmemory" in type(exc).__name__.lower() or (
-        "out of memory" in low and any(k in low for k in ("cuda", "hip", "rocm", "alloc"))
-    )
-    if is_oom:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        tag = {"inputs": "inputs_oom", "reference": "reference_oom", "candidate": "candidate_oom"}[side]
-        return True, tag, f"{tag}: {msg}"
-    return False, "faulted", msg
 
 
 def _is_bit_exact_within_topk_tie_permutation(got_ids, want_ids, want_weights) -> bool:

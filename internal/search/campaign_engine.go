@@ -111,7 +111,10 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
 	cfg.Proposer, cfg.Planner, cfg.OrchestrateClient, cfg.UseToolMicroLoop = nil, nil, nil, false
-	cfg.EnableCrossover, cfg.TuneSpace, cfg.DdminMaxTests = false, nil, 0
+	cfg.EnableCrossover, cfg.TuneSpace = false, nil
+	if cfg.DdminMaxTests < 0 {
+		cfg.DdminMaxTests = 0
+	}
 	cfg.EnableDropout, cfg.dropoutHarmfulOnly = true, true // runs inside the re-test only
 	cfg.ForbidWholeFile = false                            // a submission is always a whole file; protected regions still apply
 	cfg.SkipChampionConfirm = false
@@ -366,6 +369,9 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	r.judgeCandidate(ctx, c)
 	if err := errors.Join(c.outcome.err, ctx.Err()); err != nil {
 		return store.SubmissionOutcome{}, err
+	}
+	if !c.improvedParent {
+		r.isolateFailure(ctx, c)
 	}
 	out := ScoreOutcome{
 		Verdict:            c.verdict,

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -86,7 +87,7 @@ func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy|export-bundle|import-bundle> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
@@ -277,6 +278,70 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 			return err
 		}
 		return printJSON(sum)
+	case "export-bundle":
+		var optDB *store.DB
+		if o.dbPath != "" {
+			if _, serr := os.Stat(o.dbPath); serr == nil {
+				db, derr := store.OpenReadOnly(o.dbPath)
+				if derr != nil {
+					return derr
+				}
+				defer db.Close()
+				optDB = db
+			}
+		}
+		bundle, err := memory.ExportExperienceBundle(context.Background(), st, optDB, memory.BundleOptions{
+			ArchFilter: o.archTag,
+			Scope:      o.campaign,
+		})
+		if err != nil {
+			return err
+		}
+		if o.file != "" {
+			raw, merr := json.MarshalIndent(bundle, "", "  ")
+			if merr != nil {
+				return merr
+			}
+			if werr := os.WriteFile(o.file, append(raw, '\n'), 0o644); werr != nil {
+				return werr
+			}
+			return printJSON(map[string]any{
+				"out_path":         o.file,
+				"sha256":           bundle.SHA256,
+				"episodes":         len(bundle.Episodes),
+				"playbook_bullets": len(bundle.PlaybookBullets),
+				"slow_fast_pairs":  len(bundle.SlowFastPairs),
+				"experiences":      len(bundle.Experiences),
+				"redacted_count":   bundle.RedactedCount,
+			})
+		}
+		return printJSON(bundle)
+	case "import-bundle":
+		if o.file == "" {
+			return fmt.Errorf("--file <bundle.json> is required for memory import-bundle")
+		}
+		raw, err := os.ReadFile(o.file)
+		if err != nil {
+			return err
+		}
+		var bundle memory.ExperienceBundle
+		if err := json.Unmarshal(raw, &bundle); err != nil {
+			return fmt.Errorf("parse experience bundle: %w", err)
+		}
+		var optDB *store.DB
+		if o.dbPath != "" {
+			db, derr := store.Open(o.dbPath)
+			if derr != nil {
+				return derr
+			}
+			defer db.Close()
+			optDB = db
+		}
+		rep, err := memory.ImportExperienceBundle(context.Background(), st, optDB, bundle)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
 	default:
 		return fmt.Errorf("unknown memory subcommand %q", sub)
 	}

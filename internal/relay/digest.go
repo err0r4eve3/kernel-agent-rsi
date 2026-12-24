@@ -1,13 +1,18 @@
 package relay
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // summaryView is the subset of optimize-summary.json the relay reads.
@@ -43,11 +48,155 @@ func readJSON(path string, v any) error {
 	return json.Unmarshal(raw, v)
 }
 
-// LoadSummary reads optimize-summary.json; a missing file yields an empty summary.
+func loadSummaryFromCampaignDB(dbPath, campaignID string) (summaryView, error) {
+	var s summaryView
+	db, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		return s, fmt.Errorf("open campaign db %q: %w", dbPath, err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	ids := []string{campaignID}
+	if strings.TrimSpace(campaignID) == "" {
+		ids, err = db.ListCampaignIDs(ctx)
+		if err != nil || len(ids) == 0 {
+			return s, err
+		}
+	}
+	for _, cid := range ids {
+		subs, err := db.ListSubmissions(ctx, cid, store.SubmissionDone)
+		if err != nil {
+			return s, err
+		}
+		confirmMap := make(map[string]bool)
+		confirmGain := make(map[string]float64)
+		for _, sub := range subs {
+			if sub.Purpose != store.PurposeConfirm || sub.ResultJSON == "" {
+				continue
+			}
+			var conf struct {
+				Champion   string  `json:"champion"`
+				PrunedFrom string  `json:"pruned_from"`
+				GainPct    float64 `json:"gain_vs_baseline_pct"`
+				Retested   []struct {
+					ID         string  `json:"id"`
+					PrunedFrom string  `json:"pruned_from"`
+					Confirmed  bool    `json:"confirmed"`
+					GainPct    float64 `json:"gain_vs_baseline_pct"`
+				} `json:"retested"`
+			}
+			if json.Unmarshal([]byte(sub.ResultJSON), &conf) == nil {
+				for _, rt := range conf.Retested {
+					confirmMap[rt.ID] = rt.Confirmed
+					confirmGain[rt.ID] = rt.GainPct
+					if rt.PrunedFrom != "" && rt.Confirmed {
+						confirmMap[rt.PrunedFrom] = true
+						confirmGain[rt.PrunedFrom] = rt.GainPct
+					}
+				}
+				if conf.Champion != "" {
+					confirmMap[conf.Champion] = true
+					confirmGain[conf.Champion] = conf.GainPct
+					if conf.PrunedFrom != "" {
+						confirmMap[conf.PrunedFrom] = true
+						confirmGain[conf.PrunedFrom] = conf.GainPct
+					}
+				}
+			}
+		}
+		for _, sub := range subs {
+			if sub.Purpose != "score" {
+				continue
+			}
+			s.IterationsRun++
+			var res struct {
+				Verdict  string  `json:"verdict"`
+				Accepted bool    `json:"accepted"`
+				GainPct  float64 `json:"gain_vs_baseline_pct"`
+				Cases    []struct {
+					Case        int     `json:"case"`
+					Verdict     string  `json:"verdict"`
+					CandidateUs float64 `json:"candidate_us"`
+				} `json:"cases"`
+			}
+			_ = json.Unmarshal([]byte(sub.ResultJSON), &res)
+			lats := make(map[string]float64, len(res.Cases))
+			verds := make(map[string]string, len(res.Cases))
+			for _, co := range res.Cases {
+				k := strconv.Itoa(co.Case)
+				if co.CandidateUs > 0 {
+					lats[k] = co.CandidateUs
+				}
+				if co.Verdict != "" {
+					verds[k] = co.Verdict
+				}
+			}
+			valid := res.Accepted || res.Verdict == "GAIN" || res.Verdict == "REGRESSION" || res.Verdict == "REGRESSION_VS_PARENT" || res.Verdict == "NEUTRAL"
+			var confPtr *bool
+			gain := res.GainPct
+			if cv, ok := confirmMap[sub.ID]; ok {
+				cvCopy := cv
+				confPtr = &cvCopy
+				if cv {
+					gain = confirmGain[sub.ID]
+				}
+			}
+			candID := sub.ID
+			if len(ids) > 1 {
+				candID = cid + ":" + sub.ID
+			}
+			cv := candidateView{
+				ID:              candID,
+				Family:          sub.Family,
+				Verdict:         res.Verdict,
+				SpeedupPct:      gain,
+				Valid:           valid,
+				Confirmed:       confPtr,
+				CaseLatenciesUs: lats,
+				CaseVerdicts:    verds,
+			}
+			s.Candidates = append(s.Candidates, cv)
+			if valid && (confPtr == nil || *confPtr) {
+				if s.Best == nil || cv.SpeedupPct > s.Best.SpeedupPct {
+					bestCopy := cv
+					s.Best = &bestCopy
+				}
+			}
+		}
+	}
+	return s, nil
+}
+
+// LoadSummary reads optimize-summary.json, or an active CampaignService ledger (campaigns.db,
+// a campaign root/directory, or <campaign>/report.json); a missing file yields an empty summary.
 func LoadSummary(path string) (summaryView, error) {
 	var s summaryView
 	if path == "" {
 		return s, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		return s, fmt.Errorf("read summary: %w", err)
+	}
+	if info.IsDir() {
+		if _, err := os.Stat(filepath.Join(path, "campaigns.db")); err == nil {
+			return loadSummaryFromCampaignDB(filepath.Join(path, "campaigns.db"), "")
+		}
+		parentDB := filepath.Join(filepath.Dir(path), "campaigns.db")
+		if _, err := os.Stat(parentDB); err == nil {
+			return loadSummaryFromCampaignDB(parentDB, filepath.Base(path))
+		}
+		path = filepath.Join(path, "report.json")
+	} else if strings.HasSuffix(strings.ToLower(path), ".db") || strings.HasSuffix(strings.ToLower(path), ".sqlite") {
+		return loadSummaryFromCampaignDB(path, "")
+	} else if filepath.Base(path) == "report.json" {
+		parentDB := filepath.Join(filepath.Dir(filepath.Dir(path)), "campaigns.db")
+		if _, err := os.Stat(parentDB); err == nil {
+			return loadSummaryFromCampaignDB(parentDB, filepath.Base(filepath.Dir(path)))
+		}
 	}
 	if err := readJSON(path, &s); err != nil && !os.IsNotExist(err) {
 		return s, fmt.Errorf("read summary: %w", err)

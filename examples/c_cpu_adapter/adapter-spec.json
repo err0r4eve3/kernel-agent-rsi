@@ -1,6 +1,8 @@
 {
   "compile_cmd": ["cc", "-O2", "{spec_dir}/harness.c", "{source}", "-lm", "-o", "{artifact}"],
   "reference_cmd": ["/bin/sh", "-c", "cc -O2 \"$1\" -lm -o \"$2\" && \"$2\" --case \"$3\" --seed \"$4\" --out \"$5\"", "sh", "{spec_dir}/reference.c", "{cache_dir}/ref_bin", "{case}", "{seed}", "{ref_out}"],
+  "reference_multi_cmd": ["/bin/sh", "-c", "cc -O2 \"$1\" -lm -o \"$2\" && \"$2\" --cases \"$3\" --mode \"$4\" --seed \"$5\" --ref-dir \"$6\"", "sh", "{spec_dir}/reference.c", "{cache_dir}/ref_bin", "{cases}", "{mode}", "{seed}", "{ref_dir}"],
+  "inspect_workloads_cmd": ["/bin/sh", "-c", "t=$(mktemp \"${TMPDIR:-/tmp}/karsi-c-insp.XXXXXX\") && trap 'rm -f \"$t\"' EXIT && cc -O2 \"$1\" -lm -o \"$t\" && \"$t\" --inspect-cases \"$2\"", "sh", "{spec_dir}/reference.c", "{cases}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
   "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
   "harness_files": ["harness.c", "reference.c"],

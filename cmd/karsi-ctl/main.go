@@ -41,6 +41,8 @@ func run(args []string) error {
 		return cmdTask(args[1:])
 	case "watch":
 		return cmdWatch(args[1:])
+	case "top", "board":
+		return cmdTop(args[1:])
 	case "explain":
 		return cmdExplain(args[1:])
 	default:
@@ -57,6 +59,7 @@ Commands:
   harness  validate|experience-put|experience-search
   gateway  serve
   task     create|resume|suspend|branch|list
+  top      low-attention campaign TUI & summary table (--db [--table|--once|--json])
   watch    live terminal monitor (--db/--summary/--queue/--guard-log --once)
   explain  render white-box causal attribution waterfall (--run-dir [--json])`)
 }

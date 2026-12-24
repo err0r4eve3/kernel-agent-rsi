@@ -1,0 +1,34 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.deltanet-chunked-vsliced-recurrence",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": [
+      "chunk_gated_delta_rule_state",
+      "chunk_delta_rule_output",
+      "gated_delta_rule_update"
+    ],
+    "dtypes": ["bf16", "fp32"],
+    "regimes": ["prefill", "compute_bound", "bandwidth_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Chunked Gated DeltaNet / linear-attention prefill state recurrence (H_{c+1} = exp(g_last)*H_c + K_c^T @ ((U_c - W_c @ H_c) * exp(g_last - g))) and chunked causal output (O_c = exp(g)*(Q_c @ H_c) + causal_mask(Q_c @ K_c^T * exp(g_i - g_j)) @ V_c) with K=128, V=128, chunk_size=64",
+    "when_broad": "Chunkwise linear-attention / state-space prefill kernels whose Python reference loops sequentially over num_chunks launching per-chunk bmm kernels"
+  },
+  "index_summary": "Partition [K=128, V=128] recurrent state along independent V columns (BV=16 or 32) so each CTA holds [128, BV] FP32 state in registers across all chunks and runs W@H and K^T@V_new on BF16 Tensor Cores in one launch; fuse Q@K^T intra-chunk causal attention with V-sliced Q@H + A@V output.",
+  "payload": {
+    "symptom_or_when_to_use": "Eager and torch.compile execution of chunked Gated DeltaNet prefill launches O(num_chunks) separate bmm + elementwise kernels and materializes intermediate [BH, chunk_size, chunk_size] tensors in HBM per chunk, bottlenecking prefill on kernel-launch serial dependencies and HBM roundtrips.",
+    "mechanism": "In both H_{c+1} = decay*H_c + K_c^T @ V_new and V_new = U_c - W_c @ H_c, columns of V=[0..127] never interact across the K=128 reduction dimension. Slicing V into BV=16 or BV=32 columns per CTA yields 4..8 independent CTAs per (batch, v_head) (saturating 108 SMs even at num_v_heads=16..32), fits the [128, BV] FP32 state tile cleanly in registers (0 spills) across all chunks, and drives both W_c @ H_c ([64,128]x[128,BV]) and K_c^T @ V_scaled ([128,64]x[64,BV]) through BF16 Tensor Core tl.dot. For chunk_delta_rule_output, computing causal [64,64] A = tril((Q_c @ K_c^T) * exp2((g_i - g_j)*LOG2E)) once in registers and slicing V by BV=64 or 128 fuses inter-chunk Q_c @ H_c and intra-chunk A @ V_c into a single kernel launch.",
+    "procedure_or_alternative": "Map GQA K/Q heads via kh = vh // (num_v_heads // num_k_heads), guard causal g_diff = g_i - g_j strictly under causal_mask BEFORE exp/exp2 so upper-triangular positive g_diff cannot overflow to +Inf*0 = NaN, and write per-chunk H_c snapshots in BF16 while keeping the live state accumulator and final_state writeback in FP32.",
+    "memory_and_do_no_harm_contract": "Choose BV=16 when B * num_v_heads <= 16 (maximizing CTA count across SMs and keeping register pressure <= 178 regs, 0 spills) and BV=32 when B * num_v_heads >= 32 (halving redundant K_c/W_c loads across V-slices)."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-a100-sm80.json"
+  }
+}

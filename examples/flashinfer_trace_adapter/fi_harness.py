@@ -39,9 +39,12 @@ from eval_rules import (  # noqa: E402
     check_storage_disjoint,
     classify_oom_exception,
     counts_to_offsets,
+    power_of_two_fullscale_divisor,
     query_b_seed_offset,
     replay_seed_offset,
+    resolve_candidate_allow_atomic,
     resolve_reference_tolerance,
+    rewrite_reference_to_fp32,
     snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
@@ -49,6 +52,7 @@ from eval_rules import (  # noqa: E402
     verify_readonly_history_intact,
     verify_restored_replay_idempotence,
     verify_strided_canaries,
+    verify_topk_index_set_parity,
     warmup_seed_offset,
 )
 
@@ -137,9 +141,44 @@ DTYPES = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
     "float32": torch.float32,
+    "int8": torch.int8,
+    "uint8": torch.uint8,
+    "int16": torch.int16,
     "int32": torch.int32,
     "int64": torch.int64,
 }
+if hasattr(torch, "float8_e4m3fn"):
+    DTYPES["float8_e4m3fn"] = torch.float8_e4m3fn
+if hasattr(torch, "float8_e4m3fnuz"):
+    DTYPES["float8_e4m3fnuz"] = torch.float8_e4m3fnuz
+
+
+def _draw_random_input(name, spec, shape, gen):
+    """Draw a well-formed random input tensor, including deep_gemm packed [fp8_data, float32_scale] pages."""
+    dt = DTYPES[spec["dtype"]]
+    if (
+        dt == torch.int8
+        and "fp8" in name.lower()
+        and len(shape) == 4
+        and shape[2] == 1
+        and shape[3] > 4
+        and (shape[3] - 4) % 16 == 0
+        and hasattr(torch, "float8_e4m3fn")
+    ):
+        num_pages, page_size, _, head_dim_sf = shape
+        head_dim = head_dim_sf - 4
+        fp8_vals = (
+            torch.randn((num_pages, page_size, head_dim), generator=gen, device=DEVICE, dtype=torch.float32) * 0.5
+        ).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).reshape(num_pages, page_size * head_dim)
+        # deep_gemm UE8M0 power-of-two float32 per-token scales (exact exponent shift, zero NaN/subnormal bytes).
+        exps = torch.randint(-6, 1, (num_pages, page_size, 1), generator=gen, device=DEVICE, dtype=torch.int32)
+        scales = torch.ldexp(torch.ones((num_pages, page_size, 1), device=DEVICE, dtype=torch.float32), exps)
+        scale_bytes = scales.view(torch.uint8).reshape(num_pages, page_size * 4)
+        return torch.cat([fp8_vals, scale_bytes], dim=1).contiguous().view(shape).view(torch.int8)
+    if dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
+        lim = 448.0 if dt == getattr(torch, "float8_e4m3fn", None) else 240.0
+        return (torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32) * 0.5).clamp(-lim, lim).to(dt)
+    return torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(dt)
 
 
 def die(msg, code=1):
@@ -182,6 +221,11 @@ def build_inputs(defn, wl, seed):
     inputs, fresh = {}, []
     blob_cache = {}
     for name, spec in defn["inputs"].items():
+        if name not in wl["inputs"]:
+            if spec.get("optional"):
+                inputs[name] = None
+                continue
+            die(f"missing required workload input {name!r}", 2)
         w = wl["inputs"][name]
         kind = w["type"]
         if kind == "scalar":
@@ -193,8 +237,7 @@ def build_inputs(defn, wl, seed):
             inputs[name] = blob_cache[path][w["tensor_key"]].to(DEVICE)
         elif kind == "random":
             shape = [axes[s] if isinstance(s, str) else s for s in spec["shape"]]
-            dt = DTYPES[spec["dtype"]]
-            t = torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(dt)
+            t = _draw_random_input(name, spec, shape, gen)
             inputs[name] = t
             if t.numel() <= FRESH_NUMEL_MAX:
                 fresh.append(name)
@@ -226,7 +269,7 @@ def _draw_fresh_set(defn, wl, fresh, shifted_seed):
     for name in fresh:
         spec = defn["inputs"][name]
         shape = [axes[s] if isinstance(s, str) else s for s in spec["shape"]]
-        out[name] = torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(DTYPES[spec["dtype"]])
+        out[name] = _draw_random_input(name, spec, shape, gen)
     return out
 
 
@@ -340,11 +383,7 @@ def eval_with_override(fn, defn, inputs, override):
 def fp32_reference_fn(defn):
     """Compile a float32-output variant of definition reference so baseline quantization error
     (control_max_err) is measured against unrounded float32 accumulation on the same inputs."""
-    src = (
-        defn["reference"]
-        .replace("torch.bfloat16", "torch.float32")
-        .replace("torch.float16", "torch.float32")
-    )
+    src = rewrite_reference_to_fp32(defn["reference"])
     ns = {}
     exec(compile(src, "<definition-reference-fp32>", "exec"), ns)
     return ns["run"]
@@ -353,6 +392,8 @@ def fp32_reference_fn(defn):
 def compute_control_max_err(ctrl_t, gold_t):
     if not ctrl_t.is_floating_point():
         return 0.0
+    if ctrl_t.dtype in (torch.bfloat16, torch.float16) and gold_t.dtype == ctrl_t.dtype:
+        return None
     diff = (ctrl_t.float().cpu() - gold_t.float().cpu()).abs()
     finite = diff[torch.isfinite(diff)]
     mx = float(finite.max().item()) if finite.numel() else 0.0
@@ -374,9 +415,23 @@ def oracle_config_for(ref_t):
     return cfg
 
 
-def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info):
-    e_s, g_s = sample_oracle_pair(ref_bundle["A"][0], outs_a[0])
-    eb_s, gb_s = sample_oracle_pair(ref_bundle["B"][0], outs_b[0])
+def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info, defn=None):
+    ra0, oa0 = ref_bundle["A"][0], outs_a[0]
+    rb0, ob0 = ref_bundle["B"][0], outs_b[0]
+    out_names = list((defn or {}).get("outputs", {}).keys())
+    if (
+        out_names
+        and "topk_indices" in out_names[0].lower()
+        and not ra0.is_floating_point()
+        and ra0.ndim == 2
+        and oa0.shape == ra0.shape
+    ):
+        ra0 = torch.sort(ra0.detach().cpu(), dim=-1).values
+        oa0 = torch.sort(oa0.detach().cpu(), dim=-1).values
+        rb0 = torch.sort(rb0.detach().cpu(), dim=-1).values
+        ob0 = torch.sort(ob0.detach().cpu(), dim=-1).values
+    e_s, g_s, scale_a = sample_oracle_pair_scaled(ra0, oa0)
+    eb_s, gb_s, _ = sample_oracle_pair_scaled(rb0, ob0)
     doc = {
         "expected": e_s,
         "control_output": e_s,
@@ -387,9 +442,9 @@ def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info)
         "config": oracle_config_for(ref_bundle["A"][0]),
     }
     if "ctrl_max_err" in ref_bundle and ref_bundle["ctrl_max_err"] is not None:
-        doc["control_max_err"] = float(ref_bundle["ctrl_max_err"])
+        doc["control_max_err"] = float(ref_bundle["ctrl_max_err"]) / scale_a
     if outs_alg is not None and "algebraic" in ref_bundle:
-        ea_s, ga_s = sample_oracle_pair(ref_bundle["algebraic"][0], outs_alg[0])
+        ea_s, ga_s, _ = sample_oracle_pair_scaled(ref_bundle["algebraic"][0], outs_alg[0])
         doc["algebraic_expected"] = ea_s
         doc["algebraic_output"] = ga_s
     if corner_info is not None:
@@ -672,6 +727,8 @@ def compare(name, got, want):
         g_cpu = got.detach().cpu()
         w_cpu = want.detach().cpu()
         if not bool(torch.equal(g_cpu, w_cpu)):
+            if "topk_indices" in name.lower() and verify_topk_index_set_parity(g_cpu, w_cpu):
+                return None
             bad = g_cpu != w_cpu
             return f"{name}: {int(bad.sum())}/{bad.numel()} discrete elements mismatch (exact zero-tolerance required)"
         return None
@@ -719,8 +776,15 @@ def _detect_active_page_slots(inputs):
     return active
 
 
-def _find_stateful_carry_keys(inputs, fresh):
-    """Find mutable state tensors (e.g. conv_state, rec_state) updated across decode steps."""
+def _find_stateful_carry_keys(inputs, fresh, defn=None):
+    """Find in-place mutable state tensors (e.g. conv_state, rec_state) updated across decode steps.
+    When ``defn["outputs"]`` explicitly returns a functional state tensor (e.g. ``new_state`` or
+    ``final_state``), input ``state`` / ``initial_state`` is read-only (enforced by ``history_canary``)
+    rather than an in-place carry, preserving ``verified_cache`` across resident T2 ABBA pairs.
+    """
+    out_keys = [ok.lower() for ok in ((defn or {}).get("outputs") or {}).keys()]
+    if any(ok in ("new_state", "final_state") or ok.endswith("_state") for ok in out_keys):
+        return []
     fresh_set = set(fresh or ())
     out = []
     for k, v in inputs.items():
@@ -732,9 +796,9 @@ def _find_stateful_carry_keys(inputs, fresh):
     return out
 
 
-def _snapshot_history(inputs, fresh):
+def _snapshot_history(inputs, fresh, defn=None):
     """Snapshot read-only inputs and inactive KV/pool pages with symmetric active-slot exclusions."""
-    writable = list(fresh) + _find_stateful_carry_keys(inputs, fresh)
+    writable = list(fresh) + _find_stateful_carry_keys(inputs, fresh, defn=defn)
     active_slots = _detect_active_page_slots(inputs)
     snap = snapshot_readonly_history(inputs, writable_keys=writable, active_page_slots=active_slots)
     return snap, active_slots
@@ -821,12 +885,45 @@ def checksum(t):
     return bitwise_tensor_digest(t)
 
 
-def sample_oracle_pair(ref_t, out_t):
+def sample_oracle_pair_scaled(ref_t, out_t):
     exp = ref_t.float().flatten()
     got = out_t.detach().float().cpu().flatten()
     step = max(1, exp.numel() // ORACLE_POINTS)
-    e_s, g_s = exp[::step].tolist(), got[::step].tolist()
-    g_s = [None if (x != x or x in (float("inf"), float("-inf"))) else x for x in g_s]
+    raw_e, raw_g = exp[::step].tolist(), got[::step].tolist()
+    e_s, g_s = [], []
+    max_abs = 0.0
+    for ev, gv in zip(raw_e, raw_g):
+        e_fin = (ev == ev) and (ev not in (float("inf"), float("-inf")))
+        g_fin = (gv == gv) and (gv not in (float("inf"), float("-inf")))
+        if not e_fin and not g_fin and (
+            (ev == float("inf") and gv == float("inf")) or (ev == float("-inf") and gv == float("-inf"))
+        ):
+            continue
+        if not e_fin:
+            e_s.append(0.0)
+            g_s.append(None)
+        elif not g_fin:
+            fe = float(ev)
+            if abs(fe) > max_abs:
+                max_abs = abs(fe)
+            e_s.append(fe)
+            g_s.append(None)
+        else:
+            fe = float(ev)
+            if abs(fe) > max_abs:
+                max_abs = abs(fe)
+            e_s.append(fe)
+            g_s.append(float(gv))
+    scale = power_of_two_fullscale_divisor(max_abs, str(ref_t.dtype)) if ref_t.is_floating_point() else 1.0
+    if scale > 1.0:
+        inv = 1.0 / scale
+        e_s = [v * inv for v in e_s]
+        g_s = [(v * inv if v is not None else None) for v in g_s]
+    return e_s, g_s, scale
+
+
+def sample_oracle_pair(ref_t, out_t):
+    e_s, g_s, _ = sample_oracle_pair_scaled(ref_t, out_t)
     return e_s, g_s
 
 
@@ -837,13 +934,13 @@ def _load_ref(path):
         return torch.load(path)
 
 
-def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix=""):
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None):
     """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
     Returns (errors, mutated, oracle_doc, stateful_meta)."""
     names = list(defn["outputs"].keys())
     errors = []
     slots = active_slots or {}
-    carry_keys = _find_stateful_carry_keys(inputs, fresh)
+    carry_keys = _find_stateful_carry_keys(inputs, fresh, defn=defn)
     carry_init = {k: inputs[k].detach().clone() for k in carry_keys}
     outs_a2 = None
     outs_alg = None
@@ -853,13 +950,9 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     outs_st = None
     st_can = []
     corner = None
-    allow_atomic = False
-    if TL_PROBES_ENABLED and ARGS.source and os.path.exists(ARGS.source):
-        try:
-            with open(ARGS.source, encoding="utf-8", errors="ignore") as _sf:
-                allow_atomic = uses_nondeterministic_atomics(_sf.read())
-        except Exception:
-            allow_atomic = False
+    allow_atomic = resolve_candidate_allow_atomic(
+        source_path, fallback_source=getattr(ARGS, "source", None), probes_enabled=TL_PROBES_ENABLED
+    )
 
     with torch.no_grad():
         for k, v in set_a.items():
@@ -1005,7 +1098,7 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
 
     oracle_doc = None
     if len(outs_a) == len(names) and len(outs_b) == len(names):
-        oracle_doc = build_oracle_doc(ref, outs_a, outs_b, outs_alg, mutated, corner)
+        oracle_doc = build_oracle_doc(ref, outs_a, outs_b, outs_alg, mutated, corner, defn=defn)
         oracle_doc.update(stateful_meta)
         oracle_doc["storage_alias_free"] = not any("storage_overlap:" in e for e in errors)
         oracle_doc["output_layout_passed"] = not any("output_layout:" in e for e in errors)
@@ -1025,7 +1118,7 @@ def cmd_check(defn):
             die(oom_msg)
         raise
     big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-    sums_before, active_slots = _snapshot_history(inputs, fresh)
+    sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
     fn = load_candidate()
     errors, _, oracle_doc, _ = _run_candidate_checks(
         defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before, active_slots=active_slots
@@ -1059,7 +1152,7 @@ def cmd_bench(defn):
         if is_oom:
             die(oom_msg)
         raise
-    bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
+    bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh, defn=defn)
     fn = load_candidate()
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
@@ -1268,7 +1361,7 @@ def cmd_resident(defn):
             wl = load_workload(case)
             inputs, fresh = build_inputs(defn, wl, seed)
             big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-            sums_before, active_slots = _snapshot_history(inputs, fresh)
+            sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, seed)
             set_warm = _draw_fresh_set(defn, wl, fresh, seed + warmup_seed_offset())
@@ -1423,14 +1516,25 @@ def cmd_resident(defn):
             }
 
         (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, _), ref = get_case_data(case, seed)
-        has_stateful_slots = bool(active_slots or _find_stateful_carry_keys(inputs, fresh))
+        has_stateful_slots = bool(active_slots or _find_stateful_carry_keys(inputs, fresh, defn=defn))
         ver_key = (src_sha, case, seed)
         if not has_stateful_slots and ver_key in verified_cache:
             oracle_path, stateful_meta = verified_cache[ver_key]
         else:
             try:
                 errors, mutated, oracle_doc, stateful_meta = _run_candidate_checks(
-                    defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=active_slots
+                    defn,
+                    inputs,
+                    fresh,
+                    set_a,
+                    set_b,
+                    seed,
+                    fn,
+                    ref,
+                    big,
+                    sums_before,
+                    active_slots=active_slots,
+                    source_path=req.get("source_path"),
                 )
             except Exception:
                 _evict_input_key((case, seed))
@@ -1569,10 +1673,13 @@ def tensor_stats(name, t):
     out = {"name": name, "shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", ""), "stride": list(t.stride()), "numel": t.numel()}
     if t.numel() == 0:
         return out
-    if t.is_floating_point():
+    is_fp8 = t.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None))
+    if t.is_floating_point() or is_fp8:
         f = t.float()
         out["valid_fraction"] = float((torch.isfinite(f) & (f != 0)).float().mean())
         out["valid_rule"] = "finite and nonzero"
+        out["min"], out["max"] = float(f.min()), float(f.max())
+        return out
     else:
         out["valid_fraction"] = float((t >= 0).float().mean())
         out["valid_rule"] = "index >= 0"
@@ -1623,7 +1730,7 @@ def cmd_check_multi(defn):
                 die(oom_msg)
             raise
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
-        sums_before, active_slots = _snapshot_history(inputs, fresh)
+        sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
         errs, _, oracle_doc, _ = _run_candidate_checks(
             defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, active_slots=active_slots, prefix=f"case {case} "
         )
@@ -1657,7 +1764,7 @@ def cmd_bench_multi(defn):
             if is_oom:
                 die(oom_msg)
             raise
-        bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh)
+        bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh, defn=defn)
         samples = []
         try:
             with torch.no_grad():

@@ -985,16 +985,28 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             // @triton.jit kernel are recognized as reachable rather than false-positive unlaunched kernels.
             let mut jit_bodies: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            let re_chained_assign = Regex::new(
+                r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]",
+            )
+            .unwrap();
             let mut cur_jit: Option<String> = None;
+            let mut in_jit_sig = false;
             for (lineno, code_part) in &code_lines {
                 if let Some((_, name)) = jit_names.iter().find(|(ln, _)| ln == lineno) {
                     cur_jit = Some(name.clone());
+                    in_jit_sig = !code_part.trim_end().ends_with(':');
                     jit_bodies.entry(name.clone()).or_default();
                     continue;
                 }
                 if let Some(ref active) = cur_jit {
                     let leading = code_part.len() - code_part.trim_start().len();
                     let trimmed = code_part.trim_start();
+                    if in_jit_sig {
+                        if code_part.trim_end().ends_with(':') {
+                            in_jit_sig = false;
+                        }
+                        continue;
+                    }
                     if leading == 0
                         && !trimmed.is_empty()
                         && !trimmed.starts_with(')')
@@ -1002,9 +1014,21 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         && !trimmed.starts_with('}')
                     {
                         cur_jit = None;
-                    } else if let Some(buf) = jit_bodies.get_mut(active) {
-                        buf.push_str(code_part);
-                        buf.push('\n');
+                    } else {
+                        if re_chained_assign.is_match(code_part) {
+                            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                            diags.push(LintDiagnostic {
+                                rule_id: "KP21".into(),
+                                severity: Severity::Error,
+                                line: *lineno,
+                                message: "triton-chained-assignment: simultaneous multiple assignment ('a = b = expr') inside @triton.jit raises TypeError in Triton AST parser; split into separate statements".into(),
+                                excerpt: excerpt_of(orig),
+                            });
+                        }
+                        if let Some(buf) = jit_bodies.get_mut(active) {
+                            buf.push_str(code_part);
+                            buf.push('\n');
+                        }
                     }
                 }
             }
@@ -1519,7 +1543,7 @@ fn harness_boundary_diags(
             ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
             (
                 "monkeypatch of library attribute",
-                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|;|\b(?:if|elif|else|for|while|with|try|except|finally|def|class)\b[^;:]*:)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
+                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|;|\bdef\s+[A-Za-z_]\w*\s*\([^;]*\)(?:\s*->\s*[^:;]+)?\s*:|\b(?:if|elif|else|for|while|with|try|except|finally|class)\b[^;:]*:)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
             ),
             ("sys.modules", Regex::new(r"\bmodules\s*\[").unwrap()),
         ]

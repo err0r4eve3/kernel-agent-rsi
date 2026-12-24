@@ -331,73 +331,113 @@ def compare_tensors(name, got, want, atol, rtol, allow_fp32_from_16bit: bool = F
             eff_atol, eff_rtol = float(atol), float(rtol)
     else:
         eff_atol, eff_rtol = float(atol), float(rtol)
-    g = got.detach().to(device=dev, dtype=torch.float32)
-    w = want.detach().to(device=dev, dtype=torch.float32)
-    g_nan = torch.isnan(g)
-    w_nan = torch.isnan(w)
-    nan_mismatch = g_nan != w_nan
-    if bool(nan_mismatch.any().item()):
-        # E4M3 formats (float8_e4m3fn max=448, float8_e4m3fnuz max=240) lack +/-Inf encodings and represent
-        # non-saturating overflow (> finfo.max + 0.5 ULP) as NaN. Permit NaN <-> top-bin finite discrepancy
-        # strictly at the overflow saturation cliff (|finite_side| >= finfo.max - 1_ULP); any interior NaN fails closed.
-        e4m3_cliff = None
-        if is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fn", None):
-            e4m3_cliff = 416.0
-        elif is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fnuz", None):
-            e4m3_cliff = 224.0
-        if e4m3_cliff is not None:
-            finite_side_abs = torch.where(w_nan, g.abs(), w.abs())
-            illegal_nan = nan_mismatch & ~(finite_side_abs >= e4m3_cliff)
-        else:
-            illegal_nan = nan_mismatch
-        if bool(illegal_nan.any().item()):
-            idx = int(torch.nonzero(illegal_nan.flatten())[0].item())
-            if bool(g_nan.flatten()[idx].item()):
-                return f"{name}: NaN detected in output at flat idx {idx} (want {float(w.flatten()[idx].item()):.5g})"
-            return f"{name}: expected NaN mask mismatch at flat idx {idx} (got {float(g.flatten()[idx].item()):.5g})"
-    pos_inf_mismatch = torch.isposinf(g) != torch.isposinf(w)
-    neg_inf_mismatch = torch.isneginf(g) != torch.isneginf(w)
-    inf_bad = pos_inf_mismatch | neg_inf_mismatch
-    inf_bad_cnt = int(inf_bad.sum().item())
-    if inf_bad_cnt > 0:
-        idx = int(torch.nonzero(inf_bad.flatten())[0].item())
-        gv = float(g.flatten()[idx].item())
-        wv = float(w.flatten()[idx].item())
-        return (
-            f"{name}: {inf_bad_cnt}/{inf_bad.numel()} signed-infinity mask elements mismatch; "
-            f"first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
-        )
-    finite_mask = torch.isfinite(w) & torch.isfinite(g)
-    if not bool(finite_mask.any().item()):
+    # Chunked 1D comparison (16M elements = 64 MiB fp32 per chunk) avoids PyTorch CUDA's
+    # O(N * ndim * 8) at::nonzero index allocation on multi-dimensional boolean masks (which
+    # allocated 17.44 GiB on 4D [1116, 32, 128, 128] tensors) and avoids copying multi-GiB
+    # CPU reference tensors onto GPU at once.
+    n_elem = int(got.numel())
+    if n_elem == 0:
         return None
-    diff = torch.zeros_like(w)
-    diff[finite_mask] = (g[finite_mask] - w[finite_mask]).abs()
-    tol = torch.zeros_like(w)
-    if is_want_fp8:
-        _, mant_bits, min_exp = fp8_specs[want.dtype]
-        wv_abs = w[finite_mask].abs()
-        exp_w = torch.where(
-            wv_abs > 0.0,
-            torch.floor(torch.log2(torch.clamp(wv_abs, min=2.0 ** -30))),
-            torch.full_like(wv_abs, float(min_exp)),
-        )
-        ulp_w = torch.ldexp(
-            torch.ones_like(wv_abs),
-            (torch.clamp(exp_w, min=float(min_exp)) - float(mant_bits)).to(torch.int32),
-        )
-        tol[finite_mask] = ulp_w + eff_atol + eff_rtol * wv_abs
-    else:
-        tol[finite_mask] = eff_atol + eff_rtol * w[finite_mask].abs()
-    bad = finite_mask & (diff > tol)
-    bad_cnt = int(bad.sum().item())
-    if bad_cnt > 0:
-        idx = int(torch.nonzero(bad.flatten())[0].item())
-        mx = float(diff[finite_mask].max().item())
-        gv = float(g.flatten()[idx].item())
-        wv = float(w.flatten()[idx].item())
+    chunk_elems = 16 * 1024 * 1024
+    g_flat = got.detach().reshape(-1)
+    w_flat = want.detach().reshape(-1)
+
+    e4m3_cliff = None
+    if is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fn", None):
+        e4m3_cliff = 416.0
+    elif is_want_fp8 and want.dtype == getattr(torch, "float8_e4m3fnuz", None):
+        e4m3_cliff = 224.0
+
+    for start in range(0, n_elem, chunk_elems):
+        end = min(start + chunk_elems, n_elem)
+        gc = g_flat[start:end].to(device=dev, dtype=torch.float32)
+        wc = w_flat[start:end].to(device=dev, dtype=torch.float32)
+        g_nan = torch.isnan(gc)
+        w_nan = torch.isnan(wc)
+        nan_mismatch = g_nan != w_nan
+        if bool(nan_mismatch.any().item()):
+            # E4M3 formats (float8_e4m3fn max=448, float8_e4m3fnuz max=240) lack +/-Inf encodings and represent
+            # non-saturating overflow (> finfo.max + 0.5 ULP) as NaN. Permit NaN <-> top-bin finite discrepancy
+            # strictly at the overflow saturation cliff (|finite_side| >= finfo.max - 1_ULP); any interior NaN fails closed.
+            if e4m3_cliff is not None:
+                finite_side_abs = torch.where(w_nan, gc.abs(), wc.abs())
+                illegal_nan = nan_mismatch & ~(finite_side_abs >= e4m3_cliff)
+            else:
+                illegal_nan = nan_mismatch
+            if bool(illegal_nan.any().item()):
+                rel_idx = int(torch.nonzero(illegal_nan)[0].item())
+                idx = start + rel_idx
+                if bool(g_nan[rel_idx].item()):
+                    return f"{name}: NaN detected in output at flat idx {idx} (want {float(wc[rel_idx].item()):.5g})"
+                return f"{name}: expected NaN mask mismatch at flat idx {idx} (got {float(gc[rel_idx].item()):.5g})"
+
+    inf_bad_cnt = 0
+    first_inf_idx = -1
+    first_inf_gv = 0.0
+    first_inf_wv = 0.0
+    for start in range(0, n_elem, chunk_elems):
+        end = min(start + chunk_elems, n_elem)
+        gc = g_flat[start:end].to(device=dev, dtype=torch.float32)
+        wc = w_flat[start:end].to(device=dev, dtype=torch.float32)
+        inf_bad = (torch.isposinf(gc) != torch.isposinf(wc)) | (torch.isneginf(gc) != torch.isneginf(wc))
+        cnt = int(inf_bad.sum().item())
+        if cnt > 0:
+            if first_inf_idx < 0:
+                rel_idx = int(torch.nonzero(inf_bad)[0].item())
+                first_inf_idx = start + rel_idx
+                first_inf_gv = float(gc[rel_idx].item())
+                first_inf_wv = float(wc[rel_idx].item())
+            inf_bad_cnt += cnt
+    if inf_bad_cnt > 0:
         return (
-            f"{name}: {bad_cnt}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
-            f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {gv:.5g} want {wv:.5g}"
+            f"{name}: {inf_bad_cnt}/{n_elem} signed-infinity mask elements mismatch; "
+            f"first bad flat idx {first_inf_idx}: got {first_inf_gv:.5g} want {first_inf_wv:.5g}"
+        )
+
+    bad_cnt = 0
+    first_bad_idx = -1
+    first_bad_gv = 0.0
+    first_bad_wv = 0.0
+    max_abs_err = 0.0
+    for start in range(0, n_elem, chunk_elems):
+        end = min(start + chunk_elems, n_elem)
+        gc = g_flat[start:end].to(device=dev, dtype=torch.float32)
+        wc = w_flat[start:end].to(device=dev, dtype=torch.float32)
+        finite_mask = torch.isfinite(wc) & torch.isfinite(gc)
+        if not bool(finite_mask.any().item()):
+            continue
+        wv_abs = torch.where(finite_mask, wc.abs(), torch.zeros_like(wc))
+        diff = torch.where(finite_mask, (gc - wc).abs(), torch.zeros_like(wc))
+        if is_want_fp8:
+            _, mant_bits, min_exp = fp8_specs[want.dtype]
+            exp_w = torch.where(
+                wv_abs > 0.0,
+                torch.floor(torch.log2(torch.clamp(wv_abs, min=2.0 ** -30))),
+                torch.full_like(wv_abs, float(min_exp)),
+            )
+            ulp_w = torch.ldexp(
+                torch.ones_like(wv_abs),
+                (torch.clamp(exp_w, min=float(min_exp)) - float(mant_bits)).to(torch.int32),
+            )
+            tol = ulp_w + eff_atol + eff_rtol * wv_abs
+        else:
+            tol = eff_atol + eff_rtol * wv_abs
+        bad = finite_mask & (diff > tol)
+        cnt = int(bad.sum().item())
+        if cnt > 0:
+            chunk_mx = float(diff.max().item())
+            if chunk_mx > max_abs_err:
+                max_abs_err = chunk_mx
+            if first_bad_idx < 0:
+                rel_idx = int(torch.nonzero(bad)[0].item())
+                first_bad_idx = start + rel_idx
+                first_bad_gv = float(gc[rel_idx].item())
+                first_bad_wv = float(wc[rel_idx].item())
+            bad_cnt += cnt
+    if bad_cnt > 0:
+        return (
+            f"{name}: {bad_cnt}/{n_elem} elements outside atol={eff_atol} rtol={eff_rtol}; "
+            f"max_abs_err={max_abs_err:.4g}; first bad flat idx {first_bad_idx}: got {first_bad_gv:.5g} want {first_bad_wv:.5g}"
         )
     return None
 
@@ -942,27 +982,64 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
             continue
         is_fp8 = ref_t.dtype in fp8_specs or out_t.dtype in fp8_specs
         is_float = is_fp8 or ref_t.is_floating_point() or out_t.is_floating_point()
-        r_f = ref_t.detach().to(device="cpu", dtype=torch.float32).flatten()
-        o_f = out_t.detach().to(device="cpu", dtype=torch.float32).flatten()
-        g_nan = torch.isnan(o_f)
-        w_nan = torch.isnan(r_f)
-        nan_mm = g_nan != w_nan
-        if is_fp8 and ref_t.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
-            cliff = 416.0 if ref_t.dtype == getattr(torch, "float8_e4m3fn", None) else 224.0
-            fside = torch.where(w_nan, o_f.abs(), r_f.abs())
-            illegal_nan = nan_mm & ~(fside >= cliff)
+        n_el = int(ref_t.numel())
+        if n_el > 4 * 1024 * 1024:
+            dev_s = out_t.device if out_t.is_cuda else torch.device("cpu")
+            r_1d = ref_t.detach().reshape(-1)
+            o_1d = out_t.detach().reshape(-1)
+            chunk_s = 16 * 1024 * 1024
+            rmax_big = 0.0
+            for st in range(0, n_el, chunk_s):
+                en = min(st + chunk_s, n_el)
+                rc = r_1d[st:en].to(device=dev_s, dtype=torch.float32)
+                oc = o_1d[st:en].to(device=dev_s, dtype=torch.float32)
+                gn = torch.isnan(oc)
+                wn = torch.isnan(rc)
+                nmm = gn != wn
+                if is_fp8 and ref_t.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
+                    cliff = 416.0 if ref_t.dtype == getattr(torch, "float8_e4m3fn", None) else 224.0
+                    fside = torch.where(wn, oc.abs(), rc.abs())
+                    ill = nmm & ~(fside >= cliff)
+                else:
+                    ill = nmm
+                nan_bad_total += int(ill.sum().item())
+                imm = (torch.isposinf(oc) != torch.isposinf(rc)) | (torch.isneginf(oc) != torch.isneginf(rc))
+                inf_bad_total += int(imm.sum().item())
+                if is_fp8:
+                    bf = torch.isfinite(rc) & torch.isfinite(oc)
+                    if bool(bf.any().item()):
+                        cm = float(torch.where(bf, rc.abs(), torch.zeros_like(rc)).max().item())
+                        if cm > rmax_big:
+                            rmax_big = cm
+            pre_step = max(1, n_el // max(max_points * 8, 8192))
+            r_f = r_1d[::pre_step].to(device="cpu", dtype=torch.float32)
+            o_f = o_1d[::pre_step].to(device="cpu", dtype=torch.float32)
+            both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
+            if is_fp8 and rmax_big > 1.0:
+                r_f = r_f / rmax_big
+                o_f = o_f / rmax_big
         else:
-            illegal_nan = nan_mm
-        nan_cnt = int(illegal_nan.sum().item())
-        nan_bad_total += nan_cnt
-        inf_mm = (torch.isposinf(o_f) != torch.isposinf(r_f)) | (torch.isneginf(o_f) != torch.isneginf(r_f))
-        inf_bad_total += int(inf_mm.sum().item())
-        both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
-        if is_fp8 and bool(both_finite.any().item()):
-            rmax = float(r_f[both_finite].abs().max().item())
-            if rmax > 1.0:
-                r_f = r_f / rmax
-                o_f = o_f / rmax
+            r_f = ref_t.detach().to(device="cpu", dtype=torch.float32).flatten()
+            o_f = out_t.detach().to(device="cpu", dtype=torch.float32).flatten()
+            g_nan = torch.isnan(o_f)
+            w_nan = torch.isnan(r_f)
+            nan_mm = g_nan != w_nan
+            if is_fp8 and ref_t.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
+                cliff = 416.0 if ref_t.dtype == getattr(torch, "float8_e4m3fn", None) else 224.0
+                fside = torch.where(w_nan, o_f.abs(), r_f.abs())
+                illegal_nan = nan_mm & ~(fside >= cliff)
+            else:
+                illegal_nan = nan_mm
+            nan_cnt = int(illegal_nan.sum().item())
+            nan_bad_total += nan_cnt
+            inf_mm = (torch.isposinf(o_f) != torch.isposinf(r_f)) | (torch.isneginf(o_f) != torch.isneginf(r_f))
+            inf_bad_total += int(inf_mm.sum().item())
+            both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
+            if is_fp8 and bool(both_finite.any().item()):
+                rmax = float(r_f[both_finite].abs().max().item())
+                if rmax > 1.0:
+                    r_f = r_f / rmax
+                    o_f = o_f / rmax
         pair_item = (r_f, o_f, both_finite)
         if is_float:
             float_pairs.append(pair_item)
@@ -1228,16 +1305,16 @@ def main(argv=None):
                 want_rep = None
                 if os.path.exists(rep_disk_path):
                     try:
-                        want_rep = [t.to(DEVICE) for t in torch.load(rep_disk_path, map_location="cpu")]
+                        want_rep = torch.load(rep_disk_path, map_location="cpu")
                     except Exception:
                         want_rep = None
                 if want_rep is None:
                     rep_ref = prob["ref_cls"](**rep_init_kw).eval()
-                    want_rep = [t.detach().clone() for t in as_tuple(rep_ref(**rep_inputs))]
+                    want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
                     try:
                         os.makedirs(rep_disk_dir, exist_ok=True)
                         tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
-                        torch.save([t.cpu() for t in want_rep], tmp_p)
+                        torch.save(want_rep, tmp_p)
                         os.replace(tmp_p, rep_disk_path)
                     except Exception:
                         pass
@@ -1247,6 +1324,7 @@ def main(argv=None):
                 rep_errs.append(f"case{case}[replay]: returned {len(got_rep)} outputs, expected {len(want_rep)}")
             else:
                 rep_errs.extend(compare_output_list(f"case{case}[replay]", got_rep, want_rep, prob["atol"], prob["rtol"]))
+            del got_rep
         wall_med = float(statistics.median(wall_times)) if wall_times else 0.0
         return gpu_times, rep_errs, wall_med
 
@@ -1360,6 +1438,10 @@ def main(argv=None):
         if allowed_b is None:
             allowed_b = get_ref_allowed_aliases(prob, case, init_kw, inputs_b)
         errors = []
+        n_out = len(ref["A"])
+        e_s, g_s, inf_bad_a = [], [], 0
+        eb_s, gb_s, inf_bad_b = [], [], 0
+        mut = []
         with torch.no_grad():
             raw_a = as_tuple(fn(**inputs_a))
             _SYNC()
@@ -1368,6 +1450,17 @@ def main(argv=None):
                 errors.append(f"case{case}[A]: {integ_a}")
             outs_a = [t.clone() for t in raw_a]
             del raw_a
+            mut.extend(k for k in saved_a if checksum(inputs_a[k]) != saved_a[k])
+            del inputs_a
+            if len(outs_a) != n_out:
+                errors.append(f"returned {len(outs_a)} outputs on A, expected {n_out}")
+            else:
+                errors.extend(compare_output_list(f"case{case}[A]", outs_a, ref["A"], prob["atol"], prob["rtol"]))
+                if oracle_path:
+                    e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], outs_a)
+            del outs_a
+            torch.cuda.empty_cache()
+
             raw_b = as_tuple(fn(**inputs_b))
             _SYNC()
             integ_b = check_raw_outputs_integrity(raw_b, inputs_b, out_layouts, allowed_b)
@@ -1375,29 +1468,29 @@ def main(argv=None):
                 errors.append(f"case{case}[B]: {integ_b}")
             outs_b = [t.clone() for t in raw_b]
             del raw_b
-        mut = [k for k in saved_a if checksum(inputs_a[k]) != saved_a[k]] + [k for k in saved_b if checksum(inputs_b[k]) != saved_b[k]]
+            mut.extend(k for k in saved_b if checksum(inputs_b[k]) != saved_b[k])
+            del inputs_b
+            if len(outs_b) != n_out:
+                errors.append(f"returned {len(outs_b)} outputs on B, expected {n_out}")
+            else:
+                errors.extend(compare_output_list(f"case{case}[B]", outs_b, ref["B"], prob["atol"], prob["rtol"]))
+                if oracle_path:
+                    eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], outs_b)
+            del outs_b
+            torch.cuda.empty_cache()
         if mut:
             errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
-        n_out = len(ref["A"])
-        if len(outs_a) != n_out or len(outs_b) != n_out:
-            errors.append(f"returned {len(outs_a)}/{len(outs_b)} outputs, expected {n_out}")
-        else:
-            for tag, outs in (("A", outs_a), ("B", outs_b)):
-                errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
-        if oracle_path and len(outs_a) == n_out:
-            e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], outs_a)
-            eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], outs_b)
-            if e_s:
-                with open(oracle_path, "w") as f:
-                    json.dump({
-                        "expected": e_s,
-                        "output": g_s,
-                        "expected_b": eb_s,
-                        "output_b": gb_s,
-                        "mutated_input": bool(mut),
-                        "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                        "config": oracle_config_for_outputs(ref["A"]),
-                    }, f, allow_nan=False)
+        if oracle_path and e_s:
+            with open(oracle_path, "w") as f:
+                json.dump({
+                    "expected": e_s,
+                    "output": g_s,
+                    "expected_b": eb_s,
+                    "output_b": gb_s,
+                    "mutated_input": bool(mut),
+                    "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
+                    "config": oracle_config_for_outputs(ref["A"]),
+                }, f, allow_nan=False)
         return errors
 
     def cmd_check(prob):
@@ -1585,21 +1678,21 @@ def main(argv=None):
             want_rep = None
             if os.path.exists(rep_disk_path):
                 try:
-                    want_rep = [t.to(DEVICE) for t in torch.load(rep_disk_path, map_location="cpu")]
+                    want_rep = torch.load(rep_disk_path, map_location="cpu")
                 except Exception:
                     want_rep = None
             if want_rep is None:
                 rep_ref = prob["ref_cls"](**rep_init_kw).eval()
                 with torch.no_grad():
-                    want_rep = [t.detach().clone() for t in as_tuple(rep_ref(**rep_inputs))]
+                    want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
                     _SYNC()
                 try:
                     tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
-                    torch.save([t.cpu() for t in want_rep], tmp_p)
+                    torch.save(want_rep, tmp_p)
                     os.replace(tmp_p, rep_disk_path)
                 except Exception:
                     pass
-            entry_bytes = _tensors_nbytes(rep_inputs) + _tensors_nbytes(want_rep)
+            entry_bytes = _tensors_nbytes(rep_inputs)
             # Byte-bounded LRU cache (default 3 GiB) so multi-shape operators (e.g. 37-shape silu_and_mul)
             # get 100% cache hit rate across ABBA pairs without cyclic FIFO thrashing or 24 GiB VRAM OOM.
             while len(replay_cache) >= 1 and (replay_bytes[0] + entry_bytes > max_replay_bytes):
@@ -1767,6 +1860,9 @@ def main(argv=None):
                     if allowed_b is None:
                         allowed_b = get_ref_allowed_aliases(prob, case, init_kw, ib)
                     errors = []
+                    n_out = len(ref["A"])
+                    e_s, g_s, inf_bad_a = [], [], 0
+                    eb_s, gb_s, inf_bad_b = [], [], 0
                     try:
                         fn = make_runner(mod, init_kw)
                         with torch.no_grad():
@@ -1777,6 +1873,13 @@ def main(argv=None):
                                 errors.append(f"case{case}[A]: {integ_a}")
                             oa = [t.clone() for t in raw_a]
                             del raw_a
+                            if len(oa) != n_out:
+                                errors.append(f"returned {len(oa)} outputs on A, expected {n_out}")
+                            else:
+                                errors.extend(compare_output_list(f"case{case}[A]", oa, ref["A"], prob["atol"], prob["rtol"]))
+                                e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], oa)
+                            del oa
+
                             raw_b = as_tuple(fn(**ib))
                             _SYNC()
                             integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts, allowed_b)
@@ -1784,7 +1887,14 @@ def main(argv=None):
                                 errors.append(f"case{case}[B]: {integ_b}")
                             ob = [t.clone() for t in raw_b]
                             del raw_b
+                            if len(ob) != n_out:
+                                errors.append(f"returned {len(ob)} outputs on B, expected {n_out}")
+                            else:
+                                errors.extend(compare_output_list(f"case{case}[B]", ob, ref["B"], prob["atol"], prob["rtol"]))
+                                eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
+                            del ob
                     except Exception as exc:
+                        torch.cuda.empty_cache()
                         is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
                         if is_oom:
                             return {
@@ -1809,32 +1919,23 @@ def main(argv=None):
                     mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
                     if mut:
                         errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
-                    n_out = len(ref["A"])
-                    if len(oa) != n_out or len(ob) != n_out:
-                        errors.append(f"returned {len(oa)}/{len(ob)} outputs, expected {n_out}")
-                    else:
-                        for tag, outs in (("A", oa), ("B", ob)):
-                            errors.extend(compare_output_list(f"case{case}[{tag}]", outs, ref[tag], prob["atol"], prob["rtol"]))
                     oracle_path = ""
-                    if len(oa) == n_out:
-                        e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], oa)
-                        eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
-                        if e_s:
-                            oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
-                            with open(oracle_path, "w") as f:
-                                json.dump(
-                                    {
-                                        "expected": e_s,
-                                        "output": g_s,
-                                        "expected_b": eb_s,
-                                        "output_b": gb_s,
-                                        "mutated_input": bool(mut),
-                                        "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                                        "config": oracle_config_for_outputs(ref["A"]),
-                                    },
-                                    f,
-                                    allow_nan=False,
-                                )
+                    if e_s:
+                        oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                        with open(oracle_path, "w") as f:
+                            json.dump(
+                                {
+                                    "expected": e_s,
+                                    "output": g_s,
+                                    "expected_b": eb_s,
+                                    "output_b": gb_s,
+                                    "mutated_input": bool(mut),
+                                    "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
+                                    "config": oracle_config_for_outputs(ref["A"]),
+                                },
+                                f,
+                                allow_nan=False,
+                            )
                     if errors:
                         return {
                             "source_sha256": src_sha,
@@ -1979,6 +2080,7 @@ def main(argv=None):
                     seed = int(req.get("seed") or args.seed)
                     resp = {"id": req_id, "ok": True, "result": handle_case(req, cid, seed)}
             except Exception:
+                torch.cuda.empty_cache()
                 resp = {"id": req_id, "ok": False, "error": traceback.format_exc()[-2000:]}
             real_stdout.write(json.dumps(resp) + "\n")
             real_stdout.flush()

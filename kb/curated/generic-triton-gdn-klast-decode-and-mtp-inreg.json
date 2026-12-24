@@ -1,0 +1,35 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.gdn-klast-decode-and-mtp-inreg",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": [
+      "gdn_decode_qk8_v16_d128_k_last",
+      "gdn_decode_qk16_v32_d128_k_last",
+      "gdn_mtp_qk8_v16_d128_k_last",
+      "gdn_mtp_qk16_v32_d128_k_last"
+    ],
+    "dtypes": ["bf16", "fp32"],
+    "regimes": ["decode", "bandwidth_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Gated DeltaNet single-token decode or Multi-Token Prediction (MTP, T=2..8) speculative verification with k-last [B/pool, H_v, V=128, K=128] FP32 recurrent state and GVA query/key broadcast (H_v = 2 * H_qk)",
+    "when_broad": "Linear-attention or state-space decode and speculative multi-step verification over [V, K] k-last state matrices"
+  },
+  "index_summary": "Slice V=128 into fine BV=4..16 row tiles so K=128 inner-dimension loads/stores stay 100% coalesced and B=1 launches 512+ CTAs across all SMs; for MTP (T>1), load pooled initial_state[state_idx] once and step all T draft tokens sequentially in registers.",
+  "payload": {
+    "symptom_or_when_to_use": "Per-(batch, head) CTAs (B * H_v = 16..32 CTAs at B=1) leave >70% of GPU SMs idle during Gated DeltaNet decode, while naive MTP verification reloads and rewrites the 64 KiB/head FP32 state in HBM on every draft token t = 0..T-1.",
+    "mechanism": "In k-last state layout [H_v, V=128, K=128], each row v has 128 contiguous FP32 K elements (512 bytes = four 128B cache sectors), and rows v in [0..127] evolve independently under h_vk = g*s_vk - old_v[:,None]*k + new_v[:,None]*k. Choosing BV=4 when B*H_v <= 32 multiplies CTA parallelism 32x (512 CTAs across 108 SMs with num_warps=2) while preserving 100% coalesced K=128 vector transactions. For MTP (T=4), holding the [BV, 128] FP32 slice in registers across for t in range(0, T) eliminates T-1 HBM state roundtrips completely.",
+    "procedure_or_alternative": "Map GVA head via qk_h = h_idx // (H_v // H_qk), compute softplus stably via tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))), and preserve exact two-term update order old_s - old_v[:,None]*k + new_v[:,None]*k so FP32 state error stays < 1e-6 (well inside 1e-4 reference-locked FP32 tolerance). Stream state with evict_first only when 2 * B * H_v * 64 KiB exceeds L2 capacity.",
+    "memory_and_do_no_harm_contract": "When disable_state_update semantics apply in MTP verification (initial_state read-only, final_state = initial_state.clone()), never mutate initial_state in place; write intermediate_states_buffer[state_idx, t] only when non-None."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-a100-sm80.json"
+  }
+}

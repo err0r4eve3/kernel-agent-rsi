@@ -5,6 +5,7 @@ import hashlib
 import os
 import py_compile
 import random
+import tempfile
 import unittest
 
 from eval_rules import (
@@ -23,7 +24,10 @@ from eval_rules import (
     confirm_seed_offset,
     counts_to_offsets,
     derive_case_seeds,
+    power_of_two_fullscale_divisor,
+    resolve_candidate_allow_atomic,
     resolve_reference_tolerance,
+    rewrite_reference_to_fp32,
     snapshot_readonly_history,
     uses_nondeterministic_atomics,
     verify_bucket_conservation,
@@ -32,6 +36,7 @@ from eval_rules import (
     verify_readonly_history_intact,
     verify_restored_replay_idempotence,
     verify_strided_canaries,
+    verify_topk_index_set_parity,
 )
 
 
@@ -114,6 +119,24 @@ class EvalRulesTest(unittest.TestCase):
         self.assertTrue(uses_nondeterministic_atomics("atomicAdd(&out[i], v);"))
         self.assertFalse(uses_nondeterministic_atomics("# tl.atomic_add(ptr, val)\nx = y // 2\n"))
         self.assertFalse(uses_nondeterministic_atomics("// atomicAdd(&out[i], v);\nint x = 1;\n"))
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write("def k(p, v):\n    tl.atomic_add(p, v)\n")
+            tf_path = tf.name
+        try:
+            # Historical f072 regression: in resident mode CLI ARGS.source is None and only request source_path is set.
+            self.assertFalse(resolve_candidate_allow_atomic(None, fallback_source=None))
+            self.assertTrue(resolve_candidate_allow_atomic(tf_path, fallback_source=None))
+            self.assertFalse(resolve_candidate_allow_atomic(tf_path, fallback_source=None, probes_enabled=False))
+        finally:
+            os.unlink(tf_path)
+        # Historical f072b regression: 1 BF16 ULP at |y|=1024 is 8.0, which exceeds raw max_atol=0.05 unless
+        # normalized by exact power-of-two full-scale divisor 1024.0 (8.0 / 1024.0 = 0.0078125 <= 0.05).
+        div_1024 = power_of_two_fullscale_divisor(980.0, "torch.bfloat16")
+        self.assertEqual(div_1024, 1024.0)
+        self.assertLessEqual(8.0 / div_1024, 0.05)
+        self.assertEqual(power_of_two_fullscale_divisor(0.75, "torch.bfloat16"), 1.0)
+        self.assertEqual(power_of_two_fullscale_divisor(4096.0, "torch.int32"), 1.0)
+        self.assertEqual(power_of_two_fullscale_divisor(65504.0, "torch.float16"), 256.0)
 
     def test_tensorlean_runtime_helpers_when_torch_available(self):
         try:
@@ -360,6 +383,28 @@ class EvalRulesTest(unittest.TestCase):
         is_oom_bug, tag_bug, _ = classify_oom_exception(ValueError("bad shape"), "candidate")
         self.assertFalse(is_oom_bug)
         self.assertEqual(tag_bug, "faulted")
+
+    def test_topk_index_set_parity_canonicalizes_sparse_ties_strictly(self):
+        want = [[10, 20, 1510, 1954, 30, -1, -1]]
+        # 1. Exact adjacent BitonicSort tie swap [1510, 1954] <-> [1954, 1510] passes:
+        got_tie = [[10, 20, 1954, 1510, 30, -1, -1]]
+        self.assertTrue(verify_topk_index_set_parity(got_tie, want))
+        # 2. Cross-boundary token flip (1954 -> 9999) MUST fail strictly:
+        self.assertFalse(verify_topk_index_set_parity([[10, 20, 1510, 9999, 30, -1, -1]], want))
+        # 3. Duplicate token ID MUST fail strictly:
+        self.assertFalse(verify_topk_index_set_parity([[10, 20, 1510, 1510, 30, -1, -1]], want))
+        # 4. Padding (-1) mask shift MUST fail strictly:
+        self.assertFalse(verify_topk_index_set_parity([[10, 20, 1510, -1, 30, 1954, -1]], want))
+        # 5. Bulk scramble exceeding max_row_swaps MUST fail strictly:
+        row_big = [list(range(32))]
+        row_rev = [list(reversed(range(32)))]
+        self.assertFalse(verify_topk_index_set_parity(row_rev, row_big, max_row_swaps=16))
+
+        # 6. rewrite_reference_to_fp32 rewrites dynamic .to(hidden_states.dtype) casts as well as literal 16-bit dtypes:
+        ref_src = "def run(hidden_states):\n    y = hidden_states.to(torch.float32) * 2.0\n    return y.to(hidden_states.dtype)\n"
+        rewritten = rewrite_reference_to_fp32(ref_src)
+        self.assertIn("return y.to(torch.float32)", rewritten)
+        self.assertNotIn("hidden_states.dtype", rewritten)
 
     def test_harness_and_adversarial_python_syntax_valid(self):
         here = os.path.dirname(os.path.abspath(__file__))

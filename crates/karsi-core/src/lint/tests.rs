@@ -1096,3 +1096,55 @@ class Model(nn.Module):
             "multiline def _compile_launcher(self, ...) must not trigger KP03: {rep:?}"
         );
     }
+
+    #[test]
+    fn test_kp21_catches_triton_chained_assignment_and_allows_equality_expr() {
+        let bad_src = r#"
+import triton
+import triton.language as tl
+
+@triton.jit
+def _bad_k(out_ptr, so_t, so_h):
+    pid = tl.program_id(0)
+    num_v_heads = sg_h_count = so_t // so_h
+    tl.store(out_ptr + pid, sg_h_count + num_v_heads)
+
+def run(x, a, b):
+    _bad_k[(1,)](x, a, b)
+    return x
+"#;
+        let rep_bad = lint_kernel_source(bad_src, &PreflightPolicy::default());
+        assert!(
+            !rep_bad.passed
+                && rep_bad
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("triton-chained-assignment")),
+            "expected KP21 triton-chained-assignment on 'num_v_heads = sg_h_count = ...', got: {rep_bad:?}"
+        );
+
+        let ok_src = r#"
+import triton
+import triton.language as tl
+
+@triton.jit
+def _ok_k(
+    out_ptr,
+    q_len,
+    kv_len,
+    BLOCK_M: tl.constexpr = 32,
+):
+    pid = tl.program_id(0)
+    is_causal = q_len == kv_len
+    tl.store(out_ptr + pid, tl.where(is_causal, BLOCK_M, 0))
+
+def run(x, ql, kl):
+    _ok_k[(1,)](x, ql, kl)
+    return x
+"#;
+        let rep_ok = lint_kernel_source(ok_src, &PreflightPolicy::default());
+        assert!(
+            rep_ok.passed,
+            "equality expr 'is_causal = q_len == kv_len' must pass cleanly, got: {rep_ok:?}"
+        );
+    }

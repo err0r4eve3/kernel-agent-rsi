@@ -158,6 +158,48 @@ def uses_nondeterministic_atomics(source_text: str) -> bool:
     return bool(_ATOMIC_RE.search("\n".join(cleaned)))
 
 
+def resolve_candidate_allow_atomic(
+    source_path: str | None,
+    fallback_source: str | None = None,
+    probes_enabled: bool = True,
+) -> bool:
+    """Resolve atomic determinism tolerance for both resident requests (source_path) and CLI subcommands (ARGS.source)."""
+    if not probes_enabled:
+        return False
+    eff_path = source_path or fallback_source
+    if not eff_path or not os.path.exists(eff_path):
+        return False
+    try:
+        with open(eff_path, encoding="utf-8", errors="ignore") as sf:
+            return uses_nondeterministic_atomics(sf.read())
+    except Exception:
+        return False
+
+
+def power_of_two_fullscale_divisor(max_abs: float, dtype_str: str = "bfloat16") -> float:
+    """Return an exact power-of-two divisor >= 1.0 normalizing floating-point samples into [-1, 1].
+
+    Dividing by 2^k shifts only the IEEE-754 exponent while preserving mantissa bits, signed ULP
+    ratios, cosine similarity, norm ratios, and (when control_max_err is scaled by the same 2^k)
+    candidate-to-control error ratios, preventing false quantile max_atol=0.05 kills when 1 BF16
+    ULP on |y| ~ 1024 equals 8.0. Discrete/integer dtypes always return 1.0.
+    """
+    import math
+
+    low = str(dtype_str or "").lower()
+    if any(tok in low for tok in ("int", "bool", "long", "short", "byte")):
+        return 1.0
+    if not math.isfinite(max_abs) or max_abs <= 1.0:
+        return 1.0
+    k = int(math.ceil(math.log2(max_abs)))
+    if k <= 0:
+        return 1.0
+    # Keep normal fp16 values safely above fp16 min normal exponent (-14); note "bfloat16" contains "float16".
+    is_fp16 = ("bfloat16" not in low and "bf16" not in low) and ("float16" in low or low in ("fp16", "f16", "torch.half"))
+    max_k = 8 if is_fp16 else 60
+    return float(2.0 ** min(k, max_k))
+
+
 def check_double_run_determinism(outs_1, outs_2, allow_atomic_tol: bool = False, atol: float = 0.0, rtol: float = 0.0):
     """Verify two back-to-back calls on identical inputs agree bitwise (or within atol/rtol for atomics).
 
@@ -593,6 +635,71 @@ def verify_continuous_autoregressive_steps(
                     )
         shared_tok = next_tok
     return int(steps), None
+
+
+def verify_topk_index_set_parity(got, want, max_row_swaps: int = 16) -> bool:
+    """Return True iff every row mismatch between 2D top-K index outputs ``got`` and ``want``
+    is a sparse (<= ``max_row_swaps``) duplicate-free permutation of the exact same selected
+    top-K token set with identical ``-1`` padding positions (canonicalizing unstable GPU
+    ``aten::topk`` 8-lane BitonicSort order flips on bit-identical IEEE-754 reference ties
+    such as ``0x4085a94c == 0x4085a94c`` while rejecting any cross-boundary token change,
+    duplicate index, padding mismatch, or bulk scramble).
+    """
+    torch = _try_import_torch()
+    if torch is not None and torch.is_tensor(got) and torch.is_tensor(want):
+        if got.ndim != 2 or want.ndim != 2 or got.shape != want.shape:
+            return False
+        g_cpu = got.detach().cpu()
+        w_cpu = want.detach().cpu()
+        row_diffs = (g_cpu != w_cpu).sum(dim=-1)
+        bad_rows = torch.nonzero(row_diffs > 0).flatten()
+        if bad_rows.numel() == 0:
+            return True
+        if bool((row_diffs[bad_rows] > int(max_row_swaps)).any().item()):
+            return False
+        g_rows = g_cpu[bad_rows].tolist()
+        w_rows = w_cpu[bad_rows].tolist()
+    elif isinstance(got, (list, tuple)) and isinstance(want, (list, tuple)):
+        if len(got) != len(want) or not got:
+            return False
+        g_rows, w_rows = [], []
+        for gr, wr in zip(got, want):
+            if not isinstance(gr, (list, tuple)) or not isinstance(wr, (list, tuple)) or len(gr) != len(wr):
+                return False
+            swaps = sum(1 for a, b in zip(gr, wr) if a != b)
+            if swaps > int(max_row_swaps):
+                return False
+            if swaps > 0:
+                g_rows.append(list(gr))
+                w_rows.append(list(wr))
+        if not g_rows:
+            return True
+    else:
+        return False
+
+    for gr, wr in zip(g_rows, w_rows):
+        if [x == -1 for x in gr] != [x == -1 for x in wr]:
+            return False
+        g_valid = [x for x in gr if x != -1]
+        w_valid = [x for x in wr if x != -1]
+        if len(set(g_valid)) != len(g_valid) or len(set(w_valid)) != len(w_valid):
+            return False
+        if set(g_valid) != set(w_valid):
+            return False
+    return True
+
+
+def rewrite_reference_to_fp32(src: str) -> str:
+    """Rewrite 16-bit output casts in a definition reference (including ``y.to(hidden_states.dtype)``)
+    to ``torch.float32`` so ``control_max_err`` measures genuine baseline 16-bit quantization error
+    instead of subtracting two identical 16-bit tensors (``0.0 -> 1e-6``).
+    """
+    import re
+
+    out = src.replace("torch.bfloat16", "torch.float32").replace("torch.float16", "torch.float32")
+    return re.sub(r"\.to\(\s*[A-Za-z_][A-Za-z0-9_]*\.dtype\s*\)", ".to(torch.float32)", out)
+
+
 
 
 

@@ -310,6 +310,36 @@ class TestOfficialAdapterM2(unittest.TestCase):
             [],
         )
 
+    def test_chunked_4d_compare_tensors_and_large_oracle_sampling(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+
+        # Exceed 16M-element chunk boundary on a 4D tensor (18M elements) so chunking, cross-chunk
+        # first_bad_idx, cross-chunk max_abs_err, and >4M oracle strided sampling are all exercised.
+        n_total = 18 * 1024 * 1024
+        want_4d = torch.ones((18, 64, 128, 128), dtype=torch.float32)
+        got_4d = want_4d.clone()
+        self.assertIsNone(adapter.compare_tensors("state", got_4d, want_4d, 1e-4, 1e-4))
+
+        # Inject first mismatch in chunk 0 and larger mismatch in chunk 1; verify exact flat idx and max_abs_err.
+        flat_g = got_4d.reshape(-1)
+        flat_g[100] = 1.005
+        flat_g[n_total - 7] = 1.25
+        err_chunk = adapter.compare_tensors("state", got_4d, want_4d, 1e-4, 1e-4)
+        self.assertIsNotNone(err_chunk)
+        self.assertIn(f"2/{n_total} elements outside", err_chunk)
+        self.assertIn("first bad flat idx 100:", err_chunk)
+        self.assertIn("max_abs_err=0.25", err_chunk)
+
+        # Verify >4M sample_oracle_outputs still catches interior NaN/Inf in chunk 1 while returning bounded samples.
+        flat_g[100] = 1.0
+        flat_g[n_total - 7] = float("inf")
+        e_s, g_s, inf_bad = adapter.sample_oracle_outputs([want_4d], [got_4d])
+        self.assertEqual(inf_bad, 1)
+        self.assertGreater(len(e_s), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

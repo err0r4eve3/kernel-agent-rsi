@@ -1,0 +1,36 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.dual-bf16-residual-mma",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": [
+      "fp8_blockscale_fused_moe",
+      "mla_paged_decode",
+      "mla_paged_prefill_causal",
+      "dsa_sparse_attention",
+      "fused_moe"
+    ],
+    "dtypes": ["bf16", "fp32", "fp8"],
+    "regimes": ["decode", "prefill", "compute_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "BF16 Tensor Core tl.dot on FP32 intermediates with heavy cancellation (unscaled SwiGLU down-projection) or 512-dim compressed-KV PV accumulation (DeepSeek FlashMLA and DSA)",
+    "when_broad": "Projecting an FP32 intermediate vector/matrix against a BF16 weight or KV tile when single-BF16 cast fails 1e-2/1e-4 tolerance and IEEE FP32 VALU falls 16x below Tensor Core throughput"
+  },
+  "index_summary": "Split high-dynamic-range FP32 operands into Dual-BF16 (x_hi + x_lo, 15-bit effective mantissa) or Triple-BF16 (x_hi + x_mid + x_lo, exact 24-bit IEEE-754 FP32 significand) and accumulate tl.dot limbs in FP32 at BF16 Tensor Core throughput without reloading weights.",
+  "payload": {
+    "symptom_or_when_to_use": "Single-bfloat16 cast of FP32 softmax probabilities p or unscaled SwiGLU activations (|act| ~ 60..10000 cancelling down to |out| ~ 0.04..0.26) loses 7 mantissa bits and fails strict output checks, while falling back to scalar FP32 VALU FMA caps throughput at 19.5 TFLOPS vs 312 TFLOPS on Ampere sm_80.",
+    "mechanism": "Decomposing an FP32 tensor x into x_hi = x.to(tl.bfloat16) and residual x_lo = (x - x_hi.to(tl.float32)).to(tl.bfloat16) captures 15+ effective mantissa bits (sufficient up to ~1000:1 cancellation); adding a third limb r1 = x - x_hi.to(tl.float32); x_mid = r1.to(tl.bfloat16); x_lo = (r1 - x_mid.to(tl.float32)).to(tl.bfloat16) reconstructs all 24 IEEE-754 FP32 significand bits exactly (surviving >30000:1 unscaled block-FP8 SwiGLU cancellation) while reusing the register-resident BF16 weight/KV tile w_bf16 with zero extra HBM loads.",
+    "procedure_or_alternative": "Keep intermediate state or SwiGLU activation buffers in float32; inside the inner K/N loop, load w_bf16 once, use 2-limb Dual-BF16 for normalized probabilities (softmax P in MLA/DSA) or moderate cancellation, and 3-limb Triple-BF16 when unnormalized block-scaled SwiGLU activations exceed 1000:1 cancellation.",
+    "memory_and_do_no_harm_contract": "Only apply Dual-BF16 split to the FP32-derived operand (softmax P or SwiGLU activation); do not split operands that are already stored in BF16 in HBM (their x_lo is identically zero)."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-a100-sm80.json"
+  }
+}

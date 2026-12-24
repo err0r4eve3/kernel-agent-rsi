@@ -1,0 +1,34 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.mla-16head-mqa-shared-ckv-prefill",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": [
+      "mla_paged_prefill_causal",
+      "mla_ragged_prefill_causal",
+      "dsa_topk_indexer_fp8"
+    ],
+    "dtypes": ["bf16", "fp8", "fp32"],
+    "regimes": ["prefill", "compute_bound", "bandwidth_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek-V3/R1 paged causal MLA prefill with 16 query heads sharing compressed 512-dim ckv_cache + 64-dim kpe_cache, or DeepSeek-V3.2 64-head FP8 Lightning Indexer over 132-byte deep_gemm pages",
+    "when_broad": "Multi-head latent or multi-query causal prefill and sparse KV indexers where 16..64 query heads attend to a single shared compressed KV cache head"
+  },
+  "index_summary": "Flatten BLOCK_Q=4 query tokens x 16 MQA query heads into 64 Tensor Core rows per CTA so each shared 512+64 MLA KV page is loaded once instead of 16x; for FP8 64-head Lightning Indexer, unpack 3-mantissa-bit e4m3fn Q and K to BF16 for exact Tensor Core dot products and amortize Q across 4 pages/CTA.",
+  "payload": {
+    "symptom_or_when_to_use": "Per-head FlashAttention tiling (grid=(cdiv(Q, BM), num_heads=16)) reloads the same 512-dim ckv_cache and 64-dim kpe_cache pages 16 times across head CTAs during causal MLA prefill, wasting 93.75% of KV HBM bandwidth.",
+    "mechanism": "Grouping BLOCK_Q=4 consecutive query tokens across all 16 MQA heads forms a [64, 512] + [64, 64] query tile where row r maps to query offset dq = r // 16 and head h = r % 16. Every KV tile [BN, 512] + [BN, 64] is gathered from page indices once per 4-token CTA (16x KV HBM reduction), causal masking applies per row via kv_pos <= prefix_len + dq, and PV uses Dual-BF16 residual MMA. For DeepSeek-V3.2 FP8 Lightning Indexer (64 heads, d=128, 132B page = 64*128B e4m3fn + 64*4B fp32 scale), 3-bit*3-bit e4m3fn products have <= 6 mantissa bits, so 16-bit lossless uint16->bf16 unpack + tl.dot(q_bf16, tl.trans(k_bf16)) computes exact FP32 dot products on Tensor Cores before multiplying per-token scale and ReLU*weights.",
+    "procedure_or_alternative": "Build a small GPU tile-map (seq_id, q_off) directly from qo_indptr on device (zero host .item() sync), truncate the KV loop at prefix_len + q_off + BLOCK_Q, apply per-row causal masking only on diagonal tiles (start_n + BN > prefix_len + q_off), and emit 2-based LSE = m_log2 + log2(l_i). For multi-page FP8 indexer scoring, reuse unpacked [64, 128] q_bf16 and weights[64] in registers across 4 pages (256 KV tokens) per CTA.",
+    "memory_and_do_no_harm_contract": "For empty query ranges or kv_len == 0, write zero output and -inf LSE without dividing by l_i == 0; ensure batch stride scores.stride(0) (not stride(1)) is passed when storing [batch_size, max_tokens] indexer scores."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-flash-mla-decode-prefill.md"
+  }
+}

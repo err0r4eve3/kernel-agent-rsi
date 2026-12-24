@@ -179,7 +179,7 @@ func defineOptimizeFlags(fs *flag.FlagSet, o *optimizeOptions) {
 	fs.StringVar(&o.promotionRule, "promotion-rule", "strict", "T2 acceptance rule: strict (one NOISY case rejects) or guardrail (significant total gain, no case slower than --guardrail-pct)")
 	fs.Float64Var(&o.guardrailPct, "guardrail-pct", 3.0, "guardrail rule: largest slowdown % that every case must exclude")
 	fs.IntVar(&o.guardrailMaxPairs, "guardrail-max-pairs", 16, "guardrail rule: max pairs per case after top-ups")
-	fs.BoolVar(&o.reuseResults, "reuse-results", false, "reuse the T2 result of an earlier candidate with the same native binary (never for the champion re-test)")
-	fs.BoolVar(&o.parallelCompile, "parallel-compile", false, "compile sweep trials in parallel before the first one is timed")
-	fs.IntVar(&o.ddminMaxTests, "ddmin-max-tests", 0, "max correctness checks to isolate the faulty part of a wrong edit (0 disables; 8 is a good start)")
+	fs.BoolVar(&o.reuseResults, "reuse-results", true, "reuse the T2 result of an earlier candidate with the same native binary (never for the champion re-test)")
+	fs.BoolVar(&o.parallelCompile, "parallel-compile", true, "compile sweep trials in parallel before the first one is timed")
+	fs.IntVar(&o.ddminMaxTests, "ddmin-max-tests", 8, "max correctness checks to isolate the faulty part of a wrong edit (0 disables)")
 }

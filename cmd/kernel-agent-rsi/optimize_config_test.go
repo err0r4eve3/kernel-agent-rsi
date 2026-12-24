@@ -402,9 +402,9 @@ func TestOptimizeDefaultCrossRunLearningPaths(t *testing.T) {
 	}
 }
 
-func TestSystemsMethodsAreOffByDefault(t *testing.T) {
+func TestSystemsMethodsDefaults(t *testing.T) {
 	c := mergedOptimizeConfig(t, `{}`)
-	if c.PromotionRule != "strict" || c.ReuseResults || c.ParallelCompile || c.DdminMaxTests != 0 || c.PrefetchDepth != 0 {
-		t.Errorf("defaults changed: rule=%q reuse=%t parallel=%t ddmin=%d prefetch=%d", c.PromotionRule, c.ReuseResults, c.ParallelCompile, c.DdminMaxTests, c.PrefetchDepth)
+	if c.PromotionRule != "strict" || !c.ReuseResults || !c.ParallelCompile || c.DdminMaxTests != 8 || c.PrefetchDepth != 0 {
+		t.Errorf("unexpected defaults: rule=%q reuse=%t parallel=%t ddmin=%d prefetch=%d", c.PromotionRule, c.ReuseResults, c.ParallelCompile, c.DdminMaxTests, c.PrefetchDepth)
 	}
 }

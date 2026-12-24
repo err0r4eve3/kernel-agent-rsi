@@ -233,7 +233,7 @@ func cmdAutotune(args []string) error {
 	promoteTopK := fs.Int("promote-top-k", 2, "top-K distinct configs promoted to fresh T2 in multi-fidelity mode")
 	threadsParam := fs.String("threads-param", "", "override TuneSpace threads_param for static pruning")
 	devicesStr := fs.String("devices", "", "comma-separated GPU device indices (e.g. 0,1,2)")
-	parallelCompile := fs.Bool("parallel-compile", false, "share one compile cache between trials and compile them in parallel before the first one is timed (needs --output-dir)")
+	parallelCompile := fs.Bool("parallel-compile", true, "share one compile cache between trials and compile them in parallel before the first one is timed (needs --output-dir)")
 	_ = fs.Parse(args)
 
 	sb, err := os.ReadFile(*spaceFile)

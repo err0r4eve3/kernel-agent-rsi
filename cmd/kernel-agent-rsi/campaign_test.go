@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -750,8 +751,17 @@ func TestCampaignExportCLIRequiresConfirmed(t *testing.T) {
 	}
 
 	var sub search.SubmissionReply
-	if err := f.try(&sub, "submit", "--campaign", "exp-cli", "--source", fast, "--parent", "root", "--purpose", "score", "--note", "60pct faster"); err != nil {
-		t.Fatalf("submit --source/--note aliases: %v", err)
+	if err := f.try(&sub, "submit", "--campaign", "exp-cli", "--source", fast, "--parent", "root", "--purpose", "score", "--note", "60pct faster", "--evidence-refs", "kb:zoo-triton-fused-ops,pb:b1"); err != nil {
+		t.Fatalf("submit --source/--note/--evidence-refs: %v", err)
+	}
+	if db, derr := store.Open(filepath.Join(f.root, "campaigns.db")); derr != nil {
+		t.Fatalf("open campaigns.db: %v", derr)
+	} else {
+		row, gerr := db.GetSubmission(context.Background(), sub.ID)
+		_ = db.Close()
+		if gerr != nil || len(row.EvidenceRefs) != 2 || row.EvidenceRefs[0] != "kb:zoo-triton-fused-ops" || row.EvidenceRefs[1] != "pb:b1" {
+			t.Fatalf("expected CLI --evidence-refs persisted in SQLite, err=%v got=%+v", gerr, row.EvidenceRefs)
+		}
 	}
 	var waited search.SubmissionReply
 	if err := f.try(&waited, "result", "--campaign", "exp-cli", "--submission", sub.ID, "--wait"); err != nil {

@@ -282,6 +282,8 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
 		noteAlias := fs.String("note", "", "alias of --hypothesis")
+		evidenceCSV := fs.String("evidence-refs", "", "comma-separated evidence IDs cited by this submission (e.g. kb:card-id)")
+		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
 		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
 		wait := fs.Bool("wait", false, "wait for the result")
 		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
@@ -292,6 +294,11 @@ func cmdCampaign(args []string) error {
 			}
 			if a.Hypothesis == "" && *noteAlias != "" {
 				a.Hypothesis = *noteAlias
+			}
+			for _, ref := range strings.Split(*evidenceCSV, ",") {
+				if ref = strings.TrimSpace(ref); ref != "" {
+					a.EvidenceRefs = append(a.EvidenceRefs, ref)
+				}
 			}
 			var err error
 			if a.Cases, err = parseCaseList(*cases); err != nil {

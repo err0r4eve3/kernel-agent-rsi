@@ -66,6 +66,12 @@ func LoadArchSpec(path string) (*verify.ArchSpec, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read arch spec %q: %w", path, err)
 	}
+	var wrapped struct {
+		ArchSpec *verify.ArchSpec `json:"arch_spec"`
+	}
+	if err := json.Unmarshal(b, &wrapped); err == nil && wrapped.ArchSpec != nil && strings.TrimSpace(wrapped.ArchSpec.Name) != "" {
+		return wrapped.ArchSpec, nil
+	}
 	var spec verify.ArchSpec
 	if err := json.Unmarshal(b, &spec); err != nil {
 		return nil, fmt.Errorf("parse arch spec %q: %w", path, err)

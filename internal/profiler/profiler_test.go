@@ -343,3 +343,13 @@ printf '{"name":"k_ok","device_time_us":12.0}\n' > "$out/report.json"
 		t.Fatalf("expected mcprofiler_invalid_duty_overflow warning, got %v", ovProf.Warnings)
 	}
 }
+
+func TestLoadArchSpecUnwrapsHardwareProfileV1(t *testing.T) {
+	spec, err := LoadArchSpec(filepath.Join("..", "..", "hardware", "profiles", "nvidia-a100-sm80.json"))
+	if err != nil {
+		t.Fatalf("LoadArchSpec hardware profile wrapper failed: %v", err)
+	}
+	if spec == nil || spec.Name != "sm_80" || spec.NumCUs == nil || *spec.NumCUs != 108 {
+		t.Fatalf("expected unwrapped sm_80 (108 SMs), got %+v", spec)
+	}
+}

@@ -133,3 +133,82 @@ func TestBaselineProfileCmdPopulatesBriefAndTelemetry(t *testing.T) {
 		t.Fatalf("expected baseline profile in iter 0 brief/static prefix; brief=%q static=%q", firstBrief, firstStatic)
 	}
 }
+
+// Regression for Colab A100 confirmation bug: when T1Resident is active during search or
+// runOptimizationDropout, confirmChampion must close T1Resident before spawning isolated
+// confirmation subprocesses so the lingering resident worker is not flagged as a foreign
+// GPU compute process (foreign_procs_before=1 -> CHECK_MEASUREMENT).
+func TestConfirmChampionClosesResidentWorkerBeforeIsolatedRetest(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cli := buildCLIForSearch(t)
+	tmp := t.TempDir()
+
+	pidFile := filepath.Join(tmp, "resident.pid")
+	workerSh := filepath.Join(tmp, "resident_worker.sh")
+	workerBody := "#!/bin/sh\n" +
+		"echo $$ > \"" + pidFile + "\"\n" +
+		"while IFS= read -r line; do\n" +
+		"  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+		"  src=$(printf '%s' \"$line\" | sed -n 's/.*\"source\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+		"  us=100.0\n" +
+		"  if grep -q fast \"$src\" 2>/dev/null; then us=50.0; fi\n" +
+		"  one=$(printf '{\"native_signature\":\"sig-%s\",\"correct\":true,\"compile_ok\":true,\"samples_us\":[%s,%s,%s,%s],\"median_us\":%s,\"pre_call_flushes\":4}' \"$us\" \"$us\" \"$us\" \"$us\" \"$us\" \"$us\")\n" +
+		"  printf '{\"id\":\"%s\",\"ok\":true,\"result\":%s,\"results\":{\"1\":%s}}\\n' \"$id\" \"$one\" \"$one\"\n" +
+		"done\n"
+	if err := os.WriteFile(workerSh, []byte(workerBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rw := &adapter.ResidentWorker{Cmd: []string{"/bin/sh", workerSh}}
+	defer rw.Close()
+
+	ctrl := filepath.Join(tmp, "ctrl.txt")
+	_ = os.WriteFile(ctrl, []byte("ctrl\nline2\n"), 0o644)
+	// During confirmation (seed >= 21000000), the resident worker must have started earlier (pidFile exists)
+	// AND must already be dead (kill -0 fails)!
+	bench := "seed=\"$2\"; if [ \"$seed\" -ge 21000000 ]; then " +
+		"if [ ! -f \"" + pidFile + "\" ]; then echo 'resident worker never ran' >&2; exit 3; fi; " +
+		"if kill -0 \"$(cat \"" + pidFile + "\")\" 2>/dev/null; then echo 'resident worker PID still alive during isolated confirm' >&2; exit 2; fi; " +
+		"fi; " +
+		"if grep -q fast \"$1\"; then base=50; else base=100; fi; " +
+		"printf '{\"samples_us\":[%s.0,%s.0,%s.0,%s.0],\"pre_call_flushes\":4}\\n' $base $base $base $base"
+	spec := adapter.CmdAdapterSpec{
+		CompileCmd: []string{"/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", "{source}", "{artifact}"},
+		BenchCmd:   []string{"/bin/sh", "-c", bench, "sh", "{source}", "{seed}"},
+	}
+	sb, _ := json.Marshal(spec)
+	specPath := filepath.Join(tmp, "spec.json")
+	_ = os.WriteFile(specPath, sb, 0o644)
+	ar := &adapter.Runner{BridgeCmd: []string{cli, "adapter-cmd", "--spec", specPath}}
+
+	mock := &MockProposer{Fn: func(req ProposalRequest) ProposalResponse {
+		return ProposalResponse{CandidateSource: "fast\nline2_extra\n", Family: "vec"}
+	}}
+	sum, err := RunOptimize(context.Background(), OptimizeConfig{
+		ControlPath:      ctrl,
+		Cases:            []int{1},
+		Strategy:         StrategyHillClimb,
+		Budget:           1,
+		Proposer:         mock,
+		Adapter:          ar,
+		T1Resident:       rw,
+		SearchResidentT2: true,
+		EnableDropout:    true,
+		Verifier:         c,
+		OutputDir:        filepath.Join(tmp, "opt"),
+		SkipT0:           true,
+		PairedProcs:      4,
+		PairedSamples:    4,
+		TimingMode:       "warm",
+		DisableEarlyStop: true,
+	})
+	if err != nil {
+		t.Fatalf("RunOptimize: %v", err)
+	}
+	if !sum.Telemetry.ChampionConfirmed {
+		t.Fatalf("expected champion to be CONFIRMED after closing T1Resident, got telemetry=%+v best=%+v", sum.Telemetry, sum.Best)
+	}
+}

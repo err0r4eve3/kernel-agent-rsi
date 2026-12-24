@@ -68,6 +68,9 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				attempt-- // if the pruned variant fails, its unpruned original is still due a re-test
 			}
 		}
+		if r.cfg.T1Resident != nil {
+			_ = r.cfg.T1Resident.Close()
+		}
 		r.sum.Telemetry.ChampionConfirmRuns++
 		cfg := r.screenConfig(best.ID, best.SourcePath, best.Family)
 		cfg.EpisodeID = "confirm-" + best.ID

@@ -439,8 +439,21 @@ fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), Strin
         .and_then(Value::as_f64);
     if let (Some(c_before), Some(c_after)) = (c_before, c_after) {
         if c_before.is_finite() && c_after.is_finite() && c_before > 0.0 {
+            // In isolated subprocess timing, telemetry is sampled before the child process starts
+            // (0% GPU utilization) and after the child process exits (0% GPU utilization). On
+            // unprivileged cloud GPUs without clock locking (e.g. Colab A100 1095 <-> 1410 MHz),
+            // transitions between base idle clock and boost clock across 0%-idle process boundaries
+            // are normal DVFS hysteresis when no hardware/power throttle bit fired above.
+            let idle_window = obj
+                .get("util_percent_before")
+                .and_then(Value::as_f64)
+                .is_some_and(|u| u <= 0.0)
+                && obj
+                    .get("util_percent_after")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|u| u <= 0.0);
             let drift = (c_after - c_before).abs() / c_before;
-            if drift > 0.10 {
+            if !idle_window && drift > 0.10 {
                 return Err(format!(
                     "SM clock drift exceeded 10% during timing ({c_before:.0} -> {c_after:.0} MHz, {:.1}%)",
                     drift * 100.0
@@ -1315,5 +1328,52 @@ mod tests {
         env["candidate"][0]["sm_clock_mhz_idle_after"] = json!(1200);
         let r_clk = evaluate_case(&clk_row, &VerdictOptions::default());
         assert_eq!(r_clk.verdict, Verdict::CheckMeasurement, "expected clock drift caught via idle fallback: {r_clk:?}");
+
+        // Process-boundary 0%-idle <-> 0%-idle DVFS base/boost hysteresis (e.g. Colab A100
+        // 1095 -> 1410 MHz ramp-up or 1350 -> 1095 MHz post-exit settle with zero throttle bits)
+        // is benign, whereas active-window (>0% util) clock drops/jumps remain CHECK_MEASUREMENT.
+        let mut idle_boost = base_row();
+        let env_ib = idle_boost.environment_protocols.as_mut().unwrap();
+        env_ib["control"][0]["util_percent_before"] = json!(0);
+        env_ib["control"][0]["util_percent_after"] = json!(0);
+        env_ib["control"][0]["sm_clock_mhz_before"] = json!(1095);
+        env_ib["control"][0]["sm_clock_mhz_after"] = json!(1410);
+        assert_eq!(
+            evaluate_case(&idle_boost, &VerdictOptions::default()).verdict,
+            Verdict::Gain
+        );
+
+        let mut idle_settle = base_row();
+        let env_is = idle_settle.environment_protocols.as_mut().unwrap();
+        env_is["candidate"][0]["util_percent_before"] = json!(0);
+        env_is["candidate"][0]["util_percent_after"] = json!(0);
+        env_is["candidate"][0]["sm_clock_mhz_before"] = json!(1350);
+        env_is["candidate"][0]["sm_clock_mhz_after"] = json!(1095);
+        assert_eq!(
+            evaluate_case(&idle_settle, &VerdictOptions::default()).verdict,
+            Verdict::Gain
+        );
+
+        let mut active_drop = base_row();
+        let env_ad = active_drop.environment_protocols.as_mut().unwrap();
+        env_ad["control"][0]["util_percent_before"] = json!(35);
+        env_ad["control"][0]["util_percent_after"] = json!(0);
+        env_ad["control"][0]["sm_clock_mhz_before"] = json!(1410);
+        env_ad["control"][0]["sm_clock_mhz_after"] = json!(1095);
+        assert_eq!(
+            evaluate_case(&active_drop, &VerdictOptions::default()).verdict,
+            Verdict::CheckMeasurement
+        );
+
+        let mut active_jump = base_row();
+        let env_aj = active_jump.environment_protocols.as_mut().unwrap();
+        env_aj["control"][0]["util_percent_before"] = json!(35);
+        env_aj["control"][0]["util_percent_after"] = json!(35);
+        env_aj["control"][0]["sm_clock_mhz_before"] = json!(1095);
+        env_aj["control"][0]["sm_clock_mhz_after"] = json!(1410);
+        assert_eq!(
+            evaluate_case(&active_jump, &VerdictOptions::default()).verdict,
+            Verdict::CheckMeasurement
+        );
     }
 }

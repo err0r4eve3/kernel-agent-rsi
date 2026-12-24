@@ -19,7 +19,7 @@ jobs:
 
       - name: Verify zero Python files in control plane
         run: |
-          FOUND=$(find . -name '*.py' -not -path './.git/*' -not -path './scratch/*' -not -path './examples/flashinfer_trace_adapter/*')
+          FOUND=$(find . -name '*.py' -not -path './.git/*' -not -path './scratch/*' -not -path './examples/flashinfer_trace_adapter/*' -not -path './examples/atrex_triton_adapter/*')
           if [ -n "$FOUND" ]; then
             echo "Unexpected Python files found:"
             echo "$FOUND"

@@ -47,6 +47,7 @@ type ScoreOutcome struct {
 	Diagnostic         string        `json:"diagnostic,omitempty"`
 	Cases              []CaseOutcome `json:"cases,omitempty"`
 	Evidence           string        `json:"evidence,omitempty"`
+	Profile            string        `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
 }
 
 // AblationCase bounds what a stage can cost in one case.
@@ -56,12 +57,19 @@ type AblationCase struct {
 	AblatedUs float64 `json:"ablated_us"`
 	SavedUs   float64 `json:"saved_us"`
 	SavedPct  float64 `json:"saved_pct"`
+	LowPct    float64 `json:"saved_pct_low"` // the least and the most that one pair saw
+	HighPct   float64 `json:"saved_pct_high"`
 }
 
 // AblationOutcome is the timing of a deliberately incomplete kernel.
 type AblationOutcome struct {
 	Verdict    string         `json:"verdict"` // ABLATION_TIMED | ABLATION_FAILED
 	SavedPct   float64        `json:"max_gain_pct"`
+	LowPct     float64        `json:"max_gain_pct_low"`
+	HighPct    float64        `json:"max_gain_pct_high"`
+	Pairs      int            `json:"pairs,omitempty"`
+	Resolved   bool           `json:"resolved"` // every pair agrees on the sign, so the bound is more than drift
+	Warnings   []string       `json:"warnings,omitempty"`
 	Cases      []AblationCase `json:"cases,omitempty"`
 	Diagnostic string         `json:"diagnostic,omitempty"`
 	Note       string         `json:"note,omitempty"`
@@ -69,10 +77,12 @@ type AblationOutcome struct {
 
 // RetestedCandidate is one candidate that got a fresh re-test.
 type RetestedCandidate struct {
-	ID        string  `json:"id"`
-	Confirmed bool    `json:"confirmed"`
-	GainPct   float64 `json:"gain_vs_baseline_pct"`
-	Reason    string  `json:"reason,omitempty"`
+	ID         string  `json:"id"`
+	PrunedFrom string  `json:"pruned_from,omitempty"`   // the submission this is a pruned variant of
+	SourceSHA  string  `json:"source_sha256,omitempty"` // of a pruned variant, which has no submission of its own
+	Confirmed  bool    `json:"confirmed"`
+	GainPct    float64 `json:"gain_vs_baseline_pct"`
+	Reason     string  `json:"reason,omitempty"`
 }
 
 // ConfirmOutcome is the result of the final re-test.
@@ -84,6 +94,8 @@ type ConfirmOutcome struct {
 	GainPct    float64             `json:"gain_vs_baseline_pct"`
 	InLoopPct  float64             `json:"in_loop_gain_pct"`
 	Retested   []RetestedCandidate `json:"retested,omitempty"`
+	PrunedFrom string              `json:"pruned_from,omitempty"` // set when the champion is a pruned variant of this submission
+	Ablation   *FinalAblation      `json:"final_ablation,omitempty"`
 }
 
 // campaignRunConfig turns the locked settings of a campaign into the config of its judge. Everything that
@@ -98,8 +110,9 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
 	cfg.Proposer, cfg.Planner, cfg.OrchestrateClient, cfg.UseToolMicroLoop = nil, nil, nil, false
-	cfg.EnableCrossover, cfg.EnableDropout, cfg.TuneSpace, cfg.DdminMaxTests = false, false, nil, 0
-	cfg.ForbidWholeFile = false // a submission is always a whole file; protected regions still apply
+	cfg.EnableCrossover, cfg.TuneSpace, cfg.DdminMaxTests = false, nil, 0
+	cfg.EnableDropout, cfg.dropoutHarmfulOnly = true, true // runs inside the re-test only
+	cfg.ForbidWholeFile = false                            // a submission is always a whole file; protected regions still apply
 	cfg.SkipChampionConfirm = false
 	return cfg
 }
@@ -144,6 +157,21 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 		for _, t := range out.Retested {
 			retests[t.ID] = t
 		}
+		// A confirmed pruned variant takes the place of its original, which was not re-tested itself.
+		for _, t := range out.Retested {
+			if _, own := retests[t.PrunedFrom]; t.PrunedFrom != "" && t.Confirmed && !own {
+				retests[t.PrunedFrom] = RetestedCandidate{ID: t.PrunedFrom, Reason: "replaced by its pruned variant " + t.ID}
+			}
+		}
+	}
+	for _, t := range retests {
+		if t.PrunedFrom == "" || !t.Confirmed || !vouched[t.PrunedFrom] {
+			continue
+		}
+		if err := r.addPrunedVariant(t); err != nil {
+			return err
+		}
+		vouched[t.ID] = true
 	}
 	for _, c := range r.arch.All {
 		if c.ID != "root" && !vouched[c.ID] {
@@ -164,6 +192,29 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	r.arch.rebuildDerived()
 	r.arch.RebuildPerCaseBest()
 	return nil
+}
+
+// addPrunedVariant puts a pruned variant that an earlier re-test confirmed back into the archive. Its source
+// lies with the submitted ones.
+func (r *optimizeRun) addPrunedVariant(t RetestedCandidate) error {
+	orig := r.arch.byID[t.PrunedFrom]
+	if orig == nil || r.arch.byID[t.ID] != nil {
+		return nil
+	}
+	v := *orig
+	v.ID, v.SourceHash, v.Valid, v.EpisodeID, v.StaleSource = t.ID, t.SourceSHA, true, "", ""
+	v.SourcePath = r.keptSourcePath(t.SourceSHA, filepath.Ext(orig.SourcePath))
+	b, err := os.ReadFile(v.SourcePath)
+	if err != nil {
+		return fmt.Errorf("the source of the confirmed kernel %s is missing: %w", t.ID, err)
+	}
+	r.arch.Record(v, string(b))
+	return nil
+}
+
+// keptSourcePath is where a campaign keeps a source with this hash. The baseline lies there too.
+func (r *optimizeRun) keptSourcePath(sha, ext string) string {
+	return filepath.Join(filepath.Dir(r.cfg.ControlPath), sha+ext)
 }
 
 func (r *optimizeRun) baselineProfilePath() string {
@@ -333,7 +384,8 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	isZeroGPUT0 := false
 	switch {
 	case c.verdict != "":
-		out.Evidence = clipMiddle(r.lastCandidateEvidence, 2500)
+		line, _, _ := strings.Cut(r.lastCandidateEvidence, "\nprofile: ")
+		out.Evidence, out.Profile = clipMiddle(line, 2500), clipMiddle(r.lastProfile, 2500)
 		if c.rep.StageReached == "T0" || c.verdict == "REJECTED_T0" {
 			isZeroGPUT0 = true
 		}
@@ -472,68 +524,6 @@ func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) e
 	})
 }
 
-// evalAblation times a kernel with a stage removed next to its parent. The time saved bounds what any
-// optimization of this stage can gain.
-func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, cases []int) (store.SubmissionOutcome, error) {
-	start := time.Now()
-	if rejected := r.rejectDraft(src); rejected != nil {
-		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
-		so.ZeroGPUT0 = true
-		so.GPUMillis = 0
-		return so, err
-	}
-	draft, err := r.writeToolDraft(src)
-	if err != nil {
-		return store.SubmissionOutcome{}, err
-	}
-	route := routeSingle
-	if r.routeAvailable(routeMulti) {
-		route = routeMulti // a resident worker always checks results, so it cannot time an ablation
-	}
-	var parent, ablated caseMeasurements
-	err = r.withDevice(ctx, func(lctx context.Context) error {
-		var err error
-		if parent, err = r.measureVia(lctx, route, parentPath, cases, false); err != nil {
-			return fmt.Errorf("%w: parent measurement failed: %w", adapter.ErrInfra, err)
-		}
-		ablated, err = r.measureVia(lctx, route, draft, cases, true)
-		return err
-	})
-	if stopsRun(ctx, err) {
-		return store.SubmissionOutcome{}, err
-	}
-	out := AblationOutcome{Verdict: "ABLATION_TIMED", Note: "The result may be wrong on purpose. max_gain_pct is the upper bound for this stage, not a gain."}
-	if err != nil {
-		out.Diagnostic = clipMiddle(err.Error(), 2000)
-	}
-	var parentUs, ablatedUs float64
-	for _, cid := range cases {
-		p, a := parent.results[cid], ablated.results[cid]
-		if p.MedianUs == nil || *p.MedianUs <= 0 || !p.Correct {
-			return store.SubmissionOutcome{}, fmt.Errorf("%w: the parent has no valid timing on case %d: %s", adapter.ErrInfra, cid, parent.missing[cid])
-		}
-		if a.MedianUs == nil || *a.MedianUs <= 0 {
-			out.Verdict = "ABLATION_FAILED"
-			if out.Diagnostic == "" {
-				out.Diagnostic = clipMiddle(strings.TrimSpace(strings.Join([]string{ablated.missing[cid], a.CompileStderr, a.CheckStderr, a.SanitizerStderr}, "\n")), 2000)
-			}
-			continue
-		}
-		parentUs += *p.MedianUs
-		ablatedUs += *a.MedianUs
-		saved := *p.MedianUs - *a.MedianUs
-		out.Cases = append(out.Cases, AblationCase{
-			Case: cid, ParentUs: round3(*p.MedianUs), AblatedUs: round3(*a.MedianUs), SavedUs: round3(saved), SavedPct: round3(100 * saved / *p.MedianUs),
-		})
-	}
-	if out.Verdict == "ABLATION_TIMED" {
-		out.SavedPct = round3(100 * (parentUs - ablatedUs) / parentUs)
-	} else {
-		out.Note = ""
-	}
-	return outcomeJSON(store.SubmissionDone, true, start, out)
-}
-
 // evalConfirm runs the same champion re-test as RunOptimize. It leaves the saved archive alone: applyLedger
 // reads the re-test from the ledger, so a refused or interrupted one leaves no trace.
 func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome, error) {
@@ -541,15 +531,36 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 	if err := r.confirmChampion(ctx); err != nil {
 		return store.SubmissionOutcome{}, err
 	}
-	out := ConfirmOutcome{Verdict: "NOT_CONFIRMED"}
+	out := ConfirmOutcome{Verdict: "NOT_CONFIRMED", Ablation: r.finalAblation}
+	if out.Ablation == nil {
+		out.Ablation = &FinalAblation{Skipped: "the re-tested candidate was not accepted when it was scored"}
+	} else if v := r.arch.byID[out.Ablation.Candidate+dropoutSuffix]; v != nil && v.Confirmed != nil && !*v.Confirmed {
+		out.Ablation.Removed = 0
+		out.Ablation.Undone = "the pruned kernel failed the re-test, so the original was re-tested: " + v.ConfirmReason
+	}
 	for _, c := range r.arch.All {
-		if c.Confirmed != nil {
-			out.Retested = append(out.Retested, RetestedCandidate{ID: c.ID, Confirmed: *c.Confirmed, GainPct: round3(c.confirmedGainPct()), Reason: c.ConfirmReason})
+		if c.Confirmed == nil {
+			continue
 		}
+		t := RetestedCandidate{ID: c.ID, PrunedFrom: prunedFrom(c.ID), Confirmed: *c.Confirmed, GainPct: round3(c.confirmedGainPct()), Reason: c.ConfirmReason}
+		if t.PrunedFrom != "" && t.Confirmed {
+			// The variant was written during a re-test. Keep it with the submitted sources, under its hash.
+			b, err := os.ReadFile(c.SourcePath)
+			if err != nil {
+				return store.SubmissionOutcome{}, err
+			}
+			kept := r.keptSourcePath(c.SourceHash, filepath.Ext(c.SourcePath))
+			if err := writeVerified(kept, b, c.SourceHash); err != nil {
+				return store.SubmissionOutcome{}, err
+			}
+			t.SourceSHA, c.SourcePath = c.SourceHash, kept
+		}
+		out.Retested = append(out.Retested, t)
 	}
 	if best := r.arch.BestConfirmed(); best != nil && best.ID != "root" {
 		out.Verdict, out.Champion, out.SourceSHA, out.SourcePath = "CONFIRMED", best.ID, best.SourceHash, best.SourcePath
 		out.GainPct, out.InLoopPct = round3(best.confirmedGainPct()), round3(best.SpeedupPct)
+		out.PrunedFrom = prunedFrom(best.ID)
 	}
 	return outcomeJSON(store.SubmissionDone, false, start, out)
 }

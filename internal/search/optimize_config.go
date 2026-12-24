@@ -107,6 +107,9 @@ type OptimizeConfig struct {
 	SearchResidentT2   bool                 `json:"search_resident_t2,omitempty"`
 	ObjectiveMode      string               `json:"objective_mode,omitempty"`
 	EnableDropout      bool                 `json:"enable_dropout,omitempty"`
+	// dropoutHarmfulOnly keeps hunks that cost nothing measurable, compares with the baseline first, and
+	// explains itself in finalAblation. Campaigns set it: a neutral hunk may guard an input no case covers.
+	dropoutHarmfulOnly bool
 	EnablePrefixWarmup bool                 `json:"enable_prefix_warmup,omitempty"`
 	NoveltyMaxSim      float64              `json:"novelty_max_sim,omitempty"`
 

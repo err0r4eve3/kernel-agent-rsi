@@ -173,7 +173,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Parameters: object(map[string]any{
 			"path":         str("Path of the complete kernel source."),
 			"parent":       str("ID of the candidate you edited (campaign_next shows it), or \"root\" for the baseline."),
-			"purpose":      map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: short check and timing against parent and baseline. score (default): full judgement, the only way to become the champion. ablate: time a kernel with a stage removed; a wrong result is allowed, and the time saved is the most that optimizing this stage can gain."},
+			"purpose":      map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: short check and timing against parent and baseline. score (default): full judgement, the only way to become the champion. ablate: time a kernel with a stage removed, in alternating pairs with its parent; the first 12 cost no submission, a wrong result is allowed, and the time saved is the most that optimizing this stage can gain."},
 			"family":       str("Direction of the change, for example one of the families in campaign_next."),
 			"hypothesis":   str("One sentence: what should get faster, and why."),
 			"cases":        ints("quick and ablate only: a subset of the case IDs."),

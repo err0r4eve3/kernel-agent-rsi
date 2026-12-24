@@ -73,13 +73,17 @@ func (s Submission) Terminal() bool {
 	return s.State != SubmissionQueued && s.State != SubmissionRunning
 }
 
+// MaxFreeAblations is how many ablations of a campaign cost no submission. They diagnose and can never win.
+const MaxFreeAblations = 12
+
 // CampaignUsage is what a campaign has spent so far. Confirmation runs, same-hash score promotions
-// of an already-evaluated quick/ablate source, and up to MaxExemptT0Rejects zero-GPU T0 rejects do
-// not consume MaxSubmissions exploration quota.
+// of an already-evaluated quick source, the first MaxFreeAblations ablations and up to MaxExemptT0Rejects
+// zero-GPU T0 rejects do not consume MaxSubmissions exploration quota. Their GPU time counts as usual.
 type CampaignUsage struct {
 	Submissions         int64 `json:"submissions"`
 	T0Exempted          int64 `json:"t0_exempted,omitempty"`
 	FreeScorePromotions int64 `json:"free_score_promotions,omitempty"`
+	FreeAblations       int64 `json:"free_ablations,omitempty"`
 	GPUMillis           int64 `json:"gpu_ms"`
 	WallMillis          int64 `json:"wall_ms"`
 }
@@ -153,7 +157,7 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 
 func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
 	var u CampaignUsage
-	var gpuSubs, freeScore, t0Total int64
+	var gpuSubs, freeScore, t0Total, ablations int64
 	err := q.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(SUM(CASE
@@ -170,7 +174,7 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 						SELECT 1 FROM campaign_submissions p
 						WHERE p.campaign_id = campaign_submissions.campaign_id
 						  AND p.source_sha256 = campaign_submissions.source_sha256
-						  AND p.purpose IN ('quick', 'ablate')
+						  AND p.purpose = 'quick'
 						  AND p.state NOT IN ('infra', 'void')
 						  AND p.zero_gpu_t0 = 0
 					)
@@ -181,17 +185,22 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 				WHEN state NOT IN ('infra', 'void') AND zero_gpu_t0 = 1 THEN 1
 				ELSE 0
 			END), 0),
+			COALESCE(SUM(CASE
+				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND zero_gpu_t0 = 0 THEN 1
+				ELSE 0
+			END), 0),
 			COALESCE(SUM(gpu_ms), 0)
 		FROM campaign_submissions
 		WHERE campaign_id = ? AND purpose <> 'confirm'`, c.CampaignID).
-		Scan(&gpuSubs, &freeScore, &t0Total, &u.GPUMillis)
+		Scan(&gpuSubs, &freeScore, &t0Total, &ablations, &u.GPUMillis)
 	if err != nil {
 		return u, err
 	}
 	u.FreeScorePromotions = freeScore
 	u.T0Exempted = min(t0Total, MaxExemptT0Rejects)
 	t0Charged := max(int64(0), t0Total-MaxExemptT0Rejects)
-	u.Submissions = max(int64(0), gpuSubs-freeScore) + t0Charged
+	u.FreeAblations = min(ablations, MaxFreeAblations)
+	u.Submissions = max(int64(0), gpuSubs-freeScore-u.FreeAblations) + t0Charged
 
 	start, err := time.Parse(time.RFC3339Nano, c.StartedAt)
 	if err != nil {
@@ -201,7 +210,9 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 	return u, nil
 }
 
-func hasChargedQuickOrAblateForHash(ctx context.Context, q rowQuerier, campaignID, sourceSHA string) bool {
+// hasQuickForHash says whether a score of this source is free. An ablation does not count: it is free itself, so
+// that ablate followed by score would get around the submission budget.
+func hasQuickForHash(ctx context.Context, q rowQuerier, campaignID, sourceSHA string) bool {
 	if campaignID == "" || sourceSHA == "" {
 		return false
 	}
@@ -210,7 +221,7 @@ func hasChargedQuickOrAblateForHash(ctx context.Context, q rowQuerier, campaignI
 		SELECT 1 FROM campaign_submissions
 		WHERE campaign_id = ?
 		  AND source_sha256 = ?
-		  AND purpose IN ('quick', 'ablate')
+		  AND purpose = 'quick'
 		  AND state NOT IN ('infra', 'void')
 		  AND zero_gpu_t0 = 0
 		LIMIT 1`, campaignID, sourceSHA).Scan(&exists)
@@ -274,7 +285,7 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			if err != nil {
 				return err
 			}
-			freeSameHashScore := s.Purpose == "score" && (s.QuotaExempt || hasChargedQuickOrAblateForHash(ctx, conn, s.CampaignID, s.SourceSHA256))
+			freeSameHashScore := s.Purpose == "score" && (s.QuotaExempt || hasQuickForHash(ctx, conn, s.CampaignID, s.SourceSHA256))
 			if !freeSameHashScore && c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
 				return fmt.Errorf("%w: %d of %d submissions used", ErrBudgetExhausted, u.Submissions, *c.MaxSubmissions)
 			}

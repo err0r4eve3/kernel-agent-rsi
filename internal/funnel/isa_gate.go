@@ -242,6 +242,59 @@ func extractELFTextHash(path string) (string, bool) {
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
+// CodeSize returns the bytes of machine code in a compiled ELF or Mach-O artifact. In a host program that
+// embeds GPU code, such as the output of nvcc or hipcc, only the GPU code counts. ok is false for any other
+// file, for example textual IR.
+func CodeSize(path string) (size uint64, ok bool) {
+	if path == "" {
+		return 0, false
+	}
+	if f, err := elf.Open(path); err == nil {
+		defer f.Close()
+		var device uint64
+		for _, s := range f.Sections {
+			if strings.Contains(strings.ToLower(s.Name), "fatbin") && s.Type != elf.SHT_NOBITS {
+				device += s.Size
+			}
+			if s.Type != elf.SHT_NOBITS && (s.Flags&elf.SHF_EXECINSTR != 0 || s.Name == ".text" || strings.HasPrefix(s.Name, ".text.")) {
+				size += s.Size
+			}
+		}
+		if device > 0 {
+			size = device
+		}
+		return size, size > 0
+	}
+	if f, err := macho.Open(path); err == nil {
+		defer f.Close()
+		if s := f.Section("__text"); s != nil {
+			return s.Size, s.Size > 0
+		}
+	}
+	return 0, false
+}
+
+// DeviceKernelSizes returns the code bytes of each GPU kernel that a JIT compiler such as Triton left below
+// dir. Of several specializations of one kernel, the largest counts.
+func DeviceKernelSizes(dir string) map[string]uint64 {
+	out := make(map[string]uint64)
+	_ = filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return nil // an unreadable part has no kernels to compare
+		}
+		ext := filepath.Ext(path)
+		if ext != ".hsaco" && ext != ".cubin" {
+			return nil
+		}
+		if n, ok := CodeSize(path); ok {
+			name := strings.TrimSuffix(filepath.Base(path), ext)
+			out[name] = max(out[name], n)
+		}
+		return nil
+	})
+	return out
+}
+
 func extractMachOTextHash(path string) (string, bool) {
 	hashFile := func(f *macho.File) (string, bool) {
 		type secBlob struct {

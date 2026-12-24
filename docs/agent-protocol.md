@@ -32,13 +32,16 @@ stateDiagram-v2
 - MCP tool responses keep `content[0]` pure JSON and emit watermark-throttled Just-in-Time `<hint>` guidance in `content[1]`; every listed MCP tool declares `annotations.readOnlyHint`.
 - The same source with the same purpose, parent and cases is evaluated once. `NOISY` results may be submitted again.
 - A result counts only if the adapter, its scripts, the baseline and the source copy have the same hashes before and after the evaluation.
+- Free of charge: `score` of a source that passed through `quick`, the first 12 `ablate` runs, the first 6 T0 rejections and the re-test. `ablate` does not make a later `score` free. The launcher counts charged submissions and free ablations as progress; repeated free scores do not count.
+- `campaign_finish` first removes changes that slow the best kernel down (2 to 8 separate changes, at most 800 lines). The pruned kernel must be faster in paired timing and must pass the re-test; otherwise the original is re-tested. `final_ablation` in the report says what happened.
+- `campaign export` compares the SHA-256 of the source and of the written file with the ledger, and leaves no file when they differ.
 - When the submissions, the GPU seconds or the wall clock run out, new submissions are refused. The re-test still runs.
 
 ## Purposes
 
 | Purpose | Runs | Can win |
 |---|---|---|
-| `ablate` | compile and timing; wrong results are allowed | no; it gives the upper bound of a stage |
+| `ablate` | compile and 4 alternating pairs with the parent; wrong results are allowed | no; it gives the upper bound of a stage |
 | `quick` | one check and a short timing against the parent and the baseline | no |
 | `score` | lint, screening and the isolated paired benchmark | yes |
 

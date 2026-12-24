@@ -153,7 +153,7 @@ Pick the integration path that matches your environment:
   kernel-agent-rsi campaign submit --path cand.cu --parent root --purpose score --family vec-load --hypothesis "float4 loads cut global transactions" --wait
   kernel-agent-rsi campaign finish
   ```
-  Use `--purpose ablate` to time a kernel with a stage removed (upper-bound check, never promoted), `quick` for a fast check + short timing, and `score` for a full funnel judgement eligible to win.
+  Use `--purpose ablate` to time a kernel with a stage removed in alternating pairs with its parent (upper-bound check, never promoted, first 12 free), `quick` for a fast check + short timing, and `score` for a full funnel judgement eligible to win.
 
 - **MCP tool scoping**: By default, `kernel-agent-rsi mcp` runs with `--tools campaign`, exposing only ledger-safe campaign operations plus `kb_search`, `kb_get`, `hw_get`, and `profile_analyze`. Pass `--tools all` when you want direct `screen`, `lint`, `recall`, and diagnostic tools outside a sealed campaign, and `--allow-root <dir>` (repeatable) to grant path access outside the working directory.
 

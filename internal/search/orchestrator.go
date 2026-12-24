@@ -80,6 +80,8 @@ type optimizeRun struct {
 	lastPortfolioLine        string
 	episodePrefix            string // prefix of the memory episode IDs of this run
 	lastCandidateEvidence    string
+	lastProfile              string // profile of the last judged candidate, when one was taken
+	finalAblation            *FinalAblation
 	routeBaselineUs          map[measureRoute]map[int]float64            // tool-loop root baselines, per timing route
 	routeSourceUs            map[measureRoute]map[string]map[int]float64 // tool-loop cached timings by canonical source hash
 	lastResourceDiffSummary  string

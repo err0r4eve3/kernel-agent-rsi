@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,26 @@ import (
 
 // dropoutSuffix marks the pruned variant of a candidate.
 const dropoutSuffix = "-dropout"
+
+// prunedFrom returns the candidate that a pruned variant was made from, or "" for any other ID.
+func prunedFrom(id string) string {
+	if orig, ok := strings.CutSuffix(id, dropoutSuffix); ok {
+		return orig
+	}
+	return ""
+}
+
+// FinalAblation reports what the ablation before the final re-test did, or why it did nothing.
+type FinalAblation struct {
+	Candidate     string            `json:"candidate"`
+	Against       string            `json:"against,omitempty"` // the source whose differences were tried one by one
+	Skipped       string            `json:"skipped,omitempty"`
+	Hunks         int               `json:"hunks,omitempty"`
+	Removed       int               `json:"removed"`
+	Undone        string            `json:"undone,omitempty"`          // why the original was kept after all
+	NoiseFloorPct float64           `json:"noise_floor_pct,omitempty"` // difference between two runs of the same code
+	Details       []HunkAttribution `json:"details,omitempty"`
+}
 
 // diffHunk is one contiguous line range where candidate differs from parent.
 type diffHunk struct {
@@ -29,7 +50,7 @@ func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []diffHunk
 		return pLines, cLines, nil
 	}
 	// Guard against huge files.
-	if n > 800 || m > 800 {
+	if n > maxDropoutLines || m > maxDropoutLines {
 		return pLines, cLines, nil
 	}
 	dp := make([][]int, n+1)
@@ -83,6 +104,11 @@ func revertHunk(pLines, cLines []string, h diffHunk) string {
 // dropoutTolerancePct is the slowdown that a shorter kernel may cost.
 const dropoutTolerancePct = 0.5
 
+const (
+	maxDropoutLines = 800 // the line diff is quadratic
+	maxDropoutHunks = 8   // each hunk costs one T1 screen
+)
+
 // dropoutT1Gain screens a source at T1. Every variant goes through here, so their gains are comparable
 // with each other, but not with a T2 gain. A partial or failed screen has no gain.
 func (r *optimizeRun) dropoutT1Gain(ctx context.Context, id, path, family string) (float64, bool) {
@@ -97,7 +123,8 @@ func (r *optimizeRun) dropoutT1Gain(ctx context.Context, id, path, family string
 }
 
 // notSlowerThan times a pruned kernel directly against the original in fresh paired processes. T1 only
-// proposes what to drop: a single short run cannot see a loss of a few percent.
+// proposes what to drop: a single short run cannot see a loss of a few percent. With dropoutHarmfulOnly the
+// pruned kernel has to be faster.
 func (r *optimizeRun) notSlowerThan(ctx context.Context, original *Candidate, prunedPath string) bool {
 	id := "dropout-" + original.ID + "-paired"
 	scfg := r.screenConfig(id, prunedPath, original.Family)
@@ -114,9 +141,12 @@ func (r *optimizeRun) notSlowerThan(ctx context.Context, original *Candidate, pr
 		return false
 	}
 	if rep.ErrorStage == "identical_binary" {
-		return true
+		return !r.cfg.dropoutHarmfulOnly
 	}
 	agg := rep.Aggregate
+	if r.cfg.dropoutHarmfulOnly { // what was removed did harm, so the rest has to win
+		return agg != nil && rep.Passed && trustedTiming(rep) && agg.GainPct >= dropoutTolerancePct
+	}
 	return agg != nil && trustedTiming(rep) && !agg.HasBad && !agg.HasRegression && !agg.HasNoisy && agg.GainPct >= -dropoutTolerancePct
 }
 
@@ -131,6 +161,8 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	if strings.HasSuffix(best.ID, dropoutSuffix) || r.arch.byID[best.ID+dropoutSuffix] != nil {
 		return nil, false
 	}
+	note := &FinalAblation{Candidate: best.ID}
+	r.finalAblation = note
 	parentNode := r.arch.byID[best.ParentID]
 	parentSrc := string(r.ctrlRaw)
 	if parentNode != nil && parentNode.ID != "root" {
@@ -140,19 +172,49 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	}
 	candBytes, err := os.ReadFile(best.SourcePath)
 	if err != nil {
+		note.Skipped = "the source is unreadable: " + err.Error()
 		return nil, false
 	}
 	candSrc := string(candBytes)
+	note.Against = nonEmpty(best.ParentID, "root")
 	pLines, cLines, hunks := computeDiffHunks(parentSrc, candSrc)
-	if len(hunks) < 2 || len(hunks) > 8 {
+	if r.cfg.dropoutHarmfulOnly {
+		// Only the difference to the baseline shows a change that a later one made useless.
+		if p, c, h := computeDiffHunks(string(r.ctrlRaw), candSrc); len(h) >= 2 && len(h) <= maxDropoutHunks {
+			parentSrc, pLines, cLines, hunks, note.Against = string(r.ctrlRaw), p, c, h, "root"
+		}
+	}
+	note.Hunks = len(hunks)
+	switch {
+	case max(len(pLines), len(cLines)) > maxDropoutLines:
+		note.Skipped = fmt.Sprintf("a source is longer than %d lines", maxDropoutLines)
+	case len(hunks) < 2:
+		note.Skipped = "fewer than 2 separate changes"
+	case len(hunks) > maxDropoutHunks:
+		note.Skipped = fmt.Sprintf("%d separate changes, more than %d", len(hunks), maxDropoutHunks)
+	}
+	if note.Skipped != "" {
 		return nil, false
 	}
 	currentSrc := candSrc
 	refGain, ok := r.dropoutT1Gain(ctx, "dropout-"+best.ID+"-ref", best.SourcePath, best.Family)
 	if !ok {
+		note.Skipped = "the short timing of the unchanged candidate failed"
 		return nil, false
 	}
+	needGain := -dropoutTolerancePct
+	if r.cfg.dropoutHarmfulOnly {
+		twin, ok := r.dropoutT1Gain(ctx, "dropout-"+best.ID+"-twin", best.SourcePath, best.Family)
+		if !ok {
+			note.Skipped = "the second timing of the unchanged candidate failed"
+			return nil, false
+		}
+		note.NoiseFloorPct = round3(math.Abs(twin - refGain))
+		needGain = max(dropoutTolerancePct, note.NoiseFloorPct)
+		refGain = (refGain + twin) / 2
+	}
 	dropped := 0
+	defer func() { note.Removed, note.Details = dropped, r.sum.DropoutHunks }()
 	hunkAttrs := make([]HunkAttribution, len(hunks))
 	for idx, h := range hunks {
 		excerpt := ""
@@ -196,10 +258,19 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		t1Gain, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d", best.ID, idx), trialPath, best.Family)
 		if ok {
 			hunkAttrs[idx].MarginalGainPct = round3(refGain - t1Gain)
-			if t1Gain >= refGain-dropoutTolerancePct {
+			drop := t1Gain >= refGain+needGain
+			if drop && r.cfg.dropoutHarmfulOnly { // one lucky run must not remove a neutral change
+				again, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d-again", best.ID, idx), trialPath, best.Family)
+				t1Gain = min(t1Gain, again)
+				drop = ok && t1Gain >= refGain+needGain
+			}
+			if drop {
 				currentSrc = trialSrc
 				hunkAttrs[idx].Kept = false
 				dropped++
+				if r.cfg.dropoutHarmfulOnly {
+					refGain = t1Gain // the next hunk must improve on what is left
+				}
 			}
 		}
 	}
@@ -225,6 +296,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		return nil, false
 	}
 	if !r.notSlowerThan(ctx, best, outPath) {
+		dropped = 0
 		for i := range hunkAttrs {
 			hunkAttrs[i].Kept = true
 		}

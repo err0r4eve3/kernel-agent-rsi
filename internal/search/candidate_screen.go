@@ -448,20 +448,25 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 	line += " (latency change, negative = faster)"
 	if (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil || r.cfg.ProfilerBackend != "") && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
 		shouldProfile := true
-		if r.cfg.EnableProfileClustering && r.sum.Telemetry.ProfileRuns > 1 {
+		if !c.submitted && r.cfg.EnableProfileClustering && r.sum.Telemetry.ProfileRuns > 1 {
 			r.mu.Lock()
 			shouldProfile = shouldProfileCandidateByCluster(r.arch, c.id, c.gainPct, c.rep.CompilerDiag, 3)
 			r.mu.Unlock()
 		}
 		if shouldProfile {
 			profCases := selectProfileCases(r.cfg.Cases, c.caseLats)
-			_, prof, _ := r.runProfile(ctx, c.path, profCases, "")
+			backend, prof, reason := r.runProfile(ctx, c.path, profCases, "")
+			kept := "not available: " + reason
 			if prof != "" {
+				kept = "[" + backend + "] " + prof
 				line += "\nprofile: " + prof
 				r.mu.Lock()
 				r.sum.Telemetry.ProfileRuns++
 				r.mu.Unlock()
 			}
+			r.mu.Lock()
+			r.lastProfile = kept
+			r.mu.Unlock()
 		}
 	}
 	r.mu.Lock()

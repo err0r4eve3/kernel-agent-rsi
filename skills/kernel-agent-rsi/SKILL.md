@@ -12,14 +12,14 @@ You write kernels. The engine judges them and remembers every result. Only numbe
 Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|sweep|result|finish|friction` does the same in a shell.
 
 1. `campaign_start` locks the baseline, the adapter, the hardware `arch`, the cases and the budget, and returns first-screen `t0_redlines`. Skip it when a campaign is active.
-2. `campaign_next` returns the parent source, a suggested direction, statistics of the real inputs, failed directions, recent results and the budget. Call it at the start of every session: it replaces notes and ledgers of your own.
+2. `campaign_next` returns the parent source, a suggested direction, statistics of the real inputs, failed directions, recent results, the budget and the profile of the parent (`parent.profile`). Call it at the start of every session: it replaces notes and ledgers of your own.
 3. `campaign_submit` takes a complete source file, its parent and a purpose:
-   - `ablate`: time the kernel with one stage removed. The time saved is the most that stage can give. Do this before a large rewrite.
+   - `ablate`: time the kernel with one stage removed. It runs in 4 alternating pairs with its parent. `max_gain_pct` is the most that stage can give; when `resolved` is false, the stage is within the noise. On a `DCE_SUSPECTED` warning the compiler removed more than your stage: keep its inputs and outputs alive and ablate again. The first 12 cost no submission. Do this before a large rewrite.
    - `quick`: fast check and pure-kernel `gpu_event_us` timing against parent and baseline, returning 4-bucket `SOL%`, compile metadata (`n_regs`, `n_spills`, `shared_bytes`) and parameter corner checks.
    - `score`: full all-shape `geomean` judgement. Promoting a source hash that already passed `quick` to `score` costs **0** extra `max_submissions` quota. Only a scored kernel can win.
 4. `campaign_sweep` runs zero-LLM hyperparameter sweeps (`BLOCK_*`, `num_warps`, `num_stages`, `maxnreg`) and/or synthesizes a T0-clean, full-shape-verified Python per-bucket static router across verified ledger specialists.
 5. `campaign_result` waits up to 25 seconds. Call it again while the state is `queued` or `running`.
-6. `campaign_finish` re-tests the best kernel with fresh inputs and closes the campaign (`confirm` costs 0 quota). Report this gain and no other.
+6. `campaign_finish` re-tests the best kernel with fresh inputs and closes the campaign (`confirm` costs 0 quota). Before that it removes changes that slow the kernel down, so the champion can be a pruned variant (`pruned_from`) of your submission; `final_ablation` says what was removed, or why nothing was tried. Report this gain and no other.
 7. `campaign_friction` records a problem of the workflow with its evidence: a misleading error, a slow or broken evaluation step, a missing capability, or a check that rejects a legal kernel. Report it once instead of working around it in silence, then go on. It costs no submission. Faults of your own kernel do not belong here.
 
 ## How to work

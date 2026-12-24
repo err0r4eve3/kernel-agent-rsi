@@ -147,12 +147,17 @@ type CampaignBudget struct {
 	MaxSubmissions      *int64 `json:"max_submissions,omitempty"`
 	T0Exempted          int64  `json:"t0_exempted,omitempty"`
 	FreeScorePromotions int64  `json:"free_score_promotions,omitempty"`
+	FreeAblations       int64  `json:"free_ablations,omitempty"`
 	GPUSecondsUsed      int64  `json:"gpu_seconds_used"`
 	MaxGPUSeconds       *int64 `json:"max_gpu_seconds,omitempty"`
 	WallSecondsUsed     int64  `json:"wall_seconds_used"`
 	MaxWallSeconds      *int64 `json:"max_wall_seconds,omitempty"`
 	Exhausted           bool   `json:"exhausted"`
 }
+
+// Progress shows whether an agent is at work. It has a limit wherever the budget has one: a free score that is
+// repeated after NOISY does not count, or a launcher would never see an idle agent.
+func (b CampaignBudget) Progress() int64 { return b.SubmissionsUsed + b.FreeAblations }
 
 func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 	u, err := o.DB.GetCampaignUsage(ctx, o.ID)
@@ -173,6 +178,7 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 		MaxSubmissions:      c.MaxSubmissions,
 		T0Exempted:          u.T0Exempted,
 		FreeScorePromotions: u.FreeScorePromotions,
+		FreeAblations:       u.FreeAblations,
 		GPUSecondsUsed:      u.GPUMillis / 1000,
 		MaxGPUSeconds:       sec(c.MaxGPUMillis),
 		WallSecondsUsed:     u.WallMillis / 1000,
@@ -448,6 +454,7 @@ type CampaignParent struct {
 	ID         string  `json:"id"`
 	SourcePath string  `json:"source_path"` // read-only: copy it, then edit the copy
 	GainPct    float64 `json:"gain_vs_baseline_pct"`
+	Profile    string  `json:"profile,omitempty"` // taken when the engine scored it
 }
 
 // CampaignDirection is the suggestion of the search policy.
@@ -544,6 +551,7 @@ type CampaignNextView struct {
 	Workloads         []string               `json:"workloads"`
 	WorkloadsPath    string             `json:"workloads_path,omitempty"`
 	BaselineProfile  string             `json:"baseline_profile,omitempty"`
+	BestProfile      string             `json:"best_profile,omitempty"` // only when best_so_far is not the parent
 	Headroom          []string               `json:"headroom,omitempty"`
 	FailedDirections  []FailedDirection      `json:"failed_directions,omitempty"`
 	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
@@ -627,6 +635,12 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.Pending = append(out.Pending, sub.ID)
 		} else {
 			out.Recent = append(out.Recent, summarizeSubmission(sub))
+			switch {
+			case sub.ID == nonEmpty(prunedFrom(out.Parent.ID), out.Parent.ID):
+				out.Parent.Profile = submissionProfile(sub)
+			case out.Champion != nil && sub.ID == nonEmpty(prunedFrom(out.Champion.ID), out.Champion.ID):
+				out.BestProfile = submissionProfile(sub)
+			}
 		}
 	}
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
@@ -646,6 +660,14 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		out.hints = throttleNextHints(o.Dir, out)
 	}
 	return out, nil
+}
+
+func submissionProfile(s store.Submission) string {
+	var res struct {
+		Profile string `json:"profile"`
+	}
+	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+	return clipMiddle(res.Profile, 1500)
 }
 
 func (r *optimizeRun) caseProgress() []CampaignCase {
@@ -914,7 +936,7 @@ func summarizeSubmission(s store.Submission) SubmissionView {
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)
-		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "error_stage"} {
+		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "resolved", "warnings", "error_stage"} {
 			if x, ok := full[k]; ok {
 				short[k] = x
 			}
@@ -1492,10 +1514,10 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 	if err != nil {
 		return CampaignExportReply{}, fmt.Errorf("read confirmed champion source %s: %w", srcPath, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return CampaignExportReply{}, err
+	if got := hashContent(string(data)); got != rep.Champion.SourceSHA {
+		return CampaignExportReply{}, fmt.Errorf("%w: %s has sha256 %s, but the ledger confirmed %s; nothing was exported", campaign.ErrTampered, srcPath, got, rep.Champion.SourceSHA)
 	}
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := writeVerified(outPath, data, rep.Champion.SourceSHA); err != nil {
 		return CampaignExportReply{}, err
 	}
 	return CampaignExportReply{
@@ -1506,4 +1528,28 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 		GainPct:      rep.Champion.GainPct,
 		OutPath:      outPath,
 	}, nil
+}
+
+// writeVerified puts data at path only after the bytes on disk have the wanted hash.
+func writeVerified(path string, data []byte, sha string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".export-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
+		return err
+	}
+	back, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		return err
+	}
+	if got := hashContent(string(back)); got != sha {
+		return fmt.Errorf("the exported file has sha256 %s instead of %s; nothing was exported", got, sha)
+	}
+	return os.Rename(tmp.Name(), path)
 }

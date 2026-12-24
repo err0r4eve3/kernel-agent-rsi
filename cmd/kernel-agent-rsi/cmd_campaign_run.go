@@ -98,8 +98,8 @@ func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) 
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &st) // an unreadable count starts again
 	}
-	if next.Budget.SubmissionsUsed > st.Submissions {
-		st = stopHookState{Submissions: next.Budget.SubmissionsUsed}
+	if done := next.Budget.Progress(); done > st.Submissions {
+		st = stopHookState{Submissions: done}
 	}
 	st.Idle++
 	b, err := json.Marshal(st)
@@ -241,11 +241,11 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		before := st.Budget.SubmissionsUsed
+		before := st.Budget.Progress()
 		if st, err = l.status(ctx); err != nil {
 			return err
 		}
-		rec.Submissions = int(st.Budget.SubmissionsUsed - before)
+		rec.Submissions = int(st.Budget.Progress() - before)
 		if err := appendJSONLine(journal, rec); err != nil {
 			return err
 		}

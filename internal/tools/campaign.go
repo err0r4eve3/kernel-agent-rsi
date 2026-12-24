@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // CampaignStartArgs locks the judge of a new campaign.
@@ -36,6 +38,17 @@ type CampaignSubmitArgs struct {
 	Hypothesis  string `json:"hypothesis,omitempty"`
 	Cases       []int  `json:"cases,omitempty"`
 	WaitSeconds *int   `json:"wait_seconds,omitempty"`
+	Friction    string `json:"friction,omitempty"`
+}
+
+// CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
+type CampaignFrictionArgs struct {
+	Campaign   string `json:"campaign,omitempty"`
+	Kind       string `json:"kind"`
+	Text       string `json:"text"`
+	Evidence   string `json:"evidence"`
+	About      int64  `json:"about,omitempty"`
+	Submission string `json:"submission,omitempty"`
 }
 
 // CampaignResultArgs reads one submission.
@@ -73,6 +86,10 @@ type CampaignOps interface {
 	Sweep(ctx context.Context, a CampaignSweepArgs) (any, error)
 	Result(ctx context.Context, a CampaignResultArgs) (any, error)
 	Finish(ctx context.Context, a CampaignFinishArgs) (any, error)
+	Friction(ctx context.Context, a CampaignFrictionArgs) (any, error)
+	// ObserveToolError records an error that a tool gave the agent. It returns a question for the agent, or
+	// "" when there is nothing to ask. It never fails: the agent must still see the original error.
+	ObserveToolError(ctx context.Context, campaign, tool, message string) string
 }
 
 func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (any, error)) ToolHandler {
@@ -95,7 +112,7 @@ func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (
 	}
 }
 
-// RegisterCampaignTools adds the five campaign operations. confine, when set, checks and resolves the
+// RegisterCampaignTools adds the campaign operations. confine, when set, checks and resolves the
 // path arguments before a call.
 func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ...*string) error) {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
@@ -161,6 +178,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"hypothesis":   str("One sentence: what should get faster, and why."),
 			"cases":        ints("quick and ablate only: a subset of the case IDs."),
 			"wait_seconds": num("Optional seconds to wait for completion, at most 25. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
+			"friction":     str("Optional: what in the workflow slowed you down or made you work around it, for example a slow loader or a misleading error. campaign_friction takes the same report with evidence at any time."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 
@@ -199,4 +217,17 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"abandon": flag("Close without the re-test. The report then has no champion."),
 		}),
 	}, campaignTool(nil, ops.Finish))
+
+	reg.Register(ToolDef{
+		Name:        "campaign_friction",
+		Description: "Report a problem of the workflow instead of working around it in silence: a misleading error, a slow or broken evaluation step, a missing capability, contradictory instructions, or a check that rejects a legal kernel. Free: it costs no submission. Do not report faults of your own kernel.",
+		Annotations: StateToolAnnotations(true),
+		Parameters: object(map[string]any{
+			"kind":       map[string]any{"type": "string", "enum": store.FrictionKinds, "description": "tool-failure: a tool or the evaluation misbehaved. missing-capability: you needed something that does not exist. wasted-effort: time was lost for no result. ambiguous-instruction or rule-conflict: the instructions. hook-false-positive: a check rejected something legal."},
+			"text":       str("One sentence with the root cause, as a checkable fact."),
+			"evidence":   str("Where it shows: a log line, file:line, command output or timing."),
+			"about":      num("Friction number from a <hint>, when this explains it."),
+			"submission": str("Submission ID it concerns, if any."),
+		}, "kind", "text", "evidence"),
+	}, campaignTool(nil, ops.Friction))
 }

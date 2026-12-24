@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 7
+const SchemaVersion = 8
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -95,10 +96,6 @@ type SubmissionOutcome struct {
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
 	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
-	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
-
-const submissionColsLegacyV5 = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, cases_json, state, worker_job, retryable, 0 AS zero_gpu_t0, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
@@ -388,21 +385,28 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 	return s, err
 }
 
+// submissionSelectCols replaces the columns that a ledger from before schema 6 or 7 lacks. A read-only audit
+// never migrates such a ledger.
 func (d *DB) submissionSelectCols(ctx context.Context) string {
-	rows, err := d.sql.QueryContext(ctx, `PRAGMA table_info(campaign_submissions);`)
+	rows, err := d.sql.QueryContext(ctx, `SELECT name FROM pragma_table_info('campaign_submissions')`)
 	if err != nil {
 		return submissionCols
 	}
 	defer rows.Close()
+	have := make(map[string]bool)
 	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "zero_gpu_t0" {
-			return submissionCols
+		var name string
+		if rows.Scan(&name) == nil {
+			have[name] = true
 		}
 	}
-	return submissionColsLegacyV5
+	cols := submissionCols
+	for _, name := range []string{"zero_gpu_t0", "quota_exempt"} {
+		if !have[name] {
+			cols = strings.Replace(cols, name, "0 AS "+name, 1)
+		}
+	}
+	return cols
 }
 
 // ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.

@@ -182,6 +182,17 @@ else:
 			t.Fatal(err)
 		}
 		rep := resRaw.(SubmissionReply)
+		// From the second rejection on, each adds a hit. Only hits 1, 2 and 4 ask, in the first hint and only once.
+		asked := func(r SubmissionReply) bool {
+			h := r.ToolHints()
+			return len(h) > 0 && len(h) <= 3 && strings.Contains(h[0], "campaign_friction(")
+		}
+		if want := i == 2 || i == 3 || i == 5; asked(rep) != want {
+			t.Fatalf("T0 reject #%d: asked for the cause = %v, want %v: %q", i, !want, want, rep.ToolHints())
+		}
+		if resRaw, err = svc.Result(ctx, tools.CampaignResultArgs{Campaign: "l4-m3"}); err != nil || asked(resRaw.(SubmissionReply)) {
+			t.Fatalf("T0 reject #%d: a second read asked again (%v)", i, err)
+		}
 		if i <= 6 {
 			if rep.Budget.SubmissionsUsed != 0 || rep.Budget.T0Exempted != int64(i) {
 				t.Fatalf("T0 reject #%d should be exempted (want used=0 exempted=%d), got %+v", i, i, rep.Budget)

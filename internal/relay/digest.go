@@ -297,13 +297,22 @@ var redactRules = []struct {
 	with string
 }{
 	{regexp.MustCompile(`(?i)\bbearer[ \t]+\S+`), "bearer <redacted>"},
-	{regexp.MustCompile(`(?i)\b(api[_-]?key|token|secret|password|passwd|authorization)\b[ \t]*[:=][ \t]*\S+`), "$1=<redacted>"},
+	{regexp.MustCompile(`(?i)\b(authorization)["']?[ \t]*[:=][^\n]*`), "$1=<redacted>"},
+	{regexp.MustCompile(`(?i)([\w-]*(?:api[_-]?key|token|secret|password|passwd))["']?[ \t]*[:=][ \t]*(?:"[^"\n]*"|'[^'\n]*'|\S+)`), "$1=<redacted>"},
+	{regexp.MustCompile(`(?i)(--?[\w-]*(?:api[_-]?key|token|secret|password|passwd))[ \t]+\S+`), "$1 <redacted>"},
 	{regexp.MustCompile(`\b(sk|ghp|gho|xox[abp]|AKIA)[-_A-Za-z0-9]{10,}`), "<secret>"},
 	{regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s)>\]"']+`), "<url>"},
-	{regexp.MustCompile(`[\w.+-]+@[\w-]+(\.[\w-]+)+`), "<email>"},
+	{regexp.MustCompile(`[\w.+-]+@[\w-]+(\.[\w-]+)+|[\w.+-]{2,}@[\w-]{2,}`), "<email>"},
 	{regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b`), "<ip>"},
 	{regexp.MustCompile(`(?i)\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(internal|local|lan|corp|intra|intranet|cluster)\b`), "<host>"},
-	{regexp.MustCompile(`(~|/)(?:[\w.@+-]+/)+([\w.@+-]+)`), "<path>/$2"},
+	{regexp.MustCompile(`(?i)\b(ssh|mosh|sftp|telnet|ping)((?:[ \t]+-\w+(?:[ \t]+\d+)?)*)[ \t]+[a-z0-9][\w.-]*`), "$1$2 <host>"},
+	{regexp.MustCompile(`\b[A-Za-z0-9][\w.-]*:(~?/[\w.])`), "<host>:$1"},
+	// The last part of a path stays only when it is a file name. A directory can be a user or a project.
+	{regexp.MustCompile(`(?:\b[A-Za-z]:|\\)\\+(?:[^\\\s"']+\\+)+([^\\\s"']+\.[A-Za-z]\w*)`), "<path>/$1"},
+	{regexp.MustCompile(`(?:\b[A-Za-z]:|\\)\\+[^\s"']+`), "<path>"},
+	{regexp.MustCompile(`(?:~|/)(?:[\w.@+-]+/)+([\w.@+-]+\.[A-Za-z]\w*)`), "<path>/$1"},
+	{regexp.MustCompile(`(?:~|/)(?:[\w.@+-]+/)+[\w.@+-]*`), "<path>"},
+	{regexp.MustCompile(`(^|[\s"'` + "`" + `=(,:\[])~?/[\w.@+-]+`), "$1<path>"},
 	{regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`), "<hash>"},
 }
 

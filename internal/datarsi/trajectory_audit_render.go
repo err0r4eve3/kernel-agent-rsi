@@ -71,19 +71,35 @@ func AuditLedgerPaths(ctx context.Context, dbPaths []string, campaignFilter stri
 		Schema:    "karsi-trajectory-audit/v1",
 		Generated: nowUTC(),
 	}
+	groups := make(frictionGroups)
 	for _, p := range paths {
 		db, err := store.OpenReadOnly(p)
 		if err != nil {
 			return suite, err
 		}
 		audits, err := AuditCampaignTrajectories(ctx, db, p, campaignFilter)
+		if err == nil {
+			var rows []store.Friction
+			rows, err = db.ListFrictions(ctx, campaignFilter)
+			groups.add(p, rows)
+		}
 		_ = db.Close()
 		if err != nil {
 			return suite, fmt.Errorf("audit %s: %w", p, err)
 		}
 		suite.Campaigns = append(suite.Campaigns, audits...)
 	}
+	suite.Frictions = groups.sorted()
 	suite.Summary = summarizeTrajectorySuite(suite.Campaigns)
+	for _, g := range suite.Frictions {
+		if g.Open {
+			suite.Summary.OpenFrictions++
+		}
+		if g.Escalation != nil {
+			suite.Summary.RecurringFrictions++
+			suite.Summary.TotalRecommendedActions++
+		}
+	}
 	return suite, nil
 }
 
@@ -158,5 +174,6 @@ func RenderTrajectoryAuditMarkdown(suite TrajectoryAuditSuite) string {
 	if actionCount == 0 {
 		sb.WriteString("No framework-level anomalies detected.\n")
 	}
+	renderFrictions(&sb, suite.Frictions)
 	return sb.String()
 }

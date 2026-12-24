@@ -9,6 +9,8 @@ Any coding agent can drive this project: Codex, Claude Code, Gemini CLI, Antigra
 | Write, repair and restructure kernels | agent |
 | Suggest a parent and a direction, from the ledger and the closed directions | engine (`campaign_next`) |
 | Compile, check, time and judge | engine (`campaign_submit`, `campaign_result`) |
+| Record tool errors and odd evaluations as workflow frictions | engine |
+| Name the root cause of a friction, with evidence (`campaign_friction`, free) | agent |
 | Re-test the winner with fresh inputs and close the campaign | engine (`campaign_finish`) |
 | Choose the baseline, adapter, cases and budget | whoever starts the campaign; locked from then on |
 

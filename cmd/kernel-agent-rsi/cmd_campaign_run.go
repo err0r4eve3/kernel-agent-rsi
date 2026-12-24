@@ -62,7 +62,8 @@ func (l *agentLauncher) prompt() string {
 Rules: only the numbers from campaign_result count. Do not edit the evaluation adapter, the baseline or anything below the campaign directory. Keep NOTES.md below 40 lines: what you tried, the result, and the next idea.
 Go on until the budget is exhausted. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
 
-If the campaign_ tools are missing, use the same operations in the shell: %[2]s campaign next|submit|result --root %[3]s --campaign %[1]s
+If the workflow itself gets in your way (a misleading error, a slow or broken evaluation step, a check that rejects a legal kernel), report it once with campaign_friction and go on. It costs no submission.
+If the campaign_ tools are missing, use the same operations in the shell: %[2]s campaign next|submit|result|friction --root %[3]s --campaign %[1]s
 `, l.campaign, l.service.WorkerCmd[0], l.service.Root)
 }
 

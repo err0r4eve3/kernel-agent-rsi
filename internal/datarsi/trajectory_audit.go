@@ -17,6 +17,7 @@ type TrajectoryAuditSuite struct {
 	Schema    string                    `json:"schema"`
 	Generated string                    `json:"generated_at"`
 	Campaigns []CampaignTrajectoryAudit `json:"campaigns"`
+	Frictions []FrictionGroup           `json:"frictions,omitempty"`
 	Summary   TrajectorySuiteSummary    `json:"summary"`
 }
 
@@ -31,6 +32,8 @@ type TrajectorySuiteSummary struct {
 	AgentStallAlerts         int `json:"agent_stall_alerts"`
 	SynthesisReadyCampaigns  int `json:"synthesis_ready_campaigns"`
 	TotalRecommendedActions  int `json:"total_recommended_actions"`
+	OpenFrictions            int `json:"open_frictions"`
+	RecurringFrictions       int `json:"recurring_frictions"`
 }
 
 // CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.

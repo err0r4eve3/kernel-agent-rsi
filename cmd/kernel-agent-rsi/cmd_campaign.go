@@ -207,7 +207,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|sweep|result|finish|export|run|hook|worker|migrate-arch")
+		return errors.New("usage: campaign start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -331,6 +331,36 @@ func cmdCampaign(args []string) error {
 			a.Campaign = *id
 			return s.Finish(ctx, a)
 		}
+	case "friction":
+		var a tools.CampaignFrictionArgs
+		fs.StringVar(&a.Kind, "kind", "", strings.Join(store.FrictionKinds, "|"))
+		fs.StringVar(&a.Text, "text", "", "root cause of the workflow problem, in one sentence")
+		fs.StringVar(&a.Evidence, "evidence", "", "log line, file:line, command output or timing")
+		fs.Int64Var(&a.About, "about", 0, "number of the friction that this explains")
+		fs.StringVar(&a.Submission, "submission", "", "submission ID it concerns")
+		list := fs.Bool("list", false, "list the frictions instead of reporting one")
+		resolve := fs.Int64("resolve", 0, "close the friction with this number; needs --resolution")
+		resolution := fs.String("resolution", "", "the fix, or the check that proves it")
+		call = func(s *search.CampaignService) (any, error) {
+			a.Campaign = *id
+			if !*list && *resolve == 0 {
+				return s.Friction(ctx, a)
+			}
+			dbPath := filepath.Join(s.Root, "campaigns.db")
+			if _, err := os.Stat(dbPath); err != nil {
+				return nil, fmt.Errorf("no campaign in %s", s.Root)
+			}
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return nil, err
+			}
+			defer db.Close()
+			if *resolve != 0 {
+				return db.ResolveFriction(ctx, *resolve, *resolution)
+			}
+			rows, err := db.ListFrictions(ctx, *id)
+			return map[string]any{"frictions": append([]store.Friction{}, rows...)}, err
+		}
 	case "export":
 		outPath := fs.String("out", "", "destination file path for the CONFIRMED winning kernel")
 		call = func(s *search.CampaignService) (any, error) {
@@ -361,7 +391,7 @@ func cmdCampaign(args []string) error {
 			return db.MigrateUnknownArch(ctx, *targetArch)
 		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|export|run|hook|worker|migrate-arch)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

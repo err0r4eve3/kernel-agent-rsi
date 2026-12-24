@@ -34,7 +34,9 @@ var nonPathArgs = map[string]bool{
 	"diagnostic":       true,
 	"domain":           true,
 	"episode_id":       true,
+	"evidence":         true,
 	"family":           true,
+	"friction":         true,
 	"file_path":        true,
 	"hypothesis":       true,
 	"id":               true,
@@ -66,6 +68,7 @@ var nonPathArgs = map[string]bool{
 	"submission":       true,
 	"summary":          true,
 	"symbol":           true,
+	"text":             true,
 	"timing_mode":      true,
 	"unit":             true,
 	"verdict":          true,
@@ -86,6 +89,10 @@ func (okCampaigns) Submit(context.Context, tools.CampaignSubmitArgs) (any, error
 func (okCampaigns) Sweep(context.Context, tools.CampaignSweepArgs) (any, error)   { return "ok", nil }
 func (okCampaigns) Result(context.Context, tools.CampaignResultArgs) (any, error) { return "ok", nil }
 func (okCampaigns) Finish(context.Context, tools.CampaignFinishArgs) (any, error) { return "ok", nil }
+func (okCampaigns) Friction(context.Context, tools.CampaignFrictionArgs) (any, error) {
+	return "ok", nil
+}
+func (okCampaigns) ObserveToolError(context.Context, string, string, string) string { return "" }
 
 func newRootedServer(t *testing.T, root string) *Server {
 	t.Helper()

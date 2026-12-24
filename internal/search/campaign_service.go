@@ -1061,6 +1061,11 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		}
 		out.hints = buildSubmissionHints(o, s, budget, out.RelatedEpisodes)
 	}
+	if s.Terminal() {
+		if ask := o.observeSubmission(ctx, s); ask != "" {
+			out.hints = tools.ClampHints(append([]string{ask}, out.hints...))
+		}
+	}
 	return out, err
 }
 
@@ -1122,6 +1127,14 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: hashContent(string(parentSrc)),
 		Family: a.Family, Hypothesis: a.Hypothesis, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
 	})
+	if strings.TrimSpace(a.Friction) != "" {
+		// A refused submission has no ID, but its report still counts.
+		if _, _, ferr := o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
+			Kind: "other", Text: a.Friction, Submission: sub.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
+		})); ferr != nil {
+			fmt.Fprintf(os.Stderr, "campaign %s: the friction report was not kept: %v\n", o.ID, ferr)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1317,6 +1330,7 @@ func (s *CampaignService) confirmTarget(ctx context.Context, o *openCampaign) (*
 }
 
 func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason string) (any, error) {
+	o.observeAll(ctx) // an agent may never have read some results
 	rep, err := o.report(ctx, store.Campaign{State: "closed", CloseReason: &reason})
 	if err != nil {
 		return nil, err

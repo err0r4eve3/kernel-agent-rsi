@@ -238,6 +238,31 @@ func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
 	return nil
 }
 
+// serveTool runs a tool for a client. Every error it returns also goes to the friction ledger, including the
+// ones that callTool gives before any handler runs, such as an unknown argument.
+func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any {
+	res := s.callTool(name, argsRaw)
+	content, _ := res["content"].([]map[string]any)
+	if res["isError"] != true || s.Campaigns == nil || name == "campaign_friction" || len(content) == 0 {
+		return res
+	}
+	text, _ := content[0]["text"].(string)
+	var body struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(text), &body) == nil && body.Error != "" {
+		text = body.Error
+	}
+	var target struct {
+		Campaign string `json:"campaign"`
+	}
+	_ = json.Unmarshal(argsRaw, &target) // broken arguments may be the error itself
+	if ask := s.Campaigns.ObserveToolError(context.Background(), target.Campaign, name, text); ask != "" {
+		res["content"] = append(content, map[string]any{"type": "text", "text": "<hint>\n" + ask + "\n</hint>"})
+	}
+	return res
+}
+
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	if s.NoFinish && name == "campaign_finish" {
 		return wrapToolResult(map[string]any{"error": "the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session"}, true)
@@ -386,7 +411,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 			if jerr := json.Unmarshal(req.Params, &p); jerr != nil {
 				resp.Error = &rpcError{Code: -32602, Message: jerr.Error()}
 			} else {
-				resp.Result = s.callTool(p.Name, p.Arguments)
+				resp.Result = s.serveTool(p.Name, p.Arguments)
 			}
 		default:
 			resp.Error = &rpcError{Code: -32601, Message: "method not found: " + req.Method}

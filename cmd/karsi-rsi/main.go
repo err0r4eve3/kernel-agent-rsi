@@ -56,6 +56,8 @@ func run(args []string) error {
 		return cmdRubrics(ctx, args[1:])
 	case "audit-trajectory":
 		return cmdAuditTrajectory(ctx, args[1:])
+	case "friction-export":
+		return cmdFrictionExport(ctx, args[1:])
 	case "distill":
 		return cmdDistill(ctx, args[1:])
 	default:
@@ -73,6 +75,7 @@ Commands:
   transfer        Screen cross-campaign playbook bullets by arch/workload applicability into provisional state
   rubrics           Diagnose campaign submissions into implementation-agnostic behavioral rubrics + guidance
   audit-trajectory  Read-only framework RSI audit across campaign SQLite ledgers (T0, gate gaps, shapes, confirm)
+  friction-export   Export workflow frictions as redacted JSONL in the format of the claude-rsi friction log
   distill           Offline Extract -> Distill -> 4-track gate into individual KB JSON cards (via gateway)
   audit           Run AutoSFT/Meta-Autodata dataset quality audit
   export          Export one redacted A/B/C/D dataset arm with manifest and SHA-256

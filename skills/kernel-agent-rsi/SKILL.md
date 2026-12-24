@@ -7,9 +7,9 @@ description: Optimize a GPU kernel in a measured campaign. Use when asked to mak
 
 You write kernels. The engine judges them and remembers every result. Only numbers from the engine count.
 
-## Six operations
+## Seven operations
 
-Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|sweep|result|finish` does the same in a shell.
+Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|sweep|result|finish|friction` does the same in a shell.
 
 1. `campaign_start` locks the baseline, the adapter, the hardware `arch`, the cases and the budget, and returns first-screen `t0_redlines`. Skip it when a campaign is active.
 2. `campaign_next` returns the parent source, a suggested direction, statistics of the real inputs, failed directions, recent results and the budget. Call it at the start of every session: it replaces notes and ledgers of your own.
@@ -20,6 +20,7 @@ Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|swe
 4. `campaign_sweep` runs zero-LLM hyperparameter sweeps (`BLOCK_*`, `num_warps`, `num_stages`, `maxnreg`) and/or synthesizes a T0-clean, full-shape-verified Python per-bucket static router across verified ledger specialists.
 5. `campaign_result` waits up to 25 seconds. Call it again while the state is `queued` or `running`.
 6. `campaign_finish` re-tests the best kernel with fresh inputs and closes the campaign (`confirm` costs 0 quota). Report this gain and no other.
+7. `campaign_friction` records a problem of the workflow with its evidence: a misleading error, a slow or broken evaluation step, a missing capability, or a check that rejects a legal kernel. Report it once instead of working around it in silence, then go on. It costs no submission. Faults of your own kernel do not belong here.
 
 ## How to work
 

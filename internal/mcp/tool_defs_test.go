@@ -115,7 +115,7 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 	for _, c := range []struct {
 		s    *Server
 		want int
-	}{{all, 6 + len(callableTools(t))}, {&focused, 6 + len(focusedTools)}, {&launched, 5 + len(focusedTools)}} {
+	}{{all, 7 + len(callableTools(t))}, {&focused, 7 + len(focusedTools)}, {&launched, 6 + len(focusedTools)}} {
 		listed := names(c.s)
 		if len(listed) != c.want {
 			t.Errorf("listed %d tools, want %d: %v", len(listed), c.want, listed)
@@ -138,6 +138,7 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		"campaign_result":      true,
 		"campaign_start":       false,
 		"campaign_submit":      false,
+		"campaign_friction":    false,
 		"campaign_sweep":       false,
 		"campaign_finish":      false,
 		"read_hashlines":       true,

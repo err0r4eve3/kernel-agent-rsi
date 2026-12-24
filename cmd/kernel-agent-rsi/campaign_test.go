@@ -320,7 +320,7 @@ func TestEvaluationSurvivesTheAgentSession(t *testing.T) {
 	for _, d := range listed.Tools {
 		names = append(names, d.Name)
 	}
-	if len(names) != 10 || names[0] != "campaign_start" || strings.Contains(strings.Join(names, " "), "screen") {
+	if len(names) != 11 || names[0] != "campaign_start" || strings.Contains(strings.Join(names, " "), "screen") {
 		t.Fatalf("default tools: %v", names)
 	}
 	if msg := c.call("screen", map[string]any{"candidate_path": cand}, nil); !strings.Contains(msg, "campaign_submit") {

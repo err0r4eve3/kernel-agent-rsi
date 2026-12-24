@@ -119,6 +119,28 @@ func TestRedact(t *testing.T) {
 	}
 }
 
+func TestRedactNamesInCommandsAndJSON(t *testing.T) {
+	win := `C:\` + `Users\alice\`
+	for in, want := range map[string]string{
+		"ssh gpubox refused":                   "ssh <host> refused",
+		"ssh -p 22 gpubox":                     "ssh -p 22 <host>",
+		"copied to gpubox:/data/x/k.cu":        "copied to <host>:<path>/k.cu",
+		"login root@gpubox failed":             "login <email> failed",
+		`{"token":"abc123","n":1}`:             `{"token=<redacted>,"n":1}`,
+		"run --password hunter2 --n 3":         "run --password <redacted> --n 3",
+		"HF_TOKEN=abc123":                      "HF_TOKEN=<redacted>",
+		"open " + win + "k.cu":                 "open <path>/k.cu",
+		"open " + win + "proj":                 "open <path>",
+		"cd " + homeDir + "/alice":             "cd <path>",
+		"cd /data":                             "cd <path>",
+		"60 GB/s at 3 tokens: 12, H1/split_kv": "60 GB/s at 3 tokens: 12, H1/split_kv",
+	} {
+		if got := Redact(in, nil); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestBuildDigestIncludesHardwareProfileAndHonorsRedactTerms(t *testing.T) {
 	q := Queue{Path: filepath.Join(t.TempDir(), "queue.json")}
 	digest, err := BuildDigest(DigestInput{

@@ -414,3 +414,25 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_campaign_submissions_state ON campaign_submissions(campaign_id, state, seq);
+
+-- Workflow problems of a campaign: tool errors and odd submissions seen by the engine, and causes the agent
+-- reports. campaign_id is empty when an error came before any campaign could be resolved, so it is no foreign key.
+CREATE TABLE IF NOT EXISTS campaign_frictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL CHECK (source IN ('engine', 'agent')),
+    kind TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    tool TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    about_id INTEGER REFERENCES campaign_frictions(id) ON DELETE SET NULL,
+    submissions_json TEXT NOT NULL DEFAULT '[]',
+    hits INTEGER NOT NULL DEFAULT 1 CHECK (hits >= 1),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+    resolution TEXT NOT NULL DEFAULT '',
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE (campaign_id, source, signature)
+) STRICT;

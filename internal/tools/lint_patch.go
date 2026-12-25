@@ -22,8 +22,8 @@ const (
 	DefaultMaxReplaceBytes = 6000
 )
 
-// DefaultProtectedPatterns mirror the relay guard rules so L1 lint_and_check_patch
-// enforces identical boundaries for every caller.
+// DefaultProtectedPatterns block edits to tolerances and other evaluator boundaries
+// for every caller of lint_and_check_patch.
 var DefaultProtectedPatterns = []string{
 	`(?i)\b(atol|rtol|tol|tolerance|tol_eps|eps_tol|err_eps|eps_err|max_abs_err|max_rel_err)\b`,
 	`(?i)(EventElapsedTime|EventRecord|EventSynchronize|clock_gettime|chrono::|gettimeofday|tv_n?sec|tv_usec|QueryPerformanceCounter|samples_us|median_us|pre_call_flushes|elapsed_ms)`,
@@ -227,7 +227,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 
 		// A repair edits the broken candidate, so try it first. The parent still accepts a model that
 		// resends its whole change.
-		// Apply hashline_edits -> edits -> param_overrides (matching relay/guard.go).
+		// Apply hashline_edits -> edits -> param_overrides.
 		base, appliedOn := req.ParentSource, "parent"
 		repair := req.BrokenSource != "" && req.BrokenSource != req.ParentSource
 		if repair {

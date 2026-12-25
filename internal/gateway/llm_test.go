@@ -238,9 +238,7 @@ func TestGatewayLowerTriangularImports(t *testing.T) {
 	imports := string(out)
 	for _, forbidden := range []string{
 		"internal/tools",
-		"internal/orchestrate",
 		"internal/search",
-		"internal/relay",
 		"internal/mcp",
 		"/cmd/",
 	} {

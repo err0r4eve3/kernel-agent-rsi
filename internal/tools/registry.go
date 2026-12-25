@@ -3,7 +3,7 @@
 //
 // Lower-triangular rule: internal/tools may only import stdlib and L0 packages
 // (verify, patch, codeslice, memory, kb, store). Never import gateway, orchestrate,
-// search, relay, mcp, or cmd.
+// search, mcp, or cmd.
 package tools
 
 import (

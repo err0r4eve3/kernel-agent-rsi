@@ -398,7 +398,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 
 		reg.Register(ToolDef{
 			Name:        "hw_get",
-			Description: "Look up hardware fingerprint profiles (public seed + local .karsi-memory/hardware/) and compact verified summary.",
+			Description: "Look up hardware fingerprint profiles (public seed + local .karsi/memory/hardware/) and compact verified summary.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

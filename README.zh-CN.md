@@ -16,14 +16,14 @@ kernel-agent-rsi campaign run --agent codex --workspace ./work   # 也可传 --a
 ```mermaid
 flowchart TB
   A["外部编码代理: Codex, Claude Code, Antigravity, Gemini CLI, 自定义代理"]
-  subgraph GO["Go 控制面 (CGO_ENABLED=0: kernel-agent-rsi, karsi-ctl, karsi-relay, karsi-rsi)"]
+  subgraph GO["Go 控制面 (CGO_ENABLED=0: kernel-agent-rsi)"]
     MCP["stdio MCP 服务与 CLI (internal/mcp, internal/tools)"]
     C["战役与进化搜索引擎 (internal/search, internal/campaign, internal/evo)"]
     F["分级漏斗 (internal/funnel): T0 词法与 ISA 门禁 -> T1 缓存与早停 -> T2 隔离 ABBA/BAAB"]
     Q["GPU 队列, PGID 进程组隔离与统一探针 (internal/queue, internal/scheduler, internal/proc, internal/probe)"]
     AD["进程隔离适配器与 Profiler (internal/adapter, internal/profiler)"]
     M["三层可溯源记忆, 硬件指纹库与 SQLite (internal/memory, hardware/profiles, internal/store)"]
-    GW["LLM 网关, 外网顾问中继与 RSI 双循环 (internal/gateway, internal/relay, internal/rsi, internal/datarsi)"]
+    GW["LLM 网关与 RSI 双循环 (internal/gateway, internal/rsi, internal/datarsi)"]
   end
 
   subgraph RS["Rust 确定性核心 (karsi-verify, karsi-ipc/v1 JSON-lines)"]
@@ -51,7 +51,7 @@ flowchart TB
 git clone https://github.com/err0r4eve3/kernel-agent-rsi
 cd kernel-agent-rsi
 
-# 构建 Rust 确定性核 (target/release/karsi-verify) 与 4 个零 CGO Go 二进制 (bin/*)
+# 构建 Rust 确定性核 (target/release/karsi-verify) 与零 CGO Go 二进制 (bin/kernel-agent-rsi)
 make build
 
 # 运行全量 Rust + Go 单测、黄金向量、IPC 故障注入与 PGID 进程组回收测试
@@ -69,7 +69,7 @@ make install ADAPTER_SPEC=examples/c_cpu_adapter/adapter-spec.json
 
 ### 从离线安装包安装
 
-GitHub Release 预编译包（`linux-amd64` 与 `linux-arm64` musl 静态链接、`darwin-arm64`）包含全部 5 个二进制，以及 `kb/`、`hardware/`、`docs/`、`templates/`、`skills/kernel-agent-rsi/`、`examples/`、`install.sh`、`CODEX-START.md`、`MANIFEST.json` 与 `SHA256SUMS`：
+GitHub Release 预编译包（`linux-amd64` 与 `linux-arm64` musl 静态链接、`darwin-arm64`）包含两个二进制，以及 `kb/`、`hardware/`、`docs/`、`templates/`、`skills/kernel-agent-rsi/`、`examples/`、`install.sh`、`CODEX-START.md`、`MANIFEST.json` 与 `SHA256SUMS`：
 
 ```bash
 tar -xzf kernel-agent-rsi-<version>-linux-amd64.tar.gz
@@ -89,8 +89,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 |---|---|---|
 | 用 Codex、Claude Code、Antigravity 或 Gemini CLI 交互或无人值守写内核 | 路径 1：外部编码代理（MCP + Skill） | `install.sh` / `make install`、`campaign start`、`campaign run` |
 | 接入自有 CUDA、ROCm/HIP、沐曦 MACA、Triton 或 C 算子评测工程 | 路径 2：自定义评测适配器 | `--adapter-spec adapter-spec.json` |
-| 内网自部署 OpenAI 兼容模型直跑，或经人工脱敏桥接外网强模型 | 路径 3：内置搜索与顾问中继 | `kernel-agent-rsi optimize`、`karsi-relay` |
-| 实时监控战役进度、查看四维归因瀑布，或离线沉淀经验与规则 | 路径 4：运维看板与离线 RSI 演进 | `karsi-ctl`、`karsi-rsi` |
+| 实时监控战役进度、查看四维归因瀑布，或离线沉淀经验与规则 | 路径 3：运维看板与离线 RSI 演进 | `top`、`explain`、`gateway serve`、`rsi` |
 
 ### 路径 1：接入外部编码代理（MCP + Skill / CLI）
 
@@ -144,7 +143,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
   kernel-agent-rsi campaign run --agent claude --model claude-sonnet-4-6 --workspace ./work
   kernel-agent-rsi campaign run --agent custom --workspace ./work -- my-agent --mcp {mcp_config} {prompt}
   ```
-  每轮会话日志与 token 统计保存在 `.karsi-campaigns/<战役 ID>/sessions/`。
+  每轮会话日志与 token 统计保存在 `.karsi/<战役 ID>/sessions/`。
 
 - **纯命令行模式（无 MCP 客户端时）**：
   ```bash
@@ -193,75 +192,40 @@ cd kernel-agent-rsi-<version>-linux-amd64
 | [examples/maca_adapter/](examples/maca_adapter/README.md) | 沐曦 MACA (`mxcc`) | `mx-smi`、`mcprofiler`、`bwrap` 沙箱、`remote-ssh-worker.sh`、Day-0 微基准探针、Wave64 `KP11–KP14`/`KP22–KP25` |
 | [examples/flashinfer_trace_adapter/](examples/flashinfer_trace_adapter/) | PyTorch / Triton / FlashInfer | `lint-policy.triton.json`（`KP18–KP21`、`KP27`），非连续 stride / 高 logit / 双跑确定性运行时检查 |
 | [examples/adapters/](examples/adapters/README.md) | Triton、KernelBench、FlashInfer | 声明式外部评测桥接模板（`triton-bridge.json`、`kernelbench-bridge.json`、`flashinfer-bridge.json`） |
-| [examples/flash_mla_playbook/](examples/flash_mla_playbook/README.md) | FlashMLA / DSA 稀疏注意力 | 自部署模型搜索配置、注意力 Roofline 负载、参数扫掠与 `dispatch_router.h` 生成 |
+| [examples/flash_mla_playbook/](examples/flash_mla_playbook/README.md) | FlashMLA / DSA 稀疏注意力 | 战役配置、注意力 Roofline 负载、参数扫掠与 `dispatch_router.h` 生成 |
 | [examples/profilers/](examples/profilers/README.md) | `ncu`、`nsys`、`mcprofiler`、`rocprofv3`、`custom` | 外部 `--arch-spec` 注入、三限占用率与单波诊断、stall 瓶颈到优化动作路由、`--parse-file` 离线解析 |
 | [hardware/](hardware/README.md) | 双指纹硬件知识库 | `hw probe\|import\|record\|show\|export`，分离 `hardware` 拓扑事实与 `toolchain` 驱动/编译器时效 |
 
-### 路径 3：内置自主搜索与内网脱敏顾问中继
-
-环境内未部署外部编码代理时，可直接用 `optimize` 对接自部署 OpenAI 兼容端点（vLLM、SGLang、LiteLLM）或自定义命令提案器：
+### 路径 3：实时监控看板、因果归因与离线 RSI 演进
 
 ```bash
-# 启用 GPU 工具微循环（quick_eval / profile_kernel / submit_candidate）运行自主搜索
-./bin/kernel-agent-rsi optimize \
-  --config examples/flash_mla_playbook/optimize-config.slow-llm.json \
-  --proposer openai \
-  --llm-base-url http://127.0.0.1:8000/v1 \
-  --llm-model glm-5.3 \
-  --allow-no-api-key \
-  --use-tool-loop \
-  --stream --disable-thinking-on-repair --enable-crossover --devices 0
-
-# 零 LLM 硬件静态剪枝多保真参数自动调优
-./bin/kernel-agent-rsi autotune --template kernel.cu.tmpl --tune-space space.json --control parent.cu --cases 1,2 --adapter-spec adapter-spec.json
-```
-
-在**无外网隔离容器**中，若内网只有中小规模自部署模型，`karsi-relay` 可把战役状态压缩成 `<= 6 KB` 的脱敏咨询包（自动打码路径、IP、主机名与密钥），经人工粘贴给外网强模型后，把回复解析为带编辑护栏的假设卡队列驱动内网模型执行（详见 [docs/relay.md](docs/relay.md)）：
-
-```bash
-# 1. 启动本地中继网页控制台 (http://127.0.0.1:8765)，复制脱敏咨询包并粘贴外网回复入队
-./bin/karsi-relay serve --queue relay/queue.json --config optimize-config.json --summary out/optimize-summary.json
-
-# 2. 以 karsi-relay 作为带编辑护栏的 proposer 驱动内网模型逐卡实验
-KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-config.json \
-  --proposer cmd --proposer-cmd '["./bin/karsi-relay","propose","--queue","relay/queue.json",
-    "--inner","openai","--base-url","http://127.0.0.1:8000/v1","--model","glm-5.3","--allow-no-api-key",
-    "--log","relay/guard.jsonl"]'
-```
-
-### 路径 4：实时监控看板、因果归因与离线 RSI 演进
-
-```bash
-# 终端实时监控面板（聚合 SQLite 战役库、运行摘要、评测队列与中继护栏日志）
-./bin/karsi-ctl watch --summary out/optimize-summary.json --queue .karsi-queue --guard-log relay/guard.jsonl
+# 终端实时看板（读战役账本）
+./bin/kernel-agent-rsi top --db .karsi/campaigns.db --live
 
 # 渲染四维白盒归因瀑布（意图三元组、静态 ISA/资源差分、SOL 四分桶耗时与 hunk dropout 定价）
-./bin/karsi-ctl explain --run-dir out/
+./bin/kernel-agent-rsi explain --run-dir out/
 
 # 启动本地凭据注入出站网关（沙箱进程只拿占位 token，网关在边界注入真实密钥）
-./bin/karsi-ctl gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
+./bin/kernel-agent-rsi gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
 
-# 导入战役结果至 SQLite Data RSI，审计战役轨迹框架瓶颈，提炼 ACE 经验条目并运行四阶段演进流水线
-./bin/karsi-rsi audit-trajectory --db .karsi-campaigns --format md
-./bin/karsi-rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi-memory --summaries out/optimize-summary.json
-./bin/karsi-rsi curate --db karsi.db --campaign mla-r1
-./bin/karsi-rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
-./bin/karsi-rsi flywheel --db karsi.db --campaign mla-r1 --arch sm_89 --state-dir .karsi-rsi-state --out-dir out/rsi-flywheel
+# 只读审计战役轨迹，导入 SQLite Data RSI，提炼 ACE 经验条目并运行四阶段演进流水线
+./bin/kernel-agent-rsi rsi audit-trajectory --db .karsi/campaigns.db --format md
+./bin/kernel-agent-rsi rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi/memory
+./bin/kernel-agent-rsi rsi curate --db karsi.db --campaign mla-r1
+./bin/kernel-agent-rsi rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
+./bin/kernel-agent-rsi rsi flywheel --db karsi.db --campaign mla-r1 --arch sm_89 --state-dir .karsi/rsi --out-dir out/rsi-flywheel
 ```
 
 ---
 
 ## 二进制、脚本与环境参考
 
-### 5 个二进制职责
+### 两个二进制的职责
 
 | 二进制 | 语言 | 职责 |
 |---|---|---|
-| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | 主控制面 CLI：`campaign`、`screen`、`replay`、`optimize`、`autotune`、`profile`、`diag`、`hw`、`kb`、`memory`、`brief`、`patch`、`probe`、`bench`、`queue`、`rsi`、`mcp` 及内置适配器 |
+| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | 主控制面 CLI：`campaign`、`top`、`explain`、`review`、`harness`、`gateway serve`、`doctor`、`init`、`gc`、`screen`、`replay`、`autotune`、`profile`、`diag`、`hw`、`kb`、`memory`、`brief`、`patch`、`probe`、`bench`、`queue`、`rsi`、`mcp` 及内置适配器 |
 | `target/release/karsi-verify`（安装包内位于 `bin/karsi-verify`） | Rust | 单真值确定性核心（`karsi-ipc/v1`）：7 态判决、FWER、Variant Zoo、有符号与径向 ULP 偏置、Roofline、UQ 原语、词法 Linter（`KP01–KP28`、`ML01–ML10`、`LL01–LL05`）、密钥脱敏、`leak-check` |
-| `bin/karsi-ctl` | Go (`CGO_ENABLED=0`) | SQLite 战役治理（`init`、`seal`、`verify`、`headroom`）、宣称/停机 `review`、`watch` 实时看板、`explain` 归因瀑布、`harness` 校验、`task` 生命周期与 `gateway serve` |
-| `bin/karsi-relay` | Go (`CGO_ENABLED=0`) | 隔离网人工顾问中继（`serve`、`digest`、`ingest`、`queue`、`skip`、`sync`、`export --format aka`）与弱模型编辑护栏 `propose` |
-| `bin/karsi-rsi` | Go (`CGO_ENABLED=0`) | SQLite 数据与 Harness 双循环 RSI（`ingest`、`curate`、`active-context`、`transfer`、`rubrics`、`audit-trajectory`、`distill`、`audit`、`export`、`regrade-rebuild`、`evolve-rules`、`evolve-harness`、`flywheel`、`rollback`） |
 
 ### 仓库脚本与 Makefile 目标
 
@@ -269,25 +233,22 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 
 | 脚本 / 目标 | 作用 |
 |---|---|
-| `scripts/install_codex_bundle.sh`（`make install`，离线包内为 `./install.sh`） | 安装 5 个二进制、`kb/`、`hardware/`、`docs/`、`templates/`、`examples/`、`skills/kernel-agent-rsi/` 并注册 MCP 服务（支持 `codex`、`claude`、`antigravity`、`gemini`、`other` 与 `--mcp-config`），安装后自动执行离线 `selftest` 与 `kb`/`hw` 发现校验 |
+| `scripts/install_codex_bundle.sh`（`make install`，离线包内为 `./install.sh`） | 安装两个二进制、`kb/`、`hardware/`、`docs/`、`templates/`、`examples/`、`skills/kernel-agent-rsi/` 并注册 MCP 服务（支持 `codex`、`claude`、`antigravity`、`gemini`、`other` 与 `--mcp-config`），安装后自动执行离线 `selftest` 与 `kb`/`hw` 发现校验 |
 | `scripts/package_release.sh`（`make release-bundle`） | 生成 `dist/kernel-agent-rsi-<ver>-<target>.tar.gz`、`.sha256`、`MANIFEST.json` 与 `SHA256SUMS`；传 `--verify` 时在隔离临时目录跑完解压、dotfiles 软链接保护、源码目录直装、`selftest`、`kb`/`hw` 发现与 stdio MCP 冒烟测试 |
-| `scripts/arch_lint.sh`（包含在 `make check`） | 读取 [docs/arch-contract.json](docs/arch-contract.json) 执行 `A1–A7` 架构边界检查：L0→L4 下三角依赖、`internal/gateway` 唯一出站 HTTP、`internal/probe` 唯一硬件探针边界、`internal/proc` 唯一 PGID/子进程边界、零孤儿包与 `Makefile` CLI 构建覆盖（支持 `--selftest`） |
-| `scripts/real_boundary_audit.sh`（包含在 `make check`） | 执行 `C1–C6` 真边界接线审计：`examples/*/*.json` 相对路径存在性、示例 `.cu/.c/.py` 内核过 T0 `karsi-verify lint kernel`、核心验证与搜索 API 的非测试调用方、活跃 `specs/` 与 `go.mod` 一致性、`arch_lint.sh` 与 `OptimizeConfig` 字段消费检查（支持 `--selftest`） |
+| `scripts/arch_lint.sh`（包含在 `make check`） | 读取 [docs/arch-contract.json](docs/arch-contract.json) 执行 `A1–A8` 架构边界检查：L0→L4 下三角依赖、`internal/gateway` 唯一出站 HTTP、`internal/probe` 唯一硬件探针边界、`internal/proc` 唯一 PGID/子进程边界、零孤儿包与 `Makefile` CLI 构建覆盖（支持 `--selftest`） |
+| `scripts/real_boundary_audit.sh`（包含在 `make check`） | 执行 `C1–C15` 真边界接线审计：`examples/*/*.json` 相对路径存在性、示例 `.cu/.c/.py` 内核过 T0 `karsi-verify lint kernel`、核心验证与搜索 API 的非测试调用方、活跃 `specs/` 与 `go.mod` 一致性、`arch_lint.sh` 与 `OptimizeConfig` 字段消费检查（支持 `--selftest`） |
 
 ### 环境变量
 
 | 变量名 | 默认值 / 自动发现 | 作用 |
 |---|---|---|
-| `KARSI_CAMPAIGN_ROOT` | `.karsi-campaigns` | 战役账本、源码快照与 `sessions/` 会话日志根目录 |
+| `KARSI_ROOT` | `.karsi` | 运行时根目录：战役账本、源码快照、`sessions/` 日志、`memory/`、`queue/`、`rsi/` |
+| `KARSI_CAMPAIGN_ROOT` | （可选） | 与 `KARSI_ROOT` 相同，只在 `KARSI_ROOT` 未设置时生效 |
 | `KARSI_VERIFY_BIN` | 自动发现（`target/release/`、`bin/`、`PATH`） | 显式指定 `karsi-verify` Rust 二进制路径 |
 | `KARSI_KB_DIR` | 自动发现（`./kb`、`<安装目录>/kb`） | 只读硬件约束与 Kernel Zoo 参考卡目录 |
 | `KARSI_HARDWARE_DIR` | 自动发现（`./hardware/profiles`、`<安装目录>/hardware/profiles`） | 公开双指纹硬件档案目录（`karsi-hardware-profile/v1`） |
-| `KARSI_MEMORY_ROOT` | `.karsi-memory` | `optimize` 默认三层可溯源记忆根目录 |
-| `KARSI_DB_PATH` | （可选） | `optimize` 长程经验库与调度记录 SQLite 路径 |
-| `KARSI_RSI_STATE_DIR` | `.karsi-rsi-state` | 晋级 `verifier_rules.json` 与 Harness RSI 状态及回滚备份目录 |
 | `KARSI_GPU_LOCK_DIR` | `/tmp/karsi-gpu-locks-<uid>` | 跨进程每卡 `flock` 互斥锁目录 |
 | `KARSI_ADAPTER_TIMEOUT_SEC` | 适配器 `timeout_sec` | 覆盖适配器单步子进程超时秒数 |
-| `KARSI_PROPOSER_TIMEOUT` | `30m` | `--proposer cmd` 外部提案进程超时时长（Go duration，如 `35m`） |
 | `KARSI_ENV_PASSTHROUGH` | 自动放行非密钥变量 | 逗号分隔的额外环境变量名，允许透传进隔离子进程 |
 
 ### 常用 CLI 命令速查
@@ -304,10 +265,11 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 ./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --record-file recording.jsonl
 ./bin/kernel-agent-rsi screen --control parent.cu --candidate cand.cu --cases 1,2,3 --adapter-spec examples/cuda_adapter/adapter-spec.json --promotion-rule guardrail --guardrail-pct 3
 ./bin/kernel-agent-rsi replay --recording recording.jsonl
-./bin/kernel-agent-rsi profile --backend ncu --parse-file testdata/profilers/ncu_raw.csv --arch-spec examples/profilers/arch_generic_gpu.json --memory-root .karsi-memory
+./bin/kernel-agent-rsi profile --backend ncu --parse-file testdata/profilers/ncu_raw.csv --arch-spec examples/profilers/arch_generic_gpu.json --memory-root .karsi/memory
 ./bin/kernel-agent-rsi probe --host --env --gpu nvidia-smi --device 0
 
 # 编译/资源/数值/IR 诊断、参数补丁与分派路由代码生成
+./bin/kernel-agent-rsi autotune --template kernel.cu.tmpl --tune-space space.json --control parent.cu --cases 1,2 --adapter-spec adapter-spec.json
 ./bin/kernel-agent-rsi diag compiler --file build.err
 ./bin/kernel-agent-rsi diag ptxas --file ptxas.log
 ./bin/kernel-agent-rsi diag resource-diff --control-log ctrl.log --candidate-log cand.log --arch-spec my-arch.json --threads 256
@@ -318,14 +280,14 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 ./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
 
 # 硬件指纹库、三层可溯源记忆与 $HOME 外沙箱 RSI 门禁
-./bin/kernel-agent-rsi hw probe --gpu auto --memory-root .karsi-memory
+./bin/kernel-agent-rsi hw probe --gpu auto --memory-root .karsi/memory
 ./bin/kernel-agent-rsi hw show --format summary
 ./bin/kernel-agent-rsi kb search --query "register spill occupancy"
-./bin/kernel-agent-rsi memory closed-index --root .karsi-memory --closed-only
-./bin/kernel-agent-rsi memory recall --root .karsi-memory --query "vec4"
-./bin/kernel-agent-rsi memory regrade --root .karsi-memory --oracle-version oracle-v2 --floor-pct 1.0
-./bin/kernel-agent-rsi memory export-rlvr --root .karsi-memory --file rlvr.jsonl --closed-only
-./bin/kernel-agent-rsi rsi enforcers --root .karsi-memory
+./bin/kernel-agent-rsi memory closed-index --root .karsi/memory --closed-only
+./bin/kernel-agent-rsi memory recall --root .karsi/memory --query "vec4"
+./bin/kernel-agent-rsi memory regrade --root .karsi/memory --oracle-version oracle-v2 --floor-pct 1.0
+./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl --closed-only
+./bin/kernel-agent-rsi rsi enforcers --root .karsi/memory
 ```
 
 ---
@@ -339,7 +301,7 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 - **封存战役账本（`internal/search`、`internal/campaign`）**：战役启动即锁定基线、适配器、评测脚本、case 与预算。评测脱离代理会话在后台执行；任何封存文件在评测前后哈希不一致都会将结果置为 `void`（不扣预算），最终提速只采信全新随机种子下的冠军复测成绩。
 - **分级反馈漏斗（`internal/funnel`）**：`T0` 词法预检（`KP01–KP28`）与静态 ISA/资源检查在碰 GPU 前拦截作弊与常见隐患（字符串内注释截断、反射、高层库转发 `KP21`、Wave64 32 位掩码隐患 `KP11–KP14`、Triton 32 位 `pid * stride` 溢出 `KP27`、未配对异步块屏障 `KP28`）；`T1` 复用基线缓存并用 `ShapeEarlyStopper` 快速淘汰慢候选；`T2` 执行全新进程隔离的 ABBA/BAAB 配对测时与同进程不计时 `post_bench_replay`。
 - **三层可溯源记忆与双指纹硬件库（`internal/memory`、`hardware/profiles/`）**：只追加的 L2 `episodes/`（JSONL + 快照 + SHA-256 + 复测翻盘 `supersedes` 修正记录）支撑经 `memlint` 校验的 L1 `notes/` 与受字节预算约束的 L0 `index.md`。硬件档案将 `hardware` 拓扑属性与 `toolchain` 驱动/编译器属性分开指纹化，升级编译器只把 `toolchain` 条目标为 `stale`。
-- **RSI 执行阶梯与 `$HOME` 外沙箱验证（`internal/rsi`、`internal/harness`）**：规则优先落在最强执行层（`guard > lint > gate > prose`）。离线 `dream` 与 `karsi-rsi` 先写入暂存区，在 **`$HOME` 之外的隔离沙箱**内跑完含 `no_memory` 对照臂的三臂验证后才允许晋级，并保留一键 `rollback` 备份。
+- **RSI 执行阶梯与 `$HOME` 外沙箱验证（`internal/rsi`、`internal/harness`）**：规则优先落在最强执行层（`guard > lint > gate > prose`）。离线 `rsi dream` 与 `rsi evolve-*` 先写入暂存区，在 **`$HOME` 之外的隔离沙箱**内跑完含 `no_memory` 对照臂的三臂验证后才允许晋级，并保留一键 `rollback` 备份。
 
 ## 脱敏实战基线
 
@@ -361,7 +323,6 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 
 - [Agent 战役协议（`start` / `next` / `submit` / `result` / `finish`）](docs/agent-protocol.md)
 - [离线安装包与编码代理接入指南](docs/codex-bundle.md)
-- [外网顾问中继与弱模型护栏（`karsi-relay`）](docs/relay.md)
 - [系统架构与判决数学](docs/architecture.md)
 - [机器可读分层架构契约（`L0`–`L4`）](docs/arch-contract.json)
 - [预算剪枝、早停与分派路由](docs/uq-pruning.md)

@@ -1,6 +1,6 @@
 ---
 name: karsi-trajectory-rsi
-description: Audit sealed campaign SQLite ledgers with `karsi-rsi audit-trajectory`, map agent trajectory bottlenecks to `L0->L4` framework fixes along `guard > lint > gate > prose`, and verify net framework gains via locked-budget R1 vs R2 campaigns. Use when evolving `kernel-agent-rsi` evaluator, linter, funnel, or search mechanics from historical agent trajectories. Do not use when acting as the inner kernel-writing agent inside an active campaign (use `kernel-agent-rsi` instead).
+description: Audit sealed campaign SQLite ledgers with `kernel-agent-rsi rsi audit-trajectory`, map agent trajectory bottlenecks to `L0->L4` framework fixes along `guard > lint > gate > prose`, and verify net framework gains via locked-budget R1 vs R2 campaigns. Use when evolving `kernel-agent-rsi` evaluator, linter, funnel, or search mechanics from historical agent trajectories. Do not use when acting as the inner kernel-writing agent inside an active campaign (use `kernel-agent-rsi` instead).
 ---
 
 # Trajectory-Driven Framework RSI
@@ -12,11 +12,11 @@ Evolve the `kernel-agent-rsi` engine from real campaign ledgers rather than gues
 Never mutate or run write-mode migrations against sealed baseline ledgers. `audit-trajectory` opens SQLite files via `store.OpenReadOnly` (`mode=ro`, `query_only=ON`) and accepts a single `.db`, comma-separated paths, or a directory tree:
 
 ```bash
-./bin/karsi-rsi audit-trajectory --db scratch/<round-dir>/campaigns --format md
-./bin/karsi-rsi audit-trajectory --db campaigns.db --campaign <id> --format json --out scratch/<date>-rsi/audit.json
+./bin/kernel-agent-rsi rsi audit-trajectory --db scratch/<round-dir>/campaigns --format md
+./bin/kernel-agent-rsi rsi audit-trajectory --db campaigns.db --campaign <id> --format json --out scratch/<date>-rsi/audit.json
 ```
 
-Combine with `karsi-rsi rubrics --db campaigns.db --campaign <id>` when inspecting agent operational habits (such as repeated failed repairs on the same `(parent_sha, family)` or missing stage ablations).
+Combine with `kernel-agent-rsi rsi rubrics --db campaigns.db --campaign <id>` when inspecting agent operational habits (such as repeated failed repairs on the same `(parent_sha, family)` or missing stage ablations).
 
 ## 2. Routing Signals to `L0->L4` Owners (`guard > lint > gate > prose`)
 

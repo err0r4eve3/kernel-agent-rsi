@@ -61,7 +61,7 @@ kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec
 用 kernel-agent-rsi skill 继续当前战役，直到预算用完，最后汇报 campaign_finish 给出的提速。
 ```
 
-让代理自己开始也可以，把基线路径、case 和预算写进这句话。战役数据在当前目录的 `.karsi-campaigns/`，用环境变量 `KARSI_CAMPAIGN_ROOT` 改位置。
+让代理自己开始也可以，把基线路径、case 和预算写进这句话。战役数据在当前目录的 `.karsi/`，用环境变量 `KARSI_ROOT` 改位置。
 
 ## 无人值守
 
@@ -69,7 +69,7 @@ kernel-agent-rsi campaign start --baseline kernel.cu --adapter-spec adapter-spec
 kernel-agent-rsi campaign run --agent codex --workspace ./work
 ```
 
-启动器拉起代理。会话结束、崩溃或断流后，它用新会话接着跑，预算累计计算；预算用完后复测冠军并输出报告。`--agent claude` 同理。其他代理用 `--agent custom -- <命令> {prompt} {mcp_config}`。每个会话的日志和 token 用量在 `.karsi-campaigns/<战役>/sessions/`。
+启动器拉起代理。会话结束、崩溃或断流后，它用新会话接着跑，预算累计计算；预算用完后复测冠军并输出报告。`--agent claude` 同理。其他代理用 `--agent custom -- <命令> {prompt} {mcp_config}`。每个会话的日志和 token 用量在 `.karsi/<战役>/sessions/`。
 
 Codex 只把 `HOME`、`PATH` 等少数环境变量传给 MCP 服务。安装脚本已在 `env_vars` 里放行常见的显卡、硬件库与工具链变量；你的工具链还需要别的变量时，把名字加进 `~/.codex/config.toml` 的这一项。`campaign run` 会自动放行全部非密钥变量。
 
@@ -93,7 +93,7 @@ stream_max_retries = 10
 request_max_retries = 6
 ```
 
-2026-12-23 用同类模型在 C 样例上各试 25 分钟：GLM-5.3 写出了结果正确的内核，没有提速；DeepSeek-Flash 没有写出候选。模型写不出候选时，改用单轮模式 `kernel-agent-rsi optimize --config <配置>`。
+2026-12-23 用同类模型在 C 样例上各试 25 分钟：GLM-5.3 写出了结果正确的内核，没有提速；DeepSeek-Flash 没有写出候选。模型写不出候选时，可以用 `kernel-agent-rsi campaign sweep` 只扫参数，这一步不调用模型。
 
 ## 常见问题
 
@@ -101,6 +101,5 @@ request_max_retries = 6
 - **为什么列表里没有 `screen`？** 默认只开放战役、知识库、硬件和 profile 工具，避免绕过账本。需要全部工具时，给 `mcp` 加 `--tools all`。
 - **成绩变成 `void`？** 评测期间有封存文件被改动，`reason` 会写出文件名。恢复原文件后重新提交，这次不扣预算。
 - **提示 `command not found`？** 执行 `export PATH="$HOME/.local/bin:$PATH"`。
-- **需要外网强模型帮忙规划？** 用随包的 `karsi-relay` 脱敏中继，见 `docs/relay.md`。
 
 安装包内容见 `MANIFEST.json`（含 `kb/` 与 `hardware/profiles/` 计数），文件校验和见 `SHA256SUMS`。

@@ -450,7 +450,7 @@ type EvidenceAttribution struct {
 	MeanParentDelta float64 `json:"mean_parent_delta_pct"`
 }
 
-// ExplainReport is the white-box causal waterfall view rendered by `karsi-ctl explain`.
+// ExplainReport is the white-box causal waterfall view rendered by `kernel-agent-rsi explain`.
 type ExplainReport struct {
 	RunDir           string                `json:"run_dir"`
 	Mode             string                `json:"mode,omitempty"`

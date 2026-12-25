@@ -18,7 +18,7 @@ Examples:
   --backend ncu \
   --parse-file testdata/profilers/ncu_raw.csv \
   --arch-spec examples/profilers/arch_generic_gpu.json \
-  --memory-root .karsi-memory
+  --memory-root .karsi/memory
 
 # Live capture on a CUDA host
 ./bin/kernel-agent-rsi profile \

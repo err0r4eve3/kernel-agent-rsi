@@ -27,7 +27,7 @@
 跨轮次（R1 对 R2）或跨方案对比一律放进同一会话跑四轮正反交替 ABBA，每次迭代前用至少两倍片上缓存大小的缓冲区清零冲刷 L2，以此抵消无锁频 GPU 的热漂移与顺序偏差。结果表固定报齐相对基线的几何平均加速比、相对最强零搜索基线（如 `torch.compile` 或公开前沿核）的净增益，以及最差单个形状的头对头比值。同时列明未缓存输入 Token、缓存命中率与 GPU 秒数，未获 `CONFIRMED` 的战役统一按 `1.000x` 回退基线计入总表。
 
 ### 轨迹对账与反汇编证伪
-战役结束后用只读 `karsi-rsi audit-trajectory`（`mode=ro, query_only=ON`）扫描账本，不以写模式碰封存库。对 agent 上报的 `campaign_friction`，先核对 SQLite `campaign_submissions` 原始入参和耗时（`trace_verified=true`），筛掉记混参数的乌龙报案。对微架构直觉（例如“二维多波每波管一行就没有同步”或“换单周期超越函数必提速”），必须拉出编译产物的寄存器数、共享内存字节与 `ds_*`/`s_barrier` 指令计数，再配合同场单变量消融实测证伪。
+战役结束后用只读 `kernel-agent-rsi rsi audit-trajectory`（`mode=ro, query_only=ON`）扫描账本，不以写模式碰封存库。对 agent 上报的 `campaign_friction`，先核对 SQLite `campaign_submissions` 原始入参和耗时（`trace_verified=true`），筛掉记混参数的乌龙报案。对微架构直觉（例如“二维多波每波管一行就没有同步”或“换单周期超越函数必提速”），必须拉出编译产物的寄存器数、共享内存字节与 `ds_*`/`s_barrier` 指令计数，再配合同场单变量消融实测证伪。
 
 ### 按确定性海拔下沉修复
 同一类摩擦或失误跨两场以上战役复发才立项改系统，并优先往高确定性层级落代码：

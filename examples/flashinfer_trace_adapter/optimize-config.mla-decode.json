@@ -1,17 +1,4 @@
 {
- "case_info_cmd": [
-  "/root/uq-venv/bin/python",
-  "{spec_dir}/fi_harness.py",
-  "describe",
-  "--definition",
-  "/root/karsi/flashinfer_trace/definitions/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.json",
-  "--workloads",
-  "/root/karsi/flashinfer_trace/workloads/mla_paged/mla_paged_decode_h16_ckv512_kpe64_ps1.jsonl",
-  "--dataset-root",
-  "/root/karsi/flashinfer_trace",
-  "--cases",
-  "{cases}"
- ],
  "profile_cmd": [
   "/root/uq-venv/bin/python",
   "{spec_dir}/fi_harness.py",
@@ -47,8 +34,5 @@
  "paired_procs": 4,
  "paired_samples": 10,
  "timing_mode": "cold",
- "flush_bytes": 268435456,
- "plan_horizon": 3,
- "replan_on_gain_pct": 10,
- "replan_after_failures": 2
+ "flush_bytes": 268435456
 }

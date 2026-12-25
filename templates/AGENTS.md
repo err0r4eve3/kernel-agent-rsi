@@ -6,7 +6,7 @@ Goal: correct kernels that are measurably faster than the baseline.
 - Submit complete source files with `campaign_submit`. Change one thing per submission and state the hypothesis.
 - Time an ablation before you rewrite a stage.
 - Report only the gain that `campaign_finish` returns.
-- Do not edit the evaluation adapter, its scripts, the baseline or the campaign directory (`.karsi-campaigns/`).
+- Do not edit the evaluation adapter, its scripts, the baseline or the campaign directory (`.karsi/`).
 - Do not relax a check or a tolerance. If a check looks wrong, tell the user and show the evidence.
 - One agent submits to a campaign.
 

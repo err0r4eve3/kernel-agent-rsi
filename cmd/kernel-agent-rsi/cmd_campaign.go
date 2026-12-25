@@ -249,7 +249,7 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&judge.adapterSpec, "adapter-spec", "", "adapter spec that compiles, checks and times a kernel")
 		fs.StringVar(&judge.adapterCmdJSON, "adapter-cmd", "", "JSON array of a custom adapter command, instead of --adapter-spec")
 		fs.StringVar(&judge.kbDir, "kb-dir", "", "read-only knowledge base directory")
-		fs.StringVar(&a.Config, "config", "", "evaluation config in the format of optimize --config")
+		fs.StringVar(&a.Config, "config", "", "evaluation config see examples/flash_mla_playbook/optimize-config.slow-llm.json")
 		fs.StringVar(&a.ArchSpec, "arch-spec", "", "hardware spec JSON")
 		fs.StringVar(&a.LintPolicy, "lint-policy", "", "lint policy JSON")
 		cases := fs.String("cases", "", "comma-separated case IDs (default: the config's cases)")

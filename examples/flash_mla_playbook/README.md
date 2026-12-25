@@ -1,6 +1,6 @@
 # DeepSeek Flash (FlashMLA / DSA) Slow-LLM Optimization Playbook
 
-This playbook configures `kernel-agent-rsi` so a **very slow self-hosted OpenAI-compatible LLM** (e.g. 5–15 tok/s behind vLLM/SGLang) gets maximum verified speedup per LLM call on FlashMLA / FlashAttention / DSA sparse attention kernels.
+This playbook runs a `kernel-agent-rsi` campaign with a coding agent backed by a **slow self-hosted LLM** on FlashMLA / FlashAttention / DSA sparse attention kernels.
 
 ## 0. Day-0 Preflight & Campaign Checklist (Lessons Learned)
 
@@ -26,37 +26,23 @@ Complete these checks before launching a long loop on C600/MACA or any target GP
 
 Use `regime` (`decode_memory`, `prefill_compute`, `launch_bound`), `headroom_us`, `wave_efficiency`, and `suggested_num_splits` to rank targets before burning GPU or LLM budget.
 
-## 2. Run Turnkey Slow-LLM Autonomous Loop
+## 2. Run a Campaign
 
 ```bash
-./bin/kernel-agent-rsi optimize \
+./bin/kernel-agent-rsi campaign start \
   --config examples/flash_mla_playbook/optimize-config.slow-llm.json \
-  --proposer openai \
-  --llm-base-url http://127.0.0.1:8000/v1 \
-  --llm-model your-self-hosted-model \
-  --allow-no-api-key \
-  --stream \
-  --chunk-timeout 180s \
-  --disable-thinking-on-repair \
-  --response-format-json \
-  --prefetch 1 \
-  --batch-size 2 \
-  --enable-crossover \
-  --devices 0 \
-  --arch-spec ~/local/my-arch-spec.json \
   --adapter-spec examples/maca_adapter/adapter-spec.json \
-  --memory-root .karsi-memory \
-  --kb-dir kb \
-  --enable-auto-router
+  --arch-spec ~/local/my-arch-spec.json \
+  --max-submissions 40
+
+# Zero-LLM parameter sweep over the #define knobs of parent_mla.cu
+./bin/kernel-agent-rsi campaign sweep --parent root --wait \
+  --params '{"KARSI_TILE_KV":["32","64","128"],"KARSI_BLOCK_THREADS":["128","256"],"KARSI_SPLIT_KV":["1","2","4","8"]}'
+
+# Your coding agent writes the structural candidates
+./bin/kernel-agent-rsi campaign run --agent codex --workspace ./work
 ```
 
-What this activates (v0.6–v0.9):
-- **APC prefix caching**: static KB/rules prefix in `system`, cache-stable `Parent Source` (outline-focused when large) placed *before* the dynamic brief; tracks `prefix_cache_hit_pct`.
-- **SSE sliding keepalive + adaptive thinking budget**: never drops slow multi-minute decodes; `--disable-thinking-on-repair` disables long reasoning traces on quick syntax/scale repair turns.
-- **Non-blind repair**: delivers `ErrorWindow` (line-numbered hunks of the broken candidate), deduplicated compiler resource diff (`diag resource-diff`), and numerical failure classification (`diag numerical`).
-- **Zero-LLM-turn local evolution**:
-  - **IDW surrogate autotune** (`sweep-spec.json`) with static `threads * regs` + `smem` hardware pruning and T1→Top-K T2 promotion (no duplicate T2 re-run).
-  - **Orthogonal diff crossover (`A ⊕ B`)**: automatically recombines non-overlapping winning edits from distinct mechanism families without calling the LLM.
-  - **Multi-GPU device pool (`--devices 0,1`)**: runs grid/random T1 sweeps in parallel with strict 1-process-per-GPU isolation.
-- **Per-case specialist portfolio + C11/C++17 router**: banks mixed-effects decode/prefill winners separately and emits `dispatch_router.h` (`karsi_select_variant` + `karsi_select_variant_name`).
-- **Autonomous RSI loop**: periodically runs `dream -> gate (outside $HOME) -> apply` on L1 notes.
+`sweep-spec.json` is a `--tune-space` example for `kernel-agent-rsi autotune`; rename its keys to the parameters of your template.
+
+Set the timeouts and context window for a slow self-hosted model as described in [docs/codex-bundle.md](../../docs/codex-bundle.md).

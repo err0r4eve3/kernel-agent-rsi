@@ -195,7 +195,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Parameters: object(map[string]any{
 			"baseline":         str("Path of the kernel source to beat (default: control_path of the config)."),
 			"adapter_spec":     str("Path of the adapter spec that compiles, checks and times a kernel. Omit it when the server already has one."),
-			"config":           str("Optional evaluation config, in the format of optimize --config."),
+			"config":           str("Optional evaluation config, see examples/flash_mla_playbook/optimize-config.slow-llm.json."),
 			"cases":            ints("Case IDs to optimize (default: the config's cases)."),
 			"arch_spec":        str("Optional hardware spec JSON path."),
 			"lint_policy":      str("Optional lint policy JSON path."),

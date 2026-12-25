@@ -45,7 +45,7 @@ Profile in two stages: first inspect the `mcTracer` timeline to separate host la
   --backend mcprofiler \
   --parse-file ./path/to/mcprofiler_output \
   --arch-spec ~/local/my-arch-spec.json \
-  --memory-root .karsi-memory
+  --memory-root .karsi/memory
 ```
 
 ## 6. Optional Warm Graph Replay (`launch_bound` Only)

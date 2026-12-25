@@ -19,7 +19,7 @@ L4: cmd/kernel-agent-rsi
 | 领域 | 规范包 | 职责与约束 |
 |---|---|---|
 | 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL`、跨进程槽位 `flock`（`LockSlot`）与输出采集（`RunIsolated` / `KillGroup`） |
-| 持久化存储 | `internal/store` | 统一 SQLite Schema 11（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
+| 持久化存储 | `internal/store` | 统一 SQLite Schema 12（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
 | 探针与遥测 | `internal/probe` | 统一 `Probe` / `Report` / `Registry`；收编 Host、GPU（`nvidia-smi`/`rocm-smi`/`mx-smi`）、Profiler、Endpoint 与 Liveness 探活 |
 | 工具面 | `internal/tools` | 统一 `NewBuiltinRegistry` 与 `RegisterCampaignTools`，供 `internal/mcp` 与 CLI 共用 |
 | LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口（供离线 `rsi distill` 与 `gateway serve` 凭证代填网关使用） |
@@ -68,20 +68,19 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 
 ## 机械门禁
 
-- `./scripts/arch_lint.sh`（A1–A7）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
-- `./scripts/real_boundary_audit.sh`（C1–C7）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
+- `./scripts/arch_lint.sh`（A1–A8）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
+- `./scripts/real_boundary_audit.sh`（C1–C15）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 
 ## Run Lifecycle & Process Environment
 
 - **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. Setup faults (a missing program, a bad spec, an unusable lock directory) stop the run at once. For the others the run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops. A stopped run stays resumable.
-- **LLM outages**: five consecutive failed calls of the LLM that writes candidates stop the run. A failing planner does not; direct executor steps replace the plan. A complete reply without a usable proposal does not count as an outage (`karsi-propose/v1` commands report it with exit status 65).
-- **Resume (`--state-file`)**: the file is bound to the control source by hash. A run refuses to resume when a source file that it could build on cannot be read, and leaves the state file unchanged. A candidate whose source file was edited after the measurement is dropped.
+- **Resume (`state.json` in the campaign directory)**: the file is bound to the control source by hash. A run refuses to resume when a source file that it could build on cannot be read, and leaves the state file unchanged. A candidate whose source file was edited after the measurement is dropped.
 - **Child processes**: every step runs in its own process group, which is killed when the step exits, times out, or loses its parent.
 
 | Variable | Effect |
 |---|---|
 | `KARSI_ENV_PASSTHROUGH` | Comma-separated names of credential-like variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, ...) that child processes may inherit. Evaluated kernels can read them. |
-| `KARSI_JOB_ENV_PASSTHROUGH` | The same for local queue jobs, one level deep: a queued `optimize` gets its LLM key and still hides it from evaluated kernels. Set it for the process that starts the jobs. `job.log` names the withheld variables. |
+| `KARSI_JOB_ENV_PASSTHROUGH` | The same for local queue jobs, one level deep: a queued job gets its LLM key and still hides it from evaluated kernels. Set it for the process that starts the jobs. `job.log` names the withheld variables. |
 | `KARSI_WORKER` | ID of the parallel agent that runs this command. `campaign run --workers N` sets it, so that each agent is credited only for what it read. |
 | `KARSI_GPU_LOCK_DIR` | Directory of the per-device lock files. Default: `/tmp/karsi-gpu-locks-<uid>`. All runs that share a GPU must use the same directory. |

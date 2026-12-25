@@ -8,11 +8,11 @@
 
 | 状态 | 类别 | 具体内容 |
 | --- | --- | --- |
-| **已固化在代码**（v0.1–v0.9 + `karsi-relay`） | 隔离评测与判决 | 独立进程 ABBA/BAAB 配对、7 态判决引擎、FWER Bonferroni 缩放、A/A 漂移检查、物理字节下限 `SUSPICIOUS_TOO_FAST` |
+| **已固化在代码** | 隔离评测与判决 | 独立进程 ABBA/BAAB 配对、7 态判决引擎、FWER Bonferroni 缩放、A/A 漂移检查、物理字节下限 `SUSPICIOUS_TOO_FAST` |
 | **已固化在代码** | 防静默空操作与签名 | 缺失原生签名强制 `CHECK_MEASUREMENT`、冷态无真实冲刷证据禁自填 `pre_call_flushes`、物理卡占用前后采样 |
 | **已固化在代码** | Profiler 与诊断 | `ncu`/`nsys`/`mcprofiler`/`rocprofv3` 统一 `karsi-profile/v1`、三限驻留与单波判据、`mcprofiler` 固定窗口警示、7 类数值错误归因、`diag resource-diff` |
 | **已固化在代码** | 64-lane 与 FlashMLA | `KP11–KP14` warp64/barrier/expf lint、FP8 NoPE + BF16 RoPE + Split-KV Roofline、C11/C++17 `dispatch_router.h` |
-| **已固化在代码** | 慢模型闭环与护栏 | APC 前缀缓存、SSE 保活、修复轮关闭思考、IDW 代理调参、零 LLM 正交交叉、`karsi-relay` 外网顾问中继与编辑护栏 |
+| **已固化在代码** | 零 LLM 参数扫描 | `campaign sweep` 的单旋钮坐标扰动、`autotune` 的 IDW 代理调参与静态资源剪枝 |
 | **已固化在代码** | 记忆与查重 | 三层溯源记忆（L2/L1/L0）、`memory closed-index`（`INCONCLUSIVE` 不关机制）、`memory mixed-effects`、`screen --compile-only` |
 | **本次融入**（KB / Playbook / Skill / 模板） | 硬件机理与诊断 | 四段物理天花板拆解、LDS 驻留红线、R=2 同缓冲复算、Direct Fragment Load、Branchless Clamp + Mask、Grid 快轴对齐 L2、Cold-Call 页循环、MIR canonical no-op 门禁 |
 | **本次融入** | 实验与运维纪律 | Day-0 3 锚点代理校准、单源码扫描器 + 先消融算上界、叠加版对固定基线直测、`cand_err/ctrl_err` 误差倍率、禁双假设打包、`<2%` 直接 ≥8 对、快慢双峰分层、断线重连与口令同步 |
@@ -98,4 +98,3 @@
 
 - [评测器加固与 7 次真实收紧事件](evaluator-hardening.md)
 - [FlashMLA / DSA 慢模型 Playbook](../examples/flash_mla_playbook/README.md)
-- [外网顾问中继与弱模型护栏](relay.md)

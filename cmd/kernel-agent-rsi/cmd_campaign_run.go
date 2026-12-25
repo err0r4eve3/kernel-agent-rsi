@@ -34,10 +34,12 @@ type agentLauncher struct {
 	allowShell bool     // keep Bash/Glob/Grep built-in tools enabled on claude (default false for slim context)
 	extra      []string // custom: the whole command. codex and claude: arguments added before the prompt
 
-	sessionLimit time.Duration
-	retryDelay   time.Duration
-	maxSessions  int // sessions of this launch; 0 means no limit
-	maxIdle      int // stop after this many sessions in a row without a submission
+	sessionLimit      time.Duration
+	retryDelay        time.Duration
+	maxSessions       int // sessions of this launch; 0 means no limit
+	maxIdle           int // stop after this many sessions in a row without a submission
+	maxThinkingTokens int // injected as MAX_THINKING_TOKENS for claude when unset (0 disables)
+	maxOutputTokens   int // injected as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude when unset (0 disables)
 
 	snapshot string // optional compact turn-1 snapshot rendered right before launching a session
 }
@@ -85,7 +87,7 @@ func buildSessionSnapshot(workspace string, st search.CampaignNextView, stagedPa
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
 	if stagedPath != "" {
 		rel := filepath.Base(stagedPath)
-		fmt.Fprintf(&sb, "- Editable workspace file: ./%s (submit this path with parent=%q)\n", rel, st.Parent.ID)
+		fmt.Fprintf(&sb, "- Ready-to-edit file ./%s is already synced to parent %s: apply surgical Edit hunks directly (avoid full-file Write and skip startup Read / campaign_next / workloads.json reads; runtime int tensors like seqlens have no static values in workloads.json). Submit this path with parent=%q.\n", rel, st.Parent.ID, st.Parent.ID)
 	} else {
 		fmt.Fprintf(&sb, "- Current parent: %s (source_path=%s, gain=%.1f%%)\n", st.Parent.ID, st.Parent.SourcePath, st.Parent.GainPct)
 	}
@@ -239,7 +241,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. Edit the pre-staged kernel file in the working directory and evaluate candidates via campaign_submit(purpose=\"quick\", auto_promote=true, wait_seconds=90). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current best parent; apply surgical Edit hunks (avoid full-file Write) and keep internal reasoning concise (<1500 tokens). Evaluate candidates via campaign_submit(purpose=\"quick\", auto_promote=true, wait_seconds=90) and read inline case_us and next_state. Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -310,6 +312,9 @@ func (l *agentLauncher) run(ctx context.Context) error {
 			fmt.Fprintf(os.Stderr, "session limit reached after %d sessions\n", n)
 			return nil
 		}
+		if n > 0 || first > 1 {
+			staged = syncWorkspaceParent(l.workspace, staged, st.Parent.SourcePath)
+		}
 		l.snapshot = buildSessionSnapshot(l.workspace, st, staged)
 		command, err := l.command(mcpConfig)
 		if err != nil {
@@ -355,6 +360,20 @@ func (l *agentLauncher) run(ctx context.Context) error {
 	return nil
 }
 
+func (l *agentLauncher) sessionEnv() []string {
+	if l.agent != "claude" {
+		return nil
+	}
+	var env []string
+	if l.maxThinkingTokens > 0 && strings.TrimSpace(os.Getenv("MAX_THINKING_TOKENS")) == "" {
+		env = append(env, "MAX_THINKING_TOKENS="+strconv.Itoa(l.maxThinkingTokens))
+	}
+	if l.maxOutputTokens > 0 && strings.TrimSpace(os.Getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS")) == "" {
+		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(l.maxOutputTokens))
+	}
+	return env
+}
+
 func (l *agentLauncher) session(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord) error {
 	log, err := os.Create(rec.Log)
 	if err != nil {
@@ -363,6 +382,7 @@ func (l *agentLauncher) session(ctx context.Context, command []string, limit tim
 	defer log.Close()
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
+		Env:            l.sessionEnv(),
 		InheritSecrets: true, // the agent logs in to its own model
 		GuardOrphans:   true, Tee: log,
 	})
@@ -407,6 +427,29 @@ func prestageWorkspaceBaseline(workspace, sourcePath string) string {
 	return staged
 }
 
+func syncWorkspaceParent(workspace, staged, parentPath string) string {
+	if staged == "" || parentPath == "" {
+		return staged
+	}
+	parentBytes, err := os.ReadFile(parentPath)
+	if err != nil || len(parentBytes) == 0 {
+		return staged
+	}
+	curBytes, cerr := os.ReadFile(staged)
+	if cerr == nil && bytes.Equal(curBytes, parentBytes) {
+		return staged
+	}
+	if cerr == nil && len(curBytes) > 0 {
+		ext := filepath.Ext(staged)
+		if ext == "" {
+			ext = ".py"
+		}
+		_ = os.WriteFile(filepath.Join(workspace, "kernel.prev_session"+ext), curBytes, 0o644)
+	}
+	_ = os.WriteFile(staged, parentBytes, 0o644)
+	return staged
+}
+
 func appendJSONLine(path string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -436,6 +479,8 @@ func cmdCampaignRun(args []string) error {
 	fs.DurationVar(&l.retryDelay, "retry-delay", 30*time.Second, "pause after a session without a submission; grows with each one")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")
 	fs.IntVar(&l.maxIdle, "max-idle-sessions", 3, "stop after this many sessions in a row without a submission")
+	fs.IntVar(&l.maxThinkingTokens, "max-thinking-tokens", 2048, "MAX_THINKING_TOKENS injected for claude sessions when unset (0 disables)")
+	fs.IntVar(&l.maxOutputTokens, "max-output-tokens", 16384, "CLAUDE_CODE_MAX_OUTPUT_TOKENS injected for claude sessions when unset (0 disables)")
 	_ = fs.Parse(args)
 	l.extra = fs.Args()
 	ctx, stop := interruptContext()

@@ -165,7 +165,11 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 
 	// Execute GPU screening under the device lock, bounded by the MCP tool wait budget so
 	// compile-heavy knob sweeps return verified partial winners cleanly before the 120s MCP timeout.
-	sweepDeadline := time.Now().Add(s.wait(a.WaitSeconds))
+	waitBudget := s.wait(a.WaitSeconds)
+	if a.WaitSeconds != nil && *a.WaitSeconds == 0 {
+		waitBudget = s.wait(nil)
+	}
+	sweepDeadline := time.Now().Add(waitBudget)
 	budgetReached := func() bool {
 		if reply.TrialsEvaluated > 0 && time.Now().After(sweepDeadline) {
 			reply.TimedOutPartial = true
@@ -307,6 +311,20 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		if rootCand := r.arch.byID["root"]; rootCand != nil && hasCompleteLatencies(rootCand.CaseLatenciesUs, cases) {
 			rootBase = copyCaseLatencies(rootCand.CaseLatenciesUs, cases)
 		}
+		// Pre-warm root/parent baselines BEFORE seed and knob01 trials in auto/knobs mode
+		// (never override cached paired-T2 baselines in synthesize mode!).
+		if mode != "synthesize" {
+			if prefRoute, hasPref := r.preferredMeasureRoute(); hasPref {
+				rootBase = r.baselineFor(lctx, prefRoute, cases)
+				if parentID != "root" && len(rootBase) > 0 {
+					_, parentBase = r.parentBaselineFor(lctx, prefRoute, parentID, parentSrc, cases)
+				}
+				if len(rootBase) > 0 {
+					activeRoute = prefRoute
+				}
+			}
+		}
+
 		// Reuse cached full-shape latencies for the starting source in synthesize mode; measure on GPU otherwise.
 		if mode == "synthesize" && strings.TrimSpace(a.Path) == "" {
 			if pCand := r.arch.byID[parentID]; pCand != nil && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 {
@@ -619,7 +637,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	if reply.TimedOutPartial {
 		partialPrefix = "Sweep reached wait_seconds budget and returned best verified partial result. "
 	}
-	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup > 1.003)
+	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup >= 1.015)
 	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
 		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
@@ -627,13 +645,22 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			fam = "bucket_router_synthesis"
 			hyp = fmt.Sprintf("Zero-LLM Python per-bucket static router over %v (%.3fx geomean)", reply.SelectedVariants, bestGeo)
 		}
+		var waitPtr *int
+		if a.WaitSeconds != nil && *a.WaitSeconds > 0 {
+			scoreWaitSec := max(30, int(time.Until(sweepDeadline)/time.Second))
+			if capSec := int(s.wait(nil) / time.Second); capSec > 0 && scoreWaitSec > capSec {
+				scoreWaitSec = capSec
+			}
+			waitPtr = &scoreWaitSec
+		}
 		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
-			Campaign:   o.ID,
-			Path:       bestPath,
-			Parent:     parentID,
-			Purpose:    campaign.PurposeScore,
-			Family:     fam,
-			Hypothesis: hyp,
+			Campaign:    o.ID,
+			Path:        bestPath,
+			Parent:      parentID,
+			Purpose:     campaign.PurposeScore,
+			Family:      fam,
+			Hypothesis:  hyp,
+			WaitSeconds: waitPtr,
 		}, reply.Synthesized)
 		if serr != nil {
 			return nil, serr
@@ -641,11 +668,19 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 		subRep := subRaw.(SubmissionReply)
 		reply.PromotedSubmission = &subRep
 		reply.Budget = subRep.Budget
-		reply.NextStep = partialPrefix + "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
+		if subRep.State == store.SubmissionDone {
+			var vr struct {
+				Verdict string `json:"verdict"`
+			}
+			_ = json.Unmarshal(subRep.Result, &vr)
+			reply.NextStep = partialPrefix + fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", subRep.ID, vr.Verdict)
+		} else {
+			reply.NextStep = partialPrefix + "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
+		}
 		return reply, nil
 	}
 	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && !shouldPromote {
-		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >0.3%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
+		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >1.5%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}
 

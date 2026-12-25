@@ -73,6 +73,25 @@ type openCampaign struct {
 	baseline string
 }
 
+func (o *openCampaign) archBestIsRoot(ctx context.Context) bool {
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return false
+	}
+	for _, sub := range subs {
+		if sub.Purpose != campaign.PurposeScore || sub.State != store.SubmissionDone {
+			continue
+		}
+		var res struct {
+			Accepted bool `json:"accepted"`
+		}
+		if json.Unmarshal([]byte(sub.ResultJSON), &res) == nil && res.Accepted {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *CampaignService) openDB() (*store.DB, error) {
 	return store.Open(filepath.Join(s.Root, "campaigns.db"))
 }
@@ -1110,6 +1129,9 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "The measurement was not conclusive. You may submit the same file once more, or go on with another change."
 	case s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER":
 		out.NextStep = "Correct and faster, but a quick result does not count. Submit the same file with purpose=score to make it the best candidate."
+		if o.archBestIsRoot(ctx) {
+			out.NextStep += " (No scored champion yet: promote with purpose=score now or pass auto_promote=true on quick so gains count.)"
+		}
 	case s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT"):
 		if mixedMsg := mixedEffectNextStep(s); mixedMsg != "" {
 			out.NextStep = mixedMsg
@@ -1740,6 +1762,7 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		return nil, fmt.Errorf("the campaign cannot be confirmed, because its judge changed: %w; restore the files, or pass abandon=true", err)
 	}
 	deadline := time.Now().Add(s.wait(a.WaitSeconds))
+	autoPromoteTried := false
 	autoSynthTried := false
 	for tried := ""; ; {
 		confirm, waiting, err := o.awaitConfirm(ctx, time.Until(deadline))
@@ -1755,6 +1778,12 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 				out.NextStep = "Submissions are still being evaluated. Call campaign_finish again, or pass stop=true to cancel them."
 			}
 			return out, err
+		}
+		if !autoPromoteTried {
+			autoPromoteTried = true
+			if s.tryPreFinishBestQuickPromote(ctx, o, a.WaitSeconds != nil, time.Until(deadline)) {
+				continue
+			}
 		}
 		if !autoSynthTried {
 			autoSynthTried = true

@@ -69,4 +69,39 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	if !strings.Contains(snap, "./kernel.py") || !strings.Contains(snap, "class Model") || strings.Contains(snap, "NOTES.md") {
 		t.Fatalf("unexpected Turn-1 snapshot:\n%s", snap)
 	}
+	if !strings.Contains(snap, "workloads.json") || !strings.Contains(snap, "surgical Edit") {
+		t.Fatalf("expected Turn-1 snapshot to guide surgical Edit & skip workloads.json:\n%s", snap)
+	}
+
+	// Verify claude session env defaults & caller override respect.
+	t.Setenv("MAX_THINKING_TOKENS", "")
+	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "")
+	l.maxThinkingTokens = 2048
+	l.maxOutputTokens = 16384
+	env := strings.Join(l.sessionEnv(), "\n")
+	if !strings.Contains(env, "MAX_THINKING_TOKENS=2048") || !strings.Contains(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384") {
+		t.Fatalf("expected default claude token caps in sessionEnv, got %q", env)
+	}
+	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096")
+	env2 := strings.Join(l.sessionEnv(), "\n")
+	if strings.Contains(env2, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384") {
+		t.Fatalf("expected caller CLAUDE_CODE_MAX_OUTPUT_TOKENS override to be respected, got %q", env2)
+	}
+
+	// Verify workspace parent resync on session resume preserves dirty draft in kernel.prev_session.py.
+	dirtyDraft := []byte("# rejected draft s0009\n")
+	championSrc := []byte("# champion s0007\n")
+	champFile := filepath.Join(ws, "s0007.py")
+	if err := os.WriteFile(staged, dirtyDraft, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(champFile, championSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncWorkspaceParent(ws, staged, champFile)
+	gotCur, _ := os.ReadFile(staged)
+	gotBak, _ := os.ReadFile(filepath.Join(ws, "kernel.prev_session.py"))
+	if string(gotCur) != string(championSrc) || string(gotBak) != string(dirtyDraft) {
+		t.Fatalf("syncWorkspaceParent mismatch: cur=%q bak=%q", gotCur, gotBak)
+	}
 }

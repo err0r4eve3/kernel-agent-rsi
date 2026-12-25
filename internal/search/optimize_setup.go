@@ -295,18 +295,54 @@ func (r *optimizeRun) rejectDraft(src string) map[string]any {
 }
 
 // measureDraft times a draft and compares it with the baseline and, when ctx names one, its parent.
+// Warm-first ordering measures uncached root/parent baselines before the candidate so cold GPU boost
+// ramp never penalizes a candidate against a hot parent, and canonical-equivalent parents return 1.0x.
 // The caller holds the GPU lock.
 func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []int) (map[string]any, error) {
+	equivKey := func(s string) string {
+		if strings.EqualFold(r.ext, ".py") {
+			return CanonicalPythonKernelEquivHash(s)
+		}
+		return CanonicalCodeHash(s)
+	}
+	prefRoute, hasPref := r.preferredMeasureRoute()
+	var rootBase map[int]float64
+	rootCached := false
+	if hasPref {
+		rootBase, rootCached = r.baselineForWithCacheHit(lctx, prefRoute, cases)
+	}
+	pInfo, hasParent := lctx.Value(quickEvalParentKey{}).(quickEvalParent)
+	sameAsParent := hasParent && pInfo.id != "" && pInfo.id != "root" && strings.TrimSpace(pInfo.src) != "" && equivKey(src) == equivKey(pInfo.src)
+	var parentID string
+	var parentBase map[int]float64
+	if hasPref && hasParent && !sameAsParent {
+		parentID, parentBase = r.parentBaselineFor(lctx, prefRoute, pInfo.id, pInfo.src, cases)
+	}
+
 	m, err := r.measureCases(lctx, p, cases)
 	if err != nil {
 		return nil, err
 	}
 	r.storeSourceTimings(src, m)
-	rootBase, rootCached := r.baselineForWithCacheHit(lctx, m.route, cases)
-	var parentID string
-	var parentBase map[int]float64
-	if pInfo, ok := lctx.Value(quickEvalParentKey{}).(quickEvalParent); ok {
-		parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
+	if !hasPref || m.route != prefRoute {
+		rootBase, rootCached = r.baselineForWithCacheHit(lctx, m.route, cases)
+		if hasParent && !sameAsParent {
+			parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
+		}
+	}
+	if sameAsParent {
+		parentID = pInfo.id
+		parentBase = make(map[int]float64, len(m.results))
+		for cid, mr := range m.results {
+			if !mr.Correct {
+				continue
+			}
+			if mr.GPUEventUs != nil && *mr.GPUEventUs > 0 {
+				parentBase[cid] = *mr.GPUEventUs
+			} else if mr.MedianUs != nil && *mr.MedianUs > 0 {
+				parentBase[cid] = *mr.MedianUs
+			}
+		}
 	}
 	rep := r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
 	if rootCached && m.route != routeResident && quickNeedsPairedRootRecheck(rep) {

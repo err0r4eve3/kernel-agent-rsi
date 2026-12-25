@@ -399,8 +399,30 @@ func layerRank(layer string) int {
 	}
 }
 
+func alreadySynthesizedChampion(subs []store.Submission, shapes ShapeTrajectoryAnalysis) bool {
+	if shapes.ChampionSubmissionID == "" || len(shapes.RegressedVsBaselineCases) > 0 {
+		return false
+	}
+	subByID := make(map[string]store.Submission, len(subs))
+	for _, s := range subs {
+		subByID[s.ID] = s
+	}
+	champ, ok := subByID[shapes.ChampionSubmissionID]
+	if !ok || champ.Family != "bucket_router_synthesis" {
+		return false
+	}
+	for _, gap := range shapes.LaggingVsArchive {
+		other, exists := subByID[gap.FasterSubmission]
+		if !exists || other.Seq >= champ.Seq {
+			return false
+		}
+	}
+	return true
+}
+
 func synthesizeFrameworkActions(
 	cid string,
+	subs []store.Submission,
 	t0 []T0RuleSignal,
 	gaps []QuickScoreGateGap,
 	funnel FunnelEfficiencyStats,
@@ -467,7 +489,7 @@ func synthesizeFrameworkActions(
 			EvidenceIDs: funnel.UnpromotedQuickWinners,
 		})
 	}
-	if shapes.TotalCases >= 2 && (shapes.SynthesisHeadroomPct >= synthesisHeadroomMinPct || (shapes.ChampionSubmissionID != "" && len(shapes.RegressedVsBaselineCases) > 0)) {
+	if shapes.TotalCases >= 2 && !alreadySynthesizedChampion(subs, shapes) && (shapes.SynthesisHeadroomPct >= synthesisHeadroomMinPct || (shapes.ChampionSubmissionID != "" && len(shapes.RegressedVsBaselineCases) > 0)) {
 		var ev []string
 		if shapes.ChampionSubmissionID != "" {
 			ev = append(ev, shapes.ChampionSubmissionID)

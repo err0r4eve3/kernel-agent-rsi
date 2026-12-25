@@ -245,3 +245,61 @@ func TestAuditSingleCaseUnacceptedCampaignSkipsFalseChampionAndSynthesis(t *test
 		t.Fatalf("expected heavy-t2-score-cost action reporting eval-slot occupancy, got %+v", c.Actions)
 	}
 }
+
+func TestAuditAlreadySynthesizedChampionSkipsFalseSynthesisAction(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "synth.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	ctx := context.Background()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-synth", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	maxSubs := int64(8)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "camp-synth",
+		BaselineSHA256: strings.Repeat("a", 64),
+		MaxSubmissions: &maxSubs,
+		StartedAt:      "2026-12-25T07:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	add := func(dedup, fam, sha, res string) {
+		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID: "camp-synth", DedupKey: dedup, Purpose: "score", ParentID: "root",
+			ParentSHA256: strings.Repeat("a", 64), SourceSHA256: sha, SourceExt: ".py", Family: fam,
+		})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-synth", "w1"); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+			State: store.SubmissionDone, GPUMillis: 3500, ResultJSON: res,
+		}); ferr != nil {
+			t.Fatal(ferr)
+		}
+	}
+	add("s1", "fusion", strings.Repeat("1", 64),
+		`{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":98.0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":320,"candidate_us":30},{"case":2,"verdict":"GAIN","baseline_us":8000,"candidate_us":100}]}`)
+	add("s2", "bucket_router_synthesis", strings.Repeat("2", 64),
+		`{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":98.1,"cases":[{"case":1,"verdict":"GAIN","baseline_us":320,"candidate_us":27},{"case":2,"verdict":"GAIN","baseline_us":8000,"candidate_us":117}]}`)
+	_ = db.Close()
+
+	suite, err := AuditLedgerPaths(ctx, []string{dbPath}, "")
+	if err != nil {
+		t.Fatalf("AuditLedgerPaths: %v", err)
+	}
+	c := suite.Campaigns[0]
+	if c.Shapes.SynthesisHeadroomPct <= 0 {
+		t.Fatalf("expected true synthesis_headroom_pct preserved in metrics, got %+v", c.Shapes)
+	}
+	for _, act := range c.Actions {
+		if act.Category == "per-shape-regression-or-synthesis" {
+			t.Fatalf("already-synthesized champion with 0 regressions must not emit false synthesis action: %+v", act)
+		}
+	}
+}

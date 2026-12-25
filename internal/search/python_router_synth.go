@@ -293,6 +293,46 @@ func fitMonotonicThresholds(
 			merged = append(merged, sg)
 		}
 	}
+	// Post-DP adjacent-segment noise pruning: when 3+ segments remain, merge any adjacent pair
+	// whose split beats the better single specialist on the combined span by <1.2%/case.
+	const adjacentMergeMinGainPerCase = 0.012
+	for len(merged) >= 3 {
+		bestMerge := -1
+		bestKeep := 0
+		bestDelta := 1e30
+		for i := 0; i+1 < len(merged); i++ {
+			gs, ge := merged[i].gStart, merged[i+1].gEnd
+			splitGain := (pref[merged[i].eIdx][merged[i].gEnd+1] - pref[merged[i].eIdx][gs]) +
+				(pref[merged[i+1].eIdx][ge+1] - pref[merged[i+1].eIdx][merged[i+1].gStart])
+			gainA := pref[merged[i].eIdx][ge+1] - pref[merged[i].eIdx][gs]
+			gainB := pref[merged[i+1].eIdx][ge+1] - pref[merged[i+1].eIdx][gs]
+			keepIdx := merged[i].eIdx
+			singleGain := gainA
+			if gainB > gainA+1e-12 {
+				keepIdx = merged[i+1].eIdx
+				singleGain = gainB
+			}
+			caseCnt := 0
+			for g := gs; g <= ge; g++ {
+				caseCnt += len(groups[g].cases)
+			}
+			delta := splitGain - singleGain
+			if caseCnt > 0 && delta < adjacentMergeMinGainPerCase*float64(caseCnt) && delta < bestDelta {
+				bestDelta = delta
+				bestMerge = i
+				bestKeep = keepIdx
+			}
+		}
+		if bestMerge < 0 {
+			break
+		}
+		merged[bestMerge] = rawSeg{
+			gStart: merged[bestMerge].gStart,
+			gEnd:   merged[bestMerge+1].gEnd,
+			eIdx:   bestKeep,
+		}
+		merged = append(merged[:bestMerge+1], merged[bestMerge+2:]...)
+	}
 	if len(merged) < 2 {
 		return physicalRoutePlan{}, false
 	}
@@ -444,7 +484,7 @@ func SynthesizePythonBucketRouter(
 
 	bestSingle := eligible[0]
 	pool := eligible[:min(len(eligible), 6)]
-	splitPenalty := 0.002 * float64(len(orderedCases)) // ~0.2% geomean penalty per extra split
+	splitPenalty := 0.005 * float64(len(orderedCases)) // ~0.5% geomean penalty per extra split
 
 	var candidates []physicalRoutePlan
 

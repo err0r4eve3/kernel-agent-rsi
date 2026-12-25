@@ -281,7 +281,7 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	}
 	curve := buildCampaignBudgetPoints(subs, parsed, totalBilled)
 	funnel.LateThirdGainSharePct = roundAudit(computeLateThirdGainPct(curve))
-	actions := synthesizeFrameworkActions(cid, t0, gaps, funnel, shapes, confirm)
+	actions := synthesizeFrameworkActions(cid, subs, t0, gaps, funnel, shapes, confirm)
 	return CampaignTrajectoryAudit{
 		DBPath:      dbLabel,
 		CampaignID:  cid,

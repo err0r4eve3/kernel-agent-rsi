@@ -81,6 +81,15 @@ func (r *optimizeRun) measureCases(ctx context.Context, src string, cases []int)
 	return caseMeasurements{}, firstErr
 }
 
+func (r *optimizeRun) preferredMeasureRoute() (measureRoute, bool) {
+	for _, route := range []measureRoute{routeResident, routeMulti, routeSingle} {
+		if r.routeAvailable(route) {
+			return route, true
+		}
+	}
+	return "", false
+}
+
 func (r *optimizeRun) routeAvailable(route measureRoute) bool {
 	switch route {
 	case routeResident:
@@ -337,7 +346,7 @@ type caseReceipt struct {
 func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasurements, base map[int]float64, parentID string, parentBase map[int]float64) map[string]any {
 	receipts := make([]caseReceipt, 0, len(cases))
 	var summary, parentSummary []funnel.T1CaseResult
-	var speedups []string
+	var speedups, caseUs []string
 	errCases := make(map[string][]int)
 	var errOrder []string
 	compileErr, cornerErr, correct, minSpeedup, parentMinSpeedup, logSum := false, false, 0, math.Inf(1), math.Inf(1), 0.0
@@ -431,6 +440,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 				minSpeedup = math.Min(minSpeedup, sp)
 				logSum += math.Log(sp)
 				speedups = append(speedups, fmt.Sprintf("%d:%.2fx", cid, sp))
+				caseUs = append(caseUs, fmt.Sprintf("%d:%.1fus", cid, *effUs))
 				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *effUs})
 			}
 			if pb := parentBase[cid]; pb > 0 {
@@ -483,6 +493,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["geomean_speedup"] = round3(math.Exp(logSum / float64(len(summary))))
 		res["min_speedup"] = round3(minSpeedup)
 		res["speedups"] = trimMax(strings.Join(speedups, " "), 400)
+		res["case_us"] = trimMax(strings.Join(caseUs, " "), 400)
 	}
 	parentObjective := 0.0
 	if len(parentSummary) > 0 {

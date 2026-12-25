@@ -107,6 +107,97 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 	})
 }
 
+func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *openCampaign, explicitWait bool, remaining time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return false
+	}
+	scoredSHAs := make(map[string]bool)
+	for _, sub := range subs {
+		if sub.Purpose == store.PurposeConfirm {
+			return false
+		}
+		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
+			scoredSHAs[sub.SourceSHA256] = true
+			var res struct {
+				Accepted bool `json:"accepted"`
+			}
+			if json.Unmarshal([]byte(sub.ResultJSON), &res) == nil && res.Accepted {
+				return false
+			}
+		}
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return false
+	}
+	hasBest := r.arch.Best() != nil && r.arch.Best().ID != "" && r.arch.Best().ID != "root"
+	closeAll()
+	if hasBest {
+		return false
+	}
+	var bestSub *store.Submission
+	bestGeo := 1.0
+	for i := range subs {
+		sub := &subs[i]
+		if sub.Purpose != campaign.PurposeQuick || sub.State != store.SubmissionDone || sub.ZeroGPUT0 || scoredSHAs[sub.SourceSHA256] {
+			continue
+		}
+		var res struct {
+			Verdict        string  `json:"verdict"`
+			AllCases       bool    `json:"all_cases"`
+			GeomeanSpeedup float64 `json:"geomean_speedup"`
+		}
+		if json.Unmarshal([]byte(sub.ResultJSON), &res) != nil {
+			continue
+		}
+		eligible := res.AllCases && (res.Verdict == "PASS_FASTER" || (res.Verdict == "PASS_SLOWER_ON_TAIL" && res.GeomeanSpeedup >= 1.05))
+		if !eligible || res.GeomeanSpeedup <= bestGeo {
+			continue
+		}
+		bestGeo = res.GeomeanSpeedup
+		bestSub = sub
+	}
+	if bestSub == nil {
+		return false
+	}
+	srcPath := o.SourcePath(bestSub.SourceSHA256, bestSub.SourceExt)
+	if _, serr := os.Stat(srcPath); serr != nil {
+		return false
+	}
+	var waitSec *int
+	if explicitWait {
+		ws := 0
+		if remaining > 0 {
+			ws = int(remaining / time.Second)
+		}
+		waitSec = &ws
+	}
+	parentID := bestSub.ParentID
+	if strings.TrimSpace(parentID) == "" {
+		parentID = "root"
+	}
+	raw, err := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
+		Campaign:    o.ID,
+		Path:        srcPath,
+		Parent:      parentID,
+		Purpose:     campaign.PurposeScore,
+		Family:      bestSub.Family,
+		Hypothesis:  fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo),
+		WaitSeconds: waitSec,
+	}, true)
+	if err != nil {
+		return false
+	}
+	if rep, ok := raw.(SubmissionReply); ok && remaining > 0 {
+		_, _ = o.Wait(ctx, rep.ID, remaining)
+	}
+	return true
+}
+
 func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *openCampaign, explicitWait bool, remaining time.Duration) bool {
 	if ctx.Err() != nil || !isSynthesizableExt(filepath.Ext(o.baseline)) {
 		return false

@@ -10,7 +10,9 @@ from karsi_py_eval import (
     check_storage_disjoint,
     classify_oom_exception,
     derive_case_seeds,
+    export_lowered_ir_artifacts,
     fast_native_signature,
+    format_subkernel_hotspots,
 )
 
 
@@ -104,6 +106,26 @@ class TestSharedPyEval(unittest.TestCase):
                 f.write(b"cubin-v2-tampered")
             sig2 = fast_native_signature(td, "fallback", cache)
             self.assertNotEqual(sig1, sig2)
+
+    def test_subkernel_hotspot_formatting_and_ir_export(self):
+        hot = format_subkernel_hotspots(
+            [("_stage1_qk", 75.0), ("_stage2_reduce", 25.0), ("aten::empty", 0.0)],
+            top_k=3,
+        )
+        self.assertIn("hotspots: _stage1_qk=75.0% (75.0us x1), _stage2_reduce=25.0% (25.0us x1)", hot)
+
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as dst_dir:
+            sub = os.path.join(src_dir, "triton", "abc")
+            os.makedirs(sub, exist_ok=True)
+            asm_p = os.path.join(sub, "kern.amdgcn")
+            ttgir_p = os.path.join(sub, "kern.ttgir")
+            with open(asm_p, "w") as f:
+                f.write("; amdgcn kernel\ns_endpgm\n")
+            with open(ttgir_p, "w") as f:
+                f.write("module {}\n")
+            exported = export_lowered_ir_artifacts([src_dir], dst_dir, max_files=2)
+            self.assertEqual(len(exported), 2)
+            self.assertTrue(os.path.basename(exported[0]).endswith(".amdgcn"))
 
 
 if __name__ == "__main__":

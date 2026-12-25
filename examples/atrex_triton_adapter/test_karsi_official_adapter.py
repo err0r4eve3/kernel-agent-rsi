@@ -423,6 +423,19 @@ class TestOfficialAdapterM2(unittest.TestCase):
         max_bad_err = max(abs(a - b) for a, b in zip(e_b, g_b) if b is not None)
         self.assertGreater(max_bad_err, 0.06)
 
+    def test_profile_subkernel_hotspot_and_lowered_ir_export_hooks(self):
+        import tempfile
+
+        self.assertTrue(callable(adapter.capture_torch_subkernel_hotspots))
+        self.assertTrue(callable(adapter.export_lowered_ir_artifacts))
+        with tempfile.TemporaryDirectory() as triton_dir, tempfile.TemporaryDirectory() as out_dir:
+            asm = os.path.join(triton_dir, "_decode_stage1.amdgcn")
+            with open(asm, "w") as f:
+                f.write("; amdgcn\ns_endpgm\n")
+            exported = adapter.export_lowered_ir_artifacts([triton_dir], out_dir)
+            self.assertEqual(len(exported), 1)
+            self.assertEqual(os.path.basename(exported[0]), "_decode_stage1.amdgcn")
+
 
 if __name__ == "__main__":
     unittest.main()

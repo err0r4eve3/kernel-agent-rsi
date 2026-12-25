@@ -131,14 +131,23 @@ def check_root_anchor_bf16_drift(
 
 def extract_maca_resource_summary(log_text: str) -> dict[str, Any]:
     """Extract MTregisters, spill bytes, and shared/WSM bytes from mxcc or cu-bridge logs."""
-    regs = [int(m.group(1)) for m in re.finditer(r"(?i)\b(?:mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b", log_text)]
+    regs = [
+        int(m.group(1) or m.group(2))
+        for m in re.finditer(
+            r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\b(?:mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b)",
+            log_text,
+        )
+    ]
     spills = [
         int(m.group(1))
         for m in re.finditer(r"(?i)(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)", log_text)
     ]
     smem = [
-        int(m.group(1))
-        for m in re.finditer(r"(?i)\b(?:group_segment_fixed_size|wsm|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\b", log_text)
+        int(m.group(1) or m.group(2))
+        for m in re.finditer(
+            r"(?i)(?:(\d+)\s+bytes?\s+shared\s+mem(?:ory)?\b|\b(?:group_segment_fixed_size|wsm|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\b)",
+            log_text,
+        )
     ]
     return {
         "n_regs": max(regs) if regs else 0,
@@ -223,6 +232,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
         return proc.returncode
     summary = extract_maca_resource_summary(proc.stdout + "\n" + proc.stderr)
     out.with_suffix(out.suffix + ".resources.json").write_text(json.dumps(summary), encoding="utf-8")
+    combined_diag = (proc.stdout + "\n" + proc.stderr).strip()
+    if combined_diag:
+        out.with_suffix(out.suffix + ".dlink-asm").write_text(combined_diag + "\n", encoding="utf-8")
     diag_out = (proc.stderr or proc.stdout).strip()
     if diag_out:
         sys.stderr.write(diag_out + "\n")
@@ -371,6 +383,85 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_profile(args: argparse.Namespace) -> int:
+    cid = int(args.case)
+    if cid not in _CASE_BY_ID:
+        sys.stderr.write(f"unknown case {cid}\n")
+        return 2
+    spec = _CASE_BY_ID[cid]
+    with tempfile.TemporaryDirectory(prefix="karsi-c600-prof-") as td:
+        td_path = Path(td)
+        cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", "") else td_path
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(args, "artifact", ""):
+            artifact = Path(args.artifact)
+        else:
+            artifact = td_path / "cand_profile.so"
+            rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))
+            if rc_c != 0:
+                return rc_c
+        asm_src = artifact.with_suffix(artifact.suffix + ".dlink-asm")
+        if asm_src.is_file() and getattr(args, "cache_dir", ""):
+            dst_asm = cache_dir / "candidate.dlink-asm"
+            dst_asm.write_text(asm_src.read_text(encoding="utf-8"), encoding="utf-8")
+        res_info: dict[str, Any] = {}
+        res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+        if res_path.is_file():
+            res_info = json.loads(res_path.read_text(encoding="utf-8"))
+
+        report_path = td_path / "profile_perf.json"
+        rc = _run_bench_cli([cid], report_path, accuracy=False, artifact=artifact, seed=args.seed)
+        if rc != 0:
+            return rc
+        doc = json.loads(report_path.read_text(encoding="utf-8"))
+        rows_by_name = {r["case"]: r for r in doc.get("rows", [])}
+        row = rows_by_name.get(spec["name"]) or {}
+        calls = ((row.get("kernel_sum") or {}).get("soft_fp8") or {}).get("calls") or []
+        per_call_totals: list[float] = []
+        subkernel_totals: dict[str, float] = {}
+        subkernel_counts: dict[str, int] = {}
+        for call in calls:
+            ks = call.get("kernels") or []
+            csum = 0.0
+            for idx, k in enumerate(ks):
+                dur = float(k.get("duration_us", 0.0) or 0.0)
+                if dur <= 0:
+                    continue
+                csum += dur
+                kname = str(k.get("name") or f"subkernel_{idx}")
+                subkernel_totals[kname] = subkernel_totals.get(kname, 0.0) + dur
+                subkernel_counts[kname] = subkernel_counts.get(kname, 0) + 1
+            if csum > 0:
+                per_call_totals.append(csum)
+        per_call_totals.sort()
+        med_us = per_call_totals[len(per_call_totals) // 2] if per_call_totals else 0.0
+        # Minimum semantic traffic: FP8 weight (O*K*1B) + BF16 activation (T*K*2B) + BF16 output (T*O*2B).
+        traffic_bytes = spec["O"] * spec["K"] + 2 * spec["T"] * spec["K"] + 2 * spec["T"] * spec["O"]
+        flops = 2.0 * spec["T"] * spec["O"] * spec["K"]
+        gbps = (traffic_bytes / (med_us * 1e-6) / 1e9) if med_us > 0 else 0.0
+        tflops = (flops / (med_us * 1e-6) / 1e12) if med_us > 0 else 0.0
+        parts = [
+            f"case {cid} ({spec['name']} T={spec['T']} O={spec['O']} K={spec['K']}): "
+            f"gpu_event_us={med_us:.1f}us, ~{traffic_bytes/1e6:.2f}MB traffic, {gbps:.0f} GB/s, {tflops:.2f} TFLOPS"
+        ]
+        tot_sub = sum(subkernel_totals.values())
+        if tot_sub > 0:
+            ranked = sorted(subkernel_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+            ncalls = max(1, len(calls))
+            h_items = [
+                f"{kn}={100.0*ku/tot_sub:.1f}% ({ku/ncalls:.1f}us/call)"
+                for kn, ku in ranked
+            ]
+            parts.append("hotspots: " + ", ".join(h_items))
+        if res_info:
+            parts.append(
+                f"maca_resources: n_regs={res_info.get('n_regs', '-')} "
+                f"n_spills={res_info.get('n_spills', 0)} shared_bytes={res_info.get('shared_bytes', 0)}"
+            )
+        print("; ".join(parts))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="C600 prefill_dense tiered adapter bridge")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -399,6 +490,13 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc.add_argument("--seed", default="0")
     p_bnc.add_argument("--samples", type=int, default=12)
 
+    p_prf = sub.add_parser("profile")
+    p_prf.add_argument("--source", default="")
+    p_prf.add_argument("--artifact", default="")
+    p_prf.add_argument("--case", required=True)
+    p_prf.add_argument("--seed", default="0")
+    p_prf.add_argument("--cache-dir", default="")
+
     sub.add_parser("probe-session")
 
     args = ap.parse_args(argv)
@@ -412,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bench_single(args)
     if args.cmd == "bench-multi":
         return cmd_bench_multi(args)
+    if args.cmd == "profile":
+        return cmd_profile(args)
     if args.cmd == "probe-session":
         sys.stderr.write("probe-session CLI requires a configured Responses CLI runner; import probe_session_resume for tests\n")
         return 2

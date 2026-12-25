@@ -337,8 +337,11 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr or proc.stdout)
         return proc.returncode
-    usage = extract_moe_resource_usage(proc.stdout + "\n" + proc.stderr)
+    combined_diag = (proc.stdout + "\n" + proc.stderr).strip()
+    usage = extract_moe_resource_usage(combined_diag)
     out.with_suffix(out.suffix + ".resources.json").write_text(json.dumps(usage, indent=2), encoding="utf-8")
+    if combined_diag:
+        out.with_suffix(out.suffix + ".dlink-asm").write_text(combined_diag + "\n", encoding="utf-8")
     return 0
 
 
@@ -445,6 +448,81 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_profile(args: argparse.Namespace) -> int:
+    cid = int(args.case)
+    if cid not in _CASE_BY_ID:
+        sys.stderr.write(f"unknown case {cid}\n")
+        return 2
+    spec = _CASE_BY_ID[cid]
+    batch = int(spec["batch"])
+    with tempfile.TemporaryDirectory(prefix="karsi-c600-moe-prof-") as td:
+        td_path = Path(td)
+        cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", "") else td_path
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(args, "artifact", ""):
+            artifact = Path(args.artifact)
+        else:
+            artifact = td_path / "cand_moe_profile.bin"
+            rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))
+            if rc_c != 0:
+                return rc_c
+        asm_src = artifact.with_suffix(artifact.suffix + ".dlink-asm")
+        if asm_src.is_file() and getattr(args, "cache_dir", ""):
+            dst_asm = cache_dir / "candidate.dlink-asm"
+            dst_asm.write_text(asm_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        res_info: list[dict[str, Any]] = []
+        res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+        if res_path.is_file():
+            res_info = json.loads(res_path.read_text(encoding="utf-8"))
+
+        report_path = td_path / "moe_profile_perf.json"
+        rc = _run_bench_cli([cid], report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=3)
+        if rc != 0:
+            return rc
+        doc = json.loads(report_path.read_text(encoding="utf-8"))
+        normalized = normalize_bench_cases(doc, [cid], res_info=res_info or None)
+        entry = normalized["cases"][str(cid)]
+        vals = sorted(float(v) for v in entry["samples_us"])
+        med_us = vals[len(vals) // 2]
+
+        # Estimate active experts under uniform top-k expectation: E*(1 - (1 - TOPK/E)^B).
+        active_experts = EXPERTS * (1.0 - math.pow(1.0 - TOPK / EXPERTS, batch))
+        weight_bytes = active_experts * (3 * INTERMEDIATE_TP4 * HIDDEN_SIZE)
+        act_bytes = batch * HIDDEN_SIZE * 4.0 + batch * TOPK * INTERMEDIATE_TP4 * 6.0
+        traffic_bytes = weight_bytes + act_bytes
+        flops = 2.0 * batch * TOPK * (3 * INTERMEDIATE_TP4 * HIDDEN_SIZE)
+        gbps = (traffic_bytes / (med_us * 1e-6) / 1e9) if med_us > 0 else 0.0
+        tflops = (flops / (med_us * 1e-6) / 1e12) if med_us > 0 else 0.0
+        parts = [
+            f"case {cid} ({spec['name']} B={batch} active_E~{active_experts:.1f}/{EXPERTS}): "
+            f"gpu_event_us={med_us:.1f}us, ~{traffic_bytes/1e6:.2f}MB est traffic, {gbps:.0f} GB/s, {tflops:.2f} TFLOPS"
+        ]
+        raw_cases = doc.get("cases") or {}
+        raw_row = raw_cases.get(str(cid)) if str(cid) in raw_cases else raw_cases.get(str(batch))
+        subk = (raw_row or {}).get("subkernels") or (raw_row or {}).get("kernels") or []
+        if isinstance(subk, list) and subk:
+            sub_pairs = [
+                (str(k.get("name") or f"k{i}"), float(k.get("duration_us", 0.0) or 0.0))
+                for i, k in enumerate(subk)
+                if isinstance(k, dict) and float(k.get("duration_us", 0.0) or 0.0) > 0
+            ]
+            tot_sub = sum(v for _, v in sub_pairs)
+            if tot_sub > 0:
+                sub_pairs.sort(key=lambda kv: (-kv[1], kv[0]))
+                parts.append(
+                    "hotspots: " + ", ".join(f"{kn}={100.0*ku/tot_sub:.1f}% ({ku:.1f}us)" for kn, ku in sub_pairs[:4])
+                )
+        if res_info:
+            k_res = [
+                f"{r.get('kernel', '?')}(mtreg={r.get('mtregs', 0)},streg={r.get('stregs', 0)},spill={r.get('spill_bytes', 0)}B,wsm={r.get('shared_bytes', 0)}B)"
+                for r in res_info[:4]
+            ]
+            parts.append("maca_kernels: " + ", ".join(k_res))
+        print("; ".join(parts))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="C600 Soft-FP8 prefill_moe tiered adapter bridge.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -477,6 +555,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bm.add_argument("--seed", default="0")
     p_bm.add_argument("--samples", type=int, default=5)
     p_bm.set_defaults(func=cmd_bench_multi)
+
+    p_pr = sub.add_parser("profile")
+    p_pr.add_argument("--source", default="")
+    p_pr.add_argument("--artifact", default="")
+    p_pr.add_argument("--case", type=int, required=True)
+    p_pr.add_argument("--seed", default="0")
+    p_pr.add_argument("--cache-dir", default="")
+    p_pr.set_defaults(func=cmd_profile)
 
     args = ap.parse_args(argv)
     return int(args.func(args))

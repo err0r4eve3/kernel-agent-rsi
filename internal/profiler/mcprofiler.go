@@ -27,13 +27,22 @@ func joinShellCommand(argv []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// BuildMcProfilerCommand builds the Linux mcProfiler CLI `perf_exec` command.
-// It intentionally never emits `--single-pass` because C500 `--single-pass` can
-// report invalid derived duty percentages (>100%).
+// BuildMcProfilerCommand builds the Linux mcProfiler CLI `perf_exec` command (or `mxprof` when
+// ProfilerBin points to mxprof). It intentionally never emits `--single-pass` because C500/C600
+// `--single-pass` can report invalid derived duty percentages (>100%).
 func BuildMcProfilerCommand(cfg RunConfig, outDir string) []string {
 	bin := cfg.ProfilerBin
 	if bin == "" {
 		bin = "mcProfiler"
+	}
+	if strings.EqualFold(strings.TrimSuffix(filepath.Base(bin), ".exe"), "mxprof") {
+		args := []string{bin, "--output", filepath.Join(outDir, "mxprof_report.json")}
+		if cfg.KernelName != "" {
+			args = append(args, "--kernel-name", cfg.KernelName)
+		}
+		args = append(args, "--")
+		args = append(args, cfg.Command...)
+		return args
 	}
 	args := []string{bin, "perf_exec"}
 	if cfg.ConfigPath != "" {

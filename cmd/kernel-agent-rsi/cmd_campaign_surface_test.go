@@ -273,11 +273,16 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	_ = os.WriteFile(ref, []byte("def f(x): return x\n"), 0o644)
 	staged := prestageWorkspaceBaseline(ws, ref)
 	wsnap := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
-		Campaign: campID,
-		Parent:   search.CampaignParent{ID: "root", SourcePath: ref},
+		Campaign:        campID,
+		Parent:          search.CampaignParent{ID: "root", SourcePath: ref},
+		BaselineProfile: "baseline (root) [tier=timeline_tracer+compiler_static backend=rocprofv3+profile_cmd+ir]:\nprofile: hotspots: _decode_stage1=74.2% (41.2us)",
+		Headroom:        []string{"case 3 (memory_bound): headroom=38.4us (62%)"},
 	}, staged, 2, 2, b1)
 	if !strings.Contains(wsnap, "worker 2/2") || !strings.Contains(wsnap, "[3 4]") || !strings.Contains(wsnap, "team_delta") {
 		t.Fatalf("missing parallel bucket specialist guidance in snapshot:\n%s", wsnap)
+	}
+	if !strings.Contains(wsnap, "Active Profiler Hotspot") || !strings.Contains(wsnap, "_decode_stage1=74.2%") || !strings.Contains(wsnap, "Roofline Headroom:") {
+		t.Fatalf("expected Turn-1 snapshot to render Active Profiler Hotspot and Roofline Headroom, got:\n%s", wsnap)
 	}
 }
 

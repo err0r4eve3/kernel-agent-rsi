@@ -296,6 +296,9 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
 		patchFile := fs.String("patch-file", "", "optional SEARCH/REPLACE patch file fused into submit before evaluation")
 		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
+		profileCases := fs.String("profile-cases", "", "optional case IDs to profile when --profile is set")
+		fs.BoolVar(&a.Profile, "profile", false, "capture on-demand profiler hotspot & lowered-IR diagnosis on the slowest/selected case")
+		fs.StringVar(&a.ProfilerBackend, "profiler-backend", "", "optional profiler backend override (auto|ncu|nsys|mcprofiler|mctracer|rocprofv3|resident)")
 		wait := fs.Bool("wait", false, "wait for the result")
 		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
 		fs.BoolVar(&a.AutoPromote, "auto-promote", false, "on purpose=quick, automatically promote a winner to free purpose=score in one call")
@@ -322,6 +325,9 @@ func cmdCampaign(args []string) error {
 			if a.Cases, err = parseCaseList(*cases); err != nil {
 				return nil, fmt.Errorf("invalid --cases: %w", err)
 			}
+			if a.ProfileCases, err = parseCaseList(*profileCases); err != nil {
+				return nil, fmt.Errorf("invalid --profile-cases: %w", err)
+			}
 			fs.Visit(func(f *flag.Flag) {
 				if f.Name == "wait-seconds" {
 					a.WaitSeconds = waitSec
@@ -341,13 +347,16 @@ func cmdCampaign(args []string) error {
 				return rep, nil
 			}
 			res, err := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: rep.ID})
-			if err == nil && (rep.AutoPromotedFrom != "" || rep.FusedEdits > 0) {
+			if err == nil && (rep.AutoPromotedFrom != "" || rep.FusedEdits > 0 || rep.HotspotProfile != "") {
 				if rrep, ok := res.(search.SubmissionReply); ok {
 					if rep.AutoPromotedFrom != "" {
 						rrep.AutoPromotedFrom = rep.AutoPromotedFrom
 					}
 					if rep.FusedEdits > 0 {
 						rrep.FusedEdits = rep.FusedEdits
+					}
+					if rrep.HotspotProfile == "" && rep.HotspotProfile != "" {
+						rrep.HotspotProfile = rep.HotspotProfile
 					}
 					return rrep, nil
 				}

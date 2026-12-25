@@ -836,16 +836,22 @@ func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]floa
 		return nil
 	}
 	var doc struct {
-		Cases []struct {
+		CaseUs map[int]float64 `json:"case_us"`
+		Cases  []struct {
 			Case        int     `json:"case"`
 			GPUEventUs  float64 `json:"gpu_event_us"`
 			CandidateUs float64 `json:"candidate_us"`
 		} `json:"cases"`
 	}
-	if json.Unmarshal([]byte(resultJSON), &doc) != nil || len(doc.Cases) == 0 {
+	if json.Unmarshal([]byte(resultJSON), &doc) != nil || (len(doc.Cases) == 0 && len(doc.CaseUs) == 0) {
 		return nil
 	}
-	m := make(map[int]float64, len(doc.Cases))
+	m := make(map[int]float64, max(len(doc.Cases), len(doc.CaseUs)))
+	for cid, u := range doc.CaseUs {
+		if u > 0 {
+			m[cid] = u
+		}
+	}
 	for _, row := range doc.Cases {
 		u := row.GPUEventUs
 		if u <= 0 {

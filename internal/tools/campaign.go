@@ -33,19 +33,22 @@ type CampaignNextArgs struct {
 
 // CampaignSubmitArgs hands one source file (optionally with fused surgical edits/patch) to the judge.
 type CampaignSubmitArgs struct {
-	Campaign     string         `json:"campaign,omitempty"`
-	Path         string         `json:"path"`
-	Parent       string         `json:"parent"`
-	Purpose      string         `json:"purpose,omitempty"`
-	Family       string         `json:"family,omitempty"`
-	Hypothesis   string         `json:"hypothesis,omitempty"`
-	EvidenceRefs []string       `json:"evidence_refs,omitempty"`
-	Cases        []int          `json:"cases,omitempty"`
-	WaitSeconds  *int           `json:"wait_seconds,omitempty"`
-	Friction     string         `json:"friction,omitempty"`
-	AutoPromote  bool           `json:"auto_promote,omitempty"`
-	Edits        []patch.EditOp `json:"edits,omitempty"`
-	Patch        string         `json:"patch,omitempty"`
+	Campaign        string         `json:"campaign,omitempty"`
+	Path            string         `json:"path"`
+	Parent          string         `json:"parent"`
+	Purpose         string         `json:"purpose,omitempty"`
+	Family          string         `json:"family,omitempty"`
+	Hypothesis      string         `json:"hypothesis,omitempty"`
+	EvidenceRefs    []string       `json:"evidence_refs,omitempty"`
+	Cases           []int          `json:"cases,omitempty"`
+	WaitSeconds     *int           `json:"wait_seconds,omitempty"`
+	Friction        string         `json:"friction,omitempty"`
+	AutoPromote     bool           `json:"auto_promote,omitempty"`
+	Profile         bool           `json:"profile,omitempty"`
+	ProfileCases    []int          `json:"profile_cases,omitempty"`
+	ProfilerBackend string         `json:"profiler_backend,omitempty"`
+	Edits           []patch.EditOp `json:"edits,omitempty"`
+	Patch           string         `json:"patch,omitempty"`
 }
 
 // CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
@@ -171,7 +174,16 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		startPaths = func(a *CampaignStartArgs) error {
 			return confine(&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy)
 		}
-		submitPaths = func(a *CampaignSubmitArgs) error { return confine(&a.Path) }
+		submitPaths = func(a *CampaignSubmitArgs) error {
+			if b := strings.ToLower(strings.TrimSpace(a.ProfilerBackend)); b != "" {
+				switch b {
+				case "auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "resident":
+				default:
+					return fmt.Errorf("invalid profiler_backend %q", a.ProfilerBackend)
+				}
+			}
+			return confine(&a.Path)
+		}
 		restorePaths = func(a *CampaignRestoreArgs) error { return confine(&a.Path) }
 		sweepPaths = func(a *CampaignSweepArgs) error { return confine(&a.Path, &a.OutPath) }
 	}
@@ -215,6 +227,13 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"wait_seconds":  num("Seconds to wait (<=90; omit for server-directed wait)."),
 			"friction":      str("Optional workflow obstacle encountered."),
 			"auto_promote":  flag("On purpose=\"quick\", auto-promote PASS_FASTER to free score in one call."),
+			"profile":       flag("Capture an on-demand profiler hotspot & lowered-IR diagnosis on the slowest/selected case even if slower than parent."),
+			"profile_cases": ints("Optional case IDs to profile when profile=true (default: slowest / highest-headroom bottleneck case)."),
+			"profiler_backend": map[string]any{
+				"type":        "string",
+				"enum":        []string{"auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "resident"},
+				"description": "Optional profiler backend override.",
+			},
 			"edits": map[string]any{
 				"type":        "array",
 				"description": "Optional surgical edits [{search, replace, expect_count}] applied atomically before evaluation (Action Fusion; 0 quota on mismatch).",

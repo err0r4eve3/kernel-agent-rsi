@@ -73,6 +73,7 @@ var nonPathArgs = map[string]bool{
 	"status":           true,
 	"stderr":           true,
 	"strategy":         true,
+	"profiler_backend": true,
 	"submission":       true,
 	"summary":          true,
 	"symbol":           true,

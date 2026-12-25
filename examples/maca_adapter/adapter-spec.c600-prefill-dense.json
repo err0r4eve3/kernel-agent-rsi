@@ -1,6 +1,7 @@
 {
   "compile_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "compile", "--source", "{source}", "--artifact", "{artifact}"],
   "inspect_workloads_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "inspect", "--cases", "{cases}"],
+  "profile_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "profile", "--source", "{source}", "--case", "{case}", "--cache-dir", "{cache_dir}"],
   "check_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{case}", "--seed", "{seed}"],
   "bench_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "bench-single", "--artifact", "{artifact}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}"],
   "check_multi_cmd": ["python3", "{spec_dir}/c600_prefill_dense_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}"],

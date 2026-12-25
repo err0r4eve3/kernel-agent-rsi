@@ -477,6 +477,24 @@ class EvalRulesTest(unittest.TestCase):
             self.assertFalse(hit3)
             self.assertEqual(calls["n"], 2)
 
+    def test_flashinfer_profile_hotspot_and_ir_reexports(self):
+        from eval_rules import (
+            capture_torch_subkernel_hotspots,
+            export_lowered_ir_artifacts,
+            format_subkernel_hotspots,
+        )
+
+        self.assertTrue(callable(capture_torch_subkernel_hotspots))
+        hot = format_subkernel_hotspots([("mla_stage1", 80.0), ("mla_combine", 20.0)])
+        self.assertIn("mla_stage1=80.0%", hot)
+        with tempfile.TemporaryDirectory() as src_d, tempfile.TemporaryDirectory() as dst_d:
+            ptx = os.path.join(src_d, "mla_stage1.ptx")
+            with open(ptx, "w") as f:
+                f.write(".version 8.0\n.target sm_80\n")
+            out = export_lowered_ir_artifacts([src_d], dst_d)
+            self.assertEqual(len(out), 1)
+            self.assertEqual(os.path.basename(out[0]), "mla_stage1.ptx")
+
 
 if __name__ == "__main__":
     unittest.main()

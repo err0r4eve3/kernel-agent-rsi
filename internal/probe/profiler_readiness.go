@@ -23,6 +23,104 @@ type ProfilerReadiness struct {
 	Summary            string   `json:"summary"`
 }
 
+// ProfilerCandidate pairs a discovered vendor profiler binary with its canonical tier and backend name.
+type ProfilerCandidate struct {
+	Tier     string `json:"tier"`     // "hardware_pmu" | "timeline_tracer"
+	Backend  string `json:"backend"`  // "ncu" | "nsys" | "mcprofiler" | "mctracer" | "rocprofv3"
+	Platform string `json:"platform"` // "cuda" | "maca" | "rocm"
+	Binary   string `json:"binary"`   // resolved executable path (including unlinked vendor SDK roots)
+}
+
+// OrderedCandidates returns discovered vendor profiler candidates ordered from Tier 1 (hardware_pmu)
+// to Tier 2 (timeline_tracer) and filtered/prioritized by platformHint (e.g. "sm_80", "xcore1500",
+// "gfx1100", "nvidia-smi", "mx-smi", "rocm-smi"). When platformHint does not identify a vendor,
+// all discovered supported candidates are returned in tier order.
+func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCandidate {
+	target := normalizeProfilerPlatform(platformHint)
+	var all []ProfilerCandidate
+	add := func(tier, binPath string) {
+		backend, plat, ok := classifyProfilerBinary(filepath.Base(binPath), tier)
+		if !ok {
+			return
+		}
+		for _, existing := range all {
+			if existing.Backend == backend && existing.Binary == binPath {
+				return
+			}
+		}
+		all = append(all, ProfilerCandidate{
+			Tier:     tier,
+			Backend:  backend,
+			Platform: plat,
+			Binary:   binPath,
+		})
+	}
+	for _, p := range pr.HardwarePMU {
+		add("hardware_pmu", p)
+	}
+	for _, p := range pr.TimelineTracers {
+		add("timeline_tracer", p)
+	}
+	// On ROCm, rocprofv3 --stats --kernel-trace also acts as the Tier 2 timeline tracer in WSL2 /
+	// unprivileged containers where /dev/kfd hardware counters are unavailable.
+	for _, p := range pr.HardwarePMU {
+		if strings.EqualFold(filepath.Base(p), "rocprofv3") {
+			add("timeline_tracer", p)
+		}
+	}
+	if target == "" {
+		return all
+	}
+	var matched []ProfilerCandidate
+	for _, c := range all {
+		if c.Platform == target {
+			matched = append(matched, c)
+		}
+	}
+	return matched
+}
+
+func normalizeProfilerPlatform(hint string) string {
+	h := strings.ToLower(strings.TrimSpace(hint))
+	switch {
+	case h == "":
+		return ""
+	case strings.Contains(h, "maca") || strings.Contains(h, "metax") || strings.Contains(h, "xcore") ||
+		strings.Contains(h, "c600") || strings.Contains(h, "c500") || strings.Contains(h, "mx-smi"):
+		return "maca"
+	case strings.Contains(h, "rocm") || strings.Contains(h, "gfx") || strings.Contains(h, "hip") ||
+		strings.Contains(h, "amd") || strings.Contains(h, "rdna") || strings.Contains(h, "cdna"):
+		return "rocm"
+	case strings.Contains(h, "cuda") || strings.Contains(h, "nvidia") || strings.Contains(h, "sm_") ||
+		strings.Contains(h, "sm8") || strings.Contains(h, "sm9") || strings.Contains(h, "sm10") ||
+		strings.Contains(h, "ptx"):
+		return "cuda"
+	default:
+		return ""
+	}
+}
+
+func classifyProfilerBinary(base, tier string) (backend, platform string, ok bool) {
+	b := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".exe")
+	switch b {
+	case "ncu":
+		return "ncu", "cuda", true
+	case "nsys":
+		return "nsys", "cuda", true
+	case "mcprofiler", "mxprof":
+		return "mcprofiler", "maca", true
+	case "mctracer":
+		return "mctracer", "maca", true
+	case "rocprofv3":
+		if tier == "timeline_tracer" {
+			return "rocprofv3", "rocm", true
+		}
+		return "rocprofv3", "rocm", true
+	default:
+		return "", "", false
+	}
+}
+
 // DetectProfilerReadiness inspects PATH (or pathEnv when non-empty) and standard vendor SDK
 // roots (CUDA, MACA, ROCm, plus extraVendorDirs) without spawning any subprocesses.
 func DetectProfilerReadiness(pathEnv string, extraVendorDirs []string) ProfilerReadiness {

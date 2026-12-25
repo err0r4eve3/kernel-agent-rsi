@@ -1,0 +1,337 @@
+package profiler
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+// CascadeConfig drives the 3-tier profiler waterfall:
+//
+//	Tier 1: Hardware PMU (ncu, mcProfiler/mxprof, rocprofv3 with counters)
+//	Tier 2: Timeline Tracer (nsys, mcTracer, rocprofv3 --stats --kernel-trace)
+//	Tier 3: Adapter runtime/sub-kernel hotspot trace + Lowered-IR static analysis (dlink-asm, amdgcn, ptx, ttgir)
+type CascadeConfig struct {
+	Base             RunConfig
+	ExplicitBackend  string // "" or "auto" runs the full cascade; specific backend tries that backend first
+	PlatformHint     string // arch / monitor hint (e.g. "sm_80", "xcore1500", "gfx1100")
+	CacheDir         string // candidate cache dir inspected for lowered IR artifacts
+	Readiness        *probe.ProfilerReadiness
+	ProbeRegistry    *probe.Registry
+	AdapterProfileFn func() (backend, text, reason string)
+}
+
+// CascadeResult captures the richest hotspot profile obtainable on the current host/container.
+type CascadeResult struct {
+	TierUsed    string
+	BackendUsed string
+	Summary     string
+	Reason      string
+	Fallbacks   []string
+}
+
+// RunCascade executes the platform-matched profiler cascade and fuses vendor PMU/timeline hotspot shares
+// with adapter runtime metrics and Tier-3 lowered-IR static register/wait-distance diagnostics.
+func RunCascade(cfg CascadeConfig) CascadeResult {
+	eff := strings.ToLower(strings.TrimSpace(cfg.ExplicitBackend))
+	readiness := probe.ProfilerReadiness{}
+	if cfg.Readiness != nil {
+		readiness = *cfg.Readiness
+	} else {
+		readiness = probe.DetectProfilerReadiness("", nil)
+	}
+
+	var fallbacks []string
+	var vendorTier, vendorBackend, vendorSummary string
+	vendorComplete := false
+
+	if eff == "resident" {
+		if cfg.AdapterProfileFn != nil {
+			b, txt, rsn := cfg.AdapterProfileFn()
+			if strings.TrimSpace(txt) != "" {
+				irTxt := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir)
+				return composeCascadeResult("compiler_static", nonEmptyStr(b, "resident"), "", txt, irTxt, nil)
+			}
+			if rsn != "" {
+				fallbacks = append(fallbacks, rsn)
+			}
+		}
+		return CascadeResult{TierUsed: "none", BackendUsed: "none", Reason: strings.Join(fallbacks, "; ")}
+	}
+
+	candidates := selectCascadeCandidates(readiness, cfg.PlatformHint, eff)
+	if len(cfg.Base.Command) > 0 && cfg.Base.Verifier != nil {
+		for _, cand := range candidates {
+			rc := cfg.Base
+			rc.Backend = cand.Backend
+			if rc.ProfilerBin == "" {
+				rc.ProfilerBin = cand.Binary
+			}
+			probeID := "prof-" + cand.Backend
+			pp := NewProfilerProbe(probeID, rc)
+			var prep probe.Report
+			if cfg.ProbeRegistry != nil {
+				cfg.ProbeRegistry.Register(pp)
+				prep, _ = cfg.ProbeRegistry.RunOne(rc.Ctx, probeID)
+			} else {
+				prep = pp.Check(rc.Ctx)
+			}
+			if prep.Status == probe.StatusFail {
+				errMsg := strings.Join(prep.Reasons, "; ")
+				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): %s", cand.Backend, cand.Tier, compactStr(errMsg)))
+				continue
+			}
+			sum, _ := prep.Metrics["summary"].(string)
+			sum = strings.TrimSpace(sum)
+			if sum == "" {
+				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): 0 kernels captured", cand.Backend, cand.Tier))
+				continue
+			}
+			ovCov, _ := prep.Metrics["overall_coverage"].(string)
+			vendorComplete = ovCov == "complete"
+			vendorTier = cand.Tier
+			if !vendorComplete && vendorTier == "hardware_pmu" {
+				// Partial dispatch-only output (e.g. rocprofv3 --stats without counter config) is timeline tier.
+				vendorTier = "timeline_tracer"
+			}
+			vendorBackend = cand.Backend
+			vendorSummary = sum
+			break
+		}
+	} else if eff != "" && eff != "auto" && len(cfg.Base.Command) == 0 {
+		fallbacks = append(fallbacks, fmt.Sprintf("backend %s needs profile_cmd to execute the candidate", eff))
+	}
+
+	// Run adapter/resident profile whenever vendor PMU was unavailable or incomplete (e.g. timeline-only
+	// nsys / mcTracer / rocprofv3 --stats without register/spill/DRAM counters) so achieved GB/s,
+	// PyTorch sub-kernel hotspot shares, and lowered-IR artifacts in CacheDir are harvested.
+	var adapterBackend, adapterText string
+	if (!vendorComplete || vendorSummary == "") && cfg.AdapterProfileFn != nil {
+		b, txt, rsn := cfg.AdapterProfileFn()
+		if strings.TrimSpace(txt) != "" {
+			adapterBackend = b
+			adapterText = strings.TrimSpace(txt)
+		} else if rsn != "" && vendorSummary == "" {
+			fallbacks = append(fallbacks, rsn)
+		}
+	}
+
+	var irSummary string
+	if !vendorComplete {
+		irSummary = diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir)
+	}
+
+	if vendorSummary == "" && adapterText == "" && irSummary == "" {
+		reason := strings.Join(fallbacks, "; ")
+		if reason == "" {
+			reason = "no profiler backend, adapter profile_cmd, or lowered IR available"
+		}
+		return CascadeResult{
+			TierUsed:    "none",
+			BackendUsed: "none",
+			Reason:      reason,
+			Fallbacks:   fallbacks,
+		}
+	}
+
+	tier := vendorTier
+	var backends []string
+	if vendorBackend != "" {
+		backends = append(backends, vendorBackend)
+	}
+	if adapterText != "" {
+		if tier == "" {
+			tier = "compiler_static"
+		} else if tier != "hardware_pmu" {
+			tier += "+compiler_static"
+		}
+		ab := nonEmptyStr(adapterBackend, "adapter")
+		if len(backends) == 0 || backends[len(backends)-1] != ab {
+			backends = append(backends, ab)
+		}
+	}
+	if irSummary != "" {
+		if tier == "" {
+			tier = "compiler_static"
+		} else if !strings.Contains(tier, "compiler_static") && tier != "hardware_pmu" {
+			tier += "+compiler_static"
+		}
+		backends = append(backends, "ir")
+	}
+	return composeCascadeResult(tier, strings.Join(backends, "+"), vendorSummary, adapterText, irSummary, fallbacks)
+}
+
+func selectCascadeCandidates(pr probe.ProfilerReadiness, platformHint, explicit string) []probe.ProfilerCandidate {
+	ordered := pr.OrderedCandidates(platformHint)
+	if explicit == "" || explicit == "auto" {
+		return ordered
+	}
+	var out []probe.ProfilerCandidate
+	seen := make(map[string]bool)
+	for _, c := range ordered {
+		if c.Backend == explicit && !seen[c.Backend+":"+c.Binary] {
+			out = append(out, c)
+			seen[c.Backend+":"+c.Binary] = true
+		}
+	}
+	// If explicit backend was requested (e.g. "ncu" or "rocprofv3") even when not pre-detected in
+	// readiness dirs, try it once via bare binary name before falling back to remaining tiers.
+	if len(out) == 0 {
+		out = append(out, probe.ProfilerCandidate{
+			Tier:    inferBackendTier(explicit),
+			Backend: explicit,
+			Binary:  explicit,
+		})
+	}
+	for _, c := range ordered {
+		if !seen[c.Backend+":"+c.Binary] {
+			out = append(out, c)
+			seen[c.Backend+":"+c.Binary] = true
+		}
+	}
+	return out
+}
+
+func inferBackendTier(backend string) string {
+	switch backend {
+	case BackendNCU, BackendMcProfiler, BackendRocprofV3:
+		return "hardware_pmu"
+	case BackendNSys, BackendMcTracer:
+		return "timeline_tracer"
+	default:
+		return "compiler_static"
+	}
+}
+
+func composeCascadeResult(tier, backend, vendorSum, adapterTxt, irSum string, fallbacks []string) CascadeResult {
+	var sections []string
+	if vendorSum != "" {
+		sections = append(sections, vendorSum)
+	}
+	if adapterTxt != "" {
+		sections = append(sections, adapterTxt)
+	}
+	if irSum != "" {
+		sections = append(sections, irSum)
+	}
+	if len(fallbacks) > 0 && tier != "hardware_pmu" {
+		sections = append(sections, "degraded_from: "+fallbacks[0])
+	}
+	return CascadeResult{
+		TierUsed:    tier,
+		BackendUsed: backend,
+		Summary:     strings.Join(sections, "\n"),
+		Fallbacks:   fallbacks,
+	}
+}
+
+// diagnoseLoweredIRDir inspects cacheDir for lowered compiler IR files (.dlink-asm, .maca.s, .amdgcn,
+// .ptx, .ttgir, lowered.ir) and runs Rust DiagnoseIR on up to two representative artifacts.
+func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
+	if verifier == nil || strings.TrimSpace(cacheDir) == "" {
+		return ""
+	}
+	info, err := os.Stat(cacheDir)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	type irFile struct {
+		path string
+		hint string
+		prio int
+		size int64
+	}
+	var found []irFile
+	_ = filepath.WalkDir(cacheDir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return nil
+		}
+		hint, prio, ok := classifyIRPath(path)
+		if !ok {
+			return nil
+		}
+		st, serr := d.Info()
+		if serr != nil || st.Size() == 0 || st.Size() > 4*1024*1024 {
+			return nil
+		}
+		found = append(found, irFile{path: path, hint: hint, prio: prio, size: st.Size()})
+		return nil
+	})
+	if len(found) == 0 {
+		return ""
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		if found[i].prio != found[j].prio {
+			return found[i].prio < found[j].prio
+		}
+		if found[i].size != found[j].size {
+			return found[i].size > found[j].size
+		}
+		return found[i].path < found[j].path
+	})
+	var parts []string
+	seenFormat := make(map[string]bool)
+	for _, f := range found {
+		if len(parts) >= 2 {
+			break
+		}
+		raw, rerr := os.ReadFile(f.path)
+		if rerr != nil {
+			continue
+		}
+		rep, derr := verifier.DiagnoseIR(string(raw), f.hint)
+		if derr != nil || strings.TrimSpace(rep.Summary) == "" || (rep.TotalOps == 0 && rep.SpillOpCount == 0) {
+			continue
+		}
+		key := rep.Summary
+		if seenFormat[key] {
+			continue
+		}
+		seenFormat[key] = true
+		line := fmt.Sprintf("static_ir[%s]: %s", filepath.Base(f.path), strings.TrimSpace(rep.Summary))
+		if len(rep.Hints) > 0 {
+			line += " | hints: " + strings.Join(rep.Hints[:min(2, len(rep.Hints))], "; ")
+		}
+		parts = append(parts, line)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func classifyIRPath(path string) (hint string, prio int, ok bool) {
+	base := strings.ToLower(filepath.Base(path))
+	switch {
+	case strings.HasSuffix(base, ".dlink-asm") || strings.HasSuffix(base, ".maca.s") || strings.Contains(base, "dlink"):
+		return "maca_asm", 1, true
+	case strings.HasSuffix(base, ".amdgcn"):
+		return "amdgcn", 1, true
+	case strings.HasSuffix(base, ".ptx"):
+		return "ptx", 1, true
+	case base == "lowered.ir":
+		return "auto", 2, true
+	case strings.HasSuffix(base, ".ttgir"):
+		return "ttgir", 3, true
+	default:
+		return "", 99, false
+	}
+}
+
+func compactStr(raw string) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if len(s) > 180 {
+		return s[:180] + "..."
+	}
+	return s
+}
+
+func nonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}

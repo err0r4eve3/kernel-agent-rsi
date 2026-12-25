@@ -30,7 +30,7 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 	files, missing = CommandFiles(dir,
 		spec.CompileCmd, spec.ReferenceCmd, spec.ReferenceMultiCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
 		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
-		spec.InspectCmd)
+		spec.InspectCmd, spec.ProfileCmd)
 	files = append(files, abs)
 	for _, h := range spec.HarnessFiles {
 		p := resolveIn(dir, h)

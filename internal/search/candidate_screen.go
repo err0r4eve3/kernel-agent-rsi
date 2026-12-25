@@ -444,7 +444,7 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 		}
 	}
 	line += " (latency change, negative = faster)"
-	if (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil || r.cfg.ProfilerBackend != "") && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
+	if r.canProfile() && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
 		shouldProfile := true
 		if !c.submitted && r.cfg.EnableProfileClustering && r.sum.Telemetry.ProfileRuns > 1 {
 			r.mu.Lock()
@@ -452,7 +452,7 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 			r.mu.Unlock()
 		}
 		if shouldProfile {
-			profCases := selectProfileCases(r.cfg.Cases, c.caseLats)
+			profCases := r.selectHotspotCases(c.caseLats)
 			backend, prof, reason := r.runProfile(ctx, c.path, profCases, "")
 			kept := "not available: " + reason
 			if prof != "" {

@@ -338,3 +338,213 @@ def classify_oom_exception(exc: BaseException, side: str) -> tuple:
         tag = tag_map.get(side, "candidate_oom")
         return (True, tag, f"{tag}: {msg}")
     return (False, "faulted", msg)
+
+
+_HOST_EVENT_PREFIXES = (
+    "aten::",
+    "cuda",
+    "hip",
+    "mc",
+    "torch::",
+    "autograd::",
+    "profiler::",
+    "python",
+    " record",
+    "synchronize",
+)
+
+
+def format_subkernel_hotspots(kernel_times_us, top_k: int = 4) -> str:
+    """Aggregate [(kernel_name, duration_us), ...] into a descending % hotspot breakdown."""
+    totals = {}
+    counts = {}
+    for name, dur_us in kernel_times_us or ():
+        try:
+            val = float(dur_us)
+        except Exception:
+            continue
+        if not name or val <= 0:
+            continue
+        clean = str(name).strip()
+        if not clean:
+            continue
+        totals[clean] = totals.get(clean, 0.0) + val
+        counts[clean] = counts.get(clean, 0) + 1
+    total_us = sum(totals.values())
+    if total_us <= 0 or not totals:
+        return ""
+    ranked = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, int(top_k))]
+    items = []
+    for kname, kus in ranked:
+        pct = 100.0 * kus / total_us
+        short = kname if len(kname) <= 56 else (kname[:53] + "...")
+        items.append(f"{short}={pct:.1f}% ({kus:.1f}us x{counts[kname]})")
+    return "hotspots: " + ", ".join(items)
+
+
+def _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k: int = 4) -> str:
+    """Zero-privilege GPU stream-event fallback for @triton.jit sub-kernels (works on WSL2 /dev/dxg & locked containers)."""
+    if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
+        return ""
+    try:
+        from triton.runtime.jit import JITFunction
+    except Exception:
+        return ""
+    orig_run = getattr(JITFunction, "run", None)
+    if not callable(orig_run):
+        return ""
+    samples_by_slot = {}
+    has_sleep = hasattr(torch.cuda, "_sleep")
+
+    for _ in range(3):
+        events = []
+
+        def timed_run(self, *args, **kwargs):
+            # Queue a brief GPU sleep ahead of e0 so Python JIT cache-key hashing completes while
+            # the stream is still occupied, measuring pure back-to-back hardware kernel duration.
+            if has_sleep:
+                torch.cuda._sleep(500_000)
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            out = orig_run(self, *args, **kwargs)
+            e1.record()
+            kname = getattr(self, "__name__", "") or getattr(getattr(self, "fn", None), "__name__", "triton_kernel")
+            events.append((str(kname), e0, e1))
+            return out
+
+        try:
+            JITFunction.run = timed_run
+            run_once_fn()
+            torch.cuda.synchronize()
+        except Exception:
+            return ""
+        finally:
+            JITFunction.run = orig_run
+
+        for idx, (kname, e0, e1) in enumerate(events):
+            try:
+                us = float(e0.elapsed_time(e1)) * 1000.0
+                if us > 0:
+                    samples_by_slot.setdefault((idx, kname), []).append(us)
+            except Exception:
+                continue
+
+    pairs = []
+    for (_, kname), vals in sorted(samples_by_slot.items()):
+        vals.sort()
+        pairs.append((kname, vals[len(vals) // 2]))
+    return format_subkernel_hotspots(pairs, top_k=top_k)
+
+
+def capture_torch_subkernel_hotspots(run_once_fn, top_k: int = 4) -> str:
+    """Best-effort device sub-kernel hotspot capture via torch.profiler + Triton GPU event fallback (never raises)."""
+    torch = _try_import_torch()
+    if torch is None:
+        return ""
+    try:
+        from torch.profiler import ProfilerActivity, profile
+    except Exception:
+        return _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k=top_k)
+    acts = [ProfilerActivity.CPU]
+    if hasattr(ProfilerActivity, "CUDA"):
+        acts.append(ProfilerActivity.CUDA)
+    if hasattr(ProfilerActivity, "PrivateUse1"):
+        try:
+            acts.append(ProfilerActivity.PrivateUse1)
+        except Exception:
+            pass
+    try:
+        with profile(activities=acts, record_shapes=False) as prof:
+            run_once_fn()
+            if hasattr(torch, "cuda") and torch.cuda.is_available():
+                torch.cuda.synchronize()
+        pairs = []
+        for evt in prof.key_averages():
+            name = str(getattr(evt, "key", "") or getattr(evt, "name", "") or "").strip()
+            low = name.lower()
+            if not name or any(low.startswith(pfx) for pfx in _HOST_EVENT_PREFIXES):
+                continue
+            dev_us = float(
+                getattr(evt, "self_device_time_total", 0.0)
+                or getattr(evt, "self_cuda_time_total", 0.0)
+                or getattr(evt, "device_time_total", 0.0)
+                or getattr(evt, "cuda_time_total", 0.0)
+                or 0.0
+            )
+            is_dev = str(getattr(evt, "device_type", "")).upper().endswith(("CUDA", "HIP", "PRIVATEUSE1", "XPU"))
+            if dev_us > 0 and (is_dev or "::" not in name):
+                cnt = max(1, int(getattr(evt, "count", 1) or 1))
+                per_call = dev_us / cnt
+                for _ in range(cnt):
+                    pairs.append((name, per_call))
+        hot = format_subkernel_hotspots(pairs, top_k=top_k)
+        if hot:
+            return hot
+    except Exception:
+        pass
+    return _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k=top_k)
+
+
+def export_lowered_ir_artifacts(search_roots, out_cache_dir: str, max_files: int = 2) -> list:
+    """Copy representative lowered IR files (.dlink-asm/.amdgcn/.ptx/.ttgir) into out_cache_dir."""
+    import shutil
+
+    if not out_cache_dir:
+        return []
+    try:
+        os.makedirs(out_cache_dir, exist_ok=True)
+    except Exception:
+        return []
+    ext_prio = (
+        (".dlink-asm", 1),
+        (".maca.s", 1),
+        (".amdgcn", 2),
+        (".ptx", 2),
+        (".ttgir", 3),
+    )
+    found = []
+    out_abs = os.path.abspath(out_cache_dir)
+    for root in search_roots or ():
+        if not root or not os.path.exists(root):
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                low = fn.lower()
+                prio = None
+                for ext, p in ext_prio:
+                    if low.endswith(ext):
+                        prio = p
+                        break
+                if prio is None:
+                    continue
+                full = os.path.abspath(os.path.join(dirpath, fn))
+                try:
+                    sz = os.path.getsize(full)
+                except OSError:
+                    continue
+                if sz <= 0 or sz > 4 * 1024 * 1024:
+                    continue
+                found.append((prio, -sz, full, fn))
+    if not found:
+        return []
+    found.sort()
+    exported = []
+    seen_names = set()
+    for _, _, src_path, fn in found:
+        if len(exported) >= max(1, int(max_files)):
+            break
+        if fn in seen_names:
+            continue
+        seen_names.add(fn)
+        if os.path.dirname(src_path) == out_abs:
+            exported.append(src_path)
+            continue
+        dst_path = os.path.join(out_abs, fn)
+        try:
+            if os.path.abspath(src_path) != os.path.abspath(dst_path):
+                shutil.copy2(src_path, dst_path)
+            exported.append(dst_path)
+        except Exception:
+            continue
+    return exported

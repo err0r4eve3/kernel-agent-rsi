@@ -59,4 +59,33 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 			t.Fatalf("did not expect %s in UnlinkedVendorBins when on PATH", mcPath)
 		}
 	}
+
+	// 4. Platform-filtered OrderedCandidates prioritizes vendor Tier 1 -> Tier 2 and keeps full unlinked path.
+	tracerDir := filepath.Join(tmp, "opt-maca", "tools", "mcTracer")
+	cudaDir := filepath.Join(tmp, "cuda-bin")
+	rocmDir := filepath.Join(tmp, "rocm-bin")
+	for _, d := range []string{tracerDir, cudaDir, rocmDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mtPath := writeExec(tracerDir, "mcTracer")
+	ncuPath := writeExec(cudaDir, "ncu")
+	nsysPath := writeExec(cudaDir, "nsys")
+	rocPath := writeExec(rocmDir, "rocprofv3")
+
+	rMulti := DetectProfilerReadiness(pathDir, []string{vendorDir, tracerDir, cudaDir, rocmDir})
+	macaCands := rMulti.OrderedCandidates("metax-maca-xcore1500")
+	if len(macaCands) != 2 || macaCands[0].Backend != "mcprofiler" || macaCands[0].Binary != mcPath ||
+		macaCands[1].Backend != "mctracer" || macaCands[1].Binary != mtPath {
+		t.Fatalf("unexpected MACA candidates: %+v", macaCands)
+	}
+	cudaCands := rMulti.OrderedCandidates("sm_89")
+	if len(cudaCands) != 2 || cudaCands[0].Binary != ncuPath || cudaCands[1].Binary != nsysPath {
+		t.Fatalf("unexpected CUDA candidates: %+v", cudaCands)
+	}
+	rocmCands := rMulti.OrderedCandidates("gfx1100")
+	if len(rocmCands) < 1 || rocmCands[0].Backend != "rocprofv3" || rocmCands[0].Binary != rocPath {
+		t.Fatalf("unexpected ROCm candidates: %+v", rocmCands)
+	}
 }

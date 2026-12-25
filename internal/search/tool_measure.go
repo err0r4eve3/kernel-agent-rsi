@@ -12,8 +12,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 )
 
 // measureRoute names how a set of cases was timed. Latencies are only comparable within one route:
@@ -622,35 +620,4 @@ func clipMiddle(s string, maxBytes int) string {
 	}
 	half := maxBytes / 2
 	return strings.ToValidUTF8(s[:half], "") + "\n...[truncated]...\n" + strings.ToValidUTF8(s[len(s)-half:], "")
-}
-
-// runBackendProfiler runs a native profiler around the profile command, which executes the candidate.
-func (r *optimizeRun) runBackendProfiler(ctx context.Context, backend, srcPath string, cases []int, cacheDir string) (string, error) {
-	var parts []string
-	var firstErr error
-	for _, cid := range cases {
-		pp := profiler.NewProfilerProbe("prof-"+backend, profiler.RunConfig{
-			Ctx:         ctx,
-			Env:         adapter.HeldEnv(ctx),
-			Backend:     backend,
-			Command:     expandProfileCmd(r.cfg.ProfileCmd, srcPath, cid, cacheDir),
-			Verifier:    r.cfg.Verifier,
-			ArchSpec:    r.cfg.ArchSpec,
-			Cases:       []string{fmt.Sprintf("%d", cid)},
-			MemoryStore: r.cfg.MemoryStore,
-		})
-		rep := pp.Check(ctx)
-		summary, _ := rep.Metrics["summary"].(string)
-		if rep.Status == probe.StatusFail || summary == "" {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("case %d: %s", cid, strings.Join(rep.Reasons, "; "))
-			}
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("case %d: %s", cid, summary))
-	}
-	if len(parts) > 0 {
-		return strings.Join(parts, "\n"), nil
-	}
-	return "", firstErr
 }

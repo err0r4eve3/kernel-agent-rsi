@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -644,6 +645,31 @@ type CampaignNextView struct {
 // ToolHints implements tools.HintCarrier so MCP hosts receive throttled guidance in a separate <hint> block.
 func (v CampaignNextView) ToolHints() []string { return v.hints }
 
+// WarmBaselineProfile eagerly captures baseline-profile.txt on the root kernel when no baseline profile
+// exists yet, so Turn 1 of an external agent session starts directly from profiler-verified hotspots.
+func (s *CampaignService) WarmBaselineProfile(ctx context.Context, campaignID string) {
+	if s == nil {
+		return
+	}
+	o, closeDB, err := s.open(ctx, campaignID)
+	if err != nil {
+		return
+	}
+	defer closeDB()
+	if _, serr := os.Stat(filepath.Join(o.Dir, "eval", "baseline-profile.txt")); serr == nil {
+		return
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return
+	}
+	defer closeAll()
+	if !r.canProfile() {
+		return
+	}
+	r.loadBaselineProfile(ctx, true)
+}
+
 const recentSubmissions = 5
 
 // Next suggests a parent and a direction from the current ledger. It changes nothing.
@@ -714,15 +740,16 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		return nil, err
 	}
 	for _, sub := range subs {
-		if !sub.Terminal() {
+		switch {
+		case !sub.Terminal():
 			out.Pending = append(out.Pending, sub.ID)
-		} else {
+		default:
 			out.Recent = append(out.Recent, summarizeSubmission(sub))
 			switch {
 			case sub.ID == nonEmpty(prunedFrom(out.Parent.ID), out.Parent.ID):
-				out.Parent.Profile = submissionProfile(sub)
+				out.Parent.Profile = submissionProfileWithDir(o.Dir, sub)
 			case out.Champion != nil && sub.ID == nonEmpty(prunedFrom(out.Champion.ID), out.Champion.ID):
-				out.BestProfile = submissionProfile(sub)
+				out.BestProfile = submissionProfileWithDir(o.Dir, sub)
 			}
 		}
 	}
@@ -781,6 +808,45 @@ func submissionProfile(s store.Submission) string {
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
 	return clipMiddle(res.Profile, 1500)
+}
+
+func cachedProfilePath(campaignDir, sha string) string {
+	if strings.TrimSpace(campaignDir) == "" || strings.TrimSpace(sha) == "" {
+		return ""
+	}
+	return filepath.Join(campaignDir, "profiles", sha+".txt")
+}
+
+func readCachedSourceProfile(campaignDir, sha string) string {
+	p := cachedProfilePath(campaignDir, sha)
+	if p == "" {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return clipMiddle(strings.TrimSpace(string(b)), 1500)
+}
+
+func writeCachedSourceProfile(campaignDir, sha, text string) {
+	p := cachedProfilePath(campaignDir, sha)
+	if p == "" || strings.TrimSpace(text) == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
+		_ = os.WriteFile(p, []byte(text), 0o644)
+	}
+}
+
+func submissionProfileWithDir(campaignDir string, s store.Submission) string {
+	if p := submissionProfile(s); p != "" && !strings.HasPrefix(p, "not available:") {
+		return p
+	}
+	if cached := readCachedSourceProfile(campaignDir, s.SourceSHA256); cached != "" {
+		return cached
+	}
+	return submissionProfile(s)
 }
 
 func (r *optimizeRun) caseProgress() []CampaignCase {
@@ -1129,6 +1195,8 @@ type SubmissionNextState struct {
 	SynthesisHeadroomPct  float64                   `json:"synthesis_headroom_pct,omitempty"`
 	ArchivePivot          *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
 	ResidualDiagnosis     *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
+	HotspotProfile        string                    `json:"hotspot_profile,omitempty"`
+	ProfileTier           string                    `json:"profile_tier,omitempty"`
 	TeamDelta             []string                  `json:"team_delta,omitempty"`
 	RoutedTier            string                    `json:"routed_tier,omitempty"`
 }
@@ -1139,6 +1207,7 @@ type SubmissionReply struct {
 	Created          *bool                `json:"created,omitempty"`            // false: this source was submitted before
 	FusedEdits       int                  `json:"fused_edits,omitempty"`        // number of surgical inline edits fused into submit
 	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	HotspotProfile   string               `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
 	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
 	NextState        *SubmissionNextState `json:"next_state,omitempty"`
@@ -1638,8 +1707,66 @@ func (o *openCampaign) computeInlineNextState(ctx context.Context, current store
 	}
 	ns.ArchivePivot = selectHeterogeneousArchivePivot(arch, cases, trailingBarren, minPivotTurns)
 	ns.ResidualDiagnosis = buildOnlineResidualDiagnosis(allSubs, best != nil && best.ID != "root", trailingBarren, minPivotTurns)
+	ns.HotspotProfile, ns.ProfileTier = o.resolveActiveHotspotProfile(allSubs, current, best)
 
 	return ns
+}
+
+func extractProfileTierBadge(prof string) string {
+	if idx := strings.Index(prof, "tier="); idx >= 0 {
+		rest := prof[idx+len("tier="):]
+		for i, r := range rest {
+			if r == ' ' || r == ']' || r == '\n' || r == ';' {
+				return rest[:i]
+			}
+		}
+		return rest
+	}
+	firstLine := prof
+	if nl := strings.IndexByte(prof, '\n'); nl >= 0 {
+		firstLine = prof[:nl]
+	}
+	if lb := strings.IndexByte(firstLine, '['); lb >= 0 {
+		if rb := strings.IndexByte(firstLine[lb:], ']'); rb > 1 {
+			b := strings.ToLower(firstLine[lb+1 : lb+rb])
+			switch {
+			case strings.Contains(b, "ncu") || strings.Contains(b, "mcprofiler"):
+				return "hardware_pmu"
+			case strings.Contains(b, "nsys") || strings.Contains(b, "mctracer") || strings.Contains(b, "rocprofv3"):
+				if strings.Contains(b, "+") {
+					return "timeline_tracer+compiler_static"
+				}
+				return "timeline_tracer"
+			default:
+				return "compiler_static"
+			}
+		}
+	}
+	return ""
+}
+
+func (o *openCampaign) resolveActiveHotspotProfile(allSubs []store.Submission, current store.Submission, best *Candidate) (string, string) {
+	if p := submissionProfileWithDir(o.Dir, current); p != "" && !strings.HasPrefix(p, "not available:") {
+		return clipMiddle(p, 1200), extractProfileTierBadge(p)
+	}
+	if best != nil && best.ID != "" && best.ID != "root" {
+		targetID := nonEmpty(prunedFrom(best.ID), best.ID)
+		for i := len(allSubs) - 1; i >= 0; i-- {
+			if allSubs[i].ID == targetID {
+				if p := submissionProfileWithDir(o.Dir, allSubs[i]); p != "" && !strings.HasPrefix(p, "not available:") {
+					return clipMiddle(p, 1200), extractProfileTierBadge(p)
+				}
+				break
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(o.Dir, "eval", "baseline-profile.txt")); err == nil {
+		p := strings.TrimSpace(string(b))
+		if p != "" {
+			return clipMiddle(p, 1200), extractProfileTierBadge(p)
+		}
+	}
+	return "", ""
 }
 
 func mixedEffectNextStep(s store.Submission) string {
@@ -1759,6 +1886,33 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	hasUserFriction := strings.TrimSpace(a.Friction) != ""
+	wantsProfile := a.Profile || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != ""
+	if wantsProfile && !a.AutoPromote && !internalQuotaExempt {
+		if candBytes, rerr := os.ReadFile(a.Path); rerr == nil && len(candBytes) > 0 {
+			candSHA := hashContent(string(candBytes))
+			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
+				for idx := len(subs) - 1; idx >= 0; idx-- {
+					prev := subs[idx]
+					if prev.SourceSHA256 != candSHA || prev.Purpose != a.Purpose || prev.ParentID != parentID ||
+						!sameRequestedCases(prev.CasesJSON, a.Cases) || !submissionPassedCorrectness(prev) {
+						continue
+					}
+					alreadyProfiled := submissionProfileWithDir(o.Dir, prev) != "" &&
+						!strings.HasPrefix(submissionProfileWithDir(o.Dir, prev), "not available:")
+					if !alreadyProfiled || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != "" {
+						created := false
+						out, err := o.reply(ctx, prev)
+						out.Created = &created
+						out.FusedEdits = fusedCount
+						s.captureHotspotIfNeeded(ctx, o, prev, true, a.ProfileCases, a.ProfilerBackend, &out)
+						s.finalizeSubmissionReply(ctx, o, prev, a.Path, &out)
+						return out, err
+					}
+					break
+				}
+			}
+		}
+	}
 	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
 			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
@@ -1817,7 +1971,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		case a.WaitSeconds != nil:
 			waitDur = s.wait(a.WaitSeconds)
 		case a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeAblate:
-			if a.AutoPromote {
+			if a.AutoPromote || wantsProfile {
 				waitDur = s.wait(nil)
 			} else {
 				waitDur = min(s.fastWait(), s.wait(nil))
@@ -1853,14 +2007,172 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
 	out.FusedEdits = fusedCount
+	if wantsProfile {
+		if sub.Terminal() {
+			s.captureHotspotIfNeeded(ctx, o, sub, true, a.ProfileCases, a.ProfilerBackend, &out)
+		} else {
+			writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend)
+		}
+	}
 	s.finalizeSubmissionReply(ctx, o, sub, a.Path, &out)
 	return out, err
+}
+
+func sameRequestedCases(prevCasesJSON string, reqCases []int) bool {
+	var prev []int
+	_ = json.Unmarshal([]byte(prevCasesJSON), &prev)
+	norm := func(in []int) []int {
+		if len(in) == 0 {
+			return nil
+		}
+		cp := append([]int(nil), in...)
+		slices.Sort(cp)
+		return slices.Compact(cp)
+	}
+	return slices.Equal(norm(prev), norm(reqCases))
+}
+
+func pendingProfileRequestPath(campaignDir, subID string) string {
+	if strings.TrimSpace(campaignDir) == "" || strings.TrimSpace(subID) == "" {
+		return ""
+	}
+	return filepath.Join(campaignDir, "profiles", "pending-"+subID+".txt")
+}
+
+func writePendingProfileRequest(campaignDir, subID string, cases []int, backend string) {
+	p := pendingProfileRequestPath(campaignDir, subID)
+	if p == "" {
+		return
+	}
+	var cs []string
+	for _, c := range cases {
+		cs = append(cs, strconv.Itoa(c))
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
+		_ = os.WriteFile(p, []byte(strings.TrimSpace(backend)+"\n"+strings.Join(cs, ",")+"\n"), 0o644)
+	}
+}
+
+func consumePendingProfileRequest(campaignDir, subID string) (ok bool, cases []int, backend string) {
+	p := pendingProfileRequestPath(campaignDir, subID)
+	if p == "" {
+		return false, nil, ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false, nil, ""
+	}
+	_ = os.Remove(p)
+	lines := strings.Split(string(b), "\n")
+	if len(lines) > 0 {
+		backend = strings.TrimSpace(lines[0])
+	}
+	if len(lines) > 1 {
+		for _, tok := range strings.Split(strings.TrimSpace(lines[1]), ",") {
+			if cid, perr := strconv.Atoi(strings.TrimSpace(tok)); perr == nil {
+				cases = append(cases, cid)
+			}
+		}
+	}
+	return true, cases, backend
+}
+
+func submissionPassedCorrectness(s store.Submission) bool {
+	if s.ZeroGPUT0 || s.State != store.SubmissionDone {
+		return false
+	}
+	verdict, stage, _ := parseSubmissionDiag(s)
+	switch stage {
+	case "T0", "lint", "lock", "compile", "check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
+		return false
+	}
+	switch verdict {
+	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT", "FAIL_LINT", "FAIL_COMPILE", "FAIL_CHECK", "EVALUATION_ERROR":
+		return false
+	}
+	var qdoc struct {
+		Passed *bool `json:"passed"`
+	}
+	if json.Unmarshal([]byte(s.ResultJSON), &qdoc) == nil && qdoc.Passed != nil && !*qdoc.Passed {
+		return false
+	}
+	return true
+}
+
+// captureHotspotIfNeeded executes Point-3 profiling (explicit on-demand profile=true or automatic
+// stagnation window hotspot capture) on the slowest/requested cases when no profile is stored yet.
+func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCampaign, sub store.Submission, explicit bool, reqCases []int, backendOverride string, out *SubmissionReply) {
+	if out == nil || !sub.Terminal() || !submissionPassedCorrectness(sub) {
+		return
+	}
+	forceRefresh := explicit && (len(reqCases) > 0 || strings.TrimSpace(backendOverride) != "")
+	if !forceRefresh {
+		if existing := submissionProfileWithDir(o.Dir, sub); existing != "" && !strings.HasPrefix(existing, "not available:") {
+			out.HotspotProfile = existing
+			if out.NextState != nil {
+				out.NextState.HotspotProfile = clipMiddle(existing, 1200)
+				out.NextState.ProfileTier = extractProfileTierBadge(existing)
+			}
+			return
+		}
+	}
+	shouldCapture := explicit
+	if !shouldCapture && o.DB != nil {
+		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
+			tb := computeTrailingBarren(allSubs)
+			pivot := max(2, s.activeHintPolicy().StagnationPivotTurns)
+			if tb >= pivot && tb%pivot == 0 {
+				shouldCapture = true
+			}
+		}
+	}
+	if !shouldCapture {
+		return
+	}
+	r, closeAll, err := s.run(ctx, o)
+	if err != nil {
+		return
+	}
+	defer closeAll()
+	if !r.canProfile() && strings.TrimSpace(backendOverride) == "" {
+		return
+	}
+	srcPath := o.SourcePath(sub.SourceSHA256, nonEmpty(sub.SourceExt, filepath.Ext(o.baseline)))
+	if _, serr := os.Stat(srcPath); serr != nil {
+		return
+	}
+	cases := reqCases
+	if len(cases) == 0 {
+		candLats := extractSubmissionCaseLatencies(sub.ResultJSON, r.cfg.Cases)
+		if out.NextState != nil && len(out.NextState.LaggingCases) > 0 && len(candLats) == 0 {
+			cases = out.NextState.LaggingCases[:min(2, len(out.NextState.LaggingCases))]
+		} else {
+			cases = r.selectHotspotCases(candLats)
+		}
+	}
+	r.activeSubID = sub.ID
+	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, backendOverride)
+	if strings.TrimSpace(prof) == "" {
+		return
+	}
+	formatted := prof
+	if usedBackend != "" && usedBackend != "none" {
+		formatted = "[" + usedBackend + "] " + prof
+	}
+	writeCachedSourceProfile(o.Dir, sub.SourceSHA256, formatted)
+	out.HotspotProfile = clipMiddle(formatted, 1500)
+	if out.NextState != nil {
+		out.NextState.HotspotProfile = clipMiddle(formatted, 1200)
+		out.NextState.ProfileTier = extractProfileTierBadge(formatted)
+	}
 }
 
 func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCampaign, sub store.Submission, candPath string, out *SubmissionReply) {
 	if out == nil || !sub.Terminal() || sub.State != store.SubmissionDone {
 		return
 	}
+	pendOK, pendCases, pendBackend := consumePendingProfileRequest(o.Dir, sub.ID)
+	s.captureHotspotIfNeeded(ctx, o, sub, pendOK, pendCases, pendBackend, out)
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
 	pol := s.activeHintPolicy()

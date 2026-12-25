@@ -44,6 +44,9 @@ type CmdAdapterSpec struct {
 	// InspectCmd is optional. It prints a WorkloadReport as JSON for the comma-separated {cases}: the shape,
 	// stride, valid share and value range of the real inputs, which the agent cannot see otherwise.
 	InspectCmd []string `json:"inspect_workloads_cmd,omitempty"`
+	// ProfileCmd is optional. It executes a single {source} on {case} (optionally writing lowered IR
+	// into {cache_dir}) and prints a hotspot/bandwidth/resource summary; vendor profilers wrap this command.
+	ProfileCmd []string `json:"profile_cmd,omitempty"`
 	// ShiftingAllocSeed > 0 injects a deterministic 256B-aligned KARSI_ALLOC_OFFSET_BYTES per run
 	// to defeat data_ptr() address-keyed memoization caches.
 	ShiftingAllocSeed int `json:"shifting_alloc_seed,omitempty"`

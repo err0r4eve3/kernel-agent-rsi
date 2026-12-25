@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -388,6 +390,77 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	return rep, nil
 }
 
+func (r *optimizeRun) effectiveProfileCmd() []string {
+	if len(r.cfg.ProfileCmd) > 0 {
+		return r.cfg.ProfileCmd
+	}
+	if r.cfg.Adapter != nil {
+		return r.cfg.Adapter.ResolveProfileCmd()
+	}
+	return nil
+}
+
+func (r *optimizeRun) isSyntheticAdapter() bool {
+	return r.cfg.Adapter != nil && slices.Contains(r.cfg.Adapter.BridgeCmd, "adapter-synthetic")
+}
+
+func (r *optimizeRun) canProfile() bool {
+	return len(r.effectiveProfileCmd()) > 0 || r.cfg.T1Resident != nil || strings.TrimSpace(r.cfg.ProfilerBackend) != ""
+}
+
+// selectHotspotCases orders up to two representative cases with the primary bottleneck case FIRST
+// (highest excess latency over roofline floor, highest headroom, or slowest measured latency) so
+// single-case vendor PMU profilers always inspect the true bottleneck shape first.
+func (r *optimizeRun) selectHotspotCases(caseLats map[int]float64) []int {
+	cases := r.cfg.Cases
+	if len(cases) == 0 {
+		return nil
+	}
+	if len(cases) == 1 {
+		return []int{cases[0]}
+	}
+	lats := caseLats
+	if len(lats) == 0 {
+		lats = r.baselineUs
+	}
+	floors := r.solFloorsUs()
+	bestCid := -1
+	bestScore := -1.0
+	fastestCid := cases[0]
+	fastestLat := -1.0
+	for _, cid := range cases {
+		lat := lats[cid]
+		if lat > 0 && (fastestLat < 0 || lat < fastestLat) {
+			fastestLat = lat
+			fastestCid = cid
+		}
+		score := lat
+		if fl := floors[cid]; lat > 0 && fl > 0 && lat > fl {
+			score = lat - fl
+		} else if hr := r.headroomUs[cid]; score <= 0 && hr > 0 {
+			score = hr
+		}
+		if score > bestScore {
+			bestScore = score
+			bestCid = cid
+		}
+	}
+	if bestCid < 0 || bestScore <= 0 {
+		pair := selectProfileCases(cases, lats)
+		if len(pair) == 2 {
+			return []int{pair[1], pair[0]}
+		}
+		return pair
+	}
+	if fastestCid != bestCid {
+		return []int{bestCid, fastestCid}
+	}
+	if cases[0] != bestCid {
+		return []int{bestCid, cases[0]}
+	}
+	return []int{bestCid, cases[len(cases)-1]}
+}
+
 // runProfile profiles one source via the unified scheduler (ResourceProfile) so lock paths and receipts stay unified.
 func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []int, backendOverride string) (usedBackend, text, reason string) {
 	eff := strings.ToLower(strings.TrimSpace(backendOverride))
@@ -395,7 +468,7 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 		eff = strings.ToLower(strings.TrimSpace(r.cfg.ProfilerBackend))
 	}
 	if len(cases) == 0 {
-		cases = selectProfileCases(r.cfg.Cases, nil)
+		cases = r.selectHotspotCases(nil)
 	}
 	cacheDir := r.sourceCacheDir(srcPath)
 	runLocked := func(sctx context.Context) error {
@@ -426,76 +499,78 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 }
 
 func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cases []int, eff, cacheDir string) (usedBackend, text, reason string) {
-	var reasons []string
-	resident := func() string {
-		if r.cfg.T1Resident == nil {
-			reasons = append(reasons, "no resident worker is configured (--resident-cmd)")
-			return ""
+	tmpl := r.effectiveProfileCmd()
+	if eff != "" && eff != "auto" && eff != "resident" && len(tmpl) > 0 && strings.Contains(strings.Join(tmpl, " "), "{backend}") {
+		expanded := make([]string, len(tmpl))
+		for i, a := range tmpl {
+			expanded[i] = strings.ReplaceAll(a, "{backend}", eff)
 		}
-		p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, r.sharedCache)
-		if perr != nil {
-			reasons = append(reasons, "resident worker: "+trimMax(perr.Error(), 400))
-			return ""
+		if p := runProfileCases(lctx, expanded, srcPath, cases, cacheDir, r.defaultDev); p != "" {
+			return eff, p, ""
 		}
-		return p
+		return "none", "", "profile_cmd failed or printed nothing"
 	}
-	profileCmd := func(tmpl []string) string {
-		if len(tmpl) == 0 {
-			reasons = append(reasons, "no profile_cmd is configured")
-			return ""
-		}
-		p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev)
-		if p == "" {
-			reasons = append(reasons, "profile_cmd failed or printed nothing")
-		}
-		return p
-	}
-	finish := func() (string, string, string) { return "none", "", strings.Join(reasons, "; ") }
 
-	if eff == "resident" {
-		if p := resident(); p != "" {
-			return "resident", p, ""
-		}
-		return finish()
+	var readinessOverride *probe.ProfilerReadiness
+	// Keep synthetic unit-test adapters hermetic unless an explicit profiler backend was requested.
+	if r.isSyntheticAdapter() && (eff == "" || eff == "auto") {
+		empty := probe.ProfilerReadiness{Tier: "none"}
+		readinessOverride = &empty
 	}
-	if eff != "" && eff != "auto" {
-		switch {
-		case len(r.cfg.ProfileCmd) == 0:
-			reasons = append(reasons, "backend "+eff+" needs profile_cmd: it is the command that runs the candidate")
-		case strings.Contains(strings.Join(r.cfg.ProfileCmd, " "), "{backend}"):
-			tmpl := make([]string, len(r.cfg.ProfileCmd))
-			for i, a := range r.cfg.ProfileCmd {
-				tmpl[i] = strings.ReplaceAll(a, "{backend}", eff)
+
+	var primaryCmd []string
+	var primaryCases []string
+	if len(tmpl) > 0 && len(cases) > 0 {
+		primaryCmd = expandProfileCmd(tmpl, srcPath, cases[0], cacheDir)
+		primaryCases = []string{strconv.Itoa(cases[0])}
+	}
+
+	adapterFn := func() (string, string, string) {
+		var reasons []string
+		if r.cfg.T1Resident != nil {
+			p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, r.sharedCache)
+			if perr == nil && strings.TrimSpace(p) != "" {
+				return "resident", p, ""
 			}
-			if p := profileCmd(tmpl); p != "" {
-				return eff, p, ""
+			if perr != nil {
+				reasons = append(reasons, "resident worker: "+trimMax(perr.Error(), 400))
 			}
-		default:
-			if r.cfg.Verifier != nil {
-				p, perr := r.runBackendProfiler(lctx, eff, srcPath, cases, cacheDir)
-				if p != "" {
-					return eff, p, ""
-				}
-				if perr != nil {
-					reasons = append(reasons, trimMax(perr.Error(), 400))
-				}
-			}
-			if p := profileCmd(r.cfg.ProfileCmd); p != "" {
+		} else {
+			reasons = append(reasons, "no resident worker is configured (--resident-cmd)")
+		}
+		if len(tmpl) > 0 {
+			if p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev); strings.TrimSpace(p) != "" {
 				return "profile_cmd", p, ""
 			}
+			reasons = append(reasons, "profile_cmd failed or printed nothing")
+		} else {
+			reasons = append(reasons, "no profile_cmd is configured")
 		}
-		if p := resident(); p != "" {
-			return "resident", p, ""
-		}
-		return finish()
+		return "none", "", strings.Join(reasons, "; ")
 	}
-	if p := resident(); p != "" {
-		return "resident", p, ""
+
+	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
+	res := profiler.RunCascade(profiler.CascadeConfig{
+		Base: profiler.RunConfig{
+			Ctx:         lctx,
+			Env:         adapter.HeldEnv(lctx),
+			Command:     primaryCmd,
+			Verifier:    r.cfg.Verifier,
+			ArchSpec:    r.cfg.ArchSpec,
+			Cases:       primaryCases,
+			MemoryStore: r.cfg.MemoryStore,
+		},
+		ExplicitBackend:  eff,
+		PlatformHint:     platformHint,
+		CacheDir:         cacheDir,
+		Readiness:        readinessOverride,
+		ProbeRegistry:    r.probeReg,
+		AdapterProfileFn: adapterFn,
+	})
+	if strings.TrimSpace(res.Summary) == "" {
+		return "none", "", res.Reason
 	}
-	if p := profileCmd(r.cfg.ProfileCmd); p != "" {
-		return "profile_cmd", p, ""
-	}
-	return finish()
+	return res.BackendUsed, res.Summary, ""
 }
 
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
@@ -589,20 +664,24 @@ func (r *optimizeRun) computeHeadroom() {
 }
 
 func (r *optimizeRun) profileBaseline(ctx context.Context) {
-	if r.cfg.ProfileSummary == "" && (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil) && len(r.cfg.Cases) > 0 {
-		var prof string
+	if r.cfg.ProfileSummary == "" && r.canProfile() && len(r.cfg.Cases) > 0 {
+		var prof, usedBackend string
 		r.probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
-			profCases := selectProfileCases(r.cfg.Cases, nil)
-			_, prof, _ = r.runProfile(pctx, r.cfg.ControlPath, profCases, "")
+			profCases := r.selectHotspotCases(r.baselineUs)
+			usedBackend, prof, _ = r.runProfile(pctx, r.cfg.ControlPath, profCases, "")
 			st := probe.StatusPass
 			if prof == "" {
 				st = probe.StatusWarn
 			}
-			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof), "cases": len(profCases)}}
+			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof), "cases": len(profCases), "backend": usedBackend}}
 		}))
 		_, _ = r.probeReg.RunOne(ctx, "baseline-profile")
 		if prof != "" {
-			r.cfg.ProfileSummary = "baseline (root):\nprofile: " + prof
+			header := "baseline (root)"
+			if usedBackend != "" && usedBackend != "none" {
+				header += " [" + usedBackend + "]"
+			}
+			r.cfg.ProfileSummary = header + ":\nprofile: " + prof
 			r.sum.Telemetry.ProfileRuns++
 		}
 	}

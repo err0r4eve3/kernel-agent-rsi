@@ -1977,6 +1977,7 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let format = detect_ir_format(ir_text, format_hint);
     let re_llvm_vec = Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
     let re_ptx_ld = Regex::new(r"\bld\.global(?:\.[a-z0-9]+)*").unwrap();
+    let re_spill_bytes = Regex::new(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)").unwrap();
 
     let mut total_ops = 0usize;
     let mut sync_barrier_count = 0usize;
@@ -2006,6 +2007,19 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             continue;
         }
         let low = line.to_ascii_lowercase();
+        for caps in re_spill_bytes.captures_iter(&low) {
+            if let Ok(nb) = caps[1].parse::<usize>() {
+                if nb > 0 {
+                    spill_op_count += 1;
+                }
+            }
+        }
+        if low.starts_with("maca info")
+            || low.starts_with("function properties for ")
+            || low.contains("bytes stack frame")
+        {
+            continue;
+        }
         total_ops += 1;
 
         if format == "ptx" {
@@ -2059,7 +2073,10 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             {
                 sync_barrier_count += 1;
             }
-            if low.contains("alloca ") && (low.contains("spill") || low.contains("addrspace(5)")) {
+            if (low.contains("alloca ") && (low.contains("spill") || low.contains("addrspace(5)")))
+                || low.starts_with("scratch_load")
+                || low.starts_with("scratch_store")
+            {
                 spill_op_count += 1;
             }
             if low.contains("load ") || low.contains("tt.load") {

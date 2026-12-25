@@ -147,9 +147,36 @@ else:
                 self.assertEqual(parsed_s["n_regs"], 96)
                 self.assertEqual(len(parsed_s["samples_us"]), 12)
 
-                # Reject non-fused 2-kernel calls.
+                # Reject non-fused 2-kernel calls in bench-multi, while profile decomposes their hotspot % shares and exports dlink-asm.
                 os.environ["C600_BENCH_CMD"] = f"{sys.executable} {mock_py} two_kernels"
                 self.assertNotEqual(adp.main(["bench-multi", "--artifact", str(artifact), "--cases", "4"]), 0)
+
+                src_cu = td_path / "cand_src.cu"
+                src_cu.write_text("__global__ void fused_dense_k() {}\n", encoding="utf-8")
+                cache_dir = td_path / "prof_cache"
+                fake_build = td_path / "fake_dense_build.py"
+                fake_build.write_text(
+                    "import os, shutil, sys\n"
+                    "shutil.copy2(os.environ['KARSI_CAND_SOURCE'], os.environ['KARSI_CAND_ARTIFACT'])\n"
+                    "sys.stderr.write('maca info : Used 104 MTregisters, 0 bytes spill stores, 16384 bytes shared mem\\n')\n",
+                    encoding="utf-8",
+                )
+                old_build = os.environ.get("C600_BUILD_CMD")
+                try:
+                    os.environ["C600_BUILD_CMD"] = f"{sys.executable} {fake_build}"
+                    buf_p = io.StringIO()
+                    with redirect_stdout(buf_p):
+                        rc_p = adp.main(["profile", "--source", str(src_cu), "--case", "4", "--cache-dir", str(cache_dir)])
+                    self.assertEqual(rc_p, 0)
+                    prof_out = buf_p.getvalue()
+                    self.assertIn("hotspots:", prof_out)
+                    self.assertIn("n_regs=104", prof_out)
+                    self.assertTrue((cache_dir / "candidate.dlink-asm").is_file())
+                finally:
+                    if old_build is None:
+                        os.environ.pop("C600_BUILD_CMD", None)
+                    else:
+                        os.environ["C600_BUILD_CMD"] = old_build
             finally:
                 if old_cmd is None:
                     os.environ.pop("C600_BENCH_CMD", None)

@@ -312,6 +312,12 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 			"Schedule/register edit %s (%s) yielded %s. Before abandoning this direction, check for compiler ir_noop or post-RA WAR/WAW register reuse blocking: diag_ir(path=<candidate_ir>, control_path=<parent_ir>, intended_family=%q)",
 			s.ID, s.Family, verdict, s.Family,
 		))
+	} else if (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION") &&
+		submissionProfileWithDir(o.Dir, s) == "" && len(hints) < 3 {
+		hints = append(hints, fmt.Sprintf(
+			"Submission %s was slower (%s) without a candidate hotspot profile. To pinpoint which sub-kernel %% share or lowered-IR stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%q, parent=%q, purpose=\"quick\", profile=true)",
+			s.ID, verdict, srcPath, parent,
+		))
 	}
 	if len(related) > 0 {
 		top := related[0]

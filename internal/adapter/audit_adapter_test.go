@@ -33,3 +33,41 @@ func TestCommandFilesResolvesRepoRootRelativeAndFlagsMissingScripts(t *testing.T
 		t.Fatalf("expected missing_helper.py in missing, got %v", missing)
 	}
 }
+
+func TestSealedFilesAndResolveProfileCmd(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	profScript := filepath.Join(dir, "prof_helper.py")
+	benchScript := filepath.Join(dir, "bench_helper.py")
+	for _, p := range []string{profScript, benchScript} {
+		if err := os.WriteFile(p, []byte("print('ok')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	specPath := filepath.Join(dir, "adapter-spec.json")
+	specJSON := `{
+  "bench_cmd": ["python3", "{spec_dir}/bench_helper.py", "--source", "{source}", "--case", "{case}", "--samples", "{samples}"],
+  "profile_cmd": ["python3", "{spec_dir}/prof_helper.py", "profile", "--source", "{source}", "--case", "{case}", "--cache-dir", "{cache_dir}"]
+}`
+	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sealed, missing, err := SealedFiles(specPath)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("SealedFiles err=%v missing=%v", err, missing)
+	}
+	hasProf := false
+	for _, s := range sealed {
+		if s == profScript {
+			hasProf = true
+		}
+	}
+	if !hasProf {
+		t.Fatalf("expected profile_cmd script %q in sealed files, got %v", profScript, sealed)
+	}
+	runner := &Runner{BridgeCmd: []string{"karsi", "adapter-cmd", "--spec", specPath}}
+	got := runner.ResolveProfileCmd()
+	if len(got) < 3 || got[1] != profScript {
+		t.Fatalf("expected expanded profile_cmd with %q, got %v", profScript, got)
+	}
+}

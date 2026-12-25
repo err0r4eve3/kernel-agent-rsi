@@ -33,12 +33,14 @@ from eval_rules import (  # noqa: E402
     build_high_logit_override,
     build_masked_neginf_override,
     build_strided_view_override,
+    capture_torch_subkernel_hotspots,
     check_double_run_determinism,
     check_output_layouts,
     check_reference_locked_dtype,
     check_storage_disjoint,
     classify_oom_exception,
     counts_to_offsets,
+    export_lowered_ir_artifacts,
     load_or_cache_fi_replay_outputs,
     power_of_two_fullscale_divisor,
     query_b_seed_offset,
@@ -1269,13 +1271,18 @@ def profile_case(defn, case, wl, fn, inputs):
     med = times[len(times) // 2]
     nbytes = bytes_moved(defn, wl, inputs, outs)
     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
-    return (f"case {case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
+    hot = capture_torch_subkernel_hotspots(lambda: fn(**inputs))
+    line = (f"case {case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
             f"{gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)")
+    if hot:
+        line += "; " + hot
+    return line
 
 
 def profile_kernels():
-    """Triton metadata of every kernel in the current TRITON_CACHE_DIR."""
+    """Deduplicated Triton metadata of every kernel in the current TRITON_CACHE_DIR."""
     parts = []
+    seen = set()
     root = os.environ.get("TRITON_CACHE_DIR", "")
     for meta in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
         try:
@@ -1285,8 +1292,11 @@ def profile_kernels():
             continue
         if not isinstance(m, dict) or "num_warps" not in m:
             continue
-        parts.append(f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
-                     f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}")
+        kline = (f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
+                 f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}")
+        if kline not in seen:
+            seen.add(kline)
+            parts.append(kline)
     return parts
 
 
@@ -1294,6 +1304,8 @@ def cmd_profile(defn):
     wl = load_workload(ARGS.case)
     inputs, _ = build_inputs(defn, wl, ARGS.seed)
     line = profile_case(defn, ARGS.case, wl, load_candidate(), inputs)
+    if ARGS.cache_dir:
+        export_lowered_ir_artifacts([os.environ.get("TRITON_CACHE_DIR", "")], ARGS.cache_dir)
     print("; ".join([line] + profile_kernels()))
 
 
@@ -1467,7 +1479,8 @@ def cmd_resident(defn):
 
     def profile(req):
         base = int(req.get("seed") or ARGS.seed)
-        fn = get_fn(req, *open_source(req))
+        src_sha, triton_dir = open_source(req)
+        fn = get_fn(req, src_sha, triton_dir)
         lines = []
         for case in [int(c) for c in req.get("cases") or []]:
             (wl, inputs, fresh, _, _, _, set_a, _, _, _), _ = get_case_data(case, base + case)
@@ -1476,6 +1489,9 @@ def cmd_resident(defn):
             lines.append(profile_case(defn, case, wl, fn, inputs))
         if not lines:
             raise ValueError("profile needs a non-empty cases list")
+        req_cache = req.get("cache_dir") or ""
+        if req_cache:
+            export_lowered_ir_artifacts([triton_dir], req_cache)
         return "\n".join(lines + profile_kernels())
 
     def measure(req, cases):

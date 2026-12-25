@@ -95,6 +95,52 @@ func (r *Runner) InspectWorkloads(ctx context.Context, cases []int, timeout time
 	return rep, nil
 }
 
+// ResolveProfileCmd returns the expanded profile_cmd template declared in the adapter spec
+// (expanding {spec_dir} to the spec directory), or synthesizes a lightweight 2-sample bench_cmd
+// fallback when no separate compile_cmd/{artifact} step is required.
+func (r *Runner) ResolveProfileCmd() []string {
+	if r == nil {
+		return nil
+	}
+	specPath, _, spec, ok := r.bridgeSpec()
+	if !ok {
+		return nil
+	}
+	dir, err := filepath.Abs(filepath.Dir(specPath))
+	if err != nil {
+		dir = filepath.Dir(specPath)
+	}
+	if len(spec.ProfileCmd) > 0 {
+		out := make([]string, len(spec.ProfileCmd))
+		for i, tok := range spec.ProfileCmd {
+			out[i] = strings.ReplaceAll(tok, "{spec_dir}", dir)
+		}
+		return out
+	}
+	if len(spec.CompileCmd) == 0 && len(spec.BenchCmd) > 0 {
+		needsArtifact := false
+		for _, tok := range spec.BenchCmd {
+			if strings.Contains(tok, "{artifact}") {
+				needsArtifact = true
+				break
+			}
+		}
+		if !needsArtifact {
+			out := make([]string, len(spec.BenchCmd))
+			for i, tok := range spec.BenchCmd {
+				s := strings.ReplaceAll(tok, "{spec_dir}", dir)
+				s = strings.ReplaceAll(s, "{samples}", "2")
+				s = strings.ReplaceAll(s, "{seed}", "0")
+				s = strings.ReplaceAll(s, "{flush_bytes}", "0")
+				s = strings.ReplaceAll(s, "{mode}", "public")
+				out[i] = s
+			}
+			return out
+		}
+	}
+	return nil
+}
+
 // DeriveWorkloadTags summarizes a WorkloadReport into canonical applicability tags
 // (such as non_unit_stride, sparse_valid, scattered_access, short_row, long_row and dtypes)
 // for cross-campaign playbook screening and behavioral rubric checks.

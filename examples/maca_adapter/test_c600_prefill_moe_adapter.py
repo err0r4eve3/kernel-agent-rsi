@@ -154,7 +154,7 @@ maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, static
                 "if '--accuracy' in args:\n"
                 "    doc = {'cases': {b: {'finite': True, 'relative_l2': 0.001, 'cosine': 0.99999, 'graph': {'passed': True, 'bitwise_equal': True}} for b in batches}}\n"
                 "else:\n"
-                "    doc = {'cases': {b: {'samples_us': [100.0, 102.0]} for b in batches}}\n"
+                "    doc = {'cases': {b: {'samples_us': [100.0, 102.0], 'subkernels': [{'name': 'moe_up_gate', 'duration_us': 64.0}, {'name': 'moe_down', 'duration_us': 36.0}]} for b in batches}}\n"
                 "out.write_text(json.dumps(doc), encoding='utf-8')\n",
                 encoding="utf-8",
             )
@@ -183,6 +183,15 @@ maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, static
                     self.assertEqual(moe.main(["bench-single", "--artifact", str(art), "--case", "1"]), 0)
                 bs_doc = json.loads(bs_buf.getvalue())
                 self.assertEqual(bs_doc["samples_us"], [100.0, 102.0])
+
+                cache_dir = root / "moe_prof_cache"
+                pr_buf = io.StringIO()
+                with redirect_stdout(pr_buf):
+                    self.assertEqual(moe.main(["profile", "--source", str(src), "--case", "10", "--cache-dir", str(cache_dir)]), 0)
+                pr_out = pr_buf.getvalue()
+                self.assertIn("hotspots: moe_up_gate=64.0% (64.0us), moe_down=36.0% (36.0us)", pr_out)
+                self.assertIn("moe_g2_m32_kernel(mtreg=120", pr_out)
+                self.assertTrue((cache_dir / "candidate.dlink-asm").is_file())
 
 
 if __name__ == "__main__":

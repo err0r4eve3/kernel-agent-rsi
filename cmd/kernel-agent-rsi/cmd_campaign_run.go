@@ -126,6 +126,27 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 	for _, hf := range st.HardwareFacts {
 		fmt.Fprintf(&sb, "- Hardware: %s\n", hf)
 	}
+	activeProfile := strings.TrimSpace(st.BestProfile)
+	if activeProfile == "" {
+		activeProfile = strings.TrimSpace(st.Parent.Profile)
+	}
+	if activeProfile == "" {
+		activeProfile = strings.TrimSpace(st.BaselineProfile)
+	}
+	if activeProfile != "" {
+		sb.WriteString("- Active Profiler Hotspot (anchor optimizations here):\n")
+		for _, pl := range strings.Split(activeProfile, "\n") {
+			if pl = strings.TrimSpace(pl); pl != "" {
+				fmt.Fprintf(&sb, "  %s\n", pl)
+			}
+		}
+	}
+	if len(st.Headroom) > 0 {
+		sb.WriteString("- Roofline Headroom:\n")
+		for _, hl := range st.Headroom[:min(4, len(st.Headroom))] {
+			fmt.Fprintf(&sb, "  %s\n", hl)
+		}
+	}
 	if len(st.Workloads) > 0 {
 		sb.WriteString("- Workloads:\n")
 		for _, w := range st.Workloads {
@@ -554,6 +575,9 @@ func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, err
 
 func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	total := min(maxParallelCampaignWorkers, max(1, l.workers))
+	if l.service != nil {
+		l.service.WarmBaselineProfile(ctx, l.campaign)
+	}
 	st, err := l.status(ctx)
 	if err != nil {
 		return err
@@ -648,6 +672,9 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 	journal := filepath.Join(dir, "sessions.jsonl")
 	first := nextSessionIndex(dir, journal)
 
+	if l.workerID <= 1 && l.service != nil {
+		l.service.WarmBaselineProfile(ctx, l.campaign)
+	}
 	st, err := l.status(ctx)
 	if err != nil {
 		return err

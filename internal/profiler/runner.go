@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -112,10 +113,17 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 				}
 			}
 		}
-		if _, stderr, err := cfg.runIsolated(ctx, workDir, argv); err != nil {
+		stdout, stderr, err := cfg.runIsolated(ctx, workDir, argv)
+		if err != nil {
 			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
 		}
-		return ParseMcProfilerPath(outDir)
+		if prof, perr := ParseMcProfilerPath(outDir); perr == nil {
+			return prof, nil
+		} else if trimmed := bytes.TrimSpace(stdout); len(trimmed) > 0 && trimmed[0] == '{' {
+			return ParseMcProfilerJSON(trimmed)
+		} else {
+			return RawProfile{}, perr
+		}
 
 	case BackendMcTracer:
 		argv := BuildMcTracerCommand(cfg, outDir)
@@ -125,6 +133,13 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		return ParseMcProfilerPath(outDir)
 
 	case BackendRocprofV3:
+		if runtime.GOOS == "linux" && (cfg.ProfilerBin == "" || strings.EqualFold(filepath.Base(cfg.ProfilerBin), "rocprofv3")) {
+			if _, kfdErr := os.Stat("/dev/kfd"); os.IsNotExist(kfdErr) {
+				if _, dxgErr := os.Stat("/dev/dxg"); dxgErr == nil {
+					return RawProfile{}, fmt.Errorf("rocprofv3 skipped on WSL2 (/dev/dxg without /dev/kfd)")
+				}
+			}
+		}
 		argv := BuildRocprofV3Command(cfg, outDir)
 		if _, stderr, err := cfg.runIsolated(ctx, "", argv); err != nil {
 			return RawProfile{}, fmt.Errorf("rocprofv3 failed: %w (stderr=%s)", err, string(stderr))
@@ -309,10 +324,17 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 	})
 }
 
-// summarizeReport renders the diagnosis of the slowest kernels in a few lines.
+// summarizeReport renders the diagnosis of the slowest kernels in a few lines, including per-subkernel
+// GPU time share (%) when multiple sub-kernels are present.
 func summarizeReport(rep verify.ProfileAnalysisReport) string {
 	kernels := append([]verify.KernelDiagnosis(nil), rep.Kernels...)
 	sort.SliceStable(kernels, func(i, j int) bool { return deviceUs(kernels[i]) > deviceUs(kernels[j]) })
+	var totalUs float64
+	for _, k := range kernels {
+		if us := deviceUs(k); us > 0 {
+			totalUs += us
+		}
+	}
 	var lines []string
 	for i, k := range kernels {
 		if i >= 3 {
@@ -320,7 +342,11 @@ func summarizeReport(rep verify.ProfileAnalysisReport) string {
 		}
 		line := fmt.Sprintf("%s: bottleneck=%s", k.Name, k.Bottleneck)
 		if us := deviceUs(k); us > 0 {
-			line += fmt.Sprintf(", %.1fus", us)
+			if len(kernels) > 1 && totalUs > 0 {
+				line += fmt.Sprintf(", hotspot=%.1f%% (%.1fus)", 100.0*us/totalUs, us)
+			} else {
+				line += fmt.Sprintf(", %.1fus", us)
+			}
 		}
 		if k.Occupancy.OccupancyPct != nil {
 			line += fmt.Sprintf(", occupancy=%.0f%% (limit: %s)", *k.Occupancy.OccupancyPct, k.Occupancy.LimitingFactor)

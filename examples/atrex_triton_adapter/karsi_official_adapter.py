@@ -29,9 +29,11 @@ if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 from karsi_py_eval import (  # noqa: E402
+    capture_torch_subkernel_hotspots,
     check_raw_outputs_integrity,
     classify_oom_exception as classify_oom_exc,
     detect_overlapping_output_indices,
+    export_lowered_ir_artifacts,
     fast_native_signature,
     power_of_two_fullscale_divisor,
 )
@@ -1620,24 +1622,33 @@ def main(argv=None):
         rinfo = prob["roof"].get("shapes", {}).get(sid, {})
         nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
         gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+        hot = capture_torch_subkernel_hotspots(lambda: fn(**inputs_a))
         meta = extract_triton_compile_metadata(mod)
         parts = [
             f"case {args.case} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
             f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
         ]
+        if hot:
+            parts.append(hot)
         if meta:
             parts.append(f"compile_meta: n_regs={meta.get('n_regs', '-')} n_spills={meta.get('n_spills', 0)} shared_bytes={meta.get('shared_bytes', 0)}")
         root = os.environ.get("TRITON_CACHE_DIR", "")
+        if args.cache_dir:
+            export_lowered_ir_artifacts([root], args.cache_dir)
+        seen_kmeta = set()
         for meta_p in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
             try:
                 m = json.load(open(meta_p))
             except Exception:
                 continue
             if isinstance(m, dict) and "num_warps" in m:
-                parts.append(
+                kline = (
                     f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
                     f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}"
                 )
+                if kline not in seen_kmeta:
+                    seen_kmeta.add(kline)
+                    parts.append(kline)
         print("; ".join(parts))
 
     def _sha256_file(path):
@@ -1813,10 +1824,16 @@ def main(argv=None):
                     rinfo = prob["roof"].get("shapes", {}).get(sid, {})
                     nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
                     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
-                    lines.append(
+                    hot = capture_torch_subkernel_hotspots(lambda: fn(**ia))
+                    line = (
                         f"case {c} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
                         f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
                     )
+                    if hot:
+                        line += "; " + hot
+                    lines.append(line)
+                if req_cache:
+                    export_lowered_ir_artifacts([cache_dir], req_cache)
                 meta = extract_triton_compile_metadata(mod, cache_dir)
                 if meta:
                     lines.append(

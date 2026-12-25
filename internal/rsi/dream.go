@@ -35,11 +35,284 @@ func oneLineField(s string) string {
 	return strings.TrimSpace(s)
 }
 
-const maxDreamSectionLines = 8
+const (
+	maxDreamSectionLines = 8
+	// maxDreamNoteBytes bounds any single synthesized L1 policy note.
+	maxDreamNoteBytes = 6144
+	// maxDreamTotalBytes enforces RSI-Kernel's 24 KB frozen policy serialization ceiling
+	// across generations (P1 -> P2 -> P3) so parent inheritance never bloats prompt budgets.
+	maxDreamTotalBytes = 24576
+)
 
 type dreamGroupKey struct {
 	arch string
 	fam  string
+}
+
+type parsedParentNote struct {
+	slug    string
+	sources []string
+	gains   []string
+	antis   []string
+	rules   []string
+	obs     []string
+	raw     string
+}
+
+var episodeTagInBulletRe = func(line string) (epID string, kind string) {
+	// Matches `- [arch] [ep-id] `KIND`: ...` or `- [ep-id] `KIND`: ...`
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
+	for strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end <= 1 {
+			break
+		}
+		tok := strings.TrimSpace(rest[1:end])
+		after := strings.TrimSpace(rest[end+1:])
+		if strings.HasPrefix(after, "`") {
+			closeTick := strings.IndexByte(after[1:], '`')
+			if closeTick > 0 {
+				return tok, after[1 : 1+closeTick]
+			}
+			return tok, ""
+		}
+		rest = after
+	}
+	return "", ""
+}
+
+func parseParentLiveNote(name, raw string) (parsedParentNote, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "---\n") {
+		return parsedParentNote{}, false
+	}
+	endFM := strings.Index(trimmed[4:], "\n---\n")
+	if endFM < 0 {
+		return parsedParentNote{}, false
+	}
+	fm := trimmed[4 : 4+endFM]
+	body := trimmed[4+endFM+5:]
+	var sources []string
+	hasVerified := false
+	inSources := false
+	for _, l := range strings.Split(fm, "\n") {
+		tl := strings.TrimSpace(l)
+		if strings.HasPrefix(tl, "verified:") {
+			hasVerified = true
+			inSources = false
+			continue
+		}
+		if strings.HasPrefix(tl, "sources:") {
+			inSources = true
+			// Support inline YAML array: sources: [a, b]
+			inline := strings.TrimSpace(strings.TrimPrefix(tl, "sources:"))
+			if strings.HasPrefix(inline, "[") && strings.HasSuffix(inline, "]") {
+				for _, item := range strings.Split(strings.Trim(inline, "[]"), ",") {
+					if id := oneLineField(strings.Trim(item, `"' `)); id != "" {
+						sources = append(sources, id)
+					}
+				}
+				inSources = false
+			}
+			continue
+		}
+		if inSources {
+			if strings.HasPrefix(tl, "- ") {
+				if id := oneLineField(strings.TrimPrefix(tl, "- ")); id != "" {
+					sources = append(sources, id)
+				}
+			} else if tl != "" {
+				inSources = false
+			}
+		}
+	}
+	if !hasVerified || len(sources) == 0 {
+		return parsedParentNote{}, false
+	}
+	slug := memory.SafeID(strings.TrimSuffix(name, ".md"))
+	pn := parsedParentNote{slug: slug, sources: sources, raw: raw}
+	curSec := ""
+	for _, l := range strings.Split(body, "\n") {
+		tl := strings.TrimSpace(l)
+		if strings.HasPrefix(tl, "## ") {
+			low := strings.ToLower(tl)
+			switch {
+			case strings.Contains(low, "verified gains"):
+				curSec = "gains"
+			case strings.Contains(low, "anti-strategies"):
+				curSec = "antis"
+			case strings.Contains(low, "conditional search rules"):
+				curSec = "rules"
+			case strings.Contains(low, "observations"):
+				curSec = "obs"
+			default:
+				curSec = ""
+			}
+			continue
+		}
+		if !strings.HasPrefix(tl, "- ") || strings.HasPrefix(tl, "- ... (") {
+			continue
+		}
+		switch curSec {
+		case "gains":
+			pn.gains = append(pn.gains, tl)
+		case "antis":
+			pn.antis = append(pn.antis, tl)
+		case "rules":
+			pn.rules = append(pn.rules, tl)
+		case "obs":
+			pn.obs = append(pn.obs, tl)
+		}
+	}
+	return pn, true
+}
+
+func mergeUniqueLines(primary, inherited []string, blockedEpIDs map[string]bool) []string {
+	var out []string
+	seenLine := make(map[string]bool)
+	seenEpSlot := make(map[string]bool)
+	add := func(line string, checkBlocked bool) {
+		line = strings.TrimSpace(line)
+		if line == "" || seenLine[line] {
+			return
+		}
+		epID, kind := episodeTagInBulletRe(line)
+		if checkBlocked && epID != "" && blockedEpIDs[epID] {
+			return
+		}
+		slotKey := ""
+		if epID != "" {
+			slotKey = epID + "|" + kind
+			if seenEpSlot[slotKey] {
+				return
+			}
+		}
+		seenLine[line] = true
+		if slotKey != "" {
+			seenEpSlot[slotKey] = true
+		}
+		out = append(out, line)
+	}
+	for _, l := range primary {
+		add(l, false)
+	}
+	for _, l := range inherited {
+		add(l, true)
+	}
+	return out
+}
+
+func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inheritedRules []string, blockedEpIDs map[string]bool) []string {
+	scope := k.fam
+	if k.arch != "" {
+		scope = fmt.Sprintf("%s [arch=%s]", k.fam, k.arch)
+	}
+	var fresh []string
+	hasProposal, hasDiag, hasSwitch := false, false, false
+	anchorID := ""
+	for i := len(eps) - 1; i >= 0; i-- {
+		ep := eps[i]
+		id := oneLineField(ep.ID)
+		if anchorID == "" && id != "" {
+			anchorID = id
+		}
+		sum := oneLineField(ep.Summary)
+		if len(sum) > 140 {
+			sum = sum[:137] + "..."
+		}
+		switch ep.Verdict {
+		case "GAIN":
+			if !hasProposal {
+				hasProposal = true
+				fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When optimizing %s -> prioritize structural pattern (%s); except when target bucket is >=75%% roofline-saturated.", id, scope, sum))
+			}
+		case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REJECTED_T0", "CHECK_MEASUREMENT":
+			if !hasDiag {
+				hasDiag = true
+				fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When %s hits %s -> verify host/device dispatch geometry, bounds, and types against (%s) before spending another GPU run.", id, scope, ep.Verdict, sum))
+			}
+		case "REGRESSION":
+			if !hasSwitch {
+				hasSwitch = true
+				fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When %s regresses (%s) -> price extra global-memory scans + kernel launches against stage ceiling and pivot parent instead of retuning tile sizes.", id, scope, sum))
+			}
+		}
+	}
+	if !hasSwitch && anchorID != "" {
+		fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When a new %s layout requires preprocessing or >=2 consecutive edits stall -> price both extra scans and kernel launches against bounded tile/residency repair before full rewrite.", anchorID, scope))
+	}
+	if !hasDiag && anchorID != "" {
+		fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When a claimed %s fast path alters launch or tile geometry -> verify host dispatch, device dispatch, and tail masks agree before full paired scoring.", anchorID, scope))
+	}
+	if !hasProposal && anchorID != "" {
+		fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When %s stalls on local parameter tweaks -> preserve verified arithmetic core and vary operand residency, contiguous vector grouping, or producer-consumer handoff.", anchorID, scope))
+	}
+	return mergeUniqueLines(fresh, inheritedRules, blockedEpIDs)
+}
+
+func clampNoteBytes(content string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(content) <= maxBytes {
+		return content, true
+	}
+	trimmed := strings.TrimSpace(content)
+	endFM := -1
+	if strings.HasPrefix(trimmed, "---\n") {
+		if idx := strings.Index(trimmed[4:], "\n---\n"); idx >= 0 {
+			endFM = 4 + idx + 5
+		}
+	}
+	lines := strings.Split(content, "\n")
+	minLines := 6
+	if endFM > 0 {
+		fmLines := strings.Count(trimmed[:endFM], "\n") + 2
+		if fmLines > minLines {
+			minLines = fmLines
+		}
+	}
+	for len(lines) > minLines && len(strings.Join(lines, "\n"))+1 > maxBytes {
+		lines = lines[:len(lines)-1]
+	}
+	out := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+	if len(out) > maxBytes {
+		return "", false
+	}
+	return out, true
+}
+
+func enforceDreamPolicyBudget(updated []StagedNote, inherited []StagedNote, maxTotal int) []StagedNote {
+	if maxTotal <= 0 {
+		return append(updated, inherited...)
+	}
+	var out []StagedNote
+	used := 0
+	for _, n := range updated {
+		rem := min(maxDreamNoteBytes, maxTotal-used)
+		if rem < 256 {
+			break
+		}
+		c, ok := clampNoteBytes(n.Content, rem)
+		if !ok {
+			continue
+		}
+		n.Content = c
+		out = append(out, n)
+		used += len(c)
+	}
+	for _, n := range inherited {
+		rem := min(maxDreamNoteBytes, maxTotal-used)
+		if rem < 256 {
+			continue
+		}
+		c, ok := clampNoteBytes(n.Content, rem)
+		if !ok {
+			continue
+		}
+		n.Content = c
+		out = append(out, n)
+		used += len(c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out
 }
 
 func episodeGroupKey(ep memory.Episode) dreamGroupKey {
@@ -91,17 +364,32 @@ func IsDreamEligibleEpisode(ep memory.Episode) bool {
 }
 
 // DeterministicSynthesizer groups episodes by (arch, family) into compact,
-// newest-first provenance-linked L1 notes split into technique-card and
-// anti-strategy sections with explicit YYYY-MM-DD verified dates and L2 scope boundaries.
-func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([]StagedNote, error) {
+// newest-first provenance-linked L1 notes split into technique-card,
+// anti-strategy, and 3-slot conditional search rules (Proposal / Diagnosis / Switching)
+// while inheriting unrevoked parent liveNotes within a 24 KB frozen policy ceiling
+// (distilled from RSI-Kernel RQ3 parent inheritance, arXiv:2612.33075).
+func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]string) ([]StagedNote, error) {
+	blockedEpIDs := make(map[string]bool)
 	groups := make(map[dreamGroupKey][]memory.Episode)
 	for _, ep := range episodes {
+		id := oneLineField(ep.ID)
 		if !IsDreamEligibleEpisode(ep) {
+			if id != "" {
+				blockedEpIDs[id] = true
+			}
 			continue
 		}
 		k := episodeGroupKey(ep)
 		groups[k] = append(groups[k], ep)
 	}
+
+	parentBySlug := make(map[string]parsedParentNote)
+	for rawName, rawBody := range liveNotes {
+		if pn, ok := parseParentLiveNote(rawName, rawBody); ok {
+			parentBySlug[pn.slug] = pn
+		}
+	}
+
 	today := time.Now().UTC().Format("2006-01-02")
 	keys := make([]dreamGroupKey, 0, len(groups))
 	for k := range groups {
@@ -114,17 +402,33 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 		return keys[i].arch < keys[j].arch
 	})
 
-	var out []StagedNote
+	touchedSlugs := make(map[string]bool, len(keys))
+	var updated []StagedNote
 	for _, k := range keys {
 		eps := groups[k]
+		slug := "family-" + memory.SafeID(k.fam)
+		if k.arch != "" {
+			slug = "family-" + memory.SafeID(k.arch) + "-" + memory.SafeID(k.fam)
+		}
+		touchedSlugs[slug] = true
+		parent, hasParent := parentBySlug[slug]
+
 		var srcLines []string
+		seenSrc := make(map[string]bool)
+		addSrc := func(id string) {
+			id = oneLineField(id)
+			if id == "" || seenSrc[id] || blockedEpIDs[id] {
+				return
+			}
+			seenSrc[id] = true
+			srcLines = append(srcLines, "  - "+id)
+		}
 		var gainLines []string
 		var antiLines []string
 		var otherLines []string
-		var gains, fails int
 		for i := len(eps) - 1; i >= 0; i-- {
 			ep := eps[i]
-			srcLines = append(srcLines, "  - "+oneLineField(ep.ID))
+			addSrc(ep.ID)
 			v := ep.Verdict
 			if v == "" {
 				v = "UNKNOWN"
@@ -136,38 +440,94 @@ func DeterministicSynthesizer(episodes []memory.Episode, _ map[string]string) ([
 			line := fmt.Sprintf("- %s[%s] `%s`: %s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary))
 			switch v {
 			case "GAIN":
-				gains++
 				gainLines = append(gainLines, line)
 			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
-				fails++
 				antiLines = append(antiLines, line)
 			default:
 				otherLines = append(otherLines, line)
 			}
 		}
+		if hasParent {
+			for _, pid := range parent.sources {
+				addSrc(pid)
+			}
+			gainLines = mergeUniqueLines(gainLines, parent.gains, blockedEpIDs)
+			antiLines = mergeUniqueLines(antiLines, parent.antis, blockedEpIDs)
+			otherLines = mergeUniqueLines(otherLines, parent.obs, blockedEpIDs)
+		}
+		var inheritedRules []string
+		if hasParent {
+			inheritedRules = parent.rules
+		}
+		ruleLines := buildConditionalSearchRules(k, eps, inheritedRules, blockedEpIDs)
+		gains := len(gainLines)
+		fails := len(antiLines)
+
 		var sb strings.Builder
 		sb.WriteString("---\n")
 		sb.WriteString("verified: " + today + "\n")
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")
-		slug := "family-" + memory.SafeID(k.fam)
 		if k.arch == "" {
 			sb.WriteString(fmt.Sprintf("# Family: %s (gains=%d, fails=%d)\n", k.fam, gains, fails))
 		} else {
-			slug = "family-" + memory.SafeID(k.arch) + "-" + memory.SafeID(k.fam)
 			sb.WriteString(fmt.Sprintf("# Family: %s [arch=%s] (gains=%d, fails=%d)\n", k.fam, k.arch, gains, fails))
 		}
 		sb.WriteString("\n> Scope: directional summary only; inspect L2 sources in frontmatter for exact per-case timings and diffs.\n")
+		appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", ruleLines)
 		appendBoundedSection(&sb, "## Verified Gains (technique-card)", gainLines)
 		appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antiLines)
 		appendBoundedSection(&sb, "## Observations", otherLines)
-		out = append(out, StagedNote{
+		updated = append(updated, StagedNote{
 			Slug:    slug,
 			Content: sb.String(),
 		})
 	}
-	return out, nil
+
+	var inherited []StagedNote
+	parentSlugs := make([]string, 0, len(parentBySlug))
+	for s := range parentBySlug {
+		if !touchedSlugs[s] {
+			parentSlugs = append(parentSlugs, s)
+		}
+	}
+	sort.Strings(parentSlugs)
+	for _, s := range parentSlugs {
+		pn := parentBySlug[s]
+		var keptSrc []string
+		hasBlocked := false
+		for _, sid := range pn.sources {
+			if blockedEpIDs[sid] {
+				hasBlocked = true
+				continue
+			}
+			keptSrc = append(keptSrc, "  - "+sid)
+		}
+		if len(keptSrc) == 0 {
+			continue
+		}
+		rawContent := pn.raw
+		if hasBlocked {
+			gains := mergeUniqueLines(nil, pn.gains, blockedEpIDs)
+			antis := mergeUniqueLines(nil, pn.antis, blockedEpIDs)
+			rules := mergeUniqueLines(nil, pn.rules, blockedEpIDs)
+			obs := mergeUniqueLines(nil, pn.obs, blockedEpIDs)
+			var sb strings.Builder
+			sb.WriteString("---\nverified: " + today + "\nsources:\n" + strings.Join(keptSrc, "\n") + "\n---\n\n")
+			sb.WriteString(fmt.Sprintf("# Inherited Policy: %s (gains=%d, fails=%d)\n", pn.slug, len(gains), len(antis)))
+			appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", rules)
+			appendBoundedSection(&sb, "## Verified Gains (technique-card)", gains)
+			appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antis)
+			appendBoundedSection(&sb, "## Observations", obs)
+			rawContent = sb.String()
+		}
+		inherited = append(inherited, StagedNote{
+			Slug:    pn.slug,
+			Content: rawContent,
+		})
+	}
+	return enforceDreamPolicyBudget(updated, inherited, maxDreamTotalBytes), nil
 }
 
 // BuildAutoReplayCases synthesizes up to 6 non-empty recall cases from recent GAIN and

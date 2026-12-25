@@ -190,6 +190,9 @@ func cmdGateway(args []string) error {
 		rulesPath := fs.String("rules", "", "JSON file containing []gateway.EgressRule")
 		defaultUp := fs.String("default-upstream", "", "default upstream URL")
 		placeholder := fs.String("placeholder", "", "placeholder token given to sandboxed clients (random when empty)")
+		strongModel := fs.String("strong-model", "", "optional strong model ID for state-driven Model Switch")
+		fastModel := fs.String("fast-model", "", "optional cheaper model ID for routine_repair Model Switch")
+		routeStateFile := fs.String("route-state-file", "", "optional route_state.json path written by CampaignService")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -218,6 +221,11 @@ func cmdGateway(args []string) error {
 			Rules:            rules,
 			DefaultUpstream:  *defaultUp,
 			PlaceholderToken: *placeholder,
+			ModelSwitch: gateway.ModelSwitchConfig{
+				StrongModel:    *strongModel,
+				FastModel:      *fastModel,
+				RouteStatePath: *routeStateFile,
+			},
 		})
 		if err != nil {
 			return err

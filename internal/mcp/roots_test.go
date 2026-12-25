@@ -58,6 +58,7 @@ var nonPathArgs = map[string]bool{
 	"output":           true,
 	"parent":           true,
 	"parent_id":        true,
+	"patch":            true,
 	"pattern":          true,
 	"profile_id":       true,
 	"profile_summary":  true,

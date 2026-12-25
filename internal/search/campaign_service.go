@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -425,6 +426,11 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
+	_ = gateway.WriteRouteState(l.Dir, gateway.RouteState{
+		Campaign:        a.Campaign,
+		Phase:           "explore",
+		RecommendedTier: "strong",
+	})
 	rawView, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
 	if err != nil {
 		return nil, err
@@ -1024,12 +1030,15 @@ type SubmissionNextState struct {
 	SynthesisHeadroomPct  float64                   `json:"synthesis_headroom_pct,omitempty"`
 	ArchivePivot          *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
 	ResidualDiagnosis     *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
+	TeamDelta             []string                  `json:"team_delta,omitempty"`
+	RoutedTier            string                    `json:"routed_tier,omitempty"`
 }
 
 // SubmissionReply is the reply of Submit and Result.
 type SubmissionReply struct {
 	SubmissionView
 	Created          *bool                `json:"created,omitempty"`            // false: this source was submitted before
+	FusedEdits       int                  `json:"fused_edits,omitempty"`        // number of surgical inline edits fused into submit
 	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
 	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
@@ -1603,6 +1612,16 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
+	fusedCount, parsedMethod, parsedHyp, fuseErr := applyFusedSubmitEdits(a.Path, parentPath, a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
+	if fuseErr != nil {
+		return nil, fuseErr
+	}
+	if a.Family == "" && parsedMethod != "" {
+		a.Family = parsedMethod
+	}
+	if a.Hypothesis == "" && parsedHyp != "" {
+		a.Hypothesis = parsedHyp
+	}
 	parentSHA := hashContent(string(parentSrc))
 	hasUserFriction := strings.TrimSpace(a.Friction) != ""
 	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
@@ -1611,6 +1630,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
 			}))
 		}
+		recordAndCollectTeamDelta(o.Dir, a.Path, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
 	}
 	mergedRefs := mergeSessionAttributionRefs(o.Dir, a.EvidenceRefs)
@@ -1652,6 +1672,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
+	registerSubmissionWorkspace(o.Dir, sub.ID, a.Path)
 	if !sub.Terminal() {
 		var waitDur time.Duration
 		switch {
@@ -1675,6 +1696,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		scoreArgs.Purpose = campaign.PurposeScore
 		scoreArgs.Cases = nil
 		scoreArgs.AutoPromote = false
+		scoreArgs.Edits = nil
+		scoreArgs.Patch = ""
 		if scoreArgs.WaitSeconds == nil {
 			maxSec := int(s.wait(nil) / time.Second)
 			scoreArgs.WaitSeconds = &maxSec
@@ -1682,22 +1705,35 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, false); perr == nil {
 			if prep, ok := promoted.(SubmissionReply); ok {
 				prep.AutoPromotedFrom = sub.ID
+				prep.FusedEdits = fusedCount
 				return prep, nil
 			}
 		}
 	}
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
-	s.finalizeSubmissionReply(ctx, o, sub, &out)
+	out.FusedEdits = fusedCount
+	s.finalizeSubmissionReply(ctx, o, sub, a.Path, &out)
 	return out, err
 }
 
-func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCampaign, sub store.Submission, out *SubmissionReply) {
+func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCampaign, sub store.Submission, candPath string, out *SubmissionReply) {
 	if out == nil || !sub.Terminal() || sub.State != store.SubmissionDone {
 		return
 	}
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
+	pol := s.activeHintPolicy()
+	recordAndCollectTeamDelta(o.Dir, candPath, sub, pol, out)
+	if o.DB != nil {
+		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
+			rs := computeCampaignRouteState(o.ID, allSubs, sub, pol)
+			_ = gateway.WriteRouteState(o.Dir, rs)
+			if out.NextState != nil {
+				out.NextState.RoutedTier = rs.RecommendedTier
+			}
+		}
+	}
 }
 
 func quickEligibleForAutoPromote(s store.Submission) bool {
@@ -1839,7 +1875,7 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 		return nil, err
 	}
 	out, err := o.reply(ctx, sub)
-	s.finalizeSubmissionReply(ctx, o, sub, &out)
+	s.finalizeSubmissionReply(ctx, o, sub, "", &out)
 	return out, err
 }
 

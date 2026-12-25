@@ -17,8 +17,11 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 	stateDir := t.TempDir()
 	liveDir := t.TempDir()
 
-	// 1. ValidateSurface rejects out-of-range hint_policy.json.
+	// 1. Default surface (including DefaultCampaignPromptTemplate) passes ValidateSurface; out-of-range hint_policy.json fails.
 	badSpec := DefaultKernelSurfaceSpec()
+	if errs := ValidateSurface(badSpec, loadOrDefaultBaseTree("", badSpec)); len(errs) != 0 {
+		t.Fatalf("expected default surface tree to pass ValidateSurface, got %v", errs)
+	}
 	badTree := Tree{
 		"campaign_prompt.md": DefaultCampaignPromptTemplate,
 		"hint_policy.json":   `{"max_failed_repairs": 99}`,

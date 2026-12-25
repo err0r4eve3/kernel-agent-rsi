@@ -7,14 +7,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
@@ -22,7 +27,12 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
-const mcpServerName = "kernel-agent-rsi"
+const (
+	mcpServerName              = "kernel-agent-rsi"
+	defaultCacheWriteReadRatio = 12.5
+	estimatedCleanSnapshotToks = 8000
+	maxParallelCampaignWorkers = 4
+)
 
 // agentLauncher runs a coding agent again and again on one campaign until the budget is used up.
 type agentLauncher struct {
@@ -31,17 +41,25 @@ type agentLauncher struct {
 	workspace       string
 	harnessDir      string
 	agent           string   // codex, claude or custom
-	model           string   // optional
+	model           string   // optional strong/primary model
+	fastModel       string   // optional cheaper execution/repair model (SoL-Pi v2 Model Switch)
+	proxyUpstream   string   // optional HTTP(S) upstream URL for in-flight loopback Model Switch proxy
 	allowShell      bool     // keep Bash/Glob/Grep built-in tools enabled on claude (default false for slim context)
 	isolateAgentGPU bool     // mask *_VISIBLE_DEVICES=-1 on agent process while passing real GPU env to MCP
 	extra           []string // custom: the whole command. codex and claude: arguments added before the prompt
 
-	sessionLimit      time.Duration
-	retryDelay        time.Duration
-	maxSessions       int // sessions of this launch; 0 means no limit
-	maxIdle           int // stop after this many sessions in a row without a submission
-	maxThinkingTokens int // injected as MAX_THINKING_TOKENS for claude when unset (0 disables)
-	maxOutputTokens   int // injected as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude when unset (0 disables)
+	sessionLimit        time.Duration
+	retryDelay          time.Duration
+	maxSessions         int     // sessions of this launch; 0 means no limit
+	maxIdle             int     // stop after this many sessions in a row without a submission
+	maxThinkingTokens   int     // injected as MAX_THINKING_TOKENS for claude when unset (0 disables)
+	maxOutputTokens     int     // injected as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude when unset (0 disables)
+	cacheWriteReadRatio float64 // SoL-Pi economic compaction/rollover ratio (default 12.5; <=0 disables)
+	workers             int     // parallel bucket-specialist workspaces (1..4, default 1)
+	workerID            int     // 1-indexed worker slot when workers > 1
+	bucketFocusCases    []int   // assigned shape bucket subset when workers > 1
+	journalMu           *sync.Mutex
+	nextSessionSeq      *atomic.Int64
 
 	snapshot string // optional compact turn-1 snapshot rendered right before launching a session
 }
@@ -85,11 +103,15 @@ func (l *agentLauncher) prompt() string {
 }
 
 func buildSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string) string {
+	return buildWorkerSessionSnapshot(workspace, st, stagedPath, 0, 1, nil)
+}
+
+func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int) string {
 	var sb strings.Builder
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
 	if stagedPath != "" {
 		rel := filepath.Base(stagedPath)
-		fmt.Fprintf(&sb, "- Ready-to-edit file ./%s is already synced to parent %s: apply surgical Edit hunks directly (avoid full-file Write and skip startup Read / campaign_next / workloads.json reads; runtime int tensors like seqlens have no static values in workloads.json). Submit this path with parent=%q.\n", rel, st.Parent.ID, st.Parent.ID)
+		fmt.Fprintf(&sb, "- Ready-to-edit file ./%s is already synced to parent %s: apply surgical Edit hunks directly (or pass inline edits/patch to campaign_submit, avoid full-file Write and skip startup Read / campaign_next / workloads.json reads; runtime int tensors like seqlens have no static values in workloads.json). Submit this path with parent=%q.\n", rel, st.Parent.ID, st.Parent.ID)
 	} else {
 		fmt.Fprintf(&sb, "- Current parent: %s (source_path=%s, gain=%.1f%%)\n", st.Parent.ID, st.Parent.SourcePath, st.Parent.GainPct)
 	}
@@ -123,6 +145,10 @@ func buildSessionSnapshot(workspace string, st search.CampaignNextView, stagedPa
 	}
 	if strings.TrimSpace(st.PriorExperience) != "" {
 		fmt.Fprintf(&sb, "- Prior experience: %s\n", st.PriorExperience)
+	}
+	if totalWorkers > 1 && workerID > 0 {
+		fmt.Fprintf(&sb, "- Parallel bucket specialist (worker %d/%d): prioritize latency on bucket cases %v (while keeping all cases numerically valid); read next_state.team_delta on campaign_submit for peer breakthroughs, and the launcher will synthesize complementary specialists at finish.\n",
+			workerID, totalWorkers, focusCases)
 	}
 	if workspace != "" {
 		if info, err := os.Stat(filepath.Join(workspace, "NOTES.md")); err == nil && info.Size() > 0 {
@@ -159,10 +185,84 @@ type stopHookState struct {
 // maxIdleStops is how often in a row the stop hook sends an agent back to work that submits nothing.
 const maxIdleStops = 2
 
-// cmdCampaignHook answers the Stop hook of an agent: it keeps the session going while the campaign has
-// budget. The launcher installs it for Claude Code. Codex runs a hook only after the user trusted it or
-// with the trust check off for every hook, so Codex continues in a new session instead.
+// shouldEconomicallyRolloverSession implements SoL-Pi Online Context Compact's economic gate:
+// once the active session has banked >=1 submission, allow a clean turn-end rollover into a fresh
+// dehydrated Campaign Snapshot session when either (a) the campaign entered plateau_escape (ArchivePivot
+// benefits from fresh context without structural inertia), or (b) the latest turn's cached context replay
+// exceeds cacheWriteReadRatio * estimatedCleanSnapshotToks.
+func shouldEconomicallyRolloverSession(campaignDir string, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
+	return shouldEconomicallyRolloverWorkerSession(campaignDir, 0, madeProgress, cacheWriteReadRatio)
+}
+
+func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
+	if !madeProgress || cacheWriteReadRatio <= 0 || campaignDir == "" {
+		return false, ""
+	}
+	if rs, ok := gateway.ReadRouteState(gateway.RouteStatePath(campaignDir)); ok && rs.Phase == "plateau_escape" {
+		return true, "plateau_escape reached after progress"
+	}
+	sessDir := filepath.Join(campaignDir, "sessions")
+	entries, err := os.ReadDir(sessDir)
+	if err != nil {
+		return false, ""
+	}
+	wantPrefix := ""
+	if workerID > 0 {
+		wantPrefix = fmt.Sprintf("w%d-", workerID)
+	}
+	var latestLog string
+	var latestMod time.Time
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		if wantPrefix != "" && !strings.HasPrefix(name, wantPrefix) {
+			continue
+		}
+		if wantPrefix == "" && strings.HasPrefix(name, "w") && strings.Contains(name, "-") {
+			continue
+		}
+		if info, ierr := e.Info(); ierr == nil && (latestLog == "" || info.ModTime().After(latestMod)) {
+			latestMod = info.ModTime()
+			latestLog = filepath.Join(sessDir, name)
+		}
+	}
+	if latestLog == "" {
+		return false, ""
+	}
+	raw, err := os.ReadFile(latestLog)
+	if err != nil || len(raw) == 0 {
+		return false, ""
+	}
+	usageRaw := reportedUsage(raw)
+	if len(usageRaw) == 0 {
+		return false, ""
+	}
+	var u struct {
+		InputTokens          int `json:"input_tokens"`
+		CacheReadInputTokens int `json:"cache_read_input_tokens"`
+		CachedInputTokens    int `json:"cached_tokens"`
+	}
+	if json.Unmarshal(usageRaw, &u) != nil {
+		return false, ""
+	}
+	replayToks := max(u.CacheReadInputTokens, u.CachedInputTokens)
+	if replayToks == 0 {
+		replayToks = u.InputTokens
+	}
+	threshold := int(cacheWriteReadRatio * float64(estimatedCleanSnapshotToks))
+	if threshold > 0 && replayToks >= threshold {
+		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, threshold)
+	}
+	return false, ""
+}
+
 func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) (any, error) {
+	return cmdCampaignHookWithOpts(ctx, s, id, defaultCacheWriteReadRatio, 0)
+}
+
+func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
 	out, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: id})
 	if err != nil {
 		return nil, err
@@ -171,12 +271,25 @@ func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) 
 	if next.State != "active" || next.Budget.Exhausted {
 		return nil, nil // no output lets the agent stop
 	}
-	path := filepath.Join(s.Root, next.Campaign, "sessions", "stop-hook.json")
+	campDir := filepath.Join(s.Root, next.Campaign)
+	sessDir := filepath.Join(campDir, "sessions")
+	_ = os.MkdirAll(sessDir, 0o755)
+	stateName := "stop-hook.json"
+	if workerID > 0 {
+		stateName = fmt.Sprintf("stop-hook-w%d.json", workerID)
+	}
+	path := filepath.Join(sessDir, stateName)
+	unlock, lerr := proc.LockFile(ctx, path+".lock")
+	if lerr == nil {
+		defer unlock()
+	}
 	var st stopHookState
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &st) // an unreadable count starts again
 	}
-	if done := next.Budget.Progress(); done > st.Submissions {
+	done := next.Budget.Progress()
+	madeProgress := done > st.Submissions
+	if madeProgress {
 		st = stopHookState{Submissions: done}
 	}
 	st.Idle++
@@ -190,9 +303,12 @@ func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) 
 	if st.Idle > maxIdleStops {
 		return nil, nil
 	}
-	reason := "The campaign still has budget. Call campaign_next and submit the next kernel."
+	if rollover, _ := shouldEconomicallyRolloverWorkerSession(campDir, workerID, madeProgress, cacheWriteReadRatio); rollover {
+		return nil, nil
+	}
+	reason := "The campaign still has budget. Submit the next surgical edit via campaign_submit (use inline edits/patch or Edit)."
 	if len(next.Pending) > 0 {
-		reason = "Submission " + next.Pending[0] + " is still being evaluated. Wait for it with campaign_result, then go on with campaign_next."
+		reason = "Submission " + next.Pending[0] + " is still being evaluated. Wait for it with campaign_result, then go on with campaign_submit."
 	}
 	return map[string]string{"decision": "block", "reason": reason}, nil
 }
@@ -241,8 +357,39 @@ func hasMalformedToolJSONEvent(stdout []byte) bool {
 		(strings.Contains(low, "tool arguments") && strings.Contains(low, "json"))
 }
 
+func (l *agentLauncher) activeModel() string {
+	if strings.TrimSpace(l.fastModel) != "" && strings.TrimSpace(l.proxyUpstream) == "" && l.service != nil && l.campaign != "" {
+		rsPath := gateway.RouteStatePath(filepath.Join(l.service.Root, l.campaign))
+		if rs, ok := gateway.ReadRouteState(rsPath); ok && (rs.RecommendedTier == "fast" || rs.Phase == "routine_repair") {
+			return strings.TrimSpace(l.fastModel)
+		}
+	}
+	return strings.TrimSpace(l.model)
+}
+
+func partitionBucketFocusCases(cases []search.CampaignCase, workerIdx, totalWorkers int) []int {
+	if totalWorkers <= 1 || len(cases) == 0 {
+		return nil
+	}
+	var out []int
+	n := len(cases)
+	start := (workerIdx * n) / totalWorkers
+	end := ((workerIdx + 1) * n) / totalWorkers
+	if start >= n {
+		start = n - 1
+	}
+	if end <= start {
+		end = min(n, start+1)
+	}
+	for _, cc := range cases[start:end] {
+		out = append(out, cc.Case)
+	}
+	return out
+}
+
 // command builds one agent session. mcpConfig is a file in the common mcpServers format.
 func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
+	selectedModel := l.activeModel()
 	switch l.agent {
 	case "codex":
 		q := strconv.Quote // a Go string literal of a path is a valid TOML string
@@ -273,13 +420,19 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 				}
 			}
 		}
-		if l.model != "" {
-			cmd = append(cmd, "-m", l.model)
+		if selectedModel != "" {
+			cmd = append(cmd, "-m", selectedModel)
 		}
 		return append(append(cmd, l.extra...), l.prompt()), nil
 	case "claude":
 		q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 		hook := q(l.service.WorkerCmd[0]) + " campaign hook --root " + q(l.service.Root) + " --campaign " + q(l.campaign)
+		if l.cacheWriteReadRatio > 0 && l.cacheWriteReadRatio != defaultCacheWriteReadRatio {
+			hook += fmt.Sprintf(" --cache-write-read-ratio %.2f", l.cacheWriteReadRatio)
+		}
+		if l.workerID > 0 {
+			hook += fmt.Sprintf(" --worker-id %d", l.workerID)
+		}
 		settings, err := json.Marshal(harness.LoadSurfaceHooks(l.liveSurface(), hook))
 		if err != nil {
 			return nil, err
@@ -294,12 +447,12 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current best parent; apply surgical Edit hunks (avoid full-file Write) and keep internal reasoning concise (<1500 tokens). Evaluate candidates via campaign_submit(purpose=\"quick\", auto_promote=true, wait_seconds=90) and read inline case_us and next_state. Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current best parent; apply surgical Edit hunks (or pass inline edits/patch to campaign_submit, avoid full-file Write) and keep internal reasoning concise (<1500 tokens). Evaluate candidates via campaign_submit(purpose=\"quick\", auto_promote=true, wait_seconds=90) and read inline case_us and next_state. Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
-		if l.model != "" {
-			cmd = append(cmd, "--model", l.model)
+		if selectedModel != "" {
+			cmd = append(cmd, "--model", selectedModel)
 		}
 		return append(append(cmd, l.extra...), "--", l.prompt()), nil
 	case "custom":
@@ -324,21 +477,145 @@ func (l *agentLauncher) status(ctx context.Context) (search.CampaignNextView, er
 	return out.(search.CampaignNextView), nil
 }
 
+func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, error) {
+	rawUp := strings.TrimSpace(l.proxyUpstream)
+	if rawUp == "" || strings.TrimSpace(l.fastModel) == "" || l.service == nil || l.campaign == "" {
+		return nil, nil, nil
+	}
+	u, err := url.Parse(rawUp)
+	if err != nil || u.Host == "" {
+		return nil, nil, fmt.Errorf("invalid --proxy-upstream %q", rawUp)
+	}
+	host := u.Hostname()
+	logicalHost := host
+	if net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
+		logicalHost = "model-switch.karsi.internal"
+	}
+	var injs []gateway.HeaderInjection
+	switch l.agent {
+	case "claude":
+		if k := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); k != "" {
+			injs = append(injs, gateway.HeaderInjection{Header: "x-api-key", SecretValue: k})
+		}
+		if k := strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")); k != "" {
+			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
+		}
+	case "codex":
+		if k := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); k != "" {
+			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
+		}
+	}
+	gw, err := gateway.Start(gateway.Config{
+		Rules: []gateway.EgressRule{{
+			Hostnames:      []string{logicalHost},
+			Upstream:       rawUp,
+			AllowHTTP:      u.Scheme == "http",
+			ReplaceHeaders: injs,
+		}},
+		DefaultUpstream: rawUp,
+		ModelSwitch: gateway.ModelSwitchConfig{
+			StrongModel:    l.model,
+			FastModel:      l.fastModel,
+			RouteStatePath: gateway.RouteStatePath(filepath.Join(l.service.Root, l.campaign)),
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	var env []string
+	if l.agent == "claude" {
+		env = append(env, "ANTHROPIC_BASE_URL="+gw.URL())
+		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+			env = append(env, "ANTHROPIC_API_KEY="+gw.PlaceholderToken())
+		}
+		if strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" {
+			env = append(env, "ANTHROPIC_AUTH_TOKEN="+gw.PlaceholderToken())
+		}
+	} else if l.agent == "codex" {
+		env = append(env, "OPENAI_BASE_URL="+gw.URL()+"/v1")
+		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" {
+			env = append(env, "OPENAI_API_KEY="+gw.PlaceholderToken())
+		}
+	}
+	return gw, env, nil
+}
+
+func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
+	total := min(maxParallelCampaignWorkers, max(1, l.workers))
+	st, err := l.status(ctx)
+	if err != nil {
+		return err
+	}
+	sessDir := filepath.Join(l.service.Root, l.campaign, "sessions")
+	_ = os.MkdirAll(sessDir, 0o755)
+	old, _ := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl"))
+	var seq atomic.Int64
+	seq.Store(int64(bytes.Count(old, []byte("\n"))))
+
+	var jmu sync.Mutex
+	var wg sync.WaitGroup
+	errs := make([]error, total)
+	for i := 0; i < total; i++ {
+		child := *l
+		child.workers = 1
+		child.workerID = i + 1
+		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("worker-%d", i+1))
+		child.bucketFocusCases = partitionBucketFocusCases(st.Cases, i, total)
+		child.journalMu = &jmu
+		child.nextSessionSeq = &seq
+		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
+			return err
+		}
+		prestageWorkspaceBaseline(child.workspace, st.Parent.SourcePath)
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[idx] = child.runSingleWorker(ctx, total)
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
 // run returns why the sessions ended. The error is set when the agent made no progress.
 func (l *agentLauncher) run(ctx context.Context) error {
+	if l.workers > 1 {
+		return l.runParallelWorkers(ctx)
+	}
+	return l.runSingleWorker(ctx, 1)
+}
+
+func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) error {
 	dir := filepath.Join(l.service.Root, l.campaign, "sessions")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	lockName := "lock"
+	if l.workerID > 0 {
+		lockName = fmt.Sprintf("lock.worker-%d", l.workerID)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("another launcher already runs campaign %s: %w", l.campaign, err)
+		return fmt.Errorf("another launcher already runs campaign %s (%s): %w", l.campaign, lockName, err)
 	}
-	mcpConfig := filepath.Join(dir, "mcp.json")
+	gw, proxyEnv, err := l.startModelSwitchProxy()
+	if err != nil {
+		return err
+	}
+	if gw != nil {
+		defer gw.Close()
+	}
+
+	mcpFile := "mcp.json"
+	if l.workerID > 0 {
+		mcpFile = fmt.Sprintf("mcp-w%d.json", l.workerID)
+	}
+	mcpConfig := filepath.Join(dir, mcpFile)
 	mcpEntry := map[string]any{"command": l.service.WorkerCmd[0], "args": l.mcpArgs()}
 	if l.isolateAgentGPU {
 		if gpuEnv := hostGPUEnv(); len(gpuEnv) > 0 {
@@ -374,7 +651,7 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		if n > 0 || first > 1 {
 			staged = syncWorkspaceParent(l.workspace, staged, st.Parent.SourcePath)
 		}
-		l.snapshot = buildSessionSnapshot(l.workspace, st, staged)
+		l.snapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases)
 		command, err := l.command(mcpConfig)
 		if err != nil {
 			return err
@@ -383,10 +660,18 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		if b := st.Budget; b.MaxWallSeconds != nil {
 			limit = min(limit, time.Duration(*b.MaxWallSeconds-b.WallSecondsUsed)*time.Second)
 		}
-		rec := sessionRecord{Session: first + n, Agent: l.agent, StartedAt: time.Now().UTC().Format(time.RFC3339)}
-		rec.Log = filepath.Join(dir, fmt.Sprintf("%03d.log", rec.Session))
+		sessNum := first + n
+		if l.nextSessionSeq != nil {
+			sessNum = int(l.nextSessionSeq.Add(1))
+		}
+		rec := sessionRecord{Session: sessNum, Agent: l.agent, StartedAt: time.Now().UTC().Format(time.RFC3339)}
+		logName := fmt.Sprintf("%03d.log", rec.Session)
+		if l.workerID > 0 {
+			logName = fmt.Sprintf("w%d-%03d.log", l.workerID, rec.Session)
+		}
+		rec.Log = filepath.Join(dir, logName)
 		fmt.Fprintf(os.Stderr, "session %d: %s, log %s\n", rec.Session, l.agent, rec.Log)
-		runErr := l.session(ctx, command, limit, &rec)
+		runErr := l.sessionWithExtraEnv(ctx, command, limit, &rec, proxyEnv)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -395,8 +680,15 @@ func (l *agentLauncher) run(ctx context.Context) error {
 			return err
 		}
 		rec.Submissions = int(st.Budget.Progress() - before)
-		if err := appendJSONLine(journal, rec); err != nil {
-			return err
+		if l.journalMu != nil {
+			l.journalMu.Lock()
+		}
+		jerr := appendJSONLine(journal, rec)
+		if l.journalMu != nil {
+			l.journalMu.Unlock()
+		}
+		if jerr != nil {
+			return jerr
 		}
 		fmt.Fprintf(os.Stderr, "session %d ended after %.0f s: exit %d, %d submissions\n", rec.Session, rec.Seconds, rec.ExitCode, rec.Submissions)
 		var notStarted *proc.StartError
@@ -434,14 +726,20 @@ func (l *agentLauncher) sessionEnv() []string {
 }
 
 func (l *agentLauncher) session(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord) error {
+	return l.sessionWithExtraEnv(ctx, command, limit, rec, nil)
+}
+
+func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord, extraEnv []string) error {
 	log, err := os.Create(rec.Log)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
+	env := append(append([]string{}, l.sessionEnv()...), agentGPUIsolationEnv(l.isolateAgentGPU)...)
+	env = append(env, extraEnv...)
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
-		Env:            append(l.sessionEnv(), agentGPUIsolationEnv(l.isolateAgentGPU)...),
+		Env:            env,
 		InheritSecrets: true, // the agent logs in to its own model
 		GuardOrphans:   true, Tee: log,
 	})
@@ -467,15 +765,25 @@ func (l *agentLauncher) session(ctx context.Context, command []string, limit tim
 	return err
 }
 
-// reportedUsage finds the last token count in the JSON lines that codex and claude print.
+// reportedUsage finds the latest token count in the JSON lines that codex and claude print,
+// supporting both exit-summary top-level {"usage":...} and in-flight claude stream-json
+// {"type":"assistant","message":{"usage":...}} turns.
 func reportedUsage(stdout []byte) json.RawMessage {
 	lines := bytes.Split(stdout, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
 		var ev struct {
-			Usage json.RawMessage `json:"usage"`
+			Usage   json.RawMessage `json:"usage"`
+			Message struct {
+				Usage json.RawMessage `json:"usage"`
+			} `json:"message"`
 		}
-		if json.Unmarshal(lines[i], &ev) == nil && len(ev.Usage) > 0 {
-			return ev.Usage
+		if json.Unmarshal(lines[i], &ev) == nil {
+			if len(ev.Usage) > 0 && string(ev.Usage) != "null" {
+				return ev.Usage
+			}
+			if len(ev.Message.Usage) > 0 && string(ev.Message.Usage) != "null" {
+				return ev.Message.Usage
+			}
 		}
 	}
 	return nil
@@ -546,6 +854,8 @@ func cmdCampaignRun(args []string) error {
 	fs.StringVar(&l.campaign, "campaign", "", "campaign ID (default: the only active one)")
 	fs.StringVar(&l.agent, "agent", "", "codex, claude, or custom (the command follows --, with {prompt}, {mcp_config} and {workspace})")
 	fs.StringVar(&l.model, "model", "", "model of codex or claude (default: the agent's own setting)")
+	fs.StringVar(&l.fastModel, "fast-model", "", "optional cheaper execution/repair model for state-driven Model Switch")
+	fs.StringVar(&l.proxyUpstream, "proxy-upstream", "", "optional HTTP(S) LLM upstream URL for in-flight loopback Model Switch proxy")
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
 	fs.StringVar(&l.harnessDir, "harness-dir", "", "live harness surface directory (default: <root>/rsi/live_harness)")
 	fs.BoolVar(&l.allowShell, "allow-shell", false, "keep Bash/Glob/Grep tools enabled in claude sessions (default false for slim context)")
@@ -556,6 +866,8 @@ func cmdCampaignRun(args []string) error {
 	fs.IntVar(&l.maxIdle, "max-idle-sessions", 3, "stop after this many sessions in a row without a submission")
 	fs.IntVar(&l.maxThinkingTokens, "max-thinking-tokens", 2048, "MAX_THINKING_TOKENS injected for claude sessions when unset (0 disables)")
 	fs.IntVar(&l.maxOutputTokens, "max-output-tokens", 16384, "CLAUDE_CODE_MAX_OUTPUT_TOKENS injected for claude sessions when unset (0 disables)")
+	fs.Float64Var(&l.cacheWriteReadRatio, "cache-write-read-ratio", defaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
+	fs.IntVar(&l.workers, "workers", 1, "parallel shape-bucket specialist workspaces sharing the campaign ledger (1..4)")
 	_ = fs.Parse(args)
 	l.extra = fs.Args()
 	ctx, stop := interruptContext()

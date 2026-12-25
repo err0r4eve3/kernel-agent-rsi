@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -30,19 +31,21 @@ type CampaignNextArgs struct {
 	Campaign string `json:"campaign,omitempty"`
 }
 
-// CampaignSubmitArgs hands one source file to the judge.
+// CampaignSubmitArgs hands one source file (optionally with fused surgical edits/patch) to the judge.
 type CampaignSubmitArgs struct {
-	Campaign     string   `json:"campaign,omitempty"`
-	Path         string   `json:"path"`
-	Parent       string   `json:"parent"`
-	Purpose      string   `json:"purpose,omitempty"`
-	Family       string   `json:"family,omitempty"`
-	Hypothesis   string   `json:"hypothesis,omitempty"`
-	EvidenceRefs []string `json:"evidence_refs,omitempty"`
-	Cases        []int    `json:"cases,omitempty"`
-	WaitSeconds  *int     `json:"wait_seconds,omitempty"`
-	Friction     string   `json:"friction,omitempty"`
-	AutoPromote  bool     `json:"auto_promote,omitempty"`
+	Campaign     string         `json:"campaign,omitempty"`
+	Path         string         `json:"path"`
+	Parent       string         `json:"parent"`
+	Purpose      string         `json:"purpose,omitempty"`
+	Family       string         `json:"family,omitempty"`
+	Hypothesis   string         `json:"hypothesis,omitempty"`
+	EvidenceRefs []string       `json:"evidence_refs,omitempty"`
+	Cases        []int          `json:"cases,omitempty"`
+	WaitSeconds  *int           `json:"wait_seconds,omitempty"`
+	Friction     string         `json:"friction,omitempty"`
+	AutoPromote  bool           `json:"auto_promote,omitempty"`
+	Edits        []patch.EditOp `json:"edits,omitempty"`
+	Patch        string         `json:"patch,omitempty"`
 }
 
 // CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
@@ -199,10 +202,10 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_submit",
-		Description: "Submit a kernel source file. quick and ablate wait up to 5s synchronously; pass auto_promote=true on quick to promote winners to free score in one call, and read next_state instead of calling campaign_next every turn.",
+		Description: "Submit a kernel source file (or fuse surgical edits/patch + evaluation in one call). quick and ablate wait up to 5s synchronously; pass auto_promote=true on quick to promote winners to free score in one call, and read next_state instead of calling campaign_next every turn.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"path":          str("Complete kernel source path."),
+			"path":          str("Complete kernel source path (target written atomically when edits or patch is provided)."),
 			"parent":        str("Edited candidate ID, or \"root\" for baseline."),
 			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: fast check + timing. score (default): full paired T2 judgement. ablate: paired stage-removal ceiling check (first 12 free; wrong output allowed)."},
 			"family":        str("Change mechanism family."),
@@ -212,6 +215,21 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"wait_seconds":  num("Seconds to wait (<=90; omit for server-directed wait)."),
 			"friction":      str("Optional workflow obstacle encountered."),
 			"auto_promote":  flag("On purpose=\"quick\", auto-promote PASS_FASTER to free score in one call."),
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "Optional surgical edits [{search, replace, expect_count}] applied atomically before evaluation (Action Fusion; 0 quota on mismatch).",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"search", "replace"},
+					"properties": map[string]any{
+						"search":       str("Exact or uniquely trimmed block to find in path (or parent source snapshot)."),
+						"replace":      str("Replacement text."),
+						"expect_count": num("Expected match count (default 1)."),
+					},
+				},
+			},
+			"patch": str("Optional git-conflict SEARCH/REPLACE block text applied atomically before evaluation (Action Fusion; 0 quota on parse/match error)."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 

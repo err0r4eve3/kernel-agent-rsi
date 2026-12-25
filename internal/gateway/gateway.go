@@ -40,14 +40,15 @@ type EgressRule struct {
 
 // AuditEvent records redacted egress decisions.
 type AuditEvent struct {
-	Timestamp string `json:"timestamp"`
-	Host      string `json:"host"`
-	Method    string `json:"method"`
-	Path      string `json:"path"`
-	Allowed   bool   `json:"allowed"`
-	Status    int    `json:"status"`
-	Injected  int    `json:"injected_headers"`
-	Reason    string `json:"reason,omitempty"`
+	Timestamp   string `json:"timestamp"`
+	Host        string `json:"host"`
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	Allowed     bool   `json:"allowed"`
+	Status      int    `json:"status"`
+	Injected    int    `json:"injected_headers"`
+	RoutedModel string `json:"routed_model,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // ValidateRule enforces Google AX egress rule constraints:
@@ -121,6 +122,9 @@ type Config struct {
 	// ResponseHeaderTimeout bounds the wait for upstream response headers (default 30m).
 	// Bodies have no time limit: they end when the request context is canceled.
 	ResponseHeaderTimeout time.Duration
+	// ModelSwitch optionally enables zero-Judge state-driven model switching on outbound
+	// LLM generation requests (/v1/messages, /v1/chat/completions, /v1/responses).
+	ModelSwitch ModelSwitchConfig
 }
 
 // Slow models answer non-stream requests only after generating the whole reply.
@@ -233,13 +237,26 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.Path = singleJoiningSlash(upURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	bodyReader, contentLen, routedModel, switchErr := g.applyModelSwitch(r)
+	if switchErr != nil {
+		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, Reason: switchErr.Error()})
+		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bodyReader)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if contentLen >= 0 {
+		outReq.ContentLength = contentLen
+	}
 	for k, vals := range r.Header {
 		if strings.EqualFold(k, "X-Karsi-Upstream") || strings.EqualFold(k, "X-Karsi-Logical-Host") || strings.EqualFold(k, "Host") {
+			continue
+		}
+		if contentLen >= 0 && strings.EqualFold(k, "Content-Length") {
 			continue
 		}
 		for _, v := range vals {
@@ -265,7 +282,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := g.client.Do(outReq)
 	if err != nil {
-		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, Reason: "upstream request failed: " + redactErr(err)})
+		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, Reason: "upstream request failed: " + redactErr(err)})
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -276,7 +293,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	ev := AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: resp.StatusCode, Injected: injected}
+	ev := AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: resp.StatusCode, Injected: injected, RoutedModel: routedModel}
 	if err := forwardBody(w, resp.Body); err != nil {
 		ev.Reason = "upstream body failed: " + redactErr(err)
 		g.record(ev)

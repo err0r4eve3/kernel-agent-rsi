@@ -288,6 +288,8 @@ func cmdCampaign(args []string) error {
 		noteAlias := fs.String("note", "", "alias of --hypothesis")
 		evidenceCSV := fs.String("evidence-refs", "", "comma-separated evidence IDs cited by this submission (e.g. kb:card-id)")
 		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
+		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
+		patchFile := fs.String("patch-file", "", "optional SEARCH/REPLACE patch file fused into submit before evaluation")
 		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
 		wait := fs.Bool("wait", false, "wait for the result")
 		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
@@ -298,6 +300,13 @@ func cmdCampaign(args []string) error {
 			}
 			if a.Hypothesis == "" && *noteAlias != "" {
 				a.Hypothesis = *noteAlias
+			}
+			if a.Patch == "" && strings.TrimSpace(*patchFile) != "" {
+				pb, perr := os.ReadFile(*patchFile)
+				if perr != nil {
+					return nil, fmt.Errorf("read --patch-file: %w", perr)
+				}
+				a.Patch = string(pb)
 			}
 			for _, ref := range strings.Split(*evidenceCSV, ",") {
 				if ref = strings.TrimSpace(ref); ref != "" {
@@ -327,9 +336,14 @@ func cmdCampaign(args []string) error {
 				return rep, nil
 			}
 			res, err := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: rep.ID})
-			if err == nil && rep.AutoPromotedFrom != "" {
+			if err == nil && (rep.AutoPromotedFrom != "" || rep.FusedEdits > 0) {
 				if rrep, ok := res.(search.SubmissionReply); ok {
-					rrep.AutoPromotedFrom = rep.AutoPromotedFrom
+					if rep.AutoPromotedFrom != "" {
+						rrep.AutoPromotedFrom = rep.AutoPromotedFrom
+					}
+					if rep.FusedEdits > 0 {
+						rrep.FusedEdits = rep.FusedEdits
+					}
 					return rrep, nil
 				}
 			}
@@ -443,7 +457,11 @@ func cmdCampaign(args []string) error {
 			return nil, s.Worker(ctx, fs.Arg(0), fs.Arg(1))
 		}
 	case "hook": // installed by the launcher as the agent's Stop hook
-		call = func(s *search.CampaignService) (any, error) { return cmdCampaignHook(ctx, s, *id) }
+		ratio := fs.Float64("cache-write-read-ratio", defaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
+		workerID := fs.Int("worker-id", 0, "1-indexed parallel worker slot (0 for single-worker campaign)")
+		call = func(s *search.CampaignService) (any, error) {
+			return cmdCampaignHookWithOpts(ctx, s, *id, *ratio, *workerID)
+		}
 	case "migrate-arch":
 		targetArch := fs.String("arch", "", "real hardware arch tag to replace unknown-arch (e.g. sm_89)")
 		dbPath := fs.String("db", "", "SQLite campaigns.db path (defaults to <root>/campaigns.db)")

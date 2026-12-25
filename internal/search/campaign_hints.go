@@ -329,18 +329,19 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 
 func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {
 	var parsed struct {
-		Verdict    string `json:"verdict"`
-		Stage      string `json:"stage"`
-		ErrorStage string `json:"error_stage"`
-		Diagnostic string `json:"diagnostic"`
-		Reason     string `json:"reason"`
+		Verdict    string   `json:"verdict"`
+		Stage      string   `json:"stage"`
+		ErrorStage string   `json:"error_stage"`
+		Diagnostic string   `json:"diagnostic"`
+		Reason     string   `json:"reason"`
+		Errors     []string `json:"errors"`
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &parsed)
 	stage = parsed.Stage
 	if stage == "" {
 		stage = parsed.ErrorStage
 	}
-	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + s.Reason)
+	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + strings.Join(parsed.Errors, " ") + " " + s.Reason)
 	return strings.ToUpper(strings.TrimSpace(parsed.Verdict)), stage, diag
 }
 

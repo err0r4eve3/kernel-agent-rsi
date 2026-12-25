@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
@@ -146,5 +147,163 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 	}
 	if hasMalformedToolJSONEvent([]byte(`{"type":"turn.completed"}`)) {
 		t.Fatalf("unexpected malformed tool JSON false positive")
+	}
+}
+
+func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T) {
+	root := t.TempDir()
+	campID := "muse-long"
+	campDir := filepath.Join(root, campID)
+	sessDir := filepath.Join(campDir, "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Economic rollover stays false when no submission progress or replay is below 12.5 * 8000 = 100k.
+	logPath := filepath.Join(sessDir, "001.log")
+	_ = os.WriteFile(logPath, []byte(`{"type":"result","usage":{"input_tokens":4200,"cache_read_input_tokens":32000}}`+"\n"), 0o644)
+	if ok, _ := shouldEconomicallyRolloverSession(campDir, false, 12.5); ok {
+		t.Fatalf("must not rollover when session made 0 submission progress")
+	}
+	if ok, _ := shouldEconomicallyRolloverSession(campDir, true, 12.5); ok {
+		t.Fatalf("must not rollover when cached replay (32k) is below 12.5x snapshot threshold (100k)")
+	}
+
+	// High cached replay (>=100k) via in-flight claude stream-json nested message.usage triggers clean rollover,
+	// and per-worker log prefixes stay isolated (w1 log does not trigger w2 rollover).
+	_ = os.Remove(logPath)
+	w1Log := filepath.Join(sessDir, "w1-001.log")
+	w2Log := filepath.Join(sessDir, "w2-002.log")
+	_ = os.WriteFile(w1Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
+	_ = os.WriteFile(w2Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1500,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, 12.5); !ok || !strings.Contains(why, "118000") {
+		t.Fatalf("expected worker 1 economic rollover from nested message.usage, got ok=%v why=%q", ok, why)
+	}
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 2, true, 12.5); ok {
+		t.Fatalf("worker 2 (12k replay) must not rollover due to worker 1 (118k) log")
+	}
+
+	// plateau_escape also triggers clean rollover after progress even below token ceiling.
+	_ = os.WriteFile(logPath, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":16000}}}`+"\n"), 0o644)
+	if err := gateway.WriteRouteState(campDir, gateway.RouteState{
+		Campaign:        campID,
+		Phase:           "plateau_escape",
+		RecommendedTier: "strong",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := shouldEconomicallyRolloverSession(campDir, true, 12.5); !ok || !strings.Contains(why, "plateau_escape") {
+		t.Fatalf("expected plateau_escape rollover, got ok=%v why=%q", ok, why)
+	}
+
+	// 2. Session-level & loopback-proxy Model Switch selection.
+	l := &agentLauncher{
+		service:   &search.CampaignService{Root: root, WorkerCmd: []string{"/bin/karsi"}},
+		campaign:  campID,
+		agent:     "claude",
+		model:     "glm-5.3",
+		fastModel: "deepseek-v4.1-flash",
+	}
+	if got := l.activeModel(); got != "glm-5.3" {
+		t.Fatalf("expected strong model in plateau_escape, got %q", got)
+	}
+	if err := gateway.WriteRouteState(campDir, gateway.RouteState{
+		Campaign:        campID,
+		Phase:           "routine_repair",
+		RecommendedTier: "fast",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.activeModel(); got != "deepseek-v4.1-flash" {
+		t.Fatalf("expected fast model in routine_repair, got %q", got)
+	}
+	cmd, err := l.command(filepath.Join(sessDir, "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(cmd, " "), "--model deepseek-v4.1-flash") {
+		t.Fatalf("expected claude command to use switched fast model:\n%s", strings.Join(cmd, " "))
+	}
+
+	// Loopback proxy startup injects ANTHROPIC_BASE_URL + placeholder key.
+	t.Setenv("ANTHROPIC_API_KEY", "dummy-key-for-proxy-test")
+	l.proxyUpstream = "http://127.0.0.1:18999"
+	gw, proxyEnv, err := l.startModelSwitchProxy()
+	if err != nil || gw == nil {
+		t.Fatalf("startModelSwitchProxy: gw=%v err=%v", gw, err)
+	}
+	defer gw.Close()
+	joinedEnv := strings.Join(proxyEnv, "\n")
+	if !strings.Contains(joinedEnv, "ANTHROPIC_BASE_URL="+gw.URL()) || !strings.Contains(joinedEnv, "ANTHROPIC_API_KEY="+gw.PlaceholderToken()) {
+		t.Fatalf("unexpected loopback proxy env:\n%s", joinedEnv)
+	}
+
+	// 3. Multi-bucket parallel worker case partitioning & snapshot specialization.
+	cases := []search.CampaignCase{{Case: 1}, {Case: 2}, {Case: 3}, {Case: 4}}
+	b0 := partitionBucketFocusCases(cases, 0, 2)
+	b1 := partitionBucketFocusCases(cases, 1, 2)
+	if len(b0) != 2 || b0[0] != 1 || b0[1] != 2 || len(b1) != 2 || b1[0] != 3 || b1[1] != 4 {
+		t.Fatalf("unexpected 2-worker bucket split: b0=%v b1=%v", b0, b1)
+	}
+	ws := t.TempDir()
+	ref := filepath.Join(ws, "ref.py")
+	_ = os.WriteFile(ref, []byte("def f(x): return x\n"), 0o644)
+	staged := prestageWorkspaceBaseline(ws, ref)
+	wsnap := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
+		Campaign: campID,
+		Parent:   search.CampaignParent{ID: "root", SourcePath: ref},
+	}, staged, 2, 2, b1)
+	if !strings.Contains(wsnap, "worker 2/2") || !strings.Contains(wsnap, "[3 4]") || !strings.Contains(wsnap, "team_delta") {
+		t.Fatalf("missing parallel bucket specialist guidance in snapshot:\n%s", wsnap)
+	}
+}
+
+func TestCLICampaignSubmitPatchFileFusion(t *testing.T) {
+	f := newCampaignFixture(t)
+	base := f.write("base.c", kernelSource(100, "/* BASE */"))
+	var start search.CampaignNextView
+	if err := f.try(&start, "start", "--campaign", "cli-fuse", "--baseline", base, "--adapter-spec", f.spec, "--config", f.cfg, "--max-submissions", "4"); err != nil {
+		t.Fatalf("campaign start: %v", err)
+	}
+	patchPath := f.write("fast.patch", "<<<<<<< SEARCH\nstatic const int latency_us = 100;\n=======\nstatic const int latency_us = 35;\n>>>>>>> REPLACE\n")
+	candPath := filepath.Join(f.dir, "fused_cand.c")
+	var sub search.SubmissionReply
+	if err := f.try(&sub, "submit", "--campaign", "cli-fuse", "--path", candPath, "--parent", "root", "--purpose", "quick", "--auto-promote", "--patch-file", patchPath, "--wait"); err != nil {
+		t.Fatalf("campaign submit --patch-file: %v", err)
+	}
+	if sub.FusedEdits != 1 || sub.AutoPromotedFrom == "" || sub.Purpose != "score" {
+		t.Fatalf("expected CLI --patch-file fused quick->score promotion, got %+v", sub)
+	}
+	b, err := os.ReadFile(candPath)
+	if err != nil || !strings.Contains(string(b), "latency_us = 35") {
+		t.Fatalf("expected fused_cand.c written with latency_us = 35, got %q err=%v", b, err)
+	}
+
+	// Verify campaign run --workers 2 end-to-end with a custom agent command produces distinct session IDs.
+	agentScript := f.write("fake_worker.sh", `#!/bin/sh
+ws="$1"
+patch_p="$ws/w.patch"
+if echo "$ws" | grep -q "worker-1"; then
+  printf '<<<<<<< SEARCH\nstatic const int latency_us = 35;\n=======\nstatic const int latency_us = 25;\n>>>>>>> REPLACE\n' > "$patch_p"
+  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null 2>&1 || true
+else
+  printf '<<<<<<< SEARCH\nstatic const int latency_us = 35;\n=======\nstatic const int latency_us = 28;\n>>>>>>> REPLACE\n' > "$patch_p"
+  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null 2>&1 || true
+fi
+`)
+	runCmd := f.command("campaign", "run", "--root", f.root, "--campaign", "cli-fuse", "--workspace", filepath.Join(f.dir, "multi-ws"), "--workers", "2", "--max-sessions", "1", "--agent", "custom", "--", agentScript, "{workspace}")
+	if out, err := runCmd.CombinedOutput(); err != nil {
+		t.Fatalf("campaign run --workers 2 failed: %v\n%s", err, out)
+	}
+	jBytes, err := os.ReadFile(filepath.Join(f.root, "cli-fuse", "sessions", "sessions.jsonl"))
+	if err != nil {
+		t.Fatalf("read sessions.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(jBytes)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"session":`) || lines[0] == lines[1] {
+		t.Fatalf("expected 2 distinct worker session records, got:\n%s", jBytes)
+	}
+	if strings.Contains(lines[0], `"session":1`) && strings.Contains(lines[1], `"session":1`) {
+		t.Fatalf("duplicate session:1 across parallel workers:\n%s", jBytes)
 	}
 }

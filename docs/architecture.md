@@ -54,7 +54,9 @@ flowchart LR
 | `<战役>/state.json`、`eval/`、`queue/` | 搜索状态、评测产物、作业日志 |
 | `<战役>/workloads.json`、`report.json` | 真实输入统计、最终报告 |
 | `<战役>/sessions/` | 启动器的会话日志与 token 用量 |
-| `memory/`、`rsi/`、`queue/`、`locks/` | 共用经验库、演化 T0 校验规则、作业队列与跨进程 GPU 文件锁 |
+| `memory/`、`rsi/`、`queue/` | 共用经验库、演化 T0 校验规则与作业队列 |
+
+GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks-<uid>`。显卡由整机共用，所以不同根目录的战役必须用同一组锁。多个容器共用一张卡时，把 `KARSI_GPU_LOCK_DIR` 指到它们都能看到的目录。
 
 ## 扩展新功能规则
 

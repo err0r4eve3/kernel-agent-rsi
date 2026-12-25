@@ -24,7 +24,14 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	dir, err := os.MkdirTemp("", "karsi-adapter-test-*")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("KARSI_GPU_LOCK_DIR", dir) // never wait for the GPU of a real campaign
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 type fixture struct {

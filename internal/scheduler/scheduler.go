@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,7 +54,6 @@ type Scheduler struct {
 	Probes  *probe.Registry
 	Gateway *gateway.LLMClient
 	Store   *store.DB
-	LockDir string // optional explicit lock directory; defaults to <store-dir>/locks when Store is file-backed
 
 	seq atomic.Int64
 }
@@ -65,17 +63,10 @@ func New(probes *probe.Registry, gw *gateway.LLMClient, db *store.DB) *Scheduler
 	if probes != nil && db != nil {
 		probes.WithStore(db)
 	}
-	var lockDir string
-	if db != nil {
-		if p := db.Path(); p != "" && p != ":memory:" {
-			lockDir = store.LocksDir(filepath.Dir(p))
-		}
-	}
 	return &Scheduler{
 		Probes:  probes,
 		Gateway: gw,
 		Store:   db,
-		LockDir: lockDir,
 	}
 }
 
@@ -88,7 +79,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, slot string) (context.Conte
 	if slot == "" {
 		slot = "slot-0"
 	}
-	return proc.LockSlot(ctx, s.LockDir, slot)
+	return proc.LockSlot(ctx, slot)
 }
 
 func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {

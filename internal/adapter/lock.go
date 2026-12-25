@@ -19,7 +19,7 @@ func lockFile(ctx context.Context, path string) (func(), error) {
 }
 
 func gpuLockDir() (string, error) {
-	return proc.ResolveLockDir("")
+	return proc.ResolveLockDir()
 }
 
 // HeldEnv tells child processes which devices are already locked on their behalf.
@@ -31,7 +31,7 @@ func HeldEnv(ctx context.Context) []string {
 // this user. The returned context must be used for work done under the lock, which makes
 // nested locking of the same device a no-op.
 func LockDevice(ctx context.Context, device int) (context.Context, func(), error) {
-	lctx, unlock, err := proc.LockSlot(ctx, "", strconv.Itoa(device))
+	lctx, unlock, err := proc.LockSlot(ctx, strconv.Itoa(device))
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx, nil, err

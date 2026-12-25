@@ -19,6 +19,27 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
+// Tests that need the default lock directory use this device, so they never wait for a real GPU.
+const (
+	defaultLockDirDevice = 987001
+	defaultLockDirSlot   = "slot-987001"
+)
+
+// TestMain keeps every other test away from the lock files of real campaigns.
+func TestMain(m *testing.M) {
+	if os.Getenv("KARSI_SCHED_CHILD") == "1" {
+		os.Exit(m.Run())
+	}
+	dir, err := os.MkdirTemp("", "karsi-scheduler-test-*")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("KARSI_GPU_LOCK_DIR", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestSchedulerPreflightBlocksAndPersists(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "sched.db"))
 	if err != nil {
@@ -169,7 +190,7 @@ func TestSchedulerSubmitLLMAndCancel(t *testing.T) {
 	}
 }
 
-func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
+func TestSchedulerCrossProcessFlockExcludesAcrossRuntimeRoots(t *testing.T) {
 	if os.Getenv("KARSI_SCHED_CHILD") == "1" {
 		root := os.Getenv("KARSI_ROOT")
 		readyFile := os.Getenv("KARSI_CHILD_READY")
@@ -184,7 +205,7 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 			ID:         "child-hold",
 			CampaignID: "c-flock",
 			Kind:       ResourceGPU,
-			Slot:       "slot-0",
+			Slot:       defaultLockDirSlot,
 			Execute: func(_ context.Context) error {
 				_ = os.WriteFile(readyFile, []byte("locked"), 0o644)
 				for i := 0; i < 200; i++ {
@@ -206,16 +227,18 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 	t.Setenv("KARSI_ROOT", root)
 	t.Setenv("KARSI_GPU_LOCK_DIR", "")
 
+	childRoot := filepath.Join(t.TempDir(), ".karsi") // another campaign root on the same machine
+
 	readyFile := filepath.Join(root, "child.ready")
 	releaseFile := filepath.Join(root, "child.release")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot$")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSchedulerCrossProcessFlockExcludesAcrossRuntimeRoots$")
 	cmd.Env = append(os.Environ(),
 		"KARSI_SCHED_CHILD=1",
-		"KARSI_ROOT="+root,
+		"KARSI_ROOT="+childRoot,
 		"KARSI_GPU_LOCK_DIR=",
 		"KARSI_CHILD_READY="+readyFile,
 		"KARSI_CHILD_RELEASE="+releaseFile,
@@ -234,13 +257,9 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("child process did not acquire slot-0 flock in time")
+			t.Fatal("child process did not acquire the shared slot flock in time")
 		}
 		time.Sleep(15 * time.Millisecond)
-	}
-
-	if _, err := os.Stat(filepath.Join(store.LocksDir(root), "gpu-0.lock")); err != nil {
-		t.Fatalf("expected lock file under unified .karsi/locks/gpu-0.lock: %v", err)
 	}
 
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -250,21 +269,21 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 	defer db.Close()
 	parentSched := New(probe.NewRegistry(), nil, db)
 
-	// Parent process trying to acquire slot-0 with short timeout must block and time out while child holds flock.
+	// Parent process trying to acquire the shared slot with short timeout must block and time out while child holds flock.
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	_, berr := parentSched.Submit(shortCtx, WorkItem{
 		ID:         "parent-blocked",
 		CampaignID: "c-flock",
 		Kind:       ResourceGPU,
-		Slot:       "slot-0",
+		Slot:       defaultLockDirSlot,
 		Execute:    func(_ context.Context) error { return nil },
 	})
 	if berr == nil {
-		t.Fatal("expected parent Submit on slot-0 to block until timeout while child holds cross-process flock")
+		t.Fatal("expected parent Submit on the shared slot to block until timeout while child holds cross-process flock")
 	}
 
-	// Release child and verify parent immediately acquires slot-0 and persists both receipts to .karsi/campaigns.db.
+	// Release child and verify parent immediately acquires the shared slot and persists its receipts in its own campaigns.db.
 	if err := os.WriteFile(releaseFile, []byte("go"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +295,7 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 		ID:         "parent-ok",
 		CampaignID: "c-flock",
 		Kind:       ResourceGPU,
-		Slot:       "slot-0",
+		Slot:       defaultLockDirSlot,
 		Execute:    func(_ context.Context) error { return nil },
 	})
 	if err != nil || rec.State != "SUCCEEDED" {
@@ -284,12 +303,12 @@ func TestSchedulerCrossProcessFlockExclusionAndUnifiedRoot(t *testing.T) {
 	}
 
 	jobs, err := db.ListSchedulerJobs(context.Background(), "c-flock", 10)
-	if err != nil || len(jobs) < 2 {
-		t.Fatalf("expected >=2 scheduler_jobs in .karsi/campaigns.db, got %+v err=%v", jobs, err)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("expected the 2 scheduler_jobs of this root in .karsi/campaigns.db, got %+v err=%v", jobs, err)
 	}
 }
 
-func TestSchedulerAndAdapterShareDefaultWorkspaceLock(t *testing.T) {
+func TestSchedulerAndAdapterShareDefaultLockDir(t *testing.T) {
 	origWD, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -314,21 +333,21 @@ func TestSchedulerAndAdapterShareDefaultWorkspaceLock(t *testing.T) {
 		ID:         "shared-lock-check",
 		CampaignID: "c-shared",
 		Kind:       ResourceGPU,
-		Slot:       "slot-0",
+		Slot:       defaultLockDirSlot,
 		Execute: func(lockedCtx context.Context) error {
 			// Nested re-entrant LockDevice on lockedCtx must succeed without deadlocking.
-			_, nestedUnlock, nerr := adapter.LockDevice(lockedCtx, 0)
+			_, nestedUnlock, nerr := adapter.LockDevice(lockedCtx, defaultLockDirDevice)
 			if nerr != nil {
 				return nerr
 			}
 			nestedUnlock()
 
-			// Independent LockDevice(context.Background(), 0) with KARSI_ROOT="" must contend on .karsi/locks/gpu-0.lock.
+			// Independent LockDevice with KARSI_ROOT="" must contend on the per-user lock file.
 			shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			if _, unlock2, berr := adapter.LockDevice(shortCtx, 0); berr == nil {
+			if _, unlock2, berr := adapter.LockDevice(shortCtx, defaultLockDirDevice); berr == nil {
 				unlock2()
-				t.Fatalf("expected independent adapter.LockDevice(0) to block on default .karsi/locks/gpu-0.lock")
+				t.Fatalf("expected independent adapter.LockDevice to block on the default lock file")
 			}
 			return nil
 		},
@@ -336,7 +355,7 @@ func TestSchedulerAndAdapterShareDefaultWorkspaceLock(t *testing.T) {
 	if err != nil || rec.State != "SUCCEEDED" {
 		t.Fatalf("Submit failed: rec=%+v err=%v", rec, err)
 	}
-	if _, err := os.Stat(filepath.Join(ws, ".karsi", "locks", "gpu-0.lock")); err != nil {
-		t.Fatalf("expected .karsi/locks/gpu-0.lock in workspace: %v", err)
+	if _, err := os.Stat(filepath.Join(ws, ".karsi", "locks")); !os.IsNotExist(err) {
+		t.Fatalf("a lock directory under a runtime root splits the device lock: %v", err)
 	}
 }

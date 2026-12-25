@@ -73,22 +73,11 @@ func HeldSlotsEnv(ctx context.Context) []string {
 	return nil
 }
 
-// ResolveLockDir resolves the cross-process lock directory, honoring KARSI_GPU_LOCK_DIR,
-// preferredDir, KARSI_ROOT/locks, a workspace-local .karsi/locks when .karsi exists,
-// and finally a user-owned /tmp directory independent of TMPDIR.
-func ResolveLockDir(preferredDir string) (string, error) {
+// ResolveLockDir returns the one lock directory of this user. A GPU belongs to the machine, so the
+// directory must not depend on the runtime root, the working directory or TMPDIR: two campaigns with
+// different roots would then hold the same device at once. Only KARSI_GPU_LOCK_DIR overrides it.
+func ResolveLockDir() (string, error) {
 	if dir := strings.TrimSpace(os.Getenv(GPULockDirEnv)); dir != "" {
-		return dir, os.MkdirAll(dir, 0o700)
-	}
-	if dir := strings.TrimSpace(preferredDir); dir != "" {
-		return dir, os.MkdirAll(dir, 0o700)
-	}
-	if root := strings.TrimSpace(os.Getenv("KARSI_ROOT")); root != "" {
-		dir := filepath.Join(root, "locks")
-		return dir, os.MkdirAll(dir, 0o700)
-	}
-	if fi, err := os.Stat(".karsi"); err == nil && fi.IsDir() {
-		dir := filepath.Join(".karsi", "locks")
 		return dir, os.MkdirAll(dir, 0o700)
 	}
 	dir := fmt.Sprintf("/tmp/karsi-gpu-locks-%d", os.Getuid())
@@ -105,31 +94,48 @@ func ResolveLockDir(preferredDir string) (string, error) {
 	return dir, nil
 }
 
-// LockFile acquires an exclusive context-cancellable POSIX flock on path.
+// LockFile acquires an exclusive context-cancellable POSIX flock on path. It returns only with a lock on
+// the file that path names now: a cleaner may delete the file while a caller waits for it.
 func LockFile(ctx context.Context, path string) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, err
-	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		if err := flockWait(ctx, f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		held, herr := f.Stat()
+		named, nerr := os.Stat(path)
+		if herr == nil && nerr == nil && os.SameFile(held, named) {
 			return func() {
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				_ = f.Close()
 			}, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			_ = f.Close()
+		_ = f.Close()
+		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+	}
+}
+
+func flockWait(ctx context.Context, f *os.File) error {
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			_ = f.Close()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(lockPoll):
 		}
 	}
@@ -138,7 +144,7 @@ func LockFile(ctx context.Context, path string) (func(), error) {
 // LockSlot acquires an exclusive, context-cancellable, re-entrant cross-process POSIX flock
 // and in-process channel mutex for slot. Nested acquisitions of the same normalized token on
 // the returned context (or in child processes via HeldSlotsEnv) succeed immediately as a no-op.
-func LockSlot(ctx context.Context, preferredDir, slot string) (context.Context, func(), error) {
+func LockSlot(ctx context.Context, slot string) (context.Context, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -146,7 +152,7 @@ func LockSlot(ctx context.Context, preferredDir, slot string) (context.Context, 
 	if slices.Contains(heldSlots(ctx), token) {
 		return ctx, func() {}, nil
 	}
-	dir, err := ResolveLockDir(preferredDir)
+	dir, err := ResolveLockDir()
 	if err != nil {
 		return ctx, nil, fmt.Errorf("lock dir (set %s to override): %w", GPULockDirEnv, err)
 	}
@@ -162,11 +168,14 @@ func LockSlot(ctx context.Context, preferredDir, slot string) (context.Context, 
 	case <-ctx.Done():
 		return ctx, nil, ctx.Err()
 	}
-	unlockFile, err := LockFile(ctx, filepath.Join(absDir, "gpu-"+token+".lock"))
+	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
+	unlockFile, err := LockFile(ctx, lockPath)
 	if err != nil {
 		<-ch
 		return ctx, nil, err
 	}
+	now := time.Now()
+	_ = os.Chtimes(lockPath, now, now) // a fresh time keeps /tmp cleaners away from a lock in use
 	prev, _ := ctx.Value(heldSlotsKey{}).([]string)
 	nextCtx := context.WithValue(ctx, heldSlotsKey{}, append(slices.Clone(prev), token))
 	return nextCtx, func() {

@@ -244,9 +244,6 @@ func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
 	if got := CampaignsDBPath("/tmp/ws/.karsi"); got != "/tmp/ws/.karsi/campaigns.db" {
 		t.Fatalf("CampaignsDBPath = %q", got)
 	}
-	if got := LocksDir("/tmp/ws/.karsi"); got != "/tmp/ws/.karsi/locks" {
-		t.Fatalf("LocksDir = %q", got)
-	}
 	red := Redact("token=sk-1234567890abcdef host=node1.internal project=secretproj", []string{"secretproj"})
 	if strings.Contains(red, "sk-1234567890") || strings.Contains(red, "node1.internal") || strings.Contains(red, "secretproj") {
 		t.Fatalf("Redact leaked sensitive tokens: %q", red)

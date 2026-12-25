@@ -285,7 +285,7 @@ All repository scripts in `scripts/` are pure POSIX `sh` (zero Python) and safe 
 | `KARSI_MEMORY_ROOT` | `.karsi-memory` | Default 3-layer provenance memory root for `optimize` |
 | `KARSI_DB_PATH` | (optional) | Default SQLite store path for `optimize` long-horizon playbook & telemetry |
 | `KARSI_RSI_STATE_DIR` | `.karsi-rsi-state` | State and backup directory for promoted `verifier_rules.json` and Harness RSI |
-| `KARSI_GPU_LOCK_DIR` | Per-user OS temp/runtime lock dir | Directory holding cross-process per-GPU `flock` lock files |
+| `KARSI_GPU_LOCK_DIR` | `/tmp/karsi-gpu-locks-<uid>` | Directory holding cross-process per-GPU `flock` lock files |
 | `KARSI_ADAPTER_TIMEOUT_SEC` | Adapter `timeout_sec` | Override subprocess timeout (seconds) for adapter commands |
 | `KARSI_PROPOSER_TIMEOUT` | `30m` | Subprocess timeout (Go duration, e.g. `35m`) for `--proposer cmd` |
 | `KARSI_ENV_PASSTHROUGH` | Non-secret env vars | Comma-separated extra environment variable names allowed into isolated child processes |

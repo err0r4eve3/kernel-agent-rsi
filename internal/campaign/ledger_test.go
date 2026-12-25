@@ -35,7 +35,14 @@ func TestMain(m *testing.M) {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	dir, err := os.MkdirTemp("", "karsi-campaign-test-*")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("KARSI_GPU_LOCK_DIR", dir) // never wait for the GPU of a real campaign
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 func openTestLedger(dir, id string) (*Ledger, error) {

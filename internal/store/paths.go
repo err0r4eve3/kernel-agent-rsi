@@ -52,8 +52,3 @@ func QueueDir(root string) string {
 func RSIDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "rsi")
 }
-
-// LocksDir returns the canonical cross-process device lock directory under root.
-func LocksDir(root string) string {
-	return filepath.Join(ResolveRoot(root), "locks")
-}

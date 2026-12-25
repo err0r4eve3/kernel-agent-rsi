@@ -285,7 +285,7 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 | `KARSI_MEMORY_ROOT` | `.karsi-memory` | `optimize` 默认三层可溯源记忆根目录 |
 | `KARSI_DB_PATH` | （可选） | `optimize` 长程经验库与调度记录 SQLite 路径 |
 | `KARSI_RSI_STATE_DIR` | `.karsi-rsi-state` | 晋级 `verifier_rules.json` 与 Harness RSI 状态及回滚备份目录 |
-| `KARSI_GPU_LOCK_DIR` | 当前用户系统临时锁目录 | 跨进程每卡 `flock` 互斥锁目录 |
+| `KARSI_GPU_LOCK_DIR` | `/tmp/karsi-gpu-locks-<uid>` | 跨进程每卡 `flock` 互斥锁目录 |
 | `KARSI_ADAPTER_TIMEOUT_SEC` | 适配器 `timeout_sec` | 覆盖适配器单步子进程超时秒数 |
 | `KARSI_PROPOSER_TIMEOUT` | `30m` | `--proposer cmd` 外部提案进程超时时长（Go duration，如 `35m`） |
 | `KARSI_ENV_PASSTHROUGH` | 自动放行非密钥变量 | 逗号分隔的额外环境变量名，允许透传进隔离子进程 |

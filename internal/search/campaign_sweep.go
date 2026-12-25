@@ -357,6 +357,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 
 		// Reuse cached full-shape latencies for the starting source in synthesize mode; measure on GPU otherwise.
+		// Never record or screen unrequested PyTorch reference "root" as a T0-passing specialist in synthesize mode.
 		if mode == "synthesize" && strings.TrimSpace(a.Path) == "" {
 			if pCand := r.arch.byID[parentID]; pCand != nil && parentID != "root" && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 && r.rejectDraft(baseSrc) == nil {
 				parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
@@ -479,7 +480,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
-				if cand == nil || cand.ID == "root" || !cand.Valid || cand.StaleSource != "" {
+				if cand == nil || (cand.ID == "root" && !wanted["root"]) || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "")) {
 					continue
 				}
 				if len(wanted) > 0 && !wanted[cand.ID] {
@@ -506,7 +507,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						continue
 					}
 					v := resultVerdict(sub)
-					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "PASS_SLOWER" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
+					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "PASS_SLOWER" && v != "REGRESSION_VS_PARENT" && !((v == "REGRESSION" || v == "NOISY" || v == "INCONCLUSIVE") && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
 						continue
 					}
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)

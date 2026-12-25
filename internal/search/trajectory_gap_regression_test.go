@@ -2,11 +2,13 @@ package search
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -416,5 +418,132 @@ func TestSolFloorsUsMapsNonContiguousSubsetCasesByOneBasedID(t *testing.T) {
 	floors := r.solFloorsUs()
 	if math.Abs(floors[3]-30.0) > 1e-6 || math.Abs(floors[5]-500.0) > 1e-6 {
 		t.Fatalf("expected 1-based subset cases [3,5] to map to 30.0 us and 500.0 us, got %+v", floors)
+	}
+}
+
+func TestSweepSynthesizeSkipsPyTorchRootAndHarvestsNoisyScoreSpecialists(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	resPy, bridgePy := writeM4ResidentAndBridge(t, dir)
+
+	// ControlPath uses PyTorch torch.matmul (which fails T0 KP21 if Sweep mistakenly screens "root").
+	pytorchRef := "# CONTROL_KERNEL\nimport torch\nimport torch.nn as nn\nclass Model(nn.Module):\n    def __init__(self):\n        super().__init__()\n    def forward(self, x):\n        return torch.matmul(x, x.T)\n"
+	mkModel := func(marker string) string {
+		return "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n" + marker + "\n@triton.jit\ndef _k(x_ptr, out_ptr, N, BLOCK: tl.constexpr):\n    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)\n    m = offs < N\n    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=m), mask=m)\nclass Model(nn.Module):\n    def __init__(self):\n        super().__init__()\n    def forward(self, x):\n        out = torch.empty_like(x)\n        _k[(1,)](x, out, x.numel(), BLOCK=128)\n        return out\n"
+	}
+	ctrlPath := filepath.Join(dir, "reference.py")
+	smallFast := filepath.Join(dir, "small128.py")
+	largeFast := filepath.Join(dir, "large512.py")
+	_ = os.WriteFile(ctrlPath, []byte(pytorchRef), 0o644)
+	_ = os.WriteFile(smallFast, []byte(mkModel("BLOCK = 128")), 0o644)
+	_ = os.WriteFile(largeFast, []byte(mkModel("BLOCK = 512")), 0o644)
+
+	root := filepath.Join(dir, "camps")
+	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"cuda","vendor":"NVIDIA","device_name":"NVIDIA L4","arch":"sm_89","device_count":1}`)
+	svc := &CampaignService{
+		Root:     root,
+		FastWait: -1,
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			return CampaignSpec{
+				Optimize: OptimizeConfig{
+					ControlPath:   ctrlPath,
+					Cases:         []int{1, 2, 3, 4},
+					LintPolicy:    &verify.PreflightPolicy{Language: "triton"},
+					Monitor:       "mock",
+					TimingMode:    "cold",
+					FlushBytes:    1024,
+					PairedProcs:   3,
+					PairedSamples: 2,
+				},
+			}, []string{resPy, bridgePy}, nil
+		},
+		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := spec.Optimize
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
+			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
+			cfg.T1Resident = rw
+			cfg.Verifier = vc
+			return cfg, func() { rw.Close() }, nil
+		},
+		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+	}
+
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "glm53-noisy-synth"}); err != nil {
+		t.Fatal(err)
+	}
+	wl := adapter.WorkloadReport{
+		Available: true,
+		Cases: []adapter.WorkloadCase{
+			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
+			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
+			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
+			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
+		},
+	}
+	wb, _ := json.MarshalIndent(wl, "", "  ")
+	_ = os.WriteFile(filepath.Join(root, "glm53-noisy-synth", "workloads.json"), wb, 0o644)
+
+	subARaw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign: "glm53-noisy-synth", Path: smallFast, Parent: "root", Purpose: campaign.PurposeScore, Family: "small_tile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subAID := subARaw.(SubmissionReply).ID
+	if err := svc.Worker(ctx, "glm53-noisy-synth", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	subBRaw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign: "glm53-noisy-synth", Path: largeFast, Parent: subAID, Purpose: campaign.PurposeScore, Family: "large_tile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subBID := subBRaw.(SubmissionReply).ID
+	if err := svc.Worker(ctx, "glm53-noisy-synth", "w2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate L4 72W SW power-cap throttle marking Specialist B's top-level verdict "NOISY"
+	// even though every shape passed correctness and cases 3 & 4 won GAIN.
+	db, err := store.Open(filepath.Join(root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.WithTx(ctx, func(conn *sql.Conn) error {
+		var rj string
+		if e := conn.QueryRowContext(ctx, `SELECT result_json FROM campaign_submissions WHERE campaign_id = ? AND id = ?`, "glm53-noisy-synth", subBID).Scan(&rj); e != nil {
+			return e
+		}
+		rj = strings.Replace(rj, `"verdict":"REGRESSION_VS_PARENT"`, `"verdict":"NOISY"`, 1)
+		_, e := conn.ExecContext(ctx, `UPDATE campaign_submissions SET result_json = ?, retryable = 1 WHERE campaign_id = ? AND id = ?`, rj, "glm53-noisy-synth", subBID)
+		return e
+	})
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	swRaw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign: "glm53-noisy-synth", Mode: "synthesize", Promote: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := swRaw.(CampaignSweepReply)
+	for _, tr := range sw.Trials {
+		if tr.ID == "root" {
+			t.Fatalf("expected Sweep(mode=synthesize) to skip PyTorch reference 'root', saw trial %+v", tr)
+		}
+	}
+	if !sw.Synthesized || !sw.AllShapesCorrect || sw.GeomeanSpeedup < 4.15 {
+		t.Fatalf("expected Sweep(mode=synthesize) to harvest all-correct NOISY score specialist and synthesize >=4.15x bucket router, got %+v", sw)
 	}
 }

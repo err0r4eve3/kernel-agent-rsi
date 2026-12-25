@@ -98,6 +98,15 @@ func isLocalArithmeticFamily(fam string) bool {
 // DiagnoseCampaignSubmissions inspects finished campaign submissions and workload tags to surface
 // up to 3 active, evidence-grounded behavioral rubrics whose applicability holds and boundary is not triggered.
 func DiagnoseCampaignSubmissions(subs []store.Submission, workloadTags []string) []BehavioralRubric {
+	return DiagnoseCampaignSubmissionsWithPolicy(subs, workloadTags, 3)
+}
+
+// DiagnoseCampaignSubmissionsWithPolicy evaluates behavioral rubrics using a configurable
+// maxFailedRepairs streak threshold (driven by live SurfaceSpec HintPolicy.MaxFailedRepairs).
+func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags []string, maxFailedRepairs int) []BehavioralRubric {
+	if maxFailedRepairs <= 0 {
+		maxFailedRepairs = 3
+	}
 	if len(subs) == 0 {
 		return nil
 	}
@@ -171,17 +180,17 @@ func DiagnoseCampaignSubmissions(subs []store.Submission, workloadTags []string)
 	}
 	var worstStreak []string
 	for _, ids := range failStreak {
-		if len(ids) >= 3 && len(ids) > len(worstStreak) {
+		if len(ids) >= maxFailedRepairs && len(ids) > len(worstStreak) {
 			worstStreak = ids
 		}
 	}
-	if len(worstStreak) >= 3 {
+	if len(worstStreak) >= maxFailedRepairs {
 		addIfValid(BehavioralRubric{
 			ID:            "pivot-after-three-failed-repairs",
 			Behavior:      "Abandon a failing edit approach or switch parent after three consecutive compile or correctness failures in the same direction.",
 			Applicability: "When three submissions on the same parent and family fail compilation, lint, or correctness checks.",
 			Boundary:      "Exclude transient infrastructure errors, voided runs, or directions retried on a structurally new parent.",
-			EvidenceIDs:   worstStreak[len(worstStreak)-3:],
+			EvidenceIDs:   worstStreak[len(worstStreak)-maxFailedRepairs:],
 		})
 	}
 

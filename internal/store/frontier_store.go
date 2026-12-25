@@ -856,6 +856,51 @@ func isIdentChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+// extractExplicitArchMarkers extracts bracketed architecture tags from canonical bullet formats
+// such as "[arch: sm_86]", "On [cpu-test] ...", "Avoid [gfx1100] ...", or "gain [c600] ...".
+func extractExplicitArchMarkers(lowerContent string) []string {
+	var out []string
+	add := func(raw string) {
+		tok := strings.TrimSpace(raw)
+		if tok == "" || tok == "generic" || tok == "unknown" || tok == "unknown-arch" || tok == "none" {
+			return
+		}
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				return
+			}
+		}
+		for _, ex := range out {
+			if ex == tok {
+				return
+			}
+		}
+		out = append(out, tok)
+	}
+	if cl := extractBracketClause(lowerContent, "arch"); cl != "" {
+		for _, part := range strings.FieldsFunc(cl, func(r rune) bool { return r == ',' || r == ' ' || r == '|' }) {
+			add(part)
+		}
+	}
+	for _, pfx := range []string{"on [", "avoid [", "gain ["} {
+		searchFrom := 0
+		for {
+			idx := strings.Index(lowerContent[searchFrom:], pfx)
+			if idx < 0 {
+				break
+			}
+			start := searchFrom + idx + len(pfx)
+			end := strings.IndexByte(lowerContent[start:], ']')
+			if end > 0 && end <= 40 {
+				add(lowerContent[start : start+end])
+			}
+			searchFrom = start + 1
+		}
+	}
+	return out
+}
+
 // BulletApplicabilityScore evaluates whether a playbook bullet matches a target campaign's
 // hardware architecture, operator/bottleneck, and real input workload tags, while enforcing
 // hard exclusions on mismatched architecture tags or triggered [boundary: ...] clauses.
@@ -893,6 +938,18 @@ func BulletApplicabilityScore(content, targetArch, targetBottleneck string, work
 		for _, m := range knownArchMarkers {
 			if containsTokenWord(posBody, m) {
 				mentioned = append(mentioned, m)
+			}
+		}
+		for _, em := range extractExplicitArchMarkers(posBody) {
+			seen := false
+			for _, m := range mentioned {
+				if m == em {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				mentioned = append(mentioned, em)
 			}
 		}
 		if len(mentioned) > 0 {

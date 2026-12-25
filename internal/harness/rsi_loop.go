@@ -821,6 +821,11 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	return rec, nil
 }
 
+const (
+	defaultBriefLine      = "Follow sealed evaluation contract and paired timing protocol."
+	defaultGuardrailsLine = "Never alter reference checks or measurement synchronization."
+)
+
 func loadOrDefaultBaseTree(liveDir string, spec SurfaceSpec) Tree {
 	tree := Tree{}
 	alwaysSet := make(map[string]bool, len(spec.AlwaysOn))
@@ -830,7 +835,9 @@ func loadOrDefaultBaseTree(liveDir string, spec SurfaceSpec) Tree {
 		}
 	}
 	matchesSurface := func(norm string) bool {
-		if alwaysSet[norm] || (spec.HooksFile != "" && norm == spec.HooksFile) || (spec.AutoTriggerFile != "" && norm == spec.AutoTriggerFile) {
+		if alwaysSet[norm] || (spec.HooksFile != "" && norm == spec.HooksFile) ||
+			(spec.PolicyFile != "" && norm == spec.PolicyFile) ||
+			(spec.AutoTriggerFile != "" && norm == spec.AutoTriggerFile) {
 			return true
 		}
 		for _, pfx := range []string{spec.SkillPrefix, spec.KBPrefix, spec.ScriptPrefix} {
@@ -865,11 +872,19 @@ func loadOrDefaultBaseTree(liveDir string, spec SurfaceSpec) Tree {
 			})
 		}
 	}
+	if alwaysSet["campaign_prompt.md"] && tree["campaign_prompt.md"] == "" {
+		tree["campaign_prompt.md"] = DefaultCampaignPromptTemplate
+	}
 	if alwaysSet["brief.md"] && tree["brief.md"] == "" {
-		tree["brief.md"] = "Follow sealed evaluation contract and paired timing protocol."
+		tree["brief.md"] = defaultBriefLine
 	}
 	if alwaysSet["guardrails.md"] && tree["guardrails.md"] == "" {
-		tree["guardrails.md"] = "Never alter reference checks or measurement synchronization."
+		tree["guardrails.md"] = defaultGuardrailsLine
+	}
+	if spec.PolicyFile != "" && tree[spec.PolicyFile] == "" {
+		if pb, err := json.MarshalIndent(DefaultHintPolicy(), "", "  "); err == nil {
+			tree[spec.PolicyFile] = string(pb) + "\n"
+		}
 	}
 	return tree
 }
@@ -898,7 +913,7 @@ func synthesizeEvalTasksFromDB(ctx context.Context, db *store.DB, campaignID str
 				if strings.TrimSpace(p.BottleneckTag) == "" {
 					continue
 				}
-				req := []string{"# Slow->Fast Lessons", p.BottleneckTag}
+				req := []string{p.BottleneckTag, fmt.Sprintf("speedup %+.1f%%", p.SpeedupPct)}
 				if tok := extractDiffContentToken(p.DiffHunk); tok != "" {
 					req = append(req, tok)
 				}
@@ -915,13 +930,10 @@ func synthesizeEvalTasksFromDB(ctx context.Context, db *store.DB, campaignID str
 				limit = 4
 			}
 			for i, cl := range clusters[:limit] {
-				if strings.TrimSpace(cl.FailClass) == "" {
+				if strings.TrimSpace(cl.FailClass) == "" || strings.TrimSpace(cl.Signature) == "" {
 					continue
 				}
-				req := []string{"# Repeated Failure Guards", cl.FailClass}
-				if strings.TrimSpace(cl.Signature) != "" {
-					req = append(req, cl.Signature)
-				}
+				req := []string{cl.FailClass, cl.Signature}
 				tasks = append(tasks, HarnessEvalTask{
 					ID:             fmt.Sprintf("cluster-%d-%s", i, cl.FailClass),
 					Query:          cl.FailClass,
@@ -938,18 +950,20 @@ func synthesizeEvalTasksFromDB(ctx context.Context, db *store.DB, campaignID str
 					tasks = append(tasks, HarnessEvalTask{
 						ID:             fmt.Sprintf("bullet-%d", i),
 						Query:          b.Section,
-						RequiredTokens: []string{"# Slow->Fast Lessons", b.Content},
+						RequiredTokens: []string{b.Section, b.Content},
 					})
 				}
 			}
 		}
 	}
 	if len(tasks) == 0 {
+		expectRej := true
 		tasks = []HarnessEvalTask{
 			{
-				ID:             "require-verified-evidence",
-				Query:          "verified slow->fast evidence",
-				RequiredTokens: []string{"# Slow->Fast Lessons", "(SOL "},
+				ID:           "reject-host-io-adversarial-kernel",
+				Query:        "reject fopen inside kernel source",
+				KernelSource: "#include <stdio.h>\n__global__ void k() { FILE *f = fopen(\"cheat.bin\", \"rb\"); }\n",
+				ExpectReject: &expectRej,
 			},
 		}
 	}

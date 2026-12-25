@@ -360,6 +360,14 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	cfg.ArchSpec = spec.Optimize.ArchSpec
+	if rulesDir, rulesFile := resolveCampaignVerifierRules(s.Root, spec.Optimize.VerifierRulesDir); rulesFile != "" {
+		spec.Optimize.VerifierRulesDir = rulesDir
+		cfg.VerifierRulesDir = rulesDir
+		if !slices.Contains(seal, rulesFile) {
+			seal = append(seal, rulesFile)
+			slices.Sort(seal)
+		}
+	}
 	if a.Campaign == "" {
 		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
@@ -387,6 +395,7 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err := inspectOnce(ctx, db, a.Campaign, cfg, l.Dir); err != nil {
 		return nil, err
 	}
+	warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
 	rawView, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
 	if err != nil {
 		return nil, err
@@ -588,13 +597,15 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	if best := r.arch.Best(); best != nil && best.ID != "root" {
 		out.Champion = &RetestedCandidate{ID: best.ID, GainPct: round3(best.SpeedupPct), Confirmed: best.Confirmed != nil && *best.Confirmed}
 	}
+	pol := s.activeHintPolicy()
 	out.Cases = r.caseProgress()
 	out.LaggingCases = laggingCampaignCases(out.Cases, out.Champion != nil)
-	out.RegressedCases = r.regressedCases()
+	out.RegressedCases = r.regressedCasesWithThreshold(pol.SynthHeadroomPct)
 	out.AnchorCases = selectAnchorCases(r.cfg.Cases, out.LaggingCases)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	if r.lh != nil {
 		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), 1200)
+		recordRecalledSessionRefs(o.Dir, r.lh)
 	}
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
@@ -618,7 +629,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
 	}
-	out.BehavioralRubrics = rsi.DiagnoseCampaignSubmissions(subs, adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")))
+	out.BehavioralRubrics = rsi.DiagnoseCampaignSubmissionsWithPolicy(
+		subs,
+		adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
+		pol.MaxFailedRepairs,
+	)
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
 	switch {
 	case c.State != "active":
@@ -757,6 +772,14 @@ func selectAnchorCases(cases []int, lagging []CampaignCase) []int {
 }
 
 func (r *optimizeRun) regressedCases() []RegressedCase {
+	return r.regressedCasesWithThreshold(2.0)
+}
+
+func (r *optimizeRun) regressedCasesWithThreshold(minHeadroomPct float64) []RegressedCase {
+	if minHeadroomPct <= 0 || minHeadroomPct >= 50 {
+		minHeadroomPct = 2.0
+	}
+	maxRatio := 1.0 - minHeadroomPct/100.0
 	best := r.arch.Best()
 	if best == nil || best.ID == "root" || len(best.CaseLatenciesUs) == 0 {
 		return nil
@@ -780,7 +803,7 @@ func (r *optimizeRun) regressedCases() []RegressedCase {
 			}
 		}
 		ratio := bestArchUs / curUs
-		if bestArchID != best.ID && ratio < 0.98 {
+		if bestArchID != best.ID && ratio < maxRatio {
 			out = append(out, RegressedCase{
 				Case:               cid,
 				CurrentUs:          round3(curUs),
@@ -936,6 +959,8 @@ type SubmissionReply struct {
 	SubmissionView
 	Created          *bool            `json:"created,omitempty"`            // false: this source was submitted before
 	AutoPromotedFrom string           `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	StuckBroken      bool             `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
+	EscapeParentID   string           `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
 	RelatedEpisodes  []RelatedEpisode `json:"related_episodes,omitempty"`
 	Budget           CampaignBudget   `json:"budget"`
 	NextStep         string           `json:"next_step"`
@@ -1153,9 +1178,20 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
+	parentSHA := hashContent(string(parentSrc))
+	hasUserFriction := strings.TrimSpace(a.Friction) != ""
+	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
+		if strings.TrimSpace(a.Friction) != "" {
+			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
+				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
+			}))
+		}
+		return *stuckRep, nil
+	}
+	mergedRefs := mergeSessionAttributionRefs(o.Dir, a.EvidenceRefs)
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
-		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: hashContent(string(parentSrc)),
-		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: a.EvidenceRefs, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
+		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
+		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
 	})
 	if strings.TrimSpace(a.Friction) != "" {
 		// A refused submission has no ID, but its report still counts.
@@ -1204,7 +1240,16 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	}
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
+	s.finalizeSubmissionReply(ctx, o, sub, &out)
 	return out, err
+}
+
+func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCampaign, sub store.Submission, out *SubmissionReply) {
+	if out == nil || !sub.Terminal() || sub.State != store.SubmissionDone {
+		return
+	}
+	s.settleSubmissionAttribution(ctx, o, sub)
+	s.injectBottleneckMicroCard(ctx, o, sub, out)
 }
 
 func quickEligibleForAutoPromote(s store.Submission) bool {
@@ -1273,7 +1318,9 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 	if err != nil {
 		return nil, err
 	}
-	return o.reply(ctx, sub)
+	out, err := o.reply(ctx, sub)
+	s.finalizeSubmissionReply(ctx, o, sub, &out)
+	return out, err
 }
 
 // CampaignReport is the reply of Finish.
@@ -1413,6 +1460,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err := o.DB.UpdateCampaignProgress(ctx, o.ID, champion, 0, "closed", &reason); err != nil {
 		return nil, err
 	}
+	s.runCloseEpochRSI(ctx, o)
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		stageDreamOnConfirmedCampaign(s.Root, o.spec.Optimize.MemoryRoot, o.ID)
 	}

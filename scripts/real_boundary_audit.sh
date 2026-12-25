@@ -333,10 +333,22 @@ run_selftest() {
   printf 'package search\nconst pyRouter = "EXACT_SHAPE_ROUTE = {}"\n' > "$bad_root/internal/search/python_router_synth.go"
   printf '# Skill\n- prefer loop-free 2D aligned static grids for elementwise ops\n' > "$bad_root/skills/kernel-agent-rsi/SKILL.md"
   printf 'package main\nconst toyBrief = "Optimize GPU kernel with strict oracle checks."\n' > "$bad_root/cmd/karsi-rsi/main.go"
+  # Bad C12 (2026-12-25 audit): (a) DefaultKernelSurfaceSpec declares brief.md while cmd_campaign_run.go hardcodes prompt,
+  # (b) sidecar cmd_rsi.go calls CurateOnline while primary CampaignService in internal/search never reaches it,
+  # (c) RecallForMode reads "global" while CurateOnline writes only campaign scope, and
+  # (d) synthesizeEvalTasksFromDB grades by tautological "# Slow->Fast Lessons" markdown header.
+  mkdir -p "$bad_root/internal/datarsi" "$bad_root/cmd/kernel-agent-rsi"
+  printf 'package harness\ntype SurfaceSpec struct{ AlwaysOn []string; HooksFile string }\nfunc DefaultKernelSurfaceSpec() SurfaceSpec { return SurfaceSpec{AlwaysOn: []string{"brief.md"}, HooksFile: "hooks.json"} }\n' > "$bad_root/internal/harness/surface.go"
+  printf 'package harness\ntype HintPolicy struct{ UnusedPolicyKnob int }\n' > "$bad_root/internal/harness/live_surface.go"
+  printf 'package main\nfunc hardcodedPrompt() string { return "Optimize the kernel hardcoded" }\n' > "$bad_root/cmd/kernel-agent-rsi/cmd_campaign_run.go"
+  printf 'package search\ntype CampaignService struct{}\nfunc (s *CampaignService) Start() {}\nfunc deadHelperNeverCalledByCampaignService() { CurateOnline() }\nfunc CurateOnline() {}\n' > "$bad_root/internal/search/campaign_service.go"
+  printf 'package search\nfunc RecallForMode() string { return "global" }\n' > "$bad_root/internal/search/long_horizon.go"
+  printf 'package datarsi\nfunc CurateOnline() string { return "campaign-only" }\n' > "$bad_root/internal/datarsi/online_curate.go"
+  printf 'package harness\nfunc synthesizeEvalTasksFromDB() []string { return []string{"# Slow->Fast Lessons"} }\n' > "$bad_root/internal/harness/rsi_loop.go"
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go"; do
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"

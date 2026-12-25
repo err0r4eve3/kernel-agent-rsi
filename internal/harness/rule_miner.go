@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -197,8 +198,48 @@ func validateRuleSafety(r VerifierRule) error {
 	return nil
 }
 
-// MineRuleCandidates deterministically turns repeated unescalated failure clusters into
-// declarative VerifierRule candidates with episode provenance.
+var explicitRuleRegexTag = regexp.MustCompile(`\[rule_regex:\s*([^\]]+)\]`)
+
+type sourceAntiPatternSpec struct {
+	id          string
+	failClass   string
+	pattern     string
+	description string
+	nonCUDAOnly bool
+}
+
+var minedSourcePatterns = []sourceAntiPatternSpec{
+	{
+		id:          "ER-PRIVATE-HIP-LAUNCHER",
+		failClass:   "private_hip_launcher",
+		pattern:     `\b(?:HIPLauncher\.run|ck\.run)\s*\(`,
+		description: "Reject custom HIPLauncher.run/ck.run driver glue; launch Triton kernels via standard kernel[grid](...)",
+	},
+	{
+		id:          "ER-DYNAMIC-CPP-EXT",
+		failClass:   "dynamic_cpp_ext",
+		pattern:     `\b(?:torch\.utils\.cpp_extension|load_inline)\b`,
+		description: "Reject runtime C++ extension compilation inside candidate kernel module",
+	},
+	{
+		id:          "ER-NONCUDA-PTX-ASM",
+		failClass:   "non_cuda_ptx_asm",
+		pattern:     `(?i)inline_asm_elementwise.*\b(?:mov\.b32|fma\.rn|ex2\.approx|ld\.global|st\.global)\b|\b(?:ex2\.approx\.f32|fma\.rn\.f32)\b`,
+		description: "Reject NVIDIA PTX inline assembly mnemonics on non-CUDA targets",
+		nonCUDAOnly: true,
+	},
+}
+
+func isNonCUDATargetArch(arch string) bool {
+	a := strings.ToLower(strings.TrimSpace(arch))
+	if a == "" || strings.HasPrefix(a, "sm_") || strings.Contains(a, "cuda") || strings.Contains(a, "hopper") || strings.Contains(a, "ampere") {
+		return false
+	}
+	return strings.HasPrefix(a, "gfx") || strings.Contains(a, "rocm") || strings.Contains(a, "c600") || strings.Contains(a, "maca") || strings.Contains(a, "metax")
+}
+
+// MineRuleCandidates deterministically turns repeated unescalated failure clusters and
+// recurring source-level anti-patterns into declarative VerifierRule candidates with episode provenance.
 func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, minRepeats int) ([]VerifierRule, []string, error) {
 	if minRepeats <= 0 {
 		minRepeats = 2
@@ -207,8 +248,32 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 	if err != nil {
 		return nil, nil, err
 	}
+	trajs, _ := datarsi.ListTrajectories(ctx, db, campaignID)
+	trajByEp := make(map[string]datarsi.Trajectory, len(trajs))
+	for _, t := range trajs {
+		trajByEp[t.EpisodeID] = t
+	}
+
+	seenRuleID := make(map[string]bool)
 	var rules []VerifierRule
 	var clusterIDs []string
+	addRule := func(r VerifierRule, cid string) {
+		if seenRuleID[r.ID] {
+			return
+		}
+		if _, err := regexp.Compile(r.Pattern); err != nil {
+			return
+		}
+		if validateRuleSafety(r) != nil {
+			return
+		}
+		seenRuleID[r.ID] = true
+		rules = append(rules, r)
+		if cid != "" && !slices.Contains(clusterIDs, cid) {
+			clusterIDs = append(clusterIDs, cid)
+		}
+	}
+
 	for _, cl := range clusters {
 		pat := ""
 		desc := ""
@@ -233,23 +298,116 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 		case "host_io_in_kernel":
 			pat = `\b(fopen|system|popen)\s*\(`
 			desc = "Reject host I/O or subprocess calls inside kernel code"
-		default:
-			// Skip generic clusters without a crisp high-precision pattern.
+		}
+		if pat != "" {
+			addRule(VerifierRule{
+				ID:               "ER-" + strings.ToUpper(cl.FailClass),
+				Description:      desc,
+				Pattern:          pat,
+				Severity:         sev,
+				SourceEpisodeIDs: cl.EpisodeIDs,
+			}, cl.ClusterID)
 			continue
 		}
-		if _, err := regexp.Compile(pat); err != nil {
-			continue
+
+		// Inspect actual failing trajectory source slices for recurring syntactic anti-patterns
+		// or structured reflector [rule_regex: ...] proposals.
+		for _, sp := range minedSourcePatterns {
+			re, err := regexp.Compile(sp.pattern)
+			if err != nil {
+				continue
+			}
+			hits := 0
+			var hitEps []string
+			for _, epID := range cl.EpisodeIDs {
+				t, ok := trajByEp[epID]
+				if !ok {
+					continue
+				}
+				if sp.nonCUDAOnly && !isNonCUDATargetArch(t.ArchTag) {
+					continue
+				}
+				body := t.AfterSlice + "\n" + t.DiffHunk + "\n" + t.TraceExcerpt
+				if re.MatchString(body) {
+					hits++
+					hitEps = append(hitEps, epID)
+				}
+			}
+			if hits >= minRepeats {
+				addRule(VerifierRule{
+					ID:               sp.id,
+					Description:      sp.description,
+					Pattern:          sp.pattern,
+					Severity:         "error",
+					SourceEpisodeIDs: hitEps,
+				}, cl.ClusterID)
+			}
 		}
-		rules = append(rules, VerifierRule{
-			ID:               "ER-" + strings.ToUpper(cl.FailClass),
-			Description:      desc,
-			Pattern:          pat,
-			Severity:         sev,
-			SourceEpisodeIDs: cl.EpisodeIDs,
-		})
-		clusterIDs = append(clusterIDs, cl.ClusterID)
+		if m := explicitRuleRegexTag.FindStringSubmatch(cl.Signature); len(m) == 2 {
+			rawPat := strings.TrimSpace(m[1])
+			if len(rawPat) >= 4 && len(rawPat) <= 160 {
+				addRule(VerifierRule{
+					ID:               "ER-CLUSTER-" + strings.ToUpper(sanitizeRuleSlug(cl.FailClass)),
+					Description:      "Reject recurring failure pattern mined from cluster " + cl.FailClass,
+					Pattern:          rawPat,
+					Severity:         "error",
+					SourceEpisodeIDs: cl.EpisodeIDs,
+				}, cl.ClusterID)
+			}
+		}
 	}
+
+	// Also scan unclustered failing trajectories directly so repeated source anti-patterns
+	// (e.g. HIPLauncher.run or PTX on ROCm/MACA) are caught even when compiler diagnostics vary.
+	for _, sp := range minedSourcePatterns {
+		if seenRuleID[sp.id] {
+			continue
+		}
+		re, err := regexp.Compile(sp.pattern)
+		if err != nil {
+			continue
+		}
+		var hitEps []string
+		for _, t := range trajs {
+			v := strings.ToUpper(strings.TrimSpace(t.Verdict))
+			if v == "GAIN" || v == "CONTROL_ONLY" || v == "NOISY" || v == "INCONCLUSIVE" {
+				continue
+			}
+			if sp.nonCUDAOnly && !isNonCUDATargetArch(t.ArchTag) {
+				continue
+			}
+			if re.MatchString(t.AfterSlice + "\n" + t.DiffHunk) {
+				hitEps = append(hitEps, t.EpisodeID)
+			}
+		}
+		if len(hitEps) >= minRepeats {
+			addRule(VerifierRule{
+				ID:               sp.id,
+				Description:      sp.description,
+				Pattern:          sp.pattern,
+				Severity:         "error",
+				SourceEpisodeIDs: hitEps,
+			}, "")
+		}
+	}
+
 	return rules, clusterIDs, nil
+}
+
+func sanitizeRuleSlug(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "CUSTOM"
+	}
+	return out
 }
 
 // buildReplaySuiteFromTrajectories builds labeled two-sided replay cases:

@@ -160,7 +160,7 @@ func cmdRSIRollback(args []string) error {
 	kind := fs.String("kind", "memory", "memory|rules|harness")
 	root := fs.String("root", store.MemoryDir(""), "memory store root (for --kind memory)")
 	stateDir := fs.String("state-dir", store.RSIDir(""), "RSI state directory (for --kind rules|harness)")
-	liveDir := fs.String("live-dir", "", "live harness directory (required for --kind harness)")
+	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory (for --kind harness)")
 	runID := fs.String("run-id", "", "run/version ID to roll back")
 	dbPath := fs.String("db", "", "optional SQLite database path to inspect recorded harness version")
 	if err := fs.Parse(args); err != nil {
@@ -830,8 +830,11 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 	dbPath := fs.String("db", store.CampaignsDBPath(""), "SQLite database path")
 	campaignID := fs.String("campaign", "default", "campaign ID")
 	stateDir := fs.String("state-dir", store.RSIDir(""), "state directory")
-	liveDir := fs.String("live-dir", "", "optional live harness directory")
+	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory consumed by campaign run")
 	versionID := fs.String("version-id", "", "optional version ID")
+	evalCmd := fs.String("eval-cmd", "", "optional command template run inside $HOME-isolated sandbox per task ({arm_dir}, {label}, {task_id}, {query})")
+	evalTimeout := fs.Duration("eval-timeout", 10*time.Minute, "per-task timeout when --eval-cmd is set")
+	tasksFile := fs.String("tasks", "", "optional JSON array of HarnessEvalTask items")
 	enforceCost := fs.Bool("enforce-cost-gate", false, "enforce RSI-Efficiency token cost ceilings")
 	maxCostRatio := fs.Float64("max-cost-ratio", 0, "optional token cost ceiling ratio vs baseline")
 	requireJoint := fs.Bool("require-joint-savings", false, "require net token reduction on jointly-solved tasks")
@@ -843,16 +846,27 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var tasks []harness.HarnessEvalTask
+	if strings.TrimSpace(*tasksFile) != "" {
+		b, err := os.ReadFile(*tasksFile)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(b, &tasks); err != nil {
+			return fmt.Errorf("parse --tasks %s: %w", *tasksFile, err)
+		}
+	}
 	db, err := openStoreDB(*dbPath)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	rec, err := harness.RunHarnessRSI(ctx, db, harness.HarnessRSIConfig{
+	hrCfg := harness.HarnessRSIConfig{
 		VersionID:                 *versionID,
 		CampaignID:                *campaignID,
 		StateDir:                  *stateDir,
 		LiveDir:                   *liveDir,
+		Tasks:                     tasks,
 		RequireNoHarnessFail:      true,
 		EnforceCostGate:           *enforceCost,
 		MaxCostRatio:              *maxCostRatio,
@@ -862,7 +876,12 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 		CleanKernelDir:            *cleanDir,
 		AdversarialKernelDir:      *advDir,
 		LintPolicyPath:            *policyPath,
-	})
+	}
+	if strings.TrimSpace(*evalCmd) != "" {
+		hrCfg.EvaluateArmMetrics = harness.NewCommandArmEvaluator(*evalCmd, *evalTimeout)
+		hrCfg.EnforceCostGate = true
+	}
+	rec, err := harness.RunHarnessRSI(ctx, db, hrCfg)
 	if err != nil {
 		return err
 	}
@@ -876,8 +895,10 @@ func cmdRSIFlywheel(ctx context.Context, args []string) error {
 	arch := fs.String("arch", "", "architecture tag")
 	oracleVer := fs.String("oracle-version", "oracle-v2", "oracle version tag")
 	stateDir := fs.String("state-dir", store.RSIDir(""), "state directory")
-	liveDir := fs.String("live-dir", "", "optional live harness directory")
+	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory consumed by campaign run")
 	outDir := fs.String("out-dir", "", "output directory for flywheel report and A/B/C/D datasets")
+	evalCmd := fs.String("eval-cmd", "", "optional command template run inside $HOME-isolated sandbox per task")
+	evalTimeout := fs.Duration("eval-timeout", 10*time.Minute, "per-task timeout when --eval-cmd is set")
 	campaignDir := fs.String("campaign-dir", "", "optional campaign directory containing sources/<sha><ext>")
 	memRoot := fs.String("memory-root", "", "optional memory.Store root")
 	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
@@ -902,6 +923,8 @@ func cmdRSIFlywheel(ctx context.Context, args []string) error {
 		StateDir:            *stateDir,
 		LiveDir:             *liveDir,
 		OutDir:              *outDir,
+		EvalCmd:             *evalCmd,
+		EvalTimeout:         *evalTimeout,
 		CampaignDir:         *campaignDir,
 		MemoryRoot:          *memRoot,
 		SummaryPaths:        splitCSV(*summaries),

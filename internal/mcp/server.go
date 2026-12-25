@@ -242,6 +242,11 @@ func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
 // ones that callTool gives before any handler runs, such as an unknown argument.
 func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any {
 	res := s.callTool(name, argsRaw)
+	if res["isError"] != true && s.Campaigns != nil && (name == "kb_get" || name == "recall") {
+		if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok {
+			obs.ObserveContextRead(context.Background(), name, argsRaw)
+		}
+	}
 	content, _ := res["content"].([]map[string]any)
 	if res["isError"] != true || s.Campaigns == nil || name == "campaign_friction" || len(content) == 0 {
 		return res

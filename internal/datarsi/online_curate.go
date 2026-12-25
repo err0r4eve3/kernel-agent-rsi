@@ -14,11 +14,17 @@ import (
 type OnlineCurateConfig struct {
 	CampaignID       string
 	Scope            string
+	ArchTag          string  // optional hardware arch tag for global scope promotion
 	MinSOLDelta      float64 // default 0.01
 	MinSpeedupPct    float64 // default 1.0
 	MinClusterRepeat int     // default 2
 	MaxActiveBullets int     // default 24
 	MinHarmfulPrune  int     // default 2
+}
+
+func isValidArchForGlobal(arch string) bool {
+	a := strings.ToLower(strings.TrimSpace(arch))
+	return a != "" && a != "unknown" && a != "unknown-arch" && a != "none" && a != "generic"
 }
 
 // OnlineCurateReport reports counts written/skipped during one online curation pass.
@@ -79,6 +85,16 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
 	if err != nil {
 		return rep, err
+	}
+	inferredArch := strings.TrimSpace(cfg.ArchTag)
+	if !isValidArchForGlobal(inferredArch) {
+		inferredArch = ""
+		for _, t := range trajs {
+			if isValidArchForGlobal(t.ArchTag) {
+				inferredArch = strings.TrimSpace(t.ArchTag)
+				break
+			}
+		}
 	}
 
 	// Load existing pairs and edges for idempotent deduplication.
@@ -162,9 +178,13 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				rep.EdgesSkipped++
 			}
 
+			effArch := strings.TrimSpace(t.ArchTag)
+			if !isValidArchForGlobal(effArch) {
+				effArch = inferredArch
+			}
 			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
-			if strings.TrimSpace(t.ArchTag) != "" {
-				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", strings.TrimSpace(t.ArchTag), t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			if isValidArchForGlobal(effArch) {
+				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", effArch, t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
 			}
 			deltas = append(deltas, store.PlaybookDelta{
 				Action:  "add",
@@ -172,6 +192,14 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				Section: "win",
 				Content: content,
 			})
+			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
+				deltas = append(deltas, store.PlaybookDelta{
+					Action:  "add",
+					Scope:   "global",
+					Section: "win",
+					Content: content,
+				})
+			}
 			continue
 		}
 
@@ -200,13 +228,23 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		isHardFault := v == "COMPILE_ERROR" || v == "SANITIZER_ERROR" || (v == "REJECTED_T0" && !strings.Contains(strings.ToLower(t.FailClass), "syntax"))
 		isClearRegression := (v == "REGRESSION" || v == "REJECTED_T1") && t.SpeedupPct <= -8.0
 		if isHardFault || isClearRegression {
-			archLabel := firstNonEmpty(t.ArchTag, "unknown-arch")
+			effArch := firstNonEmpty(t.ArchTag, inferredArch)
+			archLabel := firstNonEmpty(effArch, "unknown-arch")
+			antiContent := fmt.Sprintf("Avoid [%s] %s/%s: %s (%+.1f%%)", archLabel, firstNonEmpty(t.Family, "opt"), firstNonEmpty(t.FailClass, v), v, t.SpeedupPct)
 			deltas = append(deltas, store.PlaybookDelta{
 				Action:  "add",
 				Scope:   cfg.Scope,
 				Section: "anti-strategy",
-				Content: fmt.Sprintf("Avoid [%s] %s/%s: %s (%+.1f%%)", archLabel, firstNonEmpty(t.Family, "opt"), firstNonEmpty(t.FailClass, v), v, t.SpeedupPct),
+				Content: antiContent,
 			})
+			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
+				deltas = append(deltas, store.PlaybookDelta{
+					Action:  "add",
+					Scope:   "global",
+					Section: "anti-strategy",
+					Content: antiContent,
+				})
+			}
 		}
 	}
 
@@ -216,12 +254,24 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		return rep, err
 	}
 	for _, cl := range clusters {
+		pitContent := fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count)
+		if isValidArchForGlobal(inferredArch) {
+			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx)", inferredArch, cl.FailClass, cl.Signature, cl.Count)
+		}
 		deltas = append(deltas, store.PlaybookDelta{
 			Action:  "add",
 			Scope:   cfg.Scope,
 			Section: "pitfall",
-			Content: fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count),
+			Content: pitContent,
 		})
+		if cfg.Scope != "global" && isValidArchForGlobal(inferredArch) {
+			deltas = append(deltas, store.PlaybookDelta{
+				Action:  "add",
+				Scope:   "global",
+				Section: "pitfall",
+				Content: pitContent,
+			})
+		}
 	}
 
 	if len(deltas) > 0 {
@@ -233,6 +283,11 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	pruned, err := db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune)
 	if err != nil {
 		return rep, err
+	}
+	if cfg.Scope != "global" {
+		if gp, gerr := db.PrunePlaybook(ctx, "global", cfg.MaxActiveBullets, cfg.MinHarmfulPrune); gerr == nil {
+			pruned += gp
+		}
 	}
 	rep.BulletsPruned = pruned
 	return rep, nil

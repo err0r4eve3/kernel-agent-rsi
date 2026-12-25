@@ -100,6 +100,12 @@ type CampaignOps interface {
 	ObserveToolError(ctx context.Context, campaign, tool, message string) string
 }
 
+// ContextReadObserver is an optional extension implemented by CampaignService to record read-only
+// KB/memory lookups during an active session for automatic white-box attribution.
+type ContextReadObserver interface {
+	ObserveContextRead(ctx context.Context, tool string, rawArgs json.RawMessage)
+}
+
 func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (any, error)) ToolHandler {
 	return func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var a A

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
@@ -31,6 +32,8 @@ type FlywheelConfig struct {
 	Spec                SurfaceSpec
 	HarnessTasks        []HarnessEvalTask
 	ExtraCandidates     map[string]Tree
+	EvalCmd             string
+	EvalTimeout         time.Duration
 	RegradeArtifactPath string
 	RegradeOverrides    map[string]string
 	MaxPerTemplateHash  int
@@ -125,6 +128,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	cur, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{
 		CampaignID:       cfg.CampaignID,
 		Scope:            cfg.CampaignID,
+		ArchTag:          cfg.ArchTag,
 		MinClusterRepeat: cfg.MinClusterRepeats,
 	})
 	if err != nil {
@@ -146,7 +150,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.RuleEvolution = ruleRec
 
 	// Stage 3: Harness RSI Surface 2 (SurfaceSpec 3-arm sandbox outside $HOME).
-	hr, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+	hrCfg := HarnessRSIConfig{
 		VersionID:            cfg.RunID,
 		CampaignID:           cfg.CampaignID,
 		StateDir:             cfg.StateDir,
@@ -156,7 +160,12 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		ExtraCandidates:      cfg.ExtraCandidates,
 		Tasks:                cfg.HarnessTasks,
 		RequireNoHarnessFail: true,
-	})
+	}
+	if strings.TrimSpace(cfg.EvalCmd) != "" {
+		hrCfg.EvaluateArmMetrics = NewCommandArmEvaluator(cfg.EvalCmd, cfg.EvalTimeout)
+		hrCfg.EnforceCostGate = true
+	}
+	hr, err := RunHarnessRSI(ctx, db, hrCfg)
 	if err != nil {
 		return rep, fmt.Errorf("run harness rsi: %w", err)
 	}

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -24,12 +25,13 @@ const mcpServerName = "kernel-agent-rsi"
 
 // agentLauncher runs a coding agent again and again on one campaign until the budget is used up.
 type agentLauncher struct {
-	service   *search.CampaignService
-	campaign  string
-	workspace string
-	agent     string   // codex, claude or custom
-	model     string   // optional
-	extra     []string // custom: the whole command. codex and claude: arguments added before the prompt
+	service    *search.CampaignService
+	campaign   string
+	workspace  string
+	harnessDir string
+	agent      string   // codex, claude or custom
+	model      string   // optional
+	extra      []string // custom: the whole command. codex and claude: arguments added before the prompt
 
 	sessionLimit time.Duration
 	retryDelay   time.Duration
@@ -50,21 +52,25 @@ type sessionRecord struct {
 	Log         string          `json:"log"`
 }
 
+func (l *agentLauncher) liveSurface() harness.Tree {
+	dir := strings.TrimSpace(l.harnessDir)
+	if dir == "" && l.service != nil {
+		dir = harness.LiveHarnessDir(l.service.Root)
+	}
+	tree, _ := harness.LoadLiveSurface(dir)
+	return tree
+}
+
 func (l *agentLauncher) prompt() string {
-	return fmt.Sprintf(`Optimize the kernel of campaign %[1]q. Earlier sessions may have worked on it, and later sessions will continue.
-
-1. Call the tool campaign_next. It gives the parent source, a suggested direction, real input statistics, earlier results and the budget.
-2. Read NOTES.md in the current directory if it exists.
-3. Copy the parent source into the current directory and change one thing. Write a complete source file.
-4. Call campaign_submit (purpose quick to try, score to count, ablate to time a kernel with a stage removed), then campaign_result until the state is done.
-5. Read the diagnostic, fix or improve the file, and submit again. Go back to step 1 after a score.
-
-Rules: only the numbers from campaign_result count. Do not edit the evaluation adapter, the baseline or anything below the campaign directory. Keep NOTES.md below 40 lines: what you tried, the result, and the next idea.
-Go on until the budget is exhausted. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
-
-If the workflow itself gets in your way (a misleading error, a slow or broken evaluation step, a check that rejects a legal kernel), report it once with campaign_friction and go on. It costs no submission.
-If the campaign_ tools are missing, use the same operations in the shell: %[2]s campaign next|submit|result|friction --root %[3]s --campaign %[1]s
-`, l.campaign, l.service.WorkerCmd[0], l.service.Root)
+	workerBin := ""
+	root := ""
+	if l.service != nil {
+		if len(l.service.WorkerCmd) > 0 {
+			workerBin = l.service.WorkerCmd[0]
+		}
+		root = l.service.Root
+	}
+	return harness.RenderCampaignPrompt(l.liveSurface(), l.campaign, workerBin, root)
 }
 
 func (l *agentLauncher) mcpArgs() []string {
@@ -151,9 +157,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 	case "claude":
 		q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 		hook := q(l.service.WorkerCmd[0]) + " campaign hook --root " + q(l.service.Root) + " --campaign " + q(l.campaign)
-		settings, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": []any{
-			map[string]any{"hooks": []any{map[string]any{"type": "command", "command": hook, "timeout": 30}}},
-		}}})
+		settings, err := json.Marshal(harness.LoadSurfaceHooks(l.liveSurface(), hook))
 		if err != nil {
 			return nil, err
 		}
@@ -325,6 +329,7 @@ func cmdCampaignRun(args []string) error {
 	fs.StringVar(&l.agent, "agent", "", "codex, claude, or custom (the command follows --, with {prompt}, {mcp_config} and {workspace})")
 	fs.StringVar(&l.model, "model", "", "model of codex or claude (default: the agent's own setting)")
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
+	fs.StringVar(&l.harnessDir, "harness-dir", "", "live harness surface directory (default: <root>/rsi/live_harness)")
 	fs.DurationVar(&l.sessionLimit, "session-timeout", 2*time.Hour, "longest single agent session")
 	fs.DurationVar(&l.retryDelay, "retry-delay", 30*time.Second, "pause after a session without a submission; grows with each one")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")

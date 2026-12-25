@@ -62,10 +62,12 @@ func main() {
 	var checkTables bool
 	var checkExports bool
 	var checkHints bool
+	var checkPrimary bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
 	flag.BoolVar(&checkExports, "exports", true, "run C9 zero-orphan-exports check")
 	flag.BoolVar(&checkHints, "hints", true, "run C10 focused MCP <hint> tool reachability check")
+	flag.BoolVar(&checkPrimary, "primary", true, "run C12 primary campaign entrypoint & surface/partition closure check")
 	flag.Parse()
 
 	absRoot, err := filepath.Abs(root)
@@ -83,6 +85,9 @@ func main() {
 	}
 	if checkHints {
 		fails += runHintToolReachabilityCheck(absRoot)
+	}
+	if checkPrimary {
+		fails += runPrimaryEntrypointClosureCheck(absRoot)
 	}
 	if fails > 0 {
 		os.Exit(1)
@@ -564,4 +569,325 @@ func recvTypeName(expr ast.Expr) string {
 	default:
 		return "recv"
 	}
+}
+
+// runPrimaryEntrypointClosureCheck enforces C12: primary campaign execution path reachability,
+// SurfaceSpec-to-launcher consumption, cross-campaign global scope partition closure, and
+// prohibition of tautological markdown-header self-grading in synthesizeEvalTasksFromDB.
+func runPrimaryEntrypointClosureCheck(root string) int {
+	fset := token.NewFileSet()
+	bad := 0
+	checksRun := 0
+
+	// C12a: Every AlwaysOn, HooksFile, and PolicyFile declared in DefaultKernelSurfaceSpec()
+	// must be consumed by the live launcher/surface path (cmd_campaign_run.go + live_surface.go),
+	// and cmd_campaign_run.go must invoke RenderCampaignPrompt rather than a disconnected string literal.
+	surfaceFile := filepath.Join(root, "internal", "harness", "surface.go")
+	launcherFile := filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign_run.go")
+	liveSurfaceFile := filepath.Join(root, "internal", "harness", "live_surface.go")
+	if fileExists(surfaceFile) && fileExists(launcherFile) {
+		checksRun++
+		declaredFiles := extractDefaultSurfaceFiles(fset, surfaceFile)
+		launcherCalls, launcherStrings := collectFileCallsAndStrings(fset, launcherFile)
+		if !launcherCalls["RenderCampaignPrompt"] || !launcherCalls["LoadLiveSurface"] {
+			fmt.Println("FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go does not call harness.LoadLiveSurface + harness.RenderCampaignPrompt; wire live SurfaceSpec instead of hardcoding launcher prompt")
+			bad++
+		}
+		consumerStrings := map[string]bool{}
+		for s := range launcherStrings {
+			consumerStrings[s] = true
+		}
+		if fileExists(liveSurfaceFile) {
+			_, lsStrings := collectFileCallsAndStrings(fset, liveSurfaceFile)
+			for s := range lsStrings {
+				consumerStrings[s] = true
+			}
+		}
+		for _, df := range declaredFiles {
+			if !consumerStrings[df] {
+				fmt.Printf("FAIL [C12 primary-entrypoint-closure] surface file %q declared in DefaultKernelSurfaceSpec (internal/harness/surface.go) is never consumed by cmd_campaign_run.go or internal/harness/live_surface.go\n", df)
+				bad++
+			}
+		}
+	}
+
+	// C12b: True AST call-graph BFS rooted strictly at exported (*CampaignService) methods in internal/search
+	// (excluding sidecar cmd_rsi.go / flywheel.go AND uncalled dead functions inside internal/search).
+	searchDir := filepath.Join(root, "internal", "search")
+	campSvcFile := filepath.Join(searchDir, "campaign_service.go")
+	if fileExists(campSvcFile) {
+		checksRun++
+		reachableCalls, searchIdents := computeCampaignServiceReachableCalls(fset, searchDir)
+		requiredOnPrimary := []struct {
+			sym   string
+			owner string
+		}{
+			{"IngestCampaignLedger", "internal/datarsi (wire post-campaign ingestion from CampaignService)"},
+			{"CurateOnline", "internal/datarsi (wire online curation from CampaignService)"},
+			{"WarmStartCampaignPlaybook", "internal/datarsi (wire cross-campaign transfer from CampaignService.Start)"},
+			{"LoadVerifierRules", "internal/harness (wire verifier_rules.json loading from CampaignService)"},
+			{"RatchetEvict", "internal/rsi (wire active capacity & negative-contribution eviction from CampaignService)"},
+		}
+		for _, req := range requiredOnPrimary {
+			if !reachableCalls[req.sym] {
+				fmt.Printf("FAIL [C12 primary-entrypoint-closure] %s is unreachable from (*CampaignService) exported methods in internal/search (sidecar CLI or dead helpers do not count); wire %s\n", req.sym, req.owner)
+				bad++
+			}
+		}
+		// C12e: Every exported field of harness.HintPolicy in internal/harness/live_surface.go must be consumed in internal/search.
+		if fileExists(liveSurfaceFile) {
+			for _, fld := range extractStructExportedFields(fset, liveSurfaceFile, "HintPolicy") {
+				if !searchIdents[fld] {
+					fmt.Printf("FAIL [C12 primary-entrypoint-closure] HintPolicy.%s declared in internal/harness/live_surface.go is never consumed in internal/search; wire it into CampaignService or remove dead policy knob\n", fld)
+					bad++
+				}
+			}
+		}
+	}
+
+	// C12c: Partition-key closure between CurateOnline writer and RecallForMode reader ("global" scope).
+	curateFile := filepath.Join(root, "internal", "datarsi", "online_curate.go")
+	lhFile := filepath.Join(root, "internal", "search", "long_horizon.go")
+	if fileExists(curateFile) && fileExists(lhFile) {
+		checksRun++
+		lhGlobal := funcUsesStringLiteral(fset, lhFile, "RecallForMode", "global")
+		curGlobal := funcUsesStringLiteral(fset, curateFile, "CurateOnline", "global")
+		if lhGlobal && !curGlobal {
+			fmt.Println("FAIL [C12 primary-entrypoint-closure] partition skew: internal/search/long_horizon.go RecallForMode reads Scope=\"global\", but internal/datarsi/online_curate.go CurateOnline never promotes arch-qualified deltas to Scope=\"global\"")
+			bad++
+		}
+	}
+
+	// C12d: Forbid tautological markdown-header self-grading inside synthesizeEvalTasksFromDB.
+	rsiLoopFile := filepath.Join(root, "internal", "harness", "rsi_loop.go")
+	if fileExists(rsiLoopFile) {
+		checksRun++
+		for _, lit := range extractFuncStringLiterals(fset, rsiLoopFile, "synthesizeEvalTasksFromDB") {
+			if strings.HasPrefix(strings.TrimSpace(lit), "# ") {
+				fmt.Printf("FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header %q; evaluate real kernel corpus or verified diff/signature tokens instead\n", lit)
+				bad++
+			}
+		}
+	}
+
+	if bad == 0 {
+		fmt.Printf("PASS [C12 primary-entrypoint-closure] (%d closure invariant group(s) verified)\n", checksRun)
+	}
+	return bad
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func collectFileCallsAndStrings(fset *token.FileSet, path string) (calls map[string]bool, strs map[string]bool) {
+	calls = map[string]bool{}
+	strs = map[string]bool{}
+	af, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return calls, strs
+	}
+	ast.Inspect(af, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			switch fn := x.Fun.(type) {
+			case *ast.Ident:
+				calls[fn.Name] = true
+			case *ast.SelectorExpr:
+				if fn.Sel != nil {
+					calls[fn.Sel.Name] = true
+				}
+			}
+		case *ast.BasicLit:
+			if x.Kind == token.STRING {
+				if s, uerr := strconv.Unquote(x.Value); uerr == nil {
+					strs[s] = true
+				}
+			}
+		}
+		return true
+	})
+	return calls, strs
+}
+
+func extractDefaultSurfaceFiles(fset *token.FileSet, surfacePath string) []string {
+	af, err := parser.ParseFile(fset, surfacePath, nil, 0)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, decl := range af.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name == nil || fd.Name.Name != "DefaultKernelSurfaceSpec" || fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch key.Name {
+			case "AlwaysOn", "HooksFile", "PolicyFile":
+				ast.Inspect(kv.Value, func(vn ast.Node) bool {
+					if bl, ok := vn.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+						if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
+							add(s)
+						}
+					}
+					return true
+				})
+			}
+			return true
+		})
+	}
+	sort.Strings(out)
+	return out
+}
+
+func extractFuncStringLiterals(fset *token.FileSet, path, funcName string) []string {
+	af, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, decl := range af.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name == nil || fd.Name.Name != funcName || fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if bl, ok := n.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+				if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
+					out = append(out, s)
+				}
+			}
+			return true
+		})
+	}
+	return out
+}
+
+func funcUsesStringLiteral(fset *token.FileSet, path, funcName, target string) bool {
+	for _, s := range extractFuncStringLiterals(fset, path, funcName) {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func computeCampaignServiceReachableCalls(fset *token.FileSet, searchDir string) (reachable map[string]bool, allIdents map[string]bool) {
+	reachable = map[string]bool{}
+	allIdents = map[string]bool{}
+	adj := map[string]map[string]bool{}
+	var seeds []string
+
+	entries, _ := os.ReadDir(searchDir)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, filepath.Join(searchDir, ent.Name()), nil, 0)
+		if err != nil {
+			continue
+		}
+		ast.Inspect(af, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				allIdents[id.Name] = true
+			}
+			return true
+		})
+		for _, decl := range af.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Body == nil {
+				continue
+			}
+			fname := fd.Name.Name
+			if adj[fname] == nil {
+				adj[fname] = map[string]bool{}
+			}
+			if fd.Recv != nil && len(fd.Recv.List) > 0 && recvTypeName(fd.Recv.List[0].Type) == "CampaignService" && ast.IsExported(fname) {
+				seeds = append(seeds, fname)
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fn := ce.Fun.(type) {
+				case *ast.Ident:
+					adj[fname][fn.Name] = true
+				case *ast.SelectorExpr:
+					if fn.Sel != nil {
+						adj[fname][fn.Sel.Name] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	visited := map[string]bool{}
+	queue := append([]string(nil), seeds...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		for callee := range adj[cur] {
+			reachable[callee] = true
+			if _, isLocalFunc := adj[callee]; isLocalFunc && !visited[callee] {
+				queue = append(queue, callee)
+			}
+		}
+	}
+	return reachable, allIdents
+}
+
+func extractStructExportedFields(fset *token.FileSet, path, structName string) []string {
+	af, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, decl := range af.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Name == nil || ts.Name.Name != structName {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				continue
+			}
+			for _, fld := range st.Fields.List {
+				for _, nm := range fld.Names {
+					if nm != nil && ast.IsExported(nm.Name) {
+						out = append(out, nm.Name)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

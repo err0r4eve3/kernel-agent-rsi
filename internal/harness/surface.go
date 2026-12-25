@@ -24,20 +24,24 @@ type SurfaceSpec struct {
 	KBPrefix         string   `json:"kb_prefix"`
 	ScriptPrefix     string   `json:"script_prefix"`
 	HooksFile        string   `json:"hooks_file"`
+	PolicyFile       string   `json:"policy_file,omitempty"`
 	AutoTriggerFile  string   `json:"auto_trigger_file"`
 	ReservedPaths    []string `json:"reserved_paths"`
 }
 
 // DefaultKernelSurfaceSpec returns the bounded surface spec for kernel-agent-rsi.
+// Every AlwaysOn, HooksFile, and PolicyFile component is directly loaded by campaign run
+// and CampaignService so evolved harness trees 1:1 govern live agent execution.
 func DefaultKernelSurfaceSpec() SurfaceSpec {
 	return SurfaceSpec{
-		Name:             "karsi-kernel-surface/v1",
-		AlwaysOn:         []string{"brief.md", "guardrails.md", "memory.md"},
+		Name:             "karsi-kernel-surface/v2",
+		AlwaysOn:         []string{"campaign_prompt.md", "brief.md", "guardrails.md", "memory.md"},
 		AlwaysOnMaxBytes: 6144,
 		SkillPrefix:      "skills/",
 		KBPrefix:         "kb/",
 		ScriptPrefix:     "scripts/",
 		HooksFile:        "hooks.json",
+		PolicyFile:       "hint_policy.json",
 		AutoTriggerFile:  "brief.md",
 		ReservedPaths:    []string{"scripts/verify.sh", "scripts/paired.sh", "scripts/sealed.json"},
 	}
@@ -79,6 +83,9 @@ func (s SurfaceSpec) IsAllowed(rel string) bool {
 		}
 	}
 	if s.HooksFile != "" && norm == s.HooksFile {
+		return true
+	}
+	if s.PolicyFile != "" && norm == s.PolicyFile {
 		return true
 	}
 	if s.SkillPrefix != "" && strings.HasPrefix(norm, s.SkillPrefix) && strings.HasSuffix(norm, "/SKILL.md") {
@@ -233,6 +240,11 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 				errs = append(errs, fmt.Sprintf("%s invalid JSON: %v", norm, err))
 			} else if _, ok := doc["hooks"]; !ok {
 				errs = append(errs, fmt.Sprintf("%s missing top-level \"hooks\" object", norm))
+			}
+		}
+		if spec.PolicyFile != "" && norm == spec.PolicyFile {
+			if _, perr := parseHintPolicyJSON(tree[rel]); perr != nil {
+				errs = append(errs, fmt.Sprintf("%s invalid HintPolicy JSON: %v", norm, perr))
 			}
 		}
 	}

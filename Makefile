@@ -1,4 +1,6 @@
-.PHONY: build install test test-py test-race check release-bundle clean
+PY_ADAPTER_DIRS := examples/_shared examples/flashinfer_trace_adapter examples/atrex_triton_adapter examples/aka_share_kit examples/maca_adapter
+
+.PHONY: build install test test-py check-py-scope test-race check release-bundle clean
 
 RUST_BIN := target/release/karsi-verify
 GO_BIN   := bin/kernel-agent-rsi
@@ -10,12 +12,19 @@ build:
 	rm -f bin/karsi-ctl bin/karsi-relay bin/karsi-rsi
 	CGO_ENABLED=0 go build -o $(GO_BIN) ./cmd/kernel-agent-rsi
 
+# PY_ADAPTER_DIRS is the only list of Python directories: test-py runs their tests and
+# check-py-scope rejects a Python file anywhere else. CI calls both targets.
 test-py:
-	python3 -m unittest discover -s examples/_shared -p 'test_*.py'
-	python3 -m unittest discover -s examples/flashinfer_trace_adapter -p 'test_*.py'
-	python3 -m unittest discover -s examples/atrex_triton_adapter -p 'test_*.py'
-	python3 -m unittest discover -s examples/aka_share_kit -p 'test_*.py'
-	python3 -m unittest discover -s examples/maca_adapter -p 'test_*.py'
+	@set -e; for d in $(PY_ADAPTER_DIRS); do \
+		echo "python3 -m unittest discover -s $$d"; \
+		python3 -m unittest discover -s $$d -p 'test_*.py'; \
+	done
+
+check-py-scope:
+	@found=$$(git ls-files --cached --others --exclude-standard -- '*.py' $(foreach d,$(PY_ADAPTER_DIRS),':(exclude)$(d)/')); \
+	if [ -n "$$found" ]; then \
+		echo "Python files outside PY_ADAPTER_DIRS (Makefile):"; echo "$$found"; exit 1; \
+	fi
 
 test: build test-py
 	cargo test --workspace
@@ -24,7 +33,7 @@ test: build test-py
 test-race: build
 	go test -race -timeout 300s ./internal/...
 
-check: build
+check: build check-py-scope
 	./scripts/arch_lint.sh
 	./scripts/arch_lint.sh --selftest
 	./scripts/real_boundary_audit.sh

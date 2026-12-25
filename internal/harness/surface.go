@@ -255,6 +255,77 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 		}
 	}
 	errs = append(errs, AssertNoGraderVerdicts(tree)...)
+	errs = append(errs, checkPortabilityBoundary(spec, tree)...)
+	return errs
+}
+
+var (
+	portableBannedBenchIDs = []string{
+		"fused_qkv_rope",
+		"moe_topk_gating_softmax",
+		"silu_and_mul",
+		"fused_add_rms_norm",
+		"causal_conv1d",
+		"mla_decode_attention",
+		"muse_swa_qknorm_gated_decode",
+		"dit_adaln_softcap_gate_residual",
+		"ds_fp8_block_scale_moe_h7168",
+	}
+	portableBannedAsm = []string{
+		"inline_asm_elementwise",
+		"ex2.approx.f32",
+		"v_exp_f32",
+		"v_cos_f32",
+		"tcgen05.mma",
+	}
+	portableBannedPhrases = []string{
+		"on this operator",
+		"for this specific kernel",
+	}
+)
+
+// checkPortabilityBoundary enforces AKA Evolver's "no Kernel advice in the Candidate"
+// rule strictly on task-independent protocol surfaces (AlwaysOn and skills/*/SKILL.md),
+// leaving kb/ free to carry arch-scoped hardware reference cards.
+func checkPortabilityBoundary(spec SurfaceSpec, tree Tree) []string {
+	alwaysOn := make(map[string]bool, len(spec.AlwaysOn))
+	for _, a := range spec.AlwaysOn {
+		if na, err := NormalizeRel(a); err == nil {
+			alwaysOn[na] = true
+		}
+	}
+	keys := make([]string, 0, len(tree))
+	for k := range tree {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var errs []string
+	for _, k := range keys {
+		norm, err := NormalizeRel(k)
+		if err != nil {
+			continue
+		}
+		isSkill := spec.SkillPrefix != "" && strings.HasPrefix(norm, spec.SkillPrefix) && strings.HasSuffix(norm, "/SKILL.md")
+		if !alwaysOn[norm] && !isSkill {
+			continue
+		}
+		low := strings.ToLower(tree[k])
+		for _, tok := range portableBannedBenchIDs {
+			if strings.Contains(low, tok) {
+				errs = append(errs, fmt.Sprintf("%s violates portability boundary: hardcoded benchmark ID %q", norm, tok))
+			}
+		}
+		for _, tok := range portableBannedAsm {
+			if strings.Contains(low, tok) {
+				errs = append(errs, fmt.Sprintf("%s violates portability boundary: chip-locked mnemonic %q", norm, tok))
+			}
+		}
+		for _, tok := range portableBannedPhrases {
+			if strings.Contains(low, tok) {
+				errs = append(errs, fmt.Sprintf("%s violates portability boundary: non-portable phrase %q", norm, tok))
+			}
+		}
+	}
 	return errs
 }
 

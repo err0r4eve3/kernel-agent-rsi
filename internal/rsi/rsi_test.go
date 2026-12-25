@@ -327,6 +327,33 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 	if got := EvaluateCandidateCard(withBnd, evOK, strictLimits); got.Verdict != VerdictInsert {
 		t.Fatalf("expected distinct >=10-char boundary admitted, got %+v", got)
 	}
+
+	// 8. AKA wiki-gate: reject unstable/unknown status, hardcoded benchmark ID, vacuous/short anti-strategy, and non-portable condition.
+	unstable := tech
+	unstable.Status = "unstable"
+	if got := EvaluateCandidateCard(unstable, evOK, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected unstable status rejected, got %+v", got)
+	}
+	hardcoded := tech
+	hardcoded.WhenNarrow = "fused_qkv_rope on gfx1100"
+	if got := EvaluateCandidateCard(hardcoded, evOK, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected hardcoded benchmark ID rejected, got %+v", got)
+	}
+	shortAnti := anti
+	shortAnti.Mechanism = "LDS overflow hit on gfx1100 wave32."
+	if got := EvaluateCandidateCard(shortAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected <40-char anti-strategy mechanism rejected, got %+v", got)
+	}
+	vacuousAnti := anti
+	vacuousAnti.Mechanism = "Measured across all 3 shapes and observed no speedup gain compared to parent."
+	if got := EvaluateCandidateCard(vacuousAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected vacuous outcome-only anti-strategy rejected, got %+v", got)
+	}
+	bareOpAnti := anti
+	bareOpAnti.WhenNarrow = "on this operator with large inputs"
+	if got := EvaluateCandidateCard(bareOpAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {
+		t.Fatalf("expected non-portable 'on this operator' condition rejected, got %+v", got)
+	}
 }
 
 func TestBehavioralRubricValidationAndCampaignDiagnosis(t *testing.T) {

@@ -288,6 +288,54 @@ func TestHarnessRSIRejectsEmptyFilenameOnlyStubCandidate(t *testing.T) {
 	}
 }
 
+func TestHarnessRSIAblationPrunesParasiticFileEdit(t *testing.T) {
+	ctx := context.Background()
+	db := openHarnessTestDB(t)
+	stateDir := t.TempDir()
+	liveDir := t.TempDir()
+
+	base := Tree{
+		"brief.md":      "Optimize GPU kernels.",
+		"guardrails.md": "Keep oracle unchanged.",
+	}
+	if err := materializeTree(liveDir, base); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            "hv-prune",
+		CampaignID:           "c-prune",
+		StateDir:             stateDir,
+		LiveDir:              liveDir,
+		BaseTree:             base,
+		RequireNoHarnessFail: true,
+		ExtraCandidates: map[string]Tree{
+			"bundled": {
+				"kb/causal-rule.md":  "CAUSAL_TOKEN_PRESENT",
+				"kb/unused-bloat.md": "UNUSED_BLOAT_LINE",
+			},
+		},
+		Tasks: []HarnessEvalTask{
+			{ID: "t1", RequiredTokens: []string{"CAUSAL_TOKEN_PRESENT"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunHarnessRSI: %v", err)
+	}
+	if !rec.Approved || rec.AdoptedLabel != "bundled" {
+		t.Fatalf("expected bundled winner approved, got %+v", rec)
+	}
+	if len(rec.PrunedPaths) != 1 || rec.PrunedPaths[0] != "kb/unused-bloat.md" {
+		t.Fatalf("expected kb/unused-bloat.md pruned, got %+v", rec.PrunedPaths)
+	}
+	if _, err := os.Stat(filepath.Join(liveDir, "kb", "causal-rule.md")); err != nil {
+		t.Fatalf("expected causal file kept in liveDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(liveDir, "kb", "unused-bloat.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected parasitic file stripped from liveDir, err=%v", err)
+	}
+}
+
 func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T) {
 	ctx := context.Background()
 	db := openHarnessTestDB(t)

@@ -46,6 +46,21 @@ func TestSurfaceValidationCapAndGraderLeak(t *testing.T) {
 	if errs := ValidateSurface(spec, leaked); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "expected_verdict") {
 		t.Fatalf("expected grader leak caught, got %v", errs)
 	}
+
+	// Portability boundary (AKA Evolver): ban hardcoded benchmark IDs & chip-locked asm
+	// in AlwaysOn / SKILL.md while allowing arch-scoped kb/ reference cards.
+	badProto := ApplyDiff(base, Tree{"brief.md": "Use ex2.approx.f32 on fused_qkv_rope."}, nil)
+	if errs := ValidateSurface(spec, badProto); len(errs) < 2 {
+		t.Fatalf("expected portability boundary errors in brief.md, got %v", errs)
+	}
+	badSkill := ApplyDiff(base, Tree{"skills/opt/SKILL.md": "---\nname: opt\n---\nTune on this operator using v_exp_f32."}, nil)
+	if errs := ValidateSurface(spec, badSkill); len(errs) < 2 {
+		t.Fatalf("expected portability boundary errors in SKILL.md, got %v", errs)
+	}
+	okKB := ApplyDiff(base, Tree{"kb/rdna3-notes.md": "RDNA3 v_exp_f32 SFU note for latency-bound microkernels."}, nil)
+	if errs := ValidateSurface(spec, okKB); len(errs) != 0 {
+		t.Fatalf("expected kb/ arch reference card allowed by portability boundary, got %v", errs)
+	}
 }
 
 func TestAssignAnonIDsDeterministic(t *testing.T) {

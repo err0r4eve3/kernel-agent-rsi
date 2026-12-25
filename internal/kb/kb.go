@@ -802,6 +802,54 @@ func cardMatchesTypes(c Card, types []string) bool {
 	return false
 }
 
+func cardTypePrior(c Card, opts SearchOptions) float64 {
+	switch strings.ToLower(strings.TrimSpace(c.CardType)) {
+	case "technique-card", "symptom-card":
+		return 1.08
+	case "anti-strategy":
+		mult := 1.05
+		wantBound := strings.ToUpper(strings.TrimSpace(opts.DominantBound))
+		matched := false
+		if wantBound != "" {
+			for _, bt := range c.BottleneckTags {
+				if strings.EqualFold(strings.TrimSpace(bt), wantBound) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && len(opts.ActiveSignals) > 0 {
+			for _, sig := range opts.ActiveSignals {
+				sl := strings.ToLower(strings.TrimSpace(sig))
+				if sl == "" {
+					continue
+				}
+				if c.FailureCategory != "" && strings.EqualFold(strings.TrimSpace(c.FailureCategory), sl) {
+					matched = true
+					break
+				}
+				for _, req := range c.RequiresSignals {
+					if strings.EqualFold(strings.TrimSpace(req), sl) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+		}
+		if matched {
+			mult *= 1.12
+		}
+		return mult
+	case "doc":
+		return 0.92
+	default:
+		return 1.00
+	}
+}
+
 // SearchWithOptions ranks KB cards with BM25, enforces strict arch/wave boundaries,
 // filters out excluded backends (unless explicitly named in query), boosts preferred
 // backends and exact-arch matches, and extracts query-relevant paragraphs.
@@ -917,8 +965,21 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 					}
 				}
 			}
-			// Online ACE negative-transfer decay (suppress cards that repeatedly caused compile/speed regressions).
-			if c.Harmful > c.Helpful {
+			// Card-type prior and active warning relevance lift (distilled from AKA wiki_score.py).
+			score *= cardTypePrior(c, opts)
+			// Toolchain-drift status demotion (closes ReconcileToolchainLineage -> kb.Search).
+			switch strings.ToLower(strings.TrimSpace(c.Status)) {
+			case "reference_only_needs_revalidation", "stale_pending_probe_reverify":
+				score *= 0.80
+			}
+			// Bounded confidence-faded positive feedback band (CONFIDENCE_N=8, BAND=0.35, cap 1.35x)
+			// paired with asymmetric online ACE negative-transfer decay.
+			if c.Helpful > c.Harmful {
+				total := float64(c.Helpful + c.Harmful)
+				conf := math.Min(1.0, total/8.0)
+				net := float64(c.Helpful-c.Harmful) / total
+				score *= 1.0 + 0.35*conf*net
+			} else if c.Harmful > c.Helpful {
 				score *= math.Pow(0.65, float64(c.Harmful-c.Helpful))
 				if c.Harmful >= 3 && c.Helpful == 0 {
 					score *= 0.25

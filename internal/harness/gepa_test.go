@@ -41,4 +41,31 @@ func TestValidateAndPromoteRules(t *testing.T) {
 	if err != nil || !okRes.Approved || okRes.CandidateHits != 1 {
 		t.Fatalf("expected precise rule approval, got %+v (err=%v)", okRes, err)
 	}
+
+	// 4. Anchor guard: reject replay suites with 0 legal anchor cases (Validation Trap, arXiv:2610.11464).
+	badOnly := []RuleReplayCase{{Name: "bad_sync", Source: "if (tid < 32) { __syncthreads(); }", ExpectHit: true}}
+	noAnchor, err := ValidateAndPromoteRules(nil, []VerifierRule{{ID: "r4", Pattern: `if\s*\([^)]*\btid\b`}}, badOnly)
+	if err != nil || noAnchor.Approved {
+		t.Fatalf("expected 0-legal-anchor rejection, got %+v (err=%v)", noAnchor, err)
+	}
+
+	// 5. Vacuous regex guard: reject match-all or bare <3-char alphanumeric patterns.
+	for _, pat := range []string{".*", ".+", "^.*$", "if", "x"} {
+		vacRes, err := ValidateAndPromoteRules(nil, []VerifierRule{{ID: "rv", Pattern: pat}}, replay)
+		if err != nil || vacRes.Approved {
+			t.Fatalf("expected vacuous regex %q rejected, got %+v (err=%v)", pat, vacRes, err)
+		}
+	}
+
+	// 6. Greedy marginal-recall pruning: drop redundant zero-hit piggybacking rule.
+	prunedRes, err := ValidateAndPromoteRules(nil, []VerifierRule{
+		{ID: "r-good", Pattern: `if\s*\([^)]*\btid\b[^)]*\)\s*\{[^}]*__syncthreads`, Severity: "error"},
+		{ID: "r-dead", Pattern: `never_matches_anything_12345`, Severity: "error"},
+	}, replay)
+	if err != nil || !prunedRes.Approved || len(prunedRes.MergedRules) != 1 || prunedRes.MergedRules[0].ID != "r-good" {
+		t.Fatalf("expected redundant rule pruned and good rule approved, got %+v (err=%v)", prunedRes, err)
+	}
+	if len(prunedRes.PrunedRuleIDs) != 1 || prunedRes.PrunedRuleIDs[0] != "r-dead" {
+		t.Fatalf("expected PrunedRuleIDs=[r-dead], got %+v", prunedRes.PrunedRuleIDs)
+	}
 }

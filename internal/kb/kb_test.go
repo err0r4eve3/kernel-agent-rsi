@@ -520,3 +520,48 @@ func TestEvoKernelQ1Q2StageAndHarmfulDecay(t *testing.T) {
 		t.Fatalf("expected bottleneck-matched q2-spill ranked first in refine stage, got %+v", refine)
 	}
 }
+
+func TestWikiScoreConfidenceFadeTypePriorAndDriftDemotion(t *testing.T) {
+	dir := t.TempDir()
+	body := "Tiled warp reduction using shared memory buffer.\n"
+	// Use equal-token-length IDs so BM25 document-length normalization is identical across cards.
+	_ = os.WriteFile(filepath.Join(dir, "n0.md"), []byte("---\nid: card-n0\nbackend: triton\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "n1.md"), []byte("---\nid: card-n1\nbackend: triton\nhelpful: 1\nharmful: 0\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "n8.md"), []byte("---\nid: card-n8\nbackend: triton\nhelpful: 50\nharmful: 0\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "tc.md"), []byte("---\nid: card-tc\nbackend: triton\ncard_type: technique-card\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "as.md"), []byte("---\nid: card-as\nbackend: triton\ncard_type: anti-strategy\nbottleneck_tags: [REGISTER_OR_SRAM_SPILL]\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "dc.md"), []byte("---\nid: card-dc\nbackend: triton\ncard_type: doc\n---\n"+body), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "st.md"), []byte("---\nid: card-st\nbackend: triton\ncard_type: technique-card\nstatus: reference_only_needs_revalidation\n---\n"+body), 0o644)
+
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := st.SearchWithOptions("tiled warp reduction shared memory buffer", SearchOptions{
+		DominantBound: "REGISTER_OR_SRAM_SPILL",
+		Limit:         10,
+	})
+	byID := make(map[string]float64, len(hits))
+	for _, h := range hits {
+		byID[h.ID] = h.Score
+	}
+	neutral := byID["card-n0"]
+	if neutral <= 0 {
+		t.Fatalf("expected positive baseline score, got %+v", byID)
+	}
+	// 1. Confidence fade-in: 1 win should lift less than proven card, and proven card is capped at <= 1.35x.
+	if !(byID["card-n1"] > neutral && byID["card-n8"] > byID["card-n1"]) {
+		t.Fatalf("expected monotonic confidence fade-in card-n0 < card-n1 < card-n8, got %+v", byID)
+	}
+	if ratio := byID["card-n8"] / neutral; ratio > 1.351 {
+		t.Fatalf("expected bounded positive feedback cap <=1.35x, got %.4fx", ratio)
+	}
+	// 2. Type prior & active warning lift: anti-strategy matching dominant bound > technique-card > doc.
+	if !(byID["card-as"] > byID["card-tc"] && byID["card-tc"] > byID["card-dc"]) {
+		t.Fatalf("expected card-as > card-tc > card-dc under matched bottleneck, got %+v", byID)
+	}
+	// 3. Drifted status demotion: stale technique-card == 0.80x active technique-card.
+	if got := byID["card-st"] / byID["card-tc"]; got < 0.799 || got > 0.801 {
+		t.Fatalf("expected drifted status demotion ratio 0.80, got %.4f", got)
+	}
+}

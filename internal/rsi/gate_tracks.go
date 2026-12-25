@@ -102,6 +102,10 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	if strings.TrimSpace(card.Source) != "kernel_wiki" {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"source must be kernel_wiki"}}
 	}
+	statusLow := strings.ToLower(strings.TrimSpace(card.Status))
+	if statusLow == "unstable" || statusLow == "unknown" {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"unstable or unknown status cannot be admitted as reusable knowledge"}}
+	}
 	if len(card.Arch) == 0 {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"applies_to.arch must be non-empty"}}
 	}
@@ -110,8 +114,35 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"generic arch is forbidden for non-doc cards"}}
 		}
 	}
-	if len([]rune(strings.TrimSpace(card.Mechanism))) < 25 {
+	if card.Type != "doc" {
+		if bid := findHardcodedBenchmarkID(card.WhenNarrow, card.WhenBroad, card.IndexSummary, card.Mechanism); bid != "" {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("card hardcodes benchmark problem ID %q; generalize to operator family and physical condition", bid)}}
+		}
+	}
+	minMech := 25
+	if card.Type == "anti-strategy" {
+		minMech = 40
+	}
+	if len([]rune(strings.TrimSpace(card.Mechanism))) < minMech {
+		if card.Type == "anti-strategy" {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"anti-strategy mechanism must be at least 40 characters explaining the hardware/compiler cause"}}
+		}
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"mechanism must be at least 25 characters explaining the hardware/compiler cause"}}
+	}
+	if card.Type == "anti-strategy" {
+		if isVacuousOutcomeMechanism(card.Mechanism) {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"anti-strategy mechanism states an unattributed outcome without hardware, compiler, or resource cause"}}
+		}
+		if strings.TrimSpace(card.FailureCategory) == "" &&
+			strings.TrimSpace(card.WaveMode) == "" &&
+			strings.TrimSpace(card.Compiler) == "" &&
+			strings.TrimSpace(card.SDKVersion) == "" &&
+			strings.TrimSpace(card.WhenNarrow) == "" {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"anti-strategy requires at least one concrete condition (failure_category, wave_mode, compiler, sdk_version, or when_narrow)"}}
+		}
+		if phrase := findNonPortableConditionPhrase(card.WhenNarrow, card.Boundary); phrase != "" {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("%q is not a portable physical condition", phrase)}}
+		}
 	}
 	bnd := strings.TrimSpace(card.Boundary)
 	if (limits.RequireBoundary || card.SchemaVersion == "karsi-kb-card/v2") && card.Type != "doc" && len([]rune(bnd)) < 10 {
@@ -229,4 +260,65 @@ func ReconcileToolchainLineage(card CandidateCard, env RuntimeEnv) string {
 		return "reference_only_needs_revalidation"
 	}
 	return card.Status
+}
+
+var knownBenchmarkProblemIDs = []string{
+	"fused_qkv_rope",
+	"moe_topk_gating_softmax",
+	"silu_and_mul",
+	"fused_add_rms_norm",
+	"causal_conv1d",
+	"mla_decode_attention",
+	"muse_swa_qknorm_gated_decode",
+	"dit_adaln_softcap_gate_residual",
+	"ds_fp8_block_scale_moe_h7168",
+}
+
+var causalMechanismTokens = []string{
+	"vgpr", "reg", "lds", "smem", "shared", "warp", "wave", "barrier", "sync",
+	"coalesc", "bank", "spill", "scratch", "occupancy", "cache", "l2", "dram",
+	"hbm", "bandwidth", "tl.", "ptx", "amdgcn", "mma", "wmma", "compiler",
+	"toolchain", "overflow", "limit", "fault", "bug", "regression", "divergen",
+	"atomic", "ulp", "nan", "inf", "stride", "align", "launch", "dispatch",
+}
+
+var nonPortableConditionPhrases = []string{
+	"on this operator",
+	"for this kernel",
+	"on this task",
+	"in this benchmark",
+}
+
+func findHardcodedBenchmarkID(fields ...string) string {
+	for _, f := range fields {
+		low := strings.ToLower(f)
+		for _, id := range knownBenchmarkProblemIDs {
+			if strings.Contains(low, id) {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func isVacuousOutcomeMechanism(mechanism string) bool {
+	low := strings.ToLower(mechanism)
+	for _, tok := range causalMechanismTokens {
+		if strings.Contains(low, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func findNonPortableConditionPhrase(fields ...string) string {
+	for _, f := range fields {
+		low := strings.ToLower(f)
+		for _, phrase := range nonPortableConditionPhrases {
+			if strings.Contains(low, phrase) {
+				return phrase
+			}
+		}
+	}
+	return ""
 }

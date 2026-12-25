@@ -77,8 +77,31 @@ type RuleGateResult struct {
 	BaseHits       int
 	CandidateHits  int
 	FalsePositives []string
+	PrunedRuleIDs  []string
 	Errors         []string
 	MergedRules    []VerifierRule
+}
+
+func isVacuousRulePattern(pat string) bool {
+	p := strings.TrimSpace(pat)
+	switch p {
+	case ".*", ".+", "^.*$", "^.+$", `\s*`, `\S*`, `(?s).*`, `(?s).+`:
+		return true
+	}
+	// Bare unanchored short alphanumeric strings (< 3 runes) match arbitrary identifiers.
+	if len([]rune(p)) < 3 {
+		allAlnum := true
+		for _, r := range p {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+				allAlnum = false
+				break
+			}
+		}
+		if allAlnum {
+			return true
+		}
+	}
+	return false
 }
 
 func compileRules(rules []VerifierRule) ([]*regexp.Regexp, []string) {
@@ -132,35 +155,50 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		res.Errors = propErrs
 		return res, nil
 	}
-
-	// Merge by rule ID (proposed overrides existing with same ID).
-	merged := make([]VerifierRule, 0, len(existing)+len(proposed))
-	byID := make(map[string]int)
-	for _, r := range existing {
-		byID[r.ID] = len(merged)
-		merged = append(merged, r)
-	}
 	for _, r := range proposed {
-		if idx, ok := byID[r.ID]; ok {
-			merged[idx] = r
-		} else {
-			byID[r.ID] = len(merged)
-			merged = append(merged, r)
+		if isVacuousRulePattern(r.Pattern) {
+			res.Errors = append(res.Errors, fmt.Sprintf("rule %q rejected: vacuous or degenerate pattern %q", r.ID, r.Pattern))
+			return res, nil
 		}
 	}
-	mergedCompiled := make([]*regexp.Regexp, 0, len(baseCompiled)+len(propCompiled))
-	mergedCompiled, _ = compileRules(merged)
 
 	totalBad := 0
+	totalLegal := 0
 	for _, tc := range replaySuite {
 		if tc.ExpectHit {
 			totalBad++
+		} else {
+			totalLegal++
 		}
 	}
+	if totalLegal == 0 {
+		res.Errors = append(res.Errors, "anchor guard requires >=1 legal sample (ExpectHit=false) to prevent vacuous always-reject verifier collapse")
+		return res, nil
+	}
+
+	// Build unpruned merged set first so any proposed rule causing a false positive fails closed.
+	existingIdx := make(map[string]int, len(existing))
+	fullMerged := make([]VerifierRule, 0, len(existing)+len(proposed))
+	for i, r := range existing {
+		existingIdx[r.ID] = i
+		fullMerged = append(fullMerged, r)
+	}
+	fullByID := make(map[string]int, len(existing)+len(proposed))
+	for i, r := range fullMerged {
+		fullByID[r.ID] = i
+	}
+	for _, r := range proposed {
+		if idx, ok := fullByID[r.ID]; ok {
+			fullMerged[idx] = r
+		} else {
+			fullByID[r.ID] = len(fullMerged)
+			fullMerged = append(fullMerged, r)
+		}
+	}
+	fullCompiled, _ := compileRules(fullMerged)
 	baseHits, _ := countHits(baseCompiled, replaySuite)
-	candHits, candFPs := countHits(mergedCompiled, replaySuite)
+	_, candFPs := countHits(fullCompiled, replaySuite)
 	res.BaseHits = baseHits
-	res.CandidateHits = candHits
 	res.FalsePositives = candFPs
 
 	if len(candFPs) > 0 {
@@ -171,20 +209,75 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		res.Errors = append(res.Errors, "no negative replay cases to validate recall gain")
 		return res, nil
 	}
-	if candHits <= baseHits {
-		res.Errors = append(res.Errors, fmt.Sprintf("proposed rules do not improve recall (%d -> %d / %d)", baseHits, candHits, totalBad))
-		return res, nil
-	}
-	// Prevent any override from weakening an existing rule's recall on bad cases.
-	for _, r := range proposed {
-		if idx, ok := byID[r.ID]; ok && idx < len(existing) {
+
+	// Separate same-ID overrides of existing rules from net-new proposed rules.
+	merged := make([]VerifierRule, len(existing))
+	copy(merged, existing)
+	keptOverrides := 0
+	var netNew []VerifierRule
+	var netNewCompiled []*regexp.Regexp
+	for i, r := range proposed {
+		if idx, isOverride := existingIdx[r.ID]; isOverride {
 			oldHits, _ := countHits(baseCompiled[idx:idx+1], replaySuite)
-			newHits, _ := countHits(mergedCompiled[idx:idx+1], replaySuite)
+			newHits, _ := countHits(propCompiled[i:i+1], replaySuite)
 			if newHits < oldHits {
 				res.Errors = append(res.Errors, fmt.Sprintf("override for rule %q weakens recall (%d -> %d)", r.ID, oldHits, newHits))
 				return res, nil
 			}
+			merged[idx] = r
+			keptOverrides++
+		} else {
+			netNew = append(netNew, r)
+			netNewCompiled = append(netNewCompiled, propCompiled[i])
 		}
+	}
+
+	// Greedy marginal-recall detector pruning (arXiv:2610.11464): keep only net-new rules
+	// that catch >=1 previously uncovered negative replay case.
+	mergedBaseCompiled, _ := compileRules(merged)
+	coveredBad := make([]bool, len(replaySuite))
+	for idx, tc := range replaySuite {
+		if !tc.ExpectHit {
+			continue
+		}
+		for _, re := range mergedBaseCompiled {
+			if re.MatchString(tc.Source) {
+				coveredBad[idx] = true
+				break
+			}
+		}
+	}
+	seenNewID := make(map[string]bool, len(netNew))
+	for i, r := range netNew {
+		if seenNewID[r.ID] {
+			continue
+		}
+		seenNewID[r.ID] = true
+		re := netNewCompiled[i]
+		marginal := 0
+		var newlyCovered []int
+		for idx, tc := range replaySuite {
+			if tc.ExpectHit && !coveredBad[idx] && re.MatchString(tc.Source) {
+				marginal++
+				newlyCovered = append(newlyCovered, idx)
+			}
+		}
+		if marginal > 0 {
+			merged = append(merged, r)
+			for _, idx := range newlyCovered {
+				coveredBad[idx] = true
+			}
+		} else {
+			res.PrunedRuleIDs = append(res.PrunedRuleIDs, r.ID)
+		}
+	}
+
+	mergedCompiled, _ := compileRules(merged)
+	candHits, _ := countHits(mergedCompiled, replaySuite)
+	res.CandidateHits = candHits
+	if candHits <= baseHits && !(totalBad > 0 && candHits == totalBad && keptOverrides > 0) {
+		res.Errors = append(res.Errors, fmt.Sprintf("proposed rules do not improve recall (%d -> %d / %d)", baseHits, candHits, totalBad))
+		return res, nil
 	}
 	res.Approved = true
 	res.MergedRules = merged

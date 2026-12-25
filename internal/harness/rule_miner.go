@@ -49,6 +49,7 @@ type RuleEvolutionReceipt struct {
 	BaseHits       int            `json:"base_hits"`
 	CandidateHits  int            `json:"candidate_hits"`
 	FalsePositives []string       `json:"false_positives,omitempty"`
+	PrunedRuleIDs  []string       `json:"pruned_rule_ids,omitempty"`
 	Errors         []string       `json:"errors,omitempty"`
 	RulesPath      string         `json:"rules_path,omitempty"`
 	EscalatedIDs   []string       `json:"escalated_cluster_ids,omitempty"`
@@ -500,6 +501,7 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 	rec.BaseHits = gate.BaseHits
 	rec.CandidateHits = gate.CandidateHits
 	rec.FalsePositives = gate.FalsePositives
+	rec.PrunedRuleIDs = gate.PrunedRuleIDs
 	rec.Errors = gate.Errors
 	rec.Approved = gate.Approved
 

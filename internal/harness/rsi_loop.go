@@ -68,6 +68,7 @@ type HarnessRSIConfig struct {
 	CleanKernelDir            string  // optional directory of real legal kernels requiring zero false positives
 	AdversarialKernelDir      string  // optional directory of real adversarial/buggy kernels for T0+rule recall
 	LintPolicyPath            string  // optional verify.PreflightPolicy JSON path for corpus evaluation
+	DisableAblationPrune      bool    // disable RRSI leave-one-file-out pruning of zero-gain bundled edits
 	EvaluateArm               func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
 	EvaluateArmMetrics        func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
 }
@@ -86,6 +87,7 @@ type HarnessRSIGateReceipt struct {
 	ParetoWinners          []string                     `json:"pareto_winners,omitempty"`
 	ScreenSkippedExpansion []string                     `json:"screen_skipped_expansion,omitempty"`
 	Finalists              []string                     `json:"finalists,omitempty"`
+	PrunedPaths            []string                     `json:"pruned_paths,omitempty"`
 	InvalidTasksNoHarm     []string                     `json:"invalid_tasks_no_harness,omitempty"`
 	Regressions            int                          `json:"regressions"`
 	ImproverTokens         int                          `json:"improver_tokens,omitempty"`
@@ -776,6 +778,32 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 	}
 
+	// RRSI Leave-One-File-Out Ablation Pruner (arXiv:2609.24972): strip redundant bundled
+	// file edits that contribute zero per-case score or token savings.
+	if !cfg.DisableAblationPrune && cfg.EvaluateArmMetrics == nil {
+		prunedTree, prunedPaths, perr := ablateRedundantFiles(cfg.Spec, base, best.Tree, activeOutcomes[best.ID], activeTaskLen, func(t Tree) (HarnessArmOutcome, error) {
+			if len(cfg.SelectionTasks) > 0 {
+				return evalArm(best.ID+"-prune", "selection", t, cfg.SelectionTasks)
+			}
+			scr, err := evalArm(best.ID+"-prune", "screen", t, cfg.Tasks)
+			if err != nil {
+				return HarnessArmOutcome{}, err
+			}
+			if hasExpand {
+				exp, err := evalArm(best.ID+"-prune", "expand", t, cfg.ExpansionTasks)
+				if err != nil {
+					return HarnessArmOutcome{}, err
+				}
+				return combineArmOutcomes(best.ID+"-prune", scr, len(cfg.Tasks), exp, len(cfg.ExpansionTasks)), nil
+			}
+			return scr, nil
+		})
+		if perr == nil && len(prunedPaths) > 0 {
+			best.Tree = prunedTree
+			rec.PrunedPaths = prunedPaths
+		}
+	}
+
 	rec.Approved = true
 	rec.AdoptedLabel = best.ID
 	rec.SurfaceHash = SurfaceHash(best.Tree)
@@ -819,6 +847,91 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 	}
 	return rec, nil
+}
+
+func ablateRedundantFiles(
+	spec SurfaceSpec,
+	base, winner Tree,
+	bestOut HarnessArmOutcome,
+	taskLen int,
+	evalFn func(Tree) (HarnessArmOutcome, error),
+) (Tree, []string, error) {
+	changed := make([]string, 0)
+	keys := make(map[string]bool, len(base)+len(winner))
+	for k := range base {
+		keys[k] = true
+	}
+	for k := range winner {
+		keys[k] = true
+	}
+	for k := range keys {
+		if base[k] != winner[k] {
+			changed = append(changed, k)
+		}
+	}
+	sort.Strings(changed)
+	if len(changed) < 2 {
+		return winner, nil, nil
+	}
+
+	cur := winner.Clone()
+	var pruned []string
+	for _, path := range changed {
+		// Skip pruning the auto-trigger file if it still has base content modified only by skill triggers.
+		if spec.AutoTriggerFile != "" && path == spec.AutoTriggerFile {
+			baseClone := base.Clone()
+			updates := Tree{}
+			for k, v := range cur {
+				if k != path && base[k] != v {
+					updates[k] = v
+				}
+			}
+			cand := ApplyDiff(baseClone, updates, nil)
+			AutoTrigger(spec, cand)
+			if cand[path] == cur[path] {
+				continue
+			}
+		}
+		// Preserve referential integrity: never prune a file referenced by another surviving file.
+		referenced := false
+		for other, content := range cur {
+			if other != path && strings.Contains(content, path) {
+				referenced = true
+				break
+			}
+		}
+		if referenced {
+			continue
+		}
+		trial := cur.Clone()
+		if bv, existed := base[path]; existed {
+			trial[path] = bv
+		} else {
+			delete(trial, path)
+		}
+		AutoTrigger(spec, trial)
+		if len(ValidateSurface(spec, trial)) > 0 {
+			continue
+		}
+		out, err := evalFn(trial)
+		if err != nil {
+			return cur, pruned, err
+		}
+		regressed := false
+		for i := 0; i < taskLen; i++ {
+			if out.CaseScores[i] < bestOut.CaseScores[i]-1e-9 {
+				regressed = true
+				break
+			}
+		}
+		if regressed || out.TotalTokens > bestOut.TotalTokens {
+			continue
+		}
+		cur = trial
+		bestOut = out
+		pruned = append(pruned, path)
+	}
+	return cur, pruned, nil
 }
 
 const (

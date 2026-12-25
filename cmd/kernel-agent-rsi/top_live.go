@@ -24,6 +24,7 @@ type topLive struct {
 	table      bool
 	motion     bool
 	fixedWidth bool
+	status     string // footer text; empty = the refresh interval
 	load       func() (datarsi.BoardSuite, error)
 	size       func() (cols, rows int)
 }
@@ -116,7 +117,10 @@ func runTopLiveLoop(ctx context.Context, cfg topLive) error {
 }
 
 func (cfg topLive) footer(loadErr error) string {
-	text := fmt.Sprintf("Live refresh every %s · Ctrl-C to exit", cfg.interval)
+	text := cfg.status
+	if text == "" {
+		text = fmt.Sprintf("Live refresh every %s · Ctrl-C to exit", cfg.interval)
+	}
 	style := "\x1b[2m"
 	if loadErr != nil {
 		text = "Refresh failed, showing last good data: " + strings.ReplaceAll(loadErr.Error(), "\n", " ")

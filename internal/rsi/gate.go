@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -68,6 +69,16 @@ type GateReceipt struct {
 	RatchetEvicted  []string            `json:"ratchet_evicted,omitempty"`
 	StagedHashes    map[string]string   `json:"staged_hashes,omitempty"`
 	Reasons         []string            `json:"reasons,omitempty"`
+}
+
+// Event is the history record of this gate run; Delta counts regressions, or 1 for any other failure.
+func (r GateReceipt) Event() store.RSIEvent {
+	ev := store.RSIEvent{Layer: store.RSILayerGate, Kind: "pass", SubjectID: r.RunID,
+		Detail: fmt.Sprintf("replay %d/%d", r.CandidatePassed, len(r.Outcomes))}
+	if !r.Passed {
+		ev.Kind, ev.Delta = "fail", float64(max(1, r.Regressions))
+	}
+	return ev
 }
 
 func sha256Hex(b []byte) string {

@@ -235,6 +235,10 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 # Live terminal dashboard over campaign SQLite ledgers (animated while a submission runs; --no-motion repaints only on refresh)
 ./bin/kernel-agent-rsi top --db .karsi
 
+# Iterations and convergence of the five RSI layers (candidates, playbook, failure rules, harness, memory gate); --replay plays the recorded history
+./bin/kernel-agent-rsi top --rsi --db .karsi
+./bin/kernel-agent-rsi top --replay --db .karsi
+
 # Render 4D causal attribution waterfall (intent, static ISA/resource diff, SOL buckets, hunk dropout)
 ./bin/karsi-ctl explain --run-dir out/
 

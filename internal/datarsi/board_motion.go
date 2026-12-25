@@ -30,6 +30,7 @@ type BoardMotion struct {
 	fromRollup BoardRollup
 	rollupAt   time.Time
 	tracks     map[string]*motionTrack
+	rsi        map[string]*rsiTrack
 }
 
 type motionTrack struct {
@@ -82,6 +83,7 @@ func (m *BoardMotion) Observe(suite BoardSuite, now time.Time) {
 		tr.to = c
 		next[key] = &tr
 	}
+	m.observeRSI(suite.RSI, now)
 	m.suite, m.tracks = suite, next
 }
 
@@ -122,6 +124,9 @@ func (t *motionTrack) detectEvents(old, cur CampaignBoard, now time.Time) {
 
 // Active reports whether another frame is needed before the next snapshot arrives.
 func (m *BoardMotion) Active(now time.Time) bool {
+	if m.suite.RSI != nil {
+		return m.rsiActive(now)
+	}
 	if within(m.rollupAt, now, motionTween) {
 		return true
 	}
@@ -137,6 +142,10 @@ func (m *BoardMotion) Active(now time.Time) bool {
 
 // Render draws the current snapshot as it looks at time now.
 func (m *BoardMotion) Render(opts BoardRenderOptions, table bool, now time.Time) string {
+	if m.suite.RSI != nil {
+		opts.fx = &boardFrame{now: now, rich: opts.RichColor, motion: m}
+		return m.renderRSI(opts, now)
+	}
 	suite := m.suite
 	suite.Rollup = m.tweenRollup(now)
 	suite.Campaigns = make([]CampaignBoard, len(m.suite.Campaigns))

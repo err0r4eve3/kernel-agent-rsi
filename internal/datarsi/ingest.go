@@ -538,6 +538,12 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 }
 
 func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, now string) (int, error) {
+	// A scan that finds nothing new changes no cluster row, yet it is the evidence that failures stopped growing.
+	if err := store.InsertRSIEvent(ctx, conn, store.RSIEvent{
+		Layer: store.RSILayerFailure, Kind: "scan", Scope: campaignID, CreatedAt: now,
+	}); err != nil {
+		return 0, err
+	}
 	// Preserve escalated status across rebuilds.
 	escalatedPrev := make(map[string]bool)
 	erows, err := conn.QueryContext(ctx, `SELECT cluster_id, escalated FROM datarsi_failure_clusters WHERE campaign_id = ?`, campaignID)

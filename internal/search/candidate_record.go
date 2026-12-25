@@ -286,9 +286,14 @@ func (r *optimizeRun) maybeDream() {
 				Cases:               cases,
 				RequireNoMemoryFail: len(cases) > 0,
 				StrictSources:       len(eps) > 0,
-			}); gerr == nil && gr.Passed {
-				if aerr := rsi.Apply(r.cfg.MemoryStore, runID); aerr == nil {
+			}); gerr == nil {
+				evs := []store.RSIEvent{gr.Event()}
+				if gr.Passed && rsi.Apply(r.cfg.MemoryStore, runID) == nil {
 					r.sum.Telemetry.RSIGatesPassed++
+					evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "apply", SubjectID: runID, Delta: 1})
+				}
+				if r.cfg.Store != nil {
+					_ = r.cfg.Store.AppendRSIEvents(context.Background(), evs...)
 				}
 			}
 		}

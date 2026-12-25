@@ -402,6 +402,9 @@ type TopOptions struct {
 	ForceCol   bool
 	NoColor    bool
 	NoMotion   bool
+	RSI        bool
+	Replay     bool
+	ReplayStep time.Duration
 	Out        io.Writer
 	IsTTYFunc  func() bool
 }
@@ -422,8 +425,18 @@ func cmdTop(args []string) error {
 	fs.BoolVar(&opts.ForceCol, "color", false, "force ANSI color output")
 	fs.BoolVar(&opts.NoColor, "no-color", false, "disable ANSI color output")
 	fs.BoolVar(&opts.NoMotion, "no-motion", false, "disable live-mode animation (repaint only on refresh)")
+	fs.BoolVar(&opts.RSI, "rsi", false, "show how each RSI layer iterates and settles instead of the campaign panels")
+	fs.BoolVar(&opts.Replay, "replay", false, "replay the recorded RSI history from its first event (implies --rsi)")
+	fs.DurationVar(&opts.ReplayStep, "replay-step", 700*time.Millisecond, "time per history step with --replay")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	opts.RSI = opts.RSI || opts.Replay
+	if opts.RSI && opts.Table {
+		return fmt.Errorf("--table has no RSI layout; drop --table or --rsi")
+	}
+	if opts.ReplayStep <= 0 {
+		return fmt.Errorf("--replay-step must be positive")
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "detail" && opts.Detail <= 0 {
@@ -455,8 +468,18 @@ func runTop(ctx context.Context, opts TopOptions) error {
 	if opts.IsTTYFunc != nil {
 		isTTY = opts.IsTTYFunc()
 	}
-	if opts.AsJSON {
+	load := func() (datarsi.BoardSuite, error) {
 		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
+		if err != nil || !opts.RSI {
+			return suite, err
+		}
+		hist, err := datarsi.LoadRSIHistory(ctx, inputs, opts.Campaign, suite)
+		board := hist.Board(hist.Steps())
+		suite.RSI = &board
+		return suite, err
+	}
+	if opts.AsJSON {
+		suite, err := load()
 		if err != nil {
 			return err
 		}
@@ -474,9 +497,6 @@ func runTop(ctx context.Context, opts TopOptions) error {
 		MaxDetail:     detail,
 		MaxStepsShown: opts.Steps,
 	}
-	load := func() (datarsi.BoardSuite, error) {
-		return datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
-	}
 	singleShot := opts.Once || !isTTY || (opts.Table && !opts.Live)
 	if singleShot {
 		suite, err := load()
@@ -490,13 +510,45 @@ func runTop(ctx context.Context, opts TopOptions) error {
 		opts.Interval = 2 * time.Second
 	}
 	ropts.RichColor = useColor && terminalHas256Colors()
-	return runTopLiveLoop(ctx, topLive{
+	live := topLive{
 		out: opts.Out, interval: opts.Interval, render: ropts, table: opts.Table,
 		motion: !opts.NoMotion, fixedWidth: opts.Width > 0, load: load, size: stdoutSize,
-	})
+	}
+	if opts.Replay {
+		if live.load, err = replayLoader(ctx, inputs, opts.Campaign); err != nil {
+			return err
+		}
+		live.interval = opts.ReplayStep
+		live.status = fmt.Sprintf("Replay, one step every %s · Ctrl-C to exit", opts.ReplayStep)
+	}
+	return runTopLiveLoop(ctx, live)
+}
+
+// replayLoader reads the ledgers once and returns one more history step per call, then the final state.
+func replayLoader(ctx context.Context, inputs []string, campaign string) (func() (datarsi.BoardSuite, error), error) {
+	suite, err := datarsi.LoadBoardSuite(ctx, inputs, campaign)
+	if err != nil {
+		return nil, err
+	}
+	hist, err := datarsi.LoadRSIHistory(ctx, inputs, campaign, suite)
+	if err != nil {
+		return nil, err
+	}
+	step := 0
+	return func() (datarsi.BoardSuite, error) {
+		next := suite
+		board := hist.Board(step)
+		board.Replay, board.Running = true, false
+		next.RSI = &board
+		step = min(step+1, hist.Steps())
+		return next, nil
+	}, nil
 }
 
 func renderTopStatic(suite datarsi.BoardSuite, ropts datarsi.BoardRenderOptions, table bool) string {
+	if suite.RSI != nil {
+		return datarsi.RenderRSIBoard(*suite.RSI, ropts)
+	}
 	if table {
 		return datarsi.RenderBoardTable(suite, ropts)
 	}
@@ -515,7 +567,7 @@ func resolveTopDBInputs(raw string) ([]string, error) {
 			return []string{cand}, nil
 		}
 	}
-	return nil, fmt.Errorf("usage: top --db <db-or-dir[,...]> [--campaign <id>] [--table] [--once] [--json]")
+	return nil, fmt.Errorf("usage: top --db <db-or-dir[,...]> [--campaign <id>] [--table|--rsi|--replay] [--once] [--json]")
 }
 
 func resolveTopColor(opts TopOptions, isTTY bool) bool {

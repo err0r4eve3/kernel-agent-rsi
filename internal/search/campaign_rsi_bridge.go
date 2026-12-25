@@ -335,7 +335,11 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		_, _ = o.DB.PrunePlaybook(ctx, "global", 24, 2)
 	}
 	if len(kbUpdates) > 0 && s != nil && s.Root != "" {
-		updateRatchetPool(store.RSIDir(s.Root), kbUpdates, gained)
+		var evs []store.RSIEvent
+		for _, id := range updateRatchetPool(store.RSIDir(s.Root), kbUpdates, gained) {
+			evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "evict", SubjectID: id, Scope: o.ID, Delta: 1})
+		}
+		_ = o.DB.AppendRSIEvents(ctx, evs...)
 	}
 	if sub.SourceSHA256 != "" {
 		delete(st.QuickTentativeRefs, sub.SourceSHA256)
@@ -373,9 +377,10 @@ func extractBaselineGainPct(resultJSON string) float64 {
 	return doc.ParentGainPct
 }
 
-func updateRatchetPool(rsiDir string, ids []string, passed bool) {
+// updateRatchetPool counts one trial per KB card and returns the cards that the ratchet evicted.
+func updateRatchetPool(rsiDir string, ids []string, passed bool) []string {
 	if rsiDir == "" || len(ids) == 0 {
-		return
+		return nil
 	}
 	_ = os.MkdirAll(rsiDir, 0o755)
 	poolPath := filepath.Join(rsiDir, "ratchet_pool.json")
@@ -404,13 +409,18 @@ func updateRatchetPool(rsiDir string, ids []string, passed bool) {
 			items = append(items, rsi.RatchetItem{ID: id, Trials: 1, Passes: p, LastUpdated: now})
 		}
 	}
-	kept, _, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
+	kept, evicted, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
 	if err != nil {
-		return
+		return nil
 	}
 	if b, err := json.MarshalIndent(kept, "", "  "); err == nil {
 		_ = os.WriteFile(poolPath, append(b, '\n'), 0o644)
 	}
+	out := make([]string, len(evicted))
+	for i, it := range evicted {
+		out[i] = it.ID
+	}
+	return out
 }
 
 func isRetryableMeasurementSub(sub store.Submission) bool {

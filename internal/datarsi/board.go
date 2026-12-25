@@ -24,6 +24,7 @@ type BoardSuite struct {
 	Generated string          `json:"generated_at"`
 	Rollup    BoardRollup     `json:"rollup"`
 	Campaigns []CampaignBoard `json:"campaigns"`
+	RSI       *RSIBoard       `json:"rsi,omitempty"` // set by top --rsi; replaces the campaign panels
 }
 
 // BoardRollup summarizes portfolio health, cross-operator geomeans, and total GPU spend.
@@ -67,6 +68,7 @@ type BoardStep struct {
 	GPUSeconds     float64 `json:"gpu_seconds"`
 	Tag            string  `json:"tag"`
 
+	at         string  // finish time
 	barSpeedup float64 // eased bar length while animating; 0 = draw Speedup
 }
 

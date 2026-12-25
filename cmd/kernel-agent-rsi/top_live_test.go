@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func liveSuite(kind string) datarsi.BoardSuite {
@@ -76,5 +78,33 @@ func TestTopPainterDiffsAndClips(t *testing.T) {
 	_ = p.paint("a\nB\nc\nd\n", "foot", 80, 3)
 	if got := out.String(); strings.Contains(got, "\x1b[4;1H") || !strings.Contains(got, "2 more lines below") {
 		t.Fatalf("clipped output %q", got)
+	}
+}
+
+func TestTopReplayStepsThroughHistoryOnce(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "campaigns.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"fail", "pass"} {
+		if err := recordGateEvent(path, "", store.RSIEvent{Layer: store.RSILayerGate, Kind: kind, SubjectID: "d", Delta: 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	load, err := replayLoader(ctx, []string{path}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{0, 1, 2, 2} {
+		suite, err := load()
+		if err != nil || suite.RSI.Step != want || suite.RSI.Layers[4].Rounds != want || !suite.RSI.Replay {
+			t.Fatalf("want step %d, got %+v err=%v", want, suite.RSI, err)
+		}
+	}
+	if err := cmdTop([]string{"--db", path, "--rsi", "--table"}); err == nil {
+		t.Fatal("--rsi --table must be rejected")
 	}
 }

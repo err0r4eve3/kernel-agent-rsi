@@ -363,6 +363,21 @@ func RollbackHarness(stateDir, liveDir, versionID string) error {
 // (no_harness / baseline / candidates), GEPA per-case Pareto filtering, blinded
 // tie-breaking, promotion with backup, and SQLite harness_versions + experience recording.
 func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (HarnessRSIGateReceipt, error) {
+	rec, err := runHarnessRSI(ctx, db, cfg)
+	if err != nil || rec.Approved || db == nil {
+		return rec, err
+	}
+	// An adopted version leaves a harness_versions row; a rejected round is only visible as an event.
+	reason := ""
+	if len(rec.Reasons) > 0 {
+		reason = rec.Reasons[0]
+	}
+	return rec, db.AppendRSIEvents(ctx, store.RSIEvent{
+		Layer: store.RSILayerHarness, Kind: "reject", SubjectID: rec.VersionID, Detail: reason,
+	})
+}
+
+func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (HarnessRSIGateReceipt, error) {
 	if cfg.Spec.Name == "" {
 		cfg.Spec = DefaultKernelSurfaceSpec()
 	}

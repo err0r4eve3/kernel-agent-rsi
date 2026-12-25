@@ -77,6 +77,7 @@ func cmdRSIMemory(sub string, args []string) error {
 	casesFile := fs.String("cases", "", "replay cases JSON file")
 	requireNoMemFail := fs.Bool("require-no-memory-fail", true, "reject cases that pass under no_memory control arm")
 	strictSources := fs.Bool("strict-sources", false, "require sources frontmatter on staged notes")
+	dbPath := fs.String("db", "", "SQLite ledger that records gate and apply results (default: campaigns.db next to the memory root, if present)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -138,6 +139,9 @@ func cmdRSIMemory(sub string, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := recordGateEvent(*dbPath, *root, rec.Event()); err != nil {
+			return err
+		}
 		if err := printJSON(rec); err != nil {
 			return err
 		}
@@ -149,10 +153,30 @@ func cmdRSIMemory(sub string, args []string) error {
 		if err := rsi.Apply(st, *runID); err != nil {
 			return err
 		}
+		if err := recordGateEvent(*dbPath, *root, store.RSIEvent{Layer: store.RSILayerGate, Kind: "apply", SubjectID: *runID, Delta: 1}); err != nil {
+			return err
+		}
 		return printJSON(map[string]any{"applied": *runID})
 	default:
 		return fmt.Errorf("unknown rsi memory subcommand %q", sub)
 	}
+}
+
+// recordGateEvent adds ev to the ledger behind `top --rsi`. Without --db it uses the ledger next to the
+// memory root and does nothing when there is none.
+func recordGateEvent(dbPath, memoryRoot string, ev store.RSIEvent) error {
+	if dbPath == "" {
+		dbPath = filepath.Join(filepath.Dir(filepath.Clean(memoryRoot)), "campaigns.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			return nil
+		}
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.AppendRSIEvents(context.Background(), ev)
 }
 
 func cmdRSIRollback(args []string) error {
@@ -162,7 +186,7 @@ func cmdRSIRollback(args []string) error {
 	stateDir := fs.String("state-dir", store.RSIDir(""), "RSI state directory (for --kind rules|harness)")
 	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory (for --kind harness)")
 	runID := fs.String("run-id", "", "run/version ID to roll back")
-	dbPath := fs.String("db", "", "optional SQLite database path to inspect recorded harness version")
+	dbPath := fs.String("db", "", "SQLite ledger: inspects the harness version, records memory rollbacks")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -181,6 +205,9 @@ func cmdRSIRollback(args []string) error {
 		if err := rsi.Rollback(st, *runID); err != nil {
 			return err
 		}
+		if err := recordGateEvent(*dbPath, *root, store.RSIEvent{Layer: store.RSILayerGate, Kind: "rollback", SubjectID: *runID, Delta: 1}); err != nil {
+			return err
+		}
 		return printJSON(map[string]any{"rolled_back": *runID, "kind": "memory"})
 	case "rules":
 		if err := harness.RollbackVerifierRules(*stateDir, *runID); err != nil {
@@ -188,9 +215,10 @@ func cmdRSIRollback(args []string) error {
 		}
 		return printJSON(map[string]any{"rolled_back": *runID, "kind": "rules"})
 	case "harness":
+		var db *store.DB
 		if strings.TrimSpace(*dbPath) != "" {
-			db, err := openStoreDB(*dbPath)
-			if err != nil {
+			var err error
+			if db, err = openStoreDB(*dbPath); err != nil {
 				return err
 			}
 			defer db.Close()
@@ -200,6 +228,11 @@ func cmdRSIRollback(args []string) error {
 		}
 		if err := harness.RollbackHarness(*stateDir, *liveDir, *runID); err != nil {
 			return err
+		}
+		if db != nil {
+			if err := db.AppendRSIEvents(context.Background(), store.RSIEvent{Layer: store.RSILayerHarness, Kind: "rollback", SubjectID: *runID, Delta: 1}); err != nil {
+				return err
+			}
 		}
 		return printJSON(map[string]any{"rolled_back": *runID, "kind": "harness"})
 	default:

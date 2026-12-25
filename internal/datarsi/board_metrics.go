@@ -97,6 +97,7 @@ func classifyBoardStep(s store.Submission, ex rawBoardExtra, ratchet float64) (B
 		Purpose:    s.Purpose,
 		State:      s.State,
 		GPUSeconds: roundAudit(float64(s.GPUMillis) / 1000.0),
+		at:         s.FinishedAt,
 	}
 	if !s.Terminal() {
 		st.Kind, st.Glyph, st.Tag = "pending", "○", strings.ToUpper(s.State)

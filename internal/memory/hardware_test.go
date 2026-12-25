@@ -316,4 +316,107 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "rx7900xtx-gfx1100") {
 		t.Fatalf("expected fail-loud error listing available profiles, got %v", err)
 	}
+
+	// 4. MetaX C600-A (xcore1500) exact match returns empirical c600-xcore1500 profile with synced ArchSpec.
+	c600, err := st.MatchHardwareProfileExact(EnvFingerprint{
+		Hardware: HardwareFingerprint{Arch: "xcore1500", DeviceName: "MetaX C600-A"},
+	}, pubDir)
+	if err != nil {
+		t.Fatalf("exact match for MetaX C600-A failed: %v", err)
+	}
+	if c600.ID != "c600-xcore1500" {
+		t.Fatalf("got ID %q, want c600-xcore1500", c600.ID)
+	}
+	c600Arch := c600.MergeArchSpec(nil)
+	if c600Arch.NumCUs == nil || *c600Arch.NumCUs != 32 ||
+		c600Arch.WarpSize == nil || *c600Arch.WarpSize != 64 ||
+		c600Arch.MaxSharedMemPerCUBytes == nil || *c600Arch.MaxSharedMemPerCUBytes != 131072 ||
+		c600Arch.L2CacheBytes == nil || *c600Arch.L2CacheBytes != 2097152 ||
+		c600Arch.PeakGFLOPS == nil || *c600Arch.PeakGFLOPS != 122420 ||
+		c600Arch.CopyBandwidthGBPS == nil || *c600Arch.CopyBandwidthGBPS != 822.09 {
+		t.Fatalf("unexpected C600-A merged ArchSpec: %+v", c600Arch)
+	}
+}
+
+func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
+	repoMem := filepath.Join("..", "..", ".karsi", "memory")
+	if _, err := os.Stat(filepath.Join(repoMem, "episodes", "episodes.jsonl")); err != nil {
+		t.Fatalf("expected tracked .karsi/memory/episodes/episodes.jsonl in repo: %v", err)
+	}
+	// Copy tracked store files into TempDir so parallel tests never write cache/locks into the repo tree.
+	tmpMem := filepath.Join(t.TempDir(), "memory")
+	for _, sub := range []string{"episodes", "notes", "hardware", "evidence"} {
+		srcDir := filepath.Join(repoMem, sub)
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", srcDir, err)
+		}
+		if err := os.MkdirAll(filepath.Join(tmpMem, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || strings.HasSuffix(e.Name(), ".lock") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tmpMem, sub, e.Name()), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vc.Close() })
+	st, err := Open(tmpMem, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	vrep, err := st.VerifyEpisodes()
+	if err != nil || !vrep.Passed || vrep.Total < 5 {
+		t.Fatalf("VerifyEpisodes failed: rep=%+v err=%v", vrep, err)
+	}
+	knownIDs, err := st.KnownEpisodeIDs()
+	if err != nil || len(knownIDs) < 5 {
+		t.Fatalf("KnownEpisodeIDs expected >=5, got %v err=%v", knownIDs, err)
+	}
+	names, notes, err := st.ListNotes()
+	if err != nil || len(names) < 4 {
+		t.Fatalf("ListNotes expected >=4 clean notes, got %d err=%v", len(names), err)
+	}
+	if q := st.quarantinedNotes(); len(q) != 0 {
+		t.Fatalf("expected 0 quarantined notes, got %+v", q)
+	}
+	for _, name := range names {
+		rep, err := vc.LintMemory(notes[name], verify.MemoryLintConfig{
+			StrictSources:   true,
+			KnownEpisodeIDs: knownIDs,
+		})
+		if err != nil || !rep.Passed || rep.ErrorCount != 0 || rep.WarningCount != 0 {
+			t.Fatalf("tracked note %q failed strict memory lint: rep=%+v err=%v", name, rep, err)
+		}
+	}
+	l0Raw, err := os.ReadFile(filepath.Join(repoMem, "index.md"))
+	if err != nil {
+		t.Fatalf("read tracked .karsi/memory/index.md: %v", err)
+	}
+	l0Rep, err := vc.LintMemory(string(l0Raw), verify.MemoryLintConfig{
+		IsL0Index:         true,
+		L0MaxLines:        DefaultL0Lines,
+		L0MaxBytes:        DefaultL0Bytes,
+		ExistingNoteFiles: names,
+	})
+	if err != nil || !l0Rep.Passed || l0Rep.ErrorCount != 0 {
+		t.Fatalf("tracked L0 index.md failed lint: rep=%+v err=%v", l0Rep, err)
+	}
+	hits, err := st.Recall("MCPTI ExtensionFileLoader NUMA NVMe latency curve", 5)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("Recall on tracked memory store returned 0 hits: hits=%+v err=%v", hits, err)
+	}
 }

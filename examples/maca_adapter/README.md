@@ -68,9 +68,9 @@ mxcc -x maca -O3 --offload-arch=xcore1500 examples/maca_adapter/probes/probe_1a_
 mxcc -x maca -O3 --offload-arch=xcore1500 -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose \
   examples/maca_adapter/probes/probe_1b_mma_ipc.cu -o probe_1b 2> probe_1b_res.log && ./probe_1b
 
-# Probe 1C: pointer-chasing latency (16 KiB VL1, 2 MiB L2, 256 MiB HBM)
+# Probe 1C: verified single-thread 1M-step pointer-chasing latency (4 KiB VL1, 2 MiB L2, 256 MiB HBM)
 mxcc -x maca -O3 --offload-arch=xcore1500 examples/maca_adapter/probes/probe_1c_mem_latency.cu -o probe_1c
-./probe_1c 16384 && ./probe_1c 2097152 && ./probe_1c 268435456
+./probe_1c 4096 && ./probe_1c 65536 && ./probe_1c 2097152 && ./probe_1c 268435456
 ```
 
 Switch `--offload-arch=xcore1500` to `--offload-arch=xcore1000` on C500/C550 nodes.

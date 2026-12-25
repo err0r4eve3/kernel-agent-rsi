@@ -136,6 +136,12 @@ chmod +x "$STAGE/bin/karsi-verify"
 for d in kb hardware docs templates skills examples; do
   cp -R "$REPO_ROOT/$d" "$STAGE/$d"
 done
+if [ -d "$REPO_ROOT/.karsi/memory" ]; then
+  mkdir -p "$STAGE/.karsi"
+  cp -R "$REPO_ROOT/.karsi/memory" "$STAGE/.karsi/memory"
+  rm -rf "$STAGE/.karsi/memory/cache" "$STAGE/.karsi/memory/staging"
+  find "$STAGE/.karsi/memory" -type f \( -name '*.lock' -o -name '*.sqlite*' -o -name '*.tmp' \) -delete
+fi
 find "$STAGE" -name '.DS_Store' -delete
 find "$STAGE" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$STAGE" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
@@ -181,7 +187,7 @@ cat > "$STAGE/MANIFEST.json" <<EOF
   "kb_cards_count": $KB_COUNT,
   "kb_cards": [$KB_JSON],
   "hardware_profiles_count": $HW_COUNT,
-  "included_dirs": ["bin", "kb", "hardware", "docs", "templates", "skills", "examples"]
+  "included_dirs": ["bin", "kb", "hardware", ".karsi/memory", "docs", "templates", "skills", "examples"]
 }
 EOF
 
@@ -307,6 +313,9 @@ EOF_TOML
     if ! printf '%s\n' "$mcp_out" | grep -qF 'flash-mla-split-kv-lse'; then
       echo "error: MCP kb_search did not return expected KB card: $mcp_out" >&2
       exit 1
+    fi
+    if [ -d "$VERIFY_DIR/unpack/$BUNDLE_NAME/.karsi/memory" ]; then
+      HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$KB_BIN" memory verify --root "$VERIFY_DIR/unpack/$BUNDLE_NAME/.karsi/memory" >/dev/null
     fi
   )
   echo "verify ok: tarball checksum, install.sh (bundle + source + antigravity), skill refs, config.toml, mcp_config.json, selftest, kb ($KB_COUNT cards), hw ($HW_COUNT profiles), MCP kb_search passed"

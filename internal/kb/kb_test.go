@@ -53,6 +53,8 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"float8_e4m3fnuz block_scaled_mm uint8 bitshift 12582912", "karsi::nvidia.sm80.triton.fp8-u8-rne-and-blockscaled-tc"},
 		{"Resident-A Tail-Split Paired-M64 Soft-FP8 MoE", "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit"},
 		{"STOP_REORDERING arrive_gvmcnt launch_bounds LoadBuffer KP29 KP30 KP31", "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap"},
+		{"libmcpti domain_g l2_subp1_total_write_sector_queries tensor_pipe_active_cycles oproj", "karsi::maca.c600.mcpti.onchip-l2-wsm-diagnosis"},
+		{"ExtensionFileLoader cpp_extension setup.py x.copy_ allocator C600", "karsi::maca.c600.runtime.extension-build-and-graph-calibration"},
 		{"TRAP_10 TRAP_11 TRAP_12 KP29 KP30 KP31", "maca-porting-traps-and-dsl"},
 		{"MEMBAR.ALL.GPU shared::cluster st.async cp.async.bulk FENCE.VIEW.ASYNC.S", "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap"},
 	}
@@ -91,6 +93,39 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		for _, h := range hits {
 			if h.ID == "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap" {
 				t.Fatalf("RequireArch=%q must block SM90/SM100 cluster card, got %+v", blockedArch, h)
+			}
+		}
+	}
+
+	// Strict arch isolation for new C600 MCPTI & extension calibration cards: recall on xcore1500, block on sm_80/gfx1100.
+	c600Hits := st.SearchWithOptions("libmcpti domain_g ExtensionFileLoader cpp_extension x.copy_", SearchOptions{
+		Limit:       5,
+		RequireArch: "xcore1500",
+	})
+	for _, wantID := range []string{
+		"karsi::maca.c600.mcpti.onchip-l2-wsm-diagnosis",
+		"karsi::maca.c600.runtime.extension-build-and-graph-calibration",
+	} {
+		found := false
+		for _, h := range c600Hits {
+			if h.ID == wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("RequireArch=xcore1500 expected %q, got %+v", wantID, c600Hits)
+		}
+	}
+	for _, foreign := range []string{"sm_80", "gfx1100"} {
+		fhits := st.SearchWithOptions("libmcpti domain_g ExtensionFileLoader cpp_extension x.copy_", SearchOptions{
+			Limit:       5,
+			RequireArch: foreign,
+		})
+		for _, h := range fhits {
+			if h.ID == "karsi::maca.c600.mcpti.onchip-l2-wsm-diagnosis" ||
+				h.ID == "karsi::maca.c600.runtime.extension-build-and-graph-calibration" {
+				t.Fatalf("RequireArch=%q leaked C600 card %q", foreign, h.ID)
 			}
 		}
 	}

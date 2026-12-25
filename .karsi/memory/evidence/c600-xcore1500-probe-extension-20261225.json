@@ -1,0 +1,783 @@
+{
+  "schema": "karsi-evidence/v1",
+  "episode_id": "c600-xcore1500-probe-extension-20261225",
+  "date": "2026-12-25",
+  "generated_at": "2026-12-25T01:35:18.544799+00:00",
+  "scope": "C600-A xcore1500 probe extension: previously unrun templates, memory-direction bandwidth, pinned transfers, verified latency curve, shared-memory bandwidth, occupancy, and dual-GPU reconciliation",
+  "environment": {
+    "host_mx_smi": "2.3.4",
+    "kernel_mode_driver": "3.9.6",
+    "host_maca_sdk": "3.8.0.23",
+    "probe_runtime_rootfs": "/opt/maca-runtime-rootfs",
+    "probe_maca_sdk": "/opt/maca-runtime-rootfs/opt/maca-3.8.2",
+    "compiler": "mxcc 1.0.0 (890c70f3aa) from MACA 3.8.2 rootfs",
+    "offload_arch": "xcore1500",
+    "devices": "2x MetaX C600-A, sGPU Disabled, idle before and after probes"
+  },
+  "previously_unrun_template_probes": {
+    "probe_1a_props": {
+      "arch_name": "MetaX C600-A",
+      "num_aps": 32,
+      "warp_size": 64,
+      "max_threads_per_ap": 2048,
+      "max_threads_per_block": 1024,
+      "regs_per_ap": 131072,
+      "regs_per_block": 131072,
+      "wsm_bytes_per_ap": 131072,
+      "l2_cache_bytes": 2097152,
+      "clock_khz": 1600000
+    },
+    "probe_1b_mma_ipc": {
+      "iters": 1024,
+      "cycles": 8592,
+      "cycles_per_mma": 8.391
+    },
+    "probe_1c_parallel_pointer_chase": [
+      {
+        "span_bytes": 16384,
+        "global_cycles_per_load": 48.0,
+        "wsm_cycles_per_load": 59.99
+      },
+      {
+        "span_bytes": 2097152,
+        "global_cycles_per_load": 48.0,
+        "wsm_cycles_per_load": 59.99
+      },
+      {
+        "span_bytes": 268435456,
+        "global_cycles_per_load": 48.28,
+        "wsm_cycles_per_load": 59.99
+      }
+    ],
+    "note": "1A and 1B agree with the extended day-0 probes. 1C launches 64 threads and reports the thread-0 timer, so its 48-60 cycle result is a parallel-lane template check and does not replace the verified single-thread latency curve."
+  },
+  "gpu0": {
+    "full_props": {
+      "name": "MetaX C600-A",
+      "mx_arch_name": "xcore1500",
+      "total_global_mem_bytes": 77175193600,
+      "multi_processor_count": 32,
+      "wave_size": 64,
+      "max_threads_per_block": 1024,
+      "max_threads_per_multiprocessor": 2048,
+      "max_blocks_per_multiprocessor": 16,
+      "regs_per_multiprocessor": 131072,
+      "shared_mem_per_block_bytes": 131072,
+      "shared_mem_per_block_optin_bytes": 131072,
+      "shared_mem_per_multiprocessor_bytes": 131072,
+      "max_shared_memory_per_multiprocessor_bytes": 131072,
+      "reserved_shared_mem_per_block_bytes": 0,
+      "l2_cache_bytes": 2097152,
+      "l2_cache_line_bytes": 128,
+      "clock_khz": 1600000,
+      "instruction_clock_khz": 0,
+      "memory_clock_khz": 1800000,
+      "memory_bus_bits": 2048,
+      "pci_bus_id": 39,
+      "pci_device_id": 0,
+      "pci_domain_id": 0,
+      "compute_capability": [
+        15,
+        0
+      ],
+      "step": 0,
+      "asic_revision": 0
+    },
+    "occupancy_empty_kernel": {
+      "device": "MetaX C600-A",
+      "kernel": "empty",
+      "cases": [
+        {
+          "threads": 64,
+          "max_blocks_per_cu": 32,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 128,
+          "max_blocks_per_cu": 16,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 256,
+          "max_blocks_per_cu": 8,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 512,
+          "max_blocks_per_cu": 4,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 1024,
+          "max_blocks_per_cu": 2,
+          "threads_per_cu": 2048
+        }
+      ]
+    },
+    "memory_modes": {
+      "device": "MetaX C600-A",
+      "bytes": 1073741824,
+      "blocks": 512,
+      "threads": 256,
+      "copy": {
+        "median_ms": 2.612224,
+        "traffic_gbps": 822.09
+      },
+      "read": {
+        "median_ms": 1.0944,
+        "gbps": 981.124,
+        "verified": true
+      },
+      "write": {
+        "median_ms": 1.025536,
+        "gbps": 1047.006,
+        "verified": true
+      },
+      "mcMemcpy": {
+        "median_ms": 2.678528,
+        "traffic_gbps": 801.74
+      }
+    },
+    "write_debug": {
+      "write_debug": {
+        "first": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "last": [
+          67108863,
+          67108864,
+          67108865,
+          67108866
+        ],
+        "expected_first": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "expected_last": [
+          67108863,
+          67108864,
+          67108865,
+          67108866
+        ],
+        "verified": true
+      }
+    },
+    "pinned_transfer": {
+      "transfer_bytes": 268435456,
+      "pinned": true,
+      "h2d": {
+        "median_ms": 9.239552,
+        "gbps": 29.053
+      },
+      "d2h": {
+        "median_ms": 7.917312,
+        "gbps": 33.905
+      },
+      "verified": true
+    },
+    "shared_memory": {
+      "device": "MetaX C600-A",
+      "threads": 256,
+      "iters": 4096,
+      "sizes": [
+        {
+          "shared_bytes": 8192,
+          "elements": 512,
+          "blocks_per_cu": 8,
+          "blocks": 256,
+          "read": {
+            "median_ms": 0.749056,
+            "gbps": 5733.84
+          },
+          "write": {
+            "median_ms": 1.267968,
+            "gbps": 3387.284
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 16384,
+          "elements": 1024,
+          "blocks_per_cu": 8,
+          "blocks": 256,
+          "read": {
+            "median_ms": 0.750336,
+            "gbps": 5724.059
+          },
+          "write": {
+            "median_ms": 1.292288,
+            "gbps": 3323.537
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 32768,
+          "elements": 2048,
+          "blocks_per_cu": 4,
+          "blocks": 128,
+          "read": {
+            "median_ms": 0.394752,
+            "gbps": 5440.083
+          },
+          "write": {
+            "median_ms": 0.667392,
+            "gbps": 3217.725
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 65536,
+          "elements": 4096,
+          "blocks_per_cu": 2,
+          "blocks": 64,
+          "read": {
+            "median_ms": 0.20224,
+            "gbps": 5309.245
+          },
+          "write": {
+            "median_ms": 0.336896,
+            "gbps": 3187.161
+          },
+          "verified": true
+        }
+      ]
+    },
+    "launch_floor_mode1": {
+      "verified": true,
+      "single_event_min_us": 18.944001,
+      "single_event_p50_us": 20.479999,
+      "batch_kernels": 1000,
+      "batch_event_us": 5308.159828,
+      "batch_avg_event_us": 5.30816,
+      "batch_wall_us": 5962.960005,
+      "batch_avg_wall_us": 5.96296
+    },
+    "latency_curve_v2": [
+      {
+        "span_bytes": 4096,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.008,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 8192,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.025,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 16384,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.05,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 32768,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.1,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 65536,
+        "steps": 1048576,
+        "global_cycles_per_load": 194.627,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 131072,
+        "steps": 1048576,
+        "global_cycles_per_load": 194.753,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 262144,
+        "steps": 1048576,
+        "global_cycles_per_load": 200.005,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 524288,
+        "steps": 1048576,
+        "global_cycles_per_load": 208.508,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 1048576,
+        "steps": 1048576,
+        "global_cycles_per_load": 203.693,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 2097152,
+        "steps": 1048576,
+        "global_cycles_per_load": 330.616,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 4194304,
+        "steps": 1048576,
+        "global_cycles_per_load": 463.371,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 8388608,
+        "steps": 1048576,
+        "global_cycles_per_load": 464.784,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 33554432,
+        "steps": 1048576,
+        "global_cycles_per_load": 459.865,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 134217728,
+        "steps": 1048576,
+        "global_cycles_per_load": 458.259,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 536870912,
+        "steps": 1048576,
+        "global_cycles_per_load": 465.329,
+        "expected_index": 33554432,
+        "observed_index": 33554432,
+        "verified": true
+      }
+    ]
+  },
+  "gpu1": {
+    "full_props": {
+      "name": "MetaX C600-A",
+      "mx_arch_name": "xcore1500",
+      "total_global_mem_bytes": 77175193600,
+      "multi_processor_count": 32,
+      "wave_size": 64,
+      "max_threads_per_block": 1024,
+      "max_threads_per_multiprocessor": 2048,
+      "max_blocks_per_multiprocessor": 16,
+      "regs_per_multiprocessor": 131072,
+      "shared_mem_per_block_bytes": 131072,
+      "shared_mem_per_block_optin_bytes": 131072,
+      "shared_mem_per_multiprocessor_bytes": 131072,
+      "max_shared_memory_per_multiprocessor_bytes": 131072,
+      "reserved_shared_mem_per_block_bytes": 0,
+      "l2_cache_bytes": 2097152,
+      "l2_cache_line_bytes": 128,
+      "clock_khz": 1600000,
+      "instruction_clock_khz": 0,
+      "memory_clock_khz": 1800000,
+      "memory_bus_bits": 2048,
+      "pci_bus_id": 103,
+      "pci_device_id": 0,
+      "pci_domain_id": 0,
+      "compute_capability": [
+        15,
+        0
+      ],
+      "step": 0,
+      "asic_revision": 0
+    },
+    "occupancy_empty_kernel": {
+      "device": "MetaX C600-A",
+      "kernel": "empty",
+      "cases": [
+        {
+          "threads": 64,
+          "max_blocks_per_cu": 32,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 128,
+          "max_blocks_per_cu": 16,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 256,
+          "max_blocks_per_cu": 8,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 512,
+          "max_blocks_per_cu": 4,
+          "threads_per_cu": 2048
+        },
+        {
+          "threads": 1024,
+          "max_blocks_per_cu": 2,
+          "threads_per_cu": 2048
+        }
+      ]
+    },
+    "memory_modes": {
+      "device": "MetaX C600-A",
+      "bytes": 1073741824,
+      "blocks": 512,
+      "threads": 256,
+      "copy": {
+        "median_ms": 2.61504,
+        "traffic_gbps": 821.205
+      },
+      "read": {
+        "median_ms": 1.119744,
+        "gbps": 958.917,
+        "verified": true
+      },
+      "write": {
+        "median_ms": 1.009408,
+        "gbps": 1063.734,
+        "verified": true
+      },
+      "mcMemcpy": {
+        "median_ms": 2.661888,
+        "traffic_gbps": 806.752
+      }
+    },
+    "write_debug": {
+      "write_debug": {
+        "first": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "last": [
+          67108863,
+          67108864,
+          67108865,
+          67108866
+        ],
+        "expected_first": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "expected_last": [
+          67108863,
+          67108864,
+          67108865,
+          67108866
+        ],
+        "verified": true
+      }
+    },
+    "pinned_transfer": {
+      "transfer_bytes": 268435456,
+      "pinned": true,
+      "h2d": {
+        "median_ms": 10.829568,
+        "gbps": 24.787
+      },
+      "d2h": {
+        "median_ms": 8.068864,
+        "gbps": 33.268
+      },
+      "verified": true
+    },
+    "shared_memory": {
+      "device": "MetaX C600-A",
+      "threads": 256,
+      "iters": 4096,
+      "sizes": [
+        {
+          "shared_bytes": 8192,
+          "elements": 512,
+          "blocks_per_cu": 8,
+          "blocks": 256,
+          "read": {
+            "median_ms": 0.7488,
+            "gbps": 5735.8
+          },
+          "write": {
+            "median_ms": 1.27872,
+            "gbps": 3358.802
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 16384,
+          "elements": 1024,
+          "blocks_per_cu": 8,
+          "blocks": 256,
+          "read": {
+            "median_ms": 0.749568,
+            "gbps": 5729.924
+          },
+          "write": {
+            "median_ms": 1.292032,
+            "gbps": 3324.196
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 32768,
+          "elements": 2048,
+          "blocks_per_cu": 4,
+          "blocks": 128,
+          "read": {
+            "median_ms": 0.39424,
+            "gbps": 5447.148
+          },
+          "write": {
+            "median_ms": 0.665856,
+            "gbps": 3225.147
+          },
+          "verified": true
+        },
+        {
+          "shared_bytes": 65536,
+          "elements": 4096,
+          "blocks_per_cu": 2,
+          "blocks": 64,
+          "read": {
+            "median_ms": 0.201728,
+            "gbps": 5322.721
+          },
+          "write": {
+            "median_ms": 0.33664,
+            "gbps": 3189.585
+          },
+          "verified": true
+        }
+      ]
+    },
+    "launch_floor_mode1": {
+      "verified": true,
+      "single_event_min_us": 13.056,
+      "single_event_p50_us": 13.568,
+      "batch_kernels": 1000,
+      "batch_event_us": 4781.311989,
+      "batch_avg_event_us": 4.781312,
+      "batch_wall_us": 5380.406141,
+      "batch_avg_wall_us": 5.380406
+    },
+    "latency_curve_v2": [
+      {
+        "span_bytes": 4096,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.013,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 8192,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.025,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 16384,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.05,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 32768,
+        "steps": 1048576,
+        "global_cycles_per_load": 52.098,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 65536,
+        "steps": 1048576,
+        "global_cycles_per_load": 192.627,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 131072,
+        "steps": 1048576,
+        "global_cycles_per_load": 183.752,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 262144,
+        "steps": 1048576,
+        "global_cycles_per_load": 207.005,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 524288,
+        "steps": 1048576,
+        "global_cycles_per_load": 195.504,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 1048576,
+        "steps": 1048576,
+        "global_cycles_per_load": 205.808,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 2097152,
+        "steps": 1048576,
+        "global_cycles_per_load": 320.668,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 4194304,
+        "steps": 1048576,
+        "global_cycles_per_load": 441.079,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 8388608,
+        "steps": 1048576,
+        "global_cycles_per_load": 459.029,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 33554432,
+        "steps": 1048576,
+        "global_cycles_per_load": 457.943,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 134217728,
+        "steps": 1048576,
+        "global_cycles_per_load": 448.723,
+        "expected_index": 0,
+        "observed_index": 0,
+        "verified": true
+      },
+      {
+        "span_bytes": 536870912,
+        "steps": 1048576,
+        "global_cycles_per_load": 441.608,
+        "expected_index": 33554432,
+        "observed_index": 33554432,
+        "verified": true
+      }
+    ]
+  },
+  "dual_gpu_reconciliation": {
+    "copy_traffic_gbps_delta_pct": 0.10776846219884083,
+    "pure_read_gbps_delta_pct": 2.3158417256133736,
+    "pure_write_gbps_delta_pct": -1.572573594526436,
+    "shared_read_8k_gbps_delta_pct": -0.034171344886502954,
+    "shared_write_8k_gbps_delta_pct": 0.8479809170055267,
+    "launch_floor_gpu0_us": 5.30816,
+    "launch_floor_gpu1_us": 4.781312
+  },
+  "findings": [
+    "The three previously unrun template probes now pass: 1A topology matches the extended probe, 1B FP16 MMA is 8.391 cycles/instruction, and 1C runs but uses a different 64-thread parallel pointer-chase methodology.",
+    "Both GPUs have identical reported topology: 32 xcore1500 APs, 2048 threads/AP, 128 KiB shared memory/AP, 2 MiB L2, and 64-lane waves.",
+    "An empty kernel reaches the full 2048 threads/AP occupancy for 64-, 128-, 256-, 512-, and 1024-thread blocks; the decode MoE V3 occupancy limit comes from its real register/shared usage rather than a hardware block-size ceiling.",
+    "GPU0/GPU1 pure-read bandwidth is about 959-981 GB/s, pure-write about 1047-1064 GB/s, and verified 1 GiB copy traffic about 821-822 GB/s; the two GPUs differ by roughly 2% or less in these baseline modes.",
+    "Pinned 256 MiB transfers measure about 25-29 GB/s H2D and 33-34 GB/s D2H on both GPUs.",
+    "The verified single-thread pointer-chase curve shows about 52 cycles for 4-32 KiB, about 184-209 cycles for 64 KiB-1 MiB, about 321-331 cycles at 2 MiB, and about 442-465 cycles at 4 MiB and above.",
+    "At 256 threads/block with 8-64 KiB dynamic shared memory, contiguous shared reads reach about 5.31-5.74 TB/s and writes about 3.19-3.39 TB/s; larger shared allocations reduce resident CTAs and throughput.",
+    "GPU1 has a lower measured launch floor than GPU0 in this run (4.781 us versus 5.308 us with MACA_LAUNCH_MODE=1), but the earlier o_proj GPU difference is not explained by topology, copy/read/write, or shared-memory baseline probes."
+  ],
+  "verification": {
+    "memory_direction_checksums": "pass on both GPUs",
+    "pinned_transfer_samples": "pass on both GPUs",
+    "latency_curve_v2_endpoints": "all spans pass on both GPUs",
+    "shared_memory_outputs": "all tested sizes pass on both GPUs",
+    "gpu_state": "no foreign compute process before or after; both sGPU modes Disabled"
+  },
+  "caveats": [
+    "Pure read and pure write are one-direction byte rates; copy traffic counts read plus write bytes and is not directly comparable to either single direction.",
+    "H2D/D2H uses pinned 256 MiB buffers and the MACA default stream.",
+    "Shared-memory rates use contiguous uint4 access with 256-thread blocks; bank-conflict-heavy access patterns can be much slower.",
+    "Template probe 1C is retained for provenance but is not used as the canonical latency measurement.",
+    "The older probe_mem_latency_fixed source clamps spans below 2 MiB, so the new v2 source is the authoritative small-span curve."
+  ],
+  "probe_sources": {
+    "probes/xcore1500-20261225/probe_1a_props.cu": "23c7472e4a4051708b7923f812599980d4478dde9fa5a01f0ea73623e3971b19",
+    "probes/xcore1500-20261225/probe_1b_mma_ipc.cu": "f361c530836950caf231e15126c314eed49a1625e379d66bcd6a922d15b698b6",
+    "probes/xcore1500-20261225/probe_1c_mem_latency.cu": "1bcc559aa6c785474cca1e0835626ac259c366a1bb7c2ed69e241428d10db28a",
+    "probes/xcore1500-20261225/probe_full_props.cu": "ba8d51cf1c10699891ed92116992a3881e38237658ebbd78d8c5ff6fca5305b7",
+    "probes/xcore1500-20261225/probe_launch_floor.cu": "440c5e6aa14b86341f8646893c030ab8027a6ce74c6c253d1974baeb56f7949d",
+    "probes/xcore1500-20261225/probe_mem_latency_fixed.cu": "b7acb71e8b4f277ed0b9632d25f6b464c1668019d9a39bdab3abd5453e52ce10",
+    "probes/xcore1500-20261225/probe_latency_curve_v2.cu": "8fbf197cc088b14f3ff519c62986798e0926541504148a0dde2f9511d95684e9",
+    "probes/xcore1500-20261225/probe_memory_modes.cu": "8b021e0558fb7fab8436c24dbd99c009718e124d4851e3681728e5ad288cf873",
+    "probes/xcore1500-20261225/probe_shared_bw.cu": "b0efa14d18065010e79d9bced0133d4f5b63f175a36b424089845be50bc627e5",
+    "probes/xcore1500-20261225/probe_occupancy.cu": "c804d1daba3fa9ffb05982a7e5697dda57c33b481c2a88c22a5bb37ccd49c327"
+  },
+  "result_files": {
+    "probes/xcore1500-20261225/out/probe_1a.json": "73be101c3d443a9d1cf1eba37a01e1736dca5e9ecb04cadddffbe638ae63b14f",
+    "probes/xcore1500-20261225/out/probe_1b.json": "3fb1d3c126ccef8f80d11f286aaf3503ef82c38f989c822a74406ddc7d1c1ab4",
+    "probes/xcore1500-20261225/out/probe_1b_dlink.s": "9f2d2294d4a332301a18c95de56f15ffb858ac9a6b5490bcaca935ba0edb5729",
+    "probes/xcore1500-20261225/out/probe_1c_16384.json": "7c2892a6c805d1ffc06008236699bf400c56b284a839271e071b5501dcbdfef0",
+    "probes/xcore1500-20261225/out/probe_1c_2097152.json": "5efccd9464fda62ef8e1062bc9cba2c05e977432f9a17c98c89853ad8e81b649",
+    "probes/xcore1500-20261225/out/probe_1c_268435456.json": "5f5f658b87675b08cd1817f8c5a6bc1b039a92a0666e692549c4d56c553ff04e",
+    "probes/xcore1500-20261225/out/probe_full_props_gpu0.json": "889e9caabeed68ee21904d62ffe80cdeb134021bdd463b41e9eaaaaa0158d593",
+    "probes/xcore1500-20261225/out/probe_full_props_gpu1.json": "a05b599d1d174660af645c11c4dad611b68a467b31f06c4c70c7dd3eaca03ccc",
+    "probes/xcore1500-20261225/out/probe_latency_curve_gpu0.jsonl": "06df373ca11cc58a343044612bc6c0a85d8e83879db64973d75bcb5793581480",
+    "probes/xcore1500-20261225/out/probe_latency_curve_v2_gpu0.jsonl": "60c49b0963200ff5dcefcac8e937ef7f6909e5b124e0b5f6fb305d057d67dc17",
+    "probes/xcore1500-20261225/out/probe_latency_curve_v2_gpu1.jsonl": "0b50f9789434b77caf3cc25cf7608f329101291e1de681c85402413cfce9f59d",
+    "probes/xcore1500-20261225/out/probe_launch_floor_gpu0_mode1.json": "dccaea094d5450a3f827fc2786255972aeaaf318d67b871f461728492aa6506e",
+    "probes/xcore1500-20261225/out/probe_launch_floor_gpu1_mode1.json": "db1008e49436885bcfabfd0cf982842aeda330a49f242639e78c25d47dec6bea",
+    "probes/xcore1500-20261225/out/probe_memory_modes_gpu0.json": "b9cdf4eb1e2acafc0fde5384ca332efa8ab93decff748a859881dafd3eff5da9",
+    "probes/xcore1500-20261225/out/probe_memory_modes_gpu1.json": "d8ca660ce2602c5d771a9f8374781db7f5de4686b7f70da8f985d04e81650b3b",
+    "probes/xcore1500-20261225/out/probe_occupancy_gpu0.json": "2900380bc76e035b1fc41b6bec3ea5b210d1091cd273c252898c575c7322f7c5",
+    "probes/xcore1500-20261225/out/probe_occupancy_gpu1.json": "2900380bc76e035b1fc41b6bec3ea5b210d1091cd273c252898c575c7322f7c5",
+    "probes/xcore1500-20261225/out/probe_shared_bw_gpu0.json": "140db63a15a96f8d7aa6b71a96e51d5cb0192015976094f7cff2047fa17acd2a",
+    "probes/xcore1500-20261225/out/probe_shared_bw_gpu1.json": "401b9f63e6635f0d34d497dba7c4e6a4e062edad4b0f508aa8a42184fa3202d7"
+  },
+  "artifacts": [
+    "probes/xcore1500-20261225",
+    ".karsi/memory/evidence/c600-xcore1500-probe-extension-20261225.json",
+    ".karsi/memory/notes/c600-xcore1500-probe-extension-20261225.md"
+  ]
+}

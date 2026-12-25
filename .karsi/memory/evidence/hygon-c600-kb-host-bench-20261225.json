@@ -1,0 +1,106 @@
+{
+  "schema": "karsi-evidence/v1",
+  "episode_id": "hygon-c600-kb-host-bench-20261225",
+  "date": "2026-12-25",
+  "generated_at": "2026-12-25T04:45:00Z",
+  "scope": "Knowledge-base host benchmark for CPU, NUMA, storage, SQLite, synthetic embedding, and exact vector retrieval on the C600-A workstation container",
+  "environment": {
+    "host": "c600-workstation-container",
+    "os": "Ubuntu 24.04.1 LTS",
+    "cpu": "2x Hygon C86-4G OPN 7490, 128 physical cores, 255 online SMT threads",
+    "container_cpu_quota_cores": 30,
+    "container_memory_limit_bytes": 268435456000,
+    "numa_nodes": 8,
+    "gpus": "2x MetaX C600-A, 72 GB HBM3e each",
+    "gpu0_numa_node": 0,
+    "gpu1_numa_node": 2,
+    "root_backing": "local NVMe overlay",
+    "shared_backing": "ext4 LVM",
+    "home_backing": "NFS v3",
+    "torch": "2.10.0+metax3.8.2.2",
+    "transformers": "5.12.0",
+    "fio": "3.36"
+  },
+  "cpu": {
+    "single_core_avx2_fp64_gflops": 38.325,
+    "sustained_30_core_avx2_fp64_gflops": 1131.647,
+    "sustained_30_core_scalar_fma_gflops": 35.619,
+    "frequency_under_load_ghz": 3.0
+  },
+  "memory": {
+    "stream_read_gbps_nodes_4_5_hugepage": 101.279,
+    "stream_write_gbps_nodes_4_5_hugepage": 44.223,
+    "stream_copy_gbps_nodes_4_5_hugepage": 88.181,
+    "stream_triad_gbps_nodes_4_5_hugepage": 94.018,
+    "latency_ns_cpu64_node4_local_1gib": 113.899,
+    "latency_ns_cpu64_node5_1gib": 209.415,
+    "latency_ns_cpu64_node0_1gib": 338.231,
+    "transparent_hugepage_mode": "madvise"
+  },
+  "gpu": {
+    "bf16_gemm_tflops_32768x768x3072": 122.42,
+    "fp16_gemm_tflops_32768x768x3072": 122.30,
+    "synthetic_minilm_encoder_bf16_tokens_per_s_batch64_gpu0": 1116358.728,
+    "synthetic_minilm_encoder_bf16_tokens_per_s_batch128_gpu0": 1125977.629,
+    "synthetic_minilm_encoder_bf16_tokens_per_s_batch64_dual_gpu": 2216502.647,
+    "synthetic_minilm_encoder_fp32_tokens_per_s_batch64_gpu0": 786957.745,
+    "steady_utilization_pct": 74.0,
+    "steady_xcore_mhz": 1475,
+    "steady_hotspot_c": 44.25
+  },
+  "gpu_exact_search": {
+    "vectors": 1000000,
+    "dimension": 768,
+    "top_k": 10,
+    "fp16_q1_ms": 1.870936,
+    "fp16_q16_ms": 5.331283,
+    "fp16_q16_vector_distances_per_s": 3146937543.997,
+    "fp16_q64_vector_distances_per_s": 2373175894.826,
+    "bf16_q16_vector_distances_per_s": 3117839783.157,
+    "fp32_q16_vector_distances_per_s": 591782284.437
+  },
+  "cpu_exact_search": {
+    "vectors": 1000000,
+    "dimension": 768,
+    "queries_per_batch": 32,
+    "threads": 30,
+    "numa_nodes": [4, 5],
+    "float32_data_scan_gbps": 1948.974,
+    "float32_vector_distances_per_s": 634431480.264,
+    "int8_data_scan_gbps": 1166.298,
+    "int8_vector_distances_per_s": 1518617514.869
+  },
+  "storage": {
+    "root_seq_read_mib_s": 7083.46,
+    "root_seq_write_mib_s": 4671.69,
+    "root_rand_read_4k_iops": 120049,
+    "root_rand_write_4k_iops": 120195,
+    "shared_seq_read_mib_s": 645.99,
+    "shared_seq_write_mib_s": 611.05,
+    "shared_rand_read_4k_iops": 32773,
+    "shared_rand_write_4k_iops": 32331,
+    "nfs_seq_read_mib_s": 168.90,
+    "nfs_seq_write_mib_s": 110.71,
+    "nfs_rand_read_4k_iops": 903,
+    "nfs_rand_write_4k_iops": 6476
+  },
+  "sqlite": {
+    "rows": 20000,
+    "db_size_mib": 114.684,
+    "root_insert_rows_per_s": 14230.743,
+    "root_fts_queries_per_s": 57077.670,
+    "root_row_lookups_per_s": 94629.052,
+    "shared_insert_rows_per_s": 10764.114,
+    "shared_fts_queries_per_s": 56593.252,
+    "shared_row_lookups_per_s": 93633.581
+  },
+  "findings": [
+    "The visible 255-thread host must be planned as 30 CPU cores because the container CFS quota is 30 cores (250 GiB memory limit).",
+    "For large CPU vector indexes, NUMA nodes 4 and 5 provide ample free memory and 101.3 GB/s STREAM read bandwidth with first-touch plus MADV_HUGEPAGE.",
+    "CPU exact vector scanning reaches 1.95 TB/s float32 (634M dist/s) or 1.17 TB/s int8 (1.52B dist/s, 2.4x) on 1M x 768 vectors with 30 threads on nodes 4 and 5.",
+    "A synthetic MiniLM-like BF16 encoder reaches 1.12M tokens/s on one C600-A and 2.22M tokens/s on two GPUs at batch 64 (~4330 512-token chunks/s).",
+    "GPU exact top-10 search on 1M x 768 vectors peaks at query batch 16, reaching 3.15B vector distances/s (5.33 ms) in FP16 or BF16.",
+    "Root local NVMe (7083 MiB/s seq read, 120K 4K rand IOPS) is ~11x faster sequentially and ~3.7x faster in 4K random IOPS than /shared (646 MiB/s, 32.8K IOPS); NFS home (169 MiB/s, 903 rand read IOPS) is unsuitable for hot SQLite WAL or vector indexes.",
+    "GPU0 is local to NUMA node 0 and GPU1 to node 2; keep small reusable pinned transfer buffers on local nodes 0/2 while streaming large host staging buffers from free nodes 4-7."
+  ]
+}

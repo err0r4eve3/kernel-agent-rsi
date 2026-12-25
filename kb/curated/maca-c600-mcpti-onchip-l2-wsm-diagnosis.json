@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.mcpti.onchip-l2-wsm-diagnosis",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "symptom-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda", "triton"],
+    "operators": ["gemm", "linear", "moe", "grouped_gemm", "attention"],
+    "dtypes": ["fp8", "bf16", "fp16"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "MACA C600 containers lacking the mcProfiler CLI where fused Soft-FP8 GEMM stage-count or async prefetch tweaks produce zero speedup, or MCPTI reports tensor_pipe_active_cycles_s0..s3 == 0 and domain_a error 26",
+    "when_broad": "Hardware-counter bottleneck attribution on MACA xcore1500 via libmcpti.so when distinguishing DRAM bandwidth limits from on-chip L2/WSM pipeline saturation"
+  },
+  "index_summary": "Diagnose C600 bottlenecks via libmcpti.so (domain_c/domain_g) when mcProfiler CLI is missing: ignore domain_a error 26 and tensor_pipe_active_cycles==0; if fb_subp*_read_sectors DRAM BW is <5% of HBM peak while l2_subp*_total_write_sector_queries and shared_ld/st_transactions dominate, cut WSM/L2 traffic and VALU dequant issue instead of tuning HBM stage counts.",
+  "payload": {
+    "failure_category": "onchip_l2_wsm_and_instruction_issue_bottleneck",
+    "symptom_or_when_to_use": "Offline containers miss the mcProfiler CLI, stage-count/prefetch ablations yield flat latency on fused Soft-FP8 GEMM (e.g. oproj T=2048), or custom MCPTI runs report domain_a configuration error 26 and tensor_pipe_active_cycles_s0..s3 == 0.",
+    "mechanism": "1) Even when mcProfiler CLI is unshipped, MACA runtime provides libmcpti.so + libmcruntime.so with working domain_c (active_warps, inst_executed, global_load/store, shared_ld/st_transactions, shared_ld/st_bank_conflict) and domain_g (fb_subp0/1_read/write_sectors [32B], l2_subp0/1_total_read/write_sector_queries). 2) On driver 3.9.6 / MACA 3.8.x, domain_a fails with error 26 and domain_b tensor_pipe_active_cycles_s0..s3 read 0 on the standard perf-counter channel — zero there does NOT mean zero MMA utilization. 3) On oproj-T2048 Soft-FP8 GEMM, DRAM read traffic is only ~58 MB/iter (~9.5-13 GB/s, <3% of the ~822 GB/s D2D / ~981 GB/s pure-read HBM3e ceiling) while L2 write sector queries exceed 1.15B per 4 iters and shared_ld/st_transactions exceed 22M/26M, proving an on-chip L2/WSM and VALU-issue bottleneck.",
+    "procedure_or_alternative": "Query MCPTI domain_c + domain_g (or bracket phases offline with probe_1d_phase_cycles.cu __builtin_mxc_get_time()). When DRAM sector bandwidth is <10% of HBM peak and L2/WSM transactions dominate, stop tuning HBM pipeline stage counts; instead rebalance warp M/N aspect ratio (e.g. 2m x 4n to halve per-wave WSM reads), dequantize cooperatively once before WSM write, or compare against conversion + mcblas BF16 GEMM (~122.4 TFLOP/s sustained ceiling).",
+    "memory_and_do_no_harm_contract": "Never submit __builtin_mxc_get_time() instrumentation or LD_PRELOAD MCPTI hooks inside campaign candidates, and never treat tensor_pipe_active_cycles == 0 on MCPTI domain_b as proof of scalar fallback (verify __builtin_mxc_mma_16x16x16* emission via mxcc --dlink-asm)."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-xcore-occupancy-and-stalls.md"
+  }
+}

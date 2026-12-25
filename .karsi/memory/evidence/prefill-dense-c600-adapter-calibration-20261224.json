@@ -1,0 +1,94 @@
+{
+  "schema": "karsi-evidence/v1",
+  "episode_id": "prefill-dense-c600-adapter-calibration-20261224",
+  "date": "2026-12-24",
+  "scope": "PyTorch/Triton/MACA/TileLang prefill-dense adapter calibration and fresh-seed T2 validation on C600-A",
+  "adapters": {
+    "backends": [
+      "pytorch",
+      "triton",
+      "maca",
+      "tilelang"
+    ],
+    "check": "per-row relative L2 <= 0.5%, cosine >= 0.99995",
+    "fixture": "Soft-FP8 checkpoint weights/scales, real oproj/qb/earlydown shapes",
+    "gpu": "GPU 1",
+    "reference": "conversion plus BF16 GEMM",
+    "timing": "CUDA Graph batch replay with cold flush; eager mode retained for diagnostics"
+  },
+  "benchmark_calibration_gpu1_vs_reference": {
+    "earlydown-T2048": {
+      "convert_bf16_kernel_sum_ms": 2.099989,
+      "convert_ratio": 1.0001,
+      "graph_ratio": 1.0004,
+      "ratio": 1.0003,
+      "reference_graph_ms": 2.482368,
+      "reference_ms": 2.464811,
+      "reference_ms_convert": 2.099883,
+      "soft_fp8_graph_ms": 2.48344,
+      "soft_fp8_kernel_sum_ms": 2.465557
+    },
+    "oproj-T2048": {
+      "convert_bf16_kernel_sum_ms": 2.744299,
+      "convert_ratio": 1.0017,
+      "graph_ratio": 1.0067,
+      "ratio": 1.0172,
+      "reference_graph_ms": 4.93576,
+      "reference_ms": 4.6208,
+      "reference_ms_convert": 2.739627,
+      "soft_fp8_graph_ms": 4.968624,
+      "soft_fp8_kernel_sum_ms": 4.700373
+    },
+    "qb-T2048": {
+      "convert_bf16_kernel_sum_ms": 1.015765,
+      "convert_ratio": 0.9989,
+      "graph_ratio": 1.0005,
+      "ratio": 1.0004,
+      "reference_graph_ms": 1.326288,
+      "reference_ms": 1.30976,
+      "reference_ms_convert": 1.016918,
+      "soft_fp8_graph_ms": 1.326928,
+      "soft_fp8_kernel_sum_ms": 1.310272
+    }
+  },
+  "calibration_findings": [
+    "GPU 0 produced oproj-T2048 Soft-FP8 5.841 ms while its BF16 path matched reference; GPU 1 produced 4.700 ms and matched all three anchors within 1.72 percent.",
+    "A separate x allocation changed allocator layout and moved the same bundled kernel from about 4.9 ms to 5.7-6.1 ms; preserve the original x allocation and copy seeded values in place.",
+    "torch.utils.cpp_extension.load produced a 7.05 ms build for the same source; the benchmark setup.py pipeline produced the expected about 4.87 ms build.",
+    "Eager event timing includes Python and extension launch gaps; CUDA Graph batch replay aligns with the benchmark graph-event line.",
+    "Campaign extension artifacts without a .so suffix require importlib.machinery.ExtensionFileLoader rather than suffix-based importlib discovery.",
+    "Even after calibration, the same bundled kernel can occupy roughly 4.8-6.1 ms across processes because DPM ramp and allocator/layout state vary; only fresh-seed paired T2 is authoritative."
+  ],
+  "campaigns": [
+    {
+      "id": "prefill-dense-oproj-t2048-c600",
+      "kernel_fault": false,
+      "reason": "Adapter could not import campaign artifact kernel_shared because it lacked a .so suffix.",
+      "state": "closed-abandoned",
+      "verdict": "FAIL_CHECK"
+    },
+    {
+      "id": "prefill-dense-oproj-t2048-c600-v2",
+      "case": "oproj-T2048",
+      "baseline": "byteperm",
+      "candidate": "bring2",
+      "quick": {
+        "correct": true,
+        "gpu_event_us": 5516.352,
+        "speedup": 1.277,
+        "verdict": "PASS_FASTER"
+      },
+      "score": {
+        "accepted": false,
+        "baseline_us": 5809.152,
+        "candidate_us": 6703.24,
+        "gain_vs_baseline_pct": -15.391,
+        "seed": "fresh public seed 20260103",
+        "speedup": 0.867,
+        "verdict": "INCONCLUSIVE"
+      },
+      "conclusion": "No verified improvement over baseline; quick gain did not survive fresh-seed paired T2.",
+      "state": "closed"
+    }
+  ]
+}

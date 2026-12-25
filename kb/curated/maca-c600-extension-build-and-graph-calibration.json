@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.runtime.extension-build-and-graph-calibration",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda", "triton"],
+    "operators": ["gemm", "linear", "moe", "attention", "dsa"],
+    "dtypes": ["fp8", "bf16", "fp16"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "Building or benchmarking MACA C++/PyTorch extension kernels on C600-A where cpp_extension.load, suffixless compiled artifacts, reallocated input tensors, single-event timing, or cross-process DPM variance distort latency",
+    "when_broad": "Adapter compilation, dynamic extension loading, L2 cold-flush sizing, and paired Graph calibration on MACA XCORE GPUs"
+  },
+  "index_summary": "C600 MACA extension & calibration hygiene: build via benchmark setup.py flags (cpp_extension.load regresses identical Soft-FP8 C++ by ~1.45x, 4.87->7.05 ms), load suffixless artifacts via ExtensionFileLoader, seed activations in-place (x.copy_) to prevent +16-24% allocator layout shifts, size L2 flush to 8-16 MiB (2 MiB L2), and trust only fresh-seed paired CUDA-Graph T2.",
+  "payload": {
+    "failure_category": "build_flag_drift_and_allocator_timing_noise",
+    "symptom_or_when_to_use": "Identical MACA C++ source runs ~1.45x slower when built via torch.utils.cpp_extension.load, importlib fails on suffixless campaign binaries, quick eager speedups (e.g. 1.28x) invert to -15% on T2, or replacing seeded input tensors shifts baseline latency from ~4.9 ms to 5.7-6.1 ms.",
+    "mechanism": "1) Bare torch.utils.cpp_extension.load omits benchmark setup.py mxcc/cu-bridge optimization flags (-mllvm -metaxgpu-disable-bsm-offset=0 -mllvm -metaxgpu-force-global-saddr=1), inflating oproj-T2048 from ~4.87 ms to 7.05 ms. 2) Campaign artifact paths without a .so suffix are ignored by standard suffix-based importlib finders. 3) Reallocating input tensor x changes HBM bank/page alignment on the 2 MiB L2 (32 KiB VL1, ~331 cyc @ 2 MiB -> ~465 cyc >=4 MiB), moving identical kernels by 0.8-1.2 ms. 4) Single-event timing pays 13.6-20.5 us overhead versus 4.78-5.31 us batched MACA_LAUNCH_MODE=1 floor, and cross-process DPM/layout state can span 4.8-6.1 ms.",
+    "procedure_or_alternative": "Compile extensions through the benchmark setup.py flag pipeline, load native binaries via importlib.machinery.ExtensionFileLoader, copy fresh-seed test data in-place into preallocated tensors (x.copy_(seeded)), size same-stream cold-flush buffers to 8-16 MiB (4-8x the 2 MiB L2) without host synchronize before start.record(), and gate promotion strictly on fresh-seed paired CUDA-Graph T2.",
+    "memory_and_do_no_harm_contract": "Never promote a C600 candidate from single-seed eager quick timing alone, and keep .karsi/ SQLite WAL, build directories, and hot indexes on container root local NVMe (~120K 4K rand IOPS) rather than /shared (~32.8K IOPS) or NFS home (~903 rand-read IOPS)."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-toolchain-and-arch-tuning.md"
+  }
+}

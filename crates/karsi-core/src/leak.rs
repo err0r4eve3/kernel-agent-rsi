@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-const SKIP_DIRS: [&str; 12] = [
+const SKIP_DIRS: [&str; 14] = [
     ".git",
     "node_modules",
     "dist",
@@ -23,7 +23,9 @@ const SKIP_DIRS: [&str; 12] = [
     "runs",
     "attempts",
     "results",
-    ".karsi-memory",
+    ".karsi-campaigns",
+    ".karsi-queue",
+    ".karsi-rsi-state",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +48,7 @@ fn generic_rules() -> Vec<(&'static str, Regex)> {
     // Build pattern strings via concat/format where needed so scanning this
     // repository itself never produces false positives.
     let mac_home = format!(r"/{}/[A-Za-z0-9._-]+/", "Users");
-    let lin_home = format!(r"/{}/[A-Za-z0-9._-]+/", "home");
+    let lin_home = format!(r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)", "home");
     let gh_tok = format!(r"\b{}_[A-Za-z0-9]{{20,}}\b", "gh[pousr]");
     let oai_key = format!(r"\b{}-[A-Za-z0-9_-]{{20,}}\b", "sk");
     let aws_key = format!(r"\b{}[0-9A-Z]{{16}}\b", "AKIA");
@@ -96,8 +98,26 @@ fn compile_extra_rules(extra_patterns: &[String]) -> Result<Vec<(String, Regex)>
     Ok(out)
 }
 
-fn should_skip_dir(name: &str) -> bool {
-    SKIP_DIRS.contains(&name)
+fn should_skip_dir(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if SKIP_DIRS.contains(&name) {
+        return true;
+    }
+    if let Some(parent_name) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        if parent_name == ".karsi" && name != "memory" {
+            return true;
+        }
+        if (parent_name == "memory" || parent_name == ".karsi-memory")
+            && (name == "cache" || name == "staging")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -122,8 +142,7 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
             continue;
         }
         if meta.is_dir() {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if should_skip_dir(name) {
+            if should_skip_dir(&p) {
                 continue;
             }
             collect_files(&p, out)?;
@@ -256,5 +275,34 @@ mod tests {
         let rep = scan_path(&tmp, &[]).unwrap();
         let _ = fs::remove_dir_all(&tmp);
         assert!(rep.passed && rep.hit_count == 0 && rep.scanned_files == 1);
+    }
+
+    #[test]
+    fn test_tracked_memory_kb_scanned_while_runtime_cache_skipped() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("karsi-leak-memkb-{pid}-{nanos}"));
+        let _ = fs::create_dir_all(tmp.join(".karsi/memory/notes"));
+        let _ = fs::create_dir_all(tmp.join(".karsi/memory/cache"));
+        let _ = fs::create_dir_all(tmp.join(".karsi/campaigns"));
+        let _ = fs::create_dir_all(tmp.join(".karsi-memory/evidence"));
+
+        let leak_line = format!("mount = /sw_{}/testuser\n", "home");
+        let _ = fs::write(tmp.join(".karsi/memory/notes/host.md"), &leak_line);
+        let _ = fs::write(tmp.join(".karsi-memory/evidence/ev.json"), &leak_line);
+        // Runtime non-memory and rebuildable cache dirs must remain skipped.
+        let _ = fs::write(tmp.join(".karsi/memory/cache/fts.txt"), &leak_line);
+        let _ = fs::write(tmp.join(".karsi/campaigns/run.txt"), &leak_line);
+
+        let rep = scan_path(&tmp, &[]).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            !rep.passed && rep.hit_count == 2 && rep.scanned_files == 2,
+            "expected exactly 2 tracked memory files scanned and caught, got {rep:?}"
+        );
+        assert!(rep.hits.iter().all(|h| h.rule == "linux_home_path"));
     }
 }

@@ -1289,3 +1289,15 @@ __global__ void shared_k(int ks) {
         let r31 = lint_kernel_source(bad_kp31, &maca_pol);
         assert!(r31.diagnostics.iter().any(|d| d.rule_id == "KP31"), "expected KP31: {:?}", r31.diagnostics);
     }
+
+    #[test]
+    fn test_redact_and_ml10_catch_shared_home_mount_paths() {
+        let raw_path = format!("/sw_{}/testuser/bench", "home");
+        let (redacted, count) = redact_secrets(&format!("nfs = {raw_path}"));
+        assert_eq!(count, 1);
+        assert!(redacted.contains("[REDACTED:linux_home_path]") && !redacted.contains("testuser"));
+
+        let note = format!("---\nid: t\nverified: 2026-12-26\nsources:\n  - ep-1\n---\npath: {raw_path}\n");
+        let rep = lint_memory_note(&note, &MemoryLintConfig::default());
+        assert!(!rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "ML10"));
+    }

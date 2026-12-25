@@ -1,0 +1,100 @@
+{
+  "schema": "karsi-evidence/v1",
+  "episode_id": "c600-xcore1500-day0-20261224",
+  "date": "2026-12-24",
+  "device": {
+    "arch": "xcore1500",
+    "device_count_visible": 2,
+    "device_name": "MetaX C600-A",
+    "vram_bytes": 77175193600
+  },
+  "topology": {
+    "core_clock_khz": 1600000,
+    "l2_cache_bytes": 2097152,
+    "l2_line_bytes": 128,
+    "max_blocks_per_cu": 16,
+    "max_regs_per_cu": 131072,
+    "max_shared_mem_opt_in_per_block_bytes": 131072,
+    "max_shared_mem_per_block_bytes": 131072,
+    "max_shared_mem_per_cu_bytes": 131072,
+    "max_threads_per_block": 1024,
+    "max_threads_per_cu": 2048,
+    "memory_bus_bits": 2048,
+    "memory_clock_khz": 1800000,
+    "num_cus": 32,
+    "wave_size": 64
+  },
+  "mma_cycles_per_instruction": {
+    "bf16_16x16x16": 8.390625,
+    "fp16_16x16x16": 8.390625,
+    "int8_16x16x32": 8.386719,
+    "software_fp8_e4m3_16x16x32": 52.199,
+    "direct_bf8_e5m2_16x16x32": 54.24,
+    "direct_fp8_e4m3_16x16x32": 61.25
+  },
+  "single_wave_1acc_derived_tflops": {
+    "bf16": 50.0,
+    "fp16": 50.0,
+    "int8": 100.0,
+    "software_fp8_e4m3": 16.1,
+    "direct_bf8_e5m2": 15.5,
+    "direct_fp8_e4m3": 13.7
+  },
+  "memory": {
+    "d2d_custom_1gib_ms": 2.629632,
+    "d2d_custom_effective_gbps": 408.324,
+    "d2d_custom_read_write_gbps": 816.648,
+    "mcMemcpy_1gib_ms": 2.684416,
+    "mcMemcpy_effective_gbps": 399.991,
+    "mcMemcpy_read_write_gbps": 799.982,
+    "latency_cycles": {
+      "wsm": 60.0,
+      "global_2mib": 337.5,
+      "global_4mib": 457.6,
+      "global_8mib": 465.1,
+      "global_32mib": 467.9,
+      "global_512mib": 435.4
+    }
+  },
+  "launch_floor_us": {
+    "default_event": 5.582336,
+    "default_wall": 6.105119,
+    "launch_mode1_event": 5.347328,
+    "launch_mode1_wall": 5.770857
+  },
+  "environment_reconciliation": {
+    "python": "3.10.10",
+    "rootfs": "/opt/maca-runtime-rootfs",
+    "torch": "2.10.0+metax3.8.2.2",
+    "triton": "3.6.0+metax3.8.2.2",
+    "tilelang": "0.1.9+maca",
+    "deep_gemm": "0.2.0+maca0.4.10.4",
+    "mcoplib": "0.4.10+g4359f44.maca3.8.0.25.torch2.10",
+    "mctlassEx": "0.1.1+metax3.8.2.2torch2.10",
+    "sglang": "0.5.14+detached.77359c550.maca3.8.2.119",
+    "sglang_kernel": "0.4.4+maca3.8.2.119.torch2.10.0",
+    "safetensors": "0.8.0",
+    "transformers": "5.12.0",
+    "mcProfiler": "CLI absent; mcTracer and libmcpti.so available",
+    "verify_environment": "pass"
+  },
+  "mx_smi_manual_gate": {
+    "misc_op_mode": "Normal",
+    "processes": "none",
+    "sgpu_mode": {
+      "gpu0": "Disable",
+      "gpu1": "Disable"
+    },
+    "unavailable_reason": {
+      "gpu0": "available",
+      "gpu1": "available"
+    },
+    "vm_vf": "disabled"
+  },
+  "findings": [
+    "Direct FP8 E4M3 and BF8 builtins compile and run on xcore1500 and match the software path numerically.",
+    "Direct FP8 (61.25 cyc) is slower than mctlass software FP8 (52.199 cyc) on xcore1500; mctlass routes xcore1500 to software FP8->BF16 decode and reserves native direct FP8 for xcore1600.",
+    "Prefer BF16, INT8, or software FP8 for performance on xcore1500; do not assume direct FP8 is faster.",
+    "Use batch-average event timing for adapter calibration; single-event timing includes a large event overhead."
+  ]
+}

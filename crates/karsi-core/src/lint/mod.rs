@@ -69,7 +69,10 @@ pub(super) fn excerpt_of(line: &str) -> String {
 pub(super) fn secret_rules() -> Vec<(&'static str, Regex)> {
     vec![
         ("macos_home_path", Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap()),
-        ("linux_home_path", Regex::new(r"/home/[A-Za-z0-9._-]+/").unwrap()),
+        (
+            "linux_home_path",
+            Regex::new(&format!(r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)", "home")).unwrap(),
+        ),
         ("github_token", Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap()),
         ("openai_key", Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap()),
         ("aws_access_key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),

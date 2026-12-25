@@ -1,15 +1,11 @@
 package gateway
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestEgressRuleValidationAndMatching(t *testing.T) {
@@ -97,42 +93,6 @@ func TestGatewayCredentialInjectionAndBlock(t *testing.T) {
 	auditJSON, _ := json.Marshal(gw.auditEvents())
 	if strings.Contains(string(auditJSON), realSecret) {
 		t.Fatalf("real secret leaked into audit log: %s", auditJSON)
-	}
-}
-
-func TestRuntimeTaskLifecycleAndBranch(t *testing.T) {
-	ctx := context.Background()
-	db, err := store.Open(filepath.Join(t.TempDir(), "rt.sqlite"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer db.Close()
-
-	rt := NewRuntimeManager(db)
-	created, err := rt.CreateTask(ctx, TaskSpec{
-		ID:          "task-1",
-		CampaignID:  "camp-mla",
-		Workspace:   WorkspaceSpec{Name: "ws", RepoPath: "/repo"},
-		Model:       ModelSpec{Name: "glm", Provider: "openai", ModelID: "glm-5.3"},
-		GatewayName: "llm-gw",
-	})
-	if err != nil || created.State != "suspended" || created.SessionID != "task-1" {
-		t.Fatalf("CreateTask unexpected: %+v err=%v", created, err)
-	}
-
-	running, err := rt.ResumeTask(ctx, "task-1")
-	if err != nil || running.State != "running" {
-		t.Fatalf("ResumeTask unexpected: %+v err=%v", running, err)
-	}
-
-	susp, err := rt.SuspendTask(ctx, "task-1", map[string]any{"iter": 7, "best_node": "n4"})
-	if err != nil || susp.State != "suspended" || !strings.Contains(susp.CheckpointJSON, "n4") {
-		t.Fatalf("SuspendTask unexpected: %+v err=%v", susp, err)
-	}
-
-	branched, err := rt.BranchTask(ctx, "task-1", "n2", "task-1-fork")
-	if err != nil || branched.SessionID != "task-1" || branched.FromNodeID != "n2" || branched.State != "suspended" {
-		t.Fatalf("BranchTask unexpected: %+v err=%v", branched, err)
 	}
 }
 

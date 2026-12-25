@@ -154,8 +154,8 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("  stage=%s passed=%v adapter_calls=%d episode=%s\n",
-		srep.StageReached, srep.Passed, srep.AdapterCalls, srep.EpisodeRecorded)
+	fmt.Printf("  stage=%s passed=%v adapter_calls=%d episode=%s oracle=%s\n",
+		srep.StageReached, srep.Passed, srep.AdapterCalls, srep.EpisodeRecorded, funnel.OracleLimits())
 	return nil
 }
 

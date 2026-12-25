@@ -353,7 +353,7 @@ func oneLine(s string, maxRunes int) string {
 	return flat
 }
 
-// ImmutablePrefixOptions configures BuildImmutablePrefixWithOptions.
+// ImmutablePrefixOptions configures buildImmutablePrefixWithOptions.
 type ImmutablePrefixOptions struct {
 	ArchSpecSummary        string
 	HardwareProfileSummary string
@@ -375,8 +375,8 @@ type ImmutablePrefixOptions struct {
 	ToolLoopMode      bool
 }
 
-// BuildImmutablePrefixWithOptions builds the immutable prefix with backend filtering and full KB snippets.
-func BuildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOptions) string {
+// buildImmutablePrefixWithOptions builds the immutable prefix with backend filtering and full KB snippets.
+func buildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOptions) string {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 8192

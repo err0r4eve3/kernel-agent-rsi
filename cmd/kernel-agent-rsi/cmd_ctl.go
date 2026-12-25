@@ -1,0 +1,600 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+func cmdReview(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: review <claim|stop|list> [flags]")
+	}
+	ctx := context.Background()
+	sub := args[0]
+	fs := flag.NewFlagSet("review "+sub, flag.ContinueOnError)
+	dbPath := fs.String("db", store.CampaignsDBPath(""), "SQLite database path")
+	campID := fs.String("campaign", "", "optional campaign ID filter for review list")
+	reqPath := fs.String("request", "", "JSON request path (required for claim|stop)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if sub == "list" {
+		db, err := store.OpenReadOnly(*dbPath)
+		if err != nil {
+			db, err = openStoreDB(*dbPath)
+			if err != nil {
+				return err
+			}
+		}
+		defer db.Close()
+		revs, err := db.ListReviews(ctx, *campID)
+		if err != nil {
+			return err
+		}
+		if revs == nil {
+			revs = []store.Review{}
+		}
+		return printJSON(revs)
+	}
+	b, err := os.ReadFile(*reqPath)
+	if err != nil {
+		return err
+	}
+	var db *store.DB
+	if strings.TrimSpace(*dbPath) != "" {
+		db, err = store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+	}
+
+	switch sub {
+	case "claim":
+		var req campaign.ClaimReviewRequest
+		if err := json.Unmarshal(b, &req); err != nil {
+			return err
+		}
+		res, err := campaign.ReviewClaim(ctx, db, req)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	case "stop":
+		var req campaign.StopReviewRequest
+		if err := json.Unmarshal(b, &req); err != nil {
+			return err
+		}
+		res, err := campaign.ReviewStop(ctx, db, req)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	default:
+		return fmt.Errorf("unknown review subcommand %q", sub)
+	}
+}
+
+func cmdHarness(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: harness <validate|experience-put|experience-search> [flags]")
+	}
+	ctx := context.Background()
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "validate":
+		fs := flag.NewFlagSet("harness validate", flag.ContinueOnError)
+		treePath := fs.String("tree", "", "JSON file containing map[string]string harness tree")
+		maxBytes := fs.Int("max-always-on-bytes", 6144, "always-on byte budget")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		b, err := os.ReadFile(*treePath)
+		if err != nil {
+			return err
+		}
+		var tree harness.Tree
+		if err := json.Unmarshal(b, &tree); err != nil {
+			return err
+		}
+		spec := harness.DefaultKernelSurfaceSpec()
+		spec.AlwaysOnMaxBytes = *maxBytes
+		errs := harness.ValidateSurface(spec, tree)
+		_ = printJSON(map[string]any{"valid": len(errs) == 0, "errors": errs, "surface_hash": harness.SurfaceHash(tree)})
+		if len(errs) > 0 {
+			return fmt.Errorf("harness validation failed (%d error(s))", len(errs))
+		}
+		return nil
+
+	case "experience-put":
+		fs := flag.NewFlagSet("harness experience-put", flag.ContinueOnError)
+		dbPath := fs.String("db", store.CampaignsDBPath(""), "SQLite database path")
+		id := fs.String("id", "", "entry ID")
+		task := fs.String("task", "", "task ID")
+		title := fs.String("title", "", "entry title")
+		summary := fs.String("summary", "", "entry summary")
+		why := fs.String("why", "", "evidence rationale")
+		tags := fs.String("tags", "", "space-separated tags")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		db, err := openStoreDB(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if err := db.PutExperience(ctx, store.ExperienceEntry{
+			ID:      *id,
+			TaskID:  *task,
+			Title:   *title,
+			Summary: *summary,
+			Why:     *why,
+			Tags:    *tags,
+		}); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"ok": true, "id": *id})
+
+	case "experience-search":
+		fs := flag.NewFlagSet("harness experience-search", flag.ContinueOnError)
+		dbPath := fs.String("db", store.CampaignsDBPath(""), "SQLite database path")
+		query := fs.String("query", "", "FTS5 query")
+		limit := fs.Int("limit", 10, "max results")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		db, err := openStoreDB(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		hits, err := harness.RecallExperience(ctx, db, *query, *limit)
+		if err != nil {
+			return err
+		}
+		return printJSON(hits)
+
+	default:
+		return fmt.Errorf("unknown harness subcommand %q", sub)
+	}
+}
+
+func cmdGateway(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: gateway <serve> [flags]")
+	}
+	sub := args[0]
+	switch sub {
+	case "serve":
+		fs := flag.NewFlagSet("gateway serve", flag.ContinueOnError)
+		rulesPath := fs.String("rules", "", "JSON file containing []gateway.EgressRule")
+		defaultUp := fs.String("default-upstream", "", "default upstream URL")
+		placeholder := fs.String("placeholder", "", "placeholder token given to sandboxed clients (random when empty)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		b, err := os.ReadFile(*rulesPath)
+		if err != nil {
+			return err
+		}
+		var rules []gateway.EgressRule
+		if err := json.Unmarshal(b, &rules); err != nil {
+			return err
+		}
+		for i := range rules {
+			for j := range rules[i].ReplaceHeaders {
+				envName := rules[i].ReplaceHeaders[j].SecretEnv
+				if envName == "" {
+					return fmt.Errorf("rule[%d].replace_headers[%d]: secret_env is required", i, j)
+				}
+				v := os.Getenv(envName)
+				if strings.TrimSpace(v) == "" {
+					return fmt.Errorf("rule[%d].replace_headers[%d]: environment variable %s is empty; refusing to inject an empty credential", i, j, envName)
+				}
+				rules[i].ReplaceHeaders[j].SecretValue = v
+			}
+		}
+		gw, err := gateway.Start(gateway.Config{
+			Rules:            rules,
+			DefaultUpstream:  *defaultUp,
+			PlaceholderToken: *placeholder,
+		})
+		if err != nil {
+			return err
+		}
+		defer gw.Close()
+		fmt.Printf("listening=%s placeholder=%s\n", gw.URL(), gw.PlaceholderToken())
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		return nil
+	default:
+		return fmt.Errorf("unknown gateway subcommand %q", sub)
+	}
+}
+
+func cmdExplain(args []string) error {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	runDir := fs.String("run-dir", "", "evaluation directory containing attribution.jsonl")
+	asJSON := fs.Bool("json", false, "emit structured JSON instead of Markdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	dir := strings.TrimSpace(*runDir)
+	if dir == "" && fs.NArg() > 0 {
+		dir = strings.TrimSpace(fs.Arg(0))
+	}
+	if dir == "" {
+		return fmt.Errorf("usage: explain --run-dir <dir> [--json]")
+	}
+	rep, err := search.ExplainRunDir(dir)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(rep)
+	}
+	fmt.Print(rep.Markdown())
+	return nil
+}
+
+type gcCampaignReport struct {
+	Campaign       string `json:"campaign"`
+	RemovedEntries int    `json:"removed_entries"`
+	ReclaimedBytes int64  `json:"reclaimed_bytes"`
+}
+
+type ctlGCReport struct {
+	Root           string             `json:"root,omitempty"`
+	DBPath         string             `json:"db_path"`
+	DryRun         bool               `json:"dry_run"`
+	StoreGC        store.GCReport     `json:"store_gc"`
+	Campaigns      []gcCampaignReport `json:"campaigns,omitempty"`
+	TotalReclaimed int64              `json:"total_reclaimed_bytes"`
+}
+
+func isPreservedEvalArtifact(rel string) bool {
+	switch filepath.Base(rel) {
+	case "recording.jsonl", "attribution.jsonl", "optimize-summary.json", "VERDICT.md":
+		return true
+	}
+	return false
+}
+
+func cleanClosedCampaignEvalDir(evalDir string, dryRun bool) (int, int64, error) {
+	if _, err := os.Stat(evalDir); err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	entries, err := os.ReadDir(evalDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	removed := 0
+	var reclaimed int64
+	for _, e := range entries {
+		if isPreservedEvalArtifact(e.Name()) {
+			continue
+		}
+		full := filepath.Join(evalDir, e.Name())
+		var sz int64
+		_ = filepath.WalkDir(full, func(_ string, d fs.DirEntry, werr error) error {
+			if werr == nil && !d.IsDir() {
+				if info, ierr := d.Info(); ierr == nil {
+					sz += info.Size()
+				}
+			}
+			return nil
+		})
+		if !dryRun {
+			if err := os.RemoveAll(full); err != nil {
+				return removed, reclaimed, err
+			}
+		}
+		removed++
+		reclaimed += sz
+	}
+	return removed, reclaimed, nil
+}
+
+func cmdGC(args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	root := fs.String("root", "", "runtime root directory (defaults to .karsi when --db omitted)")
+	dbPath := fs.String("db", "", "SQLite database path (defaults to <root>/campaigns.db)")
+	retention := fs.Int("retention-days", 7, "days of probe_events and terminal scheduler_jobs to keep (0 prunes all)")
+	dryRun := fs.Bool("dry-run", false, "estimate reclaimable rows and scratch artifacts without deleting")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedRoot := strings.TrimSpace(*root)
+	resolvedDB := strings.TrimSpace(*dbPath)
+	if resolvedRoot == "" && resolvedDB == "" {
+		resolvedRoot = store.DefaultRoot()
+	}
+	if resolvedDB == "" && resolvedRoot != "" {
+		resolvedDB = store.CampaignsDBPath(resolvedRoot)
+	}
+	if resolvedRoot == "" && resolvedDB != "" && filepath.Base(resolvedDB) == "campaigns.db" {
+		resolvedRoot = filepath.Dir(resolvedDB)
+	}
+
+	db, err := openStoreDB(resolvedDB)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	out := ctlGCReport{
+		Root:   resolvedRoot,
+		DBPath: resolvedDB,
+		DryRun: *dryRun,
+	}
+
+	if resolvedRoot != "" {
+		if ids, lerr := db.ListCampaignIDs(ctx); lerr == nil {
+			for _, cid := range ids {
+				c, cerr := db.GetCampaign(ctx, cid)
+				if cerr != nil || c.State != "closed" {
+					continue
+				}
+				evalDir := filepath.Join(resolvedRoot, cid, "eval")
+				cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, *dryRun)
+				if gerr != nil {
+					return gerr
+				}
+				if cnt > 0 {
+					out.Campaigns = append(out.Campaigns, gcCampaignReport{
+						Campaign:       cid,
+						RemovedEntries: cnt,
+						ReclaimedBytes: bytesFreed,
+					})
+					out.TotalReclaimed += bytesFreed
+				}
+			}
+		}
+	}
+
+	sgc, err := db.VacuumAndPruneTelemetry(ctx, *retention, *dryRun)
+	if err != nil {
+		return err
+	}
+	out.StoreGC = sgc
+	out.TotalReclaimed += sgc.ReclaimedBytes
+	return printJSON(out)
+}
+
+type TopOptions struct {
+	DBInput    string
+	Campaign   string
+	Table      bool
+	Once       bool
+	Live       bool
+	AsJSON     bool
+	Interval   time.Duration
+	Width      int
+	Detail     int
+	HideDetail bool
+	Steps      int
+	ForceCol   bool
+	NoColor    bool
+	Out        io.Writer
+	IsTTYFunc  func() bool
+}
+
+func cmdTop(args []string) error {
+	fs := flag.NewFlagSet("top", flag.ContinueOnError)
+	opts := TopOptions{Out: os.Stdout}
+	fs.StringVar(&opts.DBInput, "db", "", "comma-separated SQLite .db file(s) or directory(ies) (defaults to ./.karsi)")
+	fs.StringVar(&opts.Campaign, "campaign", "", "optional campaign ID or substring filter")
+	fs.BoolVar(&opts.Table, "table", false, "render compact summary table instead of boxed TUI")
+	fs.BoolVar(&opts.Once, "once", false, "render one snapshot frame and exit")
+	fs.BoolVar(&opts.Live, "live", false, "force live auto-refresh loop even in --table mode")
+	fs.BoolVar(&opts.AsJSON, "json", false, "emit BoardSuite JSON and exit")
+	fs.DurationVar(&opts.Interval, "interval", 2*time.Second, "refresh interval in live mode")
+	fs.IntVar(&opts.Width, "width", 0, "terminal width in columns (0 = auto/112)")
+	fs.IntVar(&opts.Detail, "detail", 2, "max focused campaign inspector cards in TUI mode (0 = matrix only)")
+	fs.IntVar(&opts.Steps, "steps", 12, "max recent submission bars shown per inspector card")
+	fs.BoolVar(&opts.ForceCol, "color", false, "force ANSI color output")
+	fs.BoolVar(&opts.NoColor, "no-color", false, "disable ANSI color output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "detail" && opts.Detail <= 0 {
+			opts.HideDetail = true
+			opts.Detail = 0
+		}
+	})
+	if opts.DBInput == "" && fs.NArg() > 0 {
+		opts.DBInput = strings.Join(fs.Args(), ",")
+	}
+	if opts.Detail < 0 {
+		opts.HideDetail = true
+		opts.Detail = 0
+	} else if opts.Detail == 0 && !opts.HideDetail {
+		opts.Detail = 2
+	}
+	return runTop(context.Background(), opts)
+}
+
+func runTop(ctx context.Context, opts TopOptions) error {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	inputs, err := resolveTopDBInputs(opts.DBInput)
+	if err != nil {
+		return err
+	}
+	isTTY := stdoutIsTTY()
+	if opts.IsTTYFunc != nil {
+		isTTY = opts.IsTTYFunc()
+	}
+	if opts.AsJSON {
+		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
+		if err != nil {
+			return err
+		}
+		return printJSONTo(opts.Out, suite)
+	}
+	useColor := resolveTopColor(opts, isTTY)
+	width := resolveTopWidth(opts.Width)
+	detail := opts.Detail
+	if detail == 0 && !opts.HideDetail {
+		detail = 2
+	}
+	ropts := datarsi.BoardRenderOptions{
+		Width:         width,
+		Color:         useColor,
+		MaxDetail:     detail,
+		MaxStepsShown: opts.Steps,
+	}
+	renderFrame := func() (string, error) {
+		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
+		if err != nil {
+			return "", err
+		}
+		if opts.Table {
+			return datarsi.RenderBoardTable(suite, ropts), nil
+		}
+		if opts.HideDetail {
+			return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0), nil
+		}
+		return datarsi.RenderBoardTUI(suite, ropts), nil
+	}
+	singleShot := opts.Once || !isTTY || (opts.Table && !opts.Live)
+	if singleShot {
+		frame, err := renderFrame()
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(opts.Out, frame)
+		return err
+	}
+	if opts.Interval <= 0 {
+		opts.Interval = 2 * time.Second
+	}
+	return runTopLiveLoop(ctx, opts.Out, opts.Interval, useColor, renderFrame)
+}
+
+func runTopLiveLoop(ctx context.Context, out io.Writer, interval time.Duration, color bool, renderFrame func() (string, error)) error {
+	_, _ = io.WriteString(out, "\x1b[?1049h\x1b[?25l")
+	defer func() {
+		_, _ = io.WriteString(out, "\x1b[?25h\x1b[?1049l")
+	}()
+	footer := fmt.Sprintf("Live refresh every %s · Ctrl-C to exit", interval)
+	if color {
+		footer = "\x1b[2m" + footer + "\x1b[0m"
+	}
+	draw := func() error {
+		frame, err := renderFrame()
+		if err != nil {
+			return err
+		}
+		var buf strings.Builder
+		buf.WriteString("\x1b[H")
+		for _, line := range strings.Split(strings.TrimSuffix(frame, "\n"), "\n") {
+			buf.WriteString(line)
+			buf.WriteString("\x1b[K\n")
+		}
+		buf.WriteString(footer)
+		buf.WriteString("\x1b[K\x1b[J")
+		_, werr := io.WriteString(out, buf.String())
+		return werr
+	}
+	if err := draw(); err != nil {
+		return err
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sigCh:
+			return nil
+		case <-tk.C:
+			_ = draw()
+		}
+	}
+}
+
+func resolveTopDBInputs(raw string) ([]string, error) {
+	if out := splitCSV(raw); len(out) > 0 {
+		return out, nil
+	}
+	for _, cand := range []string{store.DefaultRoot(), "campaigns.db"} {
+		if _, err := os.Stat(cand); err == nil {
+			return []string{cand}, nil
+		}
+	}
+	return nil, fmt.Errorf("usage: top --db <db-or-dir[,...]> [--campaign <id>] [--table] [--once] [--json]")
+}
+
+func resolveTopColor(opts TopOptions, isTTY bool) bool {
+	if opts.NoColor {
+		return false
+	}
+	if opts.ForceCol {
+		return true
+	}
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	return isTTY
+}
+
+func resolveTopWidth(explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if colsStr := strings.TrimSpace(os.Getenv("COLUMNS")); colsStr != "" {
+		if n, err := strconv.Atoi(colsStr); err == nil && n >= 60 {
+			return n
+		}
+	}
+	return 112
+}
+
+func stdoutIsTTY() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func printJSONTo(w io.Writer, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}

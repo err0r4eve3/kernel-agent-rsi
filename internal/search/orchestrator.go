@@ -18,8 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
 
-// optimizeRun is the state of one RunOptimize call. The LLM producer goroutine of the overlapping
-// modes and the evaluator share it: fields below mu are guarded by mu wherever both can run.
+// optimizeRun holds the deterministic evaluation and archive state of one campaign evaluation run.
 type optimizeRun struct {
 	cfg      OptimizeConfig
 	runStart time.Time
@@ -30,7 +29,6 @@ type optimizeRun struct {
 	ext         string
 	archPath    string
 	banditPath  string
-	sessionPath string
 	ctrlRaw     []byte
 	defaultDev  int
 
@@ -48,18 +46,11 @@ type optimizeRun struct {
 	headroomUs      map[int]float64
 	headroomLines   []string
 	hardwareSummary string
-	staticPrefix    string
-	orchMode        string
-	execSession     *PrefixSession
-	planSession     *PrefixSession
 
-	// Touched only by the goroutine that evaluates candidates.
-	triedCrossovers    map[string]bool
 	episodesSinceDream int
 	totalEvalMs        int64
 	points             []CostPoint
 	seenSweeps         map[string]bool
-	llmFailures        int // consecutive failed executor LLM calls
 
 	mu             sync.Mutex
 	sum            OptimizeSummary
@@ -70,119 +61,30 @@ type optimizeRun struct {
 	seenCanonical  map[string]bool
 	noveltyGate    evo.NoveltyGate
 	noveltyArchive []string
-	usage          llmUsage
 
 	firstTryAttempts int
 	firstTryValid    int
 
-	feedback                 feedbackLog
 	failureDigests           []string
-	lastPortfolioLine        string
 	episodePrefix            string // prefix of the memory episode IDs of this run
 	lastCandidateEvidence    string
 	lastProfile              string // profile of the last judged candidate, when one was taken
 	finalAblation            *FinalAblation
-	routeBaselineUs          map[measureRoute]map[int]float64            // tool-loop root baselines, per timing route
-	routeSourceUs            map[measureRoute]map[string]map[int]float64 // tool-loop cached timings by canonical source hash
+	routeBaselineUs          map[measureRoute]map[int]float64            // root baselines, per timing route
+	routeSourceUs            map[measureRoute]map[string]map[int]float64 // cached timings by canonical source hash
 	lastResourceDiffSummary  string
 	lastNumericalDiagSummary string
 	lastOutcomeLine          string
 	lastGuardrailLine        string
 }
 
-// RunOptimize executes the autonomous search loop (kopt) strictly decoupled from the judge (funnel).
-// When PrefetchDepth >= 1, LLM generation overlaps with single-GPU evaluation in a safe producer-consumer pipeline.
-func RunOptimize(ctx context.Context, cfg OptimizeConfig) (OptimizeSummary, error) {
-	isAgentOrTool := cfg.UseToolMicroLoop || strings.EqualFold(strings.TrimSpace(cfg.OrchestratorMode), "agent")
-	if cfg.Proposer == nil && !(isAgentOrTool && cfg.OrchestrateClient != nil) {
-		return OptimizeSummary{}, fmt.Errorf("OptimizeConfig.Proposer is required")
-	}
-	r, err := newOptimizeRun(ctx, cfg)
-	if err != nil {
-		return OptimizeSummary{}, err
-	}
-	err = r.runDay0Tune(ctx)
-	if err == nil {
-		err = r.runLoop(ctx)
-	}
-	// A stopped run still reports what it measured and stays resumable.
-	err = r.finish(ctx, err)
-	return r.sum, err
-}
-
-func (r *optimizeRun) runLoop(ctx context.Context) error {
-	switch {
-	case r.orchMode == "agent":
-		return r.runAgentMode(ctx)
-	case r.orchMode == "plan-execute" && r.cfg.Planner != nil:
-		return newPlanExecutor(r).run(ctx)
-	case r.orchMode == "pipelined" && r.cfg.Budget > 1:
-		return r.runPipelined(ctx)
-	default:
-		return r.runSequential(ctx)
-	}
-}
-
-// maxConsecutiveLLMFailures stops a run whose LLM endpoint is down or rejects the key.
-const maxConsecutiveLLMFailures = 5
-
-// noteLLMResult tracks consecutive failures of the LLM that writes candidates. A non-nil result means
-// the run must stop: it was canceled, or that LLM is unusable. A reply that arrived but could not be
-// parsed is neither a failure of the endpoint nor proof of progress, so it leaves the count unchanged.
-// Planner failures do not count, because direct executor steps replace the plan.
-func (r *optimizeRun) noteLLMResult(ctx context.Context, err error) error {
-	if cerr := ctx.Err(); cerr != nil {
-		return cerr
-	}
-	if err == nil {
-		r.llmFailures = 0
-		return nil
-	}
-	if errors.Is(err, ErrUnusableReply) {
-		return nil
-	}
-	r.llmFailures++
-	if n := r.llmFailures; n >= maxConsecutiveLLMFailures {
-		return fmt.Errorf("stopped after %d consecutive LLM failures: %w", n, err)
-	}
-	return nil
-}
-
-// errWallBudgetReached stops starting new search iterations early enough for confirmChampion to finish.
 var errWallBudgetReached = errors.New("wall_budget_reached")
-
-// confirmReserveSec reserves wall-clock time at the end of a budgeted run for confirmChampion.
-func (r *optimizeRun) confirmReserveSec() int {
-	if !r.confirmsChampion() || r.cfg.WallBudgetSec <= 0 {
-		return 0
-	}
-	if r.cfg.WallBudgetSec < 30 {
-		return r.cfg.WallBudgetSec / 3
-	}
-	res := r.cfg.WallBudgetSec / 4
-	if res < 15 {
-		res = 15
-	}
-	if res > 120 {
-		res = 120
-	}
-	return res
-}
-
-func (r *optimizeRun) wallBudgetReached() bool {
-	if r.cfg.WallBudgetSec <= 0 {
-		return false
-	}
-	cutoff := maxInt(1, r.cfg.WallBudgetSec-r.confirmReserveSec())
-	return time.Since(r.runStart) >= time.Duration(cutoff)*time.Second
-}
 
 func (r *optimizeRun) repairWallBudgetReached() bool {
 	if r.cfg.WallBudgetSec <= 0 {
 		return false
 	}
-	cutoff := maxInt(1, r.cfg.WallBudgetSec-r.confirmReserveSec()/2)
-	return time.Since(r.runStart) >= time.Duration(cutoff)*time.Second
+	return time.Since(r.runStart) >= time.Duration(r.cfg.WallBudgetSec)*time.Second
 }
 
 // stopsRun reports whether an evaluation error says nothing about the candidate: the run was canceled,
@@ -223,12 +125,31 @@ func hostGuardFault(err error) error {
 	return fmt.Errorf("%w: host guard blocked GPU eval: %w", adapter.ErrInfra, err)
 }
 
-// screen runs the funnel and tries again when the infrastructure failed.
+// screen runs the funnel through the unified scheduler (when configured) and tries again when the infrastructure failed.
 func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funnel.ScreenReport, error) {
 	cfg.Ctx = ctx
 	var rep funnel.ScreenReport
 	err := retryInfra(ctx, func() (err error) {
-		rep, err = funnel.RunScreen(cfg)
+		if r.sched == nil {
+			rep, err = funnel.RunScreen(cfg)
+			return err
+		}
+		_, err = r.sched.Submit(ctx, scheduler.WorkItem{
+			ID:         cfg.EpisodeID,
+			CampaignID: r.campaignID,
+			Kind:       scheduler.ResourceGPU,
+			Slot:       fmt.Sprintf("slot-%d", cfg.DeviceIndex),
+			Preflight:  r.preflightIDs,
+			Execute: func(sctx context.Context) error {
+				cfg.Ctx = sctx
+				var ferr error
+				rep, ferr = funnel.RunScreen(cfg)
+				return ferr
+			},
+		})
+		if err != nil && strings.Contains(err.Error(), "preflight probe") {
+			err = hostGuardFault(err)
+		}
 		return err
 	})
 	return rep, err

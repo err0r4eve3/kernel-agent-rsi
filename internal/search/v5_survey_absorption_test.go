@@ -14,7 +14,7 @@ func TestV5MaskedUCBAndAntiPoisoningQ1Q2Loop(t *testing.T) {
 
 	// 1. Masked-UCB hides memory-saturated families when IOU >= 0.75.
 	b := NewBandit()
-	b.SetHardwareSaturation(0.82, 0.20, 0.75)
+	b.setHardwareSaturation(0.82, 0.20, 0.75)
 	if !b.IsFamilyMasked("load-width") || !b.IsFamilyMasked("pipeline-prefetch") {
 		t.Fatalf("expected memory families masked at IOU=0.82")
 	}

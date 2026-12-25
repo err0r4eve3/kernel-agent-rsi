@@ -31,10 +31,7 @@ type campaignJudge struct {
 }
 
 func defaultCampaignRoot() string {
-	if root := os.Getenv("KARSI_CAMPAIGN_ROOT"); root != "" {
-		return root
-	}
-	return ".karsi-campaigns"
+	return store.DefaultRoot()
 }
 
 // newCampaignService wires the campaign engine to this binary.
@@ -43,7 +40,7 @@ func newCampaignService(root string, judge campaignJudge) (*search.CampaignServi
 	if err != nil {
 		return nil, err
 	}
-	if root, err = filepath.Abs(root); err != nil {
+	if root, err = filepath.Abs(store.ResolveRoot(root)); err != nil {
 		return nil, err
 	}
 	return &search.CampaignService{
@@ -56,7 +53,7 @@ func newCampaignService(root string, judge campaignJudge) (*search.CampaignServi
 	}, nil
 }
 
-// prepareCampaign reads the evaluation settings with the rules and defaults of the optimize command.
+// prepareCampaign loads typed evaluation settings directly without synthesizing CLI argv flags.
 func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs) (search.CampaignSpec, []string, error) {
 	fail := func(err error) (search.CampaignSpec, []string, error) { return search.CampaignSpec{}, nil, err }
 	for _, p := range []*string{&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy, &judge.adapterSpec, &judge.kbDir} {
@@ -74,46 +71,54 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 		}
 		a.AdapterSpec = judge.adapterSpec
 	}
-	var argv []string
-	for _, f := range [][2]string{{"--config", a.Config}, {"--control", a.Baseline}, {"--adapter-spec", a.AdapterSpec}, {"--arch-spec", a.ArchSpec}, {"--lint-policy", a.LintPolicy}} {
-		if f[1] != "" {
-			argv = append(argv, f[0], f[1])
-		}
-	}
-	o, setFlags := parseOptimizeFlags(argv)
-	cfg, err := loadOptimizeConfig(o, setFlags)
+
+	cfg, cfgKeys, err := search.LoadOptimizeConfigFile(a.Config)
 	if err != nil {
 		return fail(err)
 	}
+	if a.Baseline != "" {
+		cfg.ControlPath = a.Baseline
+	}
 	if len(a.Cases) > 0 {
-		cfg.Cases = a.Cases
-	} else if !o.cfgKeys["cases"] {
+		cfg.Cases = slices.Clone(a.Cases)
+	} else if !cfgKeys["cases"] {
 		return fail(errors.New("name the cases to optimize: pass cases, or a config that lists them"))
 	}
 	slices.Sort(cfg.Cases)
 	cfg.Cases = slices.Compact(cfg.Cases)
-	if err := errors.Join(mergeSearchFlags(&cfg, o, setFlags), mergeRuntimeFlags(&cfg, o, setFlags)); err != nil {
-		return fail(err)
-	}
-	// Campaigns default to geomean objective (matching multi-shape benchmark evaluation) unless the config explicitly overrides objective_mode.
-	if !o.cfgKeys["objective_mode"] && !setFlags["objective-mode"] {
+	if !cfgKeys["objective_mode"] {
 		cfg.ObjectiveMode = "geomean"
 	}
-	mergeAgentFlags(&cfg, o, setFlags)
-	configDir, specDir := optimizeVarDirs(o)
+	if a.LintPolicy != "" {
+		pol, perr := loadLintPolicy(a.LintPolicy)
+		if perr != nil {
+			return fail(perr)
+		}
+		cfg.LintPolicy = pol
+	}
+
+	configDir := "."
+	if a.Config != "" {
+		configDir = filepath.Dir(a.Config)
+	}
+	specDir := ""
+	if a.AdapterSpec != "" {
+		specDir = filepath.Dir(a.AdapterSpec)
+	}
+
 	if cfg.ControlPath == "" {
 		return fail(errors.New("name the baseline kernel: pass baseline, or a config with control_path"))
 	}
 	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
 		if *p != "" && !filepath.IsAbs(*p) && !isDisabledPath(*p) {
-			*p = filepath.Join(configDir, *p) // a relative path in a config file is relative to that file
+			*p = filepath.Join(configDir, *p)
 		}
 	}
 	if cfg.MemoryRoot == "" {
-		cfg.MemoryRoot = filepath.Join(root, "memory")
+		cfg.MemoryRoot = store.MemoryDir(root)
 	}
 	if cfg.VerifierRulesDir == "" {
-		for _, cand := range []string{filepath.Join(root, "rsi-state"), ".karsi-rsi-state"} {
+		for _, cand := range []string{store.RSIDir(root), filepath.Join(root, "rsi-state")} {
 			if _, stErr := os.Stat(harness.VerifierRulesPath(cand)); stErr == nil {
 				if absCand, aerr := filepath.Abs(cand); aerr == nil {
 					cfg.VerifierRulesDir = absCand
@@ -124,14 +129,13 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 			}
 		}
 	}
-	arch, err := profiler.LoadArchSpec(o.archSpecPath)
+	arch, err := profiler.LoadArchSpec(a.ArchSpec)
 	if err != nil {
 		return fail(err)
 	}
 	if arch != nil {
 		cfg.ArchSpec = arch
 	}
-	cfg.CaseInfoCmd = expandProfileCmdVars(cfg.CaseInfoCmd, specDir, configDir)
 	cfg.ProfileCmd = expandProfileCmdVars(cfg.ProfileCmd, specDir, configDir)
 	cfg.ResidentCmd = expandProfileCmdVars(cfg.ResidentCmd, specDir, configDir)
 
@@ -150,7 +154,7 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	default:
 		return fail(errors.New("no evaluation adapter: pass adapter_spec (CLI: --adapter-spec)"))
 	}
-	others, gone := adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd, cfg.CaseInfoCmd)
+	others, gone := adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd)
 	seal, missing = append(seal, others...), append(missing, gone...)
 	if dir := cfg.VerifierRulesDir; dir != "" && !isDisabledPath(dir) {
 		rules := harness.VerifierRulesPath(dir)

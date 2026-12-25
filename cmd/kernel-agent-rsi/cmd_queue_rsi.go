@@ -15,8 +15,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/mcp"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -26,7 +26,7 @@ func cmdQueue(args []string) error {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("queue "+sub, flag.ExitOnError)
-	dir := fs.String("dir", ".karsi-queue", "queue directory")
+	dir := fs.String("dir", store.QueueDir(""), "queue directory")
 	id := fs.String("id", "", "job ID")
 	cmdJSON := fs.String("cmd-json", "", "JSON array command")
 	transport := fs.String("transport", "local", "local|ssh")
@@ -111,106 +111,17 @@ func cmdQueue(args []string) error {
 	}
 }
 
-func cmdRSI(args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: rsi <enforcers|dream|gate|apply|rollback> [flags]")
-	}
-	sub := args[0]
-	fs := flag.NewFlagSet("rsi "+sub, flag.ExitOnError)
-	root := fs.String("root", ".karsi-memory", "memory store root")
-	runID := fs.String("run-id", "", "staging/gate run ID")
-	staging := fs.String("staging-dir", "", "staging directory")
-	casesFile := fs.String("cases", "", "replay cases JSON file")
-	requireNoMemFail := fs.Bool("require-no-memory-fail", true, "reject cases that pass under no_memory control arm")
-	strictSources := fs.Bool("strict-sources", false, "require sources frontmatter on staged notes")
-	_ = fs.Parse(args[1:])
-
-	if sub == "enforcers" {
-		reg, err := rsi.OpenEnforcerRegistry(filepath.Join(*root, "enforcers.json"))
-		if err != nil {
-			return err
-		}
-		if len(reg.Entries) == 0 {
-			for _, e := range rsi.DefaultEnforcers() {
-				_ = reg.Upsert(e, false)
-			}
-			_ = reg.Save()
-		}
-		return printJSON(reg.Entries)
-	}
-
-	c, err := verify.NewClient("")
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	st, err := memory.Open(*root, c)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
-	switch sub {
-	case "dream":
-		res, err := rsi.Dream(st, *runID, rsi.DeterministicSynthesizer)
-		if err != nil {
-			return err
-		}
-		return printJSON(res)
-	case "gate":
-		var cases []rsi.ReplayCase
-		if *casesFile != "" {
-			b, err := os.ReadFile(*casesFile)
-			if err != nil {
-				return err
-			}
-			if err := json.Unmarshal(b, &cases); err != nil {
-				return err
-			}
-		}
-		rec, err := rsi.RunGate(st, rsi.GateConfig{
-			RunID:               *runID,
-			StagingDir:          *staging,
-			Cases:               cases,
-			RequireNoMemoryFail: *requireNoMemFail,
-			StrictSources:       *strictSources,
-		})
-		if err != nil {
-			return err
-		}
-		if err := printJSON(rec); err != nil {
-			return err
-		}
-		if !rec.Passed {
-			os.Exit(1)
-		}
-		return nil
-	case "apply":
-		if err := rsi.Apply(st, *runID); err != nil {
-			return err
-		}
-		return printJSON(map[string]any{"applied": *runID})
-	case "rollback":
-		if err := rsi.Rollback(st, *runID); err != nil {
-			return err
-		}
-		return printJSON(map[string]any{"rolled_back": *runID})
-	default:
-		return fmt.Errorf("unknown rsi subcommand %q", sub)
-	}
-}
-
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	root := fs.String("root", ".karsi-memory", "memory store root")
-	qdir := fs.String("queue-dir", ".karsi-queue", "queue directory")
+	root := fs.String("root", store.MemoryDir(""), "memory store root")
+	qdir := fs.String("queue-dir", store.QueueDir(""), "queue directory")
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
-	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
+	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "runtime root directory of campaigns (env KARSI_ROOT)")
 	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
 	noFinish := fs.Bool("no-finish", false, "leave out campaign_finish; campaign run re-tests and closes the campaign itself")
-	writeCfg := fs.String("write-config", "", "upsert kernel-agent-rsi into an MCP JSON config file (e.g. ~/.gemini/config/mcp_config.json) and exit")
+	writeCfg := fs.String("write-config", "", "upsert kernel-agent-rsi into an MCP JSON config file and exit")
 	var extraRoots []string
 	roots := []string{"."}
 	fs.Func("allow-root", "extra directory that tool path arguments may read and write, besides the working directory (repeatable)", func(v string) error {
@@ -232,18 +143,24 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Agents read the parent sources and full reports there.
 	roots = append(roots, campaigns.Root)
 
-	rootExplicit := false
+	rootExplicit, qdirExplicit := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "root" {
+		switch f.Name {
+		case "root":
 			rootExplicit = true
+		case "queue-dir":
+			qdirExplicit = true
 		}
 	})
 	memRoot := *root
-	if !rootExplicit && *toolSet == "campaign" {
-		memRoot = filepath.Join(campaigns.Root, "memory")
+	if !rootExplicit {
+		memRoot = store.MemoryDir(campaigns.Root)
+	}
+	queueRoot := *qdir
+	if !qdirExplicit {
+		queueRoot = store.QueueDir(campaigns.Root)
 	}
 
 	c, err := verify.NewClient("")
@@ -256,7 +173,7 @@ func cmdMCP(args []string) error {
 		return err
 	}
 	defer st.Close()
-	q, err := queue.Open(*qdir)
+	q, err := queue.Open(queueRoot)
 	if err != nil {
 		return err
 	}

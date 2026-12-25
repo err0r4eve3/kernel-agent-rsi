@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -43,7 +44,7 @@ func cmdHW(args []string) error {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("hw "+sub, flag.ContinueOnError)
-	memRoot := fs.String("memory-root", ".karsi-memory", "memory store root")
+	memRoot := fs.String("memory-root", store.MemoryDir(""), "memory store root")
 	publicDir := fs.String("public-dir", "", "public hardware/profiles directory (auto-discovers KARSI_HARDWARE_DIR or ./hardware/profiles)")
 	profileID := fs.String("id", "", "hardware profile ID")
 	gpuBackend := fs.String("gpu", "auto", "GPU probe backend: auto|noop|mock|nvidia-smi|rocm-smi|mx-smi")

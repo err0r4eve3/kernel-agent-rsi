@@ -10,20 +10,20 @@
 L0: verify, patch, codeslice, kb, proc, store, memory, probe
 L1: adapter, runner, profiler, funnel, brief, tools, evo, campaign, datarsi, rsi, harness, queue
 L2: gateway, scheduler
-L3: orchestrate, search, relay, mcp, bench
-L4: cmd/kernel-agent-rsi, cmd/karsi-ctl, cmd/karsi-relay, cmd/karsi-rsi
+L3: search, mcp, bench
+L4: cmd/kernel-agent-rsi
 ```
 
 ## 六大规范面（Single Source of Truth）
 
 | 领域 | 规范包 | 职责与约束 |
 |---|---|---|
-| 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL` 与输出采集（`RunIsolated` / `KillGroup`） |
-| 持久化存储 | `internal/store` | 统一 SQLite v3（DSN `_pragma` 持久化 WAL/FK/busy_timeout），含战役、搜索图、Data RSI、`probe_events`、`scheduler_jobs` |
+| 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL`、跨进程槽位 `flock`（`LockSlot`）与输出采集（`RunIsolated` / `KillGroup`） |
+| 持久化存储 | `internal/store` | 统一 SQLite Schema 11（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
 | 探针与遥测 | `internal/probe` | 统一 `Probe` / `Report` / `Registry`；收编 Host、GPU（`nvidia-smi`/`rocm-smi`/`mx-smi`）、Profiler、Endpoint 与 Liveness 探活 |
-| 工具面 | `internal/tools` | 统一 `NewBuiltinRegistry`，供 `internal/orchestrate` 有界微循环与 `internal/mcp` 共用 |
-| LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口：方言、400 剥离、复读熔断、并发信号量与退避重试 |
-| 资源调度 | `internal/scheduler` | 统一 GPU/Profile/LLM 准入、槽位排他锁、自动 `probe.Registry.Preflight` 与作业收据落库 |
+| 工具面 | `internal/tools` | 统一 `NewBuiltinRegistry` 与 `RegisterCampaignTools`，供 `internal/mcp` 与 CLI 共用 |
+| LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口（供离线 `rsi distill` 与 `gateway serve` 凭证代填网关使用） |
+| 资源调度 | `internal/scheduler` | 统一跨进程 POSIX `flock` GPU/Profile 槽位锁、自动 `probe.Registry.Preflight` 与 `scheduler_jobs` 收据落库 |
 
 ## 战役服务：外部编码代理的入口
 
@@ -41,21 +41,20 @@ flowchart LR
   W -->|结论| LG
 ```
 
-- 服务没有常驻进程。每次调用都从战役根目录读状态，所以任何进程都能接着跑。
-- worker 按开始时锁定的设置重建评测器，与 `optimize` 走同一个 `judgeCandidate`。
+- 服务没有常驻进程。每次调用都从统一运行时根目录读状态，所以任何进程都能接着跑。
+- worker 按开始时锁定的设置重建评测器，走纯确定性 `judgeCandidate`（历史冻结的 `internal/orchestrate`、`internal/relay` 与内置慢模型 `optimize` 循环已彻底移除）。
 - `internal/tools` 只定义参数和 `CampaignOps` 接口，实现由 `internal/search` 提供，依赖方向保持 L0→L4。
-- `internal/orchestrate` 和 `openai` proposer 已冻结：只修缺陷，去留由外部代理与内层循环的对照数据决定。
 
-战役根目录默认是 `.karsi-campaigns`，用 `KARSI_CAMPAIGN_ROOT` 或 `--root` 改：
+统一运行时根目录默认是 `.karsi`，用 `KARSI_ROOT` 或 `--root` 改：
 
 | 路径 | 内容 |
 |---|---|
-| `campaigns.db` | 设置、预算、提交、封存哈希、结论 |
+| `campaigns.db` | 设置、预算、提交、封存哈希、结论、经验与调度收据 |
 | `<战役>/sources/` | 每个提交的只读副本，文件名是内容哈希 |
 | `<战役>/state.json`、`eval/`、`queue/` | 搜索状态、评测产物、作业日志 |
 | `<战役>/workloads.json`、`report.json` | 真实输入统计、最终报告 |
 | `<战役>/sessions/` | 启动器的会话日志与 token 用量 |
-| `memory/` | 各战役共用的经验库 |
+| `memory/`、`rsi/`、`queue/`、`locks/` | 共用经验库、演化 T0 校验规则、作业队列与跨进程 GPU 文件锁 |
 
 ## 扩展新功能规则
 

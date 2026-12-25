@@ -76,9 +76,9 @@ type RoleProfile struct {
 	FallbackRole       string            `json:"fallback_role,omitempty"`
 }
 
-// NewDualIntensityProfiles configures a single model at two thinking intensities
+// newDualIntensityProfiles configures a single model at two thinking intensities
 // (strong_proposer = high, fast_worker / repairer = off) sharing the same endpoint & APC cache.
-func NewDualIntensityProfiles(baseURL, model string, dialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
+func newDualIntensityProfiles(baseURL, model string, dialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
 	if dialect == "" {
 		dialect = DialectAuto
 	}
@@ -122,9 +122,9 @@ func NewDualIntensityProfiles(baseURL, model string, dialect ThinkingDialect, ap
 	}
 }
 
-// NewDualModelProfiles configures two heterogeneous models behind the unified gateway
+// newDualModelProfiles configures two heterogeneous models behind the unified gateway
 // (strong_proposer = strongModel high, fast_worker / repairer = fastModel off).
-func NewDualModelProfiles(baseURL, strongModel, fastModel string, strongDialect, fastDialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
+func newDualModelProfiles(baseURL, strongModel, fastModel string, strongDialect, fastDialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
 	if strongDialect == "" {
 		strongDialect = DialectAuto
 	}
@@ -389,9 +389,9 @@ func (c *LLMClient) acquire(ctx context.Context, p RoleProfile) (func(), error) 
 	}
 }
 
-// WarmPrefix issues a single non-streaming MaxTokens=1 request through the unified L2 gateway
+// warmPrefix issues a single non-streaming MaxTokens=1 request through the unified L2 gateway
 // so the backend can prefill and cache a static operator prefix during idle windows.
-func (c *LLMClient) WarmPrefix(ctx context.Context, role string, messages []Message, tools []map[string]any) error {
+func (c *LLMClient) warmPrefix(ctx context.Context, role string, messages []Message, tools []map[string]any) error {
 	if c == nil {
 		return fmt.Errorf("gateway client is nil")
 	}
@@ -930,9 +930,9 @@ func (c *LLMClient) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// NewEndpointProbe adapts a gateway role's configuration, stripped capabilities,
+// newEndpointProbe adapts a gateway role's configuration, stripped capabilities,
 // and latest call telemetry into a canonical L0 probe.Probe.
-func NewEndpointProbe(client *LLMClient, role string) probe.Probe {
+func newEndpointProbe(client *LLMClient, role string) probe.Probe {
 	id := "endpoint-" + role
 	return probe.NewFuncProbe(id, probe.KindEndpoint, func(_ context.Context) probe.Report {
 		if client == nil {

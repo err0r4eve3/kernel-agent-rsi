@@ -126,13 +126,13 @@ run_lint() {
     fails=$((fails + 1))
   fi
 
-  # A2: Single outbound HTTP gate inside internal/ (allow gateway + relay/web.go).
+  # A2: Single outbound HTTP gate inside internal/ (allow internal/gateway only).
   a2_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
-        internal/gateway/*|internal/relay/web.go) continue ;;
+        internal/gateway/*) continue ;;
       esac
       if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"net/http"|/chat/completions' "$f"; then
         echo "FAIL [A2 direct-http] $rel must route HTTP/LLM calls through internal/gateway"

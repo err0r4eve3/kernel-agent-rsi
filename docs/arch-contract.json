@@ -31,28 +31,17 @@
       "internal/scheduler"
     ],
     "L3": [
-      "internal/orchestrate",
       "internal/search",
-      "internal/relay",
       "internal/mcp",
       "internal/bench"
     ],
     "L4": [
-      "cmd/kernel-agent-rsi",
-      "cmd/karsi-ctl",
-      "cmd/karsi-relay",
-      "cmd/karsi-rsi"
+      "cmd/kernel-agent-rsi"
     ]
   },
   "http_allowlist": [
-    "internal/gateway",
-    "internal/relay"
+    "internal/gateway"
   ],
-  "http_file_restrictions": {
-    "internal/relay": [
-      "web.go"
-    ]
-  },
   "probe_exec_allowlist": [
     "internal/probe"
   ],
@@ -68,19 +57,8 @@
     "internal/adapter/resident.go",
     "internal/runner/runner.go"
   ],
-  "frozen_packages": [
-    "internal/orchestrate",
-    "internal/relay"
-  ],
-  "frozen_importers_allowlist": {
-    "internal/orchestrate": [
-      "internal/search"
-    ],
-    "internal/relay": [
-      "cmd/karsi-relay",
-      "cmd/karsi-rsi"
-    ]
-  },
+  "frozen_packages": [],
+  "frozen_importers_allowlist": {},
   "spec_rules": {
     "require_design_matrix": true,
     "max_active_specs": 2,
@@ -148,7 +126,7 @@
           "read_hashlines",
           "internal/tools"
         ],
-        "guidance": "所有弱模型工具处理器必须定义在 internal/tools.NewBuiltinRegistry，由 orchestrate 与 mcp 共用。"
+        "guidance": "所有工具处理器必须定义在 internal/tools.NewBuiltinRegistry 或 RegisterCampaignTools，由 mcp 与 CLI 共用。"
       },
       {
         "domain": "store",

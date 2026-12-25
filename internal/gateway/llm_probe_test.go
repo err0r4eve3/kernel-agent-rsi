@@ -86,7 +86,7 @@ func TestLLMClientTransientRetryAndUsageAccumulation(t *testing.T) {
 		t.Fatalf("expected accumulated usage 200/120/60, got %+v", resp.Usage)
 	}
 
-	rep := NewEndpointProbe(client, "strong").Check(context.Background())
+	rep := newEndpointProbe(client, "strong").Check(context.Background())
 	if !rep.Passed() {
 		t.Fatalf("expected endpoint probe pass, got %+v", rep)
 	}

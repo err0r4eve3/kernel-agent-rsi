@@ -1,0 +1,171 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "campaigns.db")
+	stateDir := filepath.Join(tmp, "rsi")
+	liveDir := filepath.Join(tmp, "live")
+	outDir := filepath.Join(tmp, "out")
+	memDir := filepath.Join(tmp, "memory")
+	sumPath := filepath.Join(tmp, "summary.json")
+
+	raw := `{
+		"strategy": "map-elites",
+		"candidates": [
+			{"id":"root","family":"baseline","verdict":"CONTROL_ONLY","speedup_pct":0,"valid":true,"case_verdicts":{"1":"CONTROL_ONLY"}},
+			{"id":"it01-r0","parent_id":"root","family":"tiling-smem","verdict":"GAIN","speedup_pct":28.5,"valid":true,"case_verdicts":{"1":"GAIN"}}
+		]
+	}`
+	if err := os.WriteFile(sumPath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatch([]string{"rsi", "flywheel", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir, "--out-dir", outDir, "--summaries", sumPath, "--run-id", "cli-fw-1"}); err != nil {
+		t.Fatalf("rsi flywheel failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "flywheel-report.json")); err != nil {
+		t.Fatalf("expected flywheel-report.json: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "cli-fw-1"}); err != nil {
+		t.Fatalf("rsi rollback --kind harness failed: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "nonexistent-hv"}); err == nil {
+		t.Fatalf("expected rollback --db to reject unknown harness version")
+	}
+
+	// Memory dream -> apply -> rollback --kind memory
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	mst, err := memory.Open(memDir, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mst.AppendEpisode(memory.EpisodeInput{ID: "ep-m1", Family: "vec4", Verdict: "GAIN", Summary: "vec4 coalescing +12%"})
+	_ = mst.Close()
+	if err := dispatch([]string{"rsi", "dream", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
+		t.Fatalf("rsi dream: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "gate", "--root", memDir, "--run-id", "m-run-1", "--require-no-memory-fail=false"}); err != nil {
+		t.Fatalf("rsi gate: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "apply", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
+		t.Fatalf("rsi apply: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "rollback", "--kind", "memory", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
+		t.Fatalf("rsi rollback --kind memory: %v", err)
+	}
+
+	// Ingest directly from SQLite campaign_submissions + deterministic and mock-gateway distill
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_ = db.CreateCampaign(ctx, store.Campaign{ID: "cli-ledger", State: "active"})
+	_ = db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "cli-ledger", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b0",
+	})
+	sub, _, _ := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk1", Purpose: "score", ParentID: "root", SourceSHA256: "s1", SourceExt: ".py", Family: "split_kv",
+	})
+	_, _ = db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":22.0,"weighted_sol":0.71}`,
+	})
+	conf, _, _ := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk2", Purpose: store.PurposeConfirm, ParentID: sub.ID, SourceSHA256: "s1", SourceExt: ".py",
+	})
+	_, _ = db.FinishSubmission(ctx, conf.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + sub.ID + `","gain_vs_baseline_pct":21.8}`,
+	})
+	secretPath := "/" + "home/someone/projectx/k.cu"
+	_, _, _ = db.RecordFriction(ctx, store.Friction{
+		CampaignID: "projectx-1", Source: store.FrictionAgent, Kind: "other",
+		RawKind: "custom_bug", PatternKey: "eval.slow-loader",
+		Signature: "s", Text: "loader reads " + secretPath, Evidence: "host 10.1.2.3 refused",
+		WhatITried: "submit " + secretPath, Workaround: "copied without projectx",
+	})
+	_ = db.Close()
+
+	if err := dispatch([]string{"rsi", "ingest", "--db", dbPath, "--campaign", "cli-ledger"}); err != nil {
+		t.Fatalf("rsi ingest: %v", err)
+	}
+	cardsDet := filepath.Join(tmp, "cards-det")
+	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--wave-mode", "wave32", "--deterministic-only", "--out-dir", cardsDet}); err != nil {
+		t.Fatalf("rsi distill deterministic: %v", err)
+	}
+
+	var gotGuided bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
+			gotGuided = true
+		}
+		if body["guided_json"] != nil {
+			gotGuided = true
+		}
+		reply := map[string]any{
+			"error_or_gain_identification": "split_kv gained 22%",
+			"root_cause_analysis":          "More CTAs saturate 96 CUs on gfx1100 decode.",
+			"correct_approach":             "Use split-KV with LSE reduction.",
+			"should_emit_card":             true,
+			"candidate_card": map[string]any{
+				"source":            "kernel_wiki",
+				"type":              "technique-card",
+				"arch":              []string{"gfx1100"},
+				"wave_mode":         "wave32",
+				"when_narrow":       "small batch decode",
+				"when_broad":        "memory-bound online softmax",
+				"index_summary":     "Split KV across CTAs with LSE combine on gfx1100.",
+				"mechanism":         "Splitting KV across CTAs increases Wave32 occupancy across all 96 CUs on gfx1100.",
+				"measured_evidence": map[string]any{"speedup_median": 1.22},
+			},
+		}
+		rb, _ := json.Marshal(reply)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": string(rb)}}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 80},
+		})
+	}))
+	defer srv.Close()
+	cardsLLM := filepath.Join(tmp, "cards-llm")
+	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--wave-mode", "wave32", "--base-url", srv.URL, "--model", "mock-weak", "--allow-no-api-key", "--out-dir", cardsLLM}); err != nil {
+		t.Fatalf("rsi distill gateway: %v", err)
+	}
+	if !gotGuided {
+		t.Fatalf("expected guided JSON request")
+	}
+
+	// Friction export redaction check via store.Redact
+	fricOut := filepath.Join(tmp, "friction.jsonl")
+	if err := dispatch([]string{"rsi", "friction-export", "--db", dbPath, "--mask", "projectx", "--out", fricOut}); err != nil {
+		t.Fatalf("rsi friction-export: %v", err)
+	}
+	fb, err := os.ReadFile(fricOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"someone", "projectx", "10.1.2.3"} {
+		if strings.Contains(string(fb), leak) {
+			t.Fatalf("friction-export leaked %q: %s", leak, fb)
+		}
+	}
+}

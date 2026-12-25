@@ -154,7 +154,7 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 		},
 		OnPatchChecked: tracker.Record,
 	})
-	if len(reg.OpenAITools("lint_and_check_patch", "code_slice")) != 2 {
+	if len(reg.openAITools("lint_and_check_patch", "code_slice")) != 2 {
 		t.Fatalf("expected 2 OpenAI tools exported")
 	}
 	if len(reg.MCPTools()) < 3 {
@@ -165,7 +165,7 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("dispatch lint_and_check_patch failed: %+v", res)
 	}
-	calls, passed, _, _, _ := tracker.Snapshot()
+	calls, passed, _, _, _ := tracker.snapshot()
 	if calls != 1 || !passed {
 		t.Fatalf("expected tracker calls=1 passed=true, got %d %v", calls, passed)
 	}

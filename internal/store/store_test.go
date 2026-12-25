@@ -235,56 +235,44 @@ func TestConcurrentWithTx(t *testing.T) {
 	}
 }
 
-func TestProtocolRoundDecisionAndTaskStore(t *testing.T) {
+func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
+	t.Setenv("KARSI_ROOT", "")
+	t.Setenv("KARSI_CAMPAIGN_ROOT", "")
+	if got := DefaultRoot(); got != ".karsi" {
+		t.Fatalf("DefaultRoot() = %q, want .karsi", got)
+	}
+	if got := CampaignsDBPath("/tmp/ws/.karsi"); got != "/tmp/ws/.karsi/campaigns.db" {
+		t.Fatalf("CampaignsDBPath = %q", got)
+	}
+	if got := LocksDir("/tmp/ws/.karsi"); got != "/tmp/ws/.karsi/locks" {
+		t.Fatalf("LocksDir = %q", got)
+	}
+	red := Redact("token=sk-1234567890abcdef host=node1.internal project=secretproj", []string{"secretproj"})
+	if strings.Contains(red, "sk-1234567890") || strings.Contains(red, "node1.internal") || strings.Contains(red, "secretproj") {
+		t.Fatalf("Redact leaked sensitive tokens: %q", red)
+	}
+
 	ctx := context.Background()
 	db := openTestDB(t)
-
-	maxReg := 2.0
-	pid, err := db.CreateProtocol(ctx, Protocol{
-		Name:                 "mla-proto-v1",
-		WorkloadKind:         "microbenchmark",
-		PrimaryMetric:        "latency_us",
-		Direction:            "minimize",
-		MinReplicates:        3,
-		MinWinPct:            1.0,
-		MaxCellRegressionPct: &maxReg,
-		NoiseFloorPct:        0.5,
-	}, []ProtocolCell{
-		{CellIndex: 0, Label: "bs1-ctx4k", Weight: 1.0},
-		{CellIndex: 1, Label: "bs8-ctx8k", Weight: 2.0},
+	if err := db.PutExperience(ctx, ExperienceEntry{
+		ID:      "exp-sm80-mla",
+		TaskID:  "mla_decode",
+		Title:   "Split-KV LSE Reduction",
+		Summary: "Keep fp32 log-sum-exp accumulators across split-KV tiles on sm_80",
+		Tags:    "sm_80 bandwidth mla",
+	}); err != nil {
+		t.Fatalf("PutExperience: %v", err)
+	}
+	actx, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		CampaignID:    "c-mla",
+		ArchTag:       "sm_80",
+		BottleneckTag: "bandwidth",
+		MaxBytes:      2048,
 	})
 	if err != nil {
-		t.Fatalf("CreateProtocol: %v", err)
+		t.Fatalf("AssembleActiveContext: %v", err)
 	}
-	gotProto, gotCells, err := db.GetProtocol(ctx, pid)
-	if err != nil || gotProto.Name != "mla-proto-v1" || len(gotCells) != 2 {
-		t.Fatalf("GetProtocol: %+v cells=%d err=%v", gotProto, len(gotCells), err)
-	}
-
-	if err := db.CreateCampaign(ctx, Campaign{ID: "c-hc", Name: "HC", ProtocolID: &pid}); err != nil {
-		t.Fatalf("CreateCampaign: %v", err)
-	}
-	r1, err := db.OpenRound(ctx, "c-hc", "root")
-	if err != nil || r1.RoundNumber != 1 {
-		t.Fatalf("OpenRound: %+v err=%v", r1, err)
-	}
-	if _, err := db.OpenRound(ctx, "c-hc", "root"); err == nil {
-		t.Fatal("expected duplicate open round to fail")
-	}
-	if err := db.CloseRound(ctx, r1.ID, "round 1 done"); err != nil {
-		t.Fatalf("CloseRound: %v", err)
-	}
-	r2, err := db.OpenRound(ctx, "c-hc", "n1")
-	if err != nil || r2.RoundNumber != 2 {
-		t.Fatalf("OpenRound(2): %+v err=%v", r2, err)
-	}
-	_ = r2
-
-	if err := db.UpsertTask(ctx, TaskRecord{ID: "t1", SessionID: "sess-1", CampaignID: "c-hc", State: "suspended"}); err != nil {
-		t.Fatalf("UpsertTask: %v", err)
-	}
-	tasks, err := db.ListTasksBySession(ctx, "sess-1")
-	if err != nil || len(tasks) != 1 || tasks[0].State != "suspended" {
-		t.Fatalf("ListTasksBySession: %+v err=%v", tasks, err)
+	if !strings.Contains(actx.Rendered, "[EXPERIENCE exp-sm80-mla]") {
+		t.Fatalf("expected experience_entries surfaced in AssembleActiveContext, got:\n%s", actx.Rendered)
 	}
 }

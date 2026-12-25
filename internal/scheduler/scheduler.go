@@ -1,18 +1,20 @@
-// Package scheduler provides the unified L2 resource admission, exclusive GPU
-// slot locking, automatic probe preflight gating, gateway LLM routing, and
-// SQLite receipt persistence surface.
+// Package scheduler provides the unified L2 resource admission, cross-process
+// POSIX flock GPU/profile slot locking, automatic probe preflight gating,
+// gateway LLM routing, and SQLite receipt persistence surface.
 package scheduler
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -47,16 +49,15 @@ type Receipt struct {
 	DurationMs      int64        `json:"duration_ms"`
 }
 
-// Scheduler coordinates exclusive GPU/profile slots, probe preflight gates,
+// Scheduler coordinates exclusive cross-process GPU/profile slots, probe preflight gates,
 // LLM gateway calls, and SQLite job receipts behind a single L2 surface.
 type Scheduler struct {
 	Probes  *probe.Registry
 	Gateway *gateway.LLMClient
 	Store   *store.DB
+	LockDir string // optional explicit lock directory; defaults to <store-dir>/locks when Store is file-backed
 
-	mu    sync.Mutex
-	slots map[string]chan struct{}
-	seq   atomic.Int64
+	seq atomic.Int64
 }
 
 // New constructs a Scheduler wired to optional probe registry, gateway, and store.
@@ -64,11 +65,17 @@ func New(probes *probe.Registry, gw *gateway.LLMClient, db *store.DB) *Scheduler
 	if probes != nil && db != nil {
 		probes.WithStore(db)
 	}
+	var lockDir string
+	if db != nil {
+		if p := db.Path(); p != "" && p != ":memory:" {
+			lockDir = store.LocksDir(filepath.Dir(p))
+		}
+	}
 	return &Scheduler{
 		Probes:  probes,
 		Gateway: gw,
 		Store:   db,
-		slots:   make(map[string]chan struct{}),
+		LockDir: lockDir,
 	}
 }
 
@@ -77,23 +84,11 @@ func (s *Scheduler) nextID(kind ResourceKind) string {
 	return fmt.Sprintf("%s-%d-%d", kind, time.Now().UTC().UnixNano(), n)
 }
 
-func (s *Scheduler) acquireSlot(ctx context.Context, slot string) (func(), error) {
+func (s *Scheduler) acquireSlot(ctx context.Context, slot string) (context.Context, func(), error) {
 	if slot == "" {
 		slot = "slot-0"
 	}
-	s.mu.Lock()
-	ch, ok := s.slots[slot]
-	if !ok {
-		ch = make(chan struct{}, 1)
-		s.slots[slot] = ch
-	}
-	s.mu.Unlock()
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return proc.LockSlot(ctx, s.LockDir, slot)
 }
 
 func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
@@ -115,7 +110,7 @@ func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 	})
 }
 
-// Submit runs one WorkItem through queueing, slot locking (for GPU/Profile),
+// Submit runs one WorkItem through queueing, cross-process slot locking (for GPU/Profile),
 // probe preflight gating, execution, and SQLite receipt persistence.
 func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) {
 	if ctx == nil {
@@ -144,20 +139,25 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	}
 	s.saveJob(ctx, rec)
 
+	runCtx := ctx
 	if item.Kind == ResourceGPU || item.Kind == ResourceProfile {
-		release, err := s.acquireSlot(ctx, item.Slot)
+		lockedCtx, release, err := s.acquireSlot(ctx, item.Slot)
 		if err != nil {
 			rec.State = "CANCELED"
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				rec.State = "FAILED"
+			}
 			rec.Error = err.Error()
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.saveJob(context.Background(), rec)
 			return rec, err
 		}
 		defer release()
+		runCtx = lockedCtx
 	}
 
 	if s.Probes != nil && len(item.Preflight) > 0 {
-		if _, err := s.Probes.Preflight(ctx, item.Preflight...); err != nil {
+		if _, err := s.Probes.Preflight(runCtx, item.Preflight...); err != nil {
 			rec.PreflightStatus = "fail"
 			rec.State = "FAILED"
 			rec.Error = err.Error()
@@ -171,9 +171,9 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	}
 
 	rec.State = "RUNNING"
-	s.saveJob(ctx, rec)
+	s.saveJob(runCtx, rec)
 
-	err := item.Execute(ctx)
+	err := item.Execute(runCtx)
 	rec.DurationMs = time.Since(start).Milliseconds()
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -186,7 +186,7 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 		return rec, err
 	}
 	rec.State = "SUCCEEDED"
-	s.saveJob(ctx, rec)
+	s.saveJob(runCtx, rec)
 	return rec, nil
 }
 

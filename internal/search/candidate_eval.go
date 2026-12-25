@@ -11,16 +11,15 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
-// attemptResult says how the bounded repair loop continues after one step.
+// attemptResult says how deterministic evaluation proceeds after one gate.
 type attemptResult int
 
 const (
-	attemptProceed attemptResult = iota // go on with the next step of this attempt
-	attemptRepair                       // give up this source and ask for a repair
-	attemptDone                         // stop working on this proposal
+	attemptProceed attemptResult = iota
+	attemptRepair
+	attemptDone
 )
 
 type evalOutcome struct {
@@ -32,26 +31,16 @@ type evalOutcome struct {
 	err         error
 }
 
-// evalRequest is one proposal plus the plan context it must be judged in.
-type evalRequest struct {
-	snap       loopSnapshot
-	prop       ProposalResponse
-	stepInstr  string
-	stagingTTL int
-	expectRes  string
-}
-
-// candidateEval tracks one proposal through its repair attempts.
+// candidateEval tracks one submitted candidate source through deterministic gates, funnel, and recording.
 type candidateEval struct {
 	snap       loopSnapshot
 	stepInstr  string
 	stagingTTL int
 	expectRes  string
-	tag        string // candidate ID without the repair suffix
+	tag        string
 	fam        string
 	outcome    *evalOutcome
 
-	// Carried from a failed attempt into the next repair request.
 	attempt      int
 	autofixCount int
 	prop         ProposalResponse
@@ -59,9 +48,8 @@ type candidateEval struct {
 	brokenSrc    string
 	errorLines   []int
 
-	// Result of the current attempt.
-	sweepOnly        bool // the proposal only sweeps parameters of the unchanged parent
-	submitted        bool // id and path come from a campaign submission, whose stored copy is evaluated in place
+	sweepOnly        bool
+	submitted        bool
 	id               string
 	path             string
 	src              string
@@ -80,61 +68,7 @@ type candidateEval struct {
 	featY            int
 }
 
-// evalProposal evaluates a proposal (or each item of its batch) with bounded repairs.
-func (r *optimizeRun) evalProposal(ctx context.Context, req evalRequest) evalOutcome {
-	var outcome evalOutcome
-	items := []ProposalResponse{req.prop}
-	if len(req.prop.Batch) > 0 {
-		items = req.prop.Batch
-	}
-	for bIdx, item := range items {
-		c := &candidateEval{
-			snap:         req.snap,
-			stepInstr:    req.stepInstr,
-			stagingTTL:   req.stagingTTL,
-			expectRes:    req.expectRes,
-			tag:          fmt.Sprintf("%sit%02d", r.idPrefix, req.snap.iter),
-			fam:          item.Family,
-			outcome:      &outcome,
-			autofixCount: item.AutofixCount,
-			prop:         item,
-		}
-		if len(req.prop.Batch) > 0 {
-			c.tag = fmt.Sprintf("%sit%02d-b%d", r.idPrefix, req.snap.iter, bIdx)
-		}
-		if c.fam == "" {
-			c.fam = req.snap.rec.Family
-		}
-		for ; c.attempt <= r.cfg.MaxRepairAttempts; c.attempt++ {
-			if c.attempt > 0 && r.repairWallBudgetReached() {
-				outcome.err = errWallBudgetReached
-				return outcome
-			}
-			res := r.runAttempt(ctx, c)
-			if outcome.err == nil {
-				outcome.err = ctx.Err()
-			}
-			if outcome.err != nil {
-				return outcome
-			}
-			if res == attemptDone {
-				break
-			}
-		}
-	}
-	return outcome
-}
-
-// runAttempt takes one candidate source from proposal to recorded verdict.
-func (r *optimizeRun) runAttempt(ctx context.Context, c *candidateEval) attemptResult {
-	if c.attempt > 0 && !r.requestRepair(ctx, c) {
-		return attemptDone
-	}
-	return r.judgeCandidate(ctx, c)
-}
-
-// judgeCandidate runs every step that needs no model: the source gates, the funnel, the verdict, and
-// the records. attemptRepair means that c.diagTrace says what to fix.
+// judgeCandidate runs every deterministic evaluation step: source gates, funnel, verdict, and ledger records.
 func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) attemptResult {
 	for _, gate := range []func(*candidateEval) attemptResult{r.materialize, r.checkEditRules, r.checkNovelty} {
 		if res := gate(c); res != attemptProceed {
@@ -157,10 +91,6 @@ func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) atte
 	}
 	r.scoreCandidate(ctx, c)
 	r.recordCandidate(ctx, c)
-	if err := r.tryCrossover(ctx, c); err != nil {
-		c.outcome.err = err
-		return attemptDone
-	}
 	r.maybeDream()
 	res = r.diagnoseFailure(c)
 	if res == attemptRepair {
@@ -169,80 +99,6 @@ func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) atte
 	return res
 }
 
-// requestRepair asks the proposer to fix the previous attempt; false means the call failed.
-func (r *optimizeRun) requestRepair(ctx context.Context, c *candidateEval) bool {
-	if c.brokenSrc != "" {
-		targetWarp := 0
-		if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.WarpSize != nil {
-			targetWarp = int(*r.cfg.ArchSpec.WarpSize)
-		} else if r.cfg.LintPolicy != nil && r.cfg.LintPolicy.TargetWarpSize != nil {
-			targetWarp = int(*r.cfg.LintPolicy.TargetWarpSize)
-		}
-		af := patch.AutoFix(c.brokenSrc, patch.AutofixOptions{
-			FilePath:       "candidate" + r.ext,
-			Diagnostic:     c.diagTrace,
-			TargetWarpSize: targetWarp,
-		})
-		if af.Changed && af.Source != c.brokenSrc &&
-			tools.CheckProtectedDiff(c.snap.parentSource, af.Source, r.cfg.ProtectedPatterns) == "" &&
-			len(patch.ValidateLockedRegions(c.snap.parentSource, af.Source, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures})) == 0 {
-			r.sum.RepairTries++
-			r.mu.Lock()
-			r.sum.Telemetry.AutoRepairsApplied += len(af.Actions)
-			r.mu.Unlock()
-			c.autofixCount += len(af.Actions)
-			c.prop = ProposalResponse{
-				CandidateSource: af.Source,
-				Family:          c.fam,
-				Hypothesis:      c.prop.Hypothesis,
-				EvidenceRefs:    c.prop.EvidenceRefs,
-				TargetCases:     c.prop.TargetCases,
-				AutofixCount:    c.autofixCount,
-				precheckedDraft: true,
-			}
-			return true
-		}
-	}
-	if r.cfg.Proposer == nil {
-		return false
-	}
-	r.sum.RepairTries++
-	errWin := patch.ExtractErrorWindow(c.brokenSrc, c.errorLines, 8)
-	rReq, rTurn := r.buildTurn(r.execSession, turnSpec{
-		iter:         c.snap.iter,
-		snap:         c.snap,
-		cases:        c.prop.TargetCases,
-		family:       c.fam,
-		stepInstr:    c.stepInstr,
-		repair:       c.attempt,
-		brokenSource: c.brokenSrc,
-		errorWindow:  errWin,
-		diagnostic:   c.diagTrace,
-	})
-	repaired, rerr := r.cfg.Proposer.Propose(ctx, rReq)
-	r.recordLLMCallCounts(repaired, rerr, false)
-	r.recordPromptTokens(repaired)
-	if rerr != nil {
-		r.mu.Lock()
-		if isParseFailureError(rerr) {
-			r.sum.Telemetry.ParseFailures++
-		}
-		r.mu.Unlock()
-		c.outcome.err = r.noteLLMResult(ctx, rerr)
-		r.recordFailureDigest("repair proposer error: " + rerr.Error())
-		c.outcome.summary = "repair error"
-		return false
-	}
-	r.llmFailures = 0
-	if r.execSession != nil {
-		r.execSession.CommitPrepared(rTurn, CompactAssistantJSON(repaired))
-	}
-	c.autofixCount += repaired.AutofixCount
-	c.prop = repaired
-	return true
-}
-
-// materialize applies the proposed edits to the parent.
 func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 	src, autoRepCnt, merr := materializeProposal(c.snap.parentSource, c.brokenSrc, c.prop)
 	if autoRepCnt > 0 {
@@ -266,13 +122,10 @@ func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 	return attemptProceed
 }
 
-// sameCode compares two sources. Real kernels are compared without comments; with SkipT0 the
-// comments count, because synthetic adapters are configured through them.
 func (r *optimizeRun) sameCode(a, b string) bool {
 	return a == b || (!r.cfg.SkipT0 && CanonicalCodeHash(a) == CanonicalCodeHash(b))
 }
 
-// checkEditRules rejects sources that break an edit policy, before any compile or GPU time.
 func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 	if gErr := checkSearchPatchGuard(c.snap.parentSource, c.src, c.prop, r.cfg); gErr != "" {
 		r.mu.Lock()
@@ -293,7 +146,6 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 			return attemptRepair
 		}
 	}
-	// Deterministic evolve-block / locked-region / entry-signature guard (0 ms, pre-compile).
 	if lvs := patch.ValidateLockedRegions(c.snap.parentSource, c.src, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures}); len(lvs) > 0 {
 		r.mu.Lock()
 		r.sum.Telemetry.LockRejects++
@@ -308,8 +160,6 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 		c.outcome.summary = "lock reject: " + lvs[0].Rule
 		return attemptRepair
 	}
-	// Deterministic anti-trivial diff gate (comment/whitespace/rename no-op). A pure sweep leaves the
-	// source unchanged on purpose.
 	if !c.sweepOnly && !r.cfg.SkipT0 && !r.cfg.DisableAntiTrivialGate {
 		if tr := CheckTrivialDiff(c.snap.parentSource, c.src); tr.Trivial {
 			r.mu.Lock()
@@ -327,17 +177,13 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 	return attemptProceed
 }
 
-// checkNovelty skips sources that were already evaluated or are near copies of one.
 func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
-	if c.submitted { // evalScore has asked the ledger, which knows the results that count
+	if c.submitted {
 		return attemptProceed
 	}
 	if c.sweepOnly {
 		return r.checkSweepNovelty(c)
 	}
-	// Check duplicate sources on BOTH initial and repair turns.
-	// Use comment-stripping CanonicalCodeHash when T0 lint is active (real kernel mode);
-	// when SkipT0 is set, fall back to exact arch.Seen so comment-configured synthetic adapters still work.
 	canonHash := CanonicalCodeHash(c.src)
 	r.mu.Lock()
 	dup := r.arch.Seen(c.src) || (!r.cfg.SkipT0 && r.seenCanonical[canonHash])
@@ -376,7 +222,6 @@ func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
 	return attemptProceed
 }
 
-// checkSweepNovelty skips a parameter sweep that already ran on the same parent.
 func (r *optimizeRun) checkSweepNovelty(c *candidateEval) attemptResult {
 	space, _ := json.Marshal(c.prop.TuneSpace)
 	key := hashContent(c.src) + string(space)

@@ -2,21 +2,21 @@
 
 ## 目标与部署场景
 - 面向国产卡 C600/MACA 与 CUDA/ROCm 的 DeepSeek FlashMLA / DSA 算子自治优化底座。
-- 真实研发环境为内网隔离容器（无 Docker），经 LiteLLM 接入极慢弱模型（GLM-5.3 medium + DeepSeek-Flash v4.1 high）；外网强模型仅通过 `karsi-relay` 脱敏中继协作。
+- 研发环境支持内网无 Docker 隔离容器与真机评测；由外部编码代理（Claude Code / Codex / Antigravity）编写内核，统一控制面负责选题、评测漏斗、ABBA 计时、防篡改封存账本与经验飞轮。
 
 ## 技术基线与分层
-- 架构：Go 控制面（`CGO_ENABLED=0`，允许纯 Go `modernc.org/sqlite`）+ Rust 确定性验证核（`crates/karsi-core`）。控制面保持零 Python。
+- 架构：单一 Go 控制面二进制 `bin/kernel-agent-rsi`（`CGO_ENABLED=0`，允许纯 Go `modernc.org/sqlite`）+ Rust 确定性验证核 `karsi-verify`（`crates/karsi-core`）。控制面保持零 Python，运行时状态默认收拢在 `.karsi/`（`KARSI_ROOT`）。
 - 机器可读架构契约见 `docs/arch-contract.json`，说明见 `docs/architecture.md`。严格遵循 L0→L4 下三角依赖：
   - `L0`：`verify`, `patch`, `codeslice`, `kb`, `proc`, `store`, `memory`, `probe`
   - `L1`：`adapter`, `runner`, `profiler`, `funnel`, `brief`, `tools`, `evo`, `campaign`, `datarsi`, `rsi`, `harness`, `queue`
-  - `L2`：`gateway`（唯一出站 LLM HTTP 出口）, `scheduler`（统一 GPU/Profile/LLM 准入与预检）
-  - `L3`：`orchestrate`, `search`, `relay`, `mcp`, `bench`
-  - `L4`：`cmd/kernel-agent-rsi`, `cmd/karsi-ctl`, `cmd/karsi-relay`, `cmd/karsi-rsi`
+  - `L2`：`gateway`（唯一出站 LLM HTTP 出口与凭证代填网关）, `scheduler`（统一跨进程 POSIX `flock` GPU/Profile 槽位锁、探针预检与作业收据）
+  - `L3`：`search`（`CampaignService` 与确定性评测/进化引擎）, `mcp`, `bench`
+  - `L4`：`cmd/kernel-agent-rsi`
 - 六大规范面：子进程隔离→`internal/proc`，存储→`internal/store`，探针→`internal/probe`，工具→`internal/tools`，LLM 网关→`internal/gateway`，资源调度→`internal/scheduler`。禁止在其他包另起平行栈、直发 LLM HTTP 或直调 SMI/读 `/proc`。
 
 ## 真边界与架构门禁
 - 新增功能或宣称完成前，必须通过：`make test`（含 `-timeout 120s`）、`make test-race`、`make check`（含 `arch_lint.sh` A1–A8 与 `real_boundary_audit.sh` C1–C11 及其 `--selftest`、`go vet`、原生 `leak-check` 0 命中、`demo`）。
-- 契约守卫：CLI `usage()`、MCP `tools/list` 与根目录限制、`optimize --config` 零值/覆写、单一 `buildTurn` 请求构造、`RunOptimize` 真门禁覆盖、冻结包（`internal/orchestrate`、`internal/relay`）导入隔离、SQLite 表读写闭环、`internal/*` 零孤儿导出、聚焦 MCP `<hint>` 工具可达及 `DefaultEnforcers()` 路径有效性均由脚本或测试强校验，禁止绕过。
+- 契约守卫：CLI `usage()`、MCP `tools/list` 与根目录限制、`LoadOptimizeConfigFile` 零值/覆写、跨进程 `scheduler` `flock`、SQLite 表读写闭环、`internal/*` 零孤儿导出、聚焦 MCP `<hint>` 工具可达及 `DefaultEnforcers()` 路径有效性均由脚本或测试强校验，禁止绕过。
 - 禁止把 mock 测试全绿、合成适配器或“改常数”测试脚本冒充真实 GPU 闭环；示例文件必须存在且自过 T0 `karsi-verify lint`，核心校验 API 与 `internal/` 包不得 0 生产调用方。
 - 遇到不确定的优化重点或硬件行为时，先读 `docs/campaign-lessons-flash-c600.md`、`scratch/2026-12-22-review/report.md` 与揭榜挂帅 / `UQ-agent` 原始记录，禁止盲猜。
 

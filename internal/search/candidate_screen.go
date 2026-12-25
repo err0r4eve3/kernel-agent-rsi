@@ -430,9 +430,7 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 				evidence += "\nbottleneck_alignment: " + tr.Detail
 			}
 		}
-		r.mu.Lock()
-		r.feedback.push(feedbackResult, evidence)
-		r.mu.Unlock()
+		_ = evidence
 	}
 }
 

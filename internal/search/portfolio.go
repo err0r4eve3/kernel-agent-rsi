@@ -1,8 +1,6 @@
 package search
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -12,26 +10,8 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
-
-func runCmdPGID(ctx context.Context, argv []string, stdinData []byte) ([]byte, error) {
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: argv,
-		Stdin:   stdinData,
-		// The proposer command calls the LLM itself, so it needs the API key.
-		InheritSecrets: true,
-		GuardOrphans:   true,
-	})
-	if err != nil && res.ExitCode == ExitUnusableReply {
-		err = fmt.Errorf("%w: %w", ErrUnusableReply, err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("proposer failed: %w (stderr=%s)", err, string(res.Stderr))
-	}
-	return bytes.TrimSpace(res.Stdout), nil
-}
 
 // PortfolioSummary measures per-case specialist portfolio gains vs baseline and best single kernel.
 type PortfolioSummary struct {
@@ -165,7 +145,7 @@ type Bandit struct {
 	ShortBudget    bool                    `json:"short_budget,omitempty"`
 }
 
-func (b *Bandit) SetHardwareSaturation(iou, mfu, threshold float64) {
+func (b *Bandit) setHardwareSaturation(iou, mfu, threshold float64) {
 	if b == nil {
 		return
 	}
@@ -209,17 +189,6 @@ func NewBandit() *Bandit {
 		Stats:          make(map[string]*FamilyStats),
 		AttemptedMixed: make(map[string]bool),
 	}
-}
-
-// MarkMixedAttempted records a mixed-effects episode as already scheduled so the bandit never loops on it.
-func (b *Bandit) MarkMixedAttempted(episodeID string) {
-	if episodeID == "" {
-		return
-	}
-	if b.AttemptedMixed == nil {
-		b.AttemptedMixed = make(map[string]bool)
-	}
-	b.AttemptedMixed[episodeID] = true
 }
 
 func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
@@ -516,96 +485,6 @@ type DispatchArtifact struct {
 	VariantIDs   []string                 `json:"variant_ids"`
 	FeatureNames []string                 `json:"feature_names"`
 	HeaderCode   string                   `json:"header_code"`
-}
-
-// SynthesizeDispatchRouter builds the (cases x elite_variants) latency matrix from verified archive
-// specialists and calls Rust `route_fit` to synthesize a minimal-probe shape dispatcher.
-func SynthesizeDispatchRouter(
-	verifier *verify.Client,
-	arch *Archive,
-	cases []int,
-	caseFeatures [][]float64,
-	baselineUs map[int]float64,
-	budget int,
-	strategy string,
-) (DispatchArtifact, error) {
-	if verifier == nil {
-		return DispatchArtifact{}, fmt.Errorf("verifier client is required")
-	}
-	if len(cases) == 0 || len(caseFeatures) != len(cases) {
-		return DispatchArtifact{}, fmt.Errorf("cases (%d) and caseFeatures (%d) must be nonempty and equal length", len(cases), len(caseFeatures))
-	}
-	// Collect unique specialist candidates + root baseline.
-	seen := map[string]bool{}
-	var variants []*Candidate
-	addCand := func(c *Candidate) {
-		if c == nil || seen[c.ID] {
-			return
-		}
-		seen[c.ID] = true
-		variants = append(variants, c)
-	}
-	if root, ok := arch.byID["root"]; ok {
-		addCand(root)
-	}
-	for _, c := range cases {
-		if sp, ok := arch.PerCaseBest[c]; ok {
-			addCand(sp)
-		}
-	}
-	if len(variants) == 0 {
-		return DispatchArtifact{}, fmt.Errorf("no valid variants in archive for router synthesis")
-	}
-	variantIDs := make([]string, len(variants))
-	for i, v := range variants {
-		variantIDs[i] = v.ID
-	}
-
-	latencies := make([][]float64, len(cases))
-	for i, cid := range cases {
-		row := make([]float64, len(variants))
-		base := baselineUs[cid]
-		if base <= 0 {
-			base = 1.0
-		}
-		for a, v := range variants {
-			l, ok := v.CaseLatenciesUs[cid]
-			switch verdict, judged := v.CaseVerdicts[cid]; {
-			case !ok || l <= 0:
-				row[a] = base
-			case judged && verdict != "GAIN" && verdict != "CONTROL_ONLY":
-				row[a] = math.Max(l, base) // no verified gain here, so it must not beat the control
-			default:
-				row[a] = l
-			}
-		}
-		latencies[i] = row
-	}
-	if budget < len(variants) {
-		budget = len(variants)
-	}
-	if budget < len(variants)*len(cases) && len(cases) <= 12 {
-		budget = len(variants) * len(cases)
-	}
-	if strategy == "" {
-		strategy = "interpolate"
-	}
-	rrep, err := verifier.FitRouterReport(caseFeatures, latencies, budget, 0, strategy)
-	if err != nil {
-		return DispatchArtifact{}, err
-	}
-	dim := len(caseFeatures[0])
-	fnames := make([]string, dim)
-	for i := 0; i < dim; i++ {
-		fnames[i] = fmt.Sprintf("f%d", i)
-	}
-	header := RenderDispatchHeader(rrep, fnames, variantIDs)
-	return DispatchArtifact{
-		Router:       rrep,
-		VariantIDs:   variantIDs,
-		FeatureNames: fnames,
-		HeaderCode:   header,
-	}, nil
 }
 
 func sanitizeHeaderComment(s string) string {

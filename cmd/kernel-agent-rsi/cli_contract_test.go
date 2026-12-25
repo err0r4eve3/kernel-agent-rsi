@@ -35,7 +35,10 @@ var cliSubcmdSpecs = []subcmdSpec{
 	{TopCmd: "hw", File: "cmd_hw.go", Funcs: []string{"cmdHW"}},
 	{TopCmd: "bench", File: "cmd_bench.go", Funcs: []string{"cmdBench"}},
 	{TopCmd: "queue", File: "cmd_queue_rsi.go", Funcs: []string{"cmdQueue"}},
-	{TopCmd: "rsi", File: "cmd_queue_rsi.go", Funcs: []string{"cmdRSI"}},
+	{TopCmd: "rsi", File: "cmd_rsi.go", Funcs: []string{"cmdRSI"}},
+	{TopCmd: "review", File: "cmd_ctl.go", Funcs: []string{"cmdReview"}},
+	{TopCmd: "harness", File: "cmd_ctl.go", Funcs: []string{"cmdHarness"}},
+	{TopCmd: "gateway", File: "cmd_ctl.go", Funcs: []string{"cmdGateway"}},
 	{TopCmd: "campaign", File: "cmd_campaign.go", Funcs: []string{"cmdCampaign"}},
 	{TopCmd: "kb", File: "cmd_tools.go", Funcs: []string{"cmdKB"}},
 }
@@ -187,7 +190,11 @@ func auditCLIUsage(files map[string]*ast.File) []cliUsageIssue {
 		return []cliUsageIssue{{Where: "main.go", Missing: "file"}}
 	}
 	usageText := extractFuncUsageStrings(findFunc(mainFile, "usage"))
-	for _, cmd := range extractDispatchNames(findFunc(mainFile, "main"), "cmd") {
+	entryFn := findFunc(mainFile, "dispatch")
+	if entryFn == nil {
+		entryFn = findFunc(mainFile, "main")
+	}
+	for _, cmd := range extractDispatchNames(entryFn, "cmd") {
 		if cmd == "-h" || cmd == "--help" || cmd == "help" {
 			continue
 		}

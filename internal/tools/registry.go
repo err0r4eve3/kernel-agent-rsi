@@ -138,9 +138,9 @@ func (r *Registry) Has(name string) bool {
 	return ok
 }
 
-// OpenAITools exports tools in OpenAI chat-completions `tools` format.
+// openAITools exports tools in OpenAI chat-completions `tools` format.
 // If names is empty, exports all registered tools in registration order.
-func (r *Registry) OpenAITools(names ...string) []map[string]any {
+func (r *Registry) openAITools(names ...string) []map[string]any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	selected := names

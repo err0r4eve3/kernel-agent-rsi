@@ -94,7 +94,7 @@ func cmdProfile(args []string) error {
 
 func cmdBrief(args []string) error {
 	fs := flag.NewFlagSet("brief", flag.ExitOnError)
-	memRoot := fs.String("memory-root", ".karsi-memory", "memory store root")
+	memRoot := fs.String("memory-root", store.MemoryDir(""), "memory store root")
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	profileSummary := fs.String("profile-summary", "", "latest profiler bottleneck summary")
 	query := fs.String("query", "", "search query for provenance memory/KB")
@@ -216,9 +216,37 @@ func cmdProbe(args []string) error {
 	gpuBackend := fs.String("gpu", "noop", "GPU probe backend: noop|mock|nvidia-smi|rocm-smi|mx-smi")
 	device := fs.Int("device", 0, "GPU device index")
 	maxUtil := fs.Int("max-util-pct", 0, "optional max GPU utilization threshold (0 disables)")
-	dbPath := fs.String("db", "", "optional SQLite DB path to persist probe_events")
+	dbPath := fs.String("db", "", "optional SQLite DB path to persist or query probe_events and scheduler_jobs")
+	listEvents := fs.Bool("list-events", false, "list recent persisted probe_events from SQLite")
+	listJobs := fs.Bool("list-jobs", false, "list recent persisted scheduler_jobs from SQLite")
+	campaignID := fs.String("campaign", "", "optional campaign ID filter for --list-jobs")
+	limit := fs.Int("limit", 20, "max rows returned for --list-events / --list-jobs")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *listEvents || *listJobs {
+		db, err := openStoreDB(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		ctx := context.Background()
+		out := map[string]any{}
+		if *listEvents {
+			evs, err := db.ListProbeEvents(ctx, "", *limit)
+			if err != nil {
+				return err
+			}
+			out["probe_events"] = evs
+		}
+		if *listJobs {
+			jobs, err := db.ListSchedulerJobs(ctx, *campaignID, *limit)
+			if err != nil {
+				return err
+			}
+			out["scheduler_jobs"] = jobs
+		}
+		return printJSON(out)
 	}
 
 	reg := probe.NewRegistry()

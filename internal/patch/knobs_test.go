@@ -79,7 +79,7 @@ func TestAutoRepairEditsFenceAndIndent(t *testing.T) {
 
 func TestAutoRepairJSONText(t *testing.T) {
 	raw := "\uFEFF{“a”: 1, “b”: [2, 3,],}"
-	got := AutoRepairJSONText(raw)
+	got := autoRepairJSONText(raw)
 	want := `{"a": 1, "b": [2, 3]}`
 	if got != want {
 		t.Fatalf("got=%q want=%q", got, want)

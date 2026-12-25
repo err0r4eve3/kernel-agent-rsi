@@ -19,8 +19,8 @@ var secretPatterns = []string{
 
 var markedSecrets sync.Map
 
-// MarkSecretEnv registers an extra variable name that children must not inherit by default.
-func MarkSecretEnv(name string) {
+// markSecretEnv registers an extra variable name that children must not inherit by default.
+func markSecretEnv(name string) {
 	if name != "" {
 		markedSecrets.Store(name, true)
 	}

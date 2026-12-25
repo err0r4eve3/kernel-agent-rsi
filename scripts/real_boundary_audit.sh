@@ -246,7 +246,7 @@ run_audit() {
       c11_bad=$((c11_bad + 1))
     fi
   fi
-  for tf in "$root"/cmd/karsi-rsi/*.go "$root/internal/harness/flywheel.go"; do
+  for tf in "$root"/cmd/*/*.go "$root/internal/harness/flywheel.go"; do
     [ -f "$tf" ] || continue
     case "$tf" in *_test.go) continue ;; esac
     if grep -vE '^[[:space:]]*//' "$tf" | grep -qF "Optimize GPU kernel with strict oracle checks."; then

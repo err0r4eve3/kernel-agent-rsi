@@ -112,12 +112,10 @@ if [ -z "$VERIFY_BIN" ]; then
   VERIFY_BIN="$REPO_ROOT/target/release/karsi-verify"
 fi
 
-for b in kernel-agent-rsi karsi-ctl karsi-relay karsi-rsi; do
-  if [ ! -f "$BIN_DIR/$b" ]; then
-    echo "error: missing Go binary $BIN_DIR/$b (run make build first)" >&2
-    exit 1
-  fi
-done
+if [ ! -f "$BIN_DIR/kernel-agent-rsi" ]; then
+  echo "error: missing Go binary $BIN_DIR/kernel-agent-rsi (run make build first)" >&2
+  exit 1
+fi
 if [ ! -f "$VERIFY_BIN" ]; then
   echo "error: missing Rust binary $VERIFY_BIN (run cargo build --release --bin karsi-verify)" >&2
   exit 1
@@ -130,10 +128,8 @@ trap 'rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/$BUNDLE_NAME"
 mkdir -p "$STAGE/bin"
 
-for b in kernel-agent-rsi karsi-ctl karsi-relay karsi-rsi; do
-  cp "$BIN_DIR/$b" "$STAGE/bin/$b"
-  chmod +x "$STAGE/bin/$b"
-done
+cp "$BIN_DIR/kernel-agent-rsi" "$STAGE/bin/kernel-agent-rsi"
+chmod +x "$STAGE/bin/kernel-agent-rsi"
 cp "$VERIFY_BIN" "$STAGE/bin/karsi-verify"
 chmod +x "$STAGE/bin/karsi-verify"
 
@@ -158,14 +154,14 @@ BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 KB_COUNT=0
 KB_JSON=""
-for f in "$STAGE"/kb/*.md "$STAGE"/kb/*.json; do
+for f in $(find "$STAGE/kb" -type f \( -name '*.md' -o -name '*.json' \) ! -name 'index.json' | LC_ALL=C sort); do
   [ -f "$f" ] || continue
-  base=$(basename "$f")
+  rel=${f#"$STAGE/kb/"}
   KB_COUNT=$((KB_COUNT + 1))
   if [ -n "$KB_JSON" ]; then
     KB_JSON="${KB_JSON}, "
   fi
-  KB_JSON="${KB_JSON}\"${base}\""
+  KB_JSON="${KB_JSON}\"${rel}\""
 done
 
 HW_COUNT=0
@@ -181,7 +177,7 @@ cat > "$STAGE/MANIFEST.json" <<EOF
   "target": "$TARGET",
   "git_commit": "$GIT_COMMIT",
   "built_at": "$BUILT_AT",
-  "binaries": ["kernel-agent-rsi", "karsi-verify", "karsi-ctl", "karsi-relay", "karsi-rsi"],
+  "binaries": ["kernel-agent-rsi", "karsi-verify"],
   "kb_cards_count": $KB_COUNT,
   "kb_cards": [$KB_JSON],
   "hardware_profiles_count": $HW_COUNT,
@@ -290,8 +286,8 @@ EOF_TOML
     HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$KB_BIN" selftest >/dev/null
     list_out=$(HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$KB_BIN" kb list)
     card_count=$(printf '%s\n' "$list_out" | grep -c '"id":' || true)
-    if [ "$card_count" -lt "$KB_COUNT" ]; then
-      echo "error: expected at least $KB_COUNT KB cards, got $card_count" >&2
+    if [ "$card_count" -ne "$KB_COUNT" ]; then
+      echo "error: expected exact $KB_COUNT KB cards, got $card_count" >&2
       exit 1
     fi
     hw_out=$(HOME="$VERIFY_HOME" env -u KARSI_KB_DIR -u KARSI_HARDWARE_DIR -u KARSI_VERIFY_BIN "$KB_BIN" hw list --memory-root "$VERIFY_DIR/empty-cwd/.mem")

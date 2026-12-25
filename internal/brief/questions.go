@@ -11,10 +11,10 @@ type QuestionContext struct {
 	HasAnomalySpeedup     bool
 }
 
-// SelectDiagnosticQuestion returns one short hypothesis-driving question (10-35 tokens)
+// selectDiagnosticQuestion returns one short hypothesis-driving question (10-35 tokens)
 // when a known stagnation or verification trigger fires, or "" otherwise.
 // Never place the output in StaticPrefix so KV prefix cache hits stay intact.
-func SelectDiagnosticQuestion(ctx QuestionContext) string {
+func selectDiagnosticQuestion(ctx QuestionContext) string {
 	switch {
 	case ctx.HasAnomalySpeedup:
 		return "Is the win I just measured larger than the noise of this GPU at this moment, and does it hold on the other regimes?"

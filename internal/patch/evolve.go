@@ -139,8 +139,8 @@ func mergeRanges(ranges []lineRange, totalLines int) []lineRange {
 	return merged
 }
 
-// ExtractErrorWindow returns 1-indexed line-numbered source hunks around errorLines (capped at 80 lines).
-func ExtractErrorWindow(source string, errorLines []int, radius int) string {
+// extractErrorWindow returns 1-indexed line-numbered source hunks around errorLines (capped at 80 lines).
+func extractErrorWindow(source string, errorLines []int, radius int) string {
 	if source == "" || len(errorLines) == 0 {
 		return ""
 	}
@@ -177,9 +177,9 @@ func ExtractErrorWindow(source string, errorLines []int, radius int) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// FormatFocusedSource returns source verbatim when under maxBytes, or a compact outline + focused
+// formatFocusedSource returns source verbatim when under maxBytes, or a compact outline + focused
 // line-numbered windows strictly bounded by maxBytes.
-func FormatFocusedSource(source string, maxBytes int, focusLines []int) string {
+func formatFocusedSource(source string, maxBytes int, focusLines []int) string {
 	if maxBytes <= 0 || len(source) <= maxBytes {
 		return source
 	}
@@ -349,10 +349,10 @@ func hunksOverlap(a, b lineHunk) bool {
 	return a.start < bEnd && b.start < aEnd
 }
 
-// RecombineDiffs performs deterministic zero-LLM-turn orthogonal crossover (`candA ⊕ candB`)
+// recombineDiffs performs deterministic zero-LLM-turn orthogonal crossover (`candA ⊕ candB`)
 // over a common base source. Fails closed if either diff is empty, any hunks overlap,
 // the merged text equals either parent, or delimiter balance breaks.
-func RecombineDiffs(base, candA, candB string) (string, bool, string) {
+func recombineDiffs(base, candA, candB string) (string, bool, string) {
 	baseLines := strings.Split(base, "\n")
 	aLines := strings.Split(candA, "\n")
 	bLines := strings.Split(candB, "\n")

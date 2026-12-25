@@ -90,7 +90,7 @@ func (t *SessionTracker) Record(res LintPatchResult, edits []patch.EditOp, overr
 }
 
 // Snapshot returns a copy of the tracker state.
-func (t *SessionTracker) Snapshot() (calls int, passed bool, last LintPatchResult, edits []patch.EditOp, ovr map[string]string) {
+func (t *SessionTracker) snapshot() (calls int, passed bool, last LintPatchResult, edits []patch.EditOp, ovr map[string]string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	edits = append([]patch.EditOp{}, t.LastEdits...)

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -59,13 +60,29 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|router-select|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|headroom|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|router-select|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
 	o := &benchOptions{}
 	defineBenchFlags(fs, o)
 	_ = fs.Parse(args[1:])
+
+	if sub == "headroom" {
+		b, err := os.ReadFile(o.file)
+		if err != nil {
+			return err
+		}
+		var regimes []campaign.RegimeInput
+		if err := json.Unmarshal(b, &regimes); err != nil {
+			return err
+		}
+		rep, err := campaign.ComputeHeadroom(regimes, nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	}
 
 	c, err := verify.NewClient("")
 	if err != nil {

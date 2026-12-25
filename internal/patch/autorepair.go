@@ -129,9 +129,9 @@ func AutoRepairEdits(source string, edits []EditOp) ([]EditOp, []string) {
 	return out, notes
 }
 
-// AutoRepairJSONText strips UTF-8 BOM, converts curly quotes to ASCII double quotes,
+// autoRepairJSONText strips UTF-8 BOM, converts curly quotes to ASCII double quotes,
 // and removes trailing commas before closing braces/brackets.
-func AutoRepairJSONText(raw string) string {
+func autoRepairJSONText(raw string) string {
 	s := strings.TrimPrefix(raw, "\uFEFF")
 	s = strings.ReplaceAll(s, "“", `"`)
 	s = strings.ReplaceAll(s, "”", `"`)

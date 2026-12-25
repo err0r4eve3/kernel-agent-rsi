@@ -3,12 +3,164 @@ package search
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+// ProposalResponse represents one candidate kernel submission or surgical edit payload.
+type ProposalResponse struct {
+	CandidateSource string             `json:"candidate_source,omitempty"`
+	Edits           []patch.EditOp     `json:"edits,omitempty"`
+	HashlineEdits   []patch.HashlineOp `json:"hashline_edits,omitempty"`
+	ParamOverrides  map[string]string  `json:"param_overrides,omitempty"`
+	TuneSpace       *TuneSpace         `json:"tune_space,omitempty"`
+	Family          string             `json:"family,omitempty"`
+	Hypothesis      string             `json:"hypothesis,omitempty"`
+	TargetCases     []int              `json:"target_cases,omitempty"`
+	EvidenceRefs    []string           `json:"evidence_refs,omitempty"`
+	FeatureX        int                `json:"feature_x,omitempty"`
+	FeatureY        int                `json:"feature_y,omitempty"`
+	CostUSD         float64            `json:"cost_usd,omitempty"`
+	InputTokens     int                `json:"input_tokens,omitempty"`
+	OutputTokens    int                `json:"output_tokens,omitempty"`
+	ReasoningTokens int                `json:"reasoning_tokens,omitempty"`
+	TotalMs         int64              `json:"total_ms,omitempty"`
+	Batch           []ProposalResponse `json:"batch,omitempty"`
+	AutofixCount    int                `json:"autofix_count,omitempty"`
+	precheckedDraft bool
+}
+
+type loopSnapshot struct {
+	iter         int
+	parentID     string
+	parentSource string
+	rec          ActionRecommendation
+	stagedID     string
+}
+
+// buildSnapshotLocked picks the next parent and optimization family recommendation from the archive and bandit.
+func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
+	var mixed []memory.MixedEffectHit
+	if r.cfg.MemoryStore != nil {
+		if m, err := r.cfg.MemoryStore.FindMixedEffects(); err == nil {
+			mixed = m
+		}
+	}
+	recommend := func(closed *memory.ClosedIndexReport) ActionRecommendation {
+		return r.bandit.RecommendNext(r.arch, r.cfg.Cases, closed, mixed, r.headroomUs, r.cfg.AvailableFamilies)
+	}
+	rec := recommend(nil)
+	parentID := rec.ParentID
+	var parentNode *Candidate
+	stagedID := ""
+	if staged := r.arch.PeekActiveStaged(); staged != nil {
+		parentNode = staged
+		stagedID = staged.ID
+	} else if esc := r.lh.SelectEscapeParent(r.arch); esc != nil {
+		parentNode = esc
+	} else {
+		parentNode = r.arch.byID[parentID]
+		if parentNode == nil {
+			parentNode = r.arch.SelectParent(iter)
+		}
+	}
+	parentBytes := r.ctrlRaw
+	parentID = "root"
+	if parentNode != nil && parentNode.ID != "root" {
+		if b, rerr := os.ReadFile(parentNode.SourcePath); rerr == nil {
+			parentBytes = b
+			parentID = parentNode.ID
+		}
+	}
+	if r.cfg.MemoryStore != nil {
+		if closed, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{
+			ClosedOnly: true, ParentSHA256: hashContent(string(parentBytes)),
+		}); err == nil {
+			rec = recommend(&closed)
+		}
+	}
+	return loopSnapshot{
+		iter:         iter,
+		parentID:     parentID,
+		parentSource: string(parentBytes),
+		rec:          rec,
+		stagedID:     stagedID,
+	}
+}
+
+func (r *optimizeRun) compressDiag(rawTrace string) (string, []int) {
+	if r.cfg.Verifier == nil || rawTrace == "" {
+		return rawTrace, nil
+	}
+	if diag, derr := r.cfg.Verifier.ParseCompilerDiag(rawTrace, 8); derr == nil && diag.CompressedDigest != "" && len(diag.Errors) > 0 {
+		var lines []int
+		for _, e := range diag.Errors {
+			if e.Line > 0 {
+				lines = append(lines, e.Line)
+			}
+		}
+		return diag.CompressedDigest, lines
+	}
+	return clipMiddle(rawTrace, 2000), nil
+}
+
+func (r *optimizeRun) recordFailureDigest(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	msg = clipMiddle(msg, 600)
+	r.failureDigests = append([]string{msg}, r.failureDigests...)
+	if len(r.failureDigests) > 5 {
+		r.failureDigests = r.failureDigests[:5]
+	}
+}
+
+func stripSourceComments(src string) string {
+	return patch.StripSourceComments(src)
+}
+
+func hasRealDeviceKernel(src string) bool {
+	code := stripSourceComments(src)
+	return strings.Contains(code, "@triton.jit") ||
+		strings.Contains(code, "@triton.autotune") ||
+		strings.Contains(code, "__global__") ||
+		strings.Contains(code, "@T.prim_func")
+}
+
+func isPurePyTorchControl(ext, src string) bool {
+	if !strings.EqualFold(ext, ".py") {
+		return false
+	}
+	code := stripSourceComments(src)
+	if !strings.Contains(code, "import torch") && !strings.Contains(code, "from torch") {
+		return false
+	}
+	return !hasRealDeviceKernel(src)
+}
+
+// CanonicalCodeHash delegates to L0 patch.CanonicalCodeHash.
+func CanonicalCodeHash(src string) string {
+	return patch.CanonicalCodeHash(src)
+}
+
+func trimMax(s string, maxChars int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + "..."
+}
+
+func repairBases(parent, broken string) []string {
+	if broken != "" && broken != parent {
+		return []string{broken, parent}
+	}
+	return []string{parent}
+}
 
 func extractCaseMetrics(verdicts []verify.VerdictResult) (lats map[int]float64, vmap map[int]string, base map[int]float64) {
 	lats = make(map[int]float64)
@@ -122,6 +274,7 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 	}
 	return "", 0, firstErr
 }
+
 func parseLineFromErr(msg string) []int {
 	var ln int
 	if idx := strings.Index(msg, "line "); idx >= 0 {

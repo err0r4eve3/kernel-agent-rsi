@@ -50,8 +50,8 @@ type memoryOptions struct {
 }
 
 func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
-	fs.StringVar(&o.root, "root", ".karsi-memory", "memory store root")
-	fs.StringVar(&o.dbPath, "db", ".karsi-store.db", "SQLite store path (for rewind-import)")
+	fs.StringVar(&o.root, "root", store.MemoryDir(""), "memory store root")
+	fs.StringVar(&o.dbPath, "db", store.CampaignsDBPath(""), "SQLite store path")
 	fs.StringVar(&o.campaign, "campaign", "rewind", "campaign ID (for rewind-import)")
 	fs.StringVar(&o.bottleneck, "bottleneck", "", "bottleneck tag (for rewind-import)")
 	fs.StringVar(&o.archTag, "arch", "", "architecture tag (for rewind-import)")

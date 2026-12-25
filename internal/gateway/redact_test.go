@@ -71,8 +71,8 @@ func TestGatewayURLQuerySecretNeverLeaksOnTransportFailure(t *testing.T) {
 		t.Fatalf("trace JSONL leaked URL secret: %s", string(traceRaw))
 	}
 
-	// Check NewEndpointProbe output
-	epProbe := NewEndpointProbe(client, "executor")
+	// Check newEndpointProbe output
+	epProbe := newEndpointProbe(client, "executor")
 	rep := epProbe.Check(context.Background())
 	epMetric, _ := rep.Metrics["endpoint"].(string)
 	if strings.Contains(epMetric, secret) || strings.Contains(epMetric, "?") {

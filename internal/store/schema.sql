@@ -1,39 +1,9 @@
--- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 1).
--- Distilled from TPU Agent Suite framework/hc/schema.sql (STRICT + FK + WAL),
--- MaxKernel search_graph.json, FunSearch islands/clusters, Vizier FireflyPool,
--- and Harness2 experience library (FTS5 + bm25).
-
-CREATE TABLE IF NOT EXISTS protocols (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    workload_kind TEXT NOT NULL,
-    primary_metric TEXT NOT NULL,
-    direction TEXT NOT NULL CHECK (direction IN ('minimize', 'maximize')),
-    min_replicates INTEGER NOT NULL CHECK (min_replicates >= 1),
-    min_win_pct REAL NOT NULL,
-    max_cell_regression_pct REAL,
-    noise_floor_pct REAL NOT NULL,
-    max_rounds INTEGER,
-    max_barren_rounds INTEGER,
-    target_improvement_pct REAL,
-    exec_config_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS protocol_cells (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    protocol_id INTEGER NOT NULL REFERENCES protocols(id) ON DELETE CASCADE,
-    cell_index INTEGER NOT NULL,
-    label TEXT NOT NULL,
-    weight REAL NOT NULL CHECK (weight > 0.0),
-    shape_json TEXT NOT NULL DEFAULT '{}',
-    UNIQUE (protocol_id, cell_index)
-) STRICT;
+-- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 11).
 
 CREATE TABLE IF NOT EXISTS campaigns (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    protocol_id INTEGER REFERENCES protocols(id),
+    protocol_id INTEGER,
     champion_node_id TEXT,
     state TEXT NOT NULL CHECK (state IN ('active', 'blocked', 'closed')),
     close_reason TEXT,
@@ -41,18 +11,6 @@ CREATE TABLE IF NOT EXISTS campaigns (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     closed_at TEXT
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS rounds (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-    round_number INTEGER NOT NULL CHECK (round_number >= 1),
-    champion_node_id TEXT,
-    state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
-    summary TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    closed_at TEXT,
-    UNIQUE (campaign_id, round_number)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS reviews (
@@ -144,25 +102,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS experience_fts USING fts5(
     tags
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
-    id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    campaign_id TEXT NOT NULL DEFAULT '',
-    workspace_json TEXT NOT NULL DEFAULT '{}',
-    model_json TEXT NOT NULL DEFAULT '{}',
-    gateway_name TEXT NOT NULL DEFAULT '',
-    from_node_id TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL CHECK (state IN ('suspended', 'resuming', 'running', 'suspending', 'crashed', 'completed')),
-    checkpoint_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_rounds_campaign ON rounds(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_campaign ON reviews(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_search_nodes_island ON search_nodes(campaign_id, island_id, cluster_sig);
 CREATE INDEX IF NOT EXISTS idx_search_nodes_parent ON search_nodes(campaign_id, parent_id);
-CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id);
 
 -- SCHEMA_VERSION = 2 additions (AccelOpt slow-fast pairs, KOPE experience graph edges, ACE delta playbook).
 CREATE TABLE IF NOT EXISTS slow_fast_pairs (

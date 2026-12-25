@@ -1,8 +1,8 @@
 package gateway
 
-// DefaultProposalSchema returns a compact JSON Schema compatible with OpenAI json_schema
+// defaultProposalSchema returns a compact JSON Schema compatible with OpenAI json_schema
 // and vLLM/SGLang guided_json for minimal-diff kernel optimization proposals.
-func DefaultProposalSchema() map[string]any {
+func defaultProposalSchema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": true,
@@ -48,8 +48,8 @@ func DefaultProposalSchema() map[string]any {
 	}
 }
 
-// DefaultPlanSchema returns a compact JSON Schema for Plan-Execute ExecutionPlan responses.
-func DefaultPlanSchema() map[string]any {
+// defaultPlanSchema returns a compact JSON Schema for Plan-Execute ExecutionPlan responses.
+func defaultPlanSchema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": true,

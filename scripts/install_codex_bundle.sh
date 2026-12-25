@@ -223,7 +223,7 @@ INSTALL_ROOT=$(CDPATH= cd -- "$INSTALL_ROOT" && pwd)
 mkdir -p "$BIN_DIR"
 BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
 
-for bin_name in kernel-agent-rsi karsi-verify karsi-ctl karsi-relay karsi-rsi; do
+for bin_name in kernel-agent-rsi karsi-verify; do
   src="$INSTALL_ROOT/bin/$bin_name"
   if [ -f "$src" ]; then
     chmod +x "$src"
@@ -341,7 +341,7 @@ command = "$(toml_escape "$SERVER_BIN")"
 args = [$(quoted_args "$@")]
 tool_timeout_sec = 120
 # Codex passes only HOME, PATH and the like to a server. Name here what else your toolchain needs.
-env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_CAMPAIGN_ROOT", "KARSI_HARDWARE_DIR", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
+env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_ROOT", "KARSI_CAMPAIGN_ROOT", "KARSI_HARDWARE_DIR", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
 
 [mcp_servers.kernel-agent-rsi.env]
 KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"

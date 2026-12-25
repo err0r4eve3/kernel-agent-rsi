@@ -8,35 +8,9 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
-
-// headerFlags collects repeatable "Name: value" HTTP header flags.
-type headerFlags struct {
-	m map[string]string
-}
-
-func (h *headerFlags) String() string {
-	if h == nil || len(h.m) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(h.m))
-	for k := range h.m {
-		keys = append(keys, k)
-	}
-	return strings.Join(keys, ",") // header values are never printed
-}
-
-func (h *headerFlags) Set(v string) error {
-	parts := strings.SplitN(v, ":", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
-		return fmt.Errorf("invalid header %q (want 'Name: value')", v)
-	}
-	if h.m == nil {
-		h.m = map[string]string{}
-	}
-	h.m[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
-	return nil
-}
 
 type stringListFlag []string
 
@@ -44,6 +18,53 @@ func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
 func (f *stringListFlag) Set(v string) error {
 	*f = append(*f, v)
 	return nil
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func openStoreDB(path string) (*store.DB, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = store.CampaignsDBPath("")
+	}
+	return store.Open(p)
+}
+
+func isDisabledPath(v string) bool {
+	s := strings.ToLower(strings.TrimSpace(v))
+	return s == "none" || s == "off" || s == "false" || s == "disabled"
+}
+
+func loadOptimizeKB(kbDir string) *kb.Store {
+	var kbs *kb.Store
+	if resolvedKB := kb.DiscoverDir(kbDir); resolvedKB != "" {
+		if _, serr := os.Stat(resolvedKB); serr == nil {
+			kbs, _ = kb.Load(resolvedKB)
+		}
+	}
+	return kbs
+}
+
+func expandProfileCmdVars(cmd []string, specDir, configDir string) []string {
+	out := make([]string, len(cmd))
+	for i, a := range cmd {
+		if specDir != "" {
+			a = strings.ReplaceAll(a, "{spec_dir}", specDir)
+		}
+		if configDir != "" {
+			a = strings.ReplaceAll(a, "{config_dir}", configDir)
+		}
+		out[i] = a
+	}
+	return out
 }
 
 func parseCaseList(raw string) ([]int, error) {

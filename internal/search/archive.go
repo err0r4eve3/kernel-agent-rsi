@@ -607,15 +607,6 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 	}
 }
 
-// GridSize returns total occupied niche cells across all islands.
-func (a *Archive) GridSize() int {
-	total := 0
-	for _, g := range a.islands {
-		total += len(g)
-	}
-	return total
-}
-
 // StageCandidate marks an evaluated candidate as a non-monotonic refactor staging state
 // that remains eligible as parent for ttl subsequent steps even without immediate speedup.
 func (a *Archive) StageCandidate(id string, ttl int, reason string, resourceImproved bool) bool {
@@ -643,23 +634,6 @@ func (a *Archive) PeekActiveStaged() *Candidate {
 		}
 	}
 	return nil
-}
-
-// ReleaseStaged gives back one staging turn that was reserved but never evaluated.
-func (a *Archive) ReleaseStaged(id string) {
-	if c := a.byID[id]; c != nil && c.Staged && c.StagingRemaining < c.StagingTTL {
-		c.StagingRemaining++
-	}
-}
-
-// PopActiveStaged returns the most recent active staged candidate and decrements its remaining TTL.
-func (a *Archive) PopActiveStaged() *Candidate {
-	c := a.PeekActiveStaged()
-	if c == nil {
-		return nil
-	}
-	c.StagingRemaining--
-	return c
 }
 
 // PromoteStagedParent clears remaining staging TTL on parentID when a child achieves positive gain.

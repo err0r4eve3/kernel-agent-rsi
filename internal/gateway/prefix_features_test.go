@@ -59,19 +59,19 @@ func TestCacheSaltStructuralTagStripAndWarmPrefix(t *testing.T) {
 	mu.Lock()
 	bodies = nil
 	mu.Unlock()
-	if err := cl.WarmPrefix(context.Background(), "worker", []Message{{Role: "system", Content: "static"}}, nil); err != nil {
-		t.Fatalf("WarmPrefix failed: %v", err)
+	if err := cl.warmPrefix(context.Background(), "worker", []Message{{Role: "system", Content: "static"}}, nil); err != nil {
+		t.Fatalf("warmPrefix failed: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(bodies) != 1 {
-		t.Fatalf("expected 1 WarmPrefix call, got %d", len(bodies))
+		t.Fatalf("expected 1 warmPrefix call, got %d", len(bodies))
 	}
 	if mt, _ := bodies[0]["max_tokens"].(float64); mt != 1 {
 		t.Fatalf("expected max_tokens=1, got %#v", bodies[0]["max_tokens"])
 	}
 	if st, ok := bodies[0]["stream"].(bool); ok && st {
-		t.Fatalf("expected stream=false on WarmPrefix, got true")
+		t.Fatalf("expected stream=false on warmPrefix, got true")
 	}
 	if _, ok := bodies[0]["cache_salt"]; ok {
 		t.Fatalf("expected cached-unsupported cache_salt omitted")

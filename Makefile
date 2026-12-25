@@ -7,10 +7,8 @@ INSTALL_ARGS ?=
 
 build:
 	cargo build --release --bin karsi-verify
+	rm -f bin/karsi-ctl bin/karsi-relay bin/karsi-rsi
 	CGO_ENABLED=0 go build -o $(GO_BIN) ./cmd/kernel-agent-rsi
-	CGO_ENABLED=0 go build -o bin/karsi-relay ./cmd/karsi-relay
-	CGO_ENABLED=0 go build -o bin/karsi-ctl ./cmd/karsi-ctl
-	CGO_ENABLED=0 go build -o bin/karsi-rsi ./cmd/karsi-rsi
 
 test-py:
 	python3 -m unittest discover -s examples/_shared -p 'test_*.py'

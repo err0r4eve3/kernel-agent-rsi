@@ -76,7 +76,7 @@ func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
 		KBQuery:         "FlashMLA occupancy",
 		BaselineProfile: "case 6: 500 GB/s (52% peak)",
 		MaxBytes:        1600,
@@ -113,7 +113,7 @@ func TestBuildImmutablePrefixWithQueryHitsOperatorCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
 		BaselineProfile: "case 1: 100 GB/s",
 		KBQuery:         "causal conv1d depthwise",
 		MaxBytes:        3200,
@@ -133,7 +133,7 @@ func TestBuildImmutablePrefixWithOptionsFiltersBackends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := BuildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
+	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
 		KBQuery:         "triton conv1d",
 		ExcludeBackends: []string{"maca"},
 		PreferBackends:  []string{"triton"},
@@ -148,7 +148,7 @@ func TestBuildImmutablePrefixWithOptionsFiltersBackends(t *testing.T) {
 }
 
 func TestBuildImmutablePrefixInjectsHardwareKnowledgeBaseAndCapsBytes(t *testing.T) {
-	prefix := BuildImmutablePrefixWithOptions(nil, ImmutablePrefixOptions{
+	prefix := buildImmutablePrefixWithOptions(nil, ImmutablePrefixOptions{
 		ArchSpecSummary:        "rx7900xtx-gfx1100",
 		HardwareProfileSummary: "- profile: `rx7900xtx-gfx1100`\n- ceiling.copy_bandwidth_gbps: 960 GB/s (datasheet)\n- latency.l2_cycles: 195 cycles (microbench)",
 		MaxBytes:               1400,
@@ -188,7 +188,7 @@ func TestImmutablePrefixListsCardsThatDoNotFitAsIndexLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := ImmutablePrefixOptions{KBQuery: "conv1d", ToolLoopMode: true, UseKBIndexCatalog: true, MaxBytes: 2400}
-	prefix := BuildImmutablePrefixWithOptions(kbs, opts)
+	prefix := buildImmutablePrefixWithOptions(kbs, opts)
 	if len(prefix) > opts.MaxBytes {
 		t.Fatalf("prefix is %d bytes, limit %d", len(prefix), opts.MaxBytes)
 	}

@@ -26,7 +26,7 @@ func TestSecretsStrippedFromChildren(t *testing.T) {
 	for _, n := range append(append([]string{}, secret...), plain...) {
 		t.Setenv(n, "v-"+n)
 	}
-	MarkSecretEnv("CUSTOM_MARKED_CRED")
+	markSecretEnv("CUSTOM_MARKED_CRED")
 	run := func(opts RunOptions) string {
 		opts.Command = []string{"/usr/bin/env"}
 		res, err := RunIsolated(context.Background(), opts)

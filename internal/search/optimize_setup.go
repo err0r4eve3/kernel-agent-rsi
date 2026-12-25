@@ -4,33 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/orchestrate"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-const purePyTorchBootstrapHint = "\n\n## Kernel Bootstrap\n- Baseline is pure PyTorch eager (no custom GPU kernel yet): replace Model.forward with a fused @triton.jit kernel early (preserving class Model signature and return format), then tune tiling, split-KV/parallelism, memory coalescing, and num_warps."
-
-// newRunState applies defaults, loads or creates the search state, and wires the judge. It needs no
-// proposer: campaigns driven by an external agent stop here.
+// newRunState applies defaults, loads or creates the search state, and wires the deterministic judge.
 func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	runStart := time.Now()
 	if err := funnel.CheckPromotionRule(cfg.PromotionRule); err != nil {
@@ -38,13 +28,12 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 	}
 	applyOptimizeDefaults(&cfg)
 	r := &optimizeRun{
-		cfg:             cfg,
-		runStart:        runStart,
-		baselineUs:      make(map[int]float64),
-		headroomUs:      make(map[int]float64),
-		triedCrossovers: make(map[string]bool),
-		seenCanonical:   make(map[string]bool),
-		seenSweeps:      make(map[string]bool),
+		cfg:           cfg,
+		runStart:      runStart,
+		baselineUs:    make(map[int]float64),
+		headroomUs:    make(map[int]float64),
+		seenCanonical: make(map[string]bool),
+		seenSweeps:    make(map[string]bool),
 	}
 	if err := r.initPaths(); err != nil {
 		return nil, err
@@ -74,58 +63,6 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 	return r, nil
 }
 
-// newOptimizeRun prepares a run in which a proposer writes the candidates.
-func newOptimizeRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
-	r, err := newRunState(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	r.initToolLoop()
-	isAgentMode := strings.EqualFold(strings.TrimSpace(r.cfg.OrchestratorMode), "agent")
-	if r.cfg.Proposer == nil && !(isAgentMode && r.cfg.OrchestrateClient != nil) {
-		return nil, fmt.Errorf("OptimizeConfig.Proposer is required")
-	}
-	r.resolveHardwareProfile(ctx)
-	r.computeHeadroom()
-	r.seedBaselineTimings(ctx)
-	r.profileBaseline(ctx)
-	r.initLongHorizon(ctx)
-	r.addIRDiagnosis()
-	r.applyProposerOptions()
-	kbQuery := deriveControlKBQuery(r.cfg.ControlPath, string(r.ctrlRaw), r.cfg.ProfileSummary)
-	exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
-	r.staticPrefix = brief.BuildImmutablePrefixWithOptions(r.cfg.KBStore, brief.ImmutablePrefixOptions{
-		ArchSpecSummary:        archSummary(r.cfg.ArchSpec),
-		HardwareProfileSummary: r.hardwareSummary,
-		BaselineProfile:        r.cfg.ProfileSummary,
-		KBQuery:                kbQuery,
-		EvaluationLines:        r.evaluationLines(),
-		CaseLines:              r.caseLines(ctx),
-		HistoryLines:           r.historyLines(kbQuery),
-		HeadroomLines:          r.headroomLines,
-		ExcludeBackends:        exclBackends,
-		PreferBackends:         prefBackends,
-		RequireArch:            reqArch,
-		RequireWaveMode:        reqWave,
-		UseKBIndexCatalog:      r.cfg.UseToolMicroLoop || isAgentMode,
-		MaxBytes:               12288,
-		MaxKBHits:              4,
-		MaxSnippetRunes:        1400,
-		ToolLoopMode:           r.cfg.UseToolMicroLoop || isAgentMode,
-	})
-	if isPurePyTorchControl(r.ext, string(r.ctrlRaw)) {
-		r.staticPrefix += purePyTorchBootstrapHint
-	}
-	if r.cfg.EnablePrefixWarmup && r.cfg.OrchestrateClient != nil && r.staticPrefix != "" {
-		_ = r.cfg.OrchestrateClient.WarmPrefix(ctx, "strong_proposer", []gateway.Message{
-			{Role: "system", Content: buildToolLoopSystemPrompt(r.staticPrefix)},
-		}, nil)
-	}
-	r.initMode()
-	r.initSessions()
-	return r, nil
-}
-
 func applyOptimizeDefaults(cfg *OptimizeConfig) {
 	if cfg.Budget <= 0 {
 		cfg.Budget = 3
@@ -140,21 +77,6 @@ func applyOptimizeDefaults(cfg *OptimizeConfig) {
 			cfg.MaxRepairAttempts = 3
 		}
 	}
-	if cfg.MaxBriefBytes <= 0 {
-		cfg.MaxBriefBytes = brief.DefaultMaxBytes
-	}
-	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = 1
-	}
-	if cfg.PlanHorizon <= 0 {
-		cfg.PlanHorizon = 3
-	}
-	if cfg.ReplanOnGainPct <= 0 {
-		cfg.ReplanOnGainPct = 10.0
-	}
-	if cfg.ReplanAfterFailures <= 0 {
-		cfg.ReplanAfterFailures = 2
-	}
 }
 
 // initPaths prepares the output directories and reads the control source.
@@ -163,7 +85,6 @@ func (r *optimizeRun) initPaths() error {
 	if r.cfg.OutputDir == "" {
 		r.outDir, err = os.MkdirTemp("", "karsi-opt-*")
 	} else {
-		// The state file records candidate paths, and a resumed run may start in another directory.
 		r.outDir, err = filepath.Abs(r.cfg.OutputDir)
 	}
 	if err != nil {
@@ -197,6 +118,22 @@ func (r *optimizeRun) sourceCacheDir(srcPath string) string {
 	return r.sharedCache
 }
 
+func (r *optimizeRun) writeToolDraft(src string) (string, error) {
+	dir := filepath.Join(r.outDir, "tool-drafts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	h := hashContent(src)
+	if len(h) > 12 {
+		h = h[:12]
+	}
+	p := filepath.Join(dir, "draft-"+h+r.ext)
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
 // initArchive resumes the archive and bandit from StateFile, or starts from the control.
 func (r *optimizeRun) initArchive() error {
 	r.archPath = r.cfg.StateFile
@@ -227,6 +164,9 @@ func (r *optimizeRun) initArchive() error {
 		r.bandit = NewBandit()
 	}
 	r.bandit.ShortBudget = r.cfg.ShortBudget
+	if r.cfg.RooflineRho > 0 {
+		r.bandit.setHardwareSaturation(r.cfg.RooflineRho, 0.0, 0.75)
+	}
 	r.sum = OptimizeSummary{Strategy: r.arch.Strategy, RecordingPath: r.recordFile()}
 	return nil
 }
@@ -247,7 +187,7 @@ func (r *optimizeRun) resumeState() error {
 	}
 	want := loaded.ControlHash
 	if want == "" {
-		want = root.SourceHash // state files written before control_hash existed
+		want = root.SourceHash
 	}
 	if got := hashContent(string(r.ctrlRaw)); want != "" && want != got {
 		return fmt.Errorf("state file %s was recorded for another control source (sha256 %.12s, %s has %.12s): "+
@@ -297,12 +237,9 @@ func (r *optimizeRun) initProbes() {
 			r.probeReg.Register(gp)
 		}
 	}
-	if r.cfg.OrchestrateClient != nil {
-		r.probeReg.Register(gateway.NewEndpointProbe(r.cfg.OrchestrateClient, "strong_proposer"))
-	}
 	r.sched = r.cfg.Scheduler
 	if r.sched == nil {
-		r.sched = scheduler.New(r.probeReg, r.cfg.OrchestrateClient, r.cfg.Store)
+		r.sched = scheduler.New(r.probeReg, nil, r.cfg.Store)
 	}
 }
 
@@ -316,9 +253,8 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 		if eerr := r.cfg.Store.EnsureCampaign(ctx, r.campaignID, r.campaignID); eerr != nil {
 			return fmt.Errorf("ensure campaign %q: %w", r.campaignID, eerr)
 		}
-		campMgr := campaign.NewManager(r.cfg.Store)
 		if r.cfg.SealRoot != "" {
-			if _, serr := campMgr.VerifySealed(ctx, r.campaignID, r.cfg.SealRoot); serr != nil {
+			if _, serr := r.cfg.Store.VerifySealedManifests(ctx, r.campaignID, r.cfg.SealRoot); serr != nil {
 				return fmt.Errorf("campaign sealed manifest check failed: %w", serr)
 			}
 		}
@@ -326,110 +262,7 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 	return nil
 }
 
-// initToolLoop wires the optional L3 dual-model tool micro-loop orchestrator when caller supplies OrchestrateClient.
-// Leave Loop.Registry nil so orchestrate.RunProposalLoop constructs a per-step registry with
-// live SourceProvider, OnPatchChecked, and GPU quick_eval/profile_kernel callbacks bound to the active run.
-func (r *optimizeRun) initToolLoop() {
-	if r.cfg.UseToolMicroLoop && r.cfg.OrchestrateClient != nil && r.cfg.Proposer == nil {
-		exclBackends, prefBackends, reqArch, reqWave := deriveKBScope(r.cfg.ArchSpec, r.ext)
-		var pubHWDirs []string
-		if pub := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir); pub != "" {
-			pubHWDirs = []string{pub}
-		}
-		toolOrch := orchestrate.Orchestrator{
-			Loop: orchestrate.LoopConfig{
-				Client:             r.cfg.OrchestrateClient,
-				Verifier:           r.cfg.Verifier,
-				KB:                 r.cfg.KBStore,
-				KBScope:            kb.SearchOptions{ExcludeBackends: exclBackends, PreferBackends: prefBackends, RequireArch: reqArch, RequireWaveMode: reqWave},
-				PublicHardwareDirs: pubHWDirs,
-				Memory:             r.cfg.MemoryStore,
-				Policy:             r.cfg.LintPolicy,
-				ArchSpec:           r.cfg.ArchSpec,
-				EvolvedRules:       r.evolvedRules,
-				ProtectedPatterns:  r.cfg.ProtectedPatterns,
-				MaxToolTurns:       r.cfg.MaxToolTurns,
-				PreferTools:        true,
-				QuickEvalFn:        r.toolQuickEval,
-				ProfileKernelFn:    r.toolProfileKernel,
-			},
-		}
-		r.cfg.Proposer = &orchestrateProposer{
-			orch: toolOrch,
-			ext:  r.ext,
-			seenSnapshot: func() map[string]bool {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				return maps.Clone(r.seenCanonical)
-			},
-			recordTrial: func(text string) {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				r.feedback.push(feedbackTrial, text)
-			},
-		}
-	}
-}
-
-func (r *optimizeRun) writeToolDraft(src string) (string, error) {
-	dir := filepath.Join(r.outDir, "tool-drafts")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	h := hashContent(src)
-	if len(h) > 12 {
-		h = h[:12]
-	}
-	p := filepath.Join(dir, "draft-"+h+r.ext)
-	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
-		return "", err
-	}
-	return p, nil
-}
-
-func (r *optimizeRun) seedBaselineTimings(ctx context.Context) {
-	isAgent := strings.EqualFold(strings.TrimSpace(r.cfg.OrchestratorMode), "agent")
-	if (!r.cfg.UseToolMicroLoop && !isAgent) || len(r.cfg.Cases) == 0 || (r.cfg.T1Resident == nil && r.cfg.Adapter == nil) {
-		return
-	}
-	lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
-	if err != nil {
-		return
-	}
-	defer unlock()
-	if m, merr := r.measureCases(lctx, r.cfg.ControlPath, r.cfg.Cases); merr == nil {
-		r.storeBaseline(m)
-	}
-}
-
-func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int) (any, error) {
-	if r.cfg.T1Resident == nil && r.cfg.Adapter == nil {
-		return map[string]any{"passed": false, "error": "no GPU adapter configured"}, nil
-	}
-	if len(cases) == 0 {
-		cases = r.cfg.Cases
-	}
-	if rejected := r.rejectDraft(src); rejected != nil {
-		return rejected, nil
-	}
-	lctx, unlock, lerr := adapter.LockDevice(ctx, r.defaultDev)
-	if lerr != nil {
-		return nil, lerr
-	}
-	defer unlock()
-	p, err := r.writeToolDraft(src)
-	if err != nil {
-		return nil, err
-	}
-	rep, err := r.measureDraft(lctx, p, src, cases)
-	if err != nil {
-		return map[string]any{"passed": false, "all_cases": false, "error": clipMiddle(err.Error(), 2000)}, nil
-	}
-	return rep, nil
-}
-
-// rejectDraft applies the lint and locked-region rules to a draft before it runs on the GPU. Nil means
-// that the draft may run.
+// rejectDraft applies the lint and locked-region rules to a draft before it runs on the GPU.
 func (r *optimizeRun) rejectDraft(src string) map[string]any {
 	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
 		if lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
@@ -476,9 +309,6 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 		parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
 	}
 	rep := r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
-	// Guard against cross-process bimodal drift false positives (e.g. cached slow-state root vs fast-state draft):
-	// when quick on a non-resident route tentatively claims PASS_FASTER (or promotion-eligible PASS_SLOWER_ON_TAIL)
-	// against an earlier cached root baseline, re-measure ControlPath back-to-back inside the same GPU lock.
 	if rootCached && m.route != routeResident && quickNeedsPairedRootRecheck(rep) {
 		if freshRoot, ferr := r.measureVia(lctx, m.route, r.cfg.ControlPath, cases, false); ferr == nil && hasMeasuredCorrectCases(freshRoot, cases) {
 			r.storeBaseline(freshRoot)
@@ -578,33 +408,8 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 	return finish()
 }
 
-func (r *optimizeRun) toolProfileKernel(ctx context.Context, src string, cases []int, backend string) (any, error) {
-	if len(cases) == 0 {
-		cases = selectProfileCases(r.cfg.Cases, nil)
-	}
-	p, err := r.writeToolDraft(src)
-	if err != nil {
-		return nil, err
-	}
-	used, text, reason := r.runProfile(ctx, p, cases, backend)
-	if text == "" {
-		return map[string]any{"backend": used, "cases": cases, "profile": "no profiler output available", "reason": reason}, nil
-	}
-	out := map[string]any{"backend": used, "cases": cases, "profile": text}
-	if len(text) > 1200 {
-		profPath := p + ".profile.txt"
-		if os.WriteFile(profPath, []byte(text), 0o644) == nil {
-			out["full_profile_path"] = profPath
-		}
-		out["profile"] = clipMiddle(text, 1200)
-	}
-	return out, nil
-}
-
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
-// and public hardware/profiles/), merges verified metrics into ArchSpec, and caches a compact
-// summary for APC-stable ImmutablePrefix injection. Real SMI probing is skipped under noop/mock
-// monitors so zero-GPU tests never shell out unnecessarily.
+// and public hardware/profiles/) and merges verified metrics into ArchSpec.
 func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
 		return
@@ -671,7 +476,6 @@ func (r *optimizeRun) applyAdaptiveFlushBytes() {
 	}
 }
 
-// computeHeadroom precomputes the analytical FlashMLA/DSA headroom when workloads + ArchSpec are provided.
 func (r *optimizeRun) computeHeadroom() {
 	if r.cfg.ArchSpec != nil && len(r.cfg.CaseWorkloads) > 0 && r.cfg.Verifier != nil {
 		for i, wl := range r.cfg.CaseWorkloads {
@@ -694,7 +498,6 @@ func (r *optimizeRun) computeHeadroom() {
 	}
 }
 
-// profileBaseline profiles the baseline once before iteration 0 when no static ProfileSummary is supplied.
 func (r *optimizeRun) profileBaseline(ctx context.Context) {
 	if r.cfg.ProfileSummary == "" && (len(r.cfg.ProfileCmd) > 0 || r.cfg.T1Resident != nil) && len(r.cfg.Cases) > 0 {
 		var prof string
@@ -715,125 +518,6 @@ func (r *optimizeRun) profileBaseline(ctx context.Context) {
 	}
 }
 
-// deriveKBScope infers backend filters and strict arch/wave boundaries from ArchSpec and file ext.
-func deriveKBScope(arch *verify.ArchSpec, ext string) (exclude, prefer []string, requireArch, requireWave string) {
-	name := ""
-	if arch != nil {
-		name = strings.ToLower(arch.Name)
-	}
-	isMACA := strings.Contains(name, "maca") || strings.Contains(name, "c600") || strings.Contains(name, "c500") || strings.Contains(name, "xcore")
-	isRDNA3 := strings.Contains(name, "gfx1100") || strings.Contains(name, "rdna3") || strings.Contains(name, "rx7900") || strings.Contains(name, "w7900")
-	isCDNA := strings.Contains(name, "gfx942") || strings.Contains(name, "gfx950") || strings.Contains(name, "cdna") || strings.Contains(name, "mi300") || strings.Contains(name, "mi355")
-	isROCm := strings.Contains(name, "rocm") || strings.Contains(name, "gfx") || strings.Contains(name, "rdna") || isRDNA3 || isCDNA
-	isCUDA := strings.Contains(name, "cuda") || strings.Contains(name, "sm_") || strings.Contains(name, "h100") || strings.Contains(name, "b200") || strings.Contains(name, "a100")
-	switch {
-	case isMACA:
-		exclude = []string{"cuda", "rocm", "rdna3"}
-		prefer = []string{"maca", "generic"}
-		requireArch = "maca"
-		requireWave = "wave64"
-	case isRDNA3:
-		exclude = []string{"maca", "cuda", "cdna"}
-		prefer = []string{"triton", "rocm", "generic"}
-		requireArch = "gfx1100"
-		requireWave = "wave32"
-	case isCDNA:
-		exclude = []string{"maca", "cuda", "rdna3"}
-		prefer = []string{"triton", "rocm", "generic"}
-		if strings.Contains(name, "gfx950") {
-			requireArch = "gfx950"
-		} else {
-			requireArch = "gfx942"
-		}
-		requireWave = "wave64"
-	case isROCm:
-		exclude = []string{"maca", "cuda"}
-		prefer = []string{"triton", "rocm", "generic"}
-	case isCUDA:
-		exclude = []string{"maca", "rocm", "cdna", "rdna3"}
-		prefer = []string{"triton", "cuda", "generic"}
-		requireWave = "wave32"
-	case strings.ToLower(ext) == ".py":
-		exclude = []string{"maca"}
-		prefer = []string{"triton", "generic"}
-	}
-	return exclude, prefer, requireArch, requireWave
-}
-
-// deriveControlKBQuery extracts operator and backend keywords from the control path,
-// control source, and baseline profile so BuildImmutablePrefixWithQuery selects matching KB cards.
-func deriveControlKBQuery(controlPath, ctrlSrc, baselineProfile string) string {
-	rawBase := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
-	base := strings.NewReplacer("_", " ", "-", " ", ".", " ").Replace(rawBase)
-	lower := strings.ToLower(rawBase + " " + base + " " + ctrlSrc)
-	keywords := []string{
-		"mla", "kv_lora_rank", "qk_rope", "attention", "split_kv",
-		"rms_norm", "rmsnorm", "residual", "fused_add",
-		"silu", "swiglu", "silu_and_mul",
-		"rope", "qkv", "fused_qkv",
-		"moe", "topk", "gating", "softmax", "expert_groups",
-		"conv1d", "causal", "depthwise", "initial_state",
-		"triton", "rocm", "rdna3", "gfx1100", "cuda", "maca",
-	}
-	var parts []string
-	if strings.TrimSpace(base) != "" {
-		parts = append(parts, base)
-	}
-	for _, kw := range keywords {
-		if strings.Contains(lower, kw) {
-			parts = append(parts, kw)
-		}
-	}
-	if strings.TrimSpace(baselineProfile) != "" {
-		bp := strings.Join(strings.Fields(baselineProfile), " ")
-		if len(bp) > 160 {
-			bp = bp[:160]
-		}
-		parts = append(parts, bp)
-	}
-	return strings.Join(parts, " ")
-}
-
-// archSummary renders the hardware limits that belong in the static prompt prefix.
-func archSummary(arch *verify.ArchSpec) string {
-	if arch == nil {
-		return ""
-	}
-	var parts []string
-	if name := strings.TrimSpace(arch.Name); name != "" {
-		parts = append(parts, name)
-	}
-	if arch.NumCUs != nil && *arch.NumCUs > 0 {
-		parts = append(parts, fmt.Sprintf("num_cus=%d", *arch.NumCUs))
-	}
-	if arch.WarpSize != nil && *arch.WarpSize > 0 {
-		parts = append(parts, fmt.Sprintf("warp=%d", *arch.WarpSize))
-	}
-	if arch.MaxThreadsPerCU != nil && *arch.MaxThreadsPerCU > 0 {
-		parts = append(parts, fmt.Sprintf("max_threads_per_cu=%d", *arch.MaxThreadsPerCU))
-	}
-	if arch.MaxSharedMemPerCUBytes != nil && *arch.MaxSharedMemPerCUBytes > 0 {
-		parts = append(parts, fmt.Sprintf("smem_per_cu=%dB", *arch.MaxSharedMemPerCUBytes))
-	}
-	if arch.MaxRegsPerCU != nil && *arch.MaxRegsPerCU > 0 {
-		parts = append(parts, fmt.Sprintf("regs_per_cu=%d", *arch.MaxRegsPerCU))
-	}
-	if arch.MaxBlocksPerCU != nil && *arch.MaxBlocksPerCU > 0 {
-		parts = append(parts, fmt.Sprintf("max_blocks_per_cu=%d", *arch.MaxBlocksPerCU))
-	}
-	if arch.PeakGFLOPS != nil && *arch.PeakGFLOPS > 0 {
-		parts = append(parts, fmt.Sprintf("peak=%.0f GFLOPS", *arch.PeakGFLOPS))
-	}
-	if arch.CopyBandwidthGBPS != nil && *arch.CopyBandwidthGBPS > 0 {
-		parts = append(parts, fmt.Sprintf("dram_bandwidth=%.0f GB/s", *arch.CopyBandwidthGBPS))
-	}
-	if arch.LaunchFloorUs != nil && *arch.LaunchFloorUs > 0 {
-		parts = append(parts, fmt.Sprintf("launch_floor=%.1fus", *arch.LaunchFloorUs))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// initLongHorizon wires the v4 long-horizon evolution + SQLite experience store + Bandit warm-start.
 func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 	if r.cfg.EnableLongHorizon || r.cfg.Store != nil {
 		lhArchTag := ""
@@ -853,7 +537,6 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 	}
 }
 
-// addIRDiagnosis appends the optional counter-free diagnosis of the lowered IR to the profile summary.
 func (r *optimizeRun) addIRDiagnosis() {
 	if r.cfg.IRFilePath != "" && r.cfg.Verifier != nil {
 		if irBytes, err := os.ReadFile(r.cfg.IRFilePath); err == nil {
@@ -865,96 +548,4 @@ func (r *optimizeRun) addIRDiagnosis() {
 			}
 		}
 	}
-}
-
-// applyProposerOptions seeds the Masked-UCB hardware saturation and switches on the requested output formats.
-func (r *optimizeRun) applyProposerOptions() {
-	if r.cfg.RooflineRho > 0 {
-		r.bandit.SetHardwareSaturation(r.cfg.RooflineRho, 0.0, 0.75)
-	}
-	tracePath := filepath.Join(r.outDir, "llm-trace.jsonl")
-	for _, client := range []any{r.cfg.Proposer, r.cfg.Planner} {
-		if op, ok := client.(*OpenAICompatProposer); ok && op.TracePath == "" {
-			op.TracePath = tracePath
-		}
-	}
-	if r.cfg.EnableGuidedJSON {
-		if op, ok := r.cfg.Proposer.(*OpenAICompatProposer); ok {
-			op.GuidedJSON = true
-		}
-		if pp, ok := r.cfg.Planner.(*OpenAICompatProposer); ok {
-			pp.GuidedJSON = true
-		}
-	}
-	if r.cfg.EnableHashlineEdits {
-		if op, ok := r.cfg.Proposer.(*OpenAICompatProposer); ok {
-			op.EnableHashlineEdits = true
-		}
-	}
-}
-
-// initMode picks the effective orchestrator mode.
-func (r *optimizeRun) initMode() {
-	r.orchMode = strings.ToLower(strings.TrimSpace(r.cfg.OrchestratorMode))
-	singleGPUToolLoop := r.cfg.UseToolMicroLoop && len(r.cfg.DeviceIndices) <= 1
-	if r.orchMode == "" || r.orchMode == "auto" {
-		switch {
-		case r.cfg.Planner != nil:
-			r.orchMode = "plan-execute"
-		case r.cfg.PrefetchDepth >= 1 && r.cfg.Budget > 1 && !singleGPUToolLoop:
-			r.orchMode = "pipelined"
-		default:
-			r.orchMode = "sequential"
-		}
-	} else if r.orchMode == "pipelined" && singleGPUToolLoop {
-		// An interactive GPU tool loop benchmarks drafts on the same single GPU during Propose;
-		// overlapping Propose(N+1) with evalProposal(N) locks N+1 onto a stale pre-N parent
-		// (forcing iter=1 back to root) and contends on the single device lock.
-		r.orchMode = "sequential"
-	}
-	r.sum.Telemetry.OrchestratorMode = r.orchMode
-}
-
-// initSessions enables the append-only PrefixSession automatically for OpenAICompatProposer (unless explicitly disabled).
-func (r *optimizeRun) initSessions() {
-	if r.cfg.StateFile != "" {
-		r.sessionPath = r.cfg.StateFile + ".session.json"
-	}
-	if r.usesPrefixSession() {
-		sysPrompt := buildSystemPrompt(r.staticPrefix)
-		if r.sessionPath != "" {
-			if loaded, lerr := LoadPrefixSession(r.sessionPath); lerr == nil && loaded.baselineSrc == string(r.ctrlRaw) {
-				r.execSession = loaded
-			}
-		}
-		if r.execSession == nil {
-			r.execSession = NewPrefixSessionWithOptions(sysPrompt, string(r.ctrlRaw), r.cfg.MaxSourcePromptBytes, r.cfg.MaxSessionTurns, r.cfg.EnableHashlineEdits)
-		}
-		if canSharePrefixSession(r.cfg.Planner, r.cfg.Proposer) {
-			r.planSession = r.execSession
-		} else if r.cfg.Planner != nil {
-			r.planSession = NewPrefixSessionWithOptions(sysPrompt, string(r.ctrlRaw), r.cfg.MaxSourcePromptBytes, r.cfg.MaxSessionTurns, r.cfg.EnableHashlineEdits)
-		}
-		r.sum.Telemetry.PrefixSessionActive = true
-	}
-}
-
-// canSharePrefixSession returns true ONLY when Planner and Executor hit the same model,
-// endpoint, and thinking configuration (our empirical probe showed toggling thinking
-// on the same session busts the KV cache to 0%).
-func canSharePrefixSession(planner Planner, executor Proposer) bool {
-	if planner == nil || executor == nil {
-		return false
-	}
-	pp, okP := planner.(*OpenAICompatProposer)
-	ep, okE := executor.(*OpenAICompatProposer)
-	if !okP || !okE {
-		return false
-	}
-	return strings.TrimRight(pp.BaseURL, "/") == strings.TrimRight(ep.BaseURL, "/") &&
-		pp.Model == ep.Model &&
-		strings.ToLower(strings.TrimSpace(pp.ThinkingDialect)) == strings.ToLower(strings.TrimSpace(ep.ThinkingDialect)) &&
-		strings.ToLower(strings.TrimSpace(pp.ReasoningEffort)) == strings.ToLower(strings.TrimSpace(ep.ReasoningEffort)) &&
-		pp.DisableThinking == ep.DisableThinking &&
-		pp.DisableThinkingOnRepair == ep.DisableThinkingOnRepair
 }

@@ -71,7 +71,7 @@ jobs:
       - name: Build static Rust verifier (karsi-verify)
         run: cargo build --release --target "${{ matrix.rust_target }}" --bin karsi-verify
 
-      - name: Build zero-CGO Go binaries
+      - name: Build zero-CGO Go control-plane binary
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
@@ -79,9 +79,6 @@ jobs:
         run: |
           mkdir -p dist-bin
           go build -trimpath -o dist-bin/kernel-agent-rsi ./cmd/kernel-agent-rsi
-          go build -trimpath -o dist-bin/karsi-ctl ./cmd/karsi-ctl
-          go build -trimpath -o dist-bin/karsi-relay ./cmd/karsi-relay
-          go build -trimpath -o dist-bin/karsi-rsi ./cmd/karsi-rsi
 
       - name: Verify static linking on Linux
         if: matrix.use_musl
@@ -135,7 +132,7 @@ jobs:
           ## Offline Bundle for Coding Agents
 
           Each tarball is self-contained (zero Python, zero CGO, static musl binaries on Linux) and includes:
-          - 5 binaries: `kernel-agent-rsi`, `karsi-verify`, `karsi-ctl`, `karsi-relay`, `karsi-rsi`
+          - 2 binaries: `kernel-agent-rsi` (unified Go control plane) and `karsi-verify` (Rust deterministic verifier)
           - Full read-only knowledge base (`kb/`), campaign & hardening docs (`docs/`), starter templates (`templates/`), agent skill (`skills/kernel-agent-rsi/`), and adapter examples (`examples/`)
           - One-shot POSIX installer `install.sh` and quickstart guide `CODEX-START.md`
 

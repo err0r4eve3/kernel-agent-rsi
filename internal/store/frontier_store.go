@@ -778,6 +778,26 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		}
 	}
 
+	var ftsTerms []string
+	for _, tok := range append([]string{req.ArchTag, req.BottleneckTag}, req.WorkloadTags...) {
+		tok = sanitizeFTS5Query(tok)
+		if tok != "" {
+			ftsTerms = append(ftsTerms, tok)
+		}
+	}
+	if len(ftsTerms) > 0 {
+		if exps, eerr := d.SearchExperience(ctx, strings.Join(ftsTerms, " OR "), 3); eerr == nil {
+			for _, ex := range exps {
+				body := ex.Title + " " + ex.Summary + " " + ex.Tags
+				if _, blocked := BulletApplicabilityScore(body, req.ArchTag, req.BottleneckTag, req.WorkloadTags); blocked {
+					continue
+				}
+				chunk := fmt.Sprintf("[EXPERIENCE %s] %s — %s\n", ex.ID, ex.Title, ex.Summary)
+				_ = tryAppend(chunk)
+			}
+		}
+	}
+
 	out.Rendered = b.String()
 	out.BytesUsed = len(out.Rendered)
 	return out, nil

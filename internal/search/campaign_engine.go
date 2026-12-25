@@ -111,8 +111,7 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.OutputDir = filepath.Join(l.Dir, "eval")
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
-	cfg.Proposer, cfg.Planner, cfg.OrchestrateClient, cfg.UseToolMicroLoop = nil, nil, nil, false
-	cfg.EnableCrossover, cfg.TuneSpace = false, nil
+	cfg.TuneSpace = nil
 	if cfg.DdminMaxTests < 0 {
 		cfg.DdminMaxTests = 0
 	}

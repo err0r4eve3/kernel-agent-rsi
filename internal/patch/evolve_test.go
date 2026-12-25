@@ -49,13 +49,13 @@ func TestOutlineErrorWindowAndFocusedSource(t *testing.T) {
 		t.Fatalf("unexpected outline funcs: %+v", ol.Funcs)
 	}
 
-	win := ExtractErrorWindow(src, []int{10}, 1)
+	win := extractErrorWindow(src, []int{10}, 1)
 	if !strings.Contains(win, "  10:         acc = helper(out[i]);") {
 		t.Fatalf("unexpected error window:\n%s", win)
 	}
 
 	big := src + "\n" + strings.Repeat("// padding line for size cap testing\n", 120)
-	focused := FormatFocusedSource(big, 320, []int{10})
+	focused := formatFocusedSource(big, 320, []int{10})
 	if len(focused) > 320 {
 		t.Fatalf("focused source exceeded maxBytes: %d > 320", len(focused))
 	}
@@ -77,7 +77,7 @@ func TestRecombineDiffsOrthogonalAndOverlap(t *testing.T) {
 	candA := strings.Replace(base, "#define BLOCK_M 64", "#define BLOCK_M 128", 1)
 	candB := strings.Replace(base, "float scale = 1.0f;", "float scale = 1.442695f;", 1)
 
-	merged, ok, sum := RecombineDiffs(base, candA, candB)
+	merged, ok, sum := recombineDiffs(base, candA, candB)
 	if !ok {
 		t.Fatalf("expected orthogonal crossover to succeed: %s", sum)
 	}
@@ -87,13 +87,13 @@ func TestRecombineDiffsOrthogonalAndOverlap(t *testing.T) {
 
 	// Overlapping edits must be rejected.
 	candC := strings.Replace(base, "#define BLOCK_M 64", "#define BLOCK_M 32", 1)
-	if _, ok, _ := RecombineDiffs(base, candA, candC); ok {
+	if _, ok, _ := recombineDiffs(base, candA, candC); ok {
 		t.Fatalf("expected overlapping crossover to be rejected")
 	}
 
 	// Broken delimiter balance must be rejected.
 	candBad := strings.Replace(base, "float scale = 1.0f;", "float scale = (1.0f;", 1)
-	if _, ok, _ := RecombineDiffs(base, candA, candBad); ok {
+	if _, ok, _ := recombineDiffs(base, candA, candBad); ok {
 		t.Fatalf("expected unbalanced crossover to be rejected")
 	}
 }

@@ -28,7 +28,7 @@ var supportedExts = map[string]bool{
 var skipDirs = map[string]bool{
 	".git": true, "node_modules": true, "target": true, "build": true,
 	"dist": true, "__pycache__": true, ".venv": true, "venv": true,
-	"scratch": true, ".karsi-memory": true, ".karsi-queue": true, ".claude": true,
+	"scratch": true, ".karsi": true, ".karsi-memory": true, ".karsi-queue": true, ".claude": true,
 }
 
 var (

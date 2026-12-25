@@ -75,60 +75,30 @@ func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
 	}
 }
 
-func TestCampaignSealingAndAutoStopping(t *testing.T) {
+func TestCampaignSealingVerification(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
-	mgr := NewManager(db)
 
 	root := t.TempDir()
 	script := filepath.Join(root, "bench.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	maxBarren := 2
-	maxRounds := 5
-	target := 15.0
-	_, sealed, err := mgr.OpenCampaign(ctx, "camp-1", "MLA", store.Protocol{
-		Name:                 "p-stop",
-		WorkloadKind:         "micro",
-		PrimaryMetric:        "latency_us",
-		Direction:            "minimize",
-		MinReplicates:        3,
-		MinWinPct:            1.0,
-		NoiseFloorPct:        0.5,
-		MaxBarrenRounds:      &maxBarren,
-		MaxRounds:            &maxRounds,
-		TargetImprovementPct: &target,
-	}, []store.ProtocolCell{{CellIndex: 0, Label: "c0", Weight: 1.0}}, root, []string{"bench.sh"})
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-1", Name: "MLA", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := db.RecordSealedManifest(ctx, "camp-1", root, []string{"bench.sh"})
 	if err != nil || len(sealed) != 1 {
-		t.Fatalf("OpenCampaign: sealed=%d err=%v", len(sealed), err)
+		t.Fatalf("RecordSealedManifest: sealed=%d err=%v", len(sealed), err)
 	}
-
-	// Round 1 barren -> stays active.
-	if _, err := mgr.OpenRound(ctx, "camp-1", "root"); err != nil {
-		t.Fatal(err)
+	if _, err := db.VerifySealedManifests(ctx, "camp-1", root); err != nil {
+		t.Fatalf("VerifySealedManifests clean: %v", err)
 	}
-	res1, err := mgr.CloseRound(ctx, "camp-1", false, "", 0, "no gain")
-	if err != nil || res1.Closed || res1.BarrenCount != 1 {
-		t.Fatalf("round 1 unexpected: %+v err=%v", res1, err)
-	}
-
-	// Round 2 barren -> Plateau auto-close.
-	if _, err := mgr.OpenRound(ctx, "camp-1", "root"); err != nil {
-		t.Fatal(err)
-	}
-	res2, err := mgr.CloseRound(ctx, "camp-1", false, "", 0, "still no gain")
-	if err != nil || !res2.Closed || res2.CloseReason == nil || *res2.CloseReason != ClosePlateau {
-		t.Fatalf("expected Plateau auto-close, got %+v err=%v", res2, err)
-	}
-
-	// Tampering with sealed script must fail verification.
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho tampered\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.VerifySealed(ctx, "camp-1", root); err == nil {
-		t.Fatal("expected VerifySealed to detect tampered bench.sh")
+	if _, err := db.VerifySealedManifests(ctx, "camp-1", root); err == nil {
+		t.Fatal("expected VerifySealedManifests to detect tampered bench.sh")
 	}
 }
 
@@ -188,14 +158,16 @@ func writeArtifact(t *testing.T, dir, name string, cells map[string][]float64) s
 func TestCriticalReviewClaimAndStop(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
-	mgr := NewManager(db)
 	root := t.TempDir()
 	script := filepath.Join(root, "harness.sh")
 	_ = os.WriteFile(script, []byte("ok"), 0o644)
 
 	proto := store.Protocol{Name: "rev-p", WorkloadKind: "micro", PrimaryMetric: "latency_us", Direction: "minimize", MinReplicates: 3, MinWinPct: 2.0, NoiseFloorPct: 0.5}
 	cells := []store.ProtocolCell{{CellIndex: 0, Label: "c0", Weight: 1.0}}
-	if _, _, err := mgr.OpenCampaign(ctx, "c-rev", "Review", proto, cells, root, []string{"harness.sh"}); err != nil {
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-rev", Name: "Review", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RecordSealedManifest(ctx, "c-rev", root, []string{"harness.sh"}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -500,3 +500,19 @@ func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
 		t.Fatalf("cmdKB positional get failed: %v", err)
 	}
 }
+
+func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
+	got := normalizeCampaignWaitArgs("result", []string{"--campaign", "c1", "--wait", "300"})
+	want := "--campaign c1 --wait --wait-seconds 300"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("got %q, want %q", strings.Join(got, " "), want)
+	}
+	gotEq := normalizeCampaignWaitArgs("submit", []string{"--wait=120", "--purpose", "score"})
+	if strings.Join(gotEq, " ") != "--wait --wait-seconds=120 --purpose score" {
+		t.Fatalf("unexpected --wait=120 rewrite: %v", gotEq)
+	}
+	gotBool := normalizeCampaignWaitArgs("result", []string{"--wait", "--submission", "s1"})
+	if strings.Join(gotBool, " ") != "--wait --submission s1" {
+		t.Fatalf("bare --wait altered unexpectedly: %v", gotBool)
+	}
+}

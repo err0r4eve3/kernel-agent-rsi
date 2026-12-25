@@ -544,7 +544,7 @@ func cmdCampaign(args []string) error {
 	default:
 		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|trace|run|hook|worker|migrate-arch)", sub)
 	}
-	_ = fs.Parse(args[1:])
+	_ = fs.Parse(normalizeCampaignWaitArgs(sub, args[1:]))
 	if sub != "worker" && fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
@@ -558,4 +558,44 @@ func cmdCampaign(args []string) error {
 		return err
 	}
 	return printJSON(out)
+}
+
+func isPositiveDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeCampaignWaitArgs accepts "--wait 300" / "--wait=300" as a natural alias for
+// "--wait --wait-seconds 300" on subcommands that register --wait-seconds, while keeping bare
+// boolean "--wait" / "--wait=false" unchanged.
+func normalizeCampaignWaitArgs(sub string, argv []string) []string {
+	if sub != "submit" && sub != "result" {
+		return argv
+	}
+	out := make([]string, 0, len(argv)+2)
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if (arg == "--wait" || arg == "-wait") && i+1 < len(argv) && isPositiveDigits(argv[i+1]) {
+			out = append(out, "--wait", "--wait-seconds", argv[i+1])
+			i++
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--wait="); ok && isPositiveDigits(val) {
+			out = append(out, "--wait", "--wait-seconds="+val)
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "-wait="); ok && isPositiveDigits(val) {
+			out = append(out, "--wait", "--wait-seconds="+val)
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
 }

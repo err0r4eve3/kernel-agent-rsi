@@ -3,10 +3,12 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -146,5 +148,29 @@ for line in sys.stdin:
 	}
 	if got[1] != 95.0 || got[2] != 120.0 {
 		t.Fatalf("want case 1=95.0 (same-route score archive) and case 2=120.0 (retried fresh resident), got %v", got)
+	}
+}
+
+func TestRetryInfraCapsDeterministicOOMAtSingleRetry(t *testing.T) {
+	orig := infraRetryDelays
+	infraRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { infraRetryDelays = orig }()
+
+	oomCalls := 0
+	err := retryInfra(context.Background(), func() error {
+		oomCalls++
+		return fmt.Errorf("%w: control failed reference on case=17: reference_oom: CUDA out of memory", adapter.ErrInfra)
+	})
+	if err == nil || oomCalls != 2 {
+		t.Fatalf("expected OOM infra to stop after 2 attempts (1 initial + 1 retry), got calls=%d err=%v", oomCalls, err)
+	}
+
+	transientCalls := 0
+	_ = retryInfra(context.Background(), func() error {
+		transientCalls++
+		return fmt.Errorf("%w: transient foreign GPU process", adapter.ErrInfra)
+	})
+	if transientCalls != 1+len(infraRetryDelays) {
+		t.Fatalf("expected non-OOM infra to use full %d attempts, got %d", 1+len(infraRetryDelays), transientCalls)
 	}
 }

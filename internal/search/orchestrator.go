@@ -86,12 +86,29 @@ func stopsRun(ctx context.Context, err error) bool {
 // outlast a neighbor that occupies the host or the GPU for some minutes.
 var infraRetryDelays = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute}
 
+// isOOMInfraError reports whether an adapter.ErrInfra error comes from a device OOM
+// (such as reference_oom on a 24 GB GPU), where at most one short retry after cache
+// eviction is useful and multi-minute backoff loops only stall the campaign worker.
+func isOOMInfraError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "reference_oom") ||
+		strings.Contains(msg, "out of memory") ||
+		strings.Contains(msg, "outofmemoryerror")
+}
+
 // retryInfra calls fn again while it fails with adapter.ErrInfra, up to one attempt per delay.
-// Setup faults are returned at once, because waiting does not fix them.
+// Setup faults are returned at once; OOM infra faults retry at most once (first delay) so
+// deterministic VRAM ceilings fail fast instead of looping for 8+ minutes of backoff.
 func retryInfra(ctx context.Context, fn func() error) error {
 	err := fn()
-	for _, delay := range infraRetryDelays {
+	for attempt, delay := range infraRetryDelays {
 		if ctx.Err() != nil || !errors.Is(err, adapter.ErrInfra) || errors.Is(err, adapter.ErrSetup) {
+			return err
+		}
+		if attempt >= 1 && isOOMInfraError(err) {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "evaluation infrastructure failed, next attempt in %s: %v\n", delay, err)

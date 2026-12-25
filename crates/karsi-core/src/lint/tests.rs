@@ -1509,3 +1509,75 @@ def run(x):
         let rep_ok2 = lint_kernel_source(&ok_cache_only, &PreflightPolicy::default());
         assert!(rep_ok2.passed, "cache_modifier alone must pass: {rep_ok2:?}");
     }
+
+    #[test]
+    fn kp21_allows_combine_fn_callback_in_associative_scan_and_reduce() {
+        let kw_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _seg_add(eid_l, cnt_l, eid_r, cnt_r):
+    same = eid_l == eid_r
+    return eid_r, tl.where(same, cnt_l + cnt_r, cnt_r)
+
+@triton.jit
+def _scatter_sort_kernel(ids_ptr, out_ptr, TILE_N: tl.constexpr):
+    offs = tl.arange(0, TILE_N)
+    s_eid = tl.load(ids_ptr + offs)
+    ones = tl.full([TILE_N], 1, dtype=tl.int32)
+    _, rank_inc = tl.associative_scan((s_eid, ones), axis=0, combine_fn=_seg_add)
+    tl.store(out_ptr + offs, rank_inc - 1)
+
+def run(x):
+    y = torch.empty_like(x)
+    _scatter_sort_kernel[(1,)](x, y, TILE_N=64)
+    return y
+"#;
+        let rep_kw = lint_kernel_source(kw_src, &PreflightPolicy::default());
+        assert!(
+            rep_kw.passed,
+            "combine_fn=_seg_add helper must be treated as reachable: {rep_kw:?}"
+        );
+
+        let pos_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _max_fn(a, b):
+    return tl.where(a > b, a, b)
+
+@triton.jit
+def _reduce_kernel(x_ptr, out_ptr, TILE_N: tl.constexpr):
+    offs = tl.arange(0, TILE_N)
+    v = tl.load(x_ptr + offs)
+    m = tl.reduce(v, 0, _max_fn)
+    tl.store(out_ptr, m)
+
+def run(x):
+    y = torch.empty((1,), dtype=x.dtype, device=x.device)
+    _reduce_kernel[(1,)](x, y, TILE_N=64)
+    return y
+"#;
+        let rep_pos = lint_kernel_source(pos_src, &PreflightPolicy::default());
+        assert!(
+            rep_pos.passed,
+            "positional combine_fn helper in tl.reduce must be reachable: {rep_pos:?}"
+        );
+
+        let with_dead = format!(
+            "{kw_src}\n@triton.jit\ndef _unused_helper(a, b):\n    return a + b\n"
+        );
+        let rep_dead = lint_kernel_source(&with_dead, &PreflightPolicy::default());
+        assert!(
+            !rep_dead.passed
+                && rep_dead
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("_unused_helper")),
+            "unused @triton.jit helper alongside combine_fn must still fail KP21: {rep_dead:?}"
+        );
+    }

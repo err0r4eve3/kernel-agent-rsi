@@ -1277,8 +1277,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         if reachable_jit.contains(callee) {
                             continue;
                         }
-                        let call_re =
-                            Regex::new(&format!(r"\b{}\s*\(", regex::escape(callee))).unwrap();
+                        let esc = regex::escape(callee);
+                        let call_re = Regex::new(&format!(
+                            r"\b{esc}\s*\(|\b(?:combine_fn|fn)\s*=\s*{esc}\b|\btl\.(?:associative_scan|reduce)\s*\([\s\S]*?,\s*{esc}\s*(?:,|\))"
+                        ))
+                        .unwrap();
                         if call_re.is_match(body) && reachable_jit.insert(callee.clone()) {
                             queue.push_back(callee.clone());
                         }

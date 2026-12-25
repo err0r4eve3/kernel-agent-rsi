@@ -107,12 +107,14 @@ func cmdLint(args []string) error {
 
 func cmdDiag(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical|ir> [flags]")
+		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical|ir|ir-diff> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)
 	file := fs.String("file", "", "compiler, sanitizer, IR, or check log path")
-	irFormat := fs.String("format", "auto", "IR format hint: auto|ptx|llvm|ttgir (for diag ir)")
+	ctrlFile := fs.String("control-file", "", "control/parent IR file path (for ir-diff)")
+	irFormat := fs.String("format", "auto", "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|riscv-v (for diag ir|ir-diff)")
+	irFamily := fs.String("family", "", "intended transformation family (for diag ir-diff)")
 	ctrlLog := fs.String("control-log", "", "control compiler log path (for resource-diff)")
 	candLog := fs.String("candidate-log", "", "candidate compiler log path (for resource-diff)")
 	archSpecPath := fs.String("arch-spec", "", "optional arch-spec JSON path (for resource-diff)")
@@ -206,6 +208,19 @@ func cmdDiag(args []string) error {
 		return printJSON(rep)
 	case "ir":
 		rep, err := c.DiagnoseIR(string(raw), *irFormat)
+		if err != nil {
+			return err
+		}
+		return printJSON(rep)
+	case "ir-diff":
+		if *ctrlFile == "" {
+			return fmt.Errorf("--control-file is required for diag ir-diff")
+		}
+		cb, err := os.ReadFile(*ctrlFile)
+		if err != nil {
+			return err
+		}
+		rep, err := c.DiffLoweredIR(string(cb), string(raw), *irFormat, *irFamily)
 		if err != nil {
 			return err
 		}

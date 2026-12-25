@@ -329,7 +329,7 @@ func buildExtractedEvidence(t Trajectory, pkt DistillEvidencePacket) rsi.Extract
 	fc := strings.ToLower(strings.TrimSpace(t.FailClass))
 	isTypo := strings.Contains(fc, "syntax") || strings.Contains(fc, "typo") || strings.Contains(fc, "nameerror")
 	speedupRatio := pkt.MeasuredEvidence["speedup_median"]
-	return rsi.ExtractedEvidence{
+	ev := rsi.ExtractedEvidence{
 		CorrectnessPass:          v == "GAIN" || v == "REGRESSION",
 		ErrRatio:                 0.0,
 		EngagementVerified:       v == "GAIN" && !t.IsAntiHackNegative,
@@ -340,6 +340,16 @@ func buildExtractedEvidence(t Trajectory, pkt DistillEvidencePacket) rsi.Extract
 		HasResourceOrCounterDrop: v == "REGRESSION" && speedupRatio <= 0.92,
 		MeasuredEvidence:         pkt.MeasuredEvidence,
 	}
+	traceLow := strings.ToLower(t.TraceExcerpt + " " + pkt.TraceExcerpt)
+	if strings.Contains(traceLow, "ir-diff(") || strings.Contains(traceLow, "ir_noop=") ||
+		strings.Contains(traceLow, "noop=true") || strings.Contains(traceLow, "isa_noop") ||
+		strings.Contains(traceLow, "false_dep_blocking=") {
+		ev.IRRealizationChecked = true
+		ev.IRNoOp = strings.Contains(traceLow, "ir_noop=true") || strings.Contains(traceLow, "noop=true") || strings.Contains(traceLow, "isa_noop=true")
+		ev.IRTransformationRealized = !ev.IRNoOp && !strings.Contains(traceLow, "realized=false")
+		ev.PostRAFalseDepBlocked = strings.Contains(traceLow, "false_dep_blocking=true")
+	}
+	return ev
 }
 
 func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.ExtractedEvidence) DistillOutput {

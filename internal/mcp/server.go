@@ -45,7 +45,7 @@ type Server struct {
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
 // Includes read-only static resource/spill diagnostics (diag_resource_diff, diag_ptxas) so
 // container environments without hardware PMU counter privileges retain occupancy diagnostics.
-var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "diag_resource_diff", "diag_ptxas", "recall"}
+var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_ir", "recall"}
 
 func (s *Server) offers(name string) bool {
 	if s.NoFinish && (name == "campaign_finish" || name == "campaign_start") {
@@ -341,6 +341,8 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return s.toolDiagResourceDiff(argsRaw)
 	case "diag_numerical":
 		return s.toolDiagNumerical(argsRaw)
+	case "diag_ir":
+		return s.toolDiagIR(argsRaw)
 	case "router_fit":
 		return s.toolRouterFit(argsRaw)
 	case "hw_get":

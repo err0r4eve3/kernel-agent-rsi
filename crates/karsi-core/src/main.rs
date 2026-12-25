@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use karsi_core::diag::{
-    amdahl_rank, diagnose_lowered_ir, parse_compiler_diag, parse_ptxas_output,
+    amdahl_rank, diagnose_lowered_ir, diff_lowered_ir, parse_compiler_diag, parse_ptxas_output,
     parse_sanitizer_output, AmdahlOpInput,
 };
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
@@ -138,11 +138,20 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         max_errors: usize,
     },
-    /// Static counter-free diagnosis of lowered IR (PTX, LLVM IR, TTGIR).
+    /// Static counter-free diagnosis of lowered IR (PTX, LLVM IR, TTGIR, AMDGCN, SASS, RISC-V V).
     IrDiag {
         ir_file: PathBuf,
         #[arg(long)]
         format: Option<String>,
+    },
+    /// Contrastive lowered IR diff verifying PAIR-V realization and post-RA false dependences.
+    IrDiff {
+        control_file: PathBuf,
+        candidate_file: PathBuf,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        family: Option<String>,
     },
     /// Analytical FlashMLA / FlashAttention / sparse attention Roofline and byte-floor check.
     AttentionRoofline {
@@ -379,6 +388,21 @@ fn run() -> Result<u8, String> {
         }
         Cmd::IrDiag { ir_file, format } => {
             let rep = diagnose_lowered_ir(&read_text(&ir_file)?, format.as_deref());
+            print_json(&rep)?;
+            Ok(0)
+        }
+        Cmd::IrDiff {
+            control_file,
+            candidate_file,
+            format,
+            family,
+        } => {
+            let rep = diff_lowered_ir(
+                &read_text(&control_file)?,
+                &read_text(&candidate_file)?,
+                format.as_deref(),
+                family.as_deref(),
+            );
             print_json(&rep)?;
             Ok(0)
         }

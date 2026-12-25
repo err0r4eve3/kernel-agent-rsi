@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 
 use crate::diag::{
     amdahl_rank, diagnose_lowered_ir, diagnose_numerical_failure, diff_compiler_resources,
-    parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output, AmdahlOpInput,
-    NumericalDiagRequest,
+    diff_lowered_ir, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output,
+    AmdahlOpInput, NumericalDiagRequest,
 };
 use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
@@ -553,6 +553,26 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             serde_json::to_value(diagnose_lowered_ir(&inp.ir_text, inp.format_hint.as_deref()))
                 .map_err(|e| e.to_string())
+        }
+
+        "diag_ir_diff" => {
+            #[derive(Deserialize)]
+            struct In {
+                control_ir: String,
+                candidate_ir: String,
+                #[serde(default)]
+                format_hint: Option<String>,
+                #[serde(default)]
+                intended_family: Option<String>,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(diff_lowered_ir(
+                &inp.control_ir,
+                &inp.candidate_ir,
+                inp.format_hint.as_deref(),
+                inp.intended_family.as_deref(),
+            ))
+            .map_err(|e| e.to_string())
         }
 
         "lint_kernel" => {

@@ -141,6 +141,62 @@ func (s *Server) toolDiagNumerical(argsRaw json.RawMessage) map[string]any {
 	return wrapToolResult(rep, false)
 }
 
+func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
+	if s.Verifier == nil {
+		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
+	}
+	var args struct {
+		Path           string `json:"path"`
+		IRText         string `json:"ir_text"`
+		ControlPath    string `json:"control_path"`
+		ControlIR      string `json:"control_ir"`
+		Format         string `json:"format"`
+		IntendedFamily string `json:"intended_family"`
+	}
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	candIR := args.IRText
+	if candIR == "" && args.Path != "" {
+		resolved, err := s.resolveReadPath(args.Path)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		b, err := os.ReadFile(resolved)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		candIR = string(b)
+	}
+	if strings.TrimSpace(candIR) == "" {
+		return wrapToolResult(map[string]any{"error": "ir_text or path is required"}, true)
+	}
+	ctrlIR := args.ControlIR
+	if ctrlIR == "" && args.ControlPath != "" {
+		resolved, err := s.resolveReadPath(args.ControlPath)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		b, err := os.ReadFile(resolved)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		ctrlIR = string(b)
+	}
+	if strings.TrimSpace(ctrlIR) != "" {
+		rep, err := s.Verifier.DiffLoweredIR(ctrlIR, candIR, args.Format, args.IntendedFamily)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		return wrapToolResult(rep, false)
+	}
+	rep, err := s.Verifier.DiagnoseIR(candIR, args.Format)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	return wrapToolResult(rep, false)
+}
+
 func (s *Server) toolAmdahlRank(argsRaw json.RawMessage) map[string]any {
 	if s.Verifier == nil {
 		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)

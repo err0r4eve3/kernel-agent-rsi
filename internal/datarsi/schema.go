@@ -212,23 +212,27 @@ type FailureCluster struct {
 
 // QualityAudit summarizes dataset health checks distilled from AutoSFT and Meta-Autodata.
 type QualityAudit struct {
-	CampaignID           string            `json:"campaign_id"`
-	TotalTrajectories    int               `json:"total_trajectories"`
-	PositiveCount        int               `json:"positive_count"`
-	NegativeCount        int               `json:"negative_count"`
-	AntiHackNegatives    int               `json:"anti_hack_negatives"`
-	MaskedCount          int               `json:"masked_count"`
-	RegradedCount        int               `json:"regraded_count"`
-	ChainCount           int               `json:"chain_count"`
-	CompileRecoveries    int               `json:"compile_recoveries"`
-	ChainRecoveryRate    float64           `json:"chain_recovery_rate"`
-	TemplateDupClusters  int               `json:"template_dup_clusters"`
-	TemplateDupExcess    int               `json:"template_dup_excess"`
-	ZeroVarianceGroups   int               `json:"zero_variance_groups"`
-	DifficultyCounts     map[string]int    `json:"difficulty_counts"`
-	TopFailureClusters   []FailureCluster  `json:"top_failure_clusters"`
-	DatasetManifests     []DatasetManifest `json:"dataset_manifests,omitempty"`
-	HarnessVersionsCount int               `json:"harness_versions_count,omitempty"`
+	CampaignID                       string            `json:"campaign_id"`
+	TotalTrajectories                int               `json:"total_trajectories"`
+	PositiveCount                    int               `json:"positive_count"`
+	NegativeCount                    int               `json:"negative_count"`
+	AntiHackNegatives                int               `json:"anti_hack_negatives"`
+	MaskedCount                      int               `json:"masked_count"`
+	RegradedCount                    int               `json:"regraded_count"`
+	ChainCount                       int               `json:"chain_count"`
+	CompileRecoveries                int               `json:"compile_recoveries"`
+	ChainRecoveryRate                float64           `json:"chain_recovery_rate"`
+	TemplateDupClusters              int               `json:"template_dup_clusters"`
+	TemplateDupExcess                int               `json:"template_dup_excess"`
+	ZeroVarianceGroups               int               `json:"zero_variance_groups"`
+	DifficultyCounts                 map[string]int    `json:"difficulty_counts"`
+	TopFailureClusters               []FailureCluster  `json:"top_failure_clusters"`
+	DatasetManifests                 []DatasetManifest `json:"dataset_manifests,omitempty"`
+	HarnessVersionsCount             int               `json:"harness_versions_count,omitempty"`
+	VerifiedProgressSteps            int               `json:"verified_progress_steps,omitempty"`
+	FailedChainsWithVerifiedProgress int               `json:"failed_chains_with_verified_progress,omitempty"`
+	SuccessChainsWithSemanticRegress int               `json:"successful_chains_with_semantic_regression,omitempty"`
+	SuppressedSelfCertSteps          int               `json:"suppressed_self_cert_steps,omitempty"`
 }
 
 // TeacherDiagnosis stores the bounded, loss-masked InScribe concept diagnosis (arXiv:2612.30546 App. D.3).
@@ -281,4 +285,8 @@ type DataSampleV2 struct {
 	HintVariant         string            `json:"hint_variant,omitempty"`     // clean | hinted
 	HintLossMasked      bool              `json:"hint_loss_masked,omitempty"` // true on hinted records
 	TeacherHint         *TeacherDiagnosis `json:"teacher_hint,omitempty"`
+	StateProgress       float64           `json:"state_progress,omitempty"`
+	ChecklistGain       float64           `json:"checklist_gain,omitempty"`
+	ProcessCredit       float64           `json:"process_credit,omitempty"`
+	SemanticRegression  bool              `json:"semantic_regression,omitempty"`
 }

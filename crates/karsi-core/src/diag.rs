@@ -1018,7 +1018,7 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
     }
 }
 
-/// Counter-free static diagnosis for lowered IR (PTX, LLVM IR, TTGIR/MLIR).
+/// Counter-free static diagnosis for lowered IR (PTX, LLVM IR, TTGIR/MLIR, AMDGCN, SASS, RISC-V V).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrDiagReport {
     pub format: String,
@@ -1029,7 +1029,43 @@ pub struct IrDiagReport {
     pub scalar_op_count: usize,
     pub scalar_op_ratio: f64,
     pub spill_op_count: usize,
+    #[serde(default)]
+    pub false_war_count: usize,
+    #[serde(default)]
+    pub false_waw_count: usize,
+    #[serde(default)]
+    pub unique_phys_regs: usize,
+    #[serde(default)]
+    pub max_dep_chain_depth: usize,
+    #[serde(default)]
+    pub cross_unit_interleave_ratio: f64,
+    #[serde(default)]
+    pub max_live_range_span: usize,
+    #[serde(default)]
+    pub probe_opportunities: Vec<String>,
     pub dominant_bound: String,
+    pub summary: String,
+    pub hints: Vec<String>,
+}
+
+/// Contrastive IR diff report checking PAIR-V transformation realization and post-RA false dependences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrDiffReport {
+    pub format: String,
+    pub intended_family: String,
+    pub ir_noop: bool,
+    pub transformation_realized: bool,
+    pub false_dep_blocking: bool,
+    pub delta_false_war: i64,
+    pub delta_false_waw: i64,
+    pub delta_dep_depth: i64,
+    pub delta_interleave_ratio: f64,
+    pub delta_live_range_span: i64,
+    pub delta_spill_ops: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrealized_reason: Option<String>,
+    pub control: IrDiagReport,
+    pub candidate: IrDiagReport,
     pub summary: String,
     pub hints: Vec<String>,
 }
@@ -1040,12 +1076,812 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
             return h;
         }
     }
+    let re_sass = Regex::new(r"\b(?:FFMA|HMMA|IMAD|LDG\.|LDS\.|STG\.|BAR\.SYNC)\b").unwrap();
+    let re_amd_pure = Regex::new(r"\b(?:v_(?:add|sub|mul|fma|xor|and|or|min|max|mov|lshl|lshr)_|s_(?:add|mul|mov|and|or|endpgm))").unwrap();
+    let re_rvv = Regex::new(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b").unwrap();
     if ir_text.contains(".visible .entry") || ir_text.contains("ld.global") || ir_text.contains("bar.sync") {
         "ptx".into()
     } else if ir_text.contains("tt.load") || ir_text.contains("tt.store") || ir_text.contains("triton_gpu") {
         "ttgir".into()
+    } else if ir_text.contains("v_mfma_")
+        || ir_text.contains("global_load_")
+        || ir_text.contains("buffer_load_")
+        || ir_text.contains("ds_read")
+        || ir_text.contains("s_waitcnt")
+        || ir_text.contains("s_barrier")
+        || re_amd_pure.is_match(ir_text)
+    {
+        "amdgcn".into()
+    } else if re_sass.is_match(ir_text) {
+        "sass".into()
+    } else if re_rvv.is_match(ir_text) {
+        "riscv-v".into()
     } else {
         "llvm".into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IrUnit {
+    MemLoad,
+    MemStore,
+    ComputeMma,
+    ComputeValu,
+    ComputeBitSfu,
+    ScalarAddr,
+    Sync,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct IrFlowStats {
+    false_war_count: usize,
+    false_waw_count: usize,
+    unique_phys_regs: usize,
+    max_dep_chain_depth: usize,
+    cross_unit_interleave_ratio: f64,
+    max_live_range_span: usize,
+    probe_opportunities: Vec<String>,
+}
+
+fn strip_inline_comment(line: &str) -> &str {
+    let mut s = line;
+    if let Some(i) = s.find("//") {
+        s = &s[..i];
+    }
+    if let Some(i) = s.find(';') {
+        s = &s[..i];
+    }
+    if let Some(i) = s.find('#') {
+        s = &s[..i];
+    }
+    s.trim()
+}
+
+fn is_ir_code_line(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(';')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with('{')
+        || trimmed.ends_with(':')
+        || trimmed.starts_with("define ")
+        || trimmed.starts_with("declare ")
+        || trimmed.starts_with("func.func")
+    {
+        return None;
+    }
+    let clean = strip_inline_comment(trimmed);
+    if clean.is_empty() || clean.ends_with(':') {
+        return None;
+    }
+    Some(clean)
+}
+
+fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
+    if low.contains("bar.sync")
+        || low.contains("barrier.sync")
+        || low.contains("membar")
+        || low.contains("s_barrier")
+        || low.contains("s.barrier")
+        || low.contains("s_waitcnt")
+        || low.contains("syncthreads")
+        || low.contains("gpu.barrier")
+        || low.contains("fence ")
+        || low.contains("set_cross_flag")
+        || low.contains("wait_cross_flag")
+    {
+        return IrUnit::Sync;
+    }
+    if format == "ptx" {
+        if low.starts_with("ld.global") || low.starts_with("ld.shared") || low.starts_with("ld.local") || low.starts_with("cp.async") {
+            return IrUnit::MemLoad;
+        }
+        if low.starts_with("st.global") || low.starts_with("st.shared") || low.starts_with("st.local") {
+            return IrUnit::MemStore;
+        }
+        if low.starts_with("mma.") || low.starts_with("wmma.") || low.starts_with("wgmma.") {
+            return IrUnit::ComputeMma;
+        }
+        if low.starts_with("xor.") || low.starts_with("and.") || low.starts_with("or.") || low.starts_with("not.")
+            || low.starts_with("ex2.") || low.starts_with("rcp.") || low.starts_with("rsqrt.") || low.starts_with("sin.") || low.starts_with("cos.")
+        {
+            return IrUnit::ComputeBitSfu;
+        }
+        if low.starts_with("fma.") || low.starts_with("add.f") || low.starts_with("mul.f") || low.starts_with("min.") || low.starts_with("max.") {
+            return IrUnit::ComputeValu;
+        }
+        if low.starts_with("add.s") || low.starts_with("add.u") || low.starts_with("mad.lo") || low.starts_with("mul.lo")
+            || low.starts_with("shl.") || low.starts_with("shr.") || low.starts_with("setp.") || low.starts_with("selp.")
+            || low.starts_with("mov.u") || low.starts_with("mov.s") || low.starts_with("lea") || low.starts_with("bra ")
+        {
+            return IrUnit::ScalarAddr;
+        }
+        return IrUnit::Other;
+    }
+    if format == "amdgcn" {
+        if low.starts_with("global_load") || low.starts_with("buffer_load") || low.starts_with("ds_read") || low.starts_with("flat_load") {
+            return IrUnit::MemLoad;
+        }
+        if low.starts_with("global_store") || low.starts_with("buffer_store") || low.starts_with("ds_write") || low.starts_with("flat_store") {
+            return IrUnit::MemStore;
+        }
+        if low.starts_with("v_mfma") || low.starts_with("v_wmma") {
+            return IrUnit::ComputeMma;
+        }
+        if low.starts_with("v_xor") || low.starts_with("v_and") || low.starts_with("v_or") || low.starts_with("v_exp")
+            || low.starts_with("v_rcp") || low.starts_with("v_rsq") || low.starts_with("v_log")
+        {
+            return IrUnit::ComputeBitSfu;
+        }
+        if low.starts_with("v_") {
+            return IrUnit::ComputeValu;
+        }
+        if low.starts_with("s_") {
+            return IrUnit::ScalarAddr;
+        }
+        return IrUnit::Other;
+    }
+    if format == "sass" {
+        if low.starts_with("ldg.") || low.starts_with("lds.") || low.starts_with("ld.") {
+            return IrUnit::MemLoad;
+        }
+        if low.starts_with("stg.") || low.starts_with("sts.") || low.starts_with("st.") {
+            return IrUnit::MemStore;
+        }
+        if low.starts_with("hmma") || low.starts_with("mma") || low.starts_with("imma") {
+            return IrUnit::ComputeMma;
+        }
+        if low.starts_with("lop3") || low.starts_with("mufu") || low.starts_with("shfl") || low.starts_with("xor") {
+            return IrUnit::ComputeBitSfu;
+        }
+        if low.starts_with("ffma") || low.starts_with("fadd") || low.starts_with("fmul") || low.starts_with("fmnmx") {
+            return IrUnit::ComputeValu;
+        }
+        if low.starts_with("imad") || low.starts_with("iadd") || low.starts_with("lea") || low.starts_with("mov") || low.starts_with("bra") {
+            return IrUnit::ScalarAddr;
+        }
+        return IrUnit::Other;
+    }
+    if format == "riscv-v" {
+        if low.starts_with("vle") || low.starts_with("vlse") || low.starts_with("vluxei") || low.starts_with("vload") {
+            return IrUnit::MemLoad;
+        }
+        if low.starts_with("vse") || low.starts_with("vsse") || low.starts_with("vsuxei") || low.starts_with("vstore") {
+            return IrUnit::MemStore;
+        }
+        if low.starts_with("vxor") || low.starts_with("vand") || low.starts_with("vor") || low.starts_with("vnot") || low.starts_with("vsrl") || low.starts_with("vsll") {
+            return IrUnit::ComputeBitSfu;
+        }
+        if low.starts_with("v") && !low.starts_with("vset") {
+            return IrUnit::ComputeValu;
+        }
+        if low.starts_with("add") || low.starts_with("addi") || low.starts_with("slli") || low.starts_with("mul") || low.starts_with("vset") {
+            return IrUnit::ScalarAddr;
+        }
+        return IrUnit::Other;
+    }
+    // llvm / ttgir
+    if low.contains("load ") || low.contains("tt.load") {
+        IrUnit::MemLoad
+    } else if low.contains("store ") || low.contains("tt.store") {
+        IrUnit::MemStore
+    } else if low.contains("mfma") || low.contains("mma") || low.contains("tt.dot") {
+        IrUnit::ComputeMma
+    } else if low.contains(" xor ") || low.contains(" and ") || low.contains(" or ") || low.contains("exp2") || low.contains("rcp") {
+        IrUnit::ComputeBitSfu
+    } else if low.contains("fadd") || low.contains("fmul") || low.contains("fma") || low.contains("fsub") || low.contains("arith.addf") || low.contains("arith.mulf") {
+        IrUnit::ComputeValu
+    } else if low.contains("getelementptr") || low.contains(" add i") || low.contains(" mul i") || low.contains(" icmp ") || low.contains("arith.addi") {
+        IrUnit::ScalarAddr
+    } else {
+        IrUnit::Other
+    }
+}
+
+fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
+    let t = tok.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '{' | '}' | '[' | ']'));
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let low = t.to_ascii_lowercase();
+    match format {
+        "ptx" => {
+            if let Some(rest) = low.strip_prefix('%') {
+                if rest.starts_with("rd") || rest.starts_with('r') || rest.starts_with('f') || rest.starts_with('h') || rest.starts_with('p') {
+                    return vec![low];
+                }
+            }
+            Vec::new()
+        }
+        "amdgcn" => {
+            let re_range = Regex::new(r"^([vas])\[(\d+):(\d+)\]$").unwrap();
+            if let Some(c) = re_range.captures(&low) {
+                let prefix = &c[1];
+                if let (Ok(lo), Ok(hi)) = (c[2].parse::<u32>(), c[3].parse::<u32>()) {
+                    if hi >= lo && hi - lo <= 16 {
+                        return (lo..=hi).map(|n| format!("{prefix}{n}")).collect();
+                    }
+                }
+            }
+            if (low.starts_with('v') || low.starts_with('a') || low.starts_with('s'))
+                && low.len() >= 2
+                && low[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
+                return vec![low];
+            }
+            Vec::new()
+        }
+        "sass" => {
+            if let Some(rest) = low.strip_prefix("ur").or_else(|| low.strip_prefix("sr")) {
+                if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()) {
+                    return vec![low];
+                }
+            }
+            if low.starts_with('r') && low.len() >= 2 && low[1..].chars().all(|ch| ch.is_ascii_digit()) {
+                return vec![low];
+            }
+            Vec::new()
+        }
+        "riscv-v" => {
+            if let Some(rest) = low.strip_prefix("vns") {
+                if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()) {
+                    return vec![low];
+                }
+            }
+            if low.starts_with('v') && low.len() >= 2 && low[1..].chars().all(|ch| ch.is_ascii_digit()) {
+                return vec![low];
+            }
+            if (low.starts_with('a') || low.starts_with('t') || low.starts_with('s') || low.starts_with('x'))
+                && low.len() >= 2
+                && low[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
+                return vec![low];
+            }
+            Vec::new()
+        }
+        _ => {
+            if low.starts_with('%') && low.len() >= 2 {
+                vec![low]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn is_scalar_addr_reg(reg: &str, format: &str) -> bool {
+    match format {
+        "ptx" => reg.starts_with("%rd"),
+        "amdgcn" => reg.starts_with('s'),
+        "sass" => reg.starts_with("ur") || reg.starts_with("sr"),
+        "riscv-v" => !reg.starts_with('v'),
+        _ => false,
+    }
+}
+
+fn canonical_assoc_stem(op: &str) -> String {
+    let mut s = op.trim().to_ascii_lowercase();
+    if let Some(dot) = s.split('.').next() {
+        if !matches!(dot, "arith" | "llvm") {
+            s = dot.to_string();
+        } else if let Some(rest) = s.strip_prefix("arith.") {
+            s = rest.to_string();
+        }
+    }
+    if let Some(rest) = s.strip_prefix("v_").or_else(|| s.strip_prefix("s_")) {
+        s = rest.to_string();
+    }
+    if let Some(first) = s.split('_').next() {
+        s = first.to_string();
+    }
+    match s.as_str() {
+        "add" | "vadd" | "fadd" | "iadd" | "addi" => "add".into(),
+        "xor" | "vxor" => "xor".into(),
+        "min" | "vmin" | "fmnmx" => "min".into(),
+        "max" | "vmax" => "max".into(),
+        "or" | "vor" | "lop3" => "or".into(),
+        "fma" | "ffma" => "fma".into(),
+        _ => s,
+    }
+}
+
+fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
+    let re_tok = Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|[vas]\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)").unwrap();
+    for m in re_tok.find_iter(seg) {
+        for r in expand_reg_token(m.as_str(), format) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+}
+
+fn parse_inst_regs(line: &str, format: &str, unit: IrUnit) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+    // Returns (opcode_lower, defs, data_reads, addr_reads)
+    if format == "llvm" || format == "ttgir" {
+        let mut defs = Vec::new();
+        let mut reads = Vec::new();
+        let rhs = if let Some(eq) = line.find('=') {
+            extract_regs_from_segment(&line[..eq], format, &mut defs);
+            &line[eq + 1..]
+        } else {
+            line
+        };
+        let op = rhs
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        extract_regs_from_segment(rhs, format, &mut reads);
+        return (op, defs, reads, Vec::new());
+    }
+
+    let trimmed = line.trim();
+    // Strip optional PTX predicate guard `@%p1` / `@!%p1`.
+    let after_pred = if trimmed.starts_with('@') {
+        trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let (op_raw, rest) = match after_pred.split_once(char::is_whitespace) {
+        Some((o, r)) => (o, r.trim()),
+        None => (after_pred, ""),
+    };
+    let op = op_raw.to_ascii_lowercase();
+    if rest.is_empty() || matches!(unit, IrUnit::Sync) || op == "ret" || op == "exit" || op == "bra" || op == "s_endpgm" {
+        return (op, Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // Split top-level comma operands without breaking `[r1+r2]` or `v[0:3]`.
+    let mut ops: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in rest.chars() {
+        match ch {
+            '[' | '(' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' | ')' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                ops.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        ops.push(cur.trim().to_string());
+    }
+
+    let has_dst = !matches!(unit, IrUnit::MemStore);
+    let mut defs = Vec::new();
+    let mut data_reads = Vec::new();
+    let mut addr_reads = Vec::new();
+    let re_bracket = Regex::new(r"\[[^\]]+\]|\([^)]+\)").unwrap();
+
+    for (i, operand) in ops.iter().enumerate() {
+        if i == 0 && has_dst {
+            // For RISC-V stores and vsetvli, dst is already handled; extract def regs only.
+            extract_regs_from_segment(operand, format, &mut defs);
+            continue;
+        }
+        if matches!(unit, IrUnit::MemLoad | IrUnit::MemStore) {
+            let mut matched_addr = false;
+            for bm in re_bracket.find_iter(operand) {
+                matched_addr = true;
+                extract_regs_from_segment(bm.as_str(), format, &mut addr_reads);
+            }
+            if matched_addr {
+                let outside = re_bracket.replace_all(operand, " ");
+                extract_regs_from_segment(&outside, format, &mut data_reads);
+            } else if format == "amdgcn" && operand.trim_start().to_ascii_lowercase().starts_with("s[") {
+                extract_regs_from_segment(operand, format, &mut addr_reads);
+            } else if format == "riscv-v" {
+                let mut tmp = Vec::new();
+                extract_regs_from_segment(operand, format, &mut tmp);
+                for r in tmp {
+                    if is_scalar_addr_reg(&r, format) {
+                        if !addr_reads.contains(&r) {
+                            addr_reads.push(r);
+                        }
+                    } else if !data_reads.contains(&r) {
+                        data_reads.push(r);
+                    }
+                }
+            } else {
+                extract_regs_from_segment(operand, format, &mut data_reads);
+            }
+        } else {
+            extract_regs_from_segment(operand, format, &mut data_reads);
+        }
+    }
+    (op, defs, data_reads, addr_reads)
+}
+
+fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlowStats {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct InstInfo {
+        unit: IrUnit,
+        op_stem: String,
+        depth: usize,
+        defs: Vec<String>,
+        data_reads: Vec<String>,
+        addr_reads: Vec<String>,
+    }
+
+    let mut insts: Vec<InstInfo> = Vec::new();
+    let mut last_def: BTreeMap<String, usize> = BTreeMap::new();
+    let mut readers_since_def: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut first_def: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_use: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_regs: BTreeSet<String> = BTreeSet::new();
+    let mut ancestors: Vec<BTreeSet<usize>> = Vec::new();
+
+    let mut false_war_count = 0usize;
+    let mut false_waw_count = 0usize;
+
+    for raw in ir_text.lines() {
+        let Some(clean) = is_ir_code_line(raw) else {
+            continue;
+        };
+        let low = clean.to_ascii_lowercase();
+        let unit = classify_ir_unit(&low, format);
+        let (op, defs, data_reads, addr_reads) = parse_inst_regs(clean, format, unit);
+        let idx = insts.len();
+
+        let mut anc: BTreeSet<usize> = BTreeSet::new();
+        let mut depth = 1usize;
+
+        // Track true RAW dependencies from both data reads and scalar address reads.
+        for r in data_reads.iter().chain(addr_reads.iter()) {
+            all_regs.insert(r.clone());
+            last_use.insert(r.clone(), idx);
+            if let Some(&w_idx) = last_def.get(r) {
+                anc.insert(w_idx);
+                if let Some(pa) = ancestors.get(w_idx) {
+                    anc.extend(pa.iter().copied());
+                }
+                depth = depth.max(insts[w_idx].depth + 1);
+            }
+        }
+
+        // Diagnose post-RA false dependences on vector/data registers (PAIR-V §3.3).
+        // Scalar address registers are excluded from false WAR/WAW counting so base pointers do not trigger noise.
+        let is_post_ra_fmt = matches!(format, "ptx" | "amdgcn" | "sass" | "riscv-v");
+        if is_post_ra_fmt {
+            for d in &defs {
+                if is_scalar_addr_reg(d, format) && matches!(unit, IrUnit::ScalarAddr | IrUnit::MemLoad | IrUnit::MemStore) {
+                    continue;
+                }
+                if let Some(rlist) = readers_since_def.get(d) {
+                    if rlist.iter().any(|&r_idx| r_idx < idx && !anc.contains(&r_idx)) {
+                        false_war_count += 1;
+                    }
+                }
+                if let Some(&w_idx) = last_def.get(d) {
+                    let has_readers = readers_since_def.get(d).map(|v| !v.is_empty()).unwrap_or(false);
+                    if (!has_readers && w_idx < idx) || (w_idx < idx && !anc.contains(&w_idx)) {
+                        false_waw_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Update state after checking current instruction against prior reads/writes.
+        for r in &data_reads {
+            readers_since_def.entry(r.clone()).or_default().push(idx);
+        }
+        for r in &addr_reads {
+            readers_since_def.entry(r.clone()).or_default().push(idx);
+        }
+        for d in &defs {
+            all_regs.insert(d.clone());
+            first_def.entry(d.clone()).or_insert(idx);
+            last_def.insert(d.clone(), idx);
+            readers_since_def.insert(d.clone(), Vec::new());
+        }
+
+        ancestors.push(anc);
+        let op_stem = canonical_assoc_stem(&op);
+        insts.push(InstInfo {
+            unit,
+            op_stem,
+            depth,
+            defs,
+            data_reads,
+            addr_reads,
+        });
+    }
+
+    let max_dep_chain_depth = insts.iter().map(|i| i.depth).max().unwrap_or(0);
+    let unique_phys_regs = all_regs.len();
+
+    let mut max_live_range_span = 0usize;
+    for (reg, def_idx) in &first_def {
+        if let Some(&use_idx) = last_use.get(reg) {
+            if use_idx > *def_idx {
+                max_live_range_span = max_live_range_span.max(use_idx - def_idx);
+            }
+        }
+    }
+
+    // Cross-unit interleave ratio over active non-sync/non-scalar-addr instructions.
+    let active_units: Vec<IrUnit> = insts
+        .iter()
+        .map(|i| i.unit)
+        .filter(|u| !matches!(u, IrUnit::Sync | IrUnit::ScalarAddr | IrUnit::Other))
+        .collect();
+    let cross_unit_interleave_ratio = if active_units.len() >= 2 {
+        let switches = active_units.windows(2).filter(|w| w[0] != w[1]).count();
+        switches as f64 / (active_units.len() - 1) as f64
+    } else {
+        0.0
+    };
+
+    let mut unit_counts: BTreeMap<u8, usize> = BTreeMap::new();
+    for u in &active_units {
+        let key = match u {
+            IrUnit::MemLoad => 1,
+            IrUnit::MemStore => 2,
+            IrUnit::ComputeMma => 3,
+            IrUnit::ComputeValu => 4,
+            IrUnit::ComputeBitSfu => 5,
+            _ => 0,
+        };
+        if key > 0 {
+            *unit_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let active_unit_kinds = unit_counts.values().filter(|&&c| c >= 2).count();
+
+    let mut opps = Vec::new();
+    // F1: Dependence depth reduction (same associative op stem chain depth >= 4).
+    let mut f1_hit = false;
+    if max_dep_chain_depth >= 4 {
+        for (idx, ins) in insts.iter().enumerate() {
+            if ins.depth >= 4
+                && matches!(ins.op_stem.as_str(), "add" | "xor" | "min" | "max" | "or" | "fma")
+            {
+                let same_stem_anc = ancestors[idx]
+                    .iter()
+                    .filter(|&&a| insts[a].op_stem == ins.op_stem)
+                    .count();
+                if same_stem_anc >= 2 {
+                    f1_hit = true;
+                    break;
+                }
+            }
+        }
+    }
+    if f1_hit {
+        opps.push("F1_DEPENDENCE_DEPTH_REDUCTION".into());
+    }
+
+    // F2: Cross-unit interleaving.
+    if active_unit_kinds >= 2 && cross_unit_interleave_ratio < 0.35 {
+        opps.push("F2_CROSS_UNIT_INTERLEAVE".into());
+    }
+
+    // F3: Critical chain first.
+    if max_dep_chain_depth >= 4 {
+        if let Some((crit_idx, _)) = insts.iter().enumerate().max_by_key(|(_, i)| i.depth) {
+            let crit_root = ancestors[crit_idx].iter().copied().min().unwrap_or(crit_idx);
+            let has_short_before = (0..crit_root).any(|i| {
+                !matches!(insts[i].unit, IrUnit::Sync | IrUnit::ScalarAddr | IrUnit::Other)
+                    && insts[i].depth <= 2
+                    && !ancestors[crit_idx].contains(&i)
+            });
+            if has_short_before {
+                opps.push("F3_CRITICAL_CHAIN_FIRST".into());
+            }
+        }
+    }
+
+    // F4: Live range and rematerialization.
+    if max_live_range_span >= 8 && (spill_op_count > 0 || unique_phys_regs >= 24) {
+        opps.push("F4_LIVE_RANGE_REMAT".into());
+    }
+
+    // F5: Interleaving memory loads and independent computation.
+    for (idx, ins) in insts.iter().enumerate() {
+        if ins.unit != IrUnit::MemLoad || ins.defs.is_empty() {
+            continue;
+        }
+        let end_win = (idx + 3).min(insts.len());
+        let consumed_soon = (idx + 1..end_win).any(|j| {
+            insts[j].data_reads.iter().any(|r| ins.defs.contains(r))
+                || insts[j].addr_reads.iter().any(|r| ins.defs.contains(r))
+        });
+        if consumed_soon {
+            let has_indep_compute = insts.iter().enumerate().any(|(k, other)| {
+                k != idx
+                    && matches!(other.unit, IrUnit::ComputeMma | IrUnit::ComputeValu | IrUnit::ComputeBitSfu)
+                    && !ancestors[k].contains(&idx)
+                    && !other.defs.iter().any(|d| ins.data_reads.contains(d) || ins.addr_reads.contains(d))
+            });
+            if has_indep_compute {
+                opps.push("F5_LOAD_COMPUTE_OVERLAP".into());
+                break;
+            }
+        }
+    }
+
+    // Post-RA false dependence recoloring opportunity.
+    if false_war_count + false_waw_count >= 2 {
+        opps.push("POST_RA_FALSE_DEP_RECOLOR".into());
+    }
+
+    IrFlowStats {
+        false_war_count,
+        false_waw_count,
+        unique_phys_regs,
+        max_dep_chain_depth,
+        cross_unit_interleave_ratio,
+        max_live_range_span,
+        probe_opportunities: opps,
+    }
+}
+
+fn normalized_ir_skeleton(ir_text: &str, mask_regs: bool) -> Vec<String> {
+    let re_ws = Regex::new(r"\s+").unwrap();
+    let re_reg_num = Regex::new(r"(%[a-zA-Z]+|\b(?:vns|ur|sr|[vVaAsSrRtTxX]))\d+").unwrap();
+    let mut out = Vec::new();
+    for raw in ir_text.lines() {
+        let Some(clean) = is_ir_code_line(raw) else {
+            continue;
+        };
+        let norm = re_ws.replace_all(clean, " ").trim().to_ascii_lowercase();
+        let line = if mask_regs {
+            re_reg_num.replace_all(&norm, "$1<R>").into_owned()
+        } else {
+            norm
+        };
+        out.push(line);
+    }
+    out
+}
+
+/// Compares control and candidate lowered IR to verify PAIR-V transformation realization,
+/// detect compiler-eliminated `ir_noop` edits, and flag post-RA WAR/WAW false dependences.
+pub fn diff_lowered_ir(
+    control_ir: &str,
+    candidate_ir: &str,
+    format_hint: Option<&str>,
+    intended_family: Option<&str>,
+) -> IrDiffReport {
+    let format = detect_ir_format(candidate_ir, format_hint);
+    let ctrl_fmt = if format_hint.is_some() {
+        format.as_str()
+    } else {
+        ""
+    };
+    let control = diagnose_lowered_ir(control_ir, if ctrl_fmt.is_empty() { None } else { Some(ctrl_fmt) });
+    let candidate = diagnose_lowered_ir(candidate_ir, Some(&format));
+
+    let fam = intended_family
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "general".into());
+
+    let ctrl_exact = normalized_ir_skeleton(control_ir, false);
+    let cand_exact = normalized_ir_skeleton(candidate_ir, false);
+    let ctrl_masked = normalized_ir_skeleton(control_ir, true);
+    let cand_masked = normalized_ir_skeleton(candidate_ir, true);
+
+    let is_recolor = fam.contains("recolor") || fam.contains("false-dep") || fam.contains("false_dep");
+    let ir_noop = if is_recolor {
+        ctrl_exact == cand_exact
+    } else {
+        ctrl_exact == cand_exact || ctrl_masked == cand_masked
+    };
+
+    let delta_false_war = candidate.false_war_count as i64 - control.false_war_count as i64;
+    let delta_false_waw = candidate.false_waw_count as i64 - control.false_waw_count as i64;
+    let delta_dep_depth = candidate.max_dep_chain_depth as i64 - control.max_dep_chain_depth as i64;
+    let delta_interleave_ratio = candidate.cross_unit_interleave_ratio - control.cross_unit_interleave_ratio;
+    let delta_live_range_span = candidate.max_live_range_span as i64 - control.max_live_range_span as i64;
+    let delta_spill_ops = candidate.spill_op_count as i64 - control.spill_op_count as i64;
+
+    let ctrl_false_total = control.false_war_count + control.false_waw_count;
+    let cand_false_total = candidate.false_war_count + candidate.false_waw_count;
+    let false_dep_blocking = (delta_interleave_ratio > 0.05 && cand_false_total >= 2)
+        || (cand_false_total > ctrl_false_total && cand_false_total >= 2)
+        || (!is_recolor && fam.contains("interleave") && cand_false_total >= 2);
+
+    let mut unrealized_reason: Option<String> = None;
+    let transformation_realized = if ir_noop {
+        unrealized_reason = Some("compiler eliminated or normalized the source edit (ir_noop)".into());
+        false
+    } else if fam.contains("tree-reduce") || fam == "f1" {
+        if delta_dep_depth < 0 {
+            true
+        } else {
+            unrealized_reason = Some(format!("dependence chain depth did not decrease (delta={delta_dep_depth:+})"));
+            false
+        }
+    } else if fam.contains("interleave") || fam == "f2" {
+        if delta_interleave_ratio > 0.05 {
+            true
+        } else {
+            unrealized_reason = Some(format!("cross-unit interleave ratio did not improve (delta={delta_interleave_ratio:+.2})"));
+            false
+        }
+    } else if fam.contains("critical-chain") || fam == "f3" {
+        let ctrl_f3 = control.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
+        let cand_f3 = candidate.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
+        if (ctrl_f3 && !cand_f3) || delta_dep_depth < 0 || delta_interleave_ratio > 0.05 {
+            true
+        } else {
+            unrealized_reason = Some("critical long chain was not hoisted ahead of independent short chains".into());
+            false
+        }
+    } else if fam.contains("remat") || fam.contains("register") || fam.contains("spill") || fam == "f4" {
+        if delta_live_range_span < 0 || delta_spill_ops < 0 || candidate.unique_phys_regs < control.unique_phys_regs {
+            true
+        } else {
+            unrealized_reason = Some("live range, spill ops, and register count did not decrease".into());
+            false
+        }
+    } else if fam.contains("pipeline") || fam.contains("prefetch") || fam.contains("overlap") || fam.contains("async") || fam == "f5" {
+        let ctrl_f5 = control.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
+        let cand_f5 = candidate.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
+        if (ctrl_f5 && !cand_f5) || delta_interleave_ratio > 0.05 || (candidate.sync_barrier_count < control.sync_barrier_count) {
+            true
+        } else {
+            unrealized_reason = Some("load-to-use overlap or barrier reduction was not realized in lowered IR".into());
+            false
+        }
+    } else if is_recolor {
+        if delta_false_war < 0 || delta_false_waw < 0 {
+            true
+        } else {
+            unrealized_reason = Some(format!(
+                "WAR/WAW false dependences did not decrease (delta_war={delta_false_war:+}, delta_waw={delta_false_waw:+})"
+            ));
+            false
+        }
+    } else {
+        true
+    };
+
+    let mut hints = Vec::new();
+    if ir_noop {
+        hints.push("Source edit produced identical lowered IR; change algorithmic structure or compiler hints rather than re-benchmarking.".into());
+    } else if false_dep_blocking {
+        hints.push("Post-RA physical register reuse introduces WAR/WAW false dependences; separate temporary registers (recolor) before concluding the schedule failed.".into());
+    } else if !transformation_realized {
+        hints.push(format!("Intended transformation '{fam}' was not visible in final IR; inspect pass ordering or preconditions."));
+    }
+
+    let summary = format!(
+        "ir-diff({format}, family={fam}): noop={ir_noop} realized={transformation_realized} false_dep_blocking={false_dep_blocking} d_war={delta_false_war:+} d_waw={delta_false_waw:+} d_depth={delta_dep_depth:+} d_interleave={delta_interleave_ratio:+.2} d_span={delta_live_range_span:+} d_spill={delta_spill_ops:+}"
+    );
+
+    IrDiffReport {
+        format,
+        intended_family: fam,
+        ir_noop,
+        transformation_realized,
+        false_dep_blocking,
+        delta_false_war,
+        delta_false_waw,
+        delta_dep_depth,
+        delta_interleave_ratio,
+        delta_live_range_span,
+        delta_spill_ops,
+        unrealized_reason,
+        control,
+        candidate,
+        summary,
+        hints,
     }
 }
 
@@ -1125,6 +1961,8 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             }
         } else {
             if low.contains("s.barrier")
+                || low.contains("s_barrier")
+                || low.contains("bar.sync")
                 || low.contains("syncthreads")
                 || low.contains("gpu.barrier")
                 || low.contains("fence ")
@@ -1173,6 +2011,8 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         0.0
     };
 
+    let flow = analyze_ir_flow(ir_text, &format, spill_op_count);
+
     let mut hints = Vec::new();
     let dominant_bound = if spill_op_count > 0 {
         hints.push("Reduce tile size / live register pressure or split accumulators to eliminate local spills.".into());
@@ -1183,15 +2023,22 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     } else if min_vec_bits.unwrap_or(128) < 128 {
         hints.push("Widen global loads to 128-bit vectorized transactions (e.g., v4.b32 / float4 / <4 x float>).".into());
         "MEM_UNCOALESCED_LATENCY"
+    } else if flow.false_war_count + flow.false_waw_count >= 3 {
+        hints.push("Post-RA physical register reuse creates WAR/WAW false dependences; try separate temporaries (whole-value recoloring).".into());
+        "POST_RA_FALSE_DEP_STALL"
     } else {
         "HEALTHY"
     }
     .to_string();
 
     let summary = format!(
-        "ir({format}): bound={dominant_bound} ops={total_ops} spills={spill_op_count} barriers={sync_barrier_count} scalar_ratio={:.2} min_vec_bits={}",
+        "ir({format}): bound={dominant_bound} ops={total_ops} spills={spill_op_count} barriers={sync_barrier_count} scalar_ratio={:.2} min_vec_bits={} war={} waw={} depth={} interleave={:.2}",
         scalar_op_ratio,
-        min_vec_bits.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into())
+        min_vec_bits.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into()),
+        flow.false_war_count,
+        flow.false_waw_count,
+        flow.max_dep_chain_depth,
+        flow.cross_unit_interleave_ratio,
     );
 
     IrDiagReport {
@@ -1203,6 +2050,13 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         scalar_op_count,
         scalar_op_ratio,
         spill_op_count,
+        false_war_count: flow.false_war_count,
+        false_waw_count: flow.false_waw_count,
+        unique_phys_regs: flow.unique_phys_regs,
+        max_dep_chain_depth: flow.max_dep_chain_depth,
+        cross_unit_interleave_ratio: flow.cross_unit_interleave_ratio,
+        max_live_range_span: flow.max_live_range_span,
+        probe_opportunities: flow.probe_opportunities,
         dominant_bound,
         summary,
         hints,
@@ -1504,5 +2358,131 @@ define void @k() {
         let ru = diagnose_lowered_ir(ptx_uncoal, Some("ptx"));
         assert_eq!(ru.min_vec_load_bits, Some(16));
         assert_eq!(ru.dominant_bound, "MEM_UNCOALESCED_LATENCY");
+    }
+
+    #[test]
+    fn test_pairv_false_dep_recolor_and_scalar_addr_exclusion() {
+        // Venus-style interleaved MIN (VALU) & XOR (BitALU) with WAR reuse of vns0.
+        let rvv_war = r#"
+vmin.vv vns0, v1, v2
+vxor.vv vns1, vns0, v3
+vmin.vv vns0, v4, v5
+vxor.vv vns2, vns0, v6
+"#;
+        let rep = diagnose_lowered_ir(rvv_war, None);
+        assert_eq!(rep.format, "riscv-v");
+        assert!(rep.false_war_count >= 1, "expected WAR false dep, got {rep:?}");
+        assert!(rep.cross_unit_interleave_ratio > 0.5, "expected interleaved ratio, got {rep:?}");
+
+        // Renaming second write/read to vns9 removes WAR false dependence.
+        let rvv_clean = r#"
+vmin.vv vns0, v1, v2
+vxor.vv vns1, vns0, v3
+vmin.vv vns9, v4, v5
+vxor.vv vns2, vns9, v6
+"#;
+        let diff = diff_lowered_ir(rvv_war, rvv_clean, Some("riscv-v"), Some("recolor"));
+        assert!(!diff.ir_noop);
+        assert!(diff.transformation_realized, "expected recolor realized: {diff:?}");
+        assert!(diff.delta_false_war < 0, "expected delta_false_war < 0: {diff:?}");
+
+        // Scalar address base register in brackets must not trigger false vector WAR warnings.
+        let amdgcn_addr = r#"
+global_load_dwordx4 v0, v[10:11], s[4:5]
+global_load_dwordx4 v1, v[12:13], s[4:5]
+s_add_u32 s4, s4, 16
+"#;
+        let addr_rep = diagnose_lowered_ir(amdgcn_addr, None);
+        assert_eq!(addr_rep.format, "amdgcn");
+        assert_eq!(addr_rep.false_war_count, 0, "scalar base should not trigger WAR: {addr_rep:?}");
+        assert_eq!(addr_rep.false_waw_count, 0, "scalar base should not trigger WAW: {addr_rep:?}");
+    }
+
+    #[test]
+    fn test_pairv_ir_noop_and_interleave_diff() {
+        let grouped = r#"
+v_add_f32 v0, v1, v2
+v_add_f32 v3, v4, v5
+v_xor_b32 v6, v7, v8
+v_xor_b32 v9, v10, v11
+"#;
+        let noop_diff = diff_lowered_ir(grouped, grouped, Some("amdgcn"), Some("interleave"));
+        assert!(noop_diff.ir_noop);
+        assert!(!noop_diff.transformation_realized);
+        assert!(noop_diff.unrealized_reason.is_some());
+
+        let interleaved = r#"
+v_add_f32 v0, v1, v2
+v_xor_b32 v6, v7, v8
+v_add_f32 v3, v4, v5
+v_xor_b32 v9, v10, v11
+"#;
+        let ok_diff = diff_lowered_ir(grouped, interleaved, Some("amdgcn"), Some("interleave"));
+        assert!(!ok_diff.ir_noop);
+        assert!(ok_diff.transformation_realized, "{ok_diff:?}");
+        assert!(ok_diff.delta_interleave_ratio > 0.5, "{ok_diff:?}");
+
+        // Pure-compute AMDGCN auto-detection without explicit format hint.
+        let auto_rep = diagnose_lowered_ir(grouped, None);
+        assert_eq!(auto_rep.format, "amdgcn", "expected auto-detected amdgcn: {auto_rep:?}");
+        assert!(auto_rep.probe_opportunities.iter().any(|o| o == "F2_CROSS_UNIT_INTERLEAVE"), "{auto_rep:?}");
+    }
+
+    #[test]
+    fn test_pairv_f1_f3_f4_f5_sass_and_amdgcn_barriers() {
+        // F1 + F3 on AMDGCN: short independent chain before a 4-deep v_add_f32 chain, plus s_barrier.
+        let amd_chain = r#"
+v_xor_b32 v20, v21, v22
+v_add_f32 v1, v2, v3
+v_add_f32 v4, v1, v5
+v_add_f32 v6, v4, v7
+v_add_f32 v8, v6, v9
+s_barrier
+"#;
+        let rep = diagnose_lowered_ir(amd_chain, None);
+        assert_eq!(rep.format, "amdgcn");
+        assert_eq!(rep.sync_barrier_count, 1, "expected s_barrier counted: {rep:?}");
+        assert!(rep.probe_opportunities.iter().any(|o| o == "F1_DEPENDENCE_DEPTH_REDUCTION"), "{rep:?}");
+        assert!(rep.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST"), "{rep:?}");
+
+        // F5 dual-load window + SASS format detection + BAR.SYNC counting.
+        let sass_f5 = r#"
+LDG.E.128 R2, [UR4]
+LDG.E.128 R4, [UR6]
+FFMA R10, R2, R3, R5
+FFMA R12, R4, R7, R9
+FFMA R14, R16, R17, R18
+BAR.SYNC 0
+"#;
+        let srep = diagnose_lowered_ir(sass_f5, None);
+        assert_eq!(srep.format, "sass");
+        assert_eq!(srep.sync_barrier_count, 1, "expected BAR.SYNC counted: {srep:?}");
+        assert!(srep.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP"), "{srep:?}");
+
+        // F4 live range span >= 8 with spill.
+        let ptx_f4 = r#"
+.visible .entry k_f4() {
+  ld.local.f32 %f1, [%rd1];
+  add.f32 %f2, %f1, %f3;
+  add.f32 %f4, %f5, %f6;
+  add.f32 %f7, %f8, %f9;
+  add.f32 %f10, %f11, %f12;
+  add.f32 %f13, %f14, %f15;
+  add.f32 %f16, %f17, %f18;
+  add.f32 %f19, %f20, %f21;
+  add.f32 %f22, %f23, %f24;
+  add.f32 %f25, %f1, %f24;
+  ret;
+}
+"#;
+        let frep = diagnose_lowered_ir(ptx_f4, None);
+        assert!(frep.max_live_range_span >= 8, "{frep:?}");
+        assert!(frep.probe_opportunities.iter().any(|o| o == "F4_LIVE_RANGE_REMAT"), "{frep:?}");
+
+        // Multi-letter register masking for vns0 vs vns9 in non-recolor skeleton diff.
+        let rvv_a = "vmin.vv vns0, v1, v2\n";
+        let rvv_b = "vmin.vv vns9, v1, v2\n";
+        let noop = diff_lowered_ir(rvv_a, rvv_b, Some("riscv-v"), Some("interleave"));
+        assert!(noop.ir_noop, "expected vns0 vs vns9 masked equal for non-recolor family: {noop:?}");
     }
 }

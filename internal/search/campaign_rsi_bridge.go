@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
@@ -22,16 +23,22 @@ import (
 
 const sessionAttributionFile = "active_context_refs.json"
 
+var sessionAttrMu sync.Mutex
+
 type sessionAttributionState struct {
-	PendingRefs  []string        `json:"pending_refs,omitempty"`
-	ReadKBCards  map[string]bool `json:"read_kb_cards,omitempty"`
-	CreditedSHAs map[string]bool `json:"credited_shas,omitempty"`
+	PendingRefs        []string            `json:"pending_refs,omitempty"`
+	ReadKBCards        map[string]bool     `json:"read_kb_cards,omitempty"`
+	CreditedSHAs       map[string]bool     `json:"credited_shas,omitempty"`
+	BestGainPct        float64             `json:"best_gain_pct,omitempty"`
+	HasBestGain        bool                `json:"has_best_gain,omitempty"`
+	QuickTentativeRefs map[string][]string `json:"quick_tentative_refs,omitempty"`
 }
 
 func loadSessionAttribution(campaignDir string) sessionAttributionState {
 	st := sessionAttributionState{
-		ReadKBCards:  make(map[string]bool),
-		CreditedSHAs: make(map[string]bool),
+		ReadKBCards:        make(map[string]bool),
+		CreditedSHAs:       make(map[string]bool),
+		QuickTentativeRefs: make(map[string][]string),
 	}
 	if campaignDir == "" {
 		return st
@@ -46,6 +53,9 @@ func loadSessionAttribution(campaignDir string) sessionAttributionState {
 	}
 	if st.CreditedSHAs == nil {
 		st.CreditedSHAs = make(map[string]bool)
+	}
+	if st.QuickTentativeRefs == nil {
+		st.QuickTentativeRefs = make(map[string][]string)
 	}
 	return st
 }
@@ -69,6 +79,8 @@ func addPendingSessionRefs(campaignDir string, refs ...string) {
 	if campaignDir == "" || len(refs) == 0 {
 		return
 	}
+	sessionAttrMu.Lock()
+	defer sessionAttrMu.Unlock()
 	st := loadSessionAttribution(campaignDir)
 	for _, raw := range refs {
 		ref := strings.TrimSpace(raw)
@@ -233,22 +245,63 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 	case "", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR":
 		return
 	}
+	sessionAttrMu.Lock()
+	defer sessionAttrMu.Unlock()
 	refs := mergeSessionAttributionRefs(o.Dir, sub.EvidenceRefs)
+	st := loadSessionAttribution(o.Dir)
+	if sub.SourceSHA256 != "" && len(st.QuickTentativeRefs[sub.SourceSHA256]) > 0 {
+		for _, qr := range st.QuickTentativeRefs[sub.SourceSHA256] {
+			qr = strings.TrimSpace(qr)
+			if qr != "" && !slices.Contains(refs, qr) {
+				refs = append(refs, qr)
+			}
+		}
+	}
 	if len(refs) == 0 {
 		return
 	}
-	st := loadSessionAttribution(o.Dir)
 	if sub.SourceSHA256 != "" && st.CreditedSHAs[sub.SourceSHA256] {
 		return
 	}
 
 	gained := verdict == "GAIN" || verdict == "PASS_FASTER"
 	compiledOK := stage != "T0" && stage != "compile" && verdict != "COMPILE_ERROR" && verdict != "FAIL_COMPILE" && verdict != "REJECTED_T0" && verdict != "REJECTED_BY_EDIT_RULES"
-	isHarmful := !gained && (!compiledOK || strings.HasPrefix(verdict, "INCORRECT") || verdict == "FAIL_CHECK" || extractGainPct(sub.ResultJSON) <= -8.0)
+	candGain := extractGainPct(sub.ResultJSON)
+	isHarmful := !gained && (!compiledOK || strings.HasPrefix(verdict, "INCORRECT") || verdict == "FAIL_CHECK" || candGain <= -8.0)
+
+	// ProcEvo checklist maturity gate: single-case quick PASS_FASTER stays TENTATIVE and must NOT
+	// lock CreditedSHAs or bump_helpful before full-suite score verification.
+	if sub.Purpose == campaign.PurposeQuick && gained {
+		if sub.SourceSHA256 != "" {
+			st.QuickTentativeRefs[sub.SourceSHA256] = append([]string(nil), refs...)
+			saveSessionAttribution(o.Dir, st)
+		}
+		return
+	}
 
 	if !gained && !isHarmful {
 		return
 	}
+
+	// ProcEvo historical-best progress gate: compare against baseline gain (not parent delta)
+	// so a new global champion improving over an earlier champion still earns bump_helpful.
+	if sub.Purpose == campaign.PurposeScore && gained {
+		baseGain := extractBaselineGainPct(sub.ResultJSON)
+		if baseGain <= 0 || (st.HasBestGain && baseGain < st.BestGainPct-1.0) {
+			if sub.SourceSHA256 != "" {
+				delete(st.QuickTentativeRefs, sub.SourceSHA256)
+				st.CreditedSHAs[sub.SourceSHA256] = true
+			}
+			st.PendingRefs = nil
+			saveSessionAttribution(o.Dir, st)
+			return
+		}
+		if !st.HasBestGain || baseGain > st.BestGainPct {
+			st.BestGainPct = baseGain
+			st.HasBestGain = true
+		}
+	}
+
 	action := "bump_harmful"
 	if gained {
 		action = "bump_helpful"
@@ -285,6 +338,7 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		updateRatchetPool(store.RSIDir(s.Root), kbUpdates, gained)
 	}
 	if sub.SourceSHA256 != "" {
+		delete(st.QuickTentativeRefs, sub.SourceSHA256)
 		st.CreditedSHAs[sub.SourceSHA256] = true
 	}
 	st.PendingRefs = nil
@@ -303,6 +357,20 @@ func extractGainPct(resultJSON string) float64 {
 		return doc.ParentGainPct
 	}
 	return doc.GainPct
+}
+
+func extractBaselineGainPct(resultJSON string) float64 {
+	var doc struct {
+		GainPct       float64 `json:"gain_vs_baseline_pct"`
+		ParentGainPct float64 `json:"gain_vs_parent_pct"`
+	}
+	if json.Unmarshal([]byte(resultJSON), &doc) != nil {
+		return 0
+	}
+	if doc.GainPct != 0 {
+		return doc.GainPct
+	}
+	return doc.ParentGainPct
 }
 
 func updateRatchetPool(rsiDir string, ids []string, passed bool) {

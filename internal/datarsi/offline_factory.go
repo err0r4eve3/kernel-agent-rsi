@@ -215,6 +215,11 @@ func AuditDatasetQuality(ctx context.Context, db *store.DB, campaignID string) (
 	if hvs, herr := db.ListHarnessVersions(ctx); herr == nil {
 		audit.HarnessVersionsCount = len(hvs)
 	}
+	pa := computeProcessAttribution(trajs)
+	audit.VerifiedProgressSteps = pa.verifiedProgressSteps
+	audit.FailedChainsWithVerifiedProgress = pa.failedChainsWithVerifiedProgress
+	audit.SuccessChainsWithSemanticRegress = pa.successChainsWithSemanticRegress
+	audit.SuppressedSelfCertSteps = pa.suppressedSelfCertSteps
 	return audit, nil
 }
 
@@ -416,6 +421,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		}
 	}
 	computeChainReturns(working, opts.DiscountGamma)
+	procAttr := computeProcessAttribution(working)
 
 	maskedDropped := 0
 	// Training arms B/C/D fail-closed drop samples flagged mask_sample=true (infra/stream faults,
@@ -460,6 +466,11 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			}
 			if working[i].DiscountedSOLReturn != working[j].DiscountedSOLReturn {
 				return working[i].DiscountedSOLReturn > working[j].DiscountedSOLReturn
+			}
+			pi := procAttr.credits[working[i].EpisodeID].processCredit
+			pj := procAttr.credits[working[j].EpisodeID].processCredit
+			if pi != pj {
+				return pi > pj
 			}
 			return working[i].EpisodeID < working[j].EpisodeID
 		})
@@ -643,6 +654,12 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			rec.HintVariant = hm.variant
 			rec.HintLossMasked = hm.lossMasked
 			rec.TeacherHint = hm.hint
+		}
+		if pc, ok := procAttr.credits[t.EpisodeID]; ok {
+			rec.StateProgress = pc.gatedStateProgress
+			rec.ChecklistGain = pc.checklistGain
+			rec.ProcessCredit = pc.processCredit
+			rec.SemanticRegression = pc.semanticRegression
 		}
 		line, jerr := json.Marshal(rec)
 		if jerr != nil {

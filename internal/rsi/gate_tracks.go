@@ -59,6 +59,10 @@ type ExtractedEvidence struct {
 	IsKnobSweepLongtail      bool               `json:"is_knob_sweep_longtail"`
 	HasQuantifiedProfiler    bool               `json:"has_quantified_profiler_signature"`
 	BottleneckRelieved       bool               `json:"counter_bottleneck_relieved"`
+	IRRealizationChecked     bool               `json:"ir_realization_checked,omitempty"`
+	IRNoOp                   bool               `json:"ir_noop,omitempty"`
+	IRTransformationRealized bool               `json:"ir_transformation_realized,omitempty"`
+	PostRAFalseDepBlocked    bool               `json:"post_ra_false_dep_blocked,omitempty"`
 	MeasuredEvidence         map[string]float64 `json:"measured_evidence,omitempty"`
 }
 
@@ -171,6 +175,13 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	switch card.Type {
 	case "technique-card":
 		var miss []string
+		if ev.IRRealizationChecked && (ev.IRNoOp || !ev.IRTransformationRealized) {
+			if ev.IRNoOp {
+				miss = append(miss, "ir_noop=true (compiler eliminated source edit)")
+			} else {
+				miss = append(miss, "ir_transformation_realized=false (target change absent from lowered IR)")
+			}
+		}
 		if !ev.CorrectnessPass {
 			miss = append(miss, "correctness_pass=false")
 		}
@@ -197,6 +208,12 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	case "anti-strategy":
 		if ev.IsSyntaxOrNameTypo {
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"syntax or name typo is not a reusable anti-strategy"}}
+		}
+		if ev.IRRealizationChecked && ev.IRNoOp {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"ir_noop=true: compiler-eliminated edit is not a hardware anti-strategy"}}
+		}
+		if ev.IRRealizationChecked && ev.PostRAFalseDepBlocked && !mentionsFalseDepCause(card.Mechanism, card.WhenNarrow) {
+			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"post-RA WAR/WAW false dependence blocked scheduling; attribute register reuse/recoloring rather than dismissing the schedule"}}
 		}
 		ldsOver := limits.MaxLDSBytes > 0 && ev.LDSBytes > limits.MaxLDSBytes
 		vgprOver := limits.MaxVGPRPerThread > 0 && ev.VGPRPerThread > limits.MaxVGPRPerThread
@@ -321,4 +338,14 @@ func findNonPortableConditionPhrase(fields ...string) string {
 		}
 	}
 	return ""
+}
+
+func mentionsFalseDepCause(mechanism, whenNarrow string) bool {
+	hay := strings.ToLower(mechanism + " " + whenNarrow)
+	for _, tok := range []string{"register", "vgpr", "war", "waw", "live range", "recolor", "false dependence", "false-dependence"} {
+		if strings.Contains(hay, tok) {
+			return true
+		}
+	}
+	return false
 }

@@ -1067,19 +1067,46 @@ func (c *Client) DiagnoseNumerical(req NumericalDiagRequest) (NumericalDiagRepor
 	return out, err
 }
 
-// IrDiagReport summarizes counter-free static diagnosis of lowered IR (PTX/LLVM/TTGIR).
+// IrDiagReport summarizes counter-free static diagnosis of lowered IR (PTX/LLVM/TTGIR/AMDGCN/SASS/RISC-V V).
 type IrDiagReport struct {
-	Format           string   `json:"format"`
-	TotalOps         int      `json:"total_ops"`
-	SyncBarrierCount int      `json:"sync_barrier_count"`
-	MinVecLoadBits   *uint32  `json:"min_vec_load_bits,omitempty"`
-	MaxVecLoadBits   *uint32  `json:"max_vec_load_bits,omitempty"`
-	ScalarOpCount    int      `json:"scalar_op_count"`
-	ScalarOpRatio    float64  `json:"scalar_op_ratio"`
-	SpillOpCount     int      `json:"spill_op_count"`
-	DominantBound    string   `json:"dominant_bound"`
-	Summary          string   `json:"summary"`
-	Hints            []string `json:"hints"`
+	Format                   string   `json:"format"`
+	TotalOps                 int      `json:"total_ops"`
+	SyncBarrierCount         int      `json:"sync_barrier_count"`
+	MinVecLoadBits           *uint32  `json:"min_vec_load_bits,omitempty"`
+	MaxVecLoadBits           *uint32  `json:"max_vec_load_bits,omitempty"`
+	ScalarOpCount            int      `json:"scalar_op_count"`
+	ScalarOpRatio            float64  `json:"scalar_op_ratio"`
+	SpillOpCount             int      `json:"spill_op_count"`
+	FalseWARCount            int      `json:"false_war_count"`
+	FalseWAWCount            int      `json:"false_waw_count"`
+	UniquePhysRegs           int      `json:"unique_phys_regs"`
+	MaxDepChainDepth         int      `json:"max_dep_chain_depth"`
+	CrossUnitInterleaveRatio float64  `json:"cross_unit_interleave_ratio"`
+	MaxLiveRangeSpan         int      `json:"max_live_range_span"`
+	ProbeOpportunities       []string `json:"probe_opportunities,omitempty"`
+	DominantBound            string   `json:"dominant_bound"`
+	Summary                  string   `json:"summary"`
+	Hints                    []string `json:"hints"`
+}
+
+// IrDiffReport compares control and candidate lowered IR for PAIR-V realization and false dependences.
+type IrDiffReport struct {
+	Format                 string       `json:"format"`
+	IntendedFamily         string       `json:"intended_family"`
+	IRNoOp                 bool         `json:"ir_noop"`
+	TransformationRealized bool         `json:"transformation_realized"`
+	FalseDepBlocking       bool         `json:"false_dep_blocking"`
+	DeltaFalseWAR          int64        `json:"delta_false_war"`
+	DeltaFalseWAW          int64        `json:"delta_false_waw"`
+	DeltaDepDepth          int64        `json:"delta_dep_depth"`
+	DeltaInterleaveRatio   float64      `json:"delta_interleave_ratio"`
+	DeltaLiveRangeSpan     int64        `json:"delta_live_range_span"`
+	DeltaSpillOps          int64        `json:"delta_spill_ops"`
+	UnrealizedReason       string       `json:"unrealized_reason,omitempty"`
+	Control                IrDiagReport `json:"control"`
+	Candidate              IrDiagReport `json:"candidate"`
+	Summary                string       `json:"summary"`
+	Hints                  []string     `json:"hints"`
 }
 
 func (c *Client) DiagnoseIR(irText, formatHint string) (IrDiagReport, error) {
@@ -1091,5 +1118,21 @@ func (c *Client) DiagnoseIR(irText, formatHint string) (IrDiagReport, error) {
 	}
 	var out IrDiagReport
 	err := c.Call("diagnose_ir", payload, &out)
+	return out, err
+}
+
+func (c *Client) DiffLoweredIR(controlIR, candidateIR, formatHint, intendedFamily string) (IrDiffReport, error) {
+	payload := map[string]any{
+		"control_ir":   controlIR,
+		"candidate_ir": candidateIR,
+	}
+	if formatHint != "" {
+		payload["format_hint"] = formatHint
+	}
+	if intendedFamily != "" {
+		payload["intended_family"] = intendedFamily
+	}
+	var out IrDiffReport
+	err := c.Call("diag_ir_diff", payload, &out)
 	return out, err
 }

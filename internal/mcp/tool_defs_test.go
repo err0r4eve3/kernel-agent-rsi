@@ -151,6 +151,7 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		"hw_get":               true,
 		"diag_resource_diff":   true,
 		"diag_ptxas":           true,
+		"diag_ir":              true,
 		"hw_record":            false,
 		"episode_append":       false,
 		"apply_patch":          false,

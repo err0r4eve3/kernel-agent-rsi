@@ -475,6 +475,64 @@ func TestBuildAutoReplayCasesAndRunGate(t *testing.T) {
 	}
 }
 
+func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
+	limits := HardwareLimits{MinSpeedup: 1.05, MaxSpreadPct: 2.0}
+	tech := CandidateCard{
+		Source:    "kernel_wiki",
+		Type:      "technique-card",
+		Status:    "validated",
+		Arch:      []string{"gfx1100"},
+		Mechanism: "Interleaving ALU and bitwise instructions overlaps distinct execution units on wave32.",
+		Boundary:  "Skip when register pressure causes spill or false WAR dependences serialize chains.",
+	}
+	evNoop := ExtractedEvidence{
+		CorrectnessPass:          true,
+		EngagementVerified:       true,
+		SpeedupMedian:            1.15,
+		SpreadPct:                0.8,
+		IRRealizationChecked:     true,
+		IRNoOp:                   true,
+		IRTransformationRealized: false,
+	}
+	if res := EvaluateCandidateCard(tech, evNoop, limits); res.Verdict != VerdictReject {
+		t.Fatalf("expected ir_noop technique-card rejected, got %+v", res)
+	}
+
+	evRealized := evNoop
+	evRealized.IRNoOp = false
+	evRealized.IRTransformationRealized = true
+	if res := EvaluateCandidateCard(tech, evRealized, limits); res.Verdict != VerdictInsert {
+		t.Fatalf("expected realized technique-card inserted, got %+v", res)
+	}
+
+	antiUnattributed := CandidateCard{
+		Source:     "kernel_wiki",
+		Type:       "anti-strategy",
+		Status:     "validated",
+		Arch:       []string{"gfx1100"},
+		WhenNarrow: "interleaved independent chains on vector unit",
+		Mechanism:  "Interleaving the two independent instruction chains increased total cycles because the scheduler could not overlap them.",
+		Boundary:   "Only skip on workloads where both chains contend on the same issue port.",
+	}
+	evBlocked := ExtractedEvidence{
+		CorrectnessPass:          true,
+		SpeedupMedian:            0.85,
+		SpreadPct:                0.5,
+		HasResourceOrCounterDrop: true,
+		IRRealizationChecked:     true,
+		PostRAFalseDepBlocked:    true,
+	}
+	if res := EvaluateCandidateCard(antiUnattributed, evBlocked, limits); res.Verdict != VerdictReject {
+		t.Fatalf("expected unattributed post-RA false-dep anti-strategy rejected, got %+v", res)
+	}
+
+	antiAttributed := antiUnattributed
+	antiAttributed.Mechanism = "Interleaving without recoloring temporary registers caused WAR false dependences that serialized the two chains."
+	if res := EvaluateCandidateCard(antiAttributed, evBlocked, limits); res.Verdict != VerdictInsert {
+		t.Fatalf("expected register-reuse attributed anti-strategy inserted, got %+v", res)
+	}
+}
+
 func TestDreamArchIsolationAndGateBlocksCrossArchBleed(t *testing.T) {
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")

@@ -303,6 +303,16 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 			s.ID,
 		))
 	}
+	famLow := strings.ToLower(s.Family)
+	isScheduleFam := strings.Contains(famLow, "pipeline") || strings.Contains(famLow, "prefetch") ||
+		strings.Contains(famLow, "interleave") || strings.Contains(famLow, "remat") ||
+		strings.Contains(famLow, "unroll") || strings.Contains(famLow, "recolor")
+	if isScheduleFam && (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN") && len(hints) < 3 {
+		hints = append(hints, fmt.Sprintf(
+			"Schedule/register edit %s (%s) yielded %s. Before abandoning this direction, check for compiler ir_noop or post-RA WAR/WAW register reuse blocking: diag_ir(path=<candidate_ir>, control_path=<parent_ir>, intended_family=%q)",
+			s.ID, s.Family, verdict, s.Family,
+		))
+	}
 	if len(related) > 0 {
 		top := related[0]
 		q := nonEmpty(top.Family, s.Family)

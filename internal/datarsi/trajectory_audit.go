@@ -52,9 +52,18 @@ type CampaignTrajectoryAudit struct {
 	Shapes      ShapeTrajectoryAnalysis `json:"shape_analysis"`
 	Confirm     ConfirmDiagnostic       `json:"confirm_diagnostics"`
 	Ancestry    AncestryReuseStats      `json:"ancestry_reuse"`
+	Process     ProcessAttributionStats `json:"process_attribution"`
 	Tokens      *SessionTokenLedger     `json:"session_tokens,omitempty"`
 	Actions     []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
 	BudgetCurve []BudgetPoint           `json:"budget_curve,omitempty"`
+}
+
+// ProcessAttributionStats summarizes ProcEvo-style process credit signals for one campaign ledger.
+type ProcessAttributionStats struct {
+	VerifiedProgressSteps            int `json:"verified_progress_steps"`
+	FailedChainsWithVerifiedProgress int `json:"failed_chains_with_verified_progress"`
+	SuccessChainsWithSemanticRegress int `json:"successful_chains_with_semantic_regression"`
+	SuppressedSelfCertSteps          int `json:"suppressed_self_cert_steps"`
 }
 
 // T0RuleSignal summarizes static T0 lint rejections and flags likely regex false positives.
@@ -260,6 +269,7 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	confirm := analyzeConfirmSubmissions(subs, parsed)
 	shapes := analyzeShapeTrajectories(subs, parsed, confirm.ChampionID)
 	ancestry := computeAncestryReuse(subs, parsed)
+	process := summarizeSubmissionProcessCredit(subs, parsed)
 	validSubs := funnel.QuickCount + funnel.ScoreCount
 	var tokens *SessionTokenLedger
 	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
@@ -282,6 +292,7 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 		Shapes:      shapes,
 		Confirm:     confirm,
 		Ancestry:    ancestry,
+		Process:     process,
 		Tokens:      tokens,
 		Actions:     actions,
 		BudgetCurve: curve,

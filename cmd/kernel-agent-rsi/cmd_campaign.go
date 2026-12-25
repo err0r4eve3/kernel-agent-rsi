@@ -431,7 +431,14 @@ func cmdCampaign(args []string) error {
 		var a tools.CampaignFinishArgs
 		fs.BoolVar(&a.Stop, "stop", false, "cancel waiting and running submissions first")
 		fs.BoolVar(&a.Abandon, "abandon", false, "close without the re-test")
+		waitSec := fs.Int("wait-seconds", int(maxCLIWait/time.Second), "how long to wait for the re-test before returning progress")
+		_ = fs.Bool("wait", true, "accepted alias for waiting up to --wait-seconds")
 		call = func(s *search.CampaignService) (any, error) {
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "wait-seconds" {
+					a.WaitSeconds = waitSec
+				}
+			})
 			a.Campaign = *id
 			return s.Finish(ctx, a)
 		}
@@ -576,7 +583,7 @@ func isPositiveDigits(s string) bool {
 // "--wait --wait-seconds 300" on subcommands that register --wait-seconds, while keeping bare
 // boolean "--wait" / "--wait=false" unchanged.
 func normalizeCampaignWaitArgs(sub string, argv []string) []string {
-	if sub != "submit" && sub != "result" {
+	if sub != "submit" && sub != "result" && sub != "finish" {
 		return argv
 	}
 	out := make([]string, 0, len(argv)+2)

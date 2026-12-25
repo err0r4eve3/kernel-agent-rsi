@@ -515,4 +515,8 @@ func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
 	if strings.Join(gotBool, " ") != "--wait --submission s1" {
 		t.Fatalf("bare --wait altered unexpectedly: %v", gotBool)
 	}
+	gotFin := normalizeCampaignWaitArgs("finish", []string{"--campaign", "c1", "--wait", "45"})
+	if strings.Join(gotFin, " ") != "--campaign c1 --wait --wait-seconds 45" {
+		t.Fatalf("finish --wait 45 rewrite mismatch: %v", gotFin)
+	}
 }

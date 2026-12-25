@@ -1466,3 +1466,46 @@ def run(x):
             rep_warn.diagnostics
         );
     }
+
+    #[test]
+    fn test_kp21_rejects_conflicting_ptxas_cache_modifier_and_eviction_policy() {
+        // Real historical failure from Colab L4 fi-rms7168-r3-l4-h1-s0005:
+        // ptxas fatal: Modifier '.evict_first' cannot be combined with modifier '.cs'
+        let bad_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _rmsnorm_kernel(x_ptr, y_ptr):
+    c = tl.arange(0, 1024)
+    x = tl.load(
+        x_ptr + c,
+        cache_modifier=".cs",
+        eviction_policy="evict_first",
+    )
+    tl.store(y_ptr + c, x)
+
+def run(x):
+    y = torch.empty_like(x)
+    _rmsnorm_kernel[(1,)](x, y)
+    return y
+"#;
+        let rep = lint_kernel_source(bad_src, &PreflightPolicy::default());
+        assert!(
+            !rep.passed
+                && rep
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("triton-ptxas-conflicting-cache-eviction")),
+            "expected KP21 triton-ptxas-conflicting-cache-eviction, got: {rep:?}"
+        );
+
+        let ok_evict_only = bad_src.replace("cache_modifier=\".cs\",\n", "");
+        let rep_ok1 = lint_kernel_source(&ok_evict_only, &PreflightPolicy::default());
+        assert!(rep_ok1.passed, "eviction_policy alone must pass: {rep_ok1:?}");
+
+        let ok_cache_only = bad_src.replace("eviction_policy=\"evict_first\",\n", "");
+        let rep_ok2 = lint_kernel_source(&ok_cache_only, &PreflightPolicy::default());
+        assert!(rep_ok2.passed, "cache_modifier alone must pass: {rep_ok2:?}");
+    }

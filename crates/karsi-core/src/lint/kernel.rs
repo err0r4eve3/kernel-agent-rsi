@@ -1163,6 +1163,100 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
             }
 
+            // Catch ptxas mutual exclusion: non-empty cache_modifier (".cs"/".cg"/".ca"/".cv"/".wb"/".wt")
+            // combined with eviction_policy ("evict_first"/"evict_last") in the same tl.load/tl.store call
+            // always fails ptxas ("Modifier '.evict_first' cannot be combined with modifier '.cs'").
+            let is_amd_or_maca = policy.language.eq_ignore_ascii_case("maca")
+                || policy.language.eq_ignore_ascii_case("hip")
+                || policy.target_warp_size == Some(64);
+            if !is_amd_or_maca {
+                let re_tl_mem = Regex::new(r"\btl\.(?:load|store)\s*\(").unwrap();
+                let re_cache_mod =
+                    Regex::new(r#"cache_modifier\s*=\s*["']\.[A-Za-z0-9_]+["']"#).unwrap();
+                let re_evict_pol =
+                    Regex::new(r#"eviction_policy\s*=\s*["']evict_(?:first|last)["']"#).unwrap();
+                for (_, fn_name) in &jit_names {
+                    if let Some(blines) = jit_body_lines.get(fn_name) {
+                        let mut idx = 0usize;
+                        while idx < blines.len() {
+                            let (start_line, line_code) = &blines[idx];
+                            if re_tl_mem.is_match(line_code) {
+                                let raw_first = raw_lines
+                                    .get(start_line.saturating_sub(1))
+                                    .copied()
+                                    .unwrap_or("");
+                                if let Some(m) = re_tl_mem.find(raw_first) {
+                                    let mut call_buf = String::new();
+                                    let mut depth = 0i32;
+                                    let mut in_quote: Option<char> = None;
+                                    let mut escaped = false;
+                                    let mut j = idx;
+                                    let mut closed = false;
+                                    while j < blines.len() && !closed {
+                                        let rline = raw_lines
+                                            .get(blines[j].0.saturating_sub(1))
+                                            .copied()
+                                            .unwrap_or("");
+                                        let slice = if j == idx {
+                                            &rline[m.start()..]
+                                        } else {
+                                            rline
+                                        };
+                                        for ch in slice.chars() {
+                                            if let Some(q) = in_quote {
+                                                call_buf.push(ch);
+                                                if escaped {
+                                                    escaped = false;
+                                                } else if ch == '\\' {
+                                                    escaped = true;
+                                                } else if ch == q {
+                                                    in_quote = None;
+                                                }
+                                                continue;
+                                            }
+                                            if ch == '#' {
+                                                break;
+                                            }
+                                            call_buf.push(ch);
+                                            if ch == '"' || ch == '\'' {
+                                                in_quote = Some(ch);
+                                            } else if ch == '(' {
+                                                depth += 1;
+                                            } else if ch == ')' {
+                                                depth -= 1;
+                                                if depth == 0 {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !closed {
+                                            call_buf.push(' ');
+                                            j += 1;
+                                        }
+                                    }
+                                    if re_cache_mod.is_match(&call_buf)
+                                        && re_evict_pol.is_match(&call_buf)
+                                    {
+                                        diags.push(LintDiagnostic {
+                                            rule_id: "KP21".into(),
+                                            severity: Severity::Error,
+                                            line: *start_line,
+                                            message: format!(
+                                                "triton-ptxas-conflicting-cache-eviction: @triton.jit kernel '{fn_name}' combines non-empty cache_modifier (.cs/.cg/.ca/.cv/.wb/.wt) with eviction_policy (evict_first/evict_last) in the same tl.load/tl.store, which ptxas rejects; pass only one"
+                                            ),
+                                            excerpt: excerpt_of(raw_first),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+
             let mut reachable_jit: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut queue: std::collections::VecDeque<String> =

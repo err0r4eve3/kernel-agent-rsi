@@ -16,6 +16,11 @@ import (
 var searchTestDir string
 var lifecycleDevice atomic.Int32
 
+// idleWorkerCmd stands in for the worker process in tests that evaluate with svc.Worker in this process.
+// It must stay alive: the ledger gives up on a submission after three workers that ended without claiming
+// it, so with a command like "true" a slow machine settles the submission before the test evaluates it.
+var idleWorkerCmd = []string{"/bin/sh", "-c", "sleep 20"}
+
 func TestMain(m *testing.M) {
 	infraRetryDelays = []time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
 	dir, err := os.MkdirTemp("", "karsi-search-test-*")

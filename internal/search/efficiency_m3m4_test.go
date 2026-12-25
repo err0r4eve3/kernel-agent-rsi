@@ -231,7 +231,7 @@ class Model(nn.Module):
 				rw.Close()
 			}, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCmd: idleWorkerCmd,
 	}
 
 	startRaw, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "eff-m3m4"})

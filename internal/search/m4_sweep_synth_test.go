@@ -228,7 +228,7 @@ class Model(nn.Module):
 				rw.Close()
 			}, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCmd: idleWorkerCmd,
 	}
 
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "l4-m4"}); err != nil {

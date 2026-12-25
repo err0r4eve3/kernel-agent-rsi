@@ -124,7 +124,7 @@ else:
 				rw.Close()
 			}, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCmd: idleWorkerCmd,
 	}
 
 	// 1. Fail closed when GPU arch cannot be resolved or is explicitly "unknown-arch".

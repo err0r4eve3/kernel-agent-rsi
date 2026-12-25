@@ -123,7 +123,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.WorkerCmd = []string{"/usr/bin/true"}
+	l.WorkerCmd = idleWorkerCmd
 
 	// Write tiny-tensor workloads.json (12 KB) to verify physical_roofline_pct < 1% and launch_bound=true.
 	wlJSON := `{"available":true,"cases":[{"case":1,"tensors":[{"name":"qkv","dtype":"float16","numel":6144}]},{"case":2,"tensors":[{"name":"qkv","dtype":"float16","numel":6144}]}]}`
@@ -352,7 +352,7 @@ for line in sys.stdin:
 			cfg.Verifier = vc
 			return cfg, func() { rw.Close() }, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "true"},
+		WorkerCmd: idleWorkerCmd,
 	}
 
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "no-noise-router"}); err != nil {

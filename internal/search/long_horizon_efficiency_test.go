@@ -138,7 +138,7 @@ else:
 			c.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
 			return c, func() { _ = rw.Close() }, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCmd: idleWorkerCmd,
 		MaxWait:   10 * time.Second,
 	}
 	return svc, ctrlPath

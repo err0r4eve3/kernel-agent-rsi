@@ -201,7 +201,7 @@ func TestCampaignScoreRunsDdminFaultIsolationOnMultiHunkCheckFailure(t *testing.
 	root := filepath.Join(tmp, "campaigns")
 	svc := &CampaignService{
 		Root:      root,
-		WorkerCmd: []string{"/bin/sh", "-c", "true"},
+		WorkerCmd: idleWorkerCmd,
 		MaxWait:   1,
 		Prepare: func(tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{

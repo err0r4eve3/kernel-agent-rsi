@@ -59,8 +59,9 @@ esac
 	cli := buildCLIForSearch(t)
 
 	svc := &CampaignService{
-		Root:     root,
-		FastWait: -1, // run worker explicitly in-process below
+		WorkerCmd: idleWorkerCmd,
+		Root:      root,
+		FastWait:  -1, // run worker explicitly in-process below
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{
 				AdapterSpec: specPath,

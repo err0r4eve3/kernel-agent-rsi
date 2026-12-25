@@ -104,8 +104,9 @@ Use 1D single-row tiles on gfx1100.
 
 	activeArch := "gfx1100"
 	svc := &CampaignService{
-		Root:     root,
-		FastWait: -1,
+		WorkerCmd: idleWorkerCmd,
+		Root:      root,
+		FastWait:  -1,
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{
 				AdapterSpec: specPath,

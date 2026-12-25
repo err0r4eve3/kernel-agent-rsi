@@ -129,7 +129,7 @@ class Model(nn.Module):
 				rw.Close()
 			}, nil
 		},
-		WorkerCmd: []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCmd: idleWorkerCmd,
 	}
 
 	startRaw, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "gfx-fast"})
@@ -207,7 +207,7 @@ class Model(nn.Module):
 	_ = svc.Worker(ctx, "gfx-fast", "job-synth")
 
 	// Finish & confirm the synthesized router, then verify Export succeeds strictly after CONFIRMED!
-	svc.WorkerCmd = []string{"/bin/sh", "-c", "true"}
+	svc.WorkerCmd = idleWorkerCmd
 	// Run Finish asynchronously via direct worker pump: enqueue confirm via Finish with short wait, run Worker, then Finish again.
 	svc.MaxWait = 1
 	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "gfx-fast"})
@@ -239,7 +239,7 @@ class Model(nn.Module):
 	// 2) Finish MUST auto-run tryPreFinishAutoSynthesize (internal QuotaExempt) to eliminate regressed cases!
 	maxSubs := int64(2)
 	svc.MaxWait = 30 * 1e9
-	svc.WorkerCmd = []string{"/bin/sh", "-c", "sleep 2"}
+	svc.WorkerCmd = idleWorkerCmd
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "gfx-autofinish", MaxSubmissions: &maxSubs}); err != nil {
 		t.Fatalf("Start gfx-autofinish failed: %v", err)
 	}
@@ -267,7 +267,7 @@ class Model(nn.Module):
 
 	// Now trigger Finish: tryPreFinishAutoSynthesize should queue the internal quota-exempt bucket router,
 	// and pumping workers finishes both the auto-synthesized router and fresh-seed confirmation!
-	svc.WorkerCmd = []string{"/bin/sh", "-c", "true"}
+	svc.WorkerCmd = idleWorkerCmd
 	svc.MaxWait = 1
 	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "gfx-autofinish"})
 	_ = svc.Worker(ctx, "gfx-autofinish", "job-autosynth")

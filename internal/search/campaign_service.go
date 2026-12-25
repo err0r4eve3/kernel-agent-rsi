@@ -2150,7 +2150,7 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 			return s.close(ctx, o, closeReason)
 		}
 		if target.ID == tried {
-			return nil, fmt.Errorf("the re-test of %s ended without a verdict; call campaign_finish again to repeat it", tried)
+			return nil, fmt.Errorf("the re-test of %s ended without a verdict%s; call campaign_finish again to repeat it", tried, o.lastConfirmReason(ctx))
 		}
 		tried = target.ID
 		parentSHA := target.SourceHash
@@ -2202,6 +2202,20 @@ func (o *openCampaign) awaitConfirm(ctx context.Context, wait time.Duration) (co
 		}
 	}
 	return confirm, waiting, nil
+}
+
+// lastConfirmReason tells why the newest re-test gave no verdict.
+func (o *openCampaign) lastConfirmReason(ctx context.Context) string {
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return ""
+	}
+	for _, sub := range slices.Backward(subs) {
+		if sub.Purpose == store.PurposeConfirm {
+			return fmt.Sprintf(" (%s %s: %s)", sub.ID, sub.State, clipMiddle(nonEmpty(sub.Reason, sub.ResultJSON), 600))
+		}
+	}
+	return ""
 }
 
 func (s *CampaignService) confirmTarget(ctx context.Context, o *openCampaign) (*Candidate, error) {

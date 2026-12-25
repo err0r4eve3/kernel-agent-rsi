@@ -183,7 +183,7 @@ elif cmd == "bench-multi":
 			}
 		}
 	}
-	svc.WorkerCmd = []string{"true"}
+	svc.WorkerCmd = idleWorkerCmd
 
 	// Case A: 0-submission campaign must close as "empty_no_submissions" (NOT "finished") and pass Audit.
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "empty-camp", AdapterSpec: specPath}); err != nil {

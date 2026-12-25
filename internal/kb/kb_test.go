@@ -402,3 +402,121 @@ func TestArchFamilyMatchingRecallsGfx1100WithoutCrossVendorBleed(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T) {
+	st, err := Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exact Muse OOD query in draft stage MUST NOT recall MLA-512 or Dual-BF16 residual cards,
+	//    and MUST recall dynamic per-seqlen Split-KV / high-leverage structural laws.
+	museQuery := "triton flash decoding split kv gqa attention sliding window"
+	draftHits := st.SearchWithOptions(museQuery, SearchOptions{
+		Limit:           5,
+		RequireArch:     "rx7900xtx-gfx1100",
+		ExcludeBackends: []string{"maca", "cuda"},
+		PreferBackends:  []string{"triton", "rocm", "generic"},
+		Stage:           "draft",
+	})
+	if len(draftHits) == 0 {
+		t.Fatalf("expected hits for %q", museQuery)
+	}
+	foundSplitKV := false
+	for _, h := range draftHits {
+		if h.ID == "zoo-flash-mla-decode-prefill" || h.ID == "karsi::generic.triton.dual-bf16-residual-mma" {
+			t.Fatalf("negative-transfer leak: high-cost MLA/Dual-BF16 card %q was recalled on general GQA/SWA draft query", h.ID)
+		}
+		if h.ID == "karsi::generic.triton.flash-attention-split-kv" || h.ID == "karsi::generic.triton.high-leverage-structural-laws" {
+			foundSplitKV = true
+		}
+	}
+	if !foundSplitKV {
+		t.Fatalf("expected dynamic Split-KV or high-leverage structural law in top 5 hits, got %+v", draftHits)
+	}
+
+	// 1b. Composite hardware profile IDs ("rx7900xtx-gfx1100", "nvidia-a100-sm80", "mi300x-gfx942")
+	//     must infer wave width AND retain exact chip cards (e.g. gfx1100 WMMA / RDNA3 tuning).
+	if got := InferWaveMode("rx7900xtx-gfx1100"); got != "wave32" {
+		t.Fatalf("InferWaveMode(rx7900xtx-gfx1100) = %q, want wave32", got)
+	}
+	if got := InferWaveMode("mi300x-gfx942"); got != "wave64" {
+		t.Fatalf("InferWaveMode(mi300x-gfx942) = %q, want wave64", got)
+	}
+	gfxHits := st.SearchWithOptions("WMMA VGPR matrix_instr_nonkdim wave32", SearchOptions{
+		Limit:       5,
+		RequireArch: "rx7900xtx-gfx1100",
+	})
+	foundGfx1100 := false
+	for _, h := range gfxHits {
+		if h.ID == "karsi::amd.gfx1100.wmma.vgpr-cliff" || h.ID == "triton-rocm-rdna3-tuning" {
+			foundGfx1100 = true
+		}
+	}
+	if !foundGfx1100 {
+		t.Fatalf("composite RequireArch=rx7900xtx-gfx1100 dropped gfx1100 cards: %+v", gfxHits)
+	}
+
+	// 2. Unlocking precision_fail signal in refine stage MUST admit Dual-BF16 with explicit COST_VETO warning.
+	precHits := st.SearchWithOptions("bf16 tensor core dot cancellation", SearchOptions{
+		Limit:         5,
+		RequireArch:   "rx7900xtx-gfx1100",
+		Stage:         "refine",
+		ActiveSignals: []string{"precision_fail"},
+	})
+	foundDual := false
+	for _, h := range precHits {
+		if h.ID == "karsi::generic.triton.dual-bf16-residual-mma" {
+			foundDual = true
+			if !containsFold(h.Snippet, "COST_VETO:") {
+				t.Fatalf("expected COST_VETO banner in Dual-BF16 snippet, got %q", h.Snippet)
+			}
+		}
+	}
+	if !foundDual {
+		t.Fatalf("expected Dual-BF16 card unlocked when ActiveSignals=[precision_fail], got %+v", precHits)
+	}
+
+	// 3. General RDNA3 / fused-ops cards and SKILL.md must not hardcode Atrex benchmark operator names.
+	bannedLabels := []string{"fused_qkv_rope", "moe_topk_gating_softmax", "silu_and_mul"}
+	for _, rel := range []string{
+		filepath.Join("..", "..", "kb", "triton-rocm-rdna3-tuning.md"),
+		filepath.Join("..", "..", "kb", "zoo-triton-fused-ops.md"),
+		filepath.Join("..", "..", "skills", "kernel-agent-rsi", "SKILL.md"),
+	} {
+		raw, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		txt := string(raw)
+		for _, bad := range bannedLabels {
+			if containsFold(txt, bad) {
+				t.Fatalf("de-overfit guard failed: %s still hardcodes benchmark operator name %q", rel, bad)
+			}
+		}
+	}
+}
+
+func TestEvoKernelQ1Q2StageAndHarmfulDecay(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "q1.md"), []byte("---\nid: q1-base\nbackend: triton\nstage: q1_draft\n---\nFuse tiled load and reduction in float32.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "q2.md"), []byte("---\nid: q2-spill\nbackend: triton\nstage: q2_refine\nbottleneck_tags: [REGISTER_OR_SRAM_SPILL]\n---\nFuse tiled load and reduction in float32.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "harmful.md"), []byte("---\nid: q1-harmful\nbackend: triton\nstage: q1_draft\nhelpful: 0\nharmful: 4\n---\nFuse tiled load and reduction in float32.\n"), 0o644)
+
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := st.SearchWithOptions("fuse tiled load reduction float32", SearchOptions{Stage: "draft", Limit: 3})
+	if len(draft) != 3 || draft[0].ID != "q1-base" || draft[2].ID != "q1-harmful" {
+		t.Fatalf("unexpected draft ranking: %+v", draft)
+	}
+	refine := st.SearchWithOptions("fuse tiled load reduction float32", SearchOptions{
+		Stage:         "refine",
+		DominantBound: "REGISTER_OR_SRAM_SPILL",
+		Limit:         3,
+	})
+	if len(refine) != 3 || refine[0].ID != "q2-spill" {
+		t.Fatalf("expected bottleneck-matched q2-spill ranked first in refine stage, got %+v", refine)
+	}
+}

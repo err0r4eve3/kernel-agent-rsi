@@ -21,6 +21,10 @@ type Card struct {
 	Arch            []string `json:"arch,omitempty"`
 	WaveMode        string   `json:"wave_mode,omitempty"`
 	CardType        string   `json:"card_type,omitempty"` // technique-card | anti-strategy | symptom-card | doc
+	Stage           string   `json:"stage,omitempty"`     // q1_draft | q2_refine
+	CostVeto        string   `json:"cost_veto,omitempty"` // explicit compute/register/accuracy trade-off veto
+	RequiresSignals []string `json:"requires_signals,omitempty"`
+	BottleneckTags  []string `json:"bottleneck_tags,omitempty"`
 	Status          string   `json:"status,omitempty"`
 	WhenNarrow      string   `json:"when_narrow,omitempty"`
 	WhenBroad       string   `json:"when_broad,omitempty"`
@@ -43,6 +47,10 @@ type SearchHit struct {
 	Arch            []string `json:"arch,omitempty"`
 	WaveMode        string   `json:"wave_mode,omitempty"`
 	CardType        string   `json:"card_type,omitempty"`
+	Stage           string   `json:"stage,omitempty"`
+	CostVeto        string   `json:"cost_veto,omitempty"`
+	RequiresSignals []string `json:"requires_signals,omitempty"`
+	BottleneckTags  []string `json:"bottleneck_tags,omitempty"`
 	Status          string   `json:"status,omitempty"`
 	WhenNarrow      string   `json:"when_narrow,omitempty"`
 	WhenBroad       string   `json:"when_broad,omitempty"`
@@ -55,18 +63,24 @@ type SearchHit struct {
 	Path            string   `json:"path"`
 }
 
-// SearchOptions controls BM25 ranking, strict arch/wave isolation, backend filtering, and snippet size.
+// SearchOptions controls BM25 ranking, strict arch/wave/signal global veto rules, Q1/Q2 stage ranking, and snippet size.
 type SearchOptions struct {
 	Limit           int
 	MaxSnippetRunes int
 	ExcludeBackends []string
 	PreferBackends  []string
 	RequireArch     string   // strict arch boundary (e.g. "gfx1100", "maca", "sm_90")
-	RequireWaveMode string   // optional "wave32" | "wave64" | "warp128"
+	RequireWaveMode string   // optional "wave32" | "wave64" | "warp128" (auto-inferred from RequireArch when omitted)
 	CardTypes       []string // optional filter e.g. ["technique-card", "anti-strategy"]
+	Stage           string   // optional "draft" (Q1 feasibility) | "refine" (Q2 latency/bottleneck)
+	ActiveSignals   []string // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
+	DominantBound   string   // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")
 }
 
-const DefaultSnippetRunes = 1600
+const (
+	DefaultSnippetRunes       = 1600
+	CompactSearchSnippetRunes = 360
+)
 
 // Store is an immutable, pure-Go BM25 index over one or more read-only KB directories.
 type Store struct {
@@ -232,20 +246,24 @@ func Load(dirs ...string) (*Store, error) {
 
 // structuredJSONCard covers both atrex clean-1.3 and karsi-kb-card/v1 JSON records.
 type structuredJSONCard struct {
-	Store         string   `json:"store"`
-	WikiID        string   `json:"wiki_id"`
-	ID            string   `json:"id"`
-	Source        string   `json:"source"`
-	SchemaVersion string   `json:"schema_version"`
-	Type          string   `json:"type"`
-	CardType      string   `json:"card_type"`
-	Status        string   `json:"status"`
-	Title         string   `json:"title"`
-	Backend       string   `json:"backend"`
-	Tags          []string `json:"tags"`
-	IndexSummary  string   `json:"index_summary"`
-	Summary       string   `json:"summary"`
-	AppliesTo     *struct {
+	Store           string   `json:"store"`
+	WikiID          string   `json:"wiki_id"`
+	ID              string   `json:"id"`
+	Source          string   `json:"source"`
+	SchemaVersion   string   `json:"schema_version"`
+	Type            string   `json:"type"`
+	CardType        string   `json:"card_type"`
+	Stage           string   `json:"stage"`
+	CostVeto        string   `json:"cost_veto"`
+	RequiresSignals []string `json:"requires_signals"`
+	BottleneckTags  []string `json:"bottleneck_tags"`
+	Status          string   `json:"status"`
+	Title           string   `json:"title"`
+	Backend         string   `json:"backend"`
+	Tags            []string `json:"tags"`
+	IndexSummary    string   `json:"index_summary"`
+	Summary         string   `json:"summary"`
+	AppliesTo       *struct {
 		Vendor    string   `json:"vendor"`
 		Arch      []string `json:"arch"`
 		WaveMode  string   `json:"wave_mode"`
@@ -255,8 +273,11 @@ type structuredJSONCard struct {
 		Regimes   []string `json:"regimes"`
 	} `json:"applies_to"`
 	WhenConditions *struct {
-		WhenNarrow string `json:"when_narrow"`
-		WhenBroad  string `json:"when_broad"`
+		WhenNarrow      string   `json:"when_narrow"`
+		WhenBroad       string   `json:"when_broad"`
+		CostVeto        string   `json:"cost_veto"`
+		RequiresSignals []string `json:"requires_signals"`
+		BottleneckTags  []string `json:"bottleneck_tags"`
 	} `json:"when_conditions"`
 	ACECounters *struct {
 		Helpful int `json:"helpful"`
@@ -305,15 +326,19 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		return Card{}, false
 	}
 	c := Card{
-		ID:            firstNonEmpty(sc.WikiID, sc.ID, base),
-		Title:         firstNonEmpty(sc.Title, sc.IndexSummary, sc.Summary, sc.ID, sc.WikiID, base),
-		Tags:          append([]string(nil), sc.Tags...),
-		Backend:       strings.TrimSpace(sc.Backend),
-		CardType:      firstNonEmpty(sc.Type, sc.CardType),
-		Status:        strings.TrimSpace(sc.Status),
-		Summary:       firstNonEmpty(sc.IndexSummary, sc.Summary),
-		SchemaVersion: strings.TrimSpace(sc.SchemaVersion),
-		Path:          path,
+		ID:              firstNonEmpty(sc.WikiID, sc.ID, base),
+		Title:           firstNonEmpty(sc.Title, sc.IndexSummary, sc.Summary, sc.ID, sc.WikiID, base),
+		Tags:            append([]string(nil), sc.Tags...),
+		Backend:         strings.TrimSpace(sc.Backend),
+		CardType:        firstNonEmpty(sc.Type, sc.CardType),
+		Stage:           strings.ToLower(strings.TrimSpace(sc.Stage)),
+		CostVeto:        strings.TrimSpace(sc.CostVeto),
+		RequiresSignals: append([]string(nil), sc.RequiresSignals...),
+		BottleneckTags:  append([]string(nil), sc.BottleneckTags...),
+		Status:          strings.TrimSpace(sc.Status),
+		Summary:         firstNonEmpty(sc.IndexSummary, sc.Summary),
+		SchemaVersion:   strings.TrimSpace(sc.SchemaVersion),
+		Path:            path,
 	}
 	if sc.AppliesTo != nil {
 		for _, a := range sc.AppliesTo.Arch {
@@ -359,6 +384,9 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 	if sc.WhenConditions != nil {
 		c.WhenNarrow = firstNonEmpty(sc.WhenConditions.WhenNarrow, c.WhenNarrow)
 		c.WhenBroad = strings.TrimSpace(sc.WhenConditions.WhenBroad)
+		c.CostVeto = firstNonEmpty(c.CostVeto, sc.WhenConditions.CostVeto)
+		c.RequiresSignals = appendUnique(c.RequiresSignals, sc.WhenConditions.RequiresSignals...)
+		c.BottleneckTags = appendUnique(c.BottleneckTags, sc.WhenConditions.BottleneckTags...)
 	}
 	if sc.ACECounters != nil {
 		c.Helpful = sc.ACECounters.Helpful
@@ -377,6 +405,9 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 	}
 	if c.Summary != "" && c.Summary != c.Title {
 		sb.WriteString(c.Summary + "\n")
+	}
+	if c.CostVeto != "" {
+		sb.WriteString("COST_VETO: " + c.CostVeto + "\n")
 	}
 	if c.WhenNarrow != "" {
 		sb.WriteString("WHEN (narrow): " + c.WhenNarrow + "\n")
@@ -489,6 +520,14 @@ func parseMarkdownCard(path, text string) Card {
 					card.WaveMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "wave_mode:")))
 				case strings.HasPrefix(line, "card_type:"):
 					card.CardType = strings.TrimSpace(strings.TrimPrefix(line, "card_type:"))
+				case strings.HasPrefix(line, "stage:"):
+					card.Stage = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "stage:")))
+				case strings.HasPrefix(line, "cost_veto:"):
+					card.CostVeto = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "cost_veto:")), `"'`)
+				case strings.HasPrefix(line, "requires_signals:"):
+					card.RequiresSignals = parseListValue(strings.TrimPrefix(line, "requires_signals:"))
+				case strings.HasPrefix(line, "bottleneck_tags:"):
+					card.BottleneckTags = parseListValue(strings.TrimPrefix(line, "bottleneck_tags:"))
 				case strings.HasPrefix(line, "type:"):
 					if card.CardType == "" {
 						card.CardType = strings.TrimSpace(strings.TrimPrefix(line, "type:"))
@@ -616,8 +655,25 @@ func cardMatchesBackend(c Card, backend string) bool {
 
 func normalizeArchToken(s string) string {
 	t := strings.ToLower(strings.TrimSpace(s))
-	if strings.HasPrefix(t, "sm_") && len(t) > 3 {
-		return "sm" + t[3:]
+	t = strings.ReplaceAll(t, "sm_", "sm")
+	parts := strings.FieldsFunc(t, func(r rune) bool {
+		return r == '-' || r == '/' || r == '_' || unicode.IsSpace(r)
+	})
+	for _, p := range parts {
+		switch {
+		case strings.HasPrefix(p, "gfx") && len(p) >= 5:
+			return p
+		case strings.HasPrefix(p, "sm") && len(p) >= 4 && p[2] >= '0' && p[2] <= '9':
+			return p
+		case strings.HasPrefix(p, "mxc"), p == "c500", p == "c550", p == "c600":
+			return p
+		}
+	}
+	for _, p := range parts {
+		switch p {
+		case "rdna3", "rdna4", "cdna2", "cdna3", "maca", "metax", "rocm", "hip", "cuda", "nvidia", "musa":
+			return p
+		}
 	}
 	return t
 }
@@ -626,7 +682,7 @@ func archFamilyContains(family, cardArch string) bool {
 	ca := normalizeArchToken(cardArch)
 	switch normalizeArchToken(family) {
 	case "rocm", "hip", "amd":
-		return strings.HasPrefix(ca, "gfx") || ca == "rocm" || ca == "rdna3" || ca == "cdna3"
+		return strings.HasPrefix(ca, "gfx") || ca == "rocm" || ca == "rdna3" || ca == "rdna4" || ca == "cdna2" || ca == "cdna3"
 	case "rdna3":
 		return strings.HasPrefix(ca, "gfx11") || ca == "rdna3"
 	case "cdna3":
@@ -634,7 +690,7 @@ func archFamilyContains(family, cardArch string) bool {
 	case "cuda", "nvidia":
 		return strings.HasPrefix(ca, "sm") && len(ca) >= 4 && ca[2] >= '0' && ca[2] <= '9'
 	case "maca", "metax":
-		return ca == "maca" || ca == "c600" || strings.HasPrefix(ca, "mxc")
+		return ca == "maca" || ca == "c500" || ca == "c550" || ca == "c600" || strings.HasPrefix(ca, "mxc")
 	default:
 		return false
 	}
@@ -653,10 +709,11 @@ func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 	familyMatched := false
 	for _, a := range c.Arch {
 		al := strings.ToLower(strings.TrimSpace(a))
-		if al == want || normalizeArchToken(al) == normWant {
+		normCard := normalizeArchToken(al)
+		if al == want || normCard == normWant {
 			return true, true
 		}
-		if archFamilyContains(want, al) {
+		if archFamilyContains(normWant, normCard) || archFamilyContains(normCard, normWant) {
 			familyMatched = true
 		}
 	}
@@ -667,12 +724,69 @@ func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 	return false, false
 }
 
+// InferWaveMode derives the hardware SIMT wave/warp width tag ("wave32" or "wave64") from an arch token
+// when not explicitly provided, enforcing KernelClaw-style wave-width isolation across cards.
+func InferWaveMode(arch string) string {
+	a := normalizeArchToken(arch)
+	switch {
+	case a == "":
+		return ""
+	case strings.HasPrefix(a, "gfx11"), strings.HasPrefix(a, "gfx12"), strings.Contains(a, "rdna"),
+		strings.HasPrefix(a, "sm"), strings.Contains(a, "cuda"), strings.Contains(a, "nvidia"),
+		strings.Contains(a, "musa"):
+		return "wave32"
+	case strings.HasPrefix(a, "gfx9"), strings.Contains(a, "cdna"), strings.Contains(a, "maca"),
+		strings.Contains(a, "c500"), strings.Contains(a, "c550"), strings.Contains(a, "c600"),
+		strings.Contains(a, "xcore"), strings.Contains(a, "metax"), strings.Contains(a, "hcu"),
+		strings.Contains(a, "hygon"):
+		return "wave64"
+	default:
+		return ""
+	}
+}
+
 func cardMatchesWaveMode(c Card, reqWave string) bool {
 	want := strings.ToLower(strings.TrimSpace(reqWave))
 	if want == "" || strings.TrimSpace(c.WaveMode) == "" {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(c.WaveMode), want)
+}
+
+func cardPassesSignalVeto(c Card, queryLow string, qset map[string]bool, activeSignals []string) bool {
+	if len(c.RequiresSignals) == 0 {
+		return true
+	}
+	// Only an exact full card-ID mention in the query bypasses signal veto directly.
+	idLow := strings.ToLower(strings.TrimSpace(c.ID))
+	if idLow != "" && strings.Contains(queryLow, idLow) {
+		return true
+	}
+	active := make(map[string]bool, len(activeSignals))
+	for _, s := range activeSignals {
+		active[strings.ToLower(strings.TrimSpace(s))] = true
+	}
+	for _, req := range c.RequiresSignals {
+		rl := strings.ToLower(strings.TrimSpace(req))
+		if rl == "" {
+			continue
+		}
+		if active[rl] || qset[rl] {
+			return true
+		}
+		// Allow explicit domain tokens in query to unlock domain-specific cards.
+		switch rl {
+		case "mla_latent_kv":
+			if qset["mla"] || qset["kv_lora_rank"] || qset["ckv"] || qset["kpe"] || qset["latent"] {
+				return true
+			}
+		case "precision_fail", "high_cancellation":
+			if qset["dual"] || qset["triple"] || qset["residual"] || qset["ulp"] || qset["cancellation"] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cardMatchesTypes(c Card, types []string) bool {
@@ -719,17 +833,25 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 		avgDL = 1
 	}
 
+	effWave := opts.RequireWaveMode
+	if strings.TrimSpace(effWave) == "" && strings.TrimSpace(opts.RequireArch) != "" {
+		effWave = InferWaveMode(opts.RequireArch)
+	}
+
 	var hits []SearchHit
 	for i, c := range s.Cards {
-		// Strict arch and wave_mode isolation (never relaxed across generations).
+		// Strict arch, wave_mode, and signal-gated cost veto isolation.
 		archAllowed, archExact := cardMatchesArch(c, opts.RequireArch)
 		if !archAllowed {
 			continue
 		}
-		if !cardMatchesWaveMode(c, opts.RequireWaveMode) {
+		if !cardMatchesWaveMode(c, effWave) {
 			continue
 		}
 		if !cardMatchesTypes(c, opts.CardTypes) {
+			continue
+		}
+		if !cardPassesSignalVeto(c, strings.ToLower(query), qset, opts.ActiveSignals) {
 			continue
 		}
 		excluded := false
@@ -773,7 +895,40 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 					break
 				}
 			}
-			hits = append(hits, hitFromCard(c, score, extractRelevantSnippet(c.Content, qtoks, maxRunes)))
+			// EvoKernel Q1 (draft feasibility) / Q2 (refinement latency & bottleneck) stage reranking.
+			switch strings.ToLower(strings.TrimSpace(opts.Stage)) {
+			case "draft", "q1", "q1_draft":
+				switch c.Stage {
+				case "q1_draft", "draft":
+					score *= 1.30
+				case "q2_refine", "refine":
+					score *= 0.72
+				}
+			case "refine", "q2", "q2_refine":
+				if c.Stage == "q2_refine" || c.Stage == "refine" {
+					score *= 1.15
+				}
+			}
+			if wantBound := strings.ToUpper(strings.TrimSpace(opts.DominantBound)); wantBound != "" {
+				for _, bt := range c.BottleneckTags {
+					if strings.EqualFold(strings.TrimSpace(bt), wantBound) {
+						score *= 1.45
+						break
+					}
+				}
+			}
+			// Online ACE negative-transfer decay (suppress cards that repeatedly caused compile/speed regressions).
+			if c.Harmful > c.Helpful {
+				score *= math.Pow(0.65, float64(c.Harmful-c.Helpful))
+				if c.Harmful >= 3 && c.Helpful == 0 {
+					score *= 0.25
+				}
+			}
+			snip := extractRelevantSnippet(c.Content, qtoks, maxRunes)
+			if c.CostVeto != "" && !strings.Contains(snip, "COST_VETO:") {
+				snip = "COST_VETO: " + c.CostVeto + "\n" + snip
+			}
+			hits = append(hits, hitFromCard(c, score, snip))
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool {
@@ -797,6 +952,10 @@ func hitFromCard(c Card, score float64, snippet string) SearchHit {
 		Arch:            c.Arch,
 		WaveMode:        c.WaveMode,
 		CardType:        c.CardType,
+		Stage:           c.Stage,
+		CostVeto:        c.CostVeto,
+		RequiresSignals: c.RequiresSignals,
+		BottleneckTags:  c.BottleneckTags,
 		Status:          c.Status,
 		WhenNarrow:      c.WhenNarrow,
 		WhenBroad:       c.WhenBroad,
@@ -808,6 +967,77 @@ func hitFromCard(c Card, score float64, snippet string) SearchHit {
 		Snippet:         snippet,
 		Path:            c.Path,
 	}
+}
+
+// CompactHit is the token-slim tool response item for kb_search (omits internal BM25 tag arrays,
+// host filesystem paths, and duplicated header text, directing full reads to kb_get(id)).
+type CompactHit struct {
+	ID         string   `json:"id"`
+	Title      string   `json:"title"`
+	Backend    string   `json:"backend,omitempty"`
+	Arch       []string `json:"arch,omitempty"`
+	WaveMode   string   `json:"wave_mode,omitempty"`
+	CardType   string   `json:"card_type,omitempty"`
+	Stage      string   `json:"stage,omitempty"`
+	CostVeto   string   `json:"cost_veto,omitempty"`
+	WhenNarrow string   `json:"when_narrow,omitempty"`
+	Summary    string   `json:"summary,omitempty"`
+	Score      float64  `json:"score"`
+	Snippet    string   `json:"snippet,omitempty"`
+}
+
+// CompactSearchResponse builds the token-slim payload returned by MCP and builtin kb_search.
+func CompactSearchResponse(hits []SearchHit, indexOnly bool) map[string]any {
+	if indexOnly {
+		return map[string]any{
+			"count":         len(hits),
+			"index_catalog": FormatIndexCatalog(hits, 4096),
+		}
+	}
+	out := make([]CompactHit, 0, len(hits))
+	for _, h := range hits {
+		snip := stripDuplicateHeaderLines(h)
+		out = append(out, CompactHit{
+			ID:         h.ID,
+			Title:      h.Title,
+			Backend:    h.Backend,
+			Arch:       h.Arch,
+			WaveMode:   h.WaveMode,
+			CardType:   h.CardType,
+			Stage:      h.Stage,
+			CostVeto:   compactSnippet(h.CostVeto, 160),
+			WhenNarrow: compactSnippet(firstNonEmpty(h.WhenNarrow, h.WhenBroad), 140),
+			Summary:    compactSnippet(h.Summary, 160),
+			Score:      math.Round(h.Score*100) / 100,
+			Snippet:    snip,
+		})
+	}
+	return map[string]any{"hits": out}
+}
+
+func stripDuplicateHeaderLines(h SearchHit) string {
+	lines := strings.Split(h.Snippet, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "# ") && strings.TrimSpace(strings.TrimPrefix(t, "# ")) == strings.TrimSpace(h.Title) {
+			continue
+		}
+		if h.Summary != "" && t == strings.TrimSpace(h.Summary) {
+			continue
+		}
+		if strings.HasPrefix(t, "COST_VETO:") && h.CostVeto != "" {
+			continue
+		}
+		if strings.HasPrefix(t, "WHEN (narrow):") || strings.HasPrefix(t, "WHEN (broad):") {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 // List returns metadata for all loaded KB cards.
@@ -833,10 +1063,14 @@ func FormatIndexLine(h SearchHit) string {
 	}
 	when := compactSnippet(firstNonEmpty(h.WhenNarrow, h.WhenBroad), 80)
 	summary := compactSnippet(firstNonEmpty(h.Summary, h.Title, h.Snippet), 120)
-	if when != "" {
-		return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) WHEN: %s — %s", h.ID, typ, arch, h.Helpful, h.Harmful, when, summary)
+	vetoSuffix := ""
+	if strings.TrimSpace(h.CostVeto) != "" {
+		vetoSuffix = " [VETO: " + compactSnippet(h.CostVeto, 72) + "]"
 	}
-	return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) %s", h.ID, typ, arch, h.Helpful, h.Harmful, summary)
+	if when != "" {
+		return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) WHEN: %s — %s%s", h.ID, typ, arch, h.Helpful, h.Harmful, when, summary, vetoSuffix)
+	}
+	return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) %s%s", h.ID, typ, arch, h.Helpful, h.Harmful, summary, vetoSuffix)
 }
 
 // FormatIndexCatalog renders a strictly byte-bounded single-line index catalog of hits.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
@@ -13,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -209,10 +211,15 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	var args struct {
 		Query           string   `json:"query"`
+		Campaign        string   `json:"campaign"`
 		Dir             string   `json:"dir"`
 		Limit           int      `json:"limit"`
+		MaxSnippetRunes int      `json:"max_snippet_runes"`
 		Arch            string   `json:"arch"`
 		WaveMode        string   `json:"wave_mode"`
+		Stage           string   `json:"stage"`
+		DominantBound   string   `json:"dominant_bound"`
+		ActiveSignals   []string `json:"active_signals"`
 		ExcludeBackends []string `json:"exclude_backends"`
 		PreferBackends  []string `json:"prefer_backends"`
 		IndexOnly       bool     `json:"index_only"`
@@ -231,18 +238,52 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	hits := st.SearchWithOptions(args.Query, kb.SearchOptions{
-		Limit:           args.Limit,
-		ExcludeBackends: args.ExcludeBackends,
-		PreferBackends:  args.PreferBackends,
-		RequireArch:     args.Arch,
-		RequireWaveMode: args.WaveMode,
-	})
-	resp := map[string]any{"hits": hits}
-	if args.IndexOnly {
-		resp["index_catalog"] = kb.FormatIndexCatalog(hits, 4096)
+	var scope kb.SearchOptions
+	if sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider); ok && sp != nil {
+		scope = sp.ActiveKBScope(context.Background(), args.Campaign)
 	}
-	return wrapToolResult(resp, false)
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 3
+	}
+	maxRunes := args.MaxSnippetRunes
+	if maxRunes <= 0 {
+		maxRunes = kb.CompactSearchSnippetRunes
+	}
+	arch := args.Arch
+	if arch == "" {
+		arch = scope.RequireArch
+	}
+	wave := args.WaveMode
+	if wave == "" {
+		wave = scope.RequireWaveMode
+	}
+	stage := args.Stage
+	if stage == "" {
+		stage = scope.Stage
+	}
+	domBound := args.DominantBound
+	if domBound == "" {
+		domBound = scope.DominantBound
+	}
+	pref := args.PreferBackends
+	if len(pref) == 0 {
+		pref = scope.PreferBackends
+	}
+	excl := append(slices.Clone(scope.ExcludeBackends), args.ExcludeBackends...)
+	sigs := append(slices.Clone(scope.ActiveSignals), args.ActiveSignals...)
+	hits := st.SearchWithOptions(args.Query, kb.SearchOptions{
+		Limit:           limit,
+		MaxSnippetRunes: maxRunes,
+		ExcludeBackends: excl,
+		PreferBackends:  pref,
+		RequireArch:     arch,
+		RequireWaveMode: wave,
+		Stage:           stage,
+		DominantBound:   domBound,
+		ActiveSignals:   sigs,
+	})
+	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
 }
 
 func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {

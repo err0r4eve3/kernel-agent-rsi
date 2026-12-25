@@ -115,7 +115,7 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 	for _, c := range []struct {
 		s    *Server
 		want int
-	}{{all, 7 + len(callableTools(t))}, {&focused, 7 + len(focusedTools)}, {&launched, 6 + len(focusedTools)}} {
+	}{{all, 7 + len(callableTools(t))}, {&focused, 7 + len(focusedTools)}, {&launched, 5 + len(focusedTools)}} {
 		listed := names(c.s)
 		if len(listed) != c.want {
 			t.Errorf("listed %d tools, want %d: %v", len(listed), c.want, listed)
@@ -128,6 +128,9 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 	}
 	if res := launched.callTool("campaign_finish", nil); res["isError"] != true {
 		t.Errorf("an agent under the launcher can close the campaign: %v", res)
+	}
+	if res := launched.callTool("campaign_start", nil); res["isError"] != true {
+		t.Errorf("an agent under the launcher can start a nested campaign: %v", res)
 	}
 }
 
@@ -146,6 +149,8 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		"kb_search":            true,
 		"kb_get":               true,
 		"hw_get":               true,
+		"diag_resource_diff":   true,
+		"diag_ptxas":           true,
 		"hw_record":            false,
 		"episode_append":       false,
 		"apply_patch":          false,
@@ -166,6 +171,37 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		}
 		if want, ok := wantReadOnly[name]; ok && *ann.ReadOnlyHint != want {
 			t.Errorf("tool %s readOnlyHint=%v, want %v", name, *ann.ReadOnlyHint, want)
+		}
+	}
+}
+
+func TestToolListByteIdenticalAcrossRestarts(t *testing.T) {
+	root := t.TempDir()
+	for _, mode := range []struct {
+		name     string
+		focused  bool
+		noFinish bool
+	}{
+		{"all", false, false},
+		{"focused", true, false},
+		{"launched", true, true},
+	} {
+		s1 := newRootedServer(t, root)
+		s1.Focused, s1.NoFinish = mode.focused, mode.noFinish
+		b1, err := json.Marshal(s1.toolDefs())
+		if err != nil {
+			t.Fatalf("%s marshal 1: %v", mode.name, err)
+		}
+		for i := 0; i < 4; i++ {
+			s2 := newRootedServer(t, root)
+			s2.Focused, s2.NoFinish = mode.focused, mode.noFinish
+			b2, err := json.Marshal(s2.toolDefs())
+			if err != nil {
+				t.Fatalf("%s marshal 2: %v", mode.name, err)
+			}
+			if string(b1) != string(b2) {
+				t.Fatalf("%s tools/list drifted across restarts:\nrun1=%s\nrun2=%s", mode.name, b1, b2)
+			}
 		}
 	}
 }

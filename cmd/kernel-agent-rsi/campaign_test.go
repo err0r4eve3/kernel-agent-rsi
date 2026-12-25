@@ -322,7 +322,7 @@ func TestEvaluationSurvivesTheAgentSession(t *testing.T) {
 		names = append(names, d.Name)
 	}
 	joined := strings.Join(names, " ")
-	if len(names) != 12 || names[0] != "campaign_start" || !strings.Contains(joined, "recall") || strings.Contains(joined, "screen") {
+	if len(names) != 14 || names[0] != "campaign_start" || !strings.Contains(joined, "recall") || !strings.Contains(joined, "diag_resource_diff") || !strings.Contains(joined, "diag_ptxas") || strings.Contains(joined, "screen") {
 		t.Fatalf("default tools: %v", names)
 	}
 	if msg := c.call("screen", map[string]any{"candidate_path": cand}, nil); !strings.Contains(msg, "campaign_submit") {

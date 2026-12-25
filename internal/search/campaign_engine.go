@@ -30,26 +30,28 @@ type CaseOutcome struct {
 
 // ScoreOutcome is the full judgement of a submission.
 type ScoreOutcome struct {
-	Verdict            string        `json:"verdict"`
-	Accepted           bool          `json:"accepted"` // correct and faster than its parent
-	ObjectiveMode      string        `json:"objective_mode,omitempty"`
-	GainPct            float64       `json:"gain_vs_baseline_pct"`
-	ParentGainPct      float64       `json:"gain_vs_parent_pct"`
-	GeomeanSpeedup     float64       `json:"geomean_speedup,omitempty"`
-	GPUEventUs         float64       `json:"gpu_event_us,omitempty"`
-	NRegs              *int          `json:"n_regs,omitempty"`
-	NSpills            *int          `json:"n_spills,omitempty"`
-	SharedBytes        *int64        `json:"shared_bytes,omitempty"`
-	CornerChecksPassed *bool         `json:"corner_checks_passed,omitempty"`
-	WeightedSOL        float64       `json:"weighted_sol,omitempty"`
-	WeightedSOLPct     float64       `json:"weighted_sol_pct,omitempty"`
-	Buckets            []BucketPerf  `json:"buckets,omitempty"`
-	Stage              string        `json:"stage,omitempty"`
-	Reason             string        `json:"reason,omitempty"`
-	Diagnostic         string        `json:"diagnostic,omitempty"`
-	Cases              []CaseOutcome `json:"cases,omitempty"`
-	Evidence           string        `json:"evidence,omitempty"`
-	Profile            string        `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
+	Verdict             string        `json:"verdict"`
+	Accepted            bool          `json:"accepted"` // correct and faster than its parent
+	ObjectiveMode       string        `json:"objective_mode,omitempty"`
+	GainPct             float64       `json:"gain_vs_baseline_pct"`
+	ParentGainPct       float64       `json:"gain_vs_parent_pct"`
+	GeomeanSpeedup      float64       `json:"geomean_speedup,omitempty"`
+	GPUEventUs          float64       `json:"gpu_event_us,omitempty"`
+	NRegs               *int          `json:"n_regs,omitempty"`
+	NSpills             *int          `json:"n_spills,omitempty"`
+	SharedBytes         *int64        `json:"shared_bytes,omitempty"`
+	CornerChecksPassed  *bool         `json:"corner_checks_passed,omitempty"`
+	WeightedSOL         float64       `json:"weighted_sol,omitempty"`
+	WeightedSOLPct      float64       `json:"weighted_sol_pct,omitempty"`
+	PhysicalRooflinePct float64       `json:"physical_roofline_pct,omitempty"`
+	LaunchBound         bool          `json:"launch_bound,omitempty"`
+	Buckets             []BucketPerf  `json:"buckets,omitempty"`
+	Stage               string        `json:"stage,omitempty"`
+	Reason              string        `json:"reason,omitempty"`
+	Diagnostic          string        `json:"diagnostic,omitempty"`
+	Cases               []CaseOutcome `json:"cases,omitempty"`
+	Evidence            string        `json:"evidence,omitempty"`
+	Profile             string        `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
 }
 
 // AblationCase bounds what a stage can cost in one case.
@@ -468,6 +470,26 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 			out.Buckets = buckets
 			out.WeightedSOL = wsol
 			out.WeightedSOLPct = math.Round(wsol*10000) / 100
+			var physSum float64
+			var physCnt int
+			for _, bp := range buckets {
+				if bp.PhysicalRooflinePct > 0 {
+					physSum += bp.PhysicalRooflinePct * float64(len(bp.Cases))
+					physCnt += len(bp.Cases)
+				}
+			}
+			launchFloor := 14.0
+			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 {
+				launchFloor = *r.cfg.ArchSpec.LaunchFloorUs
+			}
+			if physCnt > 0 {
+				out.PhysicalRooflinePct = math.Round((physSum/float64(physCnt))*100) / 100
+				if out.PhysicalRooflinePct < 5.0 && (out.GPUEventUs == 0 || out.GPUEventUs <= math.Max(120.0, 6.0*launchFloor)) {
+					out.LaunchBound = true
+				}
+			} else if out.GPUEventUs > 0 && out.GPUEventUs < 3.0*launchFloor {
+				out.LaunchBound = true
+			}
 		}
 	}
 	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)

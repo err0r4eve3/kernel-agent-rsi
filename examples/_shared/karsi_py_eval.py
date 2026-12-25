@@ -233,6 +233,28 @@ def _dtype_tag(dt) -> str:
     return str(dt).lower().replace("torch.", "")
 
 
+def power_of_two_fullscale_divisor(max_abs: float, dtype_str: str = "bfloat16") -> float:
+    """Return an exact power-of-two divisor >= 1.0 normalizing floating-point samples into [-1, 1].
+
+    Dividing by 2^k shifts only the IEEE-754 exponent while preserving mantissa bits, signed ULP
+    ratios, cosine similarity, and norm ratios, preventing false quantile max_atol rejections when
+    1 BF16 ULP on |y| in [8, 16) equals 0.0625 (e.g. softcap=30 AdaLN outputs).
+    """
+    import math
+
+    low = str(dtype_str or "").lower()
+    if any(tok in low for tok in ("int", "bool", "long", "short", "byte")):
+        return 1.0
+    if not math.isfinite(max_abs) or max_abs <= 1.0:
+        return 1.0
+    k = int(math.ceil(math.log2(max_abs)))
+    if k <= 0:
+        return 1.0
+    is_fp16 = ("bfloat16" not in low and "bf16" not in low) and ("float16" in low or low in ("fp16", "f16", "torch.half"))
+    max_k = 8 if is_fp16 else 60
+    return float(2.0 ** min(k, max_k))
+
+
 def resolve_reference_tolerance(ref_dtype, default_atol: float = 1e-2, default_rtol: float = 1e-2) -> tuple:
     """Derive ``(kind, atol, rtol)`` strictly from the reference tensor's dtype."""
     tag = _dtype_tag(ref_dtype)

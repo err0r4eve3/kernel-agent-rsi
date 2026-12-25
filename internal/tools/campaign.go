@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -106,6 +107,12 @@ type ContextReadObserver interface {
 	ObserveContextRead(ctx context.Context, tool string, rawArgs json.RawMessage)
 }
 
+// CampaignKBScopeProvider is an optional extension implemented by CampaignService so MCP kb_search
+// automatically enforces the active campaign's hardware arch, wave width, Q1/Q2 stage, and signal vetoes.
+type CampaignKBScopeProvider interface {
+	ActiveKBScope(ctx context.Context, campaignID string) kb.SearchOptions
+}
+
 func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (any, error)) ToolHandler {
 	return func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var a A
@@ -182,73 +189,73 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_submit",
-		Description: "Submit a kernel source file for evaluation. Server-directed timing: quick and ablate wait up to 5 seconds so fast checks return a completed verdict in one call; score returns a submission ID at once while evaluation continues in the background and survives your session. Pass wait_seconds to override. The engine keeps its own copy, so you may go on editing the file.",
+		Description: "Submit a kernel source file. quick and ablate wait up to 5s synchronously; pass auto_promote=true on quick to promote winners to free score in one call, and read next_state instead of calling campaign_next every turn.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"path":          str("Path of the complete kernel source."),
-			"parent":        str("ID of the candidate you edited (campaign_next shows it), or \"root\" for the baseline."),
-			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: short check and timing against parent and baseline. score (default): full judgement, the only way to become the champion. ablate: time a kernel with a stage removed, in alternating pairs with its parent; the first 12 cost no submission, a wrong result is allowed, and the time saved is the most that optimizing this stage can gain."},
-			"family":        str("Direction of the change, for example one of the families in campaign_next."),
-			"hypothesis":    str("One sentence: what should get faster, and why."),
-			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional KB card IDs or playbook bullet IDs (e.g. pb-...) that motivated this change, for white-box attribution."},
-			"cases":         ints("quick and ablate only: a subset of the case IDs."),
-			"wait_seconds":  num("Optional seconds to wait for completion, at most 90. Omit for server-directed mode (quick/ablate wait up to 5s; score returns immediately)."),
-			"friction":      str("Optional: what in the workflow slowed you down or made you work around it, for example a slow loader or a misleading error. campaign_friction takes the same report with evidence at any time."),
-			"auto_promote":  flag("When true on purpose=\"quick\", automatically promote a winning candidate to free purpose=\"score\" (0 extra quota) in the same call."),
+			"path":          str("Complete kernel source path."),
+			"parent":        str("Edited candidate ID, or \"root\" for baseline."),
+			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: fast check + timing. score (default): full paired T2 judgement. ablate: paired stage-removal ceiling check (first 12 free; wrong output allowed)."},
+			"family":        str("Change mechanism family."),
+			"hypothesis":    str("One sentence: what gets faster and why."),
+			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional KB/playbook IDs cited for attribution."},
+			"cases":         ints("Optional case ID subset (quick/ablate only)."),
+			"wait_seconds":  num("Seconds to wait (<=90; omit for server-directed wait)."),
+			"friction":      str("Optional workflow obstacle encountered."),
+			"auto_promote":  flag("On purpose=\"quick\", auto-promote PASS_FASTER to free score in one call."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_sweep",
-		Description: "Zero-LLM compile hyperparameter sweep and Python per-bucket static router synthesis. Discovers or sweeps discrete knobs (BLOCK_*, num_warps, num_stages, maxnreg) across shape buckets and/or synthesizes a single T0-clean, full-shape-verified Python dispatcher routing each shape bucket to the fastest verified Triton kernel in the campaign ledger.",
+		Description: "On-demand zero-LLM knob sweep (BLOCK_*, num_warps, num_stages, maxnreg) and monotonic Python/native per-bucket static router synthesis across verified ledger specialists.",
 		Annotations: StateToolAnnotations(false),
 		Parameters: object(map[string]any{
-			"mode":         map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize per-bucket router if specialists diverge across shape buckets. knobs: knob sweep only. synthesize: synthesize Python per-bucket static router across ledger candidates."},
-			"path":         str("Optional path of the candidate source file to sweep (default: parent's source)."),
-			"parent":       str("Parent candidate ID or \"root\" (default: current best candidate)."),
-			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional explicit knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"],\"num_warps\":[\"4\",\"8\"]}."},
-			"candidates":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate or submission IDs to include in per-bucket synthesis."},
-			"max_trials":   num("Maximum knob combinations to screen (default 8, max 24)."),
-			"wait_seconds": num("Optional wall-clock budget in seconds for sweep trials, at most 90 (default 90, returning best partial winner before MCP timeout)."),
-			"out_path":     str("Optional file path where the winning swept or synthesized source will be written."),
-			"promote":      flag("When true, automatically submit the verified winner for official paired T2 scoring."),
+			"mode":         map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize router. knobs: knob sweep only. synthesize: per-bucket router across ledger specialists."},
+			"path":         str("Optional candidate source path (default: parent source)."),
+			"parent":       str("Parent candidate ID or \"root\" (default: current best)."),
+			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"]}."},
+			"candidates":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate IDs for synthesis."},
+			"max_trials":   num("Max knob trials (default 8, cap 24)."),
+			"wait_seconds": num("Wall-clock budget in seconds (<=90, default 90)."),
+			"out_path":     str("Optional path to write winning source."),
+			"promote":      flag("Auto-submit verified winner for paired T2 scoring."),
 		}),
 	}, campaignTool(sweepPaths, ops.Sweep))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_result",
-		Description: "Read a submission, waiting up to 90 seconds for it to finish (reporting live phase and elapsed_sec while running). Call it again while the state is queued or running.",
+		Description: "Read a submission, waiting up to 90s for completion (reports live phase while running).",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: object(map[string]any{
-			"submission":   str("Submission ID (default: the latest one)."),
-			"wait_seconds": num("How long to wait, at most 90 (default 90)."),
+			"submission":   str("Submission ID (default: latest)."),
+			"wait_seconds": num("Wait budget in seconds (<=90, default 90)."),
 		}),
 	}, campaignTool(nil, ops.Result))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_finish",
-		Description: "Re-test the best candidate with fresh inputs, then close the campaign and return the report. Call it again until the state is closed. Only the gain in this report counts.",
+		Description: "Re-test best candidate on fresh inputs, close campaign, and return confirmed report.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"stop":         flag("Cancel submissions that are still waiting or running first."),
-			"abandon":      flag("Close without the re-test. The report then has no champion."),
-			"wait_seconds": num("How long to wait for pending evaluations or the fresh re-test, at most 90 (default 90)."),
+			"stop":         flag("Cancel queued/running submissions first."),
+			"abandon":      flag("Close without fresh re-test."),
+			"wait_seconds": num("Wait budget in seconds (<=90, default 90)."),
 		}),
 	}, campaignTool(nil, ops.Finish))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_friction",
-		Description: "You SHOULD call this non-blocking tool whenever you encounter a workflow obstacle (a misleading error, a slow or broken evaluation step, a missing capability, contradictory instructions, or a check that rejects a legal kernel), even if you already worked around it. Free: it costs no submission, unknown kinds never fail validation, and known issues return an immediate assist workaround. Do not report faults of your own kernel.",
+		Description: "Report a workflow obstacle (misleading error, broken/slow eval step, or legal kernel rejected), even after a workaround. Free (0 quota); returns known assist workarounds.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"kind":       str("Category (" + strings.Join(store.FrictionKinds, " | ") + "; unknown values fall back to other automatically)."),
-			"pattern":    str("Optional normalized two-level pattern key area.symptom (e.g. eval.slow-loader, no file names or line numbers)."),
-			"text":       str("One sentence describing the observable symptom, as a checkable fact."),
-			"evidence":   str("Where it shows: a log line, file:line, command output or timing."),
-			"tried":      str("Optional: the exact call or action you tried before hitting the obstacle (what_i_tried)."),
-			"workaround": str("Optional: any temporary workaround you used, even if it succeeded."),
-			"about":      num("Friction number from a <hint>, when this explains it."),
-			"submission": str("Submission ID it concerns, if any."),
+			"kind":       str("Category (" + strings.Join(store.FrictionKinds, " | ") + "; unknown falls back to other)."),
+			"pattern":    str("Optional normalized key area.symptom."),
+			"text":       str("One checkable sentence describing the symptom."),
+			"evidence":   str("Log line, file:line, output or timing."),
+			"tried":      str("Optional exact call/action tried."),
+			"workaround": str("Optional temporary workaround used."),
+			"about":      num("Friction number from a <hint>, if explaining one."),
+			"submission": str("Related submission ID, if any."),
 		}, "kind", "text", "evidence"),
 	}, campaignTool(nil, ops.Friction))
 }

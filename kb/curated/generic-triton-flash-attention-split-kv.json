@@ -4,27 +4,29 @@
   "source": "kernel_wiki",
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
+  "stage": "q1_draft",
+  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "VARLEN_TAIL_IMBALANCE", "LOW_OCCUPANCY_UNDERUTILIZED"],
   "status": "validated",
   "applies_to": {
     "vendor": "generic",
     "arch": [],
     "dsl": ["triton"],
-    "operators": ["mla_decode_attention", "attention", "paged_attention"],
+    "operators": ["attention", "gqa_decode", "sliding_window_attention", "paged_attention", "mla_decode_attention"],
     "dtypes": ["fp16", "bf16"],
     "regimes": ["decode", "memory_bound"]
   },
   "when_conditions": {
-    "when_narrow": "Decode attention with small batch x num_heads under-utilizes GPU CUs/SMs across long KV sequence",
-    "when_broad": "Memory-bound online-softmax reduction with low grid parallelism"
+    "when_narrow": "GQA / MQA / sliding-window decode attention where batch x num_kv_heads under-fills GPU CUs/SMs or cache_seqlens vary across batch elements",
+    "when_broad": "Memory-bound online-softmax decode reduction with low grid parallelism or heterogeneous sequence lengths"
   },
-  "index_summary": "Split long KV decode sequences across CTAs with partial (acc, m, l) / LSE reduction to saturate all CUs without hardcoding warps or stages.",
+  "index_summary": "Group G=H_q//H_kv query heads per CTA (1 KV load per G heads, single BF16 tl.dot for QK^T and PV) and slice Split-KV dynamically per batch sample's true valid window [win_start, L) inside the kernel so short sequences execute zero wasted iterations.",
   "payload": {
-    "symptom_or_when_to_use": "Small batch/head decode launches fewer CTAs than physical CUs/SMs, leaving memory bandwidth severely underutilized.",
-    "mechanism": "Decomposing the KV dimension into SPLIT_K independent tiles multiplies active CTAs while keeping online-softmax numerical stability via exact LSE combine.",
-    "procedure_or_alternative": "Stage 1 computes partial unnormalized output and log-sum-exp (lse = m + log(l)) per (batch, head, split). Stage 2 combines splits weighted by exp2(lse_s - lse_max). Initialize empty splits to lse=-inf so masked splits contribute zero.",
-    "memory_and_do_no_harm_contract": "Sweep tile sizes and num_warps/num_stages per target GPU instead of inheriting hardcoded vendor constants; verify LSE accumulation in float32."
+    "symptom_or_when_to_use": "Decode attention with 8:1 or 16:1 GQA and variable cache_seqlens / sliding_window either under-utilizes CUs at small batch or wastes loop iterations when chunk size is computed statically on host from max_seqlen.",
+    "mechanism": "Packing BLOCK_M=16 grouped query heads sharing 1 KV head turns vector-matrix decode into Tensor Core/WMMA tl.dot reuse (16x KV bandwidth saving). Computing valid_len = L - max(0, L - WINDOW) and blk_start..blk_end per batch element b inside the kernel eliminates empty padding tiles across heterogeneous batches while fixed SPLIT=8 saturates all CUs.",
+    "procedure_or_alternative": "Stage 1 (grid=(B * H_kv * cdiv(G, BLOCK_M) * SPLIT,)): load L = tl.load(lens_ptr + b), win_start = tl.maximum(0, L - WINDOW), total_blks = tl.cdiv(L - win_start, BLOCK_N), blks_per_split = tl.cdiv(total_blks, SPLIT), blk_start = split * blks_per_split, blk_end = tl.minimum(total_blks, blk_start + blks_per_split). Loop `for blk in range(blk_start, blk_end):` using 1 BF16 `tl.dot(qn_bf16, tl.trans(kn_bf16))` and 1 BF16 `tl.dot(p.to(tl.bfloat16), v_bf16)` with FP32 `(acc, m_i, l_i)` (do NOT use Dual-BF16 hi/lo splitting on D<=256!). Stage 2 (`tl.static_range(SPLIT)`): combine `(acc_s, m_s, l_s)` in FP32 and fuse output gating (e.g. sigmoid gate) before single final BF16 store.",
+    "memory_and_do_no_harm_contract": "Initialize m_i = -inf and l_i = 0.0 so empty splits (blk_start >= blk_end) naturally get weight exp(-inf - m_g) == 0 without NaNs; use num_warps=4, num_stages=2 on ROCm/RDNA3."
   },
   "provenance": {
-    "source_ref": "kb/zoo-flash-mla-decode-prefill.md"
+    "source_ref": "kb/zoo-online-softmax-attention.md"
   }
 }

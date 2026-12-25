@@ -41,6 +41,7 @@ func cmdDoctor(args []string) error {
 	adapterSpec := fs.String("adapter-spec", "", "optional evaluation adapter-spec.json to validate sealed files")
 	kbDir := fs.String("kb-dir", "", "optional KB directory override")
 	hwDir := fs.String("hw-dir", "", "optional public hardware profiles directory override")
+	requireProfiler := fs.Bool("require-profiler", false, "require a hardware PMU profiler (ncu, mcProfiler, mxprof, or rocprofv3)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -176,7 +177,7 @@ func cmdDoctor(args []string) error {
 		add(doctorCheck{Name: "hardware_profiles", Status: "ok", Detail: fmt.Sprintf("hardware profile directory %s ready", resolvedHW)})
 	}
 
-	// 7. Compiler & profiler toolchain availability scan.
+	// 7. Compiler & tiered profiler readiness check (PATH + standard vendor SDK roots).
 	var foundTools []string
 	for _, tool := range []string{"cc", "nvcc", "hipcc", "mxcc", "python3", "ncu", "rocprofv3", "mcProfiler"} {
 		if p, err := exec.LookPath(tool); err == nil && p != "" {
@@ -187,6 +188,26 @@ func cmdDoctor(args []string) error {
 		add(doctorCheck{Name: "toolchains", Status: "warn", Detail: "no compiler/python toolchain found on PATH"})
 	} else {
 		add(doctorCheck{Name: "toolchains", Status: "ok", Detail: "available on PATH: " + strings.Join(foundTools, ", ")})
+	}
+
+	profReady := probe.DetectProfilerReadiness("", nil)
+	switch {
+	case profReady.Tier == "hardware_pmu":
+		st := "ok"
+		if len(profReady.UnlinkedVendorBins) > 0 {
+			st = "warn"
+		}
+		add(doctorCheck{Name: "profiler_readiness", Status: st, Detail: profReady.Summary})
+	case *requireProfiler:
+		add(doctorCheck{
+			Name:   "profiler_readiness",
+			Status: "fail",
+			Detail: "missing required hardware PMU profiler (ncu, mcProfiler, mxprof, or rocprofv3); " + profReady.Summary,
+		})
+	case profReady.Tier == "none":
+		add(doctorCheck{Name: "profiler_readiness", Status: "warn", Detail: profReady.Summary})
+	default:
+		add(doctorCheck{Name: "profiler_readiness", Status: "ok", Detail: profReady.Summary})
 	}
 
 	// 8. Optional adapter-spec seal & referenced file verification.

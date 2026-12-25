@@ -236,3 +236,84 @@ for line in sys.stdin:
 		t.Fatalf("expected decided case 1=10 slots and undecided case 2=20 slots, got %v", counts)
 	}
 }
+
+func TestConfirmationSequentialEarlyStopOnHugeGainPreservesFullWindowOnMarginal(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	runConfirm := func(candCase1Us, candCase2Us float64) ScreenReport {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "adapter.sh")
+		body := fmt.Sprintf(`#!/bin/sh
+action="$1"; shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source) src="$2"; shift 2 ;;
+    --cases|--case) cases="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mk_one() {
+  c="$1"
+  case "$src" in
+    *control*) side=ctrl; us=100 ;;
+    *)
+      side=cand
+      if [ "$c" = "1" ]; then us=%.1f; else us=%.1f; fi
+      ;;
+  esac
+  printf '{"source_sha256":"sha-%%s","native_signature":"sig-%%s","correct":true,"samples_us":[%%s,%%s,%%s,%%s],"median_us":%%s,"cache_dir":"/tmp/%%s","cold_protocol":{"schema":"%s","flush_bytes":1024,"samples":4,"pre_call_flushes":4,"aggregation":"median"},"environment_protocol":{"schema":"%s","backend":"mock","before_percent":0,"after_percent":0}}' "$side" "$side" "$us" "$us" "$us" "$us" "$us" "$side"
+}
+case "$action" in
+  *-multi)
+    out=""; IFS=,
+    for c in $cases; do
+      one=$(mk_one "$c")
+      out="$out${out:+,}\"$c\":$one"
+    done
+    printf '{"results":{%%s}}\n' "$out" ;;
+  *) mk_one "$cases"; printf '\n' ;;
+esac
+`, candCase1Us, candCase2Us, adapter.ColdSchema, adapter.EnvironmentSchema)
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ar := &adapter.Runner{BridgeCmd: []string{"sh", script}, SupportsMultiCase: true}
+		ctrl, cand := filepath.Join(dir, "control.py"), filepath.Join(dir, "cand.py")
+		_ = os.WriteFile(ctrl, []byte("a = 1\n"), 0o644)
+		_ = os.WriteFile(cand, []byte("a = 2\n"), 0o644)
+		rep, rerr := RunScreen(ScreenConfig{
+			ControlPath: ctrl, CandidatePath: cand, Cases: []int{1, 2},
+			Adapter: ar, Verifier: vc, Monitor: "noop", TimingMode: "cold", FlushBytes: 1024,
+			PairedProcs: 8, PairedSamples: 4, Confirmation: true, SkipT0: true,
+			ObjectiveMode: "geomean",
+			CacheFile:     filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
+		})
+		if rerr != nil {
+			t.Fatalf("RunScreen(%.1f, %.1f) failed: %v", candCase1Us, candCase2Us, rerr)
+		}
+		return rep
+	}
+
+	// 1. Unanimous >=2.0x gain across all shapes (100us -> 25us on both shapes) stops cleanly after 4 pairs (8 T2 procs).
+	huge := runConfirm(25.0, 25.0)
+	if !huge.Passed || huge.PromotionStats.T2ProcsExecuted != 8 {
+		t.Fatalf("expected unanimous >=2.0x confirmation to pass in 8 T2 procs (4 pairs), got passed=%v stats=%+v", huge.Passed, huge.PromotionStats)
+	}
+
+	// 2. Marginal 1.25x gain (100us -> 80us, GainPct=20% < 50%) completes all 8 pairs (16 T2 procs).
+	marginal := runConfirm(80.0, 80.0)
+	if !marginal.Passed || marginal.PromotionStats.T2ProcsExecuted != 16 {
+		t.Fatalf("expected <2.0x confirmation to complete full 16 T2 procs (8 pairs), got passed=%v stats=%+v", marginal.Passed, marginal.PromotionStats)
+	}
+
+	// 3. Mixed shape gain (Case 1 = 5.0x [20us], Case 2 = 1.25x [80us], aggregate geomean = 2.50x >= 2.0x)
+	// MUST NOT early-stop because Case 2 is below 2.0x (<50% reduction): must complete all 8 pairs (16 T2 procs).
+	mixed := runConfirm(20.0, 80.0)
+	if !mixed.Passed || mixed.PromotionStats.T2ProcsExecuted != 16 {
+		t.Fatalf("expected mixed 5.0x + 1.25x confirmation to top up to full 16 T2 procs, got passed=%v stats=%+v", mixed.Passed, mixed.PromotionStats)
+	}
+}

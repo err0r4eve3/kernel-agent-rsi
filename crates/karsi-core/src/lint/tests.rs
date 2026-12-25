@@ -1148,3 +1148,54 @@ def run(x, ql, kl):
             "equality expr 'is_causal = q_len == kv_len' must pass cleanly, got: {rep_ok:?}"
         );
     }
+
+    #[test]
+    fn test_kp21_triton_non_constexpr_module_global() {
+        let bad_dit_src = r#"
+import torch
+import triton
+import triton.language as tl
+
+_LOG2E = 1.4426950408889634
+HOST_ONLY_LIMIT = 4096
+
+@triton.jit
+def _fused_adaln_softcap_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    e = tl.exp2(-2.0 * tl.abs(x) * _LOG2E)
+    tl.store(out_ptr + offs, e)
+
+def run(x):
+    out = torch.empty_like(x)
+    if x.numel() <= HOST_ONLY_LIMIT:
+        _fused_adaln_softcap_kernel[(1,)](x, out, BLOCK=128)
+    return out
+"#;
+        let rep_bad = lint_kernel_source(bad_dit_src, &PreflightPolicy::default());
+        assert!(
+            !rep_bad.passed
+                && rep_bad
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP21" && d.message.contains("triton-non-constexpr-global") && d.message.contains("_LOG2E")),
+            "expected KP21 triton-non-constexpr-global on _LOG2E, got: {rep_bad:?}"
+        );
+        assert!(
+            !rep_bad
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("HOST_ONLY_LIMIT")),
+            "host-only scalar global must not trigger KP21: {rep_bad:?}"
+        );
+
+        let ok_dit_src = bad_dit_src.replace(
+            "_LOG2E = 1.4426950408889634",
+            "_LOG2E = tl.constexpr(1.4426950408889634)",
+        );
+        let rep_ok = lint_kernel_source(&ok_dit_src, &PreflightPolicy::default());
+        assert!(
+            rep_ok.passed,
+            "tl.constexpr(...) wrapped module scalar must pass cleanly, got: {rep_ok:?}"
+        );
+    }

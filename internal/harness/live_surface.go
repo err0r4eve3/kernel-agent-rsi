@@ -12,17 +12,15 @@ import (
 
 // DefaultCampaignPromptTemplate is the canonical launcher prompt consumed by campaign run
 // when no evolved campaign_prompt.md override has been promoted to LiveDir yet.
-const DefaultCampaignPromptTemplate = `Optimize the kernel of campaign "{campaign}". Earlier sessions may have worked on it, and later sessions will continue.
+const DefaultCampaignPromptTemplate = `Optimize the GPU kernel of campaign "{campaign}".
 
-1. Call the tool campaign_next once at the start to get parent, workloads, hardware_facts, t0_redlines, prior_experience and budget.
-2. Read NOTES.md in the current directory if it exists.
-3. Copy the parent source into the current directory and change one focused variable at a time. Pull kb_get, profile_analyze, ablate or campaign_sweep on demand when signaled.
-4. Call campaign_submit (purpose="quick" with auto_promote=true to screen and score winners in one call, or purpose="ablate" to bound stage headroom), then call campaign_result if still queued or running.
-5. Read diagnostics, hints and results, iterate until the budget is exhausted, and keep NOTES.md below 40 lines. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
+1. Edit the pre-staged kernel file in the current directory directly (use the inline Campaign Snapshot below if present; otherwise call campaign_next once at the start). Do NOT waste turns running ad-hoc python test scripts or reading non-existent files.
+2. Screen and score every candidate in ONE call: campaign_submit(purpose="quick", auto_promote=true, wait_seconds=90). Read its inline next_state (parent_id, dominant_bound, saturated_buckets, lagging_cases, synthesis_headroom_pct) directly — do NOT call campaign_next after every submission.
+3. Follow dominant_bound & hardware laws: wrap every module scalar used inside @triton.jit with tl.constexpr(...); use single-BF16 tl.dot with FP32 accumulators on D<=256 attention (NEVER split hi+lo residuals unless FAIL_CHECK precision fails); slice variable-length / sliding-window blocks dynamically per batch element on-device; skip tuning saturated_buckets (>=75% roofline) and use campaign_sweep(mode="synthesize", promote=true) when complementary specialists emerge.
+4. Pull kb_get(id), diag_resource_diff, ablate, or campaign_sweep ON DEMAND only when signaled. Iterate surgical edits until the budget is exhausted. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
 
-Rules: only ledger numbers count. Do not edit the evaluation adapter, the baseline or anything below the campaign directory.
-If the workflow itself gets in your way (a misleading error, a slow or broken evaluation step, a check that rejects a legal kernel), report it once with campaign_friction and go on. It costs no submission.
-If the campaign_ tools are missing, use the same operations in the shell: {worker_bin} campaign next|submit|sweep|result|friction --root {root} --campaign "{campaign}"`
+Rules: only ledger numbers count. Never edit the evaluation adapter, baseline, or campaign directory. Report workflow bugs once via campaign_friction (0 quota).
+If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|sweep|result|friction --root {root} --campaign "{campaign}"`
 
 // HintPolicy governs active weak-model guardrails inside CampaignService (hint_policy.json).
 type HintPolicy struct {

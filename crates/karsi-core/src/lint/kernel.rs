@@ -963,8 +963,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         if is_triton {
-            let re_mod_constexpr_ann =
-                Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:tl\.)?constexpr\s*=").unwrap();
+            let re_mod_constexpr_ann = Regex::new(
+                r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:(?:tl|triton\.language)\.)?constexpr\s*=",
+            )
+            .unwrap();
+            let re_mod_assign =
+                Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=([^=].*)$").unwrap();
+            let re_constexpr_call =
+                Regex::new(r"^(?:tl|triton\.language)\.constexpr\s*\(").unwrap();
+            let re_scalar_rhs = Regex::new(
+                r#"^(?:[-+~(\s]*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xXbBoO][0-9a-fA-F_]+|True|False|float\s*\(\s*["'][^"']*["']\s*\)|math\.[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))[\s\d.eE+\-*/%()<>|&^~A-Za-z_]*$"#,
+            )
+            .unwrap();
+            let mut non_constexpr_globals: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for (lineno, code_part) in &code_lines {
                 if let Some(caps) = re_mod_constexpr_ann.captures(code_part) {
                     let ident = &caps[1];
@@ -974,16 +986,37 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         severity: Severity::Error,
                         line: *lineno,
                         message: format!(
-                            "triton-module-constexpr-annotation: module-scope '{ident}: tl.constexpr = ...' crashes Triton JIT; write '{ident} = tl.constexpr(...)' or plain '{ident} = ...'"
+                            "triton-module-constexpr-annotation: module-scope '{ident}: tl.constexpr = ...' crashes Triton JIT; write '{ident} = tl.constexpr(...)'"
                         ),
                         excerpt: excerpt_of(orig),
                     });
+                    continue;
+                }
+                let leading = code_part.len() - code_part.trim_start().len();
+                if leading == 0 {
+                    if let Some(caps) = re_mod_assign.captures(code_part) {
+                        let ident = caps[1].trim();
+                        let rhs = caps[2].trim();
+                        if !re_constexpr_call.is_match(rhs)
+                            && !rhs.starts_with("torch.")
+                            && !rhs.starts_with("triton.")
+                            && !rhs.starts_with("tl.")
+                            && !rhs.starts_with("os.")
+                            && !rhs.starts_with("nn.")
+                            && re_scalar_rhs.is_match(rhs)
+                        {
+                            non_constexpr_globals.insert(ident.to_string(), *lineno);
+                        }
+                    }
                 }
             }
 
-            // Build @triton.jit body spans so device helper functions called inside a host-launched
-            // @triton.jit kernel are recognized as reachable rather than false-positive unlaunched kernels.
+            // Build @triton.jit body spans, parameter/local scopes, and check non-constexpr module globals.
             let mut jit_bodies: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut jit_body_lines: std::collections::HashMap<String, Vec<(usize, String)>> =
+                std::collections::HashMap::new();
+            let mut jit_sig_text: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let re_chained_assign = Regex::new(
                 r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]",
@@ -996,12 +1029,18 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     cur_jit = Some(name.clone());
                     in_jit_sig = !code_part.trim_end().ends_with(':');
                     jit_bodies.entry(name.clone()).or_default();
+                    jit_body_lines.entry(name.clone()).or_default();
+                    jit_sig_text.insert(name.clone(), code_part.clone());
                     continue;
                 }
                 if let Some(ref active) = cur_jit {
                     let leading = code_part.len() - code_part.trim_start().len();
                     let trimmed = code_part.trim_start();
                     if in_jit_sig {
+                        if let Some(sig) = jit_sig_text.get_mut(active) {
+                            sig.push(' ');
+                            sig.push_str(code_part);
+                        }
                         if code_part.trim_end().ends_with(':') {
                             in_jit_sig = false;
                         }
@@ -1028,6 +1067,80 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         if let Some(buf) = jit_bodies.get_mut(active) {
                             buf.push_str(code_part);
                             buf.push('\n');
+                        }
+                        if let Some(lines_vec) = jit_body_lines.get_mut(active) {
+                            lines_vec.push((*lineno, code_part.clone()));
+                        }
+                    }
+                }
+            }
+
+            if !non_constexpr_globals.is_empty() {
+                let re_param = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,)=]+)?(?:\s*=[^,)]+)?").unwrap();
+                let re_local_assign =
+                    Regex::new(r"^\s*(?:for\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(?:=|in\b)").unwrap();
+                for (_, fn_name) in &jit_names {
+                    let mut locals: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(sig) = jit_sig_text.get(fn_name) {
+                        if let Some(lp) = sig.find('(') {
+                            let args_slice = sig[lp + 1..].trim_end_matches(':').trim_end_matches(')');
+                            for part in args_slice.split(',') {
+                                let p = part.trim();
+                                if let Some(caps) = re_param.captures(p) {
+                                    locals.insert(caps[1].to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(blines) = jit_body_lines.get(fn_name) {
+                        for (_, bcode) in blines {
+                            if let Some(caps) = re_local_assign.captures(bcode) {
+                                for tok in caps[1].split(',') {
+                                    let t = tok.trim();
+                                    if !t.is_empty() {
+                                        locals.insert(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        for (gname, def_line) in &non_constexpr_globals {
+                            if locals.contains(gname) {
+                                continue;
+                            }
+                            let ident_re =
+                                Regex::new(&format!(r"\b{}\b", regex::escape(gname))).unwrap();
+                            for (blineno, bcode) in blines {
+                                let mut hit = false;
+                                for m in ident_re.find_iter(bcode) {
+                                    let before = bcode[..m.start()].trim_end();
+                                    if before.ends_with('.') {
+                                        continue;
+                                    }
+                                    let after = bcode[m.end()..].trim_start();
+                                    if after.starts_with('=') && !after.starts_with("==") {
+                                        continue;
+                                    }
+                                    hit = true;
+                                    break;
+                                }
+                                if hit {
+                                    let orig = raw_lines
+                                        .get(blineno.saturating_sub(1))
+                                        .copied()
+                                        .unwrap_or(bcode);
+                                    diags.push(LintDiagnostic {
+                                        rule_id: "KP21".into(),
+                                        severity: Severity::Error,
+                                        line: *blineno,
+                                        message: format!(
+                                            "triton-non-constexpr-global: @triton.jit kernel '{fn_name}' accesses module global '{gname}' (line {def_line}) without tl.constexpr; wrap as '{gname} = tl.constexpr(...)'"
+                                        ),
+                                        excerpt: excerpt_of(orig),
+                                    });
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

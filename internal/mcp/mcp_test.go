@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -724,5 +725,49 @@ func TestServeToolSkips4xxSyntaxAndPolicyErrorsAndStaysSilentOnSingleUnknownArg(
 	res2 := srv.serveTool("campaign_next", json.RawMessage(`{"typo_field":1}`))
 	if blocks := res2["content"].([]map[string]any); len(blocks) != 2 {
 		t.Fatalf("repeated unknown arg should emit <hint>, got %+v", blocks)
+	}
+}
+
+type scopedCampaignOpsStub struct {
+	countToolErrorsOps
+	scope kb.SearchOptions
+}
+
+func (s *scopedCampaignOpsStub) ActiveKBScope(_ context.Context, _ string) kb.SearchOptions {
+	return s.scope
+}
+
+func TestMCPKBSearchAutoBindsActiveCampaignArchAndSignalVeto(t *testing.T) {
+	kbDir, err := filepath.Abs("../../kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &scopedCampaignOpsStub{
+		scope: kb.SearchOptions{
+			RequireArch:     "rx7900xtx-gfx1100",
+			RequireWaveMode: "wave32",
+			PreferBackends:  []string{"triton", "rocm", "generic"},
+			ExcludeBackends: []string{"maca", "cuda"},
+			Stage:           "draft",
+		},
+	}
+	srv := &Server{
+		KBDir:     kbDir,
+		Roots:     []string{t.TempDir()},
+		Campaigns: stub,
+		Focused:   true,
+	}
+	// Agent omits "arch" and "limit", reproducing Muse session 001.log L625.
+	res := srv.callTool("kb_search", json.RawMessage(`{"query":"triton flash decoding split kv gqa attention sliding window"}`))
+	if res["isError"] != false {
+		t.Fatalf("kb_search failed: %+v", res)
+	}
+	blocks := res["content"].([]map[string]any)
+	txt := blocks[0]["text"].(string)
+	if len(txt) > 3600 {
+		t.Fatalf("expected compact kb_search JSON payload <=3600B (was 9KB+ before slimming), got %dB", len(txt))
+	}
+	if strings.Contains(txt, "zoo-flash-mla-decode-prefill") || strings.Contains(txt, "dual-bf16-residual-mma") {
+		t.Fatalf("active-campaign draft veto failed: high-cost MLA/Dual-BF16 card leaked into general GQA query:\n%s", txt)
 	}
 }

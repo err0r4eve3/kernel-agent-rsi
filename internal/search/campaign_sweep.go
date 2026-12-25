@@ -517,10 +517,36 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 					synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
 					reply.TrialsEvaluated++
 					reply.Trials = append(reply.Trials, synthTrial)
+					// When specialists come from paired-T2 ledger caches, router.ExpectedGeomean and bestGeo
+					// share the paired-T2 route while synthTrial was screened on single-shot T1 purely for
+					// T0 + full-shape correctness + corner verification. Keep latencies on the matched route
+					// instead of dividing paired-T2 rootBase by single-shot T1 router timings.
+					effectiveSynthGeo := synthTrial.GeomeanSpeedup
+					if okVerify && router.ExpectedGeomean > bestGeo*1.015 && effectiveSynthGeo <= bestGeo*1.015 {
+						byID := make(map[string]map[int]float64, len(specialists))
+						for _, sp := range specialists {
+							byID[sp.ID] = sp.CaseLatenciesUs
+						}
+						routedLats := make(map[int]float64, len(cases))
+						completeRouted := true
+						for _, cid := range cases {
+							vid := router.CaseToVariantID[cid]
+							if u := byID[vid][cid]; u > 0 {
+								routedLats[cid] = u
+							} else {
+								completeRouted = false
+								break
+							}
+						}
+						if completeRouted {
+							effectiveSynthGeo = router.ExpectedGeomean
+							synthLats = routedLats
+						}
+					}
 					// Promote synthesized router only when it passes T0 + all shapes + corners and beats best single variant
 					// by >= 1.5% (preventing 700+ line homogeneous routers from overfitting single-run measurement noise).
-					if okVerify && synthTrial.GeomeanSpeedup > bestGeo*1.015 {
-						bestGeo = synthTrial.GeomeanSpeedup
+					if okVerify && effectiveSynthGeo > bestGeo*1.015 {
+						bestGeo = effectiveSynthGeo
 						bestSrc = router.Source
 						bestPath = synthTrial.SourcePath
 						bestLabel = "bucket-router"

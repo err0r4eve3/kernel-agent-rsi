@@ -615,17 +615,21 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	if cfg.KB != nil {
 		reg.Register(ToolDef{
 			Name:        "kb_search",
-			Description: "Search read-only hardware constraint and Kernel Zoo reference cards with optional strict arch/wave isolation and single-line index mode.",
+			Description: "Search read-only hardware constraint and Kernel Zoo cards with strict arch/wave/signal veto and compact decision summaries (use kb_get for full card).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":            map[string]any{"type": "string"},
-					"limit":            map[string]any{"type": "integer", "default": 5},
-					"arch":             map[string]any{"type": "string"},
-					"wave_mode":        map[string]any{"type": "string"},
-					"exclude_backends": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"prefer_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"index_only":       map[string]any{"type": "boolean"},
+					"query":             map[string]any{"type": "string"},
+					"limit":             map[string]any{"type": "integer", "default": 3},
+					"max_snippet_runes": map[string]any{"type": "integer", "default": kb.CompactSearchSnippetRunes},
+					"arch":              map[string]any{"type": "string"},
+					"wave_mode":         map[string]any{"type": "string"},
+					"stage":             map[string]any{"type": "string"},
+					"dominant_bound":    map[string]any{"type": "string"},
+					"active_signals":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"exclude_backends":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"prefer_backends":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"index_only":        map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
 			},
@@ -633,8 +637,12 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			var args struct {
 				Query           string   `json:"query"`
 				Limit           int      `json:"limit"`
+				MaxSnippetRunes int      `json:"max_snippet_runes"`
 				Arch            string   `json:"arch"`
 				WaveMode        string   `json:"wave_mode"`
+				Stage           string   `json:"stage"`
+				DominantBound   string   `json:"dominant_bound"`
+				ActiveSignals   []string `json:"active_signals"`
 				ExcludeBackends []string `json:"exclude_backends"`
 				PreferBackends  []string `json:"prefer_backends"`
 				IndexOnly       bool     `json:"index_only"`
@@ -643,7 +651,11 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				return nil, err
 			}
 			if args.Limit <= 0 {
-				args.Limit = 5
+				args.Limit = 3
+			}
+			maxRunes := args.MaxSnippetRunes
+			if maxRunes <= 0 {
+				maxRunes = kb.CompactSearchSnippetRunes
 			}
 			scope := cfg.KBScope
 			if len(args.PreferBackends) == 0 {
@@ -655,18 +667,24 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			if args.WaveMode == "" {
 				args.WaveMode = scope.RequireWaveMode
 			}
+			if args.Stage == "" {
+				args.Stage = scope.Stage
+			}
+			if args.DominantBound == "" {
+				args.DominantBound = scope.DominantBound
+			}
 			hits := cfg.KB.SearchWithOptions(args.Query, kb.SearchOptions{
 				Limit:           args.Limit,
+				MaxSnippetRunes: maxRunes,
 				ExcludeBackends: append(slices.Clone(scope.ExcludeBackends), args.ExcludeBackends...),
 				PreferBackends:  args.PreferBackends,
 				RequireArch:     args.Arch,
 				RequireWaveMode: args.WaveMode,
+				Stage:           args.Stage,
+				DominantBound:   args.DominantBound,
+				ActiveSignals:   append(slices.Clone(scope.ActiveSignals), args.ActiveSignals...),
 			})
-			resp := map[string]any{"hits": hits}
-			if args.IndexOnly {
-				resp["index_catalog"] = kb.FormatIndexCatalog(hits, 4096)
-			}
-			return resp, nil
+			return kb.CompactSearchResponse(hits, args.IndexOnly), nil
 		})
 
 		reg.Register(ToolDef{

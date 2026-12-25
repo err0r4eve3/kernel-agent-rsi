@@ -700,6 +700,58 @@ def rewrite_reference_to_fp32(src: str) -> str:
     return re.sub(r"\.to\(\s*[A-Za-z_][A-Za-z0-9_]*\.dtype\s*\)", ".to(torch.float32)", out)
 
 
+def replay_reference_cache_key(reference_src: str, case_id: int, seed: int, replay_offset: int, workload_axes=None) -> str:
+    """Compute a deterministic SHA-256 disk-cache key for ``post_bench_replay`` reference outputs.
+
+    Binds the exact definition reference source text, 1-based case ID, base seed, replay seed offset,
+    and optional resolved workload axes so isolated confirmation subprocesses safely reuse identical
+    read-only CPU reference outputs without re-executing slow Python reference loops 16 times.
+    """
+    axes_repr = ""
+    if isinstance(workload_axes, dict) and workload_axes:
+        axes_repr = "|".join(f"{k}={workload_axes[k]}" for k in sorted(workload_axes))
+    payload = f"karsi-replay-ref-v1|case={int(case_id)}|seed={int(seed)}|off={int(replay_offset)}|axes={axes_repr}|ref={reference_src}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_or_cache_fi_replay_outputs(
+    op_name: str,
+    reference_src: str,
+    case_id: int,
+    seed: int,
+    replay_offset: int,
+    workload_axes,
+    expected_len: int,
+    compute_fn,
+    cache_root: str = "",
+):
+    """Load cached ``post_bench_replay`` CPU reference outputs from disk or compute & save atomically."""
+    import os
+    import torch
+
+    rkey = replay_reference_cache_key(reference_src, case_id, seed, replay_offset, workload_axes=workload_axes)
+    root = cache_root or os.environ.get("KARSI_FI_REPLAY_CACHE_DIR", "") or os.path.join("/tmp", "karsi-fi-replay-ref")
+    disk_dir = os.path.join(root, op_name or "fi_op")
+    disk_path = os.path.join(disk_dir, f"case_{int(case_id)}_{rkey[:24]}.pt")
+    if os.path.exists(disk_path):
+        try:
+            loaded = torch.load(disk_path, map_location="cpu", weights_only=True)
+            if isinstance(loaded, list) and len(loaded) == int(expected_len):
+                return loaded, True
+        except Exception:
+            pass
+    ref_outs = compute_fn()
+    try:
+        os.makedirs(disk_dir, exist_ok=True)
+        tmp_p = f"{disk_path}.{os.getpid()}.tmp"
+        torch.save(ref_outs, tmp_p)
+        os.replace(tmp_p, disk_path)
+    except Exception:
+        pass
+    return ref_outs, False
+
+
+
 
 
 

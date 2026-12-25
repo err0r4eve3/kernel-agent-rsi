@@ -340,6 +340,89 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertEqual(inf_bad, 1)
         self.assertGreater(len(e_s), 64)
 
+    def test_load_or_cache_replay_outputs_reuses_disk_and_invalidates_on_problem_edit(self):
+        import contextlib
+        import pickle
+        import sys
+        from unittest import mock
+
+        ctx = contextlib.nullcontext()
+        equal_fn = lambda a, b: a == b
+        mk_val = lambda: [[1.0, 2.0, 3.0]]
+        try:
+            import torch
+
+            equal_fn = lambda a, b: bool(torch.equal(a[0], b[0]))
+            mk_val = lambda: [torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)]
+        except ImportError:
+            from pathlib import Path
+
+            fake_torch = SimpleNamespace(
+                save=lambda obj, path: Path(path).write_bytes(pickle.dumps(obj)),
+                load=lambda path, map_location=None: pickle.loads(Path(path).read_bytes()),
+            )
+            ctx = mock.patch.dict(sys.modules, {"torch": fake_torch})
+
+        with ctx, tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "op_rmsnorm")
+            croot = os.path.join(td, "cache")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "reference.py"), "w") as f:
+                f.write("scale = 1.0\n")
+            with open(os.path.join(pdir, "shapes.json"), "w") as f:
+                f.write('{"1": {"n": 16}}\n')
+
+            calls = {"n": 0}
+
+            def compute_v1():
+                calls["n"] += 1
+                return mk_val()
+
+            out1, hit1 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            self.assertFalse(hit1)
+            self.assertEqual(calls["n"], 1)
+
+            out2, hit2 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            self.assertTrue(hit2)
+            self.assertEqual(calls["n"], 1)
+            self.assertTrue(equal_fn(out1, out2))
+
+            # Modifying reference.py must invalidate the content-addressed cache directory.
+            with open(os.path.join(pdir, "reference.py"), "w") as f:
+                f.write("scale = 2.0\n")
+            out3, hit3 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            self.assertFalse(hit3)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(len(out3), 1)
+
+    def test_high_dynamic_range_bf16_softcap_oracle_power_of_two_normalization(self):
+        self.assertEqual(adapter.power_of_two_fullscale_divisor(0.95, "torch.bfloat16"), 1.0)
+        self.assertEqual(adapter.power_of_two_fullscale_divisor(13.5, "torch.bfloat16"), 16.0)
+        self.assertEqual(adapter.power_of_two_fullscale_divisor(29.8, "torch.bfloat16"), 32.0)
+        self.assertEqual(adapter.power_of_two_fullscale_divisor(512.0, "torch.int32"), 1.0)
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+
+        # Reproduce DiT AdaLN softcap=30 * gate output range [8.0, 15.5], where 1 BF16 ULP == 0.0625.
+        ref_bf16 = torch.linspace(8.0, 15.5, 1024, dtype=torch.bfloat16)
+        cand_1ulp = ref_bf16.clone()
+        cand_1ulp[-1] = torch.tensor(float(ref_bf16[-1]) + 0.0625, dtype=torch.bfloat16)
+        e_s, g_s, inf_bad = adapter.sample_oracle_outputs([ref_bf16], [cand_1ulp])
+        self.assertEqual(inf_bad, 0)
+        max_norm_err = max(abs(a - b) for a, b in zip(e_s, g_s) if b is not None)
+        # Divided by 2^4 = 16.0: 0.0625 / 16.0 == 0.00390625 << 0.05 max_atol.
+        self.assertLessEqual(max_norm_err, 0.004)
+
+        # Genuine large error (1.25 on 15.5 -> 1.25 / 16.0 = 0.078125 > 0.06 max_atol) MUST remain catchable.
+        cand_bad = ref_bf16.clone()
+        cand_bad[-1] = torch.tensor(float(ref_bf16[-1]) - 1.25, dtype=torch.bfloat16)
+        e_b, g_b, _ = adapter.sample_oracle_outputs([ref_bf16], [cand_bad])
+        max_bad_err = max(abs(a - b) for a, b in zip(e_b, g_b) if b is not None)
+        self.assertGreater(max_bad_err, 0.06)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ ADAPTER_LATER=0
 INSTALL_SKILL=1
 SKIP_VERIFY=0
 PREFIX_SET=0
+REQUIRE_PROFILER=0
 
 usage() {
   cat <<'EOF'
@@ -52,6 +53,7 @@ Options:
   --in-place           Use the unpacked/repo directory directly without copying
   --no-mcp             Skip MCP server registration
   --no-skill           Skip skill installation
+  --require-profiler   Fail if no hardware PMU profiler (ncu, mcProfiler, mxprof, rocprofv3) is found
   --skip-verify        Skip post-install selftest and KB/hardware auto-discovery check
   -h, --help           Show this help
 EOF
@@ -118,6 +120,10 @@ $2"
       ;;
     --no-skill)
       INSTALL_SKILL=0
+      shift
+      ;;
+    --require-profiler)
+      REQUIRE_PROFILER=1
       shift
       ;;
     --skip-verify)
@@ -234,6 +240,39 @@ for bin_name in kernel-agent-rsi karsi-verify; do
   fi
 done
 
+# Auto-discover vendor profilers installed outside PATH (e.g. /opt/maca/tools/mcProfiler,
+# /usr/local/cuda/bin/ncu, /opt/rocm/bin/rocprofv3) and symlink them into BIN_DIR.
+PROFILER_PMU_FOUND=""
+PROFILER_TRACER_FOUND=""
+VENDOR_PROF_DIRS="${MACA_PATH:-/opt/maca}/tools/mcProfiler ${MACA_PATH:-/opt/maca}/tools/mcProfiler/bin ${MACA_PATH:-/opt/maca}/tools/mcTracer ${MACA_PATH:-/opt/maca}/tools/mcTracer/bin ${MACA_PATH:-/opt/maca}/bin ${CUDA_HOME:-/usr/local/cuda}/bin ${ROCM_PATH:-/opt/rocm}/bin"
+for ptool in ncu mcProfiler mxprof rocprofv3 nsys mcTracer rocprof; do
+  found_p=""
+  if command -v "$ptool" >/dev/null 2>&1; then
+    found_p=$(command -v "$ptool")
+  else
+    for vdir in $VENDOR_PROF_DIRS; do
+      if [ -x "$vdir/$ptool" ] && [ ! -d "$vdir/$ptool" ]; then
+        found_p="$vdir/$ptool"
+        if [ ! -e "$BIN_DIR/$ptool" ]; then
+          ln -sf "$found_p" "$BIN_DIR/$ptool" 2>/dev/null || true
+          echo "profiler linked: $BIN_DIR/$ptool -> $found_p"
+        fi
+        break
+      fi
+    done
+  fi
+  if [ -n "$found_p" ]; then
+    case "$ptool" in
+      ncu|mcProfiler|mxprof|rocprofv3) PROFILER_PMU_FOUND="${PROFILER_PMU_FOUND} ${ptool}" ;;
+      *) PROFILER_TRACER_FOUND="${PROFILER_TRACER_FOUND} ${ptool}" ;;
+    esac
+  fi
+done
+if [ "$REQUIRE_PROFILER" -eq 1 ] && [ -z "$PROFILER_PMU_FOUND" ]; then
+  echo "error: --require-profiler set, but no hardware PMU profiler (ncu, mcProfiler, mxprof, rocprofv3) was found on PATH or vendor SDK roots" >&2
+  exit 1
+fi
+
 install_skill_to() {
   target_parent="$1"
   skill_src="$INSTALL_ROOT/skills/kernel-agent-rsi"
@@ -336,12 +375,14 @@ write_codex_toml() {
     printf '\n' >> "$tmp_cfg"
   fi
   cat >> "$tmp_cfg" <<EOF
+# Prefix-cache tip: set top-level model_auto_compact_token_limit = 160000 (with model_context_window >= 200000)
+# so 6-8 submission campaigns never suffer a mid-run compaction KV-cache cliff.
 [mcp_servers.kernel-agent-rsi]
 command = "$(toml_escape "$SERVER_BIN")"
 args = [$(quoted_args "$@")]
 tool_timeout_sec = 120
 # Codex passes only HOME, PATH and the like to a server. Name here what else your toolchain needs.
-env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_ROOT", "KARSI_CAMPAIGN_ROOT", "KARSI_HARDWARE_DIR", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
+env_vars = ["CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION", "ROCM_PATH", "MACA_VISIBLE_DEVICES", "MACA_HOME", "MACA_PATH", "MCPROFILER_HOME", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "KARSI_ROOT", "KARSI_CAMPAIGN_ROOT", "KARSI_HARDWARE_DIR", "KARSI_GPU_LOCK_DIR", "KARSI_ENV_PASSTHROUGH"]
 
 [mcp_servers.kernel-agent-rsi.env]
 KARSI_HOME = "$(toml_escape "$INSTALL_ROOT")"
@@ -452,6 +493,13 @@ if [ -n "$ADAPTER_SPEC" ]; then
   echo "  adapter:    $ADAPTER_SPEC"
 else
   echo "  adapter:    none yet; pass adapter_spec to campaign_start"
+fi
+if [ -n "$PROFILER_PMU_FOUND" ]; then
+  echo "  profiler:   hardware_pmu ($PROFILER_PMU_FOUND)"
+elif [ -n "$PROFILER_TRACER_FOUND" ]; then
+  echo "  profiler:   timeline_tracer ($PROFILER_TRACER_FOUND) + static compiler fallback"
+else
+  echo "  profiler:   compiler_static fallback (install ncu/mcProfiler/rocprofv3 for live PMU counters)"
 fi
 if [ -f "$INSTALL_ROOT/CODEX-START.md" ]; then
   echo "  quickstart: $INSTALL_ROOT/CODEX-START.md"

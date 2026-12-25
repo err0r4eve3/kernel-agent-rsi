@@ -39,8 +39,10 @@ from eval_rules import (  # noqa: E402
     check_storage_disjoint,
     classify_oom_exception,
     counts_to_offsets,
+    load_or_cache_fi_replay_outputs,
     power_of_two_fullscale_divisor,
     query_b_seed_offset,
+    replay_reference_cache_key,
     replay_seed_offset,
     resolve_candidate_allow_atomic,
     resolve_reference_tolerance,
@@ -453,7 +455,7 @@ def build_oracle_doc(ref_bundle, outs_a, outs_b, outs_alg, mutated, corner_info,
     return doc
 
 
-def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached_replay=None):
+def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached_replay=None, case_id=None):
     """Run one untimed post-benchmark replay on fresh inputs inside the timing process.
     Returns None when valid, or a 'post_bench_replay: ...' error string when wrong."""
     if ref_fn is None:
@@ -464,6 +466,9 @@ def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached
     else:
         rep_set = query_set_replay(defn, wl, fresh, seed)
         ref_outs = None
+    use_disk_cache = (
+        ref_outs is None and case_id is not None and os.environ.get("KARSI_DISABLE_REPLAY_REF_CACHE", "0") != "1"
+    )
     try:
         with torch.no_grad():
             for k, v in rep_set.items():
@@ -471,8 +476,24 @@ def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached
             cand_outs = [t.clone() for t in as_tuple(fn(**inputs), defn)]
             _SYNC()
             if ref_outs is None:
-                ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
-                _SYNC()
+                def _compute_fi_ref():
+                    out = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
+                    _SYNC()
+                    return out
+
+                if use_disk_cache:
+                    ref_outs, _ = load_or_cache_fi_replay_outputs(
+                        defn.get("name", "fi_op"),
+                        defn.get("reference", ""),
+                        case_id,
+                        seed,
+                        replay_seed_offset(),
+                        resolve_axes(defn, wl),
+                        len(names),
+                        _compute_fi_ref,
+                    )
+                else:
+                    ref_outs = _compute_fi_ref()
     except Exception as exc:
         return f"post_bench_replay: exception during replay: {exc}"
     if len(cand_outs) != len(names):
@@ -1195,7 +1216,7 @@ def cmd_bench(defn):
                 last_sig = _bench_output_sig(res, defn)
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
                     diverged_err = f"post_bench_replay: bench output diverged across Set A trials (first={warm_sig:.6g} last={last_sig:.6g})"
-    replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn)
+    replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn, case_id=ARGS.case)
     hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
     payload = {
         "samples_us": samples,
@@ -1788,7 +1809,7 @@ def cmd_bench_multi(defn):
             if is_oom:
                 die(oom_msg)
             raise
-        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, case_seed, fn, ref_fn=ref_fn)
+        replay_err = run_post_bench_replay(defn, wl, inputs, fresh, case_seed, fn, ref_fn=ref_fn, case_id=case)
         hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
         entry = {
             "samples_us": samples,

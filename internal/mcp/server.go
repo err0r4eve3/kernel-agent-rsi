@@ -43,10 +43,12 @@ type Server struct {
 }
 
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
-var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "recall"}
+// Includes read-only static resource/spill diagnostics (diag_resource_diff, diag_ptxas) so
+// container environments without hardware PMU counter privileges retain occupancy diagnostics.
+var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "diag_resource_diff", "diag_ptxas", "recall"}
 
 func (s *Server) offers(name string) bool {
-	if s.NoFinish && name == "campaign_finish" {
+	if s.NoFinish && (name == "campaign_finish" || name == "campaign_start") {
 		return false
 	}
 	return !s.Focused || strings.HasPrefix(name, "campaign_") || slices.Contains(focusedTools, name)
@@ -271,6 +273,9 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	if s.NoFinish && name == "campaign_finish" {
 		return wrapToolResult(map[string]any{"error": "the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session"}, true)
+	}
+	if s.NoFinish && name == "campaign_start" {
+		return wrapToolResult(map[string]any{"error": "the launcher already started this campaign; go on with campaign_next or campaign_submit"}, true)
 	}
 	if !s.offers(name) {
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name)}, true)

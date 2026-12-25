@@ -1,0 +1,37 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.triton.high-leverage-structural-laws",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q1_draft",
+  "bottleneck_tags": [
+    "MEM_BANDWIDTH_BOUND",
+    "VARLEN_TAIL_IMBALANCE",
+    "LAUNCH_OVERHEAD_BOUND",
+    "LOW_OCCUPANCY_UNDERUTILIZED"
+  ],
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["triton"],
+    "operators": ["attention", "recurrence", "normalization", "routing", "sparse_attention", "fusion"],
+    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
+    "regimes": ["decode", "prefill", "memory_bound", "launch_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Converting multi-op PyTorch eager / loop-heavy reference operators into 10x-200x single-pass or 2-stage Triton GPU kernels",
+    "when_broad": "Structural algorithm-to-hardware mapping laws that unlock 10x-100x+ speedups before micro-tuning BLOCK/num_warps"
+  },
+  "index_summary": "Four 10x-200x structural laws: (1) per-sample device-side dynamic seqlen/window slicing & empty-tile early exit; (2) in-register recurrent state slicing & GQA head-grouped KV reuse; (3) multi-row broadcast reuse with non-pow2 masked centering; (4) zero-sync tiled histogram + prefix scatter.",
+  "payload": {
+    "symptom_or_when_to_use": "Eager reference materializes O(B*H*S) or O(T*K*V) intermediate tensors, launches O(T) Python loop steps, or runs static max_seqlen loops over padded/sliding-window/sparse sequences.",
+    "mechanism": "10x-200x gains come from eliminating HBM round-trips and wasted tile iterations rather than inline assembly: holding recurrent/reduction state in FP32 registers cuts HBM traffic by T-fold; packing G query heads per KV head cuts KV bandwidth by G-fold; slicing valid [win_start, L) blocks per batch element on-device eliminates padding spin.",
+    "procedure_or_alternative": "1. Dynamic Varlen / Window / Sparse Slicing: inside @triton.jit load L = tl.load(seqlens_ptr + b), compute win_start = tl.maximum(0, L - WINDOW) and total_blocks = tl.cdiv(L - win_start, BLOCK_N), then assign each split `[blk_start, blk_end)` dynamically (or check sparse `idx == -1` to skip empty half-tiles immediately) — never iterate a static host `max_w` chunk over short sequences. 2. In-Register State & Head Grouping: slice independent state columns `[K, BV]` (`BV=8..16`) so recurrent states stay in FP32 registers across all `T` steps (0 HBM state round-trips); pack `BLOCK_M=16` GQA/MQA heads per KV head into 1 BF16 `tl.dot` (never split BF16 operands into hi+lo on D<=256). 3. Non-Pow2 Row Reductions + Broadcast Conditioning: use `BLOCK = next_power_of_2(D)` with `xc = tl.where(col_mask, x - mean, 0.0)` before variance sum, tile `M=2` rows/CTA (`evict_first` on `[B,N,D]` streams, `evict_last` on `[B,3*D]` per-batch vectors), and fuse gating/softcap/residual into one store. 4. Zero-Host-Sync Dispatch: never call `.item()`, `.nonzero()`, or Python loops in `forward`; use static upper-bound grids with fast empty-CTA early `return`.",
+    "memory_and_do_no_harm_contract": "Wrap every module-level scalar accessed inside @triton.jit with `tl.constexpr(...)`; cast large batch*stride pointer offsets to `tl.int64`; keep accumulators in `tl.float32` and cast to output dtype once at `tl.store`."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-triton-fused-ops.md"
+  }
+}

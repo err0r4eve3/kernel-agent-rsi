@@ -50,6 +50,27 @@ func (s *screenRun) judge() (Aggregate, error) {
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
 	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	nUncertain := countUncertainVerdicts(vres.Verdicts)
+	if cfg.Confirmation && s.confirmFullProcs > s.effectiveProcs && !agg.HasBad && !unanimousHugeConfirmGain(vres.Verdicts, agg) {
+		extraProcs := s.confirmFullProcs - s.effectiveProcs
+		extraSched := BalancedOrderOffset(extraProcs, len(s.schedule))
+		rep.PromotionStats.T2ProcsSaved = 0
+		rep.PromotionStats.T2ProcsExecuted += len(extraSched)
+		if err := s.timeExtra(extraSched); err != nil {
+			return Aggregate{}, err
+		}
+		s.effectiveProcs = s.confirmFullProcs
+		s.schedule = append(s.schedule, extraSched...)
+		s.buildRows()
+		rep.T2Rows = s.rows
+		vres, err = cfg.Verifier.Verdict(s.rows, opts)
+		if err != nil {
+			return Aggregate{}, err
+		}
+		applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
+		rep.Verdicts = vres.Verdicts
+		agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
+		nUncertain = countUncertainVerdicts(vres.Verdicts)
+	}
 	// Adaptive T2 top-up: run extra pairs up to max(PairedProcs, 8) selectively on INCONCLUSIVE/NOISY
 	// subset cases when either (a) the initial window did not pass due to NOISY/INCONCLUSIVE without a
 	// clear regression, or (b) on a multi-shape fast-path window (>=6 cases) half or more of the shapes
@@ -79,6 +100,18 @@ func countUncertainVerdicts(verdicts []verify.VerdictResult) int {
 		}
 	}
 	return n
+}
+
+func unanimousHugeConfirmGain(verdicts []verify.VerdictResult, agg Aggregate) bool {
+	if len(verdicts) == 0 || agg.HasBad || agg.HasRegression || agg.HasNoisy || !agg.Pass() || agg.GainPct < 50.0 {
+		return false
+	}
+	for _, v := range verdicts {
+		if v.Verdict != "GAIN" || v.MeanReductionPct == nil || *v.MeanReductionPct < 50.0 {
+			return false
+		}
+	}
+	return true
 }
 
 func verdictCaseInt(raw any) (int, bool) {

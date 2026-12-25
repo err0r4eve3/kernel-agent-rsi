@@ -108,7 +108,11 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				r.arch.rebuildDerived()
 				r.mu.Unlock()
 			}
-			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, procs)
+			execPairs := procs
+			if rep.PromotionStats.T2ProcsExecuted >= 2 {
+				execPairs = rep.PromotionStats.T2ProcsExecuted / 2
+			}
+			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, execPairs)
 			r.sum.Telemetry.ChampionConfirmed = true
 			spRatio := 1.0
 			if best.ConfirmGainPct != nil && *best.ConfirmGainPct < 100 {

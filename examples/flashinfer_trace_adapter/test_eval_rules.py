@@ -25,6 +25,7 @@ from eval_rules import (
     counts_to_offsets,
     derive_case_seeds,
     power_of_two_fullscale_divisor,
+    replay_reference_cache_key,
     resolve_candidate_allow_atomic,
     resolve_reference_tolerance,
     rewrite_reference_to_fp32,
@@ -118,6 +119,14 @@ class EvalRulesTest(unittest.TestCase):
         self.assertTrue(uses_nondeterministic_atomics("tl.atomic_add(ptr, val)"))
         self.assertTrue(uses_nondeterministic_atomics("atomicAdd(&out[i], v);"))
         self.assertFalse(uses_nondeterministic_atomics("# tl.atomic_add(ptr, val)\nx = y // 2\n"))
+
+    def test_replay_reference_cache_key_binds_source_seed_case_and_axes(self):
+        k0 = replay_reference_cache_key("def run(x): return x", 3, 21260104, 15485863, {"batch": 128, "h": 7168})
+        self.assertEqual(k0, replay_reference_cache_key("def run(x): return x", 3, 21260104, 15485863, {"h": 7168, "batch": 128}))
+        self.assertNotEqual(k0, replay_reference_cache_key("def run(x): return x * 2", 3, 21260104, 15485863, {"batch": 128, "h": 7168}))
+        self.assertNotEqual(k0, replay_reference_cache_key("def run(x): return x", 4, 21260104, 15485863, {"batch": 128, "h": 7168}))
+        self.assertNotEqual(k0, replay_reference_cache_key("def run(x): return x", 3, 21260105, 15485863, {"batch": 128, "h": 7168}))
+        self.assertNotEqual(k0, replay_reference_cache_key("def run(x): return x", 3, 21260104, 15485863, {"batch": 256, "h": 7168}))
         self.assertFalse(uses_nondeterministic_atomics("// atomicAdd(&out[i], v);\nint x = 1;\n"))
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
             tf.write("def k(p, v):\n    tl.atomic_add(p, v)\n")
@@ -415,6 +424,58 @@ class EvalRulesTest(unittest.TestCase):
                 targets.append(os.path.join(adv_dir, fn))
         for path in targets:
             py_compile.compile(path, doraise=True)
+
+    def test_load_or_cache_fi_replay_outputs_disk_reuse_and_invalidation(self):
+        import contextlib
+        import pickle
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from eval_rules import load_or_cache_fi_replay_outputs
+
+        ctx = contextlib.nullcontext()
+        mk_val = lambda: [[4.0, 8.0]]
+        eq_fn = lambda a, b: a == b
+        try:
+            import torch
+
+            mk_val = lambda: [torch.tensor([4.0, 8.0], dtype=torch.float32)]
+            eq_fn = lambda a, b: bool(torch.equal(a[0], b[0]))
+        except ImportError:
+            fake_torch = SimpleNamespace(
+                save=lambda obj, path: Path(path).write_bytes(pickle.dumps(obj)),
+                load=lambda path, map_location=None, weights_only=True: pickle.loads(Path(path).read_bytes()),
+            )
+            ctx = mock.patch.dict(sys.modules, {"torch": fake_torch})
+
+        with ctx, tempfile.TemporaryDirectory() as td:
+            calls = {"n": 0}
+
+            def compute():
+                calls["n"] += 1
+                return mk_val()
+
+            o1, hit1 = load_or_cache_fi_replay_outputs(
+                "rmsnorm_h7168", "def run(x): return x * 2", 1, 101, 15485863, {"m": 16, "n": 7168}, 1, compute, cache_root=td
+            )
+            self.assertFalse(hit1)
+            self.assertEqual(calls["n"], 1)
+
+            o2, hit2 = load_or_cache_fi_replay_outputs(
+                "rmsnorm_h7168", "def run(x): return x * 2", 1, 101, 15485863, {"m": 16, "n": 7168}, 1, compute, cache_root=td
+            )
+            self.assertTrue(hit2)
+            self.assertEqual(calls["n"], 1)
+            self.assertTrue(eq_fn(o1, o2))
+
+            # Changing reference source text or workload axes MUST miss cache and recompute.
+            _, hit3 = load_or_cache_fi_replay_outputs(
+                "rmsnorm_h7168", "def run(x): return x * 3", 1, 101, 15485863, {"m": 16, "n": 7168}, 1, compute, cache_root=td
+            )
+            self.assertFalse(hit3)
+            self.assertEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":

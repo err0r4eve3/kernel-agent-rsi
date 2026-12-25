@@ -125,6 +125,21 @@ type caseMetricGroup struct {
 	cases []int
 }
 
+const microKernelSmoothingCeilingUs = 15.0
+
+func median3Float(a, b, c float64) float64 {
+	if a > b {
+		a, b = b, a
+	}
+	if b > c {
+		b, c = c, b
+	}
+	if a > b {
+		a, b = b, a
+	}
+	return b
+}
+
 // fitMonotonicThresholds finds up to maxSegs contiguous segments over sorted distinct metric values
 // maximizing sum(log(base/lat)) minus splitPenalty per extra segment.
 func fitMonotonicThresholds(
@@ -144,10 +159,29 @@ func fitMonotonicThresholds(
 		maxSegs = G
 	}
 
-	// Precompute prefix sums of log(base/lat) for each specialist p across groups 0..G-1.
-	pref := make([][]float64, P)
+	// Compute per-group raw log-gain and mean latency; apply a 3-point median smoother ONLY across
+	// adjacent <15 us launch-bound micro-kernel groups during DP boundary selection so a single
+	// 0.512 us hardware event-timer quantum flip does not fragment a valid 2-bucket monotonic split.
+	// Final rawLogSum and win-floor checks below always score exact unsmoothed latencies.
+	rawGain := make([][]float64, P)
+	groupMicro := make([]bool, G)
+	for g := range G {
+		allMicro := len(groups[g].cases) > 0
+		for _, cid := range groups[g].cases {
+			for p := range P {
+				if pool[p].CaseLatenciesUs[cid] >= microKernelSmoothingCeilingUs {
+					allMicro = false
+					break
+				}
+			}
+			if !allMicro {
+				break
+			}
+		}
+		groupMicro[g] = allMicro
+	}
 	for p := range P {
-		pref[p] = make([]float64, G+1)
+		rawGain[p] = make([]float64, G)
 		for g := range G {
 			var s float64
 			for _, cid := range groups[g].cases {
@@ -158,7 +192,22 @@ func fitMonotonicThresholds(
 				}
 				s += math.Log(base / lat)
 			}
-			pref[p][g+1] = pref[p][g] + s
+			rawGain[p][g] = s
+		}
+	}
+
+	// Precompute prefix sums of (micro-smoothed) log(base/lat) for each specialist p across groups 0..G-1.
+	pref := make([][]float64, P)
+	for p := range P {
+		pref[p] = make([]float64, G+1)
+		for g := range G {
+			val := rawGain[p][g]
+			if G >= 3 && g > 0 && g+1 < G &&
+				len(groups[g-1].cases) == len(groups[g].cases) && len(groups[g].cases) == len(groups[g+1].cases) &&
+				groupMicro[g-1] && groupMicro[g] && groupMicro[g+1] {
+				val = median3Float(rawGain[p][g-1], rawGain[p][g], rawGain[p][g+1])
+			}
+			pref[p][g+1] = pref[p][g] + val
 		}
 	}
 

@@ -69,7 +69,16 @@ func (s *screenRun) planT2() {
 	}
 	effectiveProcs := cfg.PairedProcs
 	fastPathHuge := false
-	if cfg.AdaptiveT2 && !s.t1Rejected && len(rep.T1Summary) > 0 {
+	if cfg.Confirmation && !s.t1Rejected && effectiveProcs >= 8 {
+		// Two-stage sequential confirmation: start with 4 fresh-seed isolated ABBA/BAAB pairs
+		// (8 processes). Unanimous >=2.0x (GainPct >= 50%) clean GAINs stop immediately; any
+		// <2.0x marginal gain or uncertain shape completes the full confirmFullProcs (8 pairs = 16 procs)
+		// in judge() without losing statistical power.
+		s.confirmFullProcs = effectiveProcs
+		initial := max(4, effectiveProcs/2)
+		rep.PromotionStats.T2ProcsSaved += 2 * (effectiveProcs - initial)
+		effectiveProcs = initial
+	} else if cfg.AdaptiveT2 && !s.t1Rejected && len(rep.T1Summary) > 0 {
 		t1Gain := WeightedT1GainPctWithMode(rep.T1Summary, cfg.CaseWeights, cfg.ObjectiveMode)
 		if len(cfg.Cases) >= 6 {
 			// Multi-shape operators (>=6 shapes): always start with a minimal 3-pair balanced window across all

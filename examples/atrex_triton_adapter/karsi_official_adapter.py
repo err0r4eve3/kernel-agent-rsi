@@ -33,6 +33,7 @@ from karsi_py_eval import (  # noqa: E402
     classify_oom_exception as classify_oom_exc,
     detect_overlapping_output_indices,
     fast_native_signature,
+    power_of_two_fullscale_divisor,
 )
 
 ORACLE_POINTS = 4096
@@ -249,6 +250,43 @@ def as_tuple(res):
     if isinstance(res, (list, tuple)):
         return tuple(res)
     return (res,)
+
+
+def problem_ref_cache_dir(problem_dir: str, cache_root: str = "") -> str:
+    root = cache_root or os.environ.get("KARSI_OFF_REF_CACHE_DIR", "") or os.path.join("/tmp", "karsi-off-ref-cache")
+    h = hashlib.sha256()
+    for name in ("reference.py", "input.py", "shapes.json", "metadata.json"):
+        fp = os.path.join(problem_dir, name)
+        if os.path.isfile(fp):
+            h.update(name.encode("utf-8"))
+            with open(fp, "rb") as f:
+                h.update(f.read())
+    tag = h.hexdigest()[:12]
+    base = os.path.basename(os.path.normpath(problem_dir)) or "problem"
+    return os.path.join(root, f"{base}_{tag}")
+
+
+def load_or_cache_replay_outputs(problem_dir: str, case: int, rep_seed: int, compute_fn, cache_root: str = ""):
+    import torch
+
+    rep_disk_dir = problem_ref_cache_dir(problem_dir, cache_root=cache_root)
+    rep_disk_path = os.path.join(rep_disk_dir, f"replay_case_{int(case)}_seed_{int(rep_seed)}.pt")
+    if os.path.exists(rep_disk_path):
+        try:
+            cached = torch.load(rep_disk_path, map_location="cpu")
+            if isinstance(cached, list) and cached:
+                return cached, True
+        except Exception:
+            pass
+    want_rep = compute_fn()
+    try:
+        os.makedirs(rep_disk_dir, exist_ok=True)
+        tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
+        torch.save(want_rep, tmp_p)
+        os.replace(tmp_p, rep_disk_path)
+    except Exception:
+        pass
+    return want_rep, False
 
 
 def compare_tensors(name, got, want, atol, rtol, allow_fp32_from_16bit: bool = False):
@@ -982,6 +1020,9 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
             continue
         is_fp8 = ref_t.dtype in fp8_specs or out_t.dtype in fp8_specs
         is_float = is_fp8 or ref_t.is_floating_point() or out_t.is_floating_point()
+        dt_low = str(ref_t.dtype).lower()
+        is_high_prec = ("float32" in dt_low or "float64" in dt_low or dt_low in ("torch.float", "torch.double", "float", "double")) and not is_fp8
+        scale_thresh = 64.0 if is_high_prec else 1.0
         n_el = int(ref_t.numel())
         if n_el > 4 * 1024 * 1024:
             dev_s = out_t.device if out_t.is_cuda else torch.device("cpu")
@@ -1005,7 +1046,7 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
                 nan_bad_total += int(ill.sum().item())
                 imm = (torch.isposinf(oc) != torch.isposinf(rc)) | (torch.isneginf(oc) != torch.isneginf(rc))
                 inf_bad_total += int(imm.sum().item())
-                if is_fp8:
+                if is_float:
                     bf = torch.isfinite(rc) & torch.isfinite(oc)
                     if bool(bf.any().item()):
                         cm = float(torch.where(bf, rc.abs(), torch.zeros_like(rc)).max().item())
@@ -1015,9 +1056,11 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
             r_f = r_1d[::pre_step].to(device="cpu", dtype=torch.float32)
             o_f = o_1d[::pre_step].to(device="cpu", dtype=torch.float32)
             both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
-            if is_fp8 and rmax_big > 1.0:
-                r_f = r_f / rmax_big
-                o_f = o_f / rmax_big
+            if is_float and rmax_big > scale_thresh:
+                div = power_of_two_fullscale_divisor(rmax_big, dt_low)
+                if div > 1.0:
+                    r_f = r_f / div
+                    o_f = o_f / div
         else:
             r_f = ref_t.detach().to(device="cpu", dtype=torch.float32).flatten()
             o_f = out_t.detach().to(device="cpu", dtype=torch.float32).flatten()
@@ -1035,11 +1078,13 @@ def sample_oracle_outputs(ref_list, out_list, max_points: int = ORACLE_POINTS) -
             inf_mm = (torch.isposinf(o_f) != torch.isposinf(r_f)) | (torch.isneginf(o_f) != torch.isneginf(r_f))
             inf_bad_total += int(inf_mm.sum().item())
             both_finite = torch.isfinite(r_f) & torch.isfinite(o_f)
-            if is_fp8 and bool(both_finite.any().item()):
+            if is_float and bool(both_finite.any().item()):
                 rmax = float(r_f[both_finite].abs().max().item())
-                if rmax > 1.0:
-                    r_f = r_f / rmax
-                    o_f = o_f / rmax
+                if rmax > scale_thresh:
+                    div = power_of_two_fullscale_divisor(rmax, dt_low)
+                    if div > 1.0:
+                        r_f = r_f / div
+                        o_f = o_f / div
         pair_item = (r_f, o_f, both_finite)
         if is_float:
             float_pairs.append(pair_item)
@@ -1300,24 +1345,12 @@ def main(argv=None):
             else:
                 rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
                 _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
-                rep_disk_dir = os.path.join("/tmp", "karsi-off-ref-cache", os.path.basename(args.problem_dir))
-                rep_disk_path = os.path.join(rep_disk_dir, f"replay_case_{case}_seed_{rep_seed}.pt")
-                want_rep = None
-                if os.path.exists(rep_disk_path):
-                    try:
-                        want_rep = torch.load(rep_disk_path, map_location="cpu")
-                    except Exception:
-                        want_rep = None
-                if want_rep is None:
+
+                def _compute_replay_ref():
                     rep_ref = prob["ref_cls"](**rep_init_kw).eval()
-                    want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
-                    try:
-                        os.makedirs(rep_disk_dir, exist_ok=True)
-                        tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
-                        torch.save(want_rep, tmp_p)
-                        os.replace(tmp_p, rep_disk_path)
-                    except Exception:
-                        pass
+                    return [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
+
+                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_replay_ref)
             got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
             _SYNC()
             if len(got_rep) != len(want_rep):
@@ -1632,7 +1665,7 @@ def main(argv=None):
         res_cache = ResidentCaseCache()
         flush_buf = [None, 0]
         oracle_dir = os.path.join("/tmp", "karsi-off-resident-oracle")
-        ref_disk_dir = os.path.join("/tmp", "karsi-off-ref-cache", os.path.basename(args.problem_dir))
+        ref_disk_dir = problem_ref_cache_dir(args.problem_dir)
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
 
@@ -1674,24 +1707,15 @@ def main(argv=None):
                 rep_in, want_rep, rep_chk, _ = replay_cache[key]
                 return rep_in, want_rep, rep_chk
             _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
-            rep_disk_path = os.path.join(ref_disk_dir, f"replay_case_{case}_seed_{rep_seed}.pt")
-            want_rep = None
-            if os.path.exists(rep_disk_path):
-                try:
-                    want_rep = torch.load(rep_disk_path, map_location="cpu")
-                except Exception:
-                    want_rep = None
-            if want_rep is None:
+
+            def _compute_resident_replay():
                 rep_ref = prob["ref_cls"](**rep_init_kw).eval()
                 with torch.no_grad():
-                    want_rep = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
+                    out = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
                     _SYNC()
-                try:
-                    tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
-                    torch.save(want_rep, tmp_p)
-                    os.replace(tmp_p, rep_disk_path)
-                except Exception:
-                    pass
+                return out
+
+            want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay)
             entry_bytes = _tensors_nbytes(rep_inputs)
             # Byte-bounded LRU cache (default 3 GiB) so multi-shape operators (e.g. 37-shape silu_and_mul)
             # get 100% cache hit rate across ABBA pairs without cyclic FIFO thrashing or 24 GiB VRAM OOM.

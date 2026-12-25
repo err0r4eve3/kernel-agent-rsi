@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
@@ -430,6 +431,7 @@ func campaignSlug(s string) string {
 type CampaignParent struct {
 	ID         string  `json:"id"`
 	SourcePath string  `json:"source_path"` // read-only: copy it, then edit the copy
+	Source     string  `json:"source,omitempty"`
 	GainPct    float64 `json:"gain_vs_baseline_pct"`
 	Profile    string  `json:"profile,omitempty"` // taken when the engine scored it
 }
@@ -512,33 +514,34 @@ type RegressedCase struct {
 
 // CampaignNextView is the reply of Start and Next.
 type CampaignNextView struct {
-	Campaign          string                 `json:"campaign"`
-	State             string                 `json:"state"`
-	Arch              string                 `json:"arch,omitempty"`
-	ObjectiveMode     string                 `json:"objective_mode,omitempty"`
-	HardwareFacts     []string               `json:"hardware_facts,omitempty"`
-	T0Redlines        []string               `json:"t0_redlines,omitempty"`
-	AnchorCases       []int                  `json:"anchor_cases,omitempty"`
-	Parent            CampaignParent         `json:"parent"`
-	Direction         CampaignDirection      `json:"direction"`
-	Champion          *RetestedCandidate     `json:"best_so_far,omitempty"`
-	Cases             []CampaignCase         `json:"cases"`
-	LaggingCases      []CampaignCase         `json:"lagging_cases,omitempty"`
-	RegressedCases    []RegressedCase        `json:"regressed_cases,omitempty"`
-	Workloads         []string               `json:"workloads"`
-	WorkloadsPath     string                 `json:"workloads_path,omitempty"`
-	BaselineProfile   string                 `json:"baseline_profile,omitempty"`
-	BestProfile       string                 `json:"best_profile,omitempty"` // only when best_so_far is not the parent
-	PriorExperience   string                 `json:"prior_experience,omitempty"`
-	Headroom          []string               `json:"headroom,omitempty"`
-	FailedDirections  []FailedDirection      `json:"failed_directions,omitempty"`
-	BehavioralRubrics []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
-	Recent            []SubmissionView       `json:"recent,omitempty"`
-	Pending           []string               `json:"pending,omitempty"`
-	Budget            CampaignBudget         `json:"budget"`
-	UnsealedFiles     []string               `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
-	NextStep          string                 `json:"next_step"`
-	hints             []string
+	Campaign           string                 `json:"campaign"`
+	State              string                 `json:"state"`
+	Arch               string                 `json:"arch,omitempty"`
+	ObjectiveMode      string                 `json:"objective_mode,omitempty"`
+	HardwareFacts      []string               `json:"hardware_facts,omitempty"`
+	T0Redlines         []string               `json:"t0_redlines,omitempty"`
+	RecommendedKBCards []string               `json:"recommended_kb_cards,omitempty"`
+	AnchorCases        []int                  `json:"anchor_cases,omitempty"`
+	Parent             CampaignParent         `json:"parent"`
+	Direction          CampaignDirection      `json:"direction"`
+	Champion           *RetestedCandidate     `json:"best_so_far,omitempty"`
+	Cases              []CampaignCase         `json:"cases"`
+	LaggingCases       []CampaignCase         `json:"lagging_cases,omitempty"`
+	RegressedCases     []RegressedCase        `json:"regressed_cases,omitempty"`
+	Workloads          []string               `json:"workloads"`
+	WorkloadsPath      string                 `json:"workloads_path,omitempty"`
+	BaselineProfile    string                 `json:"baseline_profile,omitempty"`
+	BestProfile        string                 `json:"best_profile,omitempty"` // only when best_so_far is not the parent
+	PriorExperience    string                 `json:"prior_experience,omitempty"`
+	Headroom           []string               `json:"headroom,omitempty"`
+	FailedDirections   []FailedDirection      `json:"failed_directions,omitempty"`
+	BehavioralRubrics  []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
+	Recent             []SubmissionView       `json:"recent,omitempty"`
+	Pending            []string               `json:"pending,omitempty"`
+	Budget             CampaignBudget         `json:"budget"`
+	UnsealedFiles      []string               `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
+	NextStep           string                 `json:"next_step"`
+	hints              []string
 }
 
 // ToolHints implements tools.HintCarrier so MCP hosts receive throttled guidance in a separate <hint> block.
@@ -628,6 +631,10 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath)
+		if len(snap.parentSource) > 0 && len(snap.parentSource) <= 6144 {
+			out.Parent.Source = snap.parentSource
+		}
 	}
 	out.BehavioralRubrics = rsi.DiagnoseCampaignSubmissionsWithPolicy(
 		subs,
@@ -858,7 +865,8 @@ func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
 	return out[:min(len(out), 12)]
 }
 
-// workloads renders the input statistics taken at the start, one line per tensor.
+// workloads renders the input statistics taken at the start, one compact line per case (up to 16 cases)
+// so standard multi-shape benchmarks never truncate mid-suite or force a 15 KB raw workloads.json read.
 func (o *openCampaign) workloads() (lines []string, path string) {
 	path = filepath.Join(o.Dir, "workloads.json")
 	var rep adapter.WorkloadReport
@@ -879,14 +887,19 @@ func (o *openCampaign) workloads() (lines []string, path string) {
 		}
 		return []string{note}, ""
 	}
-	const maxLines = 24
+	const maxCaseLines = 16
 	for _, c := range rep.Cases {
-		for _, t := range c.Tensors {
-			if len(lines) == maxLines {
-				return append(lines, "... the rest is in workloads_path"), path
-			}
-			lines = append(lines, fmt.Sprintf("case %d: %s", c.Case, describeTensor(t)))
+		if len(c.Tensors) == 0 {
+			continue
 		}
+		if len(lines) == maxCaseLines {
+			return append(lines, "... the rest is in workloads_path"), path
+		}
+		parts := make([]string, 0, len(c.Tensors))
+		for _, t := range c.Tensors {
+			parts = append(parts, describeTensor(t))
+		}
+		lines = append(lines, fmt.Sprintf("case %d: %s", c.Case, strings.Join(parts, "; ")))
 	}
 	return lines, path
 }
@@ -954,16 +967,33 @@ func viewSubmission(s store.Submission) SubmissionView {
 	return v
 }
 
+// SubmissionNextState embeds lightweight post-submission ledger state and a hardware-counter-free
+// UnifiedBottleneckSignature directly inside SubmissionReply so coding agents can iterate in a single
+// tool call per edit without a mandatory campaign_next round-trip.
+type SubmissionNextState struct {
+	ParentID              string   `json:"parent_id"`
+	ParentPath            string   `json:"parent_path,omitempty"`
+	BestID                string   `json:"best_id,omitempty"`
+	BestGainPct           float64  `json:"best_gain_vs_baseline_pct,omitempty"`
+	DominantBound         string   `json:"dominant_bound,omitempty"`
+	PhysicalRooflinePct   float64  `json:"physical_roofline_pct,omitempty"`
+	SaturatedBuckets      []string `json:"saturated_buckets,omitempty"`
+	LaggingCases          []int    `json:"lagging_cases,omitempty"`
+	ComplementaryWinCases []int    `json:"complementary_win_cases,omitempty"`
+	SynthesisHeadroomPct  float64  `json:"synthesis_headroom_pct,omitempty"`
+}
+
 // SubmissionReply is the reply of Submit and Result.
 type SubmissionReply struct {
 	SubmissionView
-	Created          *bool            `json:"created,omitempty"`            // false: this source was submitted before
-	AutoPromotedFrom string           `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
-	StuckBroken      bool             `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
-	EscapeParentID   string           `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
-	RelatedEpisodes  []RelatedEpisode `json:"related_episodes,omitempty"`
-	Budget           CampaignBudget   `json:"budget"`
-	NextStep         string           `json:"next_step"`
+	Created          *bool                `json:"created,omitempty"`            // false: this source was submitted before
+	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
+	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
+	NextState        *SubmissionNextState `json:"next_state,omitempty"`
+	RelatedEpisodes  []RelatedEpisode     `json:"related_episodes,omitempty"`
+	Budget           CampaignBudget       `json:"budget"`
+	NextStep         string               `json:"next_step"`
 	hints            []string
 }
 
@@ -1074,6 +1104,16 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
 	}
 	if s.Terminal() && s.State == store.SubmissionDone {
+		out.NextState = o.computeInlineNextState(ctx, s)
+		if s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT") &&
+			out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
+			out.NextStep = fmt.Sprintf(
+				"Complementary specialist: lost overall geomean to %s, but beat best on case(s) %v (>=5%% faster, ledger synthesis headroom +%.1f%%). Merge the fast branch directly or run campaign_sweep(mode=\"synthesize\", promote=true) to combine specialists.",
+				out.NextState.ParentID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
+			)
+		} else if s.Purpose == campaign.PurposeScore && resultVerdict(s) == "GAIN" && !budget.Exhausted && out.NextState != nil {
+			out.NextStep = fmt.Sprintf("New best parent=%s (+%.1f%% vs baseline). Edit your workspace copy and call campaign_submit(parent=%q, purpose=\"quick\", auto_promote=true) — no campaign_next call needed.", out.NextState.ParentID, out.NextState.BestGainPct, out.NextState.ParentID)
+		}
 		verdict, _, diag := parseSubmissionDiag(s)
 		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
 			out.RelatedEpisodes = matchRelatedEpisodes(
@@ -1086,6 +1126,13 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			)
 		}
 		out.hints = buildSubmissionHints(o, s, budget, out.RelatedEpisodes)
+		if out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
+			synthHint := fmt.Sprintf(
+				"Submission %s beat current best on case(s) %v (+%.1f%% zero-remeasurement synthesis headroom across ledger specialists). Harvest complementary gains on demand: campaign_sweep(mode=\"synthesize\", promote=true)",
+				s.ID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
+			)
+			out.hints = tools.ClampHints(append([]string{synthHint}, out.hints...))
+		}
 	}
 	if s.Terminal() {
 		if ask := o.observeSubmission(ctx, s); ask != "" {
@@ -1101,6 +1148,295 @@ func resultVerdict(s store.Submission) string {
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
 	return res.Verdict
+}
+
+func inferBackendFilters(arch, controlPath string) (prefer []string, exclude []string) {
+	al := strings.ToLower(strings.TrimSpace(arch))
+	isPy := strings.EqualFold(filepath.Ext(controlPath), ".py")
+	if isPy {
+		prefer = append(prefer, "triton")
+	}
+	switch {
+	case strings.Contains(al, "gfx"), strings.Contains(al, "rocm"), strings.Contains(al, "rdna"), strings.Contains(al, "cdna"):
+		prefer = append(prefer, "rocm", "generic")
+		exclude = []string{"maca", "cuda"}
+	case strings.Contains(al, "maca"), strings.Contains(al, "c500"), strings.Contains(al, "c550"), strings.Contains(al, "c600"), strings.Contains(al, "xcore"):
+		prefer = append(prefer, "maca", "generic")
+		exclude = []string{"cuda", "rocm", "rdna3"}
+	case strings.Contains(al, "sm_"), strings.Contains(al, "sm8"), strings.Contains(al, "sm9"), strings.Contains(al, "cuda"), strings.Contains(al, "nvidia"):
+		prefer = append(prefer, "cuda", "generic")
+		exclude = []string{"maca", "rocm", "rdna3"}
+	default:
+		prefer = append(prefer, "generic")
+	}
+	return prefer, exclude
+}
+
+func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct float64, saturated []string) {
+	if strings.TrimSpace(resultJSON) == "" || resultJSON == "{}" {
+		return "", 0, nil
+	}
+	var doc struct {
+		NSpills             int     `json:"n_spills"`
+		NRegs               int     `json:"n_regs"`
+		GPUEventUs          float64 `json:"gpu_event_us"`
+		PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
+		LaunchBound         bool    `json:"launch_bound"`
+		Buckets             []struct {
+			Bucket              string  `json:"bucket"`
+			SpeedupVsRoot       float64 `json:"speedup_vs_root"`
+			PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
+		} `json:"buckets"`
+	}
+	if json.Unmarshal([]byte(resultJSON), &doc) != nil {
+		return "", 0, nil
+	}
+	roofPct = round3(doc.PhysicalRooflinePct)
+	minSpd, maxSpd := math.MaxFloat64, 0.0
+	var bucketPhysSum float64
+	var bucketPhysCnt int
+	for _, b := range doc.Buckets {
+		if b.PhysicalRooflinePct > 0 {
+			bucketPhysSum += b.PhysicalRooflinePct
+			bucketPhysCnt++
+		}
+		if b.PhysicalRooflinePct >= 75.0 && b.Bucket != "" {
+			saturated = append(saturated, fmt.Sprintf("%s(%.0f%%)", b.Bucket, b.PhysicalRooflinePct))
+		}
+		if b.SpeedupVsRoot > 0 {
+			if b.SpeedupVsRoot < minSpd {
+				minSpd = b.SpeedupVsRoot
+			}
+			if b.SpeedupVsRoot > maxSpd {
+				maxSpd = b.SpeedupVsRoot
+			}
+		}
+	}
+	if roofPct <= 0 && bucketPhysCnt > 0 {
+		roofPct = round3(bucketPhysSum / float64(bucketPhysCnt))
+	}
+	switch {
+	case doc.NSpills > 0:
+		bound = "REGISTER_OR_SRAM_SPILL"
+	case doc.LaunchBound || (doc.GPUEventUs > 0 && doc.GPUEventUs < 15.0):
+		bound = "LAUNCH_OVERHEAD_BOUND"
+	case roofPct >= 75.0:
+		bound = "ROOFLINE_SATURATED"
+	case len(doc.Buckets) >= 2 && minSpd > 0 && maxSpd/minSpd >= 2.2:
+		bound = "VARLEN_TAIL_IMBALANCE"
+	case roofPct >= 45.0:
+		bound = "MEM_BANDWIDTH_BOUND"
+	case doc.GPUEventUs > 0 && roofPct > 0 && roofPct < 20.0:
+		bound = "LOW_OCCUPANCY_UNDERUTILIZED"
+	}
+	return bound, roofPct, saturated
+}
+
+var _ tools.CampaignKBScopeProvider = (*CampaignService)(nil)
+
+// ActiveKBScope derives the active campaign's hardware arch, wave width, Q1/Q2 stage, dominant bottleneck,
+// and unlocked precision/spill signals so MCP kb_search enforces Global Veto Rules automatically.
+func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) kb.SearchOptions {
+	if s == nil || s.Root == "" {
+		return kb.SearchOptions{}
+	}
+	o, closeDB, err := s.open(ctx, campaignID)
+	if err != nil {
+		return kb.SearchOptions{}
+	}
+	defer closeDB()
+	arch := campaignArchName(o.spec.Optimize)
+	prefer, exclude := inferBackendFilters(arch, o.spec.Optimize.ControlPath)
+	opts := kb.SearchOptions{
+		RequireArch:     arch,
+		RequireWaveMode: kb.InferWaveMode(arch),
+		PreferBackends:  prefer,
+		ExcludeBackends: exclude,
+		Stage:           "draft",
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+	if err != nil {
+		return opts
+	}
+	hasPrecFail := false
+	for _, sub := range subs {
+		if !sub.Terminal() {
+			continue
+		}
+		v := resultVerdict(sub)
+		if v == "GAIN" || v == "PASS_FASTER" || v == "CONFIRMED" {
+			opts.Stage = "refine"
+		}
+		if v == "FAIL_CHECK" || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) || strings.Contains(sub.ResultJSON, "FAIL_CHECK") {
+			hasPrecFail = true
+		}
+		if b, _, _ := classifySubmissionBottleneck(sub.ResultJSON); b != "" {
+			opts.DominantBound = b
+		}
+	}
+	if hasPrecFail {
+		opts.ActiveSignals = append(opts.ActiveSignals, "precision_fail")
+	}
+	return opts
+}
+
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
+	if kbs == nil {
+		return nil
+	}
+	prefer, exclude := inferBackendFilters(arch, controlPath)
+	stem := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
+	q := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
+	if strings.TrimSpace(q) == "" || strings.EqualFold(q, "reference") || strings.EqualFold(q, "baseline") || strings.EqualFold(q, "kernel") {
+		if dirBase := filepath.Base(filepath.Dir(controlPath)); dirBase != "" && dirBase != "." {
+			q = strings.ReplaceAll(strings.ReplaceAll(dirBase, "_", " "), "-", " ")
+		}
+	}
+	sopts := kb.SearchOptions{
+		Limit:           3,
+		RequireArch:     arch,
+		RequireWaveMode: kb.InferWaveMode(arch),
+		PreferBackends:  prefer,
+		ExcludeBackends: exclude,
+		Stage:           "draft",
+	}
+	hits := kbs.SearchWithOptions(q, sopts)
+	if len(hits) == 0 && arch != "" {
+		hits = kbs.SearchWithOptions(arch+" triton fusion", sopts)
+	}
+	var out []string
+	seen := make(map[string]bool)
+	if strings.EqualFold(filepath.Ext(controlPath), ".py") {
+		if lawCard, ok := kbs.Get("karsi::generic.triton.high-leverage-structural-laws"); ok {
+			seen[lawCard.ID] = true
+			out = append(out, kb.FormatIndexLine(kb.SearchHit{
+				ID: lawCard.ID, Title: lawCard.Title, CardType: lawCard.CardType,
+				Arch: lawCard.Arch, Backend: lawCard.Backend, WhenNarrow: lawCard.WhenNarrow,
+				Summary: lawCard.Summary, Helpful: lawCard.Helpful, Harmful: lawCard.Harmful,
+			}))
+		}
+	}
+	for _, h := range hits {
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		out = append(out, kb.FormatIndexLine(h))
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func (o *openCampaign) computeInlineNextState(ctx context.Context, current store.Submission) *SubmissionNextState {
+	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
+	if err != nil {
+		return &SubmissionNextState{ParentID: "root", ParentPath: o.baseline}
+	}
+	ns := &SubmissionNextState{
+		ParentID:   "root",
+		ParentPath: o.baseline,
+	}
+	ns.DominantBound, ns.PhysicalRooflinePct, ns.SaturatedBuckets = classifySubmissionBottleneck(current.ResultJSON)
+	root := arch.byID["root"]
+	best := arch.Best()
+	if best != nil && best.ID != "" && best.ID != "root" {
+		ns.ParentID = best.ID
+		if best.SourcePath != "" {
+			ns.ParentPath = best.SourcePath
+		}
+		ns.BestID = best.ID
+		ns.BestGainPct = round3(best.SpeedupPct)
+	}
+	cases := o.spec.Optimize.Cases
+	if len(cases) > 1 && root != nil && best != nil && best.ID != "root" && len(best.CaseLatenciesUs) > 0 {
+		type cSpd struct {
+			cid int
+			spd float64
+		}
+		var spds []cSpd
+		for _, cid := range cases {
+			bu, cu := root.CaseLatenciesUs[cid], best.CaseLatenciesUs[cid]
+			if bu > 0 && cu > 0 {
+				spds = append(spds, cSpd{cid: cid, spd: bu / cu})
+			}
+		}
+		slices.SortFunc(spds, func(a, b cSpd) int {
+			if a.spd < b.spd {
+				return -1
+			}
+			if a.spd > b.spd {
+				return 1
+			}
+			return a.cid - b.cid
+		})
+		for i := 0; i < min(4, len(spds)); i++ {
+			ns.LaggingCases = append(ns.LaggingCases, spds[i].cid)
+		}
+	}
+
+	// Check complementary per-shape wins and zero-remeasurement ledger synthesis headroom across valid scored nodes.
+	if len(cases) >= 2 && root != nil && best != nil && len(best.CaseLatenciesUs) > 0 {
+		curLats := extractSubmissionCaseLatencies(current.ResultJSON, cases)
+		if current.Purpose == campaign.PurposeScore && len(curLats) == len(cases) &&
+			(resultVerdict(current) == "REGRESSION" || resultVerdict(current) == "REGRESSION_VS_PARENT") &&
+			isCorrectMixedScoreResult(current.ResultJSON, len(cases)) {
+			for _, cid := range cases {
+				bu := best.CaseLatenciesUs[cid]
+				if bu > 0 && curLats[cid] > 0 && curLats[cid] <= bu*0.95 {
+					ns.ComplementaryWinCases = append(ns.ComplementaryWinCases, cid)
+				}
+			}
+		}
+		oracleBest := make(map[int]float64, len(cases))
+		for _, cid := range cases {
+			if u := best.CaseLatenciesUs[cid]; u > 0 {
+				oracleBest[cid] = u
+			}
+		}
+		if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
+			for _, sub := range subs {
+				if sub.Purpose != campaign.PurposeScore || sub.ZeroGPUT0 {
+					continue
+				}
+				v := resultVerdict(sub)
+				if v != "GAIN" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
+					continue
+				}
+				cl := extractSubmissionCaseLatencies(sub.ResultJSON, cases)
+				if len(cl) != len(cases) {
+					continue
+				}
+				for _, cid := range cases {
+					if u := cl[cid]; u > 0 && (oracleBest[cid] <= 0 || u < oracleBest[cid]) {
+						oracleBest[cid] = u
+					}
+				}
+			}
+		}
+		var champLog, oracleLog float64
+		complete := true
+		for _, cid := range cases {
+			ru := root.CaseLatenciesUs[cid]
+			cu := best.CaseLatenciesUs[cid]
+			ou := oracleBest[cid]
+			if ru <= 0 || cu <= 0 || ou <= 0 {
+				complete = false
+				break
+			}
+			champLog += math.Log(ru / cu)
+			oracleLog += math.Log(ru / ou)
+		}
+		if complete {
+			champGeo := math.Exp(champLog / float64(len(cases)))
+			oracleGeo := math.Exp(oracleLog / float64(len(cases)))
+			if champGeo > 0 && oracleGeo > champGeo*1.005 {
+				ns.SynthesisHeadroomPct = round3(100.0 * (oracleGeo/champGeo - 1.0))
+			}
+		}
+	}
+	return ns
 }
 
 func mixedEffectNextStep(s store.Submission) string {

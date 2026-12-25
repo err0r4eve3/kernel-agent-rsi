@@ -117,7 +117,7 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 	}
 	lastScoreWasSynth := false
 	for _, sub := range subs {
-		if sub.QuotaExempt || sub.Purpose == store.PurposeConfirm {
+		if sub.Purpose == store.PurposeConfirm || (sub.QuotaExempt && sub.Family == "bucket_router_synthesis") {
 			return false
 		}
 		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
@@ -134,12 +134,15 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 	numCases := len(r.cfg.Cases)
 	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases) >= 2
 	closeAll()
-	if !hasOpportunity || (explicitWait && remaining <= 0) {
+	if !hasOpportunity {
 		return false
 	}
 	var sweepWait *int
 	if explicitWait {
-		waitSec := max(1, int(remaining/time.Second))
+		waitSec := 0
+		if remaining > 0 {
+			waitSec = int(remaining / time.Second)
+		}
 		sweepWait = &waitSec
 	}
 	raw, err := s.Sweep(ctx, tools.CampaignSweepArgs{

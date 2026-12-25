@@ -341,6 +341,44 @@ elif cmd == "bench-multi":
 		t.Fatalf("expected full-chain Audit to pass all 10 checks, got:\n%s", b)
 	}
 
+	// The verdict must not depend on what other campaigns wrote, nor on a gc run.
+	auditAfter := func(what string, change func(db *store.DB)) CampaignAuditReport {
+		t.Helper()
+		db, err := store.Open(filepath.Join(root, "campaigns.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(db)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := svc.Audit(ctx, "full-chain")
+		if err != nil {
+			t.Fatalf("Audit after %s: %v", what, err)
+		}
+		return rep
+	}
+	exec := func(db *store.DB, query string) {
+		t.Helper()
+		if _, err := db.Raw().ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	if rep := auditAfter("600 probes of another campaign", func(db *store.DB) {
+		exec(db, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+			INSERT INTO probe_events (campaign_id, probe_id, kind, status, created_at) SELECT 'neighbour', 'host', 'host', 'pass', '2026-01-01T00:00:00Z' FROM n`)
+	}); !rep.Passed {
+		t.Fatalf("probes of another campaign changed the verdict: %+v", rep.Checks)
+	}
+	if rep := auditAfter("gc", func(db *store.DB) {
+		gc, err := db.VacuumAndPruneTelemetry(ctx, 0, false)
+		if err != nil || gc.DeletedProbeEvents < 599 || gc.DeletedSchedulerJobs == 0 {
+			t.Fatalf("gc removed too little: %+v err=%v", gc, err)
+		}
+	}); !rep.Passed {
+		t.Fatalf("gc changed the verdict: %+v", rep.Checks)
+	}
+
 	// Verify single-DB offline export resilience + multi-parent ConstituentParents + CloseTargetMet review + Dream gate execution.
 	db, err := store.Open(filepath.Join(root, "campaigns.db"))
 	if err != nil {
@@ -436,5 +474,33 @@ elif cmd == "bench-multi":
 	}
 	if !foundLineageFail {
 		t.Fatalf("expected source_lineage_dag check to fail, got %+v", brokenLineageAudit.Checks)
+	}
+
+	// Negative test 3: receipts that are really missing, or that cannot be read, still fail the audit.
+	receipts := func(rep CampaignAuditReport) AuditCheck {
+		for _, chk := range rep.Checks {
+			if chk.Name == "scheduler_and_probes" {
+				return chk
+			}
+		}
+		return AuditCheck{Passed: true, Detail: "check is missing"}
+	}
+	if chk := receipts(auditAfter("losing its probes", func(db *store.DB) {
+		exec(db, `DELETE FROM probe_events WHERE campaign_id = 'full-chain'`)
+	})); chk.Passed || !strings.Contains(chk.Detail, "probe_events=0") {
+		t.Fatalf("missing probe receipts passed the audit: %+v", chk)
+	}
+	db3, err := store.Open(filepath.Join(root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db3.Close()
+	exec(db3, `ALTER TABLE probe_events RENAME TO probe_events_lost`)
+	unreadable, err := svc.Audit(ctx, "full-chain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk := receipts(unreadable); chk.Passed || !strings.Contains(chk.Detail, "cannot read the ledger") {
+		t.Fatalf("an unreadable table passed the audit: %+v", chk)
 	}
 }

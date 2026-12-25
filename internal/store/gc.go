@@ -33,8 +33,19 @@ func sqliteFilesBytes(path string) int64 {
 	return total
 }
 
-// VacuumAndPruneTelemetry removes probe_events and terminal scheduler_jobs older than
-// retentionDays (0 removes all historical telemetry rows) and runs WAL checkpoint + VACUUM.
+// The rows that gc removes. "campaign audit" must reach the same verdict before and after, so gc keeps the
+// newest probe event of each campaign (and of the rows without one), the newest finished job of each
+// campaign, and every job that skipped its preflight, because the audit reports those.
+const (
+	prunableProbeEvents = `FROM probe_events WHERE created_at < ?
+	AND id NOT IN (SELECT MAX(id) FROM probe_events GROUP BY campaign_id)`
+	prunableSchedulerJobs = `FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND updated_at < ?
+	AND (campaign_id = '' OR (preflight_status <> 'skipped' AND rowid NOT IN (
+		SELECT MAX(rowid) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') GROUP BY campaign_id)))`
+)
+
+// VacuumAndPruneTelemetry removes probe_events and terminal scheduler_jobs older than retentionDays
+// (0 ignores the age), except the receipts that an audit needs, and runs WAL checkpoint + VACUUM.
 func (d *DB) VacuumAndPruneTelemetry(ctx context.Context, retentionDays int, dryRun bool) (GCReport, error) {
 	if d == nil || d.sql == nil {
 		return GCReport{}, fmt.Errorf("store.VacuumAndPruneTelemetry: db is nil")
@@ -55,10 +66,10 @@ func (d *DB) VacuumAndPruneTelemetry(ctx context.Context, retentionDays int, dry
 	}
 
 	if dryRun {
-		if err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM probe_events WHERE created_at < ?`, cutoffStr).Scan(&rep.DeletedProbeEvents); err != nil {
+		if err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) `+prunableProbeEvents, cutoffStr).Scan(&rep.DeletedProbeEvents); err != nil {
 			return rep, fmt.Errorf("count stale probe_events: %w", err)
 		}
-		if err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND updated_at < ?`, cutoffStr).Scan(&rep.DeletedSchedulerJobs); err != nil {
+		if err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) `+prunableSchedulerJobs, cutoffStr).Scan(&rep.DeletedSchedulerJobs); err != nil {
 			return rep, fmt.Errorf("count stale scheduler_jobs: %w", err)
 		}
 		rep.BytesAfter = rep.BytesBefore
@@ -66,13 +77,13 @@ func (d *DB) VacuumAndPruneTelemetry(ctx context.Context, retentionDays int, dry
 	}
 
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
-		resP, err := conn.ExecContext(ctx, `DELETE FROM probe_events WHERE created_at < ?`, cutoffStr)
+		resP, err := conn.ExecContext(ctx, `DELETE `+prunableProbeEvents, cutoffStr)
 		if err != nil {
 			return fmt.Errorf("prune probe_events: %w", err)
 		}
 		rep.DeletedProbeEvents, _ = resP.RowsAffected()
 
-		resJ, err := conn.ExecContext(ctx, `DELETE FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND updated_at < ?`, cutoffStr)
+		resJ, err := conn.ExecContext(ctx, `DELETE `+prunableSchedulerJobs, cutoffStr)
 		if err != nil {
 			return fmt.Errorf("prune scheduler_jobs: %w", err)
 		}

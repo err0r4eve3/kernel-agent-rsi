@@ -78,6 +78,9 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 		rep.Checks = append(rep.Checks, AuditCheck{Name: name, Passed: passed, Detail: detail})
 	}
 
+	// A check that cannot read its rows has verified nothing, so it fails and names the error.
+	addReadFailure := func(name string, err error) { addCheck(name, false, "cannot read the ledger: "+err.Error()) }
+
 	// 1. Contract & surface version lock.
 	contractOK := contract.BaselineSHA256 != "" && contract.ConfigJSON != "" && contract.ConfigJSON != "{}"
 	addCheck("contract_and_surface", contractOK, fmt.Sprintf("baseline_sha=%s harness_version=%q surface_hash=%q verifier_rules_sha=%q",
@@ -104,10 +107,9 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 
 	// Helper to verify source availability (either in SQLite campaign_sources mirror or campaign sources/ dir).
 	mirroredBySHA := map[string]string{}
-	if msrcs, merr := db.ListCampaignSources(ctx, campaignID); merr == nil {
-		for _, ms := range msrcs {
-			mirroredBySHA[ms.SHA256] = ms.Content
-		}
+	msrcs, merr := db.ListCampaignSources(ctx, campaignID)
+	for _, ms := range msrcs {
+		mirroredBySHA[ms.SHA256] = ms.Content
 	}
 	verifySourceSHA := func(sha, ext string) bool {
 		if sha == "" {
@@ -132,6 +134,9 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 
 	// 3. Complete source & lineage DAG closure (baseline -> submissions -> confirm -> multi-parent synthesis).
 	var lineageIssues []string
+	if merr != nil {
+		lineageIssues = append(lineageIssues, "cannot read campaign_sources: "+merr.Error())
+	}
 	if !verifySourceSHA(contract.BaselineSHA256, "") {
 		lineageIssues = append(lineageIssues, "baseline source missing or hash mismatch")
 	}
@@ -168,7 +173,7 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 		nonEmpty(strings.Join(lineageIssues, "; "), fmt.Sprintf("verified %d submission(s) + baseline (mirrored=%d)", len(subs), len(mirroredBySHA))))
 
 	// 4. Workspace restore events auditability.
-	wsEvents, _ := db.ListWorkspaceEvents(ctx, campaignID)
+	wsEvents, werr := db.ListWorkspaceEvents(ctx, campaignID)
 	wsOK := true
 	var wsDetail string
 	for _, ev := range wsEvents {
@@ -181,31 +186,28 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	if wsDetail == "" {
 		wsDetail = fmt.Sprintf("events=%d", len(wsEvents))
 	}
-	addCheck("workspace_events", wsOK, wsDetail)
+	if werr != nil {
+		addReadFailure("workspace_events", werr)
+	} else {
+		addCheck("workspace_events", wsOK, wsDetail)
+	}
 
 	// 5. Scheduler receipts & probe events closure.
-	jobs, _ := db.ListSchedulerJobs(ctx, campaignID, 500)
-	probes, _ := db.ListProbeEvents(ctx, "", 500)
-	campProbes := 0
-	allowLegacyUnscopedProbes := contract.HarnessVersionID == ""
-	for _, pe := range probes {
-		if pe.CampaignID == campaignID || (allowLegacyUnscopedProbes && pe.CampaignID == "") {
-			campProbes++
+	if rc, rerr := db.CountCampaignReceipts(ctx, campaignID); rerr != nil {
+		addReadFailure("scheduler_and_probes", rerr)
+	} else {
+		campProbes := rc.ProbeEvents
+		if contract.HarnessVersionID == "" { // a legacy campaign wrote its probes without a campaign ID
+			campProbes += rc.UnscopedProbes
 		}
+		hangingJobs := 0
+		if c.State == "closed" {
+			hangingJobs = rc.OpenJobs
+		}
+		schedOK := hangingJobs == 0 && (len(subs) == 0 || (rc.Jobs > 0 && rc.SkippedPreflight == 0 && campProbes > 0))
+		addCheck("scheduler_and_probes", schedOK, fmt.Sprintf("jobs=%d hanging=%d skipped_preflight=%d probe_events=%d",
+			rc.Jobs, hangingJobs, rc.SkippedPreflight, campProbes))
 	}
-	hangingJobs := 0
-	skippedPreflights := 0
-	for _, j := range jobs {
-		if c.State == "closed" && (j.State == "QUEUED" || j.State == "RUNNING") {
-			hangingJobs++
-		}
-		if j.PreflightStatus == "skipped" {
-			skippedPreflights++
-		}
-	}
-	schedOK := hangingJobs == 0 && (len(subs) == 0 || (len(jobs) > 0 && skippedPreflights == 0 && campProbes > 0))
-	addCheck("scheduler_and_probes", schedOK, fmt.Sprintf("jobs=%d hanging=%d skipped_preflight=%d probe_events=%d",
-		len(jobs), hangingJobs, skippedPreflights, campProbes))
 
 	// 6. Session token ledger parity between CampaignEfficiency and DataRSI trajectory_audit.
 	eff := ComputeCampaignEfficiency(campDir, subs)
@@ -243,7 +245,7 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	addCheck("close_reason_integrity", closeOK, fmt.Sprintf("state=%s submissions=%d close_reason=%q", c.State, len(subs), closeReason))
 
 	// 8. Reviews closure on closed campaigns.
-	reviews, _ := db.ListReviews(ctx, campaignID)
+	reviews, rverr := db.ListReviews(ctx, campaignID)
 	hasStopRev, hasPassedClaimRev := false, false
 	for _, rv := range reviews {
 		if rv.Kind == "stop" {
@@ -263,11 +265,15 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 		}
 	}
 	revOK := c.State != "closed" || (hasStopRev && (!hasConfirmedChamp || hasPassedClaimRev))
-	addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v",
-		len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev))
+	if rverr != nil {
+		addReadFailure("reviews_closure", rverr)
+	} else {
+		addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v",
+			len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev))
+	}
 
 	// 9. DataRSI trajectory 1:1 closure & multi-step TurnIndex monotonicity on closed campaigns.
-	trajs, _ := datarsi.ListTrajectories(ctx, db, campaignID)
+	trajs, terr := datarsi.ListTrajectories(ctx, db, campaignID)
 	trajBySub := make(map[string]datarsi.Trajectory, len(trajs))
 	turnByEp := make(map[string]int, len(trajs))
 	for _, tr := range trajs {
@@ -279,11 +285,13 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 		turnByEp[tr.EpisodeID] = tr.TurnIndex
 	}
 	var trajIssues []string
+	needTrajectories := false
 	if c.State == "closed" {
 		for _, sub := range subs {
 			if !sub.Terminal() || sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
 				continue
 			}
+			needTrajectories = true
 			tr, ok := trajBySub[sub.ID]
 			if !ok {
 				trajIssues = append(trajIssues, fmt.Sprintf("missing trajectory for %s", sub.ID))
@@ -296,8 +304,12 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 			}
 		}
 	}
-	addCheck("datarsi_trajectory_closure", len(trajIssues) == 0,
-		nonEmpty(strings.Join(trajIssues, "; "), fmt.Sprintf("trajectories=%d", len(trajs))))
+	if terr != nil && needTrajectories { // the tables do not exist before the first campaign closes
+		addReadFailure("datarsi_trajectory_closure", terr)
+	} else {
+		addCheck("datarsi_trajectory_closure", len(trajIssues) == 0,
+			nonEmpty(strings.Join(trajIssues, "; "), fmt.Sprintf("trajectories=%d", len(trajs))))
+	}
 
 	// 10. Attribution settlement on closed campaigns.
 	unsettled := 0

@@ -340,7 +340,7 @@ func cmdGC(args []string) error {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
 	root := fs.String("root", "", "runtime root directory (defaults to .karsi when --db omitted)")
 	dbPath := fs.String("db", "", "SQLite database path (defaults to <root>/campaigns.db)")
-	retention := fs.Int("retention-days", 7, "days of probe_events and terminal scheduler_jobs to keep (0 prunes all)")
+	retention := fs.Int("retention-days", 7, "days of probe_events and terminal scheduler_jobs to keep (0 ignores the age); the receipts that campaign audit needs always stay")
 	dryRun := fs.Bool("dry-run", false, "estimate reclaimable rows and scratch artifacts without deleting")
 	if err := fs.Parse(args); err != nil {
 		return err

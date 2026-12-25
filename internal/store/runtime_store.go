@@ -207,3 +207,40 @@ FROM scheduler_jobs ORDER BY updated_at DESC, job_id DESC LIMIT ?`, limit)
 	}
 	return out, rows.Err()
 }
+
+// CampaignReceipts counts the scheduler and probe receipts of one campaign.
+type CampaignReceipts struct {
+	Jobs             int // all scheduler jobs
+	OpenJobs         int // QUEUED or RUNNING
+	SkippedPreflight int
+	ProbeEvents      int
+	UnscopedProbes   int // rows without a campaign ID, written before schema 12
+}
+
+// CountCampaignReceipts reads every receipt of campaignID, so the numbers do not depend on how much other
+// campaigns wrote. It also reads a ledger from before schema 12, whose probe rows have no campaign ID.
+func (d *DB) CountCampaignReceipts(ctx context.Context, campaignID string) (CampaignReceipts, error) {
+	var r CampaignReceipts
+	if d == nil || d.sql == nil {
+		return r, fmt.Errorf("store.CountCampaignReceipts: db is nil")
+	}
+	if err := d.sql.QueryRowContext(ctx, `
+SELECT COUNT(*), COUNT(CASE WHEN state IN ('QUEUED', 'RUNNING') THEN 1 END), COUNT(CASE WHEN preflight_status = 'skipped' THEN 1 END)
+FROM scheduler_jobs WHERE campaign_id = ?`, campaignID).Scan(&r.Jobs, &r.OpenJobs, &r.SkippedPreflight); err != nil {
+		return r, fmt.Errorf("count scheduler_jobs: %w", err)
+	}
+	cols, err := tableColumns(ctx, d.sql, "probe_events")
+	if err != nil {
+		return r, fmt.Errorf("read probe_events columns: %w", err)
+	}
+	owner := "''"
+	if cols["campaign_id"] {
+		owner = "campaign_id"
+	}
+	if err := d.sql.QueryRowContext(ctx, `
+SELECT COUNT(CASE WHEN `+owner+` = ? THEN 1 END), COUNT(CASE WHEN `+owner+` = '' THEN 1 END) FROM probe_events`,
+		campaignID).Scan(&r.ProbeEvents, &r.UnscopedProbes); err != nil {
+		return r, fmt.Errorf("count probe_events: %w", err)
+	}
+	return r, nil
+}

@@ -3,6 +3,8 @@ package harness
 import (
 	"fmt"
 	"math"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 )
 
 const (
@@ -11,12 +13,17 @@ const (
 )
 
 // HarnessCaseMetric records quality and whole-trajectory token accounting (arXiv:2612.22689 §3.2 Eq. 1)
-// for a single task under one harness candidate.
+// plus cache-aware / GPU-time fields (arXiv:2612.36303 §4.2) for a single task under one harness candidate.
 type HarnessCaseMetric struct {
-	Score        float64 `json:"score"`
-	InputTokens  int     `json:"input_tokens,omitempty"`
-	OutputTokens int     `json:"output_tokens,omitempty"`
-	Calls        int     `json:"calls,omitempty"`
+	Score               float64 `json:"score"`
+	InputTokens         int     `json:"input_tokens,omitempty"`
+	UncachedInputTokens int     `json:"uncached_input_tokens,omitempty"`
+	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
+	CachedInputTokens   int     `json:"cached_input_tokens,omitempty"`
+	OutputTokens        int     `json:"output_tokens,omitempty"`
+	Calls               int     `json:"calls,omitempty"`
+	Candidates          int     `json:"candidates,omitempty"`
+	GPUSeconds          float64 `json:"gpu_seconds,omitempty"`
 }
 
 // TotalTokens returns whole-episode input + output tokens across all calls of this task.
@@ -24,12 +31,20 @@ func (m HarnessCaseMetric) TotalTokens() int {
 	return m.InputTokens + m.OutputTokens
 }
 
+// CacheWeightedTokenUnits returns billed-equivalent token units delegating to datarsi.BilledEquivalentTokens.
+func (m HarnessCaseMetric) CacheWeightedTokenUnits() float64 {
+	if m.UncachedInputTokens > 0 || m.CacheCreationTokens > 0 || m.CachedInputTokens > 0 {
+		return datarsi.BilledEquivalentTokens(m.UncachedInputTokens, m.CacheCreationTokens, m.CachedInputTokens, m.OutputTokens)
+	}
+	return datarsi.BilledEquivalentTokens(m.InputTokens, 0, 0, m.OutputTokens)
+}
+
 // SummarizeCaseMetrics populates scores, passed counts, and mean token/call statistics on an outcome.
 func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTasks int) HarnessArmOutcome {
 	scores := make(map[int]float64, len(metrics))
 	passed := 0
 	var totIn, totOut, totCalls int
-	var sumScore float64
+	var sumScore, totCacheWeighted float64
 	for idx, m := range metrics {
 		scores[idx] = m.Score
 		sumScore += m.Score
@@ -39,6 +54,7 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		totIn += m.InputTokens
 		totOut += m.OutputTokens
 		totCalls += m.Calls
+		totCacheWeighted += m.CacheWeightedTokenUnits()
 	}
 	totTok := totIn + totOut
 	var meanTok, meanCalls, outPerCall float64
@@ -50,18 +66,19 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		outPerCall = float64(totOut) / float64(totCalls)
 	}
 	return HarnessArmOutcome{
-		Label:             label,
-		CaseScores:        scores,
-		CaseMetrics:       metrics,
-		Passed:            passed,
-		TotalScore:        sumScore,
-		TotalInputTokens:  totIn,
-		TotalOutputTokens: totOut,
-		TotalTokens:       totTok,
-		TotalCalls:        totCalls,
-		MeanTokens:        meanTok,
-		MeanCalls:         meanCalls,
-		OutputPerCall:     outPerCall,
+		Label:                    label,
+		CaseScores:               scores,
+		CaseMetrics:              metrics,
+		Passed:                   passed,
+		TotalScore:               sumScore,
+		TotalInputTokens:         totIn,
+		TotalOutputTokens:        totOut,
+		TotalTokens:              totTok,
+		TotalCacheWeightedTokens: totCacheWeighted,
+		TotalCalls:               totCalls,
+		MeanTokens:               meanTok,
+		MeanCalls:                meanCalls,
+		OutputPerCall:            outPerCall,
 	}
 }
 

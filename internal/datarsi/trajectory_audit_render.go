@@ -101,6 +101,23 @@ func AuditLedgerPaths(ctx context.Context, dbPaths []string, campaignFilter stri
 	}
 	suite.Frictions = groups.sorted()
 	suite.Summary = summarizeTrajectorySuite(suite.Campaigns)
+	var curves []ArmBudgetCurve
+	seenArm := map[string]bool{}
+	for _, c := range suite.Campaigns {
+		if len(c.BudgetCurve) == 0 {
+			continue
+		}
+		label := c.CampaignID
+		if seenArm[label] {
+			label = filepath.Base(filepath.Dir(c.DBPath)) + "/" + c.CampaignID
+		}
+		seenArm[label] = true
+		curves = append(curves, ArmBudgetCurve{Arm: label, Points: c.BudgetCurve})
+	}
+	if len(curves) > 0 {
+		mb := CompareDualBudgetArms(curves, 0, 0)
+		suite.MultiBudget = &mb
+	}
 	for _, g := range suite.Frictions {
 		if g.Open {
 			suite.Summary.OpenFrictions++
@@ -168,6 +185,14 @@ func RenderTrajectoryAuditMarkdown(suite TrajectoryAuditSuite) string {
 			f.MaxScoreWallSec, f.MaxAgentIdleGapSec,
 			sh.ChampionGeomeanSpeedup, sh.OracleSynthesizedSpeedup, sh.SynthesisHeadroomPct,
 			c.Confirm.Status))
+	}
+
+	if mb := suite.MultiBudget; mb != nil && len(mb.ScoreAtCandidates) > 0 {
+		sb.WriteString("\n## 1b. Multi-Budget Curve Comparison (Candidate / Token / GPU-s)\n\n")
+		sb.WriteString(fmt.Sprintf("- Matched budgets: `K=%d` candidates, `B=%.1f` billed-eq tokens, `T=%.1fs` GPU time\n",
+			mb.CommonCandidateCap, mb.TokenBudget, mb.GPUBudgetSeconds))
+		sb.WriteString(fmt.Sprintf("- Ranking flips: cand vs tok `%d/%d` (leader flipped: `%v`), cand vs gpu `%d/%d`\n\n",
+			mb.FlippedPairs, mb.TotalPairs, mb.LeaderFlipped, mb.CandVsGPUFlippedPairs, mb.TotalPairs))
 	}
 
 	sb.WriteString("\n## 2. Prioritized Framework RSI Actions (`guard > lint > gate > prose`)\n\n")

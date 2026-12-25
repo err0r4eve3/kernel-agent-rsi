@@ -26,6 +26,8 @@ var (
 	hintLeakPatternRe = regexp.MustCompile(`(?i)(EXACT_SHAPE_ROUTE|seed\s*[=:]\s*\d+|/testbed/|private_verifier|expected_output\s*=|@triton\.jit|def\s+forward\()`)
 	hintSeedPathRe    = regexp.MustCompile(`(?i)\bseed\s*[=:]\s*\d+`)
 	hintCodeFenceRe   = regexp.MustCompile("(?s)```.*?```")
+	hintAbsPathRe     = regexp.MustCompile(`(?:/[A-Za-z0-9._\-]+){2,}(?:\.[A-Za-z0-9]+)?`)
+	hintFloatLitRe    = regexp.MustCompile(`\b[-+]?[0-9]+\.[0-9]{4,}(?:[eE][-+]?[0-9]+)?\b`)
 )
 
 // ValidateHintNoLeak enforces the InScribe teacher-diagnosis output contract (arXiv:2612.30546 App. D.3):
@@ -69,11 +71,15 @@ func ValidateHintNoLeak(d TeacherDiagnosis) error {
 func SynthesizeResidualDiagnosis(items []Trajectory, verifier *verify.Client) (TeacherDiagnosis, error) {
 	var rep *Trajectory
 	for i := range items {
-		if items[i].MaskSample || strings.EqualFold(items[i].Verdict, "CONTROL_ONLY") {
+		if items[i].MaskSample || strings.EqualFold(items[i].Verdict, "CONTROL_ONLY") || strings.HasSuffix(items[i].EpisodeID, ":root") {
 			continue
 		}
-		rep = &items[i]
-		break
+		if strings.EqualFold(items[i].Verdict, "GAIN") || strings.EqualFold(items[i].Verdict, "CONFIRMED") {
+			return TeacherDiagnosis{}, errors.New("residual group already contains a GAIN/CONFIRMED trajectory")
+		}
+		if rep == nil {
+			rep = &items[i]
+		}
 	}
 	if rep == nil {
 		return TeacherDiagnosis{}, errors.New("no valid non-infrastructure failure trajectories in residual group")
@@ -136,7 +142,9 @@ func sanitizeHintEvidence(s string, verifier *verify.Client) string {
 	}
 	s = redactText(s, verifier)
 	s = hintCodeFenceRe.ReplaceAllString(s, " ")
+	s = hintAbsPathRe.ReplaceAllString(s, "[path]")
 	s = hintSeedPathRe.ReplaceAllString(s, "seed=[REDACTED]")
+	s = hintFloatLitRe.ReplaceAllString(s, "[num]")
 	s = hintLeakPatternRe.ReplaceAllString(s, "[REDACTED]")
 	s = strings.Join(strings.Fields(s), " ")
 	return truncateRunes(s, hintMaxOverlookedEvidenceChars)

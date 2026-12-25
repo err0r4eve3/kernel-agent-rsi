@@ -484,6 +484,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			byGrp[gk] = append(byGrp[gk], t)
 		}
 		keepGrp := map[string]bool{}
+		rescuedGrp := map[string]bool{}
 		var rescued []Trajectory
 		for gk, items := range byGrp {
 			minR, maxR := items[0].DiscountedSOLReturn, items[0].DiscountedSOLReturn
@@ -505,29 +506,48 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			}
 			if opts.RescueResidualHints && !hasGain {
 				if diag, herr := SynthesizeResidualDiagnosis(items, opts.Verifier); herr == nil {
-					rep := items[0]
-					clean := rep
-					hinted := rep
-					hinted.EpisodeID = rep.EpisodeID + ":hinted"
-					hintMetaByID[clean.EpisodeID] = hintMeta{groupKey: gk + "|clean", variant: "clean"}
-					diagCopy := diag
-					hintMetaByID[hinted.EpisodeID] = hintMeta{groupKey: gk + "|hinted", variant: "hinted", lossMasked: true, hint: &diagCopy}
-					rescued = append(rescued, clean, hinted)
-					rescuedGroups++
+					emittedForGrp := 0
+					for _, rep := range items {
+						if rep.MaskSample || strings.EqualFold(rep.Verdict, "CONTROL_ONLY") || strings.HasSuffix(rep.EpisodeID, ":root") {
+							continue
+						}
+						clean := rep
+						hinted := rep
+						hinted.EpisodeID = rep.EpisodeID + ":hinted"
+						hintMetaByID[clean.EpisodeID] = hintMeta{groupKey: gk + "|clean", variant: "clean"}
+						diagCopy := diag
+						hintMetaByID[hinted.EpisodeID] = hintMeta{groupKey: gk + "|hinted", variant: "hinted", lossMasked: true, hint: &diagCopy}
+						rescued = append(rescued, clean, hinted)
+						emittedForGrp += 2
+					}
+					if emittedForGrp > 0 {
+						rescuedGrp[gk] = true
+						rescuedGroups++
+					}
 				}
 			}
 		}
-		if len(keepGrp) > 0 || len(rescued) > 0 {
+		if len(keepGrp) > 0 {
 			var filtered []Trajectory
-			seenRescued := map[string]bool{}
 			for _, t := range working {
 				gk := groupKeyFor(t)
 				if keepGrp[gk] {
 					filtered = append(filtered, t)
-				} else if opts.RescueResidualHints && !seenRescued[gk] {
-					seenRescued[gk] = true
+				} else if rescuedGrp[gk] {
+					// Replaced with 1:1 clean+hinted rescued pair(s) below.
 				} else {
 					zeroVarDropped++
+				}
+			}
+			working = append(filtered, rescued...)
+		} else if len(rescued) > 0 {
+			// Preserve all unrescued rows (including singleton GAIN groups) when len(keepGrp)==0;
+			// replace only groups actually rescued as 1:1 clean+hinted pairs (not counted as dropped).
+			var filtered []Trajectory
+			for _, t := range working {
+				gk := groupKeyFor(t)
+				if !rescuedGrp[gk] {
+					filtered = append(filtered, t)
 				}
 			}
 			working = append(filtered, rescued...)
@@ -655,7 +675,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			"negative_count":          len(working) - posCnt,
 			"masked_dropped":          maskedDropped,
 			"residual_groups_rescued": rescuedGroups,
-			"residual_pairs_emitted":  rescuedGroups * 2,
+			"residual_pairs_emitted":  len(hintMetaByID),
 		},
 		CreatedAt: now,
 	}

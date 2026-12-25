@@ -158,7 +158,7 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportDatasetArm failed: %v", err)
 	}
-	if m.Stats["residual_groups_rescued"] != 1 || m.Stats["residual_pairs_emitted"] != 2 {
+	if m.Stats["residual_groups_rescued"] != 1 || m.Stats["residual_pairs_emitted"] != 4 {
 		t.Fatalf("unexpected residual rescue stats: %+v", m.Stats)
 	}
 	raw, err := os.ReadFile(outPath)
@@ -192,5 +192,104 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	}
 	if !cleanSeen || !hintedSeen || cleanGK == hintedGK {
 		t.Fatalf("expected distinct 1:1 clean/hinted records, clean=%v(%q) hinted=%v(%q)", cleanSeen, cleanGK, hintedSeen, hintedGK)
+	}
+}
+
+func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
+	// 1. Cross-host absolute log path fallback + multi-result resumed log accumulation.
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resLog := filepath.Join(sessDir, "002.log")
+	content := strings.Join([]string{
+		`{"type":"result","usage":{"input_tokens":500,"cache_read_input_tokens":1000,"output_tokens":100}}`,
+		`{"type":"result","usage":{"input_tokens":700,"cache_read_input_tokens":2000,"output_tokens":200}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(resLog, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate foreign host absolute path.
+	journal := `{"session":2,"log":"/foreign/host/path/sessions/002.log"}` + "\n"
+	if err := os.WriteFile(filepath.Join(sessDir, "sessions.jsonl"), []byte(journal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ledger := computeSessionTokenLedger(dir, 2)
+	if ledger == nil || ledger.UncachedInputTokens != 1200 || ledger.CacheReadTokens != 3000 || ledger.OutputTokens != 300 {
+		t.Fatalf("expected cross-host fallback + summed multi-result tokens, got %+v", ledger)
+	}
+
+	// 2. LateThirdGainSharePct anchored to min(1.0, firstScore) + CandVsGPUFlippedPairs.
+	cmp := CompareDualBudgetArms([]ArmBudgetCurve{
+		{
+			Arm: "fast_gpu",
+			Points: []BudgetPoint{
+				{CandidateIndex: 1, CumulativeBilledTokens: 100, CumulativeGPUSeconds: 5, Score: 4.0},
+				{CandidateIndex: 2, CumulativeBilledTokens: 200, CumulativeGPUSeconds: 10, Score: 4.05},
+			},
+		},
+		{
+			Arm: "slow_gpu",
+			Points: []BudgetPoint{
+				{CandidateIndex: 1, CumulativeBilledTokens: 100, CumulativeGPUSeconds: 20, Score: 5.0},
+				{CandidateIndex: 2, CumulativeBilledTokens: 200, CumulativeGPUSeconds: 40, Score: 6.0},
+			},
+		},
+	}, 0, 0)
+	if cmp.CandVsGPUFlippedPairs != 1 {
+		t.Fatalf("expected 1 cand vs gpu flipped pair, got %+v", cmp)
+	}
+	// fast_gpu: totalGain = 4.05 - 1.0 = 3.05; late = 0.05 -> 1.639% (NOT 100%!).
+	if pct := cmp.LateThirdGainSharePct["fast_gpu"]; pct < 1.0 || pct > 2.5 {
+		t.Fatalf("expected fast_gpu late-third gain ~1.64%% anchored to 1.0x, got %.3f%%", pct)
+	}
+
+	// 3. Singleton GAIN preservation when len(keepGrp)==0 && len(rescued)>0, plus :root exclusion.
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "sg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(ep, parent, verdict, failClass, trace string, sol float64) {
+		t.Helper()
+		_, ierr := db.Raw().ExecContext(ctx, `
+			INSERT INTO datarsi_trajectories (
+				episode_id, campaign_id, chain_id, turn_index, parent_id, family, bottleneck_tag,
+				arch_tag, oracle_version, verdict, original_verdict, regraded, sol_score, sol_delta,
+				speedup_pct, discounted_sol_return, compile_recovered, is_anti_hack_negative,
+				template_hash, difficulty_bucket, fail_class, cases_json, trace_excerpt, summary, created_at
+			) VALUES (?, 'c-sg', 'ch1', 0, ?, 'f', 'mem', 'gfx1100', 'v1', ?, ?, 0, ?, 0, 0, ?, 0, 0, ?, 'hard', ?, '["1"]', ?, ?, '2026-12-25T00:00:00Z')`,
+			ep, parent, verdict, verdict, sol, sol, ep+"-tpl", failClass, trace, trace)
+		if ierr != nil {
+			t.Fatal(ierr)
+		}
+	}
+	insert("c-sg:root", "root", "CONTROL_ONLY", "", "baseline", 0.0)
+	insert("c-sg:s1", "p-win", "GAIN", "", "fast", 0.5)
+	insert("c-sg:s2", "p-fail", "INCORRECT_ORACLE", "precision", "mismatch", 0.0)
+	insert("c-sg:s3", "p-fail", "INCORRECT_ORACLE", "precision", "mismatch again", 0.0)
+	outPath := filepath.Join(t.TempDir(), "sg_out.jsonl")
+	m, err := ExportDatasetArm(ctx, db, ExportArmOptions{
+		CampaignID: "c-sg", Arm: ArmRewritten, OutPath: outPath, RescueResidualHints: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Stats["positive_count"] != 1 {
+		t.Fatalf("expected singleton GAIN preserved, got stats=%+v", m.Stats)
+	}
+	if m.Stats["residual_groups_rescued"] != 1 || m.Stats["residual_pairs_emitted"] != 4 {
+		t.Fatalf("expected 1 residual group with ALL 2 failed attempts rescued as 4 pairs, got stats=%+v", m.Stats)
+	}
+	if v, ok := m.Stats["zero_var_dropped"]; ok && v != 0 {
+		t.Fatalf("expected rescued group not counted as zero_var_dropped, got stats=%+v", m.Stats)
+	}
+	if _, err := SynthesizeResidualDiagnosis([]Trajectory{{EpisodeID: "c-sg:root", Verdict: "INCORRECT"}}, nil); err == nil {
+		t.Fatal("expected :root row excluded from SynthesizeResidualDiagnosis")
 	}
 }

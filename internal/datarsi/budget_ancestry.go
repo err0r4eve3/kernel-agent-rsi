@@ -36,10 +36,11 @@ type SessionTokenLedger struct {
 	BilledTokensPerValidSubmit float64 `json:"billed_tokens_per_valid_submit"`
 }
 
-// BudgetPoint represents one evaluated candidate along a run's candidate and token budget frontier.
+// BudgetPoint represents one evaluated candidate along a run's candidate, token, and GPU budget frontier.
 type BudgetPoint struct {
 	CandidateIndex         int     `json:"candidate_index"`
 	CumulativeBilledTokens float64 `json:"cumulative_billed_tokens"`
+	CumulativeGPUSeconds   float64 `json:"cumulative_gpu_seconds,omitempty"`
 	Score                  float64 `json:"score"`
 }
 
@@ -49,17 +50,22 @@ type ArmBudgetCurve struct {
 	Points []BudgetPoint `json:"points"`
 }
 
-// DualBudgetComparison compares harness rankings under matched candidate count K vs billed token budget B.
+// DualBudgetComparison compares harness rankings under matched candidate count K, billed tokens B, and GPU time T.
 type DualBudgetComparison struct {
-	CommonCandidateCap int                `json:"common_candidate_cap"`
-	TokenBudget        float64            `json:"token_budget"`
-	ScoreAtCandidates  map[string]float64 `json:"score_at_candidates"`
-	ScoreAtTokenBudget map[string]float64 `json:"score_at_token_budget"`
-	RankByCandidates   []string           `json:"rank_by_candidates"`
-	RankByTokenBudget  []string           `json:"rank_by_token_budget"`
-	LeaderFlipped      bool               `json:"leader_flipped"`
-	FlippedPairs       int                `json:"flipped_pairs"`
-	TotalPairs         int                `json:"total_pairs"`
+	CommonCandidateCap    int                `json:"common_candidate_cap"`
+	TokenBudget           float64            `json:"token_budget"`
+	GPUBudgetSeconds      float64            `json:"gpu_budget_seconds,omitempty"`
+	ScoreAtCandidates     map[string]float64 `json:"score_at_candidates"`
+	ScoreAtTokenBudget    map[string]float64 `json:"score_at_token_budget"`
+	ScoreAtGPUBudget      map[string]float64 `json:"score_at_gpu_budget,omitempty"`
+	LateThirdGainSharePct map[string]float64 `json:"late_third_gain_share_pct,omitempty"`
+	RankByCandidates      []string           `json:"rank_by_candidates"`
+	RankByTokenBudget     []string           `json:"rank_by_token_budget"`
+	RankByGPUBudget       []string           `json:"rank_by_gpu_budget,omitempty"`
+	LeaderFlipped         bool               `json:"leader_flipped"`
+	FlippedPairs          int                `json:"flipped_pairs"`
+	CandVsGPUFlippedPairs int                `json:"cand_vs_gpu_flipped_pairs,omitempty"`
+	TotalPairs            int                `json:"total_pairs"`
 }
 
 type improveEvent struct {
@@ -119,7 +125,9 @@ func computeAncestryReuse(subs []store.Submission, parsed []rawTrajectoryResult)
 	return st
 }
 
-func billedEquivalentTokens(uncached, cacheCreate, cacheRead, output int) float64 {
+// BilledEquivalentTokens computes API-cost-aligned token units:
+// uncached + 1.25*cacheCreate + 0.10*cacheRead + 3.0*output.
+func BilledEquivalentTokens(uncached, cacheCreate, cacheRead, output int) float64 {
 	return float64(uncached) + 1.25*float64(cacheCreate) + 0.10*float64(cacheRead) + 3.0*float64(output)
 }
 
@@ -174,7 +182,9 @@ func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	found := false
+	var resultLedger SessionTokenLedger
+	foundAssistant := false
+	foundResult := false
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 || line[0] != '{' {
@@ -193,14 +203,26 @@ func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
 		if ev.Type == "assistant" && ev.Message.Usage.hasAny() {
 			ev.Message.Usage.addInto(dst)
 			dst.APICalls++
-			found = true
-		} else if ev.Usage.hasAny() && ev.Type != "result" {
+			foundAssistant = true
+		} else if ev.Type == "result" && ev.Usage.hasAny() {
+			ev.Usage.addInto(&resultLedger)
+			resultLedger.APICalls++
+			foundResult = true
+		} else if ev.Usage.hasAny() {
 			ev.Usage.addInto(dst)
 			dst.APICalls++
-			found = true
+			foundAssistant = true
 		}
 	}
-	return found
+	if !foundAssistant && foundResult {
+		dst.UncachedInputTokens += resultLedger.UncachedInputTokens
+		dst.CacheCreationTokens += resultLedger.CacheCreationTokens
+		dst.CacheReadTokens += resultLedger.CacheReadTokens
+		dst.OutputTokens += resultLedger.OutputTokens
+		dst.APICalls += resultLedger.APICalls
+		return true
+	}
+	return foundAssistant
 }
 
 func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenLedger {
@@ -233,6 +255,11 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 			lp := rec.Log
 			if !filepath.IsAbs(lp) {
 				lp = filepath.Join(sessDir, filepath.Base(lp))
+			} else if _, serr := os.Stat(lp); serr != nil {
+				alt := filepath.Join(sessDir, filepath.Base(lp))
+				if _, aerr := os.Stat(alt); aerr == nil {
+					lp = alt
+				}
 			}
 			usedLog = parseSessionLogUsage(lp, ledger)
 		}
@@ -248,7 +275,7 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 	if total == 0 {
 		return nil
 	}
-	ledger.BilledEquivalentTokens = roundAudit(billedEquivalentTokens(
+	ledger.BilledEquivalentTokens = roundAudit(BilledEquivalentTokens(
 		ledger.UncachedInputTokens, ledger.CacheCreationTokens, ledger.CacheReadTokens, ledger.OutputTokens,
 	))
 	if validSubs > 0 {
@@ -257,11 +284,13 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 	return ledger
 }
 
-// CompareDualBudgetArms ranks arms under both candidate count V^cand(K) and billed tokens V^token(B).
+// CompareDualBudgetArms ranks arms under matched candidate count K, billed tokens B, and GPU seconds T.
 func CompareDualBudgetArms(arms []ArmBudgetCurve, candCap int, tokenBudget float64) DualBudgetComparison {
 	res := DualBudgetComparison{
-		ScoreAtCandidates:  make(map[string]float64, len(arms)),
-		ScoreAtTokenBudget: make(map[string]float64, len(arms)),
+		ScoreAtCandidates:     make(map[string]float64, len(arms)),
+		ScoreAtTokenBudget:    make(map[string]float64, len(arms)),
+		ScoreAtGPUBudget:      make(map[string]float64, len(arms)),
+		LateThirdGainSharePct: make(map[string]float64, len(arms)),
 	}
 	if len(arms) == 0 {
 		return res
@@ -275,12 +304,27 @@ func CompareDualBudgetArms(arms []ArmBudgetCurve, candCap int, tokenBudget float
 			}
 		}
 	}
+	gpuBudget := math.MaxFloat64
+	for _, a := range arms {
+		maxG := 0.0
+		for _, p := range a.Points {
+			if p.CumulativeGPUSeconds > maxG {
+				maxG = p.CumulativeGPUSeconds
+			}
+		}
+		if maxG > 0 && maxG < gpuBudget {
+			gpuBudget = maxG
+		}
+	}
+	if gpuBudget == math.MaxFloat64 {
+		gpuBudget = 0
+	}
 	if candCap <= 0 {
 		minCount := 0
 		for _, a := range arms {
 			n := 0
 			for _, p := range a.Points {
-				if p.CumulativeBilledTokens <= tokenBudget+1e-9 {
+				if tokenBudget <= 0 || p.CumulativeBilledTokens <= tokenBudget+1e-9 {
 					n++
 				}
 			}
@@ -292,25 +336,32 @@ func CompareDualBudgetArms(arms []ArmBudgetCurve, candCap int, tokenBudget float
 	}
 	res.CommonCandidateCap = candCap
 	res.TokenBudget = roundAudit(tokenBudget)
+	res.GPUBudgetSeconds = roundAudit(gpuBudget)
 
 	names := make([]string, 0, len(arms))
 	for _, a := range arms {
 		names = append(names, a.Arm)
-		bestCand, bestTok := 0.0, 0.0
+		bestCand, bestTok, bestGPU := 0.0, 0.0, 0.0
 		for _, p := range a.Points {
 			if p.CandidateIndex <= candCap && p.Score > bestCand {
 				bestCand = p.Score
 			}
-			if p.CumulativeBilledTokens <= tokenBudget+1e-9 && p.Score > bestTok {
+			if (tokenBudget <= 0 || p.CumulativeBilledTokens <= tokenBudget+1e-9) && p.Score > bestTok {
 				bestTok = p.Score
+			}
+			if (gpuBudget <= 0 || p.CumulativeGPUSeconds <= gpuBudget+1e-9) && p.Score > bestGPU {
+				bestGPU = p.Score
 			}
 		}
 		res.ScoreAtCandidates[a.Arm] = bestCand
 		res.ScoreAtTokenBudget[a.Arm] = bestTok
+		res.ScoreAtGPUBudget[a.Arm] = bestGPU
+		res.LateThirdGainSharePct[a.Arm] = roundAudit(computeLateThirdGainPct(a.Points))
 	}
 
 	res.RankByCandidates = sortArmsDesc(names, res.ScoreAtCandidates)
 	res.RankByTokenBudget = sortArmsDesc(names, res.ScoreAtTokenBudget)
+	res.RankByGPUBudget = sortArmsDesc(names, res.ScoreAtGPUBudget)
 
 	topCand := topArmSet(names, res.ScoreAtCandidates)
 	topTok := topArmSet(names, res.ScoreAtTokenBudget)
@@ -325,9 +376,61 @@ func CompareDualBudgetArms(arms []ArmBudgetCurve, candCap int, tokenBudget float
 			if (dc > 1e-6 && dt < -1e-6) || (dc < -1e-6 && dt > 1e-6) {
 				res.FlippedPairs++
 			}
+			dg := res.ScoreAtGPUBudget[a] - res.ScoreAtGPUBudget[b]
+			if (dc > 1e-6 && dg < -1e-6) || (dc < -1e-6 && dg > 1e-6) {
+				res.CandVsGPUFlippedPairs++
+			}
 		}
 	}
 	return res
+}
+
+func computeLateThirdGainPct(pts []BudgetPoint) float64 {
+	if len(pts) < 2 {
+		return 0
+	}
+	base := pts[0].Score
+	if base > 1.0 {
+		base = 1.0
+	}
+	maxAll := base
+	maxG := 0.0
+	for _, p := range pts {
+		if p.Score > maxAll {
+			maxAll = p.Score
+		}
+		if p.CumulativeGPUSeconds > maxG {
+			maxG = p.CumulativeGPUSeconds
+		}
+	}
+	totalGain := maxAll - base
+	if totalGain <= 1e-9 {
+		return 0
+	}
+	maxEarly := base
+	if maxG > 0 {
+		cutoff := maxG * (2.0 / 3.0)
+		for _, p := range pts {
+			if p.CumulativeGPUSeconds <= cutoff+1e-9 && p.Score > maxEarly {
+				maxEarly = p.Score
+			}
+		}
+	} else {
+		cutoffIdx := (len(pts) * 2) / 3
+		if cutoffIdx < 1 {
+			cutoffIdx = 1
+		}
+		for i := 0; i < cutoffIdx; i++ {
+			if pts[i].Score > maxEarly {
+				maxEarly = pts[i].Score
+			}
+		}
+	}
+	late := maxAll - maxEarly
+	if late <= 0 {
+		return 0
+	}
+	return 100.0 * late / totalGain
 }
 
 func sortArmsDesc(names []string, scores map[string]float64) []string {

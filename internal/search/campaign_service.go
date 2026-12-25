@@ -16,6 +16,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -514,33 +515,35 @@ type RegressedCase struct {
 
 // CampaignNextView is the reply of Start and Next.
 type CampaignNextView struct {
-	Campaign           string                 `json:"campaign"`
-	State              string                 `json:"state"`
-	Arch               string                 `json:"arch,omitempty"`
-	ObjectiveMode      string                 `json:"objective_mode,omitempty"`
-	HardwareFacts      []string               `json:"hardware_facts,omitempty"`
-	T0Redlines         []string               `json:"t0_redlines,omitempty"`
-	RecommendedKBCards []string               `json:"recommended_kb_cards,omitempty"`
-	AnchorCases        []int                  `json:"anchor_cases,omitempty"`
-	Parent             CampaignParent         `json:"parent"`
-	Direction          CampaignDirection      `json:"direction"`
-	Champion           *RetestedCandidate     `json:"best_so_far,omitempty"`
-	Cases              []CampaignCase         `json:"cases"`
-	LaggingCases       []CampaignCase         `json:"lagging_cases,omitempty"`
-	RegressedCases     []RegressedCase        `json:"regressed_cases,omitempty"`
-	Workloads          []string               `json:"workloads"`
-	WorkloadsPath      string                 `json:"workloads_path,omitempty"`
-	BaselineProfile    string                 `json:"baseline_profile,omitempty"`
-	BestProfile        string                 `json:"best_profile,omitempty"` // only when best_so_far is not the parent
-	PriorExperience    string                 `json:"prior_experience,omitempty"`
-	Headroom           []string               `json:"headroom,omitempty"`
-	FailedDirections   []FailedDirection      `json:"failed_directions,omitempty"`
-	BehavioralRubrics  []rsi.BehavioralRubric `json:"behavioral_rubrics,omitempty"`
-	Recent             []SubmissionView       `json:"recent,omitempty"`
-	Pending            []string               `json:"pending,omitempty"`
-	Budget             CampaignBudget         `json:"budget"`
-	UnsealedFiles      []string               `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
-	NextStep           string                 `json:"next_step"`
+	Campaign           string                    `json:"campaign"`
+	State              string                    `json:"state"`
+	Arch               string                    `json:"arch,omitempty"`
+	ObjectiveMode      string                    `json:"objective_mode,omitempty"`
+	HardwareFacts      []string                  `json:"hardware_facts,omitempty"`
+	T0Redlines         []string                  `json:"t0_redlines,omitempty"`
+	RecommendedKBCards []string                  `json:"recommended_kb_cards,omitempty"`
+	AnchorCases        []int                     `json:"anchor_cases,omitempty"`
+	Parent             CampaignParent            `json:"parent"`
+	Direction          CampaignDirection         `json:"direction"`
+	Champion           *RetestedCandidate        `json:"best_so_far,omitempty"`
+	Cases              []CampaignCase            `json:"cases"`
+	LaggingCases       []CampaignCase            `json:"lagging_cases,omitempty"`
+	RegressedCases     []RegressedCase           `json:"regressed_cases,omitempty"`
+	Workloads          []string                  `json:"workloads"`
+	WorkloadsPath      string                    `json:"workloads_path,omitempty"`
+	BaselineProfile    string                    `json:"baseline_profile,omitempty"`
+	BestProfile        string                    `json:"best_profile,omitempty"` // only when best_so_far is not the parent
+	PriorExperience    string                    `json:"prior_experience,omitempty"`
+	Headroom           []string                  `json:"headroom,omitempty"`
+	FailedDirections   []FailedDirection         `json:"failed_directions,omitempty"`
+	BehavioralRubrics  []rsi.BehavioralRubric    `json:"behavioral_rubrics,omitempty"`
+	ArchivePivot       *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
+	ResidualDiagnosis  *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
+	Recent             []SubmissionView          `json:"recent,omitempty"`
+	Pending            []string                  `json:"pending,omitempty"`
+	Budget             CampaignBudget            `json:"budget"`
+	UnsealedFiles      []string                  `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
+	NextStep           string                    `json:"next_step"`
 	hints              []string
 }
 
@@ -641,12 +644,23 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
 		pol.MaxFailedRepairs,
 	)
+	trailingBarren := computeTrailingBarren(subs)
+	out.ArchivePivot = selectHeterogeneousArchivePivot(r.arch, r.cfg.Cases, trailingBarren, pol.StagnationPivotTurns)
+	out.ResidualDiagnosis = buildOnlineResidualDiagnosis(subs, out.Champion != nil, trailingBarren, pol.StagnationPivotTurns)
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
 	switch {
 	case c.State != "active":
 		out.NextStep = "This campaign is closed. campaign_finish returns its report."
 	case budget.Exhausted:
 		out.NextStep = "The budget is used up. Call campaign_finish."
+	case out.ArchivePivot != nil:
+		msg := fmt.Sprintf("Stagnation detected (%d barren turns). Pivot to older archive parent=%s (%s)", trailingBarren, out.ArchivePivot.ParentID, out.ArchivePivot.Why)
+		if len(out.ArchivePivot.WinCases) > 0 {
+			msg += " or run campaign_sweep to synthesize specialists."
+		} else {
+			msg += "."
+		}
+		out.NextStep = msg
 	default:
 		out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
 	}
@@ -971,16 +985,18 @@ func viewSubmission(s store.Submission) SubmissionView {
 // UnifiedBottleneckSignature directly inside SubmissionReply so coding agents can iterate in a single
 // tool call per edit without a mandatory campaign_next round-trip.
 type SubmissionNextState struct {
-	ParentID              string   `json:"parent_id"`
-	ParentPath            string   `json:"parent_path,omitempty"`
-	BestID                string   `json:"best_id,omitempty"`
-	BestGainPct           float64  `json:"best_gain_vs_baseline_pct,omitempty"`
-	DominantBound         string   `json:"dominant_bound,omitempty"`
-	PhysicalRooflinePct   float64  `json:"physical_roofline_pct,omitempty"`
-	SaturatedBuckets      []string `json:"saturated_buckets,omitempty"`
-	LaggingCases          []int    `json:"lagging_cases,omitempty"`
-	ComplementaryWinCases []int    `json:"complementary_win_cases,omitempty"`
-	SynthesisHeadroomPct  float64  `json:"synthesis_headroom_pct,omitempty"`
+	ParentID              string                    `json:"parent_id"`
+	ParentPath            string                    `json:"parent_path,omitempty"`
+	BestID                string                    `json:"best_id,omitempty"`
+	BestGainPct           float64                   `json:"best_gain_vs_baseline_pct,omitempty"`
+	DominantBound         string                    `json:"dominant_bound,omitempty"`
+	PhysicalRooflinePct   float64                   `json:"physical_roofline_pct,omitempty"`
+	SaturatedBuckets      []string                  `json:"saturated_buckets,omitempty"`
+	LaggingCases          []int                     `json:"lagging_cases,omitempty"`
+	ComplementaryWinCases []int                     `json:"complementary_win_cases,omitempty"`
+	SynthesisHeadroomPct  float64                   `json:"synthesis_headroom_pct,omitempty"`
+	ArchivePivot          *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
+	ResidualDiagnosis     *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
 }
 
 // SubmissionReply is the reply of Submit and Result.
@@ -1113,6 +1129,14 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			)
 		} else if s.Purpose == campaign.PurposeScore && resultVerdict(s) == "GAIN" && !budget.Exhausted && out.NextState != nil {
 			out.NextStep = fmt.Sprintf("New best parent=%s (+%.1f%% vs baseline). Edit your workspace copy and call campaign_submit(parent=%q, purpose=\"quick\", auto_promote=true) — no campaign_next call needed.", out.NextState.ParentID, out.NextState.BestGainPct, out.NextState.ParentID)
+		} else if !budget.Exhausted && out.NextState != nil && out.NextState.ArchivePivot != nil {
+			msg := fmt.Sprintf("Stagnation detected (%d barren turns). Pivot to older archive parent=%s (%s)", out.NextState.ArchivePivot.TrailingBarren, out.NextState.ArchivePivot.ParentID, out.NextState.ArchivePivot.Why)
+			if len(out.NextState.ArchivePivot.WinCases) > 0 {
+				msg += " or run campaign_sweep to synthesize specialists."
+			} else {
+				msg += "."
+			}
+			out.NextStep = msg
 		}
 		verdict, _, diag := parseSubmissionDiag(s)
 		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
@@ -1330,9 +1354,23 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
 }
 
 func (o *openCampaign) computeInlineNextState(ctx context.Context, current store.Submission) *SubmissionNextState {
+	var allSubs []store.Submission
+	if subs, serr := o.DB.ListSubmissions(ctx, o.ID, ""); serr == nil {
+		allSubs = subs
+	}
+	trailingBarren := computeTrailingBarren(allSubs)
+	minPivotTurns := 2
+	if pol := activeHintPolicyForRoot(filepath.Dir(o.Dir)); pol.StagnationPivotTurns > 0 {
+		minPivotTurns = pol.StagnationPivotTurns
+	}
+
 	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
 	if err != nil {
-		return &SubmissionNextState{ParentID: "root", ParentPath: o.baseline}
+		return &SubmissionNextState{
+			ParentID:          "root",
+			ParentPath:        o.baseline,
+			ResidualDiagnosis: buildOnlineResidualDiagnosis(allSubs, false, trailingBarren, minPivotTurns),
+		}
 	}
 	ns := &SubmissionNextState{
 		ParentID:   "root",
@@ -1436,6 +1474,9 @@ func (o *openCampaign) computeInlineNextState(ctx context.Context, current store
 			}
 		}
 	}
+	ns.ArchivePivot = selectHeterogeneousArchivePivot(arch, cases, trailingBarren, minPivotTurns)
+	ns.ResidualDiagnosis = buildOnlineResidualDiagnosis(allSubs, best != nil && best.ID != "root", trailingBarren, minPivotTurns)
+
 	return ns
 }
 

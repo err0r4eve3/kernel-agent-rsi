@@ -24,19 +24,21 @@ If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|s
 
 // HintPolicy governs active weak-model guardrails inside CampaignService (hint_policy.json).
 type HintPolicy struct {
-	MaxFailedRepairs   int     `json:"max_failed_repairs"`
-	MicroCardMaxBytes  int     `json:"micro_card_max_bytes"`
-	SynthHeadroomPct   float64 `json:"synth_headroom_pct"`
-	EnableStuckBreaker bool    `json:"enable_stuck_breaker"`
+	MaxFailedRepairs     int     `json:"max_failed_repairs"`
+	MicroCardMaxBytes    int     `json:"micro_card_max_bytes"`
+	SynthHeadroomPct     float64 `json:"synth_headroom_pct"`
+	EnableStuckBreaker   bool    `json:"enable_stuck_breaker"`
+	StagnationPivotTurns int     `json:"stagnation_pivot_turns"`
 }
 
 // DefaultHintPolicy returns bounded operational defaults for weak-model campaigns.
 func DefaultHintPolicy() HintPolicy {
 	return HintPolicy{
-		MaxFailedRepairs:   3,
-		MicroCardMaxBytes:  320,
-		SynthHeadroomPct:   1.5,
-		EnableStuckBreaker: true,
+		MaxFailedRepairs:     3,
+		MicroCardMaxBytes:    320,
+		SynthHeadroomPct:     1.5,
+		EnableStuckBreaker:   true,
+		StagnationPivotTurns: 2,
 	}
 }
 
@@ -58,6 +60,9 @@ func parseHintPolicyJSON(raw string) (HintPolicy, error) {
 	}
 	if pol.SynthHeadroomPct < 0 || pol.SynthHeadroomPct > 50 {
 		return pol, fmt.Errorf("synth_headroom_pct %.2f out of range [0, 50]", pol.SynthHeadroomPct)
+	}
+	if pol.StagnationPivotTurns < 1 || pol.StagnationPivotTurns > 12 {
+		return pol, fmt.Errorf("stagnation_pivot_turns %d out of range [1, 12]", pol.StagnationPivotTurns)
 	}
 	return pol, nil
 }

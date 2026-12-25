@@ -197,6 +197,29 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 			rc.FasterCandidateID, len(v.RegressedCases), rc.Case, rc.RatioToArchiveBest,
 		))
 	}
+	if v.ArchivePivot != nil {
+		key := "pivot:" + v.ArchivePivot.ParentID
+		if cur := wm[key]; cur.Step == 0 || v.ArchivePivot.TrailingBarren > cur.LastCount {
+			wm[key] = watermarkEntry{LastCount: v.ArchivePivot.TrailingBarren, Step: 1}
+			dirty = true
+			hints = append(hints, fmt.Sprintf(
+				"[ArchivePivot] %d barren turns; consider parent=%s (%s).",
+				v.ArchivePivot.TrailingBarren, v.ArchivePivot.ParentID, v.ArchivePivot.Why,
+			))
+		}
+	}
+	if v.ResidualDiagnosis != nil {
+		key := "residual:" + v.ResidualDiagnosis.FailureType
+		nSubs := int(v.Budget.SubmissionsUsed)
+		if cur := wm[key]; cur.Step == 0 || nSubs > cur.LastCount {
+			wm[key] = watermarkEntry{LastCount: nSubs, Step: 1}
+			dirty = true
+			hints = append(hints, fmt.Sprintf(
+				"[ResidualDiagnosis:%s] %s Next: %s",
+				v.ResidualDiagnosis.FailureType, v.ResidualDiagnosis.Hypothesis, v.ResidualDiagnosis.NextDirection,
+			))
+		}
+	}
 	if len(v.AnchorCases) > 0 && wm["anchors:fast"].Step == 0 {
 		wm["anchors:fast"] = watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}
 		dirty = true

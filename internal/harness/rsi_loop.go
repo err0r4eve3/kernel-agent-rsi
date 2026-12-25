@@ -29,19 +29,20 @@ type HarnessEvalTask struct {
 
 // HarnessArmOutcome records one arm's per-task scores and whole-trajectory token metrics across a split.
 type HarnessArmOutcome struct {
-	Label             string                    `json:"label"`
-	CaseScores        map[int]float64           `json:"case_scores"`
-	CaseMetrics       map[int]HarnessCaseMetric `json:"case_metrics,omitempty"`
-	Passed            int                       `json:"passed"`
-	TotalScore        float64                   `json:"total_score,omitempty"`
-	TotalInputTokens  int                       `json:"total_input_tokens,omitempty"`
-	TotalOutputTokens int                       `json:"total_output_tokens,omitempty"`
-	TotalTokens       int                       `json:"total_tokens,omitempty"`
-	TotalCalls        int                       `json:"total_calls,omitempty"`
-	MeanTokens        float64                   `json:"mean_tokens,omitempty"`
-	MeanCalls         float64                   `json:"mean_calls,omitempty"`
-	OutputPerCall     float64                   `json:"output_per_call,omitempty"`
-	JointSolved       *JointSolvedEfficiency    `json:"joint_solved,omitempty"`
+	Label                    string                    `json:"label"`
+	CaseScores               map[int]float64           `json:"case_scores"`
+	CaseMetrics              map[int]HarnessCaseMetric `json:"case_metrics,omitempty"`
+	Passed                   int                       `json:"passed"`
+	TotalScore               float64                   `json:"total_score,omitempty"`
+	TotalInputTokens         int                       `json:"total_input_tokens,omitempty"`
+	TotalOutputTokens        int                       `json:"total_output_tokens,omitempty"`
+	TotalTokens              int                       `json:"total_tokens,omitempty"`
+	TotalCacheWeightedTokens float64                   `json:"total_cache_weighted_tokens,omitempty"`
+	TotalCalls               int                       `json:"total_calls,omitempty"`
+	MeanTokens               float64                   `json:"mean_tokens,omitempty"`
+	MeanCalls                float64                   `json:"mean_calls,omitempty"`
+	OutputPerCall            float64                   `json:"output_per_call,omitempty"`
+	JointSolved              *JointSolvedEfficiency    `json:"joint_solved,omitempty"`
 }
 
 // HarnessRSIConfig configures one end-to-end Harness RSI evolution cycle.

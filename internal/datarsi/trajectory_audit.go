@@ -16,11 +16,12 @@ import (
 
 // TrajectoryAuditSuite aggregates deterministic framework-level RSI diagnostics across one or more ledgers.
 type TrajectoryAuditSuite struct {
-	Schema    string                    `json:"schema"`
-	Generated string                    `json:"generated_at"`
-	Campaigns []CampaignTrajectoryAudit `json:"campaigns"`
-	Frictions []FrictionGroup           `json:"frictions,omitempty"`
-	Summary   TrajectorySuiteSummary    `json:"summary"`
+	Schema      string                    `json:"schema"`
+	Generated   string                    `json:"generated_at"`
+	Campaigns   []CampaignTrajectoryAudit `json:"campaigns"`
+	MultiBudget *DualBudgetComparison     `json:"multi_budget,omitempty"`
+	Frictions   []FrictionGroup           `json:"frictions,omitempty"`
+	Summary     TrajectorySuiteSummary    `json:"summary"`
 }
 
 // TrajectorySuiteSummary rolls up cross-campaign counts for rapid triage.
@@ -42,17 +43,18 @@ type TrajectorySuiteSummary struct {
 
 // CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.
 type CampaignTrajectoryAudit struct {
-	DBPath     string                  `json:"db_path,omitempty"`
-	CampaignID string                  `json:"campaign_id"`
-	State      string                  `json:"state"`
-	T0Signals  []T0RuleSignal          `json:"t0_signals,omitempty"`
-	GateGaps   []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
-	Funnel     FunnelEfficiencyStats   `json:"funnel_efficiency"`
-	Shapes     ShapeTrajectoryAnalysis `json:"shape_analysis"`
-	Confirm    ConfirmDiagnostic       `json:"confirm_diagnostics"`
-	Ancestry   AncestryReuseStats      `json:"ancestry_reuse"`
-	Tokens     *SessionTokenLedger     `json:"session_tokens,omitempty"`
-	Actions    []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
+	DBPath      string                  `json:"db_path,omitempty"`
+	CampaignID  string                  `json:"campaign_id"`
+	State       string                  `json:"state"`
+	T0Signals   []T0RuleSignal          `json:"t0_signals,omitempty"`
+	GateGaps    []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
+	Funnel      FunnelEfficiencyStats   `json:"funnel_efficiency"`
+	Shapes      ShapeTrajectoryAnalysis `json:"shape_analysis"`
+	Confirm     ConfirmDiagnostic       `json:"confirm_diagnostics"`
+	Ancestry    AncestryReuseStats      `json:"ancestry_reuse"`
+	Tokens      *SessionTokenLedger     `json:"session_tokens,omitempty"`
+	Actions     []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
+	BudgetCurve []BudgetPoint           `json:"budget_curve,omitempty"`
 }
 
 // T0RuleSignal summarizes static T0 lint rejections and flags likely regex false positives.
@@ -99,6 +101,7 @@ type FunnelEfficiencyStats struct {
 	AgentStallAlert        bool     `json:"agent_stall_alert"`
 	DuplicatePurposeEvals  int      `json:"duplicate_purpose_evals"`
 	UnpromotedQuickWinners []string `json:"unpromoted_quick_winners,omitempty"`
+	LateThirdGainSharePct  float64  `json:"late_third_gain_share_pct,omitempty"`
 }
 
 // ShapeTrajectoryAnalysis detects single-shape regressions and zero-remeasurement bucket synthesis headroom.
@@ -262,20 +265,62 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
 		tokens = computeSessionTokenLedger(campDir, validSubs)
 	}
+	var totalBilled float64
+	if tokens != nil {
+		totalBilled = tokens.BilledEquivalentTokens
+	}
+	curve := buildCampaignBudgetPoints(subs, parsed, totalBilled)
+	funnel.LateThirdGainSharePct = roundAudit(computeLateThirdGainPct(curve))
 	actions := synthesizeFrameworkActions(cid, t0, gaps, funnel, shapes, confirm)
 	return CampaignTrajectoryAudit{
-		DBPath:     dbLabel,
-		CampaignID: cid,
-		State:      state,
-		T0Signals:  t0,
-		GateGaps:   gaps,
-		Funnel:     funnel,
-		Shapes:     shapes,
-		Confirm:    confirm,
-		Ancestry:   ancestry,
-		Tokens:     tokens,
-		Actions:    actions,
+		DBPath:      dbLabel,
+		CampaignID:  cid,
+		State:       state,
+		T0Signals:   t0,
+		GateGaps:    gaps,
+		Funnel:      funnel,
+		Shapes:      shapes,
+		Confirm:     confirm,
+		Ancestry:    ancestry,
+		Tokens:      tokens,
+		Actions:     actions,
+		BudgetCurve: curve,
 	}
+}
+
+func buildCampaignBudgetPoints(subs []store.Submission, parsed []rawTrajectoryResult, totalBilledTokens float64) []BudgetPoint {
+	var validIdx []int
+	for i, s := range subs {
+		if s.Purpose == store.PurposeConfirm || s.Purpose == "ablate" {
+			continue
+		}
+		if s.State != store.SubmissionDone {
+			continue
+		}
+		validIdx = append(validIdx, i)
+	}
+	if len(validIdx) == 0 {
+		return nil
+	}
+	pts := make([]BudgetPoint, 0, len(validIdx))
+	cumGPU := 0.0
+	n := float64(len(validIdx))
+	for k, idx := range validIdx {
+		s := subs[idx]
+		r := parsed[idx]
+		cumGPU += float64(s.GPUMillis) / 1000.0
+		score := 1.0
+		if spd := quickCandidateSpeedup(r); spd > 0 && !isScoreHardGateFailure(r.Verdict) {
+			score = spd
+		}
+		pts = append(pts, BudgetPoint{
+			CandidateIndex:         k + 1,
+			CumulativeBilledTokens: roundAudit(totalBilledTokens * float64(k+1) / n),
+			CumulativeGPUSeconds:   roundAudit(cumGPU),
+			Score:                  roundAudit(score),
+		})
+	}
+	return pts
 }
 
 func detectCampaignDir(dbPath, cid string) string {

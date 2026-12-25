@@ -425,6 +425,50 @@ func isRetryableMeasurementSub(sub store.Submission) bool {
 	return sub.Purpose == campaign.PurposeScore && sub.Retryable
 }
 
+func activeGateSignature(o *openCampaign) string {
+	if o == nil {
+		return ""
+	}
+	mode := nonEmpty(strings.TrimSpace(o.spec.Optimize.ObjectiveMode), "geomean")
+	rule := nonEmpty(strings.TrimSpace(o.spec.Optimize.PromotionRule), "strict")
+	floorPct := activeFloorPct(o)
+	return fmt.Sprintf("%s:%s:%.2f", mode, rule, floorPct)
+}
+
+func activeFloorPct(o *openCampaign) float64 {
+	if o != nil && o.spec.Optimize.PromotionRule == "guardrail" && o.spec.Optimize.GuardrailPct > 0 {
+		return o.spec.Optimize.GuardrailPct
+	}
+	return 0.5
+}
+
+func eligibleForGateRetest(prev store.Submission, curGateSig string, curFloorPct float64) bool {
+	if curGateSig == "" || prev.DedupKey == "" {
+		return false
+	}
+	// If the submission already ran under this exact gate signature, never bypass dedup.
+	if strings.Contains(prev.DedupKey, "|gate="+curGateSig) {
+		return false
+	}
+	// Only re-wake when a prior submission was measured under a *different* explicit gate signature,
+	// or when a prior guardrail-rejected candidate already beat the current floor threshold.
+	if strings.Contains(prev.DedupKey, "|gate=") {
+		return true
+	}
+	if !strings.Contains(curGateSig, ":guardrail:") && prev.ResultJSON != "" {
+		var res struct {
+			Verdict string  `json:"verdict"`
+			GainPct float64 `json:"gain_pct"`
+		}
+		if json.Unmarshal([]byte(prev.ResultJSON), &res) == nil {
+			if (res.Verdict == "GUARDRAIL_REJECT" || res.Verdict == "MIXED_EFFECT") && res.GainPct >= curFloorPct {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkStuckBreaker intercepts zero-progress identical-hash resubmissions (both quick and non-retryable
 // score duplicates) and A-B-A-B source oscillations before charging MaxSubmissions quota or launching
 // a redundant GPU worker. Idempotent client retries carrying a user friction payload fall through to o.Submit.
@@ -451,6 +495,8 @@ func (s *CampaignService) checkStuckBreaker(
 	slices.Sort(normCases)
 	normCases = slices.Compact(normCases)
 	cj, _ := json.Marshal(normCases)
+	gateSig := activeGateSignature(o)
+	curFloorPct := activeFloorPct(o)
 	candDedupKey := strings.Join([]string{purpose, candSHA, parentSHA, string(cj)}, "|")
 
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
@@ -472,7 +518,10 @@ func (s *CampaignService) checkStuckBreaker(
 	var sig, text string
 	prev := nonT0[len(nonT0)-1]
 	if prev.SourceSHA256 == candSHA && prev.Purpose == purpose && !isRetryableMeasurementSub(prev) {
-		if !prev.Retryable && prev.DedupKey == candDedupKey && hasUserFriction {
+		if eligibleForGateRetest(prev, gateSig, curFloorPct) {
+			return nil, false
+		}
+		if !prev.Retryable && (prev.DedupKey == candDedupKey || prev.DedupKey == candDedupKey+"|gate="+gateSig) && hasUserFriction {
 			// Idempotent client retry carrying user friction report: let o.Submit deduplicate silently.
 			return nil, false
 		}

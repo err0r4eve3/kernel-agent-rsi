@@ -40,6 +40,32 @@ Here is the minimal edit:
 	}
 }
 
+func TestParseTextEditProposal(t *testing.T) {
+	raw := "<think>check tile</think>\n```text\nCASE linear-T2048\nMETHOD widen-vec4\nHYPOTHESIS widen loads for bandwidth\n<<<<<<< SEARCH\n  float v = in[idx];\n=======\n  float v = in[idx] * 1.0f;\n>>>>>>> REPLACE\n```\n"
+	prop, err := ParseTextEditProposal(raw)
+	if err != nil {
+		t.Fatalf("ParseTextEditProposal: %v", err)
+	}
+	if prop.TargetCase != "linear-T2048" || prop.Method != "widen-vec4" || prop.Hypothesis != "widen loads for bandwidth" || len(prop.Edits) != 1 {
+		t.Fatalf("unexpected proposal: %+v", prop)
+	}
+	// No-op replacement must be rejected.
+	noop := "<<<<<<< SEARCH\na = 1;\n=======\na = 1;\n>>>>>>> REPLACE\n"
+	if _, err := ParseTextEditProposal(noop); err == nil {
+		t.Fatalf("expected no-op error")
+	}
+	// Nested delimiter must be rejected.
+	nested := "<<<<<<< SEARCH\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n"
+	if _, err := ParseTextEditProposal(nested); err == nil {
+		t.Fatalf("expected nested delimiter error")
+	}
+	// Trailing junk outside block must be rejected.
+	junk := "<<<<<<< SEARCH\na = 1;\n=======\na = 2;\n>>>>>>> REPLACE\nextra prose\n"
+	if _, err := ParseTextEditProposal(junk); err == nil {
+		t.Fatalf("expected trailing junk error")
+	}
+}
+
 func TestParamOverridesAllStyles(t *testing.T) {
 	src := `#define BLOCK_M 64
 constexpr int NUM_WARPS = 4;

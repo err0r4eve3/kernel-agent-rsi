@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import c600_prefill_dense_adapter as adp
+
+
+def _f32_to_bf16_u16(x: float) -> int:
+    raw = struct.unpack("<I", struct.pack("<f", x))[0]
+    return (raw >> 16) & 0xFFFF
+
+
+class TestC600PrefillDenseAdapter(unittest.TestCase):
+    def test_smoke_covers_all_three_dispatch_routes(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = adp.main(["inspect", "--cases", ""])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf.getvalue())
+        self.assertTrue(doc["available"])
+        routes = {c["route"] for c in doc["cases"]}
+        self.assertEqual(routes, {"byteperm", "bring2", "qkv_native"})
+
+    def test_root_anchor_bf16_drift_and_secret_strip(self) -> None:
+        root = [_f32_to_bf16_u16(float(i + 1)) for i in range(64)]
+        good = list(root)
+        bad = [_f32_to_bf16_u16(float(i + 1) * 1.05) for i in range(64)]
+        self.assertTrue(adp.check_root_anchor_bf16_drift(root, good)["passed"])
+        self.assertFalse(adp.check_root_anchor_bf16_drift(root, bad)["passed"])
+
+        cleaned = adp.strip_eval_secrets({
+            "PATH": "/usr/bin",
+            "LITELLM_API_KEY": "dummy",
+            "OPENAI_SECRET": "dummy",
+            "MACA_VISIBLE_DEVICES": "0",
+        })
+        self.assertIn("MACA_VISIBLE_DEVICES", cleaned)
+        self.assertNotIn("LITELLM_API_KEY", cleaned)
+        self.assertNotIn("OPENAI_SECRET", cleaned)
+
+    def test_resource_summary_and_safetensors_slice_verify(self) -> None:
+        log = "Function properties for k: 16 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads\nMTregisters=112, group_segment_fixed_size: 32768\n"
+        res = adp.extract_maca_resource_summary(log)
+        self.assertEqual(res, {"n_regs": 112, "n_spills": 48, "shared_bytes": 32768})
+
+        payload = bytes(range(16))
+        header = json.dumps({
+            "layer.weight": {"dtype": "F8_E4M3", "shape": [4, 4], "data_offsets": [0, 16]}
+        }).encode("utf-8")
+        want_slice = payload[4:6] + payload[8:10]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "w.safetensors"
+            p.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+            n = adp.verify_safetensors_slices(p, [{
+                "key": "layer.weight",
+                "offsets": [1, 0],
+                "shape": [2, 2],
+                "sha256": hashlib.sha256(want_slice).hexdigest(),
+            }])
+            self.assertEqual(n, 1)
+
+    def test_probe_session_resume(self) -> None:
+        state: dict[str, str] = {}
+
+        def good_runner(args: list[str], ctx: dict[str, str]) -> dict[str, str]:
+            if args[0] == "turn1":
+                Path(args[1]).write_text("C600_OK\n", encoding="utf-8")
+                state["tid"] = "00000000-0000-0000-0000-000000000042"
+                state["marker"] = ctx["marker"]
+                return {"thread_id": state["tid"]}
+            return {"thread_id": args[1], "summary": f"closed with {state['marker']}"}
+
+        ok = adp.probe_session_resume(good_runner, marker="EP-abc123")
+        self.assertTrue(ok["passed"], ok)
+
+        def drifted_runner(args: list[str], ctx: dict[str, str]) -> dict[str, str]:
+            if args[0] == "turn1":
+                Path(args[1]).write_text("C600_OK\n", encoding="utf-8")
+                return {"thread_id": "tid-1"}
+            return {"thread_id": "tid-2", "summary": ctx["marker"]}
+
+        bad = adp.probe_session_resume(drifted_runner, marker="EP-abc123")
+        self.assertFalse(bad["passed"])
+
+    def test_check_multi_and_bench_multi_mock_cli(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            artifact = td_path / "cand.so"
+            artifact.write_bytes(b"bin")
+            artifact.with_suffix(".so.resources.json").write_text(
+                json.dumps({"n_regs": 96, "n_spills": 0, "shared_bytes": 16384}), encoding="utf-8"
+            )
+            mock_py = td_path / "mock_bench.py"
+            mock_py.write_text(
+                """import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out = Path(args[args.index("--output") + 1])
+cases = []
+i = args.index("--cases") + 1
+while i < len(args) and not args[i].startswith("--"):
+    cases.append(args[i]); i += 1
+if "--accuracy" in args:
+    rows = [{"case": c, "passed": True, "graph": {"soft_fp8": {"replays": 8, "bitwise_equal": True}}} for c in cases]
+    out.write_text(json.dumps({"passed": True, "rows": rows}))
+else:
+    n_k = 2 if args[0] == "two_kernels" else 1
+    rows = []
+    for c in cases:
+        calls = [{"kernels": [{"duration_us": 100.0}] * n_k} for _ in range(12)]
+        rows.append({"case": c, "kernel_sum": {"soft_fp8": {"calls": calls, "mean_kernel_sum_ms": 0.1}}})
+    out.write_text(json.dumps({"passed": True, "rows": rows}))
+""",
+                encoding="utf-8",
+            )
+            old_cmd = os.environ.get("C600_BENCH_CMD")
+            try:
+                os.environ["C600_BENCH_CMD"] = f"{sys.executable} {mock_py}"
+                self.assertEqual(adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4,2,7"]), 0)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = adp.main(["bench-multi", "--artifact", str(artifact), "--cases", "4,2,7"])
+                self.assertEqual(rc, 0)
+                parsed = json.loads(buf.getvalue())
+                self.assertEqual(parsed["cases"]["4"]["n_regs"], 96)
+                self.assertEqual(len(parsed["cases"]["2"]["samples_us"]), 12)
+
+                buf_s = io.StringIO()
+                with redirect_stdout(buf_s):
+                    rc_s = adp.main(["bench-single", "--artifact", str(artifact), "--case", "4"])
+                self.assertEqual(rc_s, 0)
+                parsed_s = json.loads(buf_s.getvalue())
+                self.assertEqual(parsed_s["n_regs"], 96)
+                self.assertEqual(len(parsed_s["samples_us"]), 12)
+
+                # Reject non-fused 2-kernel calls.
+                os.environ["C600_BENCH_CMD"] = f"{sys.executable} {mock_py} two_kernels"
+                self.assertNotEqual(adp.main(["bench-multi", "--artifact", str(artifact), "--cases", "4"]), 0)
+            finally:
+                if old_cmd is None:
+                    os.environ.pop("C600_BENCH_CMD", None)
+                else:
+                    os.environ["C600_BENCH_CMD"] = old_cmd
+
+
+if __name__ == "__main__":
+    unittest.main()

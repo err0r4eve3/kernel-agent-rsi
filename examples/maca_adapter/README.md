@@ -74,3 +74,8 @@ mxcc -x maca -O3 --offload-arch=xcore1500 examples/maca_adapter/probes/probe_1c_
 ```
 
 Switch `--offload-arch=xcore1500` to `--offload-arch=xcore1000` on C500/C550 nodes.
+
+## 9. C600 `prefill_dense` Tiered Adapter & Responses Template
+
+- `adapter-spec.c600-prefill-dense.json` + `c600_prefill_dense_adapter.py`: pure-stdlib bridge exposing `inspect`, `compile` (with `-Rpass-analysis=kernel-resource-usage` / `cu-bridge -resource-usage` resource summary extraction and secret stripping), `safetensors` TP4-rank-0 slice verification, root-anchor 64-row BF16 drift gate (`relative_l2 <= 0.003`, `cosine >= 0.9999`), and two-turn `probe-session` resume check. Default quick smoke IDs `(4, 2, 7)` cover all three Soft-FP8 routes (`byteperm`, `bring2`, `qkv_native`) before full 21-case ABBA scoring.
+- `provider.responses.template.toml`: redacted LiteLLM `/v1/responses` template with `[shell_environment_policy]` credential exclusions. Replace `<LITELLM_GATEWAY_HOST>` and `<MODEL_ID>` locally only.

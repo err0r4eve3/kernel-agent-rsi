@@ -293,6 +293,9 @@ func (c *captureFrictionOps) Next(context.Context, CampaignNextArgs) (any, error
 func (c *captureFrictionOps) Submit(context.Context, CampaignSubmitArgs) (any, error) {
 	return nil, nil
 }
+func (c *captureFrictionOps) RestoreParent(context.Context, CampaignRestoreArgs) (any, error) {
+	return map[string]any{"ok": true}, nil
+}
 func (c *captureFrictionOps) Sweep(_ context.Context, a CampaignSweepArgs) (any, error) {
 	c.gotSweep = a
 	return map[string]any{"ok": true}, nil

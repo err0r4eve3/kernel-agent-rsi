@@ -173,6 +173,42 @@ class TestAKARSIKit(unittest.TestCase):
             self.assertTrue((stage / "SHA256SUMS").is_file())
             self.assertTrue(tar_path.is_file())
 
+    def test_maca_softfp8_card_isolation_and_c600_helpers(self) -> None:
+        # New C600 anti-strategy card recalls on maca, stays isolated from gfx1100 and sm_80.
+        maca_hits = kit.query_kb(REPO_ROOT / "kb", "raw fp8 lds consumer byte_perm dequant", arch="maca", stage="draft", limit=5)
+        self.assertTrue(any("raw-lds-consumer-dequant-trap" in h["id"] for h in maca_hits), maca_hits)
+        for foreign in ("gfx1100", "sm_80"):
+            other_hits = kit.query_kb(REPO_ROOT / "kb", "raw fp8 lds consumer byte_perm dequant", arch=foreign, stage="draft", limit=5)
+            self.assertFalse(any("raw-lds-consumer-dequant-trap" in h["id"] for h in other_hits), other_hits)
+
+        # Gateway 429 classification: hard quota vs transient rate limit.
+        hard = kit.classify_gateway_429("insufficient_quota: billing_hard_limit_reached", status=429, retry_after="60")
+        self.assertTrue(hard["hard_quota"] and not hard["retryable"])
+        soft = kit.classify_gateway_429("rate limit exceeded", status=429, retry_after="12")
+        self.assertTrue(soft["is_429"] and soft["retryable"] and soft["retry_after_seconds"] == 12)
+
+        # Malformed tool JSON detection + SEARCH/REPLACE text fallback + hotspot excerpt.
+        self.assertTrue(kit.is_malformed_tool_json_error("invalid_function_arguments: not valid JSON"))
+        self.assertFalse(kit.is_malformed_tool_json_error("HTTP 401 unauthorized invalid api key"))
+        prop = kit.parse_text_edit_proposal(
+            "CASE oproj-T1536\nMETHOD k64\nHYPOTHESIS widen K tile\n"
+            "<<<<<<< SEARCH\nTILE_K = 32\n=======\nTILE_K = 64\n>>>>>>> REPLACE\n"
+        )
+        self.assertEqual(prop["method"], "k64")
+        updated = kit.apply_search_replace_edits("x = 1\nTILE_K = 32\n", prop["edits"])
+        self.assertIn("TILE_K = 64", updated)
+        ex = kit.extract_hotspot_excerpts({"bring2": "a\nb\nwhile (K > 0) {\n  step();\n}\n"})
+        self.assertIn("while (K > 0)", ex)
+
+        # Root-anchor BF16 drift and gate-retest wakeup.
+        self.assertTrue(kit.check_root_anchor_bf16_drift([0x3F80, 0x4000], [0x3F80, 0x4000])["passed"])
+        self.assertFalse(kit.check_root_anchor_bf16_drift([0x3F80, 0x4000], [0x4000, 0x4080])["passed"])
+        self.assertTrue(kit.is_eligible_for_gate_retest(
+            {"status": "measured", "speedup": 1.006, "max_slowdown": 0.012, "case_slowdown_limit": 0.008},
+            min_speedup=1.004,
+            case_slowdown_limit=None,
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

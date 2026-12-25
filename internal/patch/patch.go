@@ -16,11 +16,127 @@ type EditOp struct {
 	ExpectCount int    `json:"expect_count,omitempty"` // defaults to 1; fails closed if mismatch
 }
 
+// TextEditProposal is a structured tool-free plain-text edit proposal with optional header metadata
+// (CASE / METHOD / HYPOTHESIS) followed by one or more SEARCH/REPLACE blocks.
+type TextEditProposal struct {
+	TargetCase string   `json:"case,omitempty"`
+	Method     string   `json:"method,omitempty"`
+	Hypothesis string   `json:"hypothesis,omitempty"`
+	Edits      []EditOp `json:"edits"`
+}
+
 var thinkBlockRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
 // StripThinkBlocks removes reasoning traces wrapped in <think>...</think>.
 func StripThinkBlocks(s string) string {
 	return strings.TrimSpace(thinkBlockRe.ReplaceAllString(s, ""))
+}
+
+func stripOuterFence(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) >= 2 && strings.HasPrefix(strings.TrimSpace(lines[0]), "```") && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+		return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
+	}
+	return strings.TrimSpace(s)
+}
+
+func isSearchMarker(trim string) bool {
+	return strings.HasPrefix(trim, "<<<<<<<") && strings.Contains(strings.ToUpper(trim), "SEARCH")
+}
+
+func isReplaceEndMarker(trim string) bool {
+	return strings.HasPrefix(trim, ">>>>>>>") && strings.Contains(strings.ToUpper(trim), "REPLACE")
+}
+
+// ParseTextEditProposal parses optional CASE/METHOD/HYPOTHESIS header lines followed by
+// git-conflict-style SEARCH/REPLACE blocks emitted when tool-call JSON fails.
+// It rejects nested delimiters, unterminated blocks, empty searches, and no-op replacements.
+func ParseTextEditProposal(text string) (TextEditProposal, error) {
+	clean := stripOuterFence(StripThinkBlocks(strings.ReplaceAll(text, "\r\n", "\n")))
+	if clean == "" {
+		return TextEditProposal{}, fmt.Errorf("empty text edit proposal")
+	}
+	lines := strings.Split(clean, "\n")
+	var prop TextEditProposal
+	i := 0
+	for i < len(lines) {
+		trim := strings.TrimSpace(lines[i])
+		if trim == "" {
+			i++
+			continue
+		}
+		if isSearchMarker(trim) {
+			break
+		}
+		switch {
+		case strings.HasPrefix(trim, "CASE "):
+			prop.TargetCase = strings.TrimSpace(strings.TrimPrefix(trim, "CASE "))
+			i++
+		case strings.HasPrefix(trim, "METHOD "):
+			prop.Method = strings.TrimSpace(strings.TrimPrefix(trim, "METHOD "))
+			i++
+		case strings.HasPrefix(trim, "HYPOTHESIS "):
+			prop.Hypothesis = strings.TrimSpace(strings.TrimPrefix(trim, "HYPOTHESIS "))
+			i++
+		default:
+			i++
+		}
+	}
+	inSearch := false
+	inReplace := false
+	var searchBuf, replaceBuf []string
+	for ; i < len(lines); i++ {
+		raw := lines[i]
+		trim := strings.TrimSpace(raw)
+		if !inSearch && !inReplace {
+			if trim == "" {
+				continue
+			}
+			if isSearchMarker(trim) {
+				inSearch = true
+				searchBuf = searchBuf[:0]
+				replaceBuf = replaceBuf[:0]
+				continue
+			}
+			return TextEditProposal{}, fmt.Errorf("unexpected content outside SEARCH/REPLACE block: %q", trim)
+		}
+		if inSearch {
+			if trim == "=======" {
+				inSearch = false
+				inReplace = true
+				continue
+			}
+			if isSearchMarker(trim) || isReplaceEndMarker(trim) {
+				return TextEditProposal{}, fmt.Errorf("nested or malformed SEARCH/REPLACE delimiter: %q", trim)
+			}
+			searchBuf = append(searchBuf, raw)
+			continue
+		}
+		if isReplaceEndMarker(trim) {
+			inReplace = false
+			s := strings.Join(searchBuf, "\n")
+			r := strings.Join(replaceBuf, "\n")
+			if s == "" {
+				return TextEditProposal{}, fmt.Errorf("empty SEARCH block encountered")
+			}
+			if s == r {
+				return TextEditProposal{}, fmt.Errorf("no-op SEARCH/REPLACE block (search equals replace)")
+			}
+			prop.Edits = append(prop.Edits, EditOp{Search: s, Replace: r, ExpectCount: 1})
+			continue
+		}
+		if isSearchMarker(trim) || trim == "=======" {
+			return TextEditProposal{}, fmt.Errorf("nested or malformed SEARCH/REPLACE delimiter: %q", trim)
+		}
+		replaceBuf = append(replaceBuf, raw)
+	}
+	if inSearch || inReplace {
+		return TextEditProposal{}, fmt.Errorf("unterminated SEARCH/REPLACE block")
+	}
+	if len(prop.Edits) == 0 {
+		return TextEditProposal{}, fmt.Errorf("no SEARCH/REPLACE blocks found")
+	}
+	return prop, nil
 }
 
 // ParseSearchReplaceBlocks parses git-conflict-style SEARCH/REPLACE blocks emitted by LLMs.
@@ -34,7 +150,7 @@ func ParseSearchReplaceBlocks(text string) ([]EditOp, error) {
 	var searchBuf, replaceBuf []string
 	for _, raw := range lines {
 		trim := strings.TrimSpace(raw)
-		if !inSearch && !inReplace && strings.HasPrefix(trim, "<<<<<<<") && strings.Contains(strings.ToUpper(trim), "SEARCH") {
+		if !inSearch && !inReplace && isSearchMarker(trim) {
 			inSearch = true
 			searchBuf = searchBuf[:0]
 			replaceBuf = replaceBuf[:0]
@@ -45,7 +161,7 @@ func ParseSearchReplaceBlocks(text string) ([]EditOp, error) {
 			inReplace = true
 			continue
 		}
-		if inReplace && strings.HasPrefix(trim, ">>>>>>>") && strings.Contains(strings.ToUpper(trim), "REPLACE") {
+		if inReplace && isReplaceEndMarker(trim) {
 			inReplace = false
 			s := strings.Join(searchBuf, "\n")
 			r := strings.Join(replaceBuf, "\n")

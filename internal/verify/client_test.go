@@ -205,6 +205,17 @@ func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
 		t.Fatalf("unexpected mxcc CompilerDiagReport: %+v", mrep)
 	}
 
+	macaRes, err := c.ParseCompilerDiag("Function properties for layoutA_gemm_softfp8_kernel: 16 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads\nMTregisters=112, staticMaxWarps=8, group_segment_fixed_size: 32768\n", 4)
+	if err != nil {
+		t.Fatalf("ParseCompilerDiag maca -resource-usage: %v", err)
+	}
+	if !macaRes.HasSpills || macaRes.MaxRegistersPerThread == nil || *macaRes.MaxRegistersPerThread != 112 || len(macaRes.GenericResources) != 2 {
+		t.Fatalf("unexpected maca resource report: %+v", macaRes)
+	}
+	if macaRes.GenericResources[0].Name != "layoutA_gemm_softfp8_kernel" || macaRes.GenericResources[1].SmemBytes != 32768 {
+		t.Fatalf("unexpected maca resource fields: %+v", macaRes.GenericResources)
+	}
+
 	feats := [][]float64{{1, 512}, {1, 8192}, {64, 512}, {64, 8192}}
 	lats := [][]float64{{10, 20}, {12, 30}, {50, 20}, {80, 25}}
 	rrep, err := c.FitRouterReport(feats, lats, 4, 0, "interpolate")

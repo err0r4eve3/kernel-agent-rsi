@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
 
@@ -103,5 +104,47 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	gotBak, _ := os.ReadFile(filepath.Join(ws, "kernel.prev_session.py"))
 	if string(gotCur) != string(championSrc) || string(gotBak) != string(dirtyDraft) {
 		t.Fatalf("syncWorkspaceParent mismatch: cur=%q bak=%q", gotCur, gotBak)
+	}
+}
+
+func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
+	t.Setenv("MACA_VISIBLE_DEVICES", "8")
+	t.Setenv("LITELLM_API_KEY", "dummy-credential-for-unit-test")
+
+	masked := strings.Join(agentGPUIsolationEnv(true), " ")
+	if !strings.Contains(masked, "MACA_VISIBLE_DEVICES=-1") {
+		t.Fatalf("missing MACA_VISIBLE_DEVICES=-1 in agentGPUIsolationEnv: %q", masked)
+	}
+	if len(agentGPUIsolationEnv(false)) != 0 {
+		t.Fatalf("expected empty env when isolateAgentGPU=false")
+	}
+
+	root := t.TempDir()
+	l := &agentLauncher{
+		service:         &search.CampaignService{Root: root, WorkerCmd: []string{"/usr/local/bin/kernel-agent-rsi"}},
+		campaign:        "c600-dense",
+		agent:           "codex",
+		isolateAgentGPU: true,
+	}
+	cmd, err := l.command(filepath.Join(root, "mcp.json"))
+	if err != nil {
+		t.Fatalf("codex l.command: %v", err)
+	}
+	joined := strings.Join(cmd, " ")
+	if !strings.Contains(joined, `mcp_servers.kernel-agent-rsi.env.MACA_VISIBLE_DEVICES="8"`) {
+		t.Fatalf("expected real MACA_VISIBLE_DEVICES forwarded to MCP server config:\n%s", joined)
+	}
+
+	for _, kv := range proc.ChildEnv(false, nil) {
+		if strings.HasPrefix(kv, "LITELLM_API_KEY=") {
+			t.Fatalf("eval child env must strip LITELLM_API_KEY")
+		}
+	}
+
+	if !hasMalformedToolJSONEvent([]byte(`{"type":"error","message":"invalid_function_arguments"}`)) {
+		t.Fatalf("expected malformed tool JSON event detected")
+	}
+	if hasMalformedToolJSONEvent([]byte(`{"type":"turn.completed"}`)) {
+		t.Fatalf("unexpected malformed tool JSON false positive")
 	}
 }

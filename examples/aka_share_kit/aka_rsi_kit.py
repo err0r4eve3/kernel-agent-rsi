@@ -23,7 +23,10 @@ import shutil
 import sys
 import tarfile
 from collections import Counter
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+import struct
+import time
 from typing import Any
 
 # ---------------------------------------------------------------- eval guards
@@ -630,6 +633,179 @@ def export_wiki_dir(kb_dir: Path, out_dir: Path) -> list[Path]:
         dst.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         written.append(dst)
     return written
+
+
+def classify_gateway_429(detail: str, status: int | None = None, retry_after: str | int | None = None) -> dict[str, Any]:
+    """Classify HTTP 429 errors into hard quota exhaustion vs transient rate limit with Retry-After."""
+    msg = str(detail)
+    if status is None:
+        codes = re.findall(r"""\b(?:last status|status(?:[ _]code)?|http(?:/\d+(?:\.\d+)?)?)["' :=]+([45]\d\d)\b""", msg, re.I)
+        if codes:
+            status = int(codes[-1])
+        elif re.search(r"\b429\s+too many requests\b|\b(?:rate_limit_exceeded|insufficient_quota)\b", msg, re.I):
+            status = 429
+    if status != 429:
+        return {"is_429": False, "hard_quota": False, "retryable": False, "retry_after_seconds": None}
+    if retry_after is None:
+        m = re.search(r"""retry-after["'\s:=]+(\d+\b|[A-Za-z]{3},\s*\d{1,2}\s+\w+\s+\d{4}\s+[\d:]+\s+GMT)""", msg, re.I)
+        if m:
+            retry_after = m.group(1)
+    wait_s: int | None = None
+    if retry_after is not None:
+        val = str(retry_after).strip()
+        if re.fullmatch(r"\d+", val):
+            wait_s = int(val)
+        else:
+            try:
+                dt = parsedate_to_datetime(val)
+                if dt.tzinfo is not None:
+                    wait_s = max(0, math.ceil(dt.timestamp() - time.time()))
+            except (TypeError, ValueError, OverflowError, OSError):
+                wait_s = None
+    hard_quota = bool(re.search(
+        r"insufficient[_ ]quota|billing_hard_limit_reached|budget[_ ]?(?:has been )?exceeded|"
+        r"(?:insufficient|out of) (?:credits|balance)|exceeded your current quota.{0,80}billing",
+        msg,
+        re.I,
+    ))
+    return {"is_429": True, "hard_quota": hard_quota, "retryable": not hard_quota, "retry_after_seconds": wait_s}
+
+
+def is_malformed_tool_json_error(detail: str) -> bool:
+    """Detect LiteLLM/gateway rejections of malformed JSON in function/tool arguments."""
+    s = str(detail).lower()
+    if re.search(r"unauthorized|forbidden|invalid api key|token_not_found_in_db|(?:http|status code)\s*[: ]\s*40[13]\b", s):
+        return False
+    if "invalid_function_arguments" in s or re.search(r"(?:function[._ ]arguments|tool(?: call)? arguments).{0,100}(?:valid json|json pars)", s):
+        return True
+    return "unexpected content after document" in s and any(w in s for w in ("function.arguments", "tool call", "function call", "tool arguments"))
+
+
+def parse_text_edit_proposal(text: str) -> dict[str, Any]:
+    """Parse optional CASE/METHOD/HYPOTHESIS headers plus SEARCH/REPLACE blocks."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(text).replace("\r\n", "\n"), flags=re.S).strip()
+    fence = re.fullmatch(r"```[A-Za-z0-9_-]*\n(.*)\n```", cleaned, flags=re.S)
+    if fence:
+        cleaned = fence.group(1).strip()
+    lines = cleaned.split("\n") if cleaned else []
+    proposal: dict[str, Any] = {}
+    i = 0
+    while i < len(lines):
+        t = lines[i].strip()
+        if not t:
+            i += 1
+            continue
+        if t.startswith("<<<<<<<") and "SEARCH" in t.upper():
+            break
+        if t.startswith("CASE "):
+            proposal["case"] = t[5:].strip()
+        elif t.startswith("METHOD "):
+            proposal["method"] = t[7:].strip()
+        elif t.startswith("HYPOTHESIS "):
+            proposal["hypothesis"] = t[11:].strip()
+        i += 1
+    edits: list[dict[str, str]] = []
+    while i < len(lines):
+        if not lines[i].strip():
+            i += 1
+            continue
+        if lines[i].strip() != "<<<<<<< SEARCH":
+            raise ValueError("unexpected content outside SEARCH/REPLACE block")
+        mid = lines.index("=======", i + 1)
+        end = lines.index(">>>>>>> REPLACE", mid + 1)
+        body = lines[i + 1 : mid] + lines[mid + 1 : end]
+        if any(ln in ("<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE") for ln in body):
+            raise ValueError("nested SEARCH/REPLACE delimiter")
+        old = "\n".join(lines[i + 1 : mid])
+        new = "\n".join(lines[mid + 1 : end])
+        if not old or old == new:
+            raise ValueError("empty or no-op SEARCH/REPLACE block")
+        edits.append({"old": old, "new": new})
+        i = end + 1
+    if not edits:
+        raise ValueError("no SEARCH/REPLACE blocks found")
+    proposal["edits"] = edits
+    return proposal
+
+
+def apply_search_replace_edits(source: str, edits: list[dict[str, str]]) -> str:
+    """Apply exact unique SEARCH/REPLACE edits sequentially."""
+    out = source
+    for idx, edit in enumerate(edits):
+        old, new = edit["old"], edit["new"]
+        if not old or out.count(old) != 1:
+            raise ValueError(f"edit[{idx}] old text must match exactly once")
+        out = out.replace(old, new, 1)
+    return out
+
+
+def extract_hotspot_excerpts(sources_by_role: dict[str, str], reads: list[dict[str, Any]] | None = None, max_chars: int = 12000) -> str:
+    """Extract compact hotspot windows centered on recent reads or K-loop/kernel landmarks."""
+    parts: list[str] = []
+    used = 0
+    for role, text in sources_by_role.items():
+        lines = text.splitlines()
+        start = 1
+        count = 56
+        if reads:
+            recent = next((r for r in reversed(reads) if r.get("role") == role and int(r.get("start", 1)) <= len(lines)), None)
+            if recent:
+                start = max(1, int(recent["start"]))
+                count = min(100, int(recent.get("count", 56)))
+            else:
+                hot = next((n for n, ln in enumerate(lines, 1) if re.search(r"while\s*\(\s*K|for\s*\(\s*int\s+chunk", ln)), 1)
+                start = max(1, hot - 10)
+        else:
+            hot = next((n for n, ln in enumerate(lines, 1) if re.search(r"while\s*\(\s*K|for\s*\(\s*int\s+chunk", ln)), 1)
+            start = max(1, hot - 10)
+        chunk = "\n".join(lines[start - 1 : start - 1 + count])
+        if used + len(chunk) > max_chars:
+            chunk = chunk[: max(0, max_chars - used)]
+        if chunk:
+            parts.append(f"{role} | lines {start}..{start + chunk.count(chr(10))}\n{chunk}")
+            used += len(chunk)
+        if used >= max_chars:
+            break
+    return "\n\n".join(parts)
+
+
+def check_root_anchor_bf16_drift(
+    root_bf16_u16: list[int],
+    cand_bf16_u16: list[int],
+    max_relative_l2: float = 0.003,
+    min_cosine: float = 0.9999,
+) -> dict[str, Any]:
+    """Verify sampled BF16 uint16 outputs stay within drift limits against the original root baseline."""
+    if len(root_bf16_u16) != len(cand_bf16_u16) or not root_bf16_u16:
+        raise ValueError("sampled BF16 anchor length mismatch")
+    a = [struct.unpack("<f", struct.pack("<I", (v & 0xFFFF) << 16))[0] for v in root_bf16_u16]
+    b = [struct.unpack("<f", struct.pack("<I", (v & 0xFFFF) << 16))[0] for v in cand_bf16_u16]
+    if not all(math.isfinite(x) for x in a) or not all(math.isfinite(x) for x in b):
+        return {"relative_l2": 1.0, "cosine": 0.0, "passed": False}
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        rel, cos = (0.0, 1.0) if a == b else (1.0, 0.0)
+    else:
+        rel = math.sqrt(sum((y - x) * (y - x) for x, y in zip(a, b))) / na
+        cos = sum(x * y for x, y in zip(a, b)) / (na * nb)
+    return {"relative_l2": rel, "cosine": cos, "passed": rel <= max_relative_l2 and cos >= min_cosine}
+
+
+def is_eligible_for_gate_retest(
+    trial: dict[str, Any],
+    min_speedup: float = 1.004,
+    case_slowdown_limit: float | None = None,
+) -> bool:
+    """Return True when relaxing the per-case slowdown cap flips a previously rejected trial to keep."""
+    if trial.get("status") != "measured" or "speedup" not in trial or "max_slowdown" not in trial:
+        return False
+
+    def _keep(limit: float | None) -> bool:
+        return float(trial["speedup"]) >= min_speedup and (limit is None or float(trial["max_slowdown"]) <= limit + 1e-12)
+
+    prev_limit = trial.get("case_slowdown_limit", 0.008)
+    return _keep(case_slowdown_limit) and not _keep(prev_limit)
 
 
 def build_share_bundle(repo_root: Path, out_dir: Path) -> tuple[Path, Path]:

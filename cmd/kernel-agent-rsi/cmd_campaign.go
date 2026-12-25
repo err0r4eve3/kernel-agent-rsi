@@ -223,7 +223,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch")
+		return errors.New("usage: campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -372,6 +372,14 @@ func cmdCampaign(args []string) error {
 				}
 			}
 			return out, nil
+		}
+	case "restore-parent":
+		var a tools.CampaignRestoreArgs
+		fs.StringVar(&a.Path, "path", "", "working kernel file to overwrite atomically")
+		fs.StringVar(&a.Parent, "parent", "best", "best, root, or an archived candidate ID")
+		call = func(s *search.CampaignService) (any, error) {
+			a.Campaign = *id
+			return s.RestoreParent(ctx, a)
 		}
 	case "result":
 		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 90, "how long to wait for the result")}

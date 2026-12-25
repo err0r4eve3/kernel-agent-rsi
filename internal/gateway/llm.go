@@ -211,19 +211,20 @@ func (u *LLMUsage) add(o LLMUsage) {
 
 // ChatRequest is the unified L2 request sent to any logical role.
 type ChatRequest struct {
-	Role               string           `json:"role"`
-	Messages           []Message        `json:"messages"`
-	Tools              []map[string]any `json:"tools,omitempty"`
-	ToolChoice         any              `json:"tool_choice,omitempty"`
-	MaxTokens          int              `json:"max_tokens,omitempty"`
-	FallbackMaxTokens  int              `json:"fallback_max_tokens,omitempty"`
-	Temperature        *float64         `json:"temperature,omitempty"`
-	ThinkingOverride   ThinkingMode     `json:"thinking_override,omitempty"`
-	ResponseFormatJSON *bool            `json:"response_format_json,omitempty"`
-	ResponseSchema     map[string]any   `json:"response_schema,omitempty"`
-	GuidedJSON         *bool            `json:"guided_json,omitempty"`
-	StructuralTag      map[string]any   `json:"structural_tag,omitempty"` // optional vLLM XGrammar tool-mask tag
-	Stream             *bool            `json:"stream,omitempty"`
+	Role                   string           `json:"role"`
+	Messages               []Message        `json:"messages"`
+	Tools                  []map[string]any `json:"tools,omitempty"`
+	ToolChoice             any              `json:"tool_choice,omitempty"`
+	MaxTokens              int              `json:"max_tokens,omitempty"`
+	FallbackMaxTokens      int              `json:"fallback_max_tokens,omitempty"`
+	Temperature            *float64         `json:"temperature,omitempty"`
+	ThinkingOverride       ThinkingMode     `json:"thinking_override,omitempty"`
+	ResponseFormatJSON     *bool            `json:"response_format_json,omitempty"`
+	ResponseSchema         map[string]any   `json:"response_schema,omitempty"`
+	GuidedJSON             *bool            `json:"guided_json,omitempty"`
+	StructuralTag          map[string]any   `json:"structural_tag,omitempty"` // optional vLLM XGrammar tool-mask tag
+	Stream                 *bool            `json:"stream,omitempty"`
+	ToolFreeFallbackSource string           `json:"tool_free_fallback_source,omitempty"` // enables single tool-free SEARCH/REPLACE repair on malformed tool JSON
 }
 
 // ChatResponse is the normalized L2 response with watchdog and stripping telemetry.
@@ -245,6 +246,10 @@ type ChatResponse struct {
 	RetriedWithoutThinking bool         `json:"retried_without_thinking,omitempty"`
 	LengthTruncations      int          `json:"length_truncations,omitempty"`
 	UsedFallback           bool         `json:"used_fallback,omitempty"`
+	ToolJSONRepaired       bool         `json:"tool_json_repaired,omitempty"`
+	RepairedSource         string       `json:"repaired_source,omitempty"`
+	RepairedMethod         string       `json:"repaired_method,omitempty"`
+	RepairedHypothesis     string       `json:"repaired_hypothesis,omitempty"`
 }
 
 // CallTelemetry is a redacted summary of one completed gateway call.
@@ -435,6 +440,16 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 	}
 	resp, err := c.executeOnceWithStrip(ctx, profile, req, mode)
 	if err != nil {
+		if len(req.Tools) > 0 && req.ToolFreeFallbackSource != "" {
+			var ce *callError
+			status := 0
+			if errors.As(err, &ce) && ce.malformedToolArgs {
+				status = ce.status
+			}
+			if (ce != nil && ce.malformedToolArgs) || isMalformedToolArgsError(status, err.Error()) {
+				return c.repairMalformedToolCall(ctx, profile, req, mode, resp)
+			}
+		}
 		return resp, err
 	}
 	if resp.FinishReason == "length" {
@@ -804,6 +819,18 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 		spent.add(resp.Usage)
 		failed := ChatResponse{Role: profile.Name, Model: profile.Model, ThinkingMode: mode, Usage: spent}
 		if status == http.StatusBadRequest {
+			if len(req.Tools) > 0 && req.ToolFreeFallbackSource != "" && isMalformedToolArgsError(status, errBody) {
+				c.recordTelemetry(CallTelemetry{
+					Role:           profile.Name,
+					Model:          profile.Model,
+					ThinkingMode:   mode,
+					Status:         status,
+					StrippedParams: stripped,
+					Usage:          spent,
+					Error:          callErr.Error(),
+				})
+				return failed, callErr
+			}
 			badParam := detectRejectedParam(errBody, payload)
 			if badParam != "" {
 				c.Caps.MarkUnsupported(profile.BaseURL, profile.Model, badParam)
@@ -849,10 +876,13 @@ const maxRetryWait = 120 * time.Second
 
 // callError is a failed attempt together with whether and when it may be retried.
 type callError struct {
-	err           error
-	retryable     bool
-	retryAfter    time.Duration
-	hasRetryAfter bool
+	err               error
+	status            int
+	retryable         bool
+	hardQuota         bool
+	malformedToolArgs bool
+	retryAfter        time.Duration
+	hasRetryAfter     bool
 }
 
 func (e *callError) Error() string { return e.err.Error() }
@@ -1055,11 +1085,20 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 	if hresp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(hresp.Body, 4096))
 		errText := strings.TrimSpace(string(rawErr))
-		ce := &callError{
-			err:       fmt.Errorf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText, 240)),
-			retryable: retryableStatus(hresp.StatusCode),
+		hardQuota := isHardQuotaExhausted(hresp.StatusCode, errText)
+		retryable := retryableStatus(hresp.StatusCode) && !hardQuota
+		msg := fmt.Sprintf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText, 240))
+		if hardQuota {
+			msg = fmt.Sprintf("LLM gateway HTTP %d (hard_quota_exhausted): %s", hresp.StatusCode, clipErr(errText, 240))
 		}
-		if hresp.StatusCode == http.StatusTooManyRequests || hresp.StatusCode == http.StatusServiceUnavailable {
+		ce := &callError{
+			err:               errors.New(msg),
+			status:            hresp.StatusCode,
+			retryable:         retryable,
+			hardQuota:         hardQuota,
+			malformedToolArgs: isMalformedToolArgsError(hresp.StatusCode, errText),
+		}
+		if retryable && (hresp.StatusCode == http.StatusTooManyRequests || hresp.StatusCode == http.StatusServiceUnavailable) {
 			ce.retryAfter, ce.hasRetryAfter = parseRetryAfter(hresp.Header.Get("Retry-After"))
 		}
 		return ChatResponse{}, hresp.StatusCode, errText, ce

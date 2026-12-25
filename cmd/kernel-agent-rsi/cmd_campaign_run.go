@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
@@ -25,14 +26,15 @@ const mcpServerName = "kernel-agent-rsi"
 
 // agentLauncher runs a coding agent again and again on one campaign until the budget is used up.
 type agentLauncher struct {
-	service    *search.CampaignService
-	campaign   string
-	workspace  string
-	harnessDir string
-	agent      string   // codex, claude or custom
-	model      string   // optional
-	allowShell bool     // keep Bash/Glob/Grep built-in tools enabled on claude (default false for slim context)
-	extra      []string // custom: the whole command. codex and claude: arguments added before the prompt
+	service         *search.CampaignService
+	campaign        string
+	workspace       string
+	harnessDir      string
+	agent           string   // codex, claude or custom
+	model           string   // optional
+	allowShell      bool     // keep Bash/Glob/Grep built-in tools enabled on claude (default false for slim context)
+	isolateAgentGPU bool     // mask *_VISIBLE_DEVICES=-1 on agent process while passing real GPU env to MCP
+	extra           []string // custom: the whole command. codex and claude: arguments added before the prompt
 
 	sessionLimit      time.Duration
 	retryDelay        time.Duration
@@ -195,6 +197,50 @@ func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) 
 	return map[string]string{"decision": "block", "reason": reason}, nil
 }
 
+var gpuVisibleEnvKeys = []string{
+	"CUDA_VISIBLE_DEVICES",
+	"MACA_VISIBLE_DEVICES",
+	"HIP_VISIBLE_DEVICES",
+	"ROCR_VISIBLE_DEVICES",
+}
+
+func hostGPUEnv() map[string]string {
+	out := make(map[string]string)
+	for _, k := range gpuVisibleEnvKeys {
+		if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func agentGPUIsolationEnv(isolate bool) []string {
+	if !isolate {
+		return nil
+	}
+	// Only mask GPU visibility variables that are explicitly exported on the host and
+	// forwarded into the MCP server config, so claude/custom MCP children on default
+	// all-GPU hosts never accidentally inherit *-VISIBLE_DEVICES=-1.
+	host := hostGPUEnv()
+	if len(host) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(host))
+	for _, k := range gpuVisibleEnvKeys {
+		if _, ok := host[k]; ok {
+			out = append(out, k+"=-1")
+		}
+	}
+	return out
+}
+
+func hasMalformedToolJSONEvent(stdout []byte) bool {
+	low := strings.ToLower(string(stdout))
+	return strings.Contains(low, "invalid_function_arguments") ||
+		(strings.Contains(low, "function.arguments") && strings.Contains(low, "json")) ||
+		(strings.Contains(low, "tool arguments") && strings.Contains(low, "json"))
+}
+
 // command builds one agent session. mcpConfig is a file in the common mcpServers format.
 func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 	switch l.agent {
@@ -220,6 +266,13 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			"-c", prefix + "env_vars=[" + strings.Join(names, ",") + "]",
 			"-c", prefix + "tool_timeout_sec=120",
 			"-c", prefix + `default_tools_approval_mode="approve"`}
+		if l.isolateAgentGPU {
+			for _, k := range gpuVisibleEnvKeys {
+				if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+					cmd = append(cmd, "-c", prefix+"env."+k+"="+q(v))
+				}
+			}
+		}
 		if l.model != "" {
 			cmd = append(cmd, "-m", l.model)
 		}
@@ -286,8 +339,14 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		return fmt.Errorf("another launcher already runs campaign %s: %w", l.campaign, err)
 	}
 	mcpConfig := filepath.Join(dir, "mcp.json")
+	mcpEntry := map[string]any{"command": l.service.WorkerCmd[0], "args": l.mcpArgs()}
+	if l.isolateAgentGPU {
+		if gpuEnv := hostGPUEnv(); len(gpuEnv) > 0 {
+			mcpEntry["env"] = gpuEnv
+		}
+	}
 	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{
-		mcpServerName: map[string]any{"command": l.service.WorkerCmd[0], "args": l.mcpArgs()},
+		mcpServerName: mcpEntry,
 	}}, "", "  ")
 	if err != nil {
 		return err
@@ -382,11 +441,26 @@ func (l *agentLauncher) session(ctx context.Context, command []string, limit tim
 	defer log.Close()
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
-		Env:            l.sessionEnv(),
+		Env:            append(l.sessionEnv(), agentGPUIsolationEnv(l.isolateAgentGPU)...),
 		InheritSecrets: true, // the agent logs in to its own model
 		GuardOrphans:   true, Tee: log,
 	})
 	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, reportedUsage(res.Stdout)
+	if hasMalformedToolJSONEvent(res.Stdout) && l.service != nil && l.campaign != "" {
+		if db, derr := store.Open(filepath.Join(l.service.Root, "campaigns.db")); derr == nil {
+			_, _, _ = db.RecordFriction(ctx, store.Friction{
+				CampaignID: l.campaign,
+				Source:     store.FrictionEngine,
+				Kind:       "tool-error",
+				PatternKey: "gateway.malformed_tool_json",
+				Signature:  "gateway:malformed_tool_json",
+				Tool:       "agent_launcher",
+				Text:       "Gateway rejected malformed JSON in tool call arguments during agent session.",
+				Evidence:   rec.Log,
+			})
+			_ = db.Close()
+		}
+	}
 	if err != nil {
 		rec.Error = err.Error()
 	}
@@ -475,6 +549,7 @@ func cmdCampaignRun(args []string) error {
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
 	fs.StringVar(&l.harnessDir, "harness-dir", "", "live harness surface directory (default: <root>/rsi/live_harness)")
 	fs.BoolVar(&l.allowShell, "allow-shell", false, "keep Bash/Glob/Grep tools enabled in claude sessions (default false for slim context)")
+	fs.BoolVar(&l.isolateAgentGPU, "isolate-agent-gpu", true, "mask *_VISIBLE_DEVICES=-1 in the agent process while forwarding real GPU visibility to the MCP evaluation server")
 	fs.DurationVar(&l.sessionLimit, "session-timeout", 2*time.Hour, "longest single agent session")
 	fs.DurationVar(&l.retryDelay, "retry-delay", 30*time.Second, "pause after a session without a submission; grows with each one")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")

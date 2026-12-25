@@ -377,6 +377,8 @@ write_codex_toml() {
   cat >> "$tmp_cfg" <<EOF
 # Prefix-cache tip: set top-level model_auto_compact_token_limit = 160000 (with model_context_window >= 200000)
 # so 6-8 submission campaigns never suffer a mid-run compaction KV-cache cliff.
+# Security tip: set top-level [shell_environment_policy] exclude = ["*KEY*", "*TOKEN*", "*PASSWORD*", "*SECRET*"]
+# so agent shell commands never inherit API credentials.
 [mcp_servers.kernel-agent-rsi]
 command = "$(toml_escape "$SERVER_BIN")"
 args = [$(quoted_args "$@")]

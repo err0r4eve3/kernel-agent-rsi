@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.softfp8.raw-lds-consumer-dequant-trap",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda"],
+    "operators": ["gemm", "linear"],
+    "dtypes": ["fp8", "bf16"],
+    "regimes": ["prefill"]
+  },
+  "when_conditions": {
+    "when_narrow": "Storing packed raw E4M3 FP8 weights in LDS/WSM and running register-side byte_perm + scale dequantization inside the consumer MMA inner loop of a multi-wave Wave64 Soft-FP8 GEMM",
+    "when_broad": "Compute-bound Soft-FP8 prefill linear layers on MACA C600 Wave64 where multiple consumer wavefronts reuse the same weight tile from shared memory"
+  },
+  "index_summary": "Avoid keeping raw FP8 weights in LDS/WSM and dequantizing inside consumer MMA loops on MACA C600 Wave64; dequantize cooperatively before shared-memory write or verify MTregisters and spill counts.",
+  "payload": {
+    "failure_category": "register_pressure_and_alu_amplification",
+    "symptom_or_when_to_use": "Lower throughput, elevated MTregisters, register spill warnings, or ALU issue stalls after moving FP8-to-BF16 unpacking from the shared-memory producer stage into the MMA consumer inner loop.",
+    "mechanism": "When multiple Wave64 consumer wavefronts reuse the same shared-memory weight tile in a tiled Soft-FP8 GEMM, deferring __builtin_mxc_byte_perm unpacking and block-scale multiplication to the consumer register path multiplies dequantization ALU work by the wave reuse factor and keeps packed bytes plus expanded BF16 fragments live across K-stages, inflating MTregisters and triggering register spills or issue stalls.",
+    "procedure_or_alternative": "Perform cooperative producer-side FP8-to-BF16 conversion once per tile before storing into LDS/WSM (dequant_before_shared), or test branchless 2-instruction signed-shift unpacking in an offline micro-benchmark. Always audit MTregisters, staticMaxWarps, group_segment_fixed_size, and spill bytes via mxcc -Rpass-analysis=kernel-resource-usage or cu-bridge -resource-usage.",
+    "memory_and_do_no_harm_contract": "Check compiler resource usage and full numerical accuracy (row-wise relative L2 and cosine) plus multi-call fused kernel traces before accepting changes; never apply to memory-bound decode shapes without paired measurement."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-toolchain-and-arch-tuning.md"
+  }
+}

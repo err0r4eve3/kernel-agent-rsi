@@ -1181,6 +1181,11 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		}
 	}
 	if s.Terminal() {
+		verdict := resultVerdict(s)
+		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "PROMOTED" && verdict != "GAIN") {
+			restoreHint := "Draft preserved in place for quick refinement; to pivot directions from a clean parent, call campaign_restore_parent(path=<file>, parent=\"best\")."
+			out.hints = tools.ClampHints(append(out.hints, restoreHint))
+		}
 		if ask := o.observeSubmission(ctx, s); ask != "" {
 			out.hints = tools.ClampHints(append([]string{ask}, out.hints...))
 		}
@@ -1588,9 +1593,32 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		return *stuckRep, nil
 	}
 	mergedRefs := mergeSessionAttributionRefs(o.Dir, a.EvidenceRefs)
+	gateSig := activeGateSignature(o)
+	if !strings.Contains(gateSig, ":guardrail:") {
+		// Keep legacy dedup key format when using default non-guardrail gate unless explicitly re-testing.
+		subs, serr := o.DB.ListSubmissions(ctx, o.ID, "")
+		if serr == nil {
+			candBytes, rerr := os.ReadFile(a.Path)
+			if rerr == nil {
+				candSHA := hashContent(string(candBytes))
+				curFloor := activeFloorPct(o)
+				needsWake := false
+				for _, prev := range subs {
+					if prev.SourceSHA256 == candSHA && prev.Purpose == a.Purpose && eligibleForGateRetest(prev, gateSig, curFloor) {
+						needsWake = true
+						break
+					}
+				}
+				if !needsWake {
+					gateSig = ""
+				}
+			}
+		}
+	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
-		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs, Cases: a.Cases, QuotaExempt: internalQuotaExempt,
+		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs, Cases: a.Cases,
+		QuotaExempt: internalQuotaExempt, GateSignature: gateSig,
 	})
 	if strings.TrimSpace(a.Friction) != "" {
 		// A refused submission has no ID, but its report still counts.
@@ -1691,6 +1719,78 @@ func (s *CampaignService) wait(seconds *int) time.Duration {
 		return limit
 	}
 	return min(limit, time.Duration(max(0, *seconds))*time.Second)
+}
+
+// RestoreParent atomically overwrites a working kernel file with the baseline ("root"),
+// current best/recommended parent ("best" or ""), or a specific archived candidate ID (0 quota).
+func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRestoreArgs) (any, error) {
+	if strings.TrimSpace(a.Path) == "" {
+		return nil, errors.New("path is required")
+	}
+	if info, err := os.Lstat(a.Path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to overwrite symlink %q", a.Path)
+	}
+	o, closeDB, err := s.open(ctx, a.Campaign)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDB()
+	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {
+		return nil, fmt.Errorf("the target file must be a %q file like the baseline, not %q", want, got)
+	}
+	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
+	}
+	target := strings.TrimSpace(a.Parent)
+	if target == "" || strings.EqualFold(target, "best") {
+		if arch != nil {
+			if best := arch.Best(); best != nil && best.ID != "" {
+				target = best.ID
+			} else {
+				target = "root"
+			}
+		} else {
+			target = "root"
+		}
+	}
+	parentID, parentPath, err := findParent(arch, o.baseline, target)
+	if err != nil {
+		return nil, err
+	}
+	src, err := os.ReadFile(parentPath)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(a.Path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".karsi-restore-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(src); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := os.Rename(tmpName, a.Path); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	return map[string]any{
+		"campaign":        o.ID,
+		"path":            a.Path,
+		"restored_parent": parentID,
+		"source_sha256":   hashContent(string(src)),
+		"bytes":           len(src),
+	}, nil
 }
 
 // Result reads a submission, by default the latest one.

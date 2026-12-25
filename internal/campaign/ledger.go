@@ -203,15 +203,16 @@ func (l *Ledger) VerifySealed(ctx context.Context, sources ...store.Submission) 
 
 // SubmitRequest is one piece of work for the campaign.
 type SubmitRequest struct {
-	Path         string
-	Purpose      string
-	ParentID     string
-	ParentSHA    string
-	Family       string
-	Hypothesis   string
-	EvidenceRefs []string
-	Cases        []int
-	QuotaExempt  bool
+	Path          string
+	Purpose       string
+	ParentID      string
+	ParentSHA     string
+	Family        string
+	Hypothesis    string
+	EvidenceRefs  []string
+	Cases         []int
+	QuotaExempt   bool
+	GateSignature string // optional acceptance-gate signature so relaxed gates can retest prior hashes
 }
 
 // Submit copies the source, charges the budget, queues the work and makes sure a worker runs. Work that
@@ -241,8 +242,12 @@ func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submissio
 	if err != nil {
 		return s, false, err
 	}
+	dedupParts := []string{r.Purpose, sha, r.ParentSHA, string(cj)}
+	if r.GateSignature != "" {
+		dedupParts = append(dedupParts, "gate="+r.GateSignature)
+	}
 	s, created, err = l.DB.ReserveSubmission(ctx, store.Submission{
-		CampaignID: l.ID, DedupKey: strings.Join([]string{r.Purpose, sha, r.ParentSHA, string(cj)}, "|"),
+		CampaignID: l.ID, DedupKey: strings.Join(dedupParts, "|"),
 		Purpose: r.Purpose, ParentID: r.ParentID, ParentSHA256: r.ParentSHA, SourceSHA256: sha, SourceExt: ext,
 		Family: r.Family, Hypothesis: r.Hypothesis, EvidenceRefs: r.EvidenceRefs, CasesJSON: string(cj), QuotaExempt: r.QuotaExempt,
 	})

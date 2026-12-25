@@ -1,5 +1,5 @@
 {
-  "compile_cmd": ["mxcc", "-O3", "-x", "maca", "--offload-arch=xcore1500", "{source}", "-o", "{artifact}"],
+  "compile_cmd": ["mxcc", "-O3", "-x", "maca", "--offload-arch=xcore1500", "-Rpass-analysis=kernel-resource-usage", "{source}", "-o", "{artifact}"],
   "reference_cmd": ["./build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
   "reference_multi_cmd": ["./build/reference_runner", "--cases", "{cases}", "--mode", "{mode}", "--seed", "{seed}", "--ref-dir", "{ref_dir}"],
   "inspect_workloads_cmd": ["./build/reference_runner", "--inspect-cases", "{cases}"],

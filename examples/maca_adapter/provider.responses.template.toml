@@ -1,0 +1,19 @@
+# Template for MetaX / LiteLLM Responses API gateways.
+# Replace <LITELLM_GATEWAY_HOST> and <MODEL_ID> locally; never commit real endpoints or keys.
+model = "<MODEL_ID>"
+model_provider = "litellm_responses"
+approval_policy = "never"
+sandbox_mode = "workspace-write"
+web_search = "disabled"
+
+[model_providers.litellm_responses]
+name = "LiteLLM Responses Gateway"
+base_url = "https://<LITELLM_GATEWAY_HOST>/v1"
+env_key = "LITELLM_API_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[shell_environment_policy]
+inherit = "core"
+exclude = ["*KEY*", "*TOKEN*", "*PASSWORD*", "*SECRET*"]

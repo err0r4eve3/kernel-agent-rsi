@@ -95,6 +95,9 @@ type okCampaigns struct{}
 func (okCampaigns) Start(context.Context, tools.CampaignStartArgs) (any, error)   { return "ok", nil }
 func (okCampaigns) Next(context.Context, tools.CampaignNextArgs) (any, error)     { return "ok", nil }
 func (okCampaigns) Submit(context.Context, tools.CampaignSubmitArgs) (any, error) { return "ok", nil }
+func (okCampaigns) RestoreParent(context.Context, tools.CampaignRestoreArgs) (any, error) {
+	return "ok", nil
+}
 func (okCampaigns) Sweep(context.Context, tools.CampaignSweepArgs) (any, error)   { return "ok", nil }
 func (okCampaigns) Result(context.Context, tools.CampaignResultArgs) (any, error) { return "ok", nil }
 func (okCampaigns) Finish(context.Context, tools.CampaignFinishArgs) (any, error) { return "ok", nil }

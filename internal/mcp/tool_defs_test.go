@@ -115,7 +115,7 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 	for _, c := range []struct {
 		s    *Server
 		want int
-	}{{all, 7 + len(callableTools(t))}, {&focused, 7 + len(focusedTools)}, {&launched, 5 + len(focusedTools)}} {
+	}{{all, 8 + len(callableTools(t))}, {&focused, 8 + len(focusedTools)}, {&launched, 6 + len(focusedTools)}} {
 		listed := names(c.s)
 		if len(listed) != c.want {
 			t.Errorf("listed %d tools, want %d: %v", len(listed), c.want, listed)
@@ -137,24 +137,25 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 	all := newRootedServer(t, t.TempDir())
 	wantReadOnly := map[string]bool{
-		"campaign_next":        true,
-		"campaign_result":      true,
-		"campaign_start":       false,
-		"campaign_submit":      false,
-		"campaign_friction":    false,
-		"campaign_sweep":       false,
-		"campaign_finish":      false,
-		"read_hashlines":       true,
-		"lint_and_check_patch": true,
-		"kb_search":            true,
-		"kb_get":               true,
-		"hw_get":               true,
-		"diag_resource_diff":   true,
-		"diag_ptxas":           true,
-		"diag_ir":              true,
-		"hw_record":            false,
-		"episode_append":       false,
-		"apply_patch":          false,
+		"campaign_next":           true,
+		"campaign_result":         true,
+		"campaign_start":          false,
+		"campaign_submit":         false,
+		"campaign_restore_parent": false,
+		"campaign_friction":       false,
+		"campaign_sweep":          false,
+		"campaign_finish":         false,
+		"read_hashlines":          true,
+		"lint_and_check_patch":    true,
+		"kb_search":               true,
+		"kb_get":                  true,
+		"hw_get":                  true,
+		"diag_resource_diff":      true,
+		"diag_ptxas":              true,
+		"diag_ir":                 true,
+		"hw_record":               false,
+		"episode_append":          false,
+		"apply_patch":             false,
 	}
 	for _, d := range all.toolDefs() {
 		name := d["name"].(string)

@@ -681,6 +681,9 @@ func cmdRSIDistill(ctx context.Context, args []string) error {
 			if cerr != nil {
 				return "", cerr
 			}
+			if resp.ToolJSONRepaired && strings.TrimSpace(resp.RepairedSource) != "" {
+				return resp.RepairedSource, nil
+			}
 			if strings.TrimSpace(resp.Content) == "" {
 				return "", fmt.Errorf("distiller returned empty content")
 			}

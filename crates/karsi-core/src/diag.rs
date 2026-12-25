@@ -338,18 +338,23 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
 
     let re_diag =
         Regex::new(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$").unwrap();
+    let re_fn_props =
+        Regex::new(r"(?i)function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?").unwrap();
     let re_fn_hdr =
         Regex::new(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?")
             .unwrap();
-    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr[s]?|mtreg[s]?|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
     let re_mt_short = Regex::new(r"\b(\d+)\s+MT\b").unwrap();
-    let re_sgpr = Regex::new(r"(?i)\b(?:sgpr[s]?|streg[s]?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_sgpr = Regex::new(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b").unwrap();
     let re_st_short = Regex::new(r"\b(\d+)\s+ST\b").unwrap();
     let re_agpr = Regex::new(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
     let re_lds = Regex::new(
-        r"(?i)\b(?:lds|smem|wsm|bsm|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b",
+        r"(?i)\b(?:lds|smem|wsm|bsm|group_segment_fixed_size|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b",
     )
     .unwrap();
+    let re_spill_stores = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
+    let re_spill_loads = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
+    let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
     let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
     // ROCm .amdgpu_metadata YAML / llvm-readelf --notes fields.
     let re_amd_name = Regex::new(r"^\.?name\s*:\s*'?([^'\s]+)'?$").unwrap();
@@ -500,20 +505,29 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 continue;
             }
         }
-        if let Some(c) = re_fn_hdr.captures(line) {
-            cur_name = Some(c[1].to_string());
+        if let Some(c) = re_fn_props.captures(line) {
+            cur_name = Some(c[1].trim_end_matches(':').to_string());
+        } else if let Some(c) = re_fn_hdr.captures(line) {
+            cur_name = Some(c[1].trim_end_matches(':').to_string());
         }
-        // Parse non-ptxas resource lines (LLVM/HIP/MACA verbose resource output).
+        // Parse non-ptxas resource lines (LLVM/HIP/MACA verbose & -resource-usage / -Rpass-analysis output).
         if !line.contains("Used ")
             && (low.contains("vgpr")
                 || low.contains("sgpr")
                 || low.contains("agpr")
                 || low.contains("mtreg")
                 || low.contains("streg")
+                || low.contains("registers")
                 || low.contains("lds")
                 || low.contains("wsm")
                 || low.contains("bsm")
+                || low.contains("shared memory")
+                || low.contains("group_segment_fixed_size")
                 || low.contains("scratch")
+                || low.contains("spill")
+                || low.contains("stack frame")
+                || low.contains("staticmaxwarps")
+                || low.contains("function properties")
                 || line.contains(" MT")
                 || line.contains(" ST"))
         {
@@ -538,11 +552,27 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                     }
                 })
                 .unwrap_or(0);
-            let spill = re_scratch
+            let spill_s = re_spill_stores
                 .captures(line)
                 .and_then(|c| c[1].parse::<u64>().ok())
                 .unwrap_or(0);
-            if regs.is_some() || sgprs.is_some() || agprs.is_some() || smem > 0 || spill > 0 {
+            let spill_l = re_spill_loads
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+                .unwrap_or(0);
+            let stack_b = re_stack_frame
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+                .unwrap_or(0);
+            let spill = if spill_s > 0 || spill_l > 0 {
+                spill_s.saturating_add(spill_l)
+            } else {
+                re_scratch
+                    .captures(line)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            if regs.is_some() || sgprs.is_some() || agprs.is_some() || smem > 0 || spill > 0 || (stack_b > 0 && spill > 0) {
                 generic_resources.push(CompilerResourceInfo {
                     name: cur_name
                         .clone()
@@ -2484,5 +2514,23 @@ BAR.SYNC 0
         let rvv_b = "vmin.vv vns9, v1, v2\n";
         let noop = diff_lowered_ir(rvv_a, rvv_b, Some("riscv-v"), Some("interleave"));
         assert!(noop.ir_noop, "expected vns0 vs vns9 masked equal for non-recolor family: {noop:?}");
+    }
+
+    #[test]
+    fn test_parse_maca_rpass_and_cubridge_resource_usage() {
+        let stderr = r#"
+Function properties for layoutA_gemm_softfp8_kernel: 16 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads
+MTregisters=112, STregisters=40, staticMaxWarps=8, group_segment_fixed_size: 32768
+"#;
+        let rep = parse_compiler_diag(stderr, 8);
+        assert!(rep.has_spills, "expected spill detected: {rep:?}");
+        assert_eq!(rep.max_registers_per_thread, Some(112), "{rep:?}");
+        assert_eq!(rep.generic_resources.len(), 2, "{rep:?}");
+        assert_eq!(rep.generic_resources[0].name, "layoutA_gemm_softfp8_kernel");
+        assert_eq!(rep.generic_resources[0].spill_bytes, 48);
+        assert_eq!(rep.generic_resources[1].name, "layoutA_gemm_softfp8_kernel");
+        assert_eq!(rep.generic_resources[1].registers_per_thread, Some(112));
+        assert_eq!(rep.generic_resources[1].sgprs, Some(40));
+        assert_eq!(rep.generic_resources[1].smem_bytes, 32768);
     }
 }

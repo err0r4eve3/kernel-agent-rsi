@@ -87,11 +87,19 @@ type CampaignSweepArgs struct {
 	Promote     bool                `json:"promote,omitempty"`  // submit winner for full paired T2 score
 }
 
+// CampaignRestoreArgs atomically restores a working kernel file to a parent/best/root snapshot (0 quota).
+type CampaignRestoreArgs struct {
+	Campaign string `json:"campaign,omitempty"`
+	Path     string `json:"path"`
+	Parent   string `json:"parent,omitempty"` // empty/"best", "root", or archived candidate ID
+}
+
 // CampaignOps is the campaign engine. internal/search implements it; MCP and the CLI only call it.
 type CampaignOps interface {
 	Start(ctx context.Context, a CampaignStartArgs) (any, error)
 	Next(ctx context.Context, a CampaignNextArgs) (any, error)
 	Submit(ctx context.Context, a CampaignSubmitArgs) (any, error)
+	RestoreParent(ctx context.Context, a CampaignRestoreArgs) (any, error)
 	Sweep(ctx context.Context, a CampaignSweepArgs) (any, error)
 	Result(ctx context.Context, a CampaignResultArgs) (any, error)
 	Finish(ctx context.Context, a CampaignFinishArgs) (any, error)
@@ -154,12 +162,14 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 	}
 	var startPaths func(*CampaignStartArgs) error
 	var submitPaths func(*CampaignSubmitArgs) error
+	var restorePaths func(*CampaignRestoreArgs) error
 	var sweepPaths func(*CampaignSweepArgs) error
 	if confine != nil {
 		startPaths = func(a *CampaignStartArgs) error {
 			return confine(&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy)
 		}
 		submitPaths = func(a *CampaignSubmitArgs) error { return confine(&a.Path) }
+		restorePaths = func(a *CampaignRestoreArgs) error { return confine(&a.Path) }
 		sweepPaths = func(a *CampaignSweepArgs) error { return confine(&a.Path, &a.OutPath) }
 	}
 
@@ -242,6 +252,16 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"wait_seconds": num("Wait budget in seconds (<=90, default 90)."),
 		}),
 	}, campaignTool(nil, ops.Finish))
+
+	reg.Register(ToolDef{
+		Name:        "campaign_restore_parent",
+		Description: "Atomically restore the working kernel file to the best/recommended parent, \"root\" baseline, or a specific archived candidate ID before pivoting directions (0 quota).",
+		Annotations: StateToolAnnotations(true),
+		Parameters: object(map[string]any{
+			"path":   str("Editable kernel file path to overwrite atomically."),
+			"parent": str("Target snapshot: omit or \"best\" for current best/recommended parent, \"root\" for baseline, or an archived candidate ID."),
+		}, "path"),
+	}, campaignTool(restorePaths, ops.RestoreParent))
 
 	reg.Register(ToolDef{
 		Name:        "campaign_friction",

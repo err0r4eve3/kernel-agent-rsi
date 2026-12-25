@@ -1,0 +1,15 @@
+{
+  "compile_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "compile", "--source", "{source}", "--artifact", "{artifact}"],
+  "inspect_workloads_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "inspect", "--cases", "{cases}"],
+  "check_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{case}", "--seed", "{seed}"],
+  "bench_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "bench-single", "--artifact", "{artifact}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}"],
+  "check_multi_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}"],
+  "bench_multi_cmd": ["python3", "examples/maca_adapter/c600_prefill_dense_adapter.py", "bench-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}", "--samples", "{samples}"],
+  "structured_errors": true,
+  "timeout_sec": 300,
+  "isolate_env": [
+    "MACA_DEVICE_ORDER=PCI_BUS_ID",
+    "TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1",
+    "TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1"
+  ]
+}

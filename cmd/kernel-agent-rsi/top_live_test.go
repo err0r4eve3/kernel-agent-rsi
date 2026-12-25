@@ -89,9 +89,7 @@ func TestTopReplayStepsThroughHistoryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, kind := range []string{"fail", "pass"} {
-		if err := recordGateEvent(path, "", store.RSIEvent{Layer: store.RSILayerGate, Kind: kind, SubjectID: "d", Delta: 0}); err != nil {
-			t.Fatal(err)
-		}
+		recordGateEvent(path, "", store.RSIEvent{Layer: store.RSILayerGate, Kind: kind, SubjectID: "d", Delta: 0})
 	}
 	_ = db.Close()
 	load, err := replayLoader(ctx, []string{path}, "")

@@ -37,6 +37,8 @@ type RSILayer struct {
 	Key        string     `json:"key"`
 	Name       string     `json:"name"`
 	State      string     `json:"state"`
+	Scope      string     `json:"scope,omitempty"` // campaign or playbook scope that State, Rounds and Changes describe
+	Scopes     int        `json:"scopes"`          // scopes with rounds; the least settled one is shown
 	Rounds     int        `json:"rounds"`
 	Unit       string     `json:"unit"`
 	Residual   float64    `json:"residual"`
@@ -60,6 +62,7 @@ type RSIBoard struct {
 
 type rsiEvent struct {
 	layer, kind, subject string
+	ledger, scope        string
 	delta                float64
 	at                   time.Time
 }
@@ -70,15 +73,24 @@ type RSIHistory struct {
 	events  []rsiEvent
 	ends    []int              // ends[i] = events included after step i+1; events of one instant form one step
 	base    map[string]float64 // counts that existed before the event history began
+	closed  map[rsiGroup]bool  // finished campaigns: they decide a state only when no open scope has rounds
 	running bool
 }
 
+// rsiGroup is one independent series of rounds: campaigns optimise different kernels, so their rounds never mix.
+type rsiGroup struct{ layer, ledger, scope string }
+
 // LoadRSIHistory joins the submissions already loaded in suite with the recorded RSI events of the same ledgers.
 func LoadRSIHistory(ctx context.Context, dbInputs []string, campaignFilter string, suite BoardSuite) (RSIHistory, error) {
-	h := RSIHistory{base: map[string]float64{}}
+	h := RSIHistory{base: map[string]float64{}, closed: map[rsiGroup]bool{}}
 	selected := map[string]bool{}
 	for _, c := range suite.Campaigns {
 		selected[c.DBPath+"\x00"+c.CampaignID] = true
+		if c.CampaignState == "closed" {
+			for _, layer := range []string{rsiLayerCandidate, store.RSILayerExperience, store.RSILayerFailure} {
+				h.closed[rsiGroup{layer, c.DBPath, c.CampaignID}] = true
+			}
+		}
 		h.running = h.running || hasPendingStep(c)
 		h.events = append(h.events, candidateEvents(c)...)
 	}
@@ -103,7 +115,8 @@ func LoadRSIHistory(ctx context.Context, dbInputs []string, campaignFilter strin
 	return h, nil
 }
 
-// candidateEvents turns finished submissions into rounds. The change of a round is ln(new best / old best).
+// candidateEvents turns finished submissions into events. Only a valid full score is a round, because nothing
+// else can raise the best speedup; its change is ln(new best / old best).
 func candidateEvents(c CampaignBoard) []rsiEvent {
 	var out []rsiEvent
 	best := 1.0
@@ -112,14 +125,19 @@ func candidateEvents(c CampaignBoard) []rsiEvent {
 		if !ok || s.State != store.SubmissionDone {
 			continue
 		}
-		ev := rsiEvent{layer: rsiLayerCandidate, kind: "round", subject: fmt.Sprintf("#%d %s", s.Seq, s.Tag), at: at}
+		ev := rsiEvent{layer: rsiLayerCandidate, kind: "round", subject: fmt.Sprintf("#%d %s", s.Seq, s.Tag),
+			ledger: c.DBPath, scope: c.CampaignID, at: at}
 		switch {
 		case s.Kind == "confirm_ok":
 			ev.kind = "confirmed"
 		case s.Kind == "confirm_fail":
 			ev.kind = "flipped"
-		case s.Purpose == "ablate" || s.Kind == "t0": // no attempt at a faster kernel was timed
+		case s.Purpose == "ablate":
 			continue
+		case s.Kind == "fail" || s.Kind == "t0":
+			ev.kind = "failed"
+		case s.Purpose != "score":
+			ev.kind = "quick"
 		case s.RatchetSpeedup > best:
 			ev.kind, ev.delta, best = "best", math.Log(s.RatchetSpeedup/best), s.RatchetSpeedup
 		}
@@ -152,7 +170,8 @@ func (h *RSIHistory) addLedger(ctx context.Context, path string, keep func(scope
 		if !ok || !keep(ev.Scope) {
 			continue
 		}
-		e := rsiEvent{layer: ev.Layer, kind: ev.Kind, subject: cmp.Or(ev.SubjectID, ev.Scope), delta: ev.Delta, at: at}
+		e := rsiEvent{layer: ev.Layer, kind: ev.Kind, subject: cmp.Or(ev.SubjectID, ev.Scope), delta: ev.Delta,
+			ledger: path, scope: ev.Scope, at: at}
 		if k := e.levelKey(); k != "" {
 			h.base[k] -= ev.Delta
 		}
@@ -186,35 +205,41 @@ func (h RSIHistory) Board(n int) RSIBoard {
 	for k, v := range h.base {
 		sum[k] = v
 	}
-	rounds, latest, promos := map[string][]float64{}, map[string]string{}, map[string]int{}
-	bump := func(layer string, change float64) { // adds to the open round, or opens the first one
-		if r := rounds[layer]; len(r) > 0 {
+	rounds, latest, promos := map[rsiGroup][]float64{}, map[string]string{}, map[string]int{}
+	bump := func(g rsiGroup, change float64) { // adds to the open round, or opens the first one
+		if r := rounds[g]; len(r) > 0 {
 			r[len(r)-1] += change
 		} else {
-			rounds[layer] = []float64{change}
+			rounds[g] = []float64{change}
 		}
 	}
 	for _, e := range h.events[:end] {
 		key := e.layer + "/" + e.kind
+		g := rsiGroup{e.layer, e.ledger, e.scope}
 		seen[key]++
 		if k := e.levelKey(); k != "" {
 			sum[k] += e.delta
 		}
 		switch key {
 		case "candidate/best", "candidate/round":
-			rounds[e.layer] = append(rounds[e.layer], e.delta)
-			// The playbook has no rounds of its own: each finished submission is one chance to change it.
-			if len(rounds[store.RSILayerExperience]) > 0 {
-				rounds[store.RSILayerExperience] = append(rounds[store.RSILayerExperience], 0)
+			rounds[g] = append(rounds[g], e.delta)
+			// The playbook has no rounds of its own: each score is one chance to change the campaign's or the
+			// global bullets.
+			for _, scope := range []string{e.scope, "global"} {
+				pg := rsiGroup{store.RSILayerExperience, e.ledger, scope}
+				if len(rounds[pg]) > 0 {
+					rounds[pg] = append(rounds[pg], 0)
+				}
 			}
-		case "experience/add", "experience/retire", "experience/revive", "experience/remove":
-			bump(e.layer, 1)
+		case "experience/add", "experience/retire", "experience/revive", "experience/remove",
+			"harness/rollback", "gate/rollback":
+			bump(g, 1)
 		case "failure/scan":
-			rounds[e.layer] = append(rounds[e.layer], 0)
+			rounds[g] = append(rounds[g], 0)
 		case "failure/grow":
-			bump(e.layer, max(0, e.delta))
+			bump(g, max(0, e.delta))
 		case "harness/adopt", "harness/reject", "gate/pass", "gate/fail":
-			rounds[e.layer] = append(rounds[e.layer], e.delta)
+			rounds[g] = append(rounds[g], e.delta)
 		}
 		switch key {
 		case "candidate/best", "experience/add", "experience/revive", "failure/escalate", "harness/adopt", "gate/apply":
@@ -229,9 +254,8 @@ func (h RSIHistory) Board(n int) RSIBoard {
 	count := func(label string, v float64) RSICount { return RSICount{label, v} }
 	hits := func(key string) RSICount { return RSICount{key[slices.Index([]byte(key), '/')+1:], float64(seen[key])} }
 	layer := func(key, name, unit string, tolerance float64, counts ...RSICount) RSILayer {
-		l := RSILayer{Key: key, Name: name, Unit: unit, Changes: rounds[key], Counts: counts, Promotions: promos[key], Latest: latest[key]}
-		l.Rounds = len(l.Changes)
-		l.Residual, l.Peak, l.State = rsiConvergence(l.Changes, tolerance)
+		l := RSILayer{Key: key, Name: name, Unit: unit, State: RSIStateNoHistory, Counts: counts, Promotions: promos[key], Latest: latest[key]}
+		h.leastSettled(&l, rounds, tolerance)
 		return l
 	}
 	return RSIBoard{
@@ -239,17 +263,44 @@ func (h RSIHistory) Board(n int) RSIBoard {
 		Layers: []RSILayer{
 			// Tolerance: 1% total gain is within timing noise; one playbook edit in five rounds is upkeep.
 			layer(rsiLayerCandidate, "Candidates", "ln gain", 0.01,
-				hits("candidate/best"), hits("candidate/confirmed"), hits("candidate/flipped")),
+				hits("candidate/best"), hits("candidate/quick"), hits("candidate/failed"), hits("candidate/confirmed"), hits("candidate/flipped")),
 			layer(store.RSILayerExperience, "Playbook", "edits", 1,
 				count("active", sum["experience/active"]), hits("experience/retire"),
 				count("helpful", sum["experience/helpful"]), count("harmful", sum["experience/harmful"])),
 			layer(store.RSILayerFailure, "Failure rules", "new failures", 0,
 				count("failures", sum["failure/grow"]), count("escalated", sum["failure/escalate"])),
 			layer(store.RSILayerHarness, "Harness", "adoptions", 0,
-				count("adopted", sum["harness/adopt"]), hits("harness/reject")),
+				count("adopted", sum["harness/adopt"]), hits("harness/reject"), hits("harness/rollback")),
 			layer(store.RSILayerGate, "Memory gate", "regressions", 0,
-				hits("gate/pass"), hits("gate/fail"), hits("gate/apply"), hits("gate/evict")),
+				hits("gate/pass"), hits("gate/fail"), hits("gate/apply"), hits("gate/rollback"), hits("gate/evict")),
 		},
+	}
+}
+
+// leastSettled fills l with the series of the scope that is furthest from settled.
+func (h RSIHistory) leastSettled(l *RSILayer, rounds map[rsiGroup][]float64, tolerance float64) {
+	order := []string{RSIStateActive, RSIStateNarrowing, RSIStateWarming, RSIStateSettled}
+	var groups []rsiGroup
+	for g := range rounds {
+		if g.layer == l.Key {
+			groups = append(groups, g)
+		}
+	}
+	l.Scopes = len(groups)
+	if open := slices.DeleteFunc(slices.Clone(groups), func(g rsiGroup) bool { return h.closed[g] }); len(open) > 0 {
+		groups = open
+	}
+	slices.SortFunc(groups, func(a, b rsiGroup) int { // map order is random; ties must not flicker
+		return cmp.Or(cmp.Compare(a.ledger, b.ledger), cmp.Compare(a.scope, b.scope))
+	})
+	best := len(order)
+	for _, g := range groups {
+		residual, peak, state := rsiConvergence(rounds[g], tolerance)
+		if rank := slices.Index(order, state); rank < best {
+			best = rank
+			l.Residual, l.Peak, l.State, l.Scope = residual, peak, state, g.scope
+			l.Changes, l.Rounds = rounds[g], len(rounds[g])
+		}
 	}
 }
 

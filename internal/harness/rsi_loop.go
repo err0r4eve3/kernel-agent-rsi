@@ -372,9 +372,12 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	if len(rec.Reasons) > 0 {
 		reason = rec.Reasons[0]
 	}
-	return rec, db.AppendRSIEvents(ctx, store.RSIEvent{
+	if err := db.AppendRSIEvents(ctx, store.RSIEvent{
 		Layer: store.RSILayerHarness, Kind: "reject", SubjectID: rec.VersionID, Detail: reason,
-	})
+	}); err != nil { // the verdict stands without its history record
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("RSI history event not recorded: %v", err))
+	}
+	return rec, nil
 }
 
 func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (HarnessRSIGateReceipt, error) {

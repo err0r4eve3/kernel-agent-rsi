@@ -1,6 +1,7 @@
 package datarsi
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -41,6 +42,9 @@ func RenderRSIBoard(b RSIBoard, opts BoardRenderOptions) string {
 		head := fmt.Sprintf("%s %s %s %s  %s", pal.wrap(pal.bold, fmt.Sprintf("L%d %-13s", i+1, l.Name)), spin,
 			pal.wrap(rsiStateColor(l.State, pal), fmt.Sprintf("%-10s", l.State)),
 			fmt.Sprintf("%3d rounds", l.Rounds), rsiResidualText(l))
+		if l.Scopes > 1 {
+			head += pal.wrap(pal.dim, fmt.Sprintf("  1 of %d: %s", l.Scopes, cmp.Or(l.Scope, "ledger")))
+		}
 		sub := strings.Repeat(" ", 19) + strings.Join(counts, " · ")
 		if l.Latest != "" {
 			sub += "  " + pal.wrap(pal.dim, l.Latest)

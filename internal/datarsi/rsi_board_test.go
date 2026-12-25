@@ -63,9 +63,10 @@ func rsiLedger(t *testing.T) string {
 				{Action: "add", Scope: "c1", Section: "win", Content: "x"}, {Action: "add", Scope: "other", Section: "win", Content: "y"}}))
 		}
 	}
-	fail := []Trajectory{{EpisodeID: "e1", CampaignID: "c1", Verdict: "COMPILE_ERROR", FailClass: "compile", TraceExcerpt: "error"}}
-	for range 2 { // the second scan finds nothing new
-		_, err := IngestTrajectories(ctx, db, fail, IngestOptions{CampaignID: "c1"})
+	fail := Trajectory{EpisodeID: "e1", CampaignID: "c1", Verdict: "COMPILE_ERROR", FailClass: "compile", TraceExcerpt: "error"}
+	good := Trajectory{EpisodeID: "e2", CampaignID: "c1", Verdict: "GAIN"}
+	for _, tr := range []Trajectory{fail, good, fail, good} { // the last two passes bring nothing new and are no scan
+		_, err := IngestTrajectories(ctx, db, []Trajectory{tr}, IngestOptions{CampaignID: "c1"})
 		must(err)
 	}
 	clusters, err := ListFailureClusters(ctx, db, "c1", 1, false)
@@ -109,7 +110,7 @@ func TestRSIHistoryFoldsEveryLayer(t *testing.T) {
 	_, h := loadRSI(t, path, "c1")
 	b := h.Board(h.Steps())
 	cand, play, fail, harn, gate := b.Layers[0], b.Layers[1], b.Layers[2], b.Layers[3], b.Layers[4]
-	if cand.Rounds != 7 || cand.State != RSIStateSettled || cand.Promotions != 2 {
+	if cand.Rounds != 7 || cand.State != RSIStateSettled || cand.Promotions != 2 || cand.Scope != "c1" {
 		t.Errorf("candidates: %+v", cand)
 	}
 	if play.Rounds != 7 || play.State != RSIStateSettled || rsiCount(t, play, "active") != 1 { // scope "other" is filtered out
@@ -179,5 +180,76 @@ func TestRSIReplayFramesKeepWidthAndSettle(t *testing.T) {
 		if got, want := m.Render(opts, false, now), RenderRSIBoard(*at(h.Steps()).RSI, opts); got != want {
 			t.Fatalf("settled frame differs from static render:\n%s\n---\n%s", got, want)
 		}
+	}
+}
+
+func rsiSteps(id, state string, kinds ...string) CampaignBoard {
+	c := CampaignBoard{DBPath: "x.db", CampaignID: id, CampaignState: state}
+	ratchet := 1.0
+	for i, k := range kinds {
+		st := BoardStep{Seq: int64(i + 1), Purpose: "score", State: store.SubmissionDone, Kind: k,
+			at: time.Unix(int64(1000+10*i), int64(len(id))).UTC().Format(time.RFC3339Nano)}
+		switch k {
+		case "champ":
+			ratchet *= 2
+		case "quick_ok":
+			st.Purpose = "quick"
+		}
+		st.RatchetSpeedup = ratchet
+		c.Steps = append(c.Steps, st)
+	}
+	return c
+}
+
+func candidateLayer(t *testing.T, camps ...CampaignBoard) RSILayer {
+	t.Helper()
+	h := RSIHistory{base: map[string]float64{}, closed: map[rsiGroup]bool{}}
+	for _, c := range camps {
+		h.closed[rsiGroup{rsiLayerCandidate, c.DBPath, c.CampaignID}] = c.CampaignState == "closed"
+		h.events = append(h.events, candidateEvents(c)...)
+	}
+	h.ends = []int{len(h.events)}
+	return h.Board(1).Layers[0]
+}
+
+func TestRSICandidateRoundsNeedAValidScore(t *testing.T) {
+	l := candidateLayer(t, rsiSteps("a", "active", "quick_ok", "quick_ok", "quick_ok", "quick_ok", "quick_ok", "quick_ok"))
+	if l.State != RSIStateNoHistory || rsiCount(t, l, "quick") != 6 {
+		t.Fatalf("quick screens are no rounds: %+v", l)
+	}
+	l = candidateLayer(t, rsiSteps("a", "active", "champ", "fail", "fail", "t0", "fail", "fail", "fail"))
+	if l.State != RSIStateWarming || l.Rounds != 1 || rsiCount(t, l, "failed") != 6 {
+		t.Fatalf("failed attempts are no rounds: %+v", l)
+	}
+}
+
+func TestRSIStateShowsLeastSettledOpenCampaign(t *testing.T) {
+	gaining := []string{"champ", "champ", "champ", "champ", "champ", "champ"}
+	flat := []string{"champ", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral"}
+	l := candidateLayer(t, rsiSteps("flat", "active", flat...), rsiSteps("up", "active", gaining...))
+	if l.State != RSIStateActive || l.Scope != "up" || l.Scopes != 2 || l.Rounds != 6 {
+		t.Fatalf("active campaign hidden: %+v", l)
+	}
+	l = candidateLayer(t, rsiSteps("flat", "active", flat...), rsiSteps("up", "closed", gaining...))
+	if l.State != RSIStateSettled || l.Scope != "flat" {
+		t.Fatalf("a closed campaign must not hold the state open: %+v", l)
+	}
+}
+
+func TestRSIRollbackReopensLayer(t *testing.T) {
+	h := RSIHistory{base: map[string]float64{}}
+	for i, k := range []string{"adopt", "reject", "reject", "reject", "reject", "reject", "rollback"} {
+		d := 0.0
+		if k != "reject" {
+			d = 1
+		}
+		h.events = append(h.events, rsiEvent{layer: store.RSILayerHarness, kind: k, delta: d})
+		h.ends = append(h.ends, i+1)
+	}
+	if l := h.Board(6).Layers[3]; l.State != RSIStateSettled {
+		t.Fatalf("before rollback: %+v", l)
+	}
+	if l := h.Board(7).Layers[3]; l.State == RSIStateSettled || rsiCount(t, l, "rollback") != 1 {
+		t.Fatalf("rollback must reopen the layer: %+v", l)
 	}
 }

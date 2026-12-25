@@ -218,27 +218,84 @@ func cmdPatch(args []string) error {
 	return printJSON(map[string]any{"ok": true, "out": *out, "edits": len(edits), "overrides": len(overrides)})
 }
 
+func reorderTrailingFlags(args []string) ([]string, []string) {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			flags = append(flags, tok)
+			if !strings.Contains(tok, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				switch tok {
+				case "-dir", "--dir", "-kb-dir", "--kb-dir", "-query", "--query", "-id", "--id", "-limit", "--limit", "-arch", "--arch":
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		pos = append(pos, tok)
+	}
+	return flags, pos
+}
+
 func cmdKB(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: kb <search|list> [--dir kb] [--query q] [--limit 5]")
+		return fmt.Errorf("usage: kb <search|get|list> [query|id] [--dir kb] [--query q] [--id card_id] [--arch sm_89] [--limit 5]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
 	dir := fs.String("dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
+	kbDirAlias := fs.String("kb-dir", "", "alias of --dir")
 	query := fs.String("query", "", "search query")
+	cardID := fs.String("id", "", "card ID for kb get")
+	arch := fs.String("arch", "", "optional target architecture filter (e.g. sm_89, gfx1100, maca)")
 	limit := fs.Int("limit", 5, "max hits")
-	_ = fs.Parse(args[1:])
-	st, err := kb.Load(kb.DiscoverDir(*dir))
+	flagArgs, posArgs := reorderTrailingFlags(args[1:])
+	_ = fs.Parse(flagArgs)
+	posArgs = append(posArgs, fs.Args()...)
+	effDir := *dir
+	if effDir == "" {
+		effDir = *kbDirAlias
+	}
+	st, err := kb.Load(kb.DiscoverDir(effDir))
 	if err != nil {
 		return err
 	}
 	switch sub {
 	case "list":
 		return printJSON(st.List())
+	case "get":
+		want := strings.TrimSpace(*cardID)
+		if want == "" && len(posArgs) > 0 {
+			want = strings.TrimSpace(posArgs[0])
+		}
+		if want == "" {
+			return fmt.Errorf("kb get requires --id or a positional card ID")
+		}
+		c, ok := st.Get(want)
+		if !ok {
+			return fmt.Errorf("kb card %q not found", want)
+		}
+		return printJSON(c)
 	case "search":
-		return printJSON(st.Search(*query, *limit))
+		q := strings.TrimSpace(*query)
+		if q == "" && len(posArgs) > 0 {
+			q = strings.TrimSpace(strings.Join(posArgs, " "))
+		}
+		if strings.TrimSpace(*arch) != "" {
+			return printJSON(st.SearchWithOptions(q, kb.SearchOptions{
+				Limit:           *limit,
+				MaxSnippetRunes: kb.DefaultSnippetRunes,
+				RequireArch:     strings.TrimSpace(*arch),
+			}))
+		}
+		return printJSON(st.Search(q, *limit))
 	default:
-		return fmt.Errorf("unknown kb subcommand %q", sub)
+		return fmt.Errorf("unknown kb subcommand %q (want search|get|list)", sub)
 	}
 }
 

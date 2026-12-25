@@ -486,3 +486,17 @@ printf 'static const int latency_us = 45;\nint kernel_run(int a) { return a + la
 		t.Fatalf("expected traceEvents in %s, err=%v", chromeOut, err)
 	}
 }
+
+func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
+	kbDir := filepath.Join("..", "..", "kb")
+	flags, pos := reorderTrailingFlags([]string{"dual32-argmax", "--kb-dir", kbDir, "--limit", "3"})
+	if len(pos) != 1 || pos[0] != "dual32-argmax" || len(flags) != 4 {
+		t.Fatalf("unexpected reorderTrailingFlags result: flags=%v pos=%v", flags, pos)
+	}
+	if err := cmdKB([]string{"search", "dual32-argmax", "--kb-dir", kbDir, "--arch", "sm_89", "--limit", "2"}); err != nil {
+		t.Fatalf("cmdKB positional search failed: %v", err)
+	}
+	if err := cmdKB([]string{"get", "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack", "--dir", kbDir}); err != nil {
+		t.Fatalf("cmdKB positional get failed: %v", err)
+	}
+}

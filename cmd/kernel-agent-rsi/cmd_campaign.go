@@ -291,6 +291,7 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
 		noteAlias := fs.String("note", "", "alias of --hypothesis")
+		summaryAlias := fs.String("summary", "", "alias of --hypothesis")
 		evidenceCSV := fs.String("evidence-refs", "", "comma-separated evidence IDs cited by this submission (e.g. kb:card-id)")
 		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
 		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
@@ -308,6 +309,9 @@ func cmdCampaign(args []string) error {
 			}
 			if a.Hypothesis == "" && *noteAlias != "" {
 				a.Hypothesis = *noteAlias
+			}
+			if a.Hypothesis == "" && *summaryAlias != "" {
+				a.Hypothesis = *summaryAlias
 			}
 			if a.Patch == "" && strings.TrimSpace(*patchFile) != "" {
 				pb, perr := os.ReadFile(*patchFile)

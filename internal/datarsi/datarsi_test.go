@@ -302,3 +302,32 @@ func readJSONL(t *testing.T, path string) []DataSampleV2 {
 	}
 	return out
 }
+
+func TestClassifyFailureDoesNotFalsePositiveWarp64MaskOnWave32Regressions(t *testing.T) {
+	// Historical bug from Colab L4 sm_89 campaign moe-l4-h1:
+	// REGRESSION_VS_PARENT candidate on Triton wave32 with "num_warps=2", "mask = offs < n_experts",
+	// and "int32" in its diff was falsely classified as "warp64_mask" ("32-lane warp mask on warp64 target")
+	// and injected into sm_89 prior_experience!
+	cls, sig := ClassifyFailure(
+		"REGRESSION_VS_PARENT",
+		"",
+		"1D EVEN_E + num_warps=1 on all E",
+		"+ mask = offs < n_experts\n+ tl.store(i_ptr, idx0.to(tl.int32))\n+ num_warps=2",
+	)
+	if cls != "regression" {
+		t.Fatalf("expected REGRESSION_VS_PARENT to classify as regression (not %q: %q)", cls, sig)
+	}
+	cls2, _ := ClassifyFailure(
+		"INCORRECT",
+		"mismatch",
+		"32-bit index mask with num_warps=1",
+		"mask = offs < 32",
+	)
+	if cls2 == "warp64_mask" {
+		t.Fatalf("expected generic 32-element Triton mask without 0xffffffff/KP11/warp64 not to misfire warp64_mask")
+	}
+	cls3, _ := ClassifyFailure("REJECTED_T0", "KP11 0xffffffff mask on warp64", "", "")
+	if cls3 != "warp64_mask" {
+		t.Fatalf("expected real KP11 / 0xffffffff failure to still classify as warp64_mask, got %q", cls3)
+	}
+}

@@ -475,6 +475,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				src        string
 				path       string
 				cachedLats map[int]float64
+				fromScore  bool
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
@@ -493,7 +494,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					if hasCompleteLatencies(cand.CaseLatenciesUs, cases) {
 						cl = copyCaseLatencies(cand.CaseLatenciesUs, cases)
 					}
-					pool = append(pool, ledgerSrc{id: cand.ID, src: string(b), path: cpath, cachedLats: cl})
+					pool = append(pool, ledgerSrc{id: cand.ID, src: string(b), path: cpath, cachedLats: cl, fromScore: true})
 				}
 			}
 			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
@@ -511,20 +512,34 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
 					if b, rerr := os.ReadFile(sp); rerr == nil {
 						var cl map[int]float64
+						isScore := sub.Purpose == campaign.PurposeScore
 						if ac := r.arch.byID[sub.ID]; ac != nil && hasCompleteLatencies(ac.CaseLatenciesUs, cases) {
 							cl = copyCaseLatencies(ac.CaseLatenciesUs, cases)
-						} else if cl2 := extractSubmissionCaseLatencies(sub.ResultJSON, cases); len(cl2) == len(cases) {
-							cl = cl2
+							isScore = true
+						} else if isScore {
+							// Only reuse cached ResultJSON latencies from paired T2 score runs!
+							// Single-shot warm quick latencies belong to routeResident and must NOT be divided
+							// against cold paired-T2 rootBase (which previously caused warm quick latencies to look
+							// artificially faster than paired-T2 champions during bucket router synthesis).
+							if cl2 := extractSubmissionCaseLatencies(sub.ResultJSON, cases); len(cl2) == len(cases) {
+								cl = cl2
+							}
 						}
-						pool = append(pool, ledgerSrc{id: sub.ID, src: string(b), path: sp, cachedLats: cl})
+						pool = append(pool, ledgerSrc{id: sub.ID, src: string(b), path: sp, cachedLats: cl, fromScore: isScore})
 					}
 				}
 			}
+			// Sort paired-T2 score records ahead of quick records so canonical deduplication always retains
+			// the paired-T2 latency vector when a quick winner was already promoted to score.
+			sort.SliceStable(pool, func(i, j int) bool {
+				return pool[i].fromScore && !pool[j].fromScore
+			})
+			allSpecialistsFromScore := len(rootBase) == len(cases)
 			for _, item := range pool {
 				if seenCanon[equivKey(item.src)] {
 					continue
 				}
-				if len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
+				if item.fromScore && len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
 					geo := computeCachedGeomean(cases, rootBase, item.cachedLats)
 					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), item.cachedLats, geo)
 					continue
@@ -532,6 +547,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				if budgetReached() {
 					break
 				}
+				allSpecialistsFromScore = false
 				tr, lats, nsig, ok := evalOneSource(lctx, item.id, item.src, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, tr)
@@ -564,12 +580,15 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
 					reply.TrialsEvaluated++
 					reply.Trials = append(reply.Trials, synthTrial)
-					// When specialists come from paired-T2 ledger caches, router.ExpectedGeomean and bestGeo
+					// When every specialist comes from paired-T2 ledger caches, router.ExpectedGeomean and bestGeo
 					// share the paired-T2 route while synthTrial was screened on single-shot T1 purely for
-					// T0 + full-shape correctness + corner verification. Keep latencies on the matched route
-					// instead of dividing paired-T2 rootBase by single-shot T1 router timings.
+					// T0 + full-shape correctness + corner verification. Never let a noisy warm T1 synthTrial
+					// override a paired-T2 ExpectedGeomean that failed to beat bestGeo*1.015 on the matched T2 route!
 					effectiveSynthGeo := synthTrial.GeomeanSpeedup
-					if okVerify && router.ExpectedGeomean > bestGeo*1.015 && effectiveSynthGeo <= bestGeo*1.015 {
+					if allSpecialistsFromScore {
+						effectiveSynthGeo = router.ExpectedGeomean
+					}
+					if okVerify && router.ExpectedGeomean > bestGeo*1.015 {
 						byID := make(map[string]map[int]float64, len(specialists))
 						for _, sp := range specialists {
 							byID[sp.ID] = sp.CaseLatenciesUs

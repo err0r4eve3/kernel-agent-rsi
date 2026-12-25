@@ -96,8 +96,11 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 		return "", ""
 	}
 	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)
+	if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER_ON_TAIL" || v == "REJECTED_T1" {
+		return "regression", "candidate slower than baseline or parent"
+	}
 	switch {
-	case strings.Contains(hay, "0xffffffff") || strings.Contains(hay, "kp11") || (strings.Contains(hay, "warp") && strings.Contains(hay, "mask") && strings.Contains(hay, "32")):
+	case strings.Contains(hay, "0xffffffff") || strings.Contains(hay, "kp11") || (strings.Contains(hay, "warp64") && strings.Contains(hay, "mask")):
 		return "warp64_mask", "32-lane warp mask on warp64 target"
 	case strings.Contains(hay, "kp16") || (strings.Contains(hay, "cp.async") && !strings.Contains(hay, "wait_group")) || (strings.Contains(hay, "memcpy_async") && !strings.Contains(hay, "wait")):
 		return "async_copy_unwaited", "async copy issued without paired wait barrier"

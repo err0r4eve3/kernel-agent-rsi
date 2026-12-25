@@ -281,28 +281,46 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 }
 
 func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
-	known := func() (map[int]float64, []int) {
+	sameRouteAsScore := (route == routeResident && r.cfg.SearchResidentT2 && r.cfg.T1Resident != nil) ||
+		(route != routeResident && (!r.cfg.SearchResidentT2 || r.cfg.T1Resident == nil))
+	known := func(allowArchiveFallback bool) (map[int]float64, []int) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		out := make(map[int]float64, len(cases))
 		var missing []int
+		var rootLats map[int]float64
+		if allowArchiveFallback && sameRouteAsScore && r.arch != nil {
+			if root := r.arch.byID["root"]; root != nil {
+				rootLats = root.CaseLatenciesUs
+			}
+		}
 		for _, cid := range cases {
 			if us := r.routeBaselineUs[route][cid]; us > 0 {
 				out[cid] = us
+			} else if allowArchiveFallback && sameRouteAsScore && r.baselineUs[cid] > 0 {
+				out[cid] = r.baselineUs[cid]
+			} else if allowArchiveFallback && sameRouteAsScore && rootLats[cid] > 0 {
+				out[cid] = rootLats[cid]
 			} else {
 				missing = append(missing, cid)
 			}
 		}
 		return out, missing
 	}
-	out, missing := known()
+	out, missing := known(true)
 	if len(missing) == 0 {
 		return out, len(cases) > 0
 	}
-	if m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing, false); err == nil {
+	m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing, false)
+	if (err != nil || !hasMeasuredCorrectCases(m, missing)) && route == routeResident && r.cfg.T1Resident != nil && ctx.Err() == nil {
+		// Reset T1Resident so cached candidate tensors do not crowd out heavy FP32 reference baselines in VRAM.
+		_ = r.cfg.T1Resident.Close()
+		m, err = r.measureVia(ctx, route, r.cfg.ControlPath, missing, false)
+	}
+	if err == nil {
 		r.storeBaseline(m)
 	}
-	out, _ = known()
+	out, _ = known(true)
 	return out, false
 }
 

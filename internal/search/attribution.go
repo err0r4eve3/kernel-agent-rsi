@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // BucketPerf summarizes performance and SOL score on one physical shape bucket.
@@ -106,40 +105,7 @@ func (r *optimizeRun) appendAttribution(ctx context.Context, rec AttributionReco
 		r.sum.AttributionPath = path
 		r.sum.Telemetry.AttributionSteps++
 	}
-	db := r.cfg.Store
-	campID := r.campaignID
 	r.mu.Unlock()
-
-	// Feed explicitly cited playbook bullets back to SQLite store when a screen verdict is decided.
-	if db != nil && rec.Kind == "screen" && len(rec.EvidenceRefs) > 0 {
-		action := ""
-		if rec.Valid && (rec.DeltaVsParentPct > 0 || (rec.ParentID == "root" && rec.GainVsRootPct > 0)) {
-			action = "bump_helpful"
-		} else if !rec.Valid && rec.Verdict != "NOISY" && rec.Verdict != "INCONCLUSIVE" && rec.Verdict != "CONTROL_ONLY" {
-			action = "bump_harmful"
-		}
-		if action != "" {
-			var deltas []store.PlaybookDelta
-			for _, ref := range rec.EvidenceRefs {
-				ref = strings.TrimSpace(ref)
-				if strings.HasPrefix(ref, "pb-") {
-					deltas = append(deltas, store.PlaybookDelta{Action: action, ID: ref})
-				} else if ref != "" && campID != "" && action == "bump_helpful" {
-					deltas = append(deltas, store.PlaybookDelta{
-						Action:  "add",
-						Scope:   campID,
-						Section: "verified-evidence",
-						Content: fmt.Sprintf("Evidence %s drove %s (+%.2f%% vs parent on %s)", ref, rec.MechanismTag, rec.DeltaVsParentPct, rec.StepID),
-					})
-				}
-			}
-			if len(deltas) > 0 {
-				r.learn(ctx, func(lctx context.Context) {
-					_ = db.ApplyPlaybookDeltas(lctx, deltas)
-				})
-			}
-		}
-	}
 }
 
 // ComputeBucketPerf partitions cases into up to 4 physical scale buckets (B0_TINY..B3_LARGE),

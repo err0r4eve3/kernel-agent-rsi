@@ -106,7 +106,6 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		RooflineRho:     r.cfg.RooflineRho,
 		RegsPerThread:   candRegs,
 		SMemBytes:       candSmem,
-		HasExplicitRefs: len(c.prop.EvidenceRefs) > 0,
 	}
 	r.arch.Record(candRec, c.src)
 	if r.lh != nil {

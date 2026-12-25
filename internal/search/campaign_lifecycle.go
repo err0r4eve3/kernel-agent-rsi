@@ -152,7 +152,19 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 	}
 	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
 	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (campaign.Evaluation, error) {
-		return evalSubmission(ctx, cfg, sub, path)
+		ev, err := evalSubmission(ctx, cfg, sub, path)
+		if learn := ev.OnAccepted; learn != nil {
+			ev.OnAccepted = func(ctx context.Context) {
+				learn(ctx)
+				done, gerr := o.DB.GetSubmission(ctx, sub.ID)
+				if gerr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", gerr)
+					return
+				}
+				s.settleSubmissionAttribution(ctx, o, done)
+			}
+		}
+		return ev, err
 	})
 }
 

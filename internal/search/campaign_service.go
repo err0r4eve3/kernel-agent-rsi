@@ -63,6 +63,9 @@ type CampaignService struct {
 	FastWait  time.Duration // server-directed wait for quick/ablate when wait_seconds is nil (default DefaultFastSubmitWait; <0 disables)
 	// AllowSynthetic permits the built-in fake adapter, for tests and demos.
 	AllowSynthetic bool
+	// WorkerID names the agent of a parallel "campaign run" that this process serves. It keeps what one
+	// agent read apart from the submissions of the others. Empty for a single agent.
+	WorkerID string
 }
 
 var _ tools.CampaignOps = (*CampaignService)(nil)
@@ -702,7 +705,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	if r.lh != nil {
 		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), 1200)
-		recordRecalledSessionRefs(o.Dir, r.lh)
+		s.recordSessionRefs(ctx, o.Dir, recalledSessionRefs(r.lh)...)
 	}
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
@@ -735,7 +738,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			}
 		}
 		if len(firstRefs) > 0 {
-			addPendingSessionRefs(o.Dir, firstRefs...)
+			s.recordSessionRefs(ctx, o.Dir, firstRefs...)
 		}
 		if len(snap.parentSource) > 0 && len(snap.parentSource) <= 6144 {
 			out.Parent.Source = snap.parentSource
@@ -1765,32 +1768,35 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		recordAndCollectTeamDelta(o.Dir, a.Path, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
 	}
-	mergedRefs := mergeSessionAttributionRefs(o.Dir, a.EvidenceRefs)
+	var candSHA string
+	if candBytes, rerr := os.ReadFile(a.Path); rerr == nil {
+		candSHA = hashContent(string(candBytes))
+	}
+	contextRefs, cerr := contextRefsForSubmission(ctx, o.Dir, s.WorkerID, candSHA, a.EvidenceRefs)
+	if cerr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", cerr)
+	}
 	gateSig := activeGateSignature(o)
 	if !strings.Contains(gateSig, ":guardrail:") {
 		subs, serr := o.DB.ListSubmissions(ctx, o.ID, "")
-		if serr == nil {
-			candBytes, rerr := os.ReadFile(a.Path)
-			if rerr == nil {
-				candSHA := hashContent(string(candBytes))
-				curFloor := activeFloorPct(o)
-				needsWake := false
-				for _, prev := range subs {
-					if prev.SourceSHA256 == candSHA && prev.Purpose == a.Purpose && eligibleForGateRetest(prev, gateSig, curFloor) {
-						needsWake = true
-						break
-					}
+		if serr == nil && candSHA != "" {
+			curFloor := activeFloorPct(o)
+			needsWake := false
+			for _, prev := range subs {
+				if prev.SourceSHA256 == candSHA && prev.Purpose == a.Purpose && eligibleForGateRetest(prev, gateSig, curFloor) {
+					needsWake = true
+					break
 				}
-				if !needsWake {
-					gateSig = ""
-				}
+			}
+			if !needsWake {
+				gateSig = ""
 			}
 		}
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
-		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs,
-		ConstituentParents: iopts.constituentParents, InjectedContext: mergedRefs,
+		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: appendRefs(nil, a.EvidenceRefs...),
+		ConstituentParents: iopts.constituentParents, InjectedContext: contextRefs,
 		Cases: a.Cases, QuotaExempt: internalQuotaExempt, ExemptReason: iopts.exemptReason, GateSignature: gateSig,
 	})
 	if strings.TrimSpace(a.Friction) != "" {
@@ -2007,7 +2013,9 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	if werr != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "workspace:record_restore_failed", werr)
 	}
-	clearPendingSessionRefs(o.Dir)
+	if cerr := clearPendingSessionRefs(ctx, o.Dir, s.WorkerID); cerr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", cerr)
+	}
 	return map[string]any{
 		"campaign":        o.ID,
 		"path":            a.Path,

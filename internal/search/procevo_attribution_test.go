@@ -67,14 +67,14 @@ func TestSettleSubmissionAttributionQuickMaturityAndPeakGate(t *testing.T) {
 
 	// 3. Peak breakthrough (+30%) bumps helpful; later local recovery (+12%) below peak must NOT bump helpful.
 	peakWin := store.Submission{
-		ID:           "sub-peak",
-		CampaignID:   o.ID,
-		Purpose:      campaign.PurposeScore,
-		State:        store.SubmissionDone,
-		SourceSHA256: "sha-peak",
-		ResultJSON:   `{"verdict":"GAIN","gain_vs_baseline_pct":30.0}`,
+		ID:              "sub-peak",
+		CampaignID:      o.ID,
+		Purpose:         campaign.PurposeScore,
+		State:           store.SubmissionDone,
+		SourceSHA256:    "sha-peak",
+		InjectedContext: []string{bid},
+		ResultJSON:      `{"verdict":"GAIN","gain_vs_baseline_pct":30.0}`,
 	}
-	addPendingSessionRefs(dir, bid)
 	svc.settleSubmissionAttribution(ctx, o, peakWin)
 	afterPeak, _ := db.ListActivePlaybookBullets(ctx, "global", 10)
 	if afterPeak[0].HelpfulCount != baseHelpful+1 {
@@ -82,14 +82,14 @@ func TestSettleSubmissionAttributionQuickMaturityAndPeakGate(t *testing.T) {
 	}
 
 	recoveryWin := store.Submission{
-		ID:           "sub-rec",
-		CampaignID:   o.ID,
-		Purpose:      campaign.PurposeScore,
-		State:        store.SubmissionDone,
-		SourceSHA256: "sha-rec",
-		ResultJSON:   `{"verdict":"GAIN","gain_vs_baseline_pct":12.0}`,
+		ID:              "sub-rec",
+		CampaignID:      o.ID,
+		Purpose:         campaign.PurposeScore,
+		State:           store.SubmissionDone,
+		SourceSHA256:    "sha-rec",
+		InjectedContext: []string{bid},
+		ResultJSON:      `{"verdict":"GAIN","gain_vs_baseline_pct":12.0}`,
 	}
-	addPendingSessionRefs(dir, bid)
 	svc.settleSubmissionAttribution(ctx, o, recoveryWin)
 	afterRecovery, _ := db.ListActivePlaybookBullets(ctx, "global", 10)
 	if afterRecovery[0].HelpfulCount != baseHelpful+1 {
@@ -98,14 +98,14 @@ func TestSettleSubmissionAttributionQuickMaturityAndPeakGate(t *testing.T) {
 
 	// 4. New global champion (+5% vs parent, +36.5% vs baseline) MUST bump helpful even though parent delta < 30%.
 	newChamp := store.Submission{
-		ID:           "sub-champ2",
-		CampaignID:   o.ID,
-		Purpose:      campaign.PurposeScore,
-		State:        store.SubmissionDone,
-		SourceSHA256: "sha-champ2",
-		ResultJSON:   `{"verdict":"GAIN","gain_vs_parent_pct":5.0,"gain_vs_baseline_pct":36.5}`,
+		ID:              "sub-champ2",
+		CampaignID:      o.ID,
+		Purpose:         campaign.PurposeScore,
+		State:           store.SubmissionDone,
+		SourceSHA256:    "sha-champ2",
+		InjectedContext: []string{bid},
+		ResultJSON:      `{"verdict":"GAIN","gain_vs_parent_pct":5.0,"gain_vs_baseline_pct":36.5}`,
 	}
-	addPendingSessionRefs(dir, bid)
 	svc.settleSubmissionAttribution(ctx, o, newChamp)
 	afterChamp2, _ := db.ListActivePlaybookBullets(ctx, "global", 10)
 	if afterChamp2[0].HelpfulCount != baseHelpful+2 {

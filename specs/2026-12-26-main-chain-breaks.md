@@ -22,7 +22,7 @@
 
 ## 约束与必须保持的契约
 
-- 架构契约 `docs/arch-contract.json`，依赖方向 `L0→L4`；规范包归属不变：`internal/proc`（文件锁）、`internal/scheduler`（槽位）、`internal/store`（查询与清理）、`internal/probe`（探针事件来源）。
+- 架构契约 `docs/arch-contract.json`，依赖方向 `L0→L4`；规范包归属不变：`internal/proc`（文件锁）、`internal/scheduler`（槽位）、`internal/store`（查询与清理）、`internal/probe`（探针事件来源）、`internal/tools`（MCP 工具定义，本次不改）。
 - `KARSI_GPU_LOCK_DIR` 优先级最高；`docs/architecture.md` 环境变量表写明默认值是 `/tmp/karsi-gpu-locks-<uid>`。
 - `active_context_refs.json` 与 `ratchet_pool.json` 的字段名不变，旧文件可读。
 - Schema 保持 12；只读打开旧库时缺列也能审计。

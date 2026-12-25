@@ -48,7 +48,6 @@ type Candidate struct {
 	RooflineRho     float64         `json:"roofline_rho,omitempty"`
 	RegsPerThread   int             `json:"regs_per_thread,omitempty"`
 	SMemBytes       int             `json:"smem_bytes,omitempty"`
-	HasExplicitRefs bool            `json:"-"`
 	// Confirmed is set by the post-loop champion re-test (nil = not re-tested).
 	Confirmed      *bool    `json:"confirmed,omitempty"`
 	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`

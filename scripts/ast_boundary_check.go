@@ -975,7 +975,7 @@ func runAuditChainGates(root string) int {
 						continue
 					}
 					isRead := calls["ReadFile"] || calls["Open"]
-					isWrit := calls["WriteFile"] || calls["Rename"] || calls["OpenFile"]
+					isWrit := calls["WriteFile"] || calls["Rename"] || calls["OpenFile"] || calls["replaceFile"]
 					refsByArtifact[art] = append(refsByArtifact[art], fileRef{
 						pkgFile: rel,
 						fnName:  fd.Name.Name,

@@ -173,8 +173,12 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 }
 
 func (l *agentLauncher) mcpArgs() []string {
-	return []string{"mcp", "--campaign-root", l.service.Root, "--no-finish",
+	args := []string{"mcp", "--campaign-root", l.service.Root, "--no-finish",
 		"--root", filepath.Join(l.service.Root, "memory"), "--queue-dir", filepath.Join(l.service.Root, "mcp-queue")}
+	if l.workerID > 0 {
+		args = append(args, "--worker", strconv.Itoa(l.workerID))
+	}
+	return args
 }
 
 // stopHookState counts how often the agent wanted to stop without a new submission in between.

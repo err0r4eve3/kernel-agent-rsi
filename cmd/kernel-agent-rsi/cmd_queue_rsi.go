@@ -121,6 +121,7 @@ func cmdMCP(args []string) error {
 	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "runtime root directory of campaigns (env KARSI_ROOT)")
 	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
 	noFinish := fs.Bool("no-finish", false, "leave out campaign_finish; campaign run re-tests and closes the campaign itself")
+	worker := fs.String("worker", "", "ID of the parallel agent that this server serves; campaign run sets it for each worker")
 	writeCfg := fs.String("write-config", "", "upsert kernel-agent-rsi into an MCP JSON config file and exit")
 	var extraRoots []string
 	roots := []string{"."}
@@ -143,6 +144,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
+	campaigns.WorkerID = strings.TrimSpace(*worker)
 	roots = append(roots, campaigns.Root)
 
 	rootExplicit, qdirExplicit := false, false

@@ -312,10 +312,12 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 					Case    int            `json:"case"`
 					Axes    map[string]any `json:"axes"`
 					Tensors []struct {
-						Name  string  `json:"name"`
-						Shape []int64 `json:"shape"`
-						DType string  `json:"dtype"`
-						NumEl int64   `json:"numel"`
+						Name          string   `json:"name"`
+						Shape         []int64  `json:"shape"`
+						DType         string   `json:"dtype"`
+						NumEl         int64    `json:"numel"`
+						ValidFraction *float64 `json:"valid_fraction"`
+						ValidRule     string   `json:"valid_rule"`
 					} `json:"tensors"`
 				} `json:"cases"`
 			}
@@ -327,6 +329,20 @@ func (r *optimizeRun) solFloorsUs() map[int]float64 {
 					continue
 				}
 				attendedTokens := attendedKVTokensFromAxes(wc.Axes)
+				for _, t := range wc.Tensors {
+					low := strings.ToLower(t.Name)
+					if t.NumEl > 0 && t.ValidFraction != nil && strings.Contains(t.ValidRule, ">= 0") &&
+						(strings.Contains(low, "indices") || strings.Contains(low, "table")) {
+						validIdx := int64(math.Ceil(float64(t.NumEl) * (*t.ValidFraction)))
+						if strings.Contains(low, "table") {
+							ps := max(int64(1), axisInt64(wc.Axes, "page_size"))
+							validIdx *= ps
+						}
+						if validIdx > 0 && (attendedTokens <= 0 || validIdx < attendedTokens) {
+							attendedTokens = validIdx
+						}
+					}
+				}
 				var readBytes int64
 				for _, t := range wc.Tensors {
 					if t.NumEl <= 0 {
@@ -371,32 +387,39 @@ func sumRooflineFlops(raw json.RawMessage) float64 {
 	return 0
 }
 
+func axisInt64(axes map[string]any, k string) int64 {
+	if len(axes) == 0 {
+		return 0
+	}
+	v, ok := axes[k]
+	if !ok {
+		return 0
+	}
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	default:
+		return 0
+	}
+}
+
 func attendedKVTokensFromAxes(axes map[string]any) int64 {
 	if len(axes) == 0 {
 		return 0
 	}
-	asInt := func(k string) int64 {
-		v, ok := axes[k]
-		if !ok {
-			return 0
-		}
-		switch x := v.(type) {
-		case float64:
-			return int64(x)
-		case int64:
-			return x
-		case int:
-			return int64(x)
-		default:
-			return 0
-		}
-	}
-	ps := max(int64(1), asInt("page_size"))
-	if nkv := asInt("num_kv_indices"); nkv > 0 {
+	ps := max(int64(1), axisInt64(axes, "page_size"))
+	if nkv := axisInt64(axes, "num_kv_indices"); nkv > 0 {
 		return nkv * ps
 	}
-	if nt, tk := asInt("num_tokens"), asInt("topk"); nt > 0 && tk > 0 {
+	if nt, tk := axisInt64(axes, "num_tokens"), axisInt64(axes, "topk"); nt > 0 && tk > 0 {
 		return nt * tk
+	}
+	if bs, mnp := axisInt64(axes, "batch_size"), axisInt64(axes, "max_num_pages"); bs > 0 && mnp > 0 {
+		return bs * mnp * ps
 	}
 	return 0
 }

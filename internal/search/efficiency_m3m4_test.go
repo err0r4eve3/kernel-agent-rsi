@@ -411,4 +411,31 @@ func TestSingleLineCaseWorkloadsAndBottleneckSaturationSignature(t *testing.T) {
 	if bScore != "MEM_BANDWIDTH_BOUND" || roofScore != 56.0 {
 		t.Fatalf("expected ScoreOutcome bucket fallback MEM_BANDWIDTH_BOUND/56.0, got bound=%q roof=%.1f", bScore, roofScore)
 	}
+
+	// Regression for Wave 2 fi-dsa-l4-h1: sparse -1 padded index tensors must discount unused KV cache pool pages
+	// in solFloorsUs() so a 10% sparse workload does not falsely report 100% ROOFLINE_SATURATED.
+	dsaDir := t.TempDir()
+	dsaWL := `{
+  "cases": [{
+    "case": 1,
+    "axes": {"num_tokens": 12, "topk": 2048, "page_size": 64},
+    "tensors": [
+      {"name": "ckv_cache", "shape": [6000, 64, 1, 512], "dtype": "bfloat16", "numel": 196608000},
+      {"name": "sparse_indices", "shape": [12, 2048], "dtype": "int32", "numel": 24576, "valid_fraction": 0.10, "valid_rule": "index >= 0"}
+    ]
+  }]
+}`
+	if err := os.WriteFile(filepath.Join(dsaDir, "workloads.json"), []byte(dsaWL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bw300 := 300.0
+	dsaRun := &optimizeRun{
+		outDir: dsaDir,
+		cfg:    OptimizeConfig{Cases: []int{1}, ArchSpec: &verify.ArchSpec{CopyBandwidthGBPS: &bw300}},
+	}
+	floors := dsaRun.solFloorsUs()
+	// 10% of 24,576 indices = 2,458 valid tokens * 512 * 2B = ~2.52 MB + 98 KB indices -> ~8.7 us at 300 GB/s (NOT ~84 MB / 280 us!).
+	if floors[1] <= 5.0 || floors[1] >= 20.0 {
+		t.Fatalf("expected sparse valid_fraction-discounted floor in (5, 20) us at 300 GB/s, got %.3f us", floors[1])
+	}
 }

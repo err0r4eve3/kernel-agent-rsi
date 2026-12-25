@@ -84,7 +84,6 @@ type Archive struct {
 	All         []*Candidate
 	PerCaseBest map[int]*Candidate
 	byID        map[string]*Candidate
-	seenHash    map[string]bool
 	islands     []map[string]*Candidate // per-island MAP-Elites grid keyed by "x:y"
 	step        int
 }
@@ -114,14 +113,8 @@ func NewArchive(strategy Strategy, beamWidth, numIslands, migrationInterval int)
 		ExploreC:          1.414,
 		PerCaseBest:       make(map[int]*Candidate),
 		byID:              make(map[string]*Candidate),
-		seenHash:          make(map[string]bool),
 		islands:           islands,
 	}
-}
-
-// Seen reports whether identical source content was already evaluated.
-func (a *Archive) Seen(sourceContent string) bool {
-	return a.seenHash[hashContent(sourceContent)]
 }
 
 // Record adds a candidate to the archive, updates lineage MCTS value, MAP-Elites cell,
@@ -133,9 +126,6 @@ func (a *Archive) Record(c Candidate, sourceContent string) bool {
 	}
 	if c.SourceHash == "" && sourceContent != "" {
 		c.SourceHash = hashContent(sourceContent)
-	}
-	if c.SourceHash != "" {
-		a.seenHash[c.SourceHash] = true
 	}
 	cp := c
 	if cp.Visits == 0 {
@@ -255,10 +245,9 @@ func (a *Archive) rebuildDerived() {
 }
 
 // dropStaleSources invalidates candidates whose source file no longer matches the recorded hash, and
-// returns how many valid ones it dropped. It calls keep for every file that still holds the measured
-// code. A file that cannot be read may come back, so its candidate stays as it is; missing lists the
+// returns how many valid ones it dropped. A file that cannot be read may come back, so its candidate stays as it is; missing lists the
 // errors of those that a search could still build on.
-func (a *Archive) dropStaleSources(keep func(source string)) (dropped int, missing []string) {
+func (a *Archive) dropStaleSources() (dropped int, missing []string) {
 	specialist := make(map[*Candidate]bool, len(a.PerCaseBest))
 	for _, c := range a.PerCaseBest {
 		specialist[c] = true
@@ -278,7 +267,6 @@ func (a *Archive) dropStaleSources(keep func(source string)) (dropped int, missi
 			c.SourcePath = abs
 		}
 		if hashContent(string(b)) == c.SourceHash {
-			keep(string(b))
 			continue
 		}
 		c.StaleSource = "source file was changed after the measurement"
@@ -288,7 +276,6 @@ func (a *Archive) dropStaleSources(keep func(source string)) (dropped int, missi
 		c.Valid = false
 		c.Staged = false
 		c.StagingRemaining = 0
-		delete(a.seenHash, c.SourceHash) // the code may be proposed and measured again
 	}
 	a.rebuildDerived()
 	return dropped, missing
@@ -730,9 +717,6 @@ func LoadArchive(path string) (*Archive, error) {
 		}
 		a.All = append(a.All, c)
 		a.byID[c.ID] = c
-		if c.SourceHash != "" && c.StaleSource == "" {
-			a.seenHash[c.SourceHash] = true
-		}
 		a.placeInGrid(c)
 	}
 	for cid, id := range doc.PerCaseBestIDs {

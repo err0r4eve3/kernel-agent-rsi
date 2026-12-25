@@ -6,7 +6,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -473,61 +472,4 @@ func (lh *longHorizonEngine) ActiveHint() string {
 		return ""
 	}
 	return lh.activeHint
-}
-
-// PlateauTurns returns consecutive evaluations without improving Best (0 when disabled).
-func (lh *longHorizonEngine) PlateauTurns() int {
-	if lh == nil || lh.pop == nil {
-		return 0
-	}
-	return lh.pop.PlateauTurns()
-}
-
-func shouldProfileCandidateByCluster(arch *Archive, candID string, gainPct float64, diag *verify.CompilerDiagReport, k int) bool {
-	if arch == nil || len(arch.All) < k {
-		return true
-	}
-	pts := make([]profiler.ClusterBehavior5D, 0, len(arch.All)+1)
-	for _, c := range arch.All {
-		if c == nil || !c.Valid {
-			continue
-		}
-		pts = append(pts, profiler.ClusterBehavior5D{
-			ID:                   c.ID,
-			NormLatency:          1.0 - c.SpeedupPct/100.0,
-			RegsPerThread:        c.RegsPerThread,
-			OnchipSRAMBytes:      c.SMemBytes,
-			ThreadsPerBlock:      256,
-			TheoreticalOccupancy: 0.5,
-		})
-	}
-	regs, smem := 0, 0
-	if diag != nil {
-		if diag.MaxRegistersPerThread != nil {
-			regs = int(*diag.MaxRegistersPerThread)
-		}
-		for _, gr := range diag.GenericResources {
-			if int(gr.SmemBytes) > smem {
-				smem = int(gr.SmemBytes)
-			}
-		}
-	}
-	pts = append(pts, profiler.ClusterBehavior5D{
-		ID:                   candID,
-		NormLatency:          1.0 - gainPct/100.0,
-		RegsPerThread:        regs,
-		OnchipSRAMBytes:      smem,
-		ThreadsPerBlock:      256,
-		TheoreticalOccupancy: 0.5,
-	})
-	if len(pts) <= k {
-		return true
-	}
-	centroids, _ := profiler.SelectProfileCentroids(pts, k)
-	for _, cid := range centroids {
-		if cid == candID {
-			return true
-		}
-	}
-	return false
 }

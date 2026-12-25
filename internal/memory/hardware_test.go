@@ -390,7 +390,7 @@ func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
 	if err != nil || len(names) < 4 {
 		t.Fatalf("ListNotes expected >=4 clean notes, got %d err=%v", len(names), err)
 	}
-	if q := st.quarantinedNotes(); len(q) != 0 {
+	if q := st.quarantined; len(q) != 0 {
 		t.Fatalf("expected 0 quarantined notes, got %+v", q)
 	}
 	for _, name := range names {

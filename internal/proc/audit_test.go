@@ -21,12 +21,11 @@ func TestHelperEscape(t *testing.T) {
 }
 
 func TestSecretsStrippedFromChildren(t *testing.T) {
-	secret := []string{"KARSI_LLM_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "OPENAI_APIKEY", "LITELLM_MASTER_KEY", "OPENAI_KEY", "MY_PRIVATE_KEY", "CUSTOM_MARKED_CRED"}
+	secret := []string{"KARSI_LLM_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "OPENAI_APIKEY", "LITELLM_MASTER_KEY", "OPENAI_KEY", "MY_PRIVATE_KEY"}
 	plain := []string{"TOKENIZERS_PARALLELISM", "MAX_TOKENS", "KEY_CACHE_DIR", "KEYBOARD", "CUDA_VISIBLE_DEVICES"}
 	for _, n := range append(append([]string{}, secret...), plain...) {
 		t.Setenv(n, "v-"+n)
 	}
-	markSecretEnv("CUSTOM_MARKED_CRED")
 	run := func(opts RunOptions) string {
 		opts.Command = []string{"/usr/bin/env"}
 		res, err := RunIsolated(context.Background(), opts)

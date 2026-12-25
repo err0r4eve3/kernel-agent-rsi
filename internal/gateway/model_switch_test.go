@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +29,9 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 	campDir := t.TempDir()
 	stateFile := RouteStatePath(campDir)
 
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	gw, err := Start(Config{
+		AuditLogPath: auditPath,
 		Rules: []EgressRule{{
 			Hostnames: []string{"llm.internal.example"},
 			Upstream:  up.URL,
@@ -158,7 +161,10 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 		t.Fatalf("expected return to strong model on plateau_escape, got %v", got3["model"])
 	}
 
-	evs := gw.auditEvents()
+	evs, err := ReadAuditLog(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	foundFastAudit := false
 	for _, ev := range evs {
 		if strings.Contains(ev.RoutedModel, "deepseek-v4.1-flash") {

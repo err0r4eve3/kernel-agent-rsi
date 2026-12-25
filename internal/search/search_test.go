@@ -44,22 +44,6 @@ func TestArchiveStrategiesAndMigration(t *testing.T) {
 		if p := a.SelectParent(1); p == nil {
 			t.Fatalf("strategy %s: SelectParent returned nil", strat)
 		}
-		if !a.Seen("src1") {
-			t.Fatalf("strategy %s: expected content dedup hit", strat)
-		}
-	}
-}
-
-func TestComputeParetoFrontierAndLift(t *testing.T) {
-	pts := []CostPoint{
-		{ID: "p1", Speedup: 1.2, TotalCostUSD: 1.0, Valid: true},
-		{ID: "p2", Speedup: 1.1, TotalCostUSD: 2.0, Valid: true},
-		{ID: "p3", Speedup: 1.6, TotalCostUSD: 3.0, Valid: true},
-		{ID: "p4", Speedup: 2.0, TotalCostUSD: 4.0, Valid: false},
-	}
-	rep := ComputePareto(pts)
-	if rep.ValidCount != 3 || len(rep.Frontier) != 2 || rep.BestSpeedup != 1.6 || rep.ParetoLift <= 0 {
-		t.Fatalf("unexpected Pareto report: %+v", rep)
 	}
 }
 

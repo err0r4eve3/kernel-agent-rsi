@@ -53,89 +53,6 @@ func DefaultEagleConfig() EagleConfig {
 	}
 }
 
-// Scalarizer reduces multi-objective vectors into a single scalar score to maximize
-// (distilled from OSS Vizier's scalarizing_designer.py).
-type Scalarizer struct {
-	Mode    string    // "weighted_sum" | "chebyshev"
-	Weights []float64 // positive weights summing to 1 (normalized automatically)
-}
-
-// scalarObjective computes a scalar score (higher is better) for objectives.
-func (sc Scalarizer) scalarObjective(objectives []float64) float64 {
-	if len(objectives) == 0 {
-		return 0
-	}
-	w := sc.Weights
-	if len(w) != len(objectives) {
-		w = make([]float64, len(objectives))
-		for i := range w {
-			w[i] = 1.0 / float64(len(objectives))
-		}
-	}
-	sumW := 0.0
-	for _, x := range w {
-		if x > 0 {
-			sumW += x
-		}
-	}
-	if sumW <= 0 {
-		sumW = 1.0
-	}
-	weightedSum := 0.0
-	for i, v := range objectives {
-		wi := w[i] / sumW
-		if wi < 0 {
-			wi = 0
-		}
-		weightedSum += wi * v
-	}
-	if sc.Mode == "chebyshev" {
-		// Standard inverse-weight augmented Chebyshev (maximization): higher weight means
-		// that objective is more important, so a candidate only scores high when its
-		// weighted regret from zero/utopia is balanced (weighted_sum dominates direction
-		// while min term penalizes collapsing any objective proportionally to its weight).
-		// Using (1-wi) for the floor term ensures higher weight actually prioritizes objective i.
-		// Ref: scalarized(v) = min_i(v_i / max(w_i, eps)) would invert preference; instead
-		// for maximization over non-negative gains with reference 0 we use the weighted linear
-		// projection adjusted by weighted worst shortfall from the ideal 1.0*max.
-		maxV := objectives[0]
-		for _, v := range objectives[1:] {
-			if v > maxV {
-				maxV = v
-			}
-		}
-		worstRegret := 0.0
-		for i, v := range objectives {
-			wi := w[i] / sumW
-			if wi < 0 {
-				wi = 0
-			}
-			regret := wi * (maxV - v)
-			if regret > worstRegret {
-				worstRegret = regret
-			}
-		}
-		return (maxV - worstRegret) + 0.05*weightedSum
-	}
-	return weightedSum
-}
-
-// randomChebyshevScalarizer draws positive simplex weights for Pareto frontier sweeps.
-func randomChebyshevScalarizer(rng *rand.Rand, n int) Scalarizer {
-	w := make([]float64, n)
-	sum := 0.0
-	for i := range w {
-		// Exponential(1) normalized gives uniform Dirichlet(1,...,1) weights.
-		v := -math.Log(math.Max(1e-12, rng.Float64()))
-		w[i] = v
-		sum += v
-	}
-	for i := range w {
-		w[i] /= sum
-	}
-	return Scalarizer{Mode: "chebyshev", Weights: w}
-}
-
 // Firefly is a single active cluster center inside EagleOptimizer's pool.
 type Firefly struct {
 	ID           int
@@ -241,19 +158,6 @@ func NewEagleOptimizer(space Space, cfg EagleConfig) (*EagleOptimizer, error) {
 		maxPool:   maxPool,
 		warmup:    warmup,
 	}, nil
-}
-
-// poolSize returns the current number of active fireflies.
-func (e *EagleOptimizer) poolSize() int { return len(e.pool) }
-
-// Best returns the highest-objective feasible firefly observed so far.
-func (e *EagleOptimizer) Best() (Firefly, bool) {
-	if e.bestFly == nil {
-		return Firefly{}, false
-	}
-	cp := *e.bestFly
-	cp.DNA = cp.DNA.Clone()
-	return cp, true
 }
 
 // Suggest proposes the next DNA candidate along with its (trialID, parentFlyID).

@@ -108,7 +108,9 @@ esac
 	if !strings.Contains(prof, "med=12.5us") {
 		t.Fatalf("unexpected profile text: %q", prof)
 	}
-	pgid := rw.pgid()
+	rw.mu.Lock()
+	pgid := rw.pgidLocked()
+	rw.mu.Unlock()
 	if pgid <= 0 {
 		t.Fatalf("expected positive worker PGID, got %d", pgid)
 	}

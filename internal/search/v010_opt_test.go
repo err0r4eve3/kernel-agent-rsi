@@ -60,7 +60,3 @@ func TestAutotuneForwardsLintPolicyAndSharedCache(t *testing.T) {
 		}
 	}
 }
-
-type failingPlannerOnce struct {
-	calls int
-}

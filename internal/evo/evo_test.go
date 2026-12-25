@@ -42,7 +42,6 @@ func TestConditionalDNASpace(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	rng := rand.New(rand.NewSource(7))
 	dna := DNA{
 		"ARCH_MODE":      "flash",
 		"BLOCK_M":        float64(64),
@@ -67,25 +66,21 @@ func TestConditionalDNASpace(t *testing.T) {
 		t.Fatalf("expected PERSISTENT=yes, got %q", flat["PERSISTENT"])
 	}
 
-	// Mutate at rate=1.0 repeatedly; every child must contain only active branch keys.
-	for i := 0; i < 40; i++ {
-		child := space.mutate(rng, dna, 1.0)
-		if child["SPLIT_KV"] == "on" {
-			if _, ok := child["NUM_SPLITS"]; !ok {
-				t.Fatal("expected NUM_SPLITS when SPLIT_KV=on")
-			}
-			if _, ok := child["PERSISTENT"]; ok {
-				t.Fatal("stale PERSISTENT must be dropped when SPLIT_KV=on")
-			}
-		} else {
-			if _, ok := child["PERSISTENT"]; !ok {
-				t.Fatal("expected PERSISTENT when SPLIT_KV=off")
-			}
-			if _, ok := child["NUM_SPLITS"]; ok {
-				t.Fatal("stale NUM_SPLITS must be dropped when SPLIT_KV=off")
+}
+
+// randomDNA draws every active gene at random; it is the baseline that Eagle has to beat.
+func randomDNA(specs []ParamSpec, rng *rand.Rand) DNA {
+	dna := make(DNA)
+	for _, sp := range specs {
+		v := sampleSpecRandom(rng, sp)
+		dna[sp.Name] = v
+		if branch, ok := v.(string); ok && sp.Type == ParamOneOf {
+			for k, bv := range randomDNA(sp.Branches[branch], rng) {
+				dna[k] = bv
 			}
 		}
 	}
+	return dna
 }
 
 func syntheticKernelObjective(dna DNA) (float64, bool) {
@@ -149,7 +144,7 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 	if err := opt2.LoadFromStore(ctx, db, "eagle-study"); err != nil {
 		t.Fatalf("LoadFromStore: %v", err)
 	}
-	if opt2.poolSize() == 0 {
+	if len(opt2.pool) == 0 {
 		t.Fatal("expected non-empty restored firefly pool")
 	}
 
@@ -158,9 +153,9 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 		obj, feas := syntheticKernelObjective(dna)
 		opt2.Update(tid, fid, dna, obj, feas)
 	}
-	best, ok := opt2.Best()
-	if !ok || !best.Feasible {
-		t.Fatalf("expected feasible best fly, got ok=%v best=%+v", ok, best)
+	best := opt2.bestFly
+	if best == nil || !best.Feasible {
+		t.Fatalf("expected feasible best fly, got %+v", best)
 	}
 	if best.Objective < 34.0 {
 		t.Fatalf("expected Eagle to converge near optimum (>34), got %.2f (%v)", best.Objective, space.FlattenActive(best.DNA))
@@ -172,7 +167,7 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 		rng := rand.New(rand.NewSource(s))
 		rBest := math.Inf(-1)
 		for i := 0; i < 80; i++ {
-			obj, feas := syntheticKernelObjective(space.sampleRandom(rng))
+			obj, feas := syntheticKernelObjective(randomDNA(space.Params, rng))
 			if feas && obj > rBest {
 				rBest = obj
 			}
@@ -185,36 +180,10 @@ func TestEagleStrategyConvergenceAndStorePersistence(t *testing.T) {
 	}
 }
 
-func TestMultiObjectiveChebyshevScalarizer(t *testing.T) {
-	rng := rand.New(rand.NewSource(11))
-	sLat := Scalarizer{Mode: "chebyshev", Weights: []float64{0.8, 0.2}}
-	sReg := Scalarizer{Mode: "chebyshev", Weights: []float64{0.2, 0.8}}
-
-	candFastHighReg := []float64{10.0, 2.0}
-	candSlowLowReg := []float64{2.0, 10.0}
-	candBalanced := []float64{7.0, 7.0}
-
-	if sLat.scalarObjective(candFastHighReg) <= sLat.scalarObjective(candSlowLowReg) {
-		t.Fatal("latency-heavy scalarizer should prefer fast candidate")
-	}
-	if sReg.scalarObjective(candSlowLowReg) <= sReg.scalarObjective(candFastHighReg) {
-		t.Fatal("register-heavy scalarizer should prefer low-reg candidate")
-	}
-	sBal := randomChebyshevScalarizer(rng, 2)
-	if len(sBal.Weights) != 2 || math.Abs(sBal.Weights[0]+sBal.Weights[1]-1.0) > 1e-6 {
-		t.Fatalf("expected normalized random simplex weights, got %v", sBal.Weights)
-	}
-	if sBal.scalarObjective(candBalanced) <= 0 {
-		t.Fatal("expected positive scalar score for balanced candidate")
-	}
-}
-
-func TestFunSearchIslandsClustersResetAndSimplicity(t *testing.T) {
+func TestIslandAnnealingAndReset(t *testing.T) {
 	pop := NewPopulation(PopulationConfig{
 		NumIslands:    4,
 		ResetInterval: 100, // trigger manually below
-		TempInit:      0.5,
-		TempPeriod:    10,
 		SigQuantStep:  0.5,
 		Seed:          21,
 	})
@@ -222,40 +191,6 @@ func TestFunSearchIslandsClustersResetAndSimplicity(t *testing.T) {
 	// Same cluster signature on island 0: short vs verbose implementation.
 	pop.Record(Node{ID: "verbose", Island: 0, Code: strings.Repeat("x", 400), Objective: 10.0, CaseSpeedups: map[int]float64{1: 10.0}, Valid: true})
 	pop.Record(Node{ID: "concise", Island: 0, Code: "fast()", Objective: 10.0, CaseSpeedups: map[int]float64{1: 10.0}, Valid: true})
-
-	conciseHits := 0
-	for i := 0; i < 200; i++ {
-		batch := pop.samplePromptBatch(0, 1)
-		if len(batch) == 1 && batch[0].ID == "concise" {
-			conciseHits++
-		}
-	}
-	if conciseHits < 120 {
-		t.Fatalf("expected simplicity bias to favor concise program (>120/200), got %d", conciseHits)
-	}
-
-	// Verify annealing schedule decreases temperature within a period.
-	t0 := pop.IslandTemperature(0)
-	pop.Record(Node{ID: "p2", Island: 0, Code: "a", Objective: 15.0, CaseSpeedups: map[int]float64{1: 15.0}, Valid: true})
-	t1 := pop.IslandTemperature(0)
-	if t1 >= t0 {
-		t.Fatalf("expected cyclic temperature to anneal downward (t0=%.4f, t1=%.4f)", t0, t1)
-	}
-
-	// Sample with a moderate temperature so both clusters are drawn into the prompt batch.
-	promptPop := NewPopulation(PopulationConfig{
-		NumIslands:   2,
-		TempInit:     5.0,
-		TempPeriod:   10,
-		SigQuantStep: 0.5,
-		Seed:         21,
-	})
-	promptPop.Record(Node{ID: "v0", Island: 0, Code: "base()", Objective: 10.0, CaseSpeedups: map[int]float64{1: 10.0}, Valid: true})
-	promptPop.Record(Node{ID: "v1", Island: 0, Code: "fast()", Objective: 15.0, CaseSpeedups: map[int]float64{1: 15.0}, Valid: true})
-	prompt := formatProgressivePrompt(promptPop.samplePromptBatch(0, 2))
-	if !strings.Contains(prompt, "variant_v0") || !strings.Contains(prompt, "Improved version of variant_v0") {
-		t.Fatalf("unexpected progressive prompt:\n%s", prompt)
-	}
 
 	// ResetWeakIslands must reseed weak islands (1,2,3) from winning half.
 	pop.Record(Node{ID: "isl2-win", Island: 2, Code: "win2()", Objective: 30.0, CaseSpeedups: map[int]float64{1: 30.0}, Valid: true})
@@ -270,7 +205,7 @@ func TestFunSearchIslandsClustersResetAndSimplicity(t *testing.T) {
 	}
 }
 
-func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
+func TestRegressionGateCascadeAndStore(t *testing.T) {
 	ctx := context.Background()
 	pop := NewPopulation(PopulationConfig{
 		NumIslands:          2,
@@ -291,26 +226,12 @@ func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
 		t.Fatal("expected good-child accepted")
 	}
 
-	// Beam branch assignment must skip already tried (root, vec2) and (root, vec4).
-	tasks := pop.selectBeamBranches([]string{"vec2", "vec4", "swizzle", "splitkv"}, 1)
-	for _, tk := range tasks {
-		if tk.Parent.ID == "root" && (tk.Strategy == "vec2" || tk.Strategy == "vec4") {
-			t.Fatalf("expected tried strategy %q skipped on root", tk.Strategy)
-		}
-	}
-
-	// ResumeFromNode must find historical node including regressed ones.
-	resumed, err := pop.resumeFromNode("bad-child")
-	if err != nil || resumed.ID != "bad-child" {
-		t.Fatalf("ResumeFromNode(bad-child): %v %+v", err, resumed)
-	}
-
 	// Dual-speed Cascade escalates after 3 plateau turns and resets on new best.
 	pop.Record(Node{ID: "p1", ParentID: "good-child", Objective: 12.0, Valid: true})
 	pop.Record(Node{ID: "p2", ParentID: "good-child", Objective: 12.0, Valid: true})
 	pop.Record(Node{ID: "p3", ParentID: "good-child", Objective: 12.0, Valid: true})
 	if pop.CascadeTier() != "strong" {
-		t.Fatalf("expected CascadeTier=strong after 3 plateau turns, got %q (turns=%d)", pop.CascadeTier(), pop.PlateauTurns())
+		t.Fatalf("expected CascadeTier=strong after 3 plateau turns, got %q (turns=%d)", pop.CascadeTier(), pop.plateauTurns)
 	}
 	pop.Record(Node{ID: "breakthrough", ParentID: "good-child", Objective: 26.0, Valid: true})
 	if pop.CascadeTier() != "fast" {
@@ -327,8 +248,11 @@ func TestMaxKernelBeamGateResumeCascadeAndStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range pop.nodes {
-		if err := pop.saveNodeToStore(ctx, db, "c-evo", *n); err != nil {
-			t.Fatalf("SaveNodeToStore(%s): %v", n.ID, err)
+		if err := db.UpsertSearchNode(ctx, store.SearchNodeRecord{
+			CampaignID: "c-evo", NodeID: n.ID, ParentID: n.ParentID, IslandID: n.Island, ClusterSig: n.ClusterSig,
+			Strategy: n.Strategy, CodeLen: n.CodeLen, SpeedupPct: n.Objective, Valid: n.Valid, Regressed: n.Regressed, Seq: n.Seq,
+		}); err != nil {
+			t.Fatalf("UpsertSearchNode(%s): %v", n.ID, err)
 		}
 	}
 

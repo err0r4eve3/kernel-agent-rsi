@@ -55,20 +55,6 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 	}
 }
 
-func TestRunnerFollowTimeoutReturnsDeadline(t *testing.T) {
-	attempt := filepath.Join(t.TempDir(), "att-slow")
-	if _, err := Prepare(attempt, "job-slow", []string{"/bin/sh", "-c", "sleep 2"}, nil, nil, "local", "", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Start(attempt); err != nil {
-		t.Fatal(err)
-	}
-	st, err := follow(attempt, 80*time.Millisecond, 20*time.Millisecond)
-	if err != nil || st.State != "DEADLINE_REACHED" || st.ExitCode == nil || *st.ExitCode != ExitDeadline {
-		t.Fatalf("expected DEADLINE_REACHED (75), got %+v err=%v", st, err)
-	}
-}
-
 func TestRunnerKillCleansProcessGroup(t *testing.T) {
 	tmp := t.TempDir()
 	childPIDFile := filepath.Join(tmp, "grandchild.pid")

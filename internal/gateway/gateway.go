@@ -149,8 +149,7 @@ type Gateway struct {
 	server   *http.Server
 	client   *http.Client
 
-	mu     sync.Mutex
-	events []AuditEvent
+	mu sync.Mutex
 }
 
 // Start validates rules and starts the loopback gateway listener.
@@ -201,15 +200,6 @@ func (g *Gateway) URL() string { return "http://" + g.listener.Addr().String() }
 // PlaceholderToken returns the dummy credential value placed in subprocess environments.
 func (g *Gateway) PlaceholderToken() string { return g.cfg.PlaceholderToken }
 
-// auditEvents returns a copy of all redacted audit records.
-func (g *Gateway) auditEvents() []AuditEvent {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	out := make([]AuditEvent, len(g.events))
-	copy(out, g.events)
-	return out
-}
-
 // Close gracefully drains in-flight requests (flushing pending audit records) and shuts down the gateway listener.
 func (g *Gateway) Close() error {
 	if g == nil || g.server == nil {
@@ -232,7 +222,6 @@ func (g *Gateway) record(ev AuditEvent) {
 		ev.SessionID = g.cfg.SessionID
 	}
 	g.mu.Lock()
-	g.events = append(g.events, ev)
 	auditPath := strings.TrimSpace(g.cfg.AuditLogPath)
 	if auditPath != "" {
 		if b, err := json.Marshal(ev); err == nil {

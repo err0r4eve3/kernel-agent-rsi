@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -36,8 +35,6 @@ type optimizeRun struct {
 	holdLessons bool // learn collects in lessons instead of running at once
 	lessons     []func(context.Context)
 
-	idPrefix string // "" in the first run, "s<n>-" when run n resumes a state file
-
 	probeReg     *probe.Registry
 	preflightIDs []string
 	sched        *scheduler.Scheduler
@@ -51,34 +48,23 @@ type optimizeRun struct {
 	hardwareSummary string
 
 	episodesSinceDream int
-	totalEvalMs        int64
-	points             []CostPoint
-	seenSweeps         map[string]bool
 
-	mu             sync.Mutex
-	sum            OptimizeSummary
-	arch           *Archive
-	bandit         *Bandit
-	lh             *longHorizonEngine
-	baselineUs     map[int]float64
-	seenCanonical  map[string]bool
-	noveltyGate    evo.NoveltyGate
-	noveltyArchive []string
+	mu         sync.Mutex
+	sum        OptimizeSummary
+	arch       *Archive
+	bandit     *Bandit
+	lh         *longHorizonEngine
+	baselineUs map[int]float64
 
-	firstTryAttempts int
-	firstTryValid    int
-
-	failureDigests           []string
-	episodePrefix            string // prefix of the memory episode IDs of this run
-	lastCandidateEvidence    string
-	lastProfile              string // profile of the last judged candidate, when one was taken
-	finalAblation            *FinalAblation
-	routeBaselineUs          map[measureRoute]map[int]float64            // root baselines, per timing route
-	routeSourceUs            map[measureRoute]map[string]map[int]float64 // cached timings by canonical source hash
-	lastResourceDiffSummary  string
-	lastNumericalDiagSummary string
-	lastOutcomeLine          string
-	lastGuardrailLine        string
+	failureDigests        []string
+	episodePrefix         string // prefix of the memory episode IDs of this run
+	lastCandidateEvidence string
+	lastProfile           string // profile of the last judged candidate, when one was taken
+	finalAblation         *FinalAblation
+	routeBaselineUs       map[measureRoute]map[int]float64            // root baselines, per timing route
+	routeSourceUs         map[measureRoute]map[string]map[int]float64 // cached timings by canonical source hash
+	lastOutcomeLine       string
+	lastGuardrailLine     string
 }
 
 var errWallBudgetReached = errors.New("wall_budget_reached")
@@ -172,51 +158,6 @@ func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funn
 	return rep, err
 }
 
-// tuneConfig is the shared autotune setup; it verifies the top trials at T2.
-func (r *optimizeRun) tuneConfig(ctx context.Context, templatePath string, space TuneSpace, outName string) TuneConfig {
-	tc := TuneConfig{
-		Ctx:             ctx,
-		TemplatePath:    templatePath,
-		ControlPath:     r.cfg.ControlPath,
-		Cases:           r.cfg.Cases,
-		Space:           space,
-		Adapter:         r.cfg.Adapter,
-		T1Resident:      r.cfg.T1Resident,
-		Verifier:        r.cfg.Verifier,
-		MemoryStore:     r.cfg.MemoryStore,
-		Store:           r.cfg.Store,
-		StudyID:         r.campaignID + "-" + outName,
-		ArchSpec:        r.cfg.ArchSpec,
-		EvolvedRules:    r.evolvedRules,
-		ObjectiveMode:   r.cfg.ObjectiveMode,
-		MultiFidelity:   true,
-		PromoteTopK:     maxInt(1, r.cfg.PromoteTopK),
-		CacheFile:       r.cacheFile,
-		OutputDir:       unusedPath(filepath.Join(r.outDir, outName), ""),
-		SharedCacheRoot: r.sharedCache,
-		Policy:          r.cfg.LintPolicy,
-		CaseWeights:     r.cfg.CaseWeights,
-		Seed:            r.cfg.Seed,
-		SkipT0:          r.cfg.SkipT0,
-		TimingMode:      r.cfg.TimingMode,
-		FlushBytes:      r.cfg.FlushBytes,
-		PairedProcs:     r.cfg.PairedProcs,
-		PairedSample:    r.cfg.PairedSamples,
-		Monitor:         r.cfg.Monitor,
-		DeviceIndices:   r.cfg.DeviceIndices,
-
-		RecordFile:        r.recordFile(),
-		ResultCacheFile:   r.resultCacheFile(),
-		PromotionRule:     r.cfg.PromotionRule,
-		GuardrailPct:      r.cfg.GuardrailPct,
-		GuardrailMaxPairs: r.cfg.GuardrailMaxPairs,
-	}
-	if r.cfg.ParallelCompile {
-		tc.Scheduler = r.sched
-	}
-	return tc
-}
-
 // recordFile collects the raw samples of every screen of this run, for `kernel-agent-rsi replay`.
 func (r *optimizeRun) recordFile() string { return filepath.Join(r.outDir, "recording.jsonl") }
 
@@ -225,12 +166,6 @@ func (r *optimizeRun) resultCacheFile() string {
 		return ""
 	}
 	return filepath.Join(r.outDir, "t2-results.json")
-}
-
-func (r *optimizeRun) countSweep(tr TuneReport) {
-	r.sum.Telemetry.PrecompiledTrials += tr.Precompiled
-	r.sum.Telemetry.PrecompileMs += tr.PrecompileMs
-	r.sum.Telemetry.ResultReuses += tr.Reused
 }
 
 // screenConfig is the shared funnel setup for one candidate file.

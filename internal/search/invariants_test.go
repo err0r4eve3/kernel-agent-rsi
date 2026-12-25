@@ -96,12 +96,10 @@ func checkOptimizeConfigFieldsConsumed(dir string, cliOnly map[string]bool) ([]s
 // TestOptimizeConfigFieldsConsumedInSearch guards against dead OptimizeConfig fields.
 func TestOptimizeConfigFieldsConsumedInSearch(t *testing.T) {
 	cliOnly := map[string]bool{
-		"MemoryRoot":        true,
-		"DBPath":            true,
-		"ResidentCmd":       true,
-		"DisableEarlyStop":  true,
-		"EnableAutoRouter":  true,
-		"MultiFidelityTune": true,
+		"MemoryRoot":       true,
+		"ResidentCmd":      true,
+		"DisableEarlyStop": true,
+		"EnableAutoRouter": true,
 	}
 	unread, err := checkOptimizeConfigFieldsConsumed(".", cliOnly)
 	if err != nil {

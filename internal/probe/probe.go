@@ -22,7 +22,6 @@ const (
 	KindEnvironment Kind = "environment"
 	KindProfiler    Kind = "profiler"
 	KindEndpoint    Kind = "endpoint"
-	KindLiveness    Kind = "liveness"
 )
 
 // Status reports the outcome of one probe check.

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
@@ -50,57 +49,11 @@ type BuiltinConfig struct {
 	MaxReplaceBytes    int
 	ProtectedPatterns  []string
 	SourceProvider     func() SourceSnapshot
-	// OnPatchChecked is invoked on every lint_and_check_patch call (e.g. to cache the verified patch).
-	OnPatchChecked func(res LintPatchResult, edits []patch.EditOp, overrides map[string]string)
 	// Optional GPU execution and live profiling callbacks injected by upper layers (keeps L1 decoupled).
 	QuickEvalFn     func(ctx context.Context, source string, cases []int) (any, error)
 	ProfileKernelFn func(ctx context.Context, source string, cases []int, backend string) (any, error)
 	// OnSubmit is invoked when the agent explicitly submits its finalized candidate in a GPU tool loop.
 	OnSubmit func(hypothesis, family string)
-}
-
-// SessionTracker records the latest lint_and_check_patch call in a micro-loop.
-type SessionTracker struct {
-	mu        sync.Mutex
-	Calls     int
-	HasPassed bool
-	Last      LintPatchResult
-	LastEdits []patch.EditOp
-	LastOvr   map[string]string
-}
-
-// Record stores the latest check result safely across goroutines.
-func (t *SessionTracker) Record(res LintPatchResult, edits []patch.EditOp, overrides map[string]string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.Calls++
-	t.Last = res
-	t.LastEdits = append([]patch.EditOp{}, edits...)
-	if len(overrides) > 0 {
-		t.LastOvr = make(map[string]string, len(overrides))
-		for k, v := range overrides {
-			t.LastOvr[k] = v
-		}
-	} else {
-		t.LastOvr = nil
-	}
-	if res.OK {
-		t.HasPassed = true
-	}
-}
-
-// Snapshot returns a copy of the tracker state.
-func (t *SessionTracker) snapshot() (calls int, passed bool, last LintPatchResult, edits []patch.EditOp, ovr map[string]string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	edits = append([]patch.EditOp{}, t.LastEdits...)
-	if len(t.LastOvr) > 0 {
-		ovr = make(map[string]string, len(t.LastOvr))
-		for k, v := range t.LastOvr {
-			ovr[k] = v
-		}
-	}
-	return t.Calls, t.HasPassed, t.Last, edits, ovr
 }
 
 // NewBuiltinRegistry builds the unified L1 tool set used by both orchestrate and MCP.
@@ -207,9 +160,6 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			ArchSpec:          cfg.ArchSpec,
 			EvolvedRules:      cfg.EvolvedRules,
 		})
-		if cfg.OnPatchChecked != nil {
-			cfg.OnPatchChecked(res, args.Edits, args.ParamOverrides)
-		}
 		return res.ToolSummary(), nil
 	})
 

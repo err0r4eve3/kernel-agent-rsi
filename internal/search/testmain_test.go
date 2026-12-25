@@ -71,7 +71,6 @@ func (r *optimizeRun) toolQuickEval(ctx context.Context, src string, cases []int
 }
 
 const wideParent = "l1\nalpha=0\nl2\nbeta=0\nl3\ngamma=0\nl4\ndelta=0\nl5\n"
-const lifecycleCtrl = "#define A 40\n#define B 40\n#define C 20\nint k(){return A+B+C;}\n"
 
 func shellAdapter(t *testing.T, dir, compile, check, bench string) *adapter.Runner {
 	t.Helper()

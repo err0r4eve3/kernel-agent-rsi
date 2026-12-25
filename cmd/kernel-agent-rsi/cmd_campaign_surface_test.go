@@ -65,13 +65,13 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	staged := prestageWorkspaceBaseline(ws, refFile)
-	snap := buildSessionSnapshot(ws, search.CampaignNextView{
+	snap := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
 		Campaign:      "mla-decode",
 		Arch:          "rx7900xtx-gfx1100",
 		ObjectiveMode: "geomean",
 		Parent:        search.CampaignParent{ID: "root", SourcePath: refFile},
 		Workloads:     []string{"case 1: q bfloat16[1 32 128]; k_cache bfloat16[1 1024 2 128]"},
-	}, staged)
+	}, staged, 0, 1, nil)
 	if !strings.Contains(snap, "./kernel.py") || !strings.Contains(snap, "class Model") || strings.Contains(snap, "NOTES.md") {
 		t.Fatalf("unexpected Turn-1 snapshot:\n%s", snap)
 	}
@@ -167,9 +167,9 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 	if nextIdx != 2 {
 		t.Fatalf("expected nextSessionIndex=2 when orphan 001.log exists without sessions.jsonl, got %d", nextIdx)
 	}
-	nonClobber := uniqueSessionLogPath(sessDir, 1)
+	nonClobber := uniqueWorkerSessionLogPath(sessDir, 0, 1)
 	if nonClobber == orphanLog {
-		t.Fatalf("uniqueSessionLogPath must not return existing %s", orphanLog)
+		t.Fatalf("uniqueWorkerSessionLogPath must not return existing %s", orphanLog)
 	}
 }
 
@@ -185,10 +185,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	// 1. Economic rollover stays false when no submission progress or replay is below 12.5 * 8000 = 100k.
 	logPath := filepath.Join(sessDir, "001.log")
 	_ = os.WriteFile(logPath, []byte(`{"type":"result","usage":{"input_tokens":4200,"cache_read_input_tokens":32000}}`+"\n"), 0o644)
-	if ok, _ := shouldEconomicallyRolloverSession(campDir, false, 12.5); ok {
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, false, 12.5); ok {
 		t.Fatalf("must not rollover when session made 0 submission progress")
 	}
-	if ok, _ := shouldEconomicallyRolloverSession(campDir, true, 12.5); ok {
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); ok {
 		t.Fatalf("must not rollover when cached replay (32k) is below 12.5x snapshot threshold (100k)")
 	}
 
@@ -215,7 +215,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := shouldEconomicallyRolloverSession(campDir, true, 12.5); !ok || !strings.Contains(why, "plateau_escape") {
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); !ok || !strings.Contains(why, "plateau_escape") {
 		t.Fatalf("expected plateau_escape rollover, got ok=%v why=%q", ok, why)
 	}
 

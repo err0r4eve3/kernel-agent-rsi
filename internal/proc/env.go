@@ -4,7 +4,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 )
 
 // PassthroughEnv lists (comma separated) variable names children may inherit even if they look secret.
@@ -17,19 +16,7 @@ var secretPatterns = []string{
 	"CREDENTIAL", "CREDENTIALS", "ACCESS_KEY", "PRIVATE_KEY",
 }
 
-var markedSecrets sync.Map
-
-// markSecretEnv registers an extra variable name that children must not inherit by default.
-func markSecretEnv(name string) {
-	if name != "" {
-		markedSecrets.Store(name, true)
-	}
-}
-
 func isSecretEnv(name string) bool {
-	if _, ok := markedSecrets.Load(name); ok {
-		return true
-	}
 	padded := "_" + strings.ToUpper(name) + "_"
 	return strings.HasSuffix(padded, "_KEY_") || slices.ContainsFunc(secretPatterns, func(p string) bool {
 		return strings.Contains(padded, "_"+p+"_")

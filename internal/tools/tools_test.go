@@ -147,16 +147,11 @@ func TestLintAndCheckPatchRealVerifierWarp64(t *testing.T) {
 }
 
 func TestRegistrySchemasAndDispatch(t *testing.T) {
-	tracker := &SessionTracker{}
 	reg := NewBuiltinRegistry(BuiltinConfig{
 		SourceProvider: func() SourceSnapshot {
 			return SourceSnapshot{ParentSource: testWarp64Kernel, FilePath: "k.cu"}
 		},
-		OnPatchChecked: tracker.Record,
 	})
-	if len(reg.openAITools("lint_and_check_patch", "code_slice")) != 2 {
-		t.Fatalf("expected 2 OpenAI tools exported")
-	}
 	if len(reg.MCPTools()) < 3 {
 		t.Fatalf("expected >=3 MCP tools exported")
 	}
@@ -164,10 +159,6 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 	res := reg.Dispatch(context.Background(), "lint_and_check_patch", json.RawMessage(`{"edits":[{"search":"return val;","replace":"return val;"}]}`))
 	if !res.OK {
 		t.Fatalf("dispatch lint_and_check_patch failed: %+v", res)
-	}
-	calls, passed, _, _, _ := tracker.snapshot()
-	if calls != 1 || !passed {
-		t.Fatalf("expected tracker calls=1 passed=true, got %d %v", calls, passed)
 	}
 
 	sres := reg.Dispatch(context.Background(), "code_slice", json.RawMessage(`{"symbol":"warp_reduce_sum","max_bytes":1200}`))

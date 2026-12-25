@@ -484,11 +484,6 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	return ep, nil
 }
 
-// episodeDiskReads returns how many times episodes.jsonl was parsed from disk (for cache diagnostics).
-func (s *Store) episodeDiskReads() int64 {
-	return s.epDiskReads.Load()
-}
-
 // ListEpisodes returns all L2 episodes in append order, using a size+mtime generation cache
 // to avoid repeated O(N) JSONL scans inside tight search loops.
 func (s *Store) ListEpisodes() ([]Episode, error) {
@@ -912,19 +907,6 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 	s.lastPolicyHash = pHash
 	s.lastEpCount = len(eps)
 	return audits, nil
-}
-
-// quarantinedNotes returns a copy of notes currently quarantined by SyncNotes.
-func (s *Store) quarantinedNotes() map[string][]verify.LintDiagnostic {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make(map[string][]verify.LintDiagnostic, len(s.quarantined))
-	for k, v := range s.quarantined {
-		cp := make([]verify.LintDiagnostic, len(v))
-		copy(cp, v)
-		out[k] = cp
-	}
-	return out
 }
 
 // ListNotes returns all L1 note filenames and their contents sorted by name.

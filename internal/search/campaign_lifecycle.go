@@ -78,7 +78,7 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 	pReg.Register(probe.NewFuncProbe("inspect-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
 		return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"cases": len(cfg.Cases)}}
 	}))
-	sched := scheduler.New(pReg, nil, db)
+	sched := scheduler.New(pReg, db)
 	_, err := sched.Submit(ctx, scheduler.WorkItem{
 		ID:         fmt.Sprintf("%s-inspect-%d", nonEmpty(campaignID, "camp"), time.Now().UTC().UnixNano()),
 		CampaignID: campaignID,

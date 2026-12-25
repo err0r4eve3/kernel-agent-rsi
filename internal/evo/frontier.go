@@ -1,156 +1,12 @@
 package evo
 
 import (
-	"hash/fnv"
 	"math"
 	"math/rand"
 	"sort"
 	"strings"
 	"sync"
-	"unicode"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
-
-// stripCommentsForShingles drops C/C++ line and block comments so comment-only edits
-// cannot spoof ShinkaEvolve novelty rejection.
-func stripCommentsForShingles(code string) string {
-	var b strings.Builder
-	b.Grow(len(code))
-	n := len(code)
-	isPy := patch.IsPython(code)
-	for i := 0; i < n; {
-		if !isPy && i+1 < n && code[i] == '/' && code[i+1] == '/' {
-			for i < n && code[i] != '\n' {
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if !isPy && i+1 < n && code[i] == '/' && code[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(code[i] == '*' && code[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteByte(code[i])
-		i++
-	}
-	return b.String()
-}
-
-func tokenizeCode(code string) []string {
-	clean := stripCommentsForShingles(code)
-	var toks []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			toks = append(toks, cur.String())
-			cur.Reset()
-		}
-	}
-	for _, r := range clean {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
-			cur.WriteRune(r)
-		case unicode.IsSpace(r):
-			flush()
-		default:
-			flush()
-			toks = append(toks, string(r))
-		}
-	}
-	flush()
-	return toks
-}
-
-// TokenShingles extracts k-gram token FNV-1a 64-bit hashes (default k=4).
-func TokenShingles(code string, k int) map[uint64]struct{} {
-	if k <= 0 {
-		k = 4
-	}
-	toks := tokenizeCode(code)
-	out := make(map[uint64]struct{})
-	if len(toks) == 0 {
-		return out
-	}
-	if len(toks) < k {
-		h := fnv.New64a()
-		for _, t := range toks {
-			_, _ = h.Write([]byte(t))
-			_, _ = h.Write([]byte{0})
-		}
-		out[h.Sum64()] = struct{}{}
-		return out
-	}
-	for i := 0; i <= len(toks)-k; i++ {
-		h := fnv.New64a()
-		for j := 0; j < k; j++ {
-			_, _ = h.Write([]byte(toks[i+j]))
-			_, _ = h.Write([]byte{0})
-		}
-		out[h.Sum64()] = struct{}{}
-	}
-	return out
-}
-
-// CodeJaccardSimilarity returns the [0, 1] lexical k-gram overlap between two kernel snippets.
-func CodeJaccardSimilarity(a, b string, k int) float64 {
-	sa := TokenShingles(a, k)
-	sb := TokenShingles(b, k)
-	if len(sa) == 0 && len(sb) == 0 {
-		return 1.0
-	}
-	if len(sa) == 0 || len(sb) == 0 {
-		return 0.0
-	}
-	if len(sa) > len(sb) {
-		sa, sb = sb, sa
-	}
-	inter := 0
-	for h := range sa {
-		if _, ok := sb[h]; ok {
-			inter++
-		}
-	}
-	union := len(sa) + len(sb) - inter
-	if union == 0 {
-		return 0.0
-	}
-	return float64(inter) / float64(union)
-}
-
-// NoveltyGate implements ShinkaEvolve (ICLR 2026) code novelty rejection-sampling.
-type NoveltyGate struct {
-	K             int
-	MaxSimilarity float64
-}
-
-// Check returns novel=false when candidate matches any archived program at or above MaxSimilarity.
-func (g NoveltyGate) Check(candidate string, archive []string) (novel bool, maxSim float64, nearestIdx int) {
-	k := g.K
-	if k <= 0 {
-		k = 4
-	}
-	thresh := g.MaxSimilarity
-	if thresh <= 0 {
-		thresh = 0.90
-	}
-	nearestIdx = -1
-	for i, prev := range archive {
-		sim := CodeJaccardSimilarity(candidate, prev, k)
-		if sim > maxSim {
-			maxSim = sim
-			nearestIdx = i
-		}
-	}
-	return maxSim < thresh, maxSim, nearestIdx
-}
 
 // BehaviorCoords captures KernelFoundry (ICML 2026) hardware-aware MAP-Elites coordinates.
 type BehaviorCoords struct {
@@ -342,19 +198,11 @@ func EntropicPUCTScore(rewards []float64, prior float64, visits, parentVisits in
 	return u + cPUCT*prior*math.Sqrt(float64(parentVisits))/float64(1+visits)
 }
 
-// SearchPolicy defines an Arbor-style pluggable parent selection strategy.
-type SearchPolicy interface {
-	Name() string
-	SelectParent(nodes []*Node, rng *rand.Rand) *Node
-}
-
 // EntropicPUCTPolicy selects parents optimizing tail-weighted entropic utility + exploration.
 type EntropicPUCTPolicy struct {
 	Beta  float64
 	CPUCT float64
 }
-
-func (p EntropicPUCTPolicy) Name() string { return "entropic_puct" }
 
 func (p EntropicPUCTPolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 	beta := p.Beta
@@ -401,8 +249,6 @@ func (p EntropicPUCTPolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 // DeepSweepPolicy biases selection toward deep frontier nodes for aggressive rewrites.
 type DeepSweepPolicy struct{}
 
-func (DeepSweepPolicy) Name() string { return "deep_sweep" }
-
 func (DeepSweepPolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 	var best *Node
 	for _, n := range nodes {
@@ -418,8 +264,6 @@ func (DeepSweepPolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 
 // BanditExplorePolicy balances mean objective against low visit count (UCB1-style).
 type BanditExplorePolicy struct{ C float64 }
-
-func (p BanditExplorePolicy) Name() string { return "bandit_explore" }
 
 func (p BanditExplorePolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 	c := p.C

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -32,12 +31,10 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 	}
 	applyOptimizeDefaults(&cfg)
 	r := &optimizeRun{
-		cfg:           cfg,
-		runStart:      runStart,
-		baselineUs:    make(map[int]float64),
-		headroomUs:    make(map[int]float64),
-		seenCanonical: make(map[string]bool),
-		seenSweeps:    make(map[string]bool),
+		cfg:        cfg,
+		runStart:   runStart,
+		baselineUs: make(map[int]float64),
+		headroomUs: make(map[int]float64),
 	}
 	if err := r.initPaths(); err != nil {
 		return nil, err
@@ -69,11 +66,6 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 		return nil, err
 	}
 	r.applyAdaptiveFlushBytes()
-	r.noveltyGate = evo.NoveltyGate{K: 4, MaxSimilarity: cfg.NoveltyMaxSim}
-	if len(r.ctrlRaw) > 0 {
-		r.seenCanonical[CanonicalCodeHash(string(r.ctrlRaw))] = true
-		r.noveltyArchive = append(r.noveltyArchive, string(r.ctrlRaw))
-	}
 	return r, nil
 }
 
@@ -171,9 +163,6 @@ func (r *optimizeRun) initArchive() error {
 	}
 	r.arch.ControlHash = hashContent(string(r.ctrlRaw))
 	r.arch.RunSeq++
-	if r.arch.RunSeq > 1 {
-		r.idPrefix = fmt.Sprintf("s%d-", r.arch.RunSeq)
-	}
 	if r.bandit == nil {
 		r.bandit = NewBandit()
 	}
@@ -209,7 +198,7 @@ func (r *optimizeRun) resumeState() error {
 	}
 	root.SourcePath = r.cfg.ControlPath
 	loaded.RunSeq = maxInt(loaded.RunSeq, 1)
-	dropped, missing := loaded.dropStaleSources(func(src string) { r.seenCanonical[CanonicalCodeHash(src)] = true })
+	dropped, missing := loaded.dropStaleSources()
 	if len(missing) > 0 {
 		return fmt.Errorf("state file %s refers to %d candidate source files that cannot be read (first: %s): "+
 			"restore them, start in the directory of the earlier run, or use a new state file", r.archPath, len(missing), missing[0])
@@ -273,7 +262,7 @@ func (r *optimizeRun) initProbes() {
 	}
 	r.sched = r.cfg.Scheduler
 	if r.sched == nil {
-		r.sched = scheduler.New(r.probeReg, nil, r.cfg.Store)
+		r.sched = scheduler.New(r.probeReg, r.cfg.Store)
 	}
 }
 

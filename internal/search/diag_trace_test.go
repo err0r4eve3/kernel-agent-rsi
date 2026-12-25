@@ -18,7 +18,7 @@ func TestCompressDiagKeepsPythonException(t *testing.T) {
 	r := &optimizeRun{cfg: OptimizeConfig{Verifier: c}}
 	trace := "Traceback (most recent call last):\n" + strings.Repeat("  File \"/venv/triton/runtime/jit.py\", line 733, in run\n    self.compile(src, ast=ast, target=target)\n", 40) +
 		"triton.runtime.errors.MatmulError: b must be a tensor"
-	if got, _ := r.compressDiag(trace); !strings.Contains(got, "MatmulError: b must be a tensor") {
+	if got := r.compressDiag(trace); !strings.Contains(got, "MatmulError: b must be a tensor") {
 		t.Fatalf("the exception is missing from the diagnostic:\n%s", got)
 	}
 	r.recordFailureDigest(trace)

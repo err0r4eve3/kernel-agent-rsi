@@ -10,6 +10,10 @@ import (
 )
 
 func TestConstrainedDecodingCascade(t *testing.T) {
+	proposalSchema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"hypothesis": map[string]any{"type": "string"}},
+	}
 	// 1. Server accepts json_schema directly.
 	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -25,7 +29,7 @@ func TestConstrainedDecodingCascade(t *testing.T) {
 	defer srv1.Close()
 
 	c1 := NewLLMClient(map[string]RoleProfile{
-		"p": {BaseURL: srv1.URL, Model: "m1", AllowNoAPIKey: true, ResponseSchema: defaultProposalSchema(), GuidedJSON: true},
+		"p": {BaseURL: srv1.URL, Model: "m1", AllowNoAPIKey: true, ResponseSchema: proposalSchema, GuidedJSON: true},
 	})
 	resp1, err := c1.Chat(context.Background(), ChatRequest{Role: "p", Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
@@ -55,7 +59,7 @@ func TestConstrainedDecodingCascade(t *testing.T) {
 	defer srv2.Close()
 
 	c2 := NewLLMClient(map[string]RoleProfile{
-		"p": {BaseURL: srv2.URL, Model: "m2", AllowNoAPIKey: true, ResponseSchema: defaultProposalSchema(), GuidedJSON: true},
+		"p": {BaseURL: srv2.URL, Model: "m2", AllowNoAPIKey: true, ResponseSchema: proposalSchema, GuidedJSON: true},
 	})
 	resp2a, err := c2.Chat(context.Background(), ChatRequest{Role: "p", Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
@@ -97,7 +101,7 @@ func TestConstrainedDecodingCascade(t *testing.T) {
 	defer srv3.Close()
 
 	c3 := NewLLMClient(map[string]RoleProfile{
-		"p": {BaseURL: srv3.URL, Model: "m3", AllowNoAPIKey: true, ResponseSchema: defaultProposalSchema(), GuidedJSON: true, ResponseFormatJSON: true},
+		"p": {BaseURL: srv3.URL, Model: "m3", AllowNoAPIKey: true, ResponseSchema: proposalSchema, GuidedJSON: true, ResponseFormatJSON: true},
 	})
 	resp3, err := c3.Chat(context.Background(), ChatRequest{Role: "p", Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {

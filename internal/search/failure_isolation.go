@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -23,7 +22,7 @@ const defaultScreenSeed = 20260101 // the funnel's default for Seed 0
 func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	budget := r.cfg.DdminMaxTests
 	if budget < 3 || c.rep.ErrorStage != "check" || c.rep.T1FailedCase == nil || r.cfg.Adapter == nil ||
-		(!c.submitted && c.attempt >= r.cfg.MaxRepairAttempts) || r.repairWallBudgetReached() {
+		r.repairWallBudgetReached() {
 		return
 	}
 	hunks := patch.SplitHunks(c.snap.parentSource, c.src)
@@ -35,11 +34,7 @@ func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
-	start := time.Now()
 	_ = r.withDevice(ctx, func(lctx context.Context) error {
-		defer func() {
-			r.totalEvalMs += time.Since(start).Milliseconds()
-		}()
 		check := func(keep []int) (checkOutcome, error) {
 			if r.repairWallBudgetReached() {
 				return checkUnresolved, errWallBudgetReached

@@ -10,24 +10,15 @@ func TestHasRealDeviceKernelIgnoresComments(t *testing.T) {
 	if hasRealDeviceKernel(commentOnly) {
 		t.Fatal("comment-only @triton.jit must not count as a real device kernel")
 	}
-	if !isPurePyTorchControl(".py", commentOnly) {
-		t.Fatal("comment-only PyTorch module must be detected as pure PyTorch control")
-	}
 
 	realTriton := "import torch\nimport triton\n@triton.jit\ndef k(x): pass\n"
 	if !hasRealDeviceKernel(realTriton) {
 		t.Fatal("real @triton.jit must be detected as a device kernel")
 	}
-	if isPurePyTorchControl(".py", realTriton) {
-		t.Fatal("Triton module must not be detected as pure PyTorch control")
-	}
 
 	realCUDA := "__global__ void k(float* x) {}\n"
 	if !hasRealDeviceKernel(realCUDA) {
 		t.Fatal("__global__ must be detected as a device kernel")
-	}
-	if isPurePyTorchControl(".cu", realCUDA) {
-		t.Fatal(".cu file must not be detected as pure PyTorch control")
 	}
 }
 

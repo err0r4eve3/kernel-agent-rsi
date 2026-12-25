@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -23,7 +22,6 @@ import (
 
 const (
 	RunSpecSchema = "kernel-agent-rsi-run/v1"
-	ExitDeadline  = 75
 )
 
 type Spec struct {
@@ -45,7 +43,7 @@ type Manifest struct {
 }
 
 type StatusResult struct {
-	State    string `json:"state"` // PREPARED | RUNNING | SUCCEEDED | FAILED | EXITED_WITHOUT_CODE | DEADLINE_REACHED
+	State    string `json:"state"` // PREPARED | RUNNING | SUCCEEDED | FAILED | EXITED_WITHOUT_CODE
 	PID      int    `json:"pid,omitempty"`
 	ExitCode *int   `json:"exit_code,omitempty"`
 }
@@ -371,27 +369,6 @@ func Kill(attemptDir string) error {
 		}
 	}
 	return nil
-}
-
-func follow(attemptDir string, timeout time.Duration, poll time.Duration) (StatusResult, error) {
-	if poll <= 0 {
-		poll = 100 * time.Millisecond
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		st, err := Status(attemptDir)
-		if err != nil {
-			return StatusResult{}, err
-		}
-		if st.State != "RUNNING" {
-			return st, nil
-		}
-		if time.Now().After(deadline) {
-			code := ExitDeadline
-			return StatusResult{State: "DEADLINE_REACHED", ExitCode: &code}, nil
-		}
-		time.Sleep(poll)
-	}
 }
 
 func Collect(attemptDir, destDir string) (CollectSummary, error) {

@@ -94,9 +94,6 @@ func (g *GPUProbe) ID() string {
 
 func (g *GPUProbe) Kind() Kind { return KindGPU }
 
-// Backend returns the normalized backend name.
-func (g *GPUProbe) Backend() string { return g.Config.Backend }
-
 // SupportsForeignProcs reports whether the backend can list foreign compute processes.
 func (g *GPUProbe) SupportsForeignProcs() bool {
 	return g.Config.Backend == "nvidia-smi" || g.Config.Backend == "rocm-smi" || g.Config.Backend == "mx-smi"
@@ -573,15 +570,6 @@ func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 	return ordered, nil
 }
 
-// parseMxSmiPids validates `mx-smi --show-process -i <idx>` output and counts unique positive PIDs.
-func parseMxSmiPids(stdout, stderr string) (int, error) {
-	pids, err := ParseMxSmiPIDList(stdout, stderr)
-	if err != nil {
-		return 0, err
-	}
-	return len(pids), nil
-}
-
 // ParseMxSmiOpMode parses `mx-smi misc --show-op-mode -i <idx>` output.
 // Returns the raw mode label and whether the device is in maintenance mode (1 / Maintenance).
 func ParseMxSmiOpMode(stdout string) (string, bool) {
@@ -610,12 +598,6 @@ func ParseMxSmiOpMode(stdout string) (string, bool) {
 		}
 	}
 	return mode, false
-}
-
-// parseMxSmiUnavailableReason parses `mx-smi --show-unavailable-reason -i <idx>` output for device 0.
-// Returns an empty string when the device is available/normal.
-func parseMxSmiUnavailableReason(stdout string) string {
-	return ParseMxSmiUnavailableReasonForDevice(stdout, 0)
 }
 
 // ParseMxSmiUnavailableReasonForDevice parses `mx-smi --show-unavailable-reason` output scoped to deviceIdx.
@@ -647,11 +629,6 @@ func ParseMxSmiUnavailableReasonForDevice(stdout string, deviceIdx int) string {
 		return val
 	}
 	return ""
-}
-
-// parseMxSmiSGPUSliced reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for device 0.
-func parseMxSmiSGPUSliced(stdout string) bool {
-	return ParseMxSmiSGPUSlicedForDevice(stdout, 0)
 }
 
 // ParseMxSmiSGPUSlicedForDevice reports whether `mx-smi sgpu --show-mode` shows active sGPU slicing for deviceIdx.

@@ -2,10 +2,7 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,18 +20,14 @@ const (
 )
 
 type evalOutcome struct {
-	bestGainPct float64
-	hadValid    bool
-	hadDup      bool
-	staged      bool
-	summary     string
-	err         error
+	staged  bool
+	summary string
+	err     error
 }
 
 // candidateEval tracks one submitted candidate source through deterministic gates, funnel, and recording.
 type candidateEval struct {
 	snap       loopSnapshot
-	stepInstr  string
 	stagingTTL int
 	expectRes  string
 	tag        string
@@ -46,10 +39,7 @@ type candidateEval struct {
 	prop         ProposalResponse
 	diagTrace    string
 	brokenSrc    string
-	errorLines   []int
 
-	sweepOnly        bool
-	submitted        bool
 	id               string
 	path             string
 	src              string
@@ -70,29 +60,23 @@ type candidateEval struct {
 
 // judgeCandidate runs every deterministic evaluation step: source gates, funnel, verdict, and ledger records.
 func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) attemptResult {
-	for _, gate := range []func(*candidateEval) attemptResult{r.materialize, r.checkEditRules, r.checkNovelty} {
+	for _, gate := range []func(*candidateEval) attemptResult{r.materialize, r.checkEditRules} {
 		if res := gate(c); res != attemptProceed {
 			return res
 		}
 	}
-	if err := r.writeCandidate(ctx, c); err != nil {
+	if err := r.preflightCandidate(ctx); err != nil {
 		c.outcome.err = err
 		return attemptDone
 	}
-	tuned, res := r.tuneCandidate(ctx, c)
-	if res != attemptProceed {
-		return res
-	}
 	c.evalStart = time.Now()
-	if tuned != nil {
-		c.rep = *tuned
-	} else if res := r.screenCandidate(ctx, c); res != attemptProceed {
+	if res := r.screenCandidate(ctx, c); res != attemptProceed {
 		return res
 	}
 	r.scoreCandidate(ctx, c)
 	r.recordCandidate(ctx, c)
 	r.maybeDream()
-	res = r.diagnoseFailure(c)
+	res := r.diagnoseFailure(c)
 	if res == attemptRepair {
 		r.isolateFailure(ctx, c)
 	}
@@ -113,12 +97,6 @@ func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 		return attemptRepair
 	}
 	c.src = src
-	c.sweepOnly = c.prop.TuneSpace != nil && len(c.prop.TuneSpace.Params) > 0 && r.sameCode(src, c.snap.parentSource)
-	if c.sweepOnly && c.snap.parentID == "root" && isPurePyTorchControl(r.ext, c.snap.parentSource) {
-		c.diagTrace = "parent is still pure PyTorch root; parameter sweep has no kernel knobs — emit edits to add a fused @triton.jit kernel first"
-		r.recordFailureDigest(c.snap.parentID + ": " + c.diagTrace)
-		return attemptRepair
-	}
 	return attemptProceed
 }
 
@@ -140,7 +118,6 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 	if r.ext != ".json" && r.ext != ".md" && r.ext != ".txt" {
 		if berr := patch.CheckDelimiterBalance(c.src); berr != nil {
 			c.brokenSrc = c.src
-			c.errorLines = parseLineFromErr(berr.Error())
 			c.diagTrace = berr.Error()
 			r.recordFailureDigest("syntax: " + c.diagTrace)
 			return attemptRepair
@@ -160,7 +137,7 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 		c.outcome.summary = "lock reject: " + lvs[0].Rule
 		return attemptRepair
 	}
-	if !c.sweepOnly && !r.cfg.SkipT0 && !r.cfg.DisableAntiTrivialGate {
+	if !r.cfg.SkipT0 && !r.cfg.DisableAntiTrivialGate {
 		if tr := CheckTrivialDiff(c.snap.parentSource, c.src); tr.Trivial {
 			r.mu.Lock()
 			r.sum.Telemetry.TrivialNoopRejects++
@@ -177,66 +154,8 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 	return attemptProceed
 }
 
-func (r *optimizeRun) checkNovelty(c *candidateEval) attemptResult {
-	if c.submitted {
-		return attemptProceed
-	}
-	if c.sweepOnly {
-		return r.checkSweepNovelty(c)
-	}
-	canonHash := CanonicalCodeHash(c.src)
-	r.mu.Lock()
-	dup := r.arch.Seen(c.src) || (!r.cfg.SkipT0 && r.seenCanonical[canonHash])
-	r.mu.Unlock()
-	if dup {
-		r.sum.Duplicates++
-		c.outcome.hadDup = true
-		if c.attempt == 0 {
-			c.outcome.summary = "duplicate source skipped"
-			r.recordFailureDigest(c.tag + " (" + c.fam + "): duplicate of an already evaluated source, skipped; propose a different change")
-			return attemptDone
-		}
-		c.diagTrace = "repair produced an unchanged or already-seen source; emit a distinct edit that changes generated code"
-		r.recordFailureDigest(c.diagTrace)
-		return attemptRepair
-	}
-	r.mu.Lock()
-	r.seenCanonical[canonHash] = true
-	r.mu.Unlock()
-
-	if r.arch.Strategy == StrategyEvo && !r.cfg.SkipT0 {
-		r.mu.Lock()
-		novel, maxSim, _ := r.noveltyGate.Check(c.src, r.noveltyArchive)
-		if novel {
-			r.noveltyArchive = append(r.noveltyArchive, c.src)
-		}
-		r.mu.Unlock()
-		if !novel {
-			r.sum.Duplicates++
-			c.diagTrace = fmt.Sprintf("novelty gate rejected candidate (jaccard similarity=%.2f)", maxSim)
-			r.recordFailureDigest(c.diagTrace)
-			c.outcome.summary = "novelty reject"
-			return attemptRepair
-		}
-	}
-	return attemptProceed
-}
-
-func (r *optimizeRun) checkSweepNovelty(c *candidateEval) attemptResult {
-	space, _ := json.Marshal(c.prop.TuneSpace)
-	key := hashContent(c.src) + string(space)
-	if r.seenSweeps[key] {
-		r.sum.Duplicates++
-		c.outcome.hadDup = true
-		c.outcome.summary = "duplicate sweep skipped"
-		r.recordFailureDigest(c.tag + " (" + c.fam + "): this parameter sweep already ran on this parent; change the parameters or their values")
-		return attemptDone
-	}
-	r.seenSweeps[key] = true
-	return attemptProceed
-}
-
-func (r *optimizeRun) writeCandidate(ctx context.Context, c *candidateEval) error {
+// preflightCandidate runs the host and device probes before a candidate is timed.
+func (r *optimizeRun) preflightCandidate(ctx context.Context) error {
 	if len(r.preflightIDs) > 0 {
 		err := retryInfra(ctx, func() error {
 			_, err := r.probeReg.Preflight(ctx, r.preflightIDs...)
@@ -246,10 +165,5 @@ func (r *optimizeRun) writeCandidate(ctx context.Context, c *candidateEval) erro
 			return err
 		}
 	}
-	if c.submitted {
-		return nil
-	}
-	c.id = fmt.Sprintf("%s-r%d", c.tag, c.attempt)
-	c.path = unusedPath(filepath.Join(r.outDir, c.id), r.ext)
-	return os.WriteFile(c.path, []byte(c.src), 0o644)
+	return nil
 }

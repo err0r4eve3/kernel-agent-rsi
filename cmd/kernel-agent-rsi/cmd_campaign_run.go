@@ -103,10 +103,6 @@ func (l *agentLauncher) prompt() string {
 	return strings.TrimRight(base, "\n") + "\n\n" + strings.TrimSpace(l.snapshot) + "\n"
 }
 
-func buildSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string) string {
-	return buildWorkerSessionSnapshot(workspace, st, stagedPath, 0, 1, nil)
-}
-
 func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int) string {
 	var sb strings.Builder
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
@@ -211,15 +207,11 @@ type stopHookState struct {
 // maxIdleStops is how often in a row the stop hook sends an agent back to work that submits nothing.
 const maxIdleStops = 2
 
-// shouldEconomicallyRolloverSession implements SoL-Pi Online Context Compact's economic gate:
+// shouldEconomicallyRolloverWorkerSession implements SoL-Pi Online Context Compact's economic gate:
 // once the active session has banked >=1 submission, allow a clean turn-end rollover into a fresh
 // dehydrated Campaign Snapshot session when either (a) the campaign entered plateau_escape (ArchivePivot
 // benefits from fresh context without structural inertia), or (b) the latest turn's cached context replay
 // exceeds cacheWriteReadRatio * estimatedCleanSnapshotToks.
-func shouldEconomicallyRolloverSession(campaignDir string, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
-	return shouldEconomicallyRolloverWorkerSession(campaignDir, 0, madeProgress, cacheWriteReadRatio)
-}
-
 func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
 	if !madeProgress || cacheWriteReadRatio <= 0 || campaignDir == "" {
 		return false, ""
@@ -282,10 +274,6 @@ func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, m
 		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, threshold)
 	}
 	return false, ""
-}
-
-func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) (any, error) {
-	return cmdCampaignHookWithOpts(ctx, s, id, defaultCacheWriteReadRatio, 0)
 }
 
 func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
@@ -823,10 +811,6 @@ func nextSessionIndex(dir, journal string) int {
 	return maxIdx + 1
 }
 
-func uniqueSessionLogPath(dir string, sessionNum int) string {
-	return uniqueWorkerSessionLogPath(dir, 0, sessionNum)
-}
-
 func uniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
 	prefix := fmt.Sprintf("%03d", sessionNum)
 	if workerID > 0 {
@@ -837,10 +821,6 @@ func uniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
 		return cand
 	}
 	return filepath.Join(dir, fmt.Sprintf("%s-%d.log", prefix, time.Now().UTC().Unix()))
-}
-
-func (l *agentLauncher) session(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord) error {
-	return l.sessionWithExtraEnv(ctx, command, limit, rec, nil)
 }
 
 func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord, extraEnv []string) error {

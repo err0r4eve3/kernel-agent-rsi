@@ -18,8 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 )
 
 // ThinkingDialect selects how a backend accepts thinking/reasoning control fields.
@@ -74,102 +72,6 @@ type RoleProfile struct {
 	ExtraHeaders       map[string]string `json:"extra_headers,omitempty"`     // values never logged
 	ExtraBody          map[string]any    `json:"extra_body,omitempty"`
 	FallbackRole       string            `json:"fallback_role,omitempty"`
-}
-
-// newDualIntensityProfiles configures a single model at two thinking intensities
-// (strong_proposer = high, fast_worker / repairer = off) sharing the same endpoint & APC cache.
-func newDualIntensityProfiles(baseURL, model string, dialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
-	if dialect == "" {
-		dialect = DialectAuto
-	}
-	return map[string]RoleProfile{
-		"strong_proposer": {
-			Name:            "strong_proposer",
-			BaseURL:         baseURL,
-			Model:           model,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: dialect,
-			ThinkingMode:    ThinkingHigh,
-			MaxTokens:       8192,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-		},
-		"fast_worker": {
-			Name:            "fast_worker",
-			BaseURL:         baseURL,
-			Model:           model,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: dialect,
-			ThinkingMode:    ThinkingOff,
-			MaxTokens:       1536,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-		},
-		"repairer": {
-			Name:            "repairer",
-			BaseURL:         baseURL,
-			Model:           model,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: dialect,
-			ThinkingMode:    ThinkingOff,
-			MaxTokens:       1536,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-		},
-	}
-}
-
-// newDualModelProfiles configures two heterogeneous models behind the unified gateway
-// (strong_proposer = strongModel high, fast_worker / repairer = fastModel off).
-func newDualModelProfiles(baseURL, strongModel, fastModel string, strongDialect, fastDialect ThinkingDialect, apiKeyEnv string) map[string]RoleProfile {
-	if strongDialect == "" {
-		strongDialect = DialectAuto
-	}
-	if fastDialect == "" {
-		fastDialect = DialectAuto
-	}
-	return map[string]RoleProfile{
-		"strong_proposer": {
-			Name:            "strong_proposer",
-			BaseURL:         baseURL,
-			Model:           strongModel,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: strongDialect,
-			ThinkingMode:    ThinkingHigh,
-			MaxTokens:       8192,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-			FallbackRole:    "fast_worker",
-		},
-		"fast_worker": {
-			Name:            "fast_worker",
-			BaseURL:         baseURL,
-			Model:           fastModel,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: fastDialect,
-			ThinkingMode:    ThinkingOff,
-			MaxTokens:       1536,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-		},
-		"repairer": {
-			Name:            "repairer",
-			BaseURL:         baseURL,
-			Model:           fastModel,
-			APIKeyEnv:       apiKeyEnv,
-			ThinkingDialect: fastDialect,
-			ThinkingMode:    ThinkingOff,
-			MaxTokens:       1536,
-			Concurrency:     1,
-			Stream:          true,
-			ChunkTimeout:    120 * time.Second,
-		},
-	}
 }
 
 // Message is a normalized OpenAI-compatible chat message with reasoning and tool call support.
@@ -252,24 +154,6 @@ type ChatResponse struct {
 	RepairedHypothesis     string       `json:"repaired_hypothesis,omitempty"`
 }
 
-// CallTelemetry is a redacted summary of one completed gateway call.
-type CallTelemetry struct {
-	Timestamp              string       `json:"timestamp"`
-	Role                   string       `json:"role"`
-	Model                  string       `json:"model"`
-	ThinkingMode           ThinkingMode `json:"thinking_mode"`
-	Status                 int          `json:"status"`
-	TTFTMs                 int64        `json:"ttft_ms"`
-	TotalMs                int64        `json:"total_ms"`
-	TokensPerSec           float64      `json:"tokens_per_sec"`
-	Usage                  LLMUsage     `json:"usage"`
-	AbortedReason          string       `json:"aborted_reason,omitempty"`
-	ConstrainedMode        string       `json:"constrained_mode,omitempty"` // json_schema | guided_json | json_object | none
-	StrippedParams         []string     `json:"stripped_params,omitempty"`
-	RetriedWithoutThinking bool         `json:"retried_without_thinking,omitempty"`
-	Error                  string       `json:"error,omitempty"`
-}
-
 // CapabilityCache remembers optional request parameters rejected (HTTP 400) by each (baseURL, model).
 type CapabilityCache struct {
 	mu          sync.RWMutex
@@ -310,19 +194,16 @@ func (c *CapabilityCache) IsUnsupported(baseURL, model, param string) bool {
 }
 
 // LLMClient is the unified LiteLLM-compatible L2 client with capability stripping,
-// thinking-loop watchdog, length-starvation recovery, per-model concurrency caps,
-// and redacted telemetry.
+// thinking-loop watchdog, length-starvation recovery, and per-model concurrency caps.
 type LLMClient struct {
 	Roles      map[string]RoleProfile
 	Caps       *CapabilityCache
 	HTTPClient *http.Client
 	TracePath  string // optional JSONL file that receives every request and raw reply
 
-	mu      sync.Mutex
-	sems    map[string]chan struct{}
-	history []CallTelemetry
-	maxHist int
-	sleep   func(context.Context, time.Duration) error // test seam; nil waits on a timer
+	mu    sync.Mutex
+	sems  map[string]chan struct{}
+	sleep func(context.Context, time.Duration) error // test seam; nil waits on a timer
 }
 
 // NewLLMClient creates an LLMClient with the given role profiles.
@@ -339,34 +220,6 @@ func NewLLMClient(roles map[string]RoleProfile) *LLMClient {
 		Caps:       NewCapabilityCache(),
 		HTTPClient: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 16, IdleConnTimeout: 90 * time.Second}},
 		sems:       make(map[string]chan struct{}),
-		maxHist:    64,
-	}
-}
-
-// RecentCalls returns up to the last n redacted call telemetry records.
-func (c *LLMClient) RecentCalls(n int) []CallTelemetry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if n <= 0 || n >= len(c.history) {
-		out := make([]CallTelemetry, len(c.history))
-		copy(out, c.history)
-		return out
-	}
-	out := make([]CallTelemetry, n)
-	copy(out, c.history[len(c.history)-n:])
-	return out
-}
-
-func (c *LLMClient) recordTelemetry(t CallTelemetry) {
-	t.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.maxHist <= 0 {
-		c.maxHist = 64
-	}
-	c.history = append(c.history, t)
-	if len(c.history) > c.maxHist {
-		c.history = c.history[len(c.history)-c.maxHist:]
 	}
 }
 
@@ -392,23 +245,6 @@ func (c *LLMClient) acquire(ctx context.Context, p RoleProfile) (func(), error) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-// warmPrefix issues a single non-streaming MaxTokens=1 request through the unified L2 gateway
-// so the backend can prefill and cache a static operator prefix during idle windows.
-func (c *LLMClient) warmPrefix(ctx context.Context, role string, messages []Message, tools []map[string]any) error {
-	if c == nil {
-		return fmt.Errorf("gateway client is nil")
-	}
-	streamOff := false
-	_, err := c.Chat(ctx, ChatRequest{
-		Role:      role,
-		Messages:  messages,
-		Tools:     tools,
-		MaxTokens: 1,
-		Stream:    &streamOff,
-	})
-	return err
 }
 
 // Chat executes one role-routed request with adaptive 400 param stripping, watchdog abort,
@@ -802,33 +638,12 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			resp.Usage.add(spent)
 			resp.StrippedParams = stripped
 			resp.ConstrainedMode = payloadConstrainedMode(payload)
-			c.recordTelemetry(CallTelemetry{
-				Role:           resp.Role,
-				Model:          resp.Model,
-				ThinkingMode:   resp.ThinkingMode,
-				Status:         status,
-				TTFTMs:         resp.TTFTMs,
-				TotalMs:        resp.TotalMs,
-				TokensPerSec:   resp.TokensPerSec,
-				Usage:          resp.Usage,
-				AbortedReason:  resp.AbortedReason,
-				StrippedParams: stripped,
-			})
 			return resp, nil
 		}
 		spent.add(resp.Usage)
 		failed := ChatResponse{Role: profile.Name, Model: profile.Model, ThinkingMode: mode, Usage: spent}
 		if status == http.StatusBadRequest {
 			if len(req.Tools) > 0 && req.ToolFreeFallbackSource != "" && isMalformedToolArgsError(status, errBody) {
-				c.recordTelemetry(CallTelemetry{
-					Role:           profile.Name,
-					Model:          profile.Model,
-					ThinkingMode:   mode,
-					Status:         status,
-					StrippedParams: stripped,
-					Usage:          spent,
-					Error:          callErr.Error(),
-				})
 				return failed, callErr
 			}
 			badParam := detectRejectedParam(errBody, payload)
@@ -853,15 +668,6 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			}
 			continue
 		}
-		c.recordTelemetry(CallTelemetry{
-			Role:           profile.Name,
-			Model:          profile.Model,
-			ThinkingMode:   mode,
-			Status:         status,
-			StrippedParams: stripped,
-			Usage:          spent,
-			Error:          callErr.Error(),
-		})
 		if ctx.Err() != nil {
 			return failed, ctx.Err()
 		}
@@ -958,62 +764,6 @@ func (c *LLMClient) wait(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-}
-
-// newEndpointProbe adapts a gateway role's configuration, stripped capabilities,
-// and latest call telemetry into a canonical L0 probe.Probe.
-func newEndpointProbe(client *LLMClient, role string) probe.Probe {
-	id := "endpoint-" + role
-	return probe.NewFuncProbe(id, probe.KindEndpoint, func(_ context.Context) probe.Report {
-		if client == nil {
-			return probe.Report{
-				ProbeID:  id,
-				Kind:     probe.KindEndpoint,
-				Status:   probe.StatusError,
-				Coverage: probe.CoveragePartial,
-				Reasons:  []string{"gateway client is nil"},
-			}
-		}
-		profile, ok := client.Roles[role]
-		if !ok {
-			return probe.Report{
-				ProbeID:  id,
-				Kind:     probe.KindEndpoint,
-				Status:   probe.StatusFail,
-				Coverage: probe.CoverageComplete,
-				Reasons:  []string{fmt.Sprintf("unknown LLM role %q", role)},
-			}
-		}
-		metrics := map[string]any{
-			"role":        role,
-			"model":       profile.Model,
-			"endpoint":    RedactURL(profile.BaseURL),
-			"self_hosted": IsSelfHostedEndpoint(profile.BaseURL),
-		}
-		status := probe.StatusPass
-		var reasons []string
-		recent := client.RecentCalls(1)
-		if len(recent) > 0 {
-			last := recent[len(recent)-1]
-			metrics["last_status"] = last.Status
-			metrics["last_tokens_per_sec"] = last.TokensPerSec
-			if len(last.StrippedParams) > 0 {
-				metrics["stripped_params"] = last.StrippedParams
-			}
-			if last.Error != "" {
-				status = probe.StatusWarn
-				reasons = append(reasons, RedactErrorString(last.Error))
-			}
-		}
-		return probe.Report{
-			ProbeID:  id,
-			Kind:     probe.KindEndpoint,
-			Status:   status,
-			Coverage: probe.CoverageComplete,
-			Metrics:  metrics,
-			Reasons:  reasons,
-		}
-	})
 }
 
 func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKey string, body []byte, stream bool, mode ThinkingMode) (ChatResponse, int, string, error) {

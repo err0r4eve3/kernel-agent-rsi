@@ -309,17 +309,6 @@ func findPyDefHeader(rest string) (int, int, bool) {
 	return 0, 0, false
 }
 
-// hasLockMarkers reports whether src contains any KARSI/EVOLVE lock or evolve-block markers.
-func hasLockMarkers(src string) bool {
-	for _, line := range strings.Split(normalizeNL(src), "\n") {
-		if evolveBeginRe.MatchString(line) || evolveEndRe.MatchString(line) ||
-			lockedBeginRe.MatchString(line) || lockedEndRe.MatchString(line) {
-			return true
-		}
-	}
-	return false
-}
-
 // splitByMarkers extracts ordered outside segments (immutable) and inside segments (mutable).
 // It returns matched=true only when at least one begin/end pair is seen.
 func splitByMarkers(src string, beginRe, endRe *regexp.Regexp) (outside []string, inside []string, err string) {

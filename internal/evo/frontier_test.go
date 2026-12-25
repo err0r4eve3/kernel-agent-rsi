@@ -7,23 +7,6 @@ import (
 	"testing"
 )
 
-func TestNoveltyGateRejectsNearDuplicate(t *testing.T) {
-	gate := NoveltyGate{K: 4, MaxSimilarity: 0.90}
-	base := `__global__ void k(float* out, int n) { int i = threadIdx.x; if (i < n) out[i] = out[i] * 2.0f; }`
-	commentOnly := `// tweaked comment
-__global__ void k(float* out, int n) { int i = threadIdx.x; if (i < n) out[i] = out[i] * 2.0f; }`
-	novel, sim, idx := gate.Check(commentOnly, []string{base})
-	if novel || idx != 0 || sim < 0.99 {
-		t.Fatalf("expected comment-only duplicate rejected, got novel=%v sim=%v idx=%d", novel, sim, idx)
-	}
-
-	diff := `__global__ void split_kv(float* q, float* k, float* v, float* o) { __shared__ float sm[32]; sm[threadIdx.x] = k[threadIdx.x]; __syncthreads(); o[threadIdx.x] = sm[0] + v[threadIdx.x]; }`
-	novel2, _, _ := gate.Check(diff, []string{base})
-	if !novel2 {
-		t.Fatalf("expected structurally different kernel accepted")
-	}
-}
-
 func TestBehaviorGridAndParetoFront(t *testing.T) {
 	grid := NewBehaviorGrid()
 	n1 := &Node{ID: "low-lds", Objective: 10, Valid: true, CaseSpeedups: map[int]float64{0: 1.5, 1: 1.0}}

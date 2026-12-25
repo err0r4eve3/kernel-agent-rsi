@@ -15,7 +15,6 @@ import (
 
 // LivenessConfig configures a local or remote SSH job liveness probe.
 type LivenessConfig struct {
-	ID            string        `json:"id,omitempty"`
 	Transport     string        `json:"transport"` // local | ssh
 	LocalDir      string        `json:"local_dir,omitempty"`
 	SSHHost       string        `json:"ssh_host,omitempty"`
@@ -36,15 +35,6 @@ type LivenessStatus struct {
 type LivenessProbe struct {
 	Config LivenessConfig
 }
-
-func (p LivenessProbe) ID() string {
-	if p.Config.ID != "" {
-		return p.Config.ID
-	}
-	return "liveness"
-}
-
-func (p LivenessProbe) Kind() Kind { return KindLiveness }
 
 func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
 	if p.Config.HeartbeatPath != "" && p.Config.HeartbeatTTL > 0 {
@@ -150,37 +140,4 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	default:
 		return LivenessStatus{State: "PREPARED"}, nil
 	}
-}
-
-func (p LivenessProbe) Check(ctx context.Context) Report {
-	start := time.Now()
-	st, err := p.Inspect(ctx)
-	rep := Report{
-		ProbeID:    p.ID(),
-		Kind:       KindLiveness,
-		Coverage:   CoverageComplete,
-		DurationMs: time.Since(start).Milliseconds(),
-		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
-	}
-	if err != nil {
-		rep.Status = StatusError
-		rep.Coverage = CoveragePartial
-		rep.Reasons = []string{err.Error()}
-		return rep
-	}
-	rep.Metrics = map[string]any{"state": st.State}
-	if st.PID > 0 {
-		rep.Metrics["pid"] = st.PID
-	}
-	if st.ExitCode != nil {
-		rep.Metrics["exit_code"] = *st.ExitCode
-	}
-	switch st.State {
-	case "FAILED", "EXITED_WITHOUT_CODE":
-		rep.Status = StatusFail
-		rep.Reasons = []string{"job state: " + st.State}
-	default:
-		rep.Status = StatusPass
-	}
-	return rep
 }

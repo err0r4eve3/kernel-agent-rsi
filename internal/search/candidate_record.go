@@ -42,12 +42,6 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	if c.verdict == "CHECK_MEASUREMENT" {
 		r.sum.Telemetry.CheckMeasurementCount++
 	}
-	if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
-		r.lastResourceDiffSummary = c.rep.ResourceDiff.Summary
-	}
-	if c.rep.NumericalDiag != nil && c.rep.NumericalDiag.Summary != "" {
-		r.lastNumericalDiagSummary = c.rep.NumericalDiag.Category + ": " + c.rep.NumericalDiag.Summary
-	}
 	for cid, bu := range c.caseBases {
 		if _, exists := r.baselineUs[cid]; !exists && bu > 0 {
 			r.baselineUs[cid] = bu
@@ -124,16 +118,6 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	r.saveSearchStateLocked()
 	r.mu.Unlock()
 
-	r.points = append(r.points, CostPoint{
-		ID:           c.id,
-		Speedup:      speedupRatio,
-		TotalCostUSD: c.prop.CostUSD + c.wallSec*r.cfg.GPUCostPerSecUSD,
-		GPUSec:       c.wallSec,
-		WallSec:      c.wallSec,
-		InputTokens:  c.prop.InputTokens,
-		OutputTokens: c.prop.OutputTokens,
-		Valid:        valid,
-	})
 	r.recordScreenAttribution(ctx, c, candRec, speedupRatio)
 }
 
@@ -314,7 +298,7 @@ func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
 	if c.rep.T0Lint != nil && !c.rep.T0Lint.Passed {
 		// A lint rejection costs no GPU time and names the exact rule, so it is worth a repair.
 		c.brokenSrc = c.src
-		c.diagTrace, c.errorLines = describeLint(c.rep.T0Lint)
+		c.diagTrace = describeLint(c.rep.T0Lint)
 		r.recordFailureDigest(c.id + " " + c.diagTrace)
 		return attemptRepair
 	}
@@ -324,9 +308,7 @@ func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
 		if raw == "" {
 			raw = c.rep.Reason
 		}
-		var eLines []int
-		c.diagTrace, eLines = r.compressDiag(raw)
-		c.errorLines = eLines
+		c.diagTrace = r.compressDiag(raw)
 		if c.rep.NumericalDiag != nil && c.rep.NumericalDiag.Summary != "" {
 			c.diagTrace += "\nnumerical_diag[" + c.rep.NumericalDiag.Category + "]: " + c.rep.NumericalDiag.Summary
 			if len(c.rep.NumericalDiag.Hints) > 0 {
@@ -343,9 +325,8 @@ func (r *optimizeRun) diagnoseFailure(c *candidateEval) attemptResult {
 }
 
 // describeLint lists the violated T0 rules for the model, together with their source lines and excerpts.
-func describeLint(rep *verify.LintReport) (string, []int) {
+func describeLint(rep *verify.LintReport) string {
 	var msgs []string
-	var lines []int
 	for _, d := range rep.Diagnostics {
 		if !strings.EqualFold(d.Severity, "error") {
 			continue
@@ -357,9 +338,6 @@ func describeLint(rep *verify.LintReport) (string, []int) {
 			}
 			msgs = append(msgs, entry)
 		}
-		if d.Line > 0 {
-			lines = append(lines, int(d.Line))
-		}
 	}
-	return "T0 lint rejected: " + strings.Join(msgs, "; "), lines
+	return "T0 lint rejected: " + strings.Join(msgs, "; ")
 }

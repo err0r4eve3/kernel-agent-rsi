@@ -204,25 +204,6 @@ func sampleSpecUnit(u float64, sp ParamSpec) any {
 	}
 }
 
-// sampleRandom draws a complete, valid DNA containing only active branch genes.
-func (s Space) sampleRandom(rng *rand.Rand) DNA {
-	dna := make(DNA)
-	var walk func(specs []ParamSpec)
-	walk = func(specs []ParamSpec) {
-		for _, sp := range specs {
-			v := sampleSpecRandom(rng, sp)
-			dna[sp.Name] = v
-			if sp.Type == ParamOneOf {
-				if bk, ok := v.(string); ok {
-					walk(sp.Branches[bk])
-				}
-			}
-		}
-	}
-	walk(s.Params)
-	return dna
-}
-
 // SampleFromUnit maps a unit hypercube vector [0,1)^d (e.g. Halton sequence) into a valid DNA.
 func (s Space) SampleFromUnit(u []float64) DNA {
 	dna := make(DNA)
@@ -335,33 +316,6 @@ func normalizeForSpec(sp ParamSpec, val any) any {
 	default:
 		return val
 	}
-}
-
-// mutate perturbs active genes with probability rate; flipping a OneOf branch automatically
-// samples valid parameters for the new branch and discards genes from the old branch.
-func (s Space) mutate(rng *rand.Rand, parent DNA, rate float64) DNA {
-	if rate <= 0 {
-		rate = 0.25
-	}
-	child := make(DNA)
-	var walk func(specs []ParamSpec)
-	walk = func(specs []ParamSpec) {
-		for _, sp := range specs {
-			prev, ok := parent[sp.Name]
-			if !ok || !isValidForSpec(sp, prev) || rng.Float64() < rate {
-				child[sp.Name] = sampleSpecRandom(rng, sp)
-			} else {
-				child[sp.Name] = normalizeForSpec(sp, prev)
-			}
-			if sp.Type == ParamOneOf {
-				if bk, ok := child[sp.Name].(string); ok {
-					walk(sp.Branches[bk])
-				}
-			}
-		}
-	}
-	walk(s.Params)
-	return child
 }
 
 // CanonicalHash computes a deterministic SHA-256 over active genes only,

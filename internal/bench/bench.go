@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -121,28 +120,4 @@ func LoadAmdahlOps(path string) ([]verify.AmdahlOpInput, error) {
 		ops = append(ops, op)
 	}
 	return ops, nil
-}
-
-// AblationArm summarizes one arm of a fixed-budget tool-ablation experiment.
-type AblationArm struct {
-	Name   string              `json:"name"`
-	Points []search.CostPoint  `json:"points"`
-	Pareto search.ParetoReport `json:"pareto"`
-}
-
-// buildAblationReport compares multiple arms on equal-budget Speedup-Cost Pareto metrics.
-func buildAblationReport(arms []AblationArm) (string, []AblationArm) {
-	out := make([]AblationArm, len(arms))
-	var sb strings.Builder
-	sb.WriteString("# Tool-Ablation Pareto Comparison\n\n")
-	sb.WriteString("| Arm | Trials | Valid Rate | Best Speedup | Total Cost ($) | Pareto Lift |\n")
-	sb.WriteString("|---|---:|---:|---:|---:|---:|\n")
-	for i, arm := range arms {
-		p := search.ComputePareto(arm.Points)
-		arm.Pareto = p
-		out[i] = arm
-		sb.WriteString(fmt.Sprintf("| %s | %d | %.1f%% | %.3fx | %.4f | %.4f |\n",
-			arm.Name, p.TotalPoints, p.ValidRate*100.0, p.BestSpeedup, p.TotalCostUSD, p.ParetoLift))
-	}
-	return sb.String(), out
 }

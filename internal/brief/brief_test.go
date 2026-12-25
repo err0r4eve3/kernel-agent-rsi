@@ -44,7 +44,6 @@ func TestBuildBriefEnforcesByteBudgetAndPriority(t *testing.T) {
 	rep, err := Build(Config{
 		MemoryStore:    st,
 		KBStore:        kbs,
-		Portfolio:      &PortfolioView{BaselineTotalUs: 100, BestSingleTotalUs: 80, PortfolioTotalUs: 65, PortfolioSpeedup: 1.54, LaggingCases: []int{2, 3}},
 		Directive:      &Directive{ParentID: "it01", TargetCases: []int{2}, Family: "vec4-load", Rationale: "decode memory bound"},
 		ProfileSummary: "decode kernel memory_bandwidth_bound 82%",
 		HeadroomLines:  []string{"case 2: measured 40us, ideal 20us (headroom 20us)"},
@@ -89,14 +88,6 @@ func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
-		KBQuery:         "FlashMLA occupancy",
-		BaselineProfile: "case 6: 500 GB/s (52% peak)",
-		MaxBytes:        1600,
-	})
-	if !strings.Contains(prefix, "500 GB/s") || !strings.Contains(prefix, "mla") {
-		t.Fatalf("expected baseline profile and KB card in static prefix:\n%s", prefix)
-	}
 	rep, err := Build(Config{
 		KBStore:        kbs,
 		SkipKB:         true,
@@ -116,65 +107,7 @@ func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {
 	}
 }
 
-func TestBuildImmutablePrefixWithQueryHitsOperatorCard(t *testing.T) {
-	dir := t.TempDir()
-	kbDir := filepath.Join(dir, "kb")
-	_ = os.MkdirAll(kbDir, 0o755)
-	_ = os.WriteFile(filepath.Join(kbDir, "zoo-mla.md"), []byte("---\nid: zoo-mla\ntags: [mla, attention]\n---\n# MLA\nsplit kv dot product"), 0o644)
-	_ = os.WriteFile(filepath.Join(kbDir, "zoo-conv.md"), []byte("---\nid: zoo-conv\ntags: [conv1d, causal]\n---\n# Conv1d\ndepthwise silu"), 0o644)
-	kbs, err := kb.Load(kbDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
-		BaselineProfile: "case 1: 100 GB/s",
-		KBQuery:         "causal conv1d depthwise",
-		MaxBytes:        3200,
-	})
-	if !strings.Contains(prefix, "zoo-conv") {
-		t.Fatalf("expected zoo-conv card in immutable prefix:\n%s", prefix)
-	}
-}
-
-func TestBuildImmutablePrefixWithOptionsFiltersBackends(t *testing.T) {
-	dir := t.TempDir()
-	kbDir := filepath.Join(dir, "kb")
-	_ = os.MkdirAll(kbDir, 0o755)
-	_ = os.WriteFile(filepath.Join(kbDir, "maca-x.md"), []byte("---\nid: maca-x\nbackend: maca\ntags: [triton, conv1d]\n---\n# MACA\nmaca specific"), 0o644)
-	_ = os.WriteFile(filepath.Join(kbDir, "triton-conv.md"), []byte("---\nid: triton-conv\nbackend: triton\ntags: [triton, conv1d]\n---\n# Triton Conv1d\n"+strings.Repeat("keep this line ", 30)), 0o644)
-	kbs, err := kb.Load(kbDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prefix := buildImmutablePrefixWithOptions(kbs, ImmutablePrefixOptions{
-		KBQuery:         "triton conv1d",
-		ExcludeBackends: []string{"maca"},
-		PreferBackends:  []string{"triton"},
-		MaxBytes:        8192,
-	})
-	if strings.Contains(prefix, "maca-x") {
-		t.Fatalf("expected maca-x excluded:\n%s", prefix)
-	}
-	if !strings.Contains(prefix, "triton-conv") || len(prefix) < 400 {
-		t.Fatalf("expected full triton-conv card in prefix:\n%s", prefix)
-	}
-}
-
-func TestBuildImmutablePrefixInjectsHardwareKnowledgeBaseAndCapsBytes(t *testing.T) {
-	prefix := buildImmutablePrefixWithOptions(nil, ImmutablePrefixOptions{
-		ArchSpecSummary:        "rx7900xtx-gfx1100",
-		HardwareProfileSummary: "- profile: `rx7900xtx-gfx1100`\n- ceiling.copy_bandwidth_gbps: 960 GB/s (datasheet)\n- latency.l2_cycles: 195 cycles (microbench)",
-		MaxBytes:               1400,
-	})
-	if !strings.Contains(prefix, "## Hardware Knowledge Base (Verified)") {
-		t.Fatalf("missing hardware KB section:\n%s", prefix)
-	}
-	if !strings.Contains(prefix, "960 GB/s") || !strings.Contains(prefix, "195 cycles") {
-		t.Fatalf("missing hardware metrics in prefix:\n%s", prefix)
-	}
-	if len(prefix) > 1400 {
-		t.Fatalf("immutable prefix exceeded maxBytes: %d", len(prefix))
-	}
+func TestBuildInjectsHardwareKnowledgeBase(t *testing.T) {
 	rep, err := Build(Config{
 		HardwareSummary: "- ceiling.copy_bandwidth_gbps: 960 GB/s",
 		Directive:       &Directive{ParentID: "root", Family: "tiling"},
@@ -185,30 +118,5 @@ func TestBuildImmutablePrefixInjectsHardwareKnowledgeBaseAndCapsBytes(t *testing
 	}
 	if !strings.Contains(rep.Markdown, "## Hardware Knowledge Base") {
 		t.Fatalf("missing hardware section in brief:\n%s", rep.Markdown)
-	}
-}
-
-func TestImmutablePrefixListsCardsThatDoNotFitAsIndexLines(t *testing.T) {
-	kbDir := t.TempDir()
-	for _, id := range []string{"triton-a", "triton-b"} {
-		body := "---\nid: " + id + "\nbackend: triton\ntags: [conv1d]\n---\n# " + id + "\n" + strings.Repeat("conv1d detail ", 90)
-		if err := os.WriteFile(filepath.Join(kbDir, id+".md"), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	kbs, err := kb.Load(kbDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := ImmutablePrefixOptions{KBQuery: "conv1d", ToolLoopMode: true, UseKBIndexCatalog: true, MaxBytes: 2400}
-	prefix := buildImmutablePrefixWithOptions(kbs, opts)
-	if len(prefix) > opts.MaxBytes {
-		t.Fatalf("prefix is %d bytes, limit %d", len(prefix), opts.MaxBytes)
-	}
-	if !strings.Contains(prefix, "conv1d detail conv1d detail") {
-		t.Fatalf("the first card must stay in full:\n%s", prefix)
-	}
-	if !strings.Contains(prefix, "kb_get(id)") || strings.Count(prefix, "- [triton-") != 1 {
-		t.Fatalf("the second card must become one index line:\n%s", prefix)
 	}
 }

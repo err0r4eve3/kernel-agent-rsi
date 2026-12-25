@@ -81,26 +81,6 @@ func TestV5MaskedUCBAndAntiPoisoningQ1Q2Loop(t *testing.T) {
 		t.Fatalf("expected pair deactivated after 3 failures, still recalled: %q", hintAfter)
 	}
 
-	// 3. 5D cluster-center profiling gate returns false for non-centroid duplicates when pool > k.
-	for i := 0; i < 8; i++ {
-		arch.All = append(arch.All, &Candidate{
-			ID:            "cand-" + string(rune('a'+i)),
-			Valid:         true,
-			SpeedupPct:    float64(i % 3 * 10),
-			RegsPerThread: ((i % 3) + 1) * 32,
-			SMemBytes:     ((i % 3) + 1) * 4096,
-		})
-	}
-	profCount := 0
-	for i := 0; i < 8; i++ {
-		if shouldProfileCandidateByCluster(arch, "cand-"+string(rune('a'+i)), float64(i%3*10), nil, 3) {
-			profCount++
-		}
-	}
-	if profCount > 4 {
-		t.Fatalf("expected cluster gating to prune profiling calls, got %d/8", profCount)
-	}
-
 	// 4. Lowered IR diagnostic integration via real karsi-verify binary when available.
 	vc, verr := verify.NewClient("")
 	if verr == nil {

@@ -59,7 +59,7 @@ func TestOpenSchemaStrictAndFK(t *testing.T) {
 	}
 }
 
-func TestSearchNodesRoundTripAndBest(t *testing.T) {
+func TestSearchNodesRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
 	if err := db.EnsureCampaign(ctx, "camp-1", "MLA Decode"); err != nil {
@@ -79,14 +79,6 @@ func TestSearchNodesRoundTripAndBest(t *testing.T) {
 		}
 	}
 
-	got, err := db.getSearchNode(ctx, "camp-1", "n4")
-	if err != nil {
-		t.Fatalf("getSearchNode: %v", err)
-	}
-	if got.Family != "splitkv" || got.SpeedupPct != 18.0 || !got.Valid || got.Regressed {
-		t.Fatalf("unexpected node n4: %+v", got)
-	}
-
 	list, err := db.ListSearchNodes(ctx, "camp-1")
 	if err != nil {
 		t.Fatalf("ListSearchNodes: %v", err)
@@ -94,13 +86,9 @@ func TestSearchNodesRoundTripAndBest(t *testing.T) {
 	if len(list) != len(nodes) || list[0].NodeID != "root" || list[4].NodeID != "n4" {
 		t.Fatalf("unexpected list order: len=%d", len(list))
 	}
-
-	best, ok, err := db.bestSearchNode(ctx, "camp-1")
-	if err != nil || !ok {
-		t.Fatalf("bestSearchNode: ok=%v err=%v", ok, err)
-	}
-	if best.NodeID != "n4" {
-		t.Fatalf("expected best=n4 (ignoring regressed/invalid), got %s", best.NodeID)
+	got := list[4]
+	if got.Family != "splitkv" || got.SpeedupPct != 18.0 || !got.Valid || got.Regressed {
+		t.Fatalf("unexpected node n4: %+v", got)
 	}
 }
 

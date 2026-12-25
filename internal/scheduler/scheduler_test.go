@@ -2,9 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +11,6 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -51,7 +47,7 @@ func TestSchedulerPreflightBlocksAndPersists(t *testing.T) {
 	reg.Register(probe.NewFuncProbe("host", probe.KindHost, func(_ context.Context) probe.Report {
 		return probe.Report{Status: probe.StatusFail, Reasons: []string{"low free memory"}}
 	}))
-	s := New(reg, nil, db)
+	s := New(reg, db)
 
 	ran := false
 	rec, err := s.Submit(context.Background(), WorkItem{
@@ -83,7 +79,7 @@ func TestSchedulerPreflightBlocksAndPersists(t *testing.T) {
 }
 
 func TestSchedulerGPUSlotMutualExclusionAndMultiSlotParallel(t *testing.T) {
-	s := New(probe.NewRegistry(), nil, nil)
+	s := New(probe.NewRegistry(), nil)
 	var inSlot atomic.Int32
 	var maxInSlot atomic.Int32
 
@@ -150,38 +146,18 @@ func TestSchedulerGPUSlotMutualExclusionAndMultiSlotParallel(t *testing.T) {
 	}
 }
 
-func TestSchedulerSubmitLLMAndCancel(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "ok"}}},
-			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2},
-		})
-	}))
-	defer srv.Close()
-
-	gw := gateway.NewLLMClient(map[string]gateway.RoleProfile{
-		"fast": {Name: "fast", BaseURL: srv.URL, Model: "test", AllowNoAPIKey: true},
-	})
-	db, err := store.Open(filepath.Join(t.TempDir(), "llm.db"))
+func TestSchedulerCancel(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "cancel.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer db.Close()
 
-	s := New(probe.NewRegistry(), gw, db)
-	resp, rec, err := s.submitLLM(context.Background(), "c-llm", gateway.ChatRequest{
-		Role:     "fast",
-		Messages: []gateway.Message{{Role: "user", Content: "ping"}},
-	})
-	if err != nil || resp.Content != "ok" || rec.State != "SUCCEEDED" {
-		t.Fatalf("SubmitLLM failed: resp=%+v rec=%+v err=%v", resp, rec, err)
-	}
-
+	s := New(probe.NewRegistry(), db)
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	crec, cerr := s.Submit(cctx, WorkItem{
-		CampaignID: "c-llm",
+		CampaignID: "c-cancel",
 		Kind:       ResourceGPU,
 		Execute:    func(ctx context.Context) error { return ctx.Err() },
 	})
@@ -200,7 +176,7 @@ func TestSchedulerCrossProcessFlockExcludesAcrossRuntimeRoots(t *testing.T) {
 			os.Exit(2)
 		}
 		defer db.Close()
-		s := New(probe.NewRegistry(), nil, db)
+		s := New(probe.NewRegistry(), db)
 		_, err = s.Submit(context.Background(), WorkItem{
 			ID:         "child-hold",
 			CampaignID: "c-flock",
@@ -267,7 +243,7 @@ func TestSchedulerCrossProcessFlockExcludesAcrossRuntimeRoots(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer db.Close()
-	parentSched := New(probe.NewRegistry(), nil, db)
+	parentSched := New(probe.NewRegistry(), db)
 
 	// Parent process trying to acquire the shared slot with short timeout must block and time out while child holds flock.
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
@@ -328,7 +304,7 @@ func TestSchedulerAndAdapterShareDefaultLockDir(t *testing.T) {
 	}
 	defer db.Close()
 
-	s := New(probe.NewRegistry(), nil, db)
+	s := New(probe.NewRegistry(), db)
 	rec, err := s.Submit(context.Background(), WorkItem{
 		ID:         "shared-lock-check",
 		CampaignID: "c-shared",

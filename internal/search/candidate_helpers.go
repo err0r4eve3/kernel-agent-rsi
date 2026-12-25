@@ -18,14 +18,12 @@ type ProposalResponse struct {
 	Edits           []patch.EditOp     `json:"edits,omitempty"`
 	HashlineEdits   []patch.HashlineOp `json:"hashline_edits,omitempty"`
 	ParamOverrides  map[string]string  `json:"param_overrides,omitempty"`
-	TuneSpace       *TuneSpace         `json:"tune_space,omitempty"`
 	Family          string             `json:"family,omitempty"`
 	Hypothesis      string             `json:"hypothesis,omitempty"`
 	TargetCases     []int              `json:"target_cases,omitempty"`
 	EvidenceRefs    []string           `json:"evidence_refs,omitempty"`
 	FeatureX        int                `json:"feature_x,omitempty"`
 	FeatureY        int                `json:"feature_y,omitempty"`
-	CostUSD         float64            `json:"cost_usd,omitempty"`
 	InputTokens     int                `json:"input_tokens,omitempty"`
 	OutputTokens    int                `json:"output_tokens,omitempty"`
 	ReasoningTokens int                `json:"reasoning_tokens,omitempty"`
@@ -93,20 +91,14 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	}
 }
 
-func (r *optimizeRun) compressDiag(rawTrace string) (string, []int) {
+func (r *optimizeRun) compressDiag(rawTrace string) string {
 	if r.cfg.Verifier == nil || rawTrace == "" {
-		return rawTrace, nil
+		return rawTrace
 	}
 	if diag, derr := r.cfg.Verifier.ParseCompilerDiag(rawTrace, 8); derr == nil && diag.CompressedDigest != "" && len(diag.Errors) > 0 {
-		var lines []int
-		for _, e := range diag.Errors {
-			if e.Line > 0 {
-				lines = append(lines, e.Line)
-			}
-		}
-		return diag.CompressedDigest, lines
+		return diag.CompressedDigest
 	}
-	return clipMiddle(rawTrace, 2000), nil
+	return clipMiddle(rawTrace, 2000)
 }
 
 func (r *optimizeRun) recordFailureDigest(msg string) {
@@ -129,17 +121,6 @@ func hasRealDeviceKernel(src string) bool {
 		strings.Contains(code, "@triton.autotune") ||
 		strings.Contains(code, "__global__") ||
 		strings.Contains(code, "@T.prim_func")
-}
-
-func isPurePyTorchControl(ext, src string) bool {
-	if !strings.EqualFold(ext, ".py") {
-		return false
-	}
-	code := stripSourceComments(src)
-	if !strings.Contains(code, "import torch") && !strings.Contains(code, "from torch") {
-		return false
-	}
-	return !hasRealDeviceKernel(src)
 }
 
 // CanonicalCodeHash delegates to L0 patch.CanonicalCodeHash.
@@ -273,16 +254,6 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 		}
 	}
 	return "", 0, firstErr
-}
-
-func parseLineFromErr(msg string) []int {
-	var ln int
-	if idx := strings.Index(msg, "line "); idx >= 0 {
-		if _, err := fmt.Sscanf(msg[idx+5:], "%d", &ln); err == nil && ln > 0 {
-			return []int{ln}
-		}
-	}
-	return nil
 }
 
 func isStageableVerdict(verdict string) bool {

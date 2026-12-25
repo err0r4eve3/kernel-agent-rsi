@@ -497,15 +497,6 @@ const searchNodeCols = `
 	dna_json, code_hash, code_len, depth, speedup_pct, valid, regressed,
 	visits, total_value, case_speedups_json, phase_timing_json, seq, created_at`
 
-// getSearchNode retrieves a single node by (campaignID, nodeID).
-func (d *DB) getSearchNode(ctx context.Context, campaignID, nodeID string) (SearchNodeRecord, error) {
-	row := d.sql.QueryRowContext(ctx,
-		`SELECT `+searchNodeCols+` FROM search_nodes WHERE campaign_id = ? AND node_id = ?`,
-		campaignID, nodeID,
-	)
-	return scanSearchNode(row)
-}
-
 // ListSearchNodes returns all nodes for campaignID ordered by (seq, created_at).
 func (d *DB) ListSearchNodes(ctx context.Context, campaignID string) ([]SearchNodeRecord, error) {
 	rows, err := d.sql.QueryContext(ctx,
@@ -525,24 +516,6 @@ func (d *DB) ListSearchNodes(ctx context.Context, campaignID string) ([]SearchNo
 		out = append(out, n)
 	}
 	return out, rows.Err()
-}
-
-// bestSearchNode returns the highest-speedup valid, non-regressed node in campaignID.
-func (d *DB) bestSearchNode(ctx context.Context, campaignID string) (SearchNodeRecord, bool, error) {
-	row := d.sql.QueryRowContext(ctx,
-		`SELECT `+searchNodeCols+` FROM search_nodes
-		 WHERE campaign_id = ? AND valid = 1 AND regressed = 0
-		 ORDER BY speedup_pct DESC, code_len ASC, seq ASC LIMIT 1`,
-		campaignID,
-	)
-	n, err := scanSearchNode(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return SearchNodeRecord{}, false, nil
-	}
-	if err != nil {
-		return SearchNodeRecord{}, false, err
-	}
-	return n, true, nil
 }
 
 // FireflyRecord persists one entry of OSS Vizier's FireflyPool.

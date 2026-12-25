@@ -9,63 +9,9 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
-
-// tuneCandidate runs the proposal's own parameter sweep at zero LLM cost and switches the
-// candidate to its winner. A non-nil report means the winner already passed T2.
-func (r *optimizeRun) tuneCandidate(ctx context.Context, c *candidateEval) (*funnel.ScreenReport, attemptResult) {
-	if c.prop.TuneSpace == nil || len(c.prop.TuneSpace.Params) == 0 {
-		return nil, attemptProceed
-	}
-	if why := r.checkTuneParams(*c.prop.TuneSpace); why != "" {
-		return nil, r.noSweepWinner(c, why)
-	}
-	start := time.Now()
-	tc := r.tuneConfig(ctx, c.path, *c.prop.TuneSpace, "tune-"+c.id)
-	tc.EpisodeParent = r.episodeParent(c.snap.parentID)
-	tr, err := RunAutotune(tc)
-	r.totalEvalMs += time.Since(start).Milliseconds()
-	if stopsRun(ctx, err) {
-		c.outcome.err = err
-		return nil, attemptDone
-	}
-	if err != nil {
-		return nil, r.noSweepWinner(c, "sweep error: "+err.Error())
-	}
-	if r.sum.TuneReport == nil || tr.BestGain > r.sum.TuneReport.BestGain {
-		trCopy := tr
-		r.sum.TuneReport = &trCopy
-	}
-	r.countSweep(tr)
-	r.sum.Telemetry.AutotuneTrials += tr.TrialsRun
-	r.sum.Telemetry.ZeroLLMEvals += tr.TrialsRun
-	r.sum.Telemetry.CandidatesEvaluated += tr.TrialsRun
-	if tr.BestCandPath == "" {
-		return nil, r.noSweepWinner(c, fmt.Sprintf("none of %d trials beat the control", tr.TrialsRun))
-	}
-	bb, err := os.ReadFile(tr.BestCandPath)
-	if err != nil {
-		return nil, r.noSweepWinner(c, "sweep winner is unreadable: "+err.Error())
-	}
-	if why := r.checkSweepWinner(c, string(bb)); why != "" {
-		return nil, r.noSweepWinner(c, why)
-	}
-	c.path, c.src = tr.BestCandPath, string(bb)
-	// Eliminate duplicate T2 run when autotune already verified the winner at T2.
-	if tr.T2Verified > 0 && len(tr.BestVerdicts) > 0 {
-		return &funnel.ScreenReport{
-			StageReached:    "T2",
-			Passed:          tr.BestGain > 0,
-			Verdicts:        tr.BestVerdicts,
-			EpisodeRecorded: tr.BestEpisodeID,
-			Aggregate:       tr.BestAggregate,
-		}, attemptProceed
-	}
-	return nil, attemptProceed
-}
 
 // checkTuneParams rejects sweeps over protected settings; it returns the reason or "".
 func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
@@ -77,49 +23,6 @@ func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
 		names[k] = ""
 	}
 	return tools.CheckProtectedParamOverrides(names, r.cfg.ProtectedPatterns)
-}
-
-// checkSweepWinner applies the edit rules to the tuned source, which the gates before the sweep did
-// not see, and registers it as evaluated. It returns the reason for a rejection or "".
-func (r *optimizeRun) checkSweepWinner(c *candidateEval, src string) string {
-	if src == c.src && !c.sweepOnly {
-		return "" // the proposed values won; this source passed every gate already
-	}
-	if r.sameCode(src, c.snap.parentSource) {
-		return "the parent's current values are still the best"
-	}
-	if !r.cfg.SkipT0 {
-		if why := tools.CheckProtectedDiff(c.snap.parentSource, src, r.cfg.ProtectedPatterns); why != "" {
-			return "patch guard rejected the sweep winner: " + why
-		}
-	}
-	if lvs := patch.ValidateLockedRegions(c.snap.parentSource, src, patch.LockPolicy{LockSignatures: r.cfg.LockKernelSignatures}); len(lvs) > 0 {
-		return "the sweep winner changes a locked region: " + lvs[0].Message
-	}
-	canon := CanonicalCodeHash(src)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.arch.Seen(src) || (!r.cfg.SkipT0 && r.seenCanonical[canon]) {
-		return "the sweep winner was already evaluated"
-	}
-	r.seenCanonical[canon] = true
-	return ""
-}
-
-// noSweepWinner reports a sweep without a usable winner. A pure sweep ends there: its template is the
-// parent, not a new candidate. A structural edit goes on with the values it was proposed with.
-func (r *optimizeRun) noSweepWinner(c *candidateEval, why string) attemptResult {
-	r.recordFailureDigest(c.id + " (" + c.fam + "): parameter sweep: " + why)
-	if !c.sweepOnly {
-		return attemptProceed
-	}
-	c.outcome.summary = c.id + " (" + c.fam + "): sweep without a winner: " + why
-	r.mu.Lock()
-	r.lastOutcomeLine = c.outcome.summary
-	r.bandit.Observe(c.fam, 0, false)
-	r.saveSearchStateLocked()
-	r.mu.Unlock()
-	return attemptDone
 }
 
 // screenCandidate runs the evaluation funnel in the candidate's GPU slot.
@@ -155,16 +58,13 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 		}
 		return err
 	})
-	r.totalEvalMs += time.Since(c.evalStart).Milliseconds()
 	if stopsRun(ctx, err) {
 		c.outcome.err = err
 		return attemptDone
 	}
 	if err != nil {
 		c.brokenSrc = c.src
-		var eLines []int
-		c.diagTrace, eLines = r.compressDiag(err.Error())
-		c.errorLines = eLines
+		c.diagTrace = r.compressDiag(err.Error())
 		r.recordFailureDigest(c.diagTrace)
 		return attemptRepair
 	}
@@ -333,14 +233,6 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	if c.rep.Passed && !c.improvedParent {
 		c.verdict = "REGRESSION_VS_PARENT"
 	}
-	if c.attempt == 0 {
-		r.mu.Lock()
-		r.firstTryAttempts++
-		if c.improvedParent {
-			r.firstTryValid++
-		}
-		r.mu.Unlock()
-	}
 	if c.rep.ErrorStage == "identical_binary" {
 		r.mu.Lock()
 		r.sum.Telemetry.IdenticalBinarySkips++
@@ -352,12 +244,6 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 		r.recordFailureDigest(c.id + ": " + c.rep.Reason + "; change the generated code")
 	}
 	r.publishEvidence(ctx, c)
-	if c.improvedParent {
-		c.outcome.hadValid = true
-		if c.gainPct > c.outcome.bestGainPct {
-			c.outcome.bestGainPct = c.gainPct
-		}
-	}
 	if !trustedTiming(c.rep) {
 		c.outcome.summary = fmt.Sprintf("%s (%s): %s", c.id, c.fam, c.verdict)
 	} else if c.snap.parentID != "" && c.snap.parentID != "root" {
@@ -445,27 +331,19 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 	}
 	line += " (latency change, negative = faster)"
 	if r.canProfile() && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
-		shouldProfile := true
-		if !c.submitted && r.cfg.EnableProfileClustering && r.sum.Telemetry.ProfileRuns > 1 {
+		profCases := r.selectHotspotCases(c.caseLats)
+		backend, prof, reason := r.runProfile(ctx, c.path, profCases, "")
+		kept := "not available: " + reason
+		if prof != "" {
+			kept = "[" + backend + "] " + prof
+			line += "\nprofile: " + prof
 			r.mu.Lock()
-			shouldProfile = shouldProfileCandidateByCluster(r.arch, c.id, c.gainPct, c.rep.CompilerDiag, 3)
+			r.sum.Telemetry.ProfileRuns++
 			r.mu.Unlock()
 		}
-		if shouldProfile {
-			profCases := r.selectHotspotCases(c.caseLats)
-			backend, prof, reason := r.runProfile(ctx, c.path, profCases, "")
-			kept := "not available: " + reason
-			if prof != "" {
-				kept = "[" + backend + "] " + prof
-				line += "\nprofile: " + prof
-				r.mu.Lock()
-				r.sum.Telemetry.ProfileRuns++
-				r.mu.Unlock()
-			}
-			r.mu.Lock()
-			r.lastProfile = kept
-			r.mu.Unlock()
-		}
+		r.mu.Lock()
+		r.lastProfile = kept
+		r.mu.Unlock()
 	}
 	r.mu.Lock()
 	r.lastCandidateEvidence = line

@@ -1,7 +1,6 @@
 package search
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -19,26 +18,6 @@ func TestBestFallbackForConfirmRescueLogic(t *testing.T) {
 	fb := a.BestFallbackForConfirm()
 	if fb == nil || fb.ID != "noisy-good" {
 		t.Fatalf("expected noisy-good fallback candidate, got %+v", fb)
-	}
-}
-
-func TestPurePyTorchRootSweepRejected(t *testing.T) {
-	r := &optimizeRun{ext: ".py"}
-	c := &candidateEval{
-		snap: loopSnapshot{
-			parentID:     "root",
-			parentSource: "import torch\nclass Model(torch.nn.Module):\n    def forward(self, x):\n        return x * 2\n",
-		},
-		prop: ProposalResponse{
-			TuneSpace: &TuneSpace{Params: map[string][]string{"BLOCK": {"64", "128"}}},
-		},
-	}
-	res := r.materialize(c)
-	if res != attemptRepair {
-		t.Fatalf("expected attemptRepair when sweeping pure PyTorch root, got %v", res)
-	}
-	if !strings.Contains(c.diagTrace, "pure PyTorch root") {
-		t.Fatalf("expected diagnostic explaining root sweep rejection, got %q", c.diagTrace)
 	}
 }
 

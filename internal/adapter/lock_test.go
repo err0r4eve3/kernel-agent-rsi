@@ -8,11 +8,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 func TestLockDevice(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv(gpuLockDirEnv, dir)
+	t.Setenv(proc.GPULockDirEnv, dir)
 	ctx, unlock, err := LockDevice(context.Background(), 3)
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +51,7 @@ func TestLockDevice(t *testing.T) {
 	if _, _, err := LockDevice(short2, 3); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("file lock wait must be cancelable: %v", err)
 	}
-	t.Setenv(gpuLockHeldEnv, "3")
+	t.Setenv(proc.GPULockHeldEnv, "3")
 	if _, free, err := LockDevice(context.Background(), 3); err != nil {
 		t.Fatal(err)
 	} else {
@@ -75,7 +77,7 @@ func TestDefaultTimeoutCoversSpecSteps(t *testing.T) {
 }
 
 func TestRunnerAndResidentCancel(t *testing.T) {
-	t.Setenv(gpuLockDirEnv, t.TempDir())
+	t.Setenv(proc.GPULockDirEnv, t.TempDir())
 	pf := filepath.Join(t.TempDir(), "pid")
 	f := newFixture(t, map[string]any{"bench_cmd": sleeper(pf), "timeout_sec": 60})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -98,14 +100,14 @@ func TestRunnerAndResidentCancel(t *testing.T) {
 }
 
 func TestLockDirDoesNotFollowTMPDIR(t *testing.T) {
-	t.Setenv(gpuLockDirEnv, "")
+	t.Setenv(proc.GPULockDirEnv, "")
 	t.Setenv("TMPDIR", t.TempDir())
-	a, err := gpuLockDir()
+	a, err := proc.ResolveLockDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", t.TempDir())
-	if b, err := gpuLockDir(); err != nil || a != b {
+	if b, err := proc.ResolveLockDir(); err != nil || a != b {
 		t.Fatalf("two sessions of one user must share the lock directory: %q %q err=%v", a, b, err)
 	}
 }

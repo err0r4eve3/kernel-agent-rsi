@@ -11,16 +11,6 @@ import (
 
 const DefaultMaxBytes = 12000
 
-// PortfolioView summarizes current archive performance without creating package cycles.
-type PortfolioView struct {
-	BaselineTotalUs   float64         `json:"baseline_total_us"`
-	BestSingleTotalUs float64         `json:"best_single_total_us"`
-	PortfolioTotalUs  float64         `json:"portfolio_total_us"`
-	PortfolioSpeedup  float64         `json:"portfolio_speedup"`
-	LaggingCases      []int           `json:"lagging_cases,omitempty"`
-	PerCaseBestUs     map[int]float64 `json:"per_case_best_us,omitempty"`
-}
-
 // Directive tells the slow LLM the highest-leverage next action.
 type Directive struct {
 	ParentID    string `json:"parent_id"`
@@ -33,13 +23,11 @@ type Directive struct {
 type Config struct {
 	MemoryStore          *memory.Store
 	KBStore              *kb.Store
-	Portfolio            *PortfolioView
 	Directive            *Directive
 	ProfileSummary       string
 	HardwareSummary      string
 	ResourceDiffSummary  string
 	NumericalDiagSummary string
-	DiagnosticQuestion   string
 	HeadroomLines        []string
 	FailureDigests       []string
 	Query                string
@@ -48,8 +36,6 @@ type Config struct {
 	AllowTuneSpace       bool
 	// SkipKB omits dynamic KBStore search when static KB cards are already cached in StaticPrefix.
 	SkipKB bool
-	// SkipBaselineProfile omits duplicating static baseline profile lines already in StaticPrefix.
-	SkipBaselineProfile bool
 	// ToolLoopMode switches the brief from rigid JSON single-variable edits to advisory native tool-loop guidance.
 	ToolLoopMode bool
 	// Optional KB isolation & lazy-loading index options.
@@ -125,17 +111,6 @@ func Build(cfg Config) (Report, error) {
 		coreSections = append(coreSections, proto.String())
 	}
 
-	if cfg.Portfolio != nil && cfg.Portfolio.PortfolioTotalUs > 0 {
-		var sb strings.Builder
-		sb.WriteString("## Portfolio Status\n")
-		sb.WriteString(fmt.Sprintf("- baseline: %.2fus | best_single: %.2fus | portfolio: %.2fus (%.3fx)\n",
-			cfg.Portfolio.BaselineTotalUs, cfg.Portfolio.BestSingleTotalUs, cfg.Portfolio.PortfolioTotalUs, cfg.Portfolio.PortfolioSpeedup))
-		if len(cfg.Portfolio.LaggingCases) > 0 {
-			sb.WriteString(fmt.Sprintf("- lagging_cases: %v\n", cfg.Portfolio.LaggingCases))
-		}
-		coreSections = append(coreSections, sb.String())
-	}
-
 	if cfg.HardwareSummary != "" {
 		var sb strings.Builder
 		sb.WriteString("## Hardware Knowledge Base\n")
@@ -176,13 +151,6 @@ func Build(cfg Config) (Report, error) {
 		if cfg.NumericalDiagSummary != "" {
 			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 600) + "\n")
 		}
-		coreSections = append(coreSections, sb.String())
-	}
-
-	if q := strings.TrimSpace(cfg.DiagnosticQuestion); q != "" {
-		var sb strings.Builder
-		sb.WriteString("## Diagnostic Question\n")
-		sb.WriteString("- " + oneLine(q, 240) + "\n")
 		coreSections = append(coreSections, sb.String())
 	}
 
@@ -354,164 +322,4 @@ func oneLine(s string, maxRunes int) string {
 		return string(r[:maxRunes]) + "..."
 	}
 	return flat
-}
-
-// ImmutablePrefixOptions configures buildImmutablePrefixWithOptions.
-type ImmutablePrefixOptions struct {
-	ArchSpecSummary        string
-	HardwareProfileSummary string
-	BaselineProfile        string
-	KBQuery                string
-	EvaluationLines        []string // objective, timing protocol, correctness limits
-	CaseLines              []string // one line per case: shape and dtype
-	HistoryLines           []string // recalled results of earlier runs
-	HeadroomLines          []string
-	ExcludeBackends        []string
-	PreferBackends         []string
-	RequireArch            string
-	RequireWaveMode        string
-	// UseKBIndexCatalog lists cards that do not fit as single index lines instead of cutting them.
-	UseKBIndexCatalog bool
-	MaxBytes          int
-	MaxKBHits         int
-	MaxSnippetRunes   int
-	ToolLoopMode      bool
-}
-
-// buildImmutablePrefixWithOptions builds the immutable prefix with backend filtering and full KB snippets.
-func buildImmutablePrefixWithOptions(kbStore *kb.Store, opts ImmutablePrefixOptions) string {
-	maxBytes := opts.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = 8192
-	}
-	maxKBHits := opts.MaxKBHits
-	if maxKBHits <= 0 {
-		maxKBHits = 4
-	}
-	maxSnippet := opts.MaxSnippetRunes
-	if maxSnippet <= 0 {
-		maxSnippet = 1400
-	}
-	var sb strings.Builder
-	sb.WriteString("## Immutable Rules\n")
-	if opts.ToolLoopMode {
-		sb.WriteString("- Never weaken correctness, numerical tolerance, or protected timing/harness checks.\n")
-		sb.WriteString("- Use the provided tools iteratively to inspect, edit or rewrite the kernel, benchmark across shapes, and profile bottlenecks.\n")
-	} else {
-		sb.WriteString("- Make minimal single-variable edits; never weaken correctness or tolerance checks.\n")
-		sb.WriteString("- Never emit full-file candidate_source; use minimal edits, param_overrides, or tune_space.\n")
-		sb.WriteString("- Keep reasoning focused on the bottleneck and concrete GPU measurements.\n")
-		sb.WriteString("\n## Compact JSON Protocol\n")
-		sb.WriteString("- Execute: `{\"hypothesis\":\"...\",\"family\":\"...\",\"target_cases\":[...],\"edits\":[{\"search\":\"...\",\"replace\":\"...\"}],\"param_overrides\":{\"K\":\"V\"},\"tune_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4}}` (or `{\"proposals\":[...]}`).\n")
-		sb.WriteString("- Plan: `{\"goal\":\"...\",\"bottleneck\":\"...\",\"steps\":[{\"step_id\":\"s1\",\"hypothesis\":\"...\",\"family\":\"...\",\"instruction\":\"...\",\"target_cases\":[...],\"zero_llm\":false,\"param_space\":{\"params\":{\"K\":[\"v1\",\"v2\"]},\"strategy\":\"coordinate\",\"max_trials\":4},\"stop_if\":\"...\"}],\"replan_hints\":[\"...\"]}`.\n")
-	}
-	if as := strings.TrimSpace(opts.ArchSpecSummary); as != "" {
-		sb.WriteString("\n## Target ArchSpec (constant)\n")
-		sb.WriteString("- " + oneLine(as, 400) + "\n")
-	}
-	if hw := strings.TrimSpace(opts.HardwareProfileSummary); hw != "" {
-		sb.WriteString("\n## Hardware Knowledge Base (Verified)\n")
-		for _, ln := range strings.Split(hw, "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" {
-				continue
-			}
-			line := oneLine(ln, 400) + "\n"
-			if !strings.HasPrefix(line, "- ") {
-				line = "- " + line
-			}
-			if sb.Len()+len(line) > maxBytes {
-				break
-			}
-			sb.WriteString(line)
-		}
-	}
-	section := func(title string, lines []string, maxLines, maxRunes int) {
-		if len(lines) == 0 {
-			return
-		}
-		sb.WriteString("\n## " + title + "\n")
-		for i, ln := range lines {
-			line := "- " + oneLine(ln, maxRunes) + "\n"
-			if i >= maxLines || sb.Len()+len(line) > maxBytes {
-				sb.WriteString(fmt.Sprintf("- (%d more)\n", len(lines)-i))
-				return
-			}
-			sb.WriteString(line)
-		}
-	}
-	section("Evaluation (constant)", opts.EvaluationLines, 6, 480)
-	section("Cases (constant)", opts.CaseLines, 32, 240)
-	if len(opts.HeadroomLines) > 0 {
-		sb.WriteString("\n## Analytical Headroom (constant)\n")
-		for i, hl := range opts.HeadroomLines {
-			if i >= 6 {
-				break
-			}
-			line := "- " + oneLine(hl, 320) + "\n"
-			if sb.Len()+len(line) > maxBytes {
-				break
-			}
-			sb.WriteString(line)
-		}
-	}
-	if bp := strings.TrimSpace(opts.BaselineProfile); bp != "" {
-		sb.WriteString("\n## Baseline Profile (constant)\n")
-		for _, ln := range strings.Split(bp, "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" {
-				continue
-			}
-			line := "- " + oneLine(ln, 2000) + "\n"
-			if sb.Len()+len(line) > maxBytes {
-				break
-			}
-			sb.WriteString(line)
-		}
-	}
-	section("Results of Earlier Runs", opts.HistoryLines, 6, 560)
-	if kbStore != nil {
-		q := strings.TrimSpace(opts.KBQuery)
-		if q == "" {
-			q = strings.TrimSpace(opts.BaselineProfile)
-		}
-		if q == "" {
-			q = "flash_mla attention occupancy register coalescing"
-		}
-		hits := kbStore.SearchWithOptions(q, kb.SearchOptions{
-			Limit:           maxKBHits,
-			MaxSnippetRunes: maxSnippet,
-			ExcludeBackends: opts.ExcludeBackends,
-			PreferBackends:  opts.PreferBackends,
-			RequireArch:     opts.RequireArch,
-			RequireWaveMode: opts.RequireWaveMode,
-		})
-		if len(hits) > 0 {
-			sb.WriteString("\n## Static Hardware/Pattern Cards\n")
-			for i, h := range hits {
-				line := fmt.Sprintf("- %s (%s):\n%s\n", h.ID, h.Backend, h.Snippet)
-				if sb.Len()+len(line) > maxBytes {
-					rem := maxBytes - sb.Len()
-					if opts.UseKBIndexCatalog {
-						// Cards that do not fit become index lines the model can expand with kb_get.
-						const head = "Index (call `kb_get(id)` for the full card):\n"
-						if rem > len(head)+64 {
-							if cat := kb.FormatIndexCatalog(hits[i:], rem-len(head)-1); cat != "" {
-								sb.WriteString(head + cat + "\n")
-							}
-						}
-					} else if rem > 200 {
-						sb.WriteString(truncateUTF8(line, rem-4) + "...\n")
-					}
-					break
-				}
-				sb.WriteString(line)
-			}
-		}
-	}
-	out := sb.String()
-	if len(out) > maxBytes {
-		return truncateUTF8(out, maxBytes)
-	}
-	return out
 }

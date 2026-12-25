@@ -7,11 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -22,7 +20,6 @@ type ResourceKind string
 
 const (
 	ResourceGPU     ResourceKind = "gpu"
-	ResourceLLM     ResourceKind = "llm"
 	ResourceProfile ResourceKind = "profile"
 )
 
@@ -49,24 +46,22 @@ type Receipt struct {
 }
 
 // Scheduler coordinates exclusive cross-process GPU/profile slots, probe preflight gates,
-// LLM gateway calls, and SQLite job receipts behind a single L2 surface.
+// and SQLite job receipts behind a single L2 surface.
 type Scheduler struct {
-	Probes  *probe.Registry
-	Gateway *gateway.LLMClient
-	Store   *store.DB
+	Probes *probe.Registry
+	Store  *store.DB
 
 	seq atomic.Int64
 }
 
-// New constructs a Scheduler wired to optional probe registry, gateway, and store.
-func New(probes *probe.Registry, gw *gateway.LLMClient, db *store.DB) *Scheduler {
+// New constructs a Scheduler wired to optional probe registry and store.
+func New(probes *probe.Registry, db *store.DB) *Scheduler {
 	if probes != nil && db != nil {
 		probes.WithStore(db)
 	}
 	return &Scheduler{
-		Probes:  probes,
-		Gateway: gw,
-		Store:   db,
+		Probes: probes,
+		Store:  db,
 	}
 }
 
@@ -190,69 +185,6 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	rec.State = "SUCCEEDED"
 	s.saveJob(runCtx, rec)
 	return rec, nil
-}
-
-// submitLLM routes an LLM chat request through the unified scheduler and gateway.
-func (s *Scheduler) submitLLM(ctx context.Context, campaignID string, req gateway.ChatRequest) (gateway.ChatResponse, Receipt, error) {
-	if s.Gateway == nil {
-		return gateway.ChatResponse{}, Receipt{}, errors.New("scheduler.SubmitLLM: Gateway is nil")
-	}
-	var resp gateway.ChatResponse
-	rec, err := s.Submit(ctx, WorkItem{
-		CampaignID: campaignID,
-		Kind:       ResourceLLM,
-		Execute: func(runCtx context.Context) error {
-			var cerr error
-			resp, cerr = s.Gateway.Chat(runCtx, req)
-			return cerr
-		},
-	})
-	return resp, rec, err
-}
-
-// submitBatch executes multiple WorkItems concurrently across the provided slot names,
-// enforcing strict mutual exclusion within each slot while overlapping distinct slots.
-func (s *Scheduler) submitBatch(ctx context.Context, items []WorkItem, slots []string) ([]Receipt, []error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	receipts := make([]Receipt, len(items))
-	errs := make([]error, len(items))
-	if len(items) == 0 {
-		return receipts, errs
-	}
-	if len(slots) == 0 {
-		slots = []string{"slot-0"}
-	}
-	type indexedItem struct {
-		idx  int
-		item WorkItem
-	}
-	jobs := make(chan indexedItem, len(items))
-	for i, it := range items {
-		jobs <- indexedItem{idx: i, item: it}
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for _, slot := range slots {
-		slotName := slot
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobs {
-				it := j.item
-				if it.Slot == "" {
-					it.Slot = slotName
-				}
-				rec, err := s.Submit(ctx, it)
-				receipts[j.idx] = rec
-				errs[j.idx] = err
-			}
-		}()
-	}
-	wg.Wait()
-	return receipts, errs
 }
 
 // SubmitCompileAsync launches a non-blocking CPU precompile/preflight task that

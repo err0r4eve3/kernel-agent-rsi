@@ -7,9 +7,8 @@ import (
 )
 
 var (
-	reTrailingCommaJSON = regexp.MustCompile(`,(\s*[}\]])`)
-	reCodeFenceHeader   = regexp.MustCompile("^```[A-Za-z0-9_+-]*\\s*\\n")
-	reCodeFenceFooter   = regexp.MustCompile("\\n```\\s*$")
+	reCodeFenceHeader = regexp.MustCompile("^```[A-Za-z0-9_+-]*\\s*\\n")
+	reCodeFenceFooter = regexp.MustCompile("\\n```\\s*$")
 )
 
 func stripCodeFence(s string) (string, bool) {
@@ -127,14 +126,4 @@ func AutoRepairEdits(source string, edits []EditOp) ([]EditOp, []string) {
 		out[i] = repaired
 	}
 	return out, notes
-}
-
-// autoRepairJSONText strips UTF-8 BOM, converts curly quotes to ASCII double quotes,
-// and removes trailing commas before closing braces/brackets.
-func autoRepairJSONText(raw string) string {
-	s := strings.TrimPrefix(raw, "\uFEFF")
-	s = strings.ReplaceAll(s, "“", `"`)
-	s = strings.ReplaceAll(s, "”", `"`)
-	s = reTrailingCommaJSON.ReplaceAllString(s, "$1")
-	return s
 }

@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 )
 
 // PoolStatus aggregates queue health across all GPU slots.
@@ -23,7 +21,6 @@ type Pool struct {
 	Root   string
 	Queues map[string]*Queue
 	order  []string
-	mu     sync.Mutex
 }
 
 // OpenPool opens or initializes one Queue per named slot under root/<slot>.
@@ -56,71 +53,6 @@ func OpenPool(root string, slots []string) (*Pool, error) {
 	}
 	sort.Strings(p.order)
 	return p, nil
-}
-
-// enqueueLeastLoaded selects the slot with the fewest active (RUNNING + QUEUED) jobs.
-func (p *Pool) enqueueLeastLoaded(req EnqueueRequest) (string, Job, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	bestSlot := ""
-	bestLoad := 1 << 30
-	for _, name := range p.order {
-		st, err := p.Queues[name].Status()
-		if err != nil {
-			return "", Job{}, err
-		}
-		load := st.RunningCount + st.QueuedCount
-		if load < bestLoad {
-			bestLoad = load
-			bestSlot = name
-		}
-	}
-	if bestSlot == "" {
-		return "", Job{}, fmt.Errorf("pool has no GPU slots")
-	}
-	job, err := p.Queues[bestSlot].Enqueue(req)
-	return bestSlot, job, err
-}
-
-// TickAll advances every slot by one tick, aggregating errors without starving healthy slots.
-func (p *Pool) TickAll() (PoolStatus, error) {
-	out := PoolStatus{Slots: make(map[string]StatusReport, len(p.order))}
-	var firstErr error
-	for _, name := range p.order {
-		st, err := p.Queues[name].Tick()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("tick slot %q: %w", name, err)
-			}
-			continue
-		}
-		out.Slots[name] = st
-		out.TotalRunning += st.RunningCount
-		out.TotalQueued += st.QueuedCount
-		out.TotalDone += st.DoneCount
-	}
-	return out, firstErr
-}
-
-// drainAll ticks every slot until all queued and running jobs complete or timeout expires.
-func (p *Pool) drainAll(timeout, poll time.Duration) (PoolStatus, error) {
-	if poll <= 0 {
-		poll = 40 * time.Millisecond
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		st, err := p.TickAll()
-		if err != nil {
-			return st, err
-		}
-		if st.TotalRunning == 0 && st.TotalQueued == 0 {
-			return st, nil
-		}
-		if timeout > 0 && time.Now().After(deadline) {
-			return st, fmt.Errorf("pool drain timed out (running=%d queued=%d)", st.TotalRunning, st.TotalQueued)
-		}
-		time.Sleep(poll)
-	}
 }
 
 // Status returns aggregated health across all GPU slots.

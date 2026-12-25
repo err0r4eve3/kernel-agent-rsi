@@ -14,10 +14,6 @@ __global__ void k(const float* a, float* b, int n) {
 }
 // footer locked`
 
-	if !hasLockMarkers(parent) {
-		t.Fatalf("expected HasLockMarkers=true")
-	}
-
 	// Valid edit strictly inside evolve block.
 	good := `// header locked
 __global__ void k(const float* a, float* b, int n) {

@@ -28,14 +28,6 @@ func (r *optimizeRun) confirmsChampion() bool {
 	return !r.cfg.SkipChampionConfirm && r.cfg.Adapter != nil && r.cfg.Verifier != nil
 }
 
-// best returns the candidate to report: a confirmed one or the root when the re-test is on.
-func (r *optimizeRun) best() *Candidate {
-	if r.confirmsChampion() {
-		return r.arch.BestConfirmed()
-	}
-	return r.arch.Best()
-}
-
 // confirmChampion re-screens the best candidate with fresh inputs and twice the paired
 // processes. A champion that fails is demoted (Valid=false) and the next best is tried.
 // Selecting the maximum of N noisy estimates biases the winner upward; only a confirmed

@@ -9,17 +9,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
-const (
-	gpuLockDirEnv  = proc.GPULockDirEnv
-	gpuLockHeldEnv = proc.GPULockHeldEnv
-)
-
 func lockFile(ctx context.Context, path string) (func(), error) {
 	return proc.LockFile(ctx, path)
-}
-
-func gpuLockDir() (string, error) {
-	return proc.ResolveLockDir()
 }
 
 // HeldEnv tells child processes which devices are already locked on their behalf.

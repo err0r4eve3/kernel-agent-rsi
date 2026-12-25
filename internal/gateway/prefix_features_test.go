@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestCacheSaltStructuralTagStripAndWarmPrefix(t *testing.T) {
+func TestCacheSaltStructuralTagStrip(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,24 +56,4 @@ func TestCacheSaltStructuralTagStripAndWarmPrefix(t *testing.T) {
 		t.Fatalf("expected cache_salt and structured_outputs cached as unsupported")
 	}
 
-	mu.Lock()
-	bodies = nil
-	mu.Unlock()
-	if err := cl.warmPrefix(context.Background(), "worker", []Message{{Role: "system", Content: "static"}}, nil); err != nil {
-		t.Fatalf("warmPrefix failed: %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(bodies) != 1 {
-		t.Fatalf("expected 1 warmPrefix call, got %d", len(bodies))
-	}
-	if mt, _ := bodies[0]["max_tokens"].(float64); mt != 1 {
-		t.Fatalf("expected max_tokens=1, got %#v", bodies[0]["max_tokens"])
-	}
-	if st, ok := bodies[0]["stream"].(bool); ok && st {
-		t.Fatalf("expected stream=false on warmPrefix, got true")
-	}
-	if _, ok := bodies[0]["cache_salt"]; ok {
-		t.Fatalf("expected cached-unsupported cache_salt omitted")
-	}
 }

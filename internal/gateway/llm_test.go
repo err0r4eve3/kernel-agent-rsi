@@ -81,16 +81,7 @@ func TestHTTP400AutoStripAndCapabilityCache(t *testing.T) {
 	}
 }
 
-func TestThinkingDialectsAndDualConstructors(t *testing.T) {
-	di := newDualIntensityProfiles("http://127.0.0.1:9999/v1", "glm-5.3", DialectThinkingObj, "KEY")
-	if di["strong_proposer"].Model != di["fast_worker"].Model || di["strong_proposer"].ThinkingMode != ThinkingHigh || di["fast_worker"].ThinkingMode != ThinkingOff {
-		t.Fatalf("unexpected dual-intensity profiles: %+v", di)
-	}
-	dm := newDualModelProfiles("http://127.0.0.1:9999/v1", "glm-5.3", "deepseek-v4.1-flash", DialectReasoningEffort, DialectThinkingObj, "KEY")
-	if dm["strong_proposer"].Model != "glm-5.3" || dm["repairer"].Model != "deepseek-v4.1-flash" {
-		t.Fatalf("unexpected dual-model profiles: %+v", dm)
-	}
-
+func TestThinkingDialects(t *testing.T) {
 	caps := NewCapabilityCache()
 	p1 := map[string]any{}
 	applyThinkingDialect(p1, "http://x", "deepseek-v4.1-flash", caps, DialectThinkingObj, ThinkingOff)
@@ -189,11 +180,10 @@ func TestLengthStarvationRecovery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewLLMClient(newDualIntensityProfiles(srv.URL, "glm-5.3", DialectReasoningEffort, ""))
-	p := client.Roles["strong_proposer"]
-	p.AllowNoAPIKey = true
-	p.Stream = false
-	client.Roles["strong_proposer"] = p
+	client := NewLLMClient(map[string]RoleProfile{"strong_proposer": {
+		BaseURL: srv.URL, Model: "glm-5.3", AllowNoAPIKey: true,
+		ThinkingDialect: DialectReasoningEffort, ThinkingMode: ThinkingHigh, MaxTokens: 8192,
+	}})
 
 	resp, err := client.Chat(context.Background(), ChatRequest{
 		Role:     "strong_proposer",

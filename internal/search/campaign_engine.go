@@ -113,7 +113,6 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.OutputDir = filepath.Join(l.Dir, "eval")
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
-	cfg.TuneSpace = nil
 	if cfg.DdminMaxTests < 0 {
 		cfg.DdminMaxTests = 0
 	}
@@ -363,14 +362,13 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		fam = "unspecified"
 	}
 	c := &candidateEval{
-		snap:      loopSnapshot{iter: int(s.Seq), parentID: parentID, parentSource: parentSrc},
-		tag:       s.ID,
-		fam:       fam,
-		outcome:   &evalOutcome{},
-		prop:      ProposalResponse{CandidateSource: src, Family: fam, Hypothesis: s.Hypothesis, EvidenceRefs: s.EvidenceRefs},
-		submitted: true,
-		id:        s.ID,
-		path:      path,
+		snap:    loopSnapshot{iter: int(s.Seq), parentID: parentID, parentSource: parentSrc},
+		tag:     s.ID,
+		fam:     fam,
+		outcome: &evalOutcome{},
+		prop:    ProposalResponse{CandidateSource: src, Family: fam, Hypothesis: s.Hypothesis, EvidenceRefs: s.EvidenceRefs},
+		id:      s.ID,
+		path:    path,
 	}
 	r.judgeCandidate(ctx, c)
 	if err := errors.Join(c.outcome.err, ctx.Err()); err != nil {

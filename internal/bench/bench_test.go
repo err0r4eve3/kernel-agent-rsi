@@ -3,14 +3,12 @@ package bench
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func TestBenchImportersAndAblationReport(t *testing.T) {
+func TestBenchImporters(t *testing.T) {
 	tmp := t.TempDir()
 	fiPath := filepath.Join(tmp, "trace.json")
 	_ = os.WriteFile(fiPath, []byte(`{"definition":"dsa_decode","workloads":[{"uuid":"w1","axes":{"seq":4096}},{"uuid":"w2","axes":{"seq":8192}}]}`), 0o644)
@@ -36,11 +34,4 @@ func TestBenchImportersAndAblationReport(t *testing.T) {
 		t.Fatalf("AmdahlRank failed: %+v err=%v", ranked, err)
 	}
 
-	md, arms := buildAblationReport([]AblationArm{
-		{Name: "bare", Points: []search.CostPoint{{ID: "a", Speedup: 1.2, TotalCostUSD: 1.0, Valid: true}}},
-		{Name: "karsi", Points: []search.CostPoint{{ID: "b", Speedup: 1.5, TotalCostUSD: 1.0, Valid: true}}},
-	})
-	if len(arms) != 2 || arms[1].Pareto.ParetoLift <= arms[0].Pareto.ParetoLift || !strings.Contains(md, "Tool-Ablation") {
-		t.Fatalf("unexpected ablation report: %s", md)
-	}
 }

@@ -51,17 +51,6 @@ func TestGatewayURLQuerySecretNeverLeaksOnTransportFailure(t *testing.T) {
 		t.Fatalf("Chat error leaked URL secret: %v", err)
 	}
 
-	// Check RecentCalls telemetry
-	calls := client.RecentCalls(5)
-	if len(calls) == 0 {
-		t.Fatal("expected recorded failed call telemetry")
-	}
-	for _, c := range calls {
-		if strings.Contains(c.Error, secret) || strings.Contains(c.Error, "pass123") {
-			t.Fatalf("CallTelemetry leaked URL secret: %q", c.Error)
-		}
-	}
-
 	// Check TracePath JSONL
 	traceRaw, rerr := os.ReadFile(tracePath)
 	if rerr != nil {
@@ -71,16 +60,4 @@ func TestGatewayURLQuerySecretNeverLeaksOnTransportFailure(t *testing.T) {
 		t.Fatalf("trace JSONL leaked URL secret: %s", string(traceRaw))
 	}
 
-	// Check newEndpointProbe output
-	epProbe := newEndpointProbe(client, "executor")
-	rep := epProbe.Check(context.Background())
-	epMetric, _ := rep.Metrics["endpoint"].(string)
-	if strings.Contains(epMetric, secret) || strings.Contains(epMetric, "?") {
-		t.Fatalf("endpoint probe metric leaked query: %q", epMetric)
-	}
-	for _, reason := range rep.Reasons {
-		if strings.Contains(reason, secret) || strings.Contains(reason, "pass123") {
-			t.Fatalf("endpoint probe reason leaked secret: %q", reason)
-		}
-	}
 }

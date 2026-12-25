@@ -14,11 +14,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func toolRun(cfg OptimizeConfig, dir, ext string) *optimizeRun {
-	return &optimizeRun{cfg: cfg, outDir: dir, sharedCache: dir, ext: ext, ctrlRaw: []byte(lifecycleCtrl),
-		defaultDev: cfg.DeviceIndices[0], baselineUs: map[int]float64{}}
-}
-
 func TestQuickEvalReportExplainsEveryFailedCase(t *testing.T) {
 	r := &optimizeRun{cfg: OptimizeConfig{Cases: []int{1, 2, 3}}}
 	us := 50.0

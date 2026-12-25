@@ -138,37 +138,6 @@ func (r *Registry) Has(name string) bool {
 	return ok
 }
 
-// openAITools exports tools in OpenAI chat-completions `tools` format.
-// If names is empty, exports all registered tools in registration order.
-func (r *Registry) openAITools(names ...string) []map[string]any {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	selected := names
-	if len(selected) == 0 {
-		selected = r.order
-	}
-	out := make([]map[string]any, 0, len(selected))
-	for _, name := range selected {
-		ent, ok := r.entries[name]
-		if !ok {
-			continue
-		}
-		params := ent.def.Parameters
-		if params == nil {
-			params = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		out = append(out, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        ent.def.Name,
-				"description": ent.def.Description,
-				"parameters":  params,
-			},
-		})
-	}
-	return out
-}
-
 // MCPTools exports tools in Model Context Protocol `tools/list` schema format.
 func (r *Registry) MCPTools() []map[string]any {
 	r.mu.RLock()

@@ -1,9 +1,10 @@
 package gateway
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -44,7 +45,9 @@ func TestGatewayCredentialInjectionAndBlock(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	gw, err := Start(Config{
+		AuditLogPath:     auditPath,
 		DefaultUpstream:  upstream.URL,
 		PlaceholderToken: "placeholder",
 		Rules: []EgressRule{
@@ -90,7 +93,10 @@ func TestGatewayCredentialInjectionAndBlock(t *testing.T) {
 	}
 
 	// Audit log must never contain the real secret.
-	auditJSON, _ := json.Marshal(gw.auditEvents())
+	auditJSON, err := os.ReadFile(auditPath)
+	if err != nil || len(auditJSON) == 0 {
+		t.Fatalf("expected a persisted audit log, got %d bytes err=%v", len(auditJSON), err)
+	}
 	if strings.Contains(string(auditJSON), realSecret) {
 		t.Fatalf("real secret leaked into audit log: %s", auditJSON)
 	}

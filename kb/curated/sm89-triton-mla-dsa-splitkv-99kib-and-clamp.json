@@ -1,0 +1,38 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm89.triton.mla-dsa-splitkv-99kib-and-clamp",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": ["sm_89"],
+    "wave_mode": "wave32",
+    "dsl": ["triton"],
+    "operators": [
+      "mla_decode_attention",
+      "mla_paged_decode",
+      "mla_paged_prefill_causal",
+      "mla_ragged_prefill_causal",
+      "dsa_sparse_attention",
+      "paged_attention_decode"
+    ],
+    "dtypes": ["bf16", "fp16", "fp32"],
+    "regimes": ["decode", "prefill", "bandwidth_bound", "compute_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek-V3/R1 MLA Paged/Ragged Decode & Causal Prefill (ckv=512, kpe=64 or qk=192, vo=128), DeepSeek-V3.2 DSA Sparse Attention (topk=2048), or vLLM Paged Attention Decode on Ada sm_89 (58 SMs, 99 KiB max SMEM)",
+    "when_broad": "Paged, ragged, or sparse KV-cache attention kernels on NVIDIA Ada sm_89 GPUs with 58 SMs, 48 MiB L2, and 101,376 B per-CTA shared memory limit"
+  },
+  "index_summary": "Respect sm_89's hard 99 KiB (101,376 B) SMEM ceiling: target 2-4 waves (~116-232 Split-KV CTAs across 58 SMs) via zero-sync device-side prefix schedules + bf16 mid_out, clamp -1 sparse indices to 0 for unpredicated L1-hit loads (+7%) at BLOCK_N=64 (100,352 B SMEM, +23%), and launch ragged prefill head-fast (num_heads, num_seqs) (-7.7%).",
+  "payload": {
+    "symptom_or_when_to_use": "H100/A100 attention configs with BLOCK_N >= 64 and num_stages >= 2 on 576-dim MLA KV rows crash on Ada sm_89 with OutOfResources (shared memory > 101,376 B), while fixed per-sequence Split-KV leaves 58 SMs idle on heterogeneous sequence lengths or stalls on predicated sparse index loads.",
+    "mechanism": "Ada sm_89 caps shared memory at 101,376 B per CTA and provides 58 SMs backed by a 48 MiB L2 cache. On 576-dim BF16 MLA KV tiles (1152 B/token), BLOCK_N=64 with num_stages=1 occupies 100,352 B (fitting right under the 101,376 B ceiling and beating BLOCK_N=32 by +23.2%). Sizing Split-KV chunks to launch ~116-232 total CTAs (2-4 waves on 58 SMs) hides GDDR6 latency (+14%..+40% vs 1-wave ~58 CTAs) without incurring Stage-2 reduction bloat (>256 CTAs regresses 4%-10%). Clamping padded sparse indices (-1 -> 0) removes per-element load predication while hitting L1 cache on slot 0, masking only scores before base-2 exp2 online softmax.",
+    "procedure_or_alternative": "1) MLA Paged Decode: compute flat equal-work tile boundaries on device via tl.cumsum(cdiv(seq_lens, CHUNK_SIZE)) (zero host .tolist()/.item() sync), group all 16 query heads per CTA to read shared ckv(512)+kpe(64) once, write bf16 mid_out + fp32 mid_lse, and reduce in a branchless 2D [BLOCK_S, 512] Stage-2 kernel (79% of 300 GB/s peak). 2) DSA Sparse Attention: clamp safe_idx = tl.maximum(idx, 0) for unpredicated KV loads, mask valid_idx >= 0 on QK scores, use BLOCK_N=64, num_stages=1, and target 3-4 Split-K waves (~180-232 CTAs). 3) MLA Ragged/Paged Causal Prefill: split qk=192 into exact 128+64 power-of-2 tl.dot calls, separate full unmasked prefix KV tiles from 1-2 boundary causal tiles, use BM=64, BN=64, nw=4, ns=1 (48 KiB, 2 CTAs/SM) with head-fast grid (num_heads, num_seqs) for B>1, and BM=32, BN=32, nw=4, ns=2 reverse-LPT for B==1.",
+    "memory_and_do_no_harm_contract": "Never allocate > 101,376 B shared memory per CTA on sm_89, never call .item() or .tolist() on seq_lens/indptr/block_tables, and always guard empty sequences (seq_len == 0 or all-masked sparse rows) so exp2(scores - m_i) produces 0.0 rather than NaN."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-l4-sm89.json"
+  }
+}

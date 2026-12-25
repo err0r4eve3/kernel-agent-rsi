@@ -1,0 +1,40 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm89.triton.deepseek-rmsnorm-slice-and-l2-gate",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": ["sm_89"],
+    "wave_mode": "wave32",
+    "dsl": ["triton"],
+    "operators": [
+      "rmsnorm_h7168",
+      "fused_add_rmsnorm_h7168",
+      "rmsnorm_h1536",
+      "rmsnorm_h512",
+      "fused_add_rms_norm",
+      "rms_norm",
+      "fused_rmsnorm_quant",
+      "fused_qk_rmsnorm"
+    ],
+    "dtypes": ["bf16", "fp16", "fp8", "fp32"],
+    "regimes": ["decode", "prefill", "bandwidth_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek-V3/R1 hidden (H=7168), MLA Q-LoRA (H=1536), KV-LoRA (H=512), per-head QK (D=128), or multi-width (1280/2048/5120/7168) RMSNorm, Fused Add+RMSNorm, and Fused RMSNorm+FP8 Quant on NVIDIA Ada sm_89",
+    "when_broad": "Row-wise normalization and fused norm-quantization kernels across pow2 and non-pow2 hidden dimensions on Ada sm_89 GPUs with 48 MiB L2 cache"
+  },
+  "index_summary": "Unroll non-pow2 DeepSeek widths into exact unmasked pow2 slices (7x1024 for 7168, 5x1024 for 5120, 3x512 for 1536, 5x256 for 1280) with preloaded evict_last weights, match num_warps to width (nw=1 lds=0B for <=1280, nw=4 for 1536-2048, nw=8-16 for 7168), and gate evict_first strictly above L4's 48 MiB L2.",
+  "payload": {
+    "symptom_or_when_to_use": "Padding non-pow2 DeepSeek hidden sizes (7168->8192, 5120->8192, 1536->2048, 1280->2048) wastes 12.5%-37.5% of warp lanes and inflates cross-warp shared-memory reduction width, while applying evict_first below 48 MiB or strided persistent grids on medium batches (B ~ 539) degrades L2 hit rate and DRAM row-buffer locality by 4%-15%.",
+    "mechanism": "Decomposing H = K * S into K unmasked power-of-2 slices (7*1024, 5*1024, 3*512, 5*256) eliminates mask predicates, accumulates local squares f0*f0 + ... + f_{K-1}*f_{K-1} in registers, and reduces only S elements across warps. Pre-issuing weight loads with eviction_policy='evict_last' before tl.sum overlaps weight fetch with reduction barrier latency. At H <= 1280 (including D=128 QK heads and H=512 KV-LoRA), num_warps=1 performs pure warp-butterfly reduction with 0 B shared memory and 0 barriers. On fused RMSNorm + FP8 quant, factoring amax(res * rstd * w) == rstd * amax(res * w) decouples the sum-of-squares and absmax reductions in parallel at 32 elements/thread.",
+    "procedure_or_alternative": "1) Width-to-warp mapping (1-row/CTA non-persistent default): D=128/512/1280 -> nw=1 (lds=0B; for H=512 at B>=1024, dispatch 2D [4, 512] nw=4); H=1536 (3x512) -> nw=4 (lds=16B); H=2048 -> nw=2..4 (nw=8 at B>=3072); H=5120 (5x1024) -> nw=4; H=7168 (7x1024) -> nw=8 (nw=16 on B<=64 fused_add_rmsnorm; 116-CTA persistent hoisted-weight streaming only at B>=4096). 2) Strict 48 MiB L2 gate: apply eviction_policy='evict_first' only when total read+write bytes exceed 48 MiB (238-242 GB/s achieved). 3) Always support dynamic row/col strides via tl.int64 offsets and include a general masked loop fallback for arbitrary H.",
+    "memory_and_do_no_harm_contract": "Never combine cache_modifier ('.cs'/'.cg'/'.ca') with eviction_policy ('evict_first'/'evict_last') in the same tl.load/tl.store call (rejected by ptxas and KP21), and never force evict_first on working sets <= 48 MiB."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-l4-sm89.json"
+  }
+}

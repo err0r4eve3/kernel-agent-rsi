@@ -1520,6 +1520,7 @@ def cmd_resident(defn):
 
     def _evict_input_key(k):
         old = input_cache.pop(k, None)
+        replay_cache.pop(k, None)
         if old is not None:
             input_cache_bytes[0] = max(0, input_cache_bytes[0] - old[9])
 
@@ -1546,7 +1547,8 @@ def cmd_resident(defn):
             set_warm = _draw_fresh_set(defn, wl, fresh, seed + warmup_seed_offset())
             entry_b = sum(int(v.numel() * v.element_size()) for d in (inputs, set_a, set_b, set_warm) for v in d.values() if torch.is_tensor(v))
             while len(input_cache) >= 1 and (input_cache_bytes[0] + entry_b > max_input_cache_bytes):
-                _, evicted = input_cache.popitem(last=False)
+                ev_k, evicted = input_cache.popitem(last=False)
+                replay_cache.pop(ev_k, None)
                 input_cache_bytes[0] = max(0, input_cache_bytes[0] - evicted[9])
                 del evicted
             torch.cuda.empty_cache()
@@ -1563,6 +1565,12 @@ def cmd_resident(defn):
             if loaded is not None:
                 ref_cache[key] = loaded
             else:
+                # Heavy-weight workloads (>=256 MiB inputs, e.g. 1.4 GiB FP8 MoE) need full GPU headroom
+                # when dequantizing FP32 reference weights on a cold disk cache miss.
+                if input_cache[key][9] >= 256 * 1024 * 1024 and len(input_cache) > 1:
+                    for ev_k in [k for k in list(input_cache.keys()) if k != key]:
+                        _evict_input_key(ev_k)
+                    torch.cuda.empty_cache()
                 _, inputs, fresh, _, _, _, set_a, set_b, _, _ = input_cache[key]
                 for k in fresh:
                     inputs[k].copy_(set_a[k])
@@ -1573,6 +1581,7 @@ def cmd_resident(defn):
                     bundle["B"] = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
                     for k in fresh:
                         inputs[k].copy_(set_a[k])
+                torch.cuda.empty_cache()
                 ref_cache[key] = bundle
                 try:
                     tmp_r = f"{disk_ref}.{os.getpid()}.tmp"
@@ -1599,6 +1608,7 @@ def cmd_resident(defn):
                         inputs[k].copy_(v)
                     ref_outs = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
                     _SYNC()
+                torch.cuda.empty_cache()
                 try:
                     tmp_rp = f"{disk_rep}.{os.getpid()}.tmp"
                     torch.save(ref_outs, tmp_rp)
@@ -1860,6 +1870,10 @@ def cmd_resident(defn):
                 body = answer(req)
             resp = {"id": req_id, "ok": True, **body}
         except (Exception, SystemExit):  # die() and a candidate's sys.exit() must not end the worker
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
             resp = {"id": req_id, "ok": False, "error": traceback.format_exc()[-2000:]}
         real_stdout.write(json.dumps(resp) + "\n")
         real_stdout.flush()

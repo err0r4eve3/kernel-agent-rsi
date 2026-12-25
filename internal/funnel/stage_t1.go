@@ -85,7 +85,9 @@ func (s *screenRun) measureT1(req adapter.MeasureRequest) (adapter.MeasureResult
 		if rerr == nil || cfg.Ctx.Err() != nil {
 			return r, rerr
 		}
-		// Graceful fallback to isolated Runner if resident worker crashes.
+		// Graceful fallback to isolated Runner if resident worker crashes or errors:
+		// close T1Resident first so its cached GPU tensors & allocator blocks are freed.
+		_ = cfg.T1Resident.Close()
 	}
 	return cfg.Adapter.Measure(req)
 }
@@ -121,6 +123,8 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 					ctrlBatch = mres
 					rep.AdapterCalls++
 					rep.PromotionStats.T1MultiBatches++
+				} else {
+					_ = cfg.T1Resident.Close()
 				}
 			} else if cfg.Adapter.SupportsMultiCase {
 				mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
@@ -162,6 +166,8 @@ func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatc
 				candBatch = mres
 				rep.AdapterCalls++
 				rep.PromotionStats.T1MultiBatches++
+			} else {
+				_ = cfg.T1Resident.Close()
 			}
 		} else if cfg.Adapter.SupportsMultiCase {
 			mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{

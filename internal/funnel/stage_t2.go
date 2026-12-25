@@ -40,8 +40,14 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	s.multiT2 = cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
 	if s.residentT2 {
 		measure = s.pairedResidentMultiCase
-	} else if s.multiT2 {
-		measure = s.pairedMultiCase
+	} else {
+		// Release T1Resident GPU memory before spawning isolated T2 subprocesses on the same device.
+		if cfg.T1Resident != nil {
+			_ = cfg.T1Resident.Close()
+		}
+		if s.multiT2 {
+			measure = s.pairedMultiCase
+		}
 	}
 	if err := measure(); err != nil {
 		return false, err

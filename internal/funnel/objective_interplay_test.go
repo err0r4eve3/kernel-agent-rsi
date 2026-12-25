@@ -120,3 +120,60 @@ func TestResidentT2SupportsMonitorsAndFallsBackCleanly(t *testing.T) {
 		t.Errorf("requests: noop=%d mock=%d, want equal non-zero attempts on both monitors", noop, mock)
 	}
 }
+
+func wrapAdapterRejectingLivePID(t *testing.T, orig *adapter.Runner, pidFile string) *adapter.Runner {
+	t.Helper()
+	guard := filepath.Join(t.TempDir(), "guard.sh")
+	var quoted []string
+	for _, tok := range orig.BridgeCmd {
+		quoted = append(quoted, "'"+strings.ReplaceAll(tok, "'", "'\\''")+"'")
+	}
+	script := "#!/bin/sh\n" +
+		"if [ -f '" + pidFile + "' ]; then\n" +
+		"  pid=$(cat '" + pidFile + "')\n" +
+		"  if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n" +
+		"    echo \"resident worker $pid still alive during subprocess adapter call\" >&2\n" +
+		"    exit 97\n" +
+		"  fi\n" +
+		"fi\n" +
+		"exec " + strings.Join(quoted, " ") + " \"$@\"\n"
+	if err := os.WriteFile(guard, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cp := *orig
+	cp.BridgeCmd = []string{guard}
+	return &cp
+}
+
+func TestNonResidentT2AndT1FallbackCloseLiveResidentBeforeSubprocess(t *testing.T) {
+	t.Run("t1_fallback_closes_live_resident", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "worker.pid")
+		cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
+		cfg.ResidentT2 = false
+		cfg.Adapter = wrapAdapterRejectingLivePID(t, cfg.Adapter, pidFile)
+		cfg.T1Resident = &adapter.ResidentWorker{
+			Cmd: []string{"sh", "-c", `echo $$ > "$0"; while read -r _; do echo '{"ok":false,"error":"simulated resident OOM"}'; done`, pidFile},
+		}
+		defer cfg.T1Resident.Close()
+		rep, err := RunScreen(cfg)
+		if err != nil || !rep.Passed {
+			t.Fatalf("t1 fallback screen failed: passed=%t reason=%q err=%v", rep.Passed, rep.Reason, err)
+		}
+	})
+
+	t.Run("non_resident_t2_closes_live_t1_resident", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "worker.pid")
+		workerPy := writeResidentWorkerForFunnel(t, dir, 60.0)
+		cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
+		cfg.ResidentT2 = false
+		cfg.Adapter = wrapAdapterRejectingLivePID(t, cfg.Adapter, pidFile)
+		cfg.T1Resident = &adapter.ResidentWorker{Cmd: []string{"python3", workerPy}}
+		defer cfg.T1Resident.Close()
+		rep, err := RunScreen(cfg)
+		if err != nil || !rep.Passed {
+			t.Fatalf("non-resident T2 screen failed: passed=%t reason=%q err=%v", rep.Passed, rep.Reason, err)
+		}
+	})
+}

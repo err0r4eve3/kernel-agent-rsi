@@ -88,6 +88,9 @@ func (s *screenRun) compileImpact() (bool, error) {
 	if !cfg.CompileOnly {
 		return false, nil
 	}
+	if cfg.T1Resident != nil {
+		_ = cfg.T1Resident.Close()
+	}
 	sources := s.sources()
 	mdLines := []string{
 		"# COMPILE_IMPACT",

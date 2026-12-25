@@ -95,6 +95,9 @@ func (r *optimizeRun) checkSource(ctx context.Context, path, src string, caseID 
 	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
 		return checkUnresolved, err
 	}
+	if r.cfg.T1Resident != nil {
+		_ = r.cfg.T1Resident.Close()
+	}
 	seed := r.cfg.Seed
 	if seed == 0 {
 		seed = defaultScreenSeed

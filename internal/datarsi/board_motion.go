@@ -189,12 +189,13 @@ func (t *motionTrack) tween(now time.Time) CampaignBoard {
 	if len(t.from.Steps) > 0 {
 		c.barScale = lerp(stepBarScale(t.from), c.barScale, p)
 	}
+	rescaling := len(t.from.Steps) > 0 && stepBarScale(t.from) != stepBarScale(t.to)
 	c.Steps = slices.Clone(c.Steps)
 	first := max(0, len(c.Steps)-motionMaxStagger)
 	for i := range c.Steps {
 		s := &c.Steps[i]
-		if s.Speedup <= 0 {
-			continue
+		if s.Speedup <= 0 || (prev[s.Seq] == s.Speedup && !rescaling) {
+			continue // unchanged bars stay on whole cells, so they do not twitch
 		}
 		sp := p
 		if t.intro {

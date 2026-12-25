@@ -101,6 +101,30 @@ func TestBoardMotionEffectsFollowLedgerEvents(t *testing.T) {
 	}
 }
 
+func TestBoardMotionLeavesUnchangedBarsAlone(t *testing.T) {
+	opts := BoardRenderOptions{Width: 108, MaxDetail: 1}
+	t0 := time.UnixMilli(1_800_000_000_000)
+	stepLine := func(frame string) string {
+		for _, l := range strings.Split(frame, "\n") {
+			if strings.Contains(l, "#01 S") {
+				return l
+			}
+		}
+		return ""
+	}
+	regr := BoardStep{Seq: 2, Purpose: "score", Kind: "neutral", Speedup: 1.2, RatchetSpeedup: 1.37, GPUSeconds: 5, Tag: "REGR"}
+	m := NewBoardMotion()
+	m.Observe(motionSuite(champStep(1, 1.37)), t0)
+	t1 := t0.Add(10 * time.Second)
+	want := stepLine(m.Render(opts, false, t1))
+	m.Observe(motionSuite(champStep(1, 1.37), regr), t1)
+	for d := time.Duration(0); d < motionTween; d += 40 * time.Millisecond {
+		if got := stepLine(m.Render(opts, false, t1.Add(d))); got != want || got == "" {
+			t.Fatalf("unchanged bar moved at %s:\n%s\n%s", d, got, want)
+		}
+	}
+}
+
 func TestPaintBandPreservesTextAndRestoresStyle(t *testing.T) {
 	line := "\x1b[1m\x1b[32mab中\x1b[0mde"
 	for head := range 12 {

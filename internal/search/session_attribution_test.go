@@ -95,15 +95,20 @@ func TestContextRefsStayWithTheWorkerThatReadThem(t *testing.T) {
 	if got := submit("1", "sha-3"); !slices.Equal(got, []string{"kb:later"}) {
 		t.Fatalf("worker 1 continues with %v", got)
 	}
-	// Worker 2 repeats a source that worker 3 is waiting for. Worker 3 stays the owner.
+	// Workers 3 and 4 submit the same source, one after the other. Whichever submission settles, neither
+	// may carry its settled refs into its next one.
 	add("3", "kb:three")
-	three := submit("3", "sha-same")
-	submit("2", "sha-same")
-	if err := updateSessionAttribution(ctx, dir, func(st *sessionAttributionState) { st.consume("sha-same", three) }); err != nil {
+	add("4", "kb:four")
+	submit("3", "sha-same")
+	four := submit("4", "sha-same")
+	if err := updateSessionAttribution(ctx, dir, func(st *sessionAttributionState) { st.consume("sha-same", four) }); err != nil {
 		t.Fatal(err)
 	}
-	if got := submit("3", "sha-5"); len(got) != 0 {
-		t.Fatalf("worker 3 carries settled refs again: %v", got)
+	if got := submit("4", "sha-5"); len(got) != 0 {
+		t.Fatalf("worker 4 carries settled refs again: %v", got)
+	}
+	if got := submit("3", "sha-6"); !slices.Equal(got, []string{"kb:three"}) {
+		t.Fatalf("worker 3 lost refs that no submission settled: %v", got)
 	}
 	if got := submit("2", "sha-4"); !slices.Equal(got, []string{"kb:two"}) {
 		t.Fatalf("worker 2 lost its refs: %v", got)

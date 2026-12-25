@@ -32,8 +32,8 @@ type workerAttribution struct {
 type sessionAttributionState struct {
 	workerAttribution
 	Workers map[string]*workerAttribution `json:"workers,omitempty"`
-	// SourceWorkers names the worker that submitted a source, so that its settlement clears that worker's refs.
-	SourceWorkers      map[string]string   `json:"source_workers,omitempty"`
+	// SourceWorkers names every worker that submitted a source, so that its settlement clears their refs.
+	SourceWorkers      map[string][]string `json:"source_workers,omitempty"`
 	CreditedSHAs       map[string]bool     `json:"credited_shas,omitempty"`
 	BestGainPct        float64             `json:"best_gain_pct,omitempty"`
 	HasBestGain        bool                `json:"has_best_gain,omitempty"`
@@ -57,10 +57,17 @@ func (st *sessionAttributionState) worker(id string) *workerAttribution {
 	return w
 }
 
-// consume drops the settled refs of a source from its worker. What the worker read later stays pending.
+// consume drops the settled refs of a source from each worker that submitted it. What a worker read later
+// stays pending.
 func (st *sessionAttributionState) consume(sourceSHA string, refs []string) {
-	w := st.worker(st.SourceWorkers[sourceSHA])
-	w.PendingRefs = slices.DeleteFunc(w.PendingRefs, func(r string) bool { return slices.Contains(refs, r) })
+	owners := st.SourceWorkers[sourceSHA]
+	if len(owners) == 0 {
+		owners = []string{""}
+	}
+	for _, id := range owners {
+		w := st.worker(id)
+		w.PendingRefs = slices.DeleteFunc(w.PendingRefs, func(r string) bool { return slices.Contains(refs, r) })
+	}
 	delete(st.SourceWorkers, sourceSHA)
 }
 
@@ -80,7 +87,7 @@ func loadSessionAttribution(campaignDir string) (sessionAttributionState, error)
 		}
 	}
 	if st.SourceWorkers == nil {
-		st.SourceWorkers = make(map[string]string)
+		st.SourceWorkers = make(map[string][]string)
 	}
 	if st.CreditedSHAs == nil {
 		st.CreditedSHAs = make(map[string]bool)
@@ -171,9 +178,9 @@ func contextRefsForSubmission(ctx context.Context, campaignDir, worker, sourceSH
 	refs := appendRefs(nil, explicit...)
 	err := updateSessionAttribution(ctx, campaignDir, func(st *sessionAttributionState) {
 		refs = appendRefs(refs, st.worker(worker).PendingRefs...)
-		// The ledger keeps one submission per source, so the first worker stays its owner until settlement.
-		if _, taken := st.SourceWorkers[sourceSHA]; !taken && worker != "" && sourceSHA != "" {
-			st.SourceWorkers[sourceSHA] = worker
+		// Two workers may submit the same source: at once, or again after a noisy verdict.
+		if worker != "" && sourceSHA != "" {
+			st.SourceWorkers[sourceSHA] = appendRefs(st.SourceWorkers[sourceSHA], worker)
 		}
 	})
 	return refs, err

@@ -457,12 +457,19 @@ func (g *Gateway) route(r *http.Request) (*EgressRule, *url.URL, string, int, st
 		}
 		defURL = u
 	}
+	hasExplicitLogical := logical != ""
 	if logical == "" {
 		if defURL == nil {
 			return nil, nil, "", http.StatusForbidden, "no upstream specified"
 		}
 		logical = defURL.Host
+		if len(g.cfg.Rules) == 1 && len(g.cfg.Rules[0].Hostnames) == 1 && g.cfg.Rules[0].Upstream == g.cfg.DefaultUpstream {
+			if g.matchRule(logical) == nil {
+				logical = g.cfg.Rules[0].Hostnames[0]
+			}
+		}
 	}
+	_ = hasExplicitLogical
 	rule := g.matchRule(logical)
 	if rule == nil {
 		return nil, nil, logical, http.StatusForbidden, "host not in gateway allowlist"

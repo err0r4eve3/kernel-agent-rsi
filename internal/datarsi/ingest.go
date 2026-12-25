@@ -553,7 +553,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					parent_id = excluded.parent_id,
 					family = excluded.family,
 					bottleneck_tag = excluded.bottleneck_tag,
-					arch_tag = excluded.arch_tag,
+					arch_tag = CASE WHEN excluded.arch_tag <> '' THEN excluded.arch_tag ELSE datarsi_trajectories.arch_tag END,
 					oracle_version = excluded.oracle_version,
 					verdict = excluded.verdict,
 					original_verdict = excluded.original_verdict,

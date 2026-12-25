@@ -323,7 +323,7 @@ func countSynthesisSpecialists(subs []store.Submission, numCases int) int {
 			continue
 		}
 		v := resultVerdict(sub)
-		if v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases)) {
+		if v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" || v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases)) {
 			n++
 		}
 	}

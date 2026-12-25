@@ -174,4 +174,41 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 	if !foundFastAudit {
 		t.Fatalf("expected audit events to record routed_model, got %+v", evs)
 	}
+
+	// 4. Runaway pure-thinking truncation breaker disables thinking on the immediate recovery turn,
+	// then restores normal thinking once an assistant message emits a tool_use or non-empty text.
+	gotBreaker := send("/v1/messages", map[string]any{
+		"model":    "deepseek-v4.1-flash",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{
+			map[string]any{"role": "user", "content": "optimize dsa"},
+			map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "thinking", "thinking": "16384 tokens of endless math..."},
+				},
+			},
+			map[string]any{"role": "user", "content": "continue"},
+		},
+	})
+	thMap, _ := gotBreaker["thinking"].(map[string]any)
+	if thMap["type"] != "disabled" {
+		t.Fatalf("expected runaway pure-thinking assistant turn to trip thinking=disabled breaker, got %+v", gotBreaker["thinking"])
+	}
+
+	// 5. Standard SDK requests without X-Karsi-Logical-Host succeed against a single-rule local IP DefaultUpstream.
+	reqNoHdr, err := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqNoHdr.Header.Set("Content-Type", "application/json")
+	reqNoHdr.Header.Set("x-api-key", gw.PlaceholderToken())
+	respNoHdr, err := http.DefaultClient.Do(reqNoHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respNoHdr.Body.Close()
+	if respNoHdr.StatusCode != http.StatusOK {
+		t.Fatalf("no-header SDK request against local IP upstream returned %d (want 200)", respNoHdr.StatusCode)
+	}
 }

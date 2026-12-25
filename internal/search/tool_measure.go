@@ -543,15 +543,32 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			res["tail_regression_cases"] = tailRegs
 		}
 	}
+	var full []string
+	for _, msg := range errOrder {
+		full = append(full, fmt.Sprintf("cases %v: %s", errCases[msg], msg))
+	}
+	joinedErrs := strings.ToLower(strings.Join(full, "\n"))
 	switch {
 	case compileErr:
 		res["error_stage"] = "compile"
-		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", "Fix the compiler error before tuning performance."
+		hint := "Fix the compiler error before tuning performance."
+		if strings.Contains(joinedErrs, "outofresources") || strings.Contains(joinedErrs, "out of resource: shared memory") {
+			smemCeil := 65536
+			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes != nil && *r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes > 0 {
+				smemCeil = int(*r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes)
+			}
+			hint = fmt.Sprintf("Shared memory / LDS exceeded hardware CTA ceiling (%d B = %.0f KiB): shrink BLOCK_N / BLOCK_K (e.g. 64->32 or 32->16), set num_stages=1, or process wide D=512 dimensions in 128/256-element chunks instead of loading full [BLOCK, 512] tiles at once.", smemCeil, float64(smemCeil)/1024.0)
+		}
+		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", hint
 	case cornerErr:
 		res["error_stage"] = "corner_check"
 		res["verdict"], res["diag_hint"] = "FAIL_CORNER_CHECK", "Candidate failed parameter corner correctness or fell back to slow PyTorch eager on uncovered kwargs; see corner_error / errors."
 	case !passed:
-		res["verdict"], res["diag_hint"] = "FAIL_CHECK", "At least one case is incorrect or was not measured; see errors."
+		hint := "At least one case is incorrect or was not measured; see errors."
+		if strings.Contains(joinedErrs, "[strided_view]") {
+			hint = "Failed non-contiguous [strided_view] check (inputs are non-contiguous views padded with NaN canaries): pass explicit tensor.stride(0), tensor.stride(1), ... into @triton.jit and compute pointer offsets with real strides instead of assuming contiguous H*D or TOPK row strides (or guard non-contiguous views)."
+		}
+		res["verdict"], res["diag_hint"] = "FAIL_CHECK", hint
 	case len(summary) == 0:
 		res["verdict"], res["diag_hint"] = "PASS_UNTIMED", "Correct, but there is no baseline timing to compare with."
 	case objective > 1 && len(parentSummary) > 0 && parentObjective < 0.995:
@@ -577,10 +594,6 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		return cmp.Compare(a.Speedup, b.Speedup)
 	})
 	res["worst_cases"] = receipts[:min(len(receipts), 3)]
-	var full []string
-	for _, msg := range errOrder {
-		full = append(full, fmt.Sprintf("cases %v: %s", errCases[msg], msg))
-	}
 	if len(full) > 0 { // the first cause gets the room; a second one only shows that it differs
 		errs := []string{clipMiddle(full[0], maxToolErrorBytes)}
 		if len(full) > 1 {

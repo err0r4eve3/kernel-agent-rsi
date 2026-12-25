@@ -498,7 +498,7 @@ func (l *agentLauncher) status(ctx context.Context) (search.CampaignNextView, er
 
 func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, error) {
 	rawUp := strings.TrimSpace(l.proxyUpstream)
-	if rawUp == "" || strings.TrimSpace(l.fastModel) == "" || l.service == nil || l.campaign == "" {
+	if rawUp == "" || l.service == nil || l.campaign == "" {
 		return nil, nil, nil
 	}
 	u, err := url.Parse(rawUp)

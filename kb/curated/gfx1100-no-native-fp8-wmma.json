@@ -23,7 +23,7 @@
     "failure_category": "hardware_limit",
     "symptom_or_when_to_use": "Compile failures or slow fallback when invoking v_mfma_*, mfma_scale, or native FP8 WMMA builtins on gfx1100.",
     "mechanism": "gfx1100 supports only fp16, bf16, int8, and iu4 inputs on its fixed 16x16x16 Wave32 WMMA unit and has no CDNA MFMA or E8M0 hardware-scaled FP8/FP4 tensor path.",
-    "procedure_or_alternative": "Decode FP8/FP4 weights and scales in registers (software scale codec) to fp16 or bf16, then dispatch fp16/bf16 WMMA or tiled Triton tl.dot.",
+    "procedure_or_alternative": "Decode FP8/FP4 weights in 16-bit integer registers to bf16 before WMMA: view FP8 as uint8, load coalesced [BLOCK_N, BLOCK_K] uint8 -> u16, unpack e4m3fn via raw = (((u16 & 0x80) << 8) | (((u16 & 0x7F) << 4) + 0x3C00)).to(tl.bfloat16, bitcast=True) (with subnormal exactness via diff = raw - ((u16 & 0x80) << 8 | 0x3C00).to(tl.bfloat16, bitcast=True); tl.where((u16 & 0x78) == 0, diff + diff, raw)), hoist per-128 block scale outside tl.dot(a_bf16, tl.trans(w_bf16)), or pre-dequantize <= 128 MiB dense 2D weights once into a contiguous [O, K] BF16 buffer and call torch.mm / WMMA (never transpose into [K, O] via slow 2D kernel).",
     "memory_and_do_no_harm_contract": "Verify numerical accuracy against the reference dtype after dequantization; never relax tolerances."
   },
   "provenance": {

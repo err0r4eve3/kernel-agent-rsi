@@ -17,12 +17,14 @@ import (
 func TestROCmRedlineAndHardwareFactsClarity(t *testing.T) {
 	cus := uint64(96)
 	warp := uint64(32)
+	smem := uint64(65536)
 	l2 := uint64(67108864)
 	arch := &verify.ArchSpec{
-		Name:         "gfx1100",
-		NumCUs:       &cus,
-		WarpSize:     &warp,
-		L2CacheBytes: &l2,
+		Name:                          "gfx1100",
+		NumCUs:                        &cus,
+		WarpSize:                      &warp,
+		MaxSharedMemPerWorkgroupBytes: &smem,
+		L2CacheBytes:                  &l2,
 	}
 	cfg := OptimizeConfig{
 		ControlPath: "reference.py",
@@ -33,9 +35,33 @@ func TestROCmRedlineAndHardwareFactsClarity(t *testing.T) {
 	if !strings.Contains(redlines, "NVIDIA PTX inline_asm_elementwise is forbidden") || !strings.Contains(redlines, "AMDGCN inline_asm_elementwise") {
 		t.Fatalf("expected ROCm redlines to distinguish banned NVIDIA PTX from legal AMDGCN SFU intrinsics, got: %s", redlines)
 	}
+	if !strings.Contains(redlines, "tensor.stride") || !strings.Contains(redlines, "strided_view") {
+		t.Fatalf("expected T0 redlines to call out explicit tensor.stride for non-contiguous strided_view inputs, got: %s", redlines)
+	}
 	facts := strings.Join(buildHardwareFacts(arch), " ")
 	if !strings.Contains(facts, "loop-free 1D/2D aligned static grids") {
 		t.Fatalf("expected hardware facts to advise loop-free static grids for elementwise ops, got: %s", facts)
+	}
+	if !strings.Contains(facts, "max_smem/CTA=64 KiB") || !strings.Contains(facts, "Shared/LDS hard ceiling: 64 KiB") {
+		t.Fatalf("expected hardware facts to expose 64 KiB CTA shared/LDS ceiling, got: %s", facts)
+	}
+}
+
+func TestExtractSubmissionCaseLatenciesAndRootBaseFromScoreLedger(t *testing.T) {
+	cases := []int{1, 8, 23}
+	quickJSON := `{"all_cases":true,"case_us":"1:1114.7us 8:1917.5us 23:3621.9us"}`
+	lats := extractSubmissionCaseLatencies(quickJSON, cases)
+	if len(lats) != 3 || lats[1] != 1114.7 || lats[8] != 1917.5 || lats[23] != 3621.9 {
+		t.Fatalf("expected inline quick case_us string parsed, got %+v", lats)
+	}
+	scoreJSON := `{"verdict":"REGRESSION","cases":[{"case":1,"verdict":"GAIN","baseline_us":2350.0,"candidate_us":500.0},{"case":8,"verdict":"GAIN","baseline_us":3850.0,"candidate_us":1900.0},{"case":23,"verdict":"REGRESSION","baseline_us":3400.0,"candidate_us":3550.0}]}`
+	rb := extractRootBaseFromSubmissions([]store.Submission{{
+		Purpose:    campaign.PurposeScore,
+		State:      store.SubmissionDone,
+		ResultJSON: scoreJSON,
+	}}, cases)
+	if len(rb) != 3 || rb[1] != 2350.0 || rb[23] != 3400.0 {
+		t.Fatalf("expected rootBase extracted from rejected mixed score cases, got %+v", rb)
 	}
 }
 

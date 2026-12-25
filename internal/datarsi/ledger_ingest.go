@@ -71,9 +71,18 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			ArchSpec struct {
 				Name string `json:"name"`
 			} `json:"arch_spec"`
+			Optimize struct {
+				ArchSpec struct {
+					Name string `json:"name"`
+				} `json:"arch_spec"`
+			} `json:"optimize"`
 		}
-		if json.Unmarshal([]byte(contract.ConfigJSON), &cfgDoc) == nil && strings.TrimSpace(cfgDoc.ArchSpec.Name) != "" {
-			opts.ArchTag = strings.TrimSpace(cfgDoc.ArchSpec.Name)
+		if json.Unmarshal([]byte(contract.ConfigJSON), &cfgDoc) == nil {
+			if name := strings.TrimSpace(cfgDoc.ArchSpec.Name); name != "" {
+				opts.ArchTag = name
+			} else if name := strings.TrimSpace(cfgDoc.Optimize.ArchSpec.Name); name != "" {
+				opts.ArchTag = name
+			}
 		}
 	}
 

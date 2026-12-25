@@ -129,9 +129,13 @@ func (g *Gateway) resolveSwitchedModel(origModel string) string {
 }
 
 func (g *Gateway) applyModelSwitch(r *http.Request) (body io.Reader, contentLen int64, routedModel string, err error) {
+	if r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
+		return r.Body, -1, "", nil
+	}
 	ms := g.cfg.ModelSwitch
-	if (strings.TrimSpace(ms.StrongModel) == "" && strings.TrimSpace(ms.FastModel) == "") ||
-		r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
+	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
+	isMessagesPath := strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
+	if !hasSwitch && !isMessagesPath {
 		return r.Body, -1, "", nil
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
@@ -150,17 +154,74 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (body io.Reader, contentLen 
 	if strings.TrimSpace(origModel) == "" {
 		return bytes.NewReader(raw), int64(len(raw)), "", nil
 	}
-	targetModel := g.resolveSwitchedModel(origModel)
-	if targetModel == "" || targetModel == origModel {
+	wasTruncatedPureThinking := isMessagesPath && trailingAssistantTruncatedInPureThinking(doc)
+	changed := false
+	targetModel := origModel
+	if hasSwitch {
+		if switched := g.resolveSwitchedModel(origModel); switched != "" && switched != origModel {
+			targetModel = switched
+			doc["model"] = targetModel
+			sanitizeCrossModelHistory(doc)
+			changed = true
+		}
+	}
+	// Runaway thinking truncation breaker (Anthropic /v1/messages): if the immediately preceding
+	// assistant message exhausted max_tokens purely inside a thinking block without emitting any
+	// text or tool_use block (common on DeepSeek Anthropic endpoints that ignore thinking.budget_tokens),
+	// force thinking={"type":"disabled"} for this follow-up turn so the model immediately emits its edit/tool call.
+	if wasTruncatedPureThinking {
+		doc["thinking"] = map[string]any{"type": "disabled"}
+		changed = true
+	}
+	if !changed {
 		return bytes.NewReader(raw), int64(len(raw)), origModel, nil
 	}
-	doc["model"] = targetModel
-	sanitizeCrossModelHistory(doc)
 	rewritten, merr := json.Marshal(doc)
 	if merr != nil {
 		return bytes.NewReader(raw), int64(len(raw)), origModel, nil
 	}
 	return bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, nil
+}
+
+func trailingAssistantTruncatedInPureThinking(doc map[string]any) bool {
+	msgs, ok := doc["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return false
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m, ok := msgs[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		blocks, ok := m["content"].([]any)
+		if !ok || len(blocks) == 0 {
+			return false
+		}
+		hasThinking := false
+		for _, b := range blocks {
+			bm, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			bt, _ := bm["type"].(string)
+			switch bt {
+			case "thinking", "redacted_thinking":
+				hasThinking = true
+			case "tool_use":
+				return false
+			case "text":
+				if txt, _ := bm["text"].(string); strings.TrimSpace(txt) != "" {
+					return false
+				}
+			}
+		}
+		return hasThinking
+	}
+	return false
 }
 
 // sanitizeCrossModelHistory strips model-specific cryptographic reasoning/thinking signature

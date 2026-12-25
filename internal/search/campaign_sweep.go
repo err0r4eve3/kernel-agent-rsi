@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -324,6 +325,13 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		if rootCand := r.arch.byID["root"]; rootCand != nil && hasCompleteLatencies(rootCand.CaseLatenciesUs, cases) {
 			rootBase = copyCaseLatencies(rootCand.CaseLatenciesUs, cases)
 		}
+		if len(rootBase) < len(cases) {
+			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
+				if rb := extractRootBaseFromSubmissions(subs, cases); len(rb) == len(cases) {
+					rootBase = rb
+				}
+			}
+		}
 		// Pre-warm root/parent baselines BEFORE seed and knob01 trials in auto/knobs mode
 		// (never override cached paired-T2 baselines in synthesize mode!).
 		if mode != "synthesize" {
@@ -340,15 +348,13 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 
 		// Reuse cached full-shape latencies for the starting source in synthesize mode; measure on GPU otherwise.
 		if mode == "synthesize" && strings.TrimSpace(a.Path) == "" {
-			if pCand := r.arch.byID[parentID]; pCand != nil && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 {
-				if parentID != "root" {
-					parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
-				}
+			if pCand := r.arch.byID[parentID]; pCand != nil && parentID != "root" && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 && r.rejectDraft(baseSrc) == nil {
+				parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
 				geo := computeCachedGeomean(cases, rootBase, pCand.CaseLatenciesUs)
 				recordVerified(parentID, baseSrc, parentPath, specialistCompiledSig(r.sourceCacheDir(parentPath), nil), copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
 			}
 		}
-		if bestGeo < 0 {
+		if bestGeo < 0 && !(mode == "synthesize" && parentID == "root" && strings.TrimSpace(a.Path) == "") {
 			baseTrial, baseLats, baseSig, ok := evalOneSource(lctx, "seed", baseSrc, nil)
 			reply.TrialsEvaluated++
 			reply.Trials = append(reply.Trials, baseTrial)
@@ -462,7 +468,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
-				if cand == nil || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "")) {
+				if cand == nil || cand.ID == "root" || !cand.Valid || cand.StaleSource != "" {
 					continue
 				}
 				if len(wanted) > 0 && !wanted[cand.ID] {
@@ -489,7 +495,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						continue
 					}
 					v := resultVerdict(sub)
-					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
+					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "PASS_SLOWER" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
 						continue
 					}
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
@@ -836,7 +842,7 @@ func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]floa
 		return nil
 	}
 	var doc struct {
-		CaseUs map[int]float64 `json:"case_us"`
+		CaseUs json.RawMessage `json:"case_us"`
 		Cases  []struct {
 			Case        int     `json:"case"`
 			GPUEventUs  float64 `json:"gpu_event_us"`
@@ -846,10 +852,30 @@ func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]floa
 	if json.Unmarshal([]byte(resultJSON), &doc) != nil || (len(doc.Cases) == 0 && len(doc.CaseUs) == 0) {
 		return nil
 	}
-	m := make(map[int]float64, max(len(doc.Cases), len(doc.CaseUs)))
-	for cid, u := range doc.CaseUs {
-		if u > 0 {
-			m[cid] = u
+	m := make(map[int]float64, max(len(doc.Cases), len(cases)))
+	if len(doc.CaseUs) > 0 {
+		var cuMap map[int]float64
+		if json.Unmarshal(doc.CaseUs, &cuMap) == nil {
+			for cid, u := range cuMap {
+				if u > 0 {
+					m[cid] = u
+				}
+			}
+		} else {
+			var cuStr string
+			if json.Unmarshal(doc.CaseUs, &cuStr) == nil {
+				for tok := range strings.FieldsSeq(cuStr) {
+					k, v, ok := strings.Cut(tok, ":")
+					if !ok {
+						continue
+					}
+					cid, err1 := strconv.Atoi(k)
+					u, err2 := strconv.ParseFloat(strings.TrimSuffix(v, "us"), 64)
+					if err1 == nil && err2 == nil && u > 0 {
+						m[cid] = u
+					}
+				}
+			}
 		}
 	}
 	for _, row := range doc.Cases {
@@ -865,6 +891,34 @@ func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]floa
 		return nil
 	}
 	return copyCaseLatencies(m, cases)
+}
+
+func extractRootBaseFromSubmissions(subs []store.Submission, cases []int) map[int]float64 {
+	for i := len(subs) - 1; i >= 0; i-- {
+		sub := subs[i]
+		if sub.Purpose != campaign.PurposeScore || sub.State != store.SubmissionDone || strings.TrimSpace(sub.ResultJSON) == "" {
+			continue
+		}
+		var doc struct {
+			Cases []struct {
+				Case       int     `json:"case"`
+				BaselineUs float64 `json:"baseline_us"`
+			} `json:"cases"`
+		}
+		if json.Unmarshal([]byte(sub.ResultJSON), &doc) != nil || len(doc.Cases) < len(cases) {
+			continue
+		}
+		m := make(map[int]float64, len(doc.Cases))
+		for _, row := range doc.Cases {
+			if row.BaselineUs > 0 {
+				m[row.Case] = row.BaselineUs
+			}
+		}
+		if hasCompleteLatencies(m, cases) {
+			return copyCaseLatencies(m, cases)
+		}
+	}
+	return nil
 }
 
 func isCorrectMixedScoreResult(resultJSON string, numCases int) bool {

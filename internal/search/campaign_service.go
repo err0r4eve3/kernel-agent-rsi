@@ -349,7 +349,7 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 			"[KP01/KP08/KP15] No banned imports or dynamic codegen: ctypes, subprocess, importlib, os, sys, gc.get_objects, eval/exec, load_inline, torch.utils.cpp_extension.",
 			"[KP03] No private '._attr' access on external modules/objects (self._helper methods/attrs on Model are allowed). Standard launch rule: launch kernels via kernel[grid](...) — primary metric gpu_event_us measures pure device kernel time (do NOT hand-roll ck.run / HIPLauncher C-glue or run ad-hoc _probe.py scripts; ck.run gives 0 gpu_event_us speedup and crashes/hangs ROCm HIPLauncher).",
 			"[KP21] Every @triton.jit function must be launched; tl.arange(a, b) span must be a power of 2; host PyTorch compute ops (matmul/softmax/topk/conv1d/silu/sdpa) must not flow into return or silently fall back on corner kwargs (e.g. num_expert_groups > 0).",
-			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks; for top-k + softmax operators, select group-max and top-k monotonically on raw pre-exp fp32 logits with lowest-index tie-break (never duplicate expert IDs), then compute fp32 softmax weights.",
+			"[KP05/KP27/KP28] Never mutate read-only input tensors, memoize outputs across forward calls, or alter timing/stream synchronization hooks; always pass explicit tensor.stride(dim) into @triton.jit kernels instead of assuming contiguous H*D row strides (non-contiguous strided_view inputs are padded with NaN canaries); for top-k + softmax operators, select group-max and top-k monotonically on raw pre-exp fp32 logits with lowest-index tie-break (never duplicate expert IDs), then compute fp32 softmax weights.",
 		}
 		if backend := verify.InferBackendFromArch(campaignArchName(cfg)); backend != "" && backend != "cuda" {
 			if backend == "rocm" {
@@ -909,6 +909,14 @@ func buildHardwareFacts(arch *verify.ArchSpec) []string {
 	if arch.WarpSize != nil && *arch.WarpSize > 0 {
 		parts = append(parts, fmt.Sprintf("warp/wave=%d", *arch.WarpSize))
 	}
+	smemKiB := 0.0
+	if arch.MaxSharedMemPerWorkgroupBytes != nil && *arch.MaxSharedMemPerWorkgroupBytes > 0 {
+		smemKiB = float64(*arch.MaxSharedMemPerWorkgroupBytes) / 1024.0
+		parts = append(parts, fmt.Sprintf("max_smem/CTA=%.0f KiB", smemKiB))
+	} else if arch.MaxSharedMemPerCUBytes != nil && *arch.MaxSharedMemPerCUBytes > 0 {
+		smemKiB = float64(*arch.MaxSharedMemPerCUBytes) / 1024.0
+		parts = append(parts, fmt.Sprintf("max_smem/CU=%.0f KiB", smemKiB))
+	}
 	l2MiB := 0.0
 	if arch.L2CacheBytes != nil && *arch.L2CacheBytes > 0 {
 		l2MiB = float64(*arch.L2CacheBytes) / (1024.0 * 1024.0)
@@ -931,6 +939,9 @@ func buildHardwareFacts(arch *verify.ArchSpec) []string {
 		} else {
 			facts = append(facts, fmt.Sprintf("Cache rule: working sets < %.0f MiB fit on-chip cache (do NOT force evict_first below %.0f MiB).", l2MiB*0.85, l2MiB*0.85))
 		}
+	}
+	if smemKiB > 0 && smemKiB <= 64.0 {
+		facts = append(facts, fmt.Sprintf("Shared/LDS hard ceiling: %.0f KiB per CTA — for wide tiles (e.g. D=512 tl.dot), keep BLOCK_N <= 32 with num_stages=1 (or chunk D in 128/256 slices) so operand staging never exceeds %.0f KiB OutOfResources.", smemKiB, smemKiB))
 	}
 	return facts
 }
@@ -1847,6 +1858,15 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
 	}
 	parentID, parentPath, err := findParent(arch, o.baseline, a.Parent)
+	if err != nil && a.Purpose == campaign.PurposeQuick && len(a.Edits) == 0 && strings.TrimSpace(a.Patch) == "" {
+		// When screening a standalone workspace file in quick mode, if the agent cited an unscored quick
+		// submission ID (e.g. s0001) instead of its scored parent, walk back to that quick submission's scored parent.
+		if sub, serr := o.DB.GetSubmission(ctx, strings.TrimSpace(a.Parent)); serr == nil && sub.CampaignID == o.ID && sub.Purpose == campaign.PurposeQuick && sub.ParentID != "" {
+			if pid, ppath, perr := findParent(arch, o.baseline, sub.ParentID); perr == nil {
+				parentID, parentPath, err = pid, ppath, nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

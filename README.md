@@ -232,8 +232,8 @@ KARSI_PROPOSER_TIMEOUT=35m ./bin/kernel-agent-rsi optimize --config optimize-con
 ### Path 4: Live Monitoring, Causal Attribution & Offline RSI Flywheel
 
 ```bash
-# Live terminal dashboard over SQLite DB, optimize-summary.json, queue directory, and relay guard log
-./bin/karsi-ctl watch --summary out/optimize-summary.json --queue .karsi-queue --guard-log relay/guard.jsonl
+# Live terminal dashboard over campaign SQLite ledgers (animated while a submission runs; --no-motion repaints only on refresh)
+./bin/kernel-agent-rsi top --db .karsi
 
 # Render 4D causal attribution waterfall (intent, static ISA/resource diff, SOL buckets, hunk dropout)
 ./bin/karsi-ctl explain --run-dir out/

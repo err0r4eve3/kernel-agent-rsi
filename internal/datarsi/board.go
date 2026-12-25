@@ -66,6 +66,8 @@ type BoardStep struct {
 	RatchetSpeedup float64 `json:"ratchet_speedup"`
 	GPUSeconds     float64 `json:"gpu_seconds"`
 	Tag            string  `json:"tag"`
+
+	barSpeedup float64 // eased bar length while animating; 0 = draw Speedup
 }
 
 // BoardCaseBar represents one evaluated shape's speedup in the champion score measurement.
@@ -109,6 +111,8 @@ type CampaignBoard struct {
 	OpenFrictions    int              `json:"open_frictions,omitempty"`
 	Note             string           `json:"note,omitempty"`
 	Alerts           []string         `json:"alerts,omitempty"`
+
+	barScale float64 // eased step-bar maximum while animating; 0 = derive from Steps
 }
 
 type rawBoardExtra struct {

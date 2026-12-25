@@ -401,6 +401,7 @@ type TopOptions struct {
 	Steps      int
 	ForceCol   bool
 	NoColor    bool
+	NoMotion   bool
 	Out        io.Writer
 	IsTTYFunc  func() bool
 }
@@ -420,6 +421,7 @@ func cmdTop(args []string) error {
 	fs.IntVar(&opts.Steps, "steps", 12, "max recent submission bars shown per inspector card")
 	fs.BoolVar(&opts.ForceCol, "color", false, "force ANSI color output")
 	fs.BoolVar(&opts.NoColor, "no-color", false, "disable ANSI color output")
+	fs.BoolVar(&opts.NoMotion, "no-motion", false, "disable live-mode animation (repaint only on refresh)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -472,77 +474,36 @@ func runTop(ctx context.Context, opts TopOptions) error {
 		MaxDetail:     detail,
 		MaxStepsShown: opts.Steps,
 	}
-	renderFrame := func() (string, error) {
-		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
-		if err != nil {
-			return "", err
-		}
-		if opts.Table {
-			return datarsi.RenderBoardTable(suite, ropts), nil
-		}
-		if opts.HideDetail {
-			return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0), nil
-		}
-		return datarsi.RenderBoardTUI(suite, ropts), nil
+	load := func() (datarsi.BoardSuite, error) {
+		return datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
 	}
 	singleShot := opts.Once || !isTTY || (opts.Table && !opts.Live)
 	if singleShot {
-		frame, err := renderFrame()
+		suite, err := load()
 		if err != nil {
 			return err
 		}
-		_, err = io.WriteString(opts.Out, frame)
+		_, err = io.WriteString(opts.Out, renderTopStatic(suite, ropts, opts.Table))
 		return err
 	}
 	if opts.Interval <= 0 {
 		opts.Interval = 2 * time.Second
 	}
-	return runTopLiveLoop(ctx, opts.Out, opts.Interval, useColor, renderFrame)
+	ropts.RichColor = useColor && terminalHas256Colors()
+	return runTopLiveLoop(ctx, topLive{
+		out: opts.Out, interval: opts.Interval, render: ropts, table: opts.Table,
+		motion: !opts.NoMotion, fixedWidth: opts.Width > 0, load: load, size: stdoutSize,
+	})
 }
 
-func runTopLiveLoop(ctx context.Context, out io.Writer, interval time.Duration, color bool, renderFrame func() (string, error)) error {
-	_, _ = io.WriteString(out, "\x1b[?1049h\x1b[?25l")
-	defer func() {
-		_, _ = io.WriteString(out, "\x1b[?25h\x1b[?1049l")
-	}()
-	footer := fmt.Sprintf("Live refresh every %s · Ctrl-C to exit", interval)
-	if color {
-		footer = "\x1b[2m" + footer + "\x1b[0m"
+func renderTopStatic(suite datarsi.BoardSuite, ropts datarsi.BoardRenderOptions, table bool) string {
+	if table {
+		return datarsi.RenderBoardTable(suite, ropts)
 	}
-	draw := func() error {
-		frame, err := renderFrame()
-		if err != nil {
-			return err
-		}
-		var buf strings.Builder
-		buf.WriteString("\x1b[H")
-		for _, line := range strings.Split(strings.TrimSuffix(frame, "\n"), "\n") {
-			buf.WriteString(line)
-			buf.WriteString("\x1b[K\n")
-		}
-		buf.WriteString(footer)
-		buf.WriteString("\x1b[K\x1b[J")
-		_, werr := io.WriteString(out, buf.String())
-		return werr
+	if ropts.MaxDetail == 0 {
+		return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0)
 	}
-	if err := draw(); err != nil {
-		return err
-	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-	tk := time.NewTicker(interval)
-	defer tk.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-sigCh:
-			return nil
-		case <-tk.C:
-			_ = draw()
-		}
-	}
+	return datarsi.RenderBoardTUI(suite, ropts)
 }
 
 func resolveTopDBInputs(raw string) ([]string, error) {

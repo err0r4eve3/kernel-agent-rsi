@@ -135,7 +135,7 @@ Commands:
   replay                         Judge recorded screens again under other promotion policies (zero GPU)
   autotune                       Hardware-pruned multi-fidelity parameter sweep
   campaign start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
-  top                            Low-attention campaign TUI & summary table (--db [--table|--once|--json])
+  top                            Low-attention campaign TUI & summary table (--db [--table|--once|--json|--no-motion])
   board                          Alias for top
   explain                        Render white-box causal attribution waterfall (--run-dir [--json])
   gc                             Prune closed-campaign scratch artifacts, stale telemetry rows, and VACUUM SQLite (--root|--db)

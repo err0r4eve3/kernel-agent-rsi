@@ -215,7 +215,9 @@ func (s *screenRun) pairedResidentMultiCase() error {
 			CacheRoot:   s.cacheRoot,
 		})
 		if err != nil {
-			// Seamless fallback to fresh-process isolated T2 if resident worker fails or lacks MeasureMulti.
+			// Seamless fallback to fresh-process isolated T2 if resident worker fails or lacks MeasureMulti:
+			// close T1Resident first so its cached GPU tensors are freed before subprocess T2 starts.
+			_ = cfg.T1Resident.Close()
 			s.paired, s.residentT2 = nil, false
 			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
 				return s.pairedMultiCase()

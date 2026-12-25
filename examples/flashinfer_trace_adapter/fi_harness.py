@@ -185,6 +185,21 @@ def _draw_random_input(name, spec, shape, gen):
         return torch.cat([fp8_vals, scale_bytes], dim=1).contiguous().view(shape).view(torch.int8)
     if dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)):
         lim = 448.0 if dt == getattr(torch, "float8_e4m3fn", None) else 240.0
+        numel = 1
+        for d in shape:
+            numel *= int(d)
+        # Chunk >64M-element FP8 tensor draws in 1D slices of 32M elements so drawing a 1.4 GiB
+        # MoE FP8 weight tensor does not transiently allocate a 5.6 GiB FP32 peak buffer (preventing
+        # 24 GB GPUs like L4 from hitting CUDA OOM during multi-case evaluation).
+        if numel > (64 << 20):
+            out = torch.empty(numel, device=DEVICE, dtype=dt)
+            step = 32 << 20
+            for start in range(0, numel, step):
+                end = min(start + step, numel)
+                chunk = (torch.randn((end - start,), generator=gen, device=DEVICE, dtype=torch.float32) * 0.5).clamp_(-lim, lim).to(dt)
+                out[start:end].copy_(chunk)
+                del chunk
+            return out.view(shape)
         return (torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32) * 0.5).clamp(-lim, lim).to(dt)
     return torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.float32).to(dt)
 
@@ -641,6 +656,7 @@ def cmd_compile(defn):
             as_tuple(fn(**inputs), defn)
         _SYNC()
         del inputs
+        torch.cuda.empty_cache()
     bins = kernel_binaries()
     with open(ARGS.artifact, "w") as f:
         f.write(artifact_doc(src, bins))
@@ -1466,7 +1482,17 @@ def cmd_resident(defn):
     real_stdout = sys.stdout
     input_cache = collections.OrderedDict()   # (case, seed) -> (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, nbytes)
     input_cache_bytes = [0]
-    max_input_cache_bytes = int(os.environ.get("KARSI_FI_INPUT_CACHE_MAX_MB", "8192")) * 1024 * 1024
+    max_input_cache_mb = os.environ.get("KARSI_FI_INPUT_CACHE_MAX_MB")
+    if max_input_cache_mb:
+        max_input_cache_bytes = int(max_input_cache_mb) * 1024 * 1024
+    else:
+        try:
+            total_vram = int(torch.cuda.get_device_properties(0).total_memory)
+            # Keep resident LRU cache <= 25% of total GPU VRAM (capped at 8 GiB) so 22-24 GiB GPUs
+            # (like NVIDIA L4) always retain >= 16 GiB headroom for reference/FP32 dequant & flush buffers.
+            max_input_cache_bytes = min(8192 * 1024 * 1024, max(1024 * 1024 * 1024, total_vram // 4))
+        except Exception:
+            max_input_cache_bytes = 4096 * 1024 * 1024
     ref_cache = {}     # (case, seed) -> {"A": outs_a, "B": outs_b}
     replay_cache = {}  # (case, seed) -> (rep_set, ref_outs)
     verified_cache = {}  # (src_sha, case, seed) -> (oracle_path, stateful_meta)
@@ -1513,6 +1539,8 @@ def cmd_resident(defn):
             while len(input_cache) >= 1 and (input_cache_bytes[0] + entry_b > max_input_cache_bytes):
                 _, evicted = input_cache.popitem(last=False)
                 input_cache_bytes[0] = max(0, input_cache_bytes[0] - evicted[9])
+                del evicted
+            torch.cuda.empty_cache()
             input_cache[key] = (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, entry_b)
             input_cache_bytes[0] += entry_b
         if key not in ref_cache:

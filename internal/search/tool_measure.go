@@ -64,6 +64,11 @@ func (r *optimizeRun) measureCases(ctx context.Context, src string, cases []int)
 		if err == nil {
 			err = fmt.Errorf("the adapter returned no results: %s", strings.Join(sortedReasons(m.missing), "; "))
 		}
+		// Close T1Resident before falling back to subprocess routes so cached resident tensors
+		// never hold tens of GiB of GPU VRAM while cmd_compile / check-multi / bench-multi spawn!
+		if route == routeResident && r.cfg.T1Resident != nil {
+			_ = r.cfg.T1Resident.Close()
+		}
 		if firstErr == nil || route != routeResident {
 			firstErr = err
 		}

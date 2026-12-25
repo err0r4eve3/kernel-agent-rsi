@@ -19,14 +19,19 @@ const NoWorkloadData = "无数据"
 
 // WorkloadReport describes the real inputs of the cases under test.
 type WorkloadReport struct {
-	Available bool           `json:"available"`
-	Note      string         `json:"note,omitempty"`
-	Cases     []WorkloadCase `json:"cases,omitempty"`
+	Available  bool           `json:"available"`
+	Note       string         `json:"note,omitempty"`
+	SmokeCases []int          `json:"smoke_cases,omitempty"`
+	Tags       []string       `json:"tags,omitempty"`
+	Cases      []WorkloadCase `json:"cases,omitempty"`
 }
 
 // WorkloadCase holds the inputs of one case.
 type WorkloadCase struct {
 	Case    int              `json:"case"`
+	Name    string           `json:"name,omitempty"`
+	Route   string           `json:"route,omitempty"`
+	Tags    []string         `json:"tags,omitempty"`
 	Axes    map[string]any   `json:"axes,omitempty"`
 	Scalars map[string]any   `json:"scalars,omitempty"`
 	Tensors []WorkloadTensor `json:"tensors"`
@@ -104,7 +109,16 @@ func DeriveWorkloadTags(rep WorkloadReport) []string {
 			seen[tag] = true
 		}
 	}
+	for _, tg := range rep.Tags {
+		add(tg)
+	}
 	for _, c := range rep.Cases {
+		if c.Route != "" {
+			add("route_" + c.Route)
+		}
+		for _, tg := range c.Tags {
+			add(tg)
+		}
 		for _, t := range c.Tensors {
 			if dt := strings.ToLower(strings.TrimSpace(t.DType)); dt != "" {
 				add(dt)

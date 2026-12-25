@@ -193,6 +193,8 @@ func cmdGateway(args []string) error {
 		strongModel := fs.String("strong-model", "", "optional strong model ID for state-driven Model Switch")
 		fastModel := fs.String("fast-model", "", "optional cheaper model ID for routine_repair Model Switch")
 		routeStateFile := fs.String("route-state-file", "", "optional route_state.json path written by CampaignService")
+		auditLog := fs.String("audit-log", "", "optional JSONL path to persist every redacted gateway AuditEvent")
+		campID := fs.String("campaign", "", "optional campaign ID tag attached to emitted AuditEvents")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -221,6 +223,8 @@ func cmdGateway(args []string) error {
 			Rules:            rules,
 			DefaultUpstream:  *defaultUp,
 			PlaceholderToken: *placeholder,
+			AuditLogPath:     *auditLog,
+			CampaignID:       *campID,
 			ModelSwitch: gateway.ModelSwitchConfig{
 				StrongModel:    *strongModel,
 				FastModel:      *fastModel,
@@ -235,6 +239,11 @@ func cmdGateway(args []string) error {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
+		if strings.TrimSpace(*auditLog) != "" {
+			if evs, rerr := gateway.ReadAuditLog(*auditLog); rerr == nil {
+				fmt.Fprintf(os.Stderr, "gateway audit events persisted: %d\n", len(evs))
+			}
+		}
 		return nil
 	default:
 		return fmt.Errorf("unknown gateway subcommand %q", sub)
@@ -283,7 +292,7 @@ type ctlGCReport struct {
 
 func isPreservedEvalArtifact(rel string) bool {
 	switch filepath.Base(rel) {
-	case "recording.jsonl", "attribution.jsonl", "optimize-summary.json", "VERDICT.md":
+	case "recording.jsonl", "attribution.jsonl", "optimize-summary.json", "VERDICT.md", "paired.json":
 		return true
 	}
 	return false

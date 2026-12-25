@@ -120,9 +120,12 @@ func (f FuncProbe) Check(ctx context.Context) Report {
 
 // Registry manages registered probes and optionally persists every Report to SQLite.
 type Registry struct {
-	mu     sync.RWMutex
-	probes map[string]Probe
-	db     *store.DB
+	mu           sync.RWMutex
+	probes       map[string]Probe
+	db           *store.DB
+	campaignID   string
+	submissionID string
+	lastErr      error
 }
 
 // NewRegistry creates an empty thread-safe probe Registry.
@@ -136,6 +139,28 @@ func (r *Registry) WithStore(db *store.DB) *Registry {
 	defer r.mu.Unlock()
 	r.db = db
 	return r
+}
+
+// WithCampaign binds subsequent probe_events rows to campaignID (and optional submissionID).
+func (r *Registry) WithCampaign(campaignID, submissionID string) *Registry {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.campaignID = campaignID
+	r.submissionID = submissionID
+	return r
+}
+
+// LastPersistError returns the most recent probe_events persistence error, if any.
+func (r *Registry) LastPersistError() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastErr
 }
 
 // Register adds or replaces a probe by ID.
@@ -177,12 +202,16 @@ func (r *Registry) List() []string {
 func (r *Registry) persist(ctx context.Context, rep Report) {
 	r.mu.RLock()
 	db := r.db
+	campID := r.campaignID
+	subID := r.submissionID
 	r.mu.RUnlock()
 	if db == nil {
 		return
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
 	}
 	cov := string(rep.Coverage)
 	if cov != "partial" {
@@ -194,17 +223,24 @@ func (r *Registry) persist(ctx context.Context, rep Report) {
 	default:
 		st = string(StatusError)
 	}
-	_, _ = db.RecordProbeEvent(ctx, store.ProbeEvent{
-		ProbeID:     rep.ProbeID,
-		Kind:        string(rep.Kind),
-		Status:      st,
-		Coverage:    cov,
-		Metrics:     rep.Metrics,
-		Reasons:     rep.Reasons,
-		ArtifactRef: rep.ArtifactRef,
-		DurationMs:  rep.DurationMs,
-		CreatedAt:   rep.Timestamp,
+	_, err := db.RecordProbeEvent(ctx, store.ProbeEvent{
+		CampaignID:   campID,
+		SubmissionID: subID,
+		ProbeID:      rep.ProbeID,
+		Kind:         string(rep.Kind),
+		Status:       st,
+		Coverage:     cov,
+		Metrics:      rep.Metrics,
+		Reasons:      rep.Reasons,
+		ArtifactRef:  rep.ArtifactRef,
+		DurationMs:   rep.DurationMs,
+		CreatedAt:    rep.Timestamp,
 	})
+	if err != nil {
+		r.mu.Lock()
+		r.lastErr = err
+		r.mu.Unlock()
+	}
 }
 
 // RunOne executes a single probe by ID and records its event when a store is attached.

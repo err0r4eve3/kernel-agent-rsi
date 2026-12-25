@@ -31,42 +31,57 @@ var ErrBudgetExhausted = errors.New("campaign budget exhausted")
 
 // CampaignContract holds what a campaign locks at its start. A nil budget is unlimited; 0 allows nothing.
 type CampaignContract struct {
-	CampaignID     string
-	ConfigJSON     string
-	BaselineSHA256 string
-	MaxSubmissions *int64
-	MaxGPUMillis   *int64
-	MaxWallMillis  *int64
-	StartedAt      string
+	CampaignID          string
+	ConfigJSON          string
+	BaselineSHA256      string
+	HarnessVersionID    string
+	SurfaceHash         string
+	VerifierRulesSHA256 string
+	MaxSubmissions      *int64
+	MaxGPUMillis        *int64
+	MaxWallMillis       *int64
+	StartedAt           string
+}
+
+// ConstituentParent records one bucket-specialist parent folded into a synthesized router.
+type ConstituentParent struct {
+	ParentID     string `json:"parent_id"`
+	SourceSHA256 string `json:"source_sha256,omitempty"`
+	Cases        []int  `json:"cases,omitempty"`
 }
 
 // Submission mirrors a row in campaign_submissions.
 type Submission struct {
-	ID           string   `json:"id"`
-	CampaignID   string   `json:"campaign_id"`
-	Seq          int64    `json:"seq"`
-	DedupKey     string   `json:"-"`
-	Attempt      int      `json:"attempt"`
-	Purpose      string   `json:"purpose"`
-	ParentID     string   `json:"parent_id,omitempty"`
-	ParentSHA256 string   `json:"parent_sha256,omitempty"`
-	SourceSHA256 string   `json:"source_sha256"`
-	SourceExt    string   `json:"source_ext,omitempty"`
-	Family       string   `json:"family,omitempty"`
-	Hypothesis   string   `json:"hypothesis,omitempty"`
-	EvidenceRefs []string `json:"evidence_refs,omitempty"`
-	CasesJSON    string   `json:"-"`
-	State        string   `json:"state"`
-	WorkerJob    string   `json:"worker_job,omitempty"`
-	Retryable    bool     `json:"retryable,omitempty"`
-	ZeroGPUT0    bool     `json:"zero_gpu_t0,omitempty"`
-	QuotaExempt  bool     `json:"quota_exempt,omitempty"`
-	GPUMillis    int64    `json:"gpu_ms"`
-	ResultJSON   string   `json:"-"`
-	Reason       string   `json:"reason,omitempty"`
-	CreatedAt    string   `json:"created_at"`
-	StartedAt    string   `json:"started_at,omitempty"`
-	FinishedAt   string   `json:"finished_at,omitempty"`
+	ID                 string              `json:"id"`
+	CampaignID         string              `json:"campaign_id"`
+	Seq                int64               `json:"seq"`
+	DedupKey           string              `json:"-"`
+	Attempt            int                 `json:"attempt"`
+	Purpose            string              `json:"purpose"`
+	ParentID           string              `json:"parent_id,omitempty"`
+	ParentSHA256       string              `json:"parent_sha256,omitempty"`
+	SourceSHA256       string              `json:"source_sha256"`
+	SourceExt          string              `json:"source_ext,omitempty"`
+	Family             string              `json:"family,omitempty"`
+	Hypothesis         string              `json:"hypothesis,omitempty"`
+	EvidenceRefs       []string            `json:"evidence_refs,omitempty"`
+	ConstituentParents []ConstituentParent `json:"constituent_parents,omitempty"`
+	PrunedSourceSHA256 string              `json:"pruned_source_sha256,omitempty"`
+	InjectedContext    []string            `json:"injected_context,omitempty"`
+	SettledAt          string              `json:"settled_attribution_at,omitempty"`
+	CasesJSON          string              `json:"-"`
+	State              string              `json:"state"`
+	WorkerJob          string              `json:"worker_job,omitempty"`
+	Retryable          bool                `json:"retryable,omitempty"`
+	ZeroGPUT0          bool                `json:"zero_gpu_t0,omitempty"`
+	QuotaExempt        bool                `json:"quota_exempt,omitempty"`
+	ExemptReason       string              `json:"exempt_reason,omitempty"`
+	GPUMillis          int64               `json:"gpu_ms"`
+	ResultJSON         string              `json:"-"`
+	Reason             string              `json:"reason,omitempty"`
+	CreatedAt          string              `json:"created_at"`
+	StartedAt          string              `json:"started_at,omitempty"`
+	FinishedAt         string              `json:"finished_at,omitempty"`
 }
 
 // Terminal reports whether the submission can no longer change.
@@ -100,40 +115,61 @@ type SubmissionOutcome struct {
 }
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, evidence_refs_json, cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, gpu_ms, result_json, reason,
+	source_ext, family, hypothesis, evidence_refs_json, constituent_parents_json, pruned_source_sha256, injected_context_json, settled_attribution_at,
+	cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, exempt_reason, gpu_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
-const submissionColsFmt = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
-	source_ext, family, hypothesis, %s, cases_json, state, worker_job, retryable, %s, %s, gpu_ms, result_json, reason,
-	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
+type submissionColPresence struct {
+	zeroGPUT0          bool
+	quotaExempt        bool
+	evidenceRefs       bool
+	constituentParents bool
+	prunedSource       bool
+	injectedContext    bool
+	settledAt          bool
+	exemptReason       bool
+}
 
-func formatSubmissionCols(hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs bool) string {
-	eExpr := "'[]' AS evidence_refs_json"
-	if hasEvidenceRefs {
-		eExpr = "evidence_refs_json"
+func formatSubmissionCols(p submissionColPresence) string {
+	sel := func(has bool, col, fallback string) string {
+		if has {
+			return col
+		}
+		return fallback + " AS " + col
 	}
-	zExpr := "0 AS zero_gpu_t0"
-	if hasZeroGPUT0 {
-		zExpr = "zero_gpu_t0"
-	}
-	qExpr := "0 AS quota_exempt"
-	if hasQuotaExempt {
-		qExpr = "quota_exempt"
-	}
-	return fmt.Sprintf(submissionColsFmt, eExpr, zExpr, qExpr)
+	return fmt.Sprintf(`id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
+	source_ext, family, hypothesis, %s, %s, %s, %s, %s,
+	cases_json, state, worker_job, retryable, %s, %s, %s, gpu_ms, result_json, reason,
+	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`,
+		sel(p.evidenceRefs, "evidence_refs_json", "'[]'"),
+		sel(p.constituentParents, "constituent_parents_json", "'[]'"),
+		sel(p.prunedSource, "pruned_source_sha256", "''"),
+		sel(p.injectedContext, "injected_context_json", "'[]'"),
+		sel(p.settledAt, "settled_attribution_at", "''"),
+		sel(p.zeroGPUT0, "zero_gpu_t0", "0"),
+		sel(p.quotaExempt, "quota_exempt", "0"),
+		sel(p.exemptReason, "exempt_reason", "''"),
+	)
 }
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
 	var s Submission
 	var retryable, zeroGPUT0, quotaExempt int
-	var evidenceJSON string
+	var evidenceJSON, parentsJSON, injectedJSON string
 	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
-		&s.SourceExt, &s.Family, &s.Hypothesis, &evidenceJSON, &s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.SourceExt, &s.Family, &s.Hypothesis, &evidenceJSON, &parentsJSON, &s.PrunedSourceSHA256, &injectedJSON, &s.SettledAt,
+		&s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.ExemptReason, &s.GPUMillis, &s.ResultJSON, &s.Reason,
 		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
 	s.Retryable = retryable == 1
 	s.ZeroGPUT0 = zeroGPUT0 == 1
 	s.QuotaExempt = quotaExempt == 1
 	if evidenceJSON != "" && evidenceJSON != "[]" {
 		_ = json.Unmarshal([]byte(evidenceJSON), &s.EvidenceRefs)
+	}
+	if parentsJSON != "" && parentsJSON != "[]" {
+		_ = json.Unmarshal([]byte(parentsJSON), &s.ConstituentParents)
+	}
+	if injectedJSON != "" && injectedJSON != "[]" {
+		_ = json.Unmarshal([]byte(injectedJSON), &s.InjectedContext)
 	}
 	return s, err
 }
@@ -151,23 +187,39 @@ func (d *DB) CreateCampaignContract(ctx context.Context, c CampaignContract) err
 	}
 	return d.WithTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
-			INSERT INTO campaign_contracts (campaign_id, config_json, baseline_sha256, max_submissions, max_gpu_ms, max_wall_ms, started_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			c.CampaignID, c.ConfigJSON, c.BaselineSHA256, c.MaxSubmissions, c.MaxGPUMillis, c.MaxWallMillis, c.StartedAt)
+			INSERT INTO campaign_contracts (
+				campaign_id, config_json, baseline_sha256, harness_version_id, surface_hash, verifier_rules_sha256,
+				max_submissions, max_gpu_ms, max_wall_ms, started_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			c.CampaignID, c.ConfigJSON, c.BaselineSHA256, c.HarnessVersionID, c.SurfaceHash, c.VerifierRulesSHA256,
+			c.MaxSubmissions, c.MaxGPUMillis, c.MaxWallMillis, c.StartedAt)
 		return err
 	})
 }
 
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func getContract(ctx context.Context, q rowQuerier, campaignID string) (CampaignContract, error) {
 	var c CampaignContract
-	err := q.QueryRowContext(ctx, `
-		SELECT campaign_id, config_json, baseline_sha256, max_submissions, max_gpu_ms, max_wall_ms, started_at
-		FROM campaign_contracts WHERE campaign_id = ?`, campaignID).
-		Scan(&c.CampaignID, &c.ConfigJSON, &c.BaselineSHA256, &c.MaxSubmissions, &c.MaxGPUMillis, &c.MaxWallMillis, &c.StartedAt)
+	cols, _ := tableColumns(ctx, q, "campaign_contracts")
+	hvExpr, shExpr, vrExpr := "''", "''", "''"
+	if len(cols) == 0 || cols["harness_version_id"] {
+		hvExpr = "harness_version_id"
+	}
+	if len(cols) == 0 || cols["surface_hash"] {
+		shExpr = "surface_hash"
+	}
+	if len(cols) == 0 || cols["verifier_rules_sha256"] {
+		vrExpr = "verifier_rules_sha256"
+	}
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT campaign_id, config_json, baseline_sha256, %s, %s, %s, max_submissions, max_gpu_ms, max_wall_ms, started_at
+		FROM campaign_contracts WHERE campaign_id = ?`, hvExpr, shExpr, vrExpr), campaignID).
+		Scan(&c.CampaignID, &c.ConfigJSON, &c.BaselineSHA256, &c.HarnessVersionID, &c.SurfaceHash, &c.VerifierRulesSHA256,
+			&c.MaxSubmissions, &c.MaxGPUMillis, &c.MaxWallMillis, &c.StartedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, fmt.Errorf("campaign %q has no contract: start it first", campaignID)
 	}
@@ -181,45 +233,34 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 
 func queryTableHasCols(ctx context.Context, q interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}) (hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs bool) {
-	rows, err := q.QueryContext(ctx, `PRAGMA table_info(campaign_submissions);`)
-	if err != nil {
-		return true, true, true
-	}
-	defer rows.Close()
-	sawAny := false
-	for rows.Next() {
-		sawAny = true
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
-			switch name {
-			case "zero_gpu_t0":
-				hasZeroGPUT0 = true
-			case "quota_exempt":
-				hasQuotaExempt = true
-			case "evidence_refs_json":
-				hasEvidenceRefs = true
-			}
+}) submissionColPresence {
+	cols, err := tableColumns(ctx, q, "campaign_submissions")
+	if err != nil || len(cols) == 0 {
+		return submissionColPresence{
+			zeroGPUT0: true, quotaExempt: true, evidenceRefs: true,
+			constituentParents: true, prunedSource: true, injectedContext: true,
+			settledAt: true, exemptReason: true,
 		}
 	}
-	if !sawAny {
-		return true, true, true
+	return submissionColPresence{
+		zeroGPUT0:          cols["zero_gpu_t0"],
+		quotaExempt:        cols["quota_exempt"],
+		evidenceRefs:       cols["evidence_refs_json"],
+		constituentParents: cols["constituent_parents_json"],
+		prunedSource:       cols["pruned_source_sha256"],
+		injectedContext:    cols["injected_context_json"],
+		settledAt:          cols["settled_attribution_at"],
+		exemptReason:       cols["exempt_reason"],
 	}
-	return hasZeroGPUT0, hasQuotaExempt, hasEvidenceRefs
 }
 
-func getUsage(ctx context.Context, q interface {
-	rowQuerier
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, c CampaignContract) (CampaignUsage, error) {
-	hasZero, hasExempt, _ := queryTableHasCols(ctx, q)
+func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
+	p := queryTableHasCols(ctx, q)
 	zCol, pZCol, qCol := "0", "0", "0"
-	if hasZero {
+	if p.zeroGPUT0 {
 		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
 	}
-	if hasExempt {
+	if p.quotaExempt {
 		qCol = "quota_exempt"
 	}
 	var u CampaignUsage
@@ -255,7 +296,7 @@ func getUsage(ctx context.Context, q interface {
 				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND %s = 0 THEN 1
 				ELSE 0
 			END), 0),
-			COALESCE(SUM(gpu_ms), 0)
+			COALESCE(SUM(CASE WHEN state NOT IN ('infra', 'void') THEN gpu_ms ELSE 0 END), 0)
 		FROM campaign_submissions
 		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol)
 	err := q.QueryRowContext(ctx, query, c.CampaignID).
@@ -378,12 +419,26 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 				evJSON = string(b)
 			}
 		}
+		cpJSON := "[]"
+		if len(s.ConstituentParents) > 0 {
+			if b, merr := json.Marshal(s.ConstituentParents); merr == nil {
+				cpJSON = string(b)
+			}
+		}
+		injJSON := "[]"
+		if len(s.InjectedContext) > 0 {
+			if b, merr := json.Marshal(s.InjectedContext); merr == nil {
+				injJSON = string(b)
+			}
+		}
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
-				source_sha256, source_ext, family, hypothesis, evidence_refs_json, cases_json, state, quota_exempt, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				source_sha256, source_ext, family, hypothesis, evidence_refs_json, constituent_parents_json, pruned_source_sha256,
+				injected_context_json, cases_json, state, quota_exempt, exempt_reason, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.ID, s.CampaignID, s.Seq, s.DedupKey, s.Attempt, s.Purpose, s.ParentID, s.ParentSHA256,
-			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, evJSON, s.CasesJSON, s.State, quotaExemptInt, s.CreatedAt)
+			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, evJSON, cpJSON, s.PrunedSourceSHA256,
+			injJSON, s.CasesJSON, s.State, quotaExemptInt, s.ExemptReason, s.CreatedAt)
 		out, created = s, err == nil
 		return err
 	})
@@ -473,8 +528,7 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 // submissionSelectCols replaces the columns that a ledger from before schema 6 or 7 lacks. A read-only audit
 // never migrates such a ledger.
 func (d *DB) submissionSelectCols(ctx context.Context) string {
-	hasZero, hasExempt, hasEvidence := queryTableHasCols(ctx, d.sql)
-	return formatSubmissionCols(hasZero, hasExempt, hasEvidence)
+	return formatSubmissionCols(queryTableHasCols(ctx, d.sql))
 }
 
 // ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.

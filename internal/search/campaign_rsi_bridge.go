@@ -43,11 +43,14 @@ func loadSessionAttribution(campaignDir string) sessionAttributionState {
 	if campaignDir == "" {
 		return st
 	}
-	b, err := os.ReadFile(filepath.Join(campaignDir, sessionAttributionFile))
+	p := filepath.Join(campaignDir, sessionAttributionFile)
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return st
 	}
-	_ = json.Unmarshal(b, &st)
+	if uerr := json.Unmarshal(b, &st); uerr != nil {
+		_ = os.WriteFile(p+".corrupt", b, 0o644)
+	}
 	if st.ReadKBCards == nil {
 		st.ReadKBCards = make(map[string]bool)
 	}
@@ -58,6 +61,17 @@ func loadSessionAttribution(campaignDir string) sessionAttributionState {
 		st.QuickTentativeRefs = make(map[string][]string)
 	}
 	return st
+}
+
+func clearPendingSessionRefs(campaignDir string) {
+	if campaignDir == "" {
+		return
+	}
+	sessionAttrMu.Lock()
+	defer sessionAttrMu.Unlock()
+	st := loadSessionAttribution(campaignDir)
+	st.PendingRefs = nil
+	saveSessionAttribution(campaignDir, st)
 }
 
 func saveSessionAttribution(campaignDir string, st sessionAttributionState) {
@@ -141,6 +155,11 @@ var _ tools.ContextReadObserver = (*CampaignService)(nil)
 // ObserveContextRead records read-only KB/memory lookups inside the active campaign directory
 // so subsequent submissions carry automatic white-box attribution even when evidence_refs is omitted.
 func (s *CampaignService) ObserveContextRead(ctx context.Context, tool string, rawArgs json.RawMessage) {
+	s.ObserveContextReadWithResult(ctx, tool, rawArgs, "")
+}
+
+// ObserveContextReadWithResult captures kb_get, kb_search hit IDs, recall queries, and diag_ir audit events.
+func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool string, rawArgs json.RawMessage, resultText string) {
 	if s == nil || s.Root == "" {
 		return
 	}
@@ -148,26 +167,59 @@ func (s *CampaignService) ObserveContextRead(ctx context.Context, tool string, r
 		Campaign string `json:"campaign"`
 		ID       string `json:"id"`
 		Query    string `json:"query"`
+		Path     string `json:"path"`
+		Format   string `json:"format"`
 	}
 	_ = json.Unmarshal(rawArgs, &args)
-	var ref string
+	var refs []string
 	switch tool {
 	case "kb_get":
 		if strings.TrimSpace(args.ID) != "" {
-			ref = "kb:" + strings.TrimSpace(args.ID)
+			refs = append(refs, "kb:"+strings.TrimSpace(args.ID))
+		}
+	case "kb_search":
+		if resultText != "" {
+			var res struct {
+				Hits []struct {
+					ID string `json:"id"`
+				} `json:"hits"`
+			}
+			if json.Unmarshal([]byte(resultText), &res) == nil {
+				for _, h := range res.Hits {
+					if strings.TrimSpace(h.ID) != "" {
+						refs = append(refs, "kb:"+strings.TrimSpace(h.ID))
+					}
+				}
+			}
 		}
 	case "recall":
 		if strings.TrimSpace(args.Query) != "" {
-			ref = "recall:" + strings.TrimSpace(args.Query)
+			refs = append(refs, "recall:"+strings.TrimSpace(args.Query))
 		}
+	case "diag_ir":
+		refs = append(refs, "diag_ir:"+nonEmpty(filepath.Base(args.Path), nonEmpty(args.Format, "inline")))
 	}
-	if ref == "" {
-		return
+	recordToDir := func(dir string) {
+		if len(refs) > 0 {
+			addPendingSessionRefs(dir, refs...)
+		}
+		if tool == "diag_ir" && dir != "" {
+			ev, _ := json.Marshal(map[string]any{
+				"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+				"path":      args.Path,
+				"format":    args.Format,
+				"report":    trimMax(resultText, 2048),
+			})
+			if f, ferr := os.OpenFile(filepath.Join(dir, "diag_ir_events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
+				_, _ = f.Write(append(ev, '\n'))
+				_ = f.Close()
+			}
+		}
 	}
 	o, closeDB, err := s.open(ctx, args.Campaign)
 	if err == nil {
 		defer closeDB()
-		addPendingSessionRefs(o.Dir, ref)
+		recordToDir(o.Dir)
 		return
 	}
 	if strings.TrimSpace(args.Campaign) == "" {
@@ -181,7 +233,7 @@ func (s *CampaignService) ObserveContextRead(ctx context.Context, tool string, r
 			return
 		}
 		for _, cid := range active {
-			addPendingSessionRefs(filepath.Join(s.Root, cid), ref)
+			recordToDir(filepath.Join(s.Root, cid))
 		}
 	}
 }
@@ -220,21 +272,40 @@ func (s *CampaignService) activeHintPolicy() harness.HintPolicy {
 	return pol
 }
 
+func recordEngineRSIFailure(ctx context.Context, db *store.DB, campaignID, sig string, err error) {
+	if db == nil || err == nil {
+		return
+	}
+	_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+		CampaignID: campaignID,
+		Source:     store.FrictionEngine,
+		Kind:       "tool-failure",
+		Signature:  sig,
+		Tool:       "rsi_bridge",
+		Text:       trimMax(err.Error(), 600),
+	})
+}
+
 func warmStartCampaignExperience(ctx context.Context, db *store.DB, campaignID, arch, campaignDir string) {
 	if db == nil || strings.TrimSpace(campaignID) == "" {
 		return
 	}
-	_, _ = datarsi.WarmStartCampaignPlaybook(ctx, db, store.PlaybookTransferRequest{
+	if _, err := datarsi.WarmStartCampaignPlaybook(ctx, db, store.PlaybookTransferRequest{
 		SourceScopes:     []string{"global"},
 		TargetCampaignID: campaignID,
 		TargetArch:       arch,
 		MaxSelect:        6,
-	}, filepath.Join(campaignDir, "workloads.json"))
+	}, filepath.Join(campaignDir, "workloads.json")); err != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:warmstart_playbook_failed", err)
+	}
 }
 
 func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *openCampaign, sub store.Submission) {
 	if o == nil || o.DB == nil || !sub.Terminal() || sub.State != store.SubmissionDone ||
 		sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
+		return
+	}
+	if sub.SettledAt != "" {
 		return
 	}
 	verdict, stage, _ := parseSubmissionDiag(sub)
@@ -248,6 +319,12 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 	sessionAttrMu.Lock()
 	defer sessionAttrMu.Unlock()
 	refs := mergeSessionAttributionRefs(o.Dir, sub.EvidenceRefs)
+	for _, ic := range sub.InjectedContext {
+		ic = strings.TrimSpace(ic)
+		if ic != "" && !slices.Contains(refs, ic) {
+			refs = append(refs, ic)
+		}
+	}
 	st := loadSessionAttribution(o.Dir)
 	if sub.SourceSHA256 != "" && len(st.QuickTentativeRefs[sub.SourceSHA256]) > 0 {
 		for _, qr := range st.QuickTentativeRefs[sub.SourceSHA256] {
@@ -258,9 +335,11 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		}
 	}
 	if len(refs) == 0 {
+		_, _ = o.DB.MarkSubmissionAttributionSettled(context.WithoutCancel(ctx), sub.ID, nil)
 		return
 	}
 	if sub.SourceSHA256 != "" && st.CreditedSHAs[sub.SourceSHA256] {
+		_, _ = o.DB.MarkSubmissionAttributionSettled(context.WithoutCancel(ctx), sub.ID, refs)
 		return
 	}
 
@@ -280,6 +359,9 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 	}
 
 	if !gained && !isHarmful {
+		st.PendingRefs = nil
+		saveSessionAttribution(o.Dir, st)
+		_, _ = o.DB.MarkSubmissionAttributionSettled(context.WithoutCancel(ctx), sub.ID, refs)
 		return
 	}
 
@@ -294,6 +376,7 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 			}
 			st.PendingRefs = nil
 			saveSessionAttribution(o.Dir, st)
+			_, _ = o.DB.MarkSubmissionAttributionSettled(context.WithoutCancel(ctx), sub.ID, refs)
 			return
 		}
 		if !st.HasBestGain || baseGain > st.BestGainPct {
@@ -313,29 +396,40 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		ref = strings.TrimSpace(ref)
 		switch {
 		case strings.HasPrefix(ref, "pb-"):
-			// When explicit score attribution already ran in appendAttribution, avoid double-bumping score pb- refs.
 			if sub.Purpose == campaign.PurposeScore && slices.Contains(sub.EvidenceRefs, ref) {
 				continue
 			}
-			pbDeltas = append(pbDeltas, store.PlaybookDelta{Action: action, ID: ref})
+			pbDeltas = append(pbDeltas, store.PlaybookDelta{Action: action, ID: ref, CampaignID: o.ID, SubmissionID: sub.ID})
 		case strings.HasPrefix(ref, "pair:"):
 			if pid, err := strconv.ParseInt(strings.TrimPrefix(ref, "pair:"), 10, 64); err == nil && pid > 0 {
-				_ = o.DB.RecordPairRetrievalOutcome(ctx, pid, compiledOK, gained)
+				if perr := o.DB.RecordPairRetrievalOutcome(context.WithoutCancel(ctx), pid, compiledOK, gained); perr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:pair_outcome_failed", perr)
+				}
 			}
 		case strings.HasPrefix(ref, "kb:"):
 			kbID := strings.TrimPrefix(ref, "kb:")
 			if kbID != "" {
 				kbUpdates = append(kbUpdates, kbID)
 			}
+		case strings.HasPrefix(ref, "kb_idx:"), strings.HasPrefix(ref, "recall:"), strings.HasPrefix(ref, "diag_ir:"):
+			// Recorded in submission injected_context_json for full trace auditability without masking unread Micro-KB hints.
 		}
 	}
 	if len(pbDeltas) > 0 {
-		_ = o.DB.ApplyPlaybookDeltas(ctx, pbDeltas)
-		_, _ = o.DB.PrunePlaybook(ctx, o.ID, 24, 2)
-		_, _ = o.DB.PrunePlaybook(ctx, "global", 24, 2)
+		if derr := o.DB.ApplyPlaybookDeltas(context.WithoutCancel(ctx), pbDeltas); derr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_delta_failed", derr)
+		}
+		if _, perr := o.DB.PrunePlaybook(context.WithoutCancel(ctx), o.ID, 24, 2); perr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_failed", perr)
+		}
+		if _, perr := o.DB.PrunePlaybook(context.WithoutCancel(ctx), "global", 24, 2); perr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_global_failed", perr)
+		}
 	}
 	if len(kbUpdates) > 0 && s != nil && s.Root != "" {
-		updateRatchetPool(store.RSIDir(s.Root), kbUpdates, gained)
+		if rerr := updateRatchetPool(store.RSIDir(s.Root), kbUpdates, gained); rerr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:ratchet_pool_failed", rerr)
+		}
 	}
 	if sub.SourceSHA256 != "" {
 		delete(st.QuickTentativeRefs, sub.SourceSHA256)
@@ -343,6 +437,9 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 	}
 	st.PendingRefs = nil
 	saveSessionAttribution(o.Dir, st)
+	if _, merr := o.DB.MarkSubmissionAttributionSettled(context.WithoutCancel(ctx), sub.ID, refs); merr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:mark_attribution_settled_failed", merr)
+	}
 }
 
 func extractGainPct(resultJSON string) float64 {
@@ -373,15 +470,21 @@ func extractBaselineGainPct(resultJSON string) float64 {
 	return doc.ParentGainPct
 }
 
-func updateRatchetPool(rsiDir string, ids []string, passed bool) {
+func updateRatchetPool(rsiDir string, ids []string, passed bool) error {
 	if rsiDir == "" || len(ids) == 0 {
-		return
+		return nil
 	}
-	_ = os.MkdirAll(rsiDir, 0o755)
+	if err := os.MkdirAll(rsiDir, 0o755); err != nil {
+		return err
+	}
 	poolPath := filepath.Join(rsiDir, "ratchet_pool.json")
+	evictPath := filepath.Join(rsiDir, "ratchet_evicted.json")
 	var items []rsi.RatchetItem
-	if b, err := os.ReadFile(poolPath); err == nil {
-		_ = json.Unmarshal(b, &items)
+	if b, err := os.ReadFile(poolPath); err == nil && len(strings.TrimSpace(string(b))) > 0 {
+		if uerr := json.Unmarshal(b, &items); uerr != nil {
+			_ = os.WriteFile(poolPath+".corrupt", b, 0o644)
+			return fmt.Errorf("corrupt ratchet_pool.json backed up: %w", uerr)
+		}
 	}
 	byID := make(map[string]int, len(items))
 	for i, it := range items {
@@ -404,13 +507,39 @@ func updateRatchetPool(rsiDir string, ids []string, passed bool) {
 			items = append(items, rsi.RatchetItem{ID: id, Trials: 1, Passes: p, LastUpdated: now})
 		}
 	}
-	kept, _, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
+	kept, evicted, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
 	if err != nil {
-		return
+		return err
 	}
-	if b, err := json.MarshalIndent(kept, "", "  "); err == nil {
-		_ = os.WriteFile(poolPath, append(b, '\n'), 0o644)
+	if len(evicted) > 0 {
+		var priorEvicted []rsi.RatchetItem
+		if eb, eerr := os.ReadFile(evictPath); eerr == nil && len(strings.TrimSpace(string(eb))) > 0 {
+			_ = json.Unmarshal(eb, &priorEvicted)
+		}
+		evMap := make(map[string]rsi.RatchetItem, len(priorEvicted)+len(evicted))
+		var order []string
+		for _, it := range append(priorEvicted, evicted...) {
+			if it.ID == "" {
+				continue
+			}
+			if _, ok := evMap[it.ID]; !ok {
+				order = append(order, it.ID)
+			}
+			evMap[it.ID] = it
+		}
+		mergedEv := make([]rsi.RatchetItem, 0, len(order))
+		for _, id := range order {
+			mergedEv = append(mergedEv, evMap[id])
+		}
+		if eb, merr := json.MarshalIndent(mergedEv, "", "  "); merr == nil {
+			_ = os.WriteFile(evictPath, append(eb, '\n'), 0o644)
+		}
 	}
+	b, err := json.MarshalIndent(kept, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(poolPath, append(b, '\n'), 0o644)
 }
 
 func isRetryableMeasurementSub(sub store.Submission) bool {
@@ -450,19 +579,38 @@ func eligibleForGateRetest(prev store.Submission, curGateSig string, curFloorPct
 	if strings.Contains(prev.DedupKey, "|gate="+curGateSig) {
 		return false
 	}
-	// Only re-wake when a prior submission was measured under a *different* explicit gate signature,
-	// or when a prior guardrail-rejected candidate already beat the current floor threshold.
+	// Re-wake when a prior submission was measured under a *different* explicit gate signature.
 	if strings.Contains(prev.DedupKey, "|gate=") {
 		return true
 	}
 	if !strings.Contains(curGateSig, ":guardrail:") && prev.ResultJSON != "" {
-		var res struct {
-			Verdict string  `json:"verdict"`
-			GainPct float64 `json:"gain_pct"`
+		var outcome ScoreOutcome
+		var legacy struct {
+			LegacyGain float64 `json:"gain_pct"`
 		}
-		if json.Unmarshal([]byte(prev.ResultJSON), &res) == nil {
-			if (res.Verdict == "GUARDRAIL_REJECT" || res.Verdict == "MIXED_EFFECT") && res.GainPct >= curFloorPct {
-				return true
+		_ = json.Unmarshal([]byte(prev.ResultJSON), &legacy)
+		if json.Unmarshal([]byte(prev.ResultJSON), &outcome) == nil && !outcome.Accepted {
+			gain := outcome.GainPct
+			if gain == 0 && legacy.LegacyGain != 0 {
+				gain = legacy.LegacyGain
+			}
+			if gain >= curFloorPct {
+				reasonLow := strings.ToLower(strings.TrimSpace(outcome.Reason))
+				if strings.HasPrefix(reasonLow, "guardrail:") ||
+					outcome.Verdict == "GUARDRAIL_REJECT" || outcome.Verdict == "MIXED_EFFECT" {
+					return true
+				}
+				sawFaster, sawSlower := false, false
+				for _, c := range outcome.Cases {
+					if c.GainPct > 0 {
+						sawFaster = true
+					} else if c.GainPct < 0 {
+						sawSlower = true
+					}
+				}
+				if sawFaster && sawSlower {
+					return true
+				}
 			}
 		}
 	}
@@ -631,24 +779,23 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 	if err == nil {
 		defer closeAll()
 		if cfg.KBStore != nil {
-			hits := cfg.KBStore.SearchWithOptions(query, kb.SearchOptions{
-				Limit:       4,
-				RequireArch: arch,
-			})
+			scope := s.ActiveKBScope(ctx, o.ID)
+			scope.Limit = 4
+			if verdict == "FAIL_CHECK" && !slices.Contains(scope.ActiveSignals, "precision_fail") {
+				scope.ActiveSignals = append(scope.ActiveSignals, "precision_fail")
+			}
+			hits := cfg.KBStore.SearchWithOptions(query, scope)
 			if len(hits) == 0 && arch != "" {
-				hits = cfg.KBStore.SearchWithOptions(arch, kb.SearchOptions{
-					Limit:       4,
-					RequireArch: arch,
-				})
+				hits = cfg.KBStore.SearchWithOptions(arch, scope)
 			}
 			for _, h := range hits {
 				if st.ReadKBCards[h.ID] {
 					continue
 				}
-				line := fmt.Sprintf("[Micro-KB %s] %s — pull full card on demand via kb_get(id=%q)", h.ID, kb.FormatIndexLine(h), h.ID)
-				if len(line) > maxBytes {
-					line = line[:maxBytes-3] + "..."
-				}
+				prefix := fmt.Sprintf("[Micro-KB %s] ", h.ID)
+				suffix := fmt.Sprintf(" — kb_get(id=%q)", h.ID)
+				bodyBudget := max(96, maxBytes-len(prefix)-len(suffix))
+				line := prefix + kb.FormatBoundedIndexLine(h, bodyBudget) + suffix
 				addPendingSessionRefs(o.Dir, "kb:"+h.ID)
 				out.hints = tools.ClampHints(append(out.hints, line))
 				return
@@ -684,23 +831,30 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 	if s == nil || o == nil || o.DB == nil {
 		return
 	}
+	settleCtx := context.WithoutCancel(ctx)
 	arch := campaignArchName(o.spec.Optimize)
-	_, _ = datarsi.IngestCampaignLedger(ctx, o.DB, o.Dir, datarsi.IngestOptions{
+	if _, err := datarsi.IngestCampaignLedger(settleCtx, o.DB, o.Dir, datarsi.IngestOptions{
 		CampaignID:    o.ID,
 		ArchTag:       arch,
 		OracleVersion: "oracle-v2",
-	})
-	_, _ = datarsi.CurateOnline(ctx, o.DB, datarsi.OnlineCurateConfig{
+	}); err != nil {
+		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:ingest_ledger_failed", err)
+	}
+	if _, err := datarsi.CurateOnline(settleCtx, o.DB, datarsi.OnlineCurateConfig{
 		CampaignID:       o.ID,
 		Scope:            o.ID,
 		ArchTag:          arch,
 		MinClusterRepeat: 2,
-	})
+	}); err != nil {
+		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:curate_online_failed", err)
+	}
 	if strings.TrimSpace(s.Root) != "" {
-		_, _ = harness.EvolveVerifierRules(ctx, o.DB, harness.RuleEvolutionConfig{
+		if _, err := harness.EvolveVerifierRules(settleCtx, o.DB, harness.RuleEvolutionConfig{
 			CampaignID: o.ID,
 			StateDir:   store.RSIDir(s.Root),
 			MinRepeats: 2,
-		})
+		}); err != nil {
+			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:evolve_verifier_rules_failed", err)
+		}
 	}
 }

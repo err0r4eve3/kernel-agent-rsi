@@ -97,8 +97,10 @@ func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
 	}
-	_ = s.Store.UpsertSchedulerJob(ctx, store.SchedulerJob{
+	if err := s.Store.UpsertSchedulerJob(ctx, store.SchedulerJob{
 		JobID:           rec.JobID,
 		CampaignID:      rec.CampaignID,
 		Kind:            string(rec.Kind),
@@ -107,7 +109,16 @@ func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 		PreflightStatus: rec.PreflightStatus,
 		ErrorText:       rec.Error,
 		DurationMs:      rec.DurationMs,
-	})
+	}); err != nil {
+		_, _, _ = s.Store.RecordFriction(ctx, store.Friction{
+			CampaignID: rec.CampaignID,
+			Source:     "engine",
+			Kind:       "tool-failure",
+			Signature:  "scheduler:upsert_job_failed",
+			Tool:       "scheduler",
+			Text:       fmt.Sprintf("failed to persist scheduler receipt %s: %v", rec.JobID, err),
+		})
+	}
 }
 
 // Submit runs one WorkItem through queueing, cross-process slot locking (for GPU/Profile),

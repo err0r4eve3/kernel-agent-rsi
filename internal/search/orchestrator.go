@@ -16,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // optimizeRun holds the deterministic evaluation and archive state of one campaign evaluation run.
@@ -41,6 +42,8 @@ type optimizeRun struct {
 	preflightIDs []string
 	sched        *scheduler.Scheduler
 	campaignID   string
+	activeSubID  string
+	gpuJobSeq    int64
 	evolvedRules []harness.VerifierRule
 
 	headroomUs      map[int]float64
@@ -152,6 +155,20 @@ func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funn
 		}
 		return err
 	})
+	if r.probeReg != nil && r.cfg.Store != nil {
+		if perr := r.probeReg.LastPersistError(); perr != nil {
+			_, _, _ = r.cfg.Store.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+				CampaignID: r.campaignID,
+				Source:     store.FrictionEngine,
+				Kind:       "infra-error",
+				PatternKey: "probe.persist_error",
+				Signature:  "probe:persist_error:" + r.campaignID,
+				Tool:       "probe",
+				Text:       "probe event persistence error: " + perr.Error(),
+				Evidence:   r.activeSubID,
+			})
+		}
+	}
 	return rep, err
 }
 

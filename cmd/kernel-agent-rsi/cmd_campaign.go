@@ -223,7 +223,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|run|hook|worker|migrate-arch")
+		return errors.New("usage: campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -449,6 +449,20 @@ func cmdCampaign(args []string) error {
 		call = func(s *search.CampaignService) (any, error) {
 			return s.Export(ctx, *id, *outPath)
 		}
+	case "audit":
+		call = func(s *search.CampaignService) (any, error) {
+			rep, aerr := s.Audit(ctx, *id)
+			if aerr != nil {
+				return nil, aerr
+			}
+			if perr := printJSON(rep); perr != nil {
+				return nil, perr
+			}
+			if !rep.Passed {
+				return nil, fmt.Errorf("campaign %q failed auditability checks", rep.Campaign)
+			}
+			return nil, nil
+		}
 	case "worker": // started by the campaign's queue: worker --root DIR CAMPAIGN JOB
 		call = func(s *search.CampaignService) (any, error) {
 			if fs.NArg() != 2 {
@@ -478,7 +492,7 @@ func cmdCampaign(args []string) error {
 			return db.MigrateUnknownArch(ctx, *targetArch)
 		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|sweep|result|finish|friction|export|run|hook|worker|migrate-arch)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|run|hook|worker|migrate-arch)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

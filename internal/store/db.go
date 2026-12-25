@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 11
+const SchemaVersion = 12
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -97,6 +97,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV10(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v10: %w", err)
+	}
+	if err := migrateToV12(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v12: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -692,7 +696,9 @@ func (d *DB) VerifySealedManifests(ctx context.Context, campaignID, rootDir stri
 		return nil, err
 	}
 	var mismatches []string
+	count := 0
 	for rows.Next() {
+		count++
 		var rel, want string
 		if err := rows.Scan(&rel, &want); err != nil {
 			return nil, err
@@ -709,6 +715,10 @@ func (d *DB) VerifySealedManifests(ctx context.Context, campaignID, rootDir stri
 	}
 	if err := rows.Err(); err != nil {
 		return mismatches, err
+	}
+	if count == 0 {
+		mismatches = append(mismatches, "sealed_manifests: empty (0 pinned files)")
+		return mismatches, fmt.Errorf("sealed manifest verification failed: 0 pinned files for campaign %q", campaignID)
 	}
 	if len(mismatches) > 0 {
 		return mismatches, fmt.Errorf("sealed manifest verification failed: %d file(s) tampered or missing", len(mismatches))

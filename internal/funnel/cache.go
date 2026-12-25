@@ -54,6 +54,7 @@ func atomicLockedWrite(path string, data []byte) error {
 type BaselineEntry struct {
 	MedianUs        float64 `json:"median_us"`
 	NativeSignature *string `json:"native_signature,omitempty"`
+	CompileLog      string  `json:"compile_log,omitempty"`
 	Correct         bool    `json:"correct"`
 	Timestamp       string  `json:"timestamp"`
 }

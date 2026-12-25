@@ -68,6 +68,7 @@ type agentLauncher struct {
 type sessionRecord struct {
 	Session     int             `json:"session"`
 	Agent       string          `json:"agent"`
+	Status      string          `json:"status,omitempty"`
 	StartedAt   string          `json:"started_at"`
 	Seconds     float64         `json:"seconds"`
 	ExitCode    int             `json:"exit_code"`
@@ -513,6 +514,8 @@ func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, err
 			ReplaceHeaders: injs,
 		}},
 		DefaultUpstream: rawUp,
+		AuditLogPath:    filepath.Join(l.service.Root, l.campaign, "sessions", "gateway_audit.jsonl"),
+		CampaignID:      l.campaign,
 		ModelSwitch: gateway.ModelSwitchConfig{
 			StrongModel:    l.model,
 			FastModel:      l.fastModel,
@@ -548,9 +551,8 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	}
 	sessDir := filepath.Join(l.service.Root, l.campaign, "sessions")
 	_ = os.MkdirAll(sessDir, 0o755)
-	old, _ := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl"))
 	var seq atomic.Int64
-	seq.Store(int64(bytes.Count(old, []byte("\n"))))
+	seq.Store(int64(nextSessionIndex(sessDir, filepath.Join(sessDir, "sessions.jsonl")) - 1))
 
 	var jmu sync.Mutex
 	var wg sync.WaitGroup
@@ -632,11 +634,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		return err
 	}
 	journal := filepath.Join(dir, "sessions.jsonl")
-	old, err := os.ReadFile(journal)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	first := bytes.Count(old, []byte("\n")) + 1
+	first := nextSessionIndex(dir, journal)
 
 	st, err := l.status(ctx)
 	if err != nil {
@@ -664,30 +662,52 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		if l.nextSessionSeq != nil {
 			sessNum = int(l.nextSessionSeq.Add(1))
 		}
-		rec := sessionRecord{Session: sessNum, Agent: l.agent, StartedAt: time.Now().UTC().Format(time.RFC3339)}
-		logName := fmt.Sprintf("%03d.log", rec.Session)
-		if l.workerID > 0 {
-			logName = fmt.Sprintf("w%d-%03d.log", l.workerID, rec.Session)
+		rec := sessionRecord{
+			Session:   sessNum,
+			Agent:     l.agent,
+			Status:    "running",
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
+			Log:       uniqueWorkerSessionLogPath(dir, l.workerID, sessNum),
 		}
-		rec.Log = filepath.Join(dir, logName)
+		activeName := "active-session.json"
+		if l.workerID > 0 {
+			activeName = fmt.Sprintf("active-session-w%d.json", l.workerID)
+		}
+		activePath := filepath.Join(dir, activeName)
+		if ab, merr := json.Marshal(rec); merr == nil {
+			_ = os.WriteFile(activePath, append(ab, '\n'), 0o644)
+		}
 		fmt.Fprintf(os.Stderr, "session %d: %s, log %s\n", rec.Session, l.agent, rec.Log)
+		before := st.Budget.Progress()
 		runErr := l.sessionWithExtraEnv(ctx, command, limit, &rec, proxyEnv)
+		_ = os.Remove(activePath)
+		writeJournal := func(r sessionRecord) error {
+			if l.journalMu != nil {
+				l.journalMu.Lock()
+				defer l.journalMu.Unlock()
+			}
+			return appendJSONLine(journal, r)
+		}
 		if ctx.Err() != nil {
+			rec.Status = "canceled"
+			if stAfter, serr := l.status(context.WithoutCancel(ctx)); serr == nil {
+				rec.Submissions = max(0, int(stAfter.Budget.Progress()-before))
+			}
+			_ = writeJournal(rec)
 			return ctx.Err()
 		}
-		before := st.Budget.Progress()
 		if st, err = l.status(ctx); err != nil {
+			rec.Status = "status_error"
+			_ = writeJournal(rec)
 			return err
 		}
 		rec.Submissions = int(st.Budget.Progress() - before)
-		if l.journalMu != nil {
-			l.journalMu.Lock()
+		if runErr != nil {
+			rec.Status = "failed"
+		} else {
+			rec.Status = "completed"
 		}
-		jerr := appendJSONLine(journal, rec)
-		if l.journalMu != nil {
-			l.journalMu.Unlock()
-		}
-		if jerr != nil {
+		if jerr := writeJournal(rec); jerr != nil {
 			return jerr
 		}
 		fmt.Fprintf(os.Stderr, "session %d ended after %.0f s: exit %d, %d submissions\n", rec.Session, rec.Seconds, rec.ExitCode, rec.Submissions)
@@ -725,12 +745,67 @@ func (l *agentLauncher) sessionEnv() []string {
 	return env
 }
 
+func nextSessionIndex(dir, journal string) int {
+	maxIdx := 0
+	if raw, err := os.ReadFile(journal); err == nil {
+		for _, line := range bytes.Split(raw, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			var r struct {
+				Session int `json:"session"`
+			}
+			if json.Unmarshal(line, &r) == nil && r.Session > maxIdx {
+				maxIdx = r.Session
+			}
+		}
+	}
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, ent := range ents {
+			name := ent.Name()
+			if !strings.HasSuffix(name, ".log") {
+				continue
+			}
+			stem := strings.TrimSuffix(name, ".log")
+			if strings.HasPrefix(stem, "w") {
+				if dash := strings.IndexByte(stem, '-'); dash > 0 {
+					stem = stem[dash+1:]
+				}
+			}
+			if dash := strings.IndexByte(stem, '-'); dash > 0 {
+				stem = stem[:dash]
+			}
+			if n, err := strconv.Atoi(stem); err == nil && n > maxIdx {
+				maxIdx = n
+			}
+		}
+	}
+	return maxIdx + 1
+}
+
+func uniqueSessionLogPath(dir string, sessionNum int) string {
+	return uniqueWorkerSessionLogPath(dir, 0, sessionNum)
+}
+
+func uniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
+	prefix := fmt.Sprintf("%03d", sessionNum)
+	if workerID > 0 {
+		prefix = fmt.Sprintf("w%d-%03d", workerID, sessionNum)
+	}
+	cand := filepath.Join(dir, prefix+".log")
+	if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+		return cand
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%d.log", prefix, time.Now().UTC().Unix()))
+}
+
 func (l *agentLauncher) session(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord) error {
 	return l.sessionWithExtraEnv(ctx, command, limit, rec, nil)
 }
 
 func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord, extraEnv []string) error {
-	log, err := os.Create(rec.Log)
+	log, err := os.OpenFile(rec.Log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -744,16 +819,28 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		GuardOrphans:   true, Tee: log,
 	})
 	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, reportedUsage(res.Stdout)
-	if hasMalformedToolJSONEvent(res.Stdout) && l.service != nil && l.campaign != "" {
+	malformed := hasMalformedToolJSONEvent(res.Stdout) || hasMalformedToolJSONEvent(res.Stderr)
+	if !malformed && l.service != nil && l.campaign != "" {
+		gwAuditPath := filepath.Join(l.service.Root, l.campaign, "sessions", "gateway_audit.jsonl")
+		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil {
+			for _, gev := range evs {
+				if gev.ErrorKind == "malformed_tool_json" {
+					malformed = true
+					break
+				}
+			}
+		}
+	}
+	if malformed && l.service != nil && l.campaign != "" {
 		if db, derr := store.Open(filepath.Join(l.service.Root, "campaigns.db")); derr == nil {
-			_, _, _ = db.RecordFriction(ctx, store.Friction{
+			_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
 				CampaignID: l.campaign,
 				Source:     store.FrictionEngine,
 				Kind:       "tool-error",
 				PatternKey: "gateway.malformed_tool_json",
-				Signature:  "gateway:malformed_tool_json",
+				Signature:  fmt.Sprintf("gateway:malformed_tool_json:session-%03d", rec.Session),
 				Tool:       "agent_launcher",
-				Text:       "Gateway rejected malformed JSON in tool call arguments during agent session.",
+				Text:       fmt.Sprintf("Gateway rejected malformed JSON in tool call arguments during agent session %d.", rec.Session),
 				Evidence:   rec.Log,
 			})
 			_ = db.Close()

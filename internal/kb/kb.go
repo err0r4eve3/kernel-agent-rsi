@@ -65,16 +65,18 @@ type SearchHit struct {
 
 // SearchOptions controls BM25 ranking, strict arch/wave/signal global veto rules, Q1/Q2 stage ranking, and snippet size.
 type SearchOptions struct {
-	Limit           int
-	MaxSnippetRunes int
-	ExcludeBackends []string
-	PreferBackends  []string
-	RequireArch     string   // strict arch boundary (e.g. "gfx1100", "maca", "sm_90")
-	RequireWaveMode string   // optional "wave32" | "wave64" | "warp128" (auto-inferred from RequireArch when omitted)
-	CardTypes       []string // optional filter e.g. ["technique-card", "anti-strategy"]
-	Stage           string   // optional "draft" (Q1 feasibility) | "refine" (Q2 latency/bottleneck)
-	ActiveSignals   []string // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
-	DominantBound   string   // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")
+	Limit              int
+	MaxSnippetRunes    int
+	ExcludeBackends    []string
+	PreferBackends     []string
+	RequireArch        string             // strict arch boundary (e.g. "gfx1100", "maca", "sm_90")
+	RequireWaveMode    string             // optional "wave32" | "wave64" | "warp128" (auto-inferred from RequireArch when omitted)
+	CardTypes          []string           // optional filter e.g. ["technique-card", "anti-strategy"]
+	Stage              string             // optional "draft" (Q1 feasibility) | "refine" (Q2 latency/bottleneck)
+	ActiveSignals      []string           // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
+	DominantBound      string             // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")
+	ExcludeCardIDs     map[string]bool    // card IDs evicted by online ratchet_evicted.json / ratchet_pool.json
+	RatchetMultipliers map[string]float64 // empirical score multipliers loaded from ratchet_pool.json
 }
 
 const (
@@ -665,7 +667,7 @@ func normalizeArchToken(s string) string {
 			return p
 		case strings.HasPrefix(p, "sm") && len(p) >= 4 && p[2] >= '0' && p[2] <= '9':
 			return p
-		case strings.HasPrefix(p, "mxc"), p == "c500", p == "c550", p == "c600":
+		case strings.HasPrefix(p, "mxc"), strings.HasPrefix(p, "xcore"), p == "c500", p == "c550", p == "c600":
 			return p
 		}
 	}
@@ -678,19 +680,25 @@ func normalizeArchToken(s string) string {
 	return t
 }
 
+func isMacaArchToken(tok string) bool {
+	return tok == "maca" || tok == "metax" || tok == "c500" || tok == "c550" || tok == "c600" ||
+		strings.HasPrefix(tok, "mxc") || strings.HasPrefix(tok, "xcore")
+}
+
 func archFamilyContains(family, cardArch string) bool {
+	nf := normalizeArchToken(family)
 	ca := normalizeArchToken(cardArch)
-	switch normalizeArchToken(family) {
-	case "rocm", "hip", "amd":
+	switch {
+	case nf == "rocm" || nf == "hip" || nf == "amd":
 		return strings.HasPrefix(ca, "gfx") || ca == "rocm" || ca == "rdna3" || ca == "rdna4" || ca == "cdna2" || ca == "cdna3"
-	case "rdna3":
+	case nf == "rdna3":
 		return strings.HasPrefix(ca, "gfx11") || ca == "rdna3"
-	case "cdna3":
+	case nf == "cdna3":
 		return strings.HasPrefix(ca, "gfx94") || ca == "cdna3"
-	case "cuda", "nvidia":
+	case nf == "cuda" || nf == "nvidia":
 		return strings.HasPrefix(ca, "sm") && len(ca) >= 4 && ca[2] >= '0' && ca[2] <= '9'
-	case "maca", "metax":
-		return ca == "maca" || ca == "c500" || ca == "c550" || ca == "c600" || strings.HasPrefix(ca, "mxc")
+	case isMacaArchToken(nf):
+		return isMacaArchToken(ca)
 	default:
 		return false
 	}
@@ -888,6 +896,9 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 
 	var hits []SearchHit
 	for i, c := range s.Cards {
+		if len(opts.ExcludeCardIDs) > 0 && (opts.ExcludeCardIDs[c.ID] || opts.ExcludeCardIDs["kb:"+c.ID]) {
+			continue
+		}
 		// Strict arch, wave_mode, and signal-gated cost veto isolation.
 		archAllowed, archExact := cardMatchesArch(c, opts.RequireArch)
 		if !archAllowed {
@@ -983,6 +994,13 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 				score *= math.Pow(0.65, float64(c.Harmful-c.Helpful))
 				if c.Harmful >= 3 && c.Helpful == 0 {
 					score *= 0.25
+				}
+			}
+			if len(opts.RatchetMultipliers) > 0 {
+				if mult, ok := opts.RatchetMultipliers[c.ID]; ok && mult > 0 {
+					score *= mult
+				} else if mult, ok := opts.RatchetMultipliers["kb:"+c.ID]; ok && mult > 0 {
+					score *= mult
 				}
 			}
 			snip := extractRelevantSnippet(c.Content, qtoks, maxRunes)
@@ -1132,6 +1150,82 @@ func FormatIndexLine(h SearchHit) string {
 		return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) WHEN: %s — %s%s", h.ID, typ, arch, h.Helpful, h.Harmful, when, summary, vetoSuffix)
 	}
 	return fmt.Sprintf("- [%s] (%s|%s|+%d/-%d) %s%s", h.ID, typ, arch, h.Helpful, h.Harmful, summary, vetoSuffix)
+}
+
+// FormatBoundedIndexLine renders FormatIndexLine capped to maxBytes while preserving any [VETO: ...] warning.
+func FormatBoundedIndexLine(h SearchHit, maxBytes int) string {
+	line := FormatIndexLine(h)
+	if maxBytes <= 0 || len(line) <= maxBytes {
+		return line
+	}
+	veto := ""
+	if strings.TrimSpace(h.CostVeto) != "" {
+		veto = " [VETO: " + compactSnippet(h.CostVeto, 64) + "]"
+	}
+	if veto != "" && maxBytes > len(veto)+16 {
+		headBudget := maxBytes - len(veto) - 3
+		return line[:headBudget] + "..." + veto
+	}
+	if maxBytes > 3 {
+		return line[:maxBytes-3] + "..."
+	}
+	return line[:maxBytes]
+}
+
+// LoadRatchetFilter reads <rsiDir>/ratchet_pool.json and <rsiDir>/ratchet_evicted.json,
+// returning evicted KB card IDs and empirical score multipliers for active items.
+func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[string]float64) {
+	if strings.TrimSpace(rsiDir) == "" {
+		return nil, nil
+	}
+	type item struct {
+		ID     string `json:"id"`
+		Trials int    `json:"trials"`
+		Passes int    `json:"passes"`
+	}
+	normID := func(id string) string {
+		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "kb:"))
+	}
+	if b, err := os.ReadFile(filepath.Join(rsiDir, "ratchet_evicted.json")); err == nil {
+		var ev []item
+		if json.Unmarshal(b, &ev) == nil && len(ev) > 0 {
+			evicted = make(map[string]bool, len(ev))
+			for _, it := range ev {
+				if cid := normID(it.ID); cid != "" {
+					evicted[cid] = true
+				}
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(rsiDir, "ratchet_pool.json")); err == nil {
+		var pool []item
+		if json.Unmarshal(b, &pool) == nil && len(pool) > 0 {
+			multipliers = make(map[string]float64, len(pool))
+			for _, it := range pool {
+				cid := normID(it.ID)
+				if cid == "" || it.Trials <= 0 {
+					continue
+				}
+				// Empirical contribution in [-1, 1]: 2*(passes/trials) - 1.
+				contrib := 2.0*(float64(it.Passes)/float64(it.Trials)) - 1.0
+				if it.Trials >= 3 && contrib <= -0.5 {
+					if evicted == nil {
+						evicted = make(map[string]bool)
+					}
+					evicted[cid] = true
+					continue
+				}
+				mult := 1.0 + 0.25*contrib
+				if mult < 0.40 {
+					mult = 0.40
+				} else if mult > 1.30 {
+					mult = 1.30
+				}
+				multipliers[cid] = mult
+			}
+		}
+	}
+	return evicted, multipliers
 }
 
 // FormatIndexCatalog renders a strictly byte-bounded single-line index catalog of hits.

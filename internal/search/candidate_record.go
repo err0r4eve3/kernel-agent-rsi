@@ -79,6 +79,12 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 			}
 		}
 	}
+	if candRegs == 0 && c.rep.NRegs != nil && *c.rep.NRegs > 0 {
+		candRegs = *c.rep.NRegs
+	}
+	if candSmem == 0 && c.rep.SharedBytes != nil && *c.rep.SharedBytes > 0 {
+		candSmem = int(*c.rep.SharedBytes)
+	}
 	candRec := Candidate{
 		ID:              c.id,
 		ParentID:        c.snap.parentID,
@@ -221,7 +227,7 @@ func (r *optimizeRun) storeNodeLocked(ctx context.Context, cand Candidate, codeL
 	if r.cfg.Store == nil {
 		return
 	}
-	_ = r.cfg.Store.UpsertSearchNode(ctx, store.SearchNodeRecord{
+	if err := r.cfg.Store.UpsertSearchNode(context.WithoutCancel(ctx), store.SearchNodeRecord{
 		CampaignID: r.campaignID,
 		NodeID:     cand.ID,
 		ParentID:   cand.ParentID,
@@ -232,7 +238,16 @@ func (r *optimizeRun) storeNodeLocked(ctx context.Context, cand Candidate, codeL
 		CodeLen:    codeLen,
 		SpeedupPct: cand.SpeedupPct,
 		Valid:      cand.Valid,
-	})
+	}); err != nil {
+		_, _, _ = r.cfg.Store.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+			CampaignID: r.campaignID,
+			Source:     store.FrictionEngine,
+			Kind:       "tool-failure",
+			Signature:  "store:upsert_search_node_failed",
+			Tool:       "search_nodes",
+			Text:       fmt.Sprintf("failed to persist search node %s: %v", cand.ID, err),
+		})
+	}
 }
 
 // libEffPct compares the candidate with the vendor library baseline over the shared cases.

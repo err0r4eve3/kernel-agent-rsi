@@ -15,12 +15,14 @@ import (
 
 // LivenessConfig configures a local or remote SSH job liveness probe.
 type LivenessConfig struct {
-	ID        string        `json:"id,omitempty"`
-	Transport string        `json:"transport"` // local | ssh
-	LocalDir  string        `json:"local_dir,omitempty"`
-	SSHHost   string        `json:"ssh_host,omitempty"`
-	RemoteDir string        `json:"remote_dir,omitempty"`
-	Timeout   time.Duration `json:"timeout,omitempty"`
+	ID            string        `json:"id,omitempty"`
+	Transport     string        `json:"transport"` // local | ssh
+	LocalDir      string        `json:"local_dir,omitempty"`
+	SSHHost       string        `json:"ssh_host,omitempty"`
+	RemoteDir     string        `json:"remote_dir,omitempty"`
+	Timeout       time.Duration `json:"timeout,omitempty"`
+	HeartbeatPath string        `json:"heartbeat_path,omitempty"`
+	HeartbeatTTL  time.Duration `json:"heartbeat_ttl,omitempty"`
 }
 
 // LivenessStatus represents the parsed job state.
@@ -43,6 +45,36 @@ func (p LivenessProbe) ID() string {
 }
 
 func (p LivenessProbe) Kind() Kind { return KindLiveness }
+
+func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
+	if p.Config.HeartbeatPath != "" && p.Config.HeartbeatTTL > 0 {
+		if fi, err := os.Stat(p.Config.HeartbeatPath); err == nil {
+			if time.Since(fi.ModTime()) > p.Config.HeartbeatTTL {
+				return true
+			}
+		}
+	}
+	// Guard against post-reboot PID reuse: when job.pid holds an ExpectedCmd token in job.cmd
+	// and `ps -p <pid> -o command=` clearly belongs to an unrelated non-shell/non-karsi process, treat as dead.
+	if p.Config.LocalDir != "" && pid > 0 {
+		if expBytes, err := os.ReadFile(filepath.Join(p.Config.LocalDir, "job.cmd")); err == nil {
+			exp := strings.TrimSpace(string(expBytes))
+			if exp != "" {
+				res, perr := proc.RunIsolated(ctx, proc.RunOptions{
+					Command: []string{"ps", "-p", strconv.Itoa(pid), "-o", "command="},
+					Timeout: 2 * time.Second,
+				})
+				if perr == nil {
+					cmdline := strings.TrimSpace(string(res.Stdout))
+					if cmdline != "" && !strings.Contains(cmdline, "/sh") && !strings.Contains(cmdline, "sh ") && !strings.Contains(cmdline, exp) && !strings.Contains(cmdline, "kernel-agent-rsi") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -75,7 +107,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 		}
 		if b, err := os.ReadFile(filepath.Join(abs, "job.pid")); err == nil {
 			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-			if pidAlive(pid) {
+			if pidAlive(pid) && !p.heartbeatExpired(ctx, pid) {
 				return LivenessStatus{State: "RUNNING", PID: pid}, nil
 			}
 			return LivenessStatus{State: "EXITED_WITHOUT_CODE", PID: pid}, nil

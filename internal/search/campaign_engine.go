@@ -284,6 +284,10 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 }
 
 func (r *optimizeRun) judgeSubmission(ctx context.Context, s store.Submission, path string) (store.SubmissionOutcome, error) {
+	r.activeSubID = s.ID
+	if r.probeReg != nil && r.campaignID != "" {
+		r.probeReg.WithCampaign(r.campaignID, s.ID)
+	}
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return store.SubmissionOutcome{}, err
@@ -608,7 +612,10 @@ func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) e
 		if r.sched == nil {
 			return execLocked(ctx)
 		}
+		r.gpuJobSeq++
+		jobID := fmt.Sprintf("%s-gpu-%d", nonEmpty(r.activeSubID, nonEmpty(r.campaignID, "opt")), r.gpuJobSeq)
 		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
+			ID:         jobID,
 			CampaignID: r.campaignID,
 			Kind:       scheduler.ResourceGPU,
 			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
@@ -651,6 +658,17 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 			if err := writeVerified(kept, b, c.SourceHash); err != nil {
 				return store.SubmissionOutcome{}, err
 			}
+			if r.cfg.Store != nil && r.campaignID != "" {
+				settleCtx := context.WithoutCancel(ctx)
+				_ = r.cfg.Store.PutCampaignSource(settleCtx, store.CampaignSource{
+					CampaignID: r.campaignID, SHA256: c.SourceHash, Ext: filepath.Ext(c.SourcePath),
+					Role: "confirm_pruned", Content: string(b),
+				})
+				_ = r.cfg.Store.SetSubmissionPrunedSource(settleCtx, t.PrunedFrom, c.SourceHash)
+				if absKept, aerr := filepath.Abs(kept); aerr == nil {
+					_, _ = r.cfg.Store.RecordSealedManifest(settleCtx, r.campaignID, "/", []string{strings.TrimPrefix(filepath.Clean(absKept), "/")})
+				}
+			}
 			t.SourceSHA, c.SourcePath = c.SourceHash, kept
 		}
 		out.Retested = append(out.Retested, t)
@@ -661,4 +679,79 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 		out.PrunedFrom = prunedFrom(best.ID)
 	}
 	return outcomeJSON(store.SubmissionDone, false, start, out)
+}
+
+// loadLedgerSanitizedArchive loads state.json and filters/augments it against the authoritative SQLite ledger
+// so unaccepted nodes, confirm-demoted candidates, and confirmed pruned variants are always consistent.
+func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive, error) {
+	if o == nil {
+		return nil, errors.New("nil campaign")
+	}
+	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if arch == nil || o.DB == nil {
+		return arch, nil
+	}
+	done, err := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone)
+	if err != nil {
+		return arch, nil
+	}
+	vouched := make(map[string]bool, len(done))
+	retests := make(map[string]RetestedCandidate)
+	for _, s := range done {
+		vouched[s.ID] = true
+		if s.Purpose != store.PurposeConfirm {
+			continue
+		}
+		var out ConfirmOutcome
+		if json.Unmarshal([]byte(s.ResultJSON), &out) != nil {
+			continue
+		}
+		for _, t := range out.Retested {
+			retests[t.ID] = t
+		}
+		for _, t := range out.Retested {
+			if _, own := retests[t.PrunedFrom]; t.PrunedFrom != "" && t.Confirmed && !own {
+				retests[t.PrunedFrom] = RetestedCandidate{ID: t.PrunedFrom, Reason: "replaced by its pruned variant " + t.ID}
+			}
+		}
+	}
+	for _, t := range retests {
+		if t.PrunedFrom == "" || !t.Confirmed || !vouched[t.PrunedFrom] {
+			continue
+		}
+		orig := arch.byID[t.PrunedFrom]
+		if orig != nil && arch.byID[t.ID] == nil {
+			v := *orig
+			v.ID, v.SourceHash, v.Valid, v.EpisodeID, v.StaleSource = t.ID, t.SourceSHA, true, "", ""
+			v.SourcePath = o.SourcePath(t.SourceSHA, filepath.Ext(orig.SourcePath))
+			if _, serr := os.Stat(v.SourcePath); serr == nil {
+				arch.All = append(arch.All, &v)
+				arch.byID[v.ID] = &v
+				vouched[t.ID] = true
+			}
+		}
+	}
+	for _, c := range arch.All {
+		if c.ID != "root" && !vouched[c.ID] {
+			c.StaleSource = "the ledger has no accepted result for it"
+			c.Valid, c.Staged, c.Confirmed, c.CaseVerdicts = false, false, nil, nil
+			continue
+		}
+		if t, ok := retests[c.ID]; ok {
+			c.Confirmed, c.ConfirmGainPct, c.ConfirmReason = &t.Confirmed, &t.GainPct, t.Reason
+			if t.Confirmed && !c.Valid {
+				c.Verdict, c.SpeedupPct = "GAIN", t.GainPct
+			}
+			c.Valid = t.Confirmed
+		}
+	}
+	arch.rebuildDerived()
+	arch.RebuildPerCaseBest()
+	return arch, nil
 }

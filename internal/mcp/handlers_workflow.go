@@ -273,15 +273,17 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	excl := append(slices.Clone(scope.ExcludeBackends), args.ExcludeBackends...)
 	sigs := append(slices.Clone(scope.ActiveSignals), args.ActiveSignals...)
 	hits := st.SearchWithOptions(args.Query, kb.SearchOptions{
-		Limit:           limit,
-		MaxSnippetRunes: maxRunes,
-		ExcludeBackends: excl,
-		PreferBackends:  pref,
-		RequireArch:     arch,
-		RequireWaveMode: wave,
-		Stage:           stage,
-		DominantBound:   domBound,
-		ActiveSignals:   sigs,
+		Limit:              limit,
+		MaxSnippetRunes:    maxRunes,
+		ExcludeBackends:    excl,
+		PreferBackends:     pref,
+		RequireArch:        arch,
+		RequireWaveMode:    wave,
+		Stage:              stage,
+		DominantBound:      domBound,
+		ActiveSignals:      sigs,
+		ExcludeCardIDs:     scope.ExcludeCardIDs,
+		RatchetMultipliers: scope.RatchetMultipliers,
 	})
 	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
 }

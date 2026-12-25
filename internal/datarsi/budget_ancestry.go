@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -136,6 +137,7 @@ type rawUsage struct {
 	PromptTokens        int `json:"prompt_tokens"`
 	CacheCreationTokens int `json:"cache_creation_input_tokens"`
 	CacheReadTokens     int `json:"cache_read_input_tokens"`
+	CachedInputTokens   int `json:"cached_input_tokens"`
 	CachedTokens        int `json:"cached_tokens"`
 	OutputTokens        int `json:"output_tokens"`
 	CompletionTokens    int `json:"completion_tokens"`
@@ -146,8 +148,8 @@ type rawUsage struct {
 
 func (u rawUsage) hasAny() bool {
 	return u.InputTokens > 0 || u.PromptTokens > 0 || u.CacheCreationTokens > 0 ||
-		u.CacheReadTokens > 0 || u.CachedTokens > 0 || u.OutputTokens > 0 ||
-		u.CompletionTokens > 0 || u.PromptDetails.CachedTokens > 0
+		u.CacheReadTokens > 0 || u.CachedInputTokens > 0 || u.CachedTokens > 0 ||
+		u.OutputTokens > 0 || u.CompletionTokens > 0 || u.PromptDetails.CachedTokens > 0
 }
 
 func (u rawUsage) addInto(dst *SessionTokenLedger) {
@@ -157,11 +159,14 @@ func (u rawUsage) addInto(dst *SessionTokenLedger) {
 	}
 	cacheRead := u.CacheReadTokens
 	if cacheRead == 0 {
-		cacheRead = max(u.CachedTokens, u.PromptDetails.CachedTokens)
+		cacheRead = max(u.CachedInputTokens, max(u.CachedTokens, u.PromptDetails.CachedTokens))
 	}
-	// OpenAI-style prompt_tokens includes cached_tokens; Claude input_tokens is uncached.
+	// Codex turn.completed embeds cached_input_tokens inside input_tokens;
+	// OpenAI-style prompt_tokens includes cached_tokens; Claude input_tokens is already uncached.
 	uncached := in
-	if u.InputTokens == 0 && u.PromptTokens > 0 && cacheRead > 0 && u.PromptTokens >= cacheRead {
+	if u.CachedInputTokens > 0 && u.InputTokens >= u.CachedInputTokens {
+		uncached = u.InputTokens - u.CachedInputTokens
+	} else if u.InputTokens == 0 && u.PromptTokens > 0 && cacheRead > 0 && u.PromptTokens >= cacheRead {
 		uncached = u.PromptTokens - cacheRead
 	}
 	out := u.OutputTokens
@@ -172,6 +177,27 @@ func (u rawUsage) addInto(dst *SessionTokenLedger) {
 	dst.CacheCreationTokens += u.CacheCreationTokens
 	dst.CacheReadTokens += cacheRead
 	dst.OutputTokens += out
+}
+
+// ParseUsageJSON parses a single JSON usage object (Claude, Codex, or OpenAI format) into a SessionTokenLedger.
+func ParseUsageJSON(raw json.RawMessage) SessionTokenLedger {
+	var out SessionTokenLedger
+	if len(raw) == 0 {
+		return out
+	}
+	var u rawUsage
+	if json.Unmarshal(raw, &u) == nil && u.hasAny() {
+		u.addInto(&out)
+		out.APICalls = 1
+	}
+	return out
+}
+
+// ParseSessionLogUsage parses all JSONL events in a Claude Code or Codex session log into a SessionTokenLedger.
+func ParseSessionLogUsage(path string) (SessionTokenLedger, bool) {
+	var out SessionTokenLedger
+	ok := parseSessionLogUsage(path, &out)
+	return out, ok
 }
 
 func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
@@ -231,43 +257,74 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 	}
 	sessDir := filepath.Join(campaignDir, "sessions")
 	raw, err := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl"))
-	if err != nil {
-		return nil
-	}
 	ledger := &SessionTokenLedger{}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var rec struct {
+	seenLogs := make(map[string]bool)
+	if err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(raw))
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		byLog := make(map[string]struct {
 			Log   string          `json:"log"`
 			Usage json.RawMessage `json:"usage"`
+		})
+		var logOrder []string
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var rec struct {
+				Log   string          `json:"log"`
+				Usage json.RawMessage `json:"usage"`
+			}
+			if json.Unmarshal(line, &rec) != nil {
+				continue
+			}
+			key := filepath.Base(rec.Log)
+			if key == "" || key == "." {
+				key = fmt.Sprintf("__anon_%d", len(logOrder))
+			}
+			if _, exists := byLog[key]; !exists {
+				logOrder = append(logOrder, key)
+			}
+			byLog[key] = rec
 		}
-		if json.Unmarshal(line, &rec) != nil {
-			continue
-		}
-		ledger.Sessions++
-		usedLog := false
-		if rec.Log != "" {
-			lp := rec.Log
-			if !filepath.IsAbs(lp) {
-				lp = filepath.Join(sessDir, filepath.Base(lp))
-			} else if _, serr := os.Stat(lp); serr != nil {
-				alt := filepath.Join(sessDir, filepath.Base(lp))
-				if _, aerr := os.Stat(alt); aerr == nil {
-					lp = alt
+		for _, key := range logOrder {
+			rec := byLog[key]
+			ledger.Sessions++
+			usedLog := false
+			if rec.Log != "" {
+				base := filepath.Base(rec.Log)
+				seenLogs[base] = true
+				lp := rec.Log
+				if !filepath.IsAbs(lp) {
+					lp = filepath.Join(sessDir, base)
+				} else if _, serr := os.Stat(lp); serr != nil {
+					alt := filepath.Join(sessDir, base)
+					if _, aerr := os.Stat(alt); aerr == nil {
+						lp = alt
+					}
+				}
+				usedLog = parseSessionLogUsage(lp, ledger)
+			}
+			if !usedLog && len(rec.Usage) > 0 {
+				var u rawUsage
+				if json.Unmarshal(rec.Usage, &u) == nil && u.hasAny() {
+					u.addInto(ledger)
+					ledger.APICalls++
 				}
 			}
-			usedLog = parseSessionLogUsage(lp, ledger)
 		}
-		if !usedLog && len(rec.Usage) > 0 {
-			var u rawUsage
-			if json.Unmarshal(rec.Usage, &u) == nil && u.hasAny() {
-				u.addInto(ledger)
-				ledger.APICalls++
+	}
+	// Recover orphan session logs written before an abrupt SIGKILL/cancel could update sessions.jsonl.
+	if ents, derr := os.ReadDir(sessDir); derr == nil {
+		for _, ent := range ents {
+			name := ent.Name()
+			if ent.IsDir() || !strings.HasSuffix(name, ".log") || seenLogs[name] {
+				continue
+			}
+			if parseSessionLogUsage(filepath.Join(sessDir, name), ledger) {
+				ledger.Sessions++
+				seenLogs[name] = true
 			}
 		}
 	}

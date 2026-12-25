@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,10 @@ type CampaignSweepReply struct {
 // synthesis without making any outbound LLM request. Every candidate and synthesized router is
 // validated against T0 lint and full-shape correctness + corner probes.
 func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) (any, error) {
+	return s.sweepWithOpts(ctx, a, false)
+}
+
+func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSweepArgs, internalPreFinish bool) (any, error) {
 	o, closeDB, err := s.open(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
@@ -88,6 +93,14 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	}
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
+	}
+	if !internalPreFinish {
+		if preBudget, berr := o.budget(ctx); berr == nil {
+			if (preBudget.MaxGPUSeconds != nil && preBudget.GPUSecondsUsed >= *preBudget.MaxGPUSeconds) ||
+				(preBudget.MaxWallSeconds != nil && preBudget.WallSecondsUsed >= *preBudget.MaxWallSeconds) {
+				return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
+			}
+		}
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(a.Mode))
@@ -359,7 +372,7 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 			if len(paramGrid) > 0 && r.checkTuneParams(TuneSpace{Params: paramGrid}) == "" {
 				combos := expandSweepAssignments(baseSrc, paramGrid, maxTrials)
-				anchors := selectAnchorCases(cases, nil)
+				anchors := selectAnchorCasesWithSmoke(cases, nil, o.Dir)
 				if len(anchors) > 0 && len(combos) > 2 {
 					type anchorHit struct {
 						tid     string
@@ -637,13 +650,51 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 	if reply.TimedOutPartial {
 		partialPrefix = "Sweep reached wait_seconds budget and returned best verified partial result. "
 	}
+	// Persist all verified specialist components and the winning draft into content-addressed campaign_sources
+	// so synthesized routers never reference ephemeral sweeps/knobXX files missing from the audit ledger.
+	specialistSHA := make(map[string]string, len(specialists))
+	for _, sp := range specialists {
+		if sp.Source == "" {
+			continue
+		}
+		tmpSp := filepath.Join(sweepsDir, fmt.Sprintf("persist-%s-%s%s", campaignSlug(sp.ID), hashContent(sp.Source)[:10], r.ext))
+		if os.WriteFile(tmpSp, []byte(sp.Source), 0o644) == nil {
+			if sha, ext, perr := o.StoreSourceRole(ctx, tmpSp, "sweep_specialist"); perr == nil {
+				specialistSHA[sp.ID] = sha
+				_ = o.SealFiles(ctx, o.SourcePath(sha, ext))
+			}
+			_ = os.Remove(tmpSp)
+		}
+	}
+	if bestPath != "" {
+		if sha, ext, perr := o.StoreSourceRole(ctx, bestPath, "sweep_winner"); perr == nil {
+			_ = o.SealFiles(ctx, o.SourcePath(sha, ext))
+		}
+	}
+
 	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup >= 1.015)
 	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
 		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
+		var cParents []store.ConstituentParent
+		var evRefs []string
 		if reply.Synthesized {
 			fam = "bucket_router_synthesis"
 			hyp = fmt.Sprintf("Zero-LLM Python per-bucket static router over %v (%.3fx geomean)", reply.SelectedVariants, bestGeo)
+			casesByVar := make(map[string][]int)
+			for cid, vid := range reply.RoutingTable {
+				casesByVar[vid] = append(casesByVar[vid], cid)
+			}
+			for _, vid := range reply.SelectedVariants {
+				cs := casesByVar[vid]
+				slices.Sort(cs)
+				cParents = append(cParents, store.ConstituentParent{
+					ParentID:     vid,
+					SourceSHA256: specialistSHA[vid],
+					Cases:        cs,
+				})
+				evRefs = append(evRefs, "synth_parent:"+vid)
+			}
 		}
 		var waitPtr *int
 		if a.WaitSeconds != nil && *a.WaitSeconds > 0 {
@@ -653,15 +704,23 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 			}
 			waitPtr = &scoreWaitSec
 		}
+		internalOpts := submitInternalOpts{
+			constituentParents: cParents,
+		}
+		if internalPreFinish && reply.Synthesized {
+			internalOpts.quotaExempt = true
+			internalOpts.exemptReason = "pre_finish_synth"
+		}
 		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
-			Campaign:    o.ID,
-			Path:        bestPath,
-			Parent:      parentID,
-			Purpose:     campaign.PurposeScore,
-			Family:      fam,
-			Hypothesis:  hyp,
-			WaitSeconds: waitPtr,
-		}, reply.Synthesized)
+			Campaign:     o.ID,
+			Path:         bestPath,
+			Parent:       parentID,
+			Purpose:      campaign.PurposeScore,
+			Family:       fam,
+			Hypothesis:   hyp,
+			EvidenceRefs: evRefs,
+			WaitSeconds:  waitPtr,
+		}, internalOpts)
 		if serr != nil {
 			return nil, serr
 		}

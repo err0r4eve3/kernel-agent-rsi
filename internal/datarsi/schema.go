@@ -22,6 +22,9 @@ const datarsiSchemaSQL = `
 CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     episode_id TEXT PRIMARY KEY,
     campaign_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL DEFAULT '',
     chain_id TEXT NOT NULL,
     turn_index INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT NOT NULL DEFAULT '',
@@ -38,6 +41,11 @@ CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     discounted_sol_return REAL NOT NULL DEFAULT 0.0,
     compile_recovered INTEGER NOT NULL DEFAULT 0 CHECK (compile_recovered IN (0, 1)),
     is_anti_hack_negative INTEGER NOT NULL DEFAULT 0 CHECK (is_anti_hack_negative IN (0, 1)),
+    mask_sample INTEGER NOT NULL DEFAULT 0 CHECK (mask_sample IN (0, 1)),
+    mask_reason TEXT NOT NULL DEFAULT '',
+    process_credit REAL NOT NULL DEFAULT 0.0,
+    checklist_gain REAL NOT NULL DEFAULT 0.0,
+    semantic_regression INTEGER NOT NULL DEFAULT 0 CHECK (semantic_regression IN (0, 1)),
     template_hash TEXT NOT NULL DEFAULT '',
     difficulty_bucket TEXT NOT NULL DEFAULT 'medium',
     fail_class TEXT NOT NULL DEFAULT '',
@@ -100,8 +108,14 @@ func EnsureSchema(ctx context.Context, db *store.DB) error {
 		return fmt.Errorf("datarsi.EnsureSchema: %w", err)
 	}
 	for _, ddl := range []string{
+		`ALTER TABLE datarsi_trajectories ADD COLUMN submission_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN source_sha256 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE datarsi_trajectories ADD COLUMN mask_sample INTEGER NOT NULL DEFAULT 0 CHECK (mask_sample IN (0, 1))`,
 		`ALTER TABLE datarsi_trajectories ADD COLUMN mask_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN process_credit REAL NOT NULL DEFAULT 0.0`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN checklist_gain REAL NOT NULL DEFAULT 0.0`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN semantic_regression INTEGER NOT NULL DEFAULT 0 CHECK (semantic_regression IN (0, 1))`,
 	} {
 		if _, err := db.Raw().ExecContext(ctx, ddl); err != nil && !isDuplicateColumnErr(err) {
 			return fmt.Errorf("datarsi.EnsureSchema migrate: %w", err)
@@ -148,6 +162,9 @@ func containsFold(s, sub string) bool {
 type Trajectory struct {
 	EpisodeID           string   `json:"episode_id"`
 	CampaignID          string   `json:"campaign_id"`
+	SubmissionID        string   `json:"submission_id,omitempty"`
+	NodeID              string   `json:"node_id,omitempty"`
+	SourceSHA256        string   `json:"source_sha256,omitempty"`
 	ChainID             string   `json:"chain_id"`
 	TurnIndex           int      `json:"turn_index"`
 	ParentID            string   `json:"parent_id,omitempty"`
@@ -166,6 +183,9 @@ type Trajectory struct {
 	IsAntiHackNegative  bool     `json:"is_anti_hack_negative"`
 	MaskSample          bool     `json:"mask_sample,omitempty"`
 	MaskReason          string   `json:"mask_reason,omitempty"`
+	ProcessCredit       float64  `json:"process_credit,omitempty"`
+	ChecklistGain       float64  `json:"checklist_gain,omitempty"`
+	SemanticRegression  bool     `json:"semantic_regression,omitempty"`
 	TemplateHash        string   `json:"template_hash"`
 	DifficultyBucket    string   `json:"difficulty_bucket"`
 	FailClass           string   `json:"fail_class,omitempty"`

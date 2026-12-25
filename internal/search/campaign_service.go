@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -390,23 +391,55 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	cfg.ArchSpec = spec.Optimize.ArchSpec
-	if rulesDir, rulesFile := resolveCampaignVerifierRules(s.Root, spec.Optimize.VerifierRulesDir); rulesFile != "" {
-		spec.Optimize.VerifierRulesDir = rulesDir
-		cfg.VerifierRulesDir = rulesDir
-		if !slices.Contains(seal, rulesFile) {
-			seal = append(seal, rulesFile)
-			slices.Sort(seal)
-		}
-	}
 	if a.Campaign == "" {
 		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
 	}
-	specJSON, err := json.Marshal(spec)
-	if err != nil {
+	campDir := filepath.Join(s.Root, a.Campaign)
+	if err := os.MkdirAll(campDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+	// Snapshot shared RSI verifier_rules.json into the campaign directory before sealing so post-campaign
+	// rule evolution on a sibling campaign never mutates a sealed file of an active campaign, while keeping
+	// any explicitly configured external verifier_rules_dir sealed directly against tampering.
+	var verifierRulesSHA string
+	if rulesDir, rulesFile := resolveCampaignVerifierRules(s.Root, spec.Optimize.VerifierRulesDir); rulesFile != "" {
+		if rb, rerr := os.ReadFile(rulesFile); rerr == nil {
+			verifierRulesSHA = hashContent(string(rb))
+			cleanDir := filepath.Clean(rulesDir)
+			sharedRSI1 := filepath.Clean(store.RSIDir(s.Root))
+			sharedRSI2 := filepath.Clean(filepath.Join(s.Root, "rsi-state"))
+			if abs1, aerr := filepath.Abs(sharedRSI1); aerr == nil {
+				sharedRSI1 = filepath.Clean(abs1)
+			}
+			if abs2, aerr := filepath.Abs(sharedRSI2); aerr == nil {
+				sharedRSI2 = filepath.Clean(abs2)
+			}
+			if absR, aerr := filepath.Abs(cleanDir); aerr == nil {
+				cleanDir = filepath.Clean(absR)
+			}
+			isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1 || cleanDir == sharedRSI2
+			if isSharedRSIRules {
+				localRules := filepath.Join(campDir, filepath.Base(rulesFile))
+				if werr := os.WriteFile(localRules, rb, 0o644); werr == nil {
+					absCampDir, _ := filepath.Abs(campDir)
+					absLocalRules, _ := filepath.Abs(localRules)
+					spec.Optimize.VerifierRulesDir = absCampDir
+					cfg.VerifierRulesDir = absCampDir
+					filtered := seal[:0]
+					for _, sf := range seal {
+						if sf != rulesFile {
+							filtered = append(filtered, sf)
+						}
+					}
+					seal = append(filtered, absLocalRules)
+					slices.Sort(seal)
+				}
+			}
+		}
+	}
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
 		return nil, err
 	}
 	db, err := s.openDB()
@@ -414,9 +447,34 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	defer db.Close()
+	surfaceTree, _ := harness.LoadLiveSurface(harness.LiveHarnessDir(s.Root))
+	surfaceHash := harness.SurfaceHash(surfaceTree)
+	harnessVersionID := ""
+	if surfaceHash != "" {
+		harnessVersionID = "surface-" + surfaceHash[:min(12, len(surfaceHash))]
+		if hvs, herr := db.ListHarnessVersions(ctx); herr == nil {
+			matched := false
+			for _, hv := range hvs {
+				if hv.SurfaceHash == surfaceHash && hv.Adopted {
+					harnessVersionID = hv.ID
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				_ = db.SaveHarnessVersion(ctx, store.HarnessVersion{
+					ID:          harnessVersionID,
+					SurfaceHash: surfaceHash,
+					Adopted:     true,
+					Notes:       "auto-pinned at campaign start " + a.Campaign,
+				})
+			}
+		}
+	}
 	l, err := campaign.StartLedger(ctx, db, campaign.StartOptions{
-		ID: a.Campaign, Dir: filepath.Join(s.Root, a.Campaign), BaselinePath: spec.Optimize.ControlPath,
+		ID: a.Campaign, Dir: campDir, BaselinePath: spec.Optimize.ControlPath,
 		ConfigJSON: string(specJSON), SealFiles: seal,
+		HarnessVersionID: harnessVersionID, SurfaceHash: surfaceHash, VerifierRulesSHA256: verifierRulesSHA,
 		Budget: campaign.Budget{MaxSubmissions: a.MaxSubmissions, MaxGPUSeconds: a.MaxGPUSeconds, MaxWallSeconds: a.MaxWallSeconds},
 	})
 	if err != nil {
@@ -640,7 +698,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.Cases = r.caseProgress()
 	out.LaggingCases = laggingCampaignCases(out.Cases, out.Champion != nil)
 	out.RegressedCases = r.regressedCasesWithThreshold(pol.SynthHeadroomPct)
-	out.AnchorCases = selectAnchorCases(r.cfg.Cases, out.LaggingCases)
+	out.AnchorCases = selectAnchorCasesWithSmoke(r.cfg.Cases, out.LaggingCases, o.Dir)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	if r.lh != nil {
 		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), 1200)
@@ -667,7 +725,18 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
-		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath)
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, store.RSIDir(s.Root))
+		var firstRefs []string
+		for _, line := range out.RecommendedKBCards {
+			if lb := strings.IndexByte(line, '['); lb >= 0 {
+				if rb := strings.IndexByte(line[lb:], ']'); rb > 1 {
+					firstRefs = append(firstRefs, "kb_idx:"+line[lb+1:lb+rb])
+				}
+			}
+		}
+		if len(firstRefs) > 0 {
+			addPendingSessionRefs(o.Dir, firstRefs...)
+		}
 		if len(snap.parentSource) > 0 && len(snap.parentSource) <= 6144 {
 			out.Parent.Source = snap.parentSource
 		}
@@ -795,6 +864,33 @@ func buildHardwareFacts(arch *verify.ArchSpec) []string {
 		}
 	}
 	return facts
+}
+
+func selectAnchorCasesWithSmoke(cases []int, lagging []CampaignCase, campaignDir string) []int {
+	if campaignDir != "" {
+		if b, err := os.ReadFile(filepath.Join(campaignDir, "workloads.json")); err == nil {
+			var rep adapter.WorkloadReport
+			if json.Unmarshal(b, &rep) == nil && len(rep.SmokeCases) > 0 {
+				caseSet := make(map[int]bool, len(cases))
+				for _, c := range cases {
+					caseSet[c] = true
+				}
+				var smoke []int
+				seen := make(map[int]bool)
+				for _, sc := range rep.SmokeCases {
+					if caseSet[sc] && !seen[sc] {
+						seen[sc] = true
+						smoke = append(smoke, sc)
+					}
+				}
+				if len(smoke) > 0 && len(smoke) < len(cases) {
+					slices.Sort(smoke)
+					return smoke
+				}
+			}
+		}
+	}
+	return selectAnchorCases(cases, lagging)
 }
 
 func selectAnchorCases(cases []int, lagging []CampaignCase) []int {
@@ -1315,12 +1411,15 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	defer closeDB()
 	arch := campaignArchName(o.spec.Optimize)
 	prefer, exclude := inferBackendFilters(arch, o.spec.Optimize.ControlPath)
+	evicted, mults := kb.LoadRatchetFilter(store.RSIDir(s.Root))
 	opts := kb.SearchOptions{
-		RequireArch:     arch,
-		RequireWaveMode: kb.InferWaveMode(arch),
-		PreferBackends:  prefer,
-		ExcludeBackends: exclude,
-		Stage:           "draft",
+		RequireArch:        arch,
+		RequireWaveMode:    kb.InferWaveMode(arch),
+		PreferBackends:     prefer,
+		ExcludeBackends:    exclude,
+		Stage:              "draft",
+		ExcludeCardIDs:     evicted,
+		RatchetMultipliers: mults,
 	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil {
@@ -1348,10 +1447,11 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	return opts
 }
 
-func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, rsiDir string) []string {
 	if kbs == nil {
 		return nil
 	}
+	evicted, mults := kb.LoadRatchetFilter(rsiDir)
 	prefer, exclude := inferBackendFilters(arch, controlPath)
 	stem := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
 	q := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
@@ -1361,12 +1461,14 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
 		}
 	}
 	sopts := kb.SearchOptions{
-		Limit:           3,
-		RequireArch:     arch,
-		RequireWaveMode: kb.InferWaveMode(arch),
-		PreferBackends:  prefer,
-		ExcludeBackends: exclude,
-		Stage:           "draft",
+		Limit:              3,
+		RequireArch:        arch,
+		RequireWaveMode:    kb.InferWaveMode(arch),
+		PreferBackends:     prefer,
+		ExcludeBackends:    exclude,
+		Stage:              "draft",
+		ExcludeCardIDs:     evicted,
+		RatchetMultipliers: mults,
 	}
 	hits := kbs.SearchWithOptions(q, sopts)
 	if len(hits) == 0 && arch != "" {
@@ -1375,7 +1477,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
 	var out []string
 	seen := make(map[string]bool)
 	pinCard := func(id string) {
-		if seen[id] {
+		if seen[id] || evicted[id] || evicted["kb:"+id] {
 			return
 		}
 		if card, ok := kbs.Get(id); ok {
@@ -1421,8 +1523,8 @@ func (o *openCampaign) computeInlineNextState(ctx context.Context, current store
 		minPivotTurns = pol.StagnationPivotTurns
 	}
 
-	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
-	if err != nil {
+	arch, err := loadLedgerSanitizedArchive(ctx, o)
+	if err != nil || arch == nil {
 		return &SubmissionNextState{
 			ParentID:          "root",
 			ParentPath:        o.baseline,
@@ -1566,17 +1668,27 @@ func mixedEffectNextStep(s store.Submission) string {
 		doc.GainPct, len(wins), len(doc.Cases), regs, regs, regs)
 }
 
-// Submit queues one source file from an external caller (never quota-exempt).
-func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs) (any, error) {
-	return s.submitWithOpts(ctx, a, false)
+type submitInternalOpts struct {
+	quotaExempt        bool
+	exemptReason       string
+	constituentParents []store.ConstituentParent
 }
 
-func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSubmitArgs, internalQuotaExempt bool) (any, error) {
+// Submit queues one source file from an external caller (never quota-exempt).
+func (s *CampaignService) Submit(ctx context.Context, a tools.CampaignSubmitArgs) (any, error) {
+	return s.submitWithOpts(ctx, a, submitInternalOpts{})
+}
+
+func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSubmitArgs, iopts submitInternalOpts) (any, error) {
+	internalQuotaExempt := iopts.quotaExempt
 	o, closeDB, err := s.open(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDB()
+	if err := o.Pump(ctx); err != nil {
+		return nil, err
+	}
 	if a.Purpose == "" {
 		a.Purpose = campaign.PurposeScore
 	}
@@ -1600,8 +1712,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {
 		return nil, fmt.Errorf("the source must be a %q file like the baseline, not %q", want, got)
 	}
-	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	arch, err := loadLedgerSanitizedArchive(ctx, o)
+	if err != nil {
 		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
 	}
 	parentID, parentPath, err := findParent(arch, o.baseline, a.Parent)
@@ -1623,6 +1735,26 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		a.Hypothesis = parsedHyp
 	}
 	parentSHA := hashContent(string(parentSrc))
+	if wsEvents, werr := o.DB.ListWorkspaceEvents(ctx, o.ID); werr == nil && len(wsEvents) > 0 {
+		absTarget, _ := filepath.Abs(a.Path)
+		for idx := len(wsEvents) - 1; idx >= 0; idx-- {
+			ev := wsEvents[idx]
+			if ev.TargetPath == absTarget || ev.TargetPath == a.Path {
+				if ev.RestoredParentID != "" && ev.RestoredParentID != parentID {
+					_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+						CampaignID: o.ID,
+						Source:     store.FrictionEngine,
+						Kind:       "ambiguous-instruction",
+						Signature:  "lineage:parent_mismatch_after_restore",
+						Tool:       "campaign_submit",
+						Text:       fmt.Sprintf("workspace %s was last restored to %s, but submission declared parent=%s", filepath.Base(a.Path), ev.RestoredParentID, parentID),
+						Evidence:   fmt.Sprintf("restored=%s(%s) declared=%s(%s)", ev.RestoredParentID, ev.RestoredSHA256[:min(8, len(ev.RestoredSHA256))], parentID, parentSHA[:min(8, len(parentSHA))]),
+					})
+				}
+				break
+			}
+		}
+	}
 	hasUserFriction := strings.TrimSpace(a.Friction) != ""
 	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
@@ -1636,7 +1768,6 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	mergedRefs := mergeSessionAttributionRefs(o.Dir, a.EvidenceRefs)
 	gateSig := activeGateSignature(o)
 	if !strings.Contains(gateSig, ":guardrail:") {
-		// Keep legacy dedup key format when using default non-guardrail gate unless explicitly re-testing.
 		subs, serr := o.DB.ListSubmissions(ctx, o.ID, "")
 		if serr == nil {
 			candBytes, rerr := os.ReadFile(a.Path)
@@ -1658,8 +1789,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
-		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs, Cases: a.Cases,
-		QuotaExempt: internalQuotaExempt, GateSignature: gateSig,
+		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: mergedRefs,
+		ConstituentParents: iopts.constituentParents, InjectedContext: mergedRefs,
+		Cases: a.Cases, QuotaExempt: internalQuotaExempt, ExemptReason: iopts.exemptReason, GateSignature: gateSig,
 	})
 	if strings.TrimSpace(a.Friction) != "" {
 		// A refused submission has no ID, but its report still counts.
@@ -1692,6 +1824,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	if a.AutoPromote && a.Purpose == campaign.PurposeQuick && sub.State == store.SubmissionDone && quickEligibleForAutoPromote(sub) {
+		// Persist tentative quick attribution BEFORE promoting so asynchronous/timed-out score runs never drop it.
+		s.settleSubmissionAttribution(ctx, o, sub)
 		scoreArgs := a
 		scoreArgs.Purpose = campaign.PurposeScore
 		scoreArgs.Cases = nil
@@ -1702,7 +1836,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			maxSec := int(s.wait(nil) / time.Second)
 			scoreArgs.WaitSeconds = &maxSec
 		}
-		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, false); perr == nil {
+		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{}); perr == nil {
 			if prep, ok := promoted.(SubmissionReply); ok {
 				prep.AutoPromotedFrom = sub.ID
 				prep.FusedEdits = fusedCount
@@ -1792,11 +1926,24 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 		return nil, err
 	}
 	defer closeDB()
+	if err := o.Pump(ctx); err != nil {
+		return nil, err
+	}
+	c, err := o.DB.GetCampaign(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	if c.State != "active" {
+		return nil, fmt.Errorf("campaign %q is %s (must be active to restore workspace)", o.ID, c.State)
+	}
+	if err := o.VerifySealed(ctx); err != nil {
+		return nil, err
+	}
 	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {
 		return nil, fmt.Errorf("the target file must be a %q file like the baseline, not %q", want, got)
 	}
-	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	arch, err := loadLedgerSanitizedArchive(ctx, o)
+	if err != nil {
 		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
 	}
 	target := strings.TrimSpace(a.Parent)
@@ -1818,6 +1965,10 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	src, err := os.ReadFile(parentPath)
 	if err != nil {
 		return nil, err
+	}
+	prevSHA := ""
+	if prevBytes, perr := os.ReadFile(a.Path); perr == nil && len(prevBytes) > 0 {
+		prevSHA = hashContent(string(prevBytes))
 	}
 	dir := filepath.Dir(a.Path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1841,11 +1992,29 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 		_ = os.Remove(tmpName)
 		return nil, err
 	}
+	restoredSHA := hashContent(string(src))
+	absTarget, _ := filepath.Abs(a.Path)
+	if absTarget == "" {
+		absTarget = a.Path
+	}
+	eventID, werr := o.DB.RecordWorkspaceEvent(ctx, store.WorkspaceEvent{
+		CampaignID:       o.ID,
+		TargetPath:       absTarget,
+		PrevSHA256:       prevSHA,
+		RestoredParentID: parentID,
+		RestoredSHA256:   restoredSHA,
+	})
+	if werr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "workspace:record_restore_failed", werr)
+	}
+	clearPendingSessionRefs(o.Dir)
 	return map[string]any{
 		"campaign":        o.ID,
 		"path":            a.Path,
 		"restored_parent": parentID,
-		"source_sha256":   hashContent(string(src)),
+		"source_sha256":   restoredSHA,
+		"prev_sha256":     prevSHA,
+		"event_id":        eventID,
 		"bytes":           len(src),
 	}, nil
 }
@@ -1913,7 +2082,12 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		}
 	}
 	if a.Abandon {
-		return s.close(ctx, o, "abandoned without a re-test")
+		abandonReason := "abandoned without a re-test"
+		if serr := o.VerifySealed(ctx); serr != nil {
+			abandonReason = "abandoned without a re-test (seal_tampered)"
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "seal:tampered_on_abandon", serr)
+		}
+		return s.close(ctx, o, abandonReason)
 	}
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, fmt.Errorf("the campaign cannot be confirmed, because its judge changed: %w; restore the files, or pass abandon=true", err)
@@ -1953,13 +2127,35 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 			return nil, err
 		}
 		if target == nil || target.Confirmed != nil {
-			return s.close(ctx, o, "finished")
+			closeReason := "finished"
+			if subs, lerr := o.DB.ListSubmissions(ctx, o.ID, ""); lerr == nil && len(subs) == 0 {
+				closeReason = "empty_no_submissions"
+				_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+					CampaignID: o.ID,
+					Source:     store.FrictionEngine,
+					Kind:       "wasted-effort",
+					Signature:  "campaign:empty_no_submissions",
+					Tool:       "campaign_finish",
+					Text:       "Campaign closed with zero candidate submissions.",
+				})
+			}
+			return s.close(ctx, o, closeReason)
 		}
 		if target.ID == tried {
 			return nil, fmt.Errorf("the re-test of %s ended without a verdict; call campaign_finish again to repeat it", tried)
 		}
 		tried = target.ID
-		sub, _, err := o.Submit(ctx, campaign.SubmitRequest{Path: target.SourcePath, Purpose: store.PurposeConfirm, ParentID: target.ID, Family: target.Family})
+		parentSHA := target.SourceHash
+		if parentSHA == "" && target.SourcePath != "" {
+			if tb, rerr := os.ReadFile(target.SourcePath); rerr == nil {
+				parentSHA = hashContent(string(tb))
+			}
+		}
+		sub, _, err := o.Submit(ctx, campaign.SubmitRequest{
+			Path: target.SourcePath, Purpose: store.PurposeConfirm,
+			ParentID: target.ID, ParentSHA: parentSHA,
+			Family: target.Family, ExemptReason: "confirm_retest",
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -2011,8 +2207,15 @@ func (s *CampaignService) confirmTarget(ctx context.Context, o *openCampaign) (*
 }
 
 func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason string) (any, error) {
-	o.observeAll(ctx) // an agent may never have read some results
-	rep, err := o.report(ctx, store.Campaign{State: "closed", CloseReason: &reason})
+	settleCtx := context.WithoutCancel(ctx)
+	o.observeAll(settleCtx) // an agent may never have read some results
+	if subs, lerr := o.DB.ListSubmissions(settleCtx, o.ID, store.SubmissionDone); lerr == nil {
+		for _, sub := range subs {
+			s.settleSubmissionAttribution(settleCtx, o, sub)
+		}
+	}
+	_, _ = o.DB.CloseStaleSchedulerJobs(settleCtx, o.ID, "campaign closed: "+reason)
+	rep, err := o.report(settleCtx, store.Campaign{State: "closed", CloseReason: &reason})
 	if err != nil {
 		return nil, err
 	}
@@ -2020,18 +2223,80 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if rep.Champion != nil {
 		champion = &rep.Champion.Champion
 	}
-	if err := o.DB.UpdateCampaignProgress(ctx, o.ID, champion, 0, "closed", &reason); err != nil {
+	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
 		return nil, err
 	}
-	s.runCloseEpochRSI(ctx, o)
+	s.recordCloseReviews(settleCtx, o, rep, reason)
+	s.runCloseEpochRSI(settleCtx, o)
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-		stageDreamOnConfirmedCampaign(s.Root, o.spec.Optimize.MemoryRoot, o.ID)
+		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
 	}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	return rep, os.WriteFile(filepath.Join(o.Dir, "report.json"), append(b, '\n'), 0o644)
+	repPath := filepath.Join(o.Dir, "report.json")
+	if err := os.WriteFile(repPath, append(b, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	sealExtras := []string{repPath, filepath.Join(o.Dir, "workloads.json")}
+	if matches, _ := filepath.Glob(filepath.Join(o.Dir, "eval", "*", "paired.json")); len(matches) > 0 {
+		sealExtras = append(sealExtras, matches...)
+	}
+	_ = o.SealFiles(settleCtx, sealExtras...)
+	return rep, nil
+}
+
+func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaign, rep CampaignReport, closeReason string) {
+	if o == nil || o.DB == nil {
+		return
+	}
+	remBudget := 0
+	if rep.Budget.MaxSubmissions != nil {
+		remBudget = int(max(0, *rep.Budget.MaxSubmissions-rep.Budget.SubmissionsUsed))
+	}
+	termClass := "Plateau"
+	switch {
+	case strings.HasPrefix(closeReason, "abandoned") || closeReason == "empty_no_submissions":
+		termClass = string(campaign.CloseMaxRounds)
+	case rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED":
+		termClass = string(campaign.CloseTargetMet)
+	case rep.Budget.Exhausted || (rep.Budget.MaxSubmissions != nil && remBudget == 0):
+		termClass = "BudgetExhausted"
+	}
+	if _, err := campaign.ReviewStop(ctx, o.DB, campaign.StopReviewRequest{
+		CampaignID:       o.ID,
+		TargetID:         o.ID,
+		TerminationClass: termClass,
+		BudgetRemaining:  remBudget,
+	}); err != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "review:stop_failed", err)
+	}
+	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
+		sealErr := o.VerifySealed(ctx)
+		passed := sealErr == nil && rep.Champion.GainPct > 0
+		verdict := "CONFIRMED"
+		findings := "[]"
+		if !passed {
+			verdict = "NOT_SUPPORTED"
+			msg := "claimed confirmed gain <= 0"
+			if sealErr != nil {
+				msg = "seal check failed: " + sealErr.Error()
+			}
+			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: msg, TracedTo: "close_claim_gate"}})
+			findings = string(fb)
+		}
+		if _, err := o.DB.InsertReview(ctx, store.Review{
+			CampaignID:   o.ID,
+			Kind:         "claim",
+			TargetID:     rep.Champion.Champion,
+			Verdict:      verdict,
+			Passed:       passed,
+			FindingsJSON: findings,
+		}); err != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
+		}
+	}
 }
 
 // report builds the result of the campaign from the ledger alone.

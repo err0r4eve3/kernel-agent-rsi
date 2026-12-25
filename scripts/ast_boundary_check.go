@@ -63,11 +63,13 @@ func main() {
 	var checkExports bool
 	var checkHints bool
 	var checkPrimary bool
+	var checkAuditChains bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
 	flag.BoolVar(&checkExports, "exports", true, "run C9 zero-orphan-exports check")
 	flag.BoolVar(&checkHints, "hints", true, "run C10 focused MCP <hint> tool reachability check")
 	flag.BoolVar(&checkPrimary, "primary", true, "run C12 primary campaign entrypoint & surface/partition closure check")
+	flag.BoolVar(&checkAuditChains, "audit-chains", true, "run C13-C15 persistent JSON R/W closure, JSON schema fidelity, and no-silent-RSI-error-drop checks")
 	flag.Parse()
 
 	absRoot, err := filepath.Abs(root)
@@ -88,6 +90,9 @@ func main() {
 	}
 	if checkPrimary {
 		fails += runPrimaryEntrypointClosureCheck(absRoot)
+	}
+	if checkAuditChains {
+		fails += runAuditChainGates(absRoot)
 	}
 	if fails > 0 {
 		os.Exit(1)
@@ -627,6 +632,10 @@ func runPrimaryEntrypointClosureCheck(root string) int {
 			{"WarmStartCampaignPlaybook", "internal/datarsi (wire cross-campaign transfer from CampaignService.Start)"},
 			{"LoadVerifierRules", "internal/harness (wire verifier_rules.json loading from CampaignService)"},
 			{"RatchetEvict", "internal/rsi (wire active capacity & negative-contribution eviction from CampaignService)"},
+			{"LoadRatchetFilter", "internal/kb (consume ratchet_pool.json / ratchet_evicted.json from CampaignService)"},
+			{"ReviewStop", "internal/campaign (wire close-time stop review from CampaignService)"},
+			{"RunGate", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
+			{"Apply", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
 		}
 		for _, req := range requiredOnPrimary {
 			if !reachableCalls[req.sym] {
@@ -887,6 +896,230 @@ func extractStructExportedFields(fset *token.FileSet, path, structName string) [
 				}
 			}
 		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// runAuditChainGates enforces:
+//   - C13: Persistent state JSON files written by RSI/campaign bridges (e.g. ratchet_pool.json, ratchet_evicted.json)
+//     must have >=1 non-test production reader outside their writer function.
+//   - C14: Gate retest & workload inspection parsers must consume real ScoreOutcome / WorkloadReport schemas
+//     instead of dead anonymous structs reading non-existent fields (e.g. only `json:"gain_pct"` without ScoreOutcome).
+//   - C15: Critical RSI/ledger bridge calls inside internal/search/campaign_rsi_bridge.go must not discard
+//     error returns into blank `_` identifiers without recording engine friction.
+func runAuditChainGates(root string) int {
+	fset := token.NewFileSet()
+	fails := 0
+
+	// C13: Persistent state JSON R/W closure across non-test Go code.
+	trackedFiles := []string{"ratchet_pool.json", "ratchet_evicted.json"}
+	type fileRef struct {
+		pkgFile string
+		fnName  string
+		hasRead bool
+		hasWrit bool
+	}
+	refsByArtifact := map[string][]fileRef{}
+	for _, sub := range []string{"internal", "cmd"} {
+		base := filepath.Join(root, sub)
+		if !fileExists(base) && !dirExists(base) {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			af, perr := parser.ParseFile(fset, path, nil, 0)
+			if perr != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			for _, decl := range af.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Body == nil {
+					continue
+				}
+				var lits []string
+				calls := map[string]bool{}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.BasicLit:
+						if x.Kind == token.STRING {
+							if s, uerr := strconv.Unquote(x.Value); uerr == nil {
+								lits = append(lits, s)
+							}
+						}
+					case *ast.CallExpr:
+						switch fn := x.Fun.(type) {
+						case *ast.Ident:
+							calls[fn.Name] = true
+						case *ast.SelectorExpr:
+							if fn.Sel != nil {
+								calls[fn.Sel.Name] = true
+							}
+						}
+					}
+					return true
+				})
+				for _, art := range trackedFiles {
+					mentioned := false
+					for _, l := range lits {
+						if l == art || strings.HasSuffix(l, "/"+art) {
+							mentioned = true
+							break
+						}
+					}
+					if !mentioned {
+						continue
+					}
+					isRead := calls["ReadFile"] || calls["Open"]
+					isWrit := calls["WriteFile"] || calls["Rename"] || calls["OpenFile"]
+					refsByArtifact[art] = append(refsByArtifact[art], fileRef{
+						pkgFile: rel,
+						fnName:  fd.Name.Name,
+						hasRead: isRead,
+						hasWrit: isWrit,
+					})
+				}
+			}
+			return nil
+		})
+	}
+	c13Bad := 0
+	c13Checked := 0
+	for _, art := range trackedFiles {
+		refs := refsByArtifact[art]
+		if len(refs) == 0 {
+			continue
+		}
+		c13Checked++
+		writers := map[string]bool{}
+		externalReaders := 0
+		for _, r := range refs {
+			key := r.pkgFile + ":" + r.fnName
+			if r.hasWrit {
+				writers[key] = true
+			}
+		}
+		for _, r := range refs {
+			key := r.pkgFile + ":" + r.fnName
+			if r.hasRead && !writers[key] {
+				externalReaders++
+			}
+		}
+		if len(writers) > 0 && externalReaders == 0 {
+			fmt.Printf("FAIL [C13 persistent-json-rw-closure] %q is written in production (%v) but has 0 external non-test production readers; wire downstream consumption or remove dead state file\n",
+				art, keysOfMap(writers))
+			c13Bad++
+		}
+	}
+	if c13Bad == 0 {
+		fmt.Printf("PASS [C13 persistent-json-rw-closure] (%d state artifact(s) verified)\n", c13Checked)
+	}
+	fails += c13Bad
+
+	// C14: JSON schema fidelity on eligibleForGateRetest (must decode real ScoreOutcome, not only dead gain_pct).
+	c14Bad := 0
+	bridgePath := filepath.Join(root, "internal", "search", "campaign_rsi_bridge.go")
+	if fileExists(bridgePath) {
+		af, perr := parser.ParseFile(fset, bridgePath, nil, 0)
+		if perr == nil {
+			for _, decl := range af.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Name.Name != "eligibleForGateRetest" || fd.Body == nil {
+					continue
+				}
+				usesScoreOutcome := false
+				hasDeadGainTag := false
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.Ident:
+						if x.Name == "ScoreOutcome" {
+							usesScoreOutcome = true
+						}
+					case *ast.BasicLit:
+						if x.Kind == token.STRING && strings.Contains(x.Value, `json:"gain_pct"`) {
+							hasDeadGainTag = true
+						}
+					}
+					return true
+				})
+				if hasDeadGainTag && !usesScoreOutcome {
+					fmt.Println("FAIL [C14 json-contract-fidelity] internal/search/campaign_rsi_bridge.go eligibleForGateRetest unmarshals dead json:\"gain_pct\" without real ScoreOutcome (gain_vs_baseline_pct)")
+					c14Bad++
+				}
+			}
+		}
+	}
+	if c14Bad == 0 {
+		fmt.Println("PASS [C14 json-contract-fidelity]")
+	}
+	fails += c14Bad
+
+	// C15: Prohibit discarding errors (`_ = ...` or `_, _ = ...`) on core RSI/ledger calls in campaign_rsi_bridge.go.
+	c15Bad := 0
+	guardedCalls := map[string]bool{
+		"IngestCampaignLedger":      true,
+		"CurateOnline":              true,
+		"EvolveVerifierRules":       true,
+		"WarmStartCampaignPlaybook": true,
+		"ApplyPlaybookDeltas":       true,
+		"RatchetEvict":              true,
+	}
+	if fileExists(bridgePath) {
+		af, perr := parser.ParseFile(fset, bridgePath, nil, 0)
+		if perr == nil {
+			ast.Inspect(af, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok || len(as.Rhs) != 1 || len(as.Lhs) == 0 {
+					return true
+				}
+				lastLHS, isIdent := as.Lhs[len(as.Lhs)-1].(*ast.Ident)
+				if !isIdent || lastLHS.Name != "_" {
+					return true
+				}
+				ce, isCall := as.Rhs[0].(*ast.CallExpr)
+				if !isCall {
+					return true
+				}
+				callName := ""
+				switch fn := ce.Fun.(type) {
+				case *ast.Ident:
+					callName = fn.Name
+				case *ast.SelectorExpr:
+					if fn.Sel != nil {
+						callName = fn.Sel.Name
+					}
+				}
+				if guardedCalls[callName] {
+					pos := fset.Position(as.Pos())
+					fmt.Printf("FAIL [C15 no-silent-rsi-error-drop] internal/search/campaign_rsi_bridge.go:%d discards error return of %s into '_'; record engine friction instead\n",
+						pos.Line, callName)
+					c15Bad++
+				}
+				return true
+			})
+		}
+	}
+	if c15Bad == 0 {
+		fmt.Println("PASS [C15 no-silent-rsi-error-drop]")
+	}
+	fails += c15Bad
+
+	return fails
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+func keysOfMap(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
 	}
 	sort.Strings(out)
 	return out

@@ -1,15 +1,20 @@
 package gateway
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +46,8 @@ type EgressRule struct {
 // AuditEvent records redacted egress decisions.
 type AuditEvent struct {
 	Timestamp   string `json:"timestamp"`
+	CampaignID  string `json:"campaign_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
 	Host        string `json:"host"`
 	Method      string `json:"method"`
 	Path        string `json:"path"`
@@ -48,6 +55,7 @@ type AuditEvent struct {
 	Status      int    `json:"status"`
 	Injected    int    `json:"injected_headers"`
 	RoutedModel string `json:"routed_model,omitempty"`
+	ErrorKind   string `json:"error_kind,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 }
 
@@ -118,6 +126,9 @@ type Config struct {
 	Rules            []EgressRule
 	DefaultUpstream  string // optional upstream when X-Karsi-Upstream is absent; used only when exactly one rule exists
 	PlaceholderToken string // inbound credential headers must equal Prefix+PlaceholderToken; random when empty
+	AuditLogPath     string // optional JSONL path where every redacted AuditEvent is persisted
+	CampaignID       string // optional campaign attribution tag attached to emitted AuditEvents
+	SessionID        string // optional session tag attached to emitted AuditEvents
 	Client           *http.Client
 	// ResponseHeaderTimeout bounds the wait for upstream response headers (default 30m).
 	// Bodies have no time limit: they end when the request context is canceled.
@@ -199,19 +210,83 @@ func (g *Gateway) auditEvents() []AuditEvent {
 	return out
 }
 
-// Close shuts down the gateway listener.
+// Close gracefully drains in-flight requests (flushing pending audit records) and shuts down the gateway listener.
 func (g *Gateway) Close() error {
 	if g == nil || g.server == nil {
 		return nil
 	}
-	return g.server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := g.server.Shutdown(ctx); err != nil {
+		return g.server.Close()
+	}
+	return nil
 }
 
 func (g *Gateway) record(ev AuditEvent) {
 	ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	if ev.CampaignID == "" {
+		ev.CampaignID = g.cfg.CampaignID
+	}
+	if ev.SessionID == "" {
+		ev.SessionID = g.cfg.SessionID
+	}
 	g.mu.Lock()
 	g.events = append(g.events, ev)
+	auditPath := strings.TrimSpace(g.cfg.AuditLogPath)
+	if auditPath != "" {
+		if b, err := json.Marshal(ev); err == nil {
+			_ = os.MkdirAll(filepath.Dir(auditPath), 0o755)
+			if f, ferr := os.OpenFile(auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+				_, _ = f.Write(append(b, '\n'))
+				_ = f.Close()
+			}
+		}
+	}
 	g.mu.Unlock()
+}
+
+// ReadAuditLog loads persisted redacted AuditEvents from an audit JSONL file.
+func ReadAuditLog(path string) ([]AuditEvent, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []AuditEvent
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var ev AuditEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			return out, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func classifyUpstreamHTTPError(status int, bodySample []byte) string {
+	low := strings.ToLower(string(bodySample))
+	if status == http.StatusTooManyRequests {
+		if isHardQuotaExhausted(status, string(bodySample)) {
+			return "hard_quota_exhausted"
+		}
+		return "rate_limited"
+	}
+	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+		if strings.Contains(low, "invalid_function_arguments") ||
+			(strings.Contains(low, "function.arguments") && strings.Contains(low, "json")) ||
+			(strings.Contains(low, "tool") && strings.Contains(low, "arguments") && strings.Contains(low, "json")) {
+			return "malformed_tool_json"
+		}
+		if strings.Contains(low, "reasoning") || strings.Contains(low, "thinking") || strings.Contains(low, "unknown parameter") {
+			return "unsupported_dialect_param"
+		}
+		return "bad_request"
+	}
+	return ""
 }
 
 func (g *Gateway) matchRule(host string) *EgressRule {
@@ -293,14 +368,52 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	ev := AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: resp.StatusCode, Injected: injected, RoutedModel: routedModel}
-	if err := forwardBody(w, resp.Body); err != nil {
+	ev := AuditEvent{
+		CampaignID:  r.Header.Get("X-Karsi-Campaign"),
+		SessionID:   r.Header.Get("X-Karsi-Session"),
+		Host:        ruleHost,
+		Method:      r.Method,
+		Path:        r.URL.Path,
+		Allowed:     true,
+		Status:      resp.StatusCode,
+		Injected:    injected,
+		RoutedModel: routedModel,
+	}
+	var errSample io.Reader = resp.Body
+	var peekBuf bytes.Buffer
+	if resp.StatusCode >= 400 {
+		errSample = io.TeeReader(resp.Body, &cappedWriter{dst: &peekBuf, max: 4096})
+	}
+	if err := forwardBody(w, errSample); err != nil {
 		ev.Reason = "upstream body failed: " + redactErr(err)
+		if resp.StatusCode >= 400 {
+			ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
+		}
 		g.record(ev)
 		// Abort the connection so the client cannot mistake a truncated body for a complete one.
 		panic(http.ErrAbortHandler)
 	}
+	if resp.StatusCode >= 400 {
+		ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
+	}
 	g.record(ev)
+}
+
+type cappedWriter struct {
+	dst *bytes.Buffer
+	max int
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	rem := c.max - c.dst.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = c.dst.Write(p)
+	}
+	return total, nil
 }
 
 // forwardBody copies src to w, flushing each chunk. It returns only upstream read errors;

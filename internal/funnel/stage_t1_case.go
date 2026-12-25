@@ -45,6 +45,9 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		b.us = ent.MedianUs
 		b.nativeSig = ent.NativeSignature
 		b.hit = true
+		if t.ctrlCompileLog == "" && ent.CompileLog != "" {
+			t.ctrlCompileLog = ent.CompileLog
+		}
 		rep.PromotionStats.CacheHits++
 	} else {
 		rep.PromotionStats.CacheMisses++
@@ -88,6 +91,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 			cache.Entries[key] = BaselineEntry{
 				MedianUs:        b.us,
 				NativeSignature: res.NativeSignature,
+				CompileLog:      t.ctrlCompileLog,
 				Correct:         res.Correct,
 				Timestamp:       time.Now().UTC().Format(time.RFC3339),
 			}

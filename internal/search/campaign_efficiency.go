@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,50 +123,70 @@ func isRejectedSubmissionVerdict(verdict, errStage string) bool {
 func readSessionJournal(sessDir string, eff *CampaignEfficiency) {
 	journalPath := filepath.Join(sessDir, "sessions.jsonl")
 	raw, err := os.ReadFile(journalPath)
-	if err != nil {
-		return
-	}
 	seenLogs := map[string]bool{}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var rec struct {
+	if err == nil {
+		type jRec struct {
 			Submissions int             `json:"submissions"`
 			Log         string          `json:"log"`
 			Usage       json.RawMessage `json:"usage"`
 		}
-		if json.Unmarshal(line, &rec) != nil {
-			continue
+		byKey := map[string]jRec{}
+		var order []string
+		sc := bufio.NewScanner(bytes.NewReader(raw))
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var rec jRec
+			if json.Unmarshal(line, &rec) != nil {
+				continue
+			}
+			key := filepath.Base(rec.Log)
+			if key == "" || key == "." {
+				key = fmt.Sprintf("__anon_%d", len(order))
+			}
+			if _, ok := byKey[key]; !ok {
+				order = append(order, key)
+			}
+			byKey[key] = rec
 		}
-		eff.SessionsRun++
-		if rec.Submissions <= 0 {
-			eff.IdleSessions++
-		}
-		logPath := rec.Log
-		if logPath != "" {
-			if !filepath.IsAbs(logPath) {
-				logPath = filepath.Join(sessDir, filepath.Base(logPath))
-			} else if _, serr := os.Stat(logPath); serr != nil {
-				alt := filepath.Join(sessDir, filepath.Base(logPath))
-				if _, aerr := os.Stat(alt); aerr == nil {
-					logPath = alt
+		for _, key := range order {
+			rec := byKey[key]
+			eff.SessionsRun++
+			if rec.Submissions <= 0 {
+				eff.IdleSessions++
+			}
+			logPath := rec.Log
+			base := filepath.Base(logPath)
+			if logPath != "" {
+				if !filepath.IsAbs(logPath) {
+					logPath = filepath.Join(sessDir, base)
+				} else if _, serr := os.Stat(logPath); serr != nil {
+					alt := filepath.Join(sessDir, base)
+					if _, aerr := os.Stat(alt); aerr == nil {
+						logPath = alt
+					}
 				}
 			}
-		}
-		if logPath != "" && !seenLogs[logPath] {
-			seenLogs[logPath] = true
-			turns, tools, unc, ccr, cac, outTok := countSessionLogMetrics(logPath)
-			eff.AgentTurns += turns
-			eff.ToolCalls += tools
-			if unc > 0 || ccr > 0 || cac > 0 || outTok > 0 {
-				eff.UncachedInputTokens += unc
-				eff.CacheCreationTokens += ccr
-				eff.CachedInputTokens += cac
-				eff.OutputTokens += outTok
+			if logPath != "" && !seenLogs[base] {
+				seenLogs[base] = true
+				turns, tools, unc, ccr, cac, outTok := countSessionLogMetrics(logPath)
+				eff.AgentTurns += turns
+				eff.ToolCalls += tools
+				if unc > 0 || ccr > 0 || cac > 0 || outTok > 0 {
+					eff.UncachedInputTokens += unc
+					eff.CacheCreationTokens += ccr
+					eff.CachedInputTokens += cac
+					eff.OutputTokens += outTok
+				} else if len(rec.Usage) > 0 {
+					u, cc, c, o := parseEfficiencyUsage(rec.Usage)
+					eff.UncachedInputTokens += u
+					eff.CacheCreationTokens += cc
+					eff.CachedInputTokens += c
+					eff.OutputTokens += o
+				}
 			} else if len(rec.Usage) > 0 {
 				u, cc, c, o := parseEfficiencyUsage(rec.Usage)
 				eff.UncachedInputTokens += u
@@ -173,69 +194,42 @@ func readSessionJournal(sessDir string, eff *CampaignEfficiency) {
 				eff.CachedInputTokens += c
 				eff.OutputTokens += o
 			}
-		} else if len(rec.Usage) > 0 {
-			u, cc, c, o := parseEfficiencyUsage(rec.Usage)
-			eff.UncachedInputTokens += u
-			eff.CacheCreationTokens += cc
-			eff.CachedInputTokens += c
-			eff.OutputTokens += o
+		}
+	}
+	// Recover orphan session .log files created before SIGKILL/cancel could finalize sessions.jsonl.
+	if ents, derr := os.ReadDir(sessDir); derr == nil {
+		for _, ent := range ents {
+			name := ent.Name()
+			if ent.IsDir() || !strings.HasSuffix(name, ".log") || seenLogs[name] {
+				continue
+			}
+			turns, tools, unc, ccr, cac, outTok := countSessionLogMetrics(filepath.Join(sessDir, name))
+			if turns > 0 || tools > 0 || unc > 0 || ccr > 0 || cac > 0 || outTok > 0 {
+				seenLogs[name] = true
+				eff.SessionsRun++
+				eff.AgentTurns += turns
+				eff.ToolCalls += tools
+				eff.UncachedInputTokens += unc
+				eff.CacheCreationTokens += ccr
+				eff.CachedInputTokens += cac
+				eff.OutputTokens += outTok
+			}
 		}
 	}
 }
 
 func parseEfficiencyUsage(raw json.RawMessage) (uncached, cacheCreate, cached, out int) {
-	var u struct {
-		InputTokens              int `json:"input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CachedInputTokens        int `json:"cached_input_tokens"`
-		CachedTokens             int `json:"cached_tokens"`
-		OutputTokens             int `json:"output_tokens"`
-		PromptTokens             int `json:"prompt_tokens"`
-		CompletionTokens         int `json:"completion_tokens"`
-	}
-	if json.Unmarshal(raw, &u) != nil {
-		return 0, 0, 0, 0
-	}
-	out = u.OutputTokens
-	if out == 0 {
-		out = u.CompletionTokens
-	}
-	if u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 {
-		return u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, out
-	}
-	cac := u.CachedInputTokens
-	if cac == 0 {
-		cac = u.CachedTokens
-	}
-	if cac > 0 {
-		in := u.InputTokens
-		if in == 0 {
-			in = u.PromptTokens
-		}
-		unc := in - cac
-		if unc < 0 {
-			unc = 0
-		}
-		return unc, 0, cac, out
-	}
-	if u.InputTokens > 0 {
-		return u.InputTokens, 0, 0, out
-	}
-	return u.PromptTokens, 0, 0, out
+	led := datarsi.ParseUsageJSON(raw)
+	return led.UncachedInputTokens, led.CacheCreationTokens, led.CacheReadTokens, led.OutputTokens
 }
 
 // countSessionLogMetrics extracts assistant turn, tool-call, and cache-aware token counts from Codex CLI
-// and Claude Code JSONL session logs (summing multiple resumed `result` events only when assistant turns lack usage).
+// and Claude Code JSONL session logs, sharing datarsi.ParseSessionLogUsage as the single token accounting truth.
 func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCreate, cached, outTok int) {
 	f, err := os.Open(logPath)
 	if err != nil {
 		return 0, 0, 0, 0, 0, 0
 	}
-	defer f.Close()
-	var resUnc, resCcr, resCac, resOut int
-	hasTurnTok := false
-	hasResultTok := false
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -244,14 +238,11 @@ func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCr
 			continue
 		}
 		var ev struct {
-			Type  string          `json:"type"`
-			Usage json.RawMessage `json:"usage"`
-			Item  struct {
+			Type string `json:"type"`
+			Item struct {
 				Type string `json:"type"`
 			} `json:"item"`
 			Message struct {
-				Role    string          `json:"role"`
-				Usage   json.RawMessage `json:"usage"`
 				Content []struct {
 					Type string `json:"type"`
 				} `json:"content"`
@@ -261,44 +252,13 @@ func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCr
 			continue
 		}
 		switch ev.Type {
-		case "result":
-			if len(ev.Usage) > 0 {
-				u, cc, c, o := parseEfficiencyUsage(ev.Usage)
-				if u > 0 || cc > 0 || c > 0 || o > 0 {
-					resUnc += u
-					resCcr += cc
-					resCac += c
-					resOut += o
-					hasResultTok = true
-				}
-			}
 		case "turn.completed", "turn_completed":
 			turns++
-			if len(ev.Usage) > 0 {
-				u, cc, c, o := parseEfficiencyUsage(ev.Usage)
-				if u > 0 || cc > 0 || c > 0 || o > 0 {
-					uncached += u
-					cacheCreate += cc
-					cached += c
-					outTok += o
-					hasTurnTok = true
-				}
-			}
 		case "assistant":
 			turns++
 			for _, c := range ev.Message.Content {
 				if c.Type == "tool_use" {
 					toolCalls++
-				}
-			}
-			if len(ev.Message.Usage) > 0 {
-				u, cc, c, o := parseEfficiencyUsage(ev.Message.Usage)
-				if u > 0 || cc > 0 || c > 0 || o > 0 {
-					uncached += u
-					cacheCreate += cc
-					cached += c
-					outTok += o
-					hasTurnTok = true
 				}
 			}
 		case "function_call", "tool_call":
@@ -307,12 +267,10 @@ func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCr
 			switch ev.Item.Type {
 			case "mcp_tool_call", "command_execution", "function_call", "tool_call":
 				toolCalls++
-			case "agent_message":
 			}
 		}
 	}
-	if !hasTurnTok && hasResultTok {
-		return turns, toolCalls, resUnc, resCcr, resCac, resOut
-	}
-	return turns, toolCalls, uncached, cacheCreate, cached, outTok
+	_ = f.Close()
+	tokLed, _ := datarsi.ParseSessionLogUsage(logPath)
+	return turns, toolCalls, tokLed.UncachedInputTokens, tokLed.CacheCreationTokens, tokLed.CacheReadTokens, tokLed.OutputTokens
 }

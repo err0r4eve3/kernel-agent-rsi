@@ -275,6 +275,9 @@ func Start(attemptDir string) (StatusResult, error) {
 		}
 		_ = logFile.Close()
 		pid := cmd.Process.Pid
+		if len(spec.Command) > 0 {
+			_ = os.WriteFile(filepath.Join(abs, "job.cmd"), []byte(filepath.Base(spec.Command[0])+"\n"), 0o644)
+		}
 		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
 			return StatusResult{}, err
 		}
@@ -316,7 +319,11 @@ func Status(attemptDir string) (StatusResult, error) {
 		return StatusResult{}, err
 	}
 	if spec.Transport == "local" {
-		lp := probe.LivenessProbe{Config: probe.LivenessConfig{Transport: "local", LocalDir: abs}}
+		lp := probe.LivenessProbe{Config: probe.LivenessConfig{
+			Transport:     "local",
+			LocalDir:      abs,
+			HeartbeatPath: filepath.Join(abs, "job.heartbeat"),
+		}}
 		st, err := lp.Inspect(context.Background())
 		if err != nil {
 			return StatusResult{}, err

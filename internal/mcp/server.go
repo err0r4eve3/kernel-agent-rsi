@@ -240,20 +240,31 @@ func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
 	return nil
 }
 
+type contextReadResultObserver interface {
+	ObserveContextReadWithResult(ctx context.Context, tool string, rawArgs json.RawMessage, resultText string)
+}
+
 // serveTool runs a tool for a client. Every error it returns also goes to the friction ledger, including the
 // ones that callTool gives before any handler runs, such as an unknown argument.
 func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any {
 	res := s.callTool(name, argsRaw)
-	if res["isError"] != true && s.Campaigns != nil && (name == "kb_get" || name == "recall") {
-		if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok {
+	content, _ := res["content"].([]map[string]any)
+	firstText := ""
+	if len(content) > 0 {
+		firstText, _ = content[0]["text"].(string)
+	}
+	if res["isError"] != true && s.Campaigns != nil {
+		if robs, ok := s.Campaigns.(contextReadResultObserver); ok &&
+			(name == "kb_get" || name == "kb_search" || name == "recall" || name == "diag_ir") {
+			robs.ObserveContextReadWithResult(context.Background(), name, argsRaw, firstText)
+		} else if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok && (name == "kb_get" || name == "recall") {
 			obs.ObserveContextRead(context.Background(), name, argsRaw)
 		}
 	}
-	content, _ := res["content"].([]map[string]any)
 	if res["isError"] != true || s.Campaigns == nil || name == "campaign_friction" || len(content) == 0 {
 		return res
 	}
-	text, _ := content[0]["text"].(string)
+	text := firstText
 	var body struct {
 		Error string `json:"error"`
 	}

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
@@ -147,6 +151,25 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 	}
 	if hasMalformedToolJSONEvent([]byte(`{"type":"turn.completed"}`)) {
 		t.Fatalf("unexpected malformed tool JSON false positive")
+	}
+
+	// Session index & log allocation must never clobber an orphan 001.log left by an interrupted run.
+	sessDir := filepath.Join(root, "c600-dense", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphanLog := filepath.Join(sessDir, "001.log")
+	if err := os.WriteFile(orphanLog, []byte("precious tokens\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(sessDir, "sessions.jsonl")
+	nextIdx := nextSessionIndex(sessDir, journal)
+	if nextIdx != 2 {
+		t.Fatalf("expected nextSessionIndex=2 when orphan 001.log exists without sessions.jsonl, got %d", nextIdx)
+	}
+	nonClobber := uniqueSessionLogPath(sessDir, 1)
+	if nonClobber == orphanLog {
+		t.Fatalf("uniqueSessionLogPath must not return existing %s", orphanLog)
 	}
 }
 
@@ -305,5 +328,84 @@ fi
 	}
 	if strings.Contains(lines[0], `"session":1`) && strings.Contains(lines[1], `"session":1`) {
 		t.Fatalf("duplicate session:1 across parallel workers:\n%s", jBytes)
+	}
+}
+
+func TestLauncherCancelJournalsAndPreservesPriorLogAndAuditCLI(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--campaign", "cli-cancel", "--max-submissions", "1")
+
+	svc, err := newCampaignService(f.root, campaignJudge{})
+	if err != nil {
+		t.Fatalf("newCampaignService: %v", err)
+	}
+	ws := filepath.Join(f.dir, "cancel-ws")
+	_ = os.MkdirAll(ws, 0o755)
+	readyFile := filepath.Join(ws, "agent1.ready")
+	slowAgent := f.write("slow_agent.sh", "#!/bin/sh\necho 'session1-marker'\ntouch "+strconv.Quote(readyFile)+"\nsleep 30\n")
+
+	l := &agentLauncher{
+		service:      svc,
+		campaign:     "cli-cancel",
+		agent:        "custom",
+		workspace:    ws,
+		sessionLimit: 30 * time.Second,
+		retryDelay:   time.Millisecond,
+		maxSessions:  1,
+		maxIdle:      2,
+		extra:        []string{slowAgent},
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	go func() {
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				time.Sleep(30 * time.Millisecond)
+				cancel1()
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel1()
+	}()
+	_ = l.run(ctx1)
+
+	sessDir := filepath.Join(f.root, "cli-cancel", "sessions")
+	log1Path := filepath.Join(sessDir, "001.log")
+	log1Bytes, err := os.ReadFile(log1Path)
+	if err != nil || !strings.Contains(string(log1Bytes), "session1-marker") {
+		t.Fatalf("expected 001.log to capture session1-marker before cancel, got %q (err=%v)", log1Bytes, err)
+	}
+	jBytes1, err := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl"))
+	if err != nil || !strings.Contains(string(jBytes1), `"status":"canceled"`) {
+		t.Fatalf("expected canceled session record in sessions.jsonl, got %q (err=%v)", jBytes1, err)
+	}
+
+	// Resume launcher with a quick agent that submits 1 valid kernel and finishes: must write 002.log without truncating 001.log!
+	fastAgent := f.write("fast_agent.sh", `#!/bin/sh
+echo 'session2-marker'
+printf 'static const int latency_us = 45;\nint kernel_run(int a) { return a + latency_us; }\n' > "$1/cand.c"
+"`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-cancel --path "$1/cand.c" --parent root --purpose score --wait >/dev/null
+`)
+	runCmd := f.command("campaign", "run", "--root", f.root, "--campaign", "cli-cancel", "--workspace", ws, "--agent", "custom", "--", fastAgent, "{workspace}")
+	if out, err := runCmd.CombinedOutput(); err != nil {
+		t.Fatalf("resumed campaign run failed: %v\n%s", err, out)
+	}
+	log1After, _ := os.ReadFile(log1Path)
+	if !strings.Contains(string(log1After), "session1-marker") {
+		t.Fatalf("expected 001.log to remain intact after resume, got %q", log1After)
+	}
+	if _, err := os.Stat(filepath.Join(sessDir, "002.log")); err != nil {
+		t.Fatalf("expected resumed session to write 002.log: %v", err)
+	}
+
+	// Exercise `campaign audit` CLI end-to-end on the closed campaign!
+	var auditRep search.CampaignAuditReport
+	f.run(&auditRep, "audit", "--campaign", "cli-cancel")
+	if !auditRep.Passed {
+		b, _ := json.MarshalIndent(auditRep, "", "  ")
+		t.Fatalf("expected campaign audit CLI to pass on cli-cancel, got:\n%s", b)
 	}
 }

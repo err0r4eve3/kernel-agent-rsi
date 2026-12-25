@@ -134,22 +134,27 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 	}
 
 	readSource := func(sha, ext string) string {
-		if strings.TrimSpace(campaignDir) == "" || strings.TrimSpace(sha) == "" {
+		if strings.TrimSpace(sha) == "" {
 			return ""
 		}
-		if ext == "" {
-			ext = defaultExt
-		}
-		if ext != "" {
-			if b, rerr := os.ReadFile(filepath.Join(campaignDir, "sources", sha+ext)); rerr == nil {
-				return string(b)
+		if strings.TrimSpace(campaignDir) != "" {
+			if ext == "" {
+				ext = defaultExt
+			}
+			if ext != "" {
+				if b, rerr := os.ReadFile(filepath.Join(campaignDir, "sources", sha+ext)); rerr == nil {
+					return string(b)
+				}
+			}
+			matches, _ := filepath.Glob(filepath.Join(campaignDir, "sources", sha+"*"))
+			if len(matches) > 0 {
+				if b, rerr := os.ReadFile(matches[0]); rerr == nil {
+					return string(b)
+				}
 			}
 		}
-		matches, _ := filepath.Glob(filepath.Join(campaignDir, "sources", sha+"*"))
-		if len(matches) > 0 {
-			if b, rerr := os.ReadFile(matches[0]); rerr == nil {
-				return string(b)
-			}
+		if mirrored, ok, merr := db.GetCampaignSource(ctx, opts.CampaignID, sha); merr == nil && ok {
+			return mirrored.Content
 		}
 		return ""
 	}
@@ -172,6 +177,8 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			trajs = append(trajs, Trajectory{
 				EpisodeID:       rootEpID,
 				CampaignID:      opts.CampaignID,
+				NodeID:          "root",
+				SourceSHA256:    baselineSHA,
 				ArchTag:         opts.ArchTag,
 				OracleVersion:   opts.OracleVersion,
 				Verdict:         "CONTROL_ONLY",
@@ -242,7 +249,14 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			}
 		}
 
-		afterSrc := readSource(s.SourceSHA256, s.SourceExt)
+		effSourceSHA := s.SourceSHA256
+		if s.PrunedSourceSHA256 != "" && confirmedGain[s.ID] > 0 {
+			effSourceSHA = s.PrunedSourceSHA256
+		}
+		afterSrc := readSource(effSourceSHA, s.SourceExt)
+		if afterSrc == "" && effSourceSHA != s.SourceSHA256 {
+			afterSrc = readSource(s.SourceSHA256, s.SourceExt)
+		}
 		parentSHA := s.ParentSHA256
 		if parentSHA == "" && (s.ParentID == "" || s.ParentID == "root") {
 			parentSHA = baselineSHA
@@ -294,6 +308,9 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		trajs = append(trajs, Trajectory{
 			EpisodeID:       s.ID,
 			CampaignID:      opts.CampaignID,
+			SubmissionID:    s.ID,
+			NodeID:          s.ID,
+			SourceSHA256:    effSourceSHA,
 			ParentID:        parentID,
 			Family:          s.Family,
 			ArchTag:         opts.ArchTag,
@@ -352,7 +369,7 @@ func foldVerifiedFrictionsIntoClusters(ctx context.Context, db *store.DB, campai
 			fclass := "friction:" + firstNonEmpty(g.PatternKey, g.Kind)
 			epIDs := g.Submissions
 			if len(epIDs) == 0 {
-				epIDs = []string{campaignID}
+				epIDs = []string{campaignID + ":root"}
 			}
 			traces := make([]string, 0, 1+len(g.Causes))
 			if strings.TrimSpace(g.Text) != "" {

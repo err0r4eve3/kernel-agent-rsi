@@ -9,9 +9,54 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
+
+type syncLineTee struct {
+	mu  sync.Mutex
+	dst io.Writer
+}
+
+type lineStreamWriter struct {
+	parent *syncLineTee
+	buf    bytes.Buffer
+}
+
+func (w *lineStreamWriter) Write(p []byte) (int, error) {
+	w.parent.mu.Lock()
+	defer w.parent.mu.Unlock()
+	total := len(p)
+	for len(p) > 0 {
+		nl := bytes.IndexByte(p, '\n')
+		if nl < 0 {
+			_, _ = w.buf.Write(p)
+			break
+		}
+		_, _ = w.buf.Write(p[:nl+1])
+		if err := w.flushUnderLock(); err != nil {
+			return total, err
+		}
+		p = p[nl+1:]
+	}
+	return total, nil
+}
+
+func (w *lineStreamWriter) flush() error {
+	w.parent.mu.Lock()
+	defer w.parent.mu.Unlock()
+	return w.flushUnderLock()
+}
+
+func (w *lineStreamWriter) flushUnderLock() error {
+	if w.buf.Len() == 0 {
+		return nil
+	}
+	_, err := w.parent.dst.Write(w.buf.Bytes())
+	w.buf.Reset()
+	return err
+}
 
 // waitDelay bounds how long Wait lingers on pipes held by descendants of an exited child.
 const waitDelay = 2 * time.Second
@@ -102,8 +147,12 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 	}
 	outBuf, errBuf := &tailBuffer{max: limit}, &tailBuffer{max: limit}
 	cmd.Stdout, cmd.Stderr = outBuf, errBuf
+	var outTee, errTee *lineStreamWriter
 	if opts.Tee != nil {
-		cmd.Stdout, cmd.Stderr = io.MultiWriter(outBuf, opts.Tee), io.MultiWriter(errBuf, opts.Tee)
+		slt := &syncLineTee{dst: opts.Tee}
+		outTee = &lineStreamWriter{parent: slt}
+		errTee = &lineStreamWriter{parent: slt}
+		cmd.Stdout, cmd.Stderr = io.MultiWriter(outBuf, outTee), io.MultiWriter(errBuf, errTee)
 	}
 
 	start := time.Now()
@@ -114,6 +163,12 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 		defer GuardGroup(cmd.Process.Pid)()
 	}
 	collect := func() RunResult {
+		if outTee != nil {
+			_ = outTee.flush()
+		}
+		if errTee != nil {
+			_ = errTee.flush()
+		}
 		res := RunResult{Duration: time.Since(start)}
 		res.Stdout, res.StdoutTruncated = outBuf.result()
 		res.Stderr, res.StderrTruncated = errBuf.result()

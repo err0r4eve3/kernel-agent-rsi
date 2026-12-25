@@ -1,0 +1,332 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// AuditCheck summarizes one logical-chain verification invariant.
+type AuditCheck struct {
+	Name   string `json:"name"`
+	Passed bool   `json:"passed"`
+	Detail string `json:"detail"`
+}
+
+// CampaignAuditReport summarizes end-to-end auditability across all 10 logical chains of a campaign.
+type CampaignAuditReport struct {
+	Campaign string       `json:"campaign"`
+	State    string       `json:"state"`
+	Passed   bool         `json:"passed"`
+	Checks   []AuditCheck `json:"checks"`
+}
+
+// Audit verifies that every logical chain of campaignID (contract, seal, source lineage DAG,
+// workspace restores, scheduler/probe receipts, session token parity, reviews, DataRSI multi-step
+// trajectories, attribution settlement, and close-reason integrity) is intact and auditable.
+func (s *CampaignService) Audit(ctx context.Context, campaignID string) (CampaignAuditReport, error) {
+	db, err := s.openDBReadOnly()
+	if err != nil {
+		// Fall back to regular open when DB does not exist yet.
+		db, err = s.openDB()
+		if err != nil {
+			return CampaignAuditReport{}, err
+		}
+	}
+	defer db.Close()
+
+	if strings.TrimSpace(campaignID) == "" {
+		ids, lerr := db.ListCampaignIDs(ctx)
+		if lerr != nil || len(ids) == 0 {
+			return CampaignAuditReport{}, fmt.Errorf("no campaigns found in %s", s.Root)
+		}
+		campaignID = ids[len(ids)-1]
+	}
+
+	c, err := db.GetCampaign(ctx, campaignID)
+	if err != nil {
+		return CampaignAuditReport{}, err
+	}
+	contract, err := db.GetCampaignContract(ctx, campaignID)
+	if err != nil {
+		return CampaignAuditReport{}, err
+	}
+	campDir := filepath.Join(s.Root, campaignID)
+	subs, err := db.ListSubmissions(ctx, campaignID, "")
+	if err != nil {
+		return CampaignAuditReport{}, err
+	}
+
+	rep := CampaignAuditReport{
+		Campaign: campaignID,
+		State:    c.State,
+		Passed:   true,
+	}
+	addCheck := func(name string, passed bool, detail string) {
+		if !passed {
+			rep.Passed = false
+		}
+		rep.Checks = append(rep.Checks, AuditCheck{Name: name, Passed: passed, Detail: detail})
+	}
+
+	// 1. Contract & surface version lock.
+	contractOK := contract.BaselineSHA256 != "" && contract.ConfigJSON != "" && contract.ConfigJSON != "{}"
+	addCheck("contract_and_surface", contractOK, fmt.Sprintf("baseline_sha=%s harness_version=%q surface_hash=%q verifier_rules_sha=%q",
+		shortSHA(contract.BaselineSHA256), contract.HarnessVersionID, shortSHA(contract.SurfaceHash), shortSHA(contract.VerifierRulesSHA256)))
+
+	// 2. Sealed manifests non-empty & verifiable where local files exist.
+	sealed, serr := db.ListSealedManifests(ctx, campaignID)
+	if serr != nil || len(sealed) == 0 {
+		addCheck("sealed_manifests", false, fmt.Sprintf("sealed_manifests rows=%d err=%v", len(sealed), serr))
+	} else {
+		tampered := 0
+		verifiedOnDisk := 0
+		for _, sm := range sealed {
+			absPath := "/" + strings.TrimPrefix(filepath.FromSlash(sm.RelPath), "/")
+			if b, rerr := os.ReadFile(absPath); rerr == nil {
+				verifiedOnDisk++
+				if hashContent(string(b)) != sm.SHA256 {
+					tampered++
+				}
+			}
+		}
+		addCheck("sealed_manifests", tampered == 0, fmt.Sprintf("pinned=%d verified_on_disk=%d tampered=%d", len(sealed), verifiedOnDisk, tampered))
+	}
+
+	// Helper to verify source availability (either in SQLite campaign_sources mirror or campaign sources/ dir).
+	mirroredBySHA := map[string]string{}
+	if msrcs, merr := db.ListCampaignSources(ctx, campaignID); merr == nil {
+		for _, ms := range msrcs {
+			mirroredBySHA[ms.SHA256] = ms.Content
+		}
+	}
+	verifySourceSHA := func(sha, ext string) bool {
+		if sha == "" {
+			return false
+		}
+		if content, ok := mirroredBySHA[sha]; ok {
+			return hashContent(content) == sha
+		}
+		if ext != "" {
+			if b, rerr := os.ReadFile(filepath.Join(campDir, "sources", sha+ext)); rerr == nil {
+				return hashContent(string(b)) == sha
+			}
+		}
+		matches, _ := filepath.Glob(filepath.Join(campDir, "sources", sha+"*"))
+		for _, mp := range matches {
+			if b, rerr := os.ReadFile(mp); rerr == nil && hashContent(string(b)) == sha {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 3. Complete source & lineage DAG closure (baseline -> submissions -> confirm -> multi-parent synthesis).
+	var lineageIssues []string
+	if !verifySourceSHA(contract.BaselineSHA256, "") {
+		lineageIssues = append(lineageIssues, "baseline source missing or hash mismatch")
+	}
+	knownNodes := map[string]string{"root": contract.BaselineSHA256}
+	for _, sub := range subs {
+		if !verifySourceSHA(sub.SourceSHA256, sub.SourceExt) {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s source %s unverifiable", sub.ID, shortSHA(sub.SourceSHA256)))
+		}
+		if sub.ParentID == "" {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s missing parent_id", sub.ID))
+		} else if sub.ParentID != "root" && knownNodes[sub.ParentID] == "" {
+			// Allow confirm pruned variant parent IDs.
+			baseParent := strings.TrimSuffix(sub.ParentID, dropoutSuffix)
+			if knownNodes[baseParent] == "" {
+				lineageIssues = append(lineageIssues, fmt.Sprintf("%s references unknown parent_id %s", sub.ID, sub.ParentID))
+			}
+		}
+		if sub.ParentSHA256 == "" {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s (%s) has empty parent_sha256", sub.ID, sub.Purpose))
+		} else if !verifySourceSHA(sub.ParentSHA256, sub.SourceExt) {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s parent_sha256 %s unverifiable", sub.ID, shortSHA(sub.ParentSHA256)))
+		}
+		for _, cp := range sub.ConstituentParents {
+			if cp.SourceSHA256 == "" || !verifySourceSHA(cp.SourceSHA256, sub.SourceExt) {
+				lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent %s (%s) unverifiable", sub.ID, cp.ParentID, shortSHA(cp.SourceSHA256)))
+			}
+		}
+		if sub.PrunedSourceSHA256 != "" && !verifySourceSHA(sub.PrunedSourceSHA256, sub.SourceExt) {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s pruned_source_sha256 %s unverifiable", sub.ID, shortSHA(sub.PrunedSourceSHA256)))
+		}
+		knownNodes[sub.ID] = sub.SourceSHA256
+	}
+	addCheck("source_lineage_dag", len(lineageIssues) == 0,
+		nonEmpty(strings.Join(lineageIssues, "; "), fmt.Sprintf("verified %d submission(s) + baseline (mirrored=%d)", len(subs), len(mirroredBySHA))))
+
+	// 4. Workspace restore events auditability.
+	wsEvents, _ := db.ListWorkspaceEvents(ctx, campaignID)
+	wsOK := true
+	var wsDetail string
+	for _, ev := range wsEvents {
+		if ev.RestoredSHA256 == "" || !verifySourceSHA(ev.RestoredSHA256, "") {
+			wsOK = false
+			wsDetail = fmt.Sprintf("workspace event #%d restored_sha256 %s unverifiable", ev.ID, shortSHA(ev.RestoredSHA256))
+			break
+		}
+	}
+	if wsDetail == "" {
+		wsDetail = fmt.Sprintf("events=%d", len(wsEvents))
+	}
+	addCheck("workspace_events", wsOK, wsDetail)
+
+	// 5. Scheduler receipts & probe events closure.
+	jobs, _ := db.ListSchedulerJobs(ctx, campaignID, 500)
+	probes, _ := db.ListProbeEvents(ctx, "", 500)
+	campProbes := 0
+	allowLegacyUnscopedProbes := contract.HarnessVersionID == ""
+	for _, pe := range probes {
+		if pe.CampaignID == campaignID || (allowLegacyUnscopedProbes && pe.CampaignID == "") {
+			campProbes++
+		}
+	}
+	hangingJobs := 0
+	skippedPreflights := 0
+	for _, j := range jobs {
+		if c.State == "closed" && (j.State == "QUEUED" || j.State == "RUNNING") {
+			hangingJobs++
+		}
+		if j.PreflightStatus == "skipped" {
+			skippedPreflights++
+		}
+	}
+	schedOK := hangingJobs == 0 && (len(subs) == 0 || (len(jobs) > 0 && skippedPreflights == 0 && campProbes > 0))
+	addCheck("scheduler_and_probes", schedOK, fmt.Sprintf("jobs=%d hanging=%d skipped_preflight=%d probe_events=%d",
+		len(jobs), hangingJobs, skippedPreflights, campProbes))
+
+	// 6. Session token ledger parity between CampaignEfficiency and DataRSI trajectory_audit.
+	eff := ComputeCampaignEfficiency(campDir, subs)
+	tAudits, aerr := datarsi.AuditCampaignTrajectories(ctx, db, db.Path(), campaignID)
+	tokenParityOK := true
+	tokenDetail := "no sessions recorded"
+	if eff != nil && eff.SessionsRun > 0 {
+		effBilled := datarsi.BilledEquivalentTokens(eff.UncachedInputTokens, eff.CacheCreationTokens, eff.CachedInputTokens, eff.OutputTokens)
+		var tokLed *datarsi.SessionTokenLedger
+		if aerr == nil && len(tAudits) > 0 {
+			tokLed = tAudits[0].Tokens
+		}
+		if tokLed == nil {
+			if effBilled > 0 {
+				tokenParityOK = false
+				tokenDetail = fmt.Sprintf("efficiency billed=%.1f but trajectory_audit session_tokens is nil (err=%v)", effBilled, aerr)
+			} else {
+				tokenDetail = fmt.Sprintf("sessions=%d (zero token usage emitted)", eff.SessionsRun)
+			}
+		} else {
+			diff := math.Abs(effBilled - tokLed.BilledEquivalentTokens)
+			tokenParityOK = diff < 0.5
+			tokenDetail = fmt.Sprintf("efficiency_billed=%.1f trajectory_billed=%.1f diff=%.2f",
+				effBilled, tokLed.BilledEquivalentTokens, diff)
+		}
+	}
+	addCheck("session_token_parity", tokenParityOK, tokenDetail)
+
+	// 7. Close reason integrity (0 submissions must not close as "finished").
+	closeReason := ""
+	if c.CloseReason != nil {
+		closeReason = *c.CloseReason
+	}
+	closeOK := !(c.State == "closed" && len(subs) == 0 && closeReason == "finished")
+	addCheck("close_reason_integrity", closeOK, fmt.Sprintf("state=%s submissions=%d close_reason=%q", c.State, len(subs), closeReason))
+
+	// 8. Reviews closure on closed campaigns.
+	reviews, _ := db.ListReviews(ctx, campaignID)
+	hasStopRev, hasPassedClaimRev := false, false
+	for _, rv := range reviews {
+		if rv.Kind == "stop" {
+			hasStopRev = true
+		}
+		if rv.Kind == "claim" && rv.Passed {
+			hasPassedClaimRev = true
+		}
+	}
+	hasConfirmedChamp := false
+	for _, sub := range subs {
+		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
+			var conf ConfirmOutcome
+			if json.Unmarshal([]byte(sub.ResultJSON), &conf) == nil && conf.Verdict == "CONFIRMED" && conf.Champion != "" {
+				hasConfirmedChamp = true
+			}
+		}
+	}
+	revOK := c.State != "closed" || (hasStopRev && (!hasConfirmedChamp || hasPassedClaimRev))
+	addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v",
+		len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev))
+
+	// 9. DataRSI trajectory 1:1 closure & multi-step TurnIndex monotonicity on closed campaigns.
+	trajs, _ := datarsi.ListTrajectories(ctx, db, campaignID)
+	trajBySub := make(map[string]datarsi.Trajectory, len(trajs))
+	turnByEp := make(map[string]int, len(trajs))
+	for _, tr := range trajs {
+		key := tr.SubmissionID
+		if key == "" {
+			key = tr.EpisodeID
+		}
+		trajBySub[key] = tr
+		turnByEp[tr.EpisodeID] = tr.TurnIndex
+	}
+	var trajIssues []string
+	if c.State == "closed" {
+		for _, sub := range subs {
+			if !sub.Terminal() || sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
+				continue
+			}
+			tr, ok := trajBySub[sub.ID]
+			if !ok {
+				trajIssues = append(trajIssues, fmt.Sprintf("missing trajectory for %s", sub.ID))
+				continue
+			}
+			if sub.ParentID != "" && sub.ParentID != "root" {
+				if pTurn, pok := turnByEp[sub.ParentID]; pok && tr.TurnIndex <= pTurn {
+					trajIssues = append(trajIssues, fmt.Sprintf("%s turn_index=%d <= parent %s turn_index=%d", sub.ID, tr.TurnIndex, sub.ParentID, pTurn))
+				}
+			}
+		}
+	}
+	addCheck("datarsi_trajectory_closure", len(trajIssues) == 0,
+		nonEmpty(strings.Join(trajIssues, "; "), fmt.Sprintf("trajectories=%d", len(trajs))))
+
+	// 10. Attribution settlement on closed campaigns.
+	unsettled := 0
+	if c.State == "closed" {
+		for _, sub := range subs {
+			if sub.State != store.SubmissionDone || sub.Purpose != campaign.PurposeScore {
+				continue
+			}
+			v := resultVerdict(sub)
+			if slices.Contains([]string{"", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR"}, v) {
+				continue
+			}
+			if sub.SettledAt == "" {
+				unsettled++
+			}
+		}
+	}
+	addCheck("attribution_settlement", unsettled == 0, fmt.Sprintf("unsettled_scored_submissions=%d", unsettled))
+
+	return rep, nil
+}
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func (s *CampaignService) openDBReadOnly() (*store.DB, error) {
+	return store.OpenReadOnly(filepath.Join(s.Root, "campaigns.db"))
+}

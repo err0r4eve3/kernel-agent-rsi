@@ -1,4 +1,4 @@
--- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 11).
+-- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 12).
 
 CREATE TABLE IF NOT EXISTS campaigns (
     id TEXT PRIMARY KEY,
@@ -150,6 +150,8 @@ CREATE TABLE IF NOT EXISTS playbook_bullets (
     helpful_count INTEGER NOT NULL DEFAULT 0,
     harmful_count INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    last_campaign_id TEXT NOT NULL DEFAULT '',
+    last_submission_id TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     UNIQUE (scope, section, content_hash)
 ) STRICT;
@@ -162,6 +164,9 @@ CREATE INDEX IF NOT EXISTS idx_playbook_scope ON playbook_bullets(scope, active,
 CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     episode_id TEXT PRIMARY KEY,
     campaign_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL DEFAULT '',
     chain_id TEXT NOT NULL,
     turn_index INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT NOT NULL DEFAULT '',
@@ -178,6 +183,11 @@ CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     discounted_sol_return REAL NOT NULL DEFAULT 0.0,
     compile_recovered INTEGER NOT NULL DEFAULT 0 CHECK (compile_recovered IN (0, 1)),
     is_anti_hack_negative INTEGER NOT NULL DEFAULT 0 CHECK (is_anti_hack_negative IN (0, 1)),
+    mask_sample INTEGER NOT NULL DEFAULT 0 CHECK (mask_sample IN (0, 1)),
+    mask_reason TEXT NOT NULL DEFAULT '',
+    process_credit REAL NOT NULL DEFAULT 0.0,
+    checklist_gain REAL NOT NULL DEFAULT 0.0,
+    semantic_regression INTEGER NOT NULL DEFAULT 0 CHECK (semantic_regression IN (0, 1)),
     template_hash TEXT NOT NULL DEFAULT '',
     difficulty_bucket TEXT NOT NULL DEFAULT 'medium',
     fail_class TEXT NOT NULL DEFAULT '',
@@ -231,6 +241,8 @@ CREATE INDEX IF NOT EXISTS idx_datarsi_clusters_campaign
 
 CREATE TABLE IF NOT EXISTS probe_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL DEFAULT '',
+    submission_id TEXT NOT NULL DEFAULT '',
     probe_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pass', 'warn', 'fail', 'error')),
@@ -265,6 +277,9 @@ CREATE TABLE IF NOT EXISTS campaign_contracts (
     campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
     config_json TEXT NOT NULL DEFAULT '{}',
     baseline_sha256 TEXT NOT NULL,
+    harness_version_id TEXT NOT NULL DEFAULT '',
+    surface_hash TEXT NOT NULL DEFAULT '',
+    verifier_rules_sha256 TEXT NOT NULL DEFAULT '',
     max_submissions INTEGER CHECK (max_submissions >= 0),
     max_gpu_ms INTEGER CHECK (max_gpu_ms >= 0),
     max_wall_ms INTEGER CHECK (max_wall_ms >= 0),
@@ -285,12 +300,17 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
     family TEXT NOT NULL DEFAULT '',
     hypothesis TEXT NOT NULL DEFAULT '',
     evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    constituent_parents_json TEXT NOT NULL DEFAULT '[]',
+    pruned_source_sha256 TEXT NOT NULL DEFAULT '',
+    injected_context_json TEXT NOT NULL DEFAULT '[]',
+    settled_attribution_at TEXT NOT NULL DEFAULT '',
     cases_json TEXT NOT NULL DEFAULT '[]',
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'infra', 'void')),
     worker_job TEXT NOT NULL DEFAULT '',
     retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
     zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1)),
     quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1)),
+    exempt_reason TEXT NOT NULL DEFAULT '',
     gpu_ms INTEGER NOT NULL DEFAULT 0,
     result_json TEXT NOT NULL DEFAULT '{}',
     reason TEXT NOT NULL DEFAULT '',
@@ -328,3 +348,26 @@ CREATE TABLE IF NOT EXISTS campaign_frictions (
     resolved_at TEXT,
     UNIQUE (campaign_id, source, signature)
 ) STRICT;
+
+-- SCHEMA_VERSION = 12 additions: offline single-DB source mirror & workspace restore audit trail.
+CREATE TABLE IF NOT EXISTS campaign_sources (
+    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL,
+    ext TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'candidate',
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, sha256)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS campaign_workspace_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    target_path TEXT NOT NULL,
+    prev_sha256 TEXT NOT NULL DEFAULT '',
+    restored_parent_id TEXT NOT NULL,
+    restored_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_campaign_ws_events ON campaign_workspace_events(campaign_id, id DESC);

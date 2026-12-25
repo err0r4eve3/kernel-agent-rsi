@@ -129,9 +129,15 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		}
 
 		// 1. Verified GAIN -> AdmitSlowFastPair (anti-poisoning gate) + positive edge + helpful bullet.
+		// ProcEvo semantic regressions (checklist maturity drop despite speedup) are blocked from pair/global promotion.
 		if v == "GAIN" {
 			if t.SOLDelta < cfg.MinSOLDelta && t.SpeedupPct < cfg.MinSpeedupPct {
 				continue // too small to teach, but no failure
+			}
+			subRef := firstNonEmpty(t.SubmissionID, t.EpisodeID)
+			if t.SemanticRegression {
+				rep.PairsSkipped++
+				continue
 			}
 			pk := pairKey(t.BottleneckTag, t.BeforeSlice, t.AfterSlice, t.DiffHunk)
 			if !seenPair[pk] {
@@ -187,17 +193,21 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", effArch, t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
 			}
 			deltas = append(deltas, store.PlaybookDelta{
-				Action:  "add",
-				Scope:   cfg.Scope,
-				Section: "win",
-				Content: content,
+				Action:       "add",
+				Scope:        cfg.Scope,
+				Section:      "win",
+				Content:      content,
+				CampaignID:   cfg.CampaignID,
+				SubmissionID: subRef,
 			})
 			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
 				deltas = append(deltas, store.PlaybookDelta{
-					Action:  "add",
-					Scope:   "global",
-					Section: "win",
-					Content: content,
+					Action:       "add",
+					Scope:        "global",
+					Section:      "win",
+					Content:      content,
+					CampaignID:   cfg.CampaignID,
+					SubmissionID: subRef,
 				})
 			}
 			continue

@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -31,6 +32,7 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 	if len(cfg.DeviceIndices) > 0 {
 		device = cfg.DeviceIndices[0]
 	}
+	var inspectWarn error
 	runInspect := func(sctx context.Context) error {
 		lockCtx, cancel := context.WithCancel(sctx) // no deadline: the inspection itself runs under this context
 		defer cancel()
@@ -40,7 +42,7 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 			if err == nil {
 				unlock()
 			}
-			return nil
+			return errors.New("inspect lock wait timed out (deferred to worker)")
 		}
 		if err != nil {
 			return err
@@ -48,28 +50,52 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 		defer unlock()
 		rep, err := cfg.Adapter.InspectWorkloads(held, cfg.Cases, inspectTimeout)
 		if err != nil {
+			inspectWarn = err
 			rep = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
 		}
-		b, err := json.MarshalIndent(rep, "", "  ")
-		if err != nil {
-			return err
+		b, merr := json.MarshalIndent(rep, "", "  ")
+		if merr != nil {
+			return merr
 		}
-		return os.WriteFile(path, b, 0o644)
+		if werr := os.WriteFile(path, b, 0o644); werr != nil {
+			return werr
+		}
+		if rep.Available && db != nil && campaignID != "" {
+			if absPath, aerr := filepath.Abs(path); aerr == nil {
+				_, _ = db.RecordSealedManifest(context.WithoutCancel(sctx), campaignID, "/", []string{strings.TrimPrefix(filepath.Clean(absPath), "/")})
+			}
+		}
+		return inspectWarn
 	}
 	if db == nil {
-		return runInspect(ctx)
+		err := runInspect(ctx)
+		if errors.Is(err, inspectWarn) {
+			return nil
+		}
+		return err
 	}
-	sched := scheduler.New(nil, nil, db)
+	pReg := probe.NewRegistry().WithStore(db).WithCampaign(campaignID, "")
+	pReg.Register(probe.NewFuncProbe("inspect-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
+		return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"cases": len(cfg.Cases)}}
+	}))
+	sched := scheduler.New(pReg, nil, db)
 	_, err := sched.Submit(ctx, scheduler.WorkItem{
+		ID:         fmt.Sprintf("%s-inspect-%d", nonEmpty(campaignID, "camp"), time.Now().UTC().UnixNano()),
 		CampaignID: campaignID,
 		Kind:       scheduler.ResourceGPU,
 		Slot:       fmt.Sprintf("slot-%d", device),
+		Preflight:  []string{"inspect-readiness"},
 		Execute:    runInspect,
 	})
+	// Keep campaign startup non-fatal when optional workload inspection fails or defers on a busy lock;
+	// the scheduler_jobs receipt now accurately records FAILED instead of masking it as SUCCEEDED.
+	if err != nil && (inspectWarn != nil || strings.Contains(err.Error(), "deferred to worker")) {
+		return nil
+	}
 	return err
 }
 
-func stageDreamOnConfirmedCampaign(root, explicitMemRoot, campaignID string) {
+func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, explicitMemRoot, campaignID string) {
 	memDir := strings.TrimSpace(explicitMemRoot)
 	if memDir == "" || strings.EqualFold(memDir, "none") || strings.EqualFold(memDir, "off") || strings.EqualFold(memDir, "disabled") {
 		memDir = filepath.Join(root, "memory")
@@ -79,11 +105,34 @@ func stageDreamOnConfirmedCampaign(root, explicitMemRoot, campaignID string) {
 	}
 	ms, err := memory.Open(memDir, nil)
 	if err != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_open_memory_failed", err)
 		return
 	}
 	defer ms.Close()
 	runID := "campaign-" + memory.SafeID(campaignID)
-	_, _ = rsi.Dream(ms, runID, rsi.DeterministicSynthesizer)
+	dreamRes, derr := rsi.Dream(ms, runID, rsi.DeterministicSynthesizer)
+	if derr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_failed", derr)
+		return
+	}
+	if dreamRes.StagingDir == "" || len(dreamRes.StagedNotes) == 0 {
+		return
+	}
+	rec, gerr := rsi.RunGate(ms, rsi.GateConfig{
+		RunID:      runID,
+		StagingDir: dreamRes.StagingDir,
+	})
+	if gerr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_error", gerr)
+		return
+	}
+	if !rec.Passed {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_rejected", fmt.Errorf("reasons=%v", rec.Reasons))
+		return
+	}
+	if aerr := rsi.Apply(ms, runID); aerr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_apply_failed", aerr)
+	}
 }
 
 // Worker evaluates the waiting submissions of a campaign. The queue starts it in its own process.
@@ -188,7 +237,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		Family:      bestSub.Family,
 		Hypothesis:  fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo),
 		WaitSeconds: waitSec,
-	}, true)
+	}, submitInternalOpts{quotaExempt: true, exemptReason: "pre_finish_quick"})
 	if err != nil {
 		return false
 	}
@@ -236,12 +285,12 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		}
 		sweepWait = &waitSec
 	}
-	raw, err := s.Sweep(ctx, tools.CampaignSweepArgs{
+	raw, err := s.sweepWithOpts(ctx, tools.CampaignSweepArgs{
 		Campaign:    o.ID,
 		Mode:        "synthesize",
 		WaitSeconds: sweepWait,
 		Promote:     true,
-	})
+	}, true)
 	if err != nil {
 		return false
 	}
@@ -290,6 +339,11 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 		return CampaignExportReply{}, err
 	}
 	defer closeDB()
+	if sealed, lerr := o.DB.ListSealedManifests(ctx, o.ID); lerr == nil && len(sealed) > 0 {
+		if err := o.VerifySealed(ctx); err != nil {
+			return CampaignExportReply{}, fmt.Errorf("cannot export from tampered campaign %q: %w", o.ID, err)
+		}
+	}
 	c, err := o.DB.GetCampaign(ctx, o.ID)
 	if err != nil {
 		return CampaignExportReply{}, err
@@ -306,6 +360,11 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 		srcPath = o.SourcePath(rep.Champion.SourceSHA, filepath.Ext(o.baseline))
 	}
 	data, err := os.ReadFile(srcPath)
+	if errors.Is(err, os.ErrNotExist) && rep.Champion.SourceSHA != "" {
+		if mirrored, ok, merr := o.DB.GetCampaignSource(ctx, o.ID, rep.Champion.SourceSHA); merr == nil && ok {
+			data, err = []byte(mirrored.Content), nil
+		}
+	}
 	if err != nil {
 		return CampaignExportReply{}, fmt.Errorf("read confirmed champion source %s: %w", srcPath, err)
 	}

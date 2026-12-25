@@ -345,10 +345,31 @@ run_selftest() {
   printf 'package search\nfunc RecallForMode() string { return "global" }\n' > "$bad_root/internal/search/long_horizon.go"
   printf 'package datarsi\nfunc CurateOnline() string { return "campaign-only" }\n' > "$bad_root/internal/datarsi/online_curate.go"
   printf 'package harness\nfunc synthesizeEvalTasksFromDB() []string { return []string{"# Slow->Fast Lessons"} }\n' > "$bad_root/internal/harness/rsi_loop.go"
+  # Bad C13-C15 (2026-12-25 auditability closure): write-only ratchet_pool.json, dead gain_pct schema in eligibleForGateRetest, and silent _ = IngestCampaignLedger
+  cat > "$bad_root/internal/search/campaign_rsi_bridge.go" <<'EOF_BAD_BRIDGE'
+package search
+
+import "os"
+
+func updateRatchetPool() {
+	_ = os.WriteFile("ratchet_pool.json", []byte("[]"), 0o644)
+}
+
+func eligibleForGateRetest() bool {
+	var res struct {
+		GainPct float64 `json:"gain_pct"`
+	}
+	return res.GainPct > 0
+}
+
+func runCloseEpochRSI() {
+	_, _ = IngestCampaignLedger()
+}
+EOF_BAD_BRIDGE
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header"; do
+  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure]" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"

@@ -200,12 +200,26 @@ func (r *singleRun) prepareVars() error {
 	return nil
 }
 
+func hasCompilerResourceDiag(stderr string) bool {
+	low := strings.ToLower(stderr)
+	for _, kw := range []string{
+		"ptxas", "vgpr", "sgpr", "agpr", "mtreg", "streg", "lds", "wsm", "bsm",
+		"scratch", "spill", "stack frame", "function properties", "registers", "shared mem",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // compile builds or reuses the artifact. done means a structured failure was already emitted.
 func (r *singleRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
 	stampPath := filepath.Join(r.evalStateDir, filepath.Base(r.artifact)+".karsi-stamp")
+	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd, r.buildFP)
 	unlockCompile, lerr := lockFile(r.ctx, r.artifact+".lock")
 	if lerr != nil {
@@ -217,20 +231,21 @@ func (r *singleRun) compile() (done bool, err error) {
 		t := true
 		r.compileOK = &t
 		r.artifactReused = true
+		if cachedDiag, derr := os.ReadFile(diagPath); derr == nil && len(cachedDiag) > 0 {
+			r.compileStderr = string(cachedDiag)
+			if hasCompilerResourceDiag(r.compileStderr) {
+				r.ptxasRaw = r.compileStderr
+			}
+		}
 	}
 	if !r.artifactReused {
 		_, cErr, err := r.runStep(r.spec.CompileCmd, r.vars)
 		r.compileStderr = boundDiag(cErr)
-		lowStderr := strings.ToLower(r.compileStderr)
-		if strings.Contains(lowStderr, "ptxas") ||
-			strings.Contains(lowStderr, "vgpr") ||
-			strings.Contains(lowStderr, "sgpr") ||
-			strings.Contains(lowStderr, "agpr") ||
-			strings.Contains(lowStderr, "mtreg") ||
-			strings.Contains(lowStderr, "lds") ||
-			strings.Contains(lowStderr, "scratch") ||
-			strings.Contains(lowStderr, "registers") {
+		if hasCompilerResourceDiag(r.compileStderr) {
 			r.ptxasRaw = r.compileStderr
+		}
+		if err == nil && r.compileStderr != "" {
+			_ = os.WriteFile(diagPath, []byte(r.compileStderr), 0o644)
 		}
 		if err != nil {
 			cStage := classifyCheckErrorStage(r.compileStderr)

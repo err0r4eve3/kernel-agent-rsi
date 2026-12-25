@@ -143,7 +143,7 @@ func TestMACACppRedlinesAndFirstScreenKBPinning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("kb.Load: %v", err)
 	}
-	macaCards := firstScreenKBIndex(kbs, "xcore1500", "soft_fp8_moe.cu")
+	macaCards := firstScreenKBIndex(kbs, "xcore1500", "soft_fp8_moe.cu", "")
 	macaJoined := strings.Join(macaCards, "\n")
 	if !strings.Contains(macaJoined, "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap") {
 		t.Fatalf("expected mxcc trap card pinned for MACA C++:\n%s", macaJoined)
@@ -151,7 +151,7 @@ func TestMACACppRedlinesAndFirstScreenKBPinning(t *testing.T) {
 	if !strings.Contains(macaJoined, "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit") {
 		t.Fatalf("expected MoE Resident-A card pinned for MACA MoE C++:\n%s", macaJoined)
 	}
-	rocmCards := firstScreenKBIndex(kbs, "gfx1100", "soft_fp8_moe.cu")
+	rocmCards := firstScreenKBIndex(kbs, "gfx1100", "soft_fp8_moe.cu", "")
 	if strings.Contains(strings.Join(rocmCards, "\n"), "karsi::maca.xcore.") {
 		t.Fatalf("MACA cards must not leak into ROCm firstScreenKBIndex:\n%s", strings.Join(rocmCards, "\n"))
 	}

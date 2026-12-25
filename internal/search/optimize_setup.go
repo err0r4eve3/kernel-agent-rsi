@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
@@ -45,8 +47,18 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 		r.cfg.T1Resident.DeviceIndex = r.defaultDev
 	}
 	if r.cfg.VerifierRulesDir != "" {
-		if rules, rerr := harness.LoadVerifierRules(r.cfg.VerifierRulesDir); rerr == nil {
+		rules, rerr := harness.LoadVerifierRules(r.cfg.VerifierRulesDir)
+		if rerr == nil {
 			r.evolvedRules = rules
+		} else if !errors.Is(rerr, os.ErrNotExist) && r.cfg.Store != nil {
+			_, _, _ = r.cfg.Store.RecordFriction(ctx, store.Friction{
+				CampaignID: r.cfg.CampaignID,
+				Source:     store.FrictionEngine,
+				Kind:       "tool-failure",
+				Signature:  "verifier_rules:load_failed",
+				Tool:       "verifier_rules",
+				Text:       fmt.Sprintf("failed to load verifier_rules.json from %s: %v", r.cfg.VerifierRulesDir, rerr),
+			})
 		}
 	}
 	r.initEpisodePrefix()
@@ -220,6 +232,9 @@ func (r *optimizeRun) initProbes() {
 	if r.cfg.Store != nil {
 		r.probeReg.WithStore(r.cfg.Store)
 	}
+	if r.cfg.CampaignID != "" {
+		r.probeReg.WithCampaign(r.cfg.CampaignID, "")
+	}
 	if r.cfg.HostGuard != nil && (r.cfg.HostGuard.MinFreeMemMB > 0 || r.cfg.HostGuard.MaxRunnableProcs > 0) {
 		r.probeReg.Register(probe.HostProbe{Config: probe.HostConfig{
 			ID:               "host",
@@ -235,7 +250,24 @@ func (r *optimizeRun) initProbes() {
 			DeviceIndex: r.defaultDev,
 		}); gerr == nil {
 			r.probeReg.Register(gp)
+			if !slices.Contains(r.preflightIDs, gp.ID()) {
+				r.preflightIDs = append(r.preflightIDs, gp.ID())
+			}
 		}
+	}
+	// Always register a zero-overhead control readiness probe when no explicit preflight probe is active,
+	// so every scheduled GPU/Profile job produces an attributable probe_events row instead of "skipped".
+	if len(r.preflightIDs) == 0 {
+		ctrlPath := r.cfg.ControlPath
+		r.probeReg.Register(probe.NewFuncProbe("control-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
+			if ctrlPath != "" {
+				if st, err := os.Stat(ctrlPath); err != nil || st.Size() == 0 {
+					return probe.Report{Status: probe.StatusWarn, Reasons: []string{"control source unavailable during preflight"}}
+				}
+			}
+			return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"device_index": r.defaultDev}}
+		}))
+		r.preflightIDs = append(r.preflightIDs, "control-readiness")
 	}
 	r.sched = r.cfg.Scheduler
 	if r.sched == nil {
@@ -356,7 +388,7 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	return rep, nil
 }
 
-// runProfile profiles one source. When there is no output, reason tells why.
+// runProfile profiles one source via the unified scheduler (ResourceProfile) so lock paths and receipts stay unified.
 func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []int, backendOverride string) (usedBackend, text, reason string) {
 	eff := strings.ToLower(strings.TrimSpace(backendOverride))
 	if eff == "" {
@@ -366,12 +398,34 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 		cases = selectProfileCases(r.cfg.Cases, nil)
 	}
 	cacheDir := r.sourceCacheDir(srcPath)
-	lctx, unlock, err := adapter.LockDevice(ctx, r.defaultDev)
-	if err != nil {
-		return "none", "", "GPU lock: " + err.Error()
+	runLocked := func(sctx context.Context) error {
+		lctx, unlock, err := adapter.LockDevice(sctx, r.defaultDev)
+		if err != nil {
+			usedBackend, text, reason = "none", "", "GPU lock: "+err.Error()
+			return err
+		}
+		defer unlock()
+		usedBackend, text, reason = r.runProfileLocked(lctx, srcPath, cases, eff, cacheDir)
+		return nil
 	}
-	defer unlock()
+	if r.sched != nil {
+		r.gpuJobSeq++
+		jobID := fmt.Sprintf("%s-profile-%d", nonEmpty(r.activeSubID, nonEmpty(r.campaignID, "opt")), r.gpuJobSeq)
+		_, _ = r.sched.Submit(ctx, scheduler.WorkItem{
+			ID:         jobID,
+			CampaignID: r.campaignID,
+			Kind:       scheduler.ResourceProfile,
+			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
+			Preflight:  r.preflightIDs,
+			Execute:    runLocked,
+		})
+		return usedBackend, text, reason
+	}
+	_ = runLocked(ctx)
+	return usedBackend, text, reason
+}
 
+func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cases []int, eff, cacheDir string) (usedBackend, text, reason string) {
 	var reasons []string
 	resident := func() string {
 		if r.cfg.T1Resident == nil {

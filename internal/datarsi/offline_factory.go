@@ -23,10 +23,12 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	if err := EnsureSchema(ctx, db); err != nil {
 		return nil, err
 	}
-	q := `SELECT episode_id, campaign_id, chain_id, turn_index, parent_id, family,
+	q := `SELECT episode_id, campaign_id, submission_id, node_id, source_sha256,
+	             chain_id, turn_index, parent_id, family,
 	             bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
 	             regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
 	             compile_recovered, is_anti_hack_negative, mask_sample, mask_reason,
+	             process_credit, checklist_gain, semantic_regression,
 	             template_hash, difficulty_bucket,
 	             fail_class, cases_json, before_slice, after_slice, diff_hunk,
 	             trace_excerpt, summary, created_at
@@ -45,13 +47,16 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	var out []Trajectory
 	for rows.Next() {
 		var t Trajectory
-		var reg, rec, anti, msk int
+		var reg, rec, anti, msk, semReg int
 		var casesJSON string
 		if err := rows.Scan(
-			&t.EpisodeID, &t.CampaignID, &t.ChainID, &t.TurnIndex, &t.ParentID, &t.Family,
+			&t.EpisodeID, &t.CampaignID, &t.SubmissionID, &t.NodeID, &t.SourceSHA256,
+			&t.ChainID, &t.TurnIndex, &t.ParentID, &t.Family,
 			&t.BottleneckTag, &t.ArchTag, &t.OracleVersion, &t.Verdict, &t.OriginalVerdict,
 			&reg, &t.SOLScore, &t.SOLDelta, &t.SpeedupPct, &t.DiscountedSOLReturn,
-			&rec, &anti, &msk, &t.MaskReason, &t.TemplateHash, &t.DifficultyBucket,
+			&rec, &anti, &msk, &t.MaskReason,
+			&t.ProcessCredit, &t.ChecklistGain, &semReg,
+			&t.TemplateHash, &t.DifficultyBucket,
 			&t.FailClass, &casesJSON, &t.BeforeSlice, &t.AfterSlice, &t.DiffHunk,
 			&t.TraceExcerpt, &t.Summary, &t.CreatedAt,
 		); err != nil {
@@ -61,6 +66,7 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 		t.CompileRecovered = rec != 0
 		t.IsAntiHackNegative = anti != 0
 		t.MaskSample = msk != 0
+		t.SemanticRegression = semReg != 0
 		_ = json.Unmarshal([]byte(casesJSON), &t.Cases)
 		out = append(out, t)
 	}
@@ -499,6 +505,8 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		var rescued []Trajectory
 		for gk, items := range byGrp {
 			minR, maxR := items[0].DiscountedSOLReturn, items[0].DiscountedSOLReturn
+			p0 := procAttr.credits[items[0].EpisodeID].processCredit
+			minP, maxP := p0, p0
 			hasGain := false
 			for _, it := range items {
 				if it.DiscountedSOLReturn < minR {
@@ -507,11 +515,18 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 				if it.DiscountedSOLReturn > maxR {
 					maxR = it.DiscountedSOLReturn
 				}
+				pc := procAttr.credits[it.EpisodeID].processCredit
+				if pc < minP {
+					minP = pc
+				}
+				if pc > maxP {
+					maxP = pc
+				}
 				if it.Verdict == "GAIN" {
 					hasGain = true
 				}
 			}
-			if maxR-minR > 1e-9 {
+			if maxR-minR > 1e-9 || maxP-minP > 1e-9 {
 				keepGrp[gk] = true
 				continue
 			}
@@ -739,6 +754,7 @@ type RegradeRebuildConfig struct {
 	MaxPerTemplateHash  int
 	DiscountGamma       float64
 	SOLFloorFactor      float64
+	RescueResidualHints bool
 	Verifier            *verify.Client
 }
 
@@ -853,16 +869,17 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 	for _, a := range arms {
 		dsID := fmt.Sprintf("%s-%s-%s", firstNonEmpty(cfg.CampaignID, "all"), a.arm, stamp)
 		m, eerr := ExportDatasetArm(ctx, db, ExportArmOptions{
-			CampaignID:         cfg.CampaignID,
-			Arm:                a.arm,
-			DatasetID:          dsID,
-			ParentDatasetID:    parentID,
-			OracleVersion:      oracleVer,
-			OutPath:            filepath.Join(cfg.OutDir, a.file),
-			MaxPerTemplateHash: cfg.MaxPerTemplateHash,
-			DiscountGamma:      cfg.DiscountGamma,
-			SOLFloorFactor:     cfg.SOLFloorFactor,
-			Verifier:           cfg.Verifier,
+			CampaignID:          cfg.CampaignID,
+			Arm:                 a.arm,
+			DatasetID:           dsID,
+			ParentDatasetID:     parentID,
+			OracleVersion:       oracleVer,
+			OutPath:             filepath.Join(cfg.OutDir, a.file),
+			MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
+			DiscountGamma:       cfg.DiscountGamma,
+			SOLFloorFactor:      cfg.SOLFloorFactor,
+			RescueResidualHints: cfg.RescueResidualHints,
+			Verifier:            cfg.Verifier,
 		})
 		if eerr != nil {
 			return RegradeRebuildReport{}, eerr

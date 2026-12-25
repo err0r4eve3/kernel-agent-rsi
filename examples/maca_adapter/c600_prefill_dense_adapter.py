@@ -223,6 +223,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
         return proc.returncode
     summary = extract_maca_resource_summary(proc.stdout + "\n" + proc.stderr)
     out.with_suffix(out.suffix + ".resources.json").write_text(json.dumps(summary), encoding="utf-8")
+    diag_out = (proc.stderr or proc.stdout).strip()
+    if diag_out:
+        sys.stderr.write(diag_out + "\n")
     return 0
 
 
@@ -271,6 +274,10 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
         failures: list[str] = []
         root_samples_dir = os.environ.get("C600_ROOT_SAMPLES_DIR", "").strip()
         cand_samples_dir = os.environ.get("DENSE_SAMPLE_DIR", "").strip()
+        if not cand_samples_dir:
+            isolated_samples = artifact.parent / f"samples_s{args.seed}"
+            if isolated_samples.is_dir():
+                cand_samples_dir = str(isolated_samples)
         for cid in ids:
             cname = _CASE_BY_ID[cid]["name"]
             row = rows_by_name.get(cname)
@@ -322,17 +329,25 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 return 1
             soft = (row.get("kernel_sum") or {}).get("soft_fp8") or {}
             calls = soft.get("calls") or []
-            if len(calls) != 12 or any(len(c.get("kernels") or []) != 1 for c in calls):
+            want_samples = int(getattr(args, "samples", 12) or 12)
+            if not calls or any(len(c.get("kernels") or []) != 1 for c in calls):
+                sys.stderr.write(f"bench-multi case{cid} ({cname}): expected calls with exactly 1 fused kernel each\n")
+                return 1
+            if want_samples == 12 and len(calls) != 12:
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): expected 12 calls with exactly 1 fused kernel each\n")
                 return 1
             durations_us = [float(c["kernels"][0]["duration_us"]) for c in calls]
+            if 0 < want_samples < len(durations_us):
+                durations_us = durations_us[:want_samples]
             if not all(math.isfinite(v) and v > 0 for v in durations_us):
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): invalid kernel duration_us\n")
                 return 1
-            mean_us = sum(durations_us) / len(durations_us)
+            ordered = sorted(durations_us)
+            mid = len(ordered) // 2
+            median_us = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
             entry: dict[str, Any] = {
                 "samples_us": durations_us,
-                "gpu_event_us": mean_us,
+                "gpu_event_us": median_us,
             }
             for k in ("n_regs", "n_spills", "shared_bytes"):
                 if k in res_info:

@@ -221,6 +221,7 @@ func (r *multiRun) compile() (done bool, err error) {
 		return false, nil
 	}
 	stampPath := artifact + ".karsi-stamp"
+	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
 	unlock, lerr := lockFile(r.ctx, artifact+".lock")
 	if lerr != nil {
@@ -231,12 +232,24 @@ func (r *multiRun) compile() (done bool, err error) {
 		t := true
 		r.compileOK = &t
 		r.artifactReused = true
+		if cachedDiag, derr := os.ReadFile(diagPath); derr == nil && len(cachedDiag) > 0 {
+			r.compileStderr = string(cachedDiag)
+			if hasCompilerResourceDiag(r.compileStderr) {
+				r.ptxasRaw = r.compileStderr
+			}
+		}
 	}
 	if !r.artifactReused {
 		cVars := cloneVars(r.baseVars)
 		cVars["case"] = strconv.Itoa(r.cases[0])
 		_, cErr, err := r.runStep(r.spec.CompileCmd, cVars)
 		r.compileStderr = boundDiag(cErr)
+		if hasCompilerResourceDiag(r.compileStderr) {
+			r.ptxasRaw = r.compileStderr
+		}
+		if err == nil && r.compileStderr != "" {
+			_ = os.WriteFile(diagPath, []byte(r.compileStderr), 0o644)
+		}
 		if err != nil {
 			unlock()
 			cStage := classifyCheckErrorStage(r.compileStderr)

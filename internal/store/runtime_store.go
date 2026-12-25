@@ -10,16 +10,18 @@ import (
 
 // ProbeEvent is one persisted record emitted by internal/probe.
 type ProbeEvent struct {
-	ID          int64          `json:"id"`
-	ProbeID     string         `json:"probe_id"`
-	Kind        string         `json:"kind"`
-	Status      string         `json:"status"`
-	Coverage    string         `json:"coverage"`
-	Metrics     map[string]any `json:"metrics,omitempty"`
-	Reasons     []string       `json:"reasons,omitempty"`
-	ArtifactRef string         `json:"artifact_ref,omitempty"`
-	DurationMs  int64          `json:"duration_ms"`
-	CreatedAt   string         `json:"created_at"`
+	ID           int64          `json:"id"`
+	CampaignID   string         `json:"campaign_id,omitempty"`
+	SubmissionID string         `json:"submission_id,omitempty"`
+	ProbeID      string         `json:"probe_id"`
+	Kind         string         `json:"kind"`
+	Status       string         `json:"status"`
+	Coverage     string         `json:"coverage"`
+	Metrics      map[string]any `json:"metrics,omitempty"`
+	Reasons      []string       `json:"reasons,omitempty"`
+	ArtifactRef  string         `json:"artifact_ref,omitempty"`
+	DurationMs   int64          `json:"duration_ms"`
+	CreatedAt    string         `json:"created_at"`
 }
 
 // SchedulerJob is one persisted work-item receipt emitted by internal/scheduler.
@@ -68,9 +70,9 @@ func (d *DB) RecordProbeEvent(ctx context.Context, ev ProbeEvent) (int64, error)
 	var id int64
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
-INSERT INTO probe_events (probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			ev.ProbeID, ev.Kind, ev.Status, cov, metricsJSON, reasonsJSON, ev.ArtifactRef, ev.DurationMs, ts,
+INSERT INTO probe_events (campaign_id, submission_id, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ev.CampaignID, ev.SubmissionID, ev.ProbeID, ev.Kind, ev.Status, cov, metricsJSON, reasonsJSON, ev.ArtifactRef, ev.DurationMs, ts,
 		)
 		if err != nil {
 			return err
@@ -89,18 +91,26 @@ func (d *DB) ListProbeEvents(ctx context.Context, kind string, limit int) ([]Pro
 	if limit <= 0 {
 		limit = 20
 	}
+	cols, _ := tableColumns(ctx, d.sql, "probe_events")
+	cExpr, sExpr := "''", "''"
+	if len(cols) == 0 || cols["campaign_id"] {
+		cExpr = "campaign_id"
+	}
+	if len(cols) == 0 || cols["submission_id"] {
+		sExpr = "submission_id"
+	}
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if strings.TrimSpace(kind) != "" {
-		rows, err = d.sql.QueryContext(ctx, `
-SELECT id, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
-FROM probe_events WHERE kind = ? ORDER BY id DESC LIMIT ?`, strings.TrimSpace(kind), limit)
+		rows, err = d.sql.QueryContext(ctx, fmt.Sprintf(`
+SELECT id, %s, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
+FROM probe_events WHERE kind = ? ORDER BY id DESC LIMIT ?`, cExpr, sExpr), strings.TrimSpace(kind), limit)
 	} else {
-		rows, err = d.sql.QueryContext(ctx, `
-SELECT id, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
-FROM probe_events ORDER BY id DESC LIMIT ?`, limit)
+		rows, err = d.sql.QueryContext(ctx, fmt.Sprintf(`
+SELECT id, %s, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
+FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 	}
 	if err != nil {
 		return nil, err
@@ -111,7 +121,7 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, limit)
 	for rows.Next() {
 		var ev ProbeEvent
 		var mRaw, rRaw string
-		if err := rows.Scan(&ev.ID, &ev.ProbeID, &ev.Kind, &ev.Status, &ev.Coverage, &mRaw, &rRaw, &ev.ArtifactRef, &ev.DurationMs, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.ID, &ev.CampaignID, &ev.SubmissionID, &ev.ProbeID, &ev.Kind, &ev.Status, &ev.Coverage, &mRaw, &rRaw, &ev.ArtifactRef, &ev.DurationMs, &ev.CreatedAt); err != nil {
 			return nil, err
 		}
 		if mRaw != "" && mRaw != "{}" {

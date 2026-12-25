@@ -65,24 +65,28 @@ type ExperienceEdge struct {
 
 // PlaybookBullet is one itemized ACE (ICLR 2026) delta-updated context bullet.
 type PlaybookBullet struct {
-	ID           string
-	Scope        string
-	Section      string
-	Content      string
-	ContentHash  string
-	HelpfulCount int
-	HarmfulCount int
-	Active       bool
-	UpdatedAt    string
+	ID               string
+	Scope            string
+	Section          string
+	Content          string
+	ContentHash      string
+	HelpfulCount     int
+	HarmfulCount     int
+	Active           bool
+	LastCampaignID   string
+	LastSubmissionID string
+	UpdatedAt        string
 }
 
 // PlaybookDelta describes one incremental update against playbook_bullets (never wholesale rewrite).
 type PlaybookDelta struct {
-	Action  string // add | bump_helpful | bump_harmful | deactivate
-	ID      string
-	Scope   string
-	Section string
-	Content string
+	Action       string // add | bump_helpful | bump_harmful | deactivate
+	ID           string
+	Scope        string
+	Section      string
+	Content      string
+	CampaignID   string
+	SubmissionID string
 }
 
 // ActiveContextRequest bounds KOPE-style active context assembly within a fixed byte budget.
@@ -450,19 +454,26 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 				}
 				if _, err := conn.ExecContext(ctx, `
 					INSERT INTO playbook_bullets (
-						id, scope, section, content, content_hash, helpful_count, harmful_count, active, updated_at
-					) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?)
+						id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
+					) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)
 					ON CONFLICT(scope, section, content_hash) DO UPDATE SET
 						helpful_count = playbook_bullets.helpful_count + 1,
+						last_campaign_id = CASE WHEN excluded.last_campaign_id <> '' THEN excluded.last_campaign_id ELSE playbook_bullets.last_campaign_id END,
+						last_submission_id = CASE WHEN excluded.last_submission_id <> '' THEN excluded.last_submission_id ELSE playbook_bullets.last_submission_id END,
 						updated_at = excluded.updated_at`,
-					id, scope, section, content, ch, ts,
+					id, scope, section, content, ch, dl.CampaignID, dl.SubmissionID, ts,
 				); err != nil {
 					return err
 				}
 			case "bump_helpful":
-				if _, err := conn.ExecContext(ctx,
-					`UPDATE playbook_bullets SET helpful_count = helpful_count + 1, updated_at = ? WHERE id = ?`,
-					ts, dl.ID,
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE playbook_bullets
+					SET helpful_count = helpful_count + 1,
+					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
+					    updated_at = ?
+					WHERE id = ?`,
+					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
 				); err != nil {
 					return err
 				}
@@ -471,16 +482,23 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 					UPDATE playbook_bullets
 					SET harmful_count = harmful_count + 1,
 					    active = CASE WHEN section = 'provisional' AND helpful_count = 0 THEN 0 ELSE active END,
+					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
 					    updated_at = ?
 					WHERE id = ?`,
-					ts, dl.ID,
+					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
 				); err != nil {
 					return err
 				}
 			case "deactivate":
-				if _, err := conn.ExecContext(ctx,
-					`UPDATE playbook_bullets SET active = 0, updated_at = ? WHERE id = ?`,
-					ts, dl.ID,
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE playbook_bullets
+					SET active = 0,
+					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
+					    updated_at = ?
+					WHERE id = ?`,
+					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
 				); err != nil {
 					return err
 				}
@@ -500,12 +518,20 @@ func (d *DB) ListActivePlaybookBullets(ctx context.Context, scope string, limit 
 	if strings.TrimSpace(scope) == "" {
 		scope = "global"
 	}
-	rows, err := d.sql.QueryContext(ctx, `
-		SELECT id, scope, section, content, content_hash, helpful_count, harmful_count, active, updated_at
+	cols, _ := tableColumns(ctx, d.sql, "playbook_bullets")
+	cExpr, sExpr := "''", "''"
+	if len(cols) == 0 || cols["last_campaign_id"] {
+		cExpr = "last_campaign_id"
+	}
+	if len(cols) == 0 || cols["last_submission_id"] {
+		sExpr = "last_submission_id"
+	}
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, scope, section, content, content_hash, helpful_count, harmful_count, active, %s, %s, updated_at
 		FROM playbook_bullets
 		WHERE active = 1 AND (scope = ? OR scope = 'global')
 		ORDER BY (helpful_count - 2 * harmful_count) DESC, helpful_count DESC, updated_at DESC
-		LIMIT ?`, scope, limit,
+		LIMIT ?`, cExpr, sExpr), scope, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -517,7 +543,7 @@ func (d *DB) ListActivePlaybookBullets(ctx context.Context, scope string, limit 
 		var act int
 		if err := rows.Scan(
 			&b.ID, &b.Scope, &b.Section, &b.Content, &b.ContentHash,
-			&b.HelpfulCount, &b.HarmfulCount, &act, &b.UpdatedAt,
+			&b.HelpfulCount, &b.HarmfulCount, &act, &b.LastCampaignID, &b.LastSubmissionID, &b.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -805,6 +831,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 
 var knownArchMarkers = []string{
 	"gfx1100", "gfx942", "gfx90a", "c600", "maca", "metax",
+	"xcore1500", "xcore1000", "xcore1600", "xcore",
 	"sm_90", "sm_89", "sm_80", "hopper", "ampere", "rdna3", "cdna3",
 	"warp64", "warp128", "wave32", "wave64",
 }

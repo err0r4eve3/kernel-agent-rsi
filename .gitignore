@@ -6,6 +6,8 @@ runs/
 attempts/
 results/
 .state/
+.karsi/
+.karsi-campaigns/
 .karsi-memory/
 .karsi-rsi-state/
 .karsi-queue/

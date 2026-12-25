@@ -289,9 +289,63 @@ func extractMeanReduction(raw []byte) float64 {
 }
 
 func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compileRecov int) {
+	parentOf := make(map[string]string, len(trajs))
+	isRootRow := make(map[string]bool, len(trajs))
+	for i := range trajs {
+		id := trajs[i].EpisodeID
+		parentOf[id] = trajs[i].ParentID
+		if strings.HasSuffix(id, ":root") || strings.EqualFold(trajs[i].Verdict, "CONTROL_ONLY") {
+			isRootRow[id] = true
+		}
+	}
+	resolveTreeChain := func(t Trajectory) (string, int) {
+		if t.ChainID != "" {
+			return t.ChainID, t.TurnIndex
+		}
+		if m := turnSuffixRe.FindStringSubmatch(t.EpisodeID); len(m) == 3 {
+			if idx, err := strconv.Atoi(m[2]); err == nil {
+				return m[1], idx
+			}
+		}
+		if isRootRow[t.EpisodeID] || t.ParentID == "" {
+			return t.EpisodeID, 0
+		}
+		cur := t.EpisodeID
+		depth := 0
+		firstBranch := t.EpisodeID
+		seen := map[string]bool{cur: true}
+		for {
+			p := parentOf[cur]
+			if p == "" || p == "root" || isRootRow[p] {
+				if p != "" && isRootRow[p] {
+					depth++
+				} else if p == "root" {
+					depth++
+				}
+				firstBranch = cur
+				break
+			}
+			depth++
+			if seen[p] {
+				firstBranch = cur
+				break
+			}
+			seen[p] = true
+			if _, known := parentOf[p]; !known {
+				// Parent exists outside this batch (e.g. single-step delta): anchor chain at p.
+				return p, depth
+			}
+			cur = p
+		}
+		if depth == 0 {
+			depth = 1
+		}
+		return firstBranch, depth
+	}
+
 	byChain := make(map[string][]int)
 	for i := range trajs {
-		cid, tidx := inferChainAndTurn(trajs[i])
+		cid, tidx := resolveTreeChain(trajs[i])
 		trajs[i].ChainID = cid
 		trajs[i].TurnIndex = tidx
 		byChain[cid] = append(byChain[cid], i)
@@ -460,6 +514,14 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	}
 
 	chainsLinked, compileRecov := computeChainReturns(out, opts.DiscountGamma)
+	procAttr := computeProcessAttribution(out)
+	for i := range out {
+		if sc, ok := procAttr.credits[out[i].EpisodeID]; ok {
+			out[i].ProcessCredit = sc.processCredit
+			out[i].ChecklistGain = sc.checklistGain
+			out[i].SemanticRegression = sc.semanticRegression
+		}
+	}
 
 	// Persist trajectories and rebuild failure clusters transactionally.
 	clustersUpdated := 0
@@ -471,15 +533,21 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			}
 			_, err := conn.ExecContext(ctx, `
 				INSERT INTO datarsi_trajectories (
-					episode_id, campaign_id, chain_id, turn_index, parent_id, family,
+					episode_id, campaign_id, submission_id, node_id, source_sha256,
+					chain_id, turn_index, parent_id, family,
 					bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
 					regraded, sol_score, sol_delta, speedup_pct, discounted_sol_return,
-					compile_recovered, is_anti_hack_negative, mask_sample, mask_reason, template_hash, difficulty_bucket,
+					compile_recovered, is_anti_hack_negative, mask_sample, mask_reason,
+					process_credit, checklist_gain, semantic_regression,
+					template_hash, difficulty_bucket,
 					fail_class, cases_json, before_slice, after_slice, diff_hunk,
 					trace_excerpt, summary, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(episode_id) DO UPDATE SET
 					campaign_id = excluded.campaign_id,
+					submission_id = CASE WHEN excluded.submission_id <> '' THEN excluded.submission_id ELSE datarsi_trajectories.submission_id END,
+					node_id = CASE WHEN excluded.node_id <> '' THEN excluded.node_id ELSE datarsi_trajectories.node_id END,
+					source_sha256 = CASE WHEN excluded.source_sha256 <> '' THEN excluded.source_sha256 ELSE datarsi_trajectories.source_sha256 END,
 					chain_id = excluded.chain_id,
 					turn_index = excluded.turn_index,
 					parent_id = excluded.parent_id,
@@ -498,6 +566,9 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					is_anti_hack_negative = excluded.is_anti_hack_negative,
 					mask_sample = excluded.mask_sample,
 					mask_reason = excluded.mask_reason,
+					process_credit = excluded.process_credit,
+					checklist_gain = excluded.checklist_gain,
+					semantic_regression = excluded.semantic_regression,
 					template_hash = excluded.template_hash,
 					difficulty_bucket = excluded.difficulty_bucket,
 					fail_class = excluded.fail_class,
@@ -507,10 +578,12 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					diff_hunk = excluded.diff_hunk,
 					trace_excerpt = excluded.trace_excerpt,
 					summary = excluded.summary`,
-				t.EpisodeID, t.CampaignID, t.ChainID, t.TurnIndex, t.ParentID, t.Family,
+				t.EpisodeID, t.CampaignID, t.SubmissionID, t.NodeID, t.SourceSHA256,
+				t.ChainID, t.TurnIndex, t.ParentID, t.Family,
 				t.BottleneckTag, t.ArchTag, t.OracleVersion, t.Verdict, t.OriginalVerdict,
 				boolToInt(t.Regraded), t.SOLScore, t.SOLDelta, t.SpeedupPct, t.DiscountedSOLReturn,
 				boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative), boolToInt(t.MaskSample), t.MaskReason,
+				t.ProcessCredit, t.ChecklistGain, boolToInt(t.SemanticRegression),
 				t.TemplateHash, t.DifficultyBucket,
 				t.FailClass, string(casesJSON), t.BeforeSlice, t.AfterSlice, t.DiffHunk,
 				t.TraceExcerpt, t.Summary, t.CreatedAt,
@@ -719,6 +792,35 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			Summary:         ep.Summary,
 			CreatedAt:       ep.Timestamp,
 		})
+	}
+	// Deduplicate against authoritative ledger submissions already ingested for this campaign.
+	if db != nil && opts.CampaignID != "" && len(trajs) > 0 {
+		existingSubs := make(map[string]bool)
+		if rows, qerr := db.Raw().QueryContext(ctx, `SELECT submission_id FROM datarsi_trajectories WHERE campaign_id = ? AND submission_id <> ''`, opts.CampaignID); qerr == nil {
+			for rows.Next() {
+				var sid string
+				if rows.Scan(&sid) == nil && sid != "" {
+					existingSubs[sid] = true
+				}
+			}
+			_ = rows.Close()
+		}
+		if len(existingSubs) > 0 {
+			filtered := trajs[:0]
+			for _, tr := range trajs {
+				dup := false
+				for sid := range existingSubs {
+					if tr.EpisodeID == sid || strings.HasSuffix(tr.EpisodeID, "-"+sid) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					filtered = append(filtered, tr)
+				}
+			}
+			trajs = filtered
+		}
 	}
 	return IngestTrajectories(ctx, db, trajs, opts)
 }

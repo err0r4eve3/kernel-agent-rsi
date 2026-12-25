@@ -1,10 +1,10 @@
 {
-  "compile_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "compile", "--source", "{source}", "--artifact", "{artifact}"],
-  "inspect_workloads_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "inspect", "--cases", "{cases}"],
-  "check_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{case}", "--seed", "{seed}"],
-  "bench_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "bench-single", "--artifact", "{artifact}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}"],
-  "check_multi_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}"],
-  "bench_multi_cmd": ["python3", "examples/maca_adapter/c600_prefill_moe_adapter.py", "bench-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}", "--samples", "{samples}"],
+  "compile_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "compile", "--source", "{source}", "--artifact", "{artifact}"],
+  "inspect_workloads_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "inspect", "--cases", "{cases}"],
+  "check_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{case}", "--seed", "{seed}"],
+  "bench_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "bench-single", "--artifact", "{artifact}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}"],
+  "check_multi_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "check-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}"],
+  "bench_multi_cmd": ["python3", "{spec_dir}/c600_prefill_moe_adapter.py", "bench-multi", "--artifact", "{artifact}", "--cases", "{cases}", "--seed", "{seed}", "--samples", "{samples}"],
   "structured_errors": true,
   "timeout_sec": 600,
   "isolate_env": [

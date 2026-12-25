@@ -134,7 +134,7 @@ Commands:
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel
   replay                         Judge recorded screens again under other promotion policies (zero GPU)
   autotune                       Hardware-pruned multi-fidelity parameter sweep
-  campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
+  campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|run|hook|worker|migrate-arch  Kernel campaign driven by an external coding agent
   top                            Low-attention campaign TUI & summary table (--db [--table|--once|--json])
   board                          Alias for top
   explain                        Render white-box causal attribution waterfall (--run-dir [--json])

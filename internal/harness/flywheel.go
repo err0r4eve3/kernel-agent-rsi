@@ -186,6 +186,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		RegradeArtifactPath: cfg.RegradeArtifactPath,
 		RegradeOverrides:    cfg.RegradeOverrides,
 		MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
+		RescueResidualHints: true,
 	})
 	if err != nil {
 		return rep, fmt.Errorf("regrade rebuild: %w", err)

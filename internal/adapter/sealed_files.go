@@ -43,15 +43,47 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 	return slices.Compact(files), missing, nil
 }
 
+// isSealableScriptExt reports whether ext names an adapter script or source file that must never slip unsealed.
+func isSealableScriptExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".py", ".sh", ".cu", ".c", ".cc", ".cpp", ".hip", ".maca":
+		return true
+	}
+	return false
+}
+
+func findAncestorRoot(start string) string {
+	cur := start
+	for i := 0; i < 6 && cur != "" && cur != "/" && cur != "."; i++ {
+		for _, marker := range []string{"go.mod", "MANIFEST.json", ".git"} {
+			if _, err := os.Stat(filepath.Join(cur, marker)); err == nil {
+				return cur
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
 // CommandFiles lists the regular files that commands name, resolved against dir. A file may also be part of
 // an argument, as in "sh -c" lines and --option=path. missing holds the absolute paths that do not exist.
 func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
+	repoRoot := findAncestorRoot(dir)
 	add := func(word string) {
 		// A bare word such as "check" is an option value, but "check.py" may be a script.
 		if !strings.Contains(word, "/") && filepath.Ext(word) == "" {
 			return
 		}
-		explicit := strings.HasPrefix(word, "/") && !strings.HasPrefix(word, "//") || strings.HasPrefix(word, "{spec_dir}/")
+		if strings.Contains(word, "://") {
+			return
+		}
+		explicit := (strings.HasPrefix(word, "/") && !strings.HasPrefix(word, "//")) ||
+			strings.HasPrefix(word, "{spec_dir}/") ||
+			(strings.Contains(word, "/") && isSealableScriptExt(filepath.Ext(word)))
 		p := resolveIn(dir, word)
 		if strings.Contains(p, "{") {
 			return
@@ -61,6 +93,13 @@ func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
 			return
 		}
 		st, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) && !filepath.IsAbs(word) && !strings.HasPrefix(word, "{spec_dir}/") && repoRoot != "" {
+			alt := filepath.Join(repoRoot, filepath.Clean(word))
+			if ast, aerr := os.Stat(alt); aerr == nil && ast.Mode().IsRegular() {
+				files = append(files, alt)
+				return
+			}
+		}
 		switch {
 		case err == nil && st.Mode().IsRegular():
 			files = append(files, p)

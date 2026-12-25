@@ -16,7 +16,9 @@
       "mla_paged_prefill_causal",
       "mla_ragged_prefill_causal",
       "dsa_sparse_attention",
-      "paged_attention_decode"
+      "paged_attention_decode",
+      "reshape_and_cache",
+      "topk_filter"
     ],
     "dtypes": ["bf16", "fp16", "fp32"],
     "regimes": ["decode", "prefill", "bandwidth_bound", "compute_bound"]

@@ -54,6 +54,7 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"Resident-A Tail-Split Paired-M64 Soft-FP8 MoE", "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit"},
 		{"STOP_REORDERING arrive_gvmcnt launch_bounds LoadBuffer KP29 KP30 KP31", "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap"},
 		{"TRAP_10 TRAP_11 TRAP_12 KP29 KP30 KP31", "maca-porting-traps-and-dsl"},
+		{"MEMBAR.ALL.GPU shared::cluster st.async cp.async.bulk FENCE.VIEW.ASYNC.S", "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)
@@ -69,6 +70,28 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("query %q expected %q in top 3 hits, got %+v", tc.query, tc.wantID, hits)
+		}
+	}
+
+	// Strict arch isolation: SM90/SM100 cluster DSM card must recall on sm_90/sm_100 and stay blocked on sm_80/gfx1100/xcore1500.
+	for _, okArch := range []string{"sm_90", "sm_100"} {
+		hits := st.SearchWithOptions("shared::cluster FENCE.VIEW.ASYNC.S st.async", SearchOptions{
+			Limit:       3,
+			RequireArch: okArch,
+		})
+		if len(hits) == 0 || hits[0].ID != "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap" {
+			t.Fatalf("RequireArch=%q expected sm90-sm100 cluster sync card first, got %+v", okArch, hits)
+		}
+	}
+	for _, blockedArch := range []string{"sm_80", "gfx1100", "xcore1500"} {
+		hits := st.SearchWithOptions("shared::cluster FENCE.VIEW.ASYNC.S st.async", SearchOptions{
+			Limit:       5,
+			RequireArch: blockedArch,
+		})
+		for _, h := range hits {
+			if h.ID == "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap" {
+				t.Fatalf("RequireArch=%q must block SM90/SM100 cluster card, got %+v", blockedArch, h)
+			}
 		}
 	}
 }

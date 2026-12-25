@@ -26,6 +26,11 @@ pub struct TaskNode {
 pub struct TaskGraphSpec {
     pub tasks: Vec<TaskNode>,
     pub workers: usize,
+    /// Fixed L2/inter-SM ready-notification latency (microseconds) added to cross-worker DAG
+    /// edges (`worker[parent] != worker[child]`), e.g. ~0.73 us on H100 and ~1.05 us on B200
+    /// (arXiv:2612.37482). Defaults to 0.0 for intra-worker edges and backward compatibility.
+    #[serde(default)]
+    pub inter_worker_handoff_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +164,12 @@ fn validate_graph_nodes(graph: &TaskGraphSpec) -> Result<(), String> {
     if graph.workers == 0 {
         return Err("workers must be > 0".into());
     }
+    if !graph.inter_worker_handoff_us.is_finite() || graph.inter_worker_handoff_us < 0.0 {
+        return Err(format!(
+            "invalid inter_worker_handoff_us={} (must be finite and >= 0)",
+            graph.inter_worker_handoff_us
+        ));
+    }
     let n = graph.tasks.len();
     if n == 0 {
         return Err("task graph must contain at least 1 task".into());
@@ -242,6 +253,7 @@ pub fn validate_task_schedule(
     }
 
     let mut seen = vec![false; n];
+    let mut worker_of = vec![0usize; n];
     let mut fifo_pred: Vec<Option<(usize, usize, usize)>> = vec![None; n]; // (pred_task, worker, pred_pos)
     let mut fifo_succ: Vec<Option<usize>> = vec![None; n];
     let mut total_assigned = 0usize;
@@ -281,6 +293,7 @@ pub fn validate_task_schedule(
                 };
             }
             seen[t] = true;
+            worker_of[t] = w;
             total_assigned += 1;
             if pos > 0 {
                 let prev = q[pos - 1];
@@ -415,7 +428,8 @@ pub fn validate_task_schedule(
         }
         dag_cp = Some(max_dag);
 
-        // Combined DAG + FIFO modeled finish times and producer-attributed wait d_v = max(0, r_v - q_v).
+        // Combined DAG + FIFO modeled finish times and producer-attributed wait d_v = max(0, r_v - q_v),
+        // adding inter_worker_handoff_us on cross-SM edges (worker_of[p] != worker_of[v]).
         let mut finish = vec![0.0_f64; n];
         let mut task_wait = vec![0.0_f64; n];
         let mut wait_by_prod: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
@@ -425,8 +439,14 @@ pub fn validate_task_schedule(
             let mut r_v = 0.0_f64;
             let mut latest_prod: Option<usize> = None;
             for &p in &uniq_parents[v] {
-                if latest_prod.is_none() || finish[p] > r_v {
-                    r_v = finish[p];
+                let edge_handoff = if worker_of[p] != worker_of[v] {
+                    graph.inter_worker_handoff_us
+                } else {
+                    0.0
+                };
+                let ready_p = finish[p] + edge_handoff;
+                if latest_prod.is_none() || ready_p > r_v {
+                    r_v = ready_p;
                     latest_prod = Some(p);
                 }
             }
@@ -972,6 +992,7 @@ pub fn selftest_megakernel() -> bool {
     // 1. Cross-worker deadlock detection: DAG 0 -> 2 and 1 -> 3, but Worker 0 runs [2, 1] and Worker 1 runs [3, 0].
     let deadlock_graph = TaskGraphSpec {
         workers: 2,
+        inter_worker_handoff_us: 0.0,
         tasks: vec![
             TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 1024.0, parents: vec![] },
             TaskNode { id: 1, opcode: 1, layer: Some(0), nominal_bytes: 1024.0, parents: vec![] },
@@ -1029,6 +1050,7 @@ pub fn selftest_megakernel() -> bool {
     // 4. Cost rebasing across 2x task split halves unit cost proportionally.
     let split_graph = TaskGraphSpec {
         workers: 2,
+        inter_worker_handoff_us: 0.0,
         tasks: vec![
             TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 512.0, parents: vec![] },
             TaskNode { id: 1, opcode: 1, layer: Some(0), nominal_bytes: 512.0, parents: vec![] },
@@ -1045,7 +1067,25 @@ pub fn selftest_megakernel() -> bool {
         Err(_) => return false,
     };
     let c1 = rebased.global.get(&1).copied().unwrap_or(0.0);
-    (c1 - 2.0).abs() < 1e-9
+    if (c1 - 2.0).abs() >= 1e-9 {
+        return false;
+    }
+
+    // 5. Cross-worker L2 handoff penalty applies strictly when worker[parent] != worker[child].
+    let handoff_graph = TaskGraphSpec {
+        workers: 2,
+        inter_worker_handoff_us: 1.05,
+        tasks: vec![
+            TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 1_000_000.0, parents: vec![] },
+            TaskNode { id: 1, opcode: 2, layer: Some(0), nominal_bytes: 1_000_000.0, parents: vec![0] },
+        ],
+    };
+    let cross_rep = validate_task_schedule(&handoff_graph, &[vec![0], vec![1]], Some(1000.0));
+    let same_rep = validate_task_schedule(&handoff_graph, &[vec![0, 1], vec![]], Some(1000.0));
+    match (cross_rep.estimated_makespan_us, same_rep.estimated_makespan_us) {
+        (Some(mc), Some(ms)) => ((mc - ms) - 1.05).abs() < 1e-9,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1063,6 +1103,7 @@ mod tests {
         // Putting [0, 1] on worker 0 delays producer 1 behind task 0, stalling worker 1 on consumer 2.
         let graph = TaskGraphSpec {
             workers: 2,
+            inter_worker_handoff_us: 0.0,
             tasks: vec![
                 TaskNode { id: 0, opcode: 10, layer: Some(0), nominal_bytes: 8_000_000.0, parents: vec![] },
                 TaskNode { id: 1, opcode: 20, layer: Some(0), nominal_bytes: 2_000_000.0, parents: vec![] },
@@ -1090,5 +1131,24 @@ mod tests {
         .unwrap();
         assert!(grid.best_estimated_makespan_us.unwrap() < stalled.estimated_makespan_us.unwrap());
         assert!(grid.best_estimated_idle_fraction.unwrap() < stalled.estimated_idle_fraction.unwrap());
+    }
+
+    #[test]
+    fn inter_worker_handoff_penalizes_cross_sm_edges_and_defaults_to_zero_in_serde() {
+        let parsed: TaskGraphSpec = serde_json::from_str(
+            r#"{"workers":2,"tasks":[{"id":0,"nominal_bytes":500000},{"id":1,"nominal_bytes":500000,"parents":[0]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.inter_worker_handoff_us, 0.0);
+
+        let mut b200_graph = parsed.clone();
+        b200_graph.inter_worker_handoff_us = 1.05; // B200 MPK median L2 notification (~1,056 ns)
+        let cross = validate_task_schedule(&b200_graph, &[vec![0], vec![1]], Some(1000.0));
+        let colocated = validate_task_schedule(&b200_graph, &[vec![0, 1], vec![]], Some(1000.0));
+        assert!(cross.valid && colocated.valid);
+        assert!((colocated.estimated_makespan_us.unwrap() - 2.0).abs() < 1e-9);
+        assert!((cross.estimated_makespan_us.unwrap() - 3.05).abs() < 1e-9);
+        assert_eq!(cross.top_blocking_producers[0].producer_id, 0);
+        assert!((cross.top_blocking_producers[0].cumulative_wait_us - 2.05).abs() < 1e-9);
     }
 }

@@ -1688,7 +1688,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         })
         .collect();
     let kp28_full = kp28_lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-    if is_cuda_cpp || is_tilelang || kp28_full.contains("tcgen05") || kp28_full.contains("mbarrier") || kp28_full.contains("st.bulk") || kp28_full.contains("cp.async.bulk") {
+    if is_cuda_cpp
+        || is_tilelang
+        || kp28_full.contains("tcgen05")
+        || kp28_full.contains("mbarrier")
+        || kp28_full.contains("st.bulk")
+        || kp28_full.contains("cp.async.bulk")
+        || kp28_full.contains("shared::cluster")
+        || kp28_full.contains("barrier.cluster")
+    {
         let re_tcgen05_op = Regex::new(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b").unwrap();
         let re_tcgen05_sync = Regex::new(r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b").unwrap();
         let has_tcgen05_sync = kp28_lines.iter().any(|(_, c)| re_tcgen05_sync.is_match(c));
@@ -1732,6 +1740,72 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     severity: Severity::Warning,
                     line: *ln,
                     message: "mbarrier-init-without-elect: mbarrier initialization detected without elect_one or thread/lane-0 leader guard (PTX UB if executed by all lanes)".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+
+        // Inter-SM DSM ordering hazards (arXiv:2612.37482):
+        // 1) Narrow CTA async proxy fence orders only the issuing CTA's own SMEM and fails when
+        //    paired with remote shared::cluster accesses and a relaxed cluster barrier.
+        let re_narrow_cta_fence =
+            Regex::new(r"\b(?:fence\.proxy\.async\.shared::cta|FENCE\.VIEW\.ASYNC\.S|MEMBAR\.ALL\.CTA)\b").unwrap();
+        let re_remote_dsm = Regex::new(
+            r"\b(?:mapa(?:\.shared)?::cluster|map_shared_rank)\b|\b(?:st|ld|cp\.async\.bulk)[^\n;]*shared::cluster\b",
+        )
+        .unwrap();
+        let re_relaxed_cluster_arrive =
+            Regex::new(r"\b(?:barrier\.cluster\.arrive\.relaxed|cluster_arrive_relaxed)\b").unwrap();
+        let re_cluster_sync_or_async_push =
+            Regex::new(r"\b(?:cluster\.sync|this_cluster\s*\(\s*\)\s*\.sync|cluster_sync|st\.async|red\.async)\b")
+                .unwrap();
+        let re_cluster_arrive_any = Regex::new(r"\bbarrier\.cluster\.arrive(?:\.[A-Za-z0-9_]+)*\b").unwrap();
+        let re_cluster_wait = Regex::new(r"\b(?:barrier\.cluster\.wait|cluster_wait)\b").unwrap();
+
+        let has_narrow_cta_fence = kp28_lines.iter().any(|(_, c)| re_narrow_cta_fence.is_match(c));
+        let has_remote_dsm = kp28_lines.iter().any(|(_, c)| re_remote_dsm.is_match(c));
+        let relaxed_line = kp28_lines
+            .iter()
+            .find(|(_, c)| re_relaxed_cluster_arrive.is_match(c));
+        let has_non_relaxed_cluster_arrive = kp28_lines.iter().any(|(_, c)| {
+            re_cluster_arrive_any
+                .find_iter(c)
+                .any(|m| !m.as_str().contains(".relaxed"))
+        });
+        let has_cluster_wait = kp28_lines.iter().any(|(_, c)| re_cluster_wait.is_match(c));
+        let has_safe_cluster_release = kp28_lines
+            .iter()
+            .any(|(_, c)| re_cluster_sync_or_async_push.is_match(c))
+            || has_non_relaxed_cluster_arrive;
+
+        if has_narrow_cta_fence && has_remote_dsm && !has_safe_cluster_release {
+            if let Some((ln, c)) = relaxed_line {
+                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP28".into(),
+                    severity: Severity::Error,
+                    line: *ln,
+                    message: "narrow-fence-remote-dsm-hazard: narrow CTA fence (fence.proxy.async.shared::cta / FENCE.VIEW.ASYNC.S) orders only local CTA shared memory and fails on remote shared::cluster accesses before a relaxed cluster barrier; use cluster.sync(), release arrive, or st.async + receiver mbarrier".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+
+        // 2) Outgoing cp.async.bulk into remote shared::cluster signals ONLY the receiver's mbarrier;
+        //    without full cluster release+wait synchronization, reusing the local source buffer triggers
+        //    WAR overwrite corruption on >=4-16 KB tiles.
+        let re_cluster_bulk_copy = Regex::new(r"\bcp\.async\.bulk[^\n;]*shared::cluster\b").unwrap();
+        let has_full_cluster_barrier = kp28_lines.iter().any(|(_, c)| {
+            c.contains("cluster.sync") || c.contains(".sync()") && c.contains("this_cluster") || c.contains("cluster_sync")
+        }) || (has_non_relaxed_cluster_arrive && has_cluster_wait);
+        if !has_full_cluster_barrier {
+            if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_cluster_bulk_copy.is_match(c)) {
+                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP28".into(),
+                    severity: Severity::Warning,
+                    line: *ln,
+                    message: "cp-async-bulk-cluster-source-war: cp.async.bulk into remote shared::cluster reports completion only to the receiver's mbarrier; guard local source-buffer reuse with cluster.sync() or separate double-buffered passes to avoid >=4 KB WAR overwrite races".into(),
                     excerpt: excerpt_of(orig),
                 });
             }
@@ -1823,4 +1897,93 @@ fn harness_boundary_diags(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod inter_sm_kp28_tests {
+    use super::*;
+
+    #[test]
+    fn kp28_flags_narrow_cta_fence_with_remote_dsm_and_relaxed_cluster_barrier() {
+        let mut pol = PreflightPolicy::default();
+        pol.language = "cuda".into();
+
+        let broken_remote_dsm = r#"
+__global__ void __cluster_dims__(4, 1, 1) bad_dsm_reduce(float* out) {
+    __shared__ float buf[1024];
+    asm volatile("st.shared::cluster.f32 [%0], %1;" :: "r"(peer_addr), "f"(1.0f));
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;");
+    asm volatile("barrier.cluster.wait.aligned;");
+    out[threadIdx.x] = buf[threadIdx.x];
+}
+"#;
+        let rep = lint_kernel_source(broken_remote_dsm, &pol);
+        assert!(
+            !rep.passed
+                && rep
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "KP28" && d.message.contains("narrow-fence-remote-dsm-hazard")),
+            "expected KP28 narrow-fence-remote-dsm-hazard Error, got {:?}",
+            rep.diagnostics
+        );
+
+        // Local-CTA-only SMEM write + narrow CTA fence + relaxed cluster barrier is valid.
+        let valid_local_smem = r#"
+__global__ void __cluster_dims__(4, 1, 1) ok_local_smem(float* out) {
+    __shared__ float buf[1024];
+    buf[threadIdx.x] = 1.0f;
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;");
+    asm volatile("barrier.cluster.wait.aligned;");
+    out[threadIdx.x] = buf[threadIdx.x];
+}
+"#;
+        let ok_rep = lint_kernel_source(valid_local_smem, &pol);
+        assert!(
+            !ok_rep
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP28" && d.message.contains("narrow-fence-remote-dsm-hazard")),
+            "local-CTA narrow fence must not trigger remote-DSM error: {:?}",
+            ok_rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn kp28_warns_on_remote_cluster_bulk_copy_without_full_cluster_release_barrier() {
+        let mut pol = PreflightPolicy::default();
+        pol.language = "cuda".into();
+
+        let war_hazard = r#"
+__global__ void __cluster_dims__(4, 1, 1) cluster_bulk_war(uint64_t* mbar) {
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(mbar_addr));
+        asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [%0], [%1], 16384, [%2];"
+            :: "r"(dst_dsm), "r"(src_smem), "r"(peer_mbar));
+    }
+    asm volatile("mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;" :: "r"(mbar_addr));
+}
+"#;
+        let rep = lint_kernel_source(war_hazard, &pol);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP28" && d.message.contains("cp-async-bulk-cluster-source-war")),
+            "expected KP28 cp-async-bulk-cluster-source-war Warning, got {:?}",
+            rep.diagnostics
+        );
+
+        let guarded = format!("{war_hazard}\n// full sync:\n__device__ void f() {{ cluster.sync(); }}\n");
+        let ok_rep = lint_kernel_source(&guarded, &pol);
+        assert!(
+            !ok_rep
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP28" && d.message.contains("cp-async-bulk-cluster-source-war")),
+            "cluster.sync() must clear cp-async-bulk-cluster-source-war: {:?}",
+            ok_rep.diagnostics
+        );
+    }
 }

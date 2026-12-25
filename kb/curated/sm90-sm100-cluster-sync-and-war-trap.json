@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm90-sm100.ptx.cluster-sync-and-war-trap",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": ["sm_90", "sm_90a", "sm_100", "sm_100a"],
+    "wave_mode": "wave32",
+    "dsl": ["cuda", "ptx", "triton", "tilelang"],
+    "operators": ["attention", "gemm", "grouped_gemm", "moe", "all_reduce", "megakernel"],
+    "dtypes": ["fp8", "bf16", "fp16", "fp32", "int32"],
+    "regimes": ["decode", "prefill", "latency_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Fused LLM decode megakernels or thread-block cluster kernels on Hopper (H100 sm_90) and Blackwell (B200 sm_100) using cluster.sync(), distributed shared memory (shared::cluster), fence.proxy.async.shared::cta, cp.async.bulk, or L2 producer-consumer flags",
+    "when_broad": "Optimizing inter-SM hand-offs, cluster reductions, or double-buffered TMA/bulk-copy pipelines on NVIDIA SM90+ GPUs"
+  },
+  "index_summary": "Order inter-SM DSM safely on SM90/SM100: .cluster and .gpu fences both lower to MEMBAR.ALL.GPU (89-90% of H100 cluster.sync); narrow CTA fence saves 91-97% release ONLY for local-CTA SMEM writes, fails on remote DSM writes or >=4-16 KB cp.async.bulk source reuse, and cluster st.async push beats L2 hand-off by 1.8-2.4x.",
+  "payload": {
+    "failure_category": "inter_sm_synchronization_and_war_race",
+    "symptom_or_when_to_use": "Cluster barriers take up to 9.9% of fused attention decode (H100) and L2 ready notifications reach 11.9% of a B200 decode step; replacing cluster.sync() with fence.proxy.async.shared::cta + barrier.cluster.arrive.relaxed or reusing cp.async.bulk source/double-buffer slots causes silent corruption that disappears on <=1 KB tiles or idle multi-GPU nodes.",
+    "mechanism": "1) Lowering fence.acq_rel from .gpu to .cluster still emits MEMBAR.ALL.GPU (662-691 cycles empty on H100, up to 2,859 busy; 264-266 empty on B200, up to 2,097 busy), while L2 atomic/hand-off latency actually grew 1.26-1.39x slower on B200 (562 ns vs 432 ns), amplifying L2 hand-off share as HBM bandwidth triples. 2) The narrow fence (MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC.S, 12-14 cycles) orders ONLY the issuing CTA's own shared memory; after remote shared::cluster stores or cross-CTA pulls followed by relaxed arrive, stale/overwritten reads occur in up to 2.1-25.1% of calls. 3) cp.async.bulk into remote shared::cluster reads its local source asynchronously and signals ONLY the receiver's mbarrier; overwriting a >=4-16 KB source buffer after narrow fence + relaxed cluster barrier corrupts up to 99.1% of messages (0% at <=1 KB). 4) In double-buffered TMA weight loops, mbarrier arrivals that gate only next-tile reads without gating thread-0's next bulk load (missing block.sync()) corrupt lagging warps under sibling-GPU process churn.",
+    "procedure_or_alternative": "1) Use narrow CTA fence + barrier.cluster.arrive.relaxed ONLY when every block writes exclusively its own CTA shared memory and receivers pull after wait (saves 91-97% of barrier release). 2) For 4 B-4 KB intra-cluster hand-offs, prefer st.async push + receiver mbarrier byte-count over L2 flag polling (1.8-2.4x faster); for <=64 B int32 cluster all-reduce, use red.async into root + st.async broadcast with zero cluster barriers (29-61% faster). 3) Double-buffer outgoing cp.async.bulk reduction passes so no pass writes a buffer read by an outgoing bulk copy in the same pass, and place __syncthreads()/block.sync() before thread-0 re-arms TMA double-buffer loads.",
+    "memory_and_do_no_harm_contract": "Never replace cluster.sync() with narrow CTA fences around remote shared::cluster writes or single-buffer cp.async.bulk sources (KP28); qualify DSM/TMA candidates on >=16 KB message tiles with alternating dual inputs across multi-iteration loops."
+  },
+  "provenance": {
+    "source_ref": "arXiv:2612.37482v1"
+  }
+}

@@ -321,7 +321,7 @@ func (f *boardFrame) stepRow(line string, c CampaignBoard, st BoardStep, pal ans
 	if t == nil || pal.reset == "" || st.Seq != t.champSeq || !within(t.champAt, f.now, motionSweepTotal) {
 		return line
 	}
-	return f.sweep(line, t.champAt, winTrail(f.rich))
+	return f.sweep(line, t.champAt, glowTrail(f.rich))
 }
 
 // banner names the improvement in the inspector title.
@@ -359,6 +359,14 @@ func winTrail(rich bool) []string {
 		return slices.Repeat([]string{"\x1b[1;30;42m"}, 8)
 	}
 	return colorTrail("\x1b[1;38;5;16;48;5;%dm", 231, 194, 157, 156, 120, 84, 83, 77, 71, 65)
+}
+
+// glowTrail sets only the foreground: a background band would turn solid bar cells black.
+func glowTrail(rich bool) []string {
+	if !rich {
+		return slices.Repeat([]string{"\x1b[1;37m"}, 6)
+	}
+	return colorTrail("\x1b[1;38;5;%dm", 231, 231, 194, 194, 157, 156, 120, 84, 83, 77)
 }
 
 func colorTrail(format string, codes ...int) []string {

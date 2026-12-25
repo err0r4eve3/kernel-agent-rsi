@@ -857,8 +857,15 @@ def compare(name, got, want):
         idx = int(torch.nonzero(bad.flatten())[0])
         finite = diff[torch.isfinite(diff)]
         mx = float(finite.max()) if finite.numel() else float("nan")
+        extra = ""
+        if bool(torch.isfinite(g).all()) and bool(torch.isfinite(w).all()) and g.numel() >= 4:
+            gn = float(torch.linalg.vector_norm(g))
+            wn = float(torch.linalg.vector_norm(w))
+            cos = float(torch.dot(g.flatten(), w.flatten()) / max(gn * wn, 1e-12)) if (gn > 0 and wn > 0) else 0.0
+            nratio = (gn / wn) if wn > 1e-12 else float("nan")
+            extra = f"; cos_sim={cos:.5f} norm_ratio={nratio:.4f}"
         return (f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
-                f"max_abs_err={mx:.4g}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}")
+                f"max_abs_err={mx:.4g}{extra}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}")
     return None
 
 
@@ -1504,7 +1511,9 @@ def cmd_resident(defn):
     except Exception:
         fp32_fn = None
     oracle_dir = os.path.join("/tmp", "karsi-resident-oracle")
-    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache", defn.get("name", "fi_op"))
+    # Version resident on-disk reference cache by input-generator version ("rng_v2_chunk32m")
+    # so RNG / definition changes never collide with stale reference outputs from earlier runs.
+    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"))
     os.makedirs(oracle_dir, exist_ok=True)
     os.makedirs(ref_disk_dir, exist_ok=True)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)

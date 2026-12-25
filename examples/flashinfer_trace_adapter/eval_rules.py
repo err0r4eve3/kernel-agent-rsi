@@ -716,7 +716,7 @@ def replay_reference_cache_key(reference_src: str, case_id: int, seed: int, repl
     axes_repr = ""
     if isinstance(workload_axes, dict) and workload_axes:
         axes_repr = "|".join(f"{k}={workload_axes[k]}" for k in sorted(workload_axes))
-    payload = f"karsi-replay-ref-v1|case={int(case_id)}|seed={int(seed)}|off={int(replay_offset)}|axes={axes_repr}|ref={reference_src}"
+    payload = f"karsi-replay-ref-v2-chunk32m|case={int(case_id)}|seed={int(seed)}|off={int(replay_offset)}|axes={axes_repr}|ref={reference_src}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

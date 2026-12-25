@@ -268,6 +268,11 @@ func cmdCampaignHook(ctx context.Context, s *search.CampaignService, id string) 
 }
 
 func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
+	if workerID > 0 {
+		own := *s
+		own.WorkerID = strconv.Itoa(workerID)
+		s = &own
+	}
 	out, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: id})
 	if err != nil {
 		return nil, err
@@ -565,6 +570,9 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 		child := *l
 		child.workers = 1
 		child.workerID = i + 1
+		service := *l.service // what the launcher shows this agent counts as read by it
+		service.WorkerID = strconv.Itoa(child.workerID)
+		child.service = &service
 		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("worker-%d", i+1))
 		child.bucketFocusCases = partitionBucketFocusCases(st.Cases, i, total)
 		child.journalMu = &jmu
@@ -815,6 +823,9 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	}
 	defer log.Close()
 	env := append(append([]string{}, l.sessionEnv()...), agentGPUIsolationEnv(l.isolateAgentGPU)...)
+	if l.workerID > 0 {
+		env = append(env, workerEnv+"="+strconv.Itoa(l.workerID))
+	}
 	env = append(env, extraEnv...)
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,

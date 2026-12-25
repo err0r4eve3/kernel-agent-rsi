@@ -171,7 +171,8 @@ func contextRefsForSubmission(ctx context.Context, campaignDir, worker, sourceSH
 	refs := appendRefs(nil, explicit...)
 	err := updateSessionAttribution(ctx, campaignDir, func(st *sessionAttributionState) {
 		refs = appendRefs(refs, st.worker(worker).PendingRefs...)
-		if worker != "" && sourceSHA != "" {
+		// The ledger keeps one submission per source, so the first worker stays its owner until settlement.
+		if _, taken := st.SourceWorkers[sourceSHA]; !taken && worker != "" && sourceSHA != "" {
 			st.SourceWorkers[sourceSHA] = worker
 		}
 	})

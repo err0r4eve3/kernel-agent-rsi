@@ -144,7 +144,9 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	campaigns.WorkerID = strings.TrimSpace(*worker)
+	if id := strings.TrimSpace(*worker); id != "" {
+		campaigns.WorkerID = id
+	}
 	roots = append(roots, campaigns.Root)
 
 	rootExplicit, qdirExplicit := false, false

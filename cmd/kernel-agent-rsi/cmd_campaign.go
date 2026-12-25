@@ -34,6 +34,10 @@ func defaultCampaignRoot() string {
 	return store.DefaultRoot()
 }
 
+// workerEnv names the parallel agent for the commands that it runs itself. Its MCP server gets --worker as
+// well, because some clients do not pass their environment on.
+const workerEnv = "KARSI_WORKER"
+
 // newCampaignService wires the campaign engine to this binary.
 func newCampaignService(root string, judge campaignJudge) (*search.CampaignService, error) {
 	self, err := os.Executable()
@@ -50,6 +54,7 @@ func newCampaignService(root string, judge campaignJudge) (*search.CampaignServi
 		},
 		Connect:   connectCampaign,
 		WorkerCmd: []string{self, "campaign", "worker", "--root", root},
+		WorkerID:  strings.TrimSpace(os.Getenv(workerEnv)),
 	}, nil
 }
 

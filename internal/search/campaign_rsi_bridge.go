@@ -230,7 +230,9 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 		return
 	}
 
-	defer markSettled()
+	// Mark first: "campaign_finish stop" may kill this process at any point, and a lost score is better
+	// than one that the next reader adds again.
+	markSettled()
 	st.consume(sub.SourceSHA256, refs)
 	if !gained && !isHarmful {
 		return

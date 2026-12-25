@@ -329,6 +329,21 @@ fi
 	if strings.Contains(lines[0], `"session":1`) && strings.Contains(lines[1], `"session":1`) {
 		t.Fatalf("duplicate session:1 across parallel workers:\n%s", jBytes)
 	}
+
+	// What the launcher showed a worker and what that worker submits must meet in the worker's own pool.
+	raw, err := os.ReadFile(filepath.Join(f.root, "cli-fuse", "active_context_refs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attribution struct {
+		Workers map[string]json.RawMessage `json:"workers"`
+	}
+	if err := json.Unmarshal(raw, &attribution); err != nil {
+		t.Fatal(err)
+	}
+	if attribution.Workers["1"] == nil || attribution.Workers["2"] == nil {
+		t.Fatalf("the submissions of the workers used the shared pool: %s", raw)
+	}
 }
 
 func TestLauncherCancelJournalsAndPreservesPriorLogAndAuditCLI(t *testing.T) {

@@ -95,6 +95,16 @@ func TestContextRefsStayWithTheWorkerThatReadThem(t *testing.T) {
 	if got := submit("1", "sha-3"); !slices.Equal(got, []string{"kb:later"}) {
 		t.Fatalf("worker 1 continues with %v", got)
 	}
+	// Worker 2 repeats a source that worker 3 is waiting for. Worker 3 stays the owner.
+	add("3", "kb:three")
+	three := submit("3", "sha-same")
+	submit("2", "sha-same")
+	if err := updateSessionAttribution(ctx, dir, func(st *sessionAttributionState) { st.consume("sha-same", three) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := submit("3", "sha-5"); len(got) != 0 {
+		t.Fatalf("worker 3 carries settled refs again: %v", got)
+	}
 	if got := submit("2", "sha-4"); !slices.Equal(got, []string{"kb:two"}) {
 		t.Fatalf("worker 2 lost its refs: %v", got)
 	}

@@ -83,4 +83,5 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 |---|---|
 | `KARSI_ENV_PASSTHROUGH` | Comma-separated names of credential-like variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, ...) that child processes may inherit. Evaluated kernels can read them. |
 | `KARSI_JOB_ENV_PASSTHROUGH` | The same for local queue jobs, one level deep: a queued `optimize` gets its LLM key and still hides it from evaluated kernels. Set it for the process that starts the jobs. `job.log` names the withheld variables. |
+| `KARSI_WORKER` | ID of the parallel agent that runs this command. `campaign run --workers N` sets it, so that each agent is credited only for what it read. |
 | `KARSI_GPU_LOCK_DIR` | Directory of the per-device lock files. Default: `/tmp/karsi-gpu-locks-<uid>`. All runs that share a GPU must use the same directory. |

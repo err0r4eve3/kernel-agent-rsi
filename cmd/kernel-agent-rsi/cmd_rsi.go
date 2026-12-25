@@ -417,8 +417,34 @@ func cmdRSIAuditTrajectory(ctx context.Context, args []string) error {
 	outPath := fs.String("out", "", "optional output file path")
 	baseMetricsPath := fs.String("baseline-metrics", "", "optional baseline HarnessCaseMetric JSON map for EfficiencyGate check")
 	candMetricsPath := fs.String("candidate-metrics", "", "optional candidate HarnessCaseMetric JSON map for EfficiencyGate check")
+	compareArmsPath := fs.String("compare-arms", "", "optional JSON file of []datarsi.ArmBudgetCurve for dual-budget (candidate vs token) ranking comparison")
+	candCap := fs.Int("candidate-cap", 0, "optional candidate count K for dual-budget comparison (0 = min across arms)")
+	tokBudget := fs.Float64("token-budget", 0, "optional billed token budget B for dual-budget comparison (0 = full run)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*compareArmsPath) != "" {
+		raw, err := os.ReadFile(*compareArmsPath)
+		if err != nil {
+			return fmt.Errorf("read --compare-arms: %w", err)
+		}
+		var arms []datarsi.ArmBudgetCurve
+		if err := json.Unmarshal(raw, &arms); err != nil {
+			return fmt.Errorf("decode --compare-arms: %w", err)
+		}
+		cmp := datarsi.CompareDualBudgetArms(arms, *candCap, *tokBudget)
+		b, err := json.MarshalIndent(cmp, "", "  ")
+		if err != nil {
+			return err
+		}
+		rendered := string(b) + "\n"
+		if strings.TrimSpace(*outPath) != "" {
+			if err := os.WriteFile(*outPath, []byte(rendered), 0o644); err != nil {
+				return err
+			}
+		}
+		fmt.Print(rendered)
+		return nil
 	}
 	inputs := splitCSV(*dbSpec)
 	if len(inputs) == 0 {
@@ -715,6 +741,7 @@ func cmdRSIExport(ctx context.Context, args []string) error {
 	oracleVer := fs.String("oracle-version", "", "oracle version tag")
 	regradeFile := fs.String("regrade-file", "", "optional memory.RegradeArtifact JSON")
 	maxPerTpl := fs.Int("max-per-template", 2, "max samples per normalized template hash")
+	rescueHints := fs.Bool("rescue-residual-hints", false, "rescue all-failure zero-variance groups as 1:1 clean+hinted InScribe records")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -730,6 +757,7 @@ func cmdRSIExport(ctx context.Context, args []string) error {
 		OracleVersion:       *oracleVer,
 		RegradeArtifactPath: *regradeFile,
 		MaxPerTemplateHash:  *maxPerTpl,
+		RescueResidualHints: *rescueHints,
 	})
 	if err != nil {
 		return err

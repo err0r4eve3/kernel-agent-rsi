@@ -136,6 +136,8 @@ func summarizeTrajectorySuite(camps []CampaignTrajectoryAudit) TrajectorySuiteSu
 		if c.Shapes.SynthesisHeadroomPct >= synthesisHeadroomMinPct {
 			sum.SynthesisReadyCampaigns++
 		}
+		sum.TotalImprovements += c.Ancestry.ImprovingSubmissions
+		sum.OlderArchiveImprovements += c.Ancestry.OlderArchiveParents
 		sum.TotalRecommendedActions += len(c.Actions)
 	}
 	return sum
@@ -148,8 +150,10 @@ func RenderTrajectoryAuditMarkdown(suite TrajectoryAuditSuite) string {
 	sb.WriteString("# Trajectory RSI Audit\n\n")
 	sb.WriteString(fmt.Sprintf("- Campaigns: `%d` (`%d` CONFIRMED, `%d` NOT_CONFIRMED), Submissions: `%d`\n",
 		s.TotalCampaigns, s.ConfirmedCampaigns, s.NotConfirmedCampaigns, s.TotalSubmissions))
-	sb.WriteString(fmt.Sprintf("- Signals: T0 suspect false positives `%d`, quick->score gate gaps `%d`, agent stall alerts `%d`, synthesis headroom campaigns `%d`, actions `%d`\n\n",
+	sb.WriteString(fmt.Sprintf("- Signals: T0 suspect false positives `%d`, quick->score gate gaps `%d`, agent stall alerts `%d`, synthesis headroom campaigns `%d`, actions `%d`\n",
 		s.T0SuspectFalsePositives, s.QuickToScoreGateGaps, s.AgentStallAlerts, s.SynthesisReadyCampaigns, s.TotalRecommendedActions))
+	sb.WriteString(fmt.Sprintf("- Ancestry: improvements `%d`, older-archive-parent gains `%d`\n\n",
+		s.TotalImprovements, s.OlderArchiveImprovements))
 
 	sb.WriteString("## 1. Campaign Funnel & Confirmation Overview\n\n")
 	sb.WriteString("| Campaign | Subs (Q/S/C) | GPU s / Span s (GPU / Slot) | Max Score s | Max Idle Gap s | Champ -> Oracle Geomean | Confirm |\n")

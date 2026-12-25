@@ -231,41 +231,54 @@ type QualityAudit struct {
 	HarnessVersionsCount int               `json:"harness_versions_count,omitempty"`
 }
 
+// TeacherDiagnosis stores the bounded, loss-masked InScribe concept diagnosis (arXiv:2612.30546 App. D.3).
+type TeacherDiagnosis struct {
+	FailureType        string `json:"failure_type"`        // localization | planning | implementation | verification
+	Hypothesis         string `json:"hypothesis"`          // <= 320 chars
+	OverlookedEvidence string `json:"overlooked_evidence"` // <= 240 chars
+	NextDirection      string `json:"next_direction"`      // <= 320 chars
+	SuccessCheck       string `json:"success_check"`       // <= 200 chars
+	Confidence         string `json:"confidence"`          // low | medium | high
+}
+
 // DataSampleV2 is one redacted JSONL row emitted by ExportDatasetArm.
 type DataSampleV2 struct {
-	Schema              string   `json:"schema"`
-	Arm                 string   `json:"arm"`
-	DatasetID           string   `json:"dataset_id"`
-	EpisodeID           string   `json:"episode_id"`
-	CampaignID          string   `json:"campaign_id"`
-	ChainID             string   `json:"chain_id"`
-	TurnIndex           int      `json:"turn_index"`
-	ParentID            string   `json:"parent_id,omitempty"`
-	GroupKey            string   `json:"group_key"`
-	Family              string   `json:"family,omitempty"`
-	BottleneckTag       string   `json:"bottleneck_tag,omitempty"`
-	ArchTag             string   `json:"arch_tag,omitempty"`
-	OracleVersion       string   `json:"oracle_version,omitempty"`
-	Verdict             string   `json:"verdict"`
-	OriginalVerdict     string   `json:"original_verdict"`
-	Regraded            bool     `json:"regraded,omitempty"`
-	SOLScore            float64  `json:"sol_score"`
-	SOLDelta            float64  `json:"sol_delta"`
-	SpeedupPct          float64  `json:"speedup_pct"`
-	DiscountedSOLReturn float64  `json:"discounted_sol_return"`
-	CompileRecovered    bool     `json:"compile_recovered,omitempty"`
-	IsAntiHackNegative  bool     `json:"is_anti_hack_negative"`
-	MaskSample          bool     `json:"mask_sample,omitempty"`
-	MaskReason          string   `json:"mask_reason,omitempty"`
-	DifficultyBucket    string   `json:"difficulty_bucket"`
-	FailClass           string   `json:"fail_class,omitempty"`
-	Cases               []string `json:"cases,omitempty"`
-	BeforeSlice         string   `json:"before_slice,omitempty"`
-	AfterSlice          string   `json:"after_slice,omitempty"`
-	DiffHunk            string   `json:"diff_hunk,omitempty"`
-	TraceExcerpt        string   `json:"trace_excerpt,omitempty"`
-	Summary             string   `json:"summary"`
-	ContrastiveHint     string   `json:"contrastive_hint,omitempty"`
-	PitfallNote         string   `json:"pitfall_note,omitempty"`
-	ChainTurnCount      int      `json:"chain_turn_count,omitempty"`
+	Schema              string            `json:"schema"`
+	Arm                 string            `json:"arm"`
+	DatasetID           string            `json:"dataset_id"`
+	EpisodeID           string            `json:"episode_id"`
+	CampaignID          string            `json:"campaign_id"`
+	ChainID             string            `json:"chain_id"`
+	TurnIndex           int               `json:"turn_index"`
+	ParentID            string            `json:"parent_id,omitempty"`
+	GroupKey            string            `json:"group_key"`
+	Family              string            `json:"family,omitempty"`
+	BottleneckTag       string            `json:"bottleneck_tag,omitempty"`
+	ArchTag             string            `json:"arch_tag,omitempty"`
+	OracleVersion       string            `json:"oracle_version,omitempty"`
+	Verdict             string            `json:"verdict"`
+	OriginalVerdict     string            `json:"original_verdict"`
+	Regraded            bool              `json:"regraded,omitempty"`
+	SOLScore            float64           `json:"sol_score"`
+	SOLDelta            float64           `json:"sol_delta"`
+	SpeedupPct          float64           `json:"speedup_pct"`
+	DiscountedSOLReturn float64           `json:"discounted_sol_return"`
+	CompileRecovered    bool              `json:"compile_recovered,omitempty"`
+	IsAntiHackNegative  bool              `json:"is_anti_hack_negative"`
+	MaskSample          bool              `json:"mask_sample,omitempty"`
+	MaskReason          string            `json:"mask_reason,omitempty"`
+	DifficultyBucket    string            `json:"difficulty_bucket"`
+	FailClass           string            `json:"fail_class,omitempty"`
+	Cases               []string          `json:"cases,omitempty"`
+	BeforeSlice         string            `json:"before_slice,omitempty"`
+	AfterSlice          string            `json:"after_slice,omitempty"`
+	DiffHunk            string            `json:"diff_hunk,omitempty"`
+	TraceExcerpt        string            `json:"trace_excerpt,omitempty"`
+	Summary             string            `json:"summary"`
+	ContrastiveHint     string            `json:"contrastive_hint,omitempty"`
+	PitfallNote         string            `json:"pitfall_note,omitempty"`
+	ChainTurnCount      int               `json:"chain_turn_count,omitempty"`
+	HintVariant         string            `json:"hint_variant,omitempty"`     // clean | hinted
+	HintLossMasked      bool              `json:"hint_loss_masked,omitempty"` // true on hinted records
+	TeacherHint         *TeacherDiagnosis `json:"teacher_hint,omitempty"`
 }

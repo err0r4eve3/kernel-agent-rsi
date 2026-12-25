@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,17 +25,19 @@ type TrajectoryAuditSuite struct {
 
 // TrajectorySuiteSummary rolls up cross-campaign counts for rapid triage.
 type TrajectorySuiteSummary struct {
-	TotalCampaigns          int `json:"total_campaigns"`
-	ConfirmedCampaigns      int `json:"confirmed_campaigns"`
-	NotConfirmedCampaigns   int `json:"not_confirmed_campaigns"`
-	TotalSubmissions        int `json:"total_submissions"`
-	T0SuspectFalsePositives int `json:"t0_suspect_false_positives"`
-	QuickToScoreGateGaps    int `json:"quick_to_score_gate_gaps"`
-	AgentStallAlerts        int `json:"agent_stall_alerts"`
-	SynthesisReadyCampaigns int `json:"synthesis_ready_campaigns"`
-	TotalRecommendedActions int `json:"total_recommended_actions"`
-	OpenFrictions           int `json:"open_frictions"`
-	RecurringFrictions      int `json:"recurring_frictions"`
+	TotalCampaigns           int `json:"total_campaigns"`
+	ConfirmedCampaigns       int `json:"confirmed_campaigns"`
+	NotConfirmedCampaigns    int `json:"not_confirmed_campaigns"`
+	TotalSubmissions         int `json:"total_submissions"`
+	T0SuspectFalsePositives  int `json:"t0_suspect_false_positives"`
+	QuickToScoreGateGaps     int `json:"quick_to_score_gate_gaps"`
+	AgentStallAlerts         int `json:"agent_stall_alerts"`
+	SynthesisReadyCampaigns  int `json:"synthesis_ready_campaigns"`
+	TotalRecommendedActions  int `json:"total_recommended_actions"`
+	OpenFrictions            int `json:"open_frictions"`
+	RecurringFrictions       int `json:"recurring_frictions"`
+	TotalImprovements        int `json:"total_improvements"`
+	OlderArchiveImprovements int `json:"older_archive_improvements"`
 }
 
 // CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.
@@ -46,6 +50,8 @@ type CampaignTrajectoryAudit struct {
 	Funnel     FunnelEfficiencyStats   `json:"funnel_efficiency"`
 	Shapes     ShapeTrajectoryAnalysis `json:"shape_analysis"`
 	Confirm    ConfirmDiagnostic       `json:"confirm_diagnostics"`
+	Ancestry   AncestryReuseStats      `json:"ancestry_reuse"`
+	Tokens     *SessionTokenLedger     `json:"session_tokens,omitempty"`
 	Actions    []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
 }
 
@@ -250,6 +256,12 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	funnel := computeFunnelEfficiency(subs, parsed)
 	confirm := analyzeConfirmSubmissions(subs, parsed)
 	shapes := analyzeShapeTrajectories(subs, parsed, confirm.ChampionID)
+	ancestry := computeAncestryReuse(subs, parsed)
+	validSubs := funnel.QuickCount + funnel.ScoreCount
+	var tokens *SessionTokenLedger
+	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
+		tokens = computeSessionTokenLedger(campDir, validSubs)
+	}
 	actions := synthesizeFrameworkActions(cid, t0, gaps, funnel, shapes, confirm)
 	return CampaignTrajectoryAudit{
 		DBPath:     dbLabel,
@@ -260,8 +272,26 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 		Funnel:     funnel,
 		Shapes:     shapes,
 		Confirm:    confirm,
+		Ancestry:   ancestry,
+		Tokens:     tokens,
 		Actions:    actions,
 	}
+}
+
+func detectCampaignDir(dbPath, cid string) string {
+	if dbPath == "" || cid == "" {
+		return ""
+	}
+	base := filepath.Dir(dbPath)
+	for _, cand := range []string{
+		filepath.Join(base, "campaigns", cid),
+		filepath.Join(base, cid),
+	} {
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	return ""
 }
 
 func isSuspectT0FalsePositive(ruleID, excerpt string) (bool, string) {

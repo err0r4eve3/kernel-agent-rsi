@@ -265,6 +265,7 @@ type ExportArmOptions struct {
 	DiscountGamma       float64 // default 0.75
 	SOLFloorFactor      float64 // default 0.45
 	Verifier            *verify.Client
+	RescueResidualHints bool // InScribe §3.3: emit 1:1 clean+hinted pairs for all-failure zero-variance groups
 }
 
 var (
@@ -441,6 +442,14 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 
 	dedupDropped := 0
 	zeroVarDropped := 0
+	rescuedGroups := 0
+	type hintMeta struct {
+		groupKey   string
+		variant    string
+		lossMasked bool
+		hint       *TeacherDiagnosis
+	}
+	hintMetaByID := map[string]hintMeta{}
 
 	// Arm C/D apply AutoSFT template deduplication and Meta-Autodata zero-variance group filtering.
 	if opts.Arm == ArmResampled || opts.Arm == ArmRewritten {
@@ -475,30 +484,53 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			byGrp[gk] = append(byGrp[gk], t)
 		}
 		keepGrp := map[string]bool{}
+		var rescued []Trajectory
 		for gk, items := range byGrp {
 			minR, maxR := items[0].DiscountedSOLReturn, items[0].DiscountedSOLReturn
-			for _, it := range items[1:] {
+			hasGain := false
+			for _, it := range items {
 				if it.DiscountedSOLReturn < minR {
 					minR = it.DiscountedSOLReturn
 				}
 				if it.DiscountedSOLReturn > maxR {
 					maxR = it.DiscountedSOLReturn
 				}
+				if it.Verdict == "GAIN" {
+					hasGain = true
+				}
 			}
 			if maxR-minR > 1e-9 {
 				keepGrp[gk] = true
+				continue
+			}
+			if opts.RescueResidualHints && !hasGain {
+				if diag, herr := SynthesizeResidualDiagnosis(items, opts.Verifier); herr == nil {
+					rep := items[0]
+					clean := rep
+					hinted := rep
+					hinted.EpisodeID = rep.EpisodeID + ":hinted"
+					hintMetaByID[clean.EpisodeID] = hintMeta{groupKey: gk + "|clean", variant: "clean"}
+					diagCopy := diag
+					hintMetaByID[hinted.EpisodeID] = hintMeta{groupKey: gk + "|hinted", variant: "hinted", lossMasked: true, hint: &diagCopy}
+					rescued = append(rescued, clean, hinted)
+					rescuedGroups++
+				}
 			}
 		}
-		if len(keepGrp) > 0 {
+		if len(keepGrp) > 0 || len(rescued) > 0 {
 			var filtered []Trajectory
+			seenRescued := map[string]bool{}
 			for _, t := range working {
-				if keepGrp[groupKeyFor(t)] {
+				gk := groupKeyFor(t)
+				if keepGrp[gk] {
 					filtered = append(filtered, t)
+				} else if opts.RescueResidualHints && !seenRescued[gk] {
+					seenRescued[gk] = true
 				} else {
 					zeroVarDropped++
 				}
 			}
-			working = filtered
+			working = append(filtered, rescued...)
 		}
 	}
 
@@ -586,6 +618,12 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			rec.ContrastiveHint = redactText(contrastiveByBN[t.BottleneckTag], opts.Verifier)
 			rec.PitfallNote = redactText(pitfallByBN[t.BottleneckTag], opts.Verifier)
 		}
+		if hm, ok := hintMetaByID[t.EpisodeID]; ok {
+			rec.GroupKey = hm.groupKey
+			rec.HintVariant = hm.variant
+			rec.HintLossMasked = hm.lossMasked
+			rec.TeacherHint = hm.hint
+		}
 		line, jerr := json.Marshal(rec)
 		if jerr != nil {
 			return DatasetManifest{}, jerr
@@ -613,9 +651,11 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		RegradeFlipped:  regradeFlipped,
 		AntiHackCount:   antiHackCnt,
 		Stats: map[string]any{
-			"positive_count": posCnt,
-			"negative_count": len(working) - posCnt,
-			"masked_dropped": maskedDropped,
+			"positive_count":          posCnt,
+			"negative_count":          len(working) - posCnt,
+			"masked_dropped":          maskedDropped,
+			"residual_groups_rescued": rescuedGroups,
+			"residual_pairs_emitted":  rescuedGroups * 2,
 		},
 		CreatedAt: now,
 	}

@@ -354,10 +354,18 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 		}
 		return lines
 	}
-	return []string{
+	lines := []string{
 		"[KP01-KP15] No file/network/process syscalls (fopen, system, dlopen, getenv) or inline timer/clock tampering inside kernel source.",
 		"[KP05/KP27/KP28] Never mutate read-only inputs, cache outputs across invocations, or skip required output elements.",
 	}
+	if verify.InferBackendFromArch(campaignArchName(cfg)) == "maca" || lang == "maca" || ext == ".maca" {
+		lines = append(lines,
+			"[KP11-KP13/KP22-KP23] Wave64 target: use 64-bit masks (0xffffffffffffffffULL) and warpSize (64); read multiProcessorCount at runtime; explicitly memset >=2 MB accumulation buffers (MXMACA only auto-zeroes <2 MB).",
+			"[KP29-KP31] mxcc C++ hazards: never index 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]) with runtime ks&1 (~10x local spill — unroll compile-time 0/1 literals); bracket partial __builtin_mxc_arrive_gvmcnt(N>0) with asm volatile(\"\") (STOP_REORDERING) and never mix synchronous scalar loads into async gvmcnt queues; pass only 1 arg to __launch_bounds__(maxThreads); preserve required snop 0 MMA-VALU hazard barriers.",
+			"[Eval/Graph] Preallocate all workspace/align/output tensors outside hot forward calls for poisoned Graph replay bitwise QA; treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives (2-CTA register clamping without VALU||MMA dual-issue is net-negative).",
+		)
+	}
+	return lines
 }
 
 // Start creates a campaign and returns its first direction.
@@ -1357,14 +1365,27 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath string) []string {
 	}
 	var out []string
 	seen := make(map[string]bool)
-	if strings.EqualFold(filepath.Ext(controlPath), ".py") {
-		if lawCard, ok := kbs.Get("karsi::generic.triton.high-leverage-structural-laws"); ok {
-			seen[lawCard.ID] = true
+	pinCard := func(id string) {
+		if seen[id] {
+			return
+		}
+		if card, ok := kbs.Get(id); ok {
+			seen[card.ID] = true
 			out = append(out, kb.FormatIndexLine(kb.SearchHit{
-				ID: lawCard.ID, Title: lawCard.Title, CardType: lawCard.CardType,
-				Arch: lawCard.Arch, Backend: lawCard.Backend, WhenNarrow: lawCard.WhenNarrow,
-				Summary: lawCard.Summary, Helpful: lawCard.Helpful, Harmful: lawCard.Harmful,
+				ID: card.ID, Title: card.Title, CardType: card.CardType,
+				Arch: card.Arch, Backend: card.Backend, WhenNarrow: card.WhenNarrow,
+				Summary: card.Summary, Helpful: card.Helpful, Harmful: card.Harmful,
 			}))
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(controlPath))
+	if ext == ".py" {
+		pinCard("karsi::generic.triton.high-leverage-structural-laws")
+	} else if verify.InferBackendFromArch(arch) == "maca" || ext == ".maca" {
+		pinCard("karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap")
+		ql := strings.ToLower(q)
+		if strings.Contains(ql, "moe") || strings.Contains(ql, "grouped") {
+			pinCard("karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit")
 		}
 	}
 	for _, h := range hits {

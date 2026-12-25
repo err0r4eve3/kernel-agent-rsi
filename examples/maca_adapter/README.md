@@ -79,3 +79,7 @@ Switch `--offload-arch=xcore1500` to `--offload-arch=xcore1000` on C500/C550 nod
 
 - `adapter-spec.c600-prefill-dense.json` + `c600_prefill_dense_adapter.py`: pure-stdlib bridge exposing `inspect`, `compile` (with `-Rpass-analysis=kernel-resource-usage` / `cu-bridge -resource-usage` resource summary extraction and secret stripping), `safetensors` TP4-rank-0 slice verification, root-anchor 64-row BF16 drift gate (`relative_l2 <= 0.003`, `cosine >= 0.9999`), and two-turn `probe-session` resume check. Default quick smoke IDs `(4, 2, 7)` cover all three Soft-FP8 routes (`byteperm`, `bring2`, `qkv_native`) before full 21-case ABBA scoring.
 - `provider.responses.template.toml`: redacted LiteLLM `/v1/responses` template with `[shell_environment_policy]` credential exclusions. Replace `<LITELLM_GATEWAY_HOST>` and `<MODEL_ID>` locally only.
+
+## 10. C600 `prefill_moe` Tiered Adapter & Multi-Role Staging
+
+- `adapter-spec.c600-prefill-moe.json` + `c600_prefill_moe_adapter.py`: pure-stdlib bridge for 10-batch Soft-FP8 routed Prefill MoE (`B=512..8192`) with smoke screening IDs `(1, 3, 4, 10)` (`B=512, 1536, 2048, 8192`), local dispatch legality checks (`check_dispatch_legality`), role-scoped rebuild planning (`plan_rebuild_roles`, rebuilding all roles when `common/` changes), isolated `SOURCES.json` bytes+SHA-256 staging (`stage_native_manifest`), multi-line `cu-bridge -resource-usage` parsing with `two_cta_eligible` tagging, and poisoned CUDA Graph bitwise QA validation (`verify_moe_qa_report`).

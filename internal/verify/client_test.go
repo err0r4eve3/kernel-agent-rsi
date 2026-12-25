@@ -205,15 +205,27 @@ func TestV06AttentionRooflineCompilerDiagAndRouter(t *testing.T) {
 		t.Fatalf("unexpected mxcc CompilerDiagReport: %+v", mrep)
 	}
 
-	macaRes, err := c.ParseCompilerDiag("Function properties for layoutA_gemm_softfp8_kernel: 16 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads\nMTregisters=112, staticMaxWarps=8, group_segment_fixed_size: 32768\n", 4)
+	macaRes, err := c.ParseCompilerDiag("Function properties for layoutA_gemm_softfp8_kernel: 16 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads\nMTregisters=112, STregisters=40, staticMaxWarps=8, group_segment_fixed_size: 32768\n", 4)
 	if err != nil {
 		t.Fatalf("ParseCompilerDiag maca -resource-usage: %v", err)
 	}
-	if !macaRes.HasSpills || macaRes.MaxRegistersPerThread == nil || *macaRes.MaxRegistersPerThread != 112 || len(macaRes.GenericResources) != 2 {
+	if !macaRes.HasSpills || macaRes.MaxRegistersPerThread == nil || *macaRes.MaxRegistersPerThread != 112 || len(macaRes.GenericResources) != 1 {
 		t.Fatalf("unexpected maca resource report: %+v", macaRes)
 	}
-	if macaRes.GenericResources[0].Name != "layoutA_gemm_softfp8_kernel" || macaRes.GenericResources[1].SmemBytes != 32768 {
-		t.Fatalf("unexpected maca resource fields: %+v", macaRes.GenericResources)
+	mr0 := macaRes.GenericResources[0]
+	if mr0.Name != "layoutA_gemm_softfp8_kernel" || mr0.SmemBytes != 32768 || mr0.SpillBytes != 48 || mr0.StaticMaxWarps == nil || *mr0.StaticMaxWarps != 8 {
+		t.Fatalf("unexpected maca resource fields: %+v", mr0)
+	}
+	cuBridgeRes, err := c.ParseCompilerDiag("Function properties for soft_fp8_moe_g1_kernel:\n0 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads\nmaca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, staticMaxWarps: 2\n", 4)
+	if err != nil {
+		t.Fatalf("ParseCompilerDiag cu-bridge -resource-usage: %v", err)
+	}
+	if len(cuBridgeRes.Ptxas.Kernels) != 0 || !cuBridgeRes.HasSpills || cuBridgeRes.MaxRegistersPerThread == nil || *cuBridgeRes.MaxRegistersPerThread != 252 || len(cuBridgeRes.GenericResources) != 1 {
+		t.Fatalf("unexpected cu-bridge resource report: %+v", cuBridgeRes)
+	}
+	cr0 := cuBridgeRes.GenericResources[0]
+	if cr0.SmemBytes != 66560 || cr0.SpillBytes != 32 || cr0.StaticMaxWarps == nil || *cr0.StaticMaxWarps != 2 {
+		t.Fatalf("unexpected cu-bridge resource fields: %+v", cr0)
 	}
 
 	feats := [][]float64{{1, 512}, {1, 8192}, {64, 512}, {64, 8192}}

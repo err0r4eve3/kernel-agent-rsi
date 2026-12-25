@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda"],
+    "operators": ["moe", "grouped_gemm"],
+    "dtypes": ["fp8", "bf16"],
+    "regimes": ["prefill"]
+  },
+  "when_conditions": {
+    "when_narrow": "Soft-FP8 prefill routed MoE with separate align/G1/G2/reduce stages on MACA XCORE Wave64 where G1 is weight-bandwidth heavy and G2 suffers padding waste or repeated activation gathers",
+    "when_broad": "Grouped GEMM or routed MoE prefill layers on Wave64 GPUs trading off tile padding waste against weight reread bandwidth and WSM residency"
+  },
+  "index_summary": "Soft-FP8 MoE on MACA XCORE: dual-granularity align (km=128 G1 + km=64 Resident-A G2 in 64 KiB WSM), Graph-safe Tail-Split mixed tiling, Paired-M64 G2 sharing pack8 dequant, deferred routing_weight multiply in reduce_out, and offline scale folding.",
+  "payload": {
+    "failure_category": "padding_waste_and_redundant_activation_gathers",
+    "symptom_or_when_to_use": "High empty-row padding waste on small/mid batches, excessive W13 HBM rereads when shrinking G1 tile_m globally, or G2 repeating activation gathers across N-tile sweeps.",
+    "mechanism": "1) G1 is weight-read heavy (prefer km=128 at mid/large batches), while G2 (K=512, TILE_M=64) fits its entire 64x512 BF16 activation tile in exactly 64 KiB WSM (Resident-A) with 1 barrier and loops N_LOOP=12..24 over weight tiles, favoring km=64 across batches. 2) Tail-Split emits floor(c/128) full m128 blocks plus at most 1 compact m64/m32 tail block per expert (static grid bound <= num_experts with device *n_groups early exit keeps CUDA Graph safety while cutting padding with zero extra weight reads). 3) Paired-M64 pairs consecutive same-expert m64 G2 blocks into 128 real rows (zero padding inflation) sharing Soft-FP8 pack8 dequant (__builtin_mxc_byte_perm + 0x7b807b80 __builtin_mxc_pk_fma_bf16 interleaved with snop 0 and __builtin_mxc_mma_16x16x16bf16). 4) Moving routing_weight multiply into HBM-bandwidth-bound reduce_out frees registers and epilogue VALU in G2, while folding static routed_scaling_factor offline into FP32 W2 scales removes runtime scaling cost.",
+    "procedure_or_alternative": "Preallocate all dual-align, intermediate, tail, and output tensors outside the hot forward call so poisoned Graph replay bitwise QA passes. Audit MTregisters, STregisters, shared memory, stack frame, spill bytes, and staticMaxWarps via cu-bridge -resource-usage or mxcc -Rpass-analysis=kernel-resource-usage.",
+    "memory_and_do_no_harm_contract": "Treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives: clamping MTregisters to <=128 for 2 CTAs/AP without preserving VALU||MMA dual-issue can regress end-to-end latency. Avoid scalar atomic_add_bf16 G2 reduction (substantially slower than temp buffer + vectorized reduce_out)."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-xcore-occupancy-and-stalls.md"
+  }
+}

@@ -34,7 +34,7 @@ pub struct PtxasReport {
 /// Parses `nvcc --ptxas-options=-v` output into structured per-kernel resource usage.
 pub fn parse_ptxas_output(stderr: &str) -> PtxasReport {
     let re_compile = Regex::new(r"Compiling entry function '([^']+)'").unwrap();
-    let re_regs = Regex::new(r"Used\s+(\d+)\s+registers").unwrap();
+    let re_regs = Regex::new(r"\bUsed\s+(\d+)\s+registers\b").unwrap();
     let re_smem = Regex::new(r"(\d+)\s+bytes\s+smem").unwrap();
     let re_lmem = Regex::new(r"(\d+)\s+bytes\s+lmem").unwrap();
     let re_spill_store = Regex::new(r"(\d+)\s+bytes\s+spill\s+stores").unwrap();
@@ -49,7 +49,7 @@ pub fn parse_ptxas_output(stderr: &str) -> PtxasReport {
             current_name = Some(caps[1].to_string());
             continue;
         }
-        if !line.contains("Used ") || !line.contains("registers") {
+        if !re_regs.is_match(line) {
             continue;
         }
         let regs = re_regs
@@ -314,6 +314,8 @@ pub struct CompilerResourceInfo {
     pub agprs: Option<u64>,
     pub smem_bytes: u64,
     pub spill_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_max_warps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +345,9 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let re_fn_hdr =
         Regex::new(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?")
             .unwrap();
+    let re_ptxas_used = Regex::new(r"\bUsed\s+\d+\s+registers\b").unwrap();
+    let re_used_mt = Regex::new(r"(?i)\bUsed\s+(\d+)\s+MTregisters?\b").unwrap();
+    let re_used_st = Regex::new(r"(?i)\b(\d+)\s+STregisters?\b").unwrap();
     let re_vgpr = Regex::new(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
     let re_mt_short = Regex::new(r"\b(\d+)\s+MT\b").unwrap();
     let re_sgpr = Regex::new(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b").unwrap();
@@ -352,6 +357,11 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         r"(?i)\b(?:lds|smem|wsm|bsm|group_segment_fixed_size|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b",
     )
     .unwrap();
+    let re_shared_after_num = Regex::new(
+        r"(?i)\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm|smem)\b",
+    )
+    .unwrap();
+    let re_static_max_warps = Regex::new(r"(?i)\bstaticMaxWarps\s*[:=]?\s*(\d+)\b").unwrap();
     let re_spill_stores = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
     let re_spill_loads = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
     let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
@@ -442,6 +452,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 agprs: None,
                 smem_bytes: 0,
                 spill_bytes: 0,
+                static_max_warps: None,
             });
             amd_has_name = true;
             cur_name = Some(c[1].to_string());
@@ -464,6 +475,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                     agprs: None,
                     smem_bytes: 0,
                     spill_bytes: 0,
+                    static_max_warps: None,
                 })
             }
             if let Some(c) = re_amd_vgpr.captures(amd_line) {
@@ -511,7 +523,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             cur_name = Some(c[1].trim_end_matches(':').to_string());
         }
         // Parse non-ptxas resource lines (LLVM/HIP/MACA verbose & -resource-usage / -Rpass-analysis output).
-        if !line.contains("Used ")
+        if !re_ptxas_used.is_match(line)
             && (low.contains("vgpr")
                 || low.contains("sgpr")
                 || low.contains("agpr")
@@ -521,7 +533,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 || low.contains("lds")
                 || low.contains("wsm")
                 || low.contains("bsm")
-                || low.contains("shared memory")
+                || low.contains("shared mem")
                 || low.contains("group_segment_fixed_size")
                 || low.contains("scratch")
                 || low.contains("spill")
@@ -531,17 +543,20 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 || line.contains(" MT")
                 || line.contains(" ST"))
         {
-            let regs = re_vgpr
+            let regs = re_used_mt
                 .captures(line)
+                .or_else(|| re_vgpr.captures(line))
                 .or_else(|| re_mt_short.captures(line))
                 .and_then(|c| c[1].parse::<u64>().ok());
-            let sgprs = re_sgpr
+            let sgprs = re_used_st
                 .captures(line)
+                .or_else(|| re_sgpr.captures(line))
                 .or_else(|| re_st_short.captures(line))
                 .and_then(|c| c[1].parse::<u64>().ok());
             let agprs = re_agpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
             let smem = re_lds
                 .captures(line)
+                .or_else(|| re_shared_after_num.captures(line))
                 .and_then(|c| {
                     let v = c[1].parse::<u64>().ok()?;
                     let unit = c.get(2).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
@@ -552,6 +567,9 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                     }
                 })
                 .unwrap_or(0);
+            let static_max_warps = re_static_max_warps
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok());
             let spill_s = re_spill_stores
                 .captures(line)
                 .and_then(|c| c[1].parse::<u64>().ok())
@@ -566,23 +584,63 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 .unwrap_or(0);
             let spill = if spill_s > 0 || spill_l > 0 {
                 spill_s.saturating_add(spill_l)
+            } else if stack_b > 0 {
+                stack_b
             } else {
                 re_scratch
                     .captures(line)
                     .and_then(|c| c[1].parse::<u64>().ok())
                     .unwrap_or(0)
             };
-            if regs.is_some() || sgprs.is_some() || agprs.is_some() || smem > 0 || spill > 0 || (stack_b > 0 && spill > 0) {
-                generic_resources.push(CompilerResourceInfo {
-                    name: cur_name
-                        .clone()
-                        .unwrap_or_else(|| format!("kernel_{}", generic_resources.len())),
-                    registers_per_thread: regs,
-                    sgprs,
-                    agprs,
-                    smem_bytes: smem,
-                    spill_bytes: spill,
-                });
+            if regs.is_some()
+                || sgprs.is_some()
+                || agprs.is_some()
+                || smem > 0
+                || spill > 0
+                || static_max_warps.is_some()
+            {
+                let merged = if let Some(ref kname) = cur_name {
+                    if let Some(last) = generic_resources.last_mut() {
+                        if last.name == *kname
+                            && !(last.registers_per_thread.is_some() && regs.is_some())
+                        {
+                            if last.registers_per_thread.is_none() {
+                                last.registers_per_thread = regs;
+                            }
+                            if last.sgprs.is_none() {
+                                last.sgprs = sgprs;
+                            }
+                            if last.agprs.is_none() {
+                                last.agprs = agprs;
+                            }
+                            if last.static_max_warps.is_none() {
+                                last.static_max_warps = static_max_warps;
+                            }
+                            last.smem_bytes = last.smem_bytes.max(smem);
+                            last.spill_bytes = last.spill_bytes.max(spill);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !merged {
+                    generic_resources.push(CompilerResourceInfo {
+                        name: cur_name
+                            .clone()
+                            .unwrap_or_else(|| format!("kernel_{}", generic_resources.len())),
+                        registers_per_thread: regs,
+                        sgprs,
+                        agprs,
+                        smem_bytes: smem,
+                        spill_bytes: spill,
+                        static_max_warps,
+                    });
+                }
             }
         }
         if let Some(caps) = re_diag.captures(line) {
@@ -2525,12 +2583,29 @@ MTregisters=112, STregisters=40, staticMaxWarps=8, group_segment_fixed_size: 327
         let rep = parse_compiler_diag(stderr, 8);
         assert!(rep.has_spills, "expected spill detected: {rep:?}");
         assert_eq!(rep.max_registers_per_thread, Some(112), "{rep:?}");
-        assert_eq!(rep.generic_resources.len(), 2, "{rep:?}");
+        assert_eq!(rep.generic_resources.len(), 1, "{rep:?}");
         assert_eq!(rep.generic_resources[0].name, "layoutA_gemm_softfp8_kernel");
         assert_eq!(rep.generic_resources[0].spill_bytes, 48);
-        assert_eq!(rep.generic_resources[1].name, "layoutA_gemm_softfp8_kernel");
-        assert_eq!(rep.generic_resources[1].registers_per_thread, Some(112));
-        assert_eq!(rep.generic_resources[1].sgprs, Some(40));
-        assert_eq!(rep.generic_resources[1].smem_bytes, 32768);
+        assert_eq!(rep.generic_resources[0].registers_per_thread, Some(112));
+        assert_eq!(rep.generic_resources[0].sgprs, Some(40));
+        assert_eq!(rep.generic_resources[0].smem_bytes, 32768);
+        assert_eq!(rep.generic_resources[0].static_max_warps, Some(8));
+
+        let cubridge = r#"
+Function properties for soft_fp8_moe_g1_kernel:
+0 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, staticMaxWarps: 2
+"#;
+        let crep = parse_compiler_diag(cubridge, 8);
+        assert!(crep.ptxas.kernels.is_empty(), "MACA MTregisters must not enter ptxas branch: {:?}", crep.ptxas);
+        assert!(crep.has_spills, "{crep:?}");
+        assert_eq!(crep.max_registers_per_thread, Some(252), "{crep:?}");
+        assert_eq!(crep.generic_resources.len(), 1, "{crep:?}");
+        assert_eq!(crep.generic_resources[0].name, "soft_fp8_moe_g1_kernel");
+        assert_eq!(crep.generic_resources[0].registers_per_thread, Some(252));
+        assert_eq!(crep.generic_resources[0].sgprs, Some(28));
+        assert_eq!(crep.generic_resources[0].smem_bytes, 66560);
+        assert_eq!(crep.generic_resources[0].spill_bytes, 32);
+        assert_eq!(crep.generic_resources[0].static_max_warps, Some(2));
     }
 }

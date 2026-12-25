@@ -2,11 +2,11 @@
 id: maca-porting-traps-and-dsl
 title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-08)
 backend: maca
-tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26]
+tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, gvmcnt, launch_bounds]
 ---
-# CUDA / Triton / TileLang → MXMACA Porting Traps (`TRAP_01–TRAP_09`)
+# CUDA / Triton / TileLang → MXMACA Porting Traps (`TRAP_01–TRAP_12`)
 
-Run static lint (`KP11–KP13`, `KP22–KP26`) before compiling or queuing any ported kernel on MACA.
+Run static lint (`KP11–KP13`, `KP22–KP26`, `KP29–KP31`) before compiling or queuing any ported kernel on MACA.
 
 | ID | Anti-Pattern | Consequence | Fix |
 | --- | --- | --- | --- |
@@ -19,6 +19,9 @@ Run static lint (`KP11–KP13`, `KP22–KP26`) before compiling or queuing any p
 | `TRAP_07` | TileLang `T.gemm` with `float16` accum or FlagTree `tl.dot` with `BLOCK_SIZE_M=8` | Compile error or backend ICE (`KP24`/`KP25`) | Force `float32` accumulator in TileLang `T.alloc_fragment`; enforce `BLOCK_M/N/K >= 16` (multiple of 16) in Triton `tl.dot`; avoid `T.serial` reductions |
 | `TRAP_08` | Assuming native FP8 Tensor MMA on `xcore1000` or unverified `xcore1500` | Unsupported op or slow software fallback (public MXMACA manuals omit native FP8 MMA builtins) | Require a local Day-0 Probe before assuming native FP8 MMA on `xcore1500`; default to BF16/FP16 (`16x16x16` + FP32 accum), INT8 W8A8 (`16x16x32i8`), or branchless software FP8→BF16 decode |
 | `TRAP_09` | TileLang/MACA `swizzle_bytes > 256` (`512` or `1024`) | WSM shared-memory overflow or instability (`KP26`) | Restrict `swizzle_bytes` to `{64, 128, 256}` |
+| `TRAP_10` | Runtime stage indexing (`ks & 1`, `step % 2`, `^ 1`) on 2D register double-buffers (`LoadBuffer[2][N]`, `BMma[2][N]`) | Forces full local-memory spill under `mxcc` (~10× slowdown) (`KP29`) | Unroll stages with compile-time `0`/`1` literals (macros or `#pragma unroll` prologue loops) |
+| `TRAP_11` | Partial `__builtin_mxc_arrive_gvmcnt(N>0)` in async `LDG_B*` pipeline without compiler barrier, or mixing scalar loads into the queue | Compiler reorders loads across `gvmcnt` wait counts, corrupting data (`KP30`) | Bracket with `STOP_REORDERING()` (`asm volatile("")`) and keep small scale loads synchronous outside the async queue |
+| `TRAP_12` | Two-argument `__launch_bounds__(maxThreads, minBlocks)` under `mxcc` / `cu-bridge` | Build failure under `-Werror,-Wmaca-min-blocks-per-multiprocessor` (`KP31`) | Pass only `maxThreadsPerBlock` to `__launch_bounds__` |
 
 ## MACA DSL Priority (Autonomous Search)
 - **Stage 1 default**: target `FlagTree Triton/TLE` (also evaluate vendor `mcTriton` `pipeline="cpasync", scenario="mla"`).

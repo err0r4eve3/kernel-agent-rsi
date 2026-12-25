@@ -51,6 +51,9 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 		{"return_indices max.s64 shfl.sync pre-exp", "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack"},
 		{"mid_out torch.empty empty split NaN lse", "karsi::generic.triton.splitkv-empty-split-lse-mask"},
 		{"float8_e4m3fnuz block_scaled_mm uint8 bitshift 12582912", "karsi::nvidia.sm80.triton.fp8-u8-rne-and-blockscaled-tc"},
+		{"Resident-A Tail-Split Paired-M64 Soft-FP8 MoE", "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit"},
+		{"STOP_REORDERING arrive_gvmcnt launch_bounds LoadBuffer KP29 KP30 KP31", "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap"},
+		{"TRAP_10 TRAP_11 TRAP_12 KP29 KP30 KP31", "maca-porting-traps-and-dsl"},
 	}
 	for _, tc := range cases {
 		hits := st.Search(tc.query, 3)

@@ -59,7 +59,7 @@
       "scope": "toolchain",
       "method": "datasheet",
       "status": "verified",
-      "notes": "mtreg <= 64 stays in the full-occupancy zone; 65..128 targets ~50-87.5% occupancy (WSM <= 32 KiB for 2 CTAs/AP); >256 risks scratch spill."
+      "notes": "mtreg <= 64 stays in the full-occupancy zone; 65..128 targets ~50-87.5% occupancy (staticMaxWarps step unlocks 2 CTAs/AP when WSM fits); 129..256 caps at 1 CTA/AP; >256 risks scratch spill. Probe exact WSM ceiling (e.g. 64 KiB vs 128 KiB on XCORE 1.5 variants) via probe_1a_props.cu and inject through --arch-spec."
     },
     "ceiling.launch_floor_us": {
       "key": "ceiling.launch_floor_us",
@@ -83,7 +83,7 @@
     {
       "id": "maca-dlink-asm-static-audit",
       "category": "compiler",
-      "summary": "Compile with mxcc -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose to audit per-thread MT (mtreg), per-wave ST (streg), zero scratch spill, and native __builtin_mxc_mma_* emission before GPU queueing.",
+      "summary": "Compile with mxcc -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose, mxcc -Rpass-analysis=kernel-resource-usage, or cu-bridge -resource-usage to audit per-thread MTregisters, per-wave STregisters, staticMaxWarps (<=128 MTregs for 2 CTAs/AP), zero stack frame/spill, and native __builtin_mxc_mma_* emission before GPU queueing.",
       "scope": "toolchain",
       "status": "verified",
       "evidence": "kb/maca-xcore-occupancy-and-stalls.md"

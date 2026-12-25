@@ -199,6 +199,9 @@ func Build(cfg Config) (Report, error) {
 	searchQuery := strings.Join(queryParts, " ")
 
 	var optionalSections []string
+	if cfg.ProfileSummary != "" || len(cfg.HeadroomLines) > 0 {
+		optionalSections = append(optionalSections, "- diagnostic_guardrail: Treat occupancy, tile padding-fill %, and instruction count as diagnostics rather than objectives; skip sub-kernels already near ceiling/below launch floor unless fusing upstream/downstream work into them.\n")
+	}
 	if cfg.MemoryStore != nil {
 		if cov, err := cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ClosedOnly: true}); err == nil && len(cov.Entries) > 0 {
 			var sb strings.Builder

@@ -123,6 +123,36 @@ class Model(nn.Module):
             res = lint.lint_kernel_source(py.read_text(encoding="utf-8"), arch="sm_80")
             self.assertTrue(res["passed"], f"false positive on {py.name}: {res['diagnostics']}")
 
+    def test_maca_cpp_kp29_kp30_kp31(self) -> None:
+        bad_cu = """
+__global__ __launch_bounds__(512, 2) void k(const void* p) {
+    UINT4 LoadBuffer[2][8];
+    int cur = ks & 1;
+    LoadBuffer[cur][0] = LDG_B128_NO_PREDICATOR(p);
+    __builtin_mxc_arrive_gvmcnt(8);
+}
+"""
+        res = lint.lint_kernel_source(bad_cu, arch="xcore1500", path_label="moe.cu")
+        rules = {d["rule_id"] for d in res["diagnostics"]}
+        self.assertFalse(res["passed"])
+        self.assertTrue({"KP29", "KP30", "KP31"}.issubset(rules), f"got rules={rules}")
+
+        ok_cu = """
+__global__ __launch_bounds__(512) void k_ok(const void* p) {
+    UINT4 LoadBuffer[2][8];
+    #pragma unroll
+    for (int stage = 0; stage < 2; ++stage) {
+        LoadBuffer[stage][0] = LDG_B128_NO_PREDICATOR(p);
+    }
+    STOP_REORDERING();
+    __builtin_mxc_arrive_gvmcnt(8);
+    STOP_REORDERING();
+}
+"""
+        res_ok = lint.lint_kernel_source(ok_cu, arch="xcore1500", path_label="moe.cu")
+        self.assertTrue(res_ok["passed"], res_ok["diagnostics"])
+        self.assertEqual(res_ok["diagnostics"], [])
+
 
 class TestAKARSIKit(unittest.TestCase):
     def test_eval_guards(self) -> None:

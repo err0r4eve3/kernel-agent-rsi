@@ -660,7 +660,7 @@ func InferBackendFromArch(archName string) string {
 		return "cuda"
 	case strings.HasPrefix(low, "gfx") || strings.Contains(low, "-gfx") || strings.HasPrefix(low, "rocm") || strings.HasPrefix(low, "hip"):
 		return "rocm"
-	case strings.HasPrefix(low, "maca") || strings.Contains(low, "c600") || strings.Contains(low, "c500") || strings.Contains(low, "metax"):
+	case strings.HasPrefix(low, "maca") || strings.Contains(low, "c600") || strings.Contains(low, "c500") || strings.Contains(low, "metax") || strings.Contains(low, "xcore"):
 		return "maca"
 	default:
 		return ""
@@ -980,6 +980,7 @@ type CompilerResourceInfo struct {
 	AGPRs              *uint64 `json:"agprs,omitempty"`
 	SmemBytes          uint64  `json:"smem_bytes"`
 	SpillBytes         uint64  `json:"spill_bytes"`
+	StaticMaxWarps     *uint64 `json:"static_max_warps,omitempty"`
 }
 
 type CompilerDiagReport struct {

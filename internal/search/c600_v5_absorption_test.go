@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -115,4 +117,42 @@ func TestRestoreParentRestoresRootAndRejectsSymlink(t *testing.T) {
 	}
 	// Silence unused import if ledger contract changes.
 	_ = campaign.PurposeQuick
+}
+
+func TestMACACppRedlinesAndFirstScreenKBPinning(t *testing.T) {
+	macaLines := buildT0Redlines(OptimizeConfig{
+		ControlPath: "soft_fp8_moe.cu",
+		ArchSpec:    &verify.ArchSpec{Name: "xcore1500"},
+	})
+	joined := strings.Join(macaLines, "\n")
+	for _, want := range []string{"KP29-KP31", "STOP_REORDERING", "__launch_bounds__", "snop 0", "Wave64"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected MACA C++ redline %q in:\n%s", want, joined)
+		}
+	}
+
+	cudaLines := buildT0Redlines(OptimizeConfig{
+		ControlPath: "gemm.cu",
+		ArchSpec:    &verify.ArchSpec{Name: "sm_80"},
+	})
+	if strings.Contains(strings.Join(cudaLines, "\n"), "KP29-KP31") {
+		t.Fatalf("MACA C++ redlines must not leak to CUDA target: %v", cudaLines)
+	}
+
+	kbs, err := kb.Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatalf("kb.Load: %v", err)
+	}
+	macaCards := firstScreenKBIndex(kbs, "xcore1500", "soft_fp8_moe.cu")
+	macaJoined := strings.Join(macaCards, "\n")
+	if !strings.Contains(macaJoined, "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap") {
+		t.Fatalf("expected mxcc trap card pinned for MACA C++:\n%s", macaJoined)
+	}
+	if !strings.Contains(macaJoined, "karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit") {
+		t.Fatalf("expected MoE Resident-A card pinned for MACA MoE C++:\n%s", macaJoined)
+	}
+	rocmCards := firstScreenKBIndex(kbs, "gfx1100", "soft_fp8_moe.cu")
+	if strings.Contains(strings.Join(rocmCards, "\n"), "karsi::maca.xcore.") {
+		t.Fatalf("MACA cards must not leak into ROCm firstScreenKBIndex:\n%s", strings.Join(rocmCards, "\n"))
+	}
 }

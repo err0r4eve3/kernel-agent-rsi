@@ -228,6 +228,76 @@ def _is_multi_int_tuple(node: ast.AST) -> bool:
     return all(isinstance(e, ast.Constant) and isinstance(e.value, int) and not isinstance(e.value, bool) for e in node.elts)
 
 
+_CPP_EXTS = (".cu", ".cuh", ".maca", ".hip")
+_REG_2D_DECL_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\s*\]\s*\[[^\]]+\]"
+)
+_STAGE_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;=]*(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)"
+)
+_STAGE_XOR_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\^=\s*1\b")
+_RUNTIME_IDX_RE = re.compile(
+    r"(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)"
+)
+_ASYNC_LDG_RE = re.compile(r"\b(?:LDG_B(?:32|64|128)|__builtin_mxc_ldg_b|__builtin_mxc_load_global_async)")
+_ARRIVE_GVMCNT_RE = re.compile(r"\b__builtin_mxc_arrive_gvmcnt\s*\(\s*([^)]+)\s*\)")
+_REORDER_BARRIER_RE = re.compile(
+    r"\b(?:STOP_REORDERING|__compiler_barrier|atomic_signal_fence)\b|\b(?:__)?asm(?:__)?\s+volatile\b"
+)
+_LAUNCH_BOUNDS_2ARG_RE = re.compile(r"\b__launch_bounds__\s*\(\s*[^,)]+\s*,\s*[^)]+\)")
+
+
+def _strip_cpp_comments(src: str) -> list[str]:
+    no_block = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
+    return [ln.split("//", 1)[0] for ln in no_block.splitlines()]
+
+
+def _lint_maca_cpp_source(src: str, arch: str, path_label: str) -> dict[str, Any]:
+    raw_lines = src.splitlines()
+    code_lines = _strip_cpp_comments(src)
+    diags: list[dict[str, Any]] = []
+    if is_wave64_arch(arch) or "maca" in arch.lower() or "xcore" in arch.lower():
+        reg_bufs: set[str] = set()
+        decl_lines: set[tuple[int, str]] = set()
+        stage_vars: set[str] = set()
+        prev_non_empty = ""
+        for idx, c in enumerate(code_lines, start=1):
+            if "__shared__" not in c and "__shared__" not in prev_non_empty:
+                for m in _REG_2D_DECL_RE.finditer(c):
+                    reg_bufs.add(m.group(1))
+                    decl_lines.add((idx, m.group(1)))
+            if c.strip():
+                prev_non_empty = c
+            for m in _STAGE_ASSIGN_RE.finditer(c):
+                stage_vars.add(m.group(1))
+            for m in _STAGE_XOR_RE.finditer(c):
+                stage_vars.add(m.group(1))
+        if reg_bufs:
+            sub_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]")
+            for idx, c in enumerate(code_lines, start=1):
+                for m in sub_re.finditer(c):
+                    buf = m.group(1)
+                    if buf not in reg_bufs or (idx, buf) in decl_lines:
+                        continue
+                    expr = m.group(2).strip()
+                    if _RUNTIME_IDX_RE.search(expr) or any(t in stage_vars for t in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)):
+                        diags.append(_diag("KP29", "warning", idx, "Runtime stage index on 2D register double-buffer triggers ~10x local-memory spill under mxcc; unroll compile-time 0/1 literals.", raw_lines[idx - 1]))
+        if any(_ASYNC_LDG_RE.search(c) for c in code_lines):
+            for idx, c in enumerate(code_lines, start=1):
+                for m in _ARRIVE_GVMCNT_RE.finditer(c):
+                    if m.group(1).strip() in ("0", "0u", "0U"):
+                        continue
+                    win = code_lines[max(0, idx - 4) : min(len(code_lines), idx + 3)]
+                    if not any(_REORDER_BARRIER_RE.search(w) for w in win):
+                        diags.append(_diag("KP30", "warning", idx, "Partial __builtin_mxc_arrive_gvmcnt(N>0) lacks STOP_REORDERING() / asm volatile compiler barrier.", raw_lines[idx - 1]))
+        for idx, c in enumerate(code_lines, start=1):
+            if _LAUNCH_BOUNDS_2ARG_RE.search(c):
+                diags.append(_diag("KP31", "error", idx, "2-argument __launch_bounds__ triggers -Werror,-Wmaca-min-blocks-per-multiprocessor under mxcc/cu-bridge; pass only maxThreadsPerBlock.", raw_lines[idx - 1]))
+    errors = [d for d in diags if d["severity"] == "error"]
+    digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
+    return {"passed": len(errors) == 0, "error_count": len(errors), "stuck": False, "sha256": digest, "diagnostics": diags}
+
+
 def lint_kernel_source(
     src: str,
     arch: str = "",
@@ -236,6 +306,8 @@ def lint_kernel_source(
     record_history: bool = False,
     path_label: str = "",
 ) -> dict[str, Any]:
+    if path_label.lower().endswith(_CPP_EXTS):
+        return _lint_maca_cpp_source(src, arch, path_label)
     lines = src.splitlines()
     diags: list[dict[str, Any]] = []
 

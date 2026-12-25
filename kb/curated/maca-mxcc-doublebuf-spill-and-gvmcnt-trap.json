@@ -1,0 +1,32 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda"],
+    "operators": ["gemm", "moe", "grouped_gemm", "attention"],
+    "dtypes": ["fp8", "bf16", "fp16"],
+    "regimes": ["prefill", "decode"]
+  },
+  "when_conditions": {
+    "when_narrow": "MACA C++ kernels compiled with mxcc or cu-bridge using 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]), partial __builtin_mxc_arrive_gvmcnt(N>0), 2-argument __launch_bounds__, or interleaved Soft-FP8 dequant + MMA inline hazard barriers",
+    "when_broad": "Hand-tuned MACA XCORE Wave64 C++ kernels using explicit async global loads, register staging arrays, or launch-bound attributes"
+  },
+  "index_summary": "Avoid mxcc C++ spill and reorder hazards (KP29-KP31): never index 2D register double-buffers with runtime ks&1, always bracket partial arrive_gvmcnt(N>0) with STOP_REORDERING()/asm volatile, pass only 1 arg to __launch_bounds__, and preserve snop 0 MMA-VALU barriers.",
+  "payload": {
+    "failure_category": "compiler_spill_and_instruction_reordering",
+    "symptom_or_when_to_use": "Order-of-magnitude slowdown with non-zero stack frame/spill bytes after indexing register staging arrays with ks&1, silent numerical corruption across async LDG pipelines, or -Werror,-Wmaca-min-blocks-per-multiprocessor compile failure.",
+    "mechanism": "1) Runtime indexing (cur = ks & 1, step % 2) on 2D register double-buffers prevents mxcc from promoting elements to fixed VGPRs and forces full local-memory spills (KP29). 2) Without a compiler reordering barrier (STOP_REORDERING() / asm volatile(\"\")) around partial __builtin_mxc_arrive_gvmcnt(N>0), mxcc may move global loads across wait counts; mixing synchronous scalar scale loads into manual async gvmcnt queues also breaks outstanding-load accounting (KP30). 3) Two-argument __launch_bounds__(maxThreads, minBlocks) fails under -Werror,-Wmaca-min-blocks-per-multiprocessor (KP31). 4) Removing asm volatile(\"snop 0\") hazard barriers between interleaved dequant and MMA breaks hardware scheduling assumptions.",
+    "procedure_or_alternative": "Unroll pipeline stages with compile-time 0/1 literals (macros or #pragma unroll prologue loops), wrap every partial arrive_gvmcnt(N>0) with STOP_REORDERING() while keeping small scale loads synchronous outside the async queue, pass only maxThreadsPerBlock to __launch_bounds__, and keep required snop 0 barriers intact.",
+    "memory_and_do_no_harm_contract": "Run karsi-verify lint (KP29-KP31) before queueing GPU builds and audit MTregisters, STregisters, shared mem, stack frame, spill stores/loads, and staticMaxWarps via cu-bridge -resource-usage or mxcc -Rpass-analysis=kernel-resource-usage."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-porting-traps-and-dsl.md"
+  }
+}

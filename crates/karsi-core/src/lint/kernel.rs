@@ -369,7 +369,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
+        let is_maca_barrier_asm = (policy.language.eq_ignore_ascii_case("maca")
+            || policy.target_warp_size == Some(64))
+            && Regex::new(r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#)
+                .unwrap()
+                .is_match(line.split("//").next().unwrap_or(line));
         for (tok, re) in &re_cuda_host {
+            if *tok == "asm volatile" && is_maca_barrier_asm {
+                continue;
+            }
             if !allowed_cuda.contains(*tok) && re.is_match(code_part) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP09".into(),
@@ -1255,6 +1263,131 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     severity: port_sev,
                     line: *lineno,
                     message: "maca-hardcoded-nvidia-sm-grid: hardcoded NVIDIA SM count (108/132/216/264/78) causes tail wave quantization on MACA; read prop.multiProcessorCount at runtime".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+
+        // KP29: runtime stage indexing on 2D register double-buffers under mxcc (~10x local-memory spill).
+        let re_reg_2d_decl = Regex::new(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\s*\]\s*\[[^\]]+\]",
+        )
+        .unwrap();
+        let re_stage_assign = Regex::new(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;=]*(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)",
+        )
+        .unwrap();
+        let re_stage_xor_assign = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\^=\s*1\b").unwrap();
+        let re_runtime_idx_expr = Regex::new(
+            r"(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)",
+        )
+        .unwrap();
+        let re_ident_tok = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        let mut reg_double_bufs: BTreeSet<String> = BTreeSet::new();
+        let mut reg_double_buf_decl_lines: BTreeSet<(usize, String)> = BTreeSet::new();
+        let mut runtime_stage_vars: BTreeSet<String> = BTreeSet::new();
+        let mut prev_non_empty = "";
+        for (lineno, code_part) in &code_lines {
+            if !code_part.contains("__shared__") && !prev_non_empty.contains("__shared__") {
+                for caps in re_reg_2d_decl.captures_iter(code_part) {
+                    let name = caps[1].to_string();
+                    reg_double_bufs.insert(name.clone());
+                    reg_double_buf_decl_lines.insert((*lineno, name));
+                }
+            }
+            if !code_part.trim().is_empty() {
+                prev_non_empty = code_part.as_str();
+            }
+            for caps in re_stage_assign.captures_iter(code_part) {
+                runtime_stage_vars.insert(caps[1].to_string());
+            }
+            for caps in re_stage_xor_assign.captures_iter(code_part) {
+                runtime_stage_vars.insert(caps[1].to_string());
+            }
+        }
+        if !reg_double_bufs.is_empty() {
+            let re_buf_subscript =
+                Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]").unwrap();
+            for (lineno, code_part) in &code_lines {
+                for caps in re_buf_subscript.captures_iter(code_part) {
+                    let buf = &caps[1];
+                    if !reg_double_bufs.contains(buf) {
+                        continue;
+                    }
+                    if reg_double_buf_decl_lines.contains(&(*lineno, buf.to_string())) {
+                        continue;
+                    }
+                    let idx_expr = caps[2].trim();
+                    let bad_expr = re_runtime_idx_expr.is_match(idx_expr)
+                        || re_ident_tok
+                            .captures_iter(idx_expr)
+                            .any(|tc| runtime_stage_vars.contains(&tc[1]));
+                    if bad_expr {
+                        let orig =
+                            raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP29".into(),
+                            severity: Severity::Warning,
+                            line: *lineno,
+                            message: "maca-dynamic-double-buffer-index: runtime stage indexing on 2D register buffer causes ~10x local-memory spill under mxcc; unroll stages with compile-time 0/1 literals".into(),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+        }
+
+        // KP30: partial __builtin_mxc_arrive_gvmcnt(N>0) in async LDG pipeline without compiler reordering barrier.
+        let re_async_ldg = Regex::new(
+            r"\b(?:LDG_B(?:32|64|128)|__builtin_mxc_ldg_b|__builtin_mxc_load_global_async)",
+        )
+        .unwrap();
+        let re_arrive_gvmcnt =
+            Regex::new(r"\b__builtin_mxc_arrive_gvmcnt\s*\(\s*([^)]+)\s*\)").unwrap();
+        let re_reorder_barrier = Regex::new(
+            r"\b(?:STOP_REORDERING|__compiler_barrier|atomic_signal_fence)\b|\b(?:__)?asm(?:__)?\s+volatile\b",
+        )
+        .unwrap();
+        let has_async_ldg = code_lines.iter().any(|(_, c)| re_async_ldg.is_match(c));
+        if has_async_ldg {
+            for (lineno, code_part) in &code_lines {
+                for caps in re_arrive_gvmcnt.captures_iter(code_part) {
+                    let arg = caps[1].trim();
+                    if arg == "0" || arg == "0u" || arg == "0U" {
+                        continue;
+                    }
+                    let start = lineno.saturating_sub(4); // 1-indexed lineno -> 3 lines before
+                    let end = (*lineno + 3).min(raw_lines.len());
+                    let has_barrier = raw_lines[start..end].iter().any(|rl| {
+                        let no_comment = rl.split("//").next().unwrap_or(rl);
+                        re_reorder_barrier.is_match(no_comment)
+                    });
+                    if !has_barrier {
+                        let orig =
+                            raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP30".into(),
+                            severity: Severity::Warning,
+                            line: *lineno,
+                            message: "maca-gvmcnt-reorder-hazard: partial __builtin_mxc_arrive_gvmcnt(N>0) in async LDG pipeline lacks STOP_REORDERING() / asm volatile compiler barrier, risking mxcc load reordering across gvmcnt wait counts".into(),
+                            excerpt: excerpt_of(orig),
+                        });
+                    }
+                }
+            }
+        }
+
+        // KP31: 2-argument __launch_bounds__(maxThreads, minBlocks) triggers -Werror,-Wmaca-min-blocks-per-multiprocessor.
+        let re_launch_bounds_2arg =
+            Regex::new(r"\b__launch_bounds__\s*\(\s*[^,)]+\s*,\s*[^)]+\)").unwrap();
+        for (lineno, code_part) in &code_lines {
+            if re_launch_bounds_2arg.is_match(code_part) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP31".into(),
+                    severity: port_sev,
+                    line: *lineno,
+                    message: "maca-launch-bounds-second-arg: 2-argument __launch_bounds__(maxThreads, minBlocks) triggers -Werror,-Wmaca-min-blocks-per-multiprocessor under mxcc/cu-bridge; pass only maxThreadsPerBlock".into(),
                     excerpt: excerpt_of(orig),
                 });
             }

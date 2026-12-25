@@ -17,16 +17,23 @@ All chip-specific AP counts, peak FLOPS, HBM bandwidth, and L2 sizes must be pro
   - `mtreg > 256`: **high-risk scratch spill zone** — prune tile size or clamp registers immediately.
 - Note scalar register budget (`streg` per wave) drops inversely with resident wave count; always inspect both `MT` and `ST`.
 
-## 2. Offline `mxcc --dlink-asm` Static Resource Audit
+## 2. Offline `mxcc --dlink-asm` & `cu-bridge -resource-usage` Static Audit
 ```sh
+# Full device-link asm audit (checks MMA emission & .mtreg_count/.streg_count):
 mxcc -x maca --offload-arch=<target> -O3 --generate-line-info \
   -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose \
   kernel.maca -o kernel_dlink.s 2> mxcc_resource.log
+
+# Fast single-TU resource audit (reports stack frame, spill, MTregisters, STregisters, staticMaxWarps):
+cu-bridge/bin/nvcc -x maca -c kernel.cu -o /tmp/res.o -resource-usage 2>&1 \
+  | grep -E "Function properties|stack frame|MTregisters|staticMaxWarps"
+# (Or pass -Rpass-analysis=kernel-resource-usage directly to mxcc.)
 ```
-Check 3 items before queueing a GPU run:
-1. Per-thread `MT` (`mtreg`) and per-wave `ST` (`streg`) against the step boundaries above.
-2. `scratch` / `spill` bytes == `0`.
+Check 4 items before queueing a GPU run:
+1. Per-thread `MT` (`mtreg`) and per-wave `ST` (`streg`) against the step boundaries above (`MTregs <= 128` unlocks `staticMaxWarps` for 2 CTAs/AP when WSM fits; `129..256` caps at 1 CTA/AP).
+2. `stack frame` / `scratch` / `spill stores` / `spill loads` bytes == `0`.
 3. Native MMA instruction count in the main loop (`__builtin_mxc_mma_*`) to catch silent fallback to scalar/vector FMA.
+4. Actual per-AP WSM capacity via local `probe_1a_props.cu` injected with `--arch-spec` (XCORE 1.5 variants can expose up to `128 KiB` WSM/AP instead of `64 KiB`, enabling larger Resident-A tiles).
 
 ## 3. Two-Stage Profiling & `STALL_001–STALL_007` Decision Tree
 Run `mcTracer` timeline first (`--ip 127.0.0.1` inside containers) to isolate host launch gaps, then `mcProfiler perf_exec` (run from mcProfiler root dir so relative `config/` resolves). Note real JSON quirk: shared memory occupancy key is spelled `shared_memeory_occupancy`.

@@ -65,6 +65,19 @@ func TestBuildBriefEnforcesByteBudgetAndPriority(t *testing.T) {
 	if !strings.Contains(rep.Markdown, "CLOSED_REFUTED") || !strings.Contains(rep.Markdown, "Next Action") {
 		t.Fatalf("high-priority guardrails or directive lost:\n%s", rep.Markdown)
 	}
+	repFull, err := Build(Config{
+		MemoryStore:    st,
+		KBStore:        kbs,
+		Directive:      &Directive{ParentID: "it01", TargetCases: []int{2}, Family: "vec4-load"},
+		ProfileSummary: "decode kernel memory_bandwidth_bound 82%",
+		MaxBytes:       2000,
+	})
+	if err != nil {
+		t.Fatalf("Build full: %v", err)
+	}
+	if !strings.Contains(repFull.Markdown, "diagnostic_guardrail:") {
+		t.Fatalf("expected diagnostic_guardrail line in brief:\n%s", repFull.Markdown)
+	}
 }
 
 func TestBuildBriefSkipKBAndStaticPrefixWithProfile(t *testing.T) {

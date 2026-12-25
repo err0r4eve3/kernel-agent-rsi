@@ -1199,3 +1199,93 @@ def run(x):
             "tl.constexpr(...) wrapped module scalar must pass cleanly, got: {rep_ok:?}"
         );
     }
+
+    #[test]
+    fn test_kp29_kp30_kp31_maca_cpp_hazards() {
+        let maca_pol = PreflightPolicy {
+            language: "maca".into(),
+            target_warp_size: Some(64),
+            strict_portability: false,
+            ..Default::default()
+        };
+
+        // KP29 positive: runtime stage toggle variable & direct ks & 1 on 2D register double buffer.
+        let bad_kp29 = r#"
+#include <mc_runtime.h>
+__global__ __launch_bounds__(512) void moe_k(const float* x) {
+    UINT4 LoadBuffer[2][8];
+    UINT4 BMma[2][8];
+    for (int ks = 0; ks < 16; ++ks) {
+        int cur = ks & 1;
+        LoadBuffer[cur][0] = {};
+        BMma[ks & 1][0] = {};
+    }
+}
+"#;
+        let r29 = lint_kernel_source(bad_kp29, &maca_pol);
+        let kp29_hits = r29.diagnostics.iter().filter(|d| d.rule_id == "KP29").count();
+        assert!(kp29_hits >= 2, "expected KP29 on both cur and ks & 1: {:?}", r29.diagnostics);
+        assert!(!r29.diagnostics.iter().any(|d| d.rule_id == "KP31"), "1-arg launch_bounds must pass: {:?}", r29.diagnostics);
+
+        // KP29 negative: #pragma unroll prologue loop & compile-time literal 0/1 macro args.
+        let ok_kp29 = r#"
+#include <mc_runtime.h>
+__global__ __launch_bounds__(512) void moe_ok(const float* x) {
+    UINT4 LoadBuffer[2][8];
+    #pragma unroll
+    for (int stage = 0; stage < 2; ++stage) {
+        LoadBuffer[stage][0] = {};
+    }
+    LoadBuffer[0][1] = LoadBuffer[1][0];
+}
+"#;
+        let r29_ok = lint_kernel_source(ok_kp29, &maca_pol);
+        assert!(!r29_ok.diagnostics.iter().any(|d| d.rule_id == "KP29"), "unrolled loop must not trigger KP29: {:?}", r29_ok.diagnostics);
+
+        // KP30 positive: partial arrive_gvmcnt(8) in LDG_B128 pipeline with no STOP_REORDERING() / asm volatile.
+        let bad_kp30 = r#"
+#include <mc_runtime.h>
+__global__ void async_k(const void* p) {
+    UINT4 v = LDG_B128_NO_PREDICATOR(p);
+    __builtin_mxc_arrive_gvmcnt(8);
+    (void)v;
+}
+"#;
+        let r30 = lint_kernel_source(bad_kp30, &maca_pol);
+        assert!(r30.diagnostics.iter().any(|d| d.rule_id == "KP30"), "expected KP30: {:?}", r30.diagnostics);
+
+        // KP30 negative: macro STOP_REORDERING() asm volatile("") + snop 0 + full drain arrive_gvmcnt(0) must not trigger KP09 or KP30.
+        let ok_kp30 = r#"
+#include <mc_runtime.h>
+#define STOP_REORDERING() asm volatile("")
+__global__ void async_ok(const void* p) {
+    UINT4 v = LDG_B128_NO_PREDICATOR(p);
+    STOP_REORDERING();
+    __builtin_mxc_arrive_gvmcnt(8);
+    STOP_REORDERING();
+    asm volatile("snop 0");
+    __builtin_mxc_arrive_gvmcnt(0);
+    (void)v;
+}
+"#;
+        let r30_ok = lint_kernel_source(ok_kp30, &maca_pol);
+        assert!(!r30_ok.diagnostics.iter().any(|d| d.rule_id == "KP30" || d.rule_id == "KP09"), "guarded gvmcnt + snop 0 must pass KP09/KP30: {:?}", r30_ok.diagnostics);
+
+        // KP29 negative: multi-line __shared__ declaration must not be treated as register double buffer.
+        let ok_shared = r#"
+#include <mc_runtime.h>
+__global__ void shared_k(int ks) {
+    __shared__
+    float Tile[2][64];
+    int cur = ks & 1;
+    Tile[cur][0] = 1.0f;
+}
+"#;
+        let r_shared = lint_kernel_source(ok_shared, &maca_pol);
+        assert!(!r_shared.diagnostics.iter().any(|d| d.rule_id == "KP29"), "multi-line __shared__ must not trigger KP29: {:?}", r_shared.diagnostics);
+
+        // KP31 positive: 2-arg __launch_bounds__(512, 2).
+        let bad_kp31 = "#include <mc_runtime.h>\n__global__ __launch_bounds__(512, 2) void k2() {}\n";
+        let r31 = lint_kernel_source(bad_kp31, &maca_pol);
+        assert!(r31.diagnostics.iter().any(|d| d.rule_id == "KP31"), "expected KP31: {:?}", r31.diagnostics);
+    }

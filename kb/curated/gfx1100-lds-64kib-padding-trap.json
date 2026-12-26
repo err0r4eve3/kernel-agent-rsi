@@ -7,16 +7,33 @@
   "status": "validated",
   "applies_to": {
     "vendor": "amd",
-    "arch": ["gfx1100"],
+    "arch": [
+      "gfx1100"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["hip", "triton"],
-    "operators": ["gemm", "attention", "fused_moe"],
-    "dtypes": ["fp16", "bf16", "fp32"],
-    "regimes": ["prefill", "decode"]
+    "dsl": [
+      "hip",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "attention",
+      "fused_moe"
+    ],
+    "dtypes": [
+      "fp16",
+      "bf16",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Double-buffered LDS padding grows from 32 KiB to 48 KiB+ inside a single gfx1100 workgroup",
-    "when_broad": "Per-workgroup LDS ceiling is 64 KiB even though WGP physically holds 128 KiB across 2 CUs"
+    "when_broad": "Per-workgroup LDS ceiling is 64 KiB even though WGP physically holds 128 KiB across 2 CUs",
+    "boundary": "Never copy CDNA or Hopper 164-228 KiB shared-memory multi-stage pipeline sizes into gfx1100 kernels."
   },
   "index_summary": "Do not blindly pad double-buffered LDS past 32 KiB on gfx1100; workgroup addressable LDS is capped at 64 KiB, cutting block concurrency to 1.",
   "payload": {

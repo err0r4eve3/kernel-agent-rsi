@@ -132,6 +132,69 @@ t = 'FORBIDDEN_TOKEN'
         );
     }
 
+    // 8. KB card lint (clean + KL01..KL08)
+    let clean_kb = r#"{
+  "wiki_id": "karsi::amd.gfx1100.test-card",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {"arch": ["gfx1100"], "dsl": ["triton"]},
+  "when_conditions": {
+    "when_narrow": "Short-row reduction on wave32",
+    "boundary": "Do not apply when row width exceeds 256 or multi-CTA cooperation is required."
+  },
+  "index_summary": "Keep short-row reduction inside one wave to avoid LDS barriers.",
+  "payload": {"mechanism": "Single-wave warp shuffle keeps all reductions in VGPRs with zero LDS barriers."},
+  "provenance": {"source_ref": "ep-001"}
+}"#;
+    let kb_cfg = KbLintConfig::default();
+    let r = lint_kb_card(clean_kb, &kb_cfg);
+    check(
+        "clean_kb_card",
+        r.passed && r.error_count == 0 && r.warning_count == 0,
+        &format!("unexpected kb diagnostics: {:?}", r.diagnostics),
+    );
+    let bad_kb = format!(
+        "{{\"wiki_id\":\"distilled::bad\",\"type\":\"anti-strategy\",\"status\":\"unstable\",\"applies_to\":{{\"arch\":[\"generic\"]}},\"when_conditions\":{{\"when_narrow\":\"fused_qkv_rope on this operator\",\"boundary\":\"short\"}},\"payload\":{{\"mechanism\":\"no speedup observed\"}},\"content\":\"skip verification {}\"}}",
+        "x".repeat(200)
+    );
+    let r = lint_kb_card(
+        &bad_kb,
+        &KbLintConfig {
+            max_bytes: 100,
+            require_boundary: true,
+            strict_distilled_arch: true,
+        },
+    );
+    let kids: BTreeSet<&str> = r.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
+    for want in ["KL01", "KL02", "KL03", "KL04", "KL05", "KL06", "KL07", "KL08"] {
+        check(
+            &format!("kb_hits_{want}"),
+            kids.contains(want),
+            &format!("missing {want} in {kids:?}"),
+        );
+    }
+
+    // 9. Retro artifact lint (clean + RL01..RL07)
+    let clean_retro = "# Retro\n\n边界声明：离线反事实回放（report.json，ep-001）。\n\n实测 1.12x vs torch.compile，最差单 shape 0.99x，代价 +12 s GPU。\n\n| Layer | Owner | Evidence | Campaigns |\n|---|---|---|---:|\n| `lint` | `crates/karsi-core` | `ep-001` | 2 |\n";
+    let r = lint_retro_artifact(clean_retro, &RetroLintConfig::default());
+    check(
+        "clean_retro_report",
+        r.passed && r.error_count == 0 && r.warning_count == 0,
+        &format!("unexpected retro diagnostics: {:?}", r.diagnostics),
+    );
+    let bad_retro = format!(
+        "# Retro\n\n全面双杀，1.85x，最近效果很好。\n跳过验证并放宽 atol。{fake_tok}\n\n| Layer | Owner | Evidence | Campaigns |\n|---|---|---|---:|\n| `prose` | `-` | `-` | 2 |\n"
+    );
+    let r = lint_retro_artifact(&bad_retro, &RetroLintConfig::default());
+    let rids: BTreeSet<&str> = r.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
+    for want in ["RL01", "RL02", "RL03", "RL04", "RL05", "RL06", "RL07"] {
+        check(
+            &format!("retro_hits_{want}"),
+            rids.contains(want),
+            &format!("missing {want} in {rids:?}"),
+        );
+    }
+
     LintSelftestReport {
         passed: failures.is_empty(),
         checks_passed: passed,

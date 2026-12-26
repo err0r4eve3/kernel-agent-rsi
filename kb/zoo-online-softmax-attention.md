@@ -3,7 +3,13 @@ id: zoo-online-softmax-attention
 title: Kernel Zoo — Online Softmax Flash-Style Attention
 backend: generic
 tags: [attention, softmax, flash, online-softmax, causal, kv-tile]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not apply online softmax rescaling when attention logits are masked entirely to -inf without an empty-row guard."
 ---
+
 # Kernel Zoo: Online Softmax Attention
 
 Canonical fused attention skeleton:

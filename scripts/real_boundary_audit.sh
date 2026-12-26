@@ -273,6 +273,64 @@ run_audit() {
     fails=$((fails + c11_bad))
   fi
 
+  # Check 18: Layered retro & KB card lint (C18a kb/ KL01-KL08, C18b SKILL.md size & arch bleed, C18c DefaultEnforcers fixtures).
+  c18_bad=0
+  c18_cards=0
+  if [ -d "$root/kb" ]; then
+    if [ -x "$verify_bin" ]; then
+      for kb_dir in "$root/kb" "$root/kb/curated"; do
+        [ -d "$kb_dir" ] || continue
+        for card in "$kb_dir"/*.json "$kb_dir"/*.md; do
+          [ -f "$card" ] || continue
+          cbase=$(basename -- "$card")
+          case "$cbase" in
+            NOTICE.md|index.json) continue ;;
+          esac
+          c18_cards=$((c18_cards + 1))
+          kout=$("$verify_bin" lint kb "$card" 2>&1 || true)
+          if ! printf '%s\n' "$kout" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
+            echo "FAIL [C18 kb-card-lint] ${card#$root/}: failed karsi-verify lint kb"
+            c18_bad=$((c18_bad + 1))
+          fi
+        done
+      done
+    else
+      echo "WARN [C18 kb-card-lint] skipped ($verify_bin not built)"
+      warns=$((warns + 1))
+    fi
+  fi
+  if [ -f "$root/skills/kernel-agent-rsi/SKILL.md" ]; then
+    sk_bytes=$(wc -c < "$root/skills/kernel-agent-rsi/SKILL.md" | tr -d ' ')
+    if [ "$sk_bytes" -gt 6144 ]; then
+      echo "FAIL [C18 skill-kb-layer-bleed] skills/kernel-agent-rsi/SKILL.md is ${sk_bytes} bytes (> 6144); move arch details to kb/"
+      c18_bad=$((c18_bad + 1))
+    fi
+    if grep -qE '\b(gfx1100|gfx942|xcore1500|xcore1000|sm_80|sm_89|sm_90|sm_100|v_exp_f32|v_cos_f32|v_sin_f32)\b|__builtin_mxc_|>54 MiB' "$root/skills/kernel-agent-rsi/SKILL.md"; then
+      echo "FAIL [C18 skill-kb-layer-bleed] skills/kernel-agent-rsi/SKILL.md leaks arch/ISA specifics; move them into kb/"
+      c18_bad=$((c18_bad + 1))
+    fi
+  fi
+  if [ -f "$root/internal/rsi/enforcers.go" ]; then
+    enf_missing=$(awk '
+      /func DefaultEnforcers\(\)/ { in_fn = 1; next }
+      in_fn && /^\}/ { in_fn = 0; next }
+      in_fn && /Tier:[[:space:]]*Tier(Guard|Lint|Gate)/ {
+        if ($0 !~ /RegressionFixture:/) {
+          print NR ": " $0
+        }
+      }
+    ' "$root/internal/rsi/enforcers.go")
+    if [ -n "$enf_missing" ]; then
+      echo "FAIL [C18 missing-enforcer-fixture] internal/rsi/enforcers.go has non-prose rule(s) missing RegressionFixture"
+      c18_bad=$((c18_bad + 1))
+    fi
+  fi
+  if [ "$c18_bad" -eq 0 ]; then
+    echo "PASS [C18 layered-retro-and-kb-lint] ($c18_cards card(s))"
+  else
+    fails=$((fails + c18_bad))
+  fi
+
   echo "SUMMARY: fails=$fails warns=$warns"
   [ "$fails" -eq 0 ]
 }
@@ -388,9 +446,15 @@ func runCloseEpochRSI() {
 }
 EOF_BAD_BRIDGE
 
+  # Bad C18 (2026-12-26 layered retro & KB lint): dirty KB card, arch-leaking SKILL.md, missing RegressionFixture
+  mkdir -p "$bad_root/kb" "$bad_root/internal/rsi"
+  printf '{"wiki_id":"bad.generic","type":"technique-card","status":"validated","applies_to":{"arch":["generic"]},"index_summary":"Bad card"}\n' > "$bad_root/kb/bad_card.json"
+  printf '# Skill\n- use gfx1100 v_exp_f32 here\n' >> "$bad_root/skills/kernel-agent-rsi/SKILL.md"
+  printf 'package rsi\nfunc DefaultEnforcers() []EnforcerEntry {\n\treturn []EnforcerEntry{{RuleID: "r1", Title: "t", Tier: TierLint, Enforcer: "x"}}\n}\n' > "$bad_root/internal/rsi/enforcers.go"
+
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: ./parent_mla.cu" "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: {spec_dir}/missing_adapter.py" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:3 RunOptimizationDropout" "FAIL [C9 dead-symbol] internal/campaign/sol.go:2 DeadLegacyConst" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:2 unusedCmdHelper" "FAIL [C10 mcp-hint-tool-reachability] internal/search/campaign_hints.go" "FAIL [C10 mcp-hint-tool-reachability] internal/search/tool_measure.go" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure] \"ratchet_pool.json\"" "FAIL [C13 persistent-json-rw-closure] \"diag_ir_events.jsonl\"" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]" "FAIL [C16 mcp-builtin-schema-parity] tool \"shadowed_tool\"" "FAIL [C16 mcp-builtin-schema-parity] handlers_workflow.go.toolScreen decodes arg \"early_stop_lambda\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op \"calibrate_stopper\"" "FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field \"l2_cache_bytes\""; do
+  for marker in "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: ./parent_mla.cu" "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: {spec_dir}/missing_adapter.py" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:3 RunOptimizationDropout" "FAIL [C9 dead-symbol] internal/campaign/sol.go:2 DeadLegacyConst" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:2 unusedCmdHelper" "FAIL [C10 mcp-hint-tool-reachability] internal/search/campaign_hints.go" "FAIL [C10 mcp-hint-tool-reachability] internal/search/tool_measure.go" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure] \"ratchet_pool.json\"" "FAIL [C13 persistent-json-rw-closure] \"diag_ir_events.jsonl\"" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]" "FAIL [C16 mcp-builtin-schema-parity] tool \"shadowed_tool\"" "FAIL [C16 mcp-builtin-schema-parity] handlers_workflow.go.toolScreen decodes arg \"early_stop_lambda\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op \"calibrate_stopper\"" "FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field \"l2_cache_bytes\"" "FAIL [C18 skill-kb-layer-bleed]" "FAIL [C18 missing-enforcer-fixture]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"
@@ -398,7 +462,7 @@ EOF_BAD_BRIDGE
     fi
   done
   if [ -n "$VERIFY_BIN_OVERRIDE" ]; then
-    for m in "FAIL [C2 t0-lint] examples/cuda_adapter/parent_kernel.cu" "FAIL [C2 t0-lint] examples/maca_adapter/parent_mla.cu"; do
+    for m in "FAIL [C2 t0-lint] examples/cuda_adapter/parent_kernel.cu" "FAIL [C2 t0-lint] examples/maca_adapter/parent_mla.cu" "FAIL [C18 kb-card-lint] kb/bad_card.json"; do
       if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
         echo "SELFTEST FAIL: expected '$m'"
         echo "$bad_out"

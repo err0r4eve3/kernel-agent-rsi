@@ -9,14 +9,25 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
+    "dsl": [
+      "triton"
+    ],
     "operators": [
       "mla_paged_prefill_causal",
       "mla_ragged_prefill_causal",
       "dsa_topk_indexer_fp8"
     ],
-    "dtypes": ["bf16", "fp8", "fp32"],
-    "regimes": ["prefill", "compute_bound", "bandwidth_bound"]
+    "dtypes": [
+      "bf16",
+      "fp8",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "compute_bound",
+      "bandwidth_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "DeepSeek-V3/R1 paged causal MLA prefill with 16 query heads sharing compressed 512-dim ckv_cache + 64-dim kpe_cache, or DeepSeek-V3.2 64-head FP8 Lightning Indexer over 132-byte deep_gemm pages",

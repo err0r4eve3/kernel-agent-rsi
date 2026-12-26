@@ -12,7 +12,8 @@ use karsi_core::diag::{
 use karsi_core::ipc::{run_full_selftest, serve_jsonl};
 use karsi_core::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use karsi_core::lint::{
-    lint_kernel_source, lint_ledger_tsv, lint_memory_note, MemoryLintConfig, PreflightPolicy,
+    lint_kb_card, lint_kernel_source, lint_ledger_tsv, lint_memory_note, lint_retro_artifact,
+    KbLintConfig, MemoryLintConfig, PreflightPolicy, RetroLintConfig,
 };
 use karsi_core::megakernel::{validate_task_schedule, TaskGraphSpec};
 use karsi_core::oracle::{attention_roofline, byte_floor_check, roofline_check, AttentionWorkloadSpec};
@@ -191,6 +192,16 @@ enum LintCmd {
         #[arg(long, default_value_t = 64)]
         max_correctness_len: usize,
     },
+    Kb {
+        card: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Retro {
+        report: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn read_text(path: &PathBuf) -> Result<String, String> {
@@ -332,6 +343,24 @@ fn run() -> Result<u8, String> {
                 max_correctness_len,
             } => {
                 let rep = lint_ledger_tsv(&read_text(&ledger)?, max_decision_len, max_correctness_len);
+                print_json(&rep)?;
+                Ok(if rep.passed { 0 } else { 1 })
+            }
+            LintCmd::Kb { card, config } => {
+                let cfg = match config {
+                    Some(p) => serde_json::from_str(&read_text(&p)?).map_err(|e| e.to_string())?,
+                    None => KbLintConfig::default(),
+                };
+                let rep = lint_kb_card(&read_text(&card)?, &cfg);
+                print_json(&rep)?;
+                Ok(if rep.passed { 0 } else { 1 })
+            }
+            LintCmd::Retro { report, config } => {
+                let cfg = match config {
+                    Some(p) => serde_json::from_str(&read_text(&p)?).map_err(|e| e.to_string())?,
+                    None => RetroLintConfig::default(),
+                };
+                let rep = lint_retro_artifact(&read_text(&report)?, &cfg);
                 print_json(&rep)?;
                 Ok(if rep.passed { 0 } else { 1 })
             }

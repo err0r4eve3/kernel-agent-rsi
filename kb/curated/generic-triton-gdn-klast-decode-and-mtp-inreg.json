@@ -8,19 +8,29 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
+    "dsl": [
+      "triton"
+    ],
     "operators": [
       "gdn_decode_qk8_v16_d128_k_last",
       "gdn_decode_qk16_v32_d128_k_last",
       "gdn_mtp_qk8_v16_d128_k_last",
       "gdn_mtp_qk16_v32_d128_k_last"
     ],
-    "dtypes": ["bf16", "fp32"],
-    "regimes": ["decode", "bandwidth_bound"]
+    "dtypes": [
+      "bf16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "bandwidth_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Gated DeltaNet single-token decode or Multi-Token Prediction (MTP, T=2..8) speculative verification with k-last [B/pool, H_v, V=128, K=128] FP32 recurrent state and GVA query/key broadcast (H_v = 2 * H_qk)",
-    "when_broad": "Linear-attention or state-space decode and speculative multi-step verification over [V, K] k-last state matrices"
+    "when_broad": "Linear-attention or state-space decode and speculative multi-step verification over [V, K] k-last state matrices",
+    "boundary": "When disable_state_update semantics apply in MTP verification (initial_state read-only, final_state = initial_state.clone()), never mutate initial_state in place; write intermediate_states_buffer[state_idx, t] only when non-None."
   },
   "index_summary": "Slice V=128 into fine BV=4..16 row tiles so K=128 inner-dimension loads/stores stay 100% coalesced and B=1 launches 512+ CTAs across all SMs; for MTP (T>1), load pooled initial_state[state_idx] once and step all T draft tokens sequentially in registers.",
   "payload": {

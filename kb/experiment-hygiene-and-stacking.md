@@ -3,7 +3,11 @@ id: experiment-hygiene-and-stacking
 title: Discipline — Direct Baseline Stacking, Error-Ratio Gate, Sample Size & Host Idle
 backend: generic
 tags: [stacking, baseline, error-ratio, sample-size, bimodal, host-idle, single-variable, hygiene]
+card_type: doc
+status: validated
+verified: 2026-12-26
 ---
+
 # Direct Baseline Stacking, Error-Ratio Gate, Sample Size & Host Idle
 
 Operational rules to eliminate false gains, wasted turns, and self-inflicted job kills:

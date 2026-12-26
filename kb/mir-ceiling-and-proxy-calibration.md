@@ -3,7 +3,11 @@ id: mir-ceiling-and-proxy-calibration
 title: Diagnostics — Four-Way Ceiling Decomposition, MIR No-Op Gate & Proxy Calibration
 backend: generic
 tags: [mir, disassembly, ceiling, decomposition, proxy-calibration, ablation, sweep, canonical-noop, roofline]
+card_type: doc
+status: validated
+verified: 2026-12-26
 ---
+
 # Four-Way Ceiling Decomposition, MIR No-Op Gate & Proxy Calibration
 
 Measure the true wall before writing complex kernels:

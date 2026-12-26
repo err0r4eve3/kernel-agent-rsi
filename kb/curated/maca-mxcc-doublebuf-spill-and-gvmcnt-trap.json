@@ -7,16 +7,36 @@
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "cuda"],
-    "operators": ["gemm", "moe", "grouped_gemm", "attention"],
-    "dtypes": ["fp8", "bf16", "fp16"],
-    "regimes": ["prefill", "decode"]
+    "dsl": [
+      "maca",
+      "cuda"
+    ],
+    "operators": [
+      "gemm",
+      "moe",
+      "grouped_gemm",
+      "attention"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
   },
   "when_conditions": {
     "when_narrow": "MACA C++ kernels compiled with mxcc or cu-bridge using 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]), partial __builtin_mxc_arrive_gvmcnt(N>0), 2-argument __launch_bounds__, or interleaved Soft-FP8 dequant + MMA inline hazard barriers",
-    "when_broad": "Hand-tuned MACA XCORE Wave64 C++ kernels using explicit async global loads, register staging arrays, or launch-bound attributes"
+    "when_broad": "Hand-tuned MACA XCORE Wave64 C++ kernels using explicit async global loads, register staging arrays, or launch-bound attributes",
+    "boundary": "Run karsi-verify lint (KP29-KP31) before queueing GPU builds and audit MTregisters, STregisters, shared mem, stack frame, spill stores/loads, and staticMaxWarps via cu-bridge -resource-usage or mxcc -Rpass-analysis=kernel-resource-usage."
   },
   "index_summary": "Avoid mxcc C++ spill and reorder hazards (KP29-KP31): never index 2D register double-buffers with runtime ks&1, always bracket partial arrive_gvmcnt(N>0) with STOP_REORDERING()/asm volatile, pass only 1 arg to __launch_bounds__, and preserve snop 0 MMA-VALU barriers.",
   "payload": {

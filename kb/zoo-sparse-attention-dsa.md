@@ -3,7 +3,13 @@ id: zoo-sparse-attention-dsa
 title: Kernel Zoo — Dynamic Sparse Attention (DSA) Top-K Gather
 backend: generic
 tags: [sparse_attn, dsa, top-k, indexer, gather, attention, deepseek, half128_skip, maca, wave64, butterfly-shuffle, k_scale]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not assume contiguous KV page reuse when top-K sparse indices are uniformly random across pages."
 ---
+
 # Kernel Zoo: Dynamic Sparse Attention (DSA)
 
 - **Effective KV floor**: Model HBM bytes with `min_hbm_bytes` using `top_k` attended tokens plus 4-byte index loads per `(batch, seq_q, top_k)`. Always run `bench attention-roofline` before optimizing to verify whether the indexer or the sparse value gather dominates.

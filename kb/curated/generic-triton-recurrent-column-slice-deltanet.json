@@ -8,14 +8,30 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
-    "operators": ["gated_delta_rule_update", "linear_attention", "ssm_state_update"],
-    "dtypes": ["bf16", "fp16", "fp32"],
-    "regimes": ["decode", "prefill", "stateful_recurrent"]
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "gated_delta_rule_update",
+      "linear_attention",
+      "ssm_state_update"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "stateful_recurrent"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Sequential token recurrence updating [B*HV, K, V] state matrix H via decay, h^T k projection, rank-1 delta outer product, and h^T q readout",
-    "when_broad": "Linear-attention or Gated DeltaNet recurrent state update over T >= 1 tokens"
+    "when_broad": "Linear-attention or Gated DeltaNet recurrent state update over T >= 1 tokens",
+    "boundary": "Keep H and per-step reductions strictly in float32 to satisfy fp32 final_state tolerances (1e-4) over thousands of steps; preserve untouched slots in final_state when state_count > batch."
   },
   "index_summary": "Tile recurrent [K, V] state along independent V columns ([BK, BV] per CTA) so the entire FP32 state slice stays in registers across all T tokens with zero HBM state traffic.",
   "payload": {

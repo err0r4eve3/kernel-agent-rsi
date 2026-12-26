@@ -784,4 +784,12 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:evolve_verifier_rules_failed", err)
 		}
 	}
+	if strings.TrimSpace(o.Dir) != "" {
+		pkt, rerr := datarsi.BuildCloseEpochRetroState(settleCtx, o.DB, o.ID, arch)
+		if rerr != nil {
+			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:retro_state_build_failed", rerr)
+		} else if werr := datarsi.WriteRetroState(o.Dir, pkt); werr != nil {
+			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:retro_state_write_failed", werr)
+		}
+	}
 }

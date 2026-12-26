@@ -19,10 +19,12 @@ type Card struct {
 	Tags            []string `json:"tags,omitempty"`
 	Backend         string   `json:"backend,omitempty"`
 	Arch            []string `json:"arch,omitempty"`
+	PortableScope   string   `json:"portable_scope,omitempty"`
 	WaveMode        string   `json:"wave_mode,omitempty"`
 	CardType        string   `json:"card_type,omitempty"` // technique-card | anti-strategy | symptom-card | doc
 	Stage           string   `json:"stage,omitempty"`     // q1_draft | q2_refine
 	CostVeto        string   `json:"cost_veto,omitempty"` // explicit compute/register/accuracy trade-off veto
+	Boundary        string   `json:"boundary,omitempty"`
 	RequiresSignals []string `json:"requires_signals,omitempty"`
 	BottleneckTags  []string `json:"bottleneck_tags,omitempty"`
 	Status          string   `json:"status,omitempty"`
@@ -45,10 +47,12 @@ type SearchHit struct {
 	Tags            []string `json:"tags,omitempty"`
 	Backend         string   `json:"backend,omitempty"`
 	Arch            []string `json:"arch,omitempty"`
+	PortableScope   string   `json:"portable_scope,omitempty"`
 	WaveMode        string   `json:"wave_mode,omitempty"`
 	CardType        string   `json:"card_type,omitempty"`
 	Stage           string   `json:"stage,omitempty"`
 	CostVeto        string   `json:"cost_veto,omitempty"`
+	Boundary        string   `json:"boundary,omitempty"`
 	RequiresSignals []string `json:"requires_signals,omitempty"`
 	BottleneckTags  []string `json:"bottleneck_tags,omitempty"`
 	Status          string   `json:"status,omitempty"`
@@ -266,17 +270,21 @@ type structuredJSONCard struct {
 	IndexSummary    string   `json:"index_summary"`
 	Summary         string   `json:"summary"`
 	AppliesTo       *struct {
-		Vendor    string   `json:"vendor"`
-		Arch      []string `json:"arch"`
-		WaveMode  string   `json:"wave_mode"`
-		DSL       []string `json:"dsl"`
-		Operators []string `json:"operators"`
-		Dtypes    []string `json:"dtypes"`
-		Regimes   []string `json:"regimes"`
+		Vendor        string   `json:"vendor"`
+		Arch          []string `json:"arch"`
+		PortableScope string   `json:"portable_scope"`
+		WaveMode      string   `json:"wave_mode"`
+		DSL           []string `json:"dsl"`
+		Operators     []string `json:"operators"`
+		Dtypes        []string `json:"dtypes"`
+		Regimes       []string `json:"regimes"`
 	} `json:"applies_to"`
+	PortableScope  string `json:"portable_scope"`
+	Boundary       string `json:"boundary"`
 	WhenConditions *struct {
 		WhenNarrow      string   `json:"when_narrow"`
 		WhenBroad       string   `json:"when_broad"`
+		Boundary        string   `json:"boundary"`
 		CostVeto        string   `json:"cost_veto"`
 		RequiresSignals []string `json:"requires_signals"`
 		BottleneckTags  []string `json:"bottleneck_tags"`
@@ -335,6 +343,8 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		CardType:        firstNonEmpty(sc.Type, sc.CardType),
 		Stage:           strings.ToLower(strings.TrimSpace(sc.Stage)),
 		CostVeto:        strings.TrimSpace(sc.CostVeto),
+		Boundary:        strings.TrimSpace(sc.Boundary),
+		PortableScope:   strings.TrimSpace(sc.PortableScope),
 		RequiresSignals: append([]string(nil), sc.RequiresSignals...),
 		BottleneckTags:  append([]string(nil), sc.BottleneckTags...),
 		Status:          strings.TrimSpace(sc.Status),
@@ -349,6 +359,7 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 			}
 		}
 		c.WaveMode = strings.ToLower(strings.TrimSpace(sc.AppliesTo.WaveMode))
+		c.PortableScope = firstNonEmpty(c.PortableScope, sc.AppliesTo.PortableScope)
 		if c.Backend == "" {
 			if len(sc.AppliesTo.DSL) > 0 {
 				c.Backend = strings.ToLower(strings.TrimSpace(sc.AppliesTo.DSL[0]))
@@ -387,6 +398,7 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		c.WhenNarrow = firstNonEmpty(sc.WhenConditions.WhenNarrow, c.WhenNarrow)
 		c.WhenBroad = strings.TrimSpace(sc.WhenConditions.WhenBroad)
 		c.CostVeto = firstNonEmpty(c.CostVeto, sc.WhenConditions.CostVeto)
+		c.Boundary = firstNonEmpty(c.Boundary, sc.WhenConditions.Boundary)
 		c.RequiresSignals = appendUnique(c.RequiresSignals, sc.WhenConditions.RequiresSignals...)
 		c.BottleneckTags = appendUnique(c.BottleneckTags, sc.WhenConditions.BottleneckTags...)
 	}
@@ -410,6 +422,9 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 	}
 	if c.CostVeto != "" {
 		sb.WriteString("COST_VETO: " + c.CostVeto + "\n")
+	}
+	if c.Boundary != "" {
+		sb.WriteString("BOUNDARY: " + c.Boundary + "\n")
 	}
 	if c.WhenNarrow != "" {
 		sb.WriteString("WHEN (narrow): " + c.WhenNarrow + "\n")
@@ -526,6 +541,10 @@ func parseMarkdownCard(path, text string) Card {
 					card.Stage = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "stage:")))
 				case strings.HasPrefix(line, "cost_veto:"):
 					card.CostVeto = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "cost_veto:")), `"'`)
+				case strings.HasPrefix(line, "boundary:"):
+					card.Boundary = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "boundary:")), `"'`)
+				case strings.HasPrefix(line, "portable_scope:"):
+					card.PortableScope = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "portable_scope:")), `"'`)
 				case strings.HasPrefix(line, "requires_signals:"):
 					card.RequiresSignals = parseListValue(strings.TrimPrefix(line, "requires_signals:"))
 				case strings.HasPrefix(line, "bottleneck_tags:"):

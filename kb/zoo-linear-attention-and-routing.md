@@ -3,7 +3,13 @@ id: zoo-linear-attention-and-routing
 title: Kernel Zoo — Gated DeltaNet Recurrence, Multimodal 3D M-RoPE, Sampler Top-K Filter & MoE Block Alignment
 backend: triton
 tags: [triton, gated_delta_rule_update, deltanet, linear_attention, recurrent, mrope, rotary, multimodal, topk_filter, sampling, masked_fill, moe_align_block_size, histogram, prefix_sum]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not use column-sliced in-register state tiles when state size overflows registers under Wave64 or narrow shared memory."
 ---
+
 # Linear-Attention, Multimodal RoPE, Sampler Top-K & MoE Block Alignment Patterns
 
 - **gated_delta_rule_update (Qwen3-Next / FLA Gated DeltaNet)**:

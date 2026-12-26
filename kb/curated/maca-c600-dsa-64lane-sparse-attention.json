@@ -5,17 +5,43 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q1_draft",
-  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "SYNC_OR_SCALAR_STALL", "VARLEN_TAIL_IMBALANCE"],
+  "bottleneck_tags": [
+    "MEM_BANDWIDTH_BOUND",
+    "SYNC_OR_SCALAR_STALL",
+    "VARLEN_TAIL_IMBALANCE"
+  ],
   "cost_veto": "Never keep 0xffffffffu 32-lane masks or offset=16-only shuffles on Wave64; branchless clamp loads index 0 safely only when mask sets logit to -inf.",
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "triton", "cuda"],
-    "operators": ["dsa_sparse_attention", "dsa_topk_indexer_fp8", "sparse_attention", "dsa"],
-    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
-    "regimes": ["decode", "prefill", "sparse"]
+    "dsl": [
+      "maca",
+      "triton",
+      "cuda"
+    ],
+    "operators": [
+      "dsa_sparse_attention",
+      "dsa_topk_indexer_fp8",
+      "sparse_attention",
+      "dsa"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32",
+      "fp8"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "sparse"
+    ]
   },
   "when_conditions": {
     "when_narrow": "DeepSeek Sparse Attention (DSA) or 64-head Lightning Indexer with top-k gather and -1 sentinel padding on MACA C600 Wave64",

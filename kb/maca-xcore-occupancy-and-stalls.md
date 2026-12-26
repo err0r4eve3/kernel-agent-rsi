@@ -3,7 +3,14 @@ id: maca-xcore-occupancy-and-stalls
 title: Hardware Constraint — XCORE Occupancy, dlink-asm Audit & STALL_001-007
 backend: maca
 tags: [maca, xcore, mtreg, streg, wsm, bsm, occupancy, mcprofiler, mctracer, stall, dlink-asm, shared_memeory_occupancy]
+card_type: symptom-card
+status: validated
+verified: 2026-12-26
+arch: [maca, xcore1500, c600]
+wave_mode: wave64
+boundary: "Do not apply xcore occupancy formulas to Wave32 architectures without replacing arch-spec register/shared limits."
 ---
+
 # XCORE Occupancy, `dlink-asm` Audit & `mcProfiler` Stall Tree
 
 All chip-specific AP counts, peak FLOPS, HBM bandwidth, and L2 sizes must be probed locally and injected via `--arch-spec` — never hardcoded in kernels or public repos.

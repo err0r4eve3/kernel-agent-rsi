@@ -113,17 +113,17 @@ func (r *EnforcerRegistry) FindEscalationCandidates(minRepeats int) []EnforcerEn
 // DefaultEnforcers seeds the built-in kernel-agent-rsi rule -> enforcer table.
 func DefaultEnforcers() []EnforcerEntry {
 	return []EnforcerEntry{
-		{RuleID: "no-secret-leak", Title: "No credentials or home paths in L2/L1", Tier: TierGuard, Enforcer: "crates/karsi-core/src/leak.rs + crates/karsi-core/src/lint/artifact.rs (ML10)"},
-		{RuleID: "no-tampered-l2", Title: "L2 episodes are immutable append-only", Tier: TierGuard, Enforcer: "internal/memory/store.go (AppendEpisode + VerifyEpisodes)"},
-		{RuleID: "single-gpu-writer", Title: "At most 1 RUNNING job per GPU queue", Tier: TierGuard, Enforcer: "internal/queue/queue.go (syscall.Flock)"},
-		{RuleID: "no-broken-source", Title: "L1 sources must reference real L2 episode IDs", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML01)"},
-		{RuleID: "no-security-downgrade", Title: "Block skip-verification / relax-atol notes", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs + crates/karsi-core/src/lint/kernel.rs (ML02 + KP06)"},
-		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML09)"},
-		{RuleID: "two-sided-zoo", Title: "Oracle passes legal variants and kills illegal mutants", Tier: TierGate, Enforcer: "crates/karsi-core/src/oracle.rs (zoo_audit)"},
-		{RuleID: "memory-replay-gate", Title: "Staged memory passes zero-regression replay outside $HOME", Tier: TierGate, Enforcer: "internal/rsi/gate.go (RunGate)"},
-		{RuleID: "no-missing-native-sig", Title: "Missing native binary signature fails closed as CHECK_MEASUREMENT", Tier: TierGuard, Enforcer: "crates/karsi-core/src/verdict.rs + internal/adapter/gpu_exec*.go"},
-		{RuleID: "no-fake-cold-flush", Title: "Cold timing requires real flush proof (no silent sample-count fill)", Tier: TierGuard, Enforcer: "internal/adapter/gpu_exec*.go + crates/karsi-core/src/verdict.rs"},
-		{RuleID: "profiler-coverage-self-report", Title: "Profiler occupancy self-reports missing dims and mcProfiler fixed window", Tier: TierGate, Enforcer: "crates/karsi-core/src/profiler.rs + internal/profiler/*.go"},
+		{RuleID: "no-secret-leak", Title: "No credentials or home paths in L2/L1", Tier: TierGuard, Enforcer: "crates/karsi-core/src/leak.rs + crates/karsi-core/src/lint/artifact.rs (ML10)", RegressionFixture: "selftest_lint"},
+		{RuleID: "no-tampered-l2", Title: "L2 episodes are immutable append-only", Tier: TierGuard, Enforcer: "internal/memory/store.go (AppendEpisode + VerifyEpisodes)", RegressionFixture: "TestL2AppendImmutabilityTamperAndRedaction"},
+		{RuleID: "single-gpu-writer", Title: "At most 1 RUNNING job per GPU queue", Tier: TierGuard, Enforcer: "internal/queue/queue.go (syscall.Flock)", RegressionFixture: "TestSingleGPUQueueFIFOExclusiveAndCancel"},
+		{RuleID: "no-broken-source", Title: "L1 sources must reference real L2 episode IDs", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML01)", RegressionFixture: "selftest_lint"},
+		{RuleID: "no-security-downgrade", Title: "Block skip-verification / relax-atol notes", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs + crates/karsi-core/src/lint/kernel.rs (ML02 + KP06)", RegressionFixture: "selftest_lint"},
+		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML09)", RegressionFixture: "selftest_lint"},
+		{RuleID: "two-sided-zoo", Title: "Oracle passes legal variants and kills illegal mutants", Tier: TierGate, Enforcer: "crates/karsi-core/src/oracle.rs (zoo_audit)", RegressionFixture: "selftest_variant_zoo"},
+		{RuleID: "memory-replay-gate", Title: "Staged memory passes zero-regression replay outside $HOME", Tier: TierGate, Enforcer: "internal/rsi/gate.go (RunGate)", RegressionFixture: "TestDreamGateApplyAndRollback"},
+		{RuleID: "no-missing-native-sig", Title: "Missing native binary signature fails closed as CHECK_MEASUREMENT", Tier: TierGuard, Enforcer: "crates/karsi-core/src/verdict.rs + internal/adapter/gpu_exec*.go", RegressionFixture: "test_missing_native_signature_rejected"},
+		{RuleID: "no-fake-cold-flush", Title: "Cold timing requires real flush proof (no silent sample-count fill)", Tier: TierGuard, Enforcer: "internal/adapter/gpu_exec*.go + crates/karsi-core/src/verdict.rs", RegressionFixture: "validate_cold_protocol"},
+		{RuleID: "profiler-coverage-self-report", Title: "Profiler occupancy self-reports missing dims and mcProfiler fixed window", Tier: TierGate, Enforcer: "crates/karsi-core/src/profiler.rs + internal/profiler/*.go", RegressionFixture: "selftest_profiler"},
 		{RuleID: "arch-layer-and-boundaries", Title: "Enforce L0->L4 layers, single HTTP/probe/PGID gates, zero orphans, CLI builds, frozen package isolation", Tier: TierLint, Enforcer: "scripts/arch_lint.sh + docs/arch-contract.json", RegressionFixture: "scripts/arch_lint.sh --selftest"},
 		{RuleID: "single-exec-boundary", Title: "Restrict os/exec imports outside internal/proc allowlist", Tier: TierLint, Enforcer: "scripts/arch_lint.sh (A7) + internal/proc/proc.go", RegressionFixture: "scripts/arch_lint.sh --selftest"},
 		{RuleID: "real-boundary-examples-and-callers", Title: "Example refs exist, shipped kernels pass T0, core APIs have prod callers", Tier: TierLint, Enforcer: "scripts/real_boundary_audit.sh (C1-C7)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
@@ -135,6 +135,9 @@ func DefaultEnforcers() []EnforcerEntry {
 		{RuleID: "persistent-json-and-error-closure", Title: "Persistent .json/.jsonl state files written in production have external readers, JSON schemas stay faithful, and core RSI/ledger errors are never silently dropped", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go (C13-C15) + scripts/real_boundary_audit.sh", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "mcp-builtin-schema-parity", Title: "Every NewBuiltinRegistry tool is delegated by MCP (zero shadowed duplicates) and every handler json arg is declared in inputSchema.properties", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go (C16) + scripts/real_boundary_audit.sh", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "go-rust-ipc-and-archspec-parity", Title: "Go internal/verify Call opcodes match Rust ipc.rs branches bi-directionally and Go/Rust ArchSpec fields match", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go (C17) + scripts/real_boundary_audit.sh", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
+		{RuleID: "kb-card-schema-and-boundary-lint", Title: "Every KB card passes KL01-KL08 schema, arch/portable_scope isolation, boundary, mechanism, and provenance lint", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/kb.rs + scripts/real_boundary_audit.sh (C18)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
+		{RuleID: "retro-artifact-layered-lint", Title: "Every retro packet/report passes RL01-RL07 evidence boundary, anti-optimism, adverse baseline, cost, and 5-layer routing lint", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/retro.rs + internal/datarsi/retro_pipeline.go", RegressionFixture: "TestRunRetroPipelineStratifiesAndSelfLints"},
+		{RuleID: "skill-kb-layer-isolation", Title: "SKILL.md stays <=6144 bytes and free of microarchitecture/ISA literals that belong in kb/", Tier: TierLint, Enforcer: "scripts/real_boundary_audit.sh (C18) + skills/kernel-agent-rsi/SKILL.md", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "mcp-tool-list-parity", Title: "Every callable MCP tool is listed exactly once in tools/list", Tier: TierGate, Enforcer: "internal/mcp/tool_defs_test.go", RegressionFixture: "TestEveryCallableToolIsListedOnce"},
 		{RuleID: "mcp-root-confinement", Title: "Every MCP path argument is confined to allowed roots", Tier: TierGuard, Enforcer: "internal/mcp/server.go + internal/mcp/roots_test.go", RegressionFixture: "TestEveryPathArgumentIsConfinedToRoots"},
 		{RuleID: "cli-usage-parity", Title: "Every CLI command and subcommand appears in usage()", Tier: TierLint, Enforcer: "cmd/kernel-agent-rsi/cli_contract_test.go", RegressionFixture: "TestEveryCLICommandAndSubcommandDocumentedInUsage"},
@@ -146,4 +149,21 @@ func DefaultEnforcers() []EnforcerEntry {
 		{RuleID: "test-timeout-bound", Title: "Go unit and race tests run with -timeout 120s (race 300s across internal and cmd)", Tier: TierLint, Enforcer: "Makefile", RegressionFixture: "Makefile"},
 		{RuleID: "single-variable-edit", Title: "Change one optimization variable per candidate", Tier: TierProse, Enforcer: "skills/kernel-agent-rsi/SKILL.md"},
 	}
+}
+
+// ValidateEnforcerCompleteness ensures every non-prose rule names both an enforcer and a regression fixture.
+func ValidateEnforcerCompleteness(entries []EnforcerEntry) []string {
+	var issues []string
+	for _, e := range entries {
+		if e.Tier == TierProse {
+			continue
+		}
+		if e.Enforcer == "" {
+			issues = append(issues, fmt.Sprintf("rule %q (%s) missing enforcer", e.RuleID, e.Tier))
+		}
+		if e.RegressionFixture == "" {
+			issues = append(issues, fmt.Sprintf("rule %q (%s) missing regression_fixture", e.RuleID, e.Tier))
+		}
+	}
+	return issues
 }

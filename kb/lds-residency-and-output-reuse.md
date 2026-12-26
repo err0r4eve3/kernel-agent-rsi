@@ -3,7 +3,13 @@ id: lds-residency-and-output-reuse
 title: Hardware Pattern — LDS Residency Redline, R-Way Output Reuse & Grid Fast Axis
 backend: generic
 tags: [lds, smem, residency, occupancy, output-reuse, l2-swizzle, grid-axis, fusion, maca, flash_mla]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not add R-way buffering when per-CTA register count exceeds occupancy cliff or spills to local memory."
 ---
+
 # LDS Residency Redline, R-Way Output Reuse & Grid Fast Axis
 
 Representative 64-lane CU guidance (always inject real hardware limits via `--arch-spec`):

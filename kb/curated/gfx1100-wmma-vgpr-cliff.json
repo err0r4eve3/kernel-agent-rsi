@@ -7,16 +7,32 @@
   "status": "validated",
   "applies_to": {
     "vendor": "amd",
-    "arch": ["gfx1100"],
+    "arch": [
+      "gfx1100"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["hip", "triton"],
-    "operators": ["gemm", "fused_moe", "attention_prefill"],
-    "dtypes": ["fp16", "bf16"],
-    "regimes": ["prefill", "compute_bound"]
+    "dsl": [
+      "hip",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "fused_moe",
+      "attention_prefill"
+    ],
+    "dtypes": [
+      "fp16",
+      "bf16"
+    ],
+    "regimes": [
+      "prefill",
+      "compute_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "gfx1100 Wave32 holds oversized WMMA accumulator tiles with double-buffered register prefetch",
-    "when_broad": "Wave32 architecture with no dedicated AccVGPR pool and 24-VGPR allocation granule"
+    "when_broad": "Wave32 architecture with no dedicated AccVGPR pool and 24-VGPR allocation granule",
+    "boundary": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 64 KiB workgroup LDS limits residency to 1 block."
   },
   "index_summary": "Avoid oversized per-wave WMMA accumulator grids on gfx1100; 2x accumulator VGPR pressure triggers occupancy cliffs at 96->97 VGPRs or scratch spills.",
   "payload": {

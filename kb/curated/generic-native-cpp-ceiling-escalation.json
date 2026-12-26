@@ -5,16 +5,46 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q2_refine",
-  "bottleneck_tags": ["LOW_OCCUPANCY_UNDERUTILIZED", "MEM_BANDWIDTH_BOUND", "REGISTER_OR_SRAM_SPILL", "VARLEN_TAIL_IMBALANCE", "LAUNCH_OVERHEAD_BOUND"],
+  "bottleneck_tags": [
+    "LOW_OCCUPANCY_UNDERUTILIZED",
+    "MEM_BANDWIDTH_BOUND",
+    "REGISTER_OR_SRAM_SPILL",
+    "VARLEN_TAIL_IMBALANCE",
+    "LAUNCH_OVERHEAD_BOUND"
+  ],
   "cost_veto": "Switch to native C++ (load_inline or setup.py .so) ONLY after pure Triton stalls (low Mean SOL, >=3 plateaued steps, or losing to torch.compile); enable allow_native_cpp_extension=true with mandatory -Xptxas=-v / -Rpass-analysis=kernel-resource-usage / --dlink-asm resource flags so T0 KP09/KP15/KP35 gates remain enforced.",
   "status": "validated",
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["cuda", "hip", "maca", "triton"],
-    "operators": ["moe_sum_reduce", "glm53_prefill_dense", "muse_swa_qknorm_gated_decode", "attention", "gemm", "reduction"],
-    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
-    "regimes": ["decode", "prefill", "memory_bound", "compute_bound", "launch_bound"]
+    "dsl": [
+      "cuda",
+      "hip",
+      "maca",
+      "triton"
+    ],
+    "operators": [
+      "moe_sum_reduce",
+      "glm53_prefill_dense",
+      "muse_swa_qknorm_gated_decode",
+      "attention",
+      "gemm",
+      "reduction"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32",
+      "fp8"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "memory_bound",
+      "compute_bound",
+      "launch_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Pure Triton campaign hits a compiler ceiling: low SOL (e.g. ~19% Mean SOL on decode fusion), trailing torch.compile (0.80x-0.96x on cold-cache reduction or wave-tail GEMM), or persistent spills across >=3 submissions",

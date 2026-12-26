@@ -13,8 +13,9 @@ use crate::diag::{
 };
 use crate::leak::{load_patterns_file, scan_path, selftest_leak_check};
 use crate::lint::{
-    lint_kernel_source, lint_ledger_tsv, lint_memory_note, redact_secrets, selftest_lint,
-    MemoryLintConfig, PreflightPolicy,
+    lint_kb_card, lint_kernel_source, lint_ledger_tsv, lint_memory_note, lint_retro_artifact,
+    redact_secrets, selftest_lint, KbLintConfig, MemoryLintConfig, PreflightPolicy,
+    RetroLintConfig,
 };
 use crate::megakernel::{
     plan_schedule_grid, rebase_task_costs, selftest_megakernel, validate_task_schedule,
@@ -643,6 +644,29 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             let rep = amdahl_rank(&inp.ops)?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+
+        "lint_kb" => {
+            #[derive(Deserialize)]
+            struct In {
+                content: String,
+                #[serde(default)]
+                config: KbLintConfig,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(lint_kb_card(&inp.content, &inp.config)).map_err(|e| e.to_string())
+        }
+
+        "lint_retro" => {
+            #[derive(Deserialize)]
+            struct In {
+                content: String,
+                #[serde(default)]
+                config: RetroLintConfig,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            serde_json::to_value(lint_retro_artifact(&inp.content, &inp.config))
+                .map_err(|e| e.to_string())
         }
 
         "redact_secrets" => {

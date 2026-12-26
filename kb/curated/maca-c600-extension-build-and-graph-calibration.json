@@ -7,16 +7,38 @@
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "cuda", "triton"],
-    "operators": ["gemm", "linear", "moe", "attention", "dsa"],
-    "dtypes": ["fp8", "bf16", "fp16"],
-    "regimes": ["prefill", "decode"]
+    "dsl": [
+      "maca",
+      "cuda",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "linear",
+      "moe",
+      "attention",
+      "dsa"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Building or benchmarking MACA C++/PyTorch extension kernels on C600-A where cpp_extension.load, suffixless compiled artifacts, reallocated input tensors, single-event timing, or cross-process DPM variance distort latency",
-    "when_broad": "Adapter compilation, dynamic extension loading, L2 cold-flush sizing, and paired Graph calibration on MACA XCORE GPUs"
+    "when_broad": "Adapter compilation, dynamic extension loading, L2 cold-flush sizing, and paired Graph calibration on MACA XCORE GPUs",
+    "boundary": "Never promote a C600 candidate from single-seed eager quick timing alone, and keep .karsi/ SQLite WAL, build directories, and hot indexes on container root local NVMe (~120K 4K rand IOPS) rather than /shared (~32.8K IOPS) or NFS home (~903 rand-read IOPS)."
   },
   "index_summary": "C600 MACA extension & calibration hygiene: build via benchmark setup.py flags (cpp_extension.load regresses identical Soft-FP8 C++ by ~1.45x, 4.87->7.05 ms), load suffixless artifacts via ExtensionFileLoader, seed activations in-place (x.copy_) to prevent +16-24% allocator layout shifts, size L2 flush to 8-16 MiB (2 MiB L2), and trust only fresh-seed paired CUDA-Graph T2.",
   "payload": {

@@ -3,7 +3,14 @@ id: maca-porting-traps-and-dsl
 title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-08)
 backend: maca
 tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, gvmcnt, launch_bounds]
+card_type: anti-strategy
+status: validated
+verified: 2026-12-26
+arch: [maca, xcore1500, c600]
+wave_mode: wave64
+boundary: "Do not apply CUDA warp32 assumptions or PTX intrinsics on Wave64 MACA; re-verify toolchain traps after SDK upgrades."
 ---
+
 # CUDA / Triton / TileLang → MXMACA Porting Traps (`TRAP_01–TRAP_12`)
 
 Run static lint (`KP11–KP13`, `KP22–KP26`, `KP29–KP31`) before compiling or queuing any ported kernel on MACA.

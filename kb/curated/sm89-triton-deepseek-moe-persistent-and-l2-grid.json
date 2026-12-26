@@ -7,9 +7,13 @@
   "status": "validated",
   "applies_to": {
     "vendor": "nvidia",
-    "arch": ["sm_89"],
+    "arch": [
+      "sm_89"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["triton"],
+    "dsl": [
+      "triton"
+    ],
     "operators": [
       "ds_fp8_block_scale_moe_h7168",
       "fp8_blockscale_fused_moe",
@@ -19,12 +23,24 @@
       "moe_count_and_sort",
       "moe_sum_reduce"
     ],
-    "dtypes": ["fp8", "fp16", "bf16", "fp32", "int32"],
-    "regimes": ["decode", "prefill", "bandwidth_bound", "compute_bound"]
+    "dtypes": [
+      "fp8",
+      "fp16",
+      "bf16",
+      "fp32",
+      "int32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "bandwidth_bound",
+      "compute_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "DeepSeek-V3/R1 256-expert (32 local or 128/256 global) biased-sigmoid grouped routing, deterministic block alignment, block-scaled FP8 Grouped GEMM + SwiGLU, and top-k weighted reduction on Ada sm_89 (58 SMs, 48 MiB L2)",
-    "when_broad": "End-to-end Mixture-of-Experts routing, token sorting/alignment, grouped expert GEMMs, and top-k reduction on NVIDIA Ada sm_89 GPUs"
+    "when_broad": "End-to-end Mixture-of-Experts routing, token sorting/alignment, grouped expert GEMMs, and top-k reduction on NVIDIA Ada sm_89 GPUs",
+    "boundary": "Never use unordered cross-CTA tl.atomic_add to assign sorted_token_ids slots (breaks exact integer parity), keep n_regs <= 40 on bandwidth-bound moe_sum_reduce for 48 warps/SM occupancy, and keep Grouped GEMM shared memory <= 99 KiB."
   },
   "index_summary": "Eliminate MoE atomics via bit-packed tl.sort + segmented associative_scan (1001.2x on moe_count_and_sort) and tiled histogram + rank scatter (169.8x on moe_align_block_size); keep moe_sum_reduce at BLOCK_H=1024, nw=8 (6 CTAs/SM -> 255.8 GB/s cold, +4.6% over nw=16); size sparse T<=80 persistent CTAs to SMEM occupancy (58*3 GEMM1, 58 GEMM2 -> 90.3% roofline), and launch dense T>=2560 Grouped GEMMs as (N_BLOCKS, M_BLOCKS) for 2.03x L2 activation residency.",
   "payload": {

@@ -6,26 +6,41 @@
   "type": "technique-card",
   "stage": "q2_refine",
   "cost_veto": "Doubles or triples Tensor Core/WMMA tl.dot instructions (2x-3x math cost) and adds +40..80 VGPRs; FORBIDDEN on standard D<=256 attention/GEMM or operands stored as BF16 in HBM (x_lo == 0). Enable ONLY after single-BF16 actually fails FAIL_CHECK tolerance under heavy cancellation (K>=512 or |act|>1000).",
-  "requires_signals": ["precision_fail", "high_cancellation"],
+  "requires_signals": [
+    "precision_fail",
+    "high_cancellation"
+  ],
   "status": "validated",
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
+    "dsl": [
+      "triton"
+    ],
     "operators": [
       "fp8_blockscale_fused_moe",
       "mla_paged_decode",
       "mla_paged_prefill_causal",
       "dsa_sparse_attention"
     ],
-    "dtypes": ["bf16", "fp32", "fp8"],
-    "regimes": ["compute_bound"]
+    "dtypes": [
+      "bf16",
+      "fp32",
+      "fp8"
+    ],
+    "regimes": [
+      "compute_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Single-BF16 tl.dot already failed FAIL_CHECK tolerance due to >1000:1 FP32 intermediate cancellation (unscaled block-FP8 SwiGLU down-proj or 512-dim MLA PV)",
     "when_broad": "Recovering 15-bit (Dual-BF16) or 24-bit (Triple-BF16) significand precision on Tensor Cores ONLY when single-BF16 cast fails numerical verification",
     "cost_veto": "2x-3x extra tl.dot instructions and severe VGPR pressure; NEVER apply proactively in draft kernels or on standard D<=256 GQA/SWA attention.",
-    "requires_signals": ["precision_fail", "high_cancellation"]
+    "requires_signals": [
+      "precision_fail",
+      "high_cancellation"
+    ]
   },
   "index_summary": "[PRECISION-FALLBACK ONLY — 2x-3x tl.dot COST] When single-BF16 tl.dot fails check due to heavy FP32 cancellation, split ONLY the true FP32 intermediate into Dual/Triple-BF16 limbs.",
   "payload": {

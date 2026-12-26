@@ -7,16 +7,32 @@
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "cuda"],
-    "operators": ["moe", "grouped_gemm"],
-    "dtypes": ["fp8", "bf16"],
-    "regimes": ["prefill"]
+    "dsl": [
+      "maca",
+      "cuda"
+    ],
+    "operators": [
+      "moe",
+      "grouped_gemm"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16"
+    ],
+    "regimes": [
+      "prefill"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Soft-FP8 prefill routed MoE with separate align/G1/G2/reduce stages on MACA XCORE Wave64 where G1 is weight-bandwidth heavy and G2 suffers padding waste or repeated activation gathers",
-    "when_broad": "Grouped GEMM or routed MoE prefill layers on Wave64 GPUs trading off tile padding waste against weight reread bandwidth and WSM residency"
+    "when_broad": "Grouped GEMM or routed MoE prefill layers on Wave64 GPUs trading off tile padding waste against weight reread bandwidth and WSM residency",
+    "boundary": "Treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives: clamping MTregisters to <=128 for 2 CTAs/AP without preserving VALU||MMA dual-issue can regress end-to-end latency. Avoid scalar atomic_add_bf16 G2 reduction (substantially slower than temp buffer + vectorized reduce_out)."
   },
   "index_summary": "Soft-FP8 MoE on MACA XCORE: dual-granularity align (km=128 G1 + km=64 Resident-A G2 in 64 KiB WSM), Graph-safe Tail-Split mixed tiling, Paired-M64 G2 sharing pack8 dequant, deferred routing_weight multiply in reduce_out, and offline scale folding.",
   "payload": {

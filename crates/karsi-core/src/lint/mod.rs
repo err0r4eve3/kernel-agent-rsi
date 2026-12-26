@@ -207,13 +207,17 @@ impl Default for PreflightPolicy {
 
 
 mod artifact;
+mod kb;
 mod kernel;
 mod lexer;
+mod retro;
 mod selftest;
 #[cfg(test)]
 mod tests;
 
 pub use artifact::{lint_ledger_tsv, lint_memory_note, MemoryLintConfig};
+pub use kb::{lint_kb_card, KbLintConfig};
 pub use kernel::lint_kernel_source;
 pub use lexer::{strip_comments_and_strings, strip_comments_and_strings_for_lang};
+pub use retro::{lint_retro_artifact, RetroLintConfig};
 pub use selftest::{selftest_lint, LintSelftestReport};

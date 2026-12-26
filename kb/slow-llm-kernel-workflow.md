@@ -3,7 +3,11 @@ id: slow-llm-kernel-workflow
 title: Workflow — Optimizing Kernels with Very Slow Self-Hosted LLMs
 backend: generic
 tags: [slow-llm, workflow, apc, sse, patch, autotune, surrogate, crossover, prefetch, bandit, router]
+card_type: doc
+status: validated
+verified: 2026-12-26
 ---
+
 # Slow Self-Hosted LLM Kernel Workflow
 
 - **Use surgical edits, never full rewrites**: Emit `{edits:[{search,replace}]}` or `{param_overrides:{K:V}}` (30–120 tokens) instead of regenerating 600-line kernels. Saves 5–10x decode wall time per turn.

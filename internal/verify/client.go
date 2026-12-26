@@ -392,6 +392,16 @@ type MemoryLintConfig struct {
 	StrictSources     bool     `json:"strict_sources,omitempty"`
 }
 
+type KbLintConfig struct {
+	MaxBytes            int   `json:"max_bytes,omitempty"`
+	RequireBoundary     *bool `json:"require_boundary,omitempty"`
+	StrictDistilledArch *bool `json:"strict_distilled_arch,omitempty"`
+}
+
+type RetroLintConfig struct {
+	RequireStrictLayers bool `json:"require_strict_layers,omitempty"`
+}
+
 type VerdictOptions struct {
 	FloorPct                float64 `json:"floor_pct,omitempty"`
 	SigmaMult               float64 `json:"sigma_mult,omitempty"`
@@ -512,6 +522,18 @@ func (c *Client) LintLedger(content string, maxDecisionLen, maxCorrectnessLen in
 		"max_decision_len":    maxDecisionLen,
 		"max_correctness_len": maxCorrectnessLen,
 	}, &out)
+	return out, err
+}
+
+func (c *Client) LintKB(content string, cfg KbLintConfig) (LintReport, error) {
+	var out LintReport
+	err := c.Call("lint_kb", map[string]any{"content": content, "config": cfg}, &out)
+	return out, err
+}
+
+func (c *Client) LintRetro(content string, cfg RetroLintConfig) (LintReport, error) {
+	var out LintReport
+	err := c.Call("lint_retro", map[string]any{"content": content, "config": cfg}, &out)
 	return out, err
 }
 

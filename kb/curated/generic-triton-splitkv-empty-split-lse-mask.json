@@ -8,14 +8,34 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton", "cuda", "hip"],
-    "operators": ["mla_decode_attention", "paged_attention_decode", "flash_mla", "flash_attention"],
-    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
-    "regimes": ["decode", "split_kv", "ragged_seqlens"]
+    "dsl": [
+      "triton",
+      "cuda",
+      "hip"
+    ],
+    "operators": [
+      "mla_decode_attention",
+      "paged_attention_decode",
+      "flash_mla",
+      "flash_attention"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32",
+      "fp8"
+    ],
+    "regimes": [
+      "decode",
+      "split_kv",
+      "ragged_seqlens"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Two-stage Split-KV attention where mid_out is allocated via torch.empty and short/ragged sequences produce empty splits (t_start >= t_end)",
-    "when_broad": "Split-K / Split-KV Stage-2 LSE combine over uninitialized partial output buffers"
+    "when_broad": "Split-K / Split-KV Stage-2 LSE combine over uninitialized partial output buffers",
+    "boundary": "Never replace torch.empty(mid_out) with torch.zeros(mid_out) on large decode batches (which wastes an extra full-buffer HBM write); load-masking mid_out by (lse > -inf) in Stage-2 costs zero extra HBM traffic and actually skips global memory transactions on empty splits."
   },
   "index_summary": "In Split-KV Stage-2 LSE reduction, always mask the load of mid_out with (lse > -inf) (other=0.0); zeroing only the softmax weight w=0.0 still computes uninitialized_NaN_or_Inf * 0.0 = NaN.",
   "payload": {

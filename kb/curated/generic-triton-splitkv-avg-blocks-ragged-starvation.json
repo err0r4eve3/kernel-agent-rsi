@@ -8,14 +8,34 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton", "cuda", "hip", "maca"],
-    "operators": ["mla_decode_attention", "paged_attention_decode", "mla_paged_decode", "flash_mla"],
-    "dtypes": ["bf16", "fp16", "fp8"],
-    "regimes": ["decode", "split_kv", "ragged_seqlens"]
+    "dsl": [
+      "triton",
+      "cuda",
+      "hip",
+      "maca"
+    ],
+    "operators": [
+      "mla_decode_attention",
+      "paged_attention_decode",
+      "mla_paged_decode",
+      "flash_mla"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp8"
+    ],
+    "regimes": [
+      "decode",
+      "split_kv",
+      "ragged_seqlens"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Two-stage Split-KV paged attention under extreme long-short ragged seqlens where SPLIT is capped by avg_blocks = nblocks_total // batch_size or num_cus // batch_size",
-    "when_broad": "Variable-length paged MLA/GQA decode kernels that size static Split-KV grids from average sequence length"
+    "when_broad": "Variable-length paged MLA/GQA decode kernels that size static Split-KV grids from average sequence length",
+    "boundary": "Capping SPLIT by max_split_mem bounds workspace bytes independently of batch size, requires zero host-device sync (100% CUDA/HIP/MACA Graph Capture safe), and avoids wasting partial-buffer HBM writes or combine reads on short sequences."
   },
   "index_summary": "Never cap Split-KV SPLIT by avg_blocks = nblocks_total // batch_size or num_cus // batch_size under ragged seqlens; size SPLIT from nblocks_total bounded by a partial-buffer memory cap and early-return unused split CTAs before loading Q or writing partials.",
   "payload": {

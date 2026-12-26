@@ -5,18 +5,46 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q2_refine",
-  "requires_signals": ["precision_fail", "high_cancellation"],
-  "bottleneck_tags": ["REGISTER_OR_SRAM_SPILL", "ALU_ISSUE_BOUND", "ONCHIP_L2_WSM_BOUND"],
+  "requires_signals": [
+    "precision_fail",
+    "high_cancellation"
+  ],
+  "bottleneck_tags": [
+    "REGISTER_OR_SRAM_SPILL",
+    "ALU_ISSUE_BOUND",
+    "ONCHIP_L2_WSM_BOUND"
+  ],
   "cost_veto": "Three-segment BF16 residual MMA multiplies MMA instructions by up to 3x and increases MTregister pressure; enable ONLY when single-BF16 fails tolerance under heavy cancellation (K>=512 or outlier scales), never proactively in drafts.",
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "cuda", "triton"],
-    "operators": ["block_scaled_mm", "softfp8_gemm", "ds_fp8_block_scale_moe", "grouped_gemm", "linear"],
-    "dtypes": ["fp8", "bf16", "fp32"],
-    "regimes": ["prefill", "compute_bound"]
+    "dsl": [
+      "maca",
+      "cuda",
+      "triton"
+    ],
+    "operators": [
+      "block_scaled_mm",
+      "softfp8_gemm",
+      "ds_fp8_block_scale_moe",
+      "grouped_gemm",
+      "linear"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "compute_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "MACA C600 Soft-FP8 block-scale GEMM or MoE failing BF16 relative_l2/cosine tolerance under heavy cancellation or hitting unverified direct FP8 MMA warnings",

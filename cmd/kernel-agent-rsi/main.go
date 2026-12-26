@@ -123,7 +123,7 @@ Commands:
   demo                           Run zero-GPU end-to-end Go+Rust walkthrough (incl. funnel)
   doctor                         Run container/host environment, GPU lock, toolchain, SQLite, and adapter preflight checks
   init                           Scaffold a T0-verified evaluation adapter and baseline kernel (--backend triton|cuda|maca|c)
-  lint kernel|memory|ledger      Run unified Rust mechanical linter
+  lint kernel|memory|ledger|kb|retro  Run unified Rust mechanical linter
   memory append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy|export-bundle|import-bundle
   hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
@@ -145,7 +145,7 @@ Commands:
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
   bench amdahl|headroom|flashinfer-import|swe-kernel-import|byte-floor|roofline|attention-roofline|router-fit|router-select|calibrate-proxy|schedule-plan
   queue enqueue|tick|drain|status|cancel|collect|pool-status
-  rsi enforcers|dream|gate|apply|ingest|curate|active-context|transfer|rubrics|audit-trajectory|friction-export|distill|audit|export|regrade-rebuild|evolve-rules|evolve-harness|eval-corpus|flywheel|rollback
+  rsi enforcers|dream|gate|apply|ingest|curate|active-context|transfer|rubrics|audit-trajectory|friction-export|distill|audit|export|regrade-rebuild|evolve-rules|evolve-harness|eval-corpus|flywheel|retro|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server
   adapter-synthetic              Built-in pure-Go synthetic adapter (preflight|measure)
   adapter-cmd                    Built-in pure-Go process-isolated GPU command adapter`)

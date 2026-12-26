@@ -7,9 +7,13 @@
   "status": "validated",
   "applies_to": {
     "vendor": "nvidia",
-    "arch": ["sm_89"],
+    "arch": [
+      "sm_89"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["triton"],
+    "dsl": [
+      "triton"
+    ],
     "operators": [
       "rmsnorm_h7168",
       "fused_add_rmsnorm_h7168",
@@ -20,12 +24,22 @@
       "fused_rmsnorm_quant",
       "fused_qk_rmsnorm"
     ],
-    "dtypes": ["bf16", "fp16", "fp8", "fp32"],
-    "regimes": ["decode", "prefill", "bandwidth_bound"]
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp8",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "bandwidth_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "DeepSeek-V3/R1 hidden (H=7168), MLA Q-LoRA (H=1536), KV-LoRA (H=512), per-head QK (D=128), or multi-width (1280/2048/5120/7168) RMSNorm, Fused Add+RMSNorm, and Fused RMSNorm+FP8 Quant on NVIDIA Ada sm_89",
-    "when_broad": "Row-wise normalization and fused norm-quantization kernels across pow2 and non-pow2 hidden dimensions on Ada sm_89 GPUs with 48 MiB L2 cache"
+    "when_broad": "Row-wise normalization and fused norm-quantization kernels across pow2 and non-pow2 hidden dimensions on Ada sm_89 GPUs with 48 MiB L2 cache",
+    "boundary": "Never combine cache_modifier ('.cs'/'.cg'/'.ca') with eviction_policy ('evict_first'/'evict_last') in the same tl.load/tl.store call (rejected by ptxas and KP21), and never force evict_first on working sets <= 48 MiB."
   },
   "index_summary": "Unroll non-pow2 DeepSeek widths into exact unmasked pow2 slices (7x1024 for 7168, 5x1024 for 5120, 3x512 for 1536, 5x256 for 1280) with preloaded evict_last weights, match num_warps to width (nw=1 lds=0B for <=1280, nw=4 for 1536-2048, nw=8-16 for 7168), and gate evict_first strictly above L4's 48 MiB L2.",
   "payload": {

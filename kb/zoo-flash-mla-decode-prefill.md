@@ -10,7 +10,12 @@ bottleneck_tags: [MEM_BANDWIDTH_BOUND, COMPUTE_TENSOR_BOUND]
 when_narrow: DeepSeek MLA operators with shared compressed kv_lora_rank=512 ckv_cache + 64-dim kpe_cache
 summary: Shared 512+64 latent KV head grouping (BLOCK_H=16), Split-KV wave saturation, and 5D paged pointer arithmetic for DeepSeek MLA.
 tags: [flash_mla, mla, kv_lora_rank, ckv, kpe, deepseek, decode, prefill, split-kv, paged-kv]
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not apply MLA-512 latent KV layouts to standard GQA/MHA operators without shared latent K/V tensors."
 ---
+
 # Kernel Zoo: DeepSeek Compressed-KV MLA (`kv_lora_rank=512`)
 
 - **COST_VETO (Do NOT over-apply to standard GQA/SWA)**: Standard `D <= 256` GQA / sliding-window decode attention works natively with **one BF16 `tl.dot(qn_bf16, tl.trans(kn_bf16))` and one BF16 `tl.dot(p.to(tl.bfloat16), v_bf16)`** accumulated in `fp32`. Do **NOT** split `q` or `p` into `hi + lo` residual limbs on `D <= 256` attention (it doubles `tl.dot` count from 2 to 4 and inflates VGPR spills). Reserve Dual-BF16 `p_hi + p_lo` strictly for `D_V = 512` MLA or cases that explicitly failed `FAIL_CHECK` tolerance (see `karsi::generic.triton.dual-bf16-residual-mma`).

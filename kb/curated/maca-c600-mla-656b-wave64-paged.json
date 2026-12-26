@@ -5,18 +5,45 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q1_draft",
-  "requires_signals": ["mla_latent_kv"],
-  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "LOW_OCCUPANCY_UNDERUTILIZED", "VARLEN_TAIL_IMBALANCE"],
+  "requires_signals": [
+    "mla_latent_kv"
+  ],
+  "bottleneck_tags": [
+    "MEM_BANDWIDTH_BOUND",
+    "LOW_OCCUPANCY_UNDERUTILIZED",
+    "VARLEN_TAIL_IMBALANCE"
+  ],
   "cost_veto": "Keep per-CTA WSM <= 32 KiB for 2-CTA residency inside the 64 KiB WSM ceiling; never copy CUDA num_stages>=3 or 99 KiB SMEM MLA tiles onto C600 Wave64.",
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "triton", "cuda"],
-    "operators": ["mla_paged_decode", "mla_paged_prefill_causal", "flash_mla"],
-    "dtypes": ["fp8", "bf16", "fp16", "fp32"],
-    "regimes": ["decode", "prefill", "split_kv"]
+    "dsl": [
+      "maca",
+      "triton",
+      "cuda"
+    ],
+    "operators": [
+      "mla_paged_decode",
+      "mla_paged_prefill_causal",
+      "flash_mla"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "split_kv"
+    ]
   },
   "when_conditions": {
     "when_narrow": "DeepSeek FlashMLA 656B compressed KV page decode/prefill on MACA C600 (xcore1500) Wave64 with 64 KiB WSM budget",

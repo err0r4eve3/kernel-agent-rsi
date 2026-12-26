@@ -7,9 +7,14 @@
   "status": "validated",
   "applies_to": {
     "vendor": "nvidia",
-    "arch": ["sm_89"],
+    "arch": [
+      "sm_89"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["triton", "cuda"],
+    "dsl": [
+      "triton",
+      "cuda"
+    ],
     "operators": [
       "block_scaled_mm",
       "glm53_prefill_dense",
@@ -20,12 +25,23 @@
       "fp8_dynamic_per_token_quant",
       "fused_rmsnorm_quant"
     ],
-    "dtypes": ["fp8", "fp16", "bf16", "fp32"],
-    "regimes": ["decode", "prefill", "compute_bound", "bandwidth_bound"]
+    "dtypes": [
+      "fp8",
+      "fp16",
+      "bf16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "compute_bound",
+      "bandwidth_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "DeepSeek-V3/V3.2 128x128 block-scaled FP8 GEMM/MoE, FP8 Lightning Top-K Indexer, or dynamic FP8 quantizers (float8_e4m3fn / float8_e4m3fnuz) on NVIDIA Ada Lovelace sm_89",
-    "when_broad": "Executing block-scaled FP8 Tensor Core GEMMs, rank-sensitive FP8 dot products, or dynamic FP8 quantization on Ada sm_89 GPUs (L4, L40S, RTX 4090)"
+    "when_broad": "Executing block-scaled FP8 Tensor Core GEMMs, rank-sensitive FP8 dot products, or dynamic FP8 quantization on Ada sm_89 GPUs (L4, L40S, RTX 4090)",
+    "boundary": "Keep per-CTA shared memory <= 99 KiB (101,376 B hard hardware limit on sm_89). Never materialize dequantized FP16/BF16 expert weights across 128/256 experts if the unpacked buffer exceeds 1.2 GiB; stream large expert pools via coalesced [BLOCK_N, 128] in-kernel unpack."
   },
   "index_summary": "Ada sm_89 native FP8 Tensor Cores truncate internal MMA sums to ~13-14 mantissa bits (rel_err ~3.3e-4), failing 1e-4 GEMM tolerances and flipping exact Top-K ranks: upcast losslessly to FP16/BF16 with BLOCK_K=128 single-accumulator MMA (0 spills), and use native 2x-scaled float8e4nv hardware cvt for exact e4m3fnuz quantization at 245 GB/s.",
   "payload": {

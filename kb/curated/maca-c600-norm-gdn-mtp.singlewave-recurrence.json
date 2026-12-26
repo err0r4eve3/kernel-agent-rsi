@@ -5,17 +5,43 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q1_draft",
-  "bottleneck_tags": ["LAUNCH_OVERHEAD_BOUND", "MEM_BANDWIDTH_BOUND", "SYNC_OR_SCALAR_STALL"],
+  "bottleneck_tags": [
+    "LAUNCH_OVERHEAD_BOUND",
+    "MEM_BANDWIDTH_BOUND",
+    "SYNC_OR_SCALAR_STALL"
+  ],
   "cost_veto": "Keep Wave64 inner reduction BLOCK_D >= 64 (KP32) and avoid cross-wave shared memory barriers on single-wave RMSNorm/GDN slices; keep recurrent state strictly FP32.",
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "triton", "cuda"],
-    "operators": ["rmsnorm", "fused_add_rmsnorm", "gated_delta_rule_update", "gdn_decode", "gdn_mtp"],
-    "dtypes": ["bf16", "fp16", "fp32"],
-    "regimes": ["decode", "launch_bound", "bandwidth_bound"]
+    "dsl": [
+      "maca",
+      "triton",
+      "cuda"
+    ],
+    "operators": [
+      "rmsnorm",
+      "fused_add_rmsnorm",
+      "gated_delta_rule_update",
+      "gdn_decode",
+      "gdn_mtp"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "launch_bound",
+      "bandwidth_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Single-wave RMSNorm or k-last Gated DeltaNet decode / MTP speculative verification on MACA C600 Wave64",

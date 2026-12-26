@@ -136,7 +136,7 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 		"   - symptom-card: quantified profiler signature relieved by the change.",
 		"   - should_emit_card=false: syntax/name typos or minor sweep jitter.",
 		"4. mechanism must explain the underlying hardware/compiler cause (>= 25 characters).",
-		"5. boundary must state counter-conditions where the card must NOT be applied (>= 10 characters, distinct from when_narrow).",
+		"5. boundary must state counter-conditions where the card must NOT be applied (>= 15 characters, distinct from when_narrow).",
 	}, "\n")
 
 	pktJSON, _ := json.MarshalIndent(pkt, "", "  ")
@@ -193,9 +193,6 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	}
 	if cfg.Scope == "" {
 		cfg.Scope = cfg.CampaignID
-	}
-	if cfg.Hardware.Arch == "" {
-		cfg.Hardware.Arch = "unknown"
 	}
 	if cfg.MaxActiveBullets <= 0 {
 		cfg.MaxActiveBullets = 24
@@ -373,6 +370,10 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 	}
 	op := firstNonEmpty(t.BottleneckTag, t.Family, "kernel")
 	arch := strings.ToLower(strings.TrimSpace(pkt.HardwareContext.Arch))
+	if arch == "" || arch == "unknown" {
+		out.ShouldEmitCard = false
+		return out
+	}
 	if ev.CorrectnessPass && ev.EngagementVerified && ev.SpeedupMedian >= 1.05 {
 		out.ShouldEmitCard = true
 		out.CandidateCard = &rsi.CandidateCard{

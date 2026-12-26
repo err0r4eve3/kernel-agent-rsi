@@ -2,6 +2,9 @@
 id: flash-mla-etap-and-anti-cheat
 title: FlashMLA-ETAP Scheduling and Three-Axis Anti-Cheat Audit
 tags: [flashmla, mla, etap, scheduling, cuda-graph, anti-cheat, audit]
+card_type: doc
+status: validated
+verified: 2026-12-26
 ---
 
 # FlashMLA-ETAP Scheduling & Three-Axis Anti-Cheat

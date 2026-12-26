@@ -3,7 +3,14 @@ id: maca-toolchain-and-arch-tuning
 title: Hardware Constraint — MACA Toolchain, XCORE Generations & Runtime Env
 backend: maca
 tags: [maca, mxcc, xcore1000, xcore1500, fp8, w8a8, w4a8, triton, mcprofiler, mctracer, bsmcnt, ptx2cpp, env, graph]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+arch: [maca, xcore1500, c600]
+wave_mode: wave64
+boundary: "Do not assume identical MTreg/WSM limits across non-MACA chips or untested compiler major versions."
 ---
+
 # MACA Toolchain, XCORE Generations & Runtime Env
 
 - **XCORE generation split & `mxcc` flags**:

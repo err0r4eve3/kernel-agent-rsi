@@ -7,16 +7,32 @@
   "status": "validated",
   "applies_to": {
     "vendor": "amd",
-    "arch": ["gfx1100"],
+    "arch": [
+      "gfx1100"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["hip", "triton"],
-    "operators": ["gemm", "fused_moe", "quantized_matmul"],
-    "dtypes": ["fp8", "fp4"],
-    "regimes": ["prefill", "decode"]
+    "dsl": [
+      "hip",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "fused_moe",
+      "quantized_matmul"
+    ],
+    "dtypes": [
+      "fp8",
+      "fp4"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Porting CDNA fp8_e4m3_fnuz / mfma_scaled or Blackwell FP4 kernels to gfx1100",
-    "when_broad": "First-gen RDNA3 WMMA lacks native FP8/FP4 matrix instructions"
+    "when_broad": "First-gen RDNA3 WMMA lacks native FP8/FP4 matrix instructions",
+    "boundary": "Verify numerical accuracy against the reference dtype after dequantization; never relax tolerances."
   },
   "index_summary": "Avoid native FP8/FP4 matrix instructions (mfma_scale, fp8_e4m3_fnuz) on gfx1100; software-dequantize to fp16/bf16 before 16x16x16 WMMA.",
   "payload": {

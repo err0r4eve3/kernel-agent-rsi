@@ -3,7 +3,13 @@ id: register-pressure-occupancy
 title: Register Pressure, Spill Elimination, and 3-Limit Occupancy
 backend: generic
 tags: [registers, spill, lmem, occupancy, ptxas, waves]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not cap registers aggressively when it introduces local-memory spill traffic on latency-bound loops."
 ---
+
 # Register Pressure and Occupancy
 
 Check `ptxas -v` before chasing occupancy:

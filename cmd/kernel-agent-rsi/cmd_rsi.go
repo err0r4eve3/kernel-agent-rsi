@@ -24,7 +24,7 @@ import (
 
 func cmdRSI(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: rsi <enforcers|dream|gate|apply|ingest|curate|active-context|transfer|rubrics|audit-trajectory|friction-export|distill|audit|export|regrade-rebuild|evolve-rules|evolve-harness|eval-corpus|flywheel|rollback> [flags]")
+		return fmt.Errorf("usage: rsi <enforcers|dream|gate|apply|ingest|curate|active-context|transfer|rubrics|audit-trajectory|friction-export|distill|audit|export|regrade-rebuild|evolve-rules|evolve-harness|eval-corpus|flywheel|retro|rollback> [flags]")
 	}
 	ctx := context.Background()
 	sub := args[0]
@@ -62,6 +62,8 @@ func cmdRSI(args []string) error {
 		return cmdRSIEvalCorpus(rest)
 	case "flywheel":
 		return cmdRSIFlywheel(ctx, rest)
+	case "retro":
+		return cmdRSIRetro(ctx, rest)
 	case "rollback":
 		return cmdRSIRollback(rest)
 	default:
@@ -92,6 +94,13 @@ func cmdRSIMemory(sub string, args []string) error {
 				_ = reg.Upsert(e, false)
 			}
 			_ = reg.Save()
+		}
+		entries := make([]rsi.EnforcerEntry, 0, len(reg.Entries))
+		for _, e := range reg.Entries {
+			entries = append(entries, e)
+		}
+		if issues := rsi.ValidateEnforcerCompleteness(entries); len(issues) > 0 {
+			return fmt.Errorf("incomplete enforcer registry: %s", strings.Join(issues, "; "))
 		}
 		return printJSON(reg.Entries)
 	}
@@ -1047,4 +1056,48 @@ func cmdRSIFlywheel(ctx context.Context, args []string) error {
 		return err
 	}
 	return printJSON(rep)
+}
+
+func cmdRSIRetro(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("rsi retro", flag.ContinueOnError)
+	dbSpec := fs.String("db", store.DefaultRoot(), "comma-separated SQLite ledger file(s) or directory to scan read-only")
+	campaignID := fs.String("campaign", "", "optional campaign ID filter")
+	arch := fs.String("arch", "", "optional architecture tag")
+	outDir := fs.String("out-dir", "", "optional output directory for retro-packet.json, retro-report.md, and kb/")
+	emitKBDir := fs.String("emit-kb-dir", "", "optional output directory for VaG-guarded distilled KB cards")
+	enforcerPath := fs.String("enforcers", "", "optional enforcer registry JSON path")
+	format := fs.String("format", "json", "output format: json|md")
+	strict := fs.Bool("strict", true, "fail when self-lint finds RL01-RL06 errors")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	inputs := splitCSV(*dbSpec)
+	if len(inputs) == 0 {
+		return errors.New("--db is required")
+	}
+	vc, err := verify.NewClient("")
+	if err != nil {
+		return err
+	}
+	defer vc.Close()
+	pkt, md, err := datarsi.RunRetroPipeline(ctx, datarsi.RetroPipelineConfig{
+		DBPaths:          inputs,
+		CampaignID:       *campaignID,
+		ArchTag:          *arch,
+		OutDir:           *outDir,
+		EmitKBCardsDir:   *emitKBDir,
+		EnforcerRegistry: *enforcerPath,
+		Strict:           *strict,
+		Verifier:         vc,
+	})
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(*format)) {
+	case "md", "markdown":
+		fmt.Print(md)
+		return nil
+	default:
+		return printJSON(pkt)
+	}
 }

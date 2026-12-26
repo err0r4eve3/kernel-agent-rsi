@@ -54,8 +54,9 @@ type CampaignTrajectoryAudit struct {
 	Ancestry    AncestryReuseStats      `json:"ancestry_reuse"`
 	Process     ProcessAttributionStats `json:"process_attribution"`
 	Tokens      *SessionTokenLedger     `json:"session_tokens,omitempty"`
-	Actions     []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
-	BudgetCurve []BudgetPoint           `json:"budget_curve,omitempty"`
+	Actions          []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
+	BudgetCurve      []BudgetPoint           `json:"budget_curve,omitempty"`
+	RetroActionCount int                     `json:"retro_action_count,omitempty"`
 }
 
 // ProcessAttributionStats summarizes ProcEvo-style process credit signals for one campaign ledger.
@@ -280,8 +281,12 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	process := summarizeSubmissionProcessCredit(subs, parsed)
 	validSubs := funnel.QuickCount + funnel.ScoreCount
 	var tokens *SessionTokenLedger
+	retroActionCount := 0
 	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
 		tokens = computeSessionTokenLedger(campDir, validSubs)
+		if rs, rerr := ReadRetroState(campDir); rerr == nil && rs != nil {
+			retroActionCount = len(rs.LayeredActions)
+		}
 	}
 	var totalBilled float64
 	if tokens != nil {
@@ -302,8 +307,9 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 		Ancestry:    ancestry,
 		Process:     process,
 		Tokens:      tokens,
-		Actions:     actions,
-		BudgetCurve: curve,
+		Actions:          actions,
+		BudgetCurve:      curve,
+		RetroActionCount: retroActionCount,
 	}
 }
 

@@ -6,15 +6,34 @@
   "type": "technique-card",
   "stage": "q1_draft",
   "cost_veto": "On MACA/Wave64 (64 KiB WSM ceiling), cap num_stages<=2 and num_warps<=16 and check WSM usage <= 32 KiB for 2-CTA residency; never copy CUDA num_stages>=3 tiles blindly.",
-  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "VARLEN_TAIL_IMBALANCE", "LOW_OCCUPANCY_UNDERUTILIZED"],
+  "bottleneck_tags": [
+    "MEM_BANDWIDTH_BOUND",
+    "VARLEN_TAIL_IMBALANCE",
+    "LOW_OCCUPANCY_UNDERUTILIZED"
+  ],
   "status": "validated",
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
-    "operators": ["attention", "gqa_decode", "sliding_window_attention", "paged_attention", "mla_decode_attention"],
-    "dtypes": ["fp16", "bf16"],
-    "regimes": ["decode", "memory_bound"]
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "attention",
+      "gqa_decode",
+      "sliding_window_attention",
+      "paged_attention",
+      "mla_decode_attention"
+    ],
+    "dtypes": [
+      "fp16",
+      "bf16"
+    ],
+    "regimes": [
+      "decode",
+      "memory_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "GQA / MQA / sliding-window decode attention where batch x num_kv_heads under-fills GPU CUs/SMs or cache_seqlens vary across batch elements",

@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -70,28 +73,103 @@ func cmdLeakCheck(args []string) error {
 
 func cmdLint(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: lint <kernel|memory|ledger> <file>")
+		return fmt.Errorf("usage: lint <kernel|memory|ledger|kb|retro> <file-or-dir>")
 	}
-	domain, file := args[0], args[1]
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return err
-	}
+	sub, target := args[0], args[1]
 	c, err := verify.NewClient("")
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+
+	if (sub == "kb" || sub == "retro") && func() bool {
+		fi, serr := os.Stat(target)
+		return serr == nil && fi.IsDir()
+	}() {
+		var files []string
+		err := filepath.WalkDir(target, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			base := d.Name()
+			if strings.EqualFold(base, "NOTICE.md") || strings.EqualFold(base, "index.json") {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(base))
+			if ext == ".json" || ext == ".md" {
+				files = append(files, p)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		sort.Strings(files)
+		type fileEntry struct {
+			File         string           `json:"file"`
+			Passed       bool             `json:"passed"`
+			ErrorCount   int              `json:"error_count"`
+			WarningCount int              `json:"warning_count"`
+			Report       verify.LintReport `json:"report"`
+		}
+		summary := struct {
+			Domain       string      `json:"domain"`
+			ScannedFiles int         `json:"scanned_files"`
+			Passed       bool        `json:"passed"`
+			ErrorCount   int         `json:"error_count"`
+			WarningCount int         `json:"warning_count"`
+			Files        []fileEntry `json:"files"`
+		}{Domain: sub, ScannedFiles: len(files), Passed: true}
+		for _, fp := range files {
+			b, rerr := os.ReadFile(fp)
+			if rerr != nil {
+				return rerr
+			}
+			var rep verify.LintReport
+			if sub == "kb" {
+				rep, rerr = c.LintKB(string(b), verify.KbLintConfig{})
+			} else {
+				rep, rerr = c.LintRetro(string(b), verify.RetroLintConfig{})
+			}
+			if rerr != nil {
+				return rerr
+			}
+			if !rep.Passed {
+				summary.Passed = false
+			}
+			summary.ErrorCount += rep.ErrorCount
+			summary.WarningCount += rep.WarningCount
+			summary.Files = append(summary.Files, fileEntry{
+				File: fp, Passed: rep.Passed, ErrorCount: rep.ErrorCount, WarningCount: rep.WarningCount, Report: rep,
+			})
+		}
+		if err := printJSON(summary); err != nil {
+			return err
+		}
+		if !summary.Passed {
+			os.Exit(1)
+		}
+		return nil
+	}
+
+	b, err := os.ReadFile(target)
+	if err != nil {
+		return err
+	}
 	var rep verify.LintReport
-	switch domain {
+	switch sub {
 	case "kernel":
 		rep, err = c.LintKernel(string(b), nil)
 	case "memory":
 		rep, err = c.LintMemory(string(b), verify.MemoryLintConfig{})
 	case "ledger":
 		rep, err = c.LintLedger(string(b), 40, 64)
+	case "kb":
+		rep, err = c.LintKB(string(b), verify.KbLintConfig{})
+	case "retro":
+		rep, err = c.LintRetro(string(b), verify.RetroLintConfig{})
 	default:
-		return fmt.Errorf("unknown lint domain %q", domain)
+		return fmt.Errorf("unknown lint domain %q", sub)
 	}
 	if err != nil {
 		return err

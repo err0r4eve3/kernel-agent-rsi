@@ -269,6 +269,9 @@ func TestDefaultEnforcersReferenceRealFiles(t *testing.T) {
 	if missing := checkEnforcerRefs(root, DefaultEnforcers()); len(missing) > 0 {
 		t.Fatalf("DefaultEnforcers references missing files or regression fixtures:\n%s", strings.Join(missing, "\n"))
 	}
+	if incomplete := ValidateEnforcerCompleteness(DefaultEnforcers()); len(incomplete) > 0 {
+		t.Fatalf("DefaultEnforcers has incomplete non-prose entries:\n%s", strings.Join(incomplete, "\n"))
+	}
 
 	t.Run("catches_deleted_file_ref", func(t *testing.T) {
 		bad := []EnforcerEntry{{

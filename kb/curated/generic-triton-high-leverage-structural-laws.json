@@ -16,10 +16,30 @@
   "applies_to": {
     "vendor": "generic",
     "arch": [],
-    "dsl": ["triton"],
-    "operators": ["attention", "recurrence", "normalization", "routing", "sparse_attention", "fusion"],
-    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
-    "regimes": ["decode", "prefill", "memory_bound", "launch_bound"]
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "attention",
+      "recurrence",
+      "normalization",
+      "routing",
+      "sparse_attention",
+      "fusion"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32",
+      "fp8"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "memory_bound",
+      "launch_bound"
+    ],
+    "portable_scope": "dsl_portable"
   },
   "when_conditions": {
     "when_narrow": "Converting multi-op PyTorch eager / loop-heavy reference operators into 10x-200x single-pass or 2-stage Triton GPU kernels",

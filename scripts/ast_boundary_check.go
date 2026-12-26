@@ -1512,6 +1512,8 @@ func runAuditChainGates(root string) int {
 		"RebuildL0Index":            true,
 		"SaveHarnessVersion":        true,
 		"WriteRouteState":           true,
+		"WriteRetroState":           true,
+		"RunRetroPipeline":          true,
 	}
 	var c15Files []string
 	if searchFiles, _ := filepath.Glob(filepath.Join(root, "internal", "search", "*.go")); len(searchFiles) > 0 {

@@ -10,7 +10,11 @@ bottleneck_tags: [MEM_BANDWIDTH_BOUND, LAUNCH_OVERHEAD_BOUND, REGISTER_OR_SRAM_S
 when_narrow: Writing or tuning Triton kernels on AMD RDNA3 gfx1100 (96 CUs, wave32, 64 MiB Infinity Cache)
 summary: RDNA3 wave32 warp sizing, 64 MiB Infinity Cache eviction threshold (54 MiB), HIP grid_y<=65535 1D flattening, single-wave short-row reduction, and constexpr global discipline.
 tags: [triton, rocm, rdna3, gfx1100, wave32, num_warps, cache_modifier, launch, fusion, inline_asm, sfu, reduction, elementwise]
+status: validated
+verified: 2026-12-26
+boundary: "Do not apply RDNA3 wave32 knobs or ISA intrinsics to CDNA wave64, CUDA, or MACA backends."
 ---
+
 # Triton ROCm RDNA3 (gfx1100) Hardware & Launch Laws
 
 - **Warp & block sizing (`wave32`)**: use `num_warps` in `1, 2, 4, 8` for general masked tiled loops on WSL2/ROCm `gfx1100`. For single-shot wide row reductions (`BLOCK >= 2048`, e.g. LayerNorm / RMSNorm / AdaLN across `D = 2048..4096`), `num_warps = 8` or `16` with `M = 2` rows/CTA (reusing per-batch broadcast vectors via `eviction_policy="evict_last"`) maximizes memory-level parallelism without LDS bank conflicts.

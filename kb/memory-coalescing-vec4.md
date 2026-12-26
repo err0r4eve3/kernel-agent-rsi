@@ -3,7 +3,13 @@ id: memory-coalescing-vec4
 title: Coalesced Vectorized Global Loads (vec4 / 128-bit)
 backend: generic
 tags: [memory, bandwidth, coalescing, vec4, float4, dram]
+card_type: technique-card
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not force 128-bit vector loads when tensor strides are non-contiguous or inner dimensions are unaligned."
 ---
+
 # Coalesced Vectorized Global Loads
 
 When `bottleneck == memory_bandwidth` and DRAM efficiency lags peak bandwidth:

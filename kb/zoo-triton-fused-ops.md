@@ -8,7 +8,12 @@ bottleneck_tags: [MEM_BANDWIDTH_BOUND, LAUNCH_OVERHEAD_BOUND]
 when_narrow: Fusing multi-op PyTorch eager chains (LayerNorm/RMSNorm/AdaLN + modulation/softcap + residual, gated activations, short-window causal conv, top-k + softmax, rotary projections)
 summary: Topology-driven single-pass register fusion patterns without intermediate HBM round-trips, covering non-pow2 masked centering, 1D L2-gated streaming, boundary-only state loads, and monotonic pre-exp top-k.
 tags: [triton, rmsnorm, layernorm, adaln, softcap, residual, silu, swiglu, conv1d, causal, initial_state, moe, topk, gating, softmax, expert_groups, rope, qkv, fusion]
+status: validated
+verified: 2026-12-26
+portable_scope: dsl_portable
+boundary: "Do not fuse epilogues or multi-stage reductions when extra shared buffers cut occupancy below memory saturation."
 ---
+
 # Topology-Indexed Triton Fusion Primitives
 
 - **Fused Normalization + Modulation + Nonlinearity + Residual (RMSNorm / LayerNorm / AdaLN / Softcap)**:

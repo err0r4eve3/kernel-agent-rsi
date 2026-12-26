@@ -7,16 +7,44 @@
   "status": "validated",
   "applies_to": {
     "vendor": "nvidia",
-    "arch": ["sm_90", "sm_90a", "sm_100", "sm_100a"],
+    "arch": [
+      "sm_90",
+      "sm_90a",
+      "sm_100",
+      "sm_100a"
+    ],
     "wave_mode": "wave32",
-    "dsl": ["cuda", "ptx", "triton", "tilelang"],
-    "operators": ["attention", "gemm", "grouped_gemm", "moe", "all_reduce", "megakernel"],
-    "dtypes": ["fp8", "bf16", "fp16", "fp32", "int32"],
-    "regimes": ["decode", "prefill", "latency_bound"]
+    "dsl": [
+      "cuda",
+      "ptx",
+      "triton",
+      "tilelang"
+    ],
+    "operators": [
+      "attention",
+      "gemm",
+      "grouped_gemm",
+      "moe",
+      "all_reduce",
+      "megakernel"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16",
+      "fp32",
+      "int32"
+    ],
+    "regimes": [
+      "decode",
+      "prefill",
+      "latency_bound"
+    ]
   },
   "when_conditions": {
     "when_narrow": "Fused LLM decode megakernels or thread-block cluster kernels on Hopper (H100 sm_90) and Blackwell (B200 sm_100) using cluster.sync(), distributed shared memory (shared::cluster), fence.proxy.async.shared::cta, cp.async.bulk, or L2 producer-consumer flags",
-    "when_broad": "Optimizing inter-SM hand-offs, cluster reductions, or double-buffered TMA/bulk-copy pipelines on NVIDIA SM90+ GPUs"
+    "when_broad": "Optimizing inter-SM hand-offs, cluster reductions, or double-buffered TMA/bulk-copy pipelines on NVIDIA SM90+ GPUs",
+    "boundary": "Never replace cluster.sync() with narrow CTA fences around remote shared::cluster writes or single-buffer cp.async.bulk sources (KP28); qualify DSM/TMA candidates on >=16 KB message tiles with alternating dual inputs across multi-iteration loops."
   },
   "index_summary": "Order inter-SM DSM safely on SM90/SM100: .cluster and .gpu fences both lower to MEMBAR.ALL.GPU (89-90% of H100 cluster.sync); narrow CTA fence saves 91-97% release ONLY for local-CTA SMEM writes, fails on remote DSM writes or >=4-16 KB cp.async.bulk source reuse, and cluster st.async push beats L2 hand-off by 1.8-2.4x.",
   "payload": {

@@ -7,16 +7,38 @@
   "status": "validated",
   "applies_to": {
     "vendor": "maca",
-    "arch": ["maca", "xcore1500", "c600"],
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
     "wave_mode": "wave64",
-    "dsl": ["maca", "cuda", "triton"],
-    "operators": ["gemm", "linear", "moe", "grouped_gemm", "attention"],
-    "dtypes": ["fp8", "bf16", "fp16"],
-    "regimes": ["prefill", "decode"]
+    "dsl": [
+      "maca",
+      "cuda",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "linear",
+      "moe",
+      "grouped_gemm",
+      "attention"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
   },
   "when_conditions": {
     "when_narrow": "MACA C600 containers lacking the mcProfiler CLI where fused Soft-FP8 GEMM stage-count or async prefetch tweaks produce zero speedup, or MCPTI reports tensor_pipe_active_cycles_s0..s3 == 0 and domain_a error 26",
-    "when_broad": "Hardware-counter bottleneck attribution on MACA xcore1500 via libmcpti.so when distinguishing DRAM bandwidth limits from on-chip L2/WSM pipeline saturation"
+    "when_broad": "Hardware-counter bottleneck attribution on MACA xcore1500 via libmcpti.so when distinguishing DRAM bandwidth limits from on-chip L2/WSM pipeline saturation",
+    "boundary": "Never submit __builtin_mxc_get_time() instrumentation or LD_PRELOAD MCPTI hooks inside campaign candidates, and never treat tensor_pipe_active_cycles == 0 on MCPTI domain_b as proof of scalar fallback (verify __builtin_mxc_mma_16x16x16* emission via mxcc --dlink-asm)."
   },
   "index_summary": "Diagnose C600 bottlenecks via libmcpti.so (domain_c/domain_g) when mcProfiler CLI is missing: ignore domain_a error 26 and tensor_pipe_active_cycles==0; if fb_subp*_read_sectors DRAM BW is <5% of HBM peak while l2_subp*_total_write_sector_queries and shared_ld/st_transactions dominate, cut WSM/L2 traffic and VALU dequant issue instead of tuning HBM stage counts.",
   "payload": {

@@ -23,6 +23,7 @@ type CandidateCard struct {
 	Status           string             `json:"status"` // validated | reference_only_needs_revalidation | stale_pending_probe_reverify
 	Vendor           string             `json:"vendor,omitempty"`
 	Arch             []string           `json:"arch"`
+	PortableScope    string             `json:"portable_scope,omitempty"`
 	WaveMode         string             `json:"wave_mode,omitempty"`
 	DSL              []string           `json:"dsl,omitempty"`
 	Operators        []string           `json:"operators,omitempty"`
@@ -108,8 +109,11 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	if statusLow == "unstable" || statusLow == "unknown" {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"unstable or unknown status cannot be admitted as reusable knowledge"}}
 	}
-	if len(card.Arch) == 0 {
-		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"applies_to.arch must be non-empty"}}
+	isPortableDSL := strings.EqualFold(strings.TrimSpace(card.PortableScope), "dsl_portable") &&
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(card.ID)), "distilled::") &&
+		len(card.DSL) > 0
+	if len(card.Arch) == 0 && card.Type != "doc" && !isPortableDSL {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"applies_to.arch must be non-empty (or explicit portable_scope=dsl_portable with dsl for curated cards)"}}
 	}
 	for _, a := range card.Arch {
 		if strings.EqualFold(strings.TrimSpace(a), "generic") && card.Type != "doc" {
@@ -147,8 +151,8 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		}
 	}
 	bnd := strings.TrimSpace(card.Boundary)
-	if (limits.RequireBoundary || card.SchemaVersion == "karsi-kb-card/v2") && card.Type != "doc" && len([]rune(bnd)) < 10 {
-		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must be at least 10 characters stating when NOT to apply this card"}}
+	if (limits.RequireBoundary || card.SchemaVersion == "karsi-kb-card/v2") && card.Type != "doc" && len([]rune(bnd)) < 15 {
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must be at least 15 characters stating when NOT to apply this card"}}
 	}
 	if bnd != "" {
 		if len([]rune(bnd)) < 10 {

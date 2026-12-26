@@ -5,32 +5,357 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  # Classifies changed files on PRs so docs/skills/Python-only changes skip Rust & Go
+  # suites, and Go-only PRs skip Cargo unit tests. Pushes to main run every job.
+  # Fails open: if the PR file list cannot be read, all jobs run.
+  changes:
+    name: changes
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      go: ${{ steps.detect.outputs.go }}
+    steps:
+      - name: Detect affected suites
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename' 2>/dev/null) || [ -z "$files" ]; then
+            echo "::warning::Could not fetch PR file list; failing open and running all suites."
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          rust=false
+          go=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              .github/workflows/ci.yml|Makefile)
+                rust=true
+                go=true
+                ;;
+              crates/*|Cargo.toml|Cargo.lock)
+                rust=true
+                go=true
+                ;;
+              cmd/*|internal/*|go.mod|go.sum|scripts/*|kb/*|hardware/*|templates/*|testdata/*|examples/c_cpu_adapter/*|docs/arch-contract.json|docs/codex-bundle.md)
+                go=true
+                ;;
+              README*.md|CLAUDE.md|STATUS.md|specs/*|skills/*|docs/*.md|examples/_shared/*|examples/flashinfer_trace_adapter/*|examples/atrex_triton_adapter/*|examples/aka_share_kit/*|examples/maca_adapter/*)
+                # lint-and-py always runs check-py-scope, test-py, real_boundary_audit, and leak-check.
+                ;;
+              *)
+                # Unknown path: fail open for Go tests; Rust runs when crates/Cargo/workflow change.
+                go=true
+                ;;
+            esac
+          done <<< "$files"
+
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "Detected suites: rust=$rust go=$go"
+
+  # Runs unconditionally on every push and PR. Uses T3 Code-style parallel sub-checks
+  # with per-PID grouped logs and strict exit-code propagation.
+  lint-and-py:
+    name: lint-and-py
+    needs: changes
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore karsi-verify binary cache
+        id: verify_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: target/release/karsi-verify
+          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+
+      - name: Setup Rust (cache miss only)
+        id: rust
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo release deps (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Build karsi-verify (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release --bin karsi-verify
+
+      - name: Ensure karsi-verify is executable
+        run: chmod +x target/release/karsi-verify
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
 
-      - name: Verify zero Python files in control plane
-        run: make check-py-scope
+      - name: Build zero-CGO Go control-plane binary
+        run: |
+          rm -f bin/karsi-ctl bin/karsi-relay bin/karsi-rsi
+          CGO_ENABLED=0 go build -o bin/kernel-agent-rsi ./cmd/kernel-agent-rsi
 
-      - name: Run Python adapter anti-cheat contract unit tests (zero GPU)
-        run: make test-py
+      - name: Run lint, Python adapters, boundary audit, leak-check, and demo in parallel
+        run: |
+          log_dir=$(mktemp -d)
+          pids=()
+          titles=()
 
-      - name: Build Rust + Go (zero CGO)
-        run: make build
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
 
-      - name: Run Rust and Go tests
-        run: make test
+          start "check-py-scope" make check-py-scope
+          start "py: examples/_shared" python3 -m unittest discover -s examples/_shared -p 'test_*.py'
+          start "py: examples/flashinfer_trace_adapter" python3 -m unittest discover -s examples/flashinfer_trace_adapter -p 'test_*.py'
+          start "py: examples/atrex_triton_adapter" python3 -m unittest discover -s examples/atrex_triton_adapter -p 'test_*.py'
+          start "py: examples/aka_share_kit" python3 -m unittest discover -s examples/aka_share_kit -p 'test_*.py'
+          start "py: examples/maca_adapter" python3 -m unittest discover -s examples/maca_adapter -p 'test_*.py'
+          start "arch_lint --selftest" ./scripts/arch_lint.sh --selftest
+          start "real_boundary_audit" sh -c './scripts/real_boundary_audit.sh && ./scripts/real_boundary_audit.sh --selftest'
+          start "go vet (zero CGO)" env CGO_ENABLED=0 go vet ./...
+          start "karsi-verify selftest" sh -c './target/release/karsi-verify selftest > /dev/null'
+          start "leak-check" sh -c './bin/kernel-agent-rsi leak-check --selftest > /dev/null && ./bin/kernel-agent-rsi leak-check .'
+          start "demo" ./bin/kernel-agent-rsi demo
 
-      - name: Run Go race detector
-        run: make test-race
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
-      - name: Run architecture lint, real-boundary audit, selftest, leak-check, and end-to-end demo
-        run: make check
+  rust:
+    name: rust
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        id: rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo test deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace --lib --bins --tests
+
+  go-cmd-zero-cgo:
+    name: go-cmd-zero-cgo
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore karsi-verify binary cache
+        id: verify_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: target/release/karsi-verify
+          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+
+      - name: Setup Rust (cache miss only)
+        id: rust
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo release deps (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Build karsi-verify (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release --bin karsi-verify
+
+      - name: Ensure karsi-verify is executable
+        run: chmod +x target/release/karsi-verify
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build zero-CGO Go control-plane binary
+        run: |
+          rm -f bin/karsi-ctl bin/karsi-relay bin/karsi-rsi
+          CGO_ENABLED=0 go build -o bin/kernel-agent-rsi ./cmd/kernel-agent-rsi
+
+      - name: Verify zero-CGO compilation for all internal packages
+        run: CGO_ENABLED=0 go test -run='^$' ./internal/...
+
+      - name: Run CLI zero-CGO tests
+        env:
+          KARSI_TEST_CLI_BIN: ${{ github.workspace }}/bin/kernel-agent-rsi
+        run: CGO_ENABLED=0 go test -timeout 120s ./cmd/...
+
+  go-race:
+    name: go-race (${{ matrix.shard }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: funnel
+            pkgs: ./internal/funnel
+          - shard: search
+            pkgs: ./internal/search
+          - shard: core
+            pkgs: DYNAMIC_CORE
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore karsi-verify binary cache
+        id: verify_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: target/release/karsi-verify
+          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+
+      - name: Setup Rust (cache miss only)
+        id: rust
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo release deps (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Build karsi-verify (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release --bin karsi-verify
+
+      - name: Ensure karsi-verify is executable
+        run: chmod +x target/release/karsi-verify
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build zero-CGO Go control-plane binary
+        run: |
+          rm -f bin/karsi-ctl bin/karsi-relay bin/karsi-rsi
+          CGO_ENABLED=0 go build -o bin/kernel-agent-rsi ./cmd/kernel-agent-rsi
+
+      - name: Run Go race detector shard (${{ matrix.shard }})
+        env:
+          KARSI_TEST_CLI_BIN: ${{ github.workspace }}/bin/kernel-agent-rsi
+          MATRIX_PKGS: ${{ matrix.pkgs }}
+        run: |
+          set -euo pipefail
+          if [ "$MATRIX_PKGS" = "DYNAMIC_CORE" ]; then
+            PKGS=$(go list ./internal/... | grep -vE '/internal/(funnel|search)$')
+          else
+            PKGS="$MATRIX_PKGS"
+          fi
+          # shellcheck disable=SC2086
+          go test -race -timeout 300s $PKGS
+
+  # Single stable status check name (`verify`), mirroring T3 Code's `Check` fan-in job.
+  verify:
+    name: verify
+    if: ${{ always() }}
+    needs: [changes, lint-and-py, rust, go-cmd-zero-cgo, go-race]
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass or skip cleanly
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e '
+            .changes.outputs as $gates |
+            {rust: "rust", "go-cmd-zero-cgo": "go", "go-race": "go"} as $map |
+            all(to_entries[];
+              .value.result == "success"
+              or (.value.result == "skipped" and ($map[.key] != null) and $gates[$map[.key]] == "false")
+            )
+          ' > /dev/null

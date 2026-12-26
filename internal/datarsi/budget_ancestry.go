@@ -196,11 +196,21 @@ func ParseUsageJSON(raw json.RawMessage) SessionTokenLedger {
 // ParseSessionLogUsage parses all JSONL events in a Claude Code or Codex session log into a SessionTokenLedger.
 func ParseSessionLogUsage(path string) (SessionTokenLedger, bool) {
 	var out SessionTokenLedger
-	ok := parseSessionLogUsage(path, &out)
+	ok := parseSessionLogUsage(path, false, &out)
 	return out, ok
 }
 
-func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
+// ParseLatestTurnUsage parses the latest single-turn prompt/output usage in a Claude Code or Codex
+// session log using the exact same normalization rules as ParseSessionLogUsage. When only a cumulative
+// Claude `result` summary exists with num_turns > 1, token totals are divided by num_turns so economic
+// context-window rollover never misreads cumulative multi-turn cache reads as a single turn's replay size.
+func ParseLatestTurnUsage(path string) (SessionTokenLedger, bool) {
+	var out SessionTokenLedger
+	ok := parseSessionLogUsage(path, true, &out)
+	return out, ok
+}
+
+func parseSessionLogUsage(path string, latestOnly bool, dst *SessionTokenLedger) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -209,6 +219,7 @@ func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var resultLedger SessionTokenLedger
+	resultTurns := 0
 	foundAssistant := false
 	foundResult := false
 	for sc.Scan() {
@@ -217,9 +228,10 @@ func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
 			continue
 		}
 		var ev struct {
-			Type    string   `json:"type"`
-			Usage   rawUsage `json:"usage"`
-			Message struct {
+			Type     string   `json:"type"`
+			NumTurns int      `json:"num_turns"`
+			Usage    rawUsage `json:"usage"`
+			Message  struct {
 				Usage rawUsage `json:"usage"`
 			} `json:"message"`
 		}
@@ -227,24 +239,44 @@ func parseSessionLogUsage(path string, dst *SessionTokenLedger) bool {
 			continue
 		}
 		if ev.Type == "assistant" && ev.Message.Usage.hasAny() {
-			ev.Message.Usage.addInto(dst)
-			dst.APICalls++
+			if latestOnly {
+				*dst = SessionTokenLedger{APICalls: 1}
+				ev.Message.Usage.addInto(dst)
+			} else {
+				ev.Message.Usage.addInto(dst)
+				dst.APICalls++
+			}
 			foundAssistant = true
 		} else if ev.Type == "result" && ev.Usage.hasAny() {
-			ev.Usage.addInto(&resultLedger)
-			resultLedger.APICalls++
+			if latestOnly {
+				resultLedger = SessionTokenLedger{APICalls: 1}
+				resultTurns = max(1, ev.NumTurns)
+				ev.Usage.addInto(&resultLedger)
+			} else {
+				ev.Usage.addInto(&resultLedger)
+				resultLedger.APICalls++
+			}
 			foundResult = true
 		} else if ev.Usage.hasAny() {
-			ev.Usage.addInto(dst)
-			dst.APICalls++
+			if latestOnly {
+				*dst = SessionTokenLedger{APICalls: 1}
+				ev.Usage.addInto(dst)
+			} else {
+				ev.Usage.addInto(dst)
+				dst.APICalls++
+			}
 			foundAssistant = true
 		}
 	}
 	if !foundAssistant && foundResult {
-		dst.UncachedInputTokens += resultLedger.UncachedInputTokens
-		dst.CacheCreationTokens += resultLedger.CacheCreationTokens
-		dst.CacheReadTokens += resultLedger.CacheReadTokens
-		dst.OutputTokens += resultLedger.OutputTokens
+		div := 1
+		if latestOnly && resultTurns > 1 {
+			div = resultTurns
+		}
+		dst.UncachedInputTokens += resultLedger.UncachedInputTokens / div
+		dst.CacheCreationTokens += resultLedger.CacheCreationTokens / div
+		dst.CacheReadTokens += resultLedger.CacheReadTokens / div
+		dst.OutputTokens += resultLedger.OutputTokens / div
 		dst.APICalls += resultLedger.APICalls
 		return true
 	}
@@ -304,7 +336,7 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 						lp = alt
 					}
 				}
-				usedLog = parseSessionLogUsage(lp, ledger)
+				usedLog = parseSessionLogUsage(lp, false, ledger)
 			}
 			if !usedLog && len(rec.Usage) > 0 {
 				var u rawUsage
@@ -322,7 +354,7 @@ func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenL
 			if ent.IsDir() || !strings.HasSuffix(name, ".log") || seenLogs[name] {
 				continue
 			}
-			if parseSessionLogUsage(filepath.Join(sessDir, name), ledger) {
+			if parseSessionLogUsage(filepath.Join(sessDir, name), false, ledger) {
 				ledger.Sessions++
 				seenLogs[name] = true
 			}

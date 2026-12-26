@@ -69,14 +69,24 @@ type CampaignSweepReply struct {
 	NextStep           string                 `json:"next_step"`
 }
 
+type sweepOrigin int
+
+const (
+	sweepNormal sweepOrigin = iota
+	sweepPreFinish
+	sweepAutoBucket
+)
+
 // Sweep executes zero-LLM compile knob sweeping and/or Python per-bucket static dispatch router
 // synthesis without making any outbound LLM request. Every candidate and synthesized router is
 // validated against T0 lint and full-shape correctness + corner probes.
 func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) (any, error) {
-	return s.sweepWithOpts(ctx, a, false)
+	return s.sweepWithOpts(ctx, a, sweepNormal)
 }
 
-func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSweepArgs, internalPreFinish bool) (any, error) {
+func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSweepArgs, origin sweepOrigin) (any, error) {
+	internalPreFinish := origin == sweepPreFinish
+	internalAutoBucket := origin == sweepAutoBucket
 	o, closeDB, err := s.open(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
@@ -716,6 +726,9 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		if internalPreFinish && reply.Synthesized {
 			internalOpts.quotaExempt = true
 			internalOpts.exemptReason = "pre_finish_synth"
+		} else if internalAutoBucket && reply.Synthesized {
+			internalOpts.quotaExempt = true
+			internalOpts.exemptReason = "auto_bucket_synth"
 		}
 		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
 			Campaign:     o.ID,

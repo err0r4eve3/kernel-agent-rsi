@@ -214,12 +214,12 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_submit",
-		Description: "Submit a kernel source file (or fuse surgical edits/patch + evaluation in one call). quick and ablate wait up to 5s synchronously; pass auto_promote=true on quick to promote winners to free score in one call, and read next_state instead of calling campaign_next every turn.",
+		Description: "PRIMARY single-turn edit+eval call (Action Fusion): pass inline edits=[{search, replace}] or SEARCH/REPLACE patch to apply surgical hunks atomically and evaluate without a separate Edit/Write turn. Whole-file echo rewrites on non-root parents are rejected at 0 quota (mismatches return nearest_snippet). quick and ablate wait up to 5s synchronously; pass auto_promote=true on quick to promote winners to free score in one call, and read next_state (including team_delta) instead of calling campaign_next every turn.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
-			"path":          str("Complete kernel source path (target written atomically when edits or patch is provided)."),
+			"path":          str("Working kernel source path (written atomically when edits or patch is provided; avoid full-file Write on non-root parents)."),
 			"parent":        str("Edited candidate ID, or \"root\" for baseline."),
-			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: fast check + timing. score (default): full paired T2 judgement. ablate: paired stage-removal ceiling check (first 12 free; wrong output allowed)."},
+			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: fast check + timing (auto-scoped to owned bucket cases when sharded workers run). score (default): full paired T2 judgement. ablate: paired stage-removal ceiling check (first 12 free; wrong output allowed)."},
 			"family":        str("Change mechanism family."),
 			"hypothesis":    str("One sentence: what gets faster and why."),
 			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional KB/playbook IDs cited for attribution."},
@@ -236,7 +236,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			},
 			"edits": map[string]any{
 				"type":        "array",
-				"description": "Optional surgical edits [{search, replace, expect_count}] applied atomically before evaluation (Action Fusion; 0 quota on mismatch).",
+				"description": "PREFERRED Action Fusion path: minimal surgical edits [{search, replace, expect_count}] (changed lines + <=2 context lines) applied atomically before evaluation; 0 quota on mismatch (returns nearest_snippet) or whole-file echo.",
 				"items": map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -248,7 +248,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 					},
 				},
 			},
-			"patch": str("Optional git-conflict SEARCH/REPLACE block text applied atomically before evaluation (Action Fusion; 0 quota on parse/match error)."),
+			"patch": str("PREFERRED Action Fusion alternative: compact git-conflict SEARCH/REPLACE block text applied atomically before evaluation; 0 quota on parse/match error (returns nearest_snippet) or whole-file echo."),
 		}, "path", "parent"),
 	}, campaignTool(submitPaths, ops.Submit))
 

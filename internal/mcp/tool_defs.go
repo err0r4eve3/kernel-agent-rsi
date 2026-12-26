@@ -304,7 +304,7 @@ func diagnosisToolDefs() []map[string]any {
 		},
 		{
 			"name":        "apply_patch",
-			"description": "Apply surgical SEARCH/REPLACE edits or param_overrides atomically without mutating control source.",
+			"description": "Apply surgical SEARCH/REPLACE edits or param_overrides atomically without mutating control source (inside active campaigns, prefer campaign_submit with inline edits/patch for single-turn Action Fusion).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

@@ -347,13 +347,19 @@ func cmdCampaign(args []string) error {
 				return rep, nil
 			}
 			res, err := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: rep.ID})
-			if err == nil && (rep.AutoPromotedFrom != "" || rep.FusedEdits > 0 || rep.HotspotProfile != "") {
+			if err == nil && (rep.AutoPromotedFrom != "" || rep.FusedEdits > 0 || rep.FusedAppliedFrom != "" || rep.PatchEconomy != "" || rep.HotspotProfile != "") {
 				if rrep, ok := res.(search.SubmissionReply); ok {
 					if rep.AutoPromotedFrom != "" {
 						rrep.AutoPromotedFrom = rep.AutoPromotedFrom
 					}
 					if rep.FusedEdits > 0 {
 						rrep.FusedEdits = rep.FusedEdits
+					}
+					if rep.FusedAppliedFrom != "" && rrep.FusedAppliedFrom == "" {
+						rrep.FusedAppliedFrom = rep.FusedAppliedFrom
+					}
+					if rep.PatchEconomy != "" && rrep.PatchEconomy == "" {
+						rrep.PatchEconomy = rep.PatchEconomy
 					}
 					if rrep.HotspotProfile == "" && rep.HotspotProfile != "" {
 						rrep.HotspotProfile = rep.HotspotProfile

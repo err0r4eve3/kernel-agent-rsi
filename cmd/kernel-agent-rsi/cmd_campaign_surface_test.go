@@ -71,12 +71,12 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 		ObjectiveMode: "geomean",
 		Parent:        search.CampaignParent{ID: "root", SourcePath: refFile},
 		Workloads:     []string{"case 1: q bfloat16[1 32 128]; k_cache bfloat16[1 1024 2 128]"},
-	}, staged, 0, 1, nil)
+	}, staged, 0, 1, nil, "")
 	if !strings.Contains(snap, "./kernel.py") || !strings.Contains(snap, "class Model") || strings.Contains(snap, "NOTES.md") {
 		t.Fatalf("unexpected Turn-1 snapshot:\n%s", snap)
 	}
-	if !strings.Contains(snap, "workloads.json") || !strings.Contains(snap, "surgical Edit") {
-		t.Fatalf("expected Turn-1 snapshot to guide surgical Edit & skip workloads.json:\n%s", snap)
+	if !strings.Contains(snap, "workloads.json") || !strings.Contains(snap, "PRIMARY 1-turn Action Fusion") || !strings.Contains(snap, "edits=[{search, replace}]") {
+		t.Fatalf("expected Turn-1 snapshot to promote inline Action Fusion & skip workloads.json:\n%s", snap)
 	}
 
 	// Verify claude session env defaults & caller override respect.
@@ -199,8 +199,8 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	w2Log := filepath.Join(sessDir, "w2-002.log")
 	_ = os.WriteFile(w1Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
 	_ = os.WriteFile(w2Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1500,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, 12.5); !ok || !strings.Contains(why, "118000") {
-		t.Fatalf("expected worker 1 economic rollover from nested message.usage, got ok=%v why=%q", ok, why)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, 12.5); !ok || !strings.Contains(why, "121000") {
+		t.Fatalf("expected worker 1 economic rollover from nested message.usage (3k uncached + 118k cache_read = 121k), got ok=%v why=%q", ok, why)
 	}
 	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 2, true, 12.5); ok {
 		t.Fatalf("worker 2 (12k replay) must not rollover due to worker 1 (118k) log")
@@ -263,8 +263,9 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 
 	// 3. Multi-bucket parallel worker case partitioning & snapshot specialization.
 	cases := []search.CampaignCase{{Case: 1}, {Case: 2}, {Case: 3}, {Case: 4}}
-	b0 := partitionBucketFocusCases(cases, 0, 2)
-	b1 := partitionBucketFocusCases(cases, 1, 2)
+	shardManifest := search.BuildBucketShards(cases, nil, 2)
+	b0 := shardManifest.Shards[0].Cases
+	b1 := shardManifest.Shards[1].Cases
 	if len(b0) != 2 || b0[0] != 1 || b0[1] != 2 || len(b1) != 2 || b1[0] != 3 || b1[1] != 4 {
 		t.Fatalf("unexpected 2-worker bucket split: b0=%v b1=%v", b0, b1)
 	}
@@ -277,12 +278,54 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		Parent:          search.CampaignParent{ID: "root", SourcePath: ref},
 		BaselineProfile: "baseline (root) [tier=timeline_tracer+compiler_static backend=rocprofv3+profile_cmd+ir]:\nprofile: hotspots: _decode_stage1=74.2% (41.2us)",
 		Headroom:        []string{"case 3 (memory_bound): headroom=38.4us (62%)"},
-	}, staged, 2, 2, b1)
+	}, staged, 2, 2, b1, shardManifest.Shards[1].Label)
 	if !strings.Contains(wsnap, "worker 2/2") || !strings.Contains(wsnap, "[3 4]") || !strings.Contains(wsnap, "team_delta") {
 		t.Fatalf("missing parallel bucket specialist guidance in snapshot:\n%s", wsnap)
 	}
 	if !strings.Contains(wsnap, "Active Profiler Hotspot") || !strings.Contains(wsnap, "_decode_stage1=74.2%") || !strings.Contains(wsnap, "Roofline Headroom:") {
 		t.Fatalf("expected Turn-1 snapshot to render Active Profiler Hotspot and Roofline Headroom, got:\n%s", wsnap)
+	}
+	if !strings.Contains(wsnap, "PRIMARY 1-turn Action Fusion") || !strings.Contains(wsnap, "auto-scopes to your shard") {
+		t.Fatalf("expected Turn-1 snapshot to promote Action Fusion and sharded ownership, got:\n%s", wsnap)
+	}
+
+	// 4. Unified Claude/Codex rollover usage parity & per-worker plateau_escape isolation.
+	isoDir := filepath.Join(root, "iso-camp")
+	isoSess := filepath.Join(isoDir, "sessions")
+	_ = os.MkdirAll(isoSess, 0o755)
+	_ = os.WriteFile(filepath.Join(isoSess, "001.log"),
+		[]byte(`{"type":"result","num_turns":6,"usage":{"input_tokens":6000,"cache_read_input_tokens":180000,"output_tokens":600}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); ok {
+		t.Fatalf("cumulative Claude result (num_turns=6, avg 31k/turn) must NOT trigger false rollover: %s", why)
+	}
+	codexLog := filepath.Join(isoSess, "002.log")
+	_ = os.WriteFile(codexLog,
+		[]byte(`{"type":"turn.completed","usage":{"input_tokens":120000,"cached_input_tokens":112000,"output_tokens":500}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); !ok || !strings.Contains(why, "120000") {
+		t.Fatalf("expected Codex turn.completed (120k replay) to trigger unified rollover, got ok=%v why=%q", ok, why)
+	}
+	norm := normalizedSessionUsageJSON(codexLog, nil)
+	if !strings.Contains(string(norm), `"input_tokens":8000`) || !strings.Contains(string(norm), `"cache_read_input_tokens":112000`) {
+		t.Fatalf("expected canonical normalized Codex usage JSON, got %s", norm)
+	}
+	_ = os.WriteFile(filepath.Join(isoSess, "w1-001.log"),
+		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(isoSess, "w2-001.log"),
+		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
+	_ = gateway.WriteRouteState(isoDir, gateway.RouteState{Campaign: "iso-camp", Phase: "plateau_escape", RecommendedTier: "strong"})
+	if err := os.WriteFile(search.WorkerRouteStatePath(isoDir, "1"),
+		[]byte(`{"schema":"karsi-route-state/v1","campaign":"iso-camp","phase":"plateau_escape","recommended_tier":"strong"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(search.WorkerRouteStatePath(isoDir, "2"),
+		[]byte(`{"schema":"karsi-route-state/v1","campaign":"iso-camp","phase":"routine_repair","recommended_tier":"fast"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(isoDir, 1, true, 12.5); !ok {
+		t.Fatalf("expected worker 1 to rollover on its own plateau_escape")
+	}
+	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 2, true, 12.5); ok {
+		t.Fatalf("worker 2 must NOT rollover due to worker 1 or global plateau_escape: %s", why)
 	}
 }
 

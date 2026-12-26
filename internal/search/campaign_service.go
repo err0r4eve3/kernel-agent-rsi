@@ -1214,6 +1214,11 @@ type SubmissionNextState struct {
 	ProfileTier           string                    `json:"profile_tier,omitempty"`
 	TeamDelta             []string                  `json:"team_delta,omitempty"`
 	RoutedTier            string                    `json:"routed_tier,omitempty"`
+	OwnedBucketCases      []int                     `json:"owned_bucket_cases,omitempty"`
+	OwnedBucketLabel      string                    `json:"owned_bucket_label,omitempty"`
+	OwnedBucketBestID     string                    `json:"owned_bucket_best_id,omitempty"`
+	OwnedBucketGainPct    float64                   `json:"owned_bucket_gain_pct,omitempty"`
+	AutoSynthesizedID     string                    `json:"auto_synthesized_id,omitempty"`
 }
 
 // SubmissionReply is the reply of Submit and Result.
@@ -1221,6 +1226,8 @@ type SubmissionReply struct {
 	SubmissionView
 	Created          *bool                `json:"created,omitempty"`            // false: this source was submitted before
 	FusedEdits       int                  `json:"fused_edits,omitempty"`        // number of surgical inline edits fused into submit
+	FusedAppliedFrom string               `json:"fused_applied_from,omitempty"` // "workspace" or "parent" when inline edits applied
+	PatchEconomy     string               `json:"patch_economy,omitempty"`      // compact warning when inline edits echoed excessive unchanged lines
 	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
 	HotspotProfile   string               `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
@@ -1848,6 +1855,15 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 				return nil, fmt.Errorf("case %d is not part of this campaign; its cases are %v", c, o.spec.Optimize.Cases)
 			}
 		}
+		if a.Purpose == campaign.PurposeQuick && s.WorkerID != "" && !internalQuotaExempt {
+			if sh, m, ok := ShardForWorker(o.Dir, s.WorkerID); ok {
+				scoped, serr := ScopeShardedQuickCases(sh, m, a.Purpose, a.Cases)
+				if serr != nil {
+					return nil, serr
+				}
+				a.Cases = scoped
+			}
+		}
 	default:
 		return nil, fmt.Errorf("purpose %q must be quick, score or ablate", a.Purpose)
 	}
@@ -1878,7 +1894,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
-	fusedCount, parsedMethod, parsedHyp, fuseErr := applyFusedSubmitEdits(a.Path, parentPath, a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
+	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(a.Path, parentID, parentPath, string(parentSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
 	if fuseErr != nil {
 		return nil, fuseErr
 	}
@@ -1943,7 +1959,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
 			}))
 		}
-		recordAndCollectTeamDelta(o.Dir, a.Path, store.Submission{}, s.activeHintPolicy(), stuckRep)
+		recordAndCollectTeamDelta(o.Dir, s.WorkerID, a.Path, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
 	}
 	var candSHA string
@@ -2024,6 +2040,11 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			if prep, ok := promoted.(SubmissionReply); ok {
 				prep.AutoPromotedFrom = sub.ID
 				prep.FusedEdits = fusedCount
+				prep.FusedAppliedFrom = fusedFrom
+				if economyHint != "" {
+					prep.PatchEconomy = economyHint
+					prep.hints = tools.ClampHints(append([]string{economyHint}, prep.hints...))
+				}
 				return prep, nil
 			}
 		}
@@ -2031,6 +2052,11 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
 	out.FusedEdits = fusedCount
+	out.FusedAppliedFrom = fusedFrom
+	if economyHint != "" {
+		out.PatchEconomy = economyHint
+		out.hints = tools.ClampHints(append([]string{economyHint}, out.hints...))
+	}
 	if wantsProfile {
 		if sub.Terminal() {
 			s.captureHotspotIfNeeded(ctx, o, sub, true, a.ProfileCases, a.ProfilerBackend, &out)
@@ -2200,10 +2226,18 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
 	pol := s.activeHintPolicy()
-	recordAndCollectTeamDelta(o.Dir, candPath, sub, pol, out)
+	if sub.ExemptReason != "auto_bucket_synth" {
+		s.tryAutoSynthesizeShardedTeam(ctx, o, sub, out)
+	}
+	recordAndCollectTeamDelta(o.Dir, s.WorkerID, candPath, sub, pol, out)
 	if o.DB != nil {
 		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
 			rs := computeCampaignRouteState(o.ID, allSubs, sub, pol)
+			if s.WorkerID != "" {
+				if werr := writeRouteStateFile(WorkerRouteStatePath(o.Dir, s.WorkerID), rs); werr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "gateway:write_worker_route_state_failed", werr)
+				}
+			}
 			if werr := gateway.WriteRouteState(o.Dir, rs); werr != nil {
 				recordEngineRSIFailure(ctx, o.DB, o.ID, "gateway:write_route_state_failed", werr)
 			}

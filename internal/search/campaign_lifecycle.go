@@ -284,15 +284,27 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		return false
 	}
 	lastScoreWasSynth := false
-	for _, sub := range subs {
-		if sub.Purpose == store.PurposeConfirm || (sub.QuotaExempt && sub.Family == "bucket_router_synthesis") {
+	lastAutoSynthIdx := -1
+	lastNonSynthScoreIdx := -1
+	for i, sub := range subs {
+		if sub.Purpose == store.PurposeConfirm || (sub.QuotaExempt && sub.ExemptReason == "pre_finish_synth") {
 			return false
+		}
+		if sub.QuotaExempt && sub.ExemptReason == "auto_bucket_synth" {
+			lastAutoSynthIdx = i
+			continue
 		}
 		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
 			lastScoreWasSynth = sub.Family == "bucket_router_synthesis"
+			if !lastScoreWasSynth {
+				lastNonSynthScoreIdx = i
+			}
 		}
 	}
-	if lastScoreWasSynth {
+	if lastScoreWasSynth && lastAutoSynthIdx < 0 {
+		return false
+	}
+	if lastAutoSynthIdx >= 0 && lastNonSynthScoreIdx <= lastAutoSynthIdx {
 		return false
 	}
 	r, closeAll, err := s.run(ctx, o)
@@ -318,7 +330,7 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		Mode:        "synthesize",
 		WaitSeconds: sweepWait,
 		Promote:     true,
-	}, true)
+	}, sweepPreFinish)
 	if err != nil {
 		return false
 	}

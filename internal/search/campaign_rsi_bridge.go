@@ -561,6 +561,22 @@ func (s *CampaignService) checkStuckBreaker(
 		matched = prev
 		sig = "stuck-loop:duplicate-source"
 		text = fmt.Sprintf("Resubmitted identical source %s with the same purpose (%s) back-to-back.", prev.ID, purpose)
+	} else if parentID != "" && parentID != "root" && parentSHA != "" && candSHA == parentSHA && !hasUserFriction {
+		// Intercept full-file Write rewrites that reproduce the unchanged parent after an intervening failure.
+		var parentSub store.Submission
+		foundParent := false
+		for i := len(nonT0) - 1; i >= 0; i-- {
+			if nonT0[i].ID == parentID {
+				parentSub = nonT0[i]
+				foundParent = true
+				break
+			}
+		}
+		if foundParent && !isRetryableMeasurementSub(parentSub) {
+			matched = parentSub
+			sig = "stuck-loop:noop-parent-rewrite"
+			text = fmt.Sprintf("Candidate source is byte-identical to parent %s (%s); emit a minimal surgical diff instead of rewriting the parent unchanged.", parentID, purpose)
+		}
 	} else if len(nonT0) >= 3 {
 		b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]
 		if b1.SourceSHA256 != "" && b2.SourceSHA256 != "" && b1.SourceSHA256 != b2.SourceSHA256 &&

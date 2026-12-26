@@ -40,9 +40,10 @@ func sameCleanPath(a, b string) bool {
 
 // applyFusedSubmitEdits executes SoL-Pi Action Fusion inside campaign_submit:
 // when edits or patch (SEARCH/REPLACE blocks) are provided, it validates and atomically writes
-// candPath before evaluation. Any parse, target-mismatch, no-op, or delimiter-balance failure returns
-// an error before o.Submit runs, mutating no file and charging 0 submission quota.
-func applyFusedSubmitEdits(candPath, parentPath string, edits []patch.EditOp, rawPatch string, protectedPaths ...string) (applied int, method, hypothesis string, err error) {
+// candPath before evaluation. Any parse, target-mismatch (with nearest_snippet), no-op, whole-file
+// echo (on non-root parents), or delimiter-balance failure returns an error before o.Submit runs,
+// mutating no file and charging 0 submission quota.
+func applyFusedSubmitEdits(candPath, parentID, parentPath, parentSrc string, edits []patch.EditOp, rawPatch string, protectedPaths ...string) (applied int, appliedFrom, method, hypothesis, economyHint string, err error) {
 	var allOps []patch.EditOp
 	if len(edits) > 0 {
 		allOps = append(allOps, edits...)
@@ -56,92 +57,125 @@ func applyFusedSubmitEdits(candPath, parentPath string, edits []patch.EditOp, ra
 		} else if strings.Contains(perr.Error(), "unexpected content outside SEARCH/REPLACE block") {
 			ops, serr := patch.ParseSearchReplaceBlocks(rawPatch)
 			if serr != nil {
-				return 0, "", "", fmt.Errorf("invalid inline patch: %w", perr)
+				return 0, "", "", "", "", fmt.Errorf("invalid inline patch: %w", perr)
 			}
 			allOps = append(allOps, ops...)
 		} else {
-			return 0, "", "", fmt.Errorf("invalid inline patch: %w", perr)
+			return 0, "", "", "", "", fmt.Errorf("invalid inline patch: %w", perr)
 		}
 	}
 	if len(allOps) == 0 {
-		return 0, "", "", nil
+		return 0, "", "", "", "", nil
 	}
 	for i, op := range allOps {
 		if op.Search != "" && op.Search == op.Replace {
-			return 0, "", "", fmt.Errorf("edit[%d]: no-op edit (search equals replace)", i)
+			return 0, "", "", "", "", fmt.Errorf("edit[%d]: no-op edit (search equals replace)", i)
 		}
 	}
 	for _, prot := range append([]string{parentPath}, protectedPaths...) {
 		if sameCleanPath(candPath, prot) {
-			return 0, "", "", fmt.Errorf("refusing to overwrite sealed parent/baseline source %q in place; pass a workspace copy path", candPath)
+			return 0, "", "", "", "", fmt.Errorf("refusing to overwrite sealed parent/baseline source %q in place; pass a workspace copy path", candPath)
 		}
 	}
 	if info, lerr := os.Lstat(candPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return 0, "", "", fmt.Errorf("refusing to apply fused edits to symlink %q", candPath)
+		return 0, "", "", "", "", fmt.Errorf("refusing to apply fused edits to symlink %q", candPath)
+	}
+	if parentSrc == "" && parentPath != "" {
+		if raw, rerr := os.ReadFile(parentPath); rerr == nil {
+			parentSrc = string(raw)
+		}
+	}
+	if parentID != "" && parentID != "root" && parentSrc != "" {
+		echo := patch.AnalyzeEditEcho(allOps, parentSrc)
+		if echo.HardReject {
+			return 0, "", "", "", "", fmt.Errorf("fused edit rejected at 0 quota: %s", echo.Reason)
+		}
+		if echo.ShouldWarn {
+			economyHint = echo.Reason
+		}
 	}
 
 	var nextSrc string
 	var applyErr error
-	appliedFrom := ""
+	var candText string
 	if candRaw, rerr := os.ReadFile(candPath); rerr == nil && len(candRaw) > 0 {
-		if out, aerr := patch.ApplyEdits(string(candRaw), allOps); aerr == nil {
+		candText = string(candRaw)
+		if out, aerr := patch.ApplyEdits(candText, allOps); aerr == nil {
 			nextSrc = out
-			appliedFrom = candPath
+			appliedFrom = "workspace"
 		} else {
 			applyErr = aerr
 		}
 	}
 	if appliedFrom == "" && parentPath != "" {
-		parentRaw, perr := os.ReadFile(parentPath)
-		if perr != nil {
-			if applyErr != nil {
-				return 0, "", "", fmt.Errorf("fused edits failed on %s: %w", filepath.Base(candPath), applyErr)
+		if parentSrc == "" {
+			parentRaw, perr := os.ReadFile(parentPath)
+			if perr != nil {
+				if applyErr != nil {
+					return 0, "", "", "", "", fmt.Errorf("fused edits failed on %s: %w", filepath.Base(candPath), applyErr)
+				}
+				return 0, "", "", "", "", fmt.Errorf("read parent source for fused edits: %w", perr)
 			}
-			return 0, "", "", fmt.Errorf("read parent source for fused edits: %w", perr)
+			parentSrc = string(parentRaw)
 		}
-		out, aerr := patch.ApplyEdits(string(parentRaw), allOps)
+		out, aerr := patch.ApplyEdits(parentSrc, allOps)
 		if aerr != nil {
-			if applyErr != nil {
-				return 0, "", "", fmt.Errorf("fused edits failed on workspace file (%v) and parent snapshot (%w)", applyErr, aerr)
+			diagBase := parentSrc
+			if candText != "" {
+				diagBase = candText
 			}
-			return 0, "", "", fmt.Errorf("fused edits failed on parent snapshot: %w", aerr)
+			snip := patch.NearestSnippet(diagBase, allOps[0].Search, 4)
+			if applyErr != nil {
+				if snip != "" {
+					return 0, "", "", "", "", fmt.Errorf("fused edits failed on workspace file (%v) and parent snapshot (%w)\nnearest_snippet:\n%s", applyErr, aerr, snip)
+				}
+				return 0, "", "", "", "", fmt.Errorf("fused edits failed on workspace file (%v) and parent snapshot (%w)", applyErr, aerr)
+			}
+			if snip != "" {
+				return 0, "", "", "", "", fmt.Errorf("fused edits failed on parent snapshot: %w\nnearest_snippet:\n%s", aerr, snip)
+			}
+			return 0, "", "", "", "", fmt.Errorf("fused edits failed on parent snapshot: %w", aerr)
 		}
 		nextSrc = out
+		appliedFrom = "parent"
+	}
+	if parentID != "" && parentID != "root" && parentSrc != "" && nextSrc == parentSrc {
+		return 0, "", "", "", "", fmt.Errorf("fused edits produced source identical to parent %s (no-op rewrite; 0 quota charged)", parentID)
 	}
 
 	ext := strings.ToLower(filepath.Ext(candPath))
 	if ext != ".json" && ext != ".md" && ext != ".txt" {
 		if berr := patch.CheckDelimiterBalance(nextSrc); berr != nil {
-			return 0, "", "", fmt.Errorf("fused edits broke delimiter balance: %w", berr)
+			return 0, "", "", "", "", fmt.Errorf("fused edits broke delimiter balance: %w", berr)
 		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(candPath), 0o755); err != nil {
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
 	tmpFile, err := os.CreateTemp(filepath.Dir(candPath), ".karsi-fused-*")
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
 	tmpName := tmpFile.Name()
 	if _, err := tmpFile.WriteString(nextSrc); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpName)
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		_ = os.Remove(tmpName)
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
 	if err := os.Rename(tmpName, candPath); err != nil {
 		_ = os.Remove(tmpName)
-		return 0, "", "", err
+		return 0, "", "", "", "", err
 	}
-	return len(allOps), method, hypothesis, nil
+	return len(allOps), appliedFrom, method, hypothesis, economyHint, nil
 }
 
 const (
@@ -155,20 +189,22 @@ var teamInboxMu sync.Mutex
 type teamInboxEvent struct {
 	Seq        int    `json:"seq"`
 	Workspace  string `json:"workspace"`
+	WorkerID   string `json:"worker_id,omitempty"`
 	Submission string `json:"submission"`
-	Kind       string `json:"kind"` // "new_best" | "specialist" | "anti_strategy"
+	Kind       string `json:"kind"` // "new_best" | "specialist" | "auto_synth" | "anti_strategy"
 	Text       string `json:"text"`
 	CreatedAt  string `json:"created_at"`
 }
 
 type teamInboxState struct {
-	NextSeq      int               `json:"next_seq"`
-	BestID       string            `json:"best_id,omitempty"`
-	BestGain     float64           `json:"best_gain_pct,omitempty"`
-	Events       []teamInboxEvent  `json:"events,omitempty"`
-	Cursors      map[string]int    `json:"cursors,omitempty"`
-	SeenAnti     map[string]bool   `json:"seen_anti,omitempty"`
-	SubWorkspace map[string]string `json:"sub_workspace,omitempty"`
+	NextSeq        int               `json:"next_seq"`
+	BestID         string            `json:"best_id,omitempty"`
+	BestGain       float64           `json:"best_gain_pct,omitempty"`
+	Events         []teamInboxEvent  `json:"events,omitempty"`
+	Cursors        map[string]int    `json:"cursors,omitempty"`
+	SeenAnti       map[string]bool   `json:"seen_anti,omitempty"`
+	SeenSpecialist map[string]bool   `json:"seen_specialist,omitempty"`
+	SubWorkspace   map[string]string `json:"sub_workspace,omitempty"`
 }
 
 func normalizeWorkspaceKey(candPath string) string {
@@ -187,10 +223,11 @@ func normalizeWorkspaceKey(candPath string) string {
 
 func loadTeamInboxLocked(campaignDir string) teamInboxState {
 	st := teamInboxState{
-		NextSeq:      1,
-		Cursors:      make(map[string]int),
-		SeenAnti:     make(map[string]bool),
-		SubWorkspace: make(map[string]string),
+		NextSeq:        1,
+		Cursors:        make(map[string]int),
+		SeenAnti:       make(map[string]bool),
+		SeenSpecialist: make(map[string]bool),
+		SubWorkspace:   make(map[string]string),
 	}
 	if campaignDir == "" {
 		return st
@@ -210,6 +247,9 @@ func loadTeamInboxLocked(campaignDir string) teamInboxState {
 	}
 	if st.SeenAnti == nil {
 		st.SeenAnti = make(map[string]bool)
+	}
+	if st.SeenSpecialist == nil {
+		st.SeenSpecialist = make(map[string]bool)
 	}
 	if st.SubWorkspace == nil {
 		st.SubWorkspace = make(map[string]string)
@@ -278,9 +318,9 @@ func saveTeamInboxLocked(campaignDir string, st teamInboxState) {
 
 // recordAndCollectTeamDelta implements SoL-Pi Swarm's tool-return piggyback inbox across
 // parallel workspaces sharing a campaign ledger: peer breakthroughs, complementary specialists,
-// and hard anti-strategies are delivered inline on the next campaign_submit response without
-// extra polling turns or SQLite schema migrations.
-func recordAndCollectTeamDelta(campaignDir, candPath string, sub store.Submission, pol harness.HintPolicy, out *SubmissionReply) {
+// auto-synthesized routers, and hard anti-strategies are delivered inline on the next
+// campaign_submit response without extra polling turns or SQLite schema migrations.
+func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store.Submission, pol harness.HintPolicy, out *SubmissionReply) {
 	if campaignDir == "" || out == nil {
 		return
 	}
@@ -297,6 +337,7 @@ func recordAndCollectTeamDelta(campaignDir, candPath string, sub store.Submissio
 	}
 	dirty := false
 	now := time.Now().UTC().Format(time.RFC3339)
+	wid := strings.TrimSpace(workerID)
 	appendEv := func(kind, text string) {
 		if len(text) > 240 {
 			text = text[:237] + "..."
@@ -304,6 +345,7 @@ func recordAndCollectTeamDelta(campaignDir, candPath string, sub store.Submissio
 		st.Events = append(st.Events, teamInboxEvent{
 			Seq:        st.NextSeq,
 			Workspace:  ws,
+			WorkerID:   wid,
 			Submission: sub.ID,
 			Kind:       kind,
 			Text:       text,
@@ -325,20 +367,34 @@ func recordAndCollectTeamDelta(campaignDir, candPath string, sub store.Submissio
 			if out.NextState.BestID != st.BestID || out.NextState.BestGainPct > st.BestGain+0.05 {
 				st.BestID = out.NextState.BestID
 				st.BestGain = out.NextState.BestGainPct
-				appendEv("new_best", fmt.Sprintf(
-					"[TeamBest] Peer promoted %s (+%.1f%% vs baseline, family=%s). Sync via campaign_restore_parent(path=<file>, parent=%q) or target complementary buckets.",
-					st.BestID, st.BestGain, nonEmpty(sub.Family, "general"), st.BestID,
-				))
+				appendEv("new_best", teamBestMessage(campaignDir, wid, st.BestID, st.BestGain, sub.Family))
 			}
 		}
 		headroomFloor := pol.SynthHeadroomPct
 		if headroomFloor <= 0 {
 			headroomFloor = 1.5
 		}
-		if out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= headroomFloor {
-			appendEv("specialist", fmt.Sprintf(
-				"[TeamSpecialist] Peer %s beat best on case(s) %v (+%.1f%% synthesis headroom); merge via campaign_sweep(mode=\"synthesize\", promote=true).",
-				sub.ID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
+		isShardWin := out.NextState != nil && out.NextState.OwnedBucketBestID != "" && out.NextState.OwnedBucketBestID == sub.ID
+		isCompWin := out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= headroomFloor
+		if (isShardWin || isCompWin) && !st.SeenSpecialist[sub.ID] {
+			st.SeenSpecialist[sub.ID] = true
+			if isShardWin {
+				appendEv("specialist", fmt.Sprintf(
+					"[TeamSpecialist] Peer(w%s) set shard %v best %s (+%.1f%% on shard); complementary winners auto-synthesize.",
+					wid, out.NextState.OwnedBucketCases, sub.ID, out.NextState.OwnedBucketGainPct,
+				))
+			} else {
+				appendEv("specialist", fmt.Sprintf(
+					"[TeamSpecialist] Peer %s beat best on case(s) %v (+%.1f%% synthesis headroom); merge via campaign_sweep(mode=\"synthesize\", promote=true).",
+					sub.ID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
+				))
+			}
+		}
+		if out.NextState != nil && out.NextState.AutoSynthesizedID != "" && !st.SeenSpecialist["synth:"+out.NextState.AutoSynthesizedID] {
+			st.SeenSpecialist["synth:"+out.NextState.AutoSynthesizedID] = true
+			appendEv("auto_synth", fmt.Sprintf(
+				"[TeamAutoSynth] Merged complementary shard winners into %s; keep pushing your owned shard.",
+				out.NextState.AutoSynthesizedID,
 			))
 		}
 		if isKernelRepairFailure(verdict, "", diag) {

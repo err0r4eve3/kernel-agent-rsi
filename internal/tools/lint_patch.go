@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
@@ -245,7 +244,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			res.WSOK = false
 			res.MatchErrors = append(res.MatchErrors, err.Error())
 			if len(req.Edits) > 0 {
-				res.NearestSnippet = findNearestSnippet(base, req.Edits[0].Search, 4)
+				res.NearestSnippet = patch.NearestSnippet(base, req.Edits[0].Search, 4)
 			}
 			return res
 		}
@@ -533,72 +532,6 @@ func addedProtectedLine(before, after string, pats []*regexp.Regexp) string {
 		}
 	}
 	return ""
-}
-
-func tokenizeIdent(s string) map[string]bool {
-	out := make(map[string]bool)
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() >= 2 {
-			out[strings.ToLower(cur.String())] = true
-		}
-		cur.Reset()
-	}
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
-			cur.WriteRune(r)
-		} else {
-			flush()
-		}
-	}
-	flush()
-	return out
-}
-
-// findNearestSnippet locates the line-numbered window in source with highest token overlap to query.
-func findNearestSnippet(source, query string, radius int) string {
-	if strings.TrimSpace(source) == "" || strings.TrimSpace(query) == "" {
-		return ""
-	}
-	qToks := tokenizeIdent(query)
-	if len(qToks) == 0 {
-		return ""
-	}
-	lines := strings.Split(source, "\n")
-	bestIdx := -1
-	bestScore := 0
-	for i, line := range lines {
-		lToks := tokenizeIdent(line)
-		score := 0
-		for t := range qToks {
-			if lToks[t] {
-				score++
-			}
-		}
-		if score > bestScore {
-			bestScore = score
-			bestIdx = i
-		}
-	}
-	if bestIdx < 0 || bestScore == 0 {
-		return ""
-	}
-	if radius <= 0 {
-		radius = 4
-	}
-	start := bestIdx - radius
-	if start < 0 {
-		start = 0
-	}
-	end := bestIdx + radius
-	if end >= len(lines) {
-		end = len(lines) - 1
-	}
-	var sb strings.Builder
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&sb, "%4d: %s\n", i+1, lines[i])
-	}
-	return strings.TrimRight(sb.String(), "\n")
 }
 
 func clipStr(s string, n int) string {

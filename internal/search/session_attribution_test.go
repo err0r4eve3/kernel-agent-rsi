@@ -21,7 +21,7 @@ func TestSharedStateFilesKeepEveryUpdateAcrossProcesses(t *testing.T) {
 	if dir := os.Getenv("KARSI_STATE_CHILD_DIR"); dir != "" {
 		id := os.Getenv("KARSI_STATE_CHILD_ID")
 		for i := range rounds {
-			if err := updateRatchetPool(context.Background(), dir, []string{"card"}, true); err != nil {
+			if _, err := updateRatchetPool(context.Background(), dir, []string{"card"}, true); err != nil {
 				t.Fatal(err)
 			}
 			if err := updateSessionAttribution(context.Background(), dir, func(st *sessionAttributionState) {

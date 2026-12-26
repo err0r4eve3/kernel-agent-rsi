@@ -164,8 +164,20 @@ func TestHarnessRSIOutsideHomeParetoAndRollback(t *testing.T) {
 	if _, err := db.Raw().Exec(`ALTER TABLE rsi_events RENAME TO rsi_events_off`); err != nil {
 		t.Fatal(err)
 	}
-	if rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{VersionID: "hv-triv2", CampaignID: "c-hrsi", BaseTree: base, RequireNoHarnessFail: true,
-		Tasks: []HarnessEvalTask{{ID: "trivial", ForbiddenTokens: []string{"never_here"}}}}); err != nil || rec.Approved {
+	if rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            "hv-triv2",
+		CampaignID:           "c-hrsi",
+		BaseTree:             base,
+		RequireNoHarnessFail: true,
+		Tasks:                []HarnessEvalTask{{ID: "trivial"}},
+		EvaluateArmMetrics: func(_ context.Context, _ string, _ string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+			out := make(map[int]HarnessCaseMetric, len(tasks))
+			for i := range tasks {
+				out[i] = HarnessCaseMetric{Score: 0.0, InputTokens: 100, OutputTokens: 20, Calls: 1}
+			}
+			return out, nil
+		},
+	}); err != nil || rec.Approved {
 		t.Fatalf("lost history write changed the verdict: %+v err=%v", rec, err)
 	}
 	if _, err := db.Raw().Exec(`ALTER TABLE rsi_events_off RENAME TO rsi_events`); err != nil {

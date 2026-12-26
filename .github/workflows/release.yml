@@ -148,6 +148,11 @@ jobs:
 
       - name: Package and verify offline Codex CLI bundle
         run: |
+          # package_release.sh --verify also exercises source-checkout install_codex_bundle.sh,
+          # which expects bin/kernel-agent-rsi and bin/karsi-verify (or target/release/karsi-verify).
+          mkdir -p bin
+          cp dist-bin/kernel-agent-rsi bin/kernel-agent-rsi
+          cp "target/${{ matrix.rust_target }}/release/karsi-verify" bin/karsi-verify
           ./scripts/package_release.sh \
             --version "${{ steps.ver.outputs.version }}" \
             --target "${{ matrix.target }}" \

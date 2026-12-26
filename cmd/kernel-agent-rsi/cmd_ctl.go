@@ -418,6 +418,10 @@ type TopOptions struct {
 	Steps      int
 	ForceCol   bool
 	NoColor    bool
+	NoMotion   bool
+	RSI        bool
+	Replay     bool
+	ReplayStep time.Duration
 	Out        io.Writer
 	IsTTYFunc  func() bool
 }
@@ -437,8 +441,19 @@ func cmdTop(args []string) error {
 	fs.IntVar(&opts.Steps, "steps", 12, "max recent submission bars shown per inspector card")
 	fs.BoolVar(&opts.ForceCol, "color", false, "force ANSI color output")
 	fs.BoolVar(&opts.NoColor, "no-color", false, "disable ANSI color output")
+	fs.BoolVar(&opts.NoMotion, "no-motion", false, "disable live-mode animation (repaint only on refresh)")
+	fs.BoolVar(&opts.RSI, "rsi", false, "show how each RSI layer iterates and settles instead of the campaign panels")
+	fs.BoolVar(&opts.Replay, "replay", false, "replay the recorded RSI history from its first event (implies --rsi)")
+	fs.DurationVar(&opts.ReplayStep, "replay-step", 700*time.Millisecond, "time per history step with --replay")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	opts.RSI = opts.RSI || opts.Replay
+	if opts.RSI && opts.Table {
+		return fmt.Errorf("--table has no RSI layout; drop --table or --rsi")
+	}
+	if opts.ReplayStep <= 0 {
+		return fmt.Errorf("--replay-step must be positive")
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "detail" && opts.Detail <= 0 {
@@ -470,8 +485,18 @@ func runTop(ctx context.Context, opts TopOptions) error {
 	if opts.IsTTYFunc != nil {
 		isTTY = opts.IsTTYFunc()
 	}
-	if opts.AsJSON {
+	load := func() (datarsi.BoardSuite, error) {
 		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
+		if err != nil || !opts.RSI {
+			return suite, err
+		}
+		hist, err := datarsi.LoadRSIHistory(ctx, inputs, opts.Campaign, suite)
+		board := hist.Board(hist.Steps())
+		suite.RSI = &board
+		return suite, err
+	}
+	if opts.AsJSON {
+		suite, err := load()
 		if err != nil {
 			return err
 		}
@@ -489,77 +514,65 @@ func runTop(ctx context.Context, opts TopOptions) error {
 		MaxDetail:     detail,
 		MaxStepsShown: opts.Steps,
 	}
-	renderFrame := func() (string, error) {
-		suite, err := datarsi.LoadBoardSuite(ctx, inputs, opts.Campaign)
-		if err != nil {
-			return "", err
-		}
-		if opts.Table {
-			return datarsi.RenderBoardTable(suite, ropts), nil
-		}
-		if opts.HideDetail {
-			return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0), nil
-		}
-		return datarsi.RenderBoardTUI(suite, ropts), nil
-	}
 	singleShot := opts.Once || !isTTY || (opts.Table && !opts.Live)
 	if singleShot {
-		frame, err := renderFrame()
+		suite, err := load()
 		if err != nil {
 			return err
 		}
-		_, err = io.WriteString(opts.Out, frame)
+		_, err = io.WriteString(opts.Out, renderTopStatic(suite, ropts, opts.Table))
 		return err
 	}
 	if opts.Interval <= 0 {
 		opts.Interval = 2 * time.Second
 	}
-	return runTopLiveLoop(ctx, opts.Out, opts.Interval, useColor, renderFrame)
-}
-
-func runTopLiveLoop(ctx context.Context, out io.Writer, interval time.Duration, color bool, renderFrame func() (string, error)) error {
-	_, _ = io.WriteString(out, "\x1b[?1049h\x1b[?25l")
-	defer func() {
-		_, _ = io.WriteString(out, "\x1b[?25h\x1b[?1049l")
-	}()
-	footer := fmt.Sprintf("Live refresh every %s · Ctrl-C to exit", interval)
-	if color {
-		footer = "\x1b[2m" + footer + "\x1b[0m"
+	ropts.RichColor = useColor && terminalHas256Colors()
+	live := topLive{
+		out: opts.Out, interval: opts.Interval, render: ropts, table: opts.Table,
+		motion: !opts.NoMotion, fixedWidth: opts.Width > 0, load: load, size: stdoutSize,
 	}
-	draw := func() error {
-		frame, err := renderFrame()
-		if err != nil {
+	if opts.Replay {
+		if live.load, err = replayLoader(ctx, inputs, opts.Campaign); err != nil {
 			return err
 		}
-		var buf strings.Builder
-		buf.WriteString("\x1b[H")
-		for _, line := range strings.Split(strings.TrimSuffix(frame, "\n"), "\n") {
-			buf.WriteString(line)
-			buf.WriteString("\x1b[K\n")
-		}
-		buf.WriteString(footer)
-		buf.WriteString("\x1b[K\x1b[J")
-		_, werr := io.WriteString(out, buf.String())
-		return werr
+		live.interval = opts.ReplayStep
+		live.status = fmt.Sprintf("Replay, one step every %s · Ctrl-C to exit", opts.ReplayStep)
 	}
-	if err := draw(); err != nil {
-		return err
+	return runTopLiveLoop(ctx, live)
+}
+
+// replayLoader reads the ledgers once and returns one more history step per call, then the final state.
+func replayLoader(ctx context.Context, inputs []string, campaign string) (func() (datarsi.BoardSuite, error), error) {
+	suite, err := datarsi.LoadBoardSuite(ctx, inputs, campaign)
+	if err != nil {
+		return nil, err
 	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-	tk := time.NewTicker(interval)
-	defer tk.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-sigCh:
-			return nil
-		case <-tk.C:
-			_ = draw()
-		}
+	hist, err := datarsi.LoadRSIHistory(ctx, inputs, campaign, suite)
+	if err != nil {
+		return nil, err
 	}
+	step := 0
+	return func() (datarsi.BoardSuite, error) {
+		next := suite
+		board := hist.Board(step)
+		board.Replay, board.Running = true, false
+		next.RSI = &board
+		step = min(step+1, hist.Steps())
+		return next, nil
+	}, nil
+}
+
+func renderTopStatic(suite datarsi.BoardSuite, ropts datarsi.BoardRenderOptions, table bool) string {
+	if suite.RSI != nil {
+		return datarsi.RenderRSIBoard(*suite.RSI, ropts)
+	}
+	if table {
+		return datarsi.RenderBoardTable(suite, ropts)
+	}
+	if ropts.MaxDetail == 0 {
+		return datarsi.RenderBoardTUIWithDetail(suite, ropts, 0)
+	}
+	return datarsi.RenderBoardTUI(suite, ropts)
 }
 
 func resolveTopDBInputs(raw string) ([]string, error) {
@@ -571,7 +584,7 @@ func resolveTopDBInputs(raw string) ([]string, error) {
 			return []string{cand}, nil
 		}
 	}
-	return nil, fmt.Errorf("usage: top --db <db-or-dir[,...]> [--campaign <id>] [--table] [--once] [--json]")
+	return nil, fmt.Errorf("usage: top --db <db-or-dir[,...]> [--campaign <id>] [--table|--rsi|--replay] [--once] [--json]")
 }
 
 func resolveTopColor(opts TopOptions, isTTY bool) bool {

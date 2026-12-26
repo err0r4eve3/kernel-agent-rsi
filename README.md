@@ -199,8 +199,12 @@ Shipped adapter templates, profilers, and hardware profiles:
 ### Path 3: Live Monitoring, Causal Attribution & Offline RSI Flywheel
 
 ```bash
-# Live terminal dashboard over the campaign ledger
-./bin/kernel-agent-rsi top --db .karsi/campaigns.db --live
+# Live terminal dashboard over campaign SQLite ledgers (animated while a submission runs; --no-motion repaints only on refresh)
+./bin/kernel-agent-rsi top --db .karsi
+
+# Iterations and convergence of the five RSI layers (candidates, playbook, failure rules, harness, memory gate); --replay plays the recorded history
+./bin/kernel-agent-rsi top --rsi --db .karsi
+./bin/kernel-agent-rsi top --replay --db .karsi
 
 # Render 4D causal attribution waterfall (intent, static ISA/resource diff, SOL buckets, hunk dropout)
 ./bin/kernel-agent-rsi explain --run-dir out/

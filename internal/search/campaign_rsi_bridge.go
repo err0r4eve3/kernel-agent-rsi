@@ -301,8 +301,18 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 		}
 	}
 	if len(kbUpdates) > 0 && s != nil && s.Root != "" {
-		if rerr := updateRatchetPool(ctx, store.RSIDir(s.Root), kbUpdates, gained); rerr != nil {
+		evictedIDs, rerr := updateRatchetPool(ctx, store.RSIDir(s.Root), kbUpdates, gained)
+		if rerr != nil {
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:ratchet_pool_failed", rerr)
+		}
+		if len(evictedIDs) > 0 {
+			evs := make([]store.RSIEvent, 0, len(evictedIDs))
+			for _, id := range evictedIDs {
+				evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "evict", SubjectID: id, Scope: o.ID, Delta: 1})
+			}
+			if aerr := o.DB.AppendRSIEvents(ctx, evs...); aerr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:append_events_failed", aerr)
+			}
 		}
 	}
 }
@@ -335,31 +345,36 @@ func extractBaselineGainPct(resultJSON string) float64 {
 	return doc.ParentGainPct
 }
 
-// updateRatchetPool counts one trial per card. Every campaign under the root shares the two files.
-func updateRatchetPool(ctx context.Context, rsiDir string, ids []string, passed bool) error {
+// updateRatchetPool counts one trial per card and returns the cards evicted by the ratchet.
+// Every campaign under the root shares the two files.
+func updateRatchetPool(ctx context.Context, rsiDir string, ids []string, passed bool) ([]string, error) {
 	if rsiDir == "" || len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	if err := os.MkdirAll(rsiDir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
-	return withStateLock(ctx, filepath.Join(rsiDir, "ratchet_pool.json"), func() error {
-		return updateRatchetFiles(rsiDir, ids, passed)
+	var evictedIDs []string
+	err := withStateLock(ctx, filepath.Join(rsiDir, "ratchet_pool.json"), func() error {
+		var uerr error
+		evictedIDs, uerr = updateRatchetFiles(rsiDir, ids, passed)
+		return uerr
 	})
+	return evictedIDs, err
 }
 
-func updateRatchetFiles(rsiDir string, ids []string, passed bool) error {
+func updateRatchetFiles(rsiDir string, ids []string, passed bool) ([]string, error) {
 	poolPath := filepath.Join(rsiDir, "ratchet_pool.json")
 	evictPath := filepath.Join(rsiDir, "ratchet_evicted.json")
 	var items []rsi.RatchetItem
 	b, err := os.ReadFile(poolPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+		return nil, err
 	}
 	if len(strings.TrimSpace(string(b))) > 0 {
 		if uerr := json.Unmarshal(b, &items); uerr != nil {
 			_ = os.WriteFile(poolPath+".corrupt", b, 0o644)
-			return fmt.Errorf("corrupt ratchet_pool.json backed up: %w", uerr)
+			return nil, fmt.Errorf("corrupt ratchet_pool.json backed up: %w", uerr)
 		}
 	}
 	byID := make(map[string]int, len(items))
@@ -385,17 +400,17 @@ func updateRatchetFiles(rsiDir string, ids []string, passed bool) error {
 	}
 	kept, evicted, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(evicted) > 0 {
 		var priorEvicted []rsi.RatchetItem
 		eb, eerr := os.ReadFile(evictPath)
 		if eerr != nil && !errors.Is(eerr, fs.ErrNotExist) {
-			return eerr
+			return nil, eerr
 		}
 		if len(strings.TrimSpace(string(eb))) > 0 {
 			if uerr := json.Unmarshal(eb, &priorEvicted); uerr != nil {
-				return errors.Join(fmt.Errorf("corrupt ratchet_evicted.json: %w", uerr), os.WriteFile(evictPath+".corrupt", eb, 0o644))
+				return nil, errors.Join(fmt.Errorf("corrupt ratchet_evicted.json: %w", uerr), os.WriteFile(evictPath+".corrupt", eb, 0o644))
 			}
 		}
 		evMap := make(map[string]rsi.RatchetItem, len(priorEvicted)+len(evicted))
@@ -414,17 +429,24 @@ func updateRatchetFiles(rsiDir string, ids []string, passed bool) error {
 			mergedEv = append(mergedEv, evMap[id])
 		}
 		if eb, err = json.MarshalIndent(mergedEv, "", "  "); err != nil {
-			return err
+			return nil, err
 		}
 		if err := replaceFile(evictPath, append(eb, '\n')); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	b, err = json.MarshalIndent(kept, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return replaceFile(poolPath, append(b, '\n'))
+	if err := replaceFile(poolPath, append(b, '\n')); err != nil {
+		return nil, err
+	}
+	out := make([]string, len(evicted))
+	for i, it := range evicted {
+		out[i] = it.ID
+	}
+	return out, nil
 }
 
 func isRetryableMeasurementSub(sub store.Submission) bool {

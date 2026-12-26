@@ -13,6 +13,9 @@ type BoardRenderOptions struct {
 	Color         bool
 	MaxDetail     int
 	MaxStepsShown int
+	RichColor     bool // terminal supports 256 colors (animation trails only)
+
+	fx *boardFrame // set by BoardMotion.Render; nil renders the static board
 }
 
 func normalizeRenderOpts(opts BoardRenderOptions) BoardRenderOptions {
@@ -36,6 +39,7 @@ type ansiPalette struct {
 	reset, bold, dim string
 	green, yellow    string
 	red, cyan, blue  string
+	fx               *boardFrame // animation context for the current frame; nil = static
 }
 
 func makePalette(color bool) ansiPalette {
@@ -67,6 +71,7 @@ var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 func RenderBoardTable(suite BoardSuite, opts BoardRenderOptions) string {
 	opts = normalizeRenderOpts(opts)
 	pal := makePalette(opts.Color)
+	pal.fx = opts.fx
 	var sb strings.Builder
 
 	sb.WriteString(renderHeaderLine(suite, pal))
@@ -84,7 +89,7 @@ func RenderBoardTable(suite BoardSuite, opts BoardRenderOptions) string {
 	sb.WriteByte('\n')
 
 	for _, c := range suite.Campaigns {
-		sb.WriteString(renderTableRow(c, nameW, noteW, pal))
+		sb.WriteString(pal.fx.row(renderTableRow(c, nameW, noteW, pal), c, pal))
 		sb.WriteByte('\n')
 	}
 	return sb.String()
@@ -111,6 +116,7 @@ func RenderBoardTUIWithDetail(suite BoardSuite, opts BoardRenderOptions, maxDeta
 
 func renderBoardTUICore(suite BoardSuite, opts BoardRenderOptions, maxDetail int) string {
 	pal := makePalette(opts.Color)
+	pal.fx = opts.fx
 	w := opts.Width
 	var sb strings.Builder
 
@@ -151,7 +157,7 @@ func renderBoardTUICore(suite BoardSuite, opts BoardRenderOptions, maxDetail int
 	sb.WriteString(boxSep(w, pal) + "\n")
 	for _, c := range suite.Campaigns {
 		row := renderTableRow(c, nameW, noteW, pal)
-		sb.WriteString(boxLine(row, w, pal) + "\n")
+		sb.WriteString(pal.fx.row(boxLine(row, w, pal), c, pal) + "\n")
 	}
 	sb.WriteString(boxBottom(w, pal) + "\n")
 
@@ -208,7 +214,7 @@ func renderHeaderLine(suite BoardSuite, pal ansiPalette) string {
 }
 
 func renderTableRow(c CampaignBoard, nameW, noteW int, pal ansiPalette) string {
-	badge := formatStatusBadge(c.Status, pal)
+	badge := pal.fx.badge(c, pal)
 	name := padRightVis(clipVis(c.CampaignID, nameW), nameW)
 	inLoop := padLeftVis(formatSpeedup(c.InLoopSpeedup), 7)
 	if c.InLoopSpeedup >= 1.05 {
@@ -235,7 +241,10 @@ func renderTableRow(c CampaignBoard, nameW, noteW int, pal ansiPalette) string {
 func renderInspectorBox(sb *strings.Builder, c CampaignBoard, w, maxSteps int, pal ansiPalette) {
 	innerW := w - 4
 	head := fmt.Sprintf(" Inspector · %s %s ", clipVis(c.CampaignID, max(16, w-30)), plainStatusTag(c.Status))
-	sb.WriteString(boxTop(head, w, pal) + "\n")
+	if b := pal.fx.banner(c); b != "" && visWidth(head+b) <= w-4 {
+		head += b
+	}
+	sb.WriteString(pal.fx.border(boxTop(head, w, pal), c, pal) + "\n")
 
 	// Row 1: Gauges (Quota, GPU, Wall, Util)
 	gLine := renderBudgetLine(c, pal)
@@ -260,19 +269,11 @@ func renderInspectorBox(sb *strings.Builder, c CampaignBoard, w, maxSteps int, p
 			sb.WriteString(boxLine(pal.wrap(pal.dim, fmt.Sprintf("... (%d earlier submissions omitted)", omit)), w, pal) + "\n")
 			steps = steps[omit:]
 		}
-		maxSpd := 2.0
-		for _, st := range c.Steps {
-			if st.Speedup > maxSpd {
-				maxSpd = st.Speedup
-			}
-			if st.RatchetSpeedup > maxSpd {
-				maxSpd = st.RatchetSpeedup
-			}
-		}
+		maxSpd := stepBarScale(c)
 		barW := clampInt(innerW-46, 10, 28)
 		for _, st := range steps {
 			line := renderStepBarLine(st, maxSpd, barW, innerW, pal)
-			sb.WriteString(boxLine(line, w, pal) + "\n")
+			sb.WriteString(pal.fx.stepRow(boxLine(line, w, pal), c, st, pal) + "\n")
 		}
 	}
 
@@ -409,7 +410,13 @@ func renderStepBarLine(st BoardStep, maxSpd float64, barW, innerW int, pal ansiP
 	if st.Speedup > 0 {
 		spdStr = fmt.Sprintf("%6.2fx", st.Speedup)
 	}
-	bar := renderSpeedupBar(st.Speedup, maxSpd, barW, st.Kind, pal)
+	bar := ""
+	if st.Kind == "pending" {
+		bar = pal.fx.pendingBar(barW, pal)
+	}
+	if bar == "" {
+		bar = renderSpeedupBar(st.barValue(), maxSpd, barW, st.Kind, st.barSpeedup > 0, pal)
+	}
 	gpu := fmt.Sprintf("%5.1fs", st.GPUSeconds)
 	sym, tagCol := stepTapeCharAndColor(st.Kind, pal)
 	tag := pal.wrap(tagCol, sym+" "+st.Tag)
@@ -417,31 +424,31 @@ func renderStepBarLine(st BoardStep, maxSpd float64, barW, innerW int, pal ansiP
 	return clipVis(line, innerW)
 }
 
-func renderSpeedupBar(spd, maxSpd float64, width int, kind string, pal ansiPalette) string {
+func renderSpeedupBar(spd, maxSpd float64, width int, kind string, moving bool, pal ansiPalette) string {
 	if width <= 0 {
 		return ""
 	}
-	filled := 0
+	filled, tip := 0, ""
 	if spd > 0 && maxSpd > 0.5 {
 		// Log scale centered from 0.75x to maxSpd so 1.0x -> 26x and 1.0x -> 1.5x both read clearly.
 		lo := math.Log(0.75)
 		hi := math.Log(max(maxSpd, 1.25))
 		cur := math.Log(max(spd, 0.75))
 		ratio := clampFloat((cur-lo)/(hi-lo), 0, 1)
-		filled = int(math.Round(ratio * float64(width)))
-		if filled == 0 && spd > 0 {
+		filled, tip = pal.fx.barCells(ratio, width, moving)
+		if filled == 0 && tip == "" {
 			filled = 1
 		}
 	}
-	fillStr := strings.Repeat("█", filled)
-	emptyStr := pal.wrap(pal.dim, strings.Repeat("░", width-filled))
+	fillStr := strings.Repeat("█", filled) + tip
+	emptyStr := pal.wrap(pal.dim, strings.Repeat("░", max(0, width-visWidth(fillStr))))
 	switch kind {
 	case "champ", "confirm_ok":
 		fillStr = pal.wrap(pal.bold+pal.green, fillStr)
 	case "gain", "quick_ok":
 		fillStr = pal.wrap(pal.green, fillStr)
 	case "fail", "t0", "confirm_fail":
-		if filled == 0 {
+		if fillStr == "" {
 			return pal.wrap(pal.red, "▏") + pal.wrap(pal.dim, strings.Repeat("░", max(0, width-1)))
 		}
 		fillStr = pal.wrap(pal.red, fillStr)

@@ -24,6 +24,7 @@ type BoardSuite struct {
 	Generated string          `json:"generated_at"`
 	Rollup    BoardRollup     `json:"rollup"`
 	Campaigns []CampaignBoard `json:"campaigns"`
+	RSI       *RSIBoard       `json:"rsi,omitempty"` // set by top --rsi; replaces the campaign panels
 }
 
 // BoardRollup summarizes portfolio health, cross-operator geomeans, and total GPU spend.
@@ -66,6 +67,9 @@ type BoardStep struct {
 	RatchetSpeedup float64 `json:"ratchet_speedup"`
 	GPUSeconds     float64 `json:"gpu_seconds"`
 	Tag            string  `json:"tag"`
+
+	at         string  // finish time
+	barSpeedup float64 // eased bar length while animating; 0 = draw Speedup
 }
 
 // BoardCaseBar represents one evaluated shape's speedup in the champion score measurement.
@@ -109,6 +113,8 @@ type CampaignBoard struct {
 	OpenFrictions    int              `json:"open_frictions,omitempty"`
 	Note             string           `json:"note,omitempty"`
 	Alerts           []string         `json:"alerts,omitempty"`
+
+	barScale float64 // eased step-bar maximum while animating; 0 = derive from Steps
 }
 
 type rawBoardExtra struct {

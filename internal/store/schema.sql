@@ -1,4 +1,4 @@
--- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 12).
+-- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 13).
 
 CREATE TABLE IF NOT EXISTS campaigns (
     id TEXT PRIMARY KEY,
@@ -371,3 +371,70 @@ CREATE TABLE IF NOT EXISTS campaign_workspace_events (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_campaign_ws_events ON campaign_workspace_events(campaign_id, id DESC);
+
+-- SCHEMA_VERSION = 13 additions: append-only history of every RSI layer. The state tables above overwrite counters
+-- in place, so triggers record each change in the same transaction, whichever code path made it.
+CREATE TABLE IF NOT EXISTS rsi_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    layer TEXT NOT NULL CHECK (layer IN ('experience', 'failure', 'harness', 'gate')),
+    kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    delta REAL NOT NULL DEFAULT 0.0,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS rsi_playbook_insert AFTER INSERT ON playbook_bullets BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    VALUES ('experience', 'add', NEW.id, NEW.scope, NEW.active, NEW.section, NEW.updated_at);
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'helpful', NEW.id, NEW.scope, NEW.helpful_count, NEW.section, NEW.updated_at WHERE NEW.helpful_count <> 0;
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'harmful', NEW.id, NEW.scope, NEW.harmful_count, NEW.section, NEW.updated_at WHERE NEW.harmful_count <> 0;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rsi_playbook_update AFTER UPDATE ON playbook_bullets BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'helpful', NEW.id, NEW.scope, NEW.helpful_count - OLD.helpful_count, NEW.section, NEW.updated_at
+    WHERE NEW.helpful_count <> OLD.helpful_count;
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'harmful', NEW.id, NEW.scope, NEW.harmful_count - OLD.harmful_count, NEW.section, NEW.updated_at
+    WHERE NEW.harmful_count <> OLD.harmful_count;
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', CASE WHEN NEW.active = 1 THEN 'revive' ELSE 'retire' END, NEW.id, NEW.scope,
+           NEW.active - OLD.active, NEW.section, NEW.updated_at
+    WHERE NEW.active <> OLD.active;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rsi_playbook_delete AFTER DELETE ON playbook_bullets BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    VALUES ('experience', 'remove', OLD.id, OLD.scope, -OLD.active, OLD.section, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'helpful', OLD.id, OLD.scope, -OLD.helpful_count, OLD.section, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE OLD.helpful_count <> 0;
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'experience', 'harmful', OLD.id, OLD.scope, -OLD.harmful_count, OLD.section, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE OLD.harmful_count <> 0;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rsi_cluster_insert AFTER INSERT ON datarsi_failure_clusters BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    VALUES ('failure', 'grow', NEW.cluster_id, NEW.campaign_id, NEW.count, NEW.fail_class, NEW.updated_at);
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'failure', 'escalate', NEW.cluster_id, NEW.campaign_id, 1, NEW.fail_class, NEW.updated_at WHERE NEW.escalated = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rsi_cluster_update AFTER UPDATE ON datarsi_failure_clusters BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'failure', 'grow', NEW.cluster_id, NEW.campaign_id, NEW.count - OLD.count, NEW.fail_class, NEW.updated_at
+    WHERE NEW.count <> OLD.count;
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    SELECT 'failure', 'escalate', NEW.cluster_id, NEW.campaign_id, NEW.escalated - OLD.escalated, NEW.fail_class, NEW.updated_at
+    WHERE NEW.escalated <> OLD.escalated;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rsi_harness_insert AFTER INSERT ON harness_versions BEGIN
+    INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
+    VALUES ('harness', CASE WHEN NEW.adopted = 1 THEN 'adopt' ELSE 'reject' END, NEW.id, '', NEW.adopted, NEW.notes, NEW.created_at);
+END;

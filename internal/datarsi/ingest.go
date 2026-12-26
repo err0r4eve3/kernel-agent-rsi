@@ -419,7 +419,9 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		}
 		_ = dbRows.Close()
 	}
+	hasNew := false
 	for i := range out {
+		hasNew = hasNew || !knownID[out[i].EpisodeID]
 		knownID[out[i].EpisodeID] = true
 	}
 	explicitSOL := make([]bool, len(out))
@@ -592,6 +594,15 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 				t.TraceExcerpt, t.Summary, t.CreatedAt,
 			)
 			if err != nil {
+				return err
+			}
+		}
+		// New attempts without a new failure change no cluster row, yet they are the evidence that failures stopped
+		// growing. Ingesting the same attempts again is no evidence.
+		if hasNew {
+			if err := store.InsertRSIEvent(ctx, conn, store.RSIEvent{
+				Layer: store.RSILayerFailure, Kind: "scan", Scope: opts.CampaignID, CreatedAt: now,
+			}); err != nil {
 				return err
 			}
 		}

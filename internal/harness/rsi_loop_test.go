@@ -160,6 +160,17 @@ func TestHarnessRSIOutsideHomeParetoAndRollback(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "substring self-grading has been removed") {
 		t.Fatalf("expected fail-closed error when no real evaluator provided, got err=%v", err)
 	}
+	// A verdict must survive a ledger that cannot record it.
+	if _, err := db.Raw().Exec(`ALTER TABLE rsi_events RENAME TO rsi_events_off`); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{VersionID: "hv-triv2", CampaignID: "c-hrsi", BaseTree: base, RequireNoHarnessFail: true,
+		Tasks: []HarnessEvalTask{{ID: "trivial", ForbiddenTokens: []string{"never_here"}}}}); err != nil || rec.Approved {
+		t.Fatalf("lost history write changed the verdict: %+v err=%v", rec, err)
+	}
+	if _, err := db.Raw().Exec(`ALTER TABLE rsi_events_off RENAME TO rsi_events`); err != nil {
+		t.Fatal(err)
+	}
 
 	// Real gate via EvaluateArmMetrics: grader leak candidate rejected, valid reflective domain candidate wins & promotes.
 	evalDomain := func(_ context.Context, label, armDir string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {

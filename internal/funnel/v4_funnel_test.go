@@ -58,6 +58,7 @@ esac
 }
 
 func TestV4FunnelT1MultiBatchAndRegressionPrune(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctrl := filepath.Join(dir, "control.c")
 	cand := filepath.Join(dir, "candidate.c")
@@ -77,6 +78,7 @@ func TestV4FunnelT1MultiBatchAndRegressionPrune(t *testing.T) {
 	// Candidate is ~9.1% slower (110us vs 100us) -> pruned at T1 when threshold is -2.0%.
 	ar := writeMockMultiAdapter(t, dir, 100.0, 110.0)
 	rep, err := RunScreen(ScreenConfig{
+		DeviceIndex:             nextFunnelDevice(),
 		ControlPath:             ctrl,
 		CandidatePath:           cand,
 		Cases:                   []int{1, 2, 3, 4},

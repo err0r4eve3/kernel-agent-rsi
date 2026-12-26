@@ -9,6 +9,7 @@ import (
 )
 
 func TestStatefulIntegrityFailClosedInT1AndT2(t *testing.T) {
+	t.Parallel()
 	f := false
 	tr := true
 	resBad := adapter.MeasureResult{
@@ -89,6 +90,7 @@ func TestStatefulIntegrityFailClosedInT1AndT2(t *testing.T) {
 }
 
 func TestOutputContractFailClosedInT1AndEpisodeVerdict(t *testing.T) {
+	t.Parallel()
 	f := false
 	for _, tc := range []struct {
 		name  string

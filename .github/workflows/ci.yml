@@ -19,7 +19,7 @@ jobs:
   # Fails open: if the PR file list cannot be read, all jobs run.
   changes:
     name: changes
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
@@ -81,7 +81,7 @@ jobs:
   lint-and-py:
     name: lint-and-py
     needs: changes
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -174,7 +174,7 @@ jobs:
     name: rust
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -204,7 +204,7 @@ jobs:
     name: go-cmd-zero-cgo
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -265,7 +265,7 @@ jobs:
     name: go-race (${{ matrix.shard }})
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -343,7 +343,7 @@ jobs:
     name: verify
     if: ${{ always() }}
     needs: [changes, lint-and-py, rust, go-cmd-zero-cgo, go-race]
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
       - name: Require every job to pass or skip cleanly

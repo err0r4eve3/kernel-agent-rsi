@@ -2167,12 +2167,16 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		}
 	}
 	shouldCapture := explicit
-	if !shouldCapture && o.DB != nil {
+	isStagnationPivot := false
+	if o.DB != nil {
 		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
 			tb := computeTrailingBarren(allSubs)
 			pivot := max(2, s.activeHintPolicy().StagnationPivotTurns)
 			if tb >= pivot && tb%pivot == 0 {
-				shouldCapture = true
+				isStagnationPivot = true
+				if !shouldCapture {
+					shouldCapture = true
+				}
 			}
 		}
 	}
@@ -2201,9 +2205,18 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		}
 	}
 	r.activeSubID = sub.ID
-	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, backendOverride)
+	reqBackend := strings.TrimSpace(backendOverride)
+	if reqBackend == "" {
+		reqBackend = strings.TrimSpace(r.cfg.ProfilerBackend)
+	}
+	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
+	effBackend, gateNote := gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
+	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, effBackend)
 	if strings.TrimSpace(prof) == "" {
 		return
+	}
+	if gateNote != "" {
+		prof += "\n" + gateNote
 	}
 	formatted := prof
 	if usedBackend != "" && usedBackend != "none" {

@@ -1778,6 +1778,32 @@ def main(argv=None):
         sid, init_kw, inputs_a, _ = build_inputs(prob, args.case, args.seed)
         mod = load_candidate_mod(args.source)
         fn = make_runner(mod, init_kw)
+        vendor_active = os.environ.get("KARSI_VENDOR_PROFILER_ACTIVE") == "1"
+        cuda_range = os.environ.get("KARSI_CUDA_PROFILER_RANGE") == "1"
+        if vendor_active:
+            with torch.no_grad():
+                as_tuple(fn(**inputs_a))
+                _SYNC()
+                if cuda_range and torch.cuda.is_available():
+                    cudart = torch.cuda.cudart()
+                    cudart.cudaProfilerStart()
+                    try:
+                        as_tuple(fn(**inputs_a))
+                        _SYNC()
+                    finally:
+                        cudart.cudaProfilerStop()
+                else:
+                    as_tuple(fn(**inputs_a))
+                    _SYNC()
+            meta = extract_triton_compile_metadata(mod)
+            parts = [f"case {args.case} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: vendor_capture=single_clean_call"]
+            if meta:
+                parts.append(f"compile_meta: n_regs={meta.get('n_regs', '-')} n_spills={meta.get('n_spills', 0)} shared_bytes={meta.get('shared_bytes', 0)}")
+            root = os.environ.get("TRITON_CACHE_DIR", "")
+            if args.cache_dir:
+                export_lowered_ir_artifacts([root], args.cache_dir)
+            print("; ".join(parts))
+            return
         with torch.no_grad():
             as_tuple(fn(**inputs_a))
             _SYNC()

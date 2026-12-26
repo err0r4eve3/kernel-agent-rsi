@@ -1388,6 +1388,24 @@ def bytes_moved(defn, wl, inputs, outs):
 
 def profile_case(defn, case, wl, fn, inputs):
     """Warm median and achieved bandwidth of one case, as one line of text."""
+    vendor_active = os.environ.get("KARSI_VENDOR_PROFILER_ACTIVE") == "1"
+    cuda_range = os.environ.get("KARSI_CUDA_PROFILER_RANGE") == "1"
+    if vendor_active:
+        with torch.no_grad():
+            as_tuple(fn(**inputs), defn)
+            _SYNC()
+            if cuda_range and hasattr(torch, "cuda") and torch.cuda.is_available():
+                cudart = torch.cuda.cudart()
+                cudart.cudaProfilerStart()
+                try:
+                    as_tuple(fn(**inputs), defn)
+                    _SYNC()
+                finally:
+                    cudart.cudaProfilerStop()
+            else:
+                as_tuple(fn(**inputs), defn)
+                _SYNC()
+        return f"case {case} axes={wl.get('axes')}: vendor_capture=single_clean_call"
     with torch.no_grad():
         outs = as_tuple(fn(**inputs), defn)
         _SYNC()

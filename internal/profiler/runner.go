@@ -18,6 +18,42 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// DefaultLiveProfileTimeout bounds live vendor profiler captures so hung RPC/PMU subprocesses
+// (e.g., mcTracer inside isolated containers) cannot stall a campaign.
+const DefaultLiveProfileTimeout = 45 * time.Second
+
+func formatCmdFailure(prefix string, err error, stdout, stderr []byte) error {
+	errStr := strings.TrimSpace(string(stderr))
+	outStr := strings.TrimSpace(string(stdout))
+	if len(errStr) > 600 {
+		errStr = errStr[:600] + "..."
+	}
+	if len(outStr) > 600 {
+		outStr = outStr[:600] + "..."
+	}
+	return fmt.Errorf("%s: %w (stderr=%s, stdout=%s)", prefix, err, errStr, outStr)
+}
+
+func withEnvKV(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, prefix+val)
+}
+
+func commandSupportsCUDAProfilerRange(cmd []string) bool {
+	for _, a := range cmd {
+		if strings.Contains(a, "karsi_official_adapter.py") || strings.Contains(a, "fi_harness.py") {
+			return true
+		}
+	}
+	return false
+}
+
 func (cfg RunConfig) runIsolated(ctx context.Context, dir string, argv []string) (stdout, stderr []byte, err error) {
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: argv, Dir: dir, Env: cfg.Env})
 	return res.Stdout, res.Stderr, err
@@ -64,7 +100,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	}
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
 	if timeout <= 0 {
-		timeout = 180 * time.Second
+		timeout = DefaultLiveProfileTimeout
 	}
 	outDir, err := os.MkdirTemp("", "karsi-prof-*")
 	if err != nil {
@@ -79,28 +115,65 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
+	cfg.Env = withEnvKV(cfg.Env, "KARSI_VENDOR_PROFILER_ACTIVE", "1")
+	autoRange := (cfg.Backend == BackendNCU || cfg.Backend == BackendNSys) && !cfg.CaptureRange && commandSupportsCUDAProfilerRange(cfg.Command)
+	if autoRange {
+		cfg.CaptureRange = true
+	}
+
 	switch cfg.Backend {
 	case BackendNCU:
-		argv := BuildNCUCommand(cfg)
-		stdout, stderr, err := cfg.runIsolated(ctx, "", argv)
-		if err != nil {
-			return RawProfile{}, fmt.Errorf("ncu failed: %w (stderr=%s)", err, string(stderr))
+		runNCU := func(useRange bool) (RawProfile, error) {
+			rc := cfg
+			rc.CaptureRange = useRange
+			if useRange {
+				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "1")
+			} else {
+				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "0")
+			}
+			argv := BuildNCUCommand(rc)
+			stdout, stderr, err := rc.runIsolated(ctx, "", argv)
+			if err != nil {
+				return RawProfile{}, formatCmdFailure("ncu failed", err, stdout, stderr)
+			}
+			return ParseNCUCSV(stdout)
 		}
-		return ParseNCUCSV(stdout)
+		prof, nerr := runNCU(cfg.CaptureRange)
+		if autoRange && (nerr != nil || len(prof.Kernels) == 0) {
+			return runNCU(false)
+		}
+		return prof, nerr
 
 	case BackendNSys:
-		prefix := filepath.Join(outDir, "capture")
-		profArgv := BuildNSysProfileCommand(cfg, prefix)
-		if _, stderr, err := cfg.runIsolated(ctx, "", profArgv); err != nil {
-			return RawProfile{}, fmt.Errorf("nsys profile failed: %w (stderr=%s)", err, string(stderr))
+		runNSys := func(useRange bool) (RawProfile, error) {
+			rc := cfg
+			rc.CaptureRange = useRange
+			if useRange {
+				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "1")
+			} else {
+				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "0")
+			}
+			prefix := filepath.Join(outDir, "capture")
+			if !useRange {
+				prefix = filepath.Join(outDir, "capture_full")
+			}
+			profArgv := BuildNSysProfileCommand(rc, prefix)
+			if stdout, stderr, err := rc.runIsolated(ctx, "", profArgv); err != nil {
+				return RawProfile{}, formatCmdFailure("nsys profile failed", err, stdout, stderr)
+			}
+			repPath := prefix + ".nsys-rep"
+			statsArgv := BuildNSysStatsCommand(rc, repPath)
+			stdout, stderr, err := rc.runIsolated(ctx, "", statsArgv)
+			if err != nil {
+				return RawProfile{}, formatCmdFailure("nsys stats failed", err, stdout, stderr)
+			}
+			return ParseNSysCSV(stdout)
 		}
-		repPath := prefix + ".nsys-rep"
-		statsArgv := BuildNSysStatsCommand(cfg, repPath)
-		stdout, stderr, err := cfg.runIsolated(ctx, "", statsArgv)
-		if err != nil {
-			return RawProfile{}, fmt.Errorf("nsys stats failed: %w (stderr=%s)", err, string(stderr))
+		prof, serr := runNSys(cfg.CaptureRange)
+		if autoRange && (serr != nil || len(prof.Kernels) == 0) {
+			return runNSys(false)
 		}
-		return ParseNSysCSV(stdout)
+		return prof, serr
 
 	case BackendMcProfiler:
 		argv := BuildMcProfilerCommand(cfg, outDir)
@@ -115,7 +188,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		}
 		stdout, stderr, err := cfg.runIsolated(ctx, workDir, argv)
 		if err != nil {
-			return RawProfile{}, fmt.Errorf("mcprofiler failed: %w (stderr=%s)", err, string(stderr))
+			return RawProfile{}, formatCmdFailure("mcprofiler failed", err, stdout, stderr)
 		}
 		if prof, perr := ParseMcProfilerPath(outDir); perr == nil {
 			return prof, nil
@@ -127,8 +200,8 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 
 	case BackendMcTracer:
 		argv := BuildMcTracerCommand(cfg, outDir)
-		if _, stderr, err := cfg.runIsolated(ctx, cfg.WorkDir, argv); err != nil {
-			return RawProfile{}, fmt.Errorf("mctracer failed: %w (stderr=%s)", err, string(stderr))
+		if stdout, stderr, err := cfg.runIsolated(ctx, cfg.WorkDir, argv); err != nil {
+			return RawProfile{}, formatCmdFailure("mctracer failed", err, stdout, stderr)
 		}
 		return ParseMcProfilerPath(outDir)
 
@@ -141,8 +214,8 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 			}
 		}
 		argv := BuildRocprofV3Command(cfg, outDir)
-		if _, stderr, err := cfg.runIsolated(ctx, "", argv); err != nil {
-			return RawProfile{}, fmt.Errorf("rocprofv3 failed: %w (stderr=%s)", err, string(stderr))
+		if stdout, stderr, err := cfg.runIsolated(ctx, "", argv); err != nil {
+			return RawProfile{}, formatCmdFailure("rocprofv3 failed", err, stdout, stderr)
 		}
 		matches, _ := filepath.Glob(filepath.Join(outDir, "*kernel_stats.csv"))
 		if len(matches) == 0 {

@@ -11,15 +11,39 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// BuildNCUCommand constructs a canonical `ncu --csv --page raw --units base` invocation.
+// DefaultNCUMetrics is the curated 1-2 pass metric set covering duration, 3-limit occupancy,
+// DRAM/SM roofline utilization, L2 hit rate, and top warp issue stall reasons.
+const DefaultNCUMetrics = "gpu__time_duration.sum,launch__registers_per_thread,launch__shared_mem_per_block,dram__bytes.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram__throughput.avg.pct_of_peak_sustained_elapsed,lts__t_sector_hit_rate.pct,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_barrier_per_warp_active.pct,smsp__warp_issue_stalled_math_pipe_throttle_per_warp_active.pct,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct,smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct"
+
+// BuildNCUCommand constructs a canonical `ncu --csv --page raw` invocation compatible with
+// Nsight Compute 2025.x (omits deprecated `--units base`).
 func BuildNCUCommand(cfg RunConfig) []string {
 	bin := cfg.ProfilerBin
 	if bin == "" {
 		bin = "ncu"
 	}
-	args := []string{bin, "--csv", "--page", "raw", "--units", "base"}
-	if cfg.Metrics != "" {
-		args = append(args, "--metrics", cfg.Metrics)
+	isReport := len(cfg.Command) == 1 && strings.HasSuffix(cfg.Command[0], ".ncu-rep")
+	args := []string{bin, "--csv", "--page", "raw"}
+	if isReport {
+		if cfg.Metrics != "" && cfg.Metrics != "default" && cfg.Metrics != "all" {
+			args = append(args, "--metrics", cfg.Metrics)
+		}
+		if cfg.KernelName != "" {
+			args = append(args, "--kernel-name", cfg.KernelName)
+		}
+		args = append(args, "-i", cfg.Command[0])
+		return args
+	}
+	args = append(args, "--target-processes", "all")
+	if cfg.CaptureRange {
+		args = append(args, "--profile-from-start", "off")
+	}
+	switch m := strings.TrimSpace(cfg.Metrics); m {
+	case "":
+		args = append(args, "--metrics", DefaultNCUMetrics)
+	case "default", "all":
+	default:
+		args = append(args, "--metrics", m)
 	}
 	if cfg.KernelName != "" {
 		args = append(args, "--kernel-name", cfg.KernelName)
@@ -27,13 +51,11 @@ func BuildNCUCommand(cfg RunConfig) []string {
 	if cfg.LaunchSkip > 0 {
 		args = append(args, "--launch-skip", strconv.Itoa(cfg.LaunchSkip))
 	}
-	if cfg.LaunchCount > 0 {
-		args = append(args, "--launch-count", strconv.Itoa(cfg.LaunchCount))
+	launchCount := cfg.LaunchCount
+	if launchCount <= 0 {
+		launchCount = 8
 	}
-	if len(cfg.Command) == 1 && strings.HasSuffix(cfg.Command[0], ".ncu-rep") {
-		args = append(args, "-i", cfg.Command[0])
-		return args
-	}
+	args = append(args, "--launch-count", strconv.Itoa(launchCount))
 	args = append(args, "--")
 	args = append(args, cfg.Command...)
 	return args
@@ -45,10 +67,20 @@ func ParseNCUCSV(raw []byte) (RawProfile, error) {
 	prof := RawProfile{Backend: BackendNCU, RawBytes: raw}
 	lines := strings.Split(string(raw), "\n")
 	var csvLines []string
+	started := false
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
 		if t == "" || strings.HasPrefix(t, "==PROF==") || strings.HasPrefix(t, "==WARNING==") || strings.HasPrefix(t, "==ERROR==") || strings.HasPrefix(t, "==DISCONNECTED==") {
 			continue
+		}
+		if !started {
+			// Skip child-process stdout lines emitted before the NCU CSV header.
+			tl := strings.ToLower(t)
+			if strings.Contains(t, ",") && (strings.Contains(tl, "kernel name") || strings.Contains(tl, "metric name")) {
+				started = true
+			} else {
+				continue
+			}
 		}
 		csvLines = append(csvLines, line)
 	}
@@ -86,10 +118,11 @@ func ParseNCUCSV(raw []byte) (RawProfile, error) {
 }
 
 type sharedMemTracker struct {
-	hasTotal bool
-	total    uint64
-	static   uint64
-	dynamic  uint64
+	hasTotal      bool
+	total         uint64
+	totalFallback bool
+	static        uint64
+	dynamic       uint64
 }
 
 func (s *sharedMemTracker) apply(k *verify.ProfileKernelInput) {
@@ -102,6 +135,9 @@ func (s *sharedMemTracker) apply(k *verify.ProfileKernelInput) {
 
 func applyNCUMetric(k *verify.ProfileKernelInput, smt *sharedMemTracker, name, unit, valStr string) {
 	nl := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(nl, "device__attribute_") {
+		return
+	}
 	if nl == "kernel name" {
 		if k.Name == "" {
 			k.Name = strings.TrimSpace(valStr)
@@ -132,40 +168,74 @@ func applyNCUMetric(k *verify.ProfileKernelInput, smt *sharedMemTracker, name, u
 
 	switch {
 	case (strings.Contains(nl, "gpu__time_duration") || nl == "duration") && !strings.Contains(nl, ".per_second"):
+		if strings.Contains(nl, ".min") || strings.Contains(nl, ".max") {
+			return
+		}
+		if strings.Contains(nl, ".avg") && k.DeviceTimeUs != nil {
+			return
+		}
 		if us, ok := convertToMicros(v, unit); ok {
 			k.DeviceTimeUs = floatPtr(us)
 		} else if unit == "" {
 			k.DeviceTimeUs = floatPtr(v)
 		}
 	case strings.Contains(nl, "registers_per_thread") || strings.Contains(nl, "registers per thread"):
+		if strings.Contains(nl, "max_registers") {
+			return
+		}
+		if strings.Contains(nl, "_allocated") && k.RegistersPerThread != nil {
+			return
+		}
 		if v > 0 {
 			k.RegistersPerThread = uintPtr(uint64(v + 0.5))
 		}
 	case strings.Contains(nl, "shared_mem_per_block") || strings.Contains(nl, "shared memory per block"):
+		if strings.Contains(nl, "_driver") || strings.Contains(nl, "_config_size") {
+			return
+		}
 		bval := v
 		if bb, ok := convertToBytes(v, unit); ok {
 			bval = bb
 		}
 		if bval >= 0 {
 			u := uint64(bval + 0.5)
-			if strings.Contains(nl, "static shared") {
+			if strings.Contains(nl, "static shared") || strings.HasSuffix(nl, "_static") {
 				smt.static = u
-			} else if strings.Contains(nl, "dynamic shared") {
+			} else if strings.Contains(nl, "dynamic shared") || strings.HasSuffix(nl, "_dynamic") {
 				smt.dynamic = u
-			} else {
+			} else if strings.Contains(nl, "_allocated") {
+				if !smt.hasTotal {
+					smt.hasTotal = true
+					smt.totalFallback = true
+					smt.total = u
+				}
+			} else if !smt.hasTotal || smt.totalFallback {
 				smt.hasTotal = true
+				smt.totalFallback = false
 				smt.total = u
 			}
 		}
 	case strings.Contains(nl, "dram__bytes") && !strings.Contains(nl, ".per_second"):
+		if strings.Contains(nl, ".min") || strings.Contains(nl, ".max") {
+			return
+		}
+		if strings.Contains(nl, ".avg") && k.DRAMBytes != nil {
+			return
+		}
 		if bb, ok := convertToBytes(v, unit); ok {
 			k.DRAMBytes = floatPtr(bb)
 		} else {
 			k.DRAMBytes = floatPtr(v)
 		}
 	case strings.Contains(nl, "sm__throughput") || strings.Contains(nl, "compute (sm) throughput"):
+		if strings.Contains(nl, ".min") || strings.Contains(nl, ".max") || strings.Contains(nl, ".sum") {
+			return
+		}
 		k.ComputePct = floatPtr(v)
 	case strings.Contains(nl, "dram__throughput") || strings.Contains(nl, "memory throughput"):
+		if strings.Contains(nl, ".min") || strings.Contains(nl, ".max") || strings.Contains(nl, ".sum") {
+			return
+		}
 		k.MemoryPct = floatPtr(v)
 	case strings.Contains(nl, "lts__t_sector_hit_rate") || strings.Contains(nl, "l2 cache hit rate"):
 		k.L2HitPct = floatPtr(v)
@@ -228,8 +298,8 @@ func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfi
 		for i, cell := range rows[1] {
 			cl := strings.ToLower(strings.TrimSpace(cell))
 			switch cl {
-			case "nsecond", "usecond", "msecond", "second",
-				"byte", "bytes", "kbyte", "mbyte", "gbyte",
+			case "ns", "us", "ms", "s", "nsecond", "usecond", "msecond", "second",
+				"byte", "bytes", "byte/block", "bytes/block", "kbyte", "mbyte", "gbyte",
 				"gbyte/second", "tbyte/second", "cycle/nsecond",
 				"%", "register/thread", "register", "cycle",
 				"inst", "sector", "request", "block", "thread", "warp",

@@ -25,6 +25,7 @@ func writeOracleJSON(t *testing.T, dir, name string, doc map[string]any) string 
 }
 
 func TestAuditOracleSampleHardenedChecks(t *testing.T) {
+	t.Parallel()
 	v, err := verify.NewClient("")
 	if err != nil {
 		t.Fatalf("verify.NewClient: %v", err)
@@ -128,6 +129,7 @@ func TestAuditOracleSampleHardenedChecks(t *testing.T) {
 }
 
 func TestAuditOracleSampleSignedUlpBias(t *testing.T) {
+	t.Parallel()
 	v, err := verify.NewClient("")
 	if err != nil {
 		t.Fatalf("verify.NewClient: %v", err)
@@ -222,6 +224,7 @@ func TestAuditOracleSampleSignedUlpBias(t *testing.T) {
 }
 
 func TestAuditOracleSampleLowRmsLegalJitter(t *testing.T) {
+	t.Parallel()
 	v, err := verify.NewClient("")
 	if err != nil {
 		t.Fatalf("verify.NewClient: %v", err)
@@ -275,6 +278,7 @@ func TestAuditOracleSampleLowRmsLegalJitter(t *testing.T) {
 }
 
 func TestAuditOracleSampleMantissaTruncationAndBucketConservation(t *testing.T) {
+	t.Parallel()
 	v, err := verify.NewClient("")
 	if err != nil {
 		t.Fatalf("verify.NewClient: %v", err)
@@ -445,6 +449,7 @@ func TestAuditOracleSampleMantissaTruncationAndBucketConservation(t *testing.T) 
 }
 
 func TestAuditOracleSampleSignedInfinityMaskParity(t *testing.T) {
+	t.Parallel()
 	v := newVerifier(t)
 	tmp := t.TempDir()
 	expected := make([]float64, 64)
@@ -491,6 +496,7 @@ func TestAuditOracleSampleSignedInfinityMaskParity(t *testing.T) {
 }
 
 func TestAuditOracleSampleFP8MidpointULPvsDialectBias(t *testing.T) {
+	t.Parallel()
 	v := newVerifier(t)
 	tmp := t.TempDir()
 

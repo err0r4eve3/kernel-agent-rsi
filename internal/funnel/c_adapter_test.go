@@ -15,6 +15,7 @@ import (
 // Runs the shipped examples/c_cpu_adapter/adapter-spec.json unchanged (review finding: the
 // example spec never produced {ref_out}, while CI used a different inline spec).
 func TestCCPUAdapterEndToEndWithRealCompiler(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("host C compiler (cc) not available")
 	}
@@ -53,7 +54,9 @@ func TestCCPUAdapterEndToEndWithRealCompiler(t *testing.T) {
 	}
 
 	// 1. Broken kernel fails T1 correctness with the harness diagnostic.
+	dev := nextFunnelDevice()
 	br, err := RunScreen(ScreenConfig{
+		DeviceIndex:   dev,
 		ControlPath:   ctrlSrc,
 		CandidatePath: brokenSrc,
 		Cases:         []int{1},

@@ -62,6 +62,7 @@ esac
 }
 
 func TestT2TopUpIsJudgedLikeTheFirstRound(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -87,6 +88,7 @@ func TestT2TopUpIsJudgedLikeTheFirstRound(t *testing.T) {
 					Adapter: topUpAdapter(t, dir, multi, tc.fault), Verifier: vc,
 					CacheFile: filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
 					SkipT0: true, PairedProcs: 4, FlushBytes: 1024, AdaptiveT2: true,
+					DeviceIndex: nextFunnelDevice(),
 				})
 				if err != nil {
 					t.Fatal(err)

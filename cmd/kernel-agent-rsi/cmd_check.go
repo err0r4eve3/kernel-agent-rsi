@@ -106,10 +106,10 @@ func cmdLint(args []string) error {
 		}
 		sort.Strings(files)
 		type fileEntry struct {
-			File         string           `json:"file"`
-			Passed       bool             `json:"passed"`
-			ErrorCount   int              `json:"error_count"`
-			WarningCount int              `json:"warning_count"`
+			File         string            `json:"file"`
+			Passed       bool              `json:"passed"`
+			ErrorCount   int               `json:"error_count"`
+			WarningCount int               `json:"warning_count"`
 			Report       verify.LintReport `json:"report"`
 		}
 		summary := struct {

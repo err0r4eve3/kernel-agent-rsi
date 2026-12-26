@@ -3,6 +3,7 @@ package datarsi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -43,17 +44,17 @@ type TrajectorySuiteSummary struct {
 
 // CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.
 type CampaignTrajectoryAudit struct {
-	DBPath      string                  `json:"db_path,omitempty"`
-	CampaignID  string                  `json:"campaign_id"`
-	State       string                  `json:"state"`
-	T0Signals   []T0RuleSignal          `json:"t0_signals,omitempty"`
-	GateGaps    []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
-	Funnel      FunnelEfficiencyStats   `json:"funnel_efficiency"`
-	Shapes      ShapeTrajectoryAnalysis `json:"shape_analysis"`
-	Confirm     ConfirmDiagnostic       `json:"confirm_diagnostics"`
-	Ancestry    AncestryReuseStats      `json:"ancestry_reuse"`
-	Process     ProcessAttributionStats `json:"process_attribution"`
-	Tokens      *SessionTokenLedger     `json:"session_tokens,omitempty"`
+	DBPath           string                  `json:"db_path,omitempty"`
+	CampaignID       string                  `json:"campaign_id"`
+	State            string                  `json:"state"`
+	T0Signals        []T0RuleSignal          `json:"t0_signals,omitempty"`
+	GateGaps         []QuickScoreGateGap     `json:"quick_to_score_gate_gaps,omitempty"`
+	Funnel           FunnelEfficiencyStats   `json:"funnel_efficiency"`
+	Shapes           ShapeTrajectoryAnalysis `json:"shape_analysis"`
+	Confirm          ConfirmDiagnostic       `json:"confirm_diagnostics"`
+	Ancestry         AncestryReuseStats      `json:"ancestry_reuse"`
+	Process          ProcessAttributionStats `json:"process_attribution"`
+	Tokens           *SessionTokenLedger     `json:"session_tokens,omitempty"`
 	Actions          []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
 	BudgetCurve      []BudgetPoint           `json:"budget_curve,omitempty"`
 	RetroActionCount int                     `json:"retro_action_count,omitempty"`
@@ -284,7 +285,11 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	retroActionCount := 0
 	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
 		tokens = computeSessionTokenLedger(campDir, validSubs)
-		if rs, rerr := ReadRetroState(campDir); rerr == nil && rs != nil {
+		if rs, rerr := ReadRetroState(campDir); rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				retroActionCount = -1
+			}
+		} else if rs != nil {
 			retroActionCount = len(rs.LayeredActions)
 		}
 	}
@@ -296,17 +301,17 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 	funnel.LateThirdGainSharePct = roundAudit(computeLateThirdGainPct(curve))
 	actions := synthesizeFrameworkActions(cid, subs, t0, gaps, funnel, shapes, confirm)
 	return CampaignTrajectoryAudit{
-		DBPath:      dbLabel,
-		CampaignID:  cid,
-		State:       state,
-		T0Signals:   t0,
-		GateGaps:    gaps,
-		Funnel:      funnel,
-		Shapes:      shapes,
-		Confirm:     confirm,
-		Ancestry:    ancestry,
-		Process:     process,
-		Tokens:      tokens,
+		DBPath:           dbLabel,
+		CampaignID:       cid,
+		State:            state,
+		T0Signals:        t0,
+		GateGaps:         gaps,
+		Funnel:           funnel,
+		Shapes:           shapes,
+		Confirm:          confirm,
+		Ancestry:         ancestry,
+		Process:          process,
+		Tokens:           tokens,
 		Actions:          actions,
 		BudgetCurve:      curve,
 		RetroActionCount: retroActionCount,

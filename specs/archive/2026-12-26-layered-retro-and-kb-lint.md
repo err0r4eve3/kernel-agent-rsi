@@ -1,6 +1,6 @@
 # 复盘沉淀分层化、Lint 化与规则化
 
-状态：实现中　日期：2026-12-26　时间预算：1 个会话
+状态：已交付　日期：2026-12-26　时间预算：1 个会话
 
 ## 问题
 
@@ -47,7 +47,7 @@
 1. 当对合法/非法 KB 卡片与复盘文档执行 `karsi-verify lint kb|retro` 及 Go `LintKB`/`LintRetro` 时，系统准确拦截 `KL01–KL08` 与 `RL01–RL07` 违规并放行合规样例，且 `karsi-verify selftest` 与 `C17` 双向对齐通过。验证：`cargo test --workspace && go test ./internal/verify/... ./internal/kb/...`。
 2. 当对 `kb/` 全量卡片运行 `lint kb` 时，全部 56 张卡片零 Error 零 Warning，且 `SKILL.md` 不超过 `6144` 字节且无芯片/ISA 硬编码泄漏。验证：`./bin/kernel-agent-rsi lint kb kb/` 与 `go test ./internal/kb/...`。
 3. 当运行 `datarsi.RunRetroPipeline` 处理混合 `CONFIRMED` 与 `NOT_CONFIRMED`/`VOID` 账本时，系统执行 VaG 隔离、将复发问题路由到五层、拦截无理由滞留 `prose` 的跨战役复发项，产出通过 `lint retro` 的 `karsi-retro/v1` JSON 与 Markdown，且 `runCloseEpochRSI` 写入 `retro_state.json` 并被审计读取。验证：`go test ./internal/rsi/... ./internal/datarsi/... ./internal/search/...`。
-4. 当运行全量构建、测试、边界审计与三份历史真实复盘报告回放时，全部命令零失败通过且 `C18 --selftest` 拦截全部 3 类历史坏样例。验证：`make test && make test-race && make check && ./bin/kernel-agent-rsi rsi retro --db testdata --format md`。
+4. 当运行全量构建、测试、边界审计与三份历史真实复盘报告回放时，全部命令零失败通过且 `C18 --selftest` 拦截全部 3 类历史坏样例。验证：`make test && make test-race && make check && make release-bundle` 与真实账本/报告回放。
 
 ## 待决定
 

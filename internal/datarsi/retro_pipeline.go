@@ -122,7 +122,10 @@ func BuildCloseEpochRetroState(ctx context.Context, db *store.DB, campaignID, ar
 		state = c.State
 	}
 	audit := auditSingleCampaign("", campaignID, state, subs)
-	frictions, _ := db.ListFrictions(ctx, campaignID)
+	frictions, err := db.ListFrictions(ctx, campaignID)
+	if err != nil {
+		return RetroPacket{}, err
+	}
 	groups := make(frictionGroups)
 	subIdx := make(map[string]store.Submission, len(subs))
 	for _, s := range subs {
@@ -381,30 +384,36 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		if perr != nil {
 			return pkt, "", perr
 		}
-		confirmedByCamp := make(map[string]bool)
+		confirmedByDB := make(map[string][]string)
 		for _, c := range suite.Campaigns {
 			if c.Confirm.Status == "CONFIRMED" {
-				confirmedByCamp[c.CampaignID] = true
+				if cfg.CampaignID != "" && c.CampaignID != cfg.CampaignID {
+					continue
+				}
+				confirmedByDB[filepath.Clean(c.DBPath)] = append(confirmedByDB[filepath.Clean(c.DBPath)], c.CampaignID)
 			}
 		}
 		for _, p := range paths {
+			cids := confirmedByDB[filepath.Clean(p)]
+			if len(cids) == 0 {
+				continue
+			}
 			db, oerr := store.OpenReadOnly(p)
 			if oerr != nil {
 				return pkt, "", oerr
 			}
-			for cid := range confirmedByCamp {
-				if cfg.CampaignID != "" && cid != cfg.CampaignID {
-					continue
-				}
+			for _, cid := range cids {
 				rep, derr := DistillCampaign(ctx, db, DistillConfig{
 					CampaignID: cid,
 					Hardware:   HardwareContext{Arch: strings.TrimSpace(cfg.ArchTag)},
 					Limits:     rsi.HardwareLimits{RequireBoundary: true},
 					OutDir:     cfg.EmitKBCardsDir,
 				}, nil)
-				if derr == nil {
-					pkt.DistilledCards = append(pkt.DistilledCards, rep.WrittenFiles...)
+				if derr != nil {
+					_ = db.Close()
+					return pkt, "", fmt.Errorf("distill confirmed campaign %s in %s: %w", cid, p, derr)
 				}
+				pkt.DistilledCards = append(pkt.DistilledCards, rep.WrittenFiles...)
 			}
 			_ = db.Close()
 		}
@@ -439,7 +448,14 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		if err != nil {
 			return pkt, md, err
 		}
-		pkt.LintReport = &mdRep
+		combined := verify.LintReport{
+			Domain:       "retro",
+			Passed:       jsonRep.Passed && mdRep.Passed,
+			ErrorCount:   jsonRep.ErrorCount + mdRep.ErrorCount,
+			WarningCount: jsonRep.WarningCount + mdRep.WarningCount,
+			Diagnostics:  append(slices.Clone(jsonRep.Diagnostics), mdRep.Diagnostics...),
+		}
+		pkt.LintReport = &combined
 		if cfg.Strict && (!jsonRep.Passed || !mdRep.Passed) {
 			return pkt, md, fmt.Errorf("retro self-lint failed (json_errors=%d %v, md_errors=%d %v)", jsonRep.ErrorCount, jsonRep.Diagnostics, mdRep.ErrorCount, mdRep.Diagnostics)
 		}

@@ -47,3 +47,11 @@
 1. 核对 SQLite 每张表在现役入口链路上是否既有写方又有读方，零读零写死表直接清理，只写不读表补齐消费端或删表。
 2. 核对非冻结包的导出函数是否都有真实生产调用方，清理同义反复的占位评估桩与重复实现。
 3. 核对所有 `<hint>` 与 `NextStep` 引导调用的工具名是否都在默认 `--tools campaign` 白名单内开放，并指向同一个 `<campaign-root>` 状态目录。
+
+## 复盘沉淀分层化与 Lint 门禁（`KL01–KL08` / `RL01–RL07` / `C18`）
+
+复盘产物不再靠人工自觉写规范，统一通过 `karsi-verify` 与 `kernel-agent-rsi` 机械校验：
+- **KB 卡片 Lint（`kernel-agent-rsi lint kb kb/`）**：校验 `KL01–KL08`（身份/分类/状态、`arch` 或人工策展 `portable_scope: dsl_portable` 隔离、单场蒸馏严禁空架构、`>=15` 字符反例边界/代价否决、硬件/编译器因果机制、无密钥与降级词、溯源与 `<=12288` B 预算）。
+- **复盘报告与数据包 Lint（`kernel-agent-rsi lint retro <file-or-dir>`）**：校验 `RL01–RL07`（无密钥/降级、显式证据边界、反推销词与离线禁止超前顶会主张、不利基线与代价指标、原始溯源锚点、五层 `guard > lint > gate > kb > prose` 归属与跨战役复发滞留 `prose` 必填 `why_not_higher_layer`、相对时间警告并豁免“最近邻”）。
+- **五层确定性沉淀管线（`kernel-agent-rsi rsi retro --db <ledger> --format json|md`）**：只读汇总审计与摩擦聚类，对 `NOT_CONFIRMED`/未核验轨迹执行 VaG 隔离，按确定性海拔输出 `karsi-retro/v1` JSON 与 Markdown 并自过 `lint retro`；战役关闭时 `runCloseEpochRSI` 同步写入 `retro_state.json` 并由轨迹审计消费。
+- **常驻门禁 `C18`（`scripts/real_boundary_audit.sh`）**：自动校验全量 `kb/` 卡片零错误、`SKILL.md` `<=6144` B 且不含特定微架构/ISA 字面量、`DefaultEnforcers()` 全部非 `prose` 规则均附带真实 `RegressionFixture`。

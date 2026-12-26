@@ -151,11 +151,16 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
     check_rl05_provenance(content, &mut diags);
 
     // RL06: layered_actions
-    let mut saw_invalid = false;
     if let Some(actions) = obj.get("layered_actions").and_then(Value::as_array) {
         for (i, item) in actions.iter().enumerate() {
             let Some(a) = item.as_object() else {
-                saw_invalid = true;
+                diags.push(LintDiagnostic {
+                    rule_id: "RL06".into(),
+                    severity: Severity::Error,
+                    line: i + 1,
+                    message: format!("unlayered-or-unescalated-sedimentation: action[{i}] must be an object"),
+                    excerpt: String::new(),
+                });
                 continue;
             };
             let layer = a.get("layer").and_then(Value::as_str).unwrap_or("").trim();
@@ -184,7 +189,6 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
                 .unwrap_or("")
                 .trim();
             if !VALID_RETRO_LAYERS.contains(&layer) || owner.is_empty() || ev_len == 0 {
-                saw_invalid = true;
                 diags.push(LintDiagnostic {
                     rule_id: "RL06".into(),
                     severity: Severity::Error,
@@ -196,7 +200,6 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
                     excerpt: excerpt_of(owner),
                 });
             } else if rec >= 2 && layer == "prose" && why.chars().count() < 15 {
-                saw_invalid = true;
                 diags.push(LintDiagnostic {
                     rule_id: "RL06".into(),
                     severity: Severity::Error,
@@ -209,9 +212,30 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
             }
         }
     }
-    let _ = saw_invalid;
+
+    // RL07: unanchored relative time (warning)
+    check_rl07_relative_time(content, &mut diags);
 
     build_report("retro", diags)
+}
+
+fn check_rl07_relative_time(content: &str, diags: &mut Vec<LintDiagnostic>) {
+    let masked = mask_non_assertive_spans(content);
+    let re_rel_time =
+        Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
+    let re_recent_exempt = Regex::new(r"(?i)(?:recent\s+\d+|最近\s*\d+|最近邻)").unwrap();
+    for (idx, line) in masked.lines().enumerate() {
+        let stripped = re_recent_exempt.replace_all(line, "");
+        if re_rel_time.is_match(&stripped) {
+            diags.push(LintDiagnostic {
+                rule_id: "RL07".into(),
+                severity: Severity::Warning,
+                line: idx + 1,
+                message: "unanchored-relative-time: prefer explicit YYYY-MM-DD date".into(),
+                excerpt: excerpt_of(line),
+            });
+        }
+    }
 }
 
 fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnostic>) {
@@ -485,22 +509,7 @@ pub fn lint_retro_artifact(content: &str, _cfg: &RetroLintConfig) -> LintReport 
     check_rl06_markdown_tables(content, &mut diags);
 
     // RL07: unanchored relative time (warning)
-    let masked = mask_non_assertive_spans(content);
-    let re_rel_time =
-        Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
-    let re_recent_n = Regex::new(r"(?i)(?:recent\s+\d+|最近\s*\d+)").unwrap();
-    for (idx, line) in masked.lines().enumerate() {
-        let stripped = re_recent_n.replace_all(line, "");
-        if re_rel_time.is_match(&stripped) {
-            diags.push(LintDiagnostic {
-                rule_id: "RL07".into(),
-                severity: Severity::Warning,
-                line: idx + 1,
-                message: "unanchored-relative-time: prefer explicit YYYY-MM-DD date".into(),
-                excerpt: excerpt_of(line),
-            });
-        }
-    }
+    check_rl07_relative_time(content, &mut diags);
 
     build_report("retro", diags)
 }

@@ -393,7 +393,7 @@ type MemoryLintConfig struct {
 }
 
 type KbLintConfig struct {
-	MaxBytes            int   `json:"max_bytes,omitempty"`
+	MaxBytes            *int  `json:"max_bytes,omitempty"`
 	RequireBoundary     *bool `json:"require_boundary,omitempty"`
 	StrictDistilledArch *bool `json:"strict_distilled_arch,omitempty"`
 }

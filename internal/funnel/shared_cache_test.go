@@ -12,6 +12,7 @@ import (
 )
 
 func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +108,7 @@ func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 }
 
 func TestMultiCaseIsolatedT2Parity(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

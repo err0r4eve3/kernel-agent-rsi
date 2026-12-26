@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -76,6 +77,12 @@ func newVerifier(t *testing.T) *verify.Client {
 	return vc
 }
 
+var funnelParallelDev atomic.Int32
+
+func nextFunnelDevice() int {
+	return int(100 + funnelParallelDev.Add(1))
+}
+
 func scriptedScreen(t *testing.T, vc *verify.Client, multi bool, case2 string, amplitude int) (ScreenConfig, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -86,7 +93,7 @@ func scriptedScreen(t *testing.T, vc *verify.Client, multi bool, case2 string, a
 	return ScreenConfig{
 		ControlPath: ctrl, CandidatePath: cand, Cases: []int{1, 2, 3},
 		CaseWeights: map[int]float64{1: 10, 2: 1, 3: 10},
-		Adapter:     ar, Verifier: vc, EpisodeID: "e1",
+		Adapter:     ar, Verifier: vc, EpisodeID: "e1", DeviceIndex: nextFunnelDevice(),
 		CacheFile: filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
 		RecordFile: filepath.Join(dir, "recording.jsonl"),
 		SkipT0:     true, PairedProcs: 4, FlushBytes: 1024,
@@ -103,6 +110,7 @@ func readLog(t *testing.T, path string) []string {
 }
 
 func TestGuardrailScreen(t *testing.T) {
+	t.Parallel()
 	vc := newVerifier(t)
 	for _, multi := range []bool{false, true} {
 		for _, tc := range []struct {
@@ -168,6 +176,7 @@ func TestGuardrailScreen(t *testing.T) {
 }
 
 func TestRecordingReplaysToTheSameDecision(t *testing.T) {
+	t.Parallel()
 	vc := newVerifier(t)
 	for _, rule := range []string{RuleStrict, RuleGuardrail} {
 		for _, case2 := range []string{"wobble", "slow", "wrong", "gain"} {
@@ -217,6 +226,7 @@ func TestRecordingReplaysToTheSameDecision(t *testing.T) {
 }
 
 func TestRecordingFailureIsReported(t *testing.T) {
+	t.Parallel()
 	cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
 	cfg.RecordFile = t.TempDir() // a directory cannot be opened for writing
 	rep, err := RunScreen(cfg)
@@ -226,6 +236,7 @@ func TestRecordingFailureIsReported(t *testing.T) {
 }
 
 func TestIdenticalBinaryReusesT2(t *testing.T) {
+	t.Parallel()
 	vc := newVerifier(t)
 	cfg, log := scriptedScreen(t, vc, true, "gain", 0)
 	cfg.ResultCacheFile = filepath.Join(filepath.Dir(cfg.CacheFile), "t2.json")
@@ -270,6 +281,7 @@ func TestIdenticalBinaryReusesT2(t *testing.T) {
 }
 
 func TestNoisyResultIsNotReused(t *testing.T) {
+	t.Parallel()
 	cfg, _ := scriptedScreen(t, newVerifier(t), true, "wrong", 0)
 	cfg.ResultCacheFile = filepath.Join(filepath.Dir(cfg.CacheFile), "t2.json")
 	for range 2 {
@@ -281,89 +293,90 @@ func TestNoisyResultIsNotReused(t *testing.T) {
 
 // TestGuardrailErrorRates simulates 6 cases with a shared drift per process and noise per case.
 func TestGuardrailErrorRates(t *testing.T) {
-	vc := newVerifier(t)
+	t.Parallel()
 	const cases, trials = 6, 300
 	base := verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3, FWERComparisons: cases}
-	rng := rand.New(rand.NewSource(1))
-	// effect[i] is the true relative candidate time of case i; bad names the case with extra noise.
-	simulate := func(effect [cases]float64, sd, badSD float64) (strict, guard int) {
-		for range trials {
-			var drift [16][2]float64
-			for p := range drift {
-				drift[p] = [2]float64{rng.NormFloat64() * sd / 2, rng.NormFloat64() * sd / 2}
-			}
-			var full [cases][][]float64
-			for c := range cases {
-				s := sd
-				if c == cases-1 {
-					s = badSD
-				}
-				for p := range drift {
-					full[c] = append(full[c], []float64{
-						100 * (1 + drift[p][0] + rng.NormFloat64()*s),
-						100 * effect[c] * (1 + drift[p][1] + rng.NormFloat64()*s),
-					})
-				}
-			}
-			ids := []int{0, 1, 2, 3, 4, 5}
-			have := [cases]int{}
-			grow := func(which []int, pairs int) error {
-				for _, c := range which {
-					have[c] = pairs
-				}
-				return nil
-			}
-			judge := func(opts verify.VerdictOptions) ([]map[string]any, []verify.VerdictResult) {
-				var rows []map[string]any
-				for c := range cases {
-					rows = append(rows, simRow(c, full[c][:have[c]]))
-				}
-				vres, err := vc.Verdict(rows, opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return rows, vres.Verdicts
-			}
-			_ = grow(ids, 4)
-			_, verdicts := judge(base)
-			if AggregateVerdicts(verdicts, nil).Pass() {
-				strict++
-			}
-			targets := guardrailTargets(4, 16)
-			opts := guardrailOptions(base, len(targets))
-			g, err := guardrailLooks(targets, ids, func() (GuardrailReport, error) {
-				rows, verdicts := judge(opts)
-				return evaluateGuardrail(rows, verdicts, nil, "", 3, opts, len(targets)), nil
-			}, grow)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if g.Passed {
-				guard++
-			}
-		}
-		return strict, guard
-	}
 	null := [cases]float64{1, 1, 1, 1, 1, 1}
 	gain := [cases]float64{0.85, 0.85, 0.85, 0.85, 0.85, 0.99}
 	hidden := [cases]float64{0.85, 0.85, 0.85, 0.85, 0.85, 1.05} // 5% slower on one case
 	for _, tc := range []struct {
 		name     string
+		seed     int64
 		effect   [cases]float64
 		sd, bad  float64
 		min, max int // allowed guardrail passes
 	}{
-		{"no effect", null, 0.01, 0.01, 0, 3},
-		{"no effect, one noisy case", null, 0.01, 0.04, 0, 3},
-		{"hidden 5% regression", hidden, 0.01, 0.01, 0, 3},
-		{"hidden 5% regression in a noisy case", hidden, 0.01, 0.03, 0, 6},
-		{"real gain", gain, 0.01, 0.01, trials * 9 / 10, trials},
+		{"no effect", 1, null, 0.01, 0.01, 0, 3},
+		{"no effect, one noisy case", 2, null, 0.01, 0.04, 0, 3},
+		{"hidden 5% regression", 3, hidden, 0.01, 0.01, 0, 3},
+		{"hidden 5% regression in a noisy case", 4, hidden, 0.01, 0.03, 0, 6},
+		{"real gain", 5, gain, 0.01, 0.01, trials * 9 / 10, trials},
 	} {
-		strict, guard := simulate(tc.effect, tc.sd, tc.bad)
-		t.Logf("%-38s strict %3d/%d  guardrail %3d/%d", tc.name, strict, trials, guard, trials)
-		if guard < tc.min || guard > tc.max {
-			t.Errorf("%s: guardrail passed %d of %d, want %d..%d", tc.name, guard, trials, tc.min, tc.max)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			vc := newVerifier(t)
+			rng := rand.New(rand.NewSource(tc.seed))
+			var strict, guard int
+			for range trials {
+				var drift [16][2]float64
+				for p := range drift {
+					drift[p] = [2]float64{rng.NormFloat64() * tc.sd / 2, rng.NormFloat64() * tc.sd / 2}
+				}
+				var full [cases][][]float64
+				for c := range cases {
+					s := tc.sd
+					if c == cases-1 {
+						s = tc.bad
+					}
+					for p := range drift {
+						full[c] = append(full[c], []float64{
+							100 * (1 + drift[p][0] + rng.NormFloat64()*s),
+							100 * tc.effect[c] * (1 + drift[p][1] + rng.NormFloat64()*s),
+						})
+					}
+				}
+				ids := []int{0, 1, 2, 3, 4, 5}
+				have := [cases]int{}
+				grow := func(which []int, pairs int) error {
+					for _, c := range which {
+						have[c] = pairs
+					}
+					return nil
+				}
+				judge := func(opts verify.VerdictOptions) ([]map[string]any, []verify.VerdictResult) {
+					var rows []map[string]any
+					for c := range cases {
+						rows = append(rows, simRow(c, full[c][:have[c]]))
+					}
+					vres, err := vc.Verdict(rows, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return rows, vres.Verdicts
+				}
+				_ = grow(ids, 4)
+				_, verdicts := judge(base)
+				if AggregateVerdicts(verdicts, nil).Pass() {
+					strict++
+				}
+				targets := guardrailTargets(4, 16)
+				opts := guardrailOptions(base, len(targets))
+				g, err := guardrailLooks(targets, ids, func() (GuardrailReport, error) {
+					rows, verdicts := judge(opts)
+					return evaluateGuardrail(rows, verdicts, nil, "", 3, opts, len(targets)), nil
+				}, grow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if g.Passed {
+					guard++
+				}
+			}
+			t.Logf("%-38s strict %3d/%d  guardrail %3d/%d", tc.name, strict, trials, guard, trials)
+			if guard < tc.min || guard > tc.max {
+				t.Errorf("%s: guardrail passed %d of %d, want %d..%d", tc.name, guard, trials, tc.min, tc.max)
+			}
+		})
 	}
 }
 
@@ -390,6 +403,7 @@ func simRow(id int, pairs [][]float64) map[string]any {
 
 // Regression: a top-up of a single case left the multi-case path, where {cases} has no value.
 func TestSingleCaseTopUpStaysOnTheMultiCasePath(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
 	bench := fmt.Sprintf(`echo "bench $2" >> %[1]q
@@ -414,7 +428,7 @@ done; printf '{"cases":{%%s}}\n' "$out"`, log)
 		ControlPath: ctrl, CandidatePath: cand, Cases: []int{1, 2, 3}, CaseWeights: map[int]float64{1: 10, 2: 1, 3: 10},
 		Adapter:  &adapter.Runner{BridgeCmd: []string{buildCLIBin(t, repoRoot(t)), "adapter-cmd", "--spec", specPath}, SupportsMultiCase: true},
 		Verifier: newVerifier(t), OutputDir: filepath.Join(dir, "out"), SkipT0: true, PairedProcs: 4, PairedSamples: 2,
-		TimingMode: "warm", PromotionRule: RuleGuardrail,
+		TimingMode: "warm", PromotionRule: RuleGuardrail, DeviceIndex: nextFunnelDevice(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -430,6 +444,7 @@ done; printf '{"cases":{%%s}}\n' "$out"`, log)
 }
 
 func TestReplayKeepsPhysicsVeto(t *testing.T) {
+	t.Parallel()
 	vc := newVerifier(t)
 	cfg, _ := scriptedScreen(t, vc, true, "gain", 0)
 	cfg.CaseSpecs = map[int]CasePhysicsSpec{1: {Bytes: 1 << 30, BandwidthGbps: 1}} // 80us is impossible
@@ -453,6 +468,7 @@ func TestReplayKeepsPhysicsVeto(t *testing.T) {
 }
 
 func TestGuardrailPassCountsAsAuditFalseNegative(t *testing.T) {
+	t.Parallel()
 	s := &screenRun{t1Rejected: true}
 	hasGain, hasBad := s.applyAggregate(Aggregate{GainPct: 17, Guardrail: &GuardrailReport{Passed: true}})
 	if !hasGain || hasBad || s.rep.PromotionStats.AuditFalseNegatives != 1 {
@@ -461,6 +477,7 @@ func TestGuardrailPassCountsAsAuditFalseNegative(t *testing.T) {
 }
 
 func TestBrokenScreenIsNotRecorded(t *testing.T) {
+	t.Parallel()
 	cfg, _ := scriptedScreen(t, newVerifier(t), true, "gain", 0)
 	cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"false"}}
 	if _, err := RunScreen(cfg); err == nil {

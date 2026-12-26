@@ -204,6 +204,7 @@ func TestEvaluateResourceCliff(t *testing.T) {
 }
 
 func TestISAGateRealCCPUCanonicalNoOpAndDisasmFallback(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("host C compiler (cc) not available")
 	}
@@ -270,6 +271,7 @@ func TestISAGateRealCCPUCanonicalNoOpAndDisasmFallback(t *testing.T) {
 }
 
 func TestISAGateBlocksResourceCliffBeforeTiming(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

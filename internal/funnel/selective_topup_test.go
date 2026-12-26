@@ -12,6 +12,7 @@ import (
 )
 
 func TestMultiShapeEarlyStopAndSelectiveCaseTopUpSavesOver50Pct(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -105,8 +106,8 @@ for line in sys.stdin:
 		Adapter: &adapter.Runner{}, T1Resident: rw, ResidentT2: true,
 		Verifier: vc, Monitor: "noop", TimingMode: "cold", FlushBytes: 1024,
 		PairedProcs: 4, PairedSamples: 4, AdaptiveT2: true, SkipT0: true,
-		ObjectiveMode: "geomean",
-		CacheFile:     filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
+		ObjectiveMode: "geomean", DeviceIndex: nextFunnelDevice(),
+		CacheFile: filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
 	})
 	if err != nil {
 		t.Fatalf("RunScreen failed: %v", err)
@@ -150,6 +151,7 @@ for line in sys.stdin:
 }
 
 func TestMultiShapeSingleLuckyGainWithMajorityInconclusiveForcesTopUp(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -220,8 +222,8 @@ for line in sys.stdin:
 		Adapter: &adapter.Runner{}, T1Resident: rw, ResidentT2: true,
 		Verifier: vc, Monitor: "noop", TimingMode: "cold", FlushBytes: 1024,
 		PairedProcs: 4, PairedSamples: 4, AdaptiveT2: true, SkipT0: true,
-		ObjectiveMode: "geomean",
-		CacheFile:     filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
+		ObjectiveMode: "geomean", DeviceIndex: nextFunnelDevice(),
+		CacheFile: filepath.Join(dir, "cache.json"), OutputDir: filepath.Join(dir, "out"),
 	})
 	if err != nil {
 		t.Fatalf("RunScreen failed: %v", err)
@@ -238,6 +240,7 @@ for line in sys.stdin:
 }
 
 func TestConfirmationSequentialEarlyStopOnHugeGainPreservesFullWindowOnMarginal(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

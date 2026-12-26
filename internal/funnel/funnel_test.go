@@ -21,6 +21,12 @@ var (
 func buildCLIBin(t *testing.T, root string) string {
 	t.Helper()
 	cliBinOnce.Do(func() {
+		if envBin := os.Getenv("KARSI_TEST_CLI_BIN"); envBin != "" {
+			if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+				cliBinPath = envBin
+				return
+			}
+		}
 		dir := funnelTestDir
 		if dir == "" {
 			dir = t.TempDir()
@@ -28,6 +34,7 @@ func buildCLIBin(t *testing.T, root string) string {
 		bin := filepath.Join(dir, "kernel-agent-rsi")
 		cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
 		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			cliBinErr = err.Error() + "\n" + string(out)
 			return

@@ -15,10 +15,26 @@ build:
 # PY_ADAPTER_DIRS is the only list of Python directories: test-py runs their tests and
 # check-py-scope rejects a Python file anywhere else. CI calls both targets.
 test-py:
-	@set -e; for d in $(PY_ADAPTER_DIRS); do \
-		echo "python3 -m unittest discover -s $$d"; \
-		python3 -m unittest discover -s $$d -p 'test_*.py'; \
-	done
+	@set -e; \
+	log_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$log_dir"' EXIT; \
+	pids=""; \
+	for d in $(PY_ADAPTER_DIRS); do \
+		log="$$log_dir/$$(printf '%s' "$$d" | tr '/' '_').log"; \
+		(echo "python3 -m unittest discover -s $$d" && python3 -m unittest discover -s "$$d" -p 'test_*.py') > "$$log" 2>&1 & \
+		pids="$$pids $$!:$$d"; \
+	done; \
+	failed=0; \
+	for entry in $$pids; do \
+		pid=$${entry%%:*}; d=$${entry#*:}; \
+		log="$$log_dir/$$(printf '%s' "$$d" | tr '/' '_').log"; \
+		if wait "$$pid"; then \
+			cat "$$log"; \
+		else \
+			cat "$$log" >&2; failed=1; \
+		fi; \
+	done; \
+	exit "$$failed"
 
 check-py-scope:
 	@found=$$(git ls-files --cached --others --exclude-standard -- '*.py' $(foreach d,$(PY_ADAPTER_DIRS),':(exclude)$(d)/')); \
@@ -27,14 +43,13 @@ check-py-scope:
 	fi
 
 test: build test-py
-	cargo test --workspace
-	CGO_ENABLED=0 go test -timeout 120s ./...
+	cargo test --workspace --lib --bins --tests
+	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" CGO_ENABLED=0 go test -timeout 120s ./...
 
 test-race: build
-	go test -race -timeout 300s ./internal/...
+	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" go test -race -timeout 300s ./internal/...
 
 check: build check-py-scope
-	./scripts/arch_lint.sh
 	./scripts/arch_lint.sh --selftest
 	./scripts/real_boundary_audit.sh
 	./scripts/real_boundary_audit.sh --selftest

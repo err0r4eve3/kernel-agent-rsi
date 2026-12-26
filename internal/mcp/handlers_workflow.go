@@ -20,30 +20,25 @@ import (
 
 func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
 	var meta struct {
-		Source       string `json:"source"`
-		ParentSource string `json:"parent_source"`
-		Path         string `json:"path"`
-		FilePath     string `json:"file_path"`
+		Source string `json:"source"`
+		Path   string `json:"path"`
 	}
 	_ = json.Unmarshal(argsRaw, &meta)
 	parent := meta.Source
-	if parent == "" {
-		parent = meta.ParentSource
-	}
-	filePath := meta.FilePath
-	if parent == "" && meta.Path != "" {
+	filePath := ""
+	if meta.Path != "" {
 		resolved, err := s.resolveReadPath(meta.Path)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
-		b, err := os.ReadFile(resolved)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		if parent == "" {
+			b, err := os.ReadFile(resolved)
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			parent = string(b)
 		}
-		parent = string(b)
-		if filePath == "" {
-			filePath = resolved
-		}
+		filePath = resolved
 	}
 	reg := s.sharedToolRegistry(parent, filePath)
 	tr := reg.Dispatch(context.Background(), name, argsRaw)

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -160,10 +159,9 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("dispatch lint_and_check_patch failed: %+v", res)
 	}
-
-	sres := reg.Dispatch(context.Background(), "code_slice", json.RawMessage(`{"symbol":"warp_reduce_sum","max_bytes":1200}`))
-	if !sres.OK || !strings.Contains(sres.RawJSON, "warp_reduce_sum") {
-		t.Fatalf("dispatch code_slice failed: %+v", sres)
+	rres := reg.Dispatch(context.Background(), "read_hashlines", json.RawMessage(`{"start_line":1,"end_line":3}`))
+	if !rres.OK || !strings.Contains(rres.RawJSON, "lines") {
+		t.Fatalf("dispatch read_hashlines failed: %+v", rres)
 	}
 }
 
@@ -238,20 +236,6 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 	strictMiss := reg.Dispatch(context.Background(), "hw_get", json.RawMessage(`{"arch":"gfx1100","device_name":"Radeon PRO W7900","strict":true}`))
 	if strictMiss.OK {
 		t.Fatalf("expected strict hw_get miss for W7900 vs RX 7900 XTX to fail loudly: %+v", strictMiss)
-	}
-
-	kbs, err := kb.Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatalf("kb.Load: %v", err)
-	}
-	kbReg := NewBuiltinRegistry(BuiltinConfig{Verifier: vc, KB: kbs})
-	kbSearch := kbReg.Dispatch(context.Background(), "kb_search", json.RawMessage(`{"query":"WMMA VGPR","arch":"gfx1100","wave_mode":"wave32","index_only":true}`))
-	if !kbSearch.OK || !strings.Contains(kbSearch.RawJSON, "index_catalog") || !strings.Contains(kbSearch.RawJSON, "karsi::amd.gfx1100.wmma.vgpr-cliff") {
-		t.Fatalf("expected kb_search index_only to include curated gfx1100 card: %+v", kbSearch)
-	}
-	kbGet := kbReg.Dispatch(context.Background(), "kb_get", json.RawMessage(`{"id":"karsi::amd.gfx1100.wmma.vgpr-cliff"}`))
-	if !kbGet.OK || !strings.Contains(kbGet.RawJSON, "1536 VGPRs") {
-		t.Fatalf("expected kb_get to return full untruncated curated card: %+v", kbGet)
 	}
 
 	w64 := uint64(64)

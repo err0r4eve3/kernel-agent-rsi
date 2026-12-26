@@ -116,6 +116,7 @@ func cmdMCP(args []string) error {
 	root := fs.String("root", store.MemoryDir(""), "memory store root")
 	qdir := fs.String("queue-dir", store.QueueDir(""), "queue directory")
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
+	hwDir := fs.String("hw-dir", "", "public hardware profiles directory (auto-discovers KARSI_HARDWARE_DIR or hardware/profiles)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
 	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "runtime root directory of campaigns (env KARSI_ROOT)")
@@ -185,7 +186,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), Roots: roots,
+	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), HardwareDir: memory.DiscoverPublicHardwareDir(*hwDir), Roots: roots,
 		Campaigns: campaigns, Focused: *toolSet == "campaign", NoFinish: *noFinish}
 	return srv.Serve(os.Stdin, os.Stdout)
 }

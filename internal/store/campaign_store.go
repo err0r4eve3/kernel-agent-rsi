@@ -9,30 +9,18 @@ import (
 
 // Protocol defines multi-cell comparison parameters for critical claim reviews.
 type Protocol struct {
-	ID                   int64
-	Name                 string
-	WorkloadKind         string
-	PrimaryMetric        string
 	Direction            string // "minimize" | "maximize"
 	MinReplicates        int
 	MinWinPct            float64
 	MaxCellRegressionPct *float64
 	NoiseFloorPct        float64
-	MaxRounds            *int
-	MaxBarrenRounds      *int
-	TargetImprovementPct *float64
-	ExecConfigJSON       string
-	CreatedAt            string
 }
 
 // ProtocolCell defines one weighted workload cell inside a Protocol.
 type ProtocolCell struct {
-	ID         int64
-	ProtocolID int64
-	CellIndex  int
-	Label      string
-	Weight     float64
-	ShapeJSON  string
+	CellIndex int
+	Label     string
+	Weight    float64
 }
 
 // GetCampaign fetches a single campaign row by id.

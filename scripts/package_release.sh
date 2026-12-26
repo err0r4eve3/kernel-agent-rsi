@@ -1,6 +1,6 @@
 #!/bin/sh
 # package_release.sh - Build a self-contained offline release tarball for coding agents
-# containing all 5 binaries, kb/, docs/, templates/, skills/, examples/, install.sh,
+# containing both binaries (kernel-agent-rsi, karsi-verify), kb/, docs/, templates/, skills/, examples/, install.sh,
 # CODEX-START.md, MANIFEST.json, and SHA256SUMS. Pure POSIX sh, zero Python.
 
 set -eu
@@ -176,6 +176,12 @@ for f in "$STAGE"/hardware/profiles/*.json; do
   HW_COUNT=$((HW_COUNT + 1))
 done
 
+INCLUDED_DIRS='"bin", "kb", "hardware"'
+if [ -d "$STAGE/.karsi/memory" ]; then
+  INCLUDED_DIRS="${INCLUDED_DIRS}, \".karsi/memory\""
+fi
+INCLUDED_DIRS="${INCLUDED_DIRS}, \"docs\", \"templates\", \"skills\", \"examples\""
+
 cat > "$STAGE/MANIFEST.json" <<EOF
 {
   "name": "kernel-agent-rsi",
@@ -187,7 +193,7 @@ cat > "$STAGE/MANIFEST.json" <<EOF
   "kb_cards_count": $KB_COUNT,
   "kb_cards": [$KB_JSON],
   "hardware_profiles_count": $HW_COUNT,
-  "included_dirs": ["bin", "kb", "hardware", ".karsi/memory", "docs", "templates", "skills", "examples"]
+  "included_dirs": [$INCLUDED_DIRS]
 }
 EOF
 

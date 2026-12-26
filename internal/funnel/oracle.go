@@ -29,19 +29,21 @@ type OracleAuditResult struct {
 }
 
 type oracleSample struct {
-	Expected          []float64      `json:"expected"`
-	Output            []*float64     `json:"output"`
-	MutatedInput      bool           `json:"mutated_input,omitempty"`
-	InfMismatchCount  int            `json:"inf_mismatch_count,omitempty"`
-	Config            map[string]any `json:"config,omitempty"`
-	ControlOutput     []*float64     `json:"control_output,omitempty"`
-	ControlMaxErr     *float64       `json:"control_max_err,omitempty"`
-	ExpectedB         []float64      `json:"expected_b,omitempty"`
-	OutputB           []*float64     `json:"output_b,omitempty"`
-	AlgebraicExpected []float64      `json:"algebraic_expected,omitempty"`
-	AlgebraicOutput   []*float64     `json:"algebraic_output,omitempty"`
-	BucketOffsets     []int64        `json:"bucket_offsets,omitempty"`
-	BucketCounts      []int64        `json:"bucket_counts,omitempty"`
+	Expected           []float64      `json:"expected"`
+	Output             []*float64     `json:"output"`
+	MutatedInput       bool           `json:"mutated_input,omitempty"`
+	InfMismatchCount   int            `json:"inf_mismatch_count,omitempty"`
+	Config             map[string]any `json:"config,omitempty"`
+	ControlOutput      []*float64     `json:"control_output,omitempty"`
+	ControlMaxErr      *float64       `json:"control_max_err,omitempty"`
+	ExpectedB          []float64      `json:"expected_b,omitempty"`
+	OutputB            []*float64     `json:"output_b,omitempty"`
+	AlgebraicExpected  []float64      `json:"algebraic_expected,omitempty"`
+	AlgebraicOutput    []*float64     `json:"algebraic_output,omitempty"`
+	BucketOffsets      []int64        `json:"bucket_offsets,omitempty"`
+	BucketCounts       []int64        `json:"bucket_counts,omitempty"`
+	StorageAliasFree   *bool          `json:"storage_alias_free,omitempty"`
+	OutputLayoutPassed *bool          `json:"output_layout_passed,omitempty"`
 }
 
 func cfgFloat(cfg map[string]any, key string, def float64) float64 {
@@ -387,6 +389,14 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 	cfg := clampOracleConfig(s.Config)
 	if override != nil {
 		cfg = override
+	}
+	if s.StorageAliasFree != nil && !*s.StorageAliasFree {
+		res.Reasons = append(res.Reasons, "output tensor aliases an input tensor storage (storage_alias_free=false)")
+		return res, nil
+	}
+	if s.OutputLayoutPassed != nil && !*s.OutputLayoutPassed {
+		res.Reasons = append(res.Reasons, "output tensor layout/shape/stride check failed (output_layout_passed=false)")
+		return res, nil
 	}
 	if s.InfMismatchCount > 0 {
 		res.Reasons = append(res.Reasons, fmt.Sprintf("signed infinity mask mismatch (%d element(s))", s.InfMismatchCount))

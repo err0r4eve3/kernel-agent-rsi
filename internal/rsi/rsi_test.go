@@ -193,6 +193,31 @@ var enforcerPathPrefixes = []string{
 
 func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 	var missing []string
+	var testCorpus string
+	loadedCorpus := false
+	loadCorpus := func() string {
+		if loadedCorpus {
+			return testCorpus
+		}
+		loadedCorpus = true
+		var sb strings.Builder
+		for _, sub := range []string{"internal", "cmd", "crates"} {
+			_ = filepath.Walk(filepath.Join(root, sub), func(p string, fi os.FileInfo, err error) error {
+				if err != nil || fi.IsDir() {
+					return nil
+				}
+				if strings.HasSuffix(p, "_test.go") || strings.HasSuffix(p, ".rs") {
+					if b, rerr := os.ReadFile(p); rerr == nil {
+						sb.Write(b)
+						sb.WriteByte('\n')
+					}
+				}
+				return nil
+			})
+		}
+		testCorpus = sb.String()
+		return testCorpus
+	}
 	for _, e := range entries {
 		for _, tok := range strings.Fields(e.Enforcer) {
 			tok = strings.Trim(tok, "(),;:")
@@ -213,6 +238,28 @@ func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 				missing = append(missing, e.RuleID+": "+tok)
 			}
 		}
+		if rf := strings.TrimSpace(e.RegressionFixture); rf != "" {
+			first := strings.Fields(rf)[0]
+			isPath := first == "Makefile"
+			if !isPath {
+				for _, pfx := range enforcerPathPrefixes {
+					if strings.HasPrefix(first, pfx) {
+						isPath = true
+						break
+					}
+				}
+			}
+			if isPath {
+				if matches, err := filepath.Glob(filepath.Join(root, first)); err != nil || len(matches) == 0 {
+					missing = append(missing, e.RuleID+": regression fixture path "+first)
+				}
+			} else {
+				corpus := loadCorpus()
+				if !strings.Contains(corpus, "func "+first+"(") && !strings.Contains(corpus, "fn "+first+"(") {
+					missing = append(missing, e.RuleID+": regression fixture symbol "+first)
+				}
+			}
+		}
 	}
 	return missing
 }
@@ -220,19 +267,20 @@ func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 func TestDefaultEnforcersReferenceRealFiles(t *testing.T) {
 	root := filepath.Join("..", "..")
 	if missing := checkEnforcerRefs(root, DefaultEnforcers()); len(missing) > 0 {
-		t.Fatalf("DefaultEnforcers references missing files:\n%s", strings.Join(missing, "\n"))
+		t.Fatalf("DefaultEnforcers references missing files or regression fixtures:\n%s", strings.Join(missing, "\n"))
 	}
 
 	t.Run("catches_deleted_file_ref", func(t *testing.T) {
 		bad := []EnforcerEntry{{
-			RuleID:   "stale-ref",
-			Title:    "Deleted file regression",
-			Tier:     TierGuard,
-			Enforcer: "internal/adapter/gpu_exec_deleted.go",
+			RuleID:            "stale-ref",
+			Title:             "Deleted file regression",
+			Tier:              TierGuard,
+			Enforcer:          "internal/adapter/gpu_exec_deleted.go",
+			RegressionFixture: "TestNonExistentRegressionFixture",
 		}}
 		missing := checkEnforcerRefs(root, bad)
-		if len(missing) != 1 || !strings.Contains(missing[0], "gpu_exec_deleted.go") {
-			t.Fatalf("expected missing ref for gpu_exec_deleted.go, got %v", missing)
+		if len(missing) != 2 {
+			t.Fatalf("expected 2 missing refs (file + symbol), got %v", missing)
 		}
 	})
 }

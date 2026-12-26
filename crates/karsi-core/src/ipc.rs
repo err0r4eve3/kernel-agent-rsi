@@ -22,17 +22,13 @@ use crate::megakernel::{
 };
 use crate::oracle::{
     attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit,
-    selftest_ulp_bias, selftest_variant_zoo, signed_ulp_bias_check, stratified_ulp_bias_check,
-    AttentionWorkloadSpec, OracleGateConfig, StratifiedUlpBiasInput, ZooVariant,
+    selftest_ulp_bias, selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
 };
 use crate::profiler::{
     align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
     StageTraceAlignRequest,
 };
-use crate::uq::{
-    calibrate_shape_stopper, fit_router, BettingEProcessMonitor, ConformalRiskCalibrator,
-    ShapeEarlyStopper, ShapeRouter,
-};
+use crate::uq::{fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter};
 use crate::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
     Verdict, VerdictOptions,
@@ -209,51 +205,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
 
-        "ulp_bias" => {
-            #[derive(Deserialize)]
-            struct In {
-                candidate: Vec<f64>,
-                reference: Vec<f64>,
-                #[serde(default)]
-                oracle: Option<Vec<f64>>,
-                #[serde(default = "default_ulp_dtype_ipc")]
-                dtype: String,
-                #[serde(default = "default_tol_ulp_ipc")]
-                tol_ulp: f64,
-                #[serde(default = "default_sigma_ulp_ipc")]
-                sigma_mult: f64,
-                #[serde(default)]
-                ulp_floor: Option<f64>,
-            }
-            fn default_ulp_dtype_ipc() -> String {
-                "fp32".into()
-            }
-            fn default_tol_ulp_ipc() -> f64 {
-                0.05
-            }
-            fn default_sigma_ulp_ipc() -> f64 {
-                5.0
-            }
-            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let res = signed_ulp_bias_check(
-                &inp.candidate,
-                &inp.reference,
-                inp.oracle.as_deref(),
-                &inp.dtype,
-                inp.tol_ulp,
-                inp.sigma_mult,
-                inp.ulp_floor,
-            )?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
-        }
-
-        "stratified_ulp_bias" => {
-            let inp: StratifiedUlpBiasInput =
-                serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let res = stratified_ulp_bias_check(&inp)?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
-        }
-
         "calibrate_crc" => {
             #[derive(Deserialize)]
             struct In {
@@ -384,23 +335,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 }
             }
             Ok(json!({ "stopped": stop_at.is_some(), "stop_at": stop_at }))
-        }
-
-        "calibrate_stopper" => {
-            #[derive(Deserialize)]
-            struct In {
-                lambdas: Vec<f64>,
-                loss_matrix: Vec<Vec<f64>>,
-                alpha: f64,
-                #[serde(default = "default_bound")]
-                bound: f64,
-            }
-            fn default_bound() -> f64 {
-                1.0
-            }
-            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let lam = calibrate_shape_stopper(&inp.lambdas, &inp.loss_matrix, inp.alpha, inp.bound)?;
-            Ok(json!({ "lambda": lam }))
         }
 
         "route_fit" => {

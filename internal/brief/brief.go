@@ -21,29 +21,19 @@ type Directive struct {
 
 // Config configures single-turn compressed context generation for slow/small LLMs.
 type Config struct {
-	MemoryStore          *memory.Store
-	KBStore              *kb.Store
-	Directive            *Directive
-	ProfileSummary       string
-	HardwareSummary      string
-	ResourceDiffSummary  string
-	NumericalDiagSummary string
-	HeadroomLines        []string
-	FailureDigests       []string
-	Query                string
-	MaxBytes             int
-	AllowBatch           int
-	AllowTuneSpace       bool
+	MemoryStore     *memory.Store
+	KBStore         *kb.Store
+	Directive       *Directive
+	ProfileSummary  string
+	HardwareSummary string
+	HeadroomLines   []string
+	FailureDigests  []string
+	Query           string
+	MaxBytes        int
+	AllowBatch      int
+	AllowTuneSpace  bool
 	// SkipKB omits dynamic KBStore search when static KB cards are already cached in StaticPrefix.
 	SkipKB bool
-	// ToolLoopMode switches the brief from rigid JSON single-variable edits to advisory native tool-loop guidance.
-	ToolLoopMode bool
-	// Optional KB isolation & lazy-loading index options.
-	ExcludeBackends   []string
-	PreferBackends    []string
-	RequireArch       string
-	RequireWaveMode   string
-	UseKBIndexCatalog bool
 }
 
 // Report contains the strictly byte-bounded Markdown pack and section metrics.
@@ -76,28 +66,19 @@ func Build(cfg Config) (Report, error) {
 	var coreSections []string
 	if cfg.Directive != nil {
 		var sb strings.Builder
-		if cfg.ToolLoopMode {
-			sb.WriteString("## Suggested Starting Direction (Optional — free to choose any better optimization or rewrite the full kernel)\n")
-			sb.WriteString(fmt.Sprintf("- parent: `%s` | suggested_family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
-			if len(cfg.Directive.TargetCases) > 0 {
-				sb.WriteString(fmt.Sprintf(" | suggested_focus_cases: %v", cfg.Directive.TargetCases))
-			}
-			sb.WriteByte('\n')
-		} else {
-			sb.WriteString("## Next Action\n")
-			sb.WriteString(fmt.Sprintf("- parent: `%s` | family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
-			if len(cfg.Directive.TargetCases) > 0 {
-				sb.WriteString(fmt.Sprintf(" | target_cases: %v", cfg.Directive.TargetCases))
-			}
-			sb.WriteByte('\n')
+		sb.WriteString("## Next Action\n")
+		sb.WriteString(fmt.Sprintf("- parent: `%s` | family: `%s`", cfg.Directive.ParentID, cfg.Directive.Family))
+		if len(cfg.Directive.TargetCases) > 0 {
+			sb.WriteString(fmt.Sprintf(" | target_cases: %v", cfg.Directive.TargetCases))
 		}
+		sb.WriteByte('\n')
 		if cfg.Directive.Rationale != "" {
 			sb.WriteString("- rationale: " + oneLine(cfg.Directive.Rationale, 360) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
 
-	if !cfg.ToolLoopMode {
+	{
 		var proto strings.Builder
 		proto.WriteString("## Reply Format (JSON only, minimal diff)\n")
 		proto.WriteString("Emit `{hypothesis, family, target_cases, edits:[{search,replace}], param_overrides:{K:V}}`")
@@ -138,18 +119,6 @@ func Build(cfg Config) (Report, error) {
 				break
 			}
 			sb.WriteString("- " + oneLine(hl, 320) + "\n")
-		}
-		coreSections = append(coreSections, sb.String())
-	}
-
-	if cfg.ResourceDiffSummary != "" || cfg.NumericalDiagSummary != "" {
-		var sb strings.Builder
-		sb.WriteString("## Last Eval Diagnostics\n")
-		if cfg.ResourceDiffSummary != "" {
-			sb.WriteString("- resources: " + oneLine(cfg.ResourceDiffSummary, 600) + "\n")
-		}
-		if cfg.NumericalDiagSummary != "" {
-			sb.WriteString("- numerical: " + oneLine(cfg.NumericalDiagSummary, 600) + "\n")
 		}
 		coreSections = append(coreSections, sb.String())
 	}
@@ -237,22 +206,13 @@ func Build(cfg Config) (Report, error) {
 		hits := cfg.KBStore.SearchWithOptions(searchQuery, kb.SearchOptions{
 			Limit:           4,
 			MaxSnippetRunes: 1400,
-			ExcludeBackends: cfg.ExcludeBackends,
-			PreferBackends:  cfg.PreferBackends,
-			RequireArch:     cfg.RequireArch,
-			RequireWaveMode: cfg.RequireWaveMode,
 		})
 		if len(hits) > 0 {
 			rep.KBHits = len(hits)
 			var sb strings.Builder
-			if cfg.UseKBIndexCatalog {
-				sb.WriteString("## Reference Patterns (KB Index — call `kb_get(id)` for full untruncated card)\n")
-				sb.WriteString(kb.FormatIndexCatalog(hits, 900) + "\n")
-			} else {
-				sb.WriteString("## Reference Patterns (KB)\n")
-				for _, h := range hits {
-					sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 1400)))
-				}
+			sb.WriteString("## Reference Patterns (KB)\n")
+			for _, h := range hits {
+				sb.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", h.ID, oneLine(h.Title, 80), oneLine(h.Snippet, 1400)))
 			}
 			optionalSections = append(optionalSections, sb.String())
 		}

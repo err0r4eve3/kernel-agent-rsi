@@ -10,10 +10,8 @@ import (
 type GateVerdict string
 
 const (
-	VerdictInsert   GateVerdict = "insert"
-	VerdictConfirm  GateVerdict = "confirm"
-	VerdictConflict GateVerdict = "conflict"
-	VerdictReject   GateVerdict = "reject"
+	VerdictInsert GateVerdict = "insert"
+	VerdictReject GateVerdict = "reject"
 )
 
 // CandidateCard is the structured representation evaluated by the decoupled 4-track gate.

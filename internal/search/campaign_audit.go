@@ -329,6 +329,33 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	}
 	addCheck("attribution_settlement", unsettled == 0, fmt.Sprintf("unsettled_scored_submissions=%d", unsettled))
 
+	// 11. Diagnostic IR event log readability (closes write/read loop on diag_ir_events.jsonl).
+	diagIRPath := filepath.Join(campDir, "diag_ir_events.jsonl")
+	diagIRCount := 0
+	diagIROK := true
+	diagIRDetail := "events=0"
+	if raw, rerr := os.ReadFile(diagIRPath); rerr == nil {
+		for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(ln) == "" {
+				continue
+			}
+			var ev map[string]any
+			if jerr := json.Unmarshal([]byte(ln), &ev); jerr != nil {
+				diagIROK = false
+				diagIRDetail = fmt.Sprintf("corrupt diag_ir_events.jsonl line: %v", jerr)
+				break
+			}
+			diagIRCount++
+		}
+		if diagIROK {
+			diagIRDetail = fmt.Sprintf("events=%d", diagIRCount)
+		}
+	} else if !os.IsNotExist(rerr) {
+		diagIROK = false
+		diagIRDetail = fmt.Sprintf("cannot read diag_ir_events.jsonl: %v", rerr)
+	}
+	addCheck("diag_ir_events", diagIROK, diagIRDetail)
+
 	return rep, nil
 }
 

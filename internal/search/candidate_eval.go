@@ -34,7 +34,6 @@ type candidateEval struct {
 	fam        string
 	outcome    *evalOutcome
 
-	attempt      int
 	autofixCount int
 	prop         ProposalResponse
 	diagTrace    string
@@ -145,7 +144,7 @@ func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {
 			c.diagTrace = fmt.Sprintf("trivial no-op rejected (%s): %s; alter memory access, tiling, control flow, or GPU primitives", tr.Reason, tr.Detail)
 			r.recordFailureDigest(c.diagTrace)
 			c.outcome.summary = "trivial reject: " + tr.Reason
-			if c.attempt == 0 && r.cfg.MaxRepairAttempts == 0 {
+			if r.cfg.MaxRepairAttempts == 0 {
 				return attemptDone
 			}
 			return attemptRepair

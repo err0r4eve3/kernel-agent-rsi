@@ -20,7 +20,6 @@ import json
 import math
 import re
 import shutil
-import sys
 import tarfile
 from collections import Counter
 from email.utils import parsedate_to_datetime

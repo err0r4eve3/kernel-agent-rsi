@@ -40,7 +40,7 @@ func TestGPUProbeMockAndRegistryPreflight(t *testing.T) {
 	}
 	reg := NewRegistry().WithStore(db)
 	reg.Register(gp)
-	reg.Register(NewFuncProbe("ok-fn", KindEndpoint, func(_ context.Context) Report {
+	reg.Register(NewFuncProbe("ok-fn", KindEnvironment, func(_ context.Context) Report {
 		return Report{Status: StatusPass, Metrics: map[string]any{"ok": true}}
 	}))
 

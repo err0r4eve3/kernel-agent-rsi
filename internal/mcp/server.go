@@ -15,7 +15,6 @@ import (
 	"syscall"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -162,16 +161,9 @@ type rpcError struct {
 }
 
 func (s *Server) sharedToolRegistry(parentSource, filePath string) *tools.Registry {
-	var kbs *kb.Store
-	if kbDir := kb.DiscoverDir(s.KBDir); kbDir != "" {
-		if _, err := os.Stat(kbDir); err == nil {
-			kbs, _ = kb.Load(kbDir)
-		}
-	}
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
 		Verifier:           s.Verifier,
 		Memory:             s.Memory,
-		KB:                 kbs,
 		PublicHardwareDirs: []string{memory.DiscoverPublicHardwareDir(s.HardwareDir)},
 		SourceProvider: func() tools.SourceSnapshot {
 			return tools.SourceSnapshot{ParentSource: parentSource, FilePath: filePath}

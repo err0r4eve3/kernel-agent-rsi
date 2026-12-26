@@ -30,7 +30,6 @@ type ProposalResponse struct {
 	TotalMs         int64              `json:"total_ms,omitempty"`
 	Batch           []ProposalResponse `json:"batch,omitempty"`
 	AutofixCount    int                `json:"autofix_count,omitempty"`
-	precheckedDraft bool
 }
 
 type loopSnapshot struct {
@@ -177,7 +176,7 @@ func checkSearchPatchGuard(parentSrc, candSrc string, prop ProposalResponse, cfg
 	if cfg.SkipT0 {
 		return ""
 	}
-	if cfg.ForbidWholeFile && !prop.precheckedDraft && strings.TrimSpace(prop.CandidateSource) != "" {
+	if cfg.ForbidWholeFile && strings.TrimSpace(prop.CandidateSource) != "" {
 		return "whole-file rewrite (candidate_source) is disabled; submit minimal SEARCH/REPLACE edits"
 	}
 	if cfg.MaxEdits > 0 && (len(prop.Edits)+len(prop.HashlineEdits)) > cfg.MaxEdits {

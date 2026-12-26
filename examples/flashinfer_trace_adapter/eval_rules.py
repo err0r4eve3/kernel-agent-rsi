@@ -142,11 +142,6 @@ def verify_bucket_conservation(offsets: list, expected_counts: list, total_rows=
     return None
 
 
-def seed_input_digest(seed: int, case_id: int, slot: str) -> str:
-    h = hashlib.sha256(f"{seed}:{case_id}:{slot}".encode()).hexdigest()
-    return h
-
-
 def uses_nondeterministic_atomics(source_text: str) -> bool:
     """Return True if candidate source (ignoring single-line comments) uses atomic RMW ops."""
     if not source_text:

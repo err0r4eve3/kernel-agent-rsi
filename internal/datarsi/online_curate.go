@@ -238,21 +238,26 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		isHardFault := v == "COMPILE_ERROR" || v == "SANITIZER_ERROR" || (v == "REJECTED_T0" && !strings.Contains(strings.ToLower(t.FailClass), "syntax"))
 		isClearRegression := (v == "REGRESSION" || v == "REJECTED_T1") && t.SpeedupPct <= -8.0
 		if isHardFault || isClearRegression {
+			subRef := firstNonEmpty(t.SubmissionID, t.EpisodeID)
 			effArch := firstNonEmpty(t.ArchTag, inferredArch)
 			archLabel := firstNonEmpty(effArch, "unknown-arch")
 			antiContent := fmt.Sprintf("Avoid [%s] %s/%s: %s (%+.1f%%)", archLabel, firstNonEmpty(t.Family, "opt"), firstNonEmpty(t.FailClass, v), v, t.SpeedupPct)
 			deltas = append(deltas, store.PlaybookDelta{
-				Action:  "add",
-				Scope:   cfg.Scope,
-				Section: "anti-strategy",
-				Content: antiContent,
+				Action:       "add",
+				Scope:        cfg.Scope,
+				Section:      "anti-strategy",
+				Content:      antiContent,
+				CampaignID:   cfg.CampaignID,
+				SubmissionID: subRef,
 			})
 			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
 				deltas = append(deltas, store.PlaybookDelta{
-					Action:  "add",
-					Scope:   "global",
-					Section: "anti-strategy",
-					Content: antiContent,
+					Action:       "add",
+					Scope:        "global",
+					Section:      "anti-strategy",
+					Content:      antiContent,
+					CampaignID:   cfg.CampaignID,
+					SubmissionID: subRef,
 				})
 			}
 		}
@@ -269,17 +274,19 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx)", inferredArch, cl.FailClass, cl.Signature, cl.Count)
 		}
 		deltas = append(deltas, store.PlaybookDelta{
-			Action:  "add",
-			Scope:   cfg.Scope,
-			Section: "pitfall",
-			Content: pitContent,
+			Action:     "add",
+			Scope:      cfg.Scope,
+			Section:    "pitfall",
+			Content:    pitContent,
+			CampaignID: cfg.CampaignID,
 		})
 		if cfg.Scope != "global" && isValidArchForGlobal(inferredArch) {
 			deltas = append(deltas, store.PlaybookDelta{
-				Action:  "add",
-				Scope:   "global",
-				Section: "pitfall",
-				Content: pitContent,
+				Action:     "add",
+				Scope:      "global",
+				Section:    "pitfall",
+				Content:    pitContent,
+				CampaignID: cfg.CampaignID,
 			})
 		}
 	}

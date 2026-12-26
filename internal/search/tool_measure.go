@@ -26,8 +26,6 @@ const (
 
 const (
 	maxToolErrorBytes = 1200 // compiler or checker text per distinct error in a quick_eval reply
-	maxTrialBytes     = 600  // one unsubmitted draft in the feedback of the next turn
-	maxTrialDiffBytes = 360
 )
 
 type quickEvalParentKey struct{}
@@ -582,7 +580,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"], res["diag_hint"] = "PASS_SLOWER", "Correct, but no faster than the baseline; profile it or try a structural change."
 	}
 	if passed && subset {
-		res["note"] = fmt.Sprintf("speedups cover %d of %d cases; run quick_eval without `cases` before you submit", len(covered), len(r.cfg.Cases))
+		res["note"] = fmt.Sprintf("speedups cover %d of %d cases; run campaign_submit with purpose=\"quick\" and omit cases before full score promotion", len(covered), len(r.cfg.Cases))
 	}
 	slices.SortStableFunc(receipts, func(a, b caseReceipt) int { // failures first, then the slowest
 		if a.Correct != b.Correct {

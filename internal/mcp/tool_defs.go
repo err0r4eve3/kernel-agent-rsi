@@ -40,17 +40,18 @@ func defaultMCPAnnotations(name string) *tools.ToolAnnotations {
 	}
 }
 
-// sharedToolDefs lists the shared-registry tools served by toolShared. MCP has no active kernel,
-// so the schemas also offer path as a way to name the parent source.
+// sharedToolDefs lists the shared-registry tools delegated by MCP (single schema source).
+// For source-editing tools, MCP also accepts path, source, parent_source, and file_path.
 func (s *Server) sharedToolDefs() []map[string]any {
 	var defs []map[string]any
 	for _, def := range s.sharedToolRegistry("", "").MCPTools() {
-		if def["name"] != "lint_and_check_patch" && def["name"] != "read_hashlines" {
-			continue
+		name, _ := def["name"].(string)
+		if name == "lint_and_check_patch" || name == "read_hashlines" {
+			props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			props["path"] = map[string]any{"type": "string", "description": "File to read the parent source from. Give either path or source."}
+			props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
+			delete(props, "file_path")
 		}
-		props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
-		props["path"] = map[string]any{"type": "string", "description": "File to read the parent source from. Give either path or source."}
-		props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
 		defs = append(defs, def)
 	}
 	return defs
@@ -160,6 +161,7 @@ func evaluationToolDefs() []map[string]any {
 					"flush_bytes":           map[string]any{"type": "integer"},
 					"family":                map[string]any{"type": "string"},
 					"oracle_version":        map[string]any{"type": "string"},
+					"early_stop_lambda":     map[string]any{"type": "number"},
 				},
 				"required": []string{"control_path", "candidate_path", "cases"},
 			},
@@ -237,43 +239,6 @@ func knowledgeToolDefs() []map[string]any {
 					"dir": map[string]any{"type": "string"},
 				},
 				"required": []string{"id"},
-			},
-		},
-		{
-			"name":        "hw_get",
-			"description": "Look up hardware fingerprint profiles (public seed + local .karsi/memory/hardware/) and compact verified summary.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"profile_id":  map[string]any{"type": "string"},
-					"arch":        map[string]any{"type": "string"},
-					"device_name": map[string]any{"type": "string"},
-					"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
-					"max_bytes":   map[string]any{"type": "integer", "default": 1200},
-				},
-			},
-		},
-		{
-			"name":        "hw_record",
-			"description": "Record a measured hardware metric or qualitative finding. Verified entries require episode_id or raw_evidence.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"profile_id":   map[string]any{"type": "string"},
-					"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
-					"key":          map[string]any{"type": "string"},
-					"value":        map[string]any{"type": "number"},
-					"unit":         map[string]any{"type": "string"},
-					"scope":        map[string]any{"type": "string", "enum": []string{"hardware", "toolchain"}},
-					"method":       map[string]any{"type": "string"},
-					"status":       map[string]any{"type": "string", "enum": []string{"verified", "tentative", "stale", "refuted"}},
-					"category":     map[string]any{"type": "string"},
-					"summary":      map[string]any{"type": "string"},
-					"notes":        map[string]any{"type": "string"},
-					"episode_id":   map[string]any{"type": "string"},
-					"raw_evidence": map[string]any{"type": "string"},
-				},
-				"required": []string{"profile_id", "kind"},
 			},
 		},
 	}

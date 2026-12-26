@@ -19,7 +19,6 @@ const (
 	StrategyBeam       Strategy = "beam"
 	StrategyMCTS       Strategy = "mcts"
 	StrategyMAPElites  Strategy = "map-elites"
-	StrategyEvo        Strategy = "evo"
 	StrategySingleTree Strategy = "single-tree"
 )
 

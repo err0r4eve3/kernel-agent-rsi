@@ -35,7 +35,7 @@ var cliSubcmdSpecs = []subcmdSpec{
 	{TopCmd: "hw", File: "cmd_hw.go", Funcs: []string{"cmdHW"}},
 	{TopCmd: "bench", File: "cmd_bench.go", Funcs: []string{"cmdBench"}},
 	{TopCmd: "queue", File: "cmd_queue_rsi.go", Funcs: []string{"cmdQueue"}},
-	{TopCmd: "rsi", File: "cmd_rsi.go", Funcs: []string{"cmdRSI"}},
+	{TopCmd: "rsi", File: "cmd_rsi.go", Funcs: []string{"cmdRSI", "cmdRSIMemory"}},
 	{TopCmd: "review", File: "cmd_ctl.go", Funcs: []string{"cmdReview"}},
 	{TopCmd: "harness", File: "cmd_ctl.go", Funcs: []string{"cmdHarness"}},
 	{TopCmd: "gateway", File: "cmd_ctl.go", Funcs: []string{"cmdGateway"}},

@@ -345,11 +345,13 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, samples: int = 5) -> int:
+def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, samples: int = 5, flush_bytes: int = 0) -> int:
     batches = [str(_CASE_BY_ID[cid]["batch"]) for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
     env["KARSI_BENCH_SEED"] = str(seed)
+    if flush_bytes > 0:
+        env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
     bench_cmd = env.get("C600_MOE_BENCH_CMD", "").strip()
     if not bench_cmd:
         sys.stderr.write("missing C600_MOE_BENCH_CMD for host MoE evaluation\n")
@@ -375,6 +377,17 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
         qa = verify_moe_qa_report(doc, batches)
+        batch_to_cid = {_CASE_BY_ID[cid]["batch"]: cid for cid in ids}
+        mapped_failures = []
+        for fmsg in qa.get("failures", []):
+            m = re.match(r"^B(\d+):\s*(.*)$", fmsg)
+            if m and int(m.group(1)) in batch_to_cid:
+                bval = int(m.group(1))
+                mapped_failures.append(f"case{batch_to_cid[bval]} (B{bval}): {m.group(2)}")
+            else:
+                mapped_failures.append(fmsg)
+        if not qa["passed"] and mapped_failures:
+            sys.stderr.write("check-multi failed: " + " | ".join(mapped_failures) + "\n")
         print(json.dumps({"passed": qa["passed"], "qa": qa}))
         return 0 if qa["passed"] else 1
 
@@ -403,6 +416,8 @@ def normalize_bench_cases(
             "samples_us": vals,
             "gpu_event_us": sum(vals) / len(vals),
         }
+        if "pre_call_flushes" in row:
+            entry["pre_call_flushes"] = int(row["pre_call_flushes"])
         if res_info:
             entry["n_regs"] = max((int(r.get("mtregs", 0)) for r in res_info), default=0)
             entry["n_spills"] = sum(int(r.get("spill_bytes", 0)) for r in res_info)
@@ -420,7 +435,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="karsi-c600-moe-bench-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=args.samples)
+        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0))
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -440,7 +455,7 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     cid = int(args.case)
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples))
+        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0)))
     if rc != 0:
         return rc
     entry = json.loads(buf.getvalue())["cases"][str(cid)]
@@ -547,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bs.add_argument("--case", type=int, required=True)
     p_bs.add_argument("--seed", default="0")
     p_bs.add_argument("--samples", type=int, default=5)
+    p_bs.add_argument("--flush-bytes", type=int, default=0)
     p_bs.set_defaults(func=cmd_bench_single)
 
     p_bm = sub.add_parser("bench-multi")
@@ -554,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bm.add_argument("--cases", default="")
     p_bm.add_argument("--seed", default="0")
     p_bm.add_argument("--samples", type=int, default=5)
+    p_bm.add_argument("--flush-bytes", type=int, default=0)
     p_bm.set_defaults(func=cmd_bench_multi)
 
     p_pr = sub.add_parser("profile")

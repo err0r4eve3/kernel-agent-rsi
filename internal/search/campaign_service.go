@@ -466,12 +466,14 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 				}
 			}
 			if !matched {
-				_ = db.SaveHarnessVersion(ctx, store.HarnessVersion{
+				if serr := db.SaveHarnessVersion(ctx, store.HarnessVersion{
 					ID:          harnessVersionID,
 					SurfaceHash: surfaceHash,
 					Adopted:     true,
 					Notes:       "auto-pinned at campaign start " + a.Campaign,
-				})
+				}); serr != nil {
+					recordEngineRSIFailure(ctx, db, a.Campaign, "harness:save_version_failed", serr)
+				}
 			}
 		}
 	}
@@ -488,11 +490,13 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
-	_ = gateway.WriteRouteState(l.Dir, gateway.RouteState{
+	if werr := gateway.WriteRouteState(l.Dir, gateway.RouteState{
 		Campaign:        a.Campaign,
 		Phase:           "explore",
 		RecommendedTier: "strong",
-	})
+	}); werr != nil {
+		recordEngineRSIFailure(ctx, db, a.Campaign, "gateway:write_route_state_failed", werr)
+	}
 	rawView, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
 	if err != nil {
 		return nil, err
@@ -2200,7 +2204,9 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 	if o.DB != nil {
 		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
 			rs := computeCampaignRouteState(o.ID, allSubs, sub, pol)
-			_ = gateway.WriteRouteState(o.Dir, rs)
+			if werr := gateway.WriteRouteState(o.Dir, rs); werr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "gateway:write_route_state_failed", werr)
+			}
 			if out.NextState != nil {
 				out.NextState.RoutedTier = rs.RecommendedTier
 			}

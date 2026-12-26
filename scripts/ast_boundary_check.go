@@ -1,15 +1,25 @@
-// Command ast_boundary_check enforces SQLite table read/write closure (C8),
-// zero orphan exported functions/methods across internal/* (C9), and focused
-// MCP <hint> tool reachability (C10) using Go's standard go/parser and go/ast
-// packages (zero CGO, zero Python).
+// Command ast_boundary_check enforces structural integrity gates across the
+// kernel-agent-rsi repository using Go's standard go/parser, go/ast, and go/types
+// packages (zero CGO, zero Python, zero third-party deps):
+//   - C8:  SQLite table (including VIRTUAL TABLE) read/write closure
+//   - C9:  Whole-program go/types reachability from cmd main/init (C9a funcs/methods, C9b types/consts/vars/untagged fields)
+//   - C10: Focused MCP tool reachability & removed inner-loop tool ban across hints, prompts, skills, and templates
+//   - C12: Primary CampaignService & campaign run entrypoint closure with go/types-qualified call graph BFS
+//   - C13: Auto-discovered persistent .json/.jsonl state artifact R/W closure
+//   - C14: JSON contract fidelity on gate-retest scoring decoders
+//   - C15: No silent error drop (`_ =`) on core RSI/ledger calls across internal/search and internal/rsi/gate.go
+//   - C16: MCP builtin registry delegation uniqueness & handler <-> inputSchema parameter parity
+//   - C17: Go <-> Rust IPC opcode & ArchSpec field bi-directional parity
 package main
 
 import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +28,155 @@ import (
 	"strconv"
 	"strings"
 )
+
+type pkgInfo struct {
+	importPath string
+	relDir     string
+	files      []*ast.File
+	filePaths  []string
+	pkg        *types.Package
+	info       *types.Info
+}
+
+type hybridImporter struct {
+	modPath string
+	pkgs    map[string]*types.Package
+	std     types.Importer
+}
+
+func (h *hybridImporter) Import(path string) (*types.Package, error) {
+	if p, ok := h.pkgs[path]; ok {
+		return p, nil
+	}
+	if h.modPath != "" && strings.HasPrefix(path, h.modPath+"/") {
+		return nil, fmt.Errorf("internal package %s not checked yet", path)
+	}
+	// External third-party packages (e.g. modernc.org/sqlite imported only via blank `_`)
+	// do not always have precompiled .a caches under CGO_ENABLED=0; stub them cleanly.
+	if strings.Contains(path, ".") {
+		stub := types.NewPackage(path, filepath.Base(path))
+		stub.MarkComplete()
+		h.pkgs[path] = stub
+		return stub, nil
+	}
+	return h.std.Import(path)
+}
+
+type repoTypes struct {
+	root    string
+	modPath string
+	fset    *token.FileSet
+	pkgs    map[string]*pkgInfo
+	dirs    []string
+}
+
+func loadRepoTypes(root string) *repoTypes {
+	modPath := readModulePath(root)
+	rt := &repoTypes{
+		root:    root,
+		modPath: modPath,
+		fset:    token.NewFileSet(),
+		pkgs:    map[string]*pkgInfo{},
+	}
+	for _, top := range []string{"internal", "cmd"} {
+		base := filepath.Join(root, top)
+		if !dirExists(base) {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			relDir, _ := filepath.Rel(root, filepath.Dir(path))
+			relDir = filepath.ToSlash(relDir)
+			af, perr := parser.ParseFile(rt.fset, path, nil, 0)
+			if perr != nil {
+				return nil
+			}
+			pi := rt.pkgs[relDir]
+			if pi == nil {
+				ip := relDir
+				if modPath != "" {
+					ip = modPath + "/" + relDir
+				}
+				pi = &pkgInfo{importPath: ip, relDir: relDir}
+				rt.pkgs[relDir] = pi
+			}
+			pi.files = append(pi.files, af)
+			pi.filePaths = append(pi.filePaths, path)
+			return nil
+		})
+	}
+	for d := range rt.pkgs {
+		rt.dirs = append(rt.dirs, d)
+	}
+	sort.Strings(rt.dirs)
+
+	imp := &hybridImporter{
+		modPath: modPath,
+		pkgs:    map[string]*types.Package{},
+		std:     importer.Default(),
+	}
+	done := map[string]bool{}
+	var check func(string)
+	check = func(relDir string) {
+		if done[relDir] {
+			return
+		}
+		pi := rt.pkgs[relDir]
+		if pi == nil || len(pi.files) == 0 {
+			return
+		}
+		done[relDir] = true
+		if modPath != "" {
+			for _, f := range pi.files {
+				for _, im := range f.Imports {
+					ip := strings.Trim(im.Path.Value, `"`)
+					if strings.HasPrefix(ip, modPath+"/") {
+						check(strings.TrimPrefix(ip, modPath+"/"))
+					}
+				}
+			}
+		}
+		info := &types.Info{
+			Defs:       map[*ast.Ident]types.Object{},
+			Uses:       map[*ast.Ident]types.Object{},
+			Selections: map[*ast.SelectorExpr]*types.Selection{},
+			Types:      map[ast.Expr]types.TypeAndValue{},
+		}
+		cfg := types.Config{
+			Importer:                 imp,
+			DisableUnusedImportCheck: true,
+			Error:                    func(error) {},
+		}
+		pkgName := pi.files[0].Name.Name
+		tp, _ := cfg.Check(pi.importPath, rt.fset, pi.files, info)
+		if tp != nil {
+			tp.SetName(pkgName)
+			imp.pkgs[pi.importPath] = tp
+			pi.pkg = tp
+			pi.info = info
+		}
+	}
+	for _, d := range rt.dirs {
+		check(d)
+	}
+	return rt
+}
+
+func readModulePath(root string) string {
+	b, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "module ") {
+			return strings.TrimSpace(strings.TrimPrefix(ln, "module "))
+		}
+	}
+	return ""
+}
 
 var stdInterfaceMethods = map[string]bool{
 	"Error":         true,
@@ -45,31 +204,19 @@ var stdInterfaceMethods = map[string]bool{
 	"Scan":          true,
 	"Value":         true,
 	"Set":           true,
-	"Reset":         true,
-}
-
-type exportedFunc struct {
-	pkgDir   string
-	relFile  string
-	line     int
-	recvType string
-	name     string
-	selfRefs int
 }
 
 func main() {
 	var root string
-	var checkTables bool
-	var checkExports bool
-	var checkHints bool
-	var checkPrimary bool
-	var checkAuditChains bool
+	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
-	flag.BoolVar(&checkExports, "exports", true, "run C9 zero-orphan-exports check")
-	flag.BoolVar(&checkHints, "hints", true, "run C10 focused MCP <hint> tool reachability check")
+	flag.BoolVar(&checkExports, "exports", true, "run C9 go/types reachability and dead-symbol check")
+	flag.BoolVar(&checkHints, "hints", true, "run C10 focused MCP hint/prompt/skill reachability check")
 	flag.BoolVar(&checkPrimary, "primary", true, "run C12 primary campaign entrypoint & surface/partition closure check")
-	flag.BoolVar(&checkAuditChains, "audit-chains", true, "run C13-C15 persistent JSON R/W closure, JSON schema fidelity, and no-silent-RSI-error-drop checks")
+	flag.BoolVar(&checkAuditChains, "audit-chains", true, "run C13-C15 persistent JSON/JSONL R/W, schema fidelity, and no-silent-error checks")
+	flag.BoolVar(&checkMCP, "mcp-parity", true, "run C16 MCP builtin uniqueness and schema/handler parity check")
+	flag.BoolVar(&checkRust, "rust-parity", true, "run C17 Go <-> Rust IPC opcode and ArchSpec parity check")
 	flag.Parse()
 
 	absRoot, err := filepath.Abs(root)
@@ -78,28 +225,35 @@ func main() {
 		os.Exit(1)
 	}
 
+	rt := loadRepoTypes(absRoot)
 	fails := 0
 	if checkTables {
 		fails += runTableClosureCheck(absRoot)
 	}
 	if checkExports {
-		fails += runOrphanExportCheck(absRoot)
+		fails += runWholeProgramReachabilityCheck(rt)
 	}
 	if checkHints {
 		fails += runHintToolReachabilityCheck(absRoot)
 	}
 	if checkPrimary {
-		fails += runPrimaryEntrypointClosureCheck(absRoot)
+		fails += runPrimaryEntrypointClosureCheck(rt)
 	}
 	if checkAuditChains {
 		fails += runAuditChainGates(absRoot)
+	}
+	if checkMCP {
+		fails += runMCPParityCheck(absRoot)
+	}
+	if checkRust {
+		fails += runGoRustParityCheck(absRoot)
 	}
 	if fails > 0 {
 		os.Exit(1)
 	}
 }
 
-var createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b`)
+var createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b`)
 
 func runTableClosureCheck(root string) int {
 	type tableOrigin struct {
@@ -152,14 +306,11 @@ func runTableClosureCheck(root string) int {
 	var sqlLiterals []string
 	for _, sub := range []string{"internal", "cmd"} {
 		base := filepath.Join(root, sub)
-		if _, err := os.Stat(base); err != nil {
+		if !dirExists(base) {
 			continue
 		}
 		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
 			af, perr := parser.ParseFile(fset, path, nil, 0)
@@ -184,7 +335,7 @@ func runTableClosureCheck(root string) int {
 	for _, t := range tables {
 		qName := regexp.QuoteMeta(t.name)
 		writeRe := regexp.MustCompile(`(?is)\b(?:INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+[A-Z]+)?|DELETE\s+FROM)\s+` + qName + `\b`)
-		readRe := regexp.MustCompile(`(?is)\b(?:FROM|JOIN)\s+` + qName + `\b`)
+		readRe := regexp.MustCompile(`(?is)\b(?:FROM|JOIN|MATCH)\s+` + qName + `\b|` + qName + `\s+MATCH\b`)
 		deleteStripRe := regexp.MustCompile(`(?is)\bDELETE\s+FROM\s+` + qName + `\b`)
 
 		writers := 0
@@ -228,200 +379,323 @@ func stripDDLStatements(s string) string {
 	return ddlStmtRe.ReplaceAllString(s, "")
 }
 
-func runOrphanExportCheck(root string) int {
-	fset := token.NewFileSet()
-	var funcs []*exportedFunc
-	ifaceMethods := map[string]bool{}
-	for k, v := range stdInterfaceMethods {
-		ifaceMethods[k] = v
+// runWholeProgramReachabilityCheck implements C9 using go/types:
+//   - C9a: Every func/method in internal/* and cmd/* must be transitively reachable from cmd/*/main(),
+//     init(), package-level var initializers, or genuine standard/called interface implementations.
+//   - C9b: Zero unused types, consts, package-level vars, or 0-read untagged struct fields.
+func runWholeProgramReachabilityCheck(rt *repoTypes) int {
+	if len(rt.dirs) == 0 {
+		fmt.Println("PASS [C9 zero-orphan-exports] (0 packages)")
+		return 0
 	}
 
-	identRefs := map[string]int{}
+	var allFuncs []*types.Func
+	funcLoc := map[*types.Func]string{}
+	adj := map[*types.Func]map[*types.Func]bool{}
+	var roots []*types.Func
+	ifaceMethodCallNames := map[string]bool{}
+	var calledIfaces []*types.Interface
 
-	type parsedUnit struct {
-		relFile string
-		pkgDir  string
-		file    *ast.File
+	addEdge := func(from, to *types.Func) {
+		if from == nil || to == nil {
+			return
+		}
+		if adj[from] == nil {
+			adj[from] = map[*types.Func]bool{}
+		}
+		adj[from][to] = true
 	}
-	var units []parsedUnit
 
-	for _, sub := range []string{"internal", "cmd"} {
-		base := filepath.Join(root, sub)
-		if _, err := os.Stat(base); err != nil {
+	hasCmdMain := false
+	for _, d := range rt.dirs {
+		pi := rt.pkgs[d]
+		if pi.info == nil {
 			continue
 		}
-		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return nil
-			}
-			af, perr := parser.ParseFile(fset, path, nil, 0)
-			if perr != nil {
-				return nil
-			}
-			rel, _ := filepath.Rel(root, path)
-			rel = filepath.ToSlash(rel)
-			units = append(units, parsedUnit{
-				relFile: rel,
-				pkgDir:  filepath.ToSlash(filepath.Dir(rel)),
-				file:    af,
-			})
-			return nil
-		})
-	}
-
-	declIdents := map[*ast.Ident]bool{}
-	for _, u := range units {
-		ast.Inspect(u.file, func(n ast.Node) bool {
-			it, ok := n.(*ast.InterfaceType)
-			if !ok || it.Methods == nil {
-				return true
-			}
-			for _, field := range it.Methods.List {
-				for _, name := range field.Names {
-					if name != nil && ast.IsExported(name.Name) {
-						ifaceMethods[name.Name] = true
-						declIdents[name] = true
+		for _, f := range pi.files {
+			for _, decl := range f.Decls {
+				switch dd := decl.(type) {
+				case *ast.FuncDecl:
+					if dd.Name == nil {
+						continue
+					}
+					fnObj, ok := pi.info.Defs[dd.Name].(*types.Func)
+					if !ok || fnObj == nil {
+						continue
+					}
+					pos := rt.fset.Position(dd.Pos())
+					rel, _ := filepath.Rel(rt.root, pos.Filename)
+					qual := fnObj.Name()
+					if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Recv() != nil {
+						qual = types.TypeString(sig.Recv().Type(), func(*types.Package) string { return "" }) + "." + fnObj.Name()
+					}
+					allFuncs = append(allFuncs, fnObj)
+					funcLoc[fnObj] = fmt.Sprintf("%s:%d %s", filepath.ToSlash(rel), pos.Line, qual)
+					if dd.Name.Name == "init" || (strings.HasPrefix(d, "cmd/") && dd.Name.Name == "main") {
+						roots = append(roots, fnObj)
+						if strings.HasPrefix(d, "cmd/") && dd.Name.Name == "main" {
+							hasCmdMain = true
+						}
+					}
+					if dd.Body != nil {
+						ast.Inspect(dd.Body, func(n ast.Node) bool {
+							id, ok := n.(*ast.Ident)
+							if !ok {
+								return true
+							}
+							u, ok := pi.info.Uses[id].(*types.Func)
+							if !ok || u == nil {
+								return true
+							}
+							addEdge(fnObj, u)
+							if sig, ok := u.Type().(*types.Signature); ok && sig.Recv() != nil {
+								if iface, isIface := sig.Recv().Type().Underlying().(*types.Interface); isIface {
+									ifaceMethodCallNames[u.Name()] = true
+									calledIfaces = append(calledIfaces, iface)
+								}
+							}
+							return true
+						})
+					}
+				case *ast.GenDecl:
+					for _, sp := range dd.Specs {
+						vs, ok := sp.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, val := range vs.Values {
+							ast.Inspect(val, func(n ast.Node) bool {
+								if id, ok := n.(*ast.Ident); ok {
+									if u, ok := pi.info.Uses[id].(*types.Func); ok && u != nil {
+										roots = append(roots, u)
+									}
+								}
+								return true
+							})
+						}
 					}
 				}
 			}
-			return true
-		})
+		}
+	}
 
-		for _, decl := range u.file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Name == nil {
-				continue
+	// Only treat methods as roots if they satisfy a stdlib interface OR genuinely implement
+	// a repo interface whose method was actually invoked via interface dispatch.
+	for _, fn := range allFuncs {
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			continue
+		}
+		if stdInterfaceMethods[fn.Name()] {
+			roots = append(roots, fn)
+			continue
+		}
+		if !ifaceMethodCallNames[fn.Name()] {
+			continue
+		}
+		recvT := sig.Recv().Type()
+		ptrT := recvT
+		if _, isPtr := recvT.(*types.Pointer); !isPtr {
+			ptrT = types.NewPointer(recvT)
+		}
+		for _, iface := range calledIfaces {
+			if types.Implements(recvT, iface) || types.Implements(ptrT, iface) {
+				roots = append(roots, fn)
+				break
 			}
-			declIdents[fd.Name] = true
-			if !strings.HasPrefix(u.pkgDir, "internal/") {
-				continue
+		}
+	}
+
+	// Collect object uses and field reads across non-test code (for C9b and fixtures without cmd/main).
+	useCount := map[types.Object]int{}
+	fieldReads := map[*types.Var]int{}
+	selfUse := map[types.Object]int{}
+
+	for _, d := range rt.dirs {
+		pi := rt.pkgs[d]
+		if pi.info == nil {
+			continue
+		}
+		for _, obj := range pi.info.Uses {
+			if obj != nil {
+				useCount[obj]++
 			}
-			if !ast.IsExported(fd.Name.Name) {
-				continue
+		}
+		for _, f := range pi.files {
+			writeIdents := map[*ast.Ident]bool{}
+			readWriteIdents := map[*ast.Ident]bool{}
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.KeyValueExpr:
+					if id, ok := x.Key.(*ast.Ident); ok {
+						if _, isField := pi.info.Uses[id].(*types.Var); isField {
+							writeIdents[id] = true
+						}
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range x.Lhs {
+						if sel, ok := lhs.(*ast.SelectorExpr); ok {
+							if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
+								writeIdents[sel.Sel] = true
+							} else {
+								readWriteIdents[sel.Sel] = true
+							}
+						}
+					}
+				case *ast.UnaryExpr:
+					if x.Op == token.AND {
+						if sel, ok := x.X.(*ast.SelectorExpr); ok {
+							writeIdents[sel.Sel] = true
+						}
+					}
+				case *ast.IncDecStmt:
+					if sel, ok := x.X.(*ast.SelectorExpr); ok {
+						readWriteIdents[sel.Sel] = true
+					}
+				}
+				return true
+			})
+			for id, obj := range pi.info.Uses {
+				v, ok := obj.(*types.Var)
+				if !ok || !v.IsField() {
+					continue
+				}
+				if readWriteIdents[id] || !writeIdents[id] {
+					fieldReads[v]++
+				}
 			}
-			recv := ""
-			if fd.Recv != nil && len(fd.Recv.List) > 0 {
-				recv = recvTypeName(fd.Recv.List[0].Type)
-			}
-			pos := fset.Position(fd.Pos())
-			ef := &exportedFunc{
-				pkgDir:   u.pkgDir,
-				relFile:  u.relFile,
-				line:     pos.Line,
-				recvType: recv,
-				name:     fd.Name.Name,
-			}
-			if fd.Body != nil {
+			for _, decl := range f.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Body == nil {
+					continue
+				}
+				fnObj := pi.info.Defs[fd.Name]
+				if fnObj == nil {
+					continue
+				}
 				ast.Inspect(fd.Body, func(n ast.Node) bool {
-					if id, ok := n.(*ast.Ident); ok && id.Name == fd.Name.Name {
-						ef.selfRefs++
+					if id, ok := n.(*ast.Ident); ok && pi.info.Uses[id] == fnObj {
+						selfUse[fnObj]++
 					}
 					return true
 				})
 			}
-			funcs = append(funcs, ef)
 		}
+	}
 
-		for _, decl := range u.file.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok {
+	var badMsgs []string
+	if hasCmdMain {
+		visited := map[*types.Func]bool{}
+		queue := append([]*types.Func(nil), roots...)
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if visited[cur] {
 				continue
 			}
-			for _, spec := range gd.Specs {
-				switch s := spec.(type) {
-				case *ast.TypeSpec:
-					if s.Name != nil {
-						declIdents[s.Name] = true
-					}
-					if st, ok := s.Type.(*ast.StructType); ok && st.Fields != nil {
-						for _, f := range st.Fields.List {
-							for _, fn := range f.Names {
-								declIdents[fn] = true
+			visited[cur] = true
+			for nxt := range adj[cur] {
+				if !visited[nxt] {
+					queue = append(queue, nxt)
+				}
+			}
+		}
+		for _, fn := range allFuncs {
+			if !visited[fn] {
+				badMsgs = append(badMsgs, fmt.Sprintf("FAIL [C9 zero-orphan-exports] %s is unreachable from cmd main/init; wire it, or delete dead code", funcLoc[fn]))
+			}
+		}
+	} else {
+		for _, fn := range allFuncs {
+			if fn.Name() == "init" || fn.Name() == "main" {
+				continue
+			}
+			if useCount[fn]-selfUse[fn] <= 0 {
+				badMsgs = append(badMsgs, fmt.Sprintf("FAIL [C9 zero-orphan-exports] %s has 0 non-test production callers; wire it, or delete dead code", funcLoc[fn]))
+			}
+		}
+	}
+
+	// C9b: dead types, consts, package-level vars, and 0-read untagged struct fields.
+	for _, d := range rt.dirs {
+		pi := rt.pkgs[d]
+		if pi.info == nil {
+			continue
+		}
+		for _, f := range pi.files {
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					switch s := sp.(type) {
+					case *ast.TypeSpec:
+						if s.Name == nil {
+							continue
+						}
+						if obj := pi.info.Defs[s.Name]; obj != nil && useCount[obj] == 0 {
+							pos := rt.fset.Position(s.Pos())
+							rel, _ := filepath.Rel(rt.root, pos.Filename)
+							badMsgs = append(badMsgs, fmt.Sprintf("FAIL [C9 dead-symbol] %s:%d type %s has 0 non-test uses", filepath.ToSlash(rel), pos.Line, s.Name.Name))
+						}
+						if st, ok := s.Type.(*ast.StructType); ok && st.Fields != nil {
+							for _, fl := range st.Fields.List {
+								if fl.Tag != nil && strings.TrimSpace(fl.Tag.Value) != "" {
+									continue
+								}
+								for _, fn := range fl.Names {
+									v, ok := pi.info.Defs[fn].(*types.Var)
+									if !ok || v == nil {
+										continue
+									}
+									if fieldReads[v] == 0 {
+										pos := rt.fset.Position(fn.Pos())
+										rel, _ := filepath.Rel(rt.root, pos.Filename)
+										badMsgs = append(badMsgs, fmt.Sprintf("FAIL [C9 dead-symbol] %s:%d %s.%s (untagged field) has 0 non-test reads", filepath.ToSlash(rel), pos.Line, s.Name.Name, fn.Name))
+									}
+								}
+							}
+						}
+					case *ast.ValueSpec:
+						for _, vn := range s.Names {
+							if vn.Name == "_" {
+								continue
+							}
+							if obj := pi.info.Defs[vn]; obj != nil && useCount[obj] == 0 {
+								pos := rt.fset.Position(vn.Pos())
+								rel, _ := filepath.Rel(rt.root, pos.Filename)
+								badMsgs = append(badMsgs, fmt.Sprintf("FAIL [C9 dead-symbol] %s:%d %s has 0 non-test uses", filepath.ToSlash(rel), pos.Line, vn.Name))
 							}
 						}
 					}
-				case *ast.ValueSpec:
-					for _, vn := range s.Names {
-						declIdents[vn] = true
-					}
 				}
 			}
 		}
 	}
 
-	kvKeyIdents := map[*ast.Ident]bool{}
-	for _, u := range units {
-		ast.Inspect(u.file, func(n ast.Node) bool {
-			if kv, ok := n.(*ast.KeyValueExpr); ok {
-				if id, ok := kv.Key.(*ast.Ident); ok {
-					kvKeyIdents[id] = true
-				}
-			}
-			return true
-		})
-		if u.file.Name != nil {
-			declIdents[u.file.Name] = true
-		}
-		for _, imp := range u.file.Imports {
-			if imp.Name != nil {
-				declIdents[imp.Name] = true
-			}
-		}
+	sort.Strings(badMsgs)
+	for _, m := range badMsgs {
+		fmt.Println(m)
 	}
-
-	for _, u := range units {
-		ast.Inspect(u.file, func(n ast.Node) bool {
-			id, ok := n.(*ast.Ident)
-			if !ok || !ast.IsExported(id.Name) {
-				return true
-			}
-			if declIdents[id] || kvKeyIdents[id] {
-				return true
-			}
-			identRefs[id.Name]++
-			return true
-		})
+	if len(badMsgs) == 0 {
+		fmt.Printf("PASS [C9 zero-orphan-exports] (%d func/method(s) verified via go/types reachability)\n", len(allFuncs))
 	}
-
-	sort.Slice(funcs, func(i, j int) bool {
-		if funcs[i].relFile != funcs[j].relFile {
-			return funcs[i].relFile < funcs[j].relFile
-		}
-		return funcs[i].line < funcs[j].line
-	})
-
-	bad := 0
-	checked := 0
-	for _, fn := range funcs {
-		if fn.recvType != "" && ifaceMethods[fn.name] {
-			continue
-		}
-		checked++
-		refs := identRefs[fn.name] - fn.selfRefs
-		if refs <= 0 {
-			qual := fn.name
-			if fn.recvType != "" {
-				qual = fn.recvType + "." + fn.name
-			}
-			fmt.Printf("FAIL [C9 zero-orphan-exports] %s:%d %s has 0 non-test production callers; wire it into cmd/ or internal/, unexport to lowercase if package-private, or delete dead code\n",
-				fn.relFile, fn.line, qual)
-			bad++
-		}
-	}
-	if bad == 0 {
-		fmt.Printf("PASS [C9 zero-orphan-exports] (%d exported func/method(s) verified)\n", checked)
-	}
-	return bad
+	return len(badMsgs)
 }
 
 var hintToolCallRe = regexp.MustCompile(`\b([a-z][a-z0-9_]*)\s*\(`)
+var removedInnerTools = map[string]bool{
+	"quick_eval":           true,
+	"profile_kernel":       true,
+	"submit_candidate":     true,
+	"apply_hashline_edits": true,
+}
+var removedToolPhraseRe = regexp.MustCompile(`\b(quick_eval|profile_kernel|submit_candidate|apply_hashline_edits)\b`)
 
 func runHintToolReachabilityCheck(root string) int {
 	mcpServer := filepath.Join(root, "internal", "mcp", "server.go")
-	if _, err := os.Stat(mcpServer); err != nil {
+	if !fileExists(mcpServer) {
 		fmt.Println("PASS [C10 mcp-hint-tool-reachability] (no internal/mcp/server.go)")
 		return 0
 	}
@@ -450,8 +724,7 @@ func runHintToolReachabilityCheck(root string) int {
 		}
 		for _, val := range vs.Values {
 			ast.Inspect(val, func(vn ast.Node) bool {
-				bl, ok := vn.(*ast.BasicLit)
-				if ok && bl.Kind == token.STRING {
+				if bl, ok := vn.(*ast.BasicLit); ok && bl.Kind == token.STRING {
 					if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
 						focused[s] = true
 					}
@@ -462,12 +735,10 @@ func runHintToolReachabilityCheck(root string) int {
 		return false
 	})
 
-	// Collect known MCP/builtin tool names from internal/tools/*.go and internal/mcp/*.go.
 	knownTools := map[string]bool{
 		"recall": true, "screen": true, "autotune": true, "optimize": true,
 		"kb_search": true, "kb_get": true, "hw_get": true, "profile_analyze": true,
-		"read_hashlines": true, "apply_hashline_edits": true, "lint_and_check_patch": true,
-		"quick_eval": true, "queue_enqueue": true, "queue_status": true,
+		"read_hashlines": true, "lint_and_check_patch": true,
 	}
 	for _, sub := range []string{"internal/tools", "internal/mcp"} {
 		dir := filepath.Join(root, filepath.FromSlash(sub))
@@ -495,18 +766,27 @@ func runHintToolReachabilityCheck(root string) int {
 				case *ast.SelectorExpr:
 					isToolDef = tt.Sel.Name == "ToolDef"
 				}
-				if !isToolDef {
-					return true
-				}
 				for _, elt := range cl.Elts {
 					kv, ok := elt.(*ast.KeyValueExpr)
 					if !ok {
 						continue
 					}
-					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Name" {
-						if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
-							if s, uerr := strconv.Unquote(bl.Value); uerr == nil && s != "" {
-								knownTools[s] = true
+					if isToolDef {
+						if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Name" {
+							if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+								if s, uerr := strconv.Unquote(bl.Value); uerr == nil && s != "" {
+									knownTools[s] = true
+								}
+							}
+						}
+					} else if ent.Name() == "tool_defs.go" {
+						if kl, ok := kv.Key.(*ast.BasicLit); ok && kl.Kind == token.STRING {
+							if k, _ := strconv.Unquote(kl.Value); k == "name" {
+								if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+									if s, uerr := strconv.Unquote(bl.Value); uerr == nil && s != "" {
+										knownTools[s] = true
+									}
+								}
 							}
 						}
 					}
@@ -516,45 +796,84 @@ func runHintToolReachabilityCheck(root string) int {
 		}
 	}
 
-	hintFiles, _ := filepath.Glob(filepath.Join(root, "internal", "search", "campaign_hints*.go"))
+	hintGlobs := []string{
+		filepath.Join(root, "internal", "search", "campaign_hints*.go"),
+		filepath.Join(root, "internal", "search", "tool_measure.go"),
+		filepath.Join(root, "internal", "harness", "live_surface.go"),
+	}
 	bad := 0
 	checkedCalls := 0
-	for _, hf := range hintFiles {
-		if strings.HasSuffix(hf, "_test.go") {
+	for _, pat := range hintGlobs {
+		files, _ := filepath.Glob(pat)
+		for _, hf := range files {
+			if strings.HasSuffix(hf, "_test.go") {
+				continue
+			}
+			af, perr := parser.ParseFile(fset, hf, nil, 0)
+			if perr != nil {
+				continue
+			}
+			rel, _ := filepath.Rel(root, hf)
+			rel = filepath.ToSlash(rel)
+			ast.Inspect(af, func(n ast.Node) bool {
+				bl, ok := n.(*ast.BasicLit)
+				if !ok || bl.Kind != token.STRING {
+					return true
+				}
+				s, uerr := strconv.Unquote(bl.Value)
+				if uerr != nil {
+					return true
+				}
+				for _, m := range removedToolPhraseRe.FindAllStringSubmatch(s, -1) {
+					toolName := m[1]
+					if removedInnerTools[toolName] && !strings.Contains(s, " ") {
+						continue
+					}
+					pos := fset.Position(bl.Pos())
+					fmt.Printf("FAIL [C10 mcp-hint-tool-reachability] %s:%d suggests removed inner-loop tool %q; use campaign_submit / campaign_next instead\n",
+						rel, pos.Line, toolName)
+					bad++
+				}
+				for _, m := range hintToolCallRe.FindAllStringSubmatch(s, -1) {
+					toolName := m[1]
+					if !knownTools[toolName] && !strings.HasPrefix(toolName, "campaign_") {
+						continue
+					}
+					checkedCalls++
+					if strings.HasPrefix(toolName, "campaign_") || focused[toolName] {
+						continue
+					}
+					pos := fset.Position(bl.Pos())
+					fmt.Printf("FAIL [C10 mcp-hint-tool-reachability] %s:%d campaign <hint> suggests tool %q which is blocked in focused MCP mode; add %q to focusedTools in internal/mcp/server.go or suggest a campaign_* tool\n",
+						rel, pos.Line, toolName, toolName)
+					bad++
+				}
+				return true
+			})
+		}
+	}
+
+	// Scan SKILL.md and templates/AGENTS.md for removed inner-loop tool names.
+	docPaths := []string{
+		filepath.Join(root, "templates", "AGENTS.md"),
+	}
+	skillDocs, _ := filepath.Glob(filepath.Join(root, "skills", "*", "SKILL.md"))
+	docPaths = append(docPaths, skillDocs...)
+	for _, dp := range docPaths {
+		raw, rerr := os.ReadFile(dp)
+		if rerr != nil {
 			continue
 		}
-		af, perr := parser.ParseFile(fset, hf, nil, 0)
-		if perr != nil {
-			continue
-		}
-		rel, _ := filepath.Rel(root, hf)
+		rel, _ := filepath.Rel(root, dp)
 		rel = filepath.ToSlash(rel)
-		ast.Inspect(af, func(n ast.Node) bool {
-			bl, ok := n.(*ast.BasicLit)
-			if !ok || bl.Kind != token.STRING {
-				return true
-			}
-			s, uerr := strconv.Unquote(bl.Value)
-			if uerr != nil {
-				return true
-			}
-			for _, m := range hintToolCallRe.FindAllStringSubmatch(s, -1) {
-				toolName := m[1]
-				if !knownTools[toolName] && !strings.HasPrefix(toolName, "campaign_") {
-					continue
-				}
-				checkedCalls++
-				if strings.HasPrefix(toolName, "campaign_") || focused[toolName] {
-					continue
-				}
-				pos := fset.Position(bl.Pos())
-				fmt.Printf("FAIL [C10 mcp-hint-tool-reachability] %s:%d campaign <hint> suggests tool %q which is blocked in focused MCP mode; add %q to focusedTools in internal/mcp/server.go or suggest a campaign_* tool\n",
-					rel, pos.Line, toolName, toolName)
+		for i, ln := range strings.Split(string(raw), "\n") {
+			if m := removedToolPhraseRe.FindStringSubmatch(ln); m != nil {
+				fmt.Printf("FAIL [C10 mcp-hint-tool-reachability] %s:%d references removed inner-loop tool %q\n", rel, i+1, m[1])
 				bad++
 			}
-			return true
-		})
+		}
 	}
+
 	if bad == 0 {
 		fmt.Printf("PASS [C10 mcp-hint-tool-reachability] (%d focused hint tool call(s) reachable)\n", checkedCalls)
 	}
@@ -576,17 +895,14 @@ func recvTypeName(expr ast.Expr) string {
 	}
 }
 
-// runPrimaryEntrypointClosureCheck enforces C12: primary campaign execution path reachability,
-// SurfaceSpec-to-launcher consumption, cross-campaign global scope partition closure, and
-// prohibition of tautological markdown-header self-grading in synthesizeEvalTasksFromDB.
-func runPrimaryEntrypointClosureCheck(root string) int {
-	fset := token.NewFileSet()
+func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
+	root := rt.root
+	fset := rt.fset
 	bad := 0
 	checksRun := 0
 
 	// C12a: Every AlwaysOn, HooksFile, and PolicyFile declared in DefaultKernelSurfaceSpec()
-	// must be consumed by the live launcher/surface path (cmd_campaign_run.go + live_surface.go),
-	// and cmd_campaign_run.go must invoke RenderCampaignPrompt rather than a disconnected string literal.
+	// must be consumed by cmd_campaign_run.go or internal/harness/live_surface.go.
 	surfaceFile := filepath.Join(root, "internal", "harness", "surface.go")
 	launcherFile := filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign_run.go")
 	liveSurfaceFile := filepath.Join(root, "internal", "harness", "live_surface.go")
@@ -607,6 +923,10 @@ func runPrimaryEntrypointClosureCheck(root string) int {
 			for s := range lsStrings {
 				consumerStrings[s] = true
 			}
+			// Also include const string bindings used inside LoadLiveSurface (e.g. HintPolicyFile).
+			for _, s := range collectStringConstsInFile(fset, liveSurfaceFile) {
+				consumerStrings[s] = true
+			}
 		}
 		for _, df := range declaredFiles {
 			if !consumerStrings[df] {
@@ -616,29 +936,40 @@ func runPrimaryEntrypointClosureCheck(root string) int {
 		}
 	}
 
-	// C12b: True AST call-graph BFS rooted strictly at exported (*CampaignService) methods in internal/search
-	// (excluding sidecar cmd_rsi.go / flywheel.go AND uncalled dead functions inside internal/search).
+	// C12b: Qualified call-graph BFS rooted strictly at exported (*CampaignService) methods.
 	searchDir := filepath.Join(root, "internal", "search")
 	campSvcFile := filepath.Join(searchDir, "campaign_service.go")
 	if fileExists(campSvcFile) {
 		checksRun++
-		reachableCalls, searchIdents := computeCampaignServiceReachableCalls(fset, searchDir)
+		reachableQualified, reachableBare, searchIdents := computeCampaignServiceReachableCalls(rt, "internal/search")
 		requiredOnPrimary := []struct {
-			sym   string
-			owner string
+			pkgSuffix string
+			sym       string
+			owner     string
 		}{
-			{"IngestCampaignLedger", "internal/datarsi (wire post-campaign ingestion from CampaignService)"},
-			{"CurateOnline", "internal/datarsi (wire online curation from CampaignService)"},
-			{"WarmStartCampaignPlaybook", "internal/datarsi (wire cross-campaign transfer from CampaignService.Start)"},
-			{"LoadVerifierRules", "internal/harness (wire verifier_rules.json loading from CampaignService)"},
-			{"RatchetEvict", "internal/rsi (wire active capacity & negative-contribution eviction from CampaignService)"},
-			{"LoadRatchetFilter", "internal/kb (consume ratchet_pool.json / ratchet_evicted.json from CampaignService)"},
-			{"ReviewStop", "internal/campaign (wire close-time stop review from CampaignService)"},
-			{"RunGate", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
-			{"Apply", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
+			{"internal/datarsi", "IngestCampaignLedger", "internal/datarsi (wire post-campaign ingestion from CampaignService)"},
+			{"internal/datarsi", "CurateOnline", "internal/datarsi (wire online curation from CampaignService)"},
+			{"internal/datarsi", "WarmStartCampaignPlaybook", "internal/datarsi (wire cross-campaign transfer from CampaignService.Start)"},
+			{"internal/harness", "LoadVerifierRules", "internal/harness (wire verifier_rules.json loading from CampaignService)"},
+			{"internal/rsi", "RatchetEvict", "internal/rsi (wire active capacity & negative-contribution eviction from CampaignService)"},
+			{"internal/kb", "LoadRatchetFilter", "internal/kb (consume ratchet_pool.json / ratchet_evicted.json from CampaignService)"},
+			{"internal/campaign", "ReviewStop", "internal/campaign (wire close-time stop review from CampaignService)"},
+			{"internal/rsi", "RunGate", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
+			{"internal/rsi", "Apply", "internal/rsi (wire Dream -> RunGate -> Apply closure from CampaignService)"},
 		}
 		for _, req := range requiredOnPrimary {
-			if !reachableCalls[req.sym] {
+			found := reachableQualified[req.pkgSuffix+"."+req.sym]
+			// In minimal selftest fixtures without full module imports, fall back to bare call only if package itself isn't imported anywhere.
+			if !found && rt.pkgs[req.pkgSuffix] == nil && reachableBare[req.sym] {
+				found = true
+			}
+			if !found && rt.pkgs[req.pkgSuffix] != nil {
+				// If a selftest defines a minimal pkg without importing it into search, keep strict check on real pkg path.
+				if strings.HasPrefix(rt.modPath, "github.com/") || !reachableQualified[req.sym] {
+					found = false
+				}
+			}
+			if !found {
 				fmt.Printf("FAIL [C12 primary-entrypoint-closure] %s is unreachable from (*CampaignService) exported methods in internal/search (sidecar CLI or dead helpers do not count); wire %s\n", req.sym, req.owner)
 				bad++
 			}
@@ -685,9 +1016,134 @@ func runPrimaryEntrypointClosureCheck(root string) int {
 	return bad
 }
 
+func collectStringConstsInFile(fset *token.FileSet, path string) []string {
+	af, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, decl := range af.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, v := range vs.Values {
+				if bl, ok := v.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+					if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
+						out = append(out, s)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func computeCampaignServiceReachableCalls(rt *repoTypes, searchRelDir string) (qualified map[string]bool, bare map[string]bool, allIdents map[string]bool) {
+	qualified = map[string]bool{}
+	bare = map[string]bool{}
+	allIdents = map[string]bool{}
+	pi := rt.pkgs[searchRelDir]
+	if pi == nil {
+		return qualified, bare, allIdents
+	}
+
+	localAdj := map[string]map[string]bool{}
+	extAdj := map[string]map[string]bool{}
+	bareAdj := map[string]map[string]bool{}
+	var seeds []string
+
+	for _, af := range pi.files {
+		ast.Inspect(af, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				allIdents[id.Name] = true
+			}
+			return true
+		})
+		for _, decl := range af.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Body == nil {
+				continue
+			}
+			fname := fd.Name.Name
+			if localAdj[fname] == nil {
+				localAdj[fname] = map[string]bool{}
+				extAdj[fname] = map[string]bool{}
+				bareAdj[fname] = map[string]bool{}
+			}
+			if fd.Recv != nil && len(fd.Recv.List) > 0 && recvTypeName(fd.Recv.List[0].Type) == "CampaignService" && ast.IsExported(fname) {
+				seeds = append(seeds, fname)
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fn := ce.Fun.(type) {
+				case *ast.Ident:
+					localAdj[fname][fn.Name] = true
+					bareAdj[fname][fn.Name] = true
+				case *ast.SelectorExpr:
+					if fn.Sel == nil {
+						return true
+					}
+					bareAdj[fname][fn.Sel.Name] = true
+					if pi.info != nil {
+						if obj, ok := pi.info.Uses[fn.Sel].(*types.Func); ok && obj != nil && obj.Pkg() != nil {
+							pkgPath := obj.Pkg().Path()
+							if rt.modPath != "" && strings.HasPrefix(pkgPath, rt.modPath+"/") {
+								pkgPath = strings.TrimPrefix(pkgPath, rt.modPath+"/")
+							}
+							extAdj[fname][pkgPath+"."+obj.Name()] = true
+						}
+					}
+					// Local method call within internal/search (e.g. s.helper or r.helper).
+					if fn.Sel != nil {
+						localAdj[fname][fn.Sel.Name] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	visited := map[string]bool{}
+	queue := append([]string(nil), seeds...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		for eq := range extAdj[cur] {
+			qualified[eq] = true
+		}
+		for b := range bareAdj[cur] {
+			bare[b] = true
+		}
+		for nxt := range localAdj[cur] {
+			if _, isLocal := localAdj[nxt]; isLocal && !visited[nxt] {
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	return qualified, bare, allIdents
+}
+
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 func collectFileCallsAndStrings(fset *token.FileSet, path string) (calls map[string]bool, strs map[string]bool) {
@@ -798,76 +1254,6 @@ func funcUsesStringLiteral(fset *token.FileSet, path, funcName, target string) b
 	return false
 }
 
-func computeCampaignServiceReachableCalls(fset *token.FileSet, searchDir string) (reachable map[string]bool, allIdents map[string]bool) {
-	reachable = map[string]bool{}
-	allIdents = map[string]bool{}
-	adj := map[string]map[string]bool{}
-	var seeds []string
-
-	entries, _ := os.ReadDir(searchDir)
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
-			continue
-		}
-		af, err := parser.ParseFile(fset, filepath.Join(searchDir, ent.Name()), nil, 0)
-		if err != nil {
-			continue
-		}
-		ast.Inspect(af, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				allIdents[id.Name] = true
-			}
-			return true
-		})
-		for _, decl := range af.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Name == nil || fd.Body == nil {
-				continue
-			}
-			fname := fd.Name.Name
-			if adj[fname] == nil {
-				adj[fname] = map[string]bool{}
-			}
-			if fd.Recv != nil && len(fd.Recv.List) > 0 && recvTypeName(fd.Recv.List[0].Type) == "CampaignService" && ast.IsExported(fname) {
-				seeds = append(seeds, fname)
-			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				ce, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				switch fn := ce.Fun.(type) {
-				case *ast.Ident:
-					adj[fname][fn.Name] = true
-				case *ast.SelectorExpr:
-					if fn.Sel != nil {
-						adj[fname][fn.Sel.Name] = true
-					}
-				}
-				return true
-			})
-		}
-	}
-
-	visited := map[string]bool{}
-	queue := append([]string(nil), seeds...)
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if visited[cur] {
-			continue
-		}
-		visited[cur] = true
-		for callee := range adj[cur] {
-			reachable[callee] = true
-			if _, isLocalFunc := adj[callee]; isLocalFunc && !visited[callee] {
-				queue = append(queue, callee)
-			}
-		}
-	}
-	return reachable, allIdents
-}
-
 func extractStructExportedFields(fset *token.FileSet, path, structName string) []string {
 	af, err := parser.ParseFile(fset, path, nil, 0)
 	if err != nil {
@@ -901,19 +1287,20 @@ func extractStructExportedFields(fset *token.FileSet, path, structName string) [
 	return out
 }
 
-// runAuditChainGates enforces:
-//   - C13: Persistent state JSON files written by RSI/campaign bridges (e.g. ratchet_pool.json, ratchet_evicted.json)
-//     must have >=1 non-test production reader outside their writer function.
-//   - C14: Gate retest & workload inspection parsers must consume real ScoreOutcome / WorkloadReport schemas
-//     instead of dead anonymous structs reading non-existent fields (e.g. only `json:"gain_pct"` without ScoreOutcome).
-//   - C15: Critical RSI/ledger bridge calls inside internal/search/campaign_rsi_bridge.go must not discard
-//     error returns into blank `_` identifiers without recording engine friction.
+// runAuditChainGates enforces C13-C15:
+//   - C13: Persistent state .json/.jsonl files written in production must have >=1 external production reader.
+//   - C14: Gate retest decoders must consume real ScoreOutcome instead of dead gain_pct anonymous structs.
+//   - C15: Core RSI/ledger calls in internal/search/ and internal/rsi/gate.go must not discard errors into `_`.
 func runAuditChainGates(root string) int {
 	fset := token.NewFileSet()
 	fails := 0
 
-	// C13: Persistent state JSON R/W closure across non-test Go code.
-	trackedFiles := []string{"ratchet_pool.json", "ratchet_evicted.json"}
+	// C13: Auto-discover fixed .json/.jsonl filenames passed to write calls + explicit critical state files.
+	trackedFiles := map[string]bool{
+		"ratchet_pool.json":    true,
+		"ratchet_evicted.json": true,
+		"diag_ir_events.jsonl": true,
+	}
 	type fileRef struct {
 		pkgFile string
 		fnName  string
@@ -921,9 +1308,27 @@ func runAuditChainGates(root string) int {
 		hasWrit bool
 	}
 	refsByArtifact := map[string][]fileRef{}
+	ignoredArtifacts := map[string]bool{
+		"report.json": true, "summary.json": true, "manifest.json": true,
+		"results.json": true, "campaign-config.json": true, "workloads.json": true,
+		"settings.json": true, "mcp.json": true, "mcp_config.json": true,
+		"enforcers.json": true, "policy.json": true, "arch-spec.json": true,
+		"adapter-spec.json": true, "rsi-ledger.jsonl": true, "sessions.jsonl": true,
+		"attribution.jsonl": true, "events.jsonl": true, "receipts.jsonl": true,
+	}
+	stateJSONRe := regexp.MustCompile(`^[a-z][a-z0-9_.-]*\.jsonl?$`)
+
+	type parsedFn struct {
+		rel   string
+		name  string
+		lits  []string
+		calls map[string]bool
+	}
+	var allFns []parsedFn
+
 	for _, sub := range []string{"internal", "cmd"} {
 		base := filepath.Join(root, sub)
-		if !fileExists(base) && !dirExists(base) {
+		if !dirExists(base) {
 			continue
 		}
 		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
@@ -960,36 +1365,58 @@ func runAuditChainGates(root string) int {
 								calls[fn.Sel.Name] = true
 							}
 						}
+						if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Join" {
+							if len(x.Args) >= 2 {
+								if bl, ok := x.Args[len(x.Args)-1].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+									if s, uerr := strconv.Unquote(bl.Value); uerr == nil && stateJSONRe.MatchString(s) && !ignoredArtifacts[s] {
+										// Only auto-track persistent state artifacts ending in _events.jsonl or _state.json or _pool.json.
+										if strings.HasSuffix(s, "_events.jsonl") || strings.HasSuffix(s, "_pool.json") || strings.HasSuffix(s, "_evicted.json") || strings.HasSuffix(s, "_watermarks.json") {
+											trackedFiles[s] = true
+										}
+									}
+								}
+							}
+						}
 					}
 					return true
 				})
-				for _, art := range trackedFiles {
-					mentioned := false
-					for _, l := range lits {
-						if l == art || strings.HasSuffix(l, "/"+art) {
-							mentioned = true
-							break
-						}
-					}
-					if !mentioned {
-						continue
-					}
-					isRead := calls["ReadFile"] || calls["Open"]
-					isWrit := calls["WriteFile"] || calls["Rename"] || calls["OpenFile"] || calls["replaceFile"]
-					refsByArtifact[art] = append(refsByArtifact[art], fileRef{
-						pkgFile: rel,
-						fnName:  fd.Name.Name,
-						hasRead: isRead,
-						hasWrit: isWrit,
-					})
-				}
+				allFns = append(allFns, parsedFn{rel: rel, name: fd.Name.Name, lits: lits, calls: calls})
 			}
 			return nil
 		})
 	}
+
+	for _, pf := range allFns {
+		isRead := pf.calls["ReadFile"] || pf.calls["Open"]
+		isWrit := pf.calls["WriteFile"] || pf.calls["Rename"] || pf.calls["OpenFile"] || pf.calls["replaceFile"]
+		for art := range trackedFiles {
+			mentioned := false
+			for _, l := range pf.lits {
+				if l == art || strings.HasSuffix(l, "/"+art) {
+					mentioned = true
+					break
+				}
+			}
+			if !mentioned {
+				continue
+			}
+			refsByArtifact[art] = append(refsByArtifact[art], fileRef{
+				pkgFile: pf.rel,
+				fnName:  pf.name,
+				hasRead: isRead,
+				hasWrit: isWrit,
+			})
+		}
+	}
+
 	c13Bad := 0
 	c13Checked := 0
-	for _, art := range trackedFiles {
+	var sortedArts []string
+	for art := range trackedFiles {
+		sortedArts = append(sortedArts, art)
+	}
+	sort.Strings(sortedArts)
+	for _, art := range sortedArts {
 		refs := refsByArtifact[art]
 		if len(refs) == 0 {
 			continue
@@ -1010,6 +1437,17 @@ func runAuditChainGates(root string) int {
 			}
 		}
 		if len(writers) > 0 && externalReaders == 0 {
+			allowSelfRW := strings.HasSuffix(art, "_watermarks.json")
+			hasAnyRead := false
+			for _, r := range refs {
+				if r.hasRead {
+					hasAnyRead = true
+					break
+				}
+			}
+			if allowSelfRW && hasAnyRead {
+				continue
+			}
 			fmt.Printf("FAIL [C13 persistent-json-rw-closure] %q is written in production (%v) but has 0 external non-test production readers; wire downstream consumption or remove dead state file\n",
 				art, keysOfMap(writers))
 			c13Bad++
@@ -1020,7 +1458,7 @@ func runAuditChainGates(root string) int {
 	}
 	fails += c13Bad
 
-	// C14: JSON schema fidelity on eligibleForGateRetest (must decode real ScoreOutcome, not only dead gain_pct).
+	// C14: JSON schema fidelity on eligibleForGateRetest.
 	c14Bad := 0
 	bridgePath := filepath.Join(root, "internal", "search", "campaign_rsi_bridge.go")
 	if fileExists(bridgePath) {
@@ -1058,7 +1496,7 @@ func runAuditChainGates(root string) int {
 	}
 	fails += c14Bad
 
-	// C15: Prohibit discarding errors (`_ = ...` or `_, _ = ...`) on core RSI/ledger calls in campaign_rsi_bridge.go.
+	// C15: Prohibit discarding errors (`_ = ...` or `_, _ = ...`) on core RSI/ledger calls across internal/search/ and internal/rsi/gate.go.
 	c15Bad := 0
 	guardedCalls := map[string]bool{
 		"IngestCampaignLedger":      true,
@@ -1067,41 +1505,64 @@ func runAuditChainGates(root string) int {
 		"WarmStartCampaignPlaybook": true,
 		"ApplyPlaybookDeltas":       true,
 		"RatchetEvict":              true,
+		"RunGate":                   true,
+		"Apply":                     true,
+		"Dream":                     true,
+		"Reindex":                   true,
+		"RebuildL0Index":            true,
+		"SaveHarnessVersion":        true,
+		"WriteRouteState":           true,
 	}
-	if fileExists(bridgePath) {
-		af, perr := parser.ParseFile(fset, bridgePath, nil, 0)
-		if perr == nil {
-			ast.Inspect(af, func(n ast.Node) bool {
-				as, ok := n.(*ast.AssignStmt)
-				if !ok || len(as.Rhs) != 1 || len(as.Lhs) == 0 {
-					return true
-				}
-				lastLHS, isIdent := as.Lhs[len(as.Lhs)-1].(*ast.Ident)
-				if !isIdent || lastLHS.Name != "_" {
-					return true
-				}
-				ce, isCall := as.Rhs[0].(*ast.CallExpr)
-				if !isCall {
-					return true
-				}
-				callName := ""
-				switch fn := ce.Fun.(type) {
-				case *ast.Ident:
-					callName = fn.Name
-				case *ast.SelectorExpr:
-					if fn.Sel != nil {
-						callName = fn.Sel.Name
-					}
-				}
-				if guardedCalls[callName] {
-					pos := fset.Position(as.Pos())
-					fmt.Printf("FAIL [C15 no-silent-rsi-error-drop] internal/search/campaign_rsi_bridge.go:%d discards error return of %s into '_'; record engine friction instead\n",
-						pos.Line, callName)
-					c15Bad++
-				}
-				return true
-			})
+	var c15Files []string
+	if searchFiles, _ := filepath.Glob(filepath.Join(root, "internal", "search", "*.go")); len(searchFiles) > 0 {
+		for _, sf := range searchFiles {
+			if !strings.HasSuffix(sf, "_test.go") {
+				c15Files = append(c15Files, sf)
+			}
 		}
+	}
+	gateFile := filepath.Join(root, "internal", "rsi", "gate.go")
+	if fileExists(gateFile) {
+		c15Files = append(c15Files, gateFile)
+	}
+	sort.Strings(c15Files)
+	for _, fp := range c15Files {
+		af, perr := parser.ParseFile(fset, fp, nil, 0)
+		if perr != nil {
+			continue
+		}
+		rel, _ := filepath.Rel(root, fp)
+		rel = filepath.ToSlash(rel)
+		ast.Inspect(af, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 || len(as.Lhs) == 0 {
+				return true
+			}
+			lastLHS, isIdent := as.Lhs[len(as.Lhs)-1].(*ast.Ident)
+			if !isIdent || lastLHS.Name != "_" {
+				return true
+			}
+			ce, isCall := as.Rhs[0].(*ast.CallExpr)
+			if !isCall {
+				return true
+			}
+			callName := ""
+			switch fn := ce.Fun.(type) {
+			case *ast.Ident:
+				callName = fn.Name
+			case *ast.SelectorExpr:
+				if fn.Sel != nil {
+					callName = fn.Sel.Name
+				}
+			}
+			if guardedCalls[callName] {
+				pos := fset.Position(as.Pos())
+				fmt.Printf("FAIL [C15 no-silent-rsi-error-drop] %s:%d discards error return of %s into '_'; handle error or record engine friction\n",
+					rel, pos.Line, callName)
+				c15Bad++
+			}
+			return true
+		})
 	}
 	if c15Bad == 0 {
 		fmt.Println("PASS [C15 no-silent-rsi-error-drop]")
@@ -1111,9 +1572,362 @@ func runAuditChainGates(root string) int {
 	return fails
 }
 
-func dirExists(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && st.IsDir()
+// runMCPParityCheck enforces C16:
+//   - C16a: Every tool registered in internal/tools/builtin.go NewBuiltinRegistry must be delegated by internal/mcp
+//     (zero dead or shadowed duplicate registrations).
+//   - C16b: Every json:"<arg>" field decoded in an internal/mcp handler must appear in that tool's inputSchema.properties
+//     so validateToolArgs never rejects valid handler parameters.
+func runMCPParityCheck(root string) int {
+	builtinPath := filepath.Join(root, "internal", "tools", "builtin.go")
+	toolDefsPath := filepath.Join(root, "internal", "mcp", "tool_defs.go")
+	mcpDir := filepath.Join(root, "internal", "mcp")
+	if !fileExists(builtinPath) || !fileExists(toolDefsPath) {
+		fmt.Println("PASS [C16 mcp-builtin-schema-parity] (skipped: files absent)")
+		return 0
+	}
+	fset := token.NewFileSet()
+	bad := 0
+
+	// C16a: Tools registered in internal/tools/builtin.go must be dispatched via sharedToolRegistry/toolShared in internal/mcp.
+	mcpCombined := ""
+	if entries, err := os.ReadDir(mcpDir); err == nil {
+		var sb strings.Builder
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			if b, rerr := os.ReadFile(filepath.Join(mcpDir, ent.Name())); rerr == nil {
+				sb.Write(b)
+				sb.WriteByte('\n')
+			}
+		}
+		mcpCombined = sb.String()
+	}
+	if bf, perr := parser.ParseFile(fset, builtinPath, nil, 0); perr == nil {
+		ast.Inspect(bf, func(n ast.Node) bool {
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			if id, ok := cl.Type.(*ast.Ident); !ok || id.Name != "ToolDef" {
+				return true
+			}
+			for _, elt := range cl.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Name" {
+					if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+						tname, _ := strconv.Unquote(bl.Value)
+						if tname != "" && !strings.Contains(mcpCombined, `"`+tname+`"`) {
+							fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] tool %q registered in internal/tools/builtin.go is never delegated in internal/mcp/\n", tname)
+							bad++
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	// C16b: Parse inputSchema.properties from tool_defs.go and compare against handler args struct json tags.
+	schemaProps := map[string]map[string]bool{}
+	if df, perr := parser.ParseFile(fset, toolDefsPath, nil, 0); perr == nil {
+		ast.Inspect(df, func(n ast.Node) bool {
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			tname := ""
+			var propsLit *ast.CompositeLit
+			for _, elt := range cl.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				kl, ok := kv.Key.(*ast.BasicLit)
+				if !ok || kl.Kind != token.STRING {
+					continue
+				}
+				k, _ := strconv.Unquote(kl.Value)
+				switch k {
+				case "name":
+					if vl, ok := kv.Value.(*ast.BasicLit); ok && vl.Kind == token.STRING {
+						tname, _ = strconv.Unquote(vl.Value)
+					}
+				case "inputSchema":
+					if isl, ok := kv.Value.(*ast.CompositeLit); ok {
+						for _, ielt := range isl.Elts {
+							ikv, ok := ielt.(*ast.KeyValueExpr)
+							if !ok {
+								continue
+							}
+							if ikl, ok := ikv.Key.(*ast.BasicLit); ok && ikl.Kind == token.STRING {
+								if ik, _ := strconv.Unquote(ikl.Value); ik == "properties" {
+									if pl, ok := ikv.Value.(*ast.CompositeLit); ok {
+										propsLit = pl
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if tname != "" && propsLit != nil {
+				pm := map[string]bool{}
+				for _, pelt := range propsLit.Elts {
+					pkv, ok := pelt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					if pkl, ok := pkv.Key.(*ast.BasicLit); ok && pkl.Kind == token.STRING {
+						if pk, _ := strconv.Unquote(pkl.Value); pk != "" {
+							pm[pk] = true
+						}
+					}
+				}
+				schemaProps[tname] = pm
+			}
+			return true
+		})
+	}
+
+	// Map handler function name -> MCP tool name from server.go callTool switch.
+	fnToTool := map[string]string{}
+	if sf, perr := parser.ParseFile(fset, filepath.Join(mcpDir, "server.go"), nil, 0); perr == nil {
+		for _, decl := range sf.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Name.Name != "callTool" || fd.Body == nil {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				cc, ok := n.(*ast.CaseClause)
+				if !ok || len(cc.List) != 1 {
+					return true
+				}
+				bl, ok := cc.List[0].(*ast.BasicLit)
+				if !ok || bl.Kind != token.STRING {
+					return true
+				}
+				tname, _ := strconv.Unquote(bl.Value)
+				for _, st := range cc.Body {
+					rs, ok := st.(*ast.ReturnStmt)
+					if !ok || len(rs.Results) != 1 {
+						continue
+					}
+					if ce, ok := rs.Results[0].(*ast.CallExpr); ok {
+						if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+							fnToTool[sel.Sel.Name] = tname
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	if entries, err := os.ReadDir(mcpDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "handlers_") || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			hf, perr := parser.ParseFile(fset, filepath.Join(mcpDir, ent.Name()), nil, 0)
+			if perr != nil {
+				continue
+			}
+			for _, decl := range hf.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Body == nil {
+					continue
+				}
+				tname := fnToTool[fd.Name.Name]
+				props := schemaProps[tname]
+				if tname == "" || props == nil {
+					continue
+				}
+				checkStruct := func(st *ast.StructType) {
+					if st == nil || st.Fields == nil {
+						return
+					}
+					for _, fl := range st.Fields.List {
+						if fl.Tag == nil {
+							continue
+						}
+						tagVal, _ := strconv.Unquote(fl.Tag.Value)
+						jm := jsonTagRe.FindStringSubmatch(tagVal)
+						if jm == nil || jm[1] == "" || jm[1] == "-" {
+							continue
+						}
+						argName := jm[1]
+						if !props[argName] {
+							fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] %s.%s decodes arg %q missing from inputSchema.properties of tool %q\n",
+								ent.Name(), fd.Name.Name, argName, tname)
+							bad++
+						}
+					}
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.TypeSpec:
+						if x.Name != nil && x.Name.Name == "args" {
+							if st, ok := x.Type.(*ast.StructType); ok {
+								checkStruct(st)
+							}
+						}
+					case *ast.ValueSpec:
+						hasArgs := false
+						for _, nm := range x.Names {
+							if nm.Name == "args" {
+								hasArgs = true
+								break
+							}
+						}
+						if hasArgs {
+							if st, ok := x.Type.(*ast.StructType); ok {
+								checkStruct(st)
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+
+	if bad == 0 {
+		fmt.Printf("PASS [C16 mcp-builtin-schema-parity] (%d MCP schema(s) verified)\n", len(schemaProps))
+	}
+	return bad
+}
+
+var (
+	jsonTagRe     = regexp.MustCompile(`json:"([^",]+)`)
+	rustIpcArmRe  = regexp.MustCompile(`(?m)^\s*"([a-z][a-z0-9_-]*)"\s*=>`)
+	rustArchFldRe = regexp.MustCompile(`(?m)^\s*pub\s+([a-z][a-z0-9_]*)\s*:`)
+)
+
+// runGoRustParityCheck enforces C17:
+//   - C17a: Go internal/verify Call("<op>", ...) opcodes and Rust crates/karsi-core/src/ipc.rs match arms must match bi-directionally.
+//   - C17b: Go internal/verify ArchSpec JSON fields and Rust crates/karsi-core/src/profiler.rs ArchSpec fields must match bi-directionally.
+func runGoRustParityCheck(root string) int {
+	ipcPath := filepath.Join(root, "crates", "karsi-core", "src", "ipc.rs")
+	profPath := filepath.Join(root, "crates", "karsi-core", "src", "profiler.rs")
+	verifyDir := filepath.Join(root, "internal", "verify")
+	if !fileExists(ipcPath) || !dirExists(verifyDir) {
+		fmt.Println("PASS [C17 go-rust-ipc-archspec-parity] (skipped: Rust/verify absent)")
+		return 0
+	}
+	bad := 0
+	fset := token.NewFileSet()
+
+	// C17a: IPC opcodes.
+	rustOps := map[string]bool{}
+	if raw, err := os.ReadFile(ipcPath); err == nil {
+		for _, m := range rustIpcArmRe.FindAllStringSubmatch(string(raw), -1) {
+			rustOps[m[1]] = true
+		}
+	}
+	goOps := map[string]bool{}
+	if entries, err := os.ReadDir(verifyDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			af, perr := parser.ParseFile(fset, filepath.Join(verifyDir, ent.Name()), nil, 0)
+			if perr != nil {
+				continue
+			}
+			ast.Inspect(af, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if !ok || len(ce.Args) < 1 {
+					return true
+				}
+				sel, ok := ce.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil || sel.Sel.Name != "Call" {
+					return true
+				}
+				if bl, ok := ce.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+					if op, uerr := strconv.Unquote(bl.Value); uerr == nil && op != "" {
+						goOps[op] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	for op := range goOps {
+		if !rustOps[op] {
+			fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Go internal/verify calls IPC op %q missing from crates/karsi-core/src/ipc.rs\n", op)
+			bad++
+		}
+	}
+	for op := range rustOps {
+		if !goOps[op] {
+			fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op %q with 0 Go callers in internal/verify/\n", op)
+			bad++
+		}
+	}
+
+	// C17b: ArchSpec fields.
+	if fileExists(profPath) {
+		rustFields := map[string]bool{}
+		if raw, err := os.ReadFile(profPath); err == nil {
+			txt := string(raw)
+			if idx := strings.Index(txt, "pub struct ArchSpec {"); idx >= 0 {
+				block := txt[idx:]
+				if end := strings.Index(block, "\n}"); end >= 0 {
+					block = block[:end]
+				}
+				for _, m := range rustArchFldRe.FindAllStringSubmatch(block, -1) {
+					rustFields[m[1]] = true
+				}
+			}
+		}
+		goFields := map[string]bool{}
+		clientPath := filepath.Join(verifyDir, "client.go")
+		if af, perr := parser.ParseFile(fset, clientPath, nil, 0); perr == nil {
+			ast.Inspect(af, func(n ast.Node) bool {
+				ts, ok := n.(*ast.TypeSpec)
+				if !ok || ts.Name == nil || ts.Name.Name != "ArchSpec" {
+					return true
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok || st.Fields == nil {
+					return true
+				}
+				for _, fl := range st.Fields.List {
+					if fl.Tag == nil {
+						continue
+					}
+					tagVal, _ := strconv.Unquote(fl.Tag.Value)
+					if jm := jsonTagRe.FindStringSubmatch(tagVal); jm != nil && jm[1] != "-" {
+						goFields[jm[1]] = true
+					}
+				}
+				return false
+			})
+		}
+		if len(goFields) > 0 && len(rustFields) > 0 {
+			for f := range goFields {
+				if !rustFields[f] {
+					fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field %q missing in Rust crates/karsi-core/src/profiler.rs\n", f)
+					bad++
+				}
+			}
+			for f := range rustFields {
+				if !goFields[f] {
+					fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Rust ArchSpec field %q missing in Go internal/verify/client.go\n", f)
+					bad++
+				}
+			}
+		}
+	}
+
+	if bad == 0 {
+		fmt.Printf("PASS [C17 go-rust-ipc-archspec-parity] (%d IPC op(s) aligned)\n", len(goOps))
+	}
+	return bad
 }
 
 func keysOfMap(m map[string]bool) []string {

@@ -275,24 +275,34 @@ fi
 
 install_skill_to() {
   target_parent="$1"
-  skill_src="$INSTALL_ROOT/skills/kernel-agent-rsi"
-  if [ ! -d "$skill_src" ]; then
-    echo "warning: skills/kernel-agent-rsi not found in bundle; skipping skill install" >&2
+  skills_root="$INSTALL_ROOT/skills"
+  if [ ! -d "$skills_root" ]; then
+    echo "warning: skills/ not found in bundle; skipping skill install" >&2
     return 0
   fi
-  dest="$target_parent/kernel-agent-rsi"
-  mkdir -p "$target_parent"
-  rm -rf "$dest"
-  cp -R "$skill_src" "$dest"
-  mkdir -p "$dest/references"
-  for ref in kb hardware docs templates examples CODEX-START.md; do
-    if [ -e "$INSTALL_ROOT/$ref" ]; then
-      if ! ln -sf "$INSTALL_ROOT/$ref" "$dest/references/$ref" 2>/dev/null; then
-        cp -R "$INSTALL_ROOT/$ref" "$dest/references/$ref"
+  installed_any=0
+  for skill_src in "$skills_root"/*; do
+    [ -d "$skill_src" ] || continue
+    [ -f "$skill_src/SKILL.md" ] || continue
+    skill_name=$(basename -- "$skill_src")
+    dest="$target_parent/$skill_name"
+    mkdir -p "$target_parent"
+    rm -rf "$dest"
+    cp -R "$skill_src" "$dest"
+    mkdir -p "$dest/references"
+    for ref in kb hardware docs templates examples CODEX-START.md; do
+      if [ -e "$INSTALL_ROOT/$ref" ]; then
+        if ! ln -sf "$INSTALL_ROOT/$ref" "$dest/references/$ref" 2>/dev/null; then
+          cp -R "$INSTALL_ROOT/$ref" "$dest/references/$ref"
+        fi
       fi
-    fi
+    done
+    echo "skill installed: $dest"
+    installed_any=1
   done
-  echo "skill installed: $dest"
+  if [ "$installed_any" -eq 0 ]; then
+    echo "warning: no SKILL.md directories found under $skills_root; skipping skill install" >&2
+  fi
 }
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then

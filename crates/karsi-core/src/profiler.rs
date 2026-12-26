@@ -43,6 +43,8 @@ pub struct ArchSpec {
     pub copy_bandwidth_gbps: Option<f64>,
     #[serde(default)]
     pub launch_floor_us: Option<f64>,
+    #[serde(default)]
+    pub l2_cache_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,6 +768,7 @@ pub fn selftest_profiler() -> bool {
             peak_gflops: Some(50000.0),
             copy_bandwidth_gbps: Some(1000.0),
             launch_floor_us: Some(2.0),
+            l2_cache_bytes: None,
         }),
         kernels: vec![ProfileKernelInput {
             name: "test_kernel".into(),
@@ -1317,6 +1320,7 @@ mod tests {
             peak_gflops: Some(50000.0),
             copy_bandwidth_gbps: Some(1000.0),
             launch_floor_us: Some(2.0),
+            l2_cache_bytes: None,
         }
     }
 

@@ -1,8 +1,7 @@
 //! Pure-Rust uncertainty quantification primitives for budgeted kernel search:
-//! - `EliteArchiveContext`
 //! - `ConformalRiskCalibrator` (Angelopoulos et al., ICLR 2024)
 //! - `BettingEProcessMonitor` (Waudby-Smith & Ramdas, JRSSB 2024)
-//! - `ShapeEarlyStopper` & `calibrate_shape_stopper`
+//! - `ShapeEarlyStopper`
 //! - `ShapeRouter` & `fit_router`
 
 use std::collections::BTreeMap;
@@ -75,111 +74,6 @@ impl Rng64 {
 
     fn next_f64(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CandidateStep {
-    pub step: i64,
-    pub code: String,
-    pub code_hash: String,
-    pub measured: bool,
-    pub compile_ok: bool,
-    pub correct: bool,
-    pub speedup: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EliteArchiveContext {
-    pub capacity: usize,
-    pub baseline_speedup: f64,
-    pub min_rel_gain: f64,
-    elites: Vec<CandidateStep>,
-}
-
-impl EliteArchiveContext {
-    pub fn new(capacity: usize, baseline_speedup: f64, min_rel_gain: f64) -> Result<Self, String> {
-        if capacity < 1 {
-            return Err("capacity must be >= 1".into());
-        }
-        if !baseline_speedup.is_finite() || baseline_speedup <= 0.0 {
-            return Err("baseline_speedup must be finite and positive".into());
-        }
-        if !min_rel_gain.is_finite() || min_rel_gain < 0.0 {
-            return Err("min_rel_gain must be finite and >= 0".into());
-        }
-        Ok(Self {
-            capacity,
-            baseline_speedup,
-            min_rel_gain,
-            elites: Vec::new(),
-        })
-    }
-
-    pub fn would_admit(&self, compile_ok: bool, correct: bool, speedup: f64) -> bool {
-        if !(compile_ok && correct) || !speedup.is_finite() {
-            return false;
-        }
-        if speedup <= self.baseline_speedup * (1.0 + self.min_rel_gain) {
-            return false;
-        }
-        if self.elites.len() >= self.capacity {
-            if let Some(last) = self.elites.last() {
-                if speedup <= last.speedup * (1.0 + self.min_rel_gain) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    pub fn observe(&mut self, record: CandidateStep) -> bool {
-        if !record.measured || !self.would_admit(record.compile_ok, record.correct, record.speedup) {
-            return false;
-        }
-        self.elites.push(record);
-        self.elites.sort_by(|a, b| {
-            b.speedup
-                .total_cmp(&a.speedup)
-                .then_with(|| a.step.cmp(&b.step))
-        });
-        if self.elites.len() > self.capacity {
-            self.elites.truncate(self.capacity);
-        }
-        true
-    }
-
-    pub fn best_speedup(&self) -> f64 {
-        self.elites
-            .first()
-            .map(|r| r.speedup)
-            .unwrap_or(self.baseline_speedup)
-    }
-
-    pub fn elites(&self) -> &[CandidateStep] {
-        &self.elites
-    }
-
-    pub fn render_prompt_context(&self) -> String {
-        if self.elites.is_empty() {
-            return format!(
-                "Current baseline speedup: {:.4}x. Propose an improved kernel.",
-                self.baseline_speedup
-            );
-        }
-        let mut blocks = vec![format!(
-            "Best measured speedup so far: {:.4}x.",
-            self.best_speedup()
-        )];
-        for (i, rec) in self.elites.iter().enumerate() {
-            blocks.push(format!(
-                "[Elite #{} | speedup={:.4}x]\n{}",
-                i + 1,
-                rec.speedup,
-                rec.code
-            ));
-        }
-        blocks.join("\n\n")
     }
 }
 
@@ -532,48 +426,6 @@ impl ShapeEarlyStopper {
         let p_gt = norm_sf((-self.delta - post_mean) / post_sd);
         p_gt < lam
     }
-}
-
-pub fn calibrate_shape_stopper(
-    lambdas: &[f64],
-    loss_matrix: &[Vec<f64>],
-    alpha: f64,
-    bound: f64,
-) -> Result<Option<f64>, String> {
-    if !(alpha > 0.0 && alpha < 1.0) {
-        return Err("alpha must be in (0, 1)".into());
-    }
-    if bound <= 0.0 || lambdas.is_empty() || loss_matrix.is_empty() {
-        return Err("invalid calibration inputs".into());
-    }
-    let mut order: Vec<usize> = (0..lambdas.len()).collect();
-    order.sort_by(|&a, &b| lambdas[a].total_cmp(&lambdas[b]));
-    let sorted_lams: Vec<f64> = order.iter().map(|&i| lambdas[i]).collect();
-
-    let mut envelopes = Vec::with_capacity(loss_matrix.len());
-    for (r, row) in loss_matrix.iter().enumerate() {
-        if row.len() != lambdas.len() {
-            return Err(format!("row {r} length mismatch"));
-        }
-        let reordered: Vec<f64> = order.iter().map(|&i| row[i]).collect();
-        for &v in &reordered {
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(format!("loss entries must lie in [0, 1], got {v}"));
-            }
-        }
-        envelopes.push(monotone_envelope(&reordered));
-    }
-
-    let n_def = envelopes.len() as f64;
-    let mut best = None;
-    for (j, &lam) in sorted_lams.iter().enumerate() {
-        let mean_loss = envelopes.iter().map(|e| e[j]).sum::<f64>() / n_def;
-        if ((n_def * mean_loss) + bound) / (n_def + 1.0) > alpha {
-            break;
-        }
-        best = Some(lam);
-    }
-    Ok(best)
 }
 
 fn transform_point(row: &[f64]) -> Result<Vec<f64>, String> {
@@ -954,40 +806,6 @@ mod tests {
         assert!(!no_veto.update(Some(0.4), Some(0.9)));
         assert!(!no_veto.update(Some(0.4), Some(0.9)));
         assert!(no_veto.update(Some(0.4), Some(0.9)));
-    }
-
-    #[test]
-    fn test_calibrate_shape_stopper() {
-        let lams = vec![1.0, 2.0, 3.0];
-        let mat: Vec<Vec<f64>> = (0..20).map(|_| vec![0.0, 0.0, 0.5]).collect();
-        let picked = calibrate_shape_stopper(&lams, &mat, 0.10, 1.0).unwrap();
-        assert_eq!(picked, Some(2.0));
-    }
-
-    #[test]
-    fn test_elite_archive_feedback_isolation() {
-        let mut arc = EliteArchiveContext::new(2, 1.0, 0.05).unwrap();
-        assert!(!arc.observe(CandidateStep {
-            step: 1,
-            code: "BAD_PRUNED".into(),
-            code_hash: "h1".into(),
-            measured: false,
-            compile_ok: true,
-            correct: true,
-            speedup: 2.0,
-        }));
-        assert!(arc.observe(CandidateStep {
-            step: 2,
-            code: "GOOD_ELITE".into(),
-            code_hash: "h2".into(),
-            measured: true,
-            compile_ok: true,
-            correct: true,
-            speedup: 1.25,
-        }));
-        let ctx = arc.render_prompt_context();
-        assert!(ctx.contains("GOOD_ELITE"));
-        assert!(!ctx.contains("BAD_PRUNED"));
     }
 
     #[test]

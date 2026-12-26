@@ -231,3 +231,8 @@ func stopGroup(cmd *exec.Cmd, done <-chan error, grace time.Duration) {
 		<-done
 	}
 }
+
+// LookPath resolves an executable on PATH behind the canonical internal/proc os/exec boundary.
+func LookPath(file string) (string, error) {
+	return exec.LookPath(file)
+}

@@ -241,10 +241,12 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str) -> int:
+def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0) -> int:
     case_names = [_CASE_BY_ID[cid]["name"] for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
+    if flush_bytes > 0:
+        env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
     bench_cmd = env.get("C600_BENCH_CMD", "").strip()
     if bench_cmd:
         cmd = bench_cmd.split()
@@ -327,7 +329,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="karsi-c600-bnc-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed)
+        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0))
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -361,6 +363,10 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 "samples_us": durations_us,
                 "gpu_event_us": median_us,
             }
+            if "pre_call_flushes" in soft:
+                entry["pre_call_flushes"] = int(soft["pre_call_flushes"])
+            elif "pre_call_flushes" in row:
+                entry["pre_call_flushes"] = int(row["pre_call_flushes"])
             for k in ("n_regs", "n_spills", "shared_bytes"):
                 if k in res_info:
                     entry[k] = res_info[k]
@@ -375,7 +381,7 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     from contextlib import redirect_stdout
 
     with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples))
+        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0)))
     if rc != 0:
         return rc
     entry = json.loads(buf.getvalue())["cases"][str(cid)]
@@ -483,12 +489,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc_s.add_argument("--case", required=True)
     p_bnc_s.add_argument("--seed", default="0")
     p_bnc_s.add_argument("--samples", type=int, default=12)
+    p_bnc_s.add_argument("--flush-bytes", type=int, default=0)
 
     p_bnc = sub.add_parser("bench-multi")
     p_bnc.add_argument("--artifact", required=True)
     p_bnc.add_argument("--cases", default="")
     p_bnc.add_argument("--seed", default="0")
     p_bnc.add_argument("--samples", type=int, default=12)
+    p_bnc.add_argument("--flush-bytes", type=int, default=0)
 
     p_prf = sub.add_parser("profile")
     p_prf.add_argument("--source", default="")
@@ -496,8 +504,6 @@ def main(argv: list[str] | None = None) -> int:
     p_prf.add_argument("--case", required=True)
     p_prf.add_argument("--seed", default="0")
     p_prf.add_argument("--cache-dir", default="")
-
-    sub.add_parser("probe-session")
 
     args = ap.parse_args(argv)
     if args.cmd == "inspect":
@@ -512,9 +518,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bench_multi(args)
     if args.cmd == "profile":
         return cmd_profile(args)
-    if args.cmd == "probe-session":
-        sys.stderr.write("probe-session CLI requires a configured Responses CLI runner; import probe_session_resume for tests\n")
-        return 2
     return 2
 
 

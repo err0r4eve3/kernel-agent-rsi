@@ -96,10 +96,8 @@ func checkOptimizeConfigFieldsConsumed(dir string, cliOnly map[string]bool) ([]s
 // TestOptimizeConfigFieldsConsumedInSearch guards against dead OptimizeConfig fields.
 func TestOptimizeConfigFieldsConsumedInSearch(t *testing.T) {
 	cliOnly := map[string]bool{
-		"MemoryRoot":       true,
-		"ResidentCmd":      true,
-		"DisableEarlyStop": true,
-		"EnableAutoRouter": true,
+		"MemoryRoot":  true,
+		"ResidentCmd": true,
 	}
 	unread, err := checkOptimizeConfigFieldsConsumed(".", cliOnly)
 	if err != nil {
@@ -107,6 +105,31 @@ func TestOptimizeConfigFieldsConsumedInSearch(t *testing.T) {
 	}
 	if len(unread) > 0 {
 		t.Fatalf("OptimizeConfig fields never referenced in internal/search/ (outside optimize_config.go): %v", unread)
+	}
+	// Verify every cliOnly field is actually consumed in cmd/kernel-agent-rsi/.
+	cmdDir := filepath.Join("..", "..", "cmd", "kernel-agent-rsi")
+	cmdFiles, err := readNonTestGoFiles(cmdDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdUsed := map[string]bool{}
+	fset := token.NewFileSet()
+	for name, src := range cmdFiles {
+		pf, perr := parser.ParseFile(fset, filepath.Join(cmdDir, name), src, 0)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		ast.Inspect(pf, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				cmdUsed[sel.Sel.Name] = true
+			}
+			return true
+		})
+	}
+	for fl := range cliOnly {
+		if !cmdUsed[fl] {
+			t.Fatalf("cliOnly OptimizeConfig field %s is never consumed in cmd/kernel-agent-rsi/", fl)
+		}
 	}
 
 	t.Run("catches_unread_field", func(t *testing.T) {

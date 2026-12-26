@@ -116,9 +116,6 @@ func RecordEnvironmentTelemetry(proto map[string]any, mon Monitor, phase string)
 	recordTelemetryExtras(proto, tel, phase)
 }
 
-// BenignThrottleMask covers NVML GpuIdle (0x1) and ApplicationsClocksSetting (0x2).
-const BenignThrottleMask uint64 = probe.BenignThrottleMask
-
 // ThrottleActive reports whether an nvidia-smi throttle-reason value indicates real throttling.
 func ThrottleActive(reason string) bool {
 	return probe.ThrottleActive(reason)

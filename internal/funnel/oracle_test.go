@@ -488,6 +488,28 @@ func TestAuditOracleSampleSignedInfinityMaskParity(t *testing.T) {
 	if rFail.Passed || rFail.CandidateAccepted || !strings.Contains(strings.Join(rFail.Reasons, "; "), "signed infinity mask mismatch") {
 		t.Fatalf("expected inf_mismatch_count > 0 to fail closed, got %+v", rFail)
 	}
+
+	pAliasBad := writeOracleJSON(t, tmp, "alias_bad.json", map[string]any{
+		"expected":           expected,
+		"output":             goodOut,
+		"storage_alias_free": false,
+		"config":             cfg,
+	})
+	rAliasBad, err := AuditOracleSample(v, pAliasBad, nil)
+	if err != nil || rAliasBad.Passed || rAliasBad.CandidateAccepted || !strings.Contains(strings.Join(rAliasBad.Reasons, ";"), "storage_alias_free") {
+		t.Fatalf("expected storage_alias_free=false rejected, got %+v err=%v", rAliasBad, err)
+	}
+
+	pLayoutBad := writeOracleJSON(t, tmp, "layout_bad.json", map[string]any{
+		"expected":             expected,
+		"output":               goodOut,
+		"output_layout_passed": false,
+		"config":               cfg,
+	})
+	rLayoutBad, err := AuditOracleSample(v, pLayoutBad, nil)
+	if err != nil || rLayoutBad.Passed || rLayoutBad.CandidateAccepted || !strings.Contains(strings.Join(rLayoutBad.Reasons, ";"), "output_layout_passed") {
+		t.Fatalf("expected output_layout_passed=false rejected, got %+v err=%v", rLayoutBad, err)
+	}
 }
 
 func TestAuditOracleSampleFP8MidpointULPvsDialectBias(t *testing.T) {

@@ -24,7 +24,7 @@ Respect `docs/arch-contract.json` canonical owners when turning audit actions in
 
 | Audit Category | Layer | Canonical Owner | Structural Fix Pattern |
 |---|---|---|---|
-| `t0-false-positive` | `lint` | `crates/karsi-core/src/lint.rs` | Tighten lexical context (e.g., distinguish Python `IDENT: tl.constexpr = ...` type annotations from `obj.attr = ...` monkeypatching) and add historical regression cases. |
+| `t0-false-positive` | `lint` | `crates/karsi-core/src/lint/` | Tighten lexical context (e.g., distinguish Python `IDENT: tl.constexpr = ...` type annotations from `obj.attr = ...` monkeypatching) and add historical regression cases. |
 | `t0-repeated-collision` | `guard` | `internal/search`, `internal/verify` | Surface target-specific hard constraints (e.g., non-CUDA PTX ban, private launcher ban) in `campaign_start` first-screen `t0_redlines`. |
 | `quick-score-gate-gap` | `gate` | `internal/search` | Run the same quantile/oracle and corner checks inside `purpose="quick"` and `campaign_sweep` so defective kernels fail in seconds before `score` promotion. |
 | `agent-stall-gap` | `guard` | `internal/proc`, `internal/search` | Inspect `sessions/` around the reported `prev -> next` gap; forbid ad-hoc probe scripts or custom driver launchers (`HIPLauncher.run` / `ck.run`) that hang outside worker timeouts. |

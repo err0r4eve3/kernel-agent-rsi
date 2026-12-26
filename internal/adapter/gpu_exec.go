@@ -141,14 +141,21 @@ func shiftedAllocOffset(key string) int {
 }
 
 func (e *cmdExec) buildEnv(allocOffsetBytes int) {
+	baseVars := map[string]string{
+		"cache_dir":    e.workCache,
+		"device_index": strconv.Itoa(*e.deviceIndex),
+		"spec_dir":     filepath.Dir(e.specPath),
+	}
+	expandedIsolate := expandArgs(e.spec.IsolateEnv, baseVars)
 	e.env = append([]string{
 		"KARSI_CACHE_DIR=" + e.workCache,
 		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*e.deviceIndex),
 		"KARSI_ALLOC_OFFSET_BYTES=" + strconv.Itoa(allocOffsetBytes),
+		EnvWarmupSeedOffset + "=" + strconv.Itoa(WarmupSeedOffset),
 		EnvQueryBSeedOffset + "=" + strconv.Itoa(QueryBSeedOffset),
 		EnvConfirmSeedOffset + "=" + strconv.Itoa(ConfirmSeedOffset),
 		EnvReplaySeedOffset + "=" + strconv.Itoa(ReplaySeedOffset),
-	}, e.spec.IsolateEnv...)
+	}, expandedIsolate...)
 }
 
 // runStep expands tmpl, applies the sandbox wrapper and runs it in an isolated process group.
@@ -158,9 +165,14 @@ func (e *cmdExec) runStep(tmpl []string, vars map[string]string) (stdout, stderr
 	if len(args) == 0 {
 		return nil, nil, setupf("adapter step has an empty command")
 	}
+	stepEnv := e.env
+	if len(e.spec.IsolateEnv) > 0 && len(vars) > 0 {
+		stepEnv = append([]string(nil), e.env[:len(e.env)-len(e.spec.IsolateEnv)]...)
+		stepEnv = append(stepEnv, expandArgs(e.spec.IsolateEnv, vars)...)
+	}
 	res, err := proc.RunIsolated(e.ctx, proc.RunOptions{
 		Command:      args,
-		Env:          e.env,
+		Env:          stepEnv,
 		Timeout:      e.timeout,
 		GuardOrphans: true,
 	})

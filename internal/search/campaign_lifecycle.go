@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // inspectOnce keeps the input statistics of the cases. It routes GPU acquisition through
@@ -103,7 +104,13 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 	if st, err := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); err != nil || st.Size() == 0 {
 		return
 	}
-	ms, err := memory.Open(memDir, nil)
+	vc, verr := verify.NewClient("")
+	if verr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_verifier_failed", verr)
+		return
+	}
+	defer vc.Close()
+	ms, err := memory.Open(memDir, vc)
 	if err != nil {
 		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_open_memory_failed", err)
 		return
@@ -118,9 +125,18 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 	if dreamRes.StagingDir == "" || len(dreamRes.StagedNotes) == 0 {
 		return
 	}
+	eps, lerr := ms.ListEpisodes()
+	if lerr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_list_episodes_failed", lerr)
+		return
+	}
+	cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
 	rec, gerr := rsi.RunGate(ms, rsi.GateConfig{
-		RunID:      runID,
-		StagingDir: dreamRes.StagingDir,
+		RunID:               runID,
+		StagingDir:          dreamRes.StagingDir,
+		Cases:               cases,
+		RequireNoMemoryFail: len(cases) > 0,
+		StrictSources:       len(eps) > 0,
 	})
 	if gerr != nil {
 		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_error", gerr)

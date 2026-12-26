@@ -81,7 +81,7 @@ func LoadLiveSurface(liveDir string) (Tree, HintPolicy) {
 	spec := DefaultKernelSurfaceSpec()
 	tree := loadOrDefaultBaseTree(liveDir, spec)
 	pol := DefaultHintPolicy()
-	raw := strings.TrimSpace(tree["hint_policy.json"])
+	raw := strings.TrimSpace(tree[HintPolicyFile])
 	if raw == "" && spec.PolicyFile != "" {
 		raw = strings.TrimSpace(tree[spec.PolicyFile])
 	}

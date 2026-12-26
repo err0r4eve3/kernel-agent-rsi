@@ -36,15 +36,16 @@ run_audit() {
   fails=0
   warns=0
 
-  # Check 1: relative source/config paths referenced in examples/*/*.json must exist.
+  # Check 1: relative source/config paths and {spec_dir}/ refs in examples/*/*.json must exist.
   c1_bad=0
   for cfg in "$root"/examples/*/*.json; do
     [ -f "$cfg" ] || continue
     cfg_dir=$(dirname -- "$cfg")
     # Extract quoted relative paths ending in .cu/.c/.py/.sh/.json (skip template placeholders and URLs).
-    paths=$(grep -oE '"(\./|examples/)[^"{}*[:space:]]+\.(cu|c|py|sh|json)"' "$cfg" 2>/dev/null | sed 's/^"//; s/"$//' | sort -u || true)
+    paths=$(grep -oE '"(\./|examples/|\{spec_dir\}/)[^"{}*[:space:]]+\.(cu|c|py|sh|json)"' "$cfg" 2>/dev/null | sed 's/^"//; s/"$//' | sort -u || true)
     for rel in $paths; do
-      if [ ! -e "$cfg_dir/$rel" ] && [ ! -e "$root/$rel" ]; then
+      clean_rel="${rel#\{spec_dir\}/}"
+      if [ ! -e "$cfg_dir/$clean_rel" ] && [ ! -e "$root/$clean_rel" ]; then
         echo "FAIL [C1 missing-example-ref] ${cfg#$root/}: $rel"
         c1_bad=$((c1_bad + 1))
       fi
@@ -97,13 +98,16 @@ run_audit() {
     warns=$((warns + 1))
   fi
 
-  # Check 3: core verification and optimization APIs must have >=1 non-test production caller.
+  # Check 3: core verification and optimization APIs must be defined and have >=1 non-test production caller.
   c3_bad=0
   c3_checked=0
-  for sym in ZooAudit CheckEnvironment ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules RatchetEvict; do
-    # Only enforce if the symbol is defined in internal/ or cmd/ non-test Go code.
+  for sym in ZooAudit ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules RatchetEvict; do
     def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
-    [ -n "$def_files" ] || continue
+    if [ -z "$def_files" ]; then
+      echo "FAIL [C3 missing-core-api] $sym expected in internal/ or cmd/ Go code but no definition found"
+      c3_bad=$((c3_bad + 1))
+      continue
+    fi
     c3_checked=$((c3_checked + 1))
     callers=$(grep -rnE "(^|[^A-Za-z0-9_])${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' | grep -vE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" || true)
     if [ -z "$callers" ]; then
@@ -220,8 +224,7 @@ run_audit() {
     fi
   fi
 
-  # Checks 8-10: Go AST SQLite table read/write closure (C8), zero orphan internal/* exports (C9),
-  # and focused MCP <hint> tool reachability (C10).
+  # Checks 8-10, 12-17: Go AST/go-types boundary gates.
   if [ -f "$DEFAULT_ROOT/scripts/ast_boundary_check.go" ] && command -v go >/dev/null 2>&1; then
     ast_out=$(cd "$DEFAULT_ROOT" && go run ./scripts/ast_boundary_check.go --root "$root" 2>&1) || true
     printf '%s\n' "$ast_out"
@@ -297,8 +300,8 @@ run_selftest() {
            "$bad_root/cmd/app" \
            "$bad_root/specs/archive"
 
-  # Bad C1: missing ./parent_mla.cu (tonight's real issue)
-  printf '{\n  "control_path": "./parent_mla.cu"\n}\n' > "$bad_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
+  # Bad C1: missing ./parent_mla.cu + missing {spec_dir}/missing_adapter.py
+  printf '{\n  "control_path": "./parent_mla.cu",\n  "compile_cmd": ["python3", "{spec_dir}/missing_adapter.py"]\n}\n' > "$bad_root/examples/flash_mla_playbook/optimize-config.slow-llm.json"
   # Bad C2: parent_kernel.cu using fopen( (tonight's real KP09 issue)
   printf '#include <stdio.h>\n__global__ void k() {}\nint helper() { FILE *f = fopen("ref.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/cuda_adapter/parent_kernel.cu"
   # Bad C2 (expanded): non-cuda_* example using fopen( (KP09)
@@ -323,12 +326,25 @@ run_selftest() {
   # Bad C8 (2026-12-24 audit): dead TPU hypotheses table (0 writers, 0 readers) + write-only reviews table (0 readers)
   printf 'CREATE TABLE hypotheses (id INTEGER PRIMARY KEY) STRICT;\nCREATE TABLE reviews (id INTEGER PRIMARY KEY) STRICT;\n' > "$bad_root/internal/store/schema.sql"
   printf 'package store\nfunc saveReview() string { return "INSERT INTO reviews (id) VALUES (1)" }\n' > "$bad_root/internal/store/db.go"
-  # Bad C9 (2026-12-24 audit): exported RunOptimizationDropout with 0 non-test callers
-  printf 'package campaign\nfunc RunOptimizationDropout() {}\n' > "$bad_root/internal/campaign/sol.go"
-  # Bad C10 (2026-12-24 audit): campaign_hints suggests recall(...) while focusedTools omits "recall"
+  # Bad C9 (2026-12-24/26 audit): exported RunOptimizationDropout, dead const, and dead cmd/ unexported func
+  printf 'package campaign\nconst DeadLegacyConst = 1\nfunc RunOptimizationDropout() {}\n' > "$bad_root/internal/campaign/sol.go"
+  printf 'package main\nfunc unusedCmdHelper() {}\n' > "$bad_root/cmd/app/dead.go"
+  # Bad C10 (2026-12-24/26 audit): campaign_hints suggests recall(...) while focusedTools omits "recall"; tool_measure suggests removed quick_eval
   printf 'package mcp\nvar focusedTools = []string{"kb_search", "hw_get"}\n' > "$bad_root/internal/mcp/server.go"
   printf 'package tools\ntype ToolDef struct{ Name string }\nvar _ = ToolDef{Name: "recall"}\n' > "$bad_root/internal/tools/builtin.go"
   printf 'package search\nconst badHint = "query memory: recall(query=\\"tile\\", limit=3)"\n' > "$bad_root/internal/search/campaign_hints.go"
+  printf 'package search\nconst badOldTool = "run quick_eval without cases"\n' > "$bad_root/internal/search/tool_measure.go"
+  # Bad C16 (2026-12-26 audit): shadowed builtin tool + MCP handler arg missing from inputSchema
+  printf 'func toolDefs(){}\nfunc (s *Server) callTool(name string) map[string]any {\n\tswitch name {\n\tcase "screen":\n\t\treturn s.toolScreen()\n\t}\n\treturn nil\n}\n' >> "$bad_root/internal/mcp/server.go"
+  printf 'package mcp\nfunc defs() []map[string]any {\n\treturn []map[string]any{{"name": "screen", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"cases": map[string]any{"type": "array"}}}}} \n}\n' > "$bad_root/internal/mcp/tool_defs.go"
+  printf 'package mcp\nfunc (s *Server) toolScreen() map[string]any {\n\tvar args struct { EarlyStopLambda float64 `json:"early_stop_lambda"` }\n\t_ = args\n\treturn nil\n}\n' > "$bad_root/internal/mcp/handlers_workflow.go"
+  printf 'var _ = ToolDef{Name: "shadowed_tool"}\n' >> "$bad_root/internal/tools/builtin.go"
+  # Bad C17 (2026-12-26 audit): Rust ipc.rs orphan opcode + ArchSpec field mismatch
+  mkdir -p "$bad_root/crates/karsi-core/src"
+  printf 'fn dispatch(op: &str) { match op {\n    "calibrate_stopper" => {},\n    _ => {}\n}}\n' > "$bad_root/crates/karsi-core/src/ipc.rs"
+  printf 'pub struct ArchSpec {\n    pub name: Option<String>,\n}\n' > "$bad_root/crates/karsi-core/src/profiler.rs"
+  printf 'package verify\ntype ArchSpec struct {\n\tName string `json:"name,omitempty"`\n\tL2CacheBytes uint64 `json:"l2_cache_bytes,omitempty"`\n}\n' > "$bad_root/internal/verify/client.go"
+  printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$bad_root/internal/verify/zoo.go"
   # Bad C11 (2026-12-24 audit): EXACT_SHAPE_ROUTE lookup table, 2D static grid SKILL.md drift, and toy BaseTree stub
   printf 'package search\nconst pyRouter = "EXACT_SHAPE_ROUTE = {}"\n' > "$bad_root/internal/search/python_router_synth.go"
   printf '# Skill\n- prefer loop-free 2D aligned static grids for elementwise ops\n' > "$bad_root/skills/kernel-agent-rsi/SKILL.md"
@@ -353,6 +369,7 @@ import "os"
 
 func updateRatchetPool() {
 	_ = os.WriteFile("ratchet_pool.json", []byte("[]"), 0o644)
+	_ = os.WriteFile("diag_ir_events.jsonl", []byte("{}\n"), 0o644)
 }
 
 func eligibleForGateRetest() bool {
@@ -369,7 +386,7 @@ EOF_BAD_BRIDGE
 
   bad_out=$(run_audit "$bad_root" 2>&1 || true)
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref]" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:2 RunOptimizationDropout" "FAIL [C10 mcp-hint-tool-reachability]" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure]" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]"; do
+  for marker in "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: ./parent_mla.cu" "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: {spec_dir}/missing_adapter.py" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:3 RunOptimizationDropout" "FAIL [C9 dead-symbol] internal/campaign/sol.go:2 DeadLegacyConst" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:2 unusedCmdHelper" "FAIL [C10 mcp-hint-tool-reachability] internal/search/campaign_hints.go" "FAIL [C10 mcp-hint-tool-reachability] internal/search/tool_measure.go" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure] \"ratchet_pool.json\"" "FAIL [C13 persistent-json-rw-closure] \"diag_ir_events.jsonl\"" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]" "FAIL [C16 mcp-builtin-schema-parity] tool \"shadowed_tool\"" "FAIL [C16 mcp-builtin-schema-parity] handlers_workflow.go.toolScreen decodes arg \"early_stop_lambda\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op \"calibrate_stopper\"" "FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field \"l2_cache_bytes\""; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"
@@ -403,8 +420,8 @@ EOF_BAD_BRIDGE
   printf '__global__ void vec_add(const float *a, float *b, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) b[i] = a[i]; }\n' > "$good_root/examples/cuda_adapter/parent_kernel.cu"
   printf 'CREATE TABLE campaigns (id TEXT PRIMARY KEY) STRICT;\n' > "$good_root/internal/store/schema.sql"
   printf 'package store\n\nfunc TouchCampaigns() (string, string) {\n\treturn "INSERT INTO campaigns (id) VALUES (?)", "SELECT id FROM campaigns"\n}\n' > "$good_root/internal/store/db.go"
-  printf 'package verify\n\ntype Client struct{}\n\nfunc (c *Client) ZooAudit() {}\n' > "$good_root/internal/verify/client.go"
-  printf 'package funnel\n\nimport (\n\t"demo/internal/store"\n\t"demo/internal/verify"\n)\n\nfunc Run(c *verify.Client) {\n\tc.ZooAudit()\n\t_, _ = store.TouchCampaigns()\n}\n' > "$good_root/internal/funnel/oracle.go"
+  printf 'package verify\n\ntype Client struct{}\n\nfunc (c *Client) ZooAudit() {}\nfunc ParseNCU() {}\nfunc CheckHostGuard() {}\nfunc ReadProcessThreads() {}\nfunc NewEagleOptimizer() {}\nfunc NewEnsembleBandit() {}\nfunc CheckBottleneckAlignment() {}\nfunc LoadVerifierRules() {}\nfunc CheckVerifierRules() {}\nfunc RatchetEvict() {}\n' > "$good_root/internal/verify/client.go"
+  printf 'package funnel\n\nimport (\n\t"demo/internal/store"\n\t"demo/internal/verify"\n)\n\nfunc Run(c *verify.Client) {\n\tc.ZooAudit()\n\tverify.ParseNCU()\n\tverify.CheckHostGuard()\n\tverify.ReadProcessThreads()\n\tverify.NewEagleOptimizer()\n\tverify.NewEnsembleBandit()\n\tverify.CheckBottleneckAlignment()\n\tverify.LoadVerifierRules()\n\tverify.CheckVerifierRules()\n\tverify.RatchetEvict()\n\t_, _ = store.TouchCampaigns()\n}\n' > "$good_root/internal/funnel/oracle.go"
   printf 'package mcp\n\nvar focusedTools = []string{"kb_search", "hw_get", "recall"}\n\nfunc FocusedCount() int { return len(focusedTools) }\n' > "$good_root/internal/mcp/server.go"
   printf 'package search\n\nfunc HintSample() string { return "query memory: recall(query=\\"tile\\", limit=3)" }\n' > "$good_root/internal/search/campaign_hints.go"
   printf 'package main\n\nimport (\n\t"demo/internal/funnel"\n\t"demo/internal/mcp"\n\t"demo/internal/search"\n)\n\nfunc main() {\n\tfunnel.Run(nil)\n\t_ = mcp.FocusedCount()\n\t_ = search.HintSample()\n}\n' > "$good_root/cmd/app/main.go"

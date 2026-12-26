@@ -21,7 +21,6 @@ const (
 	KindGPU         Kind = "gpu"
 	KindEnvironment Kind = "environment"
 	KindProfiler    Kind = "profiler"
-	KindEndpoint    Kind = "endpoint"
 )
 
 // Status reports the outcome of one probe check.

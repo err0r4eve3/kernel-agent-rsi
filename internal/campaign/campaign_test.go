@@ -24,9 +24,6 @@ func openTestStore(t *testing.T) *store.DB {
 func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
 	maxReg := 2.0
 	proto := store.Protocol{
-		Name:                 "p1",
-		WorkloadKind:         "micro",
-		PrimaryMetric:        "latency_us",
 		Direction:            "minimize",
 		MinReplicates:        3,
 		MinWinPct:            2.0,
@@ -162,7 +159,7 @@ func TestCriticalReviewClaimAndStop(t *testing.T) {
 	script := filepath.Join(root, "harness.sh")
 	_ = os.WriteFile(script, []byte("ok"), 0o644)
 
-	proto := store.Protocol{Name: "rev-p", WorkloadKind: "micro", PrimaryMetric: "latency_us", Direction: "minimize", MinReplicates: 3, MinWinPct: 2.0, NoiseFloorPct: 0.5}
+	proto := store.Protocol{Direction: "minimize", MinReplicates: 3, MinWinPct: 2.0, NoiseFloorPct: 0.5}
 	cells := []store.ProtocolCell{{CellIndex: 0, Label: "c0", Weight: 1.0}}
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-rev", Name: "Review", State: "active"}); err != nil {
 		t.Fatal(err)

@@ -1548,7 +1548,7 @@ def main(argv=None):
         all_errors = []
         for case in cases:
             case_seed = args.seed + case
-            ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_public_seed_{case_seed}.bin")
+            ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{case_seed}.bin")
             ref = torch.load(ref_path)
             op = os.path.join(args.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json") if args.oracle_dir else ""
             all_errors.extend(_check_one(prob, mod, case, case_seed, ref, op))

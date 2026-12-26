@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -82,7 +81,7 @@ func cmdDoctor(args []string) error {
 
 	// 2. PGID subprocess isolation via internal/proc.
 	t0 = time.Now()
-	if shPath, lerr := exec.LookPath("sh"); lerr == nil {
+	if shPath, lerr := proc.LookPath("sh"); lerr == nil {
 		res, perr := proc.RunIsolated(ctx, proc.RunOptions{
 			Command: []string{shPath, "-c", "printf ok"},
 			Timeout: 5 * time.Second,
@@ -180,7 +179,7 @@ func cmdDoctor(args []string) error {
 	// 7. Compiler & tiered profiler readiness check (PATH + standard vendor SDK roots).
 	var foundTools []string
 	for _, tool := range []string{"cc", "nvcc", "hipcc", "mxcc", "python3", "ncu", "rocprofv3", "mcProfiler"} {
-		if p, err := exec.LookPath(tool); err == nil && p != "" {
+		if p, err := proc.LookPath(tool); err == nil && p != "" {
 			foundTools = append(foundTools, tool)
 		}
 	}

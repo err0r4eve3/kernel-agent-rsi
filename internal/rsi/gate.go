@@ -205,16 +205,20 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	knownIDs := make([]string, 0, len(eps))
 	for _, ep := range eps {
 		knownIDs = append(knownIDs, ep.ID)
-		_, _ = baseStore.AppendEpisode(memory.EpisodeInput{
+		if _, err := baseStore.AppendEpisode(memory.EpisodeInput{
 			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
 			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
 			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
-		})
-		_, _ = candStore.AppendEpisode(memory.EpisodeInput{
+		}); err != nil {
+			return rec, fmt.Errorf("copy episode %s to baseline sandbox: %w", ep.ID, err)
+		}
+		if _, err := candStore.AppendEpisode(memory.EpisodeInput{
 			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
 			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
 			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
-		})
+		}); err != nil {
+			return rec, fmt.Errorf("copy episode %s to candidate sandbox: %w", ep.ID, err)
+		}
 	}
 	liveNames, liveNotes, err := live.ListNotes()
 	if err != nil {
@@ -277,9 +281,15 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		}
 	}
 
-	_ = baseStore.Reindex()
-	_ = candStore.Reindex()
-	_ = emptyStore.Reindex()
+	if err := baseStore.Reindex(); err != nil {
+		return rec, fmt.Errorf("reindex baseline sandbox: %w", err)
+	}
+	if err := candStore.Reindex(); err != nil {
+		return rec, fmt.Errorf("reindex candidate sandbox: %w", err)
+	}
+	if err := emptyStore.Reindex(); err != nil {
+		return rec, fmt.Errorf("reindex no_memory sandbox: %w", err)
+	}
 
 	// Evaluate all 3 arms across ReplayCases.
 	for _, c := range cfg.Cases {
@@ -442,8 +452,12 @@ func Apply(live *memory.Store, runID string) error {
 		}
 		applied = append(applied, ent.Name())
 	}
-	_, _, _ = live.RebuildL0Index(40)
-	_ = live.Reindex()
+	if _, _, err := live.RebuildL0Index(40); err != nil {
+		return fmt.Errorf("rebuild L0 index after apply: %w", err)
+	}
+	if err := live.Reindex(); err != nil {
+		return fmt.Errorf("reindex live store after apply: %w", err)
+	}
 
 	// Append ledger entry.
 	ledgerPath := filepath.Join(live.Root, "rsi-ledger.jsonl")
@@ -494,6 +508,8 @@ func Rollback(live *memory.Store, runID string) error {
 			return err
 		}
 	}
-	_, _, _ = live.RebuildL0Index(40)
+	if _, _, err := live.RebuildL0Index(40); err != nil {
+		return fmt.Errorf("rebuild L0 index after rollback: %w", err)
+	}
 	return live.Reindex()
 }

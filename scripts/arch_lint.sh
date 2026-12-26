@@ -80,8 +80,11 @@ run_lint() {
   trap 'rm -f "$tmp_layers" "$tmp_deps" "$tmp_files"' EXIT INT TERM
 
   json_layers "$contract" > "$tmp_layers"
-  if [ -d "$root/internal" ]; then
-    find "$root/internal" -name '*.go' -not -name '*_test.go' | sort > "$tmp_files"
+  if [ -d "$root/internal" ] || [ -d "$root/cmd" ]; then
+    : > "$tmp_files"
+    [ -d "$root/internal" ] && find "$root/internal" -name '*.go' -not -name '*_test.go' >> "$tmp_files"
+    [ -d "$root/cmd" ] && find "$root/cmd" -name '*.go' -not -name '*_test.go' >> "$tmp_files"
+    sort -o "$tmp_files" "$tmp_files"
   else
     : > "$tmp_files"
   fi
@@ -359,7 +362,7 @@ EOF
   printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
   printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9) }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
-  printf 'package main\nimport (_ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){}\n' > "$bad/cmd/app/main.go"
+  printf 'package main\nimport ("os/exec"; _ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){ _ = exec.Command("true") }\n' > "$bad/cmd/app/main.go"
   printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
   printf 'build:\n\tgo build ./cmd/app\n' > "$bad/Makefile"
 
@@ -402,6 +405,11 @@ EOF
     st_fail=1
   fi
 
+  if ! printf '%s\n' "$bad_out" | grep -qF "FAIL [A7 direct-exec] cmd/app/main.go"; then
+    echo "SELFTEST FAIL: expected A7 to catch cmd/app/main.go os/exec import"
+    echo "$bad_out"
+    st_fail=1
+  fi
   if [ "$st_fail" -eq 0 ]; then
     echo "arch_lint selftest OK (A1-A8 bad samples caught, good fixture clean)"
     return 0

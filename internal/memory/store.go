@@ -1033,9 +1033,11 @@ func (s *Store) Reindex() error {
 			return err
 		}
 	}
-	if hps, herr := s.ListHardwareProfiles(); herr == nil {
+	if hps, herr := s.ListHardwareProfiles(DiscoverPublicHardwareDir("")); herr == nil {
 		for _, hp := range hps {
-			_ = s.index.Upsert("hardware", hp.ID, hardwareIndexTitle(hp), hardwareIndexText(hp), hardwareEpisodeSources(hp))
+			if err := s.index.Upsert("hardware", hp.ID, hardwareIndexTitle(hp), hardwareIndexText(hp), hardwareEpisodeSources(hp)); err != nil {
+				return err
+			}
 		}
 	}
 

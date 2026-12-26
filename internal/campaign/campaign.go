@@ -23,7 +23,6 @@ type CloseReason string
 
 const (
 	CloseTargetMet CloseReason = "TargetMet"
-	ClosePlateau   CloseReason = "Plateau"
 	CloseMaxRounds CloseReason = "MaxRounds"
 )
 

@@ -18,7 +18,7 @@ Copy `arch-spec.template.json` to a local path outside the repository (e.g. `~/l
 ## 3. Lint for 64-Lane Wavefront Portability (`KP11–KP14`)
 
 ```bash
-./target/release/karsi-verify lint kernel parent.cu --policy policy-warp64.json
+./target/release/karsi-verify lint kernel parent.cu --policy templates/policy.json
 ```
 
 Set `"language": "maca"` and `"target_warp_size": 64` in your policy JSON to flag hardcoded `0xffffffff` masks, `>> 5` / `& 31` lane arithmetic, shuffle offset `16` without `32` / `warpSize >> 1`, and divergent `__syncthreads()` before touching a GPU.
@@ -54,7 +54,7 @@ For small `launch_bound` shapes measured under `--timing-mode warm`, configure `
 
 ## 7. Run Autonomous Slow-LLM Optimization
 
-See [`examples/flash_mla_playbook/README.md`](../flash_mla_playbook/README.md) for connecting a slow self-hosted OpenAI-compatible SSE endpoint (`--stream --chunk-timeout 180s --prefetch 1 --batch-size 2 --disable-thinking-on-repair --enable-crossover --devices 0`).
+See [`examples/flash_mla_playbook/README.md`](../flash_mla_playbook/README.md) for starting and running external-agent optimization campaigns (`kernel-agent-rsi campaign start` / `campaign run`).
 
 ## 8. Day-0 Hardware Micro-Benchmark Probes (`probes/`)
 

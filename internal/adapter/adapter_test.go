@@ -483,3 +483,34 @@ func TestCmdAdapterMultiRunsSanitizer(t *testing.T) {
 		t.Fatalf("expected case 2 measure-multi sanitizer failure, got %+v", mres.Results["2"])
 	}
 }
+
+func TestBuildEnvExpandsIsolateEnvAndInjectsWarmupSeedOffset(t *testing.T) {
+	dev := 2
+	exec := &cmdExec{
+		cmdFlags: cmdFlags{deviceIndex: &dev},
+		spec: CmdAdapterSpec{
+			IsolateEnv: []string{
+				"TRITON_CACHE_DIR={cache_dir}",
+				"CUSTOM_DEV={device_index}",
+			},
+		},
+		specPath:  "/tmp/spec/adapter-spec.json",
+		workCache: "/tmp/work-cache",
+	}
+	exec.buildEnv(256)
+	envMap := map[string]string{}
+	for _, kv := range exec.env {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			envMap[kv[:i]] = kv[i+1:]
+		}
+	}
+	if envMap["TRITON_CACHE_DIR"] != "/tmp/work-cache" {
+		t.Fatalf("expected TRITON_CACHE_DIR expanded, got %q", envMap["TRITON_CACHE_DIR"])
+	}
+	if envMap["CUSTOM_DEV"] != "2" {
+		t.Fatalf("expected CUSTOM_DEV expanded to 2, got %q", envMap["CUSTOM_DEV"])
+	}
+	if envMap[EnvWarmupSeedOffset] != "31337" {
+		t.Fatalf("expected %s=31337, got %q", EnvWarmupSeedOffset, envMap[EnvWarmupSeedOffset])
+	}
+}

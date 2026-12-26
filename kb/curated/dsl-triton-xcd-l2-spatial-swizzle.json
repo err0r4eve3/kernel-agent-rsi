@@ -1,0 +1,63 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::portable.dsl.xcd-and-l2-spatial-workgroup-swizzle",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "curated": true,
+  "applies_to": {
+    "vendor": "multi-vendor",
+    "arch": [
+      "gfx942",
+      "gfx1100",
+      "xcore1500",
+      "sm_80",
+      "sm_89",
+      "sm_90"
+    ],
+    "wave_mode": "portable",
+    "dsl": [
+      "triton",
+      "cuda",
+      "hip",
+      "maca"
+    ],
+    "operators": [
+      "gemm",
+      "grouped_gemm",
+      "attention",
+      "prefill",
+      "stencil"
+    ],
+    "dtypes": [
+      "fp16",
+      "bf16",
+      "fp8",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "compute_bound",
+      "memory_bound"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Multi-CTA GEMM, Grouped GEMM, or prefill attention kernels running on GPUs with partitioned L2 caches or multiple XCD/MCD chiplets where profiler reports L2 hit rate below 55% and grid_ctas exceeds num_cus",
+    "when_broad": "Optimizing spatial CTA rasterization order and intra-partition L2 cache locality across disaggregated or large-grid GPU architectures",
+    "boundary": "Apply only when adjacent CTAs reuse shared matrix rows/columns or KV tiles across a grid larger than num_cus; preserve exact linear-to-2D bijection and guard tails for non-multiple grid sizes.",
+    "cost_veto": "Skip 2D/XCD swizzling on single-wave grids (grid_ctas <= num_cus) or pure 1x-read streaming elementwise ops, where extra modulo/division instructions and disrupted row locality degrade latency."
+  },
+  "index_summary": "SwizzlePerf partitioned-L2/XCD spatial workgroup remapping: remap pid across P L2 partitions (xcd=pid%P, local=pid/P) and group 2D tiles by GROUP_SIZE_M sized to <=50% of per-partition L2 bytes to avoid cross-die cache thrashing.",
+  "payload": {
+    "failure_category": "cross_partition_l2_cache_thrashing",
+    "symptom_or_when_to_use": "Profiler shows low L2 hit rate (<55%) on large 2D/3D grids even though the total working set of neighboring row/column tiles fits within on-chip L2 or a single XCD/MCD cache slice.",
+    "mechanism": "Default hardware workgroup schedulers often distribute linear program IDs round-robin across L2 partitions or XCDs. On GEMM/attention grids, consecutive tiles along N/M that share operand A or KV slices land on different partitions, triggering duplicate HBM fetches and cross-die traffic. Remapping pid into partition-local 2D super-tiles (xcd = pid % num_l2_partitions; local_pid = pid / num_l2_partitions, followed by GROUP_SIZE_M grouped coordinates) co-locates data-reusing CTAs onto the same L2 slice.",
+    "procedure_or_alternative": "1) Read num_l2_partitions (P) and l2_cache_bytes from ArchSpec or hardware profile. 2) Size per-partition working budget to <= (l2_cache_bytes / P) / 2. 3) Pick GROUP_SIZE_M in {2, 4, 8} so that GROUP_SIZE_M * BLOCK_M * K_tile + N_band * BLOCK_N * K_tile fits inside the slice budget. 4) If P > 1, apply chunked or strided partition remapping matching the hardware round-robin order and benchmark against plain 2D grouped rasterization via paired ABBA.",
+    "memory_and_do_no_harm_contract": "Never hardcode P for a single GPU SKU inside shared kernels; derive P and GROUP_SIZE_M from ArchSpec or tune-space parameters and disable swizzling when grid_ctas <= num_cus or pure streaming access has zero cross-CTA reuse."
+  },
+  "provenance": {
+    "source_ref": "arXiv:2508.20258",
+    "curated": true
+  }
+}

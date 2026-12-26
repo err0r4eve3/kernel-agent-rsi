@@ -27,6 +27,7 @@
     "max_shared_mem_per_cu_bytes": 65536,
     "max_shared_mem_per_workgroup_bytes": 65536,
     "l2_cache_bytes": 67108864,
+    "num_l2_partitions": 6,
     "reg_alloc_granularity": 24,
     "max_blocks_per_cu": 16,
     "peak_gflops": 122000.0,
@@ -84,6 +85,15 @@
       "method": "datasheet",
       "status": "verified",
       "notes": "RX 7900 XTX has 6 MiB L2 + 96 MiB Infinity Cache (effective >=64 MiB on-package cache residency before 960 GB/s GDDR6)."
+    },
+    "topology.num_l2_partitions": {
+      "key": "topology.num_l2_partitions",
+      "value": 6,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "6 Memory Cache Dies (MCDs) backing the 96 MiB Infinity Cache fabric."
     },
     "topology.max_blocks_per_cu": {
       "key": "topology.max_blocks_per_cu",

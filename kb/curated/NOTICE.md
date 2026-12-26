@@ -11,7 +11,15 @@ All cards in `kb/curated/` use the `karsi-kb-card/v1` (`clean-1.3`-compatible) J
 | `ChaseZhang-ai/RSI-Kernel-Tune` | `main` | `Apache-2.0` | License whitelist separation referenced |
 | `TongmingLAIC/AKO4X` | `main` | `MIT` | Dual-layer `WHEN (narrow/broad)` & dead-end card pattern referenced |
 | `AMD-AGI/Hyperloom` | `main` | `MIT` | RDNA3 `gfx1100` support cross-checked |
+| `BytedTsinghua-SIA/CUDA-Agent` | `main` | Paper `arXiv:2602.24286` | Milestone-gated RLVR reward schedule & step discount pattern referenced (no weights/data vendored) |
+| `meta-pytorch/KernelAgent` | `main` | Upstream reference | Early-win parallel search convergence concept (`KernelFalcon`) referenced |
+| `RightNow-AI/autokernel` | `main` | Paper `arXiv:2603.21331` | Whole-model Amdahl trace ranking & campaign budget allocation pattern referenced |
+| `RLsys-Foundation/TritonForge` | `main` | Paper `arXiv:2512.09196` | Profiling stall-to-AST/span grounding heuristic referenced |
+| `SwizzlePerf` (`arXiv:2508.20258`) | paper | arXiv preprint | Multi-XCD / partitioned-L2 workgroup swizzling card (`dsl-triton-xcd-l2-spatial-swizzle.json`) |
+| `STARK` (`arXiv:2510.16996`) | paper | arXiv preprint | Grounded line-span edit target anchoring (`internal/codeslice/anchor.go`) |
 | `ucb-bar/ModelBlaster` | `main` | `None` | **Excluded** (missing SPDX license) |
+
+Full Git-tracked bibliography and module mapping: [docs/references.md](../../docs/references.md) and [docs/references.bib](../../docs/references.bib).
 
 ## Cross-Architecture Wash Rules Applied
 

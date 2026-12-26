@@ -332,6 +332,7 @@ See [docs/evaluator-hardening.md](docs/evaluator-hardening.md) for the 7 real ti
 - [Budgeted Pruning, Early Stopping & Routing](docs/uq-pruning.md)
 - [Evaluator Hardening & Incidents](docs/evaluator-hardening.md)
 - [Field Lessons from Flash / C600 Campaigns](docs/campaign-lessons-flash-c600.md)
+- [References & Upstream Attribution Ledger](docs/references.md) ([BibTeX](docs/references.bib))
 - [Key Design Decisions](docs/decisions.md)
 
 ## License

@@ -27,6 +27,7 @@
     "max_shared_mem_per_cu_bytes": 102400,
     "max_shared_mem_per_workgroup_bytes": 101376,
     "l2_cache_bytes": 50331648,
+    "num_l2_partitions": 1,
     "reg_alloc_granularity": 8,
     "max_blocks_per_cu": 24,
     "peak_gflops": 121000.0,
@@ -85,6 +86,15 @@
       "method": "datasheet",
       "status": "verified",
       "notes": "48 MiB L2 cache on NVIDIA L4 — tensors <= 40 MiB remain L2-resident unless streaming (.cs) eviction is requested."
+    },
+    "topology.num_l2_partitions": {
+      "key": "topology.num_l2_partitions",
+      "value": 1,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "Single unified AD104 L2 domain."
     },
     "ceiling.peak_gflops": {
       "key": "ceiling.peak_gflops",

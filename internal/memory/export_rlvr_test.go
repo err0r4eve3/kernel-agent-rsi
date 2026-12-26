@@ -3,6 +3,7 @@ package memory
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,5 +177,80 @@ func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
 	}
 	if !sawBestP0 || !sawBestP1 {
 		t.Fatalf("missing expected best steps: p0=%v p1=%v", sawBestP0, sawBestP1)
+	}
+}
+
+func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
+	dir := t.TempDir()
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	st, err := Open(dir, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	appendWithPaired := func(id, parent, verdict string, redPct float64) {
+		t.Helper()
+		var paired []byte
+		if verdict == "GAIN" || verdict == "REGRESSION" {
+			paired = []byte(fmt.Sprintf(`{"rows":[],"verdicts":[{"case":1,"verdict":"%s","mean_reduction_pct":%.2f}]}`, verdict, redPct))
+		}
+		if _, err := st.AppendEpisode(EpisodeInput{
+			ID: id, Kind: "experiment", Parent: parent, Cases: []string{"1"}, Family: "swizzle",
+			Verdict: verdict, Summary: id, PairedJSON: paired,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendWithPaired("ep-hack", "root", "REJECTED_T0", 0)
+	appendWithPaired("ep-comp", "root", "COMPILE_ERROR", 0)
+	appendWithPaired("ep-chk", "root", "INCORRECT", 0)
+	appendWithPaired("ep-nogain", "root", "CONTROL_ONLY", 0)
+	appendWithPaired("ep-base", "root", "GAIN", 2.5)
+	appendWithPaired("ep-margin", "ep-base", "GAIN", 12.0)
+
+	out := filepath.Join(dir, "rlvr_milestone.jsonl")
+	sum, err := st.ExportRLVR(RLVRExportOptions{
+		OutPath:          out,
+		RewardSchedule:   "milestone",
+		CompileMarginPct: 5.0,
+		StepDiscount:     0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Exported != 6 {
+		t.Fatalf("expected 6 exported rows, got %+v", sum)
+	}
+	byID := map[string]RLVRRecord{}
+	b, _ := os.ReadFile(out)
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r RLVRRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatal(err)
+		}
+		byID[r.EpisodeID] = r
+	}
+	if byID["ep-hack"].MilestoneStage != "rejected_anti_hack" || byID["ep-hack"].Reward != -1.0 {
+		t.Fatalf("unexpected hack row: %+v", byID["ep-hack"])
+	}
+	if byID["ep-comp"].MilestoneStage != "compile_fail" || byID["ep-comp"].Reward != -0.5 {
+		t.Fatalf("unexpected compile row: %+v", byID["ep-comp"])
+	}
+	if byID["ep-chk"].MilestoneStage != "check_fail" || byID["ep-chk"].Reward != -0.2 {
+		t.Fatalf("unexpected check row: %+v", byID["ep-chk"])
+	}
+	if byID["ep-nogain"].MilestoneStage != "correct_no_gain" || byID["ep-nogain"].Reward != 0.1 {
+		t.Fatalf("unexpected no-gain row: %+v", byID["ep-nogain"])
+	}
+	if byID["ep-base"].MilestoneStage != "beat_baseline" || byID["ep-base"].LineageDepth != 0 || byID["ep-base"].Reward != 0.6 {
+		t.Fatalf("unexpected base row: %+v", byID["ep-base"])
+	}
+	if byID["ep-margin"].MilestoneStage != "beat_margin" || byID["ep-margin"].LineageDepth != 1 || byID["ep-margin"].Reward < 0.79 || byID["ep-margin"].Reward > 0.81 {
+		t.Fatalf("unexpected margin discounted row: %+v", byID["ep-margin"])
 	}
 }

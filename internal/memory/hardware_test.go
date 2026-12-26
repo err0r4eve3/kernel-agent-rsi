@@ -420,3 +420,16 @@ func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
 		t.Fatalf("Recall on tracked memory store returned 0 hits: hits=%+v err=%v", hits, err)
 	}
 }
+
+func TestMergeArchSpecPreservesNumL2Partitions(t *testing.T) {
+	p := HardwareProfile{
+		ArchSpec: &verify.ArchSpec{
+			Name:            "mi300x",
+			NumL2Partitions: uint64Ptr(8),
+		},
+	}
+	merged := p.MergeArchSpec(nil)
+	if merged.NumL2Partitions == nil || *merged.NumL2Partitions != 8 {
+		t.Fatalf("expected NumL2Partitions=8 preserved by MergeArchSpec, got %v", merged.NumL2Partitions)
+	}
+}

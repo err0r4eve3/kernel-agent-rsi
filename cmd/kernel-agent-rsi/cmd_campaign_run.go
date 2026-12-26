@@ -62,6 +62,9 @@ type agentLauncher struct {
 	workerID             int     // 1-indexed worker slot when workers > 1
 	bucketFocusCases     []int   // assigned shape bucket subset when workers > 1
 	ownedBucketLabel     string  // human label for owned shard ("small/decode", "large/prefill", ...)
+	earlyWinRooflinePct  float64 // KernelFalcon early-win parallel convergence threshold (0 disables)
+	earlyWinCancel       context.CancelFunc
+	earlyWinHit          *atomic.Bool
 	journalMu            *sync.Mutex
 	nextSessionSeq       *atomic.Int64
 
@@ -145,6 +148,12 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 		sb.WriteString("- Roofline Headroom:\n")
 		for _, hl := range st.Headroom[:min(4, len(st.Headroom))] {
 			fmt.Fprintf(&sb, "  %s\n", hl)
+		}
+	}
+	if len(st.GroundedSpans) > 0 {
+		sb.WriteString("- Grounded Edit Targets (line-anchored):\n")
+		for _, sp := range st.GroundedSpans {
+			fmt.Fprintf(&sb, "  [%s:%d-%d] %s (%s) -> %s\n", sp.File, sp.StartLine, sp.EndLine, sp.Symbol, sp.Target, sp.Action)
 		}
 	}
 	if len(st.Workloads) > 0 {
@@ -596,12 +605,17 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 
 	var jmu sync.Mutex
 	var wg sync.WaitGroup
+	var earlyWinHit atomic.Bool
+	pCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errs := make([]error, total)
 	for i := 0; i < total; i++ {
 		shard := manifest.Shards[i]
 		child := *l
 		child.workers = 1
 		child.workerID = i + 1
+		child.earlyWinCancel = cancel
+		child.earlyWinHit = &earlyWinHit
 		service := *l.service // what the launcher shows this agent counts as read by it
 		service.WorkerID = strconv.Itoa(child.workerID)
 		child.service = &service
@@ -629,7 +643,7 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[idx] = child.runSingleWorker(ctx, total)
+			errs[idx] = child.runSingleWorker(pCtx, total)
 		}()
 	}
 	wg.Wait()
@@ -768,6 +782,11 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			return appendJSONLine(journal, r)
 		}
 		if ctx.Err() != nil {
+			if l.earlyWinHit != nil && l.earlyWinHit.Load() {
+				rec.Status = "early_win_converged"
+				_ = writeJournal(rec)
+				return nil
+			}
 			rec.Status = "canceled"
 			if stAfter, serr := l.status(context.WithoutCancel(ctx)); serr == nil {
 				rec.Submissions = max(0, int(stAfter.Budget.Progress()-before))
@@ -795,6 +814,18 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			return jerr
 		}
 		fmt.Fprintf(os.Stderr, "session %d ended after %.0f s: exit %d, %d submissions\n", rec.Session, rec.Seconds, rec.ExitCode, rec.Submissions)
+		if totalWorkers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
+			if ew, ewErr := l.service.CheckEarlyWin(ctx, l.campaign, l.earlyWinRooflinePct); ewErr == nil && ew.Reached {
+				fmt.Fprintf(os.Stderr, "early-win reached (%s); converging parallel workers\n", ew.Reason)
+				if l.earlyWinHit != nil {
+					l.earlyWinHit.Store(true)
+				}
+				if l.earlyWinCancel != nil {
+					l.earlyWinCancel()
+				}
+				return nil
+			}
+		}
 		var notStarted *proc.StartError
 		if errors.As(runErr, &notStarted) {
 			return fmt.Errorf("cannot start the agent: %w", runErr)
@@ -1125,6 +1156,7 @@ func cmdCampaignRun(args []string) error {
 	fs.IntVar(&l.maxOutputTokens, "max-output-tokens", 16384, "CLAUDE_CODE_MAX_OUTPUT_TOKENS injected for claude sessions when unset (0 disables)")
 	fs.Float64Var(&l.cacheWriteReadRatio, "cache-write-read-ratio", defaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
 	fs.IntVar(&l.workers, "workers", 1, "parallel shape-bucket specialist workspaces sharing the campaign ledger (1..4)")
+	fs.Float64Var(&l.earlyWinRooflinePct, "early-win-roofline-pct", 88.0, "stop parallel workers once an accepted score reaches this physical roofline % with zero regressed cases (0 disables)")
 	_ = fs.Parse(args)
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "session-timeout" {
@@ -1164,9 +1196,16 @@ func cmdCampaignRun(args []string) error {
 		return errors.Join(runErr, err)
 	}
 	if st.State == "active" && !st.Budget.Exhausted {
+		if runErr == nil && l.workers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
+			if ew, ewErr := l.service.CheckEarlyWin(ctx, l.campaign, l.earlyWinRooflinePct); ewErr == nil && ew.Reached {
+				fmt.Fprintf(os.Stderr, "campaign %s converged via early-win (%s); running finish confirmation\n", l.campaign, ew.Reason)
+				goto finishLoop
+			}
+		}
 		fmt.Fprintf(os.Stderr, "campaign %s is still active: run the same command to continue it, or campaign finish to re-test the best kernel and close it\n", l.campaign)
 		return runErr
 	}
+finishLoop:
 	for {
 		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: l.campaign})
 		if err != nil {

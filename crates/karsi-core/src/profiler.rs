@@ -45,6 +45,8 @@ pub struct ArchSpec {
     pub launch_floor_us: Option<f64>,
     #[serde(default)]
     pub l2_cache_bytes: Option<u64>,
+    #[serde(default)]
+    pub num_l2_partitions: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +320,7 @@ fn classify_bottleneck(
     k: &ProfileKernelInput,
     occ: &OccupancyAnalysis,
     roof: Option<&RooflineResult>,
+    arch: &ArchSpec,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut levers: Vec<String> = Vec::new();
     let mut anti: Vec<String> = Vec::new();
@@ -454,10 +457,37 @@ fn classify_bottleneck(
     }
 
     if let Some(hit) = k.l2_hit_pct {
-        if hit.is_finite() && hit < 50.0 {
-            levers.push(format!(
-                "Low L2 hit rate ({hit:.1}%): swizzle CTA rasterization order or tile KV-cache blocks for L2 locality"
-            ));
+        if hit.is_finite() && hit < 55.0 {
+            let small_single_wave = matches!(
+                (k.grid_ctas, arch.num_cus),
+                (Some(grid), Some(cus)) if grid > 0 && cus > 0 && grid <= cus
+            );
+            if !small_single_wave {
+                let parts = arch.num_l2_partitions.unwrap_or(1);
+                let l2_bytes = arch.l2_cache_bytes.unwrap_or(0);
+                if parts > 1 {
+                    if l2_bytes > 0 {
+                        let part_kib = (l2_bytes / parts) / 1024;
+                        let budget_kib = (part_kib / 2).max(1);
+                        levers.push(format!(
+                            "SwizzlePerf: Low L2 hit rate ({hit:.1}%) across {parts} L2/XCD partitions ({part_kib} KiB/slice): remap pid via xcd = pid % {parts}; local_pid = pid / {parts} and size 2D GROUP_SIZE_M tiles to <= {budget_kib} KiB per partition (arXiv:2508.20258)"
+                        ));
+                    } else {
+                        levers.push(format!(
+                            "SwizzlePerf: Low L2 hit rate ({hit:.1}%) across {parts} L2/XCD partitions: remap pid via xcd = pid % {parts}; local_pid = pid / {parts} with 2D GROUP_SIZE_M swizzling to preserve intra-partition locality (arXiv:2508.20258)"
+                        ));
+                    }
+                } else if l2_bytes > 0 {
+                    let budget_kib = (l2_bytes / 2) / 1024;
+                    levers.push(format!(
+                        "SwizzlePerf: Low L2 hit rate ({hit:.1}%): size 2D GROUP_SIZE_M swizzled CTA rasterization to fit <= {budget_kib} KiB working set (50% of L2) or tile KV-cache blocks (arXiv:2508.20258)"
+                    ));
+                } else if hit < 50.0 {
+                    levers.push(format!(
+                        "Low L2 hit rate ({hit:.1}%): swizzle CTA rasterization order or tile KV-cache blocks for L2 locality"
+                    ));
+                }
+            }
         }
     }
 
@@ -746,7 +776,8 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             }
         }
 
-        let (bottleneck, levers, anti) = classify_bottleneck(k_for_cls, &occ, roofline.as_ref());
+        let (bottleneck, levers, anti) =
+            classify_bottleneck(k_for_cls, &occ, roofline.as_ref(), &arch);
         diagnoses.push(KernelDiagnosis {
             name: k.name.clone(),
             device_time_us: k.device_time_us,
@@ -802,6 +833,7 @@ pub fn selftest_profiler() -> bool {
             copy_bandwidth_gbps: Some(1000.0),
             launch_floor_us: Some(2.0),
             l2_cache_bytes: None,
+            num_l2_partitions: None,
         }),
         kernels: vec![ProfileKernelInput {
             name: "test_kernel".into(),
@@ -1503,7 +1535,82 @@ mod tests {
             copy_bandwidth_gbps: Some(1000.0),
             launch_floor_us: Some(2.0),
             l2_cache_bytes: None,
+            num_l2_partitions: None,
         }
+    }
+
+    #[test]
+    fn test_swizzleperf_partitioned_l2_and_single_slice_prescriptions() {
+        let mut xcd_arch = sample_arch();
+        xcd_arch.num_cus = Some(304);
+        xcd_arch.l2_cache_bytes = Some(32 * 1024 * 1024); // 32 MiB total -> 4 MiB / XCD
+        xcd_arch.num_l2_partitions = Some(8);
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "rocprofv3".into(),
+            arch_spec: Some(xcd_arch.clone()),
+            kernels: vec![ProfileKernelInput {
+                name: "gemm_large".into(),
+                device_time_us: Some(120.0),
+                grid_ctas: Some(2048),
+                threads_per_block: Some(256),
+                registers_per_thread: Some(64),
+                shared_mem_bytes: Some(32768),
+                l2_hit_pct: Some(38.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let joined = rep.kernels[0].recommended_levers.join(" | ");
+        assert!(joined.contains("SwizzlePerf"), "missing SwizzlePerf: {joined}");
+        assert!(joined.contains("pid % 8"), "missing XCD modulo remap: {joined}");
+        assert!(joined.contains("2048 KiB"), "missing 50% partition budget: {joined}");
+
+        // Single-wave grid (grid_ctas <= num_cus) must NOT emit swizzling churn advice.
+        let small = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "rocprofv3".into(),
+            arch_spec: Some(xcd_arch),
+            kernels: vec![ProfileKernelInput {
+                name: "gemm_tiny".into(),
+                device_time_us: Some(20.0),
+                grid_ctas: Some(128),
+                threads_per_block: Some(256),
+                registers_per_thread: Some(64),
+                shared_mem_bytes: Some(32768),
+                l2_hit_pct: Some(38.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !small.kernels[0].recommended_levers.iter().any(|l| l.contains("SwizzlePerf")),
+            "unexpected SwizzlePerf on single-wave grid: {:?}",
+            small.kernels[0].recommended_levers
+        );
+
+        // Single-partition L2 with known size gives 50% L2 working-set budget.
+        let mut single_arch = sample_arch();
+        single_arch.l2_cache_bytes = Some(48 * 1024 * 1024);
+        single_arch.num_l2_partitions = Some(1);
+        let srep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "ncu".into(),
+            arch_spec: Some(single_arch),
+            kernels: vec![ProfileKernelInput {
+                name: "gemm_single_l2".into(),
+                device_time_us: Some(80.0),
+                grid_ctas: Some(512),
+                threads_per_block: Some(256),
+                registers_per_thread: Some(64),
+                shared_mem_bytes: Some(32768),
+                l2_hit_pct: Some(42.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let sjoined = srep.kernels[0].recommended_levers.join(" | ");
+        assert!(sjoined.contains("24576 KiB"), "expected 50% L2 budget: {sjoined}");
     }
 
     #[test]

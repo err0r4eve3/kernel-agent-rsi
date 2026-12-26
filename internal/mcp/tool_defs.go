@@ -267,11 +267,15 @@ func diagnosisToolDefs() []map[string]any {
 		},
 		{
 			"name":        "amdahl_rank",
-			"description": "Rank model operators by Amdahl end-to-end speedup ceiling.",
+			"description": "Rank model operators by Amdahl end-to-end speedup ceiling (accepts ops array or Chrome Trace / Kineto trace_file).",
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"ops": map[string]any{"type": "array"}},
-				"required":   []string{"ops"},
+				"type": "object",
+				"properties": map[string]any{
+					"ops":          map[string]any{"type": "array"},
+					"trace_file":   map[string]any{"type": "string"},
+					"total_budget": map[string]any{"type": "integer"},
+					"top_k":        map[string]any{"type": "integer"},
+				},
 			},
 		},
 		{

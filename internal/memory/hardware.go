@@ -429,6 +429,7 @@ func copyArchSpec(src *verify.ArchSpec) *verify.ArchSpec {
 	cp.MaxSharedMemPerCUBytes = dupU(src.MaxSharedMemPerCUBytes)
 	cp.MaxSharedMemPerWorkgroupBytes = dupU(src.MaxSharedMemPerWorkgroupBytes)
 	cp.L2CacheBytes = dupU(src.L2CacheBytes)
+	cp.NumL2Partitions = dupU(src.NumL2Partitions)
 	cp.RegAllocGranularity = dupU(src.RegAllocGranularity)
 	cp.MaxBlocksPerCU = dupU(src.MaxBlocksPerCU)
 	cp.PeakGFLOPS = dupF(src.PeakGFLOPS)
@@ -483,6 +484,9 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 		case "topology.l2_cache_bytes":
 			spec.L2CacheBytes = uint64Ptr(uint64(math.Round(m.Value)))
 			changed = true
+		case "topology.num_l2_partitions":
+			spec.NumL2Partitions = uint64Ptr(uint64(math.Round(m.Value)))
+			changed = true
 		case "topology.max_blocks_per_cu":
 			spec.MaxBlocksPerCU = uint64Ptr(uint64(math.Round(m.Value)))
 			changed = true
@@ -530,6 +534,9 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		}
 		if p.ArchSpec.L2CacheBytes != nil && *p.ArchSpec.L2CacheBytes > 0 {
 			out.L2CacheBytes = uint64Ptr(*p.ArchSpec.L2CacheBytes)
+		}
+		if p.ArchSpec.NumL2Partitions != nil && *p.ArchSpec.NumL2Partitions > 0 {
+			out.NumL2Partitions = uint64Ptr(*p.ArchSpec.NumL2Partitions)
 		}
 		if p.ArchSpec.MaxBlocksPerCU != nil && *p.ArchSpec.MaxBlocksPerCU > 0 {
 			out.MaxBlocksPerCU = uint64Ptr(*p.ArchSpec.MaxBlocksPerCU)
@@ -1130,6 +1137,7 @@ var knownProbeMetricKeys = map[string]struct {
 	"shared_mem_per_block_bytes":  {key: "topology.max_shared_mem_per_cu_bytes", unit: "bytes", scope: HardwareScopeHardware},
 	"max_blocks_per_cu":           {key: "topology.max_blocks_per_cu", unit: "blocks", scope: HardwareScopeHardware},
 	"l2_cache_bytes":              {key: "cache.l2_bytes", unit: "bytes", scope: HardwareScopeHardware},
+	"num_l2_partitions":           {key: "topology.num_l2_partitions", unit: "count", scope: HardwareScopeHardware},
 	"l1_latency_cycles":           {key: "latency.vl1_cycles", unit: "cycles", scope: HardwareScopeToolchain},
 	"vl1_latency_cycles":          {key: "latency.vl1_cycles", unit: "cycles", scope: HardwareScopeToolchain},
 	"l2_latency_cycles":           {key: "latency.l2_cycles", unit: "cycles", scope: HardwareScopeToolchain},

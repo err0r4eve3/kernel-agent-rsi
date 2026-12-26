@@ -72,6 +72,10 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 - `./scripts/real_boundary_audit.sh`（C1–C15）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 
+## 参考文献与上游溯源
+
+所有被本仓库吸收或对照的外部论文、开源框架与硬件依据统一记录在 [references.md](references.md)（机读 [references.bib](references.bib)）与 [kb/curated/NOTICE.md](../kb/curated/NOTICE.md)。
+
 ## Run Lifecycle & Process Environment
 
 - **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. Setup faults (a missing program, a bad spec, an unusable lock directory) stop the run at once. For the others the run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops. A stopped run stays resumable.

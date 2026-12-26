@@ -5,11 +5,113 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+// AmdahlAllocation assigns campaign submission quota to one ranked operator.
+type AmdahlAllocation struct {
+	Name                   string  `json:"name"`
+	DurationUs             float64 `json:"duration_us"`
+	SharePct               float64 `json:"share_pct"`
+	MaxE2ESpeedup          float64 `json:"max_e2e_speedup"`
+	RecommendedSubmissions int     `json:"recommended_submissions"`
+}
+
+// AmdahlCampaignPlan is a multi-operator optimization budget plan derived from Amdahl ranking
+// (AutoKernel arXiv:2603.21331).
+type AmdahlCampaignPlan struct {
+	TotalBudget int                `json:"total_budget"`
+	TopK        int                `json:"top_k"`
+	Targets     []AmdahlAllocation `json:"targets"`
+}
+
+// AllocateAmdahlBudget distributes totalBudget submissions across the top-K Amdahl-ranked
+// operators proportionally to their recoverable end-to-end latency share (floor >= 2 when feasible).
+func AllocateAmdahlBudget(rep verify.AmdahlRankReport, totalBudget, topK int) AmdahlCampaignPlan {
+	if topK <= 0 {
+		topK = 5
+	}
+	if len(rep.Ranked) < topK {
+		topK = len(rep.Ranked)
+	}
+	plan := AmdahlCampaignPlan{
+		TotalBudget: totalBudget,
+		TopK:        topK,
+	}
+	if totalBudget <= 0 || topK == 0 {
+		return plan
+	}
+	selected := append([]verify.AmdahlOpRanked{}, rep.Ranked[:topK]...)
+	sort.Slice(selected, func(i, j int) bool {
+		if selected[i].CappedCeiling != selected[j].CappedCeiling {
+			return selected[i].CappedCeiling > selected[j].CappedCeiling
+		}
+		return selected[i].SharePct > selected[j].SharePct
+	})
+	weights := make([]float64, len(selected))
+	weightSum := 0.0
+	for i, op := range selected {
+		w := op.SharePct
+		if w <= 0 {
+			w = op.DurationUs
+		}
+		if w <= 0 {
+			w = 1.0
+		}
+		weights[i] = w
+		weightSum += w
+	}
+	allocs := make([]int, len(selected))
+	minEach := 0
+	if totalBudget >= 2*len(selected) {
+		minEach = 2
+	} else if totalBudget >= len(selected) {
+		minEach = 1
+	}
+	rem := totalBudget - minEach*len(selected)
+	used := minEach * len(selected)
+	type fracItem struct {
+		idx  int
+		frac float64
+	}
+	fracs := make([]fracItem, len(selected))
+	for i := range selected {
+		allocs[i] = minEach
+		if rem > 0 && weightSum > 0 {
+			exact := float64(rem) * weights[i] / weightSum
+			whole := int(exact)
+			allocs[i] += whole
+			used += whole
+			fracs[i] = fracItem{idx: i, frac: exact - float64(whole)}
+		}
+	}
+	sort.Slice(fracs, func(i, j int) bool {
+		if fracs[i].frac != fracs[j].frac {
+			return fracs[i].frac > fracs[j].frac
+		}
+		return fracs[i].idx < fracs[j].idx
+	})
+	for i := 0; used < totalBudget && i < len(fracs); i++ {
+		allocs[fracs[i].idx]++
+		used++
+	}
+	plan.Targets = make([]AmdahlAllocation, 0, len(selected))
+	for i, op := range selected {
+		plan.Targets = append(plan.Targets, AmdahlAllocation{
+			Name:                   op.Name,
+			DurationUs:             op.DurationUs,
+			SharePct:               op.SharePct,
+			MaxE2ESpeedup:          op.CappedCeiling,
+			RecommendedSubmissions: allocs[i],
+		})
+	}
+	return plan
+}
 
 // FlashInferWorkload represents a normalized workload imported from a FlashInfer-Bench JSON trace.
 type FlashInferWorkload struct {
@@ -88,6 +190,9 @@ func LoadAmdahlOps(path string) ([]verify.AmdahlOpInput, error) {
 			return nil, err
 		}
 		return ops, nil
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, `"traceEvents"`) {
+		return profiler.ExtractAmdahlOpsFromTimeline(raw)
 	}
 	r := csv.NewReader(strings.NewReader(trimmed))
 	rows, err := r.ReadAll()

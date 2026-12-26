@@ -17,6 +17,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
@@ -638,6 +639,7 @@ type CampaignNextView struct {
 	BehavioralRubrics  []rsi.BehavioralRubric    `json:"behavioral_rubrics,omitempty"`
 	ArchivePivot       *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
 	ResidualDiagnosis  *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
+	GroundedSpans      []codeslice.GroundedSpan  `json:"grounded_spans,omitempty"`
 	Recent             []SubmissionView          `json:"recent,omitempty"`
 	Pending            []string                  `json:"pending,omitempty"`
 	Budget             CampaignBudget            `json:"budget"`
@@ -783,6 +785,18 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	trailingBarren := computeTrailingBarren(subs)
 	out.ArchivePivot = selectHeterogeneousArchivePivot(r.arch, r.cfg.Cases, trailingBarren, pol.StagnationPivotTurns)
 	out.ResidualDiagnosis = buildOnlineResidualDiagnosis(subs, out.Champion != nil, trailingBarren, pol.StagnationPivotTurns)
+	if out.Parent.SourcePath != "" {
+		activeProf := out.BestProfile
+		if strings.TrimSpace(activeProf) == "" {
+			activeProf = out.Parent.Profile
+		}
+		if strings.TrimSpace(activeProf) == "" {
+			activeProf = out.BaselineProfile
+		}
+		if spans, gerr := codeslice.GroundHotspots(out.Parent.SourcePath, out.Direction.Family+" "+out.Direction.Why, activeProf, 3); gerr == nil && len(spans) > 0 {
+			out.GroundedSpans = spans
+		}
+	}
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
 	switch {
 	case c.State != "active":

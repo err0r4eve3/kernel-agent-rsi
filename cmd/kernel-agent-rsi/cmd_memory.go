@@ -46,6 +46,9 @@ type memoryOptions struct {
 	keepAntiHack      bool
 	splitLeakageSafe  bool
 	valRatio          float64
+	rewardSchedule    string
+	compileMarginPct  float64
+	stepDiscount      float64
 	noteWriter        string
 }
 
@@ -82,6 +85,9 @@ func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
 	fs.BoolVar(&o.keepAntiHack, "keep-anti-hack", true, "retain anti-hack negatives under --best-step-only")
 	fs.BoolVar(&o.splitLeakageSafe, "split-leakage-safe", false, "deterministic parent-hash train/val split")
 	fs.Float64Var(&o.valRatio, "val-ratio", 0.2, "validation ratio for --split-leakage-safe")
+	fs.StringVar(&o.rewardSchedule, "reward-schedule", "linear", "RLVR reward schedule: linear|milestone")
+	fs.Float64Var(&o.compileMarginPct, "compile-margin-pct", 5.0, "GAIN margin % for top milestone reward")
+	fs.Float64Var(&o.stepDiscount, "step-discount", 1.0, "optional gamma in (0, 1) discounting positive rewards by lineage depth")
 	fs.StringVar(&o.noteWriter, "note-writer", "any", "note authoring policy for set-policy: any|dream")
 }
 
@@ -273,6 +279,9 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 			KeepAntiHackNegatives:     o.keepAntiHack,
 			SplitLeakageSafe:          o.splitLeakageSafe,
 			ValRatio:                  o.valRatio,
+			RewardSchedule:            o.rewardSchedule,
+			CompileMarginPct:          o.compileMarginPct,
+			StepDiscount:              o.stepDiscount,
 		})
 		if err != nil {
 			return err

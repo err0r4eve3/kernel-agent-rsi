@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -202,14 +203,40 @@ func (s *Server) toolAmdahlRank(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
 	}
 	var args struct {
-		Ops []verify.AmdahlOpInput `json:"ops"`
+		Ops         []verify.AmdahlOpInput `json:"ops"`
+		TraceFile   string                 `json:"trace_file"`
+		TotalBudget int                    `json:"total_budget"`
+		TopK        int                    `json:"top_k"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	rep, err := s.Verifier.AmdahlRank(args.Ops)
+	ops := args.Ops
+	if strings.TrimSpace(args.TraceFile) != "" {
+		safePath, err := s.resolvePath(args.TraceFile)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		loaded, err := bench.LoadAmdahlOps(safePath)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		ops = loaded
+	}
+	if len(ops) == 0 {
+		return wrapToolResult(map[string]any{"error": "either ops or trace_file is required"}, true)
+	}
+	rep, err := s.Verifier.AmdahlRank(ops)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if args.TotalBudget > 0 {
+		plan := bench.AllocateAmdahlBudget(rep, args.TotalBudget, args.TopK)
+		return wrapToolResult(map[string]any{
+			"total_duration_us": rep.TotalDurationUs,
+			"ranked":            rep.Ranked,
+			"campaign_plan":     plan,
+		}, false)
 	}
 	return wrapToolResult(rep, false)
 }

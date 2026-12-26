@@ -26,6 +26,8 @@ type benchOptions struct {
 	launchUs     float64
 	tol          float64
 	budget       int
+	totalBudget  int
+	topK         int
 	archSpecPath string
 	emitHeader   string
 	planOut      string
@@ -47,6 +49,8 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.Float64Var(&o.launchUs, "launch-us", 0, "launch floor us")
 	fs.Float64Var(&o.tol, "tolerance", 0.05, "byte-floor tolerance")
 	fs.IntVar(&o.budget, "budget", 2, "router fit budget")
+	fs.IntVar(&o.totalBudget, "total-budget", 0, "optional total campaign submission budget for bench amdahl allocation")
+	fs.IntVar(&o.topK, "top-k", 5, "number of top Amdahl operators for budget allocation")
 	fs.StringVar(&o.archSpecPath, "arch-spec", "", "external hardware ArchSpec JSON for attention-roofline")
 	fs.StringVar(&o.emitHeader, "emit-header", "", "optional output path for C/C++ dispatch_router.h")
 	fs.StringVar(&o.planOut, "plan-out", "", "optional output JSON path for selected worker FIFO schedule")
@@ -98,6 +102,14 @@ func cmdBench(args []string) error {
 		rep, err := c.AmdahlRank(ops)
 		if err != nil {
 			return err
+		}
+		if o.totalBudget > 0 {
+			plan := bench.AllocateAmdahlBudget(rep, o.totalBudget, o.topK)
+			return printJSON(map[string]any{
+				"total_duration_us": rep.TotalDurationUs,
+				"ranked":            rep.Ranked,
+				"campaign_plan":     plan,
+			})
 		}
 		return printJSON(rep)
 	case "flashinfer-import":

@@ -386,3 +386,34 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 	}
 	return prof, nil
 }
+
+// ExtractAmdahlOpsFromTimeline aggregates a Chrome Trace / Kineto / mcTracer JSON timeline
+// into total-duration Amdahl operator entries (AutoKernel arXiv:2603.21331).
+func ExtractAmdahlOpsFromTimeline(raw []byte) ([]verify.AmdahlOpInput, error) {
+	prof, err := parseChromeTraceTimeline(raw, BackendCustom)
+	if err != nil {
+		return nil, err
+	}
+	ops := make([]verify.AmdahlOpInput, 0, len(prof.Kernels))
+	for _, k := range prof.Kernels {
+		if k.DeviceTimeUs == nil || *k.DeviceTimeUs <= 0 {
+			continue
+		}
+		calls := uint64(1)
+		if k.Calls != nil && *k.Calls > 0 {
+			calls = *k.Calls
+		}
+		totalUs := (*k.DeviceTimeUs) * float64(calls)
+		if totalUs <= 0 {
+			continue
+		}
+		ops = append(ops, verify.AmdahlOpInput{
+			Name:       k.Name,
+			DurationUs: totalUs,
+		})
+	}
+	if len(ops) == 0 {
+		return nil, fmt.Errorf("no positive-duration device kernel events found in timeline JSON")
+	}
+	return ops, nil
+}

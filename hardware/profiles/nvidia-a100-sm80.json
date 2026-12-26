@@ -27,6 +27,7 @@
     "max_shared_mem_per_cu_bytes": 167936,
     "max_shared_mem_per_workgroup_bytes": 166912,
     "l2_cache_bytes": 41943040,
+    "num_l2_partitions": 2,
     "reg_alloc_granularity": 8,
     "max_blocks_per_cu": 32,
     "peak_gflops": 312000.0,
@@ -85,6 +86,15 @@
       "method": "datasheet",
       "status": "verified",
       "notes": "40 MiB L2 cache on A100-40GB (2x 20 MiB partitions)."
+    },
+    "topology.num_l2_partitions": {
+      "key": "topology.num_l2_partitions",
+      "value": 2,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "datasheet",
+      "status": "verified",
+      "notes": "GA100 splits the 40 MiB L2 into 2 crossbar-connected 20 MiB partitions."
     },
     "ceiling.peak_gflops": {
       "key": "ceiling.peak_gflops",

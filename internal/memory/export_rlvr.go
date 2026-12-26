@@ -37,6 +37,8 @@ type RLVRRecord struct {
 	ProfilerDiag       string   `json:"profiler_diag,omitempty"`
 	RelativeSpeedup    *float64 `json:"relative_speedup,omitempty"`
 	Split              string   `json:"split,omitempty"` // train | val
+	MilestoneStage     string   `json:"milestone_stage,omitempty"`
+	LineageDepth       int      `json:"lineage_depth,omitempty"`
 }
 
 // RLVRExportOptions controls non-destructive RLVR/SFT JSONL export from L2 episodes.
@@ -50,6 +52,9 @@ type RLVRExportOptions struct {
 	KeepAntiHackNegatives     bool    // when BestStepOnly, retain all anti-hack negatives for GRPO contrast
 	SplitLeakageSafe          bool    // deterministic parent-hash train/val split with zero cross-split lineage leakage
 	ValRatio                  float64 // default 0.2 when SplitLeakageSafe is true
+	RewardSchedule            string  // ""/"linear" (default) | "milestone" (CUDA Agent arXiv:2602.24286)
+	CompileMarginPct          float64 // default 5.0 when RewardSchedule == "milestone"
+	StepDiscount              float64 // optional gamma in (0, 1) applied as gamma^lineage_depth to positive rewards
 }
 
 // RLVRExportSummary reports export counts and reward distribution health.
@@ -128,6 +133,65 @@ func rewardFor(verdict string, meanRed *float64) float64 {
 		return -1.25
 	default:
 		return 0.0
+	}
+}
+
+func milestoneReward(verdict string, meanRed *float64, marginPct, discount float64) (string, float64) {
+	if marginPct <= 0 {
+		marginPct = 5.0
+	}
+	if discount <= 0 || discount > 1.0 {
+		discount = 1.0
+	}
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "REJECTED_T0", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "SANITIZER_ERROR":
+		return "rejected_anti_hack", -1.0
+	case "COMPILE_ERROR":
+		return "compile_fail", -0.5
+	case "INCORRECT":
+		return "check_fail", -0.2
+	case "GAIN":
+		if meanRed != nil && *meanRed >= marginPct {
+			if *meanRed >= 25.0 {
+				return "beat_margin", 1.25 * discount
+			}
+			return "beat_margin", 1.0 * discount
+		}
+		return "beat_baseline", 0.6 * discount
+	case "REGRESSION":
+		if meanRed != nil && *meanRed < -5.0 {
+			return "correct_no_gain", 0.0
+		}
+		return "correct_no_gain", 0.1
+	case "REJECTED_T1", "CONTROL_ONLY", "INCONCLUSIVE", "NOISY":
+		return "correct_no_gain", 0.1
+	default:
+		return "correct_no_gain", 0.0
+	}
+}
+
+func computeLineageDepths(recs []RLVRRecord) {
+	parentByID := make(map[string]string, len(recs))
+	for _, r := range recs {
+		parentByID[r.EpisodeID] = strings.TrimSpace(r.Parent)
+	}
+	for i := range recs {
+		depth := 0
+		cur := recs[i].EpisodeID
+		seen := map[string]bool{cur: true}
+		for {
+			p := parentByID[cur]
+			if p == "" || p == "root" || seen[p] {
+				break
+			}
+			depth++
+			seen[p] = true
+			if _, ok := parentByID[p]; !ok {
+				break
+			}
+			cur = p
+		}
+		recs[i].LineageDepth = depth
 	}
 }
 
@@ -286,6 +350,30 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			ProfilerDiag:       diagClean,
 			RelativeSpeedup:    relSpeedup,
 		})
+	}
+
+	computeLineageDepths(recs)
+	sched := strings.ToLower(strings.TrimSpace(opts.RewardSchedule))
+	discountGamma := opts.StepDiscount
+	if discountGamma <= 0 || discountGamma > 1.0 {
+		discountGamma = 1.0
+	}
+	if sched == "milestone" {
+		for i := range recs {
+			disc := 1.0
+			if discountGamma < 1.0 && recs[i].LineageDepth > 0 {
+				disc = powFloat(discountGamma, recs[i].LineageDepth)
+			}
+			stage, rew := milestoneReward(recs[i].Verdict, recs[i].MeanReductionPct, opts.CompileMarginPct, disc)
+			recs[i].MilestoneStage = stage
+			recs[i].Reward = rew
+		}
+	} else if discountGamma < 1.0 {
+		for i := range recs {
+			if recs[i].Reward > 0 && recs[i].LineageDepth > 0 {
+				recs[i].Reward *= powFloat(discountGamma, recs[i].LineageDepth)
+			}
+		}
 	}
 
 	droppedIntermediate := 0
@@ -465,4 +553,12 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		return RLVRExportSummary{}, err
 	}
 	return sum, nil
+}
+
+func powFloat(base float64, exp int) float64 {
+	res := 1.0
+	for i := 0; i < exp; i++ {
+		res *= base
+	}
+	return res
 }

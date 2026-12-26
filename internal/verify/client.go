@@ -658,6 +658,7 @@ type ArchSpec struct {
 	MaxSharedMemPerCUBytes        *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
 	MaxSharedMemPerWorkgroupBytes *uint64  `json:"max_shared_mem_per_workgroup_bytes,omitempty"`
 	L2CacheBytes                  *uint64  `json:"l2_cache_bytes,omitempty"`
+	NumL2Partitions               *uint64  `json:"num_l2_partitions,omitempty"`
 	RegAllocGranularity           *uint64  `json:"reg_alloc_granularity,omitempty"`
 	MaxBlocksPerCU                *uint64  `json:"max_blocks_per_cu,omitempty"`
 	PeakGFLOPS                    *float64 `json:"peak_gflops,omitempty"`

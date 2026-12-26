@@ -328,6 +328,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 - [预算剪枝、早停与分派路由](docs/uq-pruning.md)
 - [评测加固事件与回写经验](docs/evaluator-hardening.md)
 - [Flash / C600 实战经验总结](docs/campaign-lessons-flash-c600.md)
+- [参考文献与上游溯源总账](docs/references.md)（[BibTeX](docs/references.bib)）
 - [关键架构决策记录](docs/decisions.md)
 
 ## 开源协议

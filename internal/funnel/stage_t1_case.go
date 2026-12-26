@@ -236,7 +236,7 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		s.t1Rejected = true
 		stage := "check"
 		switch candRes.ErrorStage {
-		case "post_bench_replay", "corner_check", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom":
+		case "post_bench_replay", "corner_check", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "graph_capture":
 			stage = candRes.ErrorStage
 		}
 		rep.ErrorStage = stage

@@ -177,6 +177,19 @@ else:
                         os.environ.pop("C600_BUILD_CMD", None)
                     else:
                         os.environ["C600_BUILD_CMD"] = old_build
+
+                # --check-graph-capture rejects sync_violation / mutated_replay_verified=False and accepts clean Graph8.
+                sync_bad_py = td_path / "sync_bad_bench.py"
+                sync_bad_py.write_text(
+                    "import json, os, sys\nfrom pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "out = Path(args[args.index('--output') + 1])\n"
+                    "assert os.environ.get('KARSI_CHECK_GRAPH_CAPTURE') == '1'\n"
+                    "out.write_text(json.dumps({'passed': True, 'rows': [{'case': 'qb-T768', 'passed': True, 'graph': {'soft_fp8': {'replays': 8, 'bitwise_equal': True, 'sync_violation': True}}}]}))\n",
+                    encoding="utf-8",
+                )
+                os.environ["C600_BENCH_CMD"] = f"{sys.executable} {sync_bad_py}"
+                self.assertNotEqual(adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4", "--check-graph-capture"]), 0)
             finally:
                 if old_cmd is None:
                     os.environ.pop("C600_BENCH_CMD", None)

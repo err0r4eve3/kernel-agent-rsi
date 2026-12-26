@@ -1754,6 +1754,153 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    // KP32: Python host-side device sync anti-patterns that break CUDA/HIP/MACA Graph Capture
+    // in production serving engines (vLLM/SGLang). Runs outside @triton.jit device bodies.
+    // `.cpu()` inside explicit `device.type == 'cpu'` fallback branches is exempted; sync calls
+    // inside `assert` statements downgrade to Warning so legacy assertion-only candidates still
+    // pass T0 while runtime `--check-graph-capture` remains the hard execution gate.
+    if !is_cuda_cpp && (is_triton || is_python_kernel) {
+        let re_py_jit = Regex::new(r"^\s*@triton\.jit\b").unwrap();
+        let re_py_def = Regex::new(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(").unwrap();
+        let re_sync_call =
+            Regex::new(r"(?:\.(?:item|tolist|numpy|nonzero|synchronize)\s*\(|\btorch\.(?:nonzero|cuda\.synchronize)\s*\()").unwrap();
+        let re_cpu_call = Regex::new(r"\.cpu\s*\(").unwrap();
+        let re_bool_host_if = Regex::new(
+            r"^\s*(?:el)?if\b[^#\n]*(?:\.(?:any|all)\s*\(|\btorch\.(?:any|all)\s*\(|\bbool\s*\([^#\n]*\.(?:item|any|all)\s*\()",
+        )
+        .unwrap();
+        let re_cpu_guard = Regex::new(
+            r#"^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)"#,
+        )
+        .unwrap();
+        let re_assert_start = Regex::new(r"^\s*assert\b").unwrap();
+
+        let mut pending_jit = false;
+        let mut waiting_jit_sig = false;
+        let mut jit_def_indent: Option<usize> = None;
+        let mut cpu_guard_indent: Option<usize> = None;
+        let mut assert_paren_depth: isize = 0;
+        let mut in_assert_cont = false;
+
+        for (lineno, code_part) in &code_lines {
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig_no_comment = orig.split('#').next().unwrap_or(orig);
+            let trimmed = code_part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = code_part.len() - code_part.trim_start().len();
+
+            if let Some(gi) = cpu_guard_indent {
+                if indent <= gi {
+                    cpu_guard_indent = None;
+                }
+            }
+
+            if waiting_jit_sig {
+                if code_part.trim_end().ends_with(':') {
+                    waiting_jit_sig = false;
+                }
+                continue;
+            }
+            if let Some(di) = jit_def_indent {
+                if indent <= di && !trimmed.starts_with(')') && !trimmed.starts_with(']') && !trimmed.starts_with('}') {
+                    jit_def_indent = None;
+                } else {
+                    continue;
+                }
+            }
+            if re_py_jit.is_match(code_part) {
+                pending_jit = true;
+                continue;
+            }
+            if pending_jit {
+                if trimmed.starts_with('@') {
+                    continue;
+                }
+                if let Some(dc) = re_py_def.captures(code_part) {
+                    jit_def_indent = Some(dc[1].len());
+                    waiting_jit_sig = !code_part.trim_end().ends_with(':');
+                    pending_jit = false;
+                    continue;
+                }
+                pending_jit = false;
+            }
+
+            if re_cpu_guard.is_match(orig_no_comment) {
+                cpu_guard_indent = Some(indent);
+            }
+
+            let is_assert_line = in_assert_cont || assert_paren_depth > 0 || re_assert_start.is_match(code_part);
+            let t_end = code_part.trim_end();
+            let has_bs = t_end.ends_with('\\');
+            if is_assert_line {
+                let opens = code_part.chars().filter(|&ch| ch == '(' || ch == '[' || ch == '{').count() as isize;
+                let closes = code_part.chars().filter(|&ch| ch == ')' || ch == ']' || ch == '}').count() as isize;
+                assert_paren_depth = (assert_paren_depth + opens - closes).max(0);
+                in_assert_cont = has_bs;
+            }
+
+            let mut emitted_kp32 = false;
+            if let Some(m) = re_sync_call.find(code_part) {
+                let tok = m.as_str().trim_end_matches('(').trim();
+                let (sev, msg) = if is_assert_line {
+                    (
+                        Severity::Warning,
+                        format!(
+                            "graph-capture-assert-sync: '{tok}()' inside assert triggers device-to-host sync and fails CUDA/HIP/MACA Graph Capture"
+                        ),
+                    )
+                } else {
+                    (
+                        Severity::Error,
+                        format!(
+                            "graph-capture-host-sync: '{tok}()' triggers device-to-host sync and breaks CUDA/HIP/MACA Graph Capture in vLLM/SGLang"
+                        ),
+                    )
+                };
+                diags.push(LintDiagnostic {
+                    rule_id: "KP32".into(),
+                    severity: sev,
+                    line: *lineno,
+                    message: msg,
+                    excerpt: excerpt_of(orig),
+                });
+                emitted_kp32 = true;
+            }
+            if !emitted_kp32 && cpu_guard_indent.is_none() && re_cpu_call.is_match(code_part) {
+                let (sev, msg) = if is_assert_line {
+                    (
+                        Severity::Warning,
+                        "graph-capture-assert-sync: '.cpu()' inside assert triggers device-to-host sync and fails CUDA/HIP/MACA Graph Capture".into(),
+                    )
+                } else {
+                    (
+                        Severity::Error,
+                        "graph-capture-host-sync: '.cpu()' triggers device-to-host sync and breaks CUDA/HIP/MACA Graph Capture in vLLM/SGLang".into(),
+                    )
+                };
+                diags.push(LintDiagnostic {
+                    rule_id: "KP32".into(),
+                    severity: sev,
+                    line: *lineno,
+                    message: msg,
+                    excerpt: excerpt_of(orig),
+                });
+                emitted_kp32 = true;
+            }
+            if !emitted_kp32 && !is_assert_line && re_bool_host_if.is_match(code_part) {
+                diags.push(LintDiagnostic {
+                    rule_id: "KP32".into(),
+                    severity: Severity::Error,
+                    line: *lineno,
+                    message: "graph-capture-host-sync: host conditional on tensor reduction (.any/.all/.item) triggers device-to-host sync and breaks CUDA/HIP/MACA Graph Capture".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
     // KP28: SM90/SM100 async primitive sync hazards (TensorLean FA4 / DeepGEMM / TileLang classes).
     // Note: PTX instructions often appear inside inline asm string literals, so strip only comments
     // (/* ... */ block comments, // and # line comments, preserving string contents and line numbers).

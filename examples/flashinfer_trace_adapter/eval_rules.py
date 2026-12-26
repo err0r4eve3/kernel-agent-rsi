@@ -20,7 +20,12 @@ from karsi_py_eval import (  # noqa: E402
     DEFAULT_REPLAY_SEED_OFFSET,
     DEFAULT_WARMUP_SEED_OFFSET,
     buffer_storage_spans,
+    build_extreme_ragged_seqlens,
+    build_skewed_sparse_indices,
+    build_zipfian_gating_logits,
+    build_zipfian_topk_ids,
     capture_torch_subkernel_hotspots,
+    check_graph_capture,
     check_output_layouts,
     check_raw_outputs_integrity,
     check_reference_locked_dtype,
@@ -29,6 +34,7 @@ from karsi_py_eval import (  # noqa: E402
     confirm_seed_offset,
     derive_case_seeds,
     detect_overlapping_output_indices,
+    evaluate_skew_degradation,
     export_lowered_ir_artifacts,
     fast_native_signature,
     format_subkernel_hotspots,
@@ -36,6 +42,8 @@ from karsi_py_eval import (  # noqa: E402
     query_b_seed_offset,
     replay_seed_offset,
     resolve_reference_tolerance,
+    sample_zipfian_probabilities,
+    summarize_routing_skew,
     warmup_seed_offset,
 )
 
@@ -747,6 +755,90 @@ def load_or_cache_fi_replay_outputs(
     except Exception:
         pass
     return ref_outs, False
+
+
+def build_skewed_csr_override(inputs: dict, seed: int = 20261226, hot_share: float = 0.75, include_empty: bool = True):
+    """Build an extreme long-short ragged CSR ``(indptr, indices)`` override preserving KV budget."""
+    import torch
+
+    int_1d = {
+        k: v for k, v in inputs.items()
+        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1
+    }
+    p_name, i_name = None, None
+    for cand_p, p_t in int_1d.items():
+        if ("indptr" not in cand_p and "offsets" not in cand_p) or p_t.numel() < 2:
+            continue
+        if int(p_t[0].item()) != 0:
+            continue
+        total = int(p_t[-1].item())
+        if total < 1:
+            continue
+        for cand_i, i_t in int_1d.items():
+            if cand_i != cand_p and "indices" in cand_i and i_t.numel() == total:
+                p_name, i_name = cand_p, cand_i
+                break
+        if p_name:
+            break
+    if not p_name:
+        return None
+    indptr = inputs[p_name]
+    indices = inputs[i_name]
+    num_buckets = int(indptr.numel()) - 1
+    budget = int(indices.numel())
+    if num_buckets < 2 or budget < 2:
+        return None
+    counts = build_extreme_ragged_seqlens(
+        num_buckets, budget, seed=seed, include_empty=include_empty, hot_share=hot_share
+    )
+    offsets = counts_to_offsets(counts)
+    cerr = verify_bucket_conservation(offsets, counts)
+    if cerr:
+        raise ValueError(cerr)
+    needed = int(offsets[-1])
+    c_indptr = torch.tensor(offsets, dtype=indptr.dtype, device=indptr.device)
+    if needed <= budget:
+        c_indices = indices[:needed].clone()
+    else:
+        gather = torch.arange(needed, device=indices.device) % budget
+        c_indices = indices.index_select(0, gather).contiguous()
+    return {
+        "indptr_name": p_name,
+        "indices_name": i_name,
+        "overrides": {p_name: c_indptr, i_name: c_indices},
+        "offsets": offsets,
+        "counts": counts,
+    }
+
+
+def build_skewed_sparse_indices_override(inputs: dict, seed: int = 20261226, alpha: float = 1.3):
+    """Build a Zipfian hot-page clustered ``sparse_indices`` override with empty ``-1`` blocks."""
+    import torch
+
+    sp = inputs.get("sparse_indices")
+    if not (torch.is_tensor(sp) and sp.dim() == 2 and sp.dtype in (torch.int32, torch.int64)):
+        return None
+    t, topk = int(sp.shape[0]), int(sp.shape[1])
+    cache = inputs.get("ckv_cache")
+    if torch.is_tensor(cache) and cache.dim() >= 2:
+        num_pages, page_size = int(cache.shape[0]), int(cache.shape[1])
+    else:
+        max_id = int(sp.max().item()) if int(sp.numel()) > 0 else 63
+        page_size = 64
+        num_pages = max(1, (max_id + page_size) // page_size)
+    rows = build_skewed_sparse_indices(
+        t,
+        topk,
+        num_pages,
+        page_size=page_size,
+        alpha=alpha,
+        empty_token_rows=1 if t >= 2 else 0,
+        empty_block_prob=0.25,
+        block_n=64,
+        seed=seed,
+    )
+    skew_t = torch.tensor(rows, dtype=sp.dtype, device=sp.device)
+    return {"sparse_indices": skew_t}
 
 
 

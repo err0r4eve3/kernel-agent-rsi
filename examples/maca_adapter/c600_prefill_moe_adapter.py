@@ -25,10 +25,25 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+_SHARED_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_shared"))
+if _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+
+from karsi_py_eval import (  # noqa: E402
+    build_zipfian_topk_ids,
+    check_graph_capture,
+    summarize_routing_skew,
+)
+
 EXPERTS = 256
 HIDDEN_SIZE = 6144
+H7168_HIDDEN_SIZE = 7168
 INTERMEDIATE_TP4 = 512
 TOPK = 8
+DEFAULT_ZIPF_ALPHA = 1.25
+MIN_ZIPF_ALPHA = 1.1
+MAX_ZIPF_ALPHA = 1.5
+VALID_ROUTING_PROFILES = ("uniform", "zipf")
 FIXED_MICRO_BATCH = 128
 LEGAL_KM = (16, 32, 64, 128, 256)
 KNOWN_PATHS = (
@@ -272,10 +287,12 @@ def verify_moe_qa_report(
     max_rel_l2: float = 0.003,
     min_cosine: float = 0.9999,
     require_poison_graph: bool = True,
+    require_zero_host_sync: bool = False,
 ) -> dict[str, Any]:
-    """Validate finiteness, numerical drift, and poisoned CUDA Graph bitwise replay."""
+    """Validate finiteness, numerical drift, and poisoned CUDA/HIP/MACA Graph replay bitwise QA."""
     rows = report.get("cases") or {}
     failures: list[str] = []
+    graph_failed = False
     for b in case_batches:
         key = str(b)
         row = rows.get(key)
@@ -291,34 +308,106 @@ def verify_moe_qa_report(
             failures.append(f"B{b}: relative_l2={rel_l2:.6g} > {max_rel_l2}")
         if not (math.isfinite(cos) and cos >= min_cosine):
             failures.append(f"B{b}: cosine={cos:.6g} < {min_cosine}")
-        if require_poison_graph:
+        if require_poison_graph or require_zero_host_sync:
             graph = row.get("graph") or {}
             if not graph.get("passed", False):
                 failures.append(f"B{b}: poisoned graph QA did not pass")
+                graph_failed = True
             elif not graph.get("bitwise_equal", False):
                 failures.append(f"B{b}: poisoned graph replay not bitwise_equal")
-    return {"passed": not failures, "checked_batches": list(case_batches), "failures": failures}
+                graph_failed = True
+            elif require_zero_host_sync:
+                if graph.get("sync_violation") is True or graph.get("zero_host_sync") is False:
+                    failures.append(f"B{b}: graph_capture host sync violation")
+                    graph_failed = True
+                elif graph.get("mutated_replay_verified") is False:
+                    failures.append(f"B{b}: graph_capture mutated-input copy_ replay failed")
+                    graph_failed = True
+    out: dict[str, Any] = {"passed": not failures, "checked_batches": list(case_batches), "failures": failures}
+    if graph_failed:
+        out["error_stage"] = "graph_capture"
+    return out
+
+
+def validate_routing_profile(routing_profile: str, zipf_alpha: float) -> tuple[str, float]:
+    prof = (routing_profile or "uniform").strip().lower()
+    if prof not in VALID_ROUTING_PROFILES:
+        raise ValueError(f"unsupported routing_profile {routing_profile!r}; expected {list(VALID_ROUTING_PROFILES)}")
+    alpha = float(zipf_alpha)
+    if prof == "zipf" and not (MIN_ZIPF_ALPHA <= alpha <= MAX_ZIPF_ALPHA):
+        raise ValueError(f"zipf_alpha must be in [{MIN_ZIPF_ALPHA}, {MAX_ZIPF_ALPHA}], got {alpha}")
+    return prof, alpha
+
+
+def build_moe_routing_skew_spec(
+    batch: int,
+    *,
+    num_experts: int = EXPERTS,
+    top_k: int = TOPK,
+    routing_profile: str = "zipf",
+    zipf_alpha: float = DEFAULT_ZIPF_ALPHA,
+    seed: int = 20261226,
+    empty_expert_fraction: float = 0.25,
+) -> dict[str, Any]:
+    """Generate deterministic Zipfian skewed routing assignment stats for MoE batches."""
+    prof, alpha = validate_routing_profile(routing_profile, zipf_alpha)
+    if prof == "uniform":
+        active_est = float(num_experts) * (1.0 - math.pow(1.0 - float(top_k) / float(num_experts), int(batch)))
+        return {
+            "routing_profile": "uniform",
+            "zipf_alpha": None,
+            "active_experts": round(active_est, 1),
+            "empty_experts": round(float(num_experts) - active_est, 1),
+            "imbalance_ratio": 1.0,
+        }
+    rows = build_zipfian_topk_ids(
+        int(batch),
+        int(num_experts),
+        int(top_k),
+        alpha=alpha,
+        seed=int(seed) + int(batch),
+        empty_expert_fraction=empty_expert_fraction,
+    )
+    summary = summarize_routing_skew(rows, int(num_experts))
+    return {
+        "routing_profile": "zipf",
+        "zipf_alpha": alpha,
+        "active_experts": summary["active_experts"],
+        "empty_experts": summary["empty_experts"],
+        "max_expert_load": summary["max_expert_load"],
+        "mean_active_load": round(summary["mean_active_load"], 2),
+        "imbalance_ratio": round(summary["imbalance_ratio"], 2),
+        "top1_share": round(summary["top1_share"], 4),
+        "top10pct_share": round(summary["top10pct_share"], 4),
+        "topk_ids": rows,
+    }
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
+    prof, alpha = validate_routing_profile(getattr(args, "routing_profile", "uniform"), getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA))
+    hidden = H7168_HIDDEN_SIZE if getattr(args, "preset", "") == "ds_fp8_block_scale_moe_h7168" else HIDDEN_SIZE
     cases = []
     for cid in ids:
         c = _CASE_BY_ID[cid]
         b = c["batch"]
+        skew_info = build_moe_routing_skew_spec(b, routing_profile=prof, zipf_alpha=alpha, seed=20261226)
+        skew_info.pop("topk_ids", None)
         cases.append({
             "case": cid,
             "name": c["name"],
             "batch": b,
             "route": c["route"],
+            "hidden_size": hidden,
+            "routing": skew_info,
             "tensors": [
-                {"name": "x", "shape": [b, HIDDEN_SIZE], "dtype": "bfloat16", "numel": b * HIDDEN_SIZE},
-                {"name": "w1", "shape": [EXPERTS, 2 * INTERMEDIATE_TP4, HIDDEN_SIZE], "dtype": "float8_e4m3fn", "numel": EXPERTS * 2 * INTERMEDIATE_TP4 * HIDDEN_SIZE},
-                {"name": "w2", "shape": [EXPERTS, HIDDEN_SIZE, INTERMEDIATE_TP4], "dtype": "float8_e4m3fn", "numel": EXPERTS * HIDDEN_SIZE * INTERMEDIATE_TP4},
+                {"name": "x", "shape": [b, hidden], "dtype": "bfloat16", "numel": b * hidden},
+                {"name": "w1", "shape": [EXPERTS, 2 * INTERMEDIATE_TP4, hidden], "dtype": "float8_e4m3fn", "numel": EXPERTS * 2 * INTERMEDIATE_TP4 * hidden},
+                {"name": "w2", "shape": [EXPERTS, hidden, INTERMEDIATE_TP4], "dtype": "float8_e4m3fn", "numel": EXPERTS * hidden * INTERMEDIATE_TP4},
                 {"name": "topk_ids", "shape": [b, TOPK], "dtype": "int32", "numel": b * TOPK},
             ],
         })
-    print(json.dumps({"available": True, "smoke_cases": list(SMOKE_CASE_IDS), "cases": cases}))
+    print(json.dumps({"available": True, "routing_profile": prof, "zipf_alpha": alpha if prof == "zipf" else None, "smoke_cases": list(SMOKE_CASE_IDS), "cases": cases}))
     return 0
 
 
@@ -345,11 +434,29 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, samples: int = 5, flush_bytes: int = 0) -> int:
+def _run_bench_cli(
+    case_ids: list[int],
+    report_path: Path,
+    *,
+    accuracy: bool,
+    artifact: Path,
+    seed: str,
+    samples: int = 5,
+    flush_bytes: int = 0,
+    routing_profile: str = "uniform",
+    zipf_alpha: float = DEFAULT_ZIPF_ALPHA,
+    check_graph_capture_flag: bool = False,
+) -> int:
+    prof, alpha = validate_routing_profile(routing_profile, zipf_alpha)
     batches = [str(_CASE_BY_ID[cid]["batch"]) for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
     env["KARSI_BENCH_SEED"] = str(seed)
+    env["KARSI_ROUTING_PROFILE"] = prof
+    if prof == "zipf":
+        env["KARSI_ZIPF_ALPHA"] = f"{alpha:.3f}"
+    if check_graph_capture_flag:
+        env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
     if flush_bytes > 0:
         env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
     bench_cmd = env.get("C600_MOE_BENCH_CMD", "").strip()
@@ -370,13 +477,24 @@ def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, ar
 def cmd_check_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     batches = [_CASE_BY_ID[cid]["batch"] for cid in ids]
+    prof, alpha = validate_routing_profile(getattr(args, "routing_profile", "uniform"), getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA))
+    want_gc = bool(getattr(args, "check_graph_capture", False))
     with tempfile.TemporaryDirectory(prefix="karsi-c600-moe-chk-") as td:
         report_path = Path(td) / "accuracy.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=True, artifact=Path(args.artifact), seed=args.seed)
+        rc = _run_bench_cli(
+            ids,
+            report_path,
+            accuracy=True,
+            artifact=Path(args.artifact),
+            seed=args.seed,
+            routing_profile=prof,
+            zipf_alpha=alpha,
+            check_graph_capture_flag=want_gc,
+        )
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
-        qa = verify_moe_qa_report(doc, batches)
+        qa = verify_moe_qa_report(doc, batches, require_poison_graph=True, require_zero_host_sync=want_gc)
         batch_to_cid = {_CASE_BY_ID[cid]["batch"]: cid for cid in ids}
         mapped_failures = []
         for fmsg in qa.get("failures", []):
@@ -388,7 +506,10 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
                 mapped_failures.append(fmsg)
         if not qa["passed"] and mapped_failures:
             sys.stderr.write("check-multi failed: " + " | ".join(mapped_failures) + "\n")
-        print(json.dumps({"passed": qa["passed"], "qa": qa}))
+        out_doc: dict[str, Any] = {"passed": qa["passed"], "routing_profile": prof, "qa": qa}
+        if qa.get("error_stage"):
+            out_doc["error_stage"] = qa["error_stage"]
+        print(json.dumps(out_doc))
         return 0 if qa["passed"] else 1
 
 
@@ -429,13 +550,24 @@ def normalize_bench_cases(
 def cmd_bench_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
+    prof, alpha = validate_routing_profile(getattr(args, "routing_profile", "uniform"), getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA))
     res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
     res_info: list[dict[str, Any]] | None = None
     if res_path.is_file():
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="karsi-c600-moe-bench-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0))
+        rc = _run_bench_cli(
+            ids,
+            report_path,
+            accuracy=False,
+            artifact=artifact,
+            seed=args.seed,
+            samples=args.samples,
+            flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
+            routing_profile=prof,
+            zipf_alpha=alpha,
+        )
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -444,6 +576,9 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"{exc}\n")
             return 1
+        normalized["routing_profile"] = prof
+        if prof == "zipf":
+            normalized["zipf_alpha"] = alpha
         print(json.dumps(normalized))
         return 0
 
@@ -455,7 +590,15 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     cid = int(args.case)
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0)))
+        rc = cmd_bench_multi(argparse.Namespace(
+            artifact=args.artifact,
+            cases=str(cid),
+            seed=args.seed,
+            samples=args.samples,
+            flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
+            routing_profile=getattr(args, "routing_profile", "uniform"),
+            zipf_alpha=getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA),
+        ))
     if rc != 0:
         return rc
     entry = json.loads(buf.getvalue())["cases"][str(cid)]
@@ -544,6 +687,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ins = sub.add_parser("inspect")
     p_ins.add_argument("--cases", default="")
+    p_ins.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    p_ins.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
+    p_ins.add_argument("--preset", default="")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_cmp = sub.add_parser("compile")
@@ -555,6 +701,9 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--artifact", required=True)
     p_chk.add_argument("--cases", default="")
     p_chk.add_argument("--seed", default="0")
+    p_chk.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    p_chk.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
+    p_chk.add_argument("--check-graph-capture", action="store_true")
     p_chk.set_defaults(func=cmd_check_multi)
 
     p_bs = sub.add_parser("bench-single")
@@ -563,6 +712,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bs.add_argument("--seed", default="0")
     p_bs.add_argument("--samples", type=int, default=5)
     p_bs.add_argument("--flush-bytes", type=int, default=0)
+    p_bs.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    p_bs.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bs.set_defaults(func=cmd_bench_single)
 
     p_bm = sub.add_parser("bench-multi")
@@ -571,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bm.add_argument("--seed", default="0")
     p_bm.add_argument("--samples", type=int, default=5)
     p_bm.add_argument("--flush-bytes", type=int, default=0)
+    p_bm.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    p_bm.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bm.set_defaults(func=cmd_bench_multi)
 
     p_pr = sub.add_parser("profile")

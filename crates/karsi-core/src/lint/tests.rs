@@ -1400,3 +1400,69 @@ def forward(x):
             rc.diagnostics
         );
     }
+
+    #[test]
+    fn test_kp32_blocks_graph_capture_host_sync_and_allows_triton_device_and_cpu_guard() {
+        let pol = PreflightPolicy {
+            language: "python".into(),
+            ..Default::default()
+        };
+
+        // Positive cases: .item(), .tolist(), .cpu() outside CPU guard, boolean tensor host if.
+        let cases = [
+            "import torch\nimport triton\n@triton.jit\ndef k(x):\n    pass\ndef run(x):\n    k[(1,)](x)\n    n = int(x.sum().item())\n    return torch.empty((n,), device=x.device)\n",
+            "import torch\ndef run(x):\n    vals = x.tolist()\n    return x\n",
+            "import torch\ndef run(x):\n    c = x.cpu()\n    return x\n",
+            "import torch\ndef run(x):\n    if (x > 0).any():\n        return x\n    return x\n",
+            "import torch\ndef run(x):\n    if torch.all(x == 0):\n        return x\n    return x\n",
+            "import torch\ndef run(x):\n    torch.cuda.synchronize()\n    return x\n",
+        ];
+        for bad in cases {
+            let rep = lint_kernel_source(bad, &pol);
+            assert!(
+                !rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "KP32" && d.severity == Severity::Error),
+                "expected KP32 Error for:\n{bad}\ngot: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        // Negative cases: GPU-side tl.sum branch inside @triton.jit, explicit CPU fallback guard, pure Python host metadata.
+        let clean = r#"
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _sparse_k(idx_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    idx = tl.load(idx_ptr + offs)
+    if tl.sum((idx >= 0).to(tl.int32)) > 0:
+        tl.store(out_ptr + offs, idx)
+
+def run(x):
+    orig_device = x.device
+    out = torch.empty((x.shape[0],), dtype=x.dtype, device=orig_device)
+    _sparse_k[(1,)](x, out, N=64)
+    if orig_device.type == 'cpu':
+        out = out.cpu()
+    if any(d == 0 for d in x.shape):
+        return out
+    return out
+"#;
+        let rep_ok = lint_kernel_source(clean, &pol);
+        assert!(
+            rep_ok.passed && !rep_ok.diagnostics.iter().any(|d| d.rule_id == "KP32"),
+            "expected zero KP32 diagnostics on graph-safe kernel, got: {:?}",
+            rep_ok.diagnostics
+        );
+
+        // Assert-only sync downgrades to Warning so legacy assertion candidates stay passing T0.
+        let assert_sync = "import torch\ndef run(x, idx):\n    assert idx.shape[0] == int(x[-1].item())\n    return x\n";
+        let rep_warn = lint_kernel_source(assert_sync, &pol);
+        assert!(
+            rep_warn.passed
+                && rep_warn.diagnostics.iter().any(|d| d.rule_id == "KP32" && d.severity == Severity::Warning),
+            "expected KP32 Warning on assert .item(), got: {:?}",
+            rep_warn.diagnostics
+        );
+    }

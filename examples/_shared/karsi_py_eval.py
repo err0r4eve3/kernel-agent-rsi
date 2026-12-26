@@ -707,3 +707,577 @@ def export_lowered_ir_artifacts(search_roots, out_cache_dir: str, max_files: int
         except Exception:
             continue
     return exported
+
+
+# ---------------------------------------------------------------------------
+# Graph Capture compatibility verification (CUDA / HIP / MACA Graph replay)
+# ---------------------------------------------------------------------------
+
+def _default_as_tuple(res) -> tuple:
+    if isinstance(res, dict):
+        return tuple(res[k] for k in sorted(res.keys()))
+    if isinstance(res, (tuple, list)):
+        return tuple(res)
+    return (res,)
+
+
+def _default_graph_compare(label: str, got_t, want_t) -> str | None:
+    if getattr(got_t, "shape", None) != getattr(want_t, "shape", None):
+        return f"{label}: shape {tuple(got_t.shape)} != {tuple(want_t.shape)}"
+    dt_err = check_reference_locked_dtype(label, got_t.dtype, want_t.dtype)
+    if dt_err:
+        return dt_err
+    if int(got_t.numel()) == 0:
+        return None
+    kind, atol, rtol = resolve_reference_tolerance(want_t.dtype)
+    g = got_t.detach().cpu()
+    w = want_t.detach().cpu()
+    if kind in ("boolean", "integer"):
+        if not bool((g == w).all().item()):
+            bad = int((g != w).sum().item())
+            return f"{label}: {bad}/{int(g.numel())} discrete elements mismatch after graph replay"
+        return None
+    gf = g.float()
+    wf = w.float()
+    both_inf = (gf == wf) & (gf.isinf() & wf.isinf())
+    nan_bad = gf.isnan() != wf.isnan()
+    inf_bad = (gf.isinf() != wf.isinf()) | (gf.isinf() & wf.isinf() & (gf != wf))
+    if bool((nan_bad | inf_bad).any().item()):
+        return f"{label}: NaN/Inf mismatch after graph replay"
+    diff = (gf - wf).abs()
+    diff[both_inf] = 0.0
+    tol = atol + rtol * wf.abs()
+    bad_mask = diff > tol
+    bad_mask[both_inf] = False
+    if bool(bad_mask.any().item()):
+        mx = float(diff[bad_mask].max().item())
+        return f"{label}: max_abs_err={mx:.4g} exceeds atol={atol} rtol={rtol} after graph replay"
+    return None
+
+
+def _clone_input_map(inputs: dict, torch_mod) -> dict:
+    cloned = {}
+    for k, v in (inputs or {}).items():
+        if torch_mod.is_tensor(v):
+            cloned[k] = v.detach().clone()
+        else:
+            cloned[k] = v
+    return cloned
+
+
+def make_mutated_graph_inputs(inputs: dict, seed_offset: int = DEFAULT_QUERY_B_SEED_OFFSET, torch_mod=None) -> dict:
+    """Create a deterministic mutated copy of ``inputs`` suitable for in-place ``copy_`` graph replay.
+
+    Floating-point tensors receive deterministic scaled perturbations (preserving finiteness and dtype);
+    integer/boolean tensors remain unchanged unless already supplied by the caller's Set B, keeping index
+    ranges valid without risking OOB reads.
+    """
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    if torch is None:
+        return dict(inputs or {})
+    mutated = {}
+    for idx, (k, v) in enumerate(sorted((inputs or {}).items())):
+        if not torch.is_tensor(v):
+            mutated[k] = v
+            continue
+        if v.is_floating_point() and int(v.numel()) > 0:
+            gen = torch.Generator(device=v.device)
+            gen.manual_seed(int(seed_offset) + idx * 131)
+            noise = (torch.randn(v.shape, generator=gen, device=v.device, dtype=torch.float32) * 0.25).to(v.dtype)
+            mutated[k] = (v.detach().float() * -0.75 + noise.float()).to(v.dtype)
+        else:
+            mutated[k] = v.detach().clone()
+    return mutated
+
+
+def check_graph_capture(
+    fn,
+    inputs: dict,
+    *,
+    compare_fn=None,
+    mutate_inputs: dict | None = None,
+    warmup: int = 2,
+    replay_rounds: int = 2,
+    allowed_alias_indices=(),
+    as_tuple_fn=None,
+    torch_mod=None,
+    require_cuda: bool = True,
+) -> tuple[bool, str | None, dict]:
+    """Capture ``fn(**inputs)`` in a CUDA/HIP/MACA Graph and verify zero-sync capture plus
+    numerical equivalence across repeated replays including in-place ``copy_`` input mutation.
+
+    Returns ``(passed, error_message, metadata_dict)``.
+    """
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    if torch is None:
+        msg = "graph_capture: PyTorch is not available"
+        return (not require_cuda, msg if require_cuda else None, {"passed": not require_cuda, "skipped": not require_cuda})
+
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not cuda.is_available():
+        msg = "graph_capture: CUDA/HIP/MACA device is not available"
+        return (not require_cuda, msg if require_cuda else None, {"passed": not require_cuda, "skipped": not require_cuda})
+
+    unpack = as_tuple_fn or _default_as_tuple
+    cmp_fn = compare_fn or _default_graph_compare
+
+    static_inputs = _clone_input_map(inputs, torch)
+    if mutate_inputs is None:
+        mut_src = make_mutated_graph_inputs(static_inputs, torch_mod=torch)
+    else:
+        mut_src = {}
+        for k, v in static_inputs.items():
+            if k in mutate_inputs and torch.is_tensor(v) and torch.is_tensor(mutate_inputs[k]):
+                mv = mutate_inputs[k]
+                if mv.shape == v.shape and mv.dtype == v.dtype:
+                    mut_src[k] = mv.detach().to(device=v.device).clone()
+                else:
+                    mut_src[k] = v.detach().clone()
+            elif k in mutate_inputs and not torch.is_tensor(v):
+                mut_src[k] = mutate_inputs[k]
+            elif torch.is_tensor(v):
+                mut_src[k] = v.detach().clone()
+            else:
+                mut_src[k] = v
+
+    # Keep an isolated pristine copy of Set A for input-pointer/value bookkeeping and eager Set B ref.
+    set_a_clone = _clone_input_map(static_inputs, torch)
+    eager_b_inputs = _clone_input_map(mut_src, torch)
+    static_ptrs = {k: int(v.data_ptr()) for k, v in static_inputs.items() if torch.is_tensor(v)}
+
+    # Check if mutated set actually differs on at least one tensor.
+    mutated_keys = []
+    for k, v in static_inputs.items():
+        if torch.is_tensor(v) and k in mut_src and torch.is_tensor(mut_src[k]) and int(v.numel()) > 0:
+            if k in (mutate_inputs or {}) or v.is_floating_point():
+                mutated_keys.append(k)
+
+    capture_stream = cuda.Stream()
+    meta: dict = {
+        "passed": False,
+        "replays": 0,
+        "mutated_replay_verified": False,
+        "zero_host_sync": True,
+        "sync_violation": False,
+        "captured_output_count": 0,
+    }
+    graph_obj = None
+    try:
+        with torch.no_grad():
+            capture_stream.wait_stream(cuda.current_stream())
+            with cuda.stream(capture_stream):
+                for _ in range(max(1, int(warmup))):
+                    unpack(fn(**static_inputs))
+            capture_stream.synchronize()
+
+            # Compute eager reference A on an isolated input clone before capture.
+            eager_a_inputs = _clone_input_map(set_a_clone, torch)
+            eager_a = [t.detach().clone() for t in unpack(fn(**eager_a_inputs))]
+            cuda.synchronize()
+            del eager_a_inputs
+
+            # Capture static execution graph (any .item()/.cpu()/.tolist()/illegal sync raises here).
+            for k, v in set_a_clone.items():
+                if torch.is_tensor(v):
+                    static_inputs[k].copy_(v)
+            graph_obj = cuda.CUDAGraph()
+            with cuda.graph(graph_obj, stream=capture_stream):
+                raw_captured = unpack(fn(**static_inputs))
+            cuda.synchronize()
+    except Exception as exc:
+        meta["sync_violation"] = True
+        meta["zero_host_sync"] = False
+        msg = f"graph_capture: capture failed ({type(exc).__name__}: {exc})"
+        return False, msg, meta
+
+    if not raw_captured or any(not torch.is_tensor(t) for t in raw_captured):
+        msg = "graph_capture: captured callable returned no valid tensor outputs"
+        return False, msg, meta
+    meta["captured_output_count"] = len(raw_captured)
+
+    # Reject dynamic pointer drift on static inputs and detect input-aliased outputs before poisoning.
+    overlapped = detect_overlapping_output_indices(raw_captured, static_inputs)
+    allowed_alias = set(allowed_alias_indices or ())
+    illegal_alias = sorted(overlapped - allowed_alias)
+    if illegal_alias:
+        msg = f"graph_capture: captured output indices {illegal_alias} alias read-only input storage"
+        return False, msg, meta
+
+    def _poison_outputs(outs):
+        for idx, t in enumerate(outs):
+            if idx in overlapped or not torch.is_tensor(t) or int(t.numel()) == 0:
+                continue
+            try:
+                if t.is_floating_point():
+                    t.fill_(float("nan"))
+                elif getattr(t, "dtype", None) == getattr(torch, "bool", None):
+                    t.fill_(False)
+                else:
+                    t.fill_(-12345)
+            except Exception:
+                continue
+
+    def _compare_outputs(tag: str, got_list, want_list) -> str | None:
+        if len(got_list) != len(want_list):
+            return f"graph_capture[{tag}]: output count {len(got_list)} != {len(want_list)}"
+        for idx, (gt, wt) in enumerate(zip(got_list, want_list)):
+            err = cmp_fn(f"graph_capture[{tag}].out{idx}", gt, wt)
+            if err:
+                return err
+        return None
+
+    try:
+        with torch.no_grad():
+            # Replay 1: exact same inputs A after poisoning non-aliased output slots.
+            _poison_outputs(raw_captured)
+            graph_obj.replay()
+            cuda.synchronize()
+            meta["replays"] += 1
+            err_a = _compare_outputs("replay_A", raw_captured, eager_a)
+            if err_a:
+                return False, err_a, meta
+
+            # Replay 2..N: in-place copy_ of mutated inputs B into captured static addresses.
+            if int(replay_rounds) >= 2:
+                eager_b = [t.detach().clone() for t in unpack(fn(**eager_b_inputs))]
+                cuda.synchronize()
+                for k, v in mut_src.items():
+                    if torch.is_tensor(v) and k in static_inputs and torch.is_tensor(static_inputs[k]):
+                        static_inputs[k].copy_(v)
+                        if int(static_inputs[k].data_ptr()) != static_ptrs.get(k):
+                            return False, f"graph_capture: static input '{k}' backing address drifted across replay", meta
+                _poison_outputs(raw_captured)
+                graph_obj.replay()
+                cuda.synchronize()
+                meta["replays"] += 1
+                err_b = _compare_outputs("replay_B_mutated", raw_captured, eager_b)
+                if err_b:
+                    return False, err_b, meta
+                meta["mutated_replay_verified"] = bool(mutated_keys)
+
+                # Additional stability replays (if requested > 2).
+                for r_idx in range(2, int(replay_rounds)):
+                    target_src = set_a_clone if r_idx % 2 == 0 else mut_src
+                    target_want = eager_a if r_idx % 2 == 0 else eager_b
+                    for k, v in target_src.items():
+                        if torch.is_tensor(v) and k in static_inputs and torch.is_tensor(static_inputs[k]):
+                            static_inputs[k].copy_(v)
+                    _poison_outputs(raw_captured)
+                    graph_obj.replay()
+                    cuda.synchronize()
+                    meta["replays"] += 1
+                    err_r = _compare_outputs(f"replay_{r_idx}", raw_captured, target_want)
+                    if err_r:
+                        return False, err_r, meta
+    except Exception as exc:
+        meta["sync_violation"] = True
+        meta["zero_host_sync"] = False
+        return False, f"graph_capture: replay failed ({type(exc).__name__}: {exc})", meta
+    finally:
+        del graph_obj
+
+    meta["passed"] = True
+    return True, None, meta
+
+
+# ---------------------------------------------------------------------------
+# Zipfian skewed routing & extreme ragged sequence-length workload generators
+# ---------------------------------------------------------------------------
+
+def sample_zipfian_probabilities(num_items: int, alpha: float = 1.25) -> list[float]:
+    """Return normalized Zipfian probabilities ``p_r ∝ 1 / r^alpha`` for ranks ``1..num_items``."""
+    n = int(num_items)
+    a = float(alpha)
+    if n < 1:
+        raise ValueError(f"num_items must be >= 1, got {n}")
+    if a <= 0.0:
+        raise ValueError(f"alpha must be > 0, got {a}")
+    weights = [1.0 / (float(rank) ** a) for rank in range(1, n + 1)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+def _weighted_sample_without_replacement(items: list[int], weights: list[float], k: int, rng) -> list[int]:
+    """Efraimidis-Spirakis weighted sampling without replacement (pure Python stdlib)."""
+    import math
+
+    if k > len(items):
+        raise ValueError(f"cannot sample k={k} distinct items from pool of size {len(items)}")
+    keys = []
+    for item, w in zip(items, weights):
+        if w <= 0.0:
+            continue
+        u = max(1e-12, rng.random())
+        keys.append((math.log(u) / w, item))
+    keys.sort(reverse=True)
+    return [item for _, item in keys[:k]]
+
+
+def summarize_routing_skew(topk_ids: list[list[int]], num_experts: int) -> dict:
+    """Summarize load congestion and empty-expert degeneracy for a 2D ``[tokens, top_k]`` assignment."""
+    e = int(num_experts)
+    if e < 1:
+        raise ValueError(f"num_experts must be >= 1, got {e}")
+    counts = [0] * e
+    total_assign = 0
+    for row in topk_ids or ():
+        for eid in row:
+            iv = int(eid)
+            if 0 <= iv < e:
+                counts[iv] += 1
+                total_assign += 1
+    active = sum(1 for c in counts if c > 0)
+    empty = e - active
+    ordered = sorted(counts, reverse=True)
+    top1 = ordered[0] if ordered else 0
+    top10_k = max(1, (e + 9) // 10)
+    top10_sum = sum(ordered[:top10_k])
+    mean_all = float(total_assign) / float(e) if e > 0 else 0.0
+    mean_active = float(total_assign) / float(active) if active > 0 else 0.0
+    return {
+        "num_experts": e,
+        "total_assignments": total_assign,
+        "active_experts": active,
+        "empty_experts": empty,
+        "max_expert_load": top1,
+        "mean_expert_load": mean_all,
+        "mean_active_load": mean_active,
+        "imbalance_ratio": (float(top1) / mean_all) if mean_all > 0.0 else 0.0,
+        "top1_share": (float(top1) / float(total_assign)) if total_assign > 0 else 0.0,
+        "top10pct_share": (float(top10_sum) / float(total_assign)) if total_assign > 0 else 0.0,
+        "counts": counts,
+    }
+
+
+def build_zipfian_topk_ids(
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    alpha: float = 1.25,
+    seed: int = 20261226,
+    empty_expert_fraction: float = 0.25,
+) -> list[list[int]]:
+    """Build deterministic ``[num_tokens, top_k]`` Zipfian-skewed distinct expert IDs.
+
+    Combines power-law hot-expert congestion (``alpha`` typically in ``[1.1, 1.5]``) with explicit
+    empty-expert degeneracy (``empty_expert_fraction`` experts guaranteed to receive zero tokens).
+    Ranks are deterministically permuted across expert IDs so kernels cannot assume expert 0 is hot.
+    """
+    import random
+
+    t = int(num_tokens)
+    e = int(num_experts)
+    k = int(top_k)
+    if t < 1 or e < 1 or k < 1 or k > e:
+        raise ValueError(f"invalid (num_tokens={t}, num_experts={e}, top_k={k})")
+    rng = random.Random(int(seed) ^ (e * 1000003) ^ int(round(float(alpha) * 1000)))
+    max_empty = max(0, e - k)
+    n_empty = min(max_empty, max(0, int(round(e * float(empty_expert_fraction)))))
+    perm = list(range(e))
+    rng.shuffle(perm)
+    active_pool = perm[: e - n_empty]
+    probs = sample_zipfian_probabilities(len(active_pool), alpha=float(alpha))
+    rows = []
+    for _ in range(t):
+        rows.append(_weighted_sample_without_replacement(active_pool, probs, k, rng))
+    return rows
+
+
+def build_zipfian_gating_logits(
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    alpha: float = 1.25,
+    seed: int = 20261226,
+    empty_expert_fraction: float = 0.25,
+) -> list[list[float]]:
+    """Build fp32 ``[num_tokens, num_experts]`` gating logits inducing Zipfian hot/empty routing."""
+    import random
+
+    topk_rows = build_zipfian_topk_ids(
+        num_tokens,
+        num_experts,
+        top_k,
+        alpha=alpha,
+        seed=seed,
+        empty_expert_fraction=empty_expert_fraction,
+    )
+    rng = random.Random(int(seed) + 4242)
+    e = int(num_experts)
+    empty_mask = [True] * e
+    for row in topk_rows:
+        for eid in row:
+            empty_mask[eid] = False
+    logits = []
+    for row in topk_rows:
+        base = [rng.gauss(0.0, 0.4) for _ in range(e)]
+        for idx in range(e):
+            if empty_mask[idx]:
+                base[idx] = -20.0 + rng.uniform(-1.0, 0.0)
+        for rank, eid in enumerate(row):
+            # Maintain natural descending margin inside selected top_k so softmax weights remain nontrivial.
+            base[eid] = 6.0 - 0.15 * float(rank) + rng.uniform(-0.04, 0.04)
+        logits.append(base)
+    return logits
+
+
+def build_extreme_ragged_seqlens(
+    batch_size: int,
+    total_budget: int,
+    *,
+    seed: int = 20261226,
+    include_empty: bool = False,
+    hot_share: float = 0.75,
+) -> list[int]:
+    """Build an extreme long-short mixed ``seqlens`` vector within ``total_budget``.
+
+    Concentrates ``hot_share`` of the KV budget into 1–2 long straggler sequences while keeping the
+    remaining batch at short decode lengths (1..16 tokens, plus optional ``0`` empty sequence),
+    exposing load-imbalance bugs from uniform ``avg_seq`` split-KV heuristics.
+    """
+    import random
+
+    b = int(batch_size)
+    budget = int(total_budget)
+    if b < 1:
+        raise ValueError(f"batch_size must be >= 1, got {b}")
+    if budget < (0 if include_empty else b):
+        raise ValueError(f"total_budget={budget} too small for batch_size={b} (include_empty={include_empty})")
+    if b == 1:
+        return [budget]
+
+    rng = random.Random(int(seed) ^ (b * 2654435761))
+    min_each = 0 if include_empty else 1
+    lens = [min_each] * b
+    rem = budget - sum(lens)
+
+    order = list(range(b))
+    rng.shuffle(order)
+
+    # Guarantee at least one explicit empty sequence when requested and budget allows non-empty straggler.
+    cursor = 0
+    if include_empty and b >= 3 and rem >= 1:
+        lens[order[cursor]] = 0
+        cursor += 1
+
+    # Always keep a non-empty last slot or straggler so CSR tail offsets stay exercised.
+    hot_idx = order[cursor]
+    cursor += 1
+    rem_slots = order[cursor:]
+    want_hot = int(round(budget * max(0.5, min(0.95, float(hot_share)))))
+    hot_add = max(0, min(rem, want_hot - lens[hot_idx]))
+    lens[hot_idx] += hot_add
+    rem -= hot_add
+
+    # Distribute remaining budget across short decode slots (1..16) with occasional medium tail.
+    for idx in rem_slots:
+        if rem <= 0:
+            break
+        cap = min(rem, 16 if rng.random() < 0.85 else 64)
+        add = rng.randint(0, cap)
+        lens[idx] += add
+        rem -= add
+    if rem > 0:
+        lens[hot_idx] += rem
+    # Place non-zero sentinel at the final index if all trailing slots ended up empty.
+    if lens[-1] == 0 and max(lens) > 0:
+        swap_i = lens.index(max(lens))
+        lens[swap_i], lens[-1] = lens[-1], lens[swap_i]
+    return lens
+
+
+def build_skewed_sparse_indices(
+    num_tokens: int,
+    topk: int,
+    num_pages: int,
+    page_size: int = 64,
+    *,
+    alpha: float = 1.3,
+    empty_token_rows: int = 0,
+    empty_block_prob: float = 0.25,
+    block_n: int = 64,
+    seed: int = 20261226,
+) -> list[list[int]]:
+    """Build ``[num_tokens, topk]`` Zipfian hot-page clustered sparse KV indices with ``-1`` padding.
+
+    Exercises both hot-page cache skew and data-dependent all-masked tile skip branches (e.g.
+    ``if tl.sum(valid) > 0:`` in DSA sparse attention).
+    """
+    import random
+
+    t = int(num_tokens)
+    k = int(topk)
+    npages = max(1, int(num_pages))
+    ps = max(1, int(page_size))
+    total_slots = npages * ps
+    if t < 1 or k < 1:
+        raise ValueError(f"invalid (num_tokens={t}, topk={k})")
+    rng = random.Random(int(seed) ^ (t * 65537) ^ k)
+    page_pool = list(range(npages))
+    rng.shuffle(page_pool)
+    page_probs = sample_zipfian_probabilities(npages, alpha=float(alpha))
+    # Cumulative distribution for O(log P) draw.
+    cdf = []
+    acc = 0.0
+    for p in page_probs:
+        acc += p
+        cdf.append(acc)
+    cdf[-1] = 1.0
+
+    import bisect
+
+    def _draw_slot():
+        u = rng.random()
+        pi = bisect.bisect_left(cdf, u)
+        if pi >= npages:
+            pi = npages - 1
+        return (page_pool[pi] * ps + rng.randrange(ps)) % total_slots
+
+    rows = []
+    bn = max(1, int(block_n))
+    for r in range(t):
+        if r < int(empty_token_rows):
+            row = [-1] * k
+            # Leave 1 valid entry so online softmax lse stays finite when definition assumes >=1 valid key.
+            row[0] = _draw_slot()
+            rows.append(row)
+            continue
+        row = []
+        for b0 in range(0, k, bn):
+            width = min(bn, k - b0)
+            if b0 > 0 and rng.random() < float(empty_block_prob):
+                row.extend([-1] * width)
+            else:
+                for _ in range(width):
+                    row.append(_draw_slot())
+        rows.append(row)
+    return rows
+
+
+def evaluate_skew_degradation(
+    uniform_ctrl_us: float,
+    uniform_cand_us: float,
+    skew_ctrl_us: float,
+    skew_cand_us: float,
+    *,
+    max_retention_drop: float = 0.25,
+) -> dict:
+    """Compare candidate speedup retention under uniform vs Zipfian/ragged skewed workloads.
+
+    Flags ``uniform_overfit=True`` when the candidate's speedup relative to control collapses by
+    more than ``max_retention_drop`` (default 25%) on skewed inputs (mirroring the RSI-Kernel KDA
+    1.36x -> 1.00x regression).
+    """
+    u_sp = float(uniform_ctrl_us) / float(uniform_cand_us)
+    s_sp = float(skew_ctrl_us) / float(skew_cand_us)
+    retention = (s_sp / u_sp) if u_sp > 0.0 else 0.0
+    overfit = (u_sp > 1.05) and (retention < (1.0 - float(max_retention_drop)))
+    return {
+        "uniform_speedup": u_sp,
+        "skew_speedup": s_sp,
+        "retention_ratio": retention,
+        "cand_skew_slowdown": float(skew_cand_us) / float(uniform_cand_us),
+        "uniform_overfit": overfit,
+    }

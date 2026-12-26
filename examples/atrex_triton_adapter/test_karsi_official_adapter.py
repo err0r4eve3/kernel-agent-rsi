@@ -436,6 +436,23 @@ class TestOfficialAdapterM2(unittest.TestCase):
             self.assertEqual(len(exported), 1)
             self.assertEqual(os.path.basename(exported[0]), "_decode_stage1.amdgcn")
 
+    def test_graph_capture_flag_and_skew_helpers_wired(self):
+        parsed = adapter.parse_args([
+            "check-multi",
+            "--problem-dir", "/tmp/moe_align_block_size",
+            "--check-graph-capture",
+            "--workload-profile", "skew",
+            "--zipf-alpha", "1.35",
+        ])
+        self.assertTrue(parsed.check_graph_capture)
+        self.assertEqual(parsed.workload_profile, "skew")
+        self.assertAlmostEqual(parsed.zipf_alpha, 1.35)
+        self.assertTrue(callable(adapter.check_graph_capture))
+        rows = adapter.build_zipfian_topk_ids(128, 64, 4, alpha=1.35, seed=2026)
+        stats = adapter.summarize_routing_skew(rows, 64)
+        self.assertGreaterEqual(stats["empty_experts"], 16)
+        self.assertGreater(stats["imbalance_ratio"], 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

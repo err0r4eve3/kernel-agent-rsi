@@ -241,12 +241,14 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0) -> int:
+def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, check_graph_capture: bool = False) -> int:
     case_names = [_CASE_BY_ID[cid]["name"] for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
     if flush_bytes > 0:
         env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
+    if check_graph_capture:
+        env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
     bench_cmd = env.get("C600_BENCH_CMD", "").strip()
     if bench_cmd:
         cmd = bench_cmd.split()
@@ -278,14 +280,16 @@ def _read_u16_bf16_file(path: Path) -> list[int]:
 def cmd_check_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
+    want_gc = bool(getattr(args, "check_graph_capture", False))
     with tempfile.TemporaryDirectory(prefix="karsi-c600-chk-") as td:
         report_path = Path(td) / "accuracy.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=True, artifact=artifact, seed=args.seed)
+        rc = _run_bench_cli(ids, report_path, accuracy=True, artifact=artifact, seed=args.seed, check_graph_capture=want_gc)
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
         rows_by_name = {r["case"]: r for r in doc.get("rows", [])}
         failures: list[str] = []
+        gc_failed = False
         root_samples_dir = os.environ.get("C600_ROOT_SAMPLES_DIR", "").strip()
         cand_samples_dir = os.environ.get("DENSE_SAMPLE_DIR", "").strip()
         if not cand_samples_dir:
@@ -302,9 +306,19 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
                 failures.append(f"case{cid} ({cname}): numerical accuracy gate failed")
                 continue
             graph = (row.get("graph") or {}).get("soft_fp8")
-            if graph != {"replays": 8, "bitwise_equal": True}:
+            if not isinstance(graph, dict) or graph.get("replays") != 8 or graph.get("bitwise_equal") is not True:
                 failures.append(f"case{cid} ({cname}): Graph8 replay check failed ({graph})")
+                gc_failed = True
                 continue
+            if want_gc:
+                if graph.get("sync_violation") is True or graph.get("zero_host_sync") is False:
+                    failures.append(f"case{cid} ({cname}): graph_capture host sync violation ({graph})")
+                    gc_failed = True
+                    continue
+                if graph.get("mutated_replay_verified") is False:
+                    failures.append(f"case{cid} ({cname}): graph_capture mutated-input copy_ replay failed ({graph})")
+                    gc_failed = True
+                    continue
             if root_samples_dir and cand_samples_dir:
                 rp = Path(root_samples_dir) / f"{cname}.bf16"
                 cp = Path(cand_samples_dir) / f"{cname}.bf16"
@@ -315,7 +329,8 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
                             f"case{cid} ({cname}): root-anchor BF16 drift exceeded (rel_l2={drift['relative_l2']:.5f}, cos={drift['cosine']:.6f})"
                         )
         if doc.get("passed") is not True or failures:
-            sys.stderr.write("check-multi failed: " + " | ".join(failures or [f"case{ids[0]}: overall passed != true"]) + "\n")
+            tag = "graph_capture: " if gc_failed else ""
+            sys.stderr.write("check-multi failed: " + tag + " | ".join(failures or [f"case{ids[0]}: overall passed != true"]) + "\n")
             return 1
     return 0
 
@@ -483,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--artifact", required=True)
     p_chk.add_argument("--cases", default="")
     p_chk.add_argument("--seed", default="0")
+    p_chk.add_argument("--check-graph-capture", action="store_true")
 
     p_bnc_s = sub.add_parser("bench-single")
     p_bnc_s.add_argument("--artifact", required=True)

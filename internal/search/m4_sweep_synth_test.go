@@ -376,3 +376,94 @@ class Model(nn.Module):
 		t.Fatalf("expected saw-tooth jitter to be rejected without EXACT_SHAPE_ROUTE memorization, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestSynthesizePythonBucketRouterAllRoutesPassKP32GraphCaptureLint(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("karsi-verify unavailable: %v", err)
+	}
+	defer vc.Close()
+
+	makeModel := func(tag string) string {
+		return `import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _k_` + tag + `(x_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs))
+
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+    def forward(self, x):
+        out = torch.empty_like(x)
+        _k_` + tag + `[(1,)](x, out, N=64)
+        return out
+`
+	}
+	makeRun := func(tag string) string {
+		return `import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _r_` + tag + `(x_ptr, y_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs) + tl.load(y_ptr + offs))
+
+def run(x, y):
+    out = torch.empty_like(x)
+    _r_` + tag + `[(1,)](x, y, out, N=64)
+    return out
+`
+	}
+
+	// Route 1: single-tensor numel (class Model) + alignment split (def run, multi-tensor).
+	cases := []int{1, 2, 3, 4}
+	baseUs := map[int]float64{1: 100, 2: 100, 3: 100, 4: 100}
+	wlsModel := []adapter.WorkloadCase{
+		{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, NumEl: 128}}},
+		{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{2, 128}, NumEl: 256}}},
+		{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{64, 128}, NumEl: 8192}}},
+		{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{128, 128}, NumEl: 16384}}},
+	}
+	resModel, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsModel, []PythonSpecialist{
+		{ID: "small", Source: makeModel("s"), CaseLatenciesUs: map[int]float64{1: 10, 2: 10, 3: 60, 4: 60}},
+		{ID: "large", Source: makeModel("l"), CaseLatenciesUs: map[int]float64{1: 60, 2: 60, 3: 10, 4: 10}},
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected Model bucket router synthesis, got ok=%v err=%v", ok, err)
+	}
+	wlsAlign := []adapter.WorkloadCase{
+		{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{128, 64}, NumEl: 8192}, {Name: "y", Shape: []int64{128, 64}, NumEl: 8192}}},
+		{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{129, 64}, NumEl: 8256}, {Name: "y", Shape: []int64{129, 64}, NumEl: 8256}}},
+		{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{256, 64}, NumEl: 16384}, {Name: "y", Shape: []int64{256, 64}, NumEl: 16384}}},
+		{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{257, 64}, NumEl: 16448}, {Name: "y", Shape: []int64{257, 64}, NumEl: 16448}}},
+	}
+	resAlign, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []PythonSpecialist{
+		{ID: "aligned", Source: makeRun("a"), CaseLatenciesUs: map[int]float64{1: 10, 2: 60, 3: 10, 4: 60}},
+		{ID: "tail", Source: makeRun("t"), CaseLatenciesUs: map[int]float64{1: 60, 2: 10, 3: 60, 4: 10}},
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected alignment run router synthesis, got ok=%v err=%v", ok, err)
+	}
+
+	pol := &verify.PreflightPolicy{Language: "python"}
+	for name, src := range map[string]string{"model_numel": resModel.Source, "run_align": resAlign.Source} {
+		for _, bad := range []string{".item(", ".tolist(", ".cpu(", ".numpy(", ".nonzero(", ".synchronize("} {
+			if strings.Contains(src, bad) {
+				t.Fatalf("synthesized router %s contains graph-unsafe call %q:\n%s", name, bad, src)
+			}
+		}
+		lrep, lerr := vc.LintKernel(src, pol)
+		if lerr != nil {
+			t.Fatalf("LintKernel %s failed: %v", name, lerr)
+		}
+		if !lrep.Passed {
+			t.Fatalf("synthesized router %s failed T0/KP32 lint: %+v\n%s", name, lrep.Diagnostics, src)
+		}
+	}
+}

@@ -193,6 +193,34 @@ maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, static
                 self.assertIn("moe_g2_m32_kernel(mtreg=120", pr_out)
                 self.assertTrue((cache_dir / "candidate.dlink-asm").is_file())
 
+    def test_zipf_routing_profile_and_graph_capture_sync_gate(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = moe.main(["inspect", "--cases", "1", "--routing-profile", "zipf", "--zipf-alpha", "1.35", "--preset", "ds_fp8_block_scale_moe_h7168"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(doc["routing_profile"], "zipf")
+        self.assertEqual(doc["cases"][0]["hidden_size"], 7168)
+        self.assertGreaterEqual(doc["cases"][0]["routing"]["empty_experts"], 64)
+        self.assertGreater(doc["cases"][0]["routing"]["imbalance_ratio"], 3.0)
+
+        with self.assertRaises(ValueError):
+            moe.validate_routing_profile("zipf", 0.5)
+
+        sync_bad = {
+            "cases": {
+                "512": {
+                    "finite": True,
+                    "relative_l2": 0.001,
+                    "cosine": 0.99999,
+                    "graph": {"passed": True, "bitwise_equal": True, "sync_violation": True},
+                }
+            }
+        }
+        res = moe.verify_moe_qa_report(sync_bad, [512], require_zero_host_sync=True)
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["error_stage"], "graph_capture")
+
 
 if __name__ == "__main__":
     unittest.main()

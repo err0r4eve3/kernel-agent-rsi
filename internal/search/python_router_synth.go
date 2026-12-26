@@ -388,7 +388,8 @@ func workloadTotalNumel(wc adapter.WorkloadCase) int64 {
 	return numel
 }
 
-// SynthesizePythonBucketRouter synthesizes a single standalone T0-compliant Python module that
+// SynthesizePythonBucketRouter synthesizes a single standalone T0-compliant, Graph-Capture-safe
+// Python module (pure host metadata shape predicates; zero .item()/.cpu()/.tolist() sync) that
 // statically dispatches shapes by O(1) monotonic physical thresholds (never memorizing an
 // EXACT_SHAPE_ROUTE test-set dictionary) after deduplicating compiled-equivalent specialists.
 func SynthesizePythonBucketRouter(

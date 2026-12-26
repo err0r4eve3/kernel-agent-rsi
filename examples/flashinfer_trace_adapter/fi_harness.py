@@ -32,9 +32,12 @@ from eval_rules import (  # noqa: E402
     build_corner_bucket_counts,
     build_high_logit_override,
     build_masked_neginf_override,
+    build_skewed_csr_override,
+    build_skewed_sparse_indices_override,
     build_strided_view_override,
     capture_torch_subkernel_hotspots,
     check_double_run_determinism,
+    check_graph_capture,
     check_output_layouts,
     check_reference_locked_dtype,
     check_storage_disjoint,
@@ -95,6 +98,9 @@ def parse_args():
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
     ap.add_argument("--peak-gbps", type=float, default=960.0)
+    ap.add_argument("--check-graph-capture", action="store_true", help="Verify CUDA/HIP/MACA Graph Capture and mutated-input copy_ replay.")
+    ap.add_argument("--workload-profile", choices=["standard", "skew", "both"], default="standard", help="Routing/sequence distribution profile.")
+    ap.add_argument("--zipf-alpha", type=float, default=1.3, help="Zipfian skew exponent alpha in [1.1, 1.5] for sparse/skew profiles.")
     return ap.parse_args()
 
 
@@ -261,6 +267,61 @@ def build_inputs(defn, wl, seed):
         else:
             die(f"unsupported workload input type {kind!r} for {name}", 2)
     return inputs, fresh
+
+
+def _apply_fi_skew_profile(inputs, seed, profile="standard", zipf_alpha=1.3):
+    """Apply extreme ragged CSR or Zipfian hot-page sparse-index overrides when profile == 'skew'."""
+    if profile != "skew":
+        return inputs
+    skew_csr = build_skewed_csr_override(inputs, seed=int(seed), hot_share=0.75, include_empty=True)
+    if skew_csr is not None:
+        inputs.update(skew_csr["overrides"])
+        return inputs
+    skew_sp = build_skewed_sparse_indices_override(inputs, seed=int(seed), alpha=float(zipf_alpha))
+    if skew_sp is not None:
+        inputs.update(skew_sp)
+    return inputs
+
+
+def _profile_ref_suffix(profile="standard", zipf_alpha=1.3):
+    if profile == "skew":
+        return f"_skew_a{float(zipf_alpha):.2f}".replace(".", "p")
+    return ""
+
+
+def _build_fi_skew_probe(inputs, seed, zipf_alpha=1.3):
+    skew_csr = build_skewed_csr_override(inputs, seed=int(seed) + 919, hot_share=0.75, include_empty=True)
+    if skew_csr is not None:
+        return "skew_ragged_csr", skew_csr["overrides"]
+    skew_sp = build_skewed_sparse_indices_override(inputs, seed=int(seed) + 919, alpha=float(zipf_alpha))
+    if skew_sp is not None:
+        return "skew_zipf_sparse", skew_sp
+    return None, None
+
+
+def _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b, prefix=""):
+    gc_inputs = {k: (v.detach().clone() if torch.is_tensor(v) else v) for k, v in inputs.items()}
+    for k, v in set_a.items():
+        if k in gc_inputs and torch.is_tensor(gc_inputs[k]):
+            gc_inputs[k].copy_(v)
+    mut_in = {k: v.detach().clone() for k, v in set_b.items() if torch.is_tensor(v)}
+
+    def _cmp_gc(label, got_t, want_t):
+        return compare(f"{prefix}{label}", got_t, want_t)
+
+    ok, err, meta = check_graph_capture(
+        fn,
+        gc_inputs,
+        compare_fn=_cmp_gc,
+        mutate_inputs=mut_in,
+        as_tuple_fn=lambda res: as_tuple(res, defn),
+        warmup=2,
+        replay_rounds=2,
+        require_cuda=True,
+    )
+    if not ok:
+        return False, f"{prefix}{err}", meta
+    return True, None, meta
 
 
 def _draw_fresh_set(defn, wl, fresh, shifted_seed):
@@ -671,6 +732,15 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
     # Restore set_a so caller can draw set_b cleanly.
     for k, v in set_a.items():
         inputs[k].copy_(v)
+    if getattr(ARGS, "workload_profile", "standard") == "both":
+        sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=ARGS.zipf_alpha)
+        if sk_ov is not None:
+            with torch.no_grad():
+                try:
+                    bundle["skew_probe"] = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, sk_ov)]
+                    bundle["skew_probe_tag"] = sk_tag
+                except Exception:
+                    pass
     return bundle
 
 
@@ -678,6 +748,7 @@ def cmd_reference(defn):
     wl = load_workload(ARGS.case)
     try:
         inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+        _apply_fi_skew_profile(inputs, ARGS.seed, ARGS.workload_profile, ARGS.zipf_alpha)
     except Exception as exc:
         is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
         if is_oom:
@@ -704,14 +775,16 @@ def cmd_reference_multi(defn):
         die("--ref-dir is required for reference-multi", 2)
     os.makedirs(ARGS.ref_dir, exist_ok=True)
     ref = reference_fn(defn)
+    psuf = _profile_ref_suffix(ARGS.workload_profile, ARGS.zipf_alpha)
     for case in cases:
         c_seed = ARGS.seed + case
-        out_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{c_seed}.bin")
+        out_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{c_seed}{psuf}.bin")
         if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             continue
         wl = load_workload(case)
         try:
             inputs, fresh = build_inputs(defn, wl, c_seed)
+            _apply_fi_skew_profile(inputs, c_seed, ARGS.workload_profile, ARGS.zipf_alpha)
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exception(exc, "inputs")
             if is_oom:
@@ -1043,6 +1116,16 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                 except Exception as exc:
                     errors.append(f"{prefix}[strided_view] runtime error: {exc}")
 
+        outs_skew = None
+        if "skew_probe" in ref:
+            sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=ARGS.zipf_alpha)
+            if sk_ov is not None:
+                try:
+                    outs_skew = [t.clone() for t in eval_with_override(fn, defn, inputs, sk_ov)]
+                    _SYNC()
+                except Exception as exc:
+                    errors.append(f"{prefix}[{sk_tag or 'skew_probe'}] runtime error: {exc}")
+
         for k, v in set_b.items():
             inputs[k].copy_(v)
         try:
@@ -1108,6 +1191,8 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
             checks.append(("neginf_mask", outs_ni, ref["neginf_mask"]))
         if outs_st is not None and ref.get("strided_supported"):
             checks.append(("strided_view", outs_st, ref["A"]))
+        if outs_skew is not None and "skew_probe" in ref:
+            checks.append((ref.get("skew_probe_tag") or "skew_probe", outs_skew, ref["skew_probe"]))
         for tag, outs, wants in checks:
             if len(outs) != len(names):
                 errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")
@@ -1131,6 +1216,7 @@ def cmd_check(defn):
     ref = _load_ref(ARGS.ref)
     try:
         inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+        _apply_fi_skew_profile(inputs, ARGS.seed, ARGS.workload_profile, ARGS.zipf_alpha)
         set_a = {k: inputs[k].clone() for k in fresh}
         set_b = query_set_b(defn, wl, fresh, ARGS.seed)
     except Exception as exc:
@@ -1144,6 +1230,12 @@ def cmd_check(defn):
     errors, _, oracle_doc, _ = _run_candidate_checks(
         defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before, active_slots=active_slots
     )
+    if ARGS.check_graph_capture:
+        gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b)
+        if oracle_doc is not None:
+            oracle_doc["graph_capture"] = gc_meta
+        if not gc_ok:
+            errors.append(gc_err)
     if ARGS.oracle_out and oracle_doc is not None:
         with open(ARGS.oracle_out, "w") as f:
             json.dump(oracle_doc, f)
@@ -1165,6 +1257,7 @@ def cmd_bench(defn):
     wl = load_workload(ARGS.case)
     try:
         inputs, fresh = build_inputs(defn, wl, ARGS.seed)
+        _apply_fi_skew_profile(inputs, ARGS.seed, ARGS.workload_profile, ARGS.zipf_alpha)
         set_a = {k: inputs[k].clone() for k in fresh}
         set_b = query_set_b(defn, wl, fresh, ARGS.seed)
         set_warm = _draw_fresh_set(defn, wl, fresh, ARGS.seed + warmup_seed_offset())
@@ -1175,6 +1268,13 @@ def cmd_bench(defn):
         raise
     bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh, defn=defn)
     fn = load_candidate()
+    gc_meta = None
+    gc_err = None
+    if ARGS.check_graph_capture:
+        gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b)
+        if not gc_ok:
+            print(json.dumps({"samples_us": [], "pre_call_flushes": 0, "graph_capture": gc_meta, "graph_capture_passed": False, "error_stage": "graph_capture", "check_stderr": gc_err}))
+            die(gc_err)
     flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
     samples = []
@@ -1222,7 +1322,11 @@ def cmd_bench(defn):
         "samples_us": samples,
         "pre_call_flushes": len(samples),
         "history_canary_passed": hist_err is None,
+        "workload_profile": ARGS.workload_profile,
     }
+    if gc_meta is not None:
+        payload["graph_capture"] = gc_meta
+        payload["graph_capture_passed"] = bool(gc_meta.get("passed"))
     if hist_err:
         payload["stateful_error"] = hist_err
     if replay_err:
@@ -1384,13 +1488,22 @@ def cmd_resident(defn):
         if old is not None:
             input_cache_bytes[0] = max(0, input_cache_bytes[0] - old[9])
 
-    def get_case_data(case, seed):
-        key = (case, seed)
+    def _res_key(case, seed, req=None):
+        prof = (req or {}).get("workload_profile") or ARGS.workload_profile
+        alpha = float((req or {}).get("zipf_alpha") or ARGS.zipf_alpha)
+        return (case, seed, prof, round(alpha, 2)) if prof != "standard" else (case, seed)
+
+    def get_case_data(case, seed, req=None):
+        prof = (req or {}).get("workload_profile") or ARGS.workload_profile
+        alpha = float((req or {}).get("zipf_alpha") or ARGS.zipf_alpha)
+        psuf = _profile_ref_suffix(prof, alpha)
+        key = _res_key(case, seed, req)
         if key in input_cache:
             input_cache.move_to_end(key)
         else:
             wl = load_workload(case)
             inputs, fresh = build_inputs(defn, wl, seed)
+            _apply_fi_skew_profile(inputs, seed, prof, alpha)
             big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
             sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
             set_a = {k: inputs[k].clone() for k in fresh}
@@ -1403,7 +1516,7 @@ def cmd_resident(defn):
             input_cache[key] = (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, entry_b)
             input_cache_bytes[0] += entry_b
         if key not in ref_cache:
-            disk_ref = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}.pt")
+            disk_ref = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}{psuf}.pt")
             loaded = None
             if os.path.exists(disk_ref) and os.path.getsize(disk_ref) > 0:
                 try:
@@ -1537,6 +1650,8 @@ def cmd_resident(defn):
         samples = max(1, int(req.get("samples") or 4))
         flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
         cold = (req.get("timing_mode") or "cold") == "cold"
+        want_gc = bool(req.get("check_graph_capture") or ARGS.check_graph_capture)
+        key_c = _res_key(case, seed, req)
 
         try:
             fn = get_fn(req, src_sha, cache_dir)
@@ -1550,9 +1665,9 @@ def cmd_resident(defn):
                 "cache_dir": cache_dir,
             }
 
-        (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, _), ref = get_case_data(case, seed)
+        (wl, inputs, fresh, big, sums_before, active_slots, set_a, set_b, set_warm, _), ref = get_case_data(case, seed, req=req)
         has_stateful_slots = bool(active_slots or _find_stateful_carry_keys(inputs, fresh, defn=defn))
-        ver_key = (src_sha, case, seed)
+        ver_key = (src_sha, key_c, want_gc)
         if not has_stateful_slots and ver_key in verified_cache:
             oracle_path, stateful_meta = verified_cache[ver_key]
         else:
@@ -1572,7 +1687,7 @@ def cmd_resident(defn):
                     source_path=req.get("source_path"),
                 )
             except Exception:
-                _evict_input_key((case, seed))
+                _evict_input_key(key_c)
                 return {
                     "source_sha256": src_sha,
                     "correct": False,
@@ -1582,9 +1697,19 @@ def cmd_resident(defn):
                     "cache_dir": cache_dir,
                 }
 
+            gc_failed = False
+            if want_gc and not errors:
+                gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b)
+                stateful_meta = dict(stateful_meta)
+                stateful_meta["graph_capture_passed"] = bool(gc_ok)
+                stateful_meta["graph_capture"] = gc_meta
+                if not gc_ok:
+                    gc_failed = True
+                    errors.append(gc_err)
+
             if mutated or has_stateful_slots:
-                _evict_input_key((case, seed))
-                replay_cache.pop((case, seed), None)
+                _evict_input_key(key_c)
+                replay_cache.pop(key_c, None)
 
             oracle_path = ""
             if oracle_doc is not None:
@@ -1594,7 +1719,7 @@ def cmd_resident(defn):
 
             if errors:
                 joined_err = " | ".join(errors)[:4000]
-                err_stage = "stateful_integrity" if stateful_meta.get("stateful_error") else "check"
+                err_stage = "graph_capture" if gc_failed else ("stateful_integrity" if stateful_meta.get("stateful_error") else "check")
                 err_res = {
                     "source_sha256": src_sha,
                     "correct": False,
@@ -1748,15 +1873,17 @@ def cmd_check_multi(defn):
         die("--ref-dir is required for check-multi", 2)
     fn = load_candidate()
     all_errors = []
+    psuf = _profile_ref_suffix(ARGS.workload_profile, ARGS.zipf_alpha)
     if ARGS.oracle_dir:
         os.makedirs(ARGS.oracle_dir, exist_ok=True)
     for case in cases:
         case_seed = ARGS.seed + case
         wl = load_workload(case)
-        ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{case_seed}.bin")
+        ref_path = os.path.join(ARGS.ref_dir, f"ref_case_{case}_{ARGS.mode}_seed_{case_seed}{psuf}.bin")
         ref = _load_ref(ref_path)
         try:
             inputs, fresh = build_inputs(defn, wl, case_seed)
+            _apply_fi_skew_profile(inputs, case_seed, ARGS.workload_profile, ARGS.zipf_alpha)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, case_seed)
         except Exception as exc:
@@ -1769,6 +1896,12 @@ def cmd_check_multi(defn):
         errs, _, oracle_doc, _ = _run_candidate_checks(
             defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, active_slots=active_slots, prefix=f"case {case} "
         )
+        if ARGS.check_graph_capture:
+            gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b, prefix=f"case {case} ")
+            if oracle_doc is not None:
+                oracle_doc["graph_capture"] = gc_meta
+            if not gc_ok:
+                errs.append(gc_err)
         all_errors.extend(errs)
         if ARGS.oracle_dir and oracle_doc is not None:
             op = os.path.join(ARGS.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json")
@@ -1791,6 +1924,7 @@ def cmd_bench_multi(defn):
         wl = load_workload(case)
         try:
             inputs, fresh = build_inputs(defn, wl, case_seed)
+            _apply_fi_skew_profile(inputs, case_seed, ARGS.workload_profile, ARGS.zipf_alpha)
             set_a = {k: inputs[k].clone() for k in fresh}
             set_b = query_set_b(defn, wl, fresh, case_seed)
             set_warm = _draw_fresh_set(defn, wl, fresh, case_seed + warmup_seed_offset())
@@ -1800,6 +1934,11 @@ def cmd_bench_multi(defn):
                 die(oom_msg)
             raise
         bench_hist_snap, bench_active_slots = _snapshot_history(inputs, fresh, defn=defn)
+        gc_meta = None
+        if ARGS.check_graph_capture:
+            gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b, prefix=f"case {case} ")
+            if not gc_ok:
+                die(gc_err)
         samples = []
         try:
             with torch.no_grad():
@@ -1829,7 +1968,11 @@ def cmd_bench_multi(defn):
             "samples_us": samples,
             "pre_call_flushes": len(samples),
             "history_canary_passed": hist_err is None,
+            "workload_profile": ARGS.workload_profile,
         }
+        if gc_meta is not None:
+            entry["graph_capture"] = gc_meta
+            entry["graph_capture_passed"] = bool(gc_meta.get("passed"))
         if hist_err:
             entry["stateful_error"] = hist_err
         if replay_err:

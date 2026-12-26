@@ -495,6 +495,35 @@ class EvalRulesTest(unittest.TestCase):
             self.assertEqual(len(out), 1)
             self.assertEqual(os.path.basename(out[0]), "mla_stage1.ptx")
 
+    def test_skew_and_graph_capture_reexports_and_helpers(self):
+        from eval_rules import (
+            build_extreme_ragged_seqlens,
+            build_skewed_sparse_indices,
+            build_zipfian_topk_ids,
+            check_graph_capture,
+            evaluate_skew_degradation,
+            summarize_routing_skew,
+        )
+
+        self.assertTrue(callable(check_graph_capture))
+        ids = build_zipfian_topk_ids(256, 128, 8, alpha=1.35, seed=2026, empty_expert_fraction=0.25)
+        st = summarize_routing_skew(ids, 128)
+        self.assertGreaterEqual(st["empty_experts"], 32)
+        self.assertGreater(st["imbalance_ratio"], 3.0)
+
+        lens = build_extreme_ragged_seqlens(8, 2048, seed=2026, include_empty=True, hot_share=0.75)
+        self.assertEqual(len(lens), 8)
+        self.assertLessEqual(sum(lens), 2048)
+        self.assertIn(0, lens)
+        self.assertGreater(max(lens), 1200)
+
+        sp = build_skewed_sparse_indices(4, 128, 16, 64, alpha=1.3, empty_token_rows=1, seed=2026)
+        self.assertEqual(len(sp), 4)
+        self.assertEqual(len(sp[0]), 128)
+
+        deg = evaluate_skew_degradation(50.0, 36.7, 50.0, 50.0)
+        self.assertTrue(deg["uniform_overfit"])
+
 
 if __name__ == "__main__":
     unittest.main()

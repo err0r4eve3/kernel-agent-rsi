@@ -251,3 +251,52 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		t.Fatalf("expected drift alarm and UQ reset, got %+v err=%v", dr, err)
 	}
 }
+
+func TestT1PreservesGraphCaptureErrorStage(t *testing.T) {
+	client := newVerifier(t)
+	defer client.Close()
+	tmp := t.TempDir()
+	ctrl := filepath.Join(tmp, "ctrl.py")
+	cand := filepath.Join(tmp, "cand.py")
+	if err := os.WriteFile(ctrl, []byte("def run(x): return x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cand, []byte("def run(x): return x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeBridge := filepath.Join(tmp, "fake_gc_bridge.sh")
+	script := `#!/bin/sh
+src=""
+for a in "$@"; do
+  if [ "$prev" = "--source" ]; then src="$a"; fi
+  prev="$a"
+done
+if [ "$src" = "` + cand + `" ]; then
+  echo '{"source_sha256":"cand","correct":false,"compile_ok":true,"error_stage":"graph_capture","check_stderr":"graph_capture: capture failed (.item() sync)","cold_protocol":{"schema":"kernel-agent-rsi-cold/v1"},"environment_protocol":{"schema":"kernel-agent-rsi-env/v1"}}'
+else
+  echo '{"source_sha256":"ctrl","correct":true,"compile_ok":true,"samples_us":[10.0,10.0],"median_us":10.0,"cold_protocol":{"schema":"kernel-agent-rsi-cold/v1"},"environment_protocol":{"schema":"kernel-agent-rsi-env/v1"}}'
+fi
+`
+	if err := os.WriteFile(fakeBridge, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := RunScreen(ScreenConfig{
+		ControlPath:   ctrl,
+		CandidatePath: cand,
+		Cases:         []int{1},
+		Adapter:       &adapter.Runner{BridgeCmd: []string{fakeBridge}},
+		Verifier:      client,
+		OutputDir:     filepath.Join(tmp, "out_gc"),
+		SkipT0:        true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rep.Passed || rep.StageReached != "T1" || rep.ErrorStage != "graph_capture" {
+		t.Fatalf("expected T1 rejection preserving error_stage=graph_capture, got passed=%v stage=%q err_stage=%q reason=%q",
+			rep.Passed, rep.StageReached, rep.ErrorStage, rep.Reason)
+	}
+	if !strings.Contains(rep.DiagnosticTrace, "graph_capture:") {
+		t.Fatalf("expected graph_capture diagnostic trace, got %q", rep.DiagnosticTrace)
+	}
+}

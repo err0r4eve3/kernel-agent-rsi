@@ -29,13 +29,18 @@ if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 from karsi_py_eval import (  # noqa: E402
+    build_extreme_ragged_seqlens,
+    build_zipfian_gating_logits,
+    build_zipfian_topk_ids,
     capture_torch_subkernel_hotspots,
+    check_graph_capture,
     check_raw_outputs_integrity,
     classify_oom_exception as classify_oom_exc,
     detect_overlapping_output_indices,
     export_lowered_ir_artifacts,
     fast_native_signature,
     power_of_two_fullscale_divisor,
+    summarize_routing_skew,
 )
 
 ORACLE_POINTS = 4096
@@ -611,6 +616,12 @@ def _corner_specs_for_operator(op_name: str, device: str):
             return {"gating_output": x}
 
         corners.append(("near_tie_fp32_n128", {"top_k": 8}, _mk_near_tie, ("aten::_softmax", "aten::softmax", "aten::topk")))
+
+        def _mk_moe_gating_zipf():
+            logits_rows = build_zipfian_gating_logits(128, 256, 8, alpha=1.25, seed=20261226, empty_expert_fraction=0.25)
+            return {"gating_output": torch.tensor(logits_rows, dtype=torch.float32, device=device)}
+
+        corners.append(("zipf_a1p25_skew_e256", {"top_k": 8}, _mk_moe_gating_zipf, ("aten::_softmax", "aten::softmax", "aten::topk")))
     elif op_name == "causal_conv1d":
         for label, act, c, l in [
             ("mid_L32_silu", "silu", 64, 32),
@@ -669,6 +680,23 @@ def _corner_specs_for_operator(op_name: str, device: str):
             "hetero_seqlens_1_19_129",
             {"nhead": 16, "kv_lora_rank": 512, "qk_rope_head_dim": 64},
             _mk_hetero,
+            ("aten::scaled_dot_product_attention",),
+        ))
+
+        def _mk_mla_extreme_ragged():
+            torch.manual_seed(20261260)
+            nh, lora, rope = 16, 512, 64
+            lens = build_extreme_ragged_seqlens(8, 1024, seed=20261260, include_empty=False, hot_share=0.80)
+            return {
+                "q": torch.randn(len(lens), nh, lora + rope, dtype=torch.bfloat16, device=device),
+                "kv_cache": torch.randn(sum(lens), 1, lora + rope, dtype=torch.bfloat16, device=device),
+                "seq_lens": torch.tensor(lens, dtype=torch.int32, device=device),
+            }
+
+        corners.append((
+            "extreme_ragged_seqlens_b8_1024",
+            {"nhead": 16, "kv_lora_rank": 512, "qk_rope_head_dim": 64},
+            _mk_mla_extreme_ragged,
             ("aten::scaled_dot_product_attention",),
         ))
     elif op_name == "gated_delta_rule_update":
@@ -732,6 +760,12 @@ def _corner_specs_for_operator(op_name: str, device: str):
             # 5 tokens x top_k=3 across 16 experts => many empty experts + non-multiple-of-64 padding.
             return {"topk_ids": torch.randint(0, 16, (5, 3), dtype=torch.int32, device=device)}
         corners.append(("sparse_empty_experts_b64", {"block_size": 64, "num_experts": 16}, _mk_moe_align_sparse, ("aten::nonzero",)))
+
+        def _mk_moe_align_zipf():
+            rows = build_zipfian_topk_ids(256, 256, 8, alpha=1.35, seed=20261261, empty_expert_fraction=0.25)
+            return {"topk_ids": torch.tensor(rows, dtype=torch.int32, device=device)}
+
+        corners.append(("zipf_a1p35_hot_empty_e256", {"block_size": 64, "num_experts": 256}, _mk_moe_align_zipf, ("aten::nonzero",)))
     elif op_name == "fused_qk_rmsnorm":
         def _mk_qk_multi():
             torch.manual_seed(20261236)
@@ -759,6 +793,25 @@ def _corner_specs_for_operator(op_name: str, device: str):
                 "seq_lens": torch.tensor([0, 19, 37], dtype=torch.int32, device=device),
             }
         corners.append(("shuffled_blocks_ragged_0_19_37", {}, _mk_paged_shuffled, ("aten::scaled_dot_product_attention",)))
+
+        def _mk_paged_extreme_ragged():
+            torch.manual_seed(20261262)
+            num_seqs, hq, hkv, hd, bs = 8, 8, 2, 128, 16
+            lens = build_extreme_ragged_seqlens(num_seqs, 512, seed=20261262, include_empty=True, hot_share=0.75)
+            max_blks = max(1, (max(lens) + bs - 1) // bs)
+            num_blocks = max(num_seqs * max_blks, 32)
+            x = 8
+            perm = torch.randperm(num_blocks, dtype=torch.int32, device=device)
+            bt = perm[: num_seqs * max_blks].reshape(num_seqs, max_blks)
+            return {
+                "query": torch.randn(num_seqs, hq, hd, dtype=torch.bfloat16, device=device),
+                "k_cache": torch.randn(num_blocks, hkv, hd // x, bs, x, dtype=torch.bfloat16, device=device),
+                "v_cache": torch.randn(num_blocks, hkv, hd, bs, dtype=torch.bfloat16, device=device),
+                "block_tables": bt,
+                "seq_lens": torch.tensor(lens, dtype=torch.int32, device=device),
+            }
+
+        corners.append(("extreme_ragged_seqlens_b8_512", {}, _mk_paged_extreme_ragged, ("aten::scaled_dot_product_attention",)))
     elif op_name == "reshape_and_cache":
         def _mk_cache_neg_and_nonzero():
             torch.manual_seed(20261238)
@@ -783,6 +836,12 @@ def _corner_specs_for_operator(op_name: str, device: str):
             torch.manual_seed(20261240)
             return {"topk_ids": torch.randint(0, 32, (7, 3), dtype=torch.int32, device=device)}
         corners.append(("sparse_empty_experts_e32_topk3", {"num_experts": 32, "block_size": 64}, _mk_count_sort_sparse, ("aten::nonzero", "aten::_bincount")))
+
+        def _mk_count_sort_zipf():
+            rows = build_zipfian_topk_ids(256, 64, 4, alpha=1.40, seed=20261263, empty_expert_fraction=0.25)
+            return {"topk_ids": torch.tensor(rows, dtype=torch.int32, device=device)}
+
+        corners.append(("zipf_a1p40_hot_empty_e64", {"num_experts": 64, "block_size": 64}, _mk_count_sort_zipf, ("aten::nonzero", "aten::_bincount")))
     elif op_name == "linear_sigmoid_mul":
         def _mk_lin_sig_odd():
             torch.manual_seed(20261241)
@@ -812,6 +871,22 @@ def _corner_specs_for_operator(op_name: str, device: str):
                 "topk_ids": ti.to(torch.int32),
             }
         corners.append(("unrouted_experts_T9_E8_K2", {"num_experts": 8, "intermediate_size": 64, "top_k": 2}, _mk_fused_moe_unrouted, ("aten::index_select",)))
+
+        def _mk_fused_moe_zipf():
+            torch.manual_seed(20261264)
+            T, H, I, E, K = 64, 128, 64, 32, 4
+            rows = build_zipfian_topk_ids(T, E, K, alpha=1.30, seed=20261264, empty_expert_fraction=0.25)
+            ti = torch.tensor(rows, dtype=torch.int32, device=device)
+            tw = torch.softmax(torch.randn(T, K, dtype=torch.float32, device=device), dim=-1)
+            return {
+                "hidden_states": torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.2,
+                "w1": torch.randn(E, 2 * I, H, dtype=torch.bfloat16, device=device) * (H ** -0.5),
+                "w2": torch.randn(E, H, I, dtype=torch.bfloat16, device=device) * (I ** -0.5),
+                "topk_weights": tw,
+                "topk_ids": ti,
+            }
+
+        corners.append(("zipf_a1p30_hot_empty_e32", {"num_experts": 32, "intermediate_size": 64, "top_k": 4}, _mk_fused_moe_zipf, ("aten::index_select",)))
     elif op_name == "per_token_group_quant_fp8":
         def _mk_ptgq_zero_grp():
             torch.manual_seed(20261243)
@@ -882,6 +957,39 @@ def _corner_specs_for_operator(op_name: str, device: str):
                 "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
             }
         corners.append(("unrouted_experts_T5_E16_I128", {"num_experts": 16, "intermediate_size": 128, "top_k": 2}, _mk_fp8_fmoe_unrouted, ()))
+
+        def _mk_fp8_fmoe_zipf():
+            torch.manual_seed(20261265)
+            dt = torch.float8_e4m3fnuz
+            fmax = torch.finfo(dt).max
+            T, H, I, E, K = 32, 256, 128, 32, 4
+            h_bf = torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.03
+            hb = h_bf.float().view(T, H // 128, 128)
+            hs = hb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / fmax
+            hq = (hb / hs).clamp(-fmax, fmax).to(dt).view(T, H)
+            w1f = torch.randn(E, 2 * I, H, dtype=torch.float32, device=device)
+            w1b = w1f.view(E, (2 * I) // 128, 128, H // 128, 128)
+            w1s = w1b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
+            w1q = (w1b / w1s).clamp(-fmax, fmax).to(dt).view(E, 2 * I, H)
+            w2f = torch.randn(E, H, I, dtype=torch.float32, device=device)
+            w2b = w2f.view(E, H // 128, 128, I // 128, 128)
+            w2s = w2b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
+            w2q = (w2b / w2s).clamp(-fmax, fmax).to(dt).view(E, H, I)
+            rows = build_zipfian_topk_ids(T, E, K, alpha=1.30, seed=20261265, empty_expert_fraction=0.25)
+            ti = torch.tensor(rows, dtype=torch.int32, device=device)
+            tw = torch.softmax(torch.randn(T, K, device=device), dim=-1).to(torch.float32)
+            return {
+                "hidden_states": hq,
+                "w1": w1q,
+                "w2": w2q,
+                "topk_weights": tw,
+                "topk_ids": ti,
+                "a_scale": hs.squeeze(-1).to(torch.float32),
+                "fc1_scale": w1s.squeeze(2).squeeze(-1).to(torch.float32),
+                "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
+            }
+
+        corners.append(("zipf_a1p30_hot_empty_e32", {"num_experts": 32, "intermediate_size": 128, "top_k": 4}, _mk_fp8_fmoe_zipf, ()))
     elif op_name == "glm53_prefill_dense" and hasattr(torch, "float8_e4m3fn"):
         def _mk_glm53_unaligned():
             torch.manual_seed(20261250)
@@ -1149,6 +1257,9 @@ def parse_args(argv=None):
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
     ap.add_argument("--peak-gbps", type=float, default=960.0)
+    ap.add_argument("--check-graph-capture", action="store_true", help="Verify CUDA/HIP/MACA Graph Capture and mutated-input copy_ replay.")
+    ap.add_argument("--workload-profile", choices=["standard", "skew"], default="standard", help="Routing/seqlens distribution profile.")
+    ap.add_argument("--zipf-alpha", type=float, default=1.3, help="Zipfian skew exponent alpha in [1.1, 1.5].")
     return ap.parse_args(argv)
 
 
@@ -1205,7 +1316,52 @@ def main(argv=None):
             die(f"case {case} out of range 1..{len(sids)}", 2)
         return sids[case - 1]
 
-    def build_inputs(prob, case, seed):
+    def _apply_official_skew_override(prob, init_kw, inputs, seed, profile="standard", alpha=1.3):
+        if profile != "skew":
+            return inputs
+        op_name = os.path.basename(os.path.normpath(prob.get("problem_dir", "")))
+        if op_name in ("moe_align_block_size", "moe_count_and_sort", "fused_moe", "fp8_blockscale_fused_moe", "ds_fp8_block_scale_moe_h7168"):
+            tid = inputs.get("topk_ids")
+            if torch.is_tensor(tid) and tid.ndim == 2:
+                num_experts = int(init_kw.get("num_experts") or init_kw.get("E") or (inputs["w1"].shape[0] if torch.is_tensor(inputs.get("w1")) and inputs["w1"].ndim >= 1 else 256))
+                rows = build_zipfian_topk_ids(int(tid.shape[0]), num_experts, int(tid.shape[1]), alpha=float(alpha), seed=int(seed), empty_expert_fraction=0.25)
+                inputs["topk_ids"] = torch.tensor(rows, dtype=tid.dtype, device=tid.device)
+        elif op_name == "moe_topk_gating_softmax":
+            go = inputs.get("gating_output")
+            if torch.is_tensor(go) and go.ndim == 2:
+                top_k = int(init_kw.get("top_k") or 8)
+                lrows = build_zipfian_gating_logits(int(go.shape[0]), int(go.shape[1]), min(top_k, int(go.shape[1])), alpha=float(alpha), seed=int(seed), empty_expert_fraction=0.25)
+                inputs["gating_output"] = torch.tensor(lrows, dtype=go.dtype, device=go.device)
+        elif op_name in ("mla_decode_attention", "paged_attention_decode"):
+            sl = inputs.get("seq_lens")
+            if torch.is_tensor(sl) and sl.ndim == 1 and int(sl.numel()) >= 2:
+                budget = int(sl.sum().item())
+                if op_name == "mla_decode_attention" and torch.is_tensor(inputs.get("kv_cache")):
+                    budget = min(budget, int(inputs["kv_cache"].shape[0]))
+                if budget >= int(sl.numel()):
+                    lens = build_extreme_ragged_seqlens(int(sl.numel()), budget, seed=int(seed), include_empty=(op_name == "paged_attention_decode"), hot_share=0.75)
+                    inputs["seq_lens"] = torch.tensor(lens, dtype=sl.dtype, device=sl.device)
+        return inputs
+
+    def _run_official_graph_capture_gate(prob, mod, case, init_kw, inputs_a, inputs_b, allowed_alias=()):
+        fn = make_runner(mod, init_kw)
+        def _cmp(label, got_t, want_t):
+            return compare_tensors(f"case{case}.{label}", got_t, want_t, prob["atol"], prob["rtol"])
+        return check_graph_capture(
+            fn,
+            inputs_a,
+            compare_fn=_cmp,
+            mutate_inputs=inputs_b,
+            allowed_alias_indices=allowed_alias,
+            as_tuple_fn=as_tuple,
+            warmup=2,
+            replay_rounds=2,
+            require_cuda=True,
+        )
+
+    def build_inputs(prob, case, seed, workload_profile=None, zipf_alpha=None):
+        prof = workload_profile or args.workload_profile
+        alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
         sid = _sid_for_case(prob, case)
         spec = prob["shapes"][sid]
         init_kw = spec.get("init_kwargs") or {}
@@ -1214,10 +1370,12 @@ def main(argv=None):
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
             inputs_a = prob["make_inputs"](**inp_kw)
+            _apply_official_skew_override(prob, init_kw, inputs_a, seed, profile=prof, alpha=alpha)
             qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
             torch.manual_seed(seed + qb)
             torch.cuda.manual_seed_all(seed + qb)
             inputs_b = prob["make_inputs"](**inp_kw)
+            _apply_official_skew_override(prob, init_kw, inputs_b, seed + qb, profile=prof, alpha=alpha)
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exc(exc, "inputs")
             if is_oom:
@@ -1433,9 +1591,10 @@ def main(argv=None):
         if not args.ref_dir:
             die("--ref-dir is required for reference-multi", 2)
         os.makedirs(args.ref_dir, exist_ok=True)
+        psuf = f"_skew_a{float(args.zipf_alpha):.2f}".replace(".", "p") if args.workload_profile == "skew" else ""
         for case in cases:
             c_seed = args.seed + case
-            out_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{c_seed}.bin")
+            out_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{c_seed}{psuf}.bin")
             if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 continue
             _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, c_seed)
@@ -1532,6 +1691,12 @@ def main(argv=None):
         ref = torch.load(args.ref)
         mod = load_candidate_mod(args.source)
         errors = _check_one(prob, mod, args.case, args.seed, ref, args.oracle_out)
+        if args.check_graph_capture and not errors:
+            _, init_kw, ia, ib = build_inputs(prob, args.case, args.seed)
+            allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, args.case, init_kw, ia)
+            gc_ok, gc_err, _ = _run_official_graph_capture_gate(prob, mod, args.case, init_kw, ia, ib, allowed_alias=allowed_a)
+            if not gc_ok:
+                errors.append(gc_err)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
         if not c_ok:
             errors.append(c_err)
@@ -1546,12 +1711,20 @@ def main(argv=None):
         if args.oracle_dir:
             os.makedirs(args.oracle_dir, exist_ok=True)
         all_errors = []
+        psuf = f"_skew_a{float(args.zipf_alpha):.2f}".replace(".", "p") if args.workload_profile == "skew" else ""
         for case in cases:
             case_seed = args.seed + case
-            ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{case_seed}.bin")
+            ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{case_seed}{psuf}.bin")
             ref = torch.load(ref_path)
             op = os.path.join(args.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json") if args.oracle_dir else ""
-            all_errors.extend(_check_one(prob, mod, case, case_seed, ref, op))
+            c_errs = _check_one(prob, mod, case, case_seed, ref, op)
+            if args.check_graph_capture and not c_errs:
+                _, init_kw, ia, ib = build_inputs(prob, case, case_seed)
+                allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, case, init_kw, ia)
+                gc_ok, gc_err, _ = _run_official_graph_capture_gate(prob, mod, case, init_kw, ia, ib, allowed_alias=allowed_a)
+                if not gc_ok:
+                    c_errs.append(gc_err)
+            all_errors.extend(c_errs)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
         if not c_ok:
             all_errors.append(c_err)
@@ -1738,13 +1911,16 @@ def main(argv=None):
             replay_bytes[0] += entry_bytes
             return rep_inputs, want_rep, rep_chk
 
-        def get_case(case, seed):
-            key = (case, seed)
+        def get_case(case, seed, workload_profile=None, zipf_alpha=None):
+            prof = workload_profile or args.workload_profile
+            alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
+            psuf = f"_skew_a{alpha:.2f}".replace(".", "p") if prof == "skew" else ""
+            key = (case, seed, prof, round(alpha, 2)) if prof != "standard" else (case, seed)
             if key in data_cache:
                 data_cache.move_to_end(key)
                 case_io, _ = data_cache[key]
             else:
-                case_io = build_inputs(prob, case, seed)
+                case_io = build_inputs(prob, case, seed, workload_profile=prof, zipf_alpha=alpha)
                 entry_b = _tensors_nbytes(case_io[2]) + _tensors_nbytes(case_io[3])
                 evicted = False
                 while len(data_cache) >= 1 and (data_bytes[0] + entry_b > max_data_bytes):
@@ -1756,7 +1932,7 @@ def main(argv=None):
                 data_cache[key] = (case_io, entry_b)
                 data_bytes[0] += entry_b
             if key not in ref_cache:
-                ref_path = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}.pt")
+                ref_path = os.path.join(ref_disk_dir, f"ref_case_{case}_seed_{seed}{psuf}.pt")
                 if os.path.exists(ref_path):
                     try:
                         ref_cache[key] = torch.load(ref_path)
@@ -1881,9 +2057,12 @@ def main(argv=None):
                     corner_cache[src_sha] = run_corner_checks(prob, mod, DEVICE)
                 c_ok, c_err = corner_cache[src_sha]
 
-                case_io, ref = get_case(case, seed)
+                prof = req.get("workload_profile") or args.workload_profile
+                alpha = float(req.get("zipf_alpha") or args.zipf_alpha)
+                want_gc = bool(req.get("check_graph_capture") or args.check_graph_capture)
+                case_io, ref = get_case(case, seed, workload_profile=prof, zipf_alpha=alpha)
                 (_, init_kw, ia, ib) = case_io
-                cached_ver = res_cache.get_verified(src_sha, case, seed)
+                cached_ver = res_cache.get_verified(src_sha, case, seed) if (prof == "standard" and not want_gc) else None
                 if cached_ver is not None:
                     # Fast timing path for already-preflighted (src_sha, case, seed): skips redundant A/B check
                     # and 16K-float JSON disk rewrite while preserving live stat-checked native_signature,
@@ -2003,8 +2182,27 @@ def main(argv=None):
                             "oracle_out_path": oracle_path,
                             **meta,
                         }
+                    if bool(req.get("check_graph_capture") or args.check_graph_capture):
+                        gc_ok, gc_err, gc_meta = _run_official_graph_capture_gate(
+                            prob, mod, case, init_kw, ia, ib, allowed_alias=allowed_a
+                        )
+                        if not gc_ok:
+                            return {
+                                "source_sha256": src_sha,
+                                "correct": False,
+                                "compile_ok": True,
+                                "corner_checks_passed": True,
+                                "graph_capture_passed": False,
+                                "graph_capture": gc_meta,
+                                "check_stderr": str(gc_err)[:4000],
+                                "error_stage": "graph_capture",
+                                "cache_dir": cache_dir,
+                                "oracle_out_path": oracle_path,
+                                **meta,
+                            }
                     saved_sa, saved_sb = sa, sb
-                    res_cache.put_verified(src_sha, case, seed, oracle_path, saved_sa, saved_sb, meta)
+                    if prof == "standard" and not want_gc:
+                        res_cache.put_verified(src_sha, case, seed, oracle_path, saved_sa, saved_sb, meta)
 
                 need = max(flush_bytes // 4, 1)
                 if flush_buf[0] is None or flush_buf[1] != need:

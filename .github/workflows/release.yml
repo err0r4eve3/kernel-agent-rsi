@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
 jobs:
   build:
     name: Build ${{ matrix.target }}
@@ -23,19 +27,19 @@ jobs:
       matrix:
         include:
           - target: linux-amd64
-            runs_on: ubuntu-latest
+            runs_on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
             goos: linux
             goarch: amd64
             rust_target: x86_64-unknown-linux-musl
             use_musl: true
           - target: linux-arm64
-            runs_on: ubuntu-24.04-arm
+            runs_on: ${{ vars.KARSI_RUNNER_LINUX_ARM64 || 'ubuntu-24.04-arm' }}
             goos: linux
             goarch: arm64
             rust_target: aarch64-unknown-linux-musl
             use_musl: true
           - target: darwin-arm64
-            runs_on: macos-latest
+            runs_on: ${{ vars.KARSI_RUNNER_MACOS || 'macos-latest' }}
             goos: darwin
             goarch: arm64
             rust_target: aarch64-apple-darwin
@@ -54,22 +58,75 @@ jobs:
             echo "version=${{ github.event.inputs.version || 'dev-manual' }}" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Exact target-keyed binary cache (inspired by T3 Code's release-desktop.yml):
+      # when Cargo.toml, Cargo.lock, and crates/** are unchanged, skip apt, rustup, and cargo build.
+      - name: Restore karsi-verify binary cache
+        id: verify_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: target/${{ matrix.rust_target }}/release/karsi-verify
+          key: karsi-verify-rel-v1-${{ matrix.rust_target }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+
+      # Overlap musl-tools installation with rustup and setup-go on Linux cache misses.
+      - name: Start installing musl-tools (background)
+        if: matrix.use_musl && steps.verify_bin_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          (
+            set +e
+            update() {
+              sudo apt-get update -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; }; } &&
+              sudo apt-get install -y musl-tools
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
+
+      - name: Setup Rust (cache miss only)
+        id: rust
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo release deps (cache miss only)
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/${{ matrix.rust_target }}/release/deps
+            target/${{ matrix.rust_target }}/release/build
+            target/${{ matrix.rust_target }}/release/.fingerprint
+          key: cargo-rel-v1-${{ matrix.rust_target }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-rel-v1-${{ matrix.rust_target }}-${{ steps.rust.outputs.cachekey }}-
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
 
-      - name: Install musl-tools (Linux static Rust build)
-        if: matrix.use_musl
+      - name: Finish installing musl-tools
+        if: matrix.use_musl && steps.verify_bin_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       - name: Build static Rust verifier (karsi-verify)
-        run: cargo build --release --target "${{ matrix.rust_target }}" --bin karsi-verify
+        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release --target "${{ matrix.rust_target }}" --bin karsi-verify
+
+      - name: Ensure karsi-verify is executable
+        run: chmod +x "target/${{ matrix.rust_target }}/release/karsi-verify"
 
       - name: Build zero-CGO Go control-plane binary
         env:
@@ -109,7 +166,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     steps:
       - uses: actions/download-artifact@v4
         with:

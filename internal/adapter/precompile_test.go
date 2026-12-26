@@ -6,13 +6,33 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
+var precompileCLI = sync.OnceValues(func() (string, error) {
+	if envBin := os.Getenv("KARSI_TEST_CLI_BIN"); envBin != "" {
+		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+			return envBin, nil
+		}
+	}
+	dir, err := os.MkdirTemp("", "karsi-adapter-cli-*")
+	if err != nil {
+		return "", err
+	}
+	cli := filepath.Join(dir, "karsi")
+	cmd := exec.Command("go", "build", "-o", cli, "../../cmd/kernel-agent-rsi")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build: %w\n%s", err, out)
+	}
+	return cli, nil
+})
+
 func TestPrecompileFillsTheCacheOfLaterRuns(t *testing.T) {
-	cli := filepath.Join(t.TempDir(), "karsi")
-	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/kernel-agent-rsi").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	cli, err := precompileCLI()
+	if err != nil {
+		t.Fatal(err)
 	}
 	if (&Runner{BridgeCmd: []string{cli, "adapter-synthetic"}}).CanPrecompile() || (*Runner)(nil).CanPrecompile() {
 		t.Fatal("an adapter without a compile step claims to have one")

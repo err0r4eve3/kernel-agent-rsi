@@ -50,14 +50,11 @@ func newCampaignFixture(t *testing.T) *campaignFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &campaignFixture{t: t, dir: dir, bin: filepath.Join(dir, "karsi"), root: filepath.Join(dir, "campaigns")}
+	f := &campaignFixture{t: t, dir: dir, bin: testCLIBin(t), root: filepath.Join(dir, "campaigns")}
 	t.Cleanup(func() {
 		_ = exec.Command(f.bin, "campaign", "finish", "--root", f.root, "--abandon").Run()
 		_ = os.RemoveAll(dir)
 	})
-	if out, err := exec.Command("go", "build", "-o", f.bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
 	// The CLI runs outside the repository, where it cannot find the verifier by itself.
 	if os.Getenv("KARSI_VERIFY_BIN") == "" {
 		if f.verify, err = filepath.Abs("../../target/release/karsi-verify"); err != nil {

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -17,15 +19,40 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+var (
+	mcpCLIOnce sync.Once
+	mcpCLIPath string
+	mcpCLIErr  error
+)
+
 func buildCLIBin(t *testing.T, root string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "kernel-agent-rsi")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
-	cmd.Dir = root
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build CLI failed: %v\n%s", err, string(out))
+	mcpCLIOnce.Do(func() {
+		if envBin := os.Getenv("KARSI_TEST_CLI_BIN"); envBin != "" {
+			if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+				mcpCLIPath = envBin
+				return
+			}
+		}
+		dir, err := os.MkdirTemp("", "karsi-mcp-cli-*")
+		if err != nil {
+			mcpCLIErr = err
+			return
+		}
+		bin := filepath.Join(dir, "kernel-agent-rsi")
+		cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			mcpCLIErr = fmt.Errorf("build CLI failed: %w\n%s", err, string(out))
+			return
+		}
+		mcpCLIPath = bin
+	})
+	if mcpCLIErr != nil {
+		t.Fatal(mcpCLIErr)
 	}
-	return bin
+	return mcpCLIPath
 }
 
 func repoRoot(t *testing.T) string {

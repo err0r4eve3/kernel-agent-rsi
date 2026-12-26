@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
@@ -10,6 +11,11 @@ import (
 
 // searchCLI links the CLI once for the whole package. TestMain removes its directory.
 var searchCLI = sync.OnceValues(func() (string, error) {
+	if envBin := os.Getenv("KARSI_TEST_CLI_BIN"); envBin != "" {
+		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+			return envBin, nil
+		}
+	}
 	dir, err := filepath.Abs("../..")
 	if err != nil {
 		return "", err
@@ -17,6 +23,7 @@ var searchCLI = sync.OnceValues(func() (string, error) {
 	bin := filepath.Join(searchTestDir, "kernel-agent-rsi")
 	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kernel-agent-rsi")
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build CLI: %w\n%s", err, out)
 	}

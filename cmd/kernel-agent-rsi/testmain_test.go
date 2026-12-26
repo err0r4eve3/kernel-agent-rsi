@@ -1,12 +1,51 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
+
+var cmdTestDir string
+
+// sharedCLIBin prepares the CLI binary once per package test run in cmdTestDir
+// (outside the repo tree, so os.Executable-based discovery matches production installs).
+var sharedCLIBin = sync.OnceValues(func() (string, error) {
+	dst := filepath.Join(cmdTestDir, "karsi")
+	if envBin := os.Getenv("KARSI_TEST_CLI_BIN"); envBin != "" {
+		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+			data, err := os.ReadFile(envBin)
+			if err != nil {
+				return "", fmt.Errorf("read KARSI_TEST_CLI_BIN: %w", err)
+			}
+			if err := os.WriteFile(dst, data, 0o755); err != nil {
+				return "", fmt.Errorf("copy KARSI_TEST_CLI_BIN: %w", err)
+			}
+			return dst, nil
+		}
+	}
+	cmd := exec.Command("go", "build", "-o", dst, ".")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build CLI: %w\n%s", err, out)
+	}
+	return dst, nil
+})
+
+func testCLIBin(t *testing.T) string {
+	t.Helper()
+	bin, err := sharedCLIBin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
 
 // TestMain keeps the tests away from the GPU lock files of real campaigns.
 func TestMain(m *testing.M) {
@@ -14,6 +53,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	cmdTestDir = dir
 	_ = os.Setenv("KARSI_GPU_LOCK_DIR", dir)
 	code := m.Run()
 	_ = os.RemoveAll(dir)

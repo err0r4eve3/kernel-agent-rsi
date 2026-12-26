@@ -120,11 +120,15 @@ func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
 				if err := os.MkdirAll(filepath.Dir(repoGoBin), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				buildCmd := exec.Command("go", "build", "-o", repoGoBin, ".")
-				buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-				if out, berr := buildCmd.CombinedOutput(); berr != nil {
-					t.Fatalf("go build for installer test failed: %v\n%s", berr, out)
+				srcBin := testCLIBin(t)
+				data, rerr := os.ReadFile(srcBin)
+				if rerr != nil {
+					t.Fatalf("read shared CLI for installer test failed: %v", rerr)
 				}
+				if werr := os.WriteFile(repoGoBin, data, 0o755); werr != nil {
+					t.Fatalf("copy CLI for installer test failed: %v", werr)
+				}
+				t.Cleanup(func() { _ = os.Remove(repoGoBin) })
 			}
 			if _, err := os.Stat("/usr/local/cuda/bin/ncu"); os.IsNotExist(err) {
 				if _, err2 := os.Stat("/opt/maca/tools/mcProfiler/mcProfiler"); os.IsNotExist(err2) {

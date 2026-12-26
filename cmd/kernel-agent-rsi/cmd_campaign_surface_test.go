@@ -301,6 +301,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	codexLog := filepath.Join(isoSess, "002.log")
 	_ = os.WriteFile(codexLog,
 		[]byte(`{"type":"turn.completed","usage":{"input_tokens":120000,"cached_input_tokens":112000,"output_tokens":500}}`+"\n"), 0o644)
+	// Simulate coarse Linux ext4 mtime ticks where consecutive writes share the exact same timestamp.
+	fixedTime := time.Unix(1700000000, 0)
+	_ = os.Chtimes(filepath.Join(isoSess, "001.log"), fixedTime, fixedTime)
+	_ = os.Chtimes(codexLog, fixedTime, fixedTime)
 	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); !ok || !strings.Contains(why, "120000") {
 		t.Fatalf("expected Codex turn.completed (120k replay) to trigger unified rollover, got ok=%v why=%q", ok, why)
 	}

@@ -266,7 +266,7 @@ func latestWorkerSessionLog(campaignDir string, workerID int) string {
 	if workerID > 0 {
 		wantPrefix = fmt.Sprintf("w%d-", workerID)
 	}
-	var latestLog string
+	var latestLog, latestName string
 	var latestMod time.Time
 	for _, e := range entries {
 		name := e.Name()
@@ -279,8 +279,9 @@ func latestWorkerSessionLog(campaignDir string, workerID int) string {
 		if wantPrefix == "" && strings.HasPrefix(name, "w") && strings.Contains(name, "-") {
 			continue
 		}
-		if info, ierr := e.Info(); ierr == nil && (latestLog == "" || info.ModTime().After(latestMod)) {
+		if info, ierr := e.Info(); ierr == nil && (latestLog == "" || info.ModTime().After(latestMod) || (info.ModTime().Equal(latestMod) && name > latestName)) {
 			latestMod = info.ModTime()
+			latestName = name
 			latestLog = filepath.Join(sessDir, name)
 		}
 	}

@@ -1,0 +1,35 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.dsa.64lane-sparse-attention",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q1_draft",
+  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "SYNC_OR_SCALAR_STALL", "VARLEN_TAIL_IMBALANCE"],
+  "cost_veto": "Never keep 0xffffffffu 32-lane masks or offset=16-only shuffles on Wave64; branchless clamp loads index 0 safely only when mask sets logit to -inf.",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "triton", "cuda"],
+    "operators": ["dsa_sparse_attention", "dsa_topk_indexer_fp8", "sparse_attention", "dsa"],
+    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
+    "regimes": ["decode", "prefill", "sparse"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek Sparse Attention (DSA) or 64-head Lightning Indexer with top-k gather and -1 sentinel padding on MACA C600 Wave64",
+    "when_broad": "Sparse top-k index gather attention and 64-lane ballot/shuffle reductions on Wave64 GPUs"
+  },
+  "index_summary": "C600 Wave64 DSA 64-lane sparse attention: clamp -1 sentinel indices to 0 for branchless vectorized async128 gathers and apply -inf score mask, use uint64_t ballot masks and offset=32->1 butterfly shuffles across all 64 lanes, and unpack FP8 indexer keys to BF16 for exact 16x16x16bf16 MMA.",
+  "payload": {
+    "failure_category": "warp64_silent_corruption_and_guarded_load_serialization",
+    "symptom_or_when_to_use": "DSA outputs corrupt lanes 32-63 after CUDA porting, guarded loads on idx >= 0 serialize gather pipelines, or unverified direct FP8 MMA in the Lightning Indexer fails compilation/accuracy.",
+    "mechanism": "On 64-lane wavefronts, 32-bit 0xffffffffu masks silently drop the upper 32 lanes and shfl offset=16 omits the final cross-half fold. Branchless clamping (safe_idx = idx < 0 ? 0 : idx) converts predicated divergent loads into uniform vectorized async128 loads while masking logits with -inf preserves exact softmax weights.",
+    "procedure_or_alternative": "Use uint64_t full_mask = 0xFFFFFFFFFFFFFFFFULL (or __activemask()) and loop offset from warpSize >> 1 (32) down to 1. In Triton keep BLOCK_D >= 64 (avoid KP32 short-row reductions) and num_warps=4..8. For Lightning Indexer FP8 pages, unpack E4M3 to BF16 before tl.dot or __builtin_mxc_mma_16x16x16bf16 (avoid KP34 unverified direct FP8 MMA). Verify via mxcc --dlink-asm wait distance and 0-spill report.",
+    "memory_and_do_no_harm_contract": "Always test both contiguous and random sparse index layouts plus all-(-1) empty rows (return 0.0, LSE=-inf). Enforce KP11, KP12, KP32, and KP34 at T0."
+  },
+  "provenance": {
+    "source_ref": "kb/zoo-sparse-attention-dsa.md"
+  }
+}

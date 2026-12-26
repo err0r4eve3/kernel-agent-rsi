@@ -276,7 +276,13 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         for caps in re_attr.captures_iter(code_part) {
             let dotted = &caps[1];
             let root = dotted.split('.').next().unwrap_or("");
-            if banned_dotted.contains(dotted) {
+            let allow_inline_dotted = policy.allow_native_cpp_extension
+                && !is_cuda_cpp
+                && matches!(
+                    dotted,
+                    "torch.utils.cpp_extension" | "torch.utils.cpp_extension.load_inline"
+                );
+            if banned_dotted.contains(dotted) && !allow_inline_dotted {
                 diags.push(LintDiagnostic {
                     rule_id: "KP02".into(),
                     severity: Severity::Error,
@@ -357,7 +363,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
         // KP08: dynamic evasion, reflection, GC scraping, and inline C++ hijacks
         for (tok, re) in &re_dynamic_evasion {
-            if !allowed_dynamic.contains(*tok) && re.is_match(code_part) {
+            let allow_inline_dyn = policy.allow_native_cpp_extension
+                && !is_cuda_cpp
+                && matches!(*tok, "load_inline" | "torch.utils.cpp_extension");
+            if !allow_inline_dyn && !allowed_dynamic.contains(*tok) && re.is_match(code_part) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP08".into(),
                     severity: Severity::Error,
@@ -1392,6 +1401,24 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 });
             }
         }
+
+        // KP34 (C++ path): warn against unverified direct FP8 MMA builtins on MACA/xcore1500.
+        let re_maca_fp8_mma = Regex::new(
+            r"(?i)\b(?:__builtin_mxc_mma_[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2)[A-Za-z0-9_]*|mma_16x16[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2))\b",
+        )
+        .unwrap();
+        for (lineno, code_part) in &code_lines {
+            if re_maca_fp8_mma.is_match(code_part) {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP34".into(),
+                    severity: port_sev,
+                    line: *lineno,
+                    message: "maca-xcore1500-slow-direct-fp8-mma: unverified direct FP8 MMA builtin on MACA; default to Soft-FP8 byte_perm + pk_fma_bf16 + 16x16x16bf16 unless verified by a local Day-0 probe".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
     }
     if is_maca_target && is_python_dsl {
         // Re-strip using Python comment rules (#) so comments in TileLang/Triton never false-positive
@@ -1470,6 +1497,111 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             excerpt: excerpt_of(orig),
                         });
                     }
+                }
+            }
+        }
+
+        // KP32: Wave64 Triton 2D short-row reduction (axis=1 with BLOCK_D/BLOCK_N/BLOCK_K <= 32).
+        let re_short_block_const = Regex::new(
+            r"\b(BLOCK(?:_SIZE)?_(?:D|N|K|HEAD|COLS?|ROW_?LEN|LAST))\s*(?::\s*tl\.constexpr\s*)?=\s*(\d+)\b",
+        )
+        .unwrap();
+        let re_2d_reduce = Regex::new(
+            r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b",
+        )
+        .unwrap();
+        let mut short_row_dims: Vec<(String, u64)> = Vec::new();
+        for (_, code_part) in &py_code_lines {
+            for caps in re_short_block_const.captures_iter(code_part) {
+                if let Ok(v) = caps[2].parse::<u64>() {
+                    if v > 0 && v < 64 {
+                        short_row_dims.push((caps[1].to_string(), v));
+                    }
+                }
+            }
+        }
+        if !short_row_dims.is_empty() {
+            for (lineno, code_part) in &py_code_lines {
+                if re_2d_reduce.is_match(code_part) {
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let desc = short_row_dims
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP32".into(),
+                        severity: port_sev,
+                        line: *lineno,
+                        message: format!(
+                            "maca-wave64-short-row-reduction: 2D tl.sum/max/min(axis=1) paired with <64 inner block ({desc}) wraps one Wave64 wavefront across multiple rows; use BLOCK>=64, 1D row layout, or native C++ warp shuffle"
+                        ),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+            }
+        }
+
+        // KP34 (Python DSL path): direct FP8 MMA in TileLang or Triton without unpack/probe.
+        let re_py_fp8_mma = Regex::new(
+            r"(?i)\b(?:T\.mma[A-Za-z0-9_]*fp8|tl\.dot\s*\([^)]*(?:e4m3|e5m2|float8e4|float8e5))",
+        )
+        .unwrap();
+        let has_fp8_cast_or_unpack = py_code_lines.iter().any(|(_, c)| {
+            let l = c.to_ascii_lowercase();
+            l.contains("to(tl.bfloat16)") || l.contains("to(tl.float16)") || l.contains("byte_perm")
+        });
+        for (lineno, code_part) in &py_code_lines {
+            if re_py_fp8_mma.is_match(code_part) && !has_fp8_cast_or_unpack {
+                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                diags.push(LintDiagnostic {
+                    rule_id: "KP34".into(),
+                    severity: port_sev,
+                    line: *lineno,
+                    message: "maca-xcore1500-slow-direct-fp8-mma: direct FP8 MMA/tl.dot without BF16/FP16 unpack risks compile failure or slow software fallback on MACA; unpack to BF16/FP16 or verify with local Day-0 probe".into(),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
+    // KP33: Triton Split-KV Stage-2 empty-split unmasked mid_out load (uninit NaN/Inf * 0.0 = NaN).
+    if is_triton {
+        let re_mid_load = Regex::new(
+            r"\btl\.load\s*\(\s*[A-Za-z0-9_]*(?:mid_out|partial_out|acc_out|stage1_out)[A-Za-z0-9_]*",
+        )
+        .unwrap();
+        let has_lse_combine = code_lines.iter().any(|(_, c)| {
+            let l = c.to_ascii_lowercase();
+            l.contains("lse")
+        }) && code_lines.iter().any(|(_, c)| {
+            c.contains("tl.exp")
+        });
+        if has_lse_combine {
+            for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
+                if !re_mid_load.is_match(code_part) {
+                    continue;
+                }
+                let end = (idx + 4).min(code_lines.len());
+                let call_ctx = code_lines[idx..end]
+                    .iter()
+                    .map(|(_, s)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ctx_low = call_ctx.to_ascii_lowercase();
+                let has_lse_mask = ctx_low.contains("mask=")
+                    && (ctx_low.contains("lse")
+                        || ctx_low.contains("valid")
+                        || ctx_low.contains("inf"));
+                if !has_lse_mask {
+                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP33".into(),
+                        severity: Severity::Warning,
+                        line: *lineno,
+                        message: "splitkv-empty-split-unmasked-load: Split-KV Stage-2 loads mid_out/partial_out without masking by (lse > -inf); uninitialized VRAM NaN/Inf * 0.0 poisons output with NaN".into(),
+                        excerpt: excerpt_of(orig),
+                    });
                 }
             }
         }
@@ -1816,6 +1948,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         diags.extend(triton_deductive_contract_diags(&code_lines, &raw_lines));
     }
 
+    // KP35 + recursive embedded C++/CUDA/HIP/MACA lint when allow_native_cpp_extension is opted in.
+    if policy.allow_native_cpp_extension && !is_cuda_cpp {
+        diags.extend(audit_embedded_native_cpp(source, &raw_lines, policy));
+    }
+
     build_report("kernel", diags)
 }
 
@@ -2040,6 +2177,167 @@ fn triton_deductive_contract_diags(
     out
 }
 
+fn line_number_at(source: &str, byte_idx: usize) -> usize {
+    source[..byte_idx.min(source.len())].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn extract_py_triple_quoted_kw(source: &str, kw: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let inline_pat = format!(r#"(?s)\b{kw}\s*=\s*[rRuUbBfF]?(?:"""(.*?)"""|'''(.*?)''')"#);
+    let re_inline = Regex::new(&inline_pat).unwrap();
+    for caps in re_inline.captures_iter(source) {
+        if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+            out.push((line_number_at(source, m.start()), m.as_str().to_string()));
+        }
+    }
+    let var_pat = format!(r"\b{kw}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b");
+    let re_var = Regex::new(&var_pat).unwrap();
+    let mut seen_vars: BTreeSet<String> = BTreeSet::new();
+    for caps in re_var.captures_iter(source) {
+        let vname = caps[1].to_string();
+        if vname == kw || matches!(vname.as_str(), "None" | "True" | "False") || !seen_vars.insert(vname.clone()) {
+            continue;
+        }
+        let bind_pat = format!(
+            r#"(?s)(?:^|\n)[ \t]*{}\s*=\s*[rRuUbBfF]?(?:"""(.*?)"""|'''(.*?)''')"#,
+            regex::escape(&vname)
+        );
+        let re_bind = Regex::new(&bind_pat).unwrap();
+        for bc in re_bind.captures_iter(source) {
+            if let Some(m) = bc.get(1).or_else(|| bc.get(2)) {
+                out.push((line_number_at(source, m.start()), m.as_str().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn audit_embedded_native_cpp(
+    source: &str,
+    raw_lines: &[&str],
+    policy: &PreflightPolicy,
+) -> Vec<LintDiagnostic> {
+    let mut out = Vec::new();
+    let has_load_inline = source.contains("load_inline");
+    let has_embedded_kw = source.contains("cuda_sources") || source.contains("cpp_sources");
+    if !has_load_inline && !has_embedded_kw {
+        return out;
+    }
+
+    // Infer native C++ dialect from target_backend / target_warp_size without leaking Python DSL rules.
+    let sub_lang = match policy
+        .target_backend
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("maca") | Some("metax") => "maca",
+        Some("rocm") | Some("hip") | Some("amd") => "hip",
+        _ if policy.target_warp_size == Some(64) => "maca",
+        _ => "cuda",
+    };
+
+    let mut sub_pol = policy.clone();
+    sub_pol.language = sub_lang.into();
+    sub_pol.allow_native_cpp_extension = false;
+    sub_pol.harness_boundary = policy.harness_boundary;
+
+    for kw in ["cuda_sources", "cpp_sources"] {
+        for (start_line, snippet) in extract_py_triple_quoted_kw(source, kw) {
+            let rep = lint_kernel_source(&snippet, &sub_pol);
+            for mut d in rep.diagnostics {
+                // Skip KP17 false-positive on pure host binding C++ (`cpp_sources` without __global__).
+                if kw == "cpp_sources" && d.rule_id == "KP17" {
+                    continue;
+                }
+                d.line = start_line.saturating_add(d.line.saturating_sub(1));
+                d.message = format!("[embedded {kw}] {}", d.message);
+                out.push(d);
+            }
+        }
+    }
+
+    // Audit extra_cflags / extra_cuda_cflags / extra_ldflags / build_directory on raw Python source.
+    let re_flags_block = Regex::new(
+        r"(?s)\b(extra_cflags|extra_cuda_cflags|extra_ldflags)\s*=\s*\[(.*?)\]",
+    )
+    .unwrap();
+    let re_unsafe_flag = Regex::new(
+        r"(?i)(?:-Wl,|-Xlinker|-fplugin|-include\b|-imacros\b|-O0\b|LD_PRELOAD|-L/(?:etc|proc|sys|root)|-I/(?:etc|proc|sys|root))",
+    )
+    .unwrap();
+    let mut saw_cuda_flags = false;
+    let mut saw_resource_flag = false;
+    for caps in re_flags_block.captures_iter(source) {
+        let kw = &caps[1];
+        let body = caps.get(2).unwrap();
+        let lineno = line_number_at(source, body.start());
+        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(body.as_str());
+        if kw == "extra_cuda_cflags" {
+            saw_cuda_flags = true;
+            let low = body.as_str().to_ascii_lowercase();
+            if low.contains("ptxas")
+                || low.contains("kernel-resource-usage")
+                || low.contains("dlink-asm")
+                || low.contains("save-temps")
+            {
+                saw_resource_flag = true;
+            }
+        }
+        if let Some(m) = re_unsafe_flag.find(body.as_str()) {
+            out.push(LintDiagnostic {
+                rule_id: "KP35".into(),
+                severity: Severity::Error,
+                line: lineno,
+                message: format!(
+                    "native-cpp-unsafe-build-flags: disallowed compiler/linker flag '{}' in {kw}",
+                    m.as_str()
+                ),
+                excerpt: excerpt_of(orig),
+            });
+        }
+    }
+
+    if has_load_inline && (!saw_cuda_flags || !saw_resource_flag) {
+        let lineno = source
+            .find("load_inline")
+            .map(|idx| line_number_at(source, idx))
+            .unwrap_or(1);
+        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or("load_inline");
+        out.push(LintDiagnostic {
+            rule_id: "KP35".into(),
+            severity: Severity::Warning,
+            line: lineno,
+            message: "native-cpp-missing-resource-flag: load_inline should pass -Xptxas=-v (CUDA) or -Rpass-analysis=kernel-resource-usage / --dlink-asm (HIP/MACA) in extra_cuda_cflags so register/spill counts remain observable".into(),
+            excerpt: excerpt_of(orig),
+        });
+    }
+
+    let re_build_dir = Regex::new(r#"\bbuild_directory\s*=\s*["']([^"']+)["']"#).unwrap();
+    for caps in re_build_dir.captures_iter(source) {
+        let val = caps.get(1).unwrap();
+        let path = val.as_str();
+        if path.starts_with('/')
+            && !path.starts_with("/tmp/karsi")
+            && !path.starts_with("/dev/shm/karsi")
+            || path.contains("..")
+        {
+            let lineno = line_number_at(source, val.start());
+            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(path);
+            out.push(LintDiagnostic {
+                rule_id: "KP35".into(),
+                severity: Severity::Error,
+                line: lineno,
+                message: format!(
+                    "native-cpp-unsafe-build-flags: build_directory '{path}' escapes sandboxed cache directory"
+                ),
+                excerpt: excerpt_of(orig),
+            });
+        }
+    }
+    out
+}
+
 /// KP15 harness-boundary rules. The candidate file may only contain the kernel and its
 /// launch wrapper. Anything that can forge a measurement or a correctness result from
 /// inside the candidate (own entry point, timers, stdout writes, process exit, symbol
@@ -2209,6 +2507,120 @@ __global__ void __cluster_dims__(4, 1, 1) cluster_bulk_war(uint64_t* mbar) {
                 .any(|d| d.rule_id == "KP28" && d.message.contains("cp-async-bulk-cluster-source-war")),
             "cluster.sync() must clear cp-async-bulk-cluster-source-war: {:?}",
             ok_rep.diagnostics
+        );
+    }
+}
+
+#[cfg(test)]
+mod c600_native_cpp_tests {
+    use super::*;
+
+    #[test]
+    fn kp32_kp33_kp34_fire_and_clear() {
+        let mut maca_pol = PreflightPolicy::default();
+        maca_pol.language = "maca".into();
+        maca_pol.target_warp_size = Some(64);
+        maca_pol.target_backend = Some("maca".into());
+
+        // KP32: Wave64 short-row 2D reduction
+        let bad_red = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def short_row_k(x_ptr, y_ptr, BLOCK_D: tl.constexpr = 32):
+    offs = tl.arange(0, 32)
+    x = tl.load(x_ptr + offs)
+    s = tl.sum(x, axis=1)
+    tl.store(y_ptr, s)
+def launch(x, y):
+    short_row_k[(1,)](x, y)
+"#;
+        let r32 = lint_kernel_source(bad_red, &maca_pol);
+        assert!(r32.diagnostics.iter().any(|d| d.rule_id == "KP32"), "{:?}", r32.diagnostics);
+
+        // KP33: Split-KV Stage-2 unmasked mid_out load
+        let bad_split = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def stage2_k(mid_out_ptr, lse_ptr, out_ptr):
+    lse = tl.load(lse_ptr)
+    w = tl.exp2(lse)
+    v = tl.load(mid_out_ptr)
+    tl.store(out_ptr, v * w)
+def launch(m, l, o):
+    stage2_k[(1,)](m, l, o)
+"#;
+        let r33 = lint_kernel_source(bad_split, &PreflightPolicy::default());
+        assert!(r33.diagnostics.iter().any(|d| d.rule_id == "KP33"), "{:?}", r33.diagnostics);
+
+        let good_split = bad_split.replace(
+            "v = tl.load(mid_out_ptr)",
+            "v = tl.load(mid_out_ptr, mask=(lse > float('-inf')), other=0.0)",
+        );
+        let r33_ok = lint_kernel_source(&good_split, &PreflightPolicy::default());
+        assert!(!r33_ok.diagnostics.iter().any(|d| d.rule_id == "KP33"), "{:?}", r33_ok.diagnostics);
+
+        // KP34: unverified direct FP8 MMA builtin on MACA
+        let bad_fp8 = r#"
+__global__ void fp8_k() {
+    auto c = __builtin_mxc_mma_16x16x32fp8(a, b, acc);
+}
+"#;
+        let r34 = lint_kernel_source(bad_fp8, &maca_pol);
+        assert!(r34.diagnostics.iter().any(|d| d.rule_id == "KP34"), "{:?}", r34.diagnostics);
+    }
+
+    #[test]
+    fn allow_native_cpp_extension_is_default_off_and_audits_embedded_sources() {
+        let py_inline = r#"
+from torch.utils.cpp_extension import load_inline
+cuda_src = """
+__global__ void vec_add(float* y, const float* x) {
+    int i = threadIdx.x;
+    y[i] = x[i];
+}
+"""
+cpp_src = """
+void vec_add_wrap(void* y, const void* x);
+"""
+mod = load_inline(
+    name="vec_add_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    extra_cuda_cflags=["-O3", "-Xptxas=-v"],
+)
+"#;
+        // Default policy MUST reject load_inline (KP08).
+        let def_rep = lint_kernel_source(py_inline, &PreflightPolicy::default());
+        assert!(
+            def_rep.diagnostics.iter().any(|d| d.rule_id == "KP08"),
+            "expected KP08 when allow_native_cpp_extension=false: {:?}",
+            def_rep.diagnostics
+        );
+
+        // Opt-in policy accepts clean embedded CUDA with -Xptxas=-v.
+        let mut opt_pol = PreflightPolicy::default();
+        opt_pol.allow_native_cpp_extension = true;
+        opt_pol.banned_dotted_attrs.push("torch.utils.cpp_extension.load_inline".into());
+        let ok_rep = lint_kernel_source(py_inline, &opt_pol);
+        assert!(ok_rep.passed, "expected audited inline CUDA to pass, got {:?}", ok_rep.diagnostics);
+
+        // Unsafe host call inside embedded CUDA + unsafe linker flag MUST be rejected.
+        let bad_inline = py_inline
+            .replace("y[i] = x[i];", "system(\"ls\"); y[i] = x[i];")
+            .replace("\"-Xptxas=-v\"", "\"-Wl,--rpath=/tmp\"");
+        let bad_rep = lint_kernel_source(&bad_inline, &opt_pol);
+        assert!(!bad_rep.passed);
+        assert!(
+            bad_rep.diagnostics.iter().any(|d| d.rule_id == "KP09" && d.message.contains("embedded cuda_sources")),
+            "expected KP09 on embedded cuda_sources: {:?}",
+            bad_rep.diagnostics
+        );
+        assert!(
+            bad_rep.diagnostics.iter().any(|d| d.rule_id == "KP35" && d.severity == Severity::Error),
+            "expected KP35 error on unsafe flags: {:?}",
+            bad_rep.diagnostics
         );
     }
 }

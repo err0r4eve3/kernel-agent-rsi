@@ -378,6 +378,8 @@ type PreflightPolicy struct {
 	StrictPortability     bool     `json:"strict_portability,omitempty"`
 	// HarnessBoundary toggles KP15 (default on when nil).
 	HarnessBoundary *bool `json:"harness_boundary,omitempty"`
+	// AllowNativeCPPExtension opts Python benchmarks into audited load_inline C++/CUDA/HIP/MACA extensions.
+	AllowNativeCPPExtension bool `json:"allow_native_cpp_extension,omitempty"`
 }
 
 type MemoryLintConfig struct {
@@ -1085,6 +1087,13 @@ type IrDiagReport struct {
 	CrossUnitInterleaveRatio float64  `json:"cross_unit_interleave_ratio"`
 	MaxLiveRangeSpan         int      `json:"max_live_range_span"`
 	ProbeOpportunities       []string `json:"probe_opportunities,omitempty"`
+	MTRegs                   *uint64  `json:"mtregs,omitempty"`
+	STRegs                   *uint64  `json:"stregs,omitempty"`
+	WSMBytes                 *uint64  `json:"wsm_bytes,omitempty"`
+	SpillBytes               *uint64  `json:"spill_bytes,omitempty"`
+	MMAInstCount             *uint64  `json:"mma_inst_count,omitempty"`
+	AvgGvmcntWaitDistance    *float64 `json:"avg_gvmcnt_wait_distance,omitempty"`
+	MinGvmcntWaitDistance    *int     `json:"min_gvmcnt_wait_distance,omitempty"`
 	DominantBound            string   `json:"dominant_bound"`
 	Summary                  string   `json:"summary"`
 	Hints                    []string `json:"hints"`
@@ -1092,22 +1101,27 @@ type IrDiagReport struct {
 
 // IrDiffReport compares control and candidate lowered IR for PAIR-V realization and false dependences.
 type IrDiffReport struct {
-	Format                 string       `json:"format"`
-	IntendedFamily         string       `json:"intended_family"`
-	IRNoOp                 bool         `json:"ir_noop"`
-	TransformationRealized bool         `json:"transformation_realized"`
-	FalseDepBlocking       bool         `json:"false_dep_blocking"`
-	DeltaFalseWAR          int64        `json:"delta_false_war"`
-	DeltaFalseWAW          int64        `json:"delta_false_waw"`
-	DeltaDepDepth          int64        `json:"delta_dep_depth"`
-	DeltaInterleaveRatio   float64      `json:"delta_interleave_ratio"`
-	DeltaLiveRangeSpan     int64        `json:"delta_live_range_span"`
-	DeltaSpillOps          int64        `json:"delta_spill_ops"`
-	UnrealizedReason       string       `json:"unrealized_reason,omitempty"`
-	Control                IrDiagReport `json:"control"`
-	Candidate              IrDiagReport `json:"candidate"`
-	Summary                string       `json:"summary"`
-	Hints                  []string     `json:"hints"`
+	Format                     string       `json:"format"`
+	IntendedFamily             string       `json:"intended_family"`
+	IRNoOp                     bool         `json:"ir_noop"`
+	TransformationRealized     bool         `json:"transformation_realized"`
+	FalseDepBlocking           bool         `json:"false_dep_blocking"`
+	DeltaFalseWAR              int64        `json:"delta_false_war"`
+	DeltaFalseWAW              int64        `json:"delta_false_waw"`
+	DeltaDepDepth              int64        `json:"delta_dep_depth"`
+	DeltaInterleaveRatio       float64      `json:"delta_interleave_ratio"`
+	DeltaLiveRangeSpan         int64        `json:"delta_live_range_span"`
+	DeltaSpillOps              int64        `json:"delta_spill_ops"`
+	DeltaMTRegs                *int64       `json:"delta_mtregs,omitempty"`
+	DeltaWSMBytes              *int64       `json:"delta_wsm_bytes,omitempty"`
+	DeltaSpillBytes            *int64       `json:"delta_spill_bytes,omitempty"`
+	DeltaMMACount              *int64       `json:"delta_mma_count,omitempty"`
+	DeltaMinGvmcntWaitDistance *int64       `json:"delta_min_gvmcnt_wait_distance,omitempty"`
+	UnrealizedReason           string       `json:"unrealized_reason,omitempty"`
+	Control                    IrDiagReport `json:"control"`
+	Candidate                  IrDiagReport `json:"candidate"`
+	Summary                    string       `json:"summary"`
+	Hints                      []string     `json:"hints"`
 }
 
 func (c *Client) DiagnoseIR(irText, formatHint string) (IrDiagReport, error) {

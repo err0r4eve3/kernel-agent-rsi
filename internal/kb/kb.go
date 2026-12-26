@@ -667,7 +667,8 @@ func normalizeArchToken(s string) string {
 			return p
 		case strings.HasPrefix(p, "sm") && len(p) >= 4 && p[2] >= '0' && p[2] <= '9':
 			return p
-		case strings.HasPrefix(p, "mxc"), strings.HasPrefix(p, "xcore"), p == "c500", p == "c550", p == "c600":
+		case strings.HasPrefix(p, "mxc"), strings.HasPrefix(p, "xcore"),
+			strings.HasPrefix(p, "c500"), strings.HasPrefix(p, "c550"), strings.HasPrefix(p, "c600"):
 			return p
 		}
 	}
@@ -681,7 +682,8 @@ func normalizeArchToken(s string) string {
 }
 
 func isMacaArchToken(tok string) bool {
-	return tok == "maca" || tok == "metax" || tok == "c500" || tok == "c550" || tok == "c600" ||
+	return tok == "maca" || tok == "metax" ||
+		strings.HasPrefix(tok, "c500") || strings.HasPrefix(tok, "c550") || strings.HasPrefix(tok, "c600") ||
 		strings.HasPrefix(tok, "mxc") || strings.HasPrefix(tok, "xcore")
 }
 

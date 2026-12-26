@@ -375,7 +375,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let re_amd_grp = Regex::new(r"^\.?group_segment_fixed_size\s*:\s*(\d+)").unwrap();
     let re_amd_priv = Regex::new(r"^\.?private_segment_fixed_size\s*:\s*(\d+)").unwrap();
     let re_mma_inst = Regex::new(
-        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bmma\.sync\b)",
+        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)",
     )
     .unwrap();
     let mma_hits = re_mma_inst.find_iter(stderr).count() as u64;
@@ -1106,7 +1106,7 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
     }
 }
 
-/// Counter-free static diagnosis for lowered IR (PTX, LLVM IR, TTGIR/MLIR, AMDGCN, SASS, RISC-V V).
+/// Counter-free static diagnosis for lowered IR (PTX, LLVM IR, TTGIR/MLIR, AMDGCN, MACA asm, SASS, RISC-V V).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrDiagReport {
     pub format: String,
@@ -1131,6 +1131,20 @@ pub struct IrDiagReport {
     pub max_live_range_span: usize,
     #[serde(default)]
     pub probe_opportunities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtregs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stregs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsm_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mma_inst_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gvmcnt_wait_distance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gvmcnt_wait_distance: Option<usize>,
     pub dominant_bound: String,
     pub summary: String,
     pub hints: Vec<String>,
@@ -1151,6 +1165,16 @@ pub struct IrDiffReport {
     pub delta_live_range_span: i64,
     pub delta_spill_ops: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_mtregs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_wsm_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_spill_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_mma_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_min_gvmcnt_wait_distance: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrealized_reason: Option<String>,
     pub control: IrDiagReport,
     pub candidate: IrDiagReport,
@@ -1164,10 +1188,26 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
             return h;
         }
     }
+    let low = ir_text.to_ascii_lowercase();
     let re_sass = Regex::new(r"\b(?:FFMA|HMMA|IMAD|LDG\.|LDS\.|STG\.|BAR\.SYNC)\b").unwrap();
     let re_amd_pure = Regex::new(r"\b(?:v_(?:add|sub|mul|fma|xor|and|or|min|max|mov|lshl|lshr)_|s_(?:add|mul|mov|and|or|endpgm))").unwrap();
     let re_rvv = Regex::new(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b").unwrap();
-    if ir_text.contains(".visible .entry") || ir_text.contains("ld.global") || ir_text.contains("bar.sync") {
+    if low.contains("__builtin_mxc_")
+        || low.contains("mxc_mma")
+        || low.contains("arrive_gvmcnt")
+        || low.contains("arrive_bsmcnt")
+        || low.contains("wait_bsmcnt")
+        || low.contains("mtregisters")
+        || low.contains("stregisters")
+        || low.contains("ldg_b128")
+        || low.contains("ldg_b64")
+        || low.contains("mma_16x16x16")
+        || low.contains("dlink-asm")
+        || (low.contains("xcore1500") && (low.contains(".text") || low.contains("mtreg")))
+        || (low.contains("snop 0") && low.contains("wsm"))
+    {
+        "maca_asm".into()
+    } else if ir_text.contains(".visible .entry") || ir_text.contains("ld.global") || ir_text.contains("bar.sync") {
         "ptx".into()
     } else if ir_text.contains("tt.load") || ir_text.contains("tt.store") || ir_text.contains("triton_gpu") {
         "ttgir".into()
@@ -1289,6 +1329,59 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
         }
         return IrUnit::Other;
     }
+    if format == "maca_asm" {
+        if low.contains("arrive_gvmcnt")
+            || low.contains("arrive_bsmcnt")
+            || low.contains("wait_bsmcnt")
+            || low.contains("stop_reordering")
+            || low.starts_with("snop")
+            || low.contains("barrier")
+            || low.contains("syncthreads")
+        {
+            return IrUnit::Sync;
+        }
+        if low.contains("ldg_b")
+            || low.contains("load_global_async")
+            || low.contains("ld_wsm")
+            || low.contains("ld_bsm")
+            || low.contains("ld_shared")
+            || low.contains("ld_local")
+            || low.contains("global_load")
+            || low.contains("ds_read")
+        {
+            return IrUnit::MemLoad;
+        }
+        if low.contains("stg_b")
+            || low.contains("st_wsm")
+            || low.contains("st_bsm")
+            || low.contains("st_shared")
+            || low.contains("st_local")
+            || low.contains("global_store")
+            || low.contains("ds_write")
+        {
+            return IrUnit::MemStore;
+        }
+        if low.contains("mma_16x16") || low.contains("mxc_mma") || low.contains("llvm.mxc.mma") {
+            return IrUnit::ComputeMma;
+        }
+        if low.contains("byte_perm")
+            || low.contains("pk_fma")
+            || low.contains("shfl")
+            || low.contains("xor")
+            || low.contains("exp2")
+            || low.contains("rcp")
+            || low.contains("rsq")
+        {
+            return IrUnit::ComputeBitSfu;
+        }
+        if low.starts_with("v_") || low.contains("fadd") || low.contains("fmul") || low.contains("fma") || low.contains("cvt") {
+            return IrUnit::ComputeValu;
+        }
+        if low.starts_with("s_") || low.starts_with("mov") || low.starts_with("add") || low.starts_with("mad") || low.starts_with("shl") || low.starts_with("shr") {
+            return IrUnit::ScalarAddr;
+        }
+        return IrUnit::Other;
+    }
     if format == "amdgcn" {
         if low.starts_with("global_load") || low.starts_with("buffer_load") || low.starts_with("ds_read") || low.starts_with("flat_load") {
             return IrUnit::MemLoad;
@@ -1384,6 +1477,29 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
             }
             Vec::new()
         }
+        "maca_asm" => {
+            let re_range = Regex::new(r"^(mt|st|[vasr])\[(\d+):(\d+)\]$").unwrap();
+            if let Some(c) = re_range.captures(&low) {
+                let prefix = &c[1];
+                if let (Ok(lo), Ok(hi)) = (c[2].parse::<u32>(), c[3].parse::<u32>()) {
+                    if hi >= lo && hi - lo <= 16 {
+                        return (lo..=hi).map(|n| format!("{prefix}{n}")).collect();
+                    }
+                }
+            }
+            if let Some(rest) = low.strip_prefix("mt").or_else(|| low.strip_prefix("st")) {
+                if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()) {
+                    return vec![low];
+                }
+            }
+            if (low.starts_with('v') || low.starts_with('r') || low.starts_with('s'))
+                && low.len() >= 2
+                && low[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
+                return vec![low];
+            }
+            Vec::new()
+        }
         "amdgcn" => {
             let re_range = Regex::new(r"^([vas])\[(\d+):(\d+)\]$").unwrap();
             if let Some(c) = re_range.captures(&low) {
@@ -1443,6 +1559,7 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
 fn is_scalar_addr_reg(reg: &str, format: &str) -> bool {
     match format {
         "ptx" => reg.starts_with("%rd"),
+        "maca_asm" => reg.starts_with("st") || reg.starts_with('s'),
         "amdgcn" => reg.starts_with('s'),
         "sass" => reg.starts_with("ur") || reg.starts_with("sr"),
         "riscv-v" => !reg.starts_with('v'),
@@ -1643,7 +1760,7 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
 
         // Diagnose post-RA false dependences on vector/data registers (PAIR-V §3.3).
         // Scalar address registers are excluded from false WAR/WAW counting so base pointers do not trigger noise.
-        let is_post_ra_fmt = matches!(format, "ptx" | "amdgcn" | "sass" | "riscv-v");
+        let is_post_ra_fmt = matches!(format, "ptx" | "amdgcn" | "maca_asm" | "sass" | "riscv-v");
         if is_post_ra_fmt {
             for d in &defs {
                 if is_scalar_addr_reg(d, format) && matches!(unit, IrUnit::ScalarAddr | IrUnit::MemLoad | IrUnit::MemStore) {
@@ -1877,6 +1994,26 @@ pub fn diff_lowered_ir(
     let delta_interleave_ratio = candidate.cross_unit_interleave_ratio - control.cross_unit_interleave_ratio;
     let delta_live_range_span = candidate.max_live_range_span as i64 - control.max_live_range_span as i64;
     let delta_spill_ops = candidate.spill_op_count as i64 - control.spill_op_count as i64;
+    let delta_mtregs = match (control.mtregs, candidate.mtregs) {
+        (Some(c), Some(n)) => Some(n as i64 - c as i64),
+        _ => None,
+    };
+    let delta_wsm_bytes = match (control.wsm_bytes, candidate.wsm_bytes) {
+        (Some(c), Some(n)) => Some(n as i64 - c as i64),
+        _ => None,
+    };
+    let delta_spill_bytes = match (control.spill_bytes, candidate.spill_bytes) {
+        (Some(c), Some(n)) => Some(n as i64 - c as i64),
+        _ => None,
+    };
+    let delta_mma_count = match (control.mma_inst_count, candidate.mma_inst_count) {
+        (Some(c), Some(n)) => Some(n as i64 - c as i64),
+        _ => None,
+    };
+    let delta_min_gvmcnt_wait_distance = match (control.min_gvmcnt_wait_distance, candidate.min_gvmcnt_wait_distance) {
+        (Some(c), Some(n)) => Some(n as i64 - c as i64),
+        _ => None,
+    };
 
     let ctrl_false_total = control.false_war_count + control.false_waw_count;
     let cand_false_total = candidate.false_war_count + candidate.false_waw_count;
@@ -1912,7 +2049,12 @@ pub fn diff_lowered_ir(
             false
         }
     } else if fam.contains("remat") || fam.contains("register") || fam.contains("spill") || fam == "f4" {
-        if delta_live_range_span < 0 || delta_spill_ops < 0 || candidate.unique_phys_regs < control.unique_phys_regs {
+        if delta_live_range_span < 0
+            || delta_spill_ops < 0
+            || delta_spill_bytes.unwrap_or(0) < 0
+            || delta_mtregs.unwrap_or(0) < 0
+            || candidate.unique_phys_regs < control.unique_phys_regs
+        {
             true
         } else {
             unrealized_reason = Some("live range, spill ops, and register count did not decrease".into());
@@ -1921,10 +2063,24 @@ pub fn diff_lowered_ir(
     } else if fam.contains("pipeline") || fam.contains("prefetch") || fam.contains("overlap") || fam.contains("async") || fam == "f5" {
         let ctrl_f5 = control.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
         let cand_f5 = candidate.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
-        if (ctrl_f5 && !cand_f5) || delta_interleave_ratio > 0.05 || (candidate.sync_barrier_count < control.sync_barrier_count) {
+        if (ctrl_f5 && !cand_f5)
+            || delta_interleave_ratio > 0.05
+            || delta_min_gvmcnt_wait_distance.unwrap_or(0) > 0
+            || (candidate.sync_barrier_count < control.sync_barrier_count)
+        {
             true
         } else {
             unrealized_reason = Some("load-to-use overlap or barrier reduction was not realized in lowered IR".into());
+            false
+        }
+    } else if fam.contains("mma") || fam.contains("tensor") {
+        if delta_mma_count.unwrap_or(0) > 0 {
+            true
+        } else {
+            unrealized_reason = Some(format!(
+                "native MMA instruction count did not increase (delta={:+})",
+                delta_mma_count.unwrap_or(0)
+            ));
             false
         }
     } else if is_recolor {
@@ -1949,9 +2105,24 @@ pub fn diff_lowered_ir(
         hints.push(format!("Intended transformation '{fam}' was not visible in final IR; inspect pass ordering or preconditions."));
     }
 
-    let summary = format!(
+    let mut summary = format!(
         "ir-diff({format}, family={fam}): noop={ir_noop} realized={transformation_realized} false_dep_blocking={false_dep_blocking} d_war={delta_false_war:+} d_waw={delta_false_waw:+} d_depth={delta_dep_depth:+} d_interleave={delta_interleave_ratio:+.2} d_span={delta_live_range_span:+} d_spill={delta_spill_ops:+}"
     );
+    if let Some(dm) = delta_mtregs {
+        summary.push_str(&format!(" d_mtregs={dm:+}"));
+    }
+    if let Some(dw) = delta_wsm_bytes {
+        summary.push_str(&format!(" d_wsm={dw:+}"));
+    }
+    if let Some(ds) = delta_spill_bytes {
+        summary.push_str(&format!(" d_spill_b={ds:+}"));
+    }
+    if let Some(dmma) = delta_mma_count {
+        summary.push_str(&format!(" d_mma={dmma:+}"));
+    }
+    if let Some(dwait) = delta_min_gvmcnt_wait_distance {
+        summary.push_str(&format!(" d_wait={dwait:+}"));
+    }
 
     IrDiffReport {
         format,
@@ -1965,6 +2136,11 @@ pub fn diff_lowered_ir(
         delta_interleave_ratio,
         delta_live_range_span,
         delta_spill_ops,
+        delta_mtregs,
+        delta_wsm_bytes,
+        delta_spill_bytes,
+        delta_mma_count,
+        delta_min_gvmcnt_wait_distance,
         unrealized_reason,
         control,
         candidate,
@@ -1978,6 +2154,13 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let re_llvm_vec = Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
     let re_ptx_ld = Regex::new(r"\bld\.global(?:\.[a-z0-9]+)*").unwrap();
     let re_spill_bytes = Regex::new(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)").unwrap();
+    let re_maca_mt = Regex::new(r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\bmt(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+mt\b)").unwrap();
+    let re_maca_st = Regex::new(r"(?i)(?:\b(\d+)\s+stregisters?\b|\bst(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+st\b)").unwrap();
+    let re_maca_wsm = Regex::new(r"(?i)(?:\bwsm\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b|\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm)\b|\bgroup_segment_fixed_size\s*[:=]\s*(\d+)\b)").unwrap();
+    let re_maca_stack = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
+    let re_maca_mma = Regex::new(r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)").unwrap();
+    let re_maca_async_ld = Regex::new(r"(?i)(?:__builtin_mxc_load_global_async(\d*)|\bldg_b(\d+)\b)").unwrap();
+    let re_maca_wait = Regex::new(r"(?i)(?:__builtin_mxc_arrive_gvmcnt|arrive_gvmcnt|wait_gvmcnt)").unwrap();
 
     let mut total_ops = 0usize;
     let mut sync_barrier_count = 0usize;
@@ -1985,6 +2168,14 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let mut spill_op_count = 0usize;
     let mut min_vec_bits: Option<u32> = None;
     let mut max_vec_bits: Option<u32> = None;
+    let mut mtregs: Option<u64> = None;
+    let mut stregs: Option<u64> = None;
+    let mut wsm_bytes: Option<u64> = None;
+    let mut spill_bytes_total: u64 = 0;
+    let mut saw_spill_meta = false;
+    let mut mma_hits: u64 = 0;
+    let mut pending_async_ld_ops: Vec<usize> = Vec::new();
+    let mut wait_distances: Vec<usize> = Vec::new();
 
     let mut record_bits = |bits: u32| {
         min_vec_bits = Some(min_vec_bits.map_or(bits, |m| m.min(bits)));
@@ -2008,21 +2199,84 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         }
         let low = line.to_ascii_lowercase();
         for caps in re_spill_bytes.captures_iter(&low) {
-            if let Ok(nb) = caps[1].parse::<usize>() {
+            saw_spill_meta = true;
+            if let Ok(nb) = caps[1].parse::<u64>() {
                 if nb > 0 {
                     spill_op_count += 1;
+                    spill_bytes_total = spill_bytes_total.saturating_add(nb);
+                }
+            }
+        }
+        if let Some(caps) = re_maca_stack.captures(&low) {
+            saw_spill_meta = true;
+            if let Ok(nb) = caps[1].parse::<u64>() {
+                if nb > 0 {
+                    spill_op_count += 1;
+                    spill_bytes_total = spill_bytes_total.saturating_add(nb);
+                }
+            }
+        }
+        if format == "maca_asm" || low.starts_with("maca info") || low.contains("mtreg") || low.contains("streg") || low.contains("wsm") {
+            if let Some(c) = re_maca_mt.captures(&low) {
+                if let Some(v) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                    mtregs = Some(mtregs.map_or(v, |m| m.max(v)));
+                }
+            }
+            if let Some(c) = re_maca_st.captures(&low) {
+                if let Some(v) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                    stregs = Some(stregs.map_or(v, |m| m.max(v)));
+                }
+            }
+            if let Some(c) = re_maca_wsm.captures(&low) {
+                let raw_val = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)).and_then(|m| m.as_str().parse::<u64>().ok());
+                let unit = c.get(2).or_else(|| c.get(4)).map(|m| m.as_str()).unwrap_or("");
+                if let Some(v) = raw_val {
+                    let bytes = if unit == "kb" || unit == "kib" { v.saturating_mul(1024) } else { v };
+                    wsm_bytes = Some(wsm_bytes.map_or(bytes, |m| m.max(bytes)));
                 }
             }
         }
         if low.starts_with("maca info")
             || low.starts_with("function properties for ")
+            || low.starts_with("resource summary:")
             || low.contains("bytes stack frame")
         {
             continue;
         }
         total_ops += 1;
+        mma_hits += re_maca_mma.find_iter(&low).count() as u64;
 
-        if format == "ptx" {
+        if format == "maca_asm" {
+            if let Some(caps) = re_maca_async_ld.captures(&low) {
+                if let Some(bits) = caps.get(1).or_else(|| caps.get(2)).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                    if bits > 0 {
+                        record_bits(bits);
+                    }
+                }
+                pending_async_ld_ops.push(total_ops);
+            }
+            if re_maca_wait.is_match(&low) {
+                sync_barrier_count += 1;
+                if let Some(ld_op_idx) = pending_async_ld_ops.first().copied() {
+                    wait_distances.push(total_ops.saturating_sub(ld_op_idx));
+                    pending_async_ld_ops.remove(0);
+                }
+            } else if low.contains("syncthreads")
+                || low.contains("barrier")
+                || low.contains("arrive_bsmcnt")
+                || low.contains("wait_bsmcnt")
+                || low.contains("stop_reordering")
+                || low.starts_with("snop")
+            {
+                sync_barrier_count += 1;
+            }
+            if low.contains("ld_local") || low.contains("st_local") || low.starts_with("scratch_load") || low.starts_with("scratch_store") {
+                spill_op_count += 1;
+            }
+            if low.starts_with("s_") || low.starts_with("mov ") || low.starts_with("add ") || low.starts_with("mad ") {
+                scalar_op_count += 1;
+            }
+        } else if format == "ptx" {
             if low.contains("bar.sync") || low.contains("barrier.sync") || low.contains("membar") {
                 sync_barrier_count += 1;
             }
@@ -2117,11 +2371,31 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     };
 
     let flow = analyze_ir_flow(ir_text, &format, spill_op_count);
+    let mma_inst_count = if format == "maca_asm" || mma_hits > 0 {
+        Some(mma_hits)
+    } else {
+        None
+    };
+    let spill_bytes = if format == "maca_asm" || saw_spill_meta {
+        Some(spill_bytes_total)
+    } else {
+        None
+    };
+    let (avg_gvmcnt_wait_distance, min_gvmcnt_wait_distance) = if wait_distances.is_empty() {
+        (None, None)
+    } else {
+        let sum: usize = wait_distances.iter().sum();
+        let min_d = wait_distances.iter().copied().min();
+        (Some(sum as f64 / wait_distances.len() as f64), min_d)
+    };
 
     let mut hints = Vec::new();
     let dominant_bound = if spill_op_count > 0 {
         hints.push("Reduce tile size / live register pressure or split accumulators to eliminate local spills.".into());
         "REGISTER_OR_SRAM_SPILL"
+    } else if format == "maca_asm" && min_gvmcnt_wait_distance.map(|d| d <= 1).unwrap_or(false) {
+        hints.push("Async LDG to arrive_gvmcnt wait distance is <= 1 instruction; hoist loads ahead of MMA/VALU work to overlap global latency.".into());
+        "WAIT_DISTANCE_TOO_SHORT"
     } else if sync_barrier_count >= 8 || scalar_op_ratio > 0.25 {
         hints.push("Hoist scalar index math, fuse reductions, and reduce barriers/cross-flags.".into());
         "SYNC_OR_SCALAR_STALL"
@@ -2136,7 +2410,7 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     }
     .to_string();
 
-    let summary = format!(
+    let mut summary = format!(
         "ir({format}): bound={dominant_bound} ops={total_ops} spills={spill_op_count} barriers={sync_barrier_count} scalar_ratio={:.2} min_vec_bits={} war={} waw={} depth={} interleave={:.2}",
         scalar_op_ratio,
         min_vec_bits.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into()),
@@ -2145,6 +2419,21 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         flow.max_dep_chain_depth,
         flow.cross_unit_interleave_ratio,
     );
+    if let Some(m) = mtregs {
+        summary.push_str(&format!(" mtregs={m}"));
+    }
+    if let Some(s) = stregs {
+        summary.push_str(&format!(" stregs={s}"));
+    }
+    if let Some(w) = wsm_bytes {
+        summary.push_str(&format!(" wsm={w}B"));
+    }
+    if let Some(mm) = mma_inst_count {
+        summary.push_str(&format!(" mma={mm}"));
+    }
+    if let Some(d) = min_gvmcnt_wait_distance {
+        summary.push_str(&format!(" min_wait={d}"));
+    }
 
     IrDiagReport {
         format,
@@ -2162,6 +2451,13 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         cross_unit_interleave_ratio: flow.cross_unit_interleave_ratio,
         max_live_range_span: flow.max_live_range_span,
         probe_opportunities: flow.probe_opportunities,
+        mtregs,
+        stregs,
+        wsm_bytes,
+        spill_bytes,
+        mma_inst_count,
+        avg_gvmcnt_wait_distance,
+        min_gvmcnt_wait_distance,
         dominant_bound,
         summary,
         hints,
@@ -2501,6 +2797,53 @@ s_add_u32 s4, s4, 16
         assert_eq!(addr_rep.format, "amdgcn");
         assert_eq!(addr_rep.false_war_count, 0, "scalar base should not trigger WAR: {addr_rep:?}");
         assert_eq!(addr_rep.false_waw_count, 0, "scalar base should not trigger WAW: {addr_rep:?}");
+    }
+
+    #[test]
+    fn test_maca_dlink_asm_diag_and_diff() {
+        let ctrl_asm = r#"
+// xcore1500 dlink-asm
+maca info : Used 224 MTregisters, 40 STregisters, 64 KiB WSM, 32 bytes spill stores, 32 bytes spill loads
+.text
+  __builtin_mxc_load_global_async128(dst0, src0)
+  __builtin_mxc_arrive_gvmcnt(0)
+  __builtin_mxc_mma_16x16x16bf16(mt[0:3], mt[4:7], mt[8:11])
+"#;
+        let cand_asm = r#"
+// xcore1500 dlink-asm
+maca info : Used 128 MTregisters, 36 STregisters, 32 KiB WSM, 0 bytes spill stores, 0 bytes spill loads
+.text
+  __builtin_mxc_load_global_async128(dst0, src0)
+  __builtin_mxc_byte_perm(mt12, mt13, st0)
+  __builtin_mxc_mma_16x16x16bf16(mt[0:3], mt[4:7], mt[8:11])
+  __builtin_mxc_mma_16x16x16bf16(mt[16:19], mt[20:23], mt[24:27])
+  __builtin_mxc_arrive_gvmcnt(0)
+"#;
+        let rep_ctrl = diagnose_lowered_ir(ctrl_asm, None);
+        assert_eq!(rep_ctrl.format, "maca_asm");
+        assert_eq!(rep_ctrl.mtregs, Some(224));
+        assert_eq!(rep_ctrl.stregs, Some(40));
+        assert_eq!(rep_ctrl.wsm_bytes, Some(64 * 1024));
+        assert_eq!(rep_ctrl.spill_bytes, Some(64));
+        assert_eq!(rep_ctrl.mma_inst_count, Some(1));
+        assert_eq!(rep_ctrl.min_gvmcnt_wait_distance, Some(1));
+        assert_eq!(rep_ctrl.dominant_bound, "REGISTER_OR_SRAM_SPILL");
+
+        let noop = diff_lowered_ir(ctrl_asm, ctrl_asm, Some("maca_asm"), Some("pipeline"));
+        assert!(noop.ir_noop && !noop.transformation_realized);
+
+        let diff_pipe = diff_lowered_ir(ctrl_asm, cand_asm, None, Some("pipeline"));
+        assert_eq!(diff_pipe.format, "maca_asm");
+        assert!(!diff_pipe.ir_noop);
+        assert!(diff_pipe.transformation_realized, "{diff_pipe:?}");
+        assert_eq!(diff_pipe.delta_mtregs, Some(-96));
+        assert_eq!(diff_pipe.delta_wsm_bytes, Some(-32 * 1024));
+        assert_eq!(diff_pipe.delta_spill_bytes, Some(-64));
+        assert_eq!(diff_pipe.delta_mma_count, Some(1));
+        assert_eq!(diff_pipe.delta_min_gvmcnt_wait_distance, Some(3));
+
+        let diff_mma = diff_lowered_ir(ctrl_asm, cand_asm, Some("maca_asm"), Some("mma"));
+        assert!(diff_mma.transformation_realized);
     }
 
     #[test]

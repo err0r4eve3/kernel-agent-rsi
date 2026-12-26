@@ -1,0 +1,32 @@
+{
+  "schema": "karsi-benchmark-manifest/v1",
+  "name": "c600_unknown_benchmark_template",
+  "mode": "python_dir",
+  "backend": "maca",
+  "arch_target": "xcore1500",
+  "cold_flush_bytes": 16777216,
+  "python_dir": {
+    "module_path": "kernel.py",
+    "entry_fn": "run",
+    "reference_fn": "reference",
+    "cases": [
+      {"id": 1, "label": "decode_short", "args": {"batch": 1, "seq": 128}},
+      {"id": 2, "label": "decode_long", "args": {"batch": 4, "seq": 2048}}
+    ]
+  },
+  "cpp_extension": {
+    "setup_py": "setup.py",
+    "artifact_glob": "build/*.so",
+    "build_cmd": ["python3", "setup.py", "build_ext", "--inplace"],
+    "symbol_fn": "forward",
+    "cases": [
+      {"id": 1, "label": "prefill_tile", "args": {"m": 128, "n": 128, "k": 128}}
+    ]
+  },
+  "json_trace": {
+    "trace_path": "workloads.json",
+    "entry_fn": "run",
+    "reference_fn": "reference",
+    "case_limit": 0
+  }
+}

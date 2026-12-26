@@ -1,0 +1,36 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.softfp8.triple-bf16-and-gemm",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_refine",
+  "requires_signals": ["precision_fail", "high_cancellation"],
+  "bottleneck_tags": ["REGISTER_OR_SRAM_SPILL", "ALU_ISSUE_BOUND", "ONCHIP_L2_WSM_BOUND"],
+  "cost_veto": "Three-segment BF16 residual MMA multiplies MMA instructions by up to 3x and increases MTregister pressure; enable ONLY when single-BF16 fails tolerance under heavy cancellation (K>=512 or outlier scales), never proactively in drafts.",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "cuda", "triton"],
+    "operators": ["block_scaled_mm", "softfp8_gemm", "ds_fp8_block_scale_moe", "grouped_gemm", "linear"],
+    "dtypes": ["fp8", "bf16", "fp32"],
+    "regimes": ["prefill", "compute_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "MACA C600 Soft-FP8 block-scale GEMM or MoE failing BF16 relative_l2/cosine tolerance under heavy cancellation or hitting unverified direct FP8 MMA warnings",
+    "when_broad": "High-accuracy Soft-FP8 dequantization to BF16/triple-BF16 residual 16x16x16 MMA on Wave64 XCORE accelerators"
+  },
+  "index_summary": "C600 Soft-FP8 + three-segment BF16 residual MMA: decode E4M3 cooperatively before WSM write using __builtin_mxc_byte_perm + 0x7b807b80 __builtin_mxc_pk_fma_bf16 (with snop 0 hazard barriers), feed compile-time double-buffered 16x16x16bf16 MMA, and add hi+lo residual MMA pass only when precision_fail/high_cancellation triggers.",
+  "payload": {
+    "failure_category": "fp8_precision_drift_and_consumer_dequant_spill",
+    "symptom_or_when_to_use": "Direct FP8 MMA fails to compile or drifts accuracy (KP34), single-BF16 GEMM fails row-wise relative_l2 <= 0.003 under large K cancellation, or consumer-loop FP8 unpacking inflates MTregisters and spills.",
+    "mechanism": "Public MXMACA toolchains do not expose guaranteed native FP8 MMA builtins across all builds. Decoding E4M3 bytes cooperatively once per tile before storing BF16 into WSM eliminates repeated consumer VALU work. When residual FP32 mantissa bits matter, splitting activations/weights into hi + lo BF16 segments captures ~15-16 bits via 16x16x16bf16 MMA accumulated in FP32.",
+    "procedure_or_alternative": "1) Stage packed FP8 weights via __builtin_mxc_load_global_async128 with STOP_REORDERING() + __builtin_mxc_arrive_gvmcnt. 2) Dequantize cooperatively with __builtin_mxc_byte_perm + __builtin_mxc_pk_fma_bf16(0x7b807b80) preserving required asm volatile(\"snop 0\") barriers. 3) Unroll register double-buffers with compile-time 0/1 literals (KP29). 4) Issue __builtin_mxc_mma_16x16x16bf16 into FP32 accumulators; add the third lo-residual MMA pass only when single/dual-BF16 fails tolerance. 5) Check MTregs/STregs/WSM/spill via mxcc --dlink-asm.",
+    "memory_and_do_no_harm_contract": "Pass only maxThreadsPerBlock to __launch_bounds__ (KP31). On xcore1000 (C500/C550) use W8A8/BF16 only. Never store raw FP8 weights in WSM to dequant inside multi-wave consumer loops."
+  },
+  "provenance": {
+    "source_ref": "kb/maca-porting-traps-and-dsl.md"
+  }
+}

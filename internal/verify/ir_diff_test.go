@@ -70,4 +70,59 @@ s_barrier
 	if !hasF1 || !hasF3 {
 		t.Fatalf("expected F1 and F3 opportunities, got %+v", diagRep.ProbeOpportunities)
 	}
+
+	ctrlMaca := `
+// xcore1500 dlink-asm
+maca info : Used 224 MTregisters, 40 STregisters, 64 KiB WSM, 32 bytes spill stores, 32 bytes spill loads
+.text
+  __builtin_mxc_load_global_async128(dst0, src0)
+  __builtin_mxc_arrive_gvmcnt(0)
+  __builtin_mxc_mma_16x16x16bf16(mt[0:3], mt[4:7], mt[8:11])
+`
+	candMaca := `
+// xcore1500 dlink-asm
+maca info : Used 128 MTregisters, 36 STregisters, 32 KiB WSM, 0 bytes spill stores, 0 bytes spill loads
+.text
+  __builtin_mxc_load_global_async128(dst0, src0)
+  __builtin_mxc_byte_perm(mt12, mt13, st0)
+  __builtin_mxc_mma_16x16x16bf16(mt[0:3], mt[4:7], mt[8:11])
+  __builtin_mxc_mma_16x16x16bf16(mt[16:19], mt[20:23], mt[24:27])
+  __builtin_mxc_arrive_gvmcnt(0)
+`
+	macaDiff, err := c.DiffLoweredIR(ctrlMaca, candMaca, "maca_asm", "pipeline")
+	if err != nil {
+		t.Fatalf("DiffLoweredIR maca_asm: %v", err)
+	}
+	if macaDiff.Format != "maca_asm" || macaDiff.IRNoOp || !macaDiff.TransformationRealized {
+		t.Fatalf("unexpected maca_asm diff: %+v", macaDiff)
+	}
+	if macaDiff.DeltaMTRegs == nil || *macaDiff.DeltaMTRegs != -96 {
+		t.Fatalf("expected delta_mtregs=-96, got %+v", macaDiff.DeltaMTRegs)
+	}
+	if macaDiff.DeltaMMACount == nil || *macaDiff.DeltaMMACount != 1 {
+		t.Fatalf("expected delta_mma_count=1, got %+v", macaDiff.DeltaMMACount)
+	}
+	if macaDiff.DeltaSpillBytes == nil || *macaDiff.DeltaSpillBytes != -64 {
+		t.Fatalf("expected delta_spill_bytes=-64, got %+v", macaDiff.DeltaSpillBytes)
+	}
+	if macaDiff.Control.MinGvmcntWaitDistance == nil || *macaDiff.Control.MinGvmcntWaitDistance != 1 {
+		t.Fatalf("expected control min wait distance 1, got %+v", macaDiff.Control.MinGvmcntWaitDistance)
+	}
+
+	optInPol := &PreflightPolicy{
+		Language:                "python",
+		TargetBackend:           "maca",
+		AllowNativeCPPExtension: true,
+		BannedDottedAttrs:       []string{"torch.utils.cpp_extension.load_inline"},
+	}
+	inlineSrc := `
+from torch.utils.cpp_extension import load_inline
+cuda_src = """
+__global__ void k(float* out, const float* in) { out[threadIdx.x] = in[threadIdx.x]; }
+"""
+mod = load_inline(name="k_ext", cpp_sources="", cuda_sources=cuda_src, extra_cuda_cflags=["-O3", "-Rpass-analysis=kernel-resource-usage"])
+`
+	if rep, err := c.LintKernel(inlineSrc, optInPol); err != nil || !rep.Passed {
+		t.Fatalf("expected opted-in inline C++ kernel to pass, err=%v rep=%+v", err, rep)
+	}
 }

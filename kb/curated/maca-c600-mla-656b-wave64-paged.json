@@ -1,0 +1,36 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.mla.656b-wave64-paged",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q1_draft",
+  "requires_signals": ["mla_latent_kv"],
+  "bottleneck_tags": ["MEM_BANDWIDTH_BOUND", "LOW_OCCUPANCY_UNDERUTILIZED", "VARLEN_TAIL_IMBALANCE"],
+  "cost_veto": "Keep per-CTA WSM <= 32 KiB for 2-CTA residency inside the 64 KiB WSM ceiling; never copy CUDA num_stages>=3 or 99 KiB SMEM MLA tiles onto C600 Wave64.",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": ["maca", "xcore1500", "c600"],
+    "wave_mode": "wave64",
+    "dsl": ["maca", "triton", "cuda"],
+    "operators": ["mla_paged_decode", "mla_paged_prefill_causal", "flash_mla"],
+    "dtypes": ["fp8", "bf16", "fp16", "fp32"],
+    "regimes": ["decode", "prefill", "split_kv"]
+  },
+  "when_conditions": {
+    "when_narrow": "DeepSeek FlashMLA 656B compressed KV page decode/prefill on MACA C600 (xcore1500) Wave64 with 64 KiB WSM budget",
+    "when_broad": "Paged latent multi-query attention with Split-KV LSE combine on Wave64 GPUs"
+  },
+  "index_summary": "C600 Wave64 FlashMLA 656B paged KV: share one 512+64 compressed KV page load across 16 MQA query heads, stage async128 tiles with STOP_REORDERING() + arrive_gvmcnt into 16-32 KiB padded WSM (128->132 stride), run 16x16x16bf16 MMA with FP32 accum, and mask Stage-2 mid_out loads by (lse > -inf).",
+  "payload": {
+    "failure_category": "wsm_overflow_and_empty_split_nan",
+    "symptom_or_when_to_use": "Per-head MLA kernels reload the 656B page (512B NoPE + 128B RoPE + 16B scales) 16x, CUDA-ported 99 KiB tiles overflow the 64 KiB WSM budget, or Stage-2 Split-KV combine yields NaNs on ragged short sequences.",
+    "mechanism": "Packing 16 MQA query heads sharing one compressed KV page into one CTA cuts KV DRAM reads 16x. On Wave64, async128 (__builtin_mxc_load_global_async128) paired with STOP_REORDERING() and __builtin_mxc_arrive_gvmcnt hides HBM latency while keeping per-CTA WSM <= 32 KiB preserves multi-CTA occupancy. Padding power-of-2 WSM rows avoids bank conflicts, and load-masking mid_out by (lse > -inf) stops uninitialized VRAM NaN/Inf * 0.0 poisoning.",
+    "procedure_or_alternative": "In FlagTree-Triton use BLOCK_N=32..64, BLOCK_D>=64, num_warps=4, num_stages=1..2 and mask Stage-2 mid_out loads with (lse > -inf), other=0.0. When Triton stalls below memory roofline, escalate to MACA C++ using async128 + compile-time [0]/[1] double buffers + STOP_REORDERING() + arrive_gvmcnt + __builtin_mxc_mma_16x16x16bf16 with FP32 accumulation and 1-arg __launch_bounds__(256). Read prop.multiProcessorCount at runtime for Split-KV grid sizing; audit MTregs/STregs/WSM/spill via mxcc --dlink-asm.",
+    "memory_and_do_no_harm_contract": "Zero hardcoded NVIDIA SM counts (KP23) or 0xffffffffu masks (KP11). Never assume unzeroed mcMalloc >= 2 MB is zero-initialized (KP22). On xcore1000 (C500/C550), disable native FP8 and use BF16/FP16 or W8A8."
+  },
+  "provenance": {
+    "source_ref": "kb/flash-mla-split-kv-lse.md"
+  }
+}

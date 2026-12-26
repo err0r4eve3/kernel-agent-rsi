@@ -1,0 +1,11 @@
+{
+  "language": "python",
+  "target_backend": "maca",
+  "target_warp_size": 64,
+  "allow_native_cpp_extension": true,
+  "banned_dotted_attrs": [
+    "torch.utils.cpp_extension.load_inline"
+  ],
+  "harness_boundary": true,
+  "max_threads_per_block": 1024
+}

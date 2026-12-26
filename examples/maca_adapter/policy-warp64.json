@@ -1,0 +1,8 @@
+{
+  "language": "maca",
+  "target_backend": "maca",
+  "target_warp_size": 64,
+  "strict_portability": false,
+  "harness_boundary": true,
+  "max_threads_per_block": 1024
+}

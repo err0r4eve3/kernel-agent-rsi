@@ -1,0 +1,34 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::generic.native-cpp.triton-ceiling-escalation",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_refine",
+  "bottleneck_tags": ["LOW_OCCUPANCY_UNDERUTILIZED", "MEM_BANDWIDTH_BOUND", "REGISTER_OR_SRAM_SPILL", "VARLEN_TAIL_IMBALANCE", "LAUNCH_OVERHEAD_BOUND"],
+  "cost_veto": "Switch to native C++ (load_inline or setup.py .so) ONLY after pure Triton stalls (low Mean SOL, >=3 plateaued steps, or losing to torch.compile); enable allow_native_cpp_extension=true with mandatory -Xptxas=-v / -Rpass-analysis=kernel-resource-usage / --dlink-asm resource flags so T0 KP09/KP15/KP35 gates remain enforced.",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "generic",
+    "arch": [],
+    "dsl": ["cuda", "hip", "maca", "triton"],
+    "operators": ["moe_sum_reduce", "glm53_prefill_dense", "muse_swa_qknorm_gated_decode", "attention", "gemm", "reduction"],
+    "dtypes": ["bf16", "fp16", "fp32", "fp8"],
+    "regimes": ["decode", "prefill", "memory_bound", "compute_bound", "launch_bound"]
+  },
+  "when_conditions": {
+    "when_narrow": "Pure Triton campaign hits a compiler ceiling: low SOL (e.g. ~19% Mean SOL on decode fusion), trailing torch.compile (0.80x-0.96x on cold-cache reduction or wave-tail GEMM), or persistent spills across >=3 submissions",
+    "when_broad": "Dual-track Triton-to-native C++/CUDA/HIP/MACA escalation playbook using cached load_inline or .so extensions with lowered-IR resource feedback"
+  },
+  "index_summary": "Escalate from stalled Triton to cached native C++ (CUDA/HIP/MACA load_inline or setup.py .so) when SOL stays low, >=3 candidates plateau, or kernels trail torch.compile (e.g. moe_sum_reduce 0.96x cold BW, glm53_prefill_dense 0.80x wave-tail, muse 19.34% Mean SOL): keep T0 safety gates via allow_native_cpp_extension=true and drive edits from ptxas/amdgcn/mxcc resource+spill reports.",
+  "payload": {
+    "failure_category": "triton_compiler_ceiling",
+    "symptom_or_when_to_use": "1) Cold-cache bandwidth reduction trails Inductor (e.g. L4 moe_sum_reduce 0.960x/0.917x vs torch.compile due to suboptimal occupancy/streaming cache hints). 2) Odd-shaped GEMM loses at wave tails (e.g. glm53_prefill_dense 0.802x vs torch.compile on 58-SM tail quantization). 3) Complex fused decode plateaus below 25% Mean SOL (e.g. muse_swa_qknorm_gated_decode 44.74x vs ref yet only 19.34% Mean SOL in Triton).",
+    "mechanism": "Triton's automatic layout, shared-memory allocator, and register scheduler can hit ceilings on: explicit 128-bit vectorized streaming ld.cs/st.wb or __builtin_nontemporal_load, exact wave-tail persistent/split-K work stealing, register-pinned warp-level butterfly reductions with zero LDS, and exact async pipeline staging (cp.async / global_load / __builtin_mxc_load_global_async128) without compiler-inserted barriers.",
+    "procedure_or_alternative": "1) Check stagnation with karsi_native_cpp.detect_triton_stagnation (sol_threshold_pct=35.0, min_plateau_steps=3, vs_compile_ratio<1.0). 2) Enable policy allow_native_cpp_extension=true (never disable KP09/KP15; KP35 enforces safe flags + mandatory resource dumps). 3) Build via karsi_native_cpp.build_cached_inline using SHA-256 disk caching and backend flags: CUDA (-O3 -Xptxas=-v), HIP (-O3 -Rpass-analysis=kernel-resource-usage -save-temps), MACA (-O3 -mllvm -metaxgpu-disable-bsm-offset=0 -mllvm -metaxgpu-force-global-saddr=1 -fgpu-rdc --dlink-asm -Xmaca-device-linker --verbose). 4) Target the measured bottleneck: for cold-cache reduction maximize resident CTAs/SM with 128-bit streaming loads and zero LDS; for GEMM wave tails use persistent CTA/split-K/tail-split tiles matching runtime multiProcessorCount; for fused decode eliminate spills and inter-stage HBM roundtrips via warp-local state and overlapped async loads. 5) Feed ptxas/amdgcn/maca_asm diffs into karsi-verify diag_ir_diff to verify zero ir_noop and zero spill regression.",
+    "memory_and_do_no_harm_contract": "Never hardcode SM counts (KP23), never leak host/timing primitives inside embedded CUDA/HIP/MACA strings (KP09/KP15), and judge native C++ upgrades strictly by same-session cold-flush ABBA against both the best Triton kernel and torch.compile."
+  },
+  "provenance": {
+    "source_ref": "examples/_shared/karsi_native_cpp.py"
+  }
+}

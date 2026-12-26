@@ -148,6 +148,11 @@ pub struct PreflightPolicy {
     /// a CUDA candidate from editing its own tolerance or timing output).
     #[serde(default = "default_true")]
     pub harness_boundary: bool,
+    /// Audited dual-track opt-in (default false): allows Python candidates to invoke
+    /// `torch.utils.cpp_extension.load_inline` when embedded C++/CUDA/HIP/MACA sources
+    /// pass the full native C++ safety + KP11-KP17/KP22-KP35 lint checks.
+    #[serde(default)]
+    pub allow_native_cpp_extension: bool,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -195,6 +200,7 @@ impl Default for PreflightPolicy {
             max_threads_per_block: None,
             strict_portability: false,
             harness_boundary: true,
+            allow_native_cpp_extension: false,
         }
     }
 }

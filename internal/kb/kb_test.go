@@ -129,6 +129,60 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 			}
 		}
 	}
+
+	// Bidirectional xcore* <-> maca recall across new C600 DeepSeek Flash cards + wave64 isolation.
+	for _, macaArch := range []string{"xcore1000", "xcore1500", "xcore1600", "c600", "c600-a", "metax-maca-xcore1500", "maca"} {
+		if got := InferWaveMode(macaArch); got != "wave64" {
+			t.Fatalf("InferWaveMode(%q) = %q, want wave64", macaArch, got)
+		}
+		hits := st.SearchWithOptions("mla 656B dsa 64lane softfp8 triple bf16 singlewave gdn mtp", SearchOptions{
+			Limit:         12,
+			RequireArch:   macaArch,
+			ActiveSignals: []string{"mla_latent_kv", "precision_fail", "high_cancellation"},
+		})
+		gotIDs := make(map[string]bool, len(hits))
+		for _, h := range hits {
+			gotIDs[h.ID] = true
+			for _, a := range h.Arch {
+				if a == "sm_90" || a == "sm_80" || a == "gfx1100" {
+					t.Fatalf("RequireArch=%q leaked non-MACA card %q (%v)", macaArch, h.ID, h.Arch)
+				}
+			}
+		}
+		for _, want := range []string{
+			"karsi::maca.c600.mla.656b-wave64-paged",
+			"karsi::maca.c600.dsa.64lane-sparse-attention",
+			"karsi::maca.c600.softfp8.triple-bf16-and-gemm",
+			"karsi::maca.c600.norm-gdn-mtp.singlewave-recurrence",
+		} {
+			if !gotIDs[want] {
+				t.Fatalf("RequireArch=%q missing C600 card %q in %+v", macaArch, want, gotIDs)
+			}
+		}
+	}
+
+	// Native C++ escalation card and Wave64 CostVeto guardrails on generic Triton cards.
+	escHits := st.Search("moe_sum_reduce glm53_prefill_dense muse load_inline", 5)
+	foundEsc := false
+	for _, h := range escHits {
+		if h.ID == "karsi::generic.native-cpp.triton-ceiling-escalation" {
+			foundEsc = true
+		}
+	}
+	if !foundEsc {
+		t.Fatalf("expected native-cpp escalation card in top 5 hits, got %+v", escHits)
+	}
+	for _, gid := range []string{
+		"karsi::generic.triton.flash-attention-split-kv",
+		"karsi::generic.triton.mla-16head-mqa-shared-ckv-prefill",
+		"karsi::generic.triton.deltanet-chunked-vsliced-recurrence",
+		"karsi::generic.triton.high-leverage-structural-laws",
+	} {
+		card, ok := st.Get(gid)
+		if !ok || card.CostVeto == "" {
+			t.Fatalf("expected non-empty CostVeto on generic card %q (ok=%v veto=%q)", gid, ok, card.CostVeto)
+		}
+	}
 }
 
 func TestDiscoverDir(t *testing.T) {

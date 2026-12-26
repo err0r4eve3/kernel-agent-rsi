@@ -46,3 +46,12 @@ Use `regime` (`decode_memory`, `prefill_compute`, `launch_bound`), `headroom_us`
 `sweep-spec.json` is a `--tune-space` example for `kernel-agent-rsi autotune`; rename its keys to the parameters of your template.
 
 Set the timeouts and context window for a slow self-hosted model as described in [docs/codex-bundle.md](../../docs/codex-bundle.md).
+
+## 3. Dual-Track Escalation (Triton Ceiling → Native C++/MACA/HIP/CUDA)
+
+When pure Triton stalls at low SOL, plateaus across >=3 submissions, or trails `torch.compile`:
+
+1. Evaluate stagnation via `examples/_shared/karsi_native_cpp.py` (`detect_triton_stagnation`) and query KB card `karsi::generic.native-cpp.triton-ceiling-escalation`.
+2. Switch the T0 lint policy to `allow_native_cpp_extension: true` (`examples/maca_adapter/policy-native-cpp-maca.json` or `examples/adapters/policy-native-cpp-{cuda,hip}.json`). Embedded C++/CUDA/HIP/MACA strings remain guarded by `KP09`, `KP15`, and `KP35`.
+3. Build through `build_cached_inline` so SHA-256 `.so` caching, lowered IR exports (`.ptx`, `.amdgcn`, `.dlink-asm`), and register/spill/MMA/wait-distance diagnostics feed straight into `karsi-verify diag_ir_diff`.
+4. For C600 (`xcore1500`) starter templates covering FlashMLA `656B`, DSA `64-lane`, Soft-FP8 GEMM/MoE, and single-wave Norm+GDN/MTP, start from `examples/maca_adapter/skeletons/` (both FlagTree-Triton and MACA C++ tracks).

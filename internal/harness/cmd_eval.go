@@ -5,16 +5,46 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
+
+// ShadowCampaignConfig configures a real weak-model micro-campaign replay evaluator
+// running inside $HOME-isolated sandboxes and reading real sessions.jsonl token counts
+// plus CONFIRMED speedup ratios from report.json.
+type ShadowCampaignConfig struct {
+	BinaryPath      string        `json:"binary_path"`
+	Agent           string        `json:"agent"`
+	Model           string        `json:"model"`
+	KBDir           string        `json:"kb_dir,omitempty"`
+	ArchSpecPath    string        `json:"arch_spec_path,omitempty"`
+	LintPolicyPath  string        `json:"lint_policy_path,omitempty"`
+	ProxyUpstream   string        `json:"proxy_upstream,omitempty"`
+	MaxSubmissions  int           `json:"max_submissions"`
+	SessionTimeout  time.Duration `json:"session_timeout,omitempty"`
+	OpTimeout       time.Duration `json:"op_timeout,omitempty"`
+	MaxIdleSessions int           `json:"max_idle_sessions,omitempty"`
+	AgentArgs       []string      `json:"agent_args,omitempty"`
+	// TaskSpecs maps task.ID (or task.Query) to adapter/optimize/baseline paths.
+	TaskSpecs map[string]ShadowTaskSpec `json:"task_specs"`
+}
+
+// ShadowTaskSpec locates the sealed problem inputs for one shadow micro-campaign task.
+type ShadowTaskSpec struct {
+	BaselinePath string `json:"baseline_path"`
+	AdapterSpec  string `json:"adapter_spec"`
+	OptimizeJSON string `json:"optimize_json"`
+}
 
 // NewCommandArmEvaluator builds a real sandbox arm evaluator that executes cmdTemplate inside
 // each arm's $HOME-isolated materialized directory via internal/proc.RunIsolated.
 // Placeholders {arm_dir}, {label}, {task_id}, and {query} are expanded per task, and stdout JSON
-// {"score": ..., "input_tokens": ..., "output_tokens": ..., "calls": ...} feeds CheckCandidateEfficiencyGate.
+// {"score": ..., "speedup": ..., "input_tokens": ..., "output_tokens": ..., "calls": ...} feeds CheckCandidateEfficiencyGate.
 func NewCommandArmEvaluator(
 	cmdTemplate string,
 	timeout time.Duration,
@@ -55,6 +85,211 @@ func NewCommandArmEvaluator(
 		}
 		return out, nil
 	}
+}
+
+// NewShadowCampaignEvaluator builds a real Stage B/C evaluator that runs kernel-agent-rsi
+// micro-campaigns inside isolated subdirectories of sandboxDir and derives metrics strictly
+// from sessions/sessions.jsonl token ledgers and CONFIRMED report.json outcomes.
+func NewShadowCampaignEvaluator(
+	cfg ShadowCampaignConfig,
+) func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+	return func(ctx context.Context, label, sandboxDir string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+		bin := strings.TrimSpace(cfg.BinaryPath)
+		if bin == "" {
+			if exe, err := os.Executable(); err == nil {
+				bin = exe
+			} else {
+				bin = "kernel-agent-rsi"
+			}
+		}
+		agent := strings.TrimSpace(cfg.Agent)
+		if agent == "" {
+			agent = "claude"
+		}
+		maxSubs := cfg.MaxSubmissions
+		if maxSubs <= 0 {
+			maxSubs = 4
+		}
+		opTimeout := cfg.OpTimeout
+		if opTimeout <= 0 {
+			opTimeout = 5 * time.Minute
+		}
+		sessTimeout := cfg.SessionTimeout
+		if sessTimeout <= 0 && opTimeout > 30*time.Second {
+			sessTimeout = opTimeout - 25*time.Second
+		} else if sessTimeout <= 0 {
+			sessTimeout = opTimeout
+		}
+		maxIdle := cfg.MaxIdleSessions
+		if maxIdle <= 0 {
+			maxIdle = 2
+		}
+
+		out := make(map[int]HarnessCaseMetric, len(tasks))
+		for idx, tk := range tasks {
+			spec, ok := cfg.TaskSpecs[tk.ID]
+			if !ok {
+				spec, ok = cfg.TaskSpecs[tk.Query]
+			}
+			if !ok {
+				return nil, fmt.Errorf("shadow evaluator missing TaskSpecs entry for task %q (query %q)", tk.ID, tk.Query)
+			}
+			shadowBase := filepath.Join(sandboxDir, fmt.Sprintf("shadow-%s-%s", sanitizeRuleSlug(label), sanitizeRuleSlug(tk.ID)))
+			shadowRoot := filepath.Join(shadowBase, "karsi-root")
+			shadowWS := filepath.Join(shadowBase, "ws")
+			emptyKB := filepath.Join(shadowBase, "empty-kb")
+			for _, d := range []string{shadowRoot, shadowWS, emptyKB} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					return nil, err
+				}
+			}
+			kbDir := emptyKB
+			if label != "no_harness" && strings.TrimSpace(cfg.KBDir) != "" {
+				kbDir = strings.TrimSpace(cfg.KBDir)
+			}
+			campID := fmt.Sprintf("sh-%s-%d", sanitizeRuleSlug(tk.ID), idx)
+			startArgs := []string{
+				bin, "campaign", "start",
+				"--root", shadowRoot,
+				"--campaign", campID,
+				"--baseline", spec.BaselinePath,
+				"--adapter-spec", spec.AdapterSpec,
+				"--config", spec.OptimizeJSON,
+				"--kb-dir", kbDir,
+				"--max-submissions", fmt.Sprintf("%d", maxSubs),
+			}
+			if strings.TrimSpace(cfg.ArchSpecPath) != "" {
+				startArgs = append(startArgs, "--arch-spec", strings.TrimSpace(cfg.ArchSpecPath))
+			}
+			if strings.TrimSpace(cfg.LintPolicyPath) != "" {
+				startArgs = append(startArgs, "--lint-policy", strings.TrimSpace(cfg.LintPolicyPath))
+			}
+			if res, err := proc.RunIsolated(ctx, proc.RunOptions{
+				Command:        startArgs,
+				Dir:            shadowWS,
+				Env:            []string{"KARSI_KB_DIR=" + kbDir},
+				Timeout:        2 * time.Minute,
+				TermGrace:      5 * time.Second,
+				InheritSecrets: true,
+				GuardOrphans:   true,
+			}); err != nil || res.ExitCode != 0 {
+				return nil, fmt.Errorf("shadow campaign start failed for %s/%s (exit %d): %w (%s)",
+					label, tk.ID, res.ExitCode, err, strings.TrimSpace(string(res.Stderr)))
+			}
+
+			runArgs := []string{
+				bin, "campaign", "run",
+				"--root", shadowRoot,
+				"--campaign", campID,
+				"--agent", agent,
+				"--workspace", shadowWS,
+				"--session-timeout", sessTimeout.String(),
+				"--max-idle-sessions", fmt.Sprintf("%d", maxIdle),
+			}
+			if strings.TrimSpace(cfg.Model) != "" {
+				runArgs = append(runArgs, "--model", strings.TrimSpace(cfg.Model))
+			}
+			if label != "no_harness" {
+				runArgs = append(runArgs, "--harness-dir", sandboxDir)
+			}
+			if strings.TrimSpace(cfg.ProxyUpstream) != "" {
+				runArgs = append(runArgs, "--proxy-upstream", strings.TrimSpace(cfg.ProxyUpstream))
+			}
+			if len(cfg.AgentArgs) > 0 {
+				runArgs = append(runArgs, "--")
+				runArgs = append(runArgs, cfg.AgentArgs...)
+			}
+			runRes, _ := proc.RunIsolated(ctx, proc.RunOptions{
+				Command:        runArgs,
+				Dir:            shadowWS,
+				Env:            []string{"KARSI_KB_DIR=" + kbDir},
+				Timeout:        opTimeout,
+				TermGrace:      10 * time.Second,
+				InheritSecrets: true,
+				GuardOrphans:   true,
+			})
+			reportPath := filepath.Join(shadowBase, "report.json")
+			if len(bytes.TrimSpace(runRes.Stdout)) > 0 {
+				_ = os.WriteFile(reportPath, runRes.Stdout, 0o644)
+			}
+			if !bytes.Contains(runRes.Stdout, []byte(`"closed"`)) {
+				finRes, ferr := proc.RunIsolated(ctx, proc.RunOptions{
+					Command: []string{
+						bin, "campaign", "finish",
+						"--root", shadowRoot,
+						"--campaign", campID,
+						"--stop",
+					},
+					Dir:            shadowWS,
+					Env:            []string{"KARSI_KB_DIR=" + kbDir},
+					Timeout:        3 * time.Minute,
+					TermGrace:      10 * time.Second,
+					InheritSecrets: true,
+					GuardOrphans:   true,
+				})
+				if ferr == nil && len(bytes.TrimSpace(finRes.Stdout)) > 0 {
+					_ = os.WriteFile(reportPath, finRes.Stdout, 0o644)
+				}
+			}
+			m, merr := ParseShadowCampaignMetric(filepath.Join(shadowRoot, campID), reportPath)
+			if merr != nil {
+				return nil, fmt.Errorf("shadow metric parse failed for %s/%s: %w", label, tk.ID, merr)
+			}
+			out[idx] = m
+		}
+		return out, nil
+	}
+}
+
+// ParseShadowCampaignMetric extracts real token counts from sessions/sessions.jsonl
+// (via datarsi.LoadSessionTokenLedger) and CONFIRMED speedup/score from report.json.
+func ParseShadowCampaignMetric(campaignDir, reportJSONPath string) (HarnessCaseMetric, error) {
+	raw, err := os.ReadFile(reportJSONPath)
+	if err != nil {
+		return HarnessCaseMetric{}, fmt.Errorf("read shadow report %s: %w", reportJSONPath, err)
+	}
+	var rep struct {
+		State    string `json:"state"`
+		Champion *struct {
+			Verdict           string  `json:"verdict"`
+			GainVsBaselinePct float64 `json:"gain_vs_baseline_pct"`
+		} `json:"champion"`
+		Efficiency *struct {
+			ValidTimedSubmissions int `json:"valid_timed_submissions"`
+		} `json:"efficiency"`
+		Budget struct {
+			SubmissionsUsed int     `json:"submissions_used"`
+			GPUSecondsUsed  float64 `json:"gpu_seconds_used"`
+		} `json:"budget"`
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return HarnessCaseMetric{}, fmt.Errorf("decode shadow report %s: %w", reportJSONPath, err)
+	}
+	m := HarnessCaseMetric{
+		Score:      0.0,
+		Speedup:    1.0,
+		Candidates: rep.Budget.SubmissionsUsed,
+		GPUSeconds: rep.Budget.GPUSecondsUsed,
+	}
+	if rep.Champion != nil && strings.EqualFold(strings.TrimSpace(rep.Champion.Verdict), "CONFIRMED") {
+		m.Score = 1.0
+		if rep.Champion.GainVsBaselinePct > 0 && rep.Champion.GainVsBaselinePct < 100.0 {
+			m.Speedup = 1.0 / (1.0 - rep.Champion.GainVsBaselinePct/100.0)
+		}
+	}
+	validSubs := 0
+	if rep.Efficiency != nil {
+		validSubs = rep.Efficiency.ValidTimedSubmissions
+	}
+	if ledger := datarsi.LoadSessionTokenLedger(campaignDir, validSubs); ledger != nil {
+		m.UncachedInputTokens = ledger.UncachedInputTokens
+		m.CacheCreationTokens = ledger.CacheCreationTokens
+		m.CachedInputTokens = ledger.CacheReadTokens
+		m.InputTokens = ledger.UncachedInputTokens + ledger.CacheCreationTokens + ledger.CacheReadTokens
+		m.OutputTokens = ledger.OutputTokens
+		m.Calls = ledger.APICalls
+	}
+	return m, nil
 }
 
 func parseEvalCommandOutput(stdout []byte) (HarnessCaseMetric, error) {

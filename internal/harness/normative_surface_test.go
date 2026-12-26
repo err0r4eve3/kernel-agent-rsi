@@ -66,7 +66,7 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 		t.Fatalf("expected base + evolved Stop hooks (len=2), got %+v", hooksDoc)
 	}
 
-	// 3. Header-only stub candidate ("# Slow->Fast Lessons") must FAIL non-tautological DB tasks.
+	// 3. DB task synthesis emits real KernelSource+ExpectReject corpus tasks only (never markdown headers or prose tokens).
 	_, _ = datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{
 		{
 			EpisodeID:   "ep-real-gain",
@@ -76,25 +76,53 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 			Verdict:     "GAIN",
 			SpeedupPct:  31.5,
 			BeforeSlice: "grid = (M, N)",
-			AfterSlice:  "grid = (M,)",
+			AfterSlice:  "import triton\nimport triton.language as tl\n@triton.jit\ndef k(p): pass\n",
 			DiffHunk:    "-grid = (M, N)\n+BLOCK_ROW = 256\n",
 		},
 	}, datarsi.IngestOptions{CampaignID: "c-non-taut", ArchTag: "gfx1100"})
 	_, _ = datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "c-non-taut", ArchTag: "gfx1100"})
 
 	tasks := synthesizeEvalTasksFromDB(ctx, db, "c-non-taut")
-	for _, tk := range tasks {
-		for _, req := range tk.RequiredTokens {
-			if strings.HasPrefix(req, "# ") {
-				t.Fatalf("synthesizeEvalTasksFromDB still contains tautological markdown header %q", req)
-			}
-		}
+	if len(tasks) == 0 || !allCorpusTasks(tasks) {
+		t.Fatalf("expected synthesizeEvalTasksFromDB to return only KernelSource+ExpectReject corpus tasks, got %+v", tasks)
 	}
-	headerStubScores := defaultEvaluateArm(Tree{
-		"kb/slow-fast-lessons.md": "# Slow->Fast Lessons (Data RSI)\n# Repeated Failure Guards\n",
-	}, tasks)
-	if headerStubScores[0] != 0.0 {
-		t.Fatalf("header-only stub must score 0.0 without real diff evidence, got %v", headerStubScores[0])
+	if _, err := evaluateCorpusTasks(Tree{"kb/slow-fast-lessons.md": "# Slow->Fast Lessons\n"}, []HarnessEvalTask{{ID: "bad-prose"}}); err == nil {
+		t.Fatalf("expected evaluateCorpusTasks to fail closed on non-corpus task")
+	}
+
+	// 4. ParseShadowCampaignMetric reads real sessions.jsonl tokens + CONFIRMED speedup ratio from report.json.
+	shCampDir := t.TempDir()
+	shSessDir := filepath.Join(shCampDir, "sessions")
+	if err := os.MkdirAll(shSessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shSessDir, "001.log"), []byte(
+		`{"type":"assistant","message":{"usage":{"input_tokens":1200,"cache_creation_input_tokens":200,"cache_read_input_tokens":3000,"output_tokens":450}}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shSessDir, "sessions.jsonl"), []byte(`{"session":1,"log":"001.log"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shReport := filepath.Join(shCampDir, "report.json")
+	if err := os.WriteFile(shReport, []byte(`{"state":"closed","champion":{"verdict":"CONFIRMED","gain_vs_baseline_pct":50.0},"efficiency":{"valid_timed_submissions":3},"budget":{"submissions_used":4,"gpu_seconds_used":12.5}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sm, err := ParseShadowCampaignMetric(shCampDir, shReport)
+	if err != nil {
+		t.Fatalf("ParseShadowCampaignMetric: %v", err)
+	}
+	if sm.Score != 1.0 || sm.Speedup < 1.99 || sm.Speedup > 2.01 || sm.UncachedInputTokens != 1200 || sm.CachedInputTokens != 3000 || sm.OutputTokens != 450 || sm.InputTokens != 4400 {
+		t.Fatalf("unexpected shadow campaign metric: %+v", sm)
+	}
+	// NOT_CONFIRMED report must score 0.0 and speedup 1.0.
+	unconfReport := filepath.Join(shCampDir, "report_unconf.json")
+	if err := os.WriteFile(unconfReport, []byte(`{"state":"closed","champion":{"verdict":"NOT_CONFIRMED","gain_vs_baseline_pct":40.0},"budget":{"submissions_used":4}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	um, err := ParseShadowCampaignMetric(shCampDir, unconfReport)
+	if err != nil || um.Score != 0.0 || um.Speedup != 1.0 {
+		t.Fatalf("expected NOT_CONFIRMED scored 0.0/1.0x, got %+v err=%v", um, err)
 	}
 
 	// 4. Real NewCommandArmEvaluator sandbox script execution + token efficiency gate.

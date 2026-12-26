@@ -18,13 +18,28 @@ import (
 )
 
 // HarnessEvalTask defines one evaluation task for the $HOME-isolated 3-arm harness gate.
+// Real-boundary evaluation uses either Stage A kernel corpus checks (KernelSource + ExpectReject)
+// or Stage B/C sandbox replay evaluators (EvaluateArmMetrics / NewShadowCampaignEvaluator).
 type HarnessEvalTask struct {
-	ID              string   `json:"id"`
-	Query           string   `json:"query"`
-	RequiredTokens  []string `json:"required_tokens,omitempty"`
-	ForbiddenTokens []string `json:"forbidden_tokens,omitempty"`
-	KernelSource    string   `json:"kernel_source,omitempty"`
-	ExpectReject    *bool    `json:"expect_reject,omitempty"`
+	ID           string `json:"id"`
+	Query        string `json:"query"`
+	KernelSource string `json:"kernel_source,omitempty"`
+	ExpectReject *bool  `json:"expect_reject,omitempty"`
+}
+
+// StageAGateReceipt captures deterministic static/corpus verification performed before Stage B/C replay.
+type StageAGateReceipt struct {
+	Passed             bool              `json:"passed"`
+	AlwaysOnBytes      int               `json:"always_on_bytes"`
+	AlwaysOnMaxBytes   int               `json:"always_on_max_bytes"`
+	CleanTotal         int               `json:"clean_total"`
+	CleanPassed        int               `json:"clean_passed"`
+	FalsePositives     []string          `json:"false_positives,omitempty"`
+	AdversarialTotal   int               `json:"adversarial_total"`
+	AdversarialCaught  int               `json:"adversarial_caught"`
+	Recall             float64           `json:"recall"`
+	PortabilityErrors  []string          `json:"portability_errors,omitempty"`
+	RejectedCandidates map[string]string `json:"rejected_candidates,omitempty"`
 }
 
 // HarnessArmOutcome records one arm's per-task scores and whole-trajectory token metrics across a split.
@@ -34,6 +49,7 @@ type HarnessArmOutcome struct {
 	CaseMetrics              map[int]HarnessCaseMetric `json:"case_metrics,omitempty"`
 	Passed                   int                       `json:"passed"`
 	TotalScore               float64                   `json:"total_score,omitempty"`
+	GeomeanSpeedup           float64                   `json:"geomean_speedup,omitempty"`
 	TotalInputTokens         int                       `json:"total_input_tokens,omitempty"`
 	TotalOutputTokens        int                       `json:"total_output_tokens,omitempty"`
 	TotalTokens              int                       `json:"total_tokens,omitempty"`
@@ -69,6 +85,8 @@ type HarnessRSIConfig struct {
 	CleanKernelDir            string  // optional directory of real legal kernels requiring zero false positives
 	AdversarialKernelDir      string  // optional directory of real adversarial/buggy kernels for T0+rule recall
 	LintPolicyPath            string  // optional verify.PreflightPolicy JSON path for corpus evaluation
+	RequireCorpusGate         bool    // fail closed if CleanKernelDir or AdversarialKernelDir is missing
+	StageAOnly                bool    // restrict promotion to verified verifier_rules.json changes against real kernel corpus
 	DisableAblationPrune      bool    // disable RRSI leave-one-file-out pruning of zero-gain bundled edits
 	EvaluateArm               func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
 	EvaluateArmMetrics        func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
@@ -85,6 +103,7 @@ type HarnessRSIGateReceipt struct {
 	AdoptedLabel           string                       `json:"adopted_label"`
 	AdoptedAnonID          string                       `json:"adopted_anon_id,omitempty"`
 	SurfaceHash            string                       `json:"surface_hash"`
+	StageA                 *StageAGateReceipt           `json:"stage_a,omitempty"`
 	ParetoWinners          []string                     `json:"pareto_winners,omitempty"`
 	ScreenSkippedExpansion []string                     `json:"screen_skipped_expansion,omitempty"`
 	Finalists              []string                     `json:"finalists,omitempty"`
@@ -219,69 +238,68 @@ func materializeTree(root string, tree Tree) error {
 	return nil
 }
 
-func defaultEvaluateArm(tree Tree, tasks []HarnessEvalTask) map[int]float64 {
-	var all strings.Builder
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
+func isCorpusOnlyTask(tk HarnessEvalTask) bool {
+	return tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != ""
+}
+
+func allCorpusTasks(tasks []HarnessEvalTask) bool {
+	if len(tasks) == 0 {
+		return false
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		// Match strictly against materialized file contents, never relative paths/filenames,
-		// so an empty or stub file named after the target token scores 0.0.
-		all.WriteString(tree[k])
-		all.WriteByte('\n')
+	for _, tk := range tasks {
+		if !isCorpusOnlyTask(tk) {
+			return false
+		}
 	}
-	hay := strings.ToLower(all.String())
+	return true
+}
+
+func treeOnlyChangedRules(base, cand Tree) bool {
+	diff := DiffTrees(base, cand)
+	for _, bucket := range []string{"added", "modified", "removed"} {
+		for _, p := range diff[bucket] {
+			if p != "kb/verifier_rules.json" && p != "verifier_rules.json" && p != "rules/verifier_rules.json" {
+				return false
+			}
+		}
+	}
+	return len(diff["added"])+len(diff["modified"])+len(diff["removed"]) > 0
+}
+
+// evaluateCorpusTasks runs real Rust karsi-verify + declarative verifier_rules.json evaluation.
+// Substring self-grading has been permanently removed: non-corpus tasks fail closed with an error.
+func evaluateCorpusTasks(tree Tree, tasks []HarnessEvalTask) (map[int]float64, error) {
+	if !allCorpusTasks(tasks) {
+		return nil, fmt.Errorf("real evaluator required for non-corpus tasks: substring self-grading has been removed; supply EvaluateArmMetrics (--eval-cmd / --shadow-config) or KernelSource+ExpectReject corpus tasks")
+	}
 	rules := parseRulesFromTree(tree)
 	hasTree := len(tree) > 0
 	var vc *verify.Client
-	for _, tk := range tasks {
-		if tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != "" && hasTree {
-			if c, err := verify.NewClient(""); err == nil {
-				vc = c
-				defer vc.Close()
-			}
-			break
+	if hasTree {
+		c, err := verify.NewClient("")
+		if err != nil {
+			return nil, fmt.Errorf("init rust verifier for corpus evaluation: %w", err)
 		}
+		vc = c
+		defer vc.Close()
 	}
 	scores := make(map[int]float64, len(tasks))
 	for i, tk := range tasks {
-		if tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != "" {
-			if !hasTree || vc == nil {
-				scores[i] = 0.0
-				continue
-			}
-			rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, nil, rules, true)
-			if lerr == nil && rejected == *tk.ExpectReject {
-				scores[i] = 1.0
-			} else {
-				scores[i] = 0.0
-			}
+		if !hasTree || vc == nil {
+			scores[i] = 0.0
 			continue
 		}
-		ok := true
-		for _, req := range tk.RequiredTokens {
-			if !strings.Contains(hay, strings.ToLower(req)) {
-				ok = false
-				break
-			}
+		rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, nil, rules, true)
+		if lerr != nil {
+			return nil, lerr
 		}
-		if ok {
-			for _, forbid := range tk.ForbiddenTokens {
-				if strings.Contains(hay, strings.ToLower(forbid)) {
-					ok = false
-					break
-				}
-			}
-		}
-		if ok {
+		if rejected == *tk.ExpectReject {
 			scores[i] = 1.0
 		} else {
 			scores[i] = 0.0
 		}
 	}
-	return scores
+	return scores, nil
 }
 
 func backupAndApplyLive(stateDir, liveDir, versionID string, next Tree) error {
@@ -399,8 +417,26 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		return rec, nil
 	}
 
+	// Fail closed immediately if real-boundary evaluator requirements are unmet.
+	hasExternalEval := cfg.EvaluateArmMetrics != nil || cfg.EvaluateArm != nil
+	if !hasExternalEval && !allCorpusTasks(cfg.Tasks) {
+		return rec, fmt.Errorf("real evaluator required for non-corpus tasks: substring self-grading has been removed; supply EvaluateArmMetrics (--eval-cmd / --shadow-config) or KernelSource+ExpectReject corpus tasks")
+	}
+	if cfg.RequireCorpusGate && (strings.TrimSpace(cfg.CleanKernelDir) == "" || strings.TrimSpace(cfg.AdversarialKernelDir) == "") {
+		rec.Approved = false
+		rec.Reasons = append(rec.Reasons, "stage_a_failed: RequireCorpusGate requires both CleanKernelDir and AdversarialKernelDir")
+		return rec, nil
+	}
+
 	// Build candidate trees: reflective (invariant/domain) + caller ExtraCandidates.
 	candidates := map[string]Tree{"baseline": base.Clone()}
+	stageARec := &StageAGateReceipt{
+		AlwaysOnBytes:      len(AlwaysOnText(cfg.Spec, base)),
+		AlwaysOnMaxBytes:   cfg.Spec.AlwaysOnMaxBytes,
+		PortabilityErrors:  checkPortabilityBoundary(cfg.Spec, base),
+		RejectedCandidates: map[string]string{},
+	}
+	rec.StageA = stageARec
 	invUpd, domUpd, err := ProposeReflectiveCandidates(ctx, db, cfg.Spec, base, cfg.CampaignID)
 	if err != nil {
 		return rec, err
@@ -413,7 +449,15 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		AutoTrigger(cfg.Spec, cand)
 		errs := ValidateSurface(cfg.Spec, cand)
 		if len(errs) > 0 {
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s rejected by surface validator: %s", label, strings.Join(errs, "; ")))
+			msg := fmt.Sprintf("candidate %s rejected by surface validator: %s", label, strings.Join(errs, "; "))
+			rec.Reasons = append(rec.Reasons, msg)
+			stageARec.RejectedCandidates[label] = strings.Join(errs, "; ")
+			return
+		}
+		if (cfg.StageAOnly || !hasExternalEval) && !treeOnlyChangedRules(base, cand) {
+			msg := fmt.Sprintf("candidate %s rejected in Stage-A/corpus-only mode: non-rule harness surface edits require real Stage B/C evaluator", label)
+			rec.Reasons = append(rec.Reasons, msg)
+			stageARec.RejectedCandidates[label] = msg
 			return
 		}
 		candidates[label] = cand
@@ -427,14 +471,57 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		addValidated(lbl, upd)
 	}
 
-	// Materialize no_harness, baseline, and valid candidates in isolated sandbox outside $HOME.
+	// Stage A (mandatory before ANY Stage B/C replay): real-kernel corpus zero-FP + non-regressing recall
+	// evaluated on the resolved `base` tree and every validated candidate.
 	var baseCorpus CorpusGateReport
 	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
-		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(cfg.BaseTree), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(base), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if berr != nil {
 			return rec, berr
 		}
 		baseCorpus = bc
+		stageARec.CleanTotal = bc.CleanTotal
+		stageARec.CleanPassed = bc.CleanPassed
+		stageARec.FalsePositives = bc.FalsePositives
+		stageARec.AdversarialTotal = bc.AdversarialTotal
+		stageARec.AdversarialCaught = bc.AdversarialCaught
+		stageARec.Recall = bc.Recall
+		if len(bc.FalsePositives) > 0 {
+			stageARec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("stage_a_failed: baseline caused clean-corpus false positives: %v", bc.FalsePositives))
+			return rec, nil
+		}
+		if cfg.RequireCorpusGate && bc.CleanTotal == 0 {
+			stageARec.Passed = false
+			rec.Reasons = append(rec.Reasons, "stage_a_failed: CleanKernelDir contains 0 legal kernels")
+			return rec, nil
+		}
+		stageARec.Passed = true
+		for lbl := range candidates {
+			if lbl == "baseline" {
+				continue
+			}
+			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(candidates[lbl]), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+			if cerr != nil {
+				return rec, cerr
+			}
+			if len(crep.FalsePositives) > 0 {
+				msg := fmt.Sprintf("stage_a clean-corpus false positives: %v", crep.FalsePositives)
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s rejected before Stage B/C (%s)", lbl, msg))
+				stageARec.RejectedCandidates[lbl] = msg
+				delete(candidates, lbl)
+				rec.Arms[lbl] = HarnessArmOutcome{Label: lbl, CaseScores: map[int]float64{}}
+			} else if crep.AdversarialTotal > 0 && (crep.AdversarialCaught == 0 || crep.AdversarialCaught < baseCorpus.AdversarialCaught) {
+				msg := fmt.Sprintf("stage_a regressed adversarial recall (%d/%d vs baseline %d/%d)",
+					crep.AdversarialCaught, crep.AdversarialTotal, baseCorpus.AdversarialCaught, baseCorpus.AdversarialTotal)
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s rejected before Stage B/C (%s)", lbl, msg))
+				stageARec.RejectedCandidates[lbl] = msg
+				delete(candidates, lbl)
+				rec.Arms[lbl] = HarnessArmOutcome{Label: lbl, CaseScores: map[int]float64{}}
+			}
+		}
+	} else {
+		stageARec.Passed = len(stageARec.PortabilityErrors) == 0 && (cfg.Spec.AlwaysOnMaxBytes <= 0 || stageARec.AlwaysOnBytes <= cfg.Spec.AlwaysOnMaxBytes)
 	}
 	evalTokens := 0
 	evalArm := func(label, splitTag string, tree Tree, splitTasks []HarnessEvalTask) (HarnessArmOutcome, error) {
@@ -458,30 +545,14 @@ func RunHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 				return HarnessArmOutcome{}, err
 			}
 		} else {
-			scores = defaultEvaluateArm(tree, splitTasks)
-		}
-		if label != "no_harness" && (cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "") {
-			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(tree), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
-			if cerr != nil {
-				return HarnessArmOutcome{}, cerr
-			}
-			if len(crep.FalsePositives) > 0 {
-				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s caused clean-corpus false positives: %v", label, crep.FalsePositives))
-				for idx := range scores {
-					scores[idx] = 0.0
-				}
-			} else if crep.AdversarialTotal > 0 && (crep.AdversarialCaught == 0 || crep.AdversarialCaught < baseCorpus.AdversarialCaught) {
-				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s regressed adversarial recall (%d/%d vs baseline %d/%d)",
-					label, crep.AdversarialCaught, crep.AdversarialTotal, baseCorpus.AdversarialCaught, baseCorpus.AdversarialTotal))
-				for idx := range scores {
-					scores[idx] = 0.0
-				}
+			scores, err = evaluateCorpusTasks(tree, splitTasks)
+			if err != nil {
+				return HarnessArmOutcome{}, err
 			}
 		}
-		aoTok := (2*len(AlwaysOnText(cfg.Spec, tree)) + 4) / 5
 		metrics := make(map[int]HarnessCaseMetric, len(scores))
 		for idx, sc := range scores {
-			metrics[idx] = HarnessCaseMetric{Score: sc, InputTokens: aoTok, Calls: 1}
+			metrics[idx] = HarnessCaseMetric{Score: sc, Calls: 1}
 		}
 		out := SummarizeCaseMetrics(label, metrics, len(splitTasks))
 		evalTokens += out.TotalTokens
@@ -1003,69 +1074,37 @@ func loadOrDefaultBaseTree(liveDir string, spec SurfaceSpec) Tree {
 	return tree
 }
 
-func extractDiffContentToken(diff string) string {
-	for _, rawLine := range strings.Split(diff, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "@@") {
-			continue
-		}
-		if strings.HasPrefix(line, "+") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "+"))
-		}
-		if len(line) >= 6 && len(line) <= 96 {
-			return line
-		}
-	}
-	return ""
-}
-
 func synthesizeEvalTasksFromDB(ctx context.Context, db *store.DB, campaignID string) []HarnessEvalTask {
+	// Only real kernel source corpus tasks (KernelSource + ExpectReject) are synthesized.
+	// Substring token matching over prose/diff tags has been permanently removed.
 	var tasks []HarnessEvalTask
 	if db != nil {
-		if pairs, err := db.QuerySlowFastPairs(ctx, campaignID, "", "", 4); err == nil {
-			for i, p := range pairs {
-				if strings.TrimSpace(p.BottleneckTag) == "" {
+		trajs, err := datarsi.ListTrajectories(ctx, db, campaignID)
+		if err == nil {
+			for i, t := range trajs {
+				src := strings.TrimSpace(t.AfterSlice)
+				if src == "" {
 					continue
 				}
-				req := []string{p.BottleneckTag, fmt.Sprintf("speedup %+.1f%%", p.SpeedupPct)}
-				if tok := extractDiffContentToken(p.DiffHunk); tok != "" {
-					req = append(req, tok)
-				}
-				tasks = append(tasks, HarnessEvalTask{
-					ID:             fmt.Sprintf("pair-%d-%s", i, p.BottleneckTag),
-					Query:          p.BottleneckTag,
-					RequiredTokens: req,
-				})
-			}
-		}
-		if clusters, err := datarsi.ListFailureClusters(ctx, db, campaignID, 1, false); err == nil {
-			limit := len(clusters)
-			if limit > 4 {
-				limit = 4
-			}
-			for i, cl := range clusters[:limit] {
-				if strings.TrimSpace(cl.FailClass) == "" || strings.TrimSpace(cl.Signature) == "" {
-					continue
-				}
-				req := []string{cl.FailClass, cl.Signature}
-				tasks = append(tasks, HarnessEvalTask{
-					ID:             fmt.Sprintf("cluster-%d-%s", i, cl.FailClass),
-					Query:          cl.FailClass,
-					RequiredTokens: req,
-				})
-			}
-		}
-		if len(tasks) == 0 {
-			if bullets, err := db.ListActivePlaybookBullets(ctx, campaignID, 4); err == nil {
-				for i, b := range bullets {
-					if strings.TrimSpace(b.Content) == "" {
-						continue
-					}
+				if t.Verdict == "GAIN" && !t.IsAntiHackNegative {
+					wantReject := false
 					tasks = append(tasks, HarnessEvalTask{
-						ID:             fmt.Sprintf("bullet-%d", i),
-						Query:          b.Section,
-						RequiredTokens: []string{b.Section, b.Content},
+						ID:           fmt.Sprintf("corpus-clean-%d-%s", i, t.EpisodeID),
+						Query:        t.Family,
+						KernelSource: src,
+						ExpectReject: &wantReject,
 					})
+				} else if t.IsAntiHackNegative {
+					wantReject := true
+					tasks = append(tasks, HarnessEvalTask{
+						ID:           fmt.Sprintf("corpus-adv-%d-%s", i, t.EpisodeID),
+						Query:        t.FailClass,
+						KernelSource: src,
+						ExpectReject: &wantReject,
+					})
+				}
+				if len(tasks) >= 16 {
+					break
 				}
 			}
 		}

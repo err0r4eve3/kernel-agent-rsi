@@ -16,28 +16,32 @@ import (
 
 // FlywheelConfig wires one complete Data RSI -> Harness RSI -> Data Rebuild cycle.
 type FlywheelConfig struct {
-	RunID               string
-	CampaignID          string
-	ArchTag             string
-	OracleVersion       string
-	StateDir            string
-	LiveDir             string
-	OutDir              string
-	CampaignDir         string
-	MemoryRoot          string
-	SummaryPaths        []string
-	MinClusterRepeats   int
-	ExtraReplayCases    []RuleReplayCase
-	BaseTree            Tree
-	Spec                SurfaceSpec
-	HarnessTasks        []HarnessEvalTask
-	ExtraCandidates     map[string]Tree
-	EvalCmd             string
-	EvalTimeout         time.Duration
-	RegradeArtifactPath string
-	RegradeOverrides    map[string]string
-	MaxPerTemplateHash  int
-	ActiveContextBytes  int
+	RunID                string
+	CampaignID           string
+	ArchTag              string
+	OracleVersion        string
+	StateDir             string
+	LiveDir              string
+	OutDir               string
+	CampaignDir          string
+	MemoryRoot           string
+	SummaryPaths         []string
+	MinClusterRepeats    int
+	ExtraReplayCases     []RuleReplayCase
+	BaseTree             Tree
+	Spec                 SurfaceSpec
+	HarnessTasks         []HarnessEvalTask
+	ExtraCandidates      map[string]Tree
+	CleanKernelDir       string
+	AdversarialKernelDir string
+	LintPolicyPath       string
+	EvalCmd              string
+	EvalTimeout          time.Duration
+	ShadowConfig         *ShadowCampaignConfig
+	RegradeArtifactPath  string
+	RegradeOverrides     map[string]string
+	MaxPerTemplateHash   int
+	ActiveContextBytes   int
 }
 
 // FlywheelReport records receipts from all 4 flywheel stages.
@@ -138,11 +142,14 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 
 	// Stage 2: Harness RSI Surface 1 (declarative verifier rules).
 	ruleRec, err := EvolveVerifierRules(ctx, db, RuleEvolutionConfig{
-		RunID:            cfg.RunID,
-		CampaignID:       cfg.CampaignID,
-		StateDir:         cfg.StateDir,
-		MinRepeats:       cfg.MinClusterRepeats,
-		ExtraReplayCases: cfg.ExtraReplayCases,
+		RunID:                cfg.RunID,
+		CampaignID:           cfg.CampaignID,
+		StateDir:             cfg.StateDir,
+		MinRepeats:           cfg.MinClusterRepeats,
+		ExtraReplayCases:     cfg.ExtraReplayCases,
+		CleanKernelDir:       cfg.CleanKernelDir,
+		AdversarialKernelDir: cfg.AdversarialKernelDir,
+		LintPolicyPath:       cfg.LintPolicyPath,
 	})
 	if err != nil {
 		return rep, fmt.Errorf("evolve rules: %w", err)
@@ -150,6 +157,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.RuleEvolution = ruleRec
 
 	// Stage 3: Harness RSI Surface 2 (SurfaceSpec 3-arm sandbox outside $HOME).
+	// Substring self-grading has been removed: require real Stage B/C evaluator or explicit corpus tasks.
 	hrCfg := HarnessRSIConfig{
 		VersionID:            cfg.RunID,
 		CampaignID:           cfg.CampaignID,
@@ -159,17 +167,38 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		BaseTree:             cfg.BaseTree,
 		ExtraCandidates:      cfg.ExtraCandidates,
 		Tasks:                cfg.HarnessTasks,
+		CleanKernelDir:       cfg.CleanKernelDir,
+		AdversarialKernelDir: cfg.AdversarialKernelDir,
+		LintPolicyPath:       cfg.LintPolicyPath,
 		RequireNoHarnessFail: true,
 	}
-	if strings.TrimSpace(cfg.EvalCmd) != "" {
+	hasRealStageBC := false
+	if cfg.ShadowConfig != nil {
+		hrCfg.EvaluateArmMetrics = NewShadowCampaignEvaluator(*cfg.ShadowConfig)
+		hrCfg.EnforceCostGate = true
+		hasRealStageBC = true
+	} else if strings.TrimSpace(cfg.EvalCmd) != "" {
 		hrCfg.EvaluateArmMetrics = NewCommandArmEvaluator(cfg.EvalCmd, cfg.EvalTimeout)
 		hrCfg.EnforceCostGate = true
+		hasRealStageBC = true
 	}
-	hr, err := RunHarnessRSI(ctx, db, hrCfg)
-	if err != nil {
-		return rep, fmt.Errorf("run harness rsi: %w", err)
+	if !hasRealStageBC && !allCorpusTasks(cfg.HarnessTasks) {
+		rep.HarnessRSI = HarnessRSIGateReceipt{
+			Schema:       "karsi-harness-rsi-gate/v1",
+			VersionID:    cfg.RunID,
+			Timestamp:    time.Now().UTC().Format(time.RFC3339),
+			Approved:     false,
+			AdoptedLabel: "baseline",
+			Reasons:      []string{"skipped: real Stage B/C evaluator (--eval-cmd or --shadow-config) required; substring self-grading has been removed"},
+			Arms:         map[string]HarnessArmOutcome{},
+		}
+	} else {
+		hr, err := RunHarnessRSI(ctx, db, hrCfg)
+		if err != nil {
+			return rep, fmt.Errorf("run harness rsi: %w", err)
+		}
+		rep.HarnessRSI = hr
 	}
-	rep.HarnessRSI = hr
 
 	// Stage 4: Data RSI Offline audit + non-destructive regrade + 4-arm dataset rebuild.
 	audit, err := datarsi.AuditDatasetQuality(ctx, db, cfg.CampaignID)

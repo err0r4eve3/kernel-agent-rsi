@@ -34,13 +34,25 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	if err := os.WriteFile(sumPath, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := dispatch([]string{"rsi", "flywheel", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir, "--out-dir", outDir, "--summaries", sumPath, "--run-id", "cli-fw-1"}); err != nil {
-		t.Fatalf("rsi flywheel failed: %v", err)
+	if err := dispatch([]string{"rsi", "evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir}); err == nil || !strings.Contains(err.Error(), "substring self-grading") {
+		t.Fatalf("expected rsi evolve-harness without real evaluator to fail closed, got err=%v", err)
+	}
+	evalCmd := `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":420,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`
+	tasksFile := filepath.Join(tmp, "eval_tasks.json")
+	if err := os.WriteFile(tasksFile, []byte(`[{"id":"real-t1","query":"tiling-smem"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatch([]string{"rsi", "flywheel", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir, "--out-dir", outDir, "--summaries", sumPath, "--run-id", "cli-fw-1", "--eval-cmd", evalCmd}); err != nil {
+		t.Fatalf("rsi flywheel with --eval-cmd failed: %v", err)
+	}
+	liveDir2 := filepath.Join(tmp, "live2")
+	if err := dispatch([]string{"rsi", "evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir2, "--tasks", tasksFile, "--eval-cmd", evalCmd, "--version-id", "cli-hv-1"}); err != nil {
+		t.Fatalf("rsi evolve-harness with --eval-cmd failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "flywheel-report.json")); err != nil {
 		t.Fatalf("expected flywheel-report.json: %v", err)
 	}
-	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "cli-fw-1"}); err != nil {
+	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir2, "--run-id", "cli-hv-1"}); err != nil {
 		t.Fatalf("rsi rollback --kind harness failed: %v", err)
 	}
 	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "nonexistent-hv"}); err == nil {

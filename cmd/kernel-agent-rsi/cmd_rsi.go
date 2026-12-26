@@ -806,6 +806,7 @@ func cmdRSIEvolveRules(ctx context.Context, args []string) error {
 	minRepeat := fs.Int("min-repeat", 2, "minimum repeat count to mine rule")
 	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (zero-FP gate)")
 	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory")
+	policyPath := fs.String("lint-policy", "", "optional preflight lint policy JSON for Stage A corpus gate")
 	enforcerPath := fs.String("enforcers", "", "optional enforcer registry JSON path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -822,6 +823,7 @@ func cmdRSIEvolveRules(ctx context.Context, args []string) error {
 		MinRepeats:           *minRepeat,
 		CleanKernelDir:       *cleanDir,
 		AdversarialKernelDir: *advDir,
+		LintPolicyPath:       *policyPath,
 		EnforcerPath:         *enforcerPath,
 	})
 	if err != nil {
@@ -863,7 +865,9 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", store.RSIDir(""), "state directory")
 	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory consumed by campaign run")
 	versionID := fs.String("version-id", "", "optional version ID")
-	evalCmd := fs.String("eval-cmd", "", "optional command template run inside $HOME-isolated sandbox per task ({arm_dir}, {label}, {task_id}, {query})")
+	evalCmd := fs.String("eval-cmd", "", "command template run inside $HOME-isolated sandbox per task ({arm_dir}, {label}, {task_id}, {query})")
+	shadowCfgPath := fs.String("shadow-config", "", "JSON path for harness.ShadowCampaignConfig (runs real micro-campaigns reading sessions.jsonl tokens)")
+	corpusOnly := fs.Bool("corpus-only", false, "run Stage A kernel corpus rule gate only (blocks non-rule surface promotion)")
 	evalTimeout := fs.Duration("eval-timeout", 10*time.Minute, "per-task timeout when --eval-cmd is set")
 	tasksFile := fs.String("tasks", "", "optional JSON array of HarnessEvalTask items")
 	enforceCost := fs.Bool("enforce-cost-gate", false, "enforce RSI-Efficiency token cost ceilings")
@@ -871,11 +875,17 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 	requireJoint := fs.Bool("require-joint-savings", false, "require net token reduction on jointly-solved tasks")
 	maxBreakEven := fs.Int("max-break-even-tasks", 0, "optional maximum future tasks to amortize search cost")
 	improverTokens := fs.Int("improver-tokens", 0, "improver tokens spent generating harness proposals")
-	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (zero-FP gate)")
-	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory")
+	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (Stage A zero-FP gate)")
+	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory (Stage A recall gate)")
 	policyPath := fs.String("lint-policy", "", "optional preflight lint policy JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*evalCmd) == "" && strings.TrimSpace(*shadowCfgPath) == "" && !*corpusOnly {
+		return errors.New("refusing substring self-grading (removed): supply --eval-cmd, --shadow-config, or --corpus-only with --clean-dir/--adversarial-dir")
+	}
+	if *corpusOnly && (strings.TrimSpace(*cleanDir) == "" || strings.TrimSpace(*advDir) == "") {
+		return errors.New("--corpus-only requires both --clean-dir and --adversarial-dir for Stage A zero-FP verification")
 	}
 	var tasks []harness.HarnessEvalTask
 	if strings.TrimSpace(*tasksFile) != "" {
@@ -886,6 +896,18 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 		if err := json.Unmarshal(b, &tasks); err != nil {
 			return fmt.Errorf("parse --tasks %s: %w", *tasksFile, err)
 		}
+	}
+	var shadowCfg *harness.ShadowCampaignConfig
+	if strings.TrimSpace(*shadowCfgPath) != "" {
+		sb, err := os.ReadFile(*shadowCfgPath)
+		if err != nil {
+			return err
+		}
+		var parsed harness.ShadowCampaignConfig
+		if err := json.Unmarshal(sb, &parsed); err != nil {
+			return fmt.Errorf("parse --shadow-config %s: %w", *shadowCfgPath, err)
+		}
+		shadowCfg = &parsed
 	}
 	db, err := openStoreDB(*dbPath)
 	if err != nil {
@@ -907,8 +929,13 @@ func cmdRSIEvolveHarness(ctx context.Context, args []string) error {
 		CleanKernelDir:            *cleanDir,
 		AdversarialKernelDir:      *advDir,
 		LintPolicyPath:            *policyPath,
+		RequireCorpusGate:         *corpusOnly,
+		StageAOnly:                *corpusOnly,
 	}
-	if strings.TrimSpace(*evalCmd) != "" {
+	if shadowCfg != nil {
+		hrCfg.EvaluateArmMetrics = harness.NewShadowCampaignEvaluator(*shadowCfg)
+		hrCfg.EnforceCostGate = true
+	} else if strings.TrimSpace(*evalCmd) != "" {
 		hrCfg.EvaluateArmMetrics = harness.NewCommandArmEvaluator(*evalCmd, *evalTimeout)
 		hrCfg.EnforceCostGate = true
 	}
@@ -929,7 +956,11 @@ func cmdRSIFlywheel(ctx context.Context, args []string) error {
 	liveDir := fs.String("live-dir", harness.LiveHarnessDir(""), "live harness directory consumed by campaign run")
 	outDir := fs.String("out-dir", "", "output directory for flywheel report and A/B/C/D datasets")
 	evalCmd := fs.String("eval-cmd", "", "optional command template run inside $HOME-isolated sandbox per task")
+	shadowCfgPath := fs.String("shadow-config", "", "optional JSON path for harness.ShadowCampaignConfig")
 	evalTimeout := fs.Duration("eval-timeout", 10*time.Minute, "per-task timeout when --eval-cmd is set")
+	cleanDir := fs.String("clean-dir", "", "optional real legal kernel corpus directory (Stage A zero-FP gate)")
+	advDir := fs.String("adversarial-dir", "", "optional real adversarial kernel corpus directory (Stage A recall gate)")
+	policyPath := fs.String("lint-policy", "", "optional preflight lint policy JSON")
 	campaignDir := fs.String("campaign-dir", "", "optional campaign directory containing sources/<sha><ext>")
 	memRoot := fs.String("memory-root", "", "optional memory.Store root")
 	summaries := fs.String("summaries", "", "comma-separated optimize-summary.json paths")
@@ -941,28 +972,44 @@ func cmdRSIFlywheel(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var shadowCfg *harness.ShadowCampaignConfig
+	if strings.TrimSpace(*shadowCfgPath) != "" {
+		sb, err := os.ReadFile(*shadowCfgPath)
+		if err != nil {
+			return err
+		}
+		var parsed harness.ShadowCampaignConfig
+		if err := json.Unmarshal(sb, &parsed); err != nil {
+			return fmt.Errorf("parse --shadow-config %s: %w", *shadowCfgPath, err)
+		}
+		shadowCfg = &parsed
+	}
 	db, err := openStoreDB(*dbPath)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	rep, err := harness.RunFlywheelCycle(ctx, db, harness.FlywheelConfig{
-		RunID:               *runID,
-		CampaignID:          *campaignID,
-		ArchTag:             *arch,
-		OracleVersion:       *oracleVer,
-		StateDir:            *stateDir,
-		LiveDir:             *liveDir,
-		OutDir:              *outDir,
-		EvalCmd:             *evalCmd,
-		EvalTimeout:         *evalTimeout,
-		CampaignDir:         *campaignDir,
-		MemoryRoot:          *memRoot,
-		SummaryPaths:        splitCSV(*summaries),
-		RegradeArtifactPath: *regradeFile,
-		MinClusterRepeats:   *minRepeat,
-		MaxPerTemplateHash:  *maxPerTpl,
-		ActiveContextBytes:  *ctxBytes,
+		RunID:                *runID,
+		CampaignID:           *campaignID,
+		ArchTag:              *arch,
+		OracleVersion:        *oracleVer,
+		StateDir:             *stateDir,
+		LiveDir:              *liveDir,
+		OutDir:               *outDir,
+		CleanKernelDir:       *cleanDir,
+		AdversarialKernelDir: *advDir,
+		LintPolicyPath:       *policyPath,
+		EvalCmd:              *evalCmd,
+		EvalTimeout:          *evalTimeout,
+		ShadowConfig:         shadowCfg,
+		CampaignDir:          *campaignDir,
+		MemoryRoot:           *memRoot,
+		SummaryPaths:         splitCSV(*summaries),
+		RegradeArtifactPath:  *regradeFile,
+		MinClusterRepeats:    *minRepeat,
+		MaxPerTemplateHash:   *maxPerTpl,
+		ActiveContextBytes:   *ctxBytes,
 	})
 	if err != nil {
 		return err

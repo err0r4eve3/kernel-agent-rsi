@@ -262,6 +262,10 @@ run_audit() {
       echo "FAIL [C11 anti-regression-contract] internal/harness/rsi_loop.go defaultEvaluateArm concatenates filename keys into evaluation haystack; evaluate file contents tree[k] only"
       c11_bad=$((c11_bad + 1))
     fi
+    if grep -vE '^[[:space:]]*//' "$root/internal/harness/rsi_loop.go" | grep -qE '\b(RequiredTokens|ForbiddenTokens)\b'; then
+      echo "FAIL [C11 anti-regression-contract] internal/harness/rsi_loop.go re-introduced substring self-grading fields (RequiredTokens/ForbiddenTokens); use real kernel corpus or EvaluateArmMetrics"
+      c11_bad=$((c11_bad + 1))
+    fi
   fi
   if [ "$c11_bad" -eq 0 ]; then
     echo "PASS [C11 anti-regression-contract]"

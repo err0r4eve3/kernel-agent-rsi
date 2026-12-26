@@ -16,6 +16,7 @@ const (
 // plus cache-aware / GPU-time fields (arXiv:2612.36303 §4.2) for a single task under one harness candidate.
 type HarnessCaseMetric struct {
 	Score               float64 `json:"score"`
+	Speedup             float64 `json:"speedup,omitempty"`
 	InputTokens         int     `json:"input_tokens,omitempty"`
 	UncachedInputTokens int     `json:"uncached_input_tokens,omitempty"`
 	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
@@ -44,12 +45,17 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 	scores := make(map[int]float64, len(metrics))
 	passed := 0
 	var totIn, totOut, totCalls int
-	var sumScore, totCacheWeighted float64
+	var sumScore, totCacheWeighted, sumLogSpeedup float64
+	var speedupCount int
 	for idx, m := range metrics {
 		scores[idx] = m.Score
 		sumScore += m.Score
 		if m.Score >= 1.0 {
 			passed++
+		}
+		if m.Speedup > 0 {
+			sumLogSpeedup += math.Log(m.Speedup)
+			speedupCount++
 		}
 		totIn += m.InputTokens
 		totOut += m.OutputTokens
@@ -57,7 +63,10 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		totCacheWeighted += m.CacheWeightedTokenUnits()
 	}
 	totTok := totIn + totOut
-	var meanTok, meanCalls, outPerCall float64
+	var meanTok, meanCalls, outPerCall, geomeanSpeedup float64
+	if speedupCount > 0 {
+		geomeanSpeedup = math.Exp(sumLogSpeedup / float64(speedupCount))
+	}
 	if nTasks > 0 {
 		meanTok = float64(totTok) / float64(nTasks)
 		meanCalls = float64(totCalls) / float64(nTasks)
@@ -71,6 +80,7 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		CaseMetrics:              metrics,
 		Passed:                   passed,
 		TotalScore:               sumScore,
+		GeomeanSpeedup:           geomeanSpeedup,
 		TotalInputTokens:         totIn,
 		TotalOutputTokens:        totOut,
 		TotalTokens:              totTok,

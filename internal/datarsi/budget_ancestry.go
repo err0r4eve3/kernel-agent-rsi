@@ -283,6 +283,12 @@ func parseSessionLogUsage(path string, latestOnly bool, dst *SessionTokenLedger)
 	return foundAssistant
 }
 
+// LoadSessionTokenLedger aggregates billed-equivalent token usage from sessions/sessions.jsonl
+// and orphan session .log files inside campaignDir.
+func LoadSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenLedger {
+	return computeSessionTokenLedger(campaignDir, validSubs)
+}
+
 func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenLedger {
 	if campaignDir == "" {
 		return nil

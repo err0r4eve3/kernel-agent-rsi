@@ -34,6 +34,7 @@ type RuleEvolutionConfig struct {
 	ExtraReplayCases     []RuleReplayCase
 	CleanKernelDir       string // optional real legal kernel corpus directory (zero-FP gate)
 	AdversarialKernelDir string // optional real adversarial kernel directory
+	LintPolicyPath       string // optional verify.PreflightPolicy JSON path for corpus gate
 	EnforcerPath         string // optional path to rsi.EnforcerRegistry JSON
 }
 
@@ -195,6 +196,17 @@ func validateRuleSafety(r VerifierRule) error {
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Description), "disable") || strings.Contains(strings.ToLower(r.Description), "skip_oracle") {
 		return fmt.Errorf("rule %q attempts to disable verification", r.ID)
+	}
+	low := strings.ToLower(r.ID + "\n" + r.Description + "\n" + r.Pattern)
+	for _, tok := range portableBannedBenchIDs {
+		if strings.Contains(low, tok) {
+			return fmt.Errorf("rule %q violates portability boundary: hardcoded benchmark ID %q", r.ID, tok)
+		}
+	}
+	for _, tok := range portableBannedPhrases {
+		if strings.Contains(low, tok) {
+			return fmt.Errorf("rule %q violates portability boundary: non-portable phrase %q", r.ID, tok)
+		}
 	}
 	return nil
 }
@@ -508,6 +520,32 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 	if !gate.Approved {
 		rec.ActiveRules = existing
 		return rec, nil
+	}
+
+	// Stage A corpus gate: verify merged rules + Rust T0 against real kernel directories with LintPolicyPath.
+	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
+		baseCorpus, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		if berr != nil {
+			return rec, berr
+		}
+		candCorpus, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, gate.MergedRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		if cerr != nil {
+			return rec, cerr
+		}
+		if len(candCorpus.FalsePositives) > 0 {
+			rec.Approved = false
+			rec.FalsePositives = candCorpus.FalsePositives
+			rec.Errors = append(rec.Errors, fmt.Sprintf("stage_a clean-corpus false positives under T0+rules: %v", candCorpus.FalsePositives))
+			rec.ActiveRules = existing
+			return rec, nil
+		}
+		if candCorpus.AdversarialTotal > 0 && candCorpus.AdversarialCaught < baseCorpus.AdversarialCaught {
+			rec.Approved = false
+			rec.Errors = append(rec.Errors, fmt.Sprintf("stage_a regressed adversarial recall (%d/%d vs baseline %d/%d)",
+				candCorpus.AdversarialCaught, candCorpus.AdversarialTotal, baseCorpus.AdversarialCaught, baseCorpus.AdversarialTotal))
+			rec.ActiveRules = existing
+			return rec, nil
+		}
 	}
 
 	if cfg.StateDir != "" {

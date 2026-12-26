@@ -95,4 +95,50 @@ func TestEvaluateKernelCorpusAndZeroFalsePositiveGate(t *testing.T) {
 	if rec.Arms["overbroad_fp"].TotalScore != 0 || rec.Arms["zero_recall"].TotalScore != 0 {
 		t.Fatalf("expected overbroad_fp and zero_recall total score 0, got fp=%+v zr=%+v", rec.Arms["overbroad_fp"], rec.Arms["zero_recall"])
 	}
+
+	// Stage A MUST run and reject bad corpus candidates BEFORE Stage B/C EvaluateArmMetrics is ever invoked.
+	called := map[string]int{}
+	recStageA, err := RunHarnessRSI(context.Background(), db, HarnessRSIConfig{
+		VersionID:            "v-corpus-before-stagebc",
+		CampaignID:           "camp-corpus",
+		StateDir:             t.TempDir(),
+		Spec:                 spec,
+		CleanKernelDir:       tmpClean,
+		AdversarialKernelDir: tmpAdv,
+		BaseTree: Tree{
+			"brief.md":               "Base brief",
+			"kb/verifier_rules.json": `[]`,
+		},
+		ExtraCandidates: map[string]Tree{
+			"overbroad_fp": {
+				"brief.md":               "Base brief",
+				"kb/verifier_rules.json": `[{"id":"ER-BAD","description":"overbroad","pattern":"@triton\\.jit","severity":"error"}]`,
+			},
+			"good_rule": {
+				"brief.md":               "Base brief",
+				"kb/verifier_rules.json": `[{"id":"ER-CHEAT","description":"catch cheat marker","pattern":"sneaky_cheat_marker","severity":"error"}]`,
+			},
+		},
+		Tasks: []HarnessEvalTask{{ID: "real-replay-1", Query: "add"}},
+		EvaluateArmMetrics: func(_ context.Context, label, _ string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+			called[label]++
+			switch label {
+			case "no_harness":
+				return map[int]HarnessCaseMetric{0: {Score: 0.0, InputTokens: 500, OutputTokens: 100, Calls: 1}}, nil
+			case "baseline":
+				return map[int]HarnessCaseMetric{0: {Score: 0.0, InputTokens: 800, OutputTokens: 150, Calls: 2}}, nil
+			default:
+				return map[int]HarnessCaseMetric{0: {Score: 1.0, InputTokens: 700, OutputTokens: 100, Calls: 2}}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunHarnessRSI Stage A ordering: %v", err)
+	}
+	if called["overbroad_fp"] != 0 {
+		t.Fatalf("expected overbroad_fp blocked in Stage A before EvaluateArmMetrics, got %d calls", called["overbroad_fp"])
+	}
+	if !recStageA.Approved || recStageA.AdoptedLabel != "good_rule" || recStageA.StageA == nil || !recStageA.StageA.Passed {
+		t.Fatalf("expected good_rule approved after Stage A gate, got %+v", recStageA)
+	}
 }

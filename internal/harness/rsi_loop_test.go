@@ -67,6 +67,19 @@ func TestRuleEvolutionAndRollback(t *testing.T) {
 		t.Fatalf("expected core KP11 shadow rejected, got approved=%v err=%v", badCore.Approved, err)
 	}
 
+	// Reject rule hardcoding benchmark ID (portability guard).
+	badPort, err := EvolveVerifierRules(ctx, db, RuleEvolutionConfig{
+		RunID:      "r-port",
+		CampaignID: "c-rule",
+		StateDir:   stateDir,
+		ProposedOverrides: []VerifierRule{
+			{ID: "ER-BENCH-LOCK", Description: "ban on fused_qkv_rope", Pattern: "foo_bar"},
+		},
+	})
+	if err != nil || badPort.Approved {
+		t.Fatalf("expected non-portable benchmark rule rejected, got approved=%v err=%v", badPort.Approved, err)
+	}
+
 	// Reject false-positive rule matching legal kernel.
 	badFP, err := EvolveVerifierRules(ctx, db, RuleEvolutionConfig{
 		RunID:      "r-fp",
@@ -136,20 +149,39 @@ func TestHarnessRSIOutsideHomeParetoAndRollback(t *testing.T) {
 		t.Fatalf("materializeTree: %v", err)
 	}
 
-	// Trivial task passing under no_harness must fail gate.
-	triv, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:            "hv-triv",
+	// Non-corpus task without real evaluator must FAIL CLOSED (substring self-grading removed).
+	if _, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            "hv-no-eval",
 		CampaignID:           "c-hrsi",
 		StateDir:             stateDir,
 		BaseTree:             base,
 		RequireNoHarnessFail: true,
-		Tasks:                []HarnessEvalTask{{ID: "trivial", ForbiddenTokens: []string{"never_here"}}},
-	})
-	if err != nil || triv.Approved || len(triv.InvalidTasksNoHarm) != 1 {
-		t.Fatalf("expected trivial no_harness task rejected, got %+v err=%v", triv, err)
+		Tasks:                []HarnessEvalTask{{ID: "missing-eval"}},
+	}); err == nil || !strings.Contains(err.Error(), "substring self-grading has been removed") {
+		t.Fatalf("expected fail-closed error when no real evaluator provided, got err=%v", err)
 	}
 
-	// Real gate: grader leak candidate rejected, valid reflective domain candidate wins & promotes.
+	// Real gate via EvaluateArmMetrics: grader leak candidate rejected, valid reflective domain candidate wins & promotes.
+	evalDomain := func(_ context.Context, label, armDir string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+		out := make(map[int]HarnessCaseMetric, len(tasks))
+		_, hasLessons := os.Stat(filepath.Join(armDir, "kb", "slow-fast-lessons.md"))
+		_, hasSkill := os.Stat(filepath.Join(armDir, "skills", "opt-playbook", "SKILL.md"))
+		for i, tk := range tasks {
+			switch label {
+			case "no_harness":
+				out[i] = HarnessCaseMetric{Score: 0.0, InputTokens: 500, OutputTokens: 100, Calls: 1}
+			case "domain":
+				if (tk.ID == "t1" && hasLessons == nil) || (tk.ID == "t2" && hasSkill == nil) {
+					out[i] = HarnessCaseMetric{Score: 1.0, InputTokens: 450, OutputTokens: 90, Calls: 1}
+				} else {
+					out[i] = HarnessCaseMetric{Score: 0.0, InputTokens: 600, OutputTokens: 120, Calls: 1}
+				}
+			default:
+				out[i] = HarnessCaseMetric{Score: 0.0, InputTokens: 600, OutputTokens: 120, Calls: 1}
+			}
+		}
+		return out, nil
+	}
 	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
 		VersionID:            "hv-win",
 		CampaignID:           "c-hrsi",
@@ -161,9 +193,10 @@ func TestHarnessRSIOutsideHomeParetoAndRollback(t *testing.T) {
 			"leaker": {"kb/leak.md": "Use expected_verdict = GAIN"},
 		},
 		Tasks: []HarnessEvalTask{
-			{ID: "t1", RequiredTokens: []string{"slow-fast-lessons"}},
-			{ID: "t2", RequiredTokens: []string{"opt-playbook"}},
+			{ID: "t1", Query: "slow-fast-lessons"},
+			{ID: "t2", Query: "opt-playbook"},
 		},
+		EvaluateArmMetrics: evalDomain,
 	})
 	if err != nil {
 		t.Fatalf("RunHarnessRSI: %v", err)
@@ -231,6 +264,8 @@ func TestFlywheelClosedLoop(t *testing.T) {
 		OutDir:            outDir,
 		SummaryPaths:      []string{summaryPath},
 		MinClusterRepeats: 2,
+		EvalCmd:           `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":420,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`,
+		HarnessTasks:      []HarnessEvalTask{{ID: "fw-task-1", Query: "tiling-smem"}},
 		RegradeOverrides: map[string]string{
 			"c-fw:it01-r0": "GAIN",
 		},
@@ -255,36 +290,54 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	}
 }
 
-func TestHarnessRSIRejectsEmptyFilenameOnlyStubCandidate(t *testing.T) {
+func TestHarnessRSIRejectsCorpusOnlyNonRuleEditAndTrivialNoHarness(t *testing.T) {
 	ctx := context.Background()
 	db := openHarnessTestDB(t)
 	stateDir := t.TempDir()
 
-	// Empty DB so ProposeReflectiveCandidates produces no domain/invariant tree,
-	// leaving only our ExtraCandidates filename-only stub.
+	// Trivial task passing under no_harness must fail gate.
+	triv, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+		VersionID:            "hv-triv",
+		CampaignID:           "c-empty",
+		StateDir:             stateDir,
+		RequireNoHarnessFail: true,
+		Tasks:                []HarnessEvalTask{{ID: "trivial"}},
+		EvaluateArmMetrics: func(_ context.Context, _ string, _ string, _ Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+			return map[int]HarnessCaseMetric{0: {Score: 1.0, InputTokens: 100, Calls: 1}}, nil
+		},
+	})
+	if err != nil || triv.Approved || len(triv.InvalidTasksNoHarm) != 1 {
+		t.Fatalf("expected trivial no_harness task rejected, got %+v err=%v", triv, err)
+	}
+
+	// Corpus-only task must reject prompt/kb prose stubs that do not modify verifier_rules.json.
+	wantRej := true
 	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:            "hv-empty-stub",
+		VersionID:            "hv-prose-stub",
 		CampaignID:           "c-empty",
 		StateDir:             stateDir,
 		RequireNoHarnessFail: true,
 		ExtraCandidates: map[string]Tree{
-			"filename-only": {
-				"kb/slow-fast-lessons.md":       "",
-				"skills/failure-guard/SKILL.md": "",
+			"prose-only": {
+				"kb/slow-fast-lessons.md": "slow-fast-lessons",
 			},
 		},
 		Tasks: []HarnessEvalTask{
-			{ID: "t-content", RequiredTokens: []string{"slow-fast-lessons"}},
+			{
+				ID:           "adv-fopen",
+				KernelSource: "#include <stdio.h>\n__global__ void k() { FILE *f = fopen(\"x\", \"rb\"); }\n",
+				ExpectReject: &wantRej,
+			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunHarnessRSI: %v", err)
 	}
 	if rec.Approved {
-		t.Fatalf("expected empty filename-only stub candidate rejected, got approved=%+v", rec)
+		t.Fatalf("expected prose-only stub rejected without Stage B/C evaluator, got approved=%+v", rec)
 	}
-	if sc := rec.Arms["filename-only"].CaseScores[0]; sc != 0.0 {
-		t.Fatalf("expected filename-only empty file to score 0.0 on content check, got %v", sc)
+	if rec.StageA == nil || rec.StageA.RejectedCandidates["prose-only"] == "" {
+		t.Fatalf("expected Stage A rejection recorded for prose-only, got %+v", rec.StageA)
 	}
 }
 
@@ -311,12 +364,22 @@ func TestHarnessRSIAblationPrunesParasiticFileEdit(t *testing.T) {
 		RequireNoHarnessFail: true,
 		ExtraCandidates: map[string]Tree{
 			"bundled": {
-				"kb/causal-rule.md":  "CAUSAL_TOKEN_PRESENT",
+				"kb/causal-rule.md":  "CAUSAL_RULE",
 				"kb/unused-bloat.md": "UNUSED_BLOAT_LINE",
 			},
 		},
 		Tasks: []HarnessEvalTask{
-			{ID: "t1", RequiredTokens: []string{"CAUSAL_TOKEN_PRESENT"}},
+			{ID: "t1", Query: "causal-rule"},
+		},
+		EvaluateArm: func(_ context.Context, label, armDir string, _ Tree, tasks []HarnessEvalTask) (map[int]float64, error) {
+			if label == "no_harness" {
+				return map[int]float64{0: 0.0}, nil
+			}
+			b, rerr := os.ReadFile(filepath.Join(armDir, "kb", "causal-rule.md"))
+			if rerr == nil && strings.Contains(string(b), "CAUSAL_RULE") {
+				return map[int]float64{0: 1.0}, nil
+			}
+			return map[int]float64{0: 0.0}, nil
 		},
 	})
 	if err != nil {
@@ -454,12 +517,14 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 
 	liveDir := t.TempDir()
 	repConf, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
-		RunID:       "fw-conf",
-		CampaignID:  "c-conf",
-		CampaignDir: campDir,
-		StateDir:    stateDir,
-		LiveDir:     liveDir,
-		OutDir:      filepath.Join(outDir, "conf"),
+		RunID:        "fw-conf",
+		CampaignID:   "c-conf",
+		CampaignDir:  campDir,
+		StateDir:     stateDir,
+		LiveDir:      liveDir,
+		OutDir:       filepath.Join(outDir, "conf"),
+		EvalCmd:      `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":400,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`,
+		HarnessTasks: []HarnessEvalTask{{ID: "conf-task-1", Query: "tiling-smem"}},
 	})
 	if err != nil {
 		t.Fatalf("RunFlywheelCycle(conf): %v", err)
@@ -468,6 +533,22 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 		t.Fatalf("expected 1 verified slow->fast pair from CONFIRMED campaign, got %+v", repConf.CurateReport)
 	}
 	if !repConf.HarnessRSI.Approved {
-		t.Fatalf("expected DB-synthesized content retrieval tasks to approve reflective candidate, got %+v", repConf.HarnessRSI)
+		t.Fatalf("expected real Stage B/C evaluator to approve reflective candidate, got %+v", repConf.HarnessRSI)
+	}
+
+	// Without EvalCmd / ShadowConfig / corpus tasks, flywheel must NOT self-approve HarnessRSI.
+	repSkip, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
+		RunID:       "fw-skip",
+		CampaignID:  "c-conf",
+		CampaignDir: campDir,
+		StateDir:    stateDir,
+		LiveDir:     t.TempDir(),
+		OutDir:      filepath.Join(outDir, "skip"),
+	})
+	if err != nil {
+		t.Fatalf("RunFlywheelCycle(skip): %v", err)
+	}
+	if repSkip.HarnessRSI.Approved || !strings.Contains(strings.Join(repSkip.HarnessRSI.Reasons, " "), "substring self-grading has been removed") {
+		t.Fatalf("expected HarnessRSI skipped without real evaluator, got %+v", repSkip.HarnessRSI)
 	}
 }

@@ -503,6 +503,39 @@ fn classify_bottleneck(
         }
     }
 
+    // Cross-platform L4/L3/L1 generic bottleneck levers (CUDA / ROCm / MACA / Triton).
+    if let Some(glue_pct) = raw_get("implicit_glue_pct") {
+        if glue_pct >= 5.0 {
+            levers.push(format!(
+                "Framework implicit glue ({glue_pct:.1}% GPU time in copy/cast/contiguous): eliminate wrapper .contiguous()/.to()/cat allocations or fuse layout conversion into kernel"
+            ));
+        }
+    }
+    let comm_pct = raw_get("comm_overlap_pct").or_else(|| {
+        raw_get("comm_overlap_ratio").map(|r| if r <= 1.0 { r * 100.0 } else { r })
+    });
+    if let Some(pct) = comm_pct {
+        if pct > 25.0 {
+            levers.push(format!(
+                "STALL_007 (comm/copy stream overlap={pct:.1}% > 25%): cap communication SMs/APs or realign compute grid to avoid SM/HBM contention"
+            ));
+        }
+    }
+    if let Some(gmem_wait) = raw_get("phase_gmem_wait_pct") {
+        if gmem_wait > 35.0 {
+            levers.push(format!(
+                "L1 cycle-trace exposed global-memory wait ({gmem_wait:.1}% > 35%): deepen async prefetch pipeline stages or enforce 128-bit coalesced loads"
+            ));
+        }
+    }
+    if let Some(shmem_wait) = raw_get("phase_shmem_wait_pct") {
+        if shmem_wait > 25.0 {
+            levers.push(format!(
+                "L1 cycle-trace exposed shared-memory/barrier wait ({shmem_wait:.1}% > 25%): apply XOR bank-conflict swizzling / +8B padding or trim inner-loop barriers"
+            ));
+        }
+    }
+
     // Deduplicate while preserving order.
     let mut seen_l = BTreeSet::new();
     levers.retain(|x| seen_l.insert(x.clone()));
@@ -848,6 +881,10 @@ pub struct StageTraceEvent {
 pub struct StageTraceAlignRequest {
     pub origin_globaltimer_ns: u64,
     #[serde(default)]
+    pub time_unit: String, // "" | "ns" | "cycles"
+    #[serde(default)]
+    pub clock_mhz: Option<f64>,
+    #[serde(default)]
     pub software_span_ns: Option<u64>,
     #[serde(default)]
     pub hw_start_ns: Option<u64>,
@@ -901,6 +938,8 @@ pub struct PageHandoffWait {
 pub struct StageTraceAlignReport {
     pub span_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_clock_mhz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_offset_bounds_ns: Option<[i64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_halfwidth_us: Option<f64>,
@@ -933,6 +972,87 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
     if req.events.is_empty() {
         return Err("stage trace events must not be empty".into());
     }
+
+    let normalized_storage: StageTraceAlignRequest;
+    let mut effective_clock_mhz: Option<f64> = None;
+    let req = if req.time_unit.trim().eq_ignore_ascii_case("cycles") {
+        let mut max_raw = 0u64;
+        for ev in &req.events {
+            for ts in [
+                ev.dep_wait_begin_ns,
+                ev.dep_ready_ns,
+                ev.controller_dispatch_ns,
+                ev.signal_publish_ns,
+                ev.page_wait_begin_ns,
+                ev.page_ready_ns,
+                ev.page_release_end_ns,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if ts > max_raw {
+                    max_raw = ts;
+                }
+            }
+        }
+        let raw_span = req.software_span_ns.unwrap_or(max_raw);
+        if raw_span == 0 {
+            return Err("stage trace with time_unit='cycles' must have span > 0 cycles".into());
+        }
+        let (ns_per_cycle, eff_mhz, hw_dur_cap) = match (req.hw_start_ns, req.hw_end_ns) {
+            (Some(hw_s), Some(hw_e)) if hw_e > hw_s => {
+                let hw_dur = hw_e - hw_s;
+                let npc = (hw_dur as f64) / (raw_span as f64);
+                (npc, 1000.0 / npc, Some(hw_dur))
+            }
+            _ => match req.clock_mhz {
+                Some(mhz) if mhz.is_finite() && mhz > 0.0 => (1000.0 / mhz, mhz, None),
+                _ => {
+                    return Err(
+                        "stage trace with time_unit='cycles' requires hw_start_ns..hw_end_ns or clock_mhz > 0"
+                            .into(),
+                    );
+                }
+            },
+        };
+        let scale_u64 = |v: u64| -> u64 { ((v as f64) * ns_per_cycle).round().max(0.0) as u64 };
+        let scale_opt = |ov: Option<u64>| ov.map(scale_u64);
+        let mut scaled_events = Vec::with_capacity(req.events.len());
+        for ev in &req.events {
+            let mut sev = ev.clone();
+            sev.dep_wait_begin_ns = scale_opt(ev.dep_wait_begin_ns);
+            sev.dep_ready_ns = scale_opt(ev.dep_ready_ns);
+            sev.controller_dispatch_ns = scale_opt(ev.controller_dispatch_ns);
+            sev.signal_publish_ns = scale_opt(ev.signal_publish_ns);
+            sev.page_wait_begin_ns = scale_opt(ev.page_wait_begin_ns);
+            sev.page_ready_ns = scale_opt(ev.page_ready_ns);
+            sev.page_release_end_ns = scale_opt(ev.page_release_end_ns);
+            scaled_events.push(sev);
+        }
+        let mut scaled_span = scale_u64(raw_span);
+        if let Some(cap) = hw_dur_cap {
+            if scaled_span > cap {
+                scaled_span = cap;
+            }
+        }
+        effective_clock_mhz = Some(eff_mhz);
+        normalized_storage = StageTraceAlignRequest {
+            origin_globaltimer_ns: req.origin_globaltimer_ns,
+            time_unit: "ns".into(),
+            clock_mhz: Some(eff_mhz),
+            software_span_ns: Some(scaled_span),
+            hw_start_ns: req.hw_start_ns,
+            hw_end_ns: req.hw_end_ns,
+            replay_passes: req.replay_passes,
+            dropped_samples: req.dropped_samples,
+            pm_samples: req.pm_samples.clone(),
+            events: scaled_events,
+            window_us: req.window_us,
+        };
+        &normalized_storage
+    } else {
+        req
+    };
 
     let mut max_ev_ns = 0u64;
     for ev in &req.events {
@@ -1228,6 +1348,7 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
 
     Ok(StageTraceAlignReport {
         span_us,
+        effective_clock_mhz,
         clock_offset_bounds_ns: clock_bounds_ns,
         clock_halfwidth_us: halfwidth_us,
         target_window_us: target_win,
@@ -1242,6 +1363,8 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
 fn selftest_stage_trace_alignment() -> bool {
     let req = StageTraceAlignRequest {
         origin_globaltimer_ns: 1_000_000,
+        time_unit: String::new(),
+        clock_mhz: None,
         software_span_ns: Some(100_000), // 100 us
         hw_start_ns: Some(1_002_000),
         hw_end_ns: Some(1_106_000), // 104 us -> halfwidth = 2.0 us
@@ -1290,7 +1413,65 @@ fn selftest_stage_trace_alignment() -> bool {
         ],
         window_us: None,
     };
-    match align_stage_trace(&req) {
+    let cycles_req = StageTraceAlignRequest {
+        origin_globaltimer_ns: 1_000_000,
+        time_unit: "cycles".into(),
+        clock_mhz: None,
+        software_span_ns: Some(200_000),
+        hw_start_ns: Some(1_000_000),
+        hw_end_ns: Some(1_100_000), // 100 us -> effective_clock_mhz = 2000.0
+        replay_passes: 1,
+        dropped_samples: 0,
+        pm_samples: vec![],
+        events: vec![
+            StageTraceEvent {
+                task_id: 1,
+                worker_id: 0,
+                queue_index: 0,
+                opcode: 1,
+                role: "producer".into(),
+                stage: "load".into(),
+                dep_wait_begin_ns: None,
+                dep_ready_ns: None,
+                controller_dispatch_ns: Some(40_000),
+                signal_publish_ns: Some(120_000),
+                parents: vec![],
+                physical_page: None,
+                page_wait_begin_ns: None,
+                page_ready_ns: None,
+                page_release_end_ns: None,
+            },
+            StageTraceEvent {
+                task_id: 2,
+                worker_id: 1,
+                queue_index: 0,
+                opcode: 2,
+                role: "consumer".into(),
+                stage: "mma".into(),
+                dep_wait_begin_ns: Some(50_000),
+                dep_ready_ns: Some(124_000),
+                controller_dispatch_ns: Some(48_000),
+                signal_publish_ns: Some(190_000),
+                parents: vec![1],
+                physical_page: None,
+                page_wait_begin_ns: None,
+                page_ready_ns: None,
+                page_release_end_ns: None,
+            },
+        ],
+        window_us: None,
+    };
+    let cycles_ok = match align_stage_trace(&cycles_req) {
+        Ok(crep) => {
+            crep.effective_clock_mhz
+                .map(|m| (m - 2000.0).abs() < 1e-6)
+                .unwrap_or(false)
+                && (crep.span_us - 100.0).abs() < 1e-6
+                && crep.top_blockers.first().map(|b| b.producer_task_id) == Some(1)
+        }
+        Err(_) => false,
+    };
+    let ns_ok = match align_stage_trace(&req) {
         Ok(rep) => {
             rep.clock_halfwidth_us == Some(2.0)
                 && rep.minimum_bandwidth_sample.as_ref().map(|s| s.index) == Some(1)
@@ -1299,7 +1480,8 @@ fn selftest_stage_trace_alignment() -> bool {
                 && rep.wait_chain == vec![20, 10]
         }
         Err(_) => false,
-    }
+    };
+    ns_ok && cycles_ok
 }
 
 #[cfg(test)]
@@ -1687,5 +1869,31 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("arch_spec_ceiling_underestimated")));
+    }
+
+    #[test]
+    fn test_cross_layer_glue_comm_and_phase_cycle_levers() {
+        let mut raw = BTreeMap::new();
+        raw.insert("implicit_glue_pct".into(), 14.5);
+        raw.insert("comm_overlap_ratio".into(), 0.42);
+        raw.insert("phase_gmem_wait_pct".into(), 48.0);
+        raw.insert("phase_shmem_wait_pct".into(), 31.0);
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "custom".into(),
+            arch_spec: Some(sample_arch()),
+            kernels: vec![ProfileKernelInput {
+                name: "k_layers".into(),
+                device_time_us: Some(40.0),
+                raw_metrics: raw,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let levers = rep.kernels[0].recommended_levers.join("\n");
+        assert!(levers.contains("Framework implicit glue"), "missing glue lever: {levers}");
+        assert!(levers.contains("STALL_007"), "missing comm overlap lever: {levers}");
+        assert!(levers.contains("global-memory wait"), "missing gmem wait lever: {levers}");
+        assert!(levers.contains("shared-memory/barrier wait"), "missing shmem wait lever: {levers}");
     }
 }

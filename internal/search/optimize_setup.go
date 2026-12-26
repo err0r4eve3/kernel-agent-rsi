@@ -452,6 +452,7 @@ func (r *optimizeRun) selectHotspotCases(caseLats map[int]float64) []int {
 
 // runProfile profiles one source via the unified scheduler (ResourceProfile) so lock paths and receipts stay unified.
 func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []int, backendOverride string) (usedBackend, text, reason string) {
+	ctx, _ = store.WithCampaignSpan(ctx, r.campaignID, nonEmpty(r.activeSubID, "root"))
 	eff := strings.ToLower(strings.TrimSpace(backendOverride))
 	if eff == "" {
 		eff = strings.ToLower(strings.TrimSpace(r.cfg.ProfilerBackend))

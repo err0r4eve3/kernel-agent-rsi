@@ -437,8 +437,147 @@ def _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k: int = 4)
     return format_subkernel_hotspots(pairs, top_k=top_k)
 
 
+_IMPLICIT_GLUE_OPS = (
+    "aten::contiguous",
+    "aten::to",
+    "aten::_to_copy",
+    "aten::copy_",
+    "aten::cat",
+    "aten::clone",
+    "aten::reshape",
+)
+
+_COMM_TOKENS = ("nccl", "rccl", "mccl", "sdma", "allreduce", "allgather", "reducescatter")
+
+
+def _extract_corr_id(args) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in ("correlation", "correlation_id", "Correlation", "External id", "external_id"):
+        val = args.get(key)
+        if val not in (None, "", 0, "0"):
+            return str(val)
+    return ""
+
+
+def analyze_kineto_chrome_trace(trace_doc: dict, top_k: int = 4) -> dict:
+    """Parse a Kineto / torch.profiler Chrome Trace dict into sub-kernel hotspots, implicit glue %, and comm overlap %."""
+    events = (trace_doc or {}).get("traceEvents") or []
+    glue_ops = []
+    launches = {}
+    dev_spans = []
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        ts = float(ev.get("ts", 0.0) or 0.0)
+        name = str(ev.get("name", "") or "").strip()
+        cat = str(ev.get("cat", "") or "").strip()
+        nl = name.lower()
+        cl = cat.lower()
+        pid = str(ev.get("pid", ""))
+        tid = str(ev.get("tid", ""))
+        corr = _extract_corr_id(ev.get("args"))
+
+        if "cpu_op" in cl or nl.startswith("aten::"):
+            if any(nl == op or nl.startswith(op + "(") for op in _IMPLICIT_GLUE_OPS):
+                glue_ops.append((pid, tid, ts, ts + dur, name))
+            continue
+
+        is_runtime = (
+            "runtime" in cl
+            or "driver" in cl
+            or "launchkernel" in nl
+            or "mclaunch" in nl
+            or "culaunch" in nl
+            or "hipmodulelaunch" in nl
+            or "memcpyasync" in nl
+        )
+        if is_runtime:
+            if corr:
+                launches[corr] = (pid, tid, ts, ts + dur)
+            continue
+
+        if any(tok in cl for tok in ("host", "cpu", "python", "sync")):
+            continue
+
+        is_comm = any(tok in nl or tok in cl for tok in _COMM_TOKENS)
+        is_memcpy = "gpu_memcpy" in cl or "memcpy dtod" in nl or "catarraybatchedcopy" in nl
+        is_dev = "kernel" in cl or "gpu" in cl or "device" in cl or is_comm or is_memcpy
+        if not is_dev:
+            continue
+        dev_spans.append({
+            "name": name,
+            "tid": tid,
+            "start": ts,
+            "end": ts + dur,
+            "dur": dur,
+            "corr": corr,
+            "is_comm": is_comm,
+            "is_glue": is_memcpy and "catarraybatchedcopy" in nl,
+            "glue_op": "aten::cat" if (is_memcpy and "catarraybatchedcopy" in nl) else "",
+        })
+
+    if not dev_spans:
+        return {"summary": "", "implicit_glue_pct": 0.0, "comm_overlap_pct": 0.0, "glue_ops": []}
+
+    corr_glue = {}
+    for corr, (lpid, ltid, lstart, lend) in launches.items():
+        for gpid, gtid, gstart, gend, gname in glue_ops:
+            if gpid == lpid and gtid == ltid and lstart >= gstart and lend <= gend + 1.0:
+                corr_glue[corr] = gname
+                break
+
+    total_us = 0.0
+    glue_us = 0.0
+    compute_us = 0.0
+    overlap_us = 0.0
+    glue_names = []
+    pairs = []
+    for sp in dev_spans:
+        if sp["corr"] in corr_glue:
+            sp["is_glue"] = True
+            sp["glue_op"] = corr_glue[sp["corr"]]
+        total_us += sp["dur"]
+        pairs.append((sp["name"], sp["dur"]))
+        if sp["is_glue"]:
+            glue_us += sp["dur"]
+            if sp["glue_op"] and sp["glue_op"] not in glue_names:
+                glue_names.append(sp["glue_op"])
+        if not sp["is_comm"]:
+            compute_us += sp["dur"]
+
+    for c in dev_spans:
+        if c["is_comm"]:
+            continue
+        for m in dev_spans:
+            if not m["is_comm"] or (m["tid"] and m["tid"] == c["tid"]):
+                continue
+            ov_s = max(c["start"], m["start"])
+            ov_e = min(c["end"], m["end"])
+            if ov_e > ov_s:
+                overlap_us += (ov_e - ov_s)
+
+    glue_pct = (100.0 * glue_us / total_us) if total_us > 0 else 0.0
+    comm_pct = min(100.0, (100.0 * overlap_us / compute_us)) if compute_us > 0 else 0.0
+    summary = format_subkernel_hotspots(pairs, top_k=top_k)
+    if glue_pct >= 5.0:
+        via = f" via {','.join(glue_names[:2])}" if glue_names else ""
+        summary += f"; implicit_glue: {glue_pct:.1f}% ({glue_us:.1f}us{via})"
+    if comm_pct > 25.0:
+        summary += f"; comm_overlap: {comm_pct:.1f}%"
+    return {
+        "summary": summary,
+        "implicit_glue_pct": glue_pct,
+        "comm_overlap_pct": comm_pct,
+        "glue_ops": glue_names,
+    }
+
+
 def capture_torch_subkernel_hotspots(run_once_fn, top_k: int = 4) -> str:
-    """Best-effort device sub-kernel hotspot capture via torch.profiler + Triton GPU event fallback (never raises)."""
+    """Best-effort device sub-kernel hotspot capture via Kineto Chrome Trace + key_averages + Triton event fallback."""
     torch = _try_import_torch()
     if torch is None:
         return ""
@@ -459,6 +598,26 @@ def capture_torch_subkernel_hotspots(run_once_fn, top_k: int = 4) -> str:
             run_once_fn()
             if hasattr(torch, "cuda") and torch.cuda.is_available():
                 torch.cuda.synchronize()
+        try:
+            import json
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                trace_path = tf.name
+            try:
+                prof.export_chrome_trace(trace_path)
+                with open(trace_path, "r", encoding="utf-8") as rf:
+                    tdoc = json.load(rf)
+                krep = analyze_kineto_chrome_trace(tdoc, top_k=top_k)
+                if krep.get("summary"):
+                    return krep["summary"]
+            finally:
+                try:
+                    os.unlink(trace_path)
+                except OSError:
+                    pass
+        except Exception:
+            pass
         pairs = []
         for evt in prof.key_averages():
             name = str(getattr(evt, "key", "") or getattr(evt, "name", "") or "").strip()

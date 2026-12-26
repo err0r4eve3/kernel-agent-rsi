@@ -22,8 +22,11 @@ func BuildRocprofV3Command(cfg RunConfig, outDir string) []string {
 		"--output-format", "csv",
 		"-d", outDir,
 		"-o", "karsi",
-		"--",
 	}
+	if kf := strings.TrimSpace(cfg.KernelName); kf != "" {
+		args = append(args, "--kernel-include-regex", kf)
+	}
+	args = append(args, "--")
 	args = append(args, cfg.Command...)
 	return args
 }

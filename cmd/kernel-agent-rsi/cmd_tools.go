@@ -20,7 +20,9 @@ import (
 
 func cmdProfile(args []string) error {
 	fs := flag.NewFlagSet("profile", flag.ExitOnError)
-	backend := fs.String("backend", "", "ncu|nsys|mcprofiler|rocprofv3|custom")
+	backend := fs.String("backend", "", "auto|ncu|nsys|mcprofiler|mctracer|rocprofv3|custom")
+	platformHint := fs.String("platform-hint", "", "optional arch/vendor hint for --backend auto (e.g. sm_80, xcore1500, gfx1100)")
+	cacheDir := fs.String("cache-dir", "", "optional candidate cache dir scanned for lowered IR & cycle traces in --backend auto")
 	profilerBin := fs.String("profiler-bin", "", "optional explicit profiler binary path")
 	parseFile := fs.String("parse-file", "", "offline report file or directory (zero GPU)")
 	stageTrace := fs.String("stage-trace", "", "optional stage/role globaltimer trace JSON for causal PM stall alignment")
@@ -64,6 +66,39 @@ func cmdProfile(args []string) error {
 			return err
 		}
 		defer st.Close()
+	}
+
+	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
+		arch, aerr := profiler.LoadArchSpec(*archSpec)
+		if aerr != nil {
+			return aerr
+		}
+		res := profiler.RunCascade(profiler.CascadeConfig{
+			Base: profiler.RunConfig{
+				Backend:        *backend,
+				ProfilerBin:    *profilerBin,
+				ParseFile:      *parseFile,
+				StageTracePath: *stageTrace,
+				ArchSpec:       arch,
+				Command:        fs.Args(),
+				CustomCmd:      customCmd,
+				ConfigPath:     *configPath,
+				Metrics:        *metrics,
+				KernelName:     *kernelName,
+				LaunchSkip:     *launchSkip,
+				LaunchCount:    *launchCount,
+				TimeoutSec:     *timeoutSec,
+				MemoryStore:    st,
+				EpisodeID:      *epID,
+				Family:         *family,
+				Cases:          cases,
+				Verifier:       c,
+			},
+			ExplicitBackend: "auto",
+			PlatformHint:    *platformHint,
+			CacheDir:        *cacheDir,
+		})
+		return printJSON(res)
 	}
 
 	rep, err := profiler.Run(profiler.RunConfig{

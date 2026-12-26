@@ -4,6 +4,7 @@ import time
 import unittest
 
 from karsi_py_eval import (
+    analyze_kineto_chrome_trace,
     check_output_layouts,
     check_raw_outputs_integrity,
     check_reference_locked_dtype,
@@ -126,6 +127,25 @@ class TestSharedPyEval(unittest.TestCase):
             exported = export_lowered_ir_artifacts([src_dir], dst_dir, max_files=2)
             self.assertEqual(len(exported), 2)
             self.assertTrue(os.path.basename(exported[0]).endswith(".amdgcn"))
+
+    def test_kineto_chrome_trace_implicit_glue_and_comm_overlap(self):
+        trace = {
+            "traceEvents": [
+                {"name": "aten::contiguous", "cat": "cpu_op", "ph": "X", "pid": 1, "tid": 1, "ts": 10.0, "dur": 20.0},
+                {"name": "cudaMemcpyAsync", "cat": "cuda_runtime", "ph": "X", "pid": 1, "tid": 1, "ts": 12.0, "dur": 5.0, "args": {"correlation": 42}},
+                {"name": "cudaLaunchKernel", "cat": "cuda_runtime", "ph": "X", "pid": 1, "tid": 1, "ts": 35.0, "dur": 4.0, "args": {"correlation": 43}},
+                {"name": "main_compute_kernel", "cat": "kernel", "ph": "X", "pid": 2, "tid": 7, "ts": 40.0, "dur": 80.0, "args": {"correlation": 43}},
+                {"name": "Memcpy DtoD (Device -> Device)", "cat": "gpu_memcpy", "ph": "X", "pid": 2, "tid": 7, "ts": 20.0, "dur": 20.0, "args": {"correlation": 42}},
+                {"name": "ncclAllReduce", "cat": "kernel", "ph": "X", "pid": 2, "tid": 8, "ts": 60.0, "dur": 40.0, "args": {"correlation": 44}},
+            ]
+        }
+        rep = analyze_kineto_chrome_trace(trace, top_k=3)
+        self.assertIn("main_compute_kernel", rep["summary"])
+        self.assertIn("implicit_glue:", rep["summary"])
+        self.assertIn("aten::contiguous", rep["summary"])
+        self.assertIn("comm_overlap:", rep["summary"])
+        self.assertAlmostEqual(rep["implicit_glue_pct"], 20.0 / 140.0 * 100.0, places=1)
+        self.assertAlmostEqual(rep["comm_overlap_pct"], 40.0 / 100.0 * 100.0, places=1)
 
 
 if __name__ == "__main__":

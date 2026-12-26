@@ -37,6 +37,8 @@ type WorkItem struct {
 type Receipt struct {
 	JobID           string       `json:"job_id"`
 	CampaignID      string       `json:"campaign_id,omitempty"`
+	TraceID         string       `json:"trace_id,omitempty"`
+	SpanID          string       `json:"span_id,omitempty"`
 	Kind            ResourceKind `json:"kind"`
 	Slot            string       `json:"slot,omitempty"`
 	State           string       `json:"state"`
@@ -127,18 +129,21 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	}
 
 	start := time.Now()
+	tracedCtx, sp := store.StartJobSpan(ctx, item.CampaignID, item.ID)
 	rec := Receipt{
 		JobID:      item.ID,
 		CampaignID: item.CampaignID,
+		TraceID:    sp.TraceID,
+		SpanID:     sp.SpanID,
 		Kind:       item.Kind,
 		Slot:       item.Slot,
 		State:      "QUEUED",
 	}
-	s.saveJob(ctx, rec)
+	s.saveJob(tracedCtx, rec)
 
-	runCtx := ctx
+	runCtx := tracedCtx
 	if item.Kind == ResourceGPU || item.Kind == ResourceProfile {
-		lockedCtx, release, err := s.acquireSlot(ctx, item.Slot)
+		lockedCtx, release, err := s.acquireSlot(tracedCtx, item.Slot)
 		if err != nil {
 			rec.State = "CANCELED"
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

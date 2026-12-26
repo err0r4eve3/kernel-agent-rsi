@@ -428,4 +428,18 @@ printf 'static const int latency_us = 45;\nint kernel_run(int a) { return a + la
 		b, _ := json.MarshalIndent(auditRep, "", "  ")
 		t.Fatalf("expected campaign audit CLI to pass on cli-cancel, got:\n%s", b)
 	}
+
+	// Exercise `campaign trace` CLI end-to-end in OTLP and Chrome Trace formats!
+	var otlpDoc map[string]any
+	f.run(&otlpDoc, "trace", "--campaign", "cli-cancel", "--format", "otlp")
+	if otlpDoc["resourceSpans"] == nil {
+		t.Fatalf("expected resourceSpans in campaign trace --format otlp output, got: %+v", otlpDoc)
+	}
+	chromeOut := filepath.Join(f.dir, "trace.chrome.json")
+	var traceReceipt map[string]any
+	f.run(&traceReceipt, "trace", "--campaign", "cli-cancel", "--format", "chrome", "--out", chromeOut)
+	chromeBytes, err := os.ReadFile(chromeOut)
+	if err != nil || !strings.Contains(string(chromeBytes), `"traceEvents"`) {
+		t.Fatalf("expected traceEvents in %s, err=%v", chromeOut, err)
+	}
 }

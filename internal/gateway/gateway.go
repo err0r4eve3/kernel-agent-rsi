@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // HeaderInjection replaces an outbound header value outside the sandbox so the
@@ -45,18 +47,22 @@ type EgressRule struct {
 
 // AuditEvent records redacted egress decisions.
 type AuditEvent struct {
-	Timestamp   string `json:"timestamp"`
-	CampaignID  string `json:"campaign_id,omitempty"`
-	SessionID   string `json:"session_id,omitempty"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	Path        string `json:"path"`
-	Allowed     bool   `json:"allowed"`
-	Status      int    `json:"status"`
-	Injected    int    `json:"injected_headers"`
-	RoutedModel string `json:"routed_model,omitempty"`
-	ErrorKind   string `json:"error_kind,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	Timestamp    string `json:"timestamp"`
+	CampaignID   string `json:"campaign_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	TraceID      string `json:"trace_id,omitempty"`
+	SpanID       string `json:"span_id,omitempty"`
+	ParentSpanID string `json:"parent_span_id,omitempty"`
+	Host         string `json:"host"`
+	Method       string `json:"method"`
+	Path         string `json:"path"`
+	Allowed      bool   `json:"allowed"`
+	Status       int    `json:"status"`
+	Injected     int    `json:"injected_headers"`
+	RoutedModel  string `json:"routed_model,omitempty"`
+	ErrorKind    string `json:"error_kind,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 // ValidateRule enforces Google AX egress rule constraints:
@@ -290,9 +296,20 @@ func (g *Gateway) matchRule(host string) *EgressRule {
 }
 
 func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
+	reqStart := time.Now()
+	campID := strings.TrimSpace(r.Header.Get("X-Karsi-Campaign"))
+	if campID == "" {
+		campID = g.cfg.CampaignID
+	}
+	reqCtx := r.Context()
+	if inSpan, ok := store.ParseTraceparent(r.Header.Get("traceparent")); ok {
+		reqCtx = store.WithParentSpan(reqCtx, inSpan)
+	}
+	reqCtx, span := store.StartChildSpan(reqCtx, campID)
+
 	rule, upURL, ruleHost, status, reason := g.route(r)
 	if rule == nil {
-		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: status, Reason: reason})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: status, DurationMs: time.Since(reqStart).Milliseconds(), Reason: reason})
 		http.Error(w, "forbidden: "+reason, status)
 		return
 	}
@@ -303,12 +320,12 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	bodyReader, contentLen, routedModel, switchErr := g.applyModelSwitch(r)
 	if switchErr != nil {
-		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, Reason: switchErr.Error()})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bodyReader)
+	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, target.String(), bodyReader)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -327,6 +344,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			outReq.Header.Add(k, v)
 		}
 	}
+	outReq.Header.Set("traceparent", store.FormatTraceparent(span))
 
 	injected := 0
 	for _, inj := range rule.ReplaceHeaders {
@@ -336,7 +354,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		want := inj.Prefix + g.cfg.PlaceholderToken
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusUnauthorized, Reason: "credential header does not carry the gateway placeholder"})
+			g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusUnauthorized, DurationMs: time.Since(reqStart).Milliseconds(), Reason: "credential header does not carry the gateway placeholder"})
 			http.Error(w, "unauthorized: placeholder token required", http.StatusUnauthorized)
 			return
 		}
@@ -346,7 +364,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := g.client.Do(outReq)
 	if err != nil {
-		g.record(AuditEvent{Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, Reason: "upstream request failed: " + redactErr(err)})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: "upstream request failed: " + redactErr(err)})
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -358,15 +376,18 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	ev := AuditEvent{
-		CampaignID:  r.Header.Get("X-Karsi-Campaign"),
-		SessionID:   r.Header.Get("X-Karsi-Session"),
-		Host:        ruleHost,
-		Method:      r.Method,
-		Path:        r.URL.Path,
-		Allowed:     true,
-		Status:      resp.StatusCode,
-		Injected:    injected,
-		RoutedModel: routedModel,
+		CampaignID:   campID,
+		SessionID:    r.Header.Get("X-Karsi-Session"),
+		TraceID:      span.TraceID,
+		SpanID:       span.SpanID,
+		ParentSpanID: span.ParentSpanID,
+		Host:         ruleHost,
+		Method:       r.Method,
+		Path:         r.URL.Path,
+		Allowed:      true,
+		Status:       resp.StatusCode,
+		Injected:     injected,
+		RoutedModel:  routedModel,
 	}
 	var errSample io.Reader = resp.Body
 	var peekBuf bytes.Buffer
@@ -375,6 +396,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := forwardBody(w, errSample); err != nil {
 		ev.Reason = "upstream body failed: " + redactErr(err)
+		ev.DurationMs = time.Since(reqStart).Milliseconds()
 		if resp.StatusCode >= 400 {
 			ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
 		}
@@ -382,6 +404,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		// Abort the connection so the client cannot mistake a truncated body for a complete one.
 		panic(http.ErrAbortHandler)
 	}
+	ev.DurationMs = time.Since(reqStart).Milliseconds()
 	if resp.StatusCode >= 400 {
 		ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
 	}

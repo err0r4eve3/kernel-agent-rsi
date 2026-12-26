@@ -221,6 +221,18 @@ func (r *Registry) persist(ctx context.Context, rep Report) {
 	default:
 		st = string(StatusError)
 	}
+	metrics := rep.Metrics
+	if sp := store.TraceSpanFromContext(ctx); sp.TraceID != "" {
+		cp := make(map[string]any, len(rep.Metrics)+2)
+		for k, v := range rep.Metrics {
+			cp[k] = v
+		}
+		cp["trace_id"] = sp.TraceID
+		if sp.SpanID != "" {
+			cp["parent_span_id"] = sp.SpanID
+		}
+		metrics = cp
+	}
 	_, err := db.RecordProbeEvent(ctx, store.ProbeEvent{
 		CampaignID:   campID,
 		SubmissionID: subID,
@@ -228,7 +240,7 @@ func (r *Registry) persist(ctx context.Context, rep Report) {
 		Kind:         string(rep.Kind),
 		Status:       st,
 		Coverage:     cov,
-		Metrics:      rep.Metrics,
+		Metrics:      metrics,
 		Reasons:      rep.Reasons,
 		ArtifactRef:  rep.ArtifactRef,
 		DurationMs:   rep.DurationMs,

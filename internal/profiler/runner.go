@@ -215,13 +215,44 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 		rawProf RawProfile
 		err     error
 	)
+	rep, rawProf, err := runWithRaw(cfg)
+	if err != nil {
+		return verify.ProfileAnalysisReport{}, err
+	}
+	_ = rawProf
+	return rep, nil
+}
+
+func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error) {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" {
+		return verify.ProfileAnalysisReport{}, RawProfile{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, rocprofv3, custom)")
+	}
+	cfg.Backend = backend
+	if cfg.Verifier == nil {
+		return verify.ProfileAnalysisReport{}, RawProfile{}, fmt.Errorf("verifier client is required")
+	}
+
+	arch := cfg.ArchSpec
+	if arch == nil && cfg.ArchSpecPath != "" {
+		loaded, err := LoadArchSpec(cfg.ArchSpecPath)
+		if err != nil {
+			return verify.ProfileAnalysisReport{}, RawProfile{}, err
+		}
+		arch = loaded
+	}
+
+	var (
+		rawProf RawProfile
+		err     error
+	)
 	if cfg.ParseFile != "" {
 		rawProf, err = parseOffline(backend, cfg.ParseFile)
 	} else {
 		rawProf, err = captureLive(cfg)
 	}
 	if err != nil {
-		return verify.ProfileAnalysisReport{}, err
+		return verify.ProfileAnalysisReport{}, RawProfile{}, err
 	}
 
 	rep, err := cfg.Verifier.AnalyzeProfile(verify.ProfileAnalyzeRequest{
@@ -232,13 +263,13 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 		CollectorWarnings:          rawProf.Warnings,
 	})
 	if err != nil {
-		return verify.ProfileAnalysisReport{}, err
+		return verify.ProfileAnalysisReport{}, rawProf, err
 	}
 
 	if strings.TrimSpace(cfg.StageTracePath) != "" {
 		stRep, stErr := LoadAndAlignStageTrace(cfg.Verifier, cfg.StageTracePath)
 		if stErr != nil {
-			return verify.ProfileAnalysisReport{}, stErr
+			return verify.ProfileAnalysisReport{}, rawProf, stErr
 		}
 		rep.StageTrace = stRep
 		if len(rep.Kernels) > 0 && len(stRep.TopBlockers) > 0 {
@@ -275,7 +306,7 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 			rep.EpisodeID = ep.ID
 		}
 	}
-	return rep, nil
+	return rep, rawProf, nil
 }
 
 // NewProfilerProbe wraps a profiler RunConfig as a canonical L0 probe.Probe.
@@ -284,7 +315,7 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 		id = "profiler-" + strings.ToLower(strings.TrimSpace(cfg.Backend))
 	}
 	return probe.NewFuncProbe(id, probe.KindProfiler, func(_ context.Context) probe.Report {
-		rep, err := Run(cfg)
+		rep, rawProf, err := runWithRaw(cfg)
 		if err != nil {
 			return probe.Report{
 				ProbeID:  id,
@@ -301,8 +332,40 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			"summary":          summarizeReport(rep),
 		}
 		if len(rep.Kernels) > 0 {
-			metrics["primary_kernel"] = rep.Kernels[0].Name
-			metrics["primary_bottleneck"] = rep.Kernels[0].Bottleneck
+			sorted := append([]verify.KernelDiagnosis(nil), rep.Kernels...)
+			sort.SliceStable(sorted, func(i, j int) bool { return deviceUs(sorted[i]) > deviceUs(sorted[j]) })
+			primary := sorted[0]
+			metrics["primary_kernel"] = primary.Name
+			metrics["primary_bottleneck"] = primary.Bottleneck
+			metrics["kernel_count"] = len(sorted)
+			var totalUs float64
+			for _, k := range sorted {
+				if us := deviceUs(k); us > 0 {
+					totalUs += us
+				}
+			}
+			topUs := deviceUs(primary)
+			metrics["max_device_time_us"] = topUs
+			if totalUs > 0 && topUs > 0 {
+				metrics["top_kernel_share_pct"] = 100.0 * topUs / totalUs
+			}
+		}
+		for _, rk := range rawProf.Kernels {
+			if rk.RawMetrics == nil {
+				continue
+			}
+			if v, ok := rk.RawMetrics["host_launch_gap_us"]; ok {
+				metrics["host_launch_gap_us"] = v
+			}
+			if v, ok := rk.RawMetrics["gpu_idle_ratio"]; ok {
+				metrics["gpu_idle_ratio"] = v
+			}
+			if v, ok := rk.RawMetrics["implicit_glue_pct"]; ok {
+				metrics["implicit_glue_pct"] = v
+			}
+			if v, ok := rk.RawMetrics["comm_overlap_ratio"]; ok {
+				metrics["comm_overlap_ratio"] = v
+			}
 		}
 		status := probe.StatusPass
 		if len(rep.Warnings) > 0 {

@@ -1,10 +1,12 @@
 package profiler
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -67,11 +69,14 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 
 	candidates := selectCascadeCandidates(readiness, cfg.PlatformHint, eff)
 	if len(cfg.Base.Command) > 0 && cfg.Base.Verifier != nil {
-		for _, cand := range candidates {
+		runProbe := func(cand probe.ProfilerCandidate, kernelFilter string) (probe.Report, string, bool) {
 			rc := cfg.Base
 			rc.Backend = cand.Backend
 			if rc.ProfilerBin == "" {
 				rc.ProfilerBin = cand.Binary
+			}
+			if kernelFilter != "" {
+				rc.KernelName = kernelFilter
 			}
 			probeID := "prof-" + cand.Backend
 			pp := NewProfilerProbe(probeID, rc)
@@ -85,24 +90,99 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 			if prep.Status == probe.StatusFail {
 				errMsg := strings.Join(prep.Reasons, "; ")
 				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): %s", cand.Backend, cand.Tier, compactStr(errMsg)))
-				continue
+				return prep, "", false
 			}
 			sum, _ := prep.Metrics["summary"].(string)
 			sum = strings.TrimSpace(sum)
 			if sum == "" {
 				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): 0 kernels captured", cand.Backend, cand.Tier))
-				continue
+				return prep, "", false
 			}
 			ovCov, _ := prep.Metrics["overall_coverage"].(string)
-			vendorComplete = ovCov == "complete"
-			vendorTier = cand.Tier
-			if !vendorComplete && vendorTier == "hardware_pmu" {
-				// Partial dispatch-only output (e.g. rocprofv3 --stats without counter config) is timeline tier.
-				vendorTier = "timeline_tracer"
+			return prep, sum, ovCov == "complete"
+		}
+
+		// Top-Down Zoom-In: when auto mode has both an L2 hardware PMU candidate and a distinct
+		// L3 timeline tracer candidate (e.g. nsys+ncu or mcTracer+mcProfiler), scout with L3 first
+		// to early-exit launch_bound kernels or target L2 PMU strictly at the Top-1 hotspot kernel.
+		pmuIdx, tracerIdx := findDistinctZoomInPair(candidates)
+		if (eff == "" || eff == "auto") && strings.TrimSpace(cfg.Base.KernelName) == "" && pmuIdx >= 0 && tracerIdx >= 0 {
+			tracerCand := candidates[tracerIdx]
+			pmuCand := candidates[pmuIdx]
+			scoutPrep, scoutSum, _ := runProbe(tracerCand, "")
+			if scoutSum != "" {
+				primaryK, _ := scoutPrep.Metrics["primary_kernel"].(string)
+				kCount := metricInt(scoutPrep.Metrics, "kernel_count")
+				topShare := metricFloat(scoutPrep.Metrics, "top_kernel_share_pct")
+				maxUs := metricFloat(scoutPrep.Metrics, "max_device_time_us")
+				hostGap := metricFloat(scoutPrep.Metrics, "host_launch_gap_us")
+				idleRatio := metricFloat(scoutPrep.Metrics, "gpu_idle_ratio")
+
+				if maxUs > 0 && maxUs < 10.0 && hostGap > 3.0 && idleRatio > 0.35 {
+					vendorTier = "timeline_tracer"
+					vendorBackend = tracerCand.Backend
+					vendorSummary = scoutSum + "\nzoom_in: skipped multi-pass PMU (launch_bound early exit)"
+				} else {
+					filter := ""
+					if kCount >= 2 && topShare >= 40.0 {
+						filter = sanitizeKernelFilter(primaryK)
+					}
+					pmuPrep, pmuSum, pmuComplete := runProbe(pmuCand, filter)
+					if pmuSum != "" {
+						vendorComplete = pmuComplete
+						vendorTier = pmuCand.Tier
+						if !vendorComplete && vendorTier == "hardware_pmu" {
+							vendorTier = "timeline_tracer"
+						}
+						vendorBackend = pmuCand.Backend + "+" + tracerCand.Backend
+						if metricInt(pmuPrep.Metrics, "kernel_count") < kCount && kCount >= 2 {
+							vendorSummary = scoutSum + "\n" + pmuSum
+						} else {
+							vendorSummary = pmuSum
+						}
+					} else {
+						// L2 PMU denied/failed: reuse the already-captured L3 scout result without re-running it.
+						vendorTier = "timeline_tracer"
+						vendorBackend = tracerCand.Backend
+						vendorSummary = scoutSum
+					}
+				}
+			} else {
+				// L3 scout failed; try remaining non-tracer candidates normally.
+				for i, cand := range candidates {
+					if i == tracerIdx {
+						continue
+					}
+					_, sum, complete := runProbe(cand, "")
+					if sum == "" {
+						continue
+					}
+					vendorComplete = complete
+					vendorTier = cand.Tier
+					if !vendorComplete && vendorTier == "hardware_pmu" {
+						vendorTier = "timeline_tracer"
+					}
+					vendorBackend = cand.Backend
+					vendorSummary = sum
+					break
+				}
 			}
-			vendorBackend = cand.Backend
-			vendorSummary = sum
-			break
+		} else {
+			for _, cand := range candidates {
+				_, sum, complete := runProbe(cand, "")
+				if sum == "" {
+					continue
+				}
+				vendorComplete = complete
+				vendorTier = cand.Tier
+				if !vendorComplete && vendorTier == "hardware_pmu" {
+					// Partial dispatch-only output (e.g. rocprofv3 --stats without counter config) is timeline tier.
+					vendorTier = "timeline_tracer"
+				}
+				vendorBackend = cand.Backend
+				vendorSummary = sum
+				break
+			}
 		}
 	} else if eff != "" && eff != "auto" && len(cfg.Base.Command) == 0 {
 		fallbacks = append(fallbacks, fmt.Sprintf("backend %s needs profile_cmd to execute the candidate", eff))
@@ -122,10 +202,16 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 		}
 	}
 
-	var irSummary string
+	var extras []string
 	if !vendorComplete {
-		irSummary = diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir)
+		if ir := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir); ir != "" {
+			extras = append(extras, ir)
+		}
 	}
+	if cyc := diagnoseCycleTraceDir(cfg.Base.Verifier, cfg.CacheDir); cyc != "" {
+		extras = append(extras, cyc)
+	}
+	irSummary := strings.Join(extras, "\n")
 
 	if vendorSummary == "" && adapterText == "" && irSummary == "" {
 		reason := strings.Join(fallbacks, "; ")
@@ -334,4 +420,128 @@ func nonEmptyStr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func findDistinctZoomInPair(candidates []probe.ProfilerCandidate) (pmuIdx, tracerIdx int) {
+	pmuIdx, tracerIdx = -1, -1
+	for i, c := range candidates {
+		if c.Tier == "hardware_pmu" && pmuIdx < 0 {
+			pmuIdx = i
+		}
+	}
+	if pmuIdx < 0 {
+		return -1, -1
+	}
+	for i, c := range candidates {
+		if c.Tier == "timeline_tracer" && c.Backend != candidates[pmuIdx].Backend {
+			tracerIdx = i
+			break
+		}
+	}
+	if tracerIdx < 0 {
+		return -1, -1
+	}
+	return pmuIdx, tracerIdx
+}
+
+var kernelIdentRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*$`)
+
+func sanitizeKernelFilter(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(s, '('); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '<'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	if fields := strings.Fields(s); len(fields) > 0 {
+		s = fields[len(fields)-1]
+	}
+	if idx := strings.LastIndex(s, "::"); idx >= 0 {
+		s = s[idx+2:]
+	}
+	stem := kernelIdentRe.FindString(s)
+	if len(stem) < 3 {
+		return ""
+	}
+	return stem
+}
+
+func metricFloat(m map[string]any, key string) float64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	default:
+		return 0
+	}
+}
+
+func metricInt(m map[string]any, key string) int {
+	return int(metricFloat(m, key))
+}
+
+func diagnoseCycleTraceDir(verifier *verify.Client, cacheDir string) string {
+	if verifier == nil || strings.TrimSpace(cacheDir) == "" {
+		return ""
+	}
+	var parts []string
+	stagePath := filepath.Join(cacheDir, "stage_trace.json")
+	if _, err := os.Stat(stagePath); err == nil {
+		if rep, serr := LoadAndAlignStageTrace(verifier, stagePath); serr == nil && rep != nil {
+			line := fmt.Sprintf("cycle_trace[stage_trace.json]: span=%.1fus", rep.SpanUs)
+			if rep.EffectiveClockMHz != nil {
+				line += fmt.Sprintf(", eff_clock=%.1fMHz", *rep.EffectiveClockMHz)
+			}
+			if len(rep.TopBlockers) > 0 {
+				line += "; " + formatStageTraceLever(rep.TopBlockers[0])
+			}
+			parts = append(parts, line)
+		}
+	}
+	phasePath := filepath.Join(cacheDir, "phase_cycles.json")
+	if raw, err := os.ReadFile(phasePath); err == nil {
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil {
+			gmemWait, okG := mcprofNumeric(doc, "gvm_wait_pct", "gmem_wait_pct", "phase_gmem_wait_pct")
+			shmemWait, okS := mcprofNumeric(doc, "bsm_wait_pct", "shmem_wait_pct", "phase_shmem_wait_pct")
+			compPct, _ := mcprofNumeric(doc, "compute_issue_pct")
+			epiPct, _ := mcprofNumeric(doc, "epilogue_pct")
+			totalCyc, _ := mcprofNumeric(doc, "total_cycles")
+			if okG || okS {
+				rawMetrics := map[string]float64{}
+				if okG {
+					rawMetrics["phase_gmem_wait_pct"] = gmemWait
+				}
+				if okS {
+					rawMetrics["phase_shmem_wait_pct"] = shmemWait
+				}
+				line := fmt.Sprintf("cycle_trace[phase_cycles.json]: total=%.0fcyc gmem_wait=%.1f%% shmem_wait=%.1f%% compute=%.1f%% epilogue=%.1f%%",
+					totalCyc, gmemWait, shmemWait, compPct, epiPct)
+				if arep, aerr := verifier.AnalyzeProfile(verify.ProfileAnalyzeRequest{
+					Backend: "custom",
+					Kernels: []verify.ProfileKernelInput{{
+						Name:       "phase_cycles",
+						RawMetrics: rawMetrics,
+					}},
+				}); aerr == nil && len(arep.Kernels) > 0 && len(arep.Kernels[0].RecommendedLevers) > 0 {
+					line += " | levers: " + strings.Join(arep.Kernels[0].RecommendedLevers, "; ")
+				}
+				parts = append(parts, line)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
 }

@@ -98,6 +98,8 @@ type StageTraceEvent struct {
 
 type StageTraceAlignRequest struct {
 	OriginGlobaltimerNs uint64            `json:"origin_globaltimer_ns"`
+	TimeUnit            string            `json:"time_unit,omitempty"`
+	ClockMHz            *float64          `json:"clock_mhz,omitempty"`
 	SoftwareSpanNs      *uint64           `json:"software_span_ns,omitempty"`
 	HWStartNs           *uint64           `json:"hw_start_ns,omitempty"`
 	HWEndNs             *uint64           `json:"hw_end_ns,omitempty"`
@@ -135,6 +137,7 @@ type PageHandoffWait struct {
 
 type StageTraceAlignReport struct {
 	SpanUs                 float64             `json:"span_us"`
+	EffectiveClockMHz      *float64            `json:"effective_clock_mhz,omitempty"`
 	ClockOffsetBoundsNs    *[2]int64           `json:"clock_offset_bounds_ns,omitempty"`
 	ClockHalfwidthUs       *float64            `json:"clock_halfwidth_us,omitempty"`
 	TargetWindowUs         [2]float64          `json:"target_window_us"`

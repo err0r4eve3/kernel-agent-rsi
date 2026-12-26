@@ -228,7 +228,7 @@ const maxCLIWait = 30 * time.Minute
 
 func cmdCampaign(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|run|hook|worker|migrate-arch")
+		return errors.New("usage: campaign start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|trace|run|hook|worker|migrate-arch")
 	}
 	sub := args[0]
 	if sub == "run" {
@@ -477,6 +477,32 @@ func cmdCampaign(args []string) error {
 			}
 			return nil, nil
 		}
+	case "trace":
+		format := fs.String("format", "otlp", "trace export format (otlp|chrome|summary)")
+		outPath := fs.String("out", "", "optional destination file path (prints JSON to stdout when omitted)")
+		call = func(s *search.CampaignService) (any, error) {
+			bundle, raw, terr := s.Trace(ctx, *id, *format)
+			if terr != nil {
+				return nil, terr
+			}
+			if strings.TrimSpace(*outPath) != "" {
+				if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(*outPath, raw, 0o644); err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"campaign": bundle.CampaignID,
+					"trace_id": bundle.TraceID,
+					"format":   *format,
+					"spans":    bundle.Summary.TotalSpans,
+					"out":      *outPath,
+				}, nil
+			}
+			_, err := os.Stdout.Write(append(raw, '\n'))
+			return nil, err
+		}
 	case "worker": // started by the campaign's queue: worker --root DIR CAMPAIGN JOB
 		call = func(s *search.CampaignService) (any, error) {
 			if fs.NArg() != 2 {
@@ -506,7 +532,7 @@ func cmdCampaign(args []string) error {
 			return db.MigrateUnknownArch(ctx, *targetArch)
 		}
 	default:
-		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|run|hook|worker|migrate-arch)", sub)
+		return fmt.Errorf("unknown campaign subcommand %q (want start|next|submit|restore-parent|sweep|result|finish|friction|export|audit|trace|run|hook|worker|migrate-arch)", sub)
 	}
 	_ = fs.Parse(args[1:])
 	if sub != "worker" && fs.NArg() > 0 {

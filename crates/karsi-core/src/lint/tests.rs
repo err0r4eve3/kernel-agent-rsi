@@ -1301,3 +1301,102 @@ __global__ void shared_k(int ks) {
         let rep = lint_memory_note(&note, &MemoryLintConfig::default());
         assert!(!rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "ML10"));
     }
+
+    #[test]
+    fn test_kp36_to_kp39_deductive_contract_fuzz_rules() {
+        let pol = PreflightPolicy::default();
+
+        let exact_dict = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, y):
+    pass
+CFG = {(1, 16, 512): 128, (4, 16, 512): 256}
+def run(x):
+    b = CFG.get(tuple(x.shape), 128)
+    k[(1,)](x, x)
+    return b
+"#;
+        let r36 = lint_kernel_source(exact_dict, &pol);
+        assert!(r36.diagnostics.iter().any(|d| d.rule_id == "KP36" && d.severity == Severity::Error));
+
+        let inplace = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, y):
+    pass
+def run(x, scale):
+    x.mul_(scale)
+    k[(1,)](x, x)
+    return x
+"#;
+        let r37 = lint_kernel_source(inplace, &pol);
+        assert!(r37.diagnostics.iter().any(|d| d.rule_id == "KP37" && d.severity == Severity::Error));
+
+        let conflict_cache = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, y):
+    v = tl.load(x, cache_modifier=".cs", eviction_policy="evict_first")
+    tl.store(y, v)
+def run(x, out):
+    k[(1,)](x, out)
+    return out
+"#;
+        let r38e = lint_kernel_source(conflict_cache, &pol);
+        assert!(r38e.diagnostics.iter().any(|d| d.rule_id == "KP38" && d.severity == Severity::Error));
+
+        let short_2d = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, y, BN: tl.constexpr):
+    s = tl.sum(tl.load(x), axis=1)
+    tl.store(y, s)
+def run(x, out):
+    k[(1,)](x, out, BN=128, num_warps=4)
+    return out
+"#;
+        let r38w = lint_kernel_source(short_2d, &pol);
+        assert!(r38w.diagnostics.iter().any(|d| d.rule_id == "KP38" && d.severity == Severity::Warning));
+
+        let host_sync = r#"
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, y):
+    pass
+def forward(x):
+    c = x.cpu()
+    if c.sum().item() > 0:
+        k[(1,)](x, x)
+    return x
+"#;
+        let r39 = lint_kernel_source(host_sync, &pol);
+        assert!(r39.diagnostics.iter().any(|d| d.rule_id == "KP39" && d.severity == Severity::Error));
+
+        // Clean Triton kernel using fresh output allocation and monotonic shape threshold must pass KP36-KP39.
+        let clean = r#"
+import torch
+import triton
+import triton.language as tl
+@triton.jit
+def k(x, out):
+    v = tl.load(x, eviction_policy="evict_first")
+    tl.store(out, v)
+def forward(x):
+    out = torch.empty_like(x)
+    bs = 128 if x.shape[0] < 16 else 256
+    k[(1,)](x, out)
+    return out
+"#;
+        let rc = lint_kernel_source(clean, &pol);
+        assert!(
+            !rc.diagnostics.iter().any(|d| matches!(d.rule_id.as_str(), "KP36" | "KP37" | "KP38" | "KP39")),
+            "clean kernel must not trigger KP36-KP39: {:?}",
+            rc.diagnostics
+        );
+    }

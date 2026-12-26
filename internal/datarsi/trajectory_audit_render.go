@@ -173,18 +173,19 @@ func RenderTrajectoryAuditMarkdown(suite TrajectoryAuditSuite) string {
 		s.TotalImprovements, s.OlderArchiveImprovements))
 
 	sb.WriteString("## 1. Campaign Funnel & Confirmation Overview\n\n")
-	sb.WriteString("| Campaign | Subs (Q/S/C) | GPU s / Span s (GPU / Slot) | Max Score s | Max Idle Gap s | Champ -> Oracle Geomean | Confirm |\n")
-	sb.WriteString("|---|---:|---:|---:|---:|---:|---|\n")
+	sb.WriteString("| Campaign | Subs (Q/S/C) | GPU s / Span s (GPU / Slot) | Max Score s | Max Idle Gap s | Champ -> Oracle Geomean (nats) | B0<0.97x Stop (Saved/Killed) | Confirm (Loss nats) |\n")
+	sb.WriteString("|---|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, c := range suite.Campaigns {
 		f := c.Funnel
 		sh := c.Shapes
-		sb.WriteString(fmt.Sprintf("| `%s` | %d (%d/%d/%d) | %.1f / %.1f (%.1f%% / %.1f%%) | %.1f | %.1f | %.3fx -> %.3fx (+%.2f%%) | `%s` |\n",
+		sb.WriteString(fmt.Sprintf("| `%s` | %d (%d/%d/%d) | %.1f / %.1f (%.1f%% / %.1f%%) | %.1f | %.1f | %.3fx -> %.3fx (+%.2f%% / %.3f) | %.1f%% / %d | `%s` (%.3f) |\n",
 			c.CampaignID,
 			f.TotalSubmissions, f.QuickCount, f.ScoreCount, f.ConfirmCount,
 			f.TotalGPUSeconds, f.CampaignSpanSeconds, f.GPUUtilizationPct, f.EvalSlotOccupancyPct,
 			f.MaxScoreWallSec, f.MaxAgentIdleGapSec,
-			sh.ChampionGeomeanSpeedup, sh.OracleSynthesizedSpeedup, sh.SynthesisHeadroomPct,
-			c.Confirm.Status))
+			sh.ChampionGeomeanSpeedup, sh.OracleSynthesizedSpeedup, sh.SynthesisHeadroomPct, sh.SynthesisHeadroomNats,
+			f.CounterfactualB0StopSavedPct, f.CounterfactualB0StopKilledGain,
+			c.Confirm.Status, c.Confirm.ConfirmFallbackLossNats))
 	}
 
 	if mb := suite.MultiBudget; mb != nil && len(mb.ScoreAtCandidates) > 0 {

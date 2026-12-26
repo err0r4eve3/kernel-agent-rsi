@@ -148,6 +148,26 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 	st.CampaignSpanSeconds = roundAudit(st.CampaignSpanSeconds)
 	st.MaxScoreWallSec = roundAudit(st.MaxScoreWallSec)
 	st.MaxAgentIdleGapSec = roundAudit(st.MaxAgentIdleGapSec)
+	var esTotalBuckets, esSavedBuckets int
+	for i, s := range subs {
+		if s.Purpose != "score" || s.State != store.SubmissionDone {
+			continue
+		}
+		r := parsed[i]
+		if len(r.Buckets) < 2 || isScoreHardGateFailure(r.Verdict) || r.Buckets[0].SpeedupVsParent <= 0 {
+			continue
+		}
+		esTotalBuckets += len(r.Buckets)
+		if r.Buckets[0].SpeedupVsParent < 0.97 {
+			esSavedBuckets += len(r.Buckets) - 1
+			if r.Accepted || r.Verdict == "GAIN" {
+				st.CounterfactualB0StopKilledGain++
+			}
+		}
+	}
+	if esTotalBuckets > 0 {
+		st.CounterfactualB0StopSavedPct = roundAudit(100.0 * float64(esSavedBuckets) / float64(esTotalBuckets))
+	}
 	return st
 }
 
@@ -182,6 +202,8 @@ func analyzeConfirmSubmissions(subs []store.Submission, parsed []rawTrajectoryRe
 	diag.ConfirmedGainPct = roundAudit(r.GainVsBaselinePct)
 	if diag.Status == "CONFIRMED" && diag.InLoopGainPct > 0 {
 		diag.OptimismDriftPct = roundAudit(diag.InLoopGainPct - diag.ConfirmedGainPct)
+	} else if diag.Status == "NOT_CONFIRMED" && diag.InLoopGainPct > 0 && diag.InLoopGainPct < 100 {
+		diag.ConfirmFallbackLossNats = roundAudit(math.Log(1.0 / (1.0 - diag.InLoopGainPct/100.0)))
 	}
 
 	case1Fails := 0
@@ -369,6 +391,9 @@ func analyzeShapeTrajectories(subs []store.Submission, parsed []rawTrajectoryRes
 		out.OracleSynthesizedSpeedup = roundAudit(math.Exp(logOracleSum / float64(len(cases))))
 		if out.ChampionGeomeanSpeedup > 0 {
 			out.SynthesisHeadroomPct = roundAudit(100.0 * (out.OracleSynthesizedSpeedup/out.ChampionGeomeanSpeedup - 1.0))
+			if out.OracleSynthesizedSpeedup > 0 {
+				out.SynthesisHeadroomNats = roundAudit(math.Log(out.OracleSynthesizedSpeedup / out.ChampionGeomeanSpeedup))
+			}
 		}
 		if worstSpd < math.MaxFloat64 {
 			out.WorstCaseSpeedupVsRoot = roundAudit(worstSpd)

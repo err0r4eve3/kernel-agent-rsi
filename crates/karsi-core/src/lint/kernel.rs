@@ -1812,7 +1812,232 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    if is_triton {
+        diags.extend(triton_deductive_contract_diags(&code_lines, &raw_lines));
+    }
+
     build_report("kernel", diags)
+}
+
+/// KP36-KP39: deductive contract fuzzing rules for Triton Python candidates.
+/// - KP36 (Error): exact shape-tuple dictionary lookup routing (test-set memorization)
+/// - KP37 (Error): in-place mutation of read-only host entry input tensors
+/// - KP38 (Error/Warning): conflicting ptxas cache_modifier+eviction_policy, or 2D short-row multi-warp reduction
+/// - KP39 (Error): host-side device sync calls inside forward/run breaking Graph Capture
+fn triton_deductive_contract_diags(
+    code_lines: &[(usize, String)],
+    raw_lines: &[&str],
+) -> Vec<LintDiagnostic> {
+    let mut out = Vec::new();
+    let re_tuple_dict_key = Regex::new(r"\(\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)*\s*\)\s*:").unwrap();
+    let re_shape_lookup = Regex::new(r"\.shape\b").unwrap();
+    let re_ptx_cache = Regex::new(r#"\bcache_modifier\s*=\s*["'][^"']+["']"#).unwrap();
+    let re_ptx_evict = Regex::new(r#"\beviction_policy\s*=\s*["'][^"']+["']"#).unwrap();
+    let re_tl_load_call = Regex::new(r"\btl\.load\s*\(").unwrap();
+
+    // KP36: exact-shape dict lookup routing (>=2 literal integer-tuple keys + .shape usage).
+    let mut tuple_key_hits = 0usize;
+    let mut first_tuple_line = 0usize;
+    let mut uses_shape = false;
+    for (ln, code) in code_lines {
+        let stripped = code.split('#').next().unwrap_or(code);
+        let hits = re_tuple_dict_key.find_iter(stripped).count();
+        if hits > 0 {
+            if first_tuple_line == 0 {
+                first_tuple_line = *ln;
+            }
+            tuple_key_hits += hits;
+        }
+        if re_shape_lookup.is_match(stripped) {
+            uses_shape = true;
+        }
+    }
+    if tuple_key_hits >= 2 && uses_shape {
+        let orig = raw_lines.get(first_tuple_line.saturating_sub(1)).copied().unwrap_or("");
+        out.push(LintDiagnostic {
+            rule_id: "KP36".into(),
+            severity: Severity::Error,
+            line: first_tuple_line,
+            message: format!(
+                "exact-shape-lookup-route: found {tuple_key_hits} literal shape-tuple dict keys with '.shape' lookup; use monotonic physical thresholds instead of memorizing exact test shapes"
+            ),
+            excerpt: excerpt_of(orig),
+        });
+    }
+
+    // KP38 (Error): conflicting tl.load cache_modifier + eviction_policy (ptxas compile error).
+    // Join raw multi-line tl.load(...) calls conservatively using paren depth.
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let line_no_cmt = raw_lines[i].split('#').next().unwrap_or(raw_lines[i]);
+        if re_tl_load_call.is_match(line_no_cmt) {
+            let mut buf = String::from(line_no_cmt);
+            let mut depth: i32 = buf.chars().map(|c| match c { '(' => 1, ')' => -1, _ => 0 }).sum();
+            let mut j = i + 1;
+            while depth > 0 && j < raw_lines.len() && j < i + 12 {
+                let next_part = raw_lines[j].split('#').next().unwrap_or(raw_lines[j]);
+                buf.push(' ');
+                buf.push_str(next_part);
+                depth += next_part.chars().map(|c| match c { '(' => 1, ')' => -1, _ => 0 }).sum::<i32>();
+                j += 1;
+            }
+            if re_ptx_cache.is_match(&buf) && re_ptx_evict.is_match(&buf) {
+                out.push(LintDiagnostic {
+                    rule_id: "KP38".into(),
+                    severity: Severity::Error,
+                    line: i + 1,
+                    message: "triton-ptxas-conflicting-cache-eviction: tl.load passes both cache_modifier and eviction_policy; ptxas rejects conflicting PTX cache qualifiers. Keep only one".into(),
+                    excerpt: excerpt_of(raw_lines[i]),
+                });
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+
+    // KP38 (Warning): 2D short-row reduction (tl.sum/max/min axis=1) launched with num_warps >= 2 and small inner block.
+    let re_2d_red_axis1 = Regex::new(r"\btl\.(?:sum|max|min)\s*\(.*\baxis\s*=\s*1\b").unwrap();
+    let re_launch_nw = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
+    let re_small_inner = Regex::new(r"\b(?:BN|BLOCK_N|BLOCK_E|BLOCK_D|BLOCK_K|N_BLOCK|E)\s*=\s*(\d+)\b").unwrap();
+    let mut red_axis1_line: Option<usize> = None;
+    for (ln, code) in code_lines {
+        let stripped = code.split('#').next().unwrap_or(code);
+        if re_2d_red_axis1.is_match(stripped) {
+            red_axis1_line = Some(*ln);
+            break;
+        }
+    }
+    if let Some(rline) = red_axis1_line {
+        let mut has_multi_warp = false;
+        let mut small_inner_desc: Option<String> = None;
+        for (_, code) in code_lines {
+            let stripped = code.split('#').next().unwrap_or(code);
+            if let Some(caps) = re_launch_nw.captures(stripped) {
+                if caps[1].parse::<u64>().unwrap_or(0) >= 2 {
+                    has_multi_warp = true;
+                }
+            }
+            if small_inner_desc.is_none() {
+                if let Some(caps) = re_small_inner.captures(stripped) {
+                    if let Ok(v) = caps[1].parse::<u64>() {
+                        if v > 0 && v <= 256 {
+                            small_inner_desc = Some(format!("{}={v}", caps.get(0).map(|m| m.as_str()).unwrap_or("")));
+                        }
+                    }
+                }
+            }
+        }
+        if has_multi_warp {
+            if let Some(desc) = small_inner_desc {
+                let orig = raw_lines.get(rline.saturating_sub(1)).copied().unwrap_or("");
+                out.push(LintDiagnostic {
+                    rule_id: "KP38".into(),
+                    severity: Severity::Warning,
+                    line: rline,
+                    message: format!(
+                        "triton-2d-short-row-multiwarp: 2D axis=1 reduction paired with num_warps>=2 and short inner dim ({desc}) can split warps across axis=1 and introduce hidden LDS/barrier overhead; prefer 1D row-per-CTA num_warps=1"
+                    ),
+                    excerpt: excerpt_of(orig),
+                });
+            }
+        }
+    }
+
+    // Scan host entry functions (forward / run / custom_kernel) for KP37 & KP39.
+    let re_entry_def = Regex::new(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)").unwrap();
+    let re_inplace_mut = Regex::new(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:add|sub|mul|div|zero|fill|copy|clamp|normal|uniform|bernoulli|random)_\s*\(",
+    )
+    .unwrap();
+    let re_sync_call = Regex::new(r"(?:\.(?:item|tolist|numpy)\s*\(|\btorch\.cuda\.synchronize\s*\()").unwrap();
+    let re_cpu_call = Regex::new(r"\.cpu\s*\(").unwrap();
+    let re_cpu_guard = Regex::new(r#"^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)"#).unwrap();
+
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw_line = raw_lines[idx];
+        let no_cmt = raw_line.split('#').next().unwrap_or(raw_line);
+        let Some(caps) = re_entry_def.captures(no_cmt) else {
+            idx += 1;
+            continue;
+        };
+        let def_indent = caps[1].len();
+        let params_raw = &caps[3];
+        let mut readonly_params: BTreeSet<String> = BTreeSet::new();
+        for part in params_raw.split(',') {
+            let pname = part.split(':').next().unwrap_or("").split('=').next().unwrap_or("").trim().trim_start_matches('*');
+            if pname.is_empty() || pname == "self" || pname == "cls" {
+                continue;
+            }
+            let low = pname.to_ascii_lowercase();
+            let is_mutable_buf = low.contains("out")
+                || low.contains("cache")
+                || low.contains("state")
+                || low.contains("buf")
+                || low.contains("workspace")
+                || low.contains("scratch")
+                || low.contains("residual");
+            if !is_mutable_buf {
+                readonly_params.insert(pname.to_string());
+            }
+        }
+        let mut cpu_guard_indent: Option<usize> = None;
+        let mut k = idx + 1;
+        while k < raw_lines.len() {
+            let rl = raw_lines[k];
+            let nc = rl.split('#').next().unwrap_or(rl);
+            let trimmed = nc.trim();
+            if !trimmed.is_empty() {
+                let indent = nc.len() - nc.trim_start().len();
+                if indent <= def_indent {
+                    break;
+                }
+                if let Some(gi) = cpu_guard_indent {
+                    if indent <= gi {
+                        cpu_guard_indent = None;
+                    }
+                }
+                if re_cpu_guard.is_match(nc) {
+                    cpu_guard_indent = Some(indent);
+                }
+                // KP37: in-place mutation of read-only entry input tensor
+                for mc in re_inplace_mut.captures_iter(nc) {
+                    let var = &mc[1];
+                    if readonly_params.contains(var) {
+                        out.push(LintDiagnostic {
+                            rule_id: "KP37".into(),
+                            severity: Severity::Error,
+                            line: k + 1,
+                            message: format!(
+                                "readonly-input-inplace-mutation: host entry mutates read-only input '{var}' in-place; write to a freshly allocated output tensor instead"
+                            ),
+                            excerpt: excerpt_of(rl),
+                        });
+                    }
+                }
+                // KP39: Graph-Capture-breaking host sync inside entry (`assert` downgraded to Warning).
+                if re_sync_call.is_match(nc) || (cpu_guard_indent.is_none() && re_cpu_call.is_match(nc)) {
+                    let is_assert_line = trimmed.starts_with("assert ");
+                    out.push(LintDiagnostic {
+                        rule_id: "KP39".into(),
+                        severity: if is_assert_line { Severity::Warning } else { Severity::Error },
+                        line: k + 1,
+                        message: if is_assert_line {
+                            "graph-capture-assert-sync: host-side device sync (.item/.cpu) inside assert breaks CUDA/HIP/MACA Graph Capture".into()
+                        } else {
+                            "graph-capture-host-sync: host-side device sync (.item/.tolist/.numpy/.cpu/torch.cuda.synchronize) inside entry breaks CUDA/HIP/MACA Graph Capture".into()
+                        },
+                        excerpt: excerpt_of(rl),
+                    });
+                }
+            }
+            k += 1;
+        }
+        idx = k;
+    }
+
+    out
 }
 
 /// KP15 harness-boundary rules. The candidate file may only contain the kernel and its

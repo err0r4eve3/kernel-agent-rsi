@@ -303,3 +303,67 @@ func TestAuditAlreadySynthesizedChampionSkipsFalseSynthesisAction(t *testing.T) 
 		}
 	}
 }
+
+func TestAuditCampaignTrajectoryCounterfactualMetrics(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "cf.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-cf", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	maxSubs := int64(10)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "camp-cf",
+		BaselineSHA256: strings.Repeat("a", 64),
+		MaxSubmissions: &maxSubs,
+		StartedAt:      "2026-12-26T07:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	add := func(dedup, purpose, sha, res string) {
+		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID: "camp-cf", DedupKey: dedup, Purpose: purpose, ParentID: "root",
+			ParentSHA256: strings.Repeat("a", 64), SourceSHA256: sha, SourceExt: ".py", Family: "fusion",
+		})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-cf", "w1"); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+			State: store.SubmissionDone, GPUMillis: 1200, ResultJSON: res,
+		}); ferr != nil {
+			t.Fatal(ferr)
+		}
+	}
+	add("s1", "score", strings.Repeat("1", 64),
+		`{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":50.0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":100,"candidate_us":60},{"case":2,"verdict":"GAIN","baseline_us":200,"candidate_us":80}],"buckets":[{"bucket":"B0_TINY","speedup_vs_parent":0.95},{"bucket":"B1_LARGE","speedup_vs_parent":1.40}]}`)
+	add("s2", "score", strings.Repeat("2", 64),
+		`{"verdict":"REGRESSION_VS_PARENT","accepted":false,"gain_vs_baseline_pct":40.0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":100,"candidate_us":50},{"case":2,"verdict":"GAIN","baseline_us":200,"candidate_us":120}],"buckets":[{"bucket":"B0_TINY","speedup_vs_parent":1.10},{"bucket":"B1_LARGE","speedup_vs_parent":0.90}]}`)
+	add("c1", store.PurposeConfirm, strings.Repeat("1", 64),
+		`{"verdict":"NOT_CONFIRMED","in_loop_gain_pct":75.0,"retested":[{"id":"s1","confirmed":false,"reason":"fresh seed mismatch"}]}`)
+	_ = db.Close()
+
+	suite, err := AuditLedgerPaths(ctx, []string{dbPath}, "")
+	if err != nil {
+		t.Fatalf("AuditLedgerPaths: %v", err)
+	}
+	c := suite.Campaigns[0]
+	if c.Shapes.SynthesisHeadroomNats <= 0 {
+		t.Fatalf("expected positive synthesis_headroom_nats, got %+v", c.Shapes)
+	}
+	if c.Confirm.ConfirmFallbackLossNats <= 1.0 {
+		t.Fatalf("expected confirm_fallback_loss_nats ~= ln(4) ~ 1.386, got %+v", c.Confirm)
+	}
+	if c.Funnel.CounterfactualB0StopSavedPct != 25 || c.Funnel.CounterfactualB0StopKilledGain != 1 {
+		t.Fatalf("expected B0 stop saved=25%% killed=1, got %+v", c.Funnel)
+	}
+	md := RenderTrajectoryAuditMarkdown(suite)
+	if !strings.Contains(md, "B0<0.97x Stop (Saved/Killed)") || !strings.Contains(md, "Confirm (Loss nats)") {
+		t.Fatalf("rendered markdown missing counterfactual columns:\n%s", md)
+	}
+}

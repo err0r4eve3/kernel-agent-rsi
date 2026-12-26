@@ -90,27 +90,29 @@ type QuickScoreGateGap struct {
 
 // FunnelEfficiencyStats measures evaluation cost, idle agent stalls, and unpromoted quick winners.
 type FunnelEfficiencyStats struct {
-	TotalSubmissions       int      `json:"total_submissions"`
-	QuickCount             int      `json:"quick_count"`
-	ScoreCount             int      `json:"score_count"`
-	AblateCount            int      `json:"ablate_count"`
-	ConfirmCount           int      `json:"confirm_count"`
-	VoidOrInfraCount       int      `json:"void_or_infra_count"`
-	TotalGPUSeconds        float64  `json:"total_gpu_seconds"`
-	EvalWallSeconds        float64  `json:"eval_wall_seconds"`
-	CampaignSpanSeconds    float64  `json:"campaign_span_seconds"`
-	GPUUtilizationPct      float64  `json:"gpu_utilization_pct"`
-	EvalSlotOccupancyPct   float64  `json:"eval_slot_occupancy_pct"`
-	MeanScoreWallSec       float64  `json:"mean_score_wall_seconds"`
-	MaxScoreWallSec        float64  `json:"max_score_wall_seconds"`
-	MaxScoreSubmissionID   string   `json:"max_score_submission_id,omitempty"`
-	MedianAgentIdleGapSec  float64  `json:"median_agent_idle_gap_seconds"`
-	MaxAgentIdleGapSec     float64  `json:"max_agent_idle_gap_seconds"`
-	MaxAgentIdleBetween    string   `json:"max_agent_idle_between,omitempty"`
-	AgentStallAlert        bool     `json:"agent_stall_alert"`
-	DuplicatePurposeEvals  int      `json:"duplicate_purpose_evals"`
-	UnpromotedQuickWinners []string `json:"unpromoted_quick_winners,omitempty"`
-	LateThirdGainSharePct  float64  `json:"late_third_gain_share_pct,omitempty"`
+	TotalSubmissions               int      `json:"total_submissions"`
+	QuickCount                     int      `json:"quick_count"`
+	ScoreCount                     int      `json:"score_count"`
+	AblateCount                    int      `json:"ablate_count"`
+	ConfirmCount                   int      `json:"confirm_count"`
+	VoidOrInfraCount               int      `json:"void_or_infra_count"`
+	TotalGPUSeconds                float64  `json:"total_gpu_seconds"`
+	EvalWallSeconds                float64  `json:"eval_wall_seconds"`
+	CampaignSpanSeconds            float64  `json:"campaign_span_seconds"`
+	GPUUtilizationPct              float64  `json:"gpu_utilization_pct"`
+	EvalSlotOccupancyPct           float64  `json:"eval_slot_occupancy_pct"`
+	MeanScoreWallSec               float64  `json:"mean_score_wall_seconds"`
+	MaxScoreWallSec                float64  `json:"max_score_wall_seconds"`
+	MaxScoreSubmissionID           string   `json:"max_score_submission_id,omitempty"`
+	MedianAgentIdleGapSec          float64  `json:"median_agent_idle_gap_seconds"`
+	MaxAgentIdleGapSec             float64  `json:"max_agent_idle_gap_seconds"`
+	MaxAgentIdleBetween            string   `json:"max_agent_idle_between,omitempty"`
+	AgentStallAlert                bool     `json:"agent_stall_alert"`
+	DuplicatePurposeEvals          int      `json:"duplicate_purpose_evals"`
+	UnpromotedQuickWinners         []string `json:"unpromoted_quick_winners,omitempty"`
+	LateThirdGainSharePct          float64  `json:"late_third_gain_share_pct,omitempty"`
+	CounterfactualB0StopSavedPct   float64  `json:"counterfactual_b0_stop_saved_pct,omitempty"`
+	CounterfactualB0StopKilledGain int      `json:"counterfactual_b0_stop_killed_gains,omitempty"`
 }
 
 // ShapeTrajectoryAnalysis detects single-shape regressions and zero-remeasurement bucket synthesis headroom.
@@ -121,6 +123,7 @@ type ShapeTrajectoryAnalysis struct {
 	ChampionGeomeanSpeedup   float64          `json:"champion_geomean_speedup"`
 	OracleSynthesizedSpeedup float64          `json:"oracle_synthesized_geomean_speedup"`
 	SynthesisHeadroomPct     float64          `json:"synthesis_headroom_pct"`
+	SynthesisHeadroomNats    float64          `json:"synthesis_headroom_nats,omitempty"`
 	WorstCaseSpeedupVsRoot   float64          `json:"worst_case_speedup_vs_root"`
 	WorstCaseID              int              `json:"worst_case_id,omitempty"`
 	RegressedVsBaselineCases []int            `json:"regressed_vs_baseline_cases,omitempty"`
@@ -144,6 +147,7 @@ type ConfirmDiagnostic struct {
 	InLoopGainPct            float64  `json:"in_loop_gain_pct"`
 	ConfirmedGainPct         float64  `json:"confirmed_gain_pct"`
 	OptimismDriftPct         float64  `json:"optimism_drift_pct"`
+	ConfirmFallbackLossNats  float64  `json:"confirm_fallback_loss_nats,omitempty"`
 	FirstCaseAttributionBias bool     `json:"first_case_attribution_bias"`
 	NearTieSeedFlip          bool     `json:"near_tie_seed_flip"`
 	ProfilerStderrPollution  bool     `json:"profiler_stderr_pollution"`
@@ -195,6 +199,10 @@ type rawTrajectoryResult struct {
 		GPUEventUs  float64 `json:"gpu_event_us"`
 		GainPct     float64 `json:"gain_pct"`
 	} `json:"cases"`
+	Buckets []struct {
+		Bucket          string  `json:"bucket"`
+		SpeedupVsParent float64 `json:"speedup_vs_parent"`
+	} `json:"buckets"`
 	Retested []struct {
 		ID                string  `json:"id"`
 		Confirmed         bool    `json:"confirmed"`

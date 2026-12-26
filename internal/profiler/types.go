@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -40,6 +41,7 @@ type RunConfig struct {
 	KernelName     string
 	LaunchSkip     int
 	LaunchCount    int
+	CaptureRange   bool
 	TimeoutSec     int
 	HostGuard      *adapter.HostGuardConfig
 	MemoryStore    *memory.Store
@@ -93,9 +95,24 @@ func parseCleanFloat(raw string) (float64, bool) {
 	return v, true
 }
 
+var thousandsNumberRe = regexp.MustCompile(`^\d{1,3}(,\d{3})+(\.\d+)?$`)
+
 func parseTupleProduct(raw string) (uint64, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.Trim(s, "()[]{}")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	wrapped := (strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) ||
+		(strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}"))
+	if !wrapped && thousandsNumberRe.MatchString(trimmed) {
+		f, ok := parseCleanFloat(trimmed)
+		if !ok || f <= 0 {
+			return 0, false
+		}
+		return uint64(f + 0.5), true
+	}
+	s := strings.Trim(trimmed, "()[]{}")
 	if s == "" {
 		return 0, false
 	}
@@ -141,11 +158,11 @@ func convertToMicros(val float64, unit string) (float64, bool) {
 func convertToBytes(val float64, unit string) (float64, bool) {
 	u := strings.ToLower(strings.TrimSpace(unit))
 	switch u {
-	case "b", "byte", "bytes":
+	case "b", "byte", "bytes", "b/block", "byte/block", "bytes/block":
 		return val, true
-	case "kb", "kbyte", "kbytes", "kib":
+	case "kb", "kbyte", "kbytes", "kib", "kbyte/block", "kbytes/block":
 		return val * 1024.0, true
-	case "mb", "mbyte", "mbytes", "mib":
+	case "mb", "mbyte", "mbytes", "mib", "mbyte/block", "mbytes/block":
 		return val * 1024.0 * 1024.0, true
 	case "gb", "gbyte", "gbytes", "gib":
 		return val * 1024.0 * 1024.0 * 1024.0, true

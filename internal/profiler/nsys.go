@@ -15,7 +15,11 @@ func BuildNSysProfileCommand(cfg RunConfig, reportPrefix string) []string {
 	if bin == "" {
 		bin = "nsys"
 	}
-	args := []string{bin, "profile", "--force-overwrite=true", "-o", reportPrefix, "--"}
+	args := []string{bin, "profile", "--force-overwrite=true"}
+	if cfg.CaptureRange {
+		args = append(args, "--capture-range=cudaProfilerApi", "--capture-range-end=stop")
+	}
+	args = append(args, "-o", reportPrefix, "--")
 	args = append(args, cfg.Command...)
 	return args
 }

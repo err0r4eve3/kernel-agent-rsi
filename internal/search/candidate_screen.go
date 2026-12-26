@@ -332,7 +332,23 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 	line += " (latency change, negative = faster)"
 	if r.canProfile() && c.rep.ErrorStage == "" && len(r.cfg.Cases) > 0 && ((c.rep.Passed && c.gainPct > 0) || r.sum.Telemetry.ProfileRuns <= 1) {
 		profCases := r.selectHotspotCases(c.caseLats)
-		backend, prof, reason := r.runProfile(ctx, c.path, profCases, "")
+		reqBackend := strings.TrimSpace(r.cfg.ProfilerBackend)
+		effBackend := reqBackend
+		gateNote := ""
+		if eff := strings.ToLower(reqBackend); eff == "" || eff == "auto" {
+			facts := profileGateFacts{
+				verdict: strings.ToUpper(strings.TrimSpace(c.verdict)),
+			}
+			if c.rep.NSpills != nil && *c.rep.NSpills > 0 {
+				facts.nSpills = *c.rep.NSpills
+			}
+			platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
+			effBackend, gateNote = gateAutoProfilerFacts(platformHint, facts, r.sum.Telemetry.ProfileRuns, false)
+		}
+		backend, prof, reason := r.runProfile(ctx, c.path, profCases, effBackend)
+		if prof != "" && gateNote != "" {
+			prof += "\n" + gateNote
+		}
 		kept := "not available: " + reason
 		if prof != "" {
 			kept = "[" + backend + "] " + prof

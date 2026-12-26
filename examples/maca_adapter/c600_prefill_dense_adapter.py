@@ -416,6 +416,13 @@ def cmd_profile(args: argparse.Namespace) -> int:
         cache_dir.mkdir(parents=True, exist_ok=True)
         if getattr(args, "artifact", ""):
             artifact = Path(args.artifact)
+        elif getattr(args, "cache_dir", ""):
+            sha12 = hashlib.sha256(Path(args.source).read_bytes()).hexdigest()[:12]
+            artifact = cache_dir / f"cand_{sha12}.so"
+            if not artifact.is_file() or artifact.stat().st_size == 0:
+                rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))
+                if rc_c != 0:
+                    return rc_c
         else:
             artifact = td_path / "cand_profile.so"
             rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))

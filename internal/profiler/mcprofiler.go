@@ -51,9 +51,11 @@ func BuildMcProfilerCommand(cfg RunConfig, outDir string) []string {
 	if cfg.KernelName != "" {
 		args = append(args, "--kernelnames", cfg.KernelName)
 	}
-	if cfg.LaunchCount > 0 {
-		args = append(args, "--counts", strconv.Itoa(cfg.LaunchCount))
+	launchCount := cfg.LaunchCount
+	if launchCount <= 0 {
+		launchCount = 4
 	}
+	args = append(args, "--counts", strconv.Itoa(launchCount))
 	args = append(args, "--output", outDir)
 	if len(cfg.Command) > 0 {
 		args = append(args, "--cmdline", joinShellCommand(cfg.Command))
@@ -166,6 +168,22 @@ func sanitizeMcProfCounters(k *verify.ProfileKernelInput) []string {
 	if hasTPSum && tpSum == 0 && hasInst && instExec > 0 {
 		warnings = append(warnings,
 			"mcpti_zero_tensor_pipe_counters: tensor_pipe_active_cycles read 0 while inst_executed > 0; tensor-pipe PMCs are unmapped or gated on this driver — do not infer 0% matrix-pipe utilization",
+		)
+	}
+
+	l2ReadQueries, _ := rawHas("l2_read_sector_queries")
+	if l2ReadQueries == 0 {
+		r0, _ := rawHas("l2_subp0_total_read_sector_queries")
+		r1, _ := rawHas("l2_subp1_total_read_sector_queries")
+		l2ReadQueries = r0 + r1
+	}
+	sharedLd, _ := rawHas("shared_ld_transactions")
+	sharedSt, _ := rawHas("shared_st_transactions")
+	lowDRAM := (k.MemoryPct != nil && *k.MemoryPct < 10.0) || (k.DRAMBytes != nil && *k.DRAMBytes < 8.0*float64(1<<20))
+	highOnChip := (l2ReadQueries+l2WriteQueries) > 1e6 || (sharedLd+sharedSt) > 1e6
+	if hasInst && instExec > 0 && lowDRAM && highOnChip {
+		warnings = append(warnings,
+			"c600_onchip_l2_wsm_bound: DRAM bandwidth utilization is <10% while on-chip 2MiB L2/WSM transactions dominate; optimize WSM bank-conflict padding, warp M/N aspect ratio, and 2D CTA L2 swizzle instead of HBM prefetch stages",
 		)
 	}
 	return warnings

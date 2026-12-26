@@ -9,10 +9,35 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+var brokenVendorBackends sync.Map
+
+func isDeterministicProfilerHardFailure(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	for _, tok := range []string{
+		"err_nvgpuctrperm",
+		"permission denied",
+		"unrecognised option",
+		"unknown option",
+		"executable file not found",
+		"exit status 127",
+		"no such file",
+		"error 26",
+		"rpc connect",
+		"connection refused",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
 
 // CascadeConfig drives the 3-tier profiler waterfall:
 //
@@ -57,8 +82,14 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 		if cfg.AdapterProfileFn != nil {
 			b, txt, rsn := cfg.AdapterProfileFn()
 			if strings.TrimSpace(txt) != "" {
-				irTxt := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir)
-				return composeCascadeResult("compiler_static", nonEmptyStr(b, "resident"), "", txt, irTxt, nil)
+				var extras []string
+				if ir := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir); ir != "" {
+					extras = append(extras, ir)
+				}
+				if cyc := diagnoseCycleTraceDir(cfg.Base.Verifier, cfg.CacheDir); cyc != "" {
+					extras = append(extras, cyc)
+				}
+				return composeCascadeResult("compiler_static", nonEmptyStr(b, "resident"), "", txt, strings.Join(extras, "\n"), nil)
 			}
 			if rsn != "" {
 				fallbacks = append(fallbacks, rsn)
@@ -70,6 +101,12 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 	candidates := selectCascadeCandidates(readiness, cfg.PlatformHint, eff)
 	if len(cfg.Base.Command) > 0 && cfg.Base.Verifier != nil {
 		runProbe := func(cand probe.ProfilerCandidate, kernelFilter string) (probe.Report, string, bool) {
+			cbKey := cand.Binary + "|" + cand.Backend
+			if prev, broken := brokenVendorBackends.Load(cbKey); broken {
+				prevMsg, _ := prev.(string)
+				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): circuit_open (%s)", cand.Backend, cand.Tier, compactStr(prevMsg)))
+				return probe.Report{Status: probe.StatusFail}, "", false
+			}
 			rc := cfg.Base
 			rc.Backend = cand.Backend
 			if rc.ProfilerBin == "" {
@@ -89,6 +126,9 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 			}
 			if prep.Status == probe.StatusFail {
 				errMsg := strings.Join(prep.Reasons, "; ")
+				if isDeterministicProfilerHardFailure(errMsg) {
+					brokenVendorBackends.Store(cbKey, errMsg)
+				}
 				fallbacks = append(fallbacks, fmt.Sprintf("%s(%s): %s", cand.Backend, cand.Tier, compactStr(errMsg)))
 				return prep, "", false
 			}

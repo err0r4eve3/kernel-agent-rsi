@@ -92,6 +92,9 @@ func cmdLint(args []string) error {
 				return werr
 			}
 			base := d.Name()
+			if strings.HasPrefix(base, ".") {
+				return nil
+			}
 			if strings.EqualFold(base, "NOTICE.md") || strings.EqualFold(base, "index.json") {
 				return nil
 			}

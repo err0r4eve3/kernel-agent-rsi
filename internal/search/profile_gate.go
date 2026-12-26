@@ -11,19 +11,26 @@ import (
 )
 
 type profileGateFacts struct {
-	verdict        string
-	weightedSolPct float64
-	nSpills        int
-	dominantBound  string
+	verdict             string
+	weightedSolPct      float64
+	physicalRooflinePct float64
+	hasPhysicalRoofline bool
+	nSpills             int
+	dominantBound       string
 }
 
 func extractProfileGateFacts(resultJSON string) profileGateFacts {
 	var raw struct {
-		Verdict        string  `json:"verdict"`
-		WeightedSolPct float64 `json:"weighted_sol_pct"`
-		WeightedSol    float64 `json:"weighted_sol"`
-		NSpills        int     `json:"n_spills"`
-		DominantBound  string  `json:"dominant_bound"`
+		Verdict             string   `json:"verdict"`
+		WeightedSolPct      float64  `json:"weighted_sol_pct"`
+		WeightedSol         float64  `json:"weighted_sol"`
+		PhysicalRooflinePct *float64 `json:"physical_roofline_pct"`
+		Buckets             []struct {
+			PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
+			Cases               []int   `json:"cases"`
+		} `json:"buckets"`
+		NSpills       int    `json:"n_spills"`
+		DominantBound string `json:"dominant_bound"`
 	}
 	if strings.TrimSpace(resultJSON) != "" {
 		_ = json.Unmarshal([]byte(resultJSON), &raw)
@@ -32,11 +39,37 @@ func extractProfileGateFacts(resultJSON string) profileGateFacts {
 	if sol <= 0 && raw.WeightedSol > 0 {
 		sol = raw.WeightedSol * 100.0
 	}
+	phys := 0.0
+	hasPhys := false
+	if raw.PhysicalRooflinePct != nil && *raw.PhysicalRooflinePct > 0 {
+		phys = *raw.PhysicalRooflinePct
+		hasPhys = true
+	} else {
+		var wSum float64
+		var wTotal float64
+		for _, b := range raw.Buckets {
+			if b.PhysicalRooflinePct <= 0 {
+				continue
+			}
+			w := float64(len(b.Cases))
+			if w <= 0 {
+				w = 1
+			}
+			wSum += b.PhysicalRooflinePct * w
+			wTotal += w
+		}
+		if wTotal > 0 {
+			phys = wSum / wTotal
+			hasPhys = true
+		}
+	}
 	return profileGateFacts{
-		verdict:        strings.ToUpper(strings.TrimSpace(raw.Verdict)),
-		weightedSolPct: sol,
-		nSpills:        raw.NSpills,
-		dominantBound:  strings.ToUpper(strings.TrimSpace(raw.DominantBound)),
+		verdict:             strings.ToUpper(strings.TrimSpace(raw.Verdict)),
+		weightedSolPct:      sol,
+		physicalRooflinePct: phys,
+		hasPhysicalRoofline: hasPhys,
+		nSpills:             raw.NSpills,
+		dominantBound:       strings.ToUpper(strings.TrimSpace(raw.DominantBound)),
 	}
 }
 
@@ -62,7 +95,11 @@ func gateAutoProfilerBackend(requestedBackend, platformHint string, sub store.Su
 }
 
 func gateAutoProfilerFacts(platformHint string, facts profileGateFacts, priorVendorProfiles int, isStagnationPivot bool) (effectiveBackend, gateNote string) {
-	if facts.weightedSolPct >= 85.0 {
+	if facts.hasPhysicalRoofline {
+		if facts.physicalRooflinePct >= 85.0 {
+			return "resident", fmt.Sprintf("profile_gate: skipped external vendor profiler (physical_roofline=%.1f%% >= 85%%; using fast resident+static_ir)", facts.physicalRooflinePct)
+		}
+	} else if facts.weightedSolPct >= 85.0 {
 		return "resident", fmt.Sprintf("profile_gate: skipped external vendor profiler (weighted_sol=%.1f%% >= 85%%; using fast resident+static_ir)", facts.weightedSolPct)
 	}
 	if facts.nSpills > 0 || facts.dominantBound == "REGISTER_OR_SRAM_SPILL" {

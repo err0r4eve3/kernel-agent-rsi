@@ -1,0 +1,46 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::nvidia.sm89.triton.mrope-token-fused-and-eviction",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "nvidia",
+    "arch": [
+      "sm_89"
+    ],
+    "wave_mode": "wave32",
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "mrope",
+      "rotary_embedding"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "bandwidth_bound",
+      "prefill"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Multimodal 3D section-mapped Rotary Position Embedding (MRoPE) applying shared cos/sin tables across query and key heads on Ada sm_89 (58 SMs, 48 MiB L2, 300 GB/s GDDR6)",
+    "when_broad": "Fused token-major Q+K rotary embedding kernels with 3D axis-mapped cos/sin tables on NVIDIA Ada sm_89 GPUs",
+    "boundary": "Do not force eviction_policy='evict_first' on >41 MiB MRoPE streams on Ada sm_89 GDDR6 (spikes NCU lg_throttle to 18.5% and regresses geomean latency), and do not unroll multiple tokens per CTA (TOKENS_PER_CTA >= 2 raises n_regs from 43 to 52, expands PTX instruction count 220->696, and regresses all shapes by ~6.5%)."
+  },
+  "index_summary": "Fuse Q+K rotation into 1 token/CTA broadcasting 3D axis-mapped cos/sin across all heads (43 regs, 0 spills, 0 B SMEM, 250 GB/s = 83% of L4 peak, 7.08x cold ABBA vs ref / 1.14x vs torch.compile). Specialize contiguous constexpr strides and overlap Q/K loads upfront to clear NCU mio_throttle (13.2%->0%) and lg_throttle (13.1%->0%).",
+  "payload": {
+    "symptom_or_when_to_use": "Eager PyTorch MRoPE clones Q and K buffers and launches separate elementwise/indexing kernels for axis mapping, cos/sin gathers, and half-split rotations, leaving memory bandwidth underutilized and burning launch latency.",
+    "mechanism": "Assigning one CTA per token fuses all HQ + HKV heads so each 3D axis-mapped cos/sin row is loaded once per token into registers and broadcast across every head with zero shared memory and zero spills. Specializing contiguous strides with tl.constexpr eliminates runtime stride multiplies that otherwise trigger NCU mio_throttle (13.2%) and lg_throttle (13.1%). Issuing both Q and K global loads upfront before FP32 rotation compute and stores overlaps memory latency across both tensors, leaving long_scoreboard (72.5%) as the sole remaining GDDR6 stall and sustaining 250 GB/s (83% of L4 300 GB/s peak).",
+    "procedure_or_alternative": "1) Launch 1D grid (tokens,) with one token per CTA covering all Q and K heads. 2) Compute the 3D axis index per frequency lane analytically (mrope_section boundaries) and load cos/sin rows once into FP32 registers. 3) Add a contiguous tl.constexpr fast path with unmasked NO_MASK_F/Q/K branches when dimensions divide the tile. 4) Issue Q and K loads before the rotation math and stores. 5) Keep default cache eviction and 1 token/CTA.",
+    "memory_and_do_no_harm_contract": "Respect input tensor strides via a non-contiguous fallback when strides deviate from contiguous layout, mask tail frequency/head lanes when NO_MASK_* is false, and avoid evict_first or multi-token CTA unrolling on Ada sm_89 GDDR6."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/nvidia-l4-sm89.json"
+  }
+}

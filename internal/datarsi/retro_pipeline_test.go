@@ -156,3 +156,58 @@ func TestRunRetroPipelineStratifiesAndSelfLints(t *testing.T) {
 		t.Fatalf("expected RL06 to reject recurring prose without why_not_higher_layer, got %+v", rep)
 	}
 }
+
+func TestRunRetroPipelineStrictPassesRL05OnCleanLedger(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "clean.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-clean", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	maxSubs := int64(5)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "c-clean", BaselineSHA256: "p0", MaxSubmissions: &maxSubs, StartedAt: "2026-12-27T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "c-clean", DedupKey: "sub-clean-1", Purpose: store.PurposeConfirm,
+		ParentID: "root", ParentSHA256: "p0", SourceSHA256: "s0", SourceExt: ".py", Family: "fusion",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.ClaimNextSubmission(ctx, "c-clean", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, GPUMillis: 5000,
+		ResultJSON: `{"verdict":"CONFIRMED","champion":"c-clean-s0001","gain_vs_baseline_pct":50.0}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	pkt, md, err := RunRetroPipeline(ctx, RetroPipelineConfig{
+		DBPaths:  []string{dbPath},
+		ArchTag:  "sm_89",
+		Strict:   true,
+		Verifier: vc,
+	})
+	if err != nil {
+		t.Fatalf("expected strict RunRetroPipeline to pass RL05 on clean ledger, got: %v\nmd:\n%s", err, md)
+	}
+	if len(pkt.EvidenceBoundary.ProvenanceSources) == 0 {
+		t.Fatalf("expected ProvenanceSources populated, got %+v", pkt.EvidenceBoundary)
+	}
+}

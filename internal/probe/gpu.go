@@ -19,6 +19,7 @@ type GPUConfig struct {
 	Backend         string        `json:"backend"` // noop | mock | nvidia-smi | rocm-smi | mx-smi
 	DeviceIndex     int           `json:"device_index"`
 	ExcludePGID     int           `json:"exclude_pgid,omitempty"`
+	ExcludePGIDFn   func() int    `json:"-"`
 	MaxUtilPct      int           `json:"max_util_pct,omitempty"`
 	MaxForeignProcs *int          `json:"max_foreign_procs,omitempty"`
 	Timeout         time.Duration `json:"timeout,omitempty"`
@@ -353,8 +354,17 @@ func countForeignPIDs(pids []int, excludePGID int) int {
 	return n
 }
 
+func (g *GPUProbe) effectiveExcludePGID() int {
+	if g.Config.ExcludePGIDFn != nil {
+		if pg := g.Config.ExcludePGIDFn(); pg > 0 {
+			return pg
+		}
+	}
+	return g.Config.ExcludePGID
+}
+
 // ForeignComputeProcs counts compute processes currently holding a context on the device,
-// excluding processes in g.Config.ExcludePGID when configured (e.g. a persistent resident worker).
+// excluding processes in g.Config.ExcludePGID (or dynamic ExcludePGIDFn) when configured.
 func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	var cmd []string
 	switch g.Config.Backend {
@@ -389,7 +399,7 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return countForeignPIDs(pids, g.Config.ExcludePGID), nil
+	return countForeignPIDs(pids, g.effectiveExcludePGID()), nil
 }
 
 // ForeignProcsSettled re-reads up to 3 times so a tearing-down context is not miscounted.

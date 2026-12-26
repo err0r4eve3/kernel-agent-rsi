@@ -121,6 +121,13 @@ func (w *ResidentWorker) Close() error {
 	return nil
 }
 
+// PGID returns the active resident worker process-group ID, or 0 when not running.
+func (w *ResidentWorker) PGID() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pgidLocked()
+}
+
 func (w *ResidentWorker) pgidLocked() int {
 	if w.proc != nil && w.proc.Process != nil {
 		return w.proc.Process.Pid

@@ -235,10 +235,16 @@ func (r *optimizeRun) initProbes() {
 		r.preflightIDs = append(r.preflightIDs, "host")
 	}
 	if r.cfg.Monitor != "" && r.cfg.Monitor != "noop" {
+		var excludePGIDFn func() int
+		if r.cfg.T1Resident != nil {
+			res := r.cfg.T1Resident
+			excludePGIDFn = res.PGID
+		}
 		if gp, gerr := probe.NewGPUProbe(probe.GPUConfig{
-			ID:          fmt.Sprintf("gpu-%d", r.defaultDev),
-			Backend:     r.cfg.Monitor,
-			DeviceIndex: r.defaultDev,
+			ID:            fmt.Sprintf("gpu-%d", r.defaultDev),
+			Backend:       r.cfg.Monitor,
+			DeviceIndex:   r.defaultDev,
+			ExcludePGIDFn: excludePGIDFn,
 		}); gerr == nil {
 			r.probeReg.Register(gp)
 			if !slices.Contains(r.preflightIDs, gp.ID()) {

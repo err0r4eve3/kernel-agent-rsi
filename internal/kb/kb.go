@@ -178,6 +178,9 @@ func Load(dirs ...string) (*Store, error) {
 				return nil
 			}
 			nameLower := strings.ToLower(d.Name())
+			if strings.HasPrefix(nameLower, ".") {
+				return nil
+			}
 			ext := filepath.Ext(nameLower)
 			if ext != ".md" && ext != ".json" {
 				return nil

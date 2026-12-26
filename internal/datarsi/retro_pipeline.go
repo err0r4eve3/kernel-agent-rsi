@@ -18,11 +18,12 @@ const RetroStateFile = "retro_state.json"
 
 // RetroEvidenceBoundary records the exact empirical scope and VaG isolation count of a retro run.
 type RetroEvidenceBoundary struct {
-	Tier               string `json:"tier"`
-	Scope              string `json:"scope"`
-	ConfirmedCampaigns int    `json:"confirmed_campaigns"`
-	TotalCampaigns     int    `json:"total_campaigns"`
-	VaGIsolatedCount   int    `json:"vag_isolated_count"`
+	Tier               string   `json:"tier"`
+	Scope              string   `json:"scope"`
+	ConfirmedCampaigns int      `json:"confirmed_campaigns"`
+	TotalCampaigns     int      `json:"total_campaigns"`
+	VaGIsolatedCount   int      `json:"vag_isolated_count"`
+	ProvenanceSources  []string `json:"provenance_sources,omitempty"`
 }
 
 // RetroAdverseAndCost ensures adverse baselines, worst cases, and compute/token costs are always reported.
@@ -296,6 +297,19 @@ func buildRetroPacketFromSuite(suite TrajectoryAuditSuite, campaignFilter, archT
 	}
 	scope += "); unconfirmed/void records VaG-isolated from positive KB promotion"
 
+	provSeen := make(map[string]bool)
+	var provSources []string
+	for _, c := range suite.Campaigns {
+		for _, cand := range []string{filepath.Base(strings.TrimSpace(c.DBPath)), strings.TrimSpace(c.Confirm.ChampionID)} {
+			if cand == "" || cand == "." || provSeen[cand] {
+				continue
+			}
+			provSeen[cand] = true
+			provSources = append(provSources, cand)
+		}
+	}
+	slices.Sort(provSources)
+
 	return RetroPacket{
 		Schema:         "karsi-retro/v1",
 		GeneratedAt:    nowUTC(),
@@ -306,6 +320,7 @@ func buildRetroPacketFromSuite(suite TrajectoryAuditSuite, campaignFilter, archT
 			ConfirmedCampaigns: suite.Summary.ConfirmedCampaigns,
 			TotalCampaigns:     suite.Summary.TotalCampaigns,
 			VaGIsolatedCount:   vagIsolated,
+			ProvenanceSources:  provSources,
 		},
 		MetricsSummary: suite.Summary,
 		AdverseAndCost: RetroAdverseAndCost{
@@ -333,8 +348,12 @@ func RenderRetroMarkdown(pkt RetroPacket) string {
 	sb.WriteString("# 分层复盘沉淀报告\n\n")
 	sb.WriteString("## 1. 证据边界声明\n\n")
 	fmt.Fprintf(&sb, "- 边界层级：`%s`；范围：%s。\n", eb.Tier, eb.Scope)
-	fmt.Fprintf(&sb, "- 已验证统计：共 `%d` 场战役（`%d` `CONFIRMED`、`%d` `NOT_CONFIRMED`），`%d` 次提交，VaG 隔离 `%d` 项。\n\n",
+	fmt.Fprintf(&sb, "- 已验证统计：共 `%d` 场战役（`%d` `CONFIRMED`、`%d` `NOT_CONFIRMED`），`%d` 次提交，VaG 隔离 `%d` 项。\n",
 		ms.TotalCampaigns, ms.ConfirmedCampaigns, ms.NotConfirmedCampaigns, ms.TotalSubmissions, eb.VaGIsolatedCount)
+	if len(eb.ProvenanceSources) > 0 {
+		fmt.Fprintf(&sb, "- 溯源锚点：`%s`。\n", strings.Join(eb.ProvenanceSources, "`, `"))
+	}
+	sb.WriteString("\n")
 
 	sb.WriteString("## 2. 同口径收益、不利基线与代价指标\n\n")
 	fmt.Fprintf(&sb, "- 不利基线：%s。\n", ac.AdverseBaseline)

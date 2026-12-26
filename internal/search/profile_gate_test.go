@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -73,5 +75,56 @@ func TestCountPriorVendorProfiles(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(pdir, "pending-s0001.txt"), []byte("[ncu] pending"), 0o644)
 	if got := countPriorVendorProfiles(dir); got != 2 {
 		t.Fatalf("expected 2 prior vendor profiles, got %d", got)
+	}
+}
+
+func TestProfileGateUsesPhysicalRooflineOverRelativeWeightedSOL(t *testing.T) {
+	// Relative weighted_sol_pct is high because the baseline is slow, but physical roofline is low:
+	// external vendor profiling MUST remain enabled.
+	eff, note := gateAutoProfilerBackend("auto", "sm_89 nvidia-smi", store.Submission{
+		ResultJSON: `{"verdict":"GAIN","weighted_sol_pct":94.2,"physical_roofline_pct":18.5}`,
+	}, 0, false)
+	if eff != "auto" || note != "" {
+		t.Fatalf("expected auto passthrough for low physical roofline, got %q %q", eff, note)
+	}
+
+	// True physical saturation (>=85%) downgrades auto -> resident and cites physical_roofline.
+	eff, note = gateAutoProfilerBackend("auto", "sm_89 nvidia-smi", store.Submission{
+		ResultJSON: `{"verdict":"GAIN","weighted_sol_pct":96.0,"physical_roofline_pct":88.4}`,
+	}, 0, false)
+	if eff != "resident" || !strings.Contains(note, "physical_roofline=88.4%") {
+		t.Fatalf("expected physical_roofline=88.4%% gate, got %q %q", eff, note)
+	}
+
+	// Bucket-only physical roofline fallback also overrides relative weighted_sol_pct.
+	eff, note = gateAutoProfilerBackend("auto", "sm_89 nvidia-smi", store.Submission{
+		ResultJSON: `{"verdict":"GAIN","weighted_sol_pct":92.0,"buckets":[{"physical_roofline_pct":22.0,"cases":[1,2]}]}`,
+	}, 0, false)
+	if eff != "auto" || note != "" {
+		t.Fatalf("expected auto passthrough from bucket physical roofline fallback, got %q %q", eff, note)
+	}
+}
+
+func TestResidentWorkerPGIDWiredIntoGPUProbe(t *testing.T) {
+	rw := &adapter.ResidentWorker{}
+	if got := rw.PGID(); got != 0 {
+		t.Fatalf("expected idle ResidentWorker.PGID()=0, got %d", got)
+	}
+	pgid := 0
+	gp, err := probe.NewGPUProbe(probe.GPUConfig{
+		ID:            "gpu-0",
+		Backend:       "nvidia-smi",
+		DeviceIndex:   0,
+		ExcludePGIDFn: func() int { return pgid },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gp.Config.ExcludePGIDFn() != 0 {
+		t.Fatalf("expected dynamic pgid=0 before start")
+	}
+	pgid = 4242
+	if gp.Config.ExcludePGIDFn() != 4242 {
+		t.Fatalf("expected dynamic pgid=4242 after start, got %d", gp.Config.ExcludePGIDFn())
 	}
 }

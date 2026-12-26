@@ -34,13 +34,105 @@ type PythonRouterResult struct {
 }
 
 var (
-	pyTopDefRe       = regexp.MustCompile(`^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	pyTopClassRe     = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]`)
-	pyTopAssignRe    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^=]`)
-	pyIndentedLoopRe = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
-	pyTopNumStagesRe = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
-	pyKwNumStagesRe  = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
+	pyTopDefRe          = regexp.MustCompile(`^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	pyTopClassRe        = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]`)
+	pyTopAssignRe       = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^=]`)
+	pyIndentedLoopRe    = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
+	pyTopNumStagesRe    = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
+	pyKwNumStagesRe     = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
+	pyJITDecoratorRe    = regexp.MustCompile(`^\s*@triton\.jit\b`)
+	pyAnyDefRe          = regexp.MustCompile(`^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
+	pyGraphSyncCallRe   = regexp.MustCompile(`(?:\.(?:item|tolist|numpy|nonzero|synchronize)\s*\(|\btorch\.(?:nonzero|cuda\.synchronize)\s*\()`)
+	pyGraphCPUCallRe    = regexp.MustCompile(`\.cpu\s*\(`)
+	pyGraphBoolHostIfRe = regexp.MustCompile(`^\s*(?:el)?if\b[^#\n]*(?:\.(?:any|all)\s*\(|\btorch\.(?:any|all)\s*\(|\bbool\s*\([^#\n]*\.(?:item|any|all)\s*\()`)
+	pyGraphCPUGuardRe   = regexp.MustCompile(`^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)`)
+	pyAssertLineStartRe = regexp.MustCompile(`^\s*assert\b`)
 )
+
+// isPythonSpecialistGraphCaptureSafe reports whether a Python specialist is free of
+// host-side device sync calls outside @triton.jit bodies (mirroring T0 rule KP39),
+// so SynthesizePythonBucketRouter never bundles an unsafe root reference as fallback slot 0.
+func isPythonSpecialistGraphCaptureSafe(src string) bool {
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	pendingJIT := false
+	waitingJITSig := false
+	jitDefIndent := -1
+	cpuGuardIndent := -1
+	assertParenDepth := 0
+	inAssertCont := false
+
+	for _, raw := range lines {
+		noComment, _, _ := strings.Cut(raw, "#")
+		trimmed := strings.TrimSpace(noComment)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(noComment) - len(strings.TrimLeft(noComment, " \t"))
+		if cpuGuardIndent >= 0 && indent <= cpuGuardIndent {
+			cpuGuardIndent = -1
+		}
+		if waitingJITSig {
+			if strings.HasSuffix(strings.TrimRight(noComment, " \t"), ":") {
+				waitingJITSig = false
+			}
+			continue
+		}
+		if jitDefIndent >= 0 {
+			if indent <= jitDefIndent &&
+				!strings.HasPrefix(trimmed, ")") &&
+				!strings.HasPrefix(trimmed, "]") &&
+				!strings.HasPrefix(trimmed, "}") {
+				jitDefIndent = -1
+			} else {
+				continue
+			}
+		}
+		if pyJITDecoratorRe.MatchString(noComment) {
+			pendingJIT = true
+			continue
+		}
+		if pendingJIT {
+			if strings.HasPrefix(trimmed, "@") {
+				continue
+			}
+			if m := pyAnyDefRe.FindStringSubmatch(noComment); len(m) == 2 {
+				jitDefIndent = len(m[1])
+				waitingJITSig = !strings.HasSuffix(strings.TrimRight(noComment, " \t"), ":")
+				pendingJIT = false
+				continue
+			}
+			pendingJIT = false
+		}
+		if pyGraphCPUGuardRe.MatchString(noComment) {
+			cpuGuardIndent = indent
+		}
+		isAssert := inAssertCont || assertParenDepth > 0 || pyAssertLineStartRe.MatchString(noComment)
+		if isAssert {
+			for _, ch := range noComment {
+				switch ch {
+				case '(', '[', '{':
+					assertParenDepth++
+				case ')', ']', '}':
+					if assertParenDepth > 0 {
+						assertParenDepth--
+					}
+				}
+			}
+			inAssertCont = strings.HasSuffix(strings.TrimRight(noComment, " \t"), "\\")
+			continue
+		}
+		if pyGraphSyncCallRe.MatchString(noComment) {
+			return false
+		}
+		if cpuGuardIndent < 0 && pyGraphCPUCallRe.MatchString(noComment) {
+			return false
+		}
+		if pyGraphBoolHostIfRe.MatchString(noComment) {
+			return false
+		}
+	}
+	return true
+}
 
 // hasTritonJITWithoutLoops reports whether src defines at least one @triton.jit function
 // and none of the @triton.jit function bodies contain a for/while loop (meaning software
@@ -420,6 +512,9 @@ func SynthesizePythonBucketRouter(
 	useModelClass := true
 	for _, sp := range specialists {
 		if strings.TrimSpace(sp.Source) == "" {
+			continue
+		}
+		if !isPythonSpecialistGraphCaptureSafe(sp.Source) {
 			continue
 		}
 		hasModel := hasTopLevelClassModel(sp.Source)

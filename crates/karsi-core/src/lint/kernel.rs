@@ -1851,7 +1851,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
-    // KP32: Python host-side device sync anti-patterns that break CUDA/HIP/MACA Graph Capture
+    // KP39: Python host-side device sync anti-patterns that break CUDA/HIP/MACA Graph Capture
     // in production serving engines (vLLM/SGLang). Runs outside @triton.jit device bodies.
     // `.cpu()` inside explicit `device.type == 'cpu'` fallback branches is exempted; sync calls
     // inside `assert` statements downgrade to Warning so legacy assertion-only candidates still
@@ -1938,7 +1938,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 in_assert_cont = has_bs;
             }
 
-            let mut emitted_kp32 = false;
+            let mut emitted_kp39 = false;
             if let Some(m) = re_sync_call.find(code_part) {
                 let tok = m.as_str().trim_end_matches('(').trim();
                 let (sev, msg) = if is_assert_line {
@@ -1957,15 +1957,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     )
                 };
                 diags.push(LintDiagnostic {
-                    rule_id: "KP32".into(),
+                    rule_id: "KP39".into(),
                     severity: sev,
                     line: *lineno,
                     message: msg,
                     excerpt: excerpt_of(orig),
                 });
-                emitted_kp32 = true;
+                emitted_kp39 = true;
             }
-            if !emitted_kp32 && cpu_guard_indent.is_none() && re_cpu_call.is_match(code_part) {
+            if !emitted_kp39 && cpu_guard_indent.is_none() && re_cpu_call.is_match(code_part) {
                 let (sev, msg) = if is_assert_line {
                     (
                         Severity::Warning,
@@ -1978,17 +1978,17 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     )
                 };
                 diags.push(LintDiagnostic {
-                    rule_id: "KP32".into(),
+                    rule_id: "KP39".into(),
                     severity: sev,
                     line: *lineno,
                     message: msg,
                     excerpt: excerpt_of(orig),
                 });
-                emitted_kp32 = true;
+                emitted_kp39 = true;
             }
-            if !emitted_kp32 && !is_assert_line && re_bool_host_if.is_match(code_part) {
+            if !emitted_kp39 && !is_assert_line && re_bool_host_if.is_match(code_part) {
                 diags.push(LintDiagnostic {
-                    rule_id: "KP32".into(),
+                    rule_id: "KP39".into(),
                     severity: Severity::Error,
                     line: *lineno,
                     message: "graph-capture-host-sync: host conditional on tensor reduction (.any/.all/.item) triggers device-to-host sync and breaks CUDA/HIP/MACA Graph Capture".into(),
@@ -2200,11 +2200,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     build_report("kernel", diags)
 }
 
-/// KP36-KP39: deductive contract fuzzing rules for Triton Python candidates.
+/// KP36-KP38: deductive contract fuzzing rules for Triton Python candidates.
 /// - KP36 (Error): exact shape-tuple dictionary lookup routing (test-set memorization)
 /// - KP37 (Error): in-place mutation of read-only host entry input tensors
 /// - KP38 (Error/Warning): conflicting ptxas cache_modifier+eviction_policy, or 2D short-row multi-warp reduction
-/// - KP39 (Error): host-side device sync calls inside forward/run breaking Graph Capture
+/// Note: KP39 (host-side device sync breaking Graph Capture) is enforced uniformly across all
+/// non-`@triton.jit` Python host code (entries and helper functions) inside `lint_kernel_source`.
 fn triton_deductive_contract_diags(
     code_lines: &[(usize, String)],
     raw_lines: &[&str],
@@ -2325,15 +2326,12 @@ fn triton_deductive_contract_diags(
         }
     }
 
-    // Scan host entry functions (forward / run / custom_kernel) for KP37 & KP39.
+    // Scan host entry functions (forward / run / custom_kernel) for KP37.
     let re_entry_def = Regex::new(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)").unwrap();
     let re_inplace_mut = Regex::new(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:add|sub|mul|div|zero|fill|copy|clamp|normal|uniform|bernoulli|random)_\s*\(",
     )
     .unwrap();
-    let re_sync_call = Regex::new(r"(?:\.(?:item|tolist|numpy)\s*\(|\btorch\.cuda\.synchronize\s*\()").unwrap();
-    let re_cpu_call = Regex::new(r"\.cpu\s*\(").unwrap();
-    let re_cpu_guard = Regex::new(r#"^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)"#).unwrap();
 
     let mut idx = 0usize;
     while idx < raw_lines.len() {
@@ -2363,7 +2361,6 @@ fn triton_deductive_contract_diags(
                 readonly_params.insert(pname.to_string());
             }
         }
-        let mut cpu_guard_indent: Option<usize> = None;
         let mut k = idx + 1;
         while k < raw_lines.len() {
             let rl = raw_lines[k];
@@ -2373,14 +2370,6 @@ fn triton_deductive_contract_diags(
                 let indent = nc.len() - nc.trim_start().len();
                 if indent <= def_indent {
                     break;
-                }
-                if let Some(gi) = cpu_guard_indent {
-                    if indent <= gi {
-                        cpu_guard_indent = None;
-                    }
-                }
-                if re_cpu_guard.is_match(nc) {
-                    cpu_guard_indent = Some(indent);
                 }
                 // KP37: in-place mutation of read-only entry input tensor
                 for mc in re_inplace_mut.captures_iter(nc) {
@@ -2396,21 +2385,6 @@ fn triton_deductive_contract_diags(
                             excerpt: excerpt_of(rl),
                         });
                     }
-                }
-                // KP39: Graph-Capture-breaking host sync inside entry (`assert` downgraded to Warning).
-                if re_sync_call.is_match(nc) || (cpu_guard_indent.is_none() && re_cpu_call.is_match(nc)) {
-                    let is_assert_line = trimmed.starts_with("assert ");
-                    out.push(LintDiagnostic {
-                        rule_id: "KP39".into(),
-                        severity: if is_assert_line { Severity::Warning } else { Severity::Error },
-                        line: k + 1,
-                        message: if is_assert_line {
-                            "graph-capture-assert-sync: host-side device sync (.item/.cpu) inside assert breaks CUDA/HIP/MACA Graph Capture".into()
-                        } else {
-                            "graph-capture-host-sync: host-side device sync (.item/.tolist/.numpy/.cpu/torch.cuda.synchronize) inside entry breaks CUDA/HIP/MACA Graph Capture".into()
-                        },
-                        excerpt: excerpt_of(rl),
-                    });
                 }
             }
             k += 1;

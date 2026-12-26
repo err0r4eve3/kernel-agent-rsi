@@ -297,6 +297,7 @@ func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *test
 		{"causal_conv1d initial_state depthwise triton", "initial_state"},
 		{"moe_topk_gating_softmax expert_groups topk triton", "expert_groups"},
 		{"mla_decode_attention kv_lora_rank split-kv triton", "BLOCK_H=16"},
+		{"mla_paged_decode avg_blocks ragged seqlens split-kv starvation", "avg_blocks"},
 	}
 	for _, tc := range checks {
 		hits := st.SearchWithOptions(tc.query, SearchOptions{

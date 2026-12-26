@@ -17,10 +17,10 @@ func TestLedgerStopVoidsRunningAndQueuedAndDeadWorkerClosesStaleSchedulerJobs(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
 
 	basePath := filepath.Join(tmp, "base.c")
 	if err := os.WriteFile(basePath, []byte("int k(int x){return x;}\n"), 0o644); err != nil {
+		_ = db.Close()
 		t.Fatal(err)
 	}
 	campDir := filepath.Join(tmp, "c-stop")
@@ -32,8 +32,10 @@ func TestLedgerStopVoidsRunningAndQueuedAndDeadWorkerClosesStaleSchedulerJobs(t 
 		ConfigJSON:   "{}",
 	})
 	if err != nil {
+		_ = db.Close()
 		t.Fatalf("StartLedger: %v", err)
 	}
+	t.Cleanup(func() { cleanupLedgerWorkers(t, l, db) })
 	l.WorkerCmd = []string{"/bin/sh", "-c", "sleep 30"}
 	cand1 := filepath.Join(tmp, "c1.c")
 	cand2 := filepath.Join(tmp, "c2.c")

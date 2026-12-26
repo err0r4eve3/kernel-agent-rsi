@@ -33,6 +33,7 @@ from eval_rules import (  # noqa: E402
     build_high_logit_override,
     build_masked_neginf_override,
     build_skewed_csr_override,
+    build_skewed_moe_routing_override,
     build_skewed_sparse_indices_override,
     build_strided_view_override,
     capture_torch_subkernel_hotspots,
@@ -295,6 +296,10 @@ def _apply_fi_skew_profile(inputs, seed, profile="standard", zipf_alpha=1.3):
     skew_sp = build_skewed_sparse_indices_override(inputs, seed=int(seed), alpha=float(zipf_alpha))
     if skew_sp is not None:
         inputs.update(skew_sp)
+        return inputs
+    skew_moe = build_skewed_moe_routing_override(inputs, seed=int(seed), alpha=float(zipf_alpha))
+    if skew_moe is not None:
+        inputs.update(skew_moe)
     return inputs
 
 
@@ -311,6 +316,9 @@ def _build_fi_skew_probe(inputs, seed, zipf_alpha=1.3):
     skew_sp = build_skewed_sparse_indices_override(inputs, seed=int(seed) + 919, alpha=float(zipf_alpha))
     if skew_sp is not None:
         return "skew_zipf_sparse", skew_sp
+    skew_moe = build_skewed_moe_routing_override(inputs, seed=int(seed) + 919, alpha=float(zipf_alpha))
+    if skew_moe is not None:
+        return "skew_zipf_moe_routing", skew_moe
     return None, None
 
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -127,6 +128,55 @@ func write(t *testing.T, path, text string) string {
 	return path
 }
 
+// cleanupLedgerWorkers waits briefly for exiting detached worker wrappers to finish writing
+// exit_code, kills any remaining queued/running jobs, and ensures worker PIDs are gone before
+// t.TempDir() runs os.RemoveAll.
+func cleanupLedgerWorkers(t *testing.T, l *Ledger, db *store.DB) {
+	t.Helper()
+	if l != nil {
+		if q, err := queue.Open(filepath.Join(l.Dir, "queue")); err == nil {
+			_, _ = q.Drain(300*time.Millisecond, 10*time.Millisecond)
+			if st, serr := q.Tick(); serr == nil {
+				for _, j := range st.Jobs {
+					if j.State == queue.StateRunning || j.State == queue.StateQueued {
+						_ = q.Kill(j.ID)
+					}
+				}
+			}
+			deadline := time.Now().Add(time.Second)
+			for {
+				st, serr := q.Tick()
+				if serr != nil {
+					break
+				}
+				settled := st.RunningCount == 0
+				for _, j := range st.Jobs {
+					if j.AttemptDir == "" {
+						continue
+					}
+					if b, perr := os.ReadFile(filepath.Join(j.AttemptDir, "job.pid")); perr == nil {
+						if pid, aerr := strconv.Atoi(strings.TrimSpace(string(b))); aerr == nil && pid > 0 {
+							if syscall.Kill(pid, 0) == nil {
+								settled = false
+							}
+						}
+					}
+					if _, terr := os.Stat(filepath.Join(j.AttemptDir, "exit_code.tmp")); terr == nil {
+						settled = false
+					}
+				}
+				if settled || !time.Now().Before(deadline) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+	if db != nil {
+		_ = db.Close()
+	}
+}
+
 func newLedger(t *testing.T, b Budget) (*Ledger, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -134,15 +184,16 @@ func newLedger(t *testing.T, b Budget) (*Ledger, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
 	l, err := StartLedger(context.Background(), db, StartOptions{
 		ID: "c1", Dir: filepath.Join(dir, "campaign"), Budget: b,
 		BaselinePath: write(t, filepath.Join(dir, "control.c"), "baseline"),
 		SealFiles:    []string{write(t, filepath.Join(dir, "harness.c"), "judge")},
 	})
 	if err != nil {
+		_ = db.Close()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { cleanupLedgerWorkers(t, l, db) })
 	l.WorkerCmd = []string{os.Args[0], "ledger-worker", dir, "c1"}
 	return l, dir
 }

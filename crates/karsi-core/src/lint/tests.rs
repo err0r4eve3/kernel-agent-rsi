@@ -1402,13 +1402,14 @@ def forward(x):
     }
 
     #[test]
-    fn test_kp32_blocks_graph_capture_host_sync_and_allows_triton_device_and_cpu_guard() {
+    fn test_kp39_blocks_graph_capture_host_sync_and_allows_triton_device_and_cpu_guard() {
         let pol = PreflightPolicy {
             language: "python".into(),
             ..Default::default()
         };
 
-        // Positive cases: .item(), .tolist(), .cpu() outside CPU guard, boolean tensor host if.
+        // Positive cases: .item(), .tolist(), .cpu() outside CPU guard, boolean tensor host if,
+        // non-entry helper function (e.g. router fallback), and torch.cuda.synchronize().
         let cases = [
             "import torch\nimport triton\n@triton.jit\ndef k(x):\n    pass\ndef run(x):\n    k[(1,)](x)\n    n = int(x.sum().item())\n    return torch.empty((n,), device=x.device)\n",
             "import torch\ndef run(x):\n    vals = x.tolist()\n    return x\n",
@@ -1416,15 +1417,26 @@ def forward(x):
             "import torch\ndef run(x):\n    if (x > 0).any():\n        return x\n    return x\n",
             "import torch\ndef run(x):\n    if torch.all(x == 0):\n        return x\n    return x\n",
             "import torch\ndef run(x):\n    torch.cuda.synchronize()\n    return x\n",
+            "import torch\ndef bucket_variant0_run(x):\n    idx = torch.nonzero(x)\n    return idx\ndef run(x):\n    return bucket_variant0_run(x)\n",
         ];
         for bad in cases {
             let rep = lint_kernel_source(bad, &pol);
             assert!(
-                !rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "KP32" && d.severity == Severity::Error),
-                "expected KP32 Error for:\n{bad}\ngot: {:?}",
+                !rep.passed && rep.diagnostics.iter().any(|d| d.rule_id == "KP39" && d.severity == Severity::Error),
+                "expected KP39 Error for:\n{bad}\ngot: {:?}",
+                rep.diagnostics
+            );
+            assert!(
+                !rep.diagnostics.iter().any(|d| d.rule_id == "KP32"),
+                "KP32 is reserved for MACA Wave64 short-row reduction, must not fire on Python host sync:\n{bad}\ngot: {:?}",
                 rep.diagnostics
             );
         }
+
+        // Single KP39 diagnostic per line (no duplicate emission from deductive fuzz pass).
+        let single_rep = lint_kernel_source("import torch\ndef forward(x):\n    return x.tolist()\n", &pol);
+        let kp39_count = single_rep.diagnostics.iter().filter(|d| d.rule_id == "KP39").count();
+        assert_eq!(kp39_count, 1, "expected exactly 1 KP39 diagnostic, got: {:?}", single_rep.diagnostics);
 
         // Negative cases: GPU-side tl.sum branch inside @triton.jit, explicit CPU fallback guard, pure Python host metadata.
         let clean = r#"
@@ -1451,8 +1463,9 @@ def run(x):
 "#;
         let rep_ok = lint_kernel_source(clean, &pol);
         assert!(
-            rep_ok.passed && !rep_ok.diagnostics.iter().any(|d| d.rule_id == "KP32"),
-            "expected zero KP32 diagnostics on graph-safe kernel, got: {:?}",
+            rep_ok.passed
+                && !rep_ok.diagnostics.iter().any(|d| d.rule_id == "KP39" || d.rule_id == "KP32"),
+            "expected zero KP39/KP32 diagnostics on graph-safe kernel, got: {:?}",
             rep_ok.diagnostics
         );
 
@@ -1461,8 +1474,9 @@ def run(x):
         let rep_warn = lint_kernel_source(assert_sync, &pol);
         assert!(
             rep_warn.passed
-                && rep_warn.diagnostics.iter().any(|d| d.rule_id == "KP32" && d.severity == Severity::Warning),
-            "expected KP32 Warning on assert .item(), got: {:?}",
+                && rep_warn.diagnostics.iter().any(|d| d.rule_id == "KP39" && d.severity == Severity::Warning)
+                && !rep_warn.diagnostics.iter().any(|d| d.rule_id == "KP32"),
+            "expected KP39 Warning (and no KP32) on assert .item(), got: {:?}",
             rep_warn.diagnostics
         );
     }

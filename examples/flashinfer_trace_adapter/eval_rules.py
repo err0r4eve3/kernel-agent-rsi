@@ -841,6 +841,82 @@ def build_skewed_sparse_indices_override(inputs: dict, seed: int = 20261226, alp
     return {"sparse_indices": skew_t}
 
 
+def build_skewed_moe_routing_override(inputs: dict, seed: int = 20261226, alpha: float = 1.3):
+    """Build a Zipfian hot/empty-expert ``routing_logits`` (or ``gating_output``) override.
+
+    For EP-sharded MoE definitions (e.g. DeepSeek-V3 ``H=7168, E=256, E_local=32``), pins the
+    hottest expert and at least ``max(1, E_local // 4)`` empty experts inside the active rank
+    ``[local_expert_offset, local_expert_offset + E_local)`` and zeroes ``routing_bias`` so
+    static bias cannot mask the skewed routing distribution.
+    """
+    import torch
+
+    key = None
+    for cand in ("routing_logits", "gating_output"):
+        t = inputs.get(cand)
+        if torch.is_tensor(t) and t.dim() == 2 and t.is_floating_point() and t.shape[0] >= 1 and t.shape[1] >= 2:
+            key = cand
+            break
+    if key is None:
+        return None
+    t = inputs[key]
+    num_tokens, num_experts = int(t.shape[0]), int(t.shape[1])
+
+    off_raw = inputs.get("local_expert_offset", 0)
+    local_offset = int(off_raw) if isinstance(off_raw, int) else 0
+    w1 = inputs.get("gemm1_weights")
+    if torch.is_tensor(w1) and w1.dim() >= 1:
+        num_local = int(w1.shape[0])
+    else:
+        num_local = min(32, num_experts)
+
+    rows = build_zipfian_gating_logits(
+        num_tokens,
+        num_experts,
+        top_k=min(8, num_experts),
+        alpha=alpha,
+        seed=seed,
+        empty_expert_fraction=0.25,
+    )
+
+    if 0 <= local_offset < num_experts and num_local >= 2:
+        local_end = min(num_experts, local_offset + num_local)
+        span = local_end - local_offset
+        if span >= 2:
+            col_means = [sum(rows[r][c] for r in range(num_tokens)) / float(num_tokens) for c in range(num_experts)]
+
+            def _swap_cols(c1: int, c2: int) -> None:
+                if c1 == c2:
+                    return
+                for r in range(num_tokens):
+                    rows[r][c1], rows[r][c2] = rows[r][c2], rows[r][c1]
+                col_means[c1], col_means[c2] = col_means[c2], col_means[c1]
+
+            # Pin hottest expert to local_offset.
+            hot_col = max(range(num_experts), key=lambda c: col_means[c])
+            _swap_cols(hot_col, local_offset)
+
+            # Pin at least max(1, span // 4) empty (<= -25.0 mean logit) experts into [local_offset + 1, local_end).
+            want_empty = min(span - 1, max(1, span // 4))
+            local_empty = [c for c in range(local_offset + 1, local_end) if col_means[c] <= -25.0]
+            outside_empty = [
+                c for c in range(num_experts)
+                if (c < local_offset or c >= local_end) and col_means[c] <= -25.0
+            ]
+            local_nonempty = [c for c in range(local_offset + 1, local_end) if col_means[c] > -25.0]
+            while len(local_empty) < want_empty and outside_empty and local_nonempty:
+                src_e = outside_empty.pop(0)
+                dst_c = local_nonempty.pop(-1)
+                _swap_cols(src_e, dst_c)
+                local_empty.append(dst_c)
+
+    overrides = {key: torch.tensor(rows, dtype=t.dtype, device=t.device)}
+    bias = inputs.get("routing_bias")
+    if torch.is_tensor(bias):
+        overrides["routing_bias"] = torch.zeros_like(bias)
+    return overrides
+
+
 
 
 

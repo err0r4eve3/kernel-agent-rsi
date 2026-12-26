@@ -524,6 +524,32 @@ class EvalRulesTest(unittest.TestCase):
         deg = evaluate_skew_degradation(50.0, 36.7, 50.0, 50.0)
         self.assertTrue(deg["uniform_overfit"])
 
+    def test_skewed_moe_routing_override_pins_local_hot_and_empty_experts(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        from eval_rules import build_skewed_moe_routing_override
+
+        inp = {
+            "routing_logits": torch.zeros(32, 256, dtype=torch.float32),
+            "routing_bias": torch.ones(256, dtype=torch.bfloat16),
+            "gemm1_weights": torch.zeros(32, 1, 1, dtype=torch.float32),
+            "local_expert_offset": 192,
+        }
+        ov = build_skewed_moe_routing_override(inp, seed=20261226, alpha=1.35)
+        self.assertIsNotNone(ov)
+        self.assertIn("routing_logits", ov)
+        self.assertIn("routing_bias", ov)
+        self.assertTrue(bool((ov["routing_bias"] == 0).all().item()))
+        lg = ov["routing_logits"]
+        local_means = lg[:, 192:224].mean(dim=0)
+        # Hottest global expert is pinned at local_offset (192).
+        self.assertEqual(int(lg.mean(dim=0).argmax().item()), 192)
+        # At least E_local // 4 = 8 empty experts (<= -25.0) reside inside [192, 224).
+        self.assertGreaterEqual(int((local_means <= -25.0).sum().item()), 8)
+        self.assertIsNone(build_skewed_moe_routing_override({"x": torch.zeros(4, 4)}))
+
 
 if __name__ == "__main__":
     unittest.main()

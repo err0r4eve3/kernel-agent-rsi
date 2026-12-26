@@ -377,7 +377,7 @@ class Model(nn.Module):
 	}
 }
 
-func TestSynthesizePythonBucketRouterAllRoutesPassKP32GraphCaptureLint(t *testing.T) {
+func TestSynthesizePythonBucketRouterAllRoutesPassKP39GraphCaptureLint(t *testing.T) {
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatalf("karsi-verify unavailable: %v", err)
@@ -420,6 +420,11 @@ def run(x, y):
     return out
 `
 	}
+	unsafeRoot := `import torch
+def run(x, y):
+    idx = torch.nonzero(x)
+    return idx + y
+`
 
 	// Route 1: single-tensor numel (class Model) + alignment split (def run, multi-tensor).
 	cases := []int{1, 2, 3, 4}
@@ -451,8 +456,27 @@ def run(x, y):
 		t.Fatalf("expected alignment run router synthesis, got ok=%v err=%v", ok, err)
 	}
 
+	// Route 3: unsafe root specialist using torch.nonzero must be excluded from router synthesis.
+	resFiltered, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []PythonSpecialist{
+		{ID: "unsafe_root", Source: unsafeRoot, CaseLatenciesUs: map[int]float64{1: 1, 2: 80, 3: 80, 4: 80}},
+		{ID: "aligned", Source: makeRun("fa"), CaseLatenciesUs: map[int]float64{1: 10, 2: 60, 3: 10, 4: 60}},
+		{ID: "tail", Source: makeRun("ft"), CaseLatenciesUs: map[int]float64{1: 60, 2: 10, 3: 60, 4: 10}},
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected router synthesis after filtering unsafe_root, got ok=%v err=%v", ok, err)
+	}
+	for _, id := range resFiltered.SelectedIDs {
+		if id == "unsafe_root" {
+			t.Fatalf("unsafe_root must not be selected into synthesized router, got %v", resFiltered.SelectedIDs)
+		}
+	}
+
 	pol := &verify.PreflightPolicy{Language: "python"}
-	for name, src := range map[string]string{"model_numel": resModel.Source, "run_align": resAlign.Source} {
+	for name, src := range map[string]string{
+		"model_numel": resModel.Source,
+		"run_align":   resAlign.Source,
+		"filtered":    resFiltered.Source,
+	} {
 		for _, bad := range []string{".item(", ".tolist(", ".cpu(", ".numpy(", ".nonzero(", ".synchronize("} {
 			if strings.Contains(src, bad) {
 				t.Fatalf("synthesized router %s contains graph-unsafe call %q:\n%s", name, bad, src)
@@ -463,7 +487,7 @@ def run(x, y):
 			t.Fatalf("LintKernel %s failed: %v", name, lerr)
 		}
 		if !lrep.Passed {
-			t.Fatalf("synthesized router %s failed T0/KP32 lint: %+v\n%s", name, lrep.Diagnostics, src)
+			t.Fatalf("synthesized router %s failed T0/KP39 lint: %+v\n%s", name, lrep.Diagnostics, src)
 		}
 	}
 }

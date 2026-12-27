@@ -301,24 +301,33 @@ func migrateToV9(sqlDB *sql.DB) error {
 
 // migrateToV14 adds the mechanism family to slow_fast_pairs. Older rows take it from the trajectory that
 // holds the same edit; rows without one keep an empty family and are still found by their bottleneck tag.
+// One transaction holds the check and both writes: a second process that opens the ledger at the same time
+// waits, and an interrupted migration leaves no empty column that looks finished.
 func migrateToV14(sqlDB *sql.DB) error {
-	cols, err := tableColumns(context.Background(), sqlDB, "slow_fast_pairs")
+	ctx := context.Background()
+	cols, err := tableColumns(ctx, sqlDB, "slow_fast_pairs")
 	if err != nil || len(cols) == 0 || cols["family"] {
 		return err
 	}
-	if _, err := sqlDB.Exec(`ALTER TABLE slow_fast_pairs ADD COLUMN family TEXT NOT NULL DEFAULT '';`); err != nil {
-		return fmt.Errorf("add column family: %w", err)
-	}
-	if _, err := sqlDB.Exec(`
-		UPDATE slow_fast_pairs SET family = COALESCE((
-			SELECT t.family FROM datarsi_trajectories t
-			WHERE t.campaign_id = slow_fast_pairs.campaign_id AND t.diff_hunk = slow_fast_pairs.diff_hunk
-			  AND t.after_slice = slow_fast_pairs.after_slice AND t.family <> ''
-			LIMIT 1), '')
-		WHERE diff_hunk <> '' OR after_slice <> '';`); err != nil {
-		return fmt.Errorf("fill family: %w", err)
-	}
-	return nil
+	return (&DB{sql: sqlDB}).WithTx(ctx, func(conn *sql.Conn) error {
+		cols, err := tableColumns(ctx, conn, "slow_fast_pairs")
+		if err != nil || cols["family"] {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE slow_fast_pairs ADD COLUMN family TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("add column family: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE slow_fast_pairs SET family = COALESCE((
+				SELECT t.family FROM datarsi_trajectories t
+				WHERE t.campaign_id = slow_fast_pairs.campaign_id AND t.diff_hunk = slow_fast_pairs.diff_hunk
+				  AND t.after_slice = slow_fast_pairs.after_slice AND t.family <> ''
+				LIMIT 1), '')
+			WHERE diff_hunk <> '' OR after_slice <> '';`); err != nil {
+			return fmt.Errorf("fill family: %w", err)
+		}
+		return nil
+	})
 }
 
 // Path returns the filesystem path (or ":memory:") of this database.

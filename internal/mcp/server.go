@@ -159,13 +159,18 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// scope returns what the campaign's judge works with, or zero values outside a campaign.
-func (s *Server) scope(campaignID string) tools.CampaignScope {
-	if p, ok := s.Campaigns.(tools.CampaignScopeProvider); ok && p != nil {
-		sc, _ := p.ActiveScope(context.Background(), campaignID)
-		return sc
+// scope returns what the campaign's judge works with, or zero values outside a campaign. A campaign that
+// cannot be found or read is an error, because an answer under default rules would disagree with the judge.
+func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
+	p, ok := s.Campaigns.(tools.CampaignScopeProvider)
+	if !ok || p == nil {
+		return tools.CampaignScope{}, nil
 	}
-	return tools.CampaignScope{}
+	sc, err := p.ActiveScope(context.Background(), campaignID)
+	if errors.Is(err, tools.ErrNoCampaign) {
+		return tools.CampaignScope{}, nil
+	}
+	return sc, err
 }
 
 func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope) *tools.Registry {

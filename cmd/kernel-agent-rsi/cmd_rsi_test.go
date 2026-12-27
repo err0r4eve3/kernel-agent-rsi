@@ -15,6 +15,19 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+func TestHarnessRollbackChecksTheDefaultLedger(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(store.RuntimeRootEnv, root)
+	stateDir, liveDir := filepath.Join(root, "rsi"), filepath.Join(root, "live")
+	if err := os.MkdirAll(liveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "ghost"})
+	if err == nil || !strings.Contains(err.Error(), "not recorded in "+store.CampaignsDBPath("")) {
+		t.Errorf("rollback without --db does not look the version up: %v", err)
+	}
+}
+
 func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "campaigns.db")
@@ -52,8 +65,19 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outDir, "flywheel-report.json")); err != nil {
 		t.Fatalf("expected flywheel-report.json: %v", err)
 	}
-	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir2, "--run-id", "cli-hv-1"}); err != nil {
+	t.Setenv(store.RuntimeRootEnv, tmp) // dbPath is now the default ledger
+	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--state-dir", stateDir, "--live-dir", liveDir2, "--run-id", "cli-hv-1"}); err != nil {
 		t.Fatalf("rsi rollback --kind harness failed: %v", err)
+	}
+	if hdb, err := store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	} else {
+		var n int
+		err := hdb.Raw().QueryRow(`SELECT COUNT(*) FROM rsi_events WHERE layer = ? AND kind = 'rollback' AND subject_id = 'cli-hv-1'`, store.RSILayerHarness).Scan(&n)
+		hdb.Close()
+		if err != nil || n != 1 {
+			t.Fatalf("rollback without --db recorded %d events, want 1: %v", n, err)
+		}
 	}
 	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "nonexistent-hv"}); err == nil {
 		t.Fatalf("expected rollback --db to reject unknown harness version")

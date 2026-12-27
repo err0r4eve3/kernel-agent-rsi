@@ -161,20 +161,6 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 		t.Fatalf("expected return to strong model on plateau_escape, got %v", got3["model"])
 	}
 
-	evs, err := ReadAuditLog(auditPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundFastAudit := false
-	for _, ev := range evs {
-		if strings.Contains(ev.RoutedModel, "deepseek-v4.1-flash") {
-			foundFastAudit = true
-		}
-	}
-	if !foundFastAudit {
-		t.Fatalf("expected audit events to record routed_model, got %+v", evs)
-	}
-
 	// 4. Runaway pure-thinking truncation breaker disables thinking on the immediate recovery turn,
 	// then restores normal thinking once an assistant message emits a tool_use or non-empty text.
 	gotBreaker := send("/v1/messages", map[string]any{
@@ -210,5 +196,23 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 	defer respNoHdr.Body.Close()
 	if respNoHdr.StatusCode != http.StatusOK {
 		t.Fatalf("no-header SDK request against local IP upstream returned %d (want 200)", respNoHdr.StatusCode)
+	}
+
+	// The gateway writes an event after it has passed the answer on; Close waits for that.
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := ReadAuditLog(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFastAudit := false
+	for _, ev := range evs {
+		if strings.Contains(ev.RoutedModel, "deepseek-v4.1-flash") {
+			foundFastAudit = true
+		}
+	}
+	if !foundFastAudit {
+		t.Fatalf("expected audit events to record routed_model, got %+v", evs)
 	}
 }

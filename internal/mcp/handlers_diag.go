@@ -27,7 +27,10 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 	)
 	switch args.Domain {
 	case "kernel":
-		sc := s.scope(args.Campaign)
+		sc, scErr := s.scope(args.Campaign)
+		if scErr != nil {
+			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
+		}
 		rep, err = harness.LintKernelWithRules(s.Verifier, args.Content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
@@ -105,7 +108,11 @@ func (s *Server) toolDiagResourceDiff(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	if args.ArchSpec == nil {
-		args.ArchSpec = s.scope(args.Campaign).ArchSpec
+		sc, err := s.scope(args.Campaign)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		args.ArchSpec = sc.ArchSpec
 	}
 	rep, err := s.Verifier.DiffCompilerResources(args.ControlStderr, args.CandidateStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
 	if err != nil {

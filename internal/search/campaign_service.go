@@ -126,7 +126,13 @@ func (s *CampaignService) attach(l *campaign.Ledger) {
 // open attaches to a campaign. An empty ID means the only active one.
 func (s *CampaignService) open(ctx context.Context, id string) (*openCampaign, func(), error) {
 	if _, err := os.Stat(store.CampaignsDBPath(s.Root)); err != nil {
-		return nil, nil, fmt.Errorf("no campaign in %s; start one with campaign_start", s.Root)
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+		if id = cmp.Or(id, s.Campaign); id != "" {
+			return nil, nil, fmt.Errorf("campaign %q does not exist: no campaign in %s", id, s.Root)
+		}
+		return nil, nil, fmt.Errorf("no campaign in %s; %w", s.Root, tools.ErrNoCampaign)
 	}
 	db, err := s.openDB()
 	if err != nil {
@@ -149,7 +155,7 @@ func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*o
 		}
 		switch len(active) {
 		case 0:
-			return nil, errors.New("no active campaign; start one with campaign_start, or pass the ID of a closed one")
+			return nil, fmt.Errorf("no active campaign; %w, or pass the ID of a closed one", tools.ErrNoCampaign)
 		case 1:
 			id = active[0]
 		default:
@@ -1529,14 +1535,17 @@ var (
 )
 
 // ActiveScope implements tools.CampaignScopeProvider.
-func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (tools.CampaignScope, bool) {
+func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (tools.CampaignScope, error) {
 	o, closeDB, err := s.open(ctx, campaignID)
 	if err != nil {
-		return tools.CampaignScope{}, false
+		return tools.CampaignScope{}, err
 	}
 	defer closeDB()
 	cfg := o.spec.Optimize
-	rules, _ := harness.LoadVerifierRules(cfg.VerifierRulesDir) // the judge reports an unreadable file
+	rules, err := harness.LoadVerifierRules(cfg.VerifierRulesDir)
+	if err != nil {
+		return tools.CampaignScope{}, fmt.Errorf("verifier rules of campaign %q: %w", o.ID, err)
+	}
 	return tools.CampaignScope{
 		ArchSpec:          cfg.ArchSpec,
 		LintPolicy:        cfg.LintPolicy,
@@ -1545,7 +1554,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		MemoryRoot:        cfg.MemoryRoot,
 		KBDir:             o.spec.KBDir,
 		HardwareDir:       cfg.HardwareDir,
-	}, true
+	}, nil
 }
 
 // ActiveKBScope derives the active campaign's hardware arch, wave width, Q1/Q2 stage, dominant bottleneck,

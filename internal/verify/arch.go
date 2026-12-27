@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,7 +12,7 @@ import (
 // hardware names; compare two names with SameArch, never as strings.
 type ArchClass struct {
 	Chip      string // canonical chip: "sm_89", "gfx1100", "xcore1500"; "" when the name gives no chip
-	Family    string // vendor or generation when the name gives no chip: "maca", "rdna3", "nvidia"
+	Family    string // vendor or generation when the name gives no chip: "maca", "rdna3", "gfx11"; a vendor's unknown product keeps its whole name, "nvidia-a100"
 	Backend   string // "cuda", "rocm", "maca", or "" when unknown
 	WaveWidth int    // SIMT width in lanes; 0 when the name does not determine it
 }
@@ -40,6 +41,26 @@ var generations = map[string]struct {
 	"hygon":     {"", 64, nil},
 }
 
+// vendorWords name a vendor or its tools and no product.
+var vendorWords = map[string]bool{
+	"maca": true, "metax": true, "xcore": true, "mxc": true, "mx": true,
+	"rocm": true, "gfx": true, "hip": true, "amd": true, "amdgpu": true, "amdgcn": true,
+	"cuda": true, "nvidia": true, "ptx": true, "smi": true, "gpu": true, "generic": true,
+}
+
+// gfxFamily returns the common start of the chips behind a compiler name such as "gfx11", "gfx11xx",
+// "gfx9-4-generic" or "gfx10-3-generic", and "" for a chip such as "gfx1100" or "gfx90a".
+func gfxFamily(tok, next string) string {
+	num := strings.TrimRight(strings.TrimPrefix(tok, "gfx"), "x")
+	if len(num) >= 4 || len(num) == 3 && num[0] != '1' {
+		return ""
+	}
+	if len(num) <= 2 && len(next) == 1 && allDigits(next) {
+		num += next
+	}
+	return "gfx" + num
+}
+
 func allDigits(s string) bool {
 	return s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) < 0
 }
@@ -61,17 +82,29 @@ func ClassifyArch(name string) ArchClass {
 		if num, ok := strings.CutPrefix(t, "xcore"); ok && allDigits(num) {
 			return ArchClass{Chip: t, Backend: "maca", WaveWidth: 64}
 		}
-		if strings.HasPrefix(t, "gfx") && len(t) >= 6 {
+		next := ""
+		if i+1 < len(toks) {
+			next = toks[i+1]
+		}
+		if num, ok := strings.CutPrefix(t, "gfx"); ok && num != "" && allDigits(num[:1]) {
 			wave := 32
-			if strings.HasPrefix(t, "gfx9") {
+			if num[0] == '9' {
 				wave = 64
 			}
-			return ArchClass{Chip: t, Backend: "rocm", WaveWidth: wave}
+			family := gfxFamily(t, next)
+			if family == "" {
+				return ArchClass{Chip: t, Backend: "rocm", WaveWidth: wave}
+			}
+			if generation.Family == "" {
+				generation = ArchClass{Family: family, Backend: "rocm", WaveWidth: wave}
+			}
+			continue
 		}
 		num, isSM := strings.CutPrefix(t, "sm")
-		if isSM && num == "" && i+1 < len(toks) {
-			num = toks[i+1]
+		if isSM && num == "" {
+			num = next
 		}
+		num = strings.TrimRight(num, "af") // sm_90a is the sm_90 with architecture-specific instructions
 		if isSM && len(num) >= 2 && allDigits(num) {
 			return ArchClass{Chip: "sm_" + num, Backend: "cuda", WaveWidth: 32}
 		}
@@ -83,7 +116,7 @@ func ClassifyArch(name string) ArchClass {
 		}
 		switch {
 		case strings.HasPrefix(t, "maca"), strings.HasPrefix(t, "metax"), t == "xcore", t == "mxc",
-			t == "mx" && i+1 < len(toks) && toks[i+1] == "smi":
+			t == "mx" && next == "smi":
 			vendor = ArchClass{Family: "maca", Backend: "maca", WaveWidth: 64}
 		case strings.HasPrefix(t, "rocm"), t == "gfx", t == "hip", t == "amd", t == "amdgpu", t == "amdgcn":
 			vendor = ArchClass{Family: "rocm", Backend: "rocm"}
@@ -97,6 +130,10 @@ func ClassifyArch(name string) ArchClass {
 	}
 	if generation.Family != "" {
 		return generation
+	}
+	// Two products of one vendor are different hardware, also when their chips are not known here.
+	if vendor.Family == vendor.Backend && slices.ContainsFunc(toks, func(t string) bool { return !vendorWords[t] }) {
+		vendor.Family = strings.Join(toks, "-")
 	}
 	return vendor
 }
@@ -129,8 +166,16 @@ func ArchFamilyCovers(family, arch string) bool {
 	if f.Family == a.Family && a.Chip == "" {
 		return true
 	}
-	if g, ok := generations[f.Family]; ok {
-		return a.Chip != "" && slices.ContainsFunc(g.chips, func(p string) bool { return strings.HasPrefix(a.Chip, p) })
+	chips := generations[f.Family].chips
+	switch {
+	case f.Family == "gfx94":
+		chips = []string{"gfx94", "gfx95"} // gfx9-4-generic code also runs on the gfx950
+	case strings.HasPrefix(f.Family, "gfx"):
+		chips = []string{f.Family}
+	}
+	name := cmp.Or(a.Chip, a.Family)
+	if slices.ContainsFunc(chips, func(p string) bool { return strings.HasPrefix(name, p) }) {
+		return true
 	}
 	return f.Family == f.Backend && f.Backend == a.Backend
 }

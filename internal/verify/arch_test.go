@@ -16,6 +16,16 @@ func TestClassifyArch(t *testing.T) {
 		{"nvidia-smi", "cuda", "cuda", "wave32"},
 		{"rocm", "rocm", "rocm", ""},
 		{"rdna3", "rdna3", "rocm", "wave32"},
+		{"sm_90a", "sm_90", "cuda", "wave32"},
+		{"sm100a", "sm_100", "cuda", "wave32"},
+		{"gfx90a", "gfx90a", "rocm", "wave64"},
+		{"gfx11", "gfx11", "rocm", "wave32"},
+		{"gfx11xx", "gfx11", "rocm", "wave32"},
+		{"gfx11-generic", "gfx11", "rocm", "wave32"},
+		{"gfx9-4-generic", "gfx94", "rocm", "wave64"},
+		{"gfx10-3-generic", "gfx103", "rocm", "wave32"},
+		{"gfx11-generic gfx1100", "gfx1100", "rocm", "wave32"},
+		{"NVIDIA A100", "nvidia-a100", "cuda", "wave32"},
 		{"unknown-chip", "unknown-chip", "", ""},
 		{"", "", "", ""},
 	} {
@@ -25,6 +35,40 @@ func TestClassifyArch(t *testing.T) {
 	}
 	if !SameArch("MXC600", "xcore1500") || SameArch("sm_89", "sm_90") || SameArch("", "") {
 		t.Error("SameArch compares spellings instead of chips")
+	}
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{"nvidia-a100", "nvidia-h100", false},
+		{"nvidia-a100", "nvidia", false},
+		{"amd-mi300x", "amd-mi250", false},
+		{"nvidia-a100", "NVIDIA A100", true},
+		{"nvidia", "cuda", true},
+		{"nvidia-smi", "cuda", true},
+		{"mx-smi", "metax", true},
+	} {
+		if SameArch(c.a, c.b) != c.same {
+			t.Errorf("SameArch(%q, %q) = %v", c.a, c.b, !c.same)
+		}
+	}
+	for _, c := range []struct {
+		family, arch string
+		covers       bool
+	}{
+		{"gfx11", "gfx1100", true},
+		{"gfx11-generic", "gfx1201", false},
+		{"gfx9-4-generic", "gfx950", true},
+		{"gfx9-4-generic", "gfx90a", false},
+		{"rdna3", "gfx11-generic", true},
+		{"rocm", "gfx11", true},
+		{"nvidia", "nvidia-a100", true},
+		{"nvidia-a100", "nvidia-h100", false},
+		{"nvidia-a100", "sm_90", false},
+	} {
+		if ArchFamilyCovers(c.family, c.arch) != c.covers {
+			t.Errorf("ArchFamilyCovers(%q, %q) = %v", c.family, c.arch, !c.covers)
+		}
 	}
 	if !ArchFamilyCovers("rdna3", "gfx1100") || ArchFamilyCovers("rdna3", "gfx942") || !ArchFamilyCovers("cuda", "sm_90") || ArchFamilyCovers("sm_89", "sm_89") {
 		t.Error("ArchFamilyCovers has a wrong family")

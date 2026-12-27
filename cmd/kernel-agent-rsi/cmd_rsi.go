@@ -75,7 +75,7 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	case "audit", "friction-export", "retro":
 		defaultDB = store.DefaultRoot()
 	case "dream", "rollback":
-		defaultDB = "" // the ledger next to the memory root, when there is one
+		defaultDB = "" // memory: the ledger next to the memory root, when there is one; harness: the default ledger
 	}
 	defaultCamp := "default"
 	switch sub {
@@ -311,23 +311,18 @@ func cmdRSIRollback(o *rsiOptions) error {
 		}
 		return printJSON(map[string]any{"rolled_back": o.runID, "kind": "rules"})
 	case "harness":
-		var db *store.DB
-		if strings.TrimSpace(o.dbPath) != "" {
-			var err error
-			if db, err = openStoreDB(o.dbPath); err != nil {
-				return err
-			}
-			defer db.Close()
-			if _, err := db.GetHarnessVersion(context.Background(), o.runID); err != nil {
-				return fmt.Errorf("harness version %q not recorded in %s: %w", o.runID, o.dbPath, err)
-			}
+		db, err := openStoreDB(o.dbPath) // the default ledger without --db, where evolve-harness records its versions
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if _, err := db.GetHarnessVersion(context.Background(), o.runID); err != nil {
+			return fmt.Errorf("harness version %q not recorded in %s: %w", o.runID, db.Path(), err)
 		}
 		if err := harness.RollbackHarness(o.stateDir, o.liveDir, o.runID); err != nil {
 			return err
 		}
-		if db != nil {
-			warnRSIHistory(db.AppendRSIEvents(context.Background(), store.RSIEvent{Layer: store.RSILayerHarness, Kind: "rollback", SubjectID: o.runID, Delta: 1}))
-		}
+		warnRSIHistory(db.AppendRSIEvents(context.Background(), store.RSIEvent{Layer: store.RSILayerHarness, Kind: "rollback", SubjectID: o.runID, Delta: 1}))
 		return printJSON(map[string]any{"rolled_back": o.runID, "kind": "harness"})
 	default:
 		return fmt.Errorf("--kind must be memory, rules, or harness (got %q)", o.kind)

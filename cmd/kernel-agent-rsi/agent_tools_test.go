@@ -127,6 +127,38 @@ func TestAgentToolsWorkOnTheCampaignTheyServe(t *testing.T) {
 	}
 }
 
+func TestAgentToolsRefuseACampaignTheyCannotRead(t *testing.T) {
+	t.Parallel()
+	f := scopedCampaign(t)
+	k := f.write("k.c", kernelSource(100, ""))
+	log := "ptxas info    : Compiling entry function 'k' for 'sm_89'\nptxas info    : Used 20 registers, 0 bytes smem, 320 bytes cmem[0]\n"
+	calls := map[string]map[string]any{
+		"lint":                 {"domain": "kernel", "content": "int x;"},
+		"lint_and_check_patch": {"path": k, "candidate_source": kernelSource(5, "")},
+		"diag_resource_diff":   {"control_stderr": log, "candidate_stderr": log},
+		"profile_analyze":      {"backend": "msprof", "parse_file": f.write("p.json", "{}")},
+		"screen":               {"control_path": k, "candidate_path": k, "cases": []int{1}},
+	}
+	bound, unbound := f.serve("--tools", "all", "c1"), f.serve("--tools", "all")
+	for name, args := range calls {
+		if got := callText(t, unbound, name, args); !strings.Contains(got, "several campaigns are active") {
+			t.Errorf("%s answers without knowing which campaign is meant: %s", name, got)
+		}
+		args["campaign"] = "typo"
+		if got := callText(t, bound, name, args); !strings.HasPrefix(got, "ERROR") || !strings.Contains(got, "typo") {
+			t.Errorf("%s answers for a campaign that does not exist: %s", name, got)
+		}
+	}
+	if got := callText(t, unbound, "hw_get", map[string]any{"arch": "sm_89"}); strings.Contains(got, "several campaigns") {
+		t.Errorf("hw_get needs no campaign: %s", got)
+	}
+
+	empty := newCampaignFixture(t)
+	if got := callText(t, empty.serve("--tools", "all"), "lint", map[string]any{"domain": "kernel", "content": "int x;"}); strings.HasPrefix(got, "ERROR") && strings.Contains(got, "campaign") {
+		t.Errorf("lint does not work outside a campaign: %s", got)
+	}
+}
+
 func TestSpentBudgetUnderTheLauncherNamesNoForbiddenTool(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
@@ -160,9 +192,9 @@ var (
 		"memory", "rsi", "bench", "campaign", "hw", "diag", "queue", "kb", "lint", "profile", "screen", "sweep", "doctor", "init", "mcp",
 	}, "|") + ")(?: +[a-z][a-z0-9-]*)?)((?: +[^`|;&\\n]*)?)")
 	quotedSubcommand = regexp.MustCompile("`(?:kernel-agent-rsi )?(memory|rsi|bench|campaign|hw|diag|queue|kb) ([a-z][a-z0-9-]+)[` ]")
-	cliFlag   = regexp.MustCompile(`(?:^|\s)--([a-z][\w-]*)`)
-	helpFlag  = regexp.MustCompile(`(?m)^\s+-{1,2}([a-z][\w-]*)`)
-	ownBinary = regexp.MustCompile(`kernel-agent-rsi["` + "`" + `]? +(.*)`)
+	cliFlag          = regexp.MustCompile(`(?:^|\s)--([a-z][\w-]*)`)
+	helpFlag         = regexp.MustCompile(`(?m)^\s+-{1,2}([a-z][\w-]*)`)
+	ownBinary        = regexp.MustCompile(`kernel-agent-rsi["` + "`" + `]? +(.*)`)
 )
 
 // helpFlags returns the flags that the real command prints, and nil when the command does not exist.

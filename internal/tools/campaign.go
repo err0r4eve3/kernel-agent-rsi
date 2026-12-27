@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -206,10 +207,13 @@ type CampaignScope struct {
 	HardwareDir       string
 }
 
-// CampaignScopeProvider is an optional extension of CampaignOps. It reports false without a campaign that
-// campaignID names; "" means the campaign of this server, or the only active one.
+// ErrNoCampaign means that the caller named no campaign and none is active, so there are no settings to use.
+var ErrNoCampaign = errors.New("start one with campaign_start")
+
+// CampaignScopeProvider is an optional extension of CampaignOps. "" means the campaign of this server, or
+// the only active one. Every error but ErrNoCampaign means that the campaign's settings are unknown.
 type CampaignScopeProvider interface {
-	ActiveScope(ctx context.Context, campaignID string) (CampaignScope, bool)
+	ActiveScope(ctx context.Context, campaignID string) (CampaignScope, error)
 }
 
 func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (any, error)) ToolHandler {

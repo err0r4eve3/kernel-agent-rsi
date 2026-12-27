@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
 
-func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
+// schema13Ledger writes a ledger with one pair whose family only its trajectory knows.
+func schema13Ledger(t *testing.T) string {
+	t.Helper()
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "v13.db")
 	db, err := Open(p)
@@ -27,6 +30,12 @@ func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
+	return p
+}
+
+func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
+	ctx := context.Background()
+	p := schema13Ledger(t)
 
 	ro, err := OpenReadOnly(p)
 	if err != nil {
@@ -37,12 +46,61 @@ func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
 	}
 	ro.Close()
 
-	if db, err = Open(p); err != nil {
+	db, err := Open(p)
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	pairs, err := db.QuerySlowFastPairs(ctx, "c", "", "", 5)
 	if err != nil || len(pairs) != 1 || pairs[0].Family != "tiling" {
 		t.Errorf("after the migration: %+v %v", pairs, err)
+	}
+}
+
+func TestSchema14SurvivesConcurrentOpens(t *testing.T) {
+	p := schema13Ledger(t)
+	errs := make(chan error)
+	const n = 8
+	for range n {
+		go func() {
+			db, err := Open(p)
+			if err == nil {
+				err = db.Close()
+			}
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestSchema14LeavesNoHalfMigration(t *testing.T) {
+	ctx := context.Background()
+	p := schema13Ledger(t)
+	raw, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER stop BEFORE UPDATE ON slow_fast_pairs BEGIN SELECT RAISE(ABORT, 'stopped'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if db, err := Open(p); err == nil {
+		db.Close()
+		t.Fatal("the migration did not reach the fill step")
+	}
+	if _, err := raw.Exec(`DROP TRIGGER stop;`); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if pairs, err := db.QuerySlowFastPairs(ctx, "c", "", "", 5); err != nil || len(pairs) != 1 || pairs[0].Family != "tiling" {
+		t.Errorf("a migration that failed once never fills the family: %+v %v", pairs, err)
 	}
 }

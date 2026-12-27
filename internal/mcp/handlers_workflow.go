@@ -37,7 +37,14 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 		}
 		filePath = resolved
 	}
-	reg := s.sharedToolRegistry(parent, filePath, s.scope(meta.Campaign))
+	var sc tools.CampaignScope
+	if name == "lint_and_check_patch" { // the other shared tools do not depend on a campaign
+		var err error
+		if sc, err = s.scope(meta.Campaign); err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+	}
+	reg := s.sharedToolRegistry(parent, filePath, sc)
 	tr := reg.Dispatch(context.Background(), name, argsRaw)
 	if !tr.OK && tr.Error != "" {
 		return wrapToolResult(map[string]any{"error": tr.Error}, true)
@@ -82,7 +89,10 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	for _, cid := range args.AllowIdenticalCases {
 		allowIdent = append(allowIdent, cid)
 	}
-	sc := s.scope(args.Campaign)
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
 		ArchSpec:        sc.ArchSpec,
 		Policy:          sc.LintPolicy,
@@ -132,7 +142,11 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	}
 	var arch *verify.ArchSpec
 	if args.ArchSpecPath == "" {
-		arch = s.scope(args.Campaign).ArchSpec
+		sc, err := s.scope(args.Campaign)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		arch = sc.ArchSpec
 	}
 	rep, err := profiler.Run(profiler.RunConfig{
 		ArchSpec:     arch,

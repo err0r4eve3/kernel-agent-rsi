@@ -161,9 +161,8 @@ func cmdMCP(args []string) error {
 	campaigns.LauncherFinishes = *noFinish
 	var scope tools.CampaignScope
 	if campaigns.Campaign = fs.Arg(0); campaigns.Campaign != "" {
-		var ok bool
-		if scope, ok = campaigns.ActiveScope(context.Background(), ""); !ok {
-			return fmt.Errorf("campaign %q does not exist in %s", campaigns.Campaign, campaigns.Root)
+		if scope, err = campaigns.ActiveScope(context.Background(), ""); err != nil {
+			return fmt.Errorf("mcp in %s: %w", campaigns.Root, err)
 		}
 	}
 

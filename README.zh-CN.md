@@ -165,7 +165,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
   "compile_cmd": ["nvcc", "-O3", "--ptxas-options=-v", "-arch=sm_89", "{spec_dir}/harness.cu", "{source}", "-o", "{artifact}"],
   "reference_cmd": ["{spec_dir}/build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "harness_files": ["harness.cu", "reference_runner.cu"],
   "structured_errors": true,
   "timeout_sec": 120,
@@ -174,7 +174,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 ```
 
 适配器必须满足四项约束。
-- **占位变量**：支持 `{source}`、`{artifact}`、`{case}`、`{mode}`、`{seed}`、`{ref_out}`、`{oracle_out}`、`{samples}`、`{flush_bytes}`、`{cache_dir}`、`{device_index}` 与 `{spec_dir}`（`adapter-spec.json` 所在目录）。
+- **占位变量**：支持 `{source}`、`{artifact}`、`{case}`、`{mode}`、`{seed}`、`{ref_out}`、`{oracle_out}`、`{samples}`、`{flush_bytes}`、`{timing_mode}`（`cold` 或 `warm`，只在 `cold` 时清缓存）、`{cache_dir}`、`{device_index}` 与 `{spec_dir}`（`adapter-spec.json` 所在目录）。
 - **评测脚本封存**：`harness_files` 及命令引用的脚本文件均计入缓存签名并在战役期间封存；评测前后哈希变化会把当次提交标为 `void`，不扣预算。
 - **冷态刷新证明与测后重放**：`cold` 模式下 `bench_cmd` 标准输出必须返回 `{"samples_us":[...],"pre_call_flushes":N}`（`N > 0`，或配置 `flush_cmd`），无证据伪造冷态标签会被直接判为 `CHECK_MEASUREMENT`。计时进程在最后一次采样后用 `seed + KARSI_REPLAY_SEED_OFFSET` 在同一进程内做一次不计时的正确性重放（`post_bench_replay`）。
 - **单次冒烟验证**：正式开跑前先用 `screen` 验证适配器链路：

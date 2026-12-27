@@ -396,6 +396,7 @@ def main():
     ap.add_argument("--oracle-out", default="")
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=67108864)
+    ap.add_argument("--timing-mode", default="cold")
     args = ap.parse_args()
 
     if args.mode == "inspect":
@@ -441,14 +442,17 @@ def main():
                 json.dump({"expected": flat_w, "control_output": flat_w, "control_max_err": 1e-3, "output": flat_g}, f)
         return
 
-    flush = torch.empty((max(4096, args.flush_bytes),), dtype=torch.uint8, device=dev) if dev == "cuda" else None
+    cold = (args.timing_mode or "cold") == "cold"  # warm never flushes
+    flushes = 0
+    flush = torch.empty((max(4096, args.flush_bytes),), dtype=torch.uint8, device=dev)
     _ = mod.run(x)
     if dev == "cuda":
         torch.cuda.synchronize()
     samples_us = []
     for s in range(args.samples):
-        if flush is not None:
+        if cold:
             flush.fill_(s & 0xFF)
+            flushes += 1
         if dev == "cuda":
             ev0 = torch.cuda.Event(enable_timing=True)
             ev1 = torch.cuda.Event(enable_timing=True)
@@ -469,7 +473,7 @@ def main():
     rgot = mod.run(rx)
     rwant = ref_fn(rx)
     rerr = float((rgot.float() - rwant.float()).abs().max().item())
-    doc = {"samples_us": samples_us, "pre_call_flushes": args.samples}
+    doc = {"samples_us": samples_us, "pre_call_flushes": flushes}
     if not bool(torch.isfinite(rgot).all().item()) or rerr > 1e-2:
         doc["replay_failed"] = True
         doc["replay_error"] = f"post_bench_replay: max_abs_err={rerr:.6g}"
@@ -483,7 +487,7 @@ if __name__ == "__main__":
   "reference_cmd": ["python3", "{spec_dir}/eval_harness.py", "reference", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
   "reference_multi_cmd": ["python3", "{spec_dir}/eval_harness.py", "reference-multi", "--cases", "{cases}", "--ref-mode", "{mode}", "--seed", "{seed}", "--ref-dir", "{ref_dir}"],
   "check_cmd": ["python3", "{spec_dir}/eval_harness.py", "check", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
-  "bench_cmd": ["python3", "{spec_dir}/eval_harness.py", "bench", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["python3", "{spec_dir}/eval_harness.py", "bench", "--source", "{source}", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "inspect_workloads_cmd": ["python3", "{spec_dir}/eval_harness.py", "inspect", "--cases", "{cases}"],
   "harness_files": ["eval_harness.py"],
   "structured_errors": true,
@@ -602,6 +606,7 @@ static void fill(float *a, float *b, float *o, size_t n, uint32_t seed, int cid)
 int main(int argc, char **argv) {
     const char *mode = "check", *ref_p = NULL;
     int cid = 1, samples = 10; uint32_t seed = 20260101u; size_t flush_b = 64u << 20;
+    const char *timing_mode = "";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--case") && i + 1 < argc) cid = atoi(argv[++i]);
@@ -609,6 +614,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref_p = argv[++i];
         else if (!strcmp(argv[i], "--samples") && i + 1 < argc) samples = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--flush-bytes") && i + 1 < argc) flush_b = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--timing-mode") && i + 1 < argc) timing_mode = argv[++i];
     }
     size_t n = case_len(cid);
     float *ha = (float *)malloc(n * 4), *hb = (float *)malloc(n * 4), *ho = (float *)malloc(n * 4);
@@ -632,12 +638,14 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    int cold = !timing_mode[0] || !strcmp(timing_mode, "cold"), flushes = 0; /* unset means cold */
     char *dflush = NULL; cudaMalloc(&dflush, flush_b);
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     launch_kernel(da, db, dout, n, 0); cudaDeviceSynchronize();
     printf("{\"samples_us\":[");
     for (int s = 0; s < samples; s++) {
-        cudaMemset(dflush, s & 0xff, flush_b); cudaDeviceSynchronize();
+        if (cold) { cudaMemset(dflush, s & 0xff, flush_b); flushes++; }
+        cudaDeviceSynchronize();
         cudaEventRecord(e0); launch_kernel(da, db, dout, n, 0); cudaEventRecord(e1);
         cudaEventSynchronize(e1);
         float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
@@ -654,7 +662,7 @@ int main(int argc, char **argv) {
     cudaMemcpy(ho, dout, n * 4, cudaMemcpyDeviceToHost);
     int bad = 0;
     for (size_t i = 0; i < n; i++) if (isnan(ho[i]) || fabsf(ho[i] - fmaf(ha[i], 1.5f, hb[i] * 0.75f)) > 1e-5f) { bad = 1; break; }
-    printf("],\"pre_call_flushes\":%d%s}\n", samples, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
+    printf("],\"pre_call_flushes\":%d%s}\n", flushes, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
     return 0;
 }
 `
@@ -664,7 +672,7 @@ int main(int argc, char **argv) {
   "reference_multi_cmd": %s,
   "inspect_workloads_cmd": %s,
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "harness_files": ["harness.cu", "reference_runner.cu"],
   "structured_errors": true,
   "timeout_sec": 120
@@ -763,13 +771,16 @@ static void fill(float *a, float *b, float *o, size_t n, uint32_t seed, int cid)
 
 int main(int argc, char **argv) {
     const char *mode = "check", *ref_p = NULL;
-    int cid = 1, samples = 5; uint32_t seed = 20260101u;
+    int cid = 1, samples = 5; uint32_t seed = 20260101u; size_t flush_b = 256 * 1024;
+    const char *timing_mode = "";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--case") && i + 1 < argc) cid = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref_p = argv[++i];
         else if (!strcmp(argv[i], "--samples") && i + 1 < argc) samples = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--flush-bytes") && i + 1 < argc) flush_b = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--timing-mode") && i + 1 < argc) timing_mode = argv[++i];
     }
     size_t n = case_len(cid);
     float *a = (float *)malloc(n * 4), *b = (float *)malloc(n * 4), *o = (float *)malloc(n * 4);
@@ -784,8 +795,14 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < n; i++) if (isnan(o[i]) || fabsf(o[i] - ref[i]) > 1e-5f) return 1;
         return 0;
     }
+    int cold = !timing_mode[0] || !strcmp(timing_mode, "cold"), flushes = 0; /* unset means cold */
+    if (flush_b < 4096) flush_b = 4096;
+    if (flush_b > (32u << 20)) flush_b = 32u << 20;
+    volatile unsigned char *flush = (volatile unsigned char *)malloc(flush_b); /* volatile keeps the writes */
+    if (!flush) return 2;
     printf("{\"samples_us\":[");
     for (int s = 0; s < samples; s++) {
+        if (cold) { for (size_t i = 0; i < flush_b; i += 64) flush[i] = (unsigned char)s; flushes++; }
         double t0 = now_us(); kernel_run(a, b, o, n); double dt = now_us() - t0;
         if (s > 0) printf(",");
         printf("%.3f", dt > 0.001 ? dt : 0.001);
@@ -796,7 +813,7 @@ int main(int argc, char **argv) {
     kernel_run(a, b, o, n);
     int bad = 0;
     for (size_t i = 0; i < n; i++) if (isnan(o[i]) || fabsf(o[i] - (a[i] * 1.5f + b[i] * 0.75f)) > 1e-5f) { bad = 1; break; }
-    printf("],\"pre_call_flushes\":%d%s}\n", samples, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
+    printf("],\"pre_call_flushes\":%d%s}\n", flushes, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
     return 0;
 }
 `
@@ -806,7 +823,7 @@ int main(int argc, char **argv) {
   "reference_multi_cmd": ["/bin/sh", "-c", "cc -O2 \"$1\" -lm -o \"$2\" && \"$2\" --cases \"$3\" --mode \"$4\" --seed \"$5\" --ref-dir \"$6\"", "sh", "{spec_dir}/reference.c", "{cache_dir}/ref_bin", "{cases}", "{mode}", "{seed}", "{ref_dir}"],
   "inspect_workloads_cmd": ["/bin/sh", "-c", "t=$(mktemp \"${TMPDIR:-/tmp}/karsi-c-insp.XXXXXX\") && trap 'rm -f \"$t\"' EXIT && cc -O2 \"$1\" -lm -o \"$t\" && \"$t\" --inspect-cases \"$2\"", "sh", "{spec_dir}/reference.c", "{cases}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "harness_files": ["harness.c", "reference.c"],
   "structured_errors": true,
   "timeout_sec": 30

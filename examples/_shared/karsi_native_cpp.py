@@ -6,6 +6,7 @@ Pure-stdlib at import time so adapters and unit tests run without a GPU.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -15,12 +16,15 @@ import os
 import re
 import shutil
 import statistics
+import subprocess
+import sysconfig
 import time
 from typing import Any
 
 __all__ = [
     "detect_backend",
     "build_native_flags",
+    "toolchain_identity",
     "compile_cache_key",
     "extract_native_resource_summary",
     "load_extension_artifact",
@@ -147,6 +151,84 @@ def _validate_flags(flags: list[str] | tuple[str, ...]) -> None:
             raise ValueError(f"disallowed native build flag {m.group(0)!r} in {fl!r}")
 
 
+_BUILD_ENV_VARS = (
+    "TORCH_CUDA_ARCH_LIST", "PYTORCH_ROCM_ARCH", "CUDA_HOME", "ROCM_HOME", "ROCM_PATH", "HIP_PATH", "MACA_PATH",
+    "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
+    "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "PYTORCH_NVCC", "HIPCC_COMPILE_FLAGS_APPEND",
+)
+_INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\n]+)[>"]', re.MULTILINE)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiler_version(path: str, _mtime_ns: int) -> str:
+    try:
+        res = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"unavailable: {type(exc).__name__}"
+    return res.stdout + res.stderr
+
+
+def toolchain_identity(backend: str) -> dict[str, Any]:
+    """Describe what turns the sources into a binary: Python ABI, torch, compilers, build env and visible GPUs."""
+    b = detect_backend(backend)
+    env = {k: os.environ[k] for k in _BUILD_ENV_VARS if k in os.environ}
+    tool, homes = {
+        "cuda": ("nvcc", ("CUDA_HOME",)),
+        "hip": ("hipcc", ("ROCM_HOME", "ROCM_PATH", "HIP_PATH")),
+        "maca": ("mxcc", ("MACA_PATH",)),
+    }[b]
+    device_cc = next(
+        (p for p in (os.path.join(env[h], "bin", tool) for h in homes if env.get(h)) if os.path.isfile(p)), tool
+    )
+    compilers = {}
+    for cmd in (env.get("PYTORCH_NVCC") or device_cc, env.get("CXX") or "c++"):
+        path = shutil.which(cmd)
+        compilers[cmd] = [path, _compiler_version(path, os.stat(path).st_mtime_ns)] if path else None
+    ident: dict[str, Any] = {
+        "python_abi": sysconfig.get_config_var("EXT_SUFFIX") or "",
+        "env": env,
+        "compilers": compilers,
+    }
+    try:
+        import torch  # type: ignore
+    except ImportError:
+        return ident
+    ident["torch"] = [str(torch.__version__), str(getattr(torch.version, "cuda", "")), str(getattr(torch.version, "hip", ""))]
+    if torch.cuda.is_available():
+        # Without an explicit arch, torch compiles for the GPUs that are visible.
+        props = [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+        ident["devices"] = [
+            [str(p.name), str(getattr(p, "gcnArchName", "")), int(p.major), int(p.minor)] for p in props
+        ]
+    return ident
+
+
+def _included_header_digests(sources: list[str], flags: list[str]) -> dict[str, str]:
+    """Hash every header that the sources reach through a -I or -isystem directory or an absolute path."""
+    dirs: list[str] = []
+    for i, fl in enumerate(flags):
+        for opt in ("-I", "-isystem"):
+            if fl == opt and i + 1 < len(flags):
+                dirs.append(flags[i + 1])
+            elif fl.startswith(opt) and len(fl) > len(opt):
+                dirs.append(fl[len(opt):].strip())
+    digests: dict[str, str] = {}
+    pending = [(src, "") for src in sources]
+    while pending:
+        text, here = pending.pop()
+        for inc in _INCLUDE_RE.findall(text):
+            for d in [here, *dirs] if here else dirs or [""]:
+                path = os.path.realpath(os.path.join(d, inc))
+                if (d or os.path.isabs(inc)) and os.path.isfile(path):
+                    if path not in digests:
+                        with open(path, "rb") as fh:
+                            raw = fh.read()
+                        digests[path] = hashlib.sha256(raw).hexdigest()
+                        pending.append((raw.decode("utf-8", errors="ignore"), os.path.dirname(path)))
+                    break
+    return digests
+
+
 def compile_cache_key(
     cuda_sources: str,
     cpp_sources: str,
@@ -155,10 +237,16 @@ def compile_cache_key(
     extra_cuda_cflags: list[str] | tuple[str, ...],
     backend: str,
     arch_target: str = "",
+    env_defaults: dict[str, str] | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 content-addressed cache key for an inline extension."""
+    """Compute a SHA-256 cache key over the sources, their headers, the flags and the toolchain.
+
+    env_defaults are the values that the build sets when the environment has none.
+    """
+    toolchain = toolchain_identity(backend)
+    toolchain["env"] = {**{k: os.environ.get(k, v) for k, v in (env_defaults or {}).items()}, **toolchain["env"]}
     payload = {
-        "schema": "karsi-native-cpp-cache/v1",
+        "schema": "karsi-native-cpp-cache/v2",
         "backend": detect_backend(backend),
         "arch_target": arch_target,
         "functions": list(functions),
@@ -166,6 +254,8 @@ def compile_cache_key(
         "extra_cuda_cflags": list(extra_cuda_cflags),
         "cpp_sources": cpp_sources,
         "cuda_sources": cuda_sources,
+        "headers": _included_header_digests([cpp_sources, cuda_sources], [*extra_cflags, *extra_cuda_cflags]),
+        "toolchain": toolchain,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -441,6 +531,7 @@ def build_cached_inline(
         extra_cuda_cflags=eff_cuda_flags,
         backend=spec["backend"],
         arch_target=spec["arch_target"],
+        env_defaults=spec["env"],
     )
     root = cache_dir or os.environ.get("KARSI_NATIVE_CACHE_DIR") or os.path.join("/tmp", "karsi-native-cache")
     ext_dir = os.path.join(root, f"{name}_{key[:16]}")

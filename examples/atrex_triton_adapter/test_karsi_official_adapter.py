@@ -378,11 +378,11 @@ class TestOfficialAdapterM2(unittest.TestCase):
                 calls["n"] += 1
                 return mk_val()
 
-            out1, hit1 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            out1, hit1 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot, profile_suffix="")
             self.assertFalse(hit1)
             self.assertEqual(calls["n"], 1)
 
-            out2, hit2 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            out2, hit2 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot, profile_suffix="")
             self.assertTrue(hit2)
             self.assertEqual(calls["n"], 1)
             self.assertTrue(equal_fn(out1, out2))
@@ -390,10 +390,73 @@ class TestOfficialAdapterM2(unittest.TestCase):
             # Modifying reference.py must invalidate the content-addressed cache directory.
             with open(os.path.join(pdir, "reference.py"), "w") as f:
                 f.write("scale = 2.0\n")
-            out3, hit3 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot)
+            out3, hit3 = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot, profile_suffix="")
             self.assertFalse(hit3)
             self.assertEqual(calls["n"], 2)
             self.assertEqual(len(out3), 1)
+
+            # The skew profile changes the inputs, so it never shares a file with standard or another alpha.
+            for alpha in (1.301, 1.302):
+                suffix = adapter.profile_ref_suffix("skew", alpha)
+                _, hit = adapter.load_or_cache_replay_outputs(pdir, 1, 15485964, compute_v1, cache_root=croot, profile_suffix=suffix)
+                self.assertFalse(hit)
+
+    def test_reference_cache_dir_follows_harness_and_query_b_offset(self):
+        import shutil
+        import sys
+        from unittest import mock
+
+        rules = sys.modules["karsi_py_eval"]
+        with tempfile.TemporaryDirectory() as td:
+            here = os.path.join(td, "adapter.py")
+            shared = os.path.join(td, "karsi_py_eval.py")
+            shutil.copy(adapter.__file__, here)
+            shutil.copy(rules.__file__, shared)
+            with mock.patch.object(adapter, "__file__", here), mock.patch.object(rules, "__file__", shared):
+                seen = [adapter.problem_ref_cache_dir(td)]
+                self.assertEqual(seen[0], adapter.problem_ref_cache_dir(td))
+                for path in (here, shared):
+                    with open(path, "a") as f:
+                        f.write("# edited\n")
+                    seen.append(adapter.problem_ref_cache_dir(td))
+                with mock.patch.dict(os.environ, {"KARSI_QUERY_B_SEED_OFFSET": "11"}):
+                    seen.append(adapter.problem_ref_cache_dir(td))
+        self.assertEqual(len(set(seen)), 4)
+
+    def test_isolated_bench_commands_flush_only_when_cold(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        from unittest import mock
+
+        torch = mock.MagicMock()
+        torch.is_tensor.return_value = False
+        torch.cuda.Event.elapsed_time.return_value = 0.001
+        flush = torch.empty.return_value.zero_
+        problem = SimpleNamespace(Model=mock.MagicMock(), _make_inputs=lambda **_kw: {})
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": torch, "triton": None}), \
+                mock.patch.dict(os.environ, {"KARSI_OFF_REF_CACHE_DIR": os.path.join(td, "refs")}), \
+                mock.patch.object(adapter, "_load_py", return_value=problem), \
+                mock.patch.object(adapter, "make_runner", return_value=lambda **_kw: ()), \
+                mock.patch.object(adapter, "run_corner_checks", return_value=(True, "")), \
+                mock.patch.object(adapter, "extract_triton_compile_metadata", return_value={}), \
+                mock.patch.object(adapter, "load_or_cache_replay_outputs", return_value=([], True)):
+            for name, body in (("shapes.json", {"1": {}}), ("metadata.json", {}), ("cand.py", {})):
+                with open(os.path.join(td, name), "w") as f:
+                    json.dump(body, f)
+            for action in ("bench", "bench-multi"):
+                for mode, want in ((["--timing-mode", "warm"], 0), (["--timing-mode", "cold"], 3), ([], 3)):
+                    with self.subTest(action=action, mode=mode):
+                        flush.reset_mock()
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            adapter.main([action, "--problem-dir", td, "--source", os.path.join(td, "cand.py"),
+                                          "--case", "1", "--cases", "1", "--samples", "3", "--flush-bytes", "4096", *mode])
+                        doc = json.loads(out.getvalue())
+                        doc = doc["cases"]["1"] if action == "bench-multi" else doc
+                        self.assertEqual(doc["pre_call_flushes"], want)
+                        self.assertEqual(flush.call_count, want)
 
     def test_high_dynamic_range_bf16_softcap_oracle_power_of_two_normalization(self):
         self.assertEqual(adapter.power_of_two_fullscale_divisor(0.95, "torch.bfloat16"), 1.0)

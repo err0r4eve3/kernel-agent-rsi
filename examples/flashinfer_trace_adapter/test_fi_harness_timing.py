@@ -161,13 +161,16 @@ class ReferenceCacheTest(unittest.TestCase):
         torch = file_torch()
         errors = []
         defn = {"name": self.name, "reference": "same source", "outputs": {"y": {}}}
-        with mock.patch.dict(os.environ, {"KARSI_FI_REPLAY_CACHE_DIR": self.dir}):
-            for version in ("v1", "v2"):
+        skew = ["--workload-profile", "skew", "--zipf-alpha"]
+        steps = (("v1", {}, []), ("v2", {}, []), ("v2", {"KARSI_QUERY_B_SEED_OFFSET": "11"}, []),
+                 ("v2", {}, [*skew, "1.301"]), ("v2", {}, [*skew, "1.302"]))
+        for step, (version, env, flags) in enumerate(steps):
+            with mock.patch.dict(os.environ, {"KARSI_FI_REPLAY_CACHE_DIR": self.dir, **env}):
                 output = mock.MagicMock()
-                output.detach.return_value.cpu.return_value = version
-                output.clone.return_value = version
+                output.detach.return_value.cpu.return_value = f"answer {step}"
+                output.clone.return_value = f"answer {step}"
                 run_harness(
-                    self.argv("bench", version),
+                    self.argv("bench", version) + flags,
                     lambda fi: errors.append(fi.run_post_bench_replay(defn, {}, {}, [], 7, lambda **k: None, case_id=1)),
                     torch=torch,
                     overrides={
@@ -179,7 +182,7 @@ class ReferenceCacheTest(unittest.TestCase):
                         "compare": lambda name, got, want: None if got == want else f"{got} != {want}",
                     },
                 )
-        self.assertEqual(errors, [None, None])
+        self.assertEqual(errors, [None] * len(steps))
 
 
 if __name__ == "__main__":

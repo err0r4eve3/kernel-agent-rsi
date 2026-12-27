@@ -165,7 +165,7 @@ Pick the integration path that matches your environment:
   "compile_cmd": ["nvcc", "-O3", "--ptxas-options=-v", "-arch=sm_89", "{spec_dir}/harness.cu", "{source}", "-o", "{artifact}"],
   "reference_cmd": ["{spec_dir}/build/reference_runner", "--case", "{case}", "--mode", "{mode}", "--seed", "{seed}", "--out", "{ref_out}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "harness_files": ["harness.cu", "reference_runner.cu"],
   "structured_errors": true,
   "timeout_sec": 120,
@@ -174,7 +174,7 @@ Pick the integration path that matches your environment:
 ```
 
 Key adapter invariants:
-- **Template variables**: `{source}`, `{artifact}`, `{case}`, `{mode}`, `{seed}`, `{ref_out}`, `{oracle_out}`, `{samples}`, `{flush_bytes}`, `{cache_dir}`, `{device_index}`, and `{spec_dir}` (directory containing `adapter-spec.json`).
+- **Template variables**: `{source}`, `{artifact}`, `{case}`, `{mode}`, `{seed}`, `{ref_out}`, `{oracle_out}`, `{samples}`, `{flush_bytes}`, `{timing_mode}` (`cold` or `warm`; flush only when `cold`), `{cache_dir}`, `{device_index}`, and `{spec_dir}` (directory containing `adapter-spec.json`).
 - **Sealed harness files**: Every file in `harness_files` (plus referenced runner scripts) is SHA-256 hashed into check cache keys and sealed during campaigns; modifying a sealed file marks the submission `void` without charging budget.
 - **Cold-cache & post-bench replay proof**: In `cold` timing mode, `bench_cmd` stdout must report `{"samples_us":[...],"pre_call_flushes":N}` with `N > 0` (or configure `flush_cmd`), otherwise `karsi-verify` rejects the run as `CHECK_MEASUREMENT`. Adapters also run an untimed in-process correctness check after the last timed iteration using `seed + KARSI_REPLAY_SEED_OFFSET` (`post_bench_replay`).
 - **Smoke-test your adapter** before starting a campaign:

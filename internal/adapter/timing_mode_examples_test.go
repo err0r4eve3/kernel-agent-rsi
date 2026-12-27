@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +36,24 @@ func TestExampleSpecsPassTimingMode(t *testing.T) {
 	}
 	if checked < 10 {
 		t.Fatalf("only %d bench commands found", checked)
+	}
+	for _, p := range []string{"../../README.md", "../../README.zh-CN.md"} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(line, `"bench_cmd"`) {
+				found++
+				if !strings.Contains(line, `"{timing_mode}"`) {
+					t.Errorf("%s: sample bench command does not pass {timing_mode}: %s", p, line)
+				}
+			}
+		}
+		if found == 0 {
+			t.Errorf("%s: no sample bench command found", p)
+		}
 	}
 }
 

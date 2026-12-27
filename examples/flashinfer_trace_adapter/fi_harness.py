@@ -306,7 +306,7 @@ def _apply_fi_skew_profile(inputs, seed, profile="standard", zipf_alpha=1.3):
 
 def _profile_ref_suffix(profile="standard", zipf_alpha=1.3):
     if profile == "skew":
-        return f"_skew_a{float(zipf_alpha):.2f}".replace(".", "p")
+        return f"_skew_a{float(zipf_alpha)!r}".replace(".", "p")
     return ""
 
 
@@ -568,7 +568,7 @@ def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached
 
                 if use_disk_cache:
                     ref_outs, _ = load_or_cache_fi_replay_outputs(
-                        os.path.join(defn.get("name", "fi_op"), ref_identity_digest()),
+                        os.path.join(defn.get("name", "fi_op"), ref_identity_digest() + _profile_ref_suffix(ARGS.workload_profile, ARGS.zipf_alpha)),
                         defn.get("reference", ""),
                         case_id,
                         seed,
@@ -1505,10 +1505,11 @@ def environment_protocol(monitor):
 
 def ref_identity_digest():
     """Digest of everything that decides a reference output besides case, seed and profile:
-    this harness, its rules, the definition and the workload records."""
+    this harness, its rules, the definition, the workload records and the seed offset of query B."""
     here = os.path.dirname(os.path.abspath(__file__))
-    h = hashlib.sha256()
-    for path in (os.path.join(here, "fi_harness.py"), os.path.join(here, "eval_rules.py"), ARGS.definition, ARGS.workloads):
+    h = hashlib.sha256(str(query_b_seed_offset()).encode())
+    for path in (os.path.join(here, "fi_harness.py"), os.path.join(here, "eval_rules.py"),
+                 sys.modules["karsi_py_eval"].__file__, ARGS.definition, ARGS.workloads):
         h.update(_sha256_file(path).encode())
     return h.hexdigest()[:16]
 
@@ -1573,7 +1574,7 @@ def cmd_resident(defn):
     def _res_key(case, seed, req=None):
         prof = (req or {}).get("workload_profile") or ARGS.workload_profile
         alpha = float((req or {}).get("zipf_alpha") or ARGS.zipf_alpha)
-        return (case, seed, prof, round(alpha, 2)) if prof != "standard" else (case, seed)
+        return (case, seed, prof, alpha) if prof != "standard" else (case, seed)
 
     def get_case_data(case, seed, req=None):
         prof = (req or {}).get("workload_profile") or ARGS.workload_profile

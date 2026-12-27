@@ -259,25 +259,36 @@ def as_tuple(res):
     return (res,)
 
 
+def profile_ref_suffix(profile: str = "standard", zipf_alpha: float = 1.3) -> str:
+    """File-name part that separates the reference outputs of each workload profile."""
+    if profile != "skew":
+        return ""
+    return f"_skew_a{float(zipf_alpha)!r}".replace(".", "p")
+
+
 def problem_ref_cache_dir(problem_dir: str, cache_root: str = "") -> str:
+    """Directory keyed by everything that decides a reference output besides case, seed and profile:
+    the problem files, this adapter, its shared rules and the seed offset of query B."""
     root = cache_root or os.environ.get("KARSI_OFF_REF_CACHE_DIR", "") or os.path.join("/tmp", "karsi-off-ref-cache")
-    h = hashlib.sha256()
-    for name in ("reference.py", "input.py", "shapes.json", "metadata.json"):
-        fp = os.path.join(problem_dir, name)
+    paths = [os.path.join(problem_dir, name) for name in ("reference.py", "input.py", "shapes.json", "metadata.json")]
+    paths += [os.path.abspath(__file__), sys.modules["karsi_py_eval"].__file__]
+    identity = [["query_b_seed_offset", int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))]]
+    for fp in paths:
+        digest = ""
         if os.path.isfile(fp):
-            h.update(name.encode("utf-8"))
             with open(fp, "rb") as f:
-                h.update(f.read())
-    tag = h.hexdigest()[:12]
+                digest = hashlib.sha256(f.read()).hexdigest()
+        identity.append([os.path.basename(fp), digest])
+    tag = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:16]
     base = os.path.basename(os.path.normpath(problem_dir)) or "problem"
     return os.path.join(root, f"{base}_{tag}")
 
 
-def load_or_cache_replay_outputs(problem_dir: str, case: int, rep_seed: int, compute_fn, cache_root: str = ""):
+def load_or_cache_replay_outputs(problem_dir: str, case: int, rep_seed: int, compute_fn, cache_root: str = "", *, profile_suffix: str):
     import torch
 
     rep_disk_dir = problem_ref_cache_dir(problem_dir, cache_root=cache_root)
-    rep_disk_path = os.path.join(rep_disk_dir, f"replay_case_{int(case)}_seed_{int(rep_seed)}.pt")
+    rep_disk_path = os.path.join(rep_disk_dir, f"replay_case_{int(case)}_seed_{int(rep_seed)}{profile_suffix}.pt")
     if os.path.exists(rep_disk_path):
         try:
             cached = torch.load(rep_disk_path, map_location="cpu")
@@ -1256,6 +1267,7 @@ def parse_args(argv=None):
     ap.add_argument("--oracle-dir", default="")
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
+    ap.add_argument("--timing-mode", default="cold", help="cold flushes the cache before every sample; warm never does.")
     ap.add_argument("--peak-gbps", type=float, default=960.0)
     ap.add_argument("--check-graph-capture", action="store_true", help="Verify CUDA/HIP/MACA Graph Capture and mutated-input copy_ replay.")
     ap.add_argument("--workload-profile", choices=["standard", "skew"], default="standard", help="Routing/seqlens distribution profile.")
@@ -1510,7 +1522,7 @@ def main(argv=None):
                     rep_ref = prob["ref_cls"](**rep_init_kw).eval()
                     return [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
 
-                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_replay_ref)
+                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_replay_ref, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
             got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
             _SYNC()
             if len(got_rep) != len(want_rep):
@@ -1591,7 +1603,7 @@ def main(argv=None):
         if not args.ref_dir:
             die("--ref-dir is required for reference-multi", 2)
         os.makedirs(args.ref_dir, exist_ok=True)
-        psuf = f"_skew_a{float(args.zipf_alpha):.2f}".replace(".", "p") if args.workload_profile == "skew" else ""
+        psuf = profile_ref_suffix(args.workload_profile, args.zipf_alpha)
         for case in cases:
             c_seed = args.seed + case
             out_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{c_seed}{psuf}.bin")
@@ -1711,7 +1723,7 @@ def main(argv=None):
         if args.oracle_dir:
             os.makedirs(args.oracle_dir, exist_ok=True)
         all_errors = []
-        psuf = f"_skew_a{float(args.zipf_alpha):.2f}".replace(".", "p") if args.workload_profile == "skew" else ""
+        psuf = profile_ref_suffix(args.workload_profile, args.zipf_alpha)
         for case in cases:
             case_seed = args.seed + case
             ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{case_seed}{psuf}.bin")
@@ -1743,18 +1755,20 @@ def main(argv=None):
         return entry
 
     def cmd_bench(prob):
+        timing_mode = args.timing_mode or "cold"
         mod = load_candidate_mod(args.source)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
         flush = torch.empty(max(args.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
-        times, rep_errs, wall_med = _bench_one(prob, mod, args.case, args.seed, args.samples, flush)
+        times, rep_errs, wall_med = _bench_one(prob, mod, args.case, args.seed, args.samples, flush, timing_mode)
         meta = extract_triton_compile_metadata(mod)
-        payload = _decorate_bench_entry({"pre_call_flushes": len(times)}, times, wall_med, meta, c_ok, c_err)
+        payload = _decorate_bench_entry({"pre_call_flushes": len(times) if timing_mode == "cold" else 0}, times, wall_med, meta, c_ok, c_err)
         if rep_errs:
             payload["replay_failed"] = True
             payload["replay_error"] = " | ".join(rep_errs)
         print(json.dumps(payload))
 
     def cmd_bench_multi(prob):
+        timing_mode = args.timing_mode or "cold"
         cases = case_list()
         mod = load_candidate_mod(args.source)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
@@ -1763,11 +1777,11 @@ def main(argv=None):
         raw_entries = {}
         for case in cases:
             case_seed = args.seed + case
-            times, rep_errs, wall_med = _bench_one(prob, mod, case, case_seed, args.samples, flush)
+            times, rep_errs, wall_med = _bench_one(prob, mod, case, case_seed, args.samples, flush, timing_mode)
             raw_entries[case] = (times, rep_errs, wall_med)
         meta = extract_triton_compile_metadata(mod)
         for case, (times, rep_errs, wall_med) in raw_entries.items():
-            entry = _decorate_bench_entry({"pre_call_flushes": len(times)}, times, wall_med, meta, c_ok, c_err)
+            entry = _decorate_bench_entry({"pre_call_flushes": len(times) if timing_mode == "cold" else 0}, times, wall_med, meta, c_ok, c_err)
             if rep_errs:
                 entry["replay_failed"] = True
                 entry["replay_error"] = " | ".join(rep_errs)
@@ -1925,7 +1939,7 @@ def main(argv=None):
                     _SYNC()
                 return out
 
-            want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay)
+            want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
             entry_bytes = _tensors_nbytes(rep_inputs)
             # Byte-bounded LRU cache (default 3 GiB) so multi-shape operators (e.g. 37-shape silu_and_mul)
             # get 100% cache hit rate across ABBA pairs without cyclic FIFO thrashing or 24 GiB VRAM OOM.
@@ -1940,8 +1954,8 @@ def main(argv=None):
         def get_case(case, seed, workload_profile=None, zipf_alpha=None):
             prof = workload_profile or args.workload_profile
             alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
-            psuf = f"_skew_a{alpha:.2f}".replace(".", "p") if prof == "skew" else ""
-            key = (case, seed, prof, round(alpha, 2)) if prof != "standard" else (case, seed)
+            psuf = profile_ref_suffix(prof, alpha)
+            key = (case, seed, prof, alpha) if prof != "standard" else (case, seed)
             if key in data_cache:
                 data_cache.move_to_end(key)
                 case_io, _ = data_cache[key]
@@ -2057,7 +2071,7 @@ def main(argv=None):
             src = req["source_path"]
             samples = max(2, int(req.get("samples") or 4))
             flush_bytes = int(req.get("flush_bytes") or args.flush_bytes)
-            timing_mode = req.get("timing_mode", "cold")
+            timing_mode = req.get("timing_mode") or "cold"
             monitor = req.get("monitor", "noop")
             src_sha = _sha256_file(src)
             req_cache = req.get("cache_dir") or ""

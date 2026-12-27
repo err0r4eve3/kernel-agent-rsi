@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import karsi_native_cpp  # noqa: E402
 from karsi_native_cpp import (  # noqa: E402
     _validate_flags,
+    build_cached_inline,
     build_native_flags,
     compile_cache_key,
     detect_triton_stagnation,
@@ -37,6 +42,72 @@ class TestKarsiNativeCpp(unittest.TestCase):
         k3 = compile_cache_key("a2", "b", ["f"], ["-O3"], ["-Xptxas=-v"], "cuda")
         self.assertEqual(k1, k2)
         self.assertNotEqual(k1, k3)
+
+    def test_cached_inline_rebuilds_when_header_or_toolchain_changes(self) -> None:
+        builds = []
+
+        def load_inline(name, build_directory, **_kw):
+            builds.append(name)
+            so = os.path.join(build_directory, "ext.so")
+            with open(so, "w", encoding="utf-8") as fh:
+                fh.write("binary")
+            return types.SimpleNamespace(__file__=so)
+
+        gpu = types.SimpleNamespace(name="GPU A", major=8, minor=9)
+        torch = types.ModuleType("torch")
+        torch.__version__ = "2.9.0"
+        torch.version = types.SimpleNamespace(cuda="12.8", hip=None)
+        torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True, device_count=lambda: 1, get_device_properties=lambda _i: gpu
+        )
+        ext = types.ModuleType("torch.utils.cpp_extension")
+        ext.load_inline = load_inline
+        modules = {"torch": torch, "torch.utils": types.ModuleType("torch.utils"), "torch.utils.cpp_extension": ext}
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, modules), mock.patch.dict(
+            os.environ, {}
+        ), mock.patch.object(karsi_native_cpp, "load_extension_artifact", return_value=object()):
+            for var in ("PYTORCH_ROCM_ARCH", "TORCH_CUDA_ARCH_LIST", "PYTORCH_NVCC"):
+                os.environ.pop(var, None)
+            inc = os.path.join(td, "inc")
+            os.makedirs(inc)
+
+            def write(name, text, mode=0o644):
+                path = os.path.join(inc, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.chmod(path, mode)
+                return path
+
+            def build(backend="cuda", arch=""):
+                return build_cached_inline(
+                    "op", '#include "outer.h"\n', cache_dir=os.path.join(td, "cache"), backend=backend,
+                    arch_target=arch, extra_cflags=["-O3"], extra_cuda_cflags=["-O3", "-I" + inc],
+                )["cache_hit"]
+
+            def assert_rebuilds_once(what):
+                with self.subTest(what):
+                    self.assertFalse(build())
+                    self.assertTrue(build())
+
+            write("outer.h", '#include "inner.h"\n')
+            write("inner.h", "#define N 1\n")
+            os.environ["PYTORCH_NVCC"] = write("nvcc", "#!/bin/sh\necho release 12.8\n", 0o755)
+            assert_rebuilds_once("first build")
+            write("inner.h", "#define N 2\n")
+            assert_rebuilds_once("nested header")
+            torch.__version__ = "2.10.0"
+            assert_rebuilds_once("torch version")
+            gpu.minor = 0
+            assert_rebuilds_once("visible GPU")
+            os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0"
+            assert_rebuilds_once("build environment")
+            os.environ["PYTORCH_NVCC"] = write("nvcc-next", "#!/bin/sh\necho release 13.0\n", 0o755)
+            assert_rebuilds_once("device compiler")
+            # The first HIP build exports PYTORCH_ROCM_ARCH; that alone must not cause a second build.
+            self.assertFalse(build("hip", "gfx1100"))
+            self.assertTrue(build("hip", "gfx1100"))
+        self.assertEqual(len(builds), 7)
 
     def test_extract_resources_all_three_backends(self) -> None:
         ptx_log = """

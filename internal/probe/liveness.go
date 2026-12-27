@@ -65,6 +65,23 @@ func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
 	return false
 }
 
+// localExit reads the exit code that a finished local job leaves; ok is false while there is none.
+func localExit(dir string) (st LivenessStatus, ok bool) {
+	b, err := os.ReadFile(filepath.Join(dir, "exit_code"))
+	if err != nil {
+		return LivenessStatus{}, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return LivenessStatus{State: "EXITED_WITHOUT_CODE"}, true
+	}
+	st = LivenessStatus{State: "FAILED", ExitCode: &code}
+	if code == 0 {
+		st.State = "SUCCEEDED"
+	}
+	return st, true
+}
+
 // Inspect returns the structured liveness state of the configured job.
 func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	if ctx == nil {
@@ -72,21 +89,17 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	}
 	if p.Config.Transport == "local" || p.Config.Transport == "" {
 		abs := p.Config.LocalDir
-		if b, err := os.ReadFile(filepath.Join(abs, "exit_code")); err == nil {
-			raw := strings.TrimSpace(string(b))
-			if code, convErr := strconv.Atoi(raw); convErr == nil {
-				st := "FAILED"
-				if code == 0 {
-					st = "SUCCEEDED"
-				}
-				return LivenessStatus{State: st, ExitCode: &code}, nil
-			}
-			return LivenessStatus{State: "EXITED_WITHOUT_CODE"}, nil
+		if st, ok := localExit(abs); ok {
+			return st, nil
 		}
 		if b, err := os.ReadFile(filepath.Join(abs, "job.pid")); err == nil {
 			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 			if proc.PIDAlive(pid) && !p.heartbeatExpired(ctx, pid) {
 				return LivenessStatus{State: "RUNNING", PID: pid}, nil
+			}
+			// The job may have written its exit code and ended since the first look.
+			if st, ok := localExit(abs); ok {
+				return st, nil
 			}
 			return LivenessStatus{State: "EXITED_WITHOUT_CODE", PID: pid}, nil
 		}
@@ -97,7 +110,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", proc.ShellQuote(p.Config.RemoteDir))
+	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", proc.ShellQuote(p.Config.RemoteDir))
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: []string{"ssh", "--", p.Config.SSHHost, script},
 		Timeout: timeout,

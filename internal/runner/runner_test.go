@@ -55,6 +55,21 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 	}
 }
 
+func TestStatusNeverLosesAJobThatEndsWhileItLooks(t *testing.T) {
+	for i := range 60 {
+		attempt := filepath.Join(t.TempDir(), strconv.Itoa(i))
+		if _, err := Prepare(attempt, "job", []string{"true"}, nil, nil, "local", "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Start(attempt); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := follow(attempt, 10*time.Second, time.Microsecond); err != nil || st.State != "SUCCEEDED" {
+			t.Fatalf("job %d: %+v %v", i, st, err)
+		}
+	}
+}
+
 func TestRunnerKillCleansProcessGroup(t *testing.T) {
 	tmp := t.TempDir()
 	childPIDFile := filepath.Join(tmp, "grandchild.pid")

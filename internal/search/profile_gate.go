@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 type profileGateFacts struct {
@@ -74,13 +75,7 @@ func extractProfileGateFacts(resultJSON string) profileGateFacts {
 }
 
 func isMACAPlatformHint(hint string) bool {
-	low := strings.ToLower(strings.TrimSpace(hint))
-	for _, tok := range []string{"maca", "metax", "xcore", "c600", "c500", "mx-smi"} {
-		if strings.Contains(low, tok) {
-			return true
-		}
-	}
-	return false
+	return verify.InferBackendFromArch(hint) == "maca"
 }
 
 // gateAutoProfilerBackend restricts automatic external vendor profiler runs (ncu/nsys/mcProfiler/

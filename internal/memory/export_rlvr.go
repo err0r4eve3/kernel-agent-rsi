@@ -291,20 +291,16 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			oracleVer = opts.OracleVersion
 		}
 		var relSpeedup *float64
-		if meanRed != nil && *meanRed < 100.0 {
-			rs := 100.0 / (100.0 - *meanRed)
-			relSpeedup = &rs
-		}
-		bottleneck := ""
-		diagRaw := ""
-		if ep.Metadata != nil {
-			bottleneck = strings.TrimSpace(ep.Metadata["bottleneck"])
-			if v := strings.TrimSpace(ep.Metadata["resource_diff"]); v != "" {
-				diagRaw = v
-			} else if v := strings.TrimSpace(ep.Metadata["profile_summary"]); v != "" {
-				diagRaw = v
+		if meanRed != nil {
+			if rs, ok := SpeedupFromReductionPct(*meanRed); ok {
+				relSpeedup = &rs
 			}
 		}
+		bottleneck := strings.TrimSpace(ep.Metadata[MetaBottleneck])
+		if bottleneck == "" { // recorded before episodes carried the tag
+			bottleneck = InferBottleneckTag(ep.Family, ep.Summary, "")
+		}
+		diagRaw := strings.TrimSpace(ep.Metadata[MetaResourceDiff])
 		if diagRaw == "" {
 			if pb, rerr := os.ReadFile(filepath.Join(bdir, "profile.raw")); rerr == nil {
 				diagRaw = strings.TrimSpace(string(pb))

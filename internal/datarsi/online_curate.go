@@ -144,6 +144,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				_, admitted, _, err := db.AdmitSlowFastPair(ctx, store.SlowFastPair{
 					CampaignID:        cfg.CampaignID,
 					BottleneckTag:     t.BottleneckTag,
+					Family:            t.Family,
 					ArchTag:           t.ArchTag,
 					BeforeSlice:       t.BeforeSlice,
 					AfterSlice:        t.AfterSlice,

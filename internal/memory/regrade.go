@@ -10,6 +10,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// CurrentOracleVersion tags every verdict that today's judge gives, unless the caller names another version.
+const CurrentOracleVersion = "oracle-v2"
+
 // RegradeArtifact is persisted under regrades/<oracle_version>.json without mutating L2.
 type RegradeArtifact struct {
 	Schema        string                `json:"schema"`

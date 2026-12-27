@@ -1,6 +1,9 @@
 package memory
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // An episode times its candidate against the root control. These metadata keys relate it to the
 // candidate that it was edited from, because only that step belongs to the episode's family.
@@ -35,4 +38,53 @@ func (ep Episode) StepVerdict() string {
 		return "REGRESSION_VS_PARENT"
 	}
 	return ep.Verdict
+}
+
+// Metadata keys that tell where and on what an episode was measured.
+const (
+	MetaArch         = "arch"          // hardware name; compare with verify.SameArch
+	MetaSubmissionID = "submission_id" // candidate or submission that the episode belongs to
+	MetaBottleneck   = "bottleneck"    // from InferBottleneckTag
+	MetaResourceDiff = "resource_diff" // compiler resources against the control
+)
+
+// SpeedupFromReductionPct turns a latency reduction in percent (speedup_pct, gain_*_pct) into a speedup
+// ratio: 50 % less time is 2x. It reports false for a reduction of 100 % or more, which has no ratio.
+func SpeedupFromReductionPct(pct float64) (float64, bool) {
+	if pct >= 100 {
+		return 0, false
+	}
+	return 100 / (100 - pct), true
+}
+
+// ReductionPctFromSpeedup is the inverse of SpeedupFromReductionPct.
+func ReductionPctFromSpeedup(ratio float64) float64 {
+	if ratio <= 0 {
+		return 0
+	}
+	return 100 * (1 - 1/ratio)
+}
+
+// InferBottleneckTag names the resource that a change works on, from its family, summary and failure class.
+func InferBottleneckTag(family, summary, failClass string) string {
+	hay := strings.ToLower(family + " " + summary + " " + failClass)
+	switch {
+	case strings.Contains(hay, "tiling") || strings.Contains(hay, "smem") || strings.Contains(hay, "lds") || strings.Contains(hay, "shared"):
+		return "lds_residency"
+	case strings.Contains(hay, "load-width") || strings.Contains(hay, "vec") || strings.Contains(hay, "bandwidth") || strings.Contains(hay, "coalesc"):
+		return "memory_bandwidth"
+	case strings.Contains(hay, "warp") || strings.Contains(hay, "shuffle") || strings.Contains(hay, "wave64"):
+		return "warp_reduction"
+	case strings.Contains(hay, "async") || strings.Contains(hay, "pipeline") || strings.Contains(hay, "prefetch"):
+		return "latency_hiding"
+	case strings.Contains(hay, "register") || strings.Contains(hay, "spill") || strings.Contains(hay, "occupancy"):
+		return "register_pressure"
+	case strings.Contains(hay, "split-kv") || strings.Contains(hay, "decode") || strings.Contains(hay, "mla"):
+		return "mla_decode"
+	default:
+		if strings.TrimSpace(family) != "" {
+			return strings.ToLower(strings.TrimSpace(family))
+		}
+		return "general"
+	}
 }

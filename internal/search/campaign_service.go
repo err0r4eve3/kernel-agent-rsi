@@ -1423,19 +1423,18 @@ func resultVerdict(s store.Submission) string {
 }
 
 func inferBackendFilters(arch, controlPath string) (prefer []string, exclude []string) {
-	al := strings.ToLower(strings.TrimSpace(arch))
 	isPy := strings.EqualFold(filepath.Ext(controlPath), ".py")
 	if isPy {
 		prefer = append(prefer, "triton")
 	}
-	switch {
-	case strings.Contains(al, "gfx"), strings.Contains(al, "rocm"), strings.Contains(al, "rdna"), strings.Contains(al, "cdna"):
+	switch verify.InferBackendFromArch(arch) {
+	case "rocm":
 		prefer = append(prefer, "rocm", "generic")
 		exclude = []string{"maca", "cuda"}
-	case strings.Contains(al, "maca"), strings.Contains(al, "c500"), strings.Contains(al, "c550"), strings.Contains(al, "c600"), strings.Contains(al, "xcore"):
+	case "maca":
 		prefer = append(prefer, "maca", "generic")
 		exclude = []string{"cuda", "rocm", "rdna3"}
-	case strings.Contains(al, "sm_"), strings.Contains(al, "sm8"), strings.Contains(al, "sm9"), strings.Contains(al, "cuda"), strings.Contains(al, "nvidia"):
+	case "cuda":
 		prefer = append(prefer, "cuda", "generic")
 		exclude = []string{"maca", "rocm", "rdna3"}
 	default:
@@ -1522,7 +1521,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	evicted, mults := kb.LoadRatchetFilter(store.RSIDir(s.Root))
 	opts := kb.SearchOptions{
 		RequireArch:        arch,
-		RequireWaveMode:    kb.InferWaveMode(arch),
+		RequireWaveMode:    verify.WaveModeTag(arch),
 		PreferBackends:     prefer,
 		ExcludeBackends:    exclude,
 		Stage:              "draft",
@@ -1571,7 +1570,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, rsiDir string) []strin
 	sopts := kb.SearchOptions{
 		Limit:              3,
 		RequireArch:        arch,
-		RequireWaveMode:    kb.InferWaveMode(arch),
+		RequireWaveMode:    verify.WaveModeTag(arch),
 		PreferBackends:     prefer,
 		ExcludeBackends:    exclude,
 		Stage:              "draft",

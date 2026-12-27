@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,7 +49,6 @@ type rsiOptions struct {
 	format           string
 	mask             string
 	vendor           string
-	waveMode         string
 	baseURL          string
 	model            string
 	allowNoKey       bool
@@ -74,12 +74,12 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	switch sub {
 	case "audit", "friction-export", "retro":
 		defaultDB = store.DefaultRoot()
-	case "dream":
-		defaultDB = ""
+	case "dream", "rollback":
+		defaultDB = "" // the ledger next to the memory root, when there is one
 	}
 	defaultCamp := "default"
 	switch sub {
-	case "audit", "friction-export", "export", "retro", "rollback":
+	case "audit", "friction-export", "export", "retro":
 		defaultCamp = ""
 	}
 	defaultRoot := store.MemoryDir("")
@@ -111,14 +111,13 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	fs.StringVar(&o.format, "format", "json", "output format: json|md")
 	fs.StringVar(&o.mask, "mask", "", "comma-separated extra words to mask (friction-export)")
 	fs.StringVar(&o.vendor, "vendor", "", "GPU vendor tag (distill)")
-	fs.StringVar(&o.waveMode, "wave-mode", "", "wave mode: wave32|wave64|warp128 (distill)")
 	fs.StringVar(&o.baseURL, "base-url", "", "optional OpenAI-compatible base URL (distill via internal/gateway)")
 	fs.StringVar(&o.model, "model", "", "model name when --base-url is set")
 	fs.BoolVar(&o.allowNoKey, "allow-no-api-key", false, "allow calling local endpoints without an API key")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "evaluate without writing cards or updating playbook counters")
 	fs.BoolVar(&o.detOnly, "deterministic-only", false, "force zero-LLM deterministic distillation")
 	fs.StringVar(&o.arm, "arm", datarsi.ArmResampled, "A_raw|B_regraded|C_resampled|D_rewritten")
-	fs.StringVar(&o.oracleVer, "oracle-version", "oracle-v2", "oracle version tag")
+	fs.StringVar(&o.oracleVer, "oracle-version", "", "oracle version tag (default: "+memory.CurrentOracleVersion+"; export --out keeps the recorded one)")
 	fs.StringVar(&o.regradeFile, "regrade-file", "", "optional memory.RegradeArtifact JSON")
 	fs.StringVar(&o.cleanDir, "clean-dir", "", "optional real legal kernel corpus directory (zero-FP gate)")
 	fs.StringVar(&o.advDir, "adversarial-dir", "", "optional real adversarial kernel corpus directory")
@@ -132,6 +131,23 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	fs.BoolVar(&o.strict, "strict", true, "fail when self-lint finds RL01-RL06 errors")
 }
 
+// rsiFlags lists the flags that each rsi subcommand reads.
+var rsiFlags = map[string]string{
+	"enforcers":       "root",
+	"dream":           "root run-id apply cases require-no-memory-fail db",
+	"ingest":          "db campaign arch oracle-version campaign-dir root summaries curate",
+	"playbook":        "db campaign arch bottleneck workloads max-bytes transfer-from",
+	"audit":           "db campaign dataset rubrics workloads format out",
+	"friction-export": "db campaign mask out",
+	"distill":         "db campaign vendor arch base-url model allow-no-api-key dry-run deterministic-only out-dir",
+	"export":          "db campaign arm out out-dir oracle-version regrade-file",
+	"evolve-rules":    "db campaign state-dir run-id clean-dir adversarial-dir lint-policy eval-only enforcers",
+	"evolve-harness":  "db campaign state-dir live-dir run-id eval-cmd shadow-config corpus-only tasks clean-dir adversarial-dir lint-policy",
+	"flywheel":        "db campaign arch oracle-version regrade-file state-dir live-dir out-dir run-id eval-cmd shadow-config clean-dir adversarial-dir lint-policy campaign-dir root summaries",
+	"retro":           "db campaign arch out-dir enforcers format strict",
+	"rollback":        "kind root state-dir live-dir run-id db",
+}
+
 func cmdRSI(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: rsi <enforcers|dream|ingest|playbook|audit|friction-export|distill|export|evolve-rules|evolve-harness|flywheel|retro|rollback> [flags]")
@@ -139,8 +155,12 @@ func cmdRSI(args []string) error {
 	ctx := context.Background()
 	sub := args[0]
 	o := &rsiOptions{}
-	fs := flag.NewFlagSet("rsi "+sub, flag.ContinueOnError)
-	defineRSIFlags(fs, sub, o)
+	all := flag.NewFlagSet("rsi "+sub, flag.ContinueOnError)
+	defineRSIFlags(all, sub, o)
+	fs, err := flagsFor(all, sub, rsiFlags)
+	if err != nil {
+		return err
+	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -321,7 +341,7 @@ func cmdRSIIngest(ctx context.Context, o *rsiOptions) error {
 	}
 	defer db.Close()
 
-	opts := datarsi.IngestOptions{CampaignID: o.campaignID, ArchTag: o.arch, OracleVersion: "oracle-v1"}
+	opts := datarsi.IngestOptions{CampaignID: o.campaignID, ArchTag: o.arch, OracleVersion: cmp.Or(o.oracleVer, memory.CurrentOracleVersion)}
 	var reps []datarsi.IngestReport
 	if ir, err := datarsi.IngestCampaignLedger(ctx, db, o.campaignDir, opts); err != nil {
 		return err
@@ -638,7 +658,7 @@ func cmdRSIDistill(ctx context.Context, o *rsiOptions) error {
 		Hardware: datarsi.HardwareContext{
 			Vendor:   o.vendor,
 			Arch:     o.arch,
-			WaveMode: o.waveMode,
+			WaveMode: verify.WaveModeTag(o.arch),
 			DSL:      "triton",
 		},
 		Limits: rsi.HardwareLimits{MaxLDSBytes: 65536},
@@ -715,6 +735,7 @@ func cmdRSIEvolveRules(ctx context.Context, o *rsiOptions) error {
 		CleanKernelDir:       o.cleanDir,
 		AdversarialKernelDir: o.advDir,
 		LintPolicyPath:       o.policyPath,
+		EnforcerPath:         o.enforcerPath,
 	})
 	if err != nil {
 		return err
@@ -805,7 +826,8 @@ func cmdRSIFlywheel(ctx context.Context, o *rsiOptions) error {
 		RunID:                o.runID,
 		CampaignID:           o.campaignID,
 		ArchTag:              o.arch,
-		OracleVersion:        "oracle-v2",
+		OracleVersion:        cmp.Or(o.oracleVer, memory.CurrentOracleVersion),
+		RegradeArtifactPath:  o.regradeFile,
 		StateDir:             o.stateDir,
 		LiveDir:              o.liveDir,
 		OutDir:               o.outDir,

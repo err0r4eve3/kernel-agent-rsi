@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"strconv"
@@ -34,6 +35,8 @@ func openStoreDB(path string) (*store.DB, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
 		p = store.CampaignsDBPath("")
+	} else if st, err := os.Stat(p); err == nil && st.IsDir() {
+		p = store.CampaignsDBPath(p)
 	}
 	return store.Open(p)
 }
@@ -112,4 +115,29 @@ func resolveAdapterRunner(adapterSpec, adapterCmdJSON string) (*adapter.Runner, 
 		}, nil
 	}
 	return &adapter.Runner{BridgeCmd: []string{self, "adapter-synthetic"}}, nil
+}
+
+// flagsFor returns a flag set that holds only the flags of all that sub reads. An option of another
+// subcommand is then an error instead of a setting that silently does nothing.
+func flagsFor(all *flag.FlagSet, sub string, bySub map[string]string) (*flag.FlagSet, error) {
+	names, ok := bySub[sub]
+	if !ok {
+		return nil, fmt.Errorf("unknown %s subcommand", all.Name())
+	}
+	fs := flag.NewFlagSet(all.Name(), all.ErrorHandling())
+	for _, name := range strings.Fields(names) {
+		f := all.Lookup(name)
+		if f == nil {
+			return nil, fmt.Errorf("%s: flag --%s is listed but not defined", all.Name(), name)
+		}
+		fs.Var(f.Value, f.Name, f.Usage)
+	}
+	return fs, nil
+}
+
+// flagWasSet reports whether the command line set the flag.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }

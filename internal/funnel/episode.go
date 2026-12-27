@@ -50,13 +50,22 @@ type EpisodeParent struct {
 	GainPct   float64 // relative to the control
 }
 
-// stepMetadata relates a candidate to its parent: the parent's source always, the step gain when both
-// were timed.
-func stepMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
-	if cfg.Parent == nil {
-		return nil
+// episodeMetadata records where the candidate was measured, and how it relates to its parent: the parent's
+// source always, the step gain when both were timed.
+func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
+	meta := map[string]string{memory.MetaBottleneck: memory.InferBottleneckTag(cfg.Family, rep.Reason, "")}
+	if cfg.ArchSpec != nil && cfg.ArchSpec.Name != "" {
+		meta[memory.MetaArch] = cfg.ArchSpec.Name
 	}
-	meta := map[string]string{}
+	if cfg.SubmissionID != "" {
+		meta[memory.MetaSubmissionID] = cfg.SubmissionID
+	}
+	if rep.ResourceDiff != nil && rep.ResourceDiff.Summary != "" {
+		meta[memory.MetaResourceDiff] = rep.ResourceDiff.Summary
+	}
+	if cfg.Parent == nil {
+		return meta
+	}
 	if cfg.Parent.SHA256 != "" {
 		meta[memory.MetaParentSHA256] = cfg.Parent.SHA256
 	}
@@ -104,7 +113,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		CandidateSrc:  candSrc,
 		Trace:         rep.DiagnosticTrace,
 		PairedJSON:    pairedJSON,
-		Metadata:      stepMetadata(cfg, rep),
+		Metadata:      episodeMetadata(cfg, rep),
 	})
 	if err == nil {
 		rep.EpisodeRecorded = ep.ID

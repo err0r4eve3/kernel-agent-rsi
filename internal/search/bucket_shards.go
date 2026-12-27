@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -451,7 +452,7 @@ func recordShardBestAndCheckSynthReady(
 					m.Shards[idx].BestID = sub.ID
 					m.Shards[idx].BestSHA = sub.SourceSHA256
 					m.Shards[idx].BestGeomean = round3(sGeo)
-					m.Shards[idx].BestGainPct = round3((sGeo - 1.0) * 100.0)
+					m.Shards[idx].BestGainPct = round3(memory.ReductionPctFromSpeedup(sGeo))
 					m.Shards[idx].BestCasesUs = copyCaseLatencies(candLats, cases)
 					dirty = true
 					updated = true

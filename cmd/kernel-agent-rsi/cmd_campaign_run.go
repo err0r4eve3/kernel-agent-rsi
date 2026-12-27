@@ -1158,6 +1158,7 @@ func cmdCampaignRun(args []string) error {
 	fs.StringVar(&l.fastModel, "fast-model", "", "optional cheaper execution/repair model for state-driven Model Switch")
 	fs.StringVar(&l.proxyUpstream, "proxy-upstream", "", "optional HTTP(S) LLM upstream URL for in-flight loopback Model Switch proxy")
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
+	fs.StringVar(&l.harnessDir, "harness-dir", "", "harness surface that writes the agent's prompt (default: <root>/rsi/live_harness)")
 	fs.BoolVar(&l.allowShell, "allow-shell", false, "keep Bash/Glob/Grep tools enabled in claude sessions (default false for slim context)")
 	fs.DurationVar(&l.sessionLimit, "session-timeout", 2*time.Hour, "longest single agent session")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")

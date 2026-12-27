@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS slow_fast_pairs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id TEXT NOT NULL,
     bottleneck_tag TEXT NOT NULL,
+    family TEXT NOT NULL DEFAULT '',
     arch_tag TEXT NOT NULL DEFAULT '',
     before_slice TEXT NOT NULL,
     after_slice TEXT NOT NULL,

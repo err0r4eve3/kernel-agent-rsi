@@ -294,8 +294,8 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID, gatewayAuditLog
 				if v, ok := resMap["verdict"].(string); ok && v != "" {
 					attrs["karsi.verdict"] = v
 				}
-				if sp, ok := resMap["speedup_pct"].(float64); ok {
-					attrs["karsi.speedup_pct"] = sp
+				if gain, ok := resMap["gain_vs_baseline_pct"].(float64); ok {
+					attrs["karsi.gain_vs_baseline_pct"] = gain
 				}
 			}
 		}

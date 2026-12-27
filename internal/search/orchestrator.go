@@ -200,6 +200,7 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		ArchSpec:                r.cfg.ArchSpec,
 		EvolvedRules:            r.evolvedRules,
 		EpisodeID:               r.episodePrefix + id,
+		SubmissionID:            id,
 		Family:                  family,
 		CacheFile:               r.cacheFile,
 		OutputDir:               filepath.Join(r.outDir, "screen-"+id),

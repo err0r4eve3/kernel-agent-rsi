@@ -840,9 +840,8 @@ func (s *Store) MatchHardwareProfile(fp EnvFingerprint, publicDirs ...string) (H
 	wantArch := strings.ToLower(strings.TrimSpace(fp.Hardware.Arch))
 	wantDev := strings.ToLower(strings.TrimSpace(fp.Hardware.DeviceName))
 	for _, p := range profiles {
-		pArch := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.Arch))
 		pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
-		if wantArch != "" && pArch != "" && wantArch == pArch {
+		if verify.SameArch(wantArch, p.Fingerprint.Hardware.Arch) {
 			return markToolchainStale(p), true, nil
 		}
 		if wantDev != "" && pDev != "" && (wantDev == pDev || strings.Contains(wantDev, pDev) || strings.Contains(pDev, wantDev)) {
@@ -885,9 +884,8 @@ func (s *Store) MatchHardwareProfileExact(fp EnvFingerprint, publicDirs ...strin
 	}
 	if wantArch != "" {
 		for _, p := range profiles {
-			pArch := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.Arch))
 			pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
-			if pArch == wantArch && (wantDev == "" || pDev == wantDev) {
+			if verify.SameArch(wantArch, p.Fingerprint.Hardware.Arch) && (wantDev == "" || pDev == wantDev) {
 				return markToolchainStale(p), nil
 			}
 		}

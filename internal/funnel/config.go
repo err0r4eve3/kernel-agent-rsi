@@ -34,6 +34,7 @@ type ScreenConfig struct {
 	Verifier       *verify.Client
 	MemoryStore    *memory.Store
 	EpisodeID      string
+	SubmissionID   string // candidate or submission that the episode belongs to
 	Family         string
 	Parent         *EpisodeParent // candidate that this one was edited from; nil means the control
 	OracleVersion  string

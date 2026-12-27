@@ -54,6 +54,7 @@ type bundleBullet struct {
 type bundlePair struct {
 	CampaignID        string  `json:"campaign_id"`
 	BottleneckTag     string  `json:"bottleneck_tag"`
+	Family            string  `json:"family,omitempty"`
 	ArchTag           string  `json:"arch_tag"`
 	BeforeSlice       string  `json:"before_slice"`
 	AfterSlice        string  `json:"after_slice"`
@@ -178,11 +179,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 				continue
 			}
 			if wantArch != "" {
-				epArch := ""
-				if ep.Metadata != nil {
-					epArch = strings.ToLower(strings.TrimSpace(ep.Metadata["arch"]))
-				}
-				if epArch != wantArch {
+				if !verify.SameArch(ep.Metadata[MetaArch], wantArch) {
 					continue
 				}
 			}
@@ -289,6 +286,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			out.SlowFastPairs = append(out.SlowFastPairs, bundlePair{
 				CampaignID:        cid,
 				BottleneckTag:     p.BottleneckTag,
+				Family:            p.Family,
 				ArchTag:           p.ArchTag,
 				BeforeSlice:       bs,
 				AfterSlice:        as,
@@ -454,6 +452,7 @@ func ImportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, b Exp
 				if _, err := db.SaveSlowFastPair(ctx, store.SlowFastPair{
 					CampaignID:        cid,
 					BottleneckTag:     sp.BottleneckTag,
+					Family:            sp.Family,
 					ArchTag:           sp.ArchTag,
 					BeforeSlice:       sp.BeforeSlice,
 					AfterSlice:        sp.AfterSlice,

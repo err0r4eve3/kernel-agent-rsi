@@ -220,29 +220,6 @@ func computeSOLFromSpeedup(speedupPct float64, floorFactor float64, valid bool) 
 	return s, s - 0.5
 }
 
-func inferBottleneckTag(family, summary, failClass string) string {
-	hay := strings.ToLower(family + " " + summary + " " + failClass)
-	switch {
-	case strings.Contains(hay, "tiling") || strings.Contains(hay, "smem") || strings.Contains(hay, "lds") || strings.Contains(hay, "shared"):
-		return "lds_residency"
-	case strings.Contains(hay, "load-width") || strings.Contains(hay, "vec") || strings.Contains(hay, "bandwidth") || strings.Contains(hay, "coalesc"):
-		return "memory_bandwidth"
-	case strings.Contains(hay, "warp") || strings.Contains(hay, "shuffle") || strings.Contains(hay, "wave64"):
-		return "warp_reduction"
-	case strings.Contains(hay, "async") || strings.Contains(hay, "pipeline") || strings.Contains(hay, "prefetch"):
-		return "latency_hiding"
-	case strings.Contains(hay, "register") || strings.Contains(hay, "spill") || strings.Contains(hay, "occupancy"):
-		return "register_pressure"
-	case strings.Contains(hay, "split-kv") || strings.Contains(hay, "decode") || strings.Contains(hay, "mla"):
-		return "mla_decode"
-	default:
-		if strings.TrimSpace(family) != "" {
-			return strings.ToLower(strings.TrimSpace(family))
-		}
-		return "general"
-	}
-}
-
 func extractPairedLatencies(raw []byte) (candMean, baseMean float64, ok bool) {
 	var doc struct {
 		Verdicts []struct {
@@ -501,7 +478,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			t.FailClass = fc
 		}
 		if t.BottleneckTag == "" {
-			t.BottleneckTag = inferBottleneckTag(t.Family, t.Summary, t.FailClass)
+			t.BottleneckTag = memory.InferBottleneckTag(t.Family, t.Summary, t.FailClass)
 		}
 		if t.TemplateHash == "" {
 			t.TemplateHash = ComputeTemplateHash(t.Family, t.DiffHunk, t.Summary)
@@ -548,7 +525,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					fail_class, cases_json, before_slice, after_slice, diff_hunk,
 					trace_excerpt, summary, created_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(episode_id) DO UPDATE SET
+				ON CONFLICT(episode_id) DO UPDATE SET -- a regraded row keeps its verdict and what follows from it
 					campaign_id = excluded.campaign_id,
 					submission_id = CASE WHEN excluded.submission_id <> '' THEN excluded.submission_id ELSE datarsi_trajectories.submission_id END,
 					node_id = CASE WHEN excluded.node_id <> '' THEN excluded.node_id ELSE datarsi_trajectories.node_id END,
@@ -559,24 +536,24 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					family = excluded.family,
 					bottleneck_tag = excluded.bottleneck_tag,
 					arch_tag = CASE WHEN excluded.arch_tag <> '' THEN excluded.arch_tag ELSE datarsi_trajectories.arch_tag END,
-					oracle_version = excluded.oracle_version,
-					verdict = excluded.verdict,
+					oracle_version = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.oracle_version ELSE excluded.oracle_version END,
+					verdict = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.verdict ELSE excluded.verdict END,
 					original_verdict = excluded.original_verdict,
-					regraded = excluded.regraded,
-					sol_score = excluded.sol_score,
-					sol_delta = excluded.sol_delta,
+					regraded = MAX(datarsi_trajectories.regraded, excluded.regraded),
+					sol_score = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.sol_score ELSE excluded.sol_score END,
+					sol_delta = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.sol_delta ELSE excluded.sol_delta END,
 					speedup_pct = excluded.speedup_pct,
-					discounted_sol_return = excluded.discounted_sol_return,
-					compile_recovered = excluded.compile_recovered,
-					is_anti_hack_negative = excluded.is_anti_hack_negative,
+					discounted_sol_return = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.discounted_sol_return ELSE excluded.discounted_sol_return END,
+					compile_recovered = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.compile_recovered ELSE excluded.compile_recovered END,
+					is_anti_hack_negative = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.is_anti_hack_negative ELSE excluded.is_anti_hack_negative END,
 					mask_sample = excluded.mask_sample,
 					mask_reason = excluded.mask_reason,
 					process_credit = excluded.process_credit,
 					checklist_gain = excluded.checklist_gain,
 					semantic_regression = excluded.semantic_regression,
 					template_hash = excluded.template_hash,
-					difficulty_bucket = excluded.difficulty_bucket,
-					fail_class = excluded.fail_class,
+					difficulty_bucket = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.difficulty_bucket ELSE excluded.difficulty_bucket END,
+					fail_class = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.fail_class ELSE excluded.fail_class END,
 					cases_json = excluded.cases_json,
 					before_slice = excluded.before_slice,
 					after_slice = excluded.after_slice,

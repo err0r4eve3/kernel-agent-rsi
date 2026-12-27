@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -199,7 +200,7 @@ func NewShadowCampaignEvaluator(
 				runArgs = append(runArgs, "--")
 				runArgs = append(runArgs, cfg.AgentArgs...)
 			}
-			runRes, _ := proc.RunIsolated(ctx, proc.RunOptions{
+			runRes, runErr := proc.RunIsolated(ctx, proc.RunOptions{
 				Command:        runArgs,
 				Dir:            shadowWS,
 				Env:            []string{"KARSI_KB_DIR=" + kbDir},
@@ -208,6 +209,12 @@ func NewShadowCampaignEvaluator(
 				InheritSecrets: true,
 				GuardOrphans:   true,
 			})
+			// An agent that fails or runs out of time still counts as this arm's result. A launcher that never
+			// started a session does not: scoring it as zero would decide the gate on a broken command.
+			if _, serr := os.Stat(filepath.Join(shadowRoot, campID, "sessions", "sessions.jsonl")); serr != nil {
+				return nil, fmt.Errorf("shadow campaign run started no agent session for %s/%s (exit %d): %w (%s)",
+					label, tk.ID, runRes.ExitCode, errors.Join(runErr, serr), strings.TrimSpace(string(runRes.Stderr)))
+			}
 			reportPath := filepath.Join(shadowBase, "report.json")
 			if len(bytes.TrimSpace(runRes.Stdout)) > 0 {
 				_ = os.WriteFile(reportPath, runRes.Stdout, 0o644)

@@ -244,11 +244,8 @@ var minedSourcePatterns = []sourceAntiPatternSpec{
 }
 
 func isNonCUDATargetArch(arch string) bool {
-	a := strings.ToLower(strings.TrimSpace(arch))
-	if a == "" || strings.HasPrefix(a, "sm_") || strings.Contains(a, "cuda") || strings.Contains(a, "hopper") || strings.Contains(a, "ampere") {
-		return false
-	}
-	return strings.HasPrefix(a, "gfx") || strings.Contains(a, "rocm") || strings.Contains(a, "c600") || strings.Contains(a, "maca") || strings.Contains(a, "metax")
+	backend := verify.InferBackendFromArch(arch)
+	return backend != "" && backend != "cuda"
 }
 
 // MineRuleCandidates deterministically turns repeated unescalated failure clusters and

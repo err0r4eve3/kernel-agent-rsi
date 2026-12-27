@@ -249,7 +249,7 @@ func safeID(id string) string {
 func episodeIndexText(ep Episode) string {
 	arch := ""
 	if ep.Metadata != nil {
-		arch = strings.TrimSpace(ep.Metadata["arch"])
+		arch = strings.TrimSpace(ep.Metadata[MetaArch])
 	}
 	return strings.Join([]string{ep.ID, ep.Family, ep.Verdict, arch, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
 }

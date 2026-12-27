@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // Card represents one read-only hardware constraint or Kernel Zoo reference card.
@@ -677,57 +679,6 @@ func cardMatchesBackend(c Card, backend string) bool {
 	return false
 }
 
-func normalizeArchToken(s string) string {
-	t := strings.ToLower(strings.TrimSpace(s))
-	t = strings.ReplaceAll(t, "sm_", "sm")
-	parts := strings.FieldsFunc(t, func(r rune) bool {
-		return r == '-' || r == '/' || r == '_' || unicode.IsSpace(r)
-	})
-	for _, p := range parts {
-		switch {
-		case strings.HasPrefix(p, "gfx") && len(p) >= 5:
-			return p
-		case strings.HasPrefix(p, "sm") && len(p) >= 4 && p[2] >= '0' && p[2] <= '9':
-			return p
-		case strings.HasPrefix(p, "mxc"), strings.HasPrefix(p, "xcore"),
-			strings.HasPrefix(p, "c500"), strings.HasPrefix(p, "c550"), strings.HasPrefix(p, "c600"):
-			return p
-		}
-	}
-	for _, p := range parts {
-		switch p {
-		case "rdna3", "rdna4", "cdna2", "cdna3", "maca", "metax", "rocm", "hip", "cuda", "nvidia", "musa":
-			return p
-		}
-	}
-	return t
-}
-
-func isMacaArchToken(tok string) bool {
-	return tok == "maca" || tok == "metax" ||
-		strings.HasPrefix(tok, "c500") || strings.HasPrefix(tok, "c550") || strings.HasPrefix(tok, "c600") ||
-		strings.HasPrefix(tok, "mxc") || strings.HasPrefix(tok, "xcore")
-}
-
-func archFamilyContains(family, cardArch string) bool {
-	nf := normalizeArchToken(family)
-	ca := normalizeArchToken(cardArch)
-	switch {
-	case nf == "rocm" || nf == "hip" || nf == "amd":
-		return strings.HasPrefix(ca, "gfx") || ca == "rocm" || ca == "rdna3" || ca == "rdna4" || ca == "cdna2" || ca == "cdna3"
-	case nf == "rdna3":
-		return strings.HasPrefix(ca, "gfx11") || ca == "rdna3"
-	case nf == "cdna3":
-		return strings.HasPrefix(ca, "gfx94") || ca == "cdna3"
-	case nf == "cuda" || nf == "nvidia":
-		return strings.HasPrefix(ca, "sm") && len(ca) >= 4 && ca[2] >= '0' && ca[2] <= '9'
-	case isMacaArchToken(nf):
-		return isMacaArchToken(ca)
-	default:
-		return false
-	}
-}
-
 func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 	want := strings.ToLower(strings.TrimSpace(reqArch))
 	if want == "" {
@@ -737,15 +688,14 @@ func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 		// Hardware-neutral cards remain eligible unless excluded by backend.
 		return true, false
 	}
-	normWant := normalizeArchToken(want)
+	wantIsMaca := verify.InferBackendFromArch(want) == "maca"
 	familyMatched := false
 	for _, a := range c.Arch {
-		al := strings.ToLower(strings.TrimSpace(a))
-		normCard := normalizeArchToken(al)
-		if al == want || normCard == normWant {
+		if verify.SameArch(a, want) {
 			return true, true
 		}
-		if archFamilyContains(normWant, normCard) || archFamilyContains(normCard, normWant) {
+		// MetaX cards apply across the XCORE generations; the exact match above ranks the right chip first.
+		if verify.ArchFamilyCovers(want, a) || verify.ArchFamilyCovers(a, want) || wantIsMaca && verify.InferBackendFromArch(a) == "maca" {
 			familyMatched = true
 		}
 	}
@@ -754,27 +704,6 @@ func cardMatchesArch(c Card, reqArch string) (allowed bool, exactMatch bool) {
 	}
 	// Never cross-fallback across explicit architecture boundaries.
 	return false, false
-}
-
-// InferWaveMode derives the hardware SIMT wave/warp width tag ("wave32" or "wave64") from an arch token
-// when not explicitly provided, enforcing KernelClaw-style wave-width isolation across cards.
-func InferWaveMode(arch string) string {
-	a := normalizeArchToken(arch)
-	switch {
-	case a == "":
-		return ""
-	case strings.HasPrefix(a, "gfx11"), strings.HasPrefix(a, "gfx12"), strings.Contains(a, "rdna"),
-		strings.HasPrefix(a, "sm"), strings.Contains(a, "cuda"), strings.Contains(a, "nvidia"),
-		strings.Contains(a, "musa"):
-		return "wave32"
-	case strings.HasPrefix(a, "gfx9"), strings.Contains(a, "cdna"), strings.Contains(a, "maca"),
-		strings.Contains(a, "c500"), strings.Contains(a, "c550"), strings.Contains(a, "c600"),
-		strings.Contains(a, "xcore"), strings.Contains(a, "metax"), strings.Contains(a, "hcu"),
-		strings.Contains(a, "hygon"):
-		return "wave64"
-	default:
-		return ""
-	}
 }
 
 func cardMatchesWaveMode(c Card, reqWave string) bool {
@@ -915,7 +844,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 
 	effWave := opts.RequireWaveMode
 	if strings.TrimSpace(effWave) == "" && strings.TrimSpace(opts.RequireArch) != "" {
-		effWave = InferWaveMode(opts.RequireArch)
+		effWave = verify.WaveModeTag(opts.RequireArch)
 	}
 
 	var hits []SearchHit

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -664,32 +663,6 @@ type ArchSpec struct {
 	PeakGFLOPS                    *float64 `json:"peak_gflops,omitempty"`
 	CopyBandwidthGBPS             *float64 `json:"copy_bandwidth_gbps,omitempty"`
 	LaunchFloorUs                 *float64 `json:"launch_floor_us,omitempty"`
-}
-
-func hasCUDAArchToken(low string) bool {
-	for _, tok := range strings.FieldsFunc(low, func(r rune) bool { return r == '-' || r == '_' || r == '/' }) {
-		if len(tok) >= 3 && strings.HasPrefix(tok, "sm") && tok[2] >= '0' && tok[2] <= '9' {
-			return true
-		}
-	}
-	return false
-}
-
-// InferBackendFromArch maps a hardware arch tag (e.g. "sm_89", "nvidia-l4-sm89", "gfx1100", "maca-c600") to a canonical backend name.
-func InferBackendFromArch(archName string) string {
-	low := strings.ToLower(strings.TrimSpace(archName))
-	switch {
-	case low == "":
-		return ""
-	case strings.HasPrefix(low, "sm_") || strings.Contains(low, "-sm_") || strings.HasPrefix(low, "cuda") || strings.HasPrefix(low, "nvidia") || hasCUDAArchToken(low):
-		return "cuda"
-	case strings.HasPrefix(low, "gfx") || strings.Contains(low, "-gfx") || strings.HasPrefix(low, "rocm") || strings.HasPrefix(low, "hip"):
-		return "rocm"
-	case strings.HasPrefix(low, "maca") || strings.Contains(low, "c600") || strings.Contains(low, "c500") || strings.Contains(low, "metax") || strings.Contains(low, "xcore"):
-		return "maca"
-	default:
-		return ""
-	}
 }
 
 // PolicyWithArch returns a shallow copy of pol enriched with TargetBackend and TargetWarpSize from arch when unset.

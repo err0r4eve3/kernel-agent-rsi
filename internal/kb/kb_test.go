@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 	"os"
 	"path/filepath"
 	"testing"
@@ -132,8 +133,8 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 
 	// Bidirectional xcore* <-> maca recall across new C600 DeepSeek Flash cards + wave64 isolation.
 	for _, macaArch := range []string{"xcore1000", "xcore1500", "xcore1600", "c600", "c600-a", "metax-maca-xcore1500", "maca"} {
-		if got := InferWaveMode(macaArch); got != "wave64" {
-			t.Fatalf("InferWaveMode(%q) = %q, want wave64", macaArch, got)
+		if got := verify.WaveModeTag(macaArch); got != "wave64" {
+			t.Fatalf("verify.WaveModeTag(%q) = %q, want wave64", macaArch, got)
 		}
 		hits := st.SearchWithOptions("mla 656B dsa 64lane softfp8 triple bf16 singlewave gdn mtp", SearchOptions{
 			Limit:         12,
@@ -553,11 +554,11 @@ func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T)
 
 	// 1b. Composite hardware profile IDs ("rx7900xtx-gfx1100", "nvidia-a100-sm80", "mi300x-gfx942")
 	//     must infer wave width AND retain exact chip cards (e.g. gfx1100 WMMA / RDNA3 tuning).
-	if got := InferWaveMode("rx7900xtx-gfx1100"); got != "wave32" {
-		t.Fatalf("InferWaveMode(rx7900xtx-gfx1100) = %q, want wave32", got)
+	if got := verify.WaveModeTag("rx7900xtx-gfx1100"); got != "wave32" {
+		t.Fatalf("verify.WaveModeTag(rx7900xtx-gfx1100) = %q, want wave32", got)
 	}
-	if got := InferWaveMode("mi300x-gfx942"); got != "wave64" {
-		t.Fatalf("InferWaveMode(mi300x-gfx942) = %q, want wave64", got)
+	if got := verify.WaveModeTag("mi300x-gfx942"); got != "wave64" {
+		t.Fatalf("verify.WaveModeTag(mi300x-gfx942) = %q, want wave64", got)
 	}
 	gfxHits := st.SearchWithOptions("WMMA VGPR matrix_instr_nonkdim wave32", SearchOptions{
 		Limit:       5,

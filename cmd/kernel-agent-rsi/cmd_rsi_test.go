@@ -113,7 +113,7 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 		t.Fatalf("rsi ingest: %v", err)
 	}
 	cardsDet := filepath.Join(tmp, "cards-det")
-	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--wave-mode", "wave32", "--deterministic-only", "--out-dir", cardsDet}); err != nil {
+	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--deterministic-only", "--out-dir", cardsDet}); err != nil {
 		t.Fatalf("rsi distill deterministic: %v", err)
 	}
 
@@ -153,7 +153,7 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	}))
 	defer srv.Close()
 	cardsLLM := filepath.Join(tmp, "cards-llm")
-	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--wave-mode", "wave32", "--base-url", srv.URL, "--model", "mock-weak", "--allow-no-api-key", "--out-dir", cardsLLM}); err != nil {
+	if err := dispatch([]string{"rsi", "distill", "--db", dbPath, "--campaign", "cli-ledger", "--vendor", "amd", "--arch", "gfx1100", "--base-url", srv.URL, "--model", "mock-weak", "--allow-no-api-key", "--out-dir", cardsLLM}); err != nil {
 		t.Fatalf("rsi distill gateway: %v", err)
 	}
 	if !gotGuided {

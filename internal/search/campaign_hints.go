@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // RelatedEpisode points a failed submission to a verified or informative historical L2 episode on compatible hardware.
@@ -75,10 +76,10 @@ func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, lim
 	}
 	var hits []scored
 	for idx, ep := range effective {
-		if ep.ID == excludeID || ep.Metadata["submission_id"] == excludeID {
+		if ep.ID == excludeID || excludeID != "" && ep.Metadata[memory.MetaSubmissionID] == excludeID {
 			continue
 		}
-		if epArch := strings.TrimSpace(ep.Metadata["arch"]); arch != "" && epArch != "" && !strings.EqualFold(epArch, arch) {
+		if epArch := strings.TrimSpace(ep.Metadata[memory.MetaArch]); arch != "" && epArch != "" && !verify.SameArch(epArch, arch) {
 			continue
 		}
 		verdict := strings.ToUpper(strings.TrimSpace(ep.Verdict))

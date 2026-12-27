@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // StagedNote represents one candidate L1 note update emitted into staging/ by dream.
@@ -321,8 +322,8 @@ func episodeGroupKey(ep memory.Episode) dreamGroupKey {
 		fam = "general"
 	}
 	arch := ""
-	if ep.Metadata != nil {
-		arch = strings.ToLower(oneLineField(ep.Metadata["arch"]))
+	if a := oneLineField(ep.Metadata[memory.MetaArch]); a != "" {
+		arch = verify.CanonicalArchTag(a)
 	}
 	return dreamGroupKey{arch: arch, fam: fam}
 }

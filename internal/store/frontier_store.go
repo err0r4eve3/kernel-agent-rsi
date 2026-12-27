@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // SlowFastPair stores one verified (slow -> fast) kernel slice contrast
@@ -17,7 +20,8 @@ import (
 type SlowFastPair struct {
 	ID                int64
 	CampaignID        string
-	BottleneckTag     string
+	BottleneckTag     string // resource that limits the kernel, from memory.InferBottleneckTag
+	Family            string // mechanism family of the change; a query by bottleneck also matches it
 	ArchTag           string
 	BeforeSlice       string
 	AfterSlice        string
@@ -164,6 +168,9 @@ func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error
 	if p.MonotoneChecked {
 		monotone = p.MonotoneAllShapes
 	}
+	if p.WaveWidth == 0 {
+		p.WaveWidth = verify.ClassifyArch(p.ArchTag).WaveWidth
+	}
 	active := true
 	if p.ConsecutiveFails >= 3 {
 		active = false
@@ -172,12 +179,12 @@ func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 			INSERT INTO slow_fast_pairs (
-				campaign_id, bottleneck_tag, arch_tag, before_slice, after_slice,
+				campaign_id, bottleneck_tag, family, arch_tag, before_slice, after_slice,
 				diff_hunk, sol_delta, speedup_pct, verified,
 				wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
 				q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.CampaignID, p.BottleneckTag, p.ArchTag, p.BeforeSlice, p.AfterSlice,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.CampaignID, p.BottleneckTag, p.Family, p.ArchTag, p.BeforeSlice, p.AfterSlice,
 			p.DiffHunk, p.SOLDelta, p.SpeedupPct, boolToInt(p.Verified),
 			p.WaveWidth, p.LibEffPct, p.RooflineRho, boolToInt(monotone),
 			q1, q2, p.ConsecutiveFails, boolToInt(active), p.CreatedAt,
@@ -238,7 +245,9 @@ func (d *DB) QuerySlowFastPairs(ctx context.Context, campaignID, bottleneckTag, 
 }
 
 // QuerySlowFastPairsRanked retrieves active slow-fast pairs with optional strict
-// arch/wave-width veto and Q1 (feasibility) vs Q2 (latency gain) ranking.
+// arch/wave-width veto and Q1 (feasibility) vs Q2 (latency gain) ranking. Hardware is compared by
+// verify.SameArch, because ledgers hold several names of one chip, and a row without a wave width takes
+// the one of its chip.
 func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) ([]SlowFastPair, error) {
 	limit := qReq.Limit
 	if limit <= 0 {
@@ -250,36 +259,27 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 		conds = append(conds, "campaign_id = ?")
 		args = append(args, qReq.CampaignID)
 	}
+	cols, err := tableColumns(ctx, d.sql, "slow_fast_pairs")
+	if err != nil {
+		return nil, err
+	}
+	familyCol := "family"
+	if !cols["family"] { // a ledger older than schema 14 that is open read-only
+		familyCol = "''"
+	}
 	if qReq.BottleneckTag != "" {
-		conds = append(conds, "bottleneck_tag = ?")
-		args = append(args, qReq.BottleneckTag)
-	}
-	if qReq.ArchTag != "" {
-		if qReq.StrictHardwareVeto {
-			conds = append(conds, "arch_tag = ?")
-		} else {
-			conds = append(conds, "(arch_tag = ? OR arch_tag = '')")
-		}
-		args = append(args, qReq.ArchTag)
-	}
-	if qReq.WaveWidth > 0 {
-		if qReq.StrictHardwareVeto {
-			conds = append(conds, "wave_width = ?")
-		} else {
-			conds = append(conds, "(wave_width = ? OR wave_width = 0)")
-		}
-		args = append(args, qReq.WaveWidth)
+		conds = append(conds, "(bottleneck_tag = ? OR "+familyCol+" = ?)")
+		args = append(args, qReq.BottleneckTag, qReq.BottleneckTag)
 	}
 	orderBy := "verified DESC, q2_latency_gain DESC, sol_delta DESC, speedup_pct DESC, id DESC"
 	if strings.EqualFold(strings.TrimSpace(qReq.Mode), "q1") {
 		orderBy = "verified DESC, q1_feasibility DESC, id DESC"
 	}
-	q := `SELECT id, campaign_id, bottleneck_tag, arch_tag, before_slice, after_slice,
+	q := `SELECT id, campaign_id, bottleneck_tag, ` + familyCol + `, arch_tag, before_slice, after_slice,
 	             diff_hunk, sol_delta, speedup_pct, verified,
 	             wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
 	             q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
-	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy + ` LIMIT ?`
-	args = append(args, limit)
+	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy
 
 	rows, err := d.sql.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -287,16 +287,22 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 	}
 	defer rows.Close()
 	var out []SlowFastPair
-	for rows.Next() {
+	for len(out) < limit && rows.Next() {
 		var p SlowFastPair
 		var ver, mono, act int
 		if err := rows.Scan(
-			&p.ID, &p.CampaignID, &p.BottleneckTag, &p.ArchTag, &p.BeforeSlice, &p.AfterSlice,
+			&p.ID, &p.CampaignID, &p.BottleneckTag, &p.Family, &p.ArchTag, &p.BeforeSlice, &p.AfterSlice,
 			&p.DiffHunk, &p.SOLDelta, &p.SpeedupPct, &ver,
 			&p.WaveWidth, &p.LibEffPct, &p.RooflineRho, &mono,
 			&p.Q1Feasibility, &p.Q2LatencyGain, &p.ConsecutiveFails, &act, &p.CreatedAt,
 		); err != nil {
 			return nil, err
+		}
+		if p.WaveWidth == 0 {
+			p.WaveWidth = verify.ClassifyArch(p.ArchTag).WaveWidth
+		}
+		if !hardwareMatches(p, qReq) {
+			continue
 		}
 		p.Verified = ver != 0
 		p.MonotoneAllShapes = mono != 0
@@ -304,6 +310,15 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// hardwareMatches applies the arch and wave-width veto. Without the strict veto, a row that does not name
+// its hardware passes.
+func hardwareMatches(p SlowFastPair, q SlowFastQuery) bool {
+	if q.ArchTag != "" && !verify.SameArch(p.ArchTag, q.ArchTag) && (q.StrictHardwareVeto || p.ArchTag != "") {
+		return false
+	}
+	return q.WaveWidth <= 0 || p.WaveWidth == q.WaveWidth || p.WaveWidth == 0 && !q.StrictHardwareVeto
 }
 
 // RecordPairRetrievalOutcome updates Q1/Q2 Monte Carlo values for a retrieved pair
@@ -391,8 +406,8 @@ func (d *DB) QueryExperienceEdges(ctx context.Context, campaignID, bottleneckTag
 		args = append(args, campaignID)
 	}
 	if bottleneckTag != "" {
-		conds = append(conds, "bottleneck_tag = ?")
-		args = append(args, bottleneckTag)
+		conds = append(conds, "(bottleneck_tag = ? OR strategy = ?)") // the strategy is the mechanism family
+		args = append(args, bottleneckTag, bottleneckTag)
 	}
 	if outcome != "" {
 		conds = append(conds, "outcome = ?")
@@ -928,6 +943,45 @@ func extractExplicitArchMarkers(lowerContent string) []string {
 	return out
 }
 
+// boundaryNamesArch reports whether a boundary clause excludes the target chip under any of its names.
+func boundaryNamesArch(boundary, target string) bool {
+	if containsTokenWord(boundary, target) {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(boundary, func(r rune) bool { return r == ',' || r == ' ' || r == '|' || r == ';' }) {
+		if verify.SameArch(tok, target) || verify.ArchFamilyCovers(tok, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// archMentionsAllow decides whether text that names hardware applies to the target. The most specific
+// kind of name decides: a chip (or a name that is not known), else a family, else a wave width.
+func archMentionsAllow(mentioned []string, target string) bool {
+	var chip, chipHit, family, familyHit, waveHit bool
+	for _, m := range mentioned {
+		c := verify.ClassifyArch(m)
+		switch wave := strings.TrimPrefix(strings.TrimPrefix(m, "wave"), "warp"); {
+		case c.Chip == "" && c.Family != "":
+			family = true
+			familyHit = familyHit || verify.SameArch(m, target) || verify.ArchFamilyCovers(m, target)
+		case c.Chip == "" && wave != m:
+			waveHit = waveHit || wave == strconv.Itoa(verify.ClassifyArch(target).WaveWidth)
+		default:
+			chip = true
+			chipHit = chipHit || verify.SameArch(m, target)
+		}
+	}
+	if chip {
+		return chipHit
+	}
+	if family {
+		return familyHit
+	}
+	return waveHit
+}
+
 // BulletApplicabilityScore evaluates whether a playbook bullet matches a target campaign's
 // hardware architecture, operator/bottleneck, and real input workload tags, while enforcing
 // hard exclusions on mismatched architecture tags or triggered [boundary: ...] clauses.
@@ -943,7 +997,7 @@ func BulletApplicabilityScore(content, targetArch, targetBottleneck string, work
 				return 0, true
 			}
 		}
-		if tArch != "" && containsTokenWord(bnd, tArch) {
+		if tArch != "" && boundaryNamesArch(bnd, tArch) {
 			return 0, true
 		}
 		if tBot != "" && containsTokenWord(bnd, tBot) {
@@ -980,14 +1034,7 @@ func BulletApplicabilityScore(content, targetArch, targetBottleneck string, work
 			}
 		}
 		if len(mentioned) > 0 {
-			archHit := false
-			for _, m := range mentioned {
-				if m == tArch {
-					archHit = true
-					break
-				}
-			}
-			if !archHit {
+			if !archMentionsAllow(mentioned, tArch) {
 				return 0, true
 			}
 			score += 3

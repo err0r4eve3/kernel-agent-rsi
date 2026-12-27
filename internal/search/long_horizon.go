@@ -244,7 +244,7 @@ func (lh *longHorizonEngine) Observe(
 			}
 			_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
 				CampaignID:     lh.campaignID,
-				BottleneckTag:  cand.Family,
+				BottleneckTag:  memory.InferBottleneckTag(cand.Family, "", failClass),
 				Strategy:       cand.Family,
 				Outcome:        outcome,
 				FailClass:      failClass,
@@ -319,7 +319,8 @@ func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, pare
 	}
 	if _, admitted, _, err := lh.storeDB.AdmitSlowFastPair(ctx, store.SlowFastPair{
 		CampaignID:        lh.campaignID,
-		BottleneckTag:     cand.Family,
+		BottleneckTag:     memory.InferBottleneckTag(cand.Family, "", ""),
+		Family:            cand.Family,
 		ArchTag:           lh.archTag,
 		WaveWidth:         lh.waveWidth,
 		DiffHunk:          diffHunk,
@@ -335,7 +336,7 @@ func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, pare
 	}
 	_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
 		CampaignID:     lh.campaignID,
-		BottleneckTag:  cand.Family,
+		BottleneckTag:  memory.InferBottleneckTag(cand.Family, "", ""),
 		Strategy:       cand.Family,
 		Outcome:        "gain",
 		SOLDelta:       cand.SpeedupPct / 100.0,
@@ -363,8 +364,8 @@ func caseSpeedups(cand Candidate, baselineUs map[int]float64) map[int]float64 {
 		return nil
 	}
 	overall := 1.0
-	if cand.SpeedupPct < 100 {
-		overall = 100 / (100 - cand.SpeedupPct)
+	if ratio, ok := memory.SpeedupFromReductionPct(cand.SpeedupPct); ok {
+		overall = ratio
 	}
 	out := make(map[int]float64, len(cand.CaseLatenciesUs))
 	for cid, lat := range cand.CaseLatenciesUs {

@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ProfilerReadiness summarizes available profiling capabilities across the three tiers:
@@ -36,7 +38,7 @@ type ProfilerCandidate struct {
 // "gfx1100", "nvidia-smi", "mx-smi", "rocm-smi"). When platformHint does not identify a vendor,
 // all discovered supported candidates are returned in tier order.
 func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCandidate {
-	target := normalizeProfilerPlatform(platformHint)
+	target := verify.InferBackendFromArch(platformHint)
 	var all []ProfilerCandidate
 	add := func(tier, binPath string) {
 		backend, plat, ok := classifyProfilerBinary(filepath.Base(binPath), tier)
@@ -78,26 +80,6 @@ func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCan
 		}
 	}
 	return matched
-}
-
-func normalizeProfilerPlatform(hint string) string {
-	h := strings.ToLower(strings.TrimSpace(hint))
-	switch {
-	case h == "":
-		return ""
-	case strings.Contains(h, "maca") || strings.Contains(h, "metax") || strings.Contains(h, "xcore") ||
-		strings.Contains(h, "c600") || strings.Contains(h, "c500") || strings.Contains(h, "mx-smi"):
-		return "maca"
-	case strings.Contains(h, "rocm") || strings.Contains(h, "gfx") || strings.Contains(h, "hip") ||
-		strings.Contains(h, "amd") || strings.Contains(h, "rdna") || strings.Contains(h, "cdna"):
-		return "rocm"
-	case strings.Contains(h, "cuda") || strings.Contains(h, "nvidia") || strings.Contains(h, "sm_") ||
-		strings.Contains(h, "sm8") || strings.Contains(h, "sm9") || strings.Contains(h, "sm10") ||
-		strings.Contains(h, "ptx"):
-		return "cuda"
-	default:
-		return ""
-	}
 }
 
 func classifyProfilerBinary(base, tier string) (backend, platform string, ok bool) {

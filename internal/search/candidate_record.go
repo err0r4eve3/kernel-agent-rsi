@@ -16,8 +16,8 @@ import (
 func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	valid := c.improvedParent
 	speedupRatio := 1.0
-	if valid && c.gainPct < 100.0 {
-		speedupRatio = 100.0 / (100.0 - c.gainPct)
+	if ratio, ok := memory.SpeedupFromReductionPct(c.gainPct); valid && ok {
+		speedupRatio = ratio
 	}
 
 	c.featX = c.prop.FeatureX

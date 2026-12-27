@@ -73,7 +73,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		cfg.CampaignID = "default"
 	}
 	if cfg.OracleVersion == "" {
-		cfg.OracleVersion = "oracle-v2"
+		cfg.OracleVersion = memory.CurrentOracleVersion
 	}
 	if cfg.OutDir == "" {
 		cfg.OutDir = filepath.Join(cfg.StateDir, "flywheel", cfg.RunID)

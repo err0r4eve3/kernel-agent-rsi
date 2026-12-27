@@ -787,7 +787,7 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 	if err != nil {
 		return RegradeRebuildReport{}, err
 	}
-	oracleVer := firstNonEmpty(cfg.OracleVersion, artVer, "oracle-v2")
+	oracleVer := firstNonEmpty(cfg.OracleVersion, artVer, memory.CurrentOracleVersion)
 
 	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
 	if err != nil {

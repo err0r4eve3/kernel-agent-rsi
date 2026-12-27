@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -763,7 +764,7 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 	if _, err := datarsi.IngestCampaignLedger(settleCtx, o.DB, o.Dir, datarsi.IngestOptions{
 		CampaignID:    o.ID,
 		ArchTag:       arch,
-		OracleVersion: "oracle-v2",
+		OracleVersion: memory.CurrentOracleVersion,
 	}); err != nil {
 		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:ingest_ledger_failed", err)
 	}

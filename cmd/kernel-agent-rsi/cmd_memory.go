@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -37,6 +38,7 @@ type memoryOptions struct {
 	rewardSchedule string
 	noteWriter     string
 	importMode     bool
+	rebuild        bool
 }
 
 func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
@@ -57,12 +59,27 @@ func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
 	fs.StringVar(&o.file, "file", "", "content/bundle/output file path")
 	fs.StringVar(&o.query, "query", "", "recall query")
 	fs.IntVar(&o.limit, "limit", 5, "recall limit")
-	fs.StringVar(&o.oracleVer, "oracle-version", "oracle-v2", "regrade/RLVR oracle version")
+	fs.StringVar(&o.oracleVer, "oracle-version", memory.CurrentOracleVersion, "regrade/RLVR oracle version")
 	fs.Float64Var(&o.floorPct, "floor-pct", 0.5, "regrade floor_pct")
 	fs.BoolVar(&o.strict, "strict-sources", false, "require sources frontmatter")
 	fs.StringVar(&o.rewardSchedule, "reward-schedule", "", "RLVR reward schedule: milestone (default) or linear")
 	fs.StringVar(&o.noteWriter, "note-writer", "any", "note authoring policy for set-policy: any|dream")
 	fs.BoolVar(&o.importMode, "import", false, "import bundle from --file instead of exporting")
+	fs.BoolVar(&o.rebuild, "rebuild", false, "verify: also rebuild the search index and index.md (default: read-only)")
+}
+
+// memoryFlags lists the flags that each memory subcommand reads.
+var memoryFlags = map[string]string{
+	"append":        "root id family verdict summary file",
+	"verify":        "root rebuild",
+	"note":          "root slug file strict-sources",
+	"recall":        "root query limit",
+	"diff":          "root id id-b",
+	"regrade":       "root oracle-version floor-pct",
+	"export-rlvr":   "root file oracle-version reward-schedule",
+	"rewind-import": "db campaign bottleneck arch before after speedup-pct",
+	"set-policy":    "root note-writer",
+	"bundle":        "root db campaign arch file import",
 }
 
 func cmdMemory(args []string) error {
@@ -70,10 +87,20 @@ func cmdMemory(args []string) error {
 		return fmt.Errorf("usage: memory <append|verify|note|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle> [flags]")
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
+	all := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
 	o := &memoryOptions{}
-	defineMemoryFlags(fs, o)
+	defineMemoryFlags(all, o)
+	fs, err := flagsFor(all, sub, memoryFlags)
+	if err != nil {
+		return err
+	}
 	_ = fs.Parse(args[1:])
+	if sub == "export-rlvr" && !flagWasSet(fs, "oracle-version") {
+		// Without a regrade the episodes keep the verdict they were recorded with.
+		if _, err := os.Stat(filepath.Join(o.root, "regrades", memory.SafeID(o.oracleVer)+".json")); os.IsNotExist(err) {
+			o.oracleVer = ""
+		}
+	}
 
 	if sub == "rewind-import" {
 		return memoryRewindImport(o)
@@ -166,19 +193,19 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions) error {
 		if err != nil {
 			return err
 		}
-		if err := st.Reindex(); err != nil {
-			return err
+		out := map[string]any{"verify": rep, "backend": st.SearchBackend()}
+		if o.rebuild {
+			if err := st.Reindex(); err != nil {
+				return err
+			}
+			_, l0Rep, err := st.RebuildL0Index(40)
+			out["l0_lint"] = l0Rep
+			if err != nil {
+				_ = printJSON(out)
+				return err
+			}
 		}
-		_, l0Rep, err := st.RebuildL0Index(40)
-		if err != nil {
-			_ = printJSON(l0Rep)
-			return err
-		}
-		if err := printJSON(map[string]any{
-			"verify":  rep,
-			"backend": st.SearchBackend(),
-			"l0_lint": l0Rep,
-		}); err != nil {
+		if err := printJSON(out); err != nil {
 			return err
 		}
 		if !rep.Passed {

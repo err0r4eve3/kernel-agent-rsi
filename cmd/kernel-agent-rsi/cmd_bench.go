@@ -52,14 +52,29 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.StringVar(&o.query, "query", "", "optional substring filter for swe-kernel-import")
 }
 
+// benchFlags lists the flags that each bench subcommand reads.
+var benchFlags = map[string]string{
+	"amdahl":            "file total-budget top-k",
+	"roofline":          "file arch-spec measured-us flops bytes peak-gflops bandwidth-gbps launch-us",
+	"router":            "file budget emit-header",
+	"flashinfer-import": "file",
+	"swe-kernel-import": "file out-dir arch query",
+	"calibrate-proxy":   "file",
+	"schedule-plan":     "file bandwidth-gbps",
+}
+
 func cmdBench(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: bench <amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
+	all := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
 	o := &benchOptions{}
-	defineBenchFlags(fs, o)
+	defineBenchFlags(all, o)
+	fs, err := flagsFor(all, sub, benchFlags)
+	if err != nil {
+		return err
+	}
 	_ = fs.Parse(args[1:])
 
 	c, err := verify.NewClient("")
@@ -127,7 +142,10 @@ func benchRoofline(c *verify.Client, o *benchOptions) error {
 		if strings.HasPrefix(trimmed, "[") {
 			var probe []map[string]any
 			if jerr := json.Unmarshal([]byte(trimmed), &probe); jerr == nil && len(probe) > 0 {
-				if _, isRegime := probe[0]["baseline_us"]; isRegime {
+				_, hasStep := probe[0]["step_ms"]
+				_, hasRows := probe[0]["roofline_rows"]
+				_, hasBlocks := probe[0]["profile_blocks"]
+				if hasStep || hasRows || hasBlocks {
 					var regimes []campaign.RegimeInput
 					if err := json.Unmarshal([]byte(trimmed), &regimes); err != nil {
 						return err
@@ -142,7 +160,10 @@ func benchRoofline(c *verify.Client, o *benchOptions) error {
 		}
 		return benchAttentionRoofline(c, o)
 	}
-	if o.flops > 0 && o.peakGflops > 0 {
+	if (o.flops > 0) != (o.peakGflops > 0) {
+		return fmt.Errorf("--flops and --peak-gflops go together: give both for a roofline, or neither for the byte floor")
+	}
+	if o.flops > 0 {
 		res, err := c.Roofline(o.measuredUs, o.flops, o.bytesVal, o.peakGflops, o.bwGbps, o.launchUs)
 		if err != nil {
 			return err

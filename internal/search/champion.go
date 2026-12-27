@@ -200,6 +200,12 @@ func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, 
 	if rep.Aggregate != nil {
 		summary += fmt.Sprintf(" latency=%+.1f%%", -rep.Aggregate.GainPct)
 	}
+	meta := map[string]string{memory.SupersedesKey: orig.ID}
+	for _, k := range []string{memory.MetaArch, memory.MetaSubmissionID, memory.MetaBottleneck} {
+		if v := orig.Metadata[k]; v != "" {
+			meta[k] = v
+		}
+	}
 	_, _ = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
 		ID:            orig.ID + "-retest",
 		Kind:          orig.Kind,
@@ -213,7 +219,7 @@ func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, 
 		CandidateSrc:  string(src),
 		Trace:         rep.DiagnosticTrace,
 		PairedJSON:    paired,
-		Metadata:      map[string]string{memory.SupersedesKey: orig.ID},
+		Metadata:      meta,
 	})
 }
 

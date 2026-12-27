@@ -670,7 +670,7 @@ func TestDreamArchIsolationAndGateBlocksCrossArchBleed(t *testing.T) {
 	}
 	if len(goodDream.StagedNotes) != 2 ||
 		goodDream.StagedNotes[0] != "family-gfx1100-tiling_smem.md" ||
-		goodDream.StagedNotes[1] != "family-sm90-tiling_smem.md" {
+		goodDream.StagedNotes[1] != "family-sm_90-tiling_smem.md" {
 		t.Fatalf("expected arch-sharded staged notes, got %v", goodDream.StagedNotes)
 	}
 	goodRec, err := RunGate(st, GateConfig{

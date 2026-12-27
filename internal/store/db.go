@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 13
+const SchemaVersion = 14
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -101,6 +101,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV12(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v12: %w", err)
+	}
+	if err := migrateToV14(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v14: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -291,6 +295,28 @@ func migrateToV9(sqlDB *sql.DB) error {
 				return fmt.Errorf("add column %s: %w", c, err)
 			}
 		}
+	}
+	return nil
+}
+
+// migrateToV14 adds the mechanism family to slow_fast_pairs. Older rows take it from the trajectory that
+// holds the same edit; rows without one keep an empty family and are still found by their bottleneck tag.
+func migrateToV14(sqlDB *sql.DB) error {
+	cols, err := tableColumns(context.Background(), sqlDB, "slow_fast_pairs")
+	if err != nil || len(cols) == 0 || cols["family"] {
+		return err
+	}
+	if _, err := sqlDB.Exec(`ALTER TABLE slow_fast_pairs ADD COLUMN family TEXT NOT NULL DEFAULT '';`); err != nil {
+		return fmt.Errorf("add column family: %w", err)
+	}
+	if _, err := sqlDB.Exec(`
+		UPDATE slow_fast_pairs SET family = COALESCE((
+			SELECT t.family FROM datarsi_trajectories t
+			WHERE t.campaign_id = slow_fast_pairs.campaign_id AND t.diff_hunk = slow_fast_pairs.diff_hunk
+			  AND t.after_slice = slow_fast_pairs.after_slice AND t.family <> ''
+			LIMIT 1), '')
+		WHERE diff_hunk <> '' OR after_slice <> '';`); err != nil {
+		return fmt.Errorf("fill family: %w", err)
 	}
 	return nil
 }

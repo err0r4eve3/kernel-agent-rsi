@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -98,10 +99,7 @@ func BuildEvidencePacket(t Trajectory, hw HardwareContext, adoptedIDs []string, 
 	if hw.Arch == "" {
 		hw.Arch = firstNonEmpty(t.ArchTag, "unknown")
 	}
-	speedupRatio := 1.0 + t.SpeedupPct/100.0
-	if speedupRatio < 0 {
-		speedupRatio = 0
-	}
+	speedupRatio, _ := memory.SpeedupFromReductionPct(t.SpeedupPct)
 	measured := map[string]float64{
 		"speedup_median": round4(speedupRatio),
 		"speedup_pct":    round4(t.SpeedupPct),

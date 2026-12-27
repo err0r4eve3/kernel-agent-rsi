@@ -28,6 +28,11 @@ func isDeterministicProfilerHardFailure(errMsg string) bool {
 		"exit status 127",
 		"no such file",
 		"error 26",
+		"error 38",
+		"sigabrt",
+		"counter group",
+		"invalid counter",
+		"hw counter",
 		"rpc connect",
 		"connection refused",
 		"context deadline exceeded",
@@ -349,12 +354,54 @@ func composeCascadeResult(tier, backend, vendorSum, adapterTxt, irSum string, fa
 	if len(fallbacks) > 0 && tier != "hardware_pmu" {
 		sections = append(sections, "degraded_from: "+fallbacks[0])
 	}
+	summary := PrependBottleneckRatioPrescription(strings.Join(sections, "\n"), backend)
 	return CascadeResult{
 		TierUsed:    tier,
 		BackendUsed: backend,
-		Summary:     strings.Join(sections, "\n"),
+		Summary:     summary,
 		Fallbacks:   fallbacks,
 	}
+}
+
+var (
+	reRatioCompute = regexp.MustCompile(`(?i)\b(?:compute_pct|compute_issue_pct|compute)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
+	reRatioMemory  = regexp.MustCompile(`(?i)\b(?:memory_pct|gmem_wait|gvm_wait_pct|dram_pct)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
+	reRatioSpill   = regexp.MustCompile(`(?i)\bspill(?:_bytes|_op_count)?\s*[:=]\s*([1-9][0-9]*)`)
+)
+
+// PrependBottleneckRatioPrescription folds raw profiler percentages/spills into a single
+// actionable top-line prescription modelled after KernelForge's wait/MFMA triage table.
+func PrependBottleneckRatioPrescription(summary, archHint string) string {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" || strings.HasPrefix(trimmed, "[prescription:") {
+		return trimmed
+	}
+	low := strings.ToLower(trimmed)
+	if reRatioSpill.MatchString(trimmed) || strings.Contains(low, "register_spill") || strings.Contains(low, "stack spill") {
+		return "[prescription: SPILL_CLIFF] eliminate register/local spills (unroll double-buffers, cut tile/regs) before tuning memory\n" + trimmed
+	}
+	if strings.Contains(low, "c600_onchip_l2_wsm_bound") || strings.Contains(low, "bank_conflict") || strings.Contains(low, "shmem_wait") {
+		return "[prescription: ONCHIP_WSM_L2 ratio=5..10] pad WSM/LDS banks, widen gvmcnt wait distance, or use Direct Fragment Load\n" + trimmed
+	}
+	compMatch := reRatioCompute.FindStringSubmatch(trimmed)
+	memMatch := reRatioMemory.FindStringSubmatch(trimmed)
+	if len(compMatch) == 2 && len(memMatch) == 2 {
+		var comp, mem float64
+		_, errC := fmt.Sscanf(compMatch[1], "%f", &comp)
+		_, errM := fmt.Sscanf(memMatch[1], "%f", &mem)
+		if errC == nil && errM == nil && comp > 0 {
+			ratio := (mem / comp) * 10.0
+			switch {
+			case ratio < 5.0:
+				return fmt.Sprintf("[prescription: COMPUTE_BOUND ratio=%.1f<5] reduce MMA/VALU count, rebalance warp M/N tile aspect (%s)\n%s", ratio, nonEmptyStr(archHint, "target"), trimmed)
+			case ratio <= 10.0:
+				return fmt.Sprintf("[prescription: ONCHIP_WSM_L2 ratio=%.1f=5..10] inspect LDS/WSM bank conflicts, VMEM stalls, and gvmcnt distance\n%s", ratio, trimmed)
+			default:
+				return fmt.Sprintf("[prescription: MEMORY_BOUND ratio=%.1f>10] vectorize 128-bit loads, keep WSM<=32KiB for 2-CTA residency, align fast CTA axis to L2\n%s", ratio, trimmed)
+			}
+		}
+	}
+	return trimmed
 }
 
 // diagnoseLoweredIRDir inspects cacheDir for lowered compiler IR files (.dlink-asm, .maca.s, .amdgcn,

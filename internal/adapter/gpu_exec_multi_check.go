@@ -79,6 +79,8 @@ func (r *multiRun) prepareChecks() {
 	r.stageMap = map[int]string{}
 	r.sanitizerPassedMap = map[int]*bool{}
 	r.sanitizerErrMap = map[int]string{}
+	r.hotPathAllocs = nil
+	r.hotPathAllocsMap = map[int]*int{}
 	for _, cid := range r.cases {
 		r.correctMap[cid] = true
 		if r.checkCachedMap[cid] && len(r.spec.SanitizerCmd) > 0 {
@@ -147,6 +149,9 @@ func (r *multiRun) checkBatch() error {
 	kVars := cloneVars(r.baseVars)
 	kVars["cases"] = strings.Join(uParts, ",")
 	kOut, kErr, err := r.runStep(r.spec.CheckMultiCmd, kVars)
+	if n := parseCheckHotPathAllocs(kOut); n != nil {
+		r.hotPathAllocs = n
+	}
 	if r.fatal(err) {
 		return err
 	}
@@ -169,6 +174,9 @@ func (r *multiRun) checkEach() error {
 		kVars := r.caseVars(cid)
 		kVars["oracle_out"] = r.oraclePaths[cid]
 		kOut, kErr, err := r.runStep(r.spec.CheckCmd, kVars)
+		if n := parseCheckHotPathAllocs(kOut); n != nil {
+			r.hotPathAllocsMap[cid] = n
+		}
 		if r.fatal(err) {
 			return err
 		}

@@ -67,6 +67,7 @@ type benchOutput struct {
 	NRegs                  *int      `json:"n_regs,omitempty"`
 	NSpills                *int      `json:"n_spills,omitempty"`
 	SharedBytes            *int64    `json:"shared_bytes,omitempty"`
+	HotPathAllocs          *int      `json:"hot_path_allocs,omitempty"`
 	CornerChecksPassed     *bool     `json:"corner_checks_passed,omitempty"`
 	CornerError            string    `json:"corner_error,omitempty"`
 	HistoryCanaryPassed    *bool     `json:"history_canary_passed,omitempty"`
@@ -110,6 +111,9 @@ func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 		}
 		if bo.SharedBytes != nil {
 			res.SharedBytes = bo.SharedBytes
+		}
+		if bo.HotPathAllocs != nil {
+			res.HotPathAllocs = bo.HotPathAllocs
 		}
 		if bo.CornerChecksPassed != nil {
 			res.CornerChecksPassed = bo.CornerChecksPassed
@@ -240,6 +244,40 @@ func parseBenchOutput(raw []byte) (benchOutput, error) {
 		return benchOutput{}, fmt.Errorf("no timing samples parsed from bench stdout")
 	}
 	return benchOutput{SamplesUs: vals}, nil
+}
+
+// parseCheckHotPathAllocs extracts a non-null integer "hot_path_allocs" field from a check
+// subprocess's JSON stdout. Missing, non-JSON, or null fields return nil so missing telemetry
+// is never conflated with zero allocations.
+func parseCheckHotPathAllocs(stdout []byte) *int {
+	trimmed := strings.TrimSpace(string(stdout))
+	if trimmed == "" {
+		return nil
+	}
+	var payload struct {
+		HotPathAllocs *int `json:"hot_path_allocs"`
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		if err := json.Unmarshal([]byte(trimmed), &payload); err == nil && payload.HotPathAllocs != nil {
+			v := *payload.HotPathAllocs
+			return &v
+		}
+	}
+	// Some check harnesses print diagnostic lines before a final JSON line.
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(ln, "{") {
+			continue
+		}
+		payload.HotPathAllocs = nil
+		if err := json.Unmarshal([]byte(ln), &payload); err == nil && payload.HotPathAllocs != nil {
+			v := *payload.HotPathAllocs
+			return &v
+		}
+		break
+	}
+	return nil
 }
 
 func usesVar(tmpl []string, name string) bool {

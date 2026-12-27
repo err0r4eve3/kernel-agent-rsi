@@ -2,6 +2,7 @@ package funnel
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -87,6 +88,14 @@ func (s *screenRun) judge() (Aggregate, error) {
 		if err != nil {
 			return Aggregate{}, err
 		}
+	} else if !agg.HasBad && !agg.HasRegression && s.effectiveProcs < 8 {
+		if domCases := varianceDominantCheapCases(s.rows, vres.Verdicts); len(domCases) > 0 {
+			target := min(8, s.effectiveProcs+3)
+			vres, agg, err = s.topUpT2Cases(opts, vres, agg, domCases, target)
+			if err != nil {
+				return Aggregate{}, err
+			}
+		}
 	}
 	s.vres = vres
 	return agg, nil
@@ -149,7 +158,7 @@ func uncertainTopUpCases(allCases []int, verdicts []verify.VerdictResult) []int 
 // topUpT2 runs extra pairs up to max(PairedProcs, 8) (or +4 pairs up to 12 for confirmation
 // minority-noise salvage) selectively on undecided cases.
 func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate) (verify.VerdictResponse, Aggregate, error) {
-	cfg, rep := &s.cfg, &s.rep
+	cfg := &s.cfg
 	effectiveProcs := s.effectiveProcs
 	targetProcs := cfg.PairedProcs
 	if targetProcs < 8 {
@@ -162,6 +171,15 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 		return vres, agg, nil
 	}
 	subsetCases := uncertainTopUpCases(cfg.Cases, vres.Verdicts)
+	return s.topUpT2Cases(opts, vres, agg, subsetCases, targetProcs)
+}
+
+func (s *screenRun) topUpT2Cases(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate, subsetCases []int, targetProcs int) (verify.VerdictResponse, Aggregate, error) {
+	rep := &s.rep
+	effectiveProcs := s.effectiveProcs
+	if targetProcs <= effectiveProcs || len(subsetCases) == 0 {
+		return vres, agg, nil
+	}
 	extraProcs := targetProcs - effectiveProcs
 	extraSched := BalancedOrderOffset(extraProcs, len(s.schedule))
 	rep.PromotionStats.T2ProcsSaved = 0
@@ -181,7 +199,7 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 		topUpOpts.FWERComparisons += len(subsetCases)
 	}
 	s.usedOpts = topUpOpts
-	vres, err := cfg.Verifier.Verdict(s.rows, topUpOpts)
+	vres, err := s.cfg.Verifier.Verdict(s.rows, topUpOpts)
 	if err != nil {
 		return vres, agg, err
 	}
@@ -190,8 +208,83 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	}
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, topUpOpts.FloorPct)
 	rep.Verdicts = vres.Verdicts
-	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
+	agg = AggregateVerdictsWithMode(vres.Verdicts, s.cfg.CaseWeights, s.cfg.ObjectiveMode)
 	return vres, agg, nil
+}
+
+// varianceDominantCheapCases implements KernelForge's sigma-dominance detector:
+// when a short/cheap INCONCLUSIVE or NOISY case contributes >50% of total suite variance
+// while accounting for <min(25%, 1/N) of suite wall time, re-measure only that case.
+func varianceDominantCheapCases(rows []map[string]any, verdicts []verify.VerdictResult) []int {
+	if len(rows) < 2 || len(verdicts) == 0 {
+		return nil
+	}
+	uncertain := make(map[int]bool, len(verdicts))
+	for _, v := range verdicts {
+		if cid, ok := verdictCaseInt(v.Case); ok && (v.Verdict == "INCONCLUSIVE" || v.Verdict == "NOISY") {
+			uncertain[cid] = true
+		}
+	}
+	if len(uncertain) == 0 {
+		return nil
+	}
+	type stat struct {
+		cid      int
+		meanUs   float64
+		variance float64
+	}
+	var stats []stat
+	var totalMeanUs, totalVar float64
+	for _, row := range rows {
+		cid, ok := verdictCaseInt(row["case"])
+		if !ok {
+			continue
+		}
+		pairs, ok := row["pairs_us"].([][]float64)
+		if !ok || len(pairs) < 3 {
+			continue
+		}
+		var logRatios []float64
+		var sumUs float64
+		for _, p := range pairs {
+			if len(p) >= 2 && p[0] > 0 && p[1] > 0 {
+				sumUs += (p[0] + p[1]) * 0.5
+				logRatios = append(logRatios, math.Log(p[0]/p[1]))
+			}
+		}
+		if len(logRatios) < 3 {
+			continue
+		}
+		meanUs := sumUs / float64(len(logRatios))
+		var meanLR float64
+		for _, lr := range logRatios {
+			meanLR += lr
+		}
+		meanLR /= float64(len(logRatios))
+		var ss float64
+		for _, lr := range logRatios {
+			d := lr - meanLR
+			ss += d * d
+		}
+		variance := ss / float64(len(logRatios)-1)
+		stats = append(stats, stat{cid: cid, meanUs: meanUs, variance: variance})
+		totalMeanUs += meanUs
+		totalVar += variance
+	}
+	if len(stats) < 2 || totalMeanUs <= 0 || totalVar <= 0 {
+		return nil
+	}
+	wallCap := math.Min(0.25, 1.0/float64(len(stats)))
+	var out []int
+	for _, st := range stats {
+		if !uncertain[st.cid] {
+			continue
+		}
+		if st.variance/totalVar > 0.50 && st.meanUs/totalMeanUs < wallCap {
+			out = append(out, st.cid)
+		}
+	}
+	return out
 }
 
 // downgradeResidentEnvJitterToNoisy converts CHECK_MEASUREMENT verdicts caused purely by

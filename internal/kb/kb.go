@@ -1198,6 +1198,124 @@ func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
+// SelectLayeredEcosystemCards selects up to four orthogonal cards across hardware ceilings,
+// language/compiler lowering, operator-library/PR levers, and bottleneck methodology while
+// enforcing strict arch/wave isolation and ratchet exclusions.
+func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string, opts SearchOptions) []SearchHit {
+	if s == nil || len(s.Cards) == 0 {
+		return nil
+	}
+	backend := verify.InferBackendFromArch(arch)
+	ext := strings.ToLower(filepath.Ext(controlPath))
+	srcLow := strings.ToLower(sourceText)
+	nameLow := strings.ToLower(filepath.Base(controlPath))
+	if opts.RequireArch == "" {
+		opts.RequireArch = arch
+	}
+	if opts.RequireWaveMode == "" && arch != "" {
+		opts.RequireWaveMode = verify.WaveModeTag(arch)
+	}
+	excluded := func(id string) bool {
+		return opts.ExcludeCardIDs[id] || opts.ExcludeCardIDs["kb:"+id]
+	}
+	var out []SearchHit
+	seen := make(map[string]bool)
+	pickID := func(id string) bool {
+		if id == "" || seen[id] || excluded(id) {
+			return false
+		}
+		card, ok := s.Get(id)
+		if !ok || !cardMatchesStrictScope(card, opts) {
+			return false
+		}
+		seen[card.ID] = true
+		out = append(out, SearchHit{
+			ID: card.ID, Title: card.Title, Tags: card.Tags, Backend: card.Backend,
+			Arch: card.Arch, PortableScope: card.PortableScope, WaveMode: card.WaveMode,
+			CardType: card.CardType, Stage: card.Stage, CostVeto: card.CostVeto,
+			Boundary: card.Boundary, RequiresSignals: card.RequiresSignals,
+			BottleneckTags: card.BottleneckTags, Status: card.Status,
+			WhenNarrow: card.WhenNarrow, WhenBroad: card.WhenBroad,
+			Summary: card.Summary, FailureCategory: card.FailureCategory,
+			Helpful: card.Helpful, Harmful: card.Harmful, Path: card.Path,
+			Snippet: card.Summary,
+		})
+		return true
+	}
+
+	// Slot 1: Hardware single-source-of-truth cliff card.
+	if backend == "maca" {
+		pickID("karsi::maca.c600.xcore1500.subsystem-cliffs")
+	}
+	// Slot 2: Language / lowering card.
+	isNativeCpp := ext == ".cu" || ext == ".hip" || ext == ".maca" || ext == ".cpp" ||
+		strings.Contains(srcLow, "__global__") || strings.Contains(srcLow, "__builtin_mxc_")
+	isTileLang := strings.Contains(srcLow, "tilelang") || strings.Contains(srcLow, "@t.prim_func") || strings.Contains(nameLow, "tilelang")
+	switch {
+	case backend == "maca" && isNativeCpp:
+		if !pickID("karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap") {
+			pickID("karsi::maca.c600.tilelang-and-cpp-lowering")
+		}
+	case backend == "maca" && isTileLang:
+		pickID("karsi::maca.c600.tilelang-and-cpp-lowering")
+	case backend == "maca" && ext == ".py":
+		if !pickID("karsi::maca.c600.tilelang-and-cpp-lowering") {
+			pickID("karsi::generic.triton.high-leverage-structural-laws")
+		}
+	case ext == ".py":
+		pickID("karsi::generic.triton.high-leverage-structural-laws")
+	}
+	// Slot 3: Operator-library / PR levers card (prefer MoE Resident-A when source/name targets MoE).
+	if backend == "maca" {
+		if strings.Contains(nameLow, "moe") || strings.Contains(nameLow, "grouped") || strings.Contains(srcLow, "moe") {
+			if !pickID("karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit") {
+				pickID("karsi::maca.c600.mcflashinfer-and-pr-levers")
+			}
+		} else {
+			pickID("karsi::maca.c600.mcflashinfer-and-pr-levers")
+		}
+	}
+	// Slot 4: Method / operator-specific BM25 hit filling remaining slot up to 4.
+	query := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSuffix(nameLow, ext), "_", " "), "-", " ")
+	if strings.Contains(srcLow, "mla") || strings.Contains(query, "mla") {
+		query += " mla split kv"
+	} else if strings.Contains(srcLow, "moe") || strings.Contains(query, "moe") || strings.Contains(query, "grouped") {
+		query += " moe grouped gemm"
+	}
+	if strings.TrimSpace(query) == "" {
+		query = arch + " optimization"
+	}
+	sopts := opts
+	sopts.Limit = 4
+	for _, h := range s.SearchWithOptions(query, sopts) {
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		out = append(out, h)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func cardMatchesStrictScope(card Card, opts SearchOptions) bool {
+	if opts.RequireArch == "" {
+		return true
+	}
+	if len(card.Arch) == 0 {
+		return card.PortableScope == "generic" || card.Backend == "generic"
+	}
+	for _, a := range card.Arch {
+		al := strings.ToLower(strings.TrimSpace(a))
+		if al == "generic" || al == "any" || verify.SameArch(al, opts.RequireArch) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractRelevantSnippet(text string, qtoks []string, maxRunes int) string {
 	trimmed := strings.TrimSpace(text)
 	if len([]rune(trimmed)) <= maxRunes {

@@ -1,0 +1,64 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.tilelang-and-cpp-lowering",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_refine",
+  "requires_signals": [],
+  "bottleneck_tags": [
+    "REGISTER_OR_SRAM_SPILL",
+    "LOW_OCCUPANCY_UNDERUTILIZED",
+    "MEM_BANDWIDTH_BOUND"
+  ],
+  "cost_veto": "Stop editing DSL knobs when mxcc --dlink-asm emits identical code or persistent spills; do not index 2D register double-buffers with runtime ks&1.",
+  "status": "validated",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
+    "wave_mode": "wave64",
+    "dsl": [
+      "maca",
+      "tilelang",
+      "triton",
+      "cuda"
+    ],
+    "operators": [
+      "gemm",
+      "moe",
+      "grouped_gemm",
+      "attention",
+      "mla_paged_decode",
+      "mla_paged_prefill_causal"
+    ],
+    "dtypes": [
+      "fp8",
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "C600 Triton/TileLang campaigns plateauing below roofline, or native MACA C++ kernels hitting gvmcnt stalls, WSM round-trips, or compiler canonical no-op edits",
+    "when_broad": "Two-stage lowering workflow on MACA xcore1500 from TileLang/Triton DSL down to mxcc --dlink-asm audited MACA C++ pipelines"
+  },
+  "index_summary": "C600 two-stage lowering (TileLang/Triton -> MACA C++): audit mxcc --dlink-asm for canonical no-op and min_gvmcnt_wait_distance, unroll register double-buffers with compile-time 0/1 literals, bracket arrive_gvmcnt(N>0) with STOP_REORDERING(), and prefer 128-bit Direct Fragment Load where cross-lane sharing is unneeded.",
+  "payload": {
+    "failure_category": "dsl_compiler_ceiling_and_gvmcnt_spill",
+    "symptom_or_when_to_use": "High-level Triton or TileLang edits stagnate below memory/compute roofline, register spills persist across tile sweeps, or latency stays flat across schedule flag changes.",
+    "mechanism": "TileLang-MetaX exposes explicit Shared/Fragment/pipeline abstractions for rapid prototyping, while mxcc lowers MACA C++ with strict hazards: (1) runtime ks&1 indexing on LoadBuffer[2][N]/BMma[2][N] forces ~10x local memory spill; (2) partial __builtin_mxc_arrive_gvmcnt(N>0) without asm volatile(\"\") barriers allows compiler reordering or stale reads; (3) routing thread-private operands through WSM adds unnecessary ds/sync latency compared to 128-bit Direct Register-Fragment Load. Auditing final mxcc --dlink-asm text detects canonical no-op edits before wasting GPU timing.",
+    "procedure_or_alternative": "First prototype in TileLang-MetaX or Triton with explicit strides and <=32 KiB WSM. When stuck >=2 barren turns or hitting persistent spills, escalate to native MACA C++ (flags: -O3 --offload-arch=xcore1500 -mllvm -metaxgpu-disable-bsm-offset=0 -mllvm -metaxgpu-force-global-saddr=1 -Rpass-analysis=kernel-resource-usage -fgpu-rdc --dlink-asm). Unroll double-buffer stages using compile-time [0]/[1] literals, separate synchronous scalar loads from async gvmcnt queues, and use 1-arg __launch_bounds__(maxThreads).",
+    "memory_and_do_no_harm_contract": "Never mix synchronous scalar loads into async gvmcnt waits (KP30), preserve snop 0 MMA-VALU hazard barriers, and isolate TORCH_EXTENSIONS_DIR per source SHA-256 to prevent stale .so shadowing."
+  },
+  "provenance": {
+    "source_ref": "examples/_shared/karsi_native_cpp.py; kb/maca-xcore-occupancy-and-stalls.md"
+  }
+}

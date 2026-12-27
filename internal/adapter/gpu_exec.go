@@ -73,6 +73,9 @@ type cmdExec struct {
 	compileOK      *bool
 	compileStderr  string
 	ptxasRaw       string
+	nRegs          *int
+	nSpills        *int
+	sharedBytes    *int64
 	artifactReused bool
 }
 
@@ -210,7 +213,27 @@ func (e *cmdExec) buildEnv(allocOffsetBytes int) {
 		"spec_dir":     filepath.Dir(e.specPath),
 	}
 	expandedIsolate := expandArgs(e.spec.IsolateEnv, baseVars)
-	e.env = append([]string{
+	var defaultCaches []string
+	if e.workCache != "" {
+		hasEnv := func(key string) bool {
+			pref := key + "="
+			for _, kv := range expandedIsolate {
+				if strings.HasPrefix(kv, pref) {
+					return true
+				}
+			}
+			return false
+		}
+		// Automatically isolate JIT/extension caches per source-SHA workCache so concurrent or
+		// sequential native C++ builds never silently load a stale .so from a shared cache.
+		if !hasEnv("TORCH_EXTENSIONS_DIR") {
+			defaultCaches = append(defaultCaches, "TORCH_EXTENSIONS_DIR="+filepath.Join(e.workCache, "torch_ext"))
+		}
+		if !hasEnv("TRITON_CACHE_DIR") {
+			defaultCaches = append(defaultCaches, "TRITON_CACHE_DIR="+filepath.Join(e.workCache, "triton_cache"))
+		}
+	}
+	e.env = append(append([]string{
 		"KARSI_CACHE_DIR=" + e.workCache,
 		"KARSI_DEVICE_INDEX=" + strconv.Itoa(*e.deviceIndex),
 		"KARSI_ALLOC_OFFSET_BYTES=" + strconv.Itoa(allocOffsetBytes),
@@ -218,7 +241,7 @@ func (e *cmdExec) buildEnv(allocOffsetBytes int) {
 		EnvQueryBSeedOffset + "=" + strconv.Itoa(QueryBSeedOffset),
 		EnvConfirmSeedOffset + "=" + strconv.Itoa(ConfirmSeedOffset),
 		EnvReplaySeedOffset + "=" + strconv.Itoa(ReplaySeedOffset),
-	}, expandedIsolate...)
+	}, defaultCaches...), expandedIsolate...)
 }
 
 // runStep expands tmpl, applies the sandbox wrapper and runs it in an isolated process group.

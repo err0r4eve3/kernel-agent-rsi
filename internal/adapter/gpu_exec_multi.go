@@ -35,6 +35,8 @@ type multiRun struct {
 	stageMap           map[int]string // error_stage of rejected cases
 	sanitizerPassedMap map[int]*bool
 	sanitizerErrMap    map[int]string
+	hotPathAllocs      *int
+	hotPathAllocsMap   map[int]*int
 }
 
 func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []string, stdout io.Writer) error {
@@ -280,6 +282,14 @@ func (r *multiRun) compile() (done bool, err error) {
 		t := true
 		r.compileOK = &t
 	}
+	if r.nRegs == nil && r.sharedBytes == nil && r.nSpills == nil {
+		if regs, _, spills, shared, sum := ExtractELFResourceSummary(artifact); sum != "" {
+			r.nRegs, r.nSpills, r.sharedBytes = regs, spills, shared
+			if r.ptxasRaw == "" {
+				r.ptxasRaw = sum
+			}
+		}
+	}
 	unlock()
 	return false, nil
 }
@@ -326,6 +336,10 @@ func (r *multiRun) result(cid int) MeasureResult {
 	if nonEmptyFile(r.oraclePaths[cid]) {
 		oraclePath = r.oraclePaths[cid]
 	}
+	hotPathAllocs := r.hotPathAllocsMap[cid]
+	if hotPathAllocs == nil {
+		hotPathAllocs = r.hotPathAllocs
+	}
 	return MeasureResult{
 		SourceSHA256:    r.srcSHA,
 		NativeSignature: r.nativeSig,
@@ -337,6 +351,10 @@ func (r *multiRun) result(cid int) MeasureResult {
 		SanitizerPassed: r.sanitizerPassedMap[cid],
 		SanitizerStderr: r.sanitizerErrMap[cid],
 		PtxasRaw:        r.ptxasRaw,
+		NRegs:           r.nRegs,
+		NSpills:         r.nSpills,
+		SharedBytes:     r.sharedBytes,
+		HotPathAllocs:   hotPathAllocs,
 		ErrorStage:      r.stageMap[cid],
 		ArtifactReused:  r.artifactReused,
 		CheckCached:     r.checkCachedMap[cid],

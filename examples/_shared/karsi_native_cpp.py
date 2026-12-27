@@ -30,6 +30,7 @@ __all__ = [
     "load_extension_artifact",
     "build_cached_inline",
     "detect_triton_stagnation",
+    "measure_hot_path_allocs",
     "strip_eval_secrets",
 ]
 
@@ -657,3 +658,28 @@ def detect_triton_stagnation(
             "target_warp_size": 64 if b == "maca" else 32,
         },
     }
+
+
+def measure_hot_path_allocs(fn, kwargs: dict[str, Any]) -> int | None:
+    """Measure per-call device allocations during a warmed call for Graph-safety checks.
+
+    Returns None when CUDA/MACA memory_stats are unavailable (missing != 0).
+    """
+    try:
+        import torch  # type: ignore
+
+        if not torch.cuda.is_available() or not hasattr(torch.cuda, "memory_stats"):
+            return None
+        fn(**kwargs)
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()
+        c0 = int(before.get("allocation.all.current", 0))
+        a0 = int(before.get("allocation.all.allocated", before.get("allocated_bytes.all.allocated", 0)))
+        fn(**kwargs)
+        torch.cuda.synchronize()
+        after = torch.cuda.memory_stats()
+        c1 = int(after.get("allocation.all.current", 0))
+        a1 = int(after.get("allocation.all.allocated", after.get("allocated_bytes.all.allocated", 0)))
+        return max(0, a1 - a0, c1 - c0)
+    except Exception:
+        return None

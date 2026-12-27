@@ -33,6 +33,7 @@ type singleRun struct {
 	errorStage      string
 	sanitizerPassed *bool
 	sanitizerStderr string
+	hotPathAllocs   *int
 
 	// Benchmark step results.
 	samplesUs       []float64
@@ -294,6 +295,14 @@ func (r *singleRun) compile() (done bool, err error) {
 		t := true
 		r.compileOK = &t
 	}
+	if r.nRegs == nil && r.sharedBytes == nil && r.nSpills == nil {
+		if regs, _, spills, shared, sum := ExtractELFResourceSummary(r.artifact); sum != "" {
+			r.nRegs, r.nSpills, r.sharedBytes = regs, spills, shared
+			if r.ptxasRaw == "" {
+				r.ptxasRaw = sum
+			}
+		}
+	}
 	unlockCompile()
 	return false, nil
 }
@@ -405,6 +414,9 @@ func (r *singleRun) check() error {
 		_ = os.Remove(r.oraclePath) // a stale sample must not stand in for this run
 	}
 	kOut, kErr, err := r.runStep(cmd, vars)
+	if n := parseCheckHotPathAllocs(kOut); n != nil {
+		r.hotPathAllocs = n
+	}
 	if r.fatal(err) {
 		return err
 	}
@@ -480,6 +492,10 @@ func (r *singleRun) result() MeasureResult {
 		SanitizerPassed: r.sanitizerPassed,
 		SanitizerStderr: r.sanitizerStderr,
 		PtxasRaw:        r.ptxasRaw,
+		NRegs:           r.nRegs,
+		NSpills:         r.nSpills,
+		SharedBytes:     r.sharedBytes,
+		HotPathAllocs:   r.hotPathAllocs,
 		ErrorStage:      r.errorStage,
 		ArtifactReused:  r.artifactReused,
 		CheckCached:     r.checkCached,

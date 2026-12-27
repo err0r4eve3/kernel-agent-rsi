@@ -55,6 +55,7 @@ type MeasureResult struct {
 	NRegs                  *int           `json:"n_regs,omitempty"`
 	NSpills                *int           `json:"n_spills,omitempty"`
 	SharedBytes            *int64         `json:"shared_bytes,omitempty"`
+	HotPathAllocs          *int           `json:"hot_path_allocs,omitempty"`
 	CornerChecksPassed     *bool          `json:"corner_checks_passed,omitempty"`
 	CornerError            string         `json:"corner_error,omitempty"`
 	HistoryCanaryPassed    *bool          `json:"history_canary_passed,omitempty"`

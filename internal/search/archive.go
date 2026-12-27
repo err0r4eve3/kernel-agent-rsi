@@ -527,6 +527,10 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 		})
 		return eligible[0]
 	case StrategyMAPElites:
+		if best := a.Best(); best != nil && best.ID != "root" && best.SpeedupPct > 0 && best.Visits <= 2 {
+			// Exploit hold window: push a freshly discovered champion before rotating across islands.
+			return best
+		}
 		isl := iter % a.NumIslands
 		grid := a.islands[isl]
 		if skipRoot {

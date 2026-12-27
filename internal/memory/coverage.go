@@ -16,8 +16,10 @@ type ClosedIndexOptions struct {
 	ClosedOnly bool   `json:"closed_only,omitempty"`
 	LedgerTSV  string `json:"ledger_tsv,omitempty"`
 	// ParentSHA256 is the source the next change starts from. When set, a refutation measured on another
-	// parent, or on an unknown one, no longer closes the family: it becomes StatusRefutedElsewhere.
-	ParentSHA256 string `json:"parent_sha256,omitempty"`
+	// parent, or on an unknown one, no longer closes the family: it becomes StatusRefutedElsewhere
+	// (or StatusReopenable when CurrentSource changes a recorded held_fixed constant).
+	ParentSHA256  string `json:"parent_sha256,omitempty"`
+	CurrentSource string `json:"current_source,omitempty"`
 }
 
 // MetaParentSHA256 is the episode metadata key that holds the hash of the source an edit was made to.
@@ -37,6 +39,8 @@ type CoverageEntry struct {
 	Summary string   `json:"summary"`
 	// ParentSHA256 is empty for ledger rows and for episodes recorded before the hash was kept.
 	ParentSHA256 string `json:"parent_sha256,omitempty"`
+	// HeldFixed records structural constants pinned when this episode was measured.
+	HeldFixed string `json:"held_fixed,omitempty"`
 }
 
 // ClosedIndexReport summarizes deduplicated priced coverage across families and cases.
@@ -44,6 +48,7 @@ type CoverageEntry struct {
 type ClosedIndexReport struct {
 	TotalMatched int                          `json:"total_matched"`
 	Matrix       map[string]map[string]string `json:"matrix"` // family -> case -> status
+	ScopeNotes   map[string]string            `json:"scope_notes,omitempty"`
 	Entries      []CoverageEntry              `json:"entries"`
 }
 
@@ -88,6 +93,9 @@ func mergeCellStatus(prev, next string) string {
 	}
 	if prev == "CLOSED_REFUTED" || next == "CLOSED_REFUTED" {
 		return "CLOSED_REFUTED"
+	}
+	if prev == StatusReopenable || next == StatusReopenable {
+		return StatusReopenable
 	}
 	if prev == StatusRefutedElsewhere || next == StatusRefutedElsewhere {
 		return StatusRefutedElsewhere
@@ -154,16 +162,22 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		if fam == "" {
 			fam = "unspecified"
 		}
+		heldFixed := strings.TrimSpace(ep.Metadata[MetaHeldFixed])
+		if heldFixed == "" && ep.HasPairedJSON {
+			if raw, rerr := os.ReadFile(filepath.Join(s.blobsDir(ep.ID), "control_src")); rerr == nil && len(raw) > 0 {
+				heldFixed = FormatHeldFixed(ExtractKernelScopeConstants(string(raw)))
+			}
+		}
 		all = append(all, CoverageEntry{
-			ID:      ep.ID,
-			Source:  "episode",
-			Parent:  ep.Parent,
-			Cases:   ep.Cases,
-			Family:  fam,
-			Verdict: ep.Verdict,
-			Summary: ep.Summary,
-
+			ID:           ep.ID,
+			Source:       "episode",
+			Parent:       ep.Parent,
+			Cases:        ep.Cases,
+			Family:       fam,
+			Verdict:      ep.Verdict,
+			Summary:      ep.Summary,
 			ParentSHA256: ep.Metadata[MetaParentSHA256],
+			HeldFixed:    heldFixed,
 		})
 	}
 	if opts.LedgerTSV != "" {
@@ -179,7 +193,12 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 	caseFilter := strings.TrimSpace(opts.Case)
 
 	rep := ClosedIndexReport{
-		Matrix: make(map[string]map[string]string),
+		Matrix:     make(map[string]map[string]string),
+		ScopeNotes: make(map[string]string),
+	}
+	var curConsts map[string]string
+	if strings.TrimSpace(opts.CurrentSource) != "" {
+		curConsts = ExtractKernelScopeConstants(opts.CurrentSource)
 	}
 	for _, ent := range all {
 		if famFilter != "" && !strings.Contains(strings.ToLower(ent.Family), famFilter) {
@@ -214,6 +233,17 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		statusOf := func(verdict string) string {
 			st := classifyCellStatus(verdict)
 			if st == "CLOSED_REFUTED" && opts.ParentSHA256 != "" && ent.ParentSHA256 != opts.ParentSHA256 {
+				if len(curConsts) > 0 && ent.HeldFixed != "" {
+					changed, sameScope := DiffHeldFixed(ParseHeldFixed(ent.HeldFixed), curConsts)
+					if len(changed) > 0 {
+						rep.ScopeNotes[ent.Family] = "changed " + strings.Join(changed, ", ")
+						return StatusReopenable
+					}
+					if sameScope {
+						rep.ScopeNotes[ent.Family] = "in_scope (" + ent.HeldFixed + ")"
+						return "CLOSED_REFUTED"
+					}
+				}
 				return StatusRefutedElsewhere
 			}
 			return st

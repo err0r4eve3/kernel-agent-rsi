@@ -64,6 +64,7 @@ type ScreenReport struct {
 	NRegs               *int                           `json:"n_regs,omitempty"`
 	NSpills             *int                           `json:"n_spills,omitempty"`
 	SharedBytes         *int64                         `json:"shared_bytes,omitempty"`
+	OccupancyCliff      string                         `json:"occupancy_cliff,omitempty"`
 	RetestEvidence      *RetestEvidence                `json:"retest_evidence,omitempty"` // of a confirmation run that reached T2
 	CornerChecksPassed  *bool                          `json:"corner_checks_passed,omitempty"`
 }

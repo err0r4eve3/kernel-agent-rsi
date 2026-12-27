@@ -20,7 +20,7 @@ func (s *screenRun) screenT1() (bool, error) {
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	cache := s.cache
 	t := &t1Loop{
-		allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && cfg.T1Resident != nil && len(cfg.Cases) > 0,
+		allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && len(cfg.Cases) > 0,
 	}
 
 	// Build case chunks for T1 multi-case batching when supported by the adapter.

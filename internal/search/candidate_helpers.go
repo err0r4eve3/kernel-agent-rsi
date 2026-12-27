@@ -76,7 +76,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	}
 	if r.cfg.MemoryStore != nil {
 		if closed, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{
-			ClosedOnly: true, ParentSHA256: hashContent(string(parentBytes)),
+			ClosedOnly: true, ParentSHA256: hashContent(string(parentBytes)), CurrentSource: string(parentBytes),
 		}); err == nil {
 			rec = recommend(&closed)
 		}

@@ -556,6 +556,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	if maxShared != nil {
 		res["shared_bytes"] = *maxShared
 	}
+	if cliff := funnel.FormatOccupancyCliff(r.cfg.ArchSpec, maxRegs, maxShared, maxSpills); cliff != "" {
+		res["occupancy_cliff"] = cliff
+	}
 	if cornerPassed != nil {
 		res["corner_checks_passed"] = *cornerPassed
 	}

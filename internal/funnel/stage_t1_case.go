@@ -150,6 +150,9 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 			rep.SharedBytes = &v
 		}
 	}
+	if cliff := FormatOccupancyCliff(cfg.ArchSpec, rep.NRegs, rep.SharedBytes, rep.NSpills); cliff != "" {
+		rep.OccupancyCliff = cliff
+	}
 	if candRes.CornerChecksPassed != nil {
 		if rep.CornerChecksPassed == nil {
 			v := *candRes.CornerChecksPassed
@@ -206,6 +209,16 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 			}
 		}
 		s.t1RejectReason = reason
+		return
+	}
+	if candRes.HotPathAllocs != nil && *candRes.HotPathAllocs > 0 {
+		s.t1Rejected = true
+		rep.ErrorStage = "check"
+		rep.T1FailedCase = &caseID
+		msg := fmt.Sprintf("Graph-unsafe hot path: allocated %d device buffer(s) per forward call; preallocate workspaces outside hot call", *candRes.HotPathAllocs)
+		rep.DiagnosticTrace = msg
+		rep.PromotionStats.T1Incorrect = 1
+		s.t1RejectReason = fmt.Sprintf("T1 graph-safe allocation check failed on case=%d: %s", caseID, msg)
 		return
 	}
 	if candRes.CornerChecksPassed != nil && !*candRes.CornerChecksPassed {

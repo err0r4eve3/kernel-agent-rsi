@@ -10,7 +10,7 @@ All cards in `kb/curated/` use the `karsi-kb-card/v1` (`clean-1.3`-compatible) J
 | `OpenBMB/ForgeKernel` | `main` | `Apache-2.0` | Pure-hardware-vs-operator lint separation referenced |
 | `ChaseZhang-ai/RSI-Kernel-Tune` | `main` | `Apache-2.0` | License whitelist separation referenced |
 | `TongmingLAIC/AKO4X` | `main` | `MIT` | Dual-layer `WHEN (narrow/broad)` & dead-end card pattern referenced |
-| `AMD-AGI/Hyperloom` | `main` | `MIT` | RDNA3 `gfx1100` support cross-checked |
+| `AMD-AGI/Hyperloom` | `main` | `MIT` | RDNA3 `gfx1100` support & KernelForge layered ecosystem / C600 4-layer cards cross-checked (`maca-c600-*.json`) |
 | `BytedTsinghua-SIA/CUDA-Agent` | `main` | Paper `arXiv:2602.24286` | Milestone-gated RLVR reward schedule & step discount pattern referenced (no weights/data vendored) |
 | `meta-pytorch/KernelAgent` | `main` | Upstream reference | Early-win parallel search convergence concept (`KernelFalcon`) referenced |
 | `RightNow-AI/autokernel` | `main` | Paper `arXiv:2603.21331` | Whole-model Amdahl trace ranking & campaign budget allocation pattern referenced |

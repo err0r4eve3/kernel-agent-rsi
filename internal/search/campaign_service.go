@@ -514,6 +514,10 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
+	if oWarm, closeWarm, werr := s.open(ctx, a.Campaign); werr == nil {
+		s.tryWarmStartVerifiedChampion(ctx, oWarm, campaignArchName(spec.Optimize), spec.Optimize.ControlPath)
+		closeWarm()
+	}
 	if werr := gateway.WriteRouteState(l.Dir, gateway.RouteState{
 		Campaign:        a.Campaign,
 		Phase:           "explore",
@@ -578,9 +582,10 @@ type CampaignCase struct {
 
 // FailedDirection is a family that earlier measurements speak against.
 type FailedDirection struct {
-	Family string   `json:"family"`
-	Status string   `json:"status"` // CLOSED_REFUTED: failed on this parent. REFUTED_ON_OTHER_PARENT: may work here
-	Cases  []string `json:"cases"`
+	Family    string   `json:"family"`
+	Status    string   `json:"status"` // CLOSED_REFUTED | RE_OPENABLE | REFUTED_ON_OTHER_PARENT
+	Cases     []string `json:"cases"`
+	ScopeNote string   `json:"scope_note,omitempty"`
 }
 
 // SubmissionView is a submission as the agent sees it.
@@ -757,7 +762,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.LaggingCases = laggingCampaignCases(out.Cases, out.Champion != nil)
 	out.RegressedCases = r.regressedCasesWithThreshold(pol.SynthHeadroomPct)
 	out.AnchorCases = selectAnchorCasesWithSmoke(r.cfg.Cases, out.LaggingCases, o.Dir)
-	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
+	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource), snap.parentSource)
 	if r.lh != nil {
 		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), activeHintMaxBytes)
 		s.recordSessionRefs(ctx, o.Dir, filterVisibleExperienceRefs(out.PriorExperience, recalledSessionRefs(r.lh))...)
@@ -784,7 +789,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
-		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, store.RSIDir(s.Root))
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root))
 		var firstRefs []string
 		for _, line := range out.RecommendedKBCards {
 			if lb := strings.IndexByte(line, '['); lb >= 0 {
@@ -835,6 +840,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			msg += " or run campaign_sweep to synthesize specialists."
 		} else {
 			msg += "."
+		}
+		if verify.InferBackendFromArch(out.Arch) == "maca" && strings.EqualFold(filepath.Ext(o.spec.Optimize.ControlPath), ".py") {
+			msg += " For C600 DSL compiler ceilings, inspect kb_get(id=\"karsi::maca.c600.tilelang-and-cpp-lowering\") for mxcc --dlink-asm and native MACA C++ lowering."
 		}
 		out.NextStep = msg
 	default:
@@ -1102,11 +1110,11 @@ func (r *optimizeRun) regressedCasesWithThreshold(minHeadroomPct float64) []Regr
 	return out
 }
 
-func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
+func (r *optimizeRun) failedDirections(parentSHA, parentSource string) []FailedDirection {
 	if r.cfg.MemoryStore == nil {
 		return nil
 	}
-	rep, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ParentSHA256: parentSHA})
+	rep, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ParentSHA256: parentSHA, CurrentSource: parentSource})
 	if err != nil {
 		return nil
 	}
@@ -1117,7 +1125,7 @@ func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
 	found := make(map[[2]string][]string)
 	for fam, row := range rep.Matrix {
 		for cid, status := range row {
-			if want[cid] && (status == "CLOSED_REFUTED" || status == memory.StatusRefutedElsewhere) {
+			if want[cid] && (status == "CLOSED_REFUTED" || status == memory.StatusReopenable || status == memory.StatusRefutedElsewhere) {
 				k := [2]string{fam, status}
 				found[k] = append(found[k], cid)
 			}
@@ -1126,7 +1134,7 @@ func (r *optimizeRun) failedDirections(parentSHA string) []FailedDirection {
 	out := make([]FailedDirection, 0, len(found))
 	for k, cases := range found {
 		slices.Sort(cases)
-		out = append(out, FailedDirection{Family: k[0], Status: k[1], Cases: cases})
+		out = append(out, FailedDirection{Family: k[0], Status: k[1], Cases: cases, ScopeNote: rep.ScopeNotes[k[0]]})
 	}
 	slices.SortFunc(out, func(a, b FailedDirection) int { return strings.Compare(a.Status+a.Family, b.Status+b.Family) })
 	return out[:min(len(out), 12)]
@@ -1211,7 +1219,7 @@ func summarizeSubmission(s store.Submission) SubmissionView {
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)
-		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "resolved", "warnings", "error_stage"} {
+		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "resolved", "warnings", "error_stage", "occupancy_cliff", "hypothesis_check"} {
 			if x, ok := full[k]; ok {
 				short[k] = x
 			}
@@ -1606,21 +1614,14 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	return opts, nil
 }
 
-func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, rsiDir string) []string {
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir string) []string {
 	if kbs == nil {
 		return nil
 	}
 	evicted, mults := kb.LoadRatchetFilter(rsiDir)
 	prefer, exclude := inferBackendFilters(arch, controlPath)
-	stem := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
-	q := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
-	if strings.TrimSpace(q) == "" || strings.EqualFold(q, "reference") || strings.EqualFold(q, "baseline") || strings.EqualFold(q, "kernel") {
-		if dirBase := filepath.Base(filepath.Dir(controlPath)); dirBase != "" && dirBase != "." {
-			q = strings.ReplaceAll(strings.ReplaceAll(dirBase, "_", " "), "-", " ")
-		}
-	}
 	sopts := kb.SearchOptions{
-		Limit:              3,
+		Limit:              4,
 		RequireArch:        arch,
 		RequireWaveMode:    verify.WaveModeTag(arch),
 		PreferBackends:     prefer,
@@ -1629,35 +1630,22 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, rsiDir string) []strin
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
 	}
-	hits := kbs.SearchWithOptions(q, sopts)
-	if len(hits) == 0 && arch != "" {
-		hits = kbs.SearchWithOptions(arch+" triton fusion", sopts)
+	hits := kbs.SelectLayeredEcosystemCards(arch, controlPath, sourceText, sopts)
+	if len(hits) == 0 {
+		stem := strings.TrimSuffix(filepath.Base(controlPath), filepath.Ext(controlPath))
+		q := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
+		if strings.TrimSpace(q) == "" || strings.EqualFold(q, "reference") || strings.EqualFold(q, "baseline") || strings.EqualFold(q, "kernel") {
+			if dirBase := filepath.Base(filepath.Dir(controlPath)); dirBase != "" && dirBase != "." {
+				q = strings.ReplaceAll(strings.ReplaceAll(dirBase, "_", " "), "-", " ")
+			}
+		}
+		hits = kbs.SearchWithOptions(q, sopts)
+		if len(hits) == 0 && arch != "" {
+			hits = kbs.SearchWithOptions(arch+" triton fusion", sopts)
+		}
 	}
 	var out []string
 	seen := make(map[string]bool)
-	pinCard := func(id string) {
-		if seen[id] || evicted[id] || evicted["kb:"+id] {
-			return
-		}
-		if card, ok := kbs.Get(id); ok {
-			seen[card.ID] = true
-			out = append(out, kb.FormatIndexLine(kb.SearchHit{
-				ID: card.ID, Title: card.Title, CardType: card.CardType,
-				Arch: card.Arch, Backend: card.Backend, WhenNarrow: card.WhenNarrow,
-				Summary: card.Summary, Helpful: card.Helpful, Harmful: card.Harmful,
-			}))
-		}
-	}
-	ext := strings.ToLower(filepath.Ext(controlPath))
-	if ext == ".py" {
-		pinCard("karsi::generic.triton.high-leverage-structural-laws")
-	} else if verify.InferBackendFromArch(arch) == "maca" || ext == ".maca" {
-		pinCard("karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap")
-		ql := strings.ToLower(q)
-		if strings.Contains(ql, "moe") || strings.Contains(ql, "grouped") {
-			pinCard("karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit")
-		}
-	}
 	for _, h := range hits {
 		if seen[h.ID] {
 			continue

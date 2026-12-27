@@ -42,6 +42,8 @@ type ScoreOutcome struct {
 	NRegs               *int          `json:"n_regs,omitempty"`
 	NSpills             *int          `json:"n_spills,omitempty"`
 	SharedBytes         *int64        `json:"shared_bytes,omitempty"`
+	OccupancyCliff      string        `json:"occupancy_cliff,omitempty"`
+	HypothesisCheck     string        `json:"hypothesis_check,omitempty"`
 	CornerChecksPassed  *bool         `json:"corner_checks_passed,omitempty"`
 	WeightedSOL         float64       `json:"weighted_sol,omitempty"`
 	WeightedSOLPct      float64       `json:"weighted_sol_pct,omitempty"`
@@ -402,6 +404,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		NRegs:              c.rep.NRegs,
 		NSpills:            c.rep.NSpills,
 		SharedBytes:        c.rep.SharedBytes,
+		OccupancyCliff:     c.rep.OccupancyCliff,
 		CornerChecksPassed: c.rep.CornerChecksPassed,
 		Stage:              c.rep.StageReached,
 		Reason:             c.rep.Reason,
@@ -475,6 +478,24 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 			spCnt++
 		}
 		out.Cases = append(out.Cases, co)
+	}
+	if strings.TrimSpace(s.Hypothesis) != "" && len(out.Cases) > 0 {
+		var wins, regs int
+		for _, co := range out.Cases {
+			switch co.Verdict {
+			case "GAIN":
+				wins++
+			case "REGRESSION":
+				regs++
+			}
+		}
+		tag := "refuted"
+		if out.Accepted {
+			tag = "confirmed"
+		} else if wins > 0 && regs > 0 {
+			tag = "mixed"
+		}
+		out.HypothesisCheck = fmt.Sprintf("%s (parent_delta=%+.2f%%, cases_gain=%d, cases_reg=%d/%d)", tag, out.ParentGainPct, wins, regs, len(out.Cases))
 	}
 	if spCnt > 0 {
 		out.GeomeanSpeedup = round3(math.Exp(logSpSum / float64(spCnt)))

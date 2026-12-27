@@ -22,6 +22,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -66,6 +67,8 @@ type agentLauncher struct {
 	earlyWinHit          *atomic.Bool
 	journalMu            *sync.Mutex
 	nextSessionSeq       *atomic.Int64
+	prefixLeadDone       chan struct{}
+	prefixLeadOnce       *sync.Once
 
 	snapshot string // optional compact turn-1 snapshot rendered right before launching a session
 }
@@ -604,6 +607,8 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	var jmu sync.Mutex
 	var wg sync.WaitGroup
 	var earlyWinHit atomic.Bool
+	leadDone := make(chan struct{})
+	var leadOnce sync.Once
 	pCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errs := make([]error, total)
@@ -614,6 +619,8 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 		child.workerID = i + 1
 		child.earlyWinCancel = cancel
 		child.earlyWinHit = &earlyWinHit
+		child.prefixLeadDone = leadDone
+		child.prefixLeadOnce = &leadOnce
 		service := *l.service // what the launcher shows this agent counts as read by it
 		service.WorkerID = strconv.Itoa(child.workerID)
 		child.service = &service
@@ -712,7 +719,26 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		return err
 	}
 	staged := prestageWorkspaceBaseline(l.workspace, st.Parent.SourcePath)
+	primaryAgent, primaryModel := l.agent, l.model
+	relayReady := map[string]bool{}
+	if (l.agent == "claude" || l.agent == "codex") && len(l.extra) == 0 {
+		relayReady = probe.CheckAgentCLIReadiness(ctx, []string{"claude", "codex"})
+	}
+	bestGainSeen := st.Parent.GainPct
+	if st.Champion != nil && st.Champion.GainPct > bestGainSeen {
+		bestGainSeen = st.Champion.GainPct
+	}
+	barrenSessions := 0
 	for n, idle := 0, 0; st.State == "active" && !st.Budget.Exhausted; n++ {
+		if l.workerID > 1 && n == 0 && l.prefixLeadDone != nil {
+			waitCap := min(20*time.Second, max(time.Second, l.sessionLimit/4))
+			select {
+			case <-l.prefixLeadDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(waitCap):
+			}
+		}
 		if l.maxSessions > 0 && n >= l.maxSessions {
 			fmt.Fprintf(os.Stderr, "session limit reached after %d sessions\n", n)
 			return nil
@@ -827,6 +853,24 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		var notStarted *proc.StartError
 		if errors.As(runErr, &notStarted) {
 			return fmt.Errorf("cannot start the agent: %w", runErr)
+		}
+		curBest := st.Parent.GainPct
+		if st.Champion != nil && st.Champion.GainPct > curBest {
+			curBest = st.Champion.GainPct
+		}
+		if curBest > bestGainSeen+1e-6 {
+			bestGainSeen = curBest
+			barrenSessions = 0
+		} else if !rolledOver {
+			barrenSessions++
+		}
+		if strings.TrimSpace(l.proxyUpstream) == "" {
+			if nextAgent, nextModel, switched := maybeRelayAgentHarness(primaryAgent, primaryModel, l.agent, l.model, l.extra, barrenSessions, relayReady); switched {
+				fmt.Fprintf(os.Stderr, "agent relay: switching %s -> %s after %d barren session(s)\n", l.agent, nextAgent, barrenSessions)
+				l.agent = nextAgent
+				l.model = nextModel
+				barrenSessions = 0
+			}
 		}
 		if rec.Submissions > 0 {
 			idle = 0
@@ -972,6 +1016,13 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		return err
 	}
 	defer log.Close()
+	if l.workerID == 1 && l.prefixLeadOnce != nil {
+		defer l.prefixLeadOnce.Do(func() { close(l.prefixLeadDone) })
+	}
+	var teeWriter interface{ Write([]byte) (int, error) } = log
+	if l.workerID == 1 && l.prefixLeadOnce != nil {
+		teeWriter = &prefixLeadWriter{dst: log, once: l.prefixLeadOnce, done: l.prefixLeadDone, threshold: 128}
+	}
 	env := append(append([]string{}, l.sessionEnv()...), agentGPUIsolationEnv(l.isolateAgentGPU)...)
 	if l.workerID > 0 {
 		env = append(env, workerEnv+"="+strconv.Itoa(l.workerID))
@@ -981,7 +1032,7 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
 		Env:            env,
 		InheritSecrets: true, // the agent logs in to its own model
-		GuardOrphans:   true, Tee: log,
+		GuardOrphans:   true, Tee: teeWriter,
 	})
 	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, normalizedSessionUsageJSON(rec.Log, res.Stdout)
 	malformed := hasMalformedToolJSONEvent(res.Stdout) || hasMalformedToolJSONEvent(res.Stderr)
@@ -1019,6 +1070,47 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 
 // normalizedSessionUsageJSON delegates token accounting to datarsi.ParseSessionLogUsage so Claude
 // and Codex session logs produce one canonical cache-aware usage object in sessions.jsonl.
+type prefixLeadWriter struct {
+	dst       *os.File
+	once      *sync.Once
+	done      chan struct{}
+	threshold int
+	written   int
+}
+
+func (w *prefixLeadWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	w.written += n
+	if w.written >= w.threshold {
+		w.once.Do(func() { close(w.done) })
+	}
+	return n, err
+}
+
+func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel string, extra []string, barrenSessions int, ready map[string]bool) (nextAgent, nextModel string, switched bool) {
+	if barrenSessions < 2 || len(extra) > 0 || (curAgent != "claude" && curAgent != "codex") {
+		return curAgent, curModel, false
+	}
+	alt := "codex"
+	if curAgent == "codex" {
+		alt = "claude"
+	}
+	if !ready[alt] {
+		return curAgent, curModel, false
+	}
+	if alt == primaryAgent {
+		return primaryAgent, primaryModel, true
+	}
+	nextModel = curModel
+	low := strings.ToLower(strings.TrimSpace(curModel))
+	if alt == "codex" && strings.Contains(low, "claude") {
+		nextModel = ""
+	} else if alt == "claude" && (strings.Contains(low, "gpt") || strings.Contains(low, "codex") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4")) {
+		nextModel = ""
+	}
+	return alt, nextModel, true
+}
+
 func normalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {
 	if logPath != "" {
 		if led, ok := datarsi.ParseSessionLogUsage(logPath); ok {

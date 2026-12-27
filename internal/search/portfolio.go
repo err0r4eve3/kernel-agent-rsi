@@ -302,6 +302,18 @@ func (b *Bandit) RecommendNext(
 	}
 	maskedAny := false
 
+	// Exploit hold window: keep pushing a freshly promoted champion's mechanism family
+	// before exploring a different family (KernelForge EXPLOIT-by-default discipline).
+	if parent != nil && parent.ID != "root" && parent.SpeedupPct > 0 && parent.Visits <= 2 &&
+		parent.Family != "" && !isClosedOnAll(parent.Family) && !(hasUnmaskedOpen && b.IsFamilyMasked(parent.Family)) {
+		return ActionRecommendation{
+			ParentID:    parentID,
+			TargetCases: targetCases,
+			Family:      parent.Family,
+			Rationale:   fmt.Sprintf("exploit hold window on fresh champion %s (+%.1f%%): push newly validated mechanism '%s' parameters and extend to lagging cases %v", parent.ID, parent.SpeedupPct, parent.Family, targetCases),
+		}
+	}
+
 	// On the very first step from root, prefer "fusion" if available and open so pure-PyTorch
 	// baselines immediately fuse into a custom GPU kernel instead of micro-tuning.
 	if parentID == "root" && b.Steps == 0 {

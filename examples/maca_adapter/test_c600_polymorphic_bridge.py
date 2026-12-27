@@ -169,6 +169,123 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(chk["passed"])
 
+    def test_private_so_copy_and_hot_path_alloc_rejection(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build").mkdir()
+            (root / "ext_wrap.py").write_text(
+                "def forward(m=16):\n    return m * 2\n",
+                encoding="utf-8",
+            )
+            (root / "fake_build.py").write_text(
+                "import pathlib\n"
+                "pathlib.Path('build/libext.so').write_bytes(b'FAKE_SO_BINARY_v1')\n",
+                encoding="utf-8",
+            )
+            manifest = root / "benchmark_manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "name": "so_fixture",
+                        "mode": "cpp_extension",
+                        "backend": "maca",
+                        "arch_target": "xcore1500",
+                        "cpp_extension": {
+                            "setup_py": "fake_build.py",
+                            "artifact_glob": "build/libext.so",
+                            "build_cmd": [sys.executable, "fake_build.py"],
+                            "symbol_fn": "forward",
+                            "cases": [{"id": 1, "args": {"m": 8}}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            art = root / "out" / "cpp_art.json"
+            rc, comp = self._run_cli(
+                "compile",
+                "--manifest",
+                str(manifest),
+                "--source",
+                str(root / "ext_wrap.py"),
+                "--artifact",
+                str(art),
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(comp["so_path"])
+            private_so = Path(comp["so_path"])
+            self.assertTrue(private_so.is_file())
+            self.assertTrue(private_so.name.startswith("ext_"))
+            self.assertEqual(len(comp["so_sha256"]), 64)
+            self.assertNotEqual(private_so.resolve(), (root / "build" / "libext.so").resolve())
+
+            # Mock measure_hot_path_allocs > 0 in cmd_check_multi and verify rejection payload.
+            import io
+            import argparse
+            from contextlib import redirect_stdout
+
+            loaded = bridge.load_manifest(str(manifest))
+            chk_args = argparse.Namespace(
+                cases="1",
+                source=None,
+                artifact=str(root / "ext_wrap.py"),
+                atol=1e-3,
+                rtol=1e-3,
+            )
+            buf = io.StringIO()
+            with mock.patch.object(bridge, "measure_hot_path_allocs", return_value=2):
+                with redirect_stdout(buf):
+                    chk_rc = bridge.cmd_check_multi(loaded, chk_args)
+            self.assertEqual(chk_rc, 1)
+            payload = json.loads(buf.getvalue().strip())
+            self.assertFalse(payload["passed"])
+            self.assertEqual(payload["hot_path_allocs"], 2)
+            self.assertEqual(payload["results"][0]["error"], "graph_unsafe_hot_path_alloc")
+            self.assertEqual(payload["results"][0]["hot_path_allocs"], 2)
+
+            # Verify multi-case checks every case: clean case 1 must not mask alloc leak on case 2.
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "name": "so_fixture_multi",
+                        "mode": "cpp_extension",
+                        "backend": "maca",
+                        "arch_target": "xcore1500",
+                        "cpp_extension": {
+                            "setup_py": "fake_build.py",
+                            "artifact_glob": "build/libext.so",
+                            "build_cmd": [sys.executable, "fake_build.py"],
+                            "symbol_fn": "forward",
+                            "cases": [{"id": 1, "args": {"m": 8}}, {"id": 2, "args": {"m": 64}}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_multi = bridge.load_manifest(str(manifest))
+            chk_multi_args = argparse.Namespace(
+                cases="1,2",
+                source=None,
+                artifact=str(root / "ext_wrap.py"),
+                atol=1e-3,
+                rtol=1e-3,
+            )
+            buf2 = io.StringIO()
+            with mock.patch.object(bridge, "measure_hot_path_allocs", side_effect=[0, 3]):
+                with redirect_stdout(buf2):
+                    chk_rc2 = bridge.cmd_check_multi(loaded_multi, chk_multi_args)
+            self.assertEqual(chk_rc2, 1)
+            payload2 = json.loads(buf2.getvalue().strip())
+            self.assertFalse(payload2["passed"])
+            self.assertEqual(payload2["hot_path_allocs"], 3)
+            self.assertTrue(payload2["results"][0]["passed"])
+            self.assertEqual(payload2["results"][0]["hot_path_allocs"], 0)
+            self.assertFalse(payload2["results"][1]["passed"])
+            self.assertEqual(payload2["results"][1]["hot_path_allocs"], 3)
+            self.assertEqual(payload2["results"][1]["error"], "graph_unsafe_hot_path_alloc")
+
     def test_dual_track_skeletons_pass_warp64_lint(self) -> None:
         verify_bin = REPO_ROOT / "target" / "release" / "karsi-verify"
         policy = HERE / "policy-warp64.json"

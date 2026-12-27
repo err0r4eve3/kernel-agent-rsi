@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -33,6 +34,7 @@ from karsi_native_cpp import (  # noqa: E402
     build_native_flags,
     extract_native_resource_summary,
     load_extension_artifact,
+    measure_hot_path_allocs,
     strip_eval_secrets,
 )
 
@@ -199,6 +201,7 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     log_text = ""
     so_path = ""
+    so_sha256 = ""
     src_sha = ""
     if args.source and Path(args.source).is_file():
         src_sha = _sha256_file(Path(args.source))
@@ -209,6 +212,8 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
         cwd = Path(manifest["_manifest_dir"])
         env = strip_eval_secrets()
         env.update(build_native_flags(manifest.get("backend", "maca"), manifest.get("arch_target", "xcore1500"))["env"])
+        cache_tag = src_sha[:16] if src_sha else "default"
+        env.setdefault("TORCH_EXTENSIONS_DIR", str(out_path.parent / f"torch_ext_{cache_tag}"))
         if args.source:
             env["KARSI_CANDIDATE_SOURCE"] = str(Path(args.source).resolve())
         proc = subprocess.run(build_cmd, cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
@@ -217,10 +222,17 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": "build_failed", "log_tail": log_text[-2000:]}))
             return proc.returncode
         matches = sorted(glob.glob(str(cwd / cfg.get("artifact_glob", "build/*.so"))))
+        raw_so = ""
         if matches:
-            so_path = matches[-1]
+            raw_so = matches[-1]
         elif args.source and Path(args.source).suffix == ".so":
-            so_path = str(Path(args.source).resolve())
+            raw_so = str(Path(args.source).resolve())
+        if raw_so and Path(raw_so).is_file():
+            private_so = out_path.parent / f"ext_{cache_tag}.so"
+            if Path(raw_so).resolve() != private_so.resolve():
+                shutil.copy2(raw_so, private_so)
+            so_path = str(private_so)
+            so_sha256 = _sha256_file(private_so)
     else:
         cand_path = Path(args.source).resolve() if args.source else _resolve_rel(manifest, manifest[mode]["module_path"])
         src_sha = _sha256_file(cand_path)
@@ -235,6 +247,7 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
         "mode": mode,
         "source_sha256": src_sha,
         "so_path": so_path,
+        "so_sha256": so_sha256,
         "resources": resources,
     }
     out_path.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
@@ -251,7 +264,8 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     cand_fn, ref_fn = _resolve_callable(manifest, args.source, args.artifact)
     results = []
     all_ok = True
-    for c in cases:
+    hot_path_allocs = None
+    for idx, c in enumerate(cases):
         cid = int(c["id"])
         if cid not in selected:
             continue
@@ -262,9 +276,22 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
             ok, max_err = _compare_values(got, want, atol=args.atol, rtol=args.rtol)
         else:
             ok, max_err = (got is not None), 0.0
+        row: dict[str, Any] = {"case": cid, "label": c.get("label", ""), "passed": ok, "max_err": max_err}
+        measured_allocs = measure_hot_path_allocs(cand_fn, kwargs)
+        if measured_allocs is not None:
+            row["hot_path_allocs"] = measured_allocs
+            if hot_path_allocs is None or measured_allocs > hot_path_allocs:
+                hot_path_allocs = measured_allocs
+            if measured_allocs > 0:
+                ok = False
+                row["passed"] = False
+                row["error"] = "graph_unsafe_hot_path_alloc"
         all_ok = all_ok and ok
-        results.append({"case": cid, "label": c.get("label", ""), "passed": ok, "max_err": max_err})
-    print(json.dumps({"passed": all_ok, "mode": manifest["mode"], "results": results}, sort_keys=True))
+        results.append(row)
+    payload: dict[str, Any] = {"passed": all_ok, "mode": manifest["mode"], "results": results}
+    if hot_path_allocs is not None:
+        payload["hot_path_allocs"] = hot_path_allocs
+    print(json.dumps(payload, sort_keys=True))
     return 0 if all_ok else 1
 
 

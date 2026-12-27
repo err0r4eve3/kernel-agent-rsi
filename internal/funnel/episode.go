@@ -100,6 +100,10 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 	if rep.Reason != "" {
 		summary += " (" + rep.Reason + ")"
 	}
+	meta := episodeMetadata(cfg, rep)
+	if held := memory.FormatHeldFixed(memory.ExtractKernelScopeConstants(ctrlSrc)); held != "" {
+		meta[memory.MetaHeldFixed] = held
+	}
 	ep, err := cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
 		ID:            id,
 		Kind:          "experiment",
@@ -113,7 +117,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		CandidateSrc:  candSrc,
 		Trace:         rep.DiagnosticTrace,
 		PairedJSON:    pairedJSON,
-		Metadata:      episodeMetadata(cfg, rep),
+		Metadata:      meta,
 	})
 	if err == nil {
 		rep.EpisodeRecorded = ep.ID

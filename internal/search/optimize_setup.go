@@ -445,6 +445,25 @@ func (r *optimizeRun) selectHotspotCases(caseLats map[int]float64) []int {
 		return pair
 	}
 	if fastestCid != bestCid {
+		if len(cases) >= 6 {
+			// Add one median-latency representative bucket case so multi-shape dispatch regimes
+			// (small/decode, medium, large/bottleneck) are profiled without exploding pass count.
+			ordered := slices.Clone(cases)
+			slices.SortFunc(ordered, func(a, b int) int {
+				la, lb := lats[a], lats[b]
+				if la > 0 && lb > 0 && la != lb {
+					if la < lb {
+						return -1
+					}
+					return 1
+				}
+				return a - b
+			})
+			midCid := ordered[len(ordered)/2]
+			if midCid != bestCid && midCid != fastestCid {
+				return []int{bestCid, fastestCid, midCid}
+			}
+		}
 		return []int{bestCid, fastestCid}
 	}
 	if cases[0] != bestCid {

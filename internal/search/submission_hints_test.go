@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -127,5 +128,37 @@ func TestDedupSubmissionWireProfile(t *testing.T) {
 	dedupSubmissionWireProfile(&diffChamp, false)
 	if diffChamp.NextState.HotspotProfile == "" {
 		t.Fatalf("expected distinct champion hotspot on NextState retained")
+	}
+}
+
+func TestQuickEvalDiagHintPrioritizesPrimaryNumericalFailureOverStridedView(t *testing.T) {
+	r := &optimizeRun{
+		cfg: OptimizeConfig{Cases: []int{1}},
+	}
+	// Primary [A] numerical error alongside [strided_view] must point to [A]/[B] first.
+	both := r.quickEvalReport(filepath.Join(t.TempDir(), "draft.py"), []int{1}, caseMeasurements{
+		results: map[int]adapter.MeasureResult{
+			1: {
+				Correct:     false,
+				ErrorStage:  "check",
+				CheckStderr: "output[A]: 2914/8192 elements outside tol | lse[A]: got -1e+30 want 3.87 | [strided_view] canary touched",
+			},
+		},
+	}, nil, "", nil)
+	if hint, _ := both["diag_hint"].(string); !strings.Contains(hint, "[A]/[B]") || strings.Contains(strings.ToLower(hint), "non-contiguous [strided_view]") {
+		t.Fatalf("expected primary [A]/[B] diag_hint when both [A] and [strided_view] failed, got %q", hint)
+	}
+	// [strided_view] alone still surfaces the explicit stride hint.
+	onlyStrided := r.quickEvalReport(filepath.Join(t.TempDir(), "draft.py"), []int{1}, caseMeasurements{
+		results: map[int]adapter.MeasureResult{
+			1: {
+				Correct:     false,
+				ErrorStage:  "check",
+				CheckStderr: "[strided_view] output[strided_view] mismatch",
+			},
+		},
+	}, nil, "", nil)
+	if hint, _ := onlyStrided["diag_hint"].(string); !strings.Contains(hint, "[strided_view]") {
+		t.Fatalf("expected [strided_view] diag_hint when only strided_view failed, got %q", hint)
 	}
 }

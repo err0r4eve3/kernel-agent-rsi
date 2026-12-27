@@ -182,32 +182,32 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		t.Fatal(err)
 	}
 
-	// 1. Economic rollover stays false when no submission progress or replay is below 12.5 * 8000 = 100k.
+	// 1. Economic rollover defaults to 350k tokens (43.75 * 8000): stays false when no submission progress
+	// or replay is below 350k (including Wave 3's 51k/121k plateau_escape hot sessions!).
 	logPath := filepath.Join(sessDir, "001.log")
 	_ = os.WriteFile(logPath, []byte(`{"type":"result","usage":{"input_tokens":4200,"cache_read_input_tokens":32000}}`+"\n"), 0o644)
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, false, 12.5); ok {
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, false, defaultCacheWriteReadRatio); ok {
 		t.Fatalf("must not rollover when session made 0 submission progress")
 	}
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); ok {
-		t.Fatalf("must not rollover when cached replay (32k) is below 12.5x snapshot threshold (100k)")
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+		t.Fatalf("must not rollover when cached replay (36.2k) is below 350k threshold")
 	}
 
-	// High cached replay (>=100k) via in-flight claude stream-json nested message.usage triggers clean rollover,
+	// High cached replay (>=350k) via in-flight claude stream-json nested message.usage triggers clean rollover,
 	// and per-worker log prefixes stay isolated (w1 log does not trigger w2 rollover).
 	_ = os.Remove(logPath)
 	w1Log := filepath.Join(sessDir, "w1-001.log")
 	w2Log := filepath.Join(sessDir, "w2-002.log")
-	_ = os.WriteFile(w1Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
-	_ = os.WriteFile(w2Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1500,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, 12.5); !ok || !strings.Contains(why, "121000") {
-		t.Fatalf("expected worker 1 economic rollover from nested message.usage (3k uncached + 118k cache_read = 121k), got ok=%v why=%q", ok, why)
+	_ = os.WriteFile(w1Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":357000}}}`+"\n"), 0o644)
+	_ = os.WriteFile(w2Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1500,"cache_read_input_tokens":120000}}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "360000") {
+		t.Fatalf("expected worker 1 economic rollover from nested message.usage (3k uncached + 357k cache_read = 360k), got ok=%v why=%q", ok, why)
 	}
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 2, true, 12.5); ok {
-		t.Fatalf("worker 2 (12k replay) must not rollover due to worker 1 (118k) log")
+	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 2, true, defaultCacheWriteReadRatio); ok {
+		t.Fatalf("worker 2 (121.5k replay) must not rollover due to worker 1 (360k) log")
 	}
 
-	// plateau_escape also triggers clean rollover after progress even below token ceiling.
-	_ = os.WriteFile(logPath, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":16000}}}`+"\n"), 0o644)
+	// Wave 3 regression: plateau_escape must NOT cold-kill hot 51k or 121k sessions!
 	if err := gateway.WriteRouteState(campDir, gateway.RouteState{
 		Campaign:        campID,
 		Phase:           "plateau_escape",
@@ -215,8 +215,42 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); !ok || !strings.Contains(why, "plateau_escape") {
-		t.Fatalf("expected plateau_escape rollover, got ok=%v why=%q", ok, why)
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"51k_plateau", `{"type":"system","subtype":"init","model":"glm-5.3"}` + "\n" + `{"type":"assistant","message":{"usage":{"input_tokens":300,"cache_read_input_tokens":50700}}}` + "\n"},
+		{"121k_plateau", `{"type":"system","subtype":"init","model":"glm-5.3"}` + "\n" + `{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":118000}}}` + "\n"},
+	} {
+		_ = os.WriteFile(logPath, []byte(tc.line), 0o644)
+		if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+			t.Fatalf("%s: must NOT rollover hot session below 0.85*350k=297.5k even in plateau_escape: %s", tc.name, why)
+		}
+	}
+
+	// Model context-window clamping: deepseek (128k window -> clamped to 96k) rolls over at 120k,
+	// whereas glm-5.3 (1M window) stays hot at 120k.
+	_ = gateway.WriteRouteState(campDir, gateway.RouteState{
+		Campaign:        campID,
+		Phase:           "routine_repair",
+		RecommendedTier: "fast",
+	})
+	_ = os.WriteFile(logPath, []byte(`{"type":"system","subtype":"init","model":"deepseek-v4.1-flash"}`+"\n"+`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "96000") {
+		t.Fatalf("expected deepseek 120k replay to rollover at 96k clamped ceiling, got ok=%v why=%q", ok, why)
+	}
+	_ = os.WriteFile(logPath, []byte(`{"type":"system","subtype":"init","model":"glm-5.3"}`+"\n"+`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+		t.Fatalf("expected glm-5.3 120k replay to stay hot, got %s", why)
+	}
+
+	// Restore plateau_escape for the strong-model routing check below.
+	if err := gateway.WriteRouteState(campDir, gateway.RouteState{
+		Campaign:        campID,
+		Phase:           "plateau_escape",
+		RecommendedTier: "strong",
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	// 2. Session-level & loopback-proxy Model Switch selection.
@@ -313,9 +347,9 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		t.Fatalf("expected canonical normalized Codex usage JSON, got %s", norm)
 	}
 	_ = os.WriteFile(filepath.Join(isoSess, "w1-001.log"),
-		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
+		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":10000,"cache_read_input_tokens":300000}}}`+"\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(isoSess, "w2-001.log"),
-		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":12000}}}`+"\n"), 0o644)
+		[]byte(`{"type":"assistant","message":{"usage":{"input_tokens":10000,"cache_read_input_tokens":300000}}}`+"\n"), 0o644)
 	_ = gateway.WriteRouteState(isoDir, gateway.RouteState{Campaign: "iso-camp", Phase: "plateau_escape", RecommendedTier: "strong"})
 	if err := os.WriteFile(search.WorkerRouteStatePath(isoDir, "1"),
 		[]byte(`{"schema":"karsi-route-state/v1","campaign":"iso-camp","phase":"plateau_escape","recommended_tier":"strong"}`), 0o644); err != nil {
@@ -325,11 +359,11 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		[]byte(`{"schema":"karsi-route-state/v1","campaign":"iso-camp","phase":"routine_repair","recommended_tier":"fast"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(isoDir, 1, true, 12.5); !ok {
-		t.Fatalf("expected worker 1 to rollover on its own plateau_escape")
+	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 1, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "plateau_escape") {
+		t.Fatalf("expected worker 1 (310k >= 0.85*350k=297.5k) to rollover on its own plateau_escape, got ok=%v why=%q", ok, why)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 2, true, 12.5); ok {
-		t.Fatalf("worker 2 must NOT rollover due to worker 1 or global plateau_escape: %s", why)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 2, true, defaultCacheWriteReadRatio); ok {
+		t.Fatalf("worker 2 (310k < 350k, routine_repair) must NOT rollover due to worker 1 or global plateau_escape: %s", why)
 	}
 }
 
@@ -581,20 +615,39 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 	sessDir := filepath.Join(campDir, "sessions")
 	_ = os.MkdirAll(sessDir, 0o755)
 	logPath := filepath.Join(sessDir, "001.log")
+
+	// Backdoor #2 regression: 35 short tool_result turns (>> old 28-turn cap, ~17k est tokens << 350k) must NOT rollover.
+	var shortSB strings.Builder
+	shortPayload := strings.Repeat("s", 500)
+	for i := 0; i < 35; i++ {
+		shortSB.WriteString(`{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":100},"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")
+		shortSB.WriteString(`{"type":"user","message":{"content":[{"type":"tool_result","content":"` + shortPayload + `"}]}}` + "\n")
+	}
+	if err := os.WriteFile(logPath, []byte(shortSB.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 35 {
+		t.Fatalf("expected 35 completed tool_result turns at boundary, got %d", turns)
+	}
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+		t.Fatalf("35 short tool turns (~17k est tokens << 350k) must NOT trigger rollover: %s", why)
+	}
+
+	// Positive case: 30 * 48KB tool_result turns (~368k est tokens >= 350k) triggers rollover.
 	var sb strings.Builder
-	bigPayload := strings.Repeat("x", 24000)
-	for i := 0; i < 18; i++ {
+	bigPayload := strings.Repeat("x", 48000)
+	for i := 0; i < 30; i++ {
 		sb.WriteString(`{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":200},"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")
 		sb.WriteString(`{"type":"user","message":{"content":[{"type":"tool_result","content":"` + bigPayload + `"}]}}` + "\n")
 	}
 	if err := os.WriteFile(logPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 18 {
-		t.Fatalf("expected 18 completed tool_result turns at boundary, got %d", turns)
+	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 30 {
+		t.Fatalf("expected 30 completed tool_result turns at boundary, got %d", turns)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); !ok || !strings.Contains(why, "estimated context replay") {
-		t.Fatalf("expected zero-usage Claude stream-json rollover, got ok=%v why=%q", ok, why)
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "estimated context replay") {
+		t.Fatalf("expected zero-usage Claude stream-json rollover at >=350k, got ok=%v why=%q", ok, why)
 	}
 	// If an assistant tool_use is still in flight at the end of the log, boundary check must return 0.
 	sb.WriteString(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")

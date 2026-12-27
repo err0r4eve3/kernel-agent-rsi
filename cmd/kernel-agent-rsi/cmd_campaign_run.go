@@ -31,10 +31,13 @@ import (
 )
 
 const (
-	mcpServerName              = "kernel-agent-rsi"
-	defaultCacheWriteReadRatio = 12.5
-	estimatedCleanSnapshotToks = 8000
-	maxParallelCampaignWorkers = 4
+	mcpServerName                  = "kernel-agent-rsi"
+	estimatedCleanSnapshotToks     = 8000
+	defaultSoftRolloverContextToks = 350_000
+	defaultCacheWriteReadRatio     = float64(defaultSoftRolloverContextToks) / estimatedCleanSnapshotToks // 43.75 * 8000 = 350,000 tokens
+	minClampedRolloverContextToks  = 96_000
+	plateauEscapeContextFactor     = 0.85
+	maxParallelCampaignWorkers     = 4
 )
 
 // agentLauncher runs a coding agent again and again on one campaign until the budget is used up.
@@ -229,9 +232,10 @@ const maxIdleStops = 2
 // shouldEconomicallyRolloverWorkerSession implements SoL-Pi Online Context Compact's economic gate
 // using the unified datarsi.ParseLatestTurnUsage parser shared across Claude and Codex session logs:
 // once the active session has banked >=1 submission, allow a clean turn-end rollover into a fresh
-// dehydrated Campaign Snapshot session when either (a) this worker entered plateau_escape (ArchivePivot
-// benefits from fresh context without structural inertia), or (b) the latest single turn's prompt
-// replay size exceeds cacheWriteReadRatio * estimatedCleanSnapshotToks.
+// dehydrated Campaign Snapshot session when prompt replay reaches the context ceiling
+// (default 350k tokens = 43.75 * 8000, clamped to 75% of the detected model context window and
+// scaled by plateauEscapeContextFactor during plateau_escape — never killing hot <300k sessions
+// on plateau_escape or fixed turn count alone).
 func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
 	return shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir, workerID, madeProgress, cacheWriteReadRatio, 0)
 }
@@ -244,9 +248,8 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 	if workerID > 0 {
 		widStr = strconv.Itoa(workerID)
 	}
-	if rs, ok := gateway.ReadRouteState(search.WorkerRouteStatePath(campaignDir, widStr)); ok && rs.Phase == "plateau_escape" {
-		return true, "plateau_escape reached after progress"
-	}
+	rs, rsOK := gateway.ReadRouteState(search.WorkerRouteStatePath(campaignDir, widStr))
+	inPlateau := rsOK && rs.Phase == "plateau_escape"
 	latestLog := latestWorkerSessionLog(campaignDir, workerID)
 	if latestLog == "" {
 		return false, ""
@@ -257,18 +260,89 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 	}
 	snapToks := estimatedCleanSnapshotToks
 	if snapshotBytes > 0 {
-		snapToks = max(4000, snapshotBytes/4)
+		snapToks = max(estimatedCleanSnapshotToks, snapshotBytes/4)
 	}
 	threshold := int(cacheWriteReadRatio * float64(snapToks))
-	if replayToks > 0 && threshold > 0 && replayToks >= threshold {
-		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, threshold)
+	if raw := strings.TrimSpace(os.Getenv("KARSI_MAX_CONTEXT_TOKENS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			threshold = v
+		}
+	}
+	if win := detectSessionModelContextWindow(latestLog); win > 0 {
+		clamped := max(minClampedRolloverContextToks, int(0.75*float64(win)))
+		if threshold > clamped {
+			threshold = clamped
+		}
+	}
+	effectiveThreshold := threshold
+	if inPlateau {
+		effectiveThreshold = int(plateauEscapeContextFactor * float64(threshold))
+	}
+	if replayToks > 0 && effectiveThreshold > 0 && replayToks >= effectiveThreshold {
+		if inPlateau {
+			return true, fmt.Sprintf("plateau_escape context replay %d tokens >= %.2fx*threshold (%d)", replayToks, plateauEscapeContextFactor, effectiveThreshold)
+		}
+		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, effectiveThreshold)
 	}
 	if replayToks == 0 {
-		if estToks, toolTurns := estimateClaudeLiveReplayTokens(latestLog, snapToks); (toolTurns >= 16 && threshold > 0 && estToks >= threshold) || toolTurns >= 28 {
-			return true, fmt.Sprintf("estimated context replay %d tokens (%d tool turns) >= %.1fx snapshot ceiling (%d)", estToks, toolTurns, cacheWriteReadRatio, threshold)
+		if estToks, toolTurns := estimateClaudeLiveReplayTokens(latestLog, snapToks); toolTurns >= 8 && effectiveThreshold > 0 && estToks >= effectiveThreshold {
+			if inPlateau {
+				return true, fmt.Sprintf("plateau_escape estimated context replay %d tokens (%d tool turns) >= %.2fx*threshold (%d)", estToks, toolTurns, plateauEscapeContextFactor, effectiveThreshold)
+			}
+			return true, fmt.Sprintf("estimated context replay %d tokens (%d tool turns) >= %.1fx snapshot ceiling (%d)", estToks, toolTurns, cacheWriteReadRatio, effectiveThreshold)
 		}
 	}
 	return false, ""
+}
+
+func detectSessionModelContextWindow(logPath string) int {
+	raw, err := os.ReadFile(logPath)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	detectedModel := ""
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		if bytes.Contains(line, []byte(`"contextWindow"`)) {
+			var doc struct {
+				ModelUsage map[string]struct {
+					ContextWindow int `json:"contextWindow"`
+				} `json:"modelUsage"`
+				ContextWindow int `json:"contextWindow"`
+			}
+			if json.Unmarshal(line, &doc) == nil {
+				if doc.ContextWindow > 0 {
+					return doc.ContextWindow
+				}
+				for _, mu := range doc.ModelUsage {
+					if mu.ContextWindow > 0 {
+						return mu.ContextWindow
+					}
+				}
+			}
+		}
+		if detectedModel == "" && bytes.Contains(line, []byte(`"model"`)) {
+			var ev struct {
+				Type    string `json:"type"`
+				Subtype string `json:"subtype"`
+				Model   string `json:"model"`
+			}
+			if json.Unmarshal(line, &ev) == nil && ev.Model != "" && (ev.Subtype == "init" || ev.Type == "system") {
+				detectedModel = strings.ToLower(ev.Model)
+			}
+		}
+	}
+	switch {
+	case strings.Contains(detectedModel, "deepseek"):
+		return 128_000
+	case strings.Contains(detectedModel, "glm-5.2"), strings.Contains(detectedModel, "glm-5.3"), strings.Contains(detectedModel, "claude"):
+		return 1_000_000
+	default:
+		return 0
+	}
 }
 
 func estimateClaudeLiveReplayTokens(logPath string, snapToks int) (estReplayToks int, toolTurns int) {
@@ -620,7 +694,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and NEVER full-file Write/echo a non-root parent (rejected at 0 quota; mismatches return nearest_snippet). Use Edit only if inline edits cannot apply, and never draft full kernel code inside internal thinking — sketch index/tile math concisely and write code directly in the tool call. Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and NEVER full-file Write/echo a non-root parent (rejected at 0 quota; mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Keep internal reasoning concise (<1500 tokens — never draft full kernel code or enumerate per-shape arithmetic inside thinking; sketch index/tile math briefly and write code directly in the tool call). Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}

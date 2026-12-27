@@ -1196,36 +1196,61 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
         carry_init,
         allow_atomic,
     )
-    if stateful_errs:
-        errors.extend(f"{prefix}{e}" for e in stateful_errs)
-
-    if TL_PROBES_ENABLED and outs_a2 is not None:
-        det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
-        if det_err:
-            errors.append(f"{prefix}[determinism] {det_err}")
-
-    if st_can:
-        can_err = verify_strided_canaries(st_can)
-        if can_err:
-            errors.append(f"{prefix}[strided_view] {can_err}")
+    hist_errs = [e for e in stateful_errs if "history_canary" in e]
+    other_stateful_errs = [e for e in stateful_errs if "history_canary" not in e]
+    if hist_errs:
+        errors.extend(f"{prefix}{e}" for e in hist_errs)
 
     if len(outs_a) != len(names):
         errors.append(f"{prefix}candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
+        if other_stateful_errs:
+            errors.extend(f"{prefix}{e}" for e in other_stateful_errs)
+        if TL_PROBES_ENABLED and outs_a2 is not None:
+            det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
+            if det_err:
+                errors.append(f"{prefix}[determinism] {det_err}")
+        if st_can:
+            can_err = verify_strided_canaries(st_can)
+            if can_err:
+                errors.append(f"{prefix}[strided_view] {can_err}")
     else:
-        checks = [("A", outs_a, ref["A"]), ("B", outs_b, ref["B"])]
+        primary_checks = [("A", outs_a, ref["A"]), ("B", outs_b, ref["B"])]
+        for tag, outs, wants in primary_checks:
+            if len(outs) != len(names):
+                errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")
+                continue
+            for i, n in enumerate(names):
+                e = compare(f"{prefix}{n}[{tag}]", outs[i], wants[i])
+                if e:
+                    errors.append(e)
+
+        if other_stateful_errs:
+            errors.extend(f"{prefix}{e}" for e in other_stateful_errs)
+
+        if TL_PROBES_ENABLED and outs_a2 is not None:
+            det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
+            if det_err:
+                errors.append(f"{prefix}[determinism] {det_err}")
+
+        if st_can:
+            can_err = verify_strided_canaries(st_can)
+            if can_err:
+                errors.append(f"{prefix}[strided_view] {can_err}")
+
+        secondary_checks = []
         if outs_alg is not None and "algebraic" in ref:
-            checks.append(("algebraic", outs_alg, ref["algebraic"]))
+            secondary_checks.append(("algebraic", outs_alg, ref["algebraic"]))
         if outs_corner is not None and "corner" in ref:
-            checks.append(("corner_buckets", outs_corner, ref["corner"]))
+            secondary_checks.append(("corner_buckets", outs_corner, ref["corner"]))
         if outs_hl is not None and "high_logit" in ref:
-            checks.append(("high_logit", outs_hl, ref["high_logit"]))
+            secondary_checks.append(("high_logit", outs_hl, ref["high_logit"]))
         if outs_ni is not None and "neginf_mask" in ref:
-            checks.append(("neginf_mask", outs_ni, ref["neginf_mask"]))
+            secondary_checks.append(("neginf_mask", outs_ni, ref["neginf_mask"]))
         if outs_st is not None and ref.get("strided_supported"):
-            checks.append(("strided_view", outs_st, ref["A"]))
+            secondary_checks.append(("strided_view", outs_st, ref["A"]))
         if outs_skew is not None and "skew_probe" in ref:
-            checks.append((ref.get("skew_probe_tag") or "skew_probe", outs_skew, ref["skew_probe"]))
-        for tag, outs, wants in checks:
+            secondary_checks.append((ref.get("skew_probe_tag") or "skew_probe", outs_skew, ref["skew_probe"]))
+        for tag, outs, wants in secondary_checks:
             if len(outs) != len(names):
                 errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")
                 continue

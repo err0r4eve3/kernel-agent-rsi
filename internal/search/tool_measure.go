@@ -649,7 +649,10 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"], res["diag_hint"] = "FAIL_CORNER_CHECK", "Candidate failed parameter corner correctness or fell back to slow PyTorch eager on uncovered kwargs; see corner_error / errors."
 	case !passed:
 		hint := "At least one case is incorrect or was not measured; see errors."
-		if strings.Contains(joinedErrs, "[strided_view]") {
+		primaryCheckFailed := strings.Contains(joinedErrs, "[a]:") || strings.Contains(joinedErrs, "[b]:")
+		if primaryCheckFailed {
+			hint = "Primary numerical check failed on contiguous inputs [A]/[B] — fix core math/reductions in errors[0] first."
+		} else if strings.Contains(joinedErrs, "[strided_view]") {
 			hint = "Failed non-contiguous [strided_view] check (inputs are non-contiguous views padded with NaN canaries): pass explicit tensor.stride(0), tensor.stride(1), ... into @triton.jit and compute pointer offsets with real strides instead of assuming contiguous H*D or TOPK row strides (or guard non-contiguous views)."
 		}
 		res["verdict"], res["diag_hint"] = "FAIL_CHECK", hint

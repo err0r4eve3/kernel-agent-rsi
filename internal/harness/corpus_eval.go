@@ -71,7 +71,7 @@ func parseRulesFromTree(tree Tree) []VerifierRule {
 		}
 		var rules []VerifierRule
 		if json.Unmarshal([]byte(raw), &rules) == nil {
-			return rules
+			return withKnownScopes(rules)
 		}
 	}
 	return nil
@@ -88,7 +88,8 @@ func hasErrorDiag(diags []verify.LintDiagnostic) bool {
 }
 
 func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.PreflightPolicy, rules []VerifierRule, includeCoreT0 bool) (bool, error) {
-	if hasErrorDiag(CheckVerifierRules(src, rules)) {
+	target := ruleTargetOf(policy, nil)
+	if hasErrorDiag(CheckVerifierRules(src, target, forAnyTarget(target, rules))) {
 		return true, nil
 	}
 	if includeCoreT0 {

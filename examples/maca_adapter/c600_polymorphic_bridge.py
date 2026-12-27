@@ -291,7 +291,7 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
                 "label": c.get("label", ""),
                 "median_us": round(statistics.median(times_us), 3),
                 "samples_us": [round(x, 3) for x in times_us],
-                "flush_bytes": int(args.flush_bytes or manifest.get("cold_flush_bytes", 16 * 1024 * 1024)),
+                "flush_bytes": 0 if args.timing_mode == "warm" else int(args.flush_bytes or manifest.get("cold_flush_bytes", 16 * 1024 * 1024)),
             }
         )
     print(json.dumps({"mode": manifest["mode"], "results": rows}, sort_keys=True))
@@ -334,6 +334,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cases", default="all")
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--flush-bytes", type=int, default=0)
+    ap.add_argument("--timing-mode", default="cold")
     ap.add_argument("--atol", type=float, default=1e-2)
     ap.add_argument("--rtol", type=float, default=1e-2)
     ap.add_argument("--ir-file", default="")

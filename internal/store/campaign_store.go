@@ -107,8 +107,13 @@ func (d *DB) InsertReview(ctx context.Context, r Review) (int64, error) {
 		if err != nil {
 			return err
 		}
-		id, err = res.LastInsertId()
-		return err
+		if id, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && !r.Passed {
+			return revokeRejectedCampaign(ctx, conn, r.CampaignID)
+		}
+		return nil
 	})
 	return id, err
 }

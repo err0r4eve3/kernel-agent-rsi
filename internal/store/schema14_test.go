@@ -19,7 +19,7 @@ func schema13Ledger(t *testing.T) string {
 	if err := db.CreateCampaign(ctx, Campaign{ID: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.SaveSlowFastPair(ctx, SlowFastPair{CampaignID: "c", BottleneckTag: "b", BeforeSlice: "x", AfterSlice: "y", DiffHunk: "d", ArchTag: "sm_89", Verified: true, Active: true, MonotoneAllShapes: true, MonotoneChecked: true}); err != nil {
+	if _, ok, _, err := admitPair(ctx, db, SlowFastPair{CampaignID: "c", BottleneckTag: "b", BeforeSlice: "x", AfterSlice: "y", DiffHunk: "d", ArchTag: "sm_89", Verified: true, Active: true, MonotoneAllShapes: true}); err != nil || !ok {
 		t.Fatal(err)
 	}
 	if _, err := db.Raw().Exec(`INSERT INTO datarsi_trajectories (episode_id, campaign_id, chain_id, family, verdict, original_verdict, template_hash, difficulty_bucket, after_slice, diff_hunk, created_at)

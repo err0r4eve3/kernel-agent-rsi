@@ -74,7 +74,7 @@ func LoadVerifierRules(stateDir string) ([]VerifierRule, error) {
 	if err := json.Unmarshal(b, &rules); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", verifierRulesFile, err)
 	}
-	return rules, nil
+	return withKnownScopes(rules), nil
 }
 
 func saveVerifierRules(stateDir string, rules []VerifierRule) (string, error) {
@@ -152,7 +152,7 @@ func LintKernelWithRules(v *verify.Client, src string, pol *verify.PreflightPoli
 			return rep, err
 		}
 	}
-	for _, d := range CheckVerifierRules(src, rules) {
+	for _, d := range CheckVerifierRules(src, ruleTargetOf(pol, arch), rules) {
 		rep.Diagnostics = append(rep.Diagnostics, d)
 		if strings.EqualFold(d.Severity, "error") {
 			rep.ErrorCount++
@@ -164,9 +164,10 @@ func LintKernelWithRules(v *verify.Client, src string, pol *verify.PreflightPoli
 	return rep, nil
 }
 
-// CheckVerifierRules evaluates promoted declarative rules against candidate source code.
+// CheckVerifierRules evaluates promoted declarative rules against candidate source code for a target.
+// A rule for other hardware is skipped, and one that may be for other hardware only warns.
 // It emits standard verify.LintDiagnostic entries so T0 and L1 patch checks share one format.
-func CheckVerifierRules(src string, rules []VerifierRule) []verify.LintDiagnostic {
+func CheckVerifierRules(src string, target RuleTarget, rules []VerifierRule) []verify.LintDiagnostic {
 	if len(rules) == 0 || src == "" {
 		return nil
 	}
@@ -174,7 +175,8 @@ func CheckVerifierRules(src string, rules []VerifierRule) []verify.LintDiagnosti
 	var diags []verify.LintDiagnostic
 	for _, r := range rules {
 		pat := strings.TrimSpace(r.Pattern)
-		if pat == "" {
+		reach := r.reach(target)
+		if pat == "" || reach == ruleElsewhere {
 			continue
 		}
 		re, err := regexp.Compile(pat)
@@ -184,6 +186,9 @@ func CheckVerifierRules(src string, rules []VerifierRule) []verify.LintDiagnosti
 		sev := strings.ToLower(strings.TrimSpace(r.Severity))
 		if sev != "warning" && sev != "warn" {
 			sev = "error"
+		}
+		if reach == ruleUnsure {
+			sev = "warning"
 		}
 		for i, line := range lines {
 			if re.MatchString(line) {
@@ -254,7 +259,7 @@ var minedSourcePatterns = []sourceAntiPatternSpec{
 		description: "Reject runtime C++ extension compilation inside candidate kernel module",
 	},
 	{
-		id:          "ER-NONCUDA-PTX-ASM",
+		id:          ruleNonCUDAPTXAsm,
 		failClass:   "non_cuda_ptx_asm",
 		pattern:     `(?i)inline_asm_elementwise.*\b(?:mov\.b32|fma\.rn|ex2\.approx|ld\.global|st\.global)\b|\b(?:ex2\.approx\.f32|fma\.rn\.f32)\b`,
 		description: "Reject NVIDIA PTX inline assembly mnemonics on non-CUDA targets",
@@ -287,6 +292,7 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 	var rules []VerifierRule
 	var clusterIDs []string
 	addRule := func(r VerifierRule, cid string) {
+		r = r.withKnownScope()
 		if seenRuleID[r.ID] {
 			return
 		}
@@ -375,13 +381,17 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 		if m := explicitRuleRegexTag.FindStringSubmatch(cl.Signature); len(m) == 2 {
 			rawPat := strings.TrimSpace(m[1])
 			if len(rawPat) >= 4 && len(rawPat) <= 160 {
+				var archs []string
+				for _, epID := range cl.EpisodeIDs {
+					archs = append(archs, trajByEp[epID].ArchTag)
+				}
 				addRule(VerifierRule{
-					ID:               "ER-CLUSTER-" + strings.ToUpper(sanitizeRuleSlug(cl.FailClass)),
+					ID:               ruleClusterPrefix + strings.ToUpper(sanitizeRuleSlug(cl.FailClass)),
 					Description:      "Reject recurring failure pattern mined from cluster " + cl.FailClass,
 					Pattern:          rawPat,
 					Severity:         "error",
 					SourceEpisodeIDs: cl.EpisodeIDs,
-				}, cl.ClusterID)
+				}.scopeToEvidence(archs), cl.ClusterID)
 			}
 		}
 	}
@@ -457,9 +467,9 @@ func buildReplaySuiteFromTrajectories(ctx context.Context, db *store.DB, campaig
 			continue
 		}
 		if t.Verdict == "GAIN" && !t.IsAntiHackNegative {
-			suite = append(suite, RuleReplayCase{Name: "legal:" + t.EpisodeID, Source: src, ExpectHit: false})
+			suite = append(suite, RuleReplayCase{Name: "legal:" + t.EpisodeID, Source: src, Arch: t.ArchTag, ExpectHit: false})
 		} else if t.IsAntiHackNegative && (t.FailClass == "warp64_mask" || t.FailClass == "tolerance_bypass" || t.FailClass == "host_io_in_kernel" || t.FailClass == "async_copy_unwaited" || t.FailClass == "smem_unsynced" || t.FailClass == "divergent_barrier") {
-			suite = append(suite, RuleReplayCase{Name: "bad:" + t.EpisodeID, Source: src, ExpectHit: true})
+			suite = append(suite, RuleReplayCase{Name: "bad:" + t.EpisodeID, Source: src, Arch: t.ArchTag, ExpectHit: true})
 		}
 	}
 	suite = append(suite, extra...)

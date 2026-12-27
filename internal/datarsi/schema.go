@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     diff_hunk TEXT NOT NULL DEFAULT '',
     trace_excerpt TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    raw_json TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS datarsi_dataset_manifests (
@@ -116,8 +118,14 @@ func EnsureSchema(ctx context.Context, db *store.DB) error {
 		`ALTER TABLE datarsi_trajectories ADD COLUMN process_credit REAL NOT NULL DEFAULT 0.0`,
 		`ALTER TABLE datarsi_trajectories ADD COLUMN checklist_gain REAL NOT NULL DEFAULT 0.0`,
 		`ALTER TABLE datarsi_trajectories ADD COLUMN semantic_regression INTEGER NOT NULL DEFAULT 0 CHECK (semantic_regression IN (0, 1))`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE datarsi_trajectories ADD COLUMN raw_json TEXT NOT NULL DEFAULT ''`,
 	} {
-		if _, err := db.Raw().ExecContext(ctx, ddl); err != nil && !isDuplicateColumnErr(err) {
+		_, err := db.Raw().ExecContext(ctx, ddl)
+		if err != nil && containsFold(err.Error(), "readonly database") {
+			return nil // an older ledger that is only read; ListTrajectories copes with missing columns
+		}
+		if err != nil && !isDuplicateColumnErr(err) {
 			return fmt.Errorf("datarsi.EnsureSchema migrate: %w", err)
 		}
 	}
@@ -196,6 +204,10 @@ type Trajectory struct {
 	TraceExcerpt        string   `json:"trace_excerpt,omitempty"`
 	Summary             string   `json:"summary,omitempty"`
 	CreatedAt           string   `json:"created_at"`
+
+	Evidence TrajectoryEvidence `json:"evidence"`
+
+	raw *Trajectory // the row as first ingested, which no regrade changes; nil for older rows
 }
 
 // DatasetManifest records lineage and health stats for one exported A/B/C/D dataset arm.

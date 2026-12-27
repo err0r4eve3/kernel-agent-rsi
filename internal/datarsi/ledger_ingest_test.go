@@ -2,11 +2,13 @@ package datarsi
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -163,7 +165,7 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	}
 	_, _ = db.FinishSubmission(ctx, sScore.ID, store.SubmissionOutcome{
 		State:      store.SubmissionDone,
-		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":29.5,"weighted_sol":0.74}`,
+		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":29.5,"weighted_sol":0.74,"cases":[{"case":10,"verdict":"GAIN","gain_pct":29.5}]}`,
 	})
 	sConf, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "camp-conf-s0003", CampaignID: "camp-conf", DedupKey: "c3", Purpose: store.PurposeConfirm,
@@ -184,6 +186,20 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 		Text:        "repeated KP19 PTX asm on rocm",
 		Submissions: []string{"camp-conf-s0002"},
 	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before the campaign closes with a supported claim, its re-tested gain teaches nothing.
+	if rep, err := IngestCampaignLedger(ctx, db, campDir, IngestOptions{CampaignID: "camp-conf"}); err != nil || rep.MaskedCount != 2 {
+		t.Fatalf("an open campaign must keep its gains masked, got %+v err=%v", rep, err)
+	}
+	if cur, err := CurateOnline(ctx, db, OnlineCurateConfig{CampaignID: "camp-conf"}); err != nil || cur.PairsAdded != 0 {
+		t.Fatalf("an open campaign must not add pairs, got %+v err=%v", cur, err)
+	}
+	if _, err := db.InsertReview(ctx, store.Review{CampaignID: "camp-conf", Kind: "claim", TargetID: "camp-conf-s0002", Reviewer: store.ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateCampaignProgress(ctx, "camp-conf", new("camp-conf-s0002"), 0, "closed", new("done")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -218,5 +234,168 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	repR, err := IngestCampaignLedger(ctx, db, campDir, IngestOptions{CampaignID: "camp-conf"})
 	if err != nil || repR.MaskedCount != 2 {
 		t.Fatalf("a rejected claim must mask the score too, got %+v err=%v", repR, err)
+	}
+	// The rejection also withdraws what the campaign had already added.
+	pairs, err := db.QuerySlowFastPairs(ctx, "camp-conf", "", "", 10)
+	if err != nil || len(pairs) != 0 {
+		t.Fatalf("a rejected campaign keeps %d pairs, err=%v", len(pairs), err)
+	}
+	edges, err := db.QueryExperienceEdges(ctx, "camp-conf", "", "gain", 10)
+	if err != nil || len(edges) != 0 {
+		t.Fatalf("a rejected campaign keeps %d gain edges, err=%v", len(edges), err)
+	}
+	for _, scope := range []string{"camp-conf", "global"} {
+		bullets, err := db.ListActivePlaybookBullets(ctx, scope, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range bullets {
+			if b.Section == "win" {
+				t.Fatalf("a rejected campaign keeps the bullet %q", b.Content)
+			}
+		}
+	}
+}
+
+// A submission that never reached the timer has no speedup, whatever its parent gained.
+func TestUntimedChildGetsNoSlowdown(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct{ id, parent, result string }{
+		{"c-s0001", "root", `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":30}`},
+		{"c-s0002", "c-s0001", `{"verdict":"REJECTED_T0","reason":"missing return"}`},
+		{"c-s0003", "c-s0001", `{"verdict":"REGRESSION","gain_vs_baseline_pct":16}`},
+	} {
+		sub, _, err := db.ReserveSubmission(ctx, store.Submission{ID: s.id, CampaignID: "c", DedupKey: s.id, Purpose: "score", ParentID: s.parent, SourceSHA256: s.id, SourceExt: ".py"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: s.result}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := IngestCampaignLedger(ctx, db, "", IngestOptions{CampaignID: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	trajs, err := ListTrajectories(ctx, db, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]float64{}
+	for _, tr := range trajs {
+		got[tr.EpisodeID] = tr.SpeedupPct
+	}
+	if v, ok := got["c-s0002"]; !ok || v != 0 {
+		t.Errorf("untimed child: speedup %v (stored: %t), want 0", v, ok)
+	}
+	if v := got["c-s0003"]; v >= 0 {
+		t.Errorf("a measured slower child must keep its slowdown, got %v", v)
+	}
+}
+
+// Along the lineage of a re-tested champion every step teaches its own share, and the shares multiply to the re-test.
+func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct{ id, parent, purpose, result string }{
+		{"c-s0001", "root", "score", `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":50}`},
+		{"c-s0002", "c-s0001", "score", `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":55,"gain_vs_parent_pct":10}`},
+		{"c-s0003", "c-s0002", store.PurposeConfirm, `{"verdict":"CONFIRMED","champion":"c-s0002","gain_vs_baseline_pct":55}`},
+	} {
+		if _, _, err := db.ReserveSubmission(ctx, store.Submission{ID: s.id, CampaignID: "c", DedupKey: s.id, Purpose: s.purpose, ParentID: s.parent, SourceSHA256: s.id, SourceExt: ".py"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.FinishSubmission(ctx, s.id, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: s.result}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.InsertReview(ctx, store.Review{CampaignID: "c", Kind: "claim", TargetID: "c-s0002", Reviewer: store.ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateCampaignProgress(ctx, "c", new("c-s0002"), 0, "closed", new("done")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IngestCampaignLedger(ctx, db, "", IngestOptions{CampaignID: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	trajs, err := ListTrajectories(ctx, db, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"c-s0001": 50, "c-s0002": 10}
+	for _, tr := range trajs {
+		if w, ok := want[tr.EpisodeID]; ok {
+			delete(want, tr.EpisodeID)
+			if math.Abs(tr.SpeedupPct-w) > 1e-6 || !tr.Evidence.Confirmed {
+				t.Errorf("%s: %v%% (confirmed %t), want %v%%", tr.EpisodeID, tr.SpeedupPct, tr.Evidence.Confirmed, w)
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing steps %v", want)
+	}
+}
+
+// Memory holds the gains of campaigns that nobody confirmed. Importing it under another campaign must not teach them.
+func TestMemoryImportCannotPromoteACampaignSubmission(t *testing.T) {
+	ctx, tmp := t.Context(), t.TempDir()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ms, err := memory.Open(filepath.Join(tmp, "mem"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	const paired = `{"rows":[{"pairs_us":[[100,50],[100,50],[100,50],[100,50]]}],"verdicts":[{"verdict":"GAIN","candidate_mean_us":50,"control_mean_us":100,"mean_reduction_pct":50}]}`
+	for id, sub := range map[string]string{
+		"scr-2":         "far-s0007", // in the ledger of another machine
+		"run-far-s0008": "",          // from before episodes named their submission
+		"alone":         "cand-1",    // a standalone run, which vouches for its own re-test
+	} {
+		meta := map[string]string{memory.MetaArch: "gfx1100"}
+		if sub != "" {
+			meta[memory.MetaSubmissionID] = sub
+		}
+		if _, err := ms.AppendEpisode(memory.EpisodeInput{ID: id, Kind: "experiment", Family: "tiling", Verdict: "GAIN", Summary: "gain " + id,
+			ControlSrc: "a", CandidateSrc: "b " + id, PairedJSON: []byte(paired), Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := IngestMemoryStore(ctx, db, ms, IngestOptions{CampaignID: "default"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CurateOnline(ctx, db, OnlineCurateConfig{CampaignID: "default"}); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := db.QueryExperienceEdges(ctx, "", "", "gain", 10)
+	if err != nil || len(edges) != 1 || edges[0].EvidenceNodeID != "alone" {
+		t.Errorf("gain edges %+v err=%v, want only the standalone run", edges, err)
+	}
+	pairs, err := db.QuerySlowFastPairs(ctx, "", "", "", 10)
+	if err != nil || len(pairs) != 1 || pairs[0].AfterSlice != "b alone" {
+		t.Errorf("pairs %+v err=%v, want only the standalone run", pairs, err)
 	}
 }

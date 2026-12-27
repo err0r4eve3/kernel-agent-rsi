@@ -312,11 +312,13 @@ def parse_args(argv=None):
     ap.add_argument("--samples", type=int, default=15)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
+    ap.add_argument("--timing-mode", default="cold")
     return ap.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    cold = (args.timing_mode or "cold") == "cold"  # warm never flushes
     if args.cache_dir:
         os.environ["TRITON_CACHE_DIR"] = os.path.join(args.cache_dir, "triton")
     os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1")
@@ -489,6 +491,7 @@ def main(argv=None):
         inp_b = make_seeded(wl, seed + qb_off)
         inp_w = make_seeded(wl, seed + wup_off)
         times_us = []
+        flushes = 0
         try:
             with torch.no_grad():
                 for _ in range(max(1, args.warmup)):
@@ -498,7 +501,9 @@ def main(argv=None):
                 for s in range(samples):
                     base_in = inp_a if s % 2 == 0 else inp_b
                     call_in = clone_args(base_in)
-                    flush_buf.fill_(42)
+                    if cold:
+                        flush_buf.fill_(42)
+                        flushes += 1
                     torch.cuda.synchronize()
                     e0 = torch.cuda.Event(enable_timing=True)
                     e1 = torch.cuda.Event(enable_timing=True)
@@ -531,7 +536,7 @@ def main(argv=None):
         rec = {
             "samples_us": times_us,
             "gpu_event_us": med,
-            "pre_call_flushes": len(times_us),
+            "pre_call_flushes": flushes,
             "storage_alias_free": al_err is None,
             "output_layout_passed": lay_err is None,
         }
@@ -584,7 +589,8 @@ def main(argv=None):
             b_first = pat[p % len(pat)] == 1
             order = ((fn_b, ib, tb), (fn_a, ia, ta)) if b_first else ((fn_a, ia, ta), (fn_b, ib, tb))
             for fn_cur, ic, bucket in order:
-                flush_buf.fill_(42)
+                if cold:
+                    flush_buf.fill_(42)
                 torch.cuda.synchronize()
                 e0 = torch.cuda.Event(enable_timing=True)
                 e1 = torch.cuda.Event(enable_timing=True)

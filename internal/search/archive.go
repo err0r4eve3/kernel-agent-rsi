@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
@@ -53,6 +54,8 @@ type Candidate struct {
 	Confirmed      *bool    `json:"confirmed,omitempty"`
 	ConfirmGainPct *float64 `json:"confirm_gain_pct,omitempty"`
 	ConfirmReason  string   `json:"confirm_reason,omitempty"`
+	// ConfirmEvidence binds a passed re-test to its raw samples; the closing review checks them against it.
+	ConfirmEvidence *funnel.RetestEvidence `json:"confirm_evidence,omitempty"`
 	// StaleSource says why the source file no longer holds the measured code (set on resume).
 	StaleSource string `json:"stale_source,omitempty"`
 	// Non-monotonic staging metadata (inspired by K-Search multi-step structural refactors).
@@ -663,9 +666,17 @@ type persistedArchive struct {
 
 // Save atomically persists the archive (including lineage & per-case specialists) for resume.
 func (a *Archive) Save(path string) error {
+	b, err := a.marshal()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+}
+
+func (a *Archive) marshal() ([]byte, error) {
 	bestIDs := make(map[int]string, len(a.PerCaseBest))
 	for cid, c := range a.PerCaseBest {
 		if c != nil {
@@ -684,11 +695,7 @@ func (a *Archive) Save(path string) error {
 		All:               a.All,
 		PerCaseBestIDs:    bestIDs,
 	}
-	b, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return json.MarshalIndent(doc, "", "  ")
 }
 
 // LoadArchive restores a previously saved archive and rebuilds lookup maps and island grids.

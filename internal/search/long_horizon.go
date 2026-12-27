@@ -16,6 +16,7 @@ import (
 // L0 SQLite SlowFastPair/ExperienceEdge/Playbook primitives into long-horizon RunOptimize loops.
 type longHorizonEngine struct {
 	pop                   *evo.Population
+	islands               int
 	grid                  *evo.BehaviorGrid
 	puct                  evo.EntropicPUCTPolicy
 	ensemble              *evo.EnsembleBandit
@@ -32,25 +33,62 @@ type longHorizonEngine struct {
 	lastRecalledBulletIDs []string
 	lastRecalledExpIDs    []string
 	baselineUs            map[int]float64 // shared with optimizeRun, guarded by its mu
-	deferGains            bool            // gains are stored by storeGain after the champion re-test
 }
 
-func newLongHorizonEngine(ctx context.Context, db *store.DB, campaignID, archTag string, numIslands int) *longHorizonEngine {
-	if numIslands < 2 {
-		numIslands = 2
-	}
-	pop := evo.NewPopulation(evo.PopulationConfig{
+func newLongHorizonPopulation(numIslands int) *evo.Population {
+	return evo.NewPopulation(evo.PopulationConfig{
 		NumIslands:          numIslands,
 		ResetInterval:       12,
 		CascadePlateauTurns: 4,
 		MaxPopulationAge:    40,
 		BeamWidth:           3,
 	})
+}
+
+// replay rebuilds the population, its plateau count and the elite grid from the archived candidates, in the
+// order in which they were judged. A campaign judges each submission in a new process.
+func (lh *longHorizonEngine) replay(arch *Archive) {
+	if lh == nil || arch == nil || !slices.ContainsFunc(arch.All, func(c *Candidate) bool { return c.ID != "root" }) {
+		return
+	}
+	lh.pop, lh.grid = newLongHorizonPopulation(lh.islands), evo.NewBehaviorGrid()
+	for _, c := range arch.All {
+		if c.ID != "root" && c.StaleSource == "" && prunedFrom(c.ID) == "" {
+			lh.place(*c)
+		}
+	}
+	lh.lastResets = lh.pop.ResetsCount()
+	lh.inPlateauActive = lh.pop.CascadeTier() == "strong"
+}
+
+// place puts a judged candidate into the population and, when accepted there, into the elite grid.
+func (lh *longHorizonEngine) place(cand Candidate) {
+	node := evo.Node{
+		ID:           cand.ID,
+		ParentID:     cand.ParentID,
+		Island:       cand.Island,
+		Family:       cand.Family,
+		Strategy:     cand.Family,
+		CaseSpeedups: caseSpeedups(cand, lh.baselineUs),
+		Objective:    cand.SpeedupPct,
+		Valid:        cand.Valid,
+	}
+	if accepted, _ := lh.pop.Record(node); accepted {
+		lh.grid.Insert(&node, evo.BucketizeBehavior(cand.RegsPerThread, cand.SMemBytes, cand.Family))
+	}
+}
+
+func newLongHorizonEngine(ctx context.Context, db *store.DB, campaignID, archTag string, numIslands int) *longHorizonEngine {
+	if numIslands < 2 {
+		numIslands = 2
+	}
+	pop := newLongHorizonPopulation(numIslands)
 	if db != nil && campaignID != "" {
 		_ = pop.LoadFromStore(ctx, db, campaignID)
 	}
 	lh := &longHorizonEngine{
 		pop:        pop,
+		islands:    numIslands,
 		grid:       evo.NewBehaviorGrid(),
 		puct:       evo.EntropicPUCTPolicy{Beta: 2.0, CPUCT: 1.2},
 		ensemble:   evo.NewEnsembleBandit([]string{"entropic_puct", "deep_sweep", "bandit_explore"}, 1.414),
@@ -163,36 +201,7 @@ func (lh *longHorizonEngine) Observe(
 	if lh == nil {
 		return
 	}
-	node := evo.Node{
-		ID:           cand.ID,
-		ParentID:     cand.ParentID,
-		Island:       cand.Island,
-		Family:       cand.Family,
-		Strategy:     cand.Family,
-		Code:         candSrc,
-		CodeLen:      len(candSrc),
-		CaseSpeedups: caseSpeedups(cand, lh.baselineUs),
-		Objective:    cand.SpeedupPct,
-		Valid:        cand.Valid,
-	}
-	accepted, _ := lh.pop.Record(node)
-	if accepted {
-		regs := 0
-		smem := 0
-		if diag != nil {
-			if diag.MaxRegistersPerThread != nil {
-				regs = int(*diag.MaxRegistersPerThread)
-			}
-			for _, gr := range diag.GenericResources {
-				if int(gr.SmemBytes) > smem {
-					smem = int(gr.SmemBytes)
-				}
-			}
-		}
-		coords := evo.BucketizeBehavior(regs, smem, cand.Family)
-		nCopy := node
-		lh.grid.Insert(&nCopy, coords)
-	}
+	lh.place(cand)
 	if lh.pop.ResetsCount() > lh.lastResets {
 		lh.lastResets = lh.pop.ResetsCount()
 		sum.Telemetry.PlateauEscapes++
@@ -200,7 +209,7 @@ func (lh *longHorizonEngine) Observe(
 
 	open := undecided(cand)
 	if open {
-		lh.lastEscapeArm, lh.lastRecalledPairIDs, lh.lastRecalledBulletIDs = "", nil, nil
+		lh.lastEscapeArm = ""
 	}
 	if lh.lastEscapeArm != "" && lh.ensemble != nil {
 		reward := cand.SpeedupPct
@@ -214,30 +223,13 @@ func (lh *longHorizonEngine) Observe(
 		lh.lastEscapeArm = ""
 	}
 	if lh.storeDB != nil && lh.campaignID != "" && !open {
-		// 1. Feed back retrieval outcome for previously recalled pairs (Q1/Q2 update + 3-fail deactivation).
-		if len(lh.lastRecalledPairIDs) > 0 {
-			compiledOK := failClass != "compile"
-			gained := cand.Valid && cand.SpeedupPct > 0
-			for _, pid := range lh.lastRecalledPairIDs {
-				_ = lh.storeDB.RecordPairRetrievalOutcome(ctx, pid, compiledOK, gained)
-			}
-			lh.lastRecalledPairIDs = nil
-		}
-
-		lh.lastRecalledBulletIDs = nil
-
-		// 2. A gain becomes experience now, or after the champion re-test when that is on.
+		// A gain becomes shared experience when the campaign closes (runCloseEpochRSI), and settleLocked scores the
+		// recalled experience that a submission was shown.
 		marginalPct := cand.SpeedupPct
 		if cand.ParentID != "" && cand.ParentID != "root" {
 			marginalPct = cand.ParentDeltaPct
 		}
-		if cand.Valid && marginalPct > 0 {
-			if !lh.deferGains {
-				step := cand
-				step.SpeedupPct = marginalPct
-				lh.storeGain(ctx, step, parentSrc, candSrc, sum)
-			}
-		} else if !cand.Valid || marginalPct < 0 {
+		if !cand.Valid || marginalPct < 0 {
 			outcome := "loss"
 			if !cand.Valid && cand.Verdict != "REGRESSION_VS_PARENT" {
 				outcome = "fail"
@@ -296,64 +288,6 @@ func (lh *longHorizonEngine) Observe(
 		} else {
 			lh.activeHint = ""
 		}
-	}
-}
-
-// storeGain writes a verified gain, with SpeedupPct relative to the parent, to the slow-fast pairs (after the anti-poisoning admission check),
-// the experience edges, and the playbook.
-func (lh *longHorizonEngine) storeGain(ctx context.Context, cand Candidate, parentSrc, candSrc string, sum *OptimizeSummary) {
-	if lh == nil || lh.storeDB == nil || lh.campaignID == "" {
-		return
-	}
-	diffHunk := memory.UnifiedDiff(cand.ParentID, cand.ID, parentSrc, candSrc)
-	if len(diffHunk) > 1000 {
-		diffHunk = diffHunk[:1000] + "\n...[truncated]"
-	}
-	monotone := true
-	for _, v := range cand.CaseVerdicts {
-		uv := strings.ToUpper(strings.TrimSpace(v))
-		if uv == "REGRESSION" || uv == "INCORRECT" {
-			monotone = false
-			break
-		}
-	}
-	if _, admitted, _, err := lh.storeDB.AdmitSlowFastPair(ctx, store.SlowFastPair{
-		CampaignID:        lh.campaignID,
-		BottleneckTag:     memory.InferBottleneckTag(cand.Family, "", ""),
-		Family:            cand.Family,
-		ArchTag:           lh.archTag,
-		WaveWidth:         lh.waveWidth,
-		DiffHunk:          diffHunk,
-		SOLDelta:          cand.SpeedupPct / 100.0,
-		SpeedupPct:        cand.SpeedupPct,
-		Verified:          true,
-		MonotoneAllShapes: monotone,
-		AnomalyAudit:      cand.AnomalyAudit,
-		LibEffPct:         cand.LibEffPct,
-		RooflineRho:       cand.RooflineRho,
-	}); err == nil && admitted {
-		sum.Telemetry.SlowFastPairsSaved++
-	}
-	_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
-		CampaignID:     lh.campaignID,
-		BottleneckTag:  memory.InferBottleneckTag(cand.Family, "", ""),
-		Strategy:       cand.Family,
-		Outcome:        "gain",
-		SOLDelta:       cand.SpeedupPct / 100.0,
-		EvidenceNodeID: cand.ID,
-	})
-	archLabel := lh.archTag
-	if archLabel == "" {
-		archLabel = "unknown-arch"
-	}
-	bullet := "Verified gain [" + archLabel + "] via " + cand.Family + " (" + cand.ID + ")"
-	if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
-		Action:  "add",
-		Scope:   "global",
-		Section: cand.Family,
-		Content: bullet,
-	}}); err == nil {
-		sum.Telemetry.PlaybookBulletsApplied++
 	}
 }
 

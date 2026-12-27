@@ -19,7 +19,7 @@ func TestRSIEventsReplayToPresentCounters(t *testing.T) {
 		}
 	}
 	add := func(scope, content string) PlaybookDelta {
-		return PlaybookDelta{Action: "add", Scope: scope, Section: "win", Content: content}
+		return PlaybookDelta{Action: "add", Scope: scope, Section: "lesson", Content: content}
 	}
 	must(db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{add("c1", "a"), add("c1", "b"), add("c1", "b"), add("global", "[unknown-arch] x"), add("global", "[sm_89] x")}))
 	bullets, err := db.ListActivePlaybookBullets(ctx, "c1", 10)

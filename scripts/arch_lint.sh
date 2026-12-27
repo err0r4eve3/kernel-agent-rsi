@@ -1,6 +1,6 @@
 #!/bin/sh
 # arch_lint.sh - Zero-Python architecture boundary enforcer for kernel-agent-rsi.
-# Reads docs/arch-contract.json and enforces rules A1-A9.
+# Reads docs/arch-contract.json and enforces rules A1-A10.
 #
 # Usage:
 #   ./scripts/arch_lint.sh [repo_root]
@@ -287,6 +287,28 @@ run_lint() {
     fails=$((fails + a9_bad))
   fi
 
+  # A10: Positive examples are stored only by store.PromoteGain, which demands a confirmed, reviewed gain.
+  a10_bad=0
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/store/*) pat='(Save|Admit)SlowFastPair\(' ;;
+        internal/datarsi/online_curate.go) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)' ;;
+        *) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)|Section:[[:space:]]*"win"|"Verified gain \[' ;;
+      esac
+      if grep -qE "$pat" "$f"; then
+        echo "FAIL [A10 promotion-bypass] $rel must store positive examples through internal/store PromoteGain"
+        a10_bad=$((a10_bad + 1))
+      fi
+    done < "$tmp_files"
+  fi
+  if [ "$a10_bad" -eq 0 ]; then
+    echo "PASS [A10 single-promotion-path]"
+  else
+    fails=$((fails + a10_bad))
+  fi
+
   # A8: Frozen package import isolation (prevent new callers of frozen packages).
   a8_bad=0
   frozen_pkgs=$(json_str_array "$contract" "frozen_packages")
@@ -383,7 +405,7 @@ run_selftest() {
 }
 EOF
   printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
-  printf 'package frozen\nfunc Legacy(){}\n' > "$bad/internal/frozen/f.go"
+  printf 'package frozen\nfunc Legacy(){ db.SaveSlowFastPair(ctx, p) }\n' > "$bad/internal/frozen/f.go"
   printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
   printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9); _ = syscall.Flock(1, syscall.LOCK_EX) }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
@@ -393,7 +415,7 @@ EOF
 
   bad_out=$(run_lint "$bad" 2>&1 || true)
   st_fail=0
-  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]"; do
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]" "FAIL [A10 promotion-bypass]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
       echo "SELFTEST FAIL: expected '$m'"
       echo "$bad_out"
@@ -436,7 +458,7 @@ EOF
     st_fail=1
   fi
   if [ "$st_fail" -eq 0 ]; then
-    echo "arch_lint selftest OK (A1-A9 bad samples caught, good fixture clean)"
+    echo "arch_lint selftest OK (A1-A10 bad samples caught, good fixture clean)"
     return 0
   fi
   return 1

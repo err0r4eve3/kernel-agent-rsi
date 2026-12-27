@@ -341,22 +341,26 @@ func ParseShadowCampaignMetric(campaignDir, reportJSONPath string) (HarnessCaseM
 }
 
 func parseEvalCommandOutput(stdout []byte) (HarnessCaseMetric, error) {
+	var m HarnessCaseMetric
+	found := false
 	lines := bytes.Split(bytes.TrimSpace(stdout), []byte("\n"))
-	for i := len(lines) - 1; i >= 0; i-- {
+	for i := len(lines) - 1; i >= 0 && !found; i-- {
 		line := bytes.TrimSpace(lines[i])
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var m HarnessCaseMetric
-		if err := json.Unmarshal(line, &m); err == nil {
-			if m.Calls <= 0 && (m.InputTokens > 0 || m.OutputTokens > 0) {
-				m.Calls = 1
-			}
-			return m, nil
+		var rec HarnessCaseMetric
+		if json.Unmarshal(line, &rec) == nil {
+			m, found = rec, true
 		}
 	}
-	var m HarnessCaseMetric
-	if err := json.Unmarshal(bytes.TrimSpace(stdout), &m); err != nil {
+	if !found {
+		if err := json.Unmarshal(bytes.TrimSpace(stdout), &m); err != nil {
+			return HarnessCaseMetric{}, err
+		}
+	}
+	m, err := m.normalized()
+	if err != nil {
 		return HarnessCaseMetric{}, err
 	}
 	if m.Calls <= 0 && (m.InputTokens > 0 || m.OutputTokens > 0) {

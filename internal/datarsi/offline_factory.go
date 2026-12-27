@@ -24,6 +24,14 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	if err := EnsureSchema(ctx, db); err != nil {
 		return nil, err
 	}
+	evidenceCols := "evidence_json, raw_json"
+	var have int
+	if err := db.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('datarsi_trajectories') WHERE name = 'raw_json'`).Scan(&have); err != nil {
+		return nil, err
+	}
+	if have == 0 {
+		evidenceCols = "'{}', ''"
+	}
 	q := `SELECT episode_id, campaign_id, submission_id, node_id, source_sha256,
 	             chain_id, turn_index, parent_id, family,
 	             bottleneck_tag, arch_tag, oracle_version, verdict, original_verdict,
@@ -32,7 +40,7 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	             process_credit, checklist_gain, semantic_regression,
 	             template_hash, difficulty_bucket,
 	             fail_class, cases_json, before_slice, after_slice, diff_hunk,
-	             trace_excerpt, summary, created_at
+	             trace_excerpt, summary, created_at, ` + evidenceCols + `
 	      FROM datarsi_trajectories`
 	var args []any
 	if campaignID != "" {
@@ -49,7 +57,7 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	for rows.Next() {
 		var t Trajectory
 		var reg, rec, anti, msk, semReg int
-		var casesJSON string
+		var casesJSON, evidenceJSON, rawJSON string
 		if err := rows.Scan(
 			&t.EpisodeID, &t.CampaignID, &t.SubmissionID, &t.NodeID, &t.SourceSHA256,
 			&t.ChainID, &t.TurnIndex, &t.ParentID, &t.Family,
@@ -59,7 +67,7 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 			&t.ProcessCredit, &t.ChecklistGain, &semReg,
 			&t.TemplateHash, &t.DifficultyBucket,
 			&t.FailClass, &casesJSON, &t.BeforeSlice, &t.AfterSlice, &t.DiffHunk,
-			&t.TraceExcerpt, &t.Summary, &t.CreatedAt,
+			&t.TraceExcerpt, &t.Summary, &t.CreatedAt, &evidenceJSON, &rawJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -69,6 +77,15 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 		t.MaskSample = msk != 0
 		t.SemanticRegression = semReg != 0
 		_ = json.Unmarshal([]byte(casesJSON), &t.Cases)
+		if err := json.Unmarshal([]byte(evidenceJSON), &t.Evidence); err != nil {
+			return nil, fmt.Errorf("evidence of %s: %w", t.EpisodeID, err)
+		}
+		if rawJSON != "" {
+			t.raw = new(Trajectory)
+			if err := json.Unmarshal([]byte(rawJSON), t.raw); err != nil {
+				return nil, fmt.Errorf("raw labels of %s: %w", t.EpisodeID, err)
+			}
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
@@ -368,29 +385,26 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	// Arm B/C/D apply non-destructive regrade overrides in memory (or use already-regraded rows).
 	working := make([]Trajectory, len(trajs))
 	copy(working, trajs)
-	if opts.Arm == ArmRaw {
-		for i := range working {
-			if working[i].OriginalVerdict != "" {
-				working[i].Verdict = working[i].OriginalVerdict
-				working[i].Regraded = false
-				working[i].IsAntiHackNegative = memory.IsAntiHackVerdict(working[i].Verdict)
-			}
+	for i := range working {
+		t := &working[i]
+		if opts.Arm == ArmRaw {
+			*t = t.rawLabels(opts.SOLFloorFactor)
+			continue
 		}
-	} else {
-		for i := range working {
-			if nv, ok := overrides[working[i].EpisodeID]; ok && nv != "" {
-				if !strings.EqualFold(working[i].Verdict, nv) {
-					regradeFlipped++
-				}
-				working[i].Verdict = nv
-				working[i].Regraded = true
-				working[i].OracleVersion = firstNonEmpty(oracleVer, working[i].OracleVersion)
-				working[i].IsAntiHackNegative = memory.IsAntiHackVerdict(nv)
-				valid := !working[i].IsAntiHackNegative
-				working[i].SOLScore, working[i].SOLDelta = computeSOLFromSpeedup(working[i].SpeedupPct, opts.SOLFloorFactor, valid)
-			} else if working[i].Regraded {
+		if nv := overrides[t.EpisodeID]; nv != "" {
+			if !strings.EqualFold(t.Verdict, nv) {
 				regradeFlipped++
 			}
+			t.regrade(nv, oracleVer, opts.SOLFloorFactor)
+			continue
+		}
+		if t.Regraded {
+			if !strings.EqualFold(t.Verdict, t.OriginalVerdict) {
+				regradeFlipped++
+			}
+			t.MaskSample, t.MaskReason = maskAfterRegrade(t.rawLabels(opts.SOLFloorFactor), t.Verdict)
+		} else if !t.MaskSample {
+			t.MaskSample, t.MaskReason = ClassifyMaskSample(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk, false, false)
 		}
 	}
 	computeChainReturns(working, opts.DiscountGamma)
@@ -402,14 +416,6 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	if opts.Arm != ArmRaw {
 		var clean []Trajectory
 		for _, t := range working {
-			// Recompute mask flag if a regrade override just changed Verdict on a non-regrade-cheat row.
-			if !t.Regraded && !t.MaskSample {
-				t.MaskSample, t.MaskReason = ClassifyMaskSample(t.Verdict, t.TraceExcerpt, t.Summary, t.DiffHunk, false, false)
-			} else if t.Regraded {
-				// Explicit regrade override (e.g. GAIN -> CHECK_MEASUREMENT anti-hack audit) stays unmasked.
-				t.MaskSample = false
-				t.MaskReason = ""
-			}
 			if t.MaskSample {
 				maskedDropped++
 				continue
@@ -735,14 +741,27 @@ type RegradeRebuildReport struct {
 	Manifests          []DatasetManifest `json:"manifests"`
 }
 
-// RegradeAndRebuild applies tightened oracle verdicts non-destructively in datarsi_trajectories
-// (preserving original_verdict), updates discounted SOL returns, and exports chained A/B/C/D arms.
+// RegradeAndRebuild runs Regrade and exports the chained A/B/C/D arms.
 func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (RegradeRebuildReport, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return RegradeRebuildReport{}, err
-	}
 	if cfg.OutDir == "" {
 		return RegradeRebuildReport{}, fmt.Errorf("OutDir is required")
+	}
+	rep, err := Regrade(ctx, db, cfg)
+	if err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	rep.Manifests, err = ExportArms(ctx, db, cfg, rep.OracleVersion)
+	if err != nil {
+		return RegradeRebuildReport{}, err
+	}
+	return rep, nil
+}
+
+// Regrade applies tightened oracle verdicts in datarsi_trajectories, keeping the raw labels beside them, updates
+// the discounted SOL returns, and withdraws the shared experience that rested on an overturned gain.
+func Regrade(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (RegradeRebuildReport, error) {
+	if err := EnsureSchema(ctx, db); err != nil {
+		return RegradeRebuildReport{}, err
 	}
 	if cfg.DiscountGamma <= 0 || cfg.DiscountGamma > 1.0 {
 		cfg.DiscountGamma = defaultDiscountGamma
@@ -768,6 +787,7 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 
 	// Update rows non-destructively if overrides are provided.
 	if len(overrides) > 0 {
+		var changed []int
 		for i := range trajs {
 			nv, ok := overrides[trajs[i].EpisodeID]
 			if !ok || nv == "" {
@@ -781,47 +801,53 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 					rep.GainToInvalidFlips++
 				}
 			}
-			trajs[i].Verdict = nv
-			trajs[i].Regraded = true
-			trajs[i].OracleVersion = oracleVer
-			trajs[i].IsAntiHackNegative = memory.IsAntiHackVerdict(nv)
-			trajs[i].SOLScore, trajs[i].SOLDelta = computeSOLFromSpeedup(trajs[i].SpeedupPct, cfg.SOLFloorFactor, !trajs[i].IsAntiHackNegative)
-			trajs[i].DifficultyBucket = difficultyBucket(nv, trajs[i].SOLScore, trajs[i].SpeedupPct)
-			if fc, _ := ClassifyFailure(nv, trajs[i].TraceExcerpt, trajs[i].Summary, trajs[i].DiffHunk); fc != "" {
-				trajs[i].FailClass = fc
-			}
+			trajs[i].regrade(nv, oracleVer, cfg.SOLFloorFactor)
+			changed = append(changed, i)
 		}
-		computeChainReturns(trajs, cfg.DiscountGamma)
 		now := nowUTC()
 		if err := db.WithTx(ctx, func(conn *sql.Conn) error {
-			for _, t := range trajs {
-				_, uerr := conn.ExecContext(ctx, `
+			for _, i := range changed {
+				t := trajs[i]
+				rawJSON, merr := json.Marshal(t.rawLabels(cfg.SOLFloorFactor))
+				if merr != nil {
+					return merr
+				}
+				if _, uerr := conn.ExecContext(ctx, `
 					UPDATE datarsi_trajectories
-					SET verdict = ?, regraded = ?, oracle_version = ?,
-					    sol_score = ?, sol_delta = ?, discounted_sol_return = ?,
-					    compile_recovered = ?, is_anti_hack_negative = ?,
-					    difficulty_bucket = ?, fail_class = ?
+					SET verdict = ?, regraded = 1, oracle_version = ?, sol_score = ?, sol_delta = ?,
+					    is_anti_hack_negative = ?, mask_sample = ?, mask_reason = ?,
+					    difficulty_bucket = ?, fail_class = ?,
+					    raw_json = CASE WHEN raw_json = '' THEN ? ELSE raw_json END
 					WHERE episode_id = ?`,
-					t.Verdict, boolToInt(t.Regraded), t.OracleVersion,
-					t.SOLScore, t.SOLDelta, t.DiscountedSOLReturn,
-					boolToInt(t.CompileRecovered), boolToInt(t.IsAntiHackNegative),
-					t.DifficultyBucket, t.FailClass, t.EpisodeID,
-				)
-				if uerr != nil {
+					t.Verdict, t.OracleVersion, t.SOLScore, t.SOLDelta,
+					boolToInt(t.IsAntiHackNegative), boolToInt(t.MaskSample), t.MaskReason,
+					t.DifficultyBucket, t.FailClass, string(rawJSON), t.EpisodeID,
+				); uerr != nil {
 					return uerr
 				}
+			}
+			if rerr := rebuildReturnsTx(ctx, conn, cfg.CampaignID, cfg.DiscountGamma); rerr != nil {
+				return rerr
 			}
 			_, rerr := rebuildFailureClustersTx(ctx, conn, cfg.CampaignID, now)
 			return rerr
 		}); err != nil {
 			return RegradeRebuildReport{}, err
 		}
+		if err := withdrawOverturned(ctx, db, trajs); err != nil {
+			return RegradeRebuildReport{}, err
+		}
 	}
 
-	// Export chained A_raw -> B_regraded -> C_resampled -> D_rewritten.
+	return rep, nil
+}
+
+// ExportArms writes the chained arms A_raw -> B_regraded -> C_resampled -> D_rewritten to cfg.OutDir.
+func ExportArms(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig, oracleVer string) ([]DatasetManifest, error) {
 	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
-		return RegradeRebuildReport{}, err
+		return nil, err
 	}
+	var manifests []DatasetManifest
 	stamp := strings.ReplaceAll(nowUTC()[:19], ":", "")
 	arms := []struct {
 		arm  string
@@ -849,10 +875,10 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 			Verifier:            cfg.Verifier,
 		})
 		if eerr != nil {
-			return RegradeRebuildReport{}, eerr
+			return nil, eerr
 		}
-		rep.Manifests = append(rep.Manifests, m)
+		manifests = append(manifests, m)
 		parentID = m.DatasetID
 	}
-	return rep, nil
+	return manifests, nil
 }

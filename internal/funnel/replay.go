@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -33,6 +34,7 @@ type ReplayOutcome struct {
 	CasePairs      int    `json:"case_pairs"`            // timing pairs used, summed over cases
 	OutOfData      bool   `json:"out_of_data,omitempty"` // the policy wanted more pairs than were recorded
 	Confirmed      *bool  `json:"confirmed,omitempty"`   // result of the independent re-test, when one exists
+	Ambiguous      bool   `json:"ambiguous,omitempty"`   // matching re-tests disagree, so Confirmed is unset
 }
 
 // ReplayPolicyReport summarizes one policy.
@@ -106,11 +108,18 @@ func LoadRecording(path string) ([]ScreenRecord, error) {
 // it says nothing about candidates that another policy would have proposed next.
 func Replay(vc *verify.Client, records []ScreenRecord, policies []ReplayPolicy) (ReplayReport, error) {
 	rep := ReplayReport{Records: len(records), Mismatches: []string{}}
-	confirmed := map[string]bool{}
+	retests := map[string]retestResult{}
 	for _, r := range records {
-		if r.Confirmation && r.CandidateSHA256 != "" {
-			confirmed[r.CandidateSHA256] = r.Passed
+		key, ok := retestKeyOf(r)
+		if !r.Confirmation || !ok {
+			continue
 		}
+		res, seen := retests[key]
+		if !seen {
+			res.passed = r.Passed
+		}
+		res.ambiguous = res.ambiguous || res.passed != r.Passed
+		retests[key] = res
 	}
 	var usable []ScreenRecord
 	for _, r := range records {
@@ -119,11 +128,11 @@ func Replay(vc *verify.Client, records []ScreenRecord, policies []ReplayPolicy) 
 		}
 		usable = append(usable, r)
 		if r.Schema != "" {
-			passed, err := rejudge(vc, r)
+			agg, _, err := rejudge(vc, r)
 			if err != nil {
 				return rep, fmt.Errorf("replay %s: %w", r.ID, err)
 			}
-			if passed != r.Passed {
+			if agg.Pass() != r.Passed {
 				rep.Mismatches = append(rep.Mismatches, r.ID)
 			}
 		}
@@ -142,16 +151,25 @@ func Replay(vc *verify.Client, records []ScreenRecord, policies []ReplayPolicy) 
 			if err != nil {
 				return rep, fmt.Errorf("replay %s under %s: %w", r.ID, pol.Name, err)
 			}
-			if ok, tested := confirmed[r.CandidateSHA256]; tested {
-				out.Confirmed = &ok
+			if key, ok := retestKeyOf(r); ok {
+				if res, tested := retests[key]; tested {
+					if res.ambiguous {
+						out.Ambiguous = true
+					} else {
+						out.Confirmed = &res.passed
+					}
+				}
 			}
 			pr.Screens++
 			pr.CasePairs += out.CasePairs
-			if out.Passed != r.Passed {
-				pr.Changed++
-			}
+			// A decision that lacked samples is listed but not compared with other policies.
 			if out.OutOfData {
 				pr.OutOfData++
+				pr.Outcomes = append(pr.Outcomes, out)
+				continue
+			}
+			if out.Passed != r.Passed {
+				pr.Changed++
 			}
 			if out.Passed {
 				pr.Passed++
@@ -171,11 +189,23 @@ func Replay(vc *verify.Client, records []ScreenRecord, policies []ReplayPolicy) 
 	return rep, nil
 }
 
+type retestResult struct{ passed, ambiguous bool }
+
+// retestKeyOf is false for records that predate a part of the identity; they match nothing.
+func retestKeyOf(r ScreenRecord) (string, bool) {
+	if r.Run == "" || r.ControlSHA256 == "" || r.CandidateSHA256 == "" || len(r.Cases) == 0 || r.Protocol == "" {
+		return "", false
+	}
+	cases := slices.Clone(r.Cases)
+	slices.Sort(cases)
+	return strings.Join([]string{r.Run, r.ControlSHA256, r.CandidateSHA256, fmt.Sprint(cases), r.Protocol}, "\x00"), true
+}
+
 // rejudge repeats the recorded decision with the recorded options and all samples.
-func rejudge(vc *verify.Client, r ScreenRecord) (bool, error) {
+func rejudge(vc *verify.Client, r ScreenRecord) (Aggregate, []verify.VerdictResult, error) {
 	vres, err := vc.Verdict(r.Rows, r.Options)
 	if err != nil {
-		return false, err
+		return Aggregate{}, nil, err
 	}
 	applyOrderBiasGuard(vres.Verdicts, longestSchedule(r.Rows), r.Options.FloorPct)
 	restoreVetoes(r, vres.Verdicts)
@@ -184,7 +214,7 @@ func rejudge(vc *verify.Client, r ScreenRecord) (bool, error) {
 		g := evaluateGuardrail(r.Rows, vres.Verdicts, r.CaseWeights, r.ObjectiveMode, r.GuardrailPct, r.Options, r.Looks)
 		agg.Guardrail = &g
 	}
-	return agg.Pass(), nil
+	return agg, vres.Verdicts, nil
 }
 
 // restoreVetoes keeps a recorded CHECK_MEASUREMENT: the physics limits behind it are not part of the

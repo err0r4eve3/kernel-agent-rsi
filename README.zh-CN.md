@@ -234,7 +234,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 |---|---|
 | `scripts/install_codex_bundle.sh`（`make install`，离线包内为 `./install.sh`） | 安装两个二进制、`kb/`、`hardware/`、`docs/`、`templates/`、`examples/`、`skills/kernel-agent-rsi/` 并注册 MCP 服务（支持 `codex`、`claude`、`antigravity`、`gemini`、`other` 与 `--mcp-config`），安装后自动执行离线 `selftest` 与 `kb`/`hw` 发现校验 |
 | `scripts/package_release.sh`（`make release-bundle`） | 生成 `dist/kernel-agent-rsi-<ver>-<target>.tar.gz`、`.sha256`、`MANIFEST.json` 与 `SHA256SUMS`；传 `--verify` 时在隔离临时目录跑完解压、dotfiles 软链接保护、源码目录直装、`selftest`、`kb`/`hw` 发现与 stdio MCP 冒烟测试 |
-| `scripts/arch_lint.sh`（包含在 `make check`） | 读取 [docs/arch-contract.json](docs/arch-contract.json) 执行 `A1–A9` 架构边界检查：L0→L4 下三角依赖、`internal/gateway` 唯一出站 HTTP、`internal/probe` 唯一硬件探针边界、`internal/proc` 唯一 PGID/子进程/文件锁/原子写边界、零孤儿包与 `Makefile` CLI 构建覆盖（支持 `--selftest`） |
+| `scripts/arch_lint.sh`（包含在 `make check`） | 读取 [docs/arch-contract.json](docs/arch-contract.json) 执行 `A1–A10` 架构边界检查：L0→L4 下三角依赖、`internal/gateway` 唯一出站 HTTP、`internal/probe` 唯一硬件探针边界、`internal/proc` 唯一 PGID/子进程/文件锁/原子写边界、零孤儿包与 `Makefile` CLI 构建覆盖（支持 `--selftest`） |
 | `scripts/real_boundary_audit.sh`（包含在 `make check`） | 执行 `C1–C15` 真边界接线审计：`examples/*/*.json` 相对路径存在性、示例 `.cu/.c/.py` 内核过 T0 `karsi-verify lint kernel`、核心验证与搜索 API 的非测试调用方、活跃 `specs/` 与 `go.mod` 一致性、`arch_lint.sh` 与 `OptimizeConfig` 字段消费检查（支持 `--selftest`） |
 
 ### 环境变量

@@ -2,10 +2,13 @@ package funnel
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -38,6 +41,10 @@ type ScreenRecord struct {
 	Verdicts        []verify.VerdictResult `json:"verdicts,omitempty"`
 	Aggregate       *Aggregate             `json:"aggregate,omitempty"`
 	Passed          bool                   `json:"passed"`
+	// Identity that, with the two source hashes, ties a re-test to its screen.
+	Run      string `json:"run,omitempty"`      // the recording that the screen was first written to
+	Cases    []int  `json:"cases,omitempty"`    // sorted case set
+	Protocol string `json:"protocol,omitempty"` // digest of how the samples were measured
 }
 
 // record appends the finished screen to the recording. A failed write does not invalidate the
@@ -75,10 +82,35 @@ func (s *screenRun) record() {
 		rec.Looks = rep.Aggregate.Guardrail.Looks
 	}
 	rec.CandidateSHA256, _ = adapter.SHA256File(cfg.CandidatePath)
+	rec.Run, _ = filepath.Abs(cfg.RecordFile)
+	rec.Cases = slices.Clone(cfg.Cases)
+	slices.Sort(rec.Cases)
+	rec.Protocol = measurementProtocol(cfg)
 	if err := appendRecord(cfg.RecordFile, rec); err != nil {
 		rep.RecordingError = err.Error()
 		fmt.Fprintf(os.Stderr, "screen recording %s failed: %v\n", cfg.RecordFile, err)
 	}
+}
+
+// measurementProtocol digests what a screen and its re-test must share. Seed, pair count, device and
+// resident worker are left out because a re-test changes them on purpose. Empty means unknown.
+func measurementProtocol(cfg *ScreenConfig) string {
+	if cfg.Adapter == nil {
+		return ""
+	}
+	fp, err := cfg.Adapter.Fingerprint()
+	if err != nil {
+		return ""
+	}
+	raw, err := json.Marshal([]any{
+		fp, cfg.EnvFingerprint, cfg.Monitor, cfg.Mode, cfg.TimingMode, cfg.FlushBytes, cfg.PairedSamples,
+		cfg.ObjectiveMode, cfg.CaseWeights, cfg.CaseSpecs,
+	})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func appendRecord(path string, rec ScreenRecord) error {

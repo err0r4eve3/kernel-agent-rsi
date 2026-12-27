@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,11 +28,32 @@ type ledgerSubmissionResult struct {
 	Diagnostic    string   `json:"diagnostic"`
 	Evidence      string   `json:"evidence"`
 	Errors        []string `json:"errors"`
+	AnomalyAudit  bool     `json:"anomaly_audit"`
+	LibEffPct     float64  `json:"lib_eff_pct"`
+	RooflineRho   float64  `json:"roofline_rho"`
+	NRegs         *int     `json:"n_regs"`
+	NSpills       *int     `json:"n_spills"`
 	Cases         []struct {
 		Case    int     `json:"case"`
 		Verdict string  `json:"verdict"`
 		GainPct float64 `json:"gain_pct"`
 	} `json:"cases"`
+}
+
+// monotone reports whether no case got worse.
+func (r ledgerSubmissionResult) monotone() *bool {
+	verdicts := make([]string, len(r.Cases))
+	for i, c := range r.Cases {
+		verdicts[i] = c.Verdict
+	}
+	return MonotoneCases(verdicts)
+}
+
+// needsMoreThan reports whether the compiler counters of r are worse than those of its parent. Counters that
+// were not read prove nothing.
+func (r ledgerSubmissionResult) needsMoreThan(parent ledgerSubmissionResult) bool {
+	worse := func(a, b *int) bool { return a != nil && b != nil && *a > *b }
+	return worse(r.NSpills, parent.NSpills) || worse(r.NRegs, parent.NRegs)
 }
 
 type ledgerConfirmResult struct {
@@ -51,7 +74,8 @@ type ledgerConfirmResult struct {
 //
 // Verification-as-Generation (VaG) isolation: positive candidate trajectories (GAIN / PASS_FASTER)
 // remain unmasked ONLY for full-suite `score` submissions in campaigns whose latest `confirm`
-// submission succeeded with verdict=="CONFIRMED" (and was not refuted on fresh-seed retest).
+// submission succeeded with verdict=="CONFIRMED" (and was not refuted on fresh-seed retest) and that
+// passed store.GainGate, which asks for a closed campaign with a supported claim.
 // Positive trajectories from unconfirmed or NOT_CONFIRMED campaigns are recorded with
 // MaskSample=true, MaskReason="unconfirmed_campaign" so they never leak into slow_fast_pairs,
 // kb/curated cards, or RLVR post-training arms B/C/D, while T0/compile/numerical failure steps
@@ -95,6 +119,11 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		return IngestReport{CampaignID: opts.CampaignID}, nil
 	}
 
+	gateOK, _, err := db.GainGate(ctx, opts.CampaignID)
+	if err != nil {
+		return IngestReport{}, err
+	}
+
 	subByID := make(map[string]store.Submission, len(subs))
 	campaignConfirmed := false
 	confirmedGain := map[string]float64{}
@@ -119,7 +148,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			if rerr != nil {
 				return IngestReport{}, rerr
 			}
-			if rejected != nil {
+			if rejected != nil || !gateOK {
 				v = "NOT_CONFIRMED"
 			}
 		}
@@ -150,6 +179,14 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			confirmedGain = map[string]float64{}
 		}
 	}
+
+	results := make(map[string]ledgerSubmissionResult, len(subs))
+	for _, s := range subs {
+		var res ledgerSubmissionResult
+		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+		results[s.ID] = res
+	}
+	steps := confirmedSteps(subByID, results, confirmedGain, refutedIDs)
 
 	readSource := func(sha, ext string) string {
 		if strings.TrimSpace(sha) == "" {
@@ -206,8 +243,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			})
 		}
 
-		var res ledgerSubmissionResult
-		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+		res := results[s.ID]
 		rawVerdict := strings.ToUpper(strings.TrimSpace(res.Verdict))
 		if rawVerdict == "" {
 			switch s.State {
@@ -247,11 +283,15 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			}
 		}
 
+		// A step teaches what it added to its parent. On the lineage of the champion that is its share of the re-test.
+		step, confirmed := steps[s.ID]
 		speedup := res.GainPct
-		if cg, ok := confirmedGain[s.ID]; ok && cg > 0 {
-			speedup = cg
-		} else if res.ParentGainPct != 0 && s.ParentID != "" && s.ParentID != "root" {
-			speedup = res.ParentGainPct
+		if confirmed {
+			speedup = step.gainPct
+		} else if s.ParentID != "" && s.ParentID != "root" {
+			if speedup = res.ParentGainPct; speedup == 0 && res.GainPct != 0 { // both are 0 when nothing was timed
+				speedup = memory.StepGainPct(results[s.ParentID].GainPct, res.GainPct)
+			}
 		}
 
 		var cases []string
@@ -281,6 +321,12 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		} else if parentSHA == "" {
 			if psub, ok := subByID[s.ParentID]; ok {
 				parentSHA = psub.SourceSHA256
+			}
+		}
+		if confirmed { // the share is relative to the step before, which can lie above a rejected parent
+			parentSHA = baselineSHA
+			if step.parentID != "" {
+				parentSHA = subByID[step.parentID].SourceSHA256
 			}
 		}
 		beforeSrc := readSource(parentSHA, s.SourceExt)
@@ -317,6 +363,10 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		if !maskSample && res.WeightedSOL > 0 {
 			solScore = res.WeightedSOL
 			solDelta = solScore - 0.5
+			if confirmed || s.ParentID != "" && s.ParentID != "root" {
+				// weighted_sol compares with the baseline, and this step with its parent.
+				solScore, solDelta = computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
+			}
 		}
 
 		summary := fmt.Sprintf("submission=%s purpose=%s family=%s verdict=%s gain=%.2f%% hypothesis=%s",
@@ -347,6 +397,15 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			TraceExcerpt:    trace,
 			Summary:         summary,
 			CreatedAt:       createdAt,
+			Evidence: TrajectoryEvidence{
+				Confirmed:    confirmed && step.gainPct > 0,
+				Monotone:     res.monotone(),
+				AnomalyAudit: res.AnomalyAudit,
+				LibEffPct:    res.LibEffPct,
+				RooflineRho:  res.RooflineRho,
+				SpreadPct:    spreadOfScreen(campaignDir, s.ID),
+				ResourceDrop: res.needsMoreThan(results[s.ParentID]),
+			},
 		})
 	}
 
@@ -369,6 +428,67 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		rep.ClustersUpdated += added
 	}
 	return rep, nil
+}
+
+// confirmedStep is the share of a re-tested gain that one submission earned relative to parentID ("" is the baseline).
+type confirmedStep struct {
+	parentID string
+	gainPct  float64
+}
+
+// confirmedSteps shares every re-tested gain among the submissions that led to it, by the rule that the
+// search uses for its own experience: refuted and rejected parents are skipped, so that their change counts
+// for the next step, and a parent with a re-test of its own starts a new lineage.
+func confirmedSteps(subs map[string]store.Submission, results map[string]ledgerSubmissionResult, confirmed map[string]float64, refuted map[string]bool) map[string]confirmedStep {
+	out := make(map[string]confirmedStep)
+	for _, id := range slices.Sorted(maps.Keys(confirmed)) {
+		gain := confirmed[id]
+		if _, ok := subs[id]; !ok || refuted[id] {
+			continue
+		}
+		path := []string{id}
+		seen := map[string]bool{id: true}
+		base := ""
+		for p := subs[id].ParentID; p != "" && p != "root" && !seen[p]; p = subs[p].ParentID {
+			seen[p] = true
+			if _, ok := confirmed[p]; ok && !refuted[p] {
+				base = p
+				break
+			}
+			if results[p].Accepted && !refuted[p] {
+				path = append(path, p)
+			}
+		}
+		slices.Reverse(path)
+		loop := make([]float64, len(path))
+		for i, n := range path {
+			loop[i] = results[n].GainPct
+		}
+		if last := len(loop) - 1; loop[last] <= 0 {
+			loop[last] = gain // the search missed the gain, so the re-test is its only measurement
+		}
+		shares := SplitConfirmedGain(loop, results[base].GainPct, confirmed[base], gain)
+		prev := base
+		for i, n := range path {
+			if _, done := out[n]; !done && shares != nil {
+				out[n] = confirmedStep{parentID: prev, gainPct: shares[i]}
+			}
+			prev = n
+		}
+	}
+	return out
+}
+
+// spreadOfScreen reads how far the timing pairs of a submission scatter, or nil without raw samples.
+func spreadOfScreen(campaignDir, id string) *float64 {
+	if strings.TrimSpace(campaignDir) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(campaignDir, "eval", "screen-"+id, "paired.json"))
+	if err != nil {
+		return nil
+	}
+	return pairedSpreadPct(raw)
 }
 
 func foldVerifiedFrictionsIntoClusters(ctx context.Context, db *store.DB, campaignID string, frics []store.Friction, subByID map[string]store.Submission) (int, error) {

@@ -12,7 +12,7 @@ this file, outside the file the agent may edit:
   into the same buffers (defeats memoizing on data_ptr), input-mutation detection, and an
   oracle sample dump that the Go funnel judges again with the Rust oracle;
 * timing: CUDA/HIP events captured *before* the candidate is imported, an L2/Infinity
-  Cache flush before every sample, and per-sample query alternation.
+  Cache flush before every sample in cold timing mode, and per-sample query alternation.
 
 Subcommands: compile | reference | check | check-multi | bench | bench-multi | profile |
 resident | describe | inspect. ``inspect`` prints statistics of the real inputs. ``resident`` serves the JSON-lines protocol of internal/adapter/resident.go.
@@ -98,6 +98,7 @@ def parse_args():
     ap.add_argument("--oracle-dir", default="")
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--flush-bytes", type=int, default=256 << 20)
+    ap.add_argument("--timing-mode", default="cold", help="cold flushes the cache before every sample; warm never does.")
     ap.add_argument("--peak-gbps", type=float, default=960.0)
     ap.add_argument("--check-graph-capture", action="store_true", help="Verify CUDA/HIP/MACA Graph Capture and mutated-input copy_ replay.")
     ap.add_argument("--workload-profile", choices=["standard", "skew", "both"], default="standard", help="Routing/sequence distribution profile.")
@@ -567,7 +568,7 @@ def run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached
 
                 if use_disk_cache:
                     ref_outs, _ = load_or_cache_fi_replay_outputs(
-                        defn.get("name", "fi_op"),
+                        os.path.join(defn.get("name", "fi_op"), ref_identity_digest()),
                         defn.get("reference", ""),
                         case_id,
                         seed,
@@ -1284,6 +1285,11 @@ def _bench_output_sig(res, defn):
     return float(t.sum().item())
 
 
+def cold_timing(mode):
+    """One rule for the resident worker and the isolated bench commands; unset means cold."""
+    return (mode or "cold") == "cold"
+
+
 def cmd_bench(defn):
     wl = load_workload(ARGS.case)
     try:
@@ -1323,11 +1329,15 @@ def cmd_bench(defn):
                 raise
         _SYNC()
         warm_sig = None
+        cold = cold_timing(ARGS.timing_mode)
+        flushes = 0
         for s in range(ARGS.samples):
             src = set_a if s % 2 == 0 else set_b
             for k in fresh:
                 inputs[k].copy_(src[k])
-            flush.zero_()
+            if cold:
+                flush.zero_()
+                flushes += 1
             _SYNC()
             _RECORD(e0)
             try:
@@ -1351,7 +1361,7 @@ def cmd_bench(defn):
     hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
     payload = {
         "samples_us": samples,
-        "pre_call_flushes": len(samples),
+        "pre_call_flushes": flushes,
         "history_canary_passed": hist_err is None,
         "workload_profile": ARGS.workload_profile,
     }
@@ -1493,6 +1503,16 @@ def environment_protocol(monitor):
     return proto
 
 
+def ref_identity_digest():
+    """Digest of everything that decides a reference output besides case, seed and profile:
+    this harness, its rules, the definition and the workload records."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    for path in (os.path.join(here, "fi_harness.py"), os.path.join(here, "eval_rules.py"), ARGS.definition, ARGS.workloads):
+        h.update(_sha256_file(path).encode())
+    return h.hexdigest()[:16]
+
+
 def cmd_resident(defn):
     """Persistent JSON-lines worker for T1, and for search-phase T2 with --resident-t2.
     The final champion confirmation always uses isolated subprocesses.
@@ -1539,7 +1559,7 @@ def cmd_resident(defn):
     oracle_dir = os.path.join("/tmp", "karsi-resident-oracle")
     # Version resident on-disk reference cache by input-generator version ("rng_v2_chunk32m")
     # so RNG / definition changes never collide with stale reference outputs from earlier runs.
-    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"))
+    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"), ref_identity_digest())
     os.makedirs(oracle_dir, exist_ok=True)
     os.makedirs(ref_disk_dir, exist_ok=True)
     e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
@@ -1722,7 +1742,7 @@ def cmd_resident(defn):
     def measure_case(req, case, seed, src_sha, cache_dir):
         samples = max(1, int(req.get("samples") or 4))
         flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
-        cold = (req.get("timing_mode") or "cold") == "cold"
+        cold = cold_timing(req.get("timing_mode"))
         want_gc = bool(req.get("check_graph_capture") or ARGS.check_graph_capture)
         key_c = _res_key(case, seed, req)
 
@@ -2017,6 +2037,7 @@ def cmd_bench_multi(defn):
             if not gc_ok:
                 die(gc_err)
         samples = []
+        flushes = 0
         try:
             with torch.no_grad():
                 for _ in range(3):
@@ -2028,7 +2049,9 @@ def cmd_bench_multi(defn):
                     src = set_a if s % 2 == 0 else set_b
                     for k in fresh:
                         inputs[k].copy_(src[k])
-                    flush.zero_()
+                    if cold_timing(ARGS.timing_mode):
+                        flush.zero_()
+                        flushes += 1
                     _RECORD(e0)
                     fn(**inputs)
                     _RECORD(e1)
@@ -2043,7 +2066,7 @@ def cmd_bench_multi(defn):
         hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
         entry = {
             "samples_us": samples,
-            "pre_call_flushes": len(samples),
+            "pre_call_flushes": flushes,
             "history_canary_passed": hist_err is None,
             "workload_profile": ARGS.workload_profile,
         }

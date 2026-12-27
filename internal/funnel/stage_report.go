@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -194,11 +195,17 @@ func (s *screenRun) updateUQ(hasGain, hasBad bool) {
 	}
 }
 
-func (s *screenRun) writeVerdict() {
+func (s *screenRun) writeVerdict() error {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes, rows, vres := s.ctrlBytes, s.candBytes, s.rows, s.vres
 	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts}, "", "  ")
-	_ = os.WriteFile(filepath.Join(cfg.OutputDir, "paired.json"), append(pairedDoc, '\n'), 0o644)
+	raw := append(pairedDoc, '\n')
+	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "paired.json"), raw, 0o644); err != nil && cfg.Confirmation {
+		return fmt.Errorf("%w: keep the samples of the re-test: %w", adapter.ErrInfra, err)
+	}
+	if cfg.Confirmation {
+		rep.RetestEvidence = s.freezeRetest(raw)
+	}
 	if vres.Markdown != "" {
 		mdPath := filepath.Join(cfg.OutputDir, "VERDICT.md")
 		if err := os.WriteFile(mdPath, []byte(vres.Markdown), 0o644); err == nil {
@@ -206,4 +213,5 @@ func (s *screenRun) writeVerdict() {
 		}
 	}
 	recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), pairedDoc)
+	return nil
 }

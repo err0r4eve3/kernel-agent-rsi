@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -69,6 +70,31 @@ type GateReceipt struct {
 	RatchetEvicted  []string            `json:"ratchet_evicted,omitempty"`
 	StagedHashes    map[string]string   `json:"staged_hashes,omitempty"`
 	Reasons         []string            `json:"reasons,omitempty"`
+	RatchetReasons  map[string]string   `json:"ratchet_reasons,omitempty"` // evicted note ID -> why
+	RemovedNotes    []string            `json:"removed_notes,omitempty"`
+}
+
+// hasUsableReplay reports whether any replay case survived the no_memory control.
+func hasUsableReplay(outcomes []CaseOutcome) bool {
+	return slices.ContainsFunc(outcomes, func(o CaseOutcome) bool { return !o.InvalidNoMem })
+}
+
+// verifiedDate returns the verified: date of a note's frontmatter, or "".
+func verifiedDate(note string) string {
+	lines := strings.Split(strings.TrimSpace(note), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return ""
+	}
+	for _, l := range lines[1:] {
+		t := strings.TrimSpace(l)
+		if t == "---" {
+			break
+		}
+		if v, ok := strings.CutPrefix(t, "verified:"); ok {
+			return strings.Trim(v, `"' `)
+		}
+	}
+	return ""
 }
 
 // Event is the history record of this gate run; Delta counts regressions, or 1 for any other failure.
@@ -253,6 +279,13 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 			return rec, err
 		}
 		rec.StagedHashes[ent.Name()] = sha256Hex(b)
+		if string(b) == removeNoteMarker {
+			rec.RemovedNotes = append(rec.RemovedNotes, ent.Name())
+			if err := os.Remove(filepath.Join(candDir, "notes", ent.Name())); err != nil && !os.IsNotExist(err) {
+				return rec, err
+			}
+			continue
+		}
 		lrep, err := live.Verifier.LintMemory(string(b), verify.MemoryLintConfig{
 			KnownEpisodeIDs: knownIDs,
 			StrictSources:   cfg.StrictSources,
@@ -276,9 +309,20 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	if len(ratchetPool) == 0 {
 		if candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes")); rerr == nil {
 			for _, ce := range candEntries {
-				if !ce.IsDir() && strings.HasSuffix(ce.Name(), ".md") {
-					ratchetPool = append(ratchetPool, RatchetItem{ID: strings.TrimSuffix(ce.Name(), ".md")})
+				if ce.IsDir() || !strings.HasSuffix(ce.Name(), ".md") {
+					continue
 				}
+				// No per-note trials are recorded anywhere, so only recency can order notes.
+				b, err := os.ReadFile(filepath.Join(candDir, "notes", ce.Name()))
+				if err != nil {
+					return rec, err
+				}
+				_, staged := rec.StagedHashes[ce.Name()]
+				ratchetPool = append(ratchetPool, RatchetItem{
+					ID:          strings.TrimSuffix(ce.Name(), ".md"),
+					LastUpdated: verifiedDate(string(b)),
+					fresh:       staged && string(b) != liveNotes[ce.Name()],
+				})
 			}
 		}
 	}
@@ -288,6 +332,10 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	} else {
 		for _, ev := range evicted {
 			rec.RatchetEvicted = append(rec.RatchetEvicted, ev.ID)
+			if rec.RatchetReasons == nil {
+				rec.RatchetReasons = make(map[string]string)
+			}
+			rec.RatchetReasons[ev.ID] = ev.EvictReason
 			_ = os.Remove(filepath.Join(candDir, "notes", ev.ID+".md"))
 		}
 	}
@@ -338,6 +386,11 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		})
 	}
 
+	if !hasUsableReplay(rec.Outcomes) {
+		rec.Passed = false
+		rec.Reasons = append(rec.Reasons, "no usable replay case; the notes stay staged only")
+	}
+
 	if cfg.RequireImprovement && rec.CandidatePassed <= rec.BaselinePassed {
 		rec.Passed = false
 		rec.Reasons = append(rec.Reasons, fmt.Sprintf("no net improvement (%d -> %d)", rec.BaselinePassed, rec.CandidatePassed))
@@ -376,6 +429,9 @@ func Apply(live *memory.Store, runID string) error {
 	}
 	if !rec.Passed {
 		return fmt.Errorf("refusing to apply run %q: gate did not pass (%v)", runID, rec.Reasons)
+	}
+	if !hasUsableReplay(rec.Outcomes) {
+		return fmt.Errorf("refusing to apply run %q: the gate receipt has no usable replay case", runID)
 	}
 
 	// Verify staged files were not modified or added between Gate and Apply BEFORE taking a backup.
@@ -447,7 +503,7 @@ func Apply(live *memory.Store, runID string) error {
 			return err
 		}
 	}
-	var applied []string
+	var applied, removed []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || evictedSet[ent.Name()] {
 			continue
@@ -456,6 +512,14 @@ func Apply(live *memory.Store, runID string) error {
 		if err != nil {
 			_ = Rollback(live, runID)
 			return err
+		}
+		if string(nb) == removeNoteMarker {
+			if err := os.Remove(filepath.Join(live.Root, "notes", ent.Name())); err != nil && !os.IsNotExist(err) {
+				_ = Rollback(live, runID)
+				return err
+			}
+			removed = append(removed, ent.Name())
+			continue
 		}
 		if _, err := live.WriteNote(strings.TrimSuffix(ent.Name(), ".md"), string(nb), verify.MemoryLintConfig{StrictSources: rec.StrictSources}); err != nil {
 			_ = Rollback(live, runID)
@@ -477,6 +541,7 @@ func Apply(live *memory.Store, runID string) error {
 		"action":          "apply",
 		"timestamp":       time.Now().UTC().Format(time.RFC3339),
 		"applied":         applied,
+		"removed":         removed,
 		"ratchet_evicted": rec.RatchetEvicted,
 	})
 	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)

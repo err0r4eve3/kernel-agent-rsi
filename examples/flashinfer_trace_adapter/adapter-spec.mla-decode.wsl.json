@@ -115,7 +115,9 @@
     "--samples",
     "{samples}",
     "--flush-bytes",
-    "{flush_bytes}"
+    "{flush_bytes}",
+    "--timing-mode",
+    "{timing_mode}"
   ],
   "bench_multi_cmd": [
     "/root/uq-venv/bin/python",
@@ -138,7 +140,9 @@
     "--samples",
     "{samples}",
     "--flush-bytes",
-    "{flush_bytes}"
+    "{flush_bytes}",
+    "--timing-mode",
+    "{timing_mode}"
   ],
  "harness_files": [
   "fi_harness.py",

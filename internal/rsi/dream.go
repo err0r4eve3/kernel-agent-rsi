@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +30,89 @@ type DreamResult struct {
 	StagingDir  string   `json:"staging_dir"`
 	DiffPath    string   `json:"diff_path"`
 	StagedNotes []string `json:"staged_notes"`
+	// RemovedNotes are the staged deletions of live notes; StagedNotes lists them too.
+	RemovedNotes []string `json:"removed_notes,omitempty"`
+}
+
+// removeNoteMarker is the staged content that makes Apply delete the live note of the same name.
+const removeNoteMarker = "<!-- karsi:remove-note -->\n"
+
+var noteCountsRe = regexp.MustCompile(`\(gains=(\d+), fails=(\d+)\)`)
+
+func isIDByte(b byte) bool {
+	return b == '_' || b == '-' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// citesAny reports whether line names one of ids as a whole token, so that ep-1 does not match ep-10 or ep-1.2.
+func citesAny(line string, ids map[string]bool) bool {
+	for id := range ids {
+		for from := 0; ; {
+			i := strings.Index(line[from:], id)
+			if i < 0 {
+				break
+			}
+			start, end := from+i, from+i+len(id)
+			before := start > 0 && (isIDByte(line[start-1]) || line[start-1] == '.' && start > 1 && isIDByte(line[start-2]))
+			after := end < len(line) && (isIDByte(line[end]) || line[end] == '.' && end+1 < len(line) && isIDByte(line[end+1]))
+			if !before && !after {
+				return true
+			}
+			from = start + 1
+		}
+	}
+	return false
+}
+
+// revokeNote drops every source and body line of a parsed note that cites a dead episode. It reports
+// whether it dropped anything and whether a source survives.
+func revokeNote(pn parsedParentNote, dead map[string]bool) (out string, changed, survives bool) {
+	for _, id := range pn.sources {
+		if dead[id] {
+			changed = true
+		} else {
+			survives = true
+		}
+	}
+	var kept []string
+	var droppedGains, droppedFails int
+	fences, section := 0, ""
+	for _, line := range strings.Split(strings.TrimSpace(pn.raw), "\n") {
+		t := strings.TrimSpace(line)
+		switch {
+		case t == "---" && fences < 2:
+			fences++
+		case fences < 2: // frontmatter
+			if list, ok := strings.CutPrefix(t, "sources:"); ok && strings.Contains(list, "[") {
+				var ids []string
+				for _, item := range strings.Split(strings.Trim(strings.TrimSpace(list), "[]"), ",") {
+					if !dead[strings.Trim(item, `"' `)] {
+						ids = append(ids, strings.TrimSpace(item))
+					}
+				}
+				line = "sources: [" + strings.Join(ids, ", ") + "]"
+			} else if id, ok := strings.CutPrefix(t, "- "); ok && dead[strings.Trim(id, `"' `)] {
+				continue
+			}
+		case strings.HasPrefix(t, "## "):
+			section = strings.ToLower(t)
+		case citesAny(line, dead):
+			changed = true
+			if strings.HasPrefix(t, "- ") && strings.Contains(section, "verified gains") {
+				droppedGains++
+			} else if strings.HasPrefix(t, "- ") && strings.Contains(section, "anti-strategies") {
+				droppedFails++
+			}
+			continue
+		}
+		kept = append(kept, line)
+	}
+	out = strings.Join(kept, "\n") + "\n"
+	if m := noteCountsRe.FindStringSubmatch(out); m != nil {
+		gains, _ := strconv.Atoi(m[1])
+		fails, _ := strconv.Atoi(m[2])
+		out = strings.Replace(out, m[0], fmt.Sprintf("(gains=%d, fails=%d)", max(0, gains-droppedGains), max(0, fails-droppedFails)), 1)
+	}
+	return out, changed, survives
 }
 
 func oneLineField(s string) string {
@@ -373,6 +458,10 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 	blockedEpIDs := make(map[string]bool)
 	groups := make(map[dreamGroupKey][]memory.Episode)
 	for _, ep := range episodes {
+		// Only direct links are visible here; Dream revokes whole chains from the full ledger.
+		if old := oneLineField(ep.Metadata[memory.SupersedesKey]); old != "" && old != oneLineField(ep.ID) {
+			blockedEpIDs[old] = true
+		}
 		id := oneLineField(ep.ID)
 		if !IsDreamEligibleEpisode(ep) {
 			if id != "" {
@@ -387,6 +476,14 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 	parentBySlug := make(map[string]parsedParentNote)
 	for rawName, rawBody := range liveNotes {
 		if pn, ok := parseParentLiveNote(rawName, rawBody); ok {
+			if out, changed, survives := revokeNote(pn, blockedEpIDs); changed {
+				if !survives {
+					continue
+				}
+				if pn, ok = parseParentLiveNote(rawName, out); !ok {
+					continue
+				}
+			}
 			parentBySlug[pn.slug] = pn
 		}
 	}
@@ -602,7 +699,8 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 }
 
 // Dream writes candidate notes and a unified staging.diff under <store>/staging/<runID>/
-// without touching live L1 notes or L2 episodes.
+// without touching live L1 notes or L2 episodes. Superseded and ineligible episodes are revoked from the
+// parent notes before synthesis; a live note that cites one and gets no replacement is staged for deletion.
 func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, error) {
 	if runID == "" {
 		runID = fmt.Sprintf("dream-%d", time.Now().UTC().UnixNano())
@@ -621,13 +719,42 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 	if err != nil {
 		return DreamResult{}, err
 	}
-	candidates, err := synth(memory.EffectiveEpisodes(eps), liveNotes)
+	effective := memory.EffectiveEpisodes(eps)
+	dead := memory.SupersededIDs(eps)
+	for _, ep := range effective {
+		if id := oneLineField(ep.ID); id != "" && !IsDreamEligibleEpisode(ep) {
+			dead[id] = true
+		}
+	}
+	parents := make(map[string]string, len(liveNotes))
+	var revoked []string
+	for name, raw := range liveNotes {
+		if pn, ok := parseParentLiveNote(name, raw); ok {
+			if out, changed, survives := revokeNote(pn, dead); changed {
+				revoked = append(revoked, name)
+				if !survives {
+					continue
+				}
+				raw = out
+			}
+		}
+		parents[name] = raw
+	}
+	candidates, err := synth(effective, parents)
 	if err != nil {
 		return DreamResult{}, err
+	}
+	replaced := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		replaced[memory.SafeID(strings.TrimSuffix(cand.Slug, ".md"))+".md"] = true
 	}
 
 	stagingDir := filepath.Join(store.Root, "staging", runID)
 	notesDir := filepath.Join(stagingDir, "notes")
+	// A reused run ID must not carry staged notes over from the earlier run.
+	if err := os.RemoveAll(stagingDir); err != nil {
+		return DreamResult{}, err
+	}
 	if err := os.MkdirAll(notesDir, 0o755); err != nil {
 		return DreamResult{}, err
 	}
@@ -648,6 +775,19 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		}
 		stagedNames = append(stagedNames, name)
 	}
+	var removed []string
+	sort.Strings(revoked)
+	for _, name := range revoked {
+		if replaced[name] {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(notesDir, name), []byte(removeNoteMarker), 0o644); err != nil {
+			return DreamResult{}, err
+		}
+		diffParts = append(diffParts, memory.UnifiedDiff("live/"+name, "staging/"+name, liveNotes[name], ""))
+		stagedNames = append(stagedNames, name)
+		removed = append(removed, name)
+	}
 	sort.Strings(stagedNames)
 
 	diffPath := filepath.Join(stagingDir, "staging.diff")
@@ -655,9 +795,10 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		return DreamResult{}, err
 	}
 	return DreamResult{
-		RunID:       runID,
-		StagingDir:  stagingDir,
-		DiffPath:    diffPath,
-		StagedNotes: stagedNames,
+		RunID:        runID,
+		StagingDir:   stagingDir,
+		DiffPath:     diffPath,
+		StagedNotes:  stagedNames,
+		RemovedNotes: removed,
 	}, nil
 }

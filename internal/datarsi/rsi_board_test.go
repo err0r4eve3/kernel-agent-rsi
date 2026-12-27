@@ -60,7 +60,7 @@ func rsiLedger(t *testing.T) string {
 		must(err)
 		if i == 0 {
 			must(db.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{
-				{Action: "add", Scope: "c1", Section: "win", Content: "x"}, {Action: "add", Scope: "other", Section: "win", Content: "y"}}))
+				{Action: "add", Scope: "c1", Section: "lesson", Content: "x"}, {Action: "add", Scope: "other", Section: "lesson", Content: "y"}}))
 		}
 	}
 	fail := Trajectory{EpisodeID: "e1", CampaignID: "c1", Verdict: "COMPILE_ERROR", FailClass: "compile", TraceExcerpt: "error"}

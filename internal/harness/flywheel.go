@@ -61,10 +61,10 @@ type FlywheelReport struct {
 }
 
 // RunFlywheelCycle executes one coupled Harness/Data RSI iteration:
-//  1. Data RSI Ingest + Online Curate (slow->fast pairs, edges, ACE bullets)
+//  1. Data RSI Ingest + regrade, then Online Curate (slow->fast pairs, edges, ACE bullets)
 //  2. Harness RSI Surface 1 (declarative verifier_rules.json evolution)
 //  3. Harness RSI Surface 2 (SurfaceSpec GEPA Pareto + $HOME-outside 3-arm gate)
-//  4. Data RSI Offline (quality audit + non-destructive regrade + 4-arm dataset rebuild)
+//  4. Data RSI Offline quality audit + 4-arm dataset rebuild
 func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (FlywheelReport, error) {
 	if cfg.RunID == "" {
 		cfg.RunID = fmt.Sprintf("fw-%d", time.Now().UTC().UnixNano())
@@ -128,6 +128,22 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 			return rep, fmt.Errorf("ingest summary %q: %w", sp, err)
 		}
 		rep.IngestReports = append(rep.IngestReports, ir)
+	}
+	// Regrade before anything is learned: a gain that the current oracle rejects must reach neither the shared
+	// experience nor the rule replay, and what an earlier cycle learned from it is withdrawn below.
+	armsDir := filepath.Join(cfg.OutDir, "datasets")
+	regradeCfg := datarsi.RegradeRebuildConfig{
+		CampaignID:          cfg.CampaignID,
+		OracleVersion:       cfg.OracleVersion,
+		OutDir:              armsDir,
+		RegradeArtifactPath: cfg.RegradeArtifactPath,
+		RegradeOverrides:    cfg.RegradeOverrides,
+		MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
+		RescueResidualHints: true,
+	}
+	rb, err := datarsi.Regrade(ctx, db, regradeCfg)
+	if err != nil {
+		return rep, fmt.Errorf("regrade: %w", err)
 	}
 	cur, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{
 		CampaignID:       cfg.CampaignID,
@@ -200,27 +216,16 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		rep.HarnessRSI = hr
 	}
 
-	// Stage 4: Data RSI Offline audit + non-destructive regrade + 4-arm dataset rebuild.
+	// Stage 4: Data RSI offline audit and the 4 dataset arms, whose hints quote the experience curated above.
+	if rb.Manifests, err = datarsi.ExportArms(ctx, db, regradeCfg, rb.OracleVersion); err != nil {
+		return rep, fmt.Errorf("rebuild dataset arms: %w", err)
+	}
+	rep.RegradeRebuild = rb
 	audit, err := datarsi.AuditDatasetQuality(ctx, db, cfg.CampaignID)
 	if err != nil {
 		return rep, fmt.Errorf("audit dataset quality: %w", err)
 	}
 	rep.QualityAudit = audit
-
-	armsDir := filepath.Join(cfg.OutDir, "datasets")
-	rb, err := datarsi.RegradeAndRebuild(ctx, db, datarsi.RegradeRebuildConfig{
-		CampaignID:          cfg.CampaignID,
-		OracleVersion:       cfg.OracleVersion,
-		OutDir:              armsDir,
-		RegradeArtifactPath: cfg.RegradeArtifactPath,
-		RegradeOverrides:    cfg.RegradeOverrides,
-		MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
-		RescueResidualHints: true,
-	})
-	if err != nil {
-		return rep, fmt.Errorf("regrade rebuild: %w", err)
-	}
-	rep.RegradeRebuild = rb
 
 	// Snapshot active context output for weak-model handoff inspection.
 	if act, err := datarsi.AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{

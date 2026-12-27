@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
     int case_id = 1, samples = 10;
     uint32_t seed = 20260101u;
     size_t flush_bytes = 256u << 20;
+    const char *timing_mode = "";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
         else if (strcmp(argv[i], "--case") == 0 && i + 1 < argc) case_id = atoi(argv[++i]);
@@ -67,6 +68,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ref") == 0 && i + 1 < argc) ref_path = argv[++i];
         else if (strcmp(argv[i], "--oracle-out") == 0 && i + 1 < argc) oracle_path = argv[++i];
         else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) samples = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--timing-mode") == 0 && i + 1 < argc) timing_mode = argv[++i];
         else if (strcmp(argv[i], "--flush-bytes") == 0 && i + 1 < argc) flush_bytes = (size_t)strtoull(argv[++i], NULL, 10);
     }
     size_t n = case_len(case_id);
@@ -122,9 +124,11 @@ int main(int argc, char **argv) {
         if (isnan(hcheck[i]) || isinf(hcheck[i])) { fprintf(stderr, "bench warmup produced NaN/Inf\n"); return 1; }
         warm_sum += (double)hcheck[i];
     }
+    int cold = timing_mode[0] == '\0' || strcmp(timing_mode, "cold") == 0; /* unset means cold */
+    int flushes = 0;
     for (int s = 0; s < samples; s++) {
         cudaMemcpy(dout, hpoison, n * sizeof(float), cudaMemcpyHostToDevice); /* re-poison before every sample */
-        cudaMemset(dflush, s & 0xff, flush_bytes);
+        if (cold) { cudaMemset(dflush, s & 0xff, flush_bytes); flushes++; }
         cudaDeviceSynchronize();
         cudaEventRecord(ev0);
         launch_kernel(da, db, dout, n, 0);
@@ -175,7 +179,7 @@ int main(int argc, char **argv) {
         if (s > 0) printf(",");
         printf("%.3f", dts[s]);
     }
-    printf("],\"pre_call_flushes\":%d", samples);
+    printf("],\"pre_call_flushes\":%d", flushes);
     if (replay_failed) {
         if (replay_err < 0.0f) {
             printf(",\"replay_failed\":true,\"replay_error\":\"post_bench_replay: non-finite output at idx=%zu\"", replay_idx);

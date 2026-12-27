@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -68,6 +69,12 @@ func TestFaultIsolationObeysEvolvedRules(t *testing.T) {
 
 // closeWithClaim closes a campaign whose re-test claimed claimedPct while its raw samples show 20 %.
 func closeWithClaim(t *testing.T, claimedPct float64) (*CampaignService, CampaignReport) {
+	return closeWithEvidence(t, claimedPct, 80, nil)
+}
+
+// closeWithEvidence lets a test break one thing about a sound re-test of 8 pairs: tamper gets the raw samples
+// before their digest is taken, and the evidence that the ledger keeps.
+func closeWithEvidence(t *testing.T, claimedPct, candUs float64, tamper func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome)) (*CampaignService, CampaignReport) {
 	t.Helper()
 	ctx := context.Background()
 	root := t.TempDir()
@@ -94,17 +101,44 @@ func closeWithClaim(t *testing.T, claimedPct float64) (*CampaignService, Campaig
 	if err := os.MkdirAll(evalDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for p, content := range map[string]string{win: "int x;\n", filepath.Join(evalDir, "paired.json"): `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`} {
+	base, src := strings.Repeat("0", 64), hashContent("int x;\n")
+	var pairs [][]float64
+	var env []any
+	for range 8 {
+		pairs = append(pairs, []float64{100, candUs})
+		env = append(env, map[string]any{"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0})
+	}
+	row := map[string]any{"case": 1, "mode": "public", "timing_mode": "warm", "evidence_schema": "kernel-agent-rsi-paired/v1",
+		"control_source_sha256": base, "candidate_source_sha256": src, "correct": true, "native_preflight_passed": true,
+		"control_native_signature": "a", "candidate_native_signature": "b", "native_changed_between_preflight_and_timing": false,
+		"control_cache_dir": "x", "candidate_cache_dir": "y",
+		"schedule": funnel.BalancedOrder(8), "pairs_us": pairs, "cold_protocols": map[string]any{"control": env, "candidate": env},
+		"environment_protocols": map[string]any{"control": env, "candidate": env}}
+	ev := &funnel.RetestEvidence{ControlSHA256: base, CandidateSHA256: src, Mode: "public", TimingMode: "warm", PlannedPairs: 8,
+		Pairs: map[int]int{1: 8}, StopReason: "full_plan", GainPct: 100 - candUs, Options: verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3}}
+	conf := ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", SourceSHA: src, GainPct: claimedPct, SourcePath: win, Evidence: ev}
+	if tamper != nil {
+		tamper(row, ev, &conf)
+	}
+	raw, err := json.Marshal(map[string]any{"rows": []any{row}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.PairedSHA256 == "" {
+		ev.PairedSHA256 = hashContent(string(raw))
+	}
+	for p, content := range map[string]string{win: "int x;\n", filepath.Join(evalDir, "paired.json"): string(raw)} {
 		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: claimedPct, SourcePath: win})
+	res, _ := json.Marshal(conf)
 	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
 		t.Fatal(err)
 	}
 	svc := &CampaignService{Root: root}
 	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c1", Dir: dir, DB: db}}
+	o.contract.BaselineSHA256 = base
 	o.spec.Optimize.MemoryRoot = "none"
 	if err := o.SealFiles(ctx, win); err != nil {
 		t.Fatal(err)
@@ -114,6 +148,54 @@ func closeWithClaim(t *testing.T, claimedPct float64) (*CampaignService, Campaig
 		t.Fatal(err)
 	}
 	return svc, out.(CampaignReport)
+}
+
+func TestCloseChecksTheFrozenRetestEvidence(t *testing.T) {
+	type m = map[string]any
+	for name, tc := range map[string]struct {
+		candUs float64
+		tamper func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome)
+		want   string // part of the refusal; empty = confirmed
+	}{
+		"sound":             {80, nil, ""},
+		"judged incorrect":  {80, func(row m, _ *funnel.RetestEvidence, _ *ConfirmOutcome) { row["correct"] = false }, "not marked correct"},
+		"row of other code": {80, func(row m, _ *funnel.RetestEvidence, _ *ConfirmOutcome) { row["candidate_source_sha256"] = "wrong" }, "candidate_source_sha256"},
+		"other champion":    {80, func(_ m, _ *funnel.RetestEvidence, res *ConfirmOutcome) { res.SourceSHA = "other" }, "not the champion's"},
+		"other baseline": {80, func(row m, ev *funnel.RetestEvidence, _ *ConfirmOutcome) {
+			row["control_source_sha256"], ev.ControlSHA256 = "b", "b"
+		}, "measured baseline"},
+		"changed samples":    {80, func(_ m, ev *funnel.RetestEvidence, _ *ConfirmOutcome) { ev.PairedSHA256 = "old" }, "changed after"},
+		"no digest":          {80, func(_ m, _ *funnel.RetestEvidence, res *ConfirmOutcome) { res.Evidence = nil }, "no evidence digest"},
+		"smaller plan":       {80, func(_ m, ev *funnel.RetestEvidence, _ *ConfirmOutcome) { ev.PlannedPairs = 3 }, "planned 3 pairs"},
+		"early without need": {80, firstPairs(4), "allows an early stop"},
+		"too few for early":  {30, firstPairs(3), "too few"},
+		"legal early stop":   {30, firstPairs(4), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, rep := closeWithEvidence(t, 100-tc.candUs, tc.candUs, tc.tamper)
+			if tc.want == "" {
+				if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
+					t.Fatalf("refused sound evidence: %s", rep.Conclusion)
+				}
+				return
+			}
+			if rep.Champion == nil || rep.Champion.Verdict != "NOT_SUPPORTED" || !strings.Contains(rep.Conclusion, tc.want) {
+				t.Fatalf("champion %+v, conclusion %q, want a refusal about %q", rep.Champion, rep.Conclusion, tc.want)
+			}
+		})
+	}
+}
+
+func firstPairs(n int) func(map[string]any, *funnel.RetestEvidence, *ConfirmOutcome) {
+	return func(row map[string]any, ev *funnel.RetestEvidence, _ *ConfirmOutcome) {
+		row["pairs_us"] = row["pairs_us"].([][]float64)[:n]
+		row["schedule"] = funnel.BalancedOrder(n)
+		for _, k := range []string{"cold_protocols", "environment_protocols"} {
+			sides := row[k].(map[string]any)
+			row[k] = map[string]any{"control": sides["control"].([]any)[:n], "candidate": sides["candidate"].([]any)[:n]}
+		}
+		ev.Pairs[1] = n
+	}
 }
 
 func TestCloseWithdrawsAChampionThatRawSamplesDoNotSupport(t *testing.T) {

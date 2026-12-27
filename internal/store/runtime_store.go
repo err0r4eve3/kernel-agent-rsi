@@ -136,7 +136,7 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 }
 
 // SweepGPUMeterSlot marks scheduler_jobs rows that meter uncached GPU time spent inside campaign_sweep.
-// Keeping this on scheduler_jobs preserves SQLite Schema 14 while feeding GetCampaignUsage.
+// Keeping this on scheduler_jobs needs no table of its own while feeding GetCampaignUsage.
 const SweepGPUMeterSlot = "sweep-gpu-meter"
 
 // RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so

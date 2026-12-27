@@ -37,6 +37,18 @@ func ParseNamedFailedCases(diag string, uncached []int) []int {
 	return out
 }
 
+// oracleDirIn is the {oracle_dir} inside an evaluator state dir.
+func oracleDirIn(evalStateDir string) string { return filepath.Join(evalStateDir, "oracles") }
+
+// batchOraclePath is the file check_multi_cmd writes for one case into {oracle_dir}.
+func batchOraclePath(oracleDir string, caseID, seed int) string {
+	return filepath.Join(oracleDir, fmt.Sprintf("case_%d_seed_%d.oracle.json", caseID, seed))
+}
+
+func errBatchOracleOut() error {
+	return setupf("adapter spec: check_multi_cmd cannot use {oracle_out}; write {oracle_dir}/case_<case>_seed_<seed>.oracle.json")
+}
+
 // prepareChecks locates pass stamps and seeds the per-case verdict maps.
 func (r *multiRun) prepareChecks() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
@@ -45,9 +57,9 @@ func (r *multiRun) prepareChecks() {
 	r.oraclePaths = map[int]string{}
 	for _, cid := range r.cases {
 		cSeed := *r.seed + cid
-		stamp, oracle := checkStampPaths(r.workCache, checkStampKey(binaryID, cid, *r.mode, cSeed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
+		stamp, oracle := checkStampPaths(r.evalStateDir, checkStampKey(binaryID, cid, *r.mode, cSeed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
 		if r.usesOracleDir() { // file name convention of check_multi_cmd harnesses
-			oracle = filepath.Join(r.oracleDir, fmt.Sprintf("case_%d_seed_%d.oracle.json", cid, cSeed))
+			oracle = batchOraclePath(r.oracleDir, cid, cSeed)
 		}
 		r.checkStamps[cid] = stamp
 		r.oraclePaths[cid] = oracle
@@ -102,7 +114,7 @@ func (r *multiRun) reject(cid int, stage, diag string) {
 // check verifies uncached cases (one check_multi_cmd subprocess if configured).
 func (r *multiRun) check() error {
 	if usesVar(r.spec.CheckMultiCmd, "oracle_out") {
-		return setupf("adapter spec: check_multi_cmd cannot use {oracle_out}; write {oracle_dir}/case_<case>_seed_<seed>.oracle.json")
+		return errBatchOracleOut()
 	}
 	if len(r.uncached) == 0 || (len(r.spec.CheckMultiCmd) == 0 && len(r.spec.CheckCmd) == 0) {
 		return nil

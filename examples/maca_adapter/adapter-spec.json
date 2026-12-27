@@ -4,7 +4,7 @@
   "reference_multi_cmd": ["./build/reference_runner", "--cases", "{cases}", "--mode", "{mode}", "--seed", "{seed}", "--ref-dir", "{ref_dir}"],
   "inspect_workloads_cmd": ["./build/reference_runner", "--inspect-cases", "{cases}"],
   "check_cmd": ["{artifact}", "--mode", "check", "--case", "{case}", "--seed", "{seed}", "--ref", "{ref_out}", "--oracle-out", "{oracle_out}"],
-  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--seed", "{seed}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
   "structured_errors": true,
   "timeout_sec": 180,
   "isolate_env": [

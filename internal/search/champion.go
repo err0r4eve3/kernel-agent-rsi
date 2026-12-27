@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +22,9 @@ const confirmSeedOffset = adapter.ConfirmSeedOffset
 // maxConfirmAttempts bounds how many runner-ups are re-tested when the champion fails.
 const maxConfirmAttempts = 3
 
+// confirmPairs is the number of pairs that a re-test plans per case.
+func confirmPairs(pairedProcs int) int { return max(pairedProcs, 4) * 2 }
+
 // confirmsChampion reports whether this run re-tests its best candidate before reporting it.
 func (r *optimizeRun) confirmsChampion() bool {
 	return !r.cfg.SkipChampionConfirm && r.cfg.Adapter != nil && r.cfg.Verifier != nil
@@ -37,7 +39,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 	if !r.confirmsChampion() {
 		return nil
 	}
-	procs := max(r.cfg.PairedProcs, 4) * 2
+	procs := confirmPairs(r.cfg.PairedProcs)
 	seed := r.cfg.Seed
 	if seed == 0 {
 		seed = 20260101
@@ -93,6 +95,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		}
 		if confirmed {
 			best.Valid = true
+			best.ConfirmEvidence = rep.RetestEvidence
 			if isFallback {
 				best.Verdict = "GAIN"
 				best.SpeedupPct = *best.ConfirmGainPct
@@ -126,7 +129,6 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				GainVsRootPct: cg,
 				SpeedupVsRoot: spRatio,
 			})
-			r.storeConfirmedGain(ctx, best)
 			return nil
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
@@ -179,7 +181,8 @@ func (r *optimizeRun) demote(ctx context.Context, c *Candidate) {
 	c.Valid = false
 	r.arch.rebuildDerived()
 	src, _ := os.ReadFile(c.SourcePath)
-	r.storeNodeLocked(ctx, *c, len(src))
+	node, codeLen := *c, len(src)
+	r.learn(ctx, func(ctx context.Context) { r.storeNodeLocked(ctx, node, codeLen) })
 }
 
 // recordFailedRetest corrects the memory after a failed re-test. The ledger is append-only, so the new
@@ -223,79 +226,6 @@ func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, 
 		PairedJSON:    paired,
 		Metadata:      meta,
 	})
-}
-
-// storeConfirmedGain writes the long-term experience of a gain once the re-test has passed. The
-// re-tested gain is relative to the root, so it is shared among the steps of the lineage in proportion
-// to their in-loop log speedups: each family gets its own part, and the parts multiply to the re-test.
-func (r *optimizeRun) storeConfirmedGain(ctx context.Context, c *Candidate) {
-	if r.lh == nil {
-		return
-	}
-	// An ancestor that was refuted or never accepted (a staged parent) is skipped: its change counts as part of the next step. An ancestor that an
-	// earlier run confirmed has been credited, so the lineage starts there.
-	lineage := []*Candidate{c}
-	seen := map[string]bool{c.ID: true}
-	base := r.arch.byID["root"]
-	for p := r.arch.byID[c.ParentID]; p != nil && p.ID != "root" && !seen[p.ID]; p = r.arch.byID[p.ParentID] {
-		seen[p.ID] = true
-		if p.Confirmed != nil && *p.Confirmed {
-			base = p
-			break
-		}
-		if p.Confirmed == nil && p.Valid {
-			lineage = append(lineage, p)
-		}
-	}
-	total := logSpeedup(c.confirmedGainPct())
-	prev := 0.0
-	if base != nil && base.ID != "root" {
-		total -= logSpeedup(base.confirmedGainPct())
-		prev = logSpeedup(base.SpeedupPct)
-	}
-	steps := make([]float64, len(lineage))
-	sum := 0.0
-	for i := len(lineage) - 1; i >= 0; i-- {
-		cur := logSpeedup(lineage[i].SpeedupPct)
-		steps[i] = math.Max(0, cur-prev)
-		sum += steps[i]
-		prev = cur
-	}
-	if total <= 0 || sum <= 0 {
-		return
-	}
-	parent := base
-	for i := len(lineage) - 1; i >= 0; i-- {
-		node := lineage[i]
-		if steps[i] > 0 {
-			src, ok := r.measuredSource(node)
-			parentSrc, pok := r.measuredSource(parent)
-			if ok && pok {
-				gain := *node
-				gain.SpeedupPct = 100 * (1 - math.Exp(-total*steps[i]/sum))
-				r.learn(ctx, func(ctx context.Context) { r.lh.storeGain(ctx, gain, parentSrc, src, &r.sum) })
-			}
-		}
-		parent = node
-	}
-}
-
-// logSpeedup turns a latency reduction in % into a log speedup, which adds up along a lineage. A
-// candidate that is slower than the root counts as 0, like in computeParentDeltaPct.
-func logSpeedup(gainPct float64) float64 {
-	return -math.Log1p(-math.Min(math.Max(gainPct, 0), 99.9) / 100)
-}
-
-// measuredSource reads the source that was measured, or fails when the file no longer holds it.
-func (r *optimizeRun) measuredSource(c *Candidate) (string, bool) {
-	if c == nil || c.ID == "root" {
-		return string(r.ctrlRaw), true
-	}
-	if c.StaleSource != "" {
-		return "", false
-	}
-	b, err := os.ReadFile(c.SourcePath)
-	return string(b), err == nil
 }
 
 // selectProfileCases picks up to two representative cases so profiling never sees only the

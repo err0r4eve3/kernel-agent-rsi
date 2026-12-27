@@ -28,19 +28,44 @@ type HarnessCaseMetric struct {
 	ZeroTokensVerified  bool    `json:"zero_tokens_verified,omitempty"`
 }
 
+// normalized is the one rule for token totals: input_tokens is the sum of its cache split when only
+// the split is reported. Codex and OpenAI count the cached part inside input_tokens and send no uncached
+// part, so that part is the remainder. Contradictory accounting is an error.
+func (m HarnessCaseMetric) normalized() (HarnessCaseMetric, error) {
+	if min(m.InputTokens, m.UncachedInputTokens, m.CacheCreationTokens, m.CachedInputTokens, m.OutputTokens, m.Calls) < 0 {
+		return m, fmt.Errorf("negative token or call count")
+	}
+	if parts := m.CacheCreationTokens + m.CachedInputTokens; m.UncachedInputTokens == 0 && parts > 0 && m.InputTokens > parts {
+		m.UncachedInputTokens = m.InputTokens - parts
+	}
+	if split := m.UncachedInputTokens + m.CacheCreationTokens + m.CachedInputTokens; split > 0 {
+		if m.InputTokens > 0 && m.InputTokens != split {
+			return m, fmt.Errorf("input_tokens %d disagrees with its cache split %d", m.InputTokens, split)
+		}
+		m.InputTokens = split
+	}
+	if m.ZeroTokensVerified && (m.InputTokens > 0 || m.OutputTokens > 0) {
+		return m, fmt.Errorf("zero_tokens_verified with %d input and %d output tokens", m.InputTokens, m.OutputTokens)
+	}
+	return m, nil
+}
+
 // TotalTokens returns whole-episode input + output tokens across all calls of this task.
 func (m HarnessCaseMetric) TotalTokens() int {
-	return m.InputTokens + m.OutputTokens
+	n, _ := m.normalized()
+	return n.InputTokens + n.OutputTokens
 }
 
 // HasTokenAccounting reports whether token usage was explicitly recorded for this task
-// (either positive token counts or ZeroTokensVerified).
+// (either positive token counts or ZeroTokensVerified). Contradictory accounting does not count.
 func (m HarnessCaseMetric) HasTokenAccounting() bool {
-	return m.ZeroTokensVerified || m.TotalTokens() > 0 || m.UncachedInputTokens > 0 || m.CacheCreationTokens > 0 || m.CachedInputTokens > 0
+	_, err := m.normalized()
+	return err == nil && (m.ZeroTokensVerified || m.TotalTokens() > 0)
 }
 
 // CacheWeightedTokenUnits returns billed-equivalent token units delegating to datarsi.BilledEquivalentTokens.
 func (m HarnessCaseMetric) CacheWeightedTokenUnits() float64 {
+	m, _ = m.normalized()
 	if m.UncachedInputTokens > 0 || m.CacheCreationTokens > 0 || m.CachedInputTokens > 0 {
 		return datarsi.BilledEquivalentTokens(m.UncachedInputTokens, m.CacheCreationTokens, m.CachedInputTokens, m.OutputTokens)
 	}
@@ -67,7 +92,8 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		if !m.HasTokenAccounting() {
 			missingTok++
 		}
-		totIn += m.InputTokens
+		n, _ := m.normalized() // an invalid metric is already counted as missing
+		totIn += n.InputTokens
 		totOut += m.OutputTokens
 		totCalls += m.Calls
 		totCacheWeighted += m.CacheWeightedTokenUnits()

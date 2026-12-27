@@ -20,7 +20,7 @@ const defaultScreenSeed = 20260101 // the funnel's default for Seed 0
 // Every problem on the way ends it silently: the ordinary diagnostic is already complete.
 func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	budget := r.cfg.DdminMaxTests
-	if budget < 3 || c.rep.ErrorStage != "check" || c.rep.T1FailedCase == nil || r.cfg.Adapter == nil ||
+	if c.isolated || budget < 3 || c.rep.ErrorStage != "check" || c.rep.T1FailedCase == nil || r.cfg.Adapter == nil ||
 		r.repairWallBudgetReached() {
 		return
 	}
@@ -33,6 +33,7 @@ func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
+	c.isolated = true
 	_ = r.withDevice(ctx, func(lctx context.Context) error {
 		check := func(keep []int) (checkOutcome, error) {
 			if r.repairWallBudgetReached() {

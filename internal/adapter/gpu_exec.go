@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +39,13 @@ func registerCmdFlags(fs *flag.FlagSet) cmdFlags {
 		monitor:     fs.String("monitor", "noop", "GPU monitor backend"),
 		deviceIndex: fs.Int("device-index", 0, "GPU device index"),
 		ablate:      fs.Bool("ablate", false, "time a deliberately incomplete kernel: skip the reference, the check and the sanitizer"),
+	}
+}
+
+// normalizeTimingMode reads an unset mode as cold, so {timing_mode} and the cold receipt agree.
+func (f cmdFlags) normalizeTimingMode() {
+	if *f.timingMode == "" {
+		*f.timingMode = "cold"
 	}
 }
 
@@ -105,8 +113,16 @@ func (e *cmdExec) loadHarnessAndTimeout() error {
 	e.harnessSHA = harnessSHA
 	s := &e.spec
 	e.buildFP = fingerprint(filepath.Dir(mustAbs(e.specPath)), harnessSHA, s.IsolateEnv, s.SandboxWrapper)
-	e.refFP = fingerprint(e.buildFP, s.ReferenceCmd)
-	e.checkFP = fingerprint(e.buildFP, s.CompileCmd, s.ReferenceCmd, s.CheckMultiCmd)
+	refFiles, err := e.commandFilesDigest(s.SandboxWrapper, s.ReferenceCmd, s.ReferenceMultiCmd)
+	if err != nil {
+		return err
+	}
+	checkFiles, err := e.commandFilesDigest(s.SandboxWrapper, s.ReferenceCmd, s.ReferenceMultiCmd, s.CheckCmd, s.CheckMultiCmd, s.SanitizerCmd)
+	if err != nil {
+		return err
+	}
+	e.refFP = fingerprint(e.buildFP, s.ReferenceCmd, s.ReferenceMultiCmd, refFiles)
+	e.checkFP = fingerprint(e.buildFP, s.CompileCmd, s.ReferenceCmd, s.ReferenceMultiCmd, s.CheckMultiCmd, checkFiles)
 	e.guardCfg = HostGuardConfig{MinFreeMemMB: s.MinFreeMemMB, MaxRunnableProcs: s.MaxRunnableProcs}
 	e.timeout = time.Duration(s.TimeoutSec) * time.Second
 	if e.timeout <= 0 {
@@ -115,12 +131,59 @@ func (e *cmdExec) loadHarnessAndTimeout() error {
 	return nil
 }
 
+// commandFilesDigest hashes the existing input files that cmds name, so an edited script changes
+// the identity even when harness_files omits it. Placeholder paths and the candidate are left out.
+func (e *cmdExec) commandFilesDigest(cmds ...[]string) (string, error) {
+	// Relative arguments may be meant against the spec dir or the working directory.
+	files, _ := CommandFiles(filepath.Dir(mustAbs(e.specPath)), cmds...)
+	cwdFiles, _ := CommandFiles(mustAbs("."), cmds...)
+	files = append(files, cwdFiles...)
+	slices.Sort(files)
+	files = slices.DeleteFunc(slices.Compact(files), func(p string) bool { return p == e.absSource || !isCommandInput(p) })
+	var parts []string
+	for _, p := range files {
+		sum, err := SHA256File(p) // streamed: reference data can be large
+		if err != nil {
+			return "", setupf("command input %q: %w", p, err)
+		}
+		parts = append(parts, filepath.Base(p), sum)
+	}
+	return fingerprint(parts), nil
+}
+
+// isCommandInput tells scripts, programs and data a command reads from files it may write,
+// such as logs and counters: hashing those would change the identity on every run.
+func isCommandInput(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".h", ".hpp", ".cuh", ".inc", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv", ".npy", ".npz", ".pt", ".bin", ".safetensors", ".so":
+		return true
+	}
+	if isSealableScriptExt(filepath.Ext(path)) {
+		return true
+	}
+	if st, err := os.Stat(path); err == nil && st.Mode().Perm()&0o111 != 0 {
+		return true
+	}
+	return hasShebang(path)
+}
+
+func hasShebang(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 2)
+	_, err = io.ReadFull(f, head)
+	return err == nil && string(head) == "#!"
+}
+
 // refCacheDir keys generated references by everything that produces them.
 func (e *cmdExec) refCacheDir(base string) string {
-	if len(e.spec.ReferenceCmd) == 0 {
+	if len(e.spec.ReferenceCmd) == 0 && len(e.spec.ReferenceMultiCmd) == 0 {
 		return base // references are provided by the user
 	}
-	return filepath.Join(base, "v2-"+e.refFP[:16])
+	return filepath.Join(base, "v3-"+e.refFP[:16])
 }
 
 func (e *cmdExec) guardHost(phase string) error {
@@ -222,6 +285,86 @@ func (e *cmdExec) generateReference(refOut string, vars map[string]string) error
 		return infraf("publish reference: %w", err)
 	}
 	return nil
+}
+
+// generateReferenceBatch runs reference_multi_cmd for the cases whose reference is missing,
+// falling back to reference_cmd for any it left unwritten. The command writes into a staging
+// dir that is published only on success, so a failed or killed run leaves nothing to reuse.
+func (e *cmdExec) generateReferenceBatch(refDir string, cases []int, caseVars func(int) map[string]string, batchVars map[string]string) error {
+	unlock, err := lockFile(e.ctx, filepath.Join(refDir, ".batch-ref.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	var missing []string
+	var missingIDs []int
+	for _, cid := range cases {
+		if !nonEmptyFile(caseVars(cid)["ref_out"]) {
+			missing = append(missing, strconv.Itoa(cid))
+			missingIDs = append(missingIDs, cid)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	stage, err := os.MkdirTemp(refDir, ".batch-*")
+	if err != nil {
+		return infraf("stage references: %w", err)
+	}
+	defer os.RemoveAll(stage)
+	bVars := cloneVars(batchVars)
+	bVars["cases"] = strings.Join(missing, ",")
+	bVars["ref_dir"] = stage
+	if out, ok := bVars["ref_out"]; ok {
+		bVars["ref_out"] = filepath.Join(stage, filepath.Base(out))
+	}
+	_, rErr, err := e.runStep(e.spec.ReferenceMultiCmd, bVars)
+	if err != nil {
+		if e.fatal(err) {
+			return err
+		}
+		return infraf("reference_multi_cmd failed: %w (stderr=%s)", err, tailDiag(rErr))
+	}
+	if err := publishStaged(stage, refDir); err != nil {
+		return infraf("publish reference: %w", err)
+	}
+	for _, cid := range missingIDs {
+		vars := caseVars(cid)
+		if nonEmptyFile(vars["ref_out"]) {
+			continue
+		}
+		if len(e.spec.ReferenceCmd) == 0 {
+			return infraf("reference_multi_cmd did not write %s", vars["ref_out"])
+		}
+		if err := e.generateReference(vars["ref_out"], vars); err != nil {
+			return fmt.Errorf("case %d: %w", cid, err)
+		}
+	}
+	return nil
+}
+
+// publishStaged renames every staged entry into dir, keeping non-empty files already there.
+func publishStaged(stage, dir string) error {
+	entries, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		dst := filepath.Join(dir, entry.Name())
+		if nonEmptyFile(dst) {
+			continue
+		}
+		if err := os.Rename(filepath.Join(stage, entry.Name()), dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// evalStateDirFor is where the evaluator keeps pass stamps and oracle samples for a work
+// cache: outside workCache, which the candidate writes.
+func evalStateDirFor(workCache string) string {
+	return filepath.Join(filepath.Dir(workCache), ".karsi-eval-"+filepath.Base(workCache))
 }
 
 // startEnvironmentProtocol opens the monitor and records the pre-benchmark reading.

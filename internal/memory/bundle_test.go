@@ -60,8 +60,7 @@ func TestExperienceBundleExportScrubAndIdempotentImport(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("ApplyPlaybookDeltas: %v", err)
 	}
-	if _, err := srcDB.SaveSlowFastPair(ctx, store.SlowFastPair{
-		CampaignID:        "camp-1",
+	if _, err := srcDB.PromoteGain(ctx, store.GainPromotion{CampaignID: "camp-1", EvidenceID: "e1", PairOnly: true, Pair: store.SlowFastPair{
 		BottleneckTag:     "lds_barrier",
 		ArchTag:           "gfx1100",
 		BeforeSlice:       "tl.zeros([4, 256])",
@@ -70,9 +69,8 @@ func TestExperienceBundleExportScrubAndIdempotentImport(t *testing.T) {
 		SpeedupPct:        28.5,
 		Verified:          true,
 		MonotoneAllShapes: true,
-		Active:            true,
-	}); err != nil {
-		t.Fatalf("SaveSlowFastPair: %v", err)
+	}}); err != nil {
+		t.Fatalf("PromoteGain: %v", err)
 	}
 	if err := srcDB.PutExperience(ctx, store.ExperienceEntry{
 		ID:      "exp-1",

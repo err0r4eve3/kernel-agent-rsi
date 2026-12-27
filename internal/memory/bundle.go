@@ -411,19 +411,32 @@ func ImportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, b Exp
 				if sec == "" {
 					sec = "imported"
 				}
-				deltas = append(deltas, store.PlaybookDelta{
-					Action:  "add",
-					ID:      pb.ID,
-					Scope:   scope,
-					Section: sec,
-					Content: pb.Content,
+				delta := store.PlaybookDelta{Action: "add", ID: pb.ID, Scope: scope, Section: sec, Content: pb.Content}
+				if !strings.EqualFold(sec, "win") {
+					deltas = append(deltas, delta)
+					continue
+				}
+				campaign := scope
+				if campaign == "global" {
+					campaign = "imported-bundle"
+				}
+				sum := sha256.Sum256([]byte(scope + "\x00" + pb.Content))
+				res, err := db.PromoteGain(ctx, store.GainPromotion{
+					CampaignID: campaign,
+					EvidenceID: "bundle:" + hex.EncodeToString(sum[:8]),
+					WinsOnly:   true,
+					Bullets:    []store.PlaybookDelta{delta},
 				})
+				if err != nil {
+					return rep, err
+				}
+				rep.ImportedBullets += res.Bullets
 			}
 			if len(deltas) > 0 {
 				if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
 					return rep, err
 				}
-				rep.ImportedBullets = len(deltas)
+				rep.ImportedBullets += len(deltas)
 			}
 		}
 
@@ -449,24 +462,33 @@ func ImportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, b Exp
 				if cid == "" {
 					cid = "imported-bundle"
 				}
-				if _, err := db.SaveSlowFastPair(ctx, store.SlowFastPair{
-					CampaignID:        cid,
-					BottleneckTag:     sp.BottleneckTag,
-					Family:            sp.Family,
-					ArchTag:           sp.ArchTag,
-					BeforeSlice:       sp.BeforeSlice,
-					AfterSlice:        sp.AfterSlice,
-					DiffHunk:          sp.DiffHunk,
-					SOLDelta:          sp.SOLDelta,
-					SpeedupPct:        sp.SpeedupPct,
-					Verified:          true,
-					WaveWidth:         sp.WaveWidth,
-					LibEffPct:         sp.LibEffPct,
-					RooflineRho:       sp.RooflineRho,
-					MonotoneAllShapes: sp.MonotoneAllShapes,
-					Active:            true,
-				}); err != nil {
+				sum := sha256.Sum256([]byte(k + "\x00" + sp.DiffHunk))
+				res, err := db.PromoteGain(ctx, store.GainPromotion{
+					CampaignID: cid,
+					EvidenceID: "bundle:" + hex.EncodeToString(sum[:8]),
+					PairOnly:   true,
+					Pair: store.SlowFastPair{
+						BottleneckTag:     sp.BottleneckTag,
+						Family:            sp.Family,
+						ArchTag:           sp.ArchTag,
+						BeforeSlice:       sp.BeforeSlice,
+						AfterSlice:        sp.AfterSlice,
+						DiffHunk:          sp.DiffHunk,
+						SOLDelta:          sp.SOLDelta,
+						SpeedupPct:        sp.SpeedupPct,
+						Verified:          true,
+						WaveWidth:         sp.WaveWidth,
+						LibEffPct:         sp.LibEffPct,
+						RooflineRho:       sp.RooflineRho,
+						MonotoneAllShapes: sp.MonotoneAllShapes,
+					},
+				})
+				if err != nil {
 					return rep, err
+				}
+				if !res.PairAdded {
+					rep.SkippedPairs++
+					continue
 				}
 				seenPairs[k] = true
 				rep.ImportedPairs++

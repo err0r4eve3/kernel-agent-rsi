@@ -7,4 +7,4 @@
 - `kernelbench-bridge.json` — external KernelBench-Verified evaluator wrapper
 - `flashinfer-bridge.json` — external FlashInfer-Bench trace evaluator wrapper (import workloads with `kernel-agent-rsi bench flashinfer-import`)
 
-Every `bench_cmd` in `cold` mode must return `{"samples_us":[...],"pre_call_flushes":N}` (or configure `flush_cmd`) so the verifier rejects unverified cold labels with `CHECK_MEASUREMENT`.
+Every `bench_cmd` receives `--timing-mode {timing_mode}`: flush before each sample in `cold` mode and never in `warm` mode. Every `bench_cmd` in `cold` mode must return `{"samples_us":[...],"pre_call_flushes":N}` (or configure `flush_cmd`) so the verifier rejects unverified cold labels with `CHECK_MEASUREMENT`.

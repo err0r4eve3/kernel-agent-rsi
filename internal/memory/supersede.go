@@ -15,6 +15,12 @@ func supersededIDs(eps []Episode) map[string]bool {
 	return out
 }
 
+// SupersededIDs returns the IDs that a later correction replaces, for readers that must revoke what they
+// derived from them earlier. Pass the full ledger so that every link of a correction chain is listed.
+func SupersededIDs(eps []Episode) map[string]bool {
+	return supersededIDs(eps)
+}
+
 // EffectiveEpisodes drops the episodes that a later correction replaces, also as the parent of others. The ledger is append-only, so
 // every reader that learns from verdicts must go through here; integrity checks read the full ledger.
 func EffectiveEpisodes(eps []Episode) []Episode {

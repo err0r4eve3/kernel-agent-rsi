@@ -44,11 +44,11 @@ type CandidateCard struct {
 // ExtractedEvidence holds objective measurements extracted deterministically from a run.
 type ExtractedEvidence struct {
 	CorrectnessPass          bool               `json:"correctness_pass"`
-	ErrRatio                 float64            `json:"err_ratio"`
+	ErrRatio                 *float64           `json:"err_ratio,omitempty"` // nil: not measured
 	EngagementVerified       bool               `json:"engagement_verified"`
 	OOMViolated              bool               `json:"oom_contract_violated"`
 	SpeedupMedian            float64            `json:"speedup_median"`
-	SpreadPct                float64            `json:"spread_pct"`
+	SpreadPct                *float64           `json:"spread_pct,omitempty"` // nil: not measured
 	DeterministicCompileFail bool               `json:"deterministic_compile_fail"`
 	ScratchBytes             int64              `json:"scratch_bytes"`
 	LDSBytes                 int64              `json:"lds_bytes"`
@@ -85,6 +85,30 @@ type RuntimeEnv struct {
 type TrackGateResult struct {
 	Verdict GateVerdict `json:"verdict"`
 	Reasons []string    `json:"reasons,omitempty"`
+	// Status replaces the status of an admitted card whose evidence is incomplete.
+	Status string `json:"status,omitempty"`
+}
+
+// StatusNeedsRevalidation marks a card that nobody may present as measured yet.
+const StatusNeedsRevalidation = "reference_only_needs_revalidation"
+
+// unmeasured lists the measurements that a card with a timing claim lacks.
+func (ev ExtractedEvidence) unmeasured() []string {
+	var out []string
+	if ev.ErrRatio == nil {
+		out = append(out, "err_ratio not measured")
+	}
+	if ev.SpreadPct == nil {
+		out = append(out, "spread_pct not measured")
+	}
+	return out
+}
+
+func admitTimed(ev ExtractedEvidence, reason string) TrackGateResult {
+	if miss := ev.unmeasured(); len(miss) > 0 {
+		return TrackGateResult{Verdict: VerdictInsert, Reasons: miss, Status: StatusNeedsRevalidation}
+	}
+	return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{reason}}
 }
 
 // EvaluateCandidateCard enforces decoupled 4-track experience admission:
@@ -187,8 +211,8 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		if !ev.CorrectnessPass {
 			miss = append(miss, "correctness_pass=false")
 		}
-		if ev.ErrRatio >= 0.05 {
-			miss = append(miss, fmt.Sprintf("err_ratio=%.4f>=0.05", ev.ErrRatio))
+		if ev.ErrRatio != nil && *ev.ErrRatio >= 0.05 {
+			miss = append(miss, fmt.Sprintf("err_ratio=%.4f>=0.05", *ev.ErrRatio))
 		}
 		if !ev.EngagementVerified {
 			miss = append(miss, "engagement_verified=false")
@@ -199,13 +223,13 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		if ev.SpeedupMedian < minSpeedup {
 			miss = append(miss, fmt.Sprintf("speedup_median=%.3f<%.3f", ev.SpeedupMedian, minSpeedup))
 		}
-		if ev.SpreadPct >= maxSpread {
-			miss = append(miss, fmt.Sprintf("spread_pct=%.2f>=%.2f", ev.SpreadPct, maxSpread))
+		if ev.SpreadPct != nil && *ev.SpreadPct >= maxSpread {
+			miss = append(miss, fmt.Sprintf("spread_pct=%.2f>=%.2f", *ev.SpreadPct, maxSpread))
 		}
 		if len(miss) > 0 {
 			return TrackGateResult{Verdict: VerdictReject, Reasons: miss}
 		}
-		return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"technique-card passed verified gain gate"}}
+		return admitTimed(ev, "technique-card passed verified gain gate")
 
 	case "anti-strategy":
 		if ev.IsSyntaxOrNameTypo {
@@ -221,17 +245,17 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		vgprOver := limits.MaxVGPRPerThread > 0 && ev.VGPRPerThread > limits.MaxVGPRPerThread
 		isHardFault := ev.DeterministicCompileFail || ev.ScratchBytes > 0 || ldsOver || vgprOver
 		isSoftRegression := ev.CorrectnessPass &&
-			ev.ErrRatio < 0.05 &&
+			(ev.ErrRatio == nil || *ev.ErrRatio < 0.05) &&
 			ev.SpeedupMedian > 0 &&
 			ev.SpeedupMedian <= 0.92 &&
-			ev.SpreadPct < maxSpread &&
+			(ev.SpreadPct == nil || *ev.SpreadPct < maxSpread) &&
 			ev.HasResourceOrCounterDrop &&
 			!ev.IsKnobSweepLongtail
 		if isHardFault {
 			return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"anti-strategy admitted on deterministic hard fault"}}
 		}
 		if isSoftRegression {
-			return TrackGateResult{Verdict: VerdictInsert, Reasons: []string{"anti-strategy admitted on verified soft regression"}}
+			return admitTimed(ev, "anti-strategy admitted on verified soft regression")
 		}
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"candidate does not meet hard-fault or soft-regression criteria"}}
 

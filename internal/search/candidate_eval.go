@@ -38,6 +38,7 @@ type candidateEval struct {
 	prop         ProposalResponse
 	diagTrace    string
 	brokenSrc    string
+	isolated     bool // isolateFailure has spent its checks on this candidate
 
 	id               string
 	path             string
@@ -74,7 +75,10 @@ func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) atte
 	}
 	r.scoreCandidate(ctx, c)
 	r.recordCandidate(ctx, c)
-	r.maybeDream()
+	if c.outcome.err != nil {
+		return attemptDone
+	}
+	r.learn(ctx, func(context.Context) { r.maybeDream() })
 	res := r.diagnoseFailure(c)
 	if res == attemptRepair {
 		r.isolateFailure(ctx, c)

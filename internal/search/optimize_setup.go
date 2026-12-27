@@ -141,7 +141,7 @@ func (r *optimizeRun) writeToolDraft(src string) (string, error) {
 func (r *optimizeRun) initArchive() error {
 	r.archPath = r.cfg.StateFile
 	if r.archPath != "" {
-		r.banditPath = r.archPath + ".bandit.json"
+		r.banditPath = banditStatePath(r.archPath)
 		if err := r.resumeState(); err != nil {
 			return err
 		}
@@ -689,12 +689,12 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 		r.lh = newLongHorizonEngine(ctx, r.cfg.Store, r.campaignID, lhArchTag, r.cfg.NumIslands)
 		r.lh.waveWidth = r.cfg.WaveWidth
 		r.lh.baselineUs = r.baselineUs
-		r.lh.deferGains = r.confirmsChampion()
 		if r.cfg.StateFile != "" {
 			r.lh.rsiDir = store.RSIDir(filepath.Dir(filepath.Dir(r.cfg.StateFile)))
 		} else if r.cfg.Store != nil && r.cfg.Store.Path() != "" {
 			r.lh.rsiDir = store.RSIDir(filepath.Dir(r.cfg.Store.Path()))
 		}
+		r.lh.replay(r.arch)
 		if r.cfg.Store != nil {
 			// Refresh activeHint after rsiDir and waveWidth are configured so ratchet-evicted
 			// experience entries and wave-width vetoes apply to the very first campaign_next.

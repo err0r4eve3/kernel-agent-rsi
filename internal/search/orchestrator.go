@@ -32,7 +32,7 @@ type optimizeRun struct {
 	ctrlRaw     []byte
 	defaultDev  int
 
-	holdLessons bool // learn collects in lessons instead of running at once
+	holdLessons bool // a campaign: learn collects in lessons, and the search state stays pending
 	lessons     []func(context.Context)
 
 	probeReg     *probe.Registry
@@ -227,12 +227,16 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 	}
 }
 
-// saveSearchStateLocked checkpoints the archive and bandit when a state file is configured.
-func (r *optimizeRun) saveSearchStateLocked() {
-	if r.archPath != "" {
-		_ = r.arch.Save(r.archPath)
-		_ = r.bandit.Save(r.banditPath)
+// saveSearchStateLocked checkpoints the archive and bandit when a state file is configured. In a campaign the
+// checkpoint stays pending until the ledger has decided.
+func (r *optimizeRun) saveSearchStateLocked() error {
+	switch {
+	case r.archPath == "":
+		return nil
+	case r.holdLessons:
+		return r.writePendingState()
 	}
+	return errors.Join(r.bandit.Save(r.banditPath), r.arch.Save(r.archPath))
 }
 
 // unusedPath returns base+ext, or base.2+ext, base.3+ext, ... when that name exists. Archived

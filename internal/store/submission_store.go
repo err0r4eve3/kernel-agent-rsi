@@ -296,7 +296,7 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND %s = 0 THEN 1
 				ELSE 0
 			END), 0),
-			COALESCE(SUM(CASE WHEN state NOT IN ('infra', 'void') THEN gpu_ms ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN state <> 'infra' THEN gpu_ms ELSE 0 END), 0)
 		FROM campaign_submissions
 		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol)
 	err := q.QueryRowContext(ctx, query, c.CampaignID).

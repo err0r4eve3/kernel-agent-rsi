@@ -124,6 +124,13 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	_, _ = db.FinishSubmission(ctx, conf.ID, store.SubmissionOutcome{
 		State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + sub.ID + `","gain_vs_baseline_pct":21.8}`,
 	})
+	reason := "finished"
+	if err := db.UpdateCampaignProgress(ctx, "cli-ledger", &sub.ID, 0, "closed", &reason); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertReview(ctx, store.Review{CampaignID: "cli-ledger", Kind: "claim", TargetID: sub.ID, Reviewer: store.ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true, FindingsJSON: "[]"}); err != nil {
+		t.Fatal(err)
+	}
 	secretPath := "/" + "home/someone/projectx/k.cu"
 	_, _, _ = db.RecordFriction(ctx, store.Friction{
 		CampaignID: "projectx-1", Source: store.FrictionAgent, Kind: "other",

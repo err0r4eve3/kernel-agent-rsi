@@ -241,11 +241,15 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, samples: int = 0, check_graph_capture: bool = False) -> int:
+def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, samples: int = 0, check_graph_capture: bool = False, timing_mode: str = "cold") -> int:
     case_names = [_CASE_BY_ID[cid]["name"] for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
-    if flush_bytes > 0:
+    if not accuracy:
+        env["KARSI_TIMING_MODE"] = timing_mode
+    if timing_mode == "warm":
+        env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
+    elif flush_bytes > 0:
         env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
     if samples > 0:
         env["KARSI_BENCH_SAMPLES"] = str(samples)
@@ -337,6 +341,10 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _timing_mode(args: argparse.Namespace) -> str:
+    return "cold" if (getattr(args, "timing_mode", "") or "cold") == "cold" else "warm"
+
+
 def cmd_bench_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
@@ -347,7 +355,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
     want_samples = int(getattr(args, "samples", 12) or 12)
     with tempfile.TemporaryDirectory(prefix="karsi-c600-bnc-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), samples=want_samples)
+        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), samples=want_samples, timing_mode=_timing_mode(args))
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -391,6 +399,9 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                     entry["pre_call_flushes"] = len(durations_us)
                 else:
                     entry["pre_call_flushes"] = raw_flushes
+            if _timing_mode(args) == "warm" and entry.get("pre_call_flushes", 0) > 0:
+                sys.stderr.write(f"bench-multi case{cid} ({cname}): host benchmark flushed in warm timing mode\n")
+                return 1
             for k in ("n_regs", "n_spills", "shared_bytes"):
                 if k in res_info:
                     entry[k] = res_info[k]
@@ -405,7 +416,7 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
     from contextlib import redirect_stdout
 
     with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0)))
+        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), timing_mode=_timing_mode(args)))
     if rc != 0:
         return rc
     entry = json.loads(buf.getvalue())["cases"][str(cid)]
@@ -522,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc_s.add_argument("--seed", default="0")
     p_bnc_s.add_argument("--samples", type=int, default=12)
     p_bnc_s.add_argument("--flush-bytes", type=int, default=0)
+    p_bnc_s.add_argument("--timing-mode", default="cold")
 
     p_bnc = sub.add_parser("bench-multi")
     p_bnc.add_argument("--artifact", required=True)
@@ -529,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc.add_argument("--seed", default="0")
     p_bnc.add_argument("--samples", type=int, default=12)
     p_bnc.add_argument("--flush-bytes", type=int, default=0)
+    p_bnc.add_argument("--timing-mode", default="cold")
 
     p_prf = sub.add_parser("profile")
     p_prf.add_argument("--source", default="")

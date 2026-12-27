@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 	}
 
 	// Slow-fast contrast pair.
-	if _, err := db.SaveSlowFastPair(ctx, SlowFastPair{
+	if _, ok, reason, err := admitPair(ctx, db, SlowFastPair{
 		CampaignID:    "c1",
 		BottleneckTag: "lds_residency",
 		ArchTag:       "warp64",
@@ -32,9 +33,9 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 		DiffHunk:      "- buf[16384]\n+ buf[8192]",
 		SOLDelta:      0.18,
 		SpeedupPct:    21.5,
-		Verified:      true,
-	}); err != nil {
-		t.Fatalf("SaveSlowFastPair failed: %v", err)
+		Verified:      true, MonotoneAllShapes: true,
+	}); err != nil || !ok {
+		t.Fatalf("pair refused: %s err=%v", reason, err)
 	}
 
 	// Experience edges (including negative pitfall).
@@ -105,8 +106,8 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 				CampaignID:    "c1",
 				BottleneckTag: "concurrent",
 				Strategy:      "vec4",
-				Outcome:       "gain",
-				SOLDelta:      0.02,
+				Outcome:       "loss",
+				SOLDelta:      -0.02,
 			})
 		}()
 	}
@@ -161,25 +162,25 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	}
 
 	// 3. Anti-poisoning dual gate & monotonicity & >10x anomaly blocking.
-	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	if _, ok, _, _ := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
 		Verified: true, MonotoneAllShapes: false,
 	}); ok {
 		t.Fatalf("expected non-monotone pair to be rejected")
 	}
-	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	if _, ok, _, _ := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
 		Verified: true, MonotoneAllShapes: true, LibEffPct: 102.0, RooflineRho: 0.50,
 	}); ok {
 		t.Fatalf("expected lib_eff_pct < 105%% pair to be rejected")
 	}
-	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	if _, ok, _, _ := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
 		Verified: true, MonotoneAllShapes: true, LibEffPct: 120.0, RooflineRho: 0.30,
 	}); ok {
 		t.Fatalf("expected roofline_rho < 0.40 pair to be rejected")
 	}
-	if _, ok, _, _ := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	if _, ok, _, _ := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "t", ArchTag: "metax", WaveWidth: 64,
 		Verified: true, MonotoneAllShapes: true, AnomalyAudit: true,
 	}); ok {
@@ -187,7 +188,7 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	}
 
 	// 4. Admit valid pairs with distinct arch/wave and verify strict veto + Q1/Q2 ranking.
-	idFast, ok, reason, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	idFast, ok, reason, err := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
 		BeforeSlice: "s1", AfterSlice: "f1", Verified: true, MonotoneAllShapes: true,
 		LibEffPct: 115.0, RooflineRho: 0.55, Q1Feasibility: 0.40, Q2LatencyGain: 0.90,
@@ -195,7 +196,7 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected idFast admitted, got ok=%v reason=%q err=%v", ok, reason, err)
 	}
-	idSafe, ok, reason, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	idSafe, ok, reason, err := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "metax", WaveWidth: 64,
 		BeforeSlice: "s2", AfterSlice: "f2", Verified: true, MonotoneAllShapes: true,
 		LibEffPct: 110.0, RooflineRho: 0.45, Q1Feasibility: 0.95, Q2LatencyGain: 0.30,
@@ -203,7 +204,7 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected idSafe admitted, got ok=%v reason=%q err=%v", ok, reason, err)
 	}
-	if _, ok, _, err := db.AdmitSlowFastPair(ctx, SlowFastPair{
+	if _, ok, _, err := admitPair(ctx, db, SlowFastPair{
 		CampaignID: "c2", BottleneckTag: "tile", ArchTag: "nvidia", WaveWidth: 32,
 		BeforeSlice: "s3", AfterSlice: "f3", Verified: true, MonotoneAllShapes: true,
 		LibEffPct: 150.0, RooflineRho: 0.80, Q1Feasibility: 0.99, Q2LatencyGain: 0.99,
@@ -228,8 +229,8 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 
 	// 5. Three consecutive retrieval failures auto-deactivate the pair.
 	for i := 0; i < 3; i++ {
-		if err := db.RecordPairRetrievalOutcome(ctx, idFast, false, false); err != nil {
-			t.Fatalf("RecordPairRetrievalOutcome[%d]: %v", i, err)
+		if err := db.SettlePairRetrieval(ctx, fmt.Sprint("s", i), idFast, false, false); err != nil {
+			t.Fatalf("SettlePairRetrieval[%d]: %v", i, err)
 		}
 	}
 	after, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
@@ -252,19 +253,19 @@ func TestCrossCampaignApplicabilityScreeningAndProvisionalDemotion(t *testing.T)
 	// Seed a 15-bullet source bank mixing wrong archs, boundary exclusions, unrelated ops, and 8 valid matches.
 	deltas := []PlaybookDelta{
 		// Wrong arch (c600 / sm_90) -> must be blocked for gfx1100 target.
-		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [c600] mla_decode, warp64 async copy gained +42%"},
-		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [sm_90] mla_decode, TMA wgmma gained +55%"},
+		{Action: "add", Scope: "src_swe", Section: "lesson", Content: "On [c600] mla_decode, warp64 async copy gained +42%"},
+		{Action: "add", Scope: "src_swe", Section: "lesson", Content: "On [sm_90] mla_decode, TMA wgmma gained +55%"},
 		// Matching arch + op, but excluded by [boundary: sparse_valid] when target workload is sparse_valid!
-		{Action: "add", Scope: "src_swe", Section: "win", Content: "On [gfx1100] mla_decode, dense unroll=8 gained +28% [boundary: sparse_valid, short_row]"},
+		{Action: "add", Scope: "src_swe", Section: "lesson", Content: "On [gfx1100] mla_decode, dense unroll=8 gained +28% [boundary: sparse_valid, short_row]"},
 		// Unrelated operator with no workload overlap -> score=0, must be dropped rather than polluting context.
-		{Action: "add", Scope: "src_swe", Section: "win", Content: "For conv3d_fft, precompute twiddle table in host buffer"},
-		{Action: "add", Scope: "global", Section: "win", Content: "On [c600] rms_norm, warp128 shuffle reduce gained +19%"},
+		{Action: "add", Scope: "src_swe", Section: "lesson", Content: "For conv3d_fft, precompute twiddle table in host buffer"},
+		{Action: "add", Scope: "global", Section: "lesson", Content: "On [c600] rms_norm, warp128 shuffle reduce gained +19%"},
 	}
 	for i := 0; i < 8; i++ {
 		deltas = append(deltas, PlaybookDelta{
 			Action:  "add",
 			Scope:   "src_swe",
-			Section: "win",
+			Section: "lesson",
 			Content: "On [gfx1100] mla_decode with sparse_valid inputs, skip masked KV tiles before dot variant " + string(rune('A'+i)),
 		})
 	}

@@ -19,7 +19,7 @@ L4: cmd/kernel-agent-rsi
 | 领域 | 规范包 | 职责与约束 |
 |---|---|---|
 | 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL`、跨进程槽位 `flock`（`LockSlot`）与输出采集（`RunIsolated` / `KillGroup`） |
-| 持久化存储 | `internal/store` | 统一 SQLite Schema 14（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
+| 持久化存储 | `internal/store` | 统一 SQLite Schema 15（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
 | 探针与遥测 | `internal/probe` | 统一 `Probe` / `Report` / `Registry`；收编 Host、GPU（`nvidia-smi`/`rocm-smi`/`mx-smi`）、Profiler、Endpoint 与 Liveness 探活 |
 | 工具面 | `internal/tools` | 统一 `NewBuiltinRegistry` 与 `RegisterCampaignTools`，供 `internal/mcp` 与 CLI 共用 |
 | LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口（供离线 `rsi distill` 与 `gateway serve` 凭证代填网关使用） |
@@ -68,7 +68,7 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 
 ## 机械门禁
 
-- `./scripts/arch_lint.sh`（A1–A9）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、统一文件锁与原子写、零孤岛包与 CLI 构建完整性。
+- `./scripts/arch_lint.sh`（A1–A10）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、统一文件锁与原子写、零孤岛包与 CLI 构建完整性。
 - `./scripts/real_boundary_audit.sh`（C1–C15）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 

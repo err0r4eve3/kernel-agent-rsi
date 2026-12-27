@@ -93,13 +93,13 @@ func TestEvolvedVerifierRulesEnforcedAndPlaybookScopeMatched(t *testing.T) {
 	_ = db.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
 		Action:  "add",
 		Scope:   "camp-r4",
-		Section: "win",
+		Section: "lesson",
 		Content: "CAMPAIGN_SCOPED_LESSON_SPLIT_KV",
 	}})
 	_ = db.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
 		Action:  "add",
 		Scope:   "global",
-		Section: "win",
+		Section: "lesson",
 		Content: "GLOBAL_LESSON_COALESCE",
 	}})
 	lh := newLongHorizonEngine(ctx, db, "camp-r4", "", 2)

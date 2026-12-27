@@ -17,7 +17,7 @@ func curated(t *testing.T, candidates string) (map[string]store.ExperienceEdge, 
 	ctx := context.Background()
 	db := openTestDB(t)
 	p := filepath.Join(t.TempDir(), "optimize-summary.json")
-	if err := os.WriteFile(p, []byte(`{"strategy":"beam","candidates":[{"id":"root","family":"baseline","verdict":"CONTROL_ONLY","valid":true},`+candidates+`]}`), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(`{"run_id":"r","strategy":"beam","candidates":[{"id":"root","family":"baseline","verdict":"CONTROL_ONLY","valid":true},`+candidates+`]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := IngestOptimizeSummary(ctx, db, p, IngestOptions{CampaignID: "c"}); err != nil {
@@ -32,7 +32,7 @@ func curated(t *testing.T, candidates string) (map[string]store.ExperienceEdge, 
 	}
 	out := map[string]store.ExperienceEdge{}
 	for _, e := range edges {
-		out[strings.TrimPrefix(e.EvidenceNodeID, "c:")] = e
+		out[strings.TrimPrefix(e.EvidenceNodeID, "c:r:")] = e
 	}
 	res, err := db.AssembleActiveContext(ctx, store.ActiveContextRequest{CampaignID: "c", Scope: "c", MaxBytes: 8000, MaxPairs: 20, MaxPitfalls: 20, MaxBullets: 20})
 	if err != nil {
@@ -46,7 +46,7 @@ func trajectoryGains(t *testing.T, candidates string) map[string]Trajectory {
 	ctx := context.Background()
 	db := openTestDB(t)
 	p := filepath.Join(t.TempDir(), "s.json")
-	if err := os.WriteFile(p, []byte(`{"candidates":[`+candidates+`]}`), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(`{"run_id":"r","candidates":[`+candidates+`]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := IngestOptimizeSummary(ctx, db, p, IngestOptions{CampaignID: "c"}); err != nil {
@@ -58,7 +58,7 @@ func trajectoryGains(t *testing.T, candidates string) map[string]Trajectory {
 	}
 	out := map[string]Trajectory{}
 	for _, tr := range trajs {
-		out[strings.TrimPrefix(tr.EpisodeID, "c:")] = tr
+		out[strings.TrimPrefix(tr.EpisodeID, "c:r:")] = tr
 	}
 	return out
 }

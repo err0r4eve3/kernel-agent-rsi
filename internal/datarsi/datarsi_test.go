@@ -50,6 +50,7 @@ func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
 			AfterSlice:  "float4 v = reinterpret_cast<const float4*>(a)[i];",
 			DiffHunk:    "+ float4 v = ...",
 			Summary:     "vectorized LDS load with barrier",
+			Evidence:    TrajectoryEvidence{Monotone: new(true)},
 		},
 		{
 			EpisodeID:    "ep-1",

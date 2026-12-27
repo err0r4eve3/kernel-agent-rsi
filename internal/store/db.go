@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 14
+const SchemaVersion = 15
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -105,6 +105,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV14(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v14: %w", err)
+	}
+	if err := migrateToV15(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v15: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -325,6 +329,29 @@ func migrateToV14(sqlDB *sql.DB) error {
 				LIMIT 1), '')
 			WHERE diff_hunk <> '' OR after_slice <> '';`); err != nil {
 			return fmt.Errorf("fill family: %w", err)
+		}
+		return nil
+	})
+}
+
+// migrateToV15 adds the raw measurement and its gate evidence to datarsi_trajectories. Older rows keep an
+// empty raw_json: their first regrade stores the values that they have at that time.
+func migrateToV15(sqlDB *sql.DB) error {
+	return (&DB{sql: sqlDB}).WithTx(context.Background(), func(conn *sql.Conn) error {
+		cols, err := tableColumns(context.Background(), conn, "datarsi_trajectories")
+		if err != nil || len(cols) == 0 {
+			return err
+		}
+		for _, c := range []struct{ name, ddl string }{
+			{"evidence_json", "TEXT NOT NULL DEFAULT '{}'"},
+			{"raw_json", "TEXT NOT NULL DEFAULT ''"},
+		} {
+			if cols[c.name] {
+				continue
+			}
+			if _, err := conn.ExecContext(context.Background(), `ALTER TABLE datarsi_trajectories ADD COLUMN `+c.name+` `+c.ddl); err != nil {
+				return fmt.Errorf("add column %s: %w", c.name, err)
+			}
 		}
 		return nil
 	})

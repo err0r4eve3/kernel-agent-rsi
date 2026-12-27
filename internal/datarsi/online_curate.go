@@ -50,6 +50,31 @@ func undecided(verdict string) bool {
 	return memory.IsUndecidedVerdict(verdict)
 }
 
+// teachesGain reports whether t is a verified gain that may become shared experience: decided, unmasked, without a semantic
+// regression (a checklist maturity drop despite the speedup), and, for a campaign submission, on the lineage of the confirmed champion.
+func (t Trajectory) teachesGain() bool {
+	return t.Verdict == "GAIN" && !t.MaskSample && !t.SemanticRegression && (t.SubmissionID == "" || t.Evidence.Confirmed)
+}
+
+// withdrawOverturned takes back what an earlier pass learned from evidence that a regrade or a review has
+// overturned.
+func withdrawOverturned(ctx context.Context, db *store.DB, trajs []Trajectory) error {
+	stale := make(map[string][]store.StaleGain)
+	for _, t := range trajs {
+		g := stale[t.CampaignID]
+		if !t.teachesGain() {
+			g = append(g, store.StaleGain{EvidenceID: t.EpisodeID, SubmissionID: t.SubmissionID, BeforeSlice: t.BeforeSlice, AfterSlice: t.AfterSlice, DiffHunk: t.DiffHunk})
+		}
+		stale[t.CampaignID] = g
+	}
+	for id, g := range stale {
+		if err := db.RevokeGains(ctx, id, g); err != nil {
+			return fmt.Errorf("withdraw overturned gains of %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // CurateOnline idempotently populates AccelOpt slow->fast pairs, KOPE experience edges,
 // and ACE incremental delta-bullet playbook entries from datarsi_trajectories and failure clusters.
 func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (OnlineCurateReport, error) {
@@ -95,6 +120,10 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		}
 	}
 
+	if err := withdrawOverturned(ctx, db, trajs); err != nil {
+		return rep, err
+	}
+
 	// Load existing pairs and edges for idempotent deduplication.
 	existingPairs, err := db.QuerySlowFastPairs(ctx, cfg.CampaignID, "", "", 500)
 	if err != nil {
@@ -126,21 +155,46 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			continue
 		}
 
-		// 1. Verified GAIN -> AdmitSlowFastPair (anti-poisoning gate) + positive edge + helpful bullet.
+		// 1. Verified GAIN -> PromoteGain: pair (anti-poisoning gate) + positive edge + helpful bullet.
 		// ProcEvo semantic regressions (checklist maturity drop despite speedup) are blocked from pair/global promotion.
 		if v == "GAIN" {
 			if t.SOLDelta < cfg.MinSOLDelta && t.SpeedupPct < cfg.MinSpeedupPct {
 				continue // too small to teach, but no failure
 			}
-			subRef := firstNonEmpty(t.SubmissionID, t.EpisodeID)
-			if t.SemanticRegression {
+			if !t.teachesGain() {
 				rep.PairsSkipped++
 				continue
 			}
 			pk := pairKey(t.BeforeSlice, t.AfterSlice, t.DiffHunk)
-			if !seenPair[pk] {
-				_, admitted, _, err := db.AdmitSlowFastPair(ctx, store.SlowFastPair{
-					CampaignID:        cfg.CampaignID,
+			if seenPair[pk] && seenEdge[t.EpisodeID] {
+				rep.PairsSkipped++
+				rep.EdgesSkipped++
+				continue
+			}
+			effArch := strings.TrimSpace(t.ArchTag)
+			if !isValidArchForGlobal(effArch) {
+				effArch = inferredArch
+			}
+			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			if isValidArchForGlobal(effArch) {
+				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", effArch, t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
+			}
+			if t.Evidence.Monotone != nil && !*t.Evidence.Monotone {
+				content += "; at least one case got slower"
+			}
+			bullet := store.PlaybookDelta{Scope: cfg.Scope, Section: "win", Content: content, SubmissionID: t.SubmissionID}
+			bullets := []store.PlaybookDelta{bullet}
+			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
+				bullet.Scope = "global"
+				bullets = append(bullets, bullet)
+			}
+			res, err := db.PromoteGain(ctx, store.GainPromotion{
+				CampaignID: cfg.CampaignID,
+				EvidenceID: t.EpisodeID,
+				SkipPair:   seenPair[pk],
+				Strategy:   firstNonEmpty(t.Family, "opt"),
+				Bullets:    bullets,
+				Pair: store.SlowFastPair{
 					BottleneckTag:     t.BottleneckTag,
 					Family:            t.Family,
 					ArchTag:           t.ArchTag,
@@ -150,64 +204,27 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 					SOLDelta:          t.SOLDelta,
 					SpeedupPct:        t.SpeedupPct,
 					Verified:          true,
-					MonotoneAllShapes: !t.IsAntiHackNegative,
-					AnomalyAudit:      false,
-				})
-				if err != nil {
-					return rep, err
-				}
-				if admitted {
-					seenPair[pk] = true
-					rep.PairsAdded++
-				} else {
-					rep.PairsSkipped++
-				}
-			} else {
-				rep.PairsSkipped++
+					MonotoneAllShapes: t.Evidence.Monotone != nil && *t.Evidence.Monotone,
+					AnomalyAudit:      t.Evidence.AnomalyAudit,
+					LibEffPct:         t.Evidence.LibEffPct,
+					RooflineRho:       t.Evidence.RooflineRho,
+				},
+			})
+			if err != nil {
+				return rep, err
 			}
-
-			if !seenEdge[t.EpisodeID] {
-				if _, err := db.AddExperienceEdge(ctx, store.ExperienceEdge{
-					CampaignID:     cfg.CampaignID,
-					BottleneckTag:  t.BottleneckTag,
-					Strategy:       firstNonEmpty(t.Family, "opt"),
-					Outcome:        "gain",
-					SOLDelta:       t.SOLDelta,
-					EvidenceNodeID: t.EpisodeID,
-				}); err != nil {
-					return rep, err
-				}
+			rep.BulletsDelta += res.Bullets
+			if res.EdgeAdded {
 				seenEdge[t.EpisodeID] = true
 				rep.EdgesAdded++
 			} else {
 				rep.EdgesSkipped++
 			}
-
-			effArch := strings.TrimSpace(t.ArchTag)
-			if !isValidArchForGlobal(effArch) {
-				effArch = inferredArch
-			}
-			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
-			if isValidArchForGlobal(effArch) {
-				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", effArch, t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
-			}
-			deltas = append(deltas, store.PlaybookDelta{
-				Action:       "add",
-				Scope:        cfg.Scope,
-				Section:      "win",
-				Content:      content,
-				CampaignID:   cfg.CampaignID,
-				SubmissionID: subRef,
-			})
-			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
-				deltas = append(deltas, store.PlaybookDelta{
-					Action:       "add",
-					Scope:        "global",
-					Section:      "win",
-					Content:      content,
-					CampaignID:   cfg.CampaignID,
-					SubmissionID: subRef,
-				})
+			if res.PairAdded {
+				seenPair[pk] = true
+				rep.PairsAdded++
+			} else {
+				rep.PairsSkipped++
 			}
 			continue
 		}
@@ -294,7 +311,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
 			return rep, err
 		}
-		rep.BulletsDelta = len(deltas)
+		rep.BulletsDelta += len(deltas)
 	}
 	pruned, err := db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune)
 	if err != nil {

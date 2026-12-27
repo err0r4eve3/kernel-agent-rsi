@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -229,6 +231,12 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 			continue
 		}
 		rep.Processed++
+		// A card speaks for the hardware that was measured. A result from elsewhere is a guess, not a measurement.
+		if cfg.Hardware.Arch != "" && t.ArchTag != "" && !verify.SameArch(t.ArchTag, cfg.Hardware.Arch) {
+			rep.Rejected++
+			rep.RejectReasons = append(rep.RejectReasons, fmt.Sprintf("%s: measured on %s, not on %s", t.EpisodeID, t.ArchTag, cfg.Hardware.Arch))
+			continue
+		}
 		pkt := BuildEvidencePacket(t, cfg.Hardware, cfg.AdoptedBulletIDs, DefaultEvidenceMaxChars)
 		ev := buildExtractedEvidence(t, pkt)
 
@@ -284,10 +292,21 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		}
 		// Enforce strict arch locking to the active evidence packet.
 		if len(card.Arch) == 0 {
-			card.Arch = []string{strings.ToLower(cfg.Hardware.Arch)}
+			card.Arch = []string{strings.ToLower(pkt.HardwareContext.Arch)}
+		}
+		if i := slices.IndexFunc(card.Arch, func(a string) bool { return !verify.SameArch(a, pkt.HardwareContext.Arch) }); i >= 0 {
+			rep.Rejected++
+			rep.RejectReasons = append(rep.RejectReasons, fmt.Sprintf("%s: card claims %s, but the evidence is from %s", t.EpisodeID, card.Arch[i], pkt.HardwareContext.Arch))
+			continue
 		}
 
 		gate := rsi.EvaluateCandidateCard(card, ev, cfg.Limits)
+		if gate.Status != "" {
+			card.Status = gate.Status
+		}
+		if t.ArchTag == "" {
+			card.Status = rsi.StatusNeedsRevalidation // nothing says where this was measured
+		}
 		if gate.Verdict != rsi.VerdictInsert {
 			rep.Rejected++
 			rep.RejectReasons = append(rep.RejectReasons, fmt.Sprintf("%s: %s", t.EpisodeID, strings.Join(gate.Reasons, "; ")))
@@ -326,13 +345,13 @@ func buildExtractedEvidence(t Trajectory, pkt DistillEvidencePacket) rsi.Extract
 	speedupRatio := pkt.MeasuredEvidence["speedup_median"]
 	ev := rsi.ExtractedEvidence{
 		CorrectnessPass:          v == "GAIN" || v == "REGRESSION",
-		ErrRatio:                 0.0,
+		ErrRatio:                 t.Evidence.ErrRatio,
 		EngagementVerified:       v == "GAIN" && !t.IsAntiHackNegative,
 		SpeedupMedian:            speedupRatio,
-		SpreadPct:                0.5,
+		SpreadPct:                t.Evidence.SpreadPct,
 		DeterministicCompileFail: v == "COMPILE_ERROR" || v == "SANITIZER_ERROR" || (v == "REJECTED_T0" && !isTypo),
 		IsSyntaxOrNameTypo:       isTypo,
-		HasResourceOrCounterDrop: v == "REGRESSION" && speedupRatio <= 0.92,
+		HasResourceOrCounterDrop: t.Evidence.ResourceDrop,
 		MeasuredEvidence:         pkt.MeasuredEvidence,
 	}
 	traceLow := strings.ToLower(t.TraceExcerpt + " " + pkt.TraceExcerpt)

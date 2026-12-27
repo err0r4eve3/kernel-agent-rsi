@@ -236,6 +236,15 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 	// than one that the next reader adds again.
 	markSettled()
 	st.consume(sub.SourceSHA256, refs)
+	// A recalled pair is a prediction, so every decided outcome scores it, also a small loss.
+	for _, ref := range refs {
+		id, ok := strings.CutPrefix(ref, "pair:")
+		if pid, err := strconv.ParseInt(id, 10, 64); ok && err == nil {
+			if perr := o.DB.SettlePairRetrieval(ctx, sub.ID, pid, compiledOK, gained); perr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:pair_outcome_failed", perr)
+			}
+		}
+	}
 	if !gained && !isHarmful {
 		return
 	}
@@ -268,12 +277,6 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 		switch {
 		case strings.HasPrefix(ref, "pb-"):
 			pbDeltas = append(pbDeltas, store.PlaybookDelta{Action: action, ID: ref, CampaignID: o.ID, SubmissionID: sub.ID})
-		case strings.HasPrefix(ref, "pair:"):
-			if pid, err := strconv.ParseInt(strings.TrimPrefix(ref, "pair:"), 10, 64); err == nil && pid > 0 {
-				if perr := o.DB.RecordPairRetrievalOutcome(ctx, pid, compiledOK, gained); perr != nil {
-					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:pair_outcome_failed", perr)
-				}
-			}
 		case strings.HasPrefix(ref, "kb:"):
 			if kbID := strings.TrimPrefix(ref, "kb:"); kbID != "" {
 				ratchetUpdates = append(ratchetUpdates, kbID)
@@ -761,21 +764,56 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 	}
 }
 
+// learnFromClosed runs once per closed campaign, and again when an earlier run was cut off or had an error. All
+// of it is idempotent. closeEpochMarker is written last and says that nothing is left to do.
+func (s *CampaignService) learnFromClosed(ctx context.Context, o *openCampaign, confirmed bool) {
+	marker := filepath.Join(o.Dir, closeEpochMarker)
+	if _, err := os.Stat(marker); err == nil {
+		return
+	}
+	ok := s.runCloseEpochRSI(ctx, o)
+	if confirmed {
+		stageDreamOnConfirmedCampaign(ctx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
+	}
+	if ok {
+		if err := os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:close_epoch_marker_failed", err)
+		}
+	}
+}
+
+const closeEpochMarker = "close-epoch.done"
+
+// resumeLearning learns from a supported campaign whose process stopped between closing and learning.
+func (s *CampaignService) resumeLearning(ctx context.Context, o *openCampaign) error {
+	ok, _, err := o.DB.GainGate(ctx, o.ID)
+	if err == nil && ok {
+		s.learnFromClosed(context.WithoutCancel(ctx), o, true)
+	}
+	return err
+}
+
 // runCloseEpochRSI executes idempotent post-campaign Data/Rule RSI curation when a campaign closes:
 // positive slow->fast pairs are VaG-masked unless CONFIRMED, while deterministic hard faults and
 // repeated source anti-patterns update anti-strategy bullets and zero-FP verifier_rules.json.
-func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign) {
+// It reports whether every part succeeded.
+func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign) bool {
 	if s == nil || o == nil || o.DB == nil {
-		return
+		return false
 	}
 	settleCtx := context.WithoutCancel(ctx)
+	ok := true
+	failed := func(sig string, err error) {
+		ok = false
+		recordEngineRSIFailure(settleCtx, o.DB, o.ID, sig, err)
+	}
 	arch := campaignArchName(o.spec.Optimize)
 	if _, err := datarsi.IngestCampaignLedger(settleCtx, o.DB, o.Dir, datarsi.IngestOptions{
 		CampaignID:    o.ID,
 		ArchTag:       arch,
 		OracleVersion: memory.CurrentOracleVersion,
 	}); err != nil {
-		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:ingest_ledger_failed", err)
+		failed("rsi:ingest_ledger_failed", err)
 	}
 	if _, err := datarsi.CurateOnline(settleCtx, o.DB, datarsi.OnlineCurateConfig{
 		CampaignID:       o.ID,
@@ -783,7 +821,7 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 		ArchTag:          arch,
 		MinClusterRepeat: 2,
 	}); err != nil {
-		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:curate_online_failed", err)
+		failed("rsi:curate_online_failed", err)
 	}
 	if strings.TrimSpace(s.Root) != "" {
 		if _, err := harness.EvolveVerifierRules(settleCtx, o.DB, harness.RuleEvolutionConfig{
@@ -791,15 +829,16 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 			StateDir:   store.RSIDir(s.Root),
 			MinRepeats: 2,
 		}); err != nil {
-			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:evolve_verifier_rules_failed", err)
+			failed("rsi:evolve_verifier_rules_failed", err)
 		}
 	}
 	if strings.TrimSpace(o.Dir) != "" {
 		pkt, rerr := datarsi.BuildCloseEpochRetroState(settleCtx, o.DB, o.ID, arch)
 		if rerr != nil {
-			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:retro_state_build_failed", rerr)
+			failed("rsi:retro_state_build_failed", rerr)
 		} else if werr := datarsi.WriteRetroState(o.Dir, pkt); werr != nil {
-			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "rsi:retro_state_write_failed", werr)
+			failed("rsi:retro_state_write_failed", werr)
 		}
 	}
+	return ok
 }

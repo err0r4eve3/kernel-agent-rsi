@@ -198,7 +198,9 @@ CREATE TABLE IF NOT EXISTS datarsi_trajectories (
     diff_hunk TEXT NOT NULL DEFAULT '',
     trace_excerpt TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    raw_json TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS datarsi_dataset_manifests (
@@ -439,3 +441,22 @@ CREATE TRIGGER IF NOT EXISTS rsi_harness_insert AFTER INSERT ON harness_versions
     INSERT INTO rsi_events (layer, kind, subject_id, scope, delta, detail, created_at)
     VALUES ('harness', CASE WHEN NEW.adopted = 1 THEN 'adopt' ELSE 'reject' END, NEW.id, '', NEW.adopted, NEW.notes, NEW.created_at);
 END;
+
+-- SCHEMA_VERSION = 15 additions: the evidence behind every promoted gain, and one outcome per submission and pair.
+CREATE TABLE IF NOT EXISTS experience_provenance (
+    campaign_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pair', 'edge', 'bullet')),
+    item_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (campaign_id, evidence_id, kind, item_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_experience_provenance_item ON experience_provenance(kind, item_id);
+
+CREATE TABLE IF NOT EXISTS pair_settlements (
+    submission_id TEXT NOT NULL,
+    pair_id INTEGER NOT NULL,
+    settled_at TEXT NOT NULL,
+    PRIMARY KEY (submission_id, pair_id)
+) STRICT;

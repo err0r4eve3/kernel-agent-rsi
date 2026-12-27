@@ -29,6 +29,7 @@ func TestDistillCampaignDeterministicAndLLMAntiFabrication(t *testing.T) {
 			BottleneckTag: "mla_decode", ArchTag: "gfx1100", Verdict: "GAIN", OriginalVerdict: "GAIN",
 			SOLDelta: 0.12, SpeedupPct: 35.0, Summary: "Split-KV increased CU occupancy on decode",
 			DiffHunk: "+ SPLIT_K = 4",
+			Evidence: TrajectoryEvidence{ErrRatio: new(0.01), SpreadPct: new(0.4)},
 		},
 		{
 			EpisodeID: "ep-f1", CampaignID: "c1", ChainID: "ch2", Family: "wmma_grid",

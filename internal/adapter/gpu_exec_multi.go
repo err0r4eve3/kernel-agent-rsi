@@ -15,13 +15,14 @@ import (
 // multiRun carries one multi-case preflight-multi/measure-multi invocation across its steps.
 type multiRun struct {
 	cmdExec
-	action    string
-	casesStr  *string
-	seed      *int
-	cases     []int
-	refDir    string
-	oracleDir string
-	baseVars  map[string]string
+	action       string
+	casesStr     *string
+	seed         *int
+	cases        []int
+	refDir       string
+	evalStateDir string
+	oracleDir    string
+	baseVars     map[string]string
 
 	// Check and sanitizer step results, keyed by case ID.
 	checkStamps        map[int]string
@@ -164,6 +165,7 @@ func (r *multiRun) parse(args []string) error {
 	if len(r.cases) == 0 {
 		return fmt.Errorf("empty --cases list")
 	}
+	r.normalizeTimingMode()
 	return r.loadSpec()
 }
 
@@ -172,8 +174,11 @@ func (r *multiRun) prepare() error {
 	if err := r.loadSource(); err != nil {
 		return err
 	}
-	r.oracleDir = filepath.Join(r.workCache, "oracles")
-	_ = os.MkdirAll(r.oracleDir, 0o755)
+	r.evalStateDir = evalStateDirFor(r.workCache)
+	r.oracleDir = oracleDirIn(r.evalStateDir)
+	if err := os.MkdirAll(r.oracleDir, 0o755); err != nil {
+		return err
+	}
 
 	if err := r.loadHarnessAndTimeout(); err != nil {
 		return err
@@ -220,7 +225,7 @@ func (r *multiRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
-	stampPath := artifact + ".karsi-stamp"
+	stampPath := filepath.Join(r.evalStateDir, filepath.Base(artifact)+".karsi-stamp")
 	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
 	unlock, lerr := lockFile(r.ctx, artifact+".lock")
@@ -300,47 +305,10 @@ func (r *multiRun) caseVars(cid int) map[string]string {
 }
 
 func (r *multiRun) ensureReferences() error {
-	if len(r.spec.ReferenceCmd) == 0 && len(r.spec.ReferenceMultiCmd) == 0 {
-		return nil
-	}
 	if len(r.spec.ReferenceMultiCmd) > 0 {
-		var missing []string
-		var missingIDs []int
-		for _, cid := range r.cases {
-			vars := r.caseVars(cid)
-			if st, err := os.Stat(vars["ref_out"]); err != nil || st.Size() == 0 {
-				missing = append(missing, strconv.Itoa(cid))
-				missingIDs = append(missingIDs, cid)
-			}
-		}
-		if len(missing) > 0 {
-			unlock, lerr := lockFile(r.ctx, filepath.Join(r.refDir, ".batch-ref.lock"))
-			if lerr != nil {
-				return lerr
-			}
-			bVars := cloneVars(r.baseVars)
-			bVars["cases"] = strings.Join(missing, ",")
-			_, rErr, err := r.runStep(r.spec.ReferenceMultiCmd, bVars)
-			unlock()
-			if err != nil {
-				if r.fatal(err) {
-					return err
-				}
-				return infraf("reference_multi_cmd failed: %w (stderr=%s)", err, tailDiag(rErr))
-			}
-			for _, cid := range missingIDs {
-				vars := r.caseVars(cid)
-				if st, serr := os.Stat(vars["ref_out"]); serr != nil || st.Size() == 0 {
-					if len(r.spec.ReferenceCmd) > 0 {
-						if gerr := r.generateReference(vars["ref_out"], vars); gerr != nil {
-							return fmt.Errorf("case %d: %w", cid, gerr)
-						}
-					} else {
-						return infraf("reference_multi_cmd did not write %s", vars["ref_out"])
-					}
-				}
-			}
-		}
+		return r.generateReferenceBatch(r.refDir, r.cases, r.caseVars, r.baseVars)
+	}
+	if len(r.spec.ReferenceCmd) == 0 {
 		return nil
 	}
 	for _, cid := range r.cases {

@@ -446,6 +446,7 @@ def _run_bench_cli(
     routing_profile: str = "uniform",
     zipf_alpha: float = DEFAULT_ZIPF_ALPHA,
     check_graph_capture_flag: bool = False,
+    timing_mode: str = "cold",
 ) -> int:
     prof, alpha = validate_routing_profile(routing_profile, zipf_alpha)
     batches = [str(_CASE_BY_ID[cid]["batch"]) for cid in case_ids]
@@ -457,7 +458,11 @@ def _run_bench_cli(
         env["KARSI_ZIPF_ALPHA"] = f"{alpha:.3f}"
     if check_graph_capture_flag:
         env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
-    if flush_bytes > 0:
+    if not accuracy:
+        env["KARSI_TIMING_MODE"] = timing_mode
+    if timing_mode == "warm":
+        env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
+    elif flush_bytes > 0:
         env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
     bench_cmd = env.get("C600_MOE_BENCH_CMD", "").strip()
     if not bench_cmd:
@@ -547,6 +552,10 @@ def normalize_bench_cases(
     return {"cases": out_cases}
 
 
+def _timing_mode(args: argparse.Namespace) -> str:
+    return "cold" if (getattr(args, "timing_mode", "") or "cold") == "cold" else "warm"
+
+
 def cmd_bench_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
@@ -567,6 +576,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
             flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
             routing_profile=prof,
             zipf_alpha=alpha,
+            timing_mode=_timing_mode(args),
         )
         if rc != 0:
             return rc
@@ -575,6 +585,9 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
             normalized = normalize_bench_cases(doc, ids, res_info=res_info)
         except ValueError as exc:
             sys.stderr.write(f"{exc}\n")
+            return 1
+        if _timing_mode(args) == "warm" and any(e.get("pre_call_flushes", 0) > 0 for e in normalized["cases"].values()):
+            sys.stderr.write("bench-multi: host benchmark flushed in warm timing mode\n")
             return 1
         normalized["routing_profile"] = prof
         if prof == "zipf":
@@ -598,6 +611,7 @@ def cmd_bench_single(args: argparse.Namespace) -> int:
             flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
             routing_profile=getattr(args, "routing_profile", "uniform"),
             zipf_alpha=getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA),
+            timing_mode=_timing_mode(args),
         ))
     if rc != 0:
         return rc
@@ -712,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bs.add_argument("--seed", default="0")
     p_bs.add_argument("--samples", type=int, default=5)
     p_bs.add_argument("--flush-bytes", type=int, default=0)
+    p_bs.add_argument("--timing-mode", default="cold")
     p_bs.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
     p_bs.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bs.set_defaults(func=cmd_bench_single)
@@ -722,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bm.add_argument("--seed", default="0")
     p_bm.add_argument("--samples", type=int, default=5)
     p_bm.add_argument("--flush-bytes", type=int, default=0)
+    p_bm.add_argument("--timing-mode", default="cold")
     p_bm.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
     p_bm.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bm.set_defaults(func=cmd_bench_multi)

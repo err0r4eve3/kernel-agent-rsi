@@ -118,6 +118,7 @@ func (r *singleRun) parse(args []string) error {
 	if r.specPath == "" || *r.source == "" {
 		return fmt.Errorf("--spec and --source are required")
 	}
+	r.normalizeTimingMode()
 	if err := r.loadSpec(); err != nil {
 		return err
 	}
@@ -148,7 +149,7 @@ func (r *singleRun) prepareDirs() (cleanupRefDir bool, err error) {
 	}
 	r.refDir = refDir
 	// Keep evaluator-owned stamps and oracle output outside candidate-writable workCache.
-	r.evalStateDir = filepath.Join(filepath.Dir(r.workCache), ".karsi-eval-"+filepath.Base(r.workCache))
+	r.evalStateDir = evalStateDirFor(r.workCache)
 	if err := os.MkdirAll(r.evalStateDir, 0o755); err != nil {
 		return cleanupRefDir, err
 	}
@@ -171,6 +172,10 @@ func (r *singleRun) prepareVars() error {
 		return err
 	}
 	r.refOut = filepath.Join(r.refDir, refFileName(*r.caseID, *r.mode, *r.seed))
+	oracleDir := oracleDirIn(r.evalStateDir)
+	if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+		return err
+	}
 
 	r.vars = map[string]string{
 		"spec_dir":            filepath.Dir(mustAbs(r.specPath)),
@@ -185,6 +190,8 @@ func (r *singleRun) prepareVars() error {
 		"cache_dir":           r.workCache,
 		"artifact":            r.artifact,
 		"ref_out":             r.refOut,
+		"ref_dir":             r.refDir,
+		"oracle_dir":          oracleDir,
 		"samples":             strconv.Itoa(*r.samples),
 		"timing_mode":         *r.timingMode,
 		"flush_bytes":         strconv.FormatInt(*r.flushBytes, 10),
@@ -330,10 +337,38 @@ func (r *singleRun) candidatePreflight() (done bool, err error) {
 }
 
 func (r *singleRun) ensureReference() error {
-	if len(r.spec.ReferenceCmd) == 0 {
+	if len(r.spec.ReferenceCmd) > 0 {
+		return r.generateReference(r.refOut, r.vars)
+	}
+	if len(r.spec.ReferenceMultiCmd) == 0 {
 		return nil
 	}
-	return r.generateReference(r.refOut, r.vars)
+	caseVars := func(int) map[string]string { return r.vars }
+	return r.generateReferenceBatch(r.refDir, []int{*r.caseID}, caseVars, r.batchVars())
+}
+
+// batchVars binds a *_multi_cmd to this one case. --seed is the case's own seed, while
+// batch commands take the base seed and derive seed+case themselves.
+func (r *singleRun) batchVars() map[string]string {
+	vars := cloneVars(r.vars)
+	vars["seed"] = strconv.Itoa(*r.seed - *r.caseID)
+	return vars
+}
+
+// batchCheck reports that check_multi_cmd is the only correctness check of the spec.
+func (r *singleRun) batchCheck() bool {
+	return len(r.spec.CheckCmd) == 0 && len(r.spec.CheckMultiCmd) > 0
+}
+
+func (r *singleRun) wantsOracle() bool {
+	if r.batchCheck() {
+		return usesVar(r.spec.CheckMultiCmd, "oracle_dir")
+	}
+	return usesVar(r.spec.CheckCmd, "oracle_out")
+}
+
+func (r *singleRun) hasCheckGate() bool {
+	return len(r.spec.CheckCmd) > 0 || r.batchCheck() || len(r.spec.SanitizerCmd) > 0
 }
 
 // prepareCheck locates the pass stamp. A passing check+sanitizer result is cached per native
@@ -341,10 +376,13 @@ func (r *singleRun) ensureReference() error {
 func (r *singleRun) prepareCheck() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
 	r.checkStamp, r.oraclePath = checkStampPaths(r.evalStateDir, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
+	if r.batchCheck() && r.wantsOracle() {
+		r.oraclePath = batchOraclePath(r.vars["oracle_dir"], *r.caseID, *r.seed)
+	}
 	r.vars["oracle_out"] = r.oraclePath
-	if !r.spec.RecheckEveryMeasure && (len(r.spec.CheckCmd) > 0 || len(r.spec.SanitizerCmd) > 0) {
+	if !r.spec.RecheckEveryMeasure && r.hasCheckGate() {
 		if _, serr := os.Stat(r.checkStamp); serr == nil {
-			r.checkCached = !usesVar(r.spec.CheckCmd, "oracle_out") || nonEmptyFile(r.oraclePath)
+			r.checkCached = !r.wantsOracle() || nonEmptyFile(r.oraclePath)
 		}
 	}
 	r.correct = true
@@ -352,14 +390,21 @@ func (r *singleRun) prepareCheck() {
 
 // check runs the correctness check in a separate subprocess (capturing diagnostics).
 func (r *singleRun) check() error {
-	if len(r.spec.CheckCmd) == 0 || r.checkCached {
+	cmd, vars := r.spec.CheckCmd, r.vars
+	if r.batchCheck() {
+		if usesVar(r.spec.CheckMultiCmd, "oracle_out") {
+			return errBatchOracleOut()
+		}
+		cmd, vars = r.spec.CheckMultiCmd, r.batchVars()
+	}
+	if len(cmd) == 0 || r.checkCached {
 		return nil
 	}
-	wantsOracle := usesVar(r.spec.CheckCmd, "oracle_out")
+	wantsOracle := r.wantsOracle()
 	if wantsOracle {
 		_ = os.Remove(r.oraclePath) // a stale sample must not stand in for this run
 	}
-	kOut, kErr, err := r.runStep(r.spec.CheckCmd, r.vars)
+	kOut, kErr, err := r.runStep(cmd, vars)
 	if r.fatal(err) {
 		return err
 	}
@@ -412,10 +457,10 @@ func (r *singleRun) guardThreads(threadsBefore int) {
 
 // recordCheckOutcome writes the pass stamp and publishes the oracle sample path.
 func (r *singleRun) recordCheckOutcome() {
-	if r.correct && !r.checkCached && (len(r.spec.CheckCmd) > 0 || len(r.spec.SanitizerCmd) > 0) {
+	if r.correct && !r.checkCached && r.hasCheckGate() {
 		writeCheckStamp(r.checkStamp)
 	}
-	if usesVar(r.spec.CheckCmd, "oracle_out") {
+	if r.wantsOracle() {
 		if nonEmptyFile(r.oraclePath) {
 			r.oracleOut = r.oraclePath
 		}

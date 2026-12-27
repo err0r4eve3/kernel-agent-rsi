@@ -177,3 +177,42 @@ func TestSettlementScoresEachBulletOnce(t *testing.T) {
 		})
 	}
 }
+
+// A recalled pair is scored by every decided outcome: a small loss counts against it, and a gain below the
+// best clears the count.
+func TestEveryDecidedOutcomeScoresTheRecalledPair(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.PromoteGain(ctx, store.GainPromotion{CampaignID: "old", EvidenceID: "e", PairOnly: true, Pair: store.SlowFastPair{
+		BottleneckTag: "tiling", BeforeSlice: "a", AfterSlice: "b", Verified: true, MonotoneAllShapes: true}})
+	if err != nil || !res.PairAdded {
+		t.Fatalf("%+v err=%v", res, err)
+	}
+	svc := &CampaignService{Root: dir}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c", Dir: dir, DB: db}}
+	for i, step := range []struct {
+		result string
+		fails  int
+	}{
+		{`{"verdict":"GAIN","gain_vs_baseline_pct":30}`, 0},
+		{`{"verdict":"REGRESSION","gain_vs_baseline_pct":-3}`, 1},
+		{`{"verdict":"NOISY"}`, 1},
+		{`{"verdict":"REGRESSION","gain_vs_baseline_pct":-2}`, 2},
+		{`{"verdict":"GAIN","gain_vs_baseline_pct":12}`, 0},
+	} {
+		id := fmt.Sprintf("s%d", i)
+		svc.settleSubmissionAttribution(ctx, o, store.Submission{ID: id, CampaignID: "c", Purpose: campaign.PurposeScore, State: store.SubmissionDone,
+			SourceSHA256: id, InjectedContext: []string{fmt.Sprintf("pair:%d", res.PairID)}, ResultJSON: step.result})
+		var fails int
+		if err := db.Raw().QueryRowContext(ctx, `SELECT consecutive_fails FROM slow_fast_pairs WHERE id = ?`, res.PairID).Scan(&fails); err != nil {
+			t.Fatal(err)
+		}
+		if fails != step.fails {
+			t.Errorf("after %s: %d failures in a row, want %d", step.result, fails, step.fails)
+		}
+	}
+}

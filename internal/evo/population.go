@@ -382,6 +382,7 @@ func (p *Population) LoadFromStore(ctx context.Context, db *store.DB, campaignID
 			Timing:       timing,
 			Seq:          r.Seq,
 		}
+		improved := false
 		// Replay directly without re-triggering side-effect resets against historical seq.
 		node := &n
 		p.nodes = append(p.nodes, node)
@@ -396,8 +397,11 @@ func (p *Population) LoadFromStore(ctx context.Context, db *store.DB, campaignID
 			}
 			p.islands[islIdx].register(node)
 			if p.bestNode == nil || node.Objective > p.bestNode.Objective {
-				p.bestNode = node
+				p.bestNode, improved = node, true
 			}
+		}
+		if p.plateauTurns++; improved {
+			p.plateauTurns = 0
 		}
 	}
 	return nil

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -317,48 +318,12 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 		return firstBranch, depth
 	}
 
-	byChain := make(map[string][]int)
+	chains := make(map[string]bool)
 	for i := range trajs {
-		cid, tidx := resolveTreeChain(trajs[i])
-		trajs[i].ChainID = cid
-		trajs[i].TurnIndex = tidx
-		byChain[cid] = append(byChain[cid], i)
+		trajs[i].ChainID, trajs[i].TurnIndex = resolveTreeChain(trajs[i])
+		chains[trajs[i].ChainID] = true
 	}
-	chainsLinked = len(byChain)
-	for _, idxs := range byChain {
-		sort.Slice(idxs, func(a, b int) bool {
-			if trajs[idxs[a]].TurnIndex != trajs[idxs[b]].TurnIndex {
-				return trajs[idxs[a]].TurnIndex < trajs[idxs[b]].TurnIndex
-			}
-			return trajs[idxs[a]].EpisodeID < trajs[idxs[b]].EpisodeID
-		})
-		// Detect compile recovery (earlier turn failed compile/T0, later turn passed with GAIN).
-		sawFail := false
-		for _, idx := range idxs {
-			v := strings.ToUpper(strings.TrimSpace(trajs[idx].Verdict))
-			if v == "COMPILE_ERROR" || v == "REJECTED_T0" || v == "SANITIZER_ERROR" {
-				sawFail = true
-			} else if sawFail && v == "GAIN" {
-				trajs[idx].CompileRecovered = true
-				compileRecov++
-			}
-		}
-		// Backward discounted SOL return: R_t = r_t + gamma * R_{t+1}.
-		// Masked steps (infra/stream faults, undecided noise, broken parent lineage) carry zero return
-		// and do not penalize or distort earlier valid steps in the same repair chain.
-		running := 0.0
-		for k := len(idxs) - 1; k >= 0; k-- {
-			idx := idxs[k]
-			if trajs[idx].MaskSample {
-				trajs[idx].DiscountedSOLReturn = 0.0
-				continue
-			}
-			r := immediateReward(trajs[idx].Verdict, trajs[idx].SOLDelta, trajs[idx].SpeedupPct)
-			running = r + gamma*running
-			trajs[idx].DiscountedSOLReturn = running
-		}
-	}
-	return chainsLinked, compileRecov
+	return len(chains), linkLineage(trajs).setReturns(trajs, gamma)
 }
 
 // IngestTrajectories normalizes, chains, scores, persists trajectories, and updates failure clusters.
@@ -375,13 +340,18 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	maskedByID := make(map[string]bool, len(out))
 	maskReasonByID := make(map[string]string, len(out))
 	knownID := make(map[string]bool, len(out))
+	type regradeOf struct{ verdict, oracle string }
+	regraded := make(map[string]regradeOf)
 	// Seed known parent IDs and mask states from previously ingested rows in this campaign.
-	if dbRows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, mask_sample, mask_reason FROM datarsi_trajectories WHERE campaign_id = ?`, opts.CampaignID); qerr == nil {
+	if dbRows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, mask_sample, mask_reason, regraded, verdict, oracle_version FROM datarsi_trajectories WHERE campaign_id = ?`, opts.CampaignID); qerr == nil {
 		for dbRows.Next() {
-			var eid, mreason string
-			var msk int
-			if dbRows.Scan(&eid, &msk, &mreason) == nil {
+			var eid, mreason, verdict, oracle string
+			var msk, reg int
+			if dbRows.Scan(&eid, &msk, &mreason, &reg, &verdict, &oracle) == nil {
 				knownID[eid] = true
+				if reg != 0 {
+					regraded[eid] = regradeOf{verdict, oracle}
+				}
 				if msk != 0 {
 					maskedByID[eid] = true
 					maskReasonByID[eid] = mreason
@@ -487,18 +457,15 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		if t.CreatedAt == "" {
 			t.CreatedAt = now
 		}
-	}
-
-	chainsLinked, compileRecov := computeChainReturns(out, opts.DiscountGamma)
-	procAttr := computeProcessAttribution(out)
-	for i := range out {
-		if sc, ok := procAttr.credits[out[i].EpisodeID]; ok {
-			out[i].ProcessCredit = sc.processCredit
-			out[i].ChecklistGain = sc.checklistGain
-			out[i].SemanticRegression = sc.semanticRegression
+		// The snapshot keeps the labels of the measurement; a regrade of the stored row applies on top.
+		raw := t.rawLabels(opts.SOLFloorFactor)
+		t.raw = &raw
+		if rg, ok := regraded[t.EpisodeID]; ok && !t.Regraded {
+			t.regrade(rg.verdict, rg.oracle, opts.SOLFloorFactor)
 		}
 	}
 
+	chainsLinked, compileRecov := computeChainReturns(out, opts.DiscountGamma)
 	// Persist trajectories and rebuild failure clusters transactionally.
 	clustersUpdated := 0
 	err := db.WithTx(ctx, func(conn *sql.Conn) error {
@@ -507,7 +474,15 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			if len(t.Cases) == 0 {
 				casesJSON = []byte("[]")
 			}
-			_, err := conn.ExecContext(ctx, `
+			evidenceJSON, err := json.Marshal(t.Evidence)
+			if err != nil {
+				return err
+			}
+			rawJSON, err := json.Marshal(t.raw)
+			if err != nil {
+				return err
+			}
+			_, err = conn.ExecContext(ctx, `
 				INSERT INTO datarsi_trajectories (
 					episode_id, campaign_id, submission_id, node_id, source_sha256,
 					chain_id, turn_index, parent_id, family,
@@ -517,9 +492,9 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					process_credit, checklist_gain, semantic_regression,
 					template_hash, difficulty_bucket,
 					fail_class, cases_json, before_slice, after_slice, diff_hunk,
-					trace_excerpt, summary, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(episode_id) DO UPDATE SET -- a regraded row keeps its verdict and what follows from it
+					trace_excerpt, summary, created_at, evidence_json, raw_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(episode_id) DO UPDATE SET
 					campaign_id = excluded.campaign_id,
 					submission_id = CASE WHEN excluded.submission_id <> '' THEN excluded.submission_id ELSE datarsi_trajectories.submission_id END,
 					node_id = CASE WHEN excluded.node_id <> '' THEN excluded.node_id ELSE datarsi_trajectories.node_id END,
@@ -530,30 +505,32 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					family = excluded.family,
 					bottleneck_tag = excluded.bottleneck_tag,
 					arch_tag = CASE WHEN excluded.arch_tag <> '' THEN excluded.arch_tag ELSE datarsi_trajectories.arch_tag END,
-					oracle_version = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.oracle_version ELSE excluded.oracle_version END,
-					verdict = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.verdict ELSE excluded.verdict END,
+					oracle_version = excluded.oracle_version,
+					verdict = excluded.verdict,
 					original_verdict = excluded.original_verdict,
-					regraded = MAX(datarsi_trajectories.regraded, excluded.regraded),
-					sol_score = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.sol_score ELSE excluded.sol_score END,
-					sol_delta = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.sol_delta ELSE excluded.sol_delta END,
+					regraded = excluded.regraded,
+					sol_score = excluded.sol_score,
+					sol_delta = excluded.sol_delta,
 					speedup_pct = excluded.speedup_pct,
-					discounted_sol_return = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.discounted_sol_return ELSE excluded.discounted_sol_return END,
-					compile_recovered = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.compile_recovered ELSE excluded.compile_recovered END,
-					is_anti_hack_negative = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.is_anti_hack_negative ELSE excluded.is_anti_hack_negative END,
+					discounted_sol_return = excluded.discounted_sol_return,
+					compile_recovered = excluded.compile_recovered,
+					is_anti_hack_negative = excluded.is_anti_hack_negative,
 					mask_sample = excluded.mask_sample,
 					mask_reason = excluded.mask_reason,
 					process_credit = excluded.process_credit,
 					checklist_gain = excluded.checklist_gain,
 					semantic_regression = excluded.semantic_regression,
 					template_hash = excluded.template_hash,
-					difficulty_bucket = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.difficulty_bucket ELSE excluded.difficulty_bucket END,
-					fail_class = CASE WHEN datarsi_trajectories.regraded = 1 AND excluded.regraded = 0 THEN datarsi_trajectories.fail_class ELSE excluded.fail_class END,
+					difficulty_bucket = excluded.difficulty_bucket,
+					fail_class = excluded.fail_class,
 					cases_json = excluded.cases_json,
 					before_slice = excluded.before_slice,
 					after_slice = excluded.after_slice,
 					diff_hunk = excluded.diff_hunk,
 					trace_excerpt = excluded.trace_excerpt,
-					summary = excluded.summary`,
+					summary = excluded.summary,
+					evidence_json = excluded.evidence_json,
+					raw_json = excluded.raw_json`,
 				t.EpisodeID, t.CampaignID, t.SubmissionID, t.NodeID, t.SourceSHA256,
 				t.ChainID, t.TurnIndex, t.ParentID, t.Family,
 				t.BottleneckTag, t.ArchTag, t.OracleVersion, t.Verdict, t.OriginalVerdict,
@@ -562,7 +539,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 				t.ProcessCredit, t.ChecklistGain, boolToInt(t.SemanticRegression),
 				t.TemplateHash, t.DifficultyBucket,
 				t.FailClass, string(casesJSON), t.BeforeSlice, t.AfterSlice, t.DiffHunk,
-				t.TraceExcerpt, t.Summary, t.CreatedAt,
+				t.TraceExcerpt, t.Summary, t.CreatedAt, string(evidenceJSON), string(rawJSON),
 			)
 			if err != nil {
 				return err
@@ -579,7 +556,7 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		}
 		var rerr error
 		if opts.CampaignID != "" {
-			if rerr = rebuildFilenameChainsTx(ctx, conn, opts.CampaignID, opts.DiscountGamma); rerr != nil {
+			if rerr = rebuildReturnsTx(ctx, conn, opts.CampaignID, opts.DiscountGamma); rerr != nil {
 				return rerr
 			}
 		}
@@ -600,52 +577,70 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	}, nil
 }
 
-func rebuildFilenameChainsTx(ctx context.Context, conn *sql.Conn, campaignID string, gamma float64) error {
+// rebuildReturnsTx computes everything that a step inherits from its lineage again for the whole campaign, since a new
+// step changes the return of the steps before it. An empty campaignID means every campaign.
+func rebuildReturnsTx(ctx context.Context, conn *sql.Conn, campaignID string, gamma float64) error {
 	rows, err := conn.QueryContext(ctx, `
-		SELECT episode_id, chain_id, turn_index, parent_id, verdict, sol_delta, speedup_pct, mask_sample
-		FROM datarsi_trajectories WHERE campaign_id = ?`, campaignID)
+		SELECT episode_id, campaign_id, chain_id, turn_index, parent_id, verdict, sol_score, sol_delta, speedup_pct,
+		       mask_sample, mask_reason, template_hash, diff_hunk, trace_excerpt,
+		       compile_recovered, discounted_sol_return, process_credit, checklist_gain, semantic_regression
+		FROM datarsi_trajectories WHERE ? = '' OR campaign_id = ? ORDER BY episode_id`, campaignID, campaignID)
 	if err != nil {
 		return err
 	}
-	var all []Trajectory
-	dirty := false
+	byCampaign := make(map[string][]Trajectory)
 	for rows.Next() {
 		var tr Trajectory
-		var mask int
-		if err := rows.Scan(&tr.EpisodeID, &tr.ChainID, &tr.TurnIndex, &tr.ParentID, &tr.Verdict, &tr.SOLDelta, &tr.SpeedupPct, &mask); err != nil {
+		if err := rows.Scan(&tr.EpisodeID, &tr.CampaignID, &tr.ChainID, &tr.TurnIndex, &tr.ParentID, &tr.Verdict, &tr.SOLScore, &tr.SOLDelta, &tr.SpeedupPct,
+			&tr.MaskSample, &tr.MaskReason, &tr.TemplateHash, &tr.DiffHunk, &tr.TraceExcerpt,
+			&tr.CompileRecovered, &tr.DiscountedSOLReturn, &tr.ProcessCredit, &tr.ChecklistGain, &tr.SemanticRegression); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		tr.MaskSample = mask != 0
-		if isSourceFilenameRef(tr.ParentID) || isSourceFilenameRef(tr.ChainID) {
+		byCampaign[tr.CampaignID] = append(byCampaign[tr.CampaignID], tr)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	type derived struct {
+		parent, chain      string
+		turn               int
+		recovered, semReg  bool
+		ret, credit, check float64
+	}
+	of := func(t Trajectory) derived {
+		return derived{t.ParentID, t.ChainID, t.TurnIndex, t.CompileRecovered, t.SemanticRegression, t.DiscountedSOLReturn, t.ProcessCredit, t.ChecklistGain}
+	}
+	for _, all := range byCampaign {
+		stored := make([]derived, len(all))
+		for i := range all {
+			tr := &all[i]
+			stored[i] = of(*tr)
 			if isSourceFilenameRef(tr.ParentID) {
 				tr.ParentID = ""
 			}
 			if isSourceFilenameRef(tr.ChainID) {
-				tr.ChainID = ""
-				tr.TurnIndex = 0
+				tr.ChainID, tr.TurnIndex = "", 0
 			}
-			dirty = true
 		}
-		all = append(all, tr)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if !dirty {
-		return nil
-	}
-	computeChainReturns(all, gamma)
-	for _, tr := range all {
-		if _, err := conn.ExecContext(ctx, `
-			UPDATE datarsi_trajectories
-			SET parent_id = ?, chain_id = ?, turn_index = ?, compile_recovered = ?, discounted_sol_return = ?
-			WHERE episode_id = ?`,
-			tr.ParentID, tr.ChainID, tr.TurnIndex, boolToInt(tr.CompileRecovered), tr.DiscountedSOLReturn, tr.EpisodeID,
-		); err != nil {
-			return err
+		computeChainReturns(all, gamma)
+		credits := computeProcessAttribution(all).credits
+		for i, tr := range all {
+			sc := credits[tr.EpisodeID]
+			tr.ProcessCredit, tr.ChecklistGain, tr.SemanticRegression = sc.processCredit, sc.checklistGain, sc.semanticRegression
+			if of(tr) == stored[i] {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE datarsi_trajectories
+				SET parent_id = ?, chain_id = ?, turn_index = ?, compile_recovered = ?, discounted_sol_return = ?,
+				    process_credit = ?, checklist_gain = ?, semantic_regression = ?
+				WHERE episode_id = ?`,
+				tr.ParentID, tr.ChainID, tr.TurnIndex, boolToInt(tr.CompileRecovered), tr.DiscountedSOLReturn,
+				tr.ProcessCredit, tr.ChecklistGain, boolToInt(tr.SemanticRegression), tr.EpisodeID,
+			); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -798,7 +793,9 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 				diff = string(b)
 			}
 		}
+		var evidence TrajectoryEvidence
 		if raw, rerr := os.ReadFile(filepath.Join(bdir, "paired.json")); rerr == nil {
+			evidence.Monotone, evidence.SpreadPct = MonotoneCases(pairedCaseVerdicts(raw)), pairedSpreadPct(raw)
 			speedupPct = extractMeanReduction(raw)
 			if candMs, baseMs, ok := extractPairedLatencies(raw); ok {
 				floorMs := opts.SOLFloorFactor * baseMs
@@ -830,9 +827,20 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 				parentID = candParent
 			}
 		}
+		// Only the ledger knows whether the gain of a campaign submission was confirmed, and it teaches the gain
+		// under its own campaign.
+		maskReason := ""
+		if verdict == "GAIN" {
+			sub := firstNonEmpty(ep.Metadata[memory.MetaSubmissionID], ep.ID)
+			if submissionIDRe.MatchString(sub) {
+				maskReason = "unconfirmed_submission:" + sub
+			}
+		}
 		trajs = append(trajs, Trajectory{
 			EpisodeID:       ep.ID,
 			CampaignID:      opts.CampaignID,
+			MaskSample:      maskReason != "",
+			MaskReason:      maskReason,
 			ParentID:        parentID,
 			Family:          ep.Family,
 			ArchTag:         archTag,
@@ -849,6 +857,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			TraceExcerpt:    ep.Trace,
 			Summary:         ep.Summary,
 			CreatedAt:       ep.Timestamp,
+			Evidence:        evidence,
 		})
 	}
 	// Deduplicate against authoritative ledger submissions already ingested for this campaign.
@@ -883,7 +892,11 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 	return IngestTrajectories(ctx, db, trajs, opts)
 }
 
+// submissionIDRe matches the IDs that ReserveSubmission gives out and the ones derived from them.
+var submissionIDRe = regexp.MustCompile(`-s\d{4,}(-|$)`)
+
 type optimizeSummaryDoc struct {
+	RunID         string `json:"run_id"`
 	Strategy      string `json:"strategy"`
 	IterationsRun int    `json:"iterations_run"`
 	Best          struct {
@@ -914,6 +927,9 @@ type summaryCandidate struct {
 	ConfirmGainPct  float64            `json:"confirm_gain_pct"`
 	Error           string             `json:"error"`
 	Reason          string             `json:"reason"`
+	AnomalyAudit    bool               `json:"anomaly_audit"`
+	LibEffPct       float64            `json:"lib_eff_pct"`
+	RooflineRho     float64            `json:"roofline_rho"`
 }
 
 func (c summaryCandidate) confirmed() bool { return c.Confirmed != nil && *c.Confirmed }
@@ -983,6 +999,22 @@ func (c summaryCandidate) lesson(byID map[string]summaryCandidate) (string, floa
 	return verdict, step
 }
 
+// summaryRunID names the run behind a summary, so that two runs never share a trial ID. A summary without
+// a run_id is identified by where it is stored.
+func summaryRunID(doc optimizeSummaryDoc, path string) (string, error) {
+	if id := strings.TrimSpace(doc.RunID); id != "" {
+		return id, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+	return "file-" + sha256HexBytes([]byte(abs))[:12], nil
+}
+
 // IngestOptimizeSummary parses a real optimize-summary.json artifact into datarsi tables.
 func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string, opts IngestOptions) (IngestReport, error) {
 	opts = normalizeOpts(opts)
@@ -994,10 +1026,11 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return IngestReport{}, fmt.Errorf("parse optimize summary %q: %w", summaryPath, err)
 	}
-	runPrefix := opts.CampaignID
-	if runPrefix == "default" {
-		runPrefix = strings.TrimSuffix(filepath.Base(summaryPath), filepath.Ext(summaryPath))
+	run, err := summaryRunID(doc, summaryPath)
+	if err != nil {
+		return IngestReport{}, err
 	}
+	runPrefix := opts.CampaignID + ":" + run
 	byID := make(map[string]summaryCandidate, len(doc.Candidates))
 	for _, c := range doc.Candidates {
 		byID[c.ID] = c
@@ -1007,9 +1040,10 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 		if c.ID == "" {
 			continue
 		}
-		var cases []string
-		for k := range c.CaseVerdicts {
+		var cases, caseVerdicts []string
+		for k, v := range c.CaseVerdicts {
 			cases = append(cases, k)
+			caseVerdicts = append(caseVerdicts, v)
 		}
 		sort.Strings(cases)
 
@@ -1044,6 +1078,10 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 			DiffHunk:        fmt.Sprintf("source_hash=%s family=%s candidate=%s", c.SourceHash, c.Family, c.ID),
 			TraceExcerpt:    firstNonEmpty(c.Error, c.Reason),
 			Summary:         summary,
+			Evidence: TrajectoryEvidence{
+				Confirmed: c.confirmed(), Monotone: MonotoneCases(caseVerdicts),
+				AnomalyAudit: c.AnomalyAudit, LibEffPct: c.LibEffPct, RooflineRho: c.RooflineRho,
+			},
 		})
 	}
 	return IngestTrajectories(ctx, db, trajs, opts)

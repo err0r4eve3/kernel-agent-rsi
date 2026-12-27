@@ -232,6 +232,7 @@ func cmdRSIDream(o *rsiOptions) error {
 	if err != nil {
 		return err
 	}
+	o.runID = dreamRes.RunID // Dream names the run when --run-id is empty
 	if !o.apply {
 		return printJSON(dreamRes)
 	}
@@ -244,6 +245,12 @@ func cmdRSIDream(o *rsiOptions) error {
 		if err := json.Unmarshal(b, &cases); err != nil {
 			return err
 		}
+	} else {
+		eps, err := st.ListEpisodes()
+		if err != nil {
+			return err
+		}
+		cases = rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
 	}
 	rec, err := rsi.RunGate(st, rsi.GateConfig{
 		RunID:               o.runID,
@@ -257,7 +264,7 @@ func cmdRSIDream(o *rsiOptions) error {
 	recordGateEvent(o.dbPath, o.root, rec.Event())
 	if !rec.Passed {
 		_ = printJSON(rec)
-		return fmt.Errorf("rsi gate %q did not pass", o.runID)
+		return fmt.Errorf("rsi gate %q did not pass, nothing applied: %s", o.runID, strings.Join(rec.Reasons, "; "))
 	}
 	if err := rsi.Apply(st, o.runID); err != nil {
 		return err

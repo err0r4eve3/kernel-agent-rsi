@@ -1,7 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -158,25 +161,30 @@ func memoryRewindImport(o *memoryOptions) error {
 		return err
 	}
 	defer db.Close()
-	pairID, admitted, reason, err := db.AdmitSlowFastPair(context.Background(), store.SlowFastPair{
-		CampaignID:        o.campaign,
-		BottleneckTag:     o.bottleneck,
-		ArchTag:           o.archTag,
-		BeforeSlice:       string(beforeRaw),
-		AfterSlice:        string(afterRaw),
-		DiffHunk:          diffHunk,
-		SOLDelta:          o.speedupPct / 100.0,
-		SpeedupPct:        o.speedupPct,
-		Verified:          true,
-		MonotoneAllShapes: true,
+	sum := sha256.Sum256([]byte(o.bottleneck + "\x00" + o.archTag + "\x00" + diffHunk))
+	res, err := db.PromoteGain(context.Background(), store.GainPromotion{
+		CampaignID: o.campaign,
+		EvidenceID: "rewind:" + hex.EncodeToString(sum[:8]),
+		PairOnly:   true,
+		Pair: store.SlowFastPair{
+			BottleneckTag:     o.bottleneck,
+			ArchTag:           o.archTag,
+			BeforeSlice:       string(beforeRaw),
+			AfterSlice:        string(afterRaw),
+			DiffHunk:          diffHunk,
+			SOLDelta:          o.speedupPct / 100.0,
+			SpeedupPct:        o.speedupPct,
+			Verified:          true, // the operator vouches for the contrast
+			MonotoneAllShapes: true,
+		},
 	})
 	if err != nil {
 		return err
 	}
 	return printJSON(map[string]any{
-		"id":       pairID,
-		"admitted": admitted,
-		"reason":   reason,
+		"id":       res.PairID,
+		"admitted": res.PairAdded,
+		"reason":   cmp.Or(res.Reason, "admitted"),
 		"campaign": o.campaign,
 	})
 }

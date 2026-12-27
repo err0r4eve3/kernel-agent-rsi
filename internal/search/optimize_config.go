@@ -195,7 +195,6 @@ type SlowLLMTelemetry struct {
 	AutoRepairsApplied     int     `json:"auto_repairs_applied,omitempty"`
 	PlateauEscapes         int     `json:"plateau_escapes,omitempty"`
 	BanditWarmPriorsLoaded int     `json:"bandit_warm_priors_loaded,omitempty"`
-	SlowFastPairsSaved     int     `json:"slow_fast_pairs_saved,omitempty"`
 	PlaybookBulletsApplied int     `json:"playbook_bullets_applied,omitempty"`
 	BestRooflinePct        float64 `json:"best_roofline_pct,omitempty"`
 	T0LintRejects          int     `json:"t0_lint_rejects,omitempty"`

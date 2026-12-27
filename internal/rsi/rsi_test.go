@@ -166,6 +166,7 @@ func TestApplyRejectsUnapprovedStagedFileWithoutBackup(t *testing.T) {
 		RunID:      runID,
 		StagingDir: stagingDir,
 		Passed:     true,
+		Outcomes:   []CaseOutcome{{ID: "c", BaselinePass: true, CandidatePass: true}},
 		// Intentionally empty StagedHashes.
 	}
 	gatesDir := filepath.Join(st.Root, "gates")
@@ -299,8 +300,8 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
 	}
 	res := EvaluateCandidateCard(tech, ExtractedEvidence{
-		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
-		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		CorrectnessPass: true, ErrRatio: new(0.01), EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: new(0.8),
 		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
 	}, limits)
 	if res.Verdict != VerdictInsert {
@@ -311,8 +312,8 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 	fab := tech
 	fab.MeasuredEvidence = map[string]float64{"speedup_median": 2.50}
 	res = EvaluateCandidateCard(fab, ExtractedEvidence{
-		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
-		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		CorrectnessPass: true, ErrRatio: new(0.01), EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: new(0.8),
 		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
 	}, limits)
 	if res.Verdict != VerdictReject {
@@ -360,8 +361,8 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 	strictLimits := limits
 	strictLimits.RequireBoundary = true
 	evOK := ExtractedEvidence{
-		CorrectnessPass: true, ErrRatio: 0.01, EngagementVerified: true,
-		SpeedupMedian: 1.32, SpreadPct: 0.8,
+		CorrectnessPass: true, ErrRatio: new(0.01), EngagementVerified: true,
+		SpeedupMedian: 1.32, SpreadPct: new(0.8),
 		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
 	}
 	if got := EvaluateCandidateCard(tech, evOK, strictLimits); got.Verdict != VerdictReject {
@@ -540,7 +541,7 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 		CorrectnessPass:          true,
 		EngagementVerified:       true,
 		SpeedupMedian:            1.15,
-		SpreadPct:                0.8,
+		SpreadPct:                new(0.8),
 		IRRealizationChecked:     true,
 		IRNoOp:                   true,
 		IRTransformationRealized: false,
@@ -568,7 +569,7 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 	evBlocked := ExtractedEvidence{
 		CorrectnessPass:          true,
 		SpeedupMedian:            0.85,
-		SpreadPct:                0.5,
+		SpreadPct:                new(0.5),
 		HasResourceOrCounterDrop: true,
 		IRRealizationChecked:     true,
 		PostRAFalseDepBlocked:    true,
@@ -718,6 +719,7 @@ func TestDeterministicSynthesizerNewestFirstAndOmissionBoundary(t *testing.T) {
 	rec, err := RunGate(st, GateConfig{
 		RunID:         "bounded-lw",
 		StagingDir:    dr.StagingDir,
+		Cases:         []ReplayCase{{ID: "c-lw", Query: "gfx1100 load_width GAIN", Contains: "ep-lw-11"}},
 		StrictSources: true,
 	})
 	if err != nil {

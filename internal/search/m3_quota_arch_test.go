@@ -29,7 +29,7 @@ func TestM3QuotaAccountingArchBindingRedlinesAndL4Migration(t *testing.T) {
 	workerPy := writeM2ResidentAdapter(t, dir)
 	cliBridgePy := filepath.Join(dir, "m3_bridge.py")
 	bridgeBody := `#!/usr/bin/env python3
-import json, sys
+import hashlib, json, sys
 args = sys.argv[1:]
 action = args[0]
 src = ""
@@ -49,7 +49,7 @@ is_ctrl = "CONTROL_KERNEL" in txt
 def mk(c):
     us = {1: 20.0, 2: 40.0, 3: 100.0, 4: 1000.0}.get(c, 50.0) if is_ctrl else {1: 8.0, 2: 16.0, 3: 50.0, 4: 900.0}.get(c, 25.0)
     return {
-        "source_sha256": "sha-ctrl" if is_ctrl else "sha-cand",
+        "source_sha256": hashlib.sha256(open(src, "rb").read()).hexdigest(),
         "native_signature": "sig-ctrl" if is_ctrl else "sig-cand",
         "correct": True, "compile_ok": True,
         "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,

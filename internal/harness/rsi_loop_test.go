@@ -264,6 +264,7 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	// Seed a real optimize-summary-style run via Flywheel.
 	summaryPath := filepath.Join(t.TempDir(), "opt.json")
 	raw := `{
+		"run_id": "r1",
 		"strategy": "map-elites",
 		"iterations_run": 3,
 		"candidates": [
@@ -281,7 +282,7 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	rep, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
 		RunID:             "fw-test",
 		CampaignID:        "c-fw",
-		ArchTag:           "gfx1100",
+		ArchTag:           "gfx90a",
 		OracleVersion:     "oracle-v2",
 		StateDir:          stateDir,
 		OutDir:            outDir,
@@ -290,7 +291,7 @@ func TestFlywheelClosedLoop(t *testing.T) {
 		EvalCmd:           `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":420,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`,
 		HarnessTasks:      []HarnessEvalTask{{ID: "fw-task-1", Query: "tiling-smem"}},
 		RegradeOverrides: map[string]string{
-			"c-fw:it01-r0": "GAIN",
+			"c-fw:r1:it01-r0": "GAIN",
 		},
 	})
 	if err != nil {
@@ -509,7 +510,7 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	if _, err := db.FinishSubmission(ctx, subWin.ID, store.SubmissionOutcome{
 		State:      store.SubmissionDone,
 		GPUMillis:  1400,
-		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":38.0,"weighted_sol":0.76}`,
+		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":38.0,"weighted_sol":0.76,"cases":[{"case":10,"verdict":"GAIN"}]}`,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -535,6 +536,13 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 		Text:        "kb_search arch=rocm missed gfx1100 cards",
 		Submissions: []string{"c-conf-s0001"},
 	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.InsertReview(ctx, store.Review{CampaignID: "c-conf", Kind: "claim", TargetID: "c-conf-s0001", Reviewer: store.ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateCampaignProgress(ctx, "c-conf", new("c-conf-s0001"), 0, "closed", new("done")); err != nil {
 		t.Fatal(err)
 	}
 

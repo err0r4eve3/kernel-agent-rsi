@@ -2516,6 +2516,9 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		return nil, err
 	}
 	if c.State != "active" {
+		if err := s.resumeLearning(ctx, o); err != nil {
+			return nil, err
+		}
 		return o.report(ctx, c)
 	}
 	if a.Stop || a.Abandon {
@@ -2719,10 +2722,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	} else {
 		rep.Budget = frozenBudget
 	}
-	s.runCloseEpochRSI(settleCtx, o)
-	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
-	}
+	s.learnFromClosed(settleCtx, o, champion != nil)
 	return rep, nil
 }
 
@@ -2752,7 +2752,7 @@ func filterVisibleExperienceRefs(rendered string, refs []string) []string {
 	return out
 }
 
-func frozenConfirmExpectations(o *openCampaign) (expectedCases []int, weights map[int]float64, minReplicates int) {
+func frozenConfirmExpectations(o *openCampaign) (expectedCases []int, weights map[int]float64, plannedPairs int) {
 	var spec CampaignSpec
 	if o != nil && strings.TrimSpace(o.contract.ConfigJSON) != "" {
 		_ = json.Unmarshal([]byte(o.contract.ConfigJSON), &spec)
@@ -2791,11 +2791,34 @@ func frozenConfirmExpectations(o *openCampaign) (expectedCases []int, weights ma
 	}
 	slices.Sort(expectedCases)
 	weights = opt.CaseWeights
-	minReplicates = 3
-	if opt.PairedProcs > 0 {
-		minReplicates = max(3, min(4, opt.PairedProcs))
+	return expectedCases, weights, confirmPairs(opt.PairedProcs)
+}
+
+// checkConfirmEvidence compares the raw samples of a champion with what its re-test was decided on, and judges
+// them again. It returns the pairs per case. A *funnel.RetestMismatch refutes the claim.
+func checkConfirmEvidence(champ *ConfirmOutcome, baselineSHA, pairedPath string, plannedPairs int) (int, error) {
+	ev := champ.Evidence
+	if ev == nil {
+		return 0, &funnel.RetestMismatch{Reason: "the re-test recorded no evidence digest"}
 	}
-	return expectedCases, weights, minReplicates
+	raw, err := os.ReadFile(pairedPath)
+	if err != nil {
+		return 0, &funnel.RetestMismatch{Reason: err.Error()}
+	}
+	switch {
+	case ev.ControlSHA256 != baselineSHA:
+		return 0, &funnel.RetestMismatch{Reason: fmt.Sprintf("the re-test measured baseline %.12s, not %.12s", ev.ControlSHA256, baselineSHA)}
+	case ev.CandidateSHA256 != champ.SourceSHA:
+		return 0, &funnel.RetestMismatch{Reason: fmt.Sprintf("the re-test measured source %.12s, not the champion's %.12s", ev.CandidateSHA256, champ.SourceSHA)}
+	case ev.PlannedPairs < plannedPairs:
+		return 0, &funnel.RetestMismatch{Reason: fmt.Sprintf("the re-test planned %d pairs, the campaign requires %d", ev.PlannedPairs, plannedPairs)}
+	}
+	vc, err := verify.NewClient("")
+	if err != nil {
+		return 0, err
+	}
+	defer vc.Close()
+	return ev.Verify(vc, raw)
 }
 
 func buildClaimArtifactsWithPlan(pairedPath, outDir string, expectedCases []int, weights map[int]float64, minReplicates int) (refPath, subPath string, proto store.Protocol, cells []store.ProtocolCell, err error) {
@@ -2958,7 +2981,13 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 	}
 	confirmDir := filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion)
 	pairedPath := filepath.Join(confirmDir, "paired.json")
-	expectedCases, weights, minReplicates := frozenConfirmExpectations(o)
+	expectedCases, weights, plannedPairs := frozenConfirmExpectations(o)
+	minReplicates, everr := checkConfirmEvidence(rep.Champion, o.contract.BaselineSHA256, pairedPath, plannedPairs)
+	if bad := (*funnel.RetestMismatch)(nil); errors.As(everr, &bad) {
+		return false, nil, insertReject("the raw samples do not support the re-test: "+bad.Reason, pairedPath)
+	} else if everr != nil {
+		return false, nil, fmt.Errorf("check the re-test evidence: %w", everr)
+	}
 	refArtPath, subArtPath, proto, cells, berr := buildClaimArtifactsWithPlan(pairedPath, confirmDir, expectedCases, weights, minReplicates)
 	if berr != nil {
 		if err := insertReject("confirm raw artifact missing or invalid: "+berr.Error(), pairedPath); err != nil {

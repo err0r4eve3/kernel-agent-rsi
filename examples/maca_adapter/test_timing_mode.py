@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""warm timing must never ask the host benchmark to flush, on the single and the multi path."""
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import c600_polymorphic_bridge as poly
+import c600_prefill_dense_adapter as dense
+import c600_prefill_moe_adapter as moe
+
+# Writes a perf report for whatever cases it is asked for and records the flush request.
+HOST = """import json, os, sys
+with open(os.environ["HOST_LOG"], "w") as f:
+    json.dump({k: os.environ.get(k) for k in ("KARSI_FLUSH_BYTES", "KARSI_TIMING_MODE")}, f)
+args = sys.argv[1:]
+out = args[args.index("--output") + 1]
+flag = "--cases" if "--cases" in args else "--batches"
+names = []
+for a in args[args.index(flag) + 1:]:
+    if a.startswith("--"):
+        break
+    names.append(a)
+lies = os.environ.get("HOST_FLUSHES") == "1"
+call = {"kernels": [{"duration_us": 5.0}]}
+if lies:
+    call["pre_call_flushed"] = True
+if flag == "--cases":
+    doc = {"rows": [{"case": n, "kernel_sum": {"soft_fp8": {"calls": [call] * 3}}} for n in names]}
+else:
+    row = {"samples_us": [5.0] * 3}
+    if lies:
+        row["pre_call_flushes"] = 3
+    doc = {"cases": {n: row for n in names}}
+with open(out, "w") as f:
+    json.dump(doc, f)
+"""
+
+
+class TimingModeTest(unittest.TestCase):
+    def bench(self, module, action, mode, host_flushes=False):
+        cid = next(iter(module._CASE_BY_ID))
+        with tempfile.TemporaryDirectory() as td:
+            host = os.path.join(td, "host.py")
+            with open(host, "w") as f:
+                f.write(HOST)
+            log = os.path.join(td, "log.json")
+            cmd = f"{sys.executable} {host}"
+            env = {"C600_BENCH_CMD": cmd, "C600_MOE_BENCH_CMD": cmd, "HOST_LOG": log,
+                   "KARSI_FLUSH_BYTES": "999", "HOST_FLUSHES": "1" if host_flushes else "0"}
+            argv = [action, "--artifact", os.path.join(td, "a.so"), "--samples", "3", "--flush-bytes", "4096",
+                    "--case" if action == "bench-single" else "--cases", str(cid), "--timing-mode", mode]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = module.main(argv)
+            with open(log) as f:
+                return rc, json.load(f), out.getvalue()
+
+    def test_flush_request_follows_timing_mode(self):
+        for module in (dense, moe):
+            for action in ("bench-single", "bench-multi"):
+                for mode, want in (("warm", "0"), ("cold", "4096")):
+                    with self.subTest(module=module.__name__, action=action, mode=mode):
+                        rc, seen, _ = self.bench(module, action, mode)
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(seen, {"KARSI_FLUSH_BYTES": want, "KARSI_TIMING_MODE": mode})
+
+    def test_warm_rejects_a_host_that_flushed_anyway(self):
+        for module in (dense, moe):
+            with self.subTest(module=module.__name__):
+                rc, _, out = self.bench(module, "bench-multi", "warm", host_flushes=True)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(out, "")
+
+    def test_polymorphic_bridge_reports_no_flush_when_warm(self):
+        for mode, want in (("warm", 0), ("cold", 4096)):
+            with self.subTest(mode=mode):
+                args = poly.parse_args(["bench-multi", "--manifest", "m", "--samples", "1", "--flush-bytes", "4096", "--timing-mode", mode])
+                out = io.StringIO()
+                with mock.patch.object(poly, "load_cases", return_value=[{"id": 1}]), mock.patch.object(
+                    poly, "_resolve_callable", return_value=(lambda: None, None)
+                ), contextlib.redirect_stdout(out):
+                    self.assertEqual(poly.cmd_bench_multi({"mode": "x"}, args), 0)
+                self.assertEqual(json.loads(out.getvalue())["results"][0]["flush_bytes"], want)
+
+
+if __name__ == "__main__":
+    unittest.main()

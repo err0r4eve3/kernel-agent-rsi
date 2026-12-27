@@ -19,6 +19,8 @@ type RatchetItem struct {
 	Trials      int    `json:"trials"`
 	Passes      int    `json:"passes"`
 	LastUpdated string `json:"last_updated,omitempty"`
+	EvictReason string `json:"evict_reason,omitempty"` // set by RatchetEvict on evicted items
+	fresh       bool   // written or changed by the gated run
 }
 
 // EmpiricalContribution returns \hat{c}(s) = 2*\hat{p}(s) - 1 in [-1, 1], or 0 when untested.
@@ -82,6 +84,15 @@ func ValidateJudgeCalibration(falsePositiveRate, tau float64) error {
 	return nil
 }
 
+// Eviction reasons. A capacity eviction without trials ranks by recency only and says nothing about
+// the item's contribution.
+const (
+	evictDuplicate    = "duplicate_id"
+	evictNegative     = "negative_contribution"
+	evictNoTrials     = "capacity_without_trials"
+	evictLowPlacement = "capacity_low_contribution"
+)
+
 // RatchetEvict validates judge calibration (\rho_{F->P} < (1-\tau)/2) and enforces non-divergence
 // on an active pool by (1) deduplicating repeated IDs and evicting items with >= MinTrials whose
 // empirical contribution \hat{c}(s) <= -EvictMargin (protecting under-sampled items from Hoeffding
@@ -99,6 +110,7 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 	survivors := make([]indexedItem, 0, len(items))
 	for idx, it := range items {
 		if it.ID != "" && seenID[it.ID] {
+			it.EvictReason = evictDuplicate
 			evicted = append(evicted, it)
 			continue
 		}
@@ -106,6 +118,7 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 			seenID[it.ID] = true
 		}
 		if it.Trials >= cfg.MinTrials && it.EmpiricalContribution() <= -cfg.EvictMargin+1e-12 {
+			it.EvictReason = evictNegative
 			evicted = append(evicted, it)
 			continue
 		}
@@ -122,6 +135,7 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 	slices.SortFunc(ranked, func(a, b indexedItem) int {
 		return cmp.Or(
 			cmp.Compare(b.it.EmpiricalContribution(), a.it.EmpiricalContribution()),
+			compareBool(b.it.fresh, a.it.fresh),
 			cmp.Compare(b.it.LastUpdated, a.it.LastUpdated),
 			cmp.Compare(a.it.ID, b.it.ID),
 			cmp.Compare(a.idx, b.idx),
@@ -135,8 +149,23 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 		if keepIdx[s.idx] {
 			kept = append(kept, s.it)
 		} else {
+			s.it.EvictReason = evictLowPlacement
+			if s.it.Trials <= 0 {
+				s.it.EvictReason = evictNoTrials
+			}
 			evicted = append(evicted, s.it)
 		}
 	}
 	return kept, evicted, nil
+}
+
+// compareBool orders false before true.
+func compareBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }

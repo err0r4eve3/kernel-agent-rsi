@@ -33,7 +33,6 @@ type SlowFastPair struct {
 	LibEffPct         float64
 	RooflineRho       float64
 	MonotoneAllShapes bool
-	MonotoneChecked   bool // When true, AdmitSlowFastPair requires MonotoneAllShapes == true.
 	AnomalyAudit      bool // Set when >10x anomaly speedup audit triggered; blocks admission.
 	Q1Feasibility     float64
 	Q2LatencyGain     float64
@@ -150,8 +149,7 @@ func normalizeContentHash(content string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
-// SaveSlowFastPair inserts a slow-fast contrast pair into SQLite.
-func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error) {
+func insertSlowFastPair(ctx context.Context, conn *sql.Conn, p SlowFastPair) (int64, error) {
 	if strings.TrimSpace(p.CampaignID) == "" || strings.TrimSpace(p.BottleneckTag) == "" {
 		return 0, errors.New("campaign_id and bottleneck_tag are required")
 	}
@@ -166,73 +164,50 @@ func (d *DB) SaveSlowFastPair(ctx context.Context, p SlowFastPair) (int64, error
 	if q2 == 0 {
 		q2 = 0.5
 	}
-	monotone := true
-	if p.MonotoneChecked {
-		monotone = p.MonotoneAllShapes
-	}
 	if p.WaveWidth == 0 {
 		p.WaveWidth = verify.ClassifyArch(p.ArchTag).WaveWidth
 	}
-	active := true
-	if p.ConsecutiveFails >= 3 {
-		active = false
+	res, err := conn.ExecContext(ctx, `
+		INSERT INTO slow_fast_pairs (
+			campaign_id, bottleneck_tag, family, arch_tag, before_slice, after_slice,
+			diff_hunk, sol_delta, speedup_pct, verified,
+			wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
+			q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.CampaignID, p.BottleneckTag, p.Family, p.ArchTag, p.BeforeSlice, p.AfterSlice,
+		p.DiffHunk, p.SOLDelta, p.SpeedupPct, boolToInt(p.Verified),
+		p.WaveWidth, p.LibEffPct, p.RooflineRho, boolToInt(p.MonotoneAllShapes),
+		q1, q2, p.ConsecutiveFails, boolToInt(p.ConsecutiveFails < 3), p.CreatedAt,
+	)
+	if err != nil {
+		return 0, err
 	}
-	var id int64
-	err := d.WithTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
-			INSERT INTO slow_fast_pairs (
-				campaign_id, bottleneck_tag, family, arch_tag, before_slice, after_slice,
-				diff_hunk, sol_delta, speedup_pct, verified,
-				wave_width, lib_eff_pct, roofline_rho, monotone_all_shapes,
-				q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.CampaignID, p.BottleneckTag, p.Family, p.ArchTag, p.BeforeSlice, p.AfterSlice,
-			p.DiffHunk, p.SOLDelta, p.SpeedupPct, boolToInt(p.Verified),
-			p.WaveWidth, p.LibEffPct, p.RooflineRho, boolToInt(monotone),
-			q1, q2, p.ConsecutiveFails, boolToInt(active), p.CreatedAt,
-		)
-		if err != nil {
-			return err
-		}
-		id, err = res.LastInsertId()
-		return err
-	})
-	return id, err
+	return res.LastInsertId()
 }
 
-// AdmitSlowFastPair enforces v4 anti-poisoning gates before inserting into slow_fast_pairs:
+// pairRefusal applies the v4 anti-poisoning gates and returns why p must stay out, or "":
 //   - must be verified
 //   - must not be flagged by >10x anomaly speedup audit
-//   - when monotone is checked (or MonotoneChecked=true), must be monotone across all shapes
+//   - must be monotone across all shapes
 //   - when lib_eff_pct or roofline_rho is provided (>0), requires E_lib >= 105% and rho >= 0.40
-func (d *DB) AdmitSlowFastPair(ctx context.Context, p SlowFastPair) (int64, bool, string, error) {
-	if !p.Verified {
-		return 0, false, "unverified candidate rejected", nil
+func pairRefusal(p SlowFastPair) string {
+	switch {
+	case !p.Verified:
+		return "unverified candidate rejected"
+	case p.AnomalyAudit:
+		return "blocked by >10x anomaly speedup audit"
+	case !p.MonotoneAllShapes:
+		return "not monotone across all shapes"
+	case p.LibEffPct < 0 || p.RooflineRho < 0:
+		return fmt.Sprintf("negative anti-poisoning metric rejected (lib_eff_pct=%.1f%% roofline_rho=%.2f)", p.LibEffPct, p.RooflineRho)
+	case p.LibEffPct == 0 && p.RooflineRho == 0:
+		return ""
+	case p.LibEffPct < 105.0:
+		return fmt.Sprintf("lib_eff_pct %.1f%% < 105.0%%", p.LibEffPct)
+	case p.RooflineRho < 0.40:
+		return fmt.Sprintf("roofline_rho %.2f < 0.40", p.RooflineRho)
 	}
-	if p.AnomalyAudit {
-		return 0, false, "blocked by >10x anomaly speedup audit", nil
-	}
-	if !p.MonotoneAllShapes {
-		return 0, false, "not monotone across all shapes", nil
-	}
-	if p.LibEffPct < 0 || p.RooflineRho < 0 {
-		return 0, false, fmt.Sprintf("negative anti-poisoning metric rejected (lib_eff_pct=%.1f%% roofline_rho=%.2f)", p.LibEffPct, p.RooflineRho), nil
-	}
-	if p.LibEffPct > 0 || p.RooflineRho > 0 {
-		if p.LibEffPct < 105.0 {
-			return 0, false, fmt.Sprintf("lib_eff_pct %.1f%% < 105.0%%", p.LibEffPct), nil
-		}
-		if p.RooflineRho < 0.40 {
-			return 0, false, fmt.Sprintf("roofline_rho %.2f < 0.40", p.RooflineRho), nil
-		}
-	}
-	p.MonotoneChecked = true
-	p.Active = true
-	id, err := d.SaveSlowFastPair(ctx, p)
-	if err != nil {
-		return 0, false, "", err
-	}
-	return id, true, "admitted", nil
+	return ""
 }
 
 // QuerySlowFastPairs retrieves top active verified slow-fast contrast pairs ranked by Q2 / SOL gain.
@@ -323,12 +298,9 @@ func hardwareMatches(p SlowFastPair, q SlowFastQuery) bool {
 	return q.WaveWidth <= 0 || p.WaveWidth == q.WaveWidth || p.WaveWidth == 0 && !q.StrictHardwareVeto
 }
 
-// RecordPairRetrievalOutcome updates Q1/Q2 Monte Carlo values for a retrieved pair
-// and automatically deactivates it after 3 consecutive failures.
-func (d *DB) RecordPairRetrievalOutcome(ctx context.Context, pairID int64, compiledOK, gained bool) error {
-	if pairID <= 0 {
-		return nil
-	}
+// recordPairOutcome updates Q1/Q2 Monte Carlo values for a retrieved pair and deactivates it after 3
+// consecutive failures.
+func recordPairOutcome(ctx context.Context, conn *sql.Conn, pairID int64, compiledOK, gained bool) error {
 	const alpha = 0.3
 	t1 := 0.0
 	if compiledOK {
@@ -338,62 +310,67 @@ func (d *DB) RecordPairRetrievalOutcome(ctx context.Context, pairID int64, compi
 	if gained {
 		t2 = 1.0
 	}
-	return d.WithTx(ctx, func(conn *sql.Conn) error {
-		var q1, q2 float64
-		var fails, active int
-		err := conn.QueryRowContext(ctx,
-			`SELECT q1_feasibility, q2_latency_gain, consecutive_fails, active FROM slow_fast_pairs WHERE id = ?`,
-			pairID,
-		).Scan(&q1, &q2, &fails, &active)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		q1 = (1.0-alpha)*q1 + alpha*t1
-		q2 = (1.0-alpha)*q2 + alpha*t2
-		if compiledOK && gained {
-			fails = 0
-		} else {
-			fails++
-			if fails >= 3 {
-				active = 0
-			}
-		}
-		_, err = conn.ExecContext(ctx,
-			`UPDATE slow_fast_pairs SET q1_feasibility = ?, q2_latency_gain = ?, consecutive_fails = ?, active = ? WHERE id = ?`,
-			q1, q2, fails, active, pairID,
-		)
+	var q1, q2 float64
+	var fails, active int
+	err := conn.QueryRowContext(ctx,
+		`SELECT q1_feasibility, q2_latency_gain, consecutive_fails, active FROM slow_fast_pairs WHERE id = ?`,
+		pairID,
+	).Scan(&q1, &q2, &fails, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
-	})
+	}
+	q1 = (1.0-alpha)*q1 + alpha*t1
+	q2 = (1.0-alpha)*q2 + alpha*t2
+	if compiledOK && gained {
+		fails = 0
+	} else {
+		fails++
+		if fails >= 3 {
+			active = 0
+		}
+	}
+	_, err = conn.ExecContext(ctx,
+		`UPDATE slow_fast_pairs SET q1_feasibility = ?, q2_latency_gain = ?, consecutive_fails = ?, active = ? WHERE id = ?`,
+		q1, q2, fails, active, pairID,
+	)
+	return err
 }
 
-// AddExperienceEdge appends an experience graph edge.
+// AddExperienceEdge appends an edge about a loss or a failure. A gain goes through PromoteGain.
 func (d *DB) AddExperienceEdge(ctx context.Context, e ExperienceEdge) (int64, error) {
+	if strings.EqualFold(strings.TrimSpace(e.Outcome), "gain") {
+		return 0, errors.New("a gain edge needs evidence that can be withdrawn: use PromoteGain")
+	}
+	var id int64
+	err := d.WithTx(ctx, func(conn *sql.Conn) (err error) {
+		id, err = insertExperienceEdge(ctx, conn, e)
+		return err
+	})
+	return id, err
+}
+
+func insertExperienceEdge(ctx context.Context, conn *sql.Conn, e ExperienceEdge) (int64, error) {
 	if strings.TrimSpace(e.CampaignID) == "" || strings.TrimSpace(e.BottleneckTag) == "" || strings.TrimSpace(e.Strategy) == "" {
 		return 0, errors.New("campaign_id, bottleneck_tag, and strategy are required")
 	}
 	if e.CreatedAt == "" {
 		e.CreatedAt = nowUTC()
 	}
-	var id int64
-	err := d.WithTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
-			INSERT INTO experience_edges (
-				campaign_id, bottleneck_tag, strategy, outcome, fail_class,
-				sol_delta, evidence_node_id, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			e.CampaignID, e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass,
-			e.SOLDelta, e.EvidenceNodeID, e.CreatedAt,
-		)
-		if err != nil {
-			return err
-		}
-		id, err = res.LastInsertId()
-		return err
-	})
-	return id, err
+	res, err := conn.ExecContext(ctx, `
+		INSERT INTO experience_edges (
+			campaign_id, bottleneck_tag, strategy, outcome, fail_class,
+			sol_delta, evidence_node_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.CampaignID, e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass,
+		e.SOLDelta, e.EvidenceNodeID, e.CreatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 // QueryExperienceEdges queries experience edges filtered optionally by campaign, bottleneck, and outcome.
@@ -452,79 +429,94 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 	ts := nowUTC()
 	return d.WithTx(ctx, func(conn *sql.Conn) error {
 		for i, dl := range deltas {
-			scope := strings.TrimSpace(dl.Scope)
-			if scope == "" {
-				scope = "global"
+			if strings.EqualFold(strings.TrimSpace(dl.Action), "add") && strings.EqualFold(strings.TrimSpace(dl.Section), "win") {
+				return fmt.Errorf("delta[%d]: a win needs its evidence, so write it with PromoteGain", i)
 			}
-			switch strings.ToLower(strings.TrimSpace(dl.Action)) {
-			case "add":
-				section := strings.TrimSpace(dl.Section)
-				content := strings.TrimSpace(dl.Content)
-				if section == "" || content == "" {
-					return fmt.Errorf("delta[%d]: add requires section and content", i)
-				}
-				ch := normalizeContentHash(content)
-				id := strings.TrimSpace(dl.ID)
-				if id == "" {
-					scopeTag := normalizeContentHash(scope)[:6]
-					id = fmt.Sprintf("pb-%s-%s-%s", scopeTag, section, ch[:10])
-				}
-				if _, err := conn.ExecContext(ctx, `
-					INSERT INTO playbook_bullets (
-						id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
-					) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)
-					ON CONFLICT(scope, section, content_hash) DO UPDATE SET
-						helpful_count = playbook_bullets.helpful_count + 1,
-						last_campaign_id = CASE WHEN excluded.last_campaign_id <> '' THEN excluded.last_campaign_id ELSE playbook_bullets.last_campaign_id END,
-						last_submission_id = CASE WHEN excluded.last_submission_id <> '' THEN excluded.last_submission_id ELSE playbook_bullets.last_submission_id END,
-						updated_at = excluded.updated_at`,
-					id, scope, section, content, ch, dl.CampaignID, dl.SubmissionID, ts,
-				); err != nil {
-					return err
-				}
-			case "bump_helpful":
-				if _, err := conn.ExecContext(ctx, `
-					UPDATE playbook_bullets
-					SET helpful_count = helpful_count + 1,
-					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
-					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
-					    updated_at = ?
-					WHERE id = ?`,
-					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
-				); err != nil {
-					return err
-				}
-			case "bump_harmful":
-				if _, err := conn.ExecContext(ctx, `
-					UPDATE playbook_bullets
-					SET harmful_count = harmful_count + 1,
-					    active = CASE WHEN section = 'provisional' AND helpful_count = 0 THEN 0 ELSE active END,
-					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
-					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
-					    updated_at = ?
-					WHERE id = ?`,
-					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
-				); err != nil {
-					return err
-				}
-			case "deactivate":
-				if _, err := conn.ExecContext(ctx, `
-					UPDATE playbook_bullets
-					SET active = 0,
-					    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
-					    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
-					    updated_at = ?
-					WHERE id = ?`,
-					dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
-				); err != nil {
-					return err
-				}
-			default:
-				return fmt.Errorf("delta[%d]: unknown action %q", i, dl.Action)
+			if _, err := applyPlaybookDelta(ctx, conn, i, dl, ts); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
+}
+
+// applyPlaybookDelta applies one delta and returns the id of the bullet that it touched.
+func applyPlaybookDelta(ctx context.Context, conn *sql.Conn, i int, dl PlaybookDelta, ts string) (string, error) {
+	scope := strings.TrimSpace(dl.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	switch strings.ToLower(strings.TrimSpace(dl.Action)) {
+	case "add":
+		section := strings.TrimSpace(dl.Section)
+		content := strings.TrimSpace(dl.Content)
+		if section == "" || content == "" {
+			return "", fmt.Errorf("delta[%d]: add requires section and content", i)
+		}
+		ch := normalizeContentHash(content)
+		id := strings.TrimSpace(dl.ID)
+		if id == "" {
+			scopeTag := normalizeContentHash(scope)[:6]
+			id = fmt.Sprintf("pb-%s-%s-%s", scopeTag, section, ch[:10])
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO playbook_bullets (
+				id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
+			) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)
+			ON CONFLICT(scope, section, content_hash) DO UPDATE SET
+				helpful_count = playbook_bullets.helpful_count + 1,
+				last_campaign_id = CASE WHEN excluded.last_campaign_id <> '' THEN excluded.last_campaign_id ELSE playbook_bullets.last_campaign_id END,
+				last_submission_id = CASE WHEN excluded.last_submission_id <> '' THEN excluded.last_submission_id ELSE playbook_bullets.last_submission_id END,
+				updated_at = excluded.updated_at`,
+			id, scope, section, content, ch, dl.CampaignID, dl.SubmissionID, ts,
+		); err != nil {
+			return "", err
+		}
+		// An existing bullet with this content keeps its own id.
+		err := conn.QueryRowContext(ctx, `SELECT id FROM playbook_bullets WHERE scope = ? AND section = ? AND content_hash = ?`,
+			scope, section, ch).Scan(&id)
+		return id, err
+	case "bump_helpful":
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE playbook_bullets
+			SET helpful_count = helpful_count + 1,
+			    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+			    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
+			    updated_at = ?
+			WHERE id = ?`,
+			dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
+		); err != nil {
+			return "", err
+		}
+	case "bump_harmful":
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE playbook_bullets
+			SET harmful_count = harmful_count + 1,
+			    active = CASE WHEN section = 'provisional' AND helpful_count = 0 THEN 0 ELSE active END,
+			    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+			    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
+			    updated_at = ?
+			WHERE id = ?`,
+			dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
+		); err != nil {
+			return "", err
+		}
+	case "deactivate":
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE playbook_bullets
+			SET active = 0,
+			    last_campaign_id = CASE WHEN ? <> '' THEN ? ELSE last_campaign_id END,
+			    last_submission_id = CASE WHEN ? <> '' THEN ? ELSE last_submission_id END,
+			    updated_at = ?
+			WHERE id = ?`,
+			dl.CampaignID, dl.CampaignID, dl.SubmissionID, dl.SubmissionID, ts, dl.ID,
+		); err != nil {
+			return "", err
+		}
+	default:
+		return "", fmt.Errorf("delta[%d]: unknown action %q", i, dl.Action)
+	}
+	return dl.ID, nil
 }
 
 // ListActivePlaybookBullets returns active ACE bullets ordered by net utility (helpful - 2*harmful).

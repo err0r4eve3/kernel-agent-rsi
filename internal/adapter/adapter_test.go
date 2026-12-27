@@ -457,7 +457,7 @@ func TestCmdAdapterMultiRunsSanitizer(t *testing.T) {
 	if r2.Correct || r2.ErrorStage != "sanitizer" || r2.SanitizerPassed == nil || *r2.SanitizerPassed || !strings.Contains(r2.SanitizerStderr, "ERROR SUMMARY") {
 		t.Fatalf("expected case 2 sanitizer failure, got %+v", r2)
 	}
-	matches, _ := filepath.Glob(filepath.Join(cacheDir, "check-*.ok"))
+	matches, _ := filepath.Glob(filepath.Join(evalStateDirFor(cacheDir), "check-*.ok"))
 	if len(matches) != 1 {
 		t.Fatalf("expected exactly 1 .ok stamp (only passing case 1), got %v", matches)
 	}

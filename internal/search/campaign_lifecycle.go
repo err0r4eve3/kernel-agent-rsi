@@ -134,11 +134,14 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 		return
 	}
 	cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
+	if len(cases) == 0 {
+		return // the notes stay staged
+	}
 	rec, gerr := rsi.RunGate(ms, rsi.GateConfig{
 		RunID:               runID,
 		StagingDir:          dreamRes.StagingDir,
 		Cases:               cases,
-		RequireNoMemoryFail: len(cases) > 0,
+		RequireNoMemoryFail: true,
 		StrictSources:       len(eps) > 0,
 	})
 	if gerr != nil {

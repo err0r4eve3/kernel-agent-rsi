@@ -135,6 +135,7 @@ func TestRatchetEvictPropagatesThroughRunGateApplyAndRollback(t *testing.T) {
 	rec, err := RunGate(st, GateConfig{
 		RunID:      "ratchet-apply-evict",
 		StagingDir: stageDir,
+		Cases:      []ReplayCase{{ID: "c-live", Query: "vectorized load", Contains: "ep-live"}},
 		Ratchet:    RatchetConfig{Capacity: 2, MinTrials: 20, EvictMargin: 0.10},
 		RatchetItems: []RatchetItem{
 			{ID: "old-harmful", Trials: 25, Passes: 5, LastUpdated: "2026-12-20"},   // c = -0.60 -> negative margin evict

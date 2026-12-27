@@ -62,13 +62,18 @@ type VerifierRule struct {
 	Pattern          string   `json:"pattern"`
 	Severity         string   `json:"severity"` // "error" | "warning"
 	SourceEpisodeIDs []string `json:"source_episode_ids,omitempty"`
+	// Backends and WaveWidths limit the rule to the hardware it is about; empty means all hardware.
+	// On an unknown target a limited rule only warns.
+	Backends   []string `json:"backends,omitempty"`
+	WaveWidths []int    `json:"wave_widths,omitempty"`
 }
 
 // RuleReplayCase is a labeled positive/negative fixture for two-sided rule promotion gating.
 type RuleReplayCase struct {
 	Name      string
 	Source    string
-	ExpectHit bool // true = known-bad sample that should be caught; false = legal kernel (must NOT trigger)
+	Arch      string // hardware name; "" when unknown
+	ExpectHit bool   // true = known-bad sample that should be caught; false = legal kernel (must NOT trigger)
 }
 
 // RuleGateResult reports whether a proposed verifier rule update passed two-sided replay gating.
@@ -104,8 +109,8 @@ func isVacuousRulePattern(pat string) bool {
 	return false
 }
 
-func compileRules(rules []VerifierRule) ([]*regexp.Regexp, []string) {
-	compiled := make([]*regexp.Regexp, 0, len(rules))
+func compileRules(rules []VerifierRule) ([]scopedRegexp, []string) {
+	compiled := make([]scopedRegexp, 0, len(rules))
 	var errs []string
 	for i, r := range rules {
 		if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Pattern) == "" {
@@ -117,16 +122,16 @@ func compileRules(rules []VerifierRule) ([]*regexp.Regexp, []string) {
 			errs = append(errs, fmt.Sprintf("rule %q: invalid regex: %v", r.ID, err))
 			continue
 		}
-		compiled = append(compiled, re)
+		compiled = append(compiled, scopedRegexp{re, r})
 	}
 	return compiled, errs
 }
 
-func countHits(compiled []*regexp.Regexp, replay []RuleReplayCase) (badHits int, fps []string) {
+func countHits(compiled []scopedRegexp, replay []RuleReplayCase) (badHits int, fps []string) {
 	for _, tc := range replay {
 		hit := false
 		for _, re := range compiled {
-			if re.MatchString(tc.Source) {
+			if re.hits(tc) {
 				hit = true
 				break
 			}
@@ -215,7 +220,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 	copy(merged, existing)
 	keptOverrides := 0
 	var netNew []VerifierRule
-	var netNewCompiled []*regexp.Regexp
+	var netNewCompiled []scopedRegexp
 	for i, r := range proposed {
 		if idx, isOverride := existingIdx[r.ID]; isOverride {
 			oldHits, _ := countHits(baseCompiled[idx:idx+1], replaySuite)
@@ -241,7 +246,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 			continue
 		}
 		for _, re := range mergedBaseCompiled {
-			if re.MatchString(tc.Source) {
+			if re.hits(tc) {
 				coveredBad[idx] = true
 				break
 			}
@@ -257,7 +262,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		marginal := 0
 		var newlyCovered []int
 		for idx, tc := range replaySuite {
-			if tc.ExpectHit && !coveredBad[idx] && re.MatchString(tc.Source) {
+			if tc.ExpectHit && !coveredBad[idx] && re.hits(tc) {
 				marginal++
 				newlyCovered = append(newlyCovered, idx)
 			}

@@ -3,11 +3,12 @@ package search
 import (
 	"context"
 	"fmt"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -108,7 +109,8 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 			r.lh.Observe(ctx, candRec, c.snap.parentSource, c.src, c.rep.ErrorStage, c.rep.CompilerDiag, &r.sum)
 		})
 	}
-	r.storeNodeLocked(ctx, candRec, len(c.src))
+	codeLen := len(c.src)
+	r.learn(ctx, func(ctx context.Context) { r.storeNodeLocked(ctx, candRec, codeLen) })
 	r.updateStagingLocked(c)
 	r.arch.PruneExpiredStaged()
 	if !valid && (c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
@@ -116,7 +118,10 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	} else {
 		r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)
 	}
-	r.saveSearchStateLocked()
+	if err := r.saveSearchStateLocked(); err != nil {
+		// Without its state an accepted candidate could be neither built on nor re-tested.
+		c.outcome.err = fmt.Errorf("%w: save the search state: %w", adapter.ErrInfra, err)
+	}
 	r.mu.Unlock()
 
 	r.recordScreenAttribution(ctx, c, candRec, speedupRatio)
@@ -279,11 +284,14 @@ func (r *optimizeRun) maybeDream() {
 		if dr, derr := rsi.Dream(r.cfg.MemoryStore, runID, rsi.DeterministicSynthesizer); derr == nil {
 			eps, _ := r.cfg.MemoryStore.ListEpisodes()
 			cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
+			if len(cases) == 0 {
+				return // the notes stay staged
+			}
 			if gr, gerr := rsi.RunGate(r.cfg.MemoryStore, rsi.GateConfig{
 				RunID:               runID,
 				StagingDir:          dr.StagingDir,
 				Cases:               cases,
-				RequireNoMemoryFail: len(cases) > 0,
+				RequireNoMemoryFail: true,
 				StrictSources:       len(eps) > 0,
 			}); gerr == nil {
 				evs := []store.RSIEvent{gr.Event()}

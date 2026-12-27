@@ -2,6 +2,7 @@ package datarsi
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -125,6 +126,83 @@ func sigmoid(z float64) float64 {
 	return ez / (1.0 + ez)
 }
 
+func isQuickUnconfirmed(t Trajectory) bool {
+	return strings.HasPrefix(t.MaskReason, "quick_screen_unconfirmed")
+}
+
+// stepProgress is what one step added to the steps that led to it.
+type stepProgress struct {
+	counted   bool // masked steps add nothing
+	checklist float64
+	credit    stepProcessCredit
+}
+
+// continued reports whether a later step that counts builds on step i, directly or through masked steps.
+func (l lineage) continued(i int, progress []stepProgress) bool {
+	for _, c := range l.children[i] {
+		if progress[c].counted || l.continued(c, progress) {
+			return true
+		}
+	}
+	return false
+}
+
+// progress compares every step with its own ancestors, never with a sibling.
+func (l lineage) progress(trajs []Trajectory) []stepProgress {
+	type state struct {
+		qPrev, qBest, phi float64
+		templates         []string
+	}
+	after := make([]state, len(trajs))
+	out := make([]stepProgress, len(trajs))
+	for _, i := range l.order {
+		t := trajs[i]
+		var st state
+		if p := l.parent[i]; p >= 0 {
+			st = after[p]
+			st.templates = slices.Clip(st.templates)
+		}
+		if t.MaskSample && !isQuickUnconfirmed(t) {
+			after[i] = st
+			continue
+		}
+		qCur := normalizedStateQuality(t.Verdict, t.SOLScore, t.SpeedupPct)
+		// Clamp recovery baseline at 0.0 when climbing out of a negative-quality step without surpassing qBest,
+		// so partial recovery never earns higher stateProgress than the original breakthrough step.
+		refPrev := st.qPrev
+		if st.qPrev < 0 && qCur <= st.qBest {
+			refPrev = 0.0
+		}
+		delta := qCur - refPrev
+		if math.Abs(delta) < procevoDeadbandEps {
+			delta = 0.0
+		}
+		bestBonus := math.Max(0.0, qCur-st.qBest-procevoBestMarginDelta)
+		pt := math.Max(0.0, delta) - procevoNegAlpha*math.Max(0.0, -delta) + procevoBestBeta*bestBonus
+		st.qPrev = qCur
+		st.qBest = math.Max(st.qBest, qCur)
+
+		isDupTpl := t.TemplateHash != "" && slices.Contains(st.templates, t.TemplateHash)
+		if t.TemplateHash != "" && !isDupTpl {
+			st.templates = append(st.templates, t.TemplateHash)
+		}
+		mT0, mT1, mHW, suppressed := checklistMaturities(t, isDupTpl)
+		rawG, semReg := 0.0, false
+		if !suppressed {
+			phi := checklistPotential(mT0, mT1, mHW)
+			semReg = phi-st.phi < -1e-9
+			rawG = math.Max(0.0, phi-st.phi)
+			st.phi = phi
+		}
+		after[i] = st
+		out[i] = stepProgress{
+			counted: true, checklist: procevoChecklistEta * rawG,
+			credit: stepProcessCredit{stateProgress: pt, semanticRegression: semReg, suppressedSelfCert: suppressed},
+		}
+	}
+	return out
+}
+
 // computeProcessAttribution computes ProcEvo dual-channel deterministic process attribution
 // across chains: deadband + historical-best state progress gated by trajectory-relative score,
 // plus checklist maturity potential with anti-self-certification and semantic regression flags.
@@ -136,14 +214,16 @@ func computeProcessAttribution(trajs []Trajectory) processAttributionSummary {
 		return res
 	}
 
-	byChain := make(map[string][]Trajectory)
-	for _, t := range trajs {
-		cid := t.ChainID
-		if cid == "" {
-			cid, _ = inferChainAndTurn(t)
+	trajs = slices.Clone(trajs)
+	byChain := make(map[string][]int)
+	for i := range trajs {
+		if trajs[i].ChainID == "" {
+			trajs[i].ChainID, trajs[i].TurnIndex = inferChainAndTurn(trajs[i])
 		}
-		byChain[cid] = append(byChain[cid], t)
+		byChain[trajs[i].ChainID] = append(byChain[trajs[i].ChainID], i)
 	}
+	links := linkLineage(trajs)
+	progress := links.progress(trajs)
 
 	type chainResult struct {
 		cid       string
@@ -164,88 +244,38 @@ func computeProcessAttribution(trajs []Trajectory) processAttributionSummary {
 	chainResults := make([]chainResult, 0, len(chainOrder))
 	for _, cid := range chainOrder {
 		items := byChain[cid]
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].TurnIndex != items[j].TurnIndex {
-				return items[i].TurnIndex < items[j].TurnIndex
-			}
-			return items[i].EpisodeID < items[j].EpisodeID
-		})
-
-		qPrev := 0.0
-		qBest := 0.0
-		phiPrev := 0.0
-		seenTpl := make(map[string]bool)
 		rawGains := make([]float64, len(items))
 		stepCredits := make([]stepProcessCredit, len(items))
 		sumRawGain := 0.0
 		sumStepRew := 0.0
-		termRew := 0.0
+		termRew := math.Inf(-1) // of the best step that nothing in the chain continues
 		succeeded := false
 		hasVerifiedProg := false
 		hasSemanticReg := false
 
-		for i, t := range items {
-			isQuickUnconfirmed := strings.HasPrefix(t.MaskReason, "quick_screen_unconfirmed")
-			if t.MaskSample && !isQuickUnconfirmed {
+		for i, idx := range items {
+			t, pr := trajs[idx], progress[idx]
+			if !pr.counted {
 				continue
 			}
-			qCur := normalizedStateQuality(t.Verdict, t.SOLScore, t.SpeedupPct)
-			// Clamp recovery baseline at 0.0 when climbing out of a negative-quality step without surpassing qBest,
-			// so partial recovery never earns higher stateProgress than the original breakthrough step.
-			refPrev := qPrev
-			if qPrev < 0 && qCur <= qBest {
-				refPrev = 0.0
-			}
-			rawDelta := qCur - refPrev
-			delta := rawDelta
-			if math.Abs(rawDelta) < procevoDeadbandEps {
-				delta = 0.0
-			}
-			localPos := math.Max(0.0, delta)
-			localNeg := math.Max(0.0, -delta)
-			bestBonus := math.Max(0.0, qCur-qBest-procevoBestMarginDelta)
-			pt := localPos - procevoNegAlpha*localNeg + procevoBestBeta*bestBonus
-			qPrev = qCur
-			if qCur > qBest {
-				qBest = qCur
-			}
-
-			isDupTpl := false
-			if t.TemplateHash != "" {
-				isDupTpl = seenTpl[t.TemplateHash]
-				seenTpl[t.TemplateHash] = true
-			}
-			mT0, mT1, mHW, suppressed := checklistMaturities(t, isDupTpl)
-			rawG := 0.0
-			semReg := false
-			if !suppressed {
-				phiCur := checklistPotential(mT0, mT1, mHW)
-				netPhi := phiCur - phiPrev
-				semReg = netPhi < -1e-9
-				rawG = math.Max(0.0, netPhi)
-				phiPrev = phiCur
-			}
-
-			u := procevoChecklistEta * rawG
-			rawGains[i] = u
-			sumRawGain += u
-			stepCredits[i] = stepProcessCredit{
-				stateProgress:      pt,
-				semanticRegression: semReg,
-				suppressedSelfCert: suppressed,
-			}
-			if suppressed {
+			rawGains[i] = pr.checklist
+			sumRawGain += pr.checklist
+			stepCredits[i] = pr.credit
+			if pr.credit.suppressedSelfCert {
 				res.suppressedSelfCertSteps++
 			}
-			if semReg {
-				hasSemanticReg = true
-			}
+			hasSemanticReg = hasSemanticReg || pr.credit.semanticRegression
 			rStep := immediateReward(t.Verdict, t.SOLDelta, t.SpeedupPct)
 			sumStepRew += rStep
-			termRew = rStep
-			if strings.ToUpper(strings.TrimSpace(t.Verdict)) == "GAIN" && !isQuickUnconfirmed {
+			if !links.continued(idx, progress) {
+				termRew = math.Max(termRew, rStep)
+			}
+			if strings.ToUpper(strings.TrimSpace(t.Verdict)) == "GAIN" && !isQuickUnconfirmed(t) {
 				succeeded = true
 			}
+		}
+		if math.IsInf(termRew, -1) {
+			termRew = 0
 		}
 
 		gammaTraj := 0.0
@@ -253,9 +283,9 @@ func computeProcessAttribution(trajs []Trajectory) processAttributionSummary {
 			gammaTraj = math.Min(1.0, procevoChecklistBudget/sumRawGain)
 		}
 		cr := chainResult{cid: cid, succeeded: succeeded}
-		for i, t := range items {
-			sc := stepCredits[i]
-			if !t.MaskSample || strings.HasPrefix(t.MaskReason, "quick_screen_unconfirmed") {
+		for i, idx := range items {
+			t, sc := trajs[idx], stepCredits[i]
+			if progress[idx].counted {
 				sc.checklistGain = gammaTraj * rawGains[i]
 				if sc.checklistGain > 1e-9 {
 					res.verifiedProgressSteps++

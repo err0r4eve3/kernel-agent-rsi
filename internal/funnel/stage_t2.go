@@ -78,7 +78,9 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 		}
 	}
 	s.updateUQ(hasGain, hasBad)
-	s.writeVerdict()
+	if err := s.writeVerdict(); err != nil {
+		return false, err
+	}
 	s.storeResult()
 	return true, nil
 }

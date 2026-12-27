@@ -117,8 +117,8 @@ func binaryIdentity(srcSHA string, nativeSig *string) string {
 }
 
 // checkStampPaths returns the pass stamp and oracle sample paths for one checked case.
-func checkStampPaths(workCache, stampKey string) (stamp, oracle string) {
-	stamp = filepath.Join(workCache, "check-"+stampKey+".ok")
+func checkStampPaths(dir, stampKey string) (stamp, oracle string) {
+	stamp = filepath.Join(dir, "check-"+stampKey+".ok")
 	return stamp, strings.TrimSuffix(stamp, ".ok") + ".oracle.json"
 }
 

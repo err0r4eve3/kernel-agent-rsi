@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"os"
@@ -53,6 +54,10 @@ type ScoreOutcome struct {
 	Cases               []CaseOutcome `json:"cases,omitempty"`
 	Evidence            string        `json:"evidence,omitempty"`
 	Profile             string        `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
+	// The admission checks of store.PromoteGain read these after the campaign closed.
+	AnomalyAudit bool    `json:"anomaly_audit,omitempty"`
+	LibEffPct    float64 `json:"lib_eff_pct,omitempty"`
+	RooflineRho  float64 `json:"roofline_rho,omitempty"`
 }
 
 // AblationCase bounds what a stage can cost in one case.
@@ -88,19 +93,22 @@ type RetestedCandidate struct {
 	Confirmed  bool    `json:"confirmed"`
 	GainPct    float64 `json:"gain_vs_baseline_pct"`
 	Reason     string  `json:"reason,omitempty"`
+	// Evidence is set when Confirmed is true. Re-tests from before it existed lack it and support no claim.
+	Evidence *funnel.RetestEvidence `json:"evidence,omitempty"`
 }
 
 // ConfirmOutcome is the result of the final re-test.
 type ConfirmOutcome struct {
-	Verdict    string              `json:"verdict"` // CONFIRMED | NOT_CONFIRMED | NOT_SUPPORTED (closing review)
-	Champion   string              `json:"champion,omitempty"`
-	SourceSHA  string              `json:"source_sha256,omitempty"`
-	SourcePath string              `json:"source_path,omitempty"`
-	GainPct    float64             `json:"gain_vs_baseline_pct"`
-	InLoopPct  float64             `json:"in_loop_gain_pct"`
-	Retested   []RetestedCandidate `json:"retested,omitempty"`
-	PrunedFrom string              `json:"pruned_from,omitempty"` // set when the champion is a pruned variant of this submission
-	Ablation   *FinalAblation      `json:"final_ablation,omitempty"`
+	Verdict    string                 `json:"verdict"` // CONFIRMED | NOT_CONFIRMED | NOT_SUPPORTED (closing review)
+	Champion   string                 `json:"champion,omitempty"`
+	SourceSHA  string                 `json:"source_sha256,omitempty"`
+	SourcePath string                 `json:"source_path,omitempty"`
+	GainPct    float64                `json:"gain_vs_baseline_pct"`
+	InLoopPct  float64                `json:"in_loop_gain_pct"`
+	Retested   []RetestedCandidate    `json:"retested,omitempty"`
+	Evidence   *funnel.RetestEvidence `json:"evidence,omitempty"`    // of the champion
+	PrunedFrom string                 `json:"pruned_from,omitempty"` // set when the champion is a pruned variant of this submission
+	Ablation   *FinalAblation         `json:"final_ablation,omitempty"`
 }
 
 // campaignRunConfig turns the locked settings of a campaign into the config of its judge. Everything that
@@ -126,6 +134,9 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 // openCampaignRun loads the state of a campaign. It measures nothing, except that measure allows it to
 // profile a baseline that has no profile yet.
 func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*optimizeRun, error) {
+	if err := commitPendingState(ctx, cfg.Store, cfg.StateFile); err != nil {
+		return nil, err
+	}
 	r, err := newRunState(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -141,8 +152,8 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 	return r, nil
 }
 
-// applyLedger limits the archive to what the ledger accepted. The archive is saved before the final seal
-// check, so it can hold a candidate that the ledger then refused. Re-tests are not saved in it at all: they
+// applyLedger limits the archive to what the ledger accepted. An archive from before pendingState can hold a
+// candidate that the ledger refused. Re-tests are not saved in it at all: they
 // come from the ledger alone.
 func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	done, err := r.cfg.Store.ListSubmissions(ctx, r.campaignID, store.SubmissionDone)
@@ -189,7 +200,7 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		c.Confirmed, c.ConfirmGainPct, c.ConfirmReason = &t.Confirmed, &t.GainPct, t.Reason
+		c.Confirmed, c.ConfirmGainPct, c.ConfirmReason, c.ConfirmEvidence = &t.Confirmed, &t.GainPct, t.Reason, t.Evidence
 		if t.Confirmed && !c.Valid { // a runner-up that only the re-test accepted
 			c.Verdict, c.SpeedupPct = "GAIN", t.GainPct
 		}
@@ -274,6 +285,10 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 	r.holdLessons = true
 	out, err := r.judgeSubmission(ctx, s, path)
 	return campaign.Evaluation{SubmissionOutcome: out, OnAccepted: func(ctx context.Context) {
+		if err := commitPendingState(ctx, cfg.Store, cfg.StateFile); err != nil {
+			fmt.Fprintf(os.Stderr, "submission %s: its search state is still pending: %v\n", s.ID, err)
+			recordEngineRSIFailure(ctx, cfg.Store, cfg.CampaignID, "search:state_commit_failed", err)
+		}
 		if err := release(); err != nil {
 			fmt.Fprintf(os.Stderr, "submission %s: its experience was not kept: %v\n", s.ID, err)
 		}
@@ -495,6 +510,9 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 			}
 		}
 	}
+	if cand := r.arch.byID[s.ID]; cand != nil {
+		out.AnomalyAudit, out.LibEffPct, out.RooflineRho = cand.AnomalyAudit, cand.LibEffPct, cand.RooflineRho
+	}
 	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)
 	if isZeroGPUT0 {
 		so.ZeroGPUT0 = true
@@ -646,7 +664,7 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 		if c.Confirmed == nil {
 			continue
 		}
-		t := RetestedCandidate{ID: c.ID, PrunedFrom: prunedFrom(c.ID), Confirmed: *c.Confirmed, GainPct: round3(c.confirmedGainPct()), Reason: c.ConfirmReason}
+		t := RetestedCandidate{ID: c.ID, PrunedFrom: prunedFrom(c.ID), Confirmed: *c.Confirmed, GainPct: round3(c.confirmedGainPct()), Reason: c.ConfirmReason, Evidence: c.ConfirmEvidence}
 		if t.PrunedFrom != "" && t.Confirmed {
 			// The variant was written during a re-test. Keep it with the submitted sources, under its hash.
 			b, err := os.ReadFile(c.SourcePath)
@@ -676,6 +694,7 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 		out.Verdict, out.Champion, out.SourceSHA, out.SourcePath = "CONFIRMED", best.ID, best.SourceHash, best.SourcePath
 		out.GainPct, out.InLoopPct = round3(best.confirmedGainPct()), round3(best.SpeedupPct)
 		out.PrunedFrom = prunedFrom(best.ID)
+		out.Evidence = best.ConfirmEvidence
 	}
 	return outcomeJSON(store.SubmissionDone, false, start, out)
 }
@@ -685,6 +704,11 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive, error) {
 	if o == nil {
 		return nil, errors.New("nil campaign")
+	}
+	if o.DB != nil {
+		if err := commitPendingState(ctx, o.DB, filepath.Join(o.Dir, "state.json")); err != nil {
+			return nil, err
+		}
 	}
 	arch, err := LoadArchive(filepath.Join(o.Dir, "state.json"))
 	if err != nil {
@@ -743,7 +767,7 @@ func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive,
 			continue
 		}
 		if t, ok := retests[c.ID]; ok {
-			c.Confirmed, c.ConfirmGainPct, c.ConfirmReason = &t.Confirmed, &t.GainPct, t.Reason
+			c.Confirmed, c.ConfirmGainPct, c.ConfirmReason, c.ConfirmEvidence = &t.Confirmed, &t.GainPct, t.Reason, t.Evidence
 			if t.Confirmed && !c.Valid {
 				c.Verdict, c.SpeedupPct = "GAIN", t.GainPct
 			}

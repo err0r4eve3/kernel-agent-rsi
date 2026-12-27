@@ -194,7 +194,7 @@ func (r *optimizeRun) resumeState() error {
 			"restore the old control or use a new state file", r.archPath, want, r.cfg.ControlPath, got)
 	}
 	root.SourcePath = r.cfg.ControlPath
-	loaded.RunSeq = maxInt(loaded.RunSeq, 1)
+	loaded.RunSeq = max(loaded.RunSeq, 1)
 	dropped, missing := loaded.dropStaleSources()
 	if len(missing) > 0 {
 		return fmt.Errorf("state file %s refers to %d candidate source files that cannot be read (first: %s): "+
@@ -329,7 +329,7 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 		if strings.EqualFold(r.ext, ".py") {
 			return CanonicalPythonKernelEquivHash(s)
 		}
-		return CanonicalCodeHash(s)
+		return patch.CanonicalCodeHash(s)
 	}
 	prefRoute, hasPref := r.preferredMeasureRoute()
 	var rootBase map[int]float64

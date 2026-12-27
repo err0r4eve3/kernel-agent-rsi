@@ -48,6 +48,17 @@ const (
 	MetaResourceDiff = "resource_diff" // compiler resources against the control
 )
 
+// IsUndecidedVerdict reports whether a measurement ended without a decisive result, so it neither
+// supports nor refutes the candidate's family or recalled advice.
+func IsUndecidedVerdict(verdict string) bool {
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT":
+		return true
+	default:
+		return false
+	}
+}
+
 // SpeedupFromReductionPct turns a latency reduction in percent (speedup_pct, gain_*_pct) into a speedup
 // ratio: 50 % less time is 2x. It reports false for a reduction of 100 % or more, which has no ratio.
 func SpeedupFromReductionPct(pct float64) (float64, bool) {

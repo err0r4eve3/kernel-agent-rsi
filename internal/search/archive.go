@@ -573,7 +573,7 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 				}
 			}
 			if len(elites) > 0 {
-				topK := maxInt(a.BeamWidth, 2)
+				topK := max(a.BeamWidth, 2)
 				if len(elites) > topK {
 					elites = elites[:topK]
 				}

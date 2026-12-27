@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"os"
 	"slices"
@@ -107,7 +108,7 @@ func (r *optimizeRun) routeAvailable(route measureRoute) bool {
 // resident route does not support this.
 func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src string, cases []int, ablate bool) (caseMeasurements, error) {
 	out := caseMeasurements{route: route, missing: make(map[int]string)}
-	samples := maxInt(2, r.cfg.PairedSamples)
+	samples := max(2, r.cfg.PairedSamples)
 	cacheRoot := r.sourceCacheDir(src)
 	effFlush := r.cfg.FlushBytes
 	if effFlush <= 0 && (r.cfg.TimingMode == "" || strings.EqualFold(strings.TrimSpace(r.cfg.TimingMode), "cold")) {
@@ -208,7 +209,7 @@ func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 // storeSourceTimings caches per-case latencies by canonical code hash on the measurement route,
 // so promoted drafts become zero-GPU-cost parent baselines in subsequent tool-loop iterations.
 func (r *optimizeRun) storeSourceTimings(srcText string, m caseMeasurements) {
-	canon := CanonicalCodeHash(srcText)
+	canon := patch.CanonicalCodeHash(srcText)
 	if canon == "" {
 		return
 	}
@@ -236,8 +237,8 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 	if parentID == "" || parentID == "root" || strings.TrimSpace(parentSrc) == "" {
 		return "", nil
 	}
-	canon := CanonicalCodeHash(parentSrc)
-	if len(r.ctrlRaw) > 0 && canon == CanonicalCodeHash(string(r.ctrlRaw)) {
+	canon := patch.CanonicalCodeHash(parentSrc)
+	if len(r.ctrlRaw) > 0 && canon == patch.CanonicalCodeHash(string(r.ctrlRaw)) {
 		return "", nil
 	}
 	known := func() (map[int]float64, []int) {

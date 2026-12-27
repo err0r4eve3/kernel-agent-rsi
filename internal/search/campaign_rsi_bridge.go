@@ -357,7 +357,7 @@ func updateRatchetPool(ctx context.Context, rsiDir string, ids []string, passed 
 		return nil, err
 	}
 	var evictedIDs []string
-	err := withStateLock(ctx, filepath.Join(rsiDir, "ratchet_pool.json"), func() error {
+	err := withStateLock(ctx, store.RatchetPoolPath(rsiDir), func() error {
 		var uerr error
 		evictedIDs, uerr = updateRatchetFiles(rsiDir, ids, passed)
 		return uerr
@@ -366,8 +366,8 @@ func updateRatchetPool(ctx context.Context, rsiDir string, ids []string, passed 
 }
 
 func updateRatchetFiles(rsiDir string, ids []string, passed bool) ([]string, error) {
-	poolPath := filepath.Join(rsiDir, "ratchet_pool.json")
-	evictPath := filepath.Join(rsiDir, "ratchet_evicted.json")
+	poolPath := store.RatchetPoolPath(rsiDir)
+	evictPath := store.RatchetEvictedPath(rsiDir)
 	var items []rsi.RatchetItem
 	b, err := os.ReadFile(poolPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

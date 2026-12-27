@@ -409,7 +409,7 @@ func (e *EagleOptimizer) proposeFromParent(parent Firefly) DNA {
 			shift := math.Max(-0.5, math.Min(0.5, numShift[sp.Name]))
 			scale := perturb
 			if sp.Type == ParamDiscrete {
-				scale = math.Min(e.cfg.MaxPerturbation, perturb*math.Max(1.0, e.cfg.DiscretePerturbFactor/float64(maxInt(1, len(sp.DiscreteVals))*5)))
+				scale = math.Min(e.cfg.MaxPerturbation, perturb*math.Max(1.0, e.cfg.DiscretePerturbFactor/float64(max(1, len(sp.DiscreteVals))*5)))
 			}
 			nextU := u + shift + e.rng.NormFloat64()*scale
 			nextU = math.Max(0.0, math.Min(1.0, nextU))
@@ -608,11 +608,4 @@ func haltonPoint(index, dim int) []float64 {
 		out[d] = r
 	}
 	return out
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

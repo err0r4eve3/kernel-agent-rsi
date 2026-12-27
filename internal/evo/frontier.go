@@ -273,7 +273,7 @@ func (p BanditExplorePolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 	total := 0
 	for _, n := range nodes {
 		if n != nil && n.Valid && !n.Regressed {
-			total += maxInt(1, n.Visits)
+			total += max(1, n.Visits)
 		}
 	}
 	var best *Node
@@ -282,8 +282,8 @@ func (p BanditExplorePolicy) SelectParent(nodes []*Node, _ *rand.Rand) *Node {
 		if n == nil || !n.Valid || n.Regressed {
 			continue
 		}
-		v := maxInt(1, n.Visits)
-		sc := n.Objective + c*math.Sqrt(math.Log(float64(maxInt(2, total)))/float64(v))
+		v := max(1, n.Visits)
+		sc := n.Objective + c*math.Sqrt(math.Log(float64(max(2, total)))/float64(v))
 		if sc > bestScore {
 			bestScore = sc
 			best = n
@@ -349,7 +349,7 @@ func (b *EnsembleBandit) Select() string {
 			return a
 		}
 	}
-	logN := math.Log(float64(maxInt(2, b.total)))
+	logN := math.Log(float64(max(2, b.total)))
 	bestArm := b.arms[0]
 	bestScore := math.Inf(-1)
 	for _, a := range b.arms {

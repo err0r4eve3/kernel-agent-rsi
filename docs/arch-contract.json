@@ -60,6 +60,7 @@
   "frozen_importers_allowlist": {},
   "spec_rules": {
     "require_design_matrix": true,
+    "require_wiring_gates": true,
     "max_active_specs": 2,
     "required_contract_refs": [
       "docs/arch-contract.json",
@@ -148,9 +149,34 @@
           "Setpgid",
           "子进程",
           "超时强杀",
-          "subprocess"
+          "subprocess",
+          "原子写",
+          "WriteFileAtomic",
+          "LockFile",
+          "TryLockFile"
         ],
         "guidance": "一次性子进程隔离与超时强杀必须复用 internal/proc.RunIsolated / KillGroup。"
+      },
+      {
+        "domain": "arch",
+        "owner": "internal/verify",
+        "keywords": [
+          "架构识别",
+          "架构分类",
+          "ClassifyArch",
+          "CanonicalArchTag"
+        ],
+        "guidance": "硬件架构名称分类、归一与族包含判断必须复用 internal/verify.ClassifyArch / CanonicalArchTag / SameArch。"
+      },
+      {
+        "domain": "gain_unit",
+        "owner": "internal/memory",
+        "keywords": [
+          "延迟降幅",
+          "倍数换算",
+          "SpeedupFromReductionPct"
+        ],
+        "guidance": "延迟降幅百分比与加速倍数互转必须复用 internal/memory.SpeedupFromReductionPct / ReductionPctFromSpeedup。"
       }
     ]
   }

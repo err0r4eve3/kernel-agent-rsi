@@ -34,7 +34,7 @@ func (t *tuner) sweepEagle() error {
 	space := evo.Space{Params: specs}
 	maxTrials := t.cfg.Space.MaxTrials
 	if maxTrials <= 0 {
-		maxTrials = min(16, maxInt(4, totalSpaceSize(t.cfg.Space)))
+		maxTrials = min(16, max(4, totalSpaceSize(t.cfg.Space)))
 	}
 	opt, err := evo.NewEagleOptimizer(space, evo.EagleConfig{
 		Seed:         t.cfg.Space.Seed,
@@ -263,7 +263,7 @@ func encodeParams(keys []string, space map[string][]string, p map[string]string)
 
 // seed returns the n-th of count evenly spaced points, or the next free one after it.
 func (sg *surrogate) seed(n, count int) int {
-	pick := (n * (len(sg.feats) - 1)) / maxInt(1, count-1)
+	pick := (n * (len(sg.feats) - 1)) / max(1, count-1)
 	for ; pick < len(sg.feats); pick++ {
 		if !sg.visited[pick] {
 			return pick

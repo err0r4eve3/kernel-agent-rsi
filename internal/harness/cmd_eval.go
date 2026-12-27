@@ -212,9 +212,9 @@ func NewShadowCampaignEvaluator(
 			})
 			// An agent that fails or runs out of time still counts as this arm's result. A launcher that never
 			// started a session does not: scoring it as zero would decide the gate on a broken command.
-			if _, serr := os.Stat(filepath.Join(shadowRoot, campID, "sessions", "sessions.jsonl")); serr != nil {
-				return nil, fmt.Errorf("shadow campaign run started no agent session for %s/%s (exit %d): %w (%s)",
-					label, tk.ID, runRes.ExitCode, errors.Join(runErr, serr), strings.TrimSpace(string(runRes.Stderr)))
+			sessLog := filepath.Join(shadowRoot, campID, "sessions", "sessions.jsonl")
+			if err := verifyShadowSessionStarted(sessLog, runRes.ExitCode, runErr, string(runRes.Stderr)); err != nil {
+				return nil, fmt.Errorf("shadow campaign run started no agent session for %s/%s: %w", label, tk.ID, err)
 			}
 			reportPath := filepath.Join(shadowBase, "report.json")
 			if len(bytes.TrimSpace(runRes.Stdout)) > 0 {
@@ -247,6 +247,46 @@ func NewShadowCampaignEvaluator(
 		}
 		return out, nil
 	}
+}
+
+func verifyShadowSessionStarted(path string, exitCode int, runErr error, stderr string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("(exit %d): %w (%s)", exitCode, errors.Join(runErr, err), strings.TrimSpace(stderr))
+	}
+	type sessLine struct {
+		Status      string `json:"status"`
+		ExitCode    int    `json:"exit_code"`
+		Error       string `json:"error"`
+		Submissions int    `json:"submissions"`
+	}
+	total, startFailures := 0, 0
+	var lastErr string
+	for _, ln := range bytes.Split(raw, []byte("\n")) {
+		ln = bytes.TrimSpace(ln)
+		if len(ln) == 0 {
+			continue
+		}
+		var rec sessLine
+		if json.Unmarshal(ln, &rec) != nil {
+			continue
+		}
+		total++
+		errLow := strings.ToLower(rec.Error)
+		if rec.Submissions == 0 && (rec.Status == "start_error" ||
+			(rec.Status == "failed" && (rec.ExitCode == -1 || strings.Contains(errLow, "executable file not found") ||
+				strings.Contains(errLow, "no such file or directory") || strings.Contains(errLow, "permission denied")))) {
+			startFailures++
+			lastErr = rec.Error
+		}
+	}
+	if total == 0 {
+		return fmt.Errorf("sessions.jsonl is empty (exit %d): %w (%s)", exitCode, runErr, strings.TrimSpace(stderr))
+	}
+	if startFailures == total {
+		return fmt.Errorf("all %d session(s) failed to start (exit %d): %w (%s)", total, exitCode, runErr, strings.TrimSpace(lastErr+" "+stderr))
+	}
+	return nil
 }
 
 // ParseShadowCampaignMetric extracts real token counts from sessions/sessions.jsonl

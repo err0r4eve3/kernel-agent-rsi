@@ -667,7 +667,10 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 	}
 	unlock, err := proc.TryLockFile(filepath.Join(dir, lockName))
 	if err != nil {
-		return fmt.Errorf("another launcher already runs campaign %s (%s): %w", l.campaign, lockName, err)
+		if errors.Is(err, proc.ErrLockHeld) {
+			return fmt.Errorf("another launcher already runs campaign %s (%s): %w", l.campaign, lockName, err)
+		}
+		return fmt.Errorf("open campaign session lock %s (%s): %w", l.campaign, lockName, err)
 	}
 	defer unlock()
 	gw, proxyEnv, err := l.startModelSwitchProxy()

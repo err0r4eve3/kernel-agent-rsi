@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -354,5 +355,47 @@ func TestReimportKeepsTheRegradedVerdict(t *testing.T) {
 	verdict(Trajectory{Verdict: "REGRESSION", Regraded: true, OracleVersion: "oracle-v3"})
 	if v, o := verdict(Trajectory{Verdict: "GAIN", OracleVersion: "oracle-v2"}); v != "REGRESSION" || o != "oracle-v3" {
 		t.Errorf("a second import undoes the regrade: %s by %s", v, o)
+	}
+}
+
+func TestIngestMemoryStorePreservesPerEpisodeArch(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := store.Open(store.CampaignsDBPath(tmp))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+	ms, err := memory.Open(filepath.Join(tmp, "mem"), nil)
+	if err != nil {
+		t.Fatalf("memory.Open: %v", err)
+	}
+	defer ms.Close()
+	for _, ep := range []memory.EpisodeInput{
+		{ID: "ep-amd", Kind: "experiment", Family: "vec4-load", Verdict: "GAIN", Summary: "amd gain", Metadata: map[string]string{memory.MetaArch: "gfx1100"}},
+		{ID: "ep-nv", Kind: "experiment", Family: "vec4-load", Verdict: "GAIN", Summary: "nv gain", Metadata: map[string]string{memory.MetaArch: "sm_89"}},
+	} {
+		if _, err := ms.AppendEpisode(ep); err != nil {
+			t.Fatalf("AppendEpisode(%s): %v", ep.ID, err)
+		}
+	}
+	if _, err := IngestMemoryStore(ctx, db, ms, IngestOptions{CampaignID: "camp-mix", ArchTag: "sm_89"}); err != nil {
+		t.Fatalf("IngestMemoryStore: %v", err)
+	}
+	got := map[string]string{}
+	rows, err := db.Raw().QueryContext(ctx, `SELECT episode_id, arch_tag FROM datarsi_trajectories WHERE campaign_id = ?`, "camp-mix")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, arch string
+		if err := rows.Scan(&id, &arch); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = arch
+	}
+	if got["ep-amd"] != "gfx1100" || got["ep-nv"] != "sm_89" {
+		t.Fatalf("arch tags=%v, want ep-amd=gfx1100 and ep-nv=sm_89", got)
 	}
 }

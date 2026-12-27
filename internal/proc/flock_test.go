@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,5 +63,21 @@ func TestLockFileFollowsARecreatedFile(t *testing.T) {
 	if second, err := LockFile(ctx, path); err == nil {
 		second()
 		t.Fatal("two callers hold a lock on the same path")
+	}
+}
+
+func TestTryLockFileDistinguishesHeldFromOpenError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.lock")
+	unlock, err := TryLockFile(path)
+	if err != nil {
+		t.Fatalf("first TryLockFile: %v", err)
+	}
+	defer unlock()
+	if _, err := TryLockFile(path); !errors.Is(err, ErrLockHeld) {
+		t.Fatalf("held lock err=%v, want ErrLockHeld", err)
+	}
+	missing := filepath.Join(t.TempDir(), "no-such-dir", "session.lock")
+	if _, err := TryLockFile(missing); err == nil || errors.Is(err, ErrLockHeld) {
+		t.Fatalf("open error err=%v, must fail without ErrLockHeld", err)
 	}
 }

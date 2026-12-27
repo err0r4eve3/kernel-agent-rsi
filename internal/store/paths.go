@@ -11,6 +11,12 @@ const (
 	DefaultRuntimeDir = ".karsi"
 	// RuntimeRootEnv overrides the runtime root directory across all control-plane commands.
 	RuntimeRootEnv = "KARSI_ROOT"
+	// CampaignsDBFile is the canonical SQLite ledger file name.
+	CampaignsDBFile = "campaigns.db"
+	// RatchetPoolFile is the canonical active ratchet pool file name.
+	RatchetPoolFile = "ratchet_pool.json"
+	// RatchetEvictedFile is the canonical evicted ratchet card list file name.
+	RatchetEvictedFile = "ratchet_evicted.json"
 )
 
 // DefaultRoot resolves the workspace runtime root from KARSI_ROOT (or KARSI_CAMPAIGN_ROOT)
@@ -35,7 +41,17 @@ func ResolveRoot(explicit string) string {
 
 // CampaignsDBPath returns the canonical SQLite ledger path under root.
 func CampaignsDBPath(root string) string {
-	return filepath.Join(ResolveRoot(root), "campaigns.db")
+	return filepath.Join(ResolveRoot(root), CampaignsDBFile)
+}
+
+// RatchetPoolPath returns the canonical ratchet_pool.json path under rsiDir.
+func RatchetPoolPath(rsiDir string) string {
+	return filepath.Join(rsiDir, RatchetPoolFile)
+}
+
+// RatchetEvictedPath returns the canonical ratchet_evicted.json path under rsiDir.
+func RatchetEvictedPath(rsiDir string) string {
+	return filepath.Join(rsiDir, RatchetEvictedFile)
 }
 
 // MemoryDir returns the canonical L2/L1 memory directory under root.

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -46,11 +47,7 @@ func pairKey(before, after, diff string) string {
 // undecided reports whether a measurement ended without a result, which neither supports nor refutes
 // the family. An invalid measurement still counts in the failure clusters, whose rules address the cause.
 func undecided(verdict string) bool {
-	switch verdict {
-	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT":
-		return true
-	}
-	return false
+	return memory.IsUndecidedVerdict(verdict)
 }
 
 // CurateOnline idempotently populates AccelOpt slow->fast pairs, KOPE experience edges,

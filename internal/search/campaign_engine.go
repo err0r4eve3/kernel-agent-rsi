@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"os"
 	"path/filepath"
@@ -536,7 +537,7 @@ func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {
 }
 
 func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, src string) (string, error) {
-	hash := CanonicalCodeHash
+	hash := patch.CanonicalCodeHash
 	if r.cfg.SkipT0 {
 		hash = hashContent // a synthetic adapter may read its settings from comments
 	}

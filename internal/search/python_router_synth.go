@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"regexp"
 	"slices"
@@ -183,7 +184,7 @@ func CanonicalPythonKernelEquivHash(src string) string {
 		norm = pyTopNumStagesRe.ReplaceAllString(norm, "${1}1")
 		norm = pyKwNumStagesRe.ReplaceAllString(norm, "num_stages=1")
 	}
-	return CanonicalCodeHash(norm)
+	return patch.CanonicalCodeHash(norm)
 }
 
 type physicalRouteKind string

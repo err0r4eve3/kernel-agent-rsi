@@ -184,7 +184,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		if strings.EqualFold(r.ext, ".py") {
 			return CanonicalPythonKernelEquivHash(src)
 		}
-		return CanonicalCodeHash(src)
+		return patch.CanonicalCodeHash(src)
 	}
 
 	// Execute GPU screening under the device lock, bounded by the MCP tool wait budget so
@@ -709,7 +709,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	}
 
 	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup >= 1.015)
-	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && shouldPromote {
+	if a.Promote && patch.CanonicalCodeHash(bestSrc) != patch.CanonicalCodeHash(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
 		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
 		var cParents []store.ConstituentParent
@@ -777,7 +777,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		return reply, nil
 	}
-	if a.Promote && CanonicalCodeHash(bestSrc) != CanonicalCodeHash(parentSrc) && !shouldPromote {
+	if a.Promote && patch.CanonicalCodeHash(bestSrc) != patch.CanonicalCodeHash(parentSrc) && !shouldPromote {
 		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >1.5%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}
@@ -794,13 +794,13 @@ func expandSweepAssignments(baseSrc string, params map[string][]string, maxTrial
 		return nil
 	}
 	var out []map[string]string
-	seen := map[string]bool{CanonicalCodeHash(baseSrc): true}
+	seen := map[string]bool{patch.CanonicalCodeHash(baseSrc): true}
 	add := func(m map[string]string) {
 		if len(out) >= maxTrials {
 			return
 		}
 		rendered := renderTemplate(baseSrc, m)
-		h := CanonicalCodeHash(rendered)
+		h := patch.CanonicalCodeHash(rendered)
 		if seen[h] {
 			return
 		}

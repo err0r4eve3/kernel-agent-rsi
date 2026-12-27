@@ -221,8 +221,8 @@ func countSourceDiffStats(parentSrc, candSrc string) (hunks, added, removed int)
 	_, _, hs := computeDiffHunks(parentSrc, candSrc)
 	hunks = len(hs)
 	for _, h := range hs {
-		removed += maxInt(0, h.pEnd-h.pStart)
-		added += maxInt(0, h.cEnd-h.cStart)
+		removed += max(0, h.pEnd-h.pStart)
+		added += max(0, h.cEnd-h.cStart)
 	}
 	return hunks, added, removed
 }

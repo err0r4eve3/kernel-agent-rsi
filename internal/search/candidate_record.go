@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"strings"
 	"time"
 
@@ -93,7 +94,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		CaseVerdicts:    c.caseVerds,
 		FeatureX:        c.featX,
 		FeatureY:        c.featY,
-		Island:          c.snap.iter % maxInt(1, r.arch.NumIslands),
+		Island:          c.snap.iter % max(1, r.arch.NumIslands),
 		Valid:           valid,
 		AnomalyAudit:    anomalyAudit,
 		LibEffPct:       r.libEffPct(c.caseLats),
@@ -177,7 +178,7 @@ func (r *optimizeRun) recordScreenAttribution(ctx context.Context, c *candidateE
 		MechanismTag:        c.fam,
 		Hypothesis:          c.prop.Hypothesis,
 		EvidenceRefs:        c.prop.EvidenceRefs,
-		CanonicalCodeHash:   CanonicalCodeHash(c.src),
+		CanonicalCodeHash:   patch.CanonicalCodeHash(c.src),
 		HunkCount:           hunks,
 		LinesAdded:          added,
 		LinesRemoved:        removed,

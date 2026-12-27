@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -99,5 +100,24 @@ func TestMegakernelScheduleAndStageTraceIPC(t *testing.T) {
 	}
 	if len(aligned.TopBlockers) == 0 || aligned.TopBlockers[0].ProducerTaskID != 0 || aligned.TopBlockers[0].RecommendedGOSAxis != "S" {
 		t.Fatalf("unexpected top blockers: %+v", aligned.TopBlockers)
+	}
+}
+
+func TestTaskGraphSpecInterWorkerHandoffRoundTrip(t *testing.T) {
+	in := TaskGraphSpec{
+		Tasks:                []TaskNode{{ID: 0, Opcode: 1}, {ID: 1, Opcode: 2, Parents: []int{0}}},
+		Workers:              2,
+		InterWorkerHandoffUs: 3.5,
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out TaskGraphSpec
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.InterWorkerHandoffUs != 3.5 {
+		t.Fatalf("InterWorkerHandoffUs=%v want 3.5 (raw=%s)", out.InterWorkerHandoffUs, b)
 	}
 }

@@ -127,8 +127,8 @@ func TestThrottleActiveMasksIdleBits(t *testing.T) {
 		"Active":             true,
 	}
 	for in, want := range cases {
-		if got := ThrottleActive(in); got != want {
-			t.Errorf("ThrottleActive(%q)=%v want %v", in, got, want)
+		if got := probe.ThrottleActive(in); got != want {
+			t.Errorf("probe.ThrottleActive(%q)=%v want %v", in, got, want)
 		}
 	}
 }

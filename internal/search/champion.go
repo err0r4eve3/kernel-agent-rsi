@@ -37,7 +37,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 	if !r.confirmsChampion() {
 		return nil
 	}
-	procs := maxInt(r.cfg.PairedProcs, 4) * 2
+	procs := max(r.cfg.PairedProcs, 4) * 2
 	seed := r.cfg.Seed
 	if seed == 0 {
 		seed = 20260101

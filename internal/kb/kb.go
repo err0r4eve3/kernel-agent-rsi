@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -1139,7 +1140,7 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 	normID := func(id string) string {
 		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "kb:"))
 	}
-	if b, err := os.ReadFile(filepath.Join(rsiDir, "ratchet_evicted.json")); err == nil {
+	if b, err := os.ReadFile(store.RatchetEvictedPath(rsiDir)); err == nil {
 		var ev []item
 		if json.Unmarshal(b, &ev) == nil && len(ev) > 0 {
 			evicted = make(map[string]bool, len(ev))
@@ -1150,7 +1151,7 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 			}
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(rsiDir, "ratchet_pool.json")); err == nil {
+	if b, err := os.ReadFile(store.RatchetPoolPath(rsiDir)); err == nil {
 		var pool []item
 		if json.Unmarshal(b, &pool) == nil && len(pool) > 0 {
 			multipliers = make(map[string]float64, len(pool))

@@ -146,11 +146,7 @@ func undecided(c Candidate) bool {
 	if c.Valid {
 		return false
 	}
-	switch c.Verdict {
-	case "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", "CONTROL_ONLY":
-		return true
-	}
-	return false
+	return memory.IsUndecidedVerdict(c.Verdict)
 }
 
 func (lh *longHorizonEngine) Observe(

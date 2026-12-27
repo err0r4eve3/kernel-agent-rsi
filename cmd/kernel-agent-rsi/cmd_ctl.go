@@ -354,7 +354,7 @@ func cmdGC(args []string) error {
 	if resolvedDB == "" && resolvedRoot != "" {
 		resolvedDB = store.CampaignsDBPath(resolvedRoot)
 	}
-	if resolvedRoot == "" && resolvedDB != "" && filepath.Base(resolvedDB) == "campaigns.db" {
+	if resolvedRoot == "" && resolvedDB != "" && filepath.Base(resolvedDB) == store.CampaignsDBFile {
 		resolvedRoot = filepath.Dir(resolvedDB)
 	}
 
@@ -579,7 +579,7 @@ func resolveTopDBInputs(raw string) ([]string, error) {
 	if out := splitCSV(raw); len(out) > 0 {
 		return out, nil
 	}
-	for _, cand := range []string{store.DefaultRoot(), "campaigns.db"} {
+	for _, cand := range []string{store.DefaultRoot(), store.CampaignsDBFile} {
 		if _, err := os.Stat(cand); err == nil {
 			return []string{cand}, nil
 		}

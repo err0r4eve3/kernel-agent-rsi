@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -738,12 +739,16 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 				}
 			}
 		}
+		archTag := firstNonEmpty(ep.Metadata[memory.MetaArch], opts.ArchTag)
+		if canon := verify.CanonicalArchTag(archTag); canon != "" {
+			archTag = canon
+		}
 		trajs = append(trajs, Trajectory{
 			EpisodeID:       ep.ID,
 			CampaignID:      opts.CampaignID,
 			ParentID:        ep.Parent,
 			Family:          ep.Family,
-			ArchTag:         opts.ArchTag,
+			ArchTag:         archTag,
 			OracleVersion:   firstNonEmpty(ep.OracleVersion, opts.OracleVersion),
 			Verdict:         verdict,
 			OriginalVerdict: verdict,

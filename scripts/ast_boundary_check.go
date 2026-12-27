@@ -1350,6 +1350,13 @@ func runAuditChainGates(root string) int {
 				calls := map[string]bool{}
 				ast.Inspect(fd.Body, func(n ast.Node) bool {
 					switch x := n.(type) {
+					case *ast.Ident:
+						switch x.Name {
+						case "RatchetPoolPath", "RatchetPoolFile":
+							lits = append(lits, "ratchet_pool.json")
+						case "RatchetEvictedPath", "RatchetEvictedFile":
+							lits = append(lits, "ratchet_evicted.json")
+						}
 					case *ast.BasicLit:
 						if x.Kind == token.STRING {
 							if s, uerr := strconv.Unquote(x.Value); uerr == nil {
@@ -1388,7 +1395,7 @@ func runAuditChainGates(root string) int {
 
 	for _, pf := range allFns {
 		isRead := pf.calls["ReadFile"] || pf.calls["Open"]
-		isWrit := pf.calls["WriteFile"] || pf.calls["Rename"] || pf.calls["OpenFile"] || pf.calls["replaceFile"]
+		isWrit := pf.calls["WriteFile"] || pf.calls["WriteFileAtomic"] || pf.calls["WriteFileDurable"] || pf.calls["Rename"] || pf.calls["OpenFile"] || pf.calls["replaceFile"]
 		for art := range trackedFiles {
 			mentioned := false
 			for _, l := range pf.lits {
@@ -1814,7 +1821,6 @@ var (
 //   - C17b: Go internal/verify ArchSpec JSON fields and Rust crates/karsi-core/src/profiler.rs ArchSpec fields must match bi-directionally.
 func runGoRustParityCheck(root string) int {
 	ipcPath := filepath.Join(root, "crates", "karsi-core", "src", "ipc.rs")
-	profPath := filepath.Join(root, "crates", "karsi-core", "src", "profiler.rs")
 	verifyDir := filepath.Join(root, "internal", "verify")
 	if !fileExists(ipcPath) || !dirExists(verifyDir) {
 		fmt.Println("PASS [C17 go-rust-ipc-archspec-parity] (skipped: Rust/verify absent)")
@@ -1871,63 +1877,124 @@ func runGoRustParityCheck(root string) int {
 		}
 	}
 
-	// C17b: ArchSpec fields.
-	if fileExists(profPath) {
-		rustFields := map[string]bool{}
-		if raw, err := os.ReadFile(profPath); err == nil {
-			txt := string(raw)
-			if idx := strings.Index(txt, "pub struct ArchSpec {"); idx >= 0 {
-				block := txt[idx:]
-				if end := strings.Index(block, "\n}"); end >= 0 {
-					block = block[:end]
-				}
-				for _, m := range rustArchFldRe.FindAllStringSubmatch(block, -1) {
-					rustFields[m[1]] = true
-				}
+	// C17b: Shared Go <-> Rust IPC struct fields (all matching struct names).
+	goStructs := map[string]map[string]bool{}
+	if entries, err := os.ReadDir(verifyDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
 			}
-		}
-		goFields := map[string]bool{}
-		clientPath := filepath.Join(verifyDir, "client.go")
-		if af, perr := parser.ParseFile(fset, clientPath, nil, 0); perr == nil {
+			af, perr := parser.ParseFile(fset, filepath.Join(verifyDir, ent.Name()), nil, 0)
+			if perr != nil {
+				continue
+			}
 			ast.Inspect(af, func(n ast.Node) bool {
 				ts, ok := n.(*ast.TypeSpec)
-				if !ok || ts.Name == nil || ts.Name.Name != "ArchSpec" {
+				if !ok || ts.Name == nil {
 					return true
 				}
 				st, ok := ts.Type.(*ast.StructType)
 				if !ok || st.Fields == nil {
 					return true
 				}
+				flds := map[string]bool{}
 				for _, fl := range st.Fields.List {
 					if fl.Tag == nil {
 						continue
 					}
 					tagVal, _ := strconv.Unquote(fl.Tag.Value)
 					if jm := jsonTagRe.FindStringSubmatch(tagVal); jm != nil && jm[1] != "-" {
-						goFields[jm[1]] = true
+						flds[jm[1]] = true
 					}
+				}
+				if len(flds) > 0 {
+					goStructs[ts.Name.Name] = flds
 				}
 				return false
 			})
 		}
-		if len(goFields) > 0 && len(rustFields) > 0 {
-			for f := range goFields {
-				if !rustFields[f] {
-					fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field %q missing in Rust crates/karsi-core/src/profiler.rs\n", f)
-					bad++
+	}
+	rsSrcDir := filepath.Join(root, "crates", "karsi-core", "src")
+	rsStructHeaderRe := regexp.MustCompile(`pub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
+	rsSerdeRenameRe := regexp.MustCompile(`#\[serde\([^)]*rename\s*=\s*"([^"]+)"`)
+	rsStructs := map[string]map[string]bool{}
+	if entries, err := os.ReadDir(rsSrcDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".rs") {
+				continue
+			}
+			raw, rerr := os.ReadFile(filepath.Join(rsSrcDir, ent.Name()))
+			if rerr != nil {
+				continue
+			}
+			txt := string(raw)
+			for _, loc := range rsStructHeaderRe.FindAllStringSubmatchIndex(txt, -1) {
+				name := txt[loc[2]:loc[3]]
+				block := txt[loc[1]:]
+				if end := strings.Index(block, "\n}"); end >= 0 {
+					block = block[:end]
+				}
+				flds := map[string]bool{}
+				pendingRename := ""
+				for _, line := range strings.Split(block, "\n") {
+					tr := strings.TrimSpace(line)
+					if rm := rsSerdeRenameRe.FindStringSubmatch(tr); rm != nil {
+						pendingRename = rm[1]
+						continue
+					}
+					if strings.HasPrefix(tr, "#[") || tr == "" || strings.HasPrefix(tr, "//") {
+						continue
+					}
+					if fm := rustArchFldRe.FindStringSubmatch(line); fm != nil {
+						fname := fm[1]
+						if pendingRename != "" {
+							fname = pendingRename
+							pendingRename = ""
+						}
+						flds[fname] = true
+					} else {
+						pendingRename = ""
+					}
+				}
+				if len(flds) > 0 {
+					rsStructs[name] = flds
 				}
 			}
-			for f := range rustFields {
-				if !goFields[f] {
-					fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Rust ArchSpec field %q missing in Go internal/verify/client.go\n", f)
-					bad++
-				}
+		}
+	}
+	// Outer Go-only fields attached after Rust returns the report.
+	goOuterAllow := map[string]map[string]bool{
+		"ProfileAnalysisReport": {
+			"stage_trace": true,
+			"episode_id":  true,
+		},
+	}
+	sharedNames := make([]string, 0)
+	for name := range goStructs {
+		if _, ok := rsStructs[name]; ok {
+			sharedNames = append(sharedNames, name)
+		}
+	}
+	sort.Strings(sharedNames)
+	for _, name := range sharedNames {
+		gf, rf := goStructs[name], rsStructs[name]
+		allow := goOuterAllow[name]
+		for _, f := range keysOfMap(gf) {
+			if !rf[f] && !allow[f] {
+				fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Go %s field %q missing in Rust crates/karsi-core/src/\n", name, f)
+				bad++
+			}
+		}
+		for _, f := range keysOfMap(rf) {
+			if !gf[f] {
+				fmt.Printf("FAIL [C17 go-rust-ipc-archspec-parity] Rust %s field %q missing in Go internal/verify/\n", name, f)
+				bad++
 			}
 		}
 	}
 
 	if bad == 0 {
-		fmt.Printf("PASS [C17 go-rust-ipc-archspec-parity] (%d IPC op(s) aligned)\n", len(goOps))
+		fmt.Printf("PASS [C17 go-rust-ipc-archspec-parity] (%d IPC op(s), %d shared struct(s) aligned)\n", len(goOps), len(sharedNames))
 	}
 	return bad
 }

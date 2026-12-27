@@ -116,11 +116,6 @@ func RecordEnvironmentTelemetry(proto map[string]any, mon Monitor, phase string)
 	recordTelemetryExtras(proto, tel, phase)
 }
 
-// ThrottleActive reports whether an nvidia-smi throttle-reason value indicates real throttling.
-func ThrottleActive(reason string) bool {
-	return probe.ThrottleActive(reason)
-}
-
 func recordTelemetryExtras(proto map[string]any, tel Telemetry, phase string) {
 	if tel.SMClockMHz != nil {
 		proto["sm_clock_mhz_"+phase] = *tel.SMClockMHz
@@ -128,7 +123,7 @@ func recordTelemetryExtras(proto map[string]any, tel Telemetry, phase string) {
 	if tel.TempC != nil {
 		proto["temp_c_"+phase] = *tel.TempC
 	}
-	if ThrottleActive(tel.ThrottleReasons) {
+	if probe.ThrottleActive(tel.ThrottleReasons) {
 		proto["throttle_reasons"] = tel.ThrottleReasons
 	}
 }

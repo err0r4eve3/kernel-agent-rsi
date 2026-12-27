@@ -52,3 +52,16 @@ func TestSpeedupAndReductionAreInverse(t *testing.T) {
 		t.Errorf("an unknown ratio gives %v%%", p)
 	}
 }
+
+func TestIsUndecidedVerdict(t *testing.T) {
+	for _, v := range []string{"CONTROL_ONLY", "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", " noisy "} {
+		if !IsUndecidedVerdict(v) {
+			t.Errorf("IsUndecidedVerdict(%q)=false want true", v)
+		}
+	}
+	for _, v := range []string{"GAIN", "NO_GAIN", "REGRESSION", "INCORRECT", ""} {
+		if IsUndecidedVerdict(v) {
+			t.Errorf("IsUndecidedVerdict(%q)=true want false", v)
+		}
+	}
+}

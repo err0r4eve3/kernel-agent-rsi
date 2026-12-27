@@ -100,7 +100,7 @@ func (r *optimizeRun) materialize(c *candidateEval) attemptResult {
 }
 
 func (r *optimizeRun) sameCode(a, b string) bool {
-	return a == b || (!r.cfg.SkipT0 && CanonicalCodeHash(a) == CanonicalCodeHash(b))
+	return a == b || (!r.cfg.SkipT0 && patch.CanonicalCodeHash(a) == patch.CanonicalCodeHash(b))
 }
 
 func (r *optimizeRun) checkEditRules(c *candidateEval) attemptResult {

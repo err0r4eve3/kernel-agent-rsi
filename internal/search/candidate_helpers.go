@@ -122,11 +122,6 @@ func hasRealDeviceKernel(src string) bool {
 		strings.Contains(code, "@T.prim_func")
 }
 
-// CanonicalCodeHash delegates to L0 patch.CanonicalCodeHash.
-func CanonicalCodeHash(src string) string {
-	return patch.CanonicalCodeHash(src)
-}
-
 func trimMax(s string, maxChars int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if maxChars <= 0 || len(s) <= maxChars {

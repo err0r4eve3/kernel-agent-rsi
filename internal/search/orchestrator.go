@@ -245,10 +245,3 @@ func unusedPath(base, ext string) string {
 		path = fmt.Sprintf("%s.%d%s", base, n, ext)
 	}
 }
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}

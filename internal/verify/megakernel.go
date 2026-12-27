@@ -11,8 +11,9 @@ type TaskNode struct {
 }
 
 type TaskGraphSpec struct {
-	Tasks   []TaskNode `json:"tasks"`
-	Workers int        `json:"workers"`
+	Tasks                []TaskNode `json:"tasks"`
+	Workers              int        `json:"workers"`
+	InterWorkerHandoffUs float64    `json:"inter_worker_handoff_us,omitempty"`
 }
 
 type IdleBlocker struct {

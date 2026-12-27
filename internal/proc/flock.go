@@ -124,7 +124,11 @@ func LockFile(ctx context.Context, path string) (func(), error) {
 	}
 }
 
-// TryLockFile is LockFile without the wait: it fails at once when another process holds the lock.
+// ErrLockHeld is returned by TryLockFile when another process already holds the lock.
+var ErrLockHeld = errors.New("lock already held")
+
+// TryLockFile is LockFile without the wait: it returns an error wrapping ErrLockHeld when another
+// process holds the lock, and returns the raw error when the lock file cannot be opened.
 func TryLockFile(path string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
@@ -132,6 +136,9 @@ func TryLockFile(path string) (func(), error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("%w: %s (%v)", ErrLockHeld, path, err)
+		}
 		return nil, err
 	}
 	return func() {

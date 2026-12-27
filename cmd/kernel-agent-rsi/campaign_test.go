@@ -791,3 +791,29 @@ func TestCampaignExportCLIRequiresConfirmed(t *testing.T) {
 		t.Fatalf("expected exported winner source on disk, err=%v got=%s", err, string(got))
 	}
 }
+
+func TestLauncherSessionLockOpenErrorNotReportedAsHeld(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode 0555")
+	}
+	root := t.TempDir()
+	sessDir := filepath.Join(root, "camp-ro", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sessDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sessDir, 0o755) })
+	l := &agentLauncher{
+		service:  &search.CampaignService{Root: root},
+		campaign: "camp-ro",
+	}
+	err := l.runSingleWorker(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error opening lock in read-only sessions dir")
+	}
+	if strings.Contains(err.Error(), "another launcher already runs") {
+		t.Fatalf("read-only dir misreported as held lock: %v", err)
+	}
+}

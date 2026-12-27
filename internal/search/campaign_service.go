@@ -2787,8 +2787,14 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	}
 	switch {
 	case out.Champion != nil:
-		out.Conclusion = fmt.Sprintf("%s takes %.2f%% less time than the baseline (%.2fx) in a fresh re-test; the search measured %.2f%%.",
-			out.Champion.Champion, out.Champion.GainPct, 1/max(1e-9, 1-out.Champion.GainPct/100), out.Champion.InLoopPct)
+		ratio, ok := memory.SpeedupFromReductionPct(out.Champion.GainPct)
+		if ok {
+			out.Conclusion = fmt.Sprintf("%s takes %.2f%% less time than the baseline (%.2fx) in a fresh re-test; the search measured %.2f%%.",
+				out.Champion.Champion, out.Champion.GainPct, ratio, out.Champion.InLoopPct)
+		} else {
+			out.Conclusion = fmt.Sprintf("%s takes %.2f%% less time than the baseline in a fresh re-test; the search measured %.2f%%.",
+				out.Champion.Champion, out.Champion.GainPct, out.Champion.InLoopPct)
+		}
 	case c.State == "active":
 		out.Conclusion = "Not re-tested yet."
 	case c.CloseReason != nil && strings.HasPrefix(*c.CloseReason, "abandoned"):

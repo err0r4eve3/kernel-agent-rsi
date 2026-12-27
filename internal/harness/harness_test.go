@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -74,5 +76,23 @@ func TestAssignAnonIDsDeterministic(t *testing.T) {
 		if m2[k] != v {
 			t.Fatalf("expected deterministic anon mapping, got %v vs %v", m1, m2)
 		}
+	}
+}
+
+func TestVerifyShadowSessionStartedRejectsMissingAgent(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sessions.jsonl")
+	raw := "{\"session\":1,\"agent\":\"missing\",\"status\":\"failed\",\"exit_code\":-1,\"error\":\"exec: \\\"karsi-no-such-agent\\\": executable file not found in $PATH\",\"submissions\":0}\n"
+	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyShadowSessionStarted(p, 1, nil, ""); err == nil {
+		t.Fatal("expected error when every session failed to start")
+	}
+	okRaw := "{\"session\":1,\"agent\":\"real\",\"status\":\"completed\",\"exit_code\":0,\"submissions\":1}\n"
+	if err := os.WriteFile(p, []byte(okRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyShadowSessionStarted(p, 0, nil, ""); err != nil {
+		t.Fatalf("unexpected error for started session: %v", err)
 	}
 }

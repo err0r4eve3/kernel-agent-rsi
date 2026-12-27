@@ -24,6 +24,17 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	if err := EnsureSchema(ctx, db); err != nil {
 		return nil, err
 	}
+	return listTrajectoriesNoDDL(ctx, db, campaignID)
+}
+
+func listTrajectoriesNoDDL(ctx context.Context, db *store.DB, campaignID string) ([]Trajectory, error) {
+	var hasTable int
+	if err := db.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'datarsi_trajectories'`).Scan(&hasTable); err != nil {
+		return nil, err
+	}
+	if hasTable == 0 {
+		return nil, nil
+	}
 	evidenceCols := "evidence_json, raw_json"
 	var have int
 	if err := db.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('datarsi_trajectories') WHERE name = 'raw_json'`).Scan(&have); err != nil {

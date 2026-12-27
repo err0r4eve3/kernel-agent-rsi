@@ -677,3 +677,51 @@ func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T
 		t.Fatalf("campaign must remain active with no champion on closing seal error, got %+v err=%v", c, err)
 	}
 }
+
+func TestClosedCampaignReportRequiresPositiveCloseGate(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-noreview", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c-noreview", ConfigJSON: "{}", BaselineSHA256: "b0", StartedAt: "2026-12-27T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "c-noreview-conf", CampaignID: "c-noreview", DedupKey: "conf", Purpose: store.PurposeConfirm,
+		SourceSHA256: "s1", SourceExt: ".c", CasesJSON: "[]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.ClaimNextSubmission(ctx, "c-noreview", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: mustJSON(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 25, SourceSHA: "s1"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	champ, reason := "win", "finished"
+	if err := db.UpdateCampaignProgress(ctx, "c-noreview", &champ, 0, "closed", &reason, "2026-12-27T00:01:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c-noreview", Dir: filepath.Join(root, "c-noreview"), DB: db}}
+	o.contract, _ = db.GetCampaignContract(ctx, "c-noreview")
+	c, _ := db.GetCampaign(ctx, "c-noreview")
+	rep, err := o.report(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Champion == nil || rep.Champion.Verdict != "NOT_SUPPORTED" {
+		t.Fatalf("closed campaign without close-gate review must report NOT_SUPPORTED, got %+v", rep.Champion)
+	}
+	if rep.Budget.WallSecondsUsed != 60 {
+		t.Fatalf("expected frozen closed wall_seconds_used=60, got %d", rep.Budget.WallSecondsUsed)
+	}
+}

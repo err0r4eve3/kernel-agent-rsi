@@ -273,32 +273,43 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	closeOK := !(c.State == "closed" && len(subs) == 0 && closeReason == "finished")
 	addCheck("close_reason_integrity", closeOK, fmt.Sprintf("state=%s submissions=%d close_reason=%q", c.State, len(subs), closeReason))
 
-	// 8. Reviews closure on closed campaigns.
+	// 8. Reviews closure on closed campaigns (aligned with rawReport's latest confirm).
 	reviews, rverr := db.ListReviews(ctx, campaignID)
-	hasStopRev, hasPassedClaimRev := false, false
+	hasStopRev := false
+	passedClaimTargets := make(map[string]bool)
 	for _, rv := range reviews {
 		if rv.Kind == "stop" {
 			hasStopRev = true
 		}
-		if rv.Kind == "claim" && rv.Passed {
-			hasPassedClaimRev = true
+		if rv.Kind == "claim" && rv.Passed && rv.TargetID != "" {
+			passedClaimTargets[rv.TargetID] = true
 		}
 	}
-	hasConfirmedChamp := false
+	latestConfirmChamp := ""
 	for _, sub := range subs {
 		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
 			var conf ConfirmOutcome
-			if json.Unmarshal([]byte(sub.ResultJSON), &conf) == nil && conf.Verdict == "CONFIRMED" && conf.Champion != "" {
-				hasConfirmedChamp = true
+			if json.Unmarshal([]byte(sub.ResultJSON), &conf) == nil {
+				latestConfirmChamp = ""
+				if conf.Verdict == "CONFIRMED" && conf.Champion != "" {
+					latestConfirmChamp = conf.Champion
+				}
 			}
 		}
 	}
-	revOK := c.State != "closed" || (hasStopRev && (!hasConfirmedChamp || hasPassedClaimRev))
+	storedChamp := ""
+	if c.ChampionNodeID != nil {
+		storedChamp = strings.TrimSpace(*c.ChampionNodeID)
+	}
+	hasConfirmedChamp := latestConfirmChamp != ""
+	hasPassedClaimRev := (storedChamp != "" && passedClaimTargets[storedChamp]) ||
+		(storedChamp == "" && latestConfirmChamp != "" && passedClaimTargets[latestConfirmChamp])
+	revOK := c.State != "closed" || (hasStopRev && (!hasConfirmedChamp || hasPassedClaimRev) && (storedChamp == "" || passedClaimTargets[storedChamp]))
 	if rverr != nil {
 		addReadFailure("reviews_closure", rverr)
 	} else {
-		addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v",
-			len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev))
+		addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v stored_champion=%q",
+			len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev, storedChamp))
 	}
 
 	// 9. DataRSI trajectory 1:1 closure & multi-step TurnIndex monotonicity on closed campaigns.

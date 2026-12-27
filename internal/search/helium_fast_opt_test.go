@@ -126,6 +126,12 @@ func TestExportVerifiesChampionSHA256(t *testing.T) {
 	}
 	champ := "c1-s0001"
 	reason := "finished"
+	if _, err := db.InsertReview(ctx, store.Review{
+		CampaignID: "c1", Kind: "claim", TargetID: champ,
+		Reviewer: store.ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.UpdateCampaignProgress(ctx, "c1", &champ, 0, "closed", &reason); err != nil {
 		t.Fatal(err)
 	}

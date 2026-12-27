@@ -247,8 +247,8 @@ func replayOne(vc *verify.Client, r ScreenRecord, pol ReplayPolicy) (ReplayOutco
 		looks = []int{longest}
 	}
 	slices.Sort(looks)
-	reveal := func(ids []int, pairs int) error {
-		grew := false
+	reveal := func(ids []int, pairs int) (int, error) {
+		grew := 0
 		for i := range have {
 			if !slices.Contains(ids, cases[i]) {
 				continue
@@ -257,15 +257,16 @@ func replayOne(vc *verify.Client, r ScreenRecord, pol ReplayPolicy) (ReplayOutco
 				out.OutOfData = true
 			}
 			if n := min(pairs, avail[i]); n > have[i] {
-				have[i], grew = n, true
+				have[i] = n
+				grew++
 			}
 		}
-		if !grew && pairs != looks[0] {
-			return errNoMoreSamples
+		if grew == 0 && pairs != looks[0] {
+			return 0, errNoMoreSamples
 		}
-		return nil
+		return grew, nil
 	}
-	if err := reveal(cases, looks[0]); err != nil {
+	if _, err := reveal(cases, looks[0]); err != nil {
 		return out, err
 	}
 	base := verify.VerdictOptions{SigmaMult: pol.SigmaMult, FloorPct: pol.FloorPct, MinPairs: 3, ExpectedFlushBytes: r.Options.ExpectedFlushBytes, AllowIdenticalCases: r.Options.AllowIdenticalCases}
@@ -297,21 +298,30 @@ func replayOne(vc *verify.Client, r ScreenRecord, pol ReplayPolicy) (ReplayOutco
 				last = evaluateGuardrail(rows, verdicts, r.CaseWeights, r.ObjectiveMode, pol.GuardrailPct, opts, len(looks))
 			}
 			return last, err
-		}, reveal)
+		}, func(ids []int, pairs int) error {
+			_, err := reveal(ids, pairs)
+			return err
+		})
 		if err != nil && !errors.Is(err, errNoMoreSamples) {
 			return out, err
 		}
 		out.Passed, out.Reason = last.Passed, last.Reason
 		return withPairs(out, have), nil
 	}
+	cumFWER := base.FWERComparisons
 	for i, look := range looks {
-		if i > 0 && errors.Is(reveal(cases, look), errNoMoreSamples) {
-			break
+		if i > 0 {
+			grew, rerr := reveal(cases, look)
+			if errors.Is(rerr, errNoMoreSamples) {
+				break
+			}
+			if rerr != nil {
+				return out, rerr
+			}
+			cumFWER = TopUpFWERComparisons(cumFWER, grew)
 		}
 		opts := base
-		if i > 0 { // the live strict rule doubles the comparisons for its one top-up
-			opts.FWERComparisons = max(1, opts.FWERComparisons) * 2
-		}
+		opts.FWERComparisons = cumFWER
 		_, verdicts, err := judge(opts)
 		if err != nil {
 			return out, err

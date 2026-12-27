@@ -245,17 +245,17 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 
 		bdir := s.blobsDir(ep.ID)
 		var meanRed *float64
-		if raw, rerr := os.ReadFile(filepath.Join(bdir, "paired.json")); rerr == nil {
+		if raw, rerr := os.ReadFile(filepath.Join(bdir, BlobPairedJSON)); rerr == nil {
 			meanRed = MeanReductionFromPaired(raw)
 		}
 
 		ctrlSrc := ""
 		candSrc := ""
 		if opts.IncludeSources {
-			if b, rerr := os.ReadFile(filepath.Join(bdir, "control.src")); rerr == nil {
+			if b, rerr := os.ReadFile(filepath.Join(bdir, BlobControlSrc)); rerr == nil {
 				ctrlSrc = string(b)
 			}
-			if b, rerr := os.ReadFile(filepath.Join(bdir, "candidate.src")); rerr == nil {
+			if b, rerr := os.ReadFile(filepath.Join(bdir, BlobCandidateSrc)); rerr == nil {
 				candSrc = string(b)
 			}
 		}
@@ -307,7 +307,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		}
 		diagRaw := strings.TrimSpace(ep.Metadata[MetaResourceDiff])
 		if diagRaw == "" {
-			if pb, rerr := os.ReadFile(filepath.Join(bdir, "profile.raw")); rerr == nil {
+			if pb, rerr := os.ReadFile(filepath.Join(bdir, BlobProfileRaw)); rerr == nil {
 				diagRaw = strings.TrimSpace(string(pb))
 			}
 		}

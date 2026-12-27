@@ -274,7 +274,9 @@ func saveTeamInboxLocked(campaignDir string, st teamInboxState) {
 	if err != nil {
 		return
 	}
-	_ = proc.WriteFileAtomic(filepath.Join(campaignDir, teamInboxFilename), b, 0o644)
+	if werr := proc.WriteFileAtomic(filepath.Join(campaignDir, teamInboxFilename), b, 0o644); werr != nil {
+		fmt.Fprintf(os.Stderr, "warning: save team inbox %s: %v\n", campaignDir, werr)
+	}
 }
 
 // recordAndCollectTeamDelta implements SoL-Pi Swarm's tool-return piggyback inbox across

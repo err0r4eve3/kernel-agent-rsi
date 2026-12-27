@@ -27,6 +27,14 @@ const (
 	DefaultL0Bytes  = 25 * 1024
 	DefaultRecallK  = 5
 	maxExcerptChars = 240
+
+	// Canonical immutable episode blob filenames stored under blobs/<episode_id>/.
+	BlobControlSrc   = "control.src"
+	BlobCandidateSrc = "candidate.src"
+	BlobChangeDiff   = "change.diff"
+	BlobTraceLog     = "trace.log"
+	BlobPairedJSON   = "paired.json"
+	BlobProfileRaw   = "profile.raw"
 )
 
 // Episode is an immutable, append-only L2 record storing raw experimental truth.
@@ -364,7 +372,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 				return Episode{}, err
 			}
 			redactedTotal += rc
-			if err := writeBlob("control.src", []byte(red)); err != nil {
+			if err := writeBlob(BlobControlSrc, []byte(red)); err != nil {
 				return Episode{}, err
 			}
 		}
@@ -374,17 +382,17 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 				return Episode{}, err
 			}
 			redactedTotal += rc
-			if err := writeBlob("candidate.src", []byte(red)); err != nil {
+			if err := writeBlob(BlobCandidateSrc, []byte(red)); err != nil {
 				return Episode{}, err
 			}
 		}
 		if diffRedacted != "" {
-			if err := writeBlob("change.diff", []byte(diffRedacted)); err != nil {
+			if err := writeBlob(BlobChangeDiff, []byte(diffRedacted)); err != nil {
 				return Episode{}, err
 			}
 		}
 		if traceRedacted != "" {
-			if err := writeBlob("trace.log", []byte(traceRedacted)); err != nil {
+			if err := writeBlob(BlobTraceLog, []byte(traceRedacted)); err != nil {
 				return Episode{}, err
 			}
 		}
@@ -394,7 +402,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 				return Episode{}, err
 			}
 			redactedTotal += rc
-			if err := writeBlob("paired.json", []byte(red)); err != nil {
+			if err := writeBlob(BlobPairedJSON, []byte(red)); err != nil {
 				return Episode{}, err
 			}
 		}
@@ -404,7 +412,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 				return Episode{}, err
 			}
 			redactedTotal += rc
-			if err := writeBlob("profile.raw", []byte(red)); err != nil {
+			if err := writeBlob(BlobProfileRaw, []byte(red)); err != nil {
 				return Episode{}, err
 			}
 		}
@@ -636,7 +644,7 @@ func (s *Store) VerifyEpisodes() (VerifyReport, error) {
 // DiffEpisodes returns a unified diff between two archived episodes' candidate snapshots (or content).
 func (s *Store) DiffEpisodes(idA, idB string) (string, error) {
 	readSnap := func(id string) (string, error) {
-		candPath := filepath.Join(s.blobsDir(id), "candidate.src")
+		candPath := filepath.Join(s.blobsDir(id), BlobCandidateSrc)
 		if b, err := os.ReadFile(candPath); err == nil {
 			return string(b), nil
 		}

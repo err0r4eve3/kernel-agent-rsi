@@ -29,6 +29,7 @@ type BaselineEntry struct {
 	MedianUs        float64 `json:"median_us"`
 	NativeSignature *string `json:"native_signature,omitempty"`
 	CompileLog      string  `json:"compile_log,omitempty"`
+	HotPathAllocs   *int    `json:"hot_path_allocs,omitempty"`
 	Correct         bool    `json:"correct"`
 	Timestamp       string  `json:"timestamp"`
 }

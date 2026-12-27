@@ -1,11 +1,13 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,7 +17,10 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-const minWarmStartPriorGainPct = 5.0
+const (
+	minWarmStartPriorGainPct  = 5.0
+	minWarmStartGPUBudgetSecs = 120
+)
 
 type warmStartCandidate struct {
 	campaignID string
@@ -27,10 +32,10 @@ type warmStartCandidate struct {
 
 // tryWarmStartVerifiedChampion looks up prior CLOSED campaigns in the same ledger DB
 // whose baseline matches curBaseline (canonical code hash + extension), whose hardware
-// architecture matches curArch (verify.SameArch), and whose closing close-gate review
-// CONFIRMED a champion with >=5% gain. It re-measures only the top candidate locally
-// through the official ledger submission pipeline (keeping root untouched and respecting
-// A10 single-promotion boundaries).
+// architecture matches curArch (verify.SameArch), whose workload cases/objective/timing_mode
+// match, and whose closing close-gate review CONFIRMED its current champion with >=5% gain.
+// It re-measures only the top candidate locally through the official ledger submission pipeline
+// (keeping root untouched and respecting A10 single-promotion boundaries).
 func (s *CampaignService) canRunAsyncWorker() bool {
 	if s == nil || len(s.WorkerCmd) == 0 {
 		return false
@@ -48,12 +53,18 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 	if o == nil || o.DB == nil || !s.canRunAsyncWorker() {
 		return
 	}
+	if store.IsDisabledPath(o.spec.Optimize.MemoryRoot) {
+		return
+	}
 	// Require sufficient budget headroom before spending a warm-start re-measurement.
 	b, berr := o.budget(ctx)
 	if berr != nil || b.Exhausted {
 		return
 	}
 	if b.MaxSubmissions != nil && *b.MaxSubmissions < 3 {
+		return
+	}
+	if b.MaxGPUSeconds != nil && (*b.MaxGPUSeconds-b.GPUSecondsUsed) < minWarmStartGPUBudgetSecs {
 		return
 	}
 	curBaseBytes, rerr := os.ReadFile(curBaselinePath)
@@ -66,7 +77,7 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 		return
 	}
 
-	best := findBestPriorConfirmedChampion(ctx, o.DB, o.ID, curArch, curExt, curBaseCanon)
+	best := findBestPriorConfirmedChampion(ctx, o.DB, o.ID, curArch, curExt, curBaseCanon, o.spec.Optimize)
 	if best == nil {
 		return
 	}
@@ -102,6 +113,15 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 	}
 }
 
+func sortedUniqueCases(cases []int) []int {
+	if len(cases) == 0 {
+		return nil
+	}
+	out := slices.Clone(cases)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func findBestPriorConfirmedChampion(
 	ctx context.Context,
 	db *store.DB,
@@ -109,7 +129,15 @@ func findBestPriorConfirmedChampion(
 	curArch string,
 	curExt string,
 	curBaseCanon string,
+	curOpt OptimizeConfig,
 ) *warmStartCandidate {
+	if !isValidCampaignArchTag(curArch) {
+		return nil
+	}
+	curCases := sortedUniqueCases(curOpt.Cases)
+	curObj := objectiveName(cmp.Or(strings.TrimSpace(curOpt.ObjectiveMode), "geomean"))
+	curTiming := cmp.Or(strings.TrimSpace(curOpt.TimingMode), "cold")
+
 	ids, err := db.ListCampaignIDs(ctx)
 	if err != nil {
 		return nil
@@ -120,24 +148,30 @@ func findBestPriorConfirmedChampion(
 			continue
 		}
 		camp, gerr := db.GetCampaign(ctx, campID)
-		if gerr != nil || camp.State != "closed" {
+		if gerr != nil || camp.State != "closed" || camp.ChampionNodeID == nil || strings.TrimSpace(*camp.ChampionNodeID) == "" {
 			continue
 		}
-		// Require an explicit positive closing gate review before trusting a prior campaign.
-		gate, gerr := db.LatestCloseGateClaim(ctx, camp.ID, "")
-		if gerr != nil || gate == nil || !gate.Passed {
-			continue
-		}
+		champID := strings.TrimSpace(*camp.ChampionNodeID)
 		contract, cerr := db.GetCampaignContract(ctx, camp.ID)
 		if cerr != nil {
 			continue
 		}
-		var priorSpec CampaignSpec
+		priorSpec := CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}
 		if json.Unmarshal([]byte(contract.ConfigJSON), &priorSpec) != nil {
 			continue
 		}
 		priorArch := campaignArchName(priorSpec.Optimize)
-		if curArch != "" && priorArch != "" && !verify.SameArch(curArch, priorArch) {
+		if !isValidCampaignArchTag(priorArch) || !verify.SameArch(curArch, priorArch) {
+			continue
+		}
+		if !slices.Equal(curCases, sortedUniqueCases(priorSpec.Optimize.Cases)) {
+			continue
+		}
+		priorObj := objectiveName(cmp.Or(strings.TrimSpace(priorSpec.Optimize.ObjectiveMode), "geomean"))
+		if priorObj != curObj {
+			continue
+		}
+		if cmp.Or(strings.TrimSpace(priorSpec.Optimize.TimingMode), "cold") != curTiming {
 			continue
 		}
 		priorExt := strings.ToLower(filepath.Ext(priorSpec.Optimize.ControlPath))
@@ -155,38 +189,46 @@ func findBestPriorConfirmedChampion(
 		if serr != nil {
 			continue
 		}
+		// Inspect ONLY the latest confirm submission so superseded confirms never warm-start.
+		var latestConfirm *ConfirmOutcome
 		for i := len(done) - 1; i >= 0; i-- {
 			if done[i].Purpose != store.PurposeConfirm {
 				continue
 			}
 			var conf ConfirmOutcome
-			if json.Unmarshal([]byte(done[i].ResultJSON), &conf) != nil {
-				continue
-			}
-			if conf.Verdict != "CONFIRMED" || conf.SourceSHA == "" || conf.GainPct < minWarmStartPriorGainPct {
-				continue
-			}
-			champSrc, cok, cerr := db.GetCampaignSource(ctx, camp.ID, conf.SourceSHA)
-			if cerr != nil || !cok || champSrc.Content == "" {
-				continue
-			}
-			if patch.CanonicalCodeHash(champSrc.Content) == curBaseCanon {
-				continue
-			}
-			ext := champSrc.Ext
-			if ext == "" {
-				ext = curExt
-			}
-			if best == nil || conf.GainPct > best.gainPct {
-				best = &warmStartCandidate{
-					campaignID: camp.ID,
-					sourceSHA:  conf.SourceSHA,
-					ext:        ext,
-					gainPct:    conf.GainPct,
-					content:    champSrc.Content,
-				}
+			if json.Unmarshal([]byte(done[i].ResultJSON), &conf) == nil {
+				latestConfirm = &conf
 			}
 			break
+		}
+		if latestConfirm == nil || latestConfirm.Verdict != "CONFIRMED" || latestConfirm.Champion != champID ||
+			latestConfirm.SourceSHA == "" || latestConfirm.GainPct < minWarmStartPriorGainPct {
+			continue
+		}
+		// Require an explicit positive closing gate review matching the latest confirmed champion.
+		gate, gerr := db.LatestCloseGateClaim(ctx, camp.ID, latestConfirm.Champion)
+		if gerr != nil || gate == nil || !gate.Passed || gate.Verdict != "CONFIRMED" {
+			continue
+		}
+		champSrc, cok, cerr := db.GetCampaignSource(ctx, camp.ID, latestConfirm.SourceSHA)
+		if cerr != nil || !cok || champSrc.Content == "" {
+			continue
+		}
+		if patch.CanonicalCodeHash(champSrc.Content) == curBaseCanon {
+			continue
+		}
+		ext := champSrc.Ext
+		if ext == "" {
+			ext = curExt
+		}
+		if best == nil || latestConfirm.GainPct > best.gainPct {
+			best = &warmStartCandidate{
+				campaignID: camp.ID,
+				sourceSHA:  latestConfirm.SourceSHA,
+				ext:        ext,
+				gainPct:    latestConfirm.GainPct,
+				content:    champSrc.Content,
+			}
 		}
 	}
 	return best

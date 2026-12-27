@@ -91,6 +91,9 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 	if router.CaseToVariantID[1] != "sub-small" || router.CaseToVariantID[4] != "sub-large" {
 		t.Fatalf("unexpected routing table: %+v", router.CaseToVariantID)
 	}
+	if router.ExpectedGeomean <= 0 || router.BestSingleID == "" || router.BestSingleGeo <= 0 || router.GainOverSingle <= 0 {
+		t.Fatalf("native router must populate ExpectedGeomean/BestSingle*/GainOverSingle, got %+v", router)
+	}
 	if !strings.Contains(router.Source, "if ((long long)(n) <= 196608LL)") {
 		t.Fatalf("expected monotonic midpoint threshold 196608LL in synthesized C source:\n%s", router.Source)
 	}

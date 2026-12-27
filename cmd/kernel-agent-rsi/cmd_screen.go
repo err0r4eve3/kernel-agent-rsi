@@ -96,8 +96,19 @@ func cmdScreen(args []string) error {
 	}
 	defer c.Close()
 	var st *memory.Store
-	if *memRoot != "" && !store.IsDisabledPath(*memRoot) {
-		st, err = memory.Open(*memRoot, c)
+	effMemRoot := strings.TrimSpace(*memRoot)
+	if effMemRoot == "" {
+		effMemRoot = strings.TrimSpace(optCfg.MemoryRoot)
+	}
+	if effMemRoot == "" {
+		if cctx, hasCamp, cerr := resolveCLIActiveCampaign(); cerr != nil {
+			return cerr
+		} else if hasCamp {
+			effMemRoot = strings.TrimSpace(cctx.scope.MemoryRoot)
+		}
+	}
+	if effMemRoot != "" && !store.IsDisabledPath(effMemRoot) {
+		st, err = memory.Open(effMemRoot, c)
 		if err != nil {
 			return err
 		}

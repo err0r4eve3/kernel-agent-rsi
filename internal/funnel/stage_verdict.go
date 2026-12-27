@@ -174,6 +174,18 @@ func (s *screenRun) topUpT2(opts verify.VerdictOptions, vres verify.VerdictRespo
 	return s.topUpT2Cases(opts, vres, agg, subsetCases, targetProcs)
 }
 
+// TopUpFWERComparisons returns the Bonferroni comparison count after re-measuring
+// toppedUpCases uncertain cases on an additional look.
+func TopUpFWERComparisons(baseFWER, toppedUpCases int) int {
+	if toppedUpCases <= 0 {
+		return baseFWER
+	}
+	if baseFWER <= 0 {
+		return max(2, 1+toppedUpCases)
+	}
+	return baseFWER + toppedUpCases
+}
+
 func (s *screenRun) topUpT2Cases(opts verify.VerdictOptions, vres verify.VerdictResponse, agg Aggregate, subsetCases []int, targetProcs int) (verify.VerdictResponse, Aggregate, error) {
 	rep := &s.rep
 	effectiveProcs := s.effectiveProcs
@@ -188,16 +200,13 @@ func (s *screenRun) topUpT2Cases(opts verify.VerdictOptions, vres verify.Verdict
 	if err := s.timeExtraSubset(extraSched, subsetCases); err != nil {
 		return vres, agg, err
 	}
+	s.effectiveProcs = targetProcs
 	s.schedule = append(s.schedule, extraSched...)
 	s.buildRows()
 	rep.T2Rows = s.rows
 	// Account only for the additional second-look comparisons actually re-measured.
 	topUpOpts := opts
-	if topUpOpts.FWERComparisons <= 0 {
-		topUpOpts.FWERComparisons = max(2, 1+len(subsetCases))
-	} else {
-		topUpOpts.FWERComparisons += len(subsetCases)
-	}
+	topUpOpts.FWERComparisons = TopUpFWERComparisons(topUpOpts.FWERComparisons, len(subsetCases))
 	s.usedOpts = topUpOpts
 	vres, err := s.cfg.Verifier.Verdict(s.rows, topUpOpts)
 	if err != nil {

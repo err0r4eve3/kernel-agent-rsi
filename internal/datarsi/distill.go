@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -75,6 +77,7 @@ type DistillConfig struct {
 	AdoptedBulletIDs []string
 	OutDir           string
 	DryRun           bool
+	ReadOnly         bool
 	MaxTrajectories  int
 	MaxActiveBullets int
 	MinHarmfulPrune  int
@@ -185,8 +188,10 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 // DistillCampaign runs offline Extract -> Distill -> 4-Track Gate -> Incremental Card Write.
 // When caller == nil, runs in deterministic zero-LLM mode.
 func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, caller DistillCaller) (DistillReport, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return DistillReport{}, err
+	if !cfg.ReadOnly {
+		if err := EnsureSchema(ctx, db); err != nil {
+			return DistillReport{}, err
+		}
 	}
 	if cfg.CampaignID == "" {
 		cfg.CampaignID = "default"
@@ -206,15 +211,25 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 			return rep, err
 		}
-		rep.LineageReconcil = reconcileExistingDir(cfg.OutDir, rsi.RuntimeEnv{
+		reconciled, rerr := reconcileExistingDir(cfg.OutDir, rsi.RuntimeEnv{
 			GPUArch:    cfg.Hardware.Arch,
 			Compiler:   cfg.Hardware.Compiler,
 			SDKVersion: cfg.Hardware.SDKVersion,
 		})
+		if rerr != nil {
+			return rep, rerr
+		}
+		rep.LineageReconcil = reconciled
 	}
 
 	seenDedup := loadExistingDedupHashes(cfg.OutDir)
-	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
+	var trajs []Trajectory
+	var err error
+	if cfg.ReadOnly {
+		trajs, err = listTrajectoriesNoDDL(ctx, db, cfg.CampaignID)
+	} else {
+		trajs, err = ListTrajectories(ctx, db, cfg.CampaignID)
+	}
 	if err != nil {
 		return rep, err
 	}
@@ -269,8 +284,10 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 				tagDeltas = append(tagDeltas, store.PlaybookDelta{Action: "bump_harmful", ID: bt.ID})
 			}
 		}
-		if len(tagDeltas) > 0 && !cfg.DryRun {
-			_ = db.ApplyPlaybookDeltas(ctx, tagDeltas)
+		if len(tagDeltas) > 0 && !cfg.DryRun && !cfg.ReadOnly {
+			if derr := db.ApplyPlaybookDeltas(ctx, tagDeltas); derr != nil {
+				return rep, fmt.Errorf("apply playbook bullet tags for %s: %w", t.EpisodeID, derr)
+			}
 			rep.BulletsTagged += len(tagDeltas)
 		}
 
@@ -332,8 +349,10 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		}
 	}
 
-	if !cfg.DryRun && rep.BulletsTagged > 0 {
-		_, _ = db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune)
+	if !cfg.DryRun && !cfg.ReadOnly && rep.BulletsTagged > 0 {
+		if _, perr := db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune); perr != nil {
+			return rep, fmt.Errorf("prune playbook for %s: %w", cfg.Scope, perr)
+		}
 	}
 	return rep, nil
 }
@@ -489,10 +508,10 @@ func loadExistingDedupHashes(dir string) map[string]bool {
 	return out
 }
 
-func reconcileExistingDir(dir string, env rsi.RuntimeEnv) int {
+func reconcileExistingDir(dir string, env rsi.RuntimeEnv) (int, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	changed := 0
 	for _, e := range ents {
@@ -530,13 +549,17 @@ func reconcileExistingDir(dir string, env rsi.RuntimeEnv) int {
 		newStatus := rsi.ReconcileToolchainLineage(cc, env)
 		if newStatus != cc.Status {
 			doc["status"] = newStatus
-			if b, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
-				_ = os.WriteFile(p, append(b, '\n'), 0o644)
-				changed++
+			b, merr := json.MarshalIndent(doc, "", "  ")
+			if merr != nil {
+				return changed, merr
 			}
+			if werr := proc.WriteFileAtomic(p, append(b, '\n'), 0o644); werr != nil {
+				return changed, werr
+			}
+			changed++
 		}
 	}
-	return changed
+	return changed, nil
 }
 
 func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket) (string, error) {
@@ -607,7 +630,7 @@ func clipChars(s string, max int) string {
 }
 
 func round4(v float64) float64 {
-	return float64(int64(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func nonEmptySlice(s string) []string {

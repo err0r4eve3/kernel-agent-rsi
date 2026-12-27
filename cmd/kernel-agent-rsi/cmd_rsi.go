@@ -375,6 +375,7 @@ func cmdRSIIngest(ctx context.Context, o *rsiOptions) error {
 	curRep, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{
 		CampaignID:       o.campaignID,
 		Scope:            o.campaignID,
+		ArchTag:          o.arch,
 		MinClusterRepeat: 2,
 		MaxActiveBullets: 24,
 	})

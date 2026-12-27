@@ -69,6 +69,9 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	if cfg.Parent.SHA256 != "" {
 		meta[memory.MetaParentSHA256] = cfg.Parent.SHA256
 	}
+	if cfg.Parent.EpisodeID == "" && cfg.Parent.SHA256 != "" {
+		meta[memory.MetaBaselineSHA256] = cfg.Parent.SHA256
+	}
 	if cfg.Parent.EpisodeID != "" {
 		meta[memory.ParentEpisodeKey] = cfg.Parent.EpisodeID
 	}

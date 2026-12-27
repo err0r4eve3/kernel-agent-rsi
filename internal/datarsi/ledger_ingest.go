@@ -405,6 +405,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 				RooflineRho:  res.RooflineRho,
 				SpreadPct:    spreadOfScreen(campaignDir, s.ID),
 				ResourceDrop: res.needsMoreThan(results[s.ParentID]),
+				EvidenceRefs: append([]string(nil), s.EvidenceRefs...),
 			},
 		})
 	}

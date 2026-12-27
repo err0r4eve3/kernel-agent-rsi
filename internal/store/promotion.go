@@ -214,7 +214,7 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 // ownLegacyBullet selects the bullets from before provenance was recorded that campaign ?1 wrote. A win was
 // written to the scope of its campaign and copied to the global scope. The last_* columns do not tell the
 // writer, since every campaign that cites a bullet overwrites them.
-const ownLegacyBullet = `content_hash IN (SELECT content_hash FROM playbook_bullets WHERE scope = ?1 AND section = 'win')`
+const ownLegacyBullet = `content_hash IN (SELECT content_hash FROM playbook_bullets WHERE scope = ?1 AND section IN ('win', 'verified-evidence'))`
 
 // StaleGain is evidence that no longer supports a gain. The slices find a pair from before provenance was recorded.
 type StaleGain struct {
@@ -259,7 +259,7 @@ func (d *DB) RevokeGains(ctx context.Context, campaignID string, stale []StaleGa
 			}
 			if _, err := conn.ExecContext(ctx, `
 				UPDATE playbook_bullets SET active = 0
-				WHERE last_campaign_id = ?1 AND last_submission_id IN (?2, ?3) AND last_submission_id <> '' AND section = 'win'
+				WHERE last_campaign_id = ?1 AND last_submission_id IN (?2, ?3) AND last_submission_id <> '' AND section IN ('win', 'verified-evidence')
 				  AND `+ownLegacyBullet+`
 				  AND NOT EXISTS (SELECT 1 FROM experience_provenance WHERE kind = 'bullet' AND item_id = playbook_bullets.id AND revoked_at = '')`,
 				campaignID, g.EvidenceID, g.SubmissionID); err != nil {
@@ -335,7 +335,7 @@ func revokeRejectedCampaign(ctx context.Context, conn *sql.Conn, campaignID stri
 		`UPDATE slow_fast_pairs SET active = 0 WHERE campaign_id = ?1`,
 		`DELETE FROM experience_edges WHERE campaign_id = ?1 AND outcome = 'gain'`,
 		`UPDATE playbook_bullets SET active = 0
-			WHERE (section = 'win' AND ` + ownLegacyBullet + ` OR content LIKE 'Verified gain [%' AND instr(content, '(' || ?1 || '-s') > 0)
+			WHERE (section IN ('win', 'verified-evidence') AND ` + ownLegacyBullet + ` OR content LIKE 'Verified gain [%' AND instr(content, '(' || ?1 || '-s') > 0)
 			AND NOT EXISTS (SELECT 1 FROM experience_provenance WHERE kind = 'bullet' AND item_id = playbook_bullets.id AND revoked_at = '')`,
 	} {
 		if _, err := conn.ExecContext(ctx, q, campaignID); err != nil {

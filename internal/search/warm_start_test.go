@@ -36,8 +36,11 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 		}
 		cfgJSON, _ := json.Marshal(CampaignSpec{
 			Optimize: OptimizeConfig{
-				ControlPath: "/tmp/kernel.py",
-				ArchSpec:    &verify.ArchSpec{Name: arch},
+				ControlPath:   "/tmp/kernel.py",
+				ArchSpec:      &verify.ArchSpec{Name: arch},
+				Cases:         []int{1, 2},
+				ObjectiveMode: "geomean",
+				TimingMode:    "cold",
 			},
 		})
 		if err := db.CreateCampaignContract(ctx, store.CampaignContract{
@@ -82,13 +85,14 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 		}
 		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
 			State:      store.SubmissionDone,
-			ResultJSON: mustJSON(ConfirmOutcome{Verdict: "CONFIRMED", SourceSHA: "champ-" + id, GainPct: gain}),
+			ResultJSON: mustJSON(ConfirmOutcome{Verdict: "CONFIRMED", Champion: id + "-conf", SourceSHA: "champ-" + id, GainPct: gain}),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if state != "active" {
 			reason := "fixture"
-			if err := db.UpdateCampaignProgress(ctx, id, nil, 0, state, &reason); err != nil {
+			champID := id + "-conf"
+			if err := db.UpdateCampaignProgress(ctx, id, &champID, 0, state, &reason); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -100,12 +104,60 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 	seedCamp("wrong-base", "closed", "xcore1500", otherBaseSrc, champSrc, "CONFIRMED", 60.0)
 	seedCamp("valid-match", "closed", "xcore1500", baseSrc, champSrc, "CONFIRMED", 22.5)
 
-	got := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc))
+	curOpt := OptimizeConfig{Cases: []int{1, 2}, ObjectiveMode: "geomean", TimingMode: "cold"}
+	got := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), curOpt)
 	if got == nil || got.campaignID != "valid-match" || got.gainPct != 22.5 {
 		t.Fatalf("expected valid-match warm-start champion, got %+v", got)
 	}
 	if !strings.Contains(got.content, "<< 1") {
 		t.Fatalf("unexpected warm-start source: %q", got.content)
+	}
+	// Empty arch, cross-arch, mismatched cases, and mismatched timing mode must all reject.
+	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "", ".py", patch.CanonicalCodeHash(baseSrc), curOpt); g != nil {
+		t.Fatalf("expected empty arch to reject warm-start, got %+v", g)
+	}
+	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "gfx1100", ".py", patch.CanonicalCodeHash(baseSrc), curOpt); g != nil {
+		t.Fatalf("expected cross-arch to reject warm-start, got %+v", g)
+	}
+	diffCases := curOpt
+	diffCases.Cases = []int{1, 3}
+	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), diffCases); g != nil {
+		t.Fatalf("expected mismatched cases to reject warm-start, got %+v", g)
+	}
+	diffTiming := curOpt
+	diffTiming.TimingMode = "warm"
+	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), diffTiming); g != nil {
+		t.Fatalf("expected mismatched timing mode to reject warm-start, got %+v", g)
+	}
+	// Superseded confirm (confirm #1 CONFIRMED 99%, confirm #2 INCORRECT_ORACLE) must be ignored in favor of valid-match.
+	seedCamp("superseded", "active", "xcore1500", baseSrc, champSrc, "CONFIRMED", 99.0)
+	sub2, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID:           "superseded-conf2",
+		CampaignID:   "superseded",
+		DedupKey:     "confirm:superseded:2",
+		Purpose:      store.PurposeConfirm,
+		SourceSHA256: "champ-superseded",
+		SourceExt:    ".py",
+		CasesJSON:    "[]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.ClaimNextSubmission(ctx, "superseded", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, sub2.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		ResultJSON: mustJSON(ConfirmOutcome{Verdict: "INCORRECT_ORACLE", SourceSHA: "champ-superseded"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	supChamp, supReason := "superseded-conf", "closed"
+	if err := db.UpdateCampaignProgress(ctx, "superseded", &supChamp, 0, "closed", &supReason); err != nil {
+		t.Fatal(err)
+	}
+	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), curOpt); g == nil || g.campaignID != "valid-match" {
+		t.Fatalf("expected superseded confirm campaign to be skipped in favor of valid-match, got %+v", g)
 	}
 }
 
@@ -266,6 +318,21 @@ esac
 	viewC := startCRaw.(CampaignNextView)
 	if viewC.Champion != nil {
 		t.Fatalf("expected Campaign C (different baseline) NOT to warm-start, got champion=%+v", viewC.Champion)
+	}
+
+	// Campaign D: tight GPU budget (<120s) -> must NOT warm-start.
+	lowGPU := int64(30)
+	startDRaw, err := svc.Start(ctx, tools.CampaignStartArgs{
+		Campaign:       "ws-camp-d",
+		Baseline:       ctrlB,
+		MaxSubmissions: &maxSubs,
+		MaxGPUSeconds:  &lowGPU,
+	})
+	if err != nil {
+		t.Fatalf("Start D: %v", err)
+	}
+	if viewD := startDRaw.(CampaignNextView); viewD.Champion != nil {
+		t.Fatalf("expected Campaign D (low GPU budget) NOT to warm-start, got champion=%+v", viewD.Champion)
 	}
 }
 

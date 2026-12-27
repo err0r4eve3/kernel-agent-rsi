@@ -776,7 +776,6 @@ func SynthesizePythonBucketRouter(
 	}
 
 	expectedGeo := math.Exp(winPlan.rawLogSum / float64(len(orderedCases)))
-	gainOverSinglePct := 100.0 * (1.0 - bestSingle.GeomeanSpeedup/expectedGeo)
 
 	src, err := renderPythonRouterSource(chosen, winPlan, eIdxToSlot, orderedCases, wlByCase, useModelClass)
 	if err != nil {
@@ -786,16 +785,32 @@ func SynthesizePythonBucketRouter(
 	for i, sp := range chosen {
 		ids[i] = sp.ID
 	}
+	return newBucketRouterResult(src, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
+}
+
+func newBucketRouterResult(
+	src string,
+	selectedIDs []string,
+	routing map[int]string,
+	defaultID string,
+	expectedGeo float64,
+	bestSingleGeo float64,
+	bestSingleID string,
+) PythonRouterResult {
+	gainOverSinglePct := 0.0
+	if expectedGeo > 0 && bestSingleGeo > 0 {
+		gainOverSinglePct = 100.0 * (1.0 - bestSingleGeo/expectedGeo)
+	}
 	return PythonRouterResult{
 		Source:          src,
-		SelectedIDs:     ids,
-		CaseToVariantID: caseToID,
-		DefaultID:       chosen[0].ID,
+		SelectedIDs:     selectedIDs,
+		CaseToVariantID: routing,
+		DefaultID:       defaultID,
 		ExpectedGeomean: round3(expectedGeo),
-		BestSingleID:    bestSingle.ID,
-		BestSingleGeo:   round3(bestSingle.GeomeanSpeedup),
+		BestSingleID:    bestSingleID,
+		BestSingleGeo:   round3(bestSingleGeo),
 		GainOverSingle:  round3(gainOverSinglePct),
-	}, true, nil
+	}
 }
 
 func hasTopLevelClassModel(src string) bool {

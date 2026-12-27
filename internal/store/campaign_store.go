@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Protocol defines multi-cell comparison parameters for critical claim reviews.
@@ -38,10 +39,17 @@ func (d *DB) GetCampaign(ctx context.Context, id string) (Campaign, error) {
 }
 
 // UpdateCampaignProgress updates champion, barren streak, and state (setting closed_at when closed).
-func (d *DB) UpdateCampaignProgress(ctx context.Context, id string, championNodeID *string, barrenRounds int, state string, closeReason *string) error {
+// An optional closedAtOverride freezes the persisted closed_at timestamp to match a sealed report.json.
+func (d *DB) UpdateCampaignProgress(ctx context.Context, id string, championNodeID *string, barrenRounds int, state string, closeReason *string, closedAtOverride ...string) error {
 	var closedAt *string
 	if state == "closed" {
-		ts := nowUTC()
+		ts := ""
+		if len(closedAtOverride) > 0 {
+			ts = strings.TrimSpace(closedAtOverride[0])
+		}
+		if ts == "" {
+			ts = nowUTC()
+		}
 		closedAt = &ts
 	}
 	return d.WithTx(ctx, func(conn *sql.Conn) error {

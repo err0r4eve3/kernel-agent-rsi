@@ -779,22 +779,22 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		}
 		var before, after, diff string
 		var speedupPct, solScore, solDelta float64
-		if b, rerr := os.ReadFile(filepath.Join(bdir, "control.src")); rerr == nil {
+		if b, rerr := os.ReadFile(filepath.Join(bdir, memory.BlobControlSrc)); rerr == nil {
 			before = string(b)
 		}
-		if b, rerr := os.ReadFile(filepath.Join(bdir, "candidate.src")); rerr == nil {
+		if b, rerr := os.ReadFile(filepath.Join(bdir, memory.BlobCandidateSrc)); rerr == nil {
 			after = string(b)
 		}
 		diff = ep.Diff
 		if diff == "" {
-			if b, rerr := os.ReadFile(filepath.Join(bdir, "change.diff")); rerr == nil {
+			if b, rerr := os.ReadFile(filepath.Join(bdir, memory.BlobChangeDiff)); rerr == nil {
 				diff = string(b)
 			} else if b, rerr := os.ReadFile(filepath.Join(bdir, "diff.patch")); rerr == nil {
 				diff = string(b)
 			}
 		}
 		var evidence TrajectoryEvidence
-		if raw, rerr := os.ReadFile(filepath.Join(bdir, "paired.json")); rerr == nil {
+		if raw, rerr := os.ReadFile(filepath.Join(bdir, memory.BlobPairedJSON)); rerr == nil {
 			evidence.Monotone, evidence.SpreadPct = MonotoneCases(pairedCaseVerdicts(raw)), pairedSpreadPct(raw)
 			speedupPct = extractMeanReduction(raw)
 			if candMs, baseMs, ok := extractPairedLatencies(raw); ok {
@@ -810,7 +810,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
 			before, diff = "", ""
 			if pid := ep.Metadata[memory.ParentEpisodeKey]; pid != "" {
-				if b, rerr := os.ReadFile(filepath.Join(blobsRoot, memory.SafeID(pid), "candidate.src")); rerr == nil {
+				if b, rerr := os.ReadFile(filepath.Join(blobsRoot, memory.SafeID(pid), memory.BlobCandidateSrc)); rerr == nil {
 					before = string(b)
 					diff = memory.UnifiedDiff("parent", "candidate", before, after)
 				}

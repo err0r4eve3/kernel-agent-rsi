@@ -295,7 +295,7 @@ run_lint() {
       case "$rel" in
         internal/store/*) pat='(Save|Admit)SlowFastPair\(' ;;
         internal/datarsi/online_curate.go) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)' ;;
-        *) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)|Section:[[:space:]]*"win"|"Verified gain \[' ;;
+        *) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)|Section:[[:space:]]*"(win|verified-evidence)"|"Verified gain \[|"Evidence %s drove ' ;;
       esac
       if grep -qE "$pat" "$f"; then
         echo "FAIL [A10 promotion-bypass] $rel must store positive examples through internal/store PromoteGain"
@@ -406,7 +406,7 @@ run_selftest() {
 EOF
   printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
   printf 'package frozen\nfunc Legacy(){ db.SaveSlowFastPair(ctx, p) }\n' > "$bad/internal/frozen/f.go"
-  printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
+  printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\nvar _ = struct{ Section string }{Section: "verified-evidence"}\n' > "$bad/internal/search/s.go"
   printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9); _ = syscall.Flock(1, syscall.LOCK_EX) }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
   printf 'package main\nimport ("os/exec"; _ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){ _ = exec.Command("true") }\n' > "$bad/cmd/app/main.go"
@@ -452,6 +452,11 @@ EOF
     st_fail=1
   fi
 
+  if ! printf '%s\n' "$bad_out" | grep -qF "FAIL [A10 promotion-bypass] internal/search/s.go"; then
+    echo "SELFTEST FAIL: expected A10 to catch verified-evidence bypass in internal/search/s.go"
+    echo "$bad_out"
+    st_fail=1
+  fi
   if ! printf '%s\n' "$bad_out" | grep -qF "FAIL [A7 direct-exec] cmd/app/main.go"; then
     echo "SELFTEST FAIL: expected A7 to catch cmd/app/main.go os/exec import"
     echo "$bad_out"

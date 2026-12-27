@@ -419,6 +419,15 @@ func (d *DB) QueryExperienceEdges(ctx context.Context, campaignID, bottleneckTag
 	return out, rows.Err()
 }
 
+func isPositivePlaybookSection(section string) bool {
+	switch strings.ToLower(strings.TrimSpace(section)) {
+	case "win", "verified-evidence":
+		return true
+	default:
+		return false
+	}
+}
+
 // ApplyPlaybookDeltas applies incremental ACE bullet updates transactionally.
 // Duplicate content hashes under the same (scope, section) merge idempotently
 // and increment helpful_count instead of duplicating or wiping existing bullets.
@@ -429,8 +438,8 @@ func (d *DB) ApplyPlaybookDeltas(ctx context.Context, deltas []PlaybookDelta) er
 	ts := nowUTC()
 	return d.WithTx(ctx, func(conn *sql.Conn) error {
 		for i, dl := range deltas {
-			if strings.EqualFold(strings.TrimSpace(dl.Action), "add") && strings.EqualFold(strings.TrimSpace(dl.Section), "win") {
-				return fmt.Errorf("delta[%d]: a win needs its evidence, so write it with PromoteGain", i)
+			if strings.EqualFold(strings.TrimSpace(dl.Action), "add") && isPositivePlaybookSection(dl.Section) {
+				return fmt.Errorf("delta[%d]: a %s bullet needs its evidence, so write it with PromoteGain", i, strings.TrimSpace(dl.Section))
 			}
 			if _, err := applyPlaybookDelta(ctx, conn, i, dl, ts); err != nil {
 				return err

@@ -28,4 +28,28 @@ func TestCheckAgentCLIReadinessZeroToken(t *testing.T) {
 	if got["nonexistent-cli"] {
 		t.Fatalf("expected nonexistent-cli unready, got %+v", got)
 	}
+
+	// Bare settings.json / config.toml / *_BASE_URL must NOT count as auth credentials.
+	fakeHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(fakeHome, ".claude"), 0o755)
+	_ = os.MkdirAll(filepath.Join(fakeHome, ".codex"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".claude", "settings.json"), []byte(`{"theme":"dark"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".codex", "config.toml"), []byte("sandbox_mode = \"workspace-write\"\n"), 0o644)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:4000")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:4000")
+	if hasAgentAuthHint("claude", fakeHome) {
+		t.Fatal("bare settings.json + ANTHROPIC_BASE_URL must not report claude auth ready")
+	}
+	if hasAgentAuthHint("codex", fakeHome) {
+		t.Fatal("preferences-only config.toml + OPENAI_BASE_URL must not report codex auth ready")
+	}
+	// Real credential files pass.
+	_ = os.WriteFile(filepath.Join(fakeHome, ".claude", ".credentials.json"), []byte(`{"token":"x"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".codex", "auth.json"), []byte(`{"OPENAI_API_KEY":"x"}`), 0o600)
+	if !hasAgentAuthHint("claude", fakeHome) || !hasAgentAuthHint("codex", fakeHome) {
+		t.Fatal("expected credential files to report auth ready")
+	}
 }

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 )
 
 func TestMaybeRelayAgentHarnessAndPrefixLeadWriter(t *testing.T) {
@@ -24,6 +26,27 @@ func TestMaybeRelayAgentHarnessAndPrefixLeadWriter(t *testing.T) {
 	// Extra args bound to one CLI disable automatic relay.
 	if _, _, sw := maybeRelayAgentHarness("claude", "", "claude", "", []string{"--custom"}, 3, ready); sw {
 		t.Fatalf("expected relay disabled when extra args are present")
+	}
+	// Non-OpenAI model name (e.g. glm-5.3) must be cleared when relaying claude -> codex.
+	if ag, m, sw := maybeRelayAgentHarness("claude", "glm-5.3", "claude", "glm-5.3", nil, 2, ready); !sw || ag != "codex" || m != "" {
+		t.Fatalf("expected non-OpenAI model cleared on codex relay, got ag=%s model=%q sw=%v", ag, m, sw)
+	}
+	// Private endpoint isolation blocks cross-provider relay.
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:4000")
+	t.Setenv("OPENAI_BASE_URL", "")
+	if canCrossRelayEndpoints("claude") {
+		t.Fatal("expected cross-provider relay blocked when only ANTHROPIC_BASE_URL is configured")
+	}
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:4000")
+	if !canCrossRelayEndpoints("claude") {
+		t.Fatal("expected cross-provider relay allowed when both base URLs are configured")
+	}
+	// Per-worker gateway route state and audit paths are isolated.
+	l1 := &agentLauncher{service: &search.CampaignService{Root: "/tmp/karsi"}, campaign: "c1", workerID: 1}
+	l2 := &agentLauncher{service: &search.CampaignService{Root: "/tmp/karsi"}, campaign: "c1", workerID: 2}
+	if l1.gatewayRouteStatePath() == l2.gatewayRouteStatePath() || l1.gatewayAuditPath() == l2.gatewayAuditPath() {
+		t.Fatalf("expected per-worker gateway state/audit paths, got %q/%q and %q/%q",
+			l1.gatewayRouteStatePath(), l1.gatewayAuditPath(), l2.gatewayRouteStatePath(), l2.gatewayAuditPath())
 	}
 
 	// PrefixLeadWriter closes done channel once threshold bytes are written.

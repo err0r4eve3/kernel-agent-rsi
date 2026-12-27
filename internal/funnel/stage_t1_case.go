@@ -12,9 +12,10 @@ import (
 
 // t1Baseline is the control side of one T1 case.
 type t1Baseline struct {
-	us        float64
-	nativeSig *string
-	hit       bool
+	us            float64
+	nativeSig     *string
+	hotPathAllocs int
+	hit           bool
 }
 
 func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]adapter.MeasureResult) (bool, error) {
@@ -27,7 +28,7 @@ func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]a
 		return false, err
 	}
 	s.t1Diagnose(candRes, t.ctrlCompileLog)
-	s.t1CheckCandidate(caseID, candRes)
+	s.t1CheckCandidate(caseID, candRes, ctrl.hotPathAllocs)
 	if s.t1Rejected {
 		return false, nil
 	}
@@ -45,6 +46,9 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 	if ent, ok := cache.Entries[key]; ok {
 		b.us = ent.MedianUs
 		b.nativeSig = ent.NativeSignature
+		if ent.HotPathAllocs != nil && *ent.HotPathAllocs > 0 {
+			b.hotPathAllocs = *ent.HotPathAllocs
+		}
 		b.hit = true
 		if t.ctrlCompileLog == "" && ent.CompileLog != "" {
 			t.ctrlCompileLog = ent.CompileLog
@@ -88,11 +92,15 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		}
 		b.us = *res.MedianUs
 		b.nativeSig = res.NativeSignature
+		if res.HotPathAllocs != nil && *res.HotPathAllocs > 0 {
+			b.hotPathAllocs = *res.HotPathAllocs
+		}
 		if res.Correct {
 			cache.Entries[key] = BaselineEntry{
 				MedianUs:        b.us,
 				NativeSignature: res.NativeSignature,
 				CompileLog:      t.ctrlCompileLog,
+				HotPathAllocs:   res.HotPathAllocs,
 				Correct:         res.Correct,
 				Timestamp:       time.Now().UTC().Format(time.RFC3339),
 			}
@@ -184,7 +192,7 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 }
 
 // t1CheckCandidate applies the compile, sanitizer, correctness and oracle rejections in order.
-func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) {
+func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult, ctrlHotPathAllocs ...int) {
 	cfg, rep := &s.cfg, &s.rep
 	if candRes.CompileOK != nil && !*candRes.CompileOK {
 		s.t1Rejected = true
@@ -211,7 +219,11 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		s.t1RejectReason = reason
 		return
 	}
-	if candRes.HotPathAllocs != nil && *candRes.HotPathAllocs > 0 {
+	allocLimit := 0
+	if len(ctrlHotPathAllocs) > 0 && ctrlHotPathAllocs[0] > 0 {
+		allocLimit = ctrlHotPathAllocs[0]
+	}
+	if candRes.HotPathAllocs != nil && *candRes.HotPathAllocs > allocLimit {
 		s.t1Rejected = true
 		rep.ErrorStage = "check"
 		rep.T1FailedCase = &caseID

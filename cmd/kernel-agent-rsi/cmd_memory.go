@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -118,6 +119,9 @@ func cmdMemory(args []string) error {
 		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" {
 			o.root = cctx.scope.MemoryRoot
 		}
+	}
+	if store.IsDisabledPath(o.root) {
+		return errors.New("memory store is disabled")
 	}
 
 	c, err := verify.NewClient("")

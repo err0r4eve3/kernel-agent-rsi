@@ -121,7 +121,7 @@ func evaluationToolDefs() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"backend":        map[string]any{"type": "string", "enum": []string{"ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "custom"}},
+					"backend":        map[string]any{"type": "string", "enum": []string{"auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "custom"}},
 					"parse_file":     map[string]any{"type": "string"},
 					"arch_spec_path": map[string]any{"type": "string"},
 					"family":         map[string]any{"type": "string"},

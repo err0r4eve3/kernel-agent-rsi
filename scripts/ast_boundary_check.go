@@ -208,7 +208,7 @@ var stdInterfaceMethods = map[string]bool{
 
 func main() {
 	var root string
-	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust bool
+	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust, checkBlobRouter bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
 	flag.BoolVar(&checkExports, "exports", true, "run C9 go/types reachability and dead-symbol check")
@@ -217,6 +217,7 @@ func main() {
 	flag.BoolVar(&checkAuditChains, "audit-chains", true, "run C13-C15 persistent JSON/JSONL R/W, schema fidelity, and no-silent-error checks")
 	flag.BoolVar(&checkMCP, "mcp-parity", true, "run C16 MCP builtin uniqueness and schema/handler parity check")
 	flag.BoolVar(&checkRust, "rust-parity", true, "run C17 Go <-> Rust IPC opcode and ArchSpec parity check")
+	flag.BoolVar(&checkBlobRouter, "blob-router", true, "run C19 memory Blob* constant and bucket router ExpectedGeomean parity check")
 	flag.Parse()
 
 	absRoot, err := filepath.Abs(root)
@@ -247,6 +248,9 @@ func main() {
 	}
 	if checkRust {
 		fails += runGoRustParityCheck(absRoot)
+	}
+	if checkBlobRouter {
+		fails += runBlobAndRouterParityCheck(absRoot)
 	}
 	if fails > 0 {
 		os.Exit(1)
@@ -1503,7 +1507,8 @@ func runAuditChainGates(root string) int {
 	}
 	fails += c14Bad
 
-	// C15: Prohibit discarding errors (`_ = ...` or `_, _ = ...`) on core RSI/ledger calls across internal/search/ and internal/rsi/gate.go.
+	// C15: Prohibit discarding errors (`_ = ...` or `_, _ = ...`) on core RSI/ledger calls across
+	// internal/search/, internal/datarsi/, internal/harness/, and internal/rsi/gate.go.
 	c15Bad := 0
 	guardedCalls := map[string]bool{
 		"IngestCampaignLedger":      true,
@@ -1511,6 +1516,10 @@ func runAuditChainGates(root string) int {
 		"EvolveVerifierRules":       true,
 		"WarmStartCampaignPlaybook": true,
 		"ApplyPlaybookDeltas":       true,
+		"PrunePlaybook":             true,
+		"PromoteGain":               true,
+		"RevokeGains":               true,
+		"WriteFileAtomic":           true,
 		"RatchetEvict":              true,
 		"RunGate":                   true,
 		"Apply":                     true,
@@ -1523,10 +1532,12 @@ func runAuditChainGates(root string) int {
 		"RunRetroPipeline":          true,
 	}
 	var c15Files []string
-	if searchFiles, _ := filepath.Glob(filepath.Join(root, "internal", "search", "*.go")); len(searchFiles) > 0 {
-		for _, sf := range searchFiles {
-			if !strings.HasSuffix(sf, "_test.go") {
-				c15Files = append(c15Files, sf)
+	for _, pkgDir := range []string{"search", "datarsi", "harness"} {
+		if matches, _ := filepath.Glob(filepath.Join(root, "internal", pkgDir, "*.go")); len(matches) > 0 {
+			for _, sf := range matches {
+				if !strings.HasSuffix(sf, "_test.go") {
+					c15Files = append(c15Files, sf)
+				}
 			}
 		}
 	}
@@ -2006,4 +2017,131 @@ func keysOfMap(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// runBlobAndRouterParityCheck enforces C19:
+//   - C19a: Prohibit raw episode blob filename literals ("control.src", "control_src", etc.) outside
+//     internal/memory/store.go const declarations; callers must use memory.Blob* constants.
+//   - C19b: Every PythonRouterResult{...} composite literal in internal/search/ setting Source must
+//     also set ExpectedGeomean (or route through newBucketRouterResult).
+func runBlobAndRouterParityCheck(root string) int {
+	bad := 0
+	fset := token.NewFileSet()
+	bannedBlobs := map[string]bool{
+		"control.src":   true,
+		"control_src":   true,
+		"candidate.src": true,
+		"candidate_src": true,
+		"change.diff":   true,
+		"trace.log":     true,
+		"profile.raw":   true,
+	}
+
+	// C19a: Scan all non-test Go files under internal/ and cmd/.
+	for _, top := range []string{"internal", "cmd"} {
+		base := filepath.Join(root, top)
+		if !dirExists(base) {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			af, perr := parser.ParseFile(fset, path, nil, 0)
+			if perr != nil {
+				return nil
+			}
+			constSpecs := map[*ast.BasicLit]bool{}
+			if rel == "internal/memory/store.go" {
+				for _, decl := range af.Decls {
+					gd, ok := decl.(*ast.GenDecl)
+					if !ok || gd.Tok != token.CONST {
+						continue
+					}
+					for _, sp := range gd.Specs {
+						vs, ok := sp.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, val := range vs.Values {
+							if bl, ok := val.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+								constSpecs[bl] = true
+							}
+						}
+					}
+				}
+			}
+			ast.Inspect(af, func(n ast.Node) bool {
+				bl, ok := n.(*ast.BasicLit)
+				if !ok || bl.Kind != token.STRING || constSpecs[bl] {
+					return true
+				}
+				val, uerr := strconv.Unquote(bl.Value)
+				if uerr == nil && bannedBlobs[val] {
+					pos := fset.Position(bl.Pos())
+					fmt.Printf("FAIL [C19 memory-blob-and-router-closure] %s:%d uses raw blob filename %q; reuse memory.Blob* constants\n",
+						rel, pos.Line, val)
+					bad++
+				}
+				return true
+			})
+			return nil
+		})
+	}
+
+	// C19b: Every PythonRouterResult{Source: ...} literal in internal/search must also set ExpectedGeomean.
+	searchDir := filepath.Join(root, "internal", "search")
+	if entries, err := os.ReadDir(searchDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			fp := filepath.Join(searchDir, ent.Name())
+			af, perr := parser.ParseFile(fset, fp, nil, 0)
+			if perr != nil {
+				continue
+			}
+			rel, _ := filepath.Rel(root, fp)
+			rel = filepath.ToSlash(rel)
+			ast.Inspect(af, func(n ast.Node) bool {
+				cl, ok := n.(*ast.CompositeLit)
+				if !ok {
+					return true
+				}
+				id, ok := cl.Type.(*ast.Ident)
+				if !ok || id.Name != "PythonRouterResult" {
+					return true
+				}
+				hasSource, hasExpected := false, false
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					if kid, ok := kv.Key.(*ast.Ident); ok {
+						switch kid.Name {
+						case "Source":
+							hasSource = true
+						case "ExpectedGeomean":
+							hasExpected = true
+						}
+					}
+				}
+				if hasSource && !hasExpected {
+					pos := fset.Position(cl.Pos())
+					fmt.Printf("FAIL [C19 memory-blob-and-router-closure] %s:%d constructs PythonRouterResult{Source: ...} without ExpectedGeomean; use newBucketRouterResult\n",
+						rel, pos.Line)
+					bad++
+				}
+				return true
+			})
+		}
+	}
+
+	if bad == 0 {
+		fmt.Println("PASS [C19 memory-blob-and-router-closure]")
+	}
+	return bad
 }

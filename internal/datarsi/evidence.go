@@ -18,6 +18,7 @@ type TrajectoryEvidence struct {
 	ErrRatio     *float64 `json:"err_ratio,omitempty"`
 	SpreadPct    *float64 `json:"spread_pct,omitempty"`
 	ResourceDrop bool     `json:"resource_drop,omitempty"` // a compiler counter got worse than the parent's
+	EvidenceRefs []string `json:"evidence_refs,omitempty"` // citations frozen on the submission for post-close promotion
 }
 
 // MonotoneCases reports whether no case of a candidate got worse, or nil when a case has no valid measurement.

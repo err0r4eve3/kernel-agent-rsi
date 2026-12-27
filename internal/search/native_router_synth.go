@@ -427,10 +427,12 @@ func synthesizeNativeBucketRouter(
 
 	// Verify theoretical composite geomean beats every individual specialist by >= 1.5%.
 	bestSingleGeo := 0.0
+	bestSingleID := ""
 	for _, v := range valid {
 		g := computeCachedGeomean(cases, baselineUs, v.sp.CaseLatenciesUs)
 		if g > bestSingleGeo {
 			bestSingleGeo = g
+			bestSingleID = v.sp.ID
 		}
 	}
 	compLats := make(map[int]float64, len(cases))
@@ -516,9 +518,9 @@ func synthesizeNativeBucketRouter(
 	}
 	sb.WriteString("}\n")
 
-	return PythonRouterResult{
-		Source:          sb.String(),
-		SelectedIDs:     selectedIDs,
-		CaseToVariantID: routing,
-	}, true, nil
+	defaultID := ""
+	if len(selectedIDs) > 0 {
+		defaultID = selectedIDs[0]
+	}
+	return newBucketRouterResult(sb.String(), selectedIDs, routing, defaultID, compGeo, bestSingleGeo, bestSingleID), true, nil
 }

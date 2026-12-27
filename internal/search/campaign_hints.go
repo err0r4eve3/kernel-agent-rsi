@@ -224,7 +224,9 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 	}
 	if dirty {
 		if b, err := json.Marshal(wm); err == nil {
-			_ = proc.WriteFileAtomic(wmPath, b, 0o644)
+			if werr := proc.WriteFileAtomic(wmPath, b, 0o644); werr != nil {
+				fmt.Fprintf(os.Stderr, "warning: write hint watermarks %s: %v\n", wmPath, werr)
+			}
 		}
 	}
 	return tools.ClampHints(hints)

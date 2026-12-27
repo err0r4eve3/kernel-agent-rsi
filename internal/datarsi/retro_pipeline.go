@@ -427,6 +427,7 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 					Hardware:   HardwareContext{Arch: strings.TrimSpace(cfg.ArchTag)},
 					Limits:     rsi.HardwareLimits{RequireBoundary: true},
 					OutDir:     cfg.EmitKBCardsDir,
+					ReadOnly:   true,
 				}, nil)
 				if derr != nil {
 					_ = db.Close()

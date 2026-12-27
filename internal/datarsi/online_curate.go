@@ -188,6 +188,18 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				bullet.Scope = "global"
 				bullets = append(bullets, bullet)
 			}
+			for _, ref := range t.Evidence.EvidenceRefs {
+				ref = strings.TrimSpace(ref)
+				if ref == "" || strings.HasPrefix(ref, "pb-") {
+					continue
+				}
+				bullets = append(bullets, store.PlaybookDelta{
+					Scope:        cfg.Scope,
+					Section:      "verified-evidence",
+					SubmissionID: firstNonEmpty(t.SubmissionID, t.EpisodeID),
+					Content:      fmt.Sprintf("Evidence %s drove %s (%+.2f%% vs baseline on %s)", ref, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, firstNonEmpty(t.SubmissionID, t.EpisodeID)),
+				})
+			}
 			res, err := db.PromoteGain(ctx, store.GainPromotion{
 				CampaignID: cfg.CampaignID,
 				EvidenceID: t.EpisodeID,

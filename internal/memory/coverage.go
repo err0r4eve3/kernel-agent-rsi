@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ClosedIndexOptions filters the mechanism_family x case coverage matrix.
@@ -18,12 +20,17 @@ type ClosedIndexOptions struct {
 	// ParentSHA256 is the source the next change starts from. When set, a refutation measured on another
 	// parent, or on an unknown one, no longer closes the family: it becomes StatusRefutedElsewhere
 	// (or StatusReopenable when CurrentSource changes a recorded held_fixed constant).
-	ParentSHA256  string `json:"parent_sha256,omitempty"`
-	CurrentSource string `json:"current_source,omitempty"`
+	ParentSHA256   string `json:"parent_sha256,omitempty"`
+	CurrentSource  string `json:"current_source,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	BaselineSHA256 string `json:"baseline_sha256,omitempty"`
 }
 
 // MetaParentSHA256 is the episode metadata key that holds the hash of the source an edit was made to.
 const MetaParentSHA256 = "parent_sha256"
+
+// MetaBaselineSHA256 is the episode metadata key that holds the hash of the campaign baseline source.
+const MetaBaselineSHA256 = "baseline_sha256"
 
 // StatusRefutedElsewhere marks a family that failed on a different parent. It is a hint, not a closure.
 const StatusRefutedElsewhere = "REFUTED_ON_OTHER_PARENT"
@@ -41,6 +48,9 @@ type CoverageEntry struct {
 	ParentSHA256 string `json:"parent_sha256,omitempty"`
 	// HeldFixed records structural constants pinned when this episode was measured.
 	HeldFixed string `json:"held_fixed,omitempty"`
+	// Arch and BaselineSHA256 scope conditional negative reopening to matching hardware and operators.
+	Arch           string `json:"arch,omitempty"`
+	BaselineSHA256 string `json:"baseline_sha256,omitempty"`
 }
 
 // ClosedIndexReport summarizes deduplicated priced coverage across families and cases.
@@ -164,20 +174,22 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		}
 		heldFixed := strings.TrimSpace(ep.Metadata[MetaHeldFixed])
 		if heldFixed == "" && ep.HasPairedJSON {
-			if raw, rerr := os.ReadFile(filepath.Join(s.blobsDir(ep.ID), "control_src")); rerr == nil && len(raw) > 0 {
+			if raw, rerr := os.ReadFile(filepath.Join(s.blobsDir(ep.ID), BlobControlSrc)); rerr == nil && len(raw) > 0 {
 				heldFixed = FormatHeldFixed(ExtractKernelScopeConstants(string(raw)))
 			}
 		}
 		all = append(all, CoverageEntry{
-			ID:           ep.ID,
-			Source:       "episode",
-			Parent:       ep.Parent,
-			Cases:        ep.Cases,
-			Family:       fam,
-			Verdict:      ep.Verdict,
-			Summary:      ep.Summary,
-			ParentSHA256: ep.Metadata[MetaParentSHA256],
-			HeldFixed:    heldFixed,
+			ID:             ep.ID,
+			Source:         "episode",
+			Parent:         ep.Parent,
+			Cases:          ep.Cases,
+			Family:         fam,
+			Verdict:        ep.Verdict,
+			Summary:        ep.Summary,
+			ParentSHA256:   ep.Metadata[MetaParentSHA256],
+			HeldFixed:      heldFixed,
+			Arch:           ep.Metadata[MetaArch],
+			BaselineSHA256: ep.Metadata[MetaBaselineSHA256],
 		})
 	}
 	if opts.LedgerTSV != "" {
@@ -196,11 +208,24 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		Matrix:     make(map[string]map[string]string),
 		ScopeNotes: make(map[string]string),
 	}
+	scopeNotesByStatus := make(map[string]map[string]string)
+	setScopeNote := func(fam, st, note string) {
+		if fam == "" || st == "" || note == "" {
+			return
+		}
+		if scopeNotesByStatus[fam] == nil {
+			scopeNotesByStatus[fam] = make(map[string]string)
+		}
+		scopeNotesByStatus[fam][st] = note
+	}
 	var curConsts map[string]string
 	if strings.TrimSpace(opts.CurrentSource) != "" {
 		curConsts = ExtractKernelScopeConstants(opts.CurrentSource)
 	}
 	for _, ent := range all {
+		if opts.Arch != "" && ent.Arch != "" && !verify.SameArch(ent.Arch, opts.Arch) {
+			continue
+		}
 		if famFilter != "" && !strings.Contains(strings.ToLower(ent.Family), famFilter) {
 			continue
 		}
@@ -230,17 +255,21 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 			perCase = s.loadPerCaseVerdicts(ent.ID)
 		}
 
+		crossBaseline := opts.BaselineSHA256 != "" && ent.BaselineSHA256 != "" && ent.BaselineSHA256 != opts.BaselineSHA256
 		statusOf := func(verdict string) string {
 			st := classifyCellStatus(verdict)
+			if st == "CLOSED_REFUTED" && crossBaseline {
+				return StatusRefutedElsewhere
+			}
 			if st == "CLOSED_REFUTED" && opts.ParentSHA256 != "" && ent.ParentSHA256 != opts.ParentSHA256 {
 				if len(curConsts) > 0 && ent.HeldFixed != "" {
 					changed, sameScope := DiffHeldFixed(ParseHeldFixed(ent.HeldFixed), curConsts)
 					if len(changed) > 0 {
-						rep.ScopeNotes[ent.Family] = "changed " + strings.Join(changed, ", ")
+						setScopeNote(ent.Family, StatusReopenable, "changed "+strings.Join(changed, ", "))
 						return StatusReopenable
 					}
 					if sameScope {
-						rep.ScopeNotes[ent.Family] = "in_scope (" + ent.HeldFixed + ")"
+						setScopeNote(ent.Family, "CLOSED_REFUTED", "in_scope ("+ent.HeldFixed+")")
 						return "CLOSED_REFUTED"
 					}
 				}
@@ -295,6 +324,26 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 				}
 				rep.Matrix[ent.Family][c] = mergeCellStatus(rep.Matrix[ent.Family][c], status)
 			}
+		}
+	}
+	for fam, row := range rep.Matrix {
+		notes := scopeNotesByStatus[fam]
+		if len(notes) == 0 {
+			continue
+		}
+		bestStatus := ""
+		for _, st := range row {
+			bestStatus = mergeCellStatus(bestStatus, st)
+		}
+		switch {
+		case bestStatus == "CLOSED_REFUTED" && notes["CLOSED_REFUTED"] != "":
+			rep.ScopeNotes[fam] = notes["CLOSED_REFUTED"]
+		case bestStatus == StatusReopenable && notes[StatusReopenable] != "":
+			rep.ScopeNotes[fam] = notes[StatusReopenable]
+		case notes["CLOSED_REFUTED"] != "":
+			rep.ScopeNotes[fam] = notes["CLOSED_REFUTED"]
+		case notes[StatusReopenable] != "":
+			rep.ScopeNotes[fam] = notes[StatusReopenable]
 		}
 	}
 	rep.TotalMatched = len(rep.Entries)

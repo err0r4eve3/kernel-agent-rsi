@@ -56,16 +56,32 @@ func hasAgentAuthHint(name, home string) bool {
 		info, err := os.Stat(full)
 		return err == nil && info.Size() > 0
 	}
+	fileContains := func(substrs []string, parts ...string) bool {
+		if home == "" {
+			return false
+		}
+		full := filepath.Join(append([]string{home}, parts...)...)
+		raw, err := os.ReadFile(full)
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		txt := string(raw)
+		for _, sub := range substrs {
+			if strings.Contains(txt, sub) {
+				return true
+			}
+		}
+		return false
+	}
 	switch name {
 	case "claude":
-		return nonEmptyEnv("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL") ||
+		return nonEmptyEnv("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") ||
 			fileExists(".claude", ".credentials.json") ||
-			fileExists(".claude.json") ||
-			fileExists(".claude", "settings.json")
+			fileContains([]string{`"oauthAccount"`, `"primaryApiKey"`}, ".claude.json")
 	case "codex":
-		return nonEmptyEnv("OPENAI_API_KEY", "OPENAI_BASE_URL") ||
+		return nonEmptyEnv("OPENAI_API_KEY") ||
 			fileExists(".codex", "auth.json") ||
-			fileExists(".codex", "config.toml")
+			fileContains([]string{"api_key", "experimental_bearer_token"}, ".codex", "config.toml")
 	default:
 		return true
 	}

@@ -265,6 +265,8 @@ func Start(attemptDir string) (StatusResult, error) {
 			_ = os.WriteFile(filepath.Join(abs, "job.cmd"), []byte(filepath.Base(spec.Command[0])+"\n"), 0o644)
 		}
 		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+			_ = proc.KillGroup(pid)
+			_ = cmd.Wait()
 			return StatusResult{}, err
 		}
 		// Reap the child: a killed job left as a zombie would still look alive to Status.
@@ -273,10 +275,13 @@ func Start(attemptDir string) (StatusResult, error) {
 	}
 
 	// SSH transport
+	if err := validateRemoteDir(spec.RemoteDir); err != nil {
+		return StatusResult{}, err
+	}
 	if err := exec.Command("ssh", "--", spec.SSHHost, "mkdir -p "+proc.ShellQuote(spec.RemoteDir)+" && rm -f "+proc.ShellQuote(spec.RemoteDir+"/exit_code")+" "+proc.ShellQuote(spec.RemoteDir+"/exit_code.tmp")+" "+proc.ShellQuote(spec.RemoteDir+"/job.pid")).Run(); err != nil {
 		return StatusResult{}, err
 	}
-	if err := exec.Command("scp", "-r", "--", filepath.Join(abs, "inputs")+"/.", spec.SSHHost+":"+proc.ShellQuote(spec.RemoteDir+"/")).Run(); err != nil {
+	if err := copyDirToRemote(spec.SSHHost, filepath.Join(abs, "inputs"), spec.RemoteDir); err != nil {
 		return StatusResult{}, err
 	}
 	quoted := make([]string, len(spec.Command))
@@ -394,10 +399,13 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 			_ = copyFile(logPath, filepath.Join(destDir, "job.log"))
 		}
 	} else {
+		if err := validateRemoteDir(spec.RemoteDir); err != nil {
+			return CollectSummary{}, err
+		}
 		for _, rel := range append(spec.ExpectedOutputs, "job.log") {
 			dst := filepath.Join(destDir, rel)
 			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-			if err := exec.Command("scp", spec.SSHHost+":"+spec.RemoteDir+"/"+rel, dst).Run(); err != nil {
+			if err := exec.Command("scp", "--", spec.SSHHost+":"+strings.TrimRight(spec.RemoteDir, "/")+"/"+rel, dst).Run(); err != nil {
 				return CollectSummary{}, err
 			}
 		}
@@ -438,4 +446,41 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 	sb, _ := json.MarshalIndent(summary, "", "  ")
 	_ = os.WriteFile(filepath.Join(destDir, "collect-summary.json"), append(sb, '\n'), 0o644)
 	return summary, nil
+}
+
+func validateRemoteDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("remote_dir must not be empty")
+	}
+	for _, r := range dir {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("remote_dir contains control character %q", r)
+		}
+	}
+	return nil
+}
+
+// copyDirToRemote copies localDir contents into remoteDir without single-quoting the scp destination
+// (OpenSSH >= 9.0 SFTP-mode scp treats quotes literally). Paths with shell/space metacharacters stream
+// over tar-over-ssh instead.
+func copyDirToRemote(host, localDir, remoteDir string) error {
+	if strings.ContainsAny(remoteDir, " \t'\"\\") {
+		tarCmd := exec.Command("tar", "-C", localDir, "-cf", "-", ".")
+		sshCmd := exec.Command("ssh", "--", host, "tar -C "+proc.ShellQuote(remoteDir)+" -xf -")
+		pipe, err := tarCmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		sshCmd.Stdin = pipe
+		if err := sshCmd.Start(); err != nil {
+			return err
+		}
+		if err := tarCmd.Run(); err != nil {
+			_ = sshCmd.Wait()
+			return err
+		}
+		return sshCmd.Wait()
+	}
+	dst := host + ":" + strings.TrimRight(remoteDir, "/") + "/"
+	return exec.Command("scp", "-r", "--", localDir+"/.", dst).Run()
 }

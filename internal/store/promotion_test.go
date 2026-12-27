@@ -101,6 +101,41 @@ func TestGainEdgeNeedsAPromotion(t *testing.T) {
 	if err := db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{{Action: "add", Scope: "global", Section: "win", Content: "x"}}); err == nil {
 		t.Fatal("a win bullet was written without evidence")
 	}
+	if err := db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{{Action: "add", Scope: "c", Section: "verified-evidence", Content: "Evidence kb:1 drove x"}}); err == nil {
+		t.Fatal("a verified-evidence bullet was written without PromoteGain")
+	}
+}
+
+func TestVerifiedEvidenceBulletWithdrawnOnRejection(t *testing.T) {
+	ctx, db := contractCampaign(t)
+	champion, reason := "c-s1", "finished"
+	if err := db.UpdateCampaignProgress(ctx, "c", &champion, 0, "closed", &reason); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertReview(ctx, Review{CampaignID: "c", Kind: "claim", TargetID: "c-s1", Reviewer: ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true, FindingsJSON: "[]"}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := db.PromoteGain(ctx, GainPromotion{
+		CampaignID: "c", EvidenceID: "c-s1", Strategy: "tiling",
+		Pair: SlowFastPair{BottleneckTag: "tiling", Family: "tiling", ArchTag: "gfx1100", BeforeSlice: "a", AfterSlice: "b", SOLDelta: 0.3, SpeedupPct: 30, Verified: true, MonotoneAllShapes: true},
+		Bullets: []PlaybookDelta{
+			{Scope: "c", Section: "win", Content: "tiling win"},
+			{Scope: "c", Section: "verified-evidence", Content: "Evidence kb:t1 drove tiling (+30.00% vs baseline on c-s1)"},
+		},
+	}); err != nil || !res.Promoted || res.Bullets != 2 {
+		t.Fatalf("PromoteGain failed: %+v err=%v", res, err)
+	}
+	// Rejecting the campaign claim must deactivate both win and verified-evidence bullets.
+	if _, err := db.InsertReview(ctx, Review{CampaignID: "c", Kind: "claim", TargetID: "c-s1", Reviewer: ReviewerCloseGate, Verdict: "NOT_SUPPORTED", Passed: false, FindingsJSON: "[]"}); err != nil {
+		t.Fatal(err)
+	}
+	var active int
+	if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM playbook_bullets WHERE scope = 'c' AND section IN ('win', 'verified-evidence') AND active = 1`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active != 0 {
+		t.Fatalf("expected 0 active positive bullets after rejection, got %d", active)
+	}
 }
 
 func TestASubmissionScoresAPairOnce(t *testing.T) {

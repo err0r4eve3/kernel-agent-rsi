@@ -16,7 +16,7 @@ const (
 	// constants differ from the current parent source. It does not close the family.
 	StatusReopenable = "RE_OPENABLE"
 
-	maxScopeConstants = 12
+	maxScopeConstants = 64
 )
 
 var (
@@ -171,8 +171,7 @@ func DiffHeldFixed(recorded, current map[string]string) (changed []string, sameS
 	}
 	// If a recorded constant was removed and current defines different constants, allow reopening.
 	if missing > 0 && len(current) > 0 {
-		for k := range keys {
-			name := keys[k]
+		for _, name := range keys {
 			if _, ok := current[name]; !ok {
 				changed = append(changed, name+"="+recorded[name]+"->removed")
 			}

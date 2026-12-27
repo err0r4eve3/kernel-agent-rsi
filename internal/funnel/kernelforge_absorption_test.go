@@ -83,6 +83,29 @@ func TestHotPathAllocsGate(t *testing.T) {
 	if !sr.t1Rejected || sr.rep.ErrorStage != "check" || !containsAll(sr.rep.DiagnosticTrace, "Graph-unsafe hot path", "2 device buffer") {
 		t.Fatalf("expected HotPathAllocs=2 to reject, got rejected=%v stage=%s diag=%q", sr.t1Rejected, sr.rep.ErrorStage, sr.rep.DiagnosticTrace)
 	}
+	// Baseline-relative check: when control allocates 1 buffer, candidate allocating 1 passes, 2 rejects.
+	one := 1
+	srRel := &screenRun{cfg: ScreenConfig{Verifier: v}}
+	srRel.t1CheckCandidate(1, adapter.MeasureResult{Correct: true, HotPathAllocs: &one}, 1)
+	if srRel.t1Rejected {
+		t.Fatalf("candidate matching control HotPathAllocs=1 must not reject: %s", srRel.t1RejectReason)
+	}
+	srRel.t1CheckCandidate(1, adapter.MeasureResult{Correct: true, HotPathAllocs: &two}, 1)
+	if !srRel.t1Rejected {
+		t.Fatal("candidate exceeding control HotPathAllocs=1 with 2 must reject")
+	}
+}
+
+func TestTopUpFWERComparisonsMatchesReplaySubset(t *testing.T) {
+	if got := TopUpFWERComparisons(4, 1); got != 5 {
+		t.Fatalf("expected 4+1=5, got %d", got)
+	}
+	if got := TopUpFWERComparisons(0, 2); got != 3 {
+		t.Fatalf("expected max(2,1+2)=3, got %d", got)
+	}
+	if got := TopUpFWERComparisons(4, 0); got != 4 {
+		t.Fatalf("expected unchanged 4, got %d", got)
+	}
 }
 
 func containsAll(s string, subs ...string) bool {

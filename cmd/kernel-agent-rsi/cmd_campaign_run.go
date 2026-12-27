@@ -506,6 +506,22 @@ func (l *agentLauncher) status(ctx context.Context) (search.CampaignNextView, er
 	return out.(search.CampaignNextView), nil
 }
 
+func (l *agentLauncher) gatewayAuditPath() string {
+	name := "gateway_audit.jsonl"
+	if l.workerID > 0 {
+		name = fmt.Sprintf("gateway_audit-w%d.jsonl", l.workerID)
+	}
+	return filepath.Join(l.service.Root, l.campaign, "sessions", name)
+}
+
+func (l *agentLauncher) gatewayRouteStatePath() string {
+	widStr := ""
+	if l.workerID > 0 {
+		widStr = strconv.Itoa(l.workerID)
+	}
+	return search.WorkerRouteStatePath(filepath.Join(l.service.Root, l.campaign), widStr)
+}
+
 func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, error) {
 	rawUp := strings.TrimSpace(l.proxyUpstream)
 	if rawUp == "" || l.service == nil || l.campaign == "" {
@@ -542,12 +558,12 @@ func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, err
 			ReplaceHeaders: injs,
 		}},
 		DefaultUpstream: rawUp,
-		AuditLogPath:    filepath.Join(l.service.Root, l.campaign, "sessions", "gateway_audit.jsonl"),
+		AuditLogPath:    l.gatewayAuditPath(),
 		CampaignID:      l.campaign,
 		ModelSwitch: gateway.ModelSwitchConfig{
 			StrongModel:    l.model,
 			FastModel:      l.fastModel,
-			RouteStatePath: gateway.RouteStatePath(filepath.Join(l.service.Root, l.campaign)),
+			RouteStatePath: l.gatewayRouteStatePath(),
 		},
 	})
 	if err != nil {
@@ -594,6 +610,7 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	}
 	total := manifest.TotalWorkers
 	if total <= 1 {
+		l.workers = 1
 		single := *l
 		single.workers = 1
 		single.workerID = 0
@@ -648,6 +665,9 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if child.workerID == 1 {
+				defer leadOnce.Do(func() { close(leadDone) })
+			}
 			errs[idx] = child.runSingleWorker(pCtx, total)
 		}()
 	}
@@ -721,7 +741,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 	staged := prestageWorkspaceBaseline(l.workspace, st.Parent.SourcePath)
 	primaryAgent, primaryModel := l.agent, l.model
 	relayReady := map[string]bool{}
-	if (l.agent == "claude" || l.agent == "codex") && len(l.extra) == 0 {
+	if (l.agent == "claude" || l.agent == "codex") && len(l.extra) == 0 && canCrossRelayEndpoints(primaryAgent) {
 		relayReady = probe.CheckAgentCLIReadiness(ctx, []string{"claude", "codex"})
 	}
 	bestGainSeen := st.Parent.GainPct
@@ -770,6 +790,10 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		limit := l.sessionLimit
 		if b := st.Budget; b.MaxWallSeconds != nil {
 			rem := time.Duration(*b.MaxWallSeconds-b.WallSecondsUsed) * time.Second
+			if rem <= 0 {
+				fmt.Fprintf(os.Stderr, "wall-clock budget exhausted before session %d\n", first+n)
+				return nil
+			}
 			if l.sessionLimitExplicit && l.cacheWriteReadRatio > 0 && l.sessionLimit < rem {
 				fmt.Fprintf(os.Stderr, "warning: --session-timeout=%s is shorter than remaining wall budget (%s); fixed timer restarts add cold-start prefix tax (default 2h relies on economic soft rollover)\n", l.sessionLimit, rem)
 			}
@@ -1028,6 +1052,14 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		env = append(env, workerEnv+"="+strconv.Itoa(l.workerID))
 	}
 	env = append(env, extraEnv...)
+	var gwAuditPath string
+	prevAuditEvents := 0
+	if l.service != nil && l.campaign != "" {
+		gwAuditPath = l.gatewayAuditPath()
+		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil {
+			prevAuditEvents = len(evs)
+		}
+	}
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
 		Env:            env,
@@ -1036,10 +1068,9 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	})
 	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, normalizedSessionUsageJSON(rec.Log, res.Stdout)
 	malformed := hasMalformedToolJSONEvent(res.Stdout) || hasMalformedToolJSONEvent(res.Stderr)
-	if !malformed && l.service != nil && l.campaign != "" {
-		gwAuditPath := filepath.Join(l.service.Root, l.campaign, "sessions", "gateway_audit.jsonl")
-		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil {
-			for _, gev := range evs {
+	if !malformed && gwAuditPath != "" {
+		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil && len(evs) > prevAuditEvents {
+			for _, gev := range evs[prevAuditEvents:] {
 				if gev.ErrorKind == "malformed_tool_json" {
 					malformed = true
 					break
@@ -1087,6 +1118,36 @@ func (w *prefixLeadWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// canCrossRelayEndpoints prevents private/custom endpoint runs (e.g. LiteLLM via
+// ANTHROPIC_BASE_URL) from jumping across providers to an external OAuth CLI.
+func canCrossRelayEndpoints(primaryAgent string) bool {
+	hasAnthBase := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) != ""
+	hasOAIBase := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")) != ""
+	if primaryAgent == "claude" && hasAnthBase && !hasOAIBase {
+		return false
+	}
+	if primaryAgent == "codex" && hasOAIBase && !hasAnthBase {
+		return false
+	}
+	return true
+}
+
+func modelMatchesAgent(model, agent string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	if low == "" {
+		return false
+	}
+	switch agent {
+	case "claude":
+		return strings.Contains(low, "claude")
+	case "codex":
+		return strings.Contains(low, "gpt") || strings.Contains(low, "codex") ||
+			strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4")
+	default:
+		return false
+	}
+}
+
 func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel string, extra []string, barrenSessions int, ready map[string]bool) (nextAgent, nextModel string, switched bool) {
 	if barrenSessions < 2 || len(extra) > 0 || (curAgent != "claude" && curAgent != "codex") {
 		return curAgent, curModel, false
@@ -1101,12 +1162,9 @@ func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel strin
 	if alt == primaryAgent {
 		return primaryAgent, primaryModel, true
 	}
-	nextModel = curModel
-	low := strings.ToLower(strings.TrimSpace(curModel))
-	if alt == "codex" && strings.Contains(low, "claude") {
-		nextModel = ""
-	} else if alt == "claude" && (strings.Contains(low, "gpt") || strings.Contains(low, "codex") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4")) {
-		nextModel = ""
+	nextModel = ""
+	if modelMatchesAgent(curModel, alt) {
+		nextModel = curModel
 	}
 	return alt, nextModel, true
 }

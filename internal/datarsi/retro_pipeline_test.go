@@ -211,3 +211,36 @@ func TestRunRetroPipelineStrictPassesRL05OnCleanLedger(t *testing.T) {
 		t.Fatalf("expected ProvenanceSources populated, got %+v", pkt.EvidenceBoundary)
 	}
 }
+
+func TestDistillCampaignReadOnlyLegacyDBAndRound4(t *testing.T) {
+	if got := round4(-0.12346); got != -0.1235 {
+		t.Fatalf("round4(-0.12346) = %v, want -0.1235", got)
+	}
+	if got := round4(0.12346); got != 0.1235 {
+		t.Fatalf("round4(0.12346) = %v, want 0.1235", got)
+	}
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rw, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rw.Close()
+	ro, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	// Legacy DB has no datarsi_trajectories table: ReadOnly distill must succeed without DDL errors.
+	rep, err := DistillCampaign(ctx, ro, DistillConfig{
+		CampaignID: "legacy-camp",
+		Hardware:   HardwareContext{Arch: "gfx1100"},
+		ReadOnly:   true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReadOnly DistillCampaign failed on legacy DB: %v", err)
+	}
+	if rep.Processed != 0 || rep.Admitted != 0 {
+		t.Fatalf("unexpected legacy distill report: %+v", rep)
+	}
+}

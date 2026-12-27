@@ -513,10 +513,12 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err := inspectOnce(ctx, db, a.Campaign, cfg, l.Dir); err != nil {
 		return nil, err
 	}
-	warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
-	if oWarm, closeWarm, werr := s.open(ctx, a.Campaign); werr == nil {
-		s.tryWarmStartVerifiedChampion(ctx, oWarm, campaignArchName(spec.Optimize), spec.Optimize.ControlPath)
-		closeWarm()
+	if !store.IsDisabledPath(spec.Optimize.MemoryRoot) {
+		warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
+		if oWarm, closeWarm, werr := s.open(ctx, a.Campaign); werr == nil {
+			s.tryWarmStartVerifiedChampion(ctx, oWarm, campaignArchName(spec.Optimize), spec.Optimize.ControlPath)
+			closeWarm()
+		}
 	}
 	if werr := gateway.WriteRouteState(l.Dir, gateway.RouteState{
 		Campaign:        a.Campaign,
@@ -1114,7 +1116,18 @@ func (r *optimizeRun) failedDirections(parentSHA, parentSource string) []FailedD
 	if r.cfg.MemoryStore == nil {
 		return nil
 	}
-	rep, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{ParentSHA256: parentSHA, CurrentSource: parentSource})
+	baselineSHA := ""
+	if r.cfg.ControlPath != "" {
+		if raw, rerr := os.ReadFile(r.cfg.ControlPath); rerr == nil && len(raw) > 0 {
+			baselineSHA = hashContent(string(raw))
+		}
+	}
+	rep, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{
+		ParentSHA256:   parentSHA,
+		CurrentSource:  parentSource,
+		Arch:           campaignArchName(r.cfg),
+		BaselineSHA256: baselineSHA,
+	})
 	if err != nil {
 		return nil
 	}
@@ -1437,7 +1450,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	}
 	if s.Terminal() {
 		verdict := resultVerdict(s)
-		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "PROMOTED" && verdict != "GAIN") {
+		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "GAIN") {
 			restoreHint := "Draft preserved in place for quick refinement; to pivot directions from a clean parent, call campaign_restore_parent(path=<file>, parent=\"best\")."
 			out.hints = tools.ClampHints(append(out.hints, restoreHint))
 		}
@@ -2681,6 +2694,17 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		champion = &rep.Champion.Champion
 	}
+	// Freeze closing wall time before writing report.json so the sealed report matches
+	// the persisted closed_at timestamp and every subsequent Finish()/report() read.
+	closedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	if startTime, perr := time.Parse(time.RFC3339Nano, o.contract.StartedAt); perr == nil {
+		if endTime, eerr := time.Parse(time.RFC3339Nano, closedAt); eerr == nil {
+			rep.Budget.WallSecondsUsed = max(int64(0), endTime.Sub(startTime).Milliseconds()/1000)
+			if rep.Budget.MaxWallSeconds != nil && rep.Budget.WallSecondsUsed >= *rep.Budget.MaxWallSeconds {
+				rep.Budget.Exhausted = true
+			}
+		}
+	}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return nil, err
@@ -2702,7 +2726,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err := o.SealFiles(settleCtx, sealExtras...); err != nil {
 		return nil, fmt.Errorf("seal closing report: %w", err)
 	}
-	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
+	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason, closedAt); err != nil {
 		return nil, err
 	}
 	if frozenBudget, berr := o.budget(settleCtx); berr != nil {
@@ -3069,7 +3093,7 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	if err != nil {
 		return out, err
 	}
-	return out, o.applyClaimReview(ctx, &out, false)
+	return out, o.applyClaimReview(ctx, &out, c.State == "closed")
 }
 
 // applyClaimReview withdraws a confirmed champion whose claim the close gate did not positively

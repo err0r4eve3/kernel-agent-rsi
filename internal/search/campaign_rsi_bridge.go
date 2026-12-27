@@ -288,16 +288,6 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 		}
 		// kb_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.
 	}
-	if gained {
-		for _, ref := range appendRefs(nil, sub.EvidenceRefs...) {
-			if !strings.HasPrefix(ref, "pb-") {
-				pbDeltas = append(pbDeltas, store.PlaybookDelta{
-					Action: "add", Scope: o.ID, Section: "verified-evidence", CampaignID: o.ID, SubmissionID: sub.ID,
-					Content: fmt.Sprintf("Evidence %s drove %s (%+.2f%% vs baseline on %s)", ref, sub.Family, baseGain, sub.ID),
-				})
-			}
-		}
-	}
 	if len(pbDeltas) > 0 {
 		if derr := o.DB.ApplyPlaybookDeltas(ctx, pbDeltas); derr != nil {
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_delta_failed", derr)

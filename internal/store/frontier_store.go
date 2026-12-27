@@ -95,19 +95,20 @@ type PlaybookDelta struct {
 
 // ActiveContextRequest bounds KOPE-style active context assembly within a fixed byte budget.
 type ActiveContextRequest struct {
-	CampaignID         string
-	BottleneckTag      string
-	ArchTag            string
-	WaveWidth          int
-	WorkloadTags       []string // canonical tags from inspect_workloads (e.g. sparse_valid, non_unit_stride)
-	RetrievalMode      string   // "q1" | "q2"
-	StrictHardwareVeto bool
-	Scope              string
-	MaxBytes           int
-	MaxPairs           int
-	MaxPitfalls        int
-	MaxBullets         int
-	MaxImportedBullets int // cap on cross-scope / provisional bullets when applicability context is present (default 6)
+	CampaignID            string
+	BottleneckTag         string
+	ArchTag               string
+	WaveWidth             int
+	WorkloadTags          []string // canonical tags from inspect_workloads (e.g. sparse_valid, non_unit_stride)
+	RetrievalMode         string   // "q1" | "q2"
+	StrictHardwareVeto    bool
+	Scope                 string
+	MaxBytes              int
+	MaxPairs              int
+	MaxPitfalls           int
+	MaxBullets            int
+	MaxImportedBullets    int             // cap on cross-scope / provisional bullets when applicability context is present (default 6)
+	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted experience IDs (bare or "exp:"-prefixed)
 }
 
 // PlaybookTransferRequest configures applicability-screened cross-campaign playbook warm-start.
@@ -139,6 +140,7 @@ type ActiveContextResult struct {
 	EdgesIncluded int
 	BulletsUsed   int
 	BulletIDs     []string
+	ExperienceIDs []string
 	Truncated     bool
 }
 
@@ -827,14 +829,24 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		}
 	}
 	if len(ftsTerms) > 0 {
-		if exps, eerr := d.SearchExperience(ctx, strings.Join(ftsTerms, " OR "), 3); eerr == nil {
+		if exps, eerr := d.SearchExperience(ctx, strings.Join(ftsTerms, " OR "), 6); eerr == nil {
+			added := 0
 			for _, ex := range exps {
+				if added >= 3 {
+					break
+				}
+				if req.ExcludedExperienceIDs[ex.ID] || req.ExcludedExperienceIDs["exp:"+ex.ID] {
+					continue
+				}
 				body := ex.Title + " " + ex.Summary + " " + ex.Tags
 				if _, blocked := BulletApplicabilityScore(body, req.ArchTag, req.BottleneckTag, req.WorkloadTags); blocked {
 					continue
 				}
 				chunk := fmt.Sprintf("[EXPERIENCE %s] %s — %s\n", ex.ID, ex.Title, ex.Summary)
-				_ = tryAppend(chunk)
+				if tryAppend(chunk) {
+					out.ExperienceIDs = append(out.ExperienceIDs, ex.ID)
+					added++
+				}
 			}
 		}
 	}

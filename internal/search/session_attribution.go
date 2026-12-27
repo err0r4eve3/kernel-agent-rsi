@@ -192,5 +192,10 @@ func recalledSessionRefs(lh *longHorizonEngine) []string {
 			refs = append(refs, fmt.Sprintf("pair:%d", pid))
 		}
 	}
+	for _, eid := range lh.lastRecalledExpIDs {
+		if eid = strings.TrimSpace(eid); eid != "" {
+			refs = append(refs, "exp:"+eid)
+		}
+	}
 	return refs
 }

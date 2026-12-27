@@ -2,9 +2,11 @@ package search
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -20,6 +22,7 @@ type longHorizonEngine struct {
 	lastEscapeArm         string
 	storeDB               *store.DB
 	campaignID            string
+	rsiDir                string
 	archTag               string
 	waveWidth             int
 	lastResets            int
@@ -27,6 +30,7 @@ type longHorizonEngine struct {
 	activeHint            string
 	lastRecalledPairIDs   []int64
 	lastRecalledBulletIDs []string
+	lastRecalledExpIDs    []string
 	baselineUs            map[int]float64 // shared with optimizeRun, guarded by its mu
 	deferGains            bool            // gains are stored by storeGain after the champion re-test
 }
@@ -386,40 +390,47 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 	if mode == "" {
 		mode = "q2"
 	}
+	var evicted map[string]bool
+	if lh.rsiDir != "" {
+		evicted, _ = kb.LoadRatchetFilter(lh.rsiDir)
+	}
 	ctxRes, err := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
-		CampaignID:         lh.campaignID,
-		BottleneckTag:      bottleneck,
-		ArchTag:            lh.archTag,
-		WaveWidth:          lh.waveWidth,
-		RetrievalMode:      mode,
-		StrictHardwareVeto: lh.archTag != "" || lh.waveWidth > 0,
-		Scope:              "global",
-		MaxBytes:           2400,
-		MaxPairs:           3,
-		MaxPitfalls:        4,
-		MaxBullets:         5,
+		CampaignID:            lh.campaignID,
+		BottleneckTag:         bottleneck,
+		ArchTag:               lh.archTag,
+		WaveWidth:             lh.waveWidth,
+		RetrievalMode:         mode,
+		StrictHardwareVeto:    lh.archTag != "" || lh.waveWidth > 0,
+		Scope:                 "global",
+		MaxBytes:              2400,
+		MaxPairs:              3,
+		MaxPitfalls:           4,
+		MaxBullets:            5,
+		ExcludedExperienceIDs: evicted,
 	})
 	if err != nil {
 		return ""
 	}
 	if strings.TrimSpace(ctxRes.Rendered) == "" && lh.campaignID != "" && lh.archTag != "" {
 		if crossRes, cerr := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
-			BottleneckTag:      bottleneck,
-			ArchTag:            lh.archTag,
-			WaveWidth:          lh.waveWidth,
-			RetrievalMode:      mode,
-			StrictHardwareVeto: true,
-			Scope:              "global",
-			MaxBytes:           2400,
-			MaxPairs:           3,
-			MaxPitfalls:        4,
-			MaxBullets:         5,
+			BottleneckTag:         bottleneck,
+			ArchTag:               lh.archTag,
+			WaveWidth:             lh.waveWidth,
+			RetrievalMode:         mode,
+			StrictHardwareVeto:    true,
+			Scope:                 "global",
+			MaxBytes:              2400,
+			MaxPairs:              3,
+			MaxPitfalls:           4,
+			MaxBullets:            5,
+			ExcludedExperienceIDs: evicted,
 		}); cerr == nil && strings.TrimSpace(crossRes.Rendered) != "" {
 			ctxRes = crossRes
 		}
 	}
 	lh.lastRecalledPairIDs = ctxRes.PairIDs
 	lh.lastRecalledBulletIDs = ctxRes.BulletIDs
+	lh.lastRecalledExpIDs = slices.Clone(ctxRes.ExperienceIDs)
 	return strings.TrimSpace(ctxRes.Rendered)
 }
 

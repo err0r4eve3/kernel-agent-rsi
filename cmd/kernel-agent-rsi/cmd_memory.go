@@ -105,6 +105,14 @@ func cmdMemory(args []string) error {
 	if sub == "rewind-import" {
 		return memoryRewindImport(o)
 	}
+	var cctx cliCampaignCtx
+	var hasCamp bool
+	if sub == "recall" {
+		cctx, hasCamp = resolveCLIActiveCampaign()
+		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+			o.root = cctx.scope.MemoryRoot
+		}
+	}
 
 	c, err := verify.NewClient("")
 	if err != nil {
@@ -123,7 +131,7 @@ func cmdMemory(args []string) error {
 		}
 		return printJSON(map[string]any{"note_writer": o.noteWriter, "dream_only_notes": st.DreamOnlyNotes()})
 	case "append", "verify", "note", "recall", "diff":
-		return memoryEpisodeCmd(st, sub, o)
+		return memoryEpisodeCmd(st, sub, o, cctx, hasCamp)
 	default:
 		return memoryAnalysisCmd(st, sub, o)
 	}
@@ -170,7 +178,7 @@ func memoryRewindImport(o *memoryOptions) error {
 	})
 }
 
-func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions) error {
+func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCampaignCtx, hasCamp bool) error {
 	switch sub {
 	case "append":
 		content := ""
@@ -223,8 +231,10 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions) error {
 	case "recall":
 		hits, err := st.Recall(o.query, o.limit)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "recall", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "recall", map[string]any{"query": o.query}, hits)
 		return printJSON(hits)
 	case "diff":
 		d, err := st.DiffEpisodes(o.id, o.idB)

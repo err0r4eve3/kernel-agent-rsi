@@ -228,3 +228,43 @@ func TestCriticalReviewClaimAndStop(t *testing.T) {
 		t.Fatalf("expected NOT_SUPPORTED after tampering sealed script, got %+v err=%v", tamp, err)
 	}
 }
+
+func TestReviewClaimUseMedianAndTotalTime(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	root := t.TempDir()
+	proto := store.Protocol{Direction: "minimize", MinReplicates: 3, MinWinPct: 1.0, NoiseFloorPct: 0.2}
+	cells := []store.ProtocolCell{
+		{CellIndex: 0, Label: "c0", Weight: 1.0},
+		{CellIndex: 1, Label: "c1", Weight: 1.0},
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-med", Name: "Median", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	// Outliers (1000) skew mean massively; median stays 100 vs 80 (20% reduction on c0) and 200 vs 160 (20% on c1).
+	refArt := writeArtifact(t, root, "ref_m.json", map[string][]float64{
+		"0": {100, 100, 1000},
+		"1": {200, 200, 200},
+	})
+	subArt := writeArtifact(t, root, "sub_m.json", map[string][]float64{
+		"0": {80, 80, 80},
+		"1": {160, 160, 160},
+	})
+	res, err := ReviewClaim(ctx, db, ClaimReviewRequest{
+		CampaignID: "c-med", TargetID: "cand-m", Claim: "Median 20% reduction",
+		ClaimedDeltaPct: 20.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		Protocol: proto, Cells: cells, UseMedian: true, ObjectiveMode: "total_time",
+	})
+	if err != nil || !res.Passed || res.Verdict != "CONFIRMED" {
+		t.Fatalf("expected CONFIRMED under median+total_time, got %+v err=%v", res, err)
+	}
+	// Mean mode rejects the 20% claim due to the 1000 outlier.
+	resMean, err := ReviewClaim(ctx, db, ClaimReviewRequest{
+		CampaignID: "c-med", TargetID: "cand-m2", Claim: "Mean 20% reduction",
+		ClaimedDeltaPct: 20.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		Protocol: proto, Cells: cells, UseMedian: false,
+	})
+	if err != nil || resMean.Passed || resMean.Verdict != "NOT_SUPPORTED" {
+		t.Fatalf("expected NOT_SUPPORTED under mean mode with outlier, got %+v err=%v", resMean, err)
+	}
+}

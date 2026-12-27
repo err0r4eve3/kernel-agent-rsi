@@ -3,6 +3,7 @@ package funnel
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -195,7 +196,27 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		rep.ErrorStage = "sanitizer"
 		rep.DiagnosticTrace = candRes.SanitizerStderr
 		rep.PromotionStats.T1Incorrect = 1
-		s.t1RejectReason = fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
+		reason := fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
+		if cfg.Verifier != nil && strings.TrimSpace(candRes.SanitizerStderr) != "" {
+			if sr, serr := cfg.Verifier.ParseSanitizer(candRes.SanitizerStderr); serr == nil {
+				rep.SanitizerReport = &sr
+				var summaryParts []string
+				if len(sr.HazardCategories) > 0 {
+					summaryParts = append(summaryParts, "categories=["+strings.Join(sr.HazardCategories, ",")+"]")
+				}
+				if len(sr.Excerpts) > 0 {
+					summaryParts = append(summaryParts, "excerpt="+sr.Excerpts[0])
+				}
+				if len(summaryParts) > 0 {
+					summary := strings.Join(summaryParts, " ")
+					reason += ": " + summary
+					if len(rep.DiagnosticTrace) > 400 && !strings.Contains(rep.DiagnosticTrace[:400], summary) {
+						rep.DiagnosticTrace = summary + "\n" + rep.DiagnosticTrace
+					}
+				}
+			}
+		}
+		s.t1RejectReason = reason
 		return
 	}
 	if candRes.CornerChecksPassed != nil && !*candRes.CornerChecksPassed {

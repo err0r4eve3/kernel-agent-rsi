@@ -38,11 +38,14 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 		return
 	}
 	var args struct {
-		Campaign string `json:"campaign"`
-		ID       string `json:"id"`
-		Query    string `json:"query"`
-		Path     string `json:"path"`
-		Format   string `json:"format"`
+		Campaign  string `json:"campaign"`
+		ID        string `json:"id"`
+		ProfileID string `json:"profile_id"`
+		Arch      string `json:"arch"`
+		Backend   string `json:"backend"`
+		Query     string `json:"query"`
+		Path      string `json:"path"`
+		Format    string `json:"format"`
 	}
 	_ = json.Unmarshal(rawArgs, &args)
 	var refs []string
@@ -71,7 +74,17 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 			refs = append(refs, "recall:"+strings.TrimSpace(args.Query))
 		}
 	case "diag_ir":
-		refs = append(refs, "diag_ir:"+nonEmpty(filepath.Base(args.Path), nonEmpty(args.Format, "inline")))
+		label := strings.TrimSpace(args.Format)
+		if p := strings.TrimSpace(args.Path); p != "" {
+			label = filepath.Base(p)
+		}
+		refs = append(refs, "diag_ir:"+nonEmpty(label, "inline"))
+	case "hw_get", "hw_record":
+		refs = append(refs, tool+":"+nonEmpty(strings.TrimSpace(args.ProfileID), nonEmpty(strings.TrimSpace(args.Arch), "list")))
+	case "profile_analyze":
+		refs = append(refs, "profile:"+nonEmpty(strings.TrimSpace(args.Backend), "auto"))
+	case "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint_and_check_patch":
+		refs = append(refs, "diag:"+tool)
 	}
 	recordToDir := func(dir string) {
 		if len(refs) > 0 {
@@ -91,25 +104,12 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 		}
 	}
 	o, closeDB, err := s.open(ctx, args.Campaign)
-	if err == nil {
-		defer closeDB()
-		recordToDir(o.Dir)
+	if err != nil {
+		// Never broadcast ambiguous reads or diag_ir events across multiple active campaigns.
 		return
 	}
-	if strings.TrimSpace(args.Campaign) == "" {
-		db, derr := s.openDB()
-		if derr != nil {
-			return
-		}
-		defer db.Close()
-		active, aerr := db.ActiveCampaigns(ctx)
-		if aerr != nil {
-			return
-		}
-		for _, cid := range active {
-			recordToDir(filepath.Join(s.Root, cid))
-		}
-	}
+	defer closeDB()
+	recordToDir(o.Dir)
 }
 
 func resolveCampaignVerifierRules(root, currentDir string) (dir string, rulesPath string) {
@@ -263,7 +263,7 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 	}
 
 	var pbDeltas []store.PlaybookDelta
-	var kbUpdates []string
+	var ratchetUpdates []string
 	for _, ref := range refs {
 		switch {
 		case strings.HasPrefix(ref, "pb-"):
@@ -276,10 +276,14 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 			}
 		case strings.HasPrefix(ref, "kb:"):
 			if kbID := strings.TrimPrefix(ref, "kb:"); kbID != "" {
-				kbUpdates = append(kbUpdates, kbID)
+				ratchetUpdates = append(ratchetUpdates, kbID)
+			}
+		case strings.HasPrefix(ref, "exp:"):
+			if expID := strings.TrimSpace(strings.TrimPrefix(ref, "exp:")); expID != "" {
+				ratchetUpdates = append(ratchetUpdates, "exp:"+expID)
 			}
 		}
-		// kb_idx:, recall: and diag_ir: refs stay in injected_context_json for the audit trail only.
+		// kb_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.
 	}
 	if gained {
 		for _, ref := range appendRefs(nil, sub.EvidenceRefs...) {
@@ -302,8 +306,8 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_global_failed", perr)
 		}
 	}
-	if len(kbUpdates) > 0 && s != nil && s.Root != "" {
-		evictedIDs, rerr := updateRatchetPool(ctx, store.RSIDir(s.Root), kbUpdates, gained)
+	if len(ratchetUpdates) > 0 && s != nil && s.Root != "" {
+		evictedIDs, rerr := updateRatchetPool(ctx, store.RSIDir(s.Root), ratchetUpdates, gained)
 		if rerr != nil {
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:ratchet_pool_failed", rerr)
 		}

@@ -7,17 +7,27 @@ import (
 )
 
 func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
-	if s.Memory == nil {
-		return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
-	}
 	var args struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
+		Query    string `json:"query"`
+		Limit    int    `json:"limit"`
+		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	hits, err := s.Memory.Recall(args.Query, args.Limit)
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	mem, closeMem, err := s.memoryFor(sc)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	defer closeMem()
+	if mem == nil {
+		return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
+	}
+	hits, err := mem.Recall(args.Query, args.Limit)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}

@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,7 +44,7 @@ type Server struct {
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
 // Includes read-only static resource/spill diagnostics (diag_resource_diff, diag_ptxas) so
 // container environments without hardware PMU counter privileges retain occupancy diagnostics.
-var focusedTools = []string{"kb_search", "kb_get", "hw_get", "profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_ir", "recall"}
+var focusedTools = []string{"kb_search", "kb_get", "hw_get", "hw_record", "profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_ir", "recall"}
 
 func (s *Server) offers(name string) bool {
 	if s.NoFinish && (name == "campaign_finish" || name == "campaign_start") {
@@ -173,7 +174,38 @@ func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
 	return sc, err
 }
 
-func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope) *tools.Registry {
+func isDisabledMemoryRoot(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", "none", "off", "false", "/dev/null":
+		return true
+	}
+	return false
+}
+
+func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error) {
+	memRoot := strings.TrimSpace(sc.MemoryRoot)
+	if isDisabledMemoryRoot(memRoot) {
+		return s.Memory, func() {}, nil
+	}
+	if s.Memory != nil && s.Memory.Root != "" {
+		a1, e1 := filepath.Abs(memRoot)
+		a2, e2 := filepath.Abs(s.Memory.Root)
+		if e1 == nil && e2 == nil && a1 == a2 {
+			return s.Memory, func() {}, nil
+		}
+	}
+	st, err := memory.Open(memRoot, s.Verifier)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return st, func() { _ = st.Close() }, nil
+}
+
+func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope, mem *memory.Store) *tools.Registry {
+	if mem == nil {
+		mem = s.Memory
+	}
+	hwDir := memory.DiscoverPublicHardwareDir(cmp.Or(sc.HardwareDir, s.HardwareDir))
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
 		Policy:            sc.LintPolicy,
 		ArchSpec:          sc.ArchSpec,
@@ -184,8 +216,8 @@ func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.Camp
 		MaxEdits:           math.MaxInt,
 		MaxReplaceBytes:    math.MaxInt,
 		Verifier:           s.Verifier,
-		Memory:             s.Memory,
-		PublicHardwareDirs: []string{memory.DiscoverPublicHardwareDir(s.HardwareDir)},
+		Memory:             mem,
+		PublicHardwareDirs: []string{hwDir},
 		SourceProvider: func() tools.SourceSnapshot {
 			return tools.SourceSnapshot{ParentSource: parentSource, FilePath: filePath}
 		},
@@ -267,11 +299,14 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 		firstText, _ = content[0]["text"].(string)
 	}
 	if res["isError"] != true && s.Campaigns != nil {
-		if robs, ok := s.Campaigns.(contextReadResultObserver); ok &&
-			(name == "kb_get" || name == "kb_search" || name == "recall" || name == "diag_ir") {
-			robs.ObserveContextReadWithResult(context.Background(), name, argsRaw, firstText)
-		} else if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok && (name == "kb_get" || name == "recall") {
-			obs.ObserveContextRead(context.Background(), name, argsRaw)
+		switch name {
+		case "kb_get", "kb_search", "recall", "diag_ir", "hw_get", "hw_record",
+			"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint_and_check_patch":
+			if robs, ok := s.Campaigns.(contextReadResultObserver); ok {
+				robs.ObserveContextReadWithResult(context.Background(), name, argsRaw, firstText)
+			} else if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok && (name == "kb_get" || name == "recall") {
+				obs.ObserveContextRead(context.Background(), name, argsRaw)
+			}
 		}
 	}
 	if res["isError"] != true || s.Campaigns == nil || name == "campaign_friction" || len(content) == 0 {

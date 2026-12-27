@@ -50,10 +50,34 @@ func totalSpaceSize(space TuneSpace) int {
 	return prod
 }
 
+func bindInferredTuneSpace(space TuneSpace) TuneSpace {
+	findKey := func(candidates ...string) string {
+		for _, cand := range candidates {
+			for k := range space.Params {
+				if strings.EqualFold(k, cand) {
+					return k
+				}
+			}
+		}
+		return ""
+	}
+	if space.ThreadsParam == "" {
+		space.ThreadsParam = findKey("THREADS", "BLOCK_THREADS", "NUM_THREADS", "THREADS_PER_BLOCK")
+	}
+	if space.SmemParam == "" {
+		space.SmemParam = findKey("SMEM_BYTES", "SHARED_BYTES", "SHARED_MEM", "SMEM")
+	}
+	if space.RegsParam == "" {
+		space.RegsParam = findKey("MAXNREG", "REGS_PER_THREAD", "NUM_REGS")
+	}
+	return space
+}
+
 func checkStaticFeasibility(params map[string]string, space TuneSpace, arch *verify.ArchSpec) (bool, string) {
 	if arch == nil {
 		return true, ""
 	}
+	space = bindInferredTuneSpace(space)
 	if space.ThreadsParam != "" {
 		if raw, ok := params[space.ThreadsParam]; ok {
 			t, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
@@ -68,11 +92,30 @@ func checkStaticFeasibility(params map[string]string, space TuneSpace, arch *ver
 			}
 		}
 	}
+	for k, raw := range params {
+		if !strings.EqualFold(k, "num_warps") {
+			continue
+		}
+		w, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if err != nil || w == 0 {
+			return false, fmt.Sprintf("invalid %s=%q", k, raw)
+		}
+		warpSize := uint64(32)
+		if arch.WarpSize != nil && *arch.WarpSize > 0 {
+			warpSize = *arch.WarpSize
+		}
+		if arch.MaxThreadsPerCU != nil && *arch.MaxThreadsPerCU > 0 && w*warpSize > *arch.MaxThreadsPerCU {
+			return false, fmt.Sprintf("%s=%d (%d threads) > max_threads_per_cu=%d", k, w, w*warpSize, *arch.MaxThreadsPerCU)
+		}
+	}
 	if space.SmemParam != "" {
 		if raw, ok := params[space.SmemParam]; ok {
 			s, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
 			if err != nil {
 				return false, fmt.Sprintf("invalid %s=%q", space.SmemParam, raw)
+			}
+			if arch.MaxSharedMemPerWorkgroupBytes != nil && *arch.MaxSharedMemPerWorkgroupBytes > 0 && s > *arch.MaxSharedMemPerWorkgroupBytes {
+				return false, fmt.Sprintf("%s=%d > max_shared_mem_per_workgroup_bytes=%d", space.SmemParam, s, *arch.MaxSharedMemPerWorkgroupBytes)
 			}
 			if arch.MaxSharedMemPerCUBytes != nil && *arch.MaxSharedMemPerCUBytes > 0 && s > *arch.MaxSharedMemPerCUBytes {
 				return false, fmt.Sprintf("%s=%d > max_shared_mem_per_cu_bytes=%d", space.SmemParam, s, *arch.MaxSharedMemPerCUBytes)

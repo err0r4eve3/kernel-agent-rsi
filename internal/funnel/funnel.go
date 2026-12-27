@@ -43,6 +43,11 @@ func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
 	if err := cfg.withDefaults(); err != nil {
 		return ScreenReport{}, err
 	}
+	if cfg.OutputDir != "" {
+		if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
+			return ScreenReport{}, err
+		}
+	}
 	cacheRoot := cfg.SharedCacheRoot
 	if cacheRoot == "" {
 		cacheRoot = filepath.Join(cfg.OutputDir, "caches")

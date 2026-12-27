@@ -34,8 +34,17 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 		rep, err = harness.LintKernelWithRules(s.Verifier, args.Content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
-		if s.Memory != nil {
-			ids, err := s.Memory.KnownEpisodeIDs()
+		sc, scErr := s.scope(args.Campaign)
+		if scErr != nil {
+			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
+		}
+		mem, closeMem, merr := s.memoryFor(sc)
+		if merr != nil {
+			return wrapToolResult(map[string]any{"error": merr.Error()}, true)
+		}
+		defer closeMem()
+		if mem != nil {
+			ids, err := mem.KnownEpisodeIDs()
 			if err != nil {
 				return wrapToolResult(map[string]any{"error": err.Error()}, true)
 			}
@@ -132,8 +141,12 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 		ControlIR      string `json:"control_ir"`
 		Format         string `json:"format"`
 		IntendedFamily string `json:"intended_family"`
+		Campaign       string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if _, err := s.scope(args.Campaign); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	candIR := args.IRText

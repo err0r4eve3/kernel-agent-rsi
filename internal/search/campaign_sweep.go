@@ -19,6 +19,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -56,6 +57,8 @@ type CampaignSweepReply struct {
 	T0LintPassed       bool                   `json:"t0_lint_passed"`
 	AllShapesCorrect   bool                   `json:"all_shapes_correct"`
 	CornerChecksPassed bool                   `json:"corner_checks_passed"`
+	SearchStrategy     string                 `json:"search_strategy,omitempty"`
+	PrunedStatic       int                    `json:"pruned_static,omitempty"`
 	GeomeanSpeedup     float64                `json:"geomean_speedup,omitempty"`
 	ParentSpeedup      float64                `json:"parent_speedup,omitempty"`
 	WeightedSOLPct     float64                `json:"weighted_sol_pct,omitempty"`
@@ -388,35 +391,118 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				}
 			}
 			if len(paramGrid) > 0 && r.checkTuneParams(TuneSpace{Params: paramGrid}) == "" {
-				combos := expandSweepAssignments(baseSrc, paramGrid, maxTrials)
+				tuneSpace := TuneSpace{Params: paramGrid, MaxTrials: maxTrials}
 				anchors := selectAnchorCasesWithSmoke(cases, nil, o.Dir)
-				if len(anchors) > 0 && len(combos) > 2 {
-					type anchorHit struct {
-						tid     string
-						candSrc string
-						pmap    map[string]string
-						geo     float64
+				useEagle := totalSpaceSize(tuneSpace) > maxTrials && len(orderedParamKeys(paramGrid)) >= 2
+				var opt *evo.EagleOptimizer
+				var evoSpace evo.Space
+				studyID := "sweep:" + o.ID + ":" + parentID
+				if useEagle {
+					var specs []evo.ParamSpec
+					for _, k := range orderedParamKeys(paramGrid) {
+						vals := paramGrid[k]
+						if len(vals) == 0 {
+							continue
+						}
+						specs = append(specs, evo.ParamSpec{
+							Name:       k,
+							Type:       evo.ParamCategorical,
+							Categories: append([]string(nil), vals...),
+						})
 					}
-					var hits []anchorHit
-					for idx, pmap := range combos {
-						if budgetReached() {
-							break
+					evoSpace = evo.Space{Params: specs}
+					if eopt, eerr := evo.NewEagleOptimizer(evoSpace, evo.EagleConfig{
+						WarmupTrials: min(4, maxTrials),
+					}); eerr == nil {
+						opt = eopt
+						reply.SearchStrategy = "eagle"
+						if o.DB != nil {
+							_ = opt.LoadFromStore(ctx, o.DB, studyID)
 						}
-						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
-							continue
-						}
-						candSrc := renderTemplate(baseSrc, pmap)
-						if seenCanon[equivKey(candSrc)] {
-							continue
-						}
-						tid := fmt.Sprintf("knob%02d", idx+1)
+					} else {
+						useEagle = false
+					}
+				}
+				if !useEagle {
+					reply.SearchStrategy = "grid"
+				}
+				type anchorHit struct {
+					tid     string
+					candSrc string
+					pmap    map[string]string
+					geo     float64
+				}
+				var hits []anchorHit
+				seenAnchor := map[string]bool{}
+				const (
+					skipNone = iota
+					skipInfeasible
+					skipDup
+				)
+				evalCandidate := func(idx int, pmap map[string]string) (obj float64, ok bool, skip int) {
+					if okFeas, _ := checkStaticFeasibility(pmap, tuneSpace, r.cfg.ArchSpec); !okFeas {
+						reply.PrunedStatic++
+						return -1.0, false, skipInfeasible
+					}
+					candSrc := renderTemplate(baseSrc, pmap)
+					canon := equivKey(candSrc)
+					if seenCanon[canon] || seenAnchor[canon] {
+						return -1.0, false, skipDup
+					}
+					tid := fmt.Sprintf("knob%02d", idx+1)
+					if len(anchors) > 0 && (useEagle || maxTrials > 2) {
+						seenAnchor[canon] = true
 						tr, _, _, ok := evalCasesSource(lctx, tid+"-anchor", candSrc, pmap, anchors)
 						reply.TrialsEvaluated++
 						reply.Trials = append(reply.Trials, tr)
 						if ok {
 							hits = append(hits, anchorHit{tid: tid, candSrc: candSrc, pmap: pmap, geo: tr.GeomeanSpeedup})
+							return math.Log(max(tr.GeomeanSpeedup, 1e-6)), true, skipNone
 						}
+						return -1.0, false, skipNone
 					}
+					tr, lats, nsig, ok := evalOneSource(lctx, tid, candSrc, pmap)
+					reply.TrialsEvaluated++
+					reply.Trials = append(reply.Trials, tr)
+					if ok {
+						recordVerified(tid, candSrc, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
+						return math.Log(max(tr.GeomeanSpeedup, 1e-6)), true, skipNone
+					}
+					return -1.0, false, skipNone
+				}
+				if useEagle && opt != nil {
+					attempted := 0
+					for guard := 0; guard < maxTrials*4 && attempted < maxTrials; guard++ {
+						if budgetReached() {
+							break
+						}
+						trialID, parentFlyID, dna := opt.Suggest()
+						pmap := evoSpace.FlattenActive(dna)
+						obj, ok, skip := evalCandidate(attempted, pmap)
+						if skip == skipDup {
+							// Do not mark already-evaluated legal configs as infeasible in Eagle's repulsion pool.
+							continue
+						}
+						if skip == skipInfeasible {
+							opt.Update(trialID, parentFlyID, dna, -1.0, false)
+							continue
+						}
+						attempted++
+						opt.Update(trialID, parentFlyID, dna, obj, ok)
+					}
+					if o.DB != nil {
+						_ = opt.SaveToStore(ctx, o.DB, studyID)
+					}
+				} else {
+					combos := expandSweepAssignments(baseSrc, paramGrid, maxTrials)
+					for idx, pmap := range combos {
+						if budgetReached() {
+							break
+						}
+						_, _, _ = evalCandidate(idx, pmap)
+					}
+				}
+				if len(hits) > 0 {
 					// Promote top-2 anchor winners to full all-shape verification.
 					for i := 0; i < len(hits); i++ {
 						for j := i + 1; j < len(hits); j++ {
@@ -437,27 +523,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						reply.Trials = append(reply.Trials, tr)
 						if ok {
 							recordVerified(h.tid, h.candSrc, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
-						}
-					}
-				} else {
-					for idx, pmap := range combos {
-						if budgetReached() {
-							break
-						}
-						if okFeas, _ := checkStaticFeasibility(pmap, TuneSpace{Params: paramGrid}, r.cfg.ArchSpec); !okFeas {
-							continue
-						}
-						candSrc := renderTemplate(baseSrc, pmap)
-						canon := equivKey(candSrc)
-						if seenCanon[canon] {
-							continue
-						}
-						tid := fmt.Sprintf("knob%02d", idx+1)
-						tr, lats, nsig, ok := evalOneSource(lctx, tid, candSrc, pmap)
-						reply.TrialsEvaluated++
-						reply.Trials = append(reply.Trials, tr)
-						if ok {
-							recordVerified(tid, candSrc, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
 						}
 					}
 				}

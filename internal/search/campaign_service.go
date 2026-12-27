@@ -2682,7 +2682,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
 		return nil, err
 	}
-	s.recordCloseReviews(settleCtx, o, rep, reason)
+	claimExtras := s.recordCloseReviews(settleCtx, o, rep, reason)
 	s.runCloseEpochRSI(settleCtx, o)
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
@@ -2695,7 +2695,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err := os.WriteFile(repPath, append(b, '\n'), 0o644); err != nil {
 		return nil, err
 	}
-	sealExtras := []string{repPath, filepath.Join(o.Dir, "workloads.json")}
+	sealExtras := append([]string{repPath, filepath.Join(o.Dir, "workloads.json")}, claimExtras...)
 	if matches, _ := filepath.Glob(filepath.Join(o.Dir, "eval", "*", "paired.json")); len(matches) > 0 {
 		sealExtras = append(sealExtras, matches...)
 	}
@@ -2703,9 +2703,86 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	return rep, nil
 }
 
-func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaign, rep CampaignReport, closeReason string) {
+func buildClaimArtifactsFromPaired(pairedPath, outDir string, weights map[int]float64) (refPath, subPath string, proto store.Protocol, cells []store.ProtocolCell, err error) {
+	raw, err := os.ReadFile(pairedPath)
+	if err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	var doc struct {
+		Rows []struct {
+			Case    int         `json:"case"`
+			PairsUs [][]float64 `json:"pairs_us"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	refArt := campaign.ArtifactMeasurement{Cells: map[string][]float64{}}
+	subArt := campaign.ArtifactMeasurement{Cells: map[string][]float64{}}
+	minPairs := 0
+	for _, row := range doc.Rows {
+		if len(row.PairsUs) == 0 {
+			continue
+		}
+		var refs, subs []float64
+		for _, pair := range row.PairsUs {
+			if len(pair) < 2 {
+				continue
+			}
+			refs = append(refs, pair[0])
+			subs = append(subs, pair[1])
+		}
+		if len(refs) == 0 {
+			continue
+		}
+		if minPairs == 0 || len(refs) < minPairs {
+			minPairs = len(refs)
+		}
+		key := strconv.Itoa(row.Case)
+		refArt.Cells[key] = refs
+		subArt.Cells[key] = subs
+		w := 1.0
+		if weights != nil {
+			if cw, ok := weights[row.Case]; ok && cw > 0 {
+				w = cw
+			}
+		}
+		cells = append(cells, store.ProtocolCell{CellIndex: row.Case, Label: fmt.Sprintf("case-%d", row.Case), Weight: w})
+	}
+	if len(cells) == 0 || minPairs == 0 {
+		return "", "", store.Protocol{}, nil, errors.New("paired.json has no valid pairs_us rows")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	refPath = filepath.Join(outDir, "claim_reference.json")
+	subPath = filepath.Join(outDir, "claim_subject.json")
+	rb, err := json.MarshalIndent(refArt, "", "  ")
+	if err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	sb, err := json.MarshalIndent(subArt, "", "  ")
+	if err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	if err := proc.WriteFileAtomic(refPath, append(rb, '\n'), 0o644); err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	if err := proc.WriteFileAtomic(subPath, append(sb, '\n'), 0o644); err != nil {
+		return "", "", store.Protocol{}, nil, err
+	}
+	proto = store.Protocol{
+		Direction:     "minimize",
+		MinReplicates: minPairs,
+		MinWinPct:     0.01,
+		NoiseFloorPct: 0.0,
+	}
+	return refPath, subPath, proto, cells, nil
+}
+
+func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaign, rep CampaignReport, closeReason string) []string {
 	if o == nil || o.DB == nil {
-		return
+		return nil
 	}
 	remBudget := 0
 	if rep.Budget.MaxSubmissions != nil {
@@ -2728,31 +2805,57 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 	}); err != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "review:stop_failed", err)
 	}
+	var extraFiles []string
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-		sealErr := o.VerifySealed(ctx)
-		passed := sealErr == nil && rep.Champion.GainPct > 0
-		verdict := "CONFIRMED"
-		findings := "[]"
-		if !passed {
-			verdict = "NOT_SUPPORTED"
-			msg := "claimed confirmed gain <= 0"
-			if sealErr != nil {
-				msg = "seal check failed: " + sealErr.Error()
+		if sealErr := o.VerifySealed(ctx); sealErr != nil {
+			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: "seal check failed: " + sealErr.Error(), TracedTo: "close_claim_gate"}})
+			if _, err := o.DB.InsertReview(ctx, store.Review{
+				CampaignID:   o.ID,
+				Kind:         "claim",
+				TargetID:     rep.Champion.Champion,
+				Verdict:      "NOT_SUPPORTED",
+				Passed:       false,
+				FindingsJSON: string(fb),
+			}); err != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
 			}
-			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: msg, TracedTo: "close_claim_gate"}})
-			findings = string(fb)
+			return nil
 		}
-		if _, err := o.DB.InsertReview(ctx, store.Review{
-			CampaignID:   o.ID,
-			Kind:         "claim",
-			TargetID:     rep.Champion.Champion,
-			Verdict:      verdict,
-			Passed:       passed,
-			FindingsJSON: findings,
+		pairedPath := filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion, "paired.json")
+		refArtPath, subArtPath, proto, cells, berr := buildClaimArtifactsFromPaired(pairedPath, filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion), o.spec.Optimize.CaseWeights)
+		if berr != nil {
+			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: "confirm raw artifact missing or invalid: " + berr.Error(), TracedTo: pairedPath}})
+			if _, err := o.DB.InsertReview(ctx, store.Review{
+				CampaignID:   o.ID,
+				Kind:         "claim",
+				TargetID:     rep.Champion.Champion,
+				Verdict:      "NOT_SUPPORTED",
+				Passed:       false,
+				FindingsJSON: string(fb),
+			}); err != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
+			}
+			return nil
+		}
+		extraFiles = append(extraFiles, refArtPath, subArtPath)
+		if _, err := campaign.ReviewClaim(ctx, o.DB, campaign.ClaimReviewRequest{
+			CampaignID:        o.ID,
+			TargetID:          rep.Champion.Champion,
+			Claim:             rep.Conclusion,
+			ClaimedDeltaPct:   rep.Champion.GainPct,
+			ClaimTolerancePct: 0.5,
+			SubjectArtifact:   subArtPath,
+			ReferenceArtifact: refArtPath,
+			SealRoot:          "/",
+			Protocol:          proto,
+			Cells:             cells,
+			UseMedian:         true,
+			ObjectiveMode:     o.spec.Optimize.ObjectiveMode,
 		}); err != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_failed", err)
 		}
 	}
+	return extraFiles
 }
 
 // report builds the result of the campaign from the ledger alone.

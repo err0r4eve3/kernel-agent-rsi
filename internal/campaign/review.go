@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -57,9 +59,11 @@ type ClaimReviewRequest struct {
 	SealRoot          string               `json:"seal_root,omitempty"`
 	Protocol          store.Protocol       `json:"protocol"`
 	Cells             []store.ProtocolCell `json:"cells"`
+	UseMedian         bool                 `json:"use_median,omitempty"`
+	ObjectiveMode     string               `json:"objective_mode,omitempty"`
 }
 
-func loadArtifactMetrics(path string) (map[int]CellMetric, error) {
+func loadArtifactMetricsMode(path string, useMedian bool) (map[int]CellMetric, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -80,14 +84,29 @@ func loadArtifactMetrics(path string) (map[int]CellMetric, error) {
 		if len(vals) == 0 {
 			continue
 		}
-		sum := 0.0
 		for _, v := range vals {
 			if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 				return nil, fmt.Errorf("artifact %q cell %d contains non-positive or non-finite sample %v", path, idx, v)
 			}
-			sum += v
 		}
-		out[idx] = CellMetric{Value: sum / float64(len(vals)), Replicates: len(vals)}
+		val := 0.0
+		if useMedian {
+			sorted := append([]float64(nil), vals...)
+			sort.Float64s(sorted)
+			mid := len(sorted) / 2
+			if len(sorted)%2 == 1 {
+				val = sorted[mid]
+			} else {
+				val = (sorted[mid-1] + sorted[mid]) / 2.0
+			}
+		} else {
+			sum := 0.0
+			for _, v := range vals {
+				sum += v
+			}
+			val = sum / float64(len(vals))
+		}
+		out[idx] = CellMetric{Value: val, Replicates: len(vals)}
 	}
 	return out, nil
 }
@@ -133,14 +152,14 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 		}
 	}
 
-	subMetrics, err := loadArtifactMetrics(req.SubjectArtifact)
+	subMetrics, err := loadArtifactMetricsMode(req.SubjectArtifact, req.UseMedian)
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read subject artifact: " + err.Error(), TracedTo: req.SubjectArtifact})
 		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
 		return res, nil
 	}
-	refMetrics, err := loadArtifactMetrics(req.ReferenceArtifact)
+	refMetrics, err := loadArtifactMetricsMode(req.ReferenceArtifact, req.UseMedian)
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read reference artifact: " + err.Error(), TracedTo: req.ReferenceArtifact})
@@ -149,6 +168,41 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 	}
 
 	dec := EvaluateDecision(req.Protocol, req.Cells, subMetrics, refMetrics)
+	if strings.EqualFold(strings.TrimSpace(req.ObjectiveMode), "total_time") && dec.Verdict != VerdictInvalid {
+		var wSub, wRef float64
+		for _, c := range req.Cells {
+			if c.Weight <= 0 {
+				continue
+			}
+			wSub += c.Weight * subMetrics[c.CellIndex].Value
+			wRef += c.Weight * refMetrics[c.CellIndex].Value
+		}
+		if wRef > 0 && wSub > 0 {
+			var totalDelta float64
+			if req.Protocol.Direction == "maximize" {
+				totalDelta = 100.0 * (wSub/wRef - 1.0)
+			} else {
+				totalDelta = 100.0 * (1.0 - wSub/wRef)
+			}
+			dec.WeightedGeomeanDeltaPct = &totalDelta
+			if req.Protocol.MaxCellRegressionPct == nil || dec.WorstCellDeltaPct == nil || *dec.WorstCellDeltaPct >= -(*req.Protocol.MaxCellRegressionPct)-fpEps {
+				switch {
+				case totalDelta >= req.Protocol.MinWinPct-fpEps:
+					dec.Verdict = VerdictWin
+					dec.Reason = fmt.Sprintf("weighted total_time +%.2f%% >= min_win_pct %.2f%%", totalDelta, req.Protocol.MinWinPct)
+				case totalDelta > req.Protocol.NoiseFloorPct+fpEps:
+					dec.Verdict = VerdictViable
+					dec.Reason = fmt.Sprintf("weighted total_time +%.2f%% above noise %.2f%% but below win %.2f%%", totalDelta, req.Protocol.NoiseFloorPct, req.Protocol.MinWinPct)
+				case totalDelta < -req.Protocol.NoiseFloorPct-fpEps:
+					dec.Verdict = VerdictLoss
+					dec.Reason = fmt.Sprintf("weighted total_time %.2f%% regressed beyond noise floor -%.2f%%", totalDelta, req.Protocol.NoiseFloorPct)
+				default:
+					dec.Verdict = VerdictNeutral
+					dec.Reason = fmt.Sprintf("weighted total_time delta %.2f%% within noise floor ±%.2f%%", totalDelta, req.Protocol.NoiseFloorPct)
+				}
+			}
+		}
+	}
 	res.Decision = &dec
 	res.RecomputedDeltaPct = dec.WeightedGeomeanDeltaPct
 

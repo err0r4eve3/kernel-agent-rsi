@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,13 +40,29 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 		filePath = resolved
 	}
 	var sc tools.CampaignScope
-	if name == "lint_and_check_patch" { // the other shared tools do not depend on a campaign
+	switch name {
+	case "lint_and_check_patch", "hw_record":
 		var err error
 		if sc, err = s.scope(meta.Campaign); err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
+	case "hw_get":
+		var err error
+		sc, err = s.scope(meta.Campaign)
+		if err != nil {
+			// Keep campaign-less hw_get usable when several campaigns are active (public specs need no campaign).
+			if meta.Campaign != "" || !strings.Contains(err.Error(), "several campaigns are active") {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			sc = tools.CampaignScope{}
+		}
 	}
-	reg := s.sharedToolRegistry(parent, filePath, sc)
+	mem, closeMem, err := s.memoryFor(sc)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	defer closeMem()
+	reg := s.sharedToolRegistry(parent, filePath, sc, mem)
 	tr := reg.Dispatch(context.Background(), name, argsRaw)
 	if !tr.OK && tr.Error != "" {
 		return wrapToolResult(map[string]any{"error": tr.Error}, true)
@@ -94,6 +111,11 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	mem, closeMem, merr := s.memoryFor(sc)
+	if merr != nil {
+		return wrapToolResult(map[string]any{"error": merr.Error()}, true)
+	}
+	defer closeMem()
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
 		ArchSpec:        sc.ArchSpec,
 		Policy:          sc.LintPolicy,
@@ -110,7 +132,7 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 		OracleVersion:   args.OracleVersion,
 		Adapter:         s.Adapter,
 		Verifier:        s.Verifier,
-		MemoryStore:     s.Memory,
+		MemoryStore:     mem,
 		EarlyStopLambda: &lam,
 		VerdictOpts:     verify.VerdictOptions{AllowIdenticalCases: allowIdent},
 	})
@@ -141,14 +163,19 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	if err := s.confine(&args.ParseFile, &args.ArchSpecPath); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
 	var arch *verify.ArchSpec
 	if args.ArchSpecPath == "" {
-		sc, err := s.scope(args.Campaign)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
 		arch = sc.ArchSpec
 	}
+	mem, closeMem, merr := s.memoryFor(sc)
+	if merr != nil {
+		return wrapToolResult(map[string]any{"error": merr.Error()}, true)
+	}
+	defer closeMem()
 	rep, err := profiler.Run(profiler.RunConfig{
 		ArchSpec:     arch,
 		Backend:      args.Backend,
@@ -156,7 +183,7 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 		ArchSpecPath: args.ArchSpecPath,
 		Family:       args.Family,
 		Cases:        args.Cases,
-		MemoryStore:  s.Memory,
+		MemoryStore:  mem,
 		Verifier:     s.Verifier,
 	})
 	if err != nil {
@@ -176,7 +203,11 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	st, err := kb.Load(kb.DiscoverDir(s.KBDir))
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	st, err := kb.Load(kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir)))
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
@@ -212,18 +243,29 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 
 func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 	var args struct {
-		ID  string `json:"id"`
-		Dir string `json:"dir"`
+		ID       string `json:"id"`
+		Dir      string `json:"dir"`
+		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	dir := kb.DiscoverDir(s.KBDir)
-	if args.Dir != "" && args.Dir != dir {
-		if err := s.confine(&args.Dir); err != nil {
+	var dir string
+	if args.Dir != "" {
+		defaultDir := kb.DiscoverDir(s.KBDir)
+		dir = defaultDir
+		if args.Dir != defaultDir {
+			if err := s.confine(&args.Dir); err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			dir = args.Dir
+		}
+	} else {
+		sc, err := s.scope(args.Campaign)
+		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
-		dir = args.Dir
+		dir = kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir))
 	}
 	if strings.TrimSpace(args.ID) == "" {
 		return wrapToolResult(map[string]any{"error": "id is required"}, true)

@@ -311,3 +311,163 @@ echo '{"state":"open"}'
 		t.Errorf("checked %d commands, want start, run and finish:\n%s", n, calls)
 	}
 }
+
+func TestAgentToolsUnboundDynamicScopeAndNoCrossTalk(t *testing.T) {
+	t.Parallel()
+	f := scopedCampaign(t)
+	unbound := f.serve("--tools", "campaign")
+
+	// Unbound focused server offers hw_record.
+	var toolsResp struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	unbound.request("tools/list", nil, &toolsResp)
+	hasHWRecord := false
+	for _, tl := range toolsResp.Tools {
+		if tl.Name == "hw_record" {
+			hasHWRecord = true
+			break
+		}
+	}
+	if !hasHWRecord {
+		t.Fatalf("focused MCP server must expose hw_record")
+	}
+
+	// Ambiguous calls without campaign must fail and must NOT write into c2.
+	ambigCalls := map[string]map[string]any{
+		"recall":    {"query": "tiling"},
+		"kb_get":    {"id": "only-here"},
+		"kb_search": {"query": "tiling"},
+		"hw_record": {"profile_id": "test-prof", "kind": "finding", "summary": "cliff"},
+		"diag_ir":   {"ir_text": "fma.rn.f32 %f1, %f2, %f3, %f4;"},
+	}
+	for name, args := range ambigCalls {
+		got := callText(t, unbound, name, args)
+		if !strings.Contains(got, "several campaigns are active") {
+			t.Errorf("%s without campaign did not reject ambiguity: %s", name, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "c2", "diag_ir_events.jsonl")); err == nil {
+		t.Fatalf("ambiguous diag_ir polluted c2/diag_ir_events.jsonl")
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "c2", "active_context_refs.json")); err == nil {
+		t.Fatalf("ambiguous calls polluted c2/active_context_refs.json")
+	}
+
+	// Explicit campaign="c1" routes kb_get, kb_search, recall, hw_record, and diag_ir strictly to c1.
+	if got := callText(t, unbound, "kb_get", map[string]any{"campaign": "c1", "id": "only-here"}); !strings.Contains(got, "tiling kernel fusion") {
+		t.Errorf("dynamic kb_get failed for c1: %s", got)
+	}
+	if got := callText(t, unbound, "kb_search", map[string]any{"campaign": "c1", "query": "tiling"}); !strings.Contains(got, "only-here") {
+		t.Errorf("dynamic kb_search failed for c1: %s", got)
+	}
+	if got := callText(t, unbound, "recall", map[string]any{"campaign": "c1", "query": "missing"}); got != `{"hits":[]}` {
+		t.Errorf("dynamic recall failed for c1: %s", got)
+	}
+	if got := callText(t, unbound, "diag_ir", map[string]any{"campaign": "c1", "ir_text": "fma.rn.f32 %f1, %f2, %f3, %f4;", "format": "ptx"}); strings.HasPrefix(got, "ERROR") {
+		t.Errorf("dynamic diag_ir failed for c1: %s", got)
+	}
+	if got := callText(t, unbound, "hw_record", map[string]any{"campaign": "c1", "profile_id": "c1-custom", "kind": "finding", "summary": "smem cliff at 48KB", "status": "tentative"}); strings.HasPrefix(got, "ERROR") {
+		t.Errorf("dynamic hw_record failed for c1: %s", got)
+	}
+	if got := callText(t, unbound, "hw_get", map[string]any{"campaign": "c1", "profile_id": "c1-custom"}); !strings.Contains(got, "smem cliff at 48KB") {
+		t.Errorf("dynamic hw_get did not read finding written to c1 memory: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "c1", "diag_ir_events.jsonl")); err != nil {
+		t.Fatalf("expected c1/diag_ir_events.jsonl to be written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "c2", "diag_ir_events.jsonl")); err == nil {
+		t.Fatalf("scoped diag_ir for c1 polluted c2/diag_ir_events.jsonl")
+	}
+	refsBytes, err := os.ReadFile(filepath.Join(f.root, "c1", "active_context_refs.json"))
+	if err != nil {
+		t.Fatalf("expected c1/active_context_refs.json: %v", err)
+	}
+	for _, want := range []string{"kb:only-here", "diag_ir:ptx", "hw_record:c1-custom", "hw_get:c1-custom"} {
+		if !strings.Contains(string(refsBytes), want) {
+			t.Errorf("c1 active_context_refs.json missing %q: %s", want, refsBytes)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "c2", "active_context_refs.json")); err == nil {
+		t.Fatalf("scoped tool calls for c1 polluted c2/active_context_refs.json")
+	}
+}
+
+func TestCLIFallbackHooksScopeRatchetRulesAndTrace(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	kbDir := filepath.Join(f.dir, "mykb")
+	if err := os.MkdirAll(kbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("mykb/keep-card.md", "---\nid: keep-card\ntitle: Keep Card\ntags: [tiling]\narch: [sm_89]\nbackend: generic\n---\n# Keep Card\ntiling keep card.\n")
+	f.write("mykb/drop-card.md", "---\nid: drop-card\ntitle: Drop Card\ntags: [tiling]\narch: [sm_89]\nbackend: generic\n---\n# Drop Card\ntiling drop card.\n")
+	rsiDir := filepath.Join(f.root, "rsi")
+	if err := os.MkdirAll(rsiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rsiDir, "ratchet_evicted.json"), []byte(`[{"id":"drop-card","trials":4,"passes":0}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rsiDir, "verifier_rules.json"), []byte(`[{"id":"ban_custom_hack","pattern":"FORBIDDEN_HACK_TOKEN","severity":"error","description":"banned hack token"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawProf, err := os.ReadFile("../../hardware/profiles/nvidia-l4-sm89.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof struct {
+		ArchSpec json.RawMessage `json:"arch_spec"`
+	}
+	if err := json.Unmarshal(rawProf, &prof); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = f.write("cli.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"mymem","arch_spec":`+string(prof.ArchSpec)+`}`)
+	f.start("--kb-dir", "mykb")
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := exec.Command(testCLIBin(t), args...)
+		cmd.Dir = f.dir
+		cmd.Env = append(os.Environ(), "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN_ROOT="+f.root)
+		if f.verify != "" {
+			cmd.Env = append(cmd.Env, "KARSI_VERIFY_BIN="+f.verify)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// 1. kb search applies campaign kb_dir and ratchet_evicted.json, recording refs.
+	out, err := runCLI("kb", "search", "tiling")
+	if err != nil {
+		t.Fatalf("cli kb search failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "keep-card") || strings.Contains(out, "drop-card") {
+		t.Fatalf("cli kb search did not apply ratchet filter: %s", out)
+	}
+
+	// 2. lint kernel enforces evolved verifier_rules.json from active campaign scope.
+	badKernel := f.write("bad.cu", "int main() { /* FORBIDDEN_HACK_TOKEN */ return 0; }\n")
+	lintOut, lintErr := runCLI("lint", "kernel", badKernel)
+	if lintErr == nil || !strings.Contains(lintOut, "ban_custom_hack") {
+		t.Fatalf("cli lint kernel did not enforce evolved verifier rule: err=%v out=%s", lintErr, lintOut)
+	}
+
+	// 3. diag ir appends to active campaign diag_ir_events.jsonl.
+	irFile := f.write("cand.ptx", "fma.rn.f32 %f1, %f2, %f3, %f4;\n")
+	irOut, irErr := runCLI("diag", "ir", "--file", irFile, "--format", "ptx")
+	if irErr != nil {
+		t.Fatalf("cli diag ir failed: %v\n%s", irErr, irOut)
+	}
+	if _, serr := os.Stat(filepath.Join(f.root, "c1", "diag_ir_events.jsonl")); serr != nil {
+		t.Fatalf("expected cli diag ir to write c1/diag_ir_events.jsonl: %v", serr)
+	}
+	refsBytes, rerr := os.ReadFile(filepath.Join(f.root, "c1", "active_context_refs.json"))
+	if rerr != nil {
+		t.Fatalf("expected c1/active_context_refs.json: %v", rerr)
+	}
+	if !strings.Contains(string(refsBytes), "kb:keep-card") || !strings.Contains(string(refsBytes), "diag_ir:cand.ptx") {
+		t.Fatalf("expected CLI attribution refs in active_context_refs.json, got: %s", refsBytes)
+	}
+}

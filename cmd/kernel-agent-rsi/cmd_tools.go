@@ -42,19 +42,33 @@ func cmdProfile(args []string) error {
 		return err
 	}
 	defer c.Close()
+	cctx, hasCamp := resolveCLIActiveCampaign()
 	var st *memory.Store
-	if *memRoot != "" {
-		st, err = memory.Open(*memRoot, c)
+	resolvedMem := *memRoot
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+		resolvedMem = cctx.scope.MemoryRoot
+	}
+	if resolvedMem != "" {
+		st, err = memory.Open(resolvedMem, c)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "profile_analyze", err)
 			return err
 		}
 		defer st.Close()
 	}
-
+	var campArch *verify.ArchSpec
+	if *archSpec == "" && hasCamp {
+		campArch = cctx.scope.ArchSpec
+	}
 	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
-		arch, aerr := profiler.LoadArchSpec(*archSpec)
-		if aerr != nil {
-			return aerr
+		arch := campArch
+		if *archSpec != "" {
+			var aerr error
+			arch, aerr = profiler.LoadArchSpec(*archSpec)
+			if aerr != nil {
+				observeCLIError(cctx, hasCamp, "profile_analyze", aerr)
+				return aerr
+			}
 		}
 		res := profiler.RunCascade(profiler.CascadeConfig{
 			Base: profiler.RunConfig{
@@ -74,6 +88,7 @@ func cmdProfile(args []string) error {
 			ExplicitBackend: "auto",
 			CacheDir:        *cacheDir,
 		})
+		observeCLIRead(cctx, hasCamp, "profile_analyze", map[string]any{"backend": *backend, "parse_file": *parseFile}, res)
 		return printJSON(res)
 	}
 
@@ -81,6 +96,7 @@ func cmdProfile(args []string) error {
 		Backend:      *backend,
 		ProfilerBin:  *profilerBin,
 		ParseFile:    *parseFile,
+		ArchSpec:     campArch,
 		ArchSpecPath: *archSpec,
 		Command:      fs.Args(),
 		CustomCmd:    customCmd,
@@ -92,8 +108,10 @@ func cmdProfile(args []string) error {
 		Verifier:     c,
 	})
 	if err != nil {
+		observeCLIError(cctx, hasCamp, "profile_analyze", err)
 		return err
 	}
+	observeCLIRead(cctx, hasCamp, "profile_analyze", map[string]any{"backend": *backend, "parse_file": *parseFile}, rep)
 	return printJSON(rep)
 }
 
@@ -135,8 +153,14 @@ func cmdKB(args []string) error {
 	flagArgs, posArgs := reorderTrailingFlags(args[1:])
 	_ = fs.Parse(flagArgs)
 	posArgs = append(posArgs, fs.Args()...)
-	st, err := kb.Load(kb.DiscoverDir(*dir))
+	cctx, hasCamp := resolveCLIActiveCampaign()
+	kbDir := *dir
+	if kbDir == "" && hasCamp {
+		kbDir = cctx.scope.KBDir
+	}
+	st, err := kb.Load(kb.DiscoverDir(kbDir))
 	if err != nil {
+		observeCLIError(cctx, hasCamp, "kb_"+sub, err)
 		return err
 	}
 	switch sub {
@@ -152,22 +176,38 @@ func cmdKB(args []string) error {
 		}
 		c, ok := st.Get(want)
 		if !ok {
-			return fmt.Errorf("kb card %q not found", want)
+			err := fmt.Errorf("kb card %q not found", want)
+			observeCLIError(cctx, hasCamp, "kb_get", err)
+			return err
 		}
+		observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, c)
 		return printJSON(c)
 	case "search":
 		q := strings.TrimSpace(*query)
 		if q == "" && len(posArgs) > 0 {
 			q = strings.TrimSpace(strings.Join(posArgs, " "))
 		}
-		if strings.TrimSpace(*arch) != "" {
-			return printJSON(st.SearchWithOptions(q, kb.SearchOptions{
-				Limit:           *limit,
-				MaxSnippetRunes: kb.DefaultSnippetRunes,
-				RequireArch:     strings.TrimSpace(*arch),
-			}))
+		var sopts kb.SearchOptions
+		if hasCamp {
+			if scOpts, serr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); serr == nil {
+				sopts = scOpts
+			}
 		}
-		return printJSON(st.Search(q, *limit))
+		if len(sopts.ExcludeCardIDs) == 0 && len(sopts.RatchetMultipliers) == 0 {
+			rsiRoot := defaultCampaignRoot()
+			if hasCamp && cctx.svc != nil {
+				rsiRoot = cctx.svc.Root
+			}
+			sopts.ExcludeCardIDs, sopts.RatchetMultipliers = kb.LoadRatchetFilter(store.RSIDir(rsiRoot))
+		}
+		sopts.Limit = *limit
+		sopts.MaxSnippetRunes = kb.DefaultSnippetRunes
+		if strings.TrimSpace(*arch) != "" {
+			sopts.RequireArch = strings.TrimSpace(*arch)
+		}
+		hits := st.SearchWithOptions(q, sopts)
+		observeCLIRead(cctx, hasCamp, "kb_search", map[string]any{"query": q}, map[string]any{"hits": hits})
+		return printJSON(hits)
 	default:
 		return fmt.Errorf("unknown kb subcommand %q (want search|get|list)", sub)
 	}

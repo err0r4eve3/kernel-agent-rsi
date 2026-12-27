@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -160,11 +162,25 @@ func cmdLint(args []string) error {
 		return err
 	}
 	var rep verify.LintReport
+	cctx, hasCamp := resolveCLIActiveCampaign()
 	switch sub {
 	case "kernel":
-		rep, err = c.LintKernel(string(b), nil)
+		rep, err = harness.LintKernelWithRules(c, string(b), cctx.scope.LintPolicy, cctx.scope.ArchSpec, activeCLIVerifierRules(cctx, hasCamp))
 	case "memory":
-		rep, err = c.LintMemory(string(b), verify.MemoryLintConfig{})
+		cfg := verify.MemoryLintConfig{}
+		if hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+			if st, merr := memory.Open(cctx.scope.MemoryRoot, c); merr == nil {
+				if ids, ierr := st.KnownEpisodeIDs(); ierr == nil {
+					if len(ids) == 0 {
+						cfg.KnownEpisodeIDs = []string{"__empty_store_no_episodes__"}
+					} else {
+						cfg.KnownEpisodeIDs = ids
+					}
+				}
+				_ = st.Close()
+			}
+		}
+		rep, err = c.LintMemory(string(b), cfg)
 	case "ledger":
 		rep, err = c.LintLedger(string(b), 40, 64)
 	case "kb":
@@ -175,6 +191,7 @@ func cmdLint(args []string) error {
 		return fmt.Errorf("unknown lint domain %q", sub)
 	}
 	if err != nil {
+		observeCLIError(cctx, hasCamp, "lint", err)
 		return err
 	}
 	if err := printJSON(rep); err != nil {
@@ -209,6 +226,7 @@ func cmdDiag(args []string) error {
 		return err
 	}
 	defer c.Close()
+	cctx, hasCamp := resolveCLIActiveCampaign()
 
 	if sub == "resource-diff" {
 		if *ctrlLog == "" || *candLog == "" {
@@ -233,6 +251,8 @@ func cmdDiag(args []string) error {
 				return err
 			}
 			arch = &spec
+		} else if hasCamp {
+			arch = cctx.scope.ArchSpec
 		}
 		var tpbPtr, gridPtr *uint64
 		if *threads > 0 {
@@ -243,8 +263,10 @@ func cmdDiag(args []string) error {
 		}
 		rep, err := c.DiffCompilerResources(string(cb), string(nb), arch, tpbPtr, gridPtr)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_resource_diff", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_resource_diff", map[string]any{"path": *candLog}, rep)
 		return printJSON(rep)
 	}
 
@@ -259,39 +281,50 @@ func cmdDiag(args []string) error {
 	case "ptxas":
 		rep, err := c.ParsePtxas(string(raw))
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_ptxas", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_ptxas", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
 	case "sanitizer":
 		rep, err := c.ParseSanitizer(string(raw))
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_sanitizer", err)
 			return err
 		}
 		return printJSON(rep)
 	case "compiler":
 		rep, err := c.ParseCompilerDiag(string(raw), 8)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_compiler", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_compiler", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
 	case "numerical":
 		var wp *uint64
 		if *warpSize > 0 {
 			wp = warpSize
+		} else if hasCamp && cctx.scope.ArchSpec != nil && cctx.scope.ArchSpec.WarpSize != nil && *cctx.scope.ArchSpec.WarpSize > 0 {
+			w := *cctx.scope.ArchSpec.WarpSize
+			wp = &w
 		}
 		rep, err := c.DiagnoseNumerical(verify.NumericalDiagRequest{
 			CheckStderr:    string(raw),
 			TargetWarpSize: wp,
 		})
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_numerical", err)
 			return err
 		}
 		return printJSON(rep)
 	case "ir":
 		rep, err := c.DiagnoseIR(string(raw), *irFormat)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_ir", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_ir", map[string]any{"path": *file, "format": *irFormat}, rep)
 		return printJSON(rep)
 	case "ir-diff":
 		if *ctrlFile == "" {
@@ -303,8 +336,10 @@ func cmdDiag(args []string) error {
 		}
 		rep, err := c.DiffLoweredIR(string(cb), string(raw), *irFormat, *irFamily)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "diag_ir", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_ir", map[string]any{"path": *file, "format": *irFormat}, rep)
 		return printJSON(rep)
 	default:
 		return fmt.Errorf("unknown diag subcommand %q", sub)

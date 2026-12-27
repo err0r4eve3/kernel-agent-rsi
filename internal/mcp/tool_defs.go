@@ -38,16 +38,16 @@ func defaultMCPAnnotations(name string) *tools.ToolAnnotations {
 // For source-editing tools, MCP takes the parent as path or source.
 func (s *Server) sharedToolDefs() []map[string]any {
 	var defs []map[string]any
-	for _, def := range s.sharedToolRegistry("", "", tools.CampaignScope{}).MCPTools() {
+	for _, def := range s.sharedToolRegistry("", "", tools.CampaignScope{}, nil).MCPTools() {
 		name, _ := def["name"].(string)
+		props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
 		if name == "lint_and_check_patch" || name == "read_hashlines" {
-			props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
 			props["path"] = map[string]any{"type": "string", "description": "File to read the parent source from. Give either path or source."}
 			props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
 			delete(props, "file_path")
-			if name == "lint_and_check_patch" {
-				props["campaign"] = campaignArg()
-			}
+		}
+		if name == "lint_and_check_patch" || name == "hw_get" || name == "hw_record" {
+			props["campaign"] = campaignArg()
 		}
 		defs = append(defs, def)
 	}
@@ -66,8 +66,9 @@ func memoryToolDefs() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer", "default": 5},
+					"query":    map[string]any{"type": "string"},
+					"limit":    map[string]any{"type": "integer", "default": 5},
+					"campaign": campaignArg(),
 				},
 				"required": []string{"query"},
 			},
@@ -157,8 +158,9 @@ func knowledgeToolDefs() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id":  map[string]any{"type": "string"},
-					"dir": map[string]any{"type": "string"},
+					"id":       map[string]any{"type": "string"},
+					"dir":      map[string]any{"type": "string"},
+					"campaign": campaignArg(),
 				},
 				"required": []string{"id"},
 			},
@@ -218,6 +220,7 @@ func diagnosisToolDefs() []map[string]any {
 					"control_ir":      map[string]any{"type": "string", "description": "Optional inline control/parent IR text for realization diff."},
 					"format":          map[string]any{"type": "string", "description": "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|riscv-v."},
 					"intended_family": map[string]any{"type": "string", "description": "Optional intended transformation family (e.g. interleave, pipeline, tree-reduce, remat, recolor)."},
+					"campaign":        campaignArg(),
 				},
 			},
 		},

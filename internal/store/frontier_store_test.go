@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -328,5 +330,40 @@ func TestCrossCampaignApplicabilityScreeningAndProvisionalDemotion(t *testing.T)
 	}
 	if dstActive != 5 {
 		t.Fatalf("expected 5 remaining dst_gfx provisional bullets after 1 conflict deactivation, got %d", dstActive)
+	}
+}
+
+func TestAssembleActiveContextExperienceIDsAndExclusion(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "exp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, id := range []string{"exp-keep", "exp-drop"} {
+		if err := db.PutExperience(ctx, ExperienceEntry{
+			ID:      id,
+			TaskID:  "t1",
+			Title:   id + " tiling",
+			Summary: "sm_89 tiling note " + id,
+			Tags:    "sm_89 tiling",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		ArchTag:               "sm_89",
+		BottleneckTag:         "tiling",
+		MaxBytes:              2048,
+		ExcludedExperienceIDs: map[string]bool{"exp:exp-drop": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ExperienceIDs) != 1 || res.ExperienceIDs[0] != "exp-keep" {
+		t.Fatalf("expected only exp-keep in ExperienceIDs, got %v (rendered=%q)", res.ExperienceIDs, res.Rendered)
+	}
+	if strings.Contains(res.Rendered, "exp-drop") {
+		t.Fatalf("excluded experience leaked into rendered context:\n%s", res.Rendered)
 	}
 }

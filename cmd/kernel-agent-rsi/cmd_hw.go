@@ -68,17 +68,27 @@ func cmdHW(args []string) error {
 		return err
 	}
 
+	cctx, hasCamp := resolveCLIActiveCampaign()
+	resolvedMem := *memRoot
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+		resolvedMem = cctx.scope.MemoryRoot
+	}
+	resolvedPub := *publicDir
+	if !flagWasSet(fs, "public-dir") && hasCamp && cctx.scope.HardwareDir != "" {
+		resolvedPub = cctx.scope.HardwareDir
+	}
+
 	vc, err := verify.NewClient("")
 	if err != nil {
 		return err
 	}
 	defer vc.Close()
-	st, err := memory.Open(*memRoot, vc)
+	st, err := memory.Open(resolvedMem, vc)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	pubDir := memory.DiscoverPublicHardwareDir(*publicDir)
+	pubDir := memory.DiscoverPublicHardwareDir(resolvedPub)
 
 	switch sub {
 	case "probe":
@@ -116,8 +126,10 @@ func cmdHW(args []string) error {
 	case "list":
 		profiles, err := st.ListHardwareProfiles(pubDir)
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "hw_get", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "hw_get", map[string]any{}, profiles)
 		return printJSON(profiles)
 
 	case "show":
@@ -136,11 +148,15 @@ func cmdHW(args []string) error {
 			prof, found, err = st.MatchHardwareProfile(envFingerprintFromSnapshot(snap), pubDir)
 		}
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "hw_get", err)
 			return err
 		}
 		if !found {
-			return fmt.Errorf("no matching hardware profile found (id=%q, public_dir=%q)", *profileID, pubDir)
+			err := fmt.Errorf("no matching hardware profile found (id=%q, public_dir=%q)", *profileID, pubDir)
+			observeCLIError(cctx, hasCamp, "hw_get", err)
+			return err
 		}
+		observeCLIRead(cctx, hasCamp, "hw_get", map[string]any{"profile_id": prof.ID}, prof.ID)
 		switch strings.ToLower(strings.TrimSpace(*format)) {
 		case "summary":
 			fmt.Println(prof.CompactSummary(*maxBytes))
@@ -191,8 +207,10 @@ func cmdHW(args []string) error {
 				Evidence:  rawEvidence,
 			})
 			if err != nil {
+				observeCLIError(cctx, hasCamp, "hw_record", err)
 				return err
 			}
+			observeCLIRead(cctx, hasCamp, "hw_record", map[string]any{"profile_id": saved.ID}, saved.ID)
 			return printJSON(saved)
 		}
 		if strings.TrimSpace(*key) == "" {
@@ -209,8 +227,10 @@ func cmdHW(args []string) error {
 			Notes:     *notes,
 		})
 		if err != nil {
+			observeCLIError(cctx, hasCamp, "hw_record", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "hw_record", map[string]any{"profile_id": saved.ID}, saved.ID)
 		return printJSON(saved)
 
 	case "import":

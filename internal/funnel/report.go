@@ -43,6 +43,7 @@ type ScreenReport struct {
 	ByteFloorReports    map[int]verify.ByteFloorResult `json:"byte_floor_reports,omitempty"`
 	RooflineReports     map[int]verify.RooflineResult  `json:"roofline_reports,omitempty"`
 	PtxasReport         *verify.PtxasReport            `json:"ptxas_report,omitempty"`
+	SanitizerReport     *verify.SanitizerReport        `json:"sanitizer_report,omitempty"`
 	CompilerDiag        *verify.CompilerDiagReport     `json:"compiler_diag,omitempty"`
 	ResourceDiff        *verify.ResourceDiffReport     `json:"resource_diff,omitempty"`
 	ISAGate             *ISAGateReport                 `json:"isa_gate,omitempty"`

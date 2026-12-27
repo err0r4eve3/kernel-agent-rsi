@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // Strategy selects the candidate parent-selection topology.
@@ -686,11 +688,7 @@ func (a *Archive) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
 }
 
 // LoadArchive restores a previously saved archive and rebuilds lookup maps and island grids.

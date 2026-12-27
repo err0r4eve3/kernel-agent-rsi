@@ -150,29 +150,7 @@ func applyFusedSubmitEdits(candPath, parentID, parentPath, parentSrc string, edi
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(candPath), 0o755); err != nil {
-		return 0, "", "", "", "", err
-	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(candPath), ".karsi-fused-*")
-	if err != nil {
-		return 0, "", "", "", "", err
-	}
-	tmpName := tmpFile.Name()
-	if _, err := tmpFile.WriteString(nextSrc); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpName)
-		return 0, "", "", "", "", err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return 0, "", "", "", "", err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = os.Remove(tmpName)
-		return 0, "", "", "", "", err
-	}
-	if err := os.Rename(tmpName, candPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := proc.WriteFileAtomic(candPath, []byte(nextSrc), 0o644); err != nil {
 		return 0, "", "", "", "", err
 	}
 	return len(allOps), appliedFrom, method, hypothesis, economyHint, nil
@@ -296,24 +274,7 @@ func saveTeamInboxLocked(campaignDir string, st teamInboxState) {
 	if err != nil {
 		return
 	}
-	tmpFile, err := os.CreateTemp(campaignDir, ".team-inbox-*.tmp")
-	if err != nil {
-		return
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.Write(b); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return
-	}
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, filepath.Join(campaignDir, teamInboxFilename)); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = proc.WriteFileAtomic(filepath.Join(campaignDir, teamInboxFilename), b, 0o644)
 }
 
 // recordAndCollectTeamDelta implements SoL-Pi Swarm's tool-return piggyback inbox across

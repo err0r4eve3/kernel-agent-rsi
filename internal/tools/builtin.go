@@ -59,7 +59,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			"properties": map[string]any{
 				"candidate_source": map[string]any{
 					"type":        "string",
-					"description": "Optional full rewritten kernel source (allowed in interactive GPU tool-loop mode).",
+					"description": "Optional full rewritten kernel source, checked instead of edits.",
 				},
 				"edits": map[string]any{
 					"type":        "array",
@@ -67,8 +67,9 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"search":  map[string]any{"type": "string"},
-							"replace": map[string]any{"type": "string"},
+							"search":       map[string]any{"type": "string"},
+							"replace":      map[string]any{"type": "string"},
+							"expect_count": map[string]any{"type": "integer", "description": "Expected match count (default 1)."},
 						},
 						"required": []string{"search", "replace"},
 					},
@@ -104,7 +105,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			CandidateSource string             `json:"candidate_source"`
 			Edits           []patch.EditOp     `json:"edits"`
 			HashlineEdits   []patch.HashlineOp `json:"hashline_edits"`
-			ParamOverrides  map[string]string  `json:"param_overrides"`
+			ParamOverrides  ParamValues        `json:"param_overrides"`
 			AutoFix         *bool              `json:"autofix"`
 			Diagnostic      string             `json:"diagnostic"`
 			Source          string             `json:"source"`
@@ -373,6 +374,10 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 }
 
 func buildReadHashlinesResult(src, fileName string, reqStart, reqEnd, maxWindow int) any {
+	sourceArg := "source=<same source>" // every call names its source again: the server keeps none
+	if fileName != "" {
+		sourceArg = fmt.Sprintf("path=%q", fileName)
+	}
 	totalLines := 0
 	if src != "" {
 		totalLines = len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
@@ -415,8 +420,8 @@ func buildReadHashlinesResult(src, fileName string, reqStart, reqEnd, maxWindow 
 			}
 		}
 		hint := fmt.Sprintf(
-			"Source has %d lines (> %d-line window), auto-downgraded to symbol outline (%d symbols) plus lines 1..%d and %d..%d preview. To read an editable symbol with hash anchors, pass explicit bounds: read_hashlines(start_line=%d, end_line=%d)",
-			totalLines, maxWindow, symCount, headPreview, tailStart, totalLines, exStart, exEnd,
+			"Source has %d lines (> %d-line window), auto-downgraded to symbol outline (%d symbols) plus lines 1..%d and %d..%d preview. To read an editable symbol with hash anchors, pass explicit bounds: read_hashlines(%s, start_line=%d, end_line=%d)",
+			totalLines, maxWindow, symCount, headPreview, tailStart, totalLines, sourceArg, exStart, exEnd,
 		)
 		return WithHints(out, hint)
 	}
@@ -443,8 +448,8 @@ func buildReadHashlinesResult(src, fileName string, reqStart, reqEnd, maxWindow 
 		out["truncated"] = true
 		out["next_start_line"] = end + 1
 		hint := fmt.Sprintf(
-			"Returned lines %d..%d of %d (%d lines remaining). If the target section lies further down, fetch the next slice: read_hashlines(start_line=%d, end_line=%d)",
-			start, end, totalLines, totalLines-end, end+1, min(totalLines, end+maxWindow),
+			"Returned lines %d..%d of %d (%d lines remaining). If the target section lies further down, fetch the next slice: read_hashlines(%s, start_line=%d, end_line=%d)",
+			start, end, totalLines, totalLines-end, sourceArg, end+1, min(totalLines, end+maxWindow),
 		)
 		return WithHints(out, hint)
 	}

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -66,17 +65,6 @@ func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
 	return false
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	return syscall.Kill(pid, 0) == nil
-}
-
 // Inspect returns the structured liveness state of the configured job.
 func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	if ctx == nil {
@@ -97,7 +85,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 		}
 		if b, err := os.ReadFile(filepath.Join(abs, "job.pid")); err == nil {
 			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-			if pidAlive(pid) && !p.heartbeatExpired(ctx, pid) {
+			if proc.PIDAlive(pid) && !p.heartbeatExpired(ctx, pid) {
 				return LivenessStatus{State: "RUNNING", PID: pid}, nil
 			}
 			return LivenessStatus{State: "EXITED_WITHOUT_CODE", PID: pid}, nil
@@ -109,7 +97,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", shellQuote(p.Config.RemoteDir))
+	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", proc.ShellQuote(p.Config.RemoteDir))
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: []string{"ssh", "--", p.Config.SSHHost, script},
 		Timeout: timeout,

@@ -86,9 +86,9 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// createSandboxOutsideHome ensures gate replay runs outside $HOME so ambient user
+// CreateSandboxOutsideHome ensures gate replay runs outside $HOME so ambient user
 // instructions (e.g. ~/.claude/CLAUDE.md) cannot contaminate control arms.
-func createSandboxOutsideHome() (string, bool, error) {
+func CreateSandboxOutsideHome() (string, bool, error) {
 	home, _ := os.UserHomeDir()
 	absHome, _ := filepath.Abs(home)
 	base := os.TempDir()
@@ -165,7 +165,7 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		return GateReceipt{}, fmt.Errorf("read staging notes: %w", err)
 	}
 
-	sandbox, outsideHome, err := createSandboxOutsideHome()
+	sandbox, outsideHome, err := CreateSandboxOutsideHome()
 	if err != nil {
 		return GateReceipt{}, err
 	}

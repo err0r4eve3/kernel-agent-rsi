@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -162,7 +163,8 @@ func classifyBoardStep(s store.Submission, ex rawBoardExtra, ratchet float64) (B
 
 func gainPctToSpeedup(pct float64) float64 {
 	if pct > 0 && pct < 99.99 {
-		return roundAudit(1.0 / (1.0 - pct/100.0))
+		ratio, _ := memory.SpeedupFromReductionPct(pct)
+		return roundAudit(ratio)
 	}
 	return 0
 }

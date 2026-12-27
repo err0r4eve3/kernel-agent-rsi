@@ -529,7 +529,7 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 				reasons = append(reasons, "resident worker: "+trimMax(perr.Error(), 400))
 			}
 		} else {
-			reasons = append(reasons, "no resident worker is configured (--resident-cmd)")
+			reasons = append(reasons, "no resident worker is configured (resident_cmd in the campaign config)")
 		}
 		if len(tmpl) > 0 {
 			if p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev); strings.TrimSpace(p) != "" {

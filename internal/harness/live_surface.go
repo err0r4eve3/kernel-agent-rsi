@@ -20,7 +20,7 @@ const DefaultCampaignPromptTemplate = `Optimize the GPU kernel of campaign "{cam
 4. Anchor both initial and post-champion edits on profiler-verified hotspots (baseline_profile and next_state.hotspot_profile sub-kernel % share + bottleneck + lowered-IR diagnostics); pass profile=true on campaign_submit when diagnosing an unexplained slowdown. Keep internal reasoning concise (target <1500 tokens per turn) and emit Edit + campaign_submit directly. Pull kb_get(id), diag_resource_diff, ablate, or campaign_sweep ON DEMAND only when signaled. Iterate surgical edits until the budget is exhausted. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
 
 Rules: only ledger numbers count. Never edit the evaluation adapter, baseline, or campaign directory. Report workflow bugs once via campaign_friction (0 quota).
-If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|sweep|result|friction --root {root} --campaign "{campaign}"`
+If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|restore-parent|sweep|result|friction --root {root} --campaign "{campaign}"`
 
 // HintPolicy governs active weak-model guardrails inside CampaignService (hint_policy.json).
 type HintPolicy struct {

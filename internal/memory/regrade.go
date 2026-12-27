@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -90,7 +91,7 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 	if err != nil {
 		return RegradeArtifact{}, err
 	}
-	if err := atomicWriteFile(outPath, append(data, '\n'), 0o644); err != nil {
+	if err := proc.WriteFileAtomic(outPath, append(data, '\n'), 0o644); err != nil {
 		return RegradeArtifact{}, err
 	}
 	return art, nil

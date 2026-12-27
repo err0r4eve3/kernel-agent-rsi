@@ -1,16 +1,17 @@
 package queue
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 )
 
@@ -73,15 +74,11 @@ func (q *Queue) statePath() string {
 
 func (q *Queue) withLock(fn func(jobs *[]Job) error) error {
 	lockPath := filepath.Join(q.Dir, "queue.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := proc.LockFile(context.Background(), lockPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer unlock()
 
 	var jobs []Job
 	b, err := os.ReadFile(q.statePath())
@@ -100,18 +97,7 @@ func (q *Queue) withLock(fn func(jobs *[]Job) error) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(q.Dir, ".queue-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	_ = tmp.Close()
-	return os.Rename(tmpName, q.statePath())
+	return proc.WriteFileAtomic(q.statePath(), append(b, '\n'), 0o600)
 }
 
 func (q *Queue) Enqueue(req EnqueueRequest) (Job, error) {
@@ -233,15 +219,11 @@ func (q *Queue) Drain(timeout, poll time.Duration) (StatusReport, error) {
 
 func (q *Queue) Status() (StatusReport, error) {
 	lockPath := filepath.Join(q.Dir, "queue.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := proc.LockFile(context.Background(), lockPath)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
-		return StatusReport{}, err
-	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer unlock()
 
 	var jobs []Job
 	b, err := os.ReadFile(q.statePath())

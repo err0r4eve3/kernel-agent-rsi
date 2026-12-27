@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -27,8 +28,8 @@ func quickCandidateSpeedup(r rawTrajectoryResult) float64 {
 	if r.ObjectiveSpeedup > 0 {
 		return r.ObjectiveSpeedup
 	}
-	if r.GainVsBaselinePct > 0 && r.GainVsBaselinePct < 100 {
-		return 1.0 / (1.0 - r.GainVsBaselinePct/100.0)
+	if ratio, ok := memory.SpeedupFromReductionPct(r.GainVsBaselinePct); ok && ratio > 1 {
+		return ratio
 	}
 	return 0
 }
@@ -202,8 +203,8 @@ func analyzeConfirmSubmissions(subs []store.Submission, parsed []rawTrajectoryRe
 	diag.ConfirmedGainPct = roundAudit(r.GainVsBaselinePct)
 	if diag.Status == "CONFIRMED" && diag.InLoopGainPct > 0 {
 		diag.OptimismDriftPct = roundAudit(diag.InLoopGainPct - diag.ConfirmedGainPct)
-	} else if diag.Status == "NOT_CONFIRMED" && diag.InLoopGainPct > 0 && diag.InLoopGainPct < 100 {
-		diag.ConfirmFallbackLossNats = roundAudit(math.Log(1.0 / (1.0 - diag.InLoopGainPct/100.0)))
+	} else if ratio, ok := memory.SpeedupFromReductionPct(diag.InLoopGainPct); diag.Status == "NOT_CONFIRMED" && ok && ratio > 1 {
+		diag.ConfirmFallbackLossNats = roundAudit(math.Log(ratio))
 	}
 
 	case1Fails := 0

@@ -10,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -231,10 +232,7 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 	}
 	if dirty {
 		if b, err := json.Marshal(wm); err == nil {
-			tmp := wmPath + ".tmp"
-			if os.WriteFile(tmp, b, 0o644) == nil {
-				_ = os.Rename(tmp, wmPath)
-			}
+			_ = proc.WriteFileAtomic(wmPath, b, 0o644)
 		}
 	}
 	return tools.ClampHints(hints)
@@ -300,8 +298,8 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 	lowerDiag := strings.ToLower(diag + " " + s.Reason)
 	if strings.Contains(lowerDiag, "spill") || strings.Contains(lowerDiag, "occupancy") || strings.Contains(lowerDiag, "vgpr") {
 		hints = append(hints, fmt.Sprintf(
-			"Diagnostic for %s indicates register or spill pressure. To verify exact register and shared-memory cliffs for this target GPU, inspect the hardware profile: hw_get(strict=false)",
-			s.ID,
+			"Diagnostic for %s indicates register or spill pressure. To verify exact register and shared-memory cliffs for this target GPU, inspect the hardware profile: hw_get(arch=%q)",
+			s.ID, campaignArchName(o.spec.Optimize),
 		))
 	}
 	famLow := strings.ToLower(s.Family)

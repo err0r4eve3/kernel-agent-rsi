@@ -2,6 +2,7 @@ package memory
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,9 +15,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -247,11 +248,7 @@ func safeID(id string) string {
 }
 
 func episodeIndexText(ep Episode) string {
-	arch := ""
-	if ep.Metadata != nil {
-		arch = strings.TrimSpace(ep.Metadata[MetaArch])
-	}
-	return strings.Join([]string{ep.ID, ep.Family, ep.Verdict, arch, ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
+	return strings.Join([]string{ep.ID, ep.Metadata[MetaSubmissionID], ep.Family, ep.Verdict, ep.Metadata[MetaArch], ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
 }
 
 func computeEpisodeHash(ep Episode) string {
@@ -275,15 +272,11 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 	}
 
 	lockPath := filepath.Join(s.Root, "episodes", "episodes.lock")
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := proc.LockFile(context.Background(), lockPath)
 	if err != nil {
 		return Episode{}, err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return Episode{}, err
-	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+	defer unlock()
 
 	existing, err := s.ListEpisodes()
 	if err != nil {
@@ -354,7 +347,7 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 		}
 		blobHashes = make(map[string]string)
 		writeBlob := func(name string, data []byte) error {
-			if err := atomicWriteFile(filepath.Join(bdir, name), data, 0o644); err != nil {
+			if err := proc.WriteFileAtomic(filepath.Join(bdir, name), data, 0o644); err != nil {
 				return err
 			}
 			sum := sha256.Sum256(data)
@@ -703,18 +696,14 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 		return report, fmt.Errorf("memlint blocked note %q (%d error(s))", slug, report.ErrorCount)
 	}
 
-	lockFile, err := os.OpenFile(filepath.Join(s.notesDir(), "notes.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := proc.LockFile(context.Background(), filepath.Join(s.notesDir(), "notes.lock"))
 	if err != nil {
 		return report, err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return report, err
-	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+	defer unlock()
 
 	target := filepath.Join(s.notesDir(), name)
-	if err := atomicWriteFile(target, []byte(content), 0o644); err != nil {
+	if err := proc.WriteFileAtomic(target, []byte(content), 0o644); err != nil {
 		return report, err
 	}
 	if s.index != nil {
@@ -960,7 +949,7 @@ func (s *Store) WriteL0Index(content string, maxLines, maxBytes int) (verify.Lin
 	if !report.Passed || report.ErrorCount > 0 {
 		return report, fmt.Errorf("memlint blocked L0 index (%d error(s))", report.ErrorCount)
 	}
-	if err := atomicWriteFile(s.l0Path(), []byte(content), 0o644); err != nil {
+	if err := proc.WriteFileAtomic(s.l0Path(), []byte(content), 0o644); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -1185,31 +1174,4 @@ func extractNoteTitle(filename, content string) string {
 		}
 	}
 	return strings.TrimSuffix(filename, ".md")
-}
-
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

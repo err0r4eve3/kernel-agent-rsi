@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const (
@@ -49,8 +51,12 @@ func RouteStatePath(campaignDir string) string {
 // WriteRouteState atomically persists RouteState inside campaignDir using a unique temp file
 // so concurrent MCP processes never race on a shared .tmp path.
 func WriteRouteState(campaignDir string, st RouteState) error {
-	p := RouteStatePath(campaignDir)
-	if p == "" {
+	return WriteRouteStateFile(RouteStatePath(campaignDir), st)
+}
+
+// WriteRouteStateFile is WriteRouteState for the route state of one worker; an empty path does nothing.
+func WriteRouteStateFile(path string, st RouteState) error {
+	if strings.TrimSpace(path) == "" {
 		return nil
 	}
 	if st.Schema == "" {
@@ -59,33 +65,11 @@ func WriteRouteState(campaignDir string, st RouteState) error {
 	if st.UpdatedAt == "" {
 		st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	if err := os.MkdirAll(campaignDir, 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(campaignDir, ".route-state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.Write(append(b, '\n')); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
 }
 
 // ReadRouteState reads RouteState from path, returning false if absent or unreadable.

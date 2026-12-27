@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -68,6 +70,10 @@ type CampaignService struct {
 	// WorkerID names the agent of a parallel "campaign run" that this process serves. It keeps what one
 	// agent read apart from the submissions of the others. Empty for a single agent.
 	WorkerID string
+	// Campaign is the campaign that a call without a campaign ID means. Empty means the only active one.
+	Campaign string
+	// LauncherFinishes says that "campaign run" closes the campaign, so the agent must not be told to.
+	LauncherFinishes bool
 }
 
 var _ tools.CampaignOps = (*CampaignService)(nil)
@@ -78,6 +84,16 @@ type openCampaign struct {
 	contract store.CampaignContract
 	spec     CampaignSpec
 	baseline string
+	// launcherFinishes is CampaignService.LauncherFinishes.
+	launcherFinishes bool
+}
+
+// budgetSpentStep tells the agent what to do when the budget is used up.
+func (o *openCampaign) budgetSpentStep() string {
+	if o.launcherFinishes {
+		return "The budget is used up. End your session; the launcher re-tests the best candidate and closes the campaign."
+	}
+	return "The budget is used up. Call campaign_finish."
 }
 
 func (o *openCampaign) archBestIsRoot(ctx context.Context) bool {
@@ -100,7 +116,7 @@ func (o *openCampaign) archBestIsRoot(ctx context.Context) bool {
 }
 
 func (s *CampaignService) openDB() (*store.DB, error) {
-	return store.Open(filepath.Join(s.Root, "campaigns.db"))
+	return store.Open(store.CampaignsDBPath(s.Root))
 }
 
 func (s *CampaignService) attach(l *campaign.Ledger) {
@@ -109,7 +125,7 @@ func (s *CampaignService) attach(l *campaign.Ledger) {
 
 // open attaches to a campaign. An empty ID means the only active one.
 func (s *CampaignService) open(ctx context.Context, id string) (*openCampaign, func(), error) {
-	if _, err := os.Stat(filepath.Join(s.Root, "campaigns.db")); err != nil {
+	if _, err := os.Stat(store.CampaignsDBPath(s.Root)); err != nil {
 		return nil, nil, fmt.Errorf("no campaign in %s; start one with campaign_start", s.Root)
 	}
 	db, err := s.openDB()
@@ -125,6 +141,7 @@ func (s *CampaignService) open(ctx context.Context, id string) (*openCampaign, f
 }
 
 func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*openCampaign, error) {
+	id = cmp.Or(id, s.Campaign)
 	if id == "" {
 		active, err := db.ActiveCampaigns(ctx)
 		if err != nil {
@@ -147,7 +164,7 @@ func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*o
 		return nil, err
 	}
 	s.attach(l)
-	o := &openCampaign{Ledger: l, contract: contract, spec: CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}}
+	o := &openCampaign{Ledger: l, contract: contract, spec: CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}, launcherFinishes: s.LauncherFinishes}
 	if err := json.Unmarshal([]byte(contract.ConfigJSON), &o.spec); err != nil {
 		return nil, fmt.Errorf("campaign %q has unreadable settings: %w", id, err)
 	}
@@ -801,8 +818,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	switch {
 	case c.State != "active":
 		out.NextStep = "This campaign is closed. campaign_finish returns its report."
+		if o.launcherFinishes {
+			out.NextStep = "This campaign is closed. End your session."
+		}
 	case budget.Exhausted:
-		out.NextStep = "The budget is used up. Call campaign_finish."
+		out.NextStep = o.budgetSpentStep()
 	case out.ArchivePivot != nil:
 		msg := fmt.Sprintf("Stagnation detected (%d barren turns). Pivot to older archive parent=%s (%s)", trailingBarren, out.ArchivePivot.ParentID, out.ArchivePivot.Why)
 		if len(out.ArchivePivot.WinCases) > 0 {
@@ -1345,7 +1365,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	case s.State == store.SubmissionVoid:
 		out.NextStep = "Not judged and not charged; reason says why."
 	case budget.Exhausted:
-		out.NextStep = "The budget is used up. Call campaign_finish."
+		out.NextStep = o.budgetSpentStep()
 	case s.Retryable && s.Purpose == campaign.PurposeScore:
 		out.NextStep = "The measurement was not conclusive. You may submit the same file once more, or go on with another change."
 	case s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER":
@@ -1503,7 +1523,30 @@ func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct floa
 	return bound, roofPct, saturated
 }
 
-var _ tools.CampaignKBScopeProvider = (*CampaignService)(nil)
+var (
+	_ tools.CampaignKBScopeProvider = (*CampaignService)(nil)
+	_ tools.CampaignScopeProvider   = (*CampaignService)(nil)
+)
+
+// ActiveScope implements tools.CampaignScopeProvider.
+func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (tools.CampaignScope, bool) {
+	o, closeDB, err := s.open(ctx, campaignID)
+	if err != nil {
+		return tools.CampaignScope{}, false
+	}
+	defer closeDB()
+	cfg := o.spec.Optimize
+	rules, _ := harness.LoadVerifierRules(cfg.VerifierRulesDir) // the judge reports an unreadable file
+	return tools.CampaignScope{
+		ArchSpec:          cfg.ArchSpec,
+		LintPolicy:        cfg.LintPolicy,
+		EvolvedRules:      rules,
+		ProtectedPatterns: cfg.ProtectedPatterns,
+		MemoryRoot:        cfg.MemoryRoot,
+		KBDir:             o.spec.KBDir,
+		HardwareDir:       cfg.HardwareDir,
+	}, true
+}
 
 // ActiveKBScope derives the active campaign's hardware arch, wave width, Q1/Q2 stage, dominant bottleneck,
 // and unlocked precision/spill signals so MCP kb_search enforces Global Veto Rules automatically.
@@ -1879,6 +1922,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	default:
 		return nil, fmt.Errorf("purpose %q must be quick, score or ablate", a.Purpose)
+	}
+	if b := strings.ToLower(strings.TrimSpace(a.ProfilerBackend)); b != "" && !slices.Contains(tools.ProfilerBackends, b) {
+		return nil, fmt.Errorf("profiler_backend %q must be one of %v", a.ProfilerBackend, tools.ProfilerBackends)
 	}
 	if a.Path == "" || a.Parent == "" {
 		return nil, errors.New("path and parent are required; parent is a candidate ID, or \"root\" for the baseline")
@@ -2260,7 +2306,7 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
 			rs := computeCampaignRouteState(o.ID, allSubs, sub, pol)
 			if s.WorkerID != "" {
-				if werr := writeRouteStateFile(WorkerRouteStatePath(o.Dir, s.WorkerID), rs); werr != nil {
+				if werr := gateway.WriteRouteStateFile(WorkerRouteStatePath(o.Dir, s.WorkerID), rs); werr != nil {
 					recordEngineRSIFailure(ctx, o.DB, o.ID, "gateway:write_worker_route_state_failed", werr)
 				}
 			}
@@ -2374,26 +2420,7 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	if prevBytes, perr := os.ReadFile(a.Path); perr == nil && len(prevBytes) > 0 {
 		prevSHA = hashContent(string(prevBytes))
 	}
-	dir := filepath.Dir(a.Path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(dir, ".karsi-restore-*")
-	if err != nil {
-		return nil, err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(src); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return nil, err
-	}
-	if err := os.Rename(tmpName, a.Path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := proc.WriteFileAtomic(a.Path, src, 0o644); err != nil {
 		return nil, err
 	}
 	restoredSHA := hashContent(string(src))

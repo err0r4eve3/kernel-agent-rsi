@@ -16,8 +16,9 @@ import (
 
 func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
 	var meta struct {
-		Source string `json:"source"`
-		Path   string `json:"path"`
+		Source   string `json:"source"`
+		Path     string `json:"path"`
+		Campaign string `json:"campaign"`
 	}
 	_ = json.Unmarshal(argsRaw, &meta)
 	parent := meta.Source
@@ -36,7 +37,7 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 		}
 		filePath = resolved
 	}
-	reg := s.sharedToolRegistry(parent, filePath)
+	reg := s.sharedToolRegistry(parent, filePath, s.scope(meta.Campaign))
 	tr := reg.Dispatch(context.Background(), name, argsRaw)
 	if !tr.OK && tr.Error != "" {
 		return wrapToolResult(map[string]any{"error": tr.Error}, true)
@@ -65,6 +66,7 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 		Family              string   `json:"family"`
 		OracleVersion       string   `json:"oracle_version"`
 		EarlyStopLambda     *float64 `json:"early_stop_lambda"`
+		Campaign            string   `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -80,7 +82,11 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	for _, cid := range args.AllowIdenticalCases {
 		allowIdent = append(allowIdent, cid)
 	}
+	sc := s.scope(args.Campaign)
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
+		ArchSpec:        sc.ArchSpec,
+		Policy:          sc.LintPolicy,
+		EvolvedRules:    sc.EvolvedRules,
 		ControlPath:     args.ControlPath,
 		CandidatePath:   args.CandidatePath,
 		Cases:           args.Cases,
@@ -113,6 +119,7 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 		ArchSpecPath string   `json:"arch_spec_path"`
 		Family       string   `json:"family"`
 		Cases        []string `json:"cases"`
+		Campaign     string   `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -123,7 +130,12 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	if err := s.confine(&args.ParseFile, &args.ArchSpecPath); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	var arch *verify.ArchSpec
+	if args.ArchSpecPath == "" {
+		arch = s.scope(args.Campaign).ArchSpec
+	}
 	rep, err := profiler.Run(profiler.RunConfig{
+		ArchSpec:     arch,
 		Backend:      args.Backend,
 		ParseFile:    args.ParseFile,
 		ArchSpecPath: args.ArchSpecPath,

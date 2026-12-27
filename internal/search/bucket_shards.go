@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -67,46 +66,6 @@ func WorkerRouteStatePath(campaignDir, workerID string) string {
 		return gateway.RouteStatePath(campaignDir)
 	}
 	return filepath.Join(campaignDir, fmt.Sprintf("route_state-w%s.json", campaignSlug(wid)))
-}
-
-func writeRouteStateFile(path string, st gateway.RouteState) error {
-	if strings.TrimSpace(path) == "" {
-		return nil
-	}
-	if st.Schema == "" {
-		st.Schema = "karsi-route-state/v1"
-	}
-	if st.UpdatedAt == "" {
-		st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmpFile, err := os.CreateTemp(dir, ".route-state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.Write(append(b, '\n')); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
 func workloadElementCount(wc adapter.WorkloadCase) int64 {
@@ -282,26 +241,7 @@ func saveBucketShardsLocked(campaignDir string, m BucketShardManifest) error {
 	if err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(campaignDir, ".bucket-shards-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.Write(append(b, '\n')); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, filepath.Join(campaignDir, bucketShardsFilename)); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return proc.WriteFileAtomic(filepath.Join(campaignDir, bucketShardsFilename), append(b, '\n'), 0o644)
 }
 
 // SaveBucketShards atomically persists the sharded worker ownership manifest under flock.
@@ -572,13 +512,8 @@ func claimAutoSynth(campaignDir, synthKey string) (release func(), claimed bool)
 		return nil, false
 	}
 	lockPath := filepath.Join(campaignDir, autoSynthLockname)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	unlockFile, err := proc.TryLockFile(lockPath)
 	if err != nil {
-		autoSynthMu.Unlock()
-		return nil, false
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
 		autoSynthMu.Unlock()
 		return nil, false
 	}
@@ -586,8 +521,7 @@ func claimAutoSynth(campaignDir, synthKey string) (release func(), claimed bool)
 	m, ok := loadBucketShardsLocked(campaignDir)
 	if !ok || m.LastAutoSynthKey == synthKey {
 		unlock()
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
+		unlockFile()
 		autoSynthMu.Unlock()
 		return nil, false
 	}
@@ -595,8 +529,7 @@ func claimAutoSynth(campaignDir, synthKey string) (release func(), claimed bool)
 	_ = saveBucketShardsLocked(campaignDir, m)
 	unlock()
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
+		unlockFile()
 		autoSynthMu.Unlock()
 	}, true
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 )
 
 // measureRoute names how a set of cases was timed. Latencies are only comparable within one route:
@@ -507,7 +508,8 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	objective := 0.0
 	if len(summary) > 0 {
 		gain := funnel.WeightedT1GainPctWithMode(summary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
-		objective = round3(100 / (100 - gain))
+		ratio, _ := memory.SpeedupFromReductionPct(gain)
+		objective = round3(ratio)
 		res["objective"], res["objective_speedup"] = objectiveName(r.cfg.ObjectiveMode), objective
 		res["geomean_speedup"] = round3(math.Exp(logSum / float64(len(summary))))
 		res["min_speedup"] = round3(minSpeedup)
@@ -517,7 +519,8 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	parentObjective := 0.0
 	if len(parentSummary) > 0 {
 		pGain := funnel.WeightedT1GainPctWithMode(parentSummary, r.cfg.CaseWeights, r.cfg.ObjectiveMode)
-		parentObjective = round3(100 / (100 - pGain))
+		ratio, _ := memory.SpeedupFromReductionPct(pGain)
+		parentObjective = round3(ratio)
 		res["parent_id"] = parentID
 		res["parent_speedup"] = parentObjective
 		res["parent_min_speedup"] = round3(parentMinSpeedup)

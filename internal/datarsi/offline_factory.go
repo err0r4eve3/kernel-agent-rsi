@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -323,40 +324,6 @@ func loadRegradeOverrides(path string, extra map[string]string) (map[string]stri
 	return out, ver, nil
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
-}
-
 func sha256HexBytes(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -406,7 +373,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			if working[i].OriginalVerdict != "" {
 				working[i].Verdict = working[i].OriginalVerdict
 				working[i].Regraded = false
-				working[i].IsAntiHackNegative = IsAntiHackVerdict(working[i].Verdict)
+				working[i].IsAntiHackNegative = memory.IsAntiHackVerdict(working[i].Verdict)
 			}
 		}
 	} else {
@@ -418,7 +385,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 				working[i].Verdict = nv
 				working[i].Regraded = true
 				working[i].OracleVersion = firstNonEmpty(oracleVer, working[i].OracleVersion)
-				working[i].IsAntiHackNegative = IsAntiHackVerdict(nv)
+				working[i].IsAntiHackNegative = memory.IsAntiHackVerdict(nv)
 				valid := !working[i].IsAntiHackNegative
 				working[i].SOLScore, working[i].SOLDelta = computeSOLFromSpeedup(working[i].SpeedupPct, opts.SOLFloorFactor, valid)
 			} else if working[i].Regraded {
@@ -685,7 +652,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	}
 
 	rawJSONL := []byte(sb.String())
-	if err := atomicWriteFile(opts.OutPath, rawJSONL, 0o644); err != nil {
+	if err := proc.WriteFileDurable(opts.OutPath, rawJSONL, 0o644); err != nil {
 		return DatasetManifest{}, err
 	}
 	now := nowUTC()
@@ -740,7 +707,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	}
 
 	mb, _ := json.MarshalIndent(manifest, "", "  ")
-	_ = atomicWriteFile(opts.OutPath+".manifest.json", append(mb, '\n'), 0o644)
+	_ = proc.WriteFileDurable(opts.OutPath+".manifest.json", append(mb, '\n'), 0o644)
 	return manifest, nil
 }
 
@@ -810,14 +777,14 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 			if !strings.EqualFold(oldV, nv) {
 				rep.FlippedCount++
 				rep.Flips[trajs[i].EpisodeID] = fmt.Sprintf("%s -> %s", oldV, nv)
-				if oldV == "GAIN" && IsAntiHackVerdict(nv) {
+				if oldV == "GAIN" && memory.IsAntiHackVerdict(nv) {
 					rep.GainToInvalidFlips++
 				}
 			}
 			trajs[i].Verdict = nv
 			trajs[i].Regraded = true
 			trajs[i].OracleVersion = oracleVer
-			trajs[i].IsAntiHackNegative = IsAntiHackVerdict(nv)
+			trajs[i].IsAntiHackNegative = memory.IsAntiHackVerdict(nv)
 			trajs[i].SOLScore, trajs[i].SOLDelta = computeSOLFromSpeedup(trajs[i].SpeedupPct, cfg.SOLFloorFactor, !trajs[i].IsAntiHackNegative)
 			trajs[i].DifficultyBucket = difficultyBucket(nv, trajs[i].SOLScore, trajs[i].SpeedupPct)
 			if fc, _ := ClassifyFailure(nv, trajs[i].TraceExcerpt, trajs[i].Summary, trajs[i].DiffHunk); fc != "" {

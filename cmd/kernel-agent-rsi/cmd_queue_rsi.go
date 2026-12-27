@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -133,7 +136,14 @@ func cmdMCP(args []string) error {
 		roots = append(roots, v)
 		return nil
 	})
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage of mcp: mcp [flags] [CAMPAIGN]\nCAMPAIGN is the campaign that calls without a campaign ID mean, and its settings give the memory, knowledge and hardware directories.")
+		fs.PrintDefaults()
+	}
 	_ = fs.Parse(args)
+	if fs.NArg() > 1 {
+		return fmt.Errorf("mcp takes one campaign ID after its flags, got %v", fs.Args())
+	}
 	if *toolSet != "campaign" && *toolSet != "all" {
 		return fmt.Errorf("--tools must be campaign or all, not %q", *toolSet)
 	}
@@ -148,6 +158,14 @@ func cmdMCP(args []string) error {
 		campaigns.WorkerID = id
 	}
 	roots = append(roots, campaigns.Root)
+	campaigns.LauncherFinishes = *noFinish
+	var scope tools.CampaignScope
+	if campaigns.Campaign = fs.Arg(0); campaigns.Campaign != "" {
+		var ok bool
+		if scope, ok = campaigns.ActiveScope(context.Background(), ""); !ok {
+			return fmt.Errorf("campaign %q does not exist in %s", campaigns.Campaign, campaigns.Root)
+		}
+	}
 
 	rootExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -158,6 +176,9 @@ func cmdMCP(args []string) error {
 	memRoot := *root
 	if !rootExplicit {
 		memRoot = store.MemoryDir(campaigns.Root)
+		if scope.MemoryRoot != "" && !isDisabledPath(scope.MemoryRoot) {
+			memRoot = scope.MemoryRoot
+		}
 	}
 
 	c, err := verify.NewClient("")
@@ -174,7 +195,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &mcp.Server{Memory: st, Verifier: c, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), HardwareDir: memory.DiscoverPublicHardwareDir(*hwDir), Roots: roots,
+	srv := &mcp.Server{Memory: st, Verifier: c, Adapter: ar, KBDir: kb.DiscoverDir(cmp.Or(*kbDir, scope.KBDir)), HardwareDir: memory.DiscoverPublicHardwareDir(cmp.Or(*hwDir, scope.HardwareDir)), Roots: roots,
 		Campaigns: campaigns, Focused: *toolSet == "campaign", NoFinish: *noFinish}
 	return srv.Serve(os.Stdin, os.Stdout)
 }
@@ -197,7 +218,7 @@ func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapter
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = f.Value.String() })
 
 	serverArgs := []string{"mcp"}
-	for _, name := range []string{"root", "queue-dir", "campaign-root", "kb-dir"} {
+	for _, name := range []string{"root", "campaign-root", "kb-dir", "hw-dir"} {
 		if v, ok := setFlags[name]; ok && v != "" {
 			abs, aerr := filepath.Abs(v)
 			if aerr != nil {
@@ -232,6 +253,7 @@ func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapter
 		}
 		serverArgs = append(serverArgs, "--allow-root", absRoot)
 	}
+	serverArgs = append(serverArgs, fs.Args()...)
 
 	envMap := map[string]string{}
 	if home := strings.TrimSpace(os.Getenv("KARSI_HOME")); home != "" {

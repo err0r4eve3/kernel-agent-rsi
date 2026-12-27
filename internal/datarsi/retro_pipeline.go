@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -156,11 +157,7 @@ func WriteRetroState(dir string, pkt RetroPacket) error {
 		return err
 	}
 	target := filepath.Join(dir, RetroStateFile)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
+	return proc.WriteFileAtomic(target, append(b, '\n'), 0o644)
 }
 
 // ReadRetroState loads retro_state.json from dir when present.

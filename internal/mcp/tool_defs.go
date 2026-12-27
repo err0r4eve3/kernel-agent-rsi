@@ -35,20 +35,27 @@ func defaultMCPAnnotations(name string) *tools.ToolAnnotations {
 }
 
 // sharedToolDefs lists the shared-registry tools delegated by MCP (single schema source).
-// For source-editing tools, MCP also accepts path, source, parent_source, and file_path.
+// For source-editing tools, MCP takes the parent as path or source.
 func (s *Server) sharedToolDefs() []map[string]any {
 	var defs []map[string]any
-	for _, def := range s.sharedToolRegistry("", "").MCPTools() {
+	for _, def := range s.sharedToolRegistry("", "", tools.CampaignScope{}).MCPTools() {
 		name, _ := def["name"].(string)
 		if name == "lint_and_check_patch" || name == "read_hashlines" {
 			props := def["inputSchema"].(map[string]any)["properties"].(map[string]any)
 			props["path"] = map[string]any{"type": "string", "description": "File to read the parent source from. Give either path or source."}
 			props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
 			delete(props, "file_path")
+			if name == "lint_and_check_patch" {
+				props["campaign"] = campaignArg()
+			}
 		}
 		defs = append(defs, def)
 	}
 	return defs
+}
+
+func campaignArg() map[string]any {
+	return map[string]any{"type": "string", "description": "Campaign whose rules and hardware apply (default: the active one)."}
 }
 
 func memoryToolDefs() []map[string]any {
@@ -77,8 +84,9 @@ func evaluationToolDefs() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"domain":  map[string]any{"type": "string", "enum": []string{"kernel", "memory", "ledger"}},
-					"content": map[string]any{"type": "string"},
+					"domain":   map[string]any{"type": "string", "enum": []string{"kernel", "memory", "ledger"}},
+					"content":  map[string]any{"type": "string"},
+					"campaign": campaignArg(),
 				},
 				"required": []string{"domain", "content"},
 			},
@@ -101,6 +109,7 @@ func evaluationToolDefs() []map[string]any {
 					"family":                map[string]any{"type": "string"},
 					"oracle_version":        map[string]any{"type": "string"},
 					"early_stop_lambda":     map[string]any{"type": "number"},
+					"campaign":              campaignArg(),
 				},
 				"required": []string{"control_path", "candidate_path", "cases"},
 			},
@@ -111,11 +120,12 @@ func evaluationToolDefs() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"backend":        map[string]any{"type": "string", "enum": []string{"ncu", "nsys", "mcprofiler", "rocprofv3", "custom"}},
+					"backend":        map[string]any{"type": "string", "enum": []string{"ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "custom"}},
 					"parse_file":     map[string]any{"type": "string"},
 					"arch_spec_path": map[string]any{"type": "string"},
 					"family":         map[string]any{"type": "string"},
 					"cases":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"campaign":       campaignArg(),
 				},
 				"required": []string{"backend", "parse_file"},
 			},
@@ -188,9 +198,10 @@ func diagnosisToolDefs() []map[string]any {
 				"properties": map[string]any{
 					"control_stderr":    map[string]any{"type": "string"},
 					"candidate_stderr":  map[string]any{"type": "string"},
-					"arch_spec":         map[string]any{"type": "object"},
+					"arch_spec":         map[string]any{"type": "object", "description": "Hardware spec for occupancy (default: the campaign's)."},
 					"threads_per_block": map[string]any{"type": "integer"},
 					"grid_ctas":         map[string]any{"type": "integer"},
+					"campaign":          campaignArg(),
 				},
 				"required": []string{"control_stderr", "candidate_stderr"},
 			},

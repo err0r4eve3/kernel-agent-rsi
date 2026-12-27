@@ -301,9 +301,8 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		}
 	}
 
-	// Run Rust unified linter when available.
-	if verifier != nil {
-		rep, err := verifier.LintKernel(res.PatchedSource, verify.PolicyWithArch(req.Policy, req.ArchSpec))
+	if verifier != nil || len(req.EvolvedRules) > 0 {
+		rep, err := harness.LintKernelWithRules(verifier, res.PatchedSource, req.Policy, req.ArchSpec, req.EvolvedRules)
 		if err != nil {
 			res.LintPassed = false
 			res.ErrorCount = 1
@@ -322,19 +321,6 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			if strings.EqualFold(d.Severity, "error") {
 				res.Errors = append(res.Errors, d)
 			} else {
-				res.Warnings = append(res.Warnings, d)
-			}
-		}
-	}
-
-	if len(req.EvolvedRules) > 0 {
-		for _, d := range harness.CheckVerifierRules(res.PatchedSource, req.EvolvedRules) {
-			if strings.EqualFold(d.Severity, "error") {
-				res.LintPassed = false
-				res.ErrorCount++
-				res.Errors = append(res.Errors, d)
-			} else {
-				res.WarningCount++
 				res.Warnings = append(res.Warnings, d)
 			}
 		}

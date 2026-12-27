@@ -38,8 +38,9 @@ type OnlineCurateReport struct {
 	BulletsPruned int    `json:"bullets_pruned"`
 }
 
-func pairKey(bottleneck, before, after, diff string) string {
-	return strings.TrimSpace(bottleneck) + "\x00" + strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
+// pairKey identifies a contrast by its code alone, since the bottleneck tag is only a guess about it.
+func pairKey(before, after, diff string) string {
+	return strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
 }
 
 // undecided reports whether a measurement ended without a result, which neither supports nor refutes
@@ -104,7 +105,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 	seenPair := make(map[string]bool, len(existingPairs))
 	for _, p := range existingPairs {
-		seenPair[pairKey(p.BottleneckTag, p.BeforeSlice, p.AfterSlice, p.DiffHunk)] = true
+		seenPair[pairKey(p.BeforeSlice, p.AfterSlice, p.DiffHunk)] = true
 	}
 
 	existingEdges, err := db.QueryExperienceEdges(ctx, cfg.CampaignID, "", "", 1000)
@@ -139,7 +140,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				rep.PairsSkipped++
 				continue
 			}
-			pk := pairKey(t.BottleneckTag, t.BeforeSlice, t.AfterSlice, t.DiffHunk)
+			pk := pairKey(t.BeforeSlice, t.AfterSlice, t.DiffHunk)
 			if !seenPair[pk] {
 				_, admitted, _, err := db.AdmitSlowFastPair(ctx, store.SlowFastPair{
 					CampaignID:        cfg.CampaignID,

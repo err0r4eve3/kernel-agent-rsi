@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -13,8 +14,9 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
 	}
 	var args struct {
-		Domain  string `json:"domain"`
-		Content string `json:"content"`
+		Domain   string `json:"domain"`
+		Content  string `json:"content"`
+		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -25,7 +27,8 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 	)
 	switch args.Domain {
 	case "kernel":
-		rep, err = s.Verifier.LintKernel(args.Content, nil)
+		sc := s.scope(args.Campaign)
+		rep, err = harness.LintKernelWithRules(s.Verifier, args.Content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
 		if s.Memory != nil {
@@ -96,9 +99,13 @@ func (s *Server) toolDiagResourceDiff(argsRaw json.RawMessage) map[string]any {
 		ArchSpec        *verify.ArchSpec `json:"arch_spec"`
 		ThreadsPerBlock *uint64          `json:"threads_per_block"`
 		GridCTAs        *uint64          `json:"grid_ctas"`
+		Campaign        string           `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if args.ArchSpec == nil {
+		args.ArchSpec = s.scope(args.Campaign).ArchSpec
 	}
 	rep, err := s.Verifier.DiffCompilerResources(args.ControlStderr, args.CandidateStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
 	if err != nil {

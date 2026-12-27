@@ -7,10 +7,74 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+// ParamGrid maps a knob to the values to try. In JSON a value may be a number, a boolean or a string, and one
+// value needs no list: models write {"BLOCK":[128,256]} as often as {"BLOCK":["128","256"]}.
+type ParamGrid map[string][]string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (g *ParamGrid) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make(ParamGrid, len(raw))
+	for k, v := range raw {
+		var list []json.RawMessage
+		if json.Unmarshal(v, &list) != nil {
+			list = []json.RawMessage{v}
+		}
+		for _, item := range list {
+			s, err := scalarText(item)
+			if err != nil {
+				return fmt.Errorf("params %q: %w", k, err)
+			}
+			out[k] = append(out[k], s)
+		}
+	}
+	*g = out
+	return nil
+}
+
+// ParamValues maps a knob to one value, with the same tolerance as ParamGrid.
+type ParamValues map[string]string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (p *ParamValues) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make(ParamValues, len(raw))
+	for k, v := range raw {
+		s, err := scalarText(v)
+		if err != nil {
+			return fmt.Errorf("param_overrides %q: %w", k, err)
+		}
+		out[k] = s
+	}
+	*p = out
+	return nil
+}
+
+func scalarText(raw json.RawMessage) (string, error) {
+	t := strings.TrimSpace(string(raw))
+	if t == "" || t == "null" || t[0] == '{' || t[0] == '[' {
+		return "", fmt.Errorf("value %s must be a string, a number or a boolean", t)
+	}
+	if t[0] != '"' {
+		return t, nil // numbers and booleans keep their own spelling
+	}
+	var s string
+	err := json.Unmarshal(raw, &s)
+	return s, err
+}
 
 // CampaignStartArgs locks the judge of a new campaign.
 type CampaignStartArgs struct {
@@ -51,6 +115,9 @@ type CampaignSubmitArgs struct {
 	Patch           string         `json:"patch,omitempty"`
 }
 
+// ProfilerBackends are the values of profiler_backend.
+var ProfilerBackends = []string{"auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "resident"}
+
 // CampaignFrictionArgs reports a problem of the workflow, not of a kernel.
 type CampaignFrictionArgs struct {
 	Campaign   string `json:"campaign,omitempty"`
@@ -81,16 +148,16 @@ type CampaignFinishArgs struct {
 
 // CampaignSweepArgs runs a zero-LLM hyperparameter sweep and/or Python per-bucket static router synthesis.
 type CampaignSweepArgs struct {
-	Campaign    string              `json:"campaign,omitempty"`
-	Mode        string              `json:"mode,omitempty"`       // auto | knobs | synthesize
-	Path        string              `json:"path,omitempty"`       // optional candidate source path to sweep
-	Parent      string              `json:"parent,omitempty"`     // parent candidate ID or "root"
-	Params      map[string][]string `json:"params,omitempty"`     // optional explicit parameter grid
-	Candidates  []string            `json:"candidates,omitempty"` // optional candidate/submission IDs for synthesis
-	MaxTrials   *int                `json:"max_trials,omitempty"` // max knob trials (default 8, cap 24)
-	WaitSeconds *int                `json:"wait_seconds,omitempty"`
-	OutPath     string              `json:"out_path,omitempty"` // optional path to write winning source
-	Promote     bool                `json:"promote,omitempty"`  // submit winner for full paired T2 score
+	Campaign    string    `json:"campaign,omitempty"`
+	Mode        string    `json:"mode,omitempty"`       // auto | knobs | synthesize
+	Path        string    `json:"path,omitempty"`       // optional candidate source path to sweep
+	Parent      string    `json:"parent,omitempty"`     // parent candidate ID or "root"
+	Params      ParamGrid `json:"params,omitempty"`     // optional explicit parameter grid
+	Candidates  []string  `json:"candidates,omitempty"` // optional candidate/submission IDs for synthesis
+	MaxTrials   *int      `json:"max_trials,omitempty"` // max knob trials (default 8, cap 24)
+	WaitSeconds *int      `json:"wait_seconds,omitempty"`
+	OutPath     string    `json:"out_path,omitempty"` // optional path to write winning source
+	Promote     bool      `json:"promote,omitempty"`  // submit winner for full paired T2 score
 }
 
 // CampaignRestoreArgs atomically restores a working kernel file to a parent/best/root snapshot (0 quota).
@@ -125,6 +192,24 @@ type ContextReadObserver interface {
 // automatically enforces the active campaign's hardware arch, wave width, Q1/Q2 stage, and signal vetoes.
 type CampaignKBScopeProvider interface {
 	ActiveKBScope(ctx context.Context, campaignID string) kb.SearchOptions
+}
+
+// CampaignScope is what the judge of one campaign works with. Tools that check a draft or explain a device
+// use the same values, so that their answer agrees with the judge.
+type CampaignScope struct {
+	ArchSpec          *verify.ArchSpec
+	LintPolicy        *verify.PreflightPolicy
+	EvolvedRules      []harness.VerifierRule
+	ProtectedPatterns []string
+	MemoryRoot        string
+	KBDir             string
+	HardwareDir       string
+}
+
+// CampaignScopeProvider is an optional extension of CampaignOps. It reports false without a campaign that
+// campaignID names; "" means the campaign of this server, or the only active one.
+type CampaignScopeProvider interface {
+	ActiveScope(ctx context.Context, campaignID string) (CampaignScope, bool)
 }
 
 func campaignTool[A any](confine func(*A) error, call func(context.Context, A) (any, error)) ToolHandler {
@@ -175,13 +260,6 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			return confine(&a.Baseline, &a.AdapterSpec, &a.Config, &a.ArchSpec, &a.LintPolicy)
 		}
 		submitPaths = func(a *CampaignSubmitArgs) error {
-			if b := strings.ToLower(strings.TrimSpace(a.ProfilerBackend)); b != "" {
-				switch b {
-				case "auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "resident":
-				default:
-					return fmt.Errorf("invalid profiler_backend %q", a.ProfilerBackend)
-				}
-			}
 			return confine(&a.Path)
 		}
 		restorePaths = func(a *CampaignRestoreArgs) error { return confine(&a.Path) }
@@ -231,7 +309,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"profile_cases": ints("Optional case IDs to profile when profile=true (default: slowest / highest-headroom bottleneck case)."),
 			"profiler_backend": map[string]any{
 				"type":        "string",
-				"enum":        []string{"auto", "ncu", "nsys", "mcprofiler", "mctracer", "rocprofv3", "resident"},
+				"enum":        ProfilerBackends,
 				"description": "Optional profiler backend override.",
 			},
 			"edits": map[string]any{
@@ -260,7 +338,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"mode":         map[string]any{"type": "string", "enum": []string{"auto", "knobs", "synthesize"}, "description": "auto (default): sweep knobs then synthesize router. knobs: knob sweep only. synthesize: per-bucket router across ledger specialists."},
 			"path":         str("Optional candidate source path (default: parent source)."),
 			"parent":       str("Parent candidate ID or \"root\" (default: current best)."),
-			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "description": "Optional knob grid, e.g. {\"BLOCK\":[\"128\",\"256\"]}."},
+			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": []string{"string", "number", "boolean"}}}, "description": "Optional knob grid, e.g. {\"BLOCK\":[128,256]}."},
 			"candidates":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate IDs for synthesis."},
 			"max_trials":   num("Max knob trials (default 8, cap 24)."),
 			"wait_seconds": num("Wall-clock budget in seconds (<=90, default 90)."),

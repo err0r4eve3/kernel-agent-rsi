@@ -164,8 +164,8 @@ func (r *optimizeRun) recordScreenAttribution(ctx context.Context, c *candidateE
 		blockedBy = c.rep.ErrorStage
 	}
 	vsParentRatio := 0.0
-	if c.parentDeltaPct < 100.0 && c.parentDeltaPct != 0 {
-		vsParentRatio = round3(100.0 / (100.0 - c.parentDeltaPct))
+	if ratio, ok := memory.SpeedupFromReductionPct(c.parentDeltaPct); ok && c.parentDeltaPct != 0 {
+		vsParentRatio = round3(ratio)
 	} else if c.rep.Passed {
 		vsParentRatio = 1.0
 	}

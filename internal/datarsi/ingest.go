@@ -79,16 +79,6 @@ func clipText(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
-// IsAntiHackVerdict reports whether a verdict indicates an invalid, cheating, or broken candidate.
-func IsAntiHackVerdict(v string) bool {
-	switch strings.ToUpper(strings.TrimSpace(v)) {
-	case "INCORRECT", "CHECK_MEASUREMENT", "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
-		return true
-	default:
-		return false
-	}
-}
-
 // ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
 func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature string) {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
@@ -141,7 +131,7 @@ func ComputeTemplateHash(family, diffHunk, summary string) string {
 
 func difficultyBucket(verdict string, solScore, speedupPct float64) string {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
-	if IsAntiHackVerdict(v) && v != "COMPILE_ERROR" {
+	if memory.IsAntiHackVerdict(v) && v != "COMPILE_ERROR" {
 		return "impossible"
 	}
 	if v == "COMPILE_ERROR" {
@@ -247,25 +237,10 @@ func extractPairedLatencies(raw []byte) (candMean, baseMean float64, ok bool) {
 }
 
 func extractMeanReduction(raw []byte) float64 {
-	var doc struct {
-		Verdicts []struct {
-			MeanReductionPct *float64 `json:"mean_reduction_pct"`
-		} `json:"verdicts"`
+	if mean := memory.MeanReductionFromPaired(raw); mean != nil {
+		return *mean
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Verdicts) == 0 {
-		return 0
-	}
-	sum, cnt := 0.0, 0
-	for _, v := range doc.Verdicts {
-		if v.MeanReductionPct != nil {
-			sum += *v.MeanReductionPct
-			cnt++
-		}
-	}
-	if cnt == 0 {
-		return 0
-	}
-	return sum / float64(cnt)
+	return 0
 }
 
 func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compileRecov int) {
@@ -464,12 +439,12 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			t.IsAntiHackNegative = false
 			t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(0, opts.SOLFloorFactor, false)
 		} else {
-			t.IsAntiHackNegative = IsAntiHackVerdict(t.Verdict)
+			t.IsAntiHackNegative = memory.IsAntiHackVerdict(t.Verdict)
 			if t.IsAntiHackNegative {
 				antiHack++
 			}
 			if !explicitSOL[i] {
-				valid := !IsAntiHackVerdict(t.Verdict)
+				valid := !memory.IsAntiHackVerdict(t.Verdict)
 				t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(t.SpeedupPct, opts.SOLFloorFactor, valid)
 			}
 		}
@@ -746,7 +721,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			speedupPct = extractMeanReduction(raw)
 			if candMs, baseMs, ok := extractPairedLatencies(raw); ok {
 				floorMs := opts.SOLFloorFactor * baseMs
-				solScore = campaign.ComputeSOLScore(candMs, baseMs, floorMs, !IsAntiHackVerdict(ep.Verdict))
+				solScore = campaign.ComputeSOLScore(candMs, baseMs, floorMs, !memory.IsAntiHackVerdict(ep.Verdict))
 				solDelta = solScore - 0.5
 			}
 		}
@@ -754,7 +729,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		if step, ok := ep.StepGainPct(); ok {
 			// The blobs compare with the root; the family only made the last step.
 			speedupPct = step
-			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !IsAntiHackVerdict(verdict))
+			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
 			before, diff = "", ""
 			if pid := ep.Metadata[memory.ParentEpisodeKey]; pid != "" {
 				if b, rerr := os.ReadFile(filepath.Join(blobsRoot, memory.SafeID(pid), "candidate.src")); rerr == nil {
@@ -947,7 +922,7 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 		sort.Strings(cases)
 
 		verdict, speedup := c.lesson(byID)
-		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !IsAntiHackVerdict(verdict))
+		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
 		summary := fmt.Sprintf("candidate=%s parent=%s family=%s verdict=%s step=%.2f%% total=%.2f%% strategy=%s",
 			c.ID, c.ParentID, c.Family, verdict, speedup, c.totalGain(), doc.Strategy)
 		if c.Error != "" {

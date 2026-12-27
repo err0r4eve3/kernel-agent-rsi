@@ -208,26 +208,7 @@ func (l *Ledger) putSource(path string) (sha, ext string, err error) {
 		}
 		return sha, ext, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return "", "", err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".source-*")
-	if err != nil {
-		return "", "", err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Chmod(0o444); err != nil {
-		_ = tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", "", err
-	}
-	return sha, ext, os.Rename(tmp.Name(), dst)
+	return sha, ext, proc.WriteFileAtomic(dst, b, 0o444)
 }
 
 // VerifySealed fails with ErrTampered, naming the files, when a judge file, the baseline, or the source or

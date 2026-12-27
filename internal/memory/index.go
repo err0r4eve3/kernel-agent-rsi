@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"os"
@@ -8,8 +9,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"unicode"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 type searchIndex interface {
@@ -24,9 +26,10 @@ type searchIndex interface {
 // bm25Index is a zero-CGO, zero-dependency rebuildable inverted index stored as JSON.
 // It supports both ASCII identifiers and CJK bigrams cleanly.
 type bm25Index struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	path string
 	docs map[string]bm25Doc
+	seen os.FileInfo // the index file that docs came from; nil before the first read
 }
 
 type bm25Doc struct {
@@ -48,10 +51,39 @@ func openBM25Index(path string) (*bm25Index, error) {
 		path: path,
 		docs: make(map[string]bm25Doc),
 	}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &idx.docs)
-	}
+	idx.reloadLocked()
 	return idx, nil
+}
+
+// reloadLocked reads the index file again when another process replaced it. Campaign workers write episodes
+// while the agent's MCP server is open, and recall must find them.
+func (b *bm25Index) reloadLocked() {
+	fi, err := os.Stat(b.path)
+	if err != nil || b.seen != nil && os.SameFile(b.seen, fi) && b.seen.ModTime().Equal(fi.ModTime()) && b.seen.Size() == fi.Size() {
+		return
+	}
+	raw, err := os.ReadFile(b.path)
+	if err != nil {
+		return
+	}
+	var disk map[string]bm25Doc
+	if json.Unmarshal(raw, &disk) == nil && disk != nil {
+		b.docs, b.seen = disk, fi
+	}
+}
+
+// lockAndReload takes the cross-process write lock and the entries of other writers, so that no writer
+// drops the entries of another.
+func (b *bm25Index) lockAndReload() (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+		return nil, err
+	}
+	unlock, err := proc.LockFile(context.Background(), b.path+".lock")
+	if err != nil {
+		return nil, err
+	}
+	b.reloadLocked()
+	return unlock, nil
 }
 
 func (b *bm25Index) Backend() string { return "bm25-pure-go" }
@@ -63,34 +95,22 @@ func (b *bm25Index) persistLocked() error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(b.path, data, 0o644)
+	if err := proc.WriteFileAtomic(b.path, data, 0o644); err != nil {
+		return err
+	}
+	b.seen, _ = os.Stat(b.path)
+	return nil
 }
 
 func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// Cross-process flock + reload prevents concurrent MCP/CLI writers from
-	// clobbering each other's inverted index entries.
-	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
-		return err
-	}
-	lockFile, err := os.OpenFile(b.path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := b.lockAndReload()
 	if err != nil {
 		return err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
-
-	if raw, err := os.ReadFile(b.path); err == nil {
-		var disk map[string]bm25Doc
-		if json.Unmarshal(raw, &disk) == nil && disk != nil {
-			b.docs = disk
-		}
-	}
+	defer unlock()
 
 	toks := tokenize(title + " " + text)
 	tf := make(map[string]int, len(toks))
@@ -114,25 +134,11 @@ func (b *bm25Index) Delete(layer, id string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
-		return err
-	}
-	lockFile, err := os.OpenFile(b.path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := b.lockAndReload()
 	if err != nil {
 		return err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
-
-	if raw, err := os.ReadFile(b.path); err == nil {
-		var disk map[string]bm25Doc
-		if json.Unmarshal(raw, &disk) == nil && disk != nil {
-			b.docs = disk
-		}
-	}
+	defer unlock()
 
 	key := layer + ":" + id
 	if _, ok := b.docs[key]; !ok {
@@ -143,8 +149,9 @@ func (b *bm25Index) Delete(layer, id string) error {
 }
 
 func (b *bm25Index) Keys(layer string) []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.reloadLocked()
 	prefix := layer + ":"
 	var out []string
 	for k, doc := range b.docs {
@@ -393,8 +400,9 @@ func topUpHits(base, extra []RecallHit, limit int) []RecallHit {
 }
 
 func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.reloadLocked()
 	if len(b.docs) == 0 || limit <= 0 {
 		return nil, nil
 	}

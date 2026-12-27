@@ -107,8 +107,10 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, execPairs)
 			r.sum.Telemetry.ChampionConfirmed = true
 			spRatio := 1.0
-			if best.ConfirmGainPct != nil && *best.ConfirmGainPct < 100 {
-				spRatio = round3(100.0 / (100.0 - *best.ConfirmGainPct))
+			if best.ConfirmGainPct != nil {
+				if ratio, ok := memory.SpeedupFromReductionPct(*best.ConfirmGainPct); ok {
+					spRatio = round3(ratio)
+				}
 			}
 			cg := 0.0
 			if best.ConfirmGainPct != nil {

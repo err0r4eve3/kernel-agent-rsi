@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,10 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -308,27 +309,11 @@ func (s *Store) redactFreeText(text string) (string, error) {
 	return red, nil
 }
 
-func (s *Store) lockHardware() (*os.File, error) {
+func (s *Store) lockHardware() (func(), error) {
 	if err := os.MkdirAll(s.hardwareDir(), 0o755); err != nil {
 		return nil, err
 	}
-	lf, err := os.OpenFile(filepath.Join(s.hardwareDir(), "hardware.lock"), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		_ = lf.Close()
-		return nil, err
-	}
-	return lf, nil
-}
-
-func unlockHardware(lf *os.File) {
-	if lf == nil {
-		return
-	}
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	_ = lf.Close()
+	return proc.LockFile(context.Background(), filepath.Join(s.hardwareDir(), "hardware.lock"))
 }
 
 func loadHardwareProfileFile(path string, fromPublic bool) (HardwareProfile, error) {
@@ -563,11 +548,11 @@ func (s *Store) SaveHardwareProfile(p HardwareProfile) (HardwareProfile, error) 
 	if s == nil {
 		return HardwareProfile{}, errors.New("memory store is nil")
 	}
-	lf, err := s.lockHardware()
+	unlock, err := s.lockHardware()
 	if err != nil {
 		return HardwareProfile{}, err
 	}
-	defer unlockHardware(lf)
+	defer unlock()
 	return s.saveHardwareProfileLocked(p)
 }
 
@@ -624,7 +609,7 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 		return HardwareProfile{}, err
 	}
 	target := filepath.Join(s.hardwareDir(), p.ID+".json")
-	if err := atomicWriteFile(target, append(raw, '\n'), 0o644); err != nil {
+	if err := proc.WriteFileAtomic(target, append(raw, '\n'), 0o644); err != nil {
 		return HardwareProfile{}, err
 	}
 	if s.index != nil {
@@ -990,11 +975,11 @@ func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m Har
 		return HardwareProfile{}, err
 	}
 
-	lf, err := s.lockHardware()
+	unlock, err := s.lockHardware()
 	if err != nil {
 		return HardwareProfile{}, err
 	}
-	defer unlockHardware(lf)
+	defer unlock()
 
 	p := s.loadOrInitProfileLocked(profileID, fp)
 	if p.Metrics == nil {
@@ -1038,11 +1023,11 @@ func (s *Store) RecordHardwareFinding(profileID string, fp *EnvFingerprint, f Ha
 		f.ID = "hf-" + shortHash12(strings.ToLower(f.Category + "|" + f.Summary))[:8]
 	}
 
-	lf, err := s.lockHardware()
+	unlock, err := s.lockHardware()
 	if err != nil {
 		return HardwareProfile{}, err
 	}
-	defer unlockHardware(lf)
+	defer unlock()
 
 	p := s.loadOrInitProfileLocked(profileID, fp)
 	normKey := strings.ToLower(strings.TrimSpace(f.Category) + "|" + strings.TrimSpace(f.Summary))
@@ -1110,7 +1095,7 @@ func (s *Store) ExportHardwareProfile(id, outPath string, publicDirs ...string) 
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(outPath, append(raw, '\n'), 0o644)
+	return proc.WriteFileAtomic(outPath, append(raw, '\n'), 0o644)
 }
 
 var (

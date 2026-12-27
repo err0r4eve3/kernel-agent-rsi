@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const PolicyFile = "policy.json"
@@ -77,7 +79,7 @@ func (s *Store) SetPolicy(p Policy) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(filepath.Join(s.Root, PolicyFile), append(b, '\n'), 0o644)
+	return proc.WriteFileAtomic(filepath.Join(s.Root, PolicyFile), append(b, '\n'), 0o644)
 }
 
 // DreamOnlyNotes returns whether store policy restricts note authoring to dream passes.

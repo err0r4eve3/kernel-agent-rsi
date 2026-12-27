@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -132,15 +134,41 @@ func LoadOptimizeConfigFile(path string) (OptimizeConfig, map[string]bool, error
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return cfg, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	known := optimizeConfigKeys()
+	var unknown []string
 	for k, v := range fields {
-		if string(v) != "null" {
-			keys[strings.ToLower(k)] = true
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(k, "_") || k == "$schema" { // comments
+			continue
 		}
+		if !slices.Contains(known, lk) {
+			unknown = append(unknown, k)
+		}
+		if string(v) != "null" {
+			keys[lk] = true
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return cfg, nil, fmt.Errorf("config %s has keys that nothing reads: %s (known keys: %s)", path, strings.Join(unknown, ", "), strings.Join(known, ", "))
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	return cfg, keys, nil
+}
+
+// optimizeConfigKeys lists the JSON keys of OptimizeConfig in order.
+func optimizeConfigKeys() []string {
+	var keys []string
+	t := reflect.TypeFor[OptimizeConfig]()
+	for i := range t.NumField() {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // SlowLLMTelemetry tracks evaluation, gating, and sweep metrics recorded across a campaign run.

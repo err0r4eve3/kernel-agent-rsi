@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -85,11 +86,7 @@ func saveVerifierRules(stateDir string, rules []VerifierRule) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
+	if err := proc.WriteFileAtomic(p, append(b, '\n'), 0o644); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -144,6 +141,28 @@ func RollbackVerifierRules(stateDir, runID string) error {
 }
 
 var coreRuleIDRe = regexp.MustCompile(`(?i)^kp(0[1-9]|[1-9][0-9])$`)
+
+// LintKernelWithRules is the T0 check of a kernel: the Rust linter (without a client, only the rules) plus the promoted rules. The judge, the
+// patch check and the MCP lint tool all call it, so they cannot disagree.
+func LintKernelWithRules(v *verify.Client, src string, pol *verify.PreflightPolicy, arch *verify.ArchSpec, rules []VerifierRule) (verify.LintReport, error) {
+	rep := verify.LintReport{Domain: "kernel", Passed: true}
+	if v != nil {
+		var err error
+		if rep, err = v.LintKernel(src, verify.PolicyWithArch(pol, arch)); err != nil {
+			return rep, err
+		}
+	}
+	for _, d := range CheckVerifierRules(src, rules) {
+		rep.Diagnostics = append(rep.Diagnostics, d)
+		if strings.EqualFold(d.Severity, "error") {
+			rep.ErrorCount++
+			rep.Passed = false
+		} else {
+			rep.WarningCount++
+		}
+	}
+	return rep, nil
+}
 
 // CheckVerifierRules evaluates promoted declarative rules against candidate source code.
 // It emits standard verify.LintDiagnostic entries so T0 and L1 patch checks share one format.

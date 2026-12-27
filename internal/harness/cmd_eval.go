@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
@@ -280,8 +281,8 @@ func ParseShadowCampaignMetric(campaignDir, reportJSONPath string) (HarnessCaseM
 	}
 	if rep.Champion != nil && strings.EqualFold(strings.TrimSpace(rep.Champion.Verdict), "CONFIRMED") {
 		m.Score = 1.0
-		if rep.Champion.GainVsBaselinePct > 0 && rep.Champion.GainVsBaselinePct < 100.0 {
-			m.Speedup = 1.0 / (1.0 - rep.Champion.GainVsBaselinePct/100.0)
+		if ratio, ok := memory.SpeedupFromReductionPct(rep.Champion.GainVsBaselinePct); ok && ratio > 1 {
+			m.Speedup = ratio
 		}
 	}
 	validSubs := 0

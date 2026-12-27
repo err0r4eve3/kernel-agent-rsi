@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -158,8 +159,25 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-func (s *Server) sharedToolRegistry(parentSource, filePath string) *tools.Registry {
+// scope returns what the campaign's judge works with, or zero values outside a campaign.
+func (s *Server) scope(campaignID string) tools.CampaignScope {
+	if p, ok := s.Campaigns.(tools.CampaignScopeProvider); ok && p != nil {
+		sc, _ := p.ActiveScope(context.Background(), campaignID)
+		return sc
+	}
+	return tools.CampaignScope{}
+}
+
+func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope) *tools.Registry {
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
+		Policy:            sc.LintPolicy,
+		ArchSpec:          sc.ArchSpec,
+		EvolvedRules:      sc.EvolvedRules,
+		ProtectedPatterns: sc.ProtectedPatterns,
+		// The judge takes whole files and any number of edits. A stricter check here would refuse legal drafts.
+		AllowWholeFile:     true,
+		MaxEdits:           math.MaxInt,
+		MaxReplaceBytes:    math.MaxInt,
 		Verifier:           s.Verifier,
 		Memory:             s.Memory,
 		PublicHardwareDirs: []string{memory.DiscoverPublicHardwareDir(s.HardwareDir)},
@@ -258,7 +276,10 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 	var body struct {
 		Error string `json:"error"`
 	}
-	if json.Unmarshal([]byte(text), &body) == nil && body.Error != "" {
+	if json.Unmarshal([]byte(text), &body) == nil {
+		if body.Error == "" {
+			return res // lint and screen report a bad kernel this way; the tool itself worked
+		}
 		text = body.Error
 	}
 	var target struct {
@@ -292,7 +313,7 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return wrapToolResultWithHints(res.Data, false, res.Hints)
 	}
 	switch name {
-	case "lint_and_check_patch", "read_hashlines":
+	case "lint_and_check_patch", "read_hashlines", "hw_get", "hw_record":
 		return s.toolShared(name, argsRaw)
 	case "recall":
 		return s.toolRecall(argsRaw)
@@ -314,10 +335,6 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return s.toolDiagResourceDiff(argsRaw)
 	case "diag_ir":
 		return s.toolDiagIR(argsRaw)
-	case "hw_get":
-		return s.toolHWGet(argsRaw)
-	case "hw_record":
-		return s.toolHWRecord(argsRaw)
 	default:
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
 	}

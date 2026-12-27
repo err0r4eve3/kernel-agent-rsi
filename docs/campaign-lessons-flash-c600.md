@@ -13,7 +13,7 @@
 | **已固化在代码** | Profiler 与诊断 | `ncu`/`nsys`/`mcprofiler`/`rocprofv3` 统一 `karsi-profile/v1`、三限驻留与单波判据、`mcprofiler` 固定窗口警示、7 类数值错误归因、`diag resource-diff` |
 | **已固化在代码** | 64-lane 与 FlashMLA | `KP11–KP14` warp64/barrier/expf lint、FP8 NoPE + BF16 RoPE + Split-KV Roofline、C11/C++17 `dispatch_router.h` |
 | **已固化在代码** | 零 LLM 参数扫描 | `campaign sweep` 的单旋钮坐标扰动、`autotune` 的 IDW 代理调参与静态资源剪枝 |
-| **已固化在代码** | 记忆与查重 | 三层溯源记忆（L2/L1/L0）、`memory closed-index`（`INCONCLUSIVE` 不关机制）、`memory mixed-effects`、`screen --compile-only` |
+| **已固化在代码** | 记忆与查重 | 三层溯源记忆（L2/L1/L0）、`campaign_next` 的已否决方向（`INCONCLUSIVE` 不关机制）、多形状混合效应判读、`screen --compile-only` |
 | **本次融入**（KB / Playbook / Skill / 模板） | 硬件机理与诊断 | 四段物理天花板拆解、LDS 驻留红线、R=2 同缓冲复算、Direct Fragment Load、Branchless Clamp + Mask、Grid 快轴对齐 L2、Cold-Call 页循环、MIR canonical no-op 门禁 |
 | **本次融入** | 实验与运维纪律 | Day-0 3 锚点代理校准、单源码扫描器 + 先消融算上界、叠加版对固定基线直测、`cand_err/ctrl_err` 误差倍率、禁双假设打包、`<2%` 直接 ≥8 对、快慢双峰分层、断线重连与口令同步 |
 | **待代码化**（等并行代理合入后实施） | 3 项硬门禁 | ① `oracle.rs` 增加 `cand_err / ctrl_err` 误差倍率告警/门禁；② CLI 增加 `calibrate-proxy`（3 组已知真值差校准本地代理）；③ `orchestrator` 在叠加合入后自动触发对固定基线的双向直测，并对预期收益 `<2%` 自动升至 `>=8` 对 |
@@ -34,7 +34,7 @@
 | **Grid 快轴对齐 L2 复用** | 下游矩阵乘快轴放反导致并发 CTA 零 L2 复用；换轴仅 2 行改动带来显著提速 | 把共享同一 KV page 或同一 `Q` 块/latent 块的维度映射到 `blockIdx.x`（快轴），让并发 CTA 经 L2 共享 |
 | **Cold-Call 页循环与预取** | 首调计入耗时时，提前发射不依赖索引的读取并按 ~1 MiB 区域轮转 CTA 序可摊平首访延迟；暖态下该收益常消失甚至反号 | 区分服务场景是冷态还是暖态：不依赖稀疏索引的 `Q`/scale 预读提前发射，但只在目标协议下裁决胜负 |
 | **最终 MIR canonical no-op 证伪** | 部分源码调度或编译选项经后端规范化后指令序列逐字节相同；仅减 MMA 或消 8 B stack 未必提速全路径 | 源码/标志改动先看最终 MIR/反汇编与 `.text` 签名：逐字节相同直接停，不上 GPU；胜负只认端到端耗时 |
-| **形状分派与索引分布失配** | 通用核难兼顾短序列固定开销与长序列带宽；但相邻 token 复用遇到随机索引时失配成本可达 1.1–1.75x | 按 `regime` 拆分路由（`decode_memory` / `prefill_compute` / `launch_bound`），用 `bench router-fit` 生成 `dispatch_router.h`，连续与随机索引均须独立验收 |
+| **形状分派与索引分布失配** | 通用核难兼顾短序列固定开销与长序列带宽；但相邻 token 复用遇到随机索引时失配成本可达 1.1–1.75x | 按 `regime` 拆分路由（`decode_memory` / `prefill_compute` / `launch_bound`），用 `bench router` 生成 `dispatch_router.h`，连续与随机索引均须独立验收 |
 
 ---
 

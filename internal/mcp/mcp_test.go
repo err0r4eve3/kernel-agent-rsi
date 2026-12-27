@@ -425,7 +425,7 @@ func TestMCPReadHashlinesOversizedAutoOutlineAndHintSeparation(t *testing.T) {
 	if payload["downgraded_to_outline"] != true || payload["outline"] == nil || payload["tail_lines"] == "" {
 		t.Fatalf("expected oversized auto-outline downgrade payload, got: %+v", payload)
 	}
-	if !strings.HasPrefix(hintText, "<hint>\n") || !strings.HasSuffix(hintText, "\n</hint>") || !strings.Contains(hintText, "read_hashlines(start_line=38") {
+	if !strings.HasPrefix(hintText, "<hint>\n") || !strings.HasSuffix(hintText, "\n</hint>") || !strings.Contains(hintText, ", start_line=38") {
 		t.Fatalf("expected <hint> pointing to editable hot_decode_kernel line 38, got: %s", hintText)
 	}
 

@@ -268,7 +268,7 @@ func cmdRSIDream(o *rsiOptions) error {
 
 func recordGateEvent(dbPath, memoryRoot string, ev store.RSIEvent) {
 	if dbPath == "" {
-		dbPath = filepath.Join(filepath.Dir(filepath.Clean(memoryRoot)), "campaigns.db")
+		dbPath = store.CampaignsDBPath(filepath.Dir(filepath.Clean(memoryRoot)))
 		if _, err := os.Stat(dbPath); err != nil {
 			return
 		}

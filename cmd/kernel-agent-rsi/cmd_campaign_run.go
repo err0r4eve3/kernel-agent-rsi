@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -207,12 +206,11 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 }
 
 func (l *agentLauncher) mcpArgs() []string {
-	args := []string{"mcp", "--campaign-root", l.service.Root, "--no-finish",
-		"--root", filepath.Join(l.service.Root, "memory")}
+	args := []string{"mcp", "--campaign-root", l.service.Root, "--no-finish"}
 	if l.workerID > 0 {
 		args = append(args, "--worker", strconv.Itoa(l.workerID))
 	}
-	return args
+	return append(args, l.campaign) // the campaign names its own memory, knowledge and hardware directories
 }
 
 // stopHookState counts how often the agent wanted to stop without a new submission in between.
@@ -453,7 +451,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		}
 		return append(append(cmd, l.extra...), l.prompt()), nil
 	case "claude":
-		q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+		q := proc.ShellQuote
 		hook := q(l.service.WorkerCmd[0]) + " campaign hook --root " + q(l.service.Root) + " --campaign " + q(l.campaign)
 		if l.cacheWriteReadRatio > 0 && l.cacheWriteReadRatio != defaultCacheWriteReadRatio {
 			hook += fmt.Sprintf(" --cache-write-read-ratio %.2f", l.cacheWriteReadRatio)
@@ -667,14 +665,11 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 	if l.workerID > 0 {
 		lockName = fmt.Sprintf("lock.worker-%d", l.workerID)
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0o644)
+	unlock, err := proc.TryLockFile(filepath.Join(dir, lockName))
 	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("another launcher already runs campaign %s (%s): %w", l.campaign, lockName, err)
 	}
+	defer unlock()
 	gw, proxyEnv, err := l.startModelSwitchProxy()
 	if err != nil {
 		return err
@@ -999,7 +994,7 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		}
 	}
 	if malformed && l.service != nil && l.campaign != "" {
-		if db, derr := store.Open(filepath.Join(l.service.Root, "campaigns.db")); derr == nil {
+		if db, derr := store.Open(store.CampaignsDBPath(l.service.Root)); derr == nil {
 			_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
 				CampaignID: l.campaign,
 				Source:     store.FrictionEngine,

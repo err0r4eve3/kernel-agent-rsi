@@ -367,5 +367,5 @@ func shortSHA(s string) string {
 }
 
 func (s *CampaignService) openDBReadOnly() (*store.DB, error) {
-	return store.OpenReadOnly(filepath.Join(s.Root, "campaigns.db"))
+	return store.OpenReadOnly(store.CampaignsDBPath(s.Root))
 }

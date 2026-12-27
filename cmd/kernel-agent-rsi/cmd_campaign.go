@@ -446,7 +446,7 @@ func cmdCampaign(args []string) error {
 			if !*list && *resolve == 0 {
 				return s.Friction(ctx, a)
 			}
-			dbPath := filepath.Join(s.Root, "campaigns.db")
+			dbPath := store.CampaignsDBPath(s.Root)
 			if _, err := os.Stat(dbPath); err != nil {
 				return nil, fmt.Errorf("no campaign in %s", s.Root)
 			}
@@ -525,7 +525,7 @@ func cmdCampaign(args []string) error {
 		call = func(s *search.CampaignService) (any, error) {
 			p := *dbPath
 			if p == "" {
-				p = filepath.Join(s.Root, "campaigns.db")
+				p = store.CampaignsDBPath(s.Root)
 			}
 			db, err := store.Open(p)
 			if err != nil {

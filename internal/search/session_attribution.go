@@ -115,7 +115,7 @@ func updateSessionAttribution(ctx context.Context, campaignDir string, fn func(s
 		if err != nil {
 			return err
 		}
-		return replaceFile(p, b)
+		return proc.WriteFileAtomic(p, b, 0o644)
 	})
 }
 
@@ -129,20 +129,6 @@ func withStateLock(ctx context.Context, path string, fn func() error) error {
 	}
 	defer unlock()
 	return fn()
-}
-
-// replaceFile swaps path in one step, so a reader without the lock never sees a partial file.
-func replaceFile(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name()) // a no-op after the rename
-	_, err = tmp.Write(data)
-	if err = errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }
 
 func appendRefs(dst []string, refs ...string) []string {

@@ -1,12 +1,12 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -217,7 +217,7 @@ func (s *CampaignService) Friction(ctx context.Context, a tools.CampaignFriction
 		return nil, err
 	}
 	defer db.Close()
-	id, err := frictionCampaign(ctx, db, a.Campaign)
+	id, err := frictionCampaign(ctx, db, cmp.Or(a.Campaign, s.Campaign))
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +269,7 @@ func (s *CampaignService) ObserveToolError(ctx context.Context, campaignID, tool
 		return ""
 	}
 	// Only a failed start may create the ledger. Other tools also run where nobody wants a campaign.
-	if _, err := os.Stat(filepath.Join(s.Root, "campaigns.db")); err != nil && tool != "campaign_start" {
+	if _, err := os.Stat(store.CampaignsDBPath(s.Root)); err != nil && tool != "campaign_start" {
 		return ""
 	}
 	ask, err := s.recordToolError(ctx, campaignID, tool, message)
@@ -285,7 +285,7 @@ func (s *CampaignService) recordToolError(ctx context.Context, campaignID, tool,
 		return "", err
 	}
 	defer db.Close()
-	id, err := frictionCampaign(ctx, db, campaignID)
+	id, err := frictionCampaign(ctx, db, cmp.Or(campaignID, s.Campaign))
 	if err != nil {
 		return "", err
 	}

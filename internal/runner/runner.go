@@ -185,18 +185,6 @@ func loadSpec(attemptDir string) (Spec, error) {
 	return spec, nil
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil
-}
-
 // JobPassthroughEnv lists (comma separated) credential variables that local jobs receive. It reaches
 // one level only: an optimize job gets its LLM key but still hides it from the kernels it evaluates.
 const JobPassthroughEnv = "KARSI_JOB_ENV_PASSTHROUGH"
@@ -232,7 +220,7 @@ func Start(attemptDir string) (StatusResult, error) {
 		}
 		pidPath := filepath.Join(abs, "job.pid")
 		if b, err := os.ReadFile(pidPath); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pidAlive(pid) {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && proc.PIDAlive(pid) {
 				return StatusResult{}, errors.New("attempt already running")
 			}
 		}
@@ -247,12 +235,12 @@ func Start(attemptDir string) (StatusResult, error) {
 		}
 		quoted := make([]string, len(spec.Command))
 		for i, a := range spec.Command {
-			quoted[i] = shellQuote(a)
+			quoted[i] = proc.ShellQuote(a)
 		}
 		exitPath := filepath.Join(abs, "exit_code")
 		exitTmp := exitPath + ".tmp"
 		logPath := filepath.Join(abs, "job.log")
-		inner := strings.Join(quoted, " ") + "; echo $? > " + shellQuote(exitTmp) + " && mv " + shellQuote(exitTmp) + " " + shellQuote(exitPath)
+		inner := strings.Join(quoted, " ") + "; echo $? > " + proc.ShellQuote(exitTmp) + " && mv " + proc.ShellQuote(exitTmp) + " " + proc.ShellQuote(exitPath)
 		cmd := exec.Command("/bin/sh", "-c", inner)
 		cmd.Dir = workDir
 		env, withheld := jobEnv()
@@ -285,22 +273,22 @@ func Start(attemptDir string) (StatusResult, error) {
 	}
 
 	// SSH transport
-	if err := exec.Command("ssh", "--", spec.SSHHost, "mkdir -p "+shellQuote(spec.RemoteDir)+" && rm -f "+shellQuote(spec.RemoteDir+"/exit_code")+" "+shellQuote(spec.RemoteDir+"/exit_code.tmp")+" "+shellQuote(spec.RemoteDir+"/job.pid")).Run(); err != nil {
+	if err := exec.Command("ssh", "--", spec.SSHHost, "mkdir -p "+proc.ShellQuote(spec.RemoteDir)+" && rm -f "+proc.ShellQuote(spec.RemoteDir+"/exit_code")+" "+proc.ShellQuote(spec.RemoteDir+"/exit_code.tmp")+" "+proc.ShellQuote(spec.RemoteDir+"/job.pid")).Run(); err != nil {
 		return StatusResult{}, err
 	}
-	if err := exec.Command("scp", "-r", "--", filepath.Join(abs, "inputs")+"/.", spec.SSHHost+":"+shellQuote(spec.RemoteDir+"/")).Run(); err != nil {
+	if err := exec.Command("scp", "-r", "--", filepath.Join(abs, "inputs")+"/.", spec.SSHHost+":"+proc.ShellQuote(spec.RemoteDir+"/")).Run(); err != nil {
 		return StatusResult{}, err
 	}
 	quoted := make([]string, len(spec.Command))
 	for i, a := range spec.Command {
-		quoted[i] = shellQuote(a)
+		quoted[i] = proc.ShellQuote(a)
 	}
 	prefix := ""
 	if spec.WaitIdleCmd != "" {
 		prefix = spec.WaitIdleCmd + " && "
 	}
 	inner := prefix + strings.Join(quoted, " ") + "; echo $? > exit_code.tmp && mv exit_code.tmp exit_code"
-	remote := fmt.Sprintf("cd %s && nohup sh -c %s > job.log 2>&1 < /dev/null & echo $! > job.pid", shellQuote(spec.RemoteDir), shellQuote(inner))
+	remote := fmt.Sprintf("cd %s && nohup sh -c %s > job.log 2>&1 < /dev/null & echo $! > job.pid", proc.ShellQuote(spec.RemoteDir), proc.ShellQuote(inner))
 	if err := exec.Command("ssh", "--", spec.SSHHost, remote).Run(); err != nil {
 		return StatusResult{}, err
 	}

@@ -115,7 +115,7 @@ func DefaultEnforcers() []EnforcerEntry {
 	return []EnforcerEntry{
 		{RuleID: "no-secret-leak", Title: "No credentials or home paths in L2/L1", Tier: TierGuard, Enforcer: "crates/karsi-core/src/leak.rs + crates/karsi-core/src/lint/artifact.rs (ML10)", RegressionFixture: "selftest_lint"},
 		{RuleID: "no-tampered-l2", Title: "L2 episodes are immutable append-only", Tier: TierGuard, Enforcer: "internal/memory/store.go (AppendEpisode + VerifyEpisodes)", RegressionFixture: "TestL2AppendImmutabilityTamperAndRedaction"},
-		{RuleID: "single-gpu-writer", Title: "At most 1 RUNNING job per GPU queue", Tier: TierGuard, Enforcer: "internal/queue/queue.go (syscall.Flock)", RegressionFixture: "TestSingleGPUQueueFIFOExclusiveAndCancel"},
+		{RuleID: "single-gpu-writer", Title: "At most 1 RUNNING job per GPU queue", Tier: TierGuard, Enforcer: "internal/queue/queue.go (proc.LockFile)", RegressionFixture: "TestSingleGPUQueueFIFOExclusiveAndCancel"},
 		{RuleID: "no-broken-source", Title: "L1 sources must reference real L2 episode IDs", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML01)", RegressionFixture: "selftest_lint"},
 		{RuleID: "no-security-downgrade", Title: "Block skip-verification / relax-atol notes", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs + crates/karsi-core/src/lint/kernel.rs (ML02 + KP06)", RegressionFixture: "selftest_lint"},
 		{RuleID: "l0-budget-and-links", Title: "L0 index respects line/byte budget and link validity", Tier: TierLint, Enforcer: "crates/karsi-core/src/lint/artifact.rs (ML09)", RegressionFixture: "selftest_lint"},

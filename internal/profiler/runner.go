@@ -85,7 +85,7 @@ func parseOffline(backend, path string) (RawProfile, error) {
 		prof.RawBytes = raw
 		return prof, nil
 	default:
-		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q (expected ncu, nsys, mcprofiler, rocprofv3, custom)", backend)
+		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q (expected ncu, nsys, mcprofiler, mctracer, rocprofv3, custom)", backend)
 	}
 }
 
@@ -268,7 +268,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
 	if backend == "" {
-		return verify.ProfileAnalysisReport{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, rocprofv3, custom)")
+		return verify.ProfileAnalysisReport{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, mctracer, rocprofv3, custom)")
 	}
 	cfg.Backend = backend
 	if cfg.Verifier == nil {
@@ -299,7 +299,7 @@ func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
 func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error) {
 	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
 	if backend == "" {
-		return verify.ProfileAnalysisReport{}, RawProfile{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, rocprofv3, custom)")
+		return verify.ProfileAnalysisReport{}, RawProfile{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, mctracer, rocprofv3, custom)")
 	}
 	cfg.Backend = backend
 	if cfg.Verifier == nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -142,25 +143,6 @@ func SanitizeFTSQuery(q string) string {
 	}
 	flush()
 	return strings.Join(parts, " OR ")
-}
-
-func createSandboxOutsideHome() (string, bool, error) {
-	home, _ := os.UserHomeDir()
-	absHome, _ := filepath.Abs(home)
-	base := os.TempDir()
-	if absBase, err := filepath.Abs(base); err == nil && absHome != "" && strings.HasPrefix(absBase, absHome) {
-		base = "/tmp"
-	}
-	dir, err := os.MkdirTemp(base, "karsi-harness-rsi-*")
-	if err != nil {
-		return "", false, err
-	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return dir, false, err
-	}
-	outside := absHome == "" || (!strings.HasPrefix(absDir, absHome+string(filepath.Separator)) && absDir != absHome)
-	return absDir, outside, nil
 }
 
 // ProposeReflectiveCandidates synthesizes invariant (failure-guard) and domain (slow->fast + ACE)
@@ -413,7 +395,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		cfg.Tasks = synthesizeEvalTasksFromDB(ctx, db, cfg.CampaignID)
 	}
 
-	sandbox, outsideHome, err := createSandboxOutsideHome()
+	sandbox, outsideHome, err := rsi.CreateSandboxOutsideHome()
 	if err != nil {
 		return HarnessRSIGateReceipt{}, err
 	}

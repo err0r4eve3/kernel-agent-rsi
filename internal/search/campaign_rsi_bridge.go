@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -432,7 +433,7 @@ func updateRatchetFiles(rsiDir string, ids []string, passed bool) ([]string, err
 		if eb, err = json.MarshalIndent(mergedEv, "", "  "); err != nil {
 			return nil, err
 		}
-		if err := replaceFile(evictPath, append(eb, '\n')); err != nil {
+		if err := proc.WriteFileAtomic(evictPath, append(eb, '\n'), 0o644); err != nil {
 			return nil, err
 		}
 	}
@@ -440,7 +441,7 @@ func updateRatchetFiles(rsiDir string, ids []string, passed bool) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	if err := replaceFile(poolPath, append(b, '\n')); err != nil {
+	if err := proc.WriteFileAtomic(poolPath, append(b, '\n'), 0o644); err != nil {
 		return nil, err
 	}
 	out := make([]string, len(evicted))

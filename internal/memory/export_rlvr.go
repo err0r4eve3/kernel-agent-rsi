@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const RLVRTrajectorySchema = "karsi-rlvr-trajectory/v1"
@@ -74,7 +76,8 @@ type RLVRExportSummary struct {
 	OracleVersion            string `json:"oracle_version,omitempty"`
 }
 
-func isAntiHackVerdict(v string) bool {
+// IsAntiHackVerdict reports whether a verdict marks a wrong, uncompilable or implausible candidate.
+func IsAntiHackVerdict(v string) bool {
 	switch strings.ToUpper(strings.TrimSpace(v)) {
 	case "INCORRECT", "CHECK_MEASUREMENT", "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
 		return true
@@ -83,7 +86,9 @@ func isAntiHackVerdict(v string) bool {
 	}
 }
 
-func computeMeanReductionFromPaired(raw []byte) *float64 {
+// MeanReductionFromPaired returns the mean latency reduction, in percent, over the verdicts of a paired
+// report, or nil when the report has none.
+func MeanReductionFromPaired(raw []byte) *float64 {
 	var doc struct {
 		Verdicts []struct {
 			MeanReductionPct *float64 `json:"mean_reduction_pct"`
@@ -241,7 +246,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		bdir := s.blobsDir(ep.ID)
 		var meanRed *float64
 		if raw, rerr := os.ReadFile(filepath.Join(bdir, "paired.json")); rerr == nil {
-			meanRed = computeMeanReductionFromPaired(raw)
+			meanRed = MeanReductionFromPaired(raw)
 		}
 
 		ctrlSrc := ""
@@ -317,7 +322,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			}
 			diagClean = dc
 		}
-		isAntiHack := isAntiHackVerdict(verdict)
+		isAntiHack := IsAntiHackVerdict(verdict)
 		role := "intermediate"
 		if isAntiHack {
 			role = "anti_hack_negative"
@@ -552,7 +557,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			sum.ValCount++
 		}
 	}
-	if err := atomicWriteFile(opts.OutPath, []byte(sb.String()), 0o644); err != nil {
+	if err := proc.WriteFileAtomic(opts.OutPath, []byte(sb.String()), 0o644); err != nil {
 		return RLVRExportSummary{}, err
 	}
 	return sum, nil

@@ -491,3 +491,122 @@ def run(x, y):
 		}
 	}
 }
+
+func TestCampaignSweepReportsSkippedKnobsWithoutPoisoningValidKnobs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	resPy, bridgePy := writeM4ResidentAndBridge(t, dir)
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer vc.Close()
+
+	ctrlSrc := `import torch
+import torch.nn as nn
+
+class Model(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # CONTROL_KERNEL
+        return x
+`
+	ctrlPath := filepath.Join(dir, "control.py")
+	if err := os.WriteFile(ctrlPath, []byte(ctrlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	candSrc := `import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+BLOCK = 256
+
+@triton.jit
+def _kern(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask, other=0.0), mask=mask)
+
+class Model(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        n = x.numel()
+        _kern[(triton.cdiv(n, BLOCK),)](x, out, n, BLOCK=BLOCK, num_warps=4)
+        return out
+`
+	candPath := filepath.Join(dir, "cand.py")
+	if err := os.WriteFile(candPath, []byte(candSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "campaigns")
+	memRoot := filepath.Join(root, "memory")
+	hwDir, _ := filepath.Abs("../../hardware")
+	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
+
+	svc := &CampaignService{
+		Root:     root,
+		FastWait: -1,
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			return CampaignSpec{
+				Optimize: OptimizeConfig{
+					ControlPath:      ctrlPath,
+					Cases:            []int{1, 2, 3, 4},
+					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
+					HardwareDir:      hwDir,
+					MemoryRoot:       memRoot,
+					Monitor:          "mock",
+					SearchResidentT2: true,
+					TimingMode:       "cold",
+					FlushBytes:       1024,
+					PairedProcs:      3,
+					PairedSamples:    2,
+				},
+			}, []string{resPy, bridgePy}, nil
+		},
+		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := spec.Optimize
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
+			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
+			cfg.T1Resident = rw
+			cfg.Verifier = vc
+			ms, err := memory.Open(cfg.MemoryRoot, vc)
+			if err != nil {
+				rw.Close()
+				return cfg, nil, err
+			}
+			cfg.MemoryStore = ms
+			return cfg, func() {
+				ms.Close()
+				rw.Close()
+			}, nil
+		},
+		WorkerCmd: idleWorkerCmd,
+	}
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "skip-knobs"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	maxT := 4
+	raw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign:  "skip-knobs",
+		Mode:      "knobs",
+		Path:      candPath,
+		MaxTrials: &maxT,
+		Params: map[string][]string{
+			"maxnreg": {"128", "160"},
+			"BLOCK":   {"128", "512"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+	rep := raw.(CampaignSweepReply)
+	if len(rep.SkippedKnobs) != 1 || rep.SkippedKnobs[0] != "maxnreg" {
+		t.Fatalf("expected skipped_knobs=[maxnreg], got %+v", rep.SkippedKnobs)
+	}
+	if rep.TrialsEvaluated < 2 {
+		t.Fatalf("expected valid BLOCK knob to still run trials, got evaluated=%d trials=%+v", rep.TrialsEvaluated, rep.Trials)
+	}
+	if !strings.Contains(rep.NextStep, "Skipped knob(s) [maxnreg]") {
+		t.Fatalf("expected next_step to report skipped knobs, got %q", rep.NextStep)
+	}
+}

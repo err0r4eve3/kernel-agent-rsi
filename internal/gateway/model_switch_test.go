@@ -216,3 +216,177 @@ func TestGatewayStateDrivenModelSwitchAndThinkingHygiene(t *testing.T) {
 		t.Fatalf("expected audit events to record routed_model, got %+v", evs)
 	}
 }
+
+func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T) {
+	var mu sync.Mutex
+	var lastDoc map[string]any
+	var nextSSE string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastDoc = nil
+		_ = json.Unmarshal(raw, &lastDoc)
+		body := nextSSE
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer up.Close()
+
+	newGW := func(stateFile, auditPath string) *Gateway {
+		t.Helper()
+		gw, err := Start(Config{
+			AuditLogPath: auditPath,
+			Rules: []EgressRule{{
+				Hostnames: []string{"llm.internal.example"},
+				Upstream:  up.URL,
+				AllowHTTP: true,
+			}},
+			DefaultUpstream: up.URL,
+			CampaignID:      "c-breaker",
+			ModelSwitch: ModelSwitchConfig{
+				RouteStatePath: stateFile,
+			},
+		})
+		if err != nil {
+			t.Fatalf("gateway.Start: %v", err)
+		}
+		return gw
+	}
+	post := func(gw *Gateway, payload map[string]any, sse string) map[string]any {
+		t.Helper()
+		mu.Lock()
+		nextSSE = sse
+		mu.Unlock()
+		b, _ := json.Marshal(payload)
+		req, err := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d", resp.StatusCode)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return lastDoc
+	}
+
+	okSSE := "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"campaign_submit\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n"
+
+	// 1. Claude Code unsigned-thinking stripped retry ("Output token limit hit") trips disabled + repairs empty assistant content.
+	dir1 := t.TempDir()
+	sf1 := RouteStatePath(dir1)
+	gw1 := newGW(sf1, filepath.Join(dir1, "audit.jsonl"))
+	got1 := post(gw1, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{
+			map[string]any{"role": "user", "content": "optimize dsa"},
+			map[string]any{"role": "assistant", "content": []any{}},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "Output token limit hit. Resume directly — no apology."},
+			}},
+		},
+	}, okSSE)
+	_ = gw1.Close()
+	if th, _ := got1["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Fatalf("case1: expected thinking=disabled on stripped resume retry, got %+v", got1["thinking"])
+	}
+	asst := got1["messages"].([]any)[1].(map[string]any)
+	if len(asst["content"].([]any)) == 0 {
+		t.Fatalf("case1: expected empty assistant content repaired, got %+v", asst)
+	}
+	// Sticky flag must survive subsequent CampaignService phase updates.
+	if err := WriteRouteStateFile(sf1, RouteState{Campaign: "c-breaker", Phase: "routine_repair"}); err != nil {
+		t.Fatal(err)
+	}
+	if rs, ok := ReadRouteState(sf1); !ok || !rs.DisableThinking {
+		t.Fatalf("case1: expected DisableThinking to remain sticky after WriteRouteStateFile, got %+v (ok=%v)", rs, ok)
+	}
+
+	// 2. SSE stop_reason=max_tokens without tool_use trips breaker for next turn AND across a new Gateway session via route_state.json.
+	dir2 := t.TempDir()
+	sf2 := RouteStatePath(dir2)
+	audit2 := filepath.Join(dir2, "audit.jsonl")
+	gw2a := newGW(sf2, audit2)
+	truncSSE := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"looping\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n"
+	_ = post(gw2a, map[string]any{
+		"model":    "glm-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "start"}},
+	}, truncSSE)
+	// Next turn on same gateway must force disabled.
+	got2Next := post(gw2a, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{map[string]any{"role": "user", "content": "next"}},
+	}, okSSE)
+	_ = gw2a.Close()
+	if th, _ := got2Next["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Fatalf("case2a: expected thinking=disabled on next turn, got %+v", got2Next["thinking"])
+	}
+	// New gateway instance sharing route_state.json must start disabled.
+	gw2b := newGW(sf2, audit2)
+	got2Reload := post(gw2b, map[string]any{
+		"model":    "glm-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "session 2"}},
+	}, okSSE)
+	_ = gw2b.Close()
+	if th, _ := got2Reload["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Fatalf("case2b: expected thinking=disabled persisted across new session, got %+v", got2Reload["thinking"])
+	}
+	evs2, err := ReadAuditLog(audit2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs2) == 0 || !strings.Contains(evs2[0].Reason, "thinking_breaker=tripped") {
+		t.Fatalf("case2: expected audit event reason to record thinking_breaker=tripped, got %+v", evs2)
+	}
+
+	// 3. SSE severe budget overrun (>28KB thinking even when tool_use eventually arrives) trips breaker for follow-up turns.
+	dir3 := t.TempDir()
+	sf3 := RouteStatePath(dir3)
+	gw3 := newGW(sf3, filepath.Join(dir3, "audit.jsonl"))
+	bigThink := strings.Repeat("a", 30000)
+	overrunSSE := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" + bigThink + "\"}}\n\n" + okSSE
+	_ = post(gw3, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{map[string]any{"role": "user", "content": "turn 1"}},
+	}, overrunSSE)
+	got3Next := post(gw3, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
+	}, okSSE)
+	_ = gw3.Close()
+	if th, _ := got3Next["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Fatalf("case3: expected thinking=disabled after >28KB budget overrun, got %+v", got3Next["thinking"])
+	}
+
+	// 4. Default (no explicit thinking field on client request) severe reasoning overrun (>=12000 reasoning tokens) also trips breaker.
+	dir4 := t.TempDir()
+	sf4 := RouteStatePath(dir4)
+	gw4 := newGW(sf4, filepath.Join(dir4, "audit.jsonl"))
+	defaultOverrunSSE := "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"opencode\":{\"tokens\":{\"reasoning\":14000}}}}\n\n" + okSSE
+	_ = post(gw4, map[string]any{
+		"model":    "glm-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "turn 1"}},
+	}, defaultOverrunSSE)
+	got4Next := post(gw4, map[string]any{
+		"model":    "glm-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
+	}, okSSE)
+	_ = gw4.Close()
+	if th, _ := got4Next["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Fatalf("case4: expected thinking=disabled after default 14k reasoning overrun, got %+v", got4Next["thinking"])
+	}
+}

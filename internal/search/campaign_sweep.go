@@ -63,6 +63,7 @@ type CampaignSweepReply struct {
 	WeightedSOLPct     float64                `json:"weighted_sol_pct,omitempty"`
 	Buckets            []BucketPerf           `json:"buckets,omitempty"`
 	KnobsDiscovered    []patch.DiscoveredKnob `json:"knobs_discovered,omitempty"`
+	SkippedKnobs       []string               `json:"skipped_knobs,omitempty"`
 	TrialsEvaluated    int                    `json:"trials_evaluated"`
 	TimedOutPartial    bool                   `json:"timed_out_partial,omitempty"`
 	Trials             []SweepTrialSummary    `json:"trials,omitempty"`
@@ -175,6 +176,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		Mode:     mode,
 		ParentID: parentID,
 	}
+	var knobDiagNote string
 
 	// Screen helper under GPU lock: runs T0 first (zero GPU), then measures all cases on the active route.
 	var rootBase, parentBase map[int]float64
@@ -433,7 +435,30 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					}
 				}
 			}
-			if len(paramGrid) > 0 && r.checkTuneParams(TuneSpace{Params: paramGrid}) == "" {
+			if len(paramGrid) > 0 && len(a.Params) > 0 {
+				filtered := make(map[string][]string, len(paramGrid))
+				for _, k := range orderedParamKeys(paramGrid) {
+					vals := paramGrid[k]
+					if len(vals) == 0 {
+						continue
+					}
+					_, n, perr := patch.ApplyParamOverrides(baseSrc, map[string]string{k: vals[0]})
+					if (perr == nil && n > 0) || strings.Contains(baseSrc, "{{"+k+"}}") {
+						filtered[k] = vals
+					} else {
+						reply.SkippedKnobs = append(reply.SkippedKnobs, k)
+					}
+				}
+				paramGrid = filtered
+				if len(reply.SkippedKnobs) > 0 {
+					knobDiagNote = fmt.Sprintf("Skipped knob(s) %v (not found as constant or launch kwarg in %s; add explicit kwarg/constant in source first). ", reply.SkippedKnobs, parentID)
+				}
+			}
+			if protReason := r.checkTuneParams(TuneSpace{Params: paramGrid}); len(paramGrid) > 0 && protReason != "" {
+				knobDiagNote += "Knob sweep skipped (" + protReason + "). "
+				paramGrid = nil
+			}
+			if len(paramGrid) > 0 {
 				tuneSpace := TuneSpace{Params: paramGrid, MaxTrials: maxTrials}
 				anchors := selectAnchorCasesWithSmoke(cases, nil, o.Dir)
 				useEagle := totalSpaceSize(tuneSpace) > maxTrials && len(orderedParamKeys(paramGrid)) >= 2
@@ -747,7 +772,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	reply.Budget = budget
 
 	if bestSrc == "" || len(bestLats) == 0 {
-		reply.NextStep = "No valid candidate passed T0 and full-shape correctness during sweep; inspect trials[].reason."
+		reply.NextStep = knobDiagNote + "No valid candidate passed T0 and full-shape correctness during sweep; inspect trials[].reason."
 		return reply, nil
 	}
 
@@ -790,9 +815,9 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		reply.WeightedSOLPct = math.Round(wsol*10000) / 100
 	}
 
-	partialPrefix := ""
+	partialPrefix := knobDiagNote
 	if reply.TimedOutPartial {
-		partialPrefix = "Sweep reached wait_seconds budget and returned best verified partial result. "
+		partialPrefix += "Sweep reached wait_seconds budget and returned best verified partial result. "
 	}
 	// Persist all verified specialist components and the winning draft into content-addressed campaign_sources
 	// so synthesized routers never reference ephemeral sweeps/knobXX files missing from the audit ledger.

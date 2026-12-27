@@ -291,49 +291,123 @@ type ctlGCReport struct {
 }
 
 func isPreservedEvalArtifact(rel string) bool {
-	switch filepath.Base(rel) {
+	base := filepath.Base(rel)
+	switch base {
 	case "recording.jsonl", "attribution.jsonl", "optimize-summary.json", "VERDICT.md", "paired.json":
 		return true
 	}
-	return false
+	return strings.HasPrefix(base, "claim-") && strings.HasSuffix(base, ".json")
 }
 
-func cleanClosedCampaignEvalDir(evalDir string, dryRun bool) (int, int64, error) {
+func sealedEvalKeepSet(root, cid string, manifests []store.SealedEntry) map[string]bool {
+	keep := make(map[string]bool)
+	if len(manifests) == 0 {
+		return keep
+	}
+	evalDir := filepath.Clean(filepath.Join(root, cid, "eval"))
+	prefix := evalDir + string(os.PathSeparator)
+	for _, sm := range manifests {
+		rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(sm.RelPath))), "/")
+		candidates := []string{
+			filepath.Clean(filepath.Join(root, filepath.FromSlash(rel))),
+			filepath.Clean("/" + filepath.FromSlash(rel)),
+		}
+		if cid != "" {
+			if strings.HasPrefix(rel, cid+"/") {
+				sub := strings.TrimPrefix(rel, cid+"/")
+				candidates = append(candidates, filepath.Clean(filepath.Join(root, cid, filepath.FromSlash(sub))))
+			}
+			marker := "/" + cid + "/"
+			if idx := strings.LastIndex(rel, marker); idx >= 0 {
+				sub := rel[idx+len(marker):]
+				candidates = append(candidates, filepath.Clean(filepath.Join(root, cid, filepath.FromSlash(sub))))
+			}
+		}
+		for _, c := range candidates {
+			if strings.HasPrefix(c, prefix) {
+				keep[c] = true
+			}
+		}
+	}
+	return keep
+}
+
+func cleanEvalDirRecursive(dir string, sealedKeep map[string]bool, dryRun bool) (removed int, reclaimed int64, keptAny bool, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	for _, e := range entries {
+		full := filepath.Clean(filepath.Join(dir, e.Name()))
+		if e.IsDir() {
+			// shared-caches is never sealed and can hold multi-GB scratch tensors.
+			if e.Name() == "shared-caches" {
+				var sz int64
+				_ = filepath.WalkDir(full, func(_ string, d fs.DirEntry, werr error) error {
+					if werr == nil && !d.IsDir() {
+						if info, ierr := d.Info(); ierr == nil {
+							sz += info.Size()
+						}
+					}
+					return nil
+				})
+				if !dryRun {
+					if rerr := os.RemoveAll(full); rerr != nil {
+						return removed, reclaimed, keptAny, rerr
+					}
+				}
+				removed++
+				reclaimed += sz
+				continue
+			}
+			subRem, subBytes, subKept, serr := cleanEvalDirRecursive(full, sealedKeep, dryRun)
+			if serr != nil {
+				return removed, reclaimed, keptAny, serr
+			}
+			removed += subRem
+			reclaimed += subBytes
+			if subKept {
+				keptAny = true
+				continue
+			}
+			if !dryRun {
+				if rerr := os.RemoveAll(full); rerr != nil {
+					return removed, reclaimed, keptAny, rerr
+				}
+			}
+			if subRem == 0 {
+				removed++
+			}
+			continue
+		}
+		if sealedKeep[full] || isPreservedEvalArtifact(e.Name()) {
+			keptAny = true
+			continue
+		}
+		var sz int64
+		if info, ierr := e.Info(); ierr == nil {
+			sz = info.Size()
+		}
+		if !dryRun {
+			if rerr := os.Remove(full); rerr != nil {
+				return removed, reclaimed, keptAny, rerr
+			}
+		}
+		removed++
+		reclaimed += sz
+	}
+	return removed, reclaimed, keptAny, nil
+}
+
+func cleanClosedCampaignEvalDir(evalDir string, sealedKeep map[string]bool, dryRun bool) (int, int64, error) {
 	if _, err := os.Stat(evalDir); err != nil {
 		if os.IsNotExist(err) {
 			return 0, 0, nil
 		}
 		return 0, 0, err
 	}
-	entries, err := os.ReadDir(evalDir)
-	if err != nil {
-		return 0, 0, err
-	}
-	removed := 0
-	var reclaimed int64
-	for _, e := range entries {
-		if isPreservedEvalArtifact(e.Name()) {
-			continue
-		}
-		full := filepath.Join(evalDir, e.Name())
-		var sz int64
-		_ = filepath.WalkDir(full, func(_ string, d fs.DirEntry, werr error) error {
-			if werr == nil && !d.IsDir() {
-				if info, ierr := d.Info(); ierr == nil {
-					sz += info.Size()
-				}
-			}
-			return nil
-		})
-		if !dryRun {
-			if err := os.RemoveAll(full); err != nil {
-				return removed, reclaimed, err
-			}
-		}
-		removed++
-		reclaimed += sz
-	}
-	return removed, reclaimed, nil
+	removed, reclaimed, _, err := cleanEvalDirRecursive(filepath.Clean(evalDir), sealedKeep, dryRun)
+	return removed, reclaimed, err
 }
 
 func cmdGC(args []string) error {
@@ -379,7 +453,11 @@ func cmdGC(args []string) error {
 					continue
 				}
 				evalDir := filepath.Join(resolvedRoot, cid, "eval")
-				cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, *dryRun)
+				var sealedKeep map[string]bool
+				if manifests, merr := db.ListSealedManifests(ctx, cid); merr == nil {
+					sealedKeep = sealedEvalKeepSet(resolvedRoot, cid, manifests)
+				}
+				cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, sealedKeep, *dryRun)
 				if gerr != nil {
 					return gerr
 				}

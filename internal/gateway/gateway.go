@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -155,7 +156,8 @@ type Gateway struct {
 	server   *http.Server
 	client   *http.Client
 
-	mu sync.Mutex
+	disableThinking atomic.Bool
+	mu              sync.Mutex
 }
 
 // Start validates rules and starts the loopback gateway listener.
@@ -318,7 +320,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.Path = singleJoiningSlash(upURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	bodyReader, contentLen, routedModel, switchErr := g.applyModelSwitch(r)
+	bodyReader, contentLen, routedModel, reqThinkingBudget, isMessagesPath, switchErr := g.applyModelSwitch(r)
 	if switchErr != nil {
 		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
@@ -391,8 +393,12 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	var errSample io.Reader = resp.Body
 	var peekBuf bytes.Buffer
+	var thinkObs *messagesThinkingObserver
 	if resp.StatusCode >= 400 {
 		errSample = io.TeeReader(resp.Body, &cappedWriter{dst: &peekBuf, max: 4096})
+	} else if r.Method == http.MethodPost && isMessagesPath && resp.StatusCode == http.StatusOK {
+		thinkObs = newMessagesThinkingObserver(reqThinkingBudget)
+		errSample = io.TeeReader(resp.Body, thinkObs)
 	}
 	if err := forwardBody(w, errSample); err != nil {
 		ev.Reason = "upstream body failed: " + redactErr(err)
@@ -405,6 +411,16 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	ev.DurationMs = time.Since(reqStart).Milliseconds()
+	if thinkObs != nil {
+		if tripped, why := thinkObs.shouldTrip(); tripped {
+			g.tripDisableThinking()
+			if ev.Reason == "" {
+				ev.Reason = why
+			} else {
+				ev.Reason += "; " + why
+			}
+		}
+	}
 	if resp.StatusCode >= 400 {
 		ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
 	}

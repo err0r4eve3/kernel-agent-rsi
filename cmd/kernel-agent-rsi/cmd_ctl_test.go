@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -151,4 +152,94 @@ func TestUnifiedTopBoardGCReviewHarnessAndExplain(t *testing.T) {
 	if err := dispatch([]string{"explain", "--run-dir", runDir, "--json"}); err != nil {
 		t.Fatalf("explain json: %v", err)
 	}
+}
+
+func TestGCPreservesSealedEvalEvidenceAndCleansSharedCaches(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "campaigns.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	cid := "camp-sealed-gc"
+	if err := db.EnsureCampaign(ctx, cid, cid); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     cid,
+		BaselineSHA256: "b001",
+		ConfigJSON:     `{"cases":[1]}`,
+		StartedAt:      "2026-12-27T08:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reason := "finished"
+	if err := db.UpdateCampaignProgress(ctx, cid, nil, 0, "closed", &reason, "2026-12-27T08:05:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	campDir := filepath.Join(root, cid)
+	confirmDir := filepath.Join(campDir, "eval", "confirm-s1")
+	sharedDir := filepath.Join(campDir, "eval", "shared-caches")
+	_ = os.MkdirAll(confirmDir, 0o755)
+	_ = os.MkdirAll(sharedDir, 0o755)
+
+	paired := filepath.Join(confirmDir, "paired.json")
+	claimRef := filepath.Join(confirmDir, "claim-reference.json")
+	claimSub := filepath.Join(confirmDir, "claim-subject.json")
+	scratchFile := filepath.Join(confirmDir, "tmp.bin")
+	customSealed := filepath.Join(campDir, "eval", "screen-s1", "custom-sealed.txt")
+	_ = os.MkdirAll(filepath.Dir(customSealed), 0o755)
+	bigCache := filepath.Join(sharedDir, "big.bin")
+
+	for _, f := range []struct{ p, c string }{
+		{paired, `{"ok":true}`},
+		{claimRef, `{"cells":{}}`},
+		{claimSub, `{"cells":{}}`},
+		{scratchFile, "scratch"},
+		{customSealed, "sealed-extra"},
+		{bigCache, strings.Repeat("x", 4096)},
+	} {
+		if err := os.WriteFile(f.p, []byte(f.c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.RecordSealedManifest(ctx, cid, root, []string{
+		filepath.Join(cid, "eval", "confirm-s1", "paired.json"),
+		filepath.Join(cid, "eval", "confirm-s1", "claim-reference.json"),
+		filepath.Join(cid, "eval", "confirm-s1", "claim-subject.json"),
+		filepath.Join(cid, "eval", "screen-s1", "custom-sealed.txt"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	if err := dispatch([]string{"gc", "--root", root, "--retention-days", "0"}); err != nil {
+		t.Fatalf("dispatch gc: %v", err)
+	}
+	if _, err := os.Stat(sharedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected shared-caches removed, err=%v", err)
+	}
+	if _, err := os.Stat(scratchFile); !os.IsNotExist(err) {
+		t.Fatalf("expected unsealed confirm scratch removed, err=%v", err)
+	}
+	for _, keep := range []string{paired, claimRef, claimSub, customSealed} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected sealed file preserved %s: %v", keep, err)
+		}
+	}
+	svc := &search.CampaignService{Root: root}
+	audit, err := svc.Audit(ctx, cid)
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	for _, chk := range audit.Checks {
+		if chk.Name == "sealed_manifests" {
+			if !chk.Passed || !strings.Contains(chk.Detail, "missing_local=0") {
+				t.Fatalf("sealed_manifests audit failed after gc: %+v", chk)
+			}
+			return
+		}
+	}
+	t.Fatalf("sealed_manifests check not found in audit: %+v", audit.Checks)
 }

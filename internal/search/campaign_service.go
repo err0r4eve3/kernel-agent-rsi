@@ -2735,6 +2735,7 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 		rep.Budget = frozenBudget
 	}
 	s.learnFromClosed(settleCtx, o, champion != nil)
+	_ = os.RemoveAll(filepath.Join(o.Dir, "eval", "shared-caches"))
 	return rep, nil
 }
 

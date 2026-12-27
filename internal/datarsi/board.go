@@ -228,7 +228,10 @@ func loadBoardsFromDB(ctx context.Context, dbPath string) ([]CampaignBoard, erro
 		if len(subs) == 0 && state == "closed" {
 			continue
 		}
-		audit := auditSingleCampaign(dbPath, cid, state, subs)
+		audit, err := auditSingleCampaign(ctx, db, dbPath, cid, state, subs)
+		if err != nil {
+			return nil, err
+		}
 		budget := loadCampaignBudget(ctx, db, cid, state, camp, subs, audit.Funnel)
 		cb := buildCampaignBoard(dbPath, cid, state, subs, audit, budget, openFrictionByCamp[cid])
 		out = append(out, cb)

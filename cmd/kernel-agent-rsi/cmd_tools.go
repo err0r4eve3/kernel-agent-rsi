@@ -42,10 +42,13 @@ func cmdProfile(args []string) error {
 		return err
 	}
 	defer c.Close()
-	cctx, hasCamp := resolveCLIActiveCampaign()
+	cctx, hasCamp, err := resolveCLIActiveCampaign()
+	if err != nil {
+		return err
+	}
 	var st *memory.Store
 	resolvedMem := *memRoot
-	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
 		resolvedMem = cctx.scope.MemoryRoot
 	}
 	if resolvedMem != "" {
@@ -153,7 +156,10 @@ func cmdKB(args []string) error {
 	flagArgs, posArgs := reorderTrailingFlags(args[1:])
 	_ = fs.Parse(flagArgs)
 	posArgs = append(posArgs, fs.Args()...)
-	cctx, hasCamp := resolveCLIActiveCampaign()
+	cctx, hasCamp, err := resolveCLIActiveCampaign()
+	if err != nil {
+		return err
+	}
 	kbDir := *dir
 	if kbDir == "" && hasCamp {
 		kbDir = cctx.scope.KBDir

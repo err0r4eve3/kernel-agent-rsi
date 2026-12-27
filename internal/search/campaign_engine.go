@@ -92,7 +92,7 @@ type RetestedCandidate struct {
 
 // ConfirmOutcome is the result of the final re-test.
 type ConfirmOutcome struct {
-	Verdict    string              `json:"verdict"` // CONFIRMED | NOT_CONFIRMED
+	Verdict    string              `json:"verdict"` // CONFIRMED | NOT_CONFIRMED | NOT_SUPPORTED (closing review)
 	Champion   string              `json:"champion,omitempty"`
 	SourceSHA  string              `json:"source_sha256,omitempty"`
 	SourcePath string              `json:"source_path,omitempty"`

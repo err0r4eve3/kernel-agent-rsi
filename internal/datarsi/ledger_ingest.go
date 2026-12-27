@@ -114,6 +114,15 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			continue
 		}
 		v := strings.ToUpper(strings.TrimSpace(conf.Verdict))
+		if v == "CONFIRMED" && conf.Champion != "" {
+			rejected, rerr := db.RejectedClaim(ctx, opts.CampaignID, conf.Champion)
+			if rerr != nil {
+				return IngestReport{}, rerr
+			}
+			if rejected != nil {
+				v = "NOT_CONFIRMED"
+			}
+		}
 		switch v {
 		case "CONFIRMED":
 			campaignConfirmed = true

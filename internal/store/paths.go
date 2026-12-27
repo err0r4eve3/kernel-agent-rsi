@@ -68,3 +68,13 @@ func QueueDir(root string) string {
 func RSIDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "rsi")
 }
+
+// IsDisabledPath reports whether a configured directory is one of the words that switch it off.
+// An empty value is not disabled: it means the default directory.
+func IsDisabledPath(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "none", "off", "false", "disabled", "/dev/null":
+		return true
+	}
+	return false
+}

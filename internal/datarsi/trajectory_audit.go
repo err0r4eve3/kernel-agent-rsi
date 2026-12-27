@@ -261,17 +261,28 @@ func AuditCampaignTrajectories(ctx context.Context, db *store.DB, dbLabel, campa
 		if c, cerr := db.GetCampaign(ctx, cid); cerr == nil && c.State != "" {
 			state = c.State
 		}
-		audit := auditSingleCampaign(dbLabel, cid, state, subs)
+		audit, err := auditSingleCampaign(ctx, db, dbLabel, cid, state, subs)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, audit)
 	}
 	return out, nil
 }
 
-func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) CampaignTrajectoryAudit {
+// auditSingleCampaign treats a champion whose claim the closing review did not support as not confirmed.
+func auditSingleCampaign(ctx context.Context, db *store.DB, dbLabel, cid, state string, subs []store.Submission) (CampaignTrajectoryAudit, error) {
+	rejected, err := db.RejectedClaim(ctx, cid, "")
+	if err != nil {
+		return CampaignTrajectoryAudit{}, err
+	}
 	parsed := make([]rawTrajectoryResult, len(subs))
 	for i, s := range subs {
 		_ = json.Unmarshal([]byte(s.ResultJSON), &parsed[i])
 		parsed[i].Verdict = strings.ToUpper(strings.TrimSpace(parsed[i].Verdict))
+		if rejected != nil && s.Purpose == store.PurposeConfirm && strings.TrimSpace(parsed[i].Champion) == rejected.TargetID {
+			parsed[i].Verdict = "NOT_CONFIRMED"
+		}
 	}
 	t0 := collectT0Signals(subs, parsed)
 	gaps := collectQuickScoreGateGaps(subs, parsed)
@@ -315,7 +326,7 @@ func auditSingleCampaign(dbLabel, cid, state string, subs []store.Submission) Ca
 		Actions:          actions,
 		BudgetCurve:      curve,
 		RetroActionCount: retroActionCount,
-	}
+	}, nil
 }
 
 func buildCampaignBudgetPoints(subs []store.Submission, parsed []rawTrajectoryResult, totalBilledTokens float64) []BudgetPoint {

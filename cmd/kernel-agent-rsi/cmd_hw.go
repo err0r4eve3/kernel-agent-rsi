@@ -68,9 +68,12 @@ func cmdHW(args []string) error {
 		return err
 	}
 
-	cctx, hasCamp := resolveCLIActiveCampaign()
+	cctx, hasCamp, err := resolveCLIActiveCampaign()
+	if err != nil {
+		return err
+	}
 	resolvedMem := *memRoot
-	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
 		resolvedMem = cctx.scope.MemoryRoot
 	}
 	resolvedPub := *publicDir

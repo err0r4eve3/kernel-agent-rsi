@@ -41,11 +41,6 @@ func openStoreDB(path string) (*store.DB, error) {
 	return store.Open(p)
 }
 
-func isDisabledPath(v string) bool {
-	s := strings.ToLower(strings.TrimSpace(v))
-	return s == "none" || s == "off" || s == "false" || s == "disabled"
-}
-
 func loadOptimizeKB(kbDir string) *kb.Store {
 	var kbs *kb.Store
 	if resolvedKB := kb.DiscoverDir(kbDir); resolvedKB != "" {

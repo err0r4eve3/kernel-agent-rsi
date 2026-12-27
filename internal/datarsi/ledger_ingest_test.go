@@ -210,4 +210,13 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	if err != nil || len(clustersC) == 0 {
 		t.Fatalf("expected trace-verified engine friction folded into failure clusters, got %+v err=%v", clustersC, err)
 	}
+
+	// A closing review that does not support the claim takes the campaign out of the confirmed experience.
+	if _, err := db.InsertReview(ctx, store.Review{CampaignID: "camp-conf", Kind: "claim", TargetID: "camp-conf-s0002", Reviewer: store.ReviewerCloseGate, Verdict: "NOT_SUPPORTED"}); err != nil {
+		t.Fatal(err)
+	}
+	repR, err := IngestCampaignLedger(ctx, db, campDir, IngestOptions{CampaignID: "camp-conf"})
+	if err != nil || repR.MaskedCount != 2 {
+		t.Fatalf("a rejected claim must mask the score too, got %+v err=%v", repR, err)
+	}
 }

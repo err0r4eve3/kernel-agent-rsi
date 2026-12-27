@@ -123,7 +123,10 @@ func BuildCloseEpochRetroState(ctx context.Context, db *store.DB, campaignID, ar
 	if c, cerr := db.GetCampaign(ctx, campaignID); cerr == nil && c.State != "" {
 		state = c.State
 	}
-	audit := auditSingleCampaign("", campaignID, state, subs)
+	audit, err := auditSingleCampaign(ctx, db, "", campaignID, state, subs)
+	if err != nil {
+		return RetroPacket{}, err
+	}
 	frictions, err := db.ListFrictions(ctx, campaignID)
 	if err != nil {
 		return RetroPacket{}, err

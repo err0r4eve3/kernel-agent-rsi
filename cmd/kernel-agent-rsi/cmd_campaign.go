@@ -115,7 +115,7 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 		return fail(errors.New("name the baseline kernel: pass baseline, or a config with control_path"))
 	}
 	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
-		if *p != "" && !filepath.IsAbs(*p) && !isDisabledPath(*p) {
+		if *p != "" && !filepath.IsAbs(*p) && !store.IsDisabledPath(*p) {
 			*p = filepath.Join(configDir, *p)
 		}
 	}
@@ -161,7 +161,7 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	}
 	others, gone := adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd)
 	seal, missing = append(seal, others...), append(missing, gone...)
-	if dir := cfg.VerifierRulesDir; dir != "" && !isDisabledPath(dir) {
+	if dir := cfg.VerifierRulesDir; dir != "" && !store.IsDisabledPath(dir) {
 		rules := harness.VerifierRulesPath(dir)
 		if _, err := os.Stat(rules); err == nil {
 			seal = append(seal, rules)
@@ -206,7 +206,7 @@ func connectCampaign(spec search.CampaignSpec) (search.OptimizeConfig, func(), e
 	}
 	closers = append(closers, func() { c.Close() })
 	cfg.Verifier = c
-	if cfg.MemoryRoot != "" && !isDisabledPath(cfg.MemoryRoot) {
+	if cfg.MemoryRoot != "" && !store.IsDisabledPath(cfg.MemoryRoot) {
 		st, err := memory.Open(cfg.MemoryRoot, c)
 		if err != nil {
 			return fail(err)

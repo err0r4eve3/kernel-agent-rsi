@@ -139,6 +139,29 @@ func (d *DB) ListReviews(ctx context.Context, campaignID string) ([]Review, erro
 	return out, rows.Err()
 }
 
+// ReviewerCloseGate marks the claim review that closing a campaign writes. Reviews from "review claim" use the
+// default reviewer and do not change what a campaign reports.
+const ReviewerCloseGate = "close-gate"
+
+// RejectedClaim returns the last close-gate review of a champion when that review did not support its claim.
+// An empty championID means the champion of that last review.
+func (d *DB) RejectedClaim(ctx context.Context, campaignID, championID string) (*Review, error) {
+	reviews, err := d.ListReviews(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	for i := len(reviews) - 1; i >= 0; i-- {
+		r := reviews[i]
+		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && (championID == "" || r.TargetID == championID) {
+			if r.Passed {
+				return nil, nil
+			}
+			return &r, nil
+		}
+	}
+	return nil, nil
+}
+
 // HarnessVersion mirrors a row in harness_versions.
 type HarnessVersion struct {
 	ID          string

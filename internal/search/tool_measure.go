@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // measureRoute names how a set of cases was timed. Latencies are only comparable within one route:
@@ -351,6 +352,16 @@ func hasMeasuredCorrectCases(m caseMeasurements, cases []int) bool {
 	return true
 }
 
+// sanitizerDetail puts the parsed summary before the raw sanitizer output of a case that failed there, so
+// that a length limit cuts the raw output first.
+func sanitizerDetail(v *verify.Client, mr adapter.MeasureResult) string {
+	if mr.SanitizerPassed == nil || *mr.SanitizerPassed {
+		return mr.SanitizerStderr
+	}
+	_, summary := funnel.SummarizeSanitizer(v, mr.SanitizerStderr)
+	return strings.TrimSpace(summary + "\n" + mr.SanitizerStderr)
+}
+
 // caseReceipt is one case in the worst_cases list of a quick_eval reply.
 type caseReceipt struct {
 	ID         int     `json:"id"`
@@ -421,7 +432,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		if !mr.Correct {
 			compileErr = compileErr || strings.Contains(strings.ToLower(mr.ErrorStage), "compile")
 			cornerErr = cornerErr || mr.ErrorStage == "corner_check" || (mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed)
-			msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, mr.CompileStderr, mr.CheckStderr, mr.SanitizerStderr}, "\n"))
+			msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, mr.CompileStderr, mr.CheckStderr, sanitizerDetail(r.cfg.Verifier, mr)}, "\n"))
 			if msg == "" {
 				msg = "incorrect result; the harness printed no detail"
 			}

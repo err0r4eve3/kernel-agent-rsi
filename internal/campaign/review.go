@@ -61,6 +61,7 @@ type ClaimReviewRequest struct {
 	Cells             []store.ProtocolCell `json:"cells"`
 	UseMedian         bool                 `json:"use_median,omitempty"`
 	ObjectiveMode     string               `json:"objective_mode,omitempty"`
+	Reviewer          string               `json:"-"` // set by the engine only, so a request file cannot pose as the close gate
 }
 
 func loadArtifactMetricsMode(path string, useMedian bool) (map[int]CellMetric, error) {
@@ -147,7 +148,7 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 				})
 			}
 			res.Verdict = "NOT_SUPPORTED"
-			persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+			persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 			return res, nil
 		}
 	}
@@ -156,14 +157,14 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read subject artifact: " + err.Error(), TracedTo: req.SubjectArtifact})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 		return res, nil
 	}
 	refMetrics, err := loadArtifactMetricsMode(req.ReferenceArtifact, req.UseMedian)
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read reference artifact: " + err.Error(), TracedTo: req.ReferenceArtifact})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 		return res, nil
 	}
 
@@ -213,7 +214,7 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 			Finding:  fmt.Sprintf("recomputed verdict is %s: %s", dec.Verdict, dec.Reason),
 			TracedTo: "raw_artifacts",
 		})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 		return res, nil
 	}
 
@@ -226,14 +227,14 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 				Finding:  fmt.Sprintf("claimed %.2f%% differs from recomputed %.2f%% by %.2f%% (> tolerance %.2f%%)", req.ClaimedDeltaPct, *dec.WeightedGeomeanDeltaPct, diff, tol),
 				TracedTo: "raw_artifacts",
 			})
-			persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+			persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 			return res, nil
 		}
 	}
 
 	res.Verdict = "CONFIRMED"
 	res.Passed = true
-	persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+	persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
 	return res, nil
 }
 
@@ -267,7 +268,7 @@ func ReviewStop(ctx context.Context, db *store.DB, req StopReviewRequest) (Revie
 		req.TerminationClass == "BudgetExhausted" && req.BudgetRemaining <= 0 {
 		res.Verdict = "EXIT_JUSTIFIED"
 		res.Passed = true
-		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+		persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
 		return res, nil
 	}
 
@@ -300,17 +301,17 @@ func ReviewStop(ctx context.Context, db *store.DB, req StopReviewRequest) (Revie
 				MaxGainPct:    maxGain,
 			})
 		}
-		persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+		persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
 		return res, nil
 	}
 
 	res.Verdict = "EXIT_JUSTIFIED"
 	res.Passed = true
-	persistReview(ctx, db, req.CampaignID, req.TargetID, &res)
+	persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
 	return res, nil
 }
 
-func persistReview(ctx context.Context, db *store.DB, campaignID, targetID string, res *ReviewResult) {
+func persistReview(ctx context.Context, db *store.DB, campaignID, targetID, reviewer string, res *ReviewResult) {
 	if db == nil || campaignID == "" {
 		return
 	}
@@ -320,6 +321,7 @@ func persistReview(ctx context.Context, db *store.DB, campaignID, targetID strin
 		CampaignID:        campaignID,
 		Kind:              res.Kind,
 		TargetID:          targetID,
+		Reviewer:          reviewer,
 		Verdict:           res.Verdict,
 		Passed:            res.Passed,
 		FindingsJSON:      string(fj),

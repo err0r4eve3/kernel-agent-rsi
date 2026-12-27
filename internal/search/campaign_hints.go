@@ -37,17 +37,9 @@ func campaignArchName(cfg OptimizeConfig) string {
 	return ""
 }
 
-func isDisabledMemoryRoot(p string) bool {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "", "none", "off", "false", "/dev/null":
-		return true
-	}
-	return false
-}
-
 // matchRelatedEpisodes performs zero-subprocess, arch-isolated matching against effective L2 episodes.
 func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, limit int) []RelatedEpisode {
-	if limit <= 0 || isDisabledMemoryRoot(memRoot) {
+	if limit <= 0 || strings.TrimSpace(memRoot) == "" || store.IsDisabledPath(memRoot) {
 		return nil
 	}
 	b, err := os.ReadFile(filepath.Join(memRoot, "episodes", "episodes.jsonl"))

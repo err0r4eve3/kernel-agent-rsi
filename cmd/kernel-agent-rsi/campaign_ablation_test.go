@@ -44,7 +44,7 @@ func TestFinishRemovesAHarmfulChange(t *testing.T) {
 	var rep search.CampaignReport
 	f.run(&rep, "finish")
 	c := rep.Champion
-	if rep.State != "closed" || c == nil || c.PrunedFrom != sub.ID || c.Champion == sub.ID || c.GainPct < 55 {
+	if rep.State != "closed" || c == nil || c.Verdict != "CONFIRMED" || c.PrunedFrom != sub.ID || c.Champion == sub.ID || c.GainPct < 55 {
 		t.Fatalf("report: %+v champion %+v", rep, c)
 	}
 	if a := c.Ablation; a == nil || a.Removed != 1 || a.Hunks != 2 || a.Skipped != "" {
@@ -85,7 +85,7 @@ func TestFinishSaysWhyItRemovedNothing(t *testing.T) {
 	}
 	var rep search.CampaignReport
 	f.run(&rep, "finish")
-	if c := rep.Champion; c == nil || c.Champion != sub.ID || c.PrunedFrom != "" || c.Ablation == nil || c.Ablation.Removed != 0 {
+	if c := rep.Champion; c == nil || c.Verdict != "CONFIRMED" || c.Champion != sub.ID || c.PrunedFrom != "" || c.Ablation == nil || c.Ablation.Removed != 0 {
 		t.Fatalf("report: %+v", rep.Champion)
 	}
 
@@ -93,7 +93,7 @@ func TestFinishSaysWhyItRemovedNothing(t *testing.T) {
 	g.start("--max-submissions", "1")
 	sub = g.judged(&won, kernelSource(40, ""), "score", "root", "tiling")
 	g.run(&rep, "finish")
-	if c := rep.Champion; c == nil || c.Champion != sub.ID || c.Ablation == nil || c.Ablation.Skipped != "fewer than 2 separate changes" {
+	if c := rep.Champion; c == nil || c.Verdict != "CONFIRMED" || c.Champion != sub.ID || c.Ablation == nil || c.Ablation.Skipped != "fewer than 2 separate changes" {
 		t.Fatalf("report: %+v", rep.Champion)
 	}
 }

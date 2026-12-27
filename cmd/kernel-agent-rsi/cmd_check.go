@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -162,13 +163,16 @@ func cmdLint(args []string) error {
 		return err
 	}
 	var rep verify.LintReport
-	cctx, hasCamp := resolveCLIActiveCampaign()
+	cctx, hasCamp, err := resolveCLIActiveCampaign()
+	if err != nil {
+		return err
+	}
 	switch sub {
 	case "kernel":
 		rep, err = harness.LintKernelWithRules(c, string(b), cctx.scope.LintPolicy, cctx.scope.ArchSpec, activeCLIVerifierRules(cctx, hasCamp))
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
-		if hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+		if hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
 			if st, merr := memory.Open(cctx.scope.MemoryRoot, c); merr == nil {
 				if ids, ierr := st.KnownEpisodeIDs(); ierr == nil {
 					if len(ids) == 0 {
@@ -226,7 +230,10 @@ func cmdDiag(args []string) error {
 		return err
 	}
 	defer c.Close()
-	cctx, hasCamp := resolveCLIActiveCampaign()
+	cctx, hasCamp, err := resolveCLIActiveCampaign()
+	if err != nil {
+		return err
+	}
 
 	if sub == "resource-diff" {
 		if *ctrlLog == "" || *candLog == "" {

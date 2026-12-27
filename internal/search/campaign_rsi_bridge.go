@@ -114,7 +114,7 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 
 func resolveCampaignVerifierRules(root, currentDir string) (dir string, rulesPath string) {
 	var candidates []string
-	if strings.TrimSpace(currentDir) != "" && !isDisabledMemoryRoot(currentDir) {
+	if strings.TrimSpace(currentDir) != "" && !store.IsDisabledPath(currentDir) {
 		candidates = append(candidates, strings.TrimSpace(currentDir))
 	}
 	if strings.TrimSpace(root) != "" {

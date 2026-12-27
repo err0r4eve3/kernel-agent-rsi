@@ -175,7 +175,7 @@ func cmdMCP(args []string) error {
 	memRoot := *root
 	if !rootExplicit {
 		memRoot = store.MemoryDir(campaigns.Root)
-		if scope.MemoryRoot != "" && !isDisabledPath(scope.MemoryRoot) {
+		if scope.MemoryRoot != "" && !store.IsDisabledPath(scope.MemoryRoot) {
 			memRoot = scope.MemoryRoot
 		}
 	}

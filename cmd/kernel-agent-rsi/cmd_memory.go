@@ -108,8 +108,11 @@ func cmdMemory(args []string) error {
 	var cctx cliCampaignCtx
 	var hasCamp bool
 	if sub == "recall" {
-		cctx, hasCamp = resolveCLIActiveCampaign()
-		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" && !isDisabledPath(cctx.scope.MemoryRoot) {
+		var err error
+		if cctx, hasCamp, err = resolveCLIActiveCampaign(); err != nil {
+			return err
+		}
+		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
 			o.root = cctx.scope.MemoryRoot
 		}
 	}

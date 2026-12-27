@@ -51,7 +51,7 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 		sc, err = s.scope(meta.Campaign)
 		if err != nil {
 			// Keep campaign-less hw_get usable when several campaigns are active (public specs need no campaign).
-			if meta.Campaign != "" || !strings.Contains(err.Error(), "several campaigns are active") {
+			if meta.Campaign != "" || !errors.Is(err, tools.ErrAmbiguousCampaign) {
 				return wrapToolResult(map[string]any{"error": err.Error()}, true)
 			}
 			sc = tools.CampaignScope{}

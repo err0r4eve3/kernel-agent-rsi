@@ -260,7 +260,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				if mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed {
 					cornerOK = false
 				}
-				msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, mr.CheckStderr, mr.CompileStderr}, " "))
+				msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, sanitizerDetail(r.cfg.Verifier, mr), mr.CheckStderr, mr.CompileStderr}, " "))
 				tr.Reason = fmt.Sprintf("case %d failed (%s): %s", cid, mr.ErrorStage, trimMax(msg, 240))
 				return tr, nil, "", false
 			}
@@ -396,7 +396,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				useEagle := totalSpaceSize(tuneSpace) > maxTrials && len(orderedParamKeys(paramGrid)) >= 2
 				var opt *evo.EagleOptimizer
 				var evoSpace evo.Space
-				studyID := "sweep:" + o.ID + ":" + parentID
+				studyID := eagleStudyID("sweep:"+o.ID+":"+parentID, paramGrid, baseSrc)
 				if useEagle {
 					var specs []evo.ParamSpec
 					for _, k := range orderedParamKeys(paramGrid) {

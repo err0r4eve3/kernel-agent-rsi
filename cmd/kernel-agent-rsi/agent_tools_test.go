@@ -471,3 +471,76 @@ func TestCLIFallbackHooksScopeRatchetRulesAndTrace(t *testing.T) {
 		t.Fatalf("expected CLI attribution refs in active_context_refs.json, got: %s", refsBytes)
 	}
 }
+
+func TestCompilerDiagToolsBelongToACampaign(t *testing.T) {
+	t.Parallel()
+	f := scopedCampaign(t)
+	all := f.serve("--tools", "all")
+	for name, stderr := range map[string]string{"diag_ptxas": "ptxas info : Used 12 registers, 0 bytes cmem[0]", "diag_compiler": "a.cu(1): error: x"} {
+		if got := callText(t, all, name, map[string]any{"stderr": stderr}); !strings.Contains(got, "several campaigns are active") {
+			t.Errorf("%s dropped its attribution in silence: %s", name, got)
+		}
+		if got := callText(t, all, name, map[string]any{"stderr": stderr, "campaign": "c1"}); strings.HasPrefix(got, "ERROR") {
+			t.Errorf("%s: %s", name, got)
+		}
+		refs, err := os.ReadFile(filepath.Join(f.root, "c1", "active_context_refs.json"))
+		if err != nil || !strings.Contains(string(refs), "diag:"+name) {
+			t.Errorf("%s left no trace in c1: %s err=%v", name, refs, err)
+		}
+	}
+}
+
+func TestCLIRefusesAnUnknownCampaignAndScreensWithEvolvedRules(t *testing.T) {
+	t.Parallel()
+	f := scopedCampaign(t)
+	run := func(campaign string, args ...string) (string, error) {
+		cmd := f.command(args...)
+		cmd.Env = append(cmd.Env, "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN="+campaign)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	ctrl, good := f.write("a.c", kernelSource(100, "")), f.write("good.c", kernelSource(80, ""))
+	if out, err := run("typo", "lint", "kernel", good); err == nil || !strings.Contains(out, "KARSI_CAMPAIGN=typo") {
+		t.Errorf("an unknown campaign was ignored: err=%v %s", err, out)
+	}
+	if out, err := run("", "lint", "kernel", good); err != nil {
+		t.Errorf("lint must work without a named campaign: %v %s", err, out)
+	}
+
+	if err := os.MkdirAll(filepath.Join(f.root, "rsi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "rsi", "verifier_rules.json"), []byte(`[{"id":"ban_custom_hack","pattern":"FORBIDDEN_HACK_TOKEN","severity":"error","description":"banned"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := f.write("bad.c", kernelSource(80, "int FORBIDDEN_HACK_TOKEN = 0;"))
+	screen := func(cand string) string {
+		out, err := run("", "screen", "--compile-only", "--control", ctrl, "--candidate", cand, "--cases", "1", "--adapter-spec", f.spec, "--output-dir", filepath.Join(f.dir, "out"))
+		if err != nil {
+			t.Fatalf("screen: %v %s", err, out)
+		}
+		return out
+	}
+	if out := screen(bad); !strings.Contains(out, "ban_custom_hack") || !strings.Contains(out, `"passed": false`) {
+		t.Errorf("screen let a banned source through: %s", out)
+	}
+	if out := screen(good); !strings.Contains(out, `"stage_reached": "COMPILE_ONLY"`) {
+		t.Errorf("screen rejected a good source: %s", out)
+	}
+	space := f.write("space.json", `{"params":{"V":["1"]}}`)
+	out, err := run("", "autotune", "--template", bad, "--tune-space", space, "--control", ctrl, "--cases", "1", "--adapter-spec", f.spec, "--output-dir", filepath.Join(f.dir, "tune"))
+	if err != nil || !strings.Contains(out, "REJECTED_T0") {
+		t.Errorf("autotune let a banned source through: err=%v %s", err, out)
+	}
+}
+
+func TestDisabledMemoryRootIsNotADirectory(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.cfg = f.write("off.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"disabled"}`)
+	f.start()
+	callText(t, f.serve("--tools", "campaign"), "hw_record", map[string]any{"campaign": "c1", "profile_id": "p1", "kind": "finding", "summary": "cliff", "status": "tentative"})
+	if _, err := os.Stat(filepath.Join(f.dir, "disabled")); err == nil {
+		t.Fatal(`memory_root "disabled" became a directory`)
+	}
+}

@@ -211,6 +211,9 @@ type CampaignScope struct {
 // ErrNoCampaign means that the caller named no campaign and none is active, so there are no settings to use.
 var ErrNoCampaign = errors.New("start one with campaign_start")
 
+// ErrAmbiguousCampaign means that the caller named no campaign and more than one is active.
+var ErrAmbiguousCampaign = errors.New("several campaigns are active")
+
 // CampaignScopeProvider is an optional extension of CampaignOps. "" means the campaign of this server, or
 // the only active one. Every error but ErrNoCampaign means that the campaign's settings are unknown.
 type CampaignScopeProvider interface {

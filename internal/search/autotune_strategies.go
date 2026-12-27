@@ -2,12 +2,20 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"math"
 	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 )
+
+// eagleStudyID names a stored firefly pool. A stored objective is only valid for the source and the parameter
+// values that it was measured with, so both are part of the name.
+func eagleStudyID(prefix string, params map[string][]string, src string) string {
+	grid, _ := json.Marshal(params) // sorts the keys
+	return prefix + ":" + hashContent(string(grid) + "\x00" + src)[:16]
+}
 
 // sweepEagle searches discrete/categorical knob spaces via derivative-free Eagle Strategy
 // (Halton warmup + firefly attraction) without requiring matrix inversion.
@@ -45,7 +53,7 @@ func (t *tuner) sweepEagle() error {
 	}
 	studyID := t.cfg.StudyID
 	if studyID == "" {
-		studyID = "autotune-eagle"
+		studyID = eagleStudyID("autotune-eagle", t.cfg.Space.Params, t.tmpl)
 	}
 	if t.cfg.Store != nil {
 		_ = opt.LoadFromStore(t.cfg.Ctx, t.cfg.Store, studyID)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -174,17 +175,9 @@ func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
 	return sc, err
 }
 
-func isDisabledMemoryRoot(p string) bool {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "", "none", "off", "false", "/dev/null":
-		return true
-	}
-	return false
-}
-
 func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error) {
 	memRoot := strings.TrimSpace(sc.MemoryRoot)
-	if isDisabledMemoryRoot(memRoot) {
+	if memRoot == "" || store.IsDisabledPath(memRoot) {
 		return s.Memory, func() {}, nil
 	}
 	if s.Memory != nil && s.Memory.Root != "" {

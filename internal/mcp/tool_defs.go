@@ -175,9 +175,12 @@ func diagnosisToolDefs() []map[string]any {
 			"name":        "diag_ptxas",
 			"description": "Parse nvcc --ptxas-options=-v output for registers, smem, lmem, and spill bytes.",
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"stderr": map[string]any{"type": "string"}},
-				"required":   []string{"stderr"},
+				"type": "object",
+				"properties": map[string]any{
+					"stderr":   map[string]any{"type": "string"},
+					"campaign": campaignArg(),
+				},
+				"required": []string{"stderr"},
 			},
 		},
 		{
@@ -188,6 +191,7 @@ func diagnosisToolDefs() []map[string]any {
 				"properties": map[string]any{
 					"stderr":     map[string]any{"type": "string"},
 					"max_errors": map[string]any{"type": "integer", "default": 8},
+					"campaign":   campaignArg(),
 				},
 				"required": []string{"stderr"},
 			},

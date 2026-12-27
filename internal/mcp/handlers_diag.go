@@ -71,9 +71,13 @@ func (s *Server) toolDiagPtxas(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
 	}
 	var args struct {
-		Stderr string `json:"stderr"`
+		Stderr   string `json:"stderr"`
+		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if _, err := s.scope(args.Campaign); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	rep, err := s.Verifier.ParsePtxas(args.Stderr)
@@ -90,8 +94,12 @@ func (s *Server) toolDiagCompiler(argsRaw json.RawMessage) map[string]any {
 	var args struct {
 		Stderr    string `json:"stderr"`
 		MaxErrors int    `json:"max_errors"`
+		Campaign  string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if _, err := s.scope(args.Campaign); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	rep, err := s.Verifier.ParseCompilerDiag(args.Stderr, args.MaxErrors)

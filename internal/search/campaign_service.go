@@ -159,7 +159,7 @@ func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*o
 		case 1:
 			id = active[0]
 		default:
-			return nil, fmt.Errorf("several campaigns are active, pass one as campaign: %v", active)
+			return nil, fmt.Errorf("%w, pass one as campaign: %v", tools.ErrAmbiguousCampaign, active)
 		}
 	}
 	l, contract, err := campaign.OpenLedger(ctx, db, filepath.Join(s.Root, id), id)
@@ -2675,14 +2675,17 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err != nil {
 		return nil, err
 	}
+	claimExtras := s.recordCloseReviews(settleCtx, o, rep, reason)
+	if err := o.applyClaimReview(settleCtx, &rep); err != nil {
+		return nil, err
+	}
 	var champion *string
-	if rep.Champion != nil {
+	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		champion = &rep.Champion.Champion
 	}
 	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
 		return nil, err
 	}
-	claimExtras := s.recordCloseReviews(settleCtx, o, rep, reason)
 	s.runCloseEpochRSI(settleCtx, o)
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
@@ -2812,6 +2815,7 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 			if _, err := o.DB.InsertReview(ctx, store.Review{
 				CampaignID:   o.ID,
 				Kind:         "claim",
+				Reviewer:     store.ReviewerCloseGate,
 				TargetID:     rep.Champion.Champion,
 				Verdict:      "NOT_SUPPORTED",
 				Passed:       false,
@@ -2828,6 +2832,7 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 			if _, err := o.DB.InsertReview(ctx, store.Review{
 				CampaignID:   o.ID,
 				Kind:         "claim",
+				Reviewer:     store.ReviewerCloseGate,
 				TargetID:     rep.Champion.Champion,
 				Verdict:      "NOT_SUPPORTED",
 				Passed:       false,
@@ -2840,6 +2845,7 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 		extraFiles = append(extraFiles, refArtPath, subArtPath)
 		if _, err := campaign.ReviewClaim(ctx, o.DB, campaign.ClaimReviewRequest{
 			CampaignID:        o.ID,
+			Reviewer:          store.ReviewerCloseGate,
 			TargetID:          rep.Champion.Champion,
 			Claim:             rep.Conclusion,
 			ClaimedDeltaPct:   rep.Champion.GainPct,
@@ -2850,7 +2856,7 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 			Protocol:          proto,
 			Cells:             cells,
 			UseMedian:         true,
-			ObjectiveMode:     o.spec.Optimize.ObjectiveMode,
+			ObjectiveMode:     objectiveName(cmp.Or(strings.TrimSpace(o.spec.Optimize.ObjectiveMode), "geomean")), // as in campaignRunConfig
 		}); err != nil {
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_failed", err)
 		}
@@ -2903,5 +2909,26 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	case c.CloseReason != nil && strings.HasPrefix(*c.CloseReason, "abandoned"):
 		out.Conclusion = "Abandoned: no candidate was re-tested."
 	}
-	return out, nil
+	return out, o.applyClaimReview(ctx, &out)
+}
+
+// applyClaimReview withdraws a confirmed champion whose claim the close gate could not reproduce from the raw
+// samples. LastConfirm keeps the original outcome of the re-test.
+func (o *openCampaign) applyClaimReview(ctx context.Context, rep *CampaignReport) error {
+	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
+		return nil
+	}
+	rejected, err := o.DB.RejectedClaim(ctx, o.ID, rep.Champion.Champion)
+	if err != nil || rejected == nil {
+		return err
+	}
+	var findings []campaign.Finding
+	_ = json.Unmarshal([]byte(rejected.FindingsJSON), &findings)
+	why := "see review list"
+	if len(findings) > 0 {
+		why = findings[0].Finding
+	}
+	rep.Champion.Verdict = rejected.Verdict
+	rep.Conclusion = fmt.Sprintf("%s passed its re-test, but the closing review does not support the claim: %s", rep.Champion.Champion, why)
+	return nil
 }

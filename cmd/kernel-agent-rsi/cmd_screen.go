@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -107,6 +108,10 @@ func cmdScreen(args []string) error {
 	if err != nil {
 		return err
 	}
+	policy, arch, rules, err := cliLintScope(optCfg, *cfgPath)
+	if err != nil {
+		return err
+	}
 	ctx, stop := interruptContext()
 	defer stop()
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
@@ -127,7 +132,9 @@ func cmdScreen(args []string) error {
 		FlushBytes:        optCfg.FlushBytes,
 		PairedProcs:       pairedProcs,
 		PairedSamples:     pairedSamples,
-		Policy:            optCfg.LintPolicy,
+		Policy:            policy,
+		ArchSpec:          arch,
+		EvolvedRules:      rules,
 		Seed:              optCfg.Seed,
 		CaseWeights:       optCfg.CaseWeights,
 		PromotionRule:     *promotionRule,
@@ -191,7 +198,7 @@ func cmdAutotune(args []string) error {
 			}
 			*casesStr = strings.Join(parts, ",")
 		}
-		if optCfg.MemoryRoot != "" && !filepath.IsAbs(optCfg.MemoryRoot) && !isDisabledPath(optCfg.MemoryRoot) {
+		if optCfg.MemoryRoot != "" && !filepath.IsAbs(optCfg.MemoryRoot) && !store.IsDisabledPath(optCfg.MemoryRoot) {
 			optCfg.MemoryRoot = filepath.Join(cfgDir, optCfg.MemoryRoot)
 		}
 	}
@@ -207,8 +214,12 @@ func cmdAutotune(args []string) error {
 	if err != nil {
 		return err
 	}
+	policy, scopeArch, rules, err := cliLintScope(optCfg, *cfgPath)
+	if err != nil {
+		return err
+	}
 	if arch == nil {
-		arch = optCfg.ArchSpec
+		arch = scopeArch
 	}
 	cases, err := parseCaseList(*casesStr)
 	if err != nil {
@@ -220,7 +231,7 @@ func cmdAutotune(args []string) error {
 	}
 	defer c.Close()
 	var st *memory.Store
-	if optCfg.MemoryRoot != "" && !isDisabledPath(optCfg.MemoryRoot) {
+	if optCfg.MemoryRoot != "" && !store.IsDisabledPath(optCfg.MemoryRoot) {
 		st, err = memory.Open(optCfg.MemoryRoot, c)
 		if err != nil {
 			return err
@@ -249,6 +260,8 @@ func cmdAutotune(args []string) error {
 		Verifier:        c,
 		MemoryStore:     st,
 		ArchSpec:        arch,
+		Policy:          policy,
+		EvolvedRules:    rules,
 		MultiFidelity:   *multiFidelity,
 		PromoteTopK:     2,
 		OutputDir:       *outDir,

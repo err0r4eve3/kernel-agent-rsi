@@ -197,23 +197,12 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult) 
 		rep.DiagnosticTrace = candRes.SanitizerStderr
 		rep.PromotionStats.T1Incorrect = 1
 		reason := fmt.Sprintf("T1 sanitizer failed on case=%d", caseID)
-		if cfg.Verifier != nil && strings.TrimSpace(candRes.SanitizerStderr) != "" {
-			if sr, serr := cfg.Verifier.ParseSanitizer(candRes.SanitizerStderr); serr == nil {
-				rep.SanitizerReport = &sr
-				var summaryParts []string
-				if len(sr.HazardCategories) > 0 {
-					summaryParts = append(summaryParts, "categories=["+strings.Join(sr.HazardCategories, ",")+"]")
-				}
-				if len(sr.Excerpts) > 0 {
-					summaryParts = append(summaryParts, "excerpt="+sr.Excerpts[0])
-				}
-				if len(summaryParts) > 0 {
-					summary := strings.Join(summaryParts, " ")
-					reason += ": " + summary
-					if len(rep.DiagnosticTrace) > 400 && !strings.Contains(rep.DiagnosticTrace[:400], summary) {
-						rep.DiagnosticTrace = summary + "\n" + rep.DiagnosticTrace
-					}
-				}
+		sr, summary := SummarizeSanitizer(cfg.Verifier, candRes.SanitizerStderr)
+		rep.SanitizerReport = sr
+		if summary != "" {
+			reason += ": " + summary
+			if len(rep.DiagnosticTrace) > 400 && !strings.Contains(rep.DiagnosticTrace[:400], summary) {
+				rep.DiagnosticTrace = summary + "\n" + rep.DiagnosticTrace
 			}
 		}
 		s.t1RejectReason = reason
@@ -347,4 +336,24 @@ func (s *screenRun) t1Record(t *t1Loop, caseID int, ctrl t1Baseline, candRes ada
 		}
 	}
 	return nil
+}
+
+// SummarizeSanitizer parses sanitizer output into a report and one line with the hazard categories and the
+// first finding. Both are empty when there is no output or no verifier.
+func SummarizeSanitizer(v *verify.Client, stderr string) (*verify.SanitizerReport, string) {
+	if v == nil || strings.TrimSpace(stderr) == "" {
+		return nil, ""
+	}
+	sr, err := v.ParseSanitizer(stderr)
+	if err != nil {
+		return nil, ""
+	}
+	var parts []string
+	if len(sr.HazardCategories) > 0 {
+		parts = append(parts, "categories=["+strings.Join(sr.HazardCategories, ",")+"]")
+	}
+	if len(sr.Excerpts) > 0 {
+		parts = append(parts, "excerpt="+sr.Excerpts[0])
+	}
+	return &sr, strings.Join(parts, " ")
 }

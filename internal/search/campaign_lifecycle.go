@@ -98,7 +98,7 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 
 func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, explicitMemRoot, campaignID string) {
 	memDir := strings.TrimSpace(explicitMemRoot)
-	if memDir == "" || strings.EqualFold(memDir, "none") || strings.EqualFold(memDir, "off") || strings.EqualFold(memDir, "disabled") {
+	if memDir == "" || store.IsDisabledPath(memDir) {
 		memDir = filepath.Join(root, "memory")
 	}
 	if st, err := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); err != nil || st.Size() == 0 {

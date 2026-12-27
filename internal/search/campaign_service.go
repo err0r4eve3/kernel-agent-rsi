@@ -1559,13 +1559,13 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 
 // ActiveKBScope derives the active campaign's hardware arch, wave width, Q1/Q2 stage, dominant bottleneck,
 // and unlocked precision/spill signals so MCP kb_search enforces Global Veto Rules automatically.
-func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) kb.SearchOptions {
+func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) (kb.SearchOptions, error) {
 	if s == nil || s.Root == "" {
-		return kb.SearchOptions{}
+		return kb.SearchOptions{}, tools.ErrNoCampaign
 	}
 	o, closeDB, err := s.open(ctx, campaignID)
 	if err != nil {
-		return kb.SearchOptions{}
+		return kb.SearchOptions{}, err
 	}
 	defer closeDB()
 	arch := campaignArchName(o.spec.Optimize)
@@ -1582,7 +1582,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil {
-		return opts
+		return kb.SearchOptions{}, err
 	}
 	hasPrecFail := false
 	for _, sub := range subs {
@@ -1603,7 +1603,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	if hasPrecFail {
 		opts.ActiveSignals = append(opts.ActiveSignals, "precision_fail")
 	}
-	return opts
+	return opts, nil
 }
 
 func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, rsiDir string) []string {

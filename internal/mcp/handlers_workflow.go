@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -181,7 +182,9 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	}
 	var scope kb.SearchOptions
 	if sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider); ok && sp != nil {
-		scope = sp.ActiveKBScope(context.Background(), args.Campaign)
+		if scope, err = sp.ActiveKBScope(context.Background(), args.Campaign); err != nil && !errors.Is(err, tools.ErrNoCampaign) {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
 	}
 	limit := args.Limit
 	if limit <= 0 {

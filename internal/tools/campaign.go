@@ -192,7 +192,8 @@ type ContextReadObserver interface {
 // CampaignKBScopeProvider is an optional extension implemented by CampaignService so MCP kb_search
 // automatically enforces the active campaign's hardware arch, wave width, Q1/Q2 stage, and signal vetoes.
 type CampaignKBScopeProvider interface {
-	ActiveKBScope(ctx context.Context, campaignID string) kb.SearchOptions
+	// ActiveKBScope fails like CampaignScopeProvider.ActiveScope.
+	ActiveKBScope(ctx context.Context, campaignID string) (kb.SearchOptions, error)
 }
 
 // CampaignScope is what the judge of one campaign works with. Tools that check a draft or explain a device

@@ -137,9 +137,10 @@ func TestAgentToolsRefuseACampaignTheyCannotRead(t *testing.T) {
 		"lint_and_check_patch": {"path": k, "candidate_source": kernelSource(5, "")},
 		"diag_resource_diff":   {"control_stderr": log, "candidate_stderr": log},
 		"profile_analyze":      {"backend": "msprof", "parse_file": f.write("p.json", "{}")},
+		"kb_search":            {"query": "tiling"},
 		"screen":               {"control_path": k, "candidate_path": k, "cases": []int{1}},
 	}
-	bound, unbound := f.serve("--tools", "all", "c1"), f.serve("--tools", "all")
+	bound, unbound := f.serve("--tools", "all", "c1"), f.serve("--tools", "all", "--kb-dir", "mykb")
 	for name, args := range calls {
 		if got := callText(t, unbound, name, args); !strings.Contains(got, "several campaigns are active") {
 			t.Errorf("%s answers without knowing which campaign is meant: %s", name, got)

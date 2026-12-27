@@ -36,6 +36,11 @@ func TestClassifyArch(t *testing.T) {
 	if !SameArch("MXC600", "xcore1500") || SameArch("sm_89", "sm_90") || SameArch("", "") {
 		t.Error("SameArch compares spellings instead of chips")
 	}
+	for _, name := range []string{"wave32", "warp32", "unknown-chip"} {
+		if c := ClassifyArch(name); c != (ArchClass{}) {
+			t.Errorf("%q names no hardware, but is classified as %+v", name, c)
+		}
+	}
 	for _, c := range []struct {
 		a, b string
 		same bool

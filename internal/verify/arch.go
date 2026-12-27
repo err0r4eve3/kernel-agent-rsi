@@ -132,7 +132,7 @@ func ClassifyArch(name string) ArchClass {
 		return generation
 	}
 	// Two products of one vendor are different hardware, also when their chips are not known here.
-	if vendor.Family == vendor.Backend && slices.ContainsFunc(toks, func(t string) bool { return !vendorWords[t] }) {
+	if vendor.Backend != "" && vendor.Family == vendor.Backend && slices.ContainsFunc(toks, func(t string) bool { return !vendorWords[t] }) {
 		vendor.Family = strings.Join(toks, "-")
 	}
 	return vendor

@@ -502,8 +502,8 @@ type scopedCampaignOpsStub struct {
 	scope kb.SearchOptions
 }
 
-func (s *scopedCampaignOpsStub) ActiveKBScope(_ context.Context, _ string) kb.SearchOptions {
-	return s.scope
+func (s *scopedCampaignOpsStub) ActiveKBScope(_ context.Context, _ string) (kb.SearchOptions, error) {
+	return s.scope, nil
 }
 
 func TestMCPKBSearchAutoBindsActiveCampaignArchAndSignalVeto(t *testing.T) {

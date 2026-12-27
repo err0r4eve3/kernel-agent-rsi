@@ -22,12 +22,11 @@ type OptimizeConfig struct {
 	CaseFeatures            [][]float64                    `json:"case_features,omitempty"`
 	CaseWorkloads           []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
 	Strategy                Strategy                       `json:"strategy,omitempty"`
-	BeamWidth               int                            `json:"beam_width,omitempty"`
-	NumIslands              int                            `json:"num_islands,omitempty"`
-	MigrationInterval       int                            `json:"migration_interval,omitempty"`
-	Budget                  int                            `json:"budget,omitempty"`
-	WallBudgetSec           int                            `json:"wall_budget_sec,omitempty"`
-	MaxRepairAttempts       int                            `json:"max_repair_attempts,omitempty"`
+	BeamWidth               int                            `json:"-"`
+	NumIslands              int                            `json:"-"`
+	MigrationInterval       int                            `json:"-"`
+	WallBudgetSec           int                            `json:"-"`
+	MaxRepairAttempts       int                            `json:"-"`
 	DisableEarlyStop        bool                           `json:"disable_early_stop,omitempty"`
 	AvailableFamilies       []string                       `json:"available_families,omitempty"`
 	Adapter                 *adapter.Runner                `json:"-"`
@@ -37,11 +36,11 @@ type OptimizeConfig struct {
 	KBStore                 *kb.Store                      `json:"-"`
 	ArchSpec                *verify.ArchSpec               `json:"arch_spec,omitempty"`
 	HostGuard               *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
-	RSIDreamInterval        int                            `json:"rsi_dream_interval,omitempty"`
-	EnableAutoRouter        bool                           `json:"enable_auto_router,omitempty"`
-	StateFile               string                         `json:"state_file,omitempty"`
-	OutputDir               string                         `json:"output_dir,omitempty"`
-	CacheFile               string                         `json:"cache_file,omitempty"`
+	RSIDreamInterval        int                            `json:"-"`
+	EnableAutoRouter        bool                           `json:"-"`
+	StateFile               string                         `json:"-"`
+	OutputDir               string                         `json:"-"`
+	CacheFile               string                         `json:"-"`
 	SkipT0                  bool                           `json:"skip_t0,omitempty"`
 	TimingMode              string                         `json:"timing_mode,omitempty"`
 	FlushBytes              int64                          `json:"flush_bytes,omitempty"`
@@ -49,24 +48,24 @@ type OptimizeConfig struct {
 	PairedSamples           int                            `json:"paired_samples,omitempty"`
 	Monitor                 string                         `json:"monitor,omitempty"`
 	DeviceIndices           []int                          `json:"devices,omitempty"`
-	ProfileSummary          string                         `json:"profile_summary,omitempty"`
+	ProfileSummary          string                         `json:"-"`
 	CaseWeights             map[int]float64                `json:"case_weights,omitempty"`
-	SkipChampionConfirm     bool                           `json:"skip_champion_confirm,omitempty"`
+	SkipChampionConfirm     bool                           `json:"-"`
 	ProfileCmd              []string                       `json:"profile_cmd,omitempty"`
 	Seed                    int                            `json:"seed,omitempty"`
 	LintPolicy              *verify.PreflightPolicy        `json:"lint_policy,omitempty"`
 	ResidentCmd             []string                       `json:"resident_cmd,omitempty"`
-	LockKernelSignatures    bool                           `json:"lock_kernel_signatures,omitempty"`
-	DisableAntiTrivialGate  bool                           `json:"disable_anti_trivial_gate,omitempty"`
-	MaxStagingRegressionPct float64                        `json:"max_staging_regression_pct,omitempty"`
+	LockKernelSignatures    bool                           `json:"-"`
+	DisableAntiTrivialGate  bool                           `json:"-"`
+	MaxStagingRegressionPct float64                        `json:"-"`
 	ProtectedPatterns       []string                       `json:"protected_patterns,omitempty"`
-	ForbidWholeFile         bool                           `json:"forbid_whole_file,omitempty"`
-	MaxEdits                int                            `json:"max_edits,omitempty"`
-	MaxReplaceBytes         int                            `json:"max_replace_bytes,omitempty"`
+	ForbidWholeFile         bool                           `json:"-"`
+	MaxEdits                int                            `json:"-"`
+	MaxReplaceBytes         int                            `json:"-"`
 
 	Store            *store.DB            `json:"-"`
 	CampaignID       string               `json:"campaign_id,omitempty"`
-	SealRoot         string               `json:"seal_root,omitempty"`
+	SealRoot         string               `json:"-"`
 	VerifierRulesDir string               `json:"verifier_rules_dir,omitempty"`
 	MemoryRoot       string               `json:"memory_root,omitempty"`
 	Scheduler        *scheduler.Scheduler `json:"-"`
@@ -74,34 +73,33 @@ type OptimizeConfig struct {
 	ProfilerBackend  string               `json:"profiler_backend,omitempty"`
 	SearchResidentT2 bool                 `json:"search_resident_t2,omitempty"`
 	ObjectiveMode    string               `json:"objective_mode,omitempty"`
-	EnableDropout    bool                 `json:"enable_dropout,omitempty"`
+	EnableDropout    bool                 `json:"-"`
 	// dropoutHarmfulOnly keeps hunks that cost nothing measurable, compares with the baseline first, and
 	// explains itself in finalAblation. Campaigns set it: a neutral hunk may guard an input no case covers.
 	dropoutHarmfulOnly bool
 
-	T1PruneMaxRegressionPct float64         `json:"t1_prune_max_regression_pct,omitempty"`
-	T1PruneAuditRate        float64         `json:"t1_prune_audit_rate,omitempty"`
+	T1PruneMaxRegressionPct float64         `json:"-"`
+	T1PruneAuditRate        float64         `json:"-"`
 	AdaptiveT2              bool            `json:"adaptive_t2,omitempty"`
-	EnableLongHorizon       bool            `json:"enable_long_horizon,omitempty"`
-	WaveWidth               int             `json:"wave_width,omitempty"`
-	LibEffBaselineUs        map[int]float64 `json:"lib_eff_baseline_us,omitempty"`
-	RooflineRho             float64         `json:"roofline_rho,omitempty"`
+	EnableLongHorizon       bool            `json:"-"`
+	WaveWidth               int             `json:"-"`
+	LibEffBaselineUs        map[int]float64 `json:"-"`
+	RooflineRho             float64         `json:"-"`
 	IRFilePath              string          `json:"ir_file_path,omitempty"`
 	HardwareProfileID       string          `json:"hardware_profile_id,omitempty"`
 	HardwareDir             string          `json:"hardware_dir,omitempty"`
-	ShortBudget             bool            `json:"short_budget,omitempty"`
+	ShortBudget             bool            `json:"-"`
 	PromotionRule           string          `json:"promotion_rule,omitempty"`
 	GuardrailPct            float64         `json:"guardrail_pct,omitempty"`
 	GuardrailMaxPairs       int             `json:"guardrail_max_pairs,omitempty"`
-	ReuseResults            bool            `json:"reuse_results,omitempty"`
-	DdminMaxTests           int             `json:"ddmin_max_tests,omitempty"`
+	ReuseResults            bool            `json:"-"`
+	DdminMaxTests           int             `json:"-"`
 }
 
 // DefaultCampaignOptimizeConfig returns the typed default OptimizeConfig used when initializing a campaign.
 func DefaultCampaignOptimizeConfig() OptimizeConfig {
 	return OptimizeConfig{
 		Strategy:                StrategyMAPElites,
-		Budget:                  4,
 		MaxRepairAttempts:       3,
 		TimingMode:              "cold",
 		FlushBytes:              256 << 20,
@@ -142,12 +140,6 @@ func LoadOptimizeConfigFile(path string) (OptimizeConfig, map[string]bool, error
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if cfg.ShortBudget && !keys["strategy"] {
-		cfg.Strategy = StrategySingleTree
-	}
-	if cfg.ShortBudget && !keys["max_repair_attempts"] {
-		cfg.MaxRepairAttempts = 1
-	}
 	return cfg, keys, nil
 }
 
@@ -160,7 +152,6 @@ type SlowLLMTelemetry struct {
 	TotalLLMMs             int64   `json:"total_llm_ms,omitempty"`
 	CandidatesEvaluated    int     `json:"candidates_evaluated"`
 	TotalEvalMs            int64   `json:"total_eval_ms"`
-	PortfolioSpeedup       float64 `json:"portfolio_speedup"`
 	RSIGatesPassed         int     `json:"rsi_gates_passed"`
 	ChampionConfirmRuns    int     `json:"champion_confirm_runs"`
 	ChampionConfirmed      bool    `json:"champion_confirmed"`

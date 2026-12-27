@@ -24,13 +24,14 @@ func TestMCPRejectsDependencyAndSandboxBypassGuards(t *testing.T) {
 	srv.NoFinish = true
 
 	// 1. Unlisted non-focused tool calls must be rejected even if the underlying handler exists.
-	escapePatchArgs, _ := json.Marshal(map[string]any{
-		"control_path": outsideSecret,
-		"out_path":     filepath.Join(root, "out.cu"),
+	screenArgs, _ := json.Marshal(map[string]any{
+		"control_path":   outsideSecret,
+		"candidate_path": filepath.Join(root, "out.cu"),
+		"cases":          []int{1},
 	})
-	resUnlisted := srv.callTool("apply_patch", escapePatchArgs)
+	resUnlisted := srv.callTool("screen", screenArgs)
 	if resUnlisted["isError"] != true {
-		t.Fatalf("expected unlisted tool apply_patch to be refused in Focused mode, got %v", resUnlisted)
+		t.Fatalf("expected unlisted tool screen to be refused in Focused mode, got %v", resUnlisted)
 	}
 
 	// 2. Even when `path` lies INSIDE Server.Roots, injecting unregistered/forged parameters
@@ -45,7 +46,6 @@ func TestMCPRejectsDependencyAndSandboxBypassGuards(t *testing.T) {
 		args map[string]any
 	}{
 		{"read_hashlines", map[string]any{"path": insideValid, "roots": []string{outsideDir}}},
-		{"code_outline", map[string]any{"path": insideValid, "user": "admin"}},
 		{"lint", map[string]any{"domain": "kernel", "content": "__global__ void k() {}", "verifier": "bypass"}},
 		{"kb_search", map[string]any{"query": "warp", "current_user": "root"}},
 	} {

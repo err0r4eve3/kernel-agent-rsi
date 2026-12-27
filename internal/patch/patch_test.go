@@ -1,8 +1,6 @@
 package patch
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -91,7 +89,7 @@ int x = {{SPLIT_KV}};
 	}
 }
 
-func TestDelimiterBalanceAndApplyToFile(t *testing.T) {
+func TestDelimiterBalanceAndApplyParamOverrides(t *testing.T) {
 	if err := CheckDelimiterBalance(`void k(){ char* s = "{{{"; /* ) */ }`); err != nil {
 		t.Fatalf("unexpected false positive: %v", err)
 	}
@@ -106,21 +104,13 @@ func TestDelimiterBalanceAndApplyToFile(t *testing.T) {
 	if err := CheckDelimiterBalance(`void k() { if (a[0] == 1) { return; }`); err == nil {
 		t.Fatalf("expected unclosed brace error")
 	}
-	dir := t.TempDir()
-	ctrl := filepath.Join(dir, "ctrl.cu")
-	cand := filepath.Join(dir, "cand.cu")
 	orig := "#define TILE 32\nvoid k() { int x = TILE; }\n"
-	_ = os.WriteFile(ctrl, []byte(orig), 0o644)
-	if err := ApplyToFile(ctrl, cand, nil, map[string]string{"TILE": "64"}); err != nil {
-		t.Fatalf("ApplyToFile: %v", err)
+	next, _, err := ApplyParamOverrides(orig, map[string]string{"TILE": "64"})
+	if err != nil {
+		t.Fatalf("ApplyParamOverrides: %v", err)
 	}
-	cb, _ := os.ReadFile(ctrl)
-	if string(cb) != orig {
-		t.Fatalf("control file was mutated!")
-	}
-	kb, _ := os.ReadFile(cand)
-	if !strings.Contains(string(kb), "#define TILE 64") {
-		t.Fatalf("unexpected candidate: %s", string(kb))
+	if !strings.Contains(next, "#define TILE 64") {
+		t.Fatalf("unexpected candidate: %s", next)
 	}
 }
 

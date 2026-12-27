@@ -46,7 +46,7 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 		t.Fatalf("rsi flywheel with --eval-cmd failed: %v", err)
 	}
 	liveDir2 := filepath.Join(tmp, "live2")
-	if err := dispatch([]string{"rsi", "evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir2, "--tasks", tasksFile, "--eval-cmd", evalCmd, "--version-id", "cli-hv-1"}); err != nil {
+	if err := dispatch([]string{"rsi", "evolve-harness", "--db", dbPath, "--campaign", "cli-test", "--state-dir", stateDir, "--live-dir", liveDir2, "--tasks", tasksFile, "--eval-cmd", evalCmd, "--run-id", "cli-hv-1"}); err != nil {
 		t.Fatalf("rsi evolve-harness with --eval-cmd failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "flywheel-report.json")); err != nil {
@@ -71,14 +71,8 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	}
 	_, _ = mst.AppendEpisode(memory.EpisodeInput{ID: "ep-m1", Family: "vec4", Verdict: "GAIN", Summary: "vec4 coalescing +12%"})
 	_ = mst.Close()
-	if err := dispatch([]string{"rsi", "dream", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
-		t.Fatalf("rsi dream: %v", err)
-	}
-	if err := dispatch([]string{"rsi", "gate", "--root", memDir, "--run-id", "m-run-1", "--require-no-memory-fail=false"}); err != nil {
-		t.Fatalf("rsi gate: %v", err)
-	}
-	if err := dispatch([]string{"rsi", "apply", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
-		t.Fatalf("rsi apply: %v", err)
+	if err := dispatch([]string{"rsi", "dream", "--root", memDir, "--run-id", "m-run-1", "--apply", "--require-no-memory-fail=false"}); err != nil {
+		t.Fatalf("rsi dream --apply: %v", err)
 	}
 	if err := dispatch([]string{"rsi", "rollback", "--kind", "memory", "--root", memDir, "--run-id", "m-run-1"}); err != nil {
 		t.Fatalf("rsi rollback --kind memory: %v", err)

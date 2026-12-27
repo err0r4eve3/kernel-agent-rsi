@@ -209,10 +209,9 @@ cd kernel-agent-rsi-<version>-linux-amd64
 ./bin/kernel-agent-rsi gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
 
 # 只读审计战役轨迹，导入 SQLite Data RSI，提炼 ACE 经验条目并运行四阶段演进流水线
-./bin/kernel-agent-rsi rsi audit-trajectory --db .karsi/campaigns.db --format md
-./bin/kernel-agent-rsi rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi/memory
-./bin/kernel-agent-rsi rsi curate --db karsi.db --campaign mla-r1
-./bin/kernel-agent-rsi rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
+./bin/kernel-agent-rsi rsi audit --db .karsi/campaigns.db --format md
+./bin/kernel-agent-rsi rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --root .karsi/memory
+./bin/kernel-agent-rsi rsi playbook --db karsi.db --campaign mla-r1 --transfer-from global --arch sm_89 --bottleneck memory
 ./bin/kernel-agent-rsi rsi flywheel --db karsi.db --campaign mla-r1 --arch sm_89 --state-dir .karsi/rsi --out-dir out/rsi-flywheel
 ```
 
@@ -224,7 +223,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 
 | 二进制 | 语言 | 职责 |
 |---|---|---|
-| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | 主控制面 CLI：`campaign`、`top`、`explain`、`review`、`harness`、`gateway serve`、`doctor`、`init`、`gc`、`screen`、`replay`、`autotune`、`profile`、`diag`、`hw`、`kb`、`memory`、`brief`、`patch`、`probe`、`bench`、`queue`、`rsi`、`mcp` 及内置适配器 |
+| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | 主控制面 CLI：`campaign`、`top`、`explain`、`review`、`harness`、`gateway serve`、`doctor`、`init`、`gc`、`screen`、`replay`、`autotune`、`profile`、`diag`、`hw`、`kb`、`memory`、`probe`、`bench`、`queue`、`rsi`、`mcp` 及内置适配器 |
 | `target/release/karsi-verify`（安装包内位于 `bin/karsi-verify`） | Rust | 单真值确定性核心（`karsi-ipc/v1`）：7 态判决、FWER、Variant Zoo、有符号与径向 ULP 偏置、Roofline、UQ 原语、词法 Linter（`KP01–KP28`、`ML01–ML10`、`LL01–LL05`）、密钥脱敏、`leak-check` |
 
 ### 仓库脚本与 Makefile 目标
@@ -275,18 +274,17 @@ cd kernel-agent-rsi-<version>-linux-amd64
 ./bin/kernel-agent-rsi diag resource-diff --control-log ctrl.log --candidate-log cand.log --arch-spec my-arch.json --threads 256
 ./bin/kernel-agent-rsi diag numerical --file check.err --warp-size 64
 ./bin/kernel-agent-rsi diag ir --file kernel.ptx --arch-spec my-arch.json
-./bin/kernel-agent-rsi patch --control parent.cu --out cand.cu --param BLOCK_M=128 --param NUM_WARPS=8
-./bin/kernel-agent-rsi bench attention-roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
-./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
+./bin/kernel-agent-rsi bench roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
+./bin/kernel-agent-rsi bench router --file matrix.json --emit-header dispatch_router.h
 
 # 硬件指纹库、三层可溯源记忆与 $HOME 外沙箱 RSI 门禁
 ./bin/kernel-agent-rsi hw probe --gpu auto --memory-root .karsi/memory
 ./bin/kernel-agent-rsi hw show --format summary
 ./bin/kernel-agent-rsi kb search --query "register spill occupancy"
-./bin/kernel-agent-rsi memory closed-index --root .karsi/memory --closed-only
+./bin/kernel-agent-rsi memory verify --root .karsi/memory
 ./bin/kernel-agent-rsi memory recall --root .karsi/memory --query "vec4"
 ./bin/kernel-agent-rsi memory regrade --root .karsi/memory --oracle-version oracle-v2 --floor-pct 1.0
-./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl --closed-only
+./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi/memory
 ```
 

@@ -19,7 +19,7 @@ Complete these checks before launching a long loop on C600/MACA or any target GP
 ## 1. Check Analytical Headroom (FP8 NoPE + BF16 RoPE + Split-KV + Waves)
 
 ```bash
-./bin/kernel-agent-rsi bench attention-roofline \
+./bin/kernel-agent-rsi bench roofline \
   --file examples/flash_mla_playbook/workloads_public.json \
   --arch-spec ~/local/my-arch-spec.json
 ```

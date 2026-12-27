@@ -24,19 +24,14 @@ type benchOptions struct {
 	peakGflops   float64
 	bwGbps       float64
 	launchUs     float64
-	tol          float64
 	budget       int
 	totalBudget  int
 	topK         int
 	archSpecPath string
 	emitHeader   string
-	planOut      string
 	outDir       string
 	archFilter   string
-	sourceType   string
-	targetType   string
 	query        string
-	pythonBin    string
 }
 
 func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
@@ -47,46 +42,25 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.Float64Var(&o.peakGflops, "peak-gflops", 0, "peak GFLOPS")
 	fs.Float64Var(&o.bwGbps, "bandwidth-gbps", 0, "bandwidth GB/s")
 	fs.Float64Var(&o.launchUs, "launch-us", 0, "launch floor us")
-	fs.Float64Var(&o.tol, "tolerance", 0.05, "byte-floor tolerance")
 	fs.IntVar(&o.budget, "budget", 2, "router fit budget")
 	fs.IntVar(&o.totalBudget, "total-budget", 0, "optional total campaign submission budget for bench amdahl allocation")
 	fs.IntVar(&o.topK, "top-k", 5, "number of top Amdahl operators for budget allocation")
 	fs.StringVar(&o.archSpecPath, "arch-spec", "", "external hardware ArchSpec JSON for attention-roofline")
 	fs.StringVar(&o.emitHeader, "emit-header", "", "optional output path for C/C++ dispatch_router.h")
-	fs.StringVar(&o.planOut, "plan-out", "", "optional output JSON path for selected worker FIFO schedule")
 	fs.StringVar(&o.outDir, "out-dir", "", "optional output directory for swe-kernel-import campaign bundles")
 	fs.StringVar(&o.archFilter, "arch", "", "optional target GPU arch filter for swe-kernel-import (e.g. sm89, gfx1100, c600)")
-	fs.StringVar(&o.sourceType, "source-type", "", "optional source_type filter for swe-kernel-import")
-	fs.StringVar(&o.targetType, "target-type", "", "optional target_type filter for swe-kernel-import")
 	fs.StringVar(&o.query, "query", "", "optional substring filter for swe-kernel-import")
-	fs.StringVar(&o.pythonBin, "python-bin", "python3", "Python executable for generated swe-kernel-import adapter specs")
 }
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|headroom|flashinfer-import|swe-kernel-import|byte-floor|roofline|router-fit|router-select|attention-roofline|calibrate-proxy|schedule-plan> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
 	o := &benchOptions{}
 	defineBenchFlags(fs, o)
 	_ = fs.Parse(args[1:])
-
-	if sub == "headroom" {
-		b, err := os.ReadFile(o.file)
-		if err != nil {
-			return err
-		}
-		var regimes []campaign.RegimeInput
-		if err := json.Unmarshal(b, &regimes); err != nil {
-			return err
-		}
-		rep, err := campaign.ComputeHeadroom(regimes, nil)
-		if err != nil {
-			return err
-		}
-		return printJSON(rep)
-	}
 
 	c, err := verify.NewClient("")
 	if err != nil {
@@ -112,6 +86,10 @@ func cmdBench(args []string) error {
 			})
 		}
 		return printJSON(rep)
+	case "roofline":
+		return benchRoofline(c, o)
+	case "router":
+		return benchRouter(c, o)
 	case "flashinfer-import":
 		sum, err := bench.ImportFlashInferTrace(o.file)
 		if err != nil {
@@ -123,33 +101,13 @@ func cmdBench(args []string) error {
 			EntriesPath: o.file,
 			OutDir:      o.outDir,
 			TargetArch:  o.archFilter,
-			SourceType:  o.sourceType,
-			TargetType:  o.targetType,
 			Query:       o.query,
-			PythonBin:   o.pythonBin,
+			PythonBin:   "python3",
 		})
 		if err != nil {
 			return err
 		}
 		return printJSON(sum)
-	case "byte-floor":
-		res, err := c.ByteFloor(o.measuredUs, uint64(o.bytesVal), o.bwGbps, o.launchUs, o.tol)
-		if err != nil {
-			return err
-		}
-		return printJSON(res)
-	case "roofline":
-		res, err := c.Roofline(o.measuredUs, o.flops, o.bytesVal, o.peakGflops, o.bwGbps, o.launchUs)
-		if err != nil {
-			return err
-		}
-		return printJSON(res)
-	case "router-fit":
-		return benchRouterFit(c, o)
-	case "router-select":
-		return benchRouterSelect(c, o)
-	case "attention-roofline":
-		return benchAttentionRoofline(c, o)
 	case "calibrate-proxy":
 		return benchCalibrateProxy(o)
 	case "schedule-plan":
@@ -159,61 +117,70 @@ func cmdBench(args []string) error {
 	}
 }
 
-func benchSchedulePlan(c *verify.Client, o *benchOptions) error {
-	if o.file == "" {
-		return fmt.Errorf("--file <schedule-spec.json> is required for bench schedule-plan")
-	}
-	raw, err := os.ReadFile(o.file)
-	if err != nil {
-		return err
-	}
-	var inp struct {
-		Graph         verify.TaskGraphSpec    `json:"graph"`
-		InitialQueues [][]int                 `json:"initial_queues,omitempty"`
-		CostSpec      verify.CostTableSpec    `json:"cost_spec,omitempty"`
-		OldGraph      *verify.TaskGraphSpec   `json:"old_graph,omitempty"`
-		OldCostTable  *verify.ScalarCostTable `json:"old_cost_table,omitempty"`
-		BandwidthGBPS *float64                `json:"bandwidth_gbps,omitempty"`
-	}
-	if err := json.Unmarshal(raw, &inp); err != nil {
-		return fmt.Errorf("parse schedule-plan spec: %w", err)
-	}
-	bw := inp.BandwidthGBPS
-	if o.bwGbps > 0 {
-		v := o.bwGbps
-		bw = &v
-	}
-	res, err := search.RunSchedulePlan(search.SchedulePlanConfig{
-		Verifier:      c,
-		Graph:         inp.Graph,
-		InitialQueues: inp.InitialQueues,
-		CostSpec:      inp.CostSpec,
-		OldGraph:      inp.OldGraph,
-		OldCostTable:  inp.OldCostTable,
-		BandwidthGBPS: bw,
-	})
-	if err != nil {
-		return err
-	}
-	if o.planOut != "" {
-		planBytes, merr := json.MarshalIndent(map[string]any{
-			"queue_hash": res.SelectedQueueHash,
-			"queues":     res.SelectedQueues,
-		}, "", "  ")
-		if merr != nil {
-			return merr
-		}
-		if err := os.WriteFile(o.planOut, append(planBytes, '\n'), 0o644); err != nil {
+func benchRoofline(c *verify.Client, o *benchOptions) error {
+	if o.file != "" {
+		raw, err := os.ReadFile(o.file)
+		if err != nil {
 			return err
 		}
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, "[") {
+			var probe []map[string]any
+			if jerr := json.Unmarshal([]byte(trimmed), &probe); jerr == nil && len(probe) > 0 {
+				if _, isRegime := probe[0]["baseline_us"]; isRegime {
+					var regimes []campaign.RegimeInput
+					if err := json.Unmarshal([]byte(trimmed), &regimes); err != nil {
+						return err
+					}
+					rep, err := campaign.ComputeHeadroom(regimes, nil)
+					if err != nil {
+						return err
+					}
+					return printJSON(rep)
+				}
+			}
+		}
+		return benchAttentionRoofline(c, o)
+	}
+	if o.flops > 0 && o.peakGflops > 0 {
+		res, err := c.Roofline(o.measuredUs, o.flops, o.bytesVal, o.peakGflops, o.bwGbps, o.launchUs)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	}
+	res, err := c.ByteFloor(o.measuredUs, uint64(o.bytesVal), o.bwGbps, o.launchUs, 0.05)
+	if err != nil {
+		return err
 	}
 	return printJSON(res)
 }
 
-func benchRouterFit(c *verify.Client, o *benchOptions) error {
+func benchRouter(c *verify.Client, o *benchOptions) error {
+	if o.file == "" {
+		return fmt.Errorf("--file <router.json> is required for bench router")
+	}
 	raw, err := os.ReadFile(o.file)
 	if err != nil {
 		return err
+	}
+	var probe struct {
+		Router map[string]any `json:"router"`
+	}
+	if jerr := json.Unmarshal(raw, &probe); jerr == nil && probe.Router != nil {
+		var inp struct {
+			Router      map[string]any `json:"router"`
+			Features    []float64      `json:"features"`
+			Extrapolate bool           `json:"extrapolate"`
+		}
+		if err := json.Unmarshal(raw, &inp); err != nil {
+			return fmt.Errorf("parse router select spec: %w", err)
+		}
+		selected, err := c.SelectRouter(inp.Router, inp.Features, inp.Extrapolate)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"selected": selected})
 	}
 	var inp struct {
 		Features     [][]float64 `json:"features"`
@@ -253,27 +220,43 @@ func benchRouterFit(c *verify.Client, o *benchOptions) error {
 	return printJSON(res)
 }
 
-func benchRouterSelect(c *verify.Client, o *benchOptions) error {
+func benchSchedulePlan(c *verify.Client, o *benchOptions) error {
 	if o.file == "" {
-		return fmt.Errorf("--file <router-select.json> is required for bench router-select")
+		return fmt.Errorf("--file <schedule-spec.json> is required for bench schedule-plan")
 	}
 	raw, err := os.ReadFile(o.file)
 	if err != nil {
 		return err
 	}
 	var inp struct {
-		Router      map[string]any `json:"router"`
-		Features    []float64      `json:"features"`
-		Extrapolate bool           `json:"extrapolate"`
+		Graph         verify.TaskGraphSpec    `json:"graph"`
+		InitialQueues [][]int                 `json:"initial_queues,omitempty"`
+		CostSpec      verify.CostTableSpec    `json:"cost_spec,omitempty"`
+		OldGraph      *verify.TaskGraphSpec   `json:"old_graph,omitempty"`
+		OldCostTable  *verify.ScalarCostTable `json:"old_cost_table,omitempty"`
+		BandwidthGBPS *float64                `json:"bandwidth_gbps,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &inp); err != nil {
-		return fmt.Errorf("parse router-select spec: %w", err)
+		return fmt.Errorf("parse schedule-plan spec: %w", err)
 	}
-	selected, err := c.SelectRouter(inp.Router, inp.Features, inp.Extrapolate)
+	bw := inp.BandwidthGBPS
+	if o.bwGbps > 0 {
+		v := o.bwGbps
+		bw = &v
+	}
+	res, err := search.RunSchedulePlan(search.SchedulePlanConfig{
+		Verifier:      c,
+		Graph:         inp.Graph,
+		InitialQueues: inp.InitialQueues,
+		CostSpec:      inp.CostSpec,
+		OldGraph:      inp.OldGraph,
+		OldCostTable:  inp.OldCostTable,
+		BandwidthGBPS: bw,
+	})
 	if err != nil {
 		return err
 	}
-	return printJSON(map[string]any{"selected": selected})
+	return printJSON(res)
 }
 
 func benchAttentionRoofline(c *verify.Client, o *benchOptions) error {

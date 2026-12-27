@@ -38,8 +38,8 @@ func callableTools(t *testing.T) []string {
 			return true
 		})
 	}
-	if len(names) < 20 {
-		t.Fatalf("found only %d callable tools: %v", len(names), names)
+	if len(names) != 14 {
+		t.Fatalf("found %d callable tools (want 14): %v", len(names), names)
 	}
 	return names
 }
@@ -154,8 +154,6 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		"diag_ptxas":              true,
 		"diag_ir":                 true,
 		"hw_record":               false,
-		"episode_append":          false,
-		"apply_patch":             false,
 	}
 	for _, d := range all.toolDefs() {
 		name := d["name"].(string)

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -132,11 +131,9 @@ func BuildFromSources(root string, sources map[string]string) (*Graph, error) {
 	g := &Graph{
 		Root:           root,
 		Files:          files,
-		byID:           make(map[string]int),
 		byName:         make(map[string][]int),
 		fileLines:      make(map[string][]string, len(files)),
 		fileSources:    make(map[string]string, len(files)),
-		editableRanges: make(map[string][]LineRange),
 		includesByFile: make(map[string][]IncludeEdge),
 	}
 
@@ -154,9 +151,6 @@ func BuildFromSources(root string, sources map[string]string) (*Graph, error) {
 
 		prot, edit := scanMarkerRanges(f, lines)
 		g.protectedRanges = append(g.protectedRanges, prot...)
-		if len(edit) > 0 {
-			g.editableRanges[f] = edit
-		}
 
 		ext := strings.ToLower(filepath.Ext(f))
 		var syms []Symbol
@@ -185,7 +179,6 @@ func BuildFromSources(root string, sources map[string]string) (*Graph, error) {
 			}
 			idx := len(g.Symbols)
 			g.Symbols = append(g.Symbols, *s)
-			g.byID[s.ID] = idx
 			g.byName[s.Name] = append(g.byName[s.Name], idx)
 		}
 		// If a duplicate name appeared, disambiguate the first occurrence too only if needed?
@@ -1078,9 +1071,4 @@ func findPythonBlockEnd(lines []string, inTriple []bool, startIdx, baseIndent in
 		endIdx = j
 	}
 	return endIdx
-}
-
-// isHan checks whether r is a CJK Unified Ideograph.
-func isHan(r rune) bool {
-	return unicode.Is(unicode.Han, r)
 }

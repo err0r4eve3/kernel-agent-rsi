@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"os"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/brief"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -21,32 +18,18 @@ import (
 func cmdProfile(args []string) error {
 	fs := flag.NewFlagSet("profile", flag.ExitOnError)
 	backend := fs.String("backend", "", "auto|ncu|nsys|mcprofiler|mctracer|rocprofv3|custom")
-	platformHint := fs.String("platform-hint", "", "optional arch/vendor hint for --backend auto (e.g. sm_80, xcore1500, gfx1100)")
 	cacheDir := fs.String("cache-dir", "", "optional candidate cache dir scanned for lowered IR & cycle traces in --backend auto")
 	profilerBin := fs.String("profiler-bin", "", "optional explicit profiler binary path")
 	parseFile := fs.String("parse-file", "", "offline report file or directory (zero GPU)")
-	stageTrace := fs.String("stage-trace", "", "optional stage/role globaltimer trace JSON for causal PM stall alignment")
 	archSpec := fs.String("arch-spec", "", "external hardware arch spec JSON")
 	configPath := fs.String("config", "", "optional profiler config path (e.g. mcprofiler --config)")
 	metrics := fs.String("metrics", "", "optional comma-separated metric list (ncu)")
 	kernelName := fs.String("kernel-name", "", "optional kernel name regex filter")
-	launchSkip := fs.Int("launch-skip", 0, "optional launch skip count (ncu)")
-	launchCount := fs.Int("launch-count", 0, "optional launch count (ncu)")
 	timeoutSec := fs.Int("timeout-sec", 180, "profiler timeout in seconds")
 	memRoot := fs.String("memory-root", "", "optional memory store root to archive profile episode")
-	epID := fs.String("episode-id", "", "optional L2 episode ID")
-	family := fs.String("family", "", "optional mechanism family tag")
-	casesStr := fs.String("cases", "", "optional comma-separated case IDs")
 	customCmdJSON := fs.String("custom-cmd", "", "JSON array command template for custom backend")
 	_ = fs.Parse(args)
 
-	var cases []string
-	for _, s := range strings.Split(*casesStr, ",") {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			cases = append(cases, s)
-		}
-	}
 	var customCmd []string
 	if *customCmdJSON != "" {
 		if err := json.Unmarshal([]byte(*customCmdJSON), &customCmd); err != nil {
@@ -75,147 +58,43 @@ func cmdProfile(args []string) error {
 		}
 		res := profiler.RunCascade(profiler.CascadeConfig{
 			Base: profiler.RunConfig{
-				Backend:        *backend,
-				ProfilerBin:    *profilerBin,
-				ParseFile:      *parseFile,
-				StageTracePath: *stageTrace,
-				ArchSpec:       arch,
-				Command:        fs.Args(),
-				CustomCmd:      customCmd,
-				ConfigPath:     *configPath,
-				Metrics:        *metrics,
-				KernelName:     *kernelName,
-				LaunchSkip:     *launchSkip,
-				LaunchCount:    *launchCount,
-				TimeoutSec:     *timeoutSec,
-				MemoryStore:    st,
-				EpisodeID:      *epID,
-				Family:         *family,
-				Cases:          cases,
-				Verifier:       c,
+				Backend:     *backend,
+				ProfilerBin: *profilerBin,
+				ParseFile:   *parseFile,
+				ArchSpec:    arch,
+				Command:     fs.Args(),
+				CustomCmd:   customCmd,
+				ConfigPath:  *configPath,
+				Metrics:     *metrics,
+				KernelName:  *kernelName,
+				TimeoutSec:  *timeoutSec,
+				MemoryStore: st,
+				Verifier:    c,
 			},
 			ExplicitBackend: "auto",
-			PlatformHint:    *platformHint,
 			CacheDir:        *cacheDir,
 		})
 		return printJSON(res)
 	}
 
 	rep, err := profiler.Run(profiler.RunConfig{
-		Backend:        *backend,
-		ProfilerBin:    *profilerBin,
-		ParseFile:      *parseFile,
-		StageTracePath: *stageTrace,
-		ArchSpecPath:   *archSpec,
-		Command:        fs.Args(),
-		CustomCmd:      customCmd,
-		ConfigPath:     *configPath,
-		Metrics:        *metrics,
-		KernelName:     *kernelName,
-		LaunchSkip:     *launchSkip,
-		LaunchCount:    *launchCount,
-		TimeoutSec:     *timeoutSec,
-		MemoryStore:    st,
-		EpisodeID:      *epID,
-		Family:         *family,
-		Cases:          cases,
-		Verifier:       c,
+		Backend:      *backend,
+		ProfilerBin:  *profilerBin,
+		ParseFile:    *parseFile,
+		ArchSpecPath: *archSpec,
+		Command:      fs.Args(),
+		CustomCmd:    customCmd,
+		ConfigPath:   *configPath,
+		Metrics:      *metrics,
+		KernelName:   *kernelName,
+		TimeoutSec:   *timeoutSec,
+		MemoryStore:  st,
+		Verifier:     c,
 	})
 	if err != nil {
 		return err
 	}
 	return printJSON(rep)
-}
-
-func cmdBrief(args []string) error {
-	fs := flag.NewFlagSet("brief", flag.ExitOnError)
-	memRoot := fs.String("memory-root", store.MemoryDir(""), "memory store root")
-	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
-	profileSummary := fs.String("profile-summary", "", "latest profiler bottleneck summary")
-	query := fs.String("query", "", "search query for provenance memory/KB")
-	family := fs.String("family", "", "recommended mechanism family")
-	parentID := fs.String("parent", "root", "active parent ID")
-	casesStr := fs.String("cases", "", "comma-separated target case IDs")
-	maxBytes := fs.Int("max-bytes", brief.DefaultMaxBytes, "strict max output bytes")
-	allowBatch := fs.Int("allow-batch", 2, "max proposals per LLM turn")
-	allowTune := fs.Bool("allow-tune-space", true, "allow tune_space sweeps in reply format")
-	_ = fs.Parse(args)
-
-	c, err := verify.NewClient("")
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	var st *memory.Store
-	if *memRoot != "" {
-		if _, serr := os.Stat(*memRoot); serr == nil {
-			st, _ = memory.Open(*memRoot, c)
-			if st != nil {
-				defer st.Close()
-			}
-		}
-	}
-	var kbs *kb.Store
-	if resolvedKB := kb.DiscoverDir(*kbDir); resolvedKB != "" {
-		if _, serr := os.Stat(resolvedKB); serr == nil {
-			kbs, _ = kb.Load(resolvedKB)
-		}
-	}
-	cases, _ := parseCaseList(*casesStr)
-	rep, err := brief.Build(brief.Config{
-		MemoryStore:    st,
-		KBStore:        kbs,
-		Directive:      &brief.Directive{ParentID: *parentID, TargetCases: cases, Family: *family},
-		ProfileSummary: *profileSummary,
-		Query:          *query,
-		MaxBytes:       *maxBytes,
-		AllowBatch:     *allowBatch,
-		AllowTuneSpace: *allowTune,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Print(rep.Markdown)
-	return nil
-}
-
-func cmdPatch(args []string) error {
-	fs := flag.NewFlagSet("patch", flag.ExitOnError)
-	ctrl := fs.String("control", "", "control source path (never mutated)")
-	out := fs.String("out", "", "output candidate path")
-	editsFile := fs.String("edits-file", "", "optional JSON edits array or SEARCH/REPLACE text file")
-	var params stringListFlag
-	fs.Var(&params, "param", "parameter override K=V (repeatable)")
-	_ = fs.Parse(args)
-	if *ctrl == "" || *out == "" {
-		return fmt.Errorf("--control and --out are required")
-	}
-	var edits []patch.EditOp
-	if *editsFile != "" {
-		raw, err := os.ReadFile(*editsFile)
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(raw, &edits); err != nil {
-			parsed, perr := patch.ParseSearchReplaceBlocks(string(raw))
-			if perr != nil {
-				return fmt.Errorf("parse --edits-file: json=%v; blocks=%v", err, perr)
-			}
-			edits = parsed
-		}
-	}
-	overrides := make(map[string]string, len(params))
-	for _, kv := range params {
-		parts := strings.SplitN(kv, "=", 2)
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --param %q (expected K=V)", kv)
-		}
-		overrides[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
-	}
-	if err := patch.ApplyToFile(*ctrl, *out, edits, overrides); err != nil {
-		return err
-	}
-	return printJSON(map[string]any{"ok": true, "out": *out, "edits": len(edits), "overrides": len(overrides)})
 }
 
 func reorderTrailingFlags(args []string) ([]string, []string) {
@@ -230,7 +109,7 @@ func reorderTrailingFlags(args []string) ([]string, []string) {
 			flags = append(flags, tok)
 			if !strings.Contains(tok, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				switch tok {
-				case "-dir", "--dir", "-kb-dir", "--kb-dir", "-query", "--query", "-id", "--id", "-limit", "--limit", "-arch", "--arch":
+				case "-dir", "--dir", "-query", "--query", "-id", "--id", "-limit", "--limit", "-arch", "--arch":
 					i++
 					flags = append(flags, args[i])
 				}
@@ -249,7 +128,6 @@ func cmdKB(args []string) error {
 	sub := args[0]
 	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
 	dir := fs.String("dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
-	kbDirAlias := fs.String("kb-dir", "", "alias of --dir")
 	query := fs.String("query", "", "search query")
 	cardID := fs.String("id", "", "card ID for kb get")
 	arch := fs.String("arch", "", "optional target architecture filter (e.g. sm_89, gfx1100, maca)")
@@ -257,11 +135,7 @@ func cmdKB(args []string) error {
 	flagArgs, posArgs := reorderTrailingFlags(args[1:])
 	_ = fs.Parse(flagArgs)
 	posArgs = append(posArgs, fs.Args()...)
-	effDir := *dir
-	if effDir == "" {
-		effDir = *kbDirAlias
-	}
-	st, err := kb.Load(kb.DiscoverDir(effDir))
+	st, err := kb.Load(kb.DiscoverDir(*dir))
 	if err != nil {
 		return err
 	}

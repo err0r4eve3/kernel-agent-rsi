@@ -44,7 +44,7 @@ check-py-scope:
 
 test: build test-py
 	cargo test --workspace --lib --bins --tests
-	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" CGO_ENABLED=0 go test -timeout 120s ./...
+	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" CGO_ENABLED=0 go test -timeout 120s ./internal/... ./cmd/...
 
 test-race: build
 	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" go test -race -timeout 300s ./internal/... ./cmd/...
@@ -54,7 +54,7 @@ check: build check-py-scope
 	./scripts/arch_lint.sh --selftest
 	./scripts/real_boundary_audit.sh
 	./scripts/real_boundary_audit.sh --selftest
-	CGO_ENABLED=0 go vet ./...
+	CGO_ENABLED=0 go vet ./internal/... ./cmd/...
 	./$(RUST_BIN) selftest > /dev/null
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .

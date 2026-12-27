@@ -114,7 +114,6 @@ func cmdQueue(args []string) error {
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	root := fs.String("root", store.MemoryDir(""), "memory store root")
-	qdir := fs.String("queue-dir", store.QueueDir(""), "queue directory")
 	kbDir := fs.String("kb-dir", "", "read-only knowledge base directory (auto-discovers KARSI_KB_DIR, ./kb, or bundle kb/)")
 	hwDir := fs.String("hw-dir", "", "public hardware profiles directory (auto-discovers KARSI_HARDWARE_DIR or hardware/profiles)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
@@ -150,22 +149,15 @@ func cmdMCP(args []string) error {
 	}
 	roots = append(roots, campaigns.Root)
 
-	rootExplicit, qdirExplicit := false, false
+	rootExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "root":
+		if f.Name == "root" {
 			rootExplicit = true
-		case "queue-dir":
-			qdirExplicit = true
 		}
 	})
 	memRoot := *root
 	if !rootExplicit {
 		memRoot = store.MemoryDir(campaigns.Root)
-	}
-	queueRoot := *qdir
-	if !qdirExplicit {
-		queueRoot = store.QueueDir(campaigns.Root)
 	}
 
 	c, err := verify.NewClient("")
@@ -178,15 +170,11 @@ func cmdMCP(args []string) error {
 		return err
 	}
 	defer st.Close()
-	q, err := queue.Open(queueRoot)
-	if err != nil {
-		return err
-	}
 	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
 	if err != nil {
 		return err
 	}
-	srv := &mcp.Server{Memory: st, Verifier: c, Queue: q, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), HardwareDir: memory.DiscoverPublicHardwareDir(*hwDir), Roots: roots,
+	srv := &mcp.Server{Memory: st, Verifier: c, Adapter: ar, KBDir: kb.DiscoverDir(*kbDir), HardwareDir: memory.DiscoverPublicHardwareDir(*hwDir), Roots: roots,
 		Campaigns: campaigns, Focused: *toolSet == "campaign", NoFinish: *noFinish}
 	return srv.Serve(os.Stdin, os.Stdout)
 }

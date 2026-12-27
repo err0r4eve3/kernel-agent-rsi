@@ -8,7 +8,7 @@
 - 架构：单一 Go 控制面二进制 `bin/kernel-agent-rsi`（`CGO_ENABLED=0`，允许纯 Go `modernc.org/sqlite`）+ Rust 确定性验证核 `karsi-verify`（`crates/karsi-core`）。控制面保持零 Python，运行时状态默认收拢在 `.karsi/`（`KARSI_ROOT`）。
 - 机器可读架构契约见 `docs/arch-contract.json`，说明见 `docs/architecture.md`。严格遵循 L0→L4 下三角依赖：
   - `L0`：`verify`, `patch`, `codeslice`, `kb`, `proc`, `store`, `memory`, `probe`
-  - `L1`：`adapter`, `runner`, `profiler`, `funnel`, `brief`, `tools`, `evo`, `campaign`, `datarsi`, `rsi`, `harness`, `queue`
+  - `L1`：`adapter`, `runner`, `profiler`, `funnel`, `tools`, `evo`, `campaign`, `datarsi`, `rsi`, `harness`, `queue`
   - `L2`：`gateway`（唯一出站 LLM HTTP 出口与凭证代填网关）, `scheduler`（统一跨进程 POSIX `flock` GPU/Profile 槽位锁、探针预检与作业收据）
   - `L3`：`search`（`CampaignService` 与确定性评测/进化引擎）, `mcp`, `bench`
   - `L4`：`cmd/kernel-agent-rsi`

@@ -2,8 +2,6 @@ package patch
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -691,58 +689,4 @@ func pairs(open, closeCh byte) bool {
 	return (open == '{' && closeCh == '}') ||
 		(open == '(' && closeCh == ')') ||
 		(open == '[' && closeCh == ']')
-}
-
-// ApplyToFile reads controlPath, applies surgical edits and/or param overrides,
-// validates delimiter balance, and atomically writes candidatePath without mutating controlPath.
-func ApplyToFile(controlPath, candidatePath string, edits []EditOp, overrides map[string]string) error {
-	raw, err := os.ReadFile(controlPath)
-	if err != nil {
-		return err
-	}
-	next := string(raw)
-	if len(edits) > 0 {
-		next, err = ApplyEdits(next, edits)
-		if err != nil {
-			return err
-		}
-	}
-	if len(overrides) > 0 {
-		next, _, err = ApplyParamOverrides(next, overrides)
-		if err != nil {
-			return err
-		}
-	}
-	ext := strings.ToLower(filepath.Ext(candidatePath))
-	if ext != ".json" && ext != ".md" && ext != ".txt" {
-		if err := CheckDelimiterBalance(next); err != nil {
-			return fmt.Errorf("syntax balance check failed: %w", err)
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(candidatePath), 0o755); err != nil {
-		return err
-	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(candidatePath), ".karsi-patch-*")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.WriteString(next); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, candidatePath); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }

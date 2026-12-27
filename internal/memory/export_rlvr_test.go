@@ -46,6 +46,7 @@ func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
 		OutPath:               outPath,
 		DropZeroVarianceGroup: true,
 		IncludeSources:        true,
+		RewardSchedule:        "linear",
 	})
 	if err != nil {
 		t.Fatalf("ExportRLVR failed: %v", err)
@@ -252,5 +253,26 @@ func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 	}
 	if byID["ep-margin"].MilestoneStage != "beat_margin" || byID["ep-margin"].LineageDepth != 1 || byID["ep-margin"].Reward < 0.79 || byID["ep-margin"].Reward > 0.81 {
 		t.Fatalf("unexpected margin discounted row: %+v", byID["ep-margin"])
+	}
+
+	// Default zero-config schedule must use milestone with 0.95 step discount.
+	outDefault := filepath.Join(dir, "rlvr_default.jsonl")
+	if _, err := st.ExportRLVR(RLVRExportOptions{OutPath: outDefault}); err != nil {
+		t.Fatal(err)
+	}
+	byDefault := map[string]RLVRRecord{}
+	bd, _ := os.ReadFile(outDefault)
+	for _, ln := range strings.Split(strings.TrimSpace(string(bd)), "\n") {
+		var r RLVRRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatal(err)
+		}
+		byDefault[r.EpisodeID] = r
+	}
+	if byDefault["ep-base"].MilestoneStage != "beat_baseline" || byDefault["ep-base"].Reward != 0.6 {
+		t.Fatalf("expected default schedule to use milestone beat_baseline, got %+v", byDefault["ep-base"])
+	}
+	if byDefault["ep-margin"].MilestoneStage != "beat_margin" || byDefault["ep-margin"].Reward < 0.94 || byDefault["ep-margin"].Reward > 0.96 {
+		t.Fatalf("expected default 0.95 step discount on depth-1 beat_margin, got %+v", byDefault["ep-margin"])
 	}
 }

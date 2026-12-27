@@ -1,13 +1,5 @@
 package codeslice
 
-// Default budget and traversal limits aligned with kernel-agent-rsi brief defaults.
-const (
-	DefaultSliceMaxBytes = 3600
-	DefaultSliceDepth    = 1
-	MaxSliceDepth        = 3
-	DefaultMaxAnchors    = 3
-)
-
 // LineRange identifies a 1-based inclusive line span within a repository-relative file.
 type LineRange struct {
 	File      string `json:"file"`
@@ -88,45 +80,6 @@ type OutlineReport struct {
 	Markdown        string        `json:"markdown"`
 }
 
-// SliceOptions controls targeted symbol slicing and blast-radius expansion.
-type SliceOptions struct {
-	Symbol         string `json:"symbol,omitempty"`
-	Query          string `json:"query,omitempty"`
-	Depth          int    `json:"depth,omitempty"`
-	ExcludeCallers bool   `json:"exclude_callers,omitempty"`
-	ExcludeCallees bool   `json:"exclude_callees,omitempty"`
-	MaxBytes       int    `json:"max_bytes,omitempty"`
-	MaxAnchors     int    `json:"max_anchors,omitempty"`
-}
-
-// CodeSnippet holds an extracted (possibly budget-truncated) source slice for one symbol.
-type CodeSnippet struct {
-	SymbolID  string `json:"symbol_id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	File      string `json:"file"`
-	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line"`
-	Role      string `json:"role"` // anchor | callee | caller
-	Protected bool   `json:"protected,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	Code      string `json:"code"`
-}
-
-// SliceReport is the structured and strictly byte-capped output of Graph.Slice.
-type SliceReport struct {
-	Root        string          `json:"root"`
-	Matched     []SymbolSummary `json:"matched"`
-	CallPaths   []string        `json:"call_paths,omitempty"`
-	BlastRadius []SymbolSummary `json:"blast_radius,omitempty"`
-	Callees     []SymbolSummary `json:"callees,omitempty"`
-	Snippets    []CodeSnippet   `json:"snippets,omitempty"`
-	Markdown    string          `json:"markdown"`
-	Bytes       int             `json:"bytes"`
-	MaxBytes    int             `json:"max_bytes"`
-	Truncated   bool            `json:"truncated"`
-}
-
 // Graph stores the deterministic symbol table, include edges, and call graph.
 type Graph struct {
 	Root     string        `json:"root"`
@@ -134,11 +87,9 @@ type Graph struct {
 	Symbols  []Symbol      `json:"symbols"`
 	Includes []IncludeEdge `json:"includes,omitempty"`
 
-	byID            map[string]int
 	byName          map[string][]int
 	fileLines       map[string][]string
 	fileSources     map[string]string
 	protectedRanges []LineRange
-	editableRanges  map[string][]LineRange
 	includesByFile  map[string][]IncludeEdge
 }

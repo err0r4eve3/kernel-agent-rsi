@@ -285,13 +285,10 @@ func cmdCampaign(args []string) error {
 	case "submit":
 		var a tools.CampaignSubmitArgs
 		fs.StringVar(&a.Path, "path", "", "kernel source file")
-		srcAlias := fs.String("source", "", "alias of --path")
 		fs.StringVar(&a.Parent, "parent", "", "candidate ID that was edited, or root")
 		fs.StringVar(&a.Purpose, "purpose", "score", "quick|score|ablate")
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
-		noteAlias := fs.String("note", "", "alias of --hypothesis")
-		summaryAlias := fs.String("summary", "", "alias of --hypothesis")
 		evidenceCSV := fs.String("evidence-refs", "", "comma-separated evidence IDs cited by this submission (e.g. kb:card-id)")
 		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
 		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
@@ -304,15 +301,6 @@ func cmdCampaign(args []string) error {
 		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
 		fs.BoolVar(&a.AutoPromote, "auto-promote", false, "on purpose=quick, automatically promote a winner to free purpose=score in one call")
 		call = func(s *search.CampaignService) (any, error) {
-			if a.Path == "" && *srcAlias != "" {
-				a.Path = *srcAlias
-			}
-			if a.Hypothesis == "" && *noteAlias != "" {
-				a.Hypothesis = *noteAlias
-			}
-			if a.Hypothesis == "" && *summaryAlias != "" {
-				a.Hypothesis = *summaryAlias
-			}
 			if a.Patch == "" && strings.TrimSpace(*patchFile) != "" {
 				pb, perr := os.ReadFile(*patchFile)
 				if perr != nil {
@@ -422,7 +410,6 @@ func cmdCampaign(args []string) error {
 	case "result":
 		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 90, "how long to wait for the result")}
 		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
-		_ = fs.Bool("wait", true, "accepted alias for waiting up to --wait-seconds")
 		call = func(s *search.CampaignService) (any, error) {
 			a.Campaign = *id
 			return s.Result(ctx, a)
@@ -432,7 +419,6 @@ func cmdCampaign(args []string) error {
 		fs.BoolVar(&a.Stop, "stop", false, "cancel waiting and running submissions first")
 		fs.BoolVar(&a.Abandon, "abandon", false, "close without the re-test")
 		waitSec := fs.Int("wait-seconds", int(maxCLIWait/time.Second), "how long to wait for the re-test before returning progress")
-		_ = fs.Bool("wait", true, "accepted alias for waiting up to --wait-seconds")
 		call = func(s *search.CampaignService) (any, error) {
 			fs.Visit(func(f *flag.Flag) {
 				if f.Name == "wait-seconds" {
@@ -580,8 +566,8 @@ func isPositiveDigits(s string) bool {
 }
 
 // normalizeCampaignWaitArgs accepts "--wait 300" / "--wait=300" as a natural alias for
-// "--wait --wait-seconds 300" on subcommands that register --wait-seconds, while keeping bare
-// boolean "--wait" / "--wait=false" unchanged.
+// "--wait-seconds 300" on subcommands that register --wait-seconds (preserving --wait on submit).
+// On result/finish (which wait by default), bare "--wait" / "--wait=true" is dropped.
 func normalizeCampaignWaitArgs(sub string, argv []string) []string {
 	if sub != "submit" && sub != "result" && sub != "finish" {
 		return argv
@@ -590,16 +576,31 @@ func normalizeCampaignWaitArgs(sub string, argv []string) []string {
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if (arg == "--wait" || arg == "-wait") && i+1 < len(argv) && isPositiveDigits(argv[i+1]) {
-			out = append(out, "--wait", "--wait-seconds", argv[i+1])
+			if sub == "submit" {
+				out = append(out, "--wait", "--wait-seconds", argv[i+1])
+			} else {
+				out = append(out, "--wait-seconds", argv[i+1])
+			}
 			i++
 			continue
 		}
+		if sub != "submit" && (arg == "--wait" || arg == "-wait" || arg == "--wait=true" || arg == "-wait=true" || arg == "--wait=false" || arg == "-wait=false") {
+			continue
+		}
 		if val, ok := strings.CutPrefix(arg, "--wait="); ok && isPositiveDigits(val) {
-			out = append(out, "--wait", "--wait-seconds="+val)
+			if sub == "submit" {
+				out = append(out, "--wait", "--wait-seconds="+val)
+			} else {
+				out = append(out, "--wait-seconds="+val)
+			}
 			continue
 		}
 		if val, ok := strings.CutPrefix(arg, "-wait="); ok && isPositiveDigits(val) {
-			out = append(out, "--wait", "--wait-seconds="+val)
+			if sub == "submit" {
+				out = append(out, "--wait", "--wait-seconds="+val)
+			} else {
+				out = append(out, "--wait-seconds="+val)
+			}
 			continue
 		}
 		out = append(out, arg)

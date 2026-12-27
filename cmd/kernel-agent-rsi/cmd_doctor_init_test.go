@@ -40,17 +40,17 @@ func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
 		t.Fatalf("cmdMemory append: %v", err)
 	}
 	if err := cmdMemory([]string{
-		"export-bundle", "--root", memSrc, "--db", dbSrc, "--file", bundleFile,
+		"bundle", "--root", memSrc, "--db", dbSrc, "--file", bundleFile,
 	}); err != nil {
-		t.Fatalf("cmdMemory export-bundle: %v", err)
+		t.Fatalf("cmdMemory bundle export: %v", err)
 	}
 	if st, err := os.Stat(bundleFile); err != nil || st.Size() == 0 {
 		t.Fatalf("expected non-empty bundle file, err=%v", err)
 	}
 	if err := cmdMemory([]string{
-		"import-bundle", "--root", memDst, "--db", dbDst, "--file", bundleFile,
+		"bundle", "--import", "--root", memDst, "--db", dbDst, "--file", bundleFile,
 	}); err != nil {
-		t.Fatalf("cmdMemory import-bundle: %v", err)
+		t.Fatalf("cmdMemory bundle --import: %v", err)
 	}
 
 	// 3. Verify `doctor --require-profiler` fails closed when PATH has no hardware PMU profiler,

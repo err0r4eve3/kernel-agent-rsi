@@ -52,9 +52,9 @@ type RLVRExportOptions struct {
 	KeepAntiHackNegatives     bool    // when BestStepOnly, retain all anti-hack negatives for GRPO contrast
 	SplitLeakageSafe          bool    // deterministic parent-hash train/val split with zero cross-split lineage leakage
 	ValRatio                  float64 // default 0.2 when SplitLeakageSafe is true
-	RewardSchedule            string  // ""/"linear" (default) | "milestone" (CUDA Agent arXiv:2602.24286)
+	RewardSchedule            string  // ""/"milestone" (default, CUDA Agent arXiv:2602.24286) | "linear"
 	CompileMarginPct          float64 // default 5.0 when RewardSchedule == "milestone"
-	StepDiscount              float64 // optional gamma in (0, 1) applied as gamma^lineage_depth to positive rewards
+	StepDiscount              float64 // optional gamma in (0, 1] applied as gamma^lineage_depth (defaults to 0.95 for milestone)
 }
 
 // RLVRExportSummary reports export counts and reward distribution health.
@@ -354,9 +354,16 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 
 	computeLineageDepths(recs)
 	sched := strings.ToLower(strings.TrimSpace(opts.RewardSchedule))
+	if sched == "" {
+		sched = "milestone"
+	}
 	discountGamma := opts.StepDiscount
 	if discountGamma <= 0 || discountGamma > 1.0 {
-		discountGamma = 1.0
+		if sched == "milestone" {
+			discountGamma = 0.95
+		} else {
+			discountGamma = 1.0
+		}
 	}
 	if sched == "milestone" {
 		for i := range recs {

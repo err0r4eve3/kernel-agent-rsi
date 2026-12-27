@@ -35,7 +35,7 @@ var cliSubcmdSpecs = []subcmdSpec{
 	{TopCmd: "hw", File: "cmd_hw.go", Funcs: []string{"cmdHW"}},
 	{TopCmd: "bench", File: "cmd_bench.go", Funcs: []string{"cmdBench"}},
 	{TopCmd: "queue", File: "cmd_queue_rsi.go", Funcs: []string{"cmdQueue"}},
-	{TopCmd: "rsi", File: "cmd_rsi.go", Funcs: []string{"cmdRSI", "cmdRSIMemory"}},
+	{TopCmd: "rsi", File: "cmd_rsi.go", Funcs: []string{"cmdRSI"}},
 	{TopCmd: "review", File: "cmd_ctl.go", Funcs: []string{"cmdReview"}},
 	{TopCmd: "harness", File: "cmd_ctl.go", Funcs: []string{"cmdHarness"}},
 	{TopCmd: "gateway", File: "cmd_ctl.go", Funcs: []string{"cmdGateway"}},
@@ -255,6 +255,46 @@ func TestEveryCLICommandAndSubcommandDocumentedInUsage(t *testing.T) {
 		for _, iss := range issues {
 			t.Errorf("CLI usage drift: %s", iss)
 		}
+	}
+}
+
+func TestCLIFlagCountBounded(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	total := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		ast.Inspect(af, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ce.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil {
+				return true
+			}
+			switch sel.Sel.Name {
+			case "String", "StringVar", "Int", "IntVar", "Int64", "Int64Var", "Uint64", "Uint64Var",
+				"Float64", "Float64Var", "Bool", "BoolVar", "Duration", "DurationVar", "Var", "Func":
+				if len(ce.Args) >= 2 {
+					total++
+				}
+			}
+			return true
+		})
+	}
+	if total > 320 {
+		t.Fatalf("CLI defines %d flags (budget <= 320); consolidate redundant flags or move into config JSON", total)
 	}
 }
 

@@ -493,11 +493,11 @@ printf 'static const int latency_us = 45;\nint kernel_run(int a) { return a + la
 
 func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
 	kbDir := filepath.Join("..", "..", "kb")
-	flags, pos := reorderTrailingFlags([]string{"dual32-argmax", "--kb-dir", kbDir, "--limit", "3"})
+	flags, pos := reorderTrailingFlags([]string{"dual32-argmax", "--dir", kbDir, "--limit", "3"})
 	if len(pos) != 1 || pos[0] != "dual32-argmax" || len(flags) != 4 {
 		t.Fatalf("unexpected reorderTrailingFlags result: flags=%v pos=%v", flags, pos)
 	}
-	if err := cmdKB([]string{"search", "dual32-argmax", "--kb-dir", kbDir, "--arch", "sm_89", "--limit", "2"}); err != nil {
+	if err := cmdKB([]string{"search", "dual32-argmax", "--dir", kbDir, "--arch", "sm_89", "--limit", "2"}); err != nil {
 		t.Fatalf("cmdKB positional search failed: %v", err)
 	}
 	if err := cmdKB([]string{"get", "karsi::nvidia.sm80.ptx.dual32-argmax-vs-int64-pack", "--dir", kbDir}); err != nil {
@@ -507,7 +507,7 @@ func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
 
 func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
 	got := normalizeCampaignWaitArgs("result", []string{"--campaign", "c1", "--wait", "300"})
-	want := "--campaign c1 --wait --wait-seconds 300"
+	want := "--campaign c1 --wait-seconds 300"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("got %q, want %q", strings.Join(got, " "), want)
 	}
@@ -516,11 +516,11 @@ func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
 		t.Fatalf("unexpected --wait=120 rewrite: %v", gotEq)
 	}
 	gotBool := normalizeCampaignWaitArgs("result", []string{"--wait", "--submission", "s1"})
-	if strings.Join(gotBool, " ") != "--wait --submission s1" {
-		t.Fatalf("bare --wait altered unexpectedly: %v", gotBool)
+	if strings.Join(gotBool, " ") != "--submission s1" {
+		t.Fatalf("bare --wait on result should be dropped (waits by default): %v", gotBool)
 	}
 	gotFin := normalizeCampaignWaitArgs("finish", []string{"--campaign", "c1", "--wait", "45"})
-	if strings.Join(gotFin, " ") != "--campaign c1 --wait --wait-seconds 45" {
+	if strings.Join(gotFin, " ") != "--campaign c1 --wait-seconds 45" {
 		t.Fatalf("finish --wait 45 rewrite mismatch: %v", gotFin)
 	}
 }

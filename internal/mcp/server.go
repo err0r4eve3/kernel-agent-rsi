@@ -16,7 +16,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -25,7 +24,6 @@ import (
 type Server struct {
 	Memory      *memory.Store
 	Verifier    *verify.Client
-	Queue       *queue.Queue
 	Adapter     *adapter.Runner
 	KBDir       string
 	HardwareDir string
@@ -298,56 +296,24 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		return s.toolShared(name, argsRaw)
 	case "recall":
 		return s.toolRecall(argsRaw)
-	case "note_write":
-		return s.toolNoteWrite(argsRaw)
-	case "episode_append":
-		return s.toolEpisodeAppend(argsRaw)
-	case "code_outline":
-		return s.toolCodeOutline(argsRaw)
-	case "code_slice":
-		return s.toolCodeSlice(argsRaw)
 	case "lint":
 		return s.toolLint(argsRaw)
-	case "queue_status":
-		return s.toolQueueStatus()
-	case "archive_diff":
-		return s.toolArchiveDiff(argsRaw)
 	case "screen":
 		return s.toolScreen(argsRaw)
 	case "profile_analyze":
 		return s.toolProfileAnalyze(argsRaw)
-	case "closed_index":
-		return s.toolClosedIndex(argsRaw)
-	case "mixed_effects":
-		return s.toolMixedEffects()
 	case "kb_search":
 		return s.toolKBSearch(argsRaw)
 	case "kb_get":
 		return s.toolKBGet(argsRaw)
 	case "diag_ptxas":
 		return s.toolDiagPtxas(argsRaw)
-	case "diag_sanitizer":
-		return s.toolDiagSanitizer(argsRaw)
-	case "amdahl_rank":
-		return s.toolAmdahlRank(argsRaw)
-	case "export_rlvr":
-		return s.toolExportRLVR(argsRaw)
-	case "context_pack":
-		return s.toolContextPack(argsRaw)
-	case "apply_patch":
-		return s.toolApplyPatch(argsRaw)
-	case "attention_roofline":
-		return s.toolAttentionRoofline(argsRaw)
 	case "diag_compiler":
 		return s.toolDiagCompiler(argsRaw)
 	case "diag_resource_diff":
 		return s.toolDiagResourceDiff(argsRaw)
-	case "diag_numerical":
-		return s.toolDiagNumerical(argsRaw)
 	case "diag_ir":
 		return s.toolDiagIR(argsRaw)
-	case "router_fit":
-		return s.toolRouterFit(argsRaw)
 	case "hw_get":
 		return s.toolHWGet(argsRaw)
 	case "hw_record":

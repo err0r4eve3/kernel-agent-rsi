@@ -70,9 +70,6 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 }
 
 func applyOptimizeDefaults(cfg *OptimizeConfig) {
-	if cfg.Budget <= 0 {
-		cfg.Budget = 3
-	}
 	if cfg.ShortBudget && cfg.Strategy == "" {
 		cfg.Strategy = StrategySingleTree
 	}

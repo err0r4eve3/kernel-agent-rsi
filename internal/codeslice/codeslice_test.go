@@ -93,35 +93,17 @@ void run_bench(const float *q, float *out, int n) {
 		t.Fatalf("expected kernel.cu -> helpers.cuh include edge, got %+v", g.Includes)
 	}
 
-	sl := g.Slice(SliceOptions{Symbol: "mla_kernel", Depth: 2, MaxBytes: 4096})
-	if sl.Bytes > 4096 || len(sl.Markdown) > 4096 {
-		t.Fatalf("slice exceeded max bytes: %d", sl.Bytes)
+	if !strings.Contains(strings.Join(findSym("mla_kernel").CalledBy, ","), "kernel.cu:launch_mla") {
+		t.Fatalf("expected launch_mla calling mla_kernel, got %+v", findSym("mla_kernel").CalledBy)
 	}
-	if len(sl.Matched) != 1 || sl.Matched[0].ID != "kernel.cu:mla_kernel" {
-		t.Fatalf("unexpected matched: %+v", sl.Matched)
+	if !strings.Contains(strings.Join(findSym("launch_mla").CalledBy, ","), "harness.cu:run_bench") {
+		t.Fatalf("expected run_bench calling launch_mla, got %+v", findSym("launch_mla").CalledBy)
 	}
-
-	blastIDs := make(map[string]bool)
-	for _, b := range sl.BlastRadius {
-		blastIDs[b.ID] = true
+	if !strings.Contains(strings.Join(findSym("mla_kernel").Calls, ","), "helpers.cuh:warp_reduce") {
+		t.Fatalf("expected mla_kernel calling warp_reduce, got %+v", findSym("mla_kernel").Calls)
 	}
-	if !blastIDs["kernel.cu:launch_mla"] || !blastIDs["harness.cu:run_bench"] {
-		t.Fatalf("expected launch_mla and run_bench in BlastRadius, got %+v", sl.BlastRadius)
-	}
-
-	calleeIDs := make(map[string]bool)
-	for _, c := range sl.Callees {
-		calleeIDs[c.ID] = true
-	}
-	if !calleeIDs["helpers.cuh:warp_reduce"] {
-		t.Fatalf("expected warp_reduce in Callees, got %+v", sl.Callees)
-	}
-
-	if !strings.Contains(strings.Join(sl.CallPaths, "\n"), "harness.cu:run_bench -> kernel.cu:launch_mla -> kernel.cu:mla_kernel") {
-		t.Fatalf("expected full caller chain in CallPaths, got %+v", sl.CallPaths)
-	}
-	if !strings.Contains(sl.Markdown, "[PROTECTED]") {
-		t.Fatalf("expected [PROTECTED] marker in Markdown:\n%s", sl.Markdown)
+	if !strings.Contains(out.Markdown, "Protected Ranges") {
+		t.Fatalf("expected Protected Ranges in Outline Markdown:\n%s", out.Markdown)
 	}
 }
 
@@ -187,46 +169,22 @@ func TestPythonTritonAndHelperDisambiguation(t *testing.T) {
 		t.Fatalf("expected fused_kernel as kernel, got %q", kindOf("fused_kernel"))
 	}
 
-	sl := g.Slice(SliceOptions{Symbol: "dispatch_moe", Depth: 1, MaxBytes: 3600})
-	calleeNames := make(map[string]bool)
-	for _, c := range sl.Callees {
-		calleeNames[c.Name] = true
+	var dispatchCalls []string
+	for _, s := range g.Symbols {
+		if s.Name == "dispatch_moe" {
+			dispatchCalls = s.Calls
+		}
 	}
-	if !calleeNames["fused_kernel"] || !calleeNames["_make_pad_scale"] {
-		t.Fatalf("expected fused_kernel and _make_pad_scale in callees, got %+v", sl.Callees)
+	joined := strings.Join(dispatchCalls, ",")
+	if !strings.Contains(joined, "fused_kernel") || !strings.Contains(joined, "_make_pad_scale") {
+		t.Fatalf("expected fused_kernel and _make_pad_scale in dispatch_moe calls, got %+v", dispatchCalls)
 	}
-	if calleeNames["_make_zero"] {
-		t.Fatalf("did not expect uncalled _make_zero in callees: %+v", sl.Callees)
-	}
-}
-
-func TestSliceStrictByteBudgetAndQuerySearch(t *testing.T) {
-	var body strings.Builder
-	body.WriteString("void big_dispatch(int *x) {\n")
-	for i := 0; i < 80; i++ {
-		body.WriteString("    x[0] += 1; // repeated work line for budget test\n")
-	}
-	body.WriteString("}\n\n")
-	body.WriteString("void tiny_helper(int *x) { big_dispatch(x); }\n")
-
-	g, err := BuildFromSources("/repo", map[string]string{"big.cpp": body.String()})
-	if err != nil {
-		t.Fatalf("BuildFromSources: %v", err)
-	}
-
-	sl := g.Slice(SliceOptions{Query: "big dispatch", Depth: 1, MaxBytes: 900})
-	if len(sl.Matched) == 0 || sl.Matched[0].Name != "big_dispatch" {
-		t.Fatalf("expected query match for big_dispatch, got %+v", sl.Matched)
-	}
-	if len(sl.Markdown) > 900 || sl.Bytes > 900 {
-		t.Fatalf("strict byte budget violated: len=%d bytes=%d max=900", len(sl.Markdown), sl.Bytes)
-	}
-	if !sl.Truncated {
-		t.Fatalf("expected Truncated=true under tight 900-byte budget")
+	if strings.Contains(joined, "_make_zero") {
+		t.Fatalf("did not expect uncalled _make_zero in dispatch_moe calls: %+v", dispatchCalls)
 	}
 }
 
-func TestRealRepoExamplesOutlineAndSlice(t *testing.T) {
+func TestRealRepoExamplesOutline(t *testing.T) {
 	root := findRepoRoot(t)
 
 	cudaDir := filepath.Join(root, "examples", "cuda_adapter")
@@ -238,18 +196,14 @@ func TestRealRepoExamplesOutlineAndSlice(t *testing.T) {
 	if outCUDA.FileCount == 0 || outCUDA.SymbolCount == 0 {
 		t.Fatalf("expected symbols in cuda_adapter, got %+v", outCUDA)
 	}
-	slCUDA := gCUDA.Slice(SliceOptions{Symbol: "axpby_scalar", Depth: 2, MaxBytes: 3600})
-	if len(slCUDA.Matched) == 0 {
-		t.Fatalf("expected axpby_scalar matched in cuda_adapter")
-	}
-	foundLauncher := false
-	for _, b := range slCUDA.BlastRadius {
-		if b.Name == "launch_kernel" {
-			foundLauncher = true
+	foundAxpby := false
+	for _, s := range gCUDA.Symbols {
+		if s.Name == "axpby_scalar" {
+			foundAxpby = true
 		}
 	}
-	if !foundLauncher {
-		t.Fatalf("expected launch_kernel in axpby_scalar blast radius, got %+v", slCUDA.BlastRadius)
+	if !foundAxpby {
+		t.Fatalf("expected axpby_scalar in cuda_adapter")
 	}
 
 	fiDir := filepath.Join(root, "examples", "flashinfer_trace_adapter", "candidates")

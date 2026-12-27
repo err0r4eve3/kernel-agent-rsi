@@ -14,86 +14,60 @@ import (
 
 // memoryOptions holds the flags shared by all `memory` subcommands.
 type memoryOptions struct {
-	root              string
-	dbPath            string
-	campaign          string
-	bottleneck        string
-	archTag           string
-	waveWidth         int
-	beforeFile        string
-	afterFile         string
-	speedupPct        float64
-	libEffPct         float64
-	rooflineRho       float64
-	id                string
-	idB               string
-	family            string
-	verdict           string
-	summary           string
-	slug              string
-	file              string
-	query             string
-	limit             int
-	oracleVer         string
-	floorPct          float64
-	strict            bool
-	caseFilter        string
-	keyword           string
-	closedOnly        bool
-	ledgerTSV         string
-	bestStepOnly      bool
-	includeInitialFix bool
-	keepAntiHack      bool
-	splitLeakageSafe  bool
-	valRatio          float64
-	rewardSchedule    string
-	compileMarginPct  float64
-	stepDiscount      float64
-	noteWriter        string
+	root           string
+	dbPath         string
+	campaign       string
+	bottleneck     string
+	archTag        string
+	beforeFile     string
+	afterFile      string
+	speedupPct     float64
+	id             string
+	idB            string
+	family         string
+	verdict        string
+	summary        string
+	slug           string
+	file           string
+	query          string
+	limit          int
+	oracleVer      string
+	floorPct       float64
+	strict         bool
+	rewardSchedule string
+	noteWriter     string
+	importMode     bool
 }
 
 func defineMemoryFlags(fs *flag.FlagSet, o *memoryOptions) {
 	fs.StringVar(&o.root, "root", store.MemoryDir(""), "memory store root")
 	fs.StringVar(&o.dbPath, "db", store.CampaignsDBPath(""), "SQLite store path")
-	fs.StringVar(&o.campaign, "campaign", "rewind", "campaign ID (for rewind-import)")
+	fs.StringVar(&o.campaign, "campaign", "rewind", "campaign ID (for rewind-import/bundle)")
 	fs.StringVar(&o.bottleneck, "bottleneck", "", "bottleneck tag (for rewind-import)")
-	fs.StringVar(&o.archTag, "arch", "", "architecture tag (for rewind-import)")
-	fs.IntVar(&o.waveWidth, "wave-width", 0, "wave width 32 or 64 (for rewind-import)")
+	fs.StringVar(&o.archTag, "arch", "", "architecture tag (for rewind-import/bundle)")
 	fs.StringVar(&o.beforeFile, "before", "", "slow kernel file (for rewind-import)")
 	fs.StringVar(&o.afterFile, "after", "", "fast kernel file (for rewind-import)")
 	fs.Float64Var(&o.speedupPct, "speedup-pct", 0, "measured speedup pct (for rewind-import)")
-	fs.Float64Var(&o.libEffPct, "lib-eff-pct", 0, "relative efficiency pct vs library baseline (for rewind-import)")
-	fs.Float64Var(&o.rooflineRho, "roofline-rho", 0, "roofline utilization rho (for rewind-import)")
 	fs.StringVar(&o.id, "id", "", "episode ID")
 	fs.StringVar(&o.idB, "id-b", "", "second episode ID for diff")
 	fs.StringVar(&o.family, "family", "", "mechanism family")
 	fs.StringVar(&o.verdict, "verdict", "", "verdict string")
 	fs.StringVar(&o.summary, "summary", "", "episode summary")
 	fs.StringVar(&o.slug, "slug", "", "note slug")
-	fs.StringVar(&o.file, "file", "", "content file path")
+	fs.StringVar(&o.file, "file", "", "content/bundle/output file path")
 	fs.StringVar(&o.query, "query", "", "recall query")
 	fs.IntVar(&o.limit, "limit", 5, "recall limit")
-	fs.StringVar(&o.oracleVer, "oracle-version", "oracle-v2", "regrade oracle version")
+	fs.StringVar(&o.oracleVer, "oracle-version", "oracle-v2", "regrade/RLVR oracle version")
 	fs.Float64Var(&o.floorPct, "floor-pct", 0.5, "regrade floor_pct")
 	fs.BoolVar(&o.strict, "strict-sources", false, "require sources frontmatter")
-	fs.StringVar(&o.caseFilter, "case", "", "filter by case ID (closed-index)")
-	fs.StringVar(&o.keyword, "keyword", "", "filter by keyword (closed-index)")
-	fs.BoolVar(&o.closedOnly, "closed-only", false, "show only CLOSED_REFUTED entries")
-	fs.StringVar(&o.ledgerTSV, "ledger", "", "optional 11-column EXPERIMENTS.tsv to merge")
-	fs.BoolVar(&o.bestStepOnly, "best-step-only", false, "export only the best GAIN step per group (anti-shortcut)")
-	fs.BoolVar(&o.includeInitialFix, "include-initial-fix", false, "include first runnable non-GAIN fix when group has no GAIN")
-	fs.BoolVar(&o.keepAntiHack, "keep-anti-hack", true, "retain anti-hack negatives under --best-step-only")
-	fs.BoolVar(&o.splitLeakageSafe, "split-leakage-safe", false, "deterministic parent-hash train/val split")
-	fs.Float64Var(&o.valRatio, "val-ratio", 0.2, "validation ratio for --split-leakage-safe")
-	fs.StringVar(&o.rewardSchedule, "reward-schedule", "linear", "RLVR reward schedule: linear|milestone")
-	fs.Float64Var(&o.compileMarginPct, "compile-margin-pct", 5.0, "GAIN margin % for top milestone reward")
-	fs.Float64Var(&o.stepDiscount, "step-discount", 1.0, "optional gamma in (0, 1) discounting positive rewards by lineage depth")
+	fs.StringVar(&o.rewardSchedule, "reward-schedule", "", "RLVR reward schedule: milestone (default) or linear")
 	fs.StringVar(&o.noteWriter, "note-writer", "any", "note authoring policy for set-policy: any|dream")
+	fs.BoolVar(&o.importMode, "import", false, "import bundle from --file instead of exporting")
 }
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|reindex|note|l0|recall|diff|regrade|closed-index|mixed-effects|export-rlvr|rewind-import|set-policy|export-bundle|import-bundle> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|note|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
@@ -121,7 +95,7 @@ func cmdMemory(args []string) error {
 			return err
 		}
 		return printJSON(map[string]any{"note_writer": o.noteWriter, "dream_only_notes": st.DreamOnlyNotes()})
-	case "append", "verify", "reindex", "note", "l0", "recall", "diff":
+	case "append", "verify", "note", "recall", "diff":
 		return memoryEpisodeCmd(st, sub, o)
 	default:
 		return memoryAnalysisCmd(st, sub, o)
@@ -150,7 +124,6 @@ func memoryRewindImport(o *memoryOptions) error {
 		CampaignID:        o.campaign,
 		BottleneckTag:     o.bottleneck,
 		ArchTag:           o.archTag,
-		WaveWidth:         o.waveWidth,
 		BeforeSlice:       string(beforeRaw),
 		AfterSlice:        string(afterRaw),
 		DiffHunk:          diffHunk,
@@ -158,8 +131,6 @@ func memoryRewindImport(o *memoryOptions) error {
 		SpeedupPct:        o.speedupPct,
 		Verified:          true,
 		MonotoneAllShapes: true,
-		LibEffPct:         o.libEffPct,
-		RooflineRho:       o.rooflineRho,
 	})
 	if err != nil {
 		return err
@@ -195,18 +166,25 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions) error {
 		if err != nil {
 			return err
 		}
-		if err := printJSON(rep); err != nil {
+		if err := st.Reindex(); err != nil {
+			return err
+		}
+		_, l0Rep, err := st.RebuildL0Index(40)
+		if err != nil {
+			_ = printJSON(l0Rep)
+			return err
+		}
+		if err := printJSON(map[string]any{
+			"verify":  rep,
+			"backend": st.SearchBackend(),
+			"l0_lint": l0Rep,
+		}); err != nil {
 			return err
 		}
 		if !rep.Passed {
 			os.Exit(1)
 		}
 		return nil
-	case "reindex":
-		if err := st.Reindex(); err != nil {
-			return err
-		}
-		return printJSON(map[string]any{"reindexed": true, "backend": st.SearchBackend()})
 	case "note":
 		b, err := os.ReadFile(o.file)
 		if err != nil {
@@ -215,13 +193,6 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions) error {
 		rep, err := st.WriteNote(o.slug, string(b), verify.MemoryLintConfig{StrictSources: o.strict})
 		_ = printJSON(rep)
 		return err
-	case "l0":
-		content, rep, err := st.RebuildL0Index(40)
-		if err != nil {
-			_ = printJSON(rep)
-			return err
-		}
-		return printJSON(map[string]any{"index": content, "lint": rep})
 	case "recall":
 		hits, err := st.Recall(o.query, o.limit)
 		if err != nil {
@@ -247,47 +218,48 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 			return err
 		}
 		return printJSON(art)
-	case "closed-index":
-		rep, err := st.ClosedIndex(memory.ClosedIndexOptions{
-			Case:       o.caseFilter,
-			Family:     o.family,
-			Keyword:    o.keyword,
-			ClosedOnly: o.closedOnly,
-			LedgerTSV:  o.ledgerTSV,
-		})
-		if err != nil {
-			return err
-		}
-		return printJSON(rep)
-	case "mixed-effects":
-		hits, err := st.FindMixedEffects()
-		if err != nil {
-			return err
-		}
-		return printJSON(hits)
 	case "export-rlvr":
 		if o.file == "" {
 			return fmt.Errorf("--file <out.jsonl> is required for memory export-rlvr")
 		}
 		sum, err := st.ExportRLVR(memory.RLVRExportOptions{
-			OutPath:                   o.file,
-			OracleVersion:             o.oracleVer,
-			DropZeroVarianceGroup:     o.closedOnly,
-			IncludeSources:            true,
-			BestStepOnly:              o.bestStepOnly,
-			IncludeInitialCorrectness: o.includeInitialFix,
-			KeepAntiHackNegatives:     o.keepAntiHack,
-			SplitLeakageSafe:          o.splitLeakageSafe,
-			ValRatio:                  o.valRatio,
-			RewardSchedule:            o.rewardSchedule,
-			CompileMarginPct:          o.compileMarginPct,
-			StepDiscount:              o.stepDiscount,
+			OutPath:        o.file,
+			OracleVersion:  o.oracleVer,
+			IncludeSources: true,
+			RewardSchedule: o.rewardSchedule,
 		})
 		if err != nil {
 			return err
 		}
 		return printJSON(sum)
-	case "export-bundle":
+	case "bundle":
+		if o.importMode {
+			if o.file == "" {
+				return fmt.Errorf("--file <bundle.json> is required for memory bundle --import")
+			}
+			raw, err := os.ReadFile(o.file)
+			if err != nil {
+				return err
+			}
+			var bundle memory.ExperienceBundle
+			if err := json.Unmarshal(raw, &bundle); err != nil {
+				return fmt.Errorf("parse experience bundle: %w", err)
+			}
+			var optDB *store.DB
+			if o.dbPath != "" {
+				db, derr := store.Open(o.dbPath)
+				if derr != nil {
+					return derr
+				}
+				defer db.Close()
+				optDB = db
+			}
+			rep, err := memory.ImportExperienceBundle(context.Background(), st, optDB, bundle)
+			if err != nil {
+				return err
+			}
+			return printJSON(rep)
+		}
 		var optDB *store.DB
 		if o.dbPath != "" {
 			if _, serr := os.Stat(o.dbPath); serr == nil {
@@ -325,32 +297,6 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 			})
 		}
 		return printJSON(bundle)
-	case "import-bundle":
-		if o.file == "" {
-			return fmt.Errorf("--file <bundle.json> is required for memory import-bundle")
-		}
-		raw, err := os.ReadFile(o.file)
-		if err != nil {
-			return err
-		}
-		var bundle memory.ExperienceBundle
-		if err := json.Unmarshal(raw, &bundle); err != nil {
-			return fmt.Errorf("parse experience bundle: %w", err)
-		}
-		var optDB *store.DB
-		if o.dbPath != "" {
-			db, derr := store.Open(o.dbPath)
-			if derr != nil {
-				return derr
-			}
-			defer db.Close()
-			optDB = db
-		}
-		rep, err := memory.ImportExperienceBundle(context.Background(), st, optDB, bundle)
-		if err != nil {
-			return err
-		}
-		return printJSON(rep)
 	default:
 		return fmt.Errorf("unknown memory subcommand %q", sub)
 	}

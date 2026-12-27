@@ -213,10 +213,9 @@ Shipped adapter templates, profilers, and hardware profiles:
 ./bin/kernel-agent-rsi gateway serve --rules gateway-rules.json --default-upstream https://api.openai.com
 
 # Audit campaign trajectories read-only, ingest into SQLite Data RSI, curate ACE bullets, and run the 4-stage flywheel
-./bin/kernel-agent-rsi rsi audit-trajectory --db .karsi/campaigns.db --format md
-./bin/kernel-agent-rsi rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --memory-root .karsi/memory
-./bin/kernel-agent-rsi rsi curate --db karsi.db --campaign mla-r1
-./bin/kernel-agent-rsi rsi transfer --db karsi.db --from mla-r1 --to mla-r2 --arch sm_89 --bottleneck memory
+./bin/kernel-agent-rsi rsi audit --db .karsi/campaigns.db --format md
+./bin/kernel-agent-rsi rsi ingest --db karsi.db --campaign mla-r1 --arch sm_89 --root .karsi/memory
+./bin/kernel-agent-rsi rsi playbook --db karsi.db --campaign mla-r1 --transfer-from global --arch sm_89 --bottleneck memory
 ./bin/kernel-agent-rsi rsi flywheel --db karsi.db --campaign mla-r1 --arch sm_89 --state-dir .karsi/rsi --out-dir out/rsi-flywheel
 ```
 
@@ -228,7 +227,7 @@ Shipped adapter templates, profilers, and hardware profiles:
 
 | Binary | Language | Responsibility |
 |---|---|---|
-| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | Primary control plane: `campaign`, `top`, `explain`, `review`, `harness`, `gateway serve`, `doctor`, `init`, `gc`, `screen`, `replay`, `autotune`, `profile`, `diag`, `hw`, `kb`, `memory`, `brief`, `patch`, `probe`, `bench`, `queue`, `rsi`, `mcp`, and built-in adapters |
+| `bin/kernel-agent-rsi` | Go (`CGO_ENABLED=0`) | Primary control plane: `campaign`, `top`, `explain`, `review`, `harness`, `gateway serve`, `doctor`, `init`, `gc`, `screen`, `replay`, `autotune`, `profile`, `diag`, `hw`, `kb`, `memory`, `probe`, `bench`, `queue`, `rsi`, `mcp`, and built-in adapters |
 | `target/release/karsi-verify` (`bin/karsi-verify` in bundles) | Rust | Single-source-of-truth verifier (`karsi-ipc/v1`): 7-state verdicts, FWER, Variant Zoo, signed/radial ULP bias, roofline, UQ primitives, lexer linter (`KP01–KP28`, `ML01–ML10`, `LL01–LL05`), secret redaction, `leak-check` |
 
 ### Repository Scripts & Makefile Targets
@@ -279,18 +278,17 @@ All repository scripts in `scripts/` are pure POSIX `sh` (zero Python) and safe 
 ./bin/kernel-agent-rsi diag resource-diff --control-log ctrl.log --candidate-log cand.log --arch-spec my-arch.json --threads 256
 ./bin/kernel-agent-rsi diag numerical --file check.err --warp-size 64
 ./bin/kernel-agent-rsi diag ir --file kernel.ptx --arch-spec my-arch.json
-./bin/kernel-agent-rsi patch --control parent.cu --out cand.cu --param BLOCK_M=128 --param NUM_WARPS=8
-./bin/kernel-agent-rsi bench attention-roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
-./bin/kernel-agent-rsi bench router-fit --file matrix.json --emit-header dispatch_router.h
+./bin/kernel-agent-rsi bench roofline --file examples/flash_mla_playbook/workloads_public.json --arch-spec my-arch.json
+./bin/kernel-agent-rsi bench router --file matrix.json --emit-header dispatch_router.h
 
 # Hardware KB, 3-layer provenance memory & `$HOME`-isolated RSI gate
 ./bin/kernel-agent-rsi hw probe --gpu auto --memory-root .karsi/memory
 ./bin/kernel-agent-rsi hw show --format summary
 ./bin/kernel-agent-rsi kb search --query "register spill occupancy"
-./bin/kernel-agent-rsi memory closed-index --root .karsi/memory --closed-only
+./bin/kernel-agent-rsi memory verify --root .karsi/memory
 ./bin/kernel-agent-rsi memory recall --root .karsi/memory --query "vec4"
 ./bin/kernel-agent-rsi memory regrade --root .karsi/memory --oracle-version oracle-v2 --floor-pct 1.0
-./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl --closed-only
+./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl
 ./bin/kernel-agent-rsi rsi enforcers --root .karsi/memory
 ```
 

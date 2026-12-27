@@ -15,7 +15,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -86,11 +85,6 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	}
 	defer st.Close()
 
-	q, err := queue.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	if _, err := st.AppendEpisode(memory.EpisodeInput{
 		ID:      "ep-42",
 		Verdict: "GAIN",
@@ -110,7 +104,7 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 		BridgeCmd: []string{cliBin, "adapter-synthetic"},
 	}
 
-	srv := &Server{Memory: st, Verifier: client, Queue: q, Adapter: ar, Roots: []string{tmp, root}}
+	srv := &Server{Memory: st, Verifier: client, Adapter: ar, Roots: []string{tmp, root}}
 	screenReq, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      9,
@@ -144,16 +138,11 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"note_write","arguments":{"slug":"bad","content":"---\nverified: 2026-12-21\nsources: [ep-missing]\n---\nhi\n"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"note_write","arguments":{"slug":"regblock","content":"---\nverified: 2026-12-21\nsources: [ep-42]\n---\n# Reg Blocking\nCut bank conflicts.\n"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"recall","arguments":{"query":"bank conflicts"}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"queue_status","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lint","arguments":{"domain":"memory","content":"---\nverified: 2026-12-21\nsources: [ep-fake]\n---\nhi\n"}}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lint","arguments":{"domain":"kernel","content":"import subprocess\n"}}}`,
 		string(screenReq),
 		string(profReq),
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"closed_index","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mixed_effects","arguments":{}}}`,
 	}
 
 	var out bytes.Buffer
@@ -162,35 +151,20 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 12 {
-		t.Fatalf("expected 12 responses (notification skipped), got %d: %s", len(lines), out.String())
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 responses (notification skipped), got %d: %s", len(lines), out.String())
 	}
 
-	var rBad, rGood, rRecall, rQueue, rLintMem, rLintKrn, rScreen, rProf, rClosed, rMixed map[string]any
-	_ = json.Unmarshal([]byte(lines[2]), &rBad)
-	_ = json.Unmarshal([]byte(lines[3]), &rGood)
-	_ = json.Unmarshal([]byte(lines[4]), &rRecall)
-	_ = json.Unmarshal([]byte(lines[5]), &rQueue)
-	_ = json.Unmarshal([]byte(lines[6]), &rLintMem)
-	_ = json.Unmarshal([]byte(lines[7]), &rLintKrn)
-	_ = json.Unmarshal([]byte(lines[8]), &rScreen)
-	_ = json.Unmarshal([]byte(lines[9]), &rProf)
-	_ = json.Unmarshal([]byte(lines[10]), &rClosed)
-	_ = json.Unmarshal([]byte(lines[11]), &rMixed)
+	var rRecall, rLintMem, rLintKrn, rScreen, rProf map[string]any
+	_ = json.Unmarshal([]byte(lines[2]), &rRecall)
+	_ = json.Unmarshal([]byte(lines[3]), &rLintMem)
+	_ = json.Unmarshal([]byte(lines[4]), &rLintKrn)
+	_ = json.Unmarshal([]byte(lines[5]), &rScreen)
+	_ = json.Unmarshal([]byte(lines[6]), &rProf)
 
-	if rBad["result"].(map[string]any)["isError"] != true {
-		t.Fatalf("expected bad note_write blocked: %v", rBad)
-	}
-	if rGood["result"].(map[string]any)["isError"] != false {
-		t.Fatalf("expected good note_write accepted: %v", rGood)
-	}
 	recallText := rRecall["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(recallText, "ep-42") || !strings.Contains(recallText, "Register blocking") {
 		t.Fatalf("expected recall with L2 excerpt, got %s", recallText)
-	}
-	qText := rQueue["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(qText, `"queued_count":0`) {
-		t.Fatalf("unexpected queue_status: %s", qText)
 	}
 	if rLintMem["result"].(map[string]any)["isError"] != true {
 		t.Fatalf("expected MCP lint memory to catch ep-fake: %v", rLintMem)
@@ -206,12 +180,9 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 	if !strings.Contains(profText, `"karsi-profile/v1"`) || !strings.Contains(profText, "mcprofiler_fixed_window_total_cycles") {
 		t.Fatalf("expected MCP profile_analyze mcprofiler warning: %s", profText)
 	}
-	if rClosed["result"].(map[string]any)["isError"] != false || rMixed["result"].(map[string]any)["isError"] != false {
-		t.Fatalf("expected closed_index and mixed_effects OK: %v / %v", rClosed, rMixed)
-	}
 }
 
-func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
+func TestMCPV05DiagKBAndCompilerTools(t *testing.T) {
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -223,21 +194,15 @@ func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	_, _ = st.AppendEpisode(memory.EpisodeInput{
-		ID: "ep-1", Family: "vec4", Verdict: "GAIN", Summary: "win",
-	})
 	kbDir := filepath.Join(tmp, "kb")
 	_ = os.MkdirAll(kbDir, 0o755)
 	_ = os.WriteFile(filepath.Join(kbDir, "vec4.md"), []byte("# Vec4\nUse aligned float4 loads for coalesced memory bandwidth.\n"), 0o644)
 
 	srv := &Server{Memory: st, Verifier: c, KBDir: kbDir, Roots: []string{tmp}}
-	rlvrOut := filepath.Join(tmp, "rlvr.jsonl")
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"float4 bandwidth"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_ptxas","arguments":{"stderr":"ptxas info : Compiling entry function 'k'\nptxas info : Used 168 registers, 4096 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diag_sanitizer","arguments":{"output":"========= ERROR SUMMARY: 0 errors\n"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"amdahl_rank","arguments":{"ops":[{"name":"attn","duration_us":60},{"name":"ffn","duration_us":40}]}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"export_rlvr","arguments":{"out_path":"` + rlvrOut + `"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diag_compiler","arguments":{"stderr":"k.cu:9:2: error: missing semi\nVGPR: 140, Scratch: 32\n"}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -245,8 +210,8 @@ func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
 	}
 	textOf := func(line string) string {
 		var r map[string]any
@@ -259,81 +224,12 @@ func TestMCPV05DiagKBAndRLVRTools(t *testing.T) {
 	if !strings.Contains(textOf(lines[1]), `"has_spills":true`) {
 		t.Fatalf("expected diag_ptxas spill: %s", lines[1])
 	}
-	if !strings.Contains(textOf(lines[2]), `"passed":true`) {
-		t.Fatalf("expected diag_sanitizer pass: %s", lines[2])
-	}
-	if !strings.Contains(textOf(lines[3]), `"name":"attn"`) {
-		t.Fatalf("expected amdahl_rank attn first: %s", lines[3])
-	}
-	if !strings.Contains(textOf(lines[4]), `"exported":1`) {
-		t.Fatalf("expected export_rlvr exported=1: %s", lines[4])
+	if !strings.Contains(textOf(lines[2]), `"has_spills":true`) {
+		t.Fatalf("expected diag_compiler spill: %s", lines[2])
 	}
 }
 
-func TestMCPV06SlowLLMAndFlashMLATools(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	tmp := t.TempDir()
-	st, err := memory.Open(filepath.Join(tmp, "mem"), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	_, _ = st.AppendEpisode(memory.EpisodeInput{
-		ID: "ep-reg-1", Family: "unroll8", Cases: []string{"1"}, Verdict: "REGRESSION", Summary: "spilled regs",
-	})
-	ctrl := filepath.Join(tmp, "ctrl.cu")
-	outCand := filepath.Join(tmp, "cand.cu")
-	hdrOut := filepath.Join(tmp, "dispatch_router.h")
-	_ = os.WriteFile(ctrl, []byte("#define BLOCK_M 64\nvoid k(){ int x = BLOCK_M; }\n"), 0o644)
-
-	srv := &Server{Memory: st, Verifier: c, Roots: []string{tmp}}
-	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"family":"vec4","parent_id":"root","target_cases":[1],"max_bytes":1800}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_patch","arguments":{"control_path":"` + ctrl + `","out_path":"` + outCand + `","param_overrides":{"BLOCK_M":"128"}}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"attention_roofline","arguments":{"workload":{"op_type":"flash_mla","batch":8,"num_heads_q":8,"num_heads_kv":1,"seq_q":1,"seq_kv":16384,"head_dim_qk":576,"head_dim_v":512,"dtype_bytes":2,"measured_us":150},"arch_spec":{"peak_gflops":100000,"copy_bandwidth_gbps":2000,"launch_floor_us":2}}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diag_compiler","arguments":{"stderr":"k.cu:9:2: error: missing semi\nVGPR: 140, Scratch: 32\n"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"router_fit","arguments":{"features":[[1,512],[64,4096]],"latencies":[[10,20],[50,20]],"variant_ids":["decode_opt","prefill_opt"],"emit_header_path":"` + hdrOut + `"}}}`,
-	}, "\n") + "\n"
-
-	var out bytes.Buffer
-	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
-	}
-	textOf := func(line string) string {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(line), &r)
-		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	}
-	if !strings.Contains(textOf(lines[0]), "CLOSED_REFUTED") {
-		t.Fatalf("expected context_pack guardrail: %s", lines[0])
-	}
-	if !strings.Contains(textOf(lines[1]), `"ok":true`) {
-		t.Fatalf("expected apply_patch ok: %s", lines[1])
-	}
-	if !strings.Contains(textOf(lines[2]), `"regime":"decode_memory"`) {
-		t.Fatalf("expected attention_roofline decode_memory: %s", lines[2])
-	}
-	if !strings.Contains(textOf(lines[3]), `"has_spills":true`) {
-		t.Fatalf("expected diag_compiler spill: %s", lines[3])
-	}
-	if !strings.Contains(textOf(lines[4]), `"portfolio_speedup_vs_best_single"`) {
-		t.Fatalf("expected router_fit portfolio metric: %s", lines[4])
-	}
-	hb, herr := os.ReadFile(hdrOut)
-	if herr != nil || !strings.Contains(string(hb), "karsi_select_variant") {
-		t.Fatalf("expected dispatch_router.h generated, err=%v", herr)
-	}
-}
-
-func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
+func TestMCPV07DiagResourceDiffAndKBSearchSchemaSlim(t *testing.T) {
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -341,9 +237,20 @@ func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
 	defer c.Close()
 
 	srv := &Server{Verifier: c}
+	defs := srv.toolDefs()
+	if len(defs) > 22 {
+		t.Fatalf("expected <= 22 MCP tools, got %d", len(defs))
+	}
+	for _, d := range defs {
+		if d["name"] == "kb_search" {
+			props := d["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			if len(props) != 5 {
+				t.Fatalf("expected kb_search to expose 5 properties, got %d: %v", len(props), props)
+			}
+		}
+	}
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diag_resource_diff","arguments":{"control_stderr":"ptxas info : Used 64 registers, 16384 bytes smem","candidate_stderr":"ptxas info : Used 128 registers, 32768 bytes smem, 32 bytes spill stores"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_numerical","arguments":{"actual":[0,0,0,0],"expected":[1,2,3,4]}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -351,8 +258,8 @@ func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 response, got %d: %s", len(lines), out.String())
 	}
 	textOf := func(line string) string {
 		var r map[string]any
@@ -361,167 +268,6 @@ func TestMCPV07DiagResourceDiffAndNumerical(t *testing.T) {
 	}
 	if !strings.Contains(textOf(lines[0]), `"regressed_spill":true`) || !strings.Contains(textOf(lines[0]), `"delta_regs":64`) {
 		t.Fatalf("expected resource diff regression: %s", lines[0])
-	}
-	if !strings.Contains(textOf(lines[1]), `"category":"ALL_ZERO_OUTPUT"`) {
-		t.Fatalf("expected ALL_ZERO_OUTPUT: %s", lines[1])
-	}
-}
-
-func TestMCPDreamOnlyPolicyAndEpisodeAppend(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-
-	st, err := memory.Open(t.TempDir(), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if err := st.SetPolicy(memory.Policy{NoteWriter: "dream"}); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := &Server{Memory: st, Verifier: c}
-	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"note_write","arguments":{"slug":"blocked","content":"---\nverified: 2026-12-22\n---\nhi\n"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"episode_append","arguments":{"kind":"remember","family":"splitkv","summary":"Keep warp64 splitkv barrier aligned","content":"Learned from C600 run"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recall","arguments":{"query":"warp64 splitkv"}}}`,
-	}, "\n") + "\n"
-
-	var out bytes.Buffer
-	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
-		t.Fatalf("Serve: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
-	}
-
-	// tools/list must omit note_write and advertise episode_append with dream instruction.
-	if strings.Contains(lines[0], `"name":"note_write"`) {
-		t.Fatalf("expected note_write hidden in dream mode: %s", lines[0])
-	}
-	if !strings.Contains(lines[0], `"name":"episode_append"`) || !strings.Contains(lines[0], "note_writer=dream") {
-		t.Fatalf("expected episode_append with dream description: %s", lines[0])
-	}
-
-	var rWrite, rAppend, rRecall map[string]any
-	_ = json.Unmarshal([]byte(lines[1]), &rWrite)
-	_ = json.Unmarshal([]byte(lines[2]), &rAppend)
-	_ = json.Unmarshal([]byte(lines[3]), &rRecall)
-
-	if rWrite["result"].(map[string]any)["isError"] != true {
-		t.Fatalf("expected direct note_write rejected in dream mode: %v", rWrite)
-	}
-	if rAppend["result"].(map[string]any)["isError"] != false {
-		t.Fatalf("expected episode_append success: %v", rAppend)
-	}
-	recallText := rRecall["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(recallText, "warp64") {
-		t.Fatalf("expected appended episode searchable via recall: %s", recallText)
-	}
-}
-
-func TestMCPCodeOutlineAndSlice(t *testing.T) {
-	cudaDir := filepath.Join(repoRoot(t), "examples", "cuda_adapter")
-	srv := &Server{Roots: []string{repoRoot(t)}}
-	reqOutline, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "code_outline",
-			"arguments": map[string]any{"path": cudaDir},
-		},
-	})
-	reqSlice, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "code_slice",
-			"arguments": map[string]any{
-				"path":      cudaDir,
-				"symbol":    "axpby_scalar",
-				"depth":     2,
-				"max_bytes": 2400,
-			},
-		},
-	})
-	reqs := string(reqOutline) + "\n" + string(reqSlice) + "\n"
-
-	var out bytes.Buffer
-	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
-		t.Fatalf("Serve: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
-	}
-	textOf := func(line string) string {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(line), &r)
-		if r["result"].(map[string]any)["isError"] != false {
-			t.Fatalf("unexpected tool error: %s", line)
-		}
-		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	}
-	outlineText := textOf(lines[0])
-	if !strings.Contains(outlineText, "axpby_scalar") || !strings.Contains(outlineText, "launch_kernel") {
-		t.Fatalf("expected outline symbols, got: %s", outlineText)
-	}
-	var sliceResp struct {
-		Bytes    int `json:"bytes"`
-		MaxBytes int `json:"max_bytes"`
-		Blast    []struct {
-			Name string `json:"name"`
-		} `json:"blast_radius"`
-		Markdown string `json:"markdown"`
-	}
-	if err := json.Unmarshal([]byte(textOf(lines[1])), &sliceResp); err != nil {
-		t.Fatalf("decode code_slice response: %v", err)
-	}
-	if sliceResp.Bytes > 2400 || sliceResp.MaxBytes != 2400 {
-		t.Fatalf("unexpected byte budget: %d / %d", sliceResp.Bytes, sliceResp.MaxBytes)
-	}
-	foundLauncher := false
-	for _, b := range sliceResp.Blast {
-		if b.Name == "launch_kernel" {
-			foundLauncher = true
-		}
-	}
-	if !foundLauncher || !strings.Contains(sliceResp.Markdown, "axpby_scalar") {
-		t.Fatalf("expected launch_kernel blast radius and axpby_scalar slice, got: %+v", sliceResp)
-	}
-}
-
-// Regression (review 2026-12-22): code_outline/code_slice read any agent-supplied path.
-func TestMCPCodeToolsRejectPathsOutsideRoots(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	_ = os.WriteFile(filepath.Join(outside, "secret.cu"), []byte("__global__ void k() {}\n"), 0o644)
-	_ = os.Symlink(outside, filepath.Join(root, "link"))
-	srv := &Server{Roots: []string{root}}
-	var reqs strings.Builder
-	for i, p := range []string{outside, filepath.Join(outside, "secret.cu"), filepath.Join(root, "link"), filepath.Join(root, "..")} {
-		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
-			"params": map[string]any{"name": "code_outline", "arguments": map[string]any{"path": p}}})
-		reqs.Write(b)
-		reqs.WriteString("\n")
-	}
-	var out bytes.Buffer
-	if err := srv.Serve(strings.NewReader(reqs.String()), &out); err != nil {
-		t.Fatalf("Serve: %v", err)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(line), &r)
-		if r["result"].(map[string]any)["isError"] != true || strings.Contains(line, "secret.cu") && !strings.Contains(line, "outside the allowed roots") {
-			t.Fatalf("expected out-of-root path rejected: %s", line)
-		}
 	}
 }
 
@@ -594,7 +340,6 @@ func TestMCPKBAutoDiscoveryFromEnvInEmptyCwd(t *testing.T) {
 	srv := &Server{Verifier: c}
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"FlashMLA Split-KV"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"FlashMLA Split-KV","max_bytes":3600}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -602,14 +347,11 @@ func TestMCPKBAutoDiscoveryFromEnvInEmptyCwd(t *testing.T) {
 		t.Fatalf("Serve: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 response, got %d: %s", len(lines), out.String())
 	}
 	if !strings.Contains(lines[0], "flash_mla_tip") || strings.Contains(lines[0], `"isError":true`) {
 		t.Fatalf("expected kb_search to hit flash_mla_tip via KARSI_KB_DIR: %s", lines[0])
-	}
-	if strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[1], "FlashMLA") {
-		t.Fatalf("expected context_pack to include FlashMLA KB hit via KARSI_KB_DIR: %s", lines[1])
 	}
 }
 

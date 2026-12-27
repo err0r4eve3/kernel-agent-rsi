@@ -243,7 +243,7 @@ type mcpClient struct {
 
 func (f *campaignFixture) mcp(args ...string) *mcpClient {
 	f.t.Helper()
-	cmd := f.command(append([]string{"mcp", "--root", filepath.Join(f.dir, "mem"), "--queue-dir", filepath.Join(f.dir, "q"), "--campaign-root", f.root}, args...)...)
+	cmd := f.command(append([]string{"mcp", "--root", filepath.Join(f.dir, "mem"), "--campaign-root", f.root}, args...)...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		f.t.Fatal(err)
@@ -498,8 +498,8 @@ func TestLauncherContinuesAfterADeadSession(t *testing.T) {
 	agent := f.write("agent.sh", fakeAgent)
 	ws := filepath.Join(f.dir, "ws")
 	launch := func() (search.CampaignReport, string, error) {
-		cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", ws, "--retry-delay", "1ms", "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
-		cmd.Env = append(cmd.Env, "KARSI_BIN="+f.bin, "KARSI_ROOT="+f.root)
+		cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", ws, "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
+		cmd.Env = append(cmd.Env, "KARSI_BIN="+f.bin, "KARSI_ROOT="+f.root, "KARSI_RETRY_DELAY=1ms")
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
 		b, err := cmd.Output()
@@ -570,8 +570,8 @@ func TestLauncherStopsAnAgentThatDoesNothing(t *testing.T) {
 	f := newCampaignFixture(t)
 	f.start("--max-submissions", "2")
 	agent := f.write("agent.sh", fakeAgent)
-	cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", filepath.Join(f.dir, "ws"), "--retry-delay", "1ms", "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
-	cmd.Env = append(cmd.Env, "IDLE_AGENT=1")
+	cmd := f.command("campaign", "run", "--root", f.root, "--agent", "custom", "--workspace", filepath.Join(f.dir, "ws"), "--max-idle-sessions", "2", "--", agent, "{prompt}", "{mcp_config}")
+	cmd.Env = append(cmd.Env, "IDLE_AGENT=1", "KARSI_RETRY_DELAY=1ms")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "no submission in 2 sessions") {
 		t.Fatalf("idle agent: %v\n%s", err, out)
@@ -597,7 +597,7 @@ func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
 	// The first run of the profiler fails, the second one works.
 	f.write("prof.sh", "#!/bin/sh\nd=$(dirname \"$0\"); [ -e \"$d/tried\" ] && echo hot_loop=93% && exit 0; touch \"$d/tried\"; exit 1\n")
 	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,
-		"memory_root":"none","verifier_rules_dir":"rules","ir_file_path":"ir.txt","enable_dropout":true,
+		"memory_root":"none","verifier_rules_dir":"rules","ir_file_path":"ir.txt",
 		"profile_cmd":["/bin/sh","-c","{config_dir}/prof.sh {config_dir}/later.sh"]}`)
 	next := f.start()
 	if len(next.UnsealedFiles) != 1 || filepath.Base(next.UnsealedFiles[0]) != "later.sh" {
@@ -748,8 +748,8 @@ func TestCampaignExportCLIRequiresConfirmed(t *testing.T) {
 	}
 
 	var sub search.SubmissionReply
-	if err := f.try(&sub, "submit", "--campaign", "exp-cli", "--source", fast, "--parent", "root", "--purpose", "score", "--note", "60pct faster", "--evidence-refs", "kb:zoo-triton-fused-ops,pb:b1"); err != nil {
-		t.Fatalf("submit --source/--note/--evidence-refs: %v", err)
+	if err := f.try(&sub, "submit", "--campaign", "exp-cli", "--path", fast, "--parent", "root", "--purpose", "score", "--hypothesis", "60pct faster", "--evidence-refs", "kb:zoo-triton-fused-ops,pb:b1"); err != nil {
+		t.Fatalf("submit --path/--hypothesis/--evidence-refs: %v", err)
 	}
 	if db, derr := store.Open(filepath.Join(f.root, "campaigns.db")); derr != nil {
 		t.Fatalf("open campaigns.db: %v", derr)

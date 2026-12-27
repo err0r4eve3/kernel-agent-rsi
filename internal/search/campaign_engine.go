@@ -113,8 +113,8 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	cfg.OutputDir = filepath.Join(l.Dir, "eval")
 	cfg.CacheFile = ""
 	cfg.Store, cfg.CampaignID, cfg.SealRoot = l.DB, l.ID, ""
-	if cfg.DdminMaxTests < 0 {
-		cfg.DdminMaxTests = 0
+	if cfg.DdminMaxTests <= 0 {
+		cfg.DdminMaxTests = 8
 	}
 	cfg.EnableDropout, cfg.dropoutHarmfulOnly = true, true // runs inside the re-test only
 	cfg.ForbidWholeFile = false                            // a submission is always a whole file; protected regions still apply

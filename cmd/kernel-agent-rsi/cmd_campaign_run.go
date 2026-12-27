@@ -208,7 +208,7 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 
 func (l *agentLauncher) mcpArgs() []string {
 	args := []string{"mcp", "--campaign-root", l.service.Root, "--no-finish",
-		"--root", filepath.Join(l.service.Root, "memory"), "--queue-dir", filepath.Join(l.service.Root, "mcp-queue")}
+		"--root", filepath.Join(l.service.Root, "memory")}
 	if l.workerID > 0 {
 		args = append(args, "--worker", strconv.Itoa(l.workerID))
 	}
@@ -1138,25 +1138,31 @@ func appendJSONLine(path string, v any) error {
 func cmdCampaignRun(args []string) error {
 	fs := flag.NewFlagSet("campaign run", flag.ExitOnError)
 	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
-	l := &agentLauncher{}
+	retryDelay := 30 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("KARSI_RETRY_DELAY")); raw != "" {
+		if d, derr := time.ParseDuration(raw); derr == nil && d >= 0 {
+			retryDelay = d
+		}
+	}
+	l := &agentLauncher{
+		isolateAgentGPU:     true,
+		retryDelay:          retryDelay,
+		maxThinkingTokens:   2048,
+		maxOutputTokens:     16384,
+		cacheWriteReadRatio: defaultCacheWriteReadRatio,
+		earlyWinRooflinePct: 88.0,
+	}
 	fs.StringVar(&l.campaign, "campaign", "", "campaign ID (default: the only active one)")
 	fs.StringVar(&l.agent, "agent", "", "codex, claude, or custom (the command follows --, with {prompt}, {mcp_config} and {workspace})")
 	fs.StringVar(&l.model, "model", "", "model of codex or claude (default: the agent's own setting)")
 	fs.StringVar(&l.fastModel, "fast-model", "", "optional cheaper execution/repair model for state-driven Model Switch")
 	fs.StringVar(&l.proxyUpstream, "proxy-upstream", "", "optional HTTP(S) LLM upstream URL for in-flight loopback Model Switch proxy")
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
-	fs.StringVar(&l.harnessDir, "harness-dir", "", "live harness surface directory (default: <root>/rsi/live_harness)")
 	fs.BoolVar(&l.allowShell, "allow-shell", false, "keep Bash/Glob/Grep tools enabled in claude sessions (default false for slim context)")
-	fs.BoolVar(&l.isolateAgentGPU, "isolate-agent-gpu", true, "mask *_VISIBLE_DEVICES=-1 in the agent process while forwarding real GPU visibility to the MCP evaluation server")
 	fs.DurationVar(&l.sessionLimit, "session-timeout", 2*time.Hour, "longest single agent session")
-	fs.DurationVar(&l.retryDelay, "retry-delay", 30*time.Second, "pause after a session without a submission; grows with each one")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")
 	fs.IntVar(&l.maxIdle, "max-idle-sessions", 3, "stop after this many sessions in a row without a submission")
-	fs.IntVar(&l.maxThinkingTokens, "max-thinking-tokens", 2048, "MAX_THINKING_TOKENS injected for claude sessions when unset (0 disables)")
-	fs.IntVar(&l.maxOutputTokens, "max-output-tokens", 16384, "CLAUDE_CODE_MAX_OUTPUT_TOKENS injected for claude sessions when unset (0 disables)")
-	fs.Float64Var(&l.cacheWriteReadRatio, "cache-write-read-ratio", defaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
 	fs.IntVar(&l.workers, "workers", 1, "parallel shape-bucket specialist workspaces sharing the campaign ledger (1..4)")
-	fs.Float64Var(&l.earlyWinRooflinePct, "early-win-roofline-pct", 88.0, "stop parallel workers once an accepted score reaches this physical roofline % with zero regressed cases (0 disables)")
 	_ = fs.Parse(args)
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "session-timeout" {

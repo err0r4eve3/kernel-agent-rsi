@@ -24,8 +24,7 @@ make -C examples/cuda_adapter            # builds build/reference_runner
   --control examples/cuda_adapter/parent_kernel.cu \
   --candidate examples/cuda_adapter/candidate_vec4.cu \
   --cases 1,2,3 \
-  --adapter-spec examples/cuda_adapter/adapter-spec.json \
-  --monitor nvidia-smi
+  --adapter-spec examples/cuda_adapter/adapter-spec.json
 ```
 
-`--monitor nvidia-smi` gates on foreign compute processes (`--query-compute-apps`), not on utilization percent.
+Configure `"monitor": "nvidia-smi"` in `--config optimize-config.json` to gate on foreign compute processes (`--query-compute-apps`), not on utilization percent.

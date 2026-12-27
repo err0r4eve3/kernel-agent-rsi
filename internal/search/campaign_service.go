@@ -147,7 +147,7 @@ func (s *CampaignService) load(ctx context.Context, db *store.DB, id string) (*o
 		return nil, err
 	}
 	s.attach(l)
-	o := &openCampaign{Ledger: l, contract: contract}
+	o := &openCampaign{Ledger: l, contract: contract, spec: CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}}
 	if err := json.Unmarshal([]byte(contract.ConfigJSON), &o.spec); err != nil {
 		return nil, fmt.Errorf("campaign %q has unreadable settings: %w", id, err)
 	}

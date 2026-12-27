@@ -17,7 +17,6 @@
       "internal/runner",
       "internal/profiler",
       "internal/funnel",
-      "internal/brief",
       "internal/tools",
       "internal/evo",
       "internal/campaign",

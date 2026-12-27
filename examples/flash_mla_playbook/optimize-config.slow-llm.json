@@ -74,12 +74,8 @@
     }
   ],
   "strategy": "map-elites",
-  "budget": 12,
-  "max_repair_attempts": 2,
   "disable_early_stop": true,
   "devices": [0],
-  "rsi_dream_interval": 8,
-  "enable_auto_router": true,
   "timing_mode": "cold",
   "monitor": "mx-smi",
   "available_families": [

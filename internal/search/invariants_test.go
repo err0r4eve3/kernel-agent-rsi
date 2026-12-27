@@ -1,6 +1,7 @@
 package search
 
 import (
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -252,7 +253,7 @@ func TestZeroDeadUnexportedFuncsInSearch(t *testing.T) {
 
 func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "cfg.json")
-	raw := `{"flush_bytes": 0, "adaptive_t2": false, "ddmin_max_tests": 0, "short_budget": true}`
+	raw := `{"flush_bytes": 0, "adaptive_t2": false, "guardrail_pct": 0}`
 	if err := os.WriteFile(tmp, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,61 @@ func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOptimizeConfigFile: %v", err)
 	}
-	if cfg.FlushBytes != 0 || cfg.AdaptiveT2 || cfg.DdminMaxTests != 0 || cfg.Strategy != StrategySingleTree || !keys["flush_bytes"] {
+	if cfg.FlushBytes != 0 || cfg.AdaptiveT2 || cfg.GuardrailPct != 0 || !keys["flush_bytes"] {
 		t.Fatalf("zero/false JSON values were clobbered: %+v keys=%v", cfg, keys)
+	}
+}
+
+func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "optimize_config.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	internalOnly := map[string]bool{
+		"StateFile": true, "OutputDir": true, "CacheFile": true, "SealRoot": true,
+		"EnableDropout": true, "ForbidWholeFile": true, "SkipChampionConfirm": true,
+		"BeamWidth": true, "NumIslands": true, "MigrationInterval": true,
+		"WallBudgetSec": true, "MaxRepairAttempts": true, "RSIDreamInterval": true,
+		"EnableAutoRouter": true, "ShortBudget": true, "DdminMaxTests": true,
+	}
+	publicCount := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != "OptimizeConfig" {
+			return true
+		}
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			return false
+		}
+		for _, fl := range st.Fields.List {
+			if fl.Tag == nil {
+				continue
+			}
+			tag := fl.Tag.Value
+			isHidden := strings.Contains(tag, `json:"-"`)
+			for _, id := range fl.Names {
+				if internalOnly[id.Name] && !isHidden {
+					t.Errorf("OptimizeConfig.%s must be json:\"-\"", id.Name)
+				}
+				if id.IsExported() && !isHidden {
+					publicCount++
+				}
+			}
+		}
+		return false
+	})
+	if publicCount > 36 {
+		t.Fatalf("OptimizeConfig exposes %d public JSON fields (limit 36)", publicCount)
+	}
+	// Hidden defaults must survive JSON roundtrip when pre-seeded with DefaultCampaignOptimizeConfig().
+	roundtrip := CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}
+	raw := []byte(`{"optimize":{"cases":[1,2]}}`)
+	if err := json.Unmarshal(raw, &roundtrip); err != nil {
+		t.Fatal(err)
+	}
+	if !roundtrip.Optimize.ReuseResults || roundtrip.Optimize.T1PruneMaxRegressionPct != -2.0 || roundtrip.Optimize.T1PruneAuditRate != 0.10 || roundtrip.Optimize.DdminMaxTests != 8 {
+		t.Fatalf("hidden defaults clobbered after JSON unmarshal: %+v", roundtrip.Optimize)
 	}
 }

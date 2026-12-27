@@ -89,8 +89,8 @@ func TestUnifiedTopBoardGCReviewHarnessAndExplain(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &suite); err != nil || suite.Rollup.TotalCampaigns < 1 {
 		t.Fatalf("unexpected JSON suite: %+v err=%v", suite, err)
 	}
-	if err := dispatch([]string{"board", "--db", dbPath, "--table", "--no-color"}); err != nil {
-		t.Fatalf("dispatch board: %v", err)
+	if err := dispatch([]string{"top", "--db", dbPath, "--table", "--no-color"}); err != nil {
+		t.Fatalf("dispatch top: %v", err)
 	}
 
 	// 2. GC closed campaign scratch while preserving recording.jsonl and active campaigns

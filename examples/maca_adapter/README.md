@@ -30,10 +30,10 @@ Set `"language": "maca"` and `"target_warp_size": 64` in your policy JSON to fla
   --control parent.cu \
   --candidate cand.cu \
   --cases 1,2,3 \
-  --adapter-spec examples/maca_adapter/adapter-spec.json \
-  --monitor mx-smi \
-  --timing-mode cold
+  --adapter-spec examples/maca_adapter/adapter-spec.json
 ```
+
+Pass `--config optimize-config.json` with `"monitor": "mx-smi"` and `"timing_mode": "cold"` for host-isolated cold benchmarking.
 
 ## 5. Capture or Parse `mcprofiler` Reports
 

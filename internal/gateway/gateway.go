@@ -156,8 +156,8 @@ type Gateway struct {
 	server   *http.Server
 	client   *http.Client
 
-	disableThinking atomic.Bool
-	mu              sync.Mutex
+	recoverNextThinkingTurn atomic.Bool
+	mu                      sync.Mutex
 }
 
 // Start validates rules and starts the loopback gateway listener.
@@ -413,7 +413,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	ev.DurationMs = time.Since(reqStart).Milliseconds()
 	if thinkObs != nil {
 		if tripped, why := thinkObs.shouldTrip(); tripped {
-			g.tripDisableThinking()
+			g.recoverNextThinkingTurn.Store(true)
 			if ev.Reason == "" {
 				ev.Reason = why
 			} else {

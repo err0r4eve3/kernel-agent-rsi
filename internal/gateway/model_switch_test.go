@@ -296,7 +296,6 @@ func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T
 			}},
 		},
 	}, okSSE)
-	_ = gw1.Close()
 	if th, _ := got1["thinking"].(map[string]any); th["type"] != "disabled" {
 		t.Fatalf("case1: expected thinking=disabled on stripped resume retry, got %+v", got1["thinking"])
 	}
@@ -304,15 +303,27 @@ func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T
 	if len(asst["content"].([]any)) == 0 {
 		t.Fatalf("case1: expected empty assistant content repaired, got %+v", asst)
 	}
-	// Sticky flag must survive subsequent CampaignService phase updates.
+	// Sticky flag must NOT be persisted into route_state.json; subsequent turns keep reasoning enabled.
 	if err := WriteRouteStateFile(sf1, RouteState{Campaign: "c-breaker", Phase: "routine_repair"}); err != nil {
 		t.Fatal(err)
 	}
-	if rs, ok := ReadRouteState(sf1); !ok || !rs.DisableThinking {
-		t.Fatalf("case1: expected DisableThinking to remain sticky after WriteRouteStateFile, got %+v (ok=%v)", rs, ok)
+	if rs, ok := ReadRouteState(sf1); !ok || rs.DisableThinking {
+		t.Fatalf("case1: expected DisableThinking to remain false (non-sticky), got %+v (ok=%v)", rs, ok)
+	}
+	got1Follow := post(gw1, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{
+			map[string]any{"role": "user", "content": "continue normally"},
+		},
+	}, okSSE)
+	_ = gw1.Close()
+	if th, _ := got1Follow["thinking"].(map[string]any); th["type"] != "enabled" {
+		t.Fatalf("case1b: expected thinking=enabled restored on follow-up turn, got %+v", got1Follow["thinking"])
 	}
 
-	// 2. SSE stop_reason=max_tokens without tool_use trips breaker for next turn AND across a new Gateway session via route_state.json.
+	// 2. SSE stop_reason=max_tokens without tool_use disables thinking for ONE immediate recovery turn,
+	// then restores reasoning on the very next turn (and does not poison new Gateway sessions).
 	dir2 := t.TempDir()
 	sf2 := RouteStatePath(dir2)
 	audit2 := filepath.Join(dir2, "audit.jsonl")
@@ -323,35 +334,45 @@ func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T
 		"model":    "glm-5.3",
 		"messages": []any{map[string]any{"role": "user", "content": "start"}},
 	}, truncSSE)
-	// Next turn on same gateway must force disabled.
+	// Immediate recovery turn on same gateway disables thinking once.
 	got2Next := post(gw2a, map[string]any{
 		"model":    "glm-5.3",
 		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
 		"messages": []any{map[string]any{"role": "user", "content": "next"}},
 	}, okSSE)
-	_ = gw2a.Close()
 	if th, _ := got2Next["thinking"].(map[string]any); th["type"] != "disabled" {
-		t.Fatalf("case2a: expected thinking=disabled on next turn, got %+v", got2Next["thinking"])
+		t.Fatalf("case2a: expected thinking=disabled on single recovery turn, got %+v", got2Next["thinking"])
 	}
-	// New gateway instance sharing route_state.json must start disabled.
+	// Follow-up turn on same gateway automatically restores reasoning.
+	got2Restored := post(gw2a, map[string]any{
+		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
+		"messages": []any{map[string]any{"role": "user", "content": "after recovery"}},
+	}, okSSE)
+	_ = gw2a.Close()
+	if th, _ := got2Restored["thinking"].(map[string]any); th["type"] != "enabled" {
+		t.Fatalf("case2b: expected thinking=enabled restored after recovery turn, got %+v", got2Restored["thinking"])
+	}
+	// New gateway instance sharing route_state.json must start with reasoning enabled.
 	gw2b := newGW(sf2, audit2)
 	got2Reload := post(gw2b, map[string]any{
 		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
 		"messages": []any{map[string]any{"role": "user", "content": "session 2"}},
 	}, okSSE)
 	_ = gw2b.Close()
-	if th, _ := got2Reload["thinking"].(map[string]any); th["type"] != "disabled" {
-		t.Fatalf("case2b: expected thinking=disabled persisted across new session, got %+v", got2Reload["thinking"])
+	if th, _ := got2Reload["thinking"].(map[string]any); th["type"] != "enabled" {
+		t.Fatalf("case2c: expected thinking=enabled in new session, got %+v", got2Reload["thinking"])
 	}
 	evs2, err := ReadAuditLog(audit2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs2) == 0 || !strings.Contains(evs2[0].Reason, "thinking_breaker=tripped") {
-		t.Fatalf("case2: expected audit event reason to record thinking_breaker=tripped, got %+v", evs2)
+	if len(evs2) == 0 || !strings.Contains(evs2[0].Reason, "thinking_recovery=next_turn_only") {
+		t.Fatalf("case2: expected audit event reason to record thinking_recovery=next_turn_only, got %+v", evs2)
 	}
 
-	// 3. SSE severe budget overrun (>28KB thinking even when tool_use eventually arrives) trips breaker for follow-up turns.
+	// 3. Large reasoning response (>28KB) that DOES emit tool_use is healthy synthesis and MUST NOT disable thinking.
 	dir3 := t.TempDir()
 	sf3 := RouteStatePath(dir3)
 	gw3 := newGW(sf3, filepath.Join(dir3, "audit.jsonl"))
@@ -368,11 +389,11 @@ func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T
 		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
 	}, okSSE)
 	_ = gw3.Close()
-	if th, _ := got3Next["thinking"].(map[string]any); th["type"] != "disabled" {
-		t.Fatalf("case3: expected thinking=disabled after >28KB budget overrun, got %+v", got3Next["thinking"])
+	if th, _ := got3Next["thinking"].(map[string]any); th["type"] != "enabled" {
+		t.Fatalf("case3: expected thinking=enabled after healthy tool_use response with >28KB reasoning, got %+v", got3Next["thinking"])
 	}
 
-	// 4. Default (no explicit thinking field on client request) severe reasoning overrun (>=12000 reasoning tokens) also trips breaker.
+	// 4. Default (no explicit thinking field) large reasoning (14k tokens) that emits tool_use MUST NOT disable thinking.
 	dir4 := t.TempDir()
 	sf4 := RouteStatePath(dir4)
 	gw4 := newGW(sf4, filepath.Join(dir4, "audit.jsonl"))
@@ -383,10 +404,11 @@ func TestGatewayThinkingBreakerStrippedResumeSSEAndStickyRouteState(t *testing.T
 	}, defaultOverrunSSE)
 	got4Next := post(gw4, map[string]any{
 		"model":    "glm-5.3",
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1536},
 		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
 	}, okSSE)
 	_ = gw4.Close()
-	if th, _ := got4Next["thinking"].(map[string]any); th["type"] != "disabled" {
-		t.Fatalf("case4: expected thinking=disabled after default 14k reasoning overrun, got %+v", got4Next["thinking"])
+	if th, _ := got4Next["thinking"].(map[string]any); th["type"] != "enabled" {
+		t.Fatalf("case4: expected thinking=enabled after healthy tool_use with 14k reasoning tokens, got %+v", got4Next["thinking"])
 	}
 }

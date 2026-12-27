@@ -61,11 +61,6 @@ func WriteRouteStateFile(path string, st RouteState) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
-	if !st.DisableThinking {
-		if prev, ok := ReadRouteState(path); ok && prev.DisableThinking {
-			st.DisableThinking = true
-		}
-	}
 	if st.Schema == "" {
 		st.Schema = "karsi-route-state/v1"
 	}
@@ -119,37 +114,11 @@ func (g *Gateway) resolveSwitchedModel(origModel string) string {
 	return origModel
 }
 
-func (g *Gateway) tripDisableThinking() {
-	g.disableThinking.Store(true)
-	rp := strings.TrimSpace(g.cfg.ModelSwitch.RouteStatePath)
-	if rp == "" {
-		return
-	}
-	st, ok := ReadRouteState(rp)
-	if !ok || st.Phase == "" {
-		st = RouteState{
-			Campaign: g.cfg.CampaignID,
-			Phase:    "explore",
-		}
-	}
-	if st.DisableThinking {
-		return
-	}
-	st.DisableThinking = true
-	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = WriteRouteStateFile(rp, st)
-}
-
 func (g *Gateway) shouldDisableThinking(doc map[string]any) bool {
-	if g.disableThinking.Load() {
-		return true
-	}
-	if st, ok := ReadRouteState(g.cfg.ModelSwitch.RouteStatePath); ok && st.DisableThinking {
-		g.disableThinking.Store(true)
+	if g.recoverNextThinkingTurn.CompareAndSwap(true, false) {
 		return true
 	}
 	if trailingAssistantTruncatedInPureThinking(doc) {
-		g.tripDisableThinking()
 		return true
 	}
 	return false
@@ -199,11 +168,12 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (body io.Reader, contentLen 
 			changed = true
 		}
 	}
-	// Runaway thinking truncation & overrun breaker (Anthropic /v1/messages):
-	// once triggered (either from a truncated pure-thinking turn, Claude Code's stripped
-	// "Output token limit hit" retry, or a prior response ignoring thinking.budget_tokens),
-	// force thinking={"type":"disabled"} and scrub prior thinking blocks so the model
-	// immediately emits edits/tool calls instead of burning max_tokens in reasoning.
+	// Single-turn pure-thinking truncation recovery (Anthropic /v1/messages):
+	// when the immediately preceding turn hit max_tokens without emitting tool_use
+	// (or Claude Code sent its stripped "Output token limit hit" continuation prompt),
+	// force thinking={"type":"disabled"} for THIS recovery request only and scrub prior
+	// thinking blocks so the model flushes the tool call immediately; subsequent turns
+	// keep reasoning enabled.
 	if disableThinking {
 		doc["thinking"] = map[string]any{"type": "disabled"}
 		sanitizeCrossModelHistory(doc)
@@ -456,16 +426,7 @@ func (o *messagesThinkingObserver) shouldTrip() (bool, string) {
 		o.buf = o.buf[:0]
 	}
 	if o.stopReason == "max_tokens" && !o.sawToolUse {
-		return true, "thinking_breaker=tripped (max_tokens without tool_use)"
-	}
-	if o.reqBudget > 0 {
-		reasLim := max(8192, o.reqBudget*4)
-		charLim := max(28000, o.reqBudget*16)
-		if o.reasoningTokens >= reasLim || o.thinkingChars >= charLim {
-			return true, fmt.Sprintf("thinking_breaker=tripped (budget=%d overrun reas=%d chars=%d)", o.reqBudget, o.reasoningTokens, o.thinkingChars)
-		}
-	} else if o.reasoningTokens >= 12000 || o.thinkingChars >= 40000 {
-		return true, fmt.Sprintf("thinking_breaker=tripped (default overrun reas=%d chars=%d)", o.reasoningTokens, o.thinkingChars)
+		return true, "thinking_recovery=next_turn_only (max_tokens without tool_use)"
 	}
 	return false, ""
 }

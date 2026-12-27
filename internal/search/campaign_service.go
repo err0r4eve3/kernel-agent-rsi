@@ -1439,7 +1439,34 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 				2,
 			)
 		}
-		out.hints = buildSubmissionHints(o, s, budget, out.RelatedEpisodes)
+		var allSubs []store.Submission
+		if o.DB != nil {
+			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
+		}
+		hasVendorProf := o.hasPassingVendorProfiler(ctx)
+		out.hints = buildSubmissionHintsWithContext(o, s, budget, out.RelatedEpisodes, allSubs, hasVendorProf)
+		if len(allSubs) > 0 {
+			maxRepairs := activeHintPolicyForRoot(filepath.Dir(o.Dir)).MaxFailedRepairs
+			if maxRepairs <= 0 {
+				maxRepairs = 3
+			}
+			rubs := rsi.DiagnoseCampaignSubmissionsWithPolicy(
+				allSubs,
+				adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
+				maxRepairs,
+			)
+			srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
+			parent := s.ParentID
+			if parent == "" {
+				parent = "root"
+			}
+			if out.NextState != nil && out.NextState.ParentID != "" {
+				parent = out.NextState.ParentID
+			}
+			if rHints := throttleSubmitRubricHints(o.Dir, srcPath, parent, rubs); len(rHints) > 0 {
+				out.hints = tools.ClampHints(append(rHints, out.hints...))
+			}
+		}
 		if out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
 			synthHint := fmt.Sprintf(
 				"Submission %s beat current best on case(s) %v (+%.1f%% zero-remeasurement synthesis headroom across ledger specialists). Harvest complementary gains on demand: campaign_sweep(mode=\"synthesize\", promote=true)",
@@ -1447,6 +1474,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			)
 			out.hints = tools.ClampHints(append([]string{synthHint}, out.hints...))
 		}
+		dedupSubmissionWireProfile(&out, false)
 	}
 	if s.Terminal() {
 		verdict := resultVerdict(s)
@@ -2227,10 +2255,12 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 	forceRefresh := explicit && (len(reqCases) > 0 || strings.TrimSpace(backendOverride) != "")
 	if !forceRefresh {
 		if existing := submissionProfileWithDir(o.Dir, sub); existing != "" && !strings.HasPrefix(existing, "not available:") {
-			out.HotspotProfile = existing
 			if out.NextState != nil {
 				out.NextState.HotspotProfile = clipMiddle(existing, 1200)
 				out.NextState.ProfileTier = extractProfileTierBadge(existing)
+			}
+			if explicit || out.NextState == nil {
+				out.HotspotProfile = existing
 			}
 			return
 		}
@@ -2293,9 +2323,59 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 	}
 	writeCachedSourceProfile(o.Dir, sub.SourceSHA256, formatted)
 	out.HotspotProfile = clipMiddle(formatted, 1500)
-	if out.NextState != nil {
+	if out.NextState != nil && (explicit || out.HotspotProfile == "") {
 		out.NextState.HotspotProfile = clipMiddle(formatted, 1200)
 		out.NextState.ProfileTier = extractProfileTierBadge(formatted)
+	} else if out.NextState != nil && out.NextState.ProfileTier == "" {
+		out.NextState.ProfileTier = extractProfileTierBadge(formatted)
+	}
+}
+
+func (o *openCampaign) hasPassingVendorProfiler(ctx context.Context) bool {
+	if o == nil || o.DB == nil {
+		return false
+	}
+	evs, err := o.DB.ListProbeEvents(ctx, "", 64)
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.CampaignID != "" && ev.CampaignID != o.ID {
+			continue
+		}
+		if strings.HasPrefix(ev.ProbeID, "prof-") && strings.EqualFold(ev.Status, "pass") {
+			return true
+		}
+	}
+	return false
+}
+
+// dedupSubmissionWireProfile removes duplicate HotspotProfile copies from wire-only SubmissionReply
+// when SubmissionView.Result already carries the canonical "profile" field (preserving the
+// ScoreOutcome.Profile contract while eliminating 2x-3x redundant bytes). Explicit profile=true
+// and stagnation captures still keep their top-level HotspotProfile field.
+func dedupSubmissionWireProfile(out *SubmissionReply, keepExplicitHotspot bool) {
+	if out == nil || len(out.Result) == 0 {
+		return
+	}
+	var doc struct {
+		Profile string `json:"profile"`
+	}
+	if json.Unmarshal(out.Result, &doc) != nil || strings.TrimSpace(doc.Profile) == "" || strings.HasPrefix(doc.Profile, "not available:") {
+		return
+	}
+	if !keepExplicitHotspot {
+		out.HotspotProfile = ""
+		if out.NextState != nil && out.NextState.HotspotProfile != "" {
+			if out.NextState.ProfileTier == "" {
+				out.NextState.ProfileTier = extractProfileTierBadge(out.NextState.HotspotProfile)
+			}
+			// Only drop NextState.HotspotProfile when it mirrors the same submission's result.profile.
+			resClip := clipMiddle(doc.Profile, 1200)
+			if out.NextState.HotspotProfile == resClip || strings.HasPrefix(doc.Profile, out.NextState.HotspotProfile) || strings.HasPrefix(out.NextState.HotspotProfile, resClip[:min(len(resClip), 120)]) {
+				out.NextState.HotspotProfile = ""
+			}
+		}
 	}
 }
 
@@ -2305,6 +2385,7 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 	}
 	pendOK, pendCases, pendBackend := consumePendingProfileRequest(o.Dir, sub.ID)
 	s.captureHotspotIfNeeded(ctx, o, sub, pendOK, pendCases, pendBackend, out)
+	dedupSubmissionWireProfile(out, pendOK || out.HotspotProfile != "")
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
 	pol := s.activeHintPolicy()

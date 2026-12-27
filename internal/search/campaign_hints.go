@@ -251,8 +251,8 @@ func formatRubricHint(v CampaignNextView, r rsi.BehavioralRubric) string {
 	}
 }
 
-// buildSubmissionHints produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
-func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode) []string {
+// buildSubmissionHintsWithContext produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
+func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
 	if !s.Terminal() {
 		return nil
 	}
@@ -262,6 +262,7 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 	if parent == "" {
 		parent = "root"
 	}
+	trailingBarren := computeTrailingBarren(allSubs)
 	var hints []string
 	if s.Purpose == campaign.PurposeQuick && verdict == "PASS_FASTER" {
 		hints = append(hints, fmt.Sprintf(
@@ -300,17 +301,32 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 	isScheduleFam := strings.Contains(famLow, "pipeline") || strings.Contains(famLow, "prefetch") ||
 		strings.Contains(famLow, "interleave") || strings.Contains(famLow, "remat") ||
 		strings.Contains(famLow, "unroll") || strings.Contains(famLow, "recolor")
-	if isScheduleFam && (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN") && len(hints) < 3 {
-		hints = append(hints, fmt.Sprintf(
-			"Schedule/register edit %s (%s) yielded %s. Before abandoning this direction, check for compiler ir_noop or post-RA WAR/WAW register reuse blocking: diag_ir(path=<candidate_ir>, control_path=<parent_ir>, intended_family=%q)",
-			s.ID, s.Family, verdict, s.Family,
-		))
-	} else if (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION") &&
-		submissionProfileWithDir(o.Dir, s) == "" && len(hints) < 3 {
-		hints = append(hints, fmt.Sprintf(
-			"Submission %s was slower (%s) without a candidate hotspot profile. To pinpoint which sub-kernel %% share or lowered-IR stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%q, parent=%q, purpose=\"quick\", profile=true)",
-			s.ID, verdict, srcPath, parent,
-		))
+	isSlower := verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN"
+	if isSlower && len(hints) < 3 {
+		parentSHA := lookupParentSHA(o, parent, allSubs)
+		candIR, parentIR := findCompiledIRPair(o.Dir, s.SourceSHA256, parentSHA)
+		if candIR != "" && parentIR != "" && (isScheduleFam || trailingBarren >= 2) {
+			hints = append(hints, fmt.Sprintf(
+				"Submission %s yielded %s. Before abandoning this direction, inspect lowered IR differences for compiler ir_noop or register reuse stalls: diag_ir(path=%q, control_path=%q, intended_family=%q)",
+				s.ID, verdict, candIR, parentIR, s.Family,
+			))
+		} else if isScheduleFam && (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN") {
+			hints = append(hints, fmt.Sprintf(
+				"Schedule/register edit %s (%s) yielded %s. Before abandoning this direction, check for compiler ir_noop or post-RA WAR/WAW register reuse blocking: diag_ir(path=<candidate_ir>, control_path=<parent_ir>, intended_family=%q)",
+				s.ID, s.Family, verdict, s.Family,
+			))
+		} else if verdict != "NO_GAIN" {
+			prof := submissionProfileWithDir(o.Dir, s)
+			if prof == "" || (extractProfileTierBadge(prof) == "compiler_static" && hasVendorProfiler) {
+				hints = append(hints, fmt.Sprintf(
+					"Submission %s was slower (%s) without a timeline/PMU hotspot profile. To pinpoint which sub-kernel %% share or stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%q, parent=%q, purpose=\"quick\", profile=true)",
+					s.ID, verdict, srcPath, parent,
+				))
+			}
+		}
+	}
+	if trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+		hints = append(hints, "Stagnating without phase cycle telemetry: include examples/profilers/karsi_stage_trace.h (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) to emit phase_cycles.json/stage_trace.json, or run a zero-correctness ceiling ablation with purpose=\"ablate\".")
 	}
 	if len(related) > 0 {
 		top := related[0]
@@ -324,6 +340,142 @@ func buildSubmissionHints(o *openCampaign, s store.Submission, budget CampaignBu
 		))
 	}
 	return tools.ClampHints(hints)
+}
+
+func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.BehavioralRubric) []string {
+	if len(rubrics) == 0 {
+		return nil
+	}
+	wmPath := filepath.Join(dir, "hint_watermarks.json")
+	wm := make(map[string]watermarkEntry)
+	if b, err := os.ReadFile(wmPath); err == nil {
+		_ = json.Unmarshal(b, &wm)
+	}
+	dirty := false
+	var hints []string
+	for _, r := range rubrics {
+		if r.ID != "ablate-stage-ceiling-before-rewrite" && r.ID != "pivot-after-three-failed-repairs" {
+			continue
+		}
+		key := "submit:" + r.ID
+		n := len(r.EvidenceIDs)
+		cur := wm[key]
+		emit := false
+		if cur.Step == 0 || n < cur.LastCount {
+			emit = true
+			wm[key] = watermarkEntry{LastCount: n, Step: 1}
+		} else if n >= cur.LastCount+max(2, 1<<min(cur.Step, 4)) {
+			emit = true
+			wm[key] = watermarkEntry{LastCount: n, Step: cur.Step + 1}
+		}
+		if !emit {
+			continue
+		}
+		dirty = true
+		ev := strings.Join(r.EvidenceIDs, ", ")
+		switch r.ID {
+		case "ablate-stage-ceiling-before-rewrite":
+			hints = append(hints, fmt.Sprintf(
+				"Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting or adding a stage/pass, measure its true latency ceiling by bypassing/stubbing one stage (correctness check is skipped): campaign_submit(path=%q, parent=%q, edits=[...], purpose=\"ablate\", wait_seconds=90)",
+				ev, srcPath, parent,
+			))
+		case "pivot-after-three-failed-repairs":
+			hints = append(hints, fmt.Sprintf(
+				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%q, parent=%q)",
+				ev, srcPath, parent,
+			))
+		}
+	}
+	if dirty {
+		if b, err := json.Marshal(wm); err == nil {
+			if werr := proc.WriteFileAtomic(wmPath, b, 0o644); werr != nil {
+				fmt.Fprintf(os.Stderr, "warning: write hint watermarks %s: %v\n", wmPath, werr)
+			}
+		}
+	}
+	return hints
+}
+
+func lookupParentSHA(o *openCampaign, parentID string, allSubs []store.Submission) string {
+	if parentID == "" || parentID == "root" {
+		return o.contract.BaselineSHA256
+	}
+	for _, sub := range allSubs {
+		if sub.ID == parentID && sub.SourceSHA256 != "" {
+			return sub.SourceSHA256
+		}
+	}
+	return o.contract.BaselineSHA256
+}
+
+func findFirstIRFile(cacheDir string) string {
+	if cacheDir == "" {
+		return ""
+	}
+	ents, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return ""
+	}
+	for _, ext := range []string{".ttgir", ".amdgcn", ".ptx", ".sass"} {
+		for _, e := range ents {
+			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ext) {
+				return filepath.Join(cacheDir, e.Name())
+			}
+		}
+	}
+	return ""
+}
+
+func findCompiledIRPair(campaignDir, candSHA, parentSHA string) (candIR, parentIR string) {
+	if campaignDir == "" || candSHA == "" || parentSHA == "" || candSHA == parentSHA {
+		return "", ""
+	}
+	shared := filepath.Join(campaignDir, "eval", "shared-caches")
+	pick := func(sha string) string {
+		short := sha
+		if len(short) > 16 {
+			short = short[:16]
+		}
+		if p := findFirstIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
+			return p
+		}
+		if len(sha) > 16 {
+			return findFirstIRFile(filepath.Join(shared, "cache-"+sha))
+		}
+		return ""
+	}
+	c := pick(candSHA)
+	p := pick(parentSHA)
+	if c == "" || p == "" {
+		return "", ""
+	}
+	return c, p
+}
+
+func isCompiledKernelExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".cu", ".hip", ".maca", ".cpp", ".cc", ".c":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasStageTraceArtifact(campaignDir, candSHA string) bool {
+	if campaignDir == "" || candSHA == "" {
+		return false
+	}
+	short := candSHA
+	if len(short) > 16 {
+		short = short[:16]
+	}
+	cacheDir := filepath.Join(campaignDir, "eval", "shared-caches", "cache-"+short)
+	for _, name := range []string{"stage_trace.json", "phase_cycles.json"} {
+		if _, err := os.Stat(filepath.Join(cacheDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {

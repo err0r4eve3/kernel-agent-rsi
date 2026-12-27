@@ -83,14 +83,14 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	t.Setenv("MAX_THINKING_TOKENS", "")
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "")
 	l.maxThinkingTokens = 2048
-	l.maxOutputTokens = 16384
+	l.maxOutputTokens = 32768
 	env := strings.Join(l.sessionEnv(), "\n")
-	if !strings.Contains(env, "MAX_THINKING_TOKENS=2048") || !strings.Contains(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384") {
+	if !strings.Contains(env, "MAX_THINKING_TOKENS=2048") || !strings.Contains(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768") {
 		t.Fatalf("expected default claude token caps in sessionEnv, got %q", env)
 	}
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096")
 	env2 := strings.Join(l.sessionEnv(), "\n")
-	if strings.Contains(env2, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384") {
+	if strings.Contains(env2, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768") {
 		t.Fatalf("expected caller CLAUDE_CODE_MAX_OUTPUT_TOKENS override to be respected, got %q", env2)
 	}
 
@@ -522,5 +522,84 @@ func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
 	gotFin := normalizeCampaignWaitArgs("finish", []string{"--campaign", "c1", "--wait", "45"})
 	if strings.Join(gotFin, " ") != "--campaign c1 --wait-seconds 45" {
 		t.Fatalf("finish --wait 45 rewrite mismatch: %v", gotFin)
+	}
+}
+
+func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	campRoot := filepath.Join(ws, ".karsi")
+	_ = os.MkdirAll(campRoot, 0o755)
+	inFile := filepath.Join(ws, "kernel.py")
+	outFile := filepath.Join(outside, "fi_harness.py")
+	karsiFile := filepath.Join(campRoot, "eval.json")
+	_ = os.WriteFile(inFile, []byte("# ok\n"), 0o644)
+	_ = os.WriteFile(outFile, []byte("# secret harness\n"), 0o644)
+	_ = os.WriteFile(karsiFile, []byte("{}\n"), 0o644)
+	symlinkEscape := filepath.Join(ws, "link_harness.py")
+	_ = os.Symlink(outFile, symlinkEscape)
+
+	check := func(tool, field, val string) (map[string]any, bool) {
+		raw, _ := json.Marshal(map[string]any{
+			"hook_event_name": "PreToolUse",
+			"tool_name":       tool,
+			"cwd":             ws,
+			"tool_input":      map[string]any{field: val},
+		})
+		return evaluateCampaignHookInput(raw, ws, campRoot)
+	}
+	if dec, handled := check("Read", "file_path", inFile); !handled || dec != nil {
+		t.Fatalf("expected workspace kernel.py allowed, got handled=%v dec=%+v", handled, dec)
+	}
+	if _, handled := evaluateCampaignHookInput([]byte(`{"hook_event_name":"PreToolUse","tool_name":"Read","cwd":"`+ws+`","tool_input":{"file_path":"kernel.py"}}`), ws, campRoot); !handled {
+		t.Fatalf("expected relative kernel.py handled")
+	}
+	if dec, handled := check("Read", "file_path", "kernel.py"); !handled || dec != nil {
+		t.Fatalf("expected relative kernel.py allowed, got handled=%v dec=%+v", handled, dec)
+	}
+	for name, tc := range map[string]struct{ tool, field, val string }{
+		"outside_abs":    {"Read", "file_path", outFile},
+		"outside_rel":    {"Read", "file_path", "../escape.py"},
+		"karsi_internal": {"Read", "file_path", karsiFile},
+		"symlink_escape": {"Read", "file_path", symlinkEscape},
+		"grep_outside":   {"Grep", "path", outside},
+	} {
+		dec, handled := check(tc.tool, tc.field, tc.val)
+		hso, _ := dec["hookSpecificOutput"].(map[string]any)
+		if !handled || hso["permissionDecision"] != "deny" {
+			t.Fatalf("%s: expected PreToolUse deny, got handled=%v dec=%+v", name, handled, dec)
+		}
+	}
+	if _, handled := evaluateCampaignHookInput([]byte(`{"hook_event_name":"Stop"}`), ws, campRoot); handled {
+		t.Fatalf("expected Stop hook event to fall through to stop-hook logic")
+	}
+}
+
+func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
+	root := t.TempDir()
+	campDir := filepath.Join(root, "camp-cl")
+	sessDir := filepath.Join(campDir, "sessions")
+	_ = os.MkdirAll(sessDir, 0o755)
+	logPath := filepath.Join(sessDir, "001.log")
+	var sb strings.Builder
+	bigPayload := strings.Repeat("x", 24000)
+	for i := 0; i < 18; i++ {
+		sb.WriteString(`{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":200},"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")
+		sb.WriteString(`{"type":"user","message":{"content":[{"type":"tool_result","content":"` + bigPayload + `"}]}}` + "\n")
+	}
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 18 {
+		t.Fatalf("expected 18 completed tool_result turns at boundary, got %d", turns)
+	}
+	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, 12.5); !ok || !strings.Contains(why, "estimated context replay") {
+		t.Fatalf("expected zero-usage Claude stream-json rollover, got ok=%v why=%q", ok, why)
+	}
+	// If an assistant tool_use is still in flight at the end of the log, boundary check must return 0.
+	sb.WriteString(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")
+	_ = os.WriteFile(logPath, []byte(sb.String()), 0o644)
+	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 0 {
+		t.Fatalf("expected boundary count=0 while tool_use is in flight, got %d", turns)
 	}
 }

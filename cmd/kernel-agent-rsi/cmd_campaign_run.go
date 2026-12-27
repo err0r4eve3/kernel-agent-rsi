@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -250,20 +251,57 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 	if latestLog == "" {
 		return false, ""
 	}
-	turn, ok := datarsi.ParseLatestTurnUsage(latestLog)
-	if !ok {
-		return false, ""
+	replayToks := 0
+	if turn, ok := datarsi.ParseLatestTurnUsage(latestLog); ok {
+		replayToks = turn.UncachedInputTokens + turn.CacheCreationTokens + turn.CacheReadTokens
 	}
-	replayToks := turn.UncachedInputTokens + turn.CacheCreationTokens + turn.CacheReadTokens
 	snapToks := estimatedCleanSnapshotToks
 	if snapshotBytes > 0 {
 		snapToks = max(4000, snapshotBytes/4)
 	}
 	threshold := int(cacheWriteReadRatio * float64(snapToks))
-	if threshold > 0 && replayToks >= threshold {
+	if replayToks > 0 && threshold > 0 && replayToks >= threshold {
 		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, threshold)
 	}
+	if replayToks == 0 {
+		if estToks, toolTurns := estimateClaudeLiveReplayTokens(latestLog, snapToks); (toolTurns >= 16 && threshold > 0 && estToks >= threshold) || toolTurns >= 28 {
+			return true, fmt.Sprintf("estimated context replay %d tokens (%d tool turns) >= %.1fx snapshot ceiling (%d)", estToks, toolTurns, cacheWriteReadRatio, threshold)
+		}
+	}
 	return false, ""
+}
+
+func estimateClaudeLiveReplayTokens(logPath string, snapToks int) (estReplayToks int, toolTurns int) {
+	raw, err := os.ReadFile(logPath)
+	if err != nil || len(raw) == 0 {
+		return 0, 0
+	}
+	contentBytes := 0
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			continue
+		}
+		if ev.Type == "assistant" || ev.Type == "user" {
+			contentBytes += len(ev.Message.Content)
+			if ev.Type == "user" && bytes.Contains(ev.Message.Content, []byte(`"tool_result"`)) {
+				toolTurns++
+			}
+		}
+	}
+	if toolTurns == 0 {
+		return 0, 0
+	}
+	return snapToks + contentBytes/4, toolTurns
 }
 
 func latestWorkerSessionLog(campaignDir string, workerID int) string {
@@ -298,7 +336,113 @@ func latestWorkerSessionLog(campaignDir string, workerID int) string {
 	return latestLog
 }
 
+func isPathWithin(target, base string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func resolveCanonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	// Walk upward to the deepest existing ancestor so symlinks in parent dirs are still resolved.
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{real}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
+	return filepath.Clean(abs)
+}
+
+func evaluateCampaignHookInput(rawStdin []byte, defaultCwd, campRoot string) (map[string]any, bool) {
+	trimmed := bytes.TrimSpace(rawStdin)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	var payload struct {
+		HookEventName string         `json:"hook_event_name"`
+		ToolName      string         `json:"tool_name"`
+		Cwd           string         `json:"cwd"`
+		ToolInput     map[string]any `json:"tool_input"`
+	}
+	if json.Unmarshal(trimmed, &payload) != nil || payload.HookEventName != "PreToolUse" {
+		return nil, false
+	}
+	switch payload.ToolName {
+	case "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep":
+	default:
+		return nil, true
+	}
+	cwd := strings.TrimSpace(payload.Cwd)
+	if cwd == "" {
+		cwd = defaultCwd
+	}
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = wd
+		}
+	}
+	if cwd == "" {
+		return nil, true
+	}
+	canonCwd := resolveCanonicalPath(cwd)
+	canonRoot := ""
+	if strings.TrimSpace(campRoot) != "" {
+		canonRoot = resolveCanonicalPath(campRoot)
+	}
+	for _, field := range []string{"file_path", "path", "notebook_path"} {
+		val, ok := payload.ToolInput[field].(string)
+		if !ok || strings.TrimSpace(val) == "" {
+			continue
+		}
+		target := val
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(cwd, target)
+		}
+		canonTarget := resolveCanonicalPath(target)
+		inWorkspace := isPathWithin(canonTarget, canonCwd)
+		inCampRoot := canonRoot != "" && canonRoot != canonCwd && isPathWithin(canonTarget, canonRoot)
+		if !inWorkspace || inCampRoot {
+			return map[string]any{
+				"hookSpecificOutput": map[string]any{
+					"hookEventName":            "PreToolUse",
+					"permissionDecision":       "deny",
+					"permissionDecisionReason": "Built-in file tools are restricted to the campaign workspace. Do not read evaluation harnesses, workloads.json, or .karsi files; use campaign_submit diagnostics and KB tools.",
+				},
+			}, true
+		}
+	}
+	return nil, true
+}
+
 func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
+	if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+		if rawStdin, rerr := io.ReadAll(io.LimitReader(os.Stdin, 256*1024)); rerr == nil && len(rawStdin) > 0 {
+			wd, _ := os.Getwd()
+			if decision, handled := evaluateCampaignHookInput(rawStdin, wd, s.Root); handled {
+				if decision == nil {
+					return nil, nil
+				}
+				return decision, nil
+			}
+		}
+	}
 	if workerID > 0 {
 		own := *s
 		own.WorkerID = strconv.Itoa(workerID)
@@ -476,7 +620,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and NEVER full-file Write/echo a non-root parent (rejected at 0 quota; mismatches return nearest_snippet). Use Edit only if inline edits cannot apply, and keep internal reasoning concise (<1500 tokens). Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and NEVER full-file Write/echo a non-root parent (rejected at 0 quota; mismatches return nearest_snippet). Use Edit only if inline edits cannot apply, and never draft full kernel code inside internal thinking — sketch index/tile math concisely and write code directly in the tool call. Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -983,9 +1127,9 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 	var rolledOver atomic.Bool
 	var wg sync.WaitGroup
 	done := make(chan struct{})
-	// Claude uses its native Stop hook for clean turn-end economic rollover; Codex lacks Stop hooks,
-	// so monitor turn.completed events in its JSONL stream and roll over cleanly at turn boundaries.
-	if l.agent == "codex" && l.cacheWriteReadRatio > 0 && l.service != nil && l.campaign != "" {
+	// Monitor completed turns in both Codex and Claude JSONL streams so long tool_use chains
+	// (where Claude's Stop hook never fires mid-chain) roll over cleanly at turn boundaries.
+	if (l.agent == "codex" || l.agent == "claude") && l.cacheWriteReadRatio > 0 && l.service != nil && l.campaign != "" {
 		campDir := filepath.Join(l.service.Root, l.campaign)
 		snapBytes := len(l.snapshot)
 		wg.Add(1)
@@ -1001,7 +1145,7 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 				case <-sessCtx.Done():
 					return
 				case <-ticker.C:
-					curTurns := countCodexCompletedTurns(rec.Log)
+					curTurns := countCompletedAgentTurns(l.agent, rec.Log)
 					if curTurns <= lastTurns {
 						continue
 					}
@@ -1024,6 +1168,39 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 	close(done)
 	wg.Wait()
 	return err, rolledOver.Load() && ctx.Err() == nil
+}
+
+func countCompletedAgentTurns(agent, logPath string) int {
+	if agent == "claude" {
+		return countClaudeCompletedToolResultBoundary(logPath)
+	}
+	return countCodexCompletedTurns(logPath)
+}
+
+func countClaudeCompletedToolResultBoundary(logPath string) int {
+	raw, err := os.ReadFile(logPath)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var lastLine []byte
+	turns := 0
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		lastLine = trimmed
+		if bytes.Contains(trimmed, []byte(`"type":"user"`)) && bytes.Contains(trimmed, []byte(`"tool_result"`)) {
+			turns++
+		}
+	}
+	if turns == 0 || len(lastLine) == 0 {
+		return 0
+	}
+	if !bytes.Contains(lastLine, []byte(`"type":"user"`)) || !bytes.Contains(lastLine, []byte(`"tool_result"`)) {
+		return 0
+	}
+	return turns
 }
 
 func countCodexCompletedTurns(logPath string) int {
@@ -1296,7 +1473,7 @@ func cmdCampaignRun(args []string) error {
 		isolateAgentGPU:     true,
 		retryDelay:          retryDelay,
 		maxThinkingTokens:   2048,
-		maxOutputTokens:     16384,
+		maxOutputTokens:     32768,
 		cacheWriteReadRatio: defaultCacheWriteReadRatio,
 		earlyWinRooflinePct: 88.0,
 	}

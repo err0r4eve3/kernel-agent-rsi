@@ -65,6 +65,10 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 	if len(stopArr) != 2 {
 		t.Fatalf("expected base + evolved Stop hooks (len=2), got %+v", hooksDoc)
 	}
+	preArr, _ := hooksDoc["hooks"].(map[string]any)["PreToolUse"].([]any)
+	if len(preArr) != 1 {
+		t.Fatalf("expected workspace sandbox PreToolUse hook (len=1), got %+v", hooksDoc)
+	}
 
 	// 3. DB task synthesis emits real KernelSource+ExpectReject corpus tasks only (never markdown headers or prose tokens).
 	_, _ = datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{

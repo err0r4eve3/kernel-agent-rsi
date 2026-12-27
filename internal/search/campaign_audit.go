@@ -30,6 +30,28 @@ type CampaignAuditReport struct {
 	Checks   []AuditCheck `json:"checks"`
 }
 
+// resolveSealedAuditPath remaps campaign-owned sealed paths onto the audited campDir so cloned or
+// relocated roots verify their own artifacts instead of an older directory on disk.
+func resolveSealedAuditPath(root, campDir, campaignID, relPath string) (target string, campaignLocal bool) {
+	cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath))), "/")
+	if campaignID != "" {
+		if strings.HasPrefix(cleanRel, campaignID+"/") {
+			sub := strings.TrimPrefix(cleanRel, campaignID+"/")
+			return filepath.Join(campDir, filepath.FromSlash(sub)), true
+		}
+		marker := "/" + campaignID + "/"
+		if idx := strings.LastIndex(cleanRel, marker); idx >= 0 {
+			sub := cleanRel[idx+len(marker):]
+			return filepath.Join(campDir, filepath.FromSlash(sub)), true
+		}
+	}
+	inRoot := filepath.Join(root, filepath.FromSlash(cleanRel))
+	if st, err := os.Stat(inRoot); err == nil && st.Mode().IsRegular() {
+		return inRoot, false
+	}
+	return "/" + filepath.FromSlash(cleanRel), false
+}
+
 // Audit verifies that every logical chain of campaignID (contract, seal, source lineage DAG,
 // workspace restores, scheduler/probe receipts, session token parity, reviews, DataRSI multi-step
 // trajectories, attribution settlement, and close-reason integrity) is intact and auditable.
@@ -86,23 +108,30 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	addCheck("contract_and_surface", contractOK, fmt.Sprintf("baseline_sha=%s harness_version=%q surface_hash=%q verifier_rules_sha=%q",
 		shortSHA(contract.BaselineSHA256), contract.HarnessVersionID, shortSHA(contract.SurfaceHash), shortSHA(contract.VerifierRulesSHA256)))
 
-	// 2. Sealed manifests non-empty & verifiable where local files exist.
+	// 2. Sealed manifests non-empty & verifiable; campaign-local files are remapped to campDir and must exist.
 	sealed, serr := db.ListSealedManifests(ctx, campaignID)
 	if serr != nil || len(sealed) == 0 {
 		addCheck("sealed_manifests", false, fmt.Sprintf("sealed_manifests rows=%d err=%v", len(sealed), serr))
 	} else {
 		tampered := 0
+		missingLocal := 0
 		verifiedOnDisk := 0
 		for _, sm := range sealed {
-			absPath := "/" + strings.TrimPrefix(filepath.FromSlash(sm.RelPath), "/")
-			if b, rerr := os.ReadFile(absPath); rerr == nil {
-				verifiedOnDisk++
-				if hashContent(string(b)) != sm.SHA256 {
-					tampered++
+			targetPath, campaignLocal := resolveSealedAuditPath(s.Root, campDir, campaignID, sm.RelPath)
+			b, rerr := os.ReadFile(targetPath)
+			if rerr != nil {
+				if campaignLocal {
+					missingLocal++
 				}
+				continue
+			}
+			verifiedOnDisk++
+			if hashContent(string(b)) != sm.SHA256 {
+				tampered++
 			}
 		}
-		addCheck("sealed_manifests", tampered == 0, fmt.Sprintf("pinned=%d verified_on_disk=%d tampered=%d", len(sealed), verifiedOnDisk, tampered))
+		passed := tampered == 0 && missingLocal == 0 && verifiedOnDisk > 0
+		addCheck("sealed_manifests", passed, fmt.Sprintf("pinned=%d verified_on_disk=%d missing_local=%d tampered=%d", len(sealed), verifiedOnDisk, missingLocal, tampered))
 	}
 
 	// Helper to verify source availability (either in SQLite campaign_sources mirror or campaign sources/ dir).

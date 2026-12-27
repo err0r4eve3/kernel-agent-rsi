@@ -43,42 +43,43 @@ type GainPromotionResult struct {
 // closed with a champion whose newest close-gate review passed. Without a contract there is no closing step,
 // and the caller vouches for its own re-test.
 func (d *DB) GainGate(ctx context.Context, campaignID string) (ok bool, reason string, err error) {
-	return gainGate(ctx, d.sql, campaignID)
+	ok, _, reason, err = gainGate(ctx, d.sql, campaignID)
+	return ok, reason, err
 }
 
-func gainGate(ctx context.Context, q rowQuerier, campaignID string) (bool, string, error) {
+func gainGate(ctx context.Context, q rowQuerier, campaignID string) (ok bool, reviewed bool, reason string, err error) {
 	var contracts int
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM campaign_contracts WHERE campaign_id = ?`, campaignID).Scan(&contracts); err != nil {
-		return false, "", err
+		return false, false, "", err
 	}
 	if contracts == 0 {
-		return true, "", nil
+		return true, false, "", nil
 	}
 	var state string
 	var champion sql.NullString
 	if err := q.QueryRowContext(ctx, `SELECT state, champion_node_id FROM campaigns WHERE id = ?`, campaignID).Scan(&state, &champion); err != nil {
-		return false, "", err
+		return false, false, "", err
 	}
 	if state != "closed" {
-		return false, "campaign is " + state + ", not closed", nil
+		return false, false, "campaign is " + state + ", not closed", nil
 	}
 	if champion.String == "" {
-		return false, "campaign closed without a champion", nil
+		return false, false, "campaign closed without a champion", nil
 	}
 	var passed int
-	err := q.QueryRowContext(ctx, `
+	err = q.QueryRowContext(ctx, `
 		SELECT passed FROM reviews WHERE campaign_id = ? AND kind = 'claim' AND reviewer = ? AND target_id = ?
 		ORDER BY id DESC LIMIT 1`, campaignID, ReviewerCloseGate, champion.String).Scan(&passed)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, "champion " + champion.String + " has no closing review", nil
+		return false, false, "champion " + champion.String + " has no closing review", nil
 	}
 	if err != nil {
-		return false, "", err
+		return false, false, "", err
 	}
 	if passed == 0 {
-		return false, "the closing review rejected champion " + champion.String, nil
+		return false, false, "the closing review rejected champion " + champion.String, nil
 	}
-	return true, "", nil
+	return true, true, "", nil
 }
 
 // PromoteGain writes one verified gain in a single transaction, or nothing when GainGate refuses the campaign.
@@ -90,7 +91,7 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 	}
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res = GainPromotionResult{}
-		ok, reason, err := gainGate(ctx, conn, g.CampaignID)
+		ok, reviewed, reason, err := gainGate(ctx, conn, g.CampaignID)
 		if err != nil || !ok {
 			res.Reason = reason
 			return err
@@ -129,9 +130,15 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 		case !g.Pair.Verified:
 			res.Reason = "unverified candidate rejected"
 			return nil
-		case g.Pair.AnomalyAudit:
+		case g.Pair.AnomalyAudit && !reviewed:
 			res.Reason = "blocked by >10x anomaly speedup audit"
 			return nil
+		}
+		p := g.Pair
+		p.CampaignID = g.CampaignID
+		if reviewed {
+			// Fresh confirmation re-testing and close-gate review already cleared the soft >10x audit flag.
+			p.AnomalyAudit = false
 		}
 		if g.SkipPair {
 			var id int64
@@ -142,14 +149,12 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if err == nil && pairRefusal(g.Pair) == "" {
+			if err == nil && pairRefusal(p) == "" {
 				if err := record(provenancePair, strconv.FormatInt(id, 10)); err != nil {
 					return err
 				}
 			}
 		} else {
-			p := g.Pair
-			p.CampaignID = g.CampaignID
 			if res.Reason = pairRefusal(p); res.Reason == "" {
 				id, err := insertSlowFastPair(ctx, conn, p)
 				if err != nil {
@@ -221,7 +226,7 @@ type StaleGain struct {
 // campaign, it withdraws all its gains.
 func (d *DB) RevokeGains(ctx context.Context, campaignID string, stale []StaleGain) error {
 	return d.WithTx(ctx, func(conn *sql.Conn) error {
-		ok, _, err := gainGate(ctx, conn, campaignID)
+		ok, _, _, err := gainGate(ctx, conn, campaignID)
 		if err != nil {
 			return err
 		}

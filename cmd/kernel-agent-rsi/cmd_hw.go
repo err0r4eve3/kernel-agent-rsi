@@ -73,7 +73,7 @@ func cmdHW(args []string) error {
 		return err
 	}
 	resolvedMem := *memRoot
-	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" {
 		resolvedMem = cctx.scope.MemoryRoot
 	}
 	resolvedPub := *publicDir
@@ -86,11 +86,18 @@ func cmdHW(args []string) error {
 		return err
 	}
 	defer vc.Close()
-	st, err := memory.Open(resolvedMem, vc)
-	if err != nil {
-		return err
+	var st *memory.Store
+	if store.IsDisabledPath(resolvedMem) {
+		if sub != "list" && sub != "show" {
+			return fmt.Errorf("memory store is disabled (%q)", resolvedMem)
+		}
+	} else {
+		st, err = memory.Open(resolvedMem, vc)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
 	}
-	defer st.Close()
 	pubDir := memory.DiscoverPublicHardwareDir(resolvedPub)
 
 	switch sub {

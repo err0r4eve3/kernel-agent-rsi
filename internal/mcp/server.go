@@ -177,7 +177,10 @@ func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
 
 func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error) {
 	memRoot := strings.TrimSpace(sc.MemoryRoot)
-	if memRoot == "" || store.IsDisabledPath(memRoot) {
+	if store.IsDisabledPath(memRoot) {
+		return nil, func() {}, nil
+	}
+	if memRoot == "" {
 		return s.Memory, func() {}, nil
 	}
 	if s.Memory != nil && s.Memory.Root != "" {
@@ -195,9 +198,6 @@ func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error
 }
 
 func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope, mem *memory.Store) *tools.Registry {
-	if mem == nil {
-		mem = s.Memory
-	}
 	hwDir := memory.DiscoverPublicHardwareDir(cmp.Or(sc.HardwareDir, s.HardwareDir))
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
 		Policy:            sc.LintPolicy,

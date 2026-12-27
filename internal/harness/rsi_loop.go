@@ -59,6 +59,8 @@ type HarnessArmOutcome struct {
 	MeanTokens               float64                   `json:"mean_tokens,omitempty"`
 	MeanCalls                float64                   `json:"mean_calls,omitempty"`
 	OutputPerCall            float64                   `json:"output_per_call,omitempty"`
+	MissingTokenTasks        int                       `json:"missing_token_tasks,omitempty"`
+	TokenAccountingComplete  bool                      `json:"token_accounting_complete"`
 	JointSolved              *JointSolvedEfficiency    `json:"joint_solved,omitempty"`
 }
 
@@ -717,7 +719,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			rec.Reasons = append(rec.Reasons, effReason)
 			continue
 		}
-		lowerCost := baseOutcome.TotalTokens > 0 && candOut.TotalTokens < baseOutcome.TotalTokens
+		lowerCost := baseOutcome.TokenAccountingComplete && candOut.TokenAccountingComplete && baseOutcome.TotalTokens > 0 && candOut.TotalTokens < baseOutcome.TotalTokens
 		if !costMode {
 			if !paretoSet[lbl] || !improvedQuality {
 				continue
@@ -779,7 +781,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 				rec.Reasons = append(rec.Reasons, "selection: "+effReason)
 				continue
 			}
-			if costMode && selOut.TotalScore <= selBase.TotalScore && (selBase.TotalTokens <= 0 || selOut.TotalTokens >= selBase.TotalTokens) {
+			if costMode && selOut.TotalScore <= selBase.TotalScore && (!selBase.TokenAccountingComplete || !selOut.TokenAccountingComplete || selBase.TotalTokens <= 0 || selOut.TotalTokens >= selBase.TotalTokens) {
 				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s neither improved quality nor lowered tokens on frozen selection", cand.ID))
 				continue
 			}

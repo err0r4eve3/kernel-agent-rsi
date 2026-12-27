@@ -120,3 +120,76 @@ func TestQueueTickFailsStalePreparedAndPreservesCorruptFile(t *testing.T) {
 		t.Fatalf("corrupt queue.json must not be overwritten, got %q", string(raw))
 	}
 }
+
+func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "shim")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte("#!/bin/sh\nexec sh -c \"$3\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "scp"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := os.Getenv("PATH")
+	t.Setenv("PATH", binDir+":"+oldPath)
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginDir := filepath.Join(tmp, "login")
+	if err := os.MkdirAll(loginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(loginDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	q, err := Open(filepath.Join(tmp, "q"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remA := filepath.Join(tmp, "rem-a")
+	remB := filepath.Join(tmp, "rem-b")
+	for _, spec := range []struct{ id, dir string }{{"a", remA}, {"b", remB}} {
+		if _, err := q.Enqueue(EnqueueRequest{
+			ID:        spec.id,
+			Command:   []string{"sh", "-c", "touch active && sleep 1 && rm -f active"},
+			Transport: "ssh",
+			SSHHost:   "dummy",
+			RemoteDir: spec.dir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st1, err := q.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.RunningCount != 1 || st1.QueuedCount != 1 {
+		t.Fatalf("tick1 expected 1 running / 1 queued, got %+v", st1)
+	}
+	time.Sleep(150 * time.Millisecond)
+	st2, err := q.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.RunningCount != 1 || st2.QueuedCount != 1 {
+		t.Fatalf("tick2 must keep job a running and job b queued, got %+v", st2)
+	}
+	if _, err := os.Stat(filepath.Join(loginDir, "job.pid")); !os.IsNotExist(err) {
+		t.Fatalf("job.pid must not be written in login directory, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remA, "job.pid")); err != nil {
+		t.Fatalf("expected job.pid inside remote dir %s: %v", remA, err)
+	}
+	if _, err := os.Stat(filepath.Join(remB, "active")); !os.IsNotExist(err) {
+		t.Fatalf("job b must not start while job a is running")
+	}
+	if _, err := q.Drain(5*time.Second, 100*time.Millisecond); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+}

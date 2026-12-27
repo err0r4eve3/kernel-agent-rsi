@@ -241,12 +241,14 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, check_graph_capture: bool = False) -> int:
+def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, samples: int = 0, check_graph_capture: bool = False) -> int:
     case_names = [_CASE_BY_ID[cid]["name"] for cid in case_ids]
     env = strip_eval_secrets(dict(os.environ))
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
     if flush_bytes > 0:
         env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
+    if samples > 0:
+        env["KARSI_BENCH_SAMPLES"] = str(samples)
     if check_graph_capture:
         env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
     bench_cmd = env.get("C600_BENCH_CMD", "").strip()
@@ -342,9 +344,10 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
     res_info: dict[str, Any] = {}
     if res_path.is_file():
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
+    want_samples = int(getattr(args, "samples", 12) or 12)
     with tempfile.TemporaryDirectory(prefix="karsi-c600-bnc-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0))
+        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), samples=want_samples)
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -358,16 +361,18 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 return 1
             soft = (row.get("kernel_sum") or {}).get("soft_fp8") or {}
             calls = soft.get("calls") or []
-            want_samples = int(getattr(args, "samples", 12) or 12)
             if not calls or any(len(c.get("kernels") or []) != 1 for c in calls):
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): expected calls with exactly 1 fused kernel each\n")
                 return 1
             if want_samples == 12 and len(calls) != 12:
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): expected 12 calls with exactly 1 fused kernel each\n")
                 return 1
-            durations_us = [float(c["kernels"][0]["duration_us"]) for c in calls]
-            if 0 < want_samples < len(durations_us):
-                durations_us = durations_us[:want_samples]
+            if want_samples > 0 and len(calls) < want_samples:
+                sys.stderr.write(f"bench-multi case{cid} ({cname}): expected >= {want_samples} calls, got {len(calls)}\n")
+                return 1
+            raw_call_count = len(calls)
+            sliced_calls = calls[:want_samples] if 0 < want_samples < raw_call_count else calls
+            durations_us = [float(c["kernels"][0]["duration_us"]) for c in sliced_calls]
             if not all(math.isfinite(v) and v > 0 for v in durations_us):
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): invalid kernel duration_us\n")
                 return 1
@@ -378,10 +383,14 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 "samples_us": durations_us,
                 "gpu_event_us": median_us,
             }
-            if "pre_call_flushes" in soft:
-                entry["pre_call_flushes"] = int(soft["pre_call_flushes"])
-            elif "pre_call_flushes" in row:
-                entry["pre_call_flushes"] = int(row["pre_call_flushes"])
+            if any("pre_call_flushed" in c or "flushed" in c for c in sliced_calls):
+                entry["pre_call_flushes"] = sum(1 for c in sliced_calls if bool(c.get("pre_call_flushed", c.get("flushed", False))))
+            elif "pre_call_flushes" in soft or "pre_call_flushes" in row:
+                raw_flushes = int(soft["pre_call_flushes"]) if "pre_call_flushes" in soft else int(row["pre_call_flushes"])
+                if len(sliced_calls) < raw_call_count and raw_flushes == raw_call_count:
+                    entry["pre_call_flushes"] = len(durations_us)
+                else:
+                    entry["pre_call_flushes"] = raw_flushes
             for k in ("n_regs", "n_spills", "shared_bytes"):
                 if k in res_info:
                     entry[k] = res_info[k]

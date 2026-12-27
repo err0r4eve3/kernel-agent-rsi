@@ -53,7 +53,7 @@ func (t *tuner) sweepEagle() error {
 	}
 	studyID := t.cfg.StudyID
 	if studyID == "" {
-		studyID = eagleStudyID("autotune-eagle", t.cfg.Space.Params, t.tmpl)
+		studyID = eagleStudyID("autotune:"+t.cfg.TemplatePath, t.cfg.Space.Params, t.tmpl)
 	}
 	if t.cfg.Store != nil {
 		_ = opt.LoadFromStore(t.cfg.Ctx, t.cfg.Store, studyID)

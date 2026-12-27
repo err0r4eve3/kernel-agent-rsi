@@ -146,6 +146,16 @@ const ReviewerCloseGate = "close-gate"
 // RejectedClaim returns the last close-gate review of a champion when that review did not support its claim.
 // An empty championID means the champion of that last review.
 func (d *DB) RejectedClaim(ctx context.Context, campaignID, championID string) (*Review, error) {
+	r, err := d.LatestCloseGateClaim(ctx, campaignID, championID)
+	if err != nil || r == nil || r.Passed {
+		return nil, err
+	}
+	return r, nil
+}
+
+// LatestCloseGateClaim returns the newest close-gate claim review for a champion regardless of Passed.
+// Callers closing a campaign use this to require a positively persisted CONFIRMED review row.
+func (d *DB) LatestCloseGateClaim(ctx context.Context, campaignID, championID string) (*Review, error) {
 	reviews, err := d.ListReviews(ctx, campaignID)
 	if err != nil {
 		return nil, err
@@ -153,9 +163,6 @@ func (d *DB) RejectedClaim(ctx context.Context, campaignID, championID string) (
 	for i := len(reviews) - 1; i >= 0; i-- {
 		r := reviews[i]
 		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && (championID == "" || r.TargetID == championID) {
-			if r.Passed {
-				return nil, nil
-			}
 			return &r, nil
 		}
 	}

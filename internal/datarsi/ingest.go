@@ -179,6 +179,23 @@ func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
 
 var turnSuffixRe = regexp.MustCompile(`^(.*)-r(\d+)$`)
 
+// isSourceFilenameRef reports whether a parent identifier looks like a kernel source file path
+// rather than an episode ID (e.g. "baseline.py", "dir/ctrl.cu").
+func isSourceFilenameRef(id string) bool {
+	s := strings.TrimSpace(id)
+	if s == "" {
+		return false
+	}
+	if strings.ContainsAny(s, `/\`) {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(s)) {
+	case ".py", ".cu", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hip", ".maca", ".triton", ".metal", ".rs", ".ptx":
+		return true
+	}
+	return false
+}
+
 // inferChainAndTurn groups multi-turn repair trajectories deterministically.
 func inferChainAndTurn(t Trajectory) (chainID string, turnIdx int) {
 	if t.ChainID != "" {
@@ -189,7 +206,7 @@ func inferChainAndTurn(t Trajectory) (chainID string, turnIdx int) {
 			return m[1], idx
 		}
 	}
-	if t.ParentID != "" && t.ParentID != "root" {
+	if t.ParentID != "" && t.ParentID != "root" && !isSourceFilenameRef(t.ParentID) {
 		return t.ParentID, 1
 	}
 	return t.EpisodeID, 0
@@ -272,10 +289,8 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 		seen := map[string]bool{cur: true}
 		for {
 			p := parentOf[cur]
-			if p == "" || p == "root" || isRootRow[p] {
-				if p != "" && isRootRow[p] {
-					depth++
-				} else if p == "root" {
+			if p == "" || p == "root" || isRootRow[p] || isSourceFilenameRef(p) {
+				if p == "root" || isRootRow[p] {
 					depth++
 				}
 				firstBranch = cur
@@ -288,12 +303,15 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 			}
 			seen[p] = true
 			if _, known := parentOf[p]; !known {
-				// Parent exists outside this batch (e.g. single-step delta): anchor chain at p.
-				return p, depth
+				// Parent exists outside this batch: anchor at firstBranch (cur) so independent
+				// siblings forked from the same external parent stay in separate chains while
+				// multi-step descendants [A->ext, A2->A] still link together under A.
+				firstBranch = cur
+				break
 			}
 			cur = p
 		}
-		if depth == 0 {
+		if depth == 0 && firstBranch != t.EpisodeID {
 			depth = 1
 		}
 		return firstBranch, depth
@@ -560,6 +578,11 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			}
 		}
 		var rerr error
+		if opts.CampaignID != "" {
+			if rerr = rebuildFilenameChainsTx(ctx, conn, opts.CampaignID, opts.DiscountGamma); rerr != nil {
+				return rerr
+			}
+		}
 		clustersUpdated, rerr = rebuildFailureClustersTx(ctx, conn, opts.CampaignID, now)
 		return rerr
 	})
@@ -575,6 +598,57 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		MaskedCount:     maskedCnt,
 		ClustersUpdated: clustersUpdated,
 	}, nil
+}
+
+func rebuildFilenameChainsTx(ctx context.Context, conn *sql.Conn, campaignID string, gamma float64) error {
+	rows, err := conn.QueryContext(ctx, `
+		SELECT episode_id, chain_id, turn_index, parent_id, verdict, sol_delta, speedup_pct, mask_sample
+		FROM datarsi_trajectories WHERE campaign_id = ?`, campaignID)
+	if err != nil {
+		return err
+	}
+	var all []Trajectory
+	dirty := false
+	for rows.Next() {
+		var tr Trajectory
+		var mask int
+		if err := rows.Scan(&tr.EpisodeID, &tr.ChainID, &tr.TurnIndex, &tr.ParentID, &tr.Verdict, &tr.SOLDelta, &tr.SpeedupPct, &mask); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		tr.MaskSample = mask != 0
+		if isSourceFilenameRef(tr.ParentID) || isSourceFilenameRef(tr.ChainID) {
+			if isSourceFilenameRef(tr.ParentID) {
+				tr.ParentID = ""
+			}
+			if isSourceFilenameRef(tr.ChainID) {
+				tr.ChainID = ""
+				tr.TurnIndex = 0
+			}
+			dirty = true
+		}
+		all = append(all, tr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if !dirty {
+		return nil
+	}
+	computeChainReturns(all, gamma)
+	for _, tr := range all {
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE datarsi_trajectories
+			SET parent_id = ?, chain_id = ?, turn_index = ?, compile_recovered = ?, discounted_sol_return = ?
+			WHERE episode_id = ?`,
+			tr.ParentID, tr.ChainID, tr.TurnIndex, boolToInt(tr.CompileRecovered), tr.DiscountedSOLReturn, tr.EpisodeID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, now string) (int, error) {
@@ -692,6 +766,12 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		return IngestReport{}, err
 	}
 	eps = memory.EffectiveEpisodes(eps)
+	epIDSet := make(map[string]bool, len(eps))
+	for _, ep := range eps {
+		if ep.Kind != "profile" && ep.ID != "" {
+			epIDSet[ep.ID] = true
+		}
+	}
 	trajs := make([]Trajectory, 0, len(eps))
 	for _, ep := range eps {
 		if ep.Kind == "profile" {
@@ -743,10 +823,17 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		if canon := verify.CanonicalArchTag(archTag); canon != "" {
 			archTag = canon
 		}
+		parentID := strings.TrimSpace(ep.Metadata[memory.ParentEpisodeKey])
+		if parentID == "" {
+			candParent := strings.TrimSpace(ep.Parent)
+			if candParent == "root" || epIDSet[candParent] {
+				parentID = candParent
+			}
+		}
 		trajs = append(trajs, Trajectory{
 			EpisodeID:       ep.ID,
 			CampaignID:      opts.CampaignID,
-			ParentID:        ep.Parent,
+			ParentID:        parentID,
 			Family:          ep.Family,
 			ArchTag:         archTag,
 			OracleVersion:   firstNonEmpty(ep.OracleVersion, opts.OracleVersion),

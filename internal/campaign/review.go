@@ -148,7 +148,9 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 				})
 			}
 			res.Verdict = "NOT_SUPPORTED"
-			persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+			if err := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); err != nil {
+				return res, err
+			}
 			return res, nil
 		}
 	}
@@ -157,14 +159,18 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read subject artifact: " + err.Error(), TracedTo: req.SubjectArtifact})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+		if perr := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); perr != nil {
+			return res, perr
+		}
 		return res, nil
 	}
 	refMetrics, err := loadArtifactMetricsMode(req.ReferenceArtifact, req.UseMedian)
 	if err != nil {
 		res.Verdict = "NOT_SUPPORTED"
 		res.Findings = append(res.Findings, Finding{Severity: "CRITICAL", Finding: "cannot read reference artifact: " + err.Error(), TracedTo: req.ReferenceArtifact})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+		if perr := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); perr != nil {
+			return res, perr
+		}
 		return res, nil
 	}
 
@@ -214,7 +220,9 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 			Finding:  fmt.Sprintf("recomputed verdict is %s: %s", dec.Verdict, dec.Reason),
 			TracedTo: "raw_artifacts",
 		})
-		persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+		if err := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 
@@ -227,14 +235,18 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 				Finding:  fmt.Sprintf("claimed %.2f%% differs from recomputed %.2f%% by %.2f%% (> tolerance %.2f%%)", req.ClaimedDeltaPct, *dec.WeightedGeomeanDeltaPct, diff, tol),
 				TracedTo: "raw_artifacts",
 			})
-			persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+			if err := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); err != nil {
+				return res, err
+			}
 			return res, nil
 		}
 	}
 
 	res.Verdict = "CONFIRMED"
 	res.Passed = true
-	persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res)
+	if err := persistReview(ctx, db, req.CampaignID, req.TargetID, req.Reviewer, &res); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
@@ -268,7 +280,9 @@ func ReviewStop(ctx context.Context, db *store.DB, req StopReviewRequest) (Revie
 		req.TerminationClass == "BudgetExhausted" && req.BudgetRemaining <= 0 {
 		res.Verdict = "EXIT_JUSTIFIED"
 		res.Passed = true
-		persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
+		if err := persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 
@@ -301,19 +315,23 @@ func ReviewStop(ctx context.Context, db *store.DB, req StopReviewRequest) (Revie
 				MaxGainPct:    maxGain,
 			})
 		}
-		persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
+		if err := persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 
 	res.Verdict = "EXIT_JUSTIFIED"
 	res.Passed = true
-	persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res)
+	if err := persistReview(ctx, db, req.CampaignID, req.TargetID, "", &res); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
-func persistReview(ctx context.Context, db *store.DB, campaignID, targetID, reviewer string, res *ReviewResult) {
+func persistReview(ctx context.Context, db *store.DB, campaignID, targetID, reviewer string, res *ReviewResult) error {
 	if db == nil || campaignID == "" {
-		return
+		return nil
 	}
 	fj, _ := json.Marshal(res.Findings)
 	cj, _ := json.Marshal(res.Continuations)
@@ -327,7 +345,9 @@ func persistReview(ctx context.Context, db *store.DB, campaignID, targetID, revi
 		FindingsJSON:      string(fj),
 		ContinuationsJSON: string(cj),
 	})
-	if err == nil {
-		res.ReviewID = id
+	if err != nil {
+		return fmt.Errorf("persist %s review: %w", res.Kind, err)
 	}
+	res.ReviewID = id
+	return nil
 }

@@ -48,10 +48,10 @@ func cmdProfile(args []string) error {
 	}
 	var st *memory.Store
 	resolvedMem := *memRoot
-	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
+	if !flagWasSet(fs, "memory-root") && hasCamp && cctx.scope.MemoryRoot != "" {
 		resolvedMem = cctx.scope.MemoryRoot
 	}
-	if resolvedMem != "" {
+	if resolvedMem != "" && !store.IsDisabledPath(resolvedMem) {
 		st, err = memory.Open(resolvedMem, c)
 		if err != nil {
 			observeCLIError(cctx, hasCamp, "profile_analyze", err)

@@ -250,27 +250,48 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 		}
 	}
 
-	// Compute cross-stream communication overlap ratio against compute spans.
+	// Compute cross-stream communication overlap ratio as the union of communication intervals
+	// clipped to each compute span (so two concurrent comm streams never double-count coverage).
+	type spanInterval struct {
+		start float64
+		end   float64
+	}
 	for _, c := range devSpans {
 		if c.isComm {
 			continue
 		}
+		var ivs []spanInterval
 		for _, m := range devSpans {
 			if !m.isComm || (m.tid != "" && m.tid == c.tid) {
 				continue
 			}
-			ovStart := c.start
-			if m.start > ovStart {
-				ovStart = m.start
-			}
-			ovEnd := c.end
-			if m.end < ovEnd {
-				ovEnd = m.end
-			}
+			ovStart := max(c.start, m.start)
+			ovEnd := min(c.end, m.end)
 			if ovEnd > ovStart {
-				totalCommOverlap += ovEnd - ovStart
+				ivs = append(ivs, spanInterval{start: ovStart, end: ovEnd})
 			}
 		}
+		if len(ivs) == 0 {
+			continue
+		}
+		sort.Slice(ivs, func(i, j int) bool {
+			if ivs[i].start != ivs[j].start {
+				return ivs[i].start < ivs[j].start
+			}
+			return ivs[i].end < ivs[j].end
+		})
+		curStart, curEnd := ivs[0].start, ivs[0].end
+		for _, iv := range ivs[1:] {
+			if iv.start <= curEnd {
+				if iv.end > curEnd {
+					curEnd = iv.end
+				}
+			} else {
+				totalCommOverlap += curEnd - curStart
+				curStart, curEnd = iv.start, iv.end
+			}
+		}
+		totalCommOverlap += curEnd - curStart
 	}
 
 	medianOf := func(vals []float64) float64 {

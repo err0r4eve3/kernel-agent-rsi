@@ -281,7 +281,7 @@ func TestMultiCaseRunsConfiguredGuards(t *testing.T) {
 		"flush_cmd":               mark("flush"),
 		"candidate_before_ref":    true,
 		"candidate_preflight_cmd": mark("pre"),
-		"bench_multi_cmd":         []string{"/bin/sh", "-c", `echo '{"cases":{"1":{"samples_us":[5]},"2":{"samples_us":[6]}}}'`},
+		"bench_multi_cmd":         []string{"/bin/sh", "-c", `echo '{"cases":{"1":{"samples_us":[5],"pre_call_flushes":1},"2":{"samples_us":[6],"pre_call_flushes":1}}}'`},
 	})
 	raw, err := f.cli("measure-multi", "--cases", "1,2", "--samples", "3", "--timing-mode", "cold")
 	if err != nil {
@@ -343,6 +343,58 @@ func TestMultiCasePublishesOraclePath(t *testing.T) {
 		a, b := env.Results["1"].OracleOutPath, env.Results["2"].OracleOutPath
 		if a == "" || b == "" || a == b {
 			t.Fatalf("pass %d: oracle paths %q %q", i, a, b)
+		}
+	}
+}
+
+func TestMultiCaseColdPerCaseFlushesEachCase(t *testing.T) {
+	d := t.TempDir()
+	flushLog := filepath.Join(d, "flushes")
+	f := newFixture(t, map[string]any{
+		"check_multi_cmd": []string{"true"},
+		"flush_cmd":       []string{"/bin/sh", "-c", "echo f >> " + flushLog},
+	})
+	raw, err := f.cli("measure-multi", "--cases", "1,2", "--timing-mode", "cold", "--samples", "3", "--flush-bytes", "1024")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lines(flushLog); got != 6 {
+		t.Fatalf("2 cases x 3 samples must execute 6 flushes, got %d", got)
+	}
+	var env struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	for _, cid := range []string{"1", "2"} {
+		if fl := env.Results[cid].ColdProtocol["pre_call_flushes"]; fl != float64(3) {
+			t.Fatalf("case %s expected pre_call_flushes=3, got %v", cid, fl)
+		}
+	}
+}
+
+func TestMultiCaseColdBatchedRequiresPerCaseFlushProof(t *testing.T) {
+	d := t.TempDir()
+	flushLog := filepath.Join(d, "flushes")
+	f := newFixture(t, map[string]any{
+		"check_multi_cmd": []string{"true"},
+		"flush_cmd":       []string{"/bin/sh", "-c", "echo f >> " + flushLog},
+		"bench_multi_cmd": []string{"/bin/sh", "-c", `echo '{"cases":{"1":{"samples_us":[5]},"2":{"samples_us":[6]}}}'`},
+	})
+	raw, err := f.cli("measure-multi", "--cases", "1,2", "--timing-mode", "cold", "--samples", "3", "--flush-bytes", "1024")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	for _, cid := range []string{"1", "2"} {
+		if fl := env.Results[cid].ColdProtocol["pre_call_flushes"]; fl != float64(0) {
+			t.Fatalf("case %s without per-call proof must report pre_call_flushes=0, got %v", cid, fl)
 		}
 	}
 }

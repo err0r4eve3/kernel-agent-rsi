@@ -47,6 +47,37 @@ func TestParseMcTracerJSON_MultiKernelCorrelationGlueAndCommOverlap(t *testing.T
 	}
 }
 
+func TestParseMcTracerJSON_CommOverlapUsesIntervalUnion(t *testing.T) {
+	// Two concurrent comm streams both overlap [0, 20] inside a 100us compute span.
+	// Union coverage is 20% (0.20), not pairwise sum 40% (0.40), so it must not trigger the 25% warning.
+	raw := []byte(`{
+		"traceEvents": [
+			{"name":"compute_k","cat":"kernel","ph":"X","pid":1,"tid":1,"ts":0,"dur":100},
+			{"name":"ncclAllReduce_a","cat":"kernel","ph":"X","pid":1,"tid":2,"ts":0,"dur":20},
+			{"name":"ncclAllReduce_b","cat":"kernel","ph":"X","pid":1,"tid":3,"ts":0,"dur":20},
+			{"name":"ncclAllReduce_nested","cat":"kernel","ph":"X","pid":1,"tid":4,"ts":5,"dur":10}
+		]
+	}`)
+	prof, err := ParseMcTracerJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseMcTracerJSON: %v", err)
+	}
+	var got float64
+	for _, k := range prof.Kernels {
+		if k.Name == "compute_k" {
+			got = k.RawMetrics["comm_overlap_ratio"]
+		}
+	}
+	if got < 0.199 || got > 0.201 {
+		t.Fatalf("expected union comm_overlap_ratio=0.20, got %.4f", got)
+	}
+	for _, w := range prof.Warnings {
+		if strings.Contains(w, "comm_stream_overlap") {
+			t.Fatalf("unexpected comm_stream_overlap warning for 20%% union coverage: %s", w)
+		}
+	}
+}
+
 func TestRunCascadeTopDownZoomInTargetsTopKernelAndReusesScout(t *testing.T) {
 	client, err := verify.NewClient("")
 	if err != nil {

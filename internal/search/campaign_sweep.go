@@ -20,7 +20,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -196,9 +195,37 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if a.WaitSeconds != nil && *a.WaitSeconds == 0 {
 		waitBudget = s.wait(nil)
 	}
+	if internalPreFinish && a.WaitSeconds == nil && waitBudget < MaxToolWait {
+		// Pre-finish auto-synthesis runs internally even when a caller set MaxWait tiny
+		// only to avoid blocking Finish() on background worker polling.
+		waitBudget = MaxToolWait
+	}
 	sweepDeadline := time.Now().Add(waitBudget)
+	gpuOrWallExhausted := func() bool {
+		if internalPreFinish || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
+			return false
+		}
+		if b, berr := o.budget(ctx); berr == nil {
+			if (b.MaxGPUSeconds != nil && b.GPUSecondsUsed >= *b.MaxGPUSeconds) ||
+				(b.MaxWallSeconds != nil && b.WallSecondsUsed >= *b.MaxWallSeconds) {
+				return true
+			}
+			// Check exact millisecond limits directly so sub-second caps are enforced.
+			if u, uerr := o.DB.GetCampaignUsage(ctx, o.ID); uerr == nil {
+				if (o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis) ||
+					(o.contract.MaxWallMillis != nil && u.WallMillis >= *o.contract.MaxWallMillis) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	budgetReached := func() bool {
-		if reply.TrialsEvaluated > 0 && time.Now().After(sweepDeadline) {
+		if time.Now().After(sweepDeadline) {
+			reply.TimedOutPartial = true
+			return true
+		}
+		if gpuOrWallExhausted() {
 			reply.TimedOutPartial = true
 			return true
 		}
@@ -222,18 +249,21 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		tr.SourcePath = p
 		callCtx := lctx
 		var cancelTrial context.CancelFunc
-		if reply.TrialsEvaluated > 0 {
-			if time.Now().After(sweepDeadline) {
-				reply.TimedOutPartial = true
-				tr.Reason = "sweep wait_seconds budget reached"
-				return tr, nil, "", false
-			}
-			callCtx, cancelTrial = context.WithDeadline(lctx, sweepDeadline)
-			defer cancelTrial()
+		if time.Now().After(sweepDeadline) {
+			reply.TimedOutPartial = true
+			tr.Reason = "sweep wait_seconds budget reached"
+			return tr, nil, "", false
 		}
+		if gpuOrWallExhausted() {
+			reply.TimedOutPartial = true
+			tr.Reason = "GPU or wall-clock budget exhausted during sweep"
+			return tr, nil, "", false
+		}
+		callCtx, cancelTrial = context.WithDeadline(lctx, sweepDeadline)
+		defer cancelTrial()
 		m, merr := r.measureCases(callCtx, p, evalCases)
 		if merr != nil {
-			if reply.TrialsEvaluated > 0 && (errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) || time.Now().After(sweepDeadline)) {
+			if errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) || time.Now().After(sweepDeadline) {
 				reply.TimedOutPartial = true
 				tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
 				return tr, nil, "", false
@@ -269,10 +299,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				tr.Reason = trimMax(mr.CornerError, 240)
 				return tr, nil, "", false
 			}
-			if mr.OracleOutPath != "" && r.cfg.Verifier != nil {
-				if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, mr.OracleOutPath, nil); oerr == nil && !oa.Passed {
+			if mr.OracleOutPath != "" {
+				if okOracle, why := r.auditOracleOut(mr.OracleOutPath); !okOracle {
 					tr.AllCorrect = false
-					tr.Reason = fmt.Sprintf("case %d failed oracle: %s", cid, trimMax(strings.Join(oa.Reasons, "; "), 240))
+					tr.Reason = fmt.Sprintf("case %d failed oracle: %s", cid, trimMax(why, 240))
 					return tr, nil, "", false
 				}
 			}
@@ -334,6 +364,17 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	}
 
 	err = r.withDevice(ctx, func(lctx context.Context) error {
+		meterSeq := 0
+		lctx = withSweepGPUMeter(lctx, func(elapsed time.Duration) {
+			if o.DB == nil {
+				return
+			}
+			meterSeq++
+			jid := fmt.Sprintf("sweep-%s-%d-%d", o.ID, time.Now().UTC().UnixNano(), meterSeq)
+			if merr := o.DB.RecordSweepGPUMillis(context.WithoutCancel(ctx), o.ID, jid, elapsed.Milliseconds()); merr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:gpu_meter_failed", merr)
+			}
+		})
 		// Seed rootBase from archive cache when synthesize-only has pre-measured specialists!
 		if rootCand := r.arch.byID["root"]; rootCand != nil && hasCompleteLatencies(rootCand.CaseLatenciesUs, cases) {
 			rootBase = copyCaseLatencies(rootCand.CaseLatenciesUs, cases)
@@ -347,12 +388,14 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		// Pre-warm root/parent baselines BEFORE seed and knob01 trials in auto/knobs mode
 		// (never override cached paired-T2 baselines in synthesize mode!).
-		if mode != "synthesize" {
+		if mode != "synthesize" && !budgetReached() {
 			if prefRoute, hasPref := r.preferredMeasureRoute(); hasPref {
-				rootBase = r.baselineFor(lctx, prefRoute, cases)
-				if parentID != "root" && len(rootBase) > 0 {
-					_, parentBase = r.parentBaselineFor(lctx, prefRoute, parentID, parentSrc, cases)
+				preCtx, cancelPre := context.WithDeadline(lctx, sweepDeadline)
+				rootBase = r.baselineFor(preCtx, prefRoute, cases)
+				if parentID != "root" && len(rootBase) > 0 && !budgetReached() {
+					_, parentBase = r.parentBaselineFor(preCtx, prefRoute, parentID, parentSrc, cases)
 				}
+				cancelPre()
 				if len(rootBase) > 0 {
 					activeRoute = prefRoute
 				}
@@ -368,7 +411,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				recordVerified(parentID, baseSrc, parentPath, specialistCompiledSig(r.sourceCacheDir(parentPath), nil), copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
 			}
 		}
-		if bestGeo < 0 && !(mode == "synthesize" && parentID == "root" && strings.TrimSpace(a.Path) == "") {
+		if bestGeo < 0 && !budgetReached() && !(mode == "synthesize" && parentID == "root" && strings.TrimSpace(a.Path) == "") {
 			baseTrial, baseLats, baseSig, ok := evalOneSource(lctx, "seed", baseSrc, nil)
 			reply.TrialsEvaluated++
 			reply.Trials = append(reply.Trials, baseTrial)
@@ -396,7 +439,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				useEagle := totalSpaceSize(tuneSpace) > maxTrials && len(orderedParamKeys(paramGrid)) >= 2
 				var opt *evo.EagleOptimizer
 				var evoSpace evo.Space
-				studyID := eagleStudyID("sweep:"+o.ID+":"+parentID, paramGrid, baseSrc)
+				studyID := eagleStudyID("sweep:"+o.ID+":"+parentID, paramGrid, fmt.Sprintf("%s|cases=%v|flush=%d\x00%s", r.cfg.TimingMode, cases, r.cfg.FlushBytes, baseSrc))
 				if useEagle {
 					var specs []evo.ParamSpec
 					for _, k := range orderedParamKeys(paramGrid) {

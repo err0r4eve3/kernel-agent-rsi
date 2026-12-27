@@ -474,3 +474,15 @@ func TestEpisodeArchMetadataIndexed(t *testing.T) {
 	}
 	check("reindex")
 }
+
+func TestOpenRejectsDisabledSentinels(t *testing.T) {
+	dir := t.TempDir()
+	for _, sentinel := range []string{"disabled", "none", "off", "false", "/dev/null"} {
+		if _, err := Open(sentinel, nil); err == nil {
+			t.Fatalf("Open(%q) should fail closed", sentinel)
+		}
+		if _, err := os.Stat(filepath.Join(dir, sentinel)); err == nil {
+			t.Fatalf("sentinel dir %q must not be created", sentinel)
+		}
+	}
+}

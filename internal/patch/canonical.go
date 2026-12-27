@@ -97,18 +97,122 @@ func StripSourceComments(src string) string {
 	return b.String()
 }
 
-// CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)
-// while preserving string literals, trimming whitespace, and dropping blank lines, then returns
-// its SHA-256 hex digest. Detects comment-only or whitespace-only no-op edits before GPU runs.
-func CanonicalCodeHash(src string) string {
-	stripped := StripSourceComments(src)
-	var lines []string
-	for _, ln := range strings.Split(stripped, "\n") {
-		flat := strings.Join(strings.Fields(ln), " ")
-		if flat != "" {
-			lines = append(lines, flat)
+// normalizeStrippedSource collapses non-literal horizontal whitespace and drops blank lines
+// while preserving string literals verbatim (including Python triple-quoted strings) and,
+// when keepIndent is true, preserving leading indentation on non-blank lines.
+func normalizeStrippedSource(stripped string, keepIndent bool) string {
+	n := len(stripped)
+	var out strings.Builder
+	out.Grow(n)
+	var line strings.Builder
+	wroteAnyLine := false
+
+	writeLine := func() {
+		if line.Len() == 0 {
+			return
 		}
+		if wroteAnyLine {
+			out.WriteByte('\n')
+		}
+		out.WriteString(line.String())
+		line.Reset()
+		wroteAnyLine = true
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+
+	atLineStart := true
+	pendingWS := false
+	for i := 0; i < n; i++ {
+		c := stripped[i]
+		// Python triple-quoted string literal: copy verbatim including internal whitespace and newlines.
+		if (c == '"' || c == '\'') && i+2 < n && stripped[i+1] == c && stripped[i+2] == c {
+			q := c
+			if pendingWS {
+				line.WriteByte(' ')
+				pendingWS = false
+			}
+			line.WriteByte(q)
+			line.WriteByte(q)
+			line.WriteByte(q)
+			i += 3
+			for i < n {
+				ch := stripped[i]
+				line.WriteByte(ch)
+				if ch == '\\' && i+1 < n {
+					i++
+					line.WriteByte(stripped[i])
+				} else if ch == q && i+2 < n && stripped[i+1] == q && stripped[i+2] == q {
+					line.WriteByte(q)
+					line.WriteByte(q)
+					i += 2
+					break
+				}
+				i++
+			}
+			atLineStart = false
+			continue
+		}
+		// Single- or double-quoted string literal: copy verbatim including internal spaces.
+		if c == '"' || c == '\'' {
+			q := c
+			if pendingWS {
+				line.WriteByte(' ')
+				pendingWS = false
+			}
+			line.WriteByte(q)
+			i++
+			for i < n {
+				ch := stripped[i]
+				line.WriteByte(ch)
+				if ch == '\\' && i+1 < n {
+					i++
+					line.WriteByte(stripped[i])
+				} else if ch == q {
+					break
+				}
+				i++
+			}
+			atLineStart = false
+			continue
+		}
+		if c == '\n' {
+			pendingWS = false
+			if !atLineStart {
+				writeLine()
+			}
+			line.Reset()
+			atLineStart = true
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' {
+			if atLineStart {
+				if keepIndent && c != '\r' {
+					line.WriteByte(c)
+				}
+				continue
+			}
+			pendingWS = true
+			continue
+		}
+		if pendingWS {
+			line.WriteByte(' ')
+			pendingWS = false
+		}
+		line.WriteByte(c)
+		atLineStart = false
+	}
+	if !atLineStart {
+		writeLine()
+	}
+	return out.String()
+}
+
+// CanonicalCodeHash normalizes Python/C/C++/CUDA source by stripping comments (#, //, /* */)
+// while preserving string literals (and Python indentation), trimming trailing whitespace,
+// and dropping blank lines, then returns its SHA-256 hex digest.
+func CanonicalCodeHash(src string) string {
+	isPy := IsPython(src)
+	stripped := StripSourceComments(src)
+	norm := normalizeStrippedSource(stripped, isPy)
+	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:])
 }

@@ -135,6 +135,27 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 	return out, rows.Err()
 }
 
+// SweepGPUMeterSlot marks scheduler_jobs rows that meter uncached GPU time spent inside campaign_sweep.
+// Keeping this on scheduler_jobs preserves SQLite Schema 14 while feeding GetCampaignUsage.
+const SweepGPUMeterSlot = "sweep-gpu-meter"
+
+// RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so
+// campaign GPU budgets account for sweep trials that never become submissions.
+func (d *DB) RecordSweepGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
+	if durationMs <= 0 {
+		durationMs = 1
+	}
+	return d.UpsertSchedulerJob(ctx, SchedulerJob{
+		JobID:           jobID,
+		CampaignID:      campaignID,
+		Kind:            "gpu",
+		Slot:            SweepGPUMeterSlot,
+		State:           "SUCCEEDED",
+		PreflightStatus: "metered",
+		DurationMs:      durationMs,
+	})
+}
+
 // UpsertSchedulerJob inserts or updates a scheduler job state receipt.
 func (d *DB) UpsertSchedulerJob(ctx context.Context, job SchedulerJob) error {
 	if d == nil || d.sql == nil {

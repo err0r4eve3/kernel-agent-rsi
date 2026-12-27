@@ -759,8 +759,8 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.AnchorCases = selectAnchorCasesWithSmoke(r.cfg.Cases, out.LaggingCases, o.Dir)
 	out.FailedDirections = r.failedDirections(hashContent(snap.parentSource))
 	if r.lh != nil {
-		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), 1200)
-		s.recordSessionRefs(ctx, o.Dir, recalledSessionRefs(r.lh)...)
+		out.PriorExperience = clipMiddle(strings.TrimSpace(r.lh.ActiveHint()), activeHintMaxBytes)
+		s.recordSessionRefs(ctx, o.Dir, filterVisibleExperienceRefs(out.PriorExperience, recalledSessionRefs(r.lh))...)
 	}
 	out.Workloads, out.WorkloadsPath = o.workloads()
 
@@ -2671,24 +2671,24 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 		}
 	}
 	_, _ = o.DB.CloseStaleSchedulerJobs(settleCtx, o.ID, "campaign closed: "+reason)
-	rep, err := o.report(settleCtx, store.Campaign{State: "closed", CloseReason: &reason})
+	rep, err := o.rawReport(settleCtx, store.Campaign{State: "closed", CloseReason: &reason})
 	if err != nil {
 		return nil, err
 	}
-	claimExtras := s.recordCloseReviews(settleCtx, o, rep, reason)
-	if err := o.applyClaimReview(settleCtx, &rep); err != nil {
+	claimGateOK, claimExtras, err := s.recordCloseReviews(settleCtx, o, rep, reason)
+	if err != nil {
 		return nil, err
+	}
+	if err := o.applyClaimReview(settleCtx, &rep, true); err != nil {
+		return nil, err
+	}
+	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" && !claimGateOK {
+		rep.Champion.Verdict = "NOT_SUPPORTED"
+		rep.Conclusion = fmt.Sprintf("%s passed its re-test, but the closing review did not confirm the claim.", rep.Champion.Champion)
 	}
 	var champion *string
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		champion = &rep.Champion.Champion
-	}
-	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
-		return nil, err
-	}
-	s.runCloseEpochRSI(settleCtx, o)
-	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
 	}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
@@ -2698,15 +2698,110 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if err := os.WriteFile(repPath, append(b, '\n'), 0o644); err != nil {
 		return nil, err
 	}
-	sealExtras := append([]string{repPath, filepath.Join(o.Dir, "workloads.json")}, claimExtras...)
+	sealExtras := []string{repPath}
+	if _, serr := os.Stat(filepath.Join(o.Dir, "workloads.json")); serr == nil {
+		sealExtras = append(sealExtras, filepath.Join(o.Dir, "workloads.json"))
+	}
+	sealExtras = append(sealExtras, claimExtras...)
 	if matches, _ := filepath.Glob(filepath.Join(o.Dir, "eval", "*", "paired.json")); len(matches) > 0 {
 		sealExtras = append(sealExtras, matches...)
 	}
-	_ = o.SealFiles(settleCtx, sealExtras...)
+	// Seal closing report and evidence BEFORE marking campaign closed or staging Dream,
+	// so any seal error leaves campaigns.state='active' and champion_node_id=NULL.
+	if err := o.SealFiles(settleCtx, sealExtras...); err != nil {
+		return nil, fmt.Errorf("seal closing report: %w", err)
+	}
+	if err := o.DB.UpdateCampaignProgress(settleCtx, o.ID, champion, 0, "closed", &reason); err != nil {
+		return nil, err
+	}
+	if frozenBudget, berr := o.budget(settleCtx); berr != nil {
+		return nil, berr
+	} else {
+		rep.Budget = frozenBudget
+	}
+	s.runCloseEpochRSI(settleCtx, o)
+	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
+		stageDreamOnConfirmedCampaign(settleCtx, o.DB, s.Root, o.spec.Optimize.MemoryRoot, o.ID)
+	}
 	return rep, nil
 }
 
-func buildClaimArtifactsFromPaired(pairedPath, outDir string, weights map[int]float64) (refPath, subPath string, proto store.Protocol, cells []store.ProtocolCell, err error) {
+func filterVisibleExperienceRefs(rendered string, refs []string) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if strings.HasPrefix(ref, "exp:") {
+			id := strings.TrimPrefix(ref, "exp:")
+			if id == "" || !strings.Contains(rendered, "[EXPERIENCE "+id+"]") {
+				continue
+			}
+			idx := strings.Index(rendered, "[EXPERIENCE "+id+"]")
+			rest := rendered[idx:]
+			if strings.Contains(rest, "...[") {
+				nl := strings.IndexByte(rest, '\n')
+				clip := strings.Index(rest, "...[")
+				if nl < 0 || clip < nl {
+					continue
+				}
+			}
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func frozenConfirmExpectations(o *openCampaign) (expectedCases []int, weights map[int]float64, minReplicates int) {
+	var spec CampaignSpec
+	if o != nil && strings.TrimSpace(o.contract.ConfigJSON) != "" {
+		_ = json.Unmarshal([]byte(o.contract.ConfigJSON), &spec)
+	}
+	opt := spec.Optimize
+	if o != nil {
+		if len(opt.Cases) == 0 {
+			opt.Cases = o.spec.Optimize.Cases
+		}
+		if len(opt.CaseWeights) == 0 {
+			opt.CaseWeights = o.spec.Optimize.CaseWeights
+		}
+		if opt.PairedProcs <= 0 {
+			opt.PairedProcs = o.spec.Optimize.PairedProcs
+		}
+	}
+	seen := make(map[int]bool, len(opt.Cases))
+	for _, cid := range opt.Cases {
+		if !seen[cid] {
+			seen[cid] = true
+			expectedCases = append(expectedCases, cid)
+		}
+	}
+	if len(expectedCases) == 0 && o != nil && o.Dir != "" {
+		if wb, err := os.ReadFile(filepath.Join(o.Dir, "workloads.json")); err == nil {
+			var wl adapter.WorkloadReport
+			if json.Unmarshal(wb, &wl) == nil {
+				for _, wc := range wl.Cases {
+					if !seen[wc.Case] {
+						seen[wc.Case] = true
+						expectedCases = append(expectedCases, wc.Case)
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(expectedCases)
+	weights = opt.CaseWeights
+	minReplicates = 3
+	if opt.PairedProcs > 0 {
+		minReplicates = max(3, min(4, opt.PairedProcs))
+	}
+	return expectedCases, weights, minReplicates
+}
+
+func buildClaimArtifactsWithPlan(pairedPath, outDir string, expectedCases []int, weights map[int]float64, minReplicates int) (refPath, subPath string, proto store.Protocol, cells []store.ProtocolCell, err error) {
+	if minReplicates < 3 {
+		minReplicates = 3
+	}
 	raw, err := os.ReadFile(pairedPath)
 	if err != nil {
 		return "", "", store.Protocol{}, nil, err
@@ -2720,40 +2815,67 @@ func buildClaimArtifactsFromPaired(pairedPath, outDir string, weights map[int]fl
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return "", "", store.Protocol{}, nil, err
 	}
+	if len(doc.Rows) == 0 {
+		return "", "", store.Protocol{}, nil, errors.New("paired.json has no rows")
+	}
+	expectedSet := make(map[int]bool, len(expectedCases))
+	for _, cid := range expectedCases {
+		expectedSet[cid] = true
+	}
 	refArt := campaign.ArtifactMeasurement{Cells: map[string][]float64{}}
 	subArt := campaign.ArtifactMeasurement{Cells: map[string][]float64{}}
-	minPairs := 0
+	seenCases := make(map[int]bool, len(doc.Rows))
+	caseOrder := make([]int, 0, len(doc.Rows))
 	for _, row := range doc.Rows {
-		if len(row.PairsUs) == 0 {
-			continue
+		if seenCases[row.Case] {
+			return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json contains duplicate case %d", row.Case)
 		}
-		var refs, subs []float64
-		for _, pair := range row.PairsUs {
-			if len(pair) < 2 {
-				continue
+		seenCases[row.Case] = true
+		if len(expectedSet) > 0 && !expectedSet[row.Case] {
+			return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json contains unexpected case %d", row.Case)
+		}
+		if len(row.PairsUs) == 0 {
+			return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json case %d has no pairs_us samples", row.Case)
+		}
+		refs := make([]float64, 0, len(row.PairsUs))
+		subs := make([]float64, 0, len(row.PairsUs))
+		for i, pair := range row.PairsUs {
+			if len(pair) != 2 {
+				return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json case %d pair %d must have exactly 2 values", row.Case, i)
+			}
+			if math.IsNaN(pair[0]) || math.IsInf(pair[0], 0) || pair[0] <= 0 ||
+				math.IsNaN(pair[1]) || math.IsInf(pair[1], 0) || pair[1] <= 0 {
+				return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json case %d pair %d contains invalid latency %v", row.Case, i, pair)
 			}
 			refs = append(refs, pair[0])
 			subs = append(subs, pair[1])
 		}
-		if len(refs) == 0 {
-			continue
-		}
-		if minPairs == 0 || len(refs) < minPairs {
-			minPairs = len(refs)
+		if len(refs) < minReplicates {
+			return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json case %d has %d replicates (< required %d)", row.Case, len(refs), minReplicates)
 		}
 		key := strconv.Itoa(row.Case)
 		refArt.Cells[key] = refs
 		subArt.Cells[key] = subs
+		caseOrder = append(caseOrder, row.Case)
+	}
+	if len(expectedCases) > 0 {
+		for _, cid := range expectedCases {
+			if !seenCases[cid] {
+				return "", "", store.Protocol{}, nil, fmt.Errorf("paired.json missing required case %d", cid)
+			}
+		}
+		caseOrder = expectedCases
+	} else {
+		slices.Sort(caseOrder)
+	}
+	for _, cid := range caseOrder {
 		w := 1.0
 		if weights != nil {
-			if cw, ok := weights[row.Case]; ok && cw > 0 {
+			if cw, ok := weights[cid]; ok && cw > 0 {
 				w = cw
 			}
 		}
-		cells = append(cells, store.ProtocolCell{CellIndex: row.Case, Label: fmt.Sprintf("case-%d", row.Case), Weight: w})
-	}
-	if len(cells) == 0 || minPairs == 0 {
-		return "", "", store.Protocol{}, nil, errors.New("paired.json has no valid pairs_us rows")
+		cells = append(cells, store.ProtocolCell{CellIndex: cid, Label: fmt.Sprintf("case-%d", cid), Weight: w})
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return "", "", store.Protocol{}, nil, err
@@ -2776,16 +2898,16 @@ func buildClaimArtifactsFromPaired(pairedPath, outDir string, weights map[int]fl
 	}
 	proto = store.Protocol{
 		Direction:     "minimize",
-		MinReplicates: minPairs,
+		MinReplicates: minReplicates,
 		MinWinPct:     0.01,
 		NoiseFloorPct: 0.0,
 	}
 	return refPath, subPath, proto, cells, nil
 }
 
-func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaign, rep CampaignReport, closeReason string) []string {
+func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaign, rep CampaignReport, closeReason string) (bool, []string, error) {
 	if o == nil || o.DB == nil {
-		return nil
+		return false, nil, errors.New("cannot record close reviews: ledger database is nil")
 	}
 	remBudget := 0
 	if rep.Budget.MaxSubmissions != nil {
@@ -2807,65 +2929,77 @@ func (s *CampaignService) recordCloseReviews(ctx context.Context, o *openCampaig
 		BudgetRemaining:  remBudget,
 	}); err != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "review:stop_failed", err)
+		return false, nil, fmt.Errorf("record stop review: %w", err)
 	}
-	var extraFiles []string
-	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-		if sealErr := o.VerifySealed(ctx); sealErr != nil {
-			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: "seal check failed: " + sealErr.Error(), TracedTo: "close_claim_gate"}})
-			if _, err := o.DB.InsertReview(ctx, store.Review{
-				CampaignID:   o.ID,
-				Kind:         "claim",
-				Reviewer:     store.ReviewerCloseGate,
-				TargetID:     rep.Champion.Champion,
-				Verdict:      "NOT_SUPPORTED",
-				Passed:       false,
-				FindingsJSON: string(fb),
-			}); err != nil {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
-			}
-			return nil
-		}
-		pairedPath := filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion, "paired.json")
-		refArtPath, subArtPath, proto, cells, berr := buildClaimArtifactsFromPaired(pairedPath, filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion), o.spec.Optimize.CaseWeights)
-		if berr != nil {
-			fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: "confirm raw artifact missing or invalid: " + berr.Error(), TracedTo: pairedPath}})
-			if _, err := o.DB.InsertReview(ctx, store.Review{
-				CampaignID:   o.ID,
-				Kind:         "claim",
-				Reviewer:     store.ReviewerCloseGate,
-				TargetID:     rep.Champion.Champion,
-				Verdict:      "NOT_SUPPORTED",
-				Passed:       false,
-				FindingsJSON: string(fb),
-			}); err != nil {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
-			}
-			return nil
-		}
-		extraFiles = append(extraFiles, refArtPath, subArtPath)
-		if _, err := campaign.ReviewClaim(ctx, o.DB, campaign.ClaimReviewRequest{
-			CampaignID:        o.ID,
-			Reviewer:          store.ReviewerCloseGate,
-			TargetID:          rep.Champion.Champion,
-			Claim:             rep.Conclusion,
-			ClaimedDeltaPct:   rep.Champion.GainPct,
-			ClaimTolerancePct: 0.5,
-			SubjectArtifact:   subArtPath,
-			ReferenceArtifact: refArtPath,
-			SealRoot:          "/",
-			Protocol:          proto,
-			Cells:             cells,
-			UseMedian:         true,
-			ObjectiveMode:     objectiveName(cmp.Or(strings.TrimSpace(o.spec.Optimize.ObjectiveMode), "geomean")), // as in campaignRunConfig
+	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
+		return true, nil, nil
+	}
+	insertReject := func(finding, tracedTo string) error {
+		fb, _ := json.Marshal([]campaign.Finding{{Severity: "CRITICAL", Finding: finding, TracedTo: tracedTo}})
+		if _, err := o.DB.InsertReview(ctx, store.Review{
+			CampaignID:   o.ID,
+			Kind:         "claim",
+			Reviewer:     store.ReviewerCloseGate,
+			TargetID:     rep.Champion.Champion,
+			Verdict:      "NOT_SUPPORTED",
+			Passed:       false,
+			FindingsJSON: string(fb),
 		}); err != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_failed", err)
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_insert_failed", err)
+			return fmt.Errorf("persist close-gate rejection: %w", err)
 		}
+		return nil
 	}
-	return extraFiles
+	if sealErr := o.VerifySealed(ctx); sealErr != nil {
+		if err := insertReject("seal check failed: "+sealErr.Error(), "close_claim_gate"); err != nil {
+			return false, nil, err
+		}
+		return false, nil, nil
+	}
+	confirmDir := filepath.Join(o.Dir, "eval", "confirm-"+rep.Champion.Champion)
+	pairedPath := filepath.Join(confirmDir, "paired.json")
+	expectedCases, weights, minReplicates := frozenConfirmExpectations(o)
+	refArtPath, subArtPath, proto, cells, berr := buildClaimArtifactsWithPlan(pairedPath, confirmDir, expectedCases, weights, minReplicates)
+	if berr != nil {
+		if err := insertReject("confirm raw artifact missing or invalid: "+berr.Error(), pairedPath); err != nil {
+			return false, nil, err
+		}
+		return false, nil, nil
+	}
+	extraFiles := []string{refArtPath, subArtPath}
+	if err := o.SealFiles(ctx, append([]string{pairedPath}, extraFiles...)...); err != nil {
+		if ierr := insertReject("seal claim artifacts failed: "+err.Error(), "close_claim_gate"); ierr != nil {
+			return false, nil, ierr
+		}
+		return false, nil, nil
+	}
+	res, err := campaign.ReviewClaim(ctx, o.DB, campaign.ClaimReviewRequest{
+		CampaignID:        o.ID,
+		Reviewer:          store.ReviewerCloseGate,
+		TargetID:          rep.Champion.Champion,
+		Claim:             rep.Conclusion,
+		ClaimedDeltaPct:   rep.Champion.GainPct,
+		ClaimTolerancePct: 0.5,
+		SubjectArtifact:   subArtPath,
+		ReferenceArtifact: refArtPath,
+		SealRoot:          "/",
+		Protocol:          proto,
+		Cells:             cells,
+		UseMedian:         true,
+		ObjectiveMode:     objectiveName(cmp.Or(strings.TrimSpace(o.spec.Optimize.ObjectiveMode), "geomean")), // as in campaignRunConfig
+	})
+	if err != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "review:claim_failed", err)
+		return false, extraFiles, fmt.Errorf("record claim review: %w", err)
+	}
+	if res.ReviewID <= 0 || !res.Passed || res.Verdict != "CONFIRMED" {
+		return false, extraFiles, nil
+	}
+	return true, extraFiles, nil
 }
 
-// report builds the result of the campaign from the ledger alone.
-func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignReport, error) {
+// rawReport builds the campaign result from the ledger without applying close-gate claim withdrawal.
+func (o *openCampaign) rawReport(ctx context.Context, c store.Campaign) (CampaignReport, error) {
 	out := CampaignReport{Campaign: o.ID, State: c.State, Counts: make(map[string]int), Conclusion: "No verified improvement over the baseline."}
 	var err error
 	if out.Budget, err = o.budget(ctx); err != nil {
@@ -2909,26 +3043,50 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	case c.CloseReason != nil && strings.HasPrefix(*c.CloseReason, "abandoned"):
 		out.Conclusion = "Abandoned: no candidate was re-tested."
 	}
-	return out, o.applyClaimReview(ctx, &out)
+	return out, nil
 }
 
-// applyClaimReview withdraws a confirmed champion whose claim the close gate could not reproduce from the raw
-// samples. LastConfirm keeps the original outcome of the re-test.
-func (o *openCampaign) applyClaimReview(ctx context.Context, rep *CampaignReport) error {
+// report builds the result of the campaign from the ledger alone.
+func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignReport, error) {
+	out, err := o.rawReport(ctx, c)
+	if err != nil {
+		return out, err
+	}
+	return out, o.applyClaimReview(ctx, &out, false)
+}
+
+// applyClaimReview withdraws a confirmed champion whose claim the close gate did not positively
+// confirm (when requirePositive is true) or explicitly rejected from the raw samples.
+// LastConfirm keeps the original outcome of the re-test.
+func (o *openCampaign) applyClaimReview(ctx context.Context, rep *CampaignReport, requirePositive bool) error {
 	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
 		return nil
 	}
-	rejected, err := o.DB.RejectedClaim(ctx, o.ID, rep.Champion.Champion)
-	if err != nil || rejected == nil {
+	latest, err := o.DB.LatestCloseGateClaim(ctx, o.ID, rep.Champion.Champion)
+	if err != nil {
 		return err
 	}
+	if latest == nil {
+		if requirePositive {
+			rep.Champion.Verdict = "NOT_SUPPORTED"
+			rep.Conclusion = fmt.Sprintf("%s passed its re-test, but no closing review record was persisted.", rep.Champion.Champion)
+		}
+		return nil
+	}
+	if latest.Passed && latest.Verdict == "CONFIRMED" {
+		return nil
+	}
 	var findings []campaign.Finding
-	_ = json.Unmarshal([]byte(rejected.FindingsJSON), &findings)
+	_ = json.Unmarshal([]byte(latest.FindingsJSON), &findings)
 	why := "see review list"
 	if len(findings) > 0 {
 		why = findings[0].Finding
 	}
-	rep.Champion.Verdict = rejected.Verdict
+	if latest.Verdict != "" && latest.Verdict != "CONFIRMED" {
+		rep.Champion.Verdict = latest.Verdict
+	} else {
+		rep.Champion.Verdict = "NOT_SUPPORTED"
+	}
 	rep.Conclusion = fmt.Sprintf("%s passed its re-test, but the closing review does not support the claim: %s", rep.Champion.Champion, why)
 	return nil
 }

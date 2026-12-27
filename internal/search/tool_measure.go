@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -32,10 +33,43 @@ const (
 )
 
 type quickEvalParentKey struct{}
+type sweepGPUMeterKey struct{}
 
 type quickEvalParent struct {
 	id  string
 	src string
+}
+
+func withSweepGPUMeter(ctx context.Context, fn func(elapsed time.Duration)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sweepGPUMeterKey{}, fn)
+}
+
+func recordSweepGPUMeter(ctx context.Context, elapsed time.Duration) {
+	if fn, ok := ctx.Value(sweepGPUMeterKey{}).(func(time.Duration)); ok && fn != nil {
+		fn(elapsed)
+	}
+}
+
+// auditOracleOut enforces fail-closed oracle verification (missing/unreadable files, nil verifier,
+// and IPC errors all fail correctness instead of passing silently).
+func (r *optimizeRun) auditOracleOut(path string) (bool, string) {
+	if strings.TrimSpace(path) == "" {
+		return true, ""
+	}
+	if r.cfg.Verifier == nil {
+		return false, "oracle verifier not configured"
+	}
+	oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, path, r.cfg.OracleConfig)
+	if oerr != nil {
+		return false, "oracle sample unreadable: " + oerr.Error()
+	}
+	if !oa.Passed {
+		return false, strings.Join(oa.Reasons, "; ")
+	}
+	return true, ""
 }
 
 func withQuickEvalParent(ctx context.Context, id, src string) context.Context {
@@ -116,8 +150,11 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 		effFlush = funnel.RecommendedFlushBytes(r.cfg.ArchSpec)
 	}
 	if route == routeSingle {
+		started := time.Now()
+		ranAny := false
 		out.results = make(map[int]adapter.MeasureResult, len(cases))
 		for i, cid := range cases {
+			ranAny = true
 			mr, err := r.cfg.Adapter.Measure(adapter.MeasureRequest{
 				Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Case: cid, Mode: "public",
 				Seed: r.cfg.Seed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
@@ -126,6 +163,9 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 			if err != nil {
 				out.missing[cid] = err.Error()
 				if stopsRun(ctx, err) { // says nothing about the source
+					if ranAny {
+						recordSweepGPUMeter(ctx, time.Since(started))
+					}
 					return out, err
 				}
 				continue
@@ -138,6 +178,9 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 				break
 			}
 		}
+		if ranAny {
+			recordSweepGPUMeter(ctx, time.Since(started))
+		}
 		return out, ctx.Err()
 	}
 	req := adapter.MultiMeasureRequest{
@@ -145,12 +188,14 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 		Seed: r.cfg.Seed, Samples: samples, TimingMode: r.cfg.TimingMode,
 		FlushBytes: effFlush, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 	}
+	started := time.Now()
 	var err error
 	if route == routeResident {
 		out.results, err = r.cfg.T1Resident.MeasureMulti(req)
 	} else {
 		out.results, err = r.cfg.Adapter.MeasureMulti(req)
 	}
+	recordSweepGPUMeter(ctx, time.Since(started))
 	for _, cid := range cases {
 		if _, ok := out.results[cid]; !ok {
 			out.missing[cid] = "the adapter returned no result for this case"
@@ -439,9 +484,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			fail(cid, mr.ErrorStage, msg)
 			continue
 		}
-		if mr.OracleOutPath != "" && r.cfg.Verifier != nil {
-			if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, mr.OracleOutPath, nil); oerr == nil && !oa.Passed {
-				fail(cid, "oracle", strings.Join(oa.Reasons, "; ")+" (hint: keep intermediate activations/products in float32 — e.g. use tl.sigmoid/tl.math.exp and cast to bf16/fp16 only once at final store)")
+		if mr.OracleOutPath != "" {
+			if okOracle, why := r.auditOracleOut(mr.OracleOutPath); !okOracle {
+				fail(cid, "oracle", why+" (hint: keep intermediate activations/products in float32 — e.g. use tl.sigmoid/tl.math.exp and cast to bf16/fp16 only once at final store)")
 				continue
 			}
 		}

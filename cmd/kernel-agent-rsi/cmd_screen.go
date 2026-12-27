@@ -96,7 +96,7 @@ func cmdScreen(args []string) error {
 	}
 	defer c.Close()
 	var st *memory.Store
-	if *memRoot != "" {
+	if *memRoot != "" && !store.IsDisabledPath(*memRoot) {
 		st, err = memory.Open(*memRoot, c)
 		if err != nil {
 			return err

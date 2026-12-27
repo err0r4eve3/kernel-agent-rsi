@@ -564,6 +564,9 @@ func (e *EagleOptimizer) LoadFromStore(ctx context.Context, db *store.DB, studyI
 		if err != nil {
 			return err
 		}
+		if !e.space.acceptsExact(dna) {
+			continue
+		}
 		clean := e.space.Sanitize(e.rng, dna)
 		f := Firefly{
 			ID:           r.FlyID,

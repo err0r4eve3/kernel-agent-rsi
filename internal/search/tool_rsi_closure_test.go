@@ -165,7 +165,7 @@ func TestBuildClaimArtifactsAndReviewClaimDetectsTamper(t *testing.T) {
 	if err := os.WriteFile(pairedPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	refP, subP, proto, cells, err := buildClaimArtifactsFromPaired(pairedPath, dir, nil)
+	refP, subP, proto, cells, err := buildClaimArtifactsWithPlan(pairedPath, dir, []int{1, 2}, nil, 3)
 	if err != nil {
 		t.Fatal(err)
 	}

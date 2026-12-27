@@ -246,3 +246,18 @@ func TestFrozenSelectionRejectsSingleTaskRegressionUnderZeroScoreAllowance(t *te
 		t.Fatalf("expected frozen selection regression diagnostic, got regressions=%d reasons=%v", rec.Regressions, rec.Reasons)
 	}
 }
+
+func TestEfficiencyGateRejectsMissingTokenAccounting(t *testing.T) {
+	base := SummarizeCaseMetrics("base", map[int]HarnessCaseMetric{0: {Score: 1, InputTokens: 1000, Calls: 1}}, 1)
+	missing := SummarizeCaseMetrics("cand", map[int]HarnessCaseMetric{0: {Score: 1}}, 1)
+	if ok, j, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.0, true); ok || j.MissingTokenJointTasks != 1 || reason == "" {
+		t.Fatalf("expected missing token accounting rejected under joint savings, got ok=%v joint=%+v reason=%q", ok, j, reason)
+	}
+	if ok, _, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.03, false); ok || reason == "" {
+		t.Fatalf("expected missing token accounting rejected against billed baseline, got ok=%v reason=%q", ok, reason)
+	}
+	verifiedZero := SummarizeCaseMetrics("zero", map[int]HarnessCaseMetric{0: {Score: 1, ZeroTokensVerified: true}}, 1)
+	if ok, j, reason := CheckCandidateEfficiencyGate("zero", base, verifiedZero, 1, 1.0, true); !ok || j.MissingTokenJointTasks != 0 {
+		t.Fatalf("expected ZeroTokensVerified candidate allowed, got ok=%v joint=%+v reason=%q", ok, j, reason)
+	}
+}

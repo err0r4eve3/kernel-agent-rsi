@@ -264,3 +264,37 @@ func TestRegressionGateCascadeAndStore(t *testing.T) {
 		t.Fatalf("expected reloaded best=breakthrough, got %+v", reloaded.Best())
 	}
 }
+
+func TestEagleLoadFromStoreSkipsIncompatibleSpace(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mk := func(name string, vals ...string) *EagleOptimizer {
+		o, err := NewEagleOptimizer(Space{Params: []ParamSpec{
+			{Name: name, Type: ParamCategorical, Categories: vals},
+			{Name: "W", Type: ParamCategorical, Categories: []string{"1", "2", "4"}},
+		}}, EagleConfig{WarmupTrials: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	first := mk("BLOCK", "64", "128", "256")
+	for i := 0; i < 6; i++ {
+		id, p, d := first.Suggest()
+		first.Update(id, p, d, float64(i), true)
+	}
+	if err := first.SaveToStore(ctx, db, "sweep:c1:root"); err != nil {
+		t.Fatal(err)
+	}
+	second := mk("CHUNK", "7", "9", "11")
+	if err := second.LoadFromStore(ctx, db, "sweep:c1:root"); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.pool) != 0 || second.bestFly != nil || second.nextTrial != 0 {
+		t.Fatalf("incompatible space reused stale flies: pool=%d best=%+v nextTrial=%d", len(second.pool), second.bestFly, second.nextTrial)
+	}
+}

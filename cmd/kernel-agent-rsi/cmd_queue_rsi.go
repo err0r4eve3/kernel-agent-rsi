@@ -175,7 +175,7 @@ func cmdMCP(args []string) error {
 	memRoot := *root
 	if !rootExplicit {
 		memRoot = store.MemoryDir(campaigns.Root)
-		if scope.MemoryRoot != "" && !store.IsDisabledPath(scope.MemoryRoot) {
+		if scope.MemoryRoot != "" {
 			memRoot = scope.MemoryRoot
 		}
 	}
@@ -185,11 +185,14 @@ func cmdMCP(args []string) error {
 		return err
 	}
 	defer c.Close()
-	st, err := memory.Open(memRoot, c)
-	if err != nil {
-		return err
+	var st *memory.Store
+	if !store.IsDisabledPath(memRoot) {
+		st, err = memory.Open(memRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
 	}
-	defer st.Close()
 	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
 	if err != nil {
 		return err

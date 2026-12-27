@@ -112,7 +112,7 @@ func cmdMemory(args []string) error {
 		if cctx, hasCamp, err = resolveCLIActiveCampaign(); err != nil {
 			return err
 		}
-		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
+		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" {
 			o.root = cctx.scope.MemoryRoot
 		}
 	}

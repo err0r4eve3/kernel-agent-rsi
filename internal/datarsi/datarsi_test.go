@@ -399,3 +399,80 @@ func TestIngestMemoryStorePreservesPerEpisodeArch(t *testing.T) {
 		t.Fatalf("arch tags=%v, want ep-amd=gfx1100 and ep-nv=sm_89", got)
 	}
 }
+
+func TestIndependentTrialsDoNotMergeByControlFilename(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := store.Open(store.CampaignsDBPath(tmp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ms, err := memory.Open(filepath.Join(tmp, "mem"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	for _, ep := range []memory.EpisodeInput{
+		{ID: "ep-a", Kind: "experiment", Parent: "baseline.py", Verdict: "COMPILE_ERROR", Summary: "bad syntax"},
+		{ID: "ep-b", Kind: "experiment", Parent: "baseline.py", Verdict: "GAIN", Summary: "clean gain"},
+	} {
+		if _, err := ms.AppendEpisode(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := IngestMemoryStore(ctx, db, ms, IngestOptions{CampaignID: "c-ind"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ListTrajectories(ctx, db, "c-ind")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]Trajectory{}
+	for _, tr := range got {
+		byID[tr.EpisodeID] = tr
+	}
+	if byID["ep-a"].ChainID == byID["ep-b"].ChainID {
+		t.Fatalf("independent trials sharing control filename merged into one chain: %+v vs %+v", byID["ep-a"], byID["ep-b"])
+	}
+	if byID["ep-b"].CompileRecovered {
+		t.Fatalf("independent trial ep-b falsely marked compile_recovered")
+	}
+
+	// Sibling batch pointing at the same external parent ID must also stay separate;
+	// descendants (A2 -> A -> ext) stay linked under A.
+	batch := []Trajectory{
+		{EpisodeID: "s1", ParentID: "ext-parent", Verdict: "COMPILE_ERROR"},
+		{EpisodeID: "s2", ParentID: "ext-parent", Verdict: "GAIN", SOLDelta: 0.4},
+		{EpisodeID: "s1-fix", ParentID: "s1", Verdict: "GAIN", SOLDelta: 0.3},
+	}
+	nChains, nRecov := computeChainReturns(batch, 0.9)
+	if nChains != 2 || nRecov != 1 || batch[0].ChainID != batch[2].ChainID || batch[0].ChainID == batch[1].ChainID {
+		t.Fatalf("unexpected chain link result: chains=%d recov=%d s1=%s s2=%s fix=%s", nChains, nRecov, batch[0].ChainID, batch[1].ChainID, batch[2].ChainID)
+	}
+
+	// Legacy DB rows merged via control filename are rebuilt cleanly on next ingest.
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().ExecContext(ctx, `
+		INSERT INTO datarsi_trajectories (episode_id, campaign_id, chain_id, turn_index, parent_id, verdict, original_verdict, compile_recovered, discounted_sol_return, created_at)
+		VALUES ('leg-a', 'c-leg', 'baseline.py', 1, 'baseline.py', 'COMPILE_ERROR', 'COMPILE_ERROR', 0, 0.77, '2026-12-27T00:00:00Z'),
+		       ('leg-b', 'c-leg', 'baseline.py', 1, 'baseline.py', 'GAIN', 'GAIN', 1, 0.90, '2026-12-27T00:00:01Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IngestTrajectories(ctx, db, nil, IngestOptions{CampaignID: "c-leg"}); err != nil {
+		t.Fatal(err)
+	}
+	leg, err := ListTrajectories(ctx, db, "c-leg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legByID := map[string]Trajectory{}
+	for _, tr := range leg {
+		legByID[tr.EpisodeID] = tr
+	}
+	if legByID["leg-a"].ChainID == legByID["leg-b"].ChainID || legByID["leg-b"].CompileRecovered {
+		t.Fatalf("legacy filename chain was not rebuilt: %+v vs %+v", legByID["leg-a"], legByID["leg-b"])
+	}
+}

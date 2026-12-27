@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"encoding/csv"
 	"fmt"
 	"os"
 	"regexp"
@@ -162,7 +163,7 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("rocm-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
-		return parseLastPercent("rocm-smi", string(res.Stdout))
+		return parseRocmUseOutput(string(res.Stdout), g.Config.DeviceIndex)
 	case "mx-smi":
 		res, err := proc.RunIsolated(ctx, proc.RunOptions{
 			Command: []string{"mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-usage"},
@@ -181,7 +182,112 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 	}
 }
 
+var rocmDevTokenRe = regexp.MustCompile(`(?i)\b(?:card\d+|gpu\[\d+\])\b`)
+
+func parsePercentCell(cell string) (int, bool, error) {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(cell), "%"))
+	if s == "" || strings.EqualFold(s, "n/a") || strings.EqualFold(s, "na") || s == "-" {
+		return 0, false, nil
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid utilization %q: %w", cell, err)
+	}
+	if v < 0 || v > 100 {
+		return 0, false, fmt.Errorf("utilization out of range [0, 100]: %d", v)
+	}
+	return v, true, nil
+}
+
+func parseRocmUseOutput(raw string, targetDevice int) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, fmt.Errorf("rocm-smi returned empty output")
+	}
+	r := csv.NewReader(strings.NewReader(raw))
+	r.FieldsPerRecord = -1
+	r.TrimLeadingSpace = true
+	records, err := r.ReadAll()
+	if err == nil && len(records) > 0 {
+		headerIdx, useCol, fallbackUseCol, devCol := -1, -1, -1, -1
+		for i, rec := range records {
+			for j, col := range rec {
+				low := strings.ToLower(strings.TrimSpace(col))
+				if useCol < 0 && strings.Contains(low, "gpu use") && !strings.Contains(low, "mem") {
+					headerIdx = i
+					useCol = j
+				} else if fallbackUseCol < 0 && !strings.Contains(low, "mem") && (strings.Contains(low, "use (%)") || low == "use%") {
+					headerIdx = i
+					fallbackUseCol = j
+				}
+				if devCol < 0 && low == "device" {
+					devCol = j
+				}
+			}
+			if useCol >= 0 || fallbackUseCol >= 0 {
+				if useCol < 0 {
+					useCol = fallbackUseCol
+				}
+				break
+			}
+		}
+		if headerIdx >= 0 && useCol >= 0 {
+			wantDev := ""
+			if targetDevice >= 0 {
+				wantDev = fmt.Sprintf("card%d", targetDevice)
+			}
+			foundAny := false
+			maxUse := 0
+			for _, rec := range records[headerIdx+1:] {
+				if useCol >= len(rec) {
+					continue
+				}
+				devName := ""
+				if devCol >= 0 && devCol < len(rec) {
+					devName = strings.ToLower(strings.TrimSpace(rec[devCol]))
+				}
+				if wantDev != "" && devCol >= 0 && devName != "" && devName == wantDev {
+					v, ok, perr := parsePercentCell(rec[useCol])
+					if perr != nil {
+						return 0, fmt.Errorf("rocm-smi %s: %w", devName, perr)
+					}
+					if ok {
+						return v, nil
+					}
+					return 0, fmt.Errorf("rocm-smi %s has empty GPU use cell", devName)
+				}
+				v, ok, perr := parsePercentCell(rec[useCol])
+				if perr != nil {
+					return 0, fmt.Errorf("rocm-smi: %w", perr)
+				}
+				if ok && (!foundAny || v > maxUse) {
+					maxUse = v
+					foundAny = true
+				}
+			}
+			if foundAny {
+				return maxUse, nil
+			}
+			return 0, fmt.Errorf("could not parse utilization percent from rocm-smi CSV %q", raw)
+		}
+	}
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		cleaned := rocmDevTokenRe.ReplaceAllString(lines[i], "")
+		if match := firstIntRe.FindString(cleaned); match != "" {
+			v, err := strconv.Atoi(match)
+			if err == nil && v >= 0 && v <= 100 {
+				return v, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("could not parse utilization percent from rocm-smi output %q", raw)
+}
+
 func parseLastPercent(backend, raw string) (int, error) {
+	if strings.EqualFold(strings.TrimSpace(backend), "rocm-smi") {
+		return parseRocmUseOutput(raw, -1)
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0, fmt.Errorf("%s returned empty output", backend)

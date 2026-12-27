@@ -381,6 +381,8 @@ func caseSpeedups(cand Candidate, baselineUs map[int]float64) map[int]float64 {
 	return out
 }
 
+const activeHintMaxBytes = 1200
+
 // RecallForMode fetches hardware/wave-width gated context ranked by Q1 (feasibility/fix)
 // or Q2 (latency gain) and tracks recalled pair IDs for outcome feedback decay.
 func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode string) string {
@@ -402,7 +404,7 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 		RetrievalMode:         mode,
 		StrictHardwareVeto:    lh.archTag != "" || lh.waveWidth > 0,
 		Scope:                 "global",
-		MaxBytes:              2400,
+		MaxBytes:              activeHintMaxBytes,
 		MaxPairs:              3,
 		MaxPitfalls:           4,
 		MaxBullets:            5,
@@ -419,7 +421,7 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 			RetrievalMode:         mode,
 			StrictHardwareVeto:    true,
 			Scope:                 "global",
-			MaxBytes:              2400,
+			MaxBytes:              activeHintMaxBytes,
 			MaxPairs:              3,
 			MaxPitfalls:           4,
 			MaxBullets:            5,

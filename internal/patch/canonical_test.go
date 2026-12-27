@@ -29,4 +29,16 @@ func TestCanonicalCodeHashStripsPythonAndCComments(t *testing.T) {
 	if CanonicalCodeHash(cBase) == CanonicalCodeHash(cChanged) {
 		t.Fatalf("preprocessor #define change should change canonical hash")
 	}
+
+	pyInLoop := "def f():\n    for i in range(3):\n        x = i\n        return x\n"
+	pyOutLoop := "def f():\n    for i in range(3):\n        x = i\n    return x\n"
+	if CanonicalCodeHash(pyInLoop) == CanonicalCodeHash(pyOutLoop) {
+		t.Fatalf("Python indentation change (return inside vs outside loop) must change canonical hash")
+	}
+
+	pyStr1 := "def f():\n    return \"a   b\"\n"
+	pyStr2 := "def f():\n    return \"a b\"\n"
+	if CanonicalCodeHash(pyStr1) == CanonicalCodeHash(pyStr2) {
+		t.Fatalf("whitespace inside string literal must change canonical hash")
+	}
 }

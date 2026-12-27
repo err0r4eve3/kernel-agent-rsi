@@ -539,8 +539,21 @@ func TestDisabledMemoryRootIsNotADirectory(t *testing.T) {
 	f := newCampaignFixture(t)
 	f.cfg = f.write("off.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"disabled"}`)
 	f.start()
-	callText(t, f.serve("--tools", "campaign"), "hw_record", map[string]any{"campaign": "c1", "profile_id": "p1", "kind": "finding", "summary": "cliff", "status": "tentative"})
-	if _, err := os.Stat(filepath.Join(f.dir, "disabled")); err == nil {
-		t.Fatal(`memory_root "disabled" became a directory`)
+	got := callText(t, f.serve("--tools", "campaign"), "hw_record", map[string]any{"campaign": "c1", "profile_id": "p1", "kind": "finding", "summary": "cliff", "status": "tentative"})
+	if !strings.HasPrefix(got, "ERROR ") || !strings.Contains(got, "memory store not configured") {
+		t.Fatalf("expected disabled hw_record error, got %s", got)
+	}
+	for _, forbidden := range []string{filepath.Join(f.dir, "disabled"), filepath.Join(f.root, "memory", "hardware", "p1.json")} {
+		if _, err := os.Stat(forbidden); err == nil {
+			t.Fatalf("disabled memory_root must not create or write %s", forbidden)
+		}
+	}
+	cmd := f.command("hw", "record", "--id", "p1", "--finding", "cliff", "--status", "tentative")
+	cmd.Env = append(cmd.Env, "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN=c1")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "disabled") {
+		t.Fatalf("CLI hw record with disabled memory_root should fail closed, err=%v out=%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "memory", "hardware", "p1.json")); err == nil {
+		t.Fatalf("CLI hw record polluted default memory dir")
 	}
 }

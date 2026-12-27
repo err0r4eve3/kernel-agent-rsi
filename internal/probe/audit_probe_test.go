@@ -61,3 +61,20 @@ func TestLivenessProbeDetectsExpiredHeartbeatAndPIDReuse(t *testing.T) {
 		t.Fatalf("expected mismatched job.cmd to detect PID reuse as EXITED_WITHOUT_CODE, got %+v", stReuse)
 	}
 }
+
+func TestParseRocmUseCSVByColumn(t *testing.T) {
+	got, err := parseLastPercent("rocm-smi", "device,GPU use (%)\ncard0,99")
+	if err != nil || got != 99 {
+		t.Fatalf("card0,99 => got=%d err=%v, want 99", got, err)
+	}
+	multi := "device,GPU memory use (%),GPU use (%)\ncard0,12,\ncard1,8,87\n"
+	if v, err := parseRocmUseOutput(multi, 1); err != nil || v != 87 {
+		t.Fatalf("multi card1 => got=%d err=%v, want 87", v, err)
+	}
+	if _, err := parseRocmUseOutput(multi, 0); err == nil {
+		t.Fatalf("expected empty GPU use cell for card0 to return error")
+	}
+	if v, err := parseRocmUseOutput(multi, -1); err != nil || v != 87 {
+		t.Fatalf("multi max => got=%d err=%v, want 87", v, err)
+	}
+}

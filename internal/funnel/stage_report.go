@@ -5,14 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // checkPhysics cross-checks timed cases that have CaseSpecs against ByteFloor and Roofline.
-func (s *screenRun) checkPhysics() {
+// It returns true when any verdict was altered so the caller can recompute aggregate, UQ, and Markdown.
+func (s *screenRun) checkPhysics() bool {
 	cfg, rep := &s.cfg, &s.rep
+	changed := false
 	if len(cfg.CaseSpecs) > 0 {
 		for i := range rep.Verdicts {
 			v := rep.Verdicts[i]
@@ -38,6 +42,7 @@ func (s *screenRun) checkPhysics() {
 					if rep.Reason == "" {
 						rep.Reason = msg
 					}
+					changed = true
 					continue
 				}
 				if rep.ByteFloorReports == nil {
@@ -50,6 +55,7 @@ func (s *screenRun) checkPhysics() {
 					rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
 					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
 					rep.Reason = msg
+					changed = true
 				}
 			}
 			if spec.Bytes > 0 && spec.BandwidthGbps > 0 && spec.PeakGflops > 0 {
@@ -62,6 +68,7 @@ func (s *screenRun) checkPhysics() {
 					if rep.Reason == "" {
 						rep.Reason = msg
 					}
+					changed = true
 					continue
 				}
 				if rep.RooflineReports == nil {
@@ -76,10 +83,63 @@ func (s *screenRun) checkPhysics() {
 					if rep.Reason == "" {
 						rep.Reason = msg
 					}
+					changed = true
 				}
 			}
 		}
 	}
+	return changed
+}
+
+// renderVerdictMarkdown mirrors crates/karsi-core/src/verdict.rs:render_verdict_markdown
+// so VERDICT.md stays consistent after post-verdict physics overrides.
+func renderVerdictMarkdown(results []verify.VerdictResult, title string) string {
+	lines := []string{
+		"# " + title,
+		"",
+		"| Case | Verdict | Control (us) | Candidate (us) | Reduction | Margin | Pairs | Reason |",
+		"|---|---|---:|---:|---:|---:|---:|---|",
+	}
+	counts := make(map[string]int)
+	for _, r := range results {
+		ctrl := "—"
+		if r.ControlUs != nil {
+			ctrl = fmt.Sprintf("%.3f", *r.ControlUs)
+		}
+		cand := "—"
+		if r.CandidateUs != nil {
+			cand = fmt.Sprintf("%.3f", *r.CandidateUs)
+		}
+		red := "—"
+		if r.MeanReductionPct != nil {
+			red = fmt.Sprintf("%+.2f%%", *r.MeanReductionPct)
+		}
+		mrg := "—"
+		if r.MarginPct != nil {
+			mrg = fmt.Sprintf("±%.2f%%", *r.MarginPct)
+		}
+		reason := strings.ReplaceAll(strings.Join(r.Reasons, "; "), "|", "\\|")
+		caseStr := fmt.Sprintf("%v", r.Case)
+		lines = append(lines, fmt.Sprintf("| %s | `%s` | %s | %s | %s | %s | %d | %s |",
+			caseStr, r.Verdict, ctrl, cand, red, mrg, r.NPairs, reason))
+		counts[r.Verdict]++
+	}
+	lines = append(lines, "")
+	summary := "none"
+	if len(counts) > 0 {
+		keys := make([]string, 0, len(counts))
+		for k := range counts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+		}
+		summary = strings.Join(parts, ", ")
+	}
+	lines = append(lines, "Summary: "+summary)
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // updateUQ feeds audit losses into CRC calibration and the drift monitor.

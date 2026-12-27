@@ -288,7 +288,11 @@ func Start(attemptDir string) (StatusResult, error) {
 		prefix = spec.WaitIdleCmd + " && "
 	}
 	inner := prefix + strings.Join(quoted, " ") + "; echo $? > exit_code.tmp && mv exit_code.tmp exit_code"
-	remote := fmt.Sprintf("cd %s && nohup sh -c %s > job.log 2>&1 < /dev/null & echo $! > job.pid", proc.ShellQuote(spec.RemoteDir), proc.ShellQuote(inner))
+	remote := fmt.Sprintf(
+		"cd %s || exit 1; nohup sh -c %s > job.log 2>&1 < /dev/null & pid=$!; printf '%%s\\n' \"$pid\" > job.pid.tmp && mv job.pid.tmp job.pid && [ -s job.pid ] && (kill -0 \"$pid\" 2>/dev/null || [ -f exit_code ])",
+		proc.ShellQuote(spec.RemoteDir),
+		proc.ShellQuote(inner),
+	)
 	if err := exec.Command("ssh", "--", spec.SSHHost, remote).Run(); err != nil {
 		return StatusResult{}, err
 	}

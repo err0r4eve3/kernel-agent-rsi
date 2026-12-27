@@ -58,7 +58,25 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 		return false, err
 	}
 	hasGain, hasBad := s.applyAggregate(agg)
-	s.checkPhysics()
+	if s.checkPhysics() {
+		physicsReason := s.rep.Reason
+		s.vres.Verdicts = append(s.vres.Verdicts[:0], s.rep.Verdicts...)
+		newAgg := AggregateVerdictsWithMode(s.rep.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
+		if agg.Guardrail != nil {
+			g := *agg.Guardrail
+			g.Passed = false
+			if physicsReason != "" {
+				g.Reason = physicsReason
+			}
+			newAgg.Guardrail = &g
+		}
+		s.rep.PromotionStats.AuditFalseNegatives = 0
+		s.vres.Markdown = renderVerdictMarkdown(s.rep.Verdicts, "VERDICT")
+		hasGain, hasBad = s.applyAggregate(newAgg)
+		if physicsReason != "" {
+			s.rep.Reason = physicsReason
+		}
+	}
 	s.updateUQ(hasGain, hasBad)
 	s.writeVerdict()
 	s.storeResult()

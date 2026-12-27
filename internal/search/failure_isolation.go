@@ -9,7 +9,6 @@ import (
 	"slices"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
@@ -128,7 +127,7 @@ func (r *optimizeRun) checkSource(ctx context.Context, path, src string, caseID 
 	for _, res := range results {
 		switch {
 		case res.Correct && res.OracleOutPath != "":
-			if oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, res.OracleOutPath, funnel.ScreenConfig{}.OracleConfig); oerr != nil || !oa.Passed {
+			if okOracle, _ := r.auditOracleOut(res.OracleOutPath); !okOracle {
 				outcome = checkUnresolved // the stricter oracle rejects it, so it is not known to be good
 			}
 		case res.Correct:

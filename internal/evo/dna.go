@@ -254,6 +254,36 @@ func (s Space) Sanitize(rng *rand.Rand, dna DNA) DNA {
 	return clean
 }
 
+// acceptsExact reports whether dna matches every active parameter of s with a valid value
+// and contains no stale keys from another search space.
+func (s Space) acceptsExact(dna DNA) bool {
+	if dna == nil {
+		return false
+	}
+	activeCount := 0
+	var walk func(specs []ParamSpec) bool
+	walk = func(specs []ParamSpec) bool {
+		for _, sp := range specs {
+			val, ok := dna[sp.Name]
+			if !ok || !isValidForSpec(sp, val) {
+				return false
+			}
+			activeCount++
+			if sp.Type == ParamOneOf {
+				bk, ok := normalizeForSpec(sp, val).(string)
+				if !ok {
+					return false
+				}
+				if !walk(sp.Branches[bk]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return walk(s.Params) && len(dna) == activeCount
+}
+
 func isValidForSpec(sp ParamSpec, val any) bool {
 	switch sp.Type {
 	case ParamCategorical:

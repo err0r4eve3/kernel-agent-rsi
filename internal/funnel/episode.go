@@ -69,14 +69,14 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	if cfg.Parent.SHA256 != "" {
 		meta[memory.MetaParentSHA256] = cfg.Parent.SHA256
 	}
+	if cfg.Parent.EpisodeID != "" {
+		meta[memory.ParentEpisodeKey] = cfg.Parent.EpisodeID
+	}
 	if cfg.Parent.GainPct <= 0 || rep.Aggregate == nil || rep.Aggregate.HasBad || rep.Aggregate.CasesTimed == 0 {
 		return meta
 	}
 	step := memory.StepGainPct(cfg.Parent.GainPct, rep.Aggregate.GainPct)
 	meta[memory.StepGainKey] = strconv.FormatFloat(step, 'f', 4, 64)
-	if cfg.Parent.EpisodeID != "" {
-		meta[memory.ParentEpisodeKey] = cfg.Parent.EpisodeID
-	}
 	return meta
 }
 

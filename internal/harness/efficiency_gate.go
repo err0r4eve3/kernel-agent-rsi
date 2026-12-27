@@ -25,11 +25,18 @@ type HarnessCaseMetric struct {
 	Calls               int     `json:"calls,omitempty"`
 	Candidates          int     `json:"candidates,omitempty"`
 	GPUSeconds          float64 `json:"gpu_seconds,omitempty"`
+	ZeroTokensVerified  bool    `json:"zero_tokens_verified,omitempty"`
 }
 
 // TotalTokens returns whole-episode input + output tokens across all calls of this task.
 func (m HarnessCaseMetric) TotalTokens() int {
 	return m.InputTokens + m.OutputTokens
+}
+
+// HasTokenAccounting reports whether token usage was explicitly recorded for this task
+// (either positive token counts or ZeroTokensVerified).
+func (m HarnessCaseMetric) HasTokenAccounting() bool {
+	return m.ZeroTokensVerified || m.TotalTokens() > 0 || m.UncachedInputTokens > 0 || m.CacheCreationTokens > 0 || m.CachedInputTokens > 0
 }
 
 // CacheWeightedTokenUnits returns billed-equivalent token units delegating to datarsi.BilledEquivalentTokens.
@@ -44,7 +51,7 @@ func (m HarnessCaseMetric) CacheWeightedTokenUnits() float64 {
 func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTasks int) HarnessArmOutcome {
 	scores := make(map[int]float64, len(metrics))
 	passed := 0
-	var totIn, totOut, totCalls int
+	var totIn, totOut, totCalls, missingTok int
 	var sumScore, totCacheWeighted, sumLogSpeedup float64
 	var speedupCount int
 	for idx, m := range metrics {
@@ -57,10 +64,16 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 			sumLogSpeedup += math.Log(m.Speedup)
 			speedupCount++
 		}
+		if !m.HasTokenAccounting() {
+			missingTok++
+		}
 		totIn += m.InputTokens
 		totOut += m.OutputTokens
 		totCalls += m.Calls
 		totCacheWeighted += m.CacheWeightedTokenUnits()
+	}
+	if nTasks > len(metrics) {
+		missingTok += nTasks - len(metrics)
 	}
 	totTok := totIn + totOut
 	var meanTok, meanCalls, outPerCall, geomeanSpeedup float64
@@ -89,6 +102,8 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 		MeanTokens:               meanTok,
 		MeanCalls:                meanCalls,
 		OutputPerCall:            outPerCall,
+		MissingTokenTasks:        missingTok,
+		TokenAccountingComplete:  nTasks > 0 && missingTok == 0,
 	}
 }
 
@@ -114,10 +129,11 @@ func combineArmOutcomes(label string, screen HarnessArmOutcome, nScreen int, exp
 // JointSolvedEfficiency compares candidate vs baseline token cost strictly on tasks solved by BOTH
 // policies (score >= 1.0), exposing AppWorld-style "fail-faster fake token savings" (arXiv:2612.22689 §5.4 & App. H.2).
 type JointSolvedEfficiency struct {
-	JointSolvedTasks int     `json:"joint_solved_tasks"`
-	BaselineTokens   int     `json:"baseline_tokens"`
-	CandidateTokens  int     `json:"candidate_tokens"`
-	TokenRatio       float64 `json:"token_ratio"`
+	JointSolvedTasks       int     `json:"joint_solved_tasks"`
+	MissingTokenJointTasks int     `json:"missing_token_joint_tasks,omitempty"`
+	BaselineTokens         int     `json:"baseline_tokens"`
+	CandidateTokens        int     `json:"candidate_tokens"`
+	TokenRatio             float64 `json:"token_ratio"`
 }
 
 func ComputeJointSolvedEfficiency(base, cand HarnessArmOutcome, nTasks int) JointSolvedEfficiency {
@@ -130,13 +146,16 @@ func ComputeJointSolvedEfficiency(base, cand HarnessArmOutcome, nTasks int) Join
 		}
 		if bm.Score >= 1.0 && cm.Score >= 1.0 {
 			res.JointSolvedTasks++
+			if !bm.HasTokenAccounting() || !cm.HasTokenAccounting() {
+				res.MissingTokenJointTasks++
+			}
 			res.BaselineTokens += bm.TotalTokens()
 			res.CandidateTokens += cm.TotalTokens()
 		}
 	}
-	if res.BaselineTokens > 0 {
+	if res.BaselineTokens > 0 && res.MissingTokenJointTasks == 0 {
 		res.TokenRatio = float64(res.CandidateTokens) / float64(res.BaselineTokens)
-	} else if res.JointSolvedTasks > 0 && res.CandidateTokens == 0 {
+	} else if res.JointSolvedTasks > 0 && res.CandidateTokens == 0 && res.MissingTokenJointTasks == 0 {
 		res.TokenRatio = 1.0
 	}
 	return res
@@ -166,6 +185,18 @@ func CheckCandidateEfficiencyGate(
 	requireJointSavings bool,
 ) (ok bool, joint JointSolvedEfficiency, reason string) {
 	joint = ComputeJointSolvedEfficiency(base, cand, nTasks)
+	if requireJointSavings && (!base.TokenAccountingComplete || !cand.TokenAccountingComplete || joint.MissingTokenJointTasks > 0) {
+		return false, joint, fmt.Sprintf(
+			"candidate %s missing token accounting for net-savings check (base_missing=%d cand_missing=%d joint_missing=%d)",
+			label, base.MissingTokenTasks, cand.MissingTokenTasks, joint.MissingTokenJointTasks,
+		)
+	}
+	if maxCostRatio > 0 && (base.TotalTokens > 0 || base.TokenAccountingComplete) && !cand.TokenAccountingComplete {
+		return false, joint, fmt.Sprintf(
+			"candidate %s missing token accounting (%d unbilled task(s)) against billed baseline",
+			label, cand.MissingTokenTasks,
+		)
+	}
 	if base.TotalTokens <= 0 && cand.TotalTokens <= 0 {
 		return true, joint, ""
 	}

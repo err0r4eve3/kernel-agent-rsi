@@ -164,8 +164,12 @@ func (s *Store) Hold() (release func() error) {
 
 // Open initializes directory structure under root and attaches a Rust verifier client.
 func Open(root string, verifier *verify.Client) (*Store, error) {
-	if root == "" {
+	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("memory store root must be nonempty")
+	}
+	switch strings.ToLower(strings.TrimSpace(root)) {
+	case "none", "off", "false", "disabled", "/dev/null":
+		return nil, fmt.Errorf("memory store is disabled (%q)", root)
 	}
 	if verifier == nil {
 		var err error

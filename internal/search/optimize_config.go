@@ -55,6 +55,7 @@ type OptimizeConfig struct {
 	SkipChampionConfirm     bool                           `json:"-"`
 	ProfileCmd              []string                       `json:"profile_cmd,omitempty"`
 	Seed                    int                            `json:"seed,omitempty"`
+	OracleConfig            map[string]any                 `json:"oracle_config,omitempty"`
 	LintPolicy              *verify.PreflightPolicy        `json:"lint_policy,omitempty"`
 	ResidentCmd             []string                       `json:"resident_cmd,omitempty"`
 	LockKernelSignatures    bool                           `json:"-"`

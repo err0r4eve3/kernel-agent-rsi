@@ -109,3 +109,59 @@ func TestSchema12MigrationEmptySealRejectAndAuditTables(t *testing.T) {
 		t.Fatalf("expected FAILED scheduler job, got %+v", jobs)
 	}
 }
+
+func TestSweepGPUMeterAndClosedWallClockFrozen(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "meter.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c-meter", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	start := "2026-12-27T00:00:00Z"
+	maxGPU := int64(5000)
+	maxWall := int64(60000)
+	if err := db.CreateCampaignContract(ctx, CampaignContract{
+		CampaignID:     "c-meter",
+		BaselineSHA256: strings.Repeat("0", 64),
+		MaxGPUMillis:   &maxGPU,
+		MaxWallMillis:  &maxWall,
+		StartedAt:      start,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordSweepGPUMillis(ctx, "c-meter", "sw-1", 1250); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordSweepGPUMillis(ctx, "c-meter", "sw-2", 750); err != nil {
+		t.Fatal(err)
+	}
+	// gc(retentionDays=0) must keep metered sweep rows.
+	if _, err := db.VacuumAndPruneTelemetry(ctx, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	u, err := db.GetCampaignUsage(ctx, "c-meter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.GPUMillis != 2000 {
+		t.Fatalf("expected metered sweep GPU ms=2000 after GC, got %d", u.GPUMillis)
+	}
+	// Freeze closed_at at start + 30s and confirm GetCampaignUsage returns 30000ms rather than time.Since(start).
+	reason := "done"
+	if err := db.UpdateCampaignProgress(ctx, "c-meter", nil, 0, "closed", &reason); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().ExecContext(ctx, `UPDATE campaigns SET closed_at = '2026-12-27T00:00:30Z' WHERE id = 'c-meter'`); err != nil {
+		t.Fatal(err)
+	}
+	uClosed, err := db.GetCampaignUsage(ctx, "c-meter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uClosed.WallMillis != 30000 {
+		t.Fatalf("expected frozen wall clock 30000ms after close, got %d", uClosed.WallMillis)
+	}
+}

@@ -190,6 +190,36 @@ else:
                 )
                 os.environ["C600_BENCH_CMD"] = f"{sys.executable} {sync_bad_py}"
                 self.assertNotEqual(adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4", "--check-graph-capture"]), 0)
+
+                # Item #18: slicing 12->10 keeps pre_call_flushes consistent with flush proof.
+                slice_py = td_path / "slice_bench.py"
+                slice_py.write_text(
+                    "import json, os, sys\nfrom pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "mode = args[0]\n"
+                    "out = Path(args[args.index('--output') + 1])\n"
+                    "assert os.environ.get('KARSI_BENCH_SAMPLES') == '10'\n"
+                    "calls = [{'kernels': [{'duration_us': 50.0 + i}]} for i in range(12)]\n"
+                    "if mode == 'per_call':\n"
+                    "    for i, c in enumerate(calls):\n"
+                    "        c['pre_call_flushed'] = (i % 2 == 0)\n"
+                    "    soft = {'calls': calls}\n"
+                    "elif mode == 'all_flushed':\n"
+                    "    soft = {'calls': calls, 'pre_call_flushes': 12}\n"
+                    "else:\n"
+                    "    soft = {'calls': calls, 'pre_call_flushes': 5}\n"
+                    "out.write_text(json.dumps({'passed': True, 'rows': [{'case': 'qb-T768', 'kernel_sum': {'soft_fp8': soft}}]}))\n",
+                    encoding="utf-8",
+                )
+                for mode, want_flushes in (("per_call", 5), ("all_flushed", 10), ("partial", 5)):
+                    os.environ["C600_BENCH_CMD"] = f"{sys.executable} {slice_py} {mode}"
+                    buf_sl = io.StringIO()
+                    with redirect_stdout(buf_sl):
+                        rc_sl = adp.main(["bench-multi", "--artifact", str(artifact), "--cases", "4", "--samples", "10"])
+                    self.assertEqual(rc_sl, 0)
+                    entry = json.loads(buf_sl.getvalue())["cases"]["4"]
+                    self.assertEqual(len(entry["samples_us"]), 10)
+                    self.assertEqual(entry["pre_call_flushes"], want_flushes)
             finally:
                 if old_cmd is None:
                     os.environ.pop("C600_BENCH_CMD", None)

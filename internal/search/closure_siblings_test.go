@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -139,5 +141,457 @@ func TestCloseWithdrawsAChampionThatRawSamplesDoNotSupport(t *testing.T) {
 	_, rep = closeWithClaim(t, 20)
 	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
 		t.Fatalf("a claim that the samples support was withdrawn: %+v (%s)", rep.Champion, rep.Conclusion)
+	}
+}
+
+func TestCloseFailsOnReviewWriteErrorAndRejectsIncompletePaired(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-wf", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "c-wf",
+		ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
+		BaselineSHA256: strings.Repeat("0", 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "c-wf", DedupKey: "k", Purpose: store.PurposeConfirm,
+		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "c-wf")
+	win := filepath.Join(dir, "win.c")
+	evalDir := filepath.Join(dir, "eval", "confirm-win")
+	if err := os.MkdirAll(evalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 45, SourcePath: win})
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
+		t.Fatal(err)
+	}
+	svc := &CampaignService{Root: root}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c-wf", Dir: dir, DB: db}}
+	o.spec.Optimize.MemoryRoot = "none"
+	if err := o.SealFiles(ctx, win); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER reject_claim BEFORE INSERT ON reviews WHEN NEW.kind='claim' BEGIN SELECT RAISE(ABORT,'review write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.close(ctx, o, "finished"); err == nil {
+		t.Fatal("close must fail when persisting close-gate claim review fails")
+	}
+	c, err := db.GetCampaign(ctx, "c-wf")
+	if err != nil || c.State != "active" || c.ChampionNodeID != nil {
+		t.Fatalf("campaign must stay active with no champion after review insert error, got %+v err=%v", c, err)
+	}
+
+	// Incomplete, empty, duplicate, unexpected, or <3-replicate paired.json must all be rejected.
+	for name, body := range map[string]string{
+		"missing_case2": `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`,
+		"empty_case2":   `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]},{"case":2,"pairs_us":[]}]}`,
+		"too_few_reps":  `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80]]},{"case":2,"pairs_us":[[100,80],[100,80]]}]}`,
+		"duplicate":     `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]},{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]},{"case":2,"pairs_us":[[100,80],[100,80],[100,80]]}]}`,
+		"unexpected":    `{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]},{"case":2,"pairs_us":[[100,80],[100,80],[100,80]]},{"case":3,"pairs_us":[[100,80],[100,80],[100,80]]}]}`,
+	} {
+		d := t.TempDir()
+		pp := filepath.Join(d, "paired.json")
+		if err := os.WriteFile(pp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := buildClaimArtifactsWithPlan(pp, d, []int{1, 2}, map[int]float64{1: 1, 2: 1}, 3); err == nil {
+			t.Errorf("%s: expected buildClaimArtifactsWithPlan to reject malformed/incomplete paired.json", name)
+		}
+	}
+}
+
+func TestExperienceRecallFits1200BWithoutInvisibleAttribution(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, id := range []string{"alpha", "bravo", "gamma"} {
+		if err := db.PutExperience(ctx, store.ExperienceEntry{
+			ID: id, TaskID: id, Title: "sm_89 tiling", Summary: strings.Repeat("x", 715), Tags: "sm_89 tiling",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lh := newLongHorizonEngine(ctx, db, "", "sm_89", 2)
+	raw := lh.RecallForMode(ctx, "tiling", "q2")
+	if len(raw) > activeHintMaxBytes {
+		t.Fatalf("RecallForMode exceeded activeHintMaxBytes (%d > %d)", len(raw), activeHintMaxBytes)
+	}
+	shown := clipMiddle(raw, activeHintMaxBytes)
+	refs := filterVisibleExperienceRefs(shown, recalledSessionRefs(lh))
+	if len(refs) != strings.Count(shown, "[EXPERIENCE ") {
+		t.Fatalf("attributed refs %v do not match visible headers (%d) in:\n%s", refs, strings.Count(shown, "[EXPERIENCE "), shown)
+	}
+}
+
+func TestOracleMissingFailsClosedInQuickEval(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	r := &optimizeRun{}
+	r.cfg.Verifier = vc
+	if ok, why := r.auditOracleOut(filepath.Join(t.TempDir(), "missing.oracle.json")); ok || !strings.Contains(why, "unreadable") {
+		t.Fatalf("missing oracle_out_path must fail closed, got ok=%v why=%q", ok, why)
+	}
+}
+
+func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, id string, writePaired bool, tamperWin bool) (*CampaignService, *openCampaign, *store.DB) {
+		t.Helper()
+		root := t.TempDir()
+		db, err := store.Open(store.CampaignsDBPath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if err := db.CreateCampaign(ctx, store.Campaign{ID: id, State: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		maxWall := int64(60000)
+		if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+			CampaignID:     id,
+			ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
+			BaselineSHA256: strings.Repeat("0", 64),
+			MaxWallMillis:  &maxWall,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID: id, DedupKey: "k", Purpose: store.PurposeConfirm,
+			SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, id)
+		win := filepath.Join(dir, "win.c")
+		evalDir := filepath.Join(dir, "eval", "confirm-win")
+		if err := os.MkdirAll(evalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if writePaired {
+			if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 20, SourcePath: win})
+		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
+			t.Fatal(err)
+		}
+		svc := &CampaignService{Root: root}
+		o := &openCampaign{Ledger: &campaign.Ledger{ID: id, Dir: dir, DB: db}}
+		o.spec.Optimize.MemoryRoot = "none"
+		o.contract, err = db.GetCampaignContract(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.SealFiles(ctx, win); err != nil {
+			t.Fatal(err)
+		}
+		if tamperWin {
+			if err := os.WriteFile(win, []byte("int x = 999;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return svc, o, db
+	}
+
+	t.Run("missing_paired", func(t *testing.T) {
+		svc, o, db := setup(t, "c-miss", false, false)
+		out, err := svc.close(ctx, o, "finished")
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		rep := out.(CampaignReport)
+		if rep.Champion == nil || rep.Champion.Verdict != "NOT_SUPPORTED" {
+			t.Fatalf("expected NOT_SUPPORTED, got %+v", rep.Champion)
+		}
+		c, err := db.GetCampaign(ctx, "c-miss")
+		if err != nil || c.State != "closed" || c.ChampionNodeID != nil {
+			t.Fatalf("db row inconsistent: %+v err=%v", c, err)
+		}
+		rb, err := os.ReadFile(filepath.Join(o.Dir, "report.json"))
+		if err != nil || !strings.Contains(string(rb), `"verdict": "NOT_SUPPORTED"`) {
+			t.Fatalf("report.json inconsistent: %s err=%v", rb, err)
+		}
+	})
+
+	t.Run("seal_failure", func(t *testing.T) {
+		svc, o, db := setup(t, "c-seal", true, true)
+		out, err := svc.close(ctx, o, "finished")
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		rep := out.(CampaignReport)
+		if rep.Champion == nil || rep.Champion.Verdict != "NOT_SUPPORTED" {
+			t.Fatalf("expected NOT_SUPPORTED on tampered seal, got %+v", rep.Champion)
+		}
+		c, err := db.GetCampaign(ctx, "c-seal")
+		if err != nil || c.State != "closed" || c.ChampionNodeID != nil {
+			t.Fatalf("db row inconsistent: %+v err=%v", c, err)
+		}
+		rb, err := os.ReadFile(filepath.Join(o.Dir, "report.json"))
+		if err != nil || !strings.Contains(string(rb), "seal check failed") || !strings.Contains(string(rb), `"verdict": "NOT_SUPPORTED"`) {
+			t.Fatalf("report.json inconsistent: %s err=%v", rb, err)
+		}
+	})
+
+	t.Run("frozen_wall_clock_on_reread", func(t *testing.T) {
+		svc, o, db := setup(t, "c-wall", true, false)
+		if _, err := db.Raw().ExecContext(ctx, `UPDATE campaign_contracts SET started_at = '2026-12-27T00:00:00Z' WHERE campaign_id = 'c-wall'`); err != nil {
+			t.Fatal(err)
+		}
+		o.contract, _ = db.GetCampaignContract(ctx, "c-wall")
+		out, err := svc.close(ctx, o, "finished")
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if _, err := db.Raw().ExecContext(ctx, `UPDATE campaigns SET closed_at = '2026-12-27T00:00:25Z' WHERE id = 'c-wall'`); err != nil {
+			t.Fatal(err)
+		}
+		first, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "c-wall"})
+		if err != nil {
+			t.Fatalf("Finish 1: %v", err)
+		}
+		r1 := first.(CampaignReport)
+		time.Sleep(15 * time.Millisecond)
+		second, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "c-wall"})
+		if err != nil {
+			t.Fatalf("Finish 2: %v", err)
+		}
+		r2 := second.(CampaignReport)
+		_ = out
+		if r1.Budget.WallSecondsUsed != 25 || r2.Budget.WallSecondsUsed != 25 || r1.Budget.Exhausted || r2.Budget.Exhausted {
+			t.Fatalf("closed wall clock drifted: r1=%+v r2=%+v", r1.Budget, r2.Budget)
+		}
+	})
+}
+
+func TestSweepMetersGPUBudgetStopsAtCapAndBoundsTrialZero(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+
+	bridge := filepath.Join(dir, "bridge.py")
+	script := `#!/usr/bin/env python3
+import json, sys, time
+cmd = sys.argv[1]
+if cmd == "case-info":
+    print(json.dumps({"cases": [{"case": 1, "name": "c1"}]}))
+else:
+    time.sleep(0.18)
+    print(json.dumps({"correct": True, "samples_us": [100.0, 100.0], "median_us": 100.0, "gpu_event_us": 100.0}))
+`
+	if err := os.WriteFile(bridge, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(dir, "spec.json")
+	specJSON, _ := json.Marshal(map[string]any{
+		"case_info_cmd": []string{bridge, "case-info", "--cases", "{cases}"},
+		"bench_cmd":     []string{bridge, "measure", "--source", "{source}", "--case", "{case}", "--samples", "{samples}"},
+		"check_cmd":     []string{bridge, "measure", "--source", "{source}", "--case", "{case}", "--samples", "2"},
+		"reference_cmd": []string{bridge, "measure", "--source", "{source}", "--case", "{case}", "--samples", "2"},
+	})
+	if err := os.WriteFile(specPath, specJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrlPath := filepath.Join(dir, "ctrl.c")
+	if err := os.WriteFile(ctrlPath, []byte("int BLOCK = 64;\nint f(void) { return BLOCK; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &CampaignService{
+		Root: filepath.Join(dir, "campaigns"),
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			return CampaignSpec{
+				AdapterSpec: specPath,
+				Optimize: OptimizeConfig{
+					ControlPath:   ctrlPath,
+					Cases:         []int{1},
+					DeviceIndices: []int{2200 + int(lifecycleDevice.Add(1))},
+					TimingMode:    "warm",
+					Monitor:       "noop",
+					MemoryRoot:    "none",
+				},
+			}, []string{bridge}, nil
+		},
+		Connect: func(cs CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := cs.Optimize
+			cfg.Verifier = vc
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridge}}
+			return cfg, func() {}, nil
+		},
+	}
+
+	// 1. Mid-sweep GPU budget cap stops sweep cleanly after metering real GPU ms.
+	maxGPUSec := int64(1)
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "c-cap", MaxGPUSeconds: &maxGPUSec}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed 900ms so the first trial pushes total over 1000ms and halts subsequent trials.
+	o, closeDB, err := svc.open(ctx, "c-cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DB.RecordSweepGPUMillis(ctx, o.ID, "pre-seed-meter", 900); err != nil {
+		closeDB()
+		t.Fatal(err)
+	}
+	closeDB()
+
+	maxTrials := 6
+	waitSec := 10
+	raw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign:    "c-cap",
+		Mode:        "knobs",
+		MaxTrials:   &maxTrials,
+		WaitSeconds: &waitSec,
+		Params:      tools.ParamGrid{"BLOCK": {"64", "128", "256", "512", "1024"}},
+	})
+	if err != nil {
+		t.Fatalf("Sweep c-cap: %v", err)
+	}
+	rep := raw.(CampaignSweepReply)
+	if !rep.TimedOutPartial || rep.TrialsEvaluated >= 5 {
+		t.Fatalf("expected sweep stopped early by GPU cap, got trials=%d partial=%v", rep.TrialsEvaluated, rep.TimedOutPartial)
+	}
+	o, closeDB, err = svc.open(ctx, "c-cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, uerr := o.DB.GetCampaignUsage(ctx, o.ID)
+	closeDB()
+	if uerr != nil || u.GPUMillis <= 900 {
+		t.Fatalf("expected sweep GPU ms metered above pre-seeded 900ms, got %d err=%v", u.GPUMillis, uerr)
+	}
+
+	// 2. Trial-0 deadline: MaxWait=1ns bounds even the baseline/first trial.
+	svcFast := *svc
+	svcFast.MaxWait = time.Nanosecond
+	if _, err := svcFast.Start(ctx, tools.CampaignStartArgs{Campaign: "c-dl"}); err != nil {
+		t.Fatal(err)
+	}
+	rawDL, err := svcFast.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign:  "c-dl",
+		Mode:      "knobs",
+		MaxTrials: &maxTrials,
+		Params:    tools.ParamGrid{"BLOCK": {"64", "128"}},
+	})
+	if err != nil {
+		t.Fatalf("Sweep c-dl: %v", err)
+	}
+	repDL := rawDL.(CampaignSweepReply)
+	if !repDL.TimedOutPartial || repDL.TrialsEvaluated != 0 {
+		t.Fatalf("expected trial-0 deadline to halt immediately, got trials=%d partial=%v", repDL.TrialsEvaluated, repDL.TimedOutPartial)
+	}
+}
+
+func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	// Seed a non-empty default memory store; disabled memory_root must never touch it.
+	defEpDir := filepath.Join(root, "memory", "episodes")
+	if err := os.MkdirAll(defEpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defEpDir, "episodes.jsonl"), []byte(`{"id":"ep-1","kind":"experiment"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-nodream", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	stageDreamOnConfirmedCampaign(ctx, db, root, "disabled", "c-nodream")
+	if _, err := os.Stat(filepath.Join(root, "memory", "staging")); err == nil {
+		t.Fatal("disabled memory_root must not stage dream into default memory dir")
+	}
+
+	// If sealing report.json fails during close(), campaign must stay active with nil champion.
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-sealfail", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "c-sealfail",
+		ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
+		BaselineSHA256: strings.Repeat("0", 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "c-sealfail", DedupKey: "k", Purpose: store.PurposeConfirm,
+		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "c-sealfail")
+	win := filepath.Join(dir, "win.c")
+	evalDir := filepath.Join(dir, "eval", "confirm-win")
+	if err := os.MkdirAll(evalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 20, SourcePath: win})
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
+		t.Fatal(err)
+	}
+	svc := &CampaignService{Root: root}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c-sealfail", Dir: dir, DB: db}}
+	o.spec.Optimize.MemoryRoot = "none"
+	o.contract, _ = db.GetCampaignContract(ctx, "c-sealfail")
+	if err := o.SealFiles(ctx, win); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER reject_report_seal BEFORE INSERT ON sealed_manifests WHEN NEW.rel_path LIKE '%report.json' BEGIN SELECT RAISE(ABORT,'seal report failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.close(ctx, o, "finished"); err == nil || !strings.Contains(err.Error(), "seal closing report") {
+		t.Fatalf("expected seal closing report error, got %v", err)
+	}
+	c, err := db.GetCampaign(ctx, "c-sealfail")
+	if err != nil || c.State != "active" || c.ChampionNodeID != nil {
+		t.Fatalf("campaign must remain active with no champion on closing seal error, got %+v err=%v", c, err)
 	}
 }

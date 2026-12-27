@@ -304,6 +304,19 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 	if err != nil {
 		return u, err
 	}
+	var hasSched int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_jobs'`).Scan(&hasSched); err == nil && hasSched > 0 {
+		var sweepGPUMs int64
+		if err := q.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(duration_ms), 0)
+			FROM scheduler_jobs
+			WHERE campaign_id = ? AND kind = 'gpu' AND slot = ?`,
+			c.CampaignID, SweepGPUMeterSlot,
+		).Scan(&sweepGPUMs); err != nil {
+			return u, err
+		}
+		u.GPUMillis += sweepGPUMs
+	}
 	u.FreeScorePromotions = freeScore
 	u.T0Exempted = min(t0Total, MaxExemptT0Rejects)
 	t0Charged := max(int64(0), t0Total-MaxExemptT0Rejects)
@@ -313,6 +326,13 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 	start, err := time.Parse(time.RFC3339Nano, c.StartedAt)
 	if err != nil {
 		return u, fmt.Errorf("campaign start time: %w", err)
+	}
+	var closedAt sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT closed_at FROM campaigns WHERE id = ?`, c.CampaignID).Scan(&closedAt); err == nil && closedAt.Valid && closedAt.String != "" {
+		if closedTime, perr := time.Parse(time.RFC3339Nano, closedAt.String); perr == nil {
+			u.WallMillis = max(int64(0), closedTime.Sub(start).Milliseconds())
+			return u, nil
+		}
 	}
 	u.WallMillis = time.Since(start).Milliseconds()
 	return u, nil

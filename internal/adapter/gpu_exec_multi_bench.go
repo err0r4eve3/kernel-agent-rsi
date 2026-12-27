@@ -78,6 +78,35 @@ func (r *multiRun) measure() error {
 
 // benchFlushed alternates flush_cmd and a one-sample bench round for cold timing.
 func (r *multiRun) benchFlushed(b *multiBench) error {
+	if len(r.spec.BenchMultiCmd) == 0 {
+		// Per-case fallback: flush immediately before EACH case's single-sample measurement.
+		for i := 1; i <= *r.samples; i++ {
+			for _, cid := range r.cases {
+				vars := r.caseVars(cid)
+				if _, fErr, err := r.runStep(r.spec.FlushCmd, vars); err != nil {
+					return r.flushError(err, fErr)
+				}
+				vars["samples"] = "1"
+				bOut, err := r.runBenchStep("bench_cmd", r.spec.BenchCmd, vars)
+				if err != nil {
+					return err
+				}
+				bo, err := parseBenchOutput(bOut)
+				if err != nil {
+					return err
+				}
+				if len(bo.SamplesUs) == 0 {
+					return fmt.Errorf("bench_cmd missing samples_us for case %d", cid)
+				}
+				have := b.cases[cid]
+				have.SamplesUs = append(have.SamplesUs, bo.SamplesUs[0])
+				mergeBenchStateful(&have, bo)
+				b.cases[cid] = have
+				b.flushes[cid] = i
+			}
+		}
+		return nil
+	}
 	vars := r.caseVars(r.cases[0])
 	vars["cases"] = *r.casesStr
 	for i := 1; i <= *r.samples; i++ {
@@ -93,7 +122,13 @@ func (r *multiRun) benchFlushed(b *multiBench) error {
 			have.SamplesUs = append(have.SamplesUs, bo.SamplesUs[0])
 			mergeBenchStateful(&have, bo)
 			b.cases[cid] = have
-			b.flushes[cid] = i
+			if len(r.cases) == 1 {
+				// External flush_cmd directly preceded this single-case batch call.
+				b.flushes[cid] = i
+			} else if bo.PreCallFlushes != nil {
+				// Multi-case batched command must emit per-case pre-call flush proof.
+				b.flushes[cid] += *bo.PreCallFlushes
+			}
 		}
 	}
 	return nil

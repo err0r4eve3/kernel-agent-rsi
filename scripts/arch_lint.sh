@@ -1,6 +1,6 @@
 #!/bin/sh
 # arch_lint.sh - Zero-Python architecture boundary enforcer for kernel-agent-rsi.
-# Reads docs/arch-contract.json and enforces rules A1-A8.
+# Reads docs/arch-contract.json and enforces rules A1-A9.
 #
 # Usage:
 #   ./scripts/arch_lint.sh [repo_root]
@@ -262,6 +262,31 @@ run_lint() {
     fails=$((fails + a7_bad))
   fi
 
+  # A9: Single file-lock and atomic-write home (no ad-hoc flock or temp-file rename outside internal/proc).
+  a9_bad=0
+  if [ -s "$tmp_files" ]; then
+    while IFS= read -r f; do
+      rel="${f#$root/}"
+      case "$rel" in
+        internal/proc/*) continue ;;
+      esac
+      if grep -qE 'syscall\.Flock\(' "$f"; then
+        echo "FAIL [A9 adhoc-file-write] $rel must lock through internal/proc.LockFile or TryLockFile"
+        a9_bad=$((a9_bad + 1))
+      fi
+      # writeVerified reads the bytes back before the rename, and gpu_exec publishes what a subprocess wrote.
+      if [ "$rel" != "internal/search/campaign_lifecycle.go" ] && [ "$rel" != "internal/adapter/gpu_exec.go" ] && grep -qE 'os\.Rename\((tmp|tmpName|tmpPath|tmp\.Name\(\)|tmpFile\.Name\(\)),' "$f"; then
+        echo "FAIL [A9 adhoc-file-write] $rel must write through internal/proc.WriteFileAtomic"
+        a9_bad=$((a9_bad + 1))
+      fi
+    done < "$tmp_files"
+  fi
+  if [ "$a9_bad" -eq 0 ]; then
+    echo "PASS [A9 single-file-write-boundary]"
+  else
+    fails=$((fails + a9_bad))
+  fi
+
   # A8: Frozen package import isolation (prevent new callers of frozen packages).
   a8_bad=0
   frozen_pkgs=$(json_str_array "$contract" "frozen_packages")
@@ -360,7 +385,7 @@ EOF
   printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
   printf 'package frozen\nfunc Legacy(){}\n' > "$bad/internal/frozen/f.go"
   printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\n' > "$bad/internal/search/s.go"
-  printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9) }\n' > "$bad/internal/adapter/a.go"
+  printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9); _ = syscall.Flock(1, syscall.LOCK_EX) }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
   printf 'package main\nimport ("os/exec"; _ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){ _ = exec.Command("true") }\n' > "$bad/cmd/app/main.go"
   printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
@@ -368,7 +393,7 @@ EOF
 
   bad_out=$(run_lint "$bad" 2>&1 || true)
   st_fail=0
-  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]"; do
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
       echo "SELFTEST FAIL: expected '$m'"
       echo "$bad_out"
@@ -411,7 +436,7 @@ EOF
     st_fail=1
   fi
   if [ "$st_fail" -eq 0 ]; then
-    echo "arch_lint selftest OK (A1-A8 bad samples caught, good fixture clean)"
+    echo "arch_lint selftest OK (A1-A9 bad samples caught, good fixture clean)"
     return 0
   fi
   return 1

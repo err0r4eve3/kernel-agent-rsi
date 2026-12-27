@@ -1,0 +1,280 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+)
+
+// scopedCampaign starts campaign c1 with its own memory, knowledge base, hardware spec, lint policy and
+// protected patterns, next to a second active campaign without them. A tool that looks at the default
+// directories or at the wrong campaign then gives a visibly different answer.
+func scopedCampaign(t *testing.T) *campaignFixture {
+	t.Helper()
+	f := newCampaignFixture(t)
+	raw, err := os.ReadFile("../../hardware/profiles/nvidia-l4-sm89.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile struct {
+		ArchSpec json.RawMessage `json:"arch_spec"`
+	}
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		t.Fatal(err)
+	}
+	plain := f.cfg
+	f.run(new(search.CampaignNextView), "start", "--campaign", "c2", "--baseline", f.write("base2.c", kernelSource(100, "")), "--adapter-spec", f.spec, "--config", plain)
+	if err := os.MkdirAll(filepath.Join(f.dir, "mykb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("mykb/only-here.md", "---\nid: only-here\ntitle: Only here\ntags: [base, tiling]\narch: [sm_89]\nbackend: generic\n---\n# Only here\nbase tiling kernel fusion.\n")
+	f.cfg = f.write("scoped.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,
+		"memory_root":"mymem","arch_spec":`+string(profile.ArchSpec)+`,"lint_policy":{"language":"c","target_warp_size":64},"protected_patterns":["SECRET_KNOB"]}`)
+	f.start("--kb-dir", "mykb")
+	return f
+}
+
+func callText(t *testing.T, c *mcpClient, name string, args any) string {
+	t.Helper()
+	var out json.RawMessage
+	if failed := c.call(name, args, &out); failed != "" {
+		return "ERROR " + failed
+	}
+	return string(out)
+}
+
+func TestAgentToolsWorkOnTheCampaignTheyServe(t *testing.T) {
+	t.Parallel()
+	f := scopedCampaign(t)
+	// The server opens its memory before any submission exists, as it does in an agent session.
+	c := f.serve("--tools", "all", "c1")
+	if got := callText(t, c, "recall", map[string]any{"query": "tiling_smem"}); got != `{"hits":[]}` {
+		t.Errorf("recall without a match: %s, want an empty list", got)
+	}
+
+	if got := callText(t, c, "kb_get", map[string]any{"id": "only-here"}); !strings.Contains(got, "tiling kernel fusion") {
+		t.Errorf("kb_get does not read the campaign's knowledge base: %s", got)
+	}
+	if got := callText(t, c, "kb_search", map[string]any{"query": "tiling"}); !strings.Contains(got, "only-here") {
+		t.Errorf("kb_search does not read the campaign's knowledge base: %s", got)
+	}
+
+	log := func(regs string) string {
+		return "ptxas info    : Compiling entry function 'k' for 'sm_89'\nptxas info    : Used " + regs + " registers, 0 bytes smem, 320 bytes cmem[0]\n"
+	}
+	diff := callText(t, c, "diag_resource_diff", map[string]any{"control_stderr": log("20"), "candidate_stderr": log("200"), "threads_per_block": 256})
+	if !strings.Contains(diff, "occupancy") || regexp.MustCompile(`"[a-z_]*occupancy[a-z_]*pct": ?(null|0[,}])`).MatchString(diff) {
+		t.Errorf("diag_resource_diff has no occupancy for a campaign with an arch spec: %s", diff)
+	}
+
+	shuffle := map[string]any{"domain": "kernel", "content": "float f(float v){ return __shfl_down_sync(0xffffffffu, v, 16); }"}
+	own := callText(t, c, "lint", shuffle)
+	other := callText(t, f.serve("--tools", "all", "c2"), "lint", shuffle)
+	if own == other {
+		t.Errorf("lint ignores the campaign's lint policy: %s", own)
+	}
+
+	k := f.write("k.c", strings.Replace(kernelSource(100, ""), "int kernel_run", "#define BLOCK 64\nint kernel_run", 1))
+	for name, args := range map[string]map[string]any{
+		"number":  {"path": k, "param_overrides": map[string]any{"BLOCK": 256}},
+		"rewrite": {"path": k, "candidate_source": strings.Replace(kernelSource(5, ""), "int kernel_run", "#define BLOCK 64\nint kernel_run", 1)},
+	} {
+		if got := callText(t, c, "lint_and_check_patch", args); strings.HasPrefix(got, "ERROR") {
+			t.Errorf("lint_and_check_patch refuses a %s that campaign_submit accepts: %s", name, got)
+		}
+	}
+	secret := map[string]any{"path": k, "edits": []map[string]any{{"search": "#define BLOCK 64", "replace": "#define BLOCK 64\n#define SECRET_KNOB 1"}}}
+	if got := callText(t, c, "lint_and_check_patch", secret); !strings.Contains(got, "SECRET_KNOB") {
+		t.Errorf("lint_and_check_patch ignores the campaign's protected patterns: %s", got)
+	}
+	if got := callText(t, c, "hw_get", map[string]any{"arch": "zzz", "strict": true}); strings.Contains(got, `\\\"`) {
+		t.Errorf("hw_get encodes its error twice: %s", got)
+	}
+
+	var rep search.SubmissionReply
+	submit := map[string]any{"path": k, "parent": "root", "purpose": "score", "family": "tiling_smem", "wait_seconds": 60,
+		"edits": []map[string]any{{"search": "latency_us = 100", "replace": "latency_us = 80"}}}
+	if failed := c.call("campaign_submit", submit, &rep); failed != "" || rep.State != "done" {
+		t.Fatalf("submit: %s %+v", failed, rep)
+	}
+	// Another process, the campaign worker, writes the episode, a moment after it reports the result.
+	for _, q := range []string{"tiling_smem", rep.ID} {
+		got := ""
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if got = callText(t, c, "recall", map[string]any{"query": q}); got != `{"hits":[]}` {
+				break
+			}
+		}
+		if !strings.Contains(got, "tiling_smem") {
+			t.Errorf("recall %q does not find this campaign's own submission: %s", q, got)
+		}
+	}
+
+	var frictions json.RawMessage
+	if err := f.try(&frictions, "friction", "--campaign", "c1"); err == nil && strings.Contains(string(frictions), "SECRET_KNOB") {
+		t.Errorf("a negative verdict of a lint tool counts as a broken tool: %s", frictions)
+	}
+}
+
+func TestSpentBudgetUnderTheLauncherNamesNoForbiddenTool(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-submissions", "1")
+	c := f.serve("--no-finish")
+	k := f.write("k.c", kernelSource(100, ""))
+	submit := func(us string) string {
+		return callText(t, c, "campaign_submit", map[string]any{"path": k, "parent": "root", "purpose": "score", "family": "x", "wait_seconds": 60,
+			"edits": []map[string]any{{"search": "latency_us = 100", "replace": "latency_us = " + us}}})
+	}
+	first := submit("80")
+	for _, got := range []string{first, submit("70"), callText(t, c, "campaign_next", map[string]any{})} {
+		if strings.Contains(got, "campaign_finish") {
+			t.Errorf("the agent is told to call campaign_finish, which this server refuses: %s", got)
+		}
+	}
+}
+
+func TestCampaignSubmitRefusesAnUnknownProfiler(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start()
+	err := f.try(new(search.SubmissionReply), "submit", "--path", f.write("k.c", kernelSource(80, "")), "--parent", "root", "--purpose", "quick", "--profile", "--profiler-backend", "foo")
+	if err == nil || !strings.Contains(err.Error(), "foo") {
+		t.Errorf("an unknown profiler backend was accepted: %v", err)
+	}
+}
+
+var (
+	cliCommand = regexp.MustCompile("(?:^|[^\\w/-])((?:" + strings.Join([]string{
+		"memory", "rsi", "bench", "campaign", "hw", "diag", "queue", "kb", "lint", "profile", "screen", "sweep", "doctor", "init", "mcp",
+	}, "|") + ")(?: +[a-z][a-z0-9-]*)?)((?: +[^`|;&\\n]*)?)")
+	quotedSubcommand = regexp.MustCompile("`(?:kernel-agent-rsi )?(memory|rsi|bench|campaign|hw|diag|queue|kb) ([a-z][a-z0-9-]+)[` ]")
+	cliFlag   = regexp.MustCompile(`(?:^|\s)--([a-z][\w-]*)`)
+	helpFlag  = regexp.MustCompile(`(?m)^\s+-{1,2}([a-z][\w-]*)`)
+	ownBinary = regexp.MustCompile(`kernel-agent-rsi["` + "`" + `]? +(.*)`)
+)
+
+// helpFlags returns the flags that the real command prints, and nil when the command does not exist.
+func helpFlags(bin, dir string, cmd []string) []string {
+	c := exec.Command(bin, append(slices.Clone(cmd), "--help")...)
+	c.Dir = dir
+	out, _ := c.CombinedOutput()
+	if bytes.Contains(bytes.ToLower(out), []byte("unknown")) {
+		return nil
+	}
+	flags := []string{"help"}
+	for _, m := range helpFlag.FindAllSubmatch(out, -1) {
+		flags = append(flags, string(m[1]))
+	}
+	return flags
+}
+
+// checkCommands reports each flag in text that the command in front of it does not have.
+func checkCommands(t *testing.T, bin, dir, where, text string, cache map[string][]string) int {
+	t.Helper()
+	n := 0
+	text = regexp.MustCompile(`\\\n\s*`).ReplaceAllString(text, " ")
+	for _, m := range quotedSubcommand.FindAllStringSubmatch(text, -1) {
+		key := m[1] + " " + m[2]
+		if _, ok := cache[key]; !ok {
+			cache[key] = helpFlags(bin, dir, []string{m[1], m[2]})
+		}
+		if cache[key] == nil {
+			t.Errorf("%s: the command `%s` does not exist", where, key)
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		own := ownBinary.FindStringSubmatch(line)
+		if own == nil || strings.Contains(line, "claude mcp add") {
+			continue
+		}
+		m := cliCommand.FindStringSubmatch(own[1])
+		if m == nil || !strings.HasPrefix(own[1], m[1]) {
+			continue
+		}
+		cmd := strings.Fields(m[1])
+		args, _, _ := strings.Cut(m[2], " -- ") // what follows belongs to another program
+		used := cliFlag.FindAllStringSubmatch(args, -1)
+		if len(used) == 0 {
+			continue
+		}
+		n++
+		key := strings.Join(cmd, " ")
+		if _, ok := cache[key]; !ok {
+			cache[key] = helpFlags(bin, dir, cmd)
+		}
+		for _, u := range used {
+			if !slices.Contains(cache[key], u[1]) {
+				t.Errorf("%s: `%s` has no flag --%s", where, key, u[1])
+			}
+		}
+	}
+	return n
+}
+
+// TestDocumentedCommandsExist runs --help of every command that the docs, skills, knowledge cards, examples
+// and the program's own messages tell a reader to run.
+func TestDocumentedCommandsExist(t *testing.T) {
+	t.Parallel()
+	bin, dir, root := testCLIBin(t), t.TempDir(), "../.."
+	cache, n := map[string][]string{}, 0
+	for _, top := range []string{"README.md", "README.zh-CN.md", "CLAUDE.md", "docs", "skills", "kb", "examples", "scripts", "cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(root, top), func(p string, d os.DirEntry, err error) error {
+			ext := filepath.Ext(p)
+			if err != nil || d.IsDir() || !slices.Contains([]string{".md", ".sh", ".json", ".go"}, ext) ||
+				strings.HasSuffix(p, "_test.go") || filepath.Base(p) == "decisions.md" { // the log of decisions keeps old commands
+				return err
+			}
+			b, err := os.ReadFile(p)
+			if err == nil {
+				n += checkCommands(t, bin, dir, strings.TrimPrefix(p, root+"/"), string(b), cache)
+			}
+			return err
+		})
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if n < 20 {
+		t.Errorf("found only %d commands; the search pattern no longer fits the docs", n)
+	}
+}
+
+// TestShadowCampaignCommandsExist records the commands of the shadow evaluator and compares their flags
+// with the real CLI, which otherwise first meets them in a long GPU run.
+func TestShadowCampaignCommandsExist(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "fake")
+	script := `#!/bin/sh
+echo "kernel-agent-rsi $*" >> "` + dir + `/calls"
+if [ "$2" = run ]; then mkdir -p "$4/$6/sessions"; echo '{}' > "$4/$6/sessions/sessions.jsonl"; fi
+echo '{"state":"open"}'
+`
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eval := harness.NewShadowCampaignEvaluator(harness.ShadowCampaignConfig{BinaryPath: fake, KBDir: "kb", Model: "m", ArchSpecPath: "a.json",
+		LintPolicyPath: "l.json", ProxyUpstream: "http://localhost", TaskSpecs: map[string]harness.ShadowTaskSpec{"t": {BaselinePath: "b.c", AdapterSpec: "s.json", OptimizeJSON: "o.json"}}})
+	if _, err := eval(context.Background(), "candidate", dir, harness.Tree{}, []harness.HarnessEvalTask{{ID: "t"}}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := checkCommands(t, testCLIBin(t), dir, "shadow evaluator", string(calls), map[string][]string{}); n != 3 {
+		t.Errorf("checked %d commands, want start, run and finish:\n%s", n, calls)
+	}
+}

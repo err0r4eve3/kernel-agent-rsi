@@ -39,7 +39,7 @@ Only add `prose` guidance to `skills/kernel-agent-rsi/SKILL.md` when a rule cann
 ## 3. Locked-Budget R1 -> R2 Verification Protocol
 
 1. **Pre-commit engine gates**: pass `make test`, `make test-race`, and `make check` (`arch_lint.sh`, `real_boundary_audit.sh`, `karsi-verify leak-check .`).
-2. **Re-run `audit-trajectory` on R1 ledgers**: confirm any newly added detector triggers on the real historical failure and stays silent on clean ledgers.
+2. **Re-run `rsi audit` on R1 ledgers**: confirm any newly added detector triggers on the real historical failure and stays silent on clean ledgers.
 3. **Locked-budget R2 blind run**:
    - Same GPU host, same search model, same `--max-submissions` quota, starting strictly from unmodified `reference` source (zero access to sealed baseline winners).
    - Export only `CONFIRMED` campaigns (`NOT_CONFIRMED` falls back to reference).

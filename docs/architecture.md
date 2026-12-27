@@ -68,7 +68,7 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 
 ## 机械门禁
 
-- `./scripts/arch_lint.sh`（A1–A8）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、零孤岛包与 CLI 构建完整性。
+- `./scripts/arch_lint.sh`（A1–A9）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、统一文件锁与原子写、零孤岛包与 CLI 构建完整性。
 - `./scripts/real_boundary_audit.sh`（C1–C15）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 

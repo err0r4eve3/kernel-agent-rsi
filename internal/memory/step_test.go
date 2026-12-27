@@ -37,3 +37,18 @@ func TestStepSkipsARefutedParent(t *testing.T) {
 		t.Error("the ledger records must not change")
 	}
 }
+
+func TestSpeedupAndReductionAreInverse(t *testing.T) {
+	if r, ok := SpeedupFromReductionPct(50); !ok || r != 2 {
+		t.Errorf("half the latency is %vx, want 2x", r)
+	}
+	if _, ok := SpeedupFromReductionPct(100); ok {
+		t.Error("no latency at all has no speedup")
+	}
+	if p := ReductionPctFromSpeedup(2); p != 50 {
+		t.Errorf("2x is a reduction of %v%%, want 50%%", p)
+	}
+	if p := ReductionPctFromSpeedup(0); p != 0 {
+		t.Errorf("an unknown ratio gives %v%%", p)
+	}
+}

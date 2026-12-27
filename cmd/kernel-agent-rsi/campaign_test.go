@@ -243,7 +243,13 @@ type mcpClient struct {
 
 func (f *campaignFixture) mcp(args ...string) *mcpClient {
 	f.t.Helper()
-	cmd := f.command(append([]string{"mcp", "--root", filepath.Join(f.dir, "mem"), "--campaign-root", f.root}, args...)...)
+	return f.serve(append([]string{"--root", filepath.Join(f.dir, "mem")}, args...)...)
+}
+
+// serve starts the MCP server without a memory directory, so that it takes the campaign's own.
+func (f *campaignFixture) serve(args ...string) *mcpClient {
+	f.t.Helper()
+	cmd := f.command(append([]string{"mcp", "--campaign-root", f.root}, args...)...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		f.t.Fatal(err)

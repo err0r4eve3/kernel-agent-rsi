@@ -331,3 +331,28 @@ func TestClassifyFailureDoesNotFalsePositiveWarp64MaskOnWave32Regressions(t *tes
 		t.Fatalf("expected real KP11 / 0xffffffff failure to still classify as warp64_mask, got %q", cls3)
 	}
 }
+
+func TestReimportKeepsTheRegradedVerdict(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	verdict := func(tr Trajectory) (v, oracle string) {
+		t.Helper()
+		tr.EpisodeID, tr.CampaignID, tr.ChainID, tr.Family, tr.OriginalVerdict = "e1", "c1", "ch", "tiling", "GAIN"
+		if _, err := IngestTrajectories(ctx, db, []Trajectory{tr}, IngestOptions{CampaignID: "c1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Raw().QueryRow(`SELECT verdict, oracle_version FROM datarsi_trajectories WHERE episode_id = 'e1'`).Scan(&v, &oracle); err != nil {
+			t.Fatal(err)
+		}
+		return v, oracle
+	}
+	verdict(Trajectory{Verdict: "GAIN", OracleVersion: "oracle-v2"})
+	verdict(Trajectory{Verdict: "REGRESSION", Regraded: true, OracleVersion: "oracle-v3"})
+	if v, o := verdict(Trajectory{Verdict: "GAIN", OracleVersion: "oracle-v2"}); v != "REGRESSION" || o != "oracle-v3" {
+		t.Errorf("a second import undoes the regrade: %s by %s", v, o)
+	}
+}

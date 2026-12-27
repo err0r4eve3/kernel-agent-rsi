@@ -129,24 +129,44 @@ func (r VerifierRule) scopeToEvidence(archs []string) VerifierRule {
 	return r.withKnownScope()
 }
 
-// forAnyTarget drops the scope of the rules that may or may not be meant for the target. A gate that decides
-// whether a rule may go live has to assume that the rule applies.
-func forAnyTarget(t RuleTarget, rules []VerifierRule) []VerifierRule {
+// newRulesForAnyTarget drops the scope of the rules that may or may not be meant for the target, except of those
+// in live. A gate that decides whether a rule may go live has to assume that the rule applies. A live rule has
+// passed that gate, and on an unknown target it says nothing about the kernel.
+func newRulesForAnyTarget(t RuleTarget, rules, live []VerifierRule) []VerifierRule {
 	out := slices.Clone(rules)
 	for i, r := range out {
-		if r.reach(t) == ruleUnsure {
+		if r.reach(t) == ruleUnsure && !isLiveRule(r, live) {
 			out[i].Backends, out[i].WaveWidths = nil, nil
 		}
 	}
 	return out
 }
 
+func isLiveRule(r VerifierRule, live []VerifierRule) bool {
+	return slices.ContainsFunc(live, func(l VerifierRule) bool {
+		return l.ID == r.ID && l.Pattern == r.Pattern && l.Severity == r.Severity &&
+			slices.Equal(l.Backends, r.Backends) && slices.Equal(l.WaveWidths, r.WaveWidths)
+	})
+}
+
 // scopedRegexp is a compiled rule that only looks at samples from hardware the rule can be meant for.
 type scopedRegexp struct {
 	re   *regexp.Regexp
 	rule VerifierRule
+	live bool // a live rule is not blamed for a legal sample from unknown hardware
 }
 
 func (s scopedRegexp) hits(tc RuleReplayCase) bool {
-	return s.rule.reach(ruleTargetOfArch(tc.Arch)) != ruleElsewhere && s.re.MatchString(tc.Source)
+	reach := s.rule.reach(tc.target())
+	if reach == ruleElsewhere || reach == ruleUnsure && s.live && !tc.ExpectHit {
+		return false
+	}
+	return s.re.MatchString(tc.Source)
+}
+
+func (tc RuleReplayCase) target() RuleTarget {
+	if tc.Target != (RuleTarget{}) {
+		return tc.Target
+	}
+	return ruleTargetOfArch(tc.Arch)
 }

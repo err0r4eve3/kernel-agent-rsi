@@ -252,7 +252,7 @@ func treeOnlyChangedRules(base, cand Tree) bool {
 
 // evaluateCorpusTasks runs real Rust karsi-verify + declarative verifier_rules.json evaluation.
 // Substring self-grading has been permanently removed: non-corpus tasks fail closed with an error.
-func evaluateCorpusTasks(tree Tree, tasks []HarnessEvalTask) (map[int]float64, error) {
+func evaluateCorpusTasks(tree Tree, live []VerifierRule, policy *verify.PreflightPolicy, tasks []HarnessEvalTask) (map[int]float64, error) {
 	if !allCorpusTasks(tasks) {
 		return nil, fmt.Errorf("real evaluator required for non-corpus tasks: substring self-grading has been removed; supply EvaluateArmMetrics (--eval-cmd / --shadow-config) or KernelSource+ExpectReject corpus tasks")
 	}
@@ -273,7 +273,7 @@ func evaluateCorpusTasks(tree Tree, tasks []HarnessEvalTask) (map[int]float64, e
 			scores[i] = 0.0
 			continue
 		}
-		rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, nil, rules, true)
+		rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, policy, rules, live, true)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -476,8 +476,9 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	// Stage A (mandatory before ANY Stage B/C replay): real-kernel corpus zero-FP + non-regressing recall
 	// evaluated on the resolved `base` tree and every validated candidate.
 	var baseCorpus CorpusGateReport
+	liveRules := parseRulesFromTree(base)
 	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
-		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(base), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, liveRules, liveRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if berr != nil {
 			return rec, berr
 		}
@@ -503,12 +504,12 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			if lbl == "baseline" {
 				continue
 			}
-			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(candidates[lbl]), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(candidates[lbl]), liveRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 			if cerr != nil {
 				return rec, cerr
 			}
 			if len(crep.FalsePositives) > 0 {
-				msg := fmt.Sprintf("stage_a clean-corpus false positives: %v", crep.FalsePositives)
+				msg := fmt.Sprintf("stage_a clean-corpus false positives: %v (when the corpus is for one backend, name it with --lint-policy)", crep.FalsePositives)
 				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s rejected before Stage B/C (%s)", lbl, msg))
 				stageARec.RejectedCandidates[lbl] = msg
 				delete(candidates, lbl)
@@ -547,7 +548,11 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 				return HarnessArmOutcome{}, err
 			}
 		} else {
-			scores, err = evaluateCorpusTasks(tree, splitTasks)
+			policy, perr := loadPolicyFile(cfg.LintPolicyPath)
+			if perr != nil {
+				return HarnessArmOutcome{}, perr
+			}
+			scores, err = evaluateCorpusTasks(tree, liveRules, policy, splitTasks)
 			if err != nil {
 				return HarnessArmOutcome{}, err
 			}

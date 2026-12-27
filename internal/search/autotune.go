@@ -271,7 +271,7 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		ArchSpec:        t.cfg.ArchSpec,
 		EvolvedRules:    t.cfg.EvolvedRules,
 		ObjectiveMode:   t.cfg.ObjectiveMode,
-		Family:          "autotune",
+		Family:          memory.FamilySweep,
 		CacheFile:       t.cacheFile,
 		OutputDir:       filepath.Join(t.outDir, fmt.Sprintf("out_%03d", idx)),
 		SharedCacheRoot: t.cfg.SharedCacheRoot,

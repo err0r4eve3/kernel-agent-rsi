@@ -712,7 +712,7 @@ func cmdRSIEvolveRules(ctx context.Context, o *rsiOptions) error {
 		if err != nil {
 			return err
 		}
-		rep, err := harness.EvaluateKernelCorpus(nil, o.policyPath, rules, o.cleanDir, o.advDir)
+		rep, err := harness.EvaluateKernelCorpus(nil, o.policyPath, rules, rules, o.cleanDir, o.advDir)
 		if err != nil {
 			return err
 		}

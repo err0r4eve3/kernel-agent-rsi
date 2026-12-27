@@ -522,7 +522,11 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 
 	extraCases := append([]RuleReplayCase(nil), cfg.ExtraReplayCases...)
 	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
-		dirCases, derr := loadDirectoryReplayCases(cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		pol, perr := loadPolicyFile(cfg.LintPolicyPath)
+		if perr != nil {
+			return rec, perr
+		}
+		dirCases, derr := loadDirectoryReplayCases(ruleTargetOf(pol, nil), cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if derr != nil {
 			return rec, derr
 		}
@@ -550,11 +554,11 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 
 	// Stage A corpus gate: verify merged rules + Rust T0 against real kernel directories with LintPolicyPath.
 	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
-		baseCorpus, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		baseCorpus, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, existing, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if berr != nil {
 			return rec, berr
 		}
-		candCorpus, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, gate.MergedRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+		candCorpus, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, gate.MergedRules, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if cerr != nil {
 			return rec, cerr
 		}

@@ -372,14 +372,19 @@ func TestMemoryImportCannotPromoteACampaignSubmission(t *testing.T) {
 	const paired = `{"rows":[{"pairs_us":[[100,50],[100,50],[100,50],[100,50]]}],"verdicts":[{"verdict":"GAIN","candidate_mean_us":50,"control_mean_us":100,"mean_reduction_pct":50}]}`
 	for id, sub := range map[string]string{
 		"scr-2":         "far-s0007", // in the ledger of another machine
+		"scr-9":         "",          // one trial of a parameter sweep
 		"run-far-s0008": "",          // from before episodes named their submission
 		"alone":         "cand-1",    // a standalone run, which vouches for its own re-test
 	} {
+		family := "tiling"
+		if id == "scr-9" {
+			family = memory.FamilySweep
+		}
 		meta := map[string]string{memory.MetaArch: "gfx1100"}
 		if sub != "" {
 			meta[memory.MetaSubmissionID] = sub
 		}
-		if _, err := ms.AppendEpisode(memory.EpisodeInput{ID: id, Kind: "experiment", Family: "tiling", Verdict: "GAIN", Summary: "gain " + id,
+		if _, err := ms.AppendEpisode(memory.EpisodeInput{ID: id, Kind: "experiment", Family: family, Verdict: "GAIN", Summary: "gain " + id,
 			ControlSrc: "a", CandidateSrc: "b " + id, PairedJSON: []byte(paired), Metadata: meta}); err != nil {
 			t.Fatal(err)
 		}

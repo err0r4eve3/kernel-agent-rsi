@@ -834,6 +834,8 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			sub := firstNonEmpty(ep.Metadata[memory.MetaSubmissionID], ep.ID)
 			if submissionIDRe.MatchString(sub) {
 				maskReason = "unconfirmed_submission:" + sub
+			} else if ep.Family == memory.FamilySweep {
+				maskReason = "unconfirmed_sweep_trial"
 			}
 		}
 		trajs = append(trajs, Trajectory{
@@ -999,20 +1001,10 @@ func (c summaryCandidate) lesson(byID map[string]summaryCandidate) (string, floa
 	return verdict, step
 }
 
-// summaryRunID names the run behind a summary, so that two runs never share a trial ID. A summary without
-// a run_id is identified by where it is stored.
-func summaryRunID(doc optimizeSummaryDoc, path string) (string, error) {
-	if id := strings.TrimSpace(doc.RunID); id != "" {
-		return id, nil
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = real
-	}
-	return "file-" + sha256HexBytes([]byte(abs))[:12], nil
+// summaryRunID names the run behind a summary, so that two runs never share a trial ID. A summary without a
+// run_id is identified by its content: a second run may overwrite the file of the first, and a copy is no new run.
+func summaryRunID(doc optimizeSummaryDoc, raw []byte) string {
+	return firstNonEmpty(strings.TrimSpace(doc.RunID), "file-"+sha256HexBytes(raw)[:12])
 }
 
 // IngestOptimizeSummary parses a real optimize-summary.json artifact into datarsi tables.
@@ -1026,11 +1018,7 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return IngestReport{}, fmt.Errorf("parse optimize summary %q: %w", summaryPath, err)
 	}
-	run, err := summaryRunID(doc, summaryPath)
-	if err != nil {
-		return IngestReport{}, err
-	}
-	runPrefix := opts.CampaignID + ":" + run
+	runPrefix := opts.CampaignID + ":" + summaryRunID(doc, b)
 	byID := make(map[string]summaryCandidate, len(doc.Candidates))
 	for _, c := range doc.Candidates {
 		byID[c.ID] = c

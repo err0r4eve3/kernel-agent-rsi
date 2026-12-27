@@ -86,7 +86,7 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 	if len(tasks) == 0 || !allCorpusTasks(tasks) {
 		t.Fatalf("expected synthesizeEvalTasksFromDB to return only KernelSource+ExpectReject corpus tasks, got %+v", tasks)
 	}
-	if _, err := evaluateCorpusTasks(Tree{"kb/slow-fast-lessons.md": "# Slow->Fast Lessons\n"}, []HarnessEvalTask{{ID: "bad-prose"}}); err == nil {
+	if _, err := evaluateCorpusTasks(Tree{"kb/slow-fast-lessons.md": "# Slow->Fast Lessons\n"}, nil, nil, []HarnessEvalTask{{ID: "bad-prose"}}); err == nil {
 		t.Fatalf("expected evaluateCorpusTasks to fail closed on non-corpus task")
 	}
 

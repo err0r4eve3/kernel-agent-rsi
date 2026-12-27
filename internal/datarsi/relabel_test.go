@@ -158,11 +158,12 @@ func TestSummariesOfDifferentRunsStayApart(t *testing.T) {
 		add(one, "", "GAIN")
 		add(two, "", "COMPILE_ERROR")
 		add(one, "", "GAIN")
+		add(one, "", "REGRESSION") // a later run that overwrites the file
 		add(one, "run-1", "GAIN")
 		add(two, "run-1", "GAIN") // a copy of the same run
 		rows, err := ListTrajectories(t.Context(), db, campaign)
-		if err != nil || len(rows) != 3 {
-			t.Errorf("%s: want 3 separate trials, got %d (err=%v)", campaign, len(rows), err)
+		if err != nil || len(rows) != 4 {
+			t.Errorf("%s: want 4 separate trials, got %d (err=%v)", campaign, len(rows), err)
 		}
 	}
 }

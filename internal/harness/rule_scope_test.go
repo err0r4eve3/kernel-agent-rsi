@@ -80,12 +80,12 @@ func TestCorpusGateCountsScopedRules(t *testing.T) {
 		"its target":     {&verify.PreflightPolicy{TargetBackend: "cuda"}, true},
 		"other target":   {&verify.PreflightPolicy{TargetBackend: "rocm"}, false},
 	} {
-		if got, err := kernelRejectedByGate(src, nil, tc.policy, []VerifierRule{rule}, false); err != nil || got != tc.want {
+		if got, err := kernelRejectedByGate(src, nil, tc.policy, []VerifierRule{rule}, nil, false); err != nil || got != tc.want {
 			t.Errorf("%s: rejected=%t err=%v, want %t", name, got, err, tc.want)
 		}
 	}
 	rule.Severity = "warning"
-	if got, _ := kernelRejectedByGate(src, nil, nil, []VerifierRule{rule}, false); got {
+	if got, _ := kernelRejectedByGate(src, nil, nil, []VerifierRule{rule}, nil, false); got {
 		t.Error("a rule that only warns must not count as a rejection")
 	}
 }
@@ -104,5 +104,41 @@ func TestPolicyBackendNamesReachTheirRules(t *testing.T) {
 	}
 	if got := ruleTargetOf(&verify.PreflightPolicy{TargetBackend: "hip"}, &verify.ArchSpec{Name: "gfx90a"}); got != (RuleTarget{Backend: "rocm", WaveWidth: 64}) {
 		t.Errorf("hip on gfx90a: %+v", got)
+	}
+}
+
+// The gates know nothing about the hardware of a corpus file. A live 64-lane rule must not turn a legal 32-lane
+// kernel into a false positive, and a new rule must still prove itself or be told the target.
+func TestLiveScopedRuleSparesLegalKernelsOfUnknownHardware(t *testing.T) {
+	const cuda32 = "unsigned m = __ballot_sync(0xffffffff, pred);"
+	warp64 := VerifierRule{ID: ruleWarp64Mask, Pattern: `0x[fF]{8}\b`, Severity: "error"}.withKnownScope()
+	live := []VerifierRule{warp64}
+	cuda := &verify.PreflightPolicy{TargetBackend: "cuda"}
+	for name, tc := range map[string]struct {
+		live   []VerifierRule
+		policy *verify.PreflightPolicy
+		want   bool
+	}{"live": {live, nil, false}, "new": {nil, nil, true}, "new with a target": {nil, cuda, false}} {
+		if got, err := kernelRejectedByGate(cuda32, nil, tc.policy, []VerifierRule{warp64}, tc.live, false); err != nil || got != tc.want {
+			t.Errorf("%s rule: rejected=%t err=%v, want %t", name, got, err, tc.want)
+		}
+	}
+	other := VerifierRule{ID: "ER-HOST_IO_IN_KERNEL", Pattern: `\bfopen\s*\(`, Severity: "error"}
+	cases := func(target RuleTarget) []RuleReplayCase {
+		return []RuleReplayCase{{Name: "clean:a.cu", Source: cuda32, Target: target}, {Name: "bad", Source: "fopen(x);", ExpectHit: true}, {Name: "bad64", Source: "0xffffffff", ExpectHit: true}}
+	}
+	for name, tc := range map[string]struct {
+		existing, proposed []VerifierRule
+		target             RuleTarget
+		want               bool
+	}{
+		"a new rule beside a live one": {live, []VerifierRule{other}, RuleTarget{}, true},
+		"a live rule is mined again":   {live, []VerifierRule{warp64, other}, RuleTarget{}, true},
+		"a new rule, unknown target":   {nil, live, RuleTarget{}, false},
+		"a new rule, target elsewhere": {nil, live, ruleTargetOf(cuda, nil), true},
+	} {
+		if res, err := ValidateAndPromoteRules(tc.existing, tc.proposed, cases(tc.target)); err != nil || res.Approved != tc.want {
+			t.Errorf("%s: approved=%t %v err=%v, want %t", name, res.Approved, res.Errors, err, tc.want)
+		}
 	}
 }

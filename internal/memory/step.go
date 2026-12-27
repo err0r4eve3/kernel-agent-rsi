@@ -48,6 +48,10 @@ const (
 	MetaResourceDiff = "resource_diff" // compiler resources against the control
 )
 
+// FamilySweep is the family of the trials of a parameter sweep. A trial is one of many tries, so its gain is
+// not confirmed before the winner passes a screen of its own.
+const FamilySweep = "autotune"
+
 // IsUndecidedVerdict reports whether a measurement ended without a decisive result, so it neither
 // supports nor refutes the candidate's family or recalled advice.
 func IsUndecidedVerdict(verdict string) bool {

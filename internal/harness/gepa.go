@@ -72,8 +72,9 @@ type VerifierRule struct {
 type RuleReplayCase struct {
 	Name      string
 	Source    string
-	Arch      string // hardware name; "" when unknown
-	ExpectHit bool   // true = known-bad sample that should be caught; false = legal kernel (must NOT trigger)
+	Arch      string     // hardware name; "" when unknown
+	ExpectHit bool       // true = known-bad sample that should be caught; false = legal kernel (must NOT trigger)
+	Target    RuleTarget // overrides Arch when it is set
 }
 
 // RuleGateResult reports whether a proposed verifier rule update passed two-sided replay gating.
@@ -109,7 +110,7 @@ func isVacuousRulePattern(pat string) bool {
 	return false
 }
 
-func compileRules(rules []VerifierRule) ([]scopedRegexp, []string) {
+func compileRules(rules, live []VerifierRule) ([]scopedRegexp, []string) {
 	compiled := make([]scopedRegexp, 0, len(rules))
 	var errs []string
 	for i, r := range rules {
@@ -122,7 +123,7 @@ func compileRules(rules []VerifierRule) ([]scopedRegexp, []string) {
 			errs = append(errs, fmt.Sprintf("rule %q: invalid regex: %v", r.ID, err))
 			continue
 		}
-		compiled = append(compiled, scopedRegexp{re, r})
+		compiled = append(compiled, scopedRegexp{re, r, isLiveRule(r, live)})
 	}
 	return compiled, errs
 }
@@ -150,12 +151,12 @@ func countHits(compiled []scopedRegexp, replay []RuleReplayCase) (badHits int, f
 // and strictly improve detection on known-bad replay cases (or cover all of them).
 func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []RuleReplayCase) (RuleGateResult, error) {
 	res := RuleGateResult{}
-	baseCompiled, baseErrs := compileRules(existing)
+	baseCompiled, baseErrs := compileRules(existing, existing)
 	if len(baseErrs) > 0 {
 		res.Errors = baseErrs
 		return res, fmt.Errorf("existing rules invalid: %s", strings.Join(baseErrs, "; "))
 	}
-	propCompiled, propErrs := compileRules(proposed)
+	propCompiled, propErrs := compileRules(proposed, existing)
 	if len(propErrs) > 0 {
 		res.Errors = propErrs
 		return res, nil
@@ -200,7 +201,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 			fullMerged = append(fullMerged, r)
 		}
 	}
-	fullCompiled, _ := compileRules(fullMerged)
+	fullCompiled, _ := compileRules(fullMerged, existing)
 	baseHits, _ := countHits(baseCompiled, replaySuite)
 	_, candFPs := countHits(fullCompiled, replaySuite)
 	res.BaseHits = baseHits
@@ -239,7 +240,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 
 	// Greedy marginal-recall detector pruning (arXiv:2610.11464): keep only net-new rules
 	// that catch >=1 previously uncovered negative replay case.
-	mergedBaseCompiled, _ := compileRules(merged)
+	mergedBaseCompiled, _ := compileRules(merged, existing)
 	coveredBad := make([]bool, len(replaySuite))
 	for idx, tc := range replaySuite {
 		if !tc.ExpectHit {
@@ -277,7 +278,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		}
 	}
 
-	mergedCompiled, _ := compileRules(merged)
+	mergedCompiled, _ := compileRules(merged, existing)
 	candHits, _ := countHits(mergedCompiled, replaySuite)
 	res.CandidateHits = candHits
 	if candHits <= baseHits && !(totalBad > 0 && candHits == totalBad && keptOverrides > 0) {

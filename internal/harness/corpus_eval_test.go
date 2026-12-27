@@ -15,7 +15,7 @@ func TestEvaluateKernelCorpusAndZeroFalsePositiveGate(t *testing.T) {
 	advDir := filepath.Join(repoRoot, "examples", "flashinfer_trace_adapter", "adversarial")
 	policyPath := filepath.Join(repoRoot, "examples", "flashinfer_trace_adapter", "lint-policy.triton.json")
 
-	rep, err := EvaluateKernelCorpus(nil, policyPath, nil, cleanDir, advDir)
+	rep, err := EvaluateKernelCorpus(nil, policyPath, nil, nil, cleanDir, advDir)
 	if err != nil {
 		t.Fatalf("EvaluateKernelCorpus baseline: %v", err)
 	}

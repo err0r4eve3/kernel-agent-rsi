@@ -87,9 +87,9 @@ func hasErrorDiag(diags []verify.LintDiagnostic) bool {
 	return false
 }
 
-func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.PreflightPolicy, rules []VerifierRule, includeCoreT0 bool) (bool, error) {
+func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.PreflightPolicy, rules, live []VerifierRule, includeCoreT0 bool) (bool, error) {
 	target := ruleTargetOf(policy, nil)
-	if hasErrorDiag(CheckVerifierRules(src, target, forAnyTarget(target, rules))) {
+	if hasErrorDiag(CheckVerifierRules(src, target, newRulesForAnyTarget(target, rules, live))) {
 		return true, nil
 	}
 	if includeCoreT0 {
@@ -108,7 +108,8 @@ func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.Pr
 }
 
 // EvaluateKernelCorpus evaluates Rust T0 + declarative verifier rules against real clean and adversarial kernel files.
-func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules []VerifierRule, cleanDir, adversarialDir string) (CorpusGateReport, error) {
+// live are the rules in use; on kernels of an unknown target, only a rule outside of live must prove itself.
+func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, live []VerifierRule, cleanDir, adversarialDir string) (CorpusGateReport, error) {
 	var rep CorpusGateReport
 	cleanFiles, err := listKernelFiles(cleanDir)
 	if err != nil {
@@ -138,7 +139,7 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules []Ve
 			return rep, err
 		}
 		rep.CleanTotal++
-		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, true)
+		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, live, true)
 		if lerr != nil {
 			return rep, lerr
 		}
@@ -154,7 +155,7 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules []Ve
 			return rep, err
 		}
 		rep.AdversarialTotal++
-		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, true)
+		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, live, true)
 		if lerr != nil {
 			return rep, lerr
 		}
@@ -170,7 +171,7 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules []Ve
 	return rep, nil
 }
 
-func loadDirectoryReplayCases(cleanDir, adversarialDir string) ([]RuleReplayCase, error) {
+func loadDirectoryReplayCases(target RuleTarget, cleanDir, adversarialDir string) ([]RuleReplayCase, error) {
 	cleanFiles, err := listKernelFiles(cleanDir)
 	if err != nil {
 		return nil, err
@@ -188,6 +189,7 @@ func loadDirectoryReplayCases(cleanDir, adversarialDir string) ([]RuleReplayCase
 		out = append(out, RuleReplayCase{
 			Name:      "clean:" + filepath.Base(p),
 			Source:    string(raw),
+			Target:    target,
 			ExpectHit: false,
 		})
 	}
@@ -199,6 +201,7 @@ func loadDirectoryReplayCases(cleanDir, adversarialDir string) ([]RuleReplayCase
 		out = append(out, RuleReplayCase{
 			Name:      "adv:" + filepath.Base(p),
 			Source:    string(raw),
+			Target:    target,
 			ExpectHit: true,
 		})
 	}

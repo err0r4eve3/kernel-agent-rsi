@@ -320,35 +320,52 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.Path = singleJoiningSlash(upURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	bodyReader, contentLen, routedModel, reqThinkingBudget, isMessagesPath, switchErr := g.applyModelSwitch(r)
+	bodyBytes, bodyReader, contentLen, routedModel, reqThinkingBudget, isMessagesPath, switchErr := g.applyModelSwitch(r)
 	if switchErr != nil {
 		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
+	if bodyBytes == nil && bodyReader != nil && r.Method == http.MethodPost && r.ContentLength >= 0 && r.ContentLength <= maxModelSwitchBodyLen {
+		if raw, rerr := io.ReadAll(io.LimitReader(bodyReader, maxModelSwitchBodyLen)); rerr == nil {
+			_ = r.Body.Close()
+			bodyBytes = raw
+			bodyReader = bytes.NewReader(raw)
+			contentLen = int64(len(raw))
+		}
+	}
 
-	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, target.String(), bodyReader)
+	buildOutReq := func(br io.Reader) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(reqCtx, r.Method, target.String(), br)
+		if err != nil {
+			return nil, err
+		}
+		if contentLen >= 0 {
+			req.ContentLength = contentLen
+		}
+		for k, vals := range r.Header {
+			if strings.EqualFold(k, "X-Karsi-Upstream") || strings.EqualFold(k, "X-Karsi-Logical-Host") || strings.EqualFold(k, "Host") {
+				continue
+			}
+			if contentLen >= 0 && strings.EqualFold(k, "Content-Length") {
+				continue
+			}
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		req.Header.Set("traceparent", store.FormatTraceparent(span))
+		return req, nil
+	}
+
+	outReq, err := buildOutReq(bodyReader)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if contentLen >= 0 {
-		outReq.ContentLength = contentLen
-	}
-	for k, vals := range r.Header {
-		if strings.EqualFold(k, "X-Karsi-Upstream") || strings.EqualFold(k, "X-Karsi-Logical-Host") || strings.EqualFold(k, "Host") {
-			continue
-		}
-		if contentLen >= 0 && strings.EqualFold(k, "Content-Length") {
-			continue
-		}
-		for _, v := range vals {
-			outReq.Header.Add(k, v)
-		}
-	}
-	outReq.Header.Set("traceparent", store.FormatTraceparent(span))
 
 	injected := 0
+	injectedHeaders := make(map[string]string)
 	for _, inj := range rule.ReplaceHeaders {
 		got := outReq.Header.Get(inj.Header)
 		if got == "" {
@@ -360,11 +377,31 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized: placeholder token required", http.StatusUnauthorized)
 			return
 		}
-		outReq.Header.Set(inj.Header, inj.Prefix+inj.SecretValue)
+		val := inj.Prefix + inj.SecretValue
+		outReq.Header.Set(inj.Header, val)
+		injectedHeaders[inj.Header] = val
 		injected++
 	}
 
 	resp, err := g.client.Do(outReq)
+	if err != nil && reqCtx.Err() == nil && isTransientPreHeaderErr(err) && (bodyBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-reqCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+			var retryBody io.Reader
+			if bodyBytes != nil {
+				retryBody = bytes.NewReader(bodyBytes)
+			}
+			if retryReq, berr := buildOutReq(retryBody); berr == nil {
+				for k, v := range injectedHeaders {
+					retryReq.Header.Set(k, v)
+				}
+				resp, err = g.client.Do(retryReq)
+			}
+		}
+	}
 	if err != nil {
 		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: "upstream request failed: " + redactErr(err)})
 		http.Error(w, "upstream error", http.StatusBadGateway)
@@ -569,6 +606,20 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return "443"
+}
+
+func isTransientPreHeaderErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "server closed idle connection")
 }
 
 // redactErr drops the request URL query/userinfo secrets from client errors.

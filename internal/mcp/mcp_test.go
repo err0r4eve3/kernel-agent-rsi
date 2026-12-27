@@ -540,3 +540,52 @@ func TestMCPKBSearchAutoBindsActiveCampaignArchAndSignalVeto(t *testing.T) {
 		t.Fatalf("active-campaign draft veto failed: high-cost MLA/Dual-BF16 card leaked into general GQA query:\n%s", txt)
 	}
 }
+
+func TestEditOpListAcceptsStringifiedArrayAndKBGetFallsBackToEpisode(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	mem, err := memory.Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	if _, err := mem.AppendEpisode(memory.EpisodeInput{
+		ID: "opt-abc-w5-cdro-s0002", Kind: "experiment", Family: "fused", Verdict: "GAIN",
+		Summary: "Fused CDRO kernel",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	kbDir, err := filepath.Abs("../../kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubFusedCampaignOps{}
+	srv := &Server{
+		Verifier:  vc,
+		Memory:    mem,
+		KBDir:     kbDir,
+		Roots:     []string{t.TempDir()},
+		Campaigns: stub,
+	}
+	// 1. Stringified JSON array for campaign_submit.edits must parse cleanly.
+	raw := `{"path":"` + filepath.Join(srv.Roots[0], "k.py") + `","parent":"root","edits":"[{\"search\":\"a = 1\",\"replace\":\"a = 2\"}]"}`
+	res := srv.callTool("campaign_submit", json.RawMessage(raw))
+	if res["isError"] != false {
+		t.Fatalf("expected stringified edits accepted, got %+v", res)
+	}
+	if len(stub.gotSubmit.Edits) != 1 || stub.gotSubmit.Edits[0].Replace != "a = 2" {
+		t.Fatalf("unexpected parsed edits: %+v", stub.gotSubmit.Edits)
+	}
+	// 2. kb_get with opt-* episode ID should return the archived episode cleanly.
+	epRes := srv.callTool("kb_get", json.RawMessage(`{"id":"opt-abc-w5-cdro-s0002"}`))
+	if epRes["isError"] != false {
+		t.Fatalf("expected kb_get opt-* fallback to succeed, got %+v", epRes)
+	}
+	epTxt := epRes["content"].([]map[string]any)[0]["text"].(string)
+	if !strings.Contains(epTxt, `"episode"`) || !strings.Contains(epTxt, "opt-abc-w5-cdro-s0002") {
+		t.Fatalf("expected episode payload, got %s", epTxt)
+	}
+}

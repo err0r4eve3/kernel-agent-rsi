@@ -36,6 +36,7 @@ from karsi_py_eval import (  # noqa: E402
     detect_overlapping_output_indices,
     evaluate_skew_degradation,
     export_lowered_ir_artifacts,
+    extract_triton_compile_metadata,
     fast_native_signature,
     format_subkernel_hotspots,
     is_oom_exception,

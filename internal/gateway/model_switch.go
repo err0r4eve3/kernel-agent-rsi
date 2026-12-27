@@ -124,31 +124,31 @@ func (g *Gateway) shouldDisableThinking(doc map[string]any) bool {
 	return false
 }
 
-func (g *Gateway) applyModelSwitch(r *http.Request) (body io.Reader, contentLen int64, routedModel string, reqThinkingBudget int, isMessagesPath bool, err error) {
+func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, reqThinkingBudget int, isMessagesPath bool, err error) {
 	if r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
-		return r.Body, -1, "", 0, false, nil
+		return nil, r.Body, -1, "", 0, false, nil
 	}
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
 	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
 	if !hasSwitch && !isMessagesPath {
-		return r.Body, -1, "", 0, false, nil
+		return nil, r.Body, -1, "", 0, false, nil
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
-		return bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
 	}
 	if len(raw) > maxModelSwitchBodyLen {
-		return nil, -1, "", 0, isMessagesPath, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
+		return nil, nil, -1, "", 0, isMessagesPath, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
 	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
-		return bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
 	}
 	origModel, _ := doc["model"].(string)
 	if strings.TrimSpace(origModel) == "" {
-		return bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
 	}
 	if th, ok := doc["thinking"].(map[string]any); ok {
 		if tt, _ := th["type"].(string); tt == "enabled" {
@@ -180,13 +180,13 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (body io.Reader, contentLen 
 		changed = true
 	}
 	if !changed {
-		return bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
 	}
 	rewritten, merr := json.Marshal(doc)
 	if merr != nil {
-		return bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
 	}
-	return bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, reqThinkingBudget, isMessagesPath, nil
+	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, reqThinkingBudget, isMessagesPath, nil
 }
 
 func messageText(m map[string]any) string {

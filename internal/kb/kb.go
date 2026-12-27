@@ -1244,12 +1244,14 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	}
 
 	// Slot 1: Hardware single-source-of-truth cliff card.
-	if backend == "maca" {
-		pickID("karsi::maca.c600.xcore1500.subsystem-cliffs")
-	}
-	// Slot 2: Language / lowering card.
 	isNativeCpp := ext == ".cu" || ext == ".hip" || ext == ".maca" || ext == ".cpp" ||
 		strings.Contains(srcLow, "__global__") || strings.Contains(srcLow, "__builtin_mxc_")
+	if backend == "maca" {
+		pickID("karsi::maca.c600.xcore1500.subsystem-cliffs")
+	} else if backend == "rocm" && !isNativeCpp && (verify.SameArch("gfx1100", arch) || strings.Contains(strings.ToLower(arch), "rdna3")) {
+		pickID("triton-rocm-rdna3-tuning")
+	}
+	// Slot 2: Language / lowering card.
 	isTileLang := strings.Contains(srcLow, "tilelang") || strings.Contains(srcLow, "@t.prim_func") || strings.Contains(nameLow, "tilelang")
 	switch {
 	case backend == "maca" && isNativeCpp:
@@ -1276,8 +1278,19 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 		}
 	}
 	// Slot 4: Method / operator-specific BM25 hit filling remaining slot up to 4.
-	query := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSuffix(nameLow, ext), "_", " "), "-", " ")
-	if strings.Contains(srcLow, "mla") || strings.Contains(query, "mla") {
+	stem := strings.TrimSuffix(nameLow, ext)
+	switch stem {
+	case "", "baseline", "reference", "kernel", "solution", "model":
+		if dirBase := strings.ToLower(filepath.Base(filepath.Dir(controlPath))); dirBase != "" && dirBase != "." && dirBase != "/" {
+			stem = dirBase
+		}
+	}
+	query := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
+	if strings.Contains(srcLow, "sparse_indices") || strings.Contains(query, "dsa") || strings.Contains(query, "sparse") {
+		query += " dsa sparse attention topk split kv"
+	} else if strings.Contains(srcLow, "g_diff") || strings.Contains(query, "delta") {
+		query += " chunk delta linear attention"
+	} else if strings.Contains(srcLow, "mla") || strings.Contains(query, "mla") {
 		query += " mla split kv"
 	} else if strings.Contains(srcLow, "moe") || strings.Contains(query, "moe") || strings.Contains(query, "grouped") {
 		query += " moe grouped gemm"
@@ -1305,7 +1318,13 @@ func cardMatchesStrictScope(card Card, opts SearchOptions) bool {
 		return true
 	}
 	if len(card.Arch) == 0 {
-		return card.PortableScope == "generic" || card.Backend == "generic"
+		cb := strings.ToLower(strings.TrimSpace(card.Backend))
+		for _, eb := range opts.ExcludeBackends {
+			if strings.EqualFold(strings.TrimSpace(eb), cb) {
+				return false
+			}
+		}
+		return card.PortableScope == "generic" || card.PortableScope == "dsl_portable" || cb == "generic" || cb == "triton"
 	}
 	for _, a := range card.Arch {
 		al := strings.ToLower(strings.TrimSpace(a))

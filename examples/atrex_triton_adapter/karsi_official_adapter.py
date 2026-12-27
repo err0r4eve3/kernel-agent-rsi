@@ -2055,16 +2055,20 @@ def main(argv=None):
                     lines.append(
                         f"compile_meta: n_regs={meta.get('n_regs', '-')} n_spills={meta.get('n_spills', 0)} shared_bytes={meta.get('shared_bytes', 0)}"
                     )
+                seen_kmeta = set()
                 for meta_p in sorted(glob.glob(os.path.join(cache_dir, "**", "*.json"), recursive=True)):
                     try:
                         m = json.load(open(meta_p))
                     except Exception:
                         continue
                     if isinstance(m, dict) and "num_warps" in m:
-                        lines.append(
+                        kline = (
                             f"kernel {m.get('name', '?')}: warps={m.get('num_warps')} stages={m.get('num_stages')} "
                             f"lds={m.get('shared', 0)}B waves_per_eu={m.get('waves_per_eu', '-')}"
                         )
+                        if kline not in seen_kmeta:
+                            seen_kmeta.add(kline)
+                            lines.append(kline)
                 return "\n".join(lines)
 
         def handle_case(req, case, seed):
@@ -2216,7 +2220,6 @@ def main(argv=None):
                             "compile_ok": True,
                             "corner_checks_passed": False,
                             "corner_error": c_err,
-                            "check_stderr": c_err[:4000],
                             "error_stage": "corner_check",
                             "cache_dir": cache_dir,
                             "oracle_out_path": oracle_path,

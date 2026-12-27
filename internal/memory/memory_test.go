@@ -486,3 +486,46 @@ func TestOpenRejectsDisabledSentinels(t *testing.T) {
 		}
 	}
 }
+
+func TestRecallForArchFiltersForeignHardwareProfiles(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID: "opt-gfx1100-dsa", Kind: "experiment", Family: "split_kv", Verdict: "GAIN",
+		Summary: "Sparse DSA split-K", Content: "Early exit empty -1 blocks",
+		Metadata: map[string]string{MetaArch: "rx7900xtx-gfx1100"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.RecallForArch("split kv sparse attention c600 sm80", 5, "rx7900xtx-gfx1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawEp bool
+	for _, h := range hits {
+		if h.Layer == "hardware" && !verify.SameArch(h.ID, "rx7900xtx-gfx1100") {
+			t.Fatalf("foreign hardware profile leaked into RecallForArch: %+v", h)
+		}
+		if h.ID == "opt-gfx1100-dsa" {
+			sawEp = true
+			if !strings.Contains(h.Snippet, "arch=rx7900xtx-gfx1100") || !strings.Contains(h.Snippet, "family=split_kv") {
+				t.Fatalf("expected structured episode snippet, got %q", h.Snippet)
+			}
+		}
+	}
+	if !sawEp {
+		t.Fatalf("expected opt-gfx1100-dsa episode hit, got %+v", hits)
+	}
+}

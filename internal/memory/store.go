@@ -1057,6 +1057,12 @@ func (s *Store) Reindex() error {
 
 // Recall searches L1 notes and L2 episodes, attaching verbatim L2 source excerpts to L1 hits.
 func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
+	return s.RecallForArch(query, limit, "")
+}
+
+// RecallForArch searches L1 notes, L2 episodes, and hardware profiles scoped to arch (when non-empty).
+// Foreign hardware profile documents are filtered out so cross-arch noise never crowds out relevant records.
+func (s *Store) RecallForArch(query string, limit int, arch string) ([]RecallHit, error) {
 	if limit <= 0 {
 		limit = DefaultRecallK
 	}
@@ -1072,21 +1078,43 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 		return nil, err
 	}
 	old := supersededIDs(eps)
-	found, err := s.index.Search(query, limit+len(old))
+	searchLimit := limit*3 + len(old)
+	found, err := s.index.Search(query, searchLimit)
 	if err != nil {
 		return nil, err
 	}
+	archTrim := strings.TrimSpace(arch)
+	canonArch := ""
+	if archTrim != "" {
+		canonArch = strings.ToLower(verify.CanonicalArchTag(archTrim))
+	}
 	hits := found[:0]
 	for _, h := range found {
-		if len(hits) < limit && !(h.Layer == "episode" && old[h.ID]) {
-			hits = append(hits, h)
+		if len(hits) >= limit {
+			break
 		}
+		if h.Layer == "episode" && old[h.ID] {
+			continue
+		}
+		if archTrim != "" && h.Layer == "hardware" {
+			idLow := strings.ToLower(h.ID)
+			if !verify.SameArch(h.ID, archTrim) && (canonArch == "" || !strings.Contains(idLow, canonArch)) {
+				continue
+			}
+		}
+		hits = append(hits, h)
 	}
 	epMap := make(map[string]Episode, len(eps))
 	for _, ep := range eps {
 		epMap[ep.ID] = ep
 	}
 	for i := range hits {
+		if hits[i].Layer == "episode" {
+			if ep, ok := epMap[hits[i].ID]; ok {
+				hits[i].Snippet = formatEpisodeRecallSnippet(ep, 420)
+			}
+			continue
+		}
 		if hits[i].Layer != "note" || len(hits[i].Sources) == 0 {
 			continue
 		}
@@ -1110,6 +1138,40 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 		}
 	}
 	return hits, nil
+}
+
+func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {
+	var hdr []string
+	if a := strings.TrimSpace(ep.Metadata[MetaArch]); a != "" {
+		hdr = append(hdr, "arch="+a)
+	}
+	if f := strings.TrimSpace(ep.Family); f != "" {
+		hdr = append(hdr, "family="+f)
+	}
+	if v := strings.TrimSpace(ep.Verdict); v != "" {
+		hdr = append(hdr, "verdict="+v)
+	}
+	var sb strings.Builder
+	if len(hdr) > 0 {
+		sb.WriteString("[")
+		sb.WriteString(strings.Join(hdr, " "))
+		sb.WriteString("] ")
+	}
+	sb.WriteString(strings.TrimSpace(ep.Summary))
+	if hyp := strings.TrimSpace(ep.Content); hyp != "" {
+		flat := strings.Join(strings.Fields(hyp), " ")
+		sb.WriteString(" | ")
+		sb.WriteString(flat)
+	} else if d := strings.TrimSpace(ep.Diff); d != "" {
+		flat := strings.Join(strings.Fields(d), " ")
+		sb.WriteString(" | ")
+		sb.WriteString(flat)
+	}
+	res := sb.String()
+	if maxRunes > 0 && len([]rune(res)) > maxRunes {
+		return string([]rune(res)[:maxRunes]) + "…"
+	}
+	return res
 }
 
 // SearchBackend reports the active cache backend name ("sqlite-fts5" or "bm25-memory").

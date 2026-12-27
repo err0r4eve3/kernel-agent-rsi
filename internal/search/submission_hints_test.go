@@ -162,3 +162,33 @@ func TestQuickEvalDiagHintPrioritizesPrimaryNumericalFailureOverStridedView(t *t
 		t.Fatalf("expected [strided_view] diag_hint when only strided_view failed, got %q", hint)
 	}
 }
+
+func TestDescribeTensorIncludesNonSyntheticRangeAndRule(t *testing.T) {
+	vf := 0.093
+	mn, mx := -1.0, 16127.0
+	got := describeTensor(adapter.WorkloadTensor{
+		Name: "sparse_indices", DType: "int32", Shape: []int64{62, 2048}, Stride: []int64{2048, 1},
+		ValidFraction: &vf, ValidRule: "index >= 0", Min: &mn, Max: &mx, SyntheticValues: false,
+	})
+	if !strings.Contains(got, "index >= 0") || !strings.Contains(got, "range=[-1..16127]") {
+		t.Fatalf("expected valid_rule and integer range in describeTensor, got %q", got)
+	}
+	syn := describeTensor(adapter.WorkloadTensor{
+		Name: "q_nope", DType: "bfloat16", Shape: []int64{62, 16, 512},
+		Min: &mn, Max: &mx, SyntheticValues: true,
+	})
+	if strings.Contains(syn, "range=") || !strings.Contains(syn, "(random values)") {
+		t.Fatalf("synthetic tensor should keep compact random values tag, got %q", syn)
+	}
+}
+
+func TestClassifySubmissionBottleneckPrioritizesSpillAndLowOccupancy(t *testing.T) {
+	dsaJSON := `{"gpu_event_us":525.0,"physical_roofline_pct":1.27,"profile":"static_ir[_dsa_scan.amdgcn]: ir(amdgcn): bound=REGISTER_OR_SRAM_SPILL ops=1901 spills=114","buckets":[{"bucket":"B0_TINY","speedup_vs_root":32.1,"physical_roofline_pct":0.04},{"bucket":"B3_LARGE","speedup_vs_root":3.1,"physical_roofline_pct":2.0}]}`
+	if b, _, _ := classifySubmissionBottleneck(dsaJSON); b != "REGISTER_OR_SRAM_SPILL" {
+		t.Fatalf("expected REGISTER_OR_SRAM_SPILL for spilled DSA profile, got %q", b)
+	}
+	cdroJSON := `{"gpu_event_us":231.1,"n_regs":233,"occupancy_cliff":"REG=233 (13 waves/CU (low occupancy cliff))","physical_roofline_pct":15.39,"buckets":[{"bucket":"B0_TINY","speedup_vs_root":18.15,"physical_roofline_pct":6.03},{"bucket":"B3_LARGE","speedup_vs_root":6.26,"physical_roofline_pct":17.9}]}`
+	if b, _, _ := classifySubmissionBottleneck(cdroJSON); b != "LOW_OCCUPANCY_UNDERUTILIZED" {
+		t.Fatalf("expected LOW_OCCUPANCY_UNDERUTILIZED for high-VGPR low-roofline CDRO, got %q", b)
+	}
+}

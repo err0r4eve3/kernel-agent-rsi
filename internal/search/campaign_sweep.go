@@ -234,6 +234,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		return false
 	}
 
+	var seedDur time.Duration
 	evalCasesSource := func(lctx context.Context, id, src string, params map[string]string, evalCases []int) (SweepTrialSummary, map[int]float64, string, bool) {
 		tr := SweepTrialSummary{ID: id, Params: params}
 		if rejected := r.rejectDraft(src); rejected != nil {
@@ -261,13 +262,35 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			tr.Reason = "GPU or wall-clock budget exhausted during sweep"
 			return tr, nil, "", false
 		}
-		callCtx, cancelTrial = context.WithDeadline(lctx, sweepDeadline)
+		trialDeadline := sweepDeadline
+		trialCap := time.Duration(0)
+		if id != "seed" {
+			trialCap = 25 * time.Second
+			if seedDur > 0 {
+				trialCap = max(18*time.Second, min(35*time.Second, 4*seedDur))
+			}
+			if capEnd := time.Now().Add(trialCap); capEnd.Before(trialDeadline) {
+				trialDeadline = capEnd
+			}
+		}
+		callCtx, cancelTrial = context.WithDeadline(lctx, trialDeadline)
 		defer cancelTrial()
+		tEvalStart := time.Now()
 		m, merr := r.measureCases(callCtx, p, evalCases)
+		if id == "seed" && merr == nil {
+			seedDur = time.Since(tEvalStart)
+		}
 		if merr != nil {
-			if errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) || time.Now().After(sweepDeadline) {
-				reply.TimedOutPartial = true
-				tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
+			if errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+				if !time.Now().Before(sweepDeadline) {
+					reply.TimedOutPartial = true
+					tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
+				} else if trialCap > 0 {
+					tr.Reason = fmt.Sprintf("trial exceeded %.0fs compile/eval cap (likely register spill)", trialCap.Seconds())
+				} else {
+					reply.TimedOutPartial = true
+					tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
+				}
 				return tr, nil, "", false
 			}
 			tr.Reason = trimMax(merr.Error(), 300)
@@ -461,7 +484,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			if len(paramGrid) > 0 {
 				tuneSpace := TuneSpace{Params: paramGrid, MaxTrials: maxTrials}
 				anchors := selectAnchorCasesWithSmoke(cases, nil, o.Dir)
-				useEagle := totalSpaceSize(tuneSpace) > maxTrials && len(orderedParamKeys(paramGrid)) >= 2
+				useEagle := totalSpaceSize(tuneSpace) > max(24, 3*maxTrials) && len(orderedParamKeys(paramGrid)) >= 2
 				var opt *evo.EagleOptimizer
 				var evoSpace evo.Space
 				studyID := eagleStudyID("sweep:"+o.ID+":"+parentID, paramGrid, fmt.Sprintf("%s|cases=%v|flush=%d\x00%s", r.cfg.TimingMode, cases, r.cfg.FlushBytes, baseSrc))
@@ -912,6 +935,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	}
 	if a.Promote && patch.CanonicalCodeHash(bestSrc) != patch.CanonicalCodeHash(parentSrc) && !shouldPromote {
 		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >1.5%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
+		return reply, nil
+	}
+	if !reply.Synthesized && (bestLabel == parentID || patch.CanonicalCodeHash(bestSrc) == patch.CanonicalCodeHash(parentSrc)) {
+		reply.NextStep = partialPrefix + fmt.Sprintf("No knob trial improved over %s; skipped score submission. Make a structural edit via campaign_submit(parent=%q, purpose=\"quick\", auto_promote=true).", parentID, parentID)
 		return reply, nil
 	}
 

@@ -27,7 +27,11 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 	if mem == nil {
 		return wrapToolResult(map[string]any{"error": "memory store not configured"}, true)
 	}
-	hits, err := mem.Recall(args.Query, args.Limit)
+	archName := ""
+	if sc.ArchSpec != nil {
+		archName = sc.ArchSpec.Name
+	}
+	hits, err := mem.RecallForArch(args.Query, args.Limit, archName)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}

@@ -1209,6 +1209,23 @@ func describeTensor(t adapter.WorkloadTensor) string {
 	}
 	if t.SyntheticValues {
 		out += " (random values)"
+	} else {
+		var metaParts []string
+		if vr := strings.TrimSpace(t.ValidRule); vr != "" {
+			metaParts = append(metaParts, vr)
+		}
+		if t.Min != nil && t.Max != nil {
+			isInt := strings.Contains(strings.ToLower(t.DType), "int") ||
+				(*t.Min == math.Trunc(*t.Min) && *t.Max == math.Trunc(*t.Max) && math.Abs(*t.Min) < 1e12 && math.Abs(*t.Max) < 1e12)
+			if isInt {
+				metaParts = append(metaParts, fmt.Sprintf("range=[%.0f..%.0f]", *t.Min, *t.Max))
+			} else {
+				metaParts = append(metaParts, fmt.Sprintf("range=[%.4g..%.4g]", *t.Min, *t.Max))
+			}
+		}
+		if len(metaParts) > 0 {
+			out += " (" + strings.Join(metaParts, ", ") + ")"
+		}
 	}
 	return out
 }
@@ -1525,6 +1542,8 @@ func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct floa
 	var doc struct {
 		NSpills             int     `json:"n_spills"`
 		NRegs               int     `json:"n_regs"`
+		OccupancyCliff      string  `json:"occupancy_cliff"`
+		Profile             string  `json:"profile"`
 		GPUEventUs          float64 `json:"gpu_event_us"`
 		PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
 		LaunchBound         bool    `json:"launch_bound"`
@@ -1561,14 +1580,18 @@ func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct floa
 	if roofPct <= 0 && bucketPhysCnt > 0 {
 		roofPct = round3(bucketPhysSum / float64(bucketPhysCnt))
 	}
+	cliffLow := strings.ToLower(doc.OccupancyCliff)
+	lowOccCliff := doc.NRegs >= 168 || strings.Contains(cliffLow, "low occupancy cliff") || strings.Contains(cliffLow, "1 cta/cu")
 	switch {
-	case doc.NSpills > 0:
+	case doc.NSpills > 0 || strings.Contains(doc.Profile, "bound=REGISTER_OR_SRAM_SPILL"):
 		bound = "REGISTER_OR_SRAM_SPILL"
 	case doc.LaunchBound || (doc.GPUEventUs > 0 && doc.GPUEventUs < 15.0):
 		bound = "LAUNCH_OVERHEAD_BOUND"
 	case roofPct >= 75.0:
 		bound = "ROOFLINE_SATURATED"
-	case len(doc.Buckets) >= 2 && minSpd > 0 && maxSpd/minSpd >= 2.2:
+	case roofPct < 55.0 && lowOccCliff:
+		bound = "LOW_OCCUPANCY_UNDERUTILIZED"
+	case len(doc.Buckets) >= 2 && minSpd > 0 && maxSpd/minSpd >= 2.2 && roofPct >= 20.0:
 		bound = "VARLEN_TAIL_IMBALANCE"
 	case roofPct >= 45.0:
 		bound = "MEM_BANDWIDTH_BOUND"
@@ -2386,6 +2409,12 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 	pendOK, pendCases, pendBackend := consumePendingProfileRequest(o.Dir, sub.ID)
 	s.captureHotspotIfNeeded(ctx, o, sub, pendOK, pendCases, pendBackend, out)
 	dedupSubmissionWireProfile(out, pendOK || out.HotspotProfile != "")
+	if !submissionPassedCorrectness(sub) && !pendOK && out.NextState != nil {
+		if out.NextState.ProfileTier == "" && out.NextState.HotspotProfile != "" {
+			out.NextState.ProfileTier = extractProfileTierBadge(out.NextState.HotspotProfile)
+		}
+		out.NextState.HotspotProfile = ""
+	}
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
 	pol := s.activeHintPolicy()

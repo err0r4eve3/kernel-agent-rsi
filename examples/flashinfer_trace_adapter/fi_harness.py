@@ -45,6 +45,7 @@ from eval_rules import (  # noqa: E402
     classify_oom_exception,
     counts_to_offsets,
     export_lowered_ir_artifacts,
+    extract_triton_compile_metadata,
     load_or_cache_fi_replay_outputs,
     power_of_two_fullscale_divisor,
     query_b_seed_offset,
@@ -1402,23 +1403,42 @@ def cmd_bench(defn):
 
 
 def bytes_moved(defn, wl, inputs, outs):
-    """Lower bound on DRAM traffic: gathered KV rows + small inputs + outputs."""
+    """Lower bound on DRAM traffic: gathered valid KV rows + small inputs + outputs."""
     total = 0
-    idx = None
+    idx_valid = None
+    idx_max = 0
     for k, v in inputs.items():
-        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1 and "indices" in k:
-            idx = v.numel()
+        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() >= 1 and "indices" in k:
+            valid_mask = v >= 0
+            vc = int(valid_mask.sum().item())
+            mx = int(v[valid_mask].max().item()) if vc > 0 else 0
+            idx_valid = vc if idx_valid is None else max(idx_valid, vc)
+            idx_max = max(idx_max, mx)
     for k, v in inputs.items():
         if not torch.is_tensor(v):
             continue
-        if v.numel() > FRESH_NUMEL_MAX and idx is not None and v.dim() >= 2:
-            row = v[0].numel() * v.element_size()
-            total += idx * row
+        if v.numel() > FRESH_NUMEL_MAX and idx_valid is not None and v.dim() >= 2:
+            if v.dim() >= 3 and (idx_max >= int(v.shape[0]) or "page" in k or "cache" in k):
+                row = int(v.shape[-1]) * int(v.element_size())
+            else:
+                row = int(v[0].numel()) * int(v.element_size())
+            total += min(int(v.numel()) * int(v.element_size()), idx_valid * row)
         else:
-            total += v.numel() * v.element_size()
+            total += int(v.numel()) * int(v.element_size())
     for t in outs:
-        total += t.numel() * t.element_size()
+        total += int(t.numel()) * int(t.element_size())
     return total
+
+
+def _sparse_valid_badge(inputs):
+    for k, v in inputs.items():
+        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() >= 1 and "indices" in k and v.numel() > 0:
+            vc = int((v >= 0).sum().item())
+            tot = int(v.numel())
+            vf = vc / float(tot)
+            if vf < 0.60:
+                return f" [sparse_valid={100.0 * vf:.1f}% ({vc}/{tot} >=0)]"
+    return ""
 
 
 def profile_case(defn, case, wl, fn, inputs):
@@ -1458,18 +1478,23 @@ def profile_case(defn, case, wl, fn, inputs):
     nbytes = bytes_moved(defn, wl, inputs, outs)
     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
     hot = capture_torch_subkernel_hotspots(lambda: fn(**inputs))
-    line = (f"case {case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic, "
-            f"{gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)")
+    line = (f"case {case} axes={wl.get('axes')}: median {med:.1f}us warm, ~{nbytes/1e6:.2f}MB min traffic"
+            f"{_sparse_valid_badge(inputs)}, {gbps:.0f} GB/s ({100*gbps/ARGS.peak_gbps:.0f}% of {ARGS.peak_gbps:.0f} GB/s peak)")
     if hot:
         line += "; " + hot
     return line
 
 
-def profile_kernels():
-    """Deduplicated Triton metadata of every kernel in the current TRITON_CACHE_DIR."""
+def profile_kernels(cache_dir=""):
+    """Deduplicated Triton compile_meta and per-kernel metadata in TRITON_CACHE_DIR."""
     parts = []
     seen = set()
-    root = os.environ.get("TRITON_CACHE_DIR", "")
+    root = cache_dir or os.environ.get("TRITON_CACHE_DIR", "")
+    cmeta = extract_triton_compile_metadata(None, root)
+    if cmeta:
+        parts.append(
+            f"compile_meta: n_regs={cmeta.get('n_regs', '-')} n_spills={cmeta.get('n_spills', 0)} shared_bytes={cmeta.get('shared_bytes', 0)}"
+        )
     for meta in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
         try:
             with open(meta) as f:
@@ -1722,7 +1747,7 @@ def cmd_resident(defn):
         req_cache = req.get("cache_dir") or ""
         if req_cache:
             export_lowered_ir_artifacts([triton_dir], req_cache)
-        return "\n".join(lines + profile_kernels())
+        return "\n".join(lines + profile_kernels(triton_dir))
 
     def measure(req, cases):
         """Measure [(case, seed)] with fail-fast short-circuit on compile/OOM or >=2 check errors."""
@@ -1912,6 +1937,7 @@ def cmd_resident(defn):
             "environment_protocol": environment_protocol(req.get("monitor") or "noop"),
         }
         res.update(stateful_meta)
+        res.update(extract_triton_compile_metadata(None, cache_dir))
         if bench_hist_err is not None:
             res["error_stage"] = "stateful_integrity"
             res["check_stderr"] = bench_hist_err[:4000]

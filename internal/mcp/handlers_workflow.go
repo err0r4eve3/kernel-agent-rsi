@@ -251,6 +251,7 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	var dir string
+	var sc tools.CampaignScope
 	if args.Dir != "" {
 		defaultDir := kb.DiscoverDir(s.KBDir)
 		dir = defaultDir
@@ -261,21 +262,36 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 			dir = args.Dir
 		}
 	} else {
-		sc, err := s.scope(args.Campaign)
+		var err error
+		sc, err = s.scope(args.Campaign)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
 		dir = kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir))
 	}
-	if strings.TrimSpace(args.ID) == "" {
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
 		return wrapToolResult(map[string]any{"error": "id is required"}, true)
 	}
 	st, err := kb.Load(dir)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	card, ok := st.Get(args.ID)
+	card, ok := st.Get(id)
 	if !ok {
+		if strings.HasPrefix(id, "opt-") {
+			if sc.MemoryRoot == "" && args.Dir != "" {
+				if resolved, serr := s.scope(args.Campaign); serr == nil {
+					sc = resolved
+				}
+			}
+			if mem, closeMem, merr := s.memoryFor(sc); merr == nil && mem != nil {
+				defer closeMem()
+				if ep, eok, _ := mem.GetEpisode(id); eok {
+					return wrapToolResult(map[string]any{"found": true, "episode": ep}, false)
+				}
+			}
+		}
 		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card not found: %s", args.ID)}, true)
 	}
 	return wrapToolResult(map[string]any{"found": true, "card": card}, false)

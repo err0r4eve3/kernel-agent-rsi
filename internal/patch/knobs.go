@@ -22,7 +22,7 @@ var (
 	reKnobDefine     = regexp.MustCompile(`^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([0-9]+)\b`)
 	reKnobConstexpr  = regexp.MustCompile(`^[ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*;`)
 	reKnobPyConst    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_.\[\] \t|]*[ \t]*)?=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
-	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages|maxnreg)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
+	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages|maxnreg|[A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
 	reProtectedStart = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-(?:START|BEGIN)\b`)
 	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)
 	reEvolveStart    = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-(?:START|BEGIN)\b`)
@@ -84,7 +84,7 @@ func isPow2(n int) bool {
 	return n > 0 && (n&(n-1)) == 0
 }
 
-func candidateValuesForKnob(name string, current int) []string {
+func candidateValuesForKnob(name string, current int, hasMatrixDot bool) []string {
 	up := strings.ToUpper(name)
 	seen := map[int]bool{}
 	var vals []int
@@ -98,13 +98,25 @@ func candidateValuesForKnob(name string, current int) []string {
 
 	switch {
 	case isWarpKnobName(up):
-		for _, v := range []int{1, 2, 4, 8, 16} {
-			add(v)
+		if hasMatrixDot && current >= 4 {
+			for _, v := range []int{4, 8, 16} {
+				add(v)
+			}
+		} else {
+			for _, v := range []int{1, 2, 4, 8, 16} {
+				add(v)
+			}
 		}
 	case isStageKnobName(up):
-		for _, v := range []int{1, 2, 3, 4} {
-			if v >= current-1 && v <= current+2 {
+		if hasMatrixDot {
+			for _, v := range []int{1, 2} {
 				add(v)
+			}
+		} else {
+			for _, v := range []int{1, 2, 3, 4} {
+				if v >= current-1 && v <= current+2 {
+					add(v)
+				}
 			}
 		}
 	case strings.HasPrefix(up, "MAXNREG"):
@@ -170,6 +182,9 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 	seen := make(map[string]bool)
 	var out []DiscoveredKnob
 
+	lowSrc := strings.ToLower(source)
+	hasMatrixDot := strings.Contains(lowSrc, "tl.dot") || strings.Contains(lowSrc, "wmma") || strings.Contains(lowSrc, "mfma")
+
 	record := func(name, valStr, kind string, lineNo int) {
 		if name == "" || seen[name] {
 			return
@@ -182,7 +197,7 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 		out = append(out, DiscoveredKnob{
 			Name:    name,
 			Current: valStr,
-			Values:  candidateValuesForKnob(name, v),
+			Values:  candidateValuesForKnob(name, v, hasMatrixDot),
 			Kind:    kind,
 			Line:    lineNo,
 		})
@@ -232,9 +247,17 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 			record(m[1], m[2], "py_const", lineNo)
 			continue
 		}
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "async def ") {
+			continue
+		}
 		for _, m := range reKnobPyKwarg.FindAllStringSubmatch(raw, -1) {
 			if len(m) == 3 {
-				record(m[1], m[2], "py_kwarg", lineNo)
+				name := m[1]
+				if name != "num_warps" && name != "num_stages" && name != "maxnreg" && !isTunableKnobName(name) {
+					continue
+				}
+				record(name, m[2], "py_kwarg", lineNo)
 			}
 		}
 	}

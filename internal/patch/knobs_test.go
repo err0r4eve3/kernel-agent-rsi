@@ -76,3 +76,56 @@ func TestAutoRepairEditsFenceAndIndent(t *testing.T) {
 		t.Fatalf("expected preserved indentation, got:\n%s", out)
 	}
 }
+
+func TestDiscoverKnobsMatrixDotAndLaunchKwargs(t *testing.T) {
+	cdroSrc := `
+@triton.jit
+def _glm_chunked_kernel(Q, K, HPQ: tl.constexpr, CS: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr):
+    attn = tl.dot(q, k)
+
+class Model:
+    def __init__(self, chunk_size: int = 64):
+        self.chunk_size = chunk_size
+    def forward(self, q, k):
+        _glm_chunked_kernel[(1,)](q, k, HPQ=2, CS=64, DK=128, DV=128, BD=64, num_warps=8, num_stages=1)
+`
+	knobs := DiscoverKnobs(cdroSrc)
+	got := map[string][]string{}
+	for _, k := range knobs {
+		got[k.Name] = k.Values
+	}
+	if _, ok := got["BD"]; !ok {
+		t.Fatalf("expected BD launch kwarg discovered, got %+v", knobs)
+	}
+	for _, forbidden := range []string{"HPQ", "CS", "DK", "DV", "chunk_size"} {
+		if _, bad := got[forbidden]; bad {
+			t.Fatalf("unexpected non-knob %q discovered: %+v", forbidden, knobs)
+		}
+	}
+	for _, w := range got["num_warps"] {
+		if w == "1" || w == "2" {
+			t.Fatalf("tl.dot kernel with num_warps=8 must not sweep %q: %v", w, got["num_warps"])
+		}
+	}
+	if !reflect.DeepEqual(got["num_stages"], []string{"1", "2"}) {
+		t.Fatalf("tl.dot num_stages=%v want=[1 2]", got["num_stages"])
+	}
+
+	dsaSrc := `
+def run(q, k):
+    _dsa_scan[(8, 1)](q, k, HEADS=16, DN=512, DP=64, DC=128, BN=32, TOPK=2048, num_warps=8, num_stages=1)
+`
+	dsaKnobs := DiscoverKnobs(dsaSrc)
+	dsaNames := map[string]bool{}
+	for _, k := range dsaKnobs {
+		dsaNames[k.Name] = true
+	}
+	if !dsaNames["BN"] {
+		t.Fatalf("expected BN launch kwarg discovered in DSA, got %+v", dsaKnobs)
+	}
+	for _, skip := range []string{"HEADS", "DN", "DP", "DC", "TOPK"} {
+		if dsaNames[skip] {
+			t.Fatalf("unexpected non-knob %q discovered in DSA: %+v", skip, dsaKnobs)
+		}
+	}
+}

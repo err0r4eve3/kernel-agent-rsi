@@ -96,24 +96,54 @@ type CampaignNextArgs struct {
 	Campaign string `json:"campaign,omitempty"`
 }
 
+// EditOpList accepts either a JSON array of EditOp objects or a stringified JSON array
+// (weak models occasionally double-encode the edits array inside tool call arguments).
+type EditOpList []patch.EditOp
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *EditOpList) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*l = nil
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		trimmed = bytes.TrimSpace([]byte(s))
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			*l = nil
+			return nil
+		}
+	}
+	var ops []patch.EditOp
+	if err := json.Unmarshal(trimmed, &ops); err != nil {
+		return err
+	}
+	*l = EditOpList(ops)
+	return nil
+}
+
 // CampaignSubmitArgs hands one source file (optionally with fused surgical edits/patch) to the judge.
 type CampaignSubmitArgs struct {
-	Campaign        string         `json:"campaign,omitempty"`
-	Path            string         `json:"path"`
-	Parent          string         `json:"parent"`
-	Purpose         string         `json:"purpose,omitempty"`
-	Family          string         `json:"family,omitempty"`
-	Hypothesis      string         `json:"hypothesis,omitempty"`
-	EvidenceRefs    []string       `json:"evidence_refs,omitempty"`
-	Cases           []int          `json:"cases,omitempty"`
-	WaitSeconds     *int           `json:"wait_seconds,omitempty"`
-	Friction        string         `json:"friction,omitempty"`
-	AutoPromote     bool           `json:"auto_promote,omitempty"`
-	Profile         bool           `json:"profile,omitempty"`
-	ProfileCases    []int          `json:"profile_cases,omitempty"`
-	ProfilerBackend string         `json:"profiler_backend,omitempty"`
-	Edits           []patch.EditOp `json:"edits,omitempty"`
-	Patch           string         `json:"patch,omitempty"`
+	Campaign        string     `json:"campaign,omitempty"`
+	Path            string     `json:"path"`
+	Parent          string     `json:"parent"`
+	Purpose         string     `json:"purpose,omitempty"`
+	Family          string     `json:"family,omitempty"`
+	Hypothesis      string     `json:"hypothesis,omitempty"`
+	EvidenceRefs    []string   `json:"evidence_refs,omitempty"`
+	Cases           []int      `json:"cases,omitempty"`
+	WaitSeconds     *int       `json:"wait_seconds,omitempty"`
+	Friction        string     `json:"friction,omitempty"`
+	AutoPromote     bool       `json:"auto_promote,omitempty"`
+	Profile         bool       `json:"profile,omitempty"`
+	ProfileCases    []int      `json:"profile_cases,omitempty"`
+	ProfilerBackend string     `json:"profiler_backend,omitempty"`
+	Edits           EditOpList `json:"edits,omitempty"`
+	Patch           string     `json:"patch,omitempty"`
 }
 
 // ProfilerBackends are the values of profiler_backend.

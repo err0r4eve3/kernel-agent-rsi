@@ -282,9 +282,9 @@ class Model(nn.Module):
 		MaxTrials:   &maxTrials,
 		WaitSeconds: &waitSec,
 		Params: tools.ParamGrid{
-			"BLOCK":      {"64", "128", "256"},
-			"NUM_WARPS":  {"4", "64"},        // 64 * 32 = 2048 > 1024
-			"SMEM_BYTES": {"16384", "65536"}, // 65536 > 49152
+			"BLOCK":      {"32", "64", "128", "256"},
+			"NUM_WARPS":  {"4", "8", "64"},           // 64 * 32 = 2048 > 1024
+			"SMEM_BYTES": {"8192", "16384", "65536"}, // 65536 > 49152
 		},
 	})
 	if err != nil {
@@ -292,9 +292,26 @@ class Model(nn.Module):
 	}
 	rep := raw.(CampaignSweepReply)
 	if rep.SearchStrategy != "eagle" {
-		t.Fatalf("expected SearchStrategy=eagle for 12-combo space with maxTrials=6, got %q", rep.SearchStrategy)
+		t.Fatalf("expected SearchStrategy=eagle for 36-combo space with maxTrials=6, got %q", rep.SearchStrategy)
 	}
 	if rep.PrunedStatic == 0 {
 		t.Fatalf("expected static pruning of infeasible num_warps/SMEM_BYTES combos, got PrunedStatic=0 (reply=%+v)", rep)
+	}
+	// Small <=24-combo grids stay on coordinate-first grid around the working parent.
+	smallRaw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
+		Campaign:    "camp-eagle-prune",
+		Mode:        "knobs",
+		MaxTrials:   &maxTrials,
+		WaitSeconds: &waitSec,
+		Params: tools.ParamGrid{
+			"BLOCK":     {"64", "128", "256"},
+			"NUM_WARPS": {"4", "8"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("small Sweep: %v", err)
+	}
+	if smallRep := smallRaw.(CampaignSweepReply); smallRep.SearchStrategy != "grid" {
+		t.Fatalf("expected SearchStrategy=grid for 6-combo space, got %q", smallRep.SearchStrategy)
 	}
 }

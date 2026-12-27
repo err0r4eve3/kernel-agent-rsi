@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -160,5 +162,51 @@ func TestGatewayRejectsUpstreamSpoofAndBadPlaceholder(t *testing.T) {
 	}
 	if evilGot != "" {
 		t.Fatalf("secret reached non-allowlisted host: %q", evilGot)
+	}
+}
+
+func TestGatewayRetriesOnceOnTransientPreHeaderEOF(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if n == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		if string(body) != `{"model":"glm-5.3","messages":[]}` {
+			http.Error(w, "bad body on retry: "+string(body), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	gw, err := Start(Config{
+		DefaultUpstream: upstream.URL,
+		Rules: []EgressRule{
+			{Hostnames: []string{"api.llm.example"}, Upstream: upstream.URL, AllowHTTP: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"glm-5.3","messages":[]}`))
+	req.Header.Set("X-Karsi-Logical-Host", "api.llm.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || attempts.Load() != 2 {
+		t.Fatalf("want 200 after 2 attempts, got status=%d attempts=%d body=%s", resp.StatusCode, attempts.Load(), respBody)
 	}
 }

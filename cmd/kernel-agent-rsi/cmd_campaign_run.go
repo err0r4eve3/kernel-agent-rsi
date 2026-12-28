@@ -1611,7 +1611,7 @@ func cmdCampaignRun(args []string) error {
 		isolateAgentGPU:     true,
 		retryDelay:          retryDelay,
 		maxThinkingTokens:   0,
-		maxOutputTokens:     32768,
+		maxOutputTokens:     65536,
 		cacheWriteReadRatio: defaultCacheWriteReadRatio,
 		earlyWinRooflinePct: 88.0,
 	}

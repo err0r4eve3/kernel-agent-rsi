@@ -3,6 +3,7 @@ id: flash-mla-split-kv-lse
 title: Kernel Zoo — FlashMLA Split-KV, LSE Merge, FP8 NoPE/RoPE & Numerical Triage
 backend: generic
 tags: [flash_mla, split-kv, lse, fp8, rope, nope, vertical-split, numerical-diag, tp, dp-attention, fnuz, w8a8, 656b, empty-split]
+derived_from: [mla_paged_decode, mla_decode_attention, mla_paged_prefill_causal, mla_ragged_prefill_causal]
 card_type: technique-card
 status: validated
 verified: 2026-12-26

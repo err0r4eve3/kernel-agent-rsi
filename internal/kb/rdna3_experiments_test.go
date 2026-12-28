@@ -95,4 +95,15 @@ func TestRDNA3CuratedDistilledCardsIsolation(t *testing.T) {
 			}
 		})
 	}
+	for _, id := range []string{"zoo-flash-mla-decode-prefill", "flash-mla-split-kv-lse"} {
+		if !slices.Contains(store.SameTaskCards("mla_paged_decode"), id) {
+			t.Fatalf("%s missing from SameTaskCards(mla_paged_decode)", id)
+		}
+		hits := store.SearchWithOptions("mla split kv decode", SearchOptions{
+			RequireArch: "gfx1100", HoldoutTask: "mla_paged_decode", Limit: len(store.Cards),
+		})
+		if slices.ContainsFunc(hits, func(h SearchHit) bool { return h.ID == id }) {
+			t.Errorf("%s leaked under HoldoutTask=mla_paged_decode", id)
+		}
+	}
 }

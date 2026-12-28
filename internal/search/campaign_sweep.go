@@ -967,6 +967,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			EvidenceRefs: evRefs,
 			WaitSeconds:  waitPtr,
 		}, internalOpts)
+		if errors.Is(serr, store.ErrBudgetExhausted) {
+			reply.NextStep = partialPrefix + "Not promoted: " + serr.Error() // the measured table is still worth reading
+			return reply, nil
+		}
 		if serr != nil {
 			return nil, serr
 		}

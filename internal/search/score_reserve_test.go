@@ -27,30 +27,27 @@ func timedSubmission(purpose, result string, took, lockWait time.Duration) store
 func TestScoreReserveOnRecordedCampaigns(t *testing.T) {
 	sec := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 	for _, tc := range []struct {
-		name            string
-		left            float64
-		won, lost       []float64
-		quick           float64
-		late, skipQuick bool
+		name      string
+		left      float64
+		won, lost []float64
+		late      bool
 	}{
-		{name: "kbab3-r1 s0010 ran out of time", left: 19.8, won: []float64{31.2, 28.2, 25.5, 26.6}, quick: 6.6, late: true},
-		{name: "kbab3-r3 s0007 ran out of time", left: 11.4, won: []float64{30.3}, quick: 7.8, late: true},
-		{name: "kbab3m-r1 s0011 won", left: 44.2, won: []float64{26.8, 25.0, 24.8, 24.5}, quick: 6.9},
-		{name: "kbab3-r1 s0009 left room for a score only", left: 27.3, won: []float64{31.2, 28.2, 25.5, 26.6}, quick: 6.6, skipQuick: true},
-		{name: "a slow losing score blocks nobody", left: 40, won: []float64{26.5, 24.4}, lost: []float64{44.2, 66.1}, quick: 7.5},
-		{name: "no accepted score yet", left: 1, lost: []float64{44.2}, quick: 7.5},
+		{name: "kbab3-r1 s0010 ran out of time", left: 19.8, won: []float64{31.2, 28.2, 25.5, 26.6}, late: true},
+		{name: "kbab3-r3 s0007 ran out of time", left: 11.4, won: []float64{30.3}, late: true},
+		{name: "kbab3m-r1 s0011 won", left: 44.2, won: []float64{26.8, 25.0, 24.8, 24.5}},
+		{name: "a slow losing score blocks nobody", left: 40, won: []float64{26.5, 24.4}, lost: []float64{44.2, 66.1}},
+		{name: "no accepted score yet", left: 1, lost: []float64{44.2}},
 	} {
-		subs := []store.Submission{timedSubmission(campaign.PurposeQuick, `{"verdict":"PASS_FASTER"}`, sec(tc.quick), 0)}
+		subs := []store.Submission{timedSubmission(campaign.PurposeQuick, `{"verdict":"PASS_FASTER"}`, sec(7), 0)}
 		for _, s := range tc.won {
 			subs = append(subs, timedSubmission(campaign.PurposeScore, `{"verdict":"GAIN","accepted":true}`, sec(s), time.Minute))
 		}
 		for _, s := range tc.lost {
 			subs = append(subs, timedSubmission(campaign.PurposeScore, `{"verdict":"REGRESSION_VS_PARENT","accepted":false}`, sec(s), 0))
 		}
-		b := scoreReserve{left: sec(tc.left)}
-		b.score, b.quick = fastestEval(subs)
-		if b.tooLate() != tc.late || b.skipQuick() != tc.skipQuick {
-			t.Errorf("%s: tooLate=%v skipQuick=%v, want %v %v (%+v)", tc.name, b.tooLate(), b.skipQuick(), tc.late, tc.skipQuick, b)
+		b := scoreReserve{left: sec(tc.left), score: fastestAcceptedScore(subs)}
+		if b.tooLate() != tc.late {
+			t.Errorf("%s: tooLate=%v, want %v (%s)", tc.name, b.tooLate(), tc.late, b)
 		}
 	}
 }
@@ -87,12 +84,12 @@ func TestMicroCardQueryNamesSpills(t *testing.T) {
 	}
 }
 
-// The service must apply the reserve on every way to a score: auto-promotion, an explicit score, and a quick run near the end.
+// The service must apply the reserve to a quick winner, to a repeated source and to an explicit score.
 func TestSubmitKeepsTimeForTheScore(t *testing.T) {
 	dir := t.TempDir()
 	svc, base := newLongEffTestService(t, dir, `
 def eval_latency_for_case(src, c):
-    for mark, us in (("CAND_D", 50.0), ("CAND_C", 60.0), ("CAND_B", 70.0), ("CAND_A", 80.0)):
+    for mark, us in (("CAND_C", 60.0), ("CAND_B", 70.0), ("CAND_A", 80.0)):
         if mark in src:
             return us
     return 100.0
@@ -185,21 +182,13 @@ def eval_latency_for_case(src, c):
 			t.Fatalf("hint still asks for a score: %q", h)
 		}
 	}
+	if !late.Budget.TooLateToScore {
+		t.Fatal("the launcher reads this flag to start no new session")
+	}
 	if _, err := submit("CAND_B", campaign.PurposeScore, false); !errors.Is(err, store.ErrBudgetExhausted) {
 		t.Fatalf("an explicit score must be refused too, got %v", err)
 	}
 	if again, err := submit("CAND_A", campaign.PurposeScore, false); err != nil || again.ID != first.ID {
 		t.Fatalf("a finished score must still be readable: %+v %v", again.ID, err)
-	}
-
-	edit(`UPDATE campaign_submissions SET started_at = ?, finished_at = ? WHERE purpose = 'quick'`,
-		time.Now().Add(-60*time.Second).UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano))
-	setLeft(330 * time.Second)
-	direct, err := submit("CAND_D", campaign.PurposeQuick, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if direct.Purpose != campaign.PurposeScore {
-		t.Fatalf("with room for a score only, the quick run must be skipped: %+v", direct.SubmissionView)
 	}
 }

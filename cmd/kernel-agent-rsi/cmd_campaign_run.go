@@ -610,7 +610,7 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 		return nil, err
 	}
 	next := out.(search.CampaignNextView)
-	if next.State != "active" || next.Budget.Exhausted {
+	if next.State != "active" || next.Budget.Spent() {
 		return nil, nil // no output lets the agent stop
 	}
 	campDir := filepath.Join(s.Root, next.Campaign)
@@ -1152,7 +1152,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		bestGainSeen = st.Champion.GainPct
 	}
 	barrenSessions := 0
-	for n, idle := 0, 0; st.State == "active" && !st.Budget.Exhausted; n++ {
+	for n, idle := 0, 0; st.State == "active" && !st.Budget.Spent(); n++ {
 		if l.workerID > 1 && n == 0 && l.prefixLeadDone != nil {
 			waitCap := min(20*time.Second, max(time.Second, l.sessionLimit/4))
 			select {
@@ -1894,11 +1894,11 @@ func cmdCampaignRun(args []string) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("interrupted; campaign %s is still active, run the same command to continue it", l.campaign)
 	}
-	// Only a used-up budget ends the campaign. Whatever else stopped the sessions can be put right.
+	// Only a spent budget ends the campaign. Whatever else stopped the sessions can be put right.
 	if st, err = l.status(ctx); err != nil {
 		return errors.Join(runErr, err)
 	}
-	if st.State == "active" && !st.Budget.Exhausted {
+	if st.State == "active" && !st.Budget.Spent() {
 		if runErr == nil && l.workers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
 			if ew, ewErr := l.service.CheckEarlyWin(ctx, l.campaign, l.earlyWinRooflinePct); ewErr == nil && ew.Reached {
 				fmt.Fprintf(os.Stderr, "campaign %s converged via early-win (%s); running finish confirmation\n", l.campaign, ew.Reason)
@@ -2021,7 +2021,7 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
-	if st.State == "active" && !st.Budget.Exhausted {
+	if st.State == "active" && !st.Budget.Spent() {
 		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.campaign)
 		return runErr
 	}

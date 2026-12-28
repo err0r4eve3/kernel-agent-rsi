@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -538,6 +540,42 @@ func TestLauncherContinuesAfterADeadSession(t *testing.T) {
 	}
 	if len(recs) != 2 || recs[0].ExitCode == 0 || recs[0].Submissions != 1 || recs[1].ExitCode != 0 || !strings.Contains(string(recs[1].Usage), "12") {
 		t.Fatalf("sessions: %s", b)
+	}
+}
+
+// With less time left than a score takes, another session could only burn tokens: the launcher must finish instead.
+func TestLauncherFinishesWhenNoScoreFits(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-wall-seconds", "600")
+	var score search.ScoreOutcome
+	f.judged(&score, kernelSource(80, "a += 1;"), "score", "root", "tiling")
+	if !score.Accepted {
+		t.Fatalf("setup: the score must be accepted: %+v", score)
+	}
+	db, err := store.Open(filepath.Join(f.root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(ago time.Duration) string { return time.Now().Add(-ago).UTC().Format(time.RFC3339Nano) }
+	err = db.WithTx(t.Context(), func(c *sql.Conn) error {
+		_, e1 := c.ExecContext(t.Context(), `UPDATE campaign_submissions SET started_at = ?, finished_at = ?`, stamp(300*time.Second), stamp(0))
+		_, e2 := c.ExecContext(t.Context(), `UPDATE campaign_contracts SET started_at = ?`, stamp(400*time.Second))
+		return errors.Join(e1, e2)
+	})
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(f.dir, "agent-ran")
+	agent := f.write("agent.sh", "#!/bin/sh\ntouch "+ran+"\n")
+	var rep search.CampaignReport
+	f.run(&rep, "run", "--agent", "custom", "--workspace", filepath.Join(f.dir, "ws"), "--", agent)
+	if rep.State != "closed" || rep.Champion == nil {
+		t.Fatalf("the launcher must re-test the champion and close: %+v", rep)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("the launcher started a session although no score fits")
 	}
 }
 

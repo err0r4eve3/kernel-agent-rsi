@@ -89,11 +89,13 @@ type openCampaign struct {
 }
 
 // budgetSpentStep tells the agent what to do when the budget is used up.
-func (o *openCampaign) budgetSpentStep() string {
+func (o *openCampaign) budgetSpentStep() string { return "The budget is used up. " + o.finishStep() }
+
+func (o *openCampaign) finishStep() string {
 	if o.launcherFinishes {
-		return "The budget is used up. End your session; the launcher re-tests the best candidate and closes the campaign."
+		return "End your session; the launcher re-tests the best candidate and closes the campaign."
 	}
-	return "The budget is used up. Call campaign_finish."
+	return "Call campaign_finish."
 }
 
 func (o *openCampaign) archBestIsRoot(ctx context.Context) bool {
@@ -205,7 +207,11 @@ type CampaignBudget struct {
 	WallSecondsUsed     int64  `json:"wall_seconds_used"`
 	MaxWallSeconds      *int64 `json:"max_wall_seconds,omitempty"`
 	Exhausted           bool   `json:"exhausted"`
+	TooLateToScore      bool   `json:"too_late_to_score,omitempty"` // less time is left than the fastest accepted score took
 }
+
+// Spent says that no new kernel can become the best candidate, so the campaign should be finished.
+func (b CampaignBudget) Spent() bool { return b.Exhausted || b.TooLateToScore }
 
 // Progress shows whether an agent is at work. It has a limit wherever the budget has one: a free score that is
 // repeated after NOISY does not count, or a launcher would never see an idle agent.
@@ -224,6 +230,10 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 		return &v
 	}
 	over := func(used int64, limit *int64) bool { return limit != nil && used >= *limit }
+	reserve, err := o.scoreReserve(ctx)
+	if err != nil {
+		return CampaignBudget{}, err
+	}
 	c := o.contract
 	return CampaignBudget{
 		SubmissionsUsed:     u.Submissions,
@@ -237,6 +247,7 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 		WallSecondsUsed:     u.WallMillis / 1000,
 		MaxWallSeconds:      sec(c.MaxWallMillis),
 		Exhausted:           over(u.Submissions, c.MaxSubmissions) || over(u.GPUMillis, c.MaxGPUMillis) || over(u.WallMillis, c.MaxWallMillis),
+		TooLateToScore:      reserve.tooLate(),
 	}, nil
 }
 
@@ -858,6 +869,8 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		}
 	case budget.Exhausted:
 		out.NextStep = o.budgetSpentStep()
+	case budget.TooLateToScore:
+		out.NextStep = "Too little time is left for another score. " + o.finishStep()
 	case len(rsi.TrailingSlowerStreak(subs)) >= 3:
 		slower := rsi.TrailingSlowerStreak(subs)
 		out.NextStep = fmt.Sprintf(
@@ -1586,8 +1599,8 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			pinned = append(pinned, doneSpillHint)
 			out.hints = tools.ClampHints(append(pinned, rest...))
 		}
-		if !budget.Exhausted && o.DB != nil {
-			if b, rerr := o.scoreReserve(ctx); rerr == nil && b.tooLate() {
+		if budget.TooLateToScore && !budget.Exhausted {
+			if b, rerr := o.scoreReserve(ctx); rerr == nil {
 				o.markTooLate(&out, b)
 			}
 		}
@@ -2223,23 +2236,14 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	var reserve scoreReserve
-	if a.Purpose == campaign.PurposeScore || a.Purpose == campaign.PurposeQuick && a.AutoPromote {
-		if reserve, err = o.scoreReserve(ctx); err != nil {
+	if a.Purpose == campaign.PurposeScore {
+		reserve, err := o.scoreReserve(ctx)
+		if err != nil {
 			return nil, err
 		}
-	}
-	skippedQuick := a.Purpose == campaign.PurposeQuick && a.AutoPromote && reserve.skipQuick()
-	if skippedQuick {
-		// The score checks correctness itself, and a quick result alone can never win.
-		a.Purpose, a.Cases, a.AutoPromote = campaign.PurposeScore, nil, false
-		if a.WaitSeconds == nil {
-			maxSec := int(s.wait(nil) / time.Second)
-			a.WaitSeconds = &maxSec
+		if reserve.tooLate() && !o.hasScoreFor(ctx, candSHA) {
+			return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
 		}
-	}
-	if a.Purpose == campaign.PurposeScore && reserve.tooLate() && !o.hasScoreFor(ctx, candSHA) {
-		return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: submitPath, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
@@ -2321,9 +2325,6 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	s.finalizeSubmissionReply(ctx, o, sub, a.Path, &out)
-	if skippedQuick {
-		out.hints = tools.ClampHints(append([]string{"The quick run was skipped: " + reserve.String() + ", so a score fits only without it."}, out.hints...))
-	}
 	return out, err
 }
 

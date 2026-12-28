@@ -656,7 +656,7 @@ func (s *CampaignService) checkStuckBreaker(
 	} else {
 		pivotMsg += " with a structurally distinct hypothesis."
 	}
-	if b, berr := o.scoreReserve(ctx); berr == nil && b.tooLate() {
+	if b, berr := o.scoreReserve(ctx); berr == nil && b.tooLate() && !rep.Budget.Exhausted {
 		pivotMsg = fmt.Sprintf("[StuckBreaker] Intercepted %s without charging quota (reusing %s). %s", sig, matched.ID, o.tooLateStep(b))
 	}
 	rep.NextStep = pivotMsg
@@ -690,6 +690,12 @@ func (s *CampaignService) selectEscapePivot(ctx context.Context, o *openCampaign
 		family = snap.rec.Family
 	}
 	return parentID, family
+}
+
+// withLastHint adds a hint that the size limit must not drop, because its source is credited as read. A full list
+// loses its last hint, which is the least urgent one.
+func withLastHint(hints []string, line string) []string {
+	return tools.ClampHints(append(slices.Clone(hints[:min(len(hints), tools.MaxToolHints-1)]), line))
 }
 
 // microCardQuery words the card search after a losing submission. A slower kernel carries no diagnostic text, so
@@ -760,7 +766,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 				bodyBudget := max(96, maxBytes-len(prefix)-len(suffix))
 				line := prefix + kb.FormatBoundedIndexLine(h, bodyBudget) + suffix
 				s.recordSessionRefs(ctx, o.Dir, "kb:"+h.ID)
-				out.hints = tools.ClampHints(append(out.hints, line))
+				out.hints = withLastHint(out.hints, line)
 				return
 			}
 		}
@@ -782,7 +788,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 				line = line[:maxBytes-3] + "..."
 			}
 			s.recordSessionRefs(ctx, o.Dir, fmt.Sprintf("pair:%d", p.ID))
-			out.hints = tools.ClampHints(append(out.hints, line))
+			out.hints = withLastHint(out.hints, line)
 		}
 	}
 }

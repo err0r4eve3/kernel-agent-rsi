@@ -97,8 +97,16 @@ type OptimizeConfig struct {
 	GuardrailMaxPairs       int             `json:"guardrail_max_pairs,omitempty"`
 	// KBHoldoutSameTask hides the knowledge cards about the campaign's own operator, for a benchmark of the search itself.
 	KBHoldoutSameTask bool `json:"kb_holdout_same_task,omitempty"`
-	ReuseResults      bool `json:"-"`
-	DdminMaxTests     int  `json:"-"`
+	// MultiStart enables successive-halving parallel structure starts sharing the campaign budget.
+	MultiStart    *MultiStartConfig `json:"multi_start,omitempty"`
+	ReuseResults  bool              `json:"-"`
+	DdminMaxTests int               `json:"-"`
+}
+
+// MultiStartConfig configures parallel structure exploration followed by budget concentration on the leader.
+type MultiStartConfig struct {
+	Starts     int      `json:"starts,omitempty"`
+	Structures []string `json:"structures,omitempty"`
 }
 
 // DefaultCampaignOptimizeConfig returns the typed default OptimizeConfig used when initializing a campaign.

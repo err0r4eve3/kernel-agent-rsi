@@ -378,7 +378,7 @@ func PrependBottleneckRatioPrescription(summary, archHint string) string {
 	}
 	low := strings.ToLower(trimmed)
 	if reRatioSpill.MatchString(trimmed) || strings.Contains(low, "register_spill") || strings.Contains(low, "stack spill") {
-		return "[prescription: SPILL_CLIFF] eliminate register/local spills (unroll double-buffers, cut tile/regs) before tuning memory\n" + trimmed
+		return "[prescription: SPILL_CLIFF] eliminate register/local spills first (tile reduction/K loops dynamically to shorten live ranges, cut tile/regs; avoid full loop unrolling / tl.static_range) before tuning memory\n" + trimmed
 	}
 	if strings.Contains(low, "c600_onchip_l2_wsm_bound") || strings.Contains(low, "bank_conflict") || strings.Contains(low, "shmem_wait") {
 		return "[prescription: ONCHIP_WSM_L2 ratio=5..10] pad WSM/LDS banks, widen gvmcnt wait distance, or use Direct Fragment Load\n" + trimmed

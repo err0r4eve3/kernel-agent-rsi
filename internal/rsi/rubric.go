@@ -79,7 +79,9 @@ func parseSubOutcome(raw string) parsedSubOutcome {
 
 func isHardFailureVerdict(v string) bool {
 	switch v {
-	case "COMPILE_ERROR", "INCORRECT", "REJECTED_T0", "SANITIZER_ERROR", "RUNTIME_ERROR", "TIMEOUT":
+	case "COMPILE_ERROR", "FAIL_COMPILE", "INCORRECT", "FAIL_CHECK", "FAIL_CORNER_CHECK",
+		"INCORRECT_ORACLE", "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "SANITIZER_ERROR",
+		"RUNTIME_ERROR", "TIMEOUT", "EVALUATION_ERROR":
 		return true
 	}
 	return false
@@ -93,6 +95,45 @@ func isLocalArithmeticFamily(fam string) bool {
 		}
 	}
 	return false
+}
+
+func isSlowerThanParentVerdict(o parsedSubOutcome) bool {
+	if o.Accepted {
+		return false
+	}
+	switch o.Verdict {
+	case "PASS_SLOWER_THAN_PARENT", "PASS_SLOWER", "PASS_SLOWER_ON_TAIL", "REGRESSION_VS_PARENT", "REGRESSION", "NO_GAIN":
+		return true
+	}
+	return false
+}
+
+// TrailingSlowerStreak returns the IDs of consecutive trailing valid submissions that were
+// slower than their parent or produced no speedup. Noisy/inconclusive verdicts are skipped;
+// hard compile/correctness failures or any accepted/faster submission reset the streak.
+func TrailingSlowerStreak(subs []store.Submission) []string {
+	var streak []string
+	for _, s := range subs {
+		if !s.Terminal() || s.State == store.SubmissionInfra || s.State == store.SubmissionVoid {
+			continue
+		}
+		if s.Purpose == "ablate" || s.Purpose == store.PurposeConfirm {
+			continue
+		}
+		o := parseSubOutcome(s.ResultJSON)
+		switch o.Verdict {
+		case "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "":
+			continue
+		}
+		if isSlowerThanParentVerdict(o) {
+			streak = append(streak, s.ID)
+			continue
+		}
+		if o.Accepted || o.Verdict == "PASS_FASTER" || o.Verdict == "GAIN" || isHardFailureVerdict(o.Verdict) {
+			streak = streak[:0]
+		}
+	}
+	return streak
 }
 
 // DiagnoseCampaignSubmissions inspects finished campaign submissions and workload tags to surface
@@ -191,6 +232,17 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 			Applicability: "When three submissions on the same parent and family fail compilation, lint, or correctness checks.",
 			Boundary:      "Exclude transient infrastructure errors, voided runs, or directions retried on a structurally new parent.",
 			EvidenceIDs:   worstStreak[len(worstStreak)-maxFailedRepairs:],
+		})
+	}
+
+	// 2b. Repeated valid-but-slower submissions (>= 3 in a row): force structural pivot beyond knob retuning.
+	if slowerStreak := TrailingSlowerStreak(finished); len(slowerStreak) >= 3 {
+		addIfValid(BehavioralRubric{
+			ID:            "pivot-structure-after-three-slower",
+			Behavior:      "Stop retuning tile sizes or knobs on the current kernel layout after three consecutive slower results; change parallelization axis, loop reduction structure, or kernel split-fusion decomposition.",
+			Applicability: "When three or more consecutive valid candidate evaluations are slower than the parent or yield no speedup.",
+			Boundary:      "Do not trigger when candidates fail compilation or correctness checks, or immediately after an edit beats the parent.",
+			EvidenceIDs:   slices.Clone(slowerStreak),
 		})
 	}
 

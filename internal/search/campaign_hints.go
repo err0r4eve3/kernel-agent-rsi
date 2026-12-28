@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -244,6 +245,8 @@ func formatRubricHint(v CampaignNextView, r rsi.BehavioralRubric) string {
 		return fmt.Sprintf("Quick submission(s) [%s] beat both parent and baseline without a matching score run. To lock in an official champion candidate before editing further, submit the unchanged source: campaign_submit(path=<winner_path>, parent=%q, purpose=\"score\")", ev, v.Parent.ID)
 	case "pivot-after-three-failed-repairs":
 		return fmt.Sprintf("Three consecutive submissions [%s] failed compilation or correctness on the same direction. If another minor tweak cannot resolve the root fault, pivot to suggested family %q on parent %q: campaign_submit(path=<copy>, parent=%q, family=%q)", ev, v.Direction.Family, v.Parent.ID, v.Parent.ID, v.Direction.Family)
+	case "pivot-structure-after-three-slower":
+		return fmt.Sprintf("Consecutive valid submissions [%s] were all slower than parent %q. Stop micro-tuning tile sizes or knobs on this kernel layout; restore clean parent and switch parallelization axis, loop reduction structure, or kernel split/fusion decomposition: campaign_submit(path=<copy>, parent=%q, family=%q)", ev, v.Parent.ID, v.Parent.ID, v.Direction.Family)
 	case "ablate-stage-ceiling-before-rewrite":
 		return fmt.Sprintf("Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting a complex stage, bound its maximum latency ceiling first: campaign_submit(path=<ablated_copy>, parent=%q, purpose=\"ablate\")", ev, v.Parent.ID)
 	default:
@@ -251,12 +254,62 @@ func formatRubricHint(v CampaignNextView, r rsi.BehavioralRubric) string {
 	}
 }
 
+var reNonZeroSpillDiag = regexp.MustCompile(`(?i)\b(?:n_spills|spills|spill_bytes|spill_op_count)\s*[:=]\s*([1-9][0-9]*)`)
+
+func extractSubmissionSpillFacts(s store.Submission) (nSpills, nRegs int, hasSpill bool) {
+	var parsed struct {
+		NSpills        int      `json:"n_spills"`
+		NRegs          int      `json:"n_regs"`
+		OccupancyCliff string   `json:"occupancy_cliff"`
+		Profile        string   `json:"profile"`
+		Diagnostic     string   `json:"diagnostic"`
+		Reason         string   `json:"reason"`
+		Errors         []string `json:"errors"`
+	}
+	_ = json.Unmarshal([]byte(s.ResultJSON), &parsed)
+	nSpills = parsed.NSpills
+	nRegs = parsed.NRegs
+	if nSpills > 0 {
+		return nSpills, nRegs, true
+	}
+	combined := strings.Join([]string{parsed.OccupancyCliff, parsed.Profile, parsed.Diagnostic, parsed.Reason, strings.Join(parsed.Errors, " "), s.Reason}, " ")
+	low := strings.ToLower(combined)
+	if strings.Contains(low, "register_or_sram_spill") || strings.Contains(low, "register_spill") || strings.Contains(low, "stack spill") {
+		return nSpills, nRegs, true
+	}
+	if m := reNonZeroSpillDiag.FindStringSubmatch(combined); len(m) >= 2 {
+		return nSpills, nRegs, true
+	}
+	return 0, nRegs, false
+}
+
+func formatSpillEliminationHint(subID string, nSpills, nRegs int, isTriton bool, arch string) string {
+	stats := "nonzero register/local spills"
+	if nSpills > 0 && nRegs > 0 {
+		stats = fmt.Sprintf("n_spills=%d, n_regs=%d", nSpills, nRegs)
+	} else if nSpills > 0 {
+		stats = fmt.Sprintf("n_spills=%d", nSpills)
+	} else if nRegs > 0 {
+		stats = fmt.Sprintf("n_regs=%d with register spill", nRegs)
+	}
+	if isTriton {
+		return fmt.Sprintf(
+			"PRIORITY SPILL FIX for %s (%s): eliminate register spills to 0 before tuning other knobs. Use dynamic K/reduction tiling (`for k0 in range(0, K, BLOCK_K):` with BLOCK_K=32 or 64, num_stages=1) or split multi-step tl.dot phases sequentially so only one accumulator is live. WARNING: NEVER use `tl.static_range` to tile K/reduction loops — it fully unrolls iterations, overlaps live ranges, and worsens spills. Check register cliffs: hw_get(arch=%q)",
+			subID, stats, arch,
+		)
+	}
+	return fmt.Sprintf(
+		"PRIORITY SPILL FIX for %s (%s): eliminate register/local spills to 0 before tuning other knobs. Tile reduction/K loops dynamically to shorten live ranges and avoid full `#pragma unroll` across wide accumulators. Check register cliffs: hw_get(arch=%q)",
+		subID, stats, arch,
+	)
+}
+
 // buildSubmissionHintsWithContext produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
 func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
 	if !s.Terminal() {
 		return nil
 	}
-	verdict, stage, diag := parseSubmissionDiag(s)
+	verdict, stage, _ := parseSubmissionDiag(s)
 	srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
 	parent := s.ParentID
 	if parent == "" {
@@ -269,6 +322,11 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			"Quick submission %s beat both parent and baseline (%d submissions used), but quick runs cannot become champion. To record an official score, submit the unchanged file now: campaign_submit(path=%q, parent=%q, purpose=\"score\", family=%q)",
 			s.ID, budget.SubmissionsUsed, srcPath, parent, s.Family,
 		))
+	}
+	nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
+	isTriton := strings.EqualFold(filepath.Ext(o.baseline), ".py")
+	if hasSpill {
+		hints = append(hints, formatSpillEliminationHint(s.ID, nSpills, nRegs, isTriton, campaignArchName(o.spec.Optimize)))
 	}
 	switch {
 	case verdict == "COMPILE_ERROR" || verdict == "REJECTED_T0" || stage == "T0" || stage == "compile":
@@ -288,13 +346,6 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 		hints = append(hints, fmt.Sprintf(
 			"Submission %s failed correctness check (%s). To isolate the broken hunk fast without full paired cost, test on a single case in quick mode: campaign_submit(path=%q, parent=%q, purpose=\"quick\", cases=[%d])",
 			s.ID, nonEmpty(stage, "T1"), srcPath, parent, firstCase,
-		))
-	}
-	lowerDiag := strings.ToLower(diag + " " + s.Reason)
-	if strings.Contains(lowerDiag, "spill") || strings.Contains(lowerDiag, "occupancy") || strings.Contains(lowerDiag, "vgpr") {
-		hints = append(hints, fmt.Sprintf(
-			"Diagnostic for %s indicates register or spill pressure. To verify exact register and shared-memory cliffs for this target GPU, inspect the hardware profile: hw_get(arch=%q)",
-			s.ID, campaignArchName(o.spec.Optimize),
 		))
 	}
 	famLow := strings.ToLower(s.Family)
@@ -354,7 +405,7 @@ func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.Behavi
 	dirty := false
 	var hints []string
 	for _, r := range rubrics {
-		if r.ID != "ablate-stage-ceiling-before-rewrite" && r.ID != "pivot-after-three-failed-repairs" {
+		if r.ID != "ablate-stage-ceiling-before-rewrite" && r.ID != "pivot-after-three-failed-repairs" && r.ID != "pivot-structure-after-three-slower" {
 			continue
 		}
 		key := "submit:" + r.ID
@@ -383,6 +434,11 @@ func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.Behavi
 			hints = append(hints, fmt.Sprintf(
 				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%q, parent=%q)",
 				ev, srcPath, parent,
+			))
+		case "pivot-structure-after-three-slower":
+			hints = append(hints, fmt.Sprintf(
+				"Consecutive valid submissions [%s] were all slower than parent %s. Stop micro-tuning BLOCK/warps/knobs on this structure: restore clean parent via campaign_restore_parent(path=%q, parent=%q) and switch parallelization axis (grid/chunk/head/split-K), loop reduction tiling structure, or kernel split/fusion decomposition.",
+				ev, parent, srcPath, parent,
 			))
 		}
 	}

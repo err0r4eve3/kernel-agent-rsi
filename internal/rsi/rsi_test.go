@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -459,6 +460,49 @@ func TestBehavioralRubricValidationAndCampaignDiagnosis(t *testing.T) {
 	guidance := RenderRubricGuidance(rubrics)
 	if len(guidance) != 3 || !strings.Contains(guidance[0], "Not when:") {
 		t.Fatalf("expected guidance lines with explicit boundary, got %v", guidance)
+	}
+}
+
+func TestDiagnoseRubricPivotStructureAfterThreeSlower(t *testing.T) {
+	subs := []store.Submission{
+		{ID: "s1", Purpose: "quick", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a1", Family: "tiling", ResultJSON: `{"verdict":"PASS_SLOWER_THAN_PARENT","accepted":false}`},
+		{ID: "s2", Purpose: "quick", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a2", Family: "tiling", ResultJSON: `{"verdict":"NOISY","accepted":false}`},
+		{ID: "s3", Purpose: "score", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a3", Family: "tiling", ResultJSON: `{"verdict":"REGRESSION_VS_PARENT","accepted":false}`},
+		{ID: "s4", Purpose: "quick", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a4", Family: "tiling", ResultJSON: `{"verdict":"PASS_SLOWER","accepted":false}`},
+	}
+	rubs := DiagnoseCampaignSubmissions(subs, []string{"sparse_valid"})
+	var found *BehavioralRubric
+	for i := range rubs {
+		if rubs[i].ID == "pivot-structure-after-three-slower" {
+			found = &rubs[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected pivot-structure-after-three-slower rubric, got %+v", rubs)
+	}
+	if len(found.EvidenceIDs) != 3 || found.EvidenceIDs[0] != "s1" || found.EvidenceIDs[2] != "s4" {
+		t.Fatalf("unexpected slower evidence IDs: %+v", found.EvidenceIDs)
+	}
+	if err := ValidateBehavioralRubric(*found); err != nil {
+		t.Fatalf("rubric validation failed: %v", err)
+	}
+
+	// Hard compile failure resets trailing slower streak (both score and quick verdicts).
+	for _, fv := range []string{"COMPILE_ERROR", "FAIL_COMPILE", "FAIL_CHECK", "FAIL_CORNER_CHECK"} {
+		withFail := append(slices.Clone(subs), store.Submission{
+			ID: "s5", Purpose: "quick", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a5", Family: "tiling", ResultJSON: `{"verdict":"` + fv + `","accepted":false}`,
+		})
+		if len(TrailingSlowerStreak(withFail)) != 0 {
+			t.Fatalf("expected %s to reset slower streak, got %v", fv, TrailingSlowerStreak(withFail))
+		}
+	}
+
+	// Accepted GAIN resets trailing slower streak.
+	withGain := append(slices.Clone(subs), store.Submission{
+		ID: "s5", Purpose: "score", State: store.SubmissionDone, ParentSHA256: "p0", SourceSHA256: "a5", Family: "tiling", ResultJSON: `{"verdict":"GAIN","accepted":true}`,
+	})
+	if len(TrailingSlowerStreak(withGain)) != 0 {
+		t.Fatalf("expected GAIN to reset slower streak, got %v", TrailingSlowerStreak(withGain))
 	}
 }
 

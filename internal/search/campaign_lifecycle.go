@@ -399,6 +399,9 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 		return CampaignExportReply{}, err
 	}
 	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" || rep.Champion.Champion == "" {
+		if plan, ok := LoadMultiStartPlan(s.Root, o.ID); ok && plan.WinnerCampaign != "" && plan.WinnerCampaign != o.ID {
+			return s.Export(ctx, plan.WinnerCampaign, outPath)
+		}
 		return CampaignExportReply{}, fmt.Errorf("campaign %q has no CONFIRMED champion (state=%s, conclusion=%q); refusing to export unconfirmed kernel", o.ID, rep.State, rep.Conclusion)
 	}
 	srcPath := rep.Champion.SourcePath

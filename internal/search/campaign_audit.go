@@ -35,8 +35,11 @@ type CampaignAuditReport struct {
 
 // resolveSealedAuditPath remaps campaign-owned sealed paths onto the audited campDir so cloned or
 // relocated roots verify their own artifacts instead of an older directory on disk.
+// When an external sealed file happens to sit under a directory sharing campaignID's name
+// (e.g. specs_run/ms1-cdro/adapter.json), prefer the existing absolute path if campDir/sub does not exist.
 func resolveSealedAuditPath(root, campDir, campaignID, relPath string) (target string, campaignLocal bool) {
 	cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath))), "/")
+	rawAbs := "/" + filepath.FromSlash(cleanRel)
 	if campaignID != "" {
 		if strings.HasPrefix(cleanRel, campaignID+"/") {
 			sub := strings.TrimPrefix(cleanRel, campaignID+"/")
@@ -45,14 +48,21 @@ func resolveSealedAuditPath(root, campDir, campaignID, relPath string) (target s
 		marker := "/" + campaignID + "/"
 		if idx := strings.LastIndex(cleanRel, marker); idx >= 0 {
 			sub := cleanRel[idx+len(marker):]
-			return filepath.Join(campDir, filepath.FromSlash(sub)), true
+			remapped := filepath.Join(campDir, filepath.FromSlash(sub))
+			if st, err := os.Stat(remapped); err == nil && st.Mode().IsRegular() {
+				return remapped, true
+			}
+			if st, err := os.Stat(rawAbs); err == nil && st.Mode().IsRegular() {
+				return rawAbs, false
+			}
+			return remapped, true
 		}
 	}
 	inRoot := filepath.Join(root, filepath.FromSlash(cleanRel))
 	if st, err := os.Stat(inRoot); err == nil && st.Mode().IsRegular() {
 		return inRoot, false
 	}
-	return "/" + filepath.FromSlash(cleanRel), false
+	return rawAbs, false
 }
 
 // Audit verifies that every logical chain of campaignID (contract, seal, source lineage DAG,

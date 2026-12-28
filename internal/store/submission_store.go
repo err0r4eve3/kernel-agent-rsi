@@ -231,6 +231,70 @@ func (d *DB) GetCampaignContract(ctx context.Context, campaignID string) (Campai
 	return getContract(ctx, d.sql, campaignID)
 }
 
+// ExtendCampaignBudget raises non-nil budget ceilings on an active campaign contract.
+// Closed campaigns are always rejected so sealed reports remain immutable. Downward edits
+// are allowed only when the campaign has zero submissions (used to slice a parent campaign
+// into stage 1 of a multi-start run before any evaluation is queued); once submissions exist,
+// ceilings may only stay equal or increase monotonically.
+func (d *DB) ExtendCampaignBudget(ctx context.Context, campaignID string, maxSubmissions, maxGPUMillis, maxWallMillis *int64) (CampaignContract, error) {
+	var updated CampaignContract
+	err := d.WithTx(ctx, func(conn *sql.Conn) error {
+		var state string
+		if err := conn.QueryRowContext(ctx, `SELECT state FROM campaigns WHERE id = ?`, campaignID).Scan(&state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("campaign %q not found", campaignID)
+			}
+			return err
+		}
+		if state != "active" {
+			return fmt.Errorf("cannot extend budget of %s campaign %q", state, campaignID)
+		}
+		orig, err := getContract(ctx, conn, campaignID)
+		if err != nil {
+			return err
+		}
+		var subCount int64
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM campaign_submissions WHERE campaign_id = ?`, campaignID).Scan(&subCount); err != nil {
+			return err
+		}
+		merge := func(name string, cur, next *int64) (*int64, error) {
+			if next == nil {
+				return cur, nil
+			}
+			if *next < 0 {
+				return nil, fmt.Errorf("%s cannot be negative (%d)", name, *next)
+			}
+			if subCount > 0 && cur != nil && *next < *cur {
+				return nil, fmt.Errorf("cannot lower %s from %d to %d after %d submission(s)", name, *cur, *next, subCount)
+			}
+			v := *next
+			return &v, nil
+		}
+		nextSubs, err := merge("max_submissions", orig.MaxSubmissions, maxSubmissions)
+		if err != nil {
+			return err
+		}
+		nextGPU, err := merge("max_gpu_ms", orig.MaxGPUMillis, maxGPUMillis)
+		if err != nil {
+			return err
+		}
+		nextWall, err := merge("max_wall_ms", orig.MaxWallMillis, maxWallMillis)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE campaign_contracts
+			SET max_submissions = ?, max_gpu_ms = ?, max_wall_ms = ?
+			WHERE campaign_id = ?`,
+			nextSubs, nextGPU, nextWall, campaignID); err != nil {
+			return err
+		}
+		updated, err = getContract(ctx, conn, campaignID)
+		return err
+	})
+	return updated, err
+}
+
 func queryTableHasCols(ctx context.Context, q interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }) submissionColPresence {

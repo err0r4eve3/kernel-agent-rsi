@@ -66,6 +66,7 @@ type agentLauncher struct {
 	workerID             int     // 1-indexed worker slot when workers > 1
 	bucketFocusCases     []int   // assigned shape bucket subset when workers > 1
 	ownedBucketLabel     string  // human label for owned shard ("small/decode", "large/prefill", ...)
+	structureSeed        string  // optional orthogonal parallelization strategy injected in multi-start mode
 	earlyWinRooflinePct  float64 // KernelFalcon early-win parallel convergence threshold (0 disables)
 	earlyWinCancel       context.CancelFunc
 	earlyWinHit          *atomic.Bool
@@ -121,9 +122,12 @@ func (l *agentLauncher) prompt() string {
 	return strings.TrimRight(base, "\n") + "\n\n" + strings.TrimSpace(l.snapshot) + "\n"
 }
 
-func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string) string {
+func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) string {
 	var sb strings.Builder
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
+	if len(structureSeed) > 0 && strings.TrimSpace(structureSeed[0]) != "" {
+		fmt.Fprintf(&sb, "- Assigned Parallel Structure (explore this architecture first rather than defaulting to the baseline layout): %s\n", strings.TrimSpace(structureSeed[0]))
+	}
 	if stagedPath != "" {
 		rel := filepath.Base(stagedPath)
 		fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=90, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
@@ -1034,7 +1038,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			}
 			staged = syncWorkspaceParent(l.workspace, staged, syncSrc)
 		}
-		l.snapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases, l.ownedBucketLabel)
+		l.snapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases, l.ownedBucketLabel, l.structureSeed)
 		command, err := l.command(mcpConfig)
 		if err != nil {
 			return err
@@ -1648,6 +1652,12 @@ func cmdCampaignRun(args []string) error {
 	if err := os.MkdirAll(l.workspace, 0o755); err != nil {
 		return err
 	}
+	if plan, isMulti, perr := l.service.PrepareMultiStart(ctx, l.campaign); isMulti {
+		if perr != nil {
+			return perr
+		}
+		return l.runMultiStart(ctx, plan)
+	}
 	st, err := l.status(ctx)
 	if err != nil {
 		return err
@@ -1678,6 +1688,122 @@ func cmdCampaignRun(args []string) error {
 finishLoop:
 	for {
 		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: l.campaign})
+		if err != nil {
+			return errors.Join(runErr, err)
+		}
+		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
+			return errors.Join(runErr, printJSON(rep))
+		}
+	}
+}
+
+func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) error {
+	if len(plan.Campaigns) < 2 {
+		return errors.New("multi-start plan needs at least 2 campaigns")
+	}
+	if l.maxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
+		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
+	}
+	children := make([]*agentLauncher, len(plan.Campaigns))
+	for i, cid := range plan.Campaigns {
+		child := *l
+		child.campaign = cid
+		child.workers = 1
+		child.workerID = 0
+		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("start-%d", i+1))
+		if i < len(plan.Structures) {
+			child.structureSeed = plan.Structures[i]
+		}
+		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
+			return err
+		}
+		if st, serr := child.status(ctx); serr == nil {
+			prestageWorkspaceBaseline(child.workspace, st.Parent.SourcePath)
+		}
+		children[i] = &child
+	}
+
+	var runErr error
+	if plan.WinnerCampaign == "" {
+		fmt.Fprintf(os.Stderr, "multi-start stage 1: launching %d parallel structure starts (stage1_wall=%ds, stage2_wall=%ds)\n",
+			len(children), plan.Stage1WallSeconds, plan.Stage2WallSeconds)
+		var wg sync.WaitGroup
+		errs := make([]error, len(children))
+		for i, ch := range children {
+			idx := i
+			c := ch
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[idx] = c.run(ctx)
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return fmt.Errorf("interrupted during multi-start stage 1; campaigns %v remain active", plan.Campaigns)
+		}
+		stage1Err := errors.Join(errs...)
+		allFailed := true
+		for _, e := range errs {
+			if e == nil {
+				allFailed = false
+				break
+			}
+		}
+		if allFailed {
+			var totalProgress int64
+			for _, ch := range children {
+				if st, serr := ch.status(ctx); serr == nil {
+					totalProgress += st.Budget.Progress()
+				}
+			}
+			if totalProgress == 0 {
+				return fmt.Errorf("multi-start stage 1 aborted: all starts failed with zero evaluations: %w", stage1Err)
+			}
+		}
+		var serr error
+		plan, serr = l.service.SettleStage1AndExtendWinner(ctx, plan)
+		if serr != nil {
+			return errors.Join(stage1Err, serr)
+		}
+		for _, st := range plan.Standings {
+			tag := "ABANDONED"
+			if st.Winner {
+				tag = "WINNER->STAGE2"
+			}
+			fmt.Fprintf(os.Stderr, "multi-start stage 1 [%s] %s: eff=%.3fx score=%.3fx quick=%.3fx spills=%d evals=%d\n",
+				tag, st.Campaign, st.EffectiveSpeedup, st.BestScoreSpeedup, st.BestQuickSpeedup, st.BestSpills, st.Evaluations)
+		}
+		runErr = stage1Err
+	}
+
+	var winner *agentLauncher
+	for _, ch := range children {
+		if ch.campaign == plan.WinnerCampaign {
+			winner = ch
+			break
+		}
+	}
+	if winner == nil {
+		return fmt.Errorf("multi-start winner %q not found in plan %v", plan.WinnerCampaign, plan.Campaigns)
+	}
+	winner.structureSeed = strings.TrimSpace(winner.structureSeed + " [Stage 2 Concentrate] Keep the winning parallel layout, eliminate any remaining register spills (n_spills -> 0 via dynamic K/reduction tiling; never tl.static_range), optimize lagging shapes, and synthesize complementary specialists.")
+	fmt.Fprintf(os.Stderr, "multi-start stage 2: continuing winner %s in %s (+%ds wall)\n", winner.campaign, winner.workspace, plan.Stage2WallSeconds)
+	stage2Err := winner.run(ctx)
+	runErr = errors.Join(runErr, stage2Err)
+	if ctx.Err() != nil {
+		return fmt.Errorf("interrupted during multi-start stage 2; winner %s is still active", winner.campaign)
+	}
+	st, err := winner.status(ctx)
+	if err != nil {
+		return errors.Join(runErr, err)
+	}
+	if st.State == "active" && !st.Budget.Exhausted {
+		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.campaign)
+		return runErr
+	}
+	for {
+		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: winner.campaign})
 		if err != nil {
 			return errors.Join(runErr, err)
 		}

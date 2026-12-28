@@ -399,7 +399,19 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 }
 
 // Start creates a campaign and returns its first direction.
+// When called on an existing active campaign with only budget fields supplied (no new baseline/adapter/config),
+// it monotonically extends the campaign budget in place and returns its current state.
 func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) (any, error) {
+	if strings.TrimSpace(a.Campaign) != "" &&
+		a.Baseline == "" && a.AdapterSpec == "" && a.Config == "" && len(a.Cases) == 0 && a.ArchSpec == "" && a.LintPolicy == "" &&
+		(a.MaxSubmissions != nil || a.MaxGPUSeconds != nil || a.MaxWallSeconds != nil) {
+		if ext, handled, err := s.tryExtendExistingCampaign(ctx, a); handled {
+			if err != nil {
+				return nil, err
+			}
+			return ext, nil
+		}
+	}
 	spec, seal, err := s.Prepare(a)
 	if err != nil {
 		return nil, err
@@ -843,6 +855,12 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		}
 	case budget.Exhausted:
 		out.NextStep = o.budgetSpentStep()
+	case len(rsi.TrailingSlowerStreak(subs)) >= 3:
+		slower := rsi.TrailingSlowerStreak(subs)
+		out.NextStep = fmt.Sprintf(
+			"STALL (%d consecutive slower submissions: %s). Stop retuning BLOCK/warps/knobs on this layout: call campaign_restore_parent(path=<file>, parent=%q) and switch parallelization axis, loop reduction structure, or kernel split/fusion decomposition.",
+			len(slower), strings.Join(slower, ", "), parent.ID,
+		)
 	case out.ArchivePivot != nil:
 		msg := fmt.Sprintf("Stagnation detected (%d barren turns). Pivot to older archive parent=%s (%s)", trailingBarren, out.ArchivePivot.ParentID, out.ArchivePivot.Why)
 		if len(out.ArchivePivot.WinCases) > 0 {
@@ -1433,16 +1451,59 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	default:
 		out.NextStep = "Fix or extend this source and submit again, or call campaign_next for another direction."
 	}
+	isTritonBase := strings.EqualFold(filepath.Ext(o.baseline), ".py")
+	spillLead := func(nSpills int) string {
+		stat := "nonzero register spills"
+		if nSpills > 0 {
+			stat = fmt.Sprintf("n_spills=%d", nSpills)
+		}
+		if isTritonBase {
+			return fmt.Sprintf("[PRIORITY SPILL FIX: %s -> 0 via dynamic K/reduction tiling; NEVER use tl.static_range] ", stat)
+		}
+		return fmt.Sprintf("[PRIORITY SPILL FIX: %s -> 0 via dynamic reduction tiling; avoid full #pragma unroll] ", stat)
+	}
+	var doneSpillHint string
+	var doneSpillCheck bool
 	if s.Terminal() && s.State == store.SubmissionDone {
+		var allSubs []store.Submission
+		if o.DB != nil {
+			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
+		}
 		out.NextState = o.computeInlineNextState(ctx, s)
+		nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
+		doneSpillCheck = hasSpill
+		if hasSpill {
+			doneSpillHint = formatSpillEliminationHint(s.ID, nSpills, nRegs, isTritonBase, campaignArchName(o.spec.Optimize))
+		}
+		verdict, _, diag := parseSubmissionDiag(s)
+		slowerStreak := rsi.TrailingSlowerStreak(allSubs)
+		isSlowerVerdict := verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER" || verdict == "PASS_SLOWER_ON_TAIL" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN"
+		if s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER" && hasSpill {
+			out.NextStep = spillLead(nSpills) + out.NextStep
+		}
 		if s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT") &&
 			out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
 			out.NextStep = fmt.Sprintf(
 				"Complementary specialist: lost overall geomean to %s, but beat best on case(s) %v (>=5%% faster, ledger synthesis headroom +%.1f%%). Merge the fast branch directly or run campaign_sweep(mode=\"synthesize\", promote=true) to combine specialists.",
 				out.NextState.ParentID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
 			)
+		} else if !budget.Exhausted && len(slowerStreak) >= 3 && isSlowerVerdict {
+			parent := s.ParentID
+			if out.NextState != nil && out.NextState.ParentID != "" {
+				parent = out.NextState.ParentID
+			}
+			if parent == "" {
+				parent = "root"
+			}
+			out.NextStep = fmt.Sprintf(
+				"STALL (%d consecutive slower submissions: %s). Stop retuning BLOCK/warps/knobs on this layout: call campaign_restore_parent(path=<file>, parent=%q) and switch parallelization axis, loop reduction structure, or kernel split/fusion decomposition.",
+				len(slowerStreak), strings.Join(slowerStreak, ", "), parent,
+			)
 		} else if s.Purpose == campaign.PurposeScore && resultVerdict(s) == "GAIN" && !budget.Exhausted && out.NextState != nil {
 			out.NextStep = fmt.Sprintf("New best parent=%s (+%.1f%% vs baseline). Edit your workspace copy and call campaign_submit(parent=%q, purpose=\"quick\", auto_promote=true) — no campaign_next call needed.", out.NextState.ParentID, out.NextState.BestGainPct, out.NextState.ParentID)
+			if hasSpill {
+				out.NextStep = spillLead(nSpills) + out.NextStep
+			}
 		} else if !budget.Exhausted && out.NextState != nil && out.NextState.ArchivePivot != nil {
 			msg := fmt.Sprintf("Stagnation detected (%d barren turns). Pivot to older archive parent=%s (%s)", out.NextState.ArchivePivot.TrailingBarren, out.NextState.ArchivePivot.ParentID, out.NextState.ArchivePivot.Why)
 			if len(out.NextState.ArchivePivot.WinCases) > 0 {
@@ -1452,7 +1513,6 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			}
 			out.NextStep = msg
 		}
-		verdict, _, diag := parseSubmissionDiag(s)
 		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
 			out.RelatedEpisodes = matchRelatedEpisodes(
 				o.spec.Optimize.MemoryRoot,
@@ -1462,10 +1522,6 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 				diag,
 				2,
 			)
-		}
-		var allSubs []store.Submission
-		if o.DB != nil {
-			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
 		}
 		hasVendorProf := o.hasPassingVendorProfiler(ctx)
 		out.hints = buildSubmissionHintsWithContext(o, s, budget, out.RelatedEpisodes, allSubs, hasVendorProf)
@@ -1508,6 +1564,22 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		}
 		if ask := o.observeSubmission(ctx, s); ask != "" {
 			out.hints = tools.ClampHints(append([]string{ask}, out.hints...))
+		}
+		if doneSpillCheck && doneSpillHint != "" {
+			// Guarantee spill elimination stays pinned inside the 3-hint cap (behind only quick-promote).
+			var pinned, rest []string
+			for _, h := range out.hints {
+				if h == doneSpillHint {
+					continue
+				}
+				if s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER" && strings.Contains(h, `purpose="score"`) {
+					pinned = append(pinned, h)
+					continue
+				}
+				rest = append(rest, h)
+			}
+			pinned = append(pinned, doneSpillHint)
+			out.hints = tools.ClampHints(append(pinned, rest...))
 		}
 	}
 	return out, err

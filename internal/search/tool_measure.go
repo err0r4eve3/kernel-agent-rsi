@@ -8,6 +8,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -659,6 +660,18 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"] = "PASS_FASTER"
 	default:
 		res["verdict"], res["diag_hint"] = "PASS_SLOWER", "Correct, but no faster than the baseline; profile it or try a structural change."
+	}
+	if passed && maxSpills != nil && *maxSpills > 0 {
+		spillMsg := fmt.Sprintf("Register spills detected (n_spills=%d): eliminate spills to 0 first by tiling reduction/K loops dynamically to shorten live ranges and avoiding full #pragma unroll across wide accumulators.", *maxSpills)
+		if strings.EqualFold(filepath.Ext(draftPath), ".py") {
+			spillMsg = fmt.Sprintf("Register spills detected (n_spills=%d): eliminate spills to 0 first with dynamic K/reduction tiling (`for k0 in range(0, K, BLOCK_K):`, BLOCK_K=32 or 64, num_stages=1) or sequential phase splits; NEVER use `tl.static_range` (unrolls loop and worsens spills).", *maxSpills)
+		}
+		res["spill_warning"] = spillMsg
+		if cur, ok := res["diag_hint"].(string); ok && strings.TrimSpace(cur) != "" {
+			res["diag_hint"] = cur + " " + spillMsg
+		} else {
+			res["diag_hint"] = spillMsg
+		}
 	}
 	if passed && subset {
 		res["note"] = fmt.Sprintf("speedups cover %d of %d cases; run campaign_submit with purpose=\"quick\" and omit cases before full score promotion", len(covered), len(r.cfg.Cases))

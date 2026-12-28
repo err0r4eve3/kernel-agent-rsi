@@ -253,7 +253,7 @@ func TestZeroDeadUnexportedFuncsInSearch(t *testing.T) {
 
 func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "cfg.json")
-	raw := `{"flush_bytes": 0, "adaptive_t2": false, "guardrail_pct": 0}`
+	raw := `{"flush_bytes": 0, "adaptive_t2": false, "guardrail_pct": 0, "multi_start": {"starts": 3, "structures": ["sA"]}}`
 	if err := os.WriteFile(tmp, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +263,9 @@ func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
 	}
 	if cfg.FlushBytes != 0 || cfg.AdaptiveT2 || cfg.GuardrailPct != 0 || !keys["flush_bytes"] {
 		t.Fatalf("zero/false JSON values were clobbered: %+v keys=%v", cfg, keys)
+	}
+	if cfg.MultiStart == nil || cfg.MultiStart.Starts != 3 || len(cfg.MultiStart.Structures) != 1 || cfg.MultiStart.Structures[0] != "sA" {
+		t.Fatalf("multi_start config lost: %+v", cfg.MultiStart)
 	}
 }
 
@@ -306,8 +309,8 @@ func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
 		}
 		return false
 	})
-	if publicCount > 37 { // 37: kb_holdout_same_task
-		t.Fatalf("OptimizeConfig exposes %d public JSON fields (limit 37)", publicCount)
+	if publicCount > 38 { // 38: multi_start
+		t.Fatalf("OptimizeConfig exposes %d public JSON fields (limit 38)", publicCount)
 	}
 	// Hidden defaults must survive JSON roundtrip when pre-seeded with DefaultCampaignOptimizeConfig().
 	roundtrip := CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}

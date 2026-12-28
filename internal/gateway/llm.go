@@ -215,7 +215,7 @@ func NewLLMClient(roles map[string]RoleProfile) *LLMClient {
 	return &LLMClient{
 		Roles:      cp,
 		Caps:       NewCapabilityCache(),
-		HTTPClient: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 16, IdleConnTimeout: 90 * time.Second}},
+		HTTPClient: &http.Client{Transport: newLongConnTransport()},
 		sems:       make(map[string]chan struct{}),
 	}
 }
@@ -598,6 +598,9 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 		}
 		var ce *callError
 		if errors.As(callErr, &ce) && ce.retryable && ctx.Err() == nil && transientAttempt < maxRetries {
+			if (status == 0 || status >= http.StatusBadGateway) && c.HTTPClient != nil {
+				c.HTTPClient.CloseIdleConnections()
+			}
 			delay := ce.retryAfter
 			if !ce.hasRetryAfter {
 				delay = time.Duration(100*(1<<min(transientAttempt, 10)))*time.Millisecond + time.Duration(rand.Intn(80))*time.Millisecond

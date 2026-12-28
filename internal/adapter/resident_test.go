@@ -140,3 +140,39 @@ esac
 		t.Fatalf("expected sm_clock_mhz_before=2040, got %+v", r1.EnvironmentProtocol)
 	}
 }
+
+func TestResidentWorkerRecoversFromIdleExitWithoutFailingCall(t *testing.T) {
+	dir := t.TempDir()
+	// Worker handles 1 request cleanly, then exits so the next call hits a dead idle pipe.
+	script := filepath.Join(dir, "one_shot_resident.py")
+	body := `#!/usr/bin/env python3
+import json, os, sys
+line = sys.stdin.readline()
+if line:
+    req = json.loads(line)
+    print(json.dumps({"id": req.get("id", 0), "ok": True, "profile_text": f"pid={os.getpid()}"}))
+    sys.stdout.flush()
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "cand.py")
+	if err := os.WriteFile(src, []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rw := &ResidentWorker{Cmd: []string{"python3", script}}
+	defer rw.Close()
+
+	p1, err := rw.Profile(context.Background(), src, []int{1}, 1, dir)
+	if err != nil {
+		t.Fatalf("first Profile failed: %v", err)
+	}
+	// Give the one-shot worker time to exit while idle before call 2.
+	p2, err := rw.Profile(context.Background(), src, []int{1}, 2, dir)
+	if err != nil {
+		t.Fatalf("second Profile after idle exit should respawn transparently, got err=%v", err)
+	}
+	if p1 == "" || p2 == "" || p1 == p2 {
+		t.Fatalf("expected distinct respawned worker PIDs, got p1=%q p2=%q", p1, p2)
+	}
+}

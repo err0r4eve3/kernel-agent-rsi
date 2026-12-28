@@ -52,8 +52,13 @@ func resolveSealedAuditPath(root, campDir, campaignID, relPath string) (target s
 			if st, err := os.Stat(remapped); err == nil && st.Mode().IsRegular() {
 				return remapped, true
 			}
-			if st, err := os.Stat(rawAbs); err == nil && st.Mode().IsRegular() {
-				return rawAbs, false
+			rawRoot := "/" + filepath.FromSlash(cleanRel[:idx])
+			_, foreignDBErr := os.Stat(store.CampaignsDBPath(rawRoot))
+			isCanonicalLocal := strings.HasPrefix(sub, "sources/") || sub == "report.json" || sub == "workloads.json" || sub == "verifier_rules.json"
+			if !isCanonicalLocal && foreignDBErr != nil {
+				if st, err := os.Stat(rawAbs); err == nil && st.Mode().IsRegular() {
+					return rawAbs, false
+				}
 			}
 			return remapped, true
 		}

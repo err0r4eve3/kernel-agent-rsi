@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -96,21 +97,32 @@ func (w *ResidentWorker) ensureLocked() error {
 	return nil
 }
 
-func (w *ResidentWorker) resetLocked() {
+func (w *ResidentWorker) killLocked() {
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 		w.stdin = nil
 	}
-	if w.proc != nil {
-		if w.proc.Process != nil {
-			_ = proc.KillGroup(w.proc.Process.Pid)
-			_ = w.proc.Process.Kill()
-		}
+	if w.proc != nil && w.proc.Process != nil {
+		_ = proc.KillGroup(w.proc.Process.Pid)
+		_ = w.proc.Process.Kill()
+	}
+}
+
+func (w *ResidentWorker) waitLocked() {
+	if w.disarm != nil {
 		w.disarm()
+		w.disarm = nil
+	}
+	if w.proc != nil {
 		_ = w.proc.Wait()
 		w.proc = nil
 	}
 	w.reader = nil
+}
+
+func (w *ResidentWorker) resetLocked() {
+	w.killLocked()
+	w.waitLocked()
 }
 
 // Close shuts down the resident worker process group cleanly.
@@ -332,8 +344,22 @@ func residentCache(cacheRoot, source string) (sha, cacheDir string) {
 	return sha, (&Runner{}).cacheDirFor(cacheRoot, sha)
 }
 
+func isResidentPipeClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "eof") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "file already closed")
+}
+
 // exchangeLocked sends one request and waits for the reply carrying its id. Any protocol
 // error, timeout or cancellation kills the worker so that no later request reads old data.
+// If an already-warm worker exited while idle between turns, it respawns once transparently.
 func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Duration, wire residentRequest) (residentResponse, error) {
 	var none residentResponse
 	if ctx == nil {
@@ -341,19 +367,6 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 	}
 	if err := ctx.Err(); err != nil {
 		return none, err
-	}
-	if err := w.ensureLocked(); err != nil {
-		return none, err
-	}
-	w.seq++
-	wire.ID = w.seq
-	b, err := json.Marshal(wire)
-	if err != nil {
-		return none, err
-	}
-	if _, err := w.stdin.Write(append(b, '\n')); err != nil {
-		w.resetLocked()
-		return none, fmt.Errorf("resident worker write failed: %w", err)
 	}
 
 	timeout := w.Timeout
@@ -363,30 +376,88 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	type readRes struct {
-		resp residentResponse
-		err  error
-	}
-	ch := make(chan readRes, 1)
-	r := w.reader
-	go func() {
-		resp, rerr := readReply(r, wire.ID)
-		ch <- readRes{resp, rerr}
-	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
-	select {
-	case rr := <-ch:
-		if rr.err != nil {
-			w.resetLocked()
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return none, err
 		}
-		return rr.resp, rr.err
-	case <-ctx.Done():
-		w.resetLocked()
-		return none, fmt.Errorf("resident worker canceled: %w", ctx.Err())
-	case <-time.After(timeout):
-		w.resetLocked()
-		return none, fmt.Errorf("resident worker timed out after %v", timeout)
+		wasRunning := w.proc != nil
+		if err := w.ensureLocked(); err != nil {
+			return none, err
+		}
+		w.seq++
+		wire.ID = w.seq
+		b, err := json.Marshal(wire)
+		if err != nil {
+			return none, err
+		}
+		line := append(b, '\n')
+
+		stdin := w.stdin
+		writeCh := make(chan error, 1)
+		go func() {
+			_, werr := stdin.Write(line)
+			writeCh <- werr
+		}()
+		select {
+		case werr := <-writeCh:
+			if werr != nil {
+				w.resetLocked()
+				if attempt == 0 && wasRunning {
+					continue
+				}
+				return none, fmt.Errorf("resident worker write failed: %w", werr)
+			}
+		case <-ctx.Done():
+			w.killLocked()
+			<-writeCh
+			w.waitLocked()
+			return none, fmt.Errorf("resident worker canceled: %w", ctx.Err())
+		case <-timer.C:
+			w.killLocked()
+			<-writeCh
+			w.waitLocked()
+			return none, fmt.Errorf("resident worker timed out after %v", timeout)
+		}
+
+		type readRes struct {
+			resp residentResponse
+			err  error
+		}
+		ch := make(chan readRes, 1)
+		r := w.reader
+		id := wire.ID
+		go func() {
+			resp, rerr := readReply(r, id)
+			ch <- readRes{resp, rerr}
+		}()
+
+		select {
+		case rr := <-ch:
+			if rr.err != nil {
+				w.resetLocked()
+				if attempt == 0 && wasRunning && isResidentPipeClosedErr(rr.err) {
+					continue
+				}
+				return none, rr.err
+			}
+			return rr.resp, nil
+		case <-ctx.Done():
+			// Kill first and wait for the StdoutPipe reader goroutine before calling cmd.Wait().
+			w.killLocked()
+			<-ch
+			w.waitLocked()
+			return none, fmt.Errorf("resident worker canceled: %w", ctx.Err())
+		case <-timer.C:
+			w.killLocked()
+			<-ch
+			w.waitLocked()
+			return none, fmt.Errorf("resident worker timed out after %v", timeout)
+		}
 	}
+	return none, errors.New("resident worker exchange failed after respawn")
 }
 
 // readReply skips replies to older requests. A reply without an id (0) is accepted for

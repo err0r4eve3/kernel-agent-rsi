@@ -423,3 +423,170 @@ func TestChatWithProfilePreservesLengthTruncationsOnRetry(t *testing.T) {
 		t.Fatalf("expected LengthTruncations=1 preserved across retry, got %d", resp.LengthTruncations)
 	}
 }
+
+func TestGatewayRetriesPreHeaderTransientErrorsAnd502WithChunkedBody(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"model":"m","stream":false,"messages":[]}` {
+			http.Error(w, "bad body: "+string(body), http.StatusBadRequest)
+			return
+		}
+		if n == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		if n == 2 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":"transient"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	gw, err := Start(Config{
+		Rules:           []EgressRule{{Hostnames: []string{"llm.example"}, Upstream: srv.URL, AllowHTTP: true}},
+		DefaultUpstream: srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	// ContentLength == -1 forces chunked request encoding through the loopback gateway.
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = io.WriteString(pw, `{"model":"m","stream":false,"messages":[]}`)
+		_ = pw.Close()
+	}()
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", pr)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("chunked POST failed: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || attempts.Load() != 3 || !strings.Contains(string(got), `"end_turn"`) {
+		t.Fatalf("want 200 on attempt 3, got status=%d attempts=%d body=%s", resp.StatusCode, attempts.Load(), got)
+	}
+}
+
+func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testing.T) {
+	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Flush headers immediately, pause between events for keepalive, then split a JSON line mid-event.
+		send("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n")(w, r)
+		time.Sleep(80 * time.Millisecond)
+		send("data: {\"type\":\"message_delta\",")(w, r)
+		time.Sleep(80 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
+		send("\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n")(w, r)
+	})
+	gw.cfg.SSEHeartbeatInterval = 25 * time.Millisecond
+
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"m","stream":true}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read SSE body: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, ": keepalive\n\n") {
+		t.Fatalf("expected SSE keepalive comment during silent gap, got:\n%s", text)
+	}
+	if !strings.Contains(text, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n") {
+		t.Fatalf("keepalive corrupted mid-event SSE line:\n%s", text)
+	}
+	ev := lastAudit(t, gw, log)
+	if ev.Interrupted || ev.Usage["input_tokens"] != 12 || ev.Usage["output_tokens"] != 4 {
+		t.Fatalf("unexpected audit usage after heartbeats: %+v", ev)
+	}
+	if lu := gw.LastReplyUsage(); lu["input_tokens"] != 12 || lu["output_tokens"] != 4 {
+		t.Fatalf("LastReplyUsage mismatch: %+v", lu)
+	}
+}
+
+func TestGatewayAbortsSilentHalfOpenStreamOnIdleTimeout(t *testing.T) {
+	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		send("data: {\"type\":\"message_start\"}\n\n")(w, r)
+		hang(w, r)
+	})
+	gw.cfg.StreamIdleTimeout = 60 * time.Millisecond
+	gw.cfg.SSEHeartbeatInterval = -1
+
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"m","stream":true}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err == nil {
+		t.Fatal("expected stalled stream to abort on idle timeout")
+	}
+	ev := lastAudit(t, gw, log)
+	if !ev.Interrupted || !strings.Contains(ev.Reason, "upstream stream idle") {
+		t.Fatalf("expected interrupted idle-timeout audit event, got %+v", ev)
+	}
+}
+
+func TestGatewaySynchronousRolloverHandoverServesCleanEndTurnWithoutUpstreamHit(t *testing.T) {
+	var upstreamHits atomic.Int32
+	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	gw.cfg.ShouldHandoverOnGeneration = func(context.Context) bool { return true }
+
+	cases := []struct {
+		name   string
+		path   string
+		body   string
+		marker string
+	}{
+		{"messages_sse", "/v1/messages", `{"model":"deepseek-v4.1-flash","stream":true,"messages":[]}`, `"stop_reason":"end_turn"`},
+		{"messages_json", "/v1/messages", `{"model":"deepseek-v4.1-flash","stream":false,"messages":[]}`, `"stop_reason":"end_turn"`},
+		{"chat_sse", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[]}`, `"finish_reason":"stop"`},
+		{"chat_json", "/v1/chat/completions", `{"model":"m","stream":false,"messages":[]}`, `"finish_reason":"stop"`},
+		{"responses_sse", "/v1/responses", `{"model":"m","stream":true,"input":[]}`, `"response.completed"`},
+		{"responses_json", "/v1/responses", `{"model":"m","stream":false,"input":[]}`, `"status":"completed"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw.ResetRolloverDrain()
+			resp, err := http.Post(gw.URL()+tc.path, "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), tc.marker) {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
+			}
+			if !gw.RolloverDrained() {
+				t.Fatalf("expected RolloverDrained()=true after handover")
+			}
+			ev := lastAudit(t, gw, log)
+			if !ev.LocalHandover || ev.MeteredGeneration() || ev.Reason != "session_rollover_handover" {
+				t.Fatalf("unexpected handover audit event: %+v", ev)
+			}
+		})
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits on handover, got %d", upstreamHits.Load())
+	}
+}

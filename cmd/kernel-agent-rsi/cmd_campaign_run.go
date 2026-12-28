@@ -38,6 +38,7 @@ const (
 	minClampedRolloverContextToks  = 96_000
 	plateauEscapeContextFactor     = 0.85
 	maxParallelCampaignWorkers     = 4
+	minRolloverRemainingWall       = 120 * time.Second
 )
 
 // agentLauncher runs a coding agent again and again on one campaign until the budget is used up.
@@ -75,8 +76,9 @@ type agentLauncher struct {
 	prefixLeadDone       chan struct{}
 	prefixLeadOnce       *sync.Once
 
-	gateway  *gateway.Gateway // set while the launcher runs its own model proxy
-	snapshot string           // optional compact turn-1 snapshot rendered right before launching a session
+	gateway       *gateway.Gateway // set while the launcher runs its own model proxy
+	rolloverCheck *atomic.Pointer[func(context.Context) bool]
+	snapshot      string // optional compact turn-1 snapshot rendered right before launching a session
 }
 
 // sessionRecord is one line of sessions/sessions.jsonl in the campaign directory.
@@ -233,6 +235,67 @@ func (l *agentLauncher) mcpArgs() []string {
 type stopHookState struct {
 	Submissions int64 `json:"submissions"`
 	Idle        int   `json:"idle"`
+	Rollover    bool  `json:"rollover,omitempty"`
+}
+
+func stopHookStatePath(campaignDir string, workerID int) string {
+	sessDir := filepath.Join(campaignDir, "sessions")
+	name := "stop-hook.json"
+	if workerID > 0 {
+		name = fmt.Sprintf("stop-hook-w%d.json", workerID)
+	}
+	return filepath.Join(sessDir, name)
+}
+
+func setStopHookRollover(ctx context.Context, campaignDir string, workerID int, rollover bool) {
+	if strings.TrimSpace(campaignDir) == "" {
+		return
+	}
+	path := stopHookStatePath(campaignDir, workerID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	unlock, lerr := proc.LockFile(ctx, path+".lock")
+	if lerr == nil {
+		defer unlock()
+	}
+	var st stopHookState
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &st)
+	}
+	if st.Rollover == rollover {
+		return
+	}
+	st.Rollover = rollover
+	if b, err := json.Marshal(st); err == nil {
+		_ = os.WriteFile(path, b, 0o644)
+	}
+}
+
+func remainingWallAllowsRollover(ctx context.Context, b search.CampaignBudget) bool {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minRolloverRemainingWall {
+		return false
+	}
+	if b.MaxWallSeconds != nil && (*b.MaxWallSeconds-b.WallSecondsUsed) < int64(minRolloverRemainingWall/time.Second) {
+		return false
+	}
+	return true
+}
+
+func gatewayPromptTokens(gw *gateway.Gateway) int {
+	if gw == nil {
+		return 0
+	}
+	u := gw.LastReplyUsage()
+	if len(u) == 0 {
+		return 0
+	}
+	raw, err := json.Marshal(u)
+	if err != nil {
+		return 0
+	}
+	led := datarsi.ParseUsageJSON(raw)
+	return led.UncachedInputTokens + led.CacheCreationTokens + led.CacheReadTokens
 }
 
 // maxIdleStops is how often in a row the stop hook sends an agent back to work that submits nothing.
@@ -250,6 +313,10 @@ func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, m
 }
 
 func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64, snapshotBytes int) (bool, string) {
+	return shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir, workerID, madeProgress, cacheWriteReadRatio, snapshotBytes, 0)
+}
+
+func shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64, snapshotBytes int, fallbackReplayToks int) (bool, string) {
 	if !madeProgress || cacheWriteReadRatio <= 0 || campaignDir == "" {
 		return false, ""
 	}
@@ -260,12 +327,17 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 	rs, rsOK := gateway.ReadRouteState(search.WorkerRouteStatePath(campaignDir, widStr))
 	inPlateau := rsOK && rs.Phase == "plateau_escape"
 	latestLog := latestWorkerSessionLog(campaignDir, workerID)
-	if latestLog == "" {
+	if latestLog == "" && fallbackReplayToks <= 0 {
 		return false, ""
 	}
 	replayToks := 0
-	if turn, ok := datarsi.ParseLatestTurnUsage(latestLog); ok {
-		replayToks = turn.UncachedInputTokens + turn.CacheCreationTokens + turn.CacheReadTokens
+	if latestLog != "" {
+		if turn, ok := datarsi.ParseLatestTurnUsage(latestLog); ok {
+			replayToks = turn.UncachedInputTokens + turn.CacheCreationTokens + turn.CacheReadTokens
+		}
+	}
+	if replayToks == 0 && fallbackReplayToks > 0 {
+		replayToks = fallbackReplayToks
 	}
 	snapToks := estimatedCleanSnapshotToks
 	if snapshotBytes > 0 {
@@ -277,10 +349,12 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 			threshold = v
 		}
 	}
-	if win := detectSessionModelContextWindow(latestLog); win > 0 {
-		clamped := max(minClampedRolloverContextToks, int(0.75*float64(win)))
-		if threshold > clamped {
-			threshold = clamped
+	if latestLog != "" {
+		if win := detectSessionModelContextWindow(latestLog); win > 0 {
+			clamped := max(minClampedRolloverContextToks, int(0.75*float64(win)))
+			if threshold > clamped {
+				threshold = clamped
+			}
 		}
 	}
 	effectiveThreshold := threshold
@@ -293,7 +367,7 @@ func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, work
 		}
 		return true, fmt.Sprintf("context replay %d tokens >= %.1fx snapshot ceiling (%d)", replayToks, cacheWriteReadRatio, effectiveThreshold)
 	}
-	if replayToks == 0 {
+	if replayToks == 0 && latestLog != "" {
 		if estToks, toolTurns := estimateClaudeLiveReplayTokens(latestLog, snapToks); toolTurns >= 8 && effectiveThreshold > 0 && estToks >= effectiveThreshold {
 			if inPlateau {
 				return true, fmt.Sprintf("plateau_escape estimated context replay %d tokens (%d tool turns) >= %.2fx*threshold (%d)", estToks, toolTurns, plateauEscapeContextFactor, effectiveThreshold)
@@ -540,13 +614,8 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 		return nil, nil // no output lets the agent stop
 	}
 	campDir := filepath.Join(s.Root, next.Campaign)
-	sessDir := filepath.Join(campDir, "sessions")
-	_ = os.MkdirAll(sessDir, 0o755)
-	stateName := "stop-hook.json"
-	if workerID > 0 {
-		stateName = fmt.Sprintf("stop-hook-w%d.json", workerID)
-	}
-	path := filepath.Join(sessDir, stateName)
+	path := stopHookStatePath(campDir, workerID)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	unlock, lerr := proc.LockFile(ctx, path+".lock")
 	if lerr == nil {
 		defer unlock()
@@ -554,6 +623,13 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 	var st stopHookState
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &st) // an unreadable count starts again
+	}
+	if st.Rollover {
+		st.Rollover = false
+		if b, err := json.Marshal(st); err == nil {
+			_ = os.WriteFile(path, b, 0o644)
+		}
+		return nil, nil
 	}
 	done := next.Budget.Progress()
 	madeProgress := done > st.Submissions
@@ -571,8 +647,10 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 	if st.Idle > maxIdleStops {
 		return nil, nil
 	}
-	if rollover, _ := shouldEconomicallyRolloverWorkerSession(campDir, workerID, madeProgress, cacheWriteReadRatio); rollover {
-		return nil, nil
+	if remainingWallAllowsRollover(ctx, next.Budget) {
+		if rollover, _ := shouldEconomicallyRolloverWorkerSession(campDir, workerID, madeProgress, cacheWriteReadRatio); rollover {
+			return nil, nil
+		}
 	}
 	reason := "The campaign still has budget. Submit the next minimal hunk in 1 turn via campaign_submit(edits=[{search, replace}] or patch, purpose=\"quick\", auto_promote=true)."
 	if len(next.Pending) > 0 {
@@ -689,7 +767,20 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		if l.workerID > 0 {
 			hook += fmt.Sprintf(" --worker-id %d", l.workerID)
 		}
-		settings, err := json.Marshal(harness.LoadSurfaceHooks(l.liveSurface(), hook))
+		settingsObj := harness.LoadSurfaceHooks(l.liveSurface(), hook)
+		if l.gateway != nil {
+			gwEnv := map[string]string{
+				"ANTHROPIC_BASE_URL": l.gateway.URL(),
+			}
+			if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+				gwEnv["ANTHROPIC_API_KEY"] = l.gateway.PlaceholderToken()
+			}
+			if strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" {
+				gwEnv["ANTHROPIC_AUTH_TOKEN"] = l.gateway.PlaceholderToken()
+			}
+			settingsObj["env"] = gwEnv
+		}
+		settings, err := json.Marshal(settingsObj)
 		if err != nil {
 			return nil, err
 		}
@@ -773,9 +864,17 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
 		}
 	}
+	rolloverCheck := new(atomic.Pointer[func(context.Context) bool])
+	l.rolloverCheck = rolloverCheck
 	deadline, _ := ctx.Deadline()
 	gw, err := gateway.Start(gateway.Config{
 		Deadline: deadline,
+		ShouldHandoverOnGeneration: func(hctx context.Context) bool {
+			if fn := rolloverCheck.Load(); fn != nil {
+				return (*fn)(hctx)
+			}
+			return false
+		},
 		Rules: []gateway.EgressRule{{
 			Hostnames:      []string{logicalHost},
 			Upstream:       rawUp,
@@ -1236,17 +1335,79 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 	var rolledOver atomic.Bool
 	var wg sync.WaitGroup
 	done := make(chan struct{})
+	campDir := ""
+	if l.service != nil && l.campaign != "" {
+		campDir = filepath.Join(l.service.Root, l.campaign)
+		setStopHookRollover(ctx, campDir, l.workerID, false)
+		defer setStopHookRollover(context.WithoutCancel(ctx), campDir, l.workerID, false)
+	}
+	if l.gateway != nil {
+		l.gateway.ResetRolloverDrain()
+		defer func() {
+			if l.rolloverCheck != nil {
+				l.rolloverCheck.Store(nil)
+			}
+			l.gateway.ResetRolloverDrain()
+		}()
+	}
 	// Monitor completed turns in both Codex and Claude JSONL streams so long tool_use chains
 	// (where Claude's Stop hook never fires mid-chain) roll over cleanly at turn boundaries.
-	if (l.agent == "codex" || l.agent == "claude") && l.cacheWriteReadRatio > 0 && l.service != nil && l.campaign != "" {
-		campDir := filepath.Join(l.service.Root, l.campaign)
+	// When running through our local Gateway, hand over synchronously on the next generation POST
+	// so no in-flight upstream stream is killed mid-request.
+	if (l.agent == "codex" || l.agent == "claude") && l.cacheWriteReadRatio > 0 && campDir != "" {
 		snapBytes := len(l.snapshot)
+		var evalMu sync.Mutex
+		lastTurns := 0
+		evaluateRollover := func(rctx context.Context, requireTurnBoundary bool) (bool, string) {
+			evalMu.Lock()
+			defer evalMu.Unlock()
+			if rolledOver.Load() {
+				return true, ""
+			}
+			if requireTurnBoundary {
+				curTurns := countCompletedAgentTurns(l.agent, rec.Log)
+				if curTurns <= lastTurns {
+					return false, ""
+				}
+				lastTurns = curTurns
+			}
+			stNow, serr := l.status(rctx)
+			if serr != nil || stNow.Budget.Progress() <= beforeSubs || len(stNow.Pending) > 0 {
+				return false, ""
+			}
+			if !remainingWallAllowsRollover(rctx, stNow.Budget) {
+				return false, ""
+			}
+			ok, why := shouldEconomicallyRolloverWorkerSessionWithFallback(
+				campDir, l.workerID, true, l.cacheWriteReadRatio, snapBytes, gatewayPromptTokens(l.gateway),
+			)
+			if !ok {
+				return false, ""
+			}
+			fmt.Fprintf(os.Stderr, "session %d: economic soft rollover (%s)\n", rec.Session, why)
+			rolledOver.Store(true)
+			setStopHookRollover(rctx, campDir, l.workerID, true)
+			if l.gateway != nil {
+				l.gateway.ArmRolloverDrain()
+			}
+			return true, why
+		}
+		if l.gateway != nil {
+			fn := func(hctx context.Context) bool {
+				ok, _ := evaluateRollover(hctx, false)
+				return ok
+			}
+			if l.rolloverCheck != nil {
+				l.rolloverCheck.Store(&fn)
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ticker := time.NewTicker(2 * time.Second)
+			ticker := time.NewTicker(500 * time.Millisecond)
 			defer ticker.Stop()
-			lastTurns := 0
+			var drainedAt time.Time
+			var idleSince time.Time
 			for {
 				select {
 				case <-done:
@@ -1254,20 +1415,34 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 				case <-sessCtx.Done():
 					return
 				case <-ticker.C:
-					curTurns := countCompletedAgentTurns(l.agent, rec.Log)
-					if curTurns <= lastTurns {
+					if !rolledOver.Load() {
+						ok, _ := evaluateRollover(sessCtx, l.gateway == nil)
+						if ok && l.gateway == nil {
+							cancelSess()
+							return
+						}
 						continue
 					}
-					lastTurns = curTurns
-					stNow, serr := l.status(sessCtx)
-					if serr != nil || stNow.Budget.Progress() <= beforeSubs {
-						continue
-					}
-					if ok, why := shouldEconomicallyRolloverWorkerSessionForSnapshot(campDir, l.workerID, true, l.cacheWriteReadRatio, snapBytes); ok {
-						fmt.Fprintf(os.Stderr, "session %d: economic soft rollover (%s)\n", rec.Session, why)
-						rolledOver.Store(true)
-						cancelSess()
-						return
+					// Gateway-backed rollover: never kill an in-flight upstream stream.
+					// Wait for the handover reply to drain and give the CLI a grace period to exit cleanly.
+					if l.gateway.RolloverDrained() {
+						if drainedAt.IsZero() {
+							drainedAt = time.Now()
+						}
+						if time.Since(drainedAt) >= 10*time.Second {
+							cancelSess()
+							return
+						}
+					} else if l.gateway.InFlight() == 0 {
+						if idleSince.IsZero() {
+							idleSince = time.Now()
+						}
+						if time.Since(idleSince) >= 15*time.Second {
+							cancelSess()
+							return
+						}
+					} else {
+						idleSince = time.Time{}
 					}
 				}
 			}

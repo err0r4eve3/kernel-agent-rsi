@@ -3,10 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -298,6 +303,15 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	joinedEnv := strings.Join(proxyEnv, "\n")
 	if !strings.Contains(joinedEnv, "ANTHROPIC_BASE_URL="+gw.URL()) || !strings.Contains(joinedEnv, "ANTHROPIC_API_KEY="+gw.PlaceholderToken()) {
 		t.Fatalf("unexpected loopback proxy env:\n%s", joinedEnv)
+	}
+	l.gateway = gw
+	gwCmd, err := l.command(filepath.Join(sessDir, "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.gateway = nil
+	if !strings.Contains(strings.Join(gwCmd, " "), `"ANTHROPIC_BASE_URL":"`+gw.URL()+`"`) {
+		t.Fatalf("expected claude --settings to pin gateway ANTHROPIC_BASE_URL=%s, got:\n%s", gw.URL(), strings.Join(gwCmd, " "))
 	}
 
 	// 3. Multi-bucket parallel worker case partitioning & snapshot specialization.
@@ -692,5 +706,98 @@ func TestRelayFastModelFollowsAgent(t *testing.T) {
 		if got := l.activeModel(); got != tc.want {
 			t.Fatalf("relay to %s: active model=%q want %q", l.agent, got, tc.want)
 		}
+	}
+}
+
+func TestCleanGatewayRolloverZeroInterruptedRequestsAndTailSuppression(t *testing.T) {
+	t.Parallel()
+	// Tail suppression: <120s remaining must block sacrificial rollover.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer shortCancel()
+	if remainingWallAllowsRollover(shortCtx, search.CampaignBudget{}) {
+		t.Fatal("expected rollover suppressed when ctx deadline < 120s")
+	}
+	maxW := int64(600)
+	if remainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 500}) {
+		t.Fatal("expected rollover suppressed when budget remaining wall < 120s")
+	}
+	if !remainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 300}) {
+		t.Fatal("expected rollover allowed when 300s remains")
+	}
+
+	var hits atomic.Int32
+	var brokenPipe atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Turn 1 reports 400k cached tokens only in the final SSE event (claude log stays at 0).
+			if _, err := io.WriteString(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":400000,\"output_tokens\":200}}\n\n"); err != nil {
+				brokenPipe.Add(1)
+			}
+			return
+		}
+		if _, err := io.WriteString(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":1000,\"output_tokens\":50}}\n\n"); err != nil {
+			brokenPipe.Add(1)
+		}
+	}))
+	defer up.Close()
+
+	f := newCampaignFixture(t)
+	f.start("--max-submissions", "2", "--max-wall-seconds", "600")
+	// Fake claude performs Turn 1 (upstream call 1 + submit), then sends Turn 2 immediately.
+	// On session 1, the gateway must answer Turn 2 locally with session_rollover_handover
+	// so claude exits 0 without hitting or breaking the upstream!
+	f.write("claude", `#!/bin/sh
+[ "$1" = --version ] && exit 0
+n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count
+echo '{"type":"system","subtype":"init","model":"glm-5.3"}'
+body=$(curl -sS -N -d '{"model":"glm-5.3","stream":true,"messages":[]}' "$ANTHROPIC_BASE_URL/v1/messages")
+printf 'static const int latency_us = %d;\nint kernel_run(int a) {\n    return a + latency_us;\n}\n' $((90 - 10 * n)) > k.c
+"`+f.bin+`" campaign submit --root "`+f.root+`" --campaign c1 --path k.c --parent root --purpose score --wait >/dev/null
+echo '{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"tool_use","name":"campaign_submit"}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}'
+if [ "$n" = "1" ]; then
+  resp=$(curl -sS -N -d '{"model":"glm-5.3","stream":true,"messages":[]}' "$ANTHROPIC_BASE_URL/v1/messages")
+  echo "$resp" | grep -q 'end_turn' || exit 42
+fi
+exit 0
+`)
+	cmd := f.command("campaign", "run", "--root", f.root, "--campaign", "c1", "--workspace", filepath.Join(f.dir, "ws"),
+		"--agent", "claude", "--proxy-upstream", up.URL)
+	cmd.Env = append(cmd.Env, "PATH="+f.dir+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("campaign run: %v\n%s", err, out)
+	}
+	if brokenPipe.Load() != 0 {
+		t.Fatalf("expected 0 upstream broken pipes, got %d", brokenPipe.Load())
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected exactly 2 upstream hits (1 per session; Turn 2 of session 1 handed over locally), got %d", hits.Load())
+	}
+	raw, err := os.ReadFile(filepath.Join(f.root, "c1", "sessions", "sessions.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []sessionRecord
+	for line := range strings.Lines(string(raw)) {
+		var r sessionRecord
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		recs = append(recs, r)
+	}
+	if len(recs) != 2 || recs[0].Status != "rolled_over" || recs[0].ExitCode != 0 || recs[0].Interrupted != 0 {
+		t.Fatalf("expected clean rolled_over session 1 (exit 0, interrupted 0), got %+v", recs)
+	}
+	var rep search.CampaignAuditReport
+	out, _ := f.command("campaign", "audit", "--root", f.root, "--campaign", "c1").Output()
+	if err := json.Unmarshal(out, &rep); err != nil {
+		t.Fatalf("audit: %v\n%s", err, out)
+	}
+	i := slices.IndexFunc(rep.Checks, func(c search.AuditCheck) bool { return c.Name == "session_token_parity" })
+	if i < 0 || !rep.Checks[i].Passed || strings.Contains(rep.Checks[i].Detail, "interrupted") {
+		t.Fatalf("expected clean token parity with 0 interrupted requests, got %+v", rep.Checks)
 	}
 }

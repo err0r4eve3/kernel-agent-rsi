@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,11 +70,13 @@ type AuditEvent struct {
 	Usage map[string]int `json:"usage,omitempty"`
 	// Interrupted marks a generation request that ended before its reply was complete, so its tokens are unknown.
 	Interrupted bool `json:"interrupted,omitempty"`
+	// LocalHandover marks a synthetic turn-boundary reply served locally to drain a rolling-over session.
+	LocalHandover bool `json:"local_handover,omitempty"`
 }
 
 // MeteredGeneration reports whether e is an LLM generation request that reached the upstream.
 func (e AuditEvent) MeteredGeneration() bool {
-	return e.Allowed && e.Method == http.MethodPost && isLLMGenerationPath(e.Path) && (e.Status == http.StatusOK || e.Interrupted)
+	return e.Allowed && !e.LocalHandover && e.Method == http.MethodPost && isLLMGenerationPath(e.Path) && (e.Status == http.StatusOK || e.Interrupted)
 }
 
 // ValidateRule enforces Google AX egress rule constraints:
@@ -147,8 +151,18 @@ type Config struct {
 	SessionID        string // optional session tag attached to emitted AuditEvents
 	Client           *http.Client
 	// ResponseHeaderTimeout bounds the wait for upstream response headers (default 30m).
-	// Bodies have no time limit: they end when the request context is canceled.
+	// Bodies have no hard wall deadline: they are protected by SSEHeartbeatInterval and StreamIdleTimeout.
 	ResponseHeaderTimeout time.Duration
+	// SSEHeartbeatInterval sets how often the gateway sends `: keepalive\n\n` comments between SSE
+	// events while waiting on upstream chunks (default 15s; negative disables).
+	SSEHeartbeatInterval time.Duration
+	// StreamIdleTimeout bounds silence between consecutive upstream response body chunks (default 10m;
+	// negative disables).
+	StreamIdleTimeout time.Duration
+	// ShouldHandoverOnGeneration is consulted before forwarding a generation POST to the upstream.
+	// When it returns true, the gateway answers locally with a clean end-of-turn handover reply so
+	// the agent exits without dropping an in-flight upstream connection.
+	ShouldHandoverOnGeneration func(ctx context.Context) bool
 	// ModelSwitch optionally enables zero-Judge state-driven model switching on outbound
 	// LLM generation requests (/v1/messages, /v1/chat/completions, /v1/responses).
 	ModelSwitch ModelSwitchConfig
@@ -157,8 +171,43 @@ type Config struct {
 	Deadline time.Time
 }
 
-// Slow models answer non-stream requests only after generating the whole reply.
-const defaultResponseHeaderTimeout = 30 * time.Minute
+const (
+	// Slow models answer non-stream requests only after generating the whole reply.
+	defaultResponseHeaderTimeout = 30 * time.Minute
+	defaultSSEHeartbeatInterval  = 15 * time.Second
+	defaultStreamIdleTimeout     = 10 * time.Minute
+	defaultPreHeaderRetries      = 2
+	defaultPreHeaderRetryCap     = 2 * time.Second
+	maxLocalRolloverBodyBytes    = 4096
+)
+
+func tcpKeepAliveConfig() net.KeepAliveConfig {
+	return net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     15 * time.Second,
+		Interval: 10 * time.Second,
+		Count:    3,
+	}
+}
+
+func newLongConnTransport() *http.Transport {
+	ka := tcpKeepAliveConfig()
+	dialer := &net.Dialer{
+		Timeout:         30 * time.Second,
+		KeepAlive:       ka.Idle,
+		KeepAliveConfig: ka,
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       45 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
 
 // Gateway listens on 127.0.0.1:0, blocks non-allowlisted hosts with 403, and injects
 // real credentials on authorized egress requests outside the agent sandbox.
@@ -169,14 +218,47 @@ type Gateway struct {
 	client   *http.Client
 
 	recoverNextThinkingTurn atomic.Bool
+	drainArmed              atomic.Bool
+	rolloverServed          atomic.Bool
 	inFlight                atomic.Int64
 	tail                    tailWindow
 	mu                      sync.Mutex
+	lastUsage               map[string]int
+}
+
+// InFlight returns the number of active requests currently handled by the gateway.
+func (g *Gateway) InFlight() int64 { return g.inFlight.Load() }
+
+// ArmRolloverDrain tells the gateway to answer subsequent generation POSTs with a local handover reply.
+func (g *Gateway) ArmRolloverDrain() { g.drainArmed.Store(true) }
+
+// RolloverDrained reports whether a local handover reply has been served and no requests remain in flight.
+func (g *Gateway) RolloverDrained() bool {
+	return g.rolloverServed.Load() && g.InFlight() == 0
+}
+
+// ResetRolloverDrain clears rollover drain state and cached last-reply usage before a new session starts.
+func (g *Gateway) ResetRolloverDrain() {
+	g.drainArmed.Store(false)
+	g.rolloverServed.Store(false)
+	g.mu.Lock()
+	g.lastUsage = nil
+	g.mu.Unlock()
+}
+
+// LastReplyUsage returns a copy of the token usage from the most recent complete generation reply.
+func (g *Gateway) LastReplyUsage() map[string]int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.lastUsage) == 0 {
+		return nil
+	}
+	return maps.Clone(g.lastUsage)
 }
 
 // WaitIdle waits until every request has written its audit record, but at most limit.
 func (g *Gateway) WaitIdle(limit time.Duration) bool {
-	for end := time.Now().Add(limit); g.inFlight.Load() > 0; time.Sleep(10 * time.Millisecond) {
+	for end := time.Now().Add(limit); g.InFlight() > 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
 			return false
 		}
@@ -199,8 +281,8 @@ func Start(cfg Config) (*Gateway, error) {
 		cfg.PlaceholderToken = "karsi-ph-" + hex.EncodeToString(buf)
 	}
 	// No overall client timeout: it would cut long streams. Dialing and response headers are
-	// bounded, and the body lives as long as the inbound request context.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// bounded, and the body uses event-boundary SSE heartbeats + sliding idle protection.
+	transport := newLongConnTransport()
 	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
 	if transport.ResponseHeaderTimeout <= 0 {
 		transport.ResponseHeaderTimeout = defaultResponseHeaderTimeout
@@ -212,7 +294,9 @@ func Start(cfg Config) (*Gateway, error) {
 	}
 	// Never follow redirects: Go keeps custom credential headers (x-api-key) on cross-host hops.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ka := tcpKeepAliveConfig()
+	lc := net.ListenConfig{KeepAlive: ka.Idle, KeepAliveConfig: ka}
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +306,11 @@ func Start(cfg Config) (*Gateway, error) {
 		client:   client,
 		tail:     tailWindow{start: time.Now(), deadline: cfg.Deadline},
 	}
-	g.server = &http.Server{Handler: http.HandlerFunc(g.handle)}
+	g.server = &http.Server{
+		Handler:           http.HandlerFunc(g.handle),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() { _ = g.server.Serve(ln) }()
 	return g, nil
 }
@@ -353,18 +441,24 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if bodyBytes == nil && bodyReader != nil && r.Method == http.MethodPost && r.ContentLength >= 0 && r.ContentLength <= maxModelSwitchBodyLen {
-		if raw, rerr := io.ReadAll(io.LimitReader(bodyReader, maxModelSwitchBodyLen)); rerr == nil {
-			_ = r.Body.Close()
-			bodyBytes = raw
-			bodyReader = bytes.NewReader(raw)
-			contentLen = int64(len(raw))
+	if bodyBytes == nil && bodyReader != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) && r.ContentLength <= maxModelSwitchBodyLen {
+		if raw, rerr := io.ReadAll(io.LimitReader(bodyReader, maxModelSwitchBodyLen+1)); rerr == nil {
+			if len(raw) <= maxModelSwitchBodyLen {
+				_ = r.Body.Close()
+				bodyBytes = raw
+				bodyReader = bytes.NewReader(raw)
+				contentLen = int64(len(raw))
+			} else {
+				bodyReader = io.MultiReader(bytes.NewReader(raw), bodyReader)
+			}
 		}
 	}
 
 	isGeneration := r.Method == http.MethodPost && isLLMGenerationPath(r.URL.Path)
+	upCtx, cancelUpstream := context.WithCancel(reqCtx)
+	defer cancelUpstream()
 	buildOutReq := func(br io.Reader) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(reqCtx, r.Method, target.String(), br)
+		req, err := http.NewRequestWithContext(upCtx, r.Method, target.String(), br)
 		if err != nil {
 			return nil, err
 		}
@@ -414,6 +508,49 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		injected++
 	}
 
+	if isGeneration && (g.drainArmed.Load() || (g.cfg.ShouldHandoverOnGeneration != nil && g.cfg.ShouldHandoverOnGeneration(reqCtx))) {
+		g.drainArmed.Store(true)
+		g.rolloverServed.Store(true)
+		modelName := routedModel
+		wantStream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+		if len(bodyBytes) > 0 {
+			var meta struct {
+				Model  string `json:"model"`
+				Stream *bool  `json:"stream"`
+			}
+			if json.Unmarshal(bodyBytes, &meta) == nil {
+				if meta.Stream != nil {
+					wantStream = *meta.Stream
+				}
+				if strings.TrimSpace(meta.Model) != "" {
+					modelName = strings.TrimSpace(meta.Model)
+				}
+			}
+		}
+		if modelName == "" {
+			modelName = "karsi-handover"
+		}
+		writeLocalRolloverHandover(w, r.URL.Path, modelName, wantStream)
+		g.record(AuditEvent{
+			CampaignID:    campID,
+			SessionID:     r.Header.Get("X-Karsi-Session"),
+			TraceID:       span.TraceID,
+			SpanID:        span.SpanID,
+			ParentSpanID:  span.ParentSpanID,
+			Host:          ruleHost,
+			Method:        r.Method,
+			Path:          r.URL.Path,
+			Allowed:       true,
+			Status:        http.StatusOK,
+			Injected:      injected,
+			RoutedModel:   modelName,
+			DurationMs:    time.Since(reqStart).Milliseconds(),
+			Reason:        "session_rollover_handover",
+			LocalHandover: true,
+		})
+		return
+	}
+
 	resend := func(body []byte) (*http.Response, error) {
 		var br io.Reader
 		if body != nil {
@@ -428,16 +565,38 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return g.client.Do(req)
 	}
+	canReplay := bodyBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead
 	resp, err := g.client.Do(outReq)
-	if err != nil && reqCtx.Err() == nil && isTransientPreHeaderErr(err) && (bodyBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		timer := time.NewTimer(200 * time.Millisecond)
+	for retry := 0; retry < defaultPreHeaderRetries && reqCtx.Err() == nil && canReplay; retry++ {
+		shouldRetry := false
+		delay := time.Duration(200*(1<<retry)) * time.Millisecond
+		if err != nil {
+			shouldRetry = isTransientPreHeaderErr(err)
+		} else if isGeneration && isTransientPreHeaderStatus(resp.StatusCode) {
+			shouldRetry = true
+			if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok && ra <= defaultPreHeaderRetryCap {
+				delay = ra
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLocalRolloverBodyBytes))
+			_ = resp.Body.Close()
+		}
+		if !shouldRetry {
+			break
+		}
+		g.client.CloseIdleConnections()
+		timer := time.NewTimer(delay)
 		select {
 		case <-reqCtx.Done():
 			timer.Stop()
+			if err == nil {
+				err = reqCtx.Err()
+			}
+			goto donePreHeaderRetry
 		case <-timer.C:
 			resp, err = resend(bodyBytes)
 		}
 	}
+donePreHeaderRetry:
 	if err == nil && resp.StatusCode == http.StatusBadRequest && lowered.reason != "" {
 		_ = resp.Body.Close()
 		if resp, err = resend(lowered.original); err == nil && resp.StatusCode != http.StatusBadRequest {
@@ -472,20 +631,35 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		RoutedModel:  routedModel,
 		Reason:       lowered.reason,
 	}
-	var errSample io.Reader = resp.Body
+	respCT := strings.ToLower(resp.Header.Get("Content-Type"))
+	isSSE := strings.Contains(respCT, "text/event-stream")
+	var tap io.Writer
 	var peekBuf bytes.Buffer
 	var obs *replyObserver
 	if resp.StatusCode >= 400 {
-		errSample = io.TeeReader(resp.Body, &cappedWriter{dst: &peekBuf, max: 4096})
+		tap = &cappedWriter{dst: &peekBuf, max: 4096}
 	} else if isGeneration && resp.StatusCode == http.StatusOK {
-		obs = newReplyObserver(strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json"))
-		errSample = io.TeeReader(resp.Body, obs)
+		obs = newReplyObserver(strings.Contains(respCT, "json"))
+		tap = obs
 	}
-	clientGone, err := forwardBody(w, errSample)
+	hbInterval := g.cfg.SSEHeartbeatInterval
+	if hbInterval == 0 {
+		hbInterval = defaultSSEHeartbeatInterval
+	}
+	idleTimeout := g.cfg.StreamIdleTimeout
+	if idleTimeout == 0 {
+		idleTimeout = defaultStreamIdleTimeout
+	}
+	clientGone, err := forwardStreamBody(w, resp.Body, tap, isSSE, hbInterval, idleTimeout, cancelUpstream)
 	if obs != nil {
 		obs.finish()
 		ev.Usage = obs.usage
 		ev.Interrupted = err != nil || clientGone || obs.failed
+		if !ev.Interrupted && len(obs.usage) > 0 {
+			g.mu.Lock()
+			g.lastUsage = maps.Clone(obs.usage)
+			g.mu.Unlock()
+		}
 	}
 	if err != nil {
 		ev.Reason = joinReasons(lowered.reason, "upstream body failed: "+redactErr(err))
@@ -537,26 +711,266 @@ func joinReasons(a, b string) string {
 	return a + "; " + b
 }
 
-// forwardBody copies src to w, flushing each chunk. It returns only upstream read errors;
-// a failed write means the client is gone and there is nobody left to tell.
-func forwardBody(w http.ResponseWriter, src io.Reader) (clientGone bool, err error) {
+type streamChunk struct {
+	data []byte
+	err  error
+}
+
+func stopAndDrain(t *time.Timer) {
+	if t != nil && !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func resetTimer(t *time.Timer, d time.Duration) {
+	if t == nil || d <= 0 {
+		return
+	}
+	stopAndDrain(t)
+	t.Reset(d)
+}
+
+func updateSSEBoundary(cur bool, chunk []byte, prevNL *int) bool {
+	nl := *prevNL
+	for _, b := range chunk {
+		if b == '\r' {
+			continue
+		}
+		if b == '\n' {
+			nl++
+		} else {
+			nl = 0
+		}
+	}
+	*prevNL = nl
+	if nl >= 2 {
+		return true
+	}
+	if len(chunk) == 0 {
+		return cur
+	}
+	return false
+}
+
+// forwardStreamBody copies src to w, flushing each chunk, sending SSE `: keepalive\n\n`
+// comments only at event boundaries during silent gaps, and enforcing a sliding idle timeout.
+// tap receives only real upstream bytes (never synthetic keepalives).
+func forwardStreamBody(w http.ResponseWriter, src io.Reader, tap io.Writer, isSSE bool, hbInterval, idleTimeout time.Duration, cancelUpstream context.CancelFunc) (clientGone bool, err error) {
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return true, nil
+
+	ch := make(chan streamChunk, 4)
+	go func() {
+		defer close(ch)
+		for {
+			buf := make([]byte, 32*1024)
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				ch <- streamChunk{data: buf[:n]}
 			}
-			_ = rc.Flush()
+			if rerr != nil {
+				ch <- streamChunk{err: rerr}
+				return
+			}
 		}
-		if errors.Is(err, io.EOF) {
-			return false, nil
+	}()
+	drain := func() {
+		if cancelUpstream != nil {
+			cancelUpstream()
 		}
-		if err != nil {
-			return false, err
+		for range ch {
 		}
+	}
+
+	var hbTimer *time.Timer
+	var hbCh <-chan time.Time
+	if isSSE && hbInterval > 0 {
+		hbTimer = time.NewTimer(hbInterval)
+		hbCh = hbTimer.C
+		defer stopAndDrain(hbTimer)
+	}
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	if idleTimeout > 0 {
+		idleTimer = time.NewTimer(idleTimeout)
+		idleCh = idleTimer.C
+		defer stopAndDrain(idleTimer)
+	}
+
+	atSSEBoundary := true
+	trailingNL := 2
+	for {
+		select {
+		case pkt, ok := <-ch:
+			if !ok {
+				return false, nil
+			}
+			if len(pkt.data) > 0 {
+				if tap != nil {
+					_, _ = tap.Write(pkt.data)
+				}
+				if _, werr := w.Write(pkt.data); werr != nil {
+					drain()
+					return true, nil
+				}
+				_ = rc.Flush()
+				if isSSE {
+					atSSEBoundary = updateSSEBoundary(atSSEBoundary, pkt.data, &trailingNL)
+				}
+				resetTimer(hbTimer, hbInterval)
+				resetTimer(idleTimer, idleTimeout)
+			}
+			if pkt.err != nil {
+				if errors.Is(pkt.err, io.EOF) {
+					return false, nil
+				}
+				return false, pkt.err
+			}
+		case <-hbCh:
+			if isSSE && atSSEBoundary {
+				if _, werr := w.Write([]byte(": keepalive\n\n")); werr != nil {
+					drain()
+					return true, nil
+				}
+				_ = rc.Flush()
+			}
+			resetTimer(hbTimer, hbInterval)
+		case <-idleCh:
+			drain()
+			return false, fmt.Errorf("upstream stream idle for %s", idleTimeout)
+		}
+	}
+}
+
+func writeLocalRolloverHandover(w http.ResponseWriter, urlPath, modelName string, stream bool) {
+	p := strings.ToLower(strings.TrimRight(urlPath, "/"))
+	msgID := "msg_karsi_rollover_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	const handoverText = "Rolling over to a fresh session to keep context compact."
+	writeSSE := func(lines ...string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		rc := http.NewResponseController(w)
+		for _, ln := range lines {
+			_, _ = io.WriteString(w, ln)
+		}
+		_ = rc.Flush()
+	}
+	writeJSON := func(v any) {
+		b, _ := json.Marshal(v)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}
+	jsonStr := func(v any) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+
+	switch {
+	case strings.HasSuffix(p, "/messages"):
+		if stream {
+			writeSSE(
+				"event: message_start\ndata: "+jsonStr(map[string]any{
+					"type": "message_start",
+					"message": map[string]any{
+						"id":            msgID,
+						"type":          "message",
+						"role":          "assistant",
+						"model":         modelName,
+						"content":       []any{},
+						"stop_reason":   nil,
+						"stop_sequence": nil,
+						"usage":         map[string]any{"input_tokens": 0, "output_tokens": 0},
+					},
+				})+"\n\n",
+				"event: content_block_start\ndata: "+jsonStr(map[string]any{
+					"type":          "content_block_start",
+					"index":         0,
+					"content_block": map[string]any{"type": "text", "text": ""},
+				})+"\n\n",
+				"event: content_block_delta\ndata: "+jsonStr(map[string]any{
+					"type":  "content_block_delta",
+					"index": 0,
+					"delta": map[string]any{"type": "text_delta", "text": handoverText},
+				})+"\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+				"event: message_delta\ndata: "+jsonStr(map[string]any{
+					"type":  "message_delta",
+					"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
+					"usage": map[string]any{"output_tokens": 0},
+				})+"\n\n",
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			)
+			return
+		}
+		writeJSON(map[string]any{
+			"id":            msgID,
+			"type":          "message",
+			"role":          "assistant",
+			"model":         modelName,
+			"content":       []any{map[string]any{"type": "text", "text": handoverText}},
+			"stop_reason":   "end_turn",
+			"stop_sequence": nil,
+			"usage":         map[string]any{"input_tokens": 0, "output_tokens": 0},
+		})
+	case strings.HasSuffix(p, "/responses"):
+		respObj := map[string]any{
+			"id":     msgID,
+			"object": "response",
+			"status": "completed",
+			"model":  modelName,
+			"output": []any{map[string]any{
+				"type":    "message",
+				"role":    "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": handoverText}},
+			}},
+			"usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+		}
+		if stream {
+			writeSSE(
+				"event: response.completed\ndata: " + jsonStr(map[string]any{
+					"type":     "response.completed",
+					"response": respObj,
+				}) + "\n\n",
+			)
+			return
+		}
+		writeJSON(respObj)
+	default: // /chat/completions
+		if stream {
+			writeSSE(
+				"data: "+jsonStr(map[string]any{
+					"id":      msgID,
+					"object":  "chat.completion.chunk",
+					"model":   modelName,
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "content": handoverText}, "finish_reason": nil}},
+				})+"\n\n",
+				"data: "+jsonStr(map[string]any{
+					"id":      msgID,
+					"object":  "chat.completion.chunk",
+					"model":   modelName,
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+					"usage":   map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+				})+"\n\n",
+				"data: [DONE]\n\n",
+			)
+			return
+		}
+		writeJSON(map[string]any{
+			"id":     msgID,
+			"object": "chat.completion",
+			"model":  modelName,
+			"choices": []any{map[string]any{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": handoverText},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+		})
 	}
 }
 
@@ -664,18 +1078,35 @@ func effectivePort(u *url.URL) string {
 	return "443"
 }
 
+func isTransientPreHeaderStatus(status int) bool {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
+		return true
+	}
+	return false
+}
+
 func isTransientPreHeaderErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "awaiting response headers") {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "eof") ||
 		strings.Contains(low, "connection reset") ||
 		strings.Contains(low, "broken pipe") ||
-		strings.Contains(low, "server closed idle connection")
+		strings.Contains(low, "server closed idle connection") ||
+		strings.Contains(low, "use of closed network connection") ||
+		strings.Contains(low, "http2: client connection lost") ||
+		strings.Contains(low, "http2: server sent goaway") ||
+		strings.Contains(low, "bad record mac") ||
+		strings.Contains(low, "tls handshake timeout")
 }
 
 // redactErr drops the request URL query/userinfo secrets from client errors.

@@ -62,15 +62,17 @@ func memoryToolDefs() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "recall",
-			"description": "Search L1 notes and L2 episodes with verbatim provenance excerpts.",
+			"description": "Search L1 notes and L2 episodes with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":    map[string]any{"type": "string"},
-					"limit":    map[string]any{"type": "integer", "default": 5},
-					"campaign": campaignArg(),
+					"query":       map[string]any{"type": "string"},
+					"id":          map[string]any{"type": "string", "description": "Optional note slug/filename or episode ID for bounded line-range read."},
+					"line_offset": map[string]any{"type": "integer", "default": 1},
+					"max_lines":   map[string]any{"type": "integer", "default": 80},
+					"limit":       map[string]any{"type": "integer", "default": 5},
+					"campaign":    campaignArg(),
 				},
-				"required": []string{"query"},
 			},
 		},
 	}

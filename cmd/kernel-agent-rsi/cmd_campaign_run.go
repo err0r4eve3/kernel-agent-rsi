@@ -191,6 +191,12 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 			fmt.Fprintf(&sb, "  %s\n", kc)
 		}
 	}
+	if len(st.MemoryRoutes) > 0 {
+		sb.WriteString("- Memory routes (call recall(id) ONLY if needed):\n")
+		for _, mr := range st.MemoryRoutes {
+			fmt.Fprintf(&sb, "  %s\n", mr)
+		}
+	}
 	if strings.TrimSpace(st.PriorExperience) != "" {
 		fmt.Fprintf(&sb, "- Prior experience: %s\n", st.PriorExperience)
 	}

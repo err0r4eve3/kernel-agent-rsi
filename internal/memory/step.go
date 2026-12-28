@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -46,7 +47,31 @@ const (
 	MetaSubmissionID = "submission_id" // candidate or submission that the episode belongs to
 	MetaBottleneck   = "bottleneck"    // from InferBottleneckTag
 	MetaResourceDiff = "resource_diff" // compiler resources against the control
+	MetaTask         = "task"          // canonical operator task name (aligned with kb.TaskName)
+	MetaCampaignID   = "campaign_id"   // owning campaign ID when recorded inside a campaign
+	MetaConfirmed    = "confirmed"     // "true" after fresh-seed confirm or explicit endorsement; "false" for mid-campaign score
+	MetaNRegs        = "n_regs"        // compiler register count when known
+	MetaNSpills      = "n_spills"      // compiler spill byte/slot count when known
+	MetaSharedBytes  = "shared_bytes"  // shared/LDS bytes per CTA when known
+	MetaNoteOrigin   = "note_origin"   // "ad_hoc" for append-only user notes pending Dream consolidation
 )
+
+// CanonicalTaskName normalizes a kernel source path or operator name to match kb.TaskName.
+func CanonicalTaskName(pathOrName string) string {
+	raw := strings.TrimSpace(pathOrName)
+	if raw == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(raw))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	switch stem {
+	case "", "baseline", "reference", "kernel", "solution", "model":
+		if dir := strings.ToLower(filepath.Base(filepath.Dir(raw))); dir != "" && dir != "." && dir != "/" {
+			return dir
+		}
+	}
+	return stem
+}
 
 // FamilySweep is the family of the trials of a parameter sweep. A trial is one of many tries, so its gain is
 // not confirmed before the winner passes a screen of its own.

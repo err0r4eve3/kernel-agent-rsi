@@ -682,6 +682,7 @@ type CampaignNextView struct {
 	T0Redlines         []string                  `json:"t0_redlines,omitempty"`
 	RecommendedKBCards []string                  `json:"recommended_kb_cards,omitempty"`
 	SameTaskKBCards    []string                  `json:"same_task_kb_cards,omitempty"` // cards about this very operator
+	MemoryRoutes       []string                  `json:"memory_routes,omitempty"`      // compact L0 memory routes scoped to arch & holdout
 	AnchorCases        []int                     `json:"anchor_cases,omitempty"`
 	Parent             CampaignParent            `json:"parent"`
 	Direction          CampaignDirection         `json:"direction"`
@@ -835,6 +836,22 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		}
 		if len(firstRefs) > 0 {
 			s.recordSessionRefs(ctx, o.Dir, firstRefs...)
+		}
+		if r.cfg.MemoryStore != nil {
+			evicted, _ := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+			routes, auditRefs, merr := r.cfg.MemoryStore.RoutesForScope(memory.RecallOptions{
+				Arch:        out.Arch,
+				HoldoutTask: holdoutTask(o.spec.Optimize),
+				ExcludedIDs: evicted,
+			}, 900)
+			if merr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", merr)
+			} else if len(routes) > 0 {
+				out.MemoryRoutes = routes
+				if len(auditRefs) > 0 {
+					s.recordSessionRefs(ctx, o.Dir, auditRefs...)
+				}
+			}
 		}
 		if len(snap.parentSource) > 0 && len(snap.parentSource) <= 6144 {
 			out.Parent.Source = snap.parentSource

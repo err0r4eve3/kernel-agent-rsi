@@ -31,7 +31,8 @@ type DreamResult struct {
 	DiffPath    string   `json:"diff_path"`
 	StagedNotes []string `json:"staged_notes"`
 	// RemovedNotes are the staged deletions of live notes; StagedNotes lists them too.
-	RemovedNotes []string `json:"removed_notes,omitempty"`
+	RemovedNotes    []string `json:"removed_notes,omitempty"`
+	AdHocNotesCount int      `json:"ad_hoc_notes_count,omitempty"`
 }
 
 // removeNoteMarker is the staged content that makes Apply delete the live note of the same name.
@@ -308,7 +309,7 @@ func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inherite
 		}
 		switch ep.Verdict {
 		case "GAIN":
-			if !hasProposal {
+			if !hasProposal && isConfirmedGainEpisode(ep) {
 				hasProposal = true
 				fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When optimizing %s -> prioritize structural pattern (%s); except when target bucket is >=75%% roofline-saturated.", id, scope, sum))
 			}
@@ -428,13 +429,14 @@ func appendBoundedSection(sb *strings.Builder, heading string, lines []string) {
 	}
 }
 
-// IsDreamEligibleEpisode enforces Verifier-as-Gatekeeper (VaG, arXiv:2608.05810) pre-commit isolation:
-// provisional, staged, rejected, void, or control-only episodes must never enter L1 dream distillation
-// where they could contaminate downstream synthesized notes across generations.
+// IsDreamEligibleEpisode enforces Verifier-as-Gatekeeper (VaG, arXiv:2608.05810) pre-commit isolation
+// plus the minimum-signal gate: provisional, staged, rejected, void, control-only, or zero-signal
+// verdicts must never enter L1 dream distillation where they could contaminate or dilute policy notes.
 func IsDreamEligibleEpisode(ep memory.Episode) bool {
 	v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 	switch v {
-	case "VOID", "CONTROL_ONLY", "PROVISIONAL", "STAGED", "REJECTED", "REJECTED_GATE", "UNVERIFIED":
+	case "VOID", "CONTROL_ONLY", "PROVISIONAL", "STAGED", "REJECTED", "REJECTED_GATE", "UNVERIFIED",
+		"INCONCLUSIVE", "NOISY", "COMPILE_ONLY_OK":
 		return false
 	}
 	if ep.Metadata != nil {
@@ -449,12 +451,74 @@ func IsDreamEligibleEpisode(ep memory.Episode) bool {
 	return true
 }
 
+// isConfirmedGainEpisode enforces epistemic separation between fresh-seed confirmed gains
+// and mid-campaign provisional score gains. Episodes outside a campaign stay eligible unless
+// explicitly marked confirmed="false".
+func isConfirmedGainEpisode(ep memory.Episode) bool {
+	if !strings.EqualFold(strings.TrimSpace(ep.Verdict), "GAIN") {
+		return false
+	}
+	if ep.Metadata == nil {
+		return true
+	}
+	conf := strings.ToLower(strings.TrimSpace(ep.Metadata[memory.MetaConfirmed]))
+	if conf == "false" {
+		return false
+	}
+	if strings.TrimSpace(ep.Metadata[memory.MetaCampaignID]) != "" {
+		return conf == "true"
+	}
+	return true
+}
+
+func isAdHocEpisode(ep memory.Episode) bool {
+	if strings.EqualFold(strings.TrimSpace(ep.Kind), "note_import") {
+		return true
+	}
+	if ep.Metadata != nil && strings.EqualFold(strings.TrimSpace(ep.Metadata[memory.MetaNoteOrigin]), "ad_hoc") {
+		return true
+	}
+	return false
+}
+
+func formatEpisodeHandles(ep memory.Episode) string {
+	if ep.Metadata == nil {
+		return ""
+	}
+	var parts []string
+	if tk := oneLineField(ep.Metadata[memory.MetaTask]); tk != "" {
+		parts = append(parts, "task="+tk)
+	}
+	if regs := oneLineField(ep.Metadata[memory.MetaNRegs]); regs != "" {
+		parts = append(parts, "regs="+regs)
+	}
+	if spills := oneLineField(ep.Metadata[memory.MetaNSpills]); spills != "" {
+		if n, err := strconv.Atoi(spills); err == nil && n > 0 {
+			parts = append(parts, "spills="+spills+" register spill n_spills")
+		}
+	}
+	if held := oneLineField(ep.Metadata[memory.MetaHeldFixed]); held != "" {
+		if len(held) > 80 {
+			held = held[:77] + "..."
+		}
+		parts = append(parts, "held_fixed="+held)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, "; ") + ")"
+}
+
 // DeterministicSynthesizer groups episodes by (arch, family) into compact,
 // newest-first provenance-linked L1 notes split into technique-card,
 // anti-strategy, and 3-slot conditional search rules (Proposal / Diagnosis / Switching)
 // while inheriting unrevoked parent liveNotes within a 24 KB frozen policy ceiling
 // (distilled from RSI-Kernel RQ3 parent inheritance, arXiv:2612.33075).
 func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]string) ([]StagedNote, error) {
+	return synthesizeDeterministic(episodes, liveNotes, nil)
+}
+
+func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]string, stats map[string]memory.UsageStat) ([]StagedNote, error) {
 	blockedEpIDs := make(map[string]bool)
 	groups := make(map[dreamGroupKey][]memory.Episode)
 	for _, ep := range episodes {
@@ -524,9 +588,13 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 		var gainLines []string
 		var antiLines []string
 		var otherLines []string
+		taskSet := make(map[string]bool)
 		for i := len(eps) - 1; i >= 0; i-- {
 			ep := eps[i]
 			addSrc(ep.ID)
+			if tk := memory.CanonicalTaskName(ep.Metadata[memory.MetaTask]); tk != "" {
+				taskSet[tk] = true
+			}
 			v := ep.Verdict
 			if v == "" {
 				v = "UNKNOWN"
@@ -535,10 +603,26 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 			if k.arch != "" {
 				prefix = "[" + k.arch + "] "
 			}
-			line := fmt.Sprintf("- %s[%s] `%s`: %s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary))
+			handles := formatEpisodeHandles(ep)
+			if isAdHocEpisode(ep) {
+				sumText := oneLineField(ep.Summary)
+				if c := oneLineField(ep.Content); c != "" && c != sumText {
+					if len(c) > 160 {
+						c = c[:157] + "..."
+					}
+					sumText = sumText + " — " + c
+				}
+				otherLines = append(otherLines, fmt.Sprintf("- %s[%s] `OBSERVATION`: %s%s [ad-hoc note]", prefix, oneLineField(ep.ID), sumText, handles))
+				continue
+			}
+			line := fmt.Sprintf("- %s[%s] `%s`: %s%s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary), handles)
 			switch v {
 			case "GAIN":
-				gainLines = append(gainLines, line)
+				if isConfirmedGainEpisode(ep) {
+					gainLines = append(gainLines, line)
+				} else {
+					otherLines = append(otherLines, fmt.Sprintf("- %s[%s] (provisional-unconfirmed) `%s`: %s%s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary), handles))
+				}
 			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
 				antiLines = append(antiLines, line)
 			default:
@@ -561,9 +645,21 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 		gains := len(gainLines)
 		fails := len(antiLines)
 
+		var taskList []string
+		for tk := range taskSet {
+			taskList = append(taskList, tk)
+		}
+		sort.Strings(taskList)
+
 		var sb strings.Builder
 		sb.WriteString("---\n")
 		sb.WriteString("verified: " + today + "\n")
+		if k.arch != "" {
+			sb.WriteString("arch: " + k.arch + "\n")
+		}
+		if len(taskList) > 0 {
+			sb.WriteString("derived_from: [" + strings.Join(taskList, ", ") + "]\n")
+		}
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")
@@ -624,6 +720,25 @@ func DeterministicSynthesizer(episodes []memory.Episode, liveNotes map[string]st
 			Slug:    pn.slug,
 			Content: rawContent,
 		})
+	}
+	if len(stats) > 0 {
+		rankNotesByUtility := func(list []StagedNote) {
+			sort.SliceStable(list, func(i, j int) bool {
+				si := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(list[i].Slug, ".md")))]
+				sj := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(list[j].Slug, ".md")))]
+				ni := si.HelpfulCount - si.HarmfulCount
+				nj := sj.HelpfulCount - sj.HarmfulCount
+				if ni != nj {
+					return ni > nj
+				}
+				if si.UsageCount != sj.UsageCount {
+					return si.UsageCount > sj.UsageCount
+				}
+				return list[i].Slug < list[j].Slug
+			})
+		}
+		rankNotesByUtility(updated)
+		rankNotesByUtility(inherited)
 	}
 	return enforceDreamPolicyBudget(updated, inherited, maxDreamTotalBytes), nil
 }
@@ -708,6 +823,7 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 	if !isSafeRunID(runID) {
 		return DreamResult{}, fmt.Errorf("invalid dream runID %q", runID)
 	}
+	isDefaultSynth := synth == nil
 	if synth == nil {
 		synth = DeterministicSynthesizer
 	}
@@ -716,6 +832,10 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		return DreamResult{}, err
 	}
 	_, liveNotes, err := store.ListNotes()
+	if err != nil {
+		return DreamResult{}, err
+	}
+	adHocNotes, err := store.ListAdHocNotes()
 	if err != nil {
 		return DreamResult{}, err
 	}
@@ -740,7 +860,29 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		}
 		parents[name] = raw
 	}
-	candidates, err := synth(effective, parents)
+	stats, _ := store.UsageStats()
+	var candidates []StagedNote
+	if isDefaultSynth {
+		candidates, err = synthesizeDeterministic(effective, parents, stats)
+	} else {
+		candidates, err = synth(effective, parents)
+		if err == nil && len(stats) > 0 && len(candidates) > 1 {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				si := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(candidates[i].Slug, ".md")))]
+				sj := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(candidates[j].Slug, ".md")))]
+				ni := si.HelpfulCount - si.HarmfulCount
+				nj := sj.HelpfulCount - sj.HarmfulCount
+				if ni != nj {
+					return ni > nj
+				}
+				if si.UsageCount != sj.UsageCount {
+					return si.UsageCount > sj.UsageCount
+				}
+				return candidates[i].Slug < candidates[j].Slug
+			})
+			candidates = enforceDreamPolicyBudget(candidates, nil, maxDreamTotalBytes)
+		}
+	}
 	if err != nil {
 		return DreamResult{}, err
 	}
@@ -795,10 +937,11 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		return DreamResult{}, err
 	}
 	return DreamResult{
-		RunID:        runID,
-		StagingDir:   stagingDir,
-		DiffPath:     diffPath,
-		StagedNotes:  stagedNames,
-		RemovedNotes: removed,
+		RunID:           runID,
+		StagingDir:      stagingDir,
+		DiffPath:        diffPath,
+		StagedNotes:     stagedNames,
+		RemovedNotes:    removed,
+		AdHocNotesCount: len(adHocNotes),
 	}, nil
 }

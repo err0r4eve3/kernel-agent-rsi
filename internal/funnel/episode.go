@@ -60,6 +60,28 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	if cfg.SubmissionID != "" {
 		meta[memory.MetaSubmissionID] = cfg.SubmissionID
 	}
+	if task := memory.CanonicalTaskName(cfg.Task); task != "" {
+		meta[memory.MetaTask] = task
+	} else if task := memory.CanonicalTaskName(cfg.ControlPath); task != "" {
+		meta[memory.MetaTask] = task
+	}
+	if cfg.CampaignID != "" {
+		meta[memory.MetaCampaignID] = cfg.CampaignID
+		if cfg.Confirmed {
+			meta[memory.MetaConfirmed] = "true"
+		} else {
+			meta[memory.MetaConfirmed] = "false"
+		}
+	}
+	if rep.NRegs != nil && *rep.NRegs > 0 {
+		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
+	}
+	if rep.NSpills != nil && *rep.NSpills > 0 {
+		meta[memory.MetaNSpills] = strconv.Itoa(*rep.NSpills)
+	}
+	if rep.SharedBytes != nil && *rep.SharedBytes > 0 {
+		meta[memory.MetaSharedBytes] = strconv.FormatInt(*rep.SharedBytes, 10)
+	}
 	if rep.ResourceDiff != nil && rep.ResourceDiff.Summary != "" {
 		meta[memory.MetaResourceDiff] = rep.ResourceDiff.Summary
 	}
@@ -116,6 +138,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 		Verdict:       verdict,
 		OracleVersion: cfg.OracleVersion,
 		Summary:       summary,
+		Content:       cfg.Hypothesis,
 		ControlSrc:    ctrlSrc,
 		CandidateSrc:  candSrc,
 		Trace:         rep.DiagnosticTrace,

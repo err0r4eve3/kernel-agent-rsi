@@ -120,7 +120,7 @@ Commands:
   doctor                         Run container/host environment, GPU lock, toolchain, SQLite, and adapter preflight checks
   init                           Scaffold a T0-verified evaluation adapter and baseline kernel (--backend triton|cuda|maca|c)
   lint kernel|memory|ledger|kb|retro  Run unified Rust mechanical linter
-  memory append|verify|note|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle
+  memory append|verify|note|ad-hoc|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle
   hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
   profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir|ir-diff  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR

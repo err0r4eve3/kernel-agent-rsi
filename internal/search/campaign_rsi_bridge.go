@@ -33,7 +33,7 @@ func (s *CampaignService) ObserveContextRead(ctx context.Context, tool string, r
 	s.ObserveContextReadWithResult(ctx, tool, rawArgs, "")
 }
 
-// ObserveContextReadWithResult captures kb_get, kb_search hit IDs, recall queries, and diag_ir audit events.
+// ObserveContextReadWithResult captures kb_get, kb_search hit IDs, recall queries/items, and diag_ir audit events.
 func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool string, rawArgs json.RawMessage, resultText string) {
 	if s == nil || s.Root == "" {
 		return
@@ -74,6 +74,7 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 		if strings.TrimSpace(args.Query) != "" {
 			refs = append(refs, "recall:"+strings.TrimSpace(args.Query))
 		}
+		refs = append(refs, extractRecallResultRefs(resultText)...)
 	case "diag_ir":
 		label := strings.TrimSpace(args.Format)
 		if p := strings.TrimSpace(args.Path); p != "" {
@@ -111,6 +112,58 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 	}
 	defer closeDB()
 	recordToDir(o.Dir)
+}
+
+func extractRecallResultRefs(resultText string) []string {
+	trimmed := strings.TrimSpace(resultText)
+	if trimmed == "" {
+		return nil
+	}
+	type recallEntry struct {
+		Layer string `json:"layer"`
+		ID    string `json:"id"`
+	}
+	var refs []string
+	appendEntry := func(e recallEntry) {
+		id := strings.TrimSpace(e.ID)
+		if id == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(e.Layer)) {
+		case "note":
+			if slug := strings.TrimSuffix(id, ".md"); slug != "" {
+				refs = append(refs, "note:"+slug)
+			}
+		case "episode":
+			refs = append(refs, "ep:"+id)
+		}
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []recallEntry
+		if json.Unmarshal([]byte(trimmed), &list) == nil {
+			for _, e := range list {
+				appendEntry(e)
+			}
+		}
+		return refs
+	}
+	var envelope struct {
+		Hits []recallEntry `json:"hits"`
+		Item *recallEntry  `json:"item"`
+		recallEntry
+	}
+	if json.Unmarshal([]byte(trimmed), &envelope) == nil {
+		for _, e := range envelope.Hits {
+			appendEntry(e)
+		}
+		if envelope.Item != nil {
+			appendEntry(*envelope.Item)
+		}
+		if len(envelope.Hits) == 0 && envelope.Item == nil {
+			appendEntry(envelope.recallEntry)
+		}
+	}
+	return refs
 }
 
 func resolveCampaignVerifierRules(root, currentDir string) (dir string, rulesPath string) {
@@ -274,6 +327,7 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 
 	var pbDeltas []store.PlaybookDelta
 	var ratchetUpdates []string
+	var memOutcomeKeys []string
 	for _, ref := range refs {
 		switch {
 		case strings.HasPrefix(ref, "pb-"):
@@ -286,8 +340,18 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 			if expID := strings.TrimSpace(strings.TrimPrefix(ref, "exp:")); expID != "" {
 				ratchetUpdates = append(ratchetUpdates, "exp:"+expID)
 			}
+		case strings.HasPrefix(ref, "note:"):
+			if slug := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(ref, "note:")), ".md"); slug != "" {
+				key := "note:" + slug
+				ratchetUpdates = append(ratchetUpdates, key)
+				memOutcomeKeys = append(memOutcomeKeys, key)
+			}
+		case strings.HasPrefix(ref, "ep:"):
+			if epID := strings.TrimSpace(strings.TrimPrefix(ref, "ep:")); epID != "" {
+				memOutcomeKeys = append(memOutcomeKeys, "ep:"+epID)
+			}
 		}
-		// kb_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.
+		// kb_idx:, note_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.
 	}
 	if len(pbDeltas) > 0 {
 		if derr := o.DB.ApplyPlaybookDeltas(ctx, pbDeltas); derr != nil {
@@ -298,6 +362,19 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 		}
 		if _, perr := o.DB.PrunePlaybook(ctx, "global", 24, 2); perr != nil {
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_global_failed", perr)
+		}
+	}
+	if len(memOutcomeKeys) > 0 {
+		memDir := strings.TrimSpace(o.spec.Optimize.MemoryRoot)
+		if memDir == "" && s != nil && s.Root != "" {
+			memDir = filepath.Join(s.Root, "memory")
+		}
+		if memDir != "" && !store.IsDisabledPath(memDir) {
+			if _, serr := os.Stat(memDir); serr == nil {
+				if oerr := memory.RecordOutcomeAtRoot(memDir, memOutcomeKeys, gained); oerr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_usage_outcome_failed", oerr)
+				}
+			}
 		}
 	}
 	if len(ratchetUpdates) > 0 && s != nil && s.Root != "" {

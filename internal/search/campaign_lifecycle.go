@@ -125,6 +125,23 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 		return
 	}
 	defer ms.Close()
+	unlock, acquired, lerr := rsi.TryAcquireDreamLock(memDir)
+	if lerr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_lock_failed", lerr)
+		return
+	}
+	if !acquired {
+		return
+	}
+	defer unlock()
+	shouldRun, wm, serr := rsi.ShouldAutoDream(ms)
+	if serr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_watermark_check_failed", serr)
+		return
+	}
+	if !shouldRun {
+		return
+	}
 	runID := "campaign-" + memory.SafeID(campaignID)
 	dreamRes, derr := rsi.Dream(ms, runID, rsi.DeterministicSynthesizer)
 	if derr != nil {
@@ -160,6 +177,11 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 	}
 	if aerr := rsi.Apply(ms, runID); aerr != nil {
 		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_apply_failed", aerr)
+		return
+	}
+	wm.LastRunID = runID
+	if werr := rsi.WriteDreamWatermark(memDir, wm); werr != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_watermark_write_failed", werr)
 	}
 }
 

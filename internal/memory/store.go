@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -190,6 +191,7 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		"episodes",
 		filepath.Join("episodes", "blobs"),
 		"notes",
+		"ad_hoc",
 		"hardware",
 		"cache",
 		"regrades",
@@ -260,7 +262,24 @@ func safeID(id string) string {
 }
 
 func episodeIndexText(ep Episode) string {
-	return strings.Join([]string{ep.ID, ep.Metadata[MetaSubmissionID], ep.Family, ep.Verdict, ep.Metadata[MetaArch], ep.Summary, ep.Content, ep.Diff, ep.Trace}, "\n")
+	parts := []string{
+		ep.ID,
+		ep.Metadata[MetaSubmissionID],
+		ep.Metadata[MetaTask],
+		ep.Metadata[MetaBottleneck],
+		ep.Metadata[MetaResourceDiff],
+		ep.Family,
+		ep.Verdict,
+		ep.Metadata[MetaArch],
+		ep.Summary,
+		ep.Content,
+		ep.Diff,
+		ep.Trace,
+	}
+	if nSpills, err := strconv.Atoi(strings.TrimSpace(ep.Metadata[MetaNSpills])); err == nil && nSpills > 0 {
+		parts = append(parts, "register spill n_spills")
+	}
+	return strings.Join(parts, "\n")
 }
 
 func computeEpisodeHash(ep Episode) string {
@@ -972,37 +991,28 @@ func (s *Store) WriteL0Index(content string, maxLines, maxBytes int) (verify.Lin
 	return report, nil
 }
 
-// RebuildL0Index builds a compact L0 index from active L1 notes (capped to maxLines).
+// RebuildL0Index builds a compact L0 index from active L1 notes (capped to maxLines),
+// ranked by net outcome contribution, usage frequency, and recency, with one-line hooks.
 // Deprecated, quarantined, and external-tainted (ML13) notes are excluded.
 func (s *Store) RebuildL0Index(maxLines int) (string, verify.LintReport, error) {
 	if maxLines <= 0 {
 		maxLines = 40
 	}
-	_, _ = s.SyncNotes()
-	names, contents, err := s.ListNotes()
+	entries, err := s.rankedActiveNotes(RecallOptions{}, false)
 	if err != nil {
 		return "", verify.LintReport{}, err
 	}
-	s.mu.RLock()
 	lines := []string{"# Memory Index (L0)", ""}
-	for _, name := range names {
+	for _, e := range entries {
 		if len(lines) >= maxLines {
 			break
 		}
-		if _, isQ := s.quarantined[name]; isQ {
-			continue
+		if e.hook != "" {
+			lines = append(lines, fmt.Sprintf("- [%s](%s) — %s", e.title, e.name, e.hook))
+		} else {
+			lines = append(lines, fmt.Sprintf("- [%s](%s)", e.title, e.name))
 		}
-		if s.tainted[name] {
-			continue
-		}
-		body := contents[name]
-		if strings.Contains(strings.ToLower(body), "status: deprecated") {
-			continue
-		}
-		title := extractNoteTitle(name, body)
-		lines = append(lines, fmt.Sprintf("- [%s](%s)", title, name))
 	}
-	s.mu.RUnlock()
 	content := strings.Join(lines, "\n") + "\n"
 	rep, err := s.WriteL0Index(content, maxLines, DefaultL0Bytes)
 	return content, rep, err
@@ -1066,83 +1076,9 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 }
 
 // RecallForArch searches L1 notes, L2 episodes, and hardware profiles scoped to arch (when non-empty).
-// Foreign hardware profile documents are filtered out so cross-arch noise never crowds out relevant records.
+// Foreign architecture notes, episodes, and hardware profiles are filtered out so cross-arch noise never crowds out relevant records.
 func (s *Store) RecallForArch(query string, limit int, arch string) ([]RecallHit, error) {
-	if limit <= 0 {
-		limit = DefaultRecallK
-	}
-	if s.index == nil {
-		if err := s.Reindex(); err != nil {
-			return nil, err
-		}
-	} else {
-		_, _ = s.SyncNotes()
-	}
-	eps, err := s.ListEpisodes()
-	if err != nil {
-		return nil, err
-	}
-	old := supersededIDs(eps)
-	searchLimit := limit*3 + len(old)
-	found, err := s.index.Search(query, searchLimit)
-	if err != nil {
-		return nil, err
-	}
-	archTrim := strings.TrimSpace(arch)
-	canonArch := ""
-	if archTrim != "" {
-		canonArch = strings.ToLower(verify.CanonicalArchTag(archTrim))
-	}
-	hits := found[:0]
-	for _, h := range found {
-		if len(hits) >= limit {
-			break
-		}
-		if h.Layer == "episode" && old[h.ID] {
-			continue
-		}
-		if archTrim != "" && h.Layer == "hardware" {
-			idLow := strings.ToLower(h.ID)
-			if !verify.SameArch(h.ID, archTrim) && (canonArch == "" || !strings.Contains(idLow, canonArch)) {
-				continue
-			}
-		}
-		hits = append(hits, h)
-	}
-	epMap := make(map[string]Episode, len(eps))
-	for _, ep := range eps {
-		epMap[ep.ID] = ep
-	}
-	for i := range hits {
-		if hits[i].Layer == "episode" {
-			if ep, ok := epMap[hits[i].ID]; ok {
-				hits[i].Snippet = formatEpisodeRecallSnippet(ep, 420)
-			}
-			continue
-		}
-		if hits[i].Layer != "note" || len(hits[i].Sources) == 0 {
-			continue
-		}
-		for _, sid := range hits[i].Sources {
-			ep, ok := epMap[sid]
-			if !ok {
-				continue
-			}
-			raw := ep.Summary
-			if ep.Content != "" {
-				raw = ep.Summary + " | " + ep.Content
-			}
-			if len([]rune(raw)) > maxExcerptChars {
-				raw = string([]rune(raw)[:maxExcerptChars]) + "…"
-			}
-			hits[i].SourceExcerpts = append(hits[i].SourceExcerpts, SourceExcerpt{
-				EpisodeID: ep.ID,
-				Verdict:   ep.Verdict,
-				Excerpt:   raw,
-			})
-		}
-	}
-	return hits, nil
+	return s.RecallWithOptions(query, RecallOptions{Limit: limit, Arch: arch})
 }
 
 func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {

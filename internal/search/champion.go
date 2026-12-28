@@ -129,11 +129,12 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				GainVsRootPct: cg,
 				SpeedupVsRoot: spRatio,
 			})
+			r.recordRetestEpisode(best, rep, cfg.OutputDir, true)
 			return nil
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
 		if err == nil { // a re-test that did not run refutes nothing
-			r.recordFailedRetest(best, rep, cfg.OutputDir)
+			r.recordRetestEpisode(best, rep, cfg.OutputDir, false)
 		}
 		if !isFallback {
 			r.demote(ctx, best)
@@ -185,9 +186,10 @@ func (r *optimizeRun) demote(ctx context.Context, c *Candidate) {
 	r.learn(ctx, func(ctx context.Context) { r.storeNodeLocked(ctx, node, codeLen) })
 }
 
-// recordFailedRetest corrects the memory after a failed re-test. The ledger is append-only, so the new
-// episode names the one that it replaces, and memory.EffectiveEpisodes resolves the pair.
-func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, outDir string) {
+// recordRetestEpisode records the outcome of a fresh-seed confirmation re-test. The ledger is append-only,
+// so the new episode names the one that it replaces, and memory.EffectiveEpisodes resolves the pair.
+// Only a passing confirmation sets confirmed="true" so mid-campaign provisional gains never enter Verified Gains.
+func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport, outDir string, confirmed bool) {
 	if r.cfg.MemoryStore == nil || c.EpisodeID == "" {
 		return
 	}
@@ -206,11 +208,44 @@ func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, 
 		summary += fmt.Sprintf(" latency=%+.1f%%", -rep.Aggregate.GainPct)
 	}
 	meta := map[string]string{memory.SupersedesKey: orig.ID}
-	for _, k := range []string{memory.MetaArch, memory.MetaSubmissionID, memory.MetaBottleneck} {
+	for _, k := range []string{
+		memory.MetaArch,
+		memory.MetaSubmissionID,
+		memory.MetaBottleneck,
+		memory.MetaTask,
+		memory.MetaCampaignID,
+		memory.MetaNRegs,
+		memory.MetaNSpills,
+		memory.MetaSharedBytes,
+		memory.MetaHeldFixed,
+	} {
 		if v := orig.Metadata[k]; v != "" {
 			meta[k] = v
 		}
 	}
+	if meta[memory.MetaCampaignID] == "" && r.campaignID != "" {
+		meta[memory.MetaCampaignID] = r.campaignID
+	}
+	if meta[memory.MetaTask] == "" {
+		if tk := memory.CanonicalTaskName(r.cfg.ControlPath); tk != "" {
+			meta[memory.MetaTask] = tk
+		}
+	}
+	if rep.NRegs != nil && *rep.NRegs > 0 {
+		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
+	}
+	if rep.NSpills != nil && *rep.NSpills > 0 {
+		meta[memory.MetaNSpills] = strconv.Itoa(*rep.NSpills)
+	}
+	if rep.SharedBytes != nil && *rep.SharedBytes > 0 {
+		meta[memory.MetaSharedBytes] = strconv.FormatInt(*rep.SharedBytes, 10)
+	}
+	if confirmed && verdict == "GAIN" {
+		meta[memory.MetaConfirmed] = "true"
+	} else {
+		meta[memory.MetaConfirmed] = "false"
+	}
+	content := orig.Content
 	_, _ = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
 		ID:            orig.ID + "-retest",
 		Kind:          orig.Kind,
@@ -220,6 +255,7 @@ func (r *optimizeRun) recordFailedRetest(c *Candidate, rep funnel.ScreenReport, 
 		Verdict:       verdict,
 		OracleVersion: orig.OracleVersion,
 		Summary:       summary + " (" + c.ConfirmReason + ")",
+		Content:       content,
 		ControlSrc:    string(r.ctrlRaw),
 		CandidateSrc:  string(src),
 		Trace:         rep.DiagnosticTrace,

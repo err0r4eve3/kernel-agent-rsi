@@ -28,6 +28,10 @@ func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
 // screenCandidate runs the evaluation funnel in the candidate's GPU slot.
 func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) attemptResult {
 	screenCfg := r.screenConfig(c.id, c.path, c.fam)
+	screenCfg.CampaignID = r.campaignID
+	screenCfg.Task = memory.CanonicalTaskName(r.cfg.ControlPath)
+	screenCfg.Hypothesis = c.prop.Hypothesis
+	screenCfg.Confirmed = r.campaignID == ""
 	screenCfg.Parent = r.episodeParent(c.snap.parentID)
 	// Only disable T1 early stopping when the proposal explicitly targets a strict subset of cases.
 	isSubset := len(c.prop.TargetCases) > 0 && len(c.prop.TargetCases) < len(r.cfg.Cases)

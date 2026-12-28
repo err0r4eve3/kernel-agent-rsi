@@ -77,7 +77,8 @@ var memoryFlags = map[string]string{
 	"append":        "root id family verdict summary file",
 	"verify":        "root rebuild",
 	"note":          "root slug file strict-sources",
-	"recall":        "root query limit",
+	"ad-hoc":        "root slug file summary arch family campaign",
+	"recall":        "root query id arch limit",
 	"diff":          "root id id-b",
 	"regrade":       "root oracle-version floor-pct",
 	"export-rlvr":   "root file oracle-version reward-schedule",
@@ -88,7 +89,7 @@ var memoryFlags = map[string]string{
 
 func cmdMemory(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: memory <append|verify|note|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle> [flags]")
+		return fmt.Errorf("usage: memory <append|verify|note|ad-hoc|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle> [flags]")
 	}
 	sub := args[0]
 	all := flag.NewFlagSet("memory "+sub, flag.ExitOnError)
@@ -111,7 +112,7 @@ func cmdMemory(args []string) error {
 	}
 	var cctx cliCampaignCtx
 	var hasCamp bool
-	if sub == "recall" {
+	if sub == "recall" || sub == "ad-hoc" {
 		var err error
 		if cctx, hasCamp, err = resolveCLIActiveCampaign(); err != nil {
 			return err
@@ -140,8 +141,8 @@ func cmdMemory(args []string) error {
 			return err
 		}
 		return printJSON(map[string]any{"note_writer": o.noteWriter, "dream_only_notes": st.DreamOnlyNotes()})
-	case "append", "verify", "note", "recall", "diff":
-		return memoryEpisodeCmd(st, sub, o, cctx, hasCamp)
+	case "append", "verify", "note", "ad-hoc", "recall", "diff":
+		return memoryEpisodeCmd(st, sub, o, cctx, hasCamp, flagWasSet(fs, "limit"))
 	default:
 		return memoryAnalysisCmd(st, sub, o)
 	}
@@ -193,7 +194,7 @@ func memoryRewindImport(o *memoryOptions) error {
 	})
 }
 
-func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCampaignCtx, hasCamp bool) error {
+func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCampaignCtx, hasCamp, limitSet bool) error {
 	switch sub {
 	case "append":
 		content := ""
@@ -236,6 +237,9 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		}
 		return nil
 	case "note":
+		if o.file == "" {
+			return errors.New("--file is required for memory note")
+		}
 		b, err := os.ReadFile(o.file)
 		if err != nil {
 			return err
@@ -243,11 +247,94 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		rep, err := st.WriteNote(o.slug, string(b), verify.MemoryLintConfig{StrictSources: o.strict})
 		_ = printJSON(rep)
 		return err
+	case "ad-hoc":
+		var content string
+		if o.file != "" {
+			b, err := os.ReadFile(o.file)
+			if err != nil {
+				return err
+			}
+			content = string(b)
+		} else {
+			content = o.summary
+		}
+		arch := o.archTag
+		camp := ""
+		if hasCamp {
+			if arch == "" && cctx.scope.ArchSpec != nil {
+				arch = cctx.scope.ArchSpec.Name
+			}
+			camp = cctx.campaignID
+		}
+		if o.campaign != "" && o.campaign != "rewind" {
+			camp = o.campaign
+		}
+		note, err := st.AppendAdHocNote(memory.AdHocNoteInput{
+			Slug:       o.slug,
+			Summary:    o.summary,
+			Content:    content,
+			Arch:       arch,
+			Family:     o.family,
+			CampaignID: camp,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(note)
 	case "recall":
-		hits, err := st.Recall(o.query, o.limit)
+		opts := memory.RecallOptions{
+			Limit: o.limit,
+			Arch:  o.archTag,
+		}
+		if hasCamp && cctx.svc != nil {
+			if opts.Arch == "" && cctx.scope.ArchSpec != nil {
+				opts.Arch = cctx.scope.ArchSpec.Name
+			}
+			if kbScope, kerr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); kerr == nil {
+				opts.HoldoutTask = kbScope.HoldoutTask
+				if len(kbScope.ExcludeCardIDs) > 0 {
+					opts.ExcludedIDs = make(map[string]bool, len(kbScope.ExcludeCardIDs))
+					for k, v := range kbScope.ExcludeCardIDs {
+						if v {
+							opts.ExcludedIDs[k] = true
+						}
+					}
+				}
+			}
+		}
+		if o.id != "" {
+			maxLines := o.limit
+			if !limitSet {
+				maxLines = 80
+			}
+			item, err := st.ReadItem(o.id, 1, maxLines, opts)
+			if err != nil {
+				observeCLIError(cctx, hasCamp, "recall", err)
+				return err
+			}
+			if item.Layer == "note" {
+				_ = st.RecordLookup("note:" + item.ID)
+			} else if item.Layer == "episode" {
+				_ = st.RecordLookup("ep:" + item.ID)
+			}
+			observeCLIRead(cctx, hasCamp, "recall", map[string]any{"id": o.id}, item)
+			return printJSON(item)
+		}
+		hits, err := st.RecallWithOptions(o.query, opts)
 		if err != nil {
 			observeCLIError(cctx, hasCamp, "recall", err)
 			return err
+		}
+		var lookupKeys []string
+		for _, h := range hits {
+			if h.Layer == "note" {
+				lookupKeys = append(lookupKeys, "note:"+h.ID)
+			} else if h.Layer == "episode" {
+				lookupKeys = append(lookupKeys, "ep:"+h.ID)
+			}
+		}
+		if len(lookupKeys) > 0 {
+			_ = st.RecordLookup(lookupKeys...)
 		}
 		observeCLIRead(cctx, hasCamp, "recall", map[string]any{"query": o.query}, hits)
 		return printJSON(hits)

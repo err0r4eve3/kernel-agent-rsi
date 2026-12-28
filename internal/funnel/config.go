@@ -35,6 +35,10 @@ type ScreenConfig struct {
 	MemoryStore    *memory.Store
 	EpisodeID      string
 	SubmissionID   string // candidate or submission that the episode belongs to
+	CampaignID     string // owning campaign ID when recorded inside a campaign
+	Task           string // operator task name for same-task holdout
+	Hypothesis     string // agent hypothesis persisted into L2 episode content
+	Confirmed      bool   // true after fresh-seed confirm or standalone endorsement
 	Family         string
 	Parent         *EpisodeParent // candidate that this one was edited from; nil means the control
 	OracleVersion  string

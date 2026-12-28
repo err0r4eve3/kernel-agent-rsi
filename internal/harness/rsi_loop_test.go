@@ -2,6 +2,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,7 +261,13 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	db := openHarnessTestDB(t)
 	stateDir := t.TempDir()
 	outDir := filepath.Join(t.TempDir(), "fw-out")
-	memRoot := t.TempDir()
+	// A summary contributes decisions. Only a snapshot with both sides can supply the contrast.
+	if _, err := datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{{
+		EpisodeID: "snapshot", ParentID: "root", Family: "tiling-smem", Verdict: "GAIN", SpeedupPct: 36,
+		BeforeSlice: "BLOCK_M = 32", AfterSlice: "BLOCK_M = 128", DiffHunk: "+ BLOCK_M = 128", Evidence: datarsi.TrajectoryEvidence{Monotone: new(true)},
+	}}, datarsi.IngestOptions{CampaignID: "c-fw", ArchTag: "gfx90a"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Seed a real optimize-summary-style run via Flywheel.
 	summaryPath := filepath.Join(t.TempDir(), "opt.json")
@@ -277,7 +285,6 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	if err := os.WriteFile(summaryPath, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = memRoot // keep optional path unused in this summary-only test
 
 	rep, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
 		RunID:             "fw-test",
@@ -297,8 +304,8 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunFlywheelCycle: %v", err)
 	}
-	if rep.CurateReport.PairsAdded == 0 {
-		t.Fatalf("expected >=1 slow->fast pair, got %+v", rep.CurateReport)
+	if rep.CurateReport.PairsAdded != 1 {
+		t.Fatalf("expected one snapshot pair and no summary pair, got %+v", rep.CurateReport)
 	}
 	if !rep.RuleEvolution.Approved {
 		t.Fatalf("expected rule evolution approved, got %+v", rep.RuleEvolution)
@@ -485,23 +492,26 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(campDir, "sources", "sha-base.py"), []byte("BLOCK_M = 32\n"), 0o644); err != nil {
-		t.Fatal(err)
+	writeSource := func(src string) string {
+		sha := fmt.Sprintf("%x", sha256.Sum256([]byte(src)))
+		if err := os.WriteFile(filepath.Join(campDir, "sources", sha+".py"), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return sha
 	}
-	if err := os.WriteFile(filepath.Join(campDir, "sources", "sha-win.py"), []byte("BLOCK_M = 128\nnum_warps = 4\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	baseSHA := writeSource("BLOCK_M = 32\n")
+	winSHA := writeSource("BLOCK_M = 128\nnum_warps = 4\n")
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-conf", State: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID: "c-conf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "sha-base",
+		CampaignID: "c-conf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: baseSHA,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	subWin, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "c-conf-s0001", CampaignID: "c-conf", DedupKey: "dk-c1", Purpose: "score",
-		ParentID: "root", ParentSHA256: "sha-base", SourceSHA256: "sha-win", SourceExt: ".py",
+		ParentID: "root", ParentSHA256: baseSHA, SourceSHA256: winSHA, SourceExt: ".py",
 		Family: "tiling-smem", Hypothesis: "widen BLOCK_M to 128",
 	})
 	if err != nil {
@@ -516,7 +526,7 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	}
 	subConf, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "c-conf-s0002", CampaignID: "c-conf", DedupKey: "dk-c2", Purpose: store.PurposeConfirm,
-		ParentID: subWin.ID, SourceSHA256: "sha-win", SourceExt: ".py",
+		ParentID: subWin.ID, SourceSHA256: winSHA, SourceExt: ".py",
 	})
 	if err != nil {
 		t.Fatal(err)

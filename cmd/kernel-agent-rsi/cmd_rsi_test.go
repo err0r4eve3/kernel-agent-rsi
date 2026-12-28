@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,22 +110,40 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	_ = db.CreateCampaign(ctx, store.Campaign{ID: "cli-ledger", State: "active"})
-	_ = db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID: "cli-ledger", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b0",
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db.CreateCampaign(ctx, store.Campaign{ID: "cli-ledger", State: "active"}))
+	mirror := func(role, source string) string {
+		t.Helper()
+		sha := fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
+		check(db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: "cli-ledger", Role: role, SHA256: sha, Ext: ".py", Content: source}))
+		return sha
+	}
+	baseline := mirror("baseline", "SPLIT_KV = 1\n")
+	candidate := mirror("candidate", "SPLIT_KV = 4\n")
+	check(db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "cli-ledger", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: baseline,
+	}))
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk1", Purpose: "score", ParentID: "root", ParentSHA256: baseline, SourceSHA256: candidate, SourceExt: ".py", Family: "split_kv",
 	})
-	sub, _, _ := db.ReserveSubmission(ctx, store.Submission{
-		CampaignID: "cli-ledger", DedupKey: "dk1", Purpose: "score", ParentID: "root", SourceSHA256: "s1", SourceExt: ".py", Family: "split_kv",
-	})
-	_, _ = db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+	check(err)
+	_, err = db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
 		State: store.SubmissionDone, ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":22.0,"weighted_sol":0.71}`,
 	})
-	conf, _, _ := db.ReserveSubmission(ctx, store.Submission{
-		CampaignID: "cli-ledger", DedupKey: "dk2", Purpose: store.PurposeConfirm, ParentID: sub.ID, SourceSHA256: "s1", SourceExt: ".py",
+	check(err)
+	conf, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "cli-ledger", DedupKey: "dk2", Purpose: store.PurposeConfirm, ParentID: sub.ID, SourceSHA256: candidate, SourceExt: ".py",
 	})
-	_, _ = db.FinishSubmission(ctx, conf.ID, store.SubmissionOutcome{
-		State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + sub.ID + `","gain_vs_baseline_pct":21.8}`,
+	check(err)
+	_, err = db.FinishSubmission(ctx, conf.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + sub.ID + `","source_sha256":"` + candidate + `","gain_vs_baseline_pct":21.8}`,
 	})
+	check(err)
 	reason := "finished"
 	if err := db.UpdateCampaignProgress(ctx, "cli-ledger", &sub.ID, 0, "closed", &reason); err != nil {
 		t.Fatal(err)

@@ -289,7 +289,12 @@ func (s *Store) AppendEpisode(in EpisodeInput) (Episode, error) {
 		return Episode{}, err
 	}
 	defer unlock()
+	return s.appendEpisodeLocked(in)
+}
 
+// appendEpisodeLocked requires episodes.lock and a validated, nonempty ID.
+func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
+	id := strings.TrimSpace(in.ID)
 	existing, err := s.ListEpisodes()
 	if err != nil {
 		return Episode{}, err

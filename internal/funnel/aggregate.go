@@ -96,10 +96,8 @@ func AggregateVerdictsWithMode(verdicts []verify.VerdictResult, weights map[int]
 			continue
 		}
 		w := 1.0
-		if cid, ok := caseIDOf(v.Case); ok && weights != nil {
-			if cw, ok := weights[cid]; ok && cw > 0 {
-				w = cw
-			}
+		if cid, ok := caseIDOf(v.Case); ok {
+			w = CaseWeight(weights, cid)
 		}
 		agg.TotalControlUs += *v.ControlUs
 		agg.TotalCandidateUs += *v.CandidateUs
@@ -125,12 +123,7 @@ func WeightedT1GainPctWithMode(summary []T1CaseResult, weights map[int]float64, 
 		if s.ControlUs <= 0 || s.CandidateUs <= 0 {
 			continue
 		}
-		w := 1.0
-		if weights != nil {
-			if cw, ok := weights[s.Case]; ok && cw > 0 {
-				w = cw
-			}
-		}
+		w := CaseWeight(weights, s.Case)
 		wCtrl += w * s.ControlUs
 		wCand += w * s.CandidateUs
 		logRatioSum += w * math.Log(s.CandidateUs/s.ControlUs)
@@ -146,4 +139,12 @@ func WeightedT1GainPctWithMode(summary []T1CaseResult, weights map[int]float64, 
 		return 0
 	}
 	return 100.0 * (1.0 - wCand/wCtrl)
+}
+
+// CaseWeight supplies the unit default used by scoring, review and warm-start matching.
+func CaseWeight(weights map[int]float64, id int) float64 {
+	if w := weights[id]; w > 0 {
+		return w
+	}
+	return 1
 }

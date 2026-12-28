@@ -209,14 +209,8 @@ func TestCurateOnlinePromotesAndWithdrawsReviewedAbove10xCampaign(t *testing.T) 
 	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeSrc := func(sha, body string) {
-		if err := os.WriteFile(filepath.Join(campDir, "sources", sha+".py"), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	baseSHA, candSHA := "base12x", "cand12x"
-	writeSrc(baseSHA, "def op(): return 'slow'\n")
-	writeSrc(candSHA, "def op(): return 'fast'\n")
+	baseSHA := writeLedgerSource(t, campDir, "def op(): return 'slow'\n")
+	candSHA := writeLedgerSource(t, campDir, "def op(): return 'fast'\n")
 
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-12x", State: "active"}); err != nil {
 		t.Fatal(err)

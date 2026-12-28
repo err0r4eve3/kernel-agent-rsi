@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -66,18 +67,26 @@ func gainGate(ctx context.Context, q rowQuerier, campaignID string) (ok bool, re
 	if champion.String == "" {
 		return false, false, "campaign closed without a champion", nil
 	}
-	var passed int
-	err = q.QueryRowContext(ctx, `
-		SELECT passed FROM reviews WHERE campaign_id = ? AND kind = 'claim' AND reviewer = ? AND target_id = ?
-		ORDER BY id DESC LIMIT 1`, campaignID, ReviewerCloseGate, champion.String).Scan(&passed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, false, "champion " + champion.String + " has no closing review", nil
-	}
+	review, err := latestCloseGateClaim(ctx, q, campaignID, "")
 	if err != nil {
 		return false, false, "", err
 	}
-	if passed == 0 {
-		return false, false, "the closing review rejected champion " + champion.String, nil
+	if !review.Confirms(champion.String) {
+		return false, false, "no matching positive closing review for champion " + champion.String, nil
+	}
+	// A matching review cannot stand in for the latest completed re-test.
+	var raw string
+	err = q.QueryRowContext(ctx, `SELECT result_json FROM campaign_submissions
+ WHERE campaign_id=? AND purpose=? AND state=? ORDER BY seq DESC LIMIT 1`, campaignID, PurposeConfirm, SubmissionDone).Scan(&raw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, "", err
+	}
+	var retest struct {
+		Verdict  string `json:"verdict"`
+		Champion string `json:"champion"`
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &retest) != nil || retest.Verdict != "CONFIRMED" || !review.Confirms(retest.Champion) {
+		return false, false, "latest completed re-test does not confirm champion " + champion.String, nil
 	}
 	return true, true, "", nil
 }
@@ -86,11 +95,22 @@ func gainGate(ctx context.Context, q rowQuerier, campaignID string) (ok bool, re
 // The same evidence is promoted only once.
 func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionResult, error) {
 	var res GainPromotionResult
+	err := d.WithTx(ctx, func(conn *sql.Conn) error {
+		var err error
+		res, err = promoteGain(ctx, conn, g, false)
+		return err
+	})
+	return res, err
+}
+
+// A bundle may carry only part of an evidence record (e.g. global bullets without local ones).
+// Merge each missing item separately, without treating it as a new observation.
+func promoteGain(ctx context.Context, conn *sql.Conn, g GainPromotion, importing bool) (GainPromotionResult, error) {
+	var res GainPromotionResult
 	if strings.TrimSpace(g.CampaignID) == "" || strings.TrimSpace(g.EvidenceID) == "" {
 		return res, errors.New("a promoted gain needs a campaign and an evidence id")
 	}
-	err := d.WithTx(ctx, func(conn *sql.Conn) error {
-		res = GainPromotionResult{}
+	err := func() error {
 		ok, reviewed, reason, err := gainGate(ctx, conn, g.CampaignID)
 		if err != nil || !ok {
 			res.Reason = reason
@@ -103,18 +123,31 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 				g.CampaignID, g.EvidenceID, kind, item, nowUTC())
 			return err
 		}
-		var live int
+		var live, withdrawn bool
 		if err := conn.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM experience_provenance WHERE campaign_id = ? AND evidence_id = ? AND revoked_at = ''`,
-			g.CampaignID, g.EvidenceID).Scan(&live); err != nil {
+			SELECT COUNT(*) FILTER (WHERE revoked_at = '') > 0, COUNT(*) FILTER (WHERE revoked_at <> '') > 0
+			FROM experience_provenance WHERE campaign_id = ? AND evidence_id = ?`,
+			g.CampaignID, g.EvidenceID).Scan(&live, &withdrawn); err != nil {
 			return err
 		}
 		switch {
-		case live > 0:
+		case importing && withdrawn:
+			res.Reason = "withdrawn evidence"
+			return nil
+		case !importing && live:
 			res.Reason = "already promoted"
 			return nil
 		case g.WinsOnly:
 			for i, b := range g.Bullets {
+				if importing {
+					seen, err := bundleBulletExists(ctx, conn, b, g.CampaignID, g.EvidenceID)
+					if err != nil {
+						return err
+					}
+					if seen {
+						continue
+					}
+				}
 				b.Action, b.CampaignID, b.SubmissionID = "add", g.CampaignID, ""
 				bid, err := applyPlaybookDelta(ctx, conn, i, b, nowUTC())
 				if err != nil {
@@ -139,6 +172,15 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 		if reviewed {
 			// Fresh confirmation re-testing and close-gate review already cleared the soft >10x audit flag.
 			p.AnomalyAudit = false
+		}
+		if importing && pairRefusal(p) == "" {
+			id, seen, err := existingBundlePair(ctx, conn, g)
+			if err != nil || seen {
+				return err
+			}
+			if id != 0 {
+				return record(provenancePair, strconv.FormatInt(id, 10))
+			}
 		}
 		if g.SkipPair {
 			var id int64
@@ -207,7 +249,7 @@ func (d *DB) PromoteGain(ctx context.Context, g GainPromotion) (GainPromotionRes
 		}
 		res.Promoted = true
 		return nil
-	})
+	}()
 	return res, err
 }
 

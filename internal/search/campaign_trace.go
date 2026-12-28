@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -31,15 +30,11 @@ func (s *CampaignService) Trace(ctx context.Context, campaignID, format string) 
 		campaignID = ids[len(ids)-1]
 	}
 
-	gwPath := filepath.Join(s.Root, campaignID, "sessions", "gateway_audit.jsonl")
-	if _, serr := os.Stat(gwPath); serr != nil {
-		alt := filepath.Join(s.Root, campaignID, "gateway_audit.jsonl")
-		if _, aerr := os.Stat(alt); aerr == nil {
-			gwPath = alt
-		}
+	paths, err := store.GatewayAuditPaths(filepath.Join(s.Root, campaignID))
+	if err != nil {
+		return store.CampaignTraceBundle{}, nil, err
 	}
-
-	bundle, err := db.BuildCampaignTrace(ctx, campaignID, gwPath)
+	bundle, err := db.BuildCampaignTrace(ctx, campaignID, paths...)
 	if err != nil {
 		return store.CampaignTraceBundle{}, nil, err
 	}

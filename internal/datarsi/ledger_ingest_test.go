@@ -134,20 +134,20 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(campDir, "sources", "c-base.py"), []byte("def k():\n    return 1\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(campDir, "sources", "c-fast.py"), []byte("def k():\n    # split_kv wave32\n    return 2\n"), 0o644)
+	baseSHA := writeLedgerSource(t, campDir, "def k():\n    return 1\n")
+	fastSHA := writeLedgerSource(t, campDir, "def k():\n    # split_kv wave32\n    return 2\n")
 
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-conf", State: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID: "camp-conf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "c-base",
+		CampaignID: "camp-conf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: baseSHA,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	sQuick, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "camp-conf-s0001", CampaignID: "camp-conf", DedupKey: "c1", Purpose: "quick",
-		ParentID: "root", ParentSHA256: "c-base", SourceSHA256: "c-fast", SourceExt: ".py", Family: "split_kv",
+		ParentID: "root", ParentSHA256: baseSHA, SourceSHA256: fastSHA, SourceExt: ".py", Family: "split_kv",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +158,7 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	})
 	sScore, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "camp-conf-s0002", CampaignID: "camp-conf", DedupKey: "c2", Purpose: "score",
-		ParentID: "root", ParentSHA256: "c-base", SourceSHA256: "c-fast", SourceExt: ".py", Family: "split_kv",
+		ParentID: "root", ParentSHA256: baseSHA, SourceSHA256: fastSHA, SourceExt: ".py", Family: "split_kv",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 	})
 	sConf, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "camp-conf-s0003", CampaignID: "camp-conf", DedupKey: "c3", Purpose: store.PurposeConfirm,
-		ParentID: sScore.ID, SourceSHA256: "c-fast", SourceExt: ".py",
+		ParentID: sScore.ID, SourceSHA256: fastSHA, SourceExt: ".py",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -306,6 +306,8 @@ func TestUntimedChildGetsNoSlowdown(t *testing.T) {
 // Along the lineage of a re-tested champion every step teaches its own share, and the shares multiply to the re-test.
 func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 	ctx := t.Context()
+	dir := t.TempDir()
+	baseSHA := writeLedgerSource(t, dir, "baseline\n")
 	db, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -314,7 +316,7 @@ func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "b"}); err != nil {
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: baseSHA}); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []struct{ id, parent, purpose, result string }{
@@ -322,7 +324,7 @@ func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 		{"c-s0002", "c-s0001", "score", `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":55,"gain_vs_parent_pct":10}`},
 		{"c-s0003", "c-s0002", store.PurposeConfirm, `{"verdict":"CONFIRMED","champion":"c-s0002","gain_vs_baseline_pct":55}`},
 	} {
-		if _, _, err := db.ReserveSubmission(ctx, store.Submission{ID: s.id, CampaignID: "c", DedupKey: s.id, Purpose: s.purpose, ParentID: s.parent, SourceSHA256: s.id, SourceExt: ".py"}); err != nil {
+		if _, _, err := db.ReserveSubmission(ctx, store.Submission{ID: s.id, CampaignID: "c", DedupKey: s.id, Purpose: s.purpose, ParentID: s.parent, SourceSHA256: writeLedgerSource(t, dir, s.id+"\n"), EvidenceRefs: []string{"doc-" + s.id}, SourceExt: ".py"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.FinishSubmission(ctx, s.id, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: s.result}); err != nil {
@@ -335,7 +337,7 @@ func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 	if err := db.UpdateCampaignProgress(ctx, "c", new("c-s0002"), 0, "closed", new("done")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := IngestCampaignLedger(ctx, db, "", IngestOptions{CampaignID: "c"}); err != nil {
+	if _, err := IngestCampaignLedger(ctx, db, dir, IngestOptions{CampaignID: "c"}); err != nil {
 		t.Fatal(err)
 	}
 	trajs, err := ListTrajectories(ctx, db, "c")
@@ -354,6 +356,22 @@ func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("missing steps %v", want)
 	}
+	if _, err := CurateOnline(ctx, db, OnlineCurateConfig{CampaignID: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	bullets, err := db.ListActivePlaybookBullets(ctx, "c", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range bullets {
+		if b.Section == "verified-evidence" && strings.Contains(b.Content, "doc-c-s0002") {
+			if !strings.Contains(b.Content, "+10.00% step gain") || strings.Contains(b.Content, "vs baseline") {
+				t.Fatal(b.Content)
+			}
+			return
+		}
+	}
+	t.Fatalf("no evidence for second step: %+v", bullets)
 }
 
 // Memory holds the gains of campaigns that nobody confirmed. Importing it under another campaign must not teach them.
@@ -403,4 +421,16 @@ func TestMemoryImportCannotPromoteACampaignSubmission(t *testing.T) {
 	if err != nil || len(pairs) != 1 || pairs[0].AfterSlice != "b alone" {
 		t.Errorf("pairs %+v err=%v, want only the standalone run", pairs, err)
 	}
+}
+
+func writeLedgerSource(t *testing.T, dir, src string) string {
+	t.Helper()
+	sha := sha256HexBytes([]byte(src))
+	if err := os.MkdirAll(filepath.Join(dir, "sources"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sources", sha+".py"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return sha
 }

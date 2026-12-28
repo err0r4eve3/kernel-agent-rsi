@@ -197,13 +197,13 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 					Scope:        cfg.Scope,
 					Section:      "verified-evidence",
 					SubmissionID: firstNonEmpty(t.SubmissionID, t.EpisodeID),
-					Content:      fmt.Sprintf("Evidence %s drove %s (%+.2f%% vs baseline on %s)", ref, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, firstNonEmpty(t.SubmissionID, t.EpisodeID)),
+					Content:      fmt.Sprintf("Evidence %s drove %s (%+.2f%% step gain on %s)", ref, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, firstNonEmpty(t.SubmissionID, t.EpisodeID)),
 				})
 			}
 			res, err := db.PromoteGain(ctx, store.GainPromotion{
 				CampaignID: cfg.CampaignID,
 				EvidenceID: t.EpisodeID,
-				SkipPair:   seenPair[pk],
+				SkipPair:   seenPair[pk] || t.BeforeSlice == "" || t.AfterSlice == "",
 				Strategy:   firstNonEmpty(t.Family, "opt"),
 				Bullets:    bullets,
 				Pair: store.SlowFastPair{

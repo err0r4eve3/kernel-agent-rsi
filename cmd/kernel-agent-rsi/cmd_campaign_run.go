@@ -725,11 +725,7 @@ func (l *agentLauncher) status(ctx context.Context) (search.CampaignNextView, er
 }
 
 func (l *agentLauncher) gatewayAuditPath() string {
-	name := "gateway_audit.jsonl"
-	if l.workerID > 0 {
-		name = fmt.Sprintf("gateway_audit-w%d.jsonl", l.workerID)
-	}
-	return filepath.Join(l.service.Root, l.campaign, "sessions", name)
+	return store.GatewayAuditPath(filepath.Join(l.service.Root, l.campaign), l.workerID)
 }
 
 func (l *agentLauncher) gatewayRouteStatePath() string {
@@ -893,12 +889,42 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// run returns why the sessions ended. The error is set when the agent made no progress.
+var errCampaignWallBudget = errors.New("campaign wall-clock budget exhausted")
+
+// Use the ledger's absolute deadline for every worker, including profile warming,
+// prefix waits and retry delays. A zero session timeout only disables the per-session timer.
 func (l *agentLauncher) run(ctx context.Context) error {
-	if l.workers > 1 {
-		return l.runParallelWorkers(ctx)
+	db, err := store.OpenReadOnly(store.CampaignsDBPath(l.service.Root))
+	if err != nil {
+		return err
 	}
-	return l.runSingleWorker(ctx, 1)
+	contract, err := db.GetCampaignContract(ctx, l.campaign)
+	_ = db.Close()
+	if err != nil {
+		return err
+	}
+	if contract.MaxWallMillis != nil {
+		start, err := time.Parse(time.RFC3339Nano, contract.StartedAt)
+		if err != nil {
+			return fmt.Errorf("campaign start time: %w", err)
+		}
+		deadline := start.Add(time.Duration(*contract.MaxWallMillis) * time.Millisecond)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadlineCause(ctx, deadline, errCampaignWallBudget)
+		defer cancel()
+		if errors.Is(context.Cause(ctx), errCampaignWallBudget) {
+			return nil
+		}
+	}
+	if l.workers > 1 {
+		err = l.runParallelWorkers(ctx)
+	} else {
+		err = l.runSingleWorker(ctx, 1)
+	}
+	if errors.Is(context.Cause(ctx), errCampaignWallBudget) && errors.Is(err, context.DeadlineExceeded) {
+		return nil // The outer launcher still has a live context to close the campaign.
+	}
+	return err
 }
 
 func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) error {
@@ -957,7 +983,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		return err
 	}
 	staged := prestageWorkspaceBaseline(l.workspace, st.Parent.SourcePath)
-	primaryAgent, primaryModel := l.agent, l.model
+	primaryAgent, primaryModel, primaryFast := l.agent, l.model, l.fastModel
 	relayReady := map[string]bool{}
 	if (l.agent == "claude" || l.agent == "codex") && len(l.extra) == 0 && canCrossRelayEndpoints(primaryAgent) {
 		relayReady = probe.CheckAgentCLIReadiness(ctx, []string{"claude", "codex"})
@@ -1006,16 +1032,15 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			return err
 		}
 		limit := l.sessionLimit
-		if b := st.Budget; b.MaxWallSeconds != nil {
-			rem := time.Duration(*b.MaxWallSeconds-b.WallSecondsUsed) * time.Second
+		if deadline, ok := ctx.Deadline(); ok && st.Budget.MaxWallSeconds != nil {
+			rem := time.Until(deadline)
 			if rem <= 0 {
 				fmt.Fprintf(os.Stderr, "wall-clock budget exhausted before session %d\n", first+n)
 				return nil
 			}
-			if l.sessionLimitExplicit && l.cacheWriteReadRatio > 0 && l.sessionLimit < rem {
+			if l.sessionLimitExplicit && l.cacheWriteReadRatio > 0 && limit > 0 && limit < rem {
 				fmt.Fprintf(os.Stderr, "warning: --session-timeout=%s is shorter than remaining wall budget (%s); fixed timer restarts add cold-start prefix tax (default 2h relies on economic soft rollover)\n", l.sessionLimit, rem)
 			}
-			limit = min(limit, rem)
 		}
 		sessNum := first + n
 		if l.nextSessionSeq != nil {
@@ -1054,6 +1079,9 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 				return nil
 			}
 			rec.Status = "canceled"
+			if errors.Is(context.Cause(ctx), errCampaignWallBudget) {
+				rec.Status = "wall_budget_exhausted"
+			}
 			if stAfter, serr := l.status(context.WithoutCancel(ctx)); serr == nil {
 				rec.Submissions = max(0, int(stAfter.Budget.Progress()-before))
 			}
@@ -1106,13 +1134,8 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		} else if !rolledOver {
 			barrenSessions++
 		}
-		if strings.TrimSpace(l.proxyUpstream) == "" {
-			if nextAgent, nextModel, switched := maybeRelayAgentHarness(primaryAgent, primaryModel, l.agent, l.model, l.extra, barrenSessions, relayReady); switched {
-				fmt.Fprintf(os.Stderr, "agent relay: switching %s -> %s after %d barren session(s)\n", l.agent, nextAgent, barrenSessions)
-				l.agent = nextAgent
-				l.model = nextModel
-				barrenSessions = 0
-			}
+		if l.tryRelay(primaryAgent, primaryModel, primaryFast, barrenSessions, relayReady) {
+			barrenSessions = 0
 		}
 		if rec.Submissions > 0 {
 			idle = 0
@@ -1311,8 +1334,15 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 			prevAuditEvents = len(evs)
 		}
 	}
+	grace := 10 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		// A process ignoring SIGTERM must not keep running past the campaign deadline.
+		if limit <= 0 || limit+grace >= time.Until(deadline) {
+			grace = 0
+		}
+	}
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: 10 * time.Second,
+		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: grace,
 		Env:            env,
 		InheritSecrets: true, // the agent logs in to its own model
 		GuardOrphans:   true, Tee: teeWriter,
@@ -1399,6 +1429,25 @@ func modelMatchesAgent(model, agent string) bool {
 	}
 }
 
+func (l *agentLauncher) tryRelay(primaryAgent, primaryModel, primaryFast string, barrenSessions int, ready map[string]bool) bool {
+	if strings.TrimSpace(l.proxyUpstream) != "" {
+		return false
+	}
+	next, model, switched := maybeRelayAgentHarness(primaryAgent, primaryModel, l.agent, l.model, l.extra, barrenSessions, ready)
+	if switched {
+		fmt.Fprintf(os.Stderr, "agent relay: switching %s -> %s after %d barren session(s)\n", l.agent, next, barrenSessions)
+		l.agent, l.model, l.fastModel = next, model, relayModel(primaryAgent, primaryFast, next)
+	}
+	return switched
+}
+
+func relayModel(primaryAgent, primaryModel, target string) string {
+	if target == primaryAgent || modelMatchesAgent(primaryModel, target) {
+		return primaryModel
+	}
+	return ""
+}
+
 func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel string, extra []string, barrenSessions int, ready map[string]bool) (nextAgent, nextModel string, switched bool) {
 	if barrenSessions < 2 || len(extra) > 0 || (curAgent != "claude" && curAgent != "codex") {
 		return curAgent, curModel, false
@@ -1410,14 +1459,7 @@ func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel strin
 	if !ready[alt] {
 		return curAgent, curModel, false
 	}
-	if alt == primaryAgent {
-		return primaryAgent, primaryModel, true
-	}
-	nextModel = ""
-	if modelMatchesAgent(curModel, alt) {
-		nextModel = curModel
-	}
-	return alt, nextModel, true
+	return alt, relayModel(primaryAgent, primaryModel, alt), true
 }
 
 func normalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {

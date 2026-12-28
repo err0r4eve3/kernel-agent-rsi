@@ -12,7 +12,7 @@ func TestFlywheelRegradesBeforeItLearns(t *testing.T) {
 	for _, learnedBefore := range []bool{false, true} {
 		ctx, db := t.Context(), openHarnessTestDB(t)
 		if _, err := datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{{
-			EpisodeID: "g", ParentID: "root", Family: "tiling", ArchTag: "gfx1100", Verdict: "GAIN", SpeedupPct: 40, DiffHunk: "+ tile",
+			EpisodeID: "g", ParentID: "root", Family: "tiling", ArchTag: "gfx1100", Verdict: "GAIN", SpeedupPct: 40, BeforeSlice: "slow", AfterSlice: "fast", DiffHunk: "+ tile",
 			Evidence: datarsi.TrajectoryEvidence{Monotone: new(true)},
 		}}, datarsi.IngestOptions{CampaignID: "c"}); err != nil {
 			t.Fatal(err)

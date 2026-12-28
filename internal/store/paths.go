@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -77,4 +78,44 @@ func IsDisabledPath(p string) bool {
 		return true
 	}
 	return false
+}
+
+// GatewayAuditPath is shared by the launcher and campaign trace reader.
+func GatewayAuditPath(campaignDir string, workerID int) string {
+	name := "gateway_audit"
+	if workerID > 0 {
+		name += "-w" + strconv.Itoa(workerID)
+	}
+	return filepath.Join(campaignDir, "sessions", name+".jsonl")
+}
+
+func gatewayWorkerID(name string) string {
+	raw := strings.TrimSuffix(strings.TrimPrefix(name, "gateway_audit-w"), ".jsonl")
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 || filepath.Base(GatewayAuditPath("", id)) != name {
+		return ""
+	}
+	return raw
+}
+
+// GatewayAuditPaths includes the legacy single-worker log if it predates sessions/.
+func GatewayAuditPaths(dir string) ([]string, error) {
+	single := GatewayAuditPath(dir, 0)
+	if _, err := os.Stat(single); os.IsNotExist(err) {
+		single = filepath.Join(dir, filepath.Base(single))
+	} else if err != nil {
+		return nil, err
+	}
+	paths := []string{single}
+	sessions := filepath.Dir(GatewayAuditPath(dir, 0))
+	entries, err := os.ReadDir(sessions)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() && gatewayWorkerID(e.Name()) != "" {
+			paths = append(paths, filepath.Join(sessions, e.Name()))
+		}
+	}
+	return paths, nil
 }

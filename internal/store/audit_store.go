@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -91,6 +93,12 @@ type CampaignSource struct {
 	Role       string `json:"role"`
 	Content    string `json:"content"`
 	CreatedAt  string `json:"created_at"`
+}
+
+// MatchesDigest checks raw bytes before a source is normalized or clipped for reuse.
+func (s CampaignSource) MatchesDigest() bool {
+	sum := sha256.Sum256([]byte(s.Content))
+	return strings.EqualFold(s.SHA256, hex.EncodeToString(sum[:]))
 }
 
 // PutCampaignSource idempotently persists a source blob for campaignID.

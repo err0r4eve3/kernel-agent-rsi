@@ -799,3 +799,23 @@ func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive,
 	arch.RebuildPerCaseBest()
 	return arch, nil
 }
+
+// latestCompletedConfirm reads submissions in ledger sequence order. Never
+// substitute an earlier successful re-test for a failed or malformed last one.
+func latestCompletedConfirm(subs []store.Submission) (*ConfirmOutcome, error) {
+	for i := len(subs) - 1; i >= 0; i-- {
+		sub := subs[i]
+		if sub.Purpose != store.PurposeConfirm || sub.State != store.SubmissionDone {
+			continue
+		}
+		var conf ConfirmOutcome
+		if err := json.Unmarshal([]byte(sub.ResultJSON), &conf); err != nil {
+			return nil, fmt.Errorf("submission %s has an unreadable result: %w", sub.ID, err)
+		}
+		if conf.Verdict == "" {
+			return nil, fmt.Errorf("submission %s has no re-test verdict", sub.ID)
+		}
+		return &conf, nil
+	}
+	return nil, nil
+}

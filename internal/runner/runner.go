@@ -467,19 +467,31 @@ func copyDirToRemote(host, localDir, remoteDir string) error {
 	if strings.ContainsAny(remoteDir, " \t'\"\\") {
 		tarCmd := exec.Command("tar", "-C", localDir, "-cf", "-", ".")
 		sshCmd := exec.Command("ssh", "--", host, "tar -C "+proc.ShellQuote(remoteDir)+" -xf -")
-		pipe, err := tarCmd.StdoutPipe()
+		reader, writer, err := os.Pipe()
 		if err != nil {
 			return err
 		}
-		sshCmd.Stdin = pipe
+		sshCmd.Stdin, tarCmd.Stdout = reader, writer
 		if err := sshCmd.Start(); err != nil {
+			_ = reader.Close()
+			_ = writer.Close()
 			return err
 		}
-		if err := tarCmd.Run(); err != nil {
+		// Only ssh may hold the read end. If it exits early, tar must see
+		// EPIPE instead of blocking forever on a full pipe.
+		_ = reader.Close()
+		startErr := tarCmd.Start()
+		_ = writer.Close()
+		if startErr != nil {
+			_ = sshCmd.Process.Kill()
 			_ = sshCmd.Wait()
-			return err
+			return startErr
 		}
-		return sshCmd.Wait()
+		tarErr := tarCmd.Wait()
+		if tarErr != nil {
+			_ = sshCmd.Process.Kill()
+		}
+		return errors.Join(tarErr, sshCmd.Wait())
 	}
 	dst := host + ":" + strings.TrimRight(remoteDir, "/") + "/"
 	return exec.Command("scp", "-r", "--", localDir+"/.", dst).Run()

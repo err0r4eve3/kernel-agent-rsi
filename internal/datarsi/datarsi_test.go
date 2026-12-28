@@ -280,8 +280,8 @@ func TestIngestRealOptimizeSummaryIfPresent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CurateOnline on real summary: %v", err)
 	}
-	if cur.PairsAdded == 0 {
-		t.Fatalf("expected real GAIN candidate to produce >=1 slow->fast pair, got %+v", cur)
+	if cur.PairsAdded != 0 || cur.EdgesAdded == 0 {
+		t.Fatalf("summary should teach decisions without fabricating source pairs: %+v", cur)
 	}
 }
 

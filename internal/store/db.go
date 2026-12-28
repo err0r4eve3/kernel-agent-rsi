@@ -778,6 +778,10 @@ type ExperienceEntry struct {
 
 // PutExperience atomically upserts an experience entry and its FTS5 index row.
 func (d *DB) PutExperience(ctx context.Context, e ExperienceEntry) error {
+	return d.WithTx(ctx, func(conn *sql.Conn) error { return putExperience(ctx, conn, e) })
+}
+
+func putExperience(ctx context.Context, conn *sql.Conn, e ExperienceEntry) error {
 	if e.ID == "" {
 		return errors.New("experience entry id is required")
 	}
@@ -790,8 +794,7 @@ func (d *DB) PutExperience(ctx context.Context, e ExperienceEntry) error {
 	if e.CreatedAt == "" {
 		e.CreatedAt = nowUTC()
 	}
-	return d.WithTx(ctx, func(conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, `
+	if _, err := conn.ExecContext(ctx, `
 			INSERT INTO experience_entries (
 				id, task_id, harness_version_id, title, summary, why, edits_json, trajectory_ids_json, tags, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -804,20 +807,19 @@ func (d *DB) PutExperience(ctx context.Context, e ExperienceEntry) error {
 				edits_json = excluded.edits_json,
 				trajectory_ids_json = excluded.trajectory_ids_json,
 				tags = excluded.tags`,
-			e.ID, e.TaskID, e.HarnessVersionID, e.Title, e.Summary, e.Why, e.EditsJSON, e.TrajectoryIDs, e.Tags, e.CreatedAt,
-		); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `DELETE FROM experience_fts WHERE entry_id = ?`, e.ID); err != nil {
-			return err
-		}
-		_, err := conn.ExecContext(ctx, `
+		e.ID, e.TaskID, e.HarnessVersionID, e.Title, e.Summary, e.Why, e.EditsJSON, e.TrajectoryIDs, e.Tags, e.CreatedAt,
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM experience_fts WHERE entry_id = ?`, e.ID); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, `
 			INSERT INTO experience_fts (entry_id, title, summary, why, tags)
 			VALUES (?, ?, ?, ?, ?)`,
-			e.ID, e.Title, e.Summary, e.Why, e.Tags,
-		)
-		return err
-	})
+		e.ID, e.Title, e.Summary, e.Why, e.Tags,
+	)
+	return err
 }
 
 func sanitizeFTS5Query(q string) string {

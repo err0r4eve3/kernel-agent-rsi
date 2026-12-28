@@ -75,6 +75,7 @@ func TestOnlyAReviewedCampaignPromotesAndARejectionWithdraws(t *testing.T) {
 		}
 	}
 	refused("active campaign")
+	recordConfirmedRetest(t, db, "c", "c-s1")
 	champion, reason := "c-s1", "finished"
 	if err := db.UpdateCampaignProgress(ctx, "c", &champion, 0, "closed", &reason); err != nil {
 		t.Fatal(err)
@@ -108,6 +109,7 @@ func TestGainEdgeNeedsAPromotion(t *testing.T) {
 
 func TestVerifiedEvidenceBulletWithdrawnOnRejection(t *testing.T) {
 	ctx, db := contractCampaign(t)
+	recordConfirmedRetest(t, db, "c", "c-s1")
 	champion, reason := "c-s1", "finished"
 	if err := db.UpdateCampaignProgress(ctx, "c", &champion, 0, "closed", &reason); err != nil {
 		t.Fatal(err)
@@ -300,5 +302,37 @@ func TestALegacyGainEdgeIsNotDoubled(t *testing.T) {
 	}
 	if e, err := db.QueryExperienceEdges(ctx, "free", "", "gain", 10); err != nil || len(e) != 1 {
 		t.Fatalf("%d gain edges, want 1 (err=%v)", len(e), err)
+	}
+}
+
+func recordConfirmedRetest(t *testing.T, db *DB, cid, champion string) {
+	t.Helper()
+	ctx := t.Context()
+	sub, _, err := db.ReserveSubmission(ctx, Submission{CampaignID: cid, DedupKey: "confirm-" + champion, Purpose: PurposeConfirm, SourceSHA256: "s", SourceExt: ".c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.FinishSubmission(ctx, sub.ID, SubmissionOutcome{State: SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"` + champion + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGainGateRequiresTheReviewedRetest(t *testing.T) {
+	for _, retest := range []string{"", "other"} {
+		ctx, db := contractCampaign(t)
+		if retest != "" {
+			recordConfirmedRetest(t, db, "c", "win")
+			recordConfirmedRetest(t, db, "c", retest)
+		}
+		if _, err := db.InsertReview(ctx, Review{CampaignID: "c", Kind: "claim", TargetID: "win", Reviewer: ReviewerCloseGate, Verdict: "CONFIRMED", Passed: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateCampaignProgress(ctx, "c", new("win"), 0, "closed", new("finished")); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _, err := db.GainGate(ctx, "c"); err != nil || ok {
+			t.Fatalf("retest=%q ok=%v err=%v", retest, ok, err)
+		}
 	}
 }

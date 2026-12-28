@@ -10,6 +10,27 @@ import (
 	"time"
 )
 
+func TestCopyDirToRemoteClosesPipeOnEarlySSHExit(t *testing.T) {
+	bin, src := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(src, "data"), make([]byte, 4<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- copyDirToRemote("unused", src, "remote dir") }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected transport failure")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("tar blocked after ssh exited")
+	}
+}
+
 func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 	tmp := t.TempDir()
 	inFile := filepath.Join(tmp, "input.txt")

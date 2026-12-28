@@ -661,3 +661,36 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 		t.Fatalf("expected boundary count=0 while tool_use is in flight, got %d", turns)
 	}
 }
+
+func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start("--max-wall-seconds", "3")
+	agent := f.write("agent.sh", "#!/bin/sh\ntrap '' TERM\necho running\nsleep 6\necho overran\n")
+	f.run(&search.CampaignReport{}, "run", "--agent", "custom", "--session-timeout", "0", "--workspace", filepath.Join(f.dir, "ws"), "--", agent)
+	dir := filepath.Join(f.root, "c1", "sessions")
+	log, err := os.ReadFile(filepath.Join(dir, "001.log"))
+	if err != nil || !strings.Contains(string(log), "running") || strings.Contains(string(log), "overran") {
+		t.Fatalf("expected agent killed at campaign deadline: log=%q err=%v", log, err)
+	}
+	journal, err := os.ReadFile(filepath.Join(dir, "sessions.jsonl"))
+	if err != nil || !strings.Contains(string(journal), "wall_budget_exhausted") {
+		t.Fatalf("expected wall budget journal entry: %s err=%v", journal, err)
+	}
+}
+
+func TestRelayFastModelFollowsAgent(t *testing.T) {
+	l := &agentLauncher{campaign: "relay", service: &search.CampaignService{Root: t.TempDir()}, agent: "claude", model: "claude-sonnet", fastModel: "glm-5.3"}
+	if err := gateway.WriteRouteState(filepath.Join(l.service.Root, l.campaign), gateway.RouteState{Phase: "routine_repair", RecommendedTier: "fast"}); err != nil {
+		t.Fatal(err)
+	}
+	ready := map[string]bool{"claude": true, "codex": true}
+	for _, tc := range []struct{ target, want string }{{"codex", ""}, {"claude", "glm-5.3"}} {
+		if !l.tryRelay("claude", "claude-sonnet", "glm-5.3", 2, ready) || l.agent != tc.target {
+			t.Fatalf("expected relay to %s, got %s", tc.target, l.agent)
+		}
+		if got := l.activeModel(); got != tc.want {
+			t.Fatalf("relay to %s: active model=%q want %q", l.agent, got, tc.want)
+		}
+	}
+}

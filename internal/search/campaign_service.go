@@ -3015,12 +3015,7 @@ func buildClaimArtifactsWithPlan(pairedPath, outDir string, expectedCases []int,
 		slices.Sort(caseOrder)
 	}
 	for _, cid := range caseOrder {
-		w := 1.0
-		if weights != nil {
-			if cw, ok := weights[cid]; ok && cw > 0 {
-				w = cw
-			}
-		}
+		w := funnel.CaseWeight(weights, cid)
 		cells = append(cells, store.ProtocolCell{CellIndex: cid, Label: fmt.Sprintf("case-%d", cid), Weight: w})
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -3168,17 +3163,14 @@ func (o *openCampaign) rawReport(ctx context.Context, c store.Campaign) (Campaig
 			verdict = sub.State
 		}
 		out.Counts[sub.Purpose+" "+verdict]++
-		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
-			var conf ConfirmOutcome
-			if err := json.Unmarshal([]byte(sub.ResultJSON), &conf); err != nil {
-				return out, fmt.Errorf("submission %s has an unreadable result: %w", sub.ID, err)
-			}
-			confCopy := conf
-			out.LastConfirm = &confCopy
-			if out.Champion = nil; conf.Champion != "" {
-				out.Champion = &conf
-			}
-		}
+	}
+	out.LastConfirm, err = latestCompletedConfirm(subs)
+	if err != nil {
+		return out, err
+	}
+	if conf := out.LastConfirm; conf != nil && conf.Champion != "" && conf.Verdict == "CONFIRMED" {
+		champion := *conf
+		out.Champion = &champion
 	}
 	switch {
 	case out.Champion != nil:
@@ -3204,7 +3196,14 @@ func (o *openCampaign) report(ctx context.Context, c store.Campaign) (CampaignRe
 	if err != nil {
 		return out, err
 	}
-	return out, o.applyClaimReview(ctx, &out, c.State == "closed")
+	if err := o.applyClaimReview(ctx, &out, c.State == "closed"); err != nil {
+		return out, err
+	}
+	if c.State == "closed" && out.Champion != nil && out.Champion.Verdict == "CONFIRMED" && (c.ChampionNodeID == nil || *c.ChampionNodeID != out.Champion.Champion) {
+		out.Champion.Verdict = "NOT_SUPPORTED"
+		out.Conclusion = "The stored champion does not match the reviewed re-test."
+	}
+	return out, nil
 }
 
 // applyClaimReview withdraws a confirmed champion whose claim the close gate did not positively
@@ -3214,18 +3213,18 @@ func (o *openCampaign) applyClaimReview(ctx context.Context, rep *CampaignReport
 	if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
 		return nil
 	}
-	latest, err := o.DB.LatestCloseGateClaim(ctx, o.ID, rep.Champion.Champion)
+	latest, err := o.DB.LatestCloseGateClaim(ctx, o.ID, "")
 	if err != nil {
 		return err
 	}
-	if latest == nil {
+	if latest == nil || latest.TargetID != rep.Champion.Champion {
 		if requirePositive {
 			rep.Champion.Verdict = "NOT_SUPPORTED"
-			rep.Conclusion = fmt.Sprintf("%s passed its re-test, but no closing review record was persisted.", rep.Champion.Champion)
+			rep.Conclusion = fmt.Sprintf("%s passed its re-test, but no matching closing review record was persisted.", rep.Champion.Champion)
 		}
 		return nil
 	}
-	if latest.Passed && latest.Verdict == "CONFIRMED" {
+	if latest.Confirms(rep.Champion.Champion) {
 		return nil
 	}
 	var findings []campaign.Finding

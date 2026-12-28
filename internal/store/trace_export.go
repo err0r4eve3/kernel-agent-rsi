@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -227,7 +228,7 @@ func parseTimeNs(raw string) (int64, bool) {
 
 // BuildCampaignTrace synthesizes a cross-layer W3C span tree from existing Schema 12 tables
 // (campaigns, campaign_submissions, scheduler_jobs, probe_events) and optional gateway_audit.jsonl.
-func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID, gatewayAuditLogPath string) (CampaignTraceBundle, error) {
+func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayAuditLogPaths ...string) (CampaignTraceBundle, error) {
 	if d == nil || d.sql == nil {
 		return CampaignTraceBundle{}, fmt.Errorf("store.BuildCampaignTrace: db is nil")
 	}
@@ -447,7 +448,10 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID, gatewayAuditLog
 		summary.ProbeSpans++
 	}
 
-	if strings.TrimSpace(gatewayAuditLogPath) != "" {
+	for _, gatewayAuditLogPath := range gatewayAuditLogPaths {
+		if strings.TrimSpace(gatewayAuditLogPath) == "" {
+			continue
+		}
 		if gwSpans, maxEnd := loadGatewayAuditSpans(gatewayAuditLogPath, campaignID, traceID, rootSpanID); len(gwSpans) > 0 {
 			spans = append(spans, gwSpans...)
 			summary.GatewaySpans += len(gwSpans)
@@ -527,6 +531,11 @@ FROM probe_events WHERE campaign_id = ? ORDER BY id DESC LIMIT ?`, sExpr), campa
 }
 
 func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) ([]TraceSpanRecord, int64) {
+	worker := gatewayWorkerID(filepath.Base(path))
+	spanScope := campaignID
+	if worker != "" {
+		spanScope += ":w" + worker
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0
@@ -568,7 +577,7 @@ func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) 
 		}
 		sid := ev.SpanID
 		if !isLowerHex(sid, 16) {
-			sid = deterministicSpanID(fmt.Sprintf("gw:%s:%d:%s", campaignID, idx, ev.Timestamp))
+			sid = deterministicSpanID(fmt.Sprintf("gw:%s:%d:%s", spanScope, idx, ev.Timestamp))
 		}
 		endNs, ok := parseTimeNs(ev.Timestamp)
 		if !ok {
@@ -589,6 +598,9 @@ func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) 
 			"http.request.method": ev.Method,
 			"url.path":            ev.Path,
 			"http.status_code":    ev.Status,
+		}
+		if worker != "" {
+			attrs["karsi.worker_id"] = worker
 		}
 		if ev.RoutedModel != "" {
 			attrs["llm.model"] = ev.RoutedModel

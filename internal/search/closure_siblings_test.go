@@ -725,3 +725,67 @@ func TestClosedCampaignReportRequiresPositiveCloseGate(t *testing.T) {
 		t.Fatalf("expected frozen closed wall_seconds_used=60, got %d", rep.Budget.WallSecondsUsed)
 	}
 }
+
+func TestClosureDecisionAcrossReportAuditAndPromotion(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name                        string
+		claim                       float64
+		reviewer, target, verdict   string
+		passed, consistent, promote bool
+	}{
+		{"accepted", 20, "", "", "", false, true, true},
+		{"properly rejected", 45, "", "", "", false, true, false},
+		{"manual cannot restore", 45, "manual", "win", "CONFIRMED", true, true, false},
+		{"revoked with stale champion", 20, store.ReviewerCloseGate, "win", "NOT_SUPPORTED", false, false, false},
+		{"contradictory verdict", 20, store.ReviewerCloseGate, "win", "NOT_SUPPORTED", true, false, false},
+		{"different target", 20, store.ReviewerCloseGate, "other", "CONFIRMED", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := closeWithClaim(t, tc.claim)
+			db, err := svc.openDB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if tc.reviewer != "" {
+				if _, err := db.InsertReview(ctx, store.Review{CampaignID: "c1", Kind: "claim", Reviewer: tc.reviewer, TargetID: tc.target, Verdict: tc.verdict, Passed: tc.passed}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			audit, err := svc.Audit(ctx, "c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, c := range audit.Checks {
+				if c.Name == "reviews_closure" {
+					found = true
+					if c.Passed != tc.consistent {
+						t.Errorf("closure=%+v", c)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("missing closure check")
+			}
+			ok, why, err := db.GainGate(ctx, "c1")
+			if err != nil || ok != tc.promote {
+				t.Errorf("gate=%v reason=%s err=%v", ok, why, err)
+			}
+			row, err := db.GetCampaign(ctx, "c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := &openCampaign{Ledger: &campaign.Ledger{ID: "c1", Dir: filepath.Join(svc.Root, "c1"), DB: db}}
+			o.contract, err = db.GetCampaignContract(ctx, "c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep, err := o.report(ctx, row)
+			if err != nil || rep.Champion == nil || (rep.Champion.Verdict == "CONFIRMED") != tc.promote || rep.LastConfirm.Verdict != "CONFIRMED" {
+				t.Fatalf("report=%+v err=%v", rep, err)
+			}
+		})
+	}
+}

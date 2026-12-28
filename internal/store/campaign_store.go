@@ -55,13 +55,13 @@ func (d *DB) UpdateCampaignProgress(ctx context.Context, id string, championNode
 	return d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 			UPDATE campaigns
-			SET champion_node_id = COALESCE(?, champion_node_id),
+			SET champion_node_id = CASE WHEN ? = 'closed' THEN ? ELSE COALESCE(?, champion_node_id) END,
 			    barren_rounds = ?,
 			    state = ?,
 			    close_reason = ?,
 			    closed_at = COALESCE(?, closed_at)
 			WHERE id = ?`,
-			championNodeID, barrenRounds, state, closeReason, closedAt, id,
+			state, championNodeID, championNodeID, barrenRounds, state, closeReason, closedAt, id,
 		)
 		if err != nil {
 			return err
@@ -118,7 +118,7 @@ func (d *DB) InsertReview(ctx context.Context, r Review) (int64, error) {
 		if id, err = res.LastInsertId(); err != nil {
 			return err
 		}
-		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && !r.Passed {
+		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && !r.Confirms(r.TargetID) {
 			return revokeRejectedCampaign(ctx, conn, r.CampaignID)
 		}
 		return nil
@@ -160,26 +160,39 @@ const ReviewerCloseGate = "close-gate"
 // An empty championID means the champion of that last review.
 func (d *DB) RejectedClaim(ctx context.Context, campaignID, championID string) (*Review, error) {
 	r, err := d.LatestCloseGateClaim(ctx, campaignID, championID)
-	if err != nil || r == nil || r.Passed {
+	if err != nil || r == nil || r.Confirms(r.TargetID) {
 		return nil, err
 	}
 	return r, nil
 }
 
-// LatestCloseGateClaim returns the newest close-gate claim review for a champion regardless of Passed.
-// Callers closing a campaign use this to require a positively persisted CONFIRMED review row.
+// Confirms requires a consistent verdict from the closing reviewer for this exact target.
+func (r *Review) Confirms(target string) bool {
+	return r != nil && r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && target != "" &&
+		r.TargetID == target && r.Passed && r.Verdict == "CONFIRMED"
+}
+
+// LatestCloseGateClaim returns the latest closing decision. A target filter is only
+// for historical lookups. Current decisions must not fall back to older champions.
 func (d *DB) LatestCloseGateClaim(ctx context.Context, campaignID, championID string) (*Review, error) {
-	reviews, err := d.ListReviews(ctx, campaignID)
+	return latestCloseGateClaim(ctx, d.sql, campaignID, championID)
+}
+
+func latestCloseGateClaim(ctx context.Context, q rowQuerier, campaignID, championID string) (*Review, error) {
+	var r Review
+	err := q.QueryRowContext(ctx, `SELECT id, campaign_id, kind, target_id, reviewer, verdict, passed,
+ findings_json, continuations_json, report_path, created_at FROM reviews
+ WHERE campaign_id=? AND kind='claim' AND reviewer=? AND (?='' OR target_id=?)
+ ORDER BY id DESC LIMIT 1`, campaignID, ReviewerCloseGate, championID, championID).Scan(
+		&r.ID, &r.CampaignID, &r.Kind, &r.TargetID, &r.Reviewer, &r.Verdict, &r.Passed,
+		&r.FindingsJSON, &r.ContinuationsJSON, &r.ReportPath, &r.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for i := len(reviews) - 1; i >= 0; i-- {
-		r := reviews[i]
-		if r.Kind == "claim" && r.Reviewer == ReviewerCloseGate && (championID == "" || r.TargetID == championID) {
-			return &r, nil
-		}
-	}
-	return nil, nil
+	return &r, nil
 }
 
 // HarnessVersion mirrors a row in harness_versions.

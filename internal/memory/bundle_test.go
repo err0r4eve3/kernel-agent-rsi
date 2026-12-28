@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -147,5 +148,171 @@ func TestExperienceBundleExportScrubAndIdempotentImport(t *testing.T) {
 	tampered.Episodes[0].Summary = "forged"
 	if _, err := ImportExperienceBundle(ctx, dstMem, dstDB, tampered); err == nil {
 		t.Fatalf("expected tampered bundle SHA-256 error")
+	}
+}
+
+func openBundleDB(t *testing.T) *store.DB {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestBundlePreservesGainSourcesAndRevocations(t *testing.T) {
+	ctx := t.Context()
+	src, dst := openBundleDB(t), openBundleDB(t)
+	if err := src.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", ConfigJSON: "{}", BaselineSHA256: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := src.ReserveSubmission(ctx, store.Submission{CampaignID: "c", DedupKey: "confirm", Purpose: store.PurposeConfirm, SourceSHA256: "s", SourceExt: ".c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: `{"verdict":"CONFIRMED","champion":"e1"}`}); err != nil {
+		t.Fatal(err)
+	}
+	champ, reason := "e1", "done"
+	if err := src.UpdateCampaignProgress(ctx, "c", &champ, 0, "closed", &reason); err != nil {
+		t.Fatal(err)
+	}
+	review := func(verdict string) {
+		t.Helper()
+		if _, err := src.InsertReview(ctx, store.Review{CampaignID: "c", TargetID: champ, Kind: "claim", Reviewer: store.ReviewerCloseGate, Passed: verdict == "CONFIRMED", Verdict: verdict}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	review("CONFIRMED")
+	for _, id := range []string{"e1", "e2"} {
+		g := store.GainPromotion{CampaignID: "c", EvidenceID: id, Strategy: "fusion", SkipPair: id == "e2",
+			Pair: store.SlowFastPair{BottleneckTag: "memory", ArchTag: "gfx1100", BeforeSlice: "slow", AfterSlice: "fast", Verified: true, MonotoneAllShapes: true, SpeedupPct: 22},
+			Bullets: []store.PlaybookDelta{
+				{Scope: "global", Section: "win", Content: "shared"},
+				{Scope: "c", Section: "win", Content: "shared"},
+				{Scope: "c", Section: "verified-evidence", Content: "ref " + id},
+			},
+		}
+		if res, err := src.PromoteGain(ctx, g); err != nil || !res.Promoted {
+			t.Fatal(res, err)
+		}
+	}
+	global, err := ExportExperienceBundle(ctx, nil, src, BundleOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := ExportExperienceBundle(ctx, nil, src, BundleOptions{Scope: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scoped.PlaybookBullets) != 4 || len(scoped.SlowFastPairs) != 1 || len(scoped.SlowFastPairs[0].Sources) != 2 {
+		t.Fatalf("unexpected export: %+v", scoped)
+	}
+	check := func(db *store.DB, want int) {
+		t.Helper()
+		b, err := db.ListActivePlaybookBullets(ctx, "global", 20)
+		if err != nil || len(b) != min(want, 1) || want > 0 && b[0].HelpfulCount != want {
+			t.Fatalf("want %d active supporters, got %+v, %v", want, b, err)
+		}
+		local, err := db.ListActivePlaybookBullets(ctx, "c", 20)
+		if err != nil || len(local) != want+2*min(want, 1) {
+			t.Fatalf("want %d local references and both wins if supported, got %+v, %v", want, local, err)
+		}
+		pairs, err := db.QuerySlowFastPairs(ctx, "c", "", "", 20)
+		if err != nil || len(pairs) != min(want, 1) {
+			t.Fatalf("unexpected pairs %+v, %v", pairs, err)
+		}
+		var count int
+		if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM experience_provenance WHERE revoked_at='' AND kind IN ('pair','bullet')`).Scan(&count); err != nil || count != 4*want {
+			t.Fatalf("unexpected active provenance %d, %v", count, err)
+		}
+	}
+	for _, db := range []*store.DB{src, dst} {
+		for _, b := range []ExperienceBundle{global, scoped, scoped} {
+			if _, err := ImportExperienceBundle(ctx, nil, db, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(db, 2)
+	}
+	review("NOT_SUPPORTED")
+	check(src, 0)
+	for i, id := range []string{"e1", "e2"} {
+		if err := dst.RevokeGains(ctx, "c", []store.StaleGain{{EvidenceID: id}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ImportExperienceBundle(ctx, nil, dst, scoped); err != nil {
+			t.Fatal(err)
+		}
+		check(dst, 1-i)
+	}
+}
+
+func TestBundleSkipsUnsourcedPositivesAndRollsBackOnError(t *testing.T) {
+	ctx := t.Context()
+	db := openBundleDB(t)
+	mem, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	b := ExperienceBundle{Schema: ExperienceBundleSchema,
+		PlaybookBullets: []bundleBullet{
+			{Section: "win", Scope: "global", Content: "old positive"},
+			{Section: "verified-evidence", Scope: "c", Content: "old evidence"},
+		},
+		SlowFastPairs: []bundlePair{{CampaignID: "c", BottleneckTag: "memory", MonotoneAllShapes: true}},
+	}
+	merge := func() (BundleImportReport, error) {
+		t.Helper()
+		b.SHA256, err = computeBundleHash(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ImportExperienceBundle(ctx, mem, db, b)
+	}
+	if rep, err := merge(); err != nil || rep.SkippedPairs != 1 || rep.SkippedBullets != 2 {
+		t.Fatalf("legacy %+v, %v", rep, err)
+	}
+	if _, err := mem.AppendEpisode(EpisodeInput{ID: "existing", Summary: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	b.PlaybookBullets[0].Sources = []store.GainSource{{CampaignID: "c", EvidenceID: "e1"}}
+	b.Episodes = []bundleEpisode{{ID: "first", Diff: "change"}, {ID: "second", Trace: "trace"}}
+	assertEmpty := func() {
+		t.Helper()
+		if eps, err := mem.ListEpisodes(); err != nil || len(eps) != 1 || eps[0].ID != "existing" {
+			t.Fatalf("partial episodes %+v, %v", eps, err)
+		}
+		for _, table := range []string{"experience_provenance", "playbook_bullets", "slow_fast_pairs"} {
+			var n int
+			if err := db.Raw().QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("partial write %s=%d, %v", table, n, err)
+			}
+		}
+	}
+	b.SlowFastPairs[0].Sources = b.PlaybookBullets[0].Sources
+	b.SlowFastPairs[0].BottleneckTag = ""
+	if _, err := merge(); err == nil {
+		t.Fatal("missing bottleneck accepted")
+	}
+	assertEmpty()
+	b.SlowFastPairs[0].BottleneckTag = "memory"
+	if err := os.Mkdir(mem.blobsDir("second"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merge(); err == nil {
+		t.Fatal("preexisting blob directory overwritten")
+	}
+	assertEmpty()
+	if err := os.Remove(mem.blobsDir("second")); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := merge(); err != nil || rep.ImportedEpisodes != 2 || rep.ImportedPairs != 1 || rep.ImportedBullets != 1 {
+		t.Fatalf("retry %+v %v", rep, err)
 	}
 }

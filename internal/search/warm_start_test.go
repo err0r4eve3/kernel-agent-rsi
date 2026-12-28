@@ -30,6 +30,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 	otherBaseSrc := "def k(x):\n    return x * 3\n"
 	champSrc := "def k(x):\n    return x << 1\n"
 
+	var priorWeights map[int]float64
 	seedCamp := func(id, state, arch, base, champ, closeVerdict string, gain float64) {
 		if err := db.CreateCampaign(ctx, store.Campaign{ID: id, State: "active"}); err != nil {
 			t.Fatal(err)
@@ -39,6 +40,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 				ControlPath:   "/tmp/kernel.py",
 				ArchSpec:      &verify.ArchSpec{Name: arch},
 				Cases:         []int{1, 2},
+				CaseWeights:   priorWeights,
 				ObjectiveMode: "geomean",
 				TimingMode:    "cold",
 			},
@@ -46,14 +48,14 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 		if err := db.CreateCampaignContract(ctx, store.CampaignContract{
 			CampaignID:     id,
 			ConfigJSON:     string(cfgJSON),
-			BaselineSHA256: "base-" + id,
+			BaselineSHA256: hashContent(base),
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: id, SHA256: "base-" + id, Ext: ".py", Role: "baseline", Content: base}); err != nil {
+		if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: id, SHA256: hashContent(base), Ext: ".py", Role: "baseline", Content: base}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: id, SHA256: "champ-" + id, Ext: ".py", Role: "champion", Content: champ}); err != nil {
+		if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: id, SHA256: hashContent(champ), Ext: ".py", Role: "champion", Content: champ}); err != nil {
 			t.Fatal(err)
 		}
 		if closeVerdict != "" {
@@ -73,7 +75,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 			CampaignID:   id,
 			DedupKey:     "confirm:" + id,
 			Purpose:      store.PurposeConfirm,
-			SourceSHA256: "champ-" + id,
+			SourceSHA256: hashContent(champ),
 			SourceExt:    ".py",
 			CasesJSON:    "[]",
 		})
@@ -85,7 +87,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 		}
 		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
 			State:      store.SubmissionDone,
-			ResultJSON: mustJSON(ConfirmOutcome{Verdict: "CONFIRMED", Champion: id + "-conf", SourceSHA: "champ-" + id, GainPct: gain}),
+			ResultJSON: mustJSON(ConfirmOutcome{Verdict: "CONFIRMED", Champion: id + "-conf", SourceSHA: hashContent(champ), GainPct: gain}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -129,6 +131,57 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 	if g := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), diffTiming); g != nil {
 		t.Fatalf("expected mismatched timing mode to reject warm-start, got %+v", g)
 	}
+	priorWeights = map[int]float64{1: 9, 2: 1}
+	seedCamp("weighted", "closed", "xcore1500", baseSrc, champSrc, "CONFIRMED", 80)
+	priorWeights = nil
+	lookup := func(opt OptimizeConfig) string {
+		got := findBestPriorConfirmedChampion(ctx, db, "new-camp", "xcore1500", ".py", patch.CanonicalCodeHash(baseSrc), opt)
+		if got == nil {
+			return ""
+		}
+		return got.campaignID
+	}
+	weighted := curOpt
+	weighted.CaseWeights = map[int]float64{1: 9}
+	if got := lookup(weighted); got != "weighted" {
+		t.Fatalf("unit default weight: %q", got)
+	}
+	weighted.CaseWeights = map[int]float64{1: 1, 2: 9}
+	if got := lookup(weighted); got != "" {
+		t.Fatalf("reversed weights accepted %q", got)
+	}
+	weighted.Cases = []int{2, 1}
+	weighted.CaseWeights = map[int]float64{1: 1, 2: 1, 3: 99}
+	if got := lookup(weighted); got != "valid-match" {
+		t.Fatalf("reordered equivalent objective: %q", got)
+	}
+	weighted.CaseFeatures = [][]float64{{1024}, {512}}
+	if got := lookup(weighted); got != "" {
+		t.Fatalf("different features accepted %q", got)
+	}
+	t.Run("inspected shapes", func(t *testing.T) {
+		dir := filepath.Join(filepath.Dir(db.Path()), "new-camp")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "workloads.json")
+		if err := os.WriteFile(path, []byte(`{"available":true,"cases":[{"case":1,"tensors":[{"shape":[512]}]}]}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := lookup(curOpt); got != "" {
+			t.Fatalf("changed workload accepted %q", got)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	seedCamp("corrupt", "closed", "xcore1500", baseSrc, champSrc, "CONFIRMED", 90)
+	if _, err := db.Raw().Exec("UPDATE campaign_sources SET content='unmeasured' WHERE campaign_id='corrupt' AND role='champion'"); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup(curOpt); got != "valid-match" {
+		t.Fatalf("corrupt mirror selected %q", got)
+	}
 	// Superseded confirm (confirm #1 CONFIRMED 99%, confirm #2 INCORRECT_ORACLE) must be ignored in favor of valid-match.
 	seedCamp("superseded", "active", "xcore1500", baseSrc, champSrc, "CONFIRMED", 99.0)
 	sub2, _, err := db.ReserveSubmission(ctx, store.Submission{
@@ -136,7 +189,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 		CampaignID:   "superseded",
 		DedupKey:     "confirm:superseded:2",
 		Purpose:      store.PurposeConfirm,
-		SourceSHA256: "champ-superseded",
+		SourceSHA256: hashContent(champSrc),
 		SourceExt:    ".py",
 		CasesJSON:    "[]",
 	})
@@ -148,7 +201,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 	}
 	if _, err := db.FinishSubmission(ctx, sub2.ID, store.SubmissionOutcome{
 		State:      store.SubmissionDone,
-		ResultJSON: mustJSON(ConfirmOutcome{Verdict: "INCORRECT_ORACLE", SourceSHA: "champ-superseded"}),
+		ResultJSON: mustJSON(ConfirmOutcome{Verdict: "INCORRECT_ORACLE", SourceSHA: hashContent(champSrc)}),
 	}); err != nil {
 		t.Fatal(err)
 	}

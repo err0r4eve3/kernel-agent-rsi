@@ -143,8 +143,8 @@ func primaryGain(rows []map[string]any, weights map[int]float64, z float64) (gai
 			return 0, 0, fmt.Errorf("case %v has %d timing pairs, want at least 2", row["case"], len(pairs))
 		}
 		st := caseStat{w: 1, pairs: pairs}
-		if id, ok := caseIDOf(row["case"]); ok && weights[id] > 0 {
-			st.w = weights[id]
+		if id, ok := caseIDOf(row["case"]); ok {
+			st.w = CaseWeight(weights, id)
 		}
 		for _, p := range pairs {
 			st.meanC += p[0] / float64(len(pairs))
@@ -185,8 +185,8 @@ func geomeanGain(rows []map[string]any, weights map[int]float64, z float64) (gai
 			return 0, 0, fmt.Errorf("case %v has %d timing pairs, want at least 2", row["case"], len(pairs))
 		}
 		w := 1.0
-		if id, ok := caseIDOf(row["case"]); ok && weights[id] > 0 {
-			w = weights[id]
+		if id, ok := caseIDOf(row["case"]); ok {
+			w = CaseWeight(weights, id)
 		}
 		logs, mean, ss := make([]float64, 0, len(pairs)), 0.0, 0.0
 		for _, p := range pairs {

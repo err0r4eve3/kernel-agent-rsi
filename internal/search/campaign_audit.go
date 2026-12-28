@@ -275,41 +275,21 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 
 	// 8. Reviews closure on closed campaigns (aligned with rawReport's latest confirm).
 	reviews, rverr := db.ListReviews(ctx, campaignID)
-	hasStopRev := false
-	passedClaimTargets := make(map[string]bool)
-	for _, rv := range reviews {
-		if rv.Kind == "stop" {
-			hasStopRev = true
-		}
-		if rv.Kind == "claim" && rv.Passed && rv.TargetID != "" {
-			passedClaimTargets[rv.TargetID] = true
-		}
-	}
-	latestConfirmChamp := ""
-	for _, sub := range subs {
-		if sub.Purpose == store.PurposeConfirm && sub.State == store.SubmissionDone {
-			var conf ConfirmOutcome
-			if json.Unmarshal([]byte(sub.ResultJSON), &conf) == nil {
-				latestConfirmChamp = ""
-				if conf.Verdict == "CONFIRMED" && conf.Champion != "" {
-					latestConfirmChamp = conf.Champion
-				}
-			}
-		}
-	}
-	storedChamp := ""
-	if c.ChampionNodeID != nil {
-		storedChamp = strings.TrimSpace(*c.ChampionNodeID)
-	}
-	hasConfirmedChamp := latestConfirmChamp != ""
-	hasPassedClaimRev := (storedChamp != "" && passedClaimTargets[storedChamp]) ||
-		(storedChamp == "" && latestConfirmChamp != "" && passedClaimTargets[latestConfirmChamp])
-	revOK := c.State != "closed" || (hasStopRev && (!hasConfirmedChamp || hasPassedClaimRev) && (storedChamp == "" || passedClaimTargets[storedChamp]))
 	if rverr != nil {
 		addReadFailure("reviews_closure", rverr)
 	} else {
-		addCheck("reviews_closure", revOK, fmt.Sprintf("reviews=%d stop=%v confirmed_champion=%v passed_claim=%v stored_champion=%q",
-			len(reviews), hasStopRev, hasConfirmedChamp, hasPassedClaimRev, storedChamp))
+		gate, gerr := db.LatestCloseGateClaim(ctx, campaignID, "")
+		conf, cerr := latestCompletedConfirm(subs)
+		switch {
+		case gerr != nil:
+			addReadFailure("reviews_closure", gerr)
+		case cerr != nil:
+			addReadFailure("reviews_closure", cerr)
+		default:
+			hasStop := slices.ContainsFunc(reviews, func(r store.Review) bool { return r.Kind == "stop" && r.TargetID == campaignID })
+			ok, detail := consistentClosure(c, conf, gate)
+			addCheck("reviews_closure", c.State != "closed" || (hasStop && ok), fmt.Sprintf("stop=%v %s", hasStop, detail))
+		}
 	}
 
 	// 9. DataRSI trajectory 1:1 closure & multi-step TurnIndex monotonicity on closed campaigns.
@@ -408,4 +388,29 @@ func shortSHA(s string) string {
 
 func (s *CampaignService) openDBReadOnly() (*store.DB, error) {
 	return store.OpenReadOnly(store.CampaignsDBPath(s.Root))
+}
+
+// A rejected re-test with no stored champion is a valid close. A missing
+// decision or a stale champion is not, even if a manual review agreed.
+func consistentClosure(c store.Campaign, conf *ConfirmOutcome, gate *store.Review) (bool, string) {
+	stored := ""
+	if c.ChampionNodeID != nil {
+		stored = *c.ChampionNodeID
+	}
+	target := ""
+	if conf != nil && conf.Verdict == "CONFIRMED" {
+		target = conf.Champion
+		if target == "" {
+			return false, "confirmed re-test has no target"
+		}
+	}
+	if target == "" {
+		return stored == "" && gate == nil, fmt.Sprintf("no confirmed re-test, stored=%q claim=%v", stored, gate != nil)
+	}
+	if gate == nil || gate.TargetID != target {
+		return false, fmt.Sprintf("missing matching closing decision for %q", target)
+	}
+	accepted := gate.Confirms(target)
+	rejected := !gate.Passed && (gate.Verdict == "NOT_SUPPORTED" || gate.Verdict == "INVALID_INPUT")
+	return (accepted && stored == target) || (rejected && stored == ""), fmt.Sprintf("target=%q verdict=%q passed=%v stored=%q", target, gate.Verdict, gate.Passed, stored)
 }

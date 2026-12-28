@@ -57,15 +57,19 @@ func (r ledgerSubmissionResult) needsMoreThan(parent ledgerSubmissionResult) boo
 }
 
 type ledgerConfirmResult struct {
-	Verdict    string  `json:"verdict"`
-	Champion   string  `json:"champion"`
-	PrunedFrom string  `json:"pruned_from"`
-	GainPct    float64 `json:"gain_vs_baseline_pct"`
+	SourceSHA  string         `json:"source_sha256"`
+	Evidence   sourceEvidence `json:"evidence"`
+	Verdict    string         `json:"verdict"`
+	Champion   string         `json:"champion"`
+	PrunedFrom string         `json:"pruned_from"`
+	GainPct    float64        `json:"gain_vs_baseline_pct"`
 	Retested   []struct {
-		ID         string  `json:"id"`
-		PrunedFrom string  `json:"pruned_from"`
-		Confirmed  bool    `json:"confirmed"`
-		GainPct    float64 `json:"gain_vs_baseline_pct"`
+		SourceSHA  string         `json:"source_sha256"`
+		Evidence   sourceEvidence `json:"evidence"`
+		ID         string         `json:"id"`
+		PrunedFrom string         `json:"pruned_from"`
+		Confirmed  bool           `json:"confirmed"`
+		GainPct    float64        `json:"gain_vs_baseline_pct"`
 	} `json:"retested"`
 }
 
@@ -125,101 +129,73 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 	}
 
 	subByID := make(map[string]store.Submission, len(subs))
-	campaignConfirmed := false
-	confirmedGain := map[string]float64{}
-	refutedIDs := map[string]bool{}
 	defaultExt := ""
-
-	for _, s := range subs {
-		subByID[s.ID] = s
-		if defaultExt == "" && s.SourceExt != "" {
-			defaultExt = s.SourceExt
-		}
-		if s.Purpose != store.PurposeConfirm || s.State != store.SubmissionDone {
-			continue
-		}
-		var conf ledgerConfirmResult
-		if json.Unmarshal([]byte(s.ResultJSON), &conf) != nil {
-			continue
-		}
-		v := strings.ToUpper(strings.TrimSpace(conf.Verdict))
-		if v == "CONFIRMED" && conf.Champion != "" {
-			rejected, rerr := db.RejectedClaim(ctx, opts.CampaignID, conf.Champion)
-			if rerr != nil {
-				return IngestReport{}, rerr
-			}
-			if rejected != nil || !gateOK {
-				v = "NOT_CONFIRMED"
-			}
-		}
-		switch v {
-		case "CONFIRMED":
-			campaignConfirmed = true
-			confirmedGain = map[string]float64{}
-			refutedIDs = map[string]bool{}
-			if conf.Champion != "" {
-				confirmedGain[conf.Champion] = conf.GainPct
-			}
-			if conf.PrunedFrom != "" {
-				confirmedGain[conf.PrunedFrom] = conf.GainPct
-			}
-			for _, rt := range conf.Retested {
-				id := firstNonEmpty(rt.ID, rt.PrunedFrom)
-				if id == "" {
-					continue
-				}
-				if rt.Confirmed {
-					confirmedGain[id] = rt.GainPct
-				} else {
-					refutedIDs[id] = true
-				}
-			}
-		case "NOT_CONFIRMED":
-			campaignConfirmed = false
-			confirmedGain = map[string]float64{}
-		}
-	}
-
+	var latest ledgerConfirmResult
 	results := make(map[string]ledgerSubmissionResult, len(subs))
 	for _, s := range subs {
+		subByID[s.ID] = s
+		if defaultExt == "" {
+			defaultExt = s.SourceExt
+		}
+		if s.Purpose == store.PurposeConfirm {
+			if s.State == store.SubmissionDone {
+				var conf ledgerConfirmResult
+				if json.Unmarshal([]byte(s.ResultJSON), &conf) != nil {
+					conf = ledgerConfirmResult{}
+				}
+				latest = conf
+			}
+			continue
+		}
 		var res ledgerSubmissionResult
 		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
 		results[s.ID] = res
 	}
-	steps := confirmedSteps(subByID, results, confirmedGain, refutedIDs)
-
-	readSource := func(sha, ext string) string {
-		if strings.TrimSpace(sha) == "" {
-			return ""
-		}
-		if strings.TrimSpace(campaignDir) != "" {
-			if ext == "" {
-				ext = defaultExt
-			}
-			if ext != "" {
-				if b, rerr := os.ReadFile(filepath.Join(campaignDir, "sources", sha+ext)); rerr == nil {
-					return string(b)
-				}
-			}
-			matches, _ := filepath.Glob(filepath.Join(campaignDir, "sources", sha+"*"))
-			if len(matches) > 0 {
-				if b, rerr := os.ReadFile(matches[0]); rerr == nil {
-					return string(b)
-				}
-			}
-		}
-		if mirrored, ok, merr := db.GetCampaignSource(ctx, opts.CampaignID, sha); merr == nil && ok {
-			return mirrored.Content
-		}
-		return ""
-	}
-
-	baselineSHA := ""
-	if contractErr == nil {
-		baselineSHA = contract.BaselineSHA256
-	}
-	rootEpID := opts.CampaignID + ":root"
+	readSource := ledgerSourceReader(ctx, db, opts.CampaignID, campaignDir, defaultExt)
+	baselineSHA := contract.BaselineSHA256
 	baselineSrc := readSource(baselineSHA, defaultExt)
+	rootEpID := opts.CampaignID + ":root"
+
+	// A pruned winner has no submission of its own. Never substitute the
+	// original bytes for that winner, or a pruned sibling for an original winner.
+	effectiveSHA := func(id string) string {
+		sub := subByID[id]
+		if id != "" && id == latest.PrunedFrom {
+			return sub.PrunedSourceSHA256
+		}
+		return sub.SourceSHA256
+	}
+	winner := firstNonEmpty(latest.PrunedFrom, latest.Champion)
+	winnerSHA := effectiveSHA(winner)
+	campaignConfirmed := false
+	if gateOK && latest.Verdict == "CONFIRMED" && latest.Champion != "" {
+		camp, cerr := db.GetCampaign(ctx, opts.CampaignID)
+		if cerr != nil {
+			return IngestReport{}, cerr
+		}
+		campaignConfirmed = camp.ChampionNodeID != nil && *camp.ChampionNodeID == latest.Champion
+	}
+	confirmedGain := map[string]float64{}
+	refutedIDs := map[string]bool{}
+	sourceOK := baselineSrc != "" && latest.Evidence.matches(baselineSHA, winnerSHA, latest.SourceSHA) && readSource(winnerSHA, defaultExt) != ""
+	if campaignConfirmed {
+		for _, rt := range latest.Retested {
+			if rt.ID == latest.Champion {
+				sourceOK = sourceOK && rt.Confirmed && rt.Evidence.matches(baselineSHA, winnerSHA, rt.SourceSHA)
+				continue
+			}
+			if rt.PrunedFrom != "" || rt.ID == "" || rt.ID == winner {
+				continue
+			}
+			if rt.Confirmed && rt.Evidence.matches(baselineSHA, subByID[rt.ID].SourceSHA256, rt.SourceSHA) {
+				confirmedGain[rt.ID] = rt.GainPct
+			} else {
+				refutedIDs[rt.ID] = true
+			}
+		}
+		confirmedGain[winner] = latest.GainPct
+	}
+	steps := confirmedSteps(subByID, results, confirmedGain, refutedIDs)
 
 	trajs := make([]Trajectory, 0, len(subs)+1)
 	hasCandidateRows := false
@@ -307,14 +283,8 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			}
 		}
 
-		effSourceSHA := s.SourceSHA256
-		if s.PrunedSourceSHA256 != "" && confirmedGain[s.ID] > 0 {
-			effSourceSHA = s.PrunedSourceSHA256
-		}
+		effSourceSHA := effectiveSHA(s.ID)
 		afterSrc := readSource(effSourceSHA, s.SourceExt)
-		if afterSrc == "" && effSourceSHA != s.SourceSHA256 {
-			afterSrc = readSource(s.SourceSHA256, s.SourceExt)
-		}
 		parentSHA := s.ParentSHA256
 		if parentSHA == "" && (s.ParentID == "" || s.ParentID == "root") {
 			parentSHA = baselineSHA
@@ -326,10 +296,19 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		if confirmed { // the share is relative to the step before, which can lie above a rejected parent
 			parentSHA = baselineSHA
 			if step.parentID != "" {
-				parentSHA = subByID[step.parentID].SourceSHA256
+				parentSHA = effectiveSHA(step.parentID)
 			}
 		}
 		beforeSrc := readSource(parentSHA, s.SourceExt)
+		if isPositive && !maskSample {
+			expectedParent := baselineSHA
+			if s.ParentID != "" && s.ParentID != "root" {
+				expectedParent = subByID[s.ParentID].SourceSHA256
+			}
+			if !sourceOK || beforeSrc == "" || afterSrc == "" || (s.ParentSHA256 != "" && s.ParentSHA256 != expectedParent) {
+				maskSample, maskReason = true, "source_identity_mismatch"
+			}
+		}
 		diff := ""
 		if beforeSrc != "" || afterSrc != "" {
 			diff = memory.UnifiedDiff("parent", "candidate", beforeSrc, afterSrc)
@@ -369,7 +348,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			}
 		}
 
-		summary := fmt.Sprintf("submission=%s purpose=%s family=%s verdict=%s gain=%.2f%% hypothesis=%s",
+		summary := fmt.Sprintf("submission=%s purpose=%s family=%s verdict=%s step_gain=%.2f%% hypothesis=%s",
 			s.ID, s.Purpose, s.Family, verdict, speedup, s.Hypothesis)
 		createdAt := firstNonEmpty(s.FinishedAt, s.CreatedAt)
 
@@ -398,7 +377,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			Summary:         summary,
 			CreatedAt:       createdAt,
 			Evidence: TrajectoryEvidence{
-				Confirmed:    confirmed && step.gainPct > 0,
+				Confirmed:    confirmed && !maskSample && step.gainPct > 0,
 				Monotone:     res.monotone(),
 				AnomalyAudit: res.AnomalyAudit,
 				LibEffPct:    res.LibEffPct,

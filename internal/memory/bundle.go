@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,28 +44,30 @@ type bundleEpisode struct {
 }
 
 type bundleBullet struct {
-	ID           string `json:"id"`
-	Scope        string `json:"scope"`
-	Section      string `json:"section"`
-	Content      string `json:"content"`
-	HelpfulCount int    `json:"helpful_count"`
-	HarmfulCount int    `json:"harmful_count"`
+	Sources      []store.GainSource `json:"sources,omitempty"`
+	ID           string             `json:"id"`
+	Scope        string             `json:"scope"`
+	Section      string             `json:"section"`
+	Content      string             `json:"content"`
+	HelpfulCount int                `json:"helpful_count"`
+	HarmfulCount int                `json:"harmful_count"`
 }
 
 type bundlePair struct {
-	CampaignID        string  `json:"campaign_id"`
-	BottleneckTag     string  `json:"bottleneck_tag"`
-	Family            string  `json:"family,omitempty"`
-	ArchTag           string  `json:"arch_tag"`
-	BeforeSlice       string  `json:"before_slice"`
-	AfterSlice        string  `json:"after_slice"`
-	DiffHunk          string  `json:"diff_hunk,omitempty"`
-	SOLDelta          float64 `json:"sol_delta"`
-	SpeedupPct        float64 `json:"speedup_pct"`
-	WaveWidth         int     `json:"wave_width,omitempty"`
-	LibEffPct         float64 `json:"lib_eff_pct,omitempty"`
-	RooflineRho       float64 `json:"roofline_rho,omitempty"`
-	MonotoneAllShapes bool    `json:"monotone_all_shapes"`
+	Sources           []store.GainSource `json:"sources,omitempty"`
+	CampaignID        string             `json:"campaign_id"`
+	BottleneckTag     string             `json:"bottleneck_tag"`
+	Family            string             `json:"family,omitempty"`
+	ArchTag           string             `json:"arch_tag"`
+	BeforeSlice       string             `json:"before_slice"`
+	AfterSlice        string             `json:"after_slice"`
+	DiffHunk          string             `json:"diff_hunk,omitempty"`
+	SOLDelta          float64            `json:"sol_delta"`
+	SpeedupPct        float64            `json:"speedup_pct"`
+	WaveWidth         int                `json:"wave_width,omitempty"`
+	LibEffPct         float64            `json:"lib_eff_pct,omitempty"`
+	RooflineRho       float64            `json:"roofline_rho,omitempty"`
+	MonotoneAllShapes bool               `json:"monotone_all_shapes"`
 }
 
 type bundleExperience struct {
@@ -96,6 +99,7 @@ type ExperienceBundle struct {
 type BundleImportReport struct {
 	ImportedEpisodes    int `json:"imported_episodes"`
 	SkippedEpisodes     int `json:"skipped_episodes"`
+	SkippedBullets      int `json:"skipped_bullets"`
 	ImportedBullets     int `json:"imported_bullets"`
 	ImportedPairs       int `json:"imported_pairs"`
 	SkippedPairs        int `json:"skipped_pairs"`
@@ -229,6 +233,28 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 	}
 
 	if db != nil {
+		sourcesFor := func(kind, id string) ([]store.GainSource, error) {
+			refs, err := db.GainSources(ctx, kind, id)
+			if err != nil {
+				return nil, err
+			}
+			portable := refs[:0]
+			for _, ref := range refs {
+				cid, err := scrub(ref.CampaignID)
+				if err != nil {
+					return nil, err
+				}
+				eid, err := scrub(ref.EvidenceID)
+				if err != nil {
+					return nil, err
+				}
+				// A redaction must not turn distinct measurements into one identity.
+				if ref.CampaignID == cid && ref.EvidenceID == eid {
+					portable = append(portable, ref)
+				}
+			}
+			return portable, nil
+		}
 		scopes := []string{"global"}
 		if sc := strings.TrimSpace(opts.Scope); sc != "" && sc != "global" {
 			scopes = append(scopes, sc)
@@ -248,7 +274,18 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 				if err != nil {
 					return out, err
 				}
+				var refs []store.GainSource
+				if store.IsPositivePlaybookSection(b.Section) {
+					refs, err = sourcesFor("bullet", b.ID)
+					if err != nil {
+						return out, err
+					}
+					if len(refs) == 0 {
+						continue
+					}
+				}
 				out.PlaybookBullets = append(out.PlaybookBullets, bundleBullet{
+					Sources:      refs,
 					ID:           b.ID,
 					Scope:        b.Scope,
 					Section:      b.Section,
@@ -283,7 +320,15 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			if err != nil {
 				return out, err
 			}
+			refs, err := sourcesFor("pair", strconv.FormatInt(p.ID, 10))
+			if err != nil {
+				return out, err
+			}
+			if len(refs) == 0 || cid != p.CampaignID {
+				continue
+			}
 			out.SlowFastPairs = append(out.SlowFastPairs, bundlePair{
+				Sources:           refs,
 				CampaignID:        cid,
 				BottleneckTag:     p.BottleneckTag,
 				Family:            p.Family,
@@ -357,163 +402,135 @@ func ImportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, b Exp
 		return rep, errors.New("experience bundle sha256 mismatch")
 	}
 
-	if mem != nil && len(b.Episodes) > 0 {
-		existing, err := mem.ListEpisodes()
+	var batch bundleEpisodeBatch
+	mergeEpisodes := func() error {
+		if mem == nil || len(b.Episodes) == 0 {
+			return nil
+		}
+		return batch.append(ctx, mem, b.Episodes, &rep)
+	}
+	if db == nil {
+		err = mergeEpisodes()
+	} else {
+		err = db.WithBundleTx(ctx, func(tx *store.BundleTx) error {
+			if err := mergeBundleLessons(ctx, tx, b, &rep); err != nil {
+				return err
+			}
+			return mergeEpisodes()
+		})
+	}
+	if batch.unlock != nil {
+		defer batch.unlock()
 		if err != nil {
-			return rep, err
-		}
-		seenID := make(map[string]bool, len(existing))
-		seenSafe := make(map[string]bool, len(existing))
-		for _, e := range existing {
-			seenID[e.ID] = true
-			seenSafe[safeID(e.ID)] = true
-		}
-		for _, ep := range b.Episodes {
-			if ep.ID == "" || seenID[ep.ID] || seenSafe[safeID(ep.ID)] {
-				rep.SkippedEpisodes++
-				continue
-			}
-			if _, err := mem.AppendEpisode(EpisodeInput{
-				ID:            ep.ID,
-				Timestamp:     ep.Timestamp,
-				Kind:          ep.Kind,
-				Parent:        ep.Parent,
-				Cases:         ep.Cases,
-				Family:        ep.Family,
-				Verdict:       ep.Verdict,
-				OracleVersion: ep.OracleVersion,
-				Summary:       ep.Summary,
-				Content:       ep.Content,
-				Diff:          ep.Diff,
-				Trace:         ep.Trace,
-				Metadata:      ep.Metadata,
-			}); err != nil {
-				return rep, err
-			}
-			seenID[ep.ID] = true
-			seenSafe[safeID(ep.ID)] = true
-			rep.ImportedEpisodes++
+			err = errors.Join(err, batch.rollback(mem))
 		}
 	}
+	if err != nil {
+		return BundleImportReport{}, err
+	}
+	return rep, nil
+}
 
-	if db != nil {
-		if len(b.PlaybookBullets) > 0 {
-			deltas := make([]store.PlaybookDelta, 0, len(b.PlaybookBullets))
-			for _, pb := range b.PlaybookBullets {
-				if strings.TrimSpace(pb.Content) == "" {
+func mergeBundleLessons(ctx context.Context, tx *store.BundleTx, b ExperienceBundle, rep *BundleImportReport) error {
+	for _, pb := range b.PlaybookBullets {
+		if strings.TrimSpace(pb.Content) == "" {
+			rep.SkippedBullets++
+			continue
+		}
+		scope := strings.TrimSpace(pb.Scope)
+		if scope == "" {
+			scope = "global"
+		}
+		sec := strings.TrimSpace(pb.Section)
+		if sec == "" {
+			sec = "imported"
+		}
+		delta := store.PlaybookDelta{ID: pb.ID, Scope: scope, Section: sec, Content: pb.Content}
+		added := false
+		if store.IsPositivePlaybookSection(sec) {
+			// v1 exports without sources cannot vouch for a positive lesson.
+			for _, src := range pb.Sources {
+				if !src.Portable() {
 					continue
 				}
-				scope := strings.TrimSpace(pb.Scope)
-				if scope == "" {
-					scope = "global"
-				}
-				sec := strings.TrimSpace(pb.Section)
-				if sec == "" {
-					sec = "imported"
-				}
-				delta := store.PlaybookDelta{Action: "add", ID: pb.ID, Scope: scope, Section: sec, Content: pb.Content}
-				if !strings.EqualFold(sec, "win") {
-					deltas = append(deltas, delta)
-					continue
-				}
-				campaign := scope
-				if campaign == "global" {
-					campaign = "imported-bundle"
-				}
-				sum := sha256.Sum256([]byte(scope + "\x00" + pb.Content))
-				res, err := db.PromoteGain(ctx, store.GainPromotion{
-					CampaignID: campaign,
-					EvidenceID: "bundle:" + hex.EncodeToString(sum[:8]),
-					WinsOnly:   true,
-					Bullets:    []store.PlaybookDelta{delta},
+				res, err := tx.PromoteGain(ctx, store.GainPromotion{
+					CampaignID: src.CampaignID, EvidenceID: src.EvidenceID, WinsOnly: true,
+					Bullets: []store.PlaybookDelta{delta},
 				})
 				if err != nil {
-					return rep, err
+					return err
 				}
-				rep.ImportedBullets += res.Bullets
+				added = added || res.Bullets > 0
 			}
-			if len(deltas) > 0 {
-				if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
-					return rep, err
-				}
-				rep.ImportedBullets += len(deltas)
-			}
-		}
-
-		if len(b.SlowFastPairs) > 0 {
-			curPairs, err := db.QuerySlowFastPairs(ctx, "", "", "", 1000)
+		} else {
+			var err error
+			added, err = tx.AddLesson(ctx, delta)
 			if err != nil {
-				return rep, err
-			}
-			pairKey := func(arch, bneck, before, after string) string {
-				return arch + "\x00" + bneck + "\x00" + before + "\x00" + after
-			}
-			seenPairs := make(map[string]bool, len(curPairs))
-			for _, cp := range curPairs {
-				seenPairs[pairKey(cp.ArchTag, cp.BottleneckTag, cp.BeforeSlice, cp.AfterSlice)] = true
-			}
-			for _, sp := range b.SlowFastPairs {
-				k := pairKey(sp.ArchTag, sp.BottleneckTag, sp.BeforeSlice, sp.AfterSlice)
-				if seenPairs[k] {
-					rep.SkippedPairs++
-					continue
-				}
-				cid := sp.CampaignID
-				if cid == "" {
-					cid = "imported-bundle"
-				}
-				sum := sha256.Sum256([]byte(k + "\x00" + sp.DiffHunk))
-				res, err := db.PromoteGain(ctx, store.GainPromotion{
-					CampaignID: cid,
-					EvidenceID: "bundle:" + hex.EncodeToString(sum[:8]),
-					PairOnly:   true,
-					Pair: store.SlowFastPair{
-						BottleneckTag:     sp.BottleneckTag,
-						Family:            sp.Family,
-						ArchTag:           sp.ArchTag,
-						BeforeSlice:       sp.BeforeSlice,
-						AfterSlice:        sp.AfterSlice,
-						DiffHunk:          sp.DiffHunk,
-						SOLDelta:          sp.SOLDelta,
-						SpeedupPct:        sp.SpeedupPct,
-						Verified:          true,
-						WaveWidth:         sp.WaveWidth,
-						LibEffPct:         sp.LibEffPct,
-						RooflineRho:       sp.RooflineRho,
-						MonotoneAllShapes: sp.MonotoneAllShapes,
-					},
-				})
-				if err != nil {
-					return rep, err
-				}
-				if !res.PairAdded {
-					rep.SkippedPairs++
-					continue
-				}
-				seenPairs[k] = true
-				rep.ImportedPairs++
+				return err
 			}
 		}
-
-		for _, ex := range b.Experiences {
-			if strings.TrimSpace(ex.ID) == "" || strings.TrimSpace(ex.Title) == "" {
+		if added {
+			rep.ImportedBullets++
+		} else {
+			rep.SkippedBullets++
+		}
+	}
+	for _, sp := range b.SlowFastPairs {
+		added := false
+		for _, src := range sp.Sources {
+			if !src.Portable() || src.CampaignID != sp.CampaignID {
 				continue
 			}
-			if err := db.PutExperience(ctx, store.ExperienceEntry{
-				ID:            ex.ID,
-				Title:         ex.Title,
-				Summary:       ex.Summary,
-				Why:           ex.Why,
-				EditsJSON:     ex.EditsJSON,
-				TrajectoryIDs: ex.TrajectoryIDs,
-				Tags:          ex.Tags,
-				CreatedAt:     ex.CreatedAt,
-			}); err != nil {
-				return rep, err
+			res, err := tx.PromoteGain(ctx, store.GainPromotion{
+				CampaignID: src.CampaignID, EvidenceID: src.EvidenceID, PairOnly: true,
+				Pair: store.SlowFastPair{
+					BottleneckTag:     sp.BottleneckTag,
+					Family:            sp.Family,
+					ArchTag:           sp.ArchTag,
+					BeforeSlice:       sp.BeforeSlice,
+					AfterSlice:        sp.AfterSlice,
+					DiffHunk:          sp.DiffHunk,
+					SOLDelta:          sp.SOLDelta,
+					SpeedupPct:        sp.SpeedupPct,
+					Verified:          true,
+					WaveWidth:         sp.WaveWidth,
+					LibEffPct:         sp.LibEffPct,
+					RooflineRho:       sp.RooflineRho,
+					MonotoneAllShapes: sp.MonotoneAllShapes,
+				},
+			})
+
+			if err != nil {
+				return err
 			}
+			added = added || res.PairAdded
+		}
+		if added {
+			rep.ImportedPairs++
+		} else {
+			rep.SkippedPairs++
+		}
+	}
+	for _, ex := range b.Experiences {
+		if strings.TrimSpace(ex.ID) == "" || strings.TrimSpace(ex.Title) == "" {
+			continue
+		}
+		added, err := tx.AddExperience(ctx, store.ExperienceEntry{
+			ID:            ex.ID,
+			Title:         ex.Title,
+			Summary:       ex.Summary,
+			Why:           ex.Why,
+			EditsJSON:     ex.EditsJSON,
+			TrajectoryIDs: ex.TrajectoryIDs,
+			Tags:          ex.Tags,
+			CreatedAt:     ex.CreatedAt,
+		})
+		if err != nil {
+			return err
+		}
+		if added {
 			rep.ImportedExperiences++
 		}
 	}
-
-	return rep, nil
+	return nil
 }

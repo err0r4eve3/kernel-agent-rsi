@@ -51,6 +51,7 @@ func TestReviewedCampaignPromotesAbove10xAnomalyWhileUnreviewedBlocks(t *testing
 	if res, err := db.PromoteGain(ctx, gain); err != nil || res.Promoted {
 		t.Fatalf("active campaign promoted >10x gain: %+v err=%v", res, err)
 	}
+	recordConfirmedRetest(t, db, "c", "c-s1")
 	champion, reason := "c-s1", "done"
 	if err := db.UpdateCampaignProgress(ctx, "c", &champion, 0, "closed", &reason); err != nil {
 		t.Fatal(err)
@@ -216,6 +217,7 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 			assertNoCampaignPositives(t, ctx, db, cid)
 
 			// Step 2: Closed without review must still fail and leave 0 rows.
+			recordConfirmedRetest(t, db, cid, champIDs[i])
 			champ, reason := champIDs[i], "done"
 			if err := db.UpdateCampaignProgress(ctx, cid, &champ, 0, "closed", &reason); err != nil {
 				t.Fatal(err)

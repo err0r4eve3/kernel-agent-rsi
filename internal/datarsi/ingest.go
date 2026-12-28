@@ -761,10 +761,10 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		return IngestReport{}, err
 	}
 	eps = memory.EffectiveEpisodes(eps)
-	epIDSet := make(map[string]bool, len(eps))
+	epHashes := make(map[string]map[string]string, len(eps))
 	for _, ep := range eps {
 		if ep.Kind != "profile" && ep.ID != "" {
-			epIDSet[ep.ID] = true
+			epHashes[ep.ID] = ep.BlobHashes
 		}
 	}
 	trajs := make([]Trajectory, 0, len(eps))
@@ -778,6 +778,8 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			continue
 		}
 		var before, after, diff string
+		beforeHash := ep.BlobHashes[memory.BlobControlSrc]
+		afterHash := ep.BlobHashes[memory.BlobCandidateSrc]
 		var speedupPct, solScore, solDelta float64
 		if b, rerr := os.ReadFile(filepath.Join(bdir, memory.BlobControlSrc)); rerr == nil {
 			before = string(b)
@@ -810,6 +812,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
 			before, diff = "", ""
 			if pid := ep.Metadata[memory.ParentEpisodeKey]; pid != "" {
+				beforeHash = epHashes[pid][memory.BlobCandidateSrc]
 				if b, rerr := os.ReadFile(filepath.Join(blobsRoot, memory.SafeID(pid), memory.BlobCandidateSrc)); rerr == nil {
 					before = string(b)
 					diff = memory.UnifiedDiff("parent", "candidate", before, after)
@@ -823,7 +826,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		parentID := strings.TrimSpace(ep.Metadata[memory.ParentEpisodeKey])
 		if parentID == "" {
 			candParent := strings.TrimSpace(ep.Parent)
-			if candParent == "root" || epIDSet[candParent] {
+			if _, known := epHashes[candParent]; candParent == "root" || known {
 				parentID = candParent
 			}
 		}
@@ -834,6 +837,9 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			sub := firstNonEmpty(ep.Metadata[memory.MetaSubmissionID], ep.ID)
 			if submissionIDRe.MatchString(sub) {
 				maskReason = "unconfirmed_submission:" + sub
+			} else if !validEpisodeSources(beforeHash, afterHash, before, after) {
+				maskReason = "source_identity_mismatch"
+				before, after, diff = "", "", ""
 			} else if ep.Family == memory.FamilySweep {
 				maskReason = "unconfirmed_sweep_trial"
 			}

@@ -607,7 +607,7 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	if err := l.VerifySealed(ctx, s); err != nil {
 		return refuse(store.SubmissionVoid, err.Error(), 0)
 	}
-	limit, bounded, err := l.timeLeft(ctx, c, s)
+	limit, bounded, err := l.TimeLeft(ctx, c, s.Purpose)
 	if err != nil {
 		return Evaluation{}, err
 	}
@@ -683,22 +683,22 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	return out, nil
 }
 
-// timeLeft is how long this submission may run. Confirmation runs have no limit.
-func (l *Ledger) timeLeft(ctx context.Context, c store.CampaignContract, s store.Submission) (time.Duration, bool, error) {
-	if s.Purpose == store.PurposeConfirm || c.MaxGPUMillis == nil && c.MaxWallMillis == nil {
+// TimeLeft is how long a submission of this purpose may run. Confirmation runs have no limit.
+func (l *Ledger) TimeLeft(ctx context.Context, c store.CampaignContract, purpose string) (left time.Duration, bounded bool, err error) {
+	if purpose == store.PurposeConfirm || c.MaxGPUMillis == nil && c.MaxWallMillis == nil {
 		return 0, false, nil
 	}
 	u, err := l.DB.GetCampaignUsage(ctx, l.ID)
 	if err != nil {
 		return 0, false, err
 	}
-	left := int64(1) << 53
+	ms := int64(1) << 53
 	if c.MaxGPUMillis != nil {
-		left = min(left, *c.MaxGPUMillis-u.GPUMillis)
+		ms = min(ms, *c.MaxGPUMillis-u.GPUMillis)
 	}
 	if c.MaxWallMillis != nil {
-		left = min(left, *c.MaxWallMillis-u.WallMillis)
+		ms = min(ms, *c.MaxWallMillis-u.WallMillis)
 	}
 	// The cap keeps the conversion to nanoseconds from overflowing.
-	return time.Duration(min(left, int64(365*24*time.Hour/time.Millisecond))) * time.Millisecond, true, nil
+	return time.Duration(min(ms, int64(365*24*time.Hour/time.Millisecond))) * time.Millisecond, true, nil
 }

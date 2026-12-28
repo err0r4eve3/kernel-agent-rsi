@@ -656,6 +656,9 @@ func (s *CampaignService) checkStuckBreaker(
 	} else {
 		pivotMsg += " with a structurally distinct hypothesis."
 	}
+	if b, berr := o.scoreReserve(ctx); berr == nil && b.tooLate() {
+		pivotMsg = fmt.Sprintf("[StuckBreaker] Intercepted %s without charging quota (reusing %s). %s", sig, matched.ID, o.tooLateStep(b))
+	}
 	rep.NextStep = pivotMsg
 	rep.hints = tools.ClampHints(append([]string{pivotMsg}, rep.hints...))
 	return &rep, true
@@ -689,6 +692,20 @@ func (s *CampaignService) selectEscapePivot(ctx context.Context, o *openCampaign
 	return parentID, family
 }
 
+// microCardQuery words the card search after a losing submission. A slower kernel carries no diagnostic text, so
+// its spills must be named here: a card without a matching word scores 0, and DominantBound only reranks matches.
+// A kernel with wrong results keeps its own words, because repairing it comes before tuning it.
+func microCardQuery(sub store.Submission, verdict, stage, diag string, errs []string) string {
+	query := strings.TrimSpace(sub.Family + " " + stage + " " + diag + " " + strings.Join(errs, " "))
+	if query == "" {
+		query = verdict
+	}
+	if _, _, spills := extractSubmissionSpillFacts(sub); spills && submissionPassedCorrectness(sub) {
+		query += " register spill n_spills"
+	}
+	return query
+}
+
 func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *openCampaign, sub store.Submission, out *SubmissionReply) {
 	if s == nil || o == nil || out == nil || !sub.Terminal() || sub.State != store.SubmissionDone {
 		return
@@ -710,10 +727,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 		maxBytes = 320
 	}
 	arch := campaignArchName(o.spec.Optimize)
-	query := strings.TrimSpace(sub.Family + " " + stage + " " + diag + " " + strings.Join(quickErrs.Errors, " "))
-	if query == "" {
-		query = verdict
-	}
+	query := microCardQuery(sub, verdict, stage, diag, quickErrs.Errors)
 	st, serr := loadSessionAttribution(o.Dir)
 	if serr != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", serr)

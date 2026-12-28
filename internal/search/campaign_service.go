@@ -1339,6 +1339,7 @@ type SubmissionReply struct {
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
 	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
 	NextState        *SubmissionNextState `json:"next_state,omitempty"`
+	ParentDelta      string               `json:"parent_delta,omitempty"` // registers, spills and speed next to the parent's
 	RelatedEpisodes  []RelatedEpisode     `json:"related_episodes,omitempty"`
 	Budget           CampaignBudget       `json:"budget"`
 	NextStep         string               `json:"next_step"`
@@ -1473,6 +1474,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
 		}
 		out.NextState = o.computeInlineNextState(ctx, s)
+		out.ParentDelta = parentDelta(s, allSubs)
 		nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
 		doneSpillCheck = hasSpill
 		if hasSpill {
@@ -1583,6 +1585,11 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			}
 			pinned = append(pinned, doneSpillHint)
 			out.hints = tools.ClampHints(append(pinned, rest...))
+		}
+		if !budget.Exhausted && o.DB != nil {
+			if b, rerr := o.scoreReserve(ctx); rerr == nil && b.tooLate() {
+				o.markTooLate(&out, b)
+			}
 		}
 	}
 	return out, err
@@ -2216,6 +2223,24 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
+	var reserve scoreReserve
+	if a.Purpose == campaign.PurposeScore || a.Purpose == campaign.PurposeQuick && a.AutoPromote {
+		if reserve, err = o.scoreReserve(ctx); err != nil {
+			return nil, err
+		}
+	}
+	skippedQuick := a.Purpose == campaign.PurposeQuick && a.AutoPromote && reserve.skipQuick()
+	if skippedQuick {
+		// The score checks correctness itself, and a quick result alone can never win.
+		a.Purpose, a.Cases, a.AutoPromote = campaign.PurposeScore, nil, false
+		if a.WaitSeconds == nil {
+			maxSec := int(s.wait(nil) / time.Second)
+			a.WaitSeconds = &maxSec
+		}
+	}
+	if a.Purpose == campaign.PurposeScore && reserve.tooLate() && !o.hasScoreFor(ctx, candSHA) {
+		return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
+	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: submitPath, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
 		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: appendRefs(nil, a.EvidenceRefs...),
@@ -2296,6 +2321,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	s.finalizeSubmissionReply(ctx, o, sub, a.Path, &out)
+	if skippedQuick {
+		out.hints = tools.ClampHints(append([]string{"The quick run was skipped: " + reserve.String() + ", so a score fits only without it."}, out.hints...))
+	}
 	return out, err
 }
 

@@ -635,15 +635,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 	switch {
 	case compileErr:
 		res["error_stage"] = "compile"
-		hint := "Fix the compiler error before tuning performance."
-		if strings.Contains(joinedErrs, "outofresources") || strings.Contains(joinedErrs, "out of resource: shared memory") {
-			smemCeil := 65536
-			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes != nil && *r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes > 0 {
-				smemCeil = int(*r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes)
-			}
-			hint = fmt.Sprintf("Shared memory / LDS exceeded hardware CTA ceiling (%d B = %.0f KiB): shrink BLOCK_N / BLOCK_K (e.g. 64->32 or 32->16), set num_stages=1, or process wide D=512 dimensions in 128/256-element chunks instead of loading full [BLOCK, 512] tiles at once.", smemCeil, float64(smemCeil)/1024.0)
-		}
-		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", hint
+		res["verdict"], res["diag_hint"] = "FAIL_COMPILE", r.compileHint(joinedErrs)
 	case cornerErr:
 		res["error_stage"] = "corner_check"
 		res["verdict"], res["diag_hint"] = "FAIL_CORNER_CHECK", "Candidate failed parameter corner correctness or fell back to slow PyTorch eager on uncovered kwargs; see corner_error / errors."
@@ -720,4 +712,21 @@ func clipMiddle(s string, maxBytes int) string {
 	}
 	half := maxBytes / 2
 	return strings.ToValidUTF8(s[:half], "") + "\n...[truncated]...\n" + strings.ToValidUTF8(s[len(s)-half:], "")
+}
+
+// compileHint names the next step for a compile failure; errs is the lower-cased error text.
+func (r *optimizeRun) compileHint(errs string) string {
+	switch {
+	case strings.Contains(errs, "compile step timed out"):
+		return "The compiler did not finish in time; the source may be valid. Make each kernel cheaper to compile: smaller tl.dot tiles, less loop unrolling, or fewer specialized variants."
+	case strings.Contains(errs, "maxnreg was specified but unrecognised"):
+		return "This Triton backend has no maxnreg option: remove maxnreg from the kernel launch."
+	case strings.Contains(errs, "outofresources") || strings.Contains(errs, "out of resource: shared memory"):
+		smemCeil := 65536
+		if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes != nil && *r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes > 0 {
+			smemCeil = int(*r.cfg.ArchSpec.MaxSharedMemPerWorkgroupBytes)
+		}
+		return fmt.Sprintf("Shared memory / LDS exceeded hardware CTA ceiling (%d B = %.0f KiB): shrink BLOCK_N / BLOCK_K (e.g. 64->32 or 32->16), set num_stages=1, or process wide D=512 dimensions in 128/256-element chunks instead of loading full [BLOCK, 512] tiles at once.", smemCeil, float64(smemCeil)/1024.0)
+	}
+	return "Fix the compiler error before tuning performance."
 }

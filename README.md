@@ -173,6 +173,8 @@ Pick the integration path that matches your environment:
 }
 ```
 
+Set the optional `compile_timeout_sec` below `timeout_sec` when sources normally compile in seconds: the compile step holds the GPU lock, so one slow compile blocks every other evaluation. The agent is told when a compile timed out.
+
 Key adapter invariants:
 - **Template variables**: `{source}`, `{artifact}`, `{case}`, `{mode}`, `{seed}`, `{ref_out}`, `{oracle_out}`, `{samples}`, `{flush_bytes}`, `{timing_mode}` (`cold` or `warm`; flush only when `cold`), `{cache_dir}`, `{device_index}`, and `{spec_dir}` (directory containing `adapter-spec.json`).
 - **Sealed harness files**: Every file in `harness_files` (plus referenced runner scripts) is SHA-256 hashed into check cache keys and sealed during campaigns; modifying a sealed file marks the submission `void` without charging budget.

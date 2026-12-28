@@ -247,8 +247,7 @@ func (r *singleRun) compile() (done bool, err error) {
 		}
 	}
 	if !r.artifactReused {
-		_, cErr, err := r.runStep(r.spec.CompileCmd, r.vars)
-		r.compileStderr = boundDiag(cErr)
+		err := r.runCompile(r.vars)
 		if hasCompilerResourceDiag(r.compileStderr) {
 			r.ptxasRaw = r.compileStderr
 		}

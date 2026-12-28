@@ -26,9 +26,12 @@ type CmdAdapterSpec struct {
 	RefCacheDir        string   `json:"ref_cache_dir,omitempty"`
 	StructuredErrors   bool     `json:"structured_errors,omitempty"`
 	TimeoutSec         int      `json:"timeout_sec,omitempty"`
-	IsolateEnv         []string `json:"isolate_env,omitempty"`
-	MinFreeMemMB       int      `json:"min_free_mem_mb,omitempty"`
-	MaxRunnableProcs   int      `json:"max_runnable_procs,omitempty"`
+	// CompileTimeoutSec optionally bounds compile_cmd below timeout_sec: the compiler runs while the GPU lock is
+	// held, so a source that compiles for minutes blocks every other evaluation.
+	CompileTimeoutSec int      `json:"compile_timeout_sec,omitempty"`
+	IsolateEnv        []string `json:"isolate_env,omitempty"`
+	MinFreeMemMB      int      `json:"min_free_mem_mb,omitempty"`
+	MaxRunnableProcs  int      `json:"max_runnable_procs,omitempty"`
 	// HarnessFiles lists framework-owned files (check/bench drivers, tolerances, reference
 	// data generators). Their combined SHA-256 is part of every check cache key and is
 	// reported as harness_sha256, so the candidate cannot silently ship its own judge.

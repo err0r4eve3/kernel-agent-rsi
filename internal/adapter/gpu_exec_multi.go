@@ -249,8 +249,7 @@ func (r *multiRun) compile() (done bool, err error) {
 	if !r.artifactReused {
 		cVars := cloneVars(r.baseVars)
 		cVars["case"] = strconv.Itoa(r.cases[0])
-		_, cErr, err := r.runStep(r.spec.CompileCmd, cVars)
-		r.compileStderr = boundDiag(cErr)
+		err := r.runCompile(cVars)
 		if hasCompilerResourceDiag(r.compileStderr) {
 			r.ptxasRaw = r.compileStderr
 		}

@@ -275,6 +275,21 @@ func (e *cmdExec) runStep(tmpl []string, vars map[string]string) (stdout, stderr
 	return res.Stdout, res.Stderr, err
 }
 
+// runCompile runs compile_cmd under compile_timeout_sec when set, and records its diagnostic.
+func (e *cmdExec) runCompile(vars map[string]string) error {
+	step := *e
+	if limit := time.Duration(e.spec.CompileTimeoutSec) * time.Second; limit > 0 {
+		step.timeout = min(step.timeout, limit)
+	}
+	_, stderr, err := step.runStep(e.spec.CompileCmd, vars)
+	e.truncated = step.truncated
+	e.compileStderr = boundDiag(stderr)
+	if errors.Is(err, context.DeadlineExceeded) {
+		e.compileStderr = strings.TrimSpace(e.compileStderr + "\ncompile step " + err.Error())
+	}
+	return err
+}
+
 // fatal reports step errors that must abort the invocation instead of judging the candidate.
 func (e *cmdExec) fatal(err error) bool {
 	return err != nil && (errors.Is(err, ErrInfra) || e.ctx.Err() != nil)

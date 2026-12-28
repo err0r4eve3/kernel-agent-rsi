@@ -208,6 +208,29 @@ func TestCheckTimeoutAndCrashStayCandidateFailures(t *testing.T) {
 	}
 }
 
+func TestCompileTimeoutIsReported(t *testing.T) {
+	spec := map[string]any{"compile_cmd": []string{"/bin/sh", "-c", "sleep 20"}, "structured_errors": true, "timeout_sec": 15, "compile_timeout_sec": 1}
+	check := func(res MeasureResult, err error) {
+		t.Helper()
+		if err != nil || res.CompileOK == nil || *res.CompileOK || res.ErrorStage != "compile" {
+			t.Fatalf("want a compile failure of the candidate, got %+v err=%v", res, err)
+		}
+		if !strings.Contains(res.CompileStderr, "compile step timed out after 1s") {
+			t.Fatalf("the diagnostic must name the compile timeout: %q", res.CompileStderr)
+		}
+	}
+	f := newFixture(t, spec)
+	check(f.single(t, "preflight"))
+	raw, err := f.cli("preflight-multi", "--cases", "1,2")
+	var multi struct {
+		Results map[string]MeasureResult `json:"results"`
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &multi)
+	}
+	check(multi.Results["2"], err)
+}
+
 func TestResidentDiscardsStaleReply(t *testing.T) {
 	sh := filepath.Join(t.TempDir(), "w.sh")
 	reply := func(id, us int) string {

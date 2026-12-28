@@ -652,6 +652,7 @@ type CampaignNextView struct {
 	HardwareFacts      []string                  `json:"hardware_facts,omitempty"`
 	T0Redlines         []string                  `json:"t0_redlines,omitempty"`
 	RecommendedKBCards []string                  `json:"recommended_kb_cards,omitempty"`
+	SameTaskKBCards    []string                  `json:"same_task_kb_cards,omitempty"` // cards about this very operator
 	AnchorCases        []int                     `json:"anchor_cases,omitempty"`
 	Parent             CampaignParent            `json:"parent"`
 	Direction          CampaignDirection         `json:"direction"`
@@ -791,7 +792,10 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if len(out.Recent) == 0 && len(out.Pending) == 0 {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
-		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root))
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root), o.spec.Optimize.KBHoldoutSameTask)
+		if !o.spec.Optimize.KBHoldoutSameTask {
+			out.SameTaskKBCards = r.cfg.KBStore.SameTaskCards(kb.TaskName(o.spec.Optimize.ControlPath))
+		}
 		var firstRefs []string
 		for _, line := range out.RecommendedKBCards {
 			if lb := strings.IndexByte(line, '['); lb >= 0 {
@@ -1652,6 +1656,13 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
 	}
+	if o.spec.Optimize.KBHoldoutSameTask {
+		kbs, err := kb.Load(kb.DiscoverDir(o.spec.KBDir))
+		if err != nil {
+			return kb.SearchOptions{}, fmt.Errorf("kb_holdout_same_task: %w", err)
+		}
+		opts.HoldoutCardIDs = holdoutCards(kbs, o.spec.Optimize.ControlPath)
+	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil {
 		return kb.SearchOptions{}, err
@@ -1678,7 +1689,16 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	return opts, nil
 }
 
-func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir string) []string {
+// holdoutCards returns the cards about the operator that controlPath implements.
+func holdoutCards(kbs *kb.Store, controlPath string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range kbs.SameTaskCards(kb.TaskName(controlPath)) {
+		out[id] = true
+	}
+	return out
+}
+
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir string, holdout bool) []string {
 	if kbs == nil {
 		return nil
 	}
@@ -1693,6 +1713,9 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir str
 		Stage:              "draft",
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
+	}
+	if holdout {
+		sopts.HoldoutCardIDs = holdoutCards(kbs, controlPath)
 	}
 	hits := kbs.SelectLayeredEcosystemCards(arch, controlPath, sourceText, sopts)
 	if len(hits) == 0 {
@@ -2613,6 +2636,9 @@ type CampaignReport struct {
 	Efficiency  *CampaignEfficiency `json:"efficiency,omitempty"`
 	Budget      CampaignBudget      `json:"budget"`
 	NextStep    string              `json:"next_step,omitempty"`
+	// SameTaskKBCards are knowledge cards about this very operator that the agent could read.
+	SameTaskKBCards   []string `json:"same_task_kb_cards,omitempty"`
+	KBHoldoutSameTask bool     `json:"kb_holdout_same_task,omitempty"`
 }
 
 // Finish re-tests the best candidate and closes the campaign. It is safe to call it any number of times.
@@ -3157,6 +3183,11 @@ func (o *openCampaign) rawReport(ctx context.Context, c store.Campaign) (Campaig
 		return out, err
 	}
 	out.Efficiency = ComputeCampaignEfficiency(o.Dir, subs)
+	if out.KBHoldoutSameTask = o.spec.Optimize.KBHoldoutSameTask; !out.KBHoldoutSameTask {
+		if kbs, kerr := kb.Load(kb.DiscoverDir(o.spec.KBDir)); kerr == nil {
+			out.SameTaskKBCards = kbs.SameTaskCards(kb.TaskName(o.spec.Optimize.ControlPath))
+		}
+	}
 	for _, sub := range subs {
 		verdict := resultVerdict(sub)
 		if sub.State != store.SubmissionDone || verdict == "" {
@@ -3181,6 +3212,9 @@ func (o *openCampaign) rawReport(ctx context.Context, c store.Campaign) (Campaig
 		} else {
 			out.Conclusion = fmt.Sprintf("%s takes %.2f%% less time than the baseline in a fresh re-test; the search measured %.2f%%.",
 				out.Champion.Champion, out.Champion.GainPct, out.Champion.InLoopPct)
+		}
+		if drift := datarsi.SpeedupOverstatementPct(out.Champion.InLoopPct, out.Champion.GainPct); drift >= 10 {
+			out.Conclusion += fmt.Sprintf(" The search overstated the speedup by %.0f%%; quote the re-test.", drift)
 		}
 	case c.State == "active":
 		out.Conclusion = "Not re-tested yet."

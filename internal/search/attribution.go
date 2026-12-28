@@ -30,12 +30,13 @@ type BucketPerf struct {
 
 // HunkAttribution prices one independent diff hunk during Optimization Dropout ablation.
 type HunkAttribution struct {
-	HunkIndex       int     `json:"hunk_index"`
-	ParentLines     [2]int  `json:"parent_lines"`
-	CandidateLines  [2]int  `json:"candidate_lines"`
-	Excerpt         string  `json:"excerpt,omitempty"`
-	MarginalGainPct float64 `json:"marginal_gain_pct"`
-	Kept            bool    `json:"kept"`
+	HunkIndex       int      `json:"hunk_index"`
+	ParentLines     [2]int   `json:"parent_lines"`
+	CandidateLines  [2]int   `json:"candidate_lines"`
+	Excerpt         string   `json:"excerpt,omitempty"`
+	MarginalGainPct *float64 `json:"marginal_gain_pct"`    // null when the ablation has no measurement
+	Unmeasured      string   `json:"unmeasured,omitempty"` // why there is no measurement
+	Kept            bool     `json:"kept"`
 }
 
 // AttributionRecord is one white-box causal ledger entry persisted to attribution.jsonl.
@@ -664,12 +665,20 @@ func (rep ExplainReport) Markdown() string {
 		sb.WriteString("| Hunk | Candidate Lines | Marginal Net Gain | Decision | Excerpt |\n")
 		sb.WriteString("| ---: | --- | ---: | --- | --- |\n")
 		for _, h := range rep.DropoutHunks {
-			dec := "DROPPED (0/negative gain)"
-			if h.Kept {
-				dec = "KEPT (essential)"
+			gain, dec := "not measured", "KEPT (not measured: "+h.Unmeasured+")"
+			if h.MarginalGainPct != nil {
+				gain = fmt.Sprintf("%+.2f%%", *h.MarginalGainPct)
+				switch {
+				case !h.Kept:
+					dec = "DROPPED (0/negative gain)"
+				case *h.MarginalGainPct > dropoutTolerancePct:
+					dec = "KEPT (essential)"
+				default:
+					dec = "KEPT (no clear effect)"
+				}
 			}
-			fmt.Fprintf(&sb, "| #%d | L%d..L%d | %+.2f%% | %s | `%s` |\n",
-				h.HunkIndex, h.CandidateLines[0]+1, h.CandidateLines[1], h.MarginalGainPct, dec, strings.ReplaceAll(h.Excerpt, "|", "/"))
+			fmt.Fprintf(&sb, "| #%d | L%d..L%d | %s | %s | `%s` |\n",
+				h.HunkIndex, h.CandidateLines[0]+1, h.CandidateLines[1], gain, strings.ReplaceAll(dec, "|", "/"), strings.ReplaceAll(h.Excerpt, "|", "/"))
 		}
 	}
 

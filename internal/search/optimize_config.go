@@ -95,8 +95,10 @@ type OptimizeConfig struct {
 	PromotionRule           string          `json:"promotion_rule,omitempty"`
 	GuardrailPct            float64         `json:"guardrail_pct,omitempty"`
 	GuardrailMaxPairs       int             `json:"guardrail_max_pairs,omitempty"`
-	ReuseResults            bool            `json:"-"`
-	DdminMaxTests           int             `json:"-"`
+	// KBHoldoutSameTask hides the knowledge cards about the campaign's own operator, for a benchmark of the search itself.
+	KBHoldoutSameTask bool `json:"kb_holdout_same_task,omitempty"`
+	ReuseResults      bool `json:"-"`
+	DdminMaxTests     int  `json:"-"`
 }
 
 // DefaultCampaignOptimizeConfig returns the typed default OptimizeConfig used when initializing a campaign.

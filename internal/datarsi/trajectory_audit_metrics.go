@@ -18,7 +18,7 @@ const (
 	agentStallOutlierMult      = 4.0
 	heavyScoreWallThresholdSec = 120.0
 	synthesisHeadroomMinPct    = 1.5
-	optimismDriftThresholdPct  = 5.0
+	optimismDriftThresholdPct  = 10.0 // how far the search may overstate the speedup
 )
 
 func quickCandidateSpeedup(r rawTrajectoryResult) float64 {
@@ -34,11 +34,17 @@ func quickCandidateSpeedup(r rawTrajectoryResult) float64 {
 	return 0
 }
 
-func isAgentStallOutlier(maxGap, medianGap float64) bool {
+// isAgentStallOutlier compares the longest gap with the median of the other gaps. The longest one must
+// not count toward its own yardstick: with one or two gaps it would hide itself. A single long gap is a stall.
+func isAgentStallOutlier(sortedGaps []float64) bool {
+	if len(sortedGaps) == 0 {
+		return false
+	}
+	others, maxGap := sortedGaps[:len(sortedGaps)-1], sortedGaps[len(sortedGaps)-1]
 	if maxGap >= agentStallHardSec {
 		return true
 	}
-	return maxGap >= agentStallOutlierFloorSec && medianGap > 0 && maxGap >= agentStallOutlierMult*medianGap
+	return maxGap >= agentStallOutlierFloorSec && (len(others) == 0 || maxGap >= agentStallOutlierMult*others[len(others)/2])
 }
 
 func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResult) FunnelEfficiencyStats {
@@ -131,8 +137,8 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 		sorted := slices.Clone(idleGaps)
 		slices.Sort(sorted)
 		st.MedianAgentIdleGapSec = roundAudit(sorted[len(sorted)/2])
+		st.AgentStallAlert = isAgentStallOutlier(sorted)
 	}
-	st.AgentStallAlert = isAgentStallOutlier(st.MaxAgentIdleGapSec, st.MedianAgentIdleGapSec)
 
 	if !firstCreated.IsZero() && !lastFinished.IsZero() && lastFinished.After(firstCreated) {
 		st.CampaignSpanSeconds = lastFinished.Sub(firstCreated).Seconds()
@@ -180,6 +186,18 @@ func cleanConfirmReason(raw string) string {
 	return clipText(cleaned, 240)
 }
 
+// SpeedupOverstatementPct returns how far the speedup measured during the search lies above the fresh
+// re-test, in percent of the re-tested speedup. Both arguments are time reductions in percent, whose
+// plain difference hides large errors: 82.1% against 77.9% is 5.58x against 4.52x.
+func SpeedupOverstatementPct(inLoopGainPct, confirmedGainPct float64) float64 {
+	search, ok1 := memory.SpeedupFromReductionPct(inLoopGainPct)
+	fresh, ok2 := memory.SpeedupFromReductionPct(confirmedGainPct)
+	if !ok1 || !ok2 || fresh <= 0 {
+		return 0
+	}
+	return 100 * (search/fresh - 1)
+}
+
 func analyzeConfirmSubmissions(subs []store.Submission, parsed []rawTrajectoryResult) ConfirmDiagnostic {
 	diag := ConfirmDiagnostic{Status: "MISSING"}
 	lastIdx := -1
@@ -202,7 +220,7 @@ func analyzeConfirmSubmissions(subs []store.Submission, parsed []rawTrajectoryRe
 	diag.InLoopGainPct = roundAudit(r.InLoopGainPct)
 	diag.ConfirmedGainPct = roundAudit(r.GainVsBaselinePct)
 	if diag.Status == "CONFIRMED" && diag.InLoopGainPct > 0 {
-		diag.OptimismDriftPct = roundAudit(diag.InLoopGainPct - diag.ConfirmedGainPct)
+		diag.OptimismDriftPct = roundAudit(SpeedupOverstatementPct(r.InLoopGainPct, r.GainVsBaselinePct))
 	} else if ratio, ok := memory.SpeedupFromReductionPct(diag.InLoopGainPct); diag.Status == "NOT_CONFIRMED" && ok && ratio > 1 {
 		diag.ConfirmFallbackLossNats = roundAudit(math.Log(ratio))
 	}
@@ -575,7 +593,7 @@ func synthesizeFrameworkActions(
 			Layer:       "gate",
 			Category:    "in-loop-optimism-drift",
 			TargetOwner: "internal/funnel",
-			Summary:     fmt.Sprintf("In-loop gain (%.2f%%) exceeded confirmed gain (%.2f%%) by %.2f pct pts; calibrate small-shape timing noise floor", confirm.InLoopGainPct, confirm.ConfirmedGainPct, confirm.OptimismDriftPct),
+			Summary:     fmt.Sprintf("The search overstated the speedup by %.1f%% (time reduction %.2f%%, re-test %.2f%%); compare the per-case timings of screen and confirm, small shapes first", confirm.OptimismDriftPct, confirm.InLoopGainPct, confirm.ConfirmedGainPct),
 			EvidenceIDs: []string{confirm.ConfirmSubmissionID},
 		})
 	}

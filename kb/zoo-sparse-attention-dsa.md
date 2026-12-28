@@ -4,6 +4,7 @@ title: Kernel Zoo — Dynamic Sparse Attention (DSA) Top-K Gather
 backend: generic
 tags: [sparse_attn, dsa, top-k, indexer, gather, attention, deepseek, half128_skip, maca, wave64, butterfly-shuffle, k_scale]
 card_type: technique-card
+derived_from: [dsa_sparse_attention]
 status: validated
 verified: 2026-12-26
 portable_scope: dsl_portable

@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ type Card struct {
 	Toolchain       string   `json:"toolchain,omitempty"`
 	Helpful         int      `json:"helpful,omitempty"`
 	Harmful         int      `json:"harmful,omitempty"`
+	DerivedFrom     []string `json:"derived_from,omitempty"` // operators whose campaigns taught this card
 	SchemaVersion   string   `json:"schema_version,omitempty"`
 	Path            string   `json:"path"`
 	Content         string   `json:"content"`
@@ -83,6 +86,7 @@ type SearchOptions struct {
 	ActiveSignals      []string           // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
 	DominantBound      string             // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")
 	ExcludeCardIDs     map[string]bool    // card IDs evicted by online ratchet_evicted.json / ratchet_pool.json
+	HoldoutCardIDs     map[string]bool    // same-task cards that this campaign must not see (kb_holdout_same_task)
 	RatchetMultipliers map[string]float64 // empirical score multipliers loaded from ratchet_pool.json
 }
 
@@ -559,6 +563,8 @@ func parseMarkdownCard(path, text string) Card {
 					if card.CardType == "" {
 						card.CardType = strings.TrimSpace(strings.TrimPrefix(line, "type:"))
 					}
+				case strings.HasPrefix(line, "derived_from:"):
+					card.DerivedFrom = parseListValue(strings.TrimPrefix(line, "derived_from:"))
 				case strings.HasPrefix(line, "status:"):
 					card.Status = strings.TrimSpace(strings.TrimPrefix(line, "status:"))
 				case strings.HasPrefix(line, "when_narrow:"):
@@ -850,7 +856,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 
 	var hits []SearchHit
 	for i, c := range s.Cards {
-		if len(opts.ExcludeCardIDs) > 0 && (opts.ExcludeCardIDs[c.ID] || opts.ExcludeCardIDs["kb:"+c.ID]) {
+		if opts.excludes(c.ID) {
 			continue
 		}
 		// Strict arch, wave_mode, and signal-gated cost veto isolation.
@@ -1198,6 +1204,42 @@ func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
+func (o SearchOptions) excludes(id string) bool {
+	return o.HoldoutCardIDs[id] || o.ExcludeCardIDs[id] || o.ExcludeCardIDs["kb:"+id]
+}
+
+// TaskName returns the operator that a baseline file implements: its file name, or its directory when
+// the file has a generic name.
+func TaskName(controlPath string) string {
+	base := strings.ToLower(filepath.Base(controlPath))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	switch stem {
+	case "", "baseline", "reference", "kernel", "solution", "model":
+		if dir := strings.ToLower(filepath.Base(filepath.Dir(controlPath))); dir != "" && dir != "." && dir != "/" {
+			return dir
+		}
+	}
+	return stem
+}
+
+// SameTaskCards returns the IDs of cards that hold hints for the operator task: they name it, or
+// campaigns on it taught them. A score reached with their help says less about the search.
+func (s *Store) SameTaskCards(task string) []string {
+	task = strings.ToLower(strings.TrimSpace(task))
+	if s == nil || len(task) < 4 {
+		return nil
+	}
+	named := regexp.MustCompile(`(^|[^a-z0-9_])` + regexp.QuoteMeta(task) + `($|[^a-z0-9_])`)
+	var out []string
+	for _, c := range s.Cards {
+		taught := slices.ContainsFunc(c.DerivedFrom, func(op string) bool { return strings.EqualFold(op, task) })
+		if taught || named.MatchString(strings.ToLower(strings.Join(append([]string{c.Title, c.Summary, c.WhenNarrow, c.WhenBroad, c.Content}, c.Tags...), "\n"))) {
+			out = append(out, c.ID)
+		}
+	}
+	return out
+}
+
 // SelectLayeredEcosystemCards selects up to four orthogonal cards across hardware ceilings,
 // language/compiler lowering, operator-library/PR levers, and bottleneck methodology while
 // enforcing strict arch/wave isolation and ratchet exclusions.
@@ -1215,13 +1257,10 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	if opts.RequireWaveMode == "" && arch != "" {
 		opts.RequireWaveMode = verify.WaveModeTag(arch)
 	}
-	excluded := func(id string) bool {
-		return opts.ExcludeCardIDs[id] || opts.ExcludeCardIDs["kb:"+id]
-	}
 	var out []SearchHit
 	seen := make(map[string]bool)
 	pickID := func(id string) bool {
-		if id == "" || seen[id] || excluded(id) {
+		if id == "" || seen[id] || opts.excludes(id) {
 			return false
 		}
 		card, ok := s.Get(id)
@@ -1278,13 +1317,7 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 		}
 	}
 	// Slot 4: Method / operator-specific BM25 hit filling remaining slot up to 4.
-	stem := strings.TrimSuffix(nameLow, ext)
-	switch stem {
-	case "", "baseline", "reference", "kernel", "solution", "model":
-		if dirBase := strings.ToLower(filepath.Base(filepath.Dir(controlPath))); dirBase != "" && dirBase != "." && dirBase != "/" {
-			stem = dirBase
-		}
-	}
+	stem := TaskName(controlPath)
 	query := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
 	if strings.Contains(srcLow, "sparse_indices") || strings.Contains(query, "dsa") || strings.Contains(query, "sparse") {
 		query += " dsa sparse attention topk split kv"

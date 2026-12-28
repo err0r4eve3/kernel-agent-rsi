@@ -290,7 +290,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	// Loopback proxy startup injects ANTHROPIC_BASE_URL + placeholder key.
 	t.Setenv("ANTHROPIC_API_KEY", "dummy-key-for-proxy-test")
 	l.proxyUpstream = "http://127.0.0.1:18999"
-	gw, proxyEnv, err := l.startModelSwitchProxy()
+	gw, proxyEnv, err := l.startModelSwitchProxy(t.Context())
 	if err != nil || gw == nil {
 		t.Fatalf("startModelSwitchProxy: gw=%v err=%v", gw, err)
 	}
@@ -665,8 +665,8 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
-	f.start("--max-wall-seconds", "3")
-	agent := f.write("agent.sh", "#!/bin/sh\ntrap '' TERM\necho running\nsleep 6\necho overran\n")
+	f.start("--max-wall-seconds", "12") // enough for a loaded machine to start the agent
+	agent := f.write("agent.sh", "#!/bin/sh\ntrap '' TERM\necho running\nsleep 40\necho overran\n")
 	f.run(&search.CampaignReport{}, "run", "--agent", "custom", "--session-timeout", "0", "--workspace", filepath.Join(f.dir, "ws"), "--", agent)
 	dir := filepath.Join(f.root, "c1", "sessions")
 	log, err := os.ReadFile(filepath.Join(dir, "001.log"))

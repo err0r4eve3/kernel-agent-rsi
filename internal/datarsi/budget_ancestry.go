@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -289,82 +288,87 @@ func LoadSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenLedg
 	return computeSessionTokenLedger(campaignDir, validSubs)
 }
 
+// UsageSourceGateway marks session usage that the campaign gateway counted from the model replies.
+const UsageSourceGateway = "gateway"
+
+// SessionRecord is the token accounting part of one line of sessions/sessions.jsonl.
+type SessionRecord struct {
+	Submissions         int             `json:"submissions"`
+	Log                 string          `json:"log"`
+	Usage               json.RawMessage `json:"usage"`
+	UsageSource         string          `json:"usage_source"`
+	Requests            int             `json:"requests"`             // model requests with known usage
+	UnmeteredRequests   int             `json:"unmetered_requests"`   // complete replies without usage
+	InterruptedRequests int             `json:"interrupted_requests"` // replies cut off before their usage
+	Orphan              bool            `json:"-"`                    // a log that no journal line names
+}
+
+// ReadSessionRecords returns the last journal line of every session in sessDir, then the logs that a
+// killed launcher left without a line. Log paths point into sessDir when the campaign was moved.
+func ReadSessionRecords(sessDir string) []SessionRecord {
+	var out []SessionRecord
+	index := make(map[string]int)
+	if raw, err := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl")); err == nil {
+		for _, line := range bytes.Split(raw, []byte("\n")) {
+			var rec SessionRecord
+			if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &rec) != nil {
+				continue
+			}
+			if rec.Log == "" {
+				out = append(out, rec)
+				continue
+			}
+			base := filepath.Base(rec.Log)
+			if _, err := os.Stat(rec.Log); err != nil || !filepath.IsAbs(rec.Log) {
+				rec.Log = filepath.Join(sessDir, base)
+			}
+			if i, ok := index[base]; ok {
+				out[i] = rec
+				continue
+			}
+			index[base] = len(out)
+			out = append(out, rec)
+		}
+	}
+	entries, _ := os.ReadDir(sessDir)
+	for _, ent := range entries {
+		if _, ok := index[ent.Name()]; !ok && !ent.IsDir() && strings.HasSuffix(ent.Name(), ".log") {
+			out = append(out, SessionRecord{Log: filepath.Join(sessDir, ent.Name()), Orphan: true})
+		}
+	}
+	return out
+}
+
+// Tokens returns the usage of the session. The launcher names the gateway as the source when its count
+// is the better one; otherwise the agent's own log comes before the journal line.
+func (r SessionRecord) Tokens() SessionTokenLedger {
+	led := ParseUsageJSON(r.Usage)
+	if r.UsageSource == UsageSourceGateway && led.APICalls > 0 {
+		led.APICalls = max(1, r.Requests)
+		return led
+	}
+	if fromLog, ok := ParseSessionLogUsage(r.Log); ok {
+		return fromLog
+	}
+	return led
+}
+
 func computeSessionTokenLedger(campaignDir string, validSubs int) *SessionTokenLedger {
 	if campaignDir == "" {
 		return nil
 	}
-	sessDir := filepath.Join(campaignDir, "sessions")
-	raw, err := os.ReadFile(filepath.Join(sessDir, "sessions.jsonl"))
 	ledger := &SessionTokenLedger{}
-	seenLogs := make(map[string]bool)
-	if err == nil {
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		byLog := make(map[string]struct {
-			Log   string          `json:"log"`
-			Usage json.RawMessage `json:"usage"`
-		})
-		var logOrder []string
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			var rec struct {
-				Log   string          `json:"log"`
-				Usage json.RawMessage `json:"usage"`
-			}
-			if json.Unmarshal(line, &rec) != nil {
-				continue
-			}
-			key := filepath.Base(rec.Log)
-			if key == "" || key == "." {
-				key = fmt.Sprintf("__anon_%d", len(logOrder))
-			}
-			if _, exists := byLog[key]; !exists {
-				logOrder = append(logOrder, key)
-			}
-			byLog[key] = rec
+	for _, rec := range ReadSessionRecords(filepath.Join(campaignDir, "sessions")) {
+		led := rec.Tokens()
+		if rec.Orphan && led.APICalls == 0 {
+			continue
 		}
-		for _, key := range logOrder {
-			rec := byLog[key]
-			ledger.Sessions++
-			usedLog := false
-			if rec.Log != "" {
-				base := filepath.Base(rec.Log)
-				seenLogs[base] = true
-				lp := rec.Log
-				if !filepath.IsAbs(lp) {
-					lp = filepath.Join(sessDir, base)
-				} else if _, serr := os.Stat(lp); serr != nil {
-					alt := filepath.Join(sessDir, base)
-					if _, aerr := os.Stat(alt); aerr == nil {
-						lp = alt
-					}
-				}
-				usedLog = parseSessionLogUsage(lp, false, ledger)
-			}
-			if !usedLog && len(rec.Usage) > 0 {
-				var u rawUsage
-				if json.Unmarshal(rec.Usage, &u) == nil && u.hasAny() {
-					u.addInto(ledger)
-					ledger.APICalls++
-				}
-			}
-		}
-	}
-	// Recover orphan session logs written before an abrupt SIGKILL/cancel could update sessions.jsonl.
-	if ents, derr := os.ReadDir(sessDir); derr == nil {
-		for _, ent := range ents {
-			name := ent.Name()
-			if ent.IsDir() || !strings.HasSuffix(name, ".log") || seenLogs[name] {
-				continue
-			}
-			if parseSessionLogUsage(filepath.Join(sessDir, name), false, ledger) {
-				ledger.Sessions++
-				seenLogs[name] = true
-			}
-		}
+		ledger.Sessions++
+		ledger.APICalls += led.APICalls
+		ledger.UncachedInputTokens += led.UncachedInputTokens
+		ledger.CacheCreationTokens += led.CacheCreationTokens
+		ledger.CacheReadTokens += led.CacheReadTokens
+		ledger.OutputTokens += led.OutputTokens
 	}
 	total := ledger.UncachedInputTokens + ledger.CacheCreationTokens + ledger.CacheReadTokens + ledger.OutputTokens
 	if total == 0 {

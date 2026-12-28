@@ -238,7 +238,12 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 			CandidateLines: [2]int{h.cStart, h.cEnd},
 			Excerpt:        excerpt,
 			Kept:           true,
+			Unmeasured:     "the budget ended first",
 		}
+	}
+	measured := func(idx int, gain float64) {
+		gain = round3(gain)
+		hunkAttrs[idx].MarginalGainPct, hunkAttrs[idx].Unmeasured = &gain, ""
 	}
 	for idx := len(hunks) - 1; idx >= 0; idx-- {
 		if ctx.Err() != nil {
@@ -246,23 +251,28 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		}
 		pLinesCur, cLinesCur, hunksCur := computeDiffHunks(parentSrc, currentSrc)
 		if idx >= len(hunksCur) {
+			hunkAttrs[idx].Unmeasured = "an earlier removal merged this change with another"
 			continue
 		}
 		trialSrc := revertHunk(pLinesCur, cLinesCur, hunksCur[idx])
 		if trialSrc == currentSrc {
+			hunkAttrs[idx].Unmeasured = "removing it does not change the source"
 			continue
 		}
 		if trialSrc == parentSrc {
-			hunkAttrs[idx].MarginalGainPct = round3(refGain)
+			measured(idx, refGain)
 			continue
 		}
 		trialPath := filepath.Join(r.outDir, fmt.Sprintf("dropout-%s-h%d%s", best.ID, idx, r.ext))
 		if werr := os.WriteFile(trialPath, []byte(trialSrc), 0o644); werr != nil {
+			hunkAttrs[idx].Unmeasured = "the trial source could not be written"
 			continue
 		}
 		t1Gain, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d", best.ID, idx), trialPath, best.Family)
-		if ok {
-			hunkAttrs[idx].MarginalGainPct = round3(refGain - t1Gain)
+		if !ok {
+			hunkAttrs[idx].Unmeasured = "the kernel without it failed to compile, check or time"
+		} else {
+			measured(idx, refGain-t1Gain)
 			drop := t1Gain >= refGain+needGain
 			if drop && r.cfg.dropoutHarmfulOnly { // one lucky run must not remove a neutral change
 				again, ok := r.dropoutT1Gain(ctx, fmt.Sprintf("dropout-%s-h%d-again", best.ID, idx), trialPath, best.Family)

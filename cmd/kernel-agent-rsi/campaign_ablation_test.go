@@ -98,6 +98,33 @@ func TestFinishSaysWhyItRemovedNothing(t *testing.T) {
 	}
 }
 
+// The faster kernel fails its timing without the second change. That says nothing about what the change is worth.
+func TestAblationReportsAFailedMeasurementAsUnknown(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.write("harness.sh", strings.Replace(harnessScript, "bench)", `bench) if grep -q "latency_us = 40" "$src" && ! grep -q "a += 1" "$src"; then exit 1; fi;`, 1))
+	f.start("--max-submissions", "1")
+	var won search.ScoreOutcome
+	f.judged(&won, kernelSource(40, "a += 1;"), "score", "root", "tiling")
+	var rep search.CampaignReport
+	f.run(&rep, "finish")
+	if rep.Champion == nil || rep.Champion.Ablation == nil {
+		t.Fatalf("report: %+v champion %+v", rep, rep.Champion)
+	}
+	unknown := 0
+	for _, h := range rep.Champion.Ablation.Details {
+		if (h.MarginalGainPct == nil) != (h.Unmeasured != "") {
+			t.Errorf("a hunk needs either a gain or a reason: %+v", h)
+		}
+		if h.MarginalGainPct == nil {
+			unknown++
+		}
+	}
+	if unknown != 1 {
+		t.Fatalf("want exactly one unknown gain: %+v", rep.Champion.Ablation)
+	}
+}
+
 func TestAblationsKeepTheStopHookPatient(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)

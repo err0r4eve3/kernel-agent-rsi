@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
@@ -169,9 +170,16 @@ func cmdKB(args []string) error {
 		observeCLIError(cctx, hasCamp, "kb_"+sub, err)
 		return err
 	}
+	var scope kb.SearchOptions
+	if hasCamp {
+		if scope, err = cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); err != nil {
+			observeCLIError(cctx, hasCamp, "kb_"+sub, err)
+			return err
+		}
+	}
 	switch sub {
 	case "list":
-		return printJSON(st.List())
+		return printJSON(slices.DeleteFunc(st.List(), func(c kb.SearchHit) bool { return scope.HoldoutCardIDs[c.ID] }))
 	case "get":
 		want := strings.TrimSpace(*cardID)
 		if want == "" && len(posArgs) > 0 {
@@ -181,6 +189,9 @@ func cmdKB(args []string) error {
 			return fmt.Errorf("kb get requires --id or a positional card ID")
 		}
 		c, ok := st.Get(want)
+		if ok && scope.HoldoutCardIDs[c.ID] {
+			return fmt.Errorf("kb card %q is about this campaign's own operator, and kb_holdout_same_task hides it", want)
+		}
 		if !ok {
 			err := fmt.Errorf("kb card %q not found", want)
 			observeCLIError(cctx, hasCamp, "kb_get", err)
@@ -193,12 +204,7 @@ func cmdKB(args []string) error {
 		if q == "" && len(posArgs) > 0 {
 			q = strings.TrimSpace(strings.Join(posArgs, " "))
 		}
-		var sopts kb.SearchOptions
-		if hasCamp {
-			if scOpts, serr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); serr == nil {
-				sopts = scOpts
-			}
-		}
+		sopts := scope
 		if len(sopts.ExcludeCardIDs) == 0 && len(sopts.RatchetMultipliers) == 0 {
 			rsiRoot := defaultCampaignRoot()
 			if hasCamp && cctx.svc != nil {

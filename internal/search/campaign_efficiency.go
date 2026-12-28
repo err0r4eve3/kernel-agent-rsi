@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -27,6 +27,9 @@ type CampaignEfficiency struct {
 	CachedInputTokens            int      `json:"cached_input_tokens,omitempty"`
 	OutputTokens                 int      `json:"output_tokens,omitempty"`
 	BilledEquivalentTokens       float64  `json:"billed_equivalent_tokens,omitempty"`
+	UnmeteredSessions            int      `json:"unmetered_sessions,omitempty"`   // the agent worked, but no token count exists
+	UnmeteredRequests            int      `json:"unmetered_requests,omitempty"`   // complete replies without usage
+	InterruptedRequests          int      `json:"interrupted_requests,omitempty"` // cut-off replies; the token counts are then a lower bound
 	UncachedTokensPerValidSubmit *float64 `json:"uncached_tokens_per_valid_submit,omitempty"`
 	TotalSubmissions             int      `json:"total_submissions"`
 	ScoreSubmissions             int      `json:"score_submissions"`
@@ -121,115 +124,79 @@ func isRejectedSubmissionVerdict(verdict, errStage string) bool {
 }
 
 func readSessionJournal(sessDir string, eff *CampaignEfficiency) {
-	journalPath := filepath.Join(sessDir, "sessions.jsonl")
-	raw, err := os.ReadFile(journalPath)
-	seenLogs := map[string]bool{}
-	if err == nil {
-		type jRec struct {
-			Submissions int             `json:"submissions"`
-			Log         string          `json:"log"`
-			Usage       json.RawMessage `json:"usage"`
+	for _, rec := range datarsi.ReadSessionRecords(sessDir) {
+		turns, tools := countSessionLogMetrics(rec.Log)
+		led := rec.Tokens()
+		if rec.Orphan && turns == 0 && tools == 0 && led.APICalls == 0 {
+			continue
 		}
-		byKey := map[string]jRec{}
-		var order []string
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			var rec jRec
-			if json.Unmarshal(line, &rec) != nil {
-				continue
-			}
-			key := filepath.Base(rec.Log)
-			if key == "" || key == "." {
-				key = fmt.Sprintf("__anon_%d", len(order))
-			}
-			if _, ok := byKey[key]; !ok {
-				order = append(order, key)
-			}
-			byKey[key] = rec
+		eff.SessionsRun++
+		if !rec.Orphan && rec.Submissions <= 0 {
+			eff.IdleSessions++
 		}
-		for _, key := range order {
-			rec := byKey[key]
-			eff.SessionsRun++
-			if rec.Submissions <= 0 {
-				eff.IdleSessions++
-			}
-			logPath := rec.Log
-			base := filepath.Base(logPath)
-			if logPath != "" {
-				if !filepath.IsAbs(logPath) {
-					logPath = filepath.Join(sessDir, base)
-				} else if _, serr := os.Stat(logPath); serr != nil {
-					alt := filepath.Join(sessDir, base)
-					if _, aerr := os.Stat(alt); aerr == nil {
-						logPath = alt
-					}
-				}
-			}
-			if logPath != "" && !seenLogs[base] {
-				seenLogs[base] = true
-				turns, tools, unc, ccr, cac, outTok := countSessionLogMetrics(logPath)
-				eff.AgentTurns += turns
-				eff.ToolCalls += tools
-				if unc > 0 || ccr > 0 || cac > 0 || outTok > 0 {
-					eff.UncachedInputTokens += unc
-					eff.CacheCreationTokens += ccr
-					eff.CachedInputTokens += cac
-					eff.OutputTokens += outTok
-				} else if len(rec.Usage) > 0 {
-					u, cc, c, o := parseEfficiencyUsage(rec.Usage)
-					eff.UncachedInputTokens += u
-					eff.CacheCreationTokens += cc
-					eff.CachedInputTokens += c
-					eff.OutputTokens += o
-				}
-			} else if len(rec.Usage) > 0 {
-				u, cc, c, o := parseEfficiencyUsage(rec.Usage)
-				eff.UncachedInputTokens += u
-				eff.CacheCreationTokens += cc
-				eff.CachedInputTokens += c
-				eff.OutputTokens += o
-			}
+		eff.AgentTurns += turns
+		eff.ToolCalls += tools
+		eff.UncachedInputTokens += led.UncachedInputTokens
+		eff.CacheCreationTokens += led.CacheCreationTokens
+		eff.CachedInputTokens += led.CacheReadTokens
+		eff.OutputTokens += led.OutputTokens
+		eff.InterruptedRequests += rec.InterruptedRequests
+		if rec.UsageSource == datarsi.UsageSourceGateway {
+			eff.UnmeteredRequests += rec.UnmeteredRequests
 		}
-	}
-	// Recover orphan session .log files created before SIGKILL/cancel could finalize sessions.jsonl.
-	if ents, derr := os.ReadDir(sessDir); derr == nil {
-		for _, ent := range ents {
-			name := ent.Name()
-			if ent.IsDir() || !strings.HasSuffix(name, ".log") || seenLogs[name] {
-				continue
-			}
-			turns, tools, unc, ccr, cac, outTok := countSessionLogMetrics(filepath.Join(sessDir, name))
-			if turns > 0 || tools > 0 || unc > 0 || ccr > 0 || cac > 0 || outTok > 0 {
-				seenLogs[name] = true
-				eff.SessionsRun++
-				eff.AgentTurns += turns
-				eff.ToolCalls += tools
-				eff.UncachedInputTokens += unc
-				eff.CacheCreationTokens += ccr
-				eff.CachedInputTokens += cac
-				eff.OutputTokens += outTok
-			}
+		if led.APICalls == 0 && (turns > 0 || tools > 0) {
+			eff.UnmeteredSessions++
 		}
 	}
 }
 
-func parseEfficiencyUsage(raw json.RawMessage) (uncached, cacheCreate, cached, out int) {
-	led := datarsi.ParseUsageJSON(raw)
-	return led.UncachedInputTokens, led.CacheCreationTokens, led.CacheReadTokens, led.OutputTokens
+// GatewayMeter sums what the gateway counted for a run of requests.
+type GatewayMeter struct {
+	Tokens      datarsi.SessionTokenLedger
+	Unmetered   int // complete replies without usage
+	Interrupted int // replies cut off before their usage
 }
 
-// countSessionLogMetrics extracts assistant turn, tool-call, and cache-aware token counts from Codex CLI
-// and Claude Code JSONL session logs, sharing datarsi.ParseSessionLogUsage as the single token accounting truth.
-func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCreate, cached, outTok int) {
+// Billed returns the billed-equivalent tokens of the counted requests.
+func (m GatewayMeter) Billed() float64 {
+	t := m.Tokens
+	return datarsi.BilledEquivalentTokens(t.UncachedInputTokens, t.CacheCreationTokens, t.CacheReadTokens, t.OutputTokens)
+}
+
+// MeterGatewayEvents sums the generation requests in evs. It normalizes each request on its own,
+// because Anthropic and OpenAI count cached input differently.
+func MeterGatewayEvents(evs []gateway.AuditEvent) GatewayMeter {
+	var m GatewayMeter
+	for _, ev := range evs {
+		if !ev.MeteredGeneration() {
+			continue
+		}
+		raw, _ := json.Marshal(ev.Usage)
+		led := datarsi.ParseUsageJSON(raw)
+		switch {
+		case led.APICalls > 0:
+			m.Tokens.APICalls++
+			m.Tokens.UncachedInputTokens += led.UncachedInputTokens
+			m.Tokens.CacheCreationTokens += led.CacheCreationTokens
+			m.Tokens.CacheReadTokens += led.CacheReadTokens
+			m.Tokens.OutputTokens += led.OutputTokens
+		case !ev.Interrupted:
+			m.Unmetered++
+		}
+		if ev.Interrupted {
+			m.Interrupted++
+		}
+	}
+	return m
+}
+
+// countSessionLogMetrics counts assistant turns and tool calls in a Codex or Claude Code JSONL session log.
+func countSessionLogMetrics(logPath string) (turns, toolCalls int) {
 	f, err := os.Open(logPath)
 	if err != nil {
-		return 0, 0, 0, 0, 0, 0
+		return 0, 0
 	}
+	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -270,7 +237,5 @@ func countSessionLogMetrics(logPath string) (turns, toolCalls, uncached, cacheCr
 			}
 		}
 	}
-	_ = f.Close()
-	tokLed, _ := datarsi.ParseSessionLogUsage(logPath)
-	return turns, toolCalls, tokLed.UncachedInputTokens, tokLed.CacheCreationTokens, tokLed.CacheReadTokens, tokLed.OutputTokens
+	return turns, toolCalls
 }

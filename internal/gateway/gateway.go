@@ -64,6 +64,15 @@ type AuditEvent struct {
 	ErrorKind    string `json:"error_kind,omitempty"`
 	DurationMs   int64  `json:"duration_ms,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	// Usage holds the token counts of one generation reply. It is empty when the reply carried none.
+	Usage map[string]int `json:"usage,omitempty"`
+	// Interrupted marks a generation request that ended before its reply was complete, so its tokens are unknown.
+	Interrupted bool `json:"interrupted,omitempty"`
+}
+
+// MeteredGeneration reports whether e is an LLM generation request that reached the upstream.
+func (e AuditEvent) MeteredGeneration() bool {
+	return e.Allowed && e.Method == http.MethodPost && isLLMGenerationPath(e.Path) && (e.Status == http.StatusOK || e.Interrupted)
 }
 
 // ValidateRule enforces Google AX egress rule constraints:
@@ -143,6 +152,9 @@ type Config struct {
 	// ModelSwitch optionally enables zero-Judge state-driven model switching on outbound
 	// LLM generation requests (/v1/messages, /v1/chat/completions, /v1/responses).
 	ModelSwitch ModelSwitchConfig
+	// Deadline is when the campaign stops its agent. Close to it, /v1/messages requests run without
+	// thinking so that the last reply still arrives. Zero means no deadline.
+	Deadline time.Time
 }
 
 // Slow models answer non-stream requests only after generating the whole reply.
@@ -157,7 +169,19 @@ type Gateway struct {
 	client   *http.Client
 
 	recoverNextThinkingTurn atomic.Bool
+	inFlight                atomic.Int64
+	tail                    tailWindow
 	mu                      sync.Mutex
+}
+
+// WaitIdle waits until every request has written its audit record, but at most limit.
+func (g *Gateway) WaitIdle(limit time.Duration) bool {
+	for end := time.Now().Add(limit); g.inFlight.Load() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
 }
 
 // Start validates rules and starts the loopback gateway listener.
@@ -196,6 +220,7 @@ func Start(cfg Config) (*Gateway, error) {
 		cfg:      cfg,
 		listener: ln,
 		client:   client,
+		tail:     tailWindow{start: time.Now(), deadline: cfg.Deadline},
 	}
 	g.server = &http.Server{Handler: http.HandlerFunc(g.handle)}
 	go func() { _ = g.server.Serve(ln) }()
@@ -299,6 +324,8 @@ func (g *Gateway) matchRule(host string) *EgressRule {
 
 func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	reqStart := time.Now()
+	g.inFlight.Add(1)
+	defer g.inFlight.Add(-1)
 	campID := strings.TrimSpace(r.Header.Get("X-Karsi-Campaign"))
 	if campID == "" {
 		campID = g.cfg.CampaignID
@@ -320,7 +347,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.Path = singleJoiningSlash(upURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	bodyBytes, bodyReader, contentLen, routedModel, reqThinkingBudget, isMessagesPath, switchErr := g.applyModelSwitch(r)
+	bodyBytes, bodyReader, contentLen, routedModel, isMessagesPath, thinkingOff, switchErr := g.applyModelSwitch(r)
 	if switchErr != nil {
 		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
@@ -335,6 +362,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	isGeneration := r.Method == http.MethodPost && isLLMGenerationPath(r.URL.Path)
 	buildOutReq := func(br io.Reader) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(reqCtx, r.Method, target.String(), br)
 		if err != nil {
@@ -353,6 +381,9 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			for _, v := range vals {
 				req.Header.Add(k, v)
 			}
+		}
+		if isGeneration {
+			req.Header.Set("Accept-Encoding", "identity") // a compressed reply would hide its token usage
 		}
 		req.Header.Set("traceparent", store.FormatTraceparent(span))
 		return req, nil
@@ -403,7 +434,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: "upstream request failed: " + redactErr(err)})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: joinReasons(thinkingOff, "upstream request failed: "+redactErr(err)), Interrupted: isGeneration && reqCtx.Err() != nil})
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -427,18 +458,25 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		Status:       resp.StatusCode,
 		Injected:     injected,
 		RoutedModel:  routedModel,
+		Reason:       thinkingOff,
 	}
 	var errSample io.Reader = resp.Body
 	var peekBuf bytes.Buffer
-	var thinkObs *messagesThinkingObserver
+	var obs *replyObserver
 	if resp.StatusCode >= 400 {
 		errSample = io.TeeReader(resp.Body, &cappedWriter{dst: &peekBuf, max: 4096})
-	} else if r.Method == http.MethodPost && isMessagesPath && resp.StatusCode == http.StatusOK {
-		thinkObs = newMessagesThinkingObserver(reqThinkingBudget)
-		errSample = io.TeeReader(resp.Body, thinkObs)
+	} else if isGeneration && resp.StatusCode == http.StatusOK {
+		obs = newReplyObserver(strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json"))
+		errSample = io.TeeReader(resp.Body, obs)
 	}
-	if err := forwardBody(w, errSample); err != nil {
-		ev.Reason = "upstream body failed: " + redactErr(err)
+	clientGone, err := forwardBody(w, errSample)
+	if obs != nil {
+		obs.finish()
+		ev.Usage = obs.usage
+		ev.Interrupted = err != nil || clientGone || obs.failed
+	}
+	if err != nil {
+		ev.Reason = joinReasons(thinkingOff, "upstream body failed: "+redactErr(err))
 		ev.DurationMs = time.Since(reqStart).Milliseconds()
 		if resp.StatusCode >= 400 {
 			ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
@@ -448,14 +486,13 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	ev.DurationMs = time.Since(reqStart).Milliseconds()
-	if thinkObs != nil {
-		if tripped, why := thinkObs.shouldTrip(); tripped {
+	if isMessagesPath && obs != nil && !ev.Interrupted {
+		if thinkingOff == "" {
+			g.tail.observe(time.Since(reqStart))
+		}
+		if tripped, why := obs.shouldTrip(); tripped {
 			g.recoverNextThinkingTurn.Store(true)
-			if ev.Reason == "" {
-				ev.Reason = why
-			} else {
-				ev.Reason += "; " + why
-			}
+			ev.Reason = joinReasons(ev.Reason, why)
 		}
 	}
 	if resp.StatusCode >= 400 {
@@ -481,9 +518,16 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+func joinReasons(a, b string) string {
+	if a == "" || b == "" {
+		return a + b
+	}
+	return a + "; " + b
+}
+
 // forwardBody copies src to w, flushing each chunk. It returns only upstream read errors;
 // a failed write means the client is gone and there is nobody left to tell.
-func forwardBody(w http.ResponseWriter, src io.Reader) error {
+func forwardBody(w http.ResponseWriter, src io.Reader) (clientGone bool, err error) {
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 	buf := make([]byte, 32*1024)
@@ -491,15 +535,15 @@ func forwardBody(w http.ResponseWriter, src io.Reader) error {
 		n, err := src.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return nil
+				return true, nil
 			}
 			_ = rc.Flush()
 		}
 		if errors.Is(err, io.EOF) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 }

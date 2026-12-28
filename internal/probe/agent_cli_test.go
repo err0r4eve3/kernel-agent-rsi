@@ -5,9 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCheckAgentCLIReadinessZeroToken(t *testing.T) {
+	defer func(d time.Duration) { agentCLIProbeTimeout = d }(agentCLIProbeTimeout)
+	agentCLIProbeTimeout = time.Minute
 	binDir := t.TempDir()
 	fakeBin := filepath.Join(binDir, "fake-agent")
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho fake-1.0\n"), 0o755); err != nil {

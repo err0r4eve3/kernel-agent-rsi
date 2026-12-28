@@ -211,11 +211,9 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	var scope kb.SearchOptions
-	if sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider); ok && sp != nil {
-		if scope, err = sp.ActiveKBScope(context.Background(), args.Campaign); err != nil && !errors.Is(err, tools.ErrNoCampaign) {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
+	scope, err := s.kbScope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	limit := args.Limit
 	if limit <= 0 {
@@ -236,9 +234,23 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 		DominantBound:      scope.DominantBound,
 		ActiveSignals:      scope.ActiveSignals,
 		ExcludeCardIDs:     scope.ExcludeCardIDs,
+		HoldoutCardIDs:     scope.HoldoutCardIDs,
 		RatchetMultipliers: scope.RatchetMultipliers,
 	})
 	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
+}
+
+// kbScope returns what the active campaign may read from the knowledge base; without a campaign, everything.
+func (s *Server) kbScope(campaign string) (kb.SearchOptions, error) {
+	sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider)
+	if !ok || sp == nil {
+		return kb.SearchOptions{}, nil
+	}
+	scope, err := sp.ActiveKBScope(context.Background(), campaign)
+	if errors.Is(err, tools.ErrNoCampaign) {
+		err = nil
+	}
+	return scope, err
 }
 
 func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
@@ -293,6 +305,13 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 			}
 		}
 		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card not found: %s", args.ID)}, true)
+	}
+	scope, err := s.kbScope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if scope.HoldoutCardIDs[card.ID] {
+		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card %s is about this campaign's own operator, and kb_holdout_same_task hides it", card.ID)}, true)
 	}
 	return wrapToolResult(map[string]any{"found": true, "card": card}, false)
 }

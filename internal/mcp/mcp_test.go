@@ -541,6 +541,27 @@ func TestMCPKBSearchAutoBindsActiveCampaignArchAndSignalVeto(t *testing.T) {
 	}
 }
 
+func TestMCPHidesHeldOutCards(t *testing.T) {
+	kbDir, err := filepath.Abs("../../kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const card = "zoo-sparse-attention-dsa"
+	for _, held := range []bool{false, true} {
+		stub := &scopedCampaignOpsStub{scope: kb.SearchOptions{HoldoutCardIDs: map[string]bool{card: held}}}
+		srv := &Server{KBDir: kbDir, Roots: []string{t.TempDir()}, Campaigns: stub}
+		for tool, args := range map[string]string{
+			"kb_get":    `{"id":"` + card + `"}`,
+			"kb_search": `{"query":"dynamic sparse attention dsa top-k gather half128_skip","limit":10}`,
+		} {
+			txt := srv.callTool(tool, json.RawMessage(args))["content"].([]map[string]any)[0]["text"].(string)
+			if visible := strings.Contains(txt, "Dynamic Sparse Attention"); visible == held {
+				t.Errorf("%s: held out=%v but visible=%v", tool, held, visible)
+			}
+		}
+	}
+}
+
 func TestEditOpListAcceptsStringifiedArrayAndKBGetFallsBackToEpisode(t *testing.T) {
 	vc, err := verify.NewClient("")
 	if err != nil {

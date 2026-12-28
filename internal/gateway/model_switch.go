@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -114,50 +113,46 @@ func (g *Gateway) resolveSwitchedModel(origModel string) string {
 	return origModel
 }
 
-func (g *Gateway) shouldDisableThinking(doc map[string]any) bool {
-	if g.recoverNextThinkingTurn.CompareAndSwap(true, false) {
-		return true
+// thinkingOffReason says why this request must run without thinking, or returns "".
+func (g *Gateway) thinkingOffReason(doc map[string]any) string {
+	if g.recoverNextThinkingTurn.CompareAndSwap(true, false) || trailingAssistantTruncatedInPureThinking(doc) {
+		return "thinking_off=recovery"
 	}
-	if trailingAssistantTruncatedInPureThinking(doc) {
-		return true
+	if g.tail.reached(time.Now()) {
+		return "thinking_off=wall_tail"
 	}
-	return false
+	return ""
 }
 
-func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, reqThinkingBudget int, isMessagesPath bool, err error) {
+func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, thinkingOff string, err error) {
 	if r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
-		return nil, r.Body, -1, "", 0, false, nil
+		return nil, r.Body, -1, "", false, "", nil
 	}
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
 	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
 	if !hasSwitch && !isMessagesPath {
-		return nil, r.Body, -1, "", 0, false, nil
+		return nil, r.Body, -1, "", false, "", nil
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
 	}
 	if len(raw) > maxModelSwitchBodyLen {
-		return nil, nil, -1, "", 0, isMessagesPath, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
+		return nil, nil, -1, "", isMessagesPath, "", fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
 	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
 	}
 	origModel, _ := doc["model"].(string)
 	if strings.TrimSpace(origModel) == "" {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", 0, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
 	}
-	if th, ok := doc["thinking"].(map[string]any); ok {
-		if tt, _ := th["type"].(string); tt == "enabled" {
-			if bt, ok := th["budget_tokens"].(float64); ok && bt > 0 {
-				reqThinkingBudget = int(bt)
-			}
-		}
+	if isMessagesPath {
+		thinkingOff = g.thinkingOffReason(doc)
 	}
-	disableThinking := isMessagesPath && g.shouldDisableThinking(doc)
 	changed := false
 	targetModel := origModel
 	if hasSwitch {
@@ -173,20 +168,20 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	// (or Claude Code sent its stripped "Output token limit hit" continuation prompt),
 	// force thinking={"type":"disabled"} for THIS recovery request only and scrub prior
 	// thinking blocks so the model flushes the tool call immediately; subsequent turns
-	// keep reasoning enabled.
-	if disableThinking {
+	// keep reasoning enabled. Requests close to the campaign deadline take the same path.
+	if thinkingOff != "" {
 		doc["thinking"] = map[string]any{"type": "disabled"}
 		sanitizeCrossModelHistory(doc)
 		changed = true
 	}
 	if !changed {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, "", nil
 	}
 	rewritten, merr := json.Marshal(doc)
 	if merr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, reqThinkingBudget, isMessagesPath, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, "", nil
 	}
-	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, reqThinkingBudget, isMessagesPath, nil
+	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, isMessagesPath, thinkingOff, nil
 }
 
 func messageText(m map[string]any) string {
@@ -286,149 +281,6 @@ func trailingAssistantTruncatedInPureThinking(doc map[string]any) bool {
 		return hasThinking
 	}
 	return false
-}
-
-const maxThinkingObsLineBytes = 64 * 1024
-
-// messagesThinkingObserver scans Anthropic /v1/messages SSE or JSON responses within bounded memory
-// to detect pure-thinking max_tokens truncation and severe thinking.budget_tokens overruns.
-type messagesThinkingObserver struct {
-	mu              sync.Mutex
-	buf             []byte
-	lineOversized   bool
-	sawToolUse      bool
-	thinkingChars   int
-	stopReason      string
-	reasoningTokens int
-	reqBudget       int
-}
-
-func newMessagesThinkingObserver(reqBudget int) *messagesThinkingObserver {
-	return &messagesThinkingObserver{reqBudget: reqBudget}
-}
-
-func (o *messagesThinkingObserver) Write(p []byte) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	total := len(p)
-	for len(p) > 0 {
-		nl := bytes.IndexByte(p, '\n')
-		if nl < 0 {
-			if !o.lineOversized {
-				if len(o.buf)+len(p) <= maxThinkingObsLineBytes {
-					o.buf = append(o.buf, p...)
-				} else {
-					o.lineOversized = true
-					o.buf = o.buf[:0]
-				}
-			}
-			break
-		}
-		chunk := p[:nl]
-		if !o.lineOversized {
-			if len(o.buf)+len(chunk) <= maxThinkingObsLineBytes {
-				o.buf = append(o.buf, chunk...)
-				o.processLineLocked(o.buf)
-			}
-		}
-		o.buf = o.buf[:0]
-		o.lineOversized = false
-		p = p[nl+1:]
-	}
-	return total, nil
-}
-
-func (o *messagesThinkingObserver) processLineLocked(raw []byte) {
-	line := bytes.TrimSpace(raw)
-	if len(line) == 0 {
-		return
-	}
-	if bytes.HasPrefix(line, []byte("data:")) {
-		line = bytes.TrimSpace(line[5:])
-		if len(line) == 0 || bytes.Equal(line, []byte("[DONE]")) {
-			return
-		}
-	}
-	if line[0] != '{' {
-		return
-	}
-	var doc map[string]any
-	if json.Unmarshal(line, &doc) != nil {
-		return
-	}
-	o.inspectDocLocked(doc)
-}
-
-func (o *messagesThinkingObserver) inspectDocLocked(doc map[string]any) {
-	if sr, _ := doc["stop_reason"].(string); sr != "" {
-		o.stopReason = sr
-	}
-	if dl, ok := doc["delta"].(map[string]any); ok {
-		if sr, _ := dl["stop_reason"].(string); sr != "" {
-			o.stopReason = sr
-		}
-		if dt, _ := dl["type"].(string); dt == "thinking_delta" {
-			if txt, _ := dl["thinking"].(string); txt != "" {
-				o.thinkingChars += len(txt)
-			}
-		}
-	}
-	if cb, ok := doc["content_block"].(map[string]any); ok {
-		if bt, _ := cb["type"].(string); bt == "tool_use" {
-			o.sawToolUse = true
-		}
-	}
-	if content, ok := doc["content"].([]any); ok {
-		for _, item := range content {
-			bm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			bt, _ := bm["type"].(string)
-			switch bt {
-			case "tool_use":
-				o.sawToolUse = true
-			case "thinking":
-				if txt, _ := bm["thinking"].(string); txt != "" {
-					o.thinkingChars += len(txt)
-				}
-			}
-		}
-	}
-	o.extractReasoningUsageLocked(doc)
-	if msg, ok := doc["message"].(map[string]any); ok {
-		o.extractReasoningUsageLocked(msg)
-	}
-}
-
-func (o *messagesThinkingObserver) extractReasoningUsageLocked(doc map[string]any) {
-	u, ok := doc["usage"].(map[string]any)
-	if !ok {
-		return
-	}
-	if oc, ok := u["opencode"].(map[string]any); ok {
-		if toks, ok := oc["tokens"].(map[string]any); ok {
-			if rv, ok := toks["reasoning"].(float64); ok && int(rv) > o.reasoningTokens {
-				o.reasoningTokens = int(rv)
-			}
-		}
-	}
-	if rv, ok := u["reasoning_tokens"].(float64); ok && int(rv) > o.reasoningTokens {
-		o.reasoningTokens = int(rv)
-	}
-}
-
-func (o *messagesThinkingObserver) shouldTrip() (bool, string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if !o.lineOversized && len(o.buf) > 0 {
-		o.processLineLocked(o.buf)
-		o.buf = o.buf[:0]
-	}
-	if o.stopReason == "max_tokens" && !o.sawToolUse {
-		return true, "thinking_recovery=next_turn_only (max_tokens without tool_use)"
-	}
-	return false, ""
 }
 
 // sanitizeCrossModelHistory strips model-specific cryptographic reasoning/thinking signature

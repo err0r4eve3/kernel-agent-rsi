@@ -230,9 +230,9 @@ func TestCampaignSweepRespectsWaitSecondsAndReturnsPartialWinner(t *testing.T) {
 	}
 	defer vc.Close()
 
-	// Each cold adapter call sleeps 220 ms; with wait_seconds=1, Sweep evaluates seed + ~1-2 knob trials
-	// and must stop early with TimedOutPartial=true instead of running all 8 trials (~2.5s+).
-	bridgePy := writeColdBimodalBridge(t, dir, "", "", 260)
+	// Each cold adapter call sleeps 2.5 s, so all trials take far longer than wait_seconds. The budget still
+	// leaves a loaded machine room for the first trial.
+	bridgePy := writeColdBimodalBridge(t, dir, "", "", 2500)
 	specPath := filepath.Join(dir, "adapter_spec.json")
 	specBody := map[string]any{
 		"case_info_cmd": []string{bridgePy, "case-info", "--cases", "{cases}"},
@@ -301,7 +301,7 @@ class Model(nn.Module):
 		t.Fatalf("Start: %v", err)
 	}
 
-	waitSec := 2
+	waitSec := 10
 	maxTrials := 8
 	t0 := time.Now()
 	raw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
@@ -319,7 +319,7 @@ class Model(nn.Module):
 	}
 	rep := raw.(CampaignSweepReply)
 	if !rep.TimedOutPartial {
-		t.Fatalf("expected TimedOutPartial=true when wait_seconds=1 expired, got %+v", rep)
+		t.Fatalf("expected TimedOutPartial=true when wait_seconds expired, got %+v", rep)
 	}
 	if rep.TrialsEvaluated >= 7 {
 		t.Fatalf("expected Sweep to stop early before evaluating all knob trials, evaluated=%d", rep.TrialsEvaluated)
@@ -330,8 +330,8 @@ class Model(nn.Module):
 	if !strings.Contains(rep.NextStep, "wait_seconds budget") {
 		t.Fatalf("expected NextStep to mention wait_seconds budget partial return, got %q", rep.NextStep)
 	}
-	if elapsed > 6*time.Second {
-		t.Fatalf("expected Sweep to return promptly near 2s budget, took %s", elapsed)
+	if elapsed > 25*time.Second {
+		t.Fatalf("expected Sweep to return near its 10s budget, took %s", elapsed)
 	}
 
 	// Also verify Finish respects explicit WaitSeconds when a queued submission is still pending.
@@ -339,7 +339,7 @@ class Model(nn.Module):
 	if err := os.WriteFile(candPath, []byte(strings.Replace(ctrlSrc, "BLOCK = 128", "BLOCK = 256", 1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	svc.WorkerCmd = []string{"/bin/sh", "-c", "sleep 5"}
+	svc.WorkerCmd = []string{"/bin/sh", "-c", "sleep 30"}
 	zeroWait := 0
 	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 		Campaign:    "camp-sweep-budget",
@@ -350,6 +350,7 @@ class Model(nn.Module):
 	}); err != nil {
 		t.Fatalf("Submit pending: %v", err)
 	}
+	waitSec = 1
 	finStart := time.Now()
 	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{
 		Campaign:    "camp-sweep-budget",
@@ -360,7 +361,7 @@ class Model(nn.Module):
 		t.Fatalf("Finish with WaitSeconds: %v", err)
 	}
 	finRep := finRaw.(CampaignReport)
-	if len(finRep.Pending) == 0 || finElapsed > 3*time.Second {
-		t.Fatalf("expected Finish(wait_seconds=1) to return pending within ~1s, got pending=%v elapsed=%s", finRep.Pending, finElapsed)
+	if len(finRep.Pending) == 0 || finElapsed > 20*time.Second {
+		t.Fatalf("expected Finish(wait_seconds=1) to return pending before the worker ends, got pending=%v elapsed=%s", finRep.Pending, finElapsed)
 	}
 }

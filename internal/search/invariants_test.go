@@ -306,8 +306,8 @@ func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
 		}
 		return false
 	})
-	if publicCount > 36 {
-		t.Fatalf("OptimizeConfig exposes %d public JSON fields (limit 36)", publicCount)
+	if publicCount > 37 { // 37: kb_holdout_same_task
+		t.Fatalf("OptimizeConfig exposes %d public JSON fields (limit 37)", publicCount)
 	}
 	// Hidden defaults must survive JSON roundtrip when pre-seeded with DefaultCampaignOptimizeConfig().
 	roundtrip := CampaignSpec{Optimize: DefaultCampaignOptimizeConfig()}

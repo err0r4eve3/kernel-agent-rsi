@@ -74,7 +74,8 @@ type agentLauncher struct {
 	prefixLeadDone       chan struct{}
 	prefixLeadOnce       *sync.Once
 
-	snapshot string // optional compact turn-1 snapshot rendered right before launching a session
+	gateway  *gateway.Gateway // set while the launcher runs its own model proxy
+	snapshot string           // optional compact turn-1 snapshot rendered right before launching a session
 }
 
 // sessionRecord is one line of sessions/sessions.jsonl in the campaign directory.
@@ -87,7 +88,11 @@ type sessionRecord struct {
 	ExitCode    int             `json:"exit_code"`
 	Error       string          `json:"error,omitempty"`
 	Submissions int             `json:"submissions"`     // made during this session
-	Usage       json.RawMessage `json:"usage,omitempty"` // tokens, when the agent reports them
+	Usage       json.RawMessage `json:"usage,omitempty"` // tokens, from the agent or from the gateway
+	UsageSource string          `json:"usage_source,omitempty"`
+	Requests    int             `json:"requests,omitempty"`             // model requests with known usage, seen by the gateway
+	Unmetered   int             `json:"unmetered_requests,omitempty"`   // complete replies without usage
+	Interrupted int             `json:"interrupted_requests,omitempty"` // replies cut off before their usage
 	Log         string          `json:"log"`
 }
 
@@ -736,7 +741,7 @@ func (l *agentLauncher) gatewayRouteStatePath() string {
 	return search.WorkerRouteStatePath(filepath.Join(l.service.Root, l.campaign), widStr)
 }
 
-func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, error) {
+func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gateway, []string, error) {
 	rawUp := strings.TrimSpace(l.proxyUpstream)
 	if rawUp == "" || l.service == nil || l.campaign == "" {
 		return nil, nil, nil
@@ -764,7 +769,9 @@ func (l *agentLauncher) startModelSwitchProxy() (*gateway.Gateway, []string, err
 			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
 		}
 	}
+	deadline, _ := ctx.Deadline()
 	gw, err := gateway.Start(gateway.Config{
+		Deadline: deadline,
 		Rules: []gateway.EgressRule{{
 			Hostnames:      []string{logicalHost},
 			Upstream:       rawUp,
@@ -944,12 +951,13 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		return fmt.Errorf("open campaign session lock %s (%s): %w", l.campaign, lockName, err)
 	}
 	defer unlock()
-	gw, proxyEnv, err := l.startModelSwitchProxy()
+	gw, proxyEnv, err := l.startModelSwitchProxy(ctx)
 	if err != nil {
 		return err
 	}
 	if gw != nil {
-		defer gw.Close()
+		l.gateway = gw
+		defer func() { l.gateway = nil; _ = gw.Close() }()
 	}
 
 	mcpFile := "mcp.json"
@@ -1349,14 +1357,15 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	})
 	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, normalizedSessionUsageJSON(rec.Log, res.Stdout)
 	malformed := hasMalformedToolJSONEvent(res.Stdout) || hasMalformedToolJSONEvent(res.Stderr)
-	if !malformed && gwAuditPath != "" {
+	if gwAuditPath != "" {
+		if l.gateway != nil && !l.gateway.WaitIdle(5*time.Second) {
+			fmt.Fprintf(os.Stderr, "session %d: a model request is still open; its tokens are not counted\n", rec.Session)
+		}
 		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil && len(evs) > prevAuditEvents {
-			for _, gev := range evs[prevAuditEvents:] {
-				if gev.ErrorKind == "malformed_tool_json" {
-					malformed = true
-					break
-				}
-			}
+			rec.useGatewayUsage(search.MeterGatewayEvents(evs[prevAuditEvents:]))
+			malformed = malformed || slices.ContainsFunc(evs[prevAuditEvents:], func(e gateway.AuditEvent) bool {
+				return e.ErrorKind == "malformed_tool_json"
+			})
 		}
 	}
 	if malformed && l.service != nil && l.campaign != "" {
@@ -1380,8 +1389,28 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	return err
 }
 
-// normalizedSessionUsageJSON delegates token accounting to datarsi.ParseSessionLogUsage so Claude
-// and Codex session logs produce one canonical cache-aware usage object in sessions.jsonl.
+// useGatewayUsage takes the gateway's token count unless the agent reported more. A killed agent
+// reports nothing, and some upstreams send zeros until the last event of a reply.
+func (r *sessionRecord) useGatewayUsage(m search.GatewayMeter) {
+	r.Requests, r.Unmetered, r.Interrupted = m.Tokens.APICalls, m.Unmetered, m.Interrupted
+	own := datarsi.ParseUsageJSON(r.Usage)
+	ownBilled := datarsi.BilledEquivalentTokens(own.UncachedInputTokens, own.CacheCreationTokens, own.CacheReadTokens, own.OutputTokens)
+	if m.Tokens.APICalls == 0 || (m.Unmetered > 0 && ownBilled > m.Billed()) {
+		return
+	}
+	r.Usage, r.UsageSource = usageJSON(m.Tokens), datarsi.UsageSourceGateway
+}
+
+func usageJSON(led datarsi.SessionTokenLedger) json.RawMessage {
+	b, _ := json.Marshal(map[string]int{
+		"input_tokens":                led.UncachedInputTokens,
+		"cache_creation_input_tokens": led.CacheCreationTokens,
+		"cache_read_input_tokens":     led.CacheReadTokens,
+		"output_tokens":               led.OutputTokens,
+	})
+	return b
+}
+
 type prefixLeadWriter struct {
 	dst       *os.File
 	once      *sync.Once
@@ -1462,18 +1491,11 @@ func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel strin
 	return alt, relayModel(primaryAgent, primaryModel, alt), true
 }
 
+// normalizedSessionUsageJSON reads the agent's own token count from its log, or else from its output.
 func normalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {
 	if logPath != "" {
 		if led, ok := datarsi.ParseSessionLogUsage(logPath); ok {
-			b, err := json.Marshal(map[string]int{
-				"input_tokens":                led.UncachedInputTokens,
-				"cache_creation_input_tokens": led.CacheCreationTokens,
-				"cache_read_input_tokens":     led.CacheReadTokens,
-				"output_tokens":               led.OutputTokens,
-			})
-			if err == nil {
-				return b
-			}
+			return usageJSON(led)
 		}
 	}
 	return reportedUsage(stdout)

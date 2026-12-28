@@ -1,8 +1,10 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -238,30 +241,18 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 			rc.Jobs, hangingJobs, rc.SkippedPreflight, campProbes))
 	}
 
-	// 6. Session token ledger parity between CampaignEfficiency and DataRSI trajectory_audit.
+	// 6. Session tokens: every working session is counted, the two ledgers agree, and neither is below
+	// what the gateway saw.
 	eff := ComputeCampaignEfficiency(campDir, subs)
 	tAudits, aerr := datarsi.AuditCampaignTrajectories(ctx, db, db.Path(), campaignID)
-	tokenParityOK := true
-	tokenDetail := "no sessions recorded"
-	if eff != nil && eff.SessionsRun > 0 {
-		effBilled := datarsi.BilledEquivalentTokens(eff.UncachedInputTokens, eff.CacheCreationTokens, eff.CachedInputTokens, eff.OutputTokens)
-		var tokLed *datarsi.SessionTokenLedger
-		if aerr == nil && len(tAudits) > 0 {
-			tokLed = tAudits[0].Tokens
-		}
-		if tokLed == nil {
-			if effBilled > 0 {
-				tokenParityOK = false
-				tokenDetail = fmt.Sprintf("efficiency billed=%.1f but trajectory_audit session_tokens is nil (err=%v)", effBilled, aerr)
-			} else {
-				tokenDetail = fmt.Sprintf("sessions=%d (zero token usage emitted)", eff.SessionsRun)
-			}
-		} else {
-			diff := math.Abs(effBilled - tokLed.BilledEquivalentTokens)
-			tokenParityOK = diff < 0.5
-			tokenDetail = fmt.Sprintf("efficiency_billed=%.1f trajectory_billed=%.1f diff=%.2f",
-				effBilled, tokLed.BilledEquivalentTokens, diff)
-		}
+	var trajBilled float64
+	if aerr == nil && len(tAudits) > 0 && tAudits[0].Tokens != nil {
+		trajBilled = tAudits[0].Tokens.BilledEquivalentTokens
+	}
+	meter, merr := campaignGatewayMeter(campDir)
+	tokenParityOK, tokenDetail := auditSessionTokens(eff, trajBilled, meter)
+	if err := cmp.Or(aerr, merr); err != nil && eff != nil && eff.SessionsRun > 0 {
+		tokenParityOK, tokenDetail = false, fmt.Sprintf("%s; read error: %v", tokenDetail, err)
 	}
 	addCheck("session_token_parity", tokenParityOK, tokenDetail)
 
@@ -413,4 +404,50 @@ func consistentClosure(c store.Campaign, conf *ConfirmOutcome, gate *store.Revie
 	accepted := gate.Confirms(target)
 	rejected := !gate.Passed && (gate.Verdict == "NOT_SUPPORTED" || gate.Verdict == "INVALID_INPUT")
 	return (accepted && stored == target) || (rejected && stored == ""), fmt.Sprintf("target=%q verdict=%q passed=%v stored=%q", target, gate.Verdict, gate.Passed, stored)
+}
+
+// campaignGatewayMeter sums every gateway log of the campaign, one per worker.
+func campaignGatewayMeter(campDir string) (GatewayMeter, error) {
+	paths, err := store.GatewayAuditPaths(campDir)
+	if err != nil {
+		return GatewayMeter{}, err
+	}
+	var all []gateway.AuditEvent
+	for _, p := range paths {
+		evs, err := gateway.ReadAuditLog(p)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return GatewayMeter{}, fmt.Errorf("gateway log %s: %w", filepath.Base(p), err)
+		}
+		all = append(all, evs...)
+	}
+	return MeterGatewayEvents(all), nil
+}
+
+// auditSessionTokens fails when tokens were spent that the campaign ledger does not show.
+func auditSessionTokens(eff *CampaignEfficiency, trajBilled float64, meter GatewayMeter) (bool, string) {
+	if eff == nil || eff.SessionsRun == 0 {
+		return true, "no sessions recorded"
+	}
+	billed, seen := eff.BilledEquivalentTokens, meter.Billed()
+	detail := fmt.Sprintf("sessions=%d efficiency_billed=%.1f trajectory_billed=%.1f gateway_billed=%.1f", eff.SessionsRun, billed, trajBilled, seen)
+	if eff.InterruptedRequests > 0 {
+		detail += fmt.Sprintf("; lower bound: %d interrupted request(s) have no token count", eff.InterruptedRequests)
+	}
+	var bad []string
+	if eff.UnmeteredSessions > 0 {
+		bad = append(bad, fmt.Sprintf("%d session(s) worked but have zero tokens", eff.UnmeteredSessions))
+	}
+	if eff.UnmeteredRequests > 0 {
+		bad = append(bad, fmt.Sprintf("%d complete model repl(ies) carried no token count", eff.UnmeteredRequests))
+	}
+	if math.Abs(billed-trajBilled) >= 0.5 {
+		bad = append(bad, "the two ledgers disagree")
+	}
+	if billed < 0.98*seen {
+		bad = append(bad, "the ledger is below the gateway count")
+	}
+	if len(bad) > 0 {
+		return false, strings.Join(bad, "; ") + "; " + detail
+	}
+	return true, detail
 }

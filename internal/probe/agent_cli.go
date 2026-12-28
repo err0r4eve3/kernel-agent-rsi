@@ -10,6 +10,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
+// agentCLIProbeTimeout bounds one `--version` call. A test on a loaded machine raises it.
+var agentCLIProbeTimeout = 3 * time.Second
+
 // CheckAgentCLIReadiness probes whether the requested coding agent CLIs (e.g. "claude", "codex")
 // are executable and have non-empty auth configuration on the local host without making any
 // network or token-consuming LLM call.
@@ -25,10 +28,10 @@ func CheckAgentCLIReadiness(ctx context.Context, names []string) map[string]bool
 			out[name] = false
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		pctx, cancel := context.WithTimeout(ctx, agentCLIProbeTimeout)
 		res, err := proc.RunIsolated(pctx, proc.RunOptions{
 			Command:        []string{name, "--version"},
-			Timeout:        3 * time.Second,
+			Timeout:        agentCLIProbeTimeout,
 			TermGrace:      time.Second,
 			InheritSecrets: true,
 			GuardOrphans:   true,

@@ -140,8 +140,8 @@ class Model(nn.Module):
 	if startView.Arch != "gfx1100" {
 		t.Fatalf("expected arch=gfx1100, got %q", startView.Arch)
 	}
-	if len(startView.HardwareFacts) < 2 || !strings.Contains(strings.Join(startView.HardwareFacts, " "), "64.0 MiB") {
-		t.Fatalf("expected gfx1100 64.0 MiB on-chip cache hardware_facts, got %+v", startView.HardwareFacts)
+	if len(startView.HardwareFacts) < 2 || !strings.Contains(strings.Join(startView.HardwareFacts, " "), "96.0 MiB") {
+		t.Fatalf("expected gfx1100 96.0 MiB on-chip cache hardware_facts, got %+v", startView.HardwareFacts)
 	}
 	if !strings.Contains(strings.Join(startView.T0Redlines, " "), "KP19") || !strings.Contains(strings.Join(startView.T0Redlines, " "), "raw pre-exp fp32 logits") {
 		t.Fatalf("expected non-CUDA KP19 & monotonic raw pre-exp fp32 logits top-k redlines, got %+v", startView.T0Redlines)

@@ -139,6 +139,10 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 // Keeping this on scheduler_jobs needs no table of its own while feeding GetCampaignUsage.
 const SweepGPUMeterSlot = "sweep-gpu-meter"
 
+// GPULockWaitMeterSlot marks scheduler_jobs rows that meter cross-process GPU lock wait outside
+// campaign_submissions (for example inspectOnce, warm-start profiling, and campaign_sweep).
+const GPULockWaitMeterSlot = "gpu-lock-wait-meter"
+
 // RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so
 // campaign GPU budgets account for sweep trials that never become submissions.
 func (d *DB) RecordSweepGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
@@ -153,6 +157,23 @@ func (d *DB) RecordSweepGPUMillis(ctx context.Context, campaignID, jobID string,
 		State:           "SUCCEEDED",
 		PreflightStatus: "metered",
 		DurationMs:      durationMs,
+	})
+}
+
+// RecordGPULockWaitMillis records lock-wait milliseconds incurred outside a submission row so
+// GetCampaignUsage excludes them from campaign wall-clock budgets while keeping them visible.
+func (d *DB) RecordGPULockWaitMillis(ctx context.Context, campaignID, jobID string, waitMs int64) error {
+	if waitMs <= 0 {
+		return nil
+	}
+	return d.UpsertSchedulerJob(ctx, SchedulerJob{
+		JobID:           jobID,
+		CampaignID:      campaignID,
+		Kind:            "gpu",
+		Slot:            GPULockWaitMeterSlot,
+		State:           "SUCCEEDED",
+		PreflightStatus: "lock_wait",
+		DurationMs:      waitMs,
 	})
 }
 

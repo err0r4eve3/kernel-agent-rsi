@@ -4,7 +4,7 @@ title: Hardware Constraint — 64-Lane Wavefront Portability (MACA / ROCm)
 backend: generic
 tags: [warp64, wavefront, maca, rocm, shuffle, mask, barrier, kp11, kp12, kp13]
 card_type: technique-card
-status: validated
+status: measured
 verified: 2026-12-26
 arch: [maca, c600, gfx942]
 wave_mode: wave64

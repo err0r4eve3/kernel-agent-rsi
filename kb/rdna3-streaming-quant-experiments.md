@@ -5,13 +5,13 @@ backend: triton
 arch: [gfx1100]
 wave_mode: wave32
 card_type: technique-card
-status: validated
+status: measured_single
 verified: 2026-12-28
 sources: [docs/rdna3-common-ops-lessons.md]
 stage: q2_refine
 tags: [rmsnorm, swiglu, silu, fp8, quant, kvcache, streaming, rms_norm, silu_and_mul, per_token_group_quant_fp8, reshape_and_cache]
 derived_from: [rms_norm, silu_and_mul, per_token_group_quant_fp8, reshape_and_cache]
-summary: Use non-persistent flat grids, exact-divisor blocks, multi-row CTAs for narrow rows, .cg on >=32 MiB streams, and branchless FP32->E4M3FNUZ bit-packing.
+summary: Use non-persistent flat grids, exact-divisor blocks, multi-row CTAs for narrow rows, .cg on non-reused streams (tensor >32 MiB / R+W working set >54–96 MiB on 96 MiB IC), and branchless FP32->E4M3FNUZ bit-packing.
 boundary: "RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Verify FP8 format (E4M3FNUZ vs E4M3FN) and non-negative slot contracts before reuse."
 ---
 

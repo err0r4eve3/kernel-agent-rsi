@@ -5,7 +5,7 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "stage": "q2_refine",
-  "status": "validated",
+  "status": "measured_single",
   "derived_from": [
     "muse_swa_qknorm_gated_decode"
   ],

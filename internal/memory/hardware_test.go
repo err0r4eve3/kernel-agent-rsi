@@ -289,8 +289,8 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 		t.Fatalf("got ID %q, want rx7900xtx-gfx1100", p.ID)
 	}
 	mergedArch := p.MergeArchSpec(nil)
-	if mergedArch.L2CacheBytes == nil || *mergedArch.L2CacheBytes != 67108864 {
-		t.Fatalf("expected merged L2CacheBytes=67108864 (64 MiB), got %+v", mergedArch.L2CacheBytes)
+	if mergedArch.L2CacheBytes == nil || *mergedArch.L2CacheBytes != 100663296 {
+		t.Fatalf("expected merged L2CacheBytes=100663296 (96 MiB Infinity Cache), got %+v", mergedArch.L2CacheBytes)
 	}
 	if got := p.Metrics["topology.vgpr_alloc_granule_wave32"].Value; got != 24 {
 		t.Fatalf("expected vgpr_alloc_granule_wave32=24, got %v", got)

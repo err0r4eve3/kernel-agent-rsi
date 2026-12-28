@@ -13,7 +13,7 @@
     "LAUNCH_OVERHEAD_BOUND"
   ],
   "cost_veto": "Switch to native C++ (load_inline or setup.py .so) ONLY after pure Triton stalls (low Mean SOL, >=3 plateaued steps, or losing to torch.compile); enable allow_native_cpp_extension=true with mandatory -Xptxas=-v / -Rpass-analysis=kernel-resource-usage / --dlink-asm resource flags so T0 KP09/KP15/KP35 gates remain enforced.",
-  "status": "validated",
+  "status": "reference",
   "applies_to": {
     "vendor": "generic",
     "arch": [],

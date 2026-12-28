@@ -4,7 +4,7 @@
   "source": "kernel_wiki",
   "schema_version": "karsi-kb-card/v1",
   "type": "anti-strategy",
-  "status": "validated",
+  "status": "measured",
   "applies_to": {
     "vendor": "generic",
     "arch": [],

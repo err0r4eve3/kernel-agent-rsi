@@ -4,7 +4,7 @@
   "source": "kernel_wiki",
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
-  "status": "validated",
+  "status": "measured_single",
   "applies_to": {
     "vendor": "nvidia",
     "arch": [
@@ -31,7 +31,7 @@
   "when_conditions": {
     "when_narrow": "Multimodal 3D section-mapped Rotary Position Embedding (MRoPE) applying shared cos/sin tables across query and key heads on Ada sm_89 (58 SMs, 48 MiB L2, 300 GB/s GDDR6)",
     "when_broad": "Fused token-major Q+K rotary embedding kernels with 3D axis-mapped cos/sin tables on NVIDIA Ada sm_89 GPUs",
-    "boundary": "Do not force eviction_policy='evict_first' on >41 MiB MRoPE streams on Ada sm_89 GDDR6 (spikes NCU lg_throttle to 18.5% and regresses geomean latency), and do not unroll multiple tokens per CTA (TOKENS_PER_CTA >= 2 raises n_regs from 43 to 52, expands PTX instruction count 220->696, and regresses all shapes by ~6.5%)."
+    "boundary": "On Ada sm_89 GDDR6 (48 MiB L2), gate eviction_policy='evict_first' strictly on pure streaming operands whose total read+write working set exceeds 48 MiB: enabling it at >41 MiB (< 48 MiB L2) on MRoPE streams with reused cos/sin spikes NCU lg_throttle to 18.5% and regresses geomean latency (-0.134%). Do not unroll multiple tokens per CTA (TOKENS_PER_CTA >= 2 raises n_regs from 43 to 52, expands PTX instruction count 220->696, and regresses all shapes by ~6.5%)."
   },
   "index_summary": "Fuse Q+K rotation into 1 token/CTA broadcasting 3D axis-mapped cos/sin across all heads (43 regs, 0 spills, 0 B SMEM, 250 GB/s = 83% of L4 peak, 7.08x cold ABBA vs ref / 1.14x vs torch.compile). Specialize contiguous constexpr strides and overlap Q/K loads upfront to clear NCU mio_throttle (13.2%->0%) and lg_throttle (13.1%->0%).",
   "payload": {

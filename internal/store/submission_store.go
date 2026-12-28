@@ -77,6 +77,7 @@ type Submission struct {
 	QuotaExempt        bool                `json:"quota_exempt,omitempty"`
 	ExemptReason       string              `json:"exempt_reason,omitempty"`
 	GPUMillis          int64               `json:"gpu_ms"`
+	GPULockWaitMillis  int64               `json:"gpu_lock_wait_ms,omitempty"`
 	ResultJSON         string              `json:"-"`
 	Reason             string              `json:"reason,omitempty"`
 	CreatedAt          string              `json:"created_at"`
@@ -101,22 +102,24 @@ type CampaignUsage struct {
 	FreeScorePromotions int64 `json:"free_score_promotions,omitempty"`
 	FreeAblations       int64 `json:"free_ablations,omitempty"`
 	GPUMillis           int64 `json:"gpu_ms"`
+	GPULockWaitMillis   int64 `json:"gpu_lock_wait_ms,omitempty"`
 	WallMillis          int64 `json:"wall_ms"`
 }
 
 // SubmissionOutcome is what an evaluation reports back to the ledger.
 type SubmissionOutcome struct {
-	State      string // SubmissionDone, SubmissionInfra or SubmissionVoid
-	Retryable  bool   // the same source may be submitted again, for example after a NOISY verdict
-	ZeroGPUT0  bool   // rejected at T0 static lint/edit rules with zero GPU execution
-	GPUMillis  int64
-	ResultJSON string
-	Reason     string
+	State             string // SubmissionDone, SubmissionInfra or SubmissionVoid
+	Retryable         bool   // the same source may be submitted again, for example after a NOISY verdict
+	ZeroGPUT0         bool   // rejected at T0 static lint/edit rules with zero GPU execution
+	GPUMillis         int64
+	GPULockWaitMillis int64
+	ResultJSON        string
+	Reason            string
 }
 
 const submissionCols = `id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
 	source_ext, family, hypothesis, evidence_refs_json, constituent_parents_json, pruned_source_sha256, injected_context_json, settled_attribution_at,
-	cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, exempt_reason, gpu_ms, result_json, reason,
+	cases_json, state, worker_job, retryable, zero_gpu_t0, quota_exempt, exempt_reason, gpu_ms, gpu_lock_wait_ms, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`
 
 type submissionColPresence struct {
@@ -128,6 +131,7 @@ type submissionColPresence struct {
 	injectedContext    bool
 	settledAt          bool
 	exemptReason       bool
+	gpuLockWait        bool
 }
 
 func formatSubmissionCols(p submissionColPresence) string {
@@ -139,7 +143,7 @@ func formatSubmissionCols(p submissionColPresence) string {
 	}
 	return fmt.Sprintf(`id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256, source_sha256,
 	source_ext, family, hypothesis, %s, %s, %s, %s, %s,
-	cases_json, state, worker_job, retryable, %s, %s, %s, gpu_ms, result_json, reason,
+	cases_json, state, worker_job, retryable, %s, %s, %s, gpu_ms, %s, result_json, reason,
 	created_at, COALESCE(started_at, ''), COALESCE(finished_at, '')`,
 		sel(p.evidenceRefs, "evidence_refs_json", "'[]'"),
 		sel(p.constituentParents, "constituent_parents_json", "'[]'"),
@@ -149,6 +153,7 @@ func formatSubmissionCols(p submissionColPresence) string {
 		sel(p.zeroGPUT0, "zero_gpu_t0", "0"),
 		sel(p.quotaExempt, "quota_exempt", "0"),
 		sel(p.exemptReason, "exempt_reason", "''"),
+		sel(p.gpuLockWait, "gpu_lock_wait_ms", "0"),
 	)
 }
 func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error) {
@@ -157,7 +162,7 @@ func scanSubmission(row interface{ Scan(dest ...any) error }) (Submission, error
 	var evidenceJSON, parentsJSON, injectedJSON string
 	err := row.Scan(&s.ID, &s.CampaignID, &s.Seq, &s.DedupKey, &s.Attempt, &s.Purpose, &s.ParentID, &s.ParentSHA256, &s.SourceSHA256,
 		&s.SourceExt, &s.Family, &s.Hypothesis, &evidenceJSON, &parentsJSON, &s.PrunedSourceSHA256, &injectedJSON, &s.SettledAt,
-		&s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.ExemptReason, &s.GPUMillis, &s.ResultJSON, &s.Reason,
+		&s.CasesJSON, &s.State, &s.WorkerJob, &retryable, &zeroGPUT0, &quotaExempt, &s.ExemptReason, &s.GPUMillis, &s.GPULockWaitMillis, &s.ResultJSON, &s.Reason,
 		&s.CreatedAt, &s.StartedAt, &s.FinishedAt)
 	s.Retryable = retryable == 1
 	s.ZeroGPUT0 = zeroGPUT0 == 1
@@ -303,7 +308,7 @@ func queryTableHasCols(ctx context.Context, q interface {
 		return submissionColPresence{
 			zeroGPUT0: true, quotaExempt: true, evidenceRefs: true,
 			constituentParents: true, prunedSource: true, injectedContext: true,
-			settledAt: true, exemptReason: true,
+			settledAt: true, exemptReason: true, gpuLockWait: true,
 		}
 	}
 	return submissionColPresence{
@@ -315,17 +320,21 @@ func queryTableHasCols(ctx context.Context, q interface {
 		injectedContext:    cols["injected_context_json"],
 		settledAt:          cols["settled_attribution_at"],
 		exemptReason:       cols["exempt_reason"],
+		gpuLockWait:        cols["gpu_lock_wait_ms"],
 	}
 }
 
 func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
 	p := queryTableHasCols(ctx, q)
-	zCol, pZCol, qCol := "0", "0", "0"
+	zCol, pZCol, qCol, lwCol := "0", "0", "0", "0"
 	if p.zeroGPUT0 {
 		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
 	}
 	if p.quotaExempt {
 		qCol = "quota_exempt"
+	}
+	if p.gpuLockWait {
+		lwCol = "gpu_lock_wait_ms"
 	}
 	var u CampaignUsage
 	var gpuSubs, freeScore, t0Total, ablations int64
@@ -360,11 +369,12 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND %s = 0 THEN 1
 				ELSE 0
 			END), 0),
-			COALESCE(SUM(CASE WHEN state <> 'infra' THEN gpu_ms ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN state <> 'infra' THEN gpu_ms ELSE 0 END), 0),
+			COALESCE(SUM(%s), 0)
 		FROM campaign_submissions
-		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol)
+		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol, lwCol)
 	err := q.QueryRowContext(ctx, query, c.CampaignID).
-		Scan(&gpuSubs, &freeScore, &t0Total, &ablations, &u.GPUMillis)
+		Scan(&gpuSubs, &freeScore, &t0Total, &ablations, &u.GPUMillis, &u.GPULockWaitMillis)
 	if err != nil {
 		return u, err
 	}
@@ -380,6 +390,16 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 			return u, err
 		}
 		u.GPUMillis += sweepGPUMs
+		var schedLockWaitMs int64
+		if err := q.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(duration_ms), 0)
+			FROM scheduler_jobs
+			WHERE campaign_id = ? AND kind = 'gpu' AND slot = ?`,
+			c.CampaignID, GPULockWaitMeterSlot,
+		).Scan(&schedLockWaitMs); err != nil {
+			return u, err
+		}
+		u.GPULockWaitMillis += schedLockWaitMs
 	}
 	u.FreeScorePromotions = freeScore
 	u.T0Exempted = min(t0Total, MaxExemptT0Rejects)
@@ -394,11 +414,13 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 	var closedAt sql.NullString
 	if err := q.QueryRowContext(ctx, `SELECT closed_at FROM campaigns WHERE id = ?`, c.CampaignID).Scan(&closedAt); err == nil && closedAt.Valid && closedAt.String != "" {
 		if closedTime, perr := time.Parse(time.RFC3339Nano, closedAt.String); perr == nil {
-			u.WallMillis = max(int64(0), closedTime.Sub(start).Milliseconds())
+			rawWall := max(int64(0), closedTime.Sub(start).Milliseconds())
+			u.WallMillis = max(int64(0), rawWall-u.GPULockWaitMillis)
 			return u, nil
 		}
 	}
-	u.WallMillis = time.Since(start).Milliseconds()
+	rawWall := max(int64(0), time.Since(start).Milliseconds())
+	u.WallMillis = max(int64(0), rawWall-u.GPULockWaitMillis)
 	return u, nil
 }
 
@@ -586,9 +608,9 @@ func (d *DB) FinishSubmission(ctx context.Context, id string, o SubmissionOutcom
 	changed := false
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
-			UPDATE campaign_submissions SET state = ?, retryable = ?, zero_gpu_t0 = ?, gpu_ms = ?, result_json = ?, reason = ?, finished_at = ?
+			UPDATE campaign_submissions SET state = ?, retryable = ?, zero_gpu_t0 = ?, gpu_ms = ?, gpu_lock_wait_ms = ?, result_json = ?, reason = ?, finished_at = ?
 			WHERE id = ? AND state IN ('queued', 'running')`,
-			o.State, boolToInt(o.Retryable), boolToInt(o.ZeroGPUT0), o.GPUMillis, o.ResultJSON, o.Reason, nowUTC(), id)
+			o.State, boolToInt(o.Retryable), boolToInt(o.ZeroGPUT0), o.GPUMillis, o.GPULockWaitMillis, o.ResultJSON, o.Reason, nowUTC(), id)
 		if err != nil {
 			return err
 		}

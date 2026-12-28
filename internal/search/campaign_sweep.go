@@ -15,12 +15,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
@@ -395,7 +397,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 	}
 
-	err = r.withDevice(ctx, func(lctx context.Context) error {
+	var sweepLockWaitMs atomic.Int64
+	err = r.withDevice(proc.WithLockWaitTracker(ctx, &sweepLockWaitMs), func(lctx context.Context) error {
 		meterSeq := 0
 		lctx = withSweepGPUMeter(lctx, func(elapsed time.Duration) {
 			if o.DB == nil {
@@ -826,6 +829,12 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		_ = activeRoute
 		return nil
 	})
+	if waited := sweepLockWaitMs.Load(); waited > 0 && o.DB != nil {
+		jid := fmt.Sprintf("sweep-lock-%s-%d", o.ID, time.Now().UTC().UnixNano())
+		if merr := o.DB.RecordGPULockWaitMillis(context.WithoutCancel(ctx), o.ID, jid, waited); merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:lock_wait_meter_failed", merr)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

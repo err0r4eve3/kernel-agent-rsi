@@ -35,6 +35,9 @@ impl Default for KbLintConfig {
 
 const VALID_CARD_TYPES: &[&str] = &["technique-card", "anti-strategy", "symptom-card", "doc"];
 const VALID_STATUSES: &[&str] = &[
+    "measured",
+    "measured_single",
+    "reference",
     "validated",
     "reference_only_needs_revalidation",
     "stale_pending_probe_reverify",

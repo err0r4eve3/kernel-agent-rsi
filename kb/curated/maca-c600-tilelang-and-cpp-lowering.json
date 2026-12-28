@@ -11,8 +11,8 @@
     "LOW_OCCUPANCY_UNDERUTILIZED",
     "MEM_BANDWIDTH_BOUND"
   ],
-  "cost_veto": "Stop editing DSL knobs when mxcc --dlink-asm emits identical code or persistent spills; do not index 2D register double-buffers with runtime ks&1.",
-  "status": "validated",
+  "cost_veto": "Stop editing DSL knobs when mxcc --dlink-asm emits identical code or persistent spills; do not index 2D register double-buffers with runtime ks&1; do not rely on stalled tilelang-metax for FP8/V3.2 paths.",
+  "status": "measured_single",
   "applies_to": {
     "vendor": "maca",
     "arch": [
@@ -54,8 +54,8 @@
   "payload": {
     "failure_category": "dsl_compiler_ceiling_and_gvmcnt_spill",
     "symptom_or_when_to_use": "High-level Triton or TileLang edits stagnate below memory/compute roofline, register spills persist across tile sweeps, or latency stays flat across schedule flag changes.",
-    "mechanism": "TileLang-MetaX exposes explicit Shared/Fragment/pipeline abstractions for rapid prototyping, while mxcc lowers MACA C++ with strict hazards: (1) runtime ks&1 indexing on LoadBuffer[2][N]/BMma[2][N] forces ~10x local memory spill; (2) partial __builtin_mxc_arrive_gvmcnt(N>0) without asm volatile(\"\") barriers allows compiler reordering or stale reads; (3) routing thread-private operands through WSM adds unnecessary ds/sync latency compared to 128-bit Direct Register-Fragment Load. Auditing final mxcc --dlink-asm text detects canonical no-op edits before wasting GPU timing.",
-    "procedure_or_alternative": "First prototype in TileLang-MetaX or Triton with explicit strides and <=32 KiB WSM. When stuck >=2 barren turns or hitting persistent spills, escalate to native MACA C++ (flags: -O3 --offload-arch=xcore1500 -mllvm -metaxgpu-disable-bsm-offset=0 -mllvm -metaxgpu-force-global-saddr=1 -Rpass-analysis=kernel-resource-usage -fgpu-rdc --dlink-asm). Unroll double-buffer stages using compile-time [0]/[1] literals, separate synchronous scalar loads from async gvmcnt queues, and use 1-arg __launch_bounds__(maxThreads).",
+    "mechanism": "FlagTree Triton/TLE is the primary Stage-1 DSL on C600; tilelang-metax upstream stalled in 2026-10 with open FP8/V3.2 backend gaps (#27/#28/#30/#32) and reached only 50.2% of mcBLAS (117.25 vs 233.60 TFLOPS) on C500 MoE GEMM, so restrict it to xcore1000 BF16 prototyping. When escalating to native MXMACA C++ (use setup.py: 4.87 ms vs cpp_extension.load 7.05 ms on C600 oproj-T2048), mxcc enforces strict hazards: (1) runtime ks&1 indexing on LoadBuffer[2][N]/BMma[2][N] forces ~10x local memory spill; (2) partial __builtin_mxc_arrive_gvmcnt(N>0) without asm volatile(\"\") barriers allows compiler reordering or stale reads; (3) routing thread-private operands through WSM adds unnecessary ds/sync latency compared to 128-bit Direct Register-Fragment Load. Auditing final mxcc --dlink-asm text detects canonical no-op edits before wasting GPU timing.",
+    "procedure_or_alternative": "First prototype in FlagTree Triton/TLE (or native MXMACA C++ via setup.py; keep tilelang-metax only for xcore1000 BF16 prototype reference) with explicit strides and <=64 KiB WSM on C600-A (<=32 KiB on 64 KiB xcore1000 pools). When stuck >=2 barren turns or hitting persistent spills, escalate to native MACA C++ (flags: -O3 --offload-arch=xcore1500 -mllvm -metaxgpu-disable-bsm-offset=0 -mllvm -metaxgpu-force-global-saddr=1 -Rpass-analysis=kernel-resource-usage -fgpu-rdc --dlink-asm). Unroll double-buffer stages using compile-time [0]/[1] literals, separate synchronous scalar loads from async gvmcnt queues, and use 1-arg __launch_bounds__(maxThreads).",
     "memory_and_do_no_harm_contract": "Never mix synchronous scalar loads into async gvmcnt waits (KP30), preserve snop 0 MMA-VALU hazard barriers, and isolate TORCH_EXTENSIONS_DIR per source SHA-256 to prevent stale .so shadowing."
   },
   "provenance": {

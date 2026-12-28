@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -611,23 +612,71 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 		return Evaluation{}, err
 	}
 	runCtx := ctx
+	var lockWaitMs atomic.Int64
+	var budgetTimedOut atomic.Bool
+	var stopWatchdog func()
 	if bounded {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, limit)
-		defer cancel()
+		runCtx, cancel = context.WithCancel(ctx)
+		watchDone := runCtx.Done()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			limitMs := limit.Milliseconds()
+			startWatch := time.Now()
+			timer := time.NewTimer(limit)
+			defer timer.Stop()
+			for {
+				select {
+				case <-watchDone:
+					return
+				case <-timer.C:
+					netMs := time.Since(startWatch).Milliseconds() - lockWaitMs.Load()
+					if netMs >= limitMs {
+						budgetTimedOut.Store(true)
+						cancel()
+						return
+					}
+					rem := time.Duration(limitMs-netMs) * time.Millisecond
+					if rem < time.Millisecond {
+						rem = time.Millisecond
+					}
+					timer.Reset(rem)
+				}
+			}
+		}()
+		stopWatchdog = func() {
+			cancel()
+			<-done
+		}
 	}
+	runCtx = proc.WithLockWaitTracker(runCtx, &lockWaitMs)
 	start := time.Now()
 	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
-	if out.GPUMillis == 0 && !out.ZeroGPUT0 {
-		out.GPUMillis = time.Since(start).Milliseconds()
+	if stopWatchdog != nil {
+		stopWatchdog()
+	}
+	waited := lockWaitMs.Load()
+	out.GPULockWaitMillis += waited
+	if !out.ZeroGPUT0 {
+		if out.GPUMillis == 0 {
+			out.GPUMillis = time.Since(start).Milliseconds()
+		}
+		if waited > 0 && out.GPUMillis > 0 {
+			out.GPUMillis = max(int64(1), out.GPUMillis-waited)
+		}
 	}
 	switch sealErr := l.VerifySealed(ctx, s); {
 	case sealErr != nil:
 		return refuse(store.SubmissionVoid, sealErr.Error(), out.GPUMillis)
-	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-		return refuse(store.SubmissionVoid, "stopped: the campaign's time budget ran out during this evaluation", out.GPUMillis)
+	case budgetTimedOut.Load() || errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		ev, _ := refuse(store.SubmissionVoid, "stopped: the campaign's time budget ran out during this evaluation", out.GPUMillis)
+		ev.GPULockWaitMillis = out.GPULockWaitMillis
+		return ev, nil
 	case evalErr != nil:
-		return refuse(store.SubmissionInfra, evalErr.Error(), out.GPUMillis)
+		ev, _ := refuse(store.SubmissionInfra, evalErr.Error(), out.GPUMillis)
+		ev.GPULockWaitMillis = out.GPULockWaitMillis
+		return ev, nil
 	case out.State == "":
 		out.State = store.SubmissionDone
 	}

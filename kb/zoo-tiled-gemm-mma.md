@@ -4,7 +4,7 @@ title: Kernel Zoo — Tiled GEMM, Block-Scale Soft-FP8 & Multi-Regime Dispatch
 backend: generic
 tags: [gemm, matmul, mma, tensor-core, wmma, fp8, soft-fp8, block-scale, tiling, epilogue, cutlass, triton]
 card_type: technique-card
-status: validated
+status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not pick oversized MMA tiles when M/N dimensions are tiny and wave quantization dominates latency."

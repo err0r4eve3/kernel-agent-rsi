@@ -4,7 +4,7 @@ title: Kernel Zoo — Fused RMSNorm / Warp Reduction
 backend: generic
 tags: [rmsnorm, layernorm, reduction, warp-shuffle, fusion]
 card_type: technique-card
-status: validated
+status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not use single-CTA row reductions when hidden dimension exceeds register/shared capacity and forces spills."

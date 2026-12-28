@@ -11,8 +11,8 @@
     "LOW_OCCUPANCY_UNDERUTILIZED",
     "REGISTER_OR_SRAM_SPILL"
   ],
-  "cost_veto": "Never transfer CUDA 99 KiB SMEM or C500 xcore1000 parameters blindly onto C600 xcore1500; respect the 32 KiB per-CTA dual-residency cliff and 2 MiB on-chip L2 boundary.",
-  "status": "validated",
+  "cost_veto": "Never transfer CUDA 99 KiB SMEM or C500 xcore1000 parameters blindly onto C600 xcore1500; respect the 64 KiB/CTA 2-CTA residency line on C600-A's 128 KiB opt-in pool (32 KiB/CTA on 64 KiB xcore1000/default pools) and 2 MiB on-chip L2 boundary.",
+  "status": "measured_single",
   "applies_to": {
     "vendor": "maca",
     "arch": [
@@ -55,8 +55,8 @@
   "payload": {
     "failure_category": "c600_occupancy_cliff_and_cross_gen_parameter_bleed",
     "symptom_or_when_to_use": "Starting any C600 (xcore1500) kernel campaign or diagnosing a flat plateau after increasing tile size, num_stages, or shared/WSM double-buffering.",
-    "mechanism": "Verified on hardware/profiles/c600-xcore1500.json: C600-A has 32 CUs, Wave64 (64 lanes/wave), max 2048 threads/CU, 16 blocks/CU, 131072 MT/ST regs/CU, 128 KiB WSM/CU (64 KiB/CTA practical ceiling), 2 MiB L2 cache, ~5.35 us batched launch floor, ~822 GB/s copy bandwidth (read+write), and ~122.4 TFLOPS BF16 peak. Crossing 64 KiB WSM/CTA on the C600-A 128 KiB pool (32 KiB on 64 KiB pools) drops residency from 2+ CTAs to 1 CTA; crossing MTreg cliffs or introducing stack spills collapses latency hidability. Working sets under ~1.7 MiB stay resident in the 2 MiB L2.",
-    "procedure_or_alternative": "Anchor grid sizing to runtime prop.multiProcessorCount (32 on C600-A). For kernels below ~15 us, target launch overhead and wave fusion first. Keep per-CTA WSM <= 32 KiB when multi-CTA latency hiding matters, and verify MTreg/STreg/WSM/spill deltas from mxcc --dlink-asm after each edit.",
+    "mechanism": "Verified on hardware/profiles/c600-xcore1500.json: C600-A has 32 CUs, Wave64 (64 lanes/wave), max 2048 threads/CU, 16 blocks/CU, 131072 MT/ST regs/CU, 128 KiB WSM/block opt-in and 128 KiB WSM/CU (131072 B measured by mcGetDeviceProperties; 64 KiB/CTA is C500 xcore1000's cap, not C600-A's), 2 MiB L2 cache, ~5.35 us batched launch floor, ~822 GB/s copy bandwidth (read+write), and ~122.4 TFLOPS BF16 peak. Crossing 64 KiB WSM/CTA on the C600-A 128 KiB pool (32 KiB on 64 KiB pools) drops residency from 2+ CTAs to 1 CTA; crossing MTreg cliffs or introducing stack spills collapses latency hidability. Working sets under ~1.7 MiB stay resident in the 2 MiB L2.",
+    "procedure_or_alternative": "Anchor grid sizing to runtime prop.multiProcessorCount (32 on C600-A). For kernels below ~15 us, target launch overhead and wave fusion first. Keep per-CTA WSM <= 64 KiB on C600-A (<= 32 KiB on 64 KiB default/xcore1000 pools) when multi-CTA latency hiding matters, and verify MTreg/STreg/WSM/spill deltas from mxcc --dlink-asm after each edit.",
     "memory_and_do_no_harm_contract": "Always read real ceilings from hardware/profiles/c600-xcore1500.json via --arch-spec; never hardcode C500 xcore1000 or NVIDIA SM counts (KP23)."
   },
   "provenance": {

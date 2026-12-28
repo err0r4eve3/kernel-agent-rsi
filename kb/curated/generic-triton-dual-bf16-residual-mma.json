@@ -10,7 +10,7 @@
     "precision_fail",
     "high_cancellation"
   ],
-  "status": "validated",
+  "status": "measured",
   "applies_to": {
     "vendor": "generic",
     "arch": [],

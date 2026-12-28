@@ -4,7 +4,7 @@ title: Kernel Zoo — Compressed/Hybrid Attention (CSA/HCA/Linear) & Static Grap
 backend: generic
 tags: [flash_mla, csa, hca, dsa, mhc, fp4, kv-cache, graph-capture, ragged-metadata, deepseek-v4, linear-attention, engram]
 card_type: technique-card
-status: validated
+status: reference
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not reuse fixed sparse block tables when ragged sequence metadata shifts across batches or graph capture."

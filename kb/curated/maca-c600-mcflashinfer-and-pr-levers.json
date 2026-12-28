@@ -12,7 +12,7 @@
     "LAUNCH_OVERHEAD_BOUND"
   ],
   "cost_veto": "Never allocate temporary workspace tensors inside hot forward calls (breaks Graph capture); avoid dual-kernel Split-KV on short decode sequences (kv_len <= 1024).",
-  "status": "validated",
+  "status": "reference",
   "applies_to": {
     "vendor": "maca",
     "arch": [
@@ -54,7 +54,7 @@
   "payload": {
     "failure_category": "dispatch_overhead_and_non_graph_safe_hot_path",
     "symptom_or_when_to_use": "Custom C600 MLA/MoE kernel loses to McFlashInfer/FlashMLA on short sequences, fails Graph replay due to per-call allocations, or drifts numerically on wide dynamic-range activations.",
-    "mechanism": "Distilled offline from McFlashInfer, MetaX FlashMLA, and DeepSeek FlashMLA/DeepGEMM optimization patterns: (1) MLA packs 16 MQA query heads sharing one 512+64 compressed KV page into a single CTA so KV loads are reused 16x; (2) short sequences (kv_len <= 1024) are launch-bound under 2-kernel Split-KV and win with a single fused kernel; (3) mapping the operand-sharing dimension to blockIdx.x aligns concurrent CTAs onto the 2 MiB L2; (4) when unnormalized SwiGLU cancels >30,000:1, triple-BF16 RNE residual split (hi+mid+lo >= 24-bit mantissa) preserves accuracy with zero extra HBM round-trips; (5) Graph-captured serving paths reject kernels that call allocator or host sync inside forward.",
+    "mechanism": "Distilled offline from McFlashInfer, MetaX FlashMLA, and DeepSeek FlashMLA/DeepGEMM optimization patterns: (1) MLA packs 16 MQA query heads sharing one 512+64 compressed KV page into a single CTA so KV loads are reused 16x; (2) short sequences (kv_len <= 1024) are launch-bound under 2-kernel Split-KV and win with a single fused kernel; (3) mapping the operand-sharing dimension to blockIdx.x aligns concurrent CTAs onto the 2 MiB L2; (4) when unnormalized SwiGLU cancels >30,000:1, triple-BF16 RNE residual split (hi+mid+lo = 24 significand / 23 explicit mantissa bits) preserves accuracy with zero extra HBM round-trips; (5) Graph-captured serving paths reject kernels that call allocator or host sync inside forward.",
     "procedure_or_alternative": "Check dispatch boundaries first: tune/reuse single-kernel path for short decode and activate Split-KV only above the launch-overhead crossover, aligning ragged varlen chunks with masked vector loads (no serial O(pid_b) prefix loops). Preallocate all output, LSE, and align buffers outside the timed/Graph-captured function. Verify both consecutive and random sparse top-K index distributions with branchless clamp + -inf score masking.",
     "memory_and_do_no_harm_contract": "Zero per-call torch.empty/mcMalloc allocations in hot forward paths (Graph-Safe); explicitly memset accumulation buffers >= 2 MB on MXMACA (KP22)."
   },

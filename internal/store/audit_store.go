@@ -61,6 +61,7 @@ func migrateToV12(sqlDB *sql.DB) error {
 		{"campaign_submissions", "injected_context_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"campaign_submissions", "settled_attribution_at", "TEXT NOT NULL DEFAULT ''"},
 		{"campaign_submissions", "exempt_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"campaign_submissions", "gpu_lock_wait_ms", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	cache := make(map[string]map[string]bool)
 	for _, sp := range specs {

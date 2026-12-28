@@ -4,7 +4,7 @@ title: Kernel Pattern — Direct Fragment Load, Branchless Clamp Guard & Cold Sc
 backend: generic
 tags: [direct-fragment, branchless, clamp, mask, compiler-serialization, cold-scheduling, flash_mla, dsa, sparse_attn, paged-kv]
 card_type: technique-card
-status: validated
+status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not apply branchless clamp loads without -inf score masking or when index alignment breaks 128-bit coalescing."

@@ -26,7 +26,7 @@
     "max_regs_per_cu": 98304,
     "max_shared_mem_per_cu_bytes": 65536,
     "max_shared_mem_per_workgroup_bytes": 65536,
-    "l2_cache_bytes": 67108864,
+    "l2_cache_bytes": 100663296,
     "num_l2_partitions": 6,
     "reg_alloc_granularity": 24,
     "max_blocks_per_cu": 16,
@@ -58,7 +58,8 @@
       "unit": "threads",
       "scope": "hardware",
       "method": "datasheet",
-      "status": "verified"
+      "status": "verified",
+      "notes": "ROCm HIP WGP-mode reports 2048 threads/MP (16 waves/SIMD x 2 SIMD32/CU x 32 = 1024 threads/CU)."
     },
     "topology.max_regs_per_cu": {
       "key": "topology.max_regs_per_cu",
@@ -79,12 +80,30 @@
     },
     "topology.l2_cache_bytes": {
       "key": "topology.l2_cache_bytes",
-      "value": 67108864,
+      "value": 100663296,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "notes": "RX 7900 XTX has 6 MiB dedicated L2 + 96 MiB Infinity Cache (100663296 B). Measured warm read BW holds 1,466-1,603 GB/s through 96 MiB (1,571 GB/s) and drops to 832 GB/s at 112 MiB."
+    },
+    "topology.dedicated_l2_bytes": {
+      "key": "topology.dedicated_l2_bytes",
+      "value": 6291456,
       "unit": "bytes",
       "scope": "hardware",
       "method": "datasheet",
       "status": "verified",
-      "notes": "RX 7900 XTX has 6 MiB L2 + 96 MiB Infinity Cache (effective >=64 MiB on-package cache residency before 960 GB/s GDDR6)."
+      "notes": "6 MiB dedicated L2 cache sitting in front of the 96 MiB Infinity Cache."
+    },
+    "topology.hip_wgp_multiprocessor_count": {
+      "key": "topology.hip_wgp_multiprocessor_count",
+      "value": 48,
+      "unit": "count",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "notes": "ROCm HIP hipDeviceProp_t reports multiProcessorCount=48 WGPs (2 CUs/WGP = 96 physical CUs), shmPerMP=65536 B, and max_threads_per_cu=2048 at WGP granularity (1024 threads/CU)."
     },
     "topology.num_l2_partitions": {
       "key": "topology.num_l2_partitions",

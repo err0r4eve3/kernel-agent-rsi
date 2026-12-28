@@ -107,6 +107,8 @@
 2. 采集编译资源时必须直接读取当前目标的 `CompiledKernel` 对象；多个候选共用缓存目录时，扫描目录可能误读历史二进制的最大值。同时注意 ROCm Triton 报告的 `n_spills` 是 HIP 每线程局部存储字节数除以 4，反映静态栈空间而非动态访存次数。
 3. 校验初始锁定清单跨目录重映射 `--root` 时，只能匹配受管实验根目录前缀，不能用 `strings.LastIndex(path, "/<campaign-id>/")` 截取，否则外部适配器所在父目录恰好与实验同名时会被误判为本地文件缺失。
 4. 排队等待 GPU 锁的空闲进程如果提前拉满 CPU 线程会导致宿主机 SSH 卡死，应当在拿到锁之后再唤醒计算子进程并限制 OpenMP 线程数；Windows `winHome` 上跨 WSL 的长任务统一通过 WMI 启动，防止 SSH 断开时连带终止实验进程。
+5. **跨算子记忆负迁移边界**：`playbook_bullets` 若不按算子族隔离，在严格同题屏蔽 ABBA 实测中（`winHome` `track4-harness-blind-1226`）呈现明显两极分化——`moe_count_and_sort` 大幅受益（`113.48x -> 421.65x`, H2H `3.398x`），但把 `mla_decode`/`lds_residency` 条目注入到纯访存/RoPE 算子时发生负迁移（`fused_qkv_rope` H2H `0.679x`，`reshape_and_cache` H2H `0.800x`）。此类经验池必须与 `kb/` 的三档证据体系分开治理。
+6. **等 GPU 锁耗时剥离与官方口径边界**：跨进程排队等待 `gpu-*.lock` 的耗时单独记入账本字段 `gpu_lock_wait_ms`（及 `scheduler_jobs` 对应计量槽位），从战役净墙钟 `WallMillis`、启动器死线与 `GPUMillis` 预算中扣除，避免外部占卡导致实验提前超时。内部评测路径启用 200 ms GPU 预载以消除未锁频卡降频偏差；**官方适配器保持原始口径不加预载**，以免偏离官方评分基准。
 
 ---
 

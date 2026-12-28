@@ -5,7 +5,7 @@ backend: triton
 arch: [gfx1100]
 wave_mode: wave32
 card_type: technique-card
-status: validated
+status: measured
 stage: q2_refine
 verified: 2026-12-28
 sources: [docs/rdna3-flash-kernel-lessons.md]

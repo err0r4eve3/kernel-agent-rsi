@@ -200,6 +200,7 @@ type CampaignBudget struct {
 	FreeScorePromotions int64  `json:"free_score_promotions,omitempty"`
 	FreeAblations       int64  `json:"free_ablations,omitempty"`
 	GPUSecondsUsed      int64  `json:"gpu_seconds_used"`
+	GPULockWaitSeconds  int64  `json:"gpu_lock_wait_seconds,omitempty"`
 	MaxGPUSeconds       *int64 `json:"max_gpu_seconds,omitempty"`
 	WallSecondsUsed     int64  `json:"wall_seconds_used"`
 	MaxWallSeconds      *int64 `json:"max_wall_seconds,omitempty"`
@@ -231,6 +232,7 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 		FreeScorePromotions: u.FreeScorePromotions,
 		FreeAblations:       u.FreeAblations,
 		GPUSecondsUsed:      u.GPUMillis / 1000,
+		GPULockWaitSeconds:  u.GPULockWaitMillis / 1000,
 		MaxGPUSeconds:       sec(c.MaxGPUMillis),
 		WallSecondsUsed:     u.WallMillis / 1000,
 		MaxWallSeconds:      sec(c.MaxWallMillis),
@@ -607,19 +609,20 @@ type FailedDirection struct {
 
 // SubmissionView is a submission as the agent sees it.
 type SubmissionView struct {
-	ID           string          `json:"id"`
-	Purpose      string          `json:"purpose"`
-	State        string          `json:"state"`
-	Phase        string          `json:"phase,omitempty"`
-	ElapsedSec   float64         `json:"elapsed_sec,omitempty"`
-	ParentID     string          `json:"parent_id,omitempty"`
-	SourceSHA256 string          `json:"source_sha256"`
-	Family       string          `json:"family,omitempty"`
-	Hypothesis   string          `json:"hypothesis,omitempty"`
-	Cases        json.RawMessage `json:"cases,omitempty"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	GPUMillis    int64           `json:"gpu_ms"`
+	ID                string          `json:"id"`
+	Purpose           string          `json:"purpose"`
+	State             string          `json:"state"`
+	Phase             string          `json:"phase,omitempty"`
+	ElapsedSec        float64         `json:"elapsed_sec,omitempty"`
+	ParentID          string          `json:"parent_id,omitempty"`
+	SourceSHA256      string          `json:"source_sha256"`
+	Family            string          `json:"family,omitempty"`
+	Hypothesis        string          `json:"hypothesis,omitempty"`
+	Cases             json.RawMessage `json:"cases,omitempty"`
+	Result            json.RawMessage `json:"result,omitempty"`
+	Reason            string          `json:"reason,omitempty"`
+	GPUMillis         int64           `json:"gpu_ms"`
+	GPULockWaitMillis int64           `json:"gpu_lock_wait_ms,omitempty"`
 }
 
 func submissionElapsedSec(s store.Submission, now time.Time) float64 {
@@ -646,7 +649,7 @@ func submissionElapsedSec(s store.Submission, now time.Time) float64 {
 func newSubmissionView(s store.Submission) SubmissionView {
 	return SubmissionView{ID: s.ID, Purpose: s.Purpose, State: s.State,
 		ElapsedSec: submissionElapsedSec(s, time.Now()), ParentID: s.ParentID, SourceSHA256: s.SourceSHA256,
-		Family: s.Family, Hypothesis: s.Hypothesis, Reason: s.Reason, GPUMillis: s.GPUMillis}
+		Family: s.Family, Hypothesis: s.Hypothesis, Reason: s.Reason, GPUMillis: s.GPUMillis, GPULockWaitMillis: s.GPULockWaitMillis}
 }
 
 // RegressedCase highlights a shape where the current best candidate is >=2% slower than an earlier verified ledger node.

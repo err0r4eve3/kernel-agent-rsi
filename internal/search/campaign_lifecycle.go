@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -35,10 +37,14 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 	}
 	var inspectWarn error
 	runInspect := func(sctx context.Context) error {
-		lockCtx, cancel := context.WithCancel(sctx) // no deadline: the inspection itself runs under this context
+		var lockWaitMs atomic.Int64
+		lockCtx, cancel := context.WithCancel(proc.WithLockWaitTracker(sctx, &lockWaitMs)) // no deadline: the inspection itself runs under this context
 		defer cancel()
 		timer := time.AfterFunc(inspectTimeout/2, cancel)
 		held, unlock, err := adapter.LockDevice(lockCtx, device)
+		if waited := lockWaitMs.Load(); waited > 0 && db != nil && campaignID != "" {
+			_ = db.RecordGPULockWaitMillis(context.WithoutCancel(sctx), campaignID, fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano()), waited)
+		}
 		if !timer.Stop() && sctx.Err() == nil {
 			if err == nil {
 				unlock()

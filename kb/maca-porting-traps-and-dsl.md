@@ -4,7 +4,7 @@ title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-12)
 backend: maca
 tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, gvmcnt, launch_bounds]
 card_type: anti-strategy
-status: validated
+status: measured
 verified: 2026-12-26
 arch: [maca, xcore1500, c600]
 wave_mode: wave64
@@ -24,7 +24,7 @@ Run static lint (`KP11–KP13`, `KP22–KP26`, `KP29–KP31`) before compiling o
 | `TRAP_05` | Hardcoded NVIDIA SM grid constants (`108`, `132`, `216`, `264`, `78`) | Severe tail wave quantization (up to ~1.9× slower) (`KP23`) | Read `prop.multiProcessorCount` via `mcGetDeviceProperties`; for comm overlap use `k * (N_ap - N_comm)` |
 | `TRAP_06` | `mcMalloc`/`cudaMalloc`/`torch.empty` buffer `>= 2 MB` left unzeroed before `atomicAdd` / Split-K accum | Passes `< 2 MB` unit tests, produces random NaNs in large-context production (`KP22`) | MXMACA only auto-zeroes allocations `< 2 MB`; always call `mcMemsetAsync` or `torch.zeros` |
 | `TRAP_07` | TileLang `T.gemm` with `float16` accum or FlagTree `tl.dot` with `BLOCK_SIZE_M=8` | Compile error or backend ICE (`KP24`/`KP25`) | Force `float32` accumulator in TileLang `T.alloc_fragment`; enforce `BLOCK_M/N/K >= 16` (multiple of 16) in Triton `tl.dot`; avoid `T.serial` reductions |
-| `TRAP_08` | Assuming native FP8 Tensor MMA on `xcore1000` or unverified `xcore1500` | Unsupported op or slow software fallback (public MXMACA manuals omit native FP8 MMA builtins) | Require a local Day-0 Probe before assuming native FP8 MMA on `xcore1500`; default to BF16/FP16 (`16x16x16` + FP32 accum), INT8 W8A8 (`16x16x32i8`), or branchless software FP8→BF16 decode |
+| `TRAP_08` | Assuming native FP8 Tensor MMA beats BF16/software-FP8 on `xcore1000` or `xcore1500` | `xcore1000` lacks public native FP8 MMA; on C600-A `xcore1500`, native FP8 (`13.7 TFLOPS`, `61.25 cyc`) and BF8 (`15.5 TFLOPS`, `54.24 cyc`) builtins compile and pass numerically, but run slower than `mctlass` software FP8 (`16.1 TFLOPS`, `52.199 cyc`) and `3.1–3.6x` slower than native BF16 (`50.0 TFLOPS` 1-wave / `122.42 TFLOPS` 8-wave) | Default to BF16/FP16 (`16x16x16` + FP32 accum), INT8 W8A8 (`16x16x32i8`), or branchless software FP8→BF16 decode; only use native `xcore1500` FP8 MMA if a local microbench beats `mctlass` soft-FP8 |
 | `TRAP_09` | TileLang/MACA `swizzle_bytes > 256` (`512` or `1024`) | WSM shared-memory overflow or instability (`KP26`) | Restrict `swizzle_bytes` to `{64, 128, 256}` |
 | `TRAP_10` | Runtime stage indexing (`ks & 1`, `step % 2`, `^ 1`) on 2D register double-buffers (`LoadBuffer[2][N]`, `BMma[2][N]`) | Forces full local-memory spill under `mxcc` (~10× slowdown) (`KP29`) | Unroll stages with compile-time `0`/`1` literals (macros or `#pragma unroll` prologue loops) |
 | `TRAP_11` | Partial `__builtin_mxc_arrive_gvmcnt(N>0)` in async `LDG_B*` pipeline without compiler barrier, or mixing scalar loads into the queue | Compiler reorders loads across `gvmcnt` wait counts, corrupting data (`KP30`) | Bracket with `STOP_REORDERING()` (`asm volatile("")`) and keep small scale loads synchronous outside the async queue |
@@ -33,7 +33,7 @@ Run static lint (`KP11–KP13`, `KP22–KP26`, `KP29–KP31`) before compiling o
 ## MACA DSL Priority (Autonomous Search)
 - **Stage 1 default**: target `FlagTree Triton/TLE` (also evaluate vendor `mcTriton` `pipeline="cpasync", scenario="mla"`).
 - **Stage 2 escalation**: drop to `McFlashInfer`-style `xcore1000`/`xcore1500` C++ templates only after profiling confirms a compiler ceiling.
-- **Avoid**: investing search effort in `tilelang-metax` FP8/V3.2 paths (publicly stalled with open backend gaps).
+- **Avoid**: investing search effort in `tilelang-metax` FP8/V3.2 paths (upstream stalled 2026-10 with open backend gaps #27/#28/#30/#32; C500 MoE GEMM reached only `50.2%` of `mcBLAS`, `117.25` vs `233.60 TFLOPS`; restrict to `xcore1000` BF16 prototype reference).
 
 ## Additional Wave64 P2P & Triton Safety Rules
 - **P2P AllReduce sync (`custom_all_reduce`)**: never assume 32-lane independent sliding-window signal publishing on Wave64. Have `threadIdx.x < world_size` in one wave issue `__threadfence_system()` + `atomicExch_system` + poll.

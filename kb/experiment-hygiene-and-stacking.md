@@ -4,7 +4,7 @@ title: Discipline — Direct Baseline Stacking, Error-Ratio Gate, Sample Size & 
 backend: generic
 tags: [stacking, baseline, error-ratio, sample-size, bimodal, host-idle, single-variable, hygiene]
 card_type: doc
-status: validated
+status: measured
 verified: 2026-12-26
 ---
 

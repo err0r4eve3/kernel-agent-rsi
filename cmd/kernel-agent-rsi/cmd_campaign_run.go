@@ -1014,24 +1014,72 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		return err
 	}
 	if contract.MaxWallMillis != nil {
-		start, err := time.Parse(time.RFC3339Nano, contract.StartedAt)
-		if err != nil {
+		if _, err := time.Parse(time.RFC3339Nano, contract.StartedAt); err != nil {
 			return fmt.Errorf("campaign start time: %w", err)
 		}
-		deadline := start.Add(time.Duration(*contract.MaxWallMillis) * time.Millisecond)
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, deadline, errCampaignWallBudget)
-		defer cancel()
-		if errors.Is(context.Cause(ctx), errCampaignWallBudget) {
+		checkNetWall := func(qctx context.Context) (int64, error) {
+			qdb, oerr := store.OpenReadOnly(store.CampaignsDBPath(l.service.Root))
+			if oerr != nil {
+				return 0, oerr
+			}
+			defer qdb.Close()
+			u, uerr := qdb.GetCampaignUsage(qctx, l.campaign)
+			if uerr != nil {
+				return 0, uerr
+			}
+			return *contract.MaxWallMillis - u.WallMillis, nil
+		}
+		remMs, rerr := checkNetWall(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		if remMs <= 0 {
 			return nil
 		}
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		doneWatch := make(chan struct{})
+		watchExited := make(chan struct{})
+		go func() {
+			defer close(watchExited)
+			wait := time.Duration(remMs) * time.Millisecond
+			if wait > 500*time.Millisecond {
+				wait = 500 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			for {
+				select {
+				case <-doneWatch:
+					return
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					leftMs, qerr := checkNetWall(context.WithoutCancel(ctx))
+					if qerr == nil && leftMs <= 0 {
+						cancel(errCampaignWallBudget)
+						return
+					}
+					next := 500 * time.Millisecond
+					if qerr == nil && leftMs > 0 && time.Duration(leftMs)*time.Millisecond < next {
+						next = time.Duration(leftMs) * time.Millisecond
+					}
+					timer.Reset(max(10*time.Millisecond, next))
+				}
+			}
+		}()
+		defer func() {
+			close(doneWatch)
+			cancel(nil)
+			<-watchExited
+		}()
 	}
 	if l.workers > 1 {
 		err = l.runParallelWorkers(ctx)
 	} else {
 		err = l.runSingleWorker(ctx, 1)
 	}
-	if errors.Is(context.Cause(ctx), errCampaignWallBudget) && errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(context.Cause(ctx), errCampaignWallBudget) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return nil // The outer launcher still has a live context to close the campaign.
 	}
 	return err
@@ -1143,8 +1191,8 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			return err
 		}
 		limit := l.sessionLimit
-		if deadline, ok := ctx.Deadline(); ok && st.Budget.MaxWallSeconds != nil {
-			rem := time.Until(deadline)
+		if st.Budget.MaxWallSeconds != nil {
+			rem := time.Duration(*st.Budget.MaxWallSeconds-st.Budget.WallSecondsUsed) * time.Second
 			if rem <= 0 {
 				fmt.Fprintf(os.Stderr, "wall-clock budget exhausted before session %d\n", first+n)
 				return nil

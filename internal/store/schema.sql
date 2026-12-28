@@ -315,6 +315,7 @@ CREATE TABLE IF NOT EXISTS campaign_submissions (
     quota_exempt INTEGER NOT NULL DEFAULT 0 CHECK (quota_exempt IN (0, 1)),
     exempt_reason TEXT NOT NULL DEFAULT '',
     gpu_ms INTEGER NOT NULL DEFAULT 0,
+    gpu_lock_wait_ms INTEGER NOT NULL DEFAULT 0,
     result_json TEXT NOT NULL DEFAULT '{}',
     reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,

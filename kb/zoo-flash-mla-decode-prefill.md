@@ -11,7 +11,7 @@ when_narrow: DeepSeek MLA operators with shared compressed kv_lora_rank=512 ckv_
 summary: Shared 512+64 latent KV head grouping (BLOCK_H=16), Split-KV wave saturation, and 5D paged pointer arithmetic for DeepSeek MLA.
 tags: [flash_mla, mla, kv_lora_rank, ckv, kpe, deepseek, decode, prefill, split-kv, paged-kv]
 derived_from: [mla_paged_decode, mla_decode_attention, mla_paged_prefill_causal, mla_ragged_prefill_causal]
-status: validated
+status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not apply MLA-512 latent KV layouts to standard GQA/MHA operators without shared latent K/V tensors."

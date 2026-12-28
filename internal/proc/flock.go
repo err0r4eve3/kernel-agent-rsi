@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -22,6 +23,36 @@ const (
 )
 
 type heldSlotsKey struct{}
+type lockWaitTrackerKey struct{}
+
+// WithLockWaitTracker attaches an atomic millisecond counter to ctx that accumulates time spent
+// waiting inside non-reentrant LockSlot acquisitions. Trackers chain so nested scopes both receive
+// the waited duration.
+func WithLockWaitTracker(ctx context.Context, dst *atomic.Int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dst == nil {
+		return ctx
+	}
+	prev, _ := ctx.Value(lockWaitTrackerKey{}).([]*atomic.Int64)
+	next := make([]*atomic.Int64, 0, len(prev)+1)
+	next = append(next, prev...)
+	next = append(next, dst)
+	return context.WithValue(ctx, lockWaitTrackerKey{}, next)
+}
+
+func recordLockWait(ctx context.Context, waitMs int64) {
+	if ctx == nil || waitMs <= 0 {
+		return
+	}
+	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*atomic.Int64)
+	for _, tr := range trackers {
+		if tr != nil {
+			tr.Add(waitMs)
+		}
+	}
+}
 
 var processSlots sync.Map
 
@@ -183,20 +214,24 @@ func LockSlot(ctx context.Context, slot string) (context.Context, func(), error)
 	if aerr != nil {
 		absDir = dir
 	}
+	waitStart := time.Now()
 	memKey := absDir + "::" + token
 	v, _ := processSlots.LoadOrStore(memKey, make(chan struct{}, 1))
 	ch := v.(chan struct{})
 	select {
 	case ch <- struct{}{}:
 	case <-ctx.Done():
+		recordLockWait(ctx, time.Since(waitStart).Milliseconds())
 		return ctx, nil, ctx.Err()
 	}
 	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
 	unlockFile, err := LockFile(ctx, lockPath)
 	if err != nil {
 		<-ch
+		recordLockWait(ctx, time.Since(waitStart).Milliseconds())
 		return ctx, nil, err
 	}
+	recordLockWait(ctx, time.Since(waitStart).Milliseconds())
 	now := time.Now()
 	_ = os.Chtimes(lockPath, now, now) // a fresh time keeps /tmp cleaners away from a lock in use
 	prev, _ := ctx.Value(heldSlotsKey{}).([]string)

@@ -4,7 +4,7 @@
   "source": "kernel_wiki",
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
-  "status": "validated",
+  "status": "measured",
   "applies_to": {
     "vendor": "nvidia",
     "arch": [
@@ -40,10 +40,10 @@
     "when_broad": "Single-warp value+index argmax reduction on NVIDIA CUDA GPUs",
     "boundary": "Always select group-max and top-k on raw pre-exp fp32 logits before exp2 softmax weighting; never select on post-exp probabilities where 1-ULP ex2.approx rounding flips near-ties."
   },
-  "index_summary": "On NVIDIA PTX (sm_80+), prefer native 32-bit tl.max(x, axis=0, return_indices=True) on raw pre-exp fp32 logits over 64-bit packed int64 tl.max to avoid emulated 64-bit integer compares and register bloat.",
+  "index_summary": "On NVIDIA PTX (sm_80 measured; sm_86/sm_89/sm_90 ISA-inferred), prefer native 32-bit tl.max(x, axis=0, return_indices=True) on raw pre-exp fp32 logits over 64-bit packed int64 tl.max to avoid emulated 64-bit integer compares and register bloat (1.0531x geomean, +11.03% at 13526x256 on A100 sm_80; opposite of gfx1100 where packed 64-bit wins 6%-18%).",
   "payload": {
     "symptom_or_when_to_use": "64-bit packed int64 top-k reduction inflates PTX register pressure (58 regs vs 38 regs on warm profile) and regresses large-batch E=256 latency on NVIDIA GPUs.",
-    "mechanism": "Unlike AMD RDNA3 (where packed 64-bit reduction beats return_indices by ~6%), NVIDIA PTX has no single-instruction SIMD max.s64: 64-bit tl.max compiles to multi-instruction high/low 32-bit setp comparisons and dual 32-bit shfl.sync instructions while doubling per-element register footprint.",
+    "mechanism": "Controlled A/B measured on A100 sm_80 (1.0531x geomean vs int64_pack, +11.03% at 13526x256, 4.3912x vs ref, 0/923752 flips, CONFIRMED); sm_86/sm_89/sm_90 extension is ISA-inferred from PTX lacking max.s64 (sm_89 L4 runs did not isolate dual32 vs int64_pack). Unlike AMD RDNA3 (where packed 64-bit reduction beats return_indices by 6%-18%), NVIDIA PTX has no single-instruction SIMD max.s64: 64-bit tl.max compiles to multi-instruction high/low 32-bit setp comparisons and dual 32-bit shfl.sync instructions while doubling per-element register footprint.",
     "procedure_or_alternative": "Keep 1D (1 row/CTA, num_warps=1) single-warp reduction on raw pre-exp fp32 logits, merge k=0 row_max, idx0 = tl.max(x, axis=0, return_indices=True) with w_0 = 1.0 / row_sum, mask winners to -inf, and iterate k=1..TOP_K-1 with native 32-bit return_indices=True (which natively enforces lowest-index tie-breaking).",
     "memory_and_do_no_harm_contract": "Always select group-max and top-k on raw pre-exp fp32 logits before exp2 softmax weighting; never select on post-exp probabilities where 1-ULP ex2.approx rounding flips near-ties."
   },

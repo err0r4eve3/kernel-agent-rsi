@@ -15,7 +15,7 @@
     "ONCHIP_L2_WSM_BOUND"
   ],
   "cost_veto": "Three-segment BF16 residual MMA multiplies MMA instructions by up to 3x and increases MTregister pressure; enable ONLY when single-BF16 fails tolerance under heavy cancellation (K>=512 or outlier scales), never proactively in drafts.",
-  "status": "validated",
+  "status": "reference",
   "applies_to": {
     "vendor": "maca",
     "arch": [

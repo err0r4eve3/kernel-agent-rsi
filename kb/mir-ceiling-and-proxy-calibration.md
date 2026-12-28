@@ -4,7 +4,7 @@ title: Diagnostics — Four-Way Ceiling Decomposition, MIR No-Op Gate & Proxy Ca
 backend: generic
 tags: [mir, disassembly, ceiling, decomposition, proxy-calibration, ablation, sweep, canonical-noop, roofline]
 card_type: doc
-status: validated
+status: measured
 verified: 2026-12-26
 ---
 

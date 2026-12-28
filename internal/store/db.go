@@ -21,7 +21,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion tracks the embedded SQLite schema revision via PRAGMA user_version.
-const SchemaVersion = 15
+const SchemaVersion = 16
 
 // DB wraps a single-writer pure-Go SQLite connection (WAL + STRICT + FK + FTS5).
 // Heavy immutable blobs (sources, binaries, paired.json, raw profiles) stay on disk
@@ -109,6 +109,10 @@ func Open(path string) (*DB, error) {
 	if err := migrateToV15(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate v15: %w", err)
+	}
+	if err := migrateToV16(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate v16: %w", err)
 	}
 	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 		_ = sqlDB.Close()
@@ -352,6 +356,21 @@ func migrateToV15(sqlDB *sql.DB) error {
 			if _, err := conn.ExecContext(context.Background(), `ALTER TABLE datarsi_trajectories ADD COLUMN `+c.name+` `+c.ddl); err != nil {
 				return fmt.Errorf("add column %s: %w", c.name, err)
 			}
+		}
+		return nil
+	})
+}
+
+// migrateToV16 adds gpu_lock_wait_ms to campaign_submissions so GPU lock contention is tracked
+// separately from net execution GPU time and campaign wall-clock budgets.
+func migrateToV16(sqlDB *sql.DB) error {
+	return (&DB{sql: sqlDB}).WithTx(context.Background(), func(conn *sql.Conn) error {
+		cols, err := tableColumns(context.Background(), conn, "campaign_submissions")
+		if err != nil || len(cols) == 0 || cols["gpu_lock_wait_ms"] {
+			return err
+		}
+		if _, err := conn.ExecContext(context.Background(), `ALTER TABLE campaign_submissions ADD COLUMN gpu_lock_wait_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add column gpu_lock_wait_ms: %w", err)
 		}
 		return nil
 	})

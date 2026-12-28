@@ -11,7 +11,7 @@
     "VARLEN_TAIL_IMBALANCE"
   ],
   "cost_veto": "Never keep 0xffffffffu 32-lane masks or offset=16-only shuffles on Wave64; branchless clamp loads index 0 safely only when mask sets logit to -inf.",
-  "status": "validated",
+  "status": "reference",
   "applies_to": {
     "vendor": "maca",
     "arch": [

@@ -974,8 +974,10 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 			}
 			// Card-type prior and active warning relevance lift (distilled from AKA wiki_score.py).
 			score *= cardTypePrior(c, opts)
-			// Toolchain-drift status demotion (closes ReconcileToolchainLineage -> kb.Search).
+			// Evidence-tier and toolchain-drift status demotion (closes ReconcileToolchainLineage -> kb.Search).
 			switch strings.ToLower(strings.TrimSpace(c.Status)) {
+			case "reference":
+				score *= 0.85
 			case "reference_only_needs_revalidation", "stale_pending_probe_reverify":
 				score *= 0.80
 			}

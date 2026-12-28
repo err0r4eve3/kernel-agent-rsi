@@ -5,7 +5,7 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "anti-strategy",
   "stage": "q2_refine",
-  "status": "validated",
+  "status": "measured",
   "derived_from": [
     "chunk_delta_rule_output"
   ],
@@ -50,7 +50,7 @@
     "failure_category": "register_spill_from_unrolled_tiling",
     "symptom_or_when_to_use": "Compiled kernel reports n_regs=256 with hundreds of spill bytes (e.g., 528-1620B), and V-splitting or raising num_warps to 16 fails to drop spills to zero.",
     "mechanism": "When a fused Triton kernel holds full-width operands (e.g. K=128, V=128) or tiles K with tl.static_range, LLVM unrolls the slices and overlaps live ranges across both iterations, exceeding gfx1100's 256-VGPR ceiling and spilling accumulators/tiles to scratch memory (measured 528-1620B spills vs 0B spills and 1.4x-1.9x latency regression).",
-    "procedure_or_alternative": "1) Replace monolithic K loads or tl.static_range K loops with a dynamic `for k0 in range(0, K, BLOCK_K):` loop (BLOCK_K=32 or 64) and num_stages=1. 2) Load one operand pair, immediately consume it in tl.dot, then load the next (pre-transposed when beneficial), or split independent multi-dot phases into two sequential dynamic K-loops so only one large accumulator is active during K loads. 3) Verify n_regs < 256 and n_spills == 0 (e.g. 222-233 VGPRs, 16 KiB LDS).",
+    "procedure_or_alternative": "1) Replace monolithic K loads or tl.static_range K loops with a dynamic `for k0 in range(0, K, BLOCK_K):` loop (BLOCK_K=32 or 64) and num_stages=1. 2) Load one operand pair, immediately consume it in tl.dot, then load the next (pre-transposed when beneficial), or split independent multi-dot phases into two sequential dynamic K-loops so only one large accumulator is active during K loads. 3) Adapt num_warps to grid size on gfx1100 (48 WGPs): use num_warps=8 when grid <= 1024 CTAs and step down to num_warps=4 when grid >= 2048 CTAs (ms1-cdro confirmed 11.01x, 246 regs, 0 spills vs o1 5.78x with 528 spills). 4) Verify n_regs < 256 and n_spills == 0 (e.g. 222-246 VGPRs, 16 KiB LDS).",
     "memory_and_do_no_harm_contract": "Check whether splitting into two sequential K-loops increases HBM traffic for Q on small shapes; compare single dynamic K-loop (interleaved load->dot) vs two-phase K-loops across both small and large shapes."
   },
   "provenance": {

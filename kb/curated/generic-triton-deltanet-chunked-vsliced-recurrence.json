@@ -5,7 +5,7 @@
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
   "cost_veto": "On Wave64/C600 or RDNA3, [128, 32] FP32 state tiles + num_stages>=3 trigger heavy VGPR/MTreg spills; prefer BV=8..16 and num_stages<=2.",
-  "status": "validated",
+  "status": "measured",
   "applies_to": {
     "vendor": "generic",
     "arch": [],

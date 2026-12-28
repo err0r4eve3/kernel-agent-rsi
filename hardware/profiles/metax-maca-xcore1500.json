@@ -59,7 +59,7 @@
       "scope": "toolchain",
       "method": "datasheet",
       "status": "verified",
-      "notes": "mtreg <= 64 stays in the full-occupancy zone; 65..128 targets ~50-87.5% occupancy (staticMaxWarps step unlocks 2 CTAs/AP when WSM fits); 129..256 caps at 1 CTA/AP; >256 risks scratch spill. Probe exact WSM ceiling (e.g. 64 KiB vs 128 KiB on XCORE 1.5 variants) via probe_1a_props.cu and inject through --arch-spec."
+      "notes": "mtreg <= 64 stays in the full-occupancy zone; 65..128 targets ~50-87.5% occupancy (staticMaxWarps step unlocks 2 CTAs/AP when WSM fits); 129..256 caps at 1 CTA/AP; >256 risks scratch spill. Note: 65536 B in arch_spec is the generic conservative default (xcore1000 / 2-CTA-safe); C600-A (c600-xcore1500.json) measured 131072 B (128 KiB) opt-in per block and per CU."
     },
     "ceiling.launch_floor_us": {
       "key": "ceiling.launch_floor_us",

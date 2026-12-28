@@ -11,7 +11,7 @@
     "VARLEN_TAIL_IMBALANCE",
     "LOW_OCCUPANCY_UNDERUTILIZED"
   ],
-  "status": "validated",
+  "status": "measured",
   "applies_to": {
     "vendor": "generic",
     "arch": [],

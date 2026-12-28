@@ -4,7 +4,7 @@ title: Hardware Pattern — LDS Residency Redline, R-Way Output Reuse & Grid Fas
 backend: generic
 tags: [lds, smem, residency, occupancy, output-reuse, l2-swizzle, grid-axis, fusion, maca, flash_mla]
 card_type: technique-card
-status: validated
+status: measured_single
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not add R-way buffering when per-CTA register count exceeds occupancy cliff or spills to local memory."

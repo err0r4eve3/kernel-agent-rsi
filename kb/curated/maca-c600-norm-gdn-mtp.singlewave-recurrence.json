@@ -11,7 +11,7 @@
     "SYNC_OR_SCALAR_STALL"
   ],
   "cost_veto": "Keep Wave64 inner reduction BLOCK_D >= 64 (KP32) and avoid cross-wave shared memory barriers on single-wave RMSNorm/GDN slices; keep recurrent state strictly FP32.",
-  "status": "validated",
+  "status": "reference",
   "applies_to": {
     "vendor": "maca",
     "arch": [

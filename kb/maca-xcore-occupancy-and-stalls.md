@@ -4,7 +4,7 @@ title: Hardware Constraint — XCORE Occupancy, dlink-asm Audit & STALL_001-007
 backend: maca
 tags: [maca, xcore, mtreg, streg, wsm, bsm, occupancy, mcprofiler, mctracer, stall, dlink-asm, shared_memeory_occupancy]
 card_type: symptom-card
-status: validated
+status: measured
 verified: 2026-12-26
 arch: [maca, xcore1500, c600]
 wave_mode: wave64

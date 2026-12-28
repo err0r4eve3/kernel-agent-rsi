@@ -10,31 +10,6 @@ import (
 	"testing"
 )
 
-func TestIsSelfHostedEndpointAndAutoDialect(t *testing.T) {
-	cases := []struct {
-		url  string
-		want bool
-	}{
-		{"http://127.0.0.1:8000/v1", true},
-		{"http://10.20.30.40:8000/v1", true},
-		{"http://llm-node/v1", true},
-		{"http://vllm.internal:8080/v1", true},
-		{"https://api.openai.com/v1", false},
-	}
-	for _, tc := range cases {
-		if got := IsSelfHostedEndpoint(tc.url); got != tc.want {
-			t.Errorf("IsSelfHostedEndpoint(%q)=%v, want %v", tc.url, got, tc.want)
-		}
-	}
-
-	payload := map[string]any{}
-	applyThinkingDialect(payload, "http://10.0.0.5:8000/v1", "glm-5.3", NewCapabilityCache(), DialectAuto, ThinkingOff)
-	kw, ok := payload["chat_template_kwargs"].(map[string]any)
-	if !ok || kw["enable_thinking"] != false {
-		t.Fatalf("expected chat_template_kwargs.enable_thinking=false for self-hosted GLM, got %#v", payload)
-	}
-}
-
 func TestLLMClientTransientRetryAndUsageAccumulation(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +54,7 @@ func TestLLMClientTransientRetryAndUsageAccumulation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chat failed: %v", err)
 	}
-	if !resp.RetriedWithoutThinking || strings.TrimSpace(resp.Content) != "ok" {
+	if !resp.RetriedMediumThinking || strings.TrimSpace(resp.Content) != "ok" {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 	if resp.Usage.PromptTokens != 200 || resp.Usage.CachedTokens != 120 || resp.Usage.CompletionTokens != 60 {

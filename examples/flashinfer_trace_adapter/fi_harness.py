@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_rules import (  # noqa: E402
@@ -1316,6 +1317,25 @@ def cold_timing(mode):
     return (mode or "cold") == "cold"
 
 
+# An idle GPU runs short kernels up to 2x slower until it has been under load for a while: on the RX 7900 XTX
+# one idle second doubled a 0.5 ms kernel. A campaign leaves the GPU idle while the model thinks, so every
+# timing path loads it first. The load is unrelated to the candidate, so both sides of a pair get the same one.
+GPU_PRELOAD_SECONDS = 0.2
+
+
+def preload_gpu(flush, fn, inputs, cold):
+    """Keep the GPU busy for GPU_PRELOAD_SECONDS right before the samples. These flushes are not in
+    pre_call_flushes, which must equal the sample count (validate_cold_protocol in crates/karsi-core)."""
+    end = time.perf_counter() + GPU_PRELOAD_SECONDS
+    while time.perf_counter() < end:
+        for _ in range(8):
+            flush.zero_()
+        _SYNC()
+    if not cold:  # the load evicted the inputs; one more warm-up call brings them back
+        fn(**inputs)
+        _SYNC()
+
+
 def cmd_bench(defn):
     wl = load_workload(ARGS.case)
     try:
@@ -1356,6 +1376,7 @@ def cmd_bench(defn):
         _SYNC()
         warm_sig = None
         cold = cold_timing(ARGS.timing_mode)
+        preload_gpu(flush, fn, inputs, cold)
         flushes = 0
         for s in range(ARGS.samples):
             src = set_a if s % 2 == 0 else set_b
@@ -1890,6 +1911,7 @@ def cmd_resident(defn):
                     inputs[k].copy_(set_warm[k])
                 fn(**inputs)
             _SYNC()
+            preload_gpu(flush, fn, inputs, cold)
             for s in range(samples):
                 src_set = set_a if s % 2 == 0 else set_b
                 for k in fresh:
@@ -2097,6 +2119,7 @@ def cmd_bench_multi(defn):
                         inputs[k].copy_(set_warm[k])
                     fn(**inputs)
                 _SYNC()
+                preload_gpu(flush, fn, inputs, cold_timing(ARGS.timing_mode))
                 for s in range(ARGS.samples):
                     src = set_a if s % 2 == 0 else set_b
                     for k in fresh:

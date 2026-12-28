@@ -622,8 +622,8 @@ func cmdRSIDistill(ctx context.Context, o *rsiOptions) error {
 				APIKeyEnv:          "OPENAI_API_KEY",
 				AllowNoAPIKey:      o.allowNoKey,
 				ThinkingDialect:    gateway.DialectAuto,
-				ThinkingMode:       gateway.ThinkingOff,
-				MaxTokens:          2048,
+				ThinkingMode:       gateway.ThinkingHigh,
+				MaxTokens:          16384, // thinking and the answer share it
 				Temperature:        &temp,
 				ResponseFormatJSON: respJSON,
 				GuidedJSON:         guided,

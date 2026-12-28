@@ -52,6 +52,7 @@ def run_harness(argv, call, requests=(), torch=None, overrides=None):
             "environment_protocol": lambda monitor: {},
             "artifact_doc": lambda *a: "",
             "kernel_binaries": lambda: [],
+            "preload_gpu": lambda *a: None,
         }
         stubs.update(overrides or {})
         stubs = {name: stub for name, stub in stubs.items() if stub is not REAL}
@@ -98,6 +99,40 @@ class TimingModeTest(unittest.TestCase):
                 result = replies[0]["result"]
                 self.assertEqual(flushes, want)
                 self.assertEqual((result["cold_protocol"] or {}).get("pre_call_flushes", 0), want)
+
+
+class PreloadTest(unittest.TestCase):
+    """The GPU must be loaded after the warm-ups and before the first sample on every timing path."""
+
+    def assert_loaded_before_samples(self, argv, action, per_case_warmups, cases, requests=()):
+        events = []
+        call = lambda **k: events.append("call")
+        with mock.patch("os.makedirs"), mock.patch("os.path.exists", return_value=False):
+            run_harness(argv, action, requests, overrides={
+                "_RECORD": lambda event: events.append("sample"),
+                "preload_gpu": lambda *a: events.append("load"),
+                "load_candidate": lambda: call, "_load_candidate_from": lambda path: call,
+            })
+        case = ["call"] * per_case_warmups + ["load"] + ["sample", "call", "sample"] * SAMPLES
+        self.assertEqual(events, case * cases)
+
+    def test_every_timing_path(self):
+        self.assert_loaded_before_samples(spec_argv("bench_cmd", "cold"), lambda fi: fi.cmd_bench({}), 3, 1)
+        self.assert_loaded_before_samples(spec_argv("bench_multi_cmd", "cold"), lambda fi: fi.cmd_bench_multi({}), 3, 2)
+        argv = spec_argv("bench_cmd", "cold")
+        request = {"id": 1, "case": 1, "seed": 7, "samples": SAMPLES, "timing_mode": "cold", "flush_bytes": 4096, "source_path": __file__}
+        self.assert_loaded_before_samples([argv[0], "resident"] + argv[2:8], lambda fi: fi.cmd_resident({}), 2, 1, [request])
+
+    def test_load_lasts_and_warm_mode_rewarms(self):
+        for cold, calls in ((True, 0), (False, 1)):
+            with self.subTest(cold=cold):
+                fn, flush, clock = mock.Mock(), mock.Mock(), iter(range(100))
+                def load(fi):
+                    with mock.patch.object(fi.time, "perf_counter", lambda: next(clock) * fi.GPU_PRELOAD_SECONDS / 4):
+                        fi.preload_gpu(flush, fn, {}, cold)
+                run_harness(spec_argv("bench_cmd", "cold"), load, overrides={"preload_gpu": REAL})
+                self.assertEqual(flush.zero_.call_count, 3 * 8)
+                self.assertEqual(fn.call_count, calls)
 
 
 def file_torch():

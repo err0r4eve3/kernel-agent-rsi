@@ -152,8 +152,8 @@ type Config struct {
 	// ModelSwitch optionally enables zero-Judge state-driven model switching on outbound
 	// LLM generation requests (/v1/messages, /v1/chat/completions, /v1/responses).
 	ModelSwitch ModelSwitchConfig
-	// Deadline is when the campaign stops its agent. Close to it, /v1/messages requests run without
-	// thinking so that the last reply still arrives. Zero means no deadline.
+	// Deadline is when the campaign stops its agent. Close to it, /v1/messages requests run with
+	// medium effort so that the last reply still arrives. Zero means no deadline.
 	Deadline time.Time
 }
 
@@ -347,7 +347,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.Path = singleJoiningSlash(upURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	bodyBytes, bodyReader, contentLen, routedModel, isMessagesPath, thinkingOff, switchErr := g.applyModelSwitch(r)
+	bodyBytes, bodyReader, contentLen, routedModel, isMessagesPath, lowered, switchErr := g.applyModelSwitch(r)
 	if switchErr != nil {
 		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
 		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
@@ -438,15 +438,15 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			resp, err = resend(bodyBytes)
 		}
 	}
-	if err == nil && resp.StatusCode == http.StatusBadRequest && thinkingOff.reason != "" {
+	if err == nil && resp.StatusCode == http.StatusBadRequest && lowered.reason != "" {
 		_ = resp.Body.Close()
-		if resp, err = resend(thinkingOff.original); err == nil && resp.StatusCode != http.StatusBadRequest {
-			g.tail.off.Store(true) // this upstream needs its thinking settings; do not try again
+		if resp, err = resend(lowered.original); err == nil && resp.StatusCode != http.StatusBadRequest {
+			g.tail.off.Store(true) // this upstream rejects the effort field; do not try again
 		}
-		thinkingOff.reason += " rejected with HTTP 400, sent again with thinking"
+		lowered.reason += " rejected with HTTP 400, sent again unchanged"
 	}
 	if err != nil {
-		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: joinReasons(thinkingOff.reason, "upstream request failed: "+redactErr(err)), Interrupted: isGeneration && reqCtx.Err() != nil})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: joinReasons(lowered.reason, "upstream request failed: "+redactErr(err)), Interrupted: isGeneration && reqCtx.Err() != nil})
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -470,7 +470,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		Status:       resp.StatusCode,
 		Injected:     injected,
 		RoutedModel:  routedModel,
-		Reason:       thinkingOff.reason,
+		Reason:       lowered.reason,
 	}
 	var errSample io.Reader = resp.Body
 	var peekBuf bytes.Buffer
@@ -488,7 +488,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		ev.Interrupted = err != nil || clientGone || obs.failed
 	}
 	if err != nil {
-		ev.Reason = joinReasons(thinkingOff.reason, "upstream body failed: "+redactErr(err))
+		ev.Reason = joinReasons(lowered.reason, "upstream body failed: "+redactErr(err))
 		ev.DurationMs = time.Since(reqStart).Milliseconds()
 		if resp.StatusCode >= 400 {
 			ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
@@ -499,7 +499,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.DurationMs = time.Since(reqStart).Milliseconds()
 	if isMessagesPath && obs != nil && !ev.Interrupted {
-		if thinkingOff.reason == "" {
+		if lowered.reason == "" {
 			g.tail.observe(time.Since(reqStart))
 		}
 		if tripped, why := obs.shouldTrip(); tripped {

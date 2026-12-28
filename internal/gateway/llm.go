@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"math/rand"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,9 +24,9 @@ type ThinkingDialect string
 
 const (
 	DialectAuto            ThinkingDialect = "auto"
-	DialectThinkingObj     ThinkingDialect = "thinking_obj"     // thinking: {"type": "disabled"|"enabled"} (DeepSeek / Anthropic-style gateways)
-	DialectVLLMKwargs      ThinkingDialect = "vllm_kwargs"      // chat_template_kwargs: {"enable_thinking": false|true} (vLLM/SGLang)
-	DialectReasoningEffort ThinkingDialect = "reasoning_effort" // reasoning_effort: "low"|"medium"|"high" (OpenAI/GLM)
+	DialectThinkingObj     ThinkingDialect = "thinking_obj"     // thinking: {"type": "enabled"} (DeepSeek / Anthropic-style gateways)
+	DialectVLLMKwargs      ThinkingDialect = "vllm_kwargs"      // chat_template_kwargs: {"enable_thinking": true} (vLLM/SGLang)
+	DialectReasoningEffort ThinkingDialect = "reasoning_effort" // reasoning_effort: "medium"|"high" (OpenAI/GLM)
 	DialectNone            ThinkingDialect = "none"
 )
 
@@ -36,15 +35,13 @@ type ThinkingMode string
 
 const (
 	ThinkingDefault ThinkingMode = ""
-	ThinkingOff     ThinkingMode = "off"
-	ThinkingLow     ThinkingMode = "low"
 	ThinkingMedium  ThinkingMode = "medium"
 	ThinkingHigh    ThinkingMode = "high"
 )
 
 // RoleProfile declares one logical LLM role routed through the unified L2 gateway.
 // Roles may point to different models (e.g. glm-5.3 + deepseek-v4.1-flash) OR to the
-// same model with different ThinkingMode intensities (e.g. high vs off).
+// same model with different ThinkingMode intensities (e.g. high vs medium).
 type RoleProfile struct {
 	Name               string            `json:"name"`
 	BaseURL            string            `json:"base_url"`
@@ -131,27 +128,27 @@ type ChatRequest struct {
 
 // ChatResponse is the normalized L2 response with watchdog and stripping telemetry.
 type ChatResponse struct {
-	Role                   string       `json:"role"`
-	Model                  string       `json:"model"`
-	ThinkingMode           ThinkingMode `json:"thinking_mode"`
-	Content                string       `json:"content"`
-	Reasoning              string       `json:"reasoning,omitempty"`
-	ToolCalls              []ToolCall   `json:"tool_calls,omitempty"`
-	FinishReason           string       `json:"finish_reason,omitempty"`
-	AbortedReason          string       `json:"aborted_reason,omitempty"`
-	ConstrainedMode        string       `json:"constrained_mode,omitempty"` // json_schema | guided_json | json_object | none
-	StrippedParams         []string     `json:"stripped_params,omitempty"`
-	Usage                  LLMUsage     `json:"usage"`
-	TTFTMs                 int64        `json:"ttft_ms"`
-	TotalMs                int64        `json:"total_ms"`
-	TokensPerSec           float64      `json:"tokens_per_sec"`
-	RetriedWithoutThinking bool         `json:"retried_without_thinking,omitempty"`
-	LengthTruncations      int          `json:"length_truncations,omitempty"`
-	UsedFallback           bool         `json:"used_fallback,omitempty"`
-	ToolJSONRepaired       bool         `json:"tool_json_repaired,omitempty"`
-	RepairedSource         string       `json:"repaired_source,omitempty"`
-	RepairedMethod         string       `json:"repaired_method,omitempty"`
-	RepairedHypothesis     string       `json:"repaired_hypothesis,omitempty"`
+	Role                  string       `json:"role"`
+	Model                 string       `json:"model"`
+	ThinkingMode          ThinkingMode `json:"thinking_mode"`
+	Content               string       `json:"content"`
+	Reasoning             string       `json:"reasoning,omitempty"`
+	ToolCalls             []ToolCall   `json:"tool_calls,omitempty"`
+	FinishReason          string       `json:"finish_reason,omitempty"`
+	AbortedReason         string       `json:"aborted_reason,omitempty"`
+	ConstrainedMode       string       `json:"constrained_mode,omitempty"` // json_schema | guided_json | json_object | none
+	StrippedParams        []string     `json:"stripped_params,omitempty"`
+	Usage                 LLMUsage     `json:"usage"`
+	TTFTMs                int64        `json:"ttft_ms"`
+	TotalMs               int64        `json:"total_ms"`
+	TokensPerSec          float64      `json:"tokens_per_sec"`
+	RetriedMediumThinking bool         `json:"retried_medium_thinking,omitempty"`
+	LengthTruncations     int          `json:"length_truncations,omitempty"`
+	UsedFallback          bool         `json:"used_fallback,omitempty"`
+	ToolJSONRepaired      bool         `json:"tool_json_repaired,omitempty"`
+	RepairedSource        string       `json:"repaired_source,omitempty"`
+	RepairedMethod        string       `json:"repaired_method,omitempty"`
+	RepairedHypothesis    string       `json:"repaired_hypothesis,omitempty"`
 }
 
 // CapabilityCache remembers optional request parameters rejected (HTTP 400) by each (baseURL, model).
@@ -291,21 +288,21 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 	if resp.FinishReason == "length" {
 		resp.LengthTruncations++
 	}
-	// Thinking-starvation / runaway-loop recovery: retry once with ThinkingOff.
+	// Thinking-starvation / runaway-loop recovery: retry once with ThinkingMedium.
 	starved := resp.FinishReason == "length" && strings.TrimSpace(resp.Content) == "" && len(resp.ToolCalls) == 0
 	aborted := resp.AbortedReason != ""
-	if (starved || aborted) && mode != ThinkingOff && profile.ThinkingDialect != DialectNone {
+	if (starved || aborted) && profile.ThinkingDialect != DialectNone {
 		retryReq := req
 		if req.FallbackMaxTokens > 0 {
 			retryReq.MaxTokens = req.FallbackMaxTokens
 		}
-		retryResp, rerr := c.executeOnceWithStrip(ctx, profile, retryReq, ThinkingOff)
+		retryResp, rerr := c.executeOnceWithStrip(ctx, profile, retryReq, ThinkingMedium)
 		if rerr == nil {
 			if retryResp.FinishReason == "length" {
 				retryResp.LengthTruncations++
 			}
 			retryResp.LengthTruncations += resp.LengthTruncations
-			retryResp.RetriedWithoutThinking = true
+			retryResp.RetriedMediumThinking = true
 			retryResp.StrippedParams = append(resp.StrippedParams, retryResp.StrippedParams...)
 			retryResp.Usage.add(resp.Usage)
 			retryResp.TotalMs += resp.TotalMs
@@ -329,31 +326,6 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 		resp.UsedFallback = true
 	}
 	return resp, nil
-}
-
-// IsSelfHostedEndpoint reports intranet-style endpoints: loopback, RFC 1918 / ULA /
-// link-local IPs, single-label hostnames, and common internal DNS suffixes.
-func IsSelfHostedEndpoint(base string) bool {
-	u, err := url.Parse(base)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return false
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
-	}
-	if host == "localhost" || !strings.Contains(host, ".") {
-		return true
-	}
-	for _, suf := range []string{".localhost", ".local", ".lan", ".internal", ".intranet", ".corp", ".home.arpa", ".svc", ".cluster.local"} {
-		if strings.HasSuffix(host, suf) {
-			return true
-		}
-	}
-	return false
 }
 
 func isLoopbackURL(base string) bool {
@@ -381,74 +353,42 @@ func (c *LLMClient) resolveKey(p RoleProfile) (string, error) {
 	return "", nil
 }
 
+// applyThinkingDialect asks for thinking at the given effort in the backend's own fields. No mode turns thinking off.
 func applyThinkingDialect(payload map[string]any, baseURL, model string, caps *CapabilityCache, dialect ThinkingDialect, mode ThinkingMode) {
 	if dialect == DialectNone || mode == ThinkingDefault {
 		return
 	}
-	if dialect == "" {
-		dialect = DialectAuto
+	accepts := func(param string) bool { return !caps.IsUnsupported(baseURL, model, param) }
+	setEffort := func() {
+		if accepts("reasoning_effort") {
+			payload["reasoning_effort"] = string(mode)
+		}
+	}
+	if dialect == "" || dialect == DialectAuto {
+		// thinking_obj for DeepSeek, reasoning_effort for the others, then whatever the backend still accepts.
+		switch {
+		case strings.Contains(strings.ToLower(model), "deepseek") && accepts("thinking"):
+			dialect = DialectThinkingObj
+		case accepts("reasoning_effort"):
+			dialect = DialectReasoningEffort
+		case accepts("chat_template_kwargs"):
+			dialect = DialectVLLMKwargs
+		default:
+			dialect = DialectThinkingObj
+		}
 	}
 	switch dialect {
 	case DialectThinkingObj:
-		if !caps.IsUnsupported(baseURL, model, "thinking") {
-			t := "enabled"
-			if mode == ThinkingOff {
-				t = "disabled"
-			}
-			payload["thinking"] = map[string]string{"type": t}
+		if accepts("thinking") {
+			payload["thinking"] = map[string]string{"type": "enabled"}
 		}
-		if (mode == ThinkingLow || mode == ThinkingMedium || mode == ThinkingHigh) && !caps.IsUnsupported(baseURL, model, "reasoning_effort") {
-			payload["reasoning_effort"] = string(mode)
-		}
+		setEffort()
 	case DialectVLLMKwargs:
-		if !caps.IsUnsupported(baseURL, model, "chat_template_kwargs") {
-			en := mode != ThinkingOff
-			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": en}
+		if accepts("chat_template_kwargs") {
+			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": true}
 		}
 	case DialectReasoningEffort:
-		if !caps.IsUnsupported(baseURL, model, "reasoning_effort") {
-			eff := string(mode)
-			if mode == ThinkingOff {
-				eff = "low"
-			}
-			payload["reasoning_effort"] = eff
-		}
-	case DialectAuto:
-		// Prefer thinking_obj for DeepSeek, vllm_kwargs for intranet self-hosted endpoints,
-		// and reasoning_effort for hosted OpenAI/GLM gateways.
-		lowModel := strings.ToLower(model)
-		if strings.Contains(lowModel, "deepseek") && !caps.IsUnsupported(baseURL, model, "thinking") {
-			t := "enabled"
-			if mode == ThinkingOff {
-				t = "disabled"
-			}
-			payload["thinking"] = map[string]string{"type": t}
-			return
-		}
-		if IsSelfHostedEndpoint(baseURL) && !caps.IsUnsupported(baseURL, model, "chat_template_kwargs") {
-			if mode == ThinkingOff {
-				payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
-				if !caps.IsUnsupported(baseURL, model, "reasoning_effort") {
-					payload["reasoning_effort"] = "low"
-				}
-				return
-			}
-		}
-		if !caps.IsUnsupported(baseURL, model, "reasoning_effort") {
-			eff := string(mode)
-			if mode == ThinkingOff {
-				eff = "low"
-			}
-			payload["reasoning_effort"] = eff
-		} else if !caps.IsUnsupported(baseURL, model, "chat_template_kwargs") {
-			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": mode != ThinkingOff}
-		} else if !caps.IsUnsupported(baseURL, model, "thinking") {
-			t := "enabled"
-			if mode == ThinkingOff {
-				t = "disabled"
-			}
-			payload["thinking"] = map[string]string{"type": t}
-		}
+		setEffort()
 	}
 }
 

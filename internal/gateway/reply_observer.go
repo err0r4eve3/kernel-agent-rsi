@@ -130,15 +130,15 @@ func (o *replyObserver) shouldTrip() (bool, string) {
 	return false, ""
 }
 
-// minTailWindow is the shortest time before the deadline in which requests run without thinking.
+// minTailWindow is the shortest time before the deadline in which requests run with medium effort.
 const minTailWindow = 60 * time.Second
 
-// tailWindow decides when a request that thinks would probably be cut off by the campaign deadline.
+// tailWindow decides when a request with its own effort would probably be cut off by the campaign deadline.
 type tailWindow struct {
 	start, deadline time.Time
-	off             atomic.Bool // the upstream rejected a request without thinking
+	off             atomic.Bool // the upstream rejected a request with a changed effort
 	mu              sync.Mutex
-	seen            []time.Duration // complete requests that were allowed to think
+	seen            []time.Duration // complete requests that kept their own effort
 }
 
 func (t *tailWindow) observe(d time.Duration) {
@@ -147,7 +147,7 @@ func (t *tailWindow) observe(d time.Duration) {
 	t.seen = append(t.seen, d)
 }
 
-// reached reports whether less time is left than three of four thinking requests needed, within one
+// reached reports whether less time is left than three of four such requests needed, within one
 // minute and a quarter of the whole run.
 func (t *tailWindow) reached(now time.Time) bool {
 	if t.deadline.IsZero() || t.off.Load() {

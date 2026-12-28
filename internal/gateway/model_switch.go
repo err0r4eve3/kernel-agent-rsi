@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -31,7 +30,6 @@ type RouteState struct {
 	TrailingBarren         int    `json:"trailing_barren"`
 	ConsecutiveRepairFails int    `json:"consecutive_repair_fails"`
 	LastVerdict            string `json:"last_verdict,omitempty"`
-	DisableThinking        bool   `json:"disable_thinking,omitempty"`
 	UpdatedAt              string `json:"updated_at"`
 }
 
@@ -114,52 +112,52 @@ func (g *Gateway) resolveSwitchedModel(origModel string) string {
 	return origModel
 }
 
-// thinkingOffReason says why this request must run without thinking, or returns "".
-func (g *Gateway) thinkingOffReason(doc map[string]any) string {
+// lowerEffortReason says why this request must run with medium effort, or returns "".
+func (g *Gateway) lowerEffortReason(doc map[string]any) string {
 	if g.recoverNextThinkingTurn.CompareAndSwap(true, false) || trailingAssistantTruncatedInPureThinking(doc) {
-		return "thinking_off=recovery"
+		return "effort_medium=recovery"
 	}
 	if g.tail.reached(time.Now()) {
-		return "thinking_off=wall_tail"
+		return "effort_medium=wall_tail"
 	}
 	return ""
 }
 
-// thinkingOff says that a request was changed to run without thinking.
-type thinkingOff struct {
+// loweredEffort says that a request was changed to run with medium effort.
+type loweredEffort struct {
 	reason   string // empty when the request was not changed for this
-	original []byte // the request with its own thinking settings, for an upstream that rejects the change
+	original []byte // the request with its own effort, for an upstream that rejects the change
 }
 
-func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, thinkingOff thinkingOff, err error) {
+func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, lowered loweredEffort, err error) {
 	if r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
-		return nil, r.Body, -1, "", false, thinkingOff, nil
+		return nil, r.Body, -1, "", false, lowered, nil
 	}
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
 	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
 	if !hasSwitch && !isMessagesPath {
-		return nil, r.Body, -1, "", false, thinkingOff, nil
+		return nil, r.Body, -1, "", false, lowered, nil
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, lowered, nil
 	}
 	if len(raw) > maxModelSwitchBodyLen {
-		return nil, nil, -1, "", isMessagesPath, thinkingOff, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
+		return nil, nil, -1, "", isMessagesPath, lowered, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
 	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, lowered, nil
 	}
 	origModel, _ := doc["model"].(string)
 	if strings.TrimSpace(origModel) == "" {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, lowered, nil
 	}
-	off := ""
+	lower := ""
 	if isMessagesPath {
-		off = g.thinkingOffReason(doc)
+		lower = g.lowerEffortReason(doc)
 	}
 	changed := false
 	targetModel := origModel
@@ -171,48 +169,41 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 			changed = true
 		}
 	}
-	// Single-turn pure-thinking truncation recovery (Anthropic /v1/messages):
-	// when the immediately preceding turn hit max_tokens without emitting tool_use
-	// (or Claude Code sent its stripped "Output token limit hit" continuation prompt),
-	// force thinking={"type":"disabled"} for THIS recovery request only and scrub prior
-	// thinking blocks so the model flushes the tool call immediately; subsequent turns
-	// keep reasoning enabled. Requests close to the campaign deadline take the same path.
-	if off != "" {
-		thinkingOff.reason, thinkingOff.original = off, raw
-		if changed {
-			if switched, merr := json.Marshal(doc); merr == nil {
-				thinkingOff.original = switched
-			}
+	// Thinking always stays on. After a turn that spent max_tokens without a tool call, and close to the
+	// campaign deadline, only the effort of this one request goes down to medium.
+	if lower != "" {
+		fillEmptyContent(doc) // Claude Code can resume a truncated turn with an empty assistant message
+		lowered.reason, lowered.original = lower, raw
+		if kept, merr := json.Marshal(doc); merr == nil {
+			lowered.original = kept
 		}
-		doc["thinking"] = map[string]any{"type": "disabled"}
-		dropClearThinkingEdits(doc)
-		sanitizeCrossModelHistory(doc)
+		oc, _ := doc["output_config"].(map[string]any)
+		if oc == nil {
+			oc = map[string]any{}
+		}
+		oc["effort"] = "medium"
+		doc["output_config"] = oc
 		changed = true
 	}
 	if !changed {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, thinkingOff, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, lowered, nil
 	}
 	rewritten, merr := json.Marshal(doc)
 	if merr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, thinkingOff, nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, lowered, nil
 	}
-	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, isMessagesPath, thinkingOff, nil
+	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, isMessagesPath, lowered, nil
 }
 
-// dropClearThinkingEdits removes the context edits that the Messages API accepts only while thinking is on.
-func dropClearThinkingEdits(doc map[string]any) {
-	cm, _ := doc["context_management"].(map[string]any)
-	edits, ok := cm["edits"].([]any)
-	if !ok {
-		return
-	}
-	edits = slices.DeleteFunc(edits, func(e any) bool {
-		m, _ := e.(map[string]any)
-		kind, _ := m["type"].(string)
-		return strings.HasPrefix(kind, "clear_thinking")
-	})
-	if cm["edits"] = edits; len(edits) == 0 {
-		delete(doc, "context_management")
+// fillEmptyContent gives every message without content blocks a text block: the Messages API rejects empty content.
+func fillEmptyContent(doc map[string]any) {
+	msgs, _ := doc["messages"].([]any)
+	for _, item := range msgs {
+		if m, ok := item.(map[string]any); ok {
+			if blocks, ok := m["content"].([]any); ok && len(blocks) == 0 {
+				m["content"] = []any{map[string]any{"type": "text", "text": "(prior reasoning omitted)"}}
+			}
+		}
 	}
 }
 
@@ -330,7 +321,7 @@ func sanitizeCrossModelHistory(doc map[string]any) {
 			if !ok {
 				continue
 			}
-			var kept []any
+			kept := []any{}
 			strippedThinking := false
 			for _, b := range blocks {
 				bm, ok := b.(map[string]any)
@@ -345,13 +336,11 @@ func sanitizeCrossModelHistory(doc map[string]any) {
 				}
 				kept = append(kept, b)
 			}
-			if strippedThinking || len(blocks) == 0 {
-				if len(kept) == 0 {
-					kept = []any{map[string]any{"type": "text", "text": "(prior reasoning omitted)"}}
-				}
+			if strippedThinking {
 				m["content"] = kept
 			}
 		}
+		fillEmptyContent(doc)
 	}
 	// 2. OpenAI /v1/responses "input" array (drop encrypted reasoning items from another model).
 	if inp, ok := doc["input"].([]any); ok {

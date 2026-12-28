@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -110,12 +112,12 @@ func TestGatewayMarksCutOffRepliesInsteadOfCallingThemFree(t *testing.T) {
 	}
 }
 
-func TestGatewayStopsThinkingOnlyNearTheDeadline(t *testing.T) {
+func TestGatewayLowersEffortOnlyNearTheDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		left time.Duration // of a run of 15 minutes
 		seen []time.Duration
-		off  bool
+		low  bool
 	}{
 		{"early", 10 * time.Minute, nil, false},
 		{"just outside one minute", 65 * time.Second, nil, false},
@@ -136,33 +138,47 @@ func TestGatewayStopsThinkingOnlyNearTheDeadline(t *testing.T) {
 			for _, d := range tc.seen {
 				gw.tail.observe(d)
 			}
-			const body = `{"model":"m","thinking":{"type":"enabled","budget_tokens":1536},"messages":[]}`
+			const body = `{"model":"m","thinking":{"type":"adaptive"},"output_config":{"effort":"high","format":"f"},"messages":[]}`
 			resp, err := http.Post(gw.URL()+"/v1/messages", "application/json", strings.NewReader(body))
 			if err != nil {
 				t.Fatal(err)
 			}
 			_ = resp.Body.Close()
 			ev := lastAudit(t, gw, log)
-			if off := strings.Contains(sent, `"disabled"`); off != tc.off || (ev.Reason == "thinking_off=wall_tail") != tc.off {
-				t.Fatalf("thinking off=%v reason=%q, want off=%v", off, ev.Reason, tc.off)
+			want := body
+			if tc.low {
+				want = strings.Replace(body, "high", "medium", 1)
 			}
-			if !tc.off && sent != body {
+			if !sameJSON(t, sent, want) || (ev.Reason == "effort_medium=wall_tail") != tc.low {
+				t.Fatalf("reason=%q sent %s, want %s", ev.Reason, sent, want)
+			}
+			if !tc.low && sent != body {
 				t.Fatalf("the request changed outside the window: %s", sent)
 			}
 		})
 	}
 }
 
-// The Messages API accepts a clear_thinking edit only while thinking is on, and some models always think.
-func TestTailRequestSurvivesAnUpstreamThatNeedsThinking(t *testing.T) {
-	const body = `{"model":"m","thinking":{"type":"adaptive"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"},{"type":"clear_tool_uses_20250919"}]},"messages":[]}`
-	for _, needsThinking := range []bool{false, true} {
+func sameJSON(t *testing.T, a, b string) bool {
+	t.Helper()
+	var x, y any
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		t.Fatalf("not JSON: %s / %s", a, b)
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// Only the effort changes: the thinking blocks and the context edits that need thinking stay.
+func TestTailRequestSurvivesAnUpstreamThatRejectsEffort(t *testing.T) {
+	const body = `{"model":"m","thinking":{"type":"adaptive"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"s"},{"type":"text","text":"y"}]}]}`
+	lowered := strings.TrimSuffix(body, "}") + `,"output_config":{"effort":"medium"}}`
+	for _, rejects := range []bool{false, true} {
 		var sent []string
 		gw, log := startMeteredGateway(t, time.Now().Add(30*time.Second), func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			sent = append(sent, string(b))
-			if off := strings.Contains(string(b), `"disabled"`); off && (needsThinking || strings.Contains(string(b), "clear_thinking")) {
-				http.Error(w, "thinking is required", http.StatusBadRequest)
+			if rejects && strings.Contains(string(b), "output_config") {
+				http.Error(w, "unknown field output_config", http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -176,15 +192,20 @@ func TestTailRequestSurvivesAnUpstreamThatNeedsThinking(t *testing.T) {
 			}
 			_ = resp.Body.Close()
 			if ev := lastAudit(t, gw, log); resp.StatusCode != http.StatusOK || ev.Usage["output_tokens"] != 1 {
-				t.Fatalf("needsThinking=%v: status=%d event=%+v", needsThinking, resp.StatusCode, ev)
+				t.Fatalf("rejects=%v: status=%d event=%+v", rejects, resp.StatusCode, ev)
 			}
 		}
-		if needsThinking { // rejected once, sent again unchanged, and not tried again
-			if len(sent) != 3 || sent[1] != body || sent[2] != body {
-				t.Fatalf("sent %q", sent)
+		want := []string{lowered, lowered}
+		if rejects { // rejected once, sent again unchanged, and not tried again
+			want = []string{lowered, body, body}
+		}
+		if len(sent) != len(want) {
+			t.Fatalf("rejects=%v: sent %q", rejects, sent)
+		}
+		for i := range want {
+			if !sameJSON(t, sent[i], want[i]) {
+				t.Fatalf("rejects=%v request %d: sent %s, want %s", rejects, i, sent[i], want[i])
 			}
-		} else if len(sent) != 2 || !strings.Contains(sent[0], "clear_tool_uses") {
-			t.Fatalf("sent %q", sent)
 		}
 	}
 }

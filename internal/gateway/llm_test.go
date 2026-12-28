@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,30 +82,32 @@ func TestHTTP400AutoStripAndCapabilityCache(t *testing.T) {
 	}
 }
 
-func TestThinkingDialects(t *testing.T) {
-	caps := NewCapabilityCache()
-	p1 := map[string]any{}
-	applyThinkingDialect(p1, "http://x", "deepseek-v4.1-flash", caps, DialectThinkingObj, ThinkingOff)
-	if th, ok := p1["thinking"].(map[string]string); !ok || th["type"] != "disabled" {
-		t.Fatalf("expected thinking.type=disabled, got %#v", p1)
-	}
-	p2 := map[string]any{}
-	applyThinkingDialect(p2, "http://x", "qwen", caps, DialectVLLMKwargs, ThinkingOff)
-	if kw, ok := p2["chat_template_kwargs"].(map[string]any); !ok || kw["enable_thinking"] != false {
-		t.Fatalf("expected chat_template_kwargs.enable_thinking=false, got %#v", p2)
-	}
-	p3 := map[string]any{}
-	applyThinkingDialect(p3, "http://x", "glm-5.3", caps, DialectReasoningEffort, ThinkingHigh)
-	if p3["reasoning_effort"] != "high" {
-		t.Fatalf("expected reasoning_effort=high, got %#v", p3)
-	}
-	p4 := map[string]any{}
-	applyThinkingDialect(p4, "http://x", "deepseek-v4.1-flash", caps, DialectThinkingObj, ThinkingLow)
-	if th, ok := p4["thinking"].(map[string]string); !ok || th["type"] != "enabled" {
-		t.Fatalf("expected thinking.type=enabled, got %#v", p4)
-	}
-	if p4["reasoning_effort"] != "low" {
-		t.Fatalf("expected reasoning_effort=low with DialectThinkingObj, got %#v", p4)
+func TestThinkingDialectsAlwaysThink(t *testing.T) {
+	thinking, kwargs := map[string]string{"type": "enabled"}, map[string]any{"enable_thinking": true}
+	for _, tc := range []struct {
+		name, model string
+		dialect     ThinkingDialect
+		rejected    []string
+		want        map[string]any
+	}{
+		{"thinking object", "deepseek-v4.1-flash", DialectThinkingObj, nil, map[string]any{"thinking": thinking, "reasoning_effort": "medium"}},
+		{"vLLM", "qwen", DialectVLLMKwargs, nil, map[string]any{"chat_template_kwargs": kwargs}},
+		{"effort", "glm-5.3", DialectReasoningEffort, nil, map[string]any{"reasoning_effort": "medium"}},
+		{"auto DeepSeek", "deepseek-v4.1-flash", DialectAuto, nil, map[string]any{"thinking": thinking, "reasoning_effort": "medium"}},
+		{"auto GLM", "glm-5.3", "", nil, map[string]any{"reasoning_effort": "medium"}},
+		{"auto without effort", "glm-5.3", DialectAuto, []string{"reasoning_effort"}, map[string]any{"chat_template_kwargs": kwargs}},
+		{"auto with only the thinking object", "glm-5.3", DialectAuto, []string{"reasoning_effort", "chat_template_kwargs"}, map[string]any{"thinking": thinking}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps, got := NewCapabilityCache(), map[string]any{}
+			for _, p := range tc.rejected {
+				caps.MarkUnsupported("http://x", tc.model, p)
+			}
+			applyThinkingDialect(got, "http://x", tc.model, caps, tc.dialect, ThinkingMedium)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("payload %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -117,7 +120,7 @@ func TestSSEAssemblyWatchdogAndStarvationRetry(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
 		if n == 1 {
-			// Emit runaway repetition inside reasoning_content -> watchdog must abort and retry with thinking off!
+			// Emit runaway repetition inside reasoning_content -> watchdog must abort and retry with medium effort.
 			loopChunk := strings.Repeat("I need to rethink this warp64 mask carefully again. ", 8)
 			b, _ := json.Marshal(map[string]any{
 				"choices": []any{map[string]any{"delta": map[string]any{"reasoning_content": loopChunk}}},
@@ -126,9 +129,9 @@ func TestSSEAssemblyWatchdogAndStarvationRetry(t *testing.T) {
 			fl.Flush()
 			return
 		}
-		// Retry call should have thinking disabled.
-		if th, ok := body["thinking"].(map[string]any); !ok || th["type"] != "disabled" {
-			t.Errorf("expected retry to disable thinking, got body=%#v", body)
+		// The retry still thinks, with medium effort.
+		if th, ok := body["thinking"].(map[string]any); !ok || th["type"] != "enabled" || body["reasoning_effort"] != "medium" {
+			t.Errorf("the retry must think with medium effort, got body=%#v", body)
 		}
 		chunks := []string{
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"lint_and_check","arguments":"{\"ok\":"}}]}}]}`,
@@ -163,7 +166,7 @@ func TestSSEAssemblyWatchdogAndStarvationRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chat failed: %v", err)
 	}
-	if !resp.RetriedWithoutThinking || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Arguments != `{"ok":true}` || resp.Usage.CachedTokens != 90 {
+	if !resp.RetriedMediumThinking || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Arguments != `{"ok":true}` || resp.Usage.CachedTokens != 90 {
 		t.Fatalf("unexpected recovery response: %+v", resp)
 	}
 }
@@ -189,7 +192,7 @@ func TestLengthStarvationRecovery(t *testing.T) {
 		Role:     "strong_proposer",
 		Messages: []Message{{Role: "user", Content: "hi"}},
 	})
-	if err != nil || !resp.RetriedWithoutThinking || resp.Content != "recovered" {
+	if err != nil || !resp.RetriedMediumThinking || resp.Content != "recovered" {
 		t.Fatalf("expected length-starvation recovery, got resp=%+v err=%v", resp, err)
 	}
 }

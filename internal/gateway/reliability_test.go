@@ -413,8 +413,8 @@ func TestChatWithProfilePreservesLengthTruncationsOnRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chat: %v", err)
 	}
-	if !resp.RetriedWithoutThinking {
-		t.Fatal("expected RetriedWithoutThinking=true")
+	if !resp.RetriedMediumThinking {
+		t.Fatal("expected RetriedMediumThinking=true")
 	}
 	if resp.FinishReason != "stop" {
 		t.Fatalf("expected final FinishReason=stop, got %q", resp.FinishReason)

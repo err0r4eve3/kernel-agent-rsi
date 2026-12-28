@@ -27,6 +27,9 @@ var (
 	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)
 	reEvolveStart    = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-(?:START|BEGIN)\b`)
 	reEvolveEnd      = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-END\b`)
+	rePyIndentedLoop = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
+	rePyTopNumStages = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
+	rePyKwNumStages  = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
 )
 
 func isTunableKnobName(name string) bool {
@@ -58,6 +61,95 @@ func isWarpKnobName(up string) bool {
 
 func isStageKnobName(up string) bool {
 	return up == "NUM_STAGES" || up == "STAGES" || strings.HasSuffix(up, "_STAGES") || strings.HasSuffix(up, "_STAGE")
+}
+
+// IsStageKnobName reports whether name refers to a software-pipelining stage count knob
+// (e.g. num_stages, NUM_STAGES, *_STAGES, *_STAGE).
+func IsStageKnobName(name string) bool {
+	return isStageKnobName(strings.ToUpper(strings.TrimSpace(name)))
+}
+
+// HasTritonJITWithoutLoops reports whether src defines at least one @triton.jit function
+// and none of the @triton.jit function bodies contain a for/while loop (meaning software
+// pipelining num_stages is a compile-time no-op producing identical device machine code).
+func HasTritonJITWithoutLoops(src string) bool {
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	jitCount := 0
+	pendingJIT := false
+	waitingJITSig := false
+	inJITBody := false
+
+	for _, ln := range lines {
+		noComment := ln
+		if idx := strings.IndexByte(noComment, '#'); idx >= 0 {
+			noComment = noComment[:idx]
+		}
+		trimmed := strings.TrimSpace(noComment)
+		if trimmed == "" {
+			continue
+		}
+		isTop := ln[0] != ' ' && ln[0] != '\t'
+		if isTop {
+			if strings.HasPrefix(trimmed, "@triton.jit") {
+				pendingJIT = true
+				waitingJITSig = false
+				inJITBody = false
+				continue
+			}
+			if strings.HasPrefix(trimmed, "@") {
+				if !pendingJIT {
+					waitingJITSig = false
+					inJITBody = false
+				}
+				continue
+			}
+			if pendingJIT && strings.HasPrefix(trimmed, "def ") {
+				jitCount++
+				pendingJIT = false
+				if strings.HasSuffix(trimmed, ":") {
+					inJITBody = true
+					waitingJITSig = false
+				} else {
+					inJITBody = false
+					waitingJITSig = true
+				}
+				continue
+			}
+			if waitingJITSig && strings.HasSuffix(trimmed, ":") {
+				waitingJITSig = false
+				inJITBody = true
+				continue
+			}
+			if waitingJITSig {
+				continue
+			}
+			pendingJIT = false
+			inJITBody = false
+			continue
+		}
+		if waitingJITSig {
+			if strings.HasSuffix(trimmed, ":") {
+				waitingJITSig = false
+				inJITBody = true
+			}
+			continue
+		}
+		if inJITBody && rePyIndentedLoop.MatchString(noComment) {
+			return false
+		}
+	}
+	return jitCount > 0
+}
+
+// CanonicalTritonEquivHash hashes Python kernel code after stripping comments/whitespace
+// and normalizing dead num_stages knobs on loop-free @triton.jit kernels.
+func CanonicalTritonEquivHash(src string) string {
+	norm := src
+	if HasTritonJITWithoutLoops(norm) {
+		norm = rePyTopNumStages.ReplaceAllString(norm, "${1}1")
+		norm = rePyKwNumStages.ReplaceAllString(norm, "num_stages=1")
+	}
+	return CanonicalCodeHash(norm)
 }
 
 func knobPriority(k DiscoveredKnob) int {
@@ -184,9 +276,13 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 
 	lowSrc := strings.ToLower(source)
 	hasMatrixDot := strings.Contains(lowSrc, "tl.dot") || strings.Contains(lowSrc, "wmma") || strings.Contains(lowSrc, "mfma")
+	skipDeadStages := HasTritonJITWithoutLoops(source)
 
 	record := func(name, valStr, kind string, lineNo int) {
 		if name == "" || seen[name] {
+			return
+		}
+		if skipDeadStages && IsStageKnobName(name) {
 			return
 		}
 		v, err := strconv.Atoi(valStr)

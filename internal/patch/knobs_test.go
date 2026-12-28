@@ -81,7 +81,8 @@ func TestDiscoverKnobsMatrixDotAndLaunchKwargs(t *testing.T) {
 	cdroSrc := `
 @triton.jit
 def _glm_chunked_kernel(Q, K, HPQ: tl.constexpr, CS: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr):
-    attn = tl.dot(q, k)
+    for i in range(0, tl.cdiv(DK, BD)):
+        attn = tl.dot(q, k)
 
 class Model:
     def __init__(self, chunk_size: int = 64):
@@ -127,5 +128,49 @@ def run(q, k):
 		if dsaNames[skip] {
 			t.Fatalf("unexpected non-knob %q discovered in DSA: %+v", skip, dsaKnobs)
 		}
+	}
+}
+
+func TestDiscoverKnobsSkipsDeadNumStagesOnLoopFreeTriton(t *testing.T) {
+	loopFree := `
+NUM_STAGES = 1
+@triton.jit
+def _gdn_chunk_fwd(
+    Q, K, V,
+    BK: tl.constexpr,
+):
+    # for i in range(4): comment must not count as a loop
+    q = tl.load(Q)
+    tl.store(V, q)
+
+def forward(q, k, v):
+    _gdn_chunk_fwd[(1,)](q, k, v, BK=64, num_warps=4, num_stages=1)
+`
+	if !HasTritonJITWithoutLoops(loopFree) {
+		t.Fatalf("expected loop-free @triton.jit detected")
+	}
+	for _, k := range DiscoverKnobs(loopFree) {
+		if IsStageKnobName(k.Name) {
+			t.Fatalf("expected dead stage knob %q skipped on loop-free @triton.jit, got %+v", k.Name, DiscoverKnobs(loopFree))
+		}
+	}
+	edited := strings.Replace(loopFree, "NUM_STAGES = 1", "NUM_STAGES = 2", 1)
+	edited = strings.Replace(edited, "num_stages=1", "num_stages=3", 1)
+	if CanonicalTritonEquivHash(loopFree) != CanonicalTritonEquivHash(edited) {
+		t.Fatalf("expected dead num_stages change to hash identically on loop-free @triton.jit")
+	}
+
+	withLoop := strings.Replace(loopFree, "tl.store(V, q)", "for i in range(2):\n        tl.store(V + i, q)", 1)
+	if HasTritonJITWithoutLoops(withLoop) {
+		t.Fatalf("expected loop-bearing @triton.jit NOT classified as loop-free")
+	}
+	foundStage := false
+	for _, k := range DiscoverKnobs(withLoop) {
+		if k.Name == "num_stages" {
+			foundStage = true
+		}
+	}
+	if !foundStage {
+		t.Fatalf("expected num_stages preserved on loop-bearing @triton.jit, got %+v", DiscoverKnobs(withLoop))
 	}
 }

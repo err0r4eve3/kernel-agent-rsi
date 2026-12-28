@@ -66,16 +66,19 @@ func AnalyzeEditEcho(ops []EditOp, parentSource string) EditEchoStats {
 		st.ParentCoverageRatio = float64(st.SearchBytes) / float64(len(parentSource))
 	}
 	switch {
-	case st.ReplaceBytes >= HardFusedEchoBytes && st.EchoRatio >= HardFusedEchoRatio:
+	case st.ChangedLines == 0 && st.UnchangedLines > 0:
 		st.HardReject = true
+		st.Reason = "inline patch echoes unchanged lines with 0 changed lines"
+	case st.ReplaceBytes >= HardFusedEchoBytes && st.EchoRatio >= HardFusedEchoRatio:
+		st.ShouldWarn = true
 		st.Reason = fmt.Sprintf(
-			"inline patch echoes %d%% unchanged lines (%d replace bytes); emit minimal surgical SEARCH/REPLACE hunks with <=3 context lines instead of rewriting the whole file",
+			"[PatchEconomy] inline patch echoed %d%% unchanged lines (%d replace bytes); applied anyway, but emit minimal surgical SEARCH/REPLACE hunks (<=3 context lines) next turn to save output tokens and wall time.",
 			int(st.EchoRatio*100+0.5), st.ReplaceBytes,
 		)
 	case len(parentSource) >= MinParentBytesForCoverageReject && st.ParentCoverageRatio >= HardFusedCoverageRatio && st.EchoRatio >= HardFusedEchoRatio:
-		st.HardReject = true
+		st.ShouldWarn = true
 		st.Reason = fmt.Sprintf(
-			"inline patch spans %d%% of parent source with %d%% unchanged lines echoed verbatim; send only the changed function/loop hunk instead of echoing the whole file",
+			"[PatchEconomy] inline patch spanned %d%% of parent source with %d%% unchanged lines echoed verbatim; applied anyway, but send only the changed function/loop hunk next turn to save output tokens and wall time.",
 			int(st.ParentCoverageRatio*100+0.5), int(st.EchoRatio*100+0.5),
 		)
 	case st.ReplaceBytes >= SoftFusedEchoBytes && st.EchoRatio >= SoftFusedEchoRatio:

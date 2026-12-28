@@ -694,7 +694,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and NEVER full-file Write/echo a non-root parent (rejected at 0 quota; mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Keep internal reasoning concise (<1500 tokens — never draft full kernel code or enumerate per-shape arithmetic inside thinking; sketch index/tile math briefly and write code directly in the tool call). Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -1546,7 +1546,7 @@ func cmdCampaignRun(args []string) error {
 	l := &agentLauncher{
 		isolateAgentGPU:     true,
 		retryDelay:          retryDelay,
-		maxThinkingTokens:   2048,
+		maxThinkingTokens:   0,
 		maxOutputTokens:     32768,
 		cacheWriteReadRatio: defaultCacheWriteReadRatio,
 		earlyWinRooflinePct: 88.0,

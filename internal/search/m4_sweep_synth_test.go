@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -531,7 +532,7 @@ class Model(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(x)
         n = x.numel()
-        _kern[(triton.cdiv(n, BLOCK),)](x, out, n, BLOCK=BLOCK, num_warps=4)
+        _kern[(triton.cdiv(n, BLOCK),)](x, out, n, BLOCK=BLOCK, num_warps=4, num_stages=1)
         return out
 `
 	candPath := filepath.Join(dir, "cand.py")
@@ -592,21 +593,58 @@ class Model(nn.Module):
 		Path:      candPath,
 		MaxTrials: &maxT,
 		Params: map[string][]string{
-			"maxnreg": {"128", "160"},
-			"BLOCK":   {"128", "512"},
+			"maxnreg":    {"128", "160"},
+			"num_stages": {"1", "2"},
+			"BLOCK":      {"128", "512"},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Sweep failed: %v", err)
 	}
 	rep := raw.(CampaignSweepReply)
-	if len(rep.SkippedKnobs) != 1 || rep.SkippedKnobs[0] != "maxnreg" {
-		t.Fatalf("expected skipped_knobs=[maxnreg], got %+v", rep.SkippedKnobs)
+	if !slices.Equal(rep.SkippedKnobs, []string{"maxnreg", "num_stages"}) {
+		t.Fatalf("expected skipped_knobs=[maxnreg num_stages], got %+v", rep.SkippedKnobs)
 	}
 	if rep.TrialsEvaluated < 2 {
 		t.Fatalf("expected valid BLOCK knob to still run trials, got evaluated=%d trials=%+v", rep.TrialsEvaluated, rep.Trials)
 	}
-	if !strings.Contains(rep.NextStep, "Skipped knob(s) [maxnreg]") {
-		t.Fatalf("expected next_step to report skipped knobs, got %q", rep.NextStep)
+	if !strings.Contains(rep.NextStep, "Skipped knob(s) [maxnreg]") || !strings.Contains(rep.NextStep, "dead num_stages") {
+		t.Fatalf("expected next_step to report missing and dead num_stages knobs, got %q", rep.NextStep)
+	}
+
+	// Verify external workspace edit changing only dead num_stages on a loop-free @triton.jit parent
+	// is intercepted by checkStuckBreaker at 0 quota instead of running quick+score.
+	zeroWait := 0
+	sub1Raw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign:    "skip-knobs",
+		Path:        candPath,
+		Parent:      "root",
+		Purpose:     "score",
+		WaitSeconds: &zeroWait,
+	})
+	if err != nil {
+		t.Fatalf("initial Submit failed: %v", err)
+	}
+	sub1 := sub1Raw.(SubmissionReply)
+	if err := svc.Worker(ctx, "skip-knobs", "job-"+sub1.ID); err != nil {
+		t.Fatalf("Worker failed for %s: %v", sub1.ID, err)
+	}
+	deadStagePath := filepath.Join(dir, "cand_stage2.py")
+	if err := os.WriteFile(deadStagePath, []byte(strings.Replace(candSrc, "num_stages=1", "num_stages=2", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub2Raw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign:    "skip-knobs",
+		Path:        deadStagePath,
+		Parent:      sub1.ID,
+		Purpose:     "quick",
+		WaitSeconds: &zeroWait,
+	})
+	if err != nil {
+		t.Fatalf("dead num_stages Submit returned unexpected error: %v", err)
+	}
+	sub2 := sub2Raw.(SubmissionReply)
+	if !sub2.StuckBroken || (sub2.Created != nil && *sub2.Created) || sub2.ID != sub1.ID {
+		t.Fatalf("expected dead num_stages external edit intercepted by StuckBreaker reusing %s, got %+v", sub1.ID, sub2)
 	}
 }

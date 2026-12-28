@@ -2073,7 +2073,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
+	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
 			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
 				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),

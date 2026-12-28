@@ -70,24 +70,40 @@ func TestActionFusionEchoRejectionNearestSnippetAndNoopParent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Whole-file echo on non-root parent rejected at 0 quota.
-	fullReplace := strings.Replace(parentSrc, "k_10 = 10;", "k_10 = 99;", 1)
-	if _, _, _, _, _, err := applyFusedSubmitEdits(candPath, "s0001", parentPath, parentSrc, []patch.EditOp{{Search: parentSrc, Replace: fullReplace}}, ""); err == nil || !strings.Contains(err.Error(), "0 quota") {
-		t.Fatalf("expected whole-file echo rejected at 0 quota, got %v", err)
-	}
-
-	// 2. Mismatched search returns nearest_snippet for 1-turn recovery.
+	// 1. Mismatched search returns nearest_snippet for 1-turn recovery.
 	_, _, _, _, _, missErr := applyFusedSubmitEdits(candPath, "s0001", parentPath, parentSrc, []patch.EditOp{{Search: "static const int k_10 = 9999;", Replace: "static const int k_10 = 20;"}}, "")
 	if missErr == nil || !strings.Contains(missErr.Error(), "nearest_snippet:") || !strings.Contains(missErr.Error(), "k_10 = 10;") {
 		t.Fatalf("expected mismatch error to include nearest_snippet, got %v", missErr)
 	}
 
-	// 3. Medium unchanged echo warns via PatchEconomy while applying atomically (>=1600 replace bytes).
+	// 2. Whole-file zero-change echo is still rejected at 0 quota.
+	if _, _, _, _, _, err := applyFusedSubmitEdits(candPath, "s0001", parentPath, parentSrc, []patch.EditOp{{Search: parentSrc, Replace: parentSrc + "\n"}}, ""); err == nil || !strings.Contains(err.Error(), "0 quota") {
+		t.Fatalf("expected zero-change echo rejected at 0 quota, got %v", err)
+	}
+
+	// 3. Whole-file echo with an actual edit warns via PatchEconomy and applies atomically.
+	fullReplace := strings.Replace(parentSrc, "k_10 = 10;", "k_10 = 99;", 1)
+	if applied, from, _, _, econ, err := applyFusedSubmitEdits(candPath, "s0001", parentPath, parentSrc, []patch.EditOp{{Search: parentSrc, Replace: fullReplace}}, ""); err != nil || applied != 1 || from != "parent" || !strings.Contains(econ, "[PatchEconomy]") {
+		t.Fatalf("expected whole-file echo with change applied + PatchEconomy warning, got applied=%d from=%q econ=%q err=%v", applied, from, econ, err)
+	}
+
+	// 4. Medium unchanged echo warns via PatchEconomy while applying atomically (>=1600 replace bytes).
 	midSearch := strings.Join(lines[:70], "\n")
 	midReplace := strings.Replace(midSearch, "k_10 = 10;", "k_10 = 77;", 1)
 	applied, from, _, _, econ, err := applyFusedSubmitEdits(candPath, "s0001", parentPath, parentSrc, []patch.EditOp{{Search: midSearch, Replace: midReplace}}, "")
 	if err != nil || applied != 1 || from != "parent" || !strings.Contains(econ, "[PatchEconomy]") {
 		t.Fatalf("expected medium echo applied with PatchEconomy hint, got applied=%d from=%q econ=%q err=%v", applied, from, econ, err)
+	}
+
+	// 4. Dead num_stages-only edit on loop-free @triton.jit parent is rejected at 0 quota.
+	pyParent := "@triton.jit\ndef _k(x, y):\n    tl.store(y, tl.load(x))\n\ndef run(x, y):\n    _k[(1,)](x, y, num_warps=4, num_stages=1)\n"
+	pyParentPath := filepath.Join(dir, "s0002.py")
+	pyCandPath := filepath.Join(dir, "kernel.py")
+	if err := os.WriteFile(pyParentPath, []byte(pyParent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := applyFusedSubmitEdits(pyCandPath, "s0002", pyParentPath, pyParent, []patch.EditOp{{Search: "num_stages=1", Replace: "num_stages=2"}}, ""); err == nil || !strings.Contains(err.Error(), "dead num_stages") || !strings.Contains(err.Error(), "0 quota") {
+		t.Fatalf("expected dead num_stages fused edit rejected at 0 quota, got %v", err)
 	}
 }
 

@@ -460,9 +460,16 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			}
 			if len(paramGrid) > 0 && len(a.Params) > 0 {
 				filtered := make(map[string][]string, len(paramGrid))
+				skipDeadStages := strings.EqualFold(r.ext, ".py") && patch.HasTritonJITWithoutLoops(baseSrc)
+				var deadStageKnobs []string
 				for _, k := range orderedParamKeys(paramGrid) {
 					vals := paramGrid[k]
 					if len(vals) == 0 {
+						continue
+					}
+					if skipDeadStages && patch.IsStageKnobName(k) {
+						reply.SkippedKnobs = append(reply.SkippedKnobs, k)
+						deadStageKnobs = append(deadStageKnobs, k)
 						continue
 					}
 					_, n, perr := patch.ApplyParamOverrides(baseSrc, map[string]string{k: vals[0]})
@@ -474,7 +481,24 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				}
 				paramGrid = filtered
 				if len(reply.SkippedKnobs) > 0 {
-					knobDiagNote = fmt.Sprintf("Skipped knob(s) %v (not found as constant or launch kwarg in %s; add explicit kwarg/constant in source first). ", reply.SkippedKnobs, parentID)
+					var parts []string
+					var missingKnobs []string
+					deadSet := make(map[string]bool, len(deadStageKnobs))
+					for _, dk := range deadStageKnobs {
+						deadSet[dk] = true
+					}
+					for _, sk := range reply.SkippedKnobs {
+						if !deadSet[sk] {
+							missingKnobs = append(missingKnobs, sk)
+						}
+					}
+					if len(deadStageKnobs) > 0 {
+						parts = append(parts, fmt.Sprintf("Skipped knob(s) %v (dead num_stages on loop-free @triton.jit kernel compiles to identical binary; pruned statically). ", deadStageKnobs))
+					}
+					if len(missingKnobs) > 0 {
+						parts = append(parts, fmt.Sprintf("Skipped knob(s) %v (not found as constant or launch kwarg in %s; add explicit kwarg/constant in source first). ", missingKnobs, parentID))
+					}
+					knobDiagNote = strings.Join(parts, "")
 				}
 			}
 			if protReason := r.checkTuneParams(TuneSpace{Params: paramGrid}); len(paramGrid) > 0 && protReason != "" {

@@ -38,9 +38,6 @@ var (
 	pyTopDefRe          = regexp.MustCompile(`^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
 	pyTopClassRe        = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]`)
 	pyTopAssignRe       = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^=]`)
-	pyIndentedLoopRe    = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
-	pyTopNumStagesRe    = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
-	pyKwNumStagesRe     = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
 	pyJITDecoratorRe    = regexp.MustCompile(`^\s*@triton\.jit\b`)
 	pyAnyDefRe          = regexp.MustCompile(`^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
 	pyGraphSyncCallRe   = regexp.MustCompile(`(?:\.(?:item|tolist|numpy|nonzero|synchronize)\s*\(|\btorch\.(?:nonzero|cuda\.synchronize)\s*\()`)
@@ -135,56 +132,10 @@ func isPythonSpecialistGraphCaptureSafe(src string) bool {
 	return true
 }
 
-// hasTritonJITWithoutLoops reports whether src defines at least one @triton.jit function
-// and none of the @triton.jit function bodies contain a for/while loop (meaning software
-// pipelining num_stages is a compile-time no-op producing identical device machine code).
-func hasTritonJITWithoutLoops(src string) bool {
-	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
-	jitCount := 0
-	pendingJIT := false
-	inJITBody := false
-
-	for _, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		isTop := ln[0] != ' ' && ln[0] != '\t'
-		if isTop {
-			if strings.HasPrefix(trimmed, "@triton.jit") {
-				pendingJIT = true
-				inJITBody = false
-				continue
-			}
-			if strings.HasPrefix(trimmed, "@") {
-				continue
-			}
-			if pendingJIT && strings.HasPrefix(trimmed, "def ") {
-				jitCount++
-				inJITBody = true
-				pendingJIT = false
-				continue
-			}
-			pendingJIT = false
-			inJITBody = false
-			continue
-		}
-		if inJITBody && pyIndentedLoopRe.MatchString(ln) {
-			return false
-		}
-	}
-	return jitCount > 0
-}
-
 // CanonicalPythonKernelEquivHash hashes Python kernel code after stripping comments/whitespace
 // and normalizing dead num_stages knobs on loop-free @triton.jit kernels.
 func CanonicalPythonKernelEquivHash(src string) string {
-	norm := src
-	if hasTritonJITWithoutLoops(norm) {
-		norm = pyTopNumStagesRe.ReplaceAllString(norm, "${1}1")
-		norm = pyKwNumStagesRe.ReplaceAllString(norm, "num_stages=1")
-	}
-	return patch.CanonicalCodeHash(norm)
+	return patch.CanonicalTritonEquivHash(src)
 }
 
 type physicalRouteKind string

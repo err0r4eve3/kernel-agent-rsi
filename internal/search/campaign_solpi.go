@@ -144,6 +144,11 @@ func applyFusedSubmitEdits(candPath, parentID, parentPath, parentSrc string, edi
 	}
 
 	ext := strings.ToLower(filepath.Ext(candPath))
+	if parentID != "" && parentID != "root" && parentSrc != "" && ext == ".py" &&
+		patch.HasTritonJITWithoutLoops(parentSrc) && patch.HasTritonJITWithoutLoops(nextSrc) &&
+		patch.CanonicalTritonEquivHash(nextSrc) == patch.CanonicalTritonEquivHash(parentSrc) {
+		return 0, "", "", "", "", fmt.Errorf("fused edits changed only dead num_stages/comments on loop-free @triton.jit parent %s (compiles to identical machine code; 0 quota charged) — add a pipelined tile loop or tune BLOCK/num_warps instead", parentID)
+	}
 	if ext != ".json" && ext != ".md" && ext != ".txt" {
 		if berr := patch.CheckDelimiterBalance(nextSrc); berr != nil {
 			return 0, "", "", "", "", fmt.Errorf("fused edits broke delimiter balance: %w", berr)

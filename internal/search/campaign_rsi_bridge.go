@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -529,7 +530,7 @@ func eligibleForGateRetest(prev store.Submission, curGateSig string, curFloorPct
 func (s *CampaignService) checkStuckBreaker(
 	ctx context.Context,
 	o *openCampaign,
-	purpose, candPath, parentID, parentSHA, family string,
+	purpose, candPath, parentID, parentSHA, parentSrc, family string,
 	cases []int,
 	hasUserFriction, internalQuotaExempt bool,
 ) (*SubmissionReply, bool) {
@@ -597,6 +598,24 @@ func (s *CampaignService) checkStuckBreaker(
 			matched = parentSub
 			sig = "stuck-loop:noop-parent-rewrite"
 			text = fmt.Sprintf("Candidate source is byte-identical to parent %s (%s); emit a minimal surgical diff instead of rewriting the parent unchanged.", parentID, purpose)
+		}
+	} else if parentID != "" && parentID != "root" && parentSrc != "" && !hasUserFriction && candSHA != parentSHA &&
+		strings.EqualFold(filepath.Ext(candPath), ".py") &&
+		patch.HasTritonJITWithoutLoops(parentSrc) && patch.HasTritonJITWithoutLoops(string(srcBytes)) &&
+		patch.CanonicalTritonEquivHash(string(srcBytes)) == patch.CanonicalTritonEquivHash(parentSrc) {
+		var parentSub store.Submission
+		foundParent := false
+		for i := len(nonT0) - 1; i >= 0; i-- {
+			if nonT0[i].ID == parentID {
+				parentSub = nonT0[i]
+				foundParent = true
+				break
+			}
+		}
+		if foundParent && !isRetryableMeasurementSub(parentSub) {
+			matched = parentSub
+			sig = "stuck-loop:dead-num-stages-noop"
+			text = fmt.Sprintf("Candidate changed only dead num_stages/comments on loop-free @triton.jit parent %s (compiles to identical machine code); add a pipelined tile loop or tune BLOCK/num_warps instead.", parentID)
 		}
 	} else if len(nonT0) >= 3 {
 		b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]

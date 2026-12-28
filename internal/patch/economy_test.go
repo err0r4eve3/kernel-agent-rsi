@@ -30,11 +30,17 @@ func TestAnalyzeEditEchoThresholds(t *testing.T) {
 		t.Fatalf("expected medium echo warning, got %+v", mid)
 	}
 
-	// 3. Whole-file echo (>=85% coverage of >=2400B parent with >=70% unchanged lines): hard reject.
+	// 3. Whole-file echo with actual edit (>=85% coverage of >=2400B parent with >=70% unchanged lines): warn and allow.
 	fullReplace := strings.Replace(parent, "val_10 = tl.load(ptr + 10 * stride)", "val_10 = tl.load(ptr + 10 * stride, mask=m)", 1)
 	full := AnalyzeEditEcho([]EditOp{{Search: parent, Replace: fullReplace}}, parent)
-	if !full.HardReject {
-		t.Fatalf("expected whole-file echo hard reject, got %+v", full)
+	if full.HardReject || !full.ShouldWarn || !strings.Contains(full.Reason, "[PatchEconomy]") {
+		t.Fatalf("expected whole-file echo with change to warn without hard reject, got %+v", full)
+	}
+
+	// 4. Zero-change echo: hard reject.
+	noop := AnalyzeEditEcho([]EditOp{{Search: parent, Replace: parent + "\n"}}, parent)
+	if !noop.HardReject {
+		t.Fatalf("expected zero-change echo hard reject, got %+v", noop)
 	}
 }
 

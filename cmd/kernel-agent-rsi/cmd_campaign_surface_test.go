@@ -82,11 +82,16 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	// Verify claude session env defaults & caller override respect.
 	t.Setenv("MAX_THINKING_TOKENS", "")
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "")
-	l.maxThinkingTokens = 2048
+	l.maxThinkingTokens = 0
 	l.maxOutputTokens = 32768
+	envDefault := strings.Join(l.sessionEnv(), "\n")
+	if strings.Contains(envDefault, "MAX_THINKING_TOKENS=") || !strings.Contains(envDefault, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768") {
+		t.Fatalf("expected default claude sessionEnv to omit MAX_THINKING_TOKENS and set 32768 output cap, got %q", envDefault)
+	}
+	l.maxThinkingTokens = 2048
 	env := strings.Join(l.sessionEnv(), "\n")
 	if !strings.Contains(env, "MAX_THINKING_TOKENS=2048") || !strings.Contains(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768") {
-		t.Fatalf("expected default claude token caps in sessionEnv, got %q", env)
+		t.Fatalf("expected explicit maxThinkingTokens=2048 injected in sessionEnv, got %q", env)
 	}
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096")
 	env2 := strings.Join(l.sessionEnv(), "\n")

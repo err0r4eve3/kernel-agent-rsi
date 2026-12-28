@@ -166,7 +166,6 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 			"candidate_card": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"source":            map[string]any{"type": "string"},
 					"type":              map[string]any{"type": "string", "enum": []string{"technique-card", "anti-strategy", "symptom-card"}},
 					"arch":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"wave_mode":         map[string]any{"type": "string"},
@@ -295,9 +294,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 			continue
 		}
 		card := *out.CandidateCard
-		if card.Source == "" {
-			card.Source = "kernel_wiki"
-		}
+		card.Source = "kernel_wiki" // a fixed label of this pipeline, not something the model decides
 		if card.Status == "" {
 			card.Status = "validated"
 		}

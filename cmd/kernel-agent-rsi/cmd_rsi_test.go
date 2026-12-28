@@ -169,12 +169,14 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	}
 
 	var gotGuided bool
+	var effort any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
 			gotGuided = true
 		}
+		effort = body["reasoning_effort"]
 		if body["guided_json"] != nil {
 			gotGuided = true
 		}
@@ -184,7 +186,7 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 			"correct_approach":             "Use split-KV with LSE reduction.",
 			"should_emit_card":             true,
 			"candidate_card": map[string]any{
-				"source":            "kernel_wiki",
+				"source":            "evidence packet", // models fill this in freely
 				"type":              "technique-card",
 				"arch":              []string{"gfx1100"},
 				"wave_mode":         "wave32",
@@ -192,7 +194,7 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 				"when_broad":        "memory-bound online softmax",
 				"index_summary":     "Split KV across CTAs with LSE combine on gfx1100.",
 				"mechanism":         "Splitting KV across CTAs increases Wave32 occupancy across all 96 CUs on gfx1100.",
-				"measured_evidence": map[string]any{"speedup_median": 1.22},
+				"measured_evidence": map[string]any{"speedup_median": 1.2788},
 			},
 		}
 		rb, _ := json.Marshal(reply)
@@ -209,6 +211,12 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	}
 	if !gotGuided {
 		t.Fatalf("expected guided JSON request")
+	}
+	if effort != "high" {
+		t.Fatalf("the distiller must think at high effort, sent %v", effort)
+	}
+	if cards, _ := os.ReadDir(cardsLLM); len(cards) == 0 {
+		t.Fatal("the model's card was not written")
 	}
 
 	// Friction export redaction check via store.Redact

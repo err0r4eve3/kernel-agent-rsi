@@ -407,6 +407,9 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if len(spec.Optimize.Cases) == 0 {
 		return nil, errors.New("the campaign has no cases; pass cases or a config that lists them")
 	}
+	if task := kb.TaskName(spec.Optimize.ControlPath); spec.Optimize.KBHoldoutSameTask && !kb.UsableTaskName(task) {
+		return nil, fmt.Errorf("kb_holdout_same_task cannot tell which cards are about %q; name the baseline file after its operator", task)
+	}
 	cfg, closeAll, err := s.Connect(spec)
 	if err != nil {
 		return nil, err
@@ -1655,13 +1658,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 		Stage:              "draft",
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
-	}
-	if o.spec.Optimize.KBHoldoutSameTask {
-		kbs, err := kb.Load(kb.DiscoverDir(o.spec.KBDir))
-		if err != nil {
-			return kb.SearchOptions{}, fmt.Errorf("kb_holdout_same_task: %w", err)
-		}
-		opts.HoldoutCardIDs = holdoutCards(kbs, o.spec.Optimize.ControlPath)
+		HoldoutTask:        holdoutTask(o.spec.Optimize),
 	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil {
@@ -1689,13 +1686,12 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	return opts, nil
 }
 
-// holdoutCards returns the cards about the operator that controlPath implements.
-func holdoutCards(kbs *kb.Store, controlPath string) map[string]bool {
-	out := map[string]bool{}
-	for _, id := range kbs.SameTaskCards(kb.TaskName(controlPath)) {
-		out[id] = true
+// holdoutTask names the operator whose cards the campaign must not see, or "" when it may see all.
+func holdoutTask(cfg OptimizeConfig) string {
+	if !cfg.KBHoldoutSameTask {
+		return ""
 	}
-	return out
+	return kb.TaskName(cfg.ControlPath)
 }
 
 func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir string, holdout bool) []string {
@@ -1715,7 +1711,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir str
 		RatchetMultipliers: mults,
 	}
 	if holdout {
-		sopts.HoldoutCardIDs = holdoutCards(kbs, controlPath)
+		sopts.HoldoutTask = kb.TaskName(controlPath)
 	}
 	hits := kbs.SelectLayeredEcosystemCards(arch, controlPath, sourceText, sopts)
 	if len(hits) == 0 {

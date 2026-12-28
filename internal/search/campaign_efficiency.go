@@ -144,7 +144,8 @@ func readSessionJournal(sessDir string, eff *CampaignEfficiency) {
 		if rec.UsageSource == datarsi.UsageSourceGateway {
 			eff.UnmeteredRequests += rec.UnmeteredRequests
 		}
-		if led.APICalls == 0 && (turns > 0 || tools > 0) {
+		cutOff := rec.InterruptedRequests > 0 && rec.UnmeteredRequests == 0 // the audit already calls this a lower bound
+		if led.APICalls == 0 && (turns > 0 || tools > 0) && !cutOff {
 			eff.UnmeteredSessions++
 		}
 	}

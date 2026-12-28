@@ -547,11 +547,11 @@ func TestMCPHidesHeldOutCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	const card = "zoo-sparse-attention-dsa"
-	for _, held := range []bool{false, true} {
-		stub := &scopedCampaignOpsStub{scope: kb.SearchOptions{HoldoutCardIDs: map[string]bool{card: held}}}
+	for task, held := range map[string]bool{"": false, "dsa_sparse_attention": true} {
+		stub := &scopedCampaignOpsStub{scope: kb.SearchOptions{HoldoutTask: task}}
 		srv := &Server{KBDir: kbDir, Roots: []string{t.TempDir()}, Campaigns: stub}
 		for tool, args := range map[string]string{
-			"kb_get":    `{"id":"` + card + `"}`,
+			"kb_get":    `{"id":"` + card + `","dir":"` + kbDir + `"}`,
 			"kb_search": `{"query":"dynamic sparse attention dsa top-k gather half128_skip","limit":10}`,
 		} {
 			txt := srv.callTool(tool, json.RawMessage(args))["content"].([]map[string]any)[0]["text"].(string)

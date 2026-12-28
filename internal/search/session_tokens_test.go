@@ -26,6 +26,8 @@ func TestAuditFindsTokensThatTheLedgerMisses(t *testing.T) {
 		{"gateway count missing in the ledger", `{"log":"001.log"}`, paid, false, "below the gateway count"},
 		{"ledger holds half", `{"log":"001.log","usage_source":"gateway","requests":1,"usage":{"input_tokens":1000,"output_tokens":500}}`, paid + paid, false, "below the gateway count"},
 		{"filled from the gateway", `{"log":"001.log","usage_source":"gateway","requests":1,"interrupted_requests":1,"usage":{"input_tokens":1000,"output_tokens":500}}`, paid + cutOff + other, true, "lower bound: 1 interrupted"},
+		{"only reply cut off", `{"log":"001.log","interrupted_requests":1}`, cutOff, true, "lower bound: 1 interrupted"},
+		{"cut-off reply hides an uncounted one", `{"log":"001.log","interrupted_requests":1,"unmetered_requests":1}`, cutOff + free, false, "zero tokens"},
 		{"complete reply without a count", `{"log":"001.log","usage_source":"gateway","requests":1,"unmetered_requests":1,"usage":{"input_tokens":1000,"output_tokens":500}}`, paid + free, false, "carried no token count"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

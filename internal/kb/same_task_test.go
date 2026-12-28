@@ -20,22 +20,28 @@ func TestSameTaskCardsAreFoundAndHeldOut(t *testing.T) {
 		if !slices.Contains(ids, want) {
 			t.Fatalf("task %q: cards %v lack %s", task, ids, want)
 		}
-		hold := map[string]bool{}
-		for _, id := range ids {
-			hold[id] = true
-		}
-		for _, h := range st.SelectLayeredEcosystemCards("gfx1100", control, "sparse_indices g_diff", SearchOptions{HoldoutCardIDs: hold}) {
-			if hold[h.ID] {
+		for _, h := range st.SelectLayeredEcosystemCards("gfx1100", control, "sparse_indices g_diff", SearchOptions{HoldoutTask: task}) {
+			if slices.Contains(ids, h.ID) {
 				t.Errorf("task %q: recommended the held-out card %s", task, h.ID)
 			}
 		}
-		for _, h := range st.SearchWithOptions(task+" dsa deltanet sparse attention", SearchOptions{Limit: 50, HoldoutCardIDs: hold}) {
-			if hold[h.ID] {
+		for _, h := range st.SearchWithOptions(task+" dsa deltanet sparse attention", SearchOptions{Limit: 50, HoldoutTask: task}) {
+			if slices.Contains(ids, h.ID) {
 				t.Errorf("task %q: search returned the held-out card %s", task, h.ID)
 			}
 		}
 	}
-	if ids := st.SameTaskCards("sparse"); slices.Contains(ids, "no-such-card") || len(st.SameTaskCards("")) != 0 {
-		t.Fatalf("unexpected cards %v", ids)
+	for _, task := range []string{"dsa", "dsa-sparse-attention", "DSA Sparse_Attention"} {
+		if ids := st.SameTaskCards(task); !slices.Contains(ids, "zoo-sparse-attention-dsa") {
+			t.Errorf("task %q: cards %v lack the DSA card", task, ids)
+		}
+	}
+	for _, task := range []string{"", "k1", "_-_"} {
+		if ids := st.SameTaskCards(task); UsableTaskName(task) || len(ids) != 0 {
+			t.Errorf("task %q names no operator, but got %v", task, ids)
+		}
+	}
+	if AboutTask("dsa")(Card{Title: "dsab", Tags: []string{"x_dsa"}}) {
+		t.Error("a part of a word is not the operator")
 	}
 }

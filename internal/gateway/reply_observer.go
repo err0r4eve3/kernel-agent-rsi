@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,6 +136,7 @@ const minTailWindow = 60 * time.Second
 // tailWindow decides when a request that thinks would probably be cut off by the campaign deadline.
 type tailWindow struct {
 	start, deadline time.Time
+	off             atomic.Bool // the upstream rejected a request without thinking
 	mu              sync.Mutex
 	seen            []time.Duration // complete requests that were allowed to think
 }
@@ -148,7 +150,7 @@ func (t *tailWindow) observe(d time.Duration) {
 // reached reports whether less time is left than three of four thinking requests needed, within one
 // minute and a quarter of the whole run.
 func (t *tailWindow) reached(now time.Time) bool {
-	if t.deadline.IsZero() {
+	if t.deadline.IsZero() || t.off.Load() {
 		return false
 	}
 	t.mu.Lock()

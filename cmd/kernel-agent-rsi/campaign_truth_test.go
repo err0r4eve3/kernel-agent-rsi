@@ -94,13 +94,59 @@ func TestCampaignNamesOrHidesCardsAboutItsOwnOperator(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope, err := svc.ActiveKBScope(t.Context(), "c1")
-		if err != nil || scope.HoldoutCardIDs[card] != holdout {
-			t.Fatalf("holdout=%v: scope %v err=%v", holdout, scope.HoldoutCardIDs, err)
+		if err != nil || (scope.HoldoutTask == "dsa_sparse_attention") != holdout {
+			t.Fatalf("holdout=%v: scope %q err=%v", holdout, scope.HoldoutTask, err)
 		}
 		var rep search.CampaignReport
 		f.run(&rep, "finish", "--abandon")
 		if rep.KBHoldoutSameTask != holdout || slices.Contains(rep.SameTaskKBCards, card) == holdout {
 			t.Fatalf("holdout=%v: report %+v", holdout, rep)
+		}
+	}
+}
+
+func TestHoldoutNeedsAnOperatorName(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	cfg := f.write("config.json", `{"kb_holdout_same_task":true,"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false}`)
+	out, err := f.command("campaign", "start", "--root", f.root, "--campaign", "c1", "--baseline", f.write("k1.c", kernelSource(100, "")), "--adapter-spec", f.spec, "--config", cfg).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "kb_holdout_same_task cannot tell") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+}
+
+// A running session has no journal line yet, and some upstreams report its tokens only at the end.
+func TestAuditDoesNotJudgeTheTokensOfARunningSession(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start()
+	sess := filepath.Join(f.root, "c1", "sessions")
+	if err := os.MkdirAll(sess, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	active := filepath.Join(sess, "active-session.json")
+	for path, body := range map[string]string{
+		active:                         `{"session":1,"status":"running"}`,
+		filepath.Join(sess, "001.log"): `{"type":"assistant","message":{"usage":{"input_tokens":0},"content":[{"type":"tool_use"}]}}`,
+	} {
+		if err := os.WriteFile(path, []byte(body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, running := range []bool{true, false} {
+		if !running {
+			if err := os.Remove(active); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var rep search.CampaignAuditReport
+		out, _ := f.command("campaign", "audit", "--root", f.root, "--campaign", "c1").Output()
+		if err := json.Unmarshal(out, &rep); err != nil {
+			t.Fatalf("audit: %v\n%s", err, out)
+		}
+		i := slices.IndexFunc(rep.Checks, func(c search.AuditCheck) bool { return c.Name == "session_token_parity" })
+		if i < 0 || rep.Checks[i].Passed != running || strings.HasPrefix(rep.Checks[i].Detail, "not final") != running {
+			t.Fatalf("running=%v: %+v", running, rep.Checks)
 		}
 	}
 }

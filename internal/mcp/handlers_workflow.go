@@ -234,7 +234,7 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 		DominantBound:      scope.DominantBound,
 		ActiveSignals:      scope.ActiveSignals,
 		ExcludeCardIDs:     scope.ExcludeCardIDs,
-		HoldoutCardIDs:     scope.HoldoutCardIDs,
+		HoldoutTask:        scope.HoldoutTask,
 		RatchetMultipliers: scope.RatchetMultipliers,
 	})
 	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
@@ -310,7 +310,7 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if scope.HoldoutCardIDs[card.ID] {
+	if kb.AboutTask(scope.HoldoutTask)(card) {
 		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card %s is about this campaign's own operator, and kb_holdout_same_task hides it", card.ID)}, true)
 	}
 	return wrapToolResult(map[string]any{"found": true, "card": card}, false)

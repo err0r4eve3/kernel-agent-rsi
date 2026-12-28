@@ -179,7 +179,8 @@ func cmdKB(args []string) error {
 	}
 	switch sub {
 	case "list":
-		return printJSON(slices.DeleteFunc(st.List(), func(c kb.SearchHit) bool { return scope.HoldoutCardIDs[c.ID] }))
+		hidden := st.SameTaskCards(scope.HoldoutTask)
+		return printJSON(slices.DeleteFunc(st.List(), func(c kb.SearchHit) bool { return slices.Contains(hidden, c.ID) }))
 	case "get":
 		want := strings.TrimSpace(*cardID)
 		if want == "" && len(posArgs) > 0 {
@@ -189,7 +190,7 @@ func cmdKB(args []string) error {
 			return fmt.Errorf("kb get requires --id or a positional card ID")
 		}
 		c, ok := st.Get(want)
-		if ok && scope.HoldoutCardIDs[c.ID] {
+		if ok && kb.AboutTask(scope.HoldoutTask)(c) {
 			return fmt.Errorf("kb card %q is about this campaign's own operator, and kb_holdout_same_task hides it", want)
 		}
 		if !ok {

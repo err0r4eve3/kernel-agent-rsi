@@ -727,7 +727,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 			scope, serr := s.ActiveKBScope(ctx, o.ID)
 			if serr != nil {
 				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:kb_scope_failed", serr)
-				scope.RequireArch = arch
+				scope.RequireArch, scope.HoldoutTask = arch, holdoutTask(o.spec.Optimize)
 			}
 			scope.Limit = 4
 			if verdict == "FAIL_CHECK" && !slices.Contains(scope.ActiveSignals, "precision_fail") {

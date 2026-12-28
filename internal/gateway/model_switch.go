@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,34 +125,41 @@ func (g *Gateway) thinkingOffReason(doc map[string]any) string {
 	return ""
 }
 
-func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, thinkingOff string, err error) {
+// thinkingOff says that a request was changed to run without thinking.
+type thinkingOff struct {
+	reason   string // empty when the request was not changed for this
+	original []byte // the request with its own thinking settings, for an upstream that rejects the change
+}
+
+func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, thinkingOff thinkingOff, err error) {
 	if r.Method != http.MethodPost || r.Body == nil || !isLLMGenerationPath(r.URL.Path) {
-		return nil, r.Body, -1, "", false, "", nil
+		return nil, r.Body, -1, "", false, thinkingOff, nil
 	}
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
 	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
 	if !hasSwitch && !isMessagesPath {
-		return nil, r.Body, -1, "", false, "", nil
+		return nil, r.Body, -1, "", false, thinkingOff, nil
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
 	}
 	if len(raw) > maxModelSwitchBodyLen {
-		return nil, nil, -1, "", isMessagesPath, "", fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
+		return nil, nil, -1, "", isMessagesPath, thinkingOff, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)
 	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
 	}
 	origModel, _ := doc["model"].(string)
 	if strings.TrimSpace(origModel) == "" {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, "", nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, thinkingOff, nil
 	}
+	off := ""
 	if isMessagesPath {
-		thinkingOff = g.thinkingOffReason(doc)
+		off = g.thinkingOffReason(doc)
 	}
 	changed := false
 	targetModel := origModel
@@ -169,19 +177,43 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	// force thinking={"type":"disabled"} for THIS recovery request only and scrub prior
 	// thinking blocks so the model flushes the tool call immediately; subsequent turns
 	// keep reasoning enabled. Requests close to the campaign deadline take the same path.
-	if thinkingOff != "" {
+	if off != "" {
+		thinkingOff.reason, thinkingOff.original = off, raw
+		if changed {
+			if switched, merr := json.Marshal(doc); merr == nil {
+				thinkingOff.original = switched
+			}
+		}
 		doc["thinking"] = map[string]any{"type": "disabled"}
+		dropClearThinkingEdits(doc)
 		sanitizeCrossModelHistory(doc)
 		changed = true
 	}
 	if !changed {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, "", nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, thinkingOff, nil
 	}
 	rewritten, merr := json.Marshal(doc)
 	if merr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, "", nil
+		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, thinkingOff, nil
 	}
 	return rewritten, bytes.NewReader(rewritten), int64(len(rewritten)), targetModel, isMessagesPath, thinkingOff, nil
+}
+
+// dropClearThinkingEdits removes the context edits that the Messages API accepts only while thinking is on.
+func dropClearThinkingEdits(doc map[string]any) {
+	cm, _ := doc["context_management"].(map[string]any)
+	edits, ok := cm["edits"].([]any)
+	if !ok {
+		return
+	}
+	edits = slices.DeleteFunc(edits, func(e any) bool {
+		m, _ := e.(map[string]any)
+		kind, _ := m["type"].(string)
+		return strings.HasPrefix(kind, "clear_thinking")
+	})
+	if cm["edits"] = edits; len(edits) == 0 {
+		delete(doc, "context_management")
+	}
 }
 
 func messageText(m map[string]any) string {

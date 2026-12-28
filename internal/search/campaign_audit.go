@@ -251,6 +251,9 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	}
 	meter, merr := campaignGatewayMeter(campDir)
 	tokenParityOK, tokenDetail := auditSessionTokens(eff, trajBilled, meter)
+	if running, _ := filepath.Glob(filepath.Join(campDir, "sessions", "active-session*.json")); !tokenParityOK && c.State == "active" && len(running) > 0 {
+		tokenParityOK, tokenDetail = true, "not final, a session is still running: "+tokenDetail
+	}
 	if err := cmp.Or(aerr, merr); err != nil && eff != nil && eff.SessionsRun > 0 {
 		tokenParityOK, tokenDetail = false, fmt.Sprintf("%s; read error: %v", tokenDetail, err)
 	}

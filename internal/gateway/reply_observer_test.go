@@ -152,3 +152,39 @@ func TestGatewayStopsThinkingOnlyNearTheDeadline(t *testing.T) {
 		})
 	}
 }
+
+// The Messages API accepts a clear_thinking edit only while thinking is on, and some models always think.
+func TestTailRequestSurvivesAnUpstreamThatNeedsThinking(t *testing.T) {
+	const body = `{"model":"m","thinking":{"type":"adaptive"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"},{"type":"clear_tool_uses_20250919"}]},"messages":[]}`
+	for _, needsThinking := range []bool{false, true} {
+		var sent []string
+		gw, log := startMeteredGateway(t, time.Now().Add(30*time.Second), func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			sent = append(sent, string(b))
+			if off := strings.Contains(string(b), `"disabled"`); off && (needsThinking || strings.Contains(string(b), "clear_thinking")) {
+				http.Error(w, "thinking is required", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"stop_reason":"end_turn","usage":{"output_tokens":1}}`)
+		})
+		gw.tail.start = gw.tail.deadline.Add(-15 * time.Minute)
+		for range 2 {
+			resp, err := http.Post(gw.URL()+"/v1/messages", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if ev := lastAudit(t, gw, log); resp.StatusCode != http.StatusOK || ev.Usage["output_tokens"] != 1 {
+				t.Fatalf("needsThinking=%v: status=%d event=%+v", needsThinking, resp.StatusCode, ev)
+			}
+		}
+		if needsThinking { // rejected once, sent again unchanged, and not tried again
+			if len(sent) != 3 || sent[1] != body || sent[2] != body {
+				t.Fatalf("sent %q", sent)
+			}
+		} else if len(sent) != 2 || !strings.Contains(sent[0], "clear_tool_uses") {
+			t.Fatalf("sent %q", sent)
+		}
+	}
+}

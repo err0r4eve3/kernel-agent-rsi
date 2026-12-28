@@ -86,7 +86,7 @@ type SearchOptions struct {
 	ActiveSignals      []string           // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
 	DominantBound      string             // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")
 	ExcludeCardIDs     map[string]bool    // card IDs evicted by online ratchet_evicted.json / ratchet_pool.json
-	HoldoutCardIDs     map[string]bool    // same-task cards that this campaign must not see (kb_holdout_same_task)
+	HoldoutTask        string             // hide the cards about this operator (kb_holdout_same_task)
 	RatchetMultipliers map[string]float64 // empirical score multipliers loaded from ratchet_pool.json
 }
 
@@ -855,8 +855,9 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 	}
 
 	var hits []SearchHit
+	heldOut := AboutTask(opts.HoldoutTask)
 	for i, c := range s.Cards {
-		if opts.excludes(c.ID) {
+		if opts.excludes(c.ID) || heldOut(c) {
 			continue
 		}
 		// Strict arch, wave_mode, and signal-gated cost veto isolation.
@@ -1205,7 +1206,7 @@ func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {
 }
 
 func (o SearchOptions) excludes(id string) bool {
-	return o.HoldoutCardIDs[id] || o.ExcludeCardIDs[id] || o.ExcludeCardIDs["kb:"+id]
+	return o.ExcludeCardIDs[id] || o.ExcludeCardIDs["kb:"+id]
 }
 
 // TaskName returns the operator that a baseline file implements: its file name, or its directory when
@@ -1222,18 +1223,37 @@ func TaskName(controlPath string) string {
 	return stem
 }
 
-// SameTaskCards returns the IDs of cards that hold hints for the operator task: they name it, or
-// campaigns on it taught them. A score reached with their help says less about the search.
+var taskWord = regexp.MustCompile(`[a-z0-9]+`)
+
+// UsableTaskName reports whether task is long enough to recognize the cards about it.
+func UsableTaskName(task string) bool {
+	return len(strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), "")) >= 3
+}
+
+// AboutTask returns a check for cards that hold hints for the operator task: they name it, or campaigns
+// on it taught them. Hyphens, underscores, and spaces are the same. Without a usable name no card matches.
+func AboutTask(task string) func(Card) bool {
+	if !UsableTaskName(task) {
+		return func(Card) bool { return false }
+	}
+	name := strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), `[-_\s]+`)
+	named := regexp.MustCompile(`(^|[^a-z0-9_])` + name + `($|[^a-z0-9_])`)
+	return func(c Card) bool {
+		text := slices.Concat([]string{c.ID, c.Title, c.Summary, c.WhenNarrow, c.WhenBroad, c.Content}, c.Tags, c.DerivedFrom)
+		return named.MatchString(strings.ToLower(strings.Join(text, "\n\x00\n")))
+	}
+}
+
+// SameTaskCards returns the IDs of the cards about the operator task. A score reached with their help
+// says less about the search.
 func (s *Store) SameTaskCards(task string) []string {
-	task = strings.ToLower(strings.TrimSpace(task))
-	if s == nil || len(task) < 4 {
+	if s == nil {
 		return nil
 	}
-	named := regexp.MustCompile(`(^|[^a-z0-9_])` + regexp.QuoteMeta(task) + `($|[^a-z0-9_])`)
+	about := AboutTask(task)
 	var out []string
 	for _, c := range s.Cards {
-		taught := slices.ContainsFunc(c.DerivedFrom, func(op string) bool { return strings.EqualFold(op, task) })
-		if taught || named.MatchString(strings.ToLower(strings.Join(append([]string{c.Title, c.Summary, c.WhenNarrow, c.WhenBroad, c.Content}, c.Tags...), "\n"))) {
+		if about(c) {
 			out = append(out, c.ID)
 		}
 	}
@@ -1259,12 +1279,13 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	}
 	var out []SearchHit
 	seen := make(map[string]bool)
+	heldOut := AboutTask(opts.HoldoutTask)
 	pickID := func(id string) bool {
 		if id == "" || seen[id] || opts.excludes(id) {
 			return false
 		}
 		card, ok := s.Get(id)
-		if !ok || !cardMatchesStrictScope(card, opts) {
+		if !ok || heldOut(card) || !cardMatchesStrictScope(card, opts) {
 			return false
 		}
 		seen[card.ID] = true

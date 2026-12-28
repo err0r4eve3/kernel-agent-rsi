@@ -414,6 +414,20 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		injected++
 	}
 
+	resend := func(body []byte) (*http.Response, error) {
+		var br io.Reader
+		if body != nil {
+			br, contentLen = bytes.NewReader(body), int64(len(body))
+		}
+		req, err := buildOutReq(br)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range injectedHeaders {
+			req.Header.Set(k, v)
+		}
+		return g.client.Do(req)
+	}
 	resp, err := g.client.Do(outReq)
 	if err != nil && reqCtx.Err() == nil && isTransientPreHeaderErr(err) && (bodyBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		timer := time.NewTimer(200 * time.Millisecond)
@@ -421,20 +435,18 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		case <-reqCtx.Done():
 			timer.Stop()
 		case <-timer.C:
-			var retryBody io.Reader
-			if bodyBytes != nil {
-				retryBody = bytes.NewReader(bodyBytes)
-			}
-			if retryReq, berr := buildOutReq(retryBody); berr == nil {
-				for k, v := range injectedHeaders {
-					retryReq.Header.Set(k, v)
-				}
-				resp, err = g.client.Do(retryReq)
-			}
+			resp, err = resend(bodyBytes)
 		}
 	}
+	if err == nil && resp.StatusCode == http.StatusBadRequest && thinkingOff.reason != "" {
+		_ = resp.Body.Close()
+		if resp, err = resend(thinkingOff.original); err == nil && resp.StatusCode != http.StatusBadRequest {
+			g.tail.off.Store(true) // this upstream needs its thinking settings; do not try again
+		}
+		thinkingOff.reason += " rejected with HTTP 400, sent again with thinking"
+	}
 	if err != nil {
-		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: joinReasons(thinkingOff, "upstream request failed: "+redactErr(err)), Interrupted: isGeneration && reqCtx.Err() != nil})
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: true, Status: http.StatusBadGateway, Injected: injected, RoutedModel: routedModel, DurationMs: time.Since(reqStart).Milliseconds(), Reason: joinReasons(thinkingOff.reason, "upstream request failed: "+redactErr(err)), Interrupted: isGeneration && reqCtx.Err() != nil})
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -458,7 +470,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		Status:       resp.StatusCode,
 		Injected:     injected,
 		RoutedModel:  routedModel,
-		Reason:       thinkingOff,
+		Reason:       thinkingOff.reason,
 	}
 	var errSample io.Reader = resp.Body
 	var peekBuf bytes.Buffer
@@ -476,7 +488,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		ev.Interrupted = err != nil || clientGone || obs.failed
 	}
 	if err != nil {
-		ev.Reason = joinReasons(thinkingOff, "upstream body failed: "+redactErr(err))
+		ev.Reason = joinReasons(thinkingOff.reason, "upstream body failed: "+redactErr(err))
 		ev.DurationMs = time.Since(reqStart).Milliseconds()
 		if resp.StatusCode >= 400 {
 			ev.ErrorKind = classifyUpstreamHTTPError(resp.StatusCode, peekBuf.Bytes())
@@ -487,7 +499,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.DurationMs = time.Since(reqStart).Milliseconds()
 	if isMessagesPath && obs != nil && !ev.Interrupted {
-		if thinkingOff == "" {
+		if thinkingOff.reason == "" {
 			g.tail.observe(time.Since(reqStart))
 		}
 		if tripped, why := obs.shouldTrip(); tripped {

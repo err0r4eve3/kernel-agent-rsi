@@ -39,6 +39,33 @@
 4. 检验自主搜索或跨算子迁移效果时，必须开启 `kb_holdout_same_task=true`，对 Markdown 和自动提炼的 JSON 卡片统一按 `derived_from` 隐藏同题线索，并在启动回执里列出命中的同题卡。
 5. 同一张显卡上如果有外部手工测试脚本或长达 170 秒的 Triton 编译占用 `/tmp/karsi-gpu-locks-0/gpu-0.lock`，等待锁的时间会被算进实验的 wall-clock 预算（实测单场曾阻塞 396–475 秒）。正式对比实验必须在独占空闲卡上运行，并配置 `compile_timeout_sec: 60` 及时释放超时编译锁。
 
+### 白盒五段因果闭环与二维物理相图
+
+只看“起点 → 终点确认加速比”的黑盒汇总，会把硬件物理悬崖、检索命中质量与墙钟截断混成看似随机的双峰方差。`rsi audit --format json|md|html` 通过读取只读 SQLite 中的 `campaign_submissions` 与 `campaign_sources`，把每一步提交拆成五段可验证的因果链：
+
+1. **触发信号与注入上下文**：记录当前 `n_regs`、`n_spills`、`physical_roofline_pct` 以及当步实际注入的 `injected_context_json`（`kb:*`、`kb_idx:*`、`pb-*`、`hw_get:*`）。
+2. **结构假设与 AST 拓扑差分**：离线正则提取源码拓扑（`single_cta_fused`、`two_pass_materialized`、`split_kv_2stage`、`persistent_grid`、`bucket_router`、`cuda_native`）、动态循环数 `for ... in range(...)`、`tl.static_range` 展开数、`tl.dot`/`tl.trans` 次数、`BLOCK_*`/`num_warps`/`num_stages` 与缓存修饰符，并生成相对父节点的紧凑关键行 diff。
+3. **编译器物理响应**：计算 `n_spills` 与 `Δspills`，标记溢出崩塌（`Δspills <= -500` 且提速 `>=15%`）。
+4. **分桶延迟迁移**：记录各 shape 加速比与 `quick → score` 同哈希符号翻转（`quick_score_flip`）。
+5. **搜索状态裁决与知识归因**：标注每步因果角色（`root_anchor`、`breakthrough`、`spill_collapse`、`kb_guided_breakthrough`、`local_refinement`、`slower_probe`、`quick_win_void_cutoff`、`quick_score_flip`），并按注入引用跨场统计暴露步数、正收益步、消溢步（`≥256B`）与退化步。
+
+在 RX 7900 XTX（`gfx1100`）`mla_paged_decode` 全部 12 场 `600s` 实测（`ab3` + `ab3-merged`，131 次提交，12/12 `CONFIRMED`）上，白盒审计将表面双峰（`34.6x–44.0x` 对 `95.7x–130.9x`）无重叠地分解为三道乘性物理门：
+
+| 物理区态（由白盒自动分类） | 场数 | 确认加速比 | 关键物理约束 |
+|---|---:|---:|---|
+| `single_cta+high_spill` | 1 | `34.57x` | 未做序列切分且 `n_spills=1084B` |
+| `split_kv+high_spill` | 3 | `39.22x–43.99x` | 已做 Split-KV，但确认 champion 的 `n_spills=1780–3084B` 锁死在低档 |
+| `two_pass_hbm_ceiling` | 1 | `42.75x` | 写出 `[H, T]` 中间 logits 至 HBM 消除了溢出（`0B`），但受显存往返带宽封顶 |
+| `single_cta_occupancy_ceiling`（中间态） | — | `48.63x–51.88x` | 零/低溢出（`0–56B`）但缺 Split-KV，小 batch 下 96 CU 占空比不足 |
+| `split_kv+mid_spill` | 1 | `95.69x` | 循环外预转置 Q 将溢出降至 `1336B` |
+| `split_kv+spill_free` | 6 | `110.38x–130.89x` | Split-KV + 在线 Softmax + 动态分块将 `n_spills` 压至 `0–172B` |
+
+同时，白盒单步归因直接暴露了三类端到端黑盒混杂因子：
+
+- **截止线截断已验快核（`deadline-void-score-cutoff`）**：12 场中出现 2 次（`kbab3-r3` `s06` `124.91x → s07 void`，回退确认 `39.22x`；`kbab3m-r5` `s13` `129.97x → s14 void`，回退确认 `122.70x`）。单场 `kbab3-r3` 的截断直接抹平了 `3.18x` 已验证提速，使端到端高档命中率少算 1 场。
+- **反应式消溢检索漂移（`reactive-kb-spill-mismatch`）**：`kbab3m-r2` 出现 `n_spills=2500B` 后，反应式检索词面命中了 `shared-memory-swizzling` 与 `rdna3-prefix-scan-and-stream-compaction`，未路由到动态分块消溢卡（`dynamic-ktile-vs-static-range-spill`），导致模型停留在 `41.15x`。
+- **单步知识效力与首轮方差分离**：按注入引用统计，`dynamic-ktile-vs-static-range-spill` 暴露 7 步、5 步正收益、3 步消溢（最佳 `+221.1%`），而无卡组若前两轮碰巧生成 `Split-KV` + 动态 K 循环同样达 `122.7x–128.4x`。后续系统改进优先把“末尾 `score`/`confirm` 动态缓冲”与“高溢出绑定消溢卡路由”下沉到 `internal/search`。
+
 ### 全链路正向可达与唯一正例入库点
 
 单向下三角分层只能拦住下层反向 import 上层，拦不住上层切换入口后把下层晾成无人调用的孤岛，也拦不住旁路调试命令充当假调用方掩盖主流程断链。仓库在提交前固定强制三项闭合检查：
@@ -130,7 +157,7 @@
 
 ### 流程 3：实验轨迹复盘与系统演进
 
-1. 用只读命令 `kernel-agent-rsi rsi audit --rubrics --db <dir>`（`mode=ro, query_only=ON`）汇总提交序列、摩擦记录和时间空档，不以写模式打开历史实验库。
+1. 用只读命令 `kernel-agent-rsi rsi audit --db <dir> --format json|md|html --out <path>`（`mode=ro, query_only=ON`）汇总漏斗、白盒因果 DAG、代码拓扑差分、注入知识归因、截止线 `void` 截断与反应式消溢检索漂移；按需加 `--rubrics --campaign <id>` 诊断单场规则命中，全程不以写模式打开历史实验库。
 2. 对照 `sessions/*.log` 与 `campaign_submissions` 逐条核实摩擦报案（`trace_verified`）和新机制的真实触发次数，把未触发的功能如实标为未验证。
 3. 跨两场以上重复出现的问题按 `tool_code > guard > lint > gate > kb > prose` 分配到 `docs/arch-contract.json` 对应的负责包修改，先在旧数据库上回放确认新检查能抓出原故障，再按流程 2 做同预算盲跑复验。
 

@@ -367,3 +367,204 @@ func TestAuditCampaignTrajectoryCounterfactualMetrics(t *testing.T) {
 		t.Fatalf("rendered markdown missing counterfactual columns:\n%s", md)
 	}
 }
+
+func TestWhiteBoxTrajectoryAuditAndHTMLRender(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "whitebox.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-wb", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+
+	srcBase := "def forward(q, k):\n    return q @ k.T\n"
+	srcSingle := "import triton\n@triton.jit\ndef k1(q, k):\n    BLOCK_N: tl.constexpr = 16\n    acc = tl.dot(q, tl.trans(k))\n    return acc\ndef forward(q, k):\n    k1[(1,)](q, k, num_warps=8)\n"
+	srcSpillFree := "import triton\n@triton.jit\ndef k1(q, k):\n    BLOCK_N: tl.constexpr = 32\n    BLOCK_D: tl.constexpr = 128\n    for d0 in range(0, 512, BLOCK_D):\n        acc = tl.dot(q, tl.trans(k))\n    return acc\ndef forward(q, k):\n    k1[(1,)](q, k, num_warps=8)\n"
+	srcSplit := "import triton\n@triton.jit\ndef split_kv_kernel(q, k, partial_out, lse):\n    BLOCK_N: tl.constexpr = 32\n    for d0 in range(0, 512, 128):\n        acc = tl.dot(q, tl.trans(k))\n@triton.jit\ndef combine_kernel(partial_out, lse):\n    return partial_out\ndef forward(q, k):\n    split_kv_kernel[(8,)](q, k, None, None, num_warps=8)\n    combine_kernel[(1,)](None, None, num_warps=8)\n"
+	sha := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hexString(h[:])
+	}
+	shaBase, shaSingle, shaFree, shaSplit := sha(srcBase), sha(srcSingle), sha(srcSpillFree), sha(srcSplit)
+	for _, item := range []struct {
+		role, h, c string
+	}{
+		{"baseline", shaBase, srcBase},
+		{"candidate", shaSingle, srcSingle},
+		{"candidate", shaFree, srcSpillFree},
+		{"candidate", shaSplit, srcSplit},
+	} {
+		if err := db.PutCampaignSource(ctx, store.CampaignSource{
+			CampaignID: "camp-wb", SHA256: item.h, Ext: ".py", Role: item.role, Content: item.c,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	maxSubs := int64(12)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: "camp-wb", BaselineSHA256: shaBase, MaxSubmissions: &maxSubs, StartedAt: "2026-12-28T01:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	addStep := func(dedup, purpose, parentID, parentSHA, srcSHA, fam, hyp string, injected []string, state, reason string, gpuMS int64, res string) string {
+		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID: "camp-wb", DedupKey: dedup, Purpose: purpose,
+			ParentID: parentID, ParentSHA256: parentSHA, SourceSHA256: srcSHA, SourceExt: ".py",
+			Family: fam, Hypothesis: hyp, InjectedContext: injected,
+		})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-wb", "w1"); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+			State: state, GPUMillis: gpuMS, ResultJSON: res, Reason: reason,
+		}); ferr != nil {
+			t.Fatal(ferr)
+		}
+		return sub.ID
+	}
+
+	s1 := addStep("d1", "score", "root", shaBase, shaSingle, "single_cta", "Fuse loop",
+		nil, store.SubmissionDone, "", 12000,
+		`{"verdict":"GAIN","accepted":true,"geomean_speedup":15.0,"n_regs":256,"n_spills":1820,"cases":[{"case":1,"verdict":"GAIN","baseline_us":150,"candidate_us":10}]}`)
+	s2 := addStep("d2", "score", s1, shaSingle, shaFree, "dyn_d_chunk", "Dynamic D-chunk eliminates spills </script>",
+		[]string{"kb:karsi::amd.gfx1100.triton.dynamic-ktile-vs-static-range-spill"}, store.SubmissionDone, "", 11000,
+		`{"verdict":"GAIN","accepted":true,"geomean_speedup":48.0,"n_regs":252,"n_spills":0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":480,"candidate_us":10}]}`)
+	s3 := addStep("d3", "quick", s2, shaFree, shaSplit, "split_kv", "2-stage split KV",
+		nil, store.SubmissionDone, "", 6000,
+		`{"verdict":"PASS_FASTER","all_cases":true,"geomean_speedup":124.9,"n_regs":252,"n_spills":0}`)
+	_ = addStep("d4", "score", s2, shaFree, shaSplit, "split_kv", "Auto-promoted score cut off",
+		nil, store.SubmissionVoid, "wall budget exceeded", 11500, `{}`)
+	_ = addStep("d5", store.PurposeConfirm, s2, shaFree, shaFree, "dyn_d_chunk", "",
+		nil, store.SubmissionDone, "", 20000,
+		`{"verdict":"CONFIRMED","champion":"`+s2+`","geomean_speedup":47.5,"gain_vs_baseline_pct":97.89}`)
+	// s6: zero_gpu_t0 lint reject with blank verdict must still count as RegressionOrFailSteps for injected ref.
+	if t0Sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: "camp-wb", DedupKey: "d6", Purpose: "quick",
+		ParentID: s1, ParentSHA256: shaSingle, SourceSHA256: shaSplit, SourceExt: ".py",
+		Family: "t0_bad", InjectedContext: []string{"kb:karsi::generic.triton.flash-attention-split-kv"},
+	}); rerr != nil {
+		t.Fatal(rerr)
+	} else {
+		_, _, _ = db.ClaimNextSubmission(ctx, "camp-wb", "w1")
+		_, _ = db.FinishSubmission(ctx, t0Sub.ID, store.SubmissionOutcome{
+			State: store.SubmissionDone, ZeroGPUT0: true, ResultJSON: `{"error_stage":"lint"}`,
+		})
+	}
+	// s7: reactive KB spill mismatch (parent s1 has 1820 spills, child keeps >=512 spills and received unrelated kb:* card).
+	_ = addStep("d7", "quick", s1, shaSingle, shaSingle, "unrelated_kb", "unrelated card",
+		[]string{"kb:shared-memory-swizzling"}, store.SubmissionDone, "", 4000,
+		`{"verdict":"PASS_SLOWER_THAN_PARENT","geomean_speedup":14.0,"n_regs":256,"n_spills":1700}`)
+	// s8: void score followed by done score for same SHA must NOT falsely trigger void cutoff.
+	shaRecovered := sha(srcSplit + "#recovered\n")
+	_ = db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: "camp-wb", SHA256: shaRecovered, Ext: ".py", Role: "candidate", Content: srcSplit + "#recovered\n"})
+	s8 := addStep("d8", "quick", s2, shaFree, shaRecovered, "recovered", "quick pass",
+		nil, store.SubmissionDone, "", 5000,
+		`{"verdict":"PASS_FASTER","all_cases":true,"geomean_speedup":130.0,"n_regs":252,"n_spills":0}`)
+	_ = addStep("d9", "score", s2, shaFree, shaRecovered, "recovered", "voided attempt",
+		nil, store.SubmissionVoid, "transient cutoff", 1000, `{}`)
+	_ = addStep("d10", "score", s2, shaFree, shaRecovered, "recovered", "recovered score",
+		nil, store.SubmissionDone, "", 8000,
+		`{"verdict":"GAIN","accepted":true,"geomean_speedup":130.0,"n_regs":252,"n_spills":0}`)
+	_ = db.Close()
+
+	rawBefore, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaBefore := sha256.Sum256(rawBefore)
+
+	suite, err := AuditLedgerPaths(ctx, []string{dbPath}, "")
+	if err != nil {
+		t.Fatalf("AuditLedgerPaths: %v", err)
+	}
+	rawAfter, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(rawAfter) != shaBefore {
+		t.Fatalf("read-only white-box audit mutated SQLite bytes")
+	}
+
+	c := suite.Campaigns[0]
+	if c.WhiteBox == nil || len(c.WhiteBox.Steps) != 10 {
+		t.Fatalf("expected 10 white-box steps, got %+v", c.WhiteBox)
+	}
+	st1, st2, st3 := c.WhiteBox.Steps[0], c.WhiteBox.Steps[1], c.WhiteBox.Steps[2]
+	if st1.Structure.ParallelTopology != "single_cta_fused" {
+		t.Fatalf("expected s1 single_cta_fused, got %q", st1.Structure.ParallelTopology)
+	}
+	if st2.DeltaSpills == nil || *st2.DeltaSpills != -1820 {
+		t.Fatalf("expected s2 delta_spills=-1820, got %v", st2.DeltaSpills)
+	}
+	if st2.CausalRole != "kb_guided_breakthrough" {
+		t.Fatalf("expected s2 kb_guided_breakthrough, got %q", st2.CausalRole)
+	}
+	if st3.Structure.ParallelTopology != "split_kv_2stage" || st3.CausalRole != "quick_win_void_cutoff" {
+		t.Fatalf("expected s3 split_kv_2stage + quick_win_void_cutoff, got topo=%q role=%q", st3.Structure.ParallelTopology, st3.CausalRole)
+	}
+	if c.WhiteBox.Steps[7].ID != s8 || c.WhiteBox.Steps[7].CausalRole == "quick_win_void_cutoff" {
+		t.Fatalf("recovered score/done SHA must not be flagged as quick_win_void_cutoff: %+v", c.WhiteBox.Steps[7])
+	}
+	if c.WhiteBox.ReactiveSpillMismatchID == "" {
+		t.Fatalf("expected ReactiveSpillMismatchID populated for unrelated kb:* on high-spill step")
+	}
+	if c.WhiteBox.DeadlineVoidWinnerID != s3 {
+		t.Fatalf("expected deadline void winner %s, got %q", s3, c.WhiteBox.DeadlineVoidWinnerID)
+	}
+	foundVoidAct, foundMismatchAct := false, false
+	for _, a := range c.Actions {
+		if a.Category == "deadline-void-score-cutoff" {
+			foundVoidAct = true
+		}
+		if a.Category == "reactive-kb-spill-mismatch" {
+			foundMismatchAct = true
+		}
+	}
+	if !foundVoidAct || !foundMismatchAct {
+		t.Fatalf("expected deadline-void-score-cutoff and reactive-kb-spill-mismatch actions, got %+v", c.Actions)
+	}
+	foundT0Fail := false
+	for _, attr := range suite.InjectedAttribution {
+		if attr.Ref == "kb:karsi::generic.triton.flash-attention-split-kv" && attr.RegressionOrFailSteps == 1 {
+			foundT0Fail = true
+		}
+	}
+	if !foundT0Fail {
+		t.Fatalf("expected zero_gpu_t0 lint reject counted in RegressionOrFailSteps, got %+v", suite.InjectedAttribution)
+	}
+	md := RenderTrajectoryAuditMarkdown(suite)
+	for _, tok := range []string{"## 4. White-Box Causal Trajectory & Structural Deltas", "## 5. Injected Knowledge & Hint Causal Attribution", "kb_guided_breakthrough", "quick_win_void_cutoff"} {
+		if !strings.Contains(md, tok) {
+			t.Fatalf("markdown missing %q:\n%s", tok, md)
+		}
+	}
+	html := RenderTrajectoryAuditHTML(suite)
+	if !strings.Contains(html, `<script id="audit-data" type="application/json">`) {
+		t.Fatalf("HTML missing embedded audit-data JSON script")
+	}
+	startIdx := strings.Index(html, `<script id="audit-data" type="application/json">`) + len(`<script id="audit-data" type="application/json">`)
+	endIdx := strings.Index(html[startIdx:], "</script>")
+	if endIdx < 0 {
+		t.Fatalf("HTML missing closing script tag")
+	}
+	payload := html[startIdx : startIdx+endIdx]
+	if strings.Contains(payload, "</script>") {
+		t.Fatalf("embedded JSON contains unescaped </script>")
+	}
+}
+
+func hexString(b []byte) string {
+	const digits = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = digits[v>>4]
+		out[i*2+1] = digits[v&0x0f]
+	}
+	return string(out)
+}

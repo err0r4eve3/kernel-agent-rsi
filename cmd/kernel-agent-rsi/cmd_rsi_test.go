@@ -233,4 +233,20 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 			t.Fatalf("friction-export leaked %q: %s", leak, fb)
 		}
 	}
+
+	// White-box CLI audit format parity (--format md and --format html)
+	auditMD := filepath.Join(tmp, "audit.md")
+	auditHTML := filepath.Join(tmp, "audit.html")
+	if err := dispatch([]string{"rsi", "audit", "--db", dbPath, "--format", "md", "--out", auditMD}); err != nil {
+		t.Fatalf("rsi audit --format md: %v", err)
+	}
+	if err := dispatch([]string{"rsi", "audit", "--db", dbPath, "--format", "html", "--out", auditHTML}); err != nil {
+		t.Fatalf("rsi audit --format html: %v", err)
+	}
+	if mdBytes, err := os.ReadFile(auditMD); err != nil || !strings.Contains(string(mdBytes), "## 4. White-Box Causal Trajectory & Structural Deltas") {
+		t.Fatalf("audit.md missing white-box section (err=%v)", err)
+	}
+	if htmlBytes, err := os.ReadFile(auditHTML); err != nil || !strings.Contains(string(htmlBytes), `id="audit-data"`) {
+		t.Fatalf("audit.html missing embedded audit-data JSON (err=%v)", err)
+	}
 }

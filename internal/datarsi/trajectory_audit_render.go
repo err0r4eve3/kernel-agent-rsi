@@ -100,6 +100,7 @@ func AuditLedgerPaths(ctx context.Context, dbPaths []string, campaignFilter stri
 		suite.Campaigns = append(suite.Campaigns, audits...)
 	}
 	suite.Frictions = groups.sorted()
+	suite.InjectedAttribution = aggregateSuiteInjectedAttribution(suite.Campaigns)
 	suite.Summary = summarizeTrajectorySuite(suite.Campaigns)
 	var curves []ArmBudgetCurve
 	seenArm := map[string]bool{}
@@ -156,6 +157,18 @@ func summarizeTrajectorySuite(camps []CampaignTrajectoryAudit) TrajectorySuiteSu
 		sum.TotalImprovements += c.Ancestry.ImprovingSubmissions
 		sum.OlderArchiveImprovements += c.Ancestry.OlderArchiveParents
 		sum.TotalRecommendedActions += len(c.Actions)
+		if wb := c.WhiteBox; wb != nil {
+			sum.BreakthroughSteps += len(wb.BreakthroughStepIDs)
+			sum.SpillCollapseSteps += len(wb.SpillCollapseStepIDs)
+			if wb.DeadlineVoidWinnerID != "" {
+				sum.DeadlineVoidScoreLosses++
+			}
+			for _, st := range wb.Steps {
+				if st.CausalRole == "kb_guided_breakthrough" {
+					sum.KBGuidedGainSteps++
+				}
+			}
+		}
 	}
 	return sum
 }
@@ -215,5 +228,6 @@ func RenderTrajectoryAuditMarkdown(suite TrajectoryAuditSuite) string {
 		sb.WriteString("No framework-level anomalies detected.\n")
 	}
 	renderFrictions(&sb, suite.Frictions)
+	renderWhiteBoxMarkdown(&sb, suite)
 	return sb.String()
 }

@@ -17,12 +17,13 @@ import (
 
 // TrajectoryAuditSuite aggregates deterministic framework-level RSI diagnostics across one or more ledgers.
 type TrajectoryAuditSuite struct {
-	Schema      string                    `json:"schema"`
-	Generated   string                    `json:"generated_at"`
-	Campaigns   []CampaignTrajectoryAudit `json:"campaigns"`
-	MultiBudget *DualBudgetComparison     `json:"multi_budget,omitempty"`
-	Frictions   []FrictionGroup           `json:"frictions,omitempty"`
-	Summary     TrajectorySuiteSummary    `json:"summary"`
+	Schema              string                    `json:"schema"`
+	Generated           string                    `json:"generated_at"`
+	Campaigns           []CampaignTrajectoryAudit `json:"campaigns"`
+	MultiBudget         *DualBudgetComparison     `json:"multi_budget,omitempty"`
+	Frictions           []FrictionGroup           `json:"frictions,omitempty"`
+	InjectedAttribution []InjectedRefAttribution  `json:"injected_attribution,omitempty"`
+	Summary             TrajectorySuiteSummary    `json:"summary"`
 }
 
 // TrajectorySuiteSummary rolls up cross-campaign counts for rapid triage.
@@ -40,9 +41,13 @@ type TrajectorySuiteSummary struct {
 	RecurringFrictions       int `json:"recurring_frictions"`
 	TotalImprovements        int `json:"total_improvements"`
 	OlderArchiveImprovements int `json:"older_archive_improvements"`
+	BreakthroughSteps        int `json:"breakthrough_steps"`
+	SpillCollapseSteps       int `json:"spill_collapse_steps"`
+	DeadlineVoidScoreLosses  int `json:"deadline_void_score_losses"`
+	KBGuidedGainSteps        int `json:"kb_guided_gain_steps"`
 }
 
-// CampaignTrajectoryAudit holds the four diagnostic tables and prioritized actions for one campaign.
+// CampaignTrajectoryAudit holds the diagnostic tables, white-box causal steps, and prioritized actions for one campaign.
 type CampaignTrajectoryAudit struct {
 	DBPath           string                  `json:"db_path,omitempty"`
 	CampaignID       string                  `json:"campaign_id"`
@@ -54,6 +59,7 @@ type CampaignTrajectoryAudit struct {
 	Confirm          ConfirmDiagnostic       `json:"confirm_diagnostics"`
 	Ancestry         AncestryReuseStats      `json:"ancestry_reuse"`
 	Process          ProcessAttributionStats `json:"process_attribution"`
+	WhiteBox         *CampaignWhiteBoxAudit  `json:"white_box,omitempty"`
 	Tokens           *SessionTokenLedger     `json:"session_tokens,omitempty"`
 	Actions          []FrameworkRSIAction    `json:"recommended_actions,omitempty"`
 	BudgetCurve      []BudgetPoint           `json:"budget_curve,omitempty"`
@@ -167,20 +173,28 @@ type FrameworkRSIAction struct {
 }
 
 type rawTrajectoryResult struct {
-	Verdict           string  `json:"verdict"`
-	Accepted          bool    `json:"accepted"`
-	Stage             string  `json:"stage"`
-	ErrorStage        string  `json:"error_stage"`
-	Reason            string  `json:"reason"`
-	Diagnostic        string  `json:"diagnostic"`
-	DiagHint          string  `json:"diag_hint"`
-	GainVsBaselinePct float64 `json:"gain_vs_baseline_pct"`
-	InLoopGainPct     float64 `json:"in_loop_gain_pct"`
-	GeomeanSpeedup    float64 `json:"geomean_speedup"`
-	ObjectiveSpeedup  float64 `json:"objective_speedup"`
-	AllCases          bool    `json:"all_cases"`
-	Champion          string  `json:"champion"`
-	Gate              struct {
+	Verdict             string  `json:"verdict"`
+	Accepted            bool    `json:"accepted"`
+	Stage               string  `json:"stage"`
+	ErrorStage          string  `json:"error_stage"`
+	Reason              string  `json:"reason"`
+	Diagnostic          string  `json:"diagnostic"`
+	DiagHint            string  `json:"diag_hint"`
+	GainVsBaselinePct   float64 `json:"gain_vs_baseline_pct"`
+	InLoopGainPct       float64 `json:"in_loop_gain_pct"`
+	GeomeanSpeedup      float64 `json:"geomean_speedup"`
+	ObjectiveSpeedup    float64 `json:"objective_speedup"`
+	GPUEventUs          float64 `json:"gpu_event_us"`
+	NRegs               *int    `json:"n_regs"`
+	NSpills             *int    `json:"n_spills"`
+	SharedBytes         *int64  `json:"shared_bytes"`
+	OccupancyCliff      string  `json:"occupancy_cliff"`
+	PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
+	WeightedSOLPct      float64 `json:"weighted_sol_pct"`
+	SpillWarning        string  `json:"spill_warning"`
+	AllCases            bool    `json:"all_cases"`
+	Champion            string  `json:"champion"`
+	Gate                struct {
 		AllCorrect  bool `json:"all_correct"`
 		CasesPassed int  `json:"cases_passed"`
 		CasesTotal  int  `json:"cases_total"`
@@ -202,8 +216,10 @@ type rawTrajectoryResult struct {
 		GainPct     float64 `json:"gain_pct"`
 	} `json:"cases"`
 	Buckets []struct {
-		Bucket          string  `json:"bucket"`
-		SpeedupVsParent float64 `json:"speedup_vs_parent"`
+		Bucket              string  `json:"bucket"`
+		SpeedupVsParent     float64 `json:"speedup_vs_parent"`
+		SpeedupVsRoot       float64 `json:"speedup_vs_root"`
+		PhysicalRooflinePct float64 `json:"physical_roofline_pct"`
 	} `json:"buckets"`
 	Retested []struct {
 		ID                string  `json:"id"`
@@ -294,7 +310,8 @@ func auditSingleCampaign(ctx context.Context, db *store.DB, dbLabel, cid, state 
 	validSubs := funnel.QuickCount + funnel.ScoreCount
 	var tokens *SessionTokenLedger
 	retroActionCount := 0
-	if campDir := detectCampaignDir(dbLabel, cid); campDir != "" {
+	campDir := detectCampaignDir(dbLabel, cid)
+	if campDir != "" {
 		tokens = computeSessionTokenLedger(campDir, validSubs)
 		if rs, rerr := ReadRetroState(campDir); rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
@@ -304,13 +321,14 @@ func auditSingleCampaign(ctx context.Context, db *store.DB, dbLabel, cid, state 
 			retroActionCount = len(rs.LayeredActions)
 		}
 	}
+	wb := buildCampaignWhiteBoxAudit(ctx, db, campDir, cid, subs, parsed, confirm)
 	var totalBilled float64
 	if tokens != nil {
 		totalBilled = tokens.BilledEquivalentTokens
 	}
 	curve := buildCampaignBudgetPoints(subs, parsed, totalBilled)
 	funnel.LateThirdGainSharePct = roundAudit(computeLateThirdGainPct(curve))
-	actions := synthesizeFrameworkActions(cid, subs, t0, gaps, funnel, shapes, confirm)
+	actions := synthesizeFrameworkActions(cid, subs, t0, gaps, funnel, shapes, confirm, wb)
 	return CampaignTrajectoryAudit{
 		DBPath:           dbLabel,
 		CampaignID:       cid,
@@ -322,6 +340,7 @@ func auditSingleCampaign(ctx context.Context, db *store.DB, dbLabel, cid, state 
 		Confirm:          confirm,
 		Ancestry:         ancestry,
 		Process:          process,
+		WhiteBox:         wb,
 		Tokens:           tokens,
 		Actions:          actions,
 		BudgetCurve:      curve,

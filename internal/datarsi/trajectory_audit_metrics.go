@@ -472,6 +472,7 @@ func synthesizeFrameworkActions(
 	funnel FunnelEfficiencyStats,
 	shapes ShapeTrajectoryAnalysis,
 	confirm ConfirmDiagnostic,
+	wb *CampaignWhiteBoxAudit,
 ) []FrameworkRSIAction {
 	var actions []FrameworkRSIAction
 	for _, sig := range t0 {
@@ -595,6 +596,24 @@ func synthesizeFrameworkActions(
 			TargetOwner: "internal/funnel",
 			Summary:     fmt.Sprintf("The search overstated the speedup by %.1f%% (time reduction %.2f%%, re-test %.2f%%); compare the per-case timings of screen and confirm, small shapes first", confirm.OptimismDriftPct, confirm.InLoopGainPct, confirm.ConfirmedGainPct),
 			EvidenceIDs: []string{confirm.ConfirmSubmissionID},
+		})
+	}
+	if wb != nil && wb.DeadlineVoidWinnerID != "" {
+		actions = append(actions, FrameworkRSIAction{
+			Layer:       "guard",
+			Category:    "deadline-void-score-cutoff",
+			TargetOwner: "internal/search",
+			Summary:     fmt.Sprintf("Reserve confirm/score buffer before hard wall deadline: quick winner %s (%.2fx) lost its auto-promoted score run as void (confirmed %.2fx)", wb.DeadlineVoidWinnerID, wb.DeadlineVoidLostSpeedup, wb.ConfirmedOrChampSpeedup),
+			EvidenceIDs: []string{wb.DeadlineVoidWinnerID},
+		})
+	}
+	if wb != nil && wb.ReactiveSpillMismatchID != "" {
+		actions = append(actions, FrameworkRSIAction{
+			Layer:       "guard",
+			Category:    "reactive-kb-spill-mismatch",
+			TargetOwner: "internal/search",
+			Summary:     fmt.Sprintf("Reactive KB injection on high-spill step %s did not include dynamic tiling/spill-elimination guidance; pin spill-card routing ahead of lexical matches", wb.ReactiveSpillMismatchID),
+			EvidenceIDs: []string{wb.ReactiveSpillMismatchID},
 		})
 	}
 	slices.SortStableFunc(actions, func(a, b FrameworkRSIAction) int {

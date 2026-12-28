@@ -108,7 +108,7 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	fs.IntVar(&o.maxBytes, "max-bytes", 1536, "strict output byte cap for active context")
 	fs.BoolVar(&o.dataset, "dataset", false, "run dataset quality audit instead of trajectory audit")
 	fs.BoolVar(&o.rubrics, "rubrics", false, "include campaign rubric diagnosis")
-	fs.StringVar(&o.format, "format", "json", "output format: json|md")
+	fs.StringVar(&o.format, "format", "json", "output format: json|md|html")
 	fs.StringVar(&o.mask, "mask", "", "comma-separated extra words to mask (friction-export)")
 	fs.StringVar(&o.vendor, "vendor", "", "GPU vendor tag (distill)")
 	fs.StringVar(&o.baseURL, "base-url", "", "optional OpenAI-compatible base URL (distill via internal/gateway)")
@@ -490,8 +490,10 @@ func cmdRSIAudit(ctx context.Context, o *rsiOptions) error {
 		rendered = string(b) + "\n"
 	case "md", "markdown":
 		rendered = datarsi.RenderTrajectoryAuditMarkdown(suite)
+	case "html":
+		rendered = datarsi.RenderTrajectoryAuditHTML(suite)
 	default:
-		return fmt.Errorf("--format must be json or md, got %q", o.format)
+		return fmt.Errorf("--format must be json, md, or html, got %q", o.format)
 	}
 	if strings.TrimSpace(o.outPath) != "" {
 		if err := os.WriteFile(o.outPath, []byte(rendered), 0o644); err != nil {

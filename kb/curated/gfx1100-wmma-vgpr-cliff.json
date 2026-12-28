@@ -32,15 +32,15 @@
   "when_conditions": {
     "when_narrow": "gfx1100 Wave32 holds oversized WMMA accumulator tiles with double-buffered register prefetch",
     "when_broad": "Wave32 architecture with no dedicated AccVGPR pool and 24-VGPR allocation granule",
-    "boundary": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 64 KiB workgroup LDS limits residency to 1 block."
+    "boundary": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 32 KiB workgroup LDS limits residency to 1 block per HIP MP (64 KiB pool), and exceeding 64 KiB fails launch."
   },
   "index_summary": "Avoid oversized per-wave WMMA accumulator grids on gfx1100; 2x accumulator VGPR pressure triggers occupancy cliffs at 96->97 VGPRs or scratch spills.",
   "payload": {
     "failure_category": "hardware_limit",
-    "symptom_or_when_to_use": "Compiled vgpr_count >= 178 drops Waves/SIMD to <= 8, or scratch_bytes > 0 causes severe throughput collapse.",
+    "symptom_or_when_to_use": "Compiled vgpr_count >= 169 (> 168; 8 x 24 = 192-VGPR allocation) drops Waves/SIMD to <= 8 (ROCm hipOccupancyMaxActiveBlocksPerMultiprocessor misreports this cliff near 178; trust measured residency), or scratch_bytes > 0 causes severe throughput collapse.",
     "mechanism": "gfx1100 has 1536 VGPRs per SIMD32 with a 24-VGPR allocation granule, max 16 Waves/SIMD, no dedicated AccVGPR pool, and half16 WMMA lane layout requiring 2x accumulator VGPRs vs RDNA4.",
     "procedure_or_alternative": "Keep per-thread VGPRs <= 96 (16 Waves/SIMD) or <= 120 (12 Waves/SIMD). Use smaller per-wave output tiles across more Wave32 waves per workgroup.",
-    "memory_and_do_no_harm_contract": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 64 KiB workgroup LDS limits residency to 1 block."
+    "memory_and_do_no_harm_contract": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 32 KiB workgroup LDS limits residency to 1 block per HIP MP (64 KiB pool), and exceeding 64 KiB fails launch."
   },
   "provenance": {
     "source_ref": "hardware/profiles/rx7900xtx-gfx1100.json"

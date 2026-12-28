@@ -3,6 +3,7 @@ package kb
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -41,9 +42,19 @@ type Card struct {
 	Helpful         int      `json:"helpful,omitempty"`
 	Harmful         int      `json:"harmful,omitempty"`
 	DerivedFrom     []string `json:"derived_from,omitempty"` // operators whose campaigns taught this card
+	SourceRefs      []string `json:"source_refs,omitempty"`  // files this card was written from (provenance.source_ref, frontmatter sources)
 	SchemaVersion   string   `json:"schema_version,omitempty"`
 	Path            string   `json:"path"`
 	Content         string   `json:"content"`
+	rel             string   // lower-case slash path relative to the KB root it was loaded from
+}
+
+func relKey(root, p string) string {
+	r, err := filepath.Rel(root, p)
+	if err != nil {
+		r = filepath.Base(p)
+	}
+	return strings.ToLower(filepath.ToSlash(r))
 }
 
 // SearchHit returns a ranked KB card with compact snippet or single-line index metadata.
@@ -103,6 +114,29 @@ type Store struct {
 	tf    []map[string]int
 	dl    []int
 	avgDL float64
+}
+
+// nonCardDocs are Markdown files that sit next to cards but describe the KB itself.
+var nonCardDocs = map[string]bool{"notice": true, "readme": true, "license": true, "changelog": true, "contributing": true}
+
+// IsCardFile reports whether a directory entry is a KB card file. The loader and `lint kb` both use it,
+// so the cards an agent can retrieve are exactly the cards CI lints.
+func IsCardFile(d fs.DirEntry) bool {
+	if d == nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+		return false
+	}
+	name := strings.ToLower(d.Name())
+	if strings.HasPrefix(name, ".") || name == "index.json" {
+		return false
+	}
+	ext := filepath.Ext(name)
+	switch ext {
+	case ".json":
+		return true
+	case ".md":
+		return !nonCardDocs[strings.TrimSuffix(name, ext)]
+	}
+	return false
 }
 
 // isDir reports whether path exists and is a directory.
@@ -178,29 +212,17 @@ func Load(dirs ...string) (*Store, error) {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() {
+			if !IsCardFile(d) {
 				return nil
 			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-			nameLower := strings.ToLower(d.Name())
-			if strings.HasPrefix(nameLower, ".") {
-				return nil
-			}
-			ext := filepath.Ext(nameLower)
-			if ext != ".md" && ext != ".json" {
-				return nil
-			}
-			if nameLower == "index.json" {
-				return nil
-			}
+			ext := filepath.Ext(strings.ToLower(d.Name()))
 			raw, rerr := os.ReadFile(p)
 			if rerr != nil {
 				return rerr
 			}
 			if ext == ".json" {
 				if c, ok := parseJSONCard(p, raw); ok {
+					c.rel = relKey(dir, p)
 					cards = append(cards, c)
 					return nil
 				}
@@ -208,6 +230,7 @@ func Load(dirs ...string) (*Store, error) {
 				return nil
 			}
 			c := parseMarkdownCard(p, string(raw))
+			c.rel = relKey(dir, p)
 			cards = append(cards, c)
 			return nil
 		})
@@ -309,6 +332,7 @@ type structuredJSONCard struct {
 	Prov    *struct {
 		Compiler    string   `json:"compiler"`
 		SourceTask  string   `json:"source_task"`
+		SourceRef   string   `json:"source_ref"`
 		DerivedFrom []string `json:"derived_from"`
 	} `json:"provenance"`
 	Retrieval *struct {
@@ -426,6 +450,7 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		if st := strings.TrimSpace(sc.Prov.SourceTask); st != "" {
 			c.DerivedFrom = appendUnique(c.DerivedFrom, st)
 		}
+		c.SourceRefs = appendUnique(c.SourceRefs, sc.Prov.SourceRef)
 	}
 	if fc, ok := sc.Payload["failure_category"].(string); ok {
 		c.FailureCategory = strings.TrimSpace(fc)
@@ -573,6 +598,8 @@ func parseMarkdownCard(path, text string) Card {
 					}
 				case strings.HasPrefix(line, "derived_from:"):
 					card.DerivedFrom = parseListValue(strings.TrimPrefix(line, "derived_from:"))
+				case strings.HasPrefix(line, "sources:"):
+					card.SourceRefs = parseListValue(strings.TrimPrefix(line, "sources:"))
 				case strings.HasPrefix(line, "status:"):
 					card.Status = strings.TrimSpace(strings.TrimPrefix(line, "status:"))
 				case strings.HasPrefix(line, "when_narrow:"):
@@ -863,7 +890,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 	}
 
 	var hits []SearchHit
-	heldOut := AboutTask(opts.HoldoutTask)
+	heldOut := s.HeldOut(opts.HoldoutTask)
 	for i, c := range s.Cards {
 		if opts.excludes(c.ID) || heldOut(c) {
 			continue
@@ -1252,13 +1279,69 @@ func AboutTask(task string) func(Card) bool {
 	}
 }
 
-// SameTaskCards returns the IDs of the cards about the operator task. A score reached with their help
-// says less about the search.
+// cardRefKey maps a source reference to the index of the card it names; ok is false when it names no KB card
+// (hardware profiles, docs, papers). Only paths inside a kb/ tree and bare card IDs count.
+func (s *Store) cardRefKey(ref string) (int, bool) {
+	ref = strings.ToLower(strings.TrimSpace(filepath.ToSlash(ref)))
+	if ref == "" {
+		return 0, false
+	}
+	if idx, ok := s.byID[ref]; ok {
+		return idx, true
+	}
+	if !strings.HasPrefix(ref, "kb/") && !strings.Contains(ref, "/kb/") {
+		return 0, false
+	}
+	rel := ref[strings.LastIndex(ref, "kb/")+len("kb/"):]
+	for i, c := range s.Cards {
+		if c.rel == rel {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// HeldOut returns a check for the cards kb_holdout_same_task hides: the cards about task (AboutTask) and,
+// transitively, every card written from one of them (SourceRefs). A card rewritten from a held-out card
+// carries the same answer under a different name.
+func (s *Store) HeldOut(task string) func(Card) bool {
+	direct := AboutTask(task)
+	if s == nil || !UsableTaskName(task) {
+		return direct
+	}
+	held := make([]bool, len(s.Cards))
+	for i, c := range s.Cards {
+		held[i] = direct(c)
+	}
+	for changed := true; changed; {
+		changed = false
+		for i, c := range s.Cards {
+			if held[i] {
+				continue
+			}
+			for _, ref := range c.SourceRefs {
+				if j, ok := s.cardRefKey(ref); ok && held[j] {
+					held[i], changed = true, true
+					break
+				}
+			}
+		}
+	}
+	return func(c Card) bool {
+		if idx, ok := s.byID[strings.ToLower(strings.TrimSpace(c.ID))]; ok && s.Cards[idx].Path == c.Path {
+			return held[idx]
+		}
+		return direct(c)
+	}
+}
+
+// SameTaskCards returns the IDs of the cards about the operator task, including cards written from them.
+// A score reached with their help says less about the search.
 func (s *Store) SameTaskCards(task string) []string {
 	if s == nil {
 		return nil
 	}
-	about := AboutTask(task)
+	about := s.HeldOut(task)
 	var out []string
 	for _, c := range s.Cards {
 		if about(c) {
@@ -1287,7 +1370,7 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	}
 	var out []SearchHit
 	seen := make(map[string]bool)
-	heldOut := AboutTask(opts.HoldoutTask)
+	heldOut := s.HeldOut(opts.HoldoutTask)
 	pickID := func(id string) bool {
 		if id == "" || seen[id] || opts.excludes(id) {
 			return false

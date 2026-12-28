@@ -321,7 +321,7 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if kb.AboutTask(scope.HoldoutTask)(card) {
+	if st.HeldOut(scope.HoldoutTask)(card) {
 		return wrapToolResult(map[string]any{"found": false, "error": fmt.Sprintf("kb card %s is about this campaign's own operator, and kb_holdout_same_task hides it", card.ID)}, true)
 	}
 	return wrapToolResult(map[string]any{"found": true, "card": card}, false)

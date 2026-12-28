@@ -1,6 +1,6 @@
 ---
 id: maca-porting-traps-and-dsl
-title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-08)
+title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-12)
 backend: maca
 tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, gvmcnt, launch_bounds]
 card_type: anti-strategy

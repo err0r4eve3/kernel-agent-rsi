@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -95,6 +96,12 @@ func cmdLint(args []string) error {
 				return werr
 			}
 			base := d.Name()
+			if sub == "kb" {
+				if kb.IsCardFile(d) {
+					files = append(files, p)
+				}
+				return nil
+			}
 			if strings.HasPrefix(base, ".") {
 				return nil
 			}

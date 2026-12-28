@@ -45,7 +45,7 @@
     "when_broad": "Fused decode attention kernels on RDNA3 whose serial KV scan leaves CUs idle and inflates live registers with post-attention gating state",
     "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Always test single-token and short-window edge cases where serial merge beats wide split."
   },
-  "index_summary": "For low-batch fused decode attention on gfx1100, split the KV sequence across parallel partial CTAs writing (m, l, acc) and fold normalization + output gating into a lightweight combine kernel (measured +41% / 1.71x step).",
+  "index_summary": "For low-batch fused decode attention on gfx1100, split the KV sequence across parallel partial CTAs writing (m, l, acc) and fold normalization + output gating into a lightweight combine kernel (measured 1.71x step speedup / -41.4% latency).",
   "payload": {
     "failure_category": "low_cu_occupancy_and_fused_postop_pressure",
     "symptom_or_when_to_use": "Single-pass fused decode kernel launches fewer CTAs than 96 CUs and holds both KV loop accumulators and output-gating tensors in registers.",

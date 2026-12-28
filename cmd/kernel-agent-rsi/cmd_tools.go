@@ -190,7 +190,7 @@ func cmdKB(args []string) error {
 			return fmt.Errorf("kb get requires --id or a positional card ID")
 		}
 		c, ok := st.Get(want)
-		if ok && kb.AboutTask(scope.HoldoutTask)(c) {
+		if ok && st.HeldOut(scope.HoldoutTask)(c) {
 			return fmt.Errorf("kb card %q is about this campaign's own operator, and kb_holdout_same_task hides it", want)
 		}
 		if !ok {

@@ -45,7 +45,7 @@
   "index_summary": "[PRECISION-FALLBACK ONLY — 2x-3x tl.dot COST] When single-BF16 tl.dot fails check due to heavy FP32 cancellation, split ONLY the true FP32 intermediate into Dual/Triple-BF16 limbs.",
   "payload": {
     "symptom_or_when_to_use": "A kernel using single-bfloat16 tl.dot already failed FAIL_CHECK because unscaled FP32 intermediates (e.g. |act| ~ 10^3..10^4 cancelling to ~0.05 in block-FP8 SwiGLU, or 512-dim MLA FP32 outputs under 1e-4 tolerance) lost 7 mantissa bits.",
-    "mechanism": "Decomposing a true FP32 intermediate x into x_hi = x.to(tl.bfloat16) and x_lo = (x - x_hi.to(tl.float32)).to(tl.bfloat16) recovers 15+ mantissa bits at 2x tl.dot cost; 3-limb Triple-BF16 recovers all 24 FP32 bits at 3x tl.dot cost while reusing register-resident BF16 weights.",
+    "mechanism": "Decomposing a true FP32 intermediate x into x_hi = x.to(tl.bfloat16) and x_lo = (x - x_hi.to(tl.float32)).to(tl.bfloat16) recovers 16 significand bits (15 explicit mantissa bits) at 2x tl.dot cost; 3-limb Triple-BF16 recovers all 24 FP32 significand bits at 3x tl.dot cost while reusing register-resident BF16 weights.",
     "procedure_or_alternative": "Always try 1-limb single-BF16 tl.dot with FP32 accumulator FIRST. Upgrade to 2-limb Dual-BF16 ONLY on the FP32-derived operand that failed check, and never split operands derived from BF16 inputs or standard D<=256 softmax scores.",
     "memory_and_do_no_harm_contract": "STRICT DO-NO-HARM: (1) Never apply without an observed FAIL_CHECK precision failure; (2) never split an operand loaded from BF16 memory or normalized QK in D<=256 attention (cuts throughput by 25%-45%)."
   },

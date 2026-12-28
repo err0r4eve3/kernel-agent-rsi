@@ -38,7 +38,7 @@
   "index_summary": "Do not blindly pad double-buffered LDS past 32 KiB on gfx1100; workgroup addressable LDS is capped at 64 KiB, cutting block concurrency to 1.",
   "payload": {
     "failure_category": "hardware_limit",
-    "symptom_or_when_to_use": "Workgroup shared memory allocation exceeds 32768 bytes and stalls occupancy to 1 workgroup per WGP/CU.",
+    "symptom_or_when_to_use": "Workgroup shared memory allocation exceeds 32768 bytes and stalls occupancy to 1 workgroup per HIP MP (1/WGP under ROCm's 64 KiB/MP limit, or 1/CU in CU mode).",
     "mechanism": "Each gfx1100 WGP contains 2 CUs and 128 KiB LDS, yet a single workgroup can address at most 65536 bytes across 32 banks x 4 bytes.",
     "procedure_or_alternative": "Keep double-buffered tiles <= 32 KiB when targeting >= 2 concurrent workgroups, or profile actual bank conflicts before adding padding.",
     "memory_and_do_no_harm_contract": "Never copy CDNA or Hopper 164-228 KiB shared-memory multi-stage pipeline sizes into gfx1100 kernels."

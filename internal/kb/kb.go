@@ -279,6 +279,7 @@ type structuredJSONCard struct {
 	Tags            []string `json:"tags"`
 	IndexSummary    string   `json:"index_summary"`
 	Summary         string   `json:"summary"`
+	DerivedFrom     []string `json:"derived_from"`
 	AppliesTo       *struct {
 		Vendor        string   `json:"vendor"`
 		Arch          []string `json:"arch"`
@@ -306,7 +307,9 @@ type structuredJSONCard struct {
 	Payload map[string]any `json:"payload"`
 	Content string         `json:"content"`
 	Prov    *struct {
-		Compiler string `json:"compiler"`
+		Compiler    string   `json:"compiler"`
+		SourceTask  string   `json:"source_task"`
+		DerivedFrom []string `json:"derived_from"`
 	} `json:"provenance"`
 	Retrieval *struct {
 		Scope *struct {
@@ -359,6 +362,7 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		BottleneckTags:  append([]string(nil), sc.BottleneckTags...),
 		Status:          strings.TrimSpace(sc.Status),
 		Summary:         firstNonEmpty(sc.IndexSummary, sc.Summary),
+		DerivedFrom:     append([]string(nil), sc.DerivedFrom...),
 		SchemaVersion:   strings.TrimSpace(sc.SchemaVersion),
 		Path:            path,
 	}
@@ -418,6 +422,10 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 	}
 	if sc.Prov != nil {
 		c.Toolchain = strings.TrimSpace(sc.Prov.Compiler)
+		c.DerivedFrom = appendUnique(c.DerivedFrom, sc.Prov.DerivedFrom...)
+		if st := strings.TrimSpace(sc.Prov.SourceTask); st != "" {
+			c.DerivedFrom = appendUnique(c.DerivedFrom, st)
+		}
 	}
 	if fc, ok := sc.Payload["failure_category"].(string); ok {
 		c.FailureCategory = strings.TrimSpace(fc)

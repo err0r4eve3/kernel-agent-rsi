@@ -1,0 +1,66 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.triton.split-seq-online-softmax-merge",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_refine",
+  "status": "validated",
+  "derived_from": [
+    "muse_swa_qknorm_gated_decode"
+  ],
+  "bottleneck_tags": [
+    "LOW_OCCUPANCY_UNDERUTILIZED",
+    "REGISTER_OR_SRAM_SPILL"
+  ],
+  "cost_veto": "Keep split count modest (4-16) and avoid over-vectorizing tiny merge reductions when batch*heads is already large enough to fill CUs.",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": [
+      "gfx1100"
+    ],
+    "wave_mode": "wave32",
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "attention",
+      "sliding_window_attention",
+      "decode",
+      "gqa_decode"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "memory_bound",
+      "small_batch"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Low-batch decode attention with fused pre/post ops (e.g. QK-norm + output gating) on gfx1100 where one CTA per (batch, kv_head) underutilizes 96 CUs",
+    "when_broad": "Fused decode attention kernels on RDNA3 whose serial KV scan leaves CUs idle and inflates live registers with post-attention gating state",
+    "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Always test single-token and short-window edge cases where serial merge beats wide split."
+  },
+  "index_summary": "For low-batch fused decode attention on gfx1100, split the KV sequence across parallel partial CTAs writing (m, l, acc) and fold normalization + output gating into a lightweight combine kernel (measured +41% / 1.71x step).",
+  "payload": {
+    "failure_category": "low_cu_occupancy_and_fused_postop_pressure",
+    "symptom_or_when_to_use": "Single-pass fused decode kernel launches fewer CTAs than 96 CUs and holds both KV loop accumulators and output-gating tensors in registers.",
+    "mechanism": "Splitting the KV sequence across parallel partial CTAs increases CU occupancy on 96-CU gfx1100 and moves output normalization and gating out of the inner KV loop into a short combine kernel (measured 1.71x step speedup, SOL delta +0.301, on RX 7900 XTX).",
+    "procedure_or_alternative": "1) Compute Q prep (e.g. QK-norm) once per partial or fuse into the partial prelude, then split the active KV range across S parallel CTAs outputting partial (m, l, acc). 2) Use a dedicated combine kernel to merge (m, l, acc) across splits and apply post-attention gating/casts before storing final output. 3) Use num_stages=1 when register pressure limits occupancy, and keep an unsplit or small-split path for tiny sequences.",
+    "memory_and_do_no_harm_contract": "Handle zero-length or inactive splits cleanly (m=-inf, l=0, masked partial loads) and validate against single-token and ragged sequence lengths."
+  },
+  "provenance": {
+    "episode_id": "w6L-muse-glm53-s0005",
+    "compiler": "triton-3.5.1-rocm-7.2",
+    "source_task": "muse_swa_qknorm_gated_decode",
+    "measured_evidence": {
+      "step_speedup_median": 1.7055,
+      "step_speedup_pct": 41.3669,
+      "sol_delta": 0.3014
+    }
+  }
+}

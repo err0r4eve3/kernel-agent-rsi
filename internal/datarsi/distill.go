@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
@@ -206,6 +207,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	}
 
 	rep := DistillReport{CampaignID: cfg.CampaignID}
+	derivedFrom := campaignDerivedTasks(ctx, db, cfg.CampaignID)
 	if !cfg.DryRun && cfg.OutDir != "" {
 		if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 			return rep, err
@@ -338,7 +340,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		rep.Admitted++
 
 		if !cfg.DryRun && cfg.OutDir != "" {
-			p, werr := writeCardJSON(cfg.OutDir, card, pkt)
+			p, werr := writeCardJSON(cfg.OutDir, card, pkt, derivedFrom)
 			if werr != nil {
 				return rep, werr
 			}
@@ -559,7 +561,38 @@ func reconcileExistingDir(dir string, env rsi.RuntimeEnv) (int, error) {
 	return changed, nil
 }
 
-func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket) (string, error) {
+func campaignDerivedTasks(ctx context.Context, db *store.DB, campaignID string) []string {
+	if db == nil || strings.TrimSpace(campaignID) == "" {
+		return nil
+	}
+	c, err := db.GetCampaign(ctx, campaignID)
+	if err != nil {
+		return nil
+	}
+	var meta map[string]any
+	_ = json.Unmarshal([]byte(c.MetadataJSON), &meta)
+	var out []string
+	addTask := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if t := kb.TaskName(raw); kb.UsableTaskName(t) && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	for _, k := range []string{"control_path", "baseline_path", "operator", "task", "task_id"} {
+		if v, ok := meta[k].(string); ok {
+			addTask(v)
+		}
+	}
+	if len(out) == 0 && kb.UsableTaskName(c.Name) {
+		addTask(c.Name)
+	}
+	return out
+}
+
+func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket, derivedFrom []string) (string, error) {
 	doc := map[string]any{
 		"store":          "gpu_wiki",
 		"wiki_id":        c.ID,
@@ -594,6 +627,9 @@ func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket) (
 			"distilled_at":      time.Now().UTC().Format(time.RFC3339),
 			"measured_evidence": c.MeasuredEvidence,
 		},
+	}
+	if len(derivedFrom) > 0 {
+		doc["derived_from"] = derivedFrom
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

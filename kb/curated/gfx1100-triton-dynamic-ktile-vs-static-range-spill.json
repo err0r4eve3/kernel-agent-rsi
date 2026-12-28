@@ -1,0 +1,66 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.triton.dynamic-ktile-vs-static-range-spill",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "anti-strategy",
+  "stage": "q2_refine",
+  "status": "validated",
+  "derived_from": [
+    "chunk_delta_rule_output"
+  ],
+  "bottleneck_tags": [
+    "REGISTER_OR_SRAM_SPILL",
+    "LOW_OCCUPANCY_UNDERUTILIZED"
+  ],
+  "cost_veto": "Never use tl.static_range to unroll a K/D reduction loop intended to cut VGPR spills on gfx1100; full unrolling lets LLVM schedule all iterations simultaneously and explodes scratch spills.",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": [
+      "gfx1100"
+    ],
+    "wave_mode": "wave32",
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "linear_attention",
+      "attention",
+      "gemm",
+      "fused_reduction"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "compute_bound",
+      "register_bound"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Triton kernel on gfx1100 hits n_regs=256 and n_spills>0 when holding full [M, K], [K, N], and [M, N] tiles simultaneously across multiple tl.dot stages",
+    "when_broad": "Multi-GEMM fused Triton kernels on RDNA3 (gfx1100, 256 VGPR hard cap, no AccVGPR) that need K-tiling and live-range separation to eliminate scratch spills",
+    "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Always verify compiled VGPRs and scratch bytes after switching to a dynamic range loop."
+  },
+  "index_summary": "On gfx1100, break 256-VGPR spills in multi-dot Triton kernels with dynamic range(0, K, BLOCK_K) K-tiling (BLOCK_K=32 or 64, num_stages=1) and sequential phase separation; never use tl.static_range, which unrolls and explodes spills.",
+  "payload": {
+    "failure_category": "register_spill_from_unrolled_tiling",
+    "symptom_or_when_to_use": "Compiled kernel reports n_regs=256 with hundreds of spill bytes (e.g., 528-1620B), and V-splitting or raising num_warps to 16 fails to drop spills to zero.",
+    "mechanism": "When a fused Triton kernel holds full-width operands (e.g. K=128, V=128) or tiles K with tl.static_range, LLVM unrolls the slices and overlaps live ranges across both iterations, exceeding gfx1100's 256-VGPR ceiling and spilling accumulators/tiles to scratch memory (measured 528-1620B spills vs 0B spills and 1.4x-1.9x latency regression).",
+    "procedure_or_alternative": "1) Replace monolithic K loads or tl.static_range K loops with a dynamic `for k0 in range(0, K, BLOCK_K):` loop (BLOCK_K=32 or 64) and num_stages=1. 2) Load one operand pair, immediately consume it in tl.dot, then load the next (pre-transposed when beneficial), or split independent multi-dot phases into two sequential dynamic K-loops so only one large accumulator is active during K loads. 3) Verify n_regs < 256 and n_spills == 0 (e.g. 222-233 VGPRs, 16 KiB LDS).",
+    "memory_and_do_no_harm_contract": "Check whether splitting into two sequential K-loops increases HBM traffic for Q on small shapes; compare single dynamic K-loop (interleaved load->dot) vs two-phase K-loops across both small and large shapes."
+  },
+  "provenance": {
+    "episode_id": "w4-cdro-glm53-s0002;w8-cdro-gfx1100-s0004;o1-cdro-s0011",
+    "compiler": "triton-3.5.1-rocm-7.2",
+    "source_task": "chunk_delta_rule_output",
+    "measured_evidence": {
+      "zero_spill_vgprs": 222,
+      "unrolled_spill_bytes": 1620,
+      "speedup_ratio_vs_spilling": 1.49
+    }
+  }
+}

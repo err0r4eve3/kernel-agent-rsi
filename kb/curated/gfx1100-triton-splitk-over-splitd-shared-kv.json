@@ -1,0 +1,67 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::amd.gfx1100.triton.splitk-over-splitd-shared-kv",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_refine",
+  "status": "validated",
+  "derived_from": [
+    "dsa_sparse_attention"
+  ],
+  "bottleneck_tags": [
+    "MEM_BANDWIDTH_BOUND",
+    "LOW_OCCUPANCY_UNDERUTILIZED",
+    "REGISTER_OR_SRAM_SPILL"
+  ],
+  "cost_veto": "Do not split output head_dim D across CTAs when every CTA must still gather the full K width to compute QK logits; D-splitting multiplies KV gather traffic by NUM_D_CHUNKS.",
+  "applies_to": {
+    "vendor": "amd",
+    "arch": [
+      "gfx1100"
+    ],
+    "wave_mode": "wave32",
+    "dsl": [
+      "triton"
+    ],
+    "operators": [
+      "attention",
+      "sparse_attention",
+      "paged_attention",
+      "decode"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp32"
+    ],
+    "regimes": [
+      "decode",
+      "memory_bound",
+      "sparse_gather"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Gather-heavy or KV-cache attention decode on gfx1100 (96 CUs) where batch*tokens is too small to saturate CUs and head_dim is wide (e.g. 512)",
+    "when_broad": "Any shared-KV attention kernel where QK and PV share the same KV cache tensor and parallelism must be exposed across 96 CUs without multiplying HBM reads",
+    "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Budget partial merge buffers (batch * KSPLIT * H * D * 4B) and always time partial + merge together."
+  },
+  "index_summary": "On gfx1100 shared-KV attention, split along K (KSPLIT=4..8 + merge kernel) and reuse each loaded KV tile for both (K@Q^T) and (P^T@V) with empty-tile skipping; avoid Split-D, which duplicates KV gathers NUM_D_CHUNKS times.",
+  "payload": {
+    "failure_category": "redundant_kv_gather_from_d_split",
+    "symptom_or_when_to_use": "Single-CTA-per-token attention underutilizes 96 CUs or stalls on long serial key loops, and splitting D across CTAs stalls far below bandwidth roofline.",
+    "mechanism": "Splitting output D across 8 CTAs forces all 8 CTAs to independently gather all 512-wide K entries and recompute identical QK logits (8x memory traffic + 8x QK compute), whereas splitting K across 4-8 CTAs reads each KV entry exactly once, reuses the resident [BLOCK_K, D] tile for both tl.dot(kc, qT) and tl.dot(tl.trans(p), kc), and cuts serial spill-exposed loop length per CTA (measured 2.6x faster end-to-end vs 8-way D-split on the same hardware).",
+    "procedure_or_alternative": "1) Launch partial kernel with grid=(num_tokens, KSPLIT) for KSPLIT in {4, 8} and BLOCK_K=32. 2) Pre-transpose Q once before the loop, load each KV tile once, skip all-invalid tiles before KV loads (`if tl.max(idx) >= 0:`), compute `tl.dot(kc, qT)`, update online softmax in base-2 (`exp2`), and accumulate `tl.dot(tl.trans(p).to(bf16), kc)` from the same tile. 3) Run a lightweight `(num_tokens * H,)` merge kernel over KSPLIT partials. 4) Test num_stages=2 once the partial kernel fits in LDS.",
+    "memory_and_do_no_harm_contract": "Guard all-empty splits (`m_i == -inf`, `l_i == 0`) in the merge kernel so NaN never propagates; include merge latency and partial buffer allocation in end-to-end timing."
+  },
+  "provenance": {
+    "episode_id": "b1-new-dsa-s0012;m1-glm-dsa-s0010",
+    "compiler": "triton-3.5.1-rocm-7.2",
+    "source_task": "dsa_sparse_attention",
+    "measured_evidence": {
+      "split_k_speedup_vs_ref": 20.61,
+      "split_d_speedup_vs_ref": 7.89,
+      "split_k_vs_split_d_ratio": 2.61
+    }
+  }
+}

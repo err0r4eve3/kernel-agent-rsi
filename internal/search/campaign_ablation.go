@@ -25,7 +25,7 @@ const (
 // bounds what any optimization of this stage can gain.
 func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, cases []int) (store.SubmissionOutcome, error) {
 	start := time.Now()
-	if rejected := r.rejectDraft(src); rejected != nil {
+	if rejected := r.rejectAblationDraft(src); rejected != nil {
 		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
 		so.ZeroGPUT0 = true
 		so.GPUMillis = 0

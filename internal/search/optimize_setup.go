@@ -21,6 +21,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // newRunState applies defaults, loads or creates the search state, and wires the deterministic judge.
@@ -290,6 +291,16 @@ func (r *optimizeRun) initCampaign(ctx context.Context) error {
 
 // rejectDraft applies the lint and locked-region rules to a draft before it runs on the GPU.
 func (r *optimizeRun) rejectDraft(src string) map[string]any {
+	return r.rejectDraftWithOptions(src, false)
+}
+
+// rejectAblationDraft applies T0 lint and locked-region checks to an ablation draft, allowing
+// intentionally unlaunched @triton.jit kernels when a stage launch is stubbed out.
+func (r *optimizeRun) rejectAblationDraft(src string) map[string]any {
+	return r.rejectDraftWithOptions(src, true)
+}
+
+func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton bool) map[string]any {
 	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
 		if lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
 			ParentSource:      string(r.ctrlRaw),
@@ -301,10 +312,14 @@ func (r *optimizeRun) rejectDraft(src string) map[string]any {
 			ArchSpec:          r.cfg.ArchSpec,
 			EvolvedRules:      r.evolvedRules,
 		}); !lres.OK {
-			return map[string]any{
-				"passed":      false,
-				"error_stage": "lint",
-				"lint_result": lres.ToolSummary(),
+			if allowUnlaunchedTriton && lres.WSOK && lres.ProtectedOK && lres.DelimiterOK && onlyUnlaunchedTritonErrors(lres.Errors) {
+				// Ablations intentionally bypass launching a stage's @triton.jit kernel.
+			} else {
+				return map[string]any{
+					"passed":      false,
+					"error_stage": "lint",
+					"lint_result": lres.ToolSummary(),
+				}
 			}
 		}
 	}
@@ -318,6 +333,18 @@ func (r *optimizeRun) rejectDraft(src string) map[string]any {
 		}
 	}
 	return nil
+}
+
+func onlyUnlaunchedTritonErrors(errs []verify.LintDiagnostic) bool {
+	if len(errs) == 0 {
+		return false
+	}
+	for _, d := range errs {
+		if d.RuleID != "KP21" || !strings.Contains(d.Message, "triton-unlaunched-kernel") {
+			return false
+		}
+	}
+	return true
 }
 
 // measureDraft times a draft and compares it with the baseline and, when ctx names one, its parent.

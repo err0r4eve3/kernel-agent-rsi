@@ -264,22 +264,33 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 	}
 	var dir string
 	var sc tools.CampaignScope
+	sc, scErr := s.scope(args.Campaign)
+	defaultDir := kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir))
 	if args.Dir != "" {
-		defaultDir := kb.DiscoverDir(s.KBDir)
+		serverDefaultDir := kb.DiscoverDir(s.KBDir)
 		dir = defaultDir
-		if args.Dir != defaultDir {
+		if args.Dir == serverDefaultDir {
+			dir = serverDefaultDir
+		} else if args.Dir != defaultDir {
 			if err := s.confine(&args.Dir); err != nil {
-				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+				// Bare non-path shorthands like dir="in" / "builtin" / "default" fall back to configured KB.
+				if !strings.ContainsAny(args.Dir, "/\\") && args.Dir != "." && args.Dir != ".." && defaultDir != "" {
+					dir = defaultDir
+				} else {
+					return wrapToolResult(map[string]any{"error": err.Error()}, true)
+				}
+			} else if _, statErr := os.Stat(args.Dir); errors.Is(statErr, os.ErrNotExist) && defaultDir != "" {
+				// Relative/in-root typos like dir="in" fall back to the configured KB dir instead of wasting turns.
+				dir = defaultDir
+			} else {
+				dir = args.Dir
 			}
-			dir = args.Dir
 		}
 	} else {
-		var err error
-		sc, err = s.scope(args.Campaign)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		if scErr != nil {
+			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
 		}
-		dir = kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir))
+		dir = defaultDir
 	}
 	id := strings.TrimSpace(args.ID)
 	if id == "" {

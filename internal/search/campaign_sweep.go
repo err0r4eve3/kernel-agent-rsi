@@ -159,6 +159,14 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		return nil, err
 	}
 	parentSrc := string(parentBytes)
+	var knobDiagNote string
+	if strings.TrimSpace(a.Path) != "" && parentID != "root" && baseSrc != parentSrc {
+		if matchesAblateSubmission(ctx, o.DB, o.ID, baseSrc) || r.rejectDraft(baseSrc) != nil {
+			baseSrc = parentSrc
+			targetPath = parentPath
+			knobDiagNote = fmt.Sprintf("Workspace %s held a non-promotable or ablation draft; seeded sweep from declared parent %s instead.", filepath.Base(a.Path), parentID)
+		}
+	}
 
 	maxTrials := defaultCampaignSweepTrials
 	if a.MaxTrials != nil && *a.MaxTrials > 0 {
@@ -176,7 +184,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		Mode:     mode,
 		ParentID: parentID,
 	}
-	var knobDiagNote string
 
 	// Screen helper under GPU lock: runs T0 first (zero GPU), then measures all cases on the active route.
 	var rootBase, parentBase map[int]float64
@@ -442,6 +449,17 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			reply.Trials = append(reply.Trials, baseTrial)
 			if ok {
 				recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseSig, baseLats, baseTrial.GeomeanSpeedup)
+			} else if mode != "synthesize" && parentID != "root" && baseSrc != parentSrc && !budgetReached() {
+				// Workspace file failed seed verification; recover cleanly from the declared parent snapshot.
+				baseSrc = parentSrc
+				targetPath = parentPath
+				parentTrial, parentLats, parentSig, pok := evalOneSource(lctx, "seed-parent", parentSrc, nil)
+				reply.TrialsEvaluated++
+				reply.Trials = append(reply.Trials, parentTrial)
+				if pok {
+					recordVerified(parentID, parentSrc, parentTrial.SourcePath, parentSig, parentLats, parentTrial.GeomeanSpeedup)
+					knobDiagNote = fmt.Sprintf("Workspace %s failed seed verification (%s); seeded knob trials from declared parent %s instead.", filepath.Base(a.Path), baseTrial.Reason, parentID)
+				}
 			}
 		}
 
@@ -1224,4 +1242,44 @@ func specialistCompiledSig(cacheDir string, runRes map[int]adapter.MeasureResult
 		}
 	}
 	return ""
+}
+
+func matchesAblateSubmission(ctx context.Context, db *store.DB, campaignID, src string) bool {
+	if db == nil || strings.TrimSpace(src) == "" {
+		return false
+	}
+	sha := hashContent(src)
+	subs, err := db.ListSubmissions(ctx, campaignID, "")
+	if err != nil {
+		return false
+	}
+	for _, sub := range subs {
+		if sub.Purpose == campaign.PurposeAblate && sub.SourceSHA256 == sha {
+			return true
+		}
+	}
+	return false
+}
+
+func isAncestorInArchive(arch *Archive, ancestorID, nodeID string) bool {
+	if arch == nil || ancestorID == "" || nodeID == "" {
+		return false
+	}
+	if ancestorID == nodeID {
+		return true
+	}
+	seen := make(map[string]bool, 8)
+	cur := nodeID
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		cand, ok := arch.byID[cur]
+		if !ok || cand == nil {
+			break
+		}
+		if cand.ParentID == ancestorID {
+			return true
+		}
+		cur = cand.ParentID
+	}
+	return false
 }

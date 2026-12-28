@@ -2033,7 +2033,20 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
-	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(a.Path, parentID, parentPath, string(parentSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
+	submitPath := a.Path
+	if a.Purpose == campaign.PurposeAblate && (len(a.Edits) > 0 || strings.TrimSpace(a.Patch) != "") {
+		// Apply inline ablation edits to a scratch draft so workspace kernel.py stays clean for later sweeps/submits.
+		draftDir := filepath.Join(o.Dir, "eval", "tool-drafts")
+		if mkErr := os.MkdirAll(draftDir, 0o755); mkErr != nil {
+			return nil, mkErr
+		}
+		ext := filepath.Ext(a.Path)
+		if ext == "" {
+			ext = filepath.Ext(parentPath)
+		}
+		submitPath = filepath.Join(draftDir, fmt.Sprintf("ablate-%d%s", time.Now().UTC().UnixNano(), ext))
+	}
+	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(submitPath, parentID, parentPath, string(parentSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
 	if fuseErr != nil {
 		return nil, fuseErr
 	}
@@ -2044,23 +2057,25 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		a.Hypothesis = parsedHyp
 	}
 	parentSHA := hashContent(string(parentSrc))
-	if wsEvents, werr := o.DB.ListWorkspaceEvents(ctx, o.ID); werr == nil && len(wsEvents) > 0 {
-		absTarget, _ := filepath.Abs(a.Path)
-		for idx := len(wsEvents) - 1; idx >= 0; idx-- {
-			ev := wsEvents[idx]
-			if ev.TargetPath == absTarget || ev.TargetPath == a.Path {
-				if ev.RestoredParentID != "" && ev.RestoredParentID != parentID {
-					_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
-						CampaignID: o.ID,
-						Source:     store.FrictionEngine,
-						Kind:       "ambiguous-instruction",
-						Signature:  "lineage:parent_mismatch_after_restore",
-						Tool:       "campaign_submit",
-						Text:       fmt.Sprintf("workspace %s was last restored to %s, but submission declared parent=%s", filepath.Base(a.Path), ev.RestoredParentID, parentID),
-						Evidence:   fmt.Sprintf("restored=%s(%s) declared=%s(%s)", ev.RestoredParentID, ev.RestoredSHA256[:min(8, len(ev.RestoredSHA256))], parentID, parentSHA[:min(8, len(parentSHA))]),
-					})
+	if a.Purpose != campaign.PurposeAblate && fusedFrom != "parent" {
+		if wsEvents, werr := o.DB.ListWorkspaceEvents(ctx, o.ID); werr == nil && len(wsEvents) > 0 {
+			absTarget, _ := filepath.Abs(submitPath)
+			for idx := len(wsEvents) - 1; idx >= 0; idx-- {
+				ev := wsEvents[idx]
+				if ev.TargetPath == absTarget || ev.TargetPath == submitPath {
+					if ev.RestoredParentID != "" && ev.RestoredParentID != parentID && !isAncestorInArchive(arch, ev.RestoredParentID, parentID) {
+						_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+							CampaignID: o.ID,
+							Source:     store.FrictionEngine,
+							Kind:       "ambiguous-instruction",
+							Signature:  "lineage:parent_mismatch_after_restore",
+							Tool:       "campaign_submit",
+							Text:       fmt.Sprintf("workspace %s was last restored to %s, but submission declared parent=%s", filepath.Base(submitPath), ev.RestoredParentID, parentID),
+							Evidence:   fmt.Sprintf("restored=%s(%s) declared=%s(%s)", ev.RestoredParentID, ev.RestoredSHA256[:min(8, len(ev.RestoredSHA256))], parentID, parentSHA[:min(8, len(parentSHA))]),
+						})
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -2092,17 +2107,17 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, a.Path, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
+	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, submitPath, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
 			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
-				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
+				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(submitPath),
 			}))
 		}
-		recordAndCollectTeamDelta(o.Dir, s.WorkerID, a.Path, store.Submission{}, s.activeHintPolicy(), stuckRep)
+		recordAndCollectTeamDelta(o.Dir, s.WorkerID, submitPath, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
 	}
 	var candSHA string
-	if candBytes, rerr := os.ReadFile(a.Path); rerr == nil {
+	if candBytes, rerr := os.ReadFile(submitPath); rerr == nil {
 		candSHA = hashContent(string(candBytes))
 	}
 	contextRefs, cerr := contextRefsForSubmission(ctx, o.Dir, s.WorkerID, candSHA, a.EvidenceRefs)
@@ -2127,7 +2142,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
-		Path: a.Path, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
+		Path: submitPath, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
 		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: appendRefs(nil, a.EvidenceRefs...),
 		ConstituentParents: iopts.constituentParents, InjectedContext: contextRefs,
 		Cases: a.Cases, QuotaExempt: internalQuotaExempt, ExemptReason: iopts.exemptReason, GateSignature: gateSig,
@@ -2135,7 +2150,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if strings.TrimSpace(a.Friction) != "" {
 		// A refused submission has no ID, but its report still counts.
 		if _, _, ferr := o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
-			Kind: "other", Text: a.Friction, Submission: sub.ID, Evidence: "reported with campaign_submit of " + filepath.Base(a.Path),
+			Kind: "other", Text: a.Friction, Submission: sub.ID, Evidence: "reported with campaign_submit of " + filepath.Base(submitPath),
 		})); ferr != nil {
 			fmt.Fprintf(os.Stderr, "campaign %s: the friction report was not kept: %v\n", o.ID, ferr)
 		}
@@ -2143,7 +2158,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
-	registerSubmissionWorkspace(o.Dir, sub.ID, a.Path)
+	if a.Purpose != campaign.PurposeAblate {
+		registerSubmissionWorkspace(o.Dir, sub.ID, a.Path)
+	}
 	if !sub.Terminal() {
 		var waitDur time.Duration
 		switch {

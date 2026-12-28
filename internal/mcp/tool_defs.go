@@ -159,7 +159,7 @@ func knowledgeToolDefs() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"id":       map[string]any{"type": "string"},
-					"dir":      map[string]any{"type": "string"},
+					"dir":      map[string]any{"type": "string", "description": "Optional override KB directory; omit to use the campaign's configured KB directory."},
 					"campaign": campaignArg(),
 				},
 				"required": []string{"id"},

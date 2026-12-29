@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -192,11 +193,18 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		filepath.Join("episodes", "blobs"),
 		"notes",
 		"ad_hoc",
-		"hardware",
 		"cache",
 		"regrades",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	for _, extDir := range []string{
+		store.ResolveRuntimeHardwareDir(root),
+		store.ResolveMemoryIndexCacheDir(root),
+	} {
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
 			return nil, err
 		}
 	}
@@ -207,7 +215,7 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		quarantined: make(map[string][]verify.LintDiagnostic),
 		tainted:     make(map[string]bool),
 	}
-	idx, err := openSearchIndex(filepath.Join(root, "cache"))
+	idx, err := openSearchIndex(s.indexCacheDir())
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +246,11 @@ func (s *Store) notesDir() string {
 }
 
 func (s *Store) hardwareDir() string {
-	return filepath.Join(s.Root, "hardware")
+	return store.ResolveRuntimeHardwareDir(s.Root)
+}
+
+func (s *Store) indexCacheDir() string {
+	return store.ResolveMemoryIndexCacheDir(s.Root)
 }
 
 func (s *Store) l0Path() string {
@@ -1020,7 +1032,7 @@ func (s *Store) Reindex() error {
 		_ = s.index.Close()
 		s.index = nil
 	}
-	cacheDir := filepath.Join(s.Root, "cache")
+	cacheDir := s.indexCacheDir()
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}

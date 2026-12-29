@@ -291,7 +291,7 @@ All repository scripts in `scripts/` are pure POSIX `sh` (zero Python) and safe 
 ./bin/kernel-agent-rsi memory recall --root .karsi/memory --query "vec4"
 ./bin/kernel-agent-rsi memory regrade --root .karsi/memory --oracle-version oracle-v2 --floor-pct 1.0
 ./bin/kernel-agent-rsi memory export-rlvr --root .karsi/memory --file rlvr.jsonl
-./bin/kernel-agent-rsi rsi enforcers --root .karsi/memory
+./bin/kernel-agent-rsi rsi enforcers --root .karsi
 ```
 
 ---

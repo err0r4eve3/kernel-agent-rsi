@@ -11,9 +11,8 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
-
-const dreamWatermarkFilename = "dream_watermarks.json"
 
 // DreamWatermark records the high-water mark of the last successful Dream apply.
 type DreamWatermark struct {
@@ -24,7 +23,7 @@ type DreamWatermark struct {
 }
 
 func dreamWatermarkPath(root string) string {
-	return filepath.Join(root, "cache", dreamWatermarkFilename)
+	return store.DreamWatermarksPath(root)
 }
 
 // ReadDreamWatermark loads the persisted Dream high-water mark from cache/dream_watermarks.json.
@@ -64,11 +63,11 @@ func WriteDreamWatermark(root string, wm DreamWatermark) error {
 
 // TryAcquireDreamLock attempts a non-blocking cross-process flock on cache/consolidate.lock.
 func TryAcquireDreamLock(root string) (unlock func(), acquired bool, err error) {
-	lockDir := filepath.Join(root, "cache")
-	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+	lockPath := store.DreamConsolidateLockPath(root)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		return nil, false, err
 	}
-	u, lerr := proc.TryLockFile(filepath.Join(lockDir, "consolidate.lock"))
+	u, lerr := proc.TryLockFile(lockPath)
 	if lerr != nil {
 		if errors.Is(lerr, proc.ErrLockHeld) {
 			return nil, false, nil

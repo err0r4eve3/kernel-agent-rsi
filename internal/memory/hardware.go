@@ -569,7 +569,7 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 }
 
 // SaveHardwareProfile validates, scrubs only secrets from free-text fields,
-// syncs ArchSpec, writes atomically to .karsi/memory/hardware/<id>.json, and indexes it.
+// syncs ArchSpec, writes atomically to .karsi/hardware/<id>.json, and indexes it.
 func (s *Store) SaveHardwareProfile(p HardwareProfile) (HardwareProfile, error) {
 	if s == nil {
 		return HardwareProfile{}, errors.New("memory store is nil")
@@ -750,7 +750,7 @@ func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwarePro
 	return HardwareProfile{}, false, nil
 }
 
-// ListHardwareProfiles returns all profiles from publicDirs overlaid by local .karsi/memory/hardware/.
+// ListHardwareProfiles returns all profiles from publicDirs overlaid by local .karsi/hardware/.
 func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, error) {
 	byID := make(map[string]HardwareProfile)
 	for _, dir := range publicDirs {

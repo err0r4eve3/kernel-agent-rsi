@@ -125,12 +125,6 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	if cfg.VerifierRulesDir == "" {
 		if dir, rp, _, _ := harness.ResolveVerifierRules(root, ""); rp != "" {
 			cfg.VerifierRulesDir = dir
-		} else if cand := filepath.Join(root, "rsi-state"); func() bool { _, stErr := os.Stat(harness.VerifierRulesPath(cand)); return stErr == nil }() {
-			if absCand, aerr := filepath.Abs(cand); aerr == nil {
-				cfg.VerifierRulesDir = absCand
-			} else {
-				cfg.VerifierRulesDir = cand
-			}
 		}
 	}
 	arch, err := profiler.LoadArchSpec(a.ArchSpec)

@@ -198,7 +198,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	// 2. Shared hardware profile tools (single schema & handler source for MCP).
 	reg.Register(ToolDef{
 		Name:        "hw_get",
-		Description: "Look up hardware fingerprint profiles (public seed + local .karsi/memory/hardware/) and compact verified summary.",
+		Description: "Look up hardware fingerprint profiles (public seed + local .karsi/hardware/) and compact verified summary.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",

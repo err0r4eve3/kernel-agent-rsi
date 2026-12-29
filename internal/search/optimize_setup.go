@@ -63,6 +63,7 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 			})
 		}
 	}
+	r.opContract = r.cfg.resolveOperatorContract()
 	r.initEpisodePrefix()
 	r.initProbes()
 	if err := r.initCampaign(ctx); err != nil {
@@ -354,6 +355,24 @@ func onlyUnlaunchedTritonErrors(errs []verify.LintDiagnostic) bool {
 // ramp never penalizes a candidate against a hot parent, and canonical-equivalent parents return 1.0x.
 // The caller holds the GPU lock.
 func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []int) (map[string]any, error) {
+	if r.opContract != nil {
+		mrep, merr := harness.RunMicroCounterexamples(lctx, r.opContract, r.cfg.ControlPath, p, r.sharedCache)
+		if merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(lctx), r.ledgerDB, r.campaignID, "contract:micro_eval_error", merr)
+		} else if !mrep.Passed {
+			return map[string]any{
+				"passed":                   false,
+				"verdict":                  "FAIL_CHECK",
+				"stage":                    "T1_MICRO",
+				"error_stage":              "check",
+				"failed_micro_case":        mrep.FailedCase,
+				"violated_precondition_id": mrep.ViolatedPreconditionID,
+				"precondition_statement":   mrep.PreconditionStatement,
+				"micro_diagnostic":         mrep.Diagnostic,
+				"errors":                   []string{mrep.SummaryLine()},
+			}, nil
+		}
+	}
 	equivKey := func(s string) string {
 		if strings.EqualFold(r.ext, ".py") {
 			return CanonicalPythonKernelEquivHash(s)
@@ -682,6 +701,11 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 		return
 	}
 	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+	if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
+		if pol, _, perr := memory.LoadHardwareLintPolicy(pubDir, prof.Fingerprint.Hardware.Backend); perr == nil && pol != nil {
+			r.cfg.LintPolicy = pol
+		}
+	}
 	r.hardwareSummary = prof.CompactSummary(1000)
 	r.applyAdaptiveFlushBytes()
 }

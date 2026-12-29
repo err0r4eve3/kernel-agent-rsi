@@ -58,6 +58,9 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 	if store.IsDisabledPath(o.spec.Optimize.MemoryRoot) || o.spec.Optimize.KBHoldoutSameTask {
 		return
 	}
+	if o.spec.Optimize.MultiStart != nil && o.spec.Optimize.MultiStart.Starts > 1 {
+		return
+	}
 	// Require sufficient budget headroom before spending a warm-start re-measurement.
 	b, berr := o.budget(ctx)
 	if berr != nil || b.Exhausted {

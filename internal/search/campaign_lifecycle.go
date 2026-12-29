@@ -110,7 +110,7 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 		return
 	}
 	if memDir == "" {
-		memDir = filepath.Join(root, "memory")
+		memDir = store.MemoryDir(root)
 	}
 	if st, err := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); err != nil || st.Size() == 0 {
 		return

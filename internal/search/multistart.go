@@ -404,8 +404,8 @@ func (s *CampaignService) cloneStartCampaign(
 		if strings.HasPrefix(absPath, parentBasePrefix) {
 			continue
 		}
-		if filepath.Clean(absPath) == filepath.Clean(filepath.Join(parentDir, "verifier_rules.json")) {
-			dstRules := filepath.Join(childDir, "verifier_rules.json")
+		if filepath.Clean(absPath) == filepath.Clean(store.VerifierRulesPathInDir(parentDir)) {
+			dstRules := store.VerifierRulesPathInDir(childDir)
 			if rb, rerr := os.ReadFile(absPath); rerr == nil {
 				if werr := proc.WriteFileAtomic(dstRules, rb, 0o644); werr != nil {
 					return werr

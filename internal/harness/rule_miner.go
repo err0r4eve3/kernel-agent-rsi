@@ -20,10 +20,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-const verifierRulesFile = "verifier_rules.json"
-
 // VerifierRulesPath is the file that LoadVerifierRules reads.
-func VerifierRulesPath(stateDir string) string { return filepath.Join(stateDir, verifierRulesFile) }
+func VerifierRulesPath(stateDir string) string { return store.VerifierRulesPathInDir(stateDir) }
 
 // RuleEvolutionConfig configures CAKE-style declarative rule mining and two-sided gating.
 type RuleEvolutionConfig struct {
@@ -58,18 +56,15 @@ type RuleEvolutionReceipt struct {
 	ActiveRules    []VerifierRule `json:"active_rules,omitempty"`
 }
 
-// ResolveVerifierRules picks the first directory containing verifier_rules.json across explicitDir,
-// <root>/rsi, and <root>/rsi/live_harness/kb, returning the directory, rules path, and parsed rules.
+// ResolveVerifierRules picks the canonical directory containing verifier_rules.json across explicitDir
+// or <root>/rsi, returning the directory, rules path, and parsed rules.
 func ResolveVerifierRules(root, explicitDir string) (dir, rulesPath string, rules []VerifierRule, err error) {
 	var candidates []string
 	if strings.TrimSpace(explicitDir) != "" && !store.IsDisabledPath(explicitDir) {
 		candidates = append(candidates, strings.TrimSpace(explicitDir))
 	}
 	if strings.TrimSpace(root) != "" {
-		candidates = append(candidates,
-			store.RSIDir(root),
-			filepath.Join(LiveHarnessDir(root), "kb"),
-		)
+		candidates = append(candidates, store.RSIDir(root))
 	}
 	for _, cand := range candidates {
 		rp := VerifierRulesPath(cand)
@@ -101,7 +96,7 @@ func LoadVerifierRules(stateDir string) ([]VerifierRule, error) {
 	}
 	var rules []VerifierRule
 	if err := json.Unmarshal(b, &rules); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", verifierRulesFile, err)
+		return nil, fmt.Errorf("parse %s: %w", store.VerifierRulesFile, err)
 	}
 	return withKnownScopes(rules), nil
 }
@@ -126,7 +121,7 @@ func backupVerifierRules(stateDir, runID string) error {
 	if err := os.MkdirAll(bdir, 0o755); err != nil {
 		return err
 	}
-	src := filepath.Join(stateDir, verifierRulesFile)
+	src := VerifierRulesPath(stateDir)
 	b, err := os.ReadFile(src)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -137,7 +132,7 @@ func backupVerifierRules(stateDir, runID string) error {
 		return err
 	}
 	if existed {
-		return proc.WriteFileAtomic(filepath.Join(bdir, verifierRulesFile), b, 0o644)
+		return proc.WriteFileAtomic(VerifierRulesPath(bdir), b, 0o644)
 	}
 	return nil
 }
@@ -155,14 +150,14 @@ func RollbackVerifierRules(stateDir, runID string) error {
 	if err := json.Unmarshal(mb, &meta); err != nil {
 		return err
 	}
-	target := filepath.Join(stateDir, verifierRulesFile)
+	target := VerifierRulesPath(stateDir)
 	if !meta.Existed {
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(bdir, verifierRulesFile))
+	b, err := os.ReadFile(VerifierRulesPath(bdir))
 	if err != nil {
 		return err
 	}

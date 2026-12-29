@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 type kbEvidenceRow struct {
@@ -87,7 +89,7 @@ func TestEvidenceTiersMatchLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	byCard := loadKBEvidence(t, "../../docs/kb-evidence.jsonl")
+	byCard := loadKBEvidence(t, store.KBEvidencePath("../../kb"))
 	known := make(map[string]bool, len(st.Cards))
 	counts := make(map[string]int)
 	for _, c := range st.Cards {

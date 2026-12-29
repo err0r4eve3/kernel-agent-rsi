@@ -16,10 +16,11 @@ type CasePhysicsSpec = verify.CasePhysicsSpec
 // NewScreenConfig is the canonical constructor for ScreenConfig across all production entries.
 func NewScreenConfig(ctx context.Context, controlPath, candidatePath string, cases []int) ScreenConfig {
 	return ScreenConfig{
-		Ctx:           ctx,
-		ControlPath:   controlPath,
-		CandidatePath: candidatePath,
-		Cases:         cases,
+		Ctx:              ctx,
+		ControlPath:      controlPath,
+		CandidatePath:    candidatePath,
+		Cases:            cases,
+		OperatorContract: harness.DiscoverOperatorContractOrNil("", controlPath, ""),
 	}
 }
 
@@ -96,6 +97,8 @@ type ScreenConfig struct {
 	AdaptiveT2 bool
 	// EvolvedRules carries promoted declarative verifier rules (verifier_rules.json) enforced at T0.
 	EvolvedRules []harness.VerifierRule
+	// OperatorContract carries formal preconditions and micro-counterexample probes enforced at T1-micro.
+	OperatorContract *harness.OperatorContract
 	// PromotionRule is RuleStrict (default) or RuleGuardrail. GuardrailPct is the slowdown that a case
 	// must exclude; GuardrailMaxPairs caps the pairs per case after top-ups.
 	PromotionRule     string

@@ -28,9 +28,10 @@ type doctorCheck struct {
 }
 
 type doctorReport struct {
-	Passed   bool          `json:"passed"`
-	Platform string        `json:"platform"`
-	Checks   []doctorCheck `json:"checks"`
+	Passed   bool                  `json:"passed"`
+	Platform string                `json:"platform"`
+	Topology store.StorageTopology `json:"topology"`
+	Checks   []doctorCheck         `json:"checks"`
 }
 
 func cmdDoctor(args []string) error {
@@ -175,6 +176,20 @@ func cmdDoctor(args []string) error {
 	} else {
 		add(doctorCheck{Name: "hardware_profiles", Status: "ok", Detail: fmt.Sprintf("hardware profile directory %s ready", resolvedHW)})
 	}
+	rep.Topology = store.DescribeTopology("", resolvedKB, resolvedHW)
+	var validPolicies int
+	for _, backend := range []string{"maca", "rocm", "cuda"} {
+		if pol, _, perr := memory.LoadHardwareLintPolicy(resolvedHW, backend); perr != nil {
+			add(doctorCheck{Name: "hardware_policies", Status: "fail", Detail: perr.Error()})
+		} else if pol != nil {
+			validPolicies++
+		}
+	}
+	add(doctorCheck{
+		Name:   "storage_topology",
+		Status: "ok",
+		Detail: fmt.Sprintf("5-domain layout bound under %s (contracts=%s, index=%s, rsi=%s, policies=%d)", rep.Topology.RuntimeRoot, rep.Topology.Contracts.ContractsDir, rep.Topology.Indexes.IndexDir, rep.Topology.LintAndRSI.RSIDir, validPolicies),
+	})
 
 	// 7. Compiler & tiered profiler readiness check (PATH + standard vendor SDK roots).
 	var foundTools []string

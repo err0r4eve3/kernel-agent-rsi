@@ -260,7 +260,7 @@ func (d *DB) ExtendCampaignBudget(ctx context.Context, campaignID string, maxSub
 			return err
 		}
 		var subCount int64
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM campaign_submissions WHERE campaign_id = ?`, campaignID).Scan(&subCount); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM campaign_submissions WHERE campaign_id = ? AND COALESCE(exempt_reason, '') != 'kb_warm_start'`, campaignID).Scan(&subCount); err != nil {
 			return err
 		}
 		merge := func(name string, cur, next *int64) (*int64, error) {

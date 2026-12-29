@@ -235,7 +235,7 @@ var stdInterfaceMethods = map[string]bool{
 
 func main() {
 	var root string
-	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust, checkBlobRouter, checkClasses, classSelftest, pruneBaseline bool
+	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust, checkBlobRouter, checkTopology, checkClasses, classSelftest, pruneBaseline bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
 	flag.BoolVar(&checkExports, "exports", true, "run C9 go/types reachability and dead-symbol check")
@@ -245,6 +245,7 @@ func main() {
 	flag.BoolVar(&checkMCP, "mcp-parity", true, "run C16 MCP builtin uniqueness and schema/handler parity check")
 	flag.BoolVar(&checkRust, "rust-parity", true, "run C17 Go <-> Rust IPC opcode and ArchSpec parity check")
 	flag.BoolVar(&checkBlobRouter, "blob-router", true, "run C19 memory Blob* constant and bucket router ExpectedGeomean parity check")
+	flag.BoolVar(&checkTopology, "topology", true, "run C21 storage & index 5-domain topology and pure-runtime .karsi isolation check")
 	flag.BoolVar(&checkClasses, "classes", false, "run only C20: the defect ledger and the defect-class checks D1-D3")
 	flag.BoolVar(&classSelftest, "class-selftest", false, "check that C20 rejects past defects and accepts correct code")
 	flag.BoolVar(&pruneBaseline, "prune-baseline", false, "with --classes, delete fixed violations from the baseline")
@@ -290,6 +291,9 @@ func main() {
 	}
 	if checkBlobRouter {
 		fails += runBlobAndRouterParityCheck(absRoot)
+	}
+	if checkTopology {
+		fails += runStorageTopologyCheck(absRoot)
 	}
 	if fails > 0 {
 		os.Exit(1)
@@ -2258,6 +2262,95 @@ func runBlobAndRouterParityCheck(root string) int {
 
 	if bad == 0 {
 		fmt.Println("PASS [C19 memory-blob-and-router-closure]")
+	}
+	return bad
+}
+
+// runStorageTopologyCheck enforces C21:
+//   - .gitignore must never contain `!.karsi` exceptions (keeping .karsi/ 100% untracked runtime state),
+//     and legacy docs/kb-evidence.jsonl must not reappear outside kb/evidence.jsonl.
+//   - Non-test Go files outside internal/store/paths.go must never build canonical storage filenames
+//     ("enforcers.json", "verifier_rules.json", "ratchet_pool.json", "ratchet_evicted.json",
+//     "campaigns.db", "kb-evidence.jsonl") via ad-hoc filepath.Join literals.
+func runStorageTopologyCheck(root string) int {
+	bad := 0
+	if rawGI, err := os.ReadFile(filepath.Join(root, ".gitignore")); err == nil {
+		for idx, ln := range strings.Split(string(rawGI), "\n") {
+			trimmed := strings.TrimSpace(ln)
+			if strings.HasPrefix(trimmed, "!.karsi") {
+				fmt.Printf("FAIL [C21 storage-topology-closure] .gitignore:%d re-introduces tracked runtime exception %q; keep .karsi/ strictly untracked\n", idx+1, trimmed)
+				bad++
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs", "kb-evidence.jsonl")); err == nil {
+		fmt.Println("FAIL [C21 storage-topology-closure] docs/kb-evidence.jsonl exists outside kb/; store KB evidence solely in kb/evidence.jsonl via store.KBEvidencePath")
+		bad++
+	}
+
+	protectedFiles := map[string]string{
+		"enforcers.json":        "store.EnforcersPath / store.ResolveEnforcersPath",
+		"verifier_rules.json":   "store.VerifierRulesPath / store.VerifierRulesPathInDir",
+		"ratchet_pool.json":     "store.RatchetPoolPath",
+		"ratchet_evicted.json":  "store.RatchetEvictedPath",
+		"campaigns.db":          "store.CampaignsDBPath",
+		"kb-evidence.jsonl":     "store.KBEvidencePath",
+		"usage_stats.json":      "store.MemoryUsageStatsPath",
+		"dream_watermarks.json": "store.DreamWatermarksPath",
+		"consolidate.lock":      "store.DreamConsolidateLockPath",
+		"rsi-state":             "store.RSIDir",
+	}
+
+	fset := token.NewFileSet()
+	for _, sub := range []string{"internal", "cmd"} {
+		base := filepath.Join(root, sub)
+		if !dirExists(base) {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if rel == "internal/store/paths.go" {
+				return nil
+			}
+			af, perr := parser.ParseFile(fset, path, nil, 0)
+			if perr != nil {
+				return nil
+			}
+			ast.Inspect(af, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := ce.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil || sel.Sel.Name != "Join" || len(ce.Args) < 2 {
+					return true
+				}
+				last, ok := ce.Args[len(ce.Args)-1].(*ast.BasicLit)
+				if !ok || last.Kind != token.STRING {
+					return true
+				}
+				lit, uerr := strconv.Unquote(last.Value)
+				if uerr != nil {
+					return true
+				}
+				if helper, banned := protectedFiles[lit]; banned {
+					pos := fset.Position(ce.Pos())
+					fmt.Printf("FAIL [C21 storage-topology-closure] %s:%d ad-hoc filepath.Join(..., %q) bypasses canonical registry; use %s\n",
+						rel, pos.Line, lit, helper)
+					bad++
+				}
+				return true
+			})
+			return nil
+		})
+	}
+
+	if bad == 0 {
+		fmt.Println("PASS [C21 storage-topology-closure]")
 	}
 	return bad
 }

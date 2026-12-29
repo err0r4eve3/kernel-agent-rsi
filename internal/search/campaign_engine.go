@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
 	"os"
@@ -33,30 +34,31 @@ type CaseOutcome struct {
 
 // ScoreOutcome is the full judgement of a submission.
 type ScoreOutcome struct {
-	Verdict             string        `json:"verdict"`
-	Accepted            bool          `json:"accepted"` // correct and faster than its parent
-	ObjectiveMode       string        `json:"objective_mode,omitempty"`
-	GainPct             float64       `json:"gain_vs_baseline_pct"`
-	ParentGainPct       float64       `json:"gain_vs_parent_pct"`
-	GeomeanSpeedup      float64       `json:"geomean_speedup,omitempty"`
-	GPUEventUs          float64       `json:"gpu_event_us,omitempty"`
-	NRegs               *int          `json:"n_regs,omitempty"`
-	NSpills             *int          `json:"n_spills,omitempty"`
-	SharedBytes         *int64        `json:"shared_bytes,omitempty"`
-	OccupancyCliff      string        `json:"occupancy_cliff,omitempty"`
-	HypothesisCheck     string        `json:"hypothesis_check,omitempty"`
-	CornerChecksPassed  *bool         `json:"corner_checks_passed,omitempty"`
-	WeightedSOL         float64       `json:"weighted_sol,omitempty"`
-	WeightedSOLPct      float64       `json:"weighted_sol_pct,omitempty"`
-	PhysicalRooflinePct float64       `json:"physical_roofline_pct,omitempty"`
-	LaunchBound         bool          `json:"launch_bound,omitempty"`
-	Buckets             []BucketPerf  `json:"buckets,omitempty"`
-	Stage               string        `json:"stage,omitempty"`
-	Reason              string        `json:"reason,omitempty"`
-	Diagnostic          string        `json:"diagnostic,omitempty"`
-	Cases               []CaseOutcome `json:"cases,omitempty"`
-	Evidence            string        `json:"evidence,omitempty"`
-	Profile             string        `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
+	Verdict             string                   `json:"verdict"`
+	Accepted            bool                     `json:"accepted"` // correct and faster than its parent
+	ObjectiveMode       string                   `json:"objective_mode,omitempty"`
+	GainPct             float64                  `json:"gain_vs_baseline_pct"`
+	ParentGainPct       float64                  `json:"gain_vs_parent_pct"`
+	GeomeanSpeedup      float64                  `json:"geomean_speedup,omitempty"`
+	GPUEventUs          float64                  `json:"gpu_event_us,omitempty"`
+	NRegs               *int                     `json:"n_regs,omitempty"`
+	NSpills             *int                     `json:"n_spills,omitempty"`
+	SharedBytes         *int64                   `json:"shared_bytes,omitempty"`
+	OccupancyCliff      string                   `json:"occupancy_cliff,omitempty"`
+	HypothesisCheck     string                   `json:"hypothesis_check,omitempty"`
+	CornerChecksPassed  *bool                    `json:"corner_checks_passed,omitempty"`
+	WeightedSOL         float64                  `json:"weighted_sol,omitempty"`
+	WeightedSOLPct      float64                  `json:"weighted_sol_pct,omitempty"`
+	PhysicalRooflinePct float64                  `json:"physical_roofline_pct,omitempty"`
+	LaunchBound         bool                     `json:"launch_bound,omitempty"`
+	Buckets             []BucketPerf             `json:"buckets,omitempty"`
+	Stage               string                   `json:"stage,omitempty"`
+	Reason              string                   `json:"reason,omitempty"`
+	Diagnostic          string                   `json:"diagnostic,omitempty"`
+	MicroFailure        *harness.MicroEvalReport `json:"micro_failure,omitempty"`
+	Cases               []CaseOutcome            `json:"cases,omitempty"`
+	Evidence            string                   `json:"evidence,omitempty"`
+	Profile             string                   `json:"profile,omitempty"` // of this kernel; campaign_next repeats it for the best one
 	// The admission checks of store.PromoteGain read these after the campaign closed.
 	AnomalyAudit bool    `json:"anomaly_audit,omitempty"`
 	LibEffPct    float64 `json:"lib_eff_pct,omitempty"`
@@ -433,6 +435,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		Stage:              c.rep.StageReached,
 		Reason:             c.rep.Reason,
 		Diagnostic:         clipMiddle(c.diagTrace, 3000),
+		MicroFailure:       c.rep.MicroFailure,
 	}
 	retryable := c.verdict == "NOISY" || c.verdict == "CHECK_MEASUREMENT"
 	isZeroGPUT0 := false

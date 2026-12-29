@@ -354,9 +354,9 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 		})
 	}
 
-	origin := filepath.Join(campaignDir, "campaigns.db")
-	if strings.TrimSpace(campaignDir) == "" {
-		origin = "campaigns.db"
+	origin := store.CampaignsDBFile
+	if strings.TrimSpace(campaignDir) != "" {
+		origin = store.CampaignsDBPath(campaignDir)
 	}
 	if err := col.extractCampaignFromOpenDB(ctx, db, campaignID, campaignDir, origin, archHint); err != nil {
 		return err

@@ -1,0 +1,7 @@
+{
+  "language": "auto",
+  "target_backend": "rocm",
+  "target_warp_size": 32,
+  "max_threads_per_block": 1024,
+  "harness_boundary": true
+}

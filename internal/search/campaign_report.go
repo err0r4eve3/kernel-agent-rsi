@@ -38,8 +38,9 @@ type CampaignReport struct {
 	Budget      CampaignBudget      `json:"budget"`
 	NextStep    string              `json:"next_step,omitempty"`
 	// SameTaskKBCards are knowledge cards about this very operator that the agent could read.
-	SameTaskKBCards   []string `json:"same_task_kb_cards,omitempty"`
-	KBHoldoutSameTask bool     `json:"kb_holdout_same_task,omitempty"`
+	SameTaskKBCards   []string                `json:"same_task_kb_cards,omitempty"`
+	KBHoldoutSameTask bool                    `json:"kb_holdout_same_task,omitempty"`
+	Autonomy          *AutonomousCloseReceipt `json:"autonomy,omitempty"`
 }
 
 // Finish re-tests the best candidate and closes the campaign. It is safe to call it any number of times.

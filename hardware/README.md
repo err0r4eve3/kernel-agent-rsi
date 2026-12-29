@@ -20,7 +20,7 @@ Each profile carries two independent fingerprints:
 ## CLI Workflow
 
 ```bash
-# 1. Probe current host/GPU/toolchain fingerprint into .karsi/memory/hardware/
+# 1. Probe current host/GPU/toolchain fingerprint into .karsi/hardware/
 kernel-agent-rsi hw probe --gpu auto --memory-root .karsi/memory
 
 # 2. Import Day-0 micro-benchmark stdout (archived as an L2 benchmark episode)

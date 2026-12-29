@@ -944,6 +944,11 @@ func cmdCampaignRun(args []string) error {
 	if b := st.Budget; b.MaxSubmissions == nil && b.MaxGPUSeconds == nil && b.MaxWallSeconds == nil && l.maxSessions == 0 {
 		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
+	cleanupExclusive, _, prepErr := l.service.PrepareAutonomousRun(ctx, l.campaign, l.proxyUpstream, l.model)
+	if prepErr != nil {
+		return prepErr
+	}
+	defer cleanupExclusive()
 	runErr := l.run(ctx)
 	if ctx.Err() != nil {
 		return fmt.Errorf("interrupted; campaign %s is still active, run the same command to continue it", l.campaign)
@@ -970,6 +975,14 @@ finishLoop:
 			return errors.Join(runErr, err)
 		}
 		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
+			if autoRec, aerr := l.service.SettleAutonomousClose(ctx, l.campaign); aerr == nil {
+				rep.Autonomy = &autoRec
+				if !autoRec.AuditPassed || !autoRec.RetroLintPassed {
+					runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
+				}
+			} else {
+				runErr = errors.Join(runErr, aerr)
+			}
 			return errors.Join(runErr, printJSON(rep))
 		}
 	}
@@ -982,6 +995,11 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 	if l.maxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
 		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
+	cleanupExclusive, _, prepErr := l.service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.proxyUpstream, l.model)
+	if prepErr != nil {
+		return prepErr
+	}
+	defer cleanupExclusive()
 	children := make([]*agentLauncher, len(plan.Campaigns))
 	for i, cid := range plan.Campaigns {
 		child := *l
@@ -1086,6 +1104,14 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 			return errors.Join(runErr, err)
 		}
 		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
+			if autoRec, aerr := l.service.SettleAutonomousClose(ctx, winner.campaign); aerr == nil {
+				rep.Autonomy = &autoRec
+				if !autoRec.AuditPassed || !autoRec.RetroLintPassed {
+					runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
+				}
+			} else {
+				runErr = errors.Join(runErr, aerr)
+			}
 			return errors.Join(runErr, printJSON(rep))
 		}
 	}

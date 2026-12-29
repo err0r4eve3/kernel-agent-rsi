@@ -452,17 +452,17 @@ func runClassSelftest() int {
 	line := strings.Join(repeatLines(escaped), "\n")
 	expect("the repeat share counts known classes", strings.Contains(line, "r2: 1 of 2 findings are of a known class, 1 of them"), line)
 	for name, breakIt := range map[string]func(*defectLedger){
-		"no missed_by":                  func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
-		"missing enforcer":              func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
-		"repeat without layer":          func(l *defectLedger) { l.Classes[0].Layer = "" },
-		"manual without reason":         func(l *defectLedger) { l.Classes[0].Layer = "manual" },
-		"manual on >=2 dates":           func(l *defectLedger) { l.Classes[0].Layer = "manual"; l.Classes[0].WhyManual = "hard" },
+		"no missed_by":                    func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
+		"missing enforcer":                func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
+		"repeat without layer":            func(l *defectLedger) { l.Classes[0].Layer = "" },
+		"manual without reason":           func(l *defectLedger) { l.Classes[0].Layer = "manual" },
+		"manual on >=2 dates":             func(l *defectLedger) { l.Classes[0].Layer = "manual"; l.Classes[0].WhyManual = "hard" },
 		"open finding in complete review": func(l *defectLedger) { l.Classes[0].Occurrences[1].Status = "open" },
-		"unescalated post-check escape": func(l *defectLedger) { l.Classes[0].Since = "2026-12-28" },
-		"unfiled finding":               func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
-		"wrong finding number":          func(l *defectLedger) { l.Classes[0].Occurrences[0].Finding = "99" },
-		"renamed enforcer":              func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#InsertRev"} },
-		"empty ledger":                  func(l *defectLedger) { l.Classes = nil },
+		"unescalated post-check escape":   func(l *defectLedger) { l.Classes[0].Since = "2026-12-28" },
+		"unfiled finding":                 func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
+		"wrong finding number":            func(l *defectLedger) { l.Classes[0].Occurrences[0].Finding = "99" },
+		"renamed enforcer":                func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#InsertRev"} },
+		"empty ledger":                    func(l *defectLedger) { l.Classes = nil },
 	} {
 		l := good()
 		breakIt(l)

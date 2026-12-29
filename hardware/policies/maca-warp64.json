@@ -1,0 +1,7 @@
+{
+  "language": "auto",
+  "target_backend": "maca",
+  "target_warp_size": 64,
+  "max_threads_per_block": 1024,
+  "harness_boundary": true
+}

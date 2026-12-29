@@ -348,7 +348,7 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 	if len(memOutcomeKeys) > 0 {
 		memDir := strings.TrimSpace(o.spec.Optimize.MemoryRoot)
 		if memDir == "" && s != nil && s.Root != "" {
-			memDir = filepath.Join(s.Root, "memory")
+			memDir = store.MemoryDir(s.Root)
 		}
 		if memDir != "" && !store.IsDisabledPath(memDir) {
 			if _, serr := os.Stat(memDir); serr == nil {
@@ -936,6 +936,9 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 	if strings.TrimSpace(s.Root) != "" && !store.IsDisabledPath(s.Root) {
 		if aerr := datarsi.ArchiveCampaignToDataset(settleCtx, o.DB, o.ID, o.Dir, store.DatasetDir(s.Root), arch); aerr != nil {
 			failed("rsi:dataset_archive_failed", aerr)
+		}
+		if cerr := s.settleCampaignContractOnClose(settleCtx, o); cerr != nil {
+			failed("rsi:contract_settle_failed", cerr)
 		}
 	}
 	return ok

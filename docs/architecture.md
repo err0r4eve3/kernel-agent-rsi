@@ -45,16 +45,15 @@ flowchart LR
 - worker 按开始时锁定的设置重建评测器，走纯确定性 `judgeCandidate`（历史冻结的 `internal/orchestrate`、`internal/relay` 与内置慢模型 `optimize` 循环已彻底移除）。
 - `internal/tools` 只定义参数和 `CampaignOps` 接口，实现由 `internal/search` 提供，依赖方向保持 L0→L4。
 
-统一运行时根目录默认是 `.karsi`，用 `KARSI_ROOT` 或 `--root` 改：
+统一运行时根目录默认是 `.karsi`（100% 本地运行时状态，不进 Git），用 `KARSI_ROOT` 或 `--root` 改，由 `internal/store/paths.go` 单一注册表按五域划分：
 
-| 路径 | 内容 |
-|---|---|
-| `campaigns.db` | 设置、预算、提交、封存哈希、结论、经验与调度收据 |
-| `<战役>/sources/` | 每个提交的只读副本，文件名是内容哈希 |
-| `<战役>/state.json`、`eval/`、`queue/` | 搜索状态、评测产物、作业日志 |
-| `<战役>/workloads.json`、`report.json` | 真实输入统计、最终报告 |
-| `<战役>/sessions/` | 启动器的会话日志与 token 用量 |
-| `memory/`、`rsi/`、`queue/` | 共用经验库、演化 T0 校验规则与作业队列 |
+| 域 | 运行时路径（`.karsi/`） | Git 跟踪契约真源 | 内容 |
+|---|---|---|---|
+| 记录 | `campaigns.db`、`<战役>/`、`dataset/` | `docs/dataset-catalog.json` | SQLite 交易账本、提交封存快照、跨实验四层归集语料与三轨基准 |
+| 记忆与硬件 | `memory/`、`hardware/` | `kb/`（含 `evidence.jsonl`）、`hardware/profiles/` | L2→L1→L0 溯源记忆、本机私有硬件实测画像、静态知识卡与公开硬件画像 |
+| 微反例契约 | `contracts/<op>.json` | `examples/*/contracts/*.json` | 算子形式化前置条件与毫秒级 `T1-micro` 反例套件（`karsi-op-contract/v1`） |
+| 索引 | `index/memory/`、`dataset/CATALOG.json` | `docs/arch-contract.json`、`docs/defect-classes.json` | 集中管理可删可重建的 BM25 倒排缓存（`gc` 一键重建）与受控清单索引 |
+| Lint 与演化 | `rsi/{verifier_rules,enforcers,ratchet_*}.json`、`queue/` | `crates/karsi-core/src/lint/`、`hardware/policies/`、`scripts/` | 静态机械 Linter、硬件预检策略、动态演化 T0 规则、执行者表与作业队列 |
 
 GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks-<uid>`。显卡由整机共用，所以不同根目录的战役必须用同一组锁。多个容器共用一张卡时，把 `KARSI_GPU_LOCK_DIR` 指到它们都能看到的目录。
 
@@ -69,7 +68,7 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 ## 机械门禁
 
 - `./scripts/arch_lint.sh`（A1–A10）：校验下三角分层、单 HTTP 出口、单探针边界、统一 PGID 隔离、统一文件锁与原子写、零孤岛包与 CLI 构建完整性。
-- `./scripts/real_boundary_audit.sh`（C1–C19）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费与 `gofmt` 一致性。
+- `./scripts/real_boundary_audit.sh`（C1–C21）：校验示例引用、T0 内核自检、核心验证 API 生产调用方、活跃 SPEC 一致性、架构 lint、配置消费、`gofmt`、审查缺陷类台账（C20）与五域存储拓扑及 `.karsi/` 纯运行时隔离（C21）。
 - `spec_lint.py` `check_arch_contract`：在编写 `specs/*.md` 当场校验设计矩阵、活跃规格上限、架构契约引用与规范包归属。
 
 ## 参考文献与上游溯源

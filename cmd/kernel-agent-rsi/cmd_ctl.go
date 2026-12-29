@@ -19,8 +19,10 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func cmdReview(args []string) error {
@@ -285,6 +287,7 @@ type ctlGCReport struct {
 	Root           string             `json:"root,omitempty"`
 	DBPath         string             `json:"db_path"`
 	DryRun         bool               `json:"dry_run"`
+	IndexRebuilt   bool               `json:"index_rebuilt,omitempty"`
 	StoreGC        store.GCReport     `json:"store_gc"`
 	Campaigns      []gcCampaignReport `json:"campaigns,omitempty"`
 	TotalReclaimed int64              `json:"total_reclaimed_bytes"`
@@ -479,6 +482,20 @@ func cmdGC(args []string) error {
 	}
 	out.StoreGC = sgc
 	out.TotalReclaimed += sgc.ReclaimedBytes
+	if resolvedRoot != "" && !*dryRun {
+		memDir := store.MemoryDir(resolvedRoot)
+		if _, serr := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); serr == nil {
+			if vc, verr := verify.NewClient(""); verr == nil {
+				if mst, merr := memory.Open(memDir, vc); merr == nil {
+					if mst.Reindex() == nil {
+						out.IndexRebuilt = true
+					}
+					_ = mst.Close()
+				}
+				_ = vc.Close()
+			}
+		}
+	}
 	return printJSON(out)
 }
 

@@ -1,0 +1,53 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.c600.host.numa-and-nvme-storage-cliff",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "symptom-card",
+  "status": "measured_single",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": [
+      "maca",
+      "xcore1500",
+      "c600"
+    ],
+    "wave_mode": "wave64",
+    "dsl": [
+      "maca",
+      "cuda",
+      "triton"
+    ],
+    "operators": [
+      "gemm",
+      "attention",
+      "moe"
+    ],
+    "dtypes": [
+      "bf16",
+      "fp16",
+      "fp8",
+      "int8"
+    ],
+    "regimes": [
+      "prefill",
+      "decode"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Dual-socket Hygon C86-4G 7490 + MetaX C600 containers where parallel mxcc compile pools thrash CFS CPU quotas, cross-socket H2D/host-staging bandwidth drops, or SQLite WAL / compile cache I/O stalls on /shared or NFS home mounts",
+    "when_broad": "Container host CPU/NUMA thread sizing and runtime storage placement for C600 / xcore1500 autonomous kernel optimization campaigns",
+    "boundary": "Do not size compile/worker pools to all 255 visible SMT threads when container CFS enforces a smaller CPU quota (e.g. 30 cores), and do not extrapolate root NVMe overlay IOPS to shared LVM or NFSv3 mounts without checking mountpoint backing."
+  },
+  "index_summary": "On Hygon 7490 + C600 containers, cap build/search thread pools to the CFS quota (e.g. 30 threads rather than 255 visible SMT threads), bind host memory to the target GPU's NUMA socket (113.9 ns local vs 338.2 ns cross-socket), and place .karsi/ SQLite WAL, indexes, and compile caches on local NVMe / (120K IOPS, 266 us) rather than NFSv3 home (903 IOPS, 17.7 ms).",
+  "payload": {
+    "failure_category": "container_cfs_numa_and_nfs_wal_latency_cliff",
+    "symptom_or_when_to_use": "Multi-process mxcc builds or SQLite WAL ledger commits stall for tens of milliseconds in C600 containers, or host-staged tensor preparation underperforms across sockets.",
+    "mechanism": "1) Container /proc/cpuinfo exposes 255 SMT threads (2x Hygon 7490), while cgroup CFS enforces a 30-core quota (1131.6 GFLOP/s sustained AVX2 FP64) and 250 GiB RAM ceiling; oversubscribing 255 threads causes severe CFS throttling. 2) Across 8 NUMA nodes (0-3 socket 0, 4-7 socket 1; GPU0 on node 0, GPU1 on node 2), pointer-chase latency is 113.9 ns local vs 209.4 ns same-socket remote vs 338.2 ns cross-socket (101.3 GB/s STREAM read with first-touch + MADV_HUGEPAGE). 3) Local NVMe overlay / sustains 7083 MiB/s read, 4672 MiB/s write, and 120K 4K IOPS (266 us; SQLite 14.2K inserts/s, 57.1K FTS5 queries/s), whereas /shared LVM drops to 32.8K IOPS (976 us) and NFSv3 home collapses to 903 IOPS (17.7 ms).",
+    "procedure_or_alternative": "Read cgroup CPU quota before sizing parallel compilation workers, pin host workers to the NUMA socket attached to the selected GPU device, and point KARSI_ROOT (.karsi/) and compiler cache directories to local NVMe storage rather than NFS-mounted home directories.",
+    "memory_and_do_no_harm_contract": "Do not hardcode host NUMA node IDs or filesystem paths inside submitted GPU kernel source files; keep NUMA and KARSI_ROOT placement strictly in the launcher environment."
+  },
+  "provenance": {
+    "source_ref": "hardware/profiles/c600-xcore1500.json"
+  }
+}

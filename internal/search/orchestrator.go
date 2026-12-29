@@ -43,6 +43,7 @@ type optimizeRun struct {
 	activeSubID  string
 	gpuJobSeq    int64
 	evolvedRules []harness.VerifierRule
+	opContract   *harness.OperatorContract
 
 	headroomUs         map[int]float64
 	headroomLines      []string
@@ -189,6 +190,9 @@ func (r *optimizeRun) resultCacheFile() string {
 func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig {
 	sc := r.cfg.BuildScreenConfig(nil, path)
 	sc.EvolvedRules = r.evolvedRules
+	if r.opContract != nil {
+		sc.OperatorContract = r.opContract
+	}
 	sc.EpisodeID = r.episodePrefix + id
 	sc.SubmissionID = id
 	sc.Family = family

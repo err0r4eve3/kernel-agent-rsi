@@ -80,6 +80,7 @@ func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
 		s.compileImpact,
 		s.loadBaseline,
 		s.shortCircuitIdentical,
+		s.screenMicroT1,
 		s.screenT1,
 		s.gateT1,
 		s.reuseBinary,

@@ -201,30 +201,7 @@ func cmdRSI(args []string) error {
 }
 
 func cmdRSIEnforcers(o *rsiOptions, stateDirExplicit bool) error {
-	path := ""
-	switch {
-	case strings.TrimSpace(o.enforcerPath) != "":
-		path = o.enforcerPath
-	case stateDirExplicit && strings.TrimSpace(o.stateDir) != "":
-		path = filepath.Join(filepath.Clean(o.stateDir), "enforcers.json")
-	default:
-		clean := filepath.Clean(o.root)
-		switch filepath.Base(clean) {
-		case "memory":
-			path = store.EnforcersPath(filepath.Dir(clean))
-		case "rsi":
-			path = filepath.Join(clean, "enforcers.json")
-		default:
-			cand := store.EnforcersPath(clean)
-			legacy := filepath.Join(clean, "enforcers.json")
-			if _, serr := os.Stat(cand); serr != nil {
-				if _, lerr := os.Stat(legacy); lerr == nil {
-					cand = legacy
-				}
-			}
-			path = cand
-		}
-	}
+	path := store.ResolveEnforcersPath(o.root, o.stateDir, o.enforcerPath, stateDirExplicit)
 	reg, err := rsi.OpenEnforcerRegistry(path)
 	if err != nil {
 		return err
@@ -752,10 +729,7 @@ func cmdRSIEvolveRules(ctx context.Context, o *rsiOptions) error {
 		return err
 	}
 	defer db.Close()
-	enfPath := o.enforcerPath
-	if strings.TrimSpace(enfPath) == "" && strings.TrimSpace(o.stateDir) != "" {
-		enfPath = filepath.Join(o.stateDir, "enforcers.json")
-	}
+	enfPath := store.ResolveEnforcersPath(o.root, o.stateDir, o.enforcerPath, strings.TrimSpace(o.stateDir) != "")
 	rec, err := harness.EvolveVerifierRules(ctx, db, harness.RuleEvolutionConfig{
 		RunID:                o.runID,
 		CampaignID:           o.campaignID,
@@ -889,10 +863,7 @@ func cmdRSIRetro(ctx context.Context, o *rsiOptions) error {
 		return err
 	}
 	defer vc.Close()
-	enfPath := o.enforcerPath
-	if strings.TrimSpace(enfPath) == "" && strings.TrimSpace(o.stateDir) != "" {
-		enfPath = filepath.Join(o.stateDir, "enforcers.json")
-	}
+	enfPath := store.ResolveEnforcersPath(o.root, o.stateDir, o.enforcerPath, strings.TrimSpace(o.stateDir) != "")
 	pkt, md, err := datarsi.RunRetroPipeline(ctx, datarsi.RetroPipelineConfig{
 		DBPaths:          inputs,
 		CampaignID:       o.campaignID,

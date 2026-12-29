@@ -182,6 +182,9 @@ func (c OptimizeConfig) BuildScreenConfig(ctx context.Context, candPath string) 
 		lam := 0.5
 		sc.EarlyStopLambda = &lam
 	}
+	if rc := c.resolveOperatorContract(); rc != nil {
+		sc.OperatorContract = rc
+	}
 	return sc
 }
 

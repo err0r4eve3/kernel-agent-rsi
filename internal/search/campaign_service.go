@@ -397,17 +397,13 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 			verifierRulesSHA = hashContent(string(rb))
 			cleanDir := filepath.Clean(rulesDir)
 			sharedRSI1 := filepath.Clean(store.RSIDir(s.Root))
-			sharedRSI2 := filepath.Clean(filepath.Join(s.Root, "rsi-state"))
 			if abs1, aerr := filepath.Abs(sharedRSI1); aerr == nil {
 				sharedRSI1 = filepath.Clean(abs1)
-			}
-			if abs2, aerr := filepath.Abs(sharedRSI2); aerr == nil {
-				sharedRSI2 = filepath.Clean(abs2)
 			}
 			if absR, aerr := filepath.Abs(cleanDir); aerr == nil {
 				cleanDir = filepath.Clean(absR)
 			}
-			isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1 || cleanDir == sharedRSI2
+			isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1
 			if isSharedRSIRules {
 				localRules := filepath.Join(campDir, filepath.Base(rulesFile))
 				if absCampDir, aerr1 := filepath.Abs(campDir); aerr1 == nil {

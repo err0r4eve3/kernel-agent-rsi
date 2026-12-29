@@ -1,6 +1,7 @@
 package funnel
 
 import (
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -9,6 +10,7 @@ type PromotionStats struct {
 	CacheHits           int  `json:"cache_hits"`
 	CacheMisses         int  `json:"cache_misses"`
 	T0Rejected          int  `json:"t0_rejected"`
+	T1MicroRejected     int  `json:"t1_micro_rejected,omitempty"`
 	T1Incorrect         int  `json:"t1_incorrect"`
 	T1EarlyStopped      int  `json:"t1_early_stopped"`
 	T1MultiBatches      int  `json:"t1_multi_batches,omitempty"`
@@ -50,6 +52,7 @@ type ScreenReport struct {
 	ISAGate             *ISAGateReport                 `json:"isa_gate,omitempty"`
 	NumericalDiag       *verify.NumericalDiagReport    `json:"numerical_diag,omitempty"`
 	DiagnosticTrace     string                         `json:"diagnostic_trace,omitempty"`
+	MicroFailure        *harness.MicroEvalReport       `json:"micro_failure,omitempty"`
 	ErrorStage          string                         `json:"error_stage,omitempty"`
 	UQResetTriggered    bool                           `json:"uq_reset_triggered,omitempty"`
 	PromotionStats      PromotionStats                 `json:"promotion_stats"`

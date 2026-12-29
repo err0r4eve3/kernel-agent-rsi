@@ -26,7 +26,8 @@ var notInReuseKey = map[string]string{
 	// T0 and T1 use the field, and each candidate runs them before the lookup.
 	"OracleVersion": "label", "OracleConfig": "T1 checks correctness before the lookup",
 	"Policy": "T0 runs before the lookup", "SkipT0": "T0 runs before the lookup", "EvolvedRules": "T0 runs before the lookup",
-	"CompileOnly": "the screen ends before T2", "T1Only": "the screen ends before T2",
+	"OperatorContract": "T1-micro runs before the lookup",
+	"CompileOnly":      "the screen ends before T2", "T1Only": "the screen ends before T2",
 	// The T1 gain can change the number of T2 pairs. The reused result had enough pairs for its own verdict.
 	"ScreenSamples": "T1 only", "EarlyStopLambda": "T1 only", "EarlyStopKMin": "T1 only", "EarlyStopDelta": "T1 only",
 	"AuditAllRejected": "T1 only", "T1PruneMaxRegressionPct": "T1 only", "T1PruneAuditRate": "T1 only",

@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -14,11 +15,101 @@ const (
 	RuntimeRootEnv = "KARSI_ROOT"
 	// CampaignsDBFile is the canonical SQLite ledger file name.
 	CampaignsDBFile = "campaigns.db"
+	// EnforcersFile is the canonical rule->enforcer registry JSON file name.
+	EnforcersFile = "enforcers.json"
+	// VerifierRulesFile is the canonical evolved T0 verifier rules JSON file name.
+	VerifierRulesFile = "verifier_rules.json"
 	// RatchetPoolFile is the canonical active ratchet pool file name.
 	RatchetPoolFile = "ratchet_pool.json"
 	// RatchetEvictedFile is the canonical evicted ratchet card list file name.
 	RatchetEvictedFile = "ratchet_evicted.json"
+	// UsageStatsFile is the canonical L1/L2 memory lookup and outcome statistics file name.
+	UsageStatsFile = "usage_stats.json"
+	// DreamWatermarksFile is the canonical Dream consolidation high-water mark file name.
+	DreamWatermarksFile = "dream_watermarks.json"
+	// ConsolidateLockFile is the canonical cross-process Dream consolidation flock file name.
+	ConsolidateLockFile = "consolidate.lock"
+	// KBEvidenceFile is the canonical KB empirical evidence ledger file name inside kb/.
+	KBEvidenceFile = "evidence.jsonl"
 )
+
+var unsafeTaskSlugRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// StorageTopology describes the five canonical domains separating Git-tracked static
+// contract assets from runtime state under KARSI_ROOT (.karsi/).
+type StorageTopology struct {
+	RuntimeRoot string             `json:"runtime_root"`
+	Records     RecordsTopology    `json:"records"`
+	Memory      MemoryTopology     `json:"memory"`
+	Contracts   ContractsTopology  `json:"contracts"`
+	Indexes     IndexesTopology    `json:"indexes"`
+	LintAndRSI  LintAndRSITopology `json:"lint_and_rsi"`
+}
+
+type RecordsTopology struct {
+	CampaignsDB string `json:"campaigns_db"`
+	DatasetDir  string `json:"dataset_dir"`
+}
+
+type MemoryTopology struct {
+	MemoryDir          string `json:"memory_dir"`
+	RuntimeHardwareDir string `json:"runtime_hardware_dir"`
+	KBEvidencePath     string `json:"kb_evidence_path"`
+}
+
+type ContractsTopology struct {
+	ContractsDir string `json:"contracts_dir"`
+}
+
+type IndexesTopology struct {
+	IndexDir            string `json:"index_dir"`
+	MemoryIndexCacheDir string `json:"memory_index_cache_dir"`
+}
+
+type LintAndRSITopology struct {
+	RSIDir             string `json:"rsi_dir"`
+	EnforcersPath      string `json:"enforcers_path"`
+	VerifierRulesPath  string `json:"verifier_rules_path"`
+	RatchetPoolPath    string `json:"ratchet_pool_path"`
+	RatchetEvictedPath string `json:"ratchet_evicted_path"`
+	HardwarePolicies   string `json:"hardware_policies_dir"`
+}
+
+// DescribeTopology returns the canonical five-domain storage layout for root.
+func DescribeTopology(root, kbDir, hwDir string) StorageTopology {
+	r := ResolveRoot(root)
+	rsiDir := RSIDir(r)
+	if strings.TrimSpace(kbDir) == "" {
+		kbDir = "kb"
+	}
+	return StorageTopology{
+		RuntimeRoot: r,
+		Records: RecordsTopology{
+			CampaignsDB: CampaignsDBPath(r),
+			DatasetDir:  DatasetDir(r),
+		},
+		Memory: MemoryTopology{
+			MemoryDir:          MemoryDir(r),
+			RuntimeHardwareDir: RuntimeHardwareDir(r),
+			KBEvidencePath:     KBEvidencePath(kbDir),
+		},
+		Contracts: ContractsTopology{
+			ContractsDir: ContractsDir(r),
+		},
+		Indexes: IndexesTopology{
+			IndexDir:            IndexDir(r),
+			MemoryIndexCacheDir: MemoryIndexCacheDir(r),
+		},
+		LintAndRSI: LintAndRSITopology{
+			RSIDir:             rsiDir,
+			EnforcersPath:      EnforcersPath(r),
+			VerifierRulesPath:  VerifierRulesPath(r),
+			RatchetPoolPath:    RatchetPoolPath(rsiDir),
+			RatchetEvictedPath: RatchetEvictedPath(rsiDir),
+			HardwarePolicies:   PublicHardwarePoliciesDir(hwDir),
+		},
+	}
+}
 
 // DefaultRoot resolves the workspace runtime root from KARSI_ROOT (or KARSI_CAMPAIGN_ROOT)
 // and defaults to ".karsi".
@@ -45,19 +136,79 @@ func CampaignsDBPath(root string) string {
 	return filepath.Join(ResolveRoot(root), CampaignsDBFile)
 }
 
-// RatchetPoolPath returns the canonical ratchet_pool.json path under rsiDir.
-func RatchetPoolPath(rsiDir string) string {
-	return filepath.Join(rsiDir, RatchetPoolFile)
+// DatasetDir returns the canonical unified dataset & benchmark directory under root.
+func DatasetDir(root string) string {
+	return filepath.Join(ResolveRoot(root), "dataset")
 }
 
-// RatchetEvictedPath returns the canonical ratchet_evicted.json path under rsiDir.
-func RatchetEvictedPath(rsiDir string) string {
-	return filepath.Join(rsiDir, RatchetEvictedFile)
-}
-
-// MemoryDir returns the canonical L2/L1 memory directory under root.
+// MemoryDir returns the canonical L2/L1/L0 memory directory under root.
 func MemoryDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "memory")
+}
+
+// RuntimeHardwareDir returns the canonical machine-local empirical hardware profiles directory under root.
+func RuntimeHardwareDir(root string) string {
+	return filepath.Join(ResolveRoot(root), "hardware")
+}
+
+// ResolveRuntimeHardwareDir maps <root>/memory -> <root>/hardware while keeping standalone
+// non-"memory" store directories (such as isolated unit test temp dirs) self-contained.
+func ResolveRuntimeHardwareDir(memRoot string) string {
+	clean := filepath.Clean(strings.TrimSpace(memRoot))
+	if filepath.Base(clean) == "memory" {
+		return filepath.Join(filepath.Dir(clean), "hardware")
+	}
+	return filepath.Join(clean, "hardware")
+}
+
+// ContractsDir returns the canonical operator formal precondition & micro-counterexample directory under root.
+func ContractsDir(root string) string {
+	return filepath.Join(ResolveRoot(root), "contracts")
+}
+
+// ContractPath returns the canonical JSON contract path for operator task under <root>/contracts.
+func ContractPath(root, task string) string {
+	slug := unsafeTaskSlugRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(task)), "_")
+	slug = strings.Trim(slug, "._-")
+	if slug == "" {
+		slug = "default_op"
+	}
+	return filepath.Join(ContractsDir(root), slug+".json")
+}
+
+// IndexDir returns the canonical centralized rebuildable search index cache root under <root>/index.
+func IndexDir(root string) string {
+	return filepath.Join(ResolveRoot(root), "index")
+}
+
+// MemoryIndexCacheDir returns the canonical rebuildable BM25 index directory for L2/L1 memory under <root>/index/memory.
+func MemoryIndexCacheDir(root string) string {
+	return filepath.Join(IndexDir(root), "memory")
+}
+
+// ResolveMemoryIndexCacheDir maps <root>/memory -> <root>/index/memory while keeping standalone
+// non-"memory" store directories self-contained under <memRoot>/cache.
+func ResolveMemoryIndexCacheDir(memRoot string) string {
+	clean := filepath.Clean(strings.TrimSpace(memRoot))
+	if filepath.Base(clean) == "memory" {
+		return filepath.Join(filepath.Dir(clean), "index", "memory")
+	}
+	return filepath.Join(clean, "cache")
+}
+
+// MemoryUsageStatsPath returns the canonical usage_stats.json path for a memory store root.
+func MemoryUsageStatsPath(memRoot string) string {
+	return filepath.Join(filepath.Clean(strings.TrimSpace(memRoot)), "cache", UsageStatsFile)
+}
+
+// DreamWatermarksPath returns the canonical dream_watermarks.json path for a memory store root.
+func DreamWatermarksPath(memRoot string) string {
+	return filepath.Join(filepath.Clean(strings.TrimSpace(memRoot)), "cache", DreamWatermarksFile)
+}
+
+// DreamConsolidateLockPath returns the canonical consolidate.lock path for a memory store root.
+func DreamConsolidateLockPath(memRoot string) string {
+	return filepath.Join(filepath.Clean(strings.TrimSpace(memRoot)), "cache", ConsolidateLockFile)
 }
 
 // QueueDir returns the canonical background worker queue directory under root.
@@ -72,12 +223,71 @@ func RSIDir(root string) string {
 
 // EnforcersPath returns the canonical enforcer registry JSON path under <root>/rsi.
 func EnforcersPath(root string) string {
-	return filepath.Join(RSIDir(root), "enforcers.json")
+	return filepath.Join(RSIDir(root), EnforcersFile)
 }
 
-// DatasetDir returns the canonical unified dataset & benchmark directory under root.
-func DatasetDir(root string) string {
-	return filepath.Join(ResolveRoot(root), "dataset")
+// EnforcersPathInDir returns <stateDir>/enforcers.json for an explicit RSI state directory.
+func EnforcersPathInDir(stateDir string) string {
+	return filepath.Join(filepath.Clean(stateDir), EnforcersFile)
+}
+
+// ResolveEnforcersPath resolves the canonical enforcers.json path without multi-level root guessing.
+func ResolveEnforcersPath(root, stateDir, explicitPath string, stateDirExplicit bool) string {
+	if p := strings.TrimSpace(explicitPath); p != "" {
+		return p
+	}
+	if stateDirExplicit && strings.TrimSpace(stateDir) != "" {
+		return EnforcersPathInDir(stateDir)
+	}
+	clean := filepath.Clean(ResolveRoot(root))
+	switch filepath.Base(clean) {
+	case "memory":
+		return EnforcersPath(filepath.Dir(clean))
+	case "rsi":
+		return EnforcersPathInDir(clean)
+	default:
+		return EnforcersPath(clean)
+	}
+}
+
+// VerifierRulesPath returns the canonical evolved T0 verifier_rules.json path under <root>/rsi.
+func VerifierRulesPath(root string) string {
+	return filepath.Join(RSIDir(root), VerifierRulesFile)
+}
+
+// VerifierRulesPathInDir returns <stateDir>/verifier_rules.json for an explicit RSI state directory.
+func VerifierRulesPathInDir(stateDir string) string {
+	return filepath.Join(filepath.Clean(stateDir), VerifierRulesFile)
+}
+
+// RatchetPoolPath returns the canonical ratchet_pool.json path under rsiDir.
+func RatchetPoolPath(rsiDir string) string {
+	return filepath.Join(rsiDir, RatchetPoolFile)
+}
+
+// RatchetEvictedPath returns the canonical ratchet_evicted.json path under rsiDir.
+func RatchetEvictedPath(rsiDir string) string {
+	return filepath.Join(rsiDir, RatchetEvictedFile)
+}
+
+// KBEvidencePath returns the canonical empirical evidence JSONL path inside kbDir.
+func KBEvidencePath(kbDir string) string {
+	if strings.TrimSpace(kbDir) == "" {
+		kbDir = "kb"
+	}
+	return filepath.Join(kbDir, KBEvidenceFile)
+}
+
+// PublicHardwarePoliciesDir derives the canonical hardware/policies directory from a public hardware/profiles dir.
+func PublicHardwarePoliciesDir(hwProfilesDir string) string {
+	clean := filepath.Clean(strings.TrimSpace(hwProfilesDir))
+	if clean == "" || clean == "." {
+		return filepath.Join("hardware", "policies")
+	}
+	if filepath.Base(clean) == "profiles" {
+		return filepath.Join(filepath.Dir(clean), "policies")
+	}
+	return filepath.Join(clean, "policies")
 }
 
 // IsDisabledPath reports whether a configured directory is one of the words that switch it off.

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -339,34 +341,18 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 }
 
 func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
-	repoMem := filepath.Join("..", "..", ".karsi", "memory")
-	if _, err := os.Stat(filepath.Join(repoMem, "episodes", "episodes.jsonl")); err != nil {
-		t.Fatalf("expected tracked .karsi/memory/episodes/episodes.jsonl in repo: %v", err)
+	// .karsi/ is strictly a pure runtime root (zero tracked repository files); static hardware & KB facts live in hardware/ and kb/.
+	kbStore, err := kb.Load(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatalf("load repo kb: %v", err)
 	}
-	// Copy tracked store files into TempDir so parallel tests never write cache/locks into the repo tree.
-	tmpMem := filepath.Join(t.TempDir(), "memory")
-	for _, sub := range []string{"episodes", "notes", "hardware", "evidence"} {
-		srcDir := filepath.Join(repoMem, sub)
-		entries, err := os.ReadDir(srcDir)
-		if err != nil {
-			t.Fatalf("readdir %s: %v", srcDir, err)
-		}
-		if err := os.MkdirAll(filepath.Join(tmpMem, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range entries {
-			if e.IsDir() || strings.HasSuffix(e.Name(), ".lock") {
-				continue
-			}
-			b, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(tmpMem, sub, e.Name()), b, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
+	kbHits := kbStore.SearchWithOptions("MCPTI ExtensionFileLoader NUMA NVMe latency curve", kb.SearchOptions{Limit: 5})
+	if len(kbHits) == 0 {
+		t.Fatalf("expected migrated C600/Hygon hardware & calibration cards in kb/, got 0 hits")
 	}
+
+	runtimeRoot := filepath.Join(t.TempDir(), ".karsi")
+	tmpMem := store.MemoryDir(runtimeRoot)
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -378,46 +364,40 @@ func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
+	// Verify runtime topology routing: <root>/memory routes BM25 index cache to <root>/index/memory and local hardware to <root>/hardware.
+	if _, err := os.Stat(store.MemoryIndexCacheDir(runtimeRoot)); err != nil {
+		t.Fatalf("expected centralized index dir %s: %v", store.MemoryIndexCacheDir(runtimeRoot), err)
+	}
+	if _, err := os.Stat(store.RuntimeHardwareDir(runtimeRoot)); err != nil {
+		t.Fatalf("expected runtime hardware dir %s: %v", store.RuntimeHardwareDir(runtimeRoot), err)
+	}
+
+	ep, err := st.AppendEpisode(EpisodeInput{
+		ID:      "ep-topology-seed-1",
+		Kind:    "experiment",
+		Verdict: "GAIN",
+		Summary: "Verified NVMe WAL placement and MCPTI domain_c counter diagnosis",
+	})
+	if err != nil {
+		t.Fatalf("AppendEpisode: %v", err)
+	}
+	noteBody := "---\nid: note-topology-seed\nverified: 2026-12-29\nsources:\n  - " + ep.ID + "\n---\n# Runtime Memory Seed\n\n- Keep SQLite WAL and hot indexes on local NVMe storage.\n"
+	if err := os.WriteFile(filepath.Join(tmpMem, "notes", "note-topology-seed.md"), []byte(noteBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncNotes(); err != nil {
+		t.Fatalf("SyncNotes: %v", err)
+	}
 	vrep, err := st.VerifyEpisodes()
-	if err != nil || !vrep.Passed || vrep.Total < 5 {
+	if err != nil || !vrep.Passed || vrep.Total != 1 {
 		t.Fatalf("VerifyEpisodes failed: rep=%+v err=%v", vrep, err)
 	}
-	knownIDs, err := st.KnownEpisodeIDs()
-	if err != nil || len(knownIDs) < 5 {
-		t.Fatalf("KnownEpisodeIDs expected >=5, got %v err=%v", knownIDs, err)
-	}
-	names, notes, err := st.ListNotes()
-	if err != nil || len(names) < 4 {
-		t.Fatalf("ListNotes expected >=4 clean notes, got %d err=%v", len(names), err)
-	}
-	if q := st.quarantined; len(q) != 0 {
-		t.Fatalf("expected 0 quarantined notes, got %+v", q)
-	}
-	for _, name := range names {
-		rep, err := vc.LintMemory(notes[name], verify.MemoryLintConfig{
-			StrictSources:   true,
-			KnownEpisodeIDs: knownIDs,
-		})
-		if err != nil || !rep.Passed || rep.ErrorCount != 0 || rep.WarningCount != 0 {
-			t.Fatalf("tracked note %q failed strict memory lint: rep=%+v err=%v", name, rep, err)
-		}
-	}
-	l0Raw, err := os.ReadFile(filepath.Join(repoMem, "index.md"))
-	if err != nil {
-		t.Fatalf("read tracked .karsi/memory/index.md: %v", err)
-	}
-	l0Rep, err := vc.LintMemory(string(l0Raw), verify.MemoryLintConfig{
-		IsL0Index:         true,
-		L0MaxLines:        DefaultL0Lines,
-		L0MaxBytes:        DefaultL0Bytes,
-		ExistingNoteFiles: names,
-	})
-	if err != nil || !l0Rep.Passed || l0Rep.ErrorCount != 0 {
-		t.Fatalf("tracked L0 index.md failed lint: rep=%+v err=%v", l0Rep, err)
-	}
-	hits, err := st.Recall("MCPTI ExtensionFileLoader NUMA NVMe latency curve", 5)
+	hits, err := st.Recall("NVMe WAL SQLite indexes", 5)
 	if err != nil || len(hits) == 0 {
-		t.Fatalf("Recall on tracked memory store returned 0 hits: hits=%+v err=%v", hits, err)
+		t.Fatalf("Recall on runtime memory store returned 0 hits: hits=%+v err=%v", hits, err)
+	}
+	if _, err := os.Stat(filepath.Join(store.MemoryIndexCacheDir(runtimeRoot), "bm25-index.json")); err != nil {
+		t.Fatalf("expected bm25-index.json under centralized .karsi/index/memory: %v", err)
 	}
 }
 

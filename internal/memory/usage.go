@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // UsageStat tracks lookup frequency and settled outcome feedback for one L1 note or L2 episode.
@@ -38,7 +39,7 @@ func utilityMultiplier(st UsageStat) float64 {
 }
 
 func (s *Store) usageStatsPath() string {
-	return filepath.Join(s.Root, "cache", "usage_stats.json")
+	return store.MemoryUsageStatsPath(s.Root)
 }
 
 // NormalizeUsageKey canonicalizes note and episode references to "note:<slug>" or "ep:<id>".
@@ -123,7 +124,7 @@ func RecordOutcomeAtRoot(root string, keys []string, helpful bool) error {
 	if strings.TrimSpace(root) == "" || len(keys) == 0 {
 		return nil
 	}
-	return updateUsageStatsFile(filepath.Join(root, "cache", "usage_stats.json"), keys, func(st *UsageStat, now string) {
+	return updateUsageStatsFile(store.MemoryUsageStatsPath(root), keys, func(st *UsageStat, now string) {
 		if helpful {
 			st.HelpfulCount++
 		} else {

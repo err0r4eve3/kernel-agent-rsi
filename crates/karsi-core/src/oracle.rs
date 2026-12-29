@@ -15,10 +15,12 @@ pub struct ByteFloorResult {
     pub suspicious: bool,
 }
 
-pub fn byte_floor_check(
+pub fn directional_byte_floor_check(
     measured_us: f64,
-    required_bytes: u64,
-    copy_bandwidth_gbps: f64,
+    read_bytes: u64,
+    write_bytes: u64,
+    read_bandwidth_gbps: f64,
+    write_bandwidth_gbps: f64,
     launch_floor_us: f64,
     tolerance: f64,
 ) -> Result<ByteFloorResult, String> {
@@ -27,9 +29,24 @@ pub fn byte_floor_check(
             "measured_us must be finite and positive, got {measured_us}"
         ));
     }
-    if !copy_bandwidth_gbps.is_finite() || copy_bandwidth_gbps <= 0.0 {
+    if (read_bytes > 0 || write_bytes == 0)
+        && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0)
+    {
+        if write_bytes == 0
+            && read_bytes == 0
+            && write_bandwidth_gbps.is_finite()
+            && write_bandwidth_gbps > 0.0
+        {
+            // zero-byte check with valid write bandwidth
+        } else {
+            return Err(format!(
+                "read_bandwidth_gbps must be finite and positive, got {read_bandwidth_gbps}"
+            ));
+        }
+    }
+    if write_bytes > 0 && (!write_bandwidth_gbps.is_finite() || write_bandwidth_gbps <= 0.0) {
         return Err(format!(
-            "copy_bandwidth_gbps must be finite and positive, got {copy_bandwidth_gbps}"
+            "write_bandwidth_gbps must be finite and positive, got {write_bandwidth_gbps}"
         ));
     }
     if !launch_floor_us.is_finite() || launch_floor_us < 0.0 {
@@ -40,7 +57,18 @@ pub fn byte_floor_check(
     if !(0.0..1.0).contains(&tolerance) {
         return Err(format!("tolerance must be in [0, 1), got {tolerance}"));
     }
-    let transfer_us = (required_bytes as f64) / (copy_bandwidth_gbps * 1e3);
+    let transfer_us = if read_bytes == 0 && write_bytes == 0 {
+        0.0
+    } else if write_bytes == 0 {
+        (read_bytes as f64) / (read_bandwidth_gbps * 1e3)
+    } else if read_bytes == 0 {
+        (write_bytes as f64) / (write_bandwidth_gbps * 1e3)
+    } else if read_bandwidth_gbps == write_bandwidth_gbps {
+        ((read_bytes as f64) + (write_bytes as f64)) / (read_bandwidth_gbps * 1e3)
+    } else {
+        (read_bytes as f64) / (read_bandwidth_gbps * 1e3)
+            + (write_bytes as f64) / (write_bandwidth_gbps * 1e3)
+    };
     let floor_us = launch_floor_us.max(launch_floor_us + transfer_us);
     let threshold_us = floor_us * (1.0 - tolerance);
     let suspicious = measured_us < threshold_us;
@@ -64,6 +92,29 @@ pub fn byte_floor_check(
     })
 }
 
+pub fn byte_floor_check(
+    measured_us: f64,
+    required_bytes: u64,
+    copy_bandwidth_gbps: f64,
+    launch_floor_us: f64,
+    tolerance: f64,
+) -> Result<ByteFloorResult, String> {
+    if !copy_bandwidth_gbps.is_finite() || copy_bandwidth_gbps <= 0.0 {
+        return Err(format!(
+            "copy_bandwidth_gbps must be finite and positive, got {copy_bandwidth_gbps}"
+        ));
+    }
+    directional_byte_floor_check(
+        measured_us,
+        required_bytes,
+        0,
+        copy_bandwidth_gbps,
+        copy_bandwidth_gbps,
+        launch_floor_us,
+        tolerance,
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RooflineResult {
     pub measured_us: f64,
@@ -76,33 +127,53 @@ pub struct RooflineResult {
     pub suspicious: bool,
 }
 
-pub fn roofline_check(
+#[allow(clippy::too_many_arguments)]
+pub fn directional_roofline_check(
     measured_us: f64,
     flops: f64,
-    bytes: f64,
+    read_bytes: f64,
+    write_bytes: f64,
     peak_gflops: f64,
-    bandwidth_gbps: f64,
+    read_bandwidth_gbps: f64,
+    write_bandwidth_gbps: f64,
     launch_us: f64,
 ) -> Result<RooflineResult, String> {
     if !measured_us.is_finite() || measured_us <= 0.0 {
         return Err("measured_us must be finite and positive".into());
     }
-    if !flops.is_finite() || flops < 0.0 || !bytes.is_finite() || bytes <= 0.0 {
-        return Err("flops must be >= 0 and bytes must be > 0".into());
+    let bytes = read_bytes + write_bytes;
+    if !flops.is_finite()
+        || flops < 0.0
+        || !read_bytes.is_finite()
+        || read_bytes < 0.0
+        || !write_bytes.is_finite()
+        || write_bytes < 0.0
+        || !bytes.is_finite()
+        || bytes <= 0.0
+    {
+        return Err("flops must be >= 0 and total bytes must be > 0".into());
     }
     if !peak_gflops.is_finite()
         || peak_gflops <= 0.0
-        || !bandwidth_gbps.is_finite()
-        || bandwidth_gbps <= 0.0
+        || (read_bytes > 0.0 && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0))
+        || (write_bytes > 0.0 && (!write_bandwidth_gbps.is_finite() || write_bandwidth_gbps <= 0.0))
     {
-        return Err("peak_gflops and bandwidth_gbps must be positive".into());
+        return Err("peak_gflops and active directional bandwidth_gbps must be positive".into());
     }
     if !launch_us.is_finite() || launch_us < 0.0 {
         return Err("launch_us must be finite and >= 0".into());
     }
     let arithmetic_intensity = flops / bytes;
     let compute_us = flops / (peak_gflops * 1e3);
-    let memory_us = bytes / (bandwidth_gbps * 1e3);
+    let memory_us = if write_bytes == 0.0 {
+        read_bytes / (read_bandwidth_gbps * 1e3)
+    } else if read_bytes == 0.0 {
+        write_bytes / (write_bandwidth_gbps * 1e3)
+    } else if read_bandwidth_gbps == write_bandwidth_gbps {
+        bytes / (read_bandwidth_gbps * 1e3)
+    } else {
+        read_bytes / (read_bandwidth_gbps * 1e3) + write_bytes / (write_bandwidth_gbps * 1e3)
+    };
     let core_us = compute_us.max(memory_us);
     let ideal_us = launch_us + core_us;
     let roofline_pct = ideal_us / measured_us;
@@ -123,6 +194,36 @@ pub fn roofline_check(
         bound: bound.into(),
         suspicious: measured_us < ideal_us * 0.95,
     })
+}
+
+pub fn roofline_check(
+    measured_us: f64,
+    flops: f64,
+    bytes: f64,
+    peak_gflops: f64,
+    bandwidth_gbps: f64,
+    launch_us: f64,
+) -> Result<RooflineResult, String> {
+    if !flops.is_finite() || flops < 0.0 || !bytes.is_finite() || bytes <= 0.0 {
+        return Err("flops must be >= 0 and bytes must be > 0".into());
+    }
+    if !peak_gflops.is_finite()
+        || peak_gflops <= 0.0
+        || !bandwidth_gbps.is_finite()
+        || bandwidth_gbps <= 0.0
+    {
+        return Err("peak_gflops and bandwidth_gbps must be positive".into());
+    }
+    directional_roofline_check(
+        measured_us,
+        flops,
+        bytes,
+        0.0,
+        peak_gflops,
+        bandwidth_gbps,
+        bandwidth_gbps,
+        launch_us,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1446,23 +1547,29 @@ pub fn attention_roofline(
         b * eff_kv * dqk * kv_db
     };
 
-    let min_hbm_f = match op.as_str() {
+    let split_half_f = 0.5 * split_kv_overhead_f;
+    let (read_hbm_f, write_hbm_f) = match op.as_str() {
         // MLA shares one compressed KV latent vector per token across all query heads.
-        "flash_mla" => q_bytes + mla_kv_bytes + o_bytes + split_kv_overhead_f,
-        "flash_attn" => {
-            q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + o_bytes + split_kv_overhead_f
-        }
+        "flash_mla" => (
+            q_bytes + mla_kv_bytes + split_half_f,
+            o_bytes + split_half_f,
+        ),
+        "flash_attn" => (
+            q_bytes + (b * hkv * eff_kv * (dqk + dv) * kv_db) + split_half_f,
+            o_bytes + split_half_f,
+        ),
         // Sparse attention additionally reads 4-byte token indices per (batch, seq_q, eff_kv)
         // and optionally applies irregular paged/block KV gather amplification.
-        "sparse_attn" => {
+        "sparse_attn" => (
             q_bytes
                 + (b * hkv * eff_kv * (dqk + dv) * kv_db * gather_amp)
-                + o_bytes
                 + (4.0 * b * sq * eff_kv)
-                + split_kv_overhead_f
-        }
+                + split_half_f,
+            o_bytes + split_half_f,
+        ),
         _ => unreachable!(),
     };
+    let min_hbm_f = read_hbm_f + write_hbm_f;
     let min_hbm_bytes = min_hbm_f.round().max(1.0) as u64;
 
     let base_hbm_no_split = (min_hbm_f - split_kv_overhead_f).max(1.0);
@@ -1509,15 +1616,51 @@ pub fn attention_roofline(
             None
         };
 
-    let byte_floor = byte_floor_check(spec.measured_us, min_hbm_bytes, bw, launch_us, tol)?;
-    let roofline = roofline_check(
-        spec.measured_us,
-        flops,
-        min_hbm_bytes as f64,
-        peak,
-        bw,
-        launch_us,
-    )?;
+    let read_bw_opt = arch
+        .pure_read_bandwidth_gbps
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let write_bw_opt = arch
+        .pure_write_bandwidth_gbps
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let (byte_floor, roofline) = if read_bw_opt.is_some() || write_bw_opt.is_some() {
+        let r_bw = read_bw_opt.unwrap_or(bw);
+        let w_bw = write_bw_opt.unwrap_or(bw);
+        let r_u64 = read_hbm_f.round().max(0.0) as u64;
+        let w_u64 = min_hbm_bytes.saturating_sub(r_u64);
+        (
+            directional_byte_floor_check(
+                spec.measured_us,
+                r_u64,
+                w_u64,
+                r_bw,
+                w_bw,
+                launch_us,
+                tol,
+            )?,
+            directional_roofline_check(
+                spec.measured_us,
+                flops,
+                read_hbm_f,
+                write_hbm_f,
+                peak,
+                r_bw,
+                w_bw,
+                launch_us,
+            )?,
+        )
+    } else {
+        (
+            byte_floor_check(spec.measured_us, min_hbm_bytes, bw, launch_us, tol)?,
+            roofline_check(
+                spec.measured_us,
+                flops,
+                min_hbm_bytes as f64,
+                peak,
+                bw,
+                launch_us,
+            )?,
+        )
+    };
     let headroom_us = (spec.measured_us - roofline.ideal_us).max(0.0);
     let headroom_pct = 100.0 * headroom_us / spec.measured_us;
 

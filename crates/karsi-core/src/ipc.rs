@@ -33,8 +33,8 @@ use crate::uq::{
     fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter,
 };
 use crate::verdict::{
-    evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
-    Verdict, VerdictOptions,
+    evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown,
+    selftest_verdict_formal, PairedRow, Verdict, VerdictOptions,
 };
 use crate::IPC_SCHEMA;
 
@@ -97,9 +97,16 @@ pub fn run_full_selftest() -> Value {
     let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
     let uq_ok = locked && unlocked;
     let profiler_ok = selftest_profiler();
+    let verdict_formal_ok = selftest_verdict_formal();
     let ulp_bias_ok = selftest_ulp_bias();
     let megakernel_ok = selftest_megakernel();
-    let passed = zoo.passed && lint.passed && uq_ok && profiler_ok && ulp_bias_ok && megakernel_ok;
+    let passed = zoo.passed
+        && lint.passed
+        && uq_ok
+        && profiler_ok
+        && verdict_formal_ok
+        && ulp_bias_ok
+        && megakernel_ok;
     json!({
         "schema": IPC_SCHEMA,
         "passed": passed,
@@ -107,6 +114,7 @@ pub fn run_full_selftest() -> Value {
         "lint": lint,
         "uq_crc_floor_ok": uq_ok,
         "profiler_ok": profiler_ok,
+        "verdict_formal_ok": verdict_formal_ok,
         "ulp_bias_ok": ulp_bias_ok,
         "megakernel_ok": megakernel_ok,
     })
@@ -145,8 +153,18 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             #[derive(Deserialize)]
             struct In {
                 measured_us: f64,
+                #[serde(default)]
                 required_bytes: u64,
+                #[serde(default)]
+                read_bytes: Option<u64>,
+                #[serde(default)]
+                write_bytes: Option<u64>,
+                #[serde(default)]
                 copy_bandwidth_gbps: f64,
+                #[serde(default)]
+                pure_read_bandwidth_gbps: Option<f64>,
+                #[serde(default)]
+                pure_write_bandwidth_gbps: Option<f64>,
                 launch_floor_us: f64,
                 #[serde(default = "default_tol")]
                 tolerance: f64,
@@ -155,13 +173,53 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 0.05
             }
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let res = byte_floor_check(
-                inp.measured_us,
-                inp.required_bytes,
-                inp.copy_bandwidth_gbps,
-                inp.launch_floor_us,
-                inp.tolerance,
-            )?;
+            let has_dir_bytes = inp.read_bytes.is_some() || inp.write_bytes.is_some();
+            let has_dir_bw =
+                inp.pure_read_bandwidth_gbps.is_some() || inp.pure_write_bandwidth_gbps.is_some();
+            let res = if has_dir_bytes {
+                let r_bw = inp
+                    .pure_read_bandwidth_gbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(inp.copy_bandwidth_gbps);
+                let w_bw = inp
+                    .pure_write_bandwidth_gbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(inp.copy_bandwidth_gbps);
+                crate::oracle::directional_byte_floor_check(
+                    inp.measured_us,
+                    inp.read_bytes.unwrap_or(0),
+                    inp.write_bytes.unwrap_or(0),
+                    r_bw,
+                    w_bw,
+                    inp.launch_floor_us,
+                    inp.tolerance,
+                )?
+            } else if has_dir_bw {
+                let ceil_bw = [
+                    Some(inp.copy_bandwidth_gbps),
+                    inp.pure_read_bandwidth_gbps,
+                    inp.pure_write_bandwidth_gbps,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .fold(0.0_f64, f64::max);
+                byte_floor_check(
+                    inp.measured_us,
+                    inp.required_bytes,
+                    ceil_bw,
+                    inp.launch_floor_us,
+                    inp.tolerance,
+                )?
+            } else {
+                byte_floor_check(
+                    inp.measured_us,
+                    inp.required_bytes,
+                    inp.copy_bandwidth_gbps,
+                    inp.launch_floor_us,
+                    inp.tolerance,
+                )?
+            };
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
 
@@ -170,21 +228,73 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             struct In {
                 measured_us: f64,
                 flops: f64,
+                #[serde(default)]
                 bytes: f64,
+                #[serde(default)]
+                read_bytes: Option<f64>,
+                #[serde(default)]
+                write_bytes: Option<f64>,
                 peak_gflops: f64,
+                #[serde(default)]
                 bandwidth_gbps: f64,
+                #[serde(default)]
+                pure_read_bandwidth_gbps: Option<f64>,
+                #[serde(default)]
+                pure_write_bandwidth_gbps: Option<f64>,
                 #[serde(default)]
                 launch_us: f64,
             }
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let res = roofline_check(
-                inp.measured_us,
-                inp.flops,
-                inp.bytes,
-                inp.peak_gflops,
-                inp.bandwidth_gbps,
-                inp.launch_us,
-            )?;
+            let has_dir_bytes = inp.read_bytes.is_some() || inp.write_bytes.is_some();
+            let has_dir_bw =
+                inp.pure_read_bandwidth_gbps.is_some() || inp.pure_write_bandwidth_gbps.is_some();
+            let res = if has_dir_bytes {
+                let r_bw = inp
+                    .pure_read_bandwidth_gbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(inp.bandwidth_gbps);
+                let w_bw = inp
+                    .pure_write_bandwidth_gbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(inp.bandwidth_gbps);
+                crate::oracle::directional_roofline_check(
+                    inp.measured_us,
+                    inp.flops,
+                    inp.read_bytes.unwrap_or(0.0),
+                    inp.write_bytes.unwrap_or(0.0),
+                    inp.peak_gflops,
+                    r_bw,
+                    w_bw,
+                    inp.launch_us,
+                )?
+            } else if has_dir_bw {
+                let ceil_bw = [
+                    Some(inp.bandwidth_gbps),
+                    inp.pure_read_bandwidth_gbps,
+                    inp.pure_write_bandwidth_gbps,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .fold(0.0_f64, f64::max);
+                roofline_check(
+                    inp.measured_us,
+                    inp.flops,
+                    inp.bytes,
+                    inp.peak_gflops,
+                    ceil_bw,
+                    inp.launch_us,
+                )?
+            } else {
+                roofline_check(
+                    inp.measured_us,
+                    inp.flops,
+                    inp.bytes,
+                    inp.peak_gflops,
+                    inp.bandwidth_gbps,
+                    inp.launch_us,
+                )?
+            };
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
 

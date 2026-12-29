@@ -37,6 +37,8 @@
     "max_blocks_per_cu": 16,
     "peak_gflops": 122420,
     "copy_bandwidth_gbps": 822.09,
+    "pure_read_bandwidth_gbps": 981.124,
+    "pure_write_bandwidth_gbps": 1047.006,
     "launch_floor_us": 5.347328
   },
   "metrics": {

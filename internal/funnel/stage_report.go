@@ -33,8 +33,40 @@ func (s *screenRun) checkPhysics() bool {
 			if tol <= 0 {
 				tol = 0.05
 			}
-			if spec.Bytes > 0 && spec.BandwidthGbps > 0 {
-				bf, berr := cfg.Verifier.ByteFloor(*v.CandidateUs, uint64(spec.Bytes), spec.BandwidthGbps, spec.LaunchUs, tol)
+			readBw := spec.ReadBandwidthGbps
+			writeBw := spec.WriteBandwidthGbps
+			copyBw := spec.BandwidthGbps
+			if cfg.ArchSpec != nil {
+				if copyBw <= 0 && cfg.ArchSpec.CopyBandwidthGBPS != nil {
+					copyBw = *cfg.ArchSpec.CopyBandwidthGBPS
+				}
+				if readBw <= 0 && cfg.ArchSpec.PureReadBandwidthGBPS != nil {
+					readBw = *cfg.ArchSpec.PureReadBandwidthGBPS
+				}
+				if writeBw <= 0 && cfg.ArchSpec.PureWriteBandwidthGBPS != nil {
+					writeBw = *cfg.ArchSpec.PureWriteBandwidthGBPS
+				}
+			}
+			hasDirBytes := spec.ReadBytes > 0 || spec.WriteBytes > 0
+			hasDirBw := readBw > 0 || writeBw > 0
+			totalBytes := spec.Bytes
+			if hasDirBytes && totalBytes <= 0 {
+				totalBytes = spec.ReadBytes + spec.WriteBytes
+			}
+			if totalBytes > 0 && (copyBw > 0 || hasDirBw) {
+				var bf verify.ByteFloorResult
+				var berr error
+				if hasDirBytes || hasDirBw {
+					var rbPtr, wbPtr *uint64
+					if hasDirBytes {
+						rb := uint64(spec.ReadBytes)
+						wb := uint64(spec.WriteBytes)
+						rbPtr, wbPtr = &rb, &wb
+					}
+					bf, berr = cfg.Verifier.ByteFloorDirectional(*v.CandidateUs, uint64(totalBytes), rbPtr, wbPtr, copyBw, readBw, writeBw, spec.LaunchUs, tol)
+				} else {
+					bf, berr = cfg.Verifier.ByteFloor(*v.CandidateUs, uint64(totalBytes), copyBw, spec.LaunchUs, tol)
+				}
 				if berr != nil {
 					msg := fmt.Sprintf("case %d byte_floor check failed: %v", cid, berr)
 					rep.Passed = false
@@ -59,8 +91,19 @@ func (s *screenRun) checkPhysics() bool {
 					changed = true
 				}
 			}
-			if spec.Bytes > 0 && spec.BandwidthGbps > 0 && spec.PeakGflops > 0 {
-				rf, rerr := cfg.Verifier.Roofline(*v.CandidateUs, spec.Flops, spec.Bytes, spec.PeakGflops, spec.BandwidthGbps, spec.LaunchUs)
+			if totalBytes > 0 && (copyBw > 0 || hasDirBw) && spec.PeakGflops > 0 {
+				var rf verify.RooflineResult
+				var rerr error
+				if hasDirBytes || hasDirBw {
+					var rbPtr, wbPtr *float64
+					if hasDirBytes {
+						rb, wb := spec.ReadBytes, spec.WriteBytes
+						rbPtr, wbPtr = &rb, &wb
+					}
+					rf, rerr = cfg.Verifier.RooflineDirectional(*v.CandidateUs, spec.Flops, totalBytes, rbPtr, wbPtr, spec.PeakGflops, copyBw, readBw, writeBw, spec.LaunchUs)
+				} else {
+					rf, rerr = cfg.Verifier.Roofline(*v.CandidateUs, spec.Flops, totalBytes, spec.PeakGflops, copyBw, spec.LaunchUs)
+				}
 				if rerr != nil {
 					msg := fmt.Sprintf("case %d roofline check failed: %v", cid, rerr)
 					rep.Passed = false

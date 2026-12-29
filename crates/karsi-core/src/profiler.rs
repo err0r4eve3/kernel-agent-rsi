@@ -42,11 +42,33 @@ pub struct ArchSpec {
     #[serde(default)]
     pub copy_bandwidth_gbps: Option<f64>,
     #[serde(default)]
+    pub pure_read_bandwidth_gbps: Option<f64>,
+    #[serde(default)]
+    pub pure_write_bandwidth_gbps: Option<f64>,
+    #[serde(default)]
     pub launch_floor_us: Option<f64>,
     #[serde(default)]
     pub l2_cache_bytes: Option<u64>,
     #[serde(default)]
     pub num_l2_partitions: Option<u64>,
+}
+
+impl ArchSpec {
+    /// Highest verified single- or bi-directional DRAM bandwidth ceiling (GB/s).
+    /// Used when only undirected total DRAM bytes are observed, preventing false
+    /// `SUSPICIOUS_TOO_FAST` flags on read-only or write-only kernels when pure
+    /// directional bandwidth exceeds bidirectional `copy_bandwidth_gbps`.
+    pub fn max_bandwidth_ceiling_gbps(&self) -> Option<f64> {
+        [
+            self.copy_bandwidth_gbps,
+            self.pure_read_bandwidth_gbps,
+            self.pure_write_bandwidth_gbps,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(None, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +192,67 @@ fn analyze_occupancy(
 ) -> OccupancyAnalysis {
     let mut missing: BTreeSet<String> = collector_missing.iter().cloned().collect();
 
+    if k.threads_per_block == Some(0) {
+        if arch.max_threads_per_cu.filter(|&v| v > 0).is_none() {
+            missing.insert("arch.max_threads_per_cu".into());
+        }
+        if arch.max_regs_per_cu.filter(|&v| v > 0).is_none() {
+            missing.insert("arch.max_regs_per_cu".into());
+        }
+        if arch
+            .max_shared_mem_per_cu_bytes
+            .filter(|&v| v > 0)
+            .is_none()
+        {
+            missing.insert("arch.max_shared_mem_per_cu_bytes".into());
+        }
+        if k.registers_per_thread.is_none() {
+            missing.insert("registers_per_thread".into());
+        }
+        if k.shared_mem_bytes.is_none() {
+            missing.insert("shared_mem_bytes".into());
+        }
+        let block_limit = arch.max_blocks_per_cu.filter(|&v| v > 0);
+        let shared_limit = match (
+            arch.max_shared_mem_per_cu_bytes.filter(|&v| v > 0),
+            k.shared_mem_bytes,
+        ) {
+            (Some(_), Some(s))
+                if arch
+                    .max_shared_mem_per_workgroup_bytes
+                    .filter(|&cap| cap > 0)
+                    .map(|cap| s > cap)
+                    .unwrap_or(false) =>
+            {
+                Some(0)
+            }
+            (Some(max_s), Some(s)) if s > 0 => Some(max_s / s),
+            (Some(_), Some(0)) => block_limit.or(Some(0)),
+            _ => None,
+        };
+        let is_upper_bound = !missing.is_empty();
+        let coverage = if missing.is_empty() {
+            "complete".to_string()
+        } else {
+            "partial_upper_bound".to_string()
+        };
+        return OccupancyAnalysis {
+            thread_limit_ctas: Some(0),
+            register_limit_ctas: Some(0),
+            shared_mem_limit_ctas: shared_limit,
+            block_limit_ctas: block_limit,
+            resident_ctas_per_cu: Some(0),
+            resident_threads_per_cu: Some(0),
+            occupancy_pct: Some(0.0),
+            limiting_factor: "threads".to_string(),
+            waves: None,
+            single_wave: None,
+            is_upper_bound,
+            coverage,
+            missing_dimensions: missing.into_iter().collect(),
+        };
+    }
+
     let threads = k.threads_per_block.filter(|&v| v > 0);
     if threads.is_none() {
         missing.insert("threads_per_block".into());
@@ -187,15 +270,16 @@ fn analyze_occupancy(
     let reg_limit = match (
         arch.max_regs_per_cu.filter(|&v| v > 0),
         threads,
-        k.registers_per_thread.filter(|&v| v > 0),
+        k.registers_per_thread,
     ) {
-        (Some(max_r), Some(t), Some(r)) => {
+        (Some(max_r), Some(t), Some(r)) if r > 0 => {
             let alloc_r = match arch.reg_alloc_granularity {
                 Some(g) if g > 1 => r.div_ceil(g).saturating_mul(g),
                 _ => r,
             };
             Some(max_r / (t.saturating_mul(alloc_r)))
         }
+        (Some(_), Some(_), Some(0)) => arch.max_blocks_per_cu.filter(|&v| v > 0).or(thread_limit),
         (None, _, _) => {
             missing.insert("arch.max_regs_per_cu".into());
             None
@@ -239,8 +323,10 @@ fn analyze_occupancy(
     if let Some(v) = thread_limit {
         candidates.push(("threads", v));
     }
-    if let Some(v) = reg_limit {
-        candidates.push(("registers", v));
+    if k.registers_per_thread.unwrap_or(0) > 0 {
+        if let Some(v) = reg_limit {
+            candidates.push(("registers", v));
+        }
     }
     // Only treat shared_mem as a potential limiting factor when shared_mem_bytes > 0.
     if k.shared_mem_bytes.unwrap_or(0) > 0 {
@@ -711,10 +797,11 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             k
         };
 
+        let ceil_bw = arch.max_bandwidth_ceiling_gbps();
         let byte_floor = match (
             k.device_time_us,
             k.dram_bytes,
-            arch.copy_bandwidth_gbps,
+            ceil_bw,
             arch.launch_floor_us,
         ) {
             (Some(t), Some(b), Some(bw), Some(lf))
@@ -746,7 +833,7 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             k.flops,
             k.dram_bytes,
             arch.peak_gflops,
-            arch.copy_bandwidth_gbps,
+            ceil_bw,
         ) {
             (Some(t), Some(fl), Some(b), Some(pk), Some(bw))
                 if t > 0.0 && fl >= 0.0 && b > 0.0 && pk > 0.0 && bw > 0.0 =>
@@ -794,9 +881,7 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
                     }
                 }
             }
-            if let (Some(t), Some(b), Some(bw)) =
-                (k.device_time_us, k.dram_bytes, arch.copy_bandwidth_gbps)
-            {
+            if let (Some(t), Some(b), Some(bw)) = (k.device_time_us, k.dram_bytes, ceil_bw) {
                 if t > 0.0 && b > 0.0 && bw > 0.0 {
                     let obs_gbps = (b / (t * 1e-6)) / 1e9;
                     if obs_gbps > bw * 1.05 {
@@ -877,6 +962,7 @@ pub fn selftest_profiler() -> bool {
             launch_floor_us: Some(2.0),
             l2_cache_bytes: None,
             num_l2_partitions: None,
+            ..Default::default()
         }),
         kernels: vec![ProfileKernelInput {
             name: "test_kernel".into(),
@@ -902,10 +988,345 @@ pub fn selftest_profiler() -> bool {
                     .warnings
                     .iter()
                     .any(|w| w.contains("mcprofiler_fixed_window_total_cycles"));
-            base_ok && selftest_stage_trace_alignment()
+            base_ok
+                && selftest_stage_trace_alignment()
+                && selftest_formal_occupancy_and_directional_bounds()
         }
         Err(_) => false,
     }
+}
+
+fn formal_occupancy_spec(arch: &ArchSpec, t: u64, r: u64, s: u64) -> u64 {
+    let max_t = arch.max_threads_per_cu.unwrap_or(0);
+    let max_r = arch.max_regs_per_cu.unwrap_or(0);
+    let max_s = arch.max_shared_mem_per_cu_bytes.unwrap_or(0);
+    let max_b = arch.max_blocks_per_cu.unwrap_or(0);
+    let cap_s = arch
+        .max_shared_mem_per_workgroup_bytes
+        .filter(|&v| v > 0)
+        .unwrap_or(max_s);
+    if t == 0 || t > max_t || s > cap_s {
+        return 0;
+    }
+    let mut best = max_b.min(max_t / t);
+    if r > 0 {
+        let g = arch.reg_alloc_granularity.unwrap_or(1).max(1);
+        let alloc_r = r.div_ceil(g).saturating_mul(g);
+        best = best.min(max_r / t.saturating_mul(alloc_r));
+    }
+    if s > 0 {
+        best = best.min(max_s / s);
+    }
+    best
+}
+
+pub fn selftest_formal_occupancy_and_directional_bounds() -> bool {
+    use crate::oracle::{
+        attention_roofline, byte_floor_check, directional_byte_floor_check,
+        directional_roofline_check, roofline_check, AttentionWorkloadSpec,
+    };
+
+    let archs = [
+        ArchSpec {
+            name: Some("gfx1100".into()),
+            num_cus: Some(96),
+            warp_size: Some(32),
+            max_threads_per_cu: Some(2048),
+            max_regs_per_cu: Some(98304),
+            max_shared_mem_per_cu_bytes: Some(65536),
+            max_shared_mem_per_workgroup_bytes: Some(65536),
+            reg_alloc_granularity: Some(24),
+            max_blocks_per_cu: Some(16),
+            peak_gflops: Some(122_000.0),
+            copy_bandwidth_gbps: Some(960.0),
+            launch_floor_us: Some(14.0),
+            ..Default::default()
+        },
+        ArchSpec {
+            name: Some("sm_89".into()),
+            num_cus: Some(58),
+            warp_size: Some(32),
+            max_threads_per_cu: Some(1536),
+            max_regs_per_cu: Some(65536),
+            max_shared_mem_per_cu_bytes: Some(102400),
+            max_shared_mem_per_workgroup_bytes: Some(101376),
+            reg_alloc_granularity: Some(8),
+            max_blocks_per_cu: Some(24),
+            peak_gflops: Some(121_000.0),
+            copy_bandwidth_gbps: Some(300.0),
+            launch_floor_us: Some(6.0),
+            ..Default::default()
+        },
+        ArchSpec {
+            name: Some("xcore1500".into()),
+            num_cus: Some(32),
+            warp_size: Some(64),
+            max_threads_per_cu: Some(2048),
+            max_regs_per_cu: Some(131072),
+            max_shared_mem_per_cu_bytes: Some(131072),
+            max_shared_mem_per_workgroup_bytes: Some(65536),
+            reg_alloc_granularity: Some(1),
+            max_blocks_per_cu: Some(16),
+            peak_gflops: Some(122_420.0),
+            copy_bandwidth_gbps: Some(822.09),
+            pure_read_bandwidth_gbps: Some(981.124),
+            pure_write_bandwidth_gbps: Some(1047.006),
+            launch_floor_us: Some(5.347328),
+            ..Default::default()
+        },
+    ];
+
+    // 1. Explicit t=0 vs None, r=0 vs None, and t > T_max.
+    let zero_t = analyze_occupancy(
+        &ProfileKernelInput {
+            name: "zero_t".into(),
+            threads_per_block: Some(0),
+            registers_per_thread: Some(32),
+            shared_mem_bytes: Some(1024),
+            ..Default::default()
+        },
+        &archs[0],
+        &[],
+    );
+    if zero_t.resident_ctas_per_cu != Some(0)
+        || zero_t.is_upper_bound
+        || zero_t.coverage != "complete"
+    {
+        return false;
+    }
+    let none_t = analyze_occupancy(
+        &ProfileKernelInput {
+            name: "none_t".into(),
+            threads_per_block: None,
+            registers_per_thread: Some(32),
+            shared_mem_bytes: Some(32768),
+            ..Default::default()
+        },
+        &archs[0],
+        &[],
+    );
+    if !none_t.is_upper_bound || none_t.coverage != "partial_upper_bound" {
+        return false;
+    }
+    let zero_r = analyze_occupancy(
+        &ProfileKernelInput {
+            name: "zero_r".into(),
+            threads_per_block: Some(256),
+            registers_per_thread: Some(0),
+            shared_mem_bytes: Some(0),
+            ..Default::default()
+        },
+        &archs[0],
+        &[],
+    );
+    if zero_r.resident_ctas_per_cu != Some(8)
+        || zero_r.is_upper_bound
+        || zero_r.coverage != "complete"
+    {
+        return false;
+    }
+    let over_t = analyze_occupancy(
+        &ProfileKernelInput {
+            name: "over_t_l4".into(),
+            threads_per_block: Some(2048),
+            registers_per_thread: Some(16),
+            shared_mem_bytes: Some(0),
+            ..Default::default()
+        },
+        &archs[1],
+        &[],
+    );
+    if over_t.resident_ctas_per_cu != Some(0) {
+        return false;
+    }
+
+    // 2. Deterministic SplitMix64 randomized property sweep (2,500 complete + partial tuples).
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let t_choices = [
+        0, 1, 31, 32, 48, 64, 96, 128, 256, 512, 1024, 1536, 1537, 2048, 4096,
+    ];
+    let r_choices = [
+        0, 1, 8, 16, 24, 25, 32, 64, 96, 97, 128, 168, 169, 255, 256, 512,
+    ];
+    let s_choices = [
+        0, 512, 16384, 32768, 32769, 65536, 65537, 101376, 102400, 131072, 262144,
+    ];
+
+    for _ in 0..2500 {
+        let arch = &archs[(next_u64() as usize) % archs.len()];
+        let t = t_choices[(next_u64() as usize) % t_choices.len()];
+        let r = r_choices[(next_u64() as usize) % r_choices.len()];
+        let s = s_choices[(next_u64() as usize) % s_choices.len()];
+        let want = formal_occupancy_spec(arch, t, r, s);
+        let got = analyze_occupancy(
+            &ProfileKernelInput {
+                name: "prop".into(),
+                threads_per_block: Some(t),
+                registers_per_thread: Some(r),
+                shared_mem_bytes: Some(s),
+                ..Default::default()
+            },
+            arch,
+            &[],
+        );
+        if got.resident_ctas_per_cu != Some(want)
+            || got.is_upper_bound
+            || got.coverage != "complete"
+        {
+            return false;
+        }
+        // Anti-monotonicity in registers and shared memory.
+        let r_hi = r.saturating_add(1 + (next_u64() % 32));
+        let s_hi = s.saturating_add(1 + (next_u64() % 4096));
+        if formal_occupancy_spec(arch, t, r_hi, s) > want
+            || formal_occupancy_spec(arch, t, r, s_hi) > want
+        {
+            return false;
+        }
+        // Sound partial upper bound when r is omitted (None) and t > 0.
+        if t > 0 {
+            let part_no_r = analyze_occupancy(
+                &ProfileKernelInput {
+                    name: "part_r".into(),
+                    threads_per_block: Some(t),
+                    registers_per_thread: None,
+                    shared_mem_bytes: Some(s),
+                    ..Default::default()
+                },
+                arch,
+                &[],
+            );
+            if !part_no_r.is_upper_bound || part_no_r.resident_ctas_per_cu.unwrap_or(0) < want {
+                return false;
+            }
+        }
+    }
+
+    // 3. Directional lower bound on C600: valid 1 GiB pure-read passes directional & analyze_profile,
+    // while copy-only flags it suspicious and impossible 900us is still caught.
+    let c600 = &archs[2];
+    let gib = 1u64 << 30;
+    let copy_bw = c600.copy_bandwidth_gbps.unwrap();
+    let read_bw = c600.pure_read_bandwidth_gbps.unwrap();
+    let write_bw = c600.pure_write_bandwidth_gbps.unwrap();
+    let lf = c600.launch_floor_us.unwrap();
+    let pure_read_us = lf + (gib as f64) / (read_bw * 1e3); // ~1100.0 us
+
+    let copy_only = match byte_floor_check(pure_read_us, gib, copy_bw, lf, 0.05) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let dir_ok =
+        match directional_byte_floor_check(pure_read_us, gib, 0, read_bw, write_bw, lf, 0.05) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+    let dir_cheat = match directional_byte_floor_check(900.0, gib, 0, read_bw, write_bw, lf, 0.05) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let zero_both = match directional_byte_floor_check(10.0, 0, 0, 0.0, write_bw, lf, 0.05) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if !copy_only.suspicious
+        || dir_ok.suspicious
+        || !dir_cheat.suspicious
+        || !zero_both.transfer_us.is_finite()
+        || zero_both.transfer_us != 0.0
+    {
+        return false;
+    }
+
+    // Undirected analyze_profile on C600 uses max_bandwidth_ceiling_gbps and must not false-flag pure_read_us.
+    let prof_rep = match analyze_profile(&ProfileAnalyzeRequest {
+        backend: "mcprofiler".into(),
+        arch_spec: Some(c600.clone()),
+        kernels: vec![ProfileKernelInput {
+            name: "pure_read_1gib".into(),
+            device_time_us: Some(pure_read_us),
+            threads_per_block: Some(256),
+            registers_per_thread: Some(32),
+            shared_mem_bytes: Some(0),
+            dram_bytes: Some(gib as f64),
+            flops: Some(1e6),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if prof_rep.kernels[0]
+        .byte_floor
+        .as_ref()
+        .is_none_or(|b| b.suspicious)
+        || prof_rep.kernels[0]
+            .roofline
+            .as_ref()
+            .is_none_or(|r| r.suspicious)
+        || !prof_rep.warnings.is_empty()
+        || !prof_rep.kernels[0].warnings.is_empty()
+    {
+        return false;
+    }
+
+    // Symmetric reduction identity: directional(r, w, bw, bw) == undirected(r+w, bw).
+    let sym_dir =
+        match directional_roofline_check(25.0, 1e8, 3e6, 1e6, 50_000.0, 1000.0, 1000.0, 2.0) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+    let sym_undir = match roofline_check(25.0, 1e8, 4e6, 50_000.0, 1000.0, 2.0) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if (sym_dir.ideal_us - sym_undir.ideal_us).abs() > 1e-12 {
+        return false;
+    }
+
+    // Attention roofline on C600 uses directional read_bw/write_bw rather than copy_bw.
+    let mla_spec = AttentionWorkloadSpec {
+        op_type: "flash_mla".into(),
+        batch: 16,
+        num_heads_q: 8,
+        num_heads_kv: 1,
+        seq_q: 1,
+        seq_kv: 32768,
+        top_k: None,
+        head_dim_qk: 576,
+        head_dim_v: 512,
+        head_dim_rope: None,
+        dtype_bytes: 2,
+        kv_dtype_bytes: Some(2),
+        rope_dtype_bytes: None,
+        causal: false,
+        measured_us: 1200.0,
+        tolerance: Some(0.05),
+        gather_amplification: None,
+        num_splits: None,
+        grid_ctas: None,
+        resident_ctas_per_cu: None,
+    };
+    let mut c600_no_dir = c600.clone();
+    c600_no_dir.pure_read_bandwidth_gbps = None;
+    c600_no_dir.pure_write_bandwidth_gbps = None;
+    let rep_dir = match attention_roofline(&mla_spec, c600) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let rep_copy = match attention_roofline(&mla_spec, &c600_no_dir) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    rep_dir.byte_floor.floor_us < rep_copy.byte_floor.floor_us
 }
 
 // --- MAGOS-inspired causal clock-offset envelope & warp/stage trace alignment ---
@@ -1596,6 +2017,7 @@ mod tests {
             launch_floor_us: Some(2.0),
             l2_cache_bytes: None,
             num_l2_partitions: None,
+            ..Default::default()
         }
     }
 

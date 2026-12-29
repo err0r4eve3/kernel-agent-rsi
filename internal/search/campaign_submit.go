@@ -347,6 +347,12 @@ func inferBackendFilters(arch, controlPath string) (prefer []string, exclude []s
 }
 
 func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct float64, saturated []string) {
+	return ClassifySubmissionBottleneck(resultJSON)
+}
+
+// ClassifySubmissionBottleneck maps a submission result JSON to the prioritized
+// physical bottleneck label, effective roofline percentage, and saturated buckets.
+func ClassifySubmissionBottleneck(resultJSON string) (bound string, roofPct float64, saturated []string) {
 	if strings.TrimSpace(resultJSON) == "" || resultJSON == "{}" {
 		return "", 0, nil
 	}

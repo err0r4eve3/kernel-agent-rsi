@@ -870,6 +870,169 @@ pub fn evaluate_results(rows: &[PairedRow], opts: &VerdictOptions) -> Vec<Verdic
     rows.iter().map(|r| evaluate_case(r, opts)).collect()
 }
 
+pub fn selftest_verdict_formal() -> bool {
+    use crate::{COLD_SCHEMA, ENVIRONMENT_SCHEMA};
+    use serde_json::json;
+
+    let mk_row = |pairs: Vec<[f64; 2]>| -> PairedRow {
+        let n = pairs.len();
+        let cold = json!({
+            "schema": COLD_SCHEMA,
+            "flush_bytes": 1024,
+            "samples": 10,
+            "pre_call_flushes": 10,
+            "aggregation": "median"
+        });
+        let env = json!({
+            "schema": ENVIRONMENT_SCHEMA,
+            "backend": "mock",
+            "before_percent": 0,
+            "after_percent": 0
+        });
+        PairedRow {
+            case: json!(1),
+            timing_mode: Some("cold".into()),
+            correct: Some(true),
+            correctness_reason: None,
+            unchanged_control_case: Some(false),
+            control_source_sha256: Some("a".repeat(64)),
+            candidate_source_sha256: Some("b".repeat(64)),
+            control_cache_dir: Some("/tmp/a".into()),
+            candidate_cache_dir: Some("/tmp/b".into()),
+            control_native_signature: Some("sig_a".into()),
+            candidate_native_signature: Some("sig_b".into()),
+            native_changed_between_preflight_and_timing: Some(false),
+            native_preflight_passed: Some(true),
+            pairs_us: Some(pairs.into_iter().map(|p| json!([p[0], p[1]])).collect()),
+            cold_protocols: Some(
+                json!({"control": vec![cold.clone(); n], "candidate": vec![cold; n]}),
+            ),
+            environment_protocols: Some(
+                json!({"control": vec![env.clone(); n], "candidate": vec![env; n]}),
+            ),
+            prior_run_verdicts: None,
+        }
+    };
+
+    let def = VerdictOptions::default();
+
+    // 1. n < min_pairs (e.g. n=2 or n=3 with huge +8% drop) must be INCONCLUSIVE, never GAIN.
+    for n in 1..def.min_pairs {
+        let res = evaluate_case(&mk_row(vec![[100.0, 92.0]; n]), &def);
+        if res.verdict != Verdict::Inconclusive {
+            return false;
+        }
+    }
+
+    // 2. Odd-length (n=5) opposing halves: first 2 pairs +4%, last 3 pairs -4% -> NOISY.
+    let odd_noisy = evaluate_case(
+        &mk_row(vec![
+            [100.0, 96.0],
+            [100.0, 96.0],
+            [100.0, 104.0],
+            [100.0, 104.0],
+            [100.0, 104.0],
+        ]),
+        &def,
+    );
+    if odd_noisy.verdict != Verdict::Noisy {
+        return false;
+    }
+
+    // 3. Prior-run opposition -> NOISY when current exceeds margin with opposite sign.
+    let mut prior_row = mk_row(vec![[100.0, 92.0]; 4]);
+    prior_row.prior_run_verdicts = Some(vec!["REGRESSION".into()]);
+    if evaluate_case(&prior_row, &def).verdict != Verdict::Noisy {
+        return false;
+    }
+
+    // 4. Bonferroni margin monotonicity across fwer_comparisons.
+    let reds = [2.0, 2.5, 1.8, 2.2];
+    let m1 = compute_margin(&reds, 0.5, bonferroni_z(3.0, 1));
+    let m4 = compute_margin(&reds, 0.5, bonferroni_z(3.0, 4));
+    let m16 = compute_margin(&reds, 0.5, bonferroni_z(3.0, 16));
+    if !(m1 <= m4 && m4 <= m16) {
+        return false;
+    }
+
+    // 5. Randomized 1,000-vector total-specification check against the formal 9-stage model.
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for _ in 0..1000 {
+        let n = 1 + ((next_u64() % 8) as usize);
+        let mut pairs = Vec::with_capacity(n);
+        let mut reds_v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let delta = ((next_u64() % 2001) as f64 - 1000.0) / 100.0; // [-10%, +10%]
+            let cand = 100.0 * (1.0 - delta / 100.0);
+            pairs.push([100.0, cand]);
+            reds_v.push(100.0 * (1.0 - cand / 100.0));
+        }
+        let mut row = mk_row(pairs);
+        let fwer = match next_u64() % 3 {
+            0 => 0,
+            1 => 1,
+            _ => 8,
+        };
+        let opts = VerdictOptions {
+            fwer_comparisons: fwer,
+            ..Default::default()
+        };
+        if next_u64() % 7 == 0 {
+            row.prior_run_verdicts = Some(vec!["GAIN".into()]);
+        } else if next_u64() % 11 == 0 {
+            row.prior_run_verdicts = Some(vec!["REGRESSION".into()]);
+        }
+
+        let got = evaluate_case(&row, &opts).verdict;
+
+        // Formal specification evaluation on valid protocol/identity/correct rows:
+        let mr = reds_v.iter().sum::<f64>() / (n as f64);
+        let mg = compute_margin(
+            &reds_v,
+            opts.floor_pct,
+            bonferroni_z(opts.sigma_mult, opts.fwer_comparisons),
+        );
+        let half_oppose = if n >= 4 {
+            let mid = n / 2;
+            let f = reds_v[..mid].iter().sum::<f64>() / (mid as f64);
+            let s = reds_v[mid..].iter().sum::<f64>() / ((n - mid) as f64);
+            (f > opts.floor_pct && s < -opts.floor_pct)
+                || (f < -opts.floor_pct && s > opts.floor_pct)
+        } else {
+            false
+        };
+        let prior_oppose = if mr.abs() > mg {
+            row.prior_run_verdicts
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|p| (p == "GAIN" && mr < 0.0) || (p == "REGRESSION" && mr > 0.0))
+        } else {
+            false
+        };
+        let want = if half_oppose || prior_oppose {
+            Verdict::Noisy
+        } else if n < opts.min_pairs || mr.abs() <= mg {
+            Verdict::Inconclusive
+        } else if mr > mg {
+            Verdict::Gain
+        } else {
+            Verdict::Regression
+        };
+        if got != want {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn exit_code_for_verdicts(results: &[VerdictResult]) -> i32 {
     if results.iter().any(|r| r.verdict.is_bad_exit()) {
         2

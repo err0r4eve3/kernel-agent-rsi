@@ -587,6 +587,31 @@ func (c *Client) ByteFloor(measuredUs float64, requiredBytes uint64, bandwidthGb
 	return out, err
 }
 
+func (c *Client) ByteFloorDirectional(measuredUs float64, requiredBytes uint64, readBytes, writeBytes *uint64, copyBwGbps, readBwGbps, writeBwGbps, launchUs, tolerance float64) (ByteFloorResult, error) {
+	payload := map[string]any{
+		"measured_us":         measuredUs,
+		"required_bytes":      requiredBytes,
+		"copy_bandwidth_gbps": copyBwGbps,
+		"launch_floor_us":     launchUs,
+		"tolerance":           tolerance,
+	}
+	if readBytes != nil {
+		payload["read_bytes"] = *readBytes
+	}
+	if writeBytes != nil {
+		payload["write_bytes"] = *writeBytes
+	}
+	if readBwGbps > 0 {
+		payload["pure_read_bandwidth_gbps"] = readBwGbps
+	}
+	if writeBwGbps > 0 {
+		payload["pure_write_bandwidth_gbps"] = writeBwGbps
+	}
+	var out ByteFloorResult
+	err := c.Call("byte_floor", payload, &out)
+	return out, err
+}
+
 func (c *Client) Roofline(measuredUs, flops, bytesVal, peakGflops, bandwidthGbps, launchUs float64) (RooflineResult, error) {
 	var out RooflineResult
 	err := c.Call("roofline", map[string]any{
@@ -597,6 +622,32 @@ func (c *Client) Roofline(measuredUs, flops, bytesVal, peakGflops, bandwidthGbps
 		"bandwidth_gbps": bandwidthGbps,
 		"launch_us":      launchUs,
 	}, &out)
+	return out, err
+}
+
+func (c *Client) RooflineDirectional(measuredUs, flops, bytesVal float64, readBytes, writeBytes *float64, peakGflops, copyBwGbps, readBwGbps, writeBwGbps, launchUs float64) (RooflineResult, error) {
+	payload := map[string]any{
+		"measured_us":    measuredUs,
+		"flops":          flops,
+		"bytes":          bytesVal,
+		"peak_gflops":    peakGflops,
+		"bandwidth_gbps": copyBwGbps,
+		"launch_us":      launchUs,
+	}
+	if readBytes != nil {
+		payload["read_bytes"] = *readBytes
+	}
+	if writeBytes != nil {
+		payload["write_bytes"] = *writeBytes
+	}
+	if readBwGbps > 0 {
+		payload["pure_read_bandwidth_gbps"] = readBwGbps
+	}
+	if writeBwGbps > 0 {
+		payload["pure_write_bandwidth_gbps"] = writeBwGbps
+	}
+	var out RooflineResult
+	err := c.Call("roofline", payload, &out)
 	return out, err
 }
 
@@ -662,6 +713,8 @@ type ArchSpec struct {
 	MaxBlocksPerCU                *uint64  `json:"max_blocks_per_cu,omitempty"`
 	PeakGFLOPS                    *float64 `json:"peak_gflops,omitempty"`
 	CopyBandwidthGBPS             *float64 `json:"copy_bandwidth_gbps,omitempty"`
+	PureReadBandwidthGBPS         *float64 `json:"pure_read_bandwidth_gbps,omitempty"`
+	PureWriteBandwidthGBPS        *float64 `json:"pure_write_bandwidth_gbps,omitempty"`
 	LaunchFloorUs                 *float64 `json:"launch_floor_us,omitempty"`
 }
 

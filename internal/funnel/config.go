@@ -13,12 +13,16 @@ import (
 // CasePhysicsSpec supplies optional theoretical hardware/workload bounds per case
 // so T2 verdicts are automatically cross-checked against ByteFloor and Roofline.
 type CasePhysicsSpec struct {
-	Flops         float64 `json:"flops,omitempty"`
-	Bytes         float64 `json:"bytes,omitempty"`
-	PeakGflops    float64 `json:"peak_gflops,omitempty"`
-	BandwidthGbps float64 `json:"bandwidth_gbps,omitempty"`
-	LaunchUs      float64 `json:"launch_us,omitempty"`
-	Tolerance     float64 `json:"tolerance,omitempty"`
+	Flops              float64 `json:"flops,omitempty"`
+	Bytes              float64 `json:"bytes,omitempty"`
+	ReadBytes          float64 `json:"read_bytes,omitempty"`
+	WriteBytes         float64 `json:"write_bytes,omitempty"`
+	PeakGflops         float64 `json:"peak_gflops,omitempty"`
+	BandwidthGbps      float64 `json:"bandwidth_gbps,omitempty"`
+	ReadBandwidthGbps  float64 `json:"read_bandwidth_gbps,omitempty"`
+	WriteBandwidthGbps float64 `json:"write_bandwidth_gbps,omitempty"`
+	LaunchUs           float64 `json:"launch_us,omitempty"`
+	Tolerance          float64 `json:"tolerance,omitempty"`
 }
 
 type ScreenConfig struct {

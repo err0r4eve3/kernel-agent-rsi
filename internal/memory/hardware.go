@@ -418,6 +418,8 @@ func copyArchSpec(src *verify.ArchSpec) *verify.ArchSpec {
 	cp.MaxBlocksPerCU = dupU(src.MaxBlocksPerCU)
 	cp.PeakGFLOPS = dupF(src.PeakGFLOPS)
 	cp.CopyBandwidthGBPS = dupF(src.CopyBandwidthGBPS)
+	cp.PureReadBandwidthGBPS = dupF(src.PureReadBandwidthGBPS)
+	cp.PureWriteBandwidthGBPS = dupF(src.PureWriteBandwidthGBPS)
 	cp.LaunchFloorUs = dupF(src.LaunchFloorUs)
 	return &cp
 }
@@ -480,6 +482,12 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 		case "ceiling.copy_bandwidth_gbps":
 			spec.CopyBandwidthGBPS = float64Ptr(m.Value)
 			changed = true
+		case "ceiling.pure_read_bandwidth_gbps":
+			spec.PureReadBandwidthGBPS = float64Ptr(m.Value)
+			changed = true
+		case "ceiling.pure_write_bandwidth_gbps":
+			spec.PureWriteBandwidthGBPS = float64Ptr(m.Value)
+			changed = true
 		case "ceiling.launch_floor_us":
 			spec.LaunchFloorUs = float64Ptr(m.Value)
 			changed = true
@@ -516,11 +524,17 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		if p.ArchSpec.MaxSharedMemPerCUBytes != nil && *p.ArchSpec.MaxSharedMemPerCUBytes > 0 {
 			out.MaxSharedMemPerCUBytes = uint64Ptr(*p.ArchSpec.MaxSharedMemPerCUBytes)
 		}
+		if p.ArchSpec.MaxSharedMemPerWorkgroupBytes != nil && *p.ArchSpec.MaxSharedMemPerWorkgroupBytes > 0 {
+			out.MaxSharedMemPerWorkgroupBytes = uint64Ptr(*p.ArchSpec.MaxSharedMemPerWorkgroupBytes)
+		}
 		if p.ArchSpec.L2CacheBytes != nil && *p.ArchSpec.L2CacheBytes > 0 {
 			out.L2CacheBytes = uint64Ptr(*p.ArchSpec.L2CacheBytes)
 		}
 		if p.ArchSpec.NumL2Partitions != nil && *p.ArchSpec.NumL2Partitions > 0 {
 			out.NumL2Partitions = uint64Ptr(*p.ArchSpec.NumL2Partitions)
+		}
+		if p.ArchSpec.RegAllocGranularity != nil && *p.ArchSpec.RegAllocGranularity > 0 {
+			out.RegAllocGranularity = uint64Ptr(*p.ArchSpec.RegAllocGranularity)
 		}
 		if p.ArchSpec.MaxBlocksPerCU != nil && *p.ArchSpec.MaxBlocksPerCU > 0 {
 			out.MaxBlocksPerCU = uint64Ptr(*p.ArchSpec.MaxBlocksPerCU)
@@ -530,6 +544,12 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		}
 		if p.ArchSpec.CopyBandwidthGBPS != nil && *p.ArchSpec.CopyBandwidthGBPS > 0 {
 			out.CopyBandwidthGBPS = float64Ptr(*p.ArchSpec.CopyBandwidthGBPS)
+		}
+		if p.ArchSpec.PureReadBandwidthGBPS != nil && *p.ArchSpec.PureReadBandwidthGBPS > 0 {
+			out.PureReadBandwidthGBPS = float64Ptr(*p.ArchSpec.PureReadBandwidthGBPS)
+		}
+		if p.ArchSpec.PureWriteBandwidthGBPS != nil && *p.ArchSpec.PureWriteBandwidthGBPS > 0 {
+			out.PureWriteBandwidthGBPS = float64Ptr(*p.ArchSpec.PureWriteBandwidthGBPS)
 		}
 		if p.ArchSpec.LaunchFloorUs != nil && *p.ArchSpec.LaunchFloorUs > 0 {
 			out.LaunchFloorUs = float64Ptr(*p.ArchSpec.LaunchFloorUs)

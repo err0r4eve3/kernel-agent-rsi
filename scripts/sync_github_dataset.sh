@@ -52,7 +52,7 @@ done
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/karsi-dataset-sync-XXXXXX")
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-if gh repo view "$DATASET_REPO" >/dev/null 2>&1; then
+if git ls-remote "https://github.com/${DATASET_REPO}.git" HEAD >/dev/null 2>&1 || gh repo view "$DATASET_REPO" >/dev/null 2>&1; then
   git clone --depth 1 "https://github.com/${DATASET_REPO}.git" "$TMP_DIR/repo"
 else
   if [ "$DRY_RUN" -eq 1 ]; then

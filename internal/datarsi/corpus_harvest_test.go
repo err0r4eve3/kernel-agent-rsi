@@ -318,3 +318,29 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 		t.Fatalf("VerifyCorpusIntegrity after scratch prune: %v", err)
 	}
 }
+
+func TestParseCampaignConfigHintsAndN260OperatorInference(t *testing.T) {
+	cfg := `{"control_path":"/opt/llm/karsi-n260/ops_corpus/block_scaled_mm/baseline.cu","_model":"glm-5.3","kb_holdout_same_task":true,"arch_spec":{"name":"xcore1020"}}`
+	arch, op, model, holdout := parseCampaignConfigHints(cfg)
+	if arch != "xcore1020" || op != "block_scaled_mm" || model != "glm-5.3" || !holdout {
+		t.Fatalf("unexpected parseCampaignConfigHints: arch=%q op=%q model=%q holdout=%v", arch, op, model, holdout)
+	}
+	cases := map[string]string{
+		"n260-sub-farm-r1": "fused_add_rms_norm",
+		"n260-sub-mla-h0":  "mla_paged_decode",
+		"n260-sub-bsmm-h0": "block_scaled_mm",
+		"n260-glm-lsce-r0": "label_smoothing_cross_entropy",
+		"n260-dsf-rope-r0": "fused_qkv_rope",
+		"n260-sub-topk-r1": "moe_topk_gating_softmax",
+		"n260-glm-silu-r0": "silu_and_mul",
+		"n260-sub-op2-a1":  "causal_conv1d",
+		"n260-sub-op3-a1":  "dsa_sparse_attention",
+		"n260-sub-op5-r1":  "mxfp4_grouped_moe",
+		"n260-sub-op6-a1":  "hc_rmsnorm_mix",
+	}
+	for runID, want := range cases {
+		if got := inferOperatorName("", runID); got != want {
+			t.Errorf("inferOperatorName(%q) = %q, want %q", runID, got, want)
+		}
+	}
+}

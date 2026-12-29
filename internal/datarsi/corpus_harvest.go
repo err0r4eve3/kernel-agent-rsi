@@ -284,6 +284,13 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 		st.OperatorID = inferOperatorName(st.OperatorID, st.RunID)
 		stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
 	}
+	restrictedMeasRuns := make(map[string]bool)
+	for _, m := range existingMeas {
+		cleanMach := rePxAlias.ReplaceAllString(m.MachineID, "metax-n260")
+		if classifyVisibility(m.ArchTag, cleanMach, m.OperatorID, m.SourceFile) == VisibilityPrivate || valueHasRestrictedContent(m.Metrics) {
+			restrictedMeasRuns[m.RunID] = true
+		}
+	}
 	renamedRunID := make(map[string]string)
 	for _, r := range existingRuns {
 		if replaceCampaignID != "" && r.RunID == replaceCampaignID {
@@ -291,7 +298,9 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 		}
 		oldID := r.RunID
 		r.MachineID = rePxAlias.ReplaceAllString(r.MachineID, "metax-n260")
-		if r.Visibility != VisibilityPrivate || isLegacyPromotableHardwareRun(r, oldID) {
+		if restrictedMeasRuns[oldID] {
+			r.Visibility = VisibilityPrivate
+		} else if r.Visibility != VisibilityPrivate || isLegacyPromotableHardwareRun(r, oldID) {
 			r.Visibility = ""
 		}
 		if r.Visibility == "" && r.RunID == "kb-evidence-registry-private" && classifyVisibility(r.ArchTag, r.MachineID, "kb_evidence_multi_op", r.ProvenanceSources...) == VisibilityPublic {
@@ -335,7 +344,7 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 	for _, m := range existingMeas {
 		m.MachineID = rePxAlias.ReplaceAllString(m.MachineID, "metax-n260")
 		if m.Visibility == VisibilityPrivate {
-			if _, promoted := renamedRunID[m.RunID]; promoted || verify.InferBackendFromArch(m.ArchTag) == "maca" {
+			if _, promoted := renamedRunID[m.RunID]; (promoted || verify.InferBackendFromArch(m.ArchTag) == "maca") && !restrictedMeasRuns[m.RunID] {
 				if !verify.IsRestrictedArch(m.ArchTag) && !valueHasRestrictedContent(m.Metrics) {
 					m.Visibility = VisibilityPublic
 				}

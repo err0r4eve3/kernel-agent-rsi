@@ -121,6 +121,7 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 		Operator          string `json:"operator"`
 		UnderscoreOp      string `json:"_op"`
 		TaskID            string `json:"task_id"`
+		ControlPath       string `json:"control_path"`
 		HardwareProfileID string `json:"hardware_profile_id"`
 		ArchSpec          struct {
 			Name string `json:"name"`
@@ -132,6 +133,7 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 			Operator          string `json:"operator"`
 			UnderscoreOp      string `json:"_op"`
 			TaskID            string `json:"task_id"`
+			ControlPath       string `json:"control_path"`
 			HardwareProfileID string `json:"hardware_profile_id"`
 			ArchSpec          struct {
 				Name string `json:"name"`
@@ -142,7 +144,13 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 		return "", "", "", false
 	}
 	arch = firstNonEmpty(doc.ArchSpec.Name, doc.Optimize.ArchSpec.Name, doc.HardwareProfileID, doc.Optimize.HardwareProfileID)
-	op = firstNonEmpty(doc.Operator, doc.TaskID, doc.UnderscoreOp, doc.Optimize.Operator, doc.Optimize.TaskID, doc.Optimize.UnderscoreOp)
+	ctrlOp := ""
+	if cp := firstNonEmpty(doc.ControlPath, doc.Optimize.ControlPath); cp != "" {
+		if inf := inferOperatorName(cp); inf != "unknown" && !strings.Contains(inf, ".") {
+			ctrlOp = inf
+		}
+	}
+	op = firstNonEmpty(doc.Operator, doc.TaskID, doc.UnderscoreOp, doc.Optimize.Operator, doc.Optimize.TaskID, doc.Optimize.UnderscoreOp, ctrlOp)
 	model = strings.TrimSpace(firstNonEmpty(doc.Model, doc.UnderscoreModel, doc.Optimize.Model, doc.Optimize.UnderscoreModel))
 	kbHoldout = doc.KBHoldoutSameTask || doc.Optimize.KBHoldoutSameTask
 	return arch, op, model, kbHoldout
@@ -240,18 +248,32 @@ func inferOperatorName(candidates ...string) string {
 			}
 		}
 		switch {
-		case strings.Contains(low, "op1_gated_delta_net") || strings.Contains(low, "n260-op1") || strings.Contains(low, "mech-op1"):
+		case strings.Contains(low, "op1_gated_delta_net") || strings.Contains(low, "n260-op1") || strings.Contains(low, "-op1-") || strings.Contains(low, "mech-op1"):
 			return "gated_delta_rule_update"
-		case strings.Contains(low, "op2_ssm_conv1d_silu") || strings.Contains(low, "n260-op2") || strings.Contains(low, "mech-op2"):
+		case strings.Contains(low, "op2_ssm_conv1d_silu") || strings.Contains(low, "n260-op2") || strings.Contains(low, "-op2-") || strings.Contains(low, "mech-op2"):
 			return "causal_conv1d"
-		case strings.Contains(low, "op3_dsa_sparse_fattn") || strings.Contains(low, "n260-op3") || strings.Contains(low, "mech-op3"):
+		case strings.Contains(low, "op3_dsa_sparse_fattn") || strings.Contains(low, "n260-op3") || strings.Contains(low, "-op3-") || strings.Contains(low, "mech-op3"):
 			return "dsa_sparse_attention"
-		case strings.Contains(low, "op4_lightning_indexer") || strings.Contains(low, "n260-op4") || strings.Contains(low, "mech-op4"):
+		case strings.Contains(low, "op4_lightning_indexer") || strings.Contains(low, "n260-op4") || strings.Contains(low, "-op4-") || strings.Contains(low, "mech-op4"):
 			return "dsa_lightning_indexer"
-		case strings.Contains(low, "op5_moe_mxfp4_grouped") || strings.Contains(low, "n260-op5") || strings.Contains(low, "mech-op5"):
+		case strings.Contains(low, "op5_moe_mxfp4_grouped") || strings.Contains(low, "n260-op5") || strings.Contains(low, "-op5-") || strings.Contains(low, "mech-op5"):
 			return "mxfp4_grouped_moe"
-		case strings.Contains(low, "op6_hc_rmsnorm_mix") || strings.Contains(low, "n260-op6") || strings.Contains(low, "mech-op6"):
+		case strings.Contains(low, "op6_hc_rmsnorm_mix") || strings.Contains(low, "n260-op6") || strings.Contains(low, "-op6-") || strings.Contains(low, "mech-op6"):
 			return "hc_rmsnorm_mix"
+		case strings.Contains(low, "-farm-"):
+			return "fused_add_rms_norm"
+		case strings.Contains(low, "-mla-"):
+			return "mla_paged_decode"
+		case strings.Contains(low, "-bsmm-"):
+			return "block_scaled_mm"
+		case strings.Contains(low, "-lsce-"):
+			return "label_smoothing_cross_entropy"
+		case strings.Contains(low, "-rope-"):
+			return "fused_qkv_rope"
+		case strings.Contains(low, "-topk-"):
+			return "moe_topk_gating_softmax"
+		case strings.Contains(low, "-silu-"):
+			return "silu_and_mul"
 		}
 		if strings.Contains(low, "cdro") {
 			return "chunk_delta_rule_output"

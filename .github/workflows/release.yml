@@ -58,18 +58,11 @@ jobs:
             echo "version=${{ github.event.inputs.version || 'dev-manual' }}" >> "$GITHUB_OUTPUT"
           fi
 
-      # Exact target-keyed binary cache (inspired by T3 Code's release-desktop.yml):
-      # when Cargo.toml, Cargo.lock, and crates/** are unchanged, skip apt, rustup, and cargo build.
-      - name: Restore karsi-verify binary cache
-        id: verify_bin_cache
-        uses: actions/cache@v4
-        with:
-          path: target/${{ matrix.rust_target }}/release/karsi-verify
-          key: karsi-verify-rel-v1-${{ matrix.rust_target }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
-
-      # Overlap musl-tools installation with rustup and setup-go on Linux cache misses.
+      # No caches here: CI runs on a persistent self-hosted runner that can write main-branch
+      # caches, so a published binary must always be compiled in this job.
+      # Overlap musl-tools installation with rustup and setup-go.
       - name: Start installing musl-tools (background)
-        if: matrix.use_musl && steps.verify_bin_cache.outputs.cache-hit != 'true'
+        if: matrix.use_musl
         shell: bash
         run: |
           (
@@ -84,35 +77,18 @@ jobs:
             echo "$?" > "$RUNNER_TEMP/apt-status"
           ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
-      - name: Setup Rust (cache miss only)
-        id: rust
-        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
 
-      - name: Cache Cargo release deps (cache miss only)
-        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/${{ matrix.rust_target }}/release/deps
-            target/${{ matrix.rust_target }}/release/build
-            target/${{ matrix.rust_target }}/release/.fingerprint
-          key: cargo-rel-v1-${{ matrix.rust_target }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-rel-v1-${{ matrix.rust_target }}-${{ steps.rust.outputs.cachekey }}-
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Finish installing musl-tools
-        if: matrix.use_musl && steps.verify_bin_cache.outputs.cache-hit != 'true'
+        if: matrix.use_musl
         timeout-minutes: 5
         shell: bash
         run: |
@@ -122,7 +98,6 @@ jobs:
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       - name: Build static Rust verifier (karsi-verify)
-        if: steps.verify_bin_cache.outputs.cache-hit != 'true'
         run: cargo build --locked --release --target "${{ matrix.rust_target }}" --bin karsi-verify
 
       - name: Ensure karsi-verify is executable

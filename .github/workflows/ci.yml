@@ -93,7 +93,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/release/karsi-verify
-          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+          key: karsi-verify-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
 
       - name: Setup Rust (cache miss only)
         id: rust
@@ -111,9 +111,9 @@ jobs:
             target/release/deps
             target/release/build
             target/release/.fingerprint
-          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Build karsi-verify (cache miss only)
         if: steps.verify_bin_cache.outputs.cache-hit != 'true'
@@ -197,9 +197,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: cargo-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-test-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            cargo-test-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Run Rust formatting, clippy, and workspace tests
         run: |
@@ -221,7 +221,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/release/karsi-verify
-          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+          key: karsi-verify-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
 
       - name: Setup Rust (cache miss only)
         id: rust
@@ -239,9 +239,9 @@ jobs:
             target/release/deps
             target/release/build
             target/release/.fingerprint
-          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Build karsi-verify (cache miss only)
         if: steps.verify_bin_cache.outputs.cache-hit != 'true'
@@ -292,7 +292,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/release/karsi-verify
-          key: karsi-verify-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
+          key: karsi-verify-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**') }}
 
       - name: Setup Rust (cache miss only)
         id: rust
@@ -310,9 +310,9 @@ jobs:
             target/release/deps
             target/release/build
             target/release/.fingerprint
-          key: cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-rel-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            cargo-rel-v1-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Build karsi-verify (cache miss only)
         if: steps.verify_bin_cache.outputs.cache-hit != 'true'

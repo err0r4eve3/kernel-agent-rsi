@@ -91,6 +91,7 @@ func cmdProfile(args []string) error {
 			},
 			ExplicitBackend: "auto",
 			CacheDir:        *cacheDir,
+			SearchRoots:     fs.Args(),
 		})
 		observeCLIRead(cctx, hasCamp, "profile_analyze", map[string]any{"backend": *backend, "parse_file": *parseFile}, res)
 		return printJSON(res)

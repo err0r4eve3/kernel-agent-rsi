@@ -269,37 +269,109 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 	}
 	stepsByRun := make(map[string][]CorpusStep)
 	for _, st := range existingSteps {
-		stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
+		origVis := st.Visibility
 		if st.BlobRelPath != "" {
-			if raw, berr := ReadCorpusBlob(c.datasetAbs, st.Visibility, st.BlobRelPath, st.SourceSHA256); berr == nil {
+			if raw, berr := ReadCorpusBlob(c.datasetAbs, origVis, st.BlobRelPath, st.SourceSHA256); berr == nil {
 				c.addSourceBytes(st.BlobRelPath, st.SourceExt, raw)
 			}
 		}
 		if st.ParentBlobRelPath != "" {
-			if raw, berr := ReadCorpusBlob(c.datasetAbs, st.Visibility, st.ParentBlobRelPath, st.ParentSHA256); berr == nil {
+			if raw, berr := ReadCorpusBlob(c.datasetAbs, origVis, st.ParentBlobRelPath, st.ParentSHA256); berr == nil {
 				c.addSourceBytes(st.ParentBlobRelPath, st.SourceExt, raw)
 			}
 		}
+		st.Visibility = ""
+		st.OperatorID = inferOperatorName(st.OperatorID, st.RunID)
+		stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
 	}
+	renamedRunID := make(map[string]string)
 	for _, r := range existingRuns {
 		if replaceCampaignID != "" && r.RunID == replaceCampaignID {
 			continue
+		}
+		oldID := r.RunID
+		r.MachineID = rePxAlias.ReplaceAllString(r.MachineID, "metax-n260")
+		if r.Visibility != VisibilityPrivate || isLegacyPromotableHardwareRun(r, oldID) {
+			r.Visibility = ""
+		}
+		if r.Visibility == "" && r.RunID == "kb-evidence-registry-private" && classifyVisibility(r.ArchTag, r.MachineID, "kb_evidence_multi_op", r.ProvenanceSources...) == VisibilityPublic {
+			r.RunID = "kb-evidence-registry"
+			r.OperatorID = "kb_evidence_multi_op"
+			renamedRunID[oldID] = r.RunID
+		} else {
+			r.OperatorID = inferOperatorName(r.OperatorID, r.RunID)
+			if r.Visibility == "" && strings.HasSuffix(r.RunID, "-private") && classifyVisibility(r.ArchTag, r.MachineID, r.OperatorID, r.ProvenanceSources...) == VisibilityPublic {
+				r.RunID = strings.TrimSuffix(r.RunID, "-private")
+				renamedRunID[oldID] = r.RunID
+			}
+		}
+		steps := stepsByRun[oldID]
+		if newID, ok := renamedRunID[oldID]; ok {
+			for i := range steps {
+				steps[i].RunID = newID
+			}
 		}
 		inlineCnt := 0
 		if r.HasDBInlineSources {
 			inlineCnt = 1
 		}
+		if prev, exists := c.runs[r.RunID]; exists {
+			prev.run.MeasurementCount += r.MeasurementCount
+			for _, p := range r.ProvenanceSources {
+				if !slices.Contains(prev.run.ProvenanceSources, p) {
+					prev.run.ProvenanceSources = append(prev.run.ProvenanceSources, p)
+				}
+			}
+			prev.steps = append(prev.steps, steps...)
+			continue
+		}
 		c.runs[r.RunID] = &runBundle{
 			run:          r,
-			steps:        stepsByRun[r.RunID],
+			steps:        steps,
 			fromSQLite:   r.RecordKind == RecordKindCampaign,
 			dbInlineSrcs: inlineCnt,
 		}
 	}
 	for _, m := range existingMeas {
+		m.MachineID = rePxAlias.ReplaceAllString(m.MachineID, "metax-n260")
+		if m.Visibility == VisibilityPrivate {
+			if _, promoted := renamedRunID[m.RunID]; promoted || verify.InferBackendFromArch(m.ArchTag) == "maca" {
+				if !verify.IsRestrictedArch(m.ArchTag) && !valueHasRestrictedContent(m.Metrics) {
+					m.Visibility = VisibilityPublic
+				}
+			}
+		} else {
+			m.Visibility = VisibilityPublic
+		}
+		if m.RunID != "kb-evidence-registry-private" && m.RunID != "kb-evidence-registry" {
+			m.OperatorID = inferOperatorName(m.OperatorID, m.RunID)
+		}
+		if newID, ok := renamedRunID[m.RunID]; ok {
+			oldPrefix := m.RunID + ":"
+			m.RunID = newID
+			if strings.HasPrefix(m.MeasID, oldPrefix) {
+				m.MeasID = newID + ":" + strings.TrimPrefix(m.MeasID, oldPrefix)
+			}
+		}
 		c.meas[m.MeasID] = m
 	}
 	return prevCat.ScannedRoots, nil
+}
+
+func isLegacyPromotableHardwareRun(r CorpusRun, oldID string) bool {
+	if verify.IsRestrictedArch(r.ArchTag) || verify.IsRestrictedArch(r.MachineID) || verify.IsRestrictedArch(oldID) || verify.IsRestrictedArch(r.Conclusion) {
+		return false
+	}
+	if oldID == "kb-evidence-registry-private" || verify.InferBackendFromArch(r.ArchTag) == "maca" {
+		return true
+	}
+	low := strings.ToLower(r.ArchTag + " " + r.MachineID + " " + oldID)
+	for _, kw := range []string{"xcore", "n260", "c500", "c550", "c600", "maca", "metax"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // ArchiveCampaignToDataset incrementally archives or updates a single closed campaign into datasetDir.
@@ -1198,6 +1270,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 			}
 		}
 		r.Visibility = vis
+		b.run.Visibility = vis
 
 		// Materialize referenced blobs into the matching partition.
 		fullSteps := 0
@@ -1226,8 +1299,8 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 				}
 			}
 			if vis == VisibilityPublic {
-				st.RunID = reWinHomeAlias.ReplaceAllString(st.RunID, "amd-rx7900xtx")
-				st.StepID = reWinHomeAlias.ReplaceAllString(st.StepID, "amd-rx7900xtx")
+				st.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(st.RunID, "amd-rx7900xtx"), "metax-n260")
+				st.StepID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(st.StepID, "amd-rx7900xtx"), "metax-n260")
 				st.OperatorID = sanitizePublicText(st.OperatorID)
 				st.Hypothesis = sanitizePublicText(st.Hypothesis)
 				st.DiffHunk = sanitizePublicText(st.DiffHunk)
@@ -1255,7 +1328,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 
 		sort.Strings(r.ProvenanceSources)
 		if vis == VisibilityPublic {
-			r.RunID = reWinHomeAlias.ReplaceAllString(r.RunID, "amd-rx7900xtx")
+			r.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(r.RunID, "amd-rx7900xtx"), "metax-n260")
 			r.OperatorID = sanitizePublicText(r.OperatorID)
 			cleanProvs := make([]string, 0, len(r.ProvenanceSources))
 			for _, p := range r.ProvenanceSources {
@@ -1292,6 +1365,9 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		m := c.meas[id]
 		m.Schema = CorpusSchemaV1
 		vis := m.Visibility
+		if vis == "" {
+			vis = VisibilityPublic
+		}
 		if b, ok := c.runs[m.RunID]; ok && b.run.Visibility == VisibilityPrivate {
 			vis = VisibilityPrivate
 		}
@@ -1300,8 +1376,8 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		}
 		m.Visibility = vis
 		if vis == VisibilityPublic {
-			m.RunID = reWinHomeAlias.ReplaceAllString(m.RunID, "amd-rx7900xtx")
-			m.MeasID = reWinHomeAlias.ReplaceAllString(m.MeasID, "amd-rx7900xtx")
+			m.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(m.RunID, "amd-rx7900xtx"), "metax-n260")
+			m.MeasID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(m.MeasID, "amd-rx7900xtx"), "metax-n260")
 			m.OperatorID = sanitizePublicText(m.OperatorID)
 			m.Protocol = sanitizePublicText(m.Protocol)
 			m.SourceFile = sanitizePublicPath(c.wsRoot, m.SourceFile)

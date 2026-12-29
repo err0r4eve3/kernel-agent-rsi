@@ -57,10 +57,11 @@ func TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite(t *testing.T) {
 		t.Fatalf("expected rsi harvest to reject foreign --arm flag, got err=%v out=%s", badErr, badOut)
 	}
 
-	// Plant a mixed JSONL with array-typed restricted arch AND nested slice of /root/... paths to verify CLI isolation.
+	// Plant a mixed JSONL with public MACA arch, explicit nda-private marker, AND nested slice of /root/... paths to verify CLI transparency + NDA isolation.
 	rootSlash := "/" + "root/secret_karsi/worker.py"
 	mixedJSONL := strings.Join([]string{
 		`{"lesson":"C600 WSM cliff","arch":["xcore1500","c600","maca"],"operators":"mla_paged_decode","evidence":"131072 B"}`,
+		`{"lesson":"NDA prototype check","arch":["nda-private"],"operators":"proto_op","evidence":"internal"}`,
 		`{"lesson":"RDNA3 stall check","arch":["gfx1100"],"operators":"rms_norm","procs":[{"pid":12,"cmd":"python3 ` + rootSlash + `"}]}`,
 	}, "\n") + "\n"
 	f.write("campaigns/mixed_lessons.jsonl", mixedJSONL)

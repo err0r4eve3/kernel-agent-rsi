@@ -80,7 +80,7 @@ fi
 cat > "$STAGE/README.md" <<'EOF'
 # KARSI-Corpus & KARSI-Bench
 
-Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi](https://github.com/err0r4eve3/kernel-agent-rsi), covering heterogeneous GPU kernel optimization (`sm_80`, `sm_89`, `gfx1100`), evaluator anti-cheat and timing-bias calibration, and multi-turn attribution trajectories.
+Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi](https://github.com/err0r4eve3/kernel-agent-rsi), covering heterogeneous GPU kernel optimization (`sm_80`, `sm_89`, `gfx1100`, `xcore1000`, `xcore1020`, `xcore1500`), evaluator anti-cheat and timing-bias calibration, and multi-turn attribution trajectories.
 
 ## Directory Layout
 
@@ -106,10 +106,10 @@ From the `kernel-agent-rsi` repository:
 ```
 EOF
 
-# 3. Final gate: native Rust leak-check + restricted-term grep across the entire staged repository.
+# 3. Final gate: native Rust leak-check + personal host/alias grep across the entire staged repository.
 "$BIN" leak-check "$STAGE" > /dev/null
-if grep -r -i -E '\b(metax|maca|xcore[0-9]*|c500|c550|c600|n260|mxcc|mcprofiler|mctracer|mcruntime|hygon|__builtin_mxc_|winhome|error4ever)\b' "$STAGE/public" "$STAGE/benchmarks" "$STAGE/dataset-catalog.json" "$STAGE/README.md" >/dev/null 2>&1; then
-  echo "ABORT: restricted hardware or host identifier detected in staged public repo" >&2
+if grep -r -i -E '\b(nda-private|restricted-private|px-ts|px-wan|px-mxfae|artex|winhome|winschool|meowbox|fiberstate|ovhkelee|ocichuncheon|homeserver|error4ever|daniel)\b' "$STAGE/public" "$STAGE/benchmarks" "$STAGE/dataset-catalog.json" "$STAGE/README.md" >/dev/null 2>&1; then
+  echo "ABORT: personal host alias or explicit nda-private marker detected in staged public repo" >&2
   exit 1
 fi
 

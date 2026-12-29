@@ -331,6 +331,9 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 				lines = append(lines, fmt.Sprintf("[KP19] Target backend is %q (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; use portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*).", backend))
 			}
 		}
+		if oc := cfg.resolveOperatorContract(); oc != nil {
+			lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
+		}
 		return lines
 	}
 	lines := []string{
@@ -343,6 +346,9 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 			"[KP29-KP31] mxcc C++ hazards: never index 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]) with runtime ks&1 (~10x local spill — unroll compile-time 0/1 literals); bracket partial __builtin_mxc_arrive_gvmcnt(N>0) with asm volatile(\"\") (STOP_REORDERING) and never mix synchronous scalar loads into async gvmcnt queues; pass only 1 arg to __launch_bounds__(maxThreads); preserve required snop 0 MMA-VALU hazard barriers.",
 			"[Eval/Graph] Preallocate all workspace/align/output tensors outside hot forward calls for poisoned Graph replay bitwise QA; treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives (2-CTA register clamping without VALU||MMA dual-issue is net-negative).",
 		)
+	}
+	if oc := cfg.resolveOperatorContract(); oc != nil {
+		lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
 	}
 	return lines
 }
@@ -471,6 +477,11 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err := inspectOnce(ctx, db, a.Campaign, cfg, l.Dir); err != nil {
 		return nil, err
 	}
+	if shouldEnsureCampaignContract(s.Root, spec.Optimize) {
+		if _, _, cerr := s.EnsureCampaignContract(ctx, a.Campaign, "", ""); cerr != nil {
+			recordEngineRSIFailure(ctx, db, a.Campaign, "contract:start_ensure_failed", cerr)
+		}
+	}
 	if !store.IsDisabledPath(spec.Optimize.MemoryRoot) {
 		warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
 		if oWarm, closeWarm, werr := s.open(ctx, a.Campaign); werr == nil {
@@ -493,6 +504,7 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if !ok {
 		return rawView, nil
 	}
+	spec.Optimize.StateFile = filepath.Join(l.Dir, "state.json")
 	view.T0Redlines = buildT0Redlines(spec.Optimize)
 	if len(view.T0Redlines) > 0 {
 		redlineHint := fmt.Sprintf("Campaign %s locked on arch=%q (objective=%s, same-hash score after quick is free, first %d T0 zero-GPU rejects exempted). Hard T0 redlines: %s",

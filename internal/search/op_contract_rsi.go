@@ -51,10 +51,19 @@ func (c OptimizeConfig) runtimeRootDir() string {
 
 func (c OptimizeConfig) resolveOperatorContract() *harness.OperatorContract {
 	task := strings.TrimSpace(c.taskName)
+	if task == "" && strings.TrimSpace(c.originControlPath) != "" {
+		task = memory.CanonicalTaskName(c.originControlPath)
+	}
 	if task == "" {
 		task = memory.CanonicalTaskName(c.ControlPath)
 	}
-	return harness.DiscoverOperatorContractOrNil(c.runtimeRootDir(), c.ControlPath, task)
+	root := c.runtimeRootDir()
+	if strings.TrimSpace(c.originControlPath) != "" {
+		if oc := harness.DiscoverOperatorContractOrNil(root, c.originControlPath, task); oc != nil {
+			return oc
+		}
+	}
+	return harness.DiscoverOperatorContractOrNil(root, c.ControlPath, task)
 }
 
 // ExtractAndGateOperatorContract extracts formal preconditions and deterministic micro-counterexamples
@@ -222,6 +231,28 @@ func stripMarkdownFence(s string) string {
 	return strings.TrimSpace(s)
 }
 
+func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
+	if store.IsDisabledPath(root) {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("KARSI_CONTRACT_MODEL")) != "" &&
+		(strings.TrimSpace(os.Getenv("KARSI_LLM_BASE_URL")) != "" || strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")) != "") {
+		return true
+	}
+	task := holdoutTask(cfg)
+	if task == "" {
+		task = memory.CanonicalTaskName(cfg.ControlPath)
+	}
+	if task == "" {
+		return false
+	}
+	if _, err := os.Stat(store.ContractPath(root, task)); err == nil {
+		return false
+	}
+	shipped, _, err := harness.DiscoverOperatorContract("", cfg.ControlPath, task)
+	return err == nil && shipped != nil
+}
+
 // EnsureCampaignContract promotes a shipped operator contract or extracts an S0 contract via internal/gateway
 // into <root>/contracts/<task>.json after passing zero-FP verification against baseline and known champions.
 func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID, baseURL, model string) (*harness.OperatorContract, string, error) {
@@ -253,10 +284,14 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	if _, serr := os.Stat(ctrlPath); serr != nil {
 		ctrlPath = o.baseline
 	}
-	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 
-	// 1. Check shipped adapter contracts first and copy into <root>/contracts/<task>.json after 0-FP verification.
-	if shipped, shippedPath, derr := harness.DiscoverOperatorContract("", o.baseline, task); derr == nil && shipped != nil && shippedPath != runtimePath {
+	// 1. Check colocated or shipped adapter contracts first and copy into <root>/contracts/<task>.json after 0-FP verification.
+	shipped, shippedPath, derr := harness.DiscoverOperatorContract("", o.spec.Optimize.ControlPath, task)
+	if (derr != nil || shipped == nil) && o.baseline != o.spec.Optimize.ControlPath {
+		shipped, shippedPath, derr = harness.DiscoverOperatorContract("", o.baseline, task)
+	}
+	if derr == nil && shipped != nil && shippedPath != runtimePath {
+		champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 		if verr := harness.VerifyContractZeroFP(ctx, shipped, ctrlPath, champs, filepath.Join(o.Dir, "eval")); verr == nil {
 			saved, werr := harness.SaveOperatorContract(runtimePath, *shipped)
 			if werr != nil {
@@ -281,6 +316,7 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(model) == "" {
 		return nil, "", nil
 	}
+	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 	saved, path, err := ExtractAndGateOperatorContract(ctx, ContractExtractOptions{
 		RuntimeRoot:   s.Root,
 		Task:          task,

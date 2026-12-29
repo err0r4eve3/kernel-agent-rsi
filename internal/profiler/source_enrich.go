@@ -85,16 +85,27 @@ func normalizeSearchRoots(roots []string) []string {
 
 func collectDefaultSearchRoots(cfg RunConfig) []string {
 	var roots []string
+	roots = append(roots, cfg.searchRoots...)
 	if strings.TrimSpace(cfg.WorkDir) != "" {
 		roots = append(roots, cfg.WorkDir)
 	}
 	if strings.TrimSpace(cfg.ParseFile) != "" {
 		roots = append(roots, cfg.ParseFile)
 	}
-	if len(roots) == 0 {
-		if wd, err := os.Getwd(); err == nil && wd != "" {
-			roots = append(roots, wd)
+	for _, arg := range cfg.Command {
+		a := strings.TrimSpace(arg)
+		if a == "" || strings.HasPrefix(a, "-") {
+			continue
 		}
+		switch strings.ToLower(filepath.Ext(a)) {
+		case ".py", ".cu", ".cuh", ".hip", ".maca", ".c", ".cc", ".cpp", ".h", ".hpp":
+			if _, err := os.Stat(a); err == nil {
+				roots = append(roots, a)
+			}
+		}
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		roots = append(roots, wd)
 	}
 	return roots
 }

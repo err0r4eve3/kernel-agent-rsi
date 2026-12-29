@@ -49,6 +49,7 @@ type RunConfig struct {
 	Family         string
 	Cases          []string
 	Verifier       *verify.Client
+	searchRoots    []string
 }
 
 type kernelTraceHint struct {

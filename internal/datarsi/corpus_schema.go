@@ -204,9 +204,10 @@ var (
 	rePrivKeyHdr     = regexp.MustCompile(`-----B` + `EGIN [A-Z0-9 ]*P` + `RIVATE KEY-----`)
 	reSSHPassCmd     = regexp.MustCompile(`(?i)\bssh` + `pass\s+-p\b`)
 	reIPv4Literal    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
-	reRestrictedTerm = regexp.MustCompile(`(?i)(?:\bc600\b|\bc500\b|\bc550\b|\bn260\b|\bxcore\d*\b|\bmaca\b|\bmetax\b|\bmxc\d*\b|\bhygon\b|local-hw|\bpx-ts\b|__builtin_mxc_|\bmcruntime\b|\bmctracer\b|\bmcprofiler\b|\bmxprof\b)`)
+	reRestrictedTerm = regexp.MustCompile(`(?i)\b(?:nda-private|restricted-private)\b`)
 	reWinHomeAlias   = regexp.MustCompile(`(?i)win` + `home(?:-rx7900xtx)?`)
-	reFleetAlias     = regexp.MustCompile(`(?i)\b(?:win` + `school|meow` + `box(?:jp)?|fiber` + `state|ovh` + `kelee(?:ca)?|oci` + `chuncheon|home` + `server|cat-` + `infra|error\.` + `moe|foss` + `you|tail` + `abe0f7|karsi\.internal)\b`)
+	rePxAlias        = regexp.MustCompile(`(?i)(?:px-` + `ts(?:-n260)?|\bpx-` + `wan\b|\bpx-` + `mxfae\b|\blenovo-px-sha-gpu\b)`)
+	reFleetAlias     = regexp.MustCompile(`(?i)\b(?:win` + `school|meow` + `box(?:jp)?|fiber` + `state|ovh` + `kelee(?:ca)?|oci` + `chuncheon|home` + `server|cat-` + `infra|error\.` + `moe|foss` + `you|tail` + `abe0f7|karsi\.internal|ar` + `tex|c501|error` + `4ever|dan` + `iel)\b`)
 )
 
 func classifyVisibility(archTag, machineID, operatorID string, paths ...string) string {
@@ -217,10 +218,6 @@ func classifyVisibility(archTag, machineID, operatorID string, paths ...string) 
 	}
 	for _, p := range paths {
 		if verify.IsRestrictedArch(p) || reRestrictedTerm.MatchString(p) {
-			return VisibilityPrivate
-		}
-		low := strings.ToLower(p)
-		if strings.Contains(low, "artex") || strings.Contains(low, "mistral-infra") {
 			return VisibilityPrivate
 		}
 	}
@@ -302,6 +299,7 @@ func sanitizePublicText(s string) string {
 	out = reSSHPassCmd.ReplaceAllString(out, "<redacted-cmd>")
 	out = reIPv4Literal.ReplaceAllString(out, "<ip>")
 	out = reWinHomeAlias.ReplaceAllString(out, "amd-rx7900xtx")
+	out = rePxAlias.ReplaceAllString(out, "metax-n260")
 	out = reFleetAlias.ReplaceAllString(out, "<host>")
 	if reAbsHomePath.MatchString(out) || reSecretToken.MatchString(out) {
 		out = store.Redact(out, nil)

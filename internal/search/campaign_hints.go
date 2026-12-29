@@ -128,7 +128,7 @@ func matchRelatedEpisodes(memRoot, arch, holdout, excludeID, family, diagText st
 			ID:      h.ep.ID,
 			Family:  h.ep.Family,
 			Verdict: h.ep.Verdict,
-			Summary: compactRecentField(h.ep.Summary, 160, "..."),
+			Summary: compactRecentField(h.ep.Lesson(96), 180, "..."),
 		})
 	}
 	return out
@@ -230,6 +230,21 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 		dirty = true
 		hints = append(hints, "[ActiveFriction] "+v.ActiveFrictions[0])
 	}
+	activeProf := strings.TrimSpace(v.BestProfile)
+	if activeProf == "" {
+		activeProf = strings.TrimSpace(v.Parent.Profile)
+	}
+	if activeProf == "" {
+		activeProf = strings.TrimSpace(v.BaselineProfile)
+	}
+	if npKernel, npKind, ok := extractNonPatchableHotspot(activeProf); ok && wm["patchability:"+npKind].Step == 0 {
+		wm["patchability:"+npKind] = watermarkEntry{LastCount: 1, Step: 1}
+		dirty = true
+		hints = append(hints, fmt.Sprintf(
+			"[Patchability] Hotspot %s is a precompiled non-patchable library kernel [%s] with Amdahl ceiling 1.0x. Focus edits on patchable kernels or fuse/replace the host dispatch site via campaign_submit(path=<kernel>, parent=%q, purpose=\"quick\")",
+			npKernel, npKind, v.Parent.ID,
+		))
+	}
 	if len(v.AnchorCases) > 0 && wm["anchors:fast"].Step == 0 {
 		wm["anchors:fast"] = watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}
 		dirty = true
@@ -319,6 +334,19 @@ func formatSpillEliminationHint(subID string, nSpills, nRegs int, isTriton bool,
 	)
 }
 
+var reNonPatchableHotspot = regexp.MustCompile(`(?m)^\s*([^\n:]+):\s*bottleneck=[^\n]*\[non_patchable=([a-zA-Z0-9_.-]+)\]`)
+
+func extractNonPatchableHotspot(profileText string) (kernelName, kind string, ok bool) {
+	if !strings.Contains(profileText, "[non_patchable=") {
+		return "", "", false
+	}
+	m := reNonPatchableHotspot.FindStringSubmatch(profileText)
+	if len(m) < 3 {
+		return "", "", false
+	}
+	return strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), true
+}
+
 // buildSubmissionHintsWithContext produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
 func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
 	if !s.Terminal() {
@@ -383,7 +411,12 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			))
 		} else if verdict != "NO_GAIN" {
 			prof := submissionProfileWithDir(o.Dir, s)
-			if prof == "" || (extractProfileTierBadge(prof) == "compiler_static" && hasVendorProfiler) {
+			if npKernel, npKind, ok := extractNonPatchableHotspot(prof); ok {
+				hints = append(hints, fmt.Sprintf(
+					"[Patchability] Submission %s hotspot %s is a precompiled non-patchable library kernel [%s] with Amdahl ceiling 1.0x. Fuse or replace the host dispatch site rather than tuning launch flags: campaign_submit(path=%q, parent=%q, purpose=\"quick\")",
+					s.ID, npKernel, npKind, srcPath, parent,
+				))
+			} else if prof == "" || (extractProfileTierBadge(prof) == "compiler_static" && hasVendorProfiler) {
 				hints = append(hints, fmt.Sprintf(
 					"Submission %s was slower (%s) without a timeline/PMU hotspot profile. To pinpoint which sub-kernel %% share or stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%q, parent=%q, purpose=\"quick\", profile=true)",
 					s.ID, verdict, srcPath, parent,

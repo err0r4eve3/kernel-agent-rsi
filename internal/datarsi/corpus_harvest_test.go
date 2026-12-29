@@ -147,12 +147,12 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 		"sources/._" + candSHA + ".py": "appledouble-garbage",
 	})
 
-	// 2. Create a restricted C600 / xcore1500 evidence file that MUST land in private/.
-	privEvDir := filepath.Join(scanRoot, "c600-exp")
-	if err := os.MkdirAll(privEvDir, 0o755); err != nil {
+	// 2. Create a C600 / xcore1500 evidence file (MUST also be public & transparent) and an explicit nda-private sentinel file (MUST land in private/).
+	c600EvDir := filepath.Join(scanRoot, "c600-exp")
+	if err := os.MkdirAll(c600EvDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(privEvDir, "c600-day0.json"), []byte(`{
+	if err := os.WriteFile(filepath.Join(c600EvDir, "c600-day0.json"), []byte(`{
 		"schema": "karsi-evidence/v1",
 		"episode_id": "c600-day0-test",
 		"date": "2026-12-24",
@@ -160,8 +160,76 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 	}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	privEvDir := filepath.Join(scanRoot, "nda-private-exp")
+	if err := os.MkdirAll(privEvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(privEvDir, "nda-day0.json"), []byte(`{
+		"schema": "karsi-evidence/v1",
+		"episode_id": "nda-private-test",
+		"date": "2026-12-24",
+		"device": {"arch": "nda-private", "device_name": "NDA Prototype"}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-	// 3. Create a rank-reversal timing control JSONL.
+	// 3. Create a public N260 / xcore1020 SQLite campaign (with px-ts host alias and MACA .cu source)
+	//    and verify it lands in public/ with host alias sanitized to metax-n260.
+	n260Src := "#include <cuda_runtime.h>\n__global__ void n260_fast(float* x) { x[threadIdx.x] *= 2.0f; }\n"
+	n260SHA := sha256HexBytes([]byte(n260Src))
+	n260DBPath := filepath.Join(scanRoot, "px-ts-n260", "campaigns.db")
+	n260DB, err := store.Open(n260DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n260DB.CreateCampaign(ctx, store.Campaign{ID: "n260-op4-v2c0", Name: "n260-op4-v2c0", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n260DB.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "n260-op4-v2c0",
+		ConfigJSON:     `{"_op":"op4_lightning_indexer","hardware_profile_id":"n260-xcore1020","kb_holdout_same_task":false}`,
+		BaselineSHA256: n260SHA,
+		StartedAt:      "2026-12-29T01:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n260SrcDir := filepath.Join(scanRoot, "px-ts-n260", "n260-op4-v2c0", "sources")
+	if err := os.MkdirAll(n260SrcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(n260SrcDir, n260SHA+".cu"), []byte(n260Src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n260Sub, _, err := n260DB.ReserveSubmission(ctx, store.Submission{
+		ID:           "n260-op4-v2c0-s0001",
+		CampaignID:   "n260-op4-v2c0",
+		DedupKey:     "dk-n260-1",
+		Attempt:      1,
+		Purpose:      "score",
+		ParentID:     "root",
+		ParentSHA256: n260SHA,
+		SourceSHA256: n260SHA,
+		SourceExt:    ".cu",
+		Family:       "wave64",
+		Hypothesis:   "wave64 reduction on px-ts /opt/llm/karsi-n260",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n260DB.FinishSubmission(ctx, n260Sub.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  1200,
+		ResultJSON: `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":80.0,"geomean_speedup":5.0}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n260Champ := n260Sub.ID
+	if err := n260DB.UpdateCampaignProgress(ctx, "n260-op4-v2c0", &n260Champ, 0, "closed", &reason, "2026-12-29T01:05:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	_ = n260DB.Close()
+
+	// 4. Create a rank-reversal timing control JSONL.
 	timingDir := filepath.Join(scanRoot, "2026-12-29-bias-rank-reversal")
 	if err := os.MkdirAll(timingDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -187,11 +255,11 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 	if len(cat.UnparsedErrors) != 0 {
 		t.Fatalf("unexpected unparsed errors: %v", cat.UnparsedErrors)
 	}
-	if cat.BackfilledSourceCampaigns != 1 || cat.FullSourceCampaigns != 1 {
-		t.Fatalf("expected 1 backfilled full-source campaign, got catalog=%+v", cat)
+	if cat.BackfilledSourceCampaigns != 2 || cat.FullSourceCampaigns != 2 {
+		t.Fatalf("expected 2 backfilled full-source campaigns, got catalog=%+v", cat)
 	}
-	if cat.PrivateRuns != 1 || cat.PublicRuns != 2 {
-		t.Fatalf("expected 2 public runs and 1 private run, got pub=%d priv=%d", cat.PublicRuns, cat.PrivateRuns)
+	if cat.PrivateRuns != 1 || cat.PublicRuns != 4 {
+		t.Fatalf("expected 4 public runs (incl. xcore1020 & xcore1500) and 1 explicit nda-private run, got pub=%d priv=%d", cat.PublicRuns, cat.PrivateRuns)
 	}
 	if err := VerifyCorpusIntegrity(datasetDir); err != nil {
 		t.Fatalf("VerifyCorpusIntegrity: %v", err)
@@ -201,20 +269,29 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pubSteps) != 2 {
-		t.Fatalf("expected 2 public steps, got %d", len(pubSteps))
+	if len(pubSteps) != 3 {
+		t.Fatalf("expected 3 public steps, got %d", len(pubSteps))
 	}
+	foundN260 := false
 	for _, st := range pubSteps {
-		if strings.Contains(st.Hypothesis, "/root/") || strings.Contains(st.Hypothesis, "10.20.30.40") {
-			t.Fatalf("public step leaked host path or IP: %q", st.Hypothesis)
+		if strings.Contains(st.Hypothesis, "/root/") || strings.Contains(st.Hypothesis, "/opt/") || strings.Contains(st.Hypothesis, "px-ts") || strings.Contains(st.Hypothesis, "10.20.30.40") {
+			t.Fatalf("public step leaked host path, alias, or IP: %q", st.Hypothesis)
 		}
 		gotBytes, berr := ReadCorpusBlob(datasetDir, VisibilityPublic, st.BlobRelPath, st.SourceSHA256)
 		if berr != nil {
 			t.Fatalf("ReadCorpusBlob: %v", berr)
 		}
-		if string(gotBytes) != candSrc {
+		if st.RunID == "n260-op4-v2c0" {
+			foundN260 = true
+			if st.ArchTag != "xcore1020" || st.OperatorID != "dsa_lightning_indexer" || string(gotBytes) != n260Src {
+				t.Fatalf("unexpected N260 public step: %+v", st)
+			}
+		} else if string(gotBytes) != candSrc {
 			t.Fatalf("recovered blob mismatch: got %q", string(gotBytes))
 		}
+	}
+	if !foundN260 {
+		t.Fatal("expected n260-op4-v2c0 step in public partition")
 	}
 
 	// Delete the raw scratch folder completely, then run HarvestCorpus on a brand-new empty root:

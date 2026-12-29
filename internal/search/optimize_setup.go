@@ -642,12 +642,23 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 		CacheDir:         cacheDir,
 		Readiness:        readinessOverride,
 		ProbeRegistry:    r.probeReg,
+		SearchRoots:      r.profileSearchRoots(srcPath),
 		AdapterProfileFn: adapterFn,
 	})
 	if strings.TrimSpace(res.Summary) == "" {
 		return "none", "", res.Reason
 	}
 	return res.BackendUsed, res.Summary, ""
+}
+
+func (r *optimizeRun) profileSearchRoots(srcPath string) []string {
+	var roots []string
+	for _, p := range []string{srcPath, r.cfg.originControlPath, r.cfg.ControlPath} {
+		if strings.TrimSpace(p) != "" {
+			roots = append(roots, p)
+		}
+	}
+	return roots
 }
 
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore

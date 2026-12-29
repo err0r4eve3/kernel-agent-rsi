@@ -125,6 +125,9 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	if cfg.taskName == "" {
 		cfg.taskName = memory.CanonicalTaskName(cfg.ControlPath)
 	}
+	if cfg.originControlPath == "" {
+		cfg.originControlPath = cfg.ControlPath
+	}
 	cfg.ControlPath = l.SourcePath(baselineSHA, filepath.Ext(cfg.ControlPath))
 	cfg.StateFile = filepath.Join(l.Dir, "state.json")
 	cfg.OutputDir = filepath.Join(l.Dir, "eval")

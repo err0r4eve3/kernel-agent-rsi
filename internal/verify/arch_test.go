@@ -82,3 +82,16 @@ func TestClassifyArch(t *testing.T) {
 		t.Error("ArchFamilyCovers has a wrong family")
 	}
 }
+
+func TestIsRestrictedArch(t *testing.T) {
+	for _, pub := range []string{"xcore1000", "xcore1020", "xcore1500", "MetaX N260", "MXC600-A", "c500", "c600", "maca", "gfx1100", "sm_89", "sm_80", ""} {
+		if IsRestrictedArch(pub) {
+			t.Errorf("IsRestrictedArch(%q) = true, want false (public)", pub)
+		}
+	}
+	for _, priv := range []string{"nda-private", "restricted-private"} {
+		if !IsRestrictedArch(priv) {
+			t.Errorf("IsRestrictedArch(%q) = false, want true (restricted)", priv)
+		}
+	}
+}

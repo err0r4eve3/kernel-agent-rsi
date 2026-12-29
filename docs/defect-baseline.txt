@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 223
+# legacy: 222
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -122,7 +122,6 @@ D2 main.demoProfiler -> WriteFile #2
 D2 main.memoryEpisodeCmd -> ActiveKBScope
 D2 main.memoryEpisodeCmd -> RecordLookup
 D2 main.memoryEpisodeCmd -> RecordLookup #2
-D2 main.memoryEpisodeCmd -> RecordLookup #3
 D2 main.prestageWorkspaceBaseline -> WriteFile
 D2 main.setStopHookRollover -> WriteFileAtomic
 D2 main.syncWorkspaceParent -> WriteFile

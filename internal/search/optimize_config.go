@@ -85,6 +85,9 @@ type OptimizeConfig struct {
 	// taskName preserves the canonical operator task name before campaignRunConfig replaces ControlPath
 	// with the content-addressed sealed copy under <campaignDir>/sources/<sha256>.<ext>.
 	taskName string
+	// originControlPath preserves the original baseline file path before campaignRunConfig points
+	// ControlPath at the sealed content-addressed copy, so colocated contracts and source maps resolve.
+	originControlPath string
 
 	T1PruneMaxRegressionPct float64         `json:"-"`
 	T1PruneAuditRate        float64         `json:"-"`

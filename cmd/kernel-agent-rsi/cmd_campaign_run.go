@@ -975,13 +975,17 @@ finishLoop:
 			return errors.Join(runErr, err)
 		}
 		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
-			if autoRec, aerr := l.service.SettleAutonomousClose(ctx, l.campaign); aerr == nil {
-				rep.Autonomy = &autoRec
-				if !autoRec.AuditPassed || !autoRec.RetroLintPassed {
-					runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
+			autoRec := rep.Autonomy
+			if autoRec == nil {
+				if settled, aerr := l.service.SettleAutonomousClose(ctx, l.campaign); aerr == nil {
+					autoRec = &settled
+					rep.Autonomy = autoRec
+				} else {
+					runErr = errors.Join(runErr, aerr)
 				}
-			} else {
-				runErr = errors.Join(runErr, aerr)
+			}
+			if autoRec != nil && (!autoRec.AuditPassed || !autoRec.RetroLintPassed) {
+				runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
 			}
 			return errors.Join(runErr, printJSON(rep))
 		}
@@ -1104,13 +1108,17 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 			return errors.Join(runErr, err)
 		}
 		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
-			if autoRec, aerr := l.service.SettleAutonomousClose(ctx, winner.campaign); aerr == nil {
-				rep.Autonomy = &autoRec
-				if !autoRec.AuditPassed || !autoRec.RetroLintPassed {
-					runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
+			autoRec := rep.Autonomy
+			if autoRec == nil {
+				if settled, aerr := l.service.SettleAutonomousClose(ctx, winner.campaign); aerr == nil {
+					autoRec = &settled
+					rep.Autonomy = autoRec
+				} else {
+					runErr = errors.Join(runErr, aerr)
 				}
-			} else {
-				runErr = errors.Join(runErr, aerr)
+			}
+			if autoRec != nil && (!autoRec.AuditPassed || !autoRec.RetroLintPassed) {
+				runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
 			}
 			return errors.Join(runErr, printJSON(rep))
 		}

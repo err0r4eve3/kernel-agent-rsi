@@ -56,6 +56,7 @@ type CascadeConfig struct {
 	CacheDir         string // candidate cache dir inspected for lowered IR artifacts
 	Readiness        *probe.ProfilerReadiness
 	ProbeRegistry    *probe.Registry
+	SearchRoots      []string // optional kernel/workspace roots for TraceLens source resolution
 	AdapterProfileFn func() (backend, text, reason string)
 }
 
@@ -113,6 +114,7 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 				return probe.Report{Status: probe.StatusFail}, "", false
 			}
 			rc := cfg.Base
+			rc.searchRoots = cfg.SearchRoots
 			rc.Backend = cand.Backend
 			if rc.ProfilerBin == "" {
 				rc.ProfilerBin = cand.Binary

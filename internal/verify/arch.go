@@ -217,19 +217,11 @@ func InferBackendFromArch(archName string) string {
 	return ClassifyArch(archName).Backend
 }
 
-// IsRestrictedArch reports whether a hardware/environment label belongs to a restricted or non-public
-// architecture partition (such as MACA / xcore / C500 / C600 / N260 / Hygon / local-hw) that must remain
-// isolated inside the private dataset partition.
+// IsRestrictedArch reports whether a label carries an explicit NDA/private opt-in marker
+// ("nda-private" / "restricted-private"). All hardware architectures (CUDA sm_*, ROCm gfx*,
+// MACA C500/C550/C600/N260 xcore1000/xcore1020/xcore1500, CPU) are public once host paths,
+// credentials, and personal SSH aliases are sanitized.
 func IsRestrictedArch(name string) bool {
-	c := ClassifyArch(name)
-	if c.Backend == "maca" || c.Family == "hygon" || c.Family == "hcu" {
-		return true
-	}
-	low := strings.ToLower(name)
-	for _, kw := range []string{"n260", "c500", "c550", "c600", "xcore", "maca", "metax", "mxc", "hygon", "local-hw", "px-ts"} {
-		if strings.Contains(low, kw) {
-			return true
-		}
-	}
-	return false
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.Contains(low, "nda-private") || strings.Contains(low, "restricted-private")
 }

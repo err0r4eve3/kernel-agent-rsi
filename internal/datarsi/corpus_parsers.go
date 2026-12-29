@@ -117,15 +117,22 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 	var doc struct {
 		KBHoldoutSameTask bool   `json:"kb_holdout_same_task"`
 		Model             string `json:"model"`
+		UnderscoreModel   string `json:"_model"`
 		Operator          string `json:"operator"`
+		UnderscoreOp      string `json:"_op"`
 		TaskID            string `json:"task_id"`
+		HardwareProfileID string `json:"hardware_profile_id"`
 		ArchSpec          struct {
 			Name string `json:"name"`
 		} `json:"arch_spec"`
 		Optimize struct {
 			KBHoldoutSameTask bool   `json:"kb_holdout_same_task"`
+			Model             string `json:"model"`
+			UnderscoreModel   string `json:"_model"`
 			Operator          string `json:"operator"`
+			UnderscoreOp      string `json:"_op"`
 			TaskID            string `json:"task_id"`
+			HardwareProfileID string `json:"hardware_profile_id"`
 			ArchSpec          struct {
 				Name string `json:"name"`
 			} `json:"arch_spec"`
@@ -134,9 +141,9 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 	if json.Unmarshal([]byte(cfgJSON), &doc) != nil {
 		return "", "", "", false
 	}
-	arch = firstNonEmpty(doc.ArchSpec.Name, doc.Optimize.ArchSpec.Name)
-	op = firstNonEmpty(doc.Operator, doc.TaskID, doc.Optimize.Operator, doc.Optimize.TaskID)
-	model = strings.TrimSpace(doc.Model)
+	arch = firstNonEmpty(doc.ArchSpec.Name, doc.Optimize.ArchSpec.Name, doc.HardwareProfileID, doc.Optimize.HardwareProfileID)
+	op = firstNonEmpty(doc.Operator, doc.TaskID, doc.UnderscoreOp, doc.Optimize.Operator, doc.Optimize.TaskID, doc.Optimize.UnderscoreOp)
+	model = strings.TrimSpace(firstNonEmpty(doc.Model, doc.UnderscoreModel, doc.Optimize.Model, doc.Optimize.UnderscoreModel))
 	kbHoldout = doc.KBHoldoutSameTask || doc.Optimize.KBHoldoutSameTask
 	return arch, op, model, kbHoldout
 }
@@ -179,8 +186,8 @@ func inferArchFromPath(originPath, hint string) string {
 func inferMachineFromPath(originPath, archTag string) string {
 	low := strings.ToLower(originPath)
 	switch {
-	case strings.Contains(low, "px-ts") || strings.Contains(low, "n260"):
-		return "px-ts-n260"
+	case strings.Contains(low, "px-ts") || strings.Contains(low, "n260") || archTag == "xcore1020":
+		return "metax-n260"
 	case strings.Contains(low, "c600"):
 		return "c600-host"
 	case strings.Contains(low, "winhome") || archTag == "gfx1100":
@@ -198,16 +205,19 @@ var knownOperators = []string{
 	"mla_paged_decode",
 	"mla_decode_attention",
 	"dsa_sparse_attention",
+	"dsa_lightning_indexer",
 	"chunk_gated_delta_rule_state",
 	"chunk_delta_rule_output",
 	"gated_delta_rule_update",
 	"moe_topk_gating_softmax",
 	"ds_fp8_block_scale_moe_h7168",
 	"fp8_blockscale_fused_moe",
+	"mxfp4_grouped_moe",
 	"ds_fused_add_rmsnorm_h7168",
 	"dit_adaln_softcap_gate_residual",
 	"muse_swa_qknorm_gated_decode",
 	"fused_add_rms_norm",
+	"hc_rmsnorm_mix",
 	"fused_qk_rmsnorm",
 	"fused_qkv_rope",
 	"glm53_prefill_dense",
@@ -228,6 +238,20 @@ func inferOperatorName(candidates ...string) string {
 			if strings.Contains(low, op) {
 				return op
 			}
+		}
+		switch {
+		case strings.Contains(low, "op1_gated_delta_net") || strings.Contains(low, "n260-op1") || strings.Contains(low, "mech-op1"):
+			return "gated_delta_rule_update"
+		case strings.Contains(low, "op2_ssm_conv1d_silu") || strings.Contains(low, "n260-op2") || strings.Contains(low, "mech-op2"):
+			return "causal_conv1d"
+		case strings.Contains(low, "op3_dsa_sparse_fattn") || strings.Contains(low, "n260-op3") || strings.Contains(low, "mech-op3"):
+			return "dsa_sparse_attention"
+		case strings.Contains(low, "op4_lightning_indexer") || strings.Contains(low, "n260-op4") || strings.Contains(low, "mech-op4"):
+			return "dsa_lightning_indexer"
+		case strings.Contains(low, "op5_moe_mxfp4_grouped") || strings.Contains(low, "n260-op5") || strings.Contains(low, "mech-op5"):
+			return "mxfp4_grouped_moe"
+		case strings.Contains(low, "op6_hc_rmsnorm_mix") || strings.Contains(low, "n260-op6") || strings.Contains(low, "mech-op6"):
+			return "hc_rmsnorm_mix"
 		}
 		if strings.Contains(low, "cdro") {
 			return "chunk_delta_rule_output"

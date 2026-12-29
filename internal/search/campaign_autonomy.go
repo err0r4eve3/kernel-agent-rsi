@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -123,6 +124,10 @@ func (s *CampaignService) PrepareAutonomousRun(ctx context.Context, campaignID, 
 	return cleanup, contractPath, nil
 }
 
+var sharedAutonomyVerifier = sync.OnceValues(func() (*verify.Client, error) {
+	return verify.NewClient("")
+})
+
 // SettleAutonomousClose completes unattended post-campaign verification, dataset & benchmark manifest
 // indexing, and RL01-RL07 self-linted retro packet emission after Finish closes a campaign.
 func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID string) (AutonomousCloseReceipt, error) {
@@ -174,13 +179,12 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 	}
 
 	// Refresh unified dataset integrity & 3-track benchmark manifest when dataset records exist.
+	// BuildBenchmarkSuite already runs VerifyCorpusIntegrity upfront, avoiding duplicate blob hashing.
 	if strings.TrimSpace(s.Root) != "" && !store.IsDisabledPath(s.Root) {
 		dsDir := store.DatasetDir(s.Root)
 		if _, serr := os.Stat(filepath.Join(dsDir, "CATALOG.json")); serr == nil {
 			rec.DatasetDir = dsDir
-			if verr := datarsi.VerifyCorpusIntegrity(dsDir); verr != nil {
-				rec.Warnings = append(rec.Warnings, "dataset_verify: "+verr.Error())
-			} else if _, berr := bench.BuildBenchmarkSuite(bench.BenchmarkSuiteConfig{
+			if _, berr := bench.BuildBenchmarkSuite(bench.BenchmarkSuiteConfig{
 				DatasetDir: dsDir,
 				OutDir:     filepath.Join(dsDir, "benchmarks"),
 			}); berr == nil {
@@ -193,9 +197,8 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 
 	// Generate RL01-RL07 self-linted retro report under <campaignDir>/retro/ (outside sealed_manifests).
 	if strings.TrimSpace(s.Root) != "" && !store.IsDisabledPath(s.Root) && strings.TrimSpace(campDir) != "" {
-		vc, verr := verify.NewClient("")
-		if verr == nil {
-			defer vc.Close()
+		vc, verr := sharedAutonomyVerifier()
+		if verr == nil && vc != nil {
 			retroDir := filepath.Join(campDir, "retro")
 			pkt, _, rerr := datarsi.RunRetroPipeline(settleCtx, datarsi.RetroPipelineConfig{
 				DBPaths:          []string{store.CampaignsDBPath(s.Root)},
@@ -215,5 +218,30 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 			}
 		}
 	}
+	if strings.TrimSpace(campDir) != "" {
+		receiptDir := filepath.Join(campDir, "retro")
+		if merr := os.MkdirAll(receiptDir, 0o755); merr == nil {
+			if raw, jerr := json.MarshalIndent(rec, "", "  "); jerr == nil {
+				if werr := proc.WriteFileAtomic(filepath.Join(receiptDir, "autonomy-receipt.json"), append(raw, '\n'), 0o644); werr != nil {
+					rec.Warnings = append(rec.Warnings, "autonomy_receipt_write: "+werr.Error())
+				}
+			}
+		}
+	}
 	return rec, nil
+}
+
+func loadCachedAutonomousClose(campDir string) (*AutonomousCloseReceipt, bool) {
+	if strings.TrimSpace(campDir) == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(filepath.Join(campDir, "retro", "autonomy-receipt.json"))
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	var rec AutonomousCloseReceipt
+	if json.Unmarshal(raw, &rec) != nil {
+		return nil, false
+	}
+	return &rec, true
 }

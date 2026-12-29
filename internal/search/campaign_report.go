@@ -58,7 +58,21 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		if err := s.resumeLearning(ctx, o); err != nil {
 			return nil, err
 		}
-		return o.report(ctx, c)
+		rep, rerr := o.report(ctx, c)
+		if rerr != nil {
+			return rep, rerr
+		}
+		isAbandonedOrEmpty := c.CloseReason != nil && (strings.HasPrefix(*c.CloseReason, "abandoned") || *c.CloseReason == "empty_no_submissions")
+		if !isAbandonedOrEmpty {
+			if cached, ok := loadCachedAutonomousClose(o.Dir); ok {
+				rep.Autonomy = cached
+			} else if autoRec, aerr := s.SettleAutonomousClose(ctx, o.ID); aerr == nil {
+				rep.Autonomy = &autoRec
+			} else {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "autonomy:settle_reread_failed", aerr)
+			}
+		}
+		return rep, nil
 	}
 	if a.Stop || a.Abandon {
 		if err := o.Stop(ctx, "stopped by campaign_finish"); err != nil {
@@ -276,6 +290,13 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	}
 	s.learnFromClosed(settleCtx, o, champion != nil)
 	_ = os.RemoveAll(filepath.Join(o.Dir, "eval", "shared-caches"))
+	if !strings.HasPrefix(reason, "abandoned") && reason != "empty_no_submissions" {
+		if autoRec, aerr := s.SettleAutonomousClose(settleCtx, o.ID); aerr == nil {
+			rep.Autonomy = &autoRec
+		} else {
+			recordEngineRSIFailure(settleCtx, o.DB, o.ID, "autonomy:settle_close_failed", aerr)
+		}
+	}
 	return rep, nil
 }
 

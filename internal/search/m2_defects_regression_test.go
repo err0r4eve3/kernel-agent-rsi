@@ -547,7 +547,7 @@ elif cmd == "bench":
 	vc, cli := searchVerifier(t), buildCLIForSearch(t)
 	svc := &CampaignService{
 		Root:      root,
-		WorkerCmd: []string{cli, "campaign", "worker", "--root", root},
+		WorkerCmd: idleWorkerCmd,
 		FastWait:  -1,
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{

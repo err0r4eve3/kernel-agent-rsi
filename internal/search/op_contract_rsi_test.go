@@ -18,6 +18,7 @@ import (
 )
 
 func TestOperatorContractGatewayZeroFPGateAndHistoricalReplay(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	runtimeRoot := filepath.Join(tmp, ".karsi")

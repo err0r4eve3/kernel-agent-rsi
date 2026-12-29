@@ -14,6 +14,7 @@ import (
 )
 
 func TestThreePointProfilerHotspotCascadeInCampaignService(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, ".karsi")
@@ -107,6 +108,7 @@ if cmd == "profile":
 					AdaptiveT2:    false,
 					ObjectiveMode: "geomean",
 					SkipT0:        true,
+					DeviceIndices: []int{3200 + int(lifecycleDevice.Add(1))},
 					ArchSpec:      &verify.ArchSpec{Name: "cpu-test"},
 					MemoryRoot:    "none",
 				},

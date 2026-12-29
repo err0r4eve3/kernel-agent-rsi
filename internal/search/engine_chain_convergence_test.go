@@ -36,6 +36,7 @@ func pumpCampaignQueue(t *testing.T, ctx context.Context, svc *CampaignService, 
 }
 
 func TestEngineChainColocatedContractStartSubmitFinishAndLessonHints(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	karsiRoot := filepath.Join(tmp, ".karsi")
@@ -175,6 +176,7 @@ elif a.cmd == "bench-multi":
 					AdaptiveT2:    false,
 					ObjectiveMode: "geomean",
 					SkipT0:        false,
+					DeviceIndices: []int{3100 + int(lifecycleDevice.Add(1))},
 					ArchSpec:      &verify.ArchSpec{Name: "gfx1100"},
 					MemoryRoot:    memDir,
 				},

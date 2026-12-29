@@ -23,6 +23,7 @@ func TestM2CampaignRunRejectsNegativeMaxSessionsAndZeroIdle(t *testing.T) {
 }
 
 func TestM2SyncWorkspaceParentFailsClosedOnBackupOrWriteError(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	staged := filepath.Join(ws, "kernel.py")
 	parent := filepath.Join(ws, "parent.py")
@@ -108,6 +109,7 @@ func TestM2GCAbortsWhenSealedManifestsQueryFails(t *testing.T) {
 }
 
 func TestM2TritonScaffoldPassesGeneratorToRandn(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := cmdInit([]string{"--dir", dir, "--backend", "triton"}); err != nil {
 		t.Fatal(err)
@@ -122,6 +124,7 @@ func TestM2TritonScaffoldPassesGeneratorToRandn(t *testing.T) {
 }
 
 func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
+	t.Parallel()
 	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "scripts", "install_codex_bundle.sh"))
 	if err != nil {
 		t.Fatal(err)

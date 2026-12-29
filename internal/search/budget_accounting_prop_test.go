@@ -25,6 +25,7 @@ import (
 //
 // (3) ZeroGPUT0 evaluation skips baseline GPU profiling when T0 fails.
 func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))

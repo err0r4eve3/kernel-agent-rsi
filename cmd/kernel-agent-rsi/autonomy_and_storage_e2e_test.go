@@ -19,6 +19,7 @@ import (
 )
 
 func TestStorageFiveDomainTopologyAndZeroTrackedKarsi(t *testing.T) {
+	t.Parallel()
 	bin := testCLIBin(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -39,7 +40,7 @@ func TestStorageFiveDomainTopologyAndZeroTrackedKarsi(t *testing.T) {
 	memDir := store.MemoryDir(karsiRoot)
 	verifyBin, _ := filepath.Abs("../../target/release/karsi-verify")
 
-	baseEnv := append(os.Environ(), "KARSI_ROOT="+karsiRoot)
+	baseEnv := append(os.Environ(), "KARSI_ROOT="+karsiRoot, "KARSI_GPU_LOCK_DIR="+filepath.Join(tmp, "locks"))
 	if verifyBin != "" {
 		baseEnv = append(baseEnv, "KARSI_VERIFY_BIN="+verifyBin)
 	}
@@ -105,6 +106,7 @@ func runFixtureCLI(t *testing.T, f *campaignFixture, args ...string) string {
 }
 
 func TestCampaignSubmitMicroCounterexampleCLIAndMCPReceipts(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("sparse_op.c", kernelSource(100, ""))
 	task := memory.CanonicalTaskName(base)
@@ -178,6 +180,7 @@ fi
 }
 
 func TestCampaignRunFullUnattendedAutonomyClosure(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("ragged_norm.c", kernelSource(100, ""))
 	enterMark := filepath.Join(f.dir, "exclusive_entered.txt")
@@ -338,6 +341,7 @@ EOF
 
 // An unattended run whose archive and exclusive-exit steps fail must not exit with 0.
 func TestCampaignRunFailsWhenCloseStepsFail(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("op.c", kernelSource(100, ""))
 	cfg := f.write("cfg.json", `{"cases": [1], "timing_mode": "warm", "paired_procs": 4, "paired_samples": 4, "flush_bytes": 1024,

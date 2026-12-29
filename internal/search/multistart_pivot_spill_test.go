@@ -192,6 +192,7 @@ func TestThreeConsecutiveSlowerEmitsStructuralPivotHintAndNextStep(t *testing.T)
 }
 
 func TestMultiStartHalvingPauseExtendAbandonAndAudit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "campaigns")

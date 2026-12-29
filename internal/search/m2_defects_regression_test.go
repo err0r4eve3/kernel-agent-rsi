@@ -499,6 +499,7 @@ func TestS168_RestoreParentRefusesImmutableSourcesAndHintsNeverSuggestSources(t 
 }
 
 func TestS176_And_S177_SweepSeedIDCollisionAndFailedCandidatesFilter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "campaigns")
@@ -866,6 +867,7 @@ func TestS274_QuickEvalUsesConsistentMetricAndDoesNotForgeGPUEventUs(t *testing.
 }
 
 func TestS301_RejectedColocatedContractNotReEnabledAtRuntime(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	karsiRoot := filepath.Join(tmp, "karsi-root")

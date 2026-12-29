@@ -123,7 +123,9 @@ fi
 
 BUNDLE_NAME="kernel-agent-rsi-${VERSION}-${TARGET}"
 TARBALL="${BUNDLE_NAME}.tar.gz"
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/karsi-pack-XXXXXX")
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK=$(mktemp -d "${TMP_BASE%/}/karsi-pack-XXXXXX")
+WORK=$(CDPATH= cd -- "$WORK" && pwd)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/$BUNDLE_NAME"
 mkdir -p "$STAGE/bin"

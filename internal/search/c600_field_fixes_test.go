@@ -197,6 +197,7 @@ func TestColdQuickPairedControlRecheckAndAdaptiveFlushBytes(t *testing.T) {
 }
 
 func TestCampaignSweepRespectsWaitSecondsAndReturnsPartialWinner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")

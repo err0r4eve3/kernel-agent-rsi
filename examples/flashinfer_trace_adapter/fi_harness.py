@@ -1323,13 +1323,43 @@ def cold_timing(mode):
 GPU_PRELOAD_SECONDS = 0.2
 
 
-def preload_gpu(flush, fn, inputs, cold):
+def alloc_clean_flush(flush_bytes):
+    """Allocate a non-zero L2 flush buffer and scalar reduction sink."""
+    elems = max(int(flush_bytes) // 4, 1)
+    buf = torch.ones(elems, dtype=torch.float32, device=DEVICE)
+    sink = torch.empty((), dtype=torch.float32, device=DEVICE)
+    return buf, sink
+
+
+def flush_l2_clean(flush, sink):
+    """Evict L2 / Infinity Cache via read-only reduction so dirty cache lines never
+    stall DRAM write-back inside the next timed kernel window (Triton #12554)."""
+    torch.sum(flush, dim=0, out=sink)
+
+
+def queue_warm_busy_guard(cycles=200_000):
+    """Keep the GPU stream occupied ahead of e0 in warm mode without memory traffic,
+    preventing Python/driver launch bubbles from leaking into e0..e1."""
+    if hasattr(torch.cuda, "_sleep"):
+        torch.cuda._sleep(cycles)
+
+
+def _bench_output_sig_async(res, defn):
+    outs = as_tuple(res, defn)
+    if not outs or not torch.is_tensor(outs[0]):
+        return None
+    return outs[0].detach().float().sum()
+
+
+def preload_gpu(flush, fn, inputs, cold, sink=None):
     """Keep the GPU busy for GPU_PRELOAD_SECONDS right before the samples. These flushes are not in
     pre_call_flushes, which must equal the sample count (validate_cold_protocol in crates/karsi-core)."""
+    if sink is None:
+        sink = torch.empty((), dtype=torch.float32, device=DEVICE)
     end = time.perf_counter() + GPU_PRELOAD_SECONDS
     while time.perf_counter() < end:
         for _ in range(8):
-            flush.zero_()
+            flush_l2_clean(flush, sink)
         _SYNC()
     if not cold:  # the load evicted the inputs; one more warm-up call brings them back
         fn(**inputs)
@@ -1358,8 +1388,9 @@ def cmd_bench(defn):
         if not gc_ok:
             print(json.dumps({"samples_us": [], "pre_call_flushes": 0, "graph_capture": gc_meta, "graph_capture_passed": False, "error_stage": "graph_capture", "check_stderr": gc_err}))
             die(gc_err)
-    flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
-    e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+    flush, flush_sink = alloc_clean_flush(ARGS.flush_bytes)
+    n_samples = max(int(ARGS.samples), 0)
+    event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(n_samples)]
     samples = []
     diverged_err = None
     with torch.no_grad():
@@ -1374,34 +1405,49 @@ def cmd_bench(defn):
                     die(oom_msg)
                 raise
         _SYNC()
-        warm_sig = None
+        warm_sig_dev = None
+        last_sig_dev = None
+        warm_sig_host = None
+        last_sig_host = None
         cold = cold_timing(ARGS.timing_mode)
-        preload_gpu(flush, fn, inputs, cold)
+        preload_gpu(flush, fn, inputs, cold, flush_sink)
         flushes = 0
-        for s in range(ARGS.samples):
+        for s, (ev0, ev1) in enumerate(event_pairs):
             src = set_a if s % 2 == 0 else set_b
             for k in fresh:
                 inputs[k].copy_(src[k])
             if cold:
-                flush.zero_()
+                flush_l2_clean(flush, flush_sink)
                 flushes += 1
-            _SYNC()
-            _RECORD(e0)
+            else:
+                queue_warm_busy_guard()
+            _RECORD(ev0)
             try:
                 res = fn(**inputs)
-                _SYNC()
             except Exception as exc:
                 is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
                 if is_oom:
                     die(oom_msg)
                 raise
-            _RECORD(e1)
-            _EV_SYNC(e1)
-            samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+            _RECORD(ev1)
             if s == 0:
-                warm_sig = _bench_output_sig(res, defn)
-            elif s == ARGS.samples - 1 and (s % 2 == 0) and warm_sig is not None:
-                last_sig = _bench_output_sig(res, defn)
+                warm_sig_dev = _bench_output_sig_async(res, defn)
+                if warm_sig_dev is None:
+                    warm_sig_host = _bench_output_sig(res, defn)
+            elif s == n_samples - 1 and (s % 2 == 0):
+                last_sig_dev = _bench_output_sig_async(res, defn)
+                if last_sig_dev is None:
+                    last_sig_host = _bench_output_sig(res, defn)
+        _SYNC()
+        samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
+        if n_samples >= 3 and ((n_samples - 1) % 2 == 0):
+            if warm_sig_dev is not None and last_sig_dev is not None:
+                warm_sig = float(warm_sig_dev.item())
+                last_sig = float(last_sig_dev.item())
+            else:
+                warm_sig = warm_sig_host
+                last_sig = last_sig_host
+            if warm_sig is not None and last_sig is not None:
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
                     diverged_err = f"post_bench_replay: bench output diverged across Set A trials (first={warm_sig:.6g} last={last_sig:.6g})"
     replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn, case_id=ARGS.case)
@@ -1485,15 +1531,14 @@ def profile_case(defn, case, wl, fn, inputs):
     with torch.no_grad():
         outs = as_tuple(fn(**inputs), defn)
         _SYNC()
-        e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
-        times = []
-        for _ in range(20):
-            _RECORD(e0)
+        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(20)]
+        for ev0, ev1 in event_pairs:
+            queue_warm_busy_guard(100_000)
+            _RECORD(ev0)
             fn(**inputs)
-            _SYNC()
-            _RECORD(e1)
-            _EV_SYNC(e1)
-            times.append(float(_ELAPSED(e0, e1)) * 1000.0)
+            _RECORD(ev1)
+        _SYNC()
+        times = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
     times.sort()
     med = times[len(times) // 2]
     nbytes = bytes_moved(defn, wl, inputs, outs)
@@ -1622,7 +1667,7 @@ def cmd_resident(defn):
     replay_cache = {}  # (case, seed) -> (rep_set, ref_outs)
     verified_cache = {}  # (src_sha, case, seed) -> (oracle_path, stateful_meta)
     fn_cache = {}      # (src_sha, cache_dir) -> fn; a new cache dir needs its own kernel binaries
-    flush_buf = [None, 0]
+    flush_buf = [None, 0, None]
     ref_fn = reference_fn(defn)
     try:
         fp32_fn = fp32_reference_fn(defn)
@@ -1634,7 +1679,6 @@ def cmd_resident(defn):
     ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"), ref_identity_digest())
     os.makedirs(oracle_dir, exist_ok=True)
     os.makedirs(ref_disk_dir, exist_ok=True)
-    e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
 
     def _evict_input_key(k):
         old = input_cache.pop(k, None)
@@ -1901,28 +1945,30 @@ def cmd_resident(defn):
 
         need_elems = max(flush_bytes // 4, 1)
         if flush_buf[0] is None or flush_buf[1] != need_elems:
-            flush_buf[0] = torch.empty(need_elems, dtype=torch.float32, device=DEVICE)
+            flush_buf[0], flush_buf[2] = alloc_clean_flush(flush_bytes)
             flush_buf[1] = need_elems
-        flush = flush_buf[0]
-        times = []
+        flush, flush_sink = flush_buf[0], flush_buf[2]
+        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(max(int(samples), 0))]
         with torch.no_grad():
             for _ in range(2):
                 for k in fresh:
                     inputs[k].copy_(set_warm[k])
                 fn(**inputs)
             _SYNC()
-            preload_gpu(flush, fn, inputs, cold)
-            for s in range(samples):
+            preload_gpu(flush, fn, inputs, cold, flush_sink)
+            for s, (ev0, ev1) in enumerate(event_pairs):
                 src_set = set_a if s % 2 == 0 else set_b
                 for k in fresh:
                     inputs[k].copy_(src_set[k])
                 if cold:
-                    flush.zero_()
-                _RECORD(e0)
+                    flush_l2_clean(flush, flush_sink)
+                else:
+                    queue_warm_busy_guard()
+                _RECORD(ev0)
                 fn(**inputs)
-                _RECORD(e1)
-                _EV_SYNC(e1)
-                times.append(float(_ELAPSED(e0, e1)) * 1000.0)
+                _RECORD(ev1)
+            _SYNC()
+            times = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
 
         cached_rep = get_replay_data(case, seed, wl, inputs, fresh) if not has_stateful_slots else None
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn, cached_replay=cached_rep)
@@ -2087,8 +2133,7 @@ def cmd_bench_multi(defn):
     cases = case_list()
     fn = load_candidate()
     ref_fn = reference_fn(defn)
-    flush = torch.empty(max(ARGS.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
-    e0, e1 = _EVENT(enable_timing=True), _EVENT(enable_timing=True)
+    flush, flush_sink = alloc_clean_flush(ARGS.flush_bytes)
     out = {}
     for case in cases:
         case_seed = ARGS.seed + case
@@ -2112,6 +2157,8 @@ def cmd_bench_multi(defn):
                 die(gc_err)
         samples = []
         flushes = 0
+        cold = cold_timing(ARGS.timing_mode)
+        event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(max(int(ARGS.samples), 0))]
         try:
             with torch.no_grad():
                 for _ in range(3):
@@ -2119,19 +2166,21 @@ def cmd_bench_multi(defn):
                         inputs[k].copy_(set_warm[k])
                     fn(**inputs)
                 _SYNC()
-                preload_gpu(flush, fn, inputs, cold_timing(ARGS.timing_mode))
-                for s in range(ARGS.samples):
+                preload_gpu(flush, fn, inputs, cold, flush_sink)
+                for s, (ev0, ev1) in enumerate(event_pairs):
                     src = set_a if s % 2 == 0 else set_b
                     for k in fresh:
                         inputs[k].copy_(src[k])
-                    if cold_timing(ARGS.timing_mode):
-                        flush.zero_()
+                    if cold:
+                        flush_l2_clean(flush, flush_sink)
                         flushes += 1
-                    _RECORD(e0)
+                    else:
+                        queue_warm_busy_guard()
+                    _RECORD(ev0)
                     fn(**inputs)
-                    _RECORD(e1)
-                    _EV_SYNC(e1)
-                    samples.append(float(_ELAPSED(e0, e1)) * 1000.0)
+                    _RECORD(ev1)
+                _SYNC()
+                samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
             if is_oom:

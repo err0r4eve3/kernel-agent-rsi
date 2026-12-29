@@ -15,6 +15,16 @@ void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStr
 #define ORACLE_POINTS 4096
 #define DEFAULT_REPLAY_SEED_OFFSET 15485863u
 
+#ifdef __CUDACC__
+__global__ static void karsi_clean_flush_kernel(const float * __restrict__ buf, size_t n, float * __restrict__ sink) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    float acc = 0.0f;
+    for (size_t i = idx; i < n; i += stride) acc += buf[i];
+    if (idx == 0 && acc == -123456789.0f) *sink = acc;
+}
+#endif
+
 static uint32_t next_u32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
@@ -110,6 +120,11 @@ int main(int argc, char **argv) {
 
     char *dflush = NULL;
     cudaMalloc(&dflush, flush_bytes);
+#ifdef __CUDACC__
+    float *dflush_sink = NULL;
+    cudaMalloc(&dflush_sink, sizeof(float));
+    cudaMemset(dflush, 1, flush_bytes); /* initialize once outside timed loop for read-only eviction */
+#endif
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     launch_kernel(da, db, dout, n, 0); /* warm-up launch outside timing */
@@ -128,11 +143,19 @@ int main(int argc, char **argv) {
     int flushes = 0;
     for (int s = 0; s < samples; s++) {
         cudaMemcpy(dout, hpoison, n * sizeof(float), cudaMemcpyHostToDevice); /* re-poison before every sample */
-        if (cold) { cudaMemset(dflush, s & 0xff, flush_bytes); flushes++; }
-        cudaDeviceSynchronize();
+        if (cold) {
+#ifdef __CUDACC__
+            size_t f_elems = flush_bytes / sizeof(float);
+            if (f_elems > 0) {
+                karsi_clean_flush_kernel<<<256, 256, 0, 0>>>((const float *)dflush, f_elems, dflush_sink);
+            }
+#else
+            cudaMemset(dflush, s & 0xff, flush_bytes);
+#endif
+            flushes++;
+        }
         cudaEventRecord(ev0);
         launch_kernel(da, db, dout, n, 0);
-        cudaDeviceSynchronize();
         cudaEventRecord(ev1);
         cudaEventSynchronize(ev1);
         float ms = 0.0f;

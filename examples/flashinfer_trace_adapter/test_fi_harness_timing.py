@@ -59,7 +59,9 @@ def run_harness(argv, call, requests=(), torch=None, overrides=None):
         with mock.patch.multiple(fi, **stubs), mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out):
             call(fi)
     replies = [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")]
-    return replies, torch.empty.return_value.zero_.call_count
+    assert torch.empty.return_value.zero_.call_count == 0, "dirty empty().zero_() L2 flush must not be used"
+    assert torch.ones.return_value.zero_.call_count == 0, "dirty ones().zero_() L2 flush must not be used"
+    return replies, torch.sum.call_count
 
 
 def spec_argv(key, timing_mode):
@@ -126,13 +128,73 @@ class PreloadTest(unittest.TestCase):
     def test_load_lasts_and_warm_mode_rewarms(self):
         for cold, calls in ((True, 0), (False, 1)):
             with self.subTest(cold=cold):
-                fn, flush, clock = mock.Mock(), mock.Mock(), iter(range(100))
+                fn, flush, sink, clock = mock.Mock(), mock.Mock(), mock.Mock(), iter(range(100))
+                torch_mock = mock.MagicMock()
                 def load(fi):
                     with mock.patch.object(fi.time, "perf_counter", lambda: next(clock) * fi.GPU_PRELOAD_SECONDS / 4):
-                        fi.preload_gpu(flush, fn, {}, cold)
-                run_harness(spec_argv("bench_cmd", "cold"), load, overrides={"preload_gpu": REAL})
-                self.assertEqual(flush.zero_.call_count, 3 * 8)
+                        fi.preload_gpu(flush, fn, {}, cold, sink)
+                run_harness(spec_argv("bench_cmd", "cold"), load, torch=torch_mock, overrides={"preload_gpu": REAL})
+                self.assertEqual(torch_mock.sum.call_count, 3 * 8)
+                self.assertEqual(flush.zero_.call_count, 0)
                 self.assertEqual(fn.call_count, calls)
+
+
+class BatchedCleanTimingTest(unittest.TestCase):
+    """Sampling loops must not call host syncs between events, and warm mode guards the queue via _sleep."""
+
+    def assert_no_inner_sync(self, argv, action, requests=(), n_samples=SAMPLES):
+        events = []
+        torch_mock = mock.MagicMock()
+        torch_mock.is_tensor.return_value = False
+        torch_mock.cuda.Event.elapsed_time.return_value = 0.001
+        with mock.patch("os.makedirs"), mock.patch("os.path.exists", return_value=False):
+            run_harness(argv, action, requests, torch=torch_mock, overrides={
+                "_RECORD": lambda ev: events.append("rec"),
+                "_SYNC": lambda: events.append("sync"),
+                "_EV_SYNC": lambda ev: events.append("ev_sync"),
+                "capture_torch_subkernel_hotspots": lambda *a: "",
+                "bytes_moved": lambda *a: 1024,
+            })
+        self.assertNotIn("ev_sync", events)
+        # Check no host sync occurs between the first and last _RECORD inside any single case.
+        per_case = 2 * SAMPLES if n_samples == 2 * SAMPLES else 2 * n_samples
+        if n_samples == 2 * SAMPLES:
+            # bench_multi runs 2 cases sequentially: assert each case's [first..last] rec window has zero sync
+            rec_idxs = [i for i, e in enumerate(events) if e == "rec"]
+            self.assertEqual(len(rec_idxs), 2 * n_samples)
+            for off in (0, 2 * SAMPLES):
+                seg = events[rec_idxs[off]:rec_idxs[off + 2 * SAMPLES - 1] + 1]
+                self.assertNotIn("sync", seg)
+                self.assertEqual(events[rec_idxs[off + 2 * SAMPLES - 1] + 1], "sync")
+        else:
+            first_rec = events.index("rec")
+            last_rec = len(events) - 1 - events[::-1].index("rec")
+            self.assertEqual(events.count("rec"), 2 * n_samples)
+            self.assertNotIn("sync", events[first_rec:last_rec + 1])
+            self.assertEqual(events[last_rec + 1], "sync")
+        return torch_mock
+
+    def test_every_timing_path_batches_without_inner_sync(self):
+        self.assert_no_inner_sync(spec_argv("bench_cmd", "cold"), lambda fi: fi.cmd_bench({}))
+        self.assert_no_inner_sync(spec_argv("bench_multi_cmd", "cold"), lambda fi: fi.cmd_bench_multi({}), n_samples=2 * SAMPLES)
+        argv_bm = spec_argv("bench_cmd", "cold")
+        req = {"id": 1, "case": 1, "seed": 7, "samples": SAMPLES, "timing_mode": "cold", "flush_bytes": 4096, "source_path": __file__}
+        self.assert_no_inner_sync([argv_bm[0], "resident"] + argv_bm[2:8], lambda fi: fi.cmd_resident({}), [req])
+        self.assert_no_inner_sync(
+            [argv_bm[0], "profile"] + argv_bm[2:8] + ["--source", __file__, "--cases", "1"],
+            lambda fi: fi.profile_case({}, 1, {}, lambda **k: None, {}),
+            n_samples=20,
+        )
+
+    def test_warm_mode_uses_sleep_guard_and_skips_flush(self):
+        torch_mock = self.assert_no_inner_sync(spec_argv("bench_cmd", "warm"), lambda fi: fi.cmd_bench({}))
+        self.assertEqual(torch_mock.sum.call_count, 0)
+        self.assertEqual(torch_mock.cuda._sleep.call_count, SAMPLES)
+        argv_bm = spec_argv("bench_cmd", "warm")
+        req = {"id": 1, "case": 1, "seed": 7, "samples": SAMPLES, "timing_mode": "warm", "flush_bytes": 4096, "source_path": __file__}
+        torch_res = self.assert_no_inner_sync([argv_bm[0], "resident"] + argv_bm[2:8], lambda fi: fi.cmd_resident({}), [req])
+        self.assertEqual(torch_res.sum.call_count, 0)
+        self.assertEqual(torch_res.cuda._sleep.call_count, SAMPLES)
 
 
 def file_torch():

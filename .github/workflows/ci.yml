@@ -13,13 +13,15 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# KARSI_RUNNER_LINUX selects the self-hosted runner label; delete the variable to fall back to
+# GitHub-hosted runners. Fork PRs always use GitHub-hosted runners.
 jobs:
   # Classifies changed files on PRs so docs/skills/Python-only changes skip Rust & Go
   # suites, and Go-only PRs skip Cargo unit tests. Pushes to main run every job.
   # Fails open: if the PR file list cannot be read, all jobs run.
   changes:
     name: changes
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
@@ -81,7 +83,7 @@ jobs:
   lint-and-py:
     name: lint-and-py
     needs: changes
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -174,7 +176,7 @@ jobs:
     name: rust
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -207,7 +209,7 @@ jobs:
     name: go-cmd-zero-cgo
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -268,7 +270,7 @@ jobs:
     name: go-race (${{ matrix.shard }})
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -346,7 +348,7 @@ jobs:
     name: verify
     if: ${{ always() }}
     needs: [changes, lint-and-py, rust, go-cmd-zero-cgo, go-race]
-    runs-on: ${{ vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.KARSI_RUNNER_LINUX || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require every job to pass or skip cleanly

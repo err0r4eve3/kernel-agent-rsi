@@ -188,6 +188,7 @@ type teamInboxState struct {
 	SeenAnti       map[string]bool   `json:"seen_anti,omitempty"`
 	SeenSpecialist map[string]bool   `json:"seen_specialist,omitempty"`
 	SubWorkspace   map[string]string `json:"sub_workspace,omitempty"`
+	SubWorker      map[string]string `json:"sub_worker,omitempty"`
 }
 
 func normalizeWorkspaceKey(candPath string) string {
@@ -211,6 +212,7 @@ func loadTeamInboxLocked(campaignDir string) teamInboxState {
 		SeenAnti:       make(map[string]bool),
 		SeenSpecialist: make(map[string]bool),
 		SubWorkspace:   make(map[string]string),
+		SubWorker:      make(map[string]string),
 	}
 	if campaignDir == "" {
 		return st
@@ -237,6 +239,9 @@ func loadTeamInboxLocked(campaignDir string) teamInboxState {
 	if st.SubWorkspace == nil {
 		st.SubWorkspace = make(map[string]string)
 	}
+	if st.SubWorker == nil {
+		st.SubWorker = make(map[string]string)
+	}
 	return st
 }
 
@@ -256,23 +261,85 @@ func lockTeamInbox(campaignDir string) func() {
 	}
 }
 
-func registerSubmissionWorkspace(campaignDir, subID, candPath string) {
+func countWorkerOpenExplorations(campaignDir, workerID string, subs []store.Submission) (count int, oldestID string) {
+	wid := strings.TrimSpace(workerID)
+	if campaignDir == "" || wid == "" || len(subs) == 0 {
+		return 0, ""
+	}
+	unlock := lockTeamInbox(campaignDir)
+	st := loadTeamInboxLocked(campaignDir)
+	unlock()
+	for _, sub := range subs {
+		if sub.Terminal() {
+			continue
+		}
+		if sub.Purpose != campaign.PurposeQuick && sub.Purpose != campaign.PurposeAblate {
+			continue
+		}
+		if st.SubWorker[sub.ID] == wid {
+			if oldestID == "" {
+				oldestID = sub.ID
+			}
+			count++
+		}
+	}
+	return count, oldestID
+}
+
+func registerSubmissionIntent(campaignDir, workerID, candPath string, sub store.Submission, created bool) {
+	if campaignDir == "" || sub.ID == "" {
+		return
+	}
 	ws := normalizeWorkspaceKey(candPath)
-	if campaignDir == "" || subID == "" || ws == "" {
-		return
-	}
 	campNorm := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
-	if campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator))) {
-		return
-	}
+	isInternal := ws != "" && campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator)))
+	wid := strings.TrimSpace(workerID)
+
 	unlock := lockTeamInbox(campaignDir)
 	defer unlock()
 	st := loadTeamInboxLocked(campaignDir)
-	if st.SubWorkspace[subID] == ws {
-		return
+	dirty := false
+	if ws != "" && !isInternal && (created || st.SubWorkspace[sub.ID] == "") && st.SubWorkspace[sub.ID] != ws {
+		st.SubWorkspace[sub.ID] = ws
+		dirty = true
 	}
-	st.SubWorkspace[subID] = ws
-	saveTeamInboxLocked(campaignDir, st)
+	if wid != "" && (created || st.SubWorker[sub.ID] == "") && st.SubWorker[sub.ID] != wid {
+		st.SubWorker[sub.ID] = wid
+		dirty = true
+	}
+	if created && !sub.Terminal() && wid != "" && sub.Purpose != store.PurposeConfirm {
+		evWS := ws
+		if isInternal {
+			evWS = ""
+		}
+		if evWS != "" {
+			text := fmt.Sprintf(
+				"[TeamIntent] Peer(w%s) queued %s (%s) on parent=%s family=%s (%s) — avoid duplicating.",
+				wid, sub.ID, sub.Purpose, nonEmpty(sub.ParentID, "root"),
+				nonEmpty(sub.Family, "general"), compactRecentField(sub.Hypothesis, 64, "..."),
+			)
+			if len(text) > 240 {
+				text = text[:237] + "..."
+			}
+			st.Events = append(st.Events, teamInboxEvent{
+				Seq:        st.NextSeq,
+				Workspace:  evWS,
+				WorkerID:   wid,
+				Submission: sub.ID,
+				Kind:       "team_intent",
+				Text:       text,
+				CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			})
+			st.NextSeq++
+			if len(st.Events) > maxTeamInboxItems {
+				st.Events = st.Events[len(st.Events)-maxTeamInboxItems:]
+			}
+			dirty = true
+		}
+	}
+	if dirty {
+		saveTeamInboxLocked(campaignDir, st)
+	}
 }
 
 func saveTeamInboxLocked(campaignDir string, st teamInboxState) {

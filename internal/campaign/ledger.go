@@ -259,6 +259,23 @@ type SubmitRequest struct {
 	GateSignature      string // optional acceptance-gate signature so relaxed gates can retest prior hashes
 }
 
+// SubmissionDedupKey builds the canonical dedup key and normalized cases JSON used by both
+// Ledger.Submit and admission-time idempotency checks.
+func SubmissionDedupKey(purpose, sha, parentSHA string, cases []int, gateSig string) (dedupKey, casesJSON string, err error) {
+	norm := append([]int{}, cases...) // never null in the ledger
+	slices.Sort(norm)
+	norm = slices.Compact(norm)
+	cj, err := json.Marshal(norm)
+	if err != nil {
+		return "", "", err
+	}
+	dedupParts := []string{purpose, sha, parentSHA, string(cj)}
+	if gateSig != "" {
+		dedupParts = append(dedupParts, "gate="+gateSig)
+	}
+	return strings.Join(dedupParts, "|"), string(cj), nil
+}
+
 // Submit copies the source, charges the budget, queues the work and makes sure a worker runs. Work that
 // is already in the ledger returns the existing submission and created=false.
 func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submission, created bool, err error) {
@@ -286,23 +303,16 @@ func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submissio
 			return s, false, fmt.Errorf("parent %s has no stored %q source in this campaign: %w", r.ParentSHA, ext, err)
 		}
 	}
-	cases := append([]int{}, r.Cases...) // never null in the ledger
-	slices.Sort(cases)
-	cases = slices.Compact(cases)
-	cj, err := json.Marshal(cases)
+	dedupKey, casesJSON, err := SubmissionDedupKey(r.Purpose, sha, r.ParentSHA, r.Cases, r.GateSignature)
 	if err != nil {
 		return s, false, err
 	}
-	dedupParts := []string{r.Purpose, sha, r.ParentSHA, string(cj)}
-	if r.GateSignature != "" {
-		dedupParts = append(dedupParts, "gate="+r.GateSignature)
-	}
 	s, created, err = l.DB.ReserveSubmission(ctx, store.Submission{
-		CampaignID: l.ID, DedupKey: strings.Join(dedupParts, "|"),
+		CampaignID: l.ID, DedupKey: dedupKey,
 		Purpose: r.Purpose, ParentID: r.ParentID, ParentSHA256: r.ParentSHA, SourceSHA256: sha, SourceExt: ext,
 		Family: r.Family, Hypothesis: r.Hypothesis, EvidenceRefs: r.EvidenceRefs,
 		ConstituentParents: r.ConstituentParents, InjectedContext: r.InjectedContext,
-		CasesJSON: string(cj), QuotaExempt: r.QuotaExempt, ExemptReason: r.ExemptReason,
+		CasesJSON: casesJSON, QuotaExempt: r.QuotaExempt, ExemptReason: r.ExemptReason,
 	})
 	if err != nil {
 		return s, false, err
@@ -358,12 +368,12 @@ func (l *Ledger) Pump(ctx context.Context) error {
 	if settledDeadWorker {
 		_, _ = l.DB.CloseStaleSchedulerJobs(context.WithoutCancel(ctx), l.ID, "worker exited before job completion")
 	}
-	waiting, err := l.DB.ListSubmissions(ctx, l.ID, store.SubmissionQueued)
+	waiting, err := l.DB.ListQueuedByPriority(ctx, l.ID)
 	if err != nil || st.RunningCount+st.QueuedCount > 0 {
 		return err
 	}
-	// A worker job is named after the oldest submission that waited for it. While that one still waits, its
-	// ended jobs are workers that could not even start.
+	// A worker job is named after the highest-priority submission waiting for it, matching ClaimNextSubmission.
+	// While that one still waits, its ended jobs are workers that could not even start.
 	for len(waiting) > 0 {
 		prefix, failed, last := waiting[0].ID+"-w", 0, queue.Job{}
 		for _, j := range st.Jobs {

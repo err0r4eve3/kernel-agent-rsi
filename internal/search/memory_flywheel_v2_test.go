@@ -228,7 +228,7 @@ func TestTeamDeltaSuppressesInternalSelfEchoAndKnobSweepDominatedPivot(t *testin
 	internalFile := filepath.Join(campDir, "sources", "promoted.py")
 
 	// 1) Quick submission from agent workspace initializes cursor.
-	registerSubmissionWorkspace(campDir, "s0001", wsFile)
+	registerSubmissionIntent(campDir, "", wsFile, store.Submission{ID: "s0001"}, false)
 	rep1 := &SubmissionReply{NextState: &SubmissionNextState{ParentID: "root"}}
 	recordAndCollectTeamDelta(campDir, "", wsFile, store.Submission{
 		ID: "s0001", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, Family: "tiling",
@@ -236,7 +236,7 @@ func TestTeamDeltaSuppressesInternalSelfEchoAndKnobSweepDominatedPivot(t *testin
 	}, harness.DefaultHintPolicy(), rep1)
 
 	// 2) Auto-promoted score submission runs on internal <campDir>/sources/promoted.py with ParentID="s0001".
-	registerSubmissionWorkspace(campDir, "s0002", internalFile)
+	registerSubmissionIntent(campDir, "", internalFile, store.Submission{ID: "s0002"}, false)
 	rep2 := &SubmissionReply{NextState: &SubmissionNextState{ParentID: "s0002", BestID: "s0002", BestGainPct: 81.2}}
 	recordAndCollectTeamDelta(campDir, "", internalFile, store.Submission{
 		ID: "s0002", ParentID: "s0001", Purpose: campaign.PurposeScore, State: store.SubmissionDone, Family: "tiling",

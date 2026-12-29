@@ -703,8 +703,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					if len(wanted) > 0 && !wanted[sub.ID] {
 						continue
 					}
-					v := resultVerdict(sub)
-					if len(wanted) == 0 && v != "GAIN" && v != "PASS_FASTER" && v != "PASS_SLOWER_ON_TAIL" && v != "PASS_SLOWER_THAN_PARENT" && v != "PASS_SLOWER" && v != "REGRESSION_VS_PARENT" && !((v == "REGRESSION" || v == "NOISY" || v == "INCONCLUSIVE") && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
+					if len(wanted) == 0 && !isSynthesizableSubmissionVerdict(sub, len(cases)) {
 						continue
 					}
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
@@ -726,6 +725,25 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						pool = append(pool, ledgerSrc{id: sub.ID, src: string(b), path: sp, cachedLats: cl, fromScore: isScore})
 					}
 				}
+			}
+			for _, sib := range s.collectMultiStartSiblingSpecialists(ctx, o, cases, r.ext) {
+				if len(wanted) > 0 && !wanted[sib.ID] {
+					continue
+				}
+				sibPath := sib.Path
+				if sibPath == "" {
+					sibPath = filepath.Join(sweepsDir, fmt.Sprintf("sibling-%s-%s%s", campaignSlug(sib.ID), sib.SourceSHA256[:min(12, len(sib.SourceSHA256))], r.ext))
+					if werr := proc.WriteFileAtomic(sibPath, []byte(sib.Source), 0o644); werr != nil {
+						return fmt.Errorf("stage sibling specialist %s: %w", sib.ID, werr)
+					}
+				}
+				pool = append(pool, ledgerSrc{
+					id:         sib.ID,
+					src:        sib.Source,
+					path:       sibPath,
+					cachedLats: copyCaseLatencies(sib.CaseLatenciesUs, cases),
+					fromScore:  true,
+				})
 			}
 			// Sort paired-T2 score records ahead of quick records so canonical deduplication always retains
 			// the paired-T2 latency vector when a quick winner was already promoted to score.
@@ -897,17 +915,28 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			continue
 		}
 		tmpSp := filepath.Join(sweepsDir, fmt.Sprintf("persist-%s-%s%s", campaignSlug(sp.ID), hashContent(sp.Source)[:10], r.ext))
-		if os.WriteFile(tmpSp, []byte(sp.Source), 0o644) == nil {
-			if sha, ext, perr := o.StoreSourceRole(ctx, tmpSp, "sweep_specialist"); perr == nil {
-				specialistSHA[sp.ID] = sha
-				_ = o.SealFiles(ctx, o.SourcePath(sha, ext))
-			}
-			_ = os.Remove(tmpSp)
+		if werr := os.WriteFile(tmpSp, []byte(sp.Source), 0o644); werr != nil {
+			return nil, fmt.Errorf("persist specialist %s: %w", sp.ID, werr)
+		}
+		sha, ext, perr := o.StoreSourceRole(ctx, tmpSp, "sweep_specialist")
+		if remErr := os.Remove(tmpSp); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "warning: remove temp specialist %s: %v\n", tmpSp, remErr)
+		}
+		if perr != nil {
+			return nil, fmt.Errorf("store specialist %s: %w", sp.ID, perr)
+		}
+		specialistSHA[sp.ID] = sha
+		if serr := o.SealFiles(ctx, o.SourcePath(sha, ext)); serr != nil {
+			return nil, fmt.Errorf("seal specialist %s: %w", sp.ID, serr)
 		}
 	}
 	if bestPath != "" {
-		if sha, ext, perr := o.StoreSourceRole(ctx, bestPath, "sweep_winner"); perr == nil {
-			_ = o.SealFiles(ctx, o.SourcePath(sha, ext))
+		sha, ext, perr := o.StoreSourceRole(ctx, bestPath, "sweep_winner")
+		if perr != nil {
+			return nil, fmt.Errorf("store sweep winner %s: %w", bestLabel, perr)
+		}
+		if serr := o.SealFiles(ctx, o.SourcePath(sha, ext)); serr != nil {
+			return nil, fmt.Errorf("seal sweep winner %s: %w", bestLabel, serr)
 		}
 	}
 

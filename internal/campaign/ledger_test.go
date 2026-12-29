@@ -475,3 +475,78 @@ func TestStopKillsTheWorker(t *testing.T) {
 		t.Fatalf("running=%d err=%v", st.RunningCount, err)
 	}
 }
+
+func TestPumpNamesWorkerAfterHighestPrioritySubmission(t *testing.T) {
+	t.Run("quick-and-score", func(t *testing.T) {
+		l, _ := newLedger(t, Budget{})
+		ctx := context.Background()
+		qSub, created, err := l.DB.ReserveSubmission(ctx, store.Submission{
+			CampaignID: l.ID, DedupKey: "qs-quick", Purpose: PurposeQuick, SourceSHA256: "sha-qs-q", SourceExt: ".c",
+		})
+		if err != nil || !created {
+			t.Fatalf("reserve quick: created=%v err=%v", created, err)
+		}
+		sSub, created, err := l.DB.ReserveSubmission(ctx, store.Submission{
+			CampaignID: l.ID, DedupKey: "qs-score", Purpose: PurposeScore, SourceSHA256: "sha-qs-s", SourceExt: ".c",
+		})
+		if err != nil || !created {
+			t.Fatalf("reserve score: created=%v err=%v", created, err)
+		}
+		l.WorkerCmd = []string{"/bin/sh", "-c", "exit 0"}
+		if err := l.Pump(ctx); err != nil {
+			t.Fatalf("Pump: %v", err)
+		}
+		q, err := queue.Open(filepath.Join(l.Dir, "queue"))
+		if err != nil {
+			t.Fatalf("queue.Open: %v", err)
+		}
+		st, err := q.Status()
+		if err != nil {
+			t.Fatalf("queue.Status: %v", err)
+		}
+		if len(st.Jobs) != 1 || !strings.HasPrefix(st.Jobs[0].ID, sSub.ID+"-w") {
+			t.Fatalf("expected Pump job ID to start with score %q (not quick %q), got %+v", sSub.ID+"-w", qSub.ID, st.Jobs)
+		}
+	})
+
+	t.Run("quick-score-confirm-eval-order", func(t *testing.T) {
+		l, dir := newLedger(t, Budget{})
+		ctx := context.Background()
+		qPath := write(t, filepath.Join(dir, "q.c"), "ok q")
+		sPath := write(t, filepath.Join(dir, "s.c"), "ok s")
+		cPath := write(t, filepath.Join(dir, "c.c"), "ok c")
+		// Hold Pump idle by using a no-op WorkerCmd so we control evaluation via RunWorker directly.
+		l.WorkerCmd = []string{"/bin/sh", "-c", "exit 0"}
+		qSub, _, err := l.Submit(ctx, SubmitRequest{Path: qPath, Purpose: PurposeQuick})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sSub, _, err := l.Submit(ctx, SubmitRequest{Path: sPath, Purpose: PurposeScore})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cSub, _, err := l.Submit(ctx, SubmitRequest{Path: cPath, Purpose: store.PurposeConfirm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reset queued rows in case the no-op worker exited before claiming (it never claims).
+		q, err := queue.Open(filepath.Join(l.Dir, "queue"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st, serr := q.Status(); serr == nil && len(st.Jobs) > 0 && !strings.HasPrefix(st.Jobs[0].ID, qSub.ID+"-w") {
+			t.Fatalf("unexpected initial job: %+v", st.Jobs)
+		}
+		var order []string
+		if err := l.RunWorker(ctx, "manual-prio-worker", func(_ context.Context, sub store.Submission, _ string) (Evaluation, error) {
+			order = append(order, sub.ID)
+			return Evaluation{SubmissionOutcome: store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: `{"ok":true}`}}, nil
+		}); err != nil {
+			t.Fatalf("RunWorker: %v", err)
+		}
+		want := []string{cSub.ID, sSub.ID, qSub.ID}
+		if strings.Join(order, ",") != strings.Join(want, ",") {
+			t.Fatalf("RunWorker eval order mismatch: got %v want %v", order, want)
+		}
+	})
+}

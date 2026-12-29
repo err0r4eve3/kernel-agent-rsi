@@ -462,6 +462,25 @@ func checkTimeBudgets(c CampaignContract, u CampaignUsage) error {
 	return nil
 }
 
+func isReusableSubmission(last Submission) bool {
+	return !last.Terminal() || (last.State == SubmissionDone && !last.Retryable)
+}
+
+// HasReusableSubmission reports whether ReserveSubmission would return an existing submission
+// for (campaignID, dedupKey) rather than inserting a new queued row.
+func (d *DB) HasReusableSubmission(ctx context.Context, campaignID, dedupKey string) (bool, error) {
+	cols := d.submissionSelectCols(ctx)
+	last, err := scanSubmission(d.sql.QueryRowContext(ctx, `SELECT `+cols+`
+		FROM campaign_submissions WHERE campaign_id = ? AND dedup_key = ? ORDER BY attempt DESC LIMIT 1`, campaignID, dedupKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return isReusableSubmission(last), nil
+}
+
 // ReserveSubmission queues s and charges its submission slot in one transaction. When the same work is
 // already in the ledger and cannot be repeated, it returns that row and created=false.
 func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submission, created bool, err error) {
@@ -480,7 +499,7 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			FROM campaign_submissions WHERE campaign_id = ? AND dedup_key = ? ORDER BY attempt DESC LIMIT 1`, s.CampaignID, s.DedupKey))
 		switch {
 		case err == nil:
-			if !last.Terminal() || last.State == SubmissionDone && !last.Retryable {
+			if isReusableSubmission(last) {
 				out = last
 				return nil
 			}
@@ -551,8 +570,21 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 	return out, created, err
 }
 
-// ClaimNextSubmission hands the oldest queued submission to a worker job. A submission that no longer fits
-// the time budgets becomes void instead. ok is false when the queue is empty.
+// queuedSubmissionPriorityOrder orders queued work by decision value before FIFO seq:
+// confirm -> synthesized bucket-router score -> score -> quick -> ablate -> other.
+const queuedSubmissionPriorityOrder = `CASE purpose
+		WHEN 'confirm' THEN 0
+		WHEN 'score' THEN 1
+		WHEN 'quick' THEN 2
+		WHEN 'ablate' THEN 3
+		ELSE 4
+	END,
+	CASE WHEN purpose = 'score' AND family = 'bucket_router_synthesis' THEN 0 ELSE 1 END,
+	seq`
+
+// ClaimNextSubmission hands the highest-priority queued submission to a worker job (confirm,
+// synthesized router score, score, quick, ablate; FIFO by seq within each tier). A submission that
+// no longer fits the time budgets becomes void instead. ok is false when the queue is empty.
 func (d *DB) ClaimNextSubmission(ctx context.Context, campaignID, workerJob string) (s Submission, ok bool, err error) {
 	err = d.WithTx(ctx, func(conn *sql.Conn) error {
 		c, err := getContract(ctx, conn, campaignID)
@@ -561,7 +593,8 @@ func (d *DB) ClaimNextSubmission(ctx context.Context, campaignID, workerJob stri
 		}
 		for {
 			s, err = scanSubmission(conn.QueryRowContext(ctx, `SELECT `+submissionCols+`
-				FROM campaign_submissions WHERE campaign_id = ? AND state = 'queued' ORDER BY seq LIMIT 1`, campaignID))
+				FROM campaign_submissions WHERE campaign_id = ? AND state = 'queued'
+				ORDER BY `+queuedSubmissionPriorityOrder+` LIMIT 1`, campaignID))
 			if errors.Is(err, sql.ErrNoRows) {
 				s = Submission{}
 				return nil
@@ -684,6 +717,29 @@ func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]S
 		FROM campaign_submissions
 		WHERE (? = '' OR campaign_id = ?) AND (? = '' OR state = ?)
 		ORDER BY campaign_id, seq`, campaignID, campaignID, state, state)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Submission
+	for rows.Next() {
+		s, err := scanSubmission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ListQueuedByPriority returns queued submissions for campaignID ordered by the same decision
+// priority used by ClaimNextSubmission (confirm -> synth score -> score -> quick -> ablate -> seq).
+func (d *DB) ListQueuedByPriority(ctx context.Context, campaignID string) ([]Submission, error) {
+	cols := d.submissionSelectCols(ctx)
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+cols+`
+		FROM campaign_submissions
+		WHERE campaign_id = ? AND state = 'queued'
+		ORDER BY `+queuedSubmissionPriorityOrder, campaignID)
 	if err != nil {
 		return nil, err
 	}

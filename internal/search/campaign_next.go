@@ -142,6 +142,7 @@ type CampaignNextView struct {
 	GroundedSpans      []codeslice.GroundedSpan  `json:"grounded_spans,omitempty"`
 	Recent             []SubmissionView          `json:"recent,omitempty"`
 	Pending            []string                  `json:"pending,omitempty"`
+	InFlight           []SubmissionView          `json:"in_flight,omitempty"`
 	Budget             CampaignBudget            `json:"budget"`
 	UnsealedFiles      []string                  `json:"unsealed_judge_files,omitempty"` // a change to them goes unnoticed
 	NextStep           string                    `json:"next_step"`
@@ -249,6 +250,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		switch {
 		case !sub.Terminal():
 			out.Pending = append(out.Pending, sub.ID)
+			out.InFlight = append(out.InFlight, newSubmissionView(sub))
 		default:
 			out.Recent = append(out.Recent, summarizeSubmission(sub))
 			switch {
@@ -355,6 +357,16 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if c.State == "active" {
 		out.hints = throttleNextHints(o.Dir, out)
+		for _, inf := range out.InFlight {
+			if inf.ParentID != "" && inf.ParentID == out.Parent.ID {
+				msg := fmt.Sprintf(
+					"[InFlight] %s (%s, family=%s) is already evaluating on parent=%s. Await via campaign_result(submission=%q) or target a distinct direction via campaign_submit.",
+					inf.ID, inf.Purpose, nonEmpty(inf.Family, "general"), inf.ParentID, inf.ID,
+				)
+				out.hints = tools.ClampHints(append([]string{msg}, out.hints...))
+				break
+			}
+		}
 	}
 	return out, nil
 }

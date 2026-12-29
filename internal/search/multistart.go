@@ -14,9 +14,11 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -97,6 +99,200 @@ func saveMultiStartPlan(root string, plan MultiStartPlan) error {
 		return err
 	}
 	return proc.WriteFileAtomic(multiStartPlanPath(root, plan.ParentCampaign), append(b, '\n'), 0o644)
+}
+
+func saveMultiStartPlanMirrors(root string, plan MultiStartPlan) error {
+	if err := saveMultiStartPlan(root, plan); err != nil {
+		return err
+	}
+	if strings.TrimSpace(root) == "" || plan.WinnerCampaign == "" || plan.WinnerCampaign == plan.ParentCampaign {
+		return nil
+	}
+	plan.Schema = "karsi-multi-start-plan/v1"
+	plan.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	b, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return err
+	}
+	return proc.WriteFileAtomic(multiStartPlanPath(root, plan.WinnerCampaign), append(b, '\n'), 0o644)
+}
+
+type salvagedSiblingSpecialist struct {
+	ID              string
+	Source          string
+	SourceSHA256    string
+	Path            string
+	CaseLatenciesUs map[int]float64
+	geomean         float64
+}
+
+func normalizedCaseSet(cases []int) []int {
+	if len(cases) == 0 {
+		return nil
+	}
+	out := slices.Clone(cases)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
+	v := resultVerdict(sub)
+	okTop := v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" ||
+		v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER" || v == "REGRESSION_VS_PARENT" ||
+		((v == "REGRESSION" || v == "NOISY" || v == "INCONCLUSIVE") && isCorrectMixedScoreResult(sub.ResultJSON, numCases))
+	if !okTop {
+		return false
+	}
+	var doc struct {
+		Cases []struct {
+			Verdict string `json:"verdict"`
+		} `json:"cases"`
+	}
+	if json.Unmarshal([]byte(sub.ResultJSON), &doc) == nil {
+		for _, c := range doc.Cases {
+			switch strings.ToUpper(strings.TrimSpace(c.Verdict)) {
+			case "INCORRECT", "INCORRECT_ORACLE", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "NOISY":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// collectMultiStartSiblingSpecialists harvests verified paired-T2 PurposeScore candidates from
+// un-tampered sibling starts of the same MultiStart plan so eliminated branches can still
+// contribute complementary shape specialists to bucket-router synthesis.
+func (s *CampaignService) collectMultiStartSiblingSpecialists(ctx context.Context, o *openCampaign, cases []int, ext string) []salvagedSiblingSpecialist {
+	if s == nil || o == nil || o.DB == nil {
+		return nil
+	}
+	plan, ok := LoadMultiStartPlan(s.Root, o.ID)
+	if !ok || len(plan.Campaigns) < 2 {
+		return nil
+	}
+	wantBaseSHA := strings.TrimSpace(o.contract.BaselineSHA256)
+	wantCases := normalizedCaseSet(cases)
+	wantExt := strings.ToLower(strings.TrimSpace(ext))
+	if wantBaseSHA == "" || len(wantCases) < 2 || wantExt == "" {
+		return nil
+	}
+	wantArch := verify.CanonicalArchTag(campaignArchName(o.spec.Optimize))
+
+	byCanon := make(map[string]salvagedSiblingSpecialist)
+	for _, sibID := range plan.Campaigns {
+		if sibID == "" || sibID == o.ID {
+			continue
+		}
+		sibCamp, err := o.DB.GetCampaign(ctx, sibID)
+		if err != nil {
+			continue
+		}
+		if sibCamp.CloseReason != nil && strings.Contains(*sibCamp.CloseReason, "seal_tampered") {
+			continue
+		}
+		sibContract, err := o.DB.GetCampaignContract(ctx, sibID)
+		if err != nil || strings.TrimSpace(sibContract.BaselineSHA256) != wantBaseSHA {
+			continue
+		}
+		var sibSpec CampaignSpec
+		if err := json.Unmarshal([]byte(sibContract.ConfigJSON), &sibSpec); err != nil {
+			continue
+		}
+		sibCases := normalizedCaseSet(sibSpec.Optimize.Cases)
+		if !slices.Equal(sibCases, wantCases) {
+			continue
+		}
+		sibArch := verify.CanonicalArchTag(campaignArchName(sibSpec.Optimize))
+		if (wantArch != "" || sibArch != "") && !verify.SameArch(wantArch, sibArch) {
+			continue
+		}
+		sibDir := filepath.Join(s.Root, sibID)
+		sibLedger, _, lerr := campaign.OpenLedger(ctx, o.DB, sibDir, sibID)
+		if lerr != nil || sibLedger.VerifySealed(ctx) != nil {
+			continue
+		}
+		subs, serr := o.DB.ListSubmissions(ctx, sibID, store.SubmissionDone)
+		if serr != nil {
+			continue
+		}
+		for _, sub := range subs {
+			if sub.ZeroGPUT0 || sub.Purpose != campaign.PurposeScore || sub.Family == "bucket_router_synthesis" {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(sub.SourceExt), wantExt) {
+				continue
+			}
+			if !submissionPassedCorrectness(sub) || !isSynthesizableSubmissionVerdict(sub, len(wantCases)) {
+				continue
+			}
+			var subCases []int
+			if strings.TrimSpace(sub.CasesJSON) != "" {
+				if json.Unmarshal([]byte(sub.CasesJSON), &subCases) != nil {
+					continue
+				}
+			}
+			if len(subCases) == 0 {
+				subCases = sibCases
+			}
+			if !slices.Equal(normalizedCaseSet(subCases), wantCases) {
+				continue
+			}
+			lats := extractSubmissionCaseLatencies(sub.ResultJSON, wantCases)
+			if len(lats) != len(wantCases) {
+				continue
+			}
+			baseMap := extractScoreBaselineUs(sub.ResultJSON, wantCases)
+			geo, geoOK := shardGeomean(wantCases, baseMap, lats)
+			if !geoOK {
+				// Without baseline latencies in ResultJSON, fall back to inverse geometric mean of latencies for dedup tie-breaking.
+				var logSum float64
+				for _, cid := range wantCases {
+					logSum -= math.Log(lats[cid])
+				}
+				geo = math.Exp(logSum / float64(len(wantCases)))
+			}
+
+			srcPath := sibLedger.SourcePath(sub.SourceSHA256, sub.SourceExt)
+			srcBytes, rerr := os.ReadFile(srcPath)
+			var src string
+			if rerr == nil {
+				src = string(srcBytes)
+			} else {
+				srcPath = ""
+				if ms, found, merr := o.DB.GetCampaignSource(ctx, sibID, sub.SourceSHA256); merr == nil && found {
+					src = ms.Content
+				} else {
+					continue
+				}
+			}
+			if hashContent(src) != sub.SourceSHA256 {
+				continue
+			}
+			canon := patch.CanonicalCodeHash(src)
+			cand := salvagedSiblingSpecialist{
+				ID:              sibID + ":" + sub.ID,
+				Source:          src,
+				SourceSHA256:    sub.SourceSHA256,
+				Path:            srcPath,
+				CaseLatenciesUs: lats,
+				geomean:         geo,
+			}
+			if prev, exists := byCanon[canon]; !exists || cand.geomean > prev.geomean {
+				byCanon[canon] = cand
+			}
+		}
+	}
+	if len(byCanon) == 0 {
+		return nil
+	}
+	out := make([]salvagedSiblingSpecialist, 0, len(byCanon))
+	for _, v := range byCanon {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b salvagedSiblingSpecialist) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
 }
 
 // LoadMultiStartPlan reads multi_start_plan.json from campaignID's directory if present.
@@ -702,7 +898,7 @@ func (s *CampaignService) SettleStage1AndExtendWinner(ctx context.Context, plan 
 			fmt.Fprintf(os.Stderr, "warning: abandon losing start %s: %v\n", cid, ferr)
 		}
 	}
-	if err := saveMultiStartPlan(s.Root, plan); err != nil {
+	if err := saveMultiStartPlanMirrors(s.Root, plan); err != nil {
 		return plan, err
 	}
 	return plan, nil

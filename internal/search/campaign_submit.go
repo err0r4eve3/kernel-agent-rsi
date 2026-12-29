@@ -830,6 +830,26 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
 		}
 	}
+	const maxQueuedExplorePerWorker = 2
+	if s.WorkerID != "" && !internalQuotaExempt && (a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeAblate) {
+		dedupKey, _, kerr := campaign.SubmissionDedupKey(a.Purpose, candSHA, parentSHA, a.Cases, gateSig)
+		if kerr != nil {
+			return nil, kerr
+		}
+		reusable, rerr := o.DB.HasReusableSubmission(ctx, o.ID, dedupKey)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if !reusable {
+			subs, serr := o.DB.ListSubmissions(ctx, o.ID, "")
+			if serr != nil {
+				return nil, serr
+			}
+			if openCnt, oldestID := countWorkerOpenExplorations(o.Dir, s.WorkerID, subs); openCnt >= maxQueuedExplorePerWorker {
+				return nil, fmt.Errorf("worker %s already has %d in-flight exploration submission(s) (limit %d); await via campaign_result(submission=%q) or submit a decision-tier score", s.WorkerID, openCnt, maxQueuedExplorePerWorker, oldestID)
+			}
+		}
+	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
 		Path: submitPath, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
 		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: appendRefs(nil, a.EvidenceRefs...),
@@ -847,8 +867,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
-	if a.Purpose != campaign.PurposeAblate {
-		registerSubmissionWorkspace(o.Dir, sub.ID, a.Path)
+	if a.Purpose != campaign.PurposeAblate || created {
+		registerSubmissionIntent(o.Dir, s.WorkerID, a.Path, sub, created)
 	}
 	if !sub.Terminal() {
 		var waitDur time.Duration
@@ -1144,7 +1164,14 @@ func dedupSubmissionWireProfile(out *SubmissionReply, keepExplicitHotspot bool) 
 }
 
 func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCampaign, sub store.Submission, candPath string, out *SubmissionReply) {
-	if out == nil || !sub.Terminal() || sub.State != store.SubmissionDone {
+	if out == nil {
+		return
+	}
+	if !sub.Terminal() || sub.State != store.SubmissionDone {
+		// Still deliver peer [TeamIntent]/[TeamBest]/[TeamGuard] updates inline on async queued replies.
+		if !sub.Terminal() {
+			recordAndCollectTeamDelta(o.Dir, s.WorkerID, candPath, sub, s.activeHintPolicy(), out)
+		}
 		return
 	}
 	pendOK, pendCases, pendBackend := consumePendingProfileRequest(o.Dir, sub.ID)

@@ -346,7 +346,8 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		return false
 	}
 	numCases := len(r.cfg.Cases)
-	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases) >= 2
+	sibSpecs := s.collectMultiStartSiblingSpecialists(ctx, o, r.cfg.Cases, filepath.Ext(o.baseline))
+	hasOpportunity := len(r.regressedCases()) > 0 || countSynthesisSpecialists(subs, numCases)+len(sibSpecs) >= 2 || (len(sibSpecs) >= 1 && r.arch.Best() != nil)
 	closeAll()
 	if !hasOpportunity {
 		return false

@@ -12,7 +12,10 @@ func (o *openCampaign) checkScoreReserveGate(ctx context.Context, purpose, candS
 	if purpose != campaign.PurposeScore {
 		return nil
 	}
-	if iopts.quotaExempt && (iopts.exemptReason == store.ExemptPreFinishQuick || iopts.exemptReason == store.ExemptPreFinishSynth) {
+	if iopts.exemptReason == store.ExemptAutoPromoteQuick ||
+		(iopts.quotaExempt && (iopts.exemptReason == store.ExemptPreFinishQuick ||
+			iopts.exemptReason == store.ExemptPreFinishSynth ||
+			iopts.exemptReason == store.ExemptAutoBucketSynth)) {
 		return nil
 	}
 	reserve, err := o.scoreReserve(ctx)

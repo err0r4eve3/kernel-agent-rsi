@@ -8,9 +8,9 @@ import (
 )
 
 // ScoreWallCompletionGrace bounds how long an already-screened promoted or pre-finish score
-// evaluation may run past MaxWallMillis so near-deadline quick winners finish scoring without
-// allowing hung kernels to block workers indefinitely.
-const ScoreWallCompletionGrace = 2 * time.Minute
+// evaluation may run past MaxWallMillis and MaxGPUMillis so near-deadline quick winners finish
+// scoring without allowing hung kernels to block workers indefinitely.
+const ScoreWallCompletionGrace = 10 * time.Minute
 
 func (l *Ledger) submissionTimeLeft(ctx context.Context, c store.CampaignContract, s store.Submission) (time.Duration, bool, error) {
 	if !s.HasWallCompletionGrace() {
@@ -23,13 +23,13 @@ func (l *Ledger) submissionTimeLeft(ctx context.Context, c store.CampaignContrac
 	if err != nil {
 		return 0, false, err
 	}
+	graceMs := ScoreWallCompletionGrace.Milliseconds()
 	ms := int64(1) << 53
 	if c.MaxGPUMillis != nil {
-		ms = min(ms, *c.MaxGPUMillis-u.GPUMillis)
+		ms = min(ms, max(*c.MaxGPUMillis-u.GPUMillis, graceMs))
 	}
 	if c.MaxWallMillis != nil {
-		wallLeft := max(*c.MaxWallMillis-u.WallMillis, ScoreWallCompletionGrace.Milliseconds())
-		ms = min(ms, wallLeft)
+		ms = min(ms, max(*c.MaxWallMillis-u.WallMillis, graceMs))
 	}
 	return time.Duration(min(ms, int64(365*24*time.Hour/time.Millisecond))) * time.Millisecond, true, nil
 }

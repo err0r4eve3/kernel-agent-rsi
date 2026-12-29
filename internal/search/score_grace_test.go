@@ -173,3 +173,154 @@ partADone:
 			finRep.State, finRep.Conclusion, finRep.Champion)
 	}
 }
+
+func TestInFlightAutoPromoteAndPreFinishQuickSurviveGPUBudgetExpiry(t *testing.T) {
+	dir := t.TempDir()
+	svc, base := newLongEffTestService(t, dir, `
+import time
+_slow_calls = 0
+def eval_latency_for_case(src, c):
+    global _slow_calls
+    if "FAST_FIRST_SCORE" in src:
+        return 70.0
+    if "SLOW_GPU_SCORE_WIN" in src:
+        _slow_calls += 1
+        if _slow_calls >= 3:
+            time.sleep(0.18)
+        return 35.0
+    if "QUICK_GPU_ONLY_WIN" in src:
+        return 40.0
+    return 100.0
+`)
+	ctx, maxGPU, zero := t.Context(), int64(2), 0
+	srcBytes, err := os.ReadFile(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUsedGPU := func(camp string, gpuMs int64) {
+		t.Helper()
+		db, err := store.Open(filepath.Join(svc.Root, "campaigns.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.WithTx(ctx, func(c *sql.Conn) error {
+			_, err := c.ExecContext(ctx, `UPDATE campaign_submissions SET gpu_ms = ? WHERE id = (SELECT id FROM campaign_submissions WHERE campaign_id = ? ORDER BY seq ASC LIMIT 1)`,
+				gpuMs, camp)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Part A: With an earlier accepted score on record (so scoreReserve is active) and tight MaxGPUSeconds,
+	// a quick(AutoPromote=true) winner whose promoted score crosses MaxGPUSeconds mid-flight must still finish.
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "camp-gpu-inflight", Baseline: base, MaxGPUSeconds: &maxGPU}); err != nil {
+		t.Fatal(err)
+	}
+	candFirst := filepath.Join(dir, "first_score.py")
+	if err := os.WriteFile(candFirst, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # FAST_FIRST_SCORE\n")+"\nFAST_FIRST_SCORE = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign: "camp-gpu-inflight", Path: candFirst, Parent: "root",
+		Purpose: campaign.PurposeScore, WaitSeconds: &zero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Worker(ctx, "camp-gpu-inflight", activeQueueJobID(t, svc.Root, "camp-gpu-inflight")); err != nil {
+		t.Fatal(err)
+	}
+	// Leave only 400ms of GPU budget (< ~1.1s score runtime).
+	setUsedGPU("camp-gpu-inflight", 1600)
+
+	candWin := filepath.Join(dir, "gpu_inflight.py")
+	if err := os.WriteFile(candWin, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # SLOW_GPU_SCORE_WIN\n")+"\nSLOW_GPU_SCORE_WIN = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitCh := make(chan struct {
+		raw any
+		err error
+	}, 1)
+	waitFifteen := 15
+	go func() {
+		r, e := svc.Submit(ctx, tools.CampaignSubmitArgs{
+			Campaign: "camp-gpu-inflight", Path: candWin, Parent: "root",
+			Purpose: campaign.PurposeQuick, AutoPromote: true, WaitSeconds: &waitFifteen,
+		})
+		waitCh <- struct {
+			raw any
+			err error
+		}{r, e}
+	}()
+	deadlineA := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadlineA) {
+		select {
+		case res := <-waitCh:
+			if res.err != nil {
+				t.Fatalf("Submit quick+auto_promote across GPU cap: %v", res.err)
+			}
+			scored := res.raw.(SubmissionReply)
+			if scored.Purpose != campaign.PurposeScore || scored.State != store.SubmissionDone || !strings.Contains(string(scored.Result), `"accepted":true`) {
+				t.Fatalf("expected auto-promoted score to complete past GPU cap, got purpose=%q state=%q reason=%q result=%s",
+					scored.Purpose, scored.State, scored.Reason, scored.Result)
+			}
+			goto partAGPUDone
+		default:
+		}
+		jid := activeQueueJobID(t, svc.Root, "camp-gpu-inflight")
+		if jid != "job-manual" {
+			_ = svc.Worker(ctx, "camp-gpu-inflight", jid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for GPU Part A Submit")
+partAGPUDone:
+	// New external submission after GPU budget exhaustion must still fail with ErrBudgetExhausted.
+	candLate := filepath.Join(dir, "gpu_late_new.py")
+	if err := os.WriteFile(candLate, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # GPU_LATE_NEW\n")+"\nGPU_LATE_NEW = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign: "camp-gpu-inflight", Path: candLate, Parent: "root", Purpose: campaign.PurposeQuick, WaitSeconds: &zero,
+	}); !errors.Is(err, store.ErrBudgetExhausted) {
+		t.Fatalf("expected post-GPU-expiry new submission to fail with ErrBudgetExhausted, got %v", err)
+	}
+
+	// Part B: Campaign whose quick winner already exhausted MaxGPUSeconds must still salvage, score, and CONFIRM during Finish().
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "camp-gpu-prefinish", Baseline: base, MaxGPUSeconds: &maxGPU}); err != nil {
+		t.Fatal(err)
+	}
+	candPre := filepath.Join(dir, "gpu_prefinish.py")
+	if err := os.WriteFile(candPre, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # QUICK_GPU_ONLY_WIN\n")+"\nQUICK_GPU_ONLY_WIN = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+		Campaign: "camp-gpu-prefinish", Path: candPre, Parent: "root",
+		Purpose: campaign.PurposeQuick, AutoPromote: false, WaitSeconds: &zero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
+		t.Fatal(err)
+	}
+	setUsedGPU("camp-gpu-prefinish", 2500)
+	svc.MaxWait = 1
+	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
+	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
+	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
+		t.Fatal(err)
+	}
+	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
+	if err != nil {
+		t.Fatalf("Finish after GPU expiry: %v", err)
+	}
+	finRep := finRaw.(CampaignReport)
+	if finRep.State != "closed" || finRep.Champion == nil || finRep.Champion.Verdict != "CONFIRMED" {
+		t.Fatalf("expected Finish after GPU expiry to salvage and CONFIRM quick winner, got state=%q conclusion=%q champ=%+v",
+			finRep.State, finRep.Conclusion, finRep.Champion)
+	}
+}

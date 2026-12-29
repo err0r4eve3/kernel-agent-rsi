@@ -38,10 +38,11 @@ const inspectTimeout = 60 * time.Second
 
 // CampaignSpec is what a campaign locks at its start. A worker rebuilds its judge from it alone.
 type CampaignSpec struct {
-	Optimize    OptimizeConfig `json:"optimize"`
-	AdapterSpec string         `json:"adapter_spec,omitempty"`
-	AdapterCmd  []string       `json:"adapter_cmd,omitempty"`
-	KBDir       string         `json:"kb_dir,omitempty"`
+	Optimize         OptimizeConfig `json:"optimize"`
+	AdapterSpec      string         `json:"adapter_spec,omitempty"`
+	AdapterCmd       []string       `json:"adapter_cmd,omitempty"`
+	KBDir            string         `json:"kb_dir,omitempty"`
+	MultiStartParent string         `json:"multi_start_parent,omitempty"`
 	// Unsealed names the files of the judge's commands that did not exist at the start, so nobody notices
 	// when they change.
 	Unsealed []string `json:"unsealed,omitempty"`
@@ -577,7 +578,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		MemoryRoot:              cfg.MemoryRoot,
 		KBDir:                   o.spec.KBDir,
 		HardwareDir:             cfg.HardwareDir,
-		TaskName:                memory.CanonicalTaskName(cfg.ControlPath),
+		TaskName:                nonEmpty(cfg.taskName, memory.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
 	}, nil
 }
 
@@ -635,6 +636,12 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 func holdoutTask(cfg OptimizeConfig) string {
 	if !cfg.KBHoldoutSameTask {
 		return ""
+	}
+	if strings.TrimSpace(cfg.taskName) != "" {
+		return cfg.taskName
+	}
+	if strings.TrimSpace(cfg.originControlPath) != "" {
+		return kb.TaskName(cfg.originControlPath)
 	}
 	return kb.TaskName(cfg.ControlPath)
 }
@@ -708,6 +715,45 @@ func (s *CampaignService) wait(seconds *int) time.Duration {
 	return min(limit, time.Duration(max(0, *seconds))*time.Second)
 }
 
+func canonicalTargetPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	dir := filepath.Dir(clean)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(clean))
+	}
+	return clean
+}
+
+func (s *CampaignService) refuseImmutableRestoreTarget(ctx context.Context, o *openCampaign, targetPath string) error {
+	canonTarget := canonicalTargetPath(targetPath)
+	if isImmutableCampaignSourcePath(o.Dir, canonTarget) {
+		return fmt.Errorf("refusing to overwrite immutable campaign snapshot under sources/: %q", targetPath)
+	}
+	for _, prot := range []string{o.baseline, o.spec.Optimize.ControlPath} {
+		if strings.TrimSpace(prot) != "" && canonicalTargetPath(prot) == canonTarget {
+			return fmt.Errorf("refusing to overwrite sealed baseline/control source %q", targetPath)
+		}
+	}
+	sealed, lerr := o.DB.ListSealedManifests(ctx, o.ID)
+	if lerr != nil {
+		return fmt.Errorf("verify sealed manifests before restore: %w", lerr)
+	}
+	for _, sm := range sealed {
+		resolved, _ := resolveSealedAuditPath(s.Root, o.Dir, o.ID, sm.RelPath)
+		rawAbs := "/" + strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(sm.RelPath))), "/")
+		if canonicalTargetPath(resolved) == canonTarget || canonicalTargetPath(rawAbs) == canonTarget {
+			return fmt.Errorf("refusing to overwrite sealed campaign file %q", targetPath)
+		}
+	}
+	return nil
+}
+
 // RestoreParent atomically overwrites a working kernel file with the baseline ("root"),
 // current best/recommended parent ("best" or ""), or a specific archived candidate ID (0 quota).
 func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRestoreArgs) (any, error) {
@@ -733,6 +779,9 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 		return nil, fmt.Errorf("campaign %q is %s (must be active to restore workspace)", o.ID, c.State)
 	}
 	if err := o.VerifySealed(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.refuseImmutableRestoreTarget(ctx, o, a.Path); err != nil {
 		return nil, err
 	}
 	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {

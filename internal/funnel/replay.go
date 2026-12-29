@@ -209,12 +209,31 @@ func rejudge(vc *verify.Client, r ScreenRecord) (Aggregate, []verify.VerdictResu
 	}
 	applyOrderBiasGuard(vres.Verdicts, longestSchedule(r.Rows), r.Options.FloorPct)
 	restoreVetoes(r, vres.Verdicts)
+	if isResidentRecord(r) {
+		downgradeResidentEnvJitterToNoisy(r.Rows, vres.Verdicts)
+	}
 	agg := AggregateVerdictsWithMode(vres.Verdicts, r.CaseWeights, r.ObjectiveMode)
 	if r.Rule == RuleGuardrail {
 		g := evaluateGuardrail(r.Rows, vres.Verdicts, r.CaseWeights, r.ObjectiveMode, r.GuardrailPct, r.Options, r.Looks)
 		agg.Guardrail = &g
 	}
 	return agg, vres.Verdicts, nil
+}
+
+// isResidentRecord reports whether a recorded screen ran under resident T2 (or already
+// recorded a resident-only env-jitter/clock-drift downgrade in its verdicts).
+func isResidentRecord(r ScreenRecord) bool {
+	if r.ResidentT2 {
+		return true
+	}
+	for _, v := range r.Verdicts {
+		for _, reason := range v.Reasons {
+			if strings.Contains(reason, "cross-slot SM clock drift") || (v.Verdict == "NOISY" && isResidentEnvJitterReason(reason)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // restoreVetoes keeps a recorded CHECK_MEASUREMENT: the physics limits behind it are not part of the
@@ -287,6 +306,9 @@ func replayOne(vc *verify.Client, r ScreenRecord, pol ReplayPolicy) (ReplayOutco
 		}
 		applyOrderBiasGuard(vres.Verdicts, longestSchedule(rows), opts.FloorPct)
 		restoreVetoes(r, vres.Verdicts)
+		if isResidentRecord(r) {
+			downgradeResidentEnvJitterToNoisy(rows, vres.Verdicts)
+		}
 		return rows, vres.Verdicts, nil
 	}
 	if pol.Rule == RuleGuardrail {
@@ -368,11 +390,13 @@ func longestSchedule(rows []map[string]any) []int {
 // truncateRow keeps the first n pairs and the protocol entries that belong to them.
 func truncateRow(row map[string]any, n int) map[string]any {
 	out := maps.Clone(row)
-	switch p := row["pairs_us"].(type) {
-	case []any:
-		out["pairs_us"] = p[:min(n, len(p))]
-	case [][]float64:
-		out["pairs_us"] = p[:min(n, len(p))]
+	for _, key := range []string{"pairs_us", "wall_pairs_us"} {
+		switch p := row[key].(type) {
+		case []any:
+			out[key] = p[:min(n, len(p))]
+		case [][]float64:
+			out[key] = p[:min(n, len(p))]
+		}
 	}
 	if sched := longestSchedule([]map[string]any{row}); len(sched) > 0 {
 		out["schedule"] = sched[:min(2*n, len(sched))]
@@ -384,7 +408,10 @@ func truncateRow(row map[string]any, n int) map[string]any {
 		}
 		cut := make(map[string]any, len(sides))
 		for side, v := range sides {
-			if list, ok := v.([]any); ok {
+			switch list := v.(type) {
+			case []any:
+				v = list[:min(n, len(list))]
+			case []map[string]any:
 				v = list[:min(n, len(list))]
 			}
 			cut[side] = v

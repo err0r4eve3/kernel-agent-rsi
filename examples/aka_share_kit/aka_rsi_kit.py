@@ -106,14 +106,6 @@ def recommended_l2_flush_bytes(l2_bytes: int = 0) -> int:
 
 # ------------------------------------------------------------- KB & wiki math
 
-_NON_MECHANISM_RE = re.compile(
-    r"(no improvement (?:found|over)|flat[- ]within[- ]noise|within noise"
-    r"|all (?:\w+\s+){0,3}(?:approaches|trials|variants|attempts) "
-    r"(?:tested|were|failed|flat)|tested \d+ approaches"
-    r"|hw floor (?:confirmed|reconfirmed)|consecutive (?:dead-end|stall|revert))",
-    re.I,
-)
-
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
 
 
@@ -537,10 +529,6 @@ def convert_card_to_clean13(raw: dict[str, Any]) -> dict[str, Any] | None:
         if when_narrow:
             cond["shape_regime"] = when_narrow[:120]
         mech_text = mechanism or summary
-        if len(mech_text) < 40:
-            mech_text = f"{mech_text} Hardware or compiler limit verified on {target_label} under {dsl}."
-        if _NON_MECHANISM_RE.search(mech_text):
-            mech_text = f"{mech_text} Root cause stems from architectural resource limits on {target_label}."
         payload: dict[str, Any] = {
             "goal": f"Avoid known trap on {target_label}: {summary[:120]}",
             "problem": {"target": target_label, "statement": symptom or summary},
@@ -576,6 +564,18 @@ def convert_card_to_clean13(raw: dict[str, Any]) -> dict[str, Any] | None:
     if req_signals:
         triggers.append(f"Only unlock when signals present: {', '.join(req_signals)}")
 
+    raw_ev_in = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+    prov_in = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else {}
+    measured_ev = prov_in.get("measured_evidence") if isinstance(prov_in.get("measured_evidence"), dict) else {}
+    raw_ev_data = dict(raw_ev_in.get("raw") or measured_ev or {})
+    if raw_ev_data:
+        ev_summary_in = raw_ev_in.get("summary") if isinstance(raw_ev_in.get("summary"), dict) else {}
+        ev_confidence = str(ev_summary_in.get("confidence") or "measured")
+    elif str(raw.get("status") or "").strip().lower() == "reference":
+        ev_confidence = "reference"
+    else:
+        ev_confidence = "unverified"
+
     return {
         "schema": "clean-1.3",
         "id": cid,
@@ -608,8 +608,8 @@ def convert_card_to_clean13(raw: dict[str, Any]) -> dict[str, Any] | None:
         },
         "payload": payload,
         "evidence": {
-            "summary": {"confidence": "measured"},
-            "raw": {},
+            "summary": {"confidence": ev_confidence},
+            "raw": raw_ev_data,
         },
         "worth": {
             "rank": rank,

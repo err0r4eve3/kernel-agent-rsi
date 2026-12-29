@@ -222,6 +222,16 @@ func sortedReasons(missing map[int]string) []string {
 	return out
 }
 
+func preferredMeasureUs(mr adapter.MeasureResult) (float64, bool) {
+	if mr.GPUEventUs != nil && *mr.GPUEventUs > 0 {
+		return *mr.GPUEventUs, true
+	}
+	if mr.MedianUs != nil && *mr.MedianUs > 0 {
+		return *mr.MedianUs, true
+	}
+	return 0, false
+}
+
 // storeBaseline keeps correct baseline timings per route and fills the archive where it has none.
 func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 	r.mu.Lock()
@@ -236,19 +246,23 @@ func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 		root = r.arch.byID["root"]
 	}
 	for cid, mr := range m.results {
-		if !mr.Correct || mr.MedianUs == nil || *mr.MedianUs <= 0 {
+		if !mr.Correct {
 			continue
 		}
-		r.routeBaselineUs[m.route][cid] = *mr.MedianUs
+		us, ok := preferredMeasureUs(mr)
+		if !ok {
+			continue
+		}
+		r.routeBaselineUs[m.route][cid] = us
 		if r.baselineUs[cid] > 0 {
 			continue
 		}
-		r.baselineUs[cid] = *mr.MedianUs
+		r.baselineUs[cid] = us
 		if root != nil {
 			if root.CaseLatenciesUs == nil {
 				root.CaseLatenciesUs = make(map[int]float64)
 			}
-			root.CaseLatenciesUs[cid] = *mr.MedianUs
+			root.CaseLatenciesUs[cid] = us
 		}
 	}
 	r.mu.Unlock()
@@ -276,8 +290,11 @@ func (r *optimizeRun) storeSourceTimings(srcText string, m caseMeasurements) {
 		r.routeSourceUs[m.route][canon] = make(map[int]float64)
 	}
 	for cid, mr := range m.results {
-		if mr.Correct && mr.MedianUs != nil && *mr.MedianUs > 0 {
-			r.routeSourceUs[m.route][canon][cid] = *mr.MedianUs
+		if !mr.Correct {
+			continue
+		}
+		if us, ok := preferredMeasureUs(mr); ok {
+			r.routeSourceUs[m.route][canon][cid] = us
 		}
 	}
 }
@@ -395,7 +412,10 @@ func hasMeasuredCorrectCases(m caseMeasurements, cases []int) bool {
 	}
 	for _, cid := range cases {
 		mr, ok := m.results[cid]
-		if !ok || !mr.Correct || mr.MedianUs == nil || *mr.MedianUs <= 0 {
+		if !ok || !mr.Correct {
+			return false
+		}
+		if _, okUs := preferredMeasureUs(mr); !okUs {
 			return false
 		}
 	}
@@ -497,9 +517,8 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		}
 		correct++
 		rc := caseReceipt{ID: cid, Correct: true}
-		effUs := mr.MedianUs
+		effUs, hasUs := preferredMeasureUs(mr)
 		if mr.GPUEventUs != nil && *mr.GPUEventUs > 0 {
-			effUs = mr.GPUEventUs
 			rc.GPUEventUs = math.Round(*mr.GPUEventUs*100) / 100
 			gpuEventLogSum += math.Log(*mr.GPUEventUs)
 			gpuEventCnt++
@@ -509,25 +528,20 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			wallLogSum += math.Log(*mr.WallUs)
 			wallCnt++
 		}
-		if effUs != nil && *effUs > 0 {
-			rc.Us = math.Round(*effUs*100) / 100
-			if rc.GPUEventUs == 0 {
-				rc.GPUEventUs = rc.Us
-				gpuEventLogSum += math.Log(*effUs)
-				gpuEventCnt++
-			}
+		if hasUs {
+			rc.Us = math.Round(effUs*100) / 100
 			if b := base[cid]; b > 0 {
-				sp := b / *effUs
+				sp := b / effUs
 				rc.Speedup = round3(sp)
 				minSpeedup = math.Min(minSpeedup, sp)
 				logSum += math.Log(sp)
 				speedups = append(speedups, fmt.Sprintf("%d:%.2fx", cid, sp))
-				caseUs = append(caseUs, fmt.Sprintf("%d:%.1fus", cid, *effUs))
-				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: *effUs})
+				caseUs = append(caseUs, fmt.Sprintf("%d:%.1fus", cid, effUs))
+				summary = append(summary, funnel.T1CaseResult{Case: cid, ControlUs: b, CandidateUs: effUs})
 			}
 			if pb := parentBase[cid]; pb > 0 {
-				parentMinSpeedup = math.Min(parentMinSpeedup, pb / *effUs)
-				parentSummary = append(parentSummary, funnel.T1CaseResult{Case: cid, ControlUs: pb, CandidateUs: *effUs})
+				parentMinSpeedup = math.Min(parentMinSpeedup, pb/effUs)
+				parentSummary = append(parentSummary, funnel.T1CaseResult{Case: cid, ControlUs: pb, CandidateUs: effUs})
 			}
 		}
 		receipts = append(receipts, rc)

@@ -280,6 +280,15 @@ func (a *Archive) dropStaleSources() (dropped int, missing []string) {
 		c.Valid = false
 		c.Staged = false
 		c.StagingRemaining = 0
+		c.Verdict = ""
+		c.SpeedupPct = 0
+		c.ParentDeltaPct = 0
+		c.CaseVerdicts = nil
+		c.CaseLatenciesUs = nil
+		c.Confirmed = nil
+		c.ConfirmGainPct = nil
+		c.ConfirmReason = ""
+		c.ConfirmEvidence = nil
 	}
 	a.rebuildDerived()
 	return dropped, missing
@@ -340,7 +349,7 @@ func (a *Archive) RebuildPerCaseBest() {
 func (a *Archive) Best() *Candidate {
 	var best *Candidate
 	for _, c := range a.All {
-		if !c.Valid {
+		if !c.Valid || c.StaleSource != "" {
 			continue
 		}
 		if best == nil || c.SpeedupPct > best.SpeedupPct {
@@ -363,7 +372,7 @@ func (c *Candidate) confirmedGainPct() float64 {
 func (a *Archive) BestConfirmed() *Candidate {
 	var best *Candidate
 	for _, c := range a.All {
-		if !c.Valid || c.Confirmed == nil || !*c.Confirmed || c.confirmedGainPct() <= 0 {
+		if !c.Valid || c.StaleSource != "" || c.Confirmed == nil || !*c.Confirmed || c.confirmedGainPct() <= 0 {
 			continue
 		}
 		if best == nil || c.confirmedGainPct() > best.confirmedGainPct() {
@@ -384,7 +393,7 @@ func (a *Archive) BestConfirmed() *Candidate {
 func (a *Archive) BestFallbackForConfirm() *Candidate {
 	var best *Candidate
 	for _, c := range a.All {
-		if c == nil || c.ID == "root" || c.Confirmed != nil {
+		if c == nil || c.ID == "root" || c.StaleSource != "" || c.Confirmed != nil {
 			continue
 		}
 		isNoisyRescue := (c.Verdict == "NOISY" || c.Verdict == "INCONCLUSIVE") && c.SpeedupPct >= 5.0

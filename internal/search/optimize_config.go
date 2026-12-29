@@ -314,4 +314,6 @@ type OptimizeSummary struct {
 	GridOccupied    int               `json:"grid_occupied"`
 	Candidates      []*Candidate      `json:"candidates"`
 	Dispatch        *DispatchArtifact `json:"dispatch,omitempty"`
+	HardwareSummary string            `json:"hardware_summary,omitempty"`
+	LastGuardrail   string            `json:"last_guardrail,omitempty"`
 }

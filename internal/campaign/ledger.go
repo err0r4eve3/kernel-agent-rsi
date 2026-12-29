@@ -352,7 +352,9 @@ func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submissio
 	if err != nil {
 		return s, false, fmt.Errorf("store candidate: %w", err)
 	}
-	_ = l.SealFiles(ctx, l.SourcePath(sha, ext))
+	if err := l.SealFiles(ctx, l.SourcePath(sha, ext)); err != nil {
+		return s, false, fmt.Errorf("seal candidate: %w", err)
+	}
 	if r.ParentSHA != "" {
 		if _, err := os.Stat(l.SourcePath(r.ParentSHA, ext)); err != nil {
 			return s, false, fmt.Errorf("parent %s has no stored %q source in this campaign: %w", r.ParentSHA, ext, err)
@@ -525,11 +527,15 @@ func (l *Ledger) settlingPath(id string) string {
 	return filepath.Join(l.Dir, "settling", id)
 }
 
-func (l *Ledger) markSettling(id, jobID string) func() {
+func (l *Ledger) markSettling(id, jobID string) (func(), error) {
 	p := l.settlingPath(id)
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	_ = proc.WriteFileAtomic(p, []byte(jobID), 0o644)
-	return func() { _ = os.Remove(p) }
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	if err := proc.WriteFileAtomic(p, []byte(jobID), 0o644); err != nil {
+		return nil, err
+	}
+	return func() { _ = os.Remove(p) }, nil
 }
 
 func (l *Ledger) isSettling(id string) bool {
@@ -643,7 +649,11 @@ func (l *Ledger) RunWorker(ctx context.Context, jobID string, eval EvalFunc) err
 		}
 		var clearSettling func()
 		if out.State == store.SubmissionDone && out.OnAccepted != nil {
-			clearSettling = l.markSettling(s.ID, jobID)
+			var serr error
+			clearSettling, serr = l.markSettling(s.ID, jobID)
+			if serr != nil {
+				return fmt.Errorf("mark settling %s: %w", s.ID, serr)
+			}
 		}
 		settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		settled, err := l.DB.FinishSubmission(settleCtx, s.ID, out.SubmissionOutcome)

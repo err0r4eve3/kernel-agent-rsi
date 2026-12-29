@@ -255,10 +255,13 @@ func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[
 		}
 		ep, ok := epMap[id]
 		if !ok {
-			return true, ""
+			return false, fmt.Sprintf("episode %q missing from L2 ledger", id)
 		}
 		return IsEpisodeAllowed(ep, old, opts)
 	case "note":
+		if strings.TrimSpace(rawNote) == "" {
+			return false, fmt.Sprintf("note %q missing body", id)
+		}
 		if archTrim != "" {
 			arches := collectNoteArches(id, rawNote, epMap)
 			if len(arches) > 0 {
@@ -299,7 +302,9 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 			return nil, err
 		}
 	} else {
-		_, _ = s.SyncNotes()
+		if _, err := s.SyncNotes(); err != nil {
+			return nil, err
+		}
 	}
 	eps, err := s.ListEpisodes()
 	if err != nil {
@@ -310,7 +315,10 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 	for _, ep := range eps {
 		epMap[ep.ID] = ep
 	}
-	_, noteContents, _ := s.ListNotes()
+	_, noteContents, err := s.ListNotes()
+	if err != nil {
+		return nil, err
+	}
 	usageStats, _ := s.UsageStats()
 
 	searchLimit := limit*6 + len(old) + len(opts.ExcludedIDs) + 12
@@ -403,7 +411,9 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 	if maxLines > maxReadLines {
 		maxLines = maxReadLines
 	}
-	_, _ = s.SyncNotes()
+	if _, err := s.SyncNotes(); err != nil {
+		return MemoryReadResult{}, err
+	}
 	eps, err := s.ListEpisodes()
 	if err != nil {
 		return MemoryReadResult{}, err
@@ -696,7 +706,9 @@ type rankedNoteEntry struct {
 }
 
 func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]rankedNoteEntry, error) {
-	_, _ = s.SyncNotes()
+	if _, err := s.SyncNotes(); err != nil {
+		return nil, err
+	}
 	names, contents, err := s.ListNotes()
 	if err != nil {
 		return nil, err

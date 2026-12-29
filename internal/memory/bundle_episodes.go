@@ -51,7 +51,7 @@ func (b *bundleEpisodeBatch) append(ctx context.Context, s *Store, episodes []bu
 			rep.SkippedEpisodes++
 			continue
 		}
-		if ep.Diff != "" || ep.Trace != "" {
+		if ep.Diff != "" || ep.Trace != "" || ep.PairedJSON != "" {
 			dir := s.blobsDir(id)
 			if err := os.Mkdir(dir, 0755); err != nil {
 				return fmt.Errorf("reserve bundle episode blobs: %w", err)
@@ -62,7 +62,7 @@ func (b *bundleEpisodeBatch) append(ctx context.Context, s *Store, episodes []bu
 		if _, err := s.appendEpisodeLocked(EpisodeInput{
 			ID: id, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent, Cases: ep.Cases, Family: ep.Family,
 			Verdict: ep.Verdict, OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content,
-			Diff: ep.Diff, Trace: ep.Trace, Metadata: ep.Metadata,
+			Diff: ep.Diff, Trace: ep.Trace, PairedJSON: []byte(ep.PairedJSON), Metadata: ep.Metadata,
 		}); err != nil {
 			return err
 		}
@@ -89,7 +89,7 @@ func (b *bundleEpisodeBatch) rollback(s *Store) error {
 		}
 	}
 	for _, dir := range b.dirs {
-		for _, file := range []string{BlobChangeDiff, BlobTraceLog} {
+		for _, file := range []string{BlobChangeDiff, BlobTraceLog, BlobPairedJSON} {
 			if err := os.Remove(filepath.Join(dir, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}

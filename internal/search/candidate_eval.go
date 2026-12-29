@@ -20,7 +20,6 @@ const (
 )
 
 type evalOutcome struct {
-	staged  bool
 	summary string
 	err     error
 }
@@ -30,7 +29,6 @@ type candidateEval struct {
 	snap       loopSnapshot
 	stagingTTL int
 	expectRes  string
-	tag        string
 	fam        string
 	outcome    *evalOutcome
 
@@ -40,22 +38,21 @@ type candidateEval struct {
 	brokenSrc    string
 	isolated     bool // isolateFailure has spent its checks on this candidate
 
-	id               string
-	path             string
-	src              string
-	evalStart        time.Time
-	wallSec          float64
-	rep              funnel.ScreenReport
-	gainPct          float64
-	parentSpeedupPct float64
-	parentDeltaPct   float64
-	improvedParent   bool
-	verdict          string
-	caseLats         map[int]float64
-	caseVerds        map[int]string
-	caseBases        map[int]float64
-	featX            int
-	featY            int
+	id             string
+	path           string
+	src            string
+	evalStart      time.Time
+	wallSec        float64
+	rep            funnel.ScreenReport
+	gainPct        float64
+	parentDeltaPct float64
+	improvedParent bool
+	verdict        string
+	caseLats       map[int]float64
+	caseVerds      map[int]string
+	caseBases      map[int]float64
+	featX          int
+	featY          int
 }
 
 // judgeCandidate runs every deterministic evaluation step: source gates, funnel, verdict, and ledger records.

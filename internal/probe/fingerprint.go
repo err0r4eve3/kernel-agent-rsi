@@ -392,7 +392,10 @@ var (
 	mxTableDevRe     = regexp.MustCompile(`(?i)\|\s*\d+\s+((?:MetaX|MX)[A-Za-z0-9._ -]*?)\s*\|`)
 	mxHeaderDevRe    = regexp.MustCompile(`(?i)\bGPU#\s*\d+\s+([A-Za-z0-9._-]+)`)
 	mxInlineDevRe    = regexp.MustCompile(`(?i)\b(MetaX\s+[A-Z0-9][A-Za-z0-9._-]*)`)
-	mxDriverRe       = regexp.MustCompile(`(?i)(?:kernel\s*mode\s*driver\s*version|driver\s*version|mx-smi\s*version)\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxKernelDriverRe = regexp.MustCompile(`(?i)kernel\s*mode\s*driver\s*version\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxDriverRe       = regexp.MustCompile(`(?i)driver\s*version\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxToolVersionRe  = regexp.MustCompile(`(?i)mx-smi\s*version\s*[:=]\s*([0-9][0-9A-Za-z._-]*)`)
+	mxAttachedGPUsRe = regexp.MustCompile(`(?i)\battached\s+gpus\s*[:=]\s*(\d+)\b`)
 	mxVRAMTotalRe    = regexp.MustCompile(`(?i)/\s*(\d+)\s*(MiB|GiB|MB|GB)\b`)
 	mxVRAMMBRe       = regexp.MustCompile(`(?i)\b(\d+)\s*(MiB|GiB|MB|GB)\b`)
 	mxArchRe         = regexp.MustCompile(`(?i)\b(xcore\d+)\b`)
@@ -457,8 +460,16 @@ func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 		DeviceCount: 1,
 	}
 	s.DeviceName = parseMxDeviceName(stdout)
-	if m := mxDriverRe.FindStringSubmatch(stdout); len(m) == 2 {
-		s.DriverVersion = strings.TrimSpace(m[1])
+	for _, re := range []*regexp.Regexp{mxKernelDriverRe, mxDriverRe, mxToolVersionRe} {
+		if m := re.FindStringSubmatch(stdout); len(m) == 2 {
+			s.DriverVersion = strings.TrimSpace(m[1])
+			break
+		}
+	}
+	if m := mxAttachedGPUsRe.FindStringSubmatch(stdout); len(m) == 2 {
+		if cnt, err := strconv.Atoi(strings.TrimSpace(m[1])); err == nil && cnt > 0 {
+			s.DeviceCount = cnt
+		}
 	}
 	if m := mxArchRe.FindStringSubmatch(stdout); len(m) == 2 {
 		s.Arch = strings.ToLower(m[1])

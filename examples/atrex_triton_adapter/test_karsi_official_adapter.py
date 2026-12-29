@@ -541,6 +541,345 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertNotIn("record_replay_sig", src)
         self.assertNotIn("verified_replays", src)
 
+    def test_n62_evict_on_mutation_handles_skew_tuple_and_data_bytes(self):
+        rc = adapter.ResidentCaseCache()
+        data_cache = {
+            (1, 101): ("std_io", 4096),
+            (1, 101, "skew", 1.3): ("skew_io", 8192),
+            (2, 102): ("other_io", 2048),
+        }
+        data_bytes = [4096 + 8192 + 2048]
+        replay_cache = {
+            (1, 101 + 15485863): "rep_std",
+            (1, 101 + 15485863, "skew", 1.3): "rep_skew",
+        }
+        rc.evict_on_mutation(
+            "shaA", 1, 101, data_cache, replay_cache, 15485863,
+            data_key=(1, 101, "skew", 1.3), data_bytes=data_bytes,
+        )
+        self.assertNotIn((1, 101, "skew", 1.3), data_cache)
+        self.assertIn((1, 101), data_cache)
+        self.assertEqual(data_bytes[0], 4096 + 2048)
+        self.assertEqual(replay_cache, {})
+
+    def test_n62_n63_resident_preflight_mutation_evicts_and_oracle_paths_isolate_profiles(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        from unittest import mock
+
+        class _FakeTensor:
+            def __init__(self, vals, shape=None, dtype="torch.float32"):
+                self.vals = list(vals)
+                self.shape = tuple(shape or (len(self.vals),))
+                self.dtype = dtype
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def stride(self):
+                return (self.shape[1], 1) if self.ndim == 2 else (1,)
+
+            def is_contiguous(self):
+                return True
+
+            def element_size(self):
+                return 4
+
+            def flatten(self):
+                return self
+
+            def float(self):
+                return self
+
+            def sum(self):
+                return sum(self.vals)
+
+            def __getitem__(self, item):
+                if isinstance(item, slice):
+                    return _FakeTensor(self.vals[item])
+                return self.vals[item]
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def clone(self):
+                return _FakeTensor(self.vals, self.shape, self.dtype)
+
+            def is_floating_point(self):
+                return True
+
+            def is_contiguous(self):
+                return True
+
+            def untyped_storage(self):
+                return SimpleNamespace(data_ptr=lambda: id(self), nbytes=lambda: self.numel() * 4)
+
+            def stride(self):
+                return (1,)
+
+            def to(self, *a, **kw):
+                return self
+
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.cuda.Event.elapsed_time.return_value = 0.001
+        fake_torch.is_tensor.side_effect = lambda o: isinstance(o, _FakeTensor)
+        fake_torch.float32 = "torch.float32"
+
+        class _FakeRefModel:
+            def __init__(self, **_kw):
+                pass
+
+            def eval(self):
+                return self
+
+            def __call__(self, x):
+                return _FakeTensor([v * 2.0 for v in x.vals], x.shape)
+
+        def _fake_make_inputs(**_kw):
+            return {"x": _FakeTensor([1.0, 2.0, 3.0, 4.0])}
+
+        # Candidate 1 mutates input on first call; Candidate 2 is clean and sees rebuilt inputs.
+        cand_calls = {"n": 0}
+        def _mutating_cand(x):
+            cand_calls["n"] += 1
+            x.vals[0] = 999.0  # poison cached input in-place!
+            return _FakeTensor([v * 2.0 for v in x.vals], x.shape)
+
+        def _clean_cand(x):
+            return _FakeTensor([v * 2.0 for v in x.vals], x.shape)
+
+        class _FakeCandModel:
+            def __init__(self, fn):
+                self._fn = fn
+
+            def eval(self):
+                return self
+
+            def __call__(self, x):
+                return self._fn(x)
+
+        class _MutatingCandModel(_FakeCandModel):
+            def __init__(self, **_kw):
+                super().__init__(_mutating_cand)
+
+        class _CleanCandModel(_FakeCandModel):
+            def __init__(self, **_kw):
+                super().__init__(_clean_cand)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "op_probe")
+            os.makedirs(pdir, exist_ok=True)
+            for fname, body in (
+                ("shapes.json", {"1": {"init_kwargs": {}, "input_kwargs": {}}}),
+                ("metadata.json", {"dtype": "float32"}),
+            ):
+                with open(os.path.join(pdir, fname), "w") as f:
+                    json.dump(body, f)
+            bad_src = os.path.join(td, "bad.py")
+            good_src = os.path.join(td, "good.py")
+            with open(bad_src, "w") as f:
+                f.write("def run(): pass\n")
+            with open(good_src, "w") as f:
+                f.write("def run(): return 1\n")
+
+            problem = SimpleNamespace(Model=_FakeRefModel, _make_inputs=_fake_make_inputs)
+            reqs = [
+                {"id": 1, "case": 1, "seed": 100, "samples": 2, "source_path": bad_src, "workload_profile": "skew", "zipf_alpha": 1.3},
+                {"id": 2, "case": 1, "seed": 100, "samples": 2, "source_path": good_src, "workload_profile": "skew", "zipf_alpha": 1.3},
+                {"id": 3, "case": 1, "seed": 100, "samples": 2, "source_path": good_src, "workload_profile": "standard"},
+                {"id": 4, "case": 1, "seed": 100, "samples": 2, "source_path": good_src, "workload_profile": "standard"},
+            ]
+            stdin = io.StringIO("".join(json.dumps(r) + "\n" for r in reqs))
+            stdout = io.StringIO()
+
+            def _fake_load_py(path, mod_name):
+                if mod_name == "karsi_off_ref" or mod_name == "karsi_off_inp":
+                    return problem
+                return SimpleNamespace(Model=_MutatingCandModel if path == bad_src else _CleanCandModel)
+
+            with mock.patch.dict(sys.modules, {"torch": fake_torch, "triton": None}), \
+                    mock.patch.dict(os.environ, {"KARSI_OFF_REF_CACHE_DIR": os.path.join(td, "refs")}), \
+                    mock.patch.object(adapter, "_load_py", side_effect=_fake_load_py), \
+                    mock.patch.object(adapter, "run_corner_checks", return_value=(True, "")), \
+                    mock.patch.object(adapter, "compare_output_list", return_value=[]), \
+                    mock.patch.object(adapter, "sample_oracle_outputs", return_value=([1.0], [1.0], 0)), \
+                    mock.patch.object(adapter, "check_raw_outputs_integrity", return_value=None), \
+                    mock.patch.object(adapter, "detect_overlapping_output_indices", return_value=set()), \
+                    mock.patch.object(adapter, "extract_triton_compile_metadata", return_value={}), \
+                    mock.patch.object(adapter, "preload_gpu_steady"), \
+                    mock.patch.object(adapter, "load_or_cache_replay_outputs", return_value=([_FakeTensor([2.0, 4.0, 6.0, 8.0])], True)), \
+                    mock.patch.object(fake_torch, "save", side_effect=lambda obj, p: __import__("pathlib").Path(p).write_text("{}")), \
+                    mock.patch.object(sys, "stdin", stdin), \
+                    contextlib.redirect_stdout(stdout):
+                adapter.main(["resident", "--problem-dir", pdir])
+
+            replies = [json.loads(line) for line in stdout.getvalue().splitlines() if line.startswith("{")]
+            self.assertEqual(len(replies), 4)
+            # N62: req 1 mutated input -> failed AND evicted poisoned skew entry so req 2 rebuilt clean input and passed!
+            self.assertFalse(replies[0]["result"]["correct"])
+            self.assertIn("mutated read-only input", replies[0]["result"]["check_stderr"])
+            self.assertTrue(replies[1]["result"]["correct"], replies[1])
+            self.assertTrue(replies[2]["result"]["correct"], replies[2])
+            self.assertTrue(replies[3]["result"]["correct"], replies[3])
+            # N63: skew oracle path and standard oracle path must be distinct and include problem tag.
+            oracle_skew = replies[1]["result"]["oracle_out_path"]
+            oracle_std = replies[3]["result"]["oracle_out_path"]
+            self.assertNotEqual(oracle_skew, oracle_std)
+            self.assertIn("_skew_a1p3", oracle_skew)
+            self.assertNotIn("_skew_", oracle_std)
+            self.assertIn("op_probe_", os.path.basename(oracle_std))
+
+    def test_n65_paged_attention_decode_skew_caps_rows_and_fills_valid_pages(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        from unittest import mock
+
+        class _FakePagedTensor:
+            def __init__(self, data, dtype="int32"):
+                self.data = data
+                self.dtype = dtype
+                if isinstance(data, list) and data and isinstance(data[0], list):
+                    self.shape = (len(data), len(data[0]))
+                    self.ndim = 2
+                elif isinstance(data, list):
+                    self.shape = (len(data),)
+                    self.ndim = 1
+                else:
+                    self.shape = ()
+                    self.ndim = 0
+                self.device = "cpu"
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def stride(self):
+                return (self.shape[1], 1) if self.ndim == 2 else (1,)
+
+            def is_contiguous(self):
+                return True
+
+            def sum(self):
+                flat = [x for row in self.data for x in row] if self.ndim == 2 else self.data
+                return SimpleNamespace(item=lambda: sum(flat))
+
+            def max(self):
+                flat = [x for row in self.data for x in row] if self.ndim == 2 else self.data
+                return SimpleNamespace(item=lambda: max(flat))
+
+            def clone(self):
+                copied = [list(r) for r in self.data] if self.ndim == 2 else list(self.data)
+                return _FakePagedTensor(copied, self.dtype)
+
+            def tolist(self):
+                return [list(r) for r in self.data] if self.ndim == 2 else list(self.data)
+
+            def __getitem__(self, idx):
+                if isinstance(idx, int):
+                    return _FakePagedTensor(self.data[idx], self.dtype)
+                r, c = idx
+                return self.data[r][c]
+
+            def __setitem__(self, idx, val):
+                r, c = idx
+                self.data[r][c] = val
+
+        class _FakeCache:
+            def __init__(self, shape):
+                self.shape = shape
+                self.ndim = len(shape)
+                self.dtype = "bfloat16"
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def stride(self):
+                s = [1] * self.ndim
+                for i in range(self.ndim - 2, -1, -1):
+                    s[i] = s[i + 1] * self.shape[i + 1]
+                return tuple(s)
+
+            def is_contiguous(self):
+                return True
+
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.is_tensor.side_effect = lambda o: isinstance(o, (_FakePagedTensor, _FakeCache))
+        fake_torch.tensor.side_effect = lambda data, dtype=None, device=None: _FakePagedTensor(list(data), dtype=dtype)
+
+        # 4 seqs, each initially seq_len=32 (budget=128). block_tables has 4 cols * block_size=16 => row_cap=64.
+        # Uncapped extreme skew (75% of 128 = 96) would exceed row_cap=64!
+        # Also block_tables has -1 padding beyond the initial 2 blocks.
+        def _mk_inputs(**_kw):
+            return {
+                "seq_lens": _FakePagedTensor([32, 32, 32, 32]),
+                "block_tables": _FakePagedTensor([
+                    [0, 1, -1, -1],
+                    [2, 3, -1, -1],
+                    [4, 5, -1, -1],
+                    [6, 7, -1, -1],
+                ]),
+                "v_cache": _FakeCache((16, 2, 128, 16)),
+                "k_cache": _FakeCache((16, 2, 16, 16, 8)),
+            }
+
+        captured = {}
+        def _fake_model(**_kw):
+            return SimpleNamespace(eval=lambda: (lambda **_k: ()))
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "paged_attention_decode")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "shapes.json"), "w") as f:
+                json.dump({"1": {"init_kwargs": {}, "input_kwargs": {}}}, f)
+            with open(os.path.join(pdir, "metadata.json"), "w") as f:
+                json.dump({"dtype": "bfloat16"}, f)
+            problem = SimpleNamespace(Model=_fake_model, _make_inputs=_mk_inputs)
+
+            def _capture_inspect(prob_obj):
+                captured["sl"] = None
+                return None
+
+            with mock.patch.dict(sys.modules, {"torch": fake_torch, "triton": None}), \
+                    mock.patch.object(adapter, "_load_py", return_value=problem):
+                out = io.StringIO()
+                # Run cmd_inspect which invokes build_single_input -> _apply_official_skew_override
+                # We intercept _FakePagedTensor creation via fake_torch.tensor / inputs returned by _mk_inputs.
+                seen_inputs = []
+                def _wrapped_mk(**kw):
+                    d = _mk_inputs(**kw)
+                    seen_inputs.append(d)
+                    return d
+                problem._make_inputs = _wrapped_mk
+                with contextlib.redirect_stdout(out):
+                    adapter.main(["inspect", "--problem-dir", pdir, "--case", "1", "--workload-profile", "skew"])
+                skewed = seen_inputs[0]
+                lens = skewed["seq_lens"].tolist()
+                bt = skewed["block_tables"].tolist()
+                self.assertEqual(sum(lens), 128)
+                self.assertTrue(all(0 <= x <= 64 for x in lens), f"row exceeded max_blks*block_size=64: {lens}")
+                self.assertIn(0, lens)
+                for r, slen in enumerate(lens):
+                    need_b = (slen + 15) // 16 if slen > 0 else 0
+                    self.assertTrue(all(0 <= bt[r][c] < 16 for c in range(need_b)), f"row {r} invalid pages: {bt[r]} for len {slen}")
+                    self.assertEqual(len(set(bt[r][:need_b])), need_b, f"row {r} duplicate pages: {bt[r][:need_b]}")
+
 
 if __name__ == "__main__":
     unittest.main()

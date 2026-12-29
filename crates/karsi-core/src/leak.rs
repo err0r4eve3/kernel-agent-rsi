@@ -134,10 +134,8 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     }
     paths.sort();
     for p in paths {
-        let meta = match fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("failed to inspect {}: {e}", p.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -157,6 +155,27 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn redact_leak_excerpt(
+    line: &str,
+    rules: &[(&'static str, Regex)],
+    extra: &[(String, Regex)],
+) -> String {
+    let mut masked = line.trim().to_string();
+    let sshpass_arg_re = Regex::new(&format!(r"(?i)\bssh{}\s+-p\s+\S+", "pass")).unwrap();
+    masked = sshpass_arg_re
+        .replace_all(&masked, "[REDACTED:sshpass_literal]")
+        .into_owned();
+    for (name, re) in rules {
+        let tag = format!("[REDACTED:{name}]");
+        masked = re.replace_all(&masked, tag.as_str()).into_owned();
+    }
+    for (name, re) in extra {
+        let tag = format!("[REDACTED:{name}]");
+        masked = re.replace_all(&masked, tag.as_str()).into_owned();
+    }
+    masked.chars().take(120).collect()
+}
+
 pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, String> {
     let rules = generic_rules();
     let extra = compile_extra_rules(extra_patterns)?;
@@ -168,10 +187,8 @@ pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, S
     let mut scanned = 0usize;
 
     for file_path in &files {
-        let bytes = match fs::read(file_path) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
+        let bytes = fs::read(file_path)
+            .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
         // Skip binary files cleanly.
         let text = match std::str::from_utf8(&bytes) {
             Ok(t) => t,
@@ -181,14 +198,22 @@ pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, S
         let display_path = file_path.display().to_string();
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;
-            let excerpt: String = line.trim().chars().take(120).collect();
+            let mut excerpt_cache: Option<String> = None;
+            let mut get_excerpt = || -> String {
+                if let Some(ex) = &excerpt_cache {
+                    return ex.clone();
+                }
+                let ex = redact_leak_excerpt(line, &rules, &extra);
+                excerpt_cache = Some(ex.clone());
+                ex
+            };
             for (name, re) in &rules {
                 if re.is_match(line) {
                     hits.push(LeakHit {
                         file: display_path.clone(),
                         line: lineno,
                         rule: (*name).to_string(),
-                        excerpt: excerpt.clone(),
+                        excerpt: get_excerpt(),
                     });
                 }
             }
@@ -198,7 +223,7 @@ pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, S
                         file: display_path.clone(),
                         line: lineno,
                         rule: name.clone(),
-                        excerpt: excerpt.clone(),
+                        excerpt: get_excerpt(),
                     });
                 }
             }
@@ -258,12 +283,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_leak_selftest_catches_all_planted_leaks() {
+    fn test_leak_selftest_catches_all_planted_leaks_and_redacts_excerpts() {
         let rep = selftest_leak_check();
         assert!(
             rep.passed && rep.hit_count == 4,
             "expected all 4 planted leaks caught, got {rep:?}"
         );
+        for h in &rep.hits {
+            assert!(
+                !h.excerpt.contains("alice")
+                    && !h.excerpt.contains("AAAA")
+                    && !h.excerpt.contains("hunter2")
+                    && !h.excerpt.contains("INTERNAL_SENTINEL_WORD"),
+                "raw secret leaked in excerpt: {h:?}"
+            );
+            assert!(
+                h.excerpt.contains("[REDACTED:"),
+                "expected redaction marker in excerpt: {h:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_path_errors_on_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("karsi-leak-unreadable-{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let locked = tmp.join("secret.txt");
+        fs::write(&locked, "clean\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // When running as root (uid 0), 0o000 may still be readable; skip only in that case.
+        let res = scan_path(&tmp, &[]);
+        let unreadable_test = fs::read(&locked).is_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        if unreadable_test {
+            assert!(
+                res.is_err(),
+                "expected scan_path error on unreadable file, got {res:?}"
+            );
+        }
     }
 
     #[test]

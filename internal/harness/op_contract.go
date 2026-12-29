@@ -409,12 +409,12 @@ func isControlCompatibleWithContract(ctx context.Context, c *OperatorContract, c
 	if v, ok := ctrlContractCompatCache.Load(cacheKey); ok {
 		return v.(bool)
 	}
-	rep, rerr := runMicroCounterexamplesRaw(ctx, c, controlPath, controlPath, workDir)
-	compat := rerr == nil && rep.Passed
-	if rerr == nil && ctx.Err() == nil { // a cancelled probe says nothing about the contract
-		ctrlContractCompatCache.Store(cacheKey, compat)
+	rep, infraFailure, rerr := runMicroCounterexamplesDetailed(ctx, c, controlPath, controlPath, workDir)
+	if rerr != nil || infraFailure || ctx.Err() != nil { // a cancelled, timed-out or unstarted probe says nothing about compatibility
+		return true
 	}
-	return compat
+	ctrlContractCompatCache.Store(cacheKey, rep.Passed)
+	return rep.Passed
 }
 
 // RunMicroCounterexamples executes static precondition checks followed by process-isolated
@@ -439,13 +439,18 @@ func RunMicroCounterexamples(ctx context.Context, c *OperatorContract, controlPa
 }
 
 func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, controlPath, candidatePath, workDir string) (MicroEvalReport, error) {
+	rep, _, err := runMicroCounterexamplesDetailed(ctx, c, controlPath, candidatePath, workDir)
+	return rep, err
+}
+
+func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, controlPath, candidatePath, workDir string) (MicroEvalReport, bool, error) {
 	if c == nil {
-		return MicroEvalReport{Passed: true}, nil
+		return MicroEvalReport{Passed: true}, false, nil
 	}
 	start := time.Now()
 	candBytes, err := os.ReadFile(candidatePath)
 	if err != nil {
-		return MicroEvalReport{}, err
+		return MicroEvalReport{}, false, err
 	}
 	candSrc := string(candBytes)
 	checks := len(c.MicroCases)
@@ -456,7 +461,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 		checks++
 		re, cerr := regexp.Compile(p.StaticPattern)
 		if cerr != nil {
-			return MicroEvalReport{}, cerr
+			return MicroEvalReport{}, false, cerr
 		}
 		matched := re.MatchString(candSrc)
 		if p.StaticMustNotMatch && matched {
@@ -467,7 +472,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 				PreconditionStatement:  p.Statement,
 				Diagnostic:             fmt.Sprintf("candidate matched forbidden static pattern /%s/", p.StaticPattern),
 				ElapsedMillis:          time.Since(start).Milliseconds(),
-			}, nil
+			}, false, nil
 		}
 		if !p.StaticMustNotMatch && !matched {
 			return MicroEvalReport{
@@ -477,7 +482,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 				PreconditionStatement:  p.Statement,
 				Diagnostic:             fmt.Sprintf("candidate missed required static pattern /%s/", p.StaticPattern),
 				ElapsedMillis:          time.Since(start).Milliseconds(),
-			}, nil
+			}, false, nil
 		}
 	}
 
@@ -486,19 +491,19 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 		if checks == 0 {
 			rep.Unverified = "the contract has no static pattern and no probe"
 		}
-		return rep, nil
+		return rep, false, nil
 	}
 	if strings.TrimSpace(workDir) == "" {
 		tmp, terr := os.MkdirTemp("", "karsi-micro-*")
 		if terr != nil {
-			return MicroEvalReport{}, terr
+			return MicroEvalReport{}, false, terr
 		}
 		defer os.RemoveAll(tmp)
 		workDir = tmp
 	}
 	probeDir := filepath.Join(workDir, "micro-probes")
 	if err := os.MkdirAll(probeDir, 0o755); err != nil {
-		return MicroEvalReport{}, err
+		return MicroEvalReport{}, false, err
 	}
 	absCtrl, err := filepath.Abs(controlPath)
 	if err != nil {
@@ -521,7 +526,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 			scriptPath = filepath.Join(probeDir, "probe-"+hex.EncodeToString(sum[:8])+ext)
 			if _, serr := os.Stat(scriptPath); serr != nil {
 				if werr := proc.WriteFileAtomic(scriptPath, []byte(mc.ScriptBody), 0o755); werr != nil {
-					return MicroEvalReport{}, werr
+					return MicroEvalReport{}, false, werr
 				}
 			}
 		}
@@ -541,6 +546,8 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 			Timeout: time.Duration(timeoutMs) * time.Millisecond,
 		})
 		timedOut := errors.Is(rerr, context.DeadlineExceeded)
+		var startErr *proc.StartError
+		infraFailure := timedOut || errors.As(rerr, &startErr)
 		if res.ExitCode == microSkipExitCode && !timedOut {
 			skipped++
 			continue
@@ -579,7 +586,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 				PreconditionStatement:  c.preconditionStatement(preID),
 				Diagnostic:             diag,
 				ElapsedMillis:          time.Since(start).Milliseconds(),
-			}, nil
+			}, infraFailure, nil
 		}
 	}
 	rep := MicroEvalReport{
@@ -592,7 +599,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 	if skipped > 0 {
 		rep.Unverified = "probes were skipped, usually because the interpreter has no torch or no GPU"
 	}
-	return rep, nil
+	return rep, false, nil
 }
 
 // attributeMicroFailure reads which probe failed and which precondition it tests from the stderr of a probe.

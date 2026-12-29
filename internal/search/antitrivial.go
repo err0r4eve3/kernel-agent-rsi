@@ -70,19 +70,83 @@ func isHardwarePrimitiveIdent(id string) bool {
 		strings.HasPrefix(id, "__mxc_")
 }
 
-// lexCodeWithoutComments strips language-appropriate comments (preserving C preprocessor directives
-// and Python `//` floor division).
+// lexCodeWithoutComments strips language-appropriate comments (preserving C preprocessor directives,
+// Python `//` floor division, and significant Python INDENT/DEDENT block structure).
 func lexCodeWithoutComments(src string) []lexTok {
 	isPy := patch.IsPython(src)
 	var toks []lexTok
 	n := len(src)
 	i := 0
+	atLineStart := true
+	parenDepth := 0
+	indentStack := []int{0}
 	for i < n {
+		if isPy && atLineStart && parenDepth == 0 {
+			col := 0
+			j := i
+			for j < n && (src[j] == ' ' || src[j] == '\t') {
+				if src[j] == '\t' {
+					col += 8 - (col % 8)
+				} else {
+					col++
+				}
+				j++
+			}
+			if j >= n {
+				i = j
+				break
+			}
+			if src[j] == '\r' || src[j] == '\n' {
+				i = j + 1
+				if src[j] == '\r' && i < n && src[i] == '\n' {
+					i++
+				}
+				continue
+			}
+			if src[j] == '#' {
+				i = j
+				for i < n && src[i] != '\n' {
+					i++
+				}
+				if i < n && src[i] == '\n' {
+					i++
+				}
+				continue
+			}
+			top := indentStack[len(indentStack)-1]
+			if col > top {
+				indentStack = append(indentStack, col)
+				toks = append(toks, lexTok{kind: "op", val: "INDENT"})
+			} else if col < top {
+				for len(indentStack) > 1 && col < indentStack[len(indentStack)-1] {
+					indentStack = indentStack[:len(indentStack)-1]
+					toks = append(toks, lexTok{kind: "op", val: "DEDENT"})
+				}
+			}
+			i = j
+			atLineStart = false
+		}
 		c := src[i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+		if c == ' ' || c == '\t' || c == '\r' {
 			i++
 			continue
 		}
+		if c == '\n' {
+			i++
+			atLineStart = true
+			continue
+		}
+		if isPy && c == '\\' {
+			if i+1 < n && src[i+1] == '\n' {
+				i += 2
+				continue
+			}
+			if i+2 < n && src[i+1] == '\r' && src[i+2] == '\n' {
+				i += 3
+				continue
+			}
+		}
+		atLineStart = false
 		// C++ line comment (never strip Python floor division `//`)
 		if !isPy && c == '/' && i+1 < n && src[i+1] == '/' {
 			for i < n && src[i] != '\n' {
@@ -103,26 +167,26 @@ func lexCodeWithoutComments(src string) []lexTok {
 		}
 		// Hash: keep C preprocessor directives (#pragma, #define, #include, #if, #ifdef, #ifndef, #endif, #else), strip Python comments.
 		if c == '#' {
-			j := i + 1
-			for j < n && (src[j] == ' ' || src[j] == '\t') {
-				j++
-			}
-			k := j
-			for k < n && (unicode.IsLetter(rune(src[k])) || src[k] == '_') {
-				k++
-			}
-			dir := src[j:k]
-			switch dir {
-			case "pragma", "define", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "undef":
-				toks = append(toks, lexTok{kind: "op", val: "#"})
-				i = j
-				continue
-			default:
-				for i < n && src[i] != '\n' {
-					i++
+			if !isPy {
+				j := i + 1
+				for j < n && (src[j] == ' ' || src[j] == '\t') {
+					j++
 				}
-				continue
+				k := j
+				for k < n && (unicode.IsLetter(rune(src[k])) || src[k] == '_') {
+					k++
+				}
+				switch src[j:k] {
+				case "pragma", "define", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "undef":
+					toks = append(toks, lexTok{kind: "op", val: "#"})
+					i = j
+					continue
+				}
 			}
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
 		}
 		// String/char literal
 		if c == '"' || c == '\'' {
@@ -162,8 +226,22 @@ func lexCodeWithoutComments(src string) []lexTok {
 			continue
 		}
 		// Punctuation / operator
+		switch c {
+		case '(', '[', '{':
+			parenDepth++
+		case ')', ']', '}':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		}
 		toks = append(toks, lexTok{kind: "op", val: string(c)})
 		i++
+	}
+	if isPy {
+		for len(indentStack) > 1 {
+			indentStack = indentStack[:len(indentStack)-1]
+			toks = append(toks, lexTok{kind: "op", val: "DEDENT"})
+		}
 	}
 	return toks
 }
@@ -192,6 +270,13 @@ func normalizeSkeleton(toks []lexTok) []string {
 		isCall := i+1 < len(toks) && toks[i+1].kind == "op" && toks[i+1].val == "("
 		if isCall || isHardwarePrimitiveIdent(tk.val) {
 			out[i] = "kw:" + tk.val
+			continue
+		}
+		isMember := (i > 0 && toks[i-1].kind == "op" && toks[i-1].val == ".") ||
+			(i >= 2 && toks[i-2].kind == "op" && toks[i-1].kind == "op" &&
+				((toks[i-2].val == "-" && toks[i-1].val == ">") || (toks[i-2].val == ":" && toks[i-1].val == ":")))
+		if isMember {
+			out[i] = "field:" + tk.val
 			continue
 		}
 		norm, ok := ren[tk.val]

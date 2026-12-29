@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -40,6 +42,7 @@ type bundleEpisode struct {
 	Content       string            `json:"content,omitempty"`
 	Diff          string            `json:"diff,omitempty"`
 	Trace         string            `json:"trace,omitempty"`
+	PairedJSON    string            `json:"paired_json,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 
@@ -205,6 +208,15 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			if err != nil {
 				return out, err
 			}
+			var paired string
+			if raw, rerr := os.ReadFile(filepath.Join(mem.blobsDir(ep.ID), BlobPairedJSON)); rerr == nil && len(raw) > 0 {
+				paired, err = scrub(string(raw))
+				if err != nil {
+					return out, err
+				}
+			} else if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return out, rerr
+			}
 			var meta map[string]string
 			if len(ep.Metadata) > 0 {
 				meta = make(map[string]string, len(ep.Metadata))
@@ -229,6 +241,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 				Content:       content,
 				Diff:          diff,
 				Trace:         trace,
+				PairedJSON:    paired,
 				Metadata:      meta,
 			})
 		}

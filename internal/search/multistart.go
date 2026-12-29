@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,7 @@ type MultiStartPlan struct {
 	TotalMaxSubmissions  *int64               `json:"total_max_submissions,omitempty"`
 	Stage1MaxGPUSeconds  *int64               `json:"stage1_max_gpu_seconds,omitempty"`
 	TotalMaxGPUSeconds   *int64               `json:"total_max_gpu_seconds,omitempty"`
+	AutoCloned           bool                 `json:"auto_cloned,omitempty"`
 	WinnerCampaign       string               `json:"winner_campaign,omitempty"`
 	Standings            []MultiStartStanding `json:"standings,omitempty"`
 	UpdatedAt            string               `json:"updated_at"`
@@ -144,11 +146,20 @@ func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
 		return false
 	}
 	var doc struct {
-		Cases []struct {
+		Stage              string `json:"stage"`
+		CornerChecksPassed *bool  `json:"corner_checks_passed"`
+		Cases              []struct {
 			Verdict string `json:"verdict"`
 		} `json:"cases"`
 	}
 	if json.Unmarshal([]byte(sub.ResultJSON), &doc) == nil {
+		if doc.CornerChecksPassed != nil && !*doc.CornerChecksPassed {
+			return false
+		}
+		switch doc.Stage {
+		case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
+			return false
+		}
 		for _, c := range doc.Cases {
 			switch strings.ToUpper(strings.TrimSpace(c.Verdict)) {
 			case "INCORRECT", "INCORRECT_ORACLE", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "NOISY":
@@ -379,6 +390,7 @@ func (s *CampaignService) cloneStartCampaign(
 	if err := json.Unmarshal([]byte(parentContract.ConfigJSON), &spec); err != nil {
 		return fmt.Errorf("parse parent config_json: %w", err)
 	}
+	spec.MultiStartParent = parentID
 	ext := strings.ToLower(filepath.Ext(spec.Optimize.ControlPath))
 	if ext == "" {
 		ext = ".py"
@@ -515,6 +527,7 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 		var maxWallSec int64
 		var maxSubs *int64
 		var maxGPUSec *int64
+		var baseContract store.CampaignContract
 		for i, id := range ids {
 			c, err := db.GetCampaign(ctx, id)
 			if err != nil {
@@ -528,10 +541,15 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 				return MultiStartPlan{}, true, err
 			}
 			if i == 0 {
+				baseContract = contract
 				var spec CampaignSpec
 				if json.Unmarshal([]byte(contract.ConfigJSON), &spec) == nil && spec.Optimize.MultiStart != nil {
 					custom = spec.Optimize.MultiStart.Structures
 				}
+			} else if contract.BaselineSHA256 != baseContract.BaselineSHA256 ||
+				contract.SurfaceHash != baseContract.SurfaceHash ||
+				contract.VerifierRulesSHA256 != baseContract.VerifierRulesSHA256 {
+				return MultiStartPlan{}, true, fmt.Errorf("multi-start campaign %q contract does not match %q", id, ids[0])
 			}
 			if contract.MaxWallMillis != nil {
 				w := *contract.MaxWallMillis / 1000
@@ -673,13 +691,18 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 	campaigns := make([]string, 0, starts)
 	campaigns = append(campaigns, parentID)
 	for i := 2; i <= starts; i++ {
-		childID := fmt.Sprintf("%s-s%d", parentID, i)
-		if len(childID) > 64 {
-			childID = fmt.Sprintf("%s-s%d", parentID[:61], i)
-		}
-		if _, gerr := rw.GetCampaign(ctx, childID); gerr != nil {
+		childID := multiStartChildID(parentID, i)
+		existingCamp, gerr := rw.GetCampaign(ctx, childID)
+		if gerr != nil {
+			if !errors.Is(gerr, sql.ErrNoRows) && !strings.Contains(gerr.Error(), "does not exist") {
+				return MultiStartPlan{}, true, fmt.Errorf("lookup start %s: %w", childID, gerr)
+			}
 			if err := s.cloneStartCampaign(ctx, rw, parentID, childID, contract, stage1SubsPtr, stage1GPUPtr, stage1WallPtr); err != nil {
 				return MultiStartPlan{}, true, fmt.Errorf("clone start %s: %w", childID, err)
+			}
+		} else {
+			if err := verifyMultiStartMember(ctx, rw, parentID, contract, childID, existingCamp, true); err != nil {
+				return MultiStartPlan{}, true, err
 			}
 		}
 		campaigns = append(campaigns, childID)
@@ -695,6 +718,7 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 		TotalMaxSubmissions:  totalSubsPtr,
 		Stage1MaxGPUSeconds:  stage1GPUPtr,
 		TotalMaxGPUSeconds:   totalGPUPtr,
+		AutoCloned:           true,
 	}
 	if err := saveMultiStartPlan(s.Root, plan); err != nil {
 		return MultiStartPlan{}, true, err
@@ -796,6 +820,51 @@ func selectMultiStartWinner(standings []MultiStartStanding) int {
 	return bestIdx
 }
 
+func multiStartChildID(parentID string, startIdx int) string {
+	suffix := fmt.Sprintf("-s%d", startIdx)
+	childID := parentID + suffix
+	if len(childID) <= 64 {
+		return childID
+	}
+	h := hashContent(parentID)[:8]
+	prefixLen := 64 - len(suffix) - 1 - len(h)
+	if prefixLen < 1 {
+		prefixLen = 1
+	}
+	return fmt.Sprintf("%s-%s%s", parentID[:min(prefixLen, len(parentID))], h, suffix)
+}
+
+func verifyMultiStartMember(
+	ctx context.Context,
+	db *store.DB,
+	parentID string,
+	parentContract store.CampaignContract,
+	childID string,
+	childCamp store.Campaign,
+	requireOwned bool,
+) error {
+	if childCamp.State != "active" {
+		return fmt.Errorf("multi-start campaign %q is %s (must be active)", childID, childCamp.State)
+	}
+	childContract, err := db.GetCampaignContract(ctx, childID)
+	if err != nil {
+		return fmt.Errorf("multi-start campaign %q contract lookup: %w", childID, err)
+	}
+	if childContract.BaselineSHA256 != parentContract.BaselineSHA256 ||
+		childContract.SurfaceHash != parentContract.SurfaceHash ||
+		childContract.VerifierRulesSHA256 != parentContract.VerifierRulesSHA256 {
+		return fmt.Errorf("multi-start campaign %q does not share parent %q contract", childID, parentID)
+	}
+	var childSpec CampaignSpec
+	if err := json.Unmarshal([]byte(childContract.ConfigJSON), &childSpec); err != nil {
+		return fmt.Errorf("multi-start campaign %q has unreadable config: %w", childID, err)
+	}
+	if (requireOwned || childSpec.MultiStartParent != "") && childSpec.MultiStartParent != parentID {
+		return fmt.Errorf("multi-start campaign %q belongs to parent %q, not %q", childID, childSpec.MultiStartParent, parentID)
+	}
+	return nil
+}
+
 // SettleStage1AndExtendWinner drains in-flight Stage-1 submissions, picks the winning start,
 // abandons losers without confirmation re-tests, and extends the winner's ledger budget in place
 // for Stage 2.
@@ -804,6 +873,38 @@ func (s *CampaignService) SettleStage1AndExtendWinner(ctx context.Context, plan 
 		return plan, errors.New("multi-start plan needs at least 2 campaigns")
 	}
 	drainCtx := context.WithoutCancel(ctx)
+	parentID := strings.TrimSpace(plan.ParentCampaign)
+	if parentID == "" {
+		parentID = plan.Campaigns[0]
+	}
+	preDB, err := s.openDBReadOnly()
+	if err != nil {
+		return plan, err
+	}
+	parentContract, err := preDB.GetCampaignContract(drainCtx, parentID)
+	if err != nil {
+		_ = preDB.Close()
+		return plan, fmt.Errorf("multi-start parent %q contract: %w", parentID, err)
+	}
+	for _, cid := range plan.Campaigns {
+		c, cerr := preDB.GetCampaign(drainCtx, cid)
+		if cerr != nil {
+			_ = preDB.Close()
+			return plan, fmt.Errorf("multi-start member %q: %w", cid, cerr)
+		}
+		if cid == parentID {
+			if c.State != "active" {
+				_ = preDB.Close()
+				return plan, fmt.Errorf("multi-start parent %q is %s (must be active)", cid, c.State)
+			}
+			continue
+		}
+		if verr := verifyMultiStartMember(drainCtx, preDB, parentID, parentContract, cid, c, plan.AutoCloned); verr != nil {
+			_ = preDB.Close()
+			return plan, verr
+		}
+	}
+	_ = preDB.Close()
 	drainDeadline := time.Now().Add(maxStage1DrainSeconds * time.Second)
 	for _, cid := range plan.Campaigns {
 		o, closeDB, err := s.open(drainCtx, cid)

@@ -114,7 +114,9 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	if err := os.WriteFile(champFile, championSrc, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncWorkspaceParent(ws, staged, champFile)
+	if _, err := syncWorkspaceParent(ws, staged, champFile); err != nil {
+		t.Fatalf("syncWorkspaceParent: %v", err)
+	}
 	gotCur, _ := os.ReadFile(staged)
 	gotBak, _ := os.ReadFile(filepath.Join(ws, "kernel.prev_session.py"))
 	if string(gotCur) != string(championSrc) || string(gotBak) != string(dirtyDraft) {

@@ -11,17 +11,12 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func renderTemplate(tmpl string, params map[string]string) string {
+func renderTemplate(tmpl string, params map[string]string) (string, error) {
 	out, _, err := patch.ApplyParamOverrides(tmpl, params)
-	if err == nil {
-		return out
+	if err != nil {
+		return "", err
 	}
-	// Preserve fallback replacement for partial templates that contain only `{{KEY}}`.
-	res := tmpl
-	for k, v := range params {
-		res = strings.ReplaceAll(res, "{{"+k+"}}", v)
-	}
-	return res
+	return out, nil
 }
 
 func orderedParamKeys(params map[string][]string) []string {

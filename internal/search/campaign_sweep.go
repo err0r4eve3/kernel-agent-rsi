@@ -377,10 +377,15 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	var bestSrc, bestPath, bestLabel string
 	var bestLats map[int]float64
 	bestGeo := -1.0
+	seenID := make(map[string]bool)
 
 	recordVerified := func(id, src, path, nativeSig string, lats map[int]float64, geo float64) {
 		canon := equivKey(src)
 		if !seenCanon[canon] && (nativeSig == "" || !seenNative[nativeSig]) {
+			if seenID[id] {
+				id = fmt.Sprintf("%s-%s", id, hashContent(src)[:6])
+			}
+			seenID[id] = true
 			seenCanon[canon] = true
 			if nativeSig != "" {
 				seenNative[nativeSig] = true
@@ -460,7 +465,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			reply.TrialsEvaluated++
 			reply.Trials = append(reply.Trials, baseTrial)
 			if ok {
-				recordVerified(parentID, baseSrc, baseTrial.SourcePath, baseSig, baseLats, baseTrial.GeomeanSpeedup)
+				seedID := parentID
+				if equivKey(baseSrc) != equivKey(parentSrc) {
+					seedID = "seed"
+				}
+				recordVerified(seedID, baseSrc, baseTrial.SourcePath, baseSig, baseLats, baseTrial.GeomeanSpeedup)
 			} else if mode != "synthesize" && parentID != "root" && baseSrc != parentSrc && !budgetReached() {
 				// Workspace file failed seed verification; recover cleanly from the declared parent snapshot.
 				baseSrc = parentSrc
@@ -589,7 +598,17 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						reply.PrunedStatic++
 						return -1.0, false, skipInfeasible
 					}
-					candSrc := renderTemplate(baseSrc, pmap)
+					candSrc, rerr := renderTemplate(baseSrc, pmap)
+					if rerr != nil {
+						tid := fmt.Sprintf("knob%02d", idx+1)
+						reply.TrialsEvaluated++
+						reply.Trials = append(reply.Trials, SweepTrialSummary{
+							ID:     tid,
+							Params: pmap,
+							Reason: rerr.Error(),
+						})
+						return -1.0, false, skipNone
+					}
 					canon := equivKey(candSrc)
 					if seenCanon[canon] || seenAnchor[canon] {
 						return -1.0, false, skipDup
@@ -690,7 +709,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
-				if cand == nil || (cand.ID == "root" && !wanted["root"]) || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "")) {
+				if cand == nil || (cand.ID == "root" && !wanted["root"]) || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "" || cand.Verdict == "INCORRECT" || cand.Verdict == "CHECK_MEASUREMENT" || cand.Verdict == "FAIL_CORNER_CHECK")) {
 					continue
 				}
 				if len(wanted) > 0 && !wanted[cand.ID] {
@@ -716,14 +735,14 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					if len(wanted) > 0 && !wanted[sub.ID] {
 						continue
 					}
-					if len(wanted) == 0 && !isSynthesizableSubmissionVerdict(sub, len(cases)) {
+					if !submissionPassedCorrectness(sub) || !isSynthesizableSubmissionVerdict(sub, len(cases)) {
 						continue
 					}
 					sp := o.SourcePath(sub.SourceSHA256, sub.SourceExt)
 					if b, rerr := os.ReadFile(sp); rerr == nil {
 						var cl map[int]float64
 						isScore := sub.Purpose == campaign.PurposeScore
-						if ac := r.arch.byID[sub.ID]; ac != nil && hasCompleteLatencies(ac.CaseLatenciesUs, cases) {
+						if ac := r.arch.byID[sub.ID]; ac != nil && ac.Valid && ac.StaleSource == "" && hasCompleteLatencies(ac.CaseLatenciesUs, cases) {
 							cl = copyCaseLatencies(ac.CaseLatenciesUs, cases)
 							isScore = true
 						} else if isScore {

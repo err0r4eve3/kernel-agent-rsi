@@ -266,7 +266,6 @@ func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
 			if resOK {
 				if r.arch.StageCandidate(c.id, c.stagingTTL, c.verdict, resImproved) {
 					r.sum.Telemetry.StagedCandidates++
-					c.outcome.staged = true
 				}
 			}
 		}

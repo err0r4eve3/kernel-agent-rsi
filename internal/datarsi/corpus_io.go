@@ -188,7 +188,26 @@ func VerifyCorpusIntegrity(datasetDir string) error {
 	if len(cat.UnparsedErrors) > 0 {
 		return fmt.Errorf("catalog records %d unparsed_errors (first: %s)", len(cat.UnparsedErrors), cat.UnparsedErrors[0])
 	}
-	for rel, wantSHA := range cat.TableChecksums {
+	requiredTables := []string{
+		VisibilityPublic + "/" + CorpusRunsFile,
+		VisibilityPublic + "/" + CorpusStepsFile,
+		VisibilityPublic + "/" + CorpusMeasurementsFile,
+		VisibilityPrivate + "/" + CorpusRunsFile,
+		VisibilityPrivate + "/" + CorpusStepsFile,
+		VisibilityPrivate + "/" + CorpusMeasurementsFile,
+	}
+	for _, rel := range requiredTables {
+		if strings.TrimSpace(cat.TableChecksums[rel]) == "" {
+			return fmt.Errorf("catalog missing checksum for required table %s", rel)
+		}
+	}
+	tableKeys := make([]string, 0, len(cat.TableChecksums))
+	for rel := range cat.TableChecksums {
+		tableKeys = append(tableKeys, rel)
+	}
+	sort.Strings(tableKeys)
+	for _, rel := range tableKeys {
+		wantSHA := cat.TableChecksums[rel]
 		b, rerr := os.ReadFile(filepath.Join(datasetDir, filepath.FromSlash(rel)))
 		if rerr != nil {
 			return fmt.Errorf("missing table %s: %w", rel, rerr)

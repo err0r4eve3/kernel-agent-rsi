@@ -63,18 +63,32 @@ func loadPolicyFile(path string) (*verify.PreflightPolicy, error) {
 	return &pol, nil
 }
 
-func parseRulesFromTree(tree Tree) []VerifierRule {
-	for _, key := range []string{"kb/verifier_rules.json", "verifier_rules.json", "rules/verifier_rules.json"} {
-		raw := strings.TrimSpace(tree[key])
-		if raw == "" {
-			continue
-		}
-		var rules []VerifierRule
-		if json.Unmarshal([]byte(raw), &rules) == nil {
-			return withKnownScopes(rules)
+func parseRulesFromTree(tree Tree) ([]VerifierRule, error) {
+	normTree := make(map[string]string, len(tree))
+	for k, v := range tree {
+		if nk, err := NormalizeRel(k); err == nil {
+			normTree[nk] = v
 		}
 	}
-	return nil
+	for _, key := range []string{"kb/verifier_rules.json", "verifier_rules.json", "rules/verifier_rules.json"} {
+		raw, ok := normTree[key]
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("parse %s: empty rules JSON", key)
+		}
+		var rules []VerifierRule
+		if err := json.Unmarshal([]byte(trimmed), &rules); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", key, err)
+		}
+		if _, errs := compileRules(rules, nil); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid %s: %s", key, strings.Join(errs, "; "))
+		}
+		return withKnownScopes(rules), nil
+	}
+	return nil, nil
 }
 
 func hasErrorDiag(diags []verify.LintDiagnostic) bool {

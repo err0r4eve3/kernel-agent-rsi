@@ -408,25 +408,17 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			"backend":          rep.Backend,
 			"kernels_analyzed": rep.Coverage.KernelsAnalyzed,
 			"overall_coverage": rep.Coverage.Overall,
-			"summary":          summarizeReport(rep),
+			"summary":          summarizeReportWithRaw(rep, rawProf.Kernels),
 		}
-		if len(rep.Kernels) > 0 {
-			sorted := append([]verify.KernelDiagnosis(nil), rep.Kernels...)
-			sort.SliceStable(sorted, func(i, j int) bool { return deviceUs(sorted[i]) > deviceUs(sorted[j]) })
-			primary := sorted[0]
-			metrics["primary_kernel"] = primary.Name
-			metrics["primary_bottleneck"] = primary.Bottleneck
-			metrics["kernel_count"] = len(sorted)
-			var totalUs float64
-			for _, k := range sorted {
-				if us := deviceUs(k); us > 0 {
-					totalUs += us
-				}
-			}
-			topUs := deviceUs(primary)
+		if ranked := rankKernels(rep, rawProf.Kernels); len(ranked) > 0 {
+			primary := ranked[0]
+			metrics["primary_kernel"] = primary.diag.Name
+			metrics["primary_bottleneck"] = primary.diag.Bottleneck
+			metrics["kernel_count"] = len(ranked)
+			topUs := deviceUs(primary.diag)
 			metrics["max_device_time_us"] = topUs
-			if totalUs > 0 && topUs > 0 {
-				metrics["top_kernel_share_pct"] = 100.0 * topUs / totalUs
+			if primary.sharePct > 0 {
+				metrics["top_kernel_share_pct"] = primary.sharePct
 			}
 		}
 		for _, rk := range rawProf.Kernels {
@@ -466,22 +458,82 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 	})
 }
 
-// summarizeReport renders the diagnosis of the slowest kernels in a few lines, including per-subkernel
-// GPU time share (%) when multiple sub-kernels are present.
-func summarizeReport(rep verify.ProfileAnalysisReport) string {
-	kernels := append([]verify.KernelDiagnosis(nil), rep.Kernels...)
-	sort.SliceStable(kernels, func(i, j int) bool { return deviceUs(kernels[i]) > deviceUs(kernels[j]) })
-	var totalUs float64
-	for _, k := range kernels {
-		if us := deviceUs(k); us > 0 {
-			totalUs += us
+type rankedKernel struct {
+	diag     verify.KernelDiagnosis
+	totalUs  float64
+	sharePct float64
+}
+
+func rankKernels(rep verify.ProfileAnalysisReport, rawKernels []verify.ProfileKernelInput) []rankedKernel {
+	if len(rep.Kernels) == 0 {
+		return nil
+	}
+	byName := make(map[string]verify.ProfileKernelInput, len(rawKernels))
+	for _, rk := range rawKernels {
+		if _, exists := byName[rk.Name]; !exists {
+			byName[rk.Name] = rk
 		}
 	}
+	ranked := make([]rankedKernel, len(rep.Kernels))
+	var sumTotalUs float64
+	anyPct := false
+	for i, k := range rep.Kernels {
+		rk := rankedKernel{diag: k, totalUs: deviceUs(k)}
+		var raw *verify.ProfileKernelInput
+		if i < len(rawKernels) && rawKernels[i].Name == k.Name {
+			raw = &rawKernels[i]
+		} else if found, ok := byName[k.Name]; ok {
+			raw = &found
+		}
+		if raw != nil {
+			if raw.RawMetrics != nil {
+				if tot, ok := raw.RawMetrics["total_time_us"]; ok && tot > 0 {
+					rk.totalUs = tot
+				} else if rk.totalUs > 0 && raw.Calls != nil && *raw.Calls > 0 {
+					rk.totalUs *= float64(*raw.Calls)
+				}
+				if pct, ok := raw.RawMetrics["time_pct"]; ok && pct > 0 {
+					rk.sharePct = pct
+					anyPct = true
+				}
+			} else if rk.totalUs > 0 && raw.Calls != nil && *raw.Calls > 0 {
+				rk.totalUs *= float64(*raw.Calls)
+			}
+		}
+		if rk.totalUs > 0 {
+			sumTotalUs += rk.totalUs
+		}
+		ranked[i] = rk
+	}
+	if !anyPct && sumTotalUs > 0 {
+		for i := range ranked {
+			if ranked[i].totalUs > 0 {
+				ranked[i].sharePct = 100.0 * ranked[i].totalUs / sumTotalUs
+			}
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if anyPct && ranked[i].sharePct != ranked[j].sharePct {
+			return ranked[i].sharePct > ranked[j].sharePct
+		}
+		if ranked[i].totalUs != ranked[j].totalUs {
+			return ranked[i].totalUs > ranked[j].totalUs
+		}
+		return deviceUs(ranked[i].diag) > deviceUs(ranked[j].diag)
+	})
+	return ranked
+}
+
+// summarizeReportWithRaw renders the diagnosis of the slowest kernels in a few lines, including per-subkernel
+// GPU time share (%) when multiple sub-kernels are present.
+func summarizeReportWithRaw(rep verify.ProfileAnalysisReport, rawKernels []verify.ProfileKernelInput) string {
+	ranked := rankKernels(rep, rawKernels)
 	var lines []string
-	for i, k := range kernels {
+	for i, rk := range ranked {
 		if i >= 3 {
 			break
 		}
+		k := rk.diag
 		line := fmt.Sprintf("%s: bottleneck=%s", k.Name, k.Bottleneck)
 		if k.SourceFile != "" {
 			if k.SourceLine != nil && *k.SourceLine > 0 {
@@ -498,8 +550,8 @@ func summarizeReport(rep verify.ProfileAnalysisReport) string {
 			line += fmt.Sprintf(" [non_patchable=%s]", kind)
 		}
 		if us := deviceUs(k); us > 0 {
-			if len(kernels) > 1 && totalUs > 0 {
-				line += fmt.Sprintf(", hotspot=%.1f%% (%.1fus)", 100.0*us/totalUs, us)
+			if len(ranked) > 1 && rk.sharePct > 0 {
+				line += fmt.Sprintf(", hotspot=%.1f%% (%.1fus)", rk.sharePct, us)
 			} else {
 				line += fmt.Sprintf(", %.1fus", us)
 			}

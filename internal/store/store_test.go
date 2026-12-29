@@ -261,3 +261,44 @@ func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
 		t.Fatalf("expected experience_entries surfaced in AssembleActiveContext, got:\n%s", actx.Rendered)
 	}
 }
+
+func TestOpenRejectsNewerSchemaVersionAndRedactQuotedFlags(t *testing.T) {
+	// DA268: refuse to open/downgrade a DB with user_version > SchemaVersion.
+	dbPath := filepath.Join(t.TempDir(), "newer.sqlite")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := db.Raw().Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion+3)); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	_ = db.Close()
+
+	if _, err := Open(dbPath); err == nil {
+		t.Fatalf("expected Open to refuse DB with user_version > %d", SchemaVersion)
+	}
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer ro.Close()
+	var uv int
+	if err := ro.Raw().QueryRow("PRAGMA user_version;").Scan(&uv); err != nil {
+		t.Fatalf("query user_version: %v", err)
+	}
+	if uv != SchemaVersion+3 {
+		t.Fatalf("expected user_version preserved as %d, got %d", SchemaVersion+3, uv)
+	}
+
+	// DA298: space-separated quoted multi-word secrets must be fully masked.
+	cmd := `--password "my secret phrase" --api-key 'tok two three' --ok 1`
+	red := Redact(cmd, nil)
+	for _, leak := range []string{"my", "secret", "phrase", "tok", "two", "three"} {
+		if strings.Contains(red, leak) {
+			t.Fatalf("DA298 leaked quoted secret word %q in %q", leak, red)
+		}
+	}
+	if !strings.Contains(red, "--ok 1") {
+		t.Fatalf("expected non-secret flags preserved, got %q", red)
+	}
+}

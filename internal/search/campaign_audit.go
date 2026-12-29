@@ -188,27 +188,82 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 		lineageIssues = append(lineageIssues, "baseline source missing or hash mismatch")
 	}
 	knownNodes := map[string]string{"root": contract.BaselineSHA256}
+	knownPruned := make(map[string]string)
+	for _, sub := range subs {
+		if sub.PrunedSourceSHA256 != "" {
+			knownPruned[sub.ID+dropoutSuffix] = sub.PrunedSourceSHA256
+		}
+		if sub.Purpose == store.PurposeConfirm {
+			var out ConfirmOutcome
+			if json.Unmarshal([]byte(sub.ResultJSON), &out) == nil {
+				for _, t := range out.Retested {
+					if t.PrunedFrom != "" && t.Confirmed && t.SourceSHA != "" && knownPruned[t.ID] == "" {
+						knownPruned[t.ID] = t.SourceSHA
+					}
+				}
+			}
+		}
+	}
 	for _, sub := range subs {
 		if !verifySourceSHA(sub.SourceSHA256, sub.SourceExt) {
 			lineageIssues = append(lineageIssues, fmt.Sprintf("%s source %s unverifiable", sub.ID, shortSHA(sub.SourceSHA256)))
 		}
-		if sub.ParentID == "" {
+		expectedParentSHA := ""
+		switch {
+		case sub.ParentID == "":
 			lineageIssues = append(lineageIssues, fmt.Sprintf("%s missing parent_id", sub.ID))
-		} else if sub.ParentID != "root" && knownNodes[sub.ParentID] == "" {
-			// Allow confirm pruned variant parent IDs.
+		case knownNodes[sub.ParentID] != "":
+			expectedParentSHA = knownNodes[sub.ParentID]
+		case strings.HasSuffix(sub.ParentID, dropoutSuffix):
 			baseParent := strings.TrimSuffix(sub.ParentID, dropoutSuffix)
 			if knownNodes[baseParent] == "" {
 				lineageIssues = append(lineageIssues, fmt.Sprintf("%s references unknown parent_id %s", sub.ID, sub.ParentID))
+			} else if knownPruned[sub.ParentID] == "" {
+				lineageIssues = append(lineageIssues, fmt.Sprintf("%s references unrecorded pruned parent_id %s", sub.ID, sub.ParentID))
+			} else {
+				expectedParentSHA = knownPruned[sub.ParentID]
 			}
+		default:
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s references unknown parent_id %s", sub.ID, sub.ParentID))
 		}
 		if sub.ParentSHA256 == "" {
 			lineageIssues = append(lineageIssues, fmt.Sprintf("%s (%s) has empty parent_sha256", sub.ID, sub.Purpose))
 		} else if !verifySourceSHA(sub.ParentSHA256, sub.SourceExt) {
 			lineageIssues = append(lineageIssues, fmt.Sprintf("%s parent_sha256 %s unverifiable", sub.ID, shortSHA(sub.ParentSHA256)))
+		} else if expectedParentSHA != "" && sub.ParentSHA256 != expectedParentSHA {
+			lineageIssues = append(lineageIssues, fmt.Sprintf("%s parent_sha256 %s does not match parent %s (%s)", sub.ID, shortSHA(sub.ParentSHA256), sub.ParentID, shortSHA(expectedParentSHA)))
 		}
 		for _, cp := range sub.ConstituentParents {
+			if cp.ParentID == "" {
+				lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent missing parent_id", sub.ID))
+				continue
+			}
 			if cp.SourceSHA256 == "" || !verifySourceSHA(cp.SourceSHA256, sub.SourceExt) {
 				lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent %s (%s) unverifiable", sub.ID, cp.ParentID, shortSHA(cp.SourceSHA256)))
+				continue
+			}
+			switch {
+			case knownNodes[cp.ParentID] != "":
+				if cp.SourceSHA256 != knownNodes[cp.ParentID] {
+					lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent %s sha256 %s does not match %s", sub.ID, cp.ParentID, shortSHA(cp.SourceSHA256), shortSHA(knownNodes[cp.ParentID])))
+				}
+			case strings.HasSuffix(cp.ParentID, dropoutSuffix):
+				baseParent := strings.TrimSuffix(cp.ParentID, dropoutSuffix)
+				if knownNodes[baseParent] == "" || knownPruned[cp.ParentID] == "" {
+					lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent %s unknown or unrecorded", sub.ID, cp.ParentID))
+				} else if cp.SourceSHA256 != knownPruned[cp.ParentID] {
+					lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent parent %s sha256 %s does not match pruned %s", sub.ID, cp.ParentID, shortSHA(cp.SourceSHA256), shortSHA(knownPruned[cp.ParentID])))
+				}
+			case strings.Contains(cp.ParentID, ":"):
+				sibCamp, sibSub, _ := strings.Cut(cp.ParentID, ":")
+				sib, serr := db.GetSubmission(ctx, sibSub)
+				if serr != nil || sib.CampaignID != sibCamp || sib.SourceSHA256 != cp.SourceSHA256 {
+					lineageIssues = append(lineageIssues, fmt.Sprintf("%s constituent sibling parent %s (%s) does not match sibling ledger", sub.ID, cp.ParentID, shortSHA(cp.SourceSHA256)))
+				}
+			case cp.ParentID == "seed" || strings.HasPrefix(cp.ParentID, "knob"):
+				// Sweep-local trial specialists are already verified via verifySourceSHA above.
+			default:
+				lineageIssues = append(lineageIssues, fmt.Sprintf("%s references unknown constituent parent_id %s", sub.ID, cp.ParentID))
 			}
 		}
 		if sub.PrunedSourceSHA256 != "" && !verifySourceSHA(sub.PrunedSourceSHA256, sub.SourceExt) {
@@ -269,7 +324,7 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 	if running, _ := filepath.Glob(filepath.Join(campDir, "sessions", "active-session*.json")); !tokenParityOK && c.State == "active" && len(running) > 0 {
 		tokenParityOK, tokenDetail = true, "not final, a session is still running: "+tokenDetail
 	}
-	if err := cmp.Or(aerr, merr); err != nil && eff != nil && eff.SessionsRun > 0 {
+	if err := cmp.Or(aerr, merr); err != nil {
 		tokenParityOK, tokenDetail = false, fmt.Sprintf("%s; read error: %v", tokenDetail, err)
 	}
 	addCheck("session_token_parity", tokenParityOK, tokenDetail)
@@ -443,10 +498,14 @@ func campaignGatewayMeter(campDir string) (GatewayMeter, error) {
 
 // auditSessionTokens fails when tokens were spent that the campaign ledger does not show.
 func auditSessionTokens(eff *CampaignEfficiency, trajBilled float64, meter GatewayMeter) (bool, string) {
+	seen := meter.Billed()
 	if eff == nil || eff.SessionsRun == 0 {
+		if seen > 0 || trajBilled > 0 || meter.Unmetered > 0 || meter.Interrupted > 0 {
+			return false, fmt.Sprintf("no sessions recorded, but tokens/requests exist (trajectory_billed=%.1f gateway_billed=%.1f unmetered=%d interrupted=%d)", trajBilled, seen, meter.Unmetered, meter.Interrupted)
+		}
 		return true, "no sessions recorded"
 	}
-	billed, seen := eff.BilledEquivalentTokens, meter.Billed()
+	billed := eff.BilledEquivalentTokens
 	detail := fmt.Sprintf("sessions=%d efficiency_billed=%.1f trajectory_billed=%.1f gateway_billed=%.1f", eff.SessionsRun, billed, trajBilled, seen)
 	if eff.InterruptedRequests > 0 {
 		detail += fmt.Sprintf("; lower bound: %d interrupted request(s) have no token count", eff.InterruptedRequests)

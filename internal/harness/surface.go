@@ -111,22 +111,64 @@ func (t Tree) Clone() Tree {
 
 // ApplyDiff implements Harness2's omitted-is-inherited contract: untouched files stay intact.
 func ApplyDiff(base, updates Tree, removals []string) Tree {
-	next := base.Clone()
+	next := make(Tree, len(base)+len(updates))
+	baseKeys := make([]string, 0, len(base))
+	for k := range base {
+		baseKeys = append(baseKeys, k)
+	}
+	sort.Strings(baseKeys)
+	for _, k := range baseKeys {
+		if nk, err := NormalizeRel(k); err == nil {
+			next[nk] = base[k]
+		} else {
+			next[k] = base[k]
+		}
+	}
 	for _, rem := range removals {
 		delete(next, rem)
+		if nk, err := NormalizeRel(rem); err == nil {
+			delete(next, nk)
+		}
 	}
-	for k, v := range updates {
-		next[k] = v
+	updKeys := make([]string, 0, len(updates))
+	for k := range updates {
+		updKeys = append(updKeys, k)
+	}
+	sort.Strings(updKeys)
+	updSeen := make(map[string]string, len(updates))
+	for _, k := range updKeys {
+		nk, err := NormalizeRel(k)
+		if err != nil {
+			next[k] = updates[k]
+			continue
+		}
+		if prevRaw, dup := updSeen[nk]; dup {
+			// Preserve conflicting aliases so ValidateSurface fails closed instead of silently dropping one.
+			if prevRaw != nk {
+				prevVal := next[nk]
+				delete(next, nk)
+				next[prevRaw] = prevVal
+			}
+			next[k] = updates[k]
+			continue
+		}
+		updSeen[nk] = k
+		next[nk] = updates[k]
 	}
 	return next
 }
 
 // AlwaysOnText concatenates all always-on components in spec order (normalizing keys).
 func AlwaysOnText(spec SurfaceSpec, tree Tree) string {
+	keys := make([]string, 0, len(tree))
+	for k := range tree {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	normed := make(Tree, len(tree))
-	for k, v := range tree {
+	for _, k := range keys {
 		if nk, err := NormalizeRel(k); err == nil {
-			normed[nk] = v
+			normed[nk] = tree[k]
 		}
 	}
 	parts := make([]string, 0, len(spec.AlwaysOn))
@@ -220,12 +262,18 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	seenNorm := make(map[string]string, len(tree))
 	for _, rel := range keys {
 		norm, err := NormalizeRel(rel)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
+		if prev, dup := seenNorm[norm]; dup {
+			errs = append(errs, fmt.Sprintf("duplicate normalized path %q (%q and %q)", norm, prev, rel))
+			continue
+		}
+		seenNorm[norm] = rel
 		if reserved[norm] {
 			errs = append(errs, fmt.Sprintf("cannot overwrite reserved harness path %q", norm))
 			continue
@@ -245,6 +293,14 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 		if spec.PolicyFile != "" && norm == spec.PolicyFile {
 			if _, perr := parseHintPolicyJSON(tree[rel]); perr != nil {
 				errs = append(errs, fmt.Sprintf("%s invalid HintPolicy JSON: %v", norm, perr))
+			}
+		}
+		if norm == sVerifierRulesPath(spec) || norm == "verifier_rules.json" || norm == "rules/verifier_rules.json" {
+			var rules []VerifierRule
+			if err := json.Unmarshal([]byte(strings.TrimSpace(tree[rel])), &rules); err != nil {
+				errs = append(errs, fmt.Sprintf("%s invalid JSON: %v", norm, err))
+			} else if _, rerrs := compileRules(rules, nil); len(rerrs) > 0 {
+				errs = append(errs, fmt.Sprintf("%s invalid rules: %s", norm, strings.Join(rerrs, "; ")))
 			}
 		}
 	}
@@ -344,6 +400,13 @@ func SurfaceHash(tree Tree) string {
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sVerifierRulesPath(spec SurfaceSpec) string {
+	if spec.KBPrefix == "" {
+		return "kb/verifier_rules.json"
+	}
+	return spec.KBPrefix + "verifier_rules.json"
 }
 
 // DiffTrees returns added, modified, and removed relative paths between base and next.

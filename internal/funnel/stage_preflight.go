@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // loadBaseline loads the T1 BaselineCache early so preflight and T1 batching can skip cached controls.
@@ -25,7 +26,7 @@ func (s *screenRun) loadBaseline() (bool, error) {
 		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
 	}
 	// Baselines from another adapter spec, harness or worker are different measurements.
-	protocol, err := cfg.Adapter.Fingerprint()
+	protocol, err := cfg.Adapter.ExecutionFingerprint()
 	if err != nil {
 		return false, err
 	}
@@ -100,32 +101,49 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 		recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
 		return true, nil
 	}
-	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil && res.candLog != "" && res.ctrlLog == "" && len(cfg.Cases) > 0 {
-		rep.AdapterCalls++
-		if cr, cerr := cfg.Adapter.Preflight(adapter.MeasureRequest{
-			Ctx:         cfg.Ctx,
-			DeviceIndex: cfg.DeviceIndex,
-			SourcePath:  cfg.ControlPath,
-			Case:        cfg.Cases[0],
-			Mode:        cfg.Mode,
-			Seed:        cfg.Seed + cfg.Cases[0],
-			CacheRoot:   s.cacheRoot,
-		}); cerr == nil {
-			res.ctrlLog = firstCompilerLog(cr)
-		}
-	}
-	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil && res.ctrlLog != "" && res.candLog != "" {
-		tpb := InferThreadsPerBlock(string(candBytes), res.candLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock)
-		if rd, rerr := cfg.Verifier.DiffCompilerResources(res.ctrlLog, res.candLog, cfg.ArchSpec, tpb, nil); rerr == nil {
-			rep.ResourceDiff = &rd
+	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil {
+		var worstRD *verify.ResourceDiffReport
+		var worstGate *ISAGateReport
+		for _, cid := range cfg.Cases {
+			candLog := res.candLogs[cid]
+			if candLog == "" {
+				continue
+			}
+			ctrlLog := res.ctrlLogs[cid]
+			if ctrlLog == "" {
+				rep.AdapterCalls++
+				if cr, cerr := cfg.Adapter.Preflight(adapter.MeasureRequest{
+					Ctx:         cfg.Ctx,
+					DeviceIndex: cfg.DeviceIndex,
+					SourcePath:  cfg.ControlPath,
+					Case:        cid,
+					Mode:        cfg.Mode,
+					Seed:        cfg.Seed + cid,
+					CacheRoot:   s.cacheRoot,
+				}); cerr == nil {
+					ctrlLog = firstCompilerLog(cr)
+					if ctrlLog != "" {
+						res.ctrlLogs[cid] = ctrlLog
+					}
+				}
+			}
+			if ctrlLog == "" {
+				continue
+			}
+			tpb := InferThreadsPerBlock(string(candBytes), candLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock)
+			rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlLog, candLog, cfg.ArchSpec, tpb, nil)
+			if rerr != nil {
+				continue
+			}
 			gateRep := EvaluateResourceCliff(&rd, cfg.ArchSpec, cfg.ISAGate)
 			gateRep.Cases = res.isaRows
 			if len(res.isaRows) > 0 {
 				gateRep.Method = res.isaRows[len(res.isaRows)-1].Method
 				gateRep.CanonicalHash = res.isaRows[len(res.isaRows)-1].CandidateHash
 			}
-			rep.ISAGate = &gateRep
 			if gateRep.Blocked {
+				rep.ResourceDiff = &rd
+				rep.ISAGate = &gateRep
 				rep.StageReached = "PREFLIGHT"
 				rep.ErrorStage = "resource_cliff"
 				rep.Reason = "resource cliff pre-gate blocked candidate: " + gateRep.Summary
@@ -133,8 +151,20 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 				recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
 				return true, nil
 			}
+			if worstGate == nil || (worstGate.Action != "warn" && gateRep.Action == "warn") {
+				rdCopy := rd
+				gateCopy := gateRep
+				worstRD = &rdCopy
+				worstGate = &gateCopy
+			}
 		}
-	} else if len(res.isaRows) > 0 && !cfg.DisableISAGate {
+		if worstGate != nil {
+			rep.ResourceDiff = worstRD
+			rep.ISAGate = worstGate
+			return false, nil
+		}
+	}
+	if len(res.isaRows) > 0 && !cfg.DisableISAGate {
 		last := res.isaRows[len(res.isaRows)-1]
 		rep.ISAGate = &ISAGateReport{
 			Action:        "pass",
@@ -153,8 +183,8 @@ type preflightCompare struct {
 	sig           string
 	isaHash       string
 	isaMethod     string
-	ctrlLog       string
-	candLog       string
+	ctrlLogs      map[int]string
+	candLogs      map[int]string
 	isaRows       []ISACaseCheck
 }
 
@@ -172,6 +202,8 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 		allBinarySame: len(cfg.Cases) > 0,
 		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
 		compileOKBoth: true,
+		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
+		candLogs:      make(map[int]string, len(cfg.Cases)),
 	}
 	var uncachedCtrl []int
 	ctrlSigs := make(map[int]*string, len(cfg.Cases))
@@ -181,6 +213,9 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
 			s := *ent.NativeSignature
 			ctrlSigs[cid] = &s
+			if ent.CompileLog != "" {
+				out.ctrlLogs[cid] = ent.CompileLog
+			}
 			if cacheRoot != "" && ctrlSHA != "" {
 				ctrlDirs[cid] = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
 			}
@@ -212,7 +247,7 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 			ctrlSigs[cid] = r.NativeSignature
 			ctrlDirs[cid] = r.CacheDir
 			if log := firstCompilerLog(r); log != "" {
-				out.ctrlLog = log
+				out.ctrlLogs[cid] = log
 			}
 		}
 	}
@@ -239,7 +274,7 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 			break
 		}
 		if log := firstCompilerLog(dr); log != "" {
-			out.candLog = log
+			out.candLogs[cid] = log
 		}
 		a := ctrlSigs[cid]
 		b := dr.NativeSignature
@@ -275,6 +310,8 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 		allBinarySame: len(cfg.Cases) > 0,
 		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
 		compileOKBoth: true,
+		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
+		candLogs:      make(map[int]string, len(cfg.Cases)),
 	}
 	for _, caseID := range cfg.Cases {
 		var a, b *string
@@ -283,6 +320,9 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
 			s := *ent.NativeSignature
 			a = &s
+			if ent.CompileLog != "" {
+				out.ctrlLogs[caseID] = ent.CompileLog
+			}
 			if cacheRoot != "" && ctrlSHA != "" {
 				ctrlDir = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
 			}
@@ -306,7 +346,7 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 			a = r.NativeSignature
 			ctrlDir = r.CacheDir
 			if log := firstCompilerLog(r); log != "" {
-				out.ctrlLog = log
+				out.ctrlLogs[caseID] = log
 			}
 		}
 		rep.AdapterCalls++
@@ -329,7 +369,7 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 			break
 		}
 		if log := firstCompilerLog(r); log != "" {
-			out.candLog = log
+			out.candLogs[caseID] = log
 		}
 		b = r.NativeSignature
 		if a != nil && b != nil && *a != "" && *a == *b {

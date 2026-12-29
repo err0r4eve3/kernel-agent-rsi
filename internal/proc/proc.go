@@ -90,7 +90,6 @@ type RunResult struct {
 	Duration time.Duration
 
 	StdoutTruncated bool
-	StderrTruncated bool
 }
 
 // StartError reports that the command never ran (missing, not executable, ...).
@@ -171,7 +170,7 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 		}
 		res := RunResult{Duration: time.Since(start)}
 		res.Stdout, res.StdoutTruncated = outBuf.result()
-		res.Stderr, res.StderrTruncated = errBuf.result()
+		res.Stderr, _ = errBuf.result()
 		return res
 	}
 

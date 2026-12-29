@@ -428,8 +428,21 @@ func copyArchSpec(src *verify.ArchSpec) *verify.ArchSpec {
 func uint64Ptr(v uint64) *uint64    { return &v }
 func float64Ptr(v float64) *float64 { return &v }
 
+func isValidVerifiedMetric(m HardwareMetric) bool {
+	return m.Status == HardwareStatusVerified && !math.IsNaN(m.Value) && !math.IsInf(m.Value, 0) && m.Value > 0
+}
+
+func metricAllowsSpecFallback(metrics map[string]HardwareMetric, key string) bool {
+	m, ok := metrics[key]
+	if !ok {
+		return true
+	}
+	return isValidVerifiedMetric(m)
+}
+
 // syncArchSpecFromMetrics updates p.ArchSpec from verified (non-stale, non-refuted)
-// canonical topology.* and ceiling.* metrics.
+// canonical topology.* and ceiling.* metrics, clearing fields whose recorded metric
+// is stale, refuted, or otherwise unverified.
 func syncArchSpecFromMetrics(p *HardwareProfile) {
 	if p == nil {
 		return
@@ -448,55 +461,44 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 		}
 	}
 	changed := p.ArchSpec != nil
-	for k, m := range p.Metrics {
-		if m.Status != HardwareStatusVerified || math.IsNaN(m.Value) || math.IsInf(m.Value, 0) || m.Value <= 0 {
-			continue
+	clearOrSetUint := func(key string, dst **uint64) {
+		m, ok := p.Metrics[key]
+		if !ok {
+			return
 		}
-		switch k {
-		case "topology.num_cus":
-			spec.NumCUs = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.warp_size":
-			spec.WarpSize = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.max_threads_per_cu":
-			spec.MaxThreadsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.max_threads_per_block":
-			spec.MaxThreadsPerBlock = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.max_regs_per_cu":
-			spec.MaxRegsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.max_shared_mem_per_cu_bytes":
-			spec.MaxSharedMemPerCUBytes = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.l2_cache_bytes":
-			spec.L2CacheBytes = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.num_l2_partitions":
-			spec.NumL2Partitions = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "topology.max_blocks_per_cu":
-			spec.MaxBlocksPerCU = uint64Ptr(uint64(math.Round(m.Value)))
-			changed = true
-		case "ceiling.peak_gflops":
-			spec.PeakGFLOPS = float64Ptr(m.Value)
-			changed = true
-		case "ceiling.copy_bandwidth_gbps":
-			spec.CopyBandwidthGBPS = float64Ptr(m.Value)
-			changed = true
-		case "ceiling.pure_read_bandwidth_gbps":
-			spec.PureReadBandwidthGBPS = float64Ptr(m.Value)
-			changed = true
-		case "ceiling.pure_write_bandwidth_gbps":
-			spec.PureWriteBandwidthGBPS = float64Ptr(m.Value)
-			changed = true
-		case "ceiling.launch_floor_us":
-			spec.LaunchFloorUs = float64Ptr(m.Value)
-			changed = true
+		if isValidVerifiedMetric(m) {
+			*dst = uint64Ptr(uint64(math.Round(m.Value)))
+		} else {
+			*dst = nil
 		}
+		changed = true
 	}
+	clearOrSetFloat := func(key string, dst **float64) {
+		m, ok := p.Metrics[key]
+		if !ok {
+			return
+		}
+		if isValidVerifiedMetric(m) {
+			*dst = float64Ptr(m.Value)
+		} else {
+			*dst = nil
+		}
+		changed = true
+	}
+	clearOrSetUint("topology.num_cus", &spec.NumCUs)
+	clearOrSetUint("topology.warp_size", &spec.WarpSize)
+	clearOrSetUint("topology.max_threads_per_cu", &spec.MaxThreadsPerCU)
+	clearOrSetUint("topology.max_threads_per_block", &spec.MaxThreadsPerBlock)
+	clearOrSetUint("topology.max_regs_per_cu", &spec.MaxRegsPerCU)
+	clearOrSetUint("topology.max_shared_mem_per_cu_bytes", &spec.MaxSharedMemPerCUBytes)
+	clearOrSetUint("topology.l2_cache_bytes", &spec.L2CacheBytes)
+	clearOrSetUint("topology.num_l2_partitions", &spec.NumL2Partitions)
+	clearOrSetUint("topology.max_blocks_per_cu", &spec.MaxBlocksPerCU)
+	clearOrSetFloat("ceiling.peak_gflops", &spec.PeakGFLOPS)
+	clearOrSetFloat("ceiling.copy_bandwidth_gbps", &spec.CopyBandwidthGBPS)
+	clearOrSetFloat("ceiling.pure_read_bandwidth_gbps", &spec.PureReadBandwidthGBPS)
+	clearOrSetFloat("ceiling.pure_write_bandwidth_gbps", &spec.PureWriteBandwidthGBPS)
+	clearOrSetFloat("ceiling.launch_floor_us", &spec.LaunchFloorUs)
 	if changed {
 		p.ArchSpec = spec
 	}
@@ -513,59 +515,100 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		if out.Name == "" {
 			out.Name = p.ArchSpec.Name
 		}
-		if p.ArchSpec.NumCUs != nil && *p.ArchSpec.NumCUs > 0 {
+		if p.ArchSpec.NumCUs != nil && *p.ArchSpec.NumCUs > 0 && metricAllowsSpecFallback(p.Metrics, "topology.num_cus") {
 			out.NumCUs = uint64Ptr(*p.ArchSpec.NumCUs)
 		}
-		if p.ArchSpec.WarpSize != nil && *p.ArchSpec.WarpSize > 0 {
+		if p.ArchSpec.WarpSize != nil && *p.ArchSpec.WarpSize > 0 && metricAllowsSpecFallback(p.Metrics, "topology.warp_size") {
 			out.WarpSize = uint64Ptr(*p.ArchSpec.WarpSize)
 		}
-		if p.ArchSpec.MaxThreadsPerCU != nil && *p.ArchSpec.MaxThreadsPerCU > 0 {
+		if p.ArchSpec.MaxThreadsPerCU != nil && *p.ArchSpec.MaxThreadsPerCU > 0 && metricAllowsSpecFallback(p.Metrics, "topology.max_threads_per_cu") {
 			out.MaxThreadsPerCU = uint64Ptr(*p.ArchSpec.MaxThreadsPerCU)
 		}
-		if p.ArchSpec.MaxThreadsPerBlock != nil && *p.ArchSpec.MaxThreadsPerBlock > 0 {
+		if p.ArchSpec.MaxThreadsPerBlock != nil && *p.ArchSpec.MaxThreadsPerBlock > 0 && metricAllowsSpecFallback(p.Metrics, "topology.max_threads_per_block") {
 			out.MaxThreadsPerBlock = uint64Ptr(*p.ArchSpec.MaxThreadsPerBlock)
 		}
-		if p.ArchSpec.MaxRegsPerCU != nil && *p.ArchSpec.MaxRegsPerCU > 0 {
+		if p.ArchSpec.MaxRegsPerCU != nil && *p.ArchSpec.MaxRegsPerCU > 0 && metricAllowsSpecFallback(p.Metrics, "topology.max_regs_per_cu") {
 			out.MaxRegsPerCU = uint64Ptr(*p.ArchSpec.MaxRegsPerCU)
 		}
-		if p.ArchSpec.MaxSharedMemPerCUBytes != nil && *p.ArchSpec.MaxSharedMemPerCUBytes > 0 {
+		if p.ArchSpec.MaxSharedMemPerCUBytes != nil && *p.ArchSpec.MaxSharedMemPerCUBytes > 0 && metricAllowsSpecFallback(p.Metrics, "topology.max_shared_mem_per_cu_bytes") {
 			out.MaxSharedMemPerCUBytes = uint64Ptr(*p.ArchSpec.MaxSharedMemPerCUBytes)
 		}
 		if p.ArchSpec.MaxSharedMemPerWorkgroupBytes != nil && *p.ArchSpec.MaxSharedMemPerWorkgroupBytes > 0 {
 			out.MaxSharedMemPerWorkgroupBytes = uint64Ptr(*p.ArchSpec.MaxSharedMemPerWorkgroupBytes)
 		}
-		if p.ArchSpec.L2CacheBytes != nil && *p.ArchSpec.L2CacheBytes > 0 {
+		if p.ArchSpec.L2CacheBytes != nil && *p.ArchSpec.L2CacheBytes > 0 && metricAllowsSpecFallback(p.Metrics, "topology.l2_cache_bytes") {
 			out.L2CacheBytes = uint64Ptr(*p.ArchSpec.L2CacheBytes)
 		}
-		if p.ArchSpec.NumL2Partitions != nil && *p.ArchSpec.NumL2Partitions > 0 {
+		if p.ArchSpec.NumL2Partitions != nil && *p.ArchSpec.NumL2Partitions > 0 && metricAllowsSpecFallback(p.Metrics, "topology.num_l2_partitions") {
 			out.NumL2Partitions = uint64Ptr(*p.ArchSpec.NumL2Partitions)
 		}
 		if p.ArchSpec.RegAllocGranularity != nil && *p.ArchSpec.RegAllocGranularity > 0 {
 			out.RegAllocGranularity = uint64Ptr(*p.ArchSpec.RegAllocGranularity)
 		}
-		if p.ArchSpec.MaxBlocksPerCU != nil && *p.ArchSpec.MaxBlocksPerCU > 0 {
+		if p.ArchSpec.MaxBlocksPerCU != nil && *p.ArchSpec.MaxBlocksPerCU > 0 && metricAllowsSpecFallback(p.Metrics, "topology.max_blocks_per_cu") {
 			out.MaxBlocksPerCU = uint64Ptr(*p.ArchSpec.MaxBlocksPerCU)
 		}
-		if p.ArchSpec.PeakGFLOPS != nil && *p.ArchSpec.PeakGFLOPS > 0 {
+		if p.ArchSpec.PeakGFLOPS != nil && *p.ArchSpec.PeakGFLOPS > 0 && metricAllowsSpecFallback(p.Metrics, "ceiling.peak_gflops") {
 			out.PeakGFLOPS = float64Ptr(*p.ArchSpec.PeakGFLOPS)
 		}
-		if p.ArchSpec.CopyBandwidthGBPS != nil && *p.ArchSpec.CopyBandwidthGBPS > 0 {
+		if p.ArchSpec.CopyBandwidthGBPS != nil && *p.ArchSpec.CopyBandwidthGBPS > 0 && metricAllowsSpecFallback(p.Metrics, "ceiling.copy_bandwidth_gbps") {
 			out.CopyBandwidthGBPS = float64Ptr(*p.ArchSpec.CopyBandwidthGBPS)
 		}
-		if p.ArchSpec.PureReadBandwidthGBPS != nil && *p.ArchSpec.PureReadBandwidthGBPS > 0 {
+		if p.ArchSpec.PureReadBandwidthGBPS != nil && *p.ArchSpec.PureReadBandwidthGBPS > 0 && metricAllowsSpecFallback(p.Metrics, "ceiling.pure_read_bandwidth_gbps") {
 			out.PureReadBandwidthGBPS = float64Ptr(*p.ArchSpec.PureReadBandwidthGBPS)
 		}
-		if p.ArchSpec.PureWriteBandwidthGBPS != nil && *p.ArchSpec.PureWriteBandwidthGBPS > 0 {
+		if p.ArchSpec.PureWriteBandwidthGBPS != nil && *p.ArchSpec.PureWriteBandwidthGBPS > 0 && metricAllowsSpecFallback(p.Metrics, "ceiling.pure_write_bandwidth_gbps") {
 			out.PureWriteBandwidthGBPS = float64Ptr(*p.ArchSpec.PureWriteBandwidthGBPS)
 		}
-		if p.ArchSpec.LaunchFloorUs != nil && *p.ArchSpec.LaunchFloorUs > 0 {
+		if p.ArchSpec.LaunchFloorUs != nil && *p.ArchSpec.LaunchFloorUs > 0 && metricAllowsSpecFallback(p.Metrics, "ceiling.launch_floor_us") {
 			out.LaunchFloorUs = float64Ptr(*p.ArchSpec.LaunchFloorUs)
 		}
 	}
-	tmp := cloneHardwareProfile(p)
-	tmp.ArchSpec = out
-	syncArchSpecFromMetrics(&tmp)
-	return tmp.ArchSpec
+	for k, m := range p.Metrics {
+		if !isValidVerifiedMetric(m) {
+			continue
+		}
+		switch k {
+		case "topology.num_cus":
+			out.NumCUs = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.warp_size":
+			out.WarpSize = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.max_threads_per_cu":
+			out.MaxThreadsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.max_threads_per_block":
+			out.MaxThreadsPerBlock = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.max_regs_per_cu":
+			out.MaxRegsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.max_shared_mem_per_cu_bytes":
+			out.MaxSharedMemPerCUBytes = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.l2_cache_bytes":
+			out.L2CacheBytes = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.num_l2_partitions":
+			out.NumL2Partitions = uint64Ptr(uint64(math.Round(m.Value)))
+		case "topology.max_blocks_per_cu":
+			out.MaxBlocksPerCU = uint64Ptr(uint64(math.Round(m.Value)))
+		case "ceiling.peak_gflops":
+			out.PeakGFLOPS = float64Ptr(m.Value)
+		case "ceiling.copy_bandwidth_gbps":
+			out.CopyBandwidthGBPS = float64Ptr(m.Value)
+		case "ceiling.pure_read_bandwidth_gbps":
+			out.PureReadBandwidthGBPS = float64Ptr(m.Value)
+		case "ceiling.pure_write_bandwidth_gbps":
+			out.PureWriteBandwidthGBPS = float64Ptr(m.Value)
+		case "ceiling.launch_floor_us":
+			out.LaunchFloorUs = float64Ptr(m.Value)
+		}
+	}
+	if out.Name == "" {
+		if p.Fingerprint.Hardware.DeviceName != "" {
+			out.Name = p.Fingerprint.Hardware.DeviceName
+		} else if p.Fingerprint.Hardware.Arch != "" {
+			out.Name = p.Fingerprint.Hardware.Arch
+		} else {
+			out.Name = p.ID
+		}
+	}
+	return out
 }
 
 // SaveHardwareProfile validates, scrubs only secrets from free-text fields,
@@ -818,6 +861,7 @@ func markToolchainStale(p HardwareProfile) HardwareProfile {
 			f.Status = HardwareStatusStale
 		}
 	}
+	syncArchSpecFromMetrics(&cp)
 	return cp
 }
 
@@ -937,17 +981,21 @@ func (s *Store) verifyProvenance(status, method, episodeID string) error {
 	return nil
 }
 
-func (s *Store) loadOrInitProfileLocked(profileID string, fp *EnvFingerprint) HardwareProfile {
+func (s *Store) loadOrInitProfileLocked(profileID string, fp *EnvFingerprint) (HardwareProfile, error) {
 	id := strings.TrimSpace(profileID)
 	if id == "" && fp != nil {
 		id = CanonicalProfileID(normalizeFingerprint(*fp))
 	}
 	if id != "" {
-		if existing, ok, err := s.loadLocalHardwareProfile(id); err == nil && ok {
+		existing, ok, err := s.loadLocalHardwareProfile(id)
+		if err != nil {
+			return HardwareProfile{}, fmt.Errorf("load hardware profile %q: %w", id, err)
+		}
+		if ok {
 			if fp != nil {
 				existing.Fingerprint = normalizeFingerprint(*fp)
 			}
-			return existing
+			return existing, nil
 		}
 	}
 	var env EnvFingerprint
@@ -962,7 +1010,7 @@ func (s *Store) loadOrInitProfileLocked(profileID string, fp *EnvFingerprint) Ha
 		ID:          safeID(id),
 		Fingerprint: env,
 		Metrics:     make(map[string]HardwareMetric),
-	}
+	}, nil
 }
 
 // RecordHardwareMetric writes a single metric into the profile with L2 provenance gating.
@@ -1007,7 +1055,10 @@ func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m Har
 	}
 	defer unlock()
 
-	p := s.loadOrInitProfileLocked(profileID, fp)
+	p, err := s.loadOrInitProfileLocked(profileID, fp)
+	if err != nil {
+		return HardwareProfile{}, err
+	}
 	if p.Metrics == nil {
 		p.Metrics = make(map[string]HardwareMetric)
 	}
@@ -1055,7 +1106,10 @@ func (s *Store) RecordHardwareFinding(profileID string, fp *EnvFingerprint, f Ha
 	}
 	defer unlock()
 
-	p := s.loadOrInitProfileLocked(profileID, fp)
+	p, err := s.loadOrInitProfileLocked(profileID, fp)
+	if err != nil {
+		return HardwareProfile{}, err
+	}
 	normKey := strings.ToLower(strings.TrimSpace(f.Category) + "|" + strings.TrimSpace(f.Summary))
 	replaced := false
 	for i := range p.Findings {

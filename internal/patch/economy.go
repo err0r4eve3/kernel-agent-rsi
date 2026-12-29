@@ -41,22 +41,11 @@ func AnalyzeEditEcho(ops []EditOp, parentSource string) EditEchoStats {
 	for _, op := range ops {
 		st.SearchBytes += len(op.Search)
 		st.ReplaceBytes += len(op.Replace)
-		sLines := splitNonEmptyTrimmed(op.Search)
-		rLines := splitNonEmptyTrimmed(op.Replace)
-		sBag := make(map[string]int, len(sLines))
-		for _, l := range sLines {
-			sBag[l]++
-		}
-		common := 0
-		for _, l := range rLines {
-			if sBag[l] > 0 {
-				sBag[l]--
-				common++
-			}
-		}
+		sLines := splitNonEmptyKeepIndent(op.Search)
+		rLines := splitNonEmptyKeepIndent(op.Replace)
+		common, changed := orderedLineDiffCounts(sLines, rLines)
 		st.UnchangedLines += common
-		changed := max(len(sLines), len(rLines)) - common
-		st.ChangedLines += max(0, changed)
+		st.ChangedLines += changed
 	}
 	totalLines := st.UnchangedLines + st.ChangedLines
 	if totalLines > 0 {
@@ -91,14 +80,71 @@ func AnalyzeEditEcho(ops []EditOp, parentSource string) EditEchoStats {
 	return st
 }
 
-func splitNonEmptyTrimmed(s string) []string {
+func splitNonEmptyKeepIndent(s string) []string {
 	var out []string
 	for line := range strings.Lines(s) {
-		if t := strings.TrimSpace(line); t != "" {
-			out = append(out, t)
+		rtrimmed := strings.TrimRight(line, " \t\r\n")
+		if strings.TrimSpace(rtrimmed) != "" {
+			out = append(out, rtrimmed)
 		}
 	}
 	return out
+}
+
+func orderedLineDiffCounts(a, b []string) (common, changed int) {
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	aEnd, bEnd := len(a), len(b)
+	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] {
+		aEnd--
+		bEnd--
+	}
+	suffix := len(a) - aEnd
+	aMid := a[prefix:aEnd]
+	bMid := b[prefix:bEnd]
+	if len(aMid) == 0 && len(bMid) == 0 {
+		return prefix + suffix, 0
+	}
+	midCommon := 0
+	if len(aMid) > 0 && len(bMid) > 0 {
+		if len(aMid)*len(bMid) <= 1_000_000 {
+			dp := make([]int, len(bMid)+1)
+			for i := 1; i <= len(aMid); i++ {
+				prev := 0
+				for j := 1; j <= len(bMid); j++ {
+					cur := dp[j]
+					if aMid[i-1] == bMid[j-1] {
+						dp[j] = prev + 1
+					} else if dp[j-1] > dp[j] {
+						dp[j] = dp[j-1]
+					}
+					prev = cur
+				}
+			}
+			midCommon = dp[len(bMid)]
+		} else {
+			bag := make(map[string]int, len(aMid))
+			for _, l := range aMid {
+				bag[l]++
+			}
+			for _, l := range bMid {
+				if bag[l] > 0 {
+					bag[l]--
+					midCommon++
+				}
+			}
+			// Differing middle slices must always count at least 1 changed line.
+			maxMid := max(len(aMid), len(bMid))
+			if midCommon >= maxMid {
+				midCommon = maxMid - 1
+			}
+		}
+	}
+	common = prefix + suffix + midCommon
+	changed = max(len(aMid), len(bMid)) - midCommon
+	return common, max(1, changed)
 }
 
 func tokenizeSnippetIdent(s string) map[string]bool {

@@ -588,9 +588,9 @@ func runWholeProgramReachabilityCheck(rt *repoTypes) int {
 				useCount[obj]++
 			}
 		}
+		writeIdents := map[*ast.Ident]bool{}
+		readWriteIdents := map[*ast.Ident]bool{}
 		for _, f := range pi.files {
-			writeIdents := map[*ast.Ident]bool{}
-			readWriteIdents := map[*ast.Ident]bool{}
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.KeyValueExpr:
@@ -622,15 +622,6 @@ func runWholeProgramReachabilityCheck(rt *repoTypes) int {
 				}
 				return true
 			})
-			for id, obj := range pi.info.Uses {
-				v, ok := obj.(*types.Var)
-				if !ok || !v.IsField() {
-					continue
-				}
-				if readWriteIdents[id] || !writeIdents[id] {
-					fieldReads[v]++
-				}
-			}
 			for _, decl := range f.Decls {
 				fd, ok := decl.(*ast.FuncDecl)
 				if !ok || fd.Name == nil || fd.Body == nil {
@@ -646,6 +637,15 @@ func runWholeProgramReachabilityCheck(rt *repoTypes) int {
 					}
 					return true
 				})
+			}
+		}
+		for id, obj := range pi.info.Uses {
+			v, ok := obj.(*types.Var)
+			if !ok || !v.IsField() {
+				continue
+			}
+			if readWriteIdents[id] || !writeIdents[id] {
+				fieldReads[v]++
 			}
 		}
 	}

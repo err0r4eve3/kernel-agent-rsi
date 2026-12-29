@@ -344,8 +344,14 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 entry["pre_call_flushes"] = sum(1 for c in sliced_calls if bool(c.get("pre_call_flushed", c.get("flushed", False))))
             elif "pre_call_flushes" in soft or "pre_call_flushes" in row:
                 raw_flushes = int(soft["pre_call_flushes"]) if "pre_call_flushes" in soft else int(row["pre_call_flushes"])
-                if len(sliced_calls) < raw_call_count and raw_flushes == raw_call_count:
-                    entry["pre_call_flushes"] = len(durations_us)
+                if len(sliced_calls) < raw_call_count:
+                    if raw_flushes == raw_call_count:
+                        entry["pre_call_flushes"] = len(durations_us)
+                    elif 0 <= raw_flushes < raw_call_count:
+                        dropped = raw_call_count - len(sliced_calls)
+                        entry["pre_call_flushes"] = max(0, raw_flushes - dropped)
+                    else:
+                        entry["pre_call_flushes"] = 0
                 else:
                     entry["pre_call_flushes"] = raw_flushes
             if host.timing_mode(args) == "warm" and entry.get("pre_call_flushes", 0) > 0:

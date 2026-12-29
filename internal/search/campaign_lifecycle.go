@@ -382,7 +382,11 @@ func (s *CampaignService) Export(ctx context.Context, campaignID, outPath string
 		return CampaignExportReply{}, err
 	}
 	defer closeDB()
-	if sealed, lerr := o.DB.ListSealedManifests(ctx, o.ID); lerr == nil && len(sealed) > 0 {
+	sealed, lerr := o.DB.ListSealedManifests(ctx, o.ID)
+	if lerr != nil {
+		return CampaignExportReply{}, fmt.Errorf("cannot verify sealed manifests for campaign %q: %w", o.ID, lerr)
+	}
+	if len(sealed) > 0 {
 		if err := o.VerifySealed(ctx); err != nil {
 			return CampaignExportReply{}, fmt.Errorf("cannot export from tampered campaign %q: %w", o.ID, err)
 		}

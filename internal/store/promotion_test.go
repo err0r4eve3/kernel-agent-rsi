@@ -336,3 +336,68 @@ func TestGainGateRequiresTheReviewedRetest(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateUnknownArchPreservesProvenanceForRevokeGains(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c-legacy"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c-known"}); err != nil {
+		t.Fatal(err)
+	}
+	pair := SlowFastPair{BottleneckTag: "tiling", BeforeSlice: "a", AfterSlice: "b", Verified: true, MonotoneAllShapes: true}
+	if res, err := db.PromoteGain(ctx, GainPromotion{
+		CampaignID: "c-legacy",
+		EvidenceID: "ev-legacy",
+		Strategy:   "tiling",
+		Pair:       pair,
+		Bullets: []PlaybookDelta{
+			{Scope: "global", Section: "win", Content: "Verified gain [unknown-arch] tiling rule"},
+		},
+	}); err != nil || !res.Promoted {
+		t.Fatalf("PromoteGain c-legacy: %+v err=%v", res, err)
+	}
+	pair2 := SlowFastPair{BottleneckTag: "tiling", BeforeSlice: "a2", AfterSlice: "b2", Verified: true, MonotoneAllShapes: true}
+	if res, err := db.PromoteGain(ctx, GainPromotion{
+		CampaignID: "c-known",
+		EvidenceID: "ev-known",
+		Strategy:   "tiling",
+		Pair:       pair2,
+		Bullets: []PlaybookDelta{
+			{Scope: "global", Section: "win", Content: "Verified gain [sm_89] tiling rule"},
+		},
+	}); err != nil || !res.Promoted {
+		t.Fatalf("PromoteGain c-known: %+v err=%v", res, err)
+	}
+	// Revoke c-known first so surviving target has active=0 before merge; c-legacy is still active and merges into it.
+	if err := db.RevokeGains(ctx, "c-known", []StaleGain{{EvidenceID: "ev-known"}}); err != nil {
+		t.Fatal(err)
+	}
+	mrep, err := db.MigrateUnknownArch(ctx, "sm_89")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mrep.PlaybookMergedDupes != 1 {
+		t.Fatalf("expected 1 merged dupe, got %+v", mrep)
+	}
+	bullets, err := db.ListActivePlaybookBullets(ctx, "global", 10)
+	if err != nil || len(bullets) != 1 {
+		t.Fatalf("expected 1 active global bullet after merge, got %d (err=%v)", len(bullets), err)
+	}
+	// Revoking c-legacy must now withdraw the merged bullet via migrated experience_provenance!
+	if err := db.RevokeGains(ctx, "c-legacy", []StaleGain{{EvidenceID: "ev-legacy"}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.ListActivePlaybookBullets(ctx, "global", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("expected merged bullet deactivated after revoking c-legacy provenance, still active: %+v", after)
+	}
+}

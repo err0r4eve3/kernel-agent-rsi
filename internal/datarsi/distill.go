@@ -82,6 +82,7 @@ type DistillConfig struct {
 	MaxTrajectories  int
 	MaxActiveBullets int
 	MinHarmfulPrune  int
+	ValidateCardJSON func(cardPath string, raw []byte) error
 }
 
 // DistillReport summarizes admitted, confirmed, rejected, and drifted cards from one distill run.
@@ -338,11 +339,23 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		rep.Admitted++
 
 		if !cfg.DryRun && cfg.OutDir != "" {
-			p, werr := writeCardJSON(cfg.OutDir, card, pkt, derivedFrom)
-			if werr != nil {
+			outPath, payload, merr := marshalCardJSON(cfg.OutDir, card, pkt, derivedFrom)
+			if merr != nil {
+				return rep, merr
+			}
+			if cfg.ValidateCardJSON != nil {
+				if verr := cfg.ValidateCardJSON(outPath, payload); verr != nil {
+					for _, written := range rep.WrittenFiles {
+						_ = os.Remove(written)
+					}
+					rep.WrittenFiles = nil
+					return rep, verr
+				}
+			}
+			if werr := proc.WriteFileAtomic(outPath, payload, 0o644); werr != nil {
 				return rep, werr
 			}
-			rep.WrittenFiles = append(rep.WrittenFiles, p)
+			rep.WrittenFiles = append(rep.WrittenFiles, outPath)
 		}
 	}
 
@@ -590,7 +603,7 @@ func campaignDerivedTasks(ctx context.Context, db *store.DB, campaignID string) 
 	return out
 }
 
-func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket, derivedFrom []string) (string, error) {
+func marshalCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket, derivedFrom []string) (string, []byte, error) {
 	doc := map[string]any{
 		"store":          "gpu_wiki",
 		"wiki_id":        c.ID,
@@ -631,14 +644,10 @@ func writeCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket, d
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	fname := strings.NewReplacer("::", "_", ".", "_", "/", "_").Replace(c.ID) + ".json"
-	outPath := filepath.Join(dir, fname)
-	if err := os.WriteFile(outPath, append(b, '\n'), 0o644); err != nil {
-		return "", err
-	}
-	return outPath, nil
+	return filepath.Join(dir, fname), append(b, '\n'), nil
 }
 
 func stripJSONFence(s string) string {

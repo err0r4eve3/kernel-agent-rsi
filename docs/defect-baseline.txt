@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 222
+# legacy: 203
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -91,10 +91,8 @@ D2 adapter.writeCheckStamp -> WriteFile
 D2 campaign.Ledger.Pump -> CloseStaleSchedulerJobs
 D2 campaign.Ledger.Pump -> LockFile
 D2 campaign.Ledger.Stop -> CloseStaleSchedulerJobs
-D2 campaign.Ledger.Submit -> SealFiles
 D2 campaign.Ledger.beat -> WriteFile
 D2 campaign.Ledger.isSettling -> Status
-D2 campaign.Ledger.markSettling -> WriteFileAtomic
 D2 datarsi.CurateOnline -> PrunePlaybook
 D2 datarsi.ExportDatasetArm -> WriteFileDurable
 D2 funnel.recordEpisodeIfEnabled -> AppendEpisode
@@ -104,10 +102,6 @@ D2 funnel.screenRun.compileImpact -> WriteFile #2
 D2 funnel.screenRun.storeResult -> atomicLockedWrite
 D2 funnel.screenRun.writeVerdict -> WriteFile
 D2 gateway.Gateway.record -> OpenFile
-D2 harness.EvolveVerifierRules -> WriteFile
-D2 harness.NewShadowCampaignEvaluator -> WriteFile
-D2 harness.NewShadowCampaignEvaluator -> WriteFile #2
-D2 harness.runHarnessRSI -> WriteFile
 D2 main.agentLauncher.runMultiStart -> status
 D2 main.agentLauncher.runMultiStart -> status #2
 D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
@@ -122,20 +116,10 @@ D2 main.demoProfiler -> WriteFile #2
 D2 main.memoryEpisodeCmd -> ActiveKBScope
 D2 main.memoryEpisodeCmd -> RecordLookup
 D2 main.memoryEpisodeCmd -> RecordLookup #2
-D2 main.prestageWorkspaceBaseline -> WriteFile
 D2 main.setStopHookRollover -> WriteFileAtomic
-D2 main.syncWorkspaceParent -> WriteFile
-D2 main.syncWorkspaceParent -> WriteFile #2
 D2 mcp.Server.toolRecall -> RecordLookup
 D2 mcp.Server.toolRecall -> RecordLookup #2
 D2 profiler.runWithRaw -> AppendEpisode
-D2 rsi.Apply -> Rollback
-D2 rsi.Apply -> Rollback #2
-D2 rsi.Apply -> Rollback #3
-D2 rsi.Apply -> Rollback #4
-D2 rsi.RunGate -> WriteFile
-D2 rsi.RunGate -> WriteFile #2
-D2 rsi.RunGate -> WriteFile #3
 D2 runner.Collect -> WriteFile
 D2 runner.Collect -> copyFile
 D2 runner.Start -> WriteFile
@@ -154,7 +138,6 @@ D2 search.CampaignService.submitWithOpts -> Wait
 D2 search.CampaignService.sweepWithOpts -> SaveToStore
 D2 search.CampaignService.tryPreFinishAutoSynthesize -> Wait
 D2 search.CampaignService.tryPreFinishBestQuickPromote -> Wait
-D2 search.claimAutoSynth -> saveBucketShardsLocked
 D2 search.inspectOnce -> RecordSealedManifest
 D2 search.longHorizonEngine.Observe -> AddExperienceEdge
 D2 search.longHorizonEngine.Observe -> ApplyPlaybookDeltas
@@ -174,7 +157,6 @@ D2 search.optimizeRun.runProfile -> Submit
 D2 search.optimizeRun.screen -> RecordFriction
 D2 search.optimizeRun.storeNodeLocked -> RecordFriction
 D2 search.recordEngineRSIFailure -> RecordFriction
-D2 search.recordShardBestAndCheckSynthReady -> saveBucketShardsLocked
 D2 search.tuner.sweepEagle -> SaveToStore
 D2 search.updateRatchetFiles -> WriteFile
 D2 store.DB.VacuumAndPruneTelemetry -> ExecContext
@@ -224,7 +206,6 @@ D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ main.memoryEpisodeCmd
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
-D3 verify.MemoryLintConfig.KnownEpisodeIDs @ rsi.Apply
 D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd
 
 # No active campaign scope exists when RatchetOnlyOptions runs, so campaign-derived signals and backend filters are intentionally absent.

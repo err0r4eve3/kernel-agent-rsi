@@ -570,15 +570,21 @@ def verify_continuous_autoregressive_steps(
                     return step_idx + 1, (
                         f"continuous_steps[step={step_idx},out={oi}]: shape {tuple(gf.shape)} != {tuple(wf.shape)}"
                     )
-                nan_bad = torch.isnan(gf) & ~torch.isnan(wf)
+                nan_bad = torch.isnan(gf) != torch.isnan(wf)
                 both_inf = torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) == torch.sign(wf))
+                inf_bad = (torch.isinf(gf) != torch.isinf(wf)) | (torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) != torch.sign(wf)))
                 diff = (gf - wf).abs()
                 diff[both_inf] = 0.0
-                bad = (diff > float(atol) + float(rtol) * wf.abs()) | nan_bad
+                bad = (diff > float(atol) + float(rtol) * wf.abs()) | nan_bad | inf_bad
                 bad[both_inf] = False
                 if bool(bad.any().item()):
                     finite = diff[torch.isfinite(diff)]
-                    mx = float(finite.max().item()) if finite.numel() else float("nan")
+                    if finite.numel():
+                        mx = float(finite.max().item())
+                    elif bool(inf_bad[bad].any().item()):
+                        mx = float("inf")
+                    else:
+                        mx = float("nan")
                     return step_idx + 1, (
                         f"continuous_steps[step={step_idx},out={oi}]: unsynchronized state drift exceeded "
                         f"atol={atol} rtol={rtol} (max_abs_err={mx:.4g})"
@@ -593,12 +599,18 @@ def verify_continuous_autoregressive_steps(
                 mx = 0.0
                 failed = False
                 for gv, wv in zip(gf, wf):
-                    if math.isnan(gv) and not math.isnan(wv):
+                    if math.isnan(gv) != math.isnan(wv):
                         failed = True
                         mx = float("nan")
                         break
+                    if math.isnan(gv) and math.isnan(wv):
+                        continue
                     if math.isinf(gv) and math.isinf(wv) and ((gv > 0) == (wv > 0)):
                         continue
+                    if math.isinf(gv) or math.isinf(wv):
+                        failed = True
+                        mx = float("inf")
+                        break
                     d = abs(gv - wv)
                     if d > mx:
                         mx = d

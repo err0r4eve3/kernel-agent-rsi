@@ -410,7 +410,6 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	}
 	c := &candidateEval{
 		snap:    loopSnapshot{iter: int(s.Seq), parentID: parentID, parentSource: parentSrc},
-		tag:     s.ID,
 		fam:     fam,
 		outcome: &evalOutcome{},
 		prop:    ProposalResponse{CandidateSource: src, Family: fam, Hypothesis: s.Hypothesis, EvidenceRefs: s.EvidenceRefs},
@@ -774,7 +773,7 @@ func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive,
 	}
 	done, err := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone)
 	if err != nil {
-		return arch, nil
+		return nil, err
 	}
 	vouched := make(map[string]bool, len(done))
 	retests := make(map[string]RetestedCandidate)
@@ -784,8 +783,8 @@ func loadLedgerSanitizedArchive(ctx context.Context, o *openCampaign) (*Archive,
 			continue
 		}
 		var out ConfirmOutcome
-		if json.Unmarshal([]byte(s.ResultJSON), &out) != nil {
-			continue
+		if err := json.Unmarshal([]byte(s.ResultJSON), &out); err != nil {
+			return nil, fmt.Errorf("submission %s has an unreadable result: %w", s.ID, err)
 		}
 		for _, t := range out.Retested {
 			retests[t.ID] = t

@@ -168,7 +168,11 @@ func (r *singleRun) prepareVars() error {
 	if err := r.loadHarnessAndTimeout(); err != nil {
 		return err
 	}
-	r.refDir = r.refCacheDir(r.refDir)
+	activeRef := r.spec.ReferenceCmd
+	if len(activeRef) == 0 {
+		activeRef = r.spec.ReferenceMultiCmd
+	}
+	r.refDir = r.refCacheDirFor(r.refDir, activeRef)
 	if err := os.MkdirAll(r.refDir, 0o755); err != nil {
 		return err
 	}
@@ -247,6 +251,9 @@ func (r *singleRun) compile() (done bool, err error) {
 		}
 	}
 	if !r.artifactReused {
+		_ = os.Remove(r.artifact)
+		_ = os.Remove(stampPath)
+		_ = os.Remove(diagPath)
 		err := r.runCompile(r.vars)
 		if hasCompilerResourceDiag(r.compileStderr) {
 			r.ptxasRaw = r.compileStderr
@@ -383,9 +390,20 @@ func (r *singleRun) hasCheckGate() bool {
 // binary so timing processes do not re-validate the same binary 2*paired_procs times.
 func (r *singleRun) prepareCheck() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
-	r.checkStamp, r.oraclePath = checkStampPaths(r.evalStateDir, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
+	activeCheck := r.spec.CheckCmd
+	if r.batchCheck() {
+		activeCheck = r.spec.CheckMultiCmd
+	}
+	activeRef := r.spec.ReferenceCmd
+	if len(activeRef) == 0 {
+		activeRef = r.spec.ReferenceMultiCmd
+	}
+	r.checkStamp, r.oraclePath = checkStampPaths(r.evalStateDir, checkStampKey(binaryID, *r.caseID, *r.mode, *r.seed, r.checkFP, activeCheck, activeRef, r.spec.SanitizerCmd))
 	if r.batchCheck() && r.wantsOracle() {
-		r.oraclePath = batchOraclePath(r.vars["oracle_dir"], *r.caseID, *r.seed)
+		scopedOracleDir := filepath.Join(oracleDirIn(r.evalStateDir), oracleScopeKey(binaryID, *r.mode, r.checkFP, activeCheck, activeRef, r.spec.SanitizerCmd))
+		_ = os.MkdirAll(scopedOracleDir, 0o755)
+		r.vars["oracle_dir"] = scopedOracleDir
+		r.oraclePath = batchOraclePath(scopedOracleDir, *r.caseID, *r.seed)
 	}
 	r.vars["oracle_out"] = r.oraclePath
 	if !r.spec.RecheckEveryMeasure && r.hasCheckGate() {

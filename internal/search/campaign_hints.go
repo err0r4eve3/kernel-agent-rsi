@@ -441,9 +441,29 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	return tools.ClampHints(hints)
 }
 
+func isImmutableCampaignSourcePath(campaignDir, targetPath string) bool {
+	if strings.TrimSpace(campaignDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	sourcesDir := filepath.Join(campaignDir, "sources")
+	if absS, err := filepath.Abs(sourcesDir); err == nil {
+		sourcesDir = absS
+	}
+	if resolved, err := filepath.EvalSymlinks(sourcesDir); err == nil {
+		sourcesDir = resolved
+	}
+	target := canonicalTargetPath(targetPath)
+	rel, err := filepath.Rel(sourcesDir, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.BehavioralRubric) []string {
 	if len(rubrics) == 0 {
 		return nil
+	}
+	restoreArg := "<file>"
+	if strings.TrimSpace(srcPath) != "" && !isImmutableCampaignSourcePath(dir, srcPath) {
+		restoreArg = fmt.Sprintf("%q", srcPath)
 	}
 	wmPath := filepath.Join(dir, "hint_watermarks.json")
 	wm := make(map[string]watermarkEntry)
@@ -480,13 +500,13 @@ func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.Behavi
 			))
 		case "pivot-after-three-failed-repairs":
 			hints = append(hints, fmt.Sprintf(
-				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%q, parent=%q)",
-				ev, srcPath, parent,
+				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%s, parent=%q)",
+				ev, restoreArg, parent,
 			))
 		case "pivot-structure-after-three-slower":
 			hints = append(hints, fmt.Sprintf(
-				"Consecutive valid submissions [%s] were all slower than parent %s. Stop micro-tuning BLOCK/warps/knobs on this structure: restore clean parent via campaign_restore_parent(path=%q, parent=%q) and switch parallelization axis (grid/chunk/head/split-K), loop reduction tiling structure, or kernel split/fusion decomposition.",
-				ev, parent, srcPath, parent,
+				"Consecutive valid submissions [%s] were all slower than parent %s. Stop micro-tuning BLOCK/warps/knobs on this structure: restore clean parent via campaign_restore_parent(path=%s, parent=%q) and switch parallelization axis (grid/chunk/head/split-K), loop reduction tiling structure, or kernel split/fusion decomposition.",
+				ev, parent, restoreArg, parent,
 			))
 		}
 	}

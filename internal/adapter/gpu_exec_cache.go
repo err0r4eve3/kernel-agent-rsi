@@ -39,7 +39,7 @@ func HarnessDigest(paths []string, baseDir string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func checkStampKey(binaryID string, caseID int, mode string, seed int, harness string, checkCmd, sanCmd []string) string {
+func checkStampKey(binaryID string, caseID int, mode string, seed int, harness string, checkCmd, refCmd, sanCmd []string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%d|%s|%d|%s|", binaryID, caseID, mode, seed, harness)
 	for _, a := range checkCmd {
@@ -47,11 +47,20 @@ func checkStampKey(binaryID string, caseID int, mode string, seed int, harness s
 		h.Write([]byte{0})
 	}
 	h.Write([]byte{1})
+	for _, a := range refCmd {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	h.Write([]byte{2})
 	for _, a := range sanCmd {
 		h.Write([]byte(a))
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func oracleScopeKey(binaryID, mode, checkFP string, checkCmd, refCmd, sanCmd []string) string {
+	return checkStampKey(binaryID, 0, mode, 0, checkFP, checkCmd, refCmd, sanCmd)[:16]
 }
 
 func compileCacheKey(srcSHA string, caseID int, compileCmd []string, buildFP string) string {

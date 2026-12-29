@@ -218,9 +218,11 @@ func NewShadowCampaignEvaluator(
 			}
 			reportPath := filepath.Join(shadowBase, "report.json")
 			if len(bytes.TrimSpace(runRes.Stdout)) > 0 {
-				_ = os.WriteFile(reportPath, runRes.Stdout, 0o644)
+				if werr := os.WriteFile(reportPath, runRes.Stdout, 0o644); werr != nil {
+					return nil, fmt.Errorf("write shadow run report for %s/%s: %w", label, tk.ID, werr)
+				}
 			}
-			if !bytes.Contains(runRes.Stdout, []byte(`"closed"`)) {
+			if !shadowReportIsClosed(runRes.Stdout) {
 				finRes, ferr := proc.RunIsolated(ctx, proc.RunOptions{
 					Command: []string{
 						bin, "campaign", "finish",
@@ -235,8 +237,15 @@ func NewShadowCampaignEvaluator(
 					InheritSecrets: true,
 					GuardOrphans:   true,
 				})
-				if ferr == nil && len(bytes.TrimSpace(finRes.Stdout)) > 0 {
-					_ = os.WriteFile(reportPath, finRes.Stdout, 0o644)
+				if ferr != nil || finRes.ExitCode != 0 {
+					return nil, fmt.Errorf("shadow campaign finish failed for %s/%s (exit %d): %w (%s)",
+						label, tk.ID, finRes.ExitCode, ferr, strings.TrimSpace(string(finRes.Stderr)))
+				}
+				if len(bytes.TrimSpace(finRes.Stdout)) == 0 {
+					return nil, fmt.Errorf("shadow campaign finish returned empty report for %s/%s", label, tk.ID)
+				}
+				if werr := os.WriteFile(reportPath, finRes.Stdout, 0o644); werr != nil {
+					return nil, fmt.Errorf("write shadow finish report for %s/%s: %w", label, tk.ID, werr)
 				}
 			}
 			m, merr := ParseShadowCampaignMetric(filepath.Join(shadowRoot, campID), reportPath)
@@ -289,6 +298,33 @@ func verifyShadowSessionStarted(path string, exitCode int, runErr error, stderr 
 	return nil
 }
 
+func shadowReportIsClosed(stdout []byte) bool {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var doc struct {
+		State string `json:"state"`
+	}
+	if json.Unmarshal(trimmed, &doc) == nil {
+		return strings.EqualFold(strings.TrimSpace(doc.State), "closed")
+	}
+	lines := bytes.Split(trimmed, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := bytes.TrimSpace(lines[i])
+		if len(ln) == 0 || ln[0] != '{' {
+			continue
+		}
+		var rec struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(ln, &rec) == nil {
+			return strings.EqualFold(strings.TrimSpace(rec.State), "closed")
+		}
+	}
+	return false
+}
+
 // ParseShadowCampaignMetric extracts real token counts from sessions/sessions.jsonl
 // (via datarsi.LoadSessionTokenLedger) and CONFIRMED speedup/score from report.json.
 func ParseShadowCampaignMetric(campaignDir, reportJSONPath string) (HarnessCaseMetric, error) {
@@ -312,6 +348,9 @@ func ParseShadowCampaignMetric(campaignDir, reportJSONPath string) (HarnessCaseM
 	}
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return HarnessCaseMetric{}, fmt.Errorf("decode shadow report %s: %w", reportJSONPath, err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(rep.State), "closed") {
+		return HarnessCaseMetric{}, fmt.Errorf("shadow report %s is incomplete (state=%q, want \"closed\")", reportJSONPath, rep.State)
 	}
 	m := HarnessCaseMetric{
 		Score:      0.0,

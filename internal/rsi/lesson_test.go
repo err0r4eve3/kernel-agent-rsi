@@ -145,3 +145,50 @@ func TestDreamProposalNeedsTechnique(t *testing.T) {
 		}
 	}
 }
+
+func TestRunDreamGateApplyUsesUsageStatsBefore24KiBCutoff(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(filepath.Join(t.TempDir(), "memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for i := range 60 {
+		ep := campaignEpisode(fmt.Sprintf("ep-%02d", i), fmt.Sprintf("2026-10-%02dT00:00:00Z", 1+i/3), strings.Repeat("wide tile ", 15), "-5.0%")
+		ep.Family = fmt.Sprintf("fam-%02d", i)
+		if _, err := st.AppendEpisode(memory.EpisodeInput{
+			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Family: ep.Family,
+			Verdict: ep.Verdict, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Boost oldest family fam-00 with high helpful attribution; RunDreamGateApply (DA236)
+	// must rank with stats BEFORE the 24 KiB budget truncation so fam-00 survives.
+	for range 5 {
+		if err := memory.RecordOutcomeAtRoot(st.Root, []string{"note:family-gfx1100-fam-00"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := RunDreamGateApply(st, DreamApplyConfig{
+		RunID:  "stats-budget",
+		RSIDir: t.TempDir(),
+		Cases:  []ReplayCase{{ID: "keep-fam00", Query: "fam-00", Contains: "ep-00"}},
+	})
+	if err != nil || !res.Applied {
+		t.Fatalf("RunDreamGateApply failed: res=%+v err=%v", res, err)
+	}
+	foundFam00 := false
+	for _, name := range res.Dream.StagedNotes {
+		if name == "family-gfx1100-fam-00.md" {
+			foundFam00 = true
+		}
+	}
+	if !foundFam00 {
+		t.Fatalf("expected high-usage fam-00 to survive 24 KiB budget in RunDreamGateApply, got %v", res.Dream.StagedNotes)
+	}
+}

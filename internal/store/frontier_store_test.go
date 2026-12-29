@@ -368,3 +368,95 @@ func TestAssembleActiveContextExperienceIDsAndExclusion(t *testing.T) {
 		t.Fatalf("excluded experience leaked into rendered context:\n%s", res.Rendered)
 	}
 }
+
+func TestPlaybookStoreHoldoutTrailingBracketAndProvisionalProvenance(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// DA283: trailing "on [" / "avoid [" / "gain [" must never panic in BulletApplicabilityScore.
+	for _, s := range []string{"ends with on [", "ends with avoid [", "ends with gain ["} {
+		score, blocked := BulletApplicabilityScore(s, "sm_89", "tiling", nil)
+		if blocked || score < 0 {
+			t.Fatalf("unexpected score for %q: score=%d blocked=%v", s, score, blocked)
+		}
+	}
+
+	// DA285: provisional copy retains source campaign and source bullet ID for holdout, eviction, and revocation.
+	if err := db.CreateCampaign(ctx, Campaign{ID: "camp-src-opaque"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, CampaignContract{
+		CampaignID:     "camp-src-opaque",
+		ConfigJSON:     `{"optimize":{"control_path":"/tmp/tasks/gemm_task.py"}}`,
+		BaselineSHA256: "base-sha",
+		StartedAt:      "2026-12-29T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{
+		{Action: "add", Scope: "camp-src-opaque", Section: "lesson", CampaignID: "camp-src-opaque", Content: "On [sm_89] tiling, keep shared tile aligned"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srcBullets, err := db.ListActivePlaybookBullets(ctx, "camp-src-opaque", 10)
+	if err != nil || len(srcBullets) != 1 {
+		t.Fatalf("ListActivePlaybookBullets: %v len=%d", err, len(srcBullets))
+	}
+	srcID := srcBullets[0].ID
+
+	trep, err := db.TransferPlaybookToCampaign(ctx, PlaybookTransferRequest{
+		SourceScopes:     []string{"camp-src-opaque"},
+		TargetCampaignID: "camp-dst",
+		TargetArch:       "sm_89",
+		TargetBottleneck: "tiling",
+	})
+	if err != nil || trep.Imported != 1 {
+		t.Fatalf("TransferPlaybookToCampaign: rep=%+v err=%v", trep, err)
+	}
+	// Holdout by task name must exclude the transferred provisional bullet even though content does not name the task.
+	heldCtx, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		CampaignID:    "camp-dst",
+		ArchTag:       "sm_89",
+		BottleneckTag: "tiling",
+		HoldoutTask:   "gemm_task.py",
+		MaxBytes:      2048,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if heldCtx.BulletsUsed != 0 {
+		t.Fatalf("expected held-out provisional bullet excluded, got %+v:\n%s", heldCtx, heldCtx.Rendered)
+	}
+	// Evicting the source bullet ID must also exclude its provisional copy.
+	evictCtx, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		CampaignID:            "camp-dst",
+		ArchTag:               "sm_89",
+		BottleneckTag:         "tiling",
+		MaxBytes:              2048,
+		ExcludedExperienceIDs: map[string]bool{srcID: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evictCtx.BulletsUsed != 0 {
+		t.Fatalf("expected source-evicted provisional bullet excluded, got %+v", evictCtx)
+	}
+
+	// DA284: corrupt config_json in campaign_contracts must fail closed (return error) when HoldoutTask is set.
+	if _, err := db.Raw().ExecContext(ctx, `UPDATE campaign_contracts SET config_json = '{bad-json' WHERE campaign_id = 'camp-src-opaque'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AssembleActiveContext(ctx, ActiveContextRequest{
+		CampaignID:    "camp-dst",
+		ArchTag:       "sm_89",
+		BottleneckTag: "tiling",
+		HoldoutTask:   "gemm_task.py",
+		MaxBytes:      2048,
+	}); err == nil {
+		t.Fatalf("expected AssembleActiveContext to fail on corrupt campaign_contracts config_json")
+	}
+}

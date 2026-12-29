@@ -115,7 +115,11 @@ func (e *cmdExec) loadHarnessAndTimeout() error {
 	}
 	e.harnessSHA = harnessSHA
 	s := &e.spec
-	e.buildFP = fingerprint(filepath.Dir(mustAbs(e.specPath)), harnessSHA, s.IsolateEnv, s.SandboxWrapper)
+	buildFiles, err := e.commandFilesDigest(s.SandboxWrapper, s.CompileCmd)
+	if err != nil {
+		return err
+	}
+	e.buildFP = fingerprint(filepath.Dir(mustAbs(e.specPath)), harnessSHA, s.IsolateEnv, s.SandboxWrapper, buildFiles)
 	refFiles, err := e.commandFilesDigest(s.SandboxWrapper, s.ReferenceCmd, s.ReferenceMultiCmd)
 	if err != nil {
 		return err
@@ -181,12 +185,16 @@ func hasShebang(path string) bool {
 	return err == nil && string(head) == "#!"
 }
 
-// refCacheDir keys generated references by everything that produces them.
-func (e *cmdExec) refCacheDir(base string) string {
+// refCacheDirFor keys generated references by everything that produces them.
+func (e *cmdExec) refCacheDirFor(base string, activeRefCmd []string) string {
 	if len(e.spec.ReferenceCmd) == 0 && len(e.spec.ReferenceMultiCmd) == 0 {
 		return base // references are provided by the user
 	}
-	return filepath.Join(base, "v3-"+e.refFP[:16])
+	dirFP := e.refFP
+	if len(e.spec.ReferenceCmd) > 0 && len(e.spec.ReferenceMultiCmd) > 0 && len(activeRefCmd) > 0 {
+		dirFP = fingerprint(e.refFP, activeRefCmd)
+	}
+	return filepath.Join(base, "v3-"+dirFP[:16])
 }
 
 func (e *cmdExec) guardHost(phase string) error {
@@ -303,7 +311,12 @@ func (e *cmdExec) generateReference(refOut string, vars map[string]string) error
 		return err
 	}
 	defer unlock()
-	if _, err := os.Stat(refOut); err == nil {
+	wantsRefOut := usesVar(e.spec.ReferenceCmd, "ref_out")
+	if wantsRefOut {
+		if nonEmptyFile(refOut) {
+			return nil
+		}
+	} else if _, err := os.Stat(refOut); err == nil {
 		return nil
 	}
 	// Keep the base name as suffix: some writers append an extension to unknown ones.
@@ -318,6 +331,15 @@ func (e *cmdExec) generateReference(refOut string, vars map[string]string) error
 			return err
 		}
 		return infraf("reference_cmd failed: %w (stderr=%s)", err, tailDiag(rErr))
+	}
+	if wantsRefOut {
+		if !nonEmptyFile(tmp) {
+			return infraf("reference_cmd did not write non-empty output to %s", refOut)
+		}
+		if err := os.Rename(tmp, refOut); err != nil {
+			return infraf("publish reference: %w", err)
+		}
+		return nil
 	}
 	if err := os.Rename(tmp, refOut); err != nil && !os.IsNotExist(err) {
 		return infraf("publish reference: %w", err)

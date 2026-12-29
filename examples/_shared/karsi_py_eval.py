@@ -756,6 +756,25 @@ def _default_graph_compare(label: str, got_t, want_t) -> str | None:
     return None
 
 
+def _tensor_values_differ(a, b, torch_mod) -> bool:
+    if getattr(a, "shape", None) != getattr(b, "shape", None) or getattr(a, "dtype", None) != getattr(b, "dtype", None):
+        return True
+    eq_fn = getattr(torch_mod, "equal", None)
+    if callable(eq_fn):
+        try:
+            return not bool(eq_fn(a.detach().cpu(), b.detach().cpu()))
+        except Exception:
+            pass
+    if hasattr(a, "values") and hasattr(b, "values"):
+        return list(a.values) != list(b.values)
+    if hasattr(a, "tolist") and hasattr(b, "tolist"):
+        try:
+            return a.detach().cpu().tolist() != b.detach().cpu().tolist()
+        except Exception:
+            pass
+    return False
+
+
 def _clone_input_map(inputs: dict, torch_mod) -> dict:
     cloned = {}
     for k, v in (inputs or {}).items():
@@ -846,11 +865,11 @@ def check_graph_capture(
     eager_b_inputs = _clone_input_map(mut_src, torch)
     static_ptrs = {k: int(v.data_ptr()) for k, v in static_inputs.items() if torch.is_tensor(v)}
 
-    # Check if mutated set actually differs on at least one tensor.
+    # Check if mutated set actually differs on at least one non-empty tensor.
     mutated_keys = []
-    for k, v in static_inputs.items():
+    for k, v in set_a_clone.items():
         if torch.is_tensor(v) and k in mut_src and torch.is_tensor(mut_src[k]) and int(v.numel()) > 0:
-            if k in (mutate_inputs or {}) or v.is_floating_point():
+            if _tensor_values_differ(v, mut_src[k], torch):
                 mutated_keys.append(k)
 
     capture_stream = cuda.Stream()

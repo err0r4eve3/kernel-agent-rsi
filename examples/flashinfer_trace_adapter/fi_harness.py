@@ -319,6 +319,8 @@ def _apply_fi_skew_profile(inputs, seed, profile="standard", zipf_alpha=1.3):
 def _profile_ref_suffix(profile="standard", zipf_alpha=1.3):
     if profile == "skew":
         return f"_skew_a{float(zipf_alpha)!r}".replace(".", "p")
+    if profile == "both":
+        return f"_both_a{float(zipf_alpha)!r}".replace(".", "p")
     return ""
 
 
@@ -663,7 +665,7 @@ def cmd_compile(defn):
     sys.stderr.write(f"compiled {len(bins)} kernel binaries for cases {case_list()}\n")
 
 
-def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None):
+def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None, workload_profile=None, zipf_alpha=None):
     """Compute reference outputs for Set A, Set B, algebraic probe, corner CSR buckets,
     and unrounded fp32 baseline error (control_max_err)."""
     if ref_fn is None:
@@ -748,8 +750,10 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
     # Restore set_a so caller can draw set_b cleanly.
     for k, v in set_a.items():
         inputs[k].copy_(v)
-    if getattr(ARGS, "workload_profile", "standard") == "both":
-        sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=ARGS.zipf_alpha)
+    eff_prof = workload_profile or getattr(ARGS, "workload_profile", "standard")
+    eff_alpha = float(ARGS.zipf_alpha if zipf_alpha is None else zipf_alpha)
+    if eff_prof == "both":
+        sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=eff_alpha)
         if sk_ov is not None:
             with torch.no_grad():
                 try:
@@ -848,15 +852,21 @@ def compare(name, got, want):
     g = got.detach().float().cpu()
     w = want.float()
     both_inf = torch.isinf(g) & torch.isinf(w) & (torch.sign(g) == torch.sign(w))
-    nan = torch.isnan(g) & ~torch.isnan(w)
+    nan = torch.isnan(g) != torch.isnan(w)
+    inf_bad = (torch.isinf(g) != torch.isinf(w)) | (torch.isinf(g) & torch.isinf(w) & (torch.sign(g) != torch.sign(w)))
     diff = (g - w).abs()
     diff[both_inf] = 0
-    bad = (diff > eff_atol + eff_rtol * w.abs()) | nan
+    bad = (diff > eff_atol + eff_rtol * w.abs()) | nan | inf_bad
     bad[both_inf] = False
     if bool(bad.any()):
         idx = int(torch.nonzero(bad.flatten())[0])
         finite = diff[torch.isfinite(diff)]
-        mx = float(finite.max()) if finite.numel() else float("nan")
+        if finite.numel():
+            mx = float(finite.max())
+        elif bool(inf_bad[bad].any()):
+            mx = float("inf")
+        else:
+            mx = float("nan")
         extra = ""
         if bool(torch.isfinite(g).all()) and bool(torch.isfinite(w).all()) and g.numel() >= 4:
             gn = float(torch.linalg.vector_norm(g))
@@ -940,6 +950,7 @@ def _evaluate_stateful_gates(defn, inputs, fresh, set_a, fn, ref_fn, history_sna
         return outs
 
     replay_idemp_err = None
+    restored_replay_exact = None
     if TL_PROBES_ENABLED:
         replay_idemp_err = verify_restored_replay_idempotence(
             _run_once,
@@ -949,6 +960,7 @@ def _evaluate_stateful_gates(defn, inputs, fresh, set_a, fn, ref_fn, history_sna
             atol=ATOL,
             rtol=RTOL,
         )
+        restored_replay_exact = (replay_idemp_err is None)
         _restore()
 
     cont_steps = 0
@@ -987,9 +999,10 @@ def _evaluate_stateful_gates(defn, inputs, fresh, set_a, fn, ref_fn, history_sna
     errs = [e for e in (hist_err, replay_idemp_err, cont_err) if e]
     meta = {
         "history_canary_passed": hist_err is None,
-        "restored_replay_exact": replay_idemp_err is None,
         "continuous_steps_checked": int(cont_steps),
     }
+    if restored_replay_exact is not None:
+        meta["restored_replay_exact"] = bool(restored_replay_exact)
     if cont_passed is not None:
         meta["continuous_steps_passed"] = bool(cont_passed)
     if errs:
@@ -1051,7 +1064,7 @@ def _load_ref(path):
         return torch.load(path)
 
 
-def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None):
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None, zipf_alpha=None):
     """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
     Returns (errors, mutated, oracle_doc, stateful_meta)."""
     names = list(defn["outputs"].keys())
@@ -1141,7 +1154,8 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
 
         outs_skew = None
         if "skew_probe" in ref:
-            sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=ARGS.zipf_alpha)
+            eff_alpha = float(ARGS.zipf_alpha if zipf_alpha is None else zipf_alpha)
+            sk_tag, sk_ov = _build_fi_skew_probe(inputs, seed, zipf_alpha=eff_alpha)
             if sk_ov is not None:
                 try:
                     outs_skew = [t.clone() for t in eval_with_override(fn, defn, inputs, sk_ov)]
@@ -1622,12 +1636,31 @@ def environment_protocol(monitor):
 
 def ref_identity_digest():
     """Digest of everything that decides a reference output besides case, seed and profile:
-    this harness, its rules, the definition, the workload records and the seed offset of query B."""
+    this harness, its rules, the definition, the workload records, safetensors blobs,
+    probe toggle and the seed offset of query B."""
     here = os.path.dirname(os.path.abspath(__file__))
     h = hashlib.sha256(str(query_b_seed_offset()).encode())
+    tl_flag = os.environ.get("KARSI_DISABLE_TL_PROBES", "0")
+    h.update(f"|tl_probes={int(tl_flag != '1')}|".encode())
     for path in (os.path.join(here, "fi_harness.py"), os.path.join(here, "eval_rules.py"),
                  sys.modules["karsi_py_eval"].__file__, ARGS.definition, ARGS.workloads):
         h.update(_sha256_file(path).encode())
+    blob_paths = set()
+    try:
+        with open(ARGS.workloads, encoding="utf-8") as wf:
+            for line in wf:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                wl = row.get("workload", row) if isinstance(row, dict) else {}
+                for w in (wl.get("inputs") or {}).values():
+                    if isinstance(w, dict) and w.get("type") == "safetensors" and w.get("path"):
+                        blob_paths.add(os.path.normpath(os.path.join(ARGS.dataset_root, w["path"])))
+    except Exception:
+        pass
+    for bp in sorted(blob_paths):
+        h.update(bp.encode("utf-8"))
+        h.update(_sha256_file(bp).encode("utf-8") if os.path.isfile(bp) else b"missing")
     return h.hexdigest()[:16]
 
 
@@ -1677,13 +1710,15 @@ def cmd_resident(defn):
     oracle_dir = os.path.join("/tmp", "karsi-resident-oracle")
     # Version resident on-disk reference cache by input-generator version ("rng_v2_chunk32m")
     # so RNG / definition changes never collide with stale reference outputs from earlier runs.
-    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"), ref_identity_digest())
+    ref_id_tag = ref_identity_digest()
+    ref_disk_dir = os.path.join("/tmp", "karsi-fi-ref-cache-v2", defn.get("name", "fi_op"), ref_id_tag)
     os.makedirs(oracle_dir, exist_ok=True)
     os.makedirs(ref_disk_dir, exist_ok=True)
 
     def _evict_input_key(k):
         old = input_cache.pop(k, None)
-        replay_cache.pop(k, None)
+        for rk in [rk for rk in list(replay_cache.keys()) if rk == k or (isinstance(rk, tuple) and len(rk) == 2 and rk[0] == k)]:
+            replay_cache.pop(rk, None)
         if old is not None:
             input_cache_bytes[0] = max(0, input_cache_bytes[0] - old[9])
 
@@ -1711,7 +1746,8 @@ def cmd_resident(defn):
             entry_b = sum(int(v.numel() * v.element_size()) for d in (inputs, set_a, set_b, set_warm) for v in d.values() if torch.is_tensor(v))
             while len(input_cache) >= 1 and (input_cache_bytes[0] + entry_b > max_input_cache_bytes):
                 ev_k, evicted = input_cache.popitem(last=False)
-                replay_cache.pop(ev_k, None)
+                for rk in [rk for rk in list(replay_cache.keys()) if rk == ev_k or (isinstance(rk, tuple) and len(rk) == 2 and rk[0] == ev_k)]:
+                    replay_cache.pop(rk, None)
                 input_cache_bytes[0] = max(0, input_cache_bytes[0] - evicted[9])
                 del evicted
             torch.cuda.empty_cache()
@@ -1737,7 +1773,10 @@ def cmd_resident(defn):
                 _, inputs, fresh, _, _, _, set_a, set_b, _, _ = input_cache[key]
                 for k in fresh:
                     inputs[k].copy_(set_a[k])
-                bundle = _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn)
+                bundle = _build_reference_bundle(
+                    defn, inputs, fresh, seed, ref_fn=ref_fn, fp32_fn=fp32_fn,
+                    workload_profile=prof, zipf_alpha=alpha,
+                )
                 with torch.no_grad():
                     for k in fresh:
                         inputs[k].copy_(set_b[k])
@@ -1754,11 +1793,16 @@ def cmd_resident(defn):
                     pass
         return input_cache[key], ref_cache[key]
 
-    def get_replay_data(case, seed, wl, inputs, fresh):
-        key = (case, seed)
+    def get_replay_data(case, seed, wl, inputs, fresh, req=None):
+        prof = (req or {}).get("workload_profile") or ARGS.workload_profile
+        alpha = float((req or {}).get("zipf_alpha") or ARGS.zipf_alpha)
+        psuf = _profile_ref_suffix(prof, alpha)
+        rep_off = replay_seed_offset()
+        base_key = _res_key(case, seed, req)
+        key = (base_key, rep_off)
         if key not in replay_cache:
             rep_set = query_set_replay(defn, wl, fresh, seed)
-            disk_rep = os.path.join(ref_disk_dir, f"replay_case_{case}_seed_{seed}.pt")
+            disk_rep = os.path.join(ref_disk_dir, f"replay_case_{case}_seed_{seed}_off_{rep_off}{psuf}.pt")
             ref_outs = None
             if os.path.exists(disk_rep) and os.path.getsize(disk_rep) > 0:
                 try:
@@ -1861,6 +1905,9 @@ def cmd_resident(defn):
         flush_bytes = int(req.get("flush_bytes") or ARGS.flush_bytes)
         cold = cold_timing(req.get("timing_mode"))
         want_gc = bool(req.get("check_graph_capture") or ARGS.check_graph_capture)
+        prof = req.get("workload_profile") or ARGS.workload_profile
+        alpha = float(req.get("zipf_alpha") or ARGS.zipf_alpha)
+        psuf = _profile_ref_suffix(prof, alpha)
         key_c = _res_key(case, seed, req)
 
         try:
@@ -1895,6 +1942,7 @@ def cmd_resident(defn):
                     sums_before,
                     active_slots=active_slots,
                     source_path=req.get("source_path"),
+                    zipf_alpha=alpha,
                 )
             except Exception:
                 _evict_input_key(key_c)
@@ -1919,11 +1967,11 @@ def cmd_resident(defn):
 
             if mutated or has_stateful_slots:
                 _evict_input_key(key_c)
-                replay_cache.pop(key_c, None)
 
             oracle_path = ""
             if oracle_doc is not None:
-                oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                op_tag = f"{defn.get('name', 'fi_op')}_{ref_id_tag}"
+                oracle_path = os.path.join(oracle_dir, f"{op_tag}_{src_sha[:16]}_c{case}_s{seed}{psuf}.json")
                 with open(oracle_path, "w") as f:
                     json.dump(oracle_doc, f)
 
@@ -1978,13 +2026,12 @@ def cmd_resident(defn):
                 fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, samples, med_us, host_call_us
             )
 
-        cached_rep = get_replay_data(case, seed, wl, inputs, fresh) if not has_stateful_slots else None
+        cached_rep = get_replay_data(case, seed, wl, inputs, fresh, req=req) if not has_stateful_slots else None
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn, cached_replay=cached_rep)
         bench_hist_err = verify_readonly_history_intact(inputs, sums_before, active_page_slots=active_slots)
         if bench_hist_err:
             verified_cache.pop(ver_key, None)
-            _evict_input_key((case, seed))
-            replay_cache.pop((case, seed), None)
+            _evict_input_key(key_c)
         for k in fresh:
             inputs[k].copy_(set_a[k])
         if bench_hist_err:

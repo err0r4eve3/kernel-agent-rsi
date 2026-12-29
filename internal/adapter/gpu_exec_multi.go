@@ -108,7 +108,7 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 				break
 			}
 		}
-		if !anyCorrect {
+		if !anyCorrect || r.batchCheckFailed {
 			results := map[string]MeasureResult{}
 			for _, cid := range r.cases {
 				results[strconv.Itoa(cid)] = r.result(cid)
@@ -189,7 +189,11 @@ func (r *multiRun) prepare() error {
 	if r.refDir == "" {
 		r.refDir = filepath.Join(filepath.Dir(r.workCache), "refs")
 	}
-	r.refDir = r.refCacheDir(r.refDir)
+	activeRef := r.spec.ReferenceMultiCmd
+	if len(activeRef) == 0 {
+		activeRef = r.spec.ReferenceCmd
+	}
+	r.refDir = r.refCacheDirFor(r.refDir, activeRef)
 	if err := os.MkdirAll(r.refDir, 0o755); err != nil {
 		return err
 	}
@@ -227,6 +231,9 @@ func (r *multiRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
+	if compilePerCase(r.spec.CompileCmd) {
+		return false, setupf("adapter spec: multi-case mode cannot share an artifact when compile_cmd uses {case}")
+	}
 	stampPath := filepath.Join(r.evalStateDir, filepath.Base(artifact)+".karsi-stamp")
 	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
@@ -247,6 +254,9 @@ func (r *multiRun) compile() (done bool, err error) {
 		}
 	}
 	if !r.artifactReused {
+		_ = os.Remove(artifact)
+		_ = os.Remove(stampPath)
+		_ = os.Remove(diagPath)
 		cVars := cloneVars(r.baseVars)
 		cVars["case"] = strconv.Itoa(r.cases[0])
 		err := r.runCompile(cVars)

@@ -366,6 +366,29 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	if err := errors.Join(dbRows.Err(), dbRows.Close()); err != nil {
 		return IngestReport{}, fmt.Errorf("iterate trajectory seed for %s: %w", opts.CampaignID, err)
 	}
+	if len(out) > 0 {
+		otherRows, oerr := db.Raw().QueryContext(ctx, `SELECT episode_id, campaign_id FROM datarsi_trajectories WHERE campaign_id <> ?`, opts.CampaignID)
+		if oerr != nil {
+			return IngestReport{}, fmt.Errorf("check cross-campaign episode ownership for %s: %w", opts.CampaignID, oerr)
+		}
+		otherOwner := make(map[string]string)
+		for otherRows.Next() {
+			var eid, cid string
+			if err := otherRows.Scan(&eid, &cid); err != nil {
+				_ = otherRows.Close()
+				return IngestReport{}, fmt.Errorf("scan cross-campaign owner for %s: %w", opts.CampaignID, err)
+			}
+			otherOwner[eid] = cid
+		}
+		if err := errors.Join(otherRows.Err(), otherRows.Close()); err != nil {
+			return IngestReport{}, fmt.Errorf("iterate cross-campaign owners for %s: %w", opts.CampaignID, err)
+		}
+		for i := range out {
+			if owner := otherOwner[out[i].EpisodeID]; owner != "" {
+				return IngestReport{}, fmt.Errorf("trajectory episode_id %q already belongs to campaign %q, cannot overwrite for %q", out[i].EpisodeID, owner, opts.CampaignID)
+			}
+		}
+	}
 	hasNew := false
 	for i := range out {
 		hasNew = hasNew || !knownID[out[i].EpisodeID]
@@ -501,7 +524,6 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 					trace_excerpt, summary, created_at, evidence_json, raw_json
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(episode_id) DO UPDATE SET
-					campaign_id = excluded.campaign_id,
 					submission_id = CASE WHEN excluded.submission_id <> '' THEN excluded.submission_id ELSE datarsi_trajectories.submission_id END,
 					node_id = CASE WHEN excluded.node_id <> '' THEN excluded.node_id ELSE datarsi_trajectories.node_id END,
 					source_sha256 = CASE WHEN excluded.source_sha256 <> '' THEN excluded.source_sha256 ELSE datarsi_trajectories.source_sha256 END,
@@ -653,20 +675,22 @@ func rebuildReturnsTx(ctx context.Context, conn *sql.Conn, campaignID string, ga
 }
 
 func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, now string) (int, error) {
-	// Preserve escalated status across rebuilds.
+	// Preserve escalated status across rebuilds and identify non-friction clusters to prune when empty.
 	escalatedPrev := make(map[string]bool)
-	erows, err := conn.QueryContext(ctx, `SELECT cluster_id, escalated FROM datarsi_failure_clusters WHERE campaign_id = ?`, campaignID)
+	prevFailClass := make(map[string]string)
+	erows, err := conn.QueryContext(ctx, `SELECT cluster_id, fail_class, escalated FROM datarsi_failure_clusters WHERE campaign_id = ?`, campaignID)
 	if err != nil {
 		return 0, err
 	}
 	for erows.Next() {
-		var cid string
+		var cid, fclass string
 		var esc int
-		if err := erows.Scan(&cid, &esc); err != nil {
+		if err := erows.Scan(&cid, &fclass, &esc); err != nil {
 			_ = erows.Close()
 			return 0, err
 		}
 		escalatedPrev[cid] = esc != 0
+		prevFailClass[cid] = fclass
 	}
 	if err := errors.Join(erows.Err(), erows.Close()); err != nil {
 		return 0, err
@@ -755,6 +779,22 @@ func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, n
 			return 0, err
 		}
 	}
+	staleKeys := make([]string, 0)
+	for cid, fclass := range prevFailClass {
+		if _, active := clusters[cid]; active {
+			continue
+		}
+		if strings.HasPrefix(fclass, "friction:") || strings.HasPrefix(cid, campaignID+":friction:") {
+			continue
+		}
+		staleKeys = append(staleKeys, cid)
+	}
+	sort.Strings(staleKeys)
+	for _, cid := range staleKeys {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM datarsi_failure_clusters WHERE cluster_id = ?`, cid); err != nil {
+			return 0, err
+		}
+	}
 	return len(keys), nil
 }
 
@@ -773,6 +813,35 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 	for _, ep := range eps {
 		if ep.Kind != "profile" && ep.ID != "" {
 			epHashes[ep.ID] = ep.BlobHashes
+		}
+	}
+	otherOwner := make(map[string]string)
+	if db != nil && opts.CampaignID != "" {
+		rows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, campaign_id FROM datarsi_trajectories WHERE campaign_id <> ?`, opts.CampaignID)
+		if qerr != nil {
+			return IngestReport{}, fmt.Errorf("load cross-campaign episode owners for %s: %w", opts.CampaignID, qerr)
+		}
+		for rows.Next() {
+			var eid, cid string
+			if err := rows.Scan(&eid, &cid); err != nil {
+				_ = rows.Close()
+				return IngestReport{}, fmt.Errorf("scan cross-campaign episode owner for %s: %w", opts.CampaignID, err)
+			}
+			otherOwner[eid] = cid
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return IngestReport{}, fmt.Errorf("iterate cross-campaign episode owners for %s: %w", opts.CampaignID, err)
+		}
+	}
+	remappedID := make(map[string]string, len(eps))
+	for _, ep := range eps {
+		if ep.Kind == "profile" || ep.ID == "" {
+			continue
+		}
+		if otherOwner[ep.ID] != "" {
+			remappedID[ep.ID] = opts.CampaignID + ":" + ep.ID
+		} else {
+			remappedID[ep.ID] = ep.ID
 		}
 	}
 	trajs := make([]Trajectory, 0, len(eps))
@@ -838,6 +907,13 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 				parentID = candParent
 			}
 		}
+		if mapped, ok := remappedID[parentID]; ok {
+			parentID = mapped
+		}
+		epID := remappedID[ep.ID]
+		if epID == "" {
+			epID = ep.ID
+		}
 		// Only the ledger knows whether the gain of a campaign submission was confirmed, and it teaches the gain
 		// under its own campaign.
 		maskReason := ""
@@ -853,8 +929,9 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			}
 		}
 		trajs = append(trajs, Trajectory{
-			EpisodeID:       ep.ID,
+			EpisodeID:       epID,
 			CampaignID:      opts.CampaignID,
+			NodeID:          ep.ID,
 			MaskSample:      maskReason != "",
 			MaskReason:      maskReason,
 			ParentID:        parentID,
@@ -901,7 +978,8 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			for _, tr := range trajs {
 				dup := false
 				for sid := range existingSubs {
-					if tr.EpisodeID == sid || strings.HasSuffix(tr.EpisodeID, "-"+sid) {
+					if tr.EpisodeID == sid || strings.HasSuffix(tr.EpisodeID, "-"+sid) ||
+						(tr.NodeID != "" && (tr.NodeID == sid || strings.HasSuffix(tr.NodeID, "-"+sid))) {
 						dup = true
 						break
 					}

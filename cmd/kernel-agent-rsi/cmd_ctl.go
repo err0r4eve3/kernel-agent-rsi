@@ -456,10 +456,11 @@ func cmdGC(args []string) error {
 					continue
 				}
 				evalDir := filepath.Join(resolvedRoot, cid, "eval")
-				var sealedKeep map[string]bool
-				if manifests, merr := db.ListSealedManifests(ctx, cid); merr == nil {
-					sealedKeep = sealedEvalKeepSet(resolvedRoot, cid, manifests)
+				manifests, merr := db.ListSealedManifests(ctx, cid)
+				if merr != nil {
+					return fmt.Errorf("list sealed manifests for %s: %w", cid, merr)
 				}
+				sealedKeep := sealedEvalKeepSet(resolvedRoot, cid, manifests)
 				cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, sealedKeep, *dryRun)
 				if gerr != nil {
 					return gerr

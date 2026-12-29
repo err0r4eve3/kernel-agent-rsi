@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -85,14 +86,19 @@ func revokeNote(pn parsedParentNote, dead map[string]bool) (out string, changed,
 		case t == "---" && fences < 2:
 			fences++
 		case fences < 2: // frontmatter
-			if list, ok := strings.CutPrefix(t, "sources:"); ok && strings.Contains(list, "[") {
-				var ids []string
-				for _, item := range strings.Split(strings.Trim(strings.TrimSpace(list), "[]"), ",") {
-					if !dead[strings.Trim(item, `"' `)] {
-						ids = append(ids, strings.TrimSpace(item))
+			if list, ok := strings.CutPrefix(t, "sources:"); ok {
+				trimmedList := strings.TrimSpace(list)
+				if strings.Contains(trimmedList, "[") {
+					var ids []string
+					for _, item := range strings.Split(strings.Trim(trimmedList, "[]"), ",") {
+						if !dead[strings.Trim(item, `"' `)] {
+							ids = append(ids, strings.TrimSpace(item))
+						}
 					}
+					line = "sources: [" + strings.Join(ids, ", ") + "]"
+				} else if trimmedList != "" && dead[strings.Trim(trimmedList, `"' `)] {
+					line = "sources: []"
 				}
-				line = "sources: [" + strings.Join(ids, ", ") + "]"
 			} else if id, ok := strings.CutPrefix(t, "- "); ok && dead[strings.Trim(id, `"' `)] {
 				continue
 			}
@@ -171,7 +177,7 @@ var episodeTagInBulletRe = func(line string) (epID string, kind string) {
 }
 
 func parseParentLiveNote(name, raw string) (parsedParentNote, bool) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
 	if !strings.HasPrefix(trimmed, "---\n") {
 		return parsedParentNote{}, false
 	}
@@ -192,14 +198,19 @@ func parseParentLiveNote(name, raw string) (parsedParentNote, bool) {
 			continue
 		}
 		if strings.HasPrefix(tl, "sources:") {
-			inSources = true
-			// Support inline YAML array: sources: [a, b]
 			inline := strings.TrimSpace(strings.TrimPrefix(tl, "sources:"))
-			if strings.HasPrefix(inline, "[") && strings.HasSuffix(inline, "]") {
+			if inline == "" {
+				inSources = true
+			} else if strings.HasPrefix(inline, "[") && strings.HasSuffix(inline, "]") {
 				for _, item := range strings.Split(strings.Trim(inline, "[]"), ",") {
 					if id := oneLineField(strings.Trim(item, `"' `)); id != "" {
 						sources = append(sources, id)
 					}
+				}
+				inSources = false
+			} else {
+				if id := oneLineField(strings.Trim(inline, `"' `)); id != "" {
+					sources = append(sources, id)
 				}
 				inSources = false
 			}
@@ -207,7 +218,7 @@ func parseParentLiveNote(name, raw string) (parsedParentNote, bool) {
 		}
 		if inSources {
 			if strings.HasPrefix(tl, "- ") {
-				if id := oneLineField(strings.TrimPrefix(tl, "- ")); id != "" {
+				if id := oneLineField(strings.Trim(strings.TrimPrefix(tl, "- "), `"' `)); id != "" {
 					sources = append(sources, id)
 				}
 			} else if tl != "" {
@@ -902,17 +913,37 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 	return cases
 }
 
+func deadEpisodeIDs(eps []memory.Episode) map[string]bool {
+	effective := memory.EffectiveEpisodes(eps)
+	dead := memory.SupersededIDs(eps)
+	for _, ep := range effective {
+		if id := oneLineField(ep.ID); id != "" && !IsDreamEligibleEpisode(ep) {
+			dead[id] = true
+		}
+	}
+	return dead
+}
+
 // Dream writes candidate notes and a unified staging.diff under <store>/staging/<runID>/
 // without touching live L1 notes or L2 episodes. Superseded and ineligible episodes are revoked from the
 // parent notes before synthesis; a live note that cites one and gets no replacement is staged for deletion.
 func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, error) {
+	unlock, err := acquireDreamLock(store.Root)
+	if err != nil {
+		return DreamResult{}, err
+	}
+	defer unlock()
+	return dreamLocked(store, runID, synth)
+}
+
+func dreamLocked(store *memory.Store, runID string, synth Synthesizer) (DreamResult, error) {
 	if runID == "" {
 		runID = fmt.Sprintf("dream-%d", time.Now().UTC().UnixNano())
 	}
 	if !isSafeRunID(runID) {
 		return DreamResult{}, fmt.Errorf("invalid dream runID %q", runID)
 	}
-	isDefaultSynth := synth == nil
+	isDefaultSynth := synth == nil || reflect.ValueOf(synth).Pointer() == reflect.ValueOf(DeterministicSynthesizer).Pointer()
 	if synth == nil {
 		synth = DeterministicSynthesizer
 	}
@@ -929,12 +960,7 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 		return DreamResult{}, err
 	}
 	effective := memory.EffectiveEpisodes(eps)
-	dead := memory.SupersededIDs(eps)
-	for _, ep := range effective {
-		if id := oneLineField(ep.ID); id != "" && !IsDreamEligibleEpisode(ep) {
-			dead[id] = true
-		}
-	}
+	dead := deadEpisodeIDs(eps)
 	parents := make(map[string]string, len(liveNotes))
 	var revoked []string
 	for name, raw := range liveNotes {

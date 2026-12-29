@@ -30,6 +30,7 @@ var (
 	rePyIndentedLoop = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
 	rePyTopNumStages = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
 	rePyKwNumStages  = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
+	reNumStagesIdent = regexp.MustCompile(`\bNUM_STAGES\b`)
 )
 
 func isTunableKnobName(name string) bool {
@@ -146,7 +147,12 @@ func HasTritonJITWithoutLoops(src string) bool {
 func CanonicalTritonEquivHash(src string) string {
 	norm := src
 	if HasTritonJITWithoutLoops(norm) {
-		norm = rePyTopNumStages.ReplaceAllString(norm, "${1}1")
+		stripped := StripSourceComments(norm)
+		withoutStageOnly := rePyTopNumStages.ReplaceAllString(stripped, "")
+		withoutStageOnly = rePyKwNumStages.ReplaceAllString(withoutStageOnly, "")
+		if !reNumStagesIdent.MatchString(withoutStageOnly) {
+			norm = rePyTopNumStages.ReplaceAllString(norm, "${1}1")
+		}
 		norm = rePyKwNumStages.ReplaceAllString(norm, "num_stages=1")
 	}
 	return CanonicalCodeHash(norm)

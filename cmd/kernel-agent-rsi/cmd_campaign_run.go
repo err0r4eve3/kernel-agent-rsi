@@ -745,7 +745,10 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 					}
 				}
 			}
-			staged = syncWorkspaceParent(l.workspace, staged, syncSrc)
+			var serr error
+			if staged, serr = syncWorkspaceParent(l.workspace, staged, syncSrc); serr != nil {
+				return serr
+			}
 		}
 		l.snapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases, l.ownedBucketLabel, l.structureSeed)
 		command, err := l.command(mcpConfig)
@@ -909,6 +912,12 @@ func cmdCampaignRun(args []string) (retErr error) {
 	fs.IntVar(&l.maxIdle, "max-idle-sessions", 3, "stop after this many sessions in a row without a submission")
 	fs.IntVar(&l.workers, "workers", 1, "parallel shape-bucket specialist workspaces sharing the campaign ledger (1..4)")
 	_ = fs.Parse(args)
+	if l.maxSessions < 0 {
+		return fmt.Errorf("--max-sessions must be >= 0, got %d", l.maxSessions)
+	}
+	if l.maxIdle <= 0 {
+		return fmt.Errorf("--max-idle-sessions must be > 0, got %d", l.maxIdle)
+	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "session-timeout" {
 			l.sessionLimitExplicit = true

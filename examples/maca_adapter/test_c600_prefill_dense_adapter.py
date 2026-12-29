@@ -207,12 +207,14 @@ else:
                     "    soft = {'calls': calls}\n"
                     "elif mode == 'all_flushed':\n"
                     "    soft = {'calls': calls, 'pre_call_flushes': 12}\n"
+                    "elif mode == 'partial_10':\n"
+                    "    soft = {'calls': calls, 'pre_call_flushes': 10}\n"
                     "else:\n"
                     "    soft = {'calls': calls, 'pre_call_flushes': 5}\n"
                     "out.write_text(json.dumps({'passed': True, 'rows': [{'case': 'qb-T768', 'kernel_sum': {'soft_fp8': soft}}]}))\n",
                     encoding="utf-8",
                 )
-                for mode, want_flushes in (("per_call", 5), ("all_flushed", 10), ("partial", 5)):
+                for mode, want_flushes in (("per_call", 5), ("all_flushed", 10), ("partial_10", 8), ("partial", 3)):
                     os.environ["C600_BENCH_CMD"] = f"{sys.executable} {slice_py} {mode}"
                     buf_sl = io.StringIO()
                     with redirect_stdout(buf_sl):

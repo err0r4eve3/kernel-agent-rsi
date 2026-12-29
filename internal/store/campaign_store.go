@@ -76,17 +76,17 @@ func (d *DB) UpdateCampaignProgress(ctx context.Context, id string, championNode
 
 // Review mirrors a row in reviews (from critical review of claim or stop).
 type Review struct {
-	ID                int64
-	CampaignID        string
-	Kind              string // "claim" | "stop"
-	TargetID          string
-	Reviewer          string
-	Verdict           string
-	Passed            bool
-	FindingsJSON      string
-	ContinuationsJSON string
-	ReportPath        string
-	CreatedAt         string
+	ID                int64  `json:"ID"`
+	CampaignID        string `json:"CampaignID"`
+	Kind              string `json:"Kind"` // "claim" | "stop"
+	TargetID          string `json:"TargetID"`
+	Reviewer          string `json:"Reviewer"`
+	Verdict           string `json:"Verdict"`
+	Passed            bool   `json:"Passed"`
+	FindingsJSON      string `json:"FindingsJSON"`
+	ContinuationsJSON string `json:"ContinuationsJSON"`
+	ReportPath        string `json:"ReportPath"`
+	CreatedAt         string `json:"CreatedAt"`
 }
 
 func (d *DB) InsertReview(ctx context.Context, r Review) (int64, error) {

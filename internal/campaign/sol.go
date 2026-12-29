@@ -49,10 +49,10 @@ type SOLCase struct {
 
 // SOLGap ranks a case's remaining headroom toward the physical speed-of-light bound.
 type SOLGap struct {
-	Name        string
-	SOLScore    float64
-	Weight      float64
-	ResidualGap float64 // (1 - SOLScore) * normalized_weight
+	Name        string  `json:"Name"`
+	SOLScore    float64 `json:"SOLScore"`
+	Weight      float64 `json:"Weight"`
+	ResidualGap float64 `json:"ResidualGap"` // (1 - SOLScore) * normalized_weight
 }
 
 // SOLSummary aggregates per-case SOL scores and residual gaps.

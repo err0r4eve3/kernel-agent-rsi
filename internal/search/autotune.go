@@ -216,13 +216,17 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 		t.mu.Unlock()
 		return prunedTrial(params, why), nil
 	}
+	rendered, err := renderTemplate(t.tmpl, params)
+	if err != nil {
+		return TuneTrial{}, err
+	}
 	candPath := t.trialPath(idx)
-	if err := os.WriteFile(candPath, []byte(renderTemplate(t.tmpl, params)), 0o644); err != nil {
+	if err := os.WriteFile(candPath, []byte(rendered), 0o644); err != nil {
 		return TuneTrial{}, err
 	}
 	var srep funnel.ScreenReport
 	sc := t.screenConfig(idx, candPath, t1Only, devIdx)
-	err := retryInfra(t.cfg.Ctx, func() (err error) {
+	err = retryInfra(t.cfg.Ctx, func() (err error) {
 		if t.cfg.Scheduler == nil {
 			srep, err = funnel.RunScreen(sc)
 			return err

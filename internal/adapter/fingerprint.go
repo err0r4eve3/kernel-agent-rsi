@@ -48,6 +48,38 @@ func (r *Runner) Fingerprint() (string, error) {
 	return fingerprint(parts...), nil
 }
 
+// ExecutionFingerprint identifies the full execution protocol for baseline and T2 result caching,
+// hashing all sealed spec files (including standalone scripts without local Python imports).
+// Historical recording replay continues to use Fingerprint() to match pre-existing records.
+func (r *Runner) ExecutionFingerprint() (string, error) {
+	fp, err := r.Fingerprint()
+	if err != nil {
+		return "", err
+	}
+	specPath, _, _, ok := r.bridgeSpec()
+	if ok {
+		sealed, _, err := SealedFiles(specPath)
+		if err != nil {
+			return "", setupf("%w", err)
+		}
+		digest, err := HarnessDigest(sealed, "")
+		if err != nil {
+			return "", setupf("%w", err)
+		}
+		return fingerprint(fp, digest), nil
+	}
+	files, _ := CommandFiles(".", r.BridgeCmd)
+	files = slices.DeleteFunc(files, func(p string) bool { return !isSealableScriptExt(filepath.Ext(p)) })
+	if len(files) == 0 {
+		return fp, nil
+	}
+	digest, err := HarnessDigest(files, "")
+	if err != nil {
+		return "", setupf("%w", err)
+	}
+	return fingerprint(fp, digest), nil
+}
+
 // bridgeSpec reads the `--spec` file of the bridge command, if it has one.
 func (r *Runner) bridgeSpec() (path string, raw []byte, spec CmdAdapterSpec, ok bool) {
 	path, _ = splitSpecArg(r.BridgeCmd)

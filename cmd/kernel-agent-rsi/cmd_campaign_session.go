@@ -508,33 +508,45 @@ func prestageWorkspaceBaseline(workspace, sourcePath string) string {
 	staged := filepath.Join(workspace, "kernel"+ext)
 	if _, err := os.Stat(staged); errors.Is(err, os.ErrNotExist) {
 		if srcBytes, rerr := os.ReadFile(sourcePath); rerr == nil {
-			_ = os.WriteFile(staged, srcBytes, 0o644)
+			if werr := proc.WriteFileAtomic(staged, srcBytes, 0o644); werr != nil {
+				fmt.Fprintf(os.Stderr, "warning: prestage workspace baseline %s: %v\n", staged, werr)
+			}
 		}
 	}
 	return staged
 }
 
-func syncWorkspaceParent(workspace, staged, parentPath string) string {
+func syncWorkspaceParent(workspace, staged, parentPath string) (string, error) {
 	if staged == "" || parentPath == "" {
-		return staged
+		return staged, nil
 	}
 	parentBytes, err := os.ReadFile(parentPath)
-	if err != nil || len(parentBytes) == 0 {
-		return staged
+	if err != nil {
+		return staged, fmt.Errorf("read parent source %s: %w", parentPath, err)
+	}
+	if len(parentBytes) == 0 {
+		return staged, fmt.Errorf("parent source %s is empty", parentPath)
 	}
 	curBytes, cerr := os.ReadFile(staged)
 	if cerr == nil && bytes.Equal(curBytes, parentBytes) {
-		return staged
+		return staged, nil
+	}
+	if cerr != nil && !errors.Is(cerr, os.ErrNotExist) {
+		return staged, fmt.Errorf("read staged workspace source %s: %w", staged, cerr)
 	}
 	if cerr == nil && len(curBytes) > 0 {
 		ext := filepath.Ext(staged)
 		if ext == "" {
 			ext = ".py"
 		}
-		_ = os.WriteFile(filepath.Join(workspace, "kernel.prev_session"+ext), curBytes, 0o644)
+		if berr := proc.WriteFileAtomic(filepath.Join(workspace, "kernel.prev_session"+ext), curBytes, 0o644); berr != nil {
+			return staged, fmt.Errorf("backup previous workspace source: %w", berr)
+		}
 	}
-	_ = os.WriteFile(staged, parentBytes, 0o644)
-	return staged
+	if werr := proc.WriteFileAtomic(staged, parentBytes, 0o644); werr != nil {
+		return staged, fmt.Errorf("sync workspace parent %s: %w", staged, werr)
+	}
+	return staged, nil
 }
 
 func appendJSONLine(path string, v any) error {

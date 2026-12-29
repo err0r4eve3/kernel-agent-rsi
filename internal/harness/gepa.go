@@ -112,13 +112,20 @@ func isVacuousRulePattern(pat string) bool {
 
 func compileRules(rules, live []VerifierRule) ([]scopedRegexp, []string) {
 	compiled := make([]scopedRegexp, 0, len(rules))
+	seenID := make(map[string]bool, len(rules))
 	var errs []string
 	for i, r := range rules {
-		if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Pattern) == "" {
+		pat := strings.TrimSpace(r.Pattern)
+		if strings.TrimSpace(r.ID) == "" || pat == "" {
 			errs = append(errs, fmt.Sprintf("rule[%d]: id and pattern are required", i))
 			continue
 		}
-		re, err := regexp.Compile(r.Pattern)
+		if seenID[r.ID] {
+			errs = append(errs, fmt.Sprintf("rule %q: duplicate rule id", r.ID))
+			continue
+		}
+		seenID[r.ID] = true
+		re, err := regexp.Compile(pat)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("rule %q: invalid regex: %v", r.ID, err))
 			continue
@@ -278,8 +285,17 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		}
 	}
 
-	mergedCompiled, _ := compileRules(merged, existing)
-	candHits, _ := countHits(mergedCompiled, replaySuite)
+	mergedCompiled, mergeErrs := compileRules(merged, existing)
+	if len(mergeErrs) > 0 {
+		res.Errors = mergeErrs
+		return res, nil
+	}
+	candHits, finalFPs := countHits(mergedCompiled, replaySuite)
+	if len(finalFPs) > 0 {
+		res.FalsePositives = finalFPs
+		res.Errors = append(res.Errors, fmt.Sprintf("false positives on legal samples: %v", finalFPs))
+		return res, nil
+	}
 	res.CandidateHits = candHits
 	if candHits <= baseHits && !(totalBad > 0 && candHits == totalBad && keptOverrides > 0) {
 		res.Errors = append(res.Errors, fmt.Sprintf("proposed rules do not improve recall (%d -> %d / %d)", baseHits, candHits, totalBad))

@@ -198,20 +198,24 @@ func BuildBucketShards(cases []CampaignCase, workloads []adapter.WorkloadCase, r
 	return m
 }
 
-func lockBucketShards(campaignDir string) func() {
+func lockBucketShards(campaignDir string) (func(), error) {
 	bucketShardsMu.Lock()
 	if campaignDir == "" {
-		return func() { bucketShardsMu.Unlock() }
+		return func() { bucketShardsMu.Unlock() }, nil
 	}
-	_ = os.MkdirAll(campaignDir, 0o755)
+	if err := os.MkdirAll(campaignDir, 0o755); err != nil {
+		bucketShardsMu.Unlock()
+		return nil, err
+	}
 	unlockFile, err := proc.LockFile(context.Background(), filepath.Join(campaignDir, bucketShardsLockname))
 	if err != nil {
-		return func() { bucketShardsMu.Unlock() }
+		bucketShardsMu.Unlock()
+		return nil, err
 	}
 	return func() {
 		unlockFile()
 		bucketShardsMu.Unlock()
-	}
+	}, nil
 }
 
 func loadBucketShardsLocked(campaignDir string) (BucketShardManifest, bool) {
@@ -246,7 +250,10 @@ func saveBucketShardsLocked(campaignDir string, m BucketShardManifest) error {
 
 // SaveBucketShards atomically persists the sharded worker ownership manifest under flock.
 func SaveBucketShards(campaignDir string, m BucketShardManifest) error {
-	unlock := lockBucketShards(campaignDir)
+	unlock, err := lockBucketShards(campaignDir)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	// Preserve existing shard winners/LastAutoSynthKey if resuming the exact same shard topology.
 	if prev, ok := loadBucketShardsLocked(campaignDir); ok && prev.TotalWorkers == m.TotalWorkers && len(prev.Shards) == len(m.Shards) {
@@ -277,7 +284,10 @@ func SaveBucketShards(campaignDir string, m BucketShardManifest) error {
 
 // LoadBucketShards reads bucket_shards.json from campaignDir if present.
 func LoadBucketShards(campaignDir string) (BucketShardManifest, bool) {
-	unlock := lockBucketShards(campaignDir)
+	unlock, err := lockBucketShards(campaignDir)
+	if err != nil {
+		return BucketShardManifest{}, false
+	}
 	defer unlock()
 	return loadBucketShardsLocked(campaignDir)
 }
@@ -348,16 +358,19 @@ func recordShardBestAndCheckSynthReady(
 	cases []int,
 	rootBase map[int]float64,
 	headroomFloor float64,
-) (ownedShard *BucketShard, updated bool, synthReady bool, synthKey string) {
+) (ownedShard *BucketShard, updated bool, synthReady bool, synthKey string, err error) {
 	wid := strings.TrimSpace(workerID)
 	if wid == "" || campaignDir == "" {
-		return nil, false, false, ""
+		return nil, false, false, "", nil
 	}
-	unlock := lockBucketShards(campaignDir)
+	unlock, lerr := lockBucketShards(campaignDir)
+	if lerr != nil {
+		return nil, false, false, "", fmt.Errorf("lock bucket shards: %w", lerr)
+	}
 	defer unlock()
 	m, ok := loadBucketShardsLocked(campaignDir)
 	if !ok || m.TotalWorkers <= 1 {
-		return nil, false, false, ""
+		return nil, false, false, "", nil
 	}
 	idx := -1
 	for i := range m.Shards {
@@ -367,7 +380,7 @@ func recordShardBestAndCheckSynthReady(
 		}
 	}
 	if idx < 0 {
-		return nil, false, false, ""
+		return nil, false, false, "", nil
 	}
 
 	dirty := false
@@ -401,14 +414,16 @@ func recordShardBestAndCheckSynthReady(
 		}
 	}
 	if dirty {
-		_ = saveBucketShardsLocked(campaignDir, m)
+		if serr := saveBucketShardsLocked(campaignDir, m); serr != nil {
+			return nil, false, false, "", fmt.Errorf("save bucket shards winner: %w", serr)
+		}
 	}
 	cp := m.Shards[idx]
 	ownedShard = &cp
 
 	// Check complementary shard readiness across >=2 distinct workers/SHAs.
 	if len(cases) < 2 {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
 	type winnerRef struct {
 		workerID string
@@ -424,7 +439,7 @@ func recordShardBestAndCheckSynthReady(
 		}
 	}
 	if len(winners) < 2 || len(uniqueSHAs) < 2 {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
 	baseMap := rootBase
 	if len(baseMap) < len(cases) {
@@ -441,7 +456,7 @@ func recordShardBestAndCheckSynthReady(
 		}
 	}
 	if len(baseMap) < len(cases) {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
 	bestSingle := 1.0
 	for _, w := range winners {
@@ -461,13 +476,13 @@ func recordShardBestAndCheckSynthReady(
 	}
 	oracleGeo, ok := shardGeomean(cases, baseMap, oracleLats)
 	if !ok {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
 	if headroomFloor <= 0 {
 		headroomFloor = 1.5
 	}
 	if oracleGeo <= bestSingle*(1.0+headroomFloor/100.0) {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
 	parts := make([]string, 0, len(winners))
 	for _, w := range winners {
@@ -480,9 +495,9 @@ func recordShardBestAndCheckSynthReady(
 	sort.Strings(parts)
 	synthKey = strings.Join(parts, "+")
 	if synthKey == m.LastAutoSynthKey {
-		return ownedShard, updated, false, ""
+		return ownedShard, updated, false, "", nil
 	}
-	return ownedShard, updated, true, synthKey
+	return ownedShard, updated, true, synthKey, nil
 }
 
 func extractScoreBaselineUs(resultJSON string, cases []int) map[int]float64 {
@@ -507,31 +522,41 @@ func extractScoreBaselineUs(resultJSON string, cases []int) map[int]float64 {
 	return copyCaseLatencies(m, cases)
 }
 
-func claimAutoSynth(campaignDir, synthKey string) (release func(), claimed bool) {
+func claimAutoSynth(campaignDir, synthKey string) (release func(), claimed bool, err error) {
 	if !autoSynthMu.TryLock() {
-		return nil, false
+		return nil, false, nil
 	}
 	lockPath := filepath.Join(campaignDir, autoSynthLockname)
 	unlockFile, err := proc.TryLockFile(lockPath)
 	if err != nil {
 		autoSynthMu.Unlock()
-		return nil, false
+		return nil, false, nil
 	}
-	unlock := lockBucketShards(campaignDir)
+	unlock, lerr := lockBucketShards(campaignDir)
+	if lerr != nil {
+		unlockFile()
+		autoSynthMu.Unlock()
+		return nil, false, fmt.Errorf("lock bucket shards for auto-synth claim: %w", lerr)
+	}
 	m, ok := loadBucketShardsLocked(campaignDir)
 	if !ok || m.LastAutoSynthKey == synthKey {
 		unlock()
 		unlockFile()
 		autoSynthMu.Unlock()
-		return nil, false
+		return nil, false, nil
 	}
 	m.LastAutoSynthKey = synthKey
-	_ = saveBucketShardsLocked(campaignDir, m)
+	if serr := saveBucketShardsLocked(campaignDir, m); serr != nil {
+		unlock()
+		unlockFile()
+		autoSynthMu.Unlock()
+		return nil, false, fmt.Errorf("persist auto-synth claim: %w", serr)
+	}
 	unlock()
 	return func() {
 		unlockFile()
 		autoSynthMu.Unlock()
-	}, true
+	}, true, nil
 }
 
 func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *openCampaign, sub store.Submission, out *SubmissionReply) {
@@ -544,7 +569,11 @@ func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *o
 		rootBase = extractRootBaseFromSubmissions(subs, cases)
 	}
 	pol := s.activeHintPolicy()
-	owned, shardUpdated, ready, synthKey := recordShardBestAndCheckSynthReady(o.Dir, s.WorkerID, sub, cases, rootBase, pol.SynthHeadroomPct)
+	owned, shardUpdated, ready, synthKey, rerr := recordShardBestAndCheckSynthReady(o.Dir, s.WorkerID, sub, cases, rootBase, pol.SynthHeadroomPct)
+	if rerr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "sweep:bucket_shards_failed", rerr)
+		return
+	}
 	if owned != nil {
 		if out.NextState == nil {
 			out.NextState = &SubmissionNextState{ParentID: nonEmpty(sub.ParentID, "root")}
@@ -562,7 +591,11 @@ func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *o
 	if !ready || !isSynthesizableExt(filepath.Ext(o.baseline)) || ctx.Err() != nil {
 		return
 	}
-	release, claimed := claimAutoSynth(o.Dir, synthKey)
+	release, claimed, cerr := claimAutoSynth(o.Dir, synthKey)
+	if cerr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "sweep:claim_auto_synth_failed", cerr)
+		return
+	}
 	if !claimed {
 		return
 	}

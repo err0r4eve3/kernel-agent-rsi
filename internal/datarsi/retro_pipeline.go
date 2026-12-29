@@ -433,6 +433,25 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 				confirmedByDB[filepath.Clean(c.DBPath)] = append(confirmedByDB[filepath.Clean(c.DBPath)], c.CampaignID)
 			}
 		}
+		cleanupWrittenCards := func() {
+			for _, cardPath := range pkt.DistilledCards {
+				_ = os.Remove(cardPath)
+			}
+			pkt.DistilledCards = nil
+		}
+		var validateCard func(string, []byte) error
+		if cfg.Verifier != nil {
+			validateCard = func(cardPath string, raw []byte) error {
+				lrep, lerr := cfg.Verifier.LintKB(string(raw), verify.KbLintConfig{})
+				if lerr != nil {
+					return lerr
+				}
+				if !lrep.Passed {
+					return fmt.Errorf("distilled KB card %s failed lint kb: %+v", cardPath, lrep.Diagnostics)
+				}
+				return nil
+			}
+		}
 		for _, p := range paths {
 			cids := confirmedByDB[filepath.Clean(p)]
 			if len(cids) == 0 {
@@ -440,18 +459,21 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 			}
 			db, oerr := store.OpenReadOnly(p)
 			if oerr != nil {
+				cleanupWrittenCards()
 				return pkt, "", oerr
 			}
 			for _, cid := range cids {
 				rep, derr := DistillCampaign(ctx, db, DistillConfig{
-					CampaignID: cid,
-					Hardware:   HardwareContext{Arch: strings.TrimSpace(cfg.ArchTag)},
-					Limits:     rsi.HardwareLimits{RequireBoundary: true},
-					OutDir:     cfg.EmitKBCardsDir,
-					ReadOnly:   true,
+					CampaignID:       cid,
+					Hardware:         HardwareContext{Arch: strings.TrimSpace(cfg.ArchTag)},
+					Limits:           rsi.HardwareLimits{RequireBoundary: true},
+					OutDir:           cfg.EmitKBCardsDir,
+					ReadOnly:         true,
+					ValidateCardJSON: validateCard,
 				}, nil)
 				if derr != nil {
 					_ = db.Close()
+					cleanupWrittenCards()
 					return pkt, "", fmt.Errorf("distill confirmed campaign %s in %s: %w", cid, p, derr)
 				}
 				pkt.DistilledCards = append(pkt.DistilledCards, rep.WrittenFiles...)
@@ -462,13 +484,16 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 			for _, cardPath := range pkt.DistilledCards {
 				raw, rerr := os.ReadFile(cardPath)
 				if rerr != nil {
+					cleanupWrittenCards()
 					return pkt, "", rerr
 				}
 				lrep, lerr := cfg.Verifier.LintKB(string(raw), verify.KbLintConfig{})
 				if lerr != nil {
+					cleanupWrittenCards()
 					return pkt, "", lerr
 				}
 				if !lrep.Passed {
+					cleanupWrittenCards()
 					return pkt, "", fmt.Errorf("distilled KB card %s failed lint kb: %+v", cardPath, lrep.Diagnostics)
 				}
 			}
@@ -510,10 +535,10 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		if err != nil {
 			return pkt, md, err
 		}
-		if err := os.WriteFile(filepath.Join(cfg.OutDir, "retro-packet.json"), append(jb, '\n'), 0o644); err != nil {
+		if err := proc.WriteFileAtomic(filepath.Join(cfg.OutDir, "retro-packet.json"), append(jb, '\n'), 0o644); err != nil {
 			return pkt, md, err
 		}
-		if err := os.WriteFile(filepath.Join(cfg.OutDir, "retro-report.md"), []byte(md), 0o644); err != nil {
+		if err := proc.WriteFileAtomic(filepath.Join(cfg.OutDir, "retro-report.md"), []byte(md), 0o644); err != nil {
 			return pkt, md, err
 		}
 	}

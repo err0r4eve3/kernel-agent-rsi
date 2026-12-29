@@ -23,13 +23,13 @@ type DreamApplyConfig struct {
 
 // DreamApplyResult captures every receipt and RSI history event from one DreamGateApply run.
 type DreamApplyResult struct {
-	Skipped    bool
-	SkipReason string
-	Dream      DreamResult
-	Gate       *GateReceipt
-	Applied    bool
-	Watermark  DreamWatermark
-	Events     []store.RSIEvent
+	Skipped    bool             `json:"Skipped"`
+	SkipReason string           `json:"SkipReason"`
+	Dream      DreamResult      `json:"Dream"`
+	Gate       *GateReceipt     `json:"Gate"`
+	Applied    bool             `json:"Applied"`
+	Watermark  DreamWatermark   `json:"Watermark"`
+	Events     []store.RSIEvent `json:"Events"`
 }
 
 // BuildRatchetItemsFromUsage merges note usage stats (real Trials/Passes) with optional
@@ -95,8 +95,17 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 	if st == nil {
 		return res, fmt.Errorf("RunDreamGateApply: memory store is nil")
 	}
+	var unlock func()
+	releaseLock := func() {
+		if unlock != nil {
+			u := unlock
+			unlock = nil
+			u()
+		}
+	}
+	defer releaseLock()
 	if cfg.AcquireLock {
-		unlock, acquired, err := TryAcquireDreamLock(st.Root)
+		u, acquired, err := TryAcquireDreamLock(st.Root)
 		if err != nil {
 			return res, err
 		}
@@ -105,7 +114,13 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 			res.SkipReason = "dream lock held by another process"
 			return res, nil
 		}
-		defer unlock()
+		unlock = u
+	} else {
+		u, err := acquireDreamLock(st.Root)
+		if err != nil {
+			return res, err
+		}
+		unlock = u
 	}
 	wm, err := CurrentDreamWatermark(st)
 	if err != nil {
@@ -124,7 +139,7 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 			return res, nil
 		}
 	}
-	dr, err := Dream(st, cfg.RunID, DeterministicSynthesizer)
+	dr, err := dreamLocked(st, cfg.RunID, nil)
 	if err != nil {
 		return res, err
 	}
@@ -137,7 +152,8 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 	if len(cases) == 0 {
 		cases = BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
 	}
-	if len(cases) == 0 {
+	pureRemoval := len(dr.RemovedNotes) > 0 && len(dr.RemovedNotes) == len(dr.StagedNotes)
+	if len(cases) == 0 && !pureRemoval {
 		res.Skipped = true
 		res.SkipReason = "no usable replay cases; notes remain staged"
 		return res, nil
@@ -167,6 +183,7 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 	if !rec.Passed {
 		return res, nil
 	}
+	releaseLock()
 	if err := Apply(st, dr.RunID); err != nil {
 		return res, err
 	}

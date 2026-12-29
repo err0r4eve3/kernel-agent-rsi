@@ -16,6 +16,8 @@ void kernel_run(const float *a, const float *b, float *out, size_t n);
 #define ORACLE_POINTS 4096
 #define DEFAULT_REPLAY_SEED_OFFSET 15485863u
 
+static volatile uint64_t karsi_flush_sink = 0;
+
 static uint32_t next_u32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -160,7 +162,7 @@ int main(int argc, char **argv) {
     /* bench mode with a real buffer flush before each cold sample, followed by an untimed
      * post-benchmark replay on fresh inputs inside the same timing process. */
     if (flush_bytes < 4096) flush_bytes = 4096;
-    if (flush_bytes > (32u << 20)) flush_bytes = (32u << 20);
+    if (flush_bytes > ((size_t)512 << 20)) flush_bytes = ((size_t)512 << 20);
     unsigned char *flush = (unsigned char *)malloc(flush_bytes);
     double *dts = (double *)malloc((size_t)(samples > 0 ? samples : 1) * sizeof(double));
     if (!flush || !dts) return 2;
@@ -170,7 +172,19 @@ int main(int argc, char **argv) {
     int flushes = 0;
     for (int s = 0; s < samples; s++) {
         for (size_t i = 0; i < n; i++) out[i] = NAN;
-        if (cold) { memset(flush, s & 0xff, flush_bytes); flushes++; }
+        if (cold) {
+            memset(flush, s & 0xff, flush_bytes);
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : : "r"(flush) : "memory");
+#endif
+            uint64_t acc = 0;
+            const volatile unsigned char *vflush = (const volatile unsigned char *)flush;
+            for (size_t i = 0; i < flush_bytes; i += 64) {
+                acc += vflush[i];
+            }
+            karsi_flush_sink = acc;
+            flushes++;
+        }
         double t0 = now_us();
         kernel_run(a, b, out, n);
         double dt = now_us() - t0;

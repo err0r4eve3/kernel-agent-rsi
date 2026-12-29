@@ -322,6 +322,190 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "names no reference_module"):
                 bridge._resolve_reference(loaded)
 
+    def test_n93_unknown_or_empty_cases_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kernel.py").write_text(
+                "def run(x=1):\n    return x\n"
+                "def reference(x=1):\n    return x\n",
+                encoding="utf-8",
+            )
+            manifest = root / "m.json"
+            manifest.write_text(
+                json.dumps(
+                    pinned(root, {
+                        "mode": "python_dir",
+                        "python_dir": {
+                            "module_path": "kernel.py",
+                            "cases": [{"id": 1, "args": {"x": 2}}],
+                        },
+                    })
+                ),
+                encoding="utf-8",
+            )
+            rc_unk, chk_unk = self._run_cli("check-multi", "--manifest", str(manifest), "--cases", "999")
+            self.assertEqual(rc_unk, 1)
+            self.assertFalse(chk_unk["passed"])
+            self.assertEqual(chk_unk["results"][0]["case"], 999)
+
+            rc_part, chk_part = self._run_cli("check-multi", "--manifest", str(manifest), "--cases", "1,999")
+            self.assertEqual(rc_part, 1)
+            self.assertFalse(chk_part["passed"])
+            self.assertTrue(chk_part["results"][0]["passed"])
+            self.assertFalse(chk_part["results"][1]["passed"])
+            self.assertEqual(chk_part["results"][1]["case"], 999)
+
+            rc_bm_unk, _ = self._run_cli("bench-multi", "--manifest", str(manifest), "--cases", "999")
+            self.assertEqual(rc_bm_unk, 1)
+
+            empty_manifest = root / "empty.json"
+            empty_manifest.write_text(
+                json.dumps(
+                    pinned(root, {
+                        "mode": "python_dir",
+                        "python_dir": {"module_path": "kernel.py", "cases": []},
+                    })
+                ),
+                encoding="utf-8",
+            )
+            rc_emp, chk_emp = self._run_cli("check-multi", "--manifest", str(empty_manifest))
+            self.assertEqual(rc_emp, 1)
+            self.assertFalse(chk_emp["passed"])
+
+    def test_n94_strict_scalar_and_tensor_comparisons(self) -> None:
+        from unittest import mock
+
+        self.assertFalse(bridge._compare_values(101, 100)[0])
+        self.assertFalse(bridge._compare_values(True, 1)[0])
+        self.assertFalse(bridge._compare_values(1.0, float("inf"))[0])
+        self.assertFalse(bridge._compare_values(float("inf"), 1.0)[0])
+        self.assertFalse(bridge._compare_values(float("-inf"), float("inf"))[0])
+        self.assertFalse(bridge._compare_values(float("nan"), 1.0)[0])
+        self.assertTrue(bridge._compare_values(float("-inf"), float("-inf"))[0])
+
+        # Also test tensor path with fake torch (shape/dtype mismatch, int exactness, Inf/NaN).
+        class _FakeTensor:
+            def __init__(self, vals, shape, dtype):
+                self.vals = vals
+                self.shape = shape
+                self.dtype = dtype
+
+            def numel(self):
+                return len(self.vals)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def float(self):
+                return _FakeTensor([float(x) for x in self.vals], self.shape, "float32")
+
+            def to(self, dt):
+                return _FakeTensor(self.vals, self.shape, dt)
+
+            def abs(self):
+                return _FakeTensor([abs(x) for x in self.vals], self.shape, self.dtype)
+
+            def max(self):
+                return self
+
+            def item(self):
+                return max(self.vals) if self.vals else 0
+
+            def any(self):
+                return _FakeTensor([any(self.vals)], (1,), "bool")
+
+            def __sub__(self, other):
+                return _FakeTensor([a - b for a, b in zip(self.vals, other.vals)], self.shape, self.dtype)
+
+            def __mul__(self, scalar):
+                return _FakeTensor([x * scalar for x in self.vals], self.shape, self.dtype)
+
+            def __rmul__(self, scalar):
+                return self.__mul__(scalar)
+
+            def __add__(self, other):
+                vals = other.vals if isinstance(other, _FakeTensor) else [other] * len(self.vals)
+                return _FakeTensor([a + b for a, b in zip(self.vals, vals)], self.shape, self.dtype)
+
+            def __radd__(self, scalar):
+                return self.__add__(scalar)
+
+            def __gt__(self, other):
+                return _FakeTensor([a > b for a, b in zip(self.vals, other.vals)], self.shape, "bool")
+
+            def __or__(self, other):
+                return _FakeTensor([a or b for a, b in zip(self.vals, other.vals)], self.shape, "bool")
+
+            def __and__(self, other):
+                return _FakeTensor([a and b for a, b in zip(self.vals, other.vals)], self.shape, "bool")
+
+            def __eq__(self, other):
+                ov = other.vals if isinstance(other, _FakeTensor) else [other] * len(self.vals)
+                return _FakeTensor([a == b for a, b in zip(self.vals, ov)], self.shape, "bool")
+
+            def __ne__(self, other):
+                ov = other.vals if isinstance(other, _FakeTensor) else [other] * len(self.vals)
+                return _FakeTensor([a != b for a, b in zip(self.vals, ov)], self.shape, "bool")
+
+            def __setitem__(self, mask, val):
+                for i, m in enumerate(mask.vals):
+                    if m:
+                        self.vals[i] = val
+
+        import math as _m
+
+        fake_torch = mock.MagicMock()
+        fake_torch.bool = "bool"
+        fake_torch.int32 = "int32"
+        fake_torch.int64 = "int64"
+        fake_torch.float32 = "float32"
+        fake_torch.is_tensor.side_effect = lambda o: isinstance(o, _FakeTensor)
+        fake_torch.equal.side_effect = lambda a, b: a.vals == b.vals
+        fake_torch.isnan.side_effect = lambda t: _FakeTensor([_m.isnan(x) for x in t.vals], t.shape, "bool")
+        fake_torch.isinf.side_effect = lambda t: _FakeTensor([_m.isinf(x) for x in t.vals], t.shape, "bool")
+        fake_torch.sign.side_effect = lambda t: _FakeTensor([1.0 if x > 0 else (-1.0 if x < 0 else 0.0) for x in t.vals], t.shape, t.dtype)
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            # Shape mismatch (1,) vs (2,) must fail, not broadcast.
+            self.assertFalse(bridge._compare_values(_FakeTensor([1.0], (1,), "float32"), _FakeTensor([1.0, 1.0], (2,), "float32"))[0])
+            # Dtype mismatch int32 vs float32 must fail.
+            self.assertFalse(bridge._compare_values(_FakeTensor([1], (1,), "int32"), _FakeTensor([1.0], (1,), "float32"))[0])
+            # Integer 100 vs 101 must fail.
+            self.assertFalse(bridge._compare_values(_FakeTensor([101], (1,), "int32"), _FakeTensor([100], (1,), "int32"))[0])
+            # Inf vs finite must fail.
+            self.assertFalse(bridge._compare_values(_FakeTensor([0.0], (1,), "float32"), _FakeTensor([float("inf")], (1,), "float32"))[0])
+            # Same-sign Inf passes.
+            self.assertTrue(bridge._compare_values(_FakeTensor([float("-inf")], (1,), "float32"), _FakeTensor([float("-inf")], (1,), "float32"))[0])
+
+    def test_n96_cpu_fallback_omits_gpu_event_us_and_reports_actual_flush_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kernel.py").write_text("def run(x=1):\n    return x\ndef reference(x=1):\n    return x\n", encoding="utf-8")
+            manifest = root / "m.json"
+            manifest.write_text(
+                json.dumps(
+                    pinned(root, {
+                        "mode": "python_dir",
+                        "python_dir": {
+                            "module_path": "kernel.py",
+                            "cases": [{"id": 1, "args": {"x": 2}}],
+                        },
+                    })
+                ),
+                encoding="utf-8",
+            )
+            rc, bch = self._run_cli(
+                "bench-multi", "--manifest", str(manifest), "--cases", "1", "--samples", "2", "--flush-bytes", str(64 * 1024 * 1024)
+            )
+            self.assertEqual(rc, 0)
+            row = bch["cases"]["1"]
+            self.assertEqual(row["timing_source"], "cpu_perf_counter")
+            self.assertNotIn("gpu_event_us", row)
+            self.assertEqual(row["flush_bytes"], 16 * 1024 * 1024)
+
     def test_dual_track_skeletons_pass_warp64_lint(self) -> None:
         verify_bin = REPO_ROOT / "target" / "release" / "karsi-verify"
         policy = HERE / "policy-warp64.json"

@@ -17,6 +17,7 @@ import copy
 import glob
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -138,9 +139,27 @@ def _load_py_module(path: Path, name: str):
 
 
 def _compare_values(got: Any, want: Any, atol: float = 1e-2, rtol: float = 1e-2) -> tuple[bool, float]:
+    if isinstance(got, bool) or isinstance(want, bool):
+        same = type(got) is type(want) and got == want
+        return same, (0.0 if same else float("inf"))
+    if isinstance(want, int) and isinstance(got, int):
+        same = got == want
+        return same, (0.0 if same else float(abs(got - want)))
     if isinstance(got, (int, float)) and isinstance(want, (int, float)):
-        diff = abs(float(got) - float(want))
-        tol = atol + rtol * abs(float(want))
+        if isinstance(want, int) or isinstance(got, int):
+            if not (isinstance(got, float) and isinstance(want, float)):
+                # Reject int vs float type mismatch just as discrete vs float tensors are rejected.
+                return False, float("inf")
+        gf = float(got)
+        wf = float(want)
+        if math.isnan(gf) or math.isnan(wf):
+            return False, float("nan")
+        if math.isinf(gf) or math.isinf(wf):
+            if math.isinf(gf) and math.isinf(wf) and ((gf > 0) == (wf > 0)):
+                return True, 0.0
+            return False, float("inf")
+        diff = abs(gf - wf)
+        tol = atol + rtol * abs(wf)
         return diff <= tol, diff
     if isinstance(got, (list, tuple)) and isinstance(want, (list, tuple)):
         if len(got) != len(want):
@@ -148,7 +167,10 @@ def _compare_values(got: Any, want: Any, atol: float = 1e-2, rtol: float = 1e-2)
         max_diff = 0.0
         for g, w in zip(got, want):
             ok, d = _compare_values(g, w, atol=atol, rtol=rtol)
-            max_diff = max(max_diff, d)
+            if math.isnan(d):
+                max_diff = d
+            elif not math.isnan(max_diff):
+                max_diff = max(max_diff, d)
             if not ok:
                 return False, max_diff
         return True, max_diff
@@ -156,9 +178,50 @@ def _compare_values(got: Any, want: Any, atol: float = 1e-2, rtol: float = 1e-2)
         import torch  # type: ignore
 
         if torch.is_tensor(got) and torch.is_tensor(want):
-            diff = float((got.float() - want.float()).abs().max().item())
-            ok = bool(torch.allclose(got.float(), want.float(), atol=atol, rtol=rtol))
-            return ok, diff
+            if got.shape != want.shape:
+                return False, float("inf")
+            if got.dtype != want.dtype:
+                return False, float("inf")
+            if got.numel() == 0:
+                return True, 0.0
+            discrete_dtypes = tuple(
+                dt
+                for dt in (
+                    getattr(torch, "bool", None),
+                    getattr(torch, "int8", None),
+                    getattr(torch, "uint8", None),
+                    getattr(torch, "int16", None),
+                    getattr(torch, "int32", None),
+                    getattr(torch, "int64", None),
+                )
+                if dt is not None
+            )
+            if want.dtype in discrete_dtypes:
+                g_cpu = got.detach().cpu()
+                w_cpu = want.detach().cpu()
+                if bool(torch.equal(g_cpu, w_cpu)):
+                    return True, 0.0
+                if want.dtype == getattr(torch, "bool", None):
+                    return False, 1.0
+                diff = float((g_cpu.to(torch.int64) - w_cpu.to(torch.int64)).abs().max().item())
+                return False, diff
+            gf = got.detach().float().cpu()
+            wf = want.detach().float().cpu()
+            if bool((torch.isnan(gf) | torch.isnan(wf)).any().item()):
+                return False, float("nan")
+            both_inf = torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) == torch.sign(wf))
+            inf_bad = (torch.isinf(gf) != torch.isinf(wf)) | (
+                torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) != torch.sign(wf))
+            )
+            if bool(inf_bad.any().item()):
+                return False, float("inf")
+            diff_t = (gf - wf).abs()
+            diff_t[both_inf] = 0.0
+            mx = float(diff_t.max().item())
+            tol_t = float(atol) + float(rtol) * wf.abs()
+            bad = diff_t > tol_t
+            bad[both_inf] = False
+            return (not bool(bad.any().item())), mx
     except Exception:
         pass
     same = type(got) is type(want) and bool(got == want)  # a foreign type could define its own equality
@@ -295,16 +358,25 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     cases = load_cases(manifest)
-    selected = set(_parse_case_ids(args.cases, cases))
+    by_id = {int(c["id"]): c for c in cases}
+    raw_requested = _parse_case_ids(args.cases, cases)
+    seen_req: set[int] = set()
+    requested = [cid for cid in raw_requested if not (cid in seen_req or seen_req.add(cid))]
     ref_fn = _resolve_reference(manifest)
     cand_fn = _resolve_candidate(manifest, args.source, args.artifact)
     results = []
-    all_ok = True
+    all_ok = bool(requested)
     hot_path_allocs = None
-    for c in cases:
-        cid = int(c["id"])
-        if cid not in selected:
+    if not requested:
+        sys.stderr.write("check-multi failed: no cases selected or manifest case list is empty\n")
+    for cid in requested:
+        if cid not in by_id:
+            err_msg = f"unknown case id {cid}"
+            all_ok = False
+            results.append({"case": cid, "label": "", "passed": False, "max_err": float("inf"), "error": err_msg})
+            sys.stderr.write(f"check-multi failed: case{cid}: {err_msg}\n")
             continue
+        c = by_id[cid]
         kwargs = dict(c.get("args") or {})
         want = ref_fn(**copy.deepcopy(kwargs))  # the candidate may write to its inputs
         error = ""
@@ -330,6 +402,8 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
             sys.stderr.write(f"check-multi failed: case{cid}: {row.get('error') or f'max_err={max_err:.6g}'}\n")
         results.append(row)
     payload: dict[str, Any] = {"passed": all_ok, "mode": manifest["mode"], "results": results}
+    if not requested:
+        payload["error"] = "no cases selected or manifest case list is empty"
     if hot_path_allocs is not None:
         payload["hot_path_allocs"] = hot_path_allocs
     print(json.dumps(payload, sort_keys=True))
@@ -338,7 +412,17 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     cases = load_cases(manifest)
-    selected = set(_parse_case_ids(args.cases, cases))
+    by_id = {int(c["id"]): c for c in cases}
+    raw_requested = _parse_case_ids(args.cases, cases)
+    seen_req: set[int] = set()
+    requested = [cid for cid in raw_requested if not (cid in seen_req or seen_req.add(cid))]
+    if not requested:
+        sys.stderr.write("bench-multi failed: no cases selected or manifest case list is empty\n")
+        return 1
+    missing = [cid for cid in requested if cid not in by_id]
+    if missing:
+        sys.stderr.write(f"bench-multi failed: unknown case id(s): {missing}\n")
+        return 1
     cand_fn = _resolve_candidate(manifest, args.source, args.artifact)
     samples = max(1, int(args.samples))
     cold = (args.timing_mode or "cold") != "warm"
@@ -358,18 +442,19 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 
     flush_buf = None
     flush_sink = None
+    cpu_flush = None
     if has_gpu:
         flush_buf, flush_sink = alloc_clean_l2_flush(max(eff_flush_bytes, 4096), device="cuda", torch_mod=torch_mod)
+        actual_flush_bytes = eff_flush_bytes
     elif cold and eff_flush_bytes > 0:
         cpu_flush = memoryview(bytes([1]) * min(eff_flush_bytes, 16 * 1024 * 1024))
+        actual_flush_bytes = len(cpu_flush)
     else:
-        cpu_flush = None
+        actual_flush_bytes = 0
 
     rows: dict[str, dict[str, Any]] = {}
-    for c in cases:
-        cid = int(c["id"])
-        if cid not in selected:
-            continue
+    for cid in requested:
+        c = by_id[cid]
         kwargs = dict(c.get("args") or {})
         flushes = 0
         if has_gpu and torch_mod is not None:
@@ -420,15 +505,18 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
                 times_us.append((time.perf_counter() - t0) * 1e6)
             med_us = exact_median_us(times_us)
             wall_us = med_us
-        rows[str(cid)] = {
+        row_entry: dict[str, Any] = {
             "label": c.get("label", ""),
             "median_us": round(med_us, 3),
-            "gpu_event_us": round(med_us, 3),
             "wall_us": round(wall_us, 3),
             "samples_us": [round(x, 3) for x in times_us],
-            "flush_bytes": eff_flush_bytes,
+            "flush_bytes": actual_flush_bytes,
             "pre_call_flushes": flushes,
+            "timing_source": "gpu_event" if has_gpu else "cpu_perf_counter",
         }
+        if has_gpu:
+            row_entry["gpu_event_us"] = round(med_us, 3)
+        rows[str(cid)] = row_entry
     print(json.dumps({"mode": manifest["mode"], "cases": rows}, sort_keys=True))
     return 0
 

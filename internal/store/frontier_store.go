@@ -55,15 +55,15 @@ type SlowFastQuery struct {
 // ExperienceEdge records one (bottleneck -> strategy -> outcome) edge
 // distilled from KOPE Experience Graph Memory.
 type ExperienceEdge struct {
-	ID             int64
-	CampaignID     string
-	BottleneckTag  string
-	Strategy       string
-	Outcome        string // gain | neutral | loss | fail
-	FailClass      string
-	SOLDelta       float64
-	EvidenceNodeID string
-	CreatedAt      string
+	ID             int64   `json:"ID"`
+	CampaignID     string  `json:"CampaignID"`
+	BottleneckTag  string  `json:"BottleneckTag"`
+	Strategy       string  `json:"Strategy"`
+	Outcome        string  `json:"Outcome"` // gain | neutral | loss | fail
+	FailClass      string  `json:"FailClass"`
+	SOLDelta       float64 `json:"SOLDelta"`
+	EvidenceNodeID string  `json:"EvidenceNodeID"`
+	CreatedAt      string  `json:"CreatedAt"`
 }
 
 // PlaybookBullet is one itemized ACE (ICLR 2026) delta-updated context bullet.
@@ -182,7 +182,10 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 	             q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
 	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy
 
-	heldOut := d.heldOutCampaigns(ctx, qReq.HoldoutTask)
+	heldOut, err := d.heldOutCampaigns(ctx, qReq.HoldoutTask)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := d.sql.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

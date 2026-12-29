@@ -18,7 +18,6 @@ type PoolStatus struct {
 // Pool manages N independent GPU slots, each strictly enforcing single-writer POSIX flock.
 // This allows parallel T1 screening across multiple GPUs without risking cross-writer interference on any GPU.
 type Pool struct {
-	Root   string
 	Queues map[string]*Queue
 	order  []string
 }
@@ -30,7 +29,6 @@ func OpenPool(root string, slots []string) (*Pool, error) {
 	}
 	seen := make(map[string]bool)
 	p := &Pool{
-		Root:   root,
 		Queues: make(map[string]*Queue, len(slots)),
 	}
 	for _, s := range slots {

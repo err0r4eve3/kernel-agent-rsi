@@ -634,6 +634,11 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 	if m.Schema != BenchSuiteSchemaV1 {
 		return m, fmt.Errorf("unexpected benchmark manifest schema %q", m.Schema)
 	}
+	for _, req := range []string{CalibCasesRelPath, CampaignTasksRel, EvolSamplesRel} {
+		if strings.TrimSpace(m.TrackChecksums[req]) == "" {
+			return m, fmt.Errorf("manifest missing track checksum for %s", req)
+		}
+	}
 	for rel, want := range m.TrackChecksums {
 		raw, rerr := os.ReadFile(filepath.Join(suiteDir, filepath.FromSlash(rel)))
 		if rerr != nil {
@@ -653,6 +658,14 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 	}
 	revPairs := 0
 	for _, c := range calibs {
+		if c.Schema != BenchSuiteSchemaV1 || strings.TrimSpace(c.CaseID) == "" || strings.TrimSpace(c.OperatorID) == "" || strings.TrimSpace(c.ExpectedVerdict) == "" || strings.TrimSpace(c.Description) == "" {
+			return m, fmt.Errorf("invalid calib-bench row schema for case %q", c.CaseID)
+		}
+		switch c.Category {
+		case "oracle_anti_cheat", "timing_rank_reversal", "compile_lint_guard":
+		default:
+			return m, fmt.Errorf("invalid calib-bench category %q for case %s", c.Category, c.CaseID)
+		}
 		if verify.IsRestrictedArch(c.ArchTag) {
 			return m, fmt.Errorf("restricted arch %q in calib-bench case %s", c.ArchTag, c.CaseID)
 		}
@@ -673,6 +686,12 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 	}
 	core8Cnt := 0
 	for _, t := range tasks {
+		if t.Schema != BenchSuiteSchemaV1 || strings.TrimSpace(t.TaskID) == "" || strings.TrimSpace(t.OperatorID) == "" || strings.TrimSpace(t.BottleneckClass) == "" || len(t.SupportedArchs) == 0 || t.RecommendedWallSeconds <= 0 || t.RecommendedGPUSeconds <= 0 {
+			return m, fmt.Errorf("invalid campaign-bench task schema for task %q", t.TaskID)
+		}
+		if t.Tier != "core8" && t.Tier != "full" {
+			return m, fmt.Errorf("invalid campaign-bench tier %q for task %s", t.Tier, t.TaskID)
+		}
 		if t.Tier == "core8" {
 			core8Cnt++
 		}
@@ -698,6 +717,14 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 	}
 	splitCounts := make(map[string]int)
 	for _, e := range evol {
+		if e.Schema != BenchSuiteSchemaV1 || strings.TrimSpace(e.SampleID) == "" || strings.TrimSpace(e.RunID) == "" || strings.TrimSpace(e.OperatorID) == "" || strings.TrimSpace(e.StepVerdict) == "" {
+			return m, fmt.Errorf("invalid evol sample schema for sample %q", e.SampleID)
+		}
+		switch e.Split {
+		case "rlvr_confirmed", "failure_recovery", "kb_holdout_eval":
+		default:
+			return m, fmt.Errorf("invalid evol split %q for sample %s", e.Split, e.SampleID)
+		}
 		splitCounts[e.Split]++
 		if e.OriginRegime != datarsi.OriginAutonomousAgent {
 			return m, fmt.Errorf("contaminated evol sample %s has origin_regime=%q", e.SampleID, e.OriginRegime)
@@ -718,6 +745,11 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 	for sp, want := range m.EvolBySplit {
 		if splitCounts[sp] != want {
 			return m, fmt.Errorf("evol split %s count=%d, manifest=%d", sp, splitCounts[sp], want)
+		}
+	}
+	for sp, got := range splitCounts {
+		if want, ok := m.EvolBySplit[sp]; !ok || want != got {
+			return m, fmt.Errorf("evol split %s missing or mismatched in manifest (got=%d, manifest=%d)", sp, got, want)
 		}
 	}
 	return m, nil

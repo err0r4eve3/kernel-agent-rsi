@@ -278,7 +278,35 @@ func Start(attemptDir string) (StatusResult, error) {
 	if err := validateRemoteDir(spec.RemoteDir); err != nil {
 		return StatusResult{}, err
 	}
-	if err := exec.Command("ssh", "--", spec.SSHHost, "mkdir -p "+proc.ShellQuote(spec.RemoteDir)+" && rm -f "+proc.ShellQuote(spec.RemoteDir+"/exit_code")+" "+proc.ShellQuote(spec.RemoteDir+"/exit_code.tmp")+" "+proc.ShellQuote(spec.RemoteDir+"/job.pid")).Run(); err != nil {
+	startedMarker := filepath.Join(abs, "remote.started")
+	if _, err := os.Stat(startedMarker); err == nil {
+		if st, serr := Status(abs); serr == nil && st.State == "RUNNING" {
+			return StatusResult{}, errors.New("attempt already running")
+		}
+		return StatusResult{}, errors.New("attempt already completed")
+	}
+	stalePaths := []string{
+		proc.ShellQuote(spec.RemoteDir + "/exit_code"),
+		proc.ShellQuote(spec.RemoteDir + "/exit_code.tmp"),
+		proc.ShellQuote(spec.RemoteDir + "/job.pid"),
+		proc.ShellQuote(spec.RemoteDir + "/job.pid.tmp"),
+		proc.ShellQuote(spec.RemoteDir + "/job.log"),
+	}
+	for _, rel := range spec.ExpectedOutputs {
+		stalePaths = append(stalePaths, proc.ShellQuote(strings.TrimRight(spec.RemoteDir, "/")+"/"+rel))
+	}
+	prepCmd := fmt.Sprintf(
+		"mkdir -p %s && if [ -f %s ] && kill -0 \"$(cat %s)\" 2>/dev/null; then exit 21; fi && rm -f %s",
+		proc.ShellQuote(spec.RemoteDir),
+		proc.ShellQuote(spec.RemoteDir+"/job.pid"),
+		proc.ShellQuote(spec.RemoteDir+"/job.pid"),
+		strings.Join(stalePaths, " "),
+	)
+	if err := exec.Command("ssh", "--", spec.SSHHost, prepCmd).Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 21 {
+			return StatusResult{}, errors.New("attempt already running")
+		}
 		return StatusResult{}, err
 	}
 	if err := copyDirToRemote(spec.SSHHost, filepath.Join(abs, "inputs"), spec.RemoteDir); err != nil {
@@ -299,6 +327,9 @@ func Start(attemptDir string) (StatusResult, error) {
 		proc.ShellQuote(inner),
 	)
 	if err := exec.Command("ssh", "--", spec.SSHHost, remote).Run(); err != nil {
+		return StatusResult{}, err
+	}
+	if err := proc.WriteFileAtomic(startedMarker, []byte(spec.JobID+"\n"), 0o644); err != nil {
 		return StatusResult{}, err
 	}
 	return StatusResult{State: "RUNNING"}, nil
@@ -351,6 +382,16 @@ func Kill(attemptDir string) error {
 	if spec.Transport != "local" {
 		return errors.New("Kill is currently supported only for local transport")
 	}
+	if _, err := os.Stat(filepath.Join(abs, "exit_code")); err == nil {
+		return nil
+	}
+	st, err := Status(abs)
+	if err != nil {
+		return err
+	}
+	if st.State != "RUNNING" {
+		return nil
+	}
 	b, err := os.ReadFile(filepath.Join(abs, "job.pid"))
 	if err != nil {
 		return err
@@ -359,11 +400,17 @@ func Kill(attemptDir string) error {
 	if err != nil || pid <= 0 {
 		return fmt.Errorf("invalid pid file: %q", string(b))
 	}
-	if err := proc.KillGroup(pid); err != nil {
-		// Fallback to single PID if process group does not exist.
-		if err2 := syscall.Kill(pid, syscall.SIGKILL); err2 != nil && !errors.Is(err2, syscall.ESRCH) {
-			return err
-		}
+	if _, err := os.Stat(filepath.Join(abs, "exit_code")); err == nil {
+		return nil
+	}
+	if err := syscall.Kill(-pid, 0); err == nil {
+		return proc.KillGroup(pid)
+	} else if !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	// Fallback to single PID if process group does not exist.
+	if err2 := syscall.Kill(pid, syscall.SIGKILL); err2 != nil && !errors.Is(err2, syscall.ESRCH) {
+		return err2
 	}
 	return nil
 }

@@ -188,6 +188,22 @@ func LintKernelWithRules(v *verify.Client, src string, pol *verify.PreflightPoli
 	return rep, nil
 }
 
+func matchRuleLines(re *regexp.Regexp, src string) (lineNo int, excerpt string, ok bool) {
+	if re == nil || src == "" {
+		return 0, "", false
+	}
+	for i, line := range strings.Split(src, "\n") {
+		if re.MatchString(line) {
+			ex := strings.TrimSpace(line)
+			if len(ex) > 160 {
+				ex = ex[:160]
+			}
+			return i + 1, ex, true
+		}
+	}
+	return 0, "", false
+}
+
 // CheckVerifierRules evaluates promoted declarative rules against candidate source code for a target.
 // A rule for other hardware is skipped, and one that may be for other hardware only warns.
 // It emits standard verify.LintDiagnostic entries so T0 and L1 patch checks share one format.
@@ -195,7 +211,6 @@ func CheckVerifierRules(src string, target RuleTarget, rules []VerifierRule) []v
 	if len(rules) == 0 || src == "" {
 		return nil
 	}
-	lines := strings.Split(src, "\n")
 	var diags []verify.LintDiagnostic
 	for _, r := range rules {
 		pat := strings.TrimSpace(r.Pattern)
@@ -214,21 +229,14 @@ func CheckVerifierRules(src string, target RuleTarget, rules []VerifierRule) []v
 		if reach == ruleUnsure {
 			sev = "warning"
 		}
-		for i, line := range lines {
-			if re.MatchString(line) {
-				ex := strings.TrimSpace(line)
-				if len(ex) > 160 {
-					ex = ex[:160]
-				}
-				diags = append(diags, verify.LintDiagnostic{
-					RuleID:   r.ID,
-					Severity: sev,
-					Line:     i + 1,
-					Message:  r.Description,
-					Excerpt:  ex,
-				})
-				break
-			}
+		if lineNo, ex, ok := matchRuleLines(re, src); ok {
+			diags = append(diags, verify.LintDiagnostic{
+				RuleID:   r.ID,
+				Severity: sev,
+				Line:     lineNo,
+				Message:  r.Description,
+				Excerpt:  ex,
+			})
 		}
 	}
 	return diags
@@ -263,7 +271,6 @@ var explicitRuleRegexTag = regexp.MustCompile(`\[rule_regex:\s*([^\]]+)\]`)
 
 type sourceAntiPatternSpec struct {
 	id          string
-	failClass   string
 	pattern     string
 	description string
 	nonCUDAOnly bool
@@ -272,33 +279,28 @@ type sourceAntiPatternSpec struct {
 var minedSourcePatterns = []sourceAntiPatternSpec{
 	{
 		id:          "ER-PRIVATE-HIP-LAUNCHER",
-		failClass:   "private_hip_launcher",
 		pattern:     `\b(?:HIPLauncher\.run|ck\.run)\s*\(`,
 		description: "Reject custom HIPLauncher.run/ck.run driver glue; launch Triton kernels via standard kernel[grid](...)",
 	},
 	{
 		id:          "ER-DYNAMIC-CPP-EXT",
-		failClass:   "dynamic_cpp_ext",
 		pattern:     `\b(?:torch\.utils\.cpp_extension|load_inline)\b`,
 		description: "Reject runtime C++ extension compilation inside candidate kernel module",
 	},
 	{
 		id:          ruleNonCUDAPTXAsm,
-		failClass:   "non_cuda_ptx_asm",
 		pattern:     `(?i)inline_asm_elementwise.*\b(?:mov\.b32|fma\.rn|ex2\.approx|ld\.global|st\.global)\b|\b(?:ex2\.approx\.f32|fma\.rn\.f32)\b`,
 		description: "Reject NVIDIA PTX inline assembly mnemonics on non-CUDA targets",
 		nonCUDAOnly: true,
 	},
 	{
-		id:          "ER-NON-CUDA-LIBDEVICE",
-		failClass:   "non_cuda_libdevice",
+		id:          ruleNonCUDALibdevice,
 		pattern:     `\btl\.extra\.cuda\.libdevice\b`,
 		description: "Reject CUDA-only tl.extra.cuda.libdevice calls on non-CUDA targets; use standard Triton math ops",
 		nonCUDAOnly: true,
 	},
 	{
 		id:          "ER-TRITON-HOST-IMPORT",
-		failClass:   "triton_host_import",
 		pattern:     `^\s*(?:import|from)\s+(?:subprocess|ctypes|urllib|socket)\b`,
 		description: "Reject banned host/network module imports inside candidate kernel source",
 	},
@@ -312,12 +314,17 @@ func isNonCUDATargetArch(arch string) bool {
 // MineRuleCandidates deterministically turns repeated unescalated failure clusters and
 // recurring source-level anti-patterns into declarative VerifierRule candidates with episode provenance.
 func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, minRepeats int) ([]VerifierRule, []string, error) {
+	rules, clusterIDs, _, err := mineRuleCandidatesDetailed(ctx, db, campaignID, minRepeats)
+	return rules, clusterIDs, err
+}
+
+func mineRuleCandidatesDetailed(ctx context.Context, db *store.DB, campaignID string, minRepeats int) ([]VerifierRule, []string, map[string][]string, error) {
 	if minRepeats <= 0 {
 		minRepeats = 2
 	}
 	clusters, err := datarsi.ListFailureClusters(ctx, db, campaignID, minRepeats, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	trajs, _ := datarsi.ListTrajectories(ctx, db, campaignID)
 	trajByEp := make(map[string]datarsi.Trajectory, len(trajs))
@@ -328,9 +335,13 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 	seenRuleID := make(map[string]bool)
 	var rules []VerifierRule
 	var clusterIDs []string
+	ruleClusters := make(map[string][]string)
 	addRule := func(r VerifierRule, cid string) {
 		r = r.withKnownScope()
 		if seenRuleID[r.ID] {
+			if cid != "" && !slices.Contains(ruleClusters[r.ID], cid) {
+				ruleClusters[r.ID] = append(ruleClusters[r.ID], cid)
+			}
 			return
 		}
 		if _, err := regexp.Compile(r.Pattern); err != nil {
@@ -341,8 +352,13 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 		}
 		seenRuleID[r.ID] = true
 		rules = append(rules, r)
-		if cid != "" && !slices.Contains(clusterIDs, cid) {
-			clusterIDs = append(clusterIDs, cid)
+		if cid != "" {
+			if !slices.Contains(clusterIDs, cid) {
+				clusterIDs = append(clusterIDs, cid)
+			}
+			if !slices.Contains(ruleClusters[r.ID], cid) {
+				ruleClusters[r.ID] = append(ruleClusters[r.ID], cid)
+			}
 		}
 	}
 
@@ -406,12 +422,17 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 				}
 			}
 			if hits >= minRepeats {
+				var backends []string
+				if sp.nonCUDAOnly {
+					backends = []string{"maca", "rocm"}
+				}
 				addRule(VerifierRule{
 					ID:               sp.id,
 					Description:      sp.description,
 					Pattern:          sp.pattern,
 					Severity:         "error",
 					SourceEpisodeIDs: hitEps,
+					Backends:         backends,
 				}, cl.ClusterID)
 			}
 		}
@@ -457,17 +478,22 @@ func MineRuleCandidates(ctx context.Context, db *store.DB, campaignID string, mi
 			}
 		}
 		if len(hitEps) >= minRepeats {
+			var backends []string
+			if sp.nonCUDAOnly {
+				backends = []string{"maca", "rocm"}
+			}
 			addRule(VerifierRule{
 				ID:               sp.id,
 				Description:      sp.description,
 				Pattern:          sp.pattern,
 				Severity:         "error",
 				SourceEpisodeIDs: hitEps,
+				Backends:         backends,
 			}, "")
 		}
 	}
 
-	return rules, clusterIDs, nil
+	return rules, clusterIDs, ruleClusters, nil
 }
 
 func sanitizeRuleSlug(s string) string {
@@ -622,6 +648,50 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 		}
 	}
 
+	prunedSet := make(map[string]bool, len(gate.PrunedRuleIDs))
+	for _, id := range gate.PrunedRuleIDs {
+		prunedSet[id] = true
+	}
+	var promoted []VerifierRule
+	for _, r := range proposed {
+		if prunedSet[r.ID] {
+			continue
+		}
+		promoted = append(promoted, r)
+	}
+
+	rec.PromotedCount = len(promoted)
+	rec.ActiveRules = gate.MergedRules
+	escalateIDs := clusterIDs
+	if len(gate.PrunedRuleIDs) > 0 && len(clusterIDs) > 0 {
+		_, _, ruleClusters, merr := mineRuleCandidatesDetailed(ctx, db, cfg.CampaignID, cfg.MinRepeats)
+		if merr != nil {
+			return rec, merr
+		}
+		escalateSet := make(map[string]bool)
+		escalateIDs = nil
+		for _, r := range promoted {
+			for _, cid := range ruleClusters[r.ID] {
+				if !escalateSet[cid] {
+					escalateSet[cid] = true
+					escalateIDs = append(escalateIDs, cid)
+				}
+			}
+		}
+	}
+	for _, cid := range escalateIDs {
+		if err := datarsi.MarkClusterEscalated(ctx, db, cid); err != nil {
+			return rec, err
+		}
+		rec.EscalatedIDs = append(rec.EscalatedIDs, cid)
+	}
+
+	if strings.TrimSpace(cfg.EnforcerPath) != "" {
+		if err := syncEnforcersWithEvidence(ctx, db, cfg.CampaignID, cfg.EnforcerPath, cfg.MinRepeats, promoted, &rec); err != nil {
+			return rec, err
+		}
+	}
+
 	if cfg.StateDir != "" {
 		if err := backupVerifierRules(cfg.StateDir, cfg.RunID); err != nil {
 			return rec, err
@@ -632,25 +702,18 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 		}
 		rec.RulesPath = p
 		rdir := filepath.Join(cfg.StateDir, "rule_receipts")
-		_ = os.MkdirAll(rdir, 0o755)
-		rb, _ := json.MarshalIndent(rec, "", "  ")
-		_ = os.WriteFile(filepath.Join(rdir, cfg.RunID+".json"), append(rb, '\n'), 0o644)
-	}
-
-	rec.PromotedCount = len(proposed)
-	rec.ActiveRules = gate.MergedRules
-	for _, cid := range clusterIDs {
-		if err := datarsi.MarkClusterEscalated(ctx, db, cid); err != nil {
+		if err := os.MkdirAll(rdir, 0o755); err != nil {
 			return rec, err
 		}
-		rec.EscalatedIDs = append(rec.EscalatedIDs, cid)
-	}
-
-	if strings.TrimSpace(cfg.EnforcerPath) != "" {
-		if err := syncEnforcersWithEvidence(ctx, db, cfg.CampaignID, cfg.EnforcerPath, cfg.MinRepeats, proposed, &rec); err != nil {
+		rb, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return rec, err
+		}
+		if err := proc.WriteFileAtomic(filepath.Join(rdir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
 			return rec, err
 		}
 	}
+
 	return rec, nil
 }
 

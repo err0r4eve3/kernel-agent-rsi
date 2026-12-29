@@ -12,7 +12,7 @@ var redactRules = []struct {
 	{regexp.MustCompile(`(?i)\bbearer[ \t]+\S+`), "bearer <redacted>"},
 	{regexp.MustCompile(`(?i)\b(authorization)["']?[ \t]*[:=][^\n]*`), "$1=<redacted>"},
 	{regexp.MustCompile(`(?i)([\w-]*(?:api[_-]?key|token|secret|password|passwd))["']?[ \t]*[:=][ \t]*(?:"[^"\n]*"|'[^'\n]*'|\S+)`), "$1=<redacted>"},
-	{regexp.MustCompile(`(?i)(--?[\w-]*(?:api[_-]?key|token|secret|password|passwd))[ \t]+\S+`), "$1 <redacted>"},
+	{regexp.MustCompile(`(?i)(--?[\w-]*(?:api[_-]?key|token|secret|password|passwd))[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\S+)`), "$1 <redacted>"},
 	{regexp.MustCompile(`\b(sk|ghp|gho|xox[abp]|AKIA)[-_A-Za-z0-9]{10,}`), "<secret>"},
 	{regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s)>\]"']+`), "<url>"},
 	{regexp.MustCompile(`[\w.+-]+@[\w-]+(\.[\w-]+)+|[\w.+-]{2,}@[\w-]{2,}`), "<email>"},

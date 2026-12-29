@@ -182,7 +182,6 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 		parentSourcePath = p.SourcePath
 	}
 	r.mu.Unlock()
-	c.parentSpeedupPct = parentSpeedupPct
 	c.parentDeltaPct = screenParentDeltaPct(c.rep, c.snap.parentID, parentSpeedupPct, c.gainPct)
 	c.improvedParent = c.rep.Passed && (c.snap.parentID == "" || c.snap.parentID == "root" || parentSpeedupPct <= 0 || c.parentDeltaPct > 0)
 	// Guard against cross-turn GPU clock/thermal drift when comparing against a cached parent score:
@@ -232,6 +231,7 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	}
 	if c.verdict == "REGRESSION" || c.verdict == "REGRESSION_VS_PARENT" || c.verdict == "INCORRECT" || c.verdict == "COMPILE_ERROR" {
 		r.lastGuardrailLine = fmt.Sprintf("avoid %s (%s)", c.fam, c.verdict)
+		r.sum.LastGuardrail = r.lastGuardrailLine
 	}
 	r.mu.Unlock()
 }
@@ -247,6 +247,7 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 			r.mu.Lock()
 			r.sum.Telemetry.TrivialNoopRejects++
 			r.lastGuardrailLine = tr.Reason + ": " + tr.Detail
+			r.sum.LastGuardrail = r.lastGuardrailLine
 			r.mu.Unlock()
 		}
 	}

@@ -81,9 +81,10 @@ func (r VerifierRule) reach(t RuleTarget) ruleReach {
 }
 
 const (
-	ruleWarp64Mask    = "ER-WARP64_MASK"
-	ruleNonCUDAPTXAsm = "ER-NONCUDA-PTX-ASM"
-	ruleClusterPrefix = "ER-CLUSTER-"
+	ruleWarp64Mask       = "ER-WARP64_MASK"
+	ruleNonCUDAPTXAsm    = "ER-NONCUDA-PTX-ASM"
+	ruleNonCUDALibdevice = "ER-NON-CUDA-LIBDEVICE"
+	ruleClusterPrefix    = "ER-CLUSTER-"
 )
 
 // withKnownScope fills the scope of mined rules that were saved before rules had one. A cluster rule says
@@ -95,7 +96,7 @@ func (r VerifierRule) withKnownScope() VerifierRule {
 	switch id := strings.ToUpper(strings.TrimSpace(r.ID)); {
 	case id == ruleWarp64Mask:
 		r.WaveWidths = []int{64}
-	case id == ruleNonCUDAPTXAsm:
+	case id == ruleNonCUDAPTXAsm || id == ruleNonCUDALibdevice:
 		r.Backends = []string{"maca", "rocm"}
 	case strings.HasPrefix(id, ruleClusterPrefix):
 		r.Severity = "warning"
@@ -161,7 +162,8 @@ func (s scopedRegexp) hits(tc RuleReplayCase) bool {
 	if reach == ruleElsewhere || reach == ruleUnsure && s.live && !tc.ExpectHit {
 		return false
 	}
-	return s.re.MatchString(tc.Source)
+	_, _, ok := matchRuleLines(s.re, tc.Source)
+	return ok
 }
 
 func (tc RuleReplayCase) target() RuleTarget {

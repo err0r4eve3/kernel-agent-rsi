@@ -529,3 +529,31 @@ func TestRecallForArchFiltersForeignHardwareProfiles(t *testing.T) {
 		t.Fatalf("expected opt-gfx1100-dsa episode hit, got %+v", hits)
 	}
 }
+
+func TestRecallBlocksOrphanIndexEntriesAndPropagatesErrors(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed orphan/stale search index rows with no backing episode or note body.
+	if err := st.index.Upsert("episode", "ep-ghost", "Ghost Episode", "uniqueghosttoken tiling", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.index.Upsert("note", "note-ghost.md", "Ghost Note", "uniqueghosttoken tiling", nil); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.RecallWithOptions("uniqueghosttoken", RecallOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("RecallWithOptions: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected orphan index entries blocked when missing from L2/notes, got %+v", hits)
+	}
+}

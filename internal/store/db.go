@@ -78,6 +78,15 @@ func Open(path string) (*DB, error) {
 			}
 		}
 	}
+	var userVer int
+	if err := sqlDB.QueryRow("PRAGMA user_version;").Scan(&userVer); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("query user_version: %w", err)
+	}
+	if userVer > SchemaVersion {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("store schema user_version %d is newer than supported SchemaVersion %d; refusing to downgrade", userVer, SchemaVersion)
+	}
 	if _, err := sqlDB.Exec(schemaSQL); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
@@ -554,14 +563,14 @@ func (d *DB) ListSearchNodes(ctx context.Context, campaignID string) ([]SearchNo
 
 // FireflyRecord persists one entry of OSS Vizier's FireflyPool.
 type FireflyRecord struct {
-	StudyID      string
-	FlyID        int
-	Perturbation float64
-	Generation   int
-	Objective    float64
-	Feasible     bool
-	DNAJSON      string
-	UpdatedAt    string
+	StudyID      string  `json:"StudyID"`
+	FlyID        int     `json:"FlyID"`
+	Perturbation float64 `json:"Perturbation"`
+	Generation   int     `json:"Generation"`
+	Objective    float64 `json:"Objective"`
+	Feasible     bool    `json:"Feasible"`
+	DNAJSON      string  `json:"DNAJSON"`
+	UpdatedAt    string  `json:"UpdatedAt"`
 }
 
 // SaveFireflyPool atomically replaces the entire persisted pool for studyID.
@@ -735,17 +744,17 @@ func (d *DB) VerifySealedManifests(ctx context.Context, campaignID, rootDir stri
 
 // ExperienceEntry mirrors Harness2's evidence-backed experience library record.
 type ExperienceEntry struct {
-	ID               string
-	TaskID           string
-	HarnessVersionID string
-	Title            string
-	Summary          string
-	Why              string
-	EditsJSON        string
-	TrajectoryIDs    string
-	Tags             string
-	CreatedAt        string
-	Score            float64 // populated on SearchExperience (lower bm25 is better match)
+	ID               string  `json:"ID"`
+	TaskID           string  `json:"TaskID"`
+	HarnessVersionID string  `json:"HarnessVersionID"`
+	Title            string  `json:"Title"`
+	Summary          string  `json:"Summary"`
+	Why              string  `json:"Why"`
+	EditsJSON        string  `json:"EditsJSON"`
+	TrajectoryIDs    string  `json:"TrajectoryIDs"`
+	Tags             string  `json:"Tags"`
+	CreatedAt        string  `json:"CreatedAt"`
+	Score            float64 `json:"Score"` // populated on SearchExperience (lower bm25 is better match)
 }
 
 // PutExperience atomically upserts an experience entry and its FTS5 index row.

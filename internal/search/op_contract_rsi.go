@@ -62,6 +62,79 @@ func (c OptimizeConfig) runtimeRootDir() string {
 	return store.DefaultRoot()
 }
 
+const rejectedContractsFilename = "rejected_contracts.json"
+
+func contractRejectionKey(c *harness.OperatorContract) string {
+	if c == nil {
+		return ""
+	}
+	if sha := strings.TrimSpace(c.SHA256); sha != "" {
+		return sha
+	}
+	cp := *c
+	cp.UpdatedAt = ""
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	return "raw:" + hashContent(string(b))
+}
+
+func (c OptimizeConfig) campaignDirPath() string {
+	if strings.TrimSpace(c.StateFile) != "" {
+		return filepath.Dir(filepath.Clean(c.StateFile))
+	}
+	if strings.TrimSpace(c.CampaignID) != "" {
+		root := c.runtimeRootDir()
+		if !store.IsDisabledPath(root) {
+			return filepath.Join(root, c.CampaignID)
+		}
+	}
+	return ""
+}
+
+func loadRejectedContracts(campDir string) map[string]bool {
+	if strings.TrimSpace(campDir) == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(campDir, rejectedContractsFilename))
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	var keys []string
+	if json.Unmarshal(b, &keys) != nil || len(keys) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k != "" {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func recordRejectedContract(campDir string, c *harness.OperatorContract) error {
+	key := contractRejectionKey(c)
+	if strings.TrimSpace(campDir) == "" || key == "" {
+		return nil
+	}
+	cur := loadRejectedContracts(campDir)
+	if cur[key] {
+		return nil
+	}
+	keys := make([]string, 0, len(cur)+1)
+	for k := range cur {
+		keys = append(keys, k)
+	}
+	keys = append(keys, key)
+	b, err := json.MarshalIndent(keys, "", "  ")
+	if err != nil {
+		return err
+	}
+	return proc.WriteFileAtomic(filepath.Join(campDir, rejectedContractsFilename), append(b, '\n'), 0o644)
+}
+
 func (c OptimizeConfig) resolveOperatorContract() *harness.OperatorContract {
 	task := strings.TrimSpace(c.taskName)
 	if task == "" && strings.TrimSpace(c.originControlPath) != "" {
@@ -71,12 +144,29 @@ func (c OptimizeConfig) resolveOperatorContract() *harness.OperatorContract {
 		task = memory.CanonicalTaskName(c.ControlPath)
 	}
 	root := c.runtimeRootDir()
+	rejected := loadRejectedContracts(c.campaignDirPath())
+	accept := func(oc *harness.OperatorContract) *harness.OperatorContract {
+		if oc == nil {
+			return nil
+		}
+		if rejected[contractRejectionKey(oc)] {
+			return nil
+		}
+		return oc
+	}
 	if strings.TrimSpace(c.originControlPath) != "" {
 		if oc := harness.DiscoverOperatorContractOrNil(root, c.originControlPath, task); oc != nil {
-			return oc
+			if ok := accept(oc); ok != nil {
+				return ok
+			}
+			// Do not fall back to c.ControlPath and re-enable the same rejected contract via shipped search roots.
+			if rt, rerr := harness.LoadOperatorContract(store.ContractPath(root, task)); rerr == nil && rt != nil {
+				return accept(rt)
+			}
+			return nil
 		}
 	}
-	return harness.DiscoverOperatorContractOrNil(root, c.ControlPath, task)
+	return accept(harness.DiscoverOperatorContractOrNil(root, c.ControlPath, task))
 }
 
 // ExtractAndGateOperatorContract extracts formal preconditions and deterministic micro-counterexamples
@@ -309,13 +399,19 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 		existing = existing.WithInterpreter(python)
 		if verr := harness.VerifyContractZeroFP(ctx, existing, ctrlPath, champs, filepath.Join(o.Dir, "eval")); verr != nil {
 			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "contract:runtime_not_verified", verr)
-			return existing, runtimePath, nil
+			if errors.Is(verr, harness.ErrContractUnverified) {
+				return existing, runtimePath, nil
+			}
+			if rerr := recordRejectedContract(o.Dir, existing); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "contract:record_rejected_failed", rerr)
+			}
+		} else {
+			saved, werr := harness.SaveOperatorContract(runtimePath, *existing)
+			if werr != nil {
+				return existing, runtimePath, werr
+			}
+			return &saved, runtimePath, nil
 		}
-		saved, werr := harness.SaveOperatorContract(runtimePath, *existing)
-		if werr != nil {
-			return existing, runtimePath, werr
-		}
-		return &saved, runtimePath, nil
 	}
 
 	// 2. Check colocated or shipped adapter contracts and copy into <root>/contracts/<task>.json after 0-FP verification.
@@ -336,6 +432,9 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 			if errors.Is(verr, harness.ErrContractUnverified) {
 				// Its static checks still help. Without a copy under root, the next campaign tries again.
 				return shipped, shippedPath, nil
+			}
+			if rerr := recordRejectedContract(o.Dir, shipped); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "contract:record_rejected_failed", rerr)
 			}
 		}
 	}

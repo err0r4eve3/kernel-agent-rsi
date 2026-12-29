@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,6 @@ const (
 
 type warmStartCandidate struct {
 	campaignID string
-	sourceSHA  string
 	ext        string
 	gainPct    float64
 	content    string
@@ -174,6 +174,20 @@ func warmCases(opt OptimizeConfig, dir string) (map[int]warmCase, bool) {
 	return out, true
 }
 
+func equalWarmCases(a, b map[int]warmCase) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, ca := range a {
+		cb, ok := b[id]
+		if !ok || ca.Weight != cb.Weight || !slices.Equal(ca.Features, cb.Features) ||
+			!reflect.DeepEqual(ca.Workload, cb.Workload) || !reflect.DeepEqual(ca.Input, cb.Input) {
+			return false
+		}
+	}
+	return true
+}
+
 func findBestPriorConfirmedChampion(
 	ctx context.Context,
 	db *store.DB,
@@ -221,7 +235,7 @@ func findBestPriorConfirmedChampion(
 			continue
 		}
 		priorCases, ok := warmCases(priorSpec.Optimize, filepath.Join(root, campID))
-		if !ok || !reflect.DeepEqual(curCases, priorCases) {
+		if !ok || !equalWarmCases(curCases, priorCases) {
 			continue
 		}
 		priorObj := objectiveName(cmp.Or(strings.TrimSpace(priorSpec.Optimize.ObjectiveMode), "geomean"))
@@ -270,7 +284,6 @@ func findBestPriorConfirmedChampion(
 		if best == nil || latestConfirm.GainPct > best.gainPct {
 			best = &warmStartCandidate{
 				campaignID: camp.ID,
-				sourceSHA:  latestConfirm.SourceSHA,
 				ext:        ext,
 				gainPct:    latestConfirm.GainPct,
 				content:    champSrc.Content,

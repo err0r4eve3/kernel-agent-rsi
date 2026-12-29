@@ -1,6 +1,7 @@
 package rsi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -77,6 +78,14 @@ func TryAcquireDreamLock(root string) (unlock func(), acquired bool, err error) 
 	return u, true, nil
 }
 
+func acquireDreamLock(root string) (func(), error) {
+	lockPath := store.DreamConsolidateLockPath(root)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return nil, err
+	}
+	return proc.LockFile(context.Background(), lockPath)
+}
+
 // CurrentDreamWatermark computes the eligible-episode count and latest eligible episode ID.
 func CurrentDreamWatermark(store *memory.Store) (DreamWatermark, error) {
 	eps, err := store.ListEpisodes()
@@ -99,12 +108,46 @@ func CurrentDreamWatermark(store *memory.Store) (DreamWatermark, error) {
 	return wm, nil
 }
 
+func hasPendingNoteRevocations(st *memory.Store) (bool, error) {
+	eps, err := st.ListEpisodes()
+	if err != nil {
+		return false, err
+	}
+	_, liveNotes, err := st.ListNotes()
+	if err != nil {
+		return false, err
+	}
+	if len(liveNotes) == 0 {
+		return false, nil
+	}
+	dead := deadEpisodeIDs(eps)
+	if len(dead) == 0 {
+		return false, nil
+	}
+	for name, raw := range liveNotes {
+		if pn, ok := parseParentLiveNote(name, raw); ok {
+			if _, changed, _ := revokeNote(pn, dead); changed {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // ShouldAutoDream reports whether Dream should run based on new eligible episodes
-// (including fresh-seed confirmations or new ad-hoc notes) or a missing index.md.
+// (including fresh-seed confirmations or new ad-hoc notes), pending revocations on live notes,
+// or a missing index.md.
 func ShouldAutoDream(store *memory.Store) (bool, DreamWatermark, error) {
 	cur, err := CurrentDreamWatermark(store)
 	if err != nil {
 		return false, DreamWatermark{}, err
+	}
+	pendingRevoke, err := hasPendingNoteRevocations(store)
+	if err != nil {
+		return false, cur, err
+	}
+	if pendingRevoke {
+		return true, cur, nil
 	}
 	if cur.EligibleEpisodes == 0 {
 		return false, cur, nil

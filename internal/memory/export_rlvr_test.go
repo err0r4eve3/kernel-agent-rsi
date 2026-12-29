@@ -276,3 +276,70 @@ func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 		t.Fatalf("expected default 0.95 step discount on depth-1 beat_margin, got %+v", byDefault["ep-margin"])
 	}
 }
+
+func TestExportRLVRSplitLeakageSafeUsesPreFilterLineage(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := Open(t.TempDir(), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Build 10 multi-hop lineages root -> mid -> leaf where mid is INCONCLUSIVE (dropped by BestStepOnly),
+	// while root and leaf are GAIN (both kept). Every surviving root+leaf pair must stay in the same split.
+	for i := 0; i < 10; i++ {
+		rootID := fmt.Sprintf("ep-root-%02d", i)
+		midID := fmt.Sprintf("ep-mid-%02d", i)
+		leafID := fmt.Sprintf("ep-leaf-%02d", i)
+		if _, err := st.AppendEpisode(EpisodeInput{
+			ID: rootID, Parent: fmt.Sprintf("task-%02d", i), Cases: []string{"1"}, Family: "tiling", Verdict: "GAIN", Summary: "root gain",
+			PairedJSON: []byte(`{"rows":[],"verdicts":[{"case":1,"verdict":"GAIN","mean_reduction_pct":15.0}]}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AppendEpisode(EpisodeInput{
+			ID: midID, Parent: rootID, Cases: []string{"1"}, Family: "tiling", Verdict: "INCONCLUSIVE", Summary: "mid dropped",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AppendEpisode(EpisodeInput{
+			ID: leafID, Parent: midID, Cases: []string{"1"}, Family: "tiling", Verdict: "GAIN", Summary: "leaf gain",
+			PairedJSON: []byte(`{"rows":[],"verdicts":[{"case":1,"verdict":"GAIN","mean_reduction_pct":30.0}]}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out := filepath.Join(t.TempDir(), "rlvr_lineage.jsonl")
+	if _, err := st.ExportRLVR(RLVRExportOptions{
+		OutPath:          out,
+		BestStepOnly:     true,
+		SplitLeakageSafe: true,
+		ValRatio:         0.5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	splits := map[string]string{}
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r RLVRRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatal(err)
+		}
+		splits[r.EpisodeID] = r.Split
+	}
+	for i := 0; i < 10; i++ {
+		rs := splits[fmt.Sprintf("ep-root-%02d", i)]
+		ls := splits[fmt.Sprintf("ep-leaf-%02d", i)]
+		if rs == "" || rs != ls {
+			t.Fatalf("lineage %02d split across sets after dropping intermediate node: root=%q leaf=%q", i, rs, ls)
+		}
+	}
+}

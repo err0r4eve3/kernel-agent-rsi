@@ -80,8 +80,12 @@ func evaluateGuardrail(rows []map[string]any, verdicts []verify.VerdictResult, w
 		case "INCORRECT", "CHECK_MEASUREMENT", "REGRESSION":
 			return reject("case %v is %s", v.Case, v.Verdict)
 		case "NOISY":
-			if strings.Contains(strings.Join(v.Reasons, " "), "prior valid run") {
+			joined := strings.Join(v.Reasons, " ")
+			if strings.Contains(joined, "prior valid run") {
 				return reject("case %v contradicts an earlier valid run", v.Case)
+			}
+			if isResidentEnvJitterReason(joined) {
+				return reject("case %v tainted by environment jitter or clock drift", v.Case)
 			}
 		case "GAIN", "CONTROL_ONLY":
 			continue
@@ -287,6 +291,9 @@ func (s *screenRun) judgeGuardrail(base verify.VerdictOptions) (Aggregate, error
 		vres, err := cfg.Verifier.Verdict(s.rows, opts)
 		if err != nil {
 			return GuardrailReport{}, err
+		}
+		if s.residentT2 {
+			downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
 		}
 		applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
 		s.vres, rep.StageReached, rep.T2Rows, rep.Verdicts = vres, "T2", s.rows, vres.Verdicts

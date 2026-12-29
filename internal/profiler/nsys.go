@@ -115,6 +115,11 @@ func ParseNSysCSV(raw []byte) (RawProfile, error) {
 		if hasTime {
 			k.DeviceTimeUs = floatPtr(chosenUs)
 		}
+		if ti, ok := idx["total time (ns)"]; ok && ti < len(rec) {
+			if v, ok := parseCleanFloat(rec[ti]); ok && v > 0 {
+				k.RawMetrics["total_time_us"] = v / 1000.0
+			}
+		}
 		if ti, ok := idx["time (%)"]; ok && ti < len(rec) {
 			if v, ok := parseCleanFloat(rec[ti]); ok {
 				k.RawMetrics["time_pct"] = v

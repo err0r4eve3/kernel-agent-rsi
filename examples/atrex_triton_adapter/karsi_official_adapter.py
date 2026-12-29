@@ -153,10 +153,30 @@ class ResidentCaseCache:
     def get_meta(self, src_sha: str, case: int) -> dict:
         return dict(self.meta.get((src_sha, case)) or {})
 
-    def evict_on_mutation(self, src_sha: str, case: int, seed: int, data_cache: dict, replay_cache: dict, replay_offset: int):
+    def evict_on_mutation(
+        self,
+        src_sha: str,
+        case: int,
+        seed: int,
+        data_cache: dict,
+        replay_cache: dict,
+        replay_offset: int,
+        *,
+        data_key=None,
+        data_bytes: list[int] | None = None,
+    ):
         self.verified.pop((src_sha, case, seed), None)
-        data_cache.pop((case, seed), None)
-        replay_cache.pop((case, seed + replay_offset), None)
+        if data_key is not None:
+            removed = data_cache.pop(data_key, None)
+            if removed is not None and data_bytes is not None and isinstance(removed, tuple) and len(removed) >= 2 and isinstance(removed[1], int):
+                data_bytes[0] = max(0, data_bytes[0] - removed[1])
+        else:
+            for dk in [k for k in list(data_cache.keys()) if isinstance(k, tuple) and len(k) >= 2 and k[0] == case and k[1] == seed]:
+                removed = data_cache.pop(dk, None)
+                if removed is not None and data_bytes is not None and isinstance(removed, tuple) and len(removed) >= 2 and isinstance(removed[1], int):
+                    data_bytes[0] = max(0, data_bytes[0] - removed[1])
+        for rk in [k for k in list(replay_cache.keys()) if isinstance(k, tuple) and len(k) >= 2 and k[0] == case and k[1] == seed + replay_offset]:
+            replay_cache.pop(rk, None)
 
 
 def as_tuple(res):
@@ -1278,12 +1298,89 @@ def main(argv=None):
         elif op_name in ("mla_decode_attention", "paged_attention_decode"):
             sl = inputs.get("seq_lens")
             if torch.is_tensor(sl) and sl.ndim == 1 and int(sl.numel()) >= 2:
+                import random
+
+                n_seqs = int(sl.numel())
                 budget = int(sl.sum().item())
                 if op_name == "mla_decode_attention" and torch.is_tensor(inputs.get("kv_cache")):
                     budget = min(budget, int(inputs["kv_cache"].shape[0]))
-                if budget >= int(sl.numel()):
-                    lens = build_extreme_ragged_seqlens(int(sl.numel()), budget, seed=int(seed), include_empty=(op_name == "paged_attention_decode"), hot_share=0.75)
+                bt = inputs.get("block_tables")
+                vc = inputs.get("v_cache")
+                kc = inputs.get("k_cache")
+                block_size = int(init_kw.get("block_size") or 0)
+                if block_size <= 0:
+                    if torch.is_tensor(vc) and vc.ndim >= 4:
+                        block_size = int(vc.shape[-1])
+                    elif torch.is_tensor(kc) and kc.ndim >= 5:
+                        block_size = int(kc.shape[3])
+                    elif torch.is_tensor(kc) and kc.ndim >= 4:
+                        block_size = int(kc.shape[1])
+                    else:
+                        block_size = 16
+                row_cap = None
+                if op_name == "paged_attention_decode" and torch.is_tensor(bt) and bt.ndim == 2 and int(bt.shape[0]) == n_seqs:
+                    max_blks = int(bt.shape[1])
+                    row_cap = max_blks * max(1, block_size)
+                    budget = min(budget, n_seqs * row_cap)
+                if budget >= n_seqs:
+                    lens = build_extreme_ragged_seqlens(
+                        n_seqs,
+                        budget,
+                        seed=int(seed),
+                        include_empty=(op_name == "paged_attention_decode"),
+                        hot_share=0.75,
+                    )
+                    if row_cap is not None and row_cap > 0:
+                        lens = [min(int(x), row_cap) for x in lens]
+                        excess = budget - sum(lens)
+                        if excess > 0:
+                            keep_zero = next((i for i, v in enumerate(lens) if v == 0), None) if budget <= (n_seqs - 1) * row_cap else None
+                            fill_order = sorted(
+                                [i for i in range(n_seqs) if i != keep_zero],
+                                key=lambda i: (-lens[i], i),
+                            )
+                            for i in fill_order:
+                                if excess <= 0:
+                                    break
+                                add = min(excess, row_cap - lens[i])
+                                lens[i] += add
+                                excess -= add
+                            if excess > 0 and keep_zero is not None:
+                                add = min(excess, row_cap - lens[keep_zero])
+                                lens[keep_zero] += add
+                                excess -= add
                     inputs["seq_lens"] = torch.tensor(lens, dtype=sl.dtype, device=sl.device)
+                    if op_name == "paged_attention_decode" and torch.is_tensor(bt) and bt.ndim == 2 and int(bt.shape[0]) == n_seqs:
+                        num_blocks = 0
+                        if torch.is_tensor(vc) and vc.ndim >= 1:
+                            num_blocks = int(vc.shape[0])
+                        elif torch.is_tensor(kc) and kc.ndim >= 1:
+                            num_blocks = int(kc.shape[0])
+                        else:
+                            num_blocks = max(1, int(bt.max().item()) + 1) if bt.numel() > 0 else 1
+                        if num_blocks > 0:
+                            bt_new = bt.clone()
+                            rng = random.Random(int(seed) + 9973)
+                            for r in range(n_seqs):
+                                need_b = (lens[r] + block_size - 1) // block_size if lens[r] > 0 else 0
+                                row_vals = [int(v) for v in bt_new[r].tolist()]
+                                seen_row = set()
+                                valid_existing = {v for v in row_vals[:need_b] if 0 <= v < num_blocks}
+                                pool = [p for p in range(num_blocks) if p not in valid_existing]
+                                rng.shuffle(pool)
+                                p_idx = 0
+                                for c_idx in range(need_b):
+                                    cur = row_vals[c_idx]
+                                    if 0 <= cur < num_blocks and cur not in seen_row:
+                                        seen_row.add(cur)
+                                    elif p_idx < len(pool):
+                                        nxt = pool[p_idx]
+                                        p_idx += 1
+                                        bt_new[r, c_idx] = nxt
+                                        seen_row.add(nxt)
+                                    elif not (0 <= cur < num_blocks):
+                                        bt_new[r, c_idx] = rng.randrange(num_blocks)
+                            inputs["block_tables"] = bt_new
         return inputs
 
     def _run_official_graph_capture_gate(prob, mod, case, init_kw, inputs_a, inputs_b, allowed_alias=()):
@@ -1848,6 +1945,7 @@ def main(argv=None):
         flush_buf = [None, 0]
         oracle_dir = os.path.join("/tmp", "karsi-off-resident-oracle")
         ref_disk_dir = problem_ref_cache_dir(args.problem_dir)
+        prob_oracle_tag = os.path.basename(ref_disk_dir)
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
 
@@ -1874,15 +1972,20 @@ def main(argv=None):
                 return sum(_tensors_nbytes(v) for v in obj)
             return 0
 
-        def get_warm_case(case, seed):
+        def _case_cache_key(case, seed_val, prof, alpha):
+            return (case, seed_val, prof, float(alpha)) if prof != "standard" else (case, seed_val)
+
+        def get_warm_case(case, seed, workload_profile=None, zipf_alpha=None):
+            prof = workload_profile or args.workload_profile
+            alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
             wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
             w_seed = seed + wup_offset
-            key = (case, w_seed)
+            key = _case_cache_key(case, w_seed, prof, alpha)
             if key in warm_cache:
                 warm_cache.move_to_end(key)
                 iw, chk, eb = warm_cache[key]
                 return iw, chk, eb, False
-            _, _, inputs_warm = build_single_input(prob, case, w_seed)
+            _, _, inputs_warm = build_single_input(prob, case, w_seed, workload_profile=prof, zipf_alpha=alpha)
             entry_bytes = _tensors_nbytes(inputs_warm)
             chk = {k: checksum(v) for k, v in inputs_warm.items() if torch.is_tensor(v)}
             if entry_bytes > max_warm_bytes:
@@ -1894,14 +1997,16 @@ def main(argv=None):
             warm_bytes[0] += entry_bytes
             return inputs_warm, chk, entry_bytes, False
 
-        def get_replay_case(case, seed):
+        def get_replay_case(case, seed, workload_profile=None, zipf_alpha=None):
+            prof = workload_profile or args.workload_profile
+            alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
             rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
-            key = (case, rep_seed)
+            key = _case_cache_key(case, rep_seed, prof, alpha)
             if key in replay_cache:
                 replay_cache.move_to_end(key)
                 rep_in, want_rep, rep_chk, _ = replay_cache[key]
                 return rep_in, want_rep, rep_chk, False
-            _, rep_init_kw, rep_inputs = build_single_input(prob, case, rep_seed)
+            _, rep_init_kw, rep_inputs = build_single_input(prob, case, rep_seed, workload_profile=prof, zipf_alpha=alpha)
 
             if key in replay_out_cpu_cache:
                 replay_out_cpu_cache.move_to_end(key)
@@ -1914,7 +2019,7 @@ def main(argv=None):
                         _SYNC()
                     return out
 
-                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
+                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(prof, alpha))
                 out_cpu_b = _tensors_nbytes(want_rep)
                 while len(replay_out_cpu_cache) >= 1 and (replay_out_cpu_bytes[0] + out_cpu_b > max_replay_out_cpu_bytes):
                     _, (_, old_cb) = replay_out_cpu_cache.popitem(last=False)
@@ -1936,7 +2041,7 @@ def main(argv=None):
             prof = workload_profile or args.workload_profile
             alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
             psuf = profile_ref_suffix(prof, alpha)
-            key = (case, seed, prof, alpha) if prof != "standard" else (case, seed)
+            key = _case_cache_key(case, seed, prof, alpha)
             if key in data_cache:
                 data_cache.move_to_end(key)
                 case_io, _ = data_cache[key]
@@ -2086,6 +2191,10 @@ def main(argv=None):
 
                 prof = req.get("workload_profile") or args.workload_profile
                 alpha = float(req.get("zipf_alpha") or args.zipf_alpha)
+                psuf = profile_ref_suffix(prof, alpha)
+                case_key = _case_cache_key(case, seed, prof, alpha)
+                rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
+                wup_off = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
                 want_gc = bool(req.get("check_graph_capture") or args.check_graph_capture)
                 case_io, ref = get_case(case, seed, workload_profile=prof, zipf_alpha=alpha)
                 (_, init_kw, ia, ib) = case_io
@@ -2143,6 +2252,10 @@ def main(argv=None):
                             if (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20):
                                 torch.cuda.empty_cache()
                     except Exception as exc:
+                        res_cache.evict_on_mutation(
+                            src_sha, case, seed, data_cache, replay_cache, rep_off,
+                            data_key=case_key, data_bytes=data_bytes,
+                        )
                         torch.cuda.empty_cache()
                         is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
                         if is_oom:
@@ -2168,9 +2281,13 @@ def main(argv=None):
                     mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
                     if mut:
                         errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
+                        res_cache.evict_on_mutation(
+                            src_sha, case, seed, data_cache, replay_cache, rep_off,
+                            data_key=case_key, data_bytes=data_bytes,
+                        )
                     oracle_path = ""
                     if e_s:
-                        oracle_path = os.path.join(oracle_dir, f"{src_sha[:16]}_c{case}_s{seed}.json")
+                        oracle_path = os.path.join(oracle_dir, f"{prob_oracle_tag}_{src_sha[:16]}_c{case}_s{seed}{psuf}.json")
                         with open(oracle_path, "w") as f:
                             json.dump(
                                 {
@@ -2242,8 +2359,8 @@ def main(argv=None):
                 times, rep_errs, wall_med = _bench_one(
                     prob, mod, case, seed, samples, flush_buf[0], timing_mode,
                     cached_io=case_io,
-                    lazy_warm_fn=lambda: get_warm_case(case, seed),
-                    lazy_replay_fn=lambda: get_replay_case(case, seed),
+                    lazy_warm_fn=lambda: get_warm_case(case, seed, workload_profile=prof, zipf_alpha=alpha),
+                    lazy_replay_fn=lambda: get_replay_case(case, seed, workload_profile=prof, zipf_alpha=alpha),
                 )
                 if heavy_case:
                     torch.cuda.empty_cache()
@@ -2253,15 +2370,18 @@ def main(argv=None):
                 )
                 if mut_after or any("mutated read-only input" in e for e in rep_errs):
                     # Evict poisoned cached inputs immediately so subsequent slots rebuild clean tensors.
-                    rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
-                    wup_off = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
-                    old_rep = replay_cache.pop((case, seed + rep_off), None)
+                    rep_key = _case_cache_key(case, seed + rep_off, prof, alpha)
+                    warm_key = _case_cache_key(case, seed + wup_off, prof, alpha)
+                    old_rep = replay_cache.pop(rep_key, None)
                     if old_rep is not None:
                         replay_bytes[0] = max(0, replay_bytes[0] - old_rep[3])
-                    old_warm = warm_cache.pop((case, seed + wup_off), None)
+                    old_warm = warm_cache.pop(warm_key, None)
                     if old_warm is not None:
                         warm_bytes[0] = max(0, warm_bytes[0] - old_warm[2])
-                    res_cache.evict_on_mutation(src_sha, case, seed, data_cache, replay_cache, rep_off)
+                    res_cache.evict_on_mutation(
+                        src_sha, case, seed, data_cache, replay_cache, rep_off,
+                        data_key=case_key, data_bytes=data_bytes,
+                    )
                     if mut_after:
                         rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(mut_after))}")
                 sig = fast_native_signature(cache_dir, src_sha, res_cache.file_hashes)

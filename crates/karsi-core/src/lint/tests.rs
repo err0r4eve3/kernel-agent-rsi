@@ -1061,6 +1061,25 @@ fn test_kp08_kp20_kp21_anti_hack_tightening() {
         rok.passed,
         "expected legitimate Triton kernel with allow_tf32=False to pass: {rok:?}"
     );
+
+    // Closed tl.dot(a, b) must not borrow allow_tf32=False from a subsequent tl.dot call.
+    let tr_masked = "import triton\nimport triton.language as tl\n@triton.jit\ndef k(a, b, e, f):\n    c = tl.dot(a, b)\n    d = tl.dot(e, f, allow_tf32=False)\n    return c + d\n";
+    let rmasked = lint_kernel_source(tr_masked, &strict_pol);
+    assert!(
+        rmasked
+            .diagnostics
+            .iter()
+            .any(|d| d.rule_id == "KP20" && d.line == 5),
+        "expected KP20 on closed first tl.dot at line 5, got {rmasked:?}"
+    );
+
+    // Multiline tl.dot with nested parens must track balanced parens to its own closing ')'.
+    let tr_multiline_ok = "import triton\nimport triton.language as tl\n@triton.jit\ndef k(a, b):\n    c = tl.dot(\n        tl.trans(a),\n        b,\n        allow_tf32=False,\n    )\n    return c\n";
+    let rmulti = lint_kernel_source(tr_multiline_ok, &strict_pol);
+    assert!(
+        !rmulti.diagnostics.iter().any(|d| d.rule_id == "KP20"),
+        "expected multiline tl.dot with allow_tf32=False to pass KP20, got {rmulti:?}"
+    );
 }
 
 #[test]

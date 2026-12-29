@@ -267,10 +267,15 @@ EOF_TOML
   fi
   grep -qF '[mcp_servers.kernel-agent-rsi]' "$VERIFY_DIR/dotfile.toml"
   grep -q '^env_vars = .*"CUDA_VISIBLE_DEVICES"' "$VERIFY_DIR/dotfile.toml"
-  grep -q 'args = .*"--adapter-spec", ".*/c_cpu_adapter/adapter-spec.json"' "$VERIFY_DIR/codex/config.toml"
+  grep -qF "\"--adapter-spec\", \"$VERIFY_HOME/.local/share/kernel-agent-rsi/examples/c_cpu_adapter/adapter-spec.json\"" "$VERIFY_DIR/codex/config.toml"
   grep -qF '"kept-mcp"' "$VERIFY_DIR/dotfile-agy.json"
   grep -qF '"kernel-agent-rsi"' "$VERIFY_DIR/dotfile-agy.json"
-  grep -q '"--adapter-spec"' "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"
+  grep -qF "\"$VERIFY_HOME/.local/share/kernel-agent-rsi/examples/c_cpu_adapter/adapter-spec.json\"" "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"
+  if grep -qF "$VERIFY_DIR/unpack" "$VERIFY_DIR/codex/config.toml" "$VERIFY_HOME/.local/share/kernel-agent-rsi/mcp.json"; then
+    echo "error: installed config points back into temporary unpack directory" >&2
+    exit 1
+  fi
+  rm -rf "$VERIFY_DIR/unpack"
 
   # Also verify direct source-checkout install mode.
   HOME="$VERIFY_HOME" "$REPO_ROOT/scripts/install_codex_bundle.sh" \

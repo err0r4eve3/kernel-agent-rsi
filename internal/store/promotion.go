@@ -32,12 +32,12 @@ type GainPromotion struct {
 
 // GainPromotionResult says what PromoteGain wrote. Reason explains a refusal of the gain or of its pair.
 type GainPromotionResult struct {
-	Promoted  bool
-	PairAdded bool
-	PairID    int64
-	EdgeAdded bool
-	Bullets   int
-	Reason    string
+	Promoted  bool   `json:"Promoted"`
+	PairAdded bool   `json:"PairAdded"`
+	PairID    int64  `json:"PairID"`
+	EdgeAdded bool   `json:"EdgeAdded"`
+	Bullets   int    `json:"Bullets"`
+	Reason    string `json:"Reason"`
 }
 
 // GainGate reports whether a campaign may contribute positive experience. A campaign with a contract must be
@@ -359,6 +359,13 @@ func revokeGains(ctx context.Context, conn *sql.Conn, campaignID string, only ma
 						SELECT 1 FROM experience_provenance WHERE kind = 'bullet' AND item_id = playbook_bullets.id AND revoked_at = ''
 					) THEN active ELSE 0 END
 				WHERE id = ?`, now, it.id)
+			if err == nil {
+				err = exec(`
+					UPDATE playbook_bullets SET active = 0, updated_at = ?
+					WHERE section = 'provisional' AND last_submission_id = ?
+					  AND EXISTS (SELECT 1 FROM playbook_bullets src WHERE src.id = ? AND src.active = 0)`,
+					now, "src:"+it.id, it.id)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("withdraw %s %s of %s: %w", it.kind, it.id, it.evidence, err)
@@ -379,6 +386,7 @@ func revokeRejectedCampaign(ctx context.Context, conn *sql.Conn, campaignID stri
 		`UPDATE playbook_bullets SET active = 0
 			WHERE (section IN ('win', 'verified-evidence') AND ` + ownLegacyBullet + ` OR content LIKE 'Verified gain [%' AND instr(content, '(' || ?1 || '-s') > 0)
 			AND NOT EXISTS (SELECT 1 FROM experience_provenance WHERE kind = 'bullet' AND item_id = playbook_bullets.id AND revoked_at = '')`,
+		`UPDATE playbook_bullets SET active = 0 WHERE section = 'provisional' AND last_campaign_id = ?1`,
 	} {
 		if _, err := conn.ExecContext(ctx, q, campaignID); err != nil {
 			return err

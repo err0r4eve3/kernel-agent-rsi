@@ -308,6 +308,31 @@ class EvalRulesTest(unittest.TestCase):
         self.assertIsNotNone(cerr)
         self.assertIn("continuous_steps[step=1", cerr)
 
+        # N75: Inf vs finite, opposite-sign Inf, and ref NaN vs finite must all fail in continuous_steps.
+        for bad_pair, label in (
+            (([float("inf"), 1.0], [0.0, 1.0]), "ref_pos_inf_vs_finite"),
+            (([float("-inf"), 1.0], [float("inf"), 1.0]), "ref_neg_inf_vs_pos_inf"),
+            (([float("nan"), 1.0], [0.0, 1.0]), "ref_nan_vs_finite"),
+        ):
+            r_vals, c_vals = bad_pair
+            _, err_inf_nan = verify_continuous_autoregressive_steps(
+                lambda _i, st, _t, v=c_vals: ([v], st, 0),
+                lambda _i, st, _t, v=r_vals: ([v], st, 0),
+                [0.0],
+                [0.0],
+                steps=1,
+            )
+            self.assertIsNotNone(err_inf_nan, f"{label} escaped continuous_steps")
+
+        _, err_same_inf = verify_continuous_autoregressive_steps(
+            lambda _i, st, _t: ([[float("-inf"), 1.0]], st, 0),
+            lambda _i, st, _t: ([[float("-inf"), 1.0]], st, 0),
+            [0.0],
+            [0.0],
+            steps=1,
+        )
+        self.assertIsNone(err_same_inf)
+
     def test_skb_anticheat_storage_layout_tolerance_and_oom_zero_torch(self):
         # 1. Storage span overlap (catches offset view into same backing storage even when data_ptr differs)
         class FakeStorage:

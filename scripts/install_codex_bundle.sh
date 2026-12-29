@@ -190,6 +190,37 @@ for req in "$BUNDLE_ROOT/bin/kernel-agent-rsi" "$VERIFY_BIN_SRC" "$BUNDLE_ROOT/k
   fi
 done
 
+BUNDLE_ROOT_REAL=$(CDPATH= cd -- "$BUNDLE_ROOT" && pwd -P)
+
+resolve_path_real() {
+  target="$1"
+  suffix=""
+  cur="$target"
+  while [ ! -e "$cur" ]; do
+    parent=$(dirname -- "$cur")
+    base=$(basename -- "$cur")
+    if [ "$parent" = "$cur" ]; then
+      break
+    fi
+    if [ -n "$suffix" ]; then
+      suffix="$base/$suffix"
+    else
+      suffix="$base"
+    fi
+    cur="$parent"
+  done
+  if [ -d "$cur" ]; then
+    cur_real=$(CDPATH= cd -- "$cur" && pwd -P)
+  else
+    cur_real="$cur"
+  fi
+  if [ -n "$suffix" ]; then
+    printf '%s/%s' "${cur_real%/}" "$suffix"
+  else
+    printf '%s' "$cur_real"
+  fi
+}
+
 if [ "$IN_PLACE" -eq 1 ]; then
   if [ "$PREFIX_SET" -eq 1 ]; then
     echo "note: --in-place ignores --prefix; using $BUNDLE_ROOT"
@@ -203,6 +234,25 @@ if [ "$IN_PLACE" -eq 1 ]; then
   fi
 else
   INSTALL_ROOT="$PREFIX"
+  INSTALL_ROOT_REAL=$(resolve_path_real "$INSTALL_ROOT")
+  if [ "$INSTALL_ROOT_REAL" = "$BUNDLE_ROOT_REAL" ]; then
+    echo "error: --prefix ($INSTALL_ROOT) resolves to bundle source ($BUNDLE_ROOT_REAL); pass --in-place or choose a separate prefix" >&2
+    exit 2
+  fi
+  case "$BUNDLE_ROOT_REAL/" in
+    "$INSTALL_ROOT_REAL/"*)
+      echo "error: --prefix ($INSTALL_ROOT) contains bundle source ($BUNDLE_ROOT_REAL); choose a separate prefix" >&2
+      exit 2
+      ;;
+  esac
+  if [ -d "$INSTALL_ROOT" ] && [ ! -f "$INSTALL_ROOT/.karsi-installed" ] && [ ! -f "$INSTALL_ROOT/MANIFEST.json" ] && [ ! -f "$INSTALL_ROOT/bin/kernel-agent-rsi" ]; then
+    for item in bin kb hardware docs templates examples skills; do
+      if [ -e "$INSTALL_ROOT/$item" ]; then
+        echo "error: --prefix ($INSTALL_ROOT) already contains '$item' not managed by kernel-agent-rsi; choose an empty or dedicated prefix" >&2
+        exit 2
+      fi
+    done
+  fi
   mkdir -p "$INSTALL_ROOT"
   for item in bin kb hardware docs templates examples skills; do
     if [ -d "$BUNDLE_ROOT/$item" ]; then
@@ -221,10 +271,24 @@ else
   if [ ! -f "$INSTALL_ROOT/CODEX-START.md" ] && [ -f "$BUNDLE_ROOT/docs/codex-bundle.md" ]; then
     cp "$BUNDLE_ROOT/docs/codex-bundle.md" "$INSTALL_ROOT/CODEX-START.md"
   fi
+  : > "$INSTALL_ROOT/.karsi-installed"
   chmod +x "$INSTALL_ROOT"/bin/* 2>/dev/null || true
 fi
 
 INSTALL_ROOT=$(CDPATH= cd -- "$INSTALL_ROOT" && pwd)
+
+if [ -n "$ADAPTER_SPEC" ] && [ "$IN_PLACE" -eq 0 ]; then
+  adapter_dir_real=$(CDPATH= cd -- "$(dirname -- "$ADAPTER_SPEC")" && pwd -P)
+  ADAPTER_SPEC_REAL="$adapter_dir_real/$(basename -- "$ADAPTER_SPEC")"
+  case "$ADAPTER_SPEC_REAL" in
+    "$BUNDLE_ROOT_REAL"/*)
+      rel_adapter=${ADAPTER_SPEC_REAL#"$BUNDLE_ROOT_REAL"/}
+      if [ -f "$INSTALL_ROOT/$rel_adapter" ]; then
+        ADAPTER_SPEC="$INSTALL_ROOT/$rel_adapter"
+      fi
+      ;;
+  esac
+fi
 
 mkdir -p "$BIN_DIR"
 BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
@@ -287,6 +351,25 @@ install_skill_to() {
     skill_name=$(basename -- "$skill_src")
     dest="$target_parent/$skill_name"
     mkdir -p "$target_parent"
+    skill_src_real=$(CDPATH= cd -- "$skill_src" && pwd -P)
+    target_parent_real=$(CDPATH= cd -- "$target_parent" && pwd -P)
+    dest_real="$target_parent_real/$skill_name"
+    if [ -d "$dest" ]; then
+      dest_existing_real=$(CDPATH= cd -- "$dest" && pwd -P)
+    else
+      dest_existing_real="$dest_real"
+    fi
+    if [ "$dest_real" = "$skill_src_real" ] || [ "$dest_existing_real" = "$skill_src_real" ]; then
+      echo "skill already in place: $dest"
+      installed_any=1
+      continue
+    fi
+    case "$skill_src_real/" in
+      "$dest_real/"*|"$dest_existing_real/"*)
+        echo "error: skill destination ($dest) contains bundle skill source ($skill_src_real)" >&2
+        exit 2
+        ;;
+    esac
     rm -rf "$dest"
     cp -R "$skill_src" "$dest"
     mkdir -p "$dest/references"

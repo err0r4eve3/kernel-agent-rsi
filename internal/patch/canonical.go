@@ -71,21 +71,7 @@ func StripSourceComments(src string) string {
 			b.WriteByte(' ')
 			continue
 		}
-		if c == '#' {
-			// Skip Python line comments (unless C preprocessor directive at line start).
-			trimmedSoFar := strings.TrimRight(b.String(), " \t")
-			isDirective := len(trimmedSoFar) == 0 || trimmedSoFar[len(trimmedSoFar)-1] == '\n'
-			if isDirective {
-				rest := src[i+1:]
-				if strings.HasPrefix(rest, "include") || strings.HasPrefix(rest, "define") ||
-					strings.HasPrefix(rest, "ifdef") || strings.HasPrefix(rest, "ifndef") ||
-					strings.HasPrefix(rest, "endif") || strings.HasPrefix(rest, "pragma") ||
-					strings.HasPrefix(rest, "if ") || strings.HasPrefix(rest, "else") ||
-					strings.HasPrefix(rest, "elif") || strings.HasPrefix(rest, "undef") {
-					b.WriteByte(c)
-					continue
-				}
-			}
+		if isPy && c == '#' {
 			for i < n && src[i] != '\n' {
 				i++
 			}

@@ -76,21 +76,18 @@ func DefaultPopulationConfig() PopulationConfig {
 }
 
 type cluster struct {
-	sig      string
 	score    float64
 	programs []*Node
 }
 
 type island struct {
-	id        int
 	clusters  map[string]*cluster
 	bestScore float64
 	bestNode  *Node
 }
 
-func newIsland(id int) *island {
+func newIsland(_ int) *island {
 	return &island{
-		id:        id,
 		clusters:  make(map[string]*cluster),
 		bestScore: math.Inf(-1),
 	}
@@ -100,7 +97,7 @@ func (isl *island) register(n *Node) {
 	sig := n.ClusterSig
 	cl, ok := isl.clusters[sig]
 	if !ok {
-		cl = &cluster{sig: sig, score: n.Objective}
+		cl = &cluster{score: n.Objective}
 		isl.clusters[sig] = cl
 	}
 	cl.programs = append(cl.programs, n)

@@ -1322,6 +1322,12 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 		}
 	}
 	gainPct := memory.ReductionPctFromSpeedup(spd)
+	rawConf := strings.ToUpper(strings.TrimSpace(asString(doc["confirmation"])))
+	verdict := rawConf
+	if verdict == "" {
+		verdict = "UNCONFIRMED"
+	}
+	accepted := verdict == "CONFIRMED"
 	var steps []CorpusStep
 	fullCnt := 0
 	champID, champSHA := "", ""
@@ -1358,8 +1364,8 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 				CompletenessTier:   tier,
 				ArchTag:            arch,
 				OperatorID:         op,
-				Verdict:            firstNonEmpty(asString(doc["confirmation"]), "CONFIRMED"),
-				Accepted:           true,
+				Verdict:            verdict,
+				Accepted:           accepted,
 				SourceSHA256:       sha,
 				SourceExt:          ".py",
 				BlobRelPath:        blobRel,
@@ -1383,8 +1389,8 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 			CompletenessTier:   CompletenessMetrics,
 			ArchTag:            arch,
 			OperatorID:         op,
-			Verdict:            firstNonEmpty(asString(doc["confirmation"]), "CONFIRMED"),
-			Accepted:           true,
+			Verdict:            verdict,
+			Accepted:           accepted,
 			SpeedupVsBase:      spd,
 			GainVsBasePct:      gainPct,
 			BaselineGeomeanUs:  baseUs,
@@ -1408,7 +1414,7 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 			MachineID:         machine,
 			OperatorID:        op,
 			State:             "closed",
-			Verdict:           firstNonEmpty(asString(doc["confirmation"]), "CONFIRMED"),
+			Verdict:           verdict,
 			ChampionID:        champID,
 			ChampionSHA256:    champSHA,
 			SpeedupVsBase:     spd,
@@ -1667,14 +1673,38 @@ func (c *corpusCollector) ingestOpCacheJSON(originPath string, doc map[string]an
 	vis := classifyVisibility(arch, machine, op, originPath)
 	runID := fmt.Sprintf("judge-opcache-%s-%s-%s", op, tag, sha256HexBytes([]byte(originPath))[:8])
 	spd := asFloat(doc["vnext_speedup_vs_ref"])
+	okVal, hasOK := doc["ok"].(bool)
+	if !hasOK {
+		if passed, ok := doc["passed"].(bool); ok {
+			okVal, hasOK = passed, true
+		}
+	}
 	var baseUs, candUs float64
 	if ab, ok := doc["abba_vs_ref"].(map[string]any); ok {
 		if spd <= 0 {
 			spd = asFloat(ab["speedup"])
 		}
+		if !hasOK {
+			if abOK, aok := ab["ok"].(bool); aok {
+				okVal, hasOK = abOK, true
+			} else if abPass, aok := ab["passed"].(bool); aok {
+				okVal, hasOK = abPass, true
+			}
+		}
 		baseUs = asFloat(ab["baseline_geomean_ms"]) * 1000.0
 		candUs = asFloat(ab["candidate_geomean_ms"]) * 1000.0
 	}
+	verdict := strings.ToUpper(strings.TrimSpace(firstNonEmpty(asString(doc["verdict"]), asString(doc["status"]))))
+	if hasOK && !okVal {
+		verdict = "ABBA_FAIL"
+	} else if verdict == "" {
+		if hasOK && okVal {
+			verdict = "ABBA_PASS"
+		} else {
+			verdict = "ABBA_MEASURED"
+		}
+	}
+	accepted := verdict == "ABBA_PASS" && spd > 1.0
 	gainPct := memory.ReductionPctFromSpeedup(spd)
 	step := CorpusStep{
 		Schema:             CorpusSchemaV1,
@@ -1688,8 +1718,8 @@ func (c *corpusCollector) ingestOpCacheJSON(originPath string, doc map[string]an
 		CompletenessTier:   CompletenessMetrics,
 		ArchTag:            arch,
 		OperatorID:         op,
-		Verdict:            "ABBA_PASS",
-		Accepted:           spd > 1.0,
+		Verdict:            verdict,
+		Accepted:           accepted,
 		SpeedupVsBase:      spd,
 		GainVsBasePct:      gainPct,
 		WeightedSOL:        asFloat(doc["vnext_sol_pct"]),
@@ -1709,7 +1739,7 @@ func (c *corpusCollector) ingestOpCacheJSON(originPath string, doc map[string]an
 			MachineID:         machine,
 			OperatorID:        op,
 			State:             "closed",
-			Verdict:           "ABBA_PASS",
+			Verdict:           verdict,
 			SpeedupVsBase:     spd,
 			GainVsBasePct:     gainPct,
 			SubmissionCount:   1,

@@ -207,7 +207,13 @@ func materializeTree(root string, tree Tree) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
 	}
-	for rel, content := range tree {
+	keys := make([]string, 0, len(tree))
+	for rel := range tree {
+		keys = append(keys, rel)
+	}
+	sort.Strings(keys)
+	for _, rel := range keys {
+		content := tree[rel]
 		norm, err := NormalizeRel(rel)
 		if err != nil {
 			return err
@@ -257,7 +263,10 @@ func evaluateCorpusTasks(tree Tree, live []VerifierRule, policy *verify.Prefligh
 	if !allCorpusTasks(tasks) {
 		return nil, fmt.Errorf("real evaluator required for non-corpus tasks: substring self-grading has been removed; supply EvaluateArmMetrics (--eval-cmd / --shadow-config) or KernelSource+ExpectReject corpus tasks")
 	}
-	rules := parseRulesFromTree(tree)
+	rules, rerr := parseRulesFromTree(tree)
+	if rerr != nil {
+		return nil, rerr
+	}
 	hasTree := len(tree) > 0
 	var vc *verify.Client
 	if hasTree {
@@ -477,7 +486,12 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	// Stage A (mandatory before ANY Stage B/C replay): real-kernel corpus zero-FP + non-regressing recall
 	// evaluated on the resolved `base` tree and every validated candidate.
 	var baseCorpus CorpusGateReport
-	liveRules := parseRulesFromTree(base)
+	liveRules, rerr := parseRulesFromTree(base)
+	if rerr != nil {
+		stageARec.Passed = false
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("stage_a_failed: invalid baseline rules: %v", rerr))
+		return rec, nil
+	}
 	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
 		bc, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, liveRules, liveRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 		if berr != nil {
@@ -500,12 +514,26 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			rec.Reasons = append(rec.Reasons, "stage_a_failed: CleanKernelDir contains 0 legal kernels")
 			return rec, nil
 		}
+		if cfg.RequireCorpusGate && bc.AdversarialTotal == 0 {
+			stageARec.Passed = false
+			rec.Reasons = append(rec.Reasons, "stage_a_failed: AdversarialKernelDir contains 0 adversarial kernels")
+			return rec, nil
+		}
 		stageARec.Passed = true
 		for lbl := range candidates {
 			if lbl == "baseline" {
 				continue
 			}
-			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, parseRulesFromTree(candidates[lbl]), liveRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
+			candRules, rerr := parseRulesFromTree(candidates[lbl])
+			if rerr != nil {
+				msg := fmt.Sprintf("stage_a invalid verifier rules: %v", rerr)
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("arm %s rejected before Stage B/C (%s)", lbl, msg))
+				stageARec.RejectedCandidates[lbl] = msg
+				delete(candidates, lbl)
+				rec.Arms[lbl] = HarnessArmOutcome{Label: lbl, CaseScores: map[int]float64{}}
+				continue
+			}
+			crep, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, candRules, liveRules, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
 			if cerr != nil {
 				return rec, cerr
 			}
@@ -703,7 +731,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		for i := 0; i < combinedTaskLen; i++ {
 			bs := baseOutcome.CaseScores[i]
 			cs := candOut.CaseScores[i]
-			if bs >= 1.0 && cs < 1.0 {
+			if cs+1e-9 < bs || (bs >= 1.0 && cs < 1.0) {
 				reg = true
 			}
 			if cs > bs {
@@ -715,7 +743,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on baseline-passing task", lbl))
 			continue
 		}
-		if cfg.ScoreAllowance > 0 && candOut.TotalScore+cfg.ScoreAllowance+1e-9 < baseOutcome.TotalScore {
+		if candOut.TotalScore+cfg.ScoreAllowance+1e-9 < baseOutcome.TotalScore {
 			rec.Regressions++
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s fell below evolve quality floor (%.2f < %.2f - %.2f)", lbl, candOut.TotalScore, baseOutcome.TotalScore, cfg.ScoreAllowance))
 			continue
@@ -768,7 +796,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			if cfg.ScoreAllowance <= 0 {
 				selReg := false
 				for i := 0; i < len(cfg.SelectionTasks); i++ {
-					if selBase.CaseScores[i] >= 1.0 && selOut.CaseScores[i] < 1.0 {
+					if selOut.CaseScores[i]+1e-9 < selBase.CaseScores[i] || (selBase.CaseScores[i] >= 1.0 && selOut.CaseScores[i] < 1.0) {
 						selReg = true
 						break
 					}
@@ -889,18 +917,45 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	rec.SurfaceHash = SurfaceHash(best.Tree)
 	rec.Diff = DiffTrees(base, best.Tree)
 
+	var receiptPath string
+	rollbackOnPersistErr := func(cause error) (HarnessRSIGateReceipt, error) {
+		rec.Approved = false
+		if receiptPath != "" {
+			_ = os.Remove(receiptPath)
+		}
+		if cfg.StateDir != "" && cfg.LiveDir != "" {
+			if rberr := RollbackHarness(cfg.StateDir, cfg.LiveDir, cfg.VersionID); rberr != nil {
+				return rec, errors.Join(cause, rberr)
+			}
+		}
+		return rec, cause
+	}
+
 	if cfg.StateDir != "" {
 		if err := backupAndApplyLive(cfg.StateDir, cfg.LiveDir, cfg.VersionID, best.Tree); err != nil {
+			rec.Approved = false
 			return rec, err
 		}
 		rdir := filepath.Join(cfg.StateDir, "harness_receipts")
-		_ = os.MkdirAll(rdir, 0o755)
-		rb, _ := json.MarshalIndent(rec, "", "  ")
-		_ = os.WriteFile(filepath.Join(rdir, cfg.VersionID+".json"), append(rb, '\n'), 0o644)
+		if err := os.MkdirAll(rdir, 0o755); err != nil {
+			return rollbackOnPersistErr(err)
+		}
+		rb, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return rollbackOnPersistErr(err)
+		}
+		rp := filepath.Join(rdir, cfg.VersionID+".json")
+		if err := proc.WriteFileAtomic(rp, append(rb, '\n'), 0o644); err != nil {
+			return rollbackOnPersistErr(err)
+		}
+		receiptPath = rp
 	}
 
 	if db != nil {
-		diffJSON, _ := json.Marshal(rec.Diff)
+		diffJSON, err := json.Marshal(rec.Diff)
+		if err != nil {
+			return rollbackOnPersistErr(err)
+		}
 		if err := db.SaveHarnessVersion(ctx, store.HarnessVersion{
 			ID:          cfg.VersionID,
 			ParentID:    cfg.ParentVersionID,
@@ -909,9 +964,12 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			Adopted:     true,
 			Notes:       fmt.Sprintf("adopted=%s pareto=%v", best.ID, rec.ParetoWinners),
 		}); err != nil {
-			return rec, err
+			return rollbackOnPersistErr(err)
 		}
-		editsJSON, _ := json.Marshal(rec.Diff)
+		editsJSON, err := json.Marshal(rec.Diff)
+		if err != nil {
+			return rollbackOnPersistErr(err)
+		}
 		if err := db.PutExperience(ctx, store.ExperienceEntry{
 			ID:               "exp-" + cfg.VersionID,
 			TaskID:           cfg.CampaignID,
@@ -923,7 +981,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			TrajectoryIDs:    "[]",
 			Tags:             strings.Join([]string{"harness-rsi", cfg.CampaignID, best.ID}, " "),
 		}); err != nil {
-			return rec, err
+			return rollbackOnPersistErr(err)
 		}
 	}
 	return rec, nil

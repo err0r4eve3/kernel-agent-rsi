@@ -208,7 +208,35 @@ class TestAKARSIKit(unittest.TestCase):
             for p in written:
                 rec = json.loads(p.read_text(encoding="utf-8"))
                 self.assertEqual(rec["schema"], "clean-1.3")
-                self.assertEqual(rec["evidence"]["raw"], {})
+                if rec["evidence"]["raw"]:
+                    self.assertEqual(rec["evidence"]["summary"]["confidence"], "measured")
+                else:
+                    self.assertEqual(rec["evidence"]["raw"], {})
+                    self.assertNotEqual(rec["evidence"]["summary"]["confidence"], "measured")
+
+            # N50: anti-strategy export must not fabricate verification/attribution or claim measured without raw evidence.
+            short_card = {
+                "wiki_id": "karsi::generic.triton.short-flat-card",
+                "type": "anti-strategy",
+                "status": "measured",
+                "index_summary": "no improvement found",
+                "applies_to": {"dsl": ["triton"], "arch": ["gfx1100"]},
+                "payload": {"mechanism": "flat-within-noise"},
+            }
+            conv_short = kit.convert_card_to_clean13(short_card)
+            self.assertIsNotNone(conv_short)
+            mech_out = conv_short["payload"]["established_fact"]["mechanism"]
+            self.assertEqual(mech_out, "flat-within-noise")
+            self.assertNotIn("verified on", mech_out)
+            self.assertNotIn("architectural resource limits", mech_out)
+            self.assertEqual(conv_short["evidence"]["raw"], {})
+            self.assertNotEqual(conv_short["evidence"]["summary"]["confidence"], "measured")
+
+            ev_card = dict(short_card)
+            ev_card["provenance"] = {"measured_evidence": {"speedup_ratio": 0.99}}
+            conv_ev = kit.convert_card_to_clean13(ev_card)
+            self.assertEqual(conv_ev["evidence"]["raw"], {"speedup_ratio": 0.99})
+            self.assertEqual(conv_ev["evidence"]["summary"]["confidence"], "measured")
 
             # Signal veto: dual-bf16 card blocked on generic draft query, unlocked with precision_fail.
             hits_no_sig = kit.query_kb(REPO_ROOT / "kb", "bf16 attention mma tl.dot", arch="gfx1100", stage="draft", limit=5)

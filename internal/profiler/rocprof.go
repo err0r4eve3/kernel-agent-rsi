@@ -95,6 +95,11 @@ func ParseRocprofCSV(raw []byte) (RawProfile, error) {
 				}
 			}
 		}
+		if ti, ok := idx["totaldurationns"]; ok && ti < len(rec) {
+			if v, ok := parseCleanFloat(rec[ti]); ok && v > 0 {
+				k.RawMetrics["total_time_us"] = v / 1000.0
+			}
+		}
 		if pi, ok := idx["percentage"]; ok && pi < len(rec) {
 			if v, ok := parseCleanFloat(rec[pi]); ok {
 				k.RawMetrics["time_pct"] = v

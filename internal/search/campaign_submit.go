@@ -1043,18 +1043,26 @@ func submissionPassedCorrectness(s store.Submission) bool {
 	}
 	verdict, stage, _ := parseSubmissionDiag(s)
 	switch stage {
-	case "T0", "lint", "lock", "compile", "check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
+	case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
 		return false
 	}
 	switch verdict {
-	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT", "FAIL_LINT", "FAIL_COMPILE", "FAIL_CHECK", "EVALUATION_ERROR":
+	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT", "INCORRECT_ORACLE",
+		"FAIL_LINT", "FAIL_COMPILE", "FAIL_CHECK", "FAIL_CORNER_CHECK",
+		"CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "EVALUATION_ERROR":
 		return false
 	}
 	var qdoc struct {
-		Passed *bool `json:"passed"`
+		Passed             *bool `json:"passed"`
+		CornerChecksPassed *bool `json:"corner_checks_passed"`
 	}
-	if json.Unmarshal([]byte(s.ResultJSON), &qdoc) == nil && qdoc.Passed != nil && !*qdoc.Passed {
-		return false
+	if json.Unmarshal([]byte(s.ResultJSON), &qdoc) == nil {
+		if qdoc.Passed != nil && !*qdoc.Passed {
+			return false
+		}
+		if qdoc.CornerChecksPassed != nil && !*qdoc.CornerChecksPassed {
+			return false
+		}
 	}
 	return true
 }

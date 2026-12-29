@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	EpisodeSchema   = "karsi-episode/v1"
-	DefaultL0Lines  = 200
-	DefaultL0Bytes  = 25 * 1024
-	DefaultRecallK  = 5
-	maxExcerptChars = 240
+	EpisodeSchema       = "karsi-episode/v1"
+	DefaultL0Lines      = 200
+	DefaultL0Bytes      = 25 * 1024
+	DefaultRecallK      = 5
+	maxExcerptChars     = 240
+	maxEpisodeLineBytes = 16 * 1024 * 1024
 
 	// Canonical immutable episode blob filenames stored under blobs/<episode_id>/.
 	BlobControlSrc   = "control.src"
@@ -481,21 +482,30 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 	if err != nil {
 		return Episode{}, err
 	}
+	if len(line)+1 >= maxEpisodeLineBytes {
+		return Episode{}, fmt.Errorf("episode %q serialized line (%d bytes) exceeds %d-byte limit", ep.ID, len(line)+1, maxEpisodeLineBytes)
+	}
+
+	s.epMu.Lock()
 	f, err := os.OpenFile(s.episodesPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
+		s.epMu.Unlock()
 		return Episode{}, err
 	}
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		_ = f.Close()
+		s.epCacheValid = false
+		s.epMu.Unlock()
 		return Episode{}, err
 	}
 	if err := f.Close(); err != nil {
+		s.epCacheValid = false
+		s.epMu.Unlock()
 		return Episode{}, err
 	}
 
 	// Keep generation cache warm after append without re-parsing episodes.jsonl.
 	if fi, serr := os.Stat(s.episodesPath()); serr == nil {
-		s.epMu.Lock()
 		if s.epCacheValid {
 			s.epCache = append(s.epCache, ep)
 			if s.epByID == nil {
@@ -510,12 +520,10 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 		if s.pairedCache != nil {
 			delete(s.pairedCache, ep.ID)
 		}
-		s.epMu.Unlock()
 	} else {
-		s.epMu.Lock()
 		s.epCacheValid = false
-		s.epMu.Unlock()
 	}
+	s.epMu.Unlock()
 
 	if s.index != nil {
 		docText := episodeIndexText(ep)
@@ -556,6 +564,29 @@ func (s *Store) ListEpisodes() ([]Episode, error) {
 	}
 	s.epMu.RUnlock()
 
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
+
+	fi, err = os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		s.epCache = nil
+		s.epByID = nil
+		s.epStatSize = 0
+		s.epStatMtime = 0
+		s.epCacheValid = true
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sz = fi.Size()
+	mt = fi.ModTime().UnixNano()
+	if s.epCacheValid && s.epStatSize == sz && s.epStatMtime == mt {
+		cp := make([]Episode, len(s.epCache))
+		copy(cp, s.epCache)
+		return cp, nil
+	}
+
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -569,7 +600,7 @@ func (s *Store) ListEpisodes() ([]Episode, error) {
 	var out []Episode
 	byID := make(map[string]Episode)
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEpisodeLineBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -586,13 +617,11 @@ func (s *Store) ListEpisodes() ([]Episode, error) {
 		return nil, err
 	}
 
-	s.epMu.Lock()
 	s.epCache = out
 	s.epByID = byID
 	s.epStatSize = sz
 	s.epStatMtime = mt
 	s.epCacheValid = true
-	s.epMu.Unlock()
 
 	cp := make([]Episode, len(out))
 	copy(cp, out)
@@ -636,7 +665,7 @@ func (s *Store) VerifyEpisodes() (VerifyReport, error) {
 
 	rep := VerifyReport{Passed: true}
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEpisodeLineBytes)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++

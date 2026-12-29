@@ -42,9 +42,10 @@ type ScreenRecord struct {
 	Aggregate       *Aggregate             `json:"aggregate,omitempty"`
 	Passed          bool                   `json:"passed"`
 	// Identity that, with the two source hashes, ties a re-test to its screen.
-	Run      string `json:"run,omitempty"`      // the recording that the screen was first written to
-	Cases    []int  `json:"cases,omitempty"`    // sorted case set
-	Protocol string `json:"protocol,omitempty"` // digest of how the samples were measured
+	Run        string `json:"run,omitempty"`         // the recording that the screen was first written to
+	Cases      []int  `json:"cases,omitempty"`       // sorted case set
+	Protocol   string `json:"protocol,omitempty"`    // digest of how the samples were measured
+	ResidentT2 bool   `json:"resident_t2,omitempty"` // whether T2 used a persistent resident worker
 }
 
 // record appends the finished screen to the recording. A failed write does not invalidate the
@@ -86,6 +87,7 @@ func (s *screenRun) record() {
 	rec.Cases = slices.Clone(cfg.Cases)
 	slices.Sort(rec.Cases)
 	rec.Protocol = measurementProtocol(cfg)
+	rec.ResidentT2 = s.residentT2
 	if err := appendRecord(cfg.RecordFile, rec); err != nil {
 		rep.RecordingError = err.Error()
 		fmt.Fprintf(os.Stderr, "screen recording %s failed: %v\n", cfg.RecordFile, err)

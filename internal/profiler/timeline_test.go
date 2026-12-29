@@ -280,7 +280,7 @@ func TestProfileRunEnrichesOpNameAndSourceLocation(t *testing.T) {
 	if normDiag == nil || normDiag.Patchable == nil || !*normDiag.Patchable || normDiag.SourceFile != hipPath || normDiag.SourceLine == nil || *normDiag.SourceLine != 2 {
 		t.Fatalf("expected fused_rmsnorm mapped to %s:2, got %+v", hipPath, normDiag)
 	}
-	sum := summarizeReport(rep)
+	sum := summarizeReportWithRaw(rep, nil)
 	if !strings.Contains(sum, "[non_patchable=miopen_precompiled]") || !strings.Contains(sum, "[src="+hipPath+":2]") {
 		t.Fatalf("expected summary annotations, got:\n%s", sum)
 	}

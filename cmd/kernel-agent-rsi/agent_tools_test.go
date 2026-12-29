@@ -292,8 +292,7 @@ func TestShadowCampaignCommandsExist(t *testing.T) {
 	fake := filepath.Join(dir, "fake")
 	script := `#!/bin/sh
 echo "kernel-agent-rsi $*" >> "` + dir + `/calls"
-if [ "$2" = run ]; then mkdir -p "$4/$6/sessions"; echo '{}' > "$4/$6/sessions/sessions.jsonl"; fi
-echo '{"state":"open"}'
+if [ "$2" = run ]; then mkdir -p "$4/$6/sessions"; echo '{}' > "$4/$6/sessions/sessions.jsonl"; echo '{"state":"open"}'; else echo '{"state":"closed"}'; fi
 `
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -530,7 +529,7 @@ func TestCLIRefusesAnUnknownCampaignAndScreensWithEvolvedRules(t *testing.T) {
 	if out := screen(good); !strings.Contains(out, `"stage_reached": "COMPILE_ONLY"`) {
 		t.Errorf("screen rejected a good source: %s", out)
 	}
-	space := f.write("space.json", `{"params":{"V":["1"]}}`)
+	space := f.write("space.json", `{"params":{"latency_us":["70"]}}`)
 	out, err := run("", "autotune", "--template", bad, "--tune-space", space, "--control", ctrl, "--cases", "1", "--adapter-spec", f.spec, "--output-dir", filepath.Join(f.dir, "tune"))
 	if err != nil || !strings.Contains(out, "REJECTED_T0") {
 		t.Errorf("autotune let a banned source through: err=%v %s", err, out)

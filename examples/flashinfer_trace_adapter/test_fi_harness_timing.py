@@ -304,6 +304,206 @@ class ReferenceCacheTest(unittest.TestCase):
                 )
         self.assertEqual(errors, [None] * len(steps))
 
+    def test_n78_n79_n80_n81_n88_regressions(self):
+        # N88: ref_identity_digest must change when safetensors blob or KARSI_DISABLE_TL_PROBES changes.
+        blob_path = os.path.join(self.dir, "weights.safetensors")
+        with open(blob_path, "wb") as f:
+            f.write(b"blob-v1")
+        wl_file = os.path.join(self.dir, "wl_blob.jsonl")
+        with open(wl_file, "w") as f:
+            f.write(json.dumps({"inputs": {"w": {"type": "safetensors", "path": "weights.safetensors", "tensor_key": "w"}}}) + "\n")
+        defn_file = os.path.join(self.dir, "def_blob.json")
+        with open(defn_file, "w") as f:
+            f.write("{}")
+
+        digests = []
+        argv_d = ["fi_harness.py", "bench", "--definition", defn_file, "--workloads", wl_file, "--dataset-root", self.dir]
+        run_harness(argv_d, lambda fi: digests.append(fi.ref_identity_digest()), overrides={"_sha256_file": REAL})
+        with open(blob_path, "wb") as f:
+            f.write(b"blob-v2-modified")
+        run_harness(argv_d, lambda fi: digests.append(fi.ref_identity_digest()), overrides={"_sha256_file": REAL})
+        with mock.patch.dict(os.environ, {"KARSI_DISABLE_TL_PROBES": "1"}):
+            run_harness(argv_d, lambda fi: digests.append(fi.ref_identity_digest()), overrides={"_sha256_file": REAL})
+        self.assertEqual(len(set(digests)), 3, digests)
+
+        # N79: KARSI_DISABLE_TL_PROBES=1 must NOT report restored_replay_exact=True.
+        with mock.patch.dict(os.environ, {"KARSI_DISABLE_TL_PROBES": "1"}):
+            meta_box = []
+            run_harness(
+                argv_d,
+                lambda fi: meta_box.append(
+                    fi._evaluate_stateful_gates(
+                        {"outputs": {"y": {}}}, {}, [], {}, lambda **k: (), None, {}, {}, {}, False
+                    )[0]
+                ),
+                overrides={"verify_readonly_history_intact": lambda *a, **k: None},
+            )
+            self.assertNotIn("restored_replay_exact", meta_box[0])
+
+        # N81: _profile_ref_suffix must distinguish standard, skew, and both.
+        sufs = []
+        run_harness(
+            argv_d,
+            lambda fi: sufs.extend([
+                fi._profile_ref_suffix("standard", 1.3),
+                fi._profile_ref_suffix("skew", 1.3),
+                fi._profile_ref_suffix("both", 1.3),
+            ]),
+        )
+        self.assertEqual(len(set(sufs)), 3, sufs)
+
+        # N80 & N81: resident replay cache keys include profile + replay_seed_offset, skew eviction evicts 4-tuple,
+        # and resident oracle paths isolate standard vs both vs skew.
+        torch = file_torch()
+        seen_oracles = []
+        rep_calls = []
+
+        def _fake_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, *a, **k):
+            return [], False, {"expected": [1.0], "output": [1.0]}, {"history_canary_passed": True}
+
+        def _track_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=None, cached_replay=None, case_id=None):
+            rep_calls.append(cached_replay)
+            return None
+
+        reqs = [
+            {"id": 1, "case": 1, "seed": 7, "samples": 1, "source_path": __file__, "workload_profile": "standard"},
+            {"id": 2, "case": 1, "seed": 7, "samples": 1, "source_path": __file__, "workload_profile": "both", "zipf_alpha": 1.3},
+            {"id": 3, "case": 1, "seed": 7, "samples": 1, "source_path": __file__, "workload_profile": "skew", "zipf_alpha": 1.3},
+        ]
+        hist_side = iter([None, None, "history_canary: mutated in skew"])
+        replies, _ = run_harness(
+            self.argv("resident", "v1"),
+            lambda fi: fi.cmd_resident({"name": self.name}),
+            reqs,
+            torch=torch,
+            overrides={
+                "_build_reference_bundle": lambda *a, **k: {"version": "v1", "A": [1], "B": [1]},
+                "_load_ref": lambda path: torch.load(path),
+                "_run_candidate_checks": _fake_checks,
+                "run_post_bench_replay": _track_replay,
+                "verify_readonly_history_intact": lambda *a, **k: next(hist_side),
+                "_sha256_file": REAL,
+            },
+        )
+        seen_oracles = [r["result"]["oracle_out_path"] for r in replies]
+        self.assertEqual(len(set(seen_oracles)), 3, seen_oracles)
+        self.assertTrue(any("_both_a1p3" in p for p in seen_oracles))
+        self.assertTrue(any("_skew_a1p3" in p for p in seen_oracles))
+        self.assertFalse(replies[2]["result"]["correct"])
+        self.assertEqual(replies[2]["result"]["error_stage"], "stateful_integrity")
+
+        # N78: compare() rejects ref Inf vs cand finite, ref -Inf vs cand +Inf, and ref NaN vs cand finite.
+        class _MiniT:
+            def __init__(self, vals, dtype="torch.float32", device="cuda"):
+                self.vals = list(vals)
+                self.shape = (len(self.vals),)
+                self.dtype = dtype
+                self.device = SimpleNamespace_dev = type("D", (), {"type": device})()
+
+            def numel(self):
+                return len(self.vals)
+
+            def detach(self):
+                return self
+
+            def float(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def abs(self):
+                return _MiniT([abs(x) for x in self.vals], self.dtype, self.device.type)
+
+            def flatten(self):
+                return self
+
+            def any(self):
+                return any(self.vals)
+
+            def all(self):
+                return all(self.vals)
+
+            def sum(self):
+                return sum(int(bool(v)) if self.dtype == "torch.bool" else v for v in self.vals)
+
+            def max(self):
+                return max(self.vals)
+
+            def __sub__(self, other):
+                return _MiniT([a - b for a, b in zip(self.vals, other.vals)], self.dtype, self.device.type)
+
+            def __mul__(self, scalar):
+                return _MiniT([x * scalar for x in self.vals], self.dtype, self.device.type)
+
+            def __rmul__(self, scalar):
+                return self.__mul__(scalar)
+
+            def __add__(self, other):
+                ov = other.vals if isinstance(other, _MiniT) else [other] * len(self.vals)
+                return _MiniT([a + b for a, b in zip(self.vals, ov)], self.dtype, self.device.type)
+
+            def __radd__(self, scalar):
+                return self.__add__(scalar)
+
+            def __gt__(self, other):
+                return _MiniT([a > b for a, b in zip(self.vals, other.vals)], "torch.bool", self.device.type)
+
+            def __or__(self, other):
+                return _MiniT([a or b for a, b in zip(self.vals, other.vals)], "torch.bool", self.device.type)
+
+            def __and__(self, other):
+                return _MiniT([a and b for a, b in zip(self.vals, other.vals)], "torch.bool", self.device.type)
+
+            def __eq__(self, other):
+                ov = other.vals if isinstance(other, _MiniT) else [other] * len(self.vals)
+                return _MiniT([a == b for a, b in zip(self.vals, ov)], "torch.bool", self.device.type)
+
+            def __ne__(self, other):
+                ov = other.vals if isinstance(other, _MiniT) else [other] * len(self.vals)
+                return _MiniT([a != b for a, b in zip(self.vals, ov)], "torch.bool", self.device.type)
+
+            def __invert__(self):
+                return _MiniT([not v for v in self.vals], "torch.bool", self.device.type)
+
+            def __getitem__(self, mask):
+                if isinstance(mask, _MiniT):
+                    return _MiniT([v for v, m in zip(self.vals, mask.vals) if m], self.dtype, self.device.type)
+                return self.vals[mask]
+
+            def __setitem__(self, mask, val):
+                if isinstance(mask, _MiniT):
+                    for i, m in enumerate(mask.vals):
+                        if m:
+                            self.vals[i] = val
+
+        import math as _m
+        t_cmp = mock.MagicMock()
+        t_cmp.float32 = "torch.float32"
+        t_cmp.bool = "torch.bool"
+        t_cmp.isinf.side_effect = lambda t: _MiniT([_m.isinf(x) for x in t.vals], "torch.bool", t.device.type)
+        t_cmp.isnan.side_effect = lambda t: _MiniT([_m.isnan(x) for x in t.vals], "torch.bool", t.device.type)
+        t_cmp.isfinite.side_effect = lambda t: _MiniT([_m.isfinite(x) for x in t.vals], "torch.bool", t.device.type)
+        t_cmp.sign.side_effect = lambda t: _MiniT([1.0 if x > 0 else (-1.0 if x < 0 else 0.0) for x in t.vals], t.dtype, t.device.type)
+        t_cmp.nonzero.side_effect = lambda t: _MiniT([i for i, v in enumerate(t.vals) if v], "torch.int64", t.device.type)
+
+        cmp_errs = []
+        run_harness(
+            argv_d,
+            lambda fi: cmp_errs.extend([
+                fi.compare("inf_vs_fin", _MiniT([0.0]), _MiniT([float("-inf")])),
+                fi.compare("opp_inf", _MiniT([float("inf")]), _MiniT([float("-inf")])),
+                fi.compare("nan_ref", _MiniT([0.0]), _MiniT([float("nan")])),
+                fi.compare("same_inf", _MiniT([float("-inf")]), _MiniT([float("-inf")])),
+            ]),
+            torch=t_cmp,
+            overrides={"check_reference_locked_dtype": lambda *a: None, "resolve_reference_tolerance": lambda *a: ("float", 1e-4, 1e-4)},
+        )
+        self.assertIsNotNone(cmp_errs[0])
+        self.assertIsNotNone(cmp_errs[1])
+        self.assertIsNotNone(cmp_errs[2])
+        self.assertIsNone(cmp_errs[3])
+
 
 if __name__ == "__main__":
     unittest.main()

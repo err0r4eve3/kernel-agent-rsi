@@ -42,6 +42,22 @@ func TestAnalyzeEditEchoThresholds(t *testing.T) {
 	if !noop.HardReject {
 		t.Fatalf("expected zero-change echo hard reject, got %+v", noop)
 	}
+
+	// 5. Reordering statements or changing Python indentation must NOT be hard-rejected as zero change.
+	reorder := AnalyzeEditEcho([]EditOp{{
+		Search:  "    a = 1\n    b = 2",
+		Replace: "    b = 2\n    a = 1",
+	}}, parent)
+	if reorder.HardReject || reorder.ChangedLines == 0 {
+		t.Fatalf("statement reorder should not hard-reject: %+v", reorder)
+	}
+	indentChange := AnalyzeEditEcho([]EditOp{{
+		Search:  "    for i in range(4):\n        x = i\n        return x",
+		Replace: "    for i in range(4):\n        x = i\n    return x",
+	}}, parent)
+	if indentChange.HardReject || indentChange.ChangedLines == 0 {
+		t.Fatalf("Python indentation change should not hard-reject: %+v", indentChange)
+	}
 }
 
 func TestNearestSnippetFindsMatchingWindow(t *testing.T) {

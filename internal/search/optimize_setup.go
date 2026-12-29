@@ -718,6 +718,7 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 		}
 	}
 	r.hardwareSummary = prof.CompactSummary(1000)
+	r.sum.HardwareSummary = r.hardwareSummary
 	r.applyAdaptiveFlushBytes()
 }
 

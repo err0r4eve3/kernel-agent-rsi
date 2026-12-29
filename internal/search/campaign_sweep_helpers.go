@@ -32,7 +32,10 @@ func expandSweepAssignments(baseSrc string, params map[string][]string, maxTrial
 		if len(out) >= maxTrials {
 			return
 		}
-		rendered := renderTemplate(baseSrc, m)
+		rendered, err := renderTemplate(baseSrc, m)
+		if err != nil {
+			return
+		}
 		h := patch.CanonicalCodeHash(rendered)
 		if seen[h] {
 			return

@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -37,15 +40,57 @@ type loopSnapshot struct {
 	parentID     string
 	parentSource string
 	rec          ActionRecommendation
-	stagedID     string
 }
 
 // buildSnapshotLocked picks the next parent and optimization family recommendation from the archive and bandit.
 func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
+	archName := campaignArchName(r.cfg)
+	holdout := holdoutTask(r.cfg)
+	baselineSHA := ""
+	if len(r.ctrlRaw) > 0 {
+		baselineSHA = hashContent(string(r.ctrlRaw))
+	} else if r.cfg.ControlPath != "" {
+		if raw, rerr := os.ReadFile(r.cfg.ControlPath); rerr == nil && len(raw) > 0 {
+			baselineSHA = hashContent(string(raw))
+		}
+	}
 	var mixed []memory.MixedEffectHit
 	if r.cfg.MemoryStore != nil {
-		if m, err := r.cfg.MemoryStore.FindMixedEffects(); err == nil {
-			mixed = m
+		if m, err := r.cfg.MemoryStore.FindMixedEffects(); err == nil && len(m) > 0 {
+			if eps, eerr := r.cfg.MemoryStore.ListEpisodes(); eerr == nil {
+				eff := memory.EffectiveEpisodes(eps)
+				epByID := make(map[string]memory.Episode, len(eff))
+				for _, ep := range eff {
+					epByID[ep.ID] = ep
+				}
+				var evicted map[string]bool
+				if strings.TrimSpace(r.cfg.MemoryStore.Root) != "" {
+					evicted, _ = kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(filepath.Clean(r.cfg.MemoryStore.Root))))
+				}
+				opts := memory.RecallOptions{
+					Arch:            archName,
+					HoldoutTask:     holdout,
+					AllowCampaignID: r.campaignID,
+					ExcludedIDs:     evicted,
+				}
+				for _, mh := range m {
+					ep, ok := epByID[mh.EpisodeID]
+					if !ok {
+						continue
+					}
+					if okAllow, _ := memory.IsEpisodeAllowed(ep, nil, opts); !okAllow {
+						continue
+					}
+					if archName != "" && strings.TrimSpace(ep.Metadata[memory.MetaArch]) == "" {
+						continue
+					}
+					if baselineSHA != "" && strings.TrimSpace(ep.Metadata[memory.MetaBaselineSHA256]) != "" &&
+						ep.Metadata[memory.MetaBaselineSHA256] != baselineSHA {
+						continue
+					}
+					mixed = append(mixed, mh)
+				}
+			}
 		}
 	}
 	recommend := func(closed *memory.ClosedIndexReport) ActionRecommendation {
@@ -54,10 +99,8 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	rec := recommend(nil)
 	parentID := rec.ParentID
 	var parentNode *Candidate
-	stagedID := ""
 	if staged := r.arch.PeekActiveStaged(); staged != nil {
 		parentNode = staged
-		stagedID = staged.ID
 	} else if esc := r.lh.SelectEscapeParent(r.arch); esc != nil {
 		parentNode = esc
 	} else {
@@ -76,7 +119,11 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	}
 	if r.cfg.MemoryStore != nil {
 		if closed, err := r.cfg.MemoryStore.ClosedIndex(memory.ClosedIndexOptions{
-			ClosedOnly: true, ParentSHA256: hashContent(string(parentBytes)), CurrentSource: string(parentBytes),
+			ClosedOnly:     true,
+			ParentSHA256:   hashContent(string(parentBytes)),
+			CurrentSource:  string(parentBytes),
+			Arch:           archName,
+			BaselineSHA256: baselineSHA,
 		}); err == nil {
 			rec = recommend(&closed)
 		}
@@ -86,7 +133,6 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 		parentID:     parentID,
 		parentSource: string(parentBytes),
 		rec:          rec,
-		stagedID:     stagedID,
 	}
 }
 

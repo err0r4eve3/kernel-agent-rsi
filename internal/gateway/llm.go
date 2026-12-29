@@ -635,7 +635,6 @@ type callError struct {
 	err               error
 	status            int
 	retryable         bool
-	hardQuota         bool
 	malformedToolArgs bool
 	retryAfter        time.Duration
 	hasRetryAfter     bool
@@ -795,7 +794,6 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 			err:               errors.New(msg),
 			status:            hresp.StatusCode,
 			retryable:         retryable,
-			hardQuota:         hardQuota,
 			malformedToolArgs: isMalformedToolArgsError(hresp.StatusCode, errText),
 		}
 		if retryable && (hresp.StatusCode == http.StatusTooManyRequests || hresp.StatusCode == http.StatusServiceUnavailable) {

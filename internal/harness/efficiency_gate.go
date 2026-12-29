@@ -223,20 +223,24 @@ func CheckCandidateEfficiencyGate(
 			label, cand.MissingTokenTasks,
 		)
 	}
-	if base.TotalTokens <= 0 && cand.TotalTokens <= 0 {
-		return true, joint, ""
-	}
 	if paradox := DetectCavemanParadox(base, cand); paradox != "" {
 		if maxCostRatio > 0 && float64(cand.TotalTokens) > maxCostRatio*float64(base.TotalTokens)+1e-9 {
 			return false, joint, fmt.Sprintf("candidate %s rejected (%s)", label, paradox)
 		}
 	}
-	if maxCostRatio > 0 && base.TotalTokens > 0 {
-		ratio := float64(cand.TotalTokens) / float64(base.TotalTokens)
-		if ratio > maxCostRatio+1e-9 {
+	if maxCostRatio > 0 {
+		if base.TotalTokens > 0 {
+			ratio := float64(cand.TotalTokens) / float64(base.TotalTokens)
+			if ratio > maxCostRatio+1e-9 {
+				return false, joint, fmt.Sprintf(
+					"candidate %s exceeded token cost ceiling (ratio=%.3f > %.3f; %d vs %d tokens)",
+					label, ratio, maxCostRatio, cand.TotalTokens, base.TotalTokens,
+				)
+			}
+		} else if base.TokenAccountingComplete && cand.TotalTokens > 0 {
 			return false, joint, fmt.Sprintf(
-				"candidate %s exceeded token cost ceiling (ratio=%.3f > %.3f; %d vs %d tokens)",
-				label, ratio, maxCostRatio, cand.TotalTokens, base.TotalTokens,
+				"candidate %s exceeded token cost ceiling (%d vs 0 verified baseline tokens)",
+				label, cand.TotalTokens,
 			)
 		}
 	}

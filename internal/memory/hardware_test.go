@@ -413,3 +413,65 @@ func TestMergeArchSpecPreservesNumL2Partitions(t *testing.T) {
 		t.Fatalf("expected NumL2Partitions=8 preserved by MergeArchSpec, got %v", merged.NumL2Partitions)
 	}
 }
+
+func TestHardwareStaleRefutedClearsArchSpecAndCorruptProfileErrors(t *testing.T) {
+	st := openTestMemoryStore(t)
+	if _, err := st.AppendEpisode(EpisodeInput{ID: "ep-hw-1", Family: "hardware", Verdict: "GAIN", Summary: "probe"}); err != nil {
+		t.Fatal(err)
+	}
+	fp := EnvFingerprint{
+		Hardware:  HardwareFingerprint{Backend: "cuda", Vendor: "NVIDIA", DeviceName: "RTX 4090", Arch: "sm_89"},
+		Toolchain: ToolchainFingerprint{Compiler: "nvcc", CompilerVersion: "12.4", OffloadArch: "sm_89"},
+	}
+	p, err := st.RecordHardwareMetric("", &fp, HardwareMetric{
+		Key: "ceiling.peak_gflops", Value: 82500, Unit: "GFLOP/s", Scope: HardwareScopeToolchain,
+		Status: HardwareStatusVerified, EpisodeID: "ep-hw-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ArchSpec == nil || p.ArchSpec.PeakGFLOPS == nil || *p.ArchSpec.PeakGFLOPS != 82500 {
+		t.Fatalf("expected initial PeakGFLOPS=82500, got %+v", p.ArchSpec)
+	}
+
+	// DA154: marking the metric refuted (or toolchain stale) must clear stale ArchSpec and stop overriding base.
+	p2, err := st.RecordHardwareMetric(p.ID, nil, HardwareMetric{
+		Key: "ceiling.peak_gflops", Value: 82500, Unit: "GFLOP/s", Scope: HardwareScopeToolchain,
+		Status: HardwareStatusRefuted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.ArchSpec != nil && p2.ArchSpec.PeakGFLOPS != nil {
+		t.Fatalf("expected refuted metric cleared from saved ArchSpec, got %v", *p2.ArchSpec.PeakGFLOPS)
+	}
+	mergedNil := p2.MergeArchSpec(nil)
+	if mergedNil.PeakGFLOPS != nil {
+		t.Fatalf("expected MergeArchSpec(nil) not to surface refuted PeakGFLOPS, got %v", *mergedNil.PeakGFLOPS)
+	}
+	mergedBase := p2.MergeArchSpec(&verify.ArchSpec{PeakGFLOPS: float64Ptr(50000)})
+	if mergedBase.PeakGFLOPS == nil || *mergedBase.PeakGFLOPS != 50000 {
+		t.Fatalf("expected base PeakGFLOPS=50000 preserved, got %v", mergedBase.PeakGFLOPS)
+	}
+	// Toolchain drift via markToolchainStale must also clear stale toolchain ArchSpec fields.
+	staled := markToolchainStale(p)
+	if staled.ArchSpec != nil && staled.ArchSpec.PeakGFLOPS != nil {
+		t.Fatalf("expected markToolchainStale to clear PeakGFLOPS from ArchSpec, got %v", *staled.ArchSpec.PeakGFLOPS)
+	}
+
+	// DA155: corrupt JSON on disk must fail instead of overwriting the profile with a blank record.
+	corruptPath := filepath.Join(st.hardwareDir(), p.ID+".json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordHardwareMetric(p.ID, nil, HardwareMetric{Key: "topology.num_cus", Value: 128}); err == nil {
+		t.Fatalf("expected RecordHardwareMetric to fail on corrupt profile JSON")
+	}
+	if _, err := st.RecordHardwareFinding(p.ID, nil, HardwareFinding{Summary: "new finding"}); err == nil {
+		t.Fatalf("expected RecordHardwareFinding to fail on corrupt profile JSON")
+	}
+	after, err := os.ReadFile(corruptPath)
+	if err != nil || string(after) != "{corrupt-json" {
+		t.Fatalf("expected corrupt profile file untouched on error, got %q (err=%v)", string(after), err)
+	}
+}

@@ -46,10 +46,47 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 	}
 	seed += confirmSeedOffset
 	pruneTried := make(map[string]bool)
+	staleSkipped := make(map[string]bool)
 	for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
 		best, isFallback := r.arch.confirmTarget()
 		if best == nil {
 			return nil
+		}
+		if best.StaleSource != "" {
+			r.mu.Lock()
+			best.Valid = false
+			best.Staged = false
+			best.StagingRemaining = 0
+			best.Verdict = ""
+			best.CaseVerdicts = nil
+			r.arch.rebuildDerived()
+			r.arch.RebuildPerCaseBest()
+			r.mu.Unlock()
+			if !staleSkipped[best.ID] {
+				staleSkipped[best.ID] = true
+				attempt--
+			}
+			continue
+		}
+		if best.SourceHash != "" {
+			diskBytes, rerr := os.ReadFile(best.SourcePath)
+			if rerr != nil || hashContent(string(diskBytes)) != best.SourceHash {
+				r.mu.Lock()
+				best.StaleSource = "source file changed or unreadable before champion confirmation"
+				best.Valid = false
+				best.Staged = false
+				best.StagingRemaining = 0
+				best.Verdict = ""
+				best.CaseVerdicts = nil
+				r.arch.rebuildDerived()
+				r.arch.RebuildPerCaseBest()
+				r.mu.Unlock()
+				if !staleSkipped[best.ID] {
+					staleSkipped[best.ID] = true
+					attempt--
+				}
+				continue
+			}
 		}
 		if best.Confirmed != nil { // by an earlier run on the same state file; a failed one is not valid
 			r.sum.Telemetry.ChampionConfirmed = true

@@ -62,11 +62,11 @@ type CascadeConfig struct {
 
 // CascadeResult captures the richest hotspot profile obtainable on the current host/container.
 type CascadeResult struct {
-	TierUsed    string
-	BackendUsed string
-	Summary     string
-	Reason      string
-	Fallbacks   []string
+	TierUsed    string   `json:"TierUsed"`
+	BackendUsed string   `json:"BackendUsed"`
+	Summary     string   `json:"Summary"`
+	Reason      string   `json:"Reason"`
+	Fallbacks   []string `json:"Fallbacks"`
 }
 
 // RunCascade executes the platform-matched profiler cascade and fuses vendor PMU/timeline hotspot shares
@@ -369,7 +369,21 @@ var (
 	reRatioCompute = regexp.MustCompile(`(?i)\b(?:compute_pct|compute_issue_pct|compute)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
 	reRatioMemory  = regexp.MustCompile(`(?i)\b(?:memory_pct|gmem_wait|gvm_wait_pct|dram_pct)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
 	reRatioSpill   = regexp.MustCompile(`(?i)\bspill(?:_bytes|_op_count)?\s*[:=]\s*([1-9][0-9]*)`)
+	reRatioShmem   = regexp.MustCompile(`(?i)\bshmem_wait\b(?:\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%?)?`)
 )
+
+func hasActiveShmemWait(summary string) bool {
+	for _, m := range reRatioShmem.FindAllStringSubmatch(summary, -1) {
+		if len(m) < 2 || m[1] == "" {
+			return true
+		}
+		var v float64
+		if _, err := fmt.Sscanf(m[1], "%f", &v); err == nil && v > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // PrependBottleneckRatioPrescription folds raw profiler percentages/spills into a single
 // actionable top-line prescription modelled after KernelForge's wait/MFMA triage table.
@@ -382,7 +396,7 @@ func PrependBottleneckRatioPrescription(summary, archHint string) string {
 	if reRatioSpill.MatchString(trimmed) || strings.Contains(low, "register_spill") || strings.Contains(low, "stack spill") {
 		return "[prescription: SPILL_CLIFF] eliminate register/local spills first (tile reduction/K loops dynamically to shorten live ranges, cut tile/regs; avoid full loop unrolling / tl.static_range) before tuning memory\n" + trimmed
 	}
-	if strings.Contains(low, "c600_onchip_l2_wsm_bound") || strings.Contains(low, "bank_conflict") || strings.Contains(low, "shmem_wait") {
+	if strings.Contains(low, "c600_onchip_l2_wsm_bound") || strings.Contains(low, "bank_conflict") || hasActiveShmemWait(trimmed) {
 		return "[prescription: ONCHIP_WSM_L2 ratio=5..10] pad WSM/LDS banks, widen gvmcnt wait distance, or use Direct Fragment Load\n" + trimmed
 	}
 	compMatch := reRatioCompute.FindStringSubmatch(trimmed)
@@ -678,11 +692,17 @@ func diagnoseCycleTraceDir(verifier *verify.Client, cacheDir string) string {
 				if okG {
 					rawMetrics["phase_gmem_wait_pct"] = gmemWait
 				}
-				if okS {
+				if okS && shmemWait > 0 {
 					rawMetrics["phase_shmem_wait_pct"] = shmemWait
 				}
-				line := fmt.Sprintf("cycle_trace[phase_cycles.json]: total=%.0fcyc gmem_wait=%.1f%% shmem_wait=%.1f%% compute=%.1f%% epilogue=%.1f%%",
-					totalCyc, gmemWait, shmemWait, compPct, epiPct)
+				line := fmt.Sprintf("cycle_trace[phase_cycles.json]: total=%.0fcyc", totalCyc)
+				if okG {
+					line += fmt.Sprintf(" gmem_wait=%.1f%%", gmemWait)
+				}
+				if okS && shmemWait > 0 {
+					line += fmt.Sprintf(" shmem_wait=%.1f%%", shmemWait)
+				}
+				line += fmt.Sprintf(" compute=%.1f%% epilogue=%.1f%%", compPct, epiPct)
 				if arep, aerr := verifier.AnalyzeProfile(verify.ProfileAnalyzeRequest{
 					Backend: "custom",
 					Kernels: []verify.ProfileKernelInput{{

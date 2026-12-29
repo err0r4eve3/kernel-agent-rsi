@@ -454,24 +454,12 @@ func extractTextualISAHash(path string) (string, string, bool) {
 	case ".s", ".asm", ".amdgcn":
 		method = "asm-canonical"
 	default:
-		sample := text
-		if len(sample) > 4096 {
-			sample = sample[:4096]
-		}
-		switch {
-		case strings.Contains(sample, ".version ") && strings.Contains(sample, ".target "):
-			method = "ptx-canonical"
-		case strings.Contains(sample, ".visible .entry ") || strings.Contains(sample, ".entry "):
-			method = "ptx-canonical"
-		case strings.Contains(sample, "; ModuleID") || (strings.Contains(sample, "define ") && strings.Contains(sample, "ret ")):
-			method = "mir-canonical"
-		case strings.HasPrefix(strings.TrimSpace(sample), "---") && strings.Contains(sample, "body:"):
-			method = "mir-canonical"
-		default:
+		method = detectTextualISAMethod(text)
+		if method == "" {
 			return "", "", false
 		}
 	}
-	canon := CanonicalizeTextualISA(text)
+	canon := canonicalizeTextualISA(text, method)
 	if canon == "" {
 		return "", "", false
 	}
@@ -479,18 +467,38 @@ func extractTextualISAHash(path string) (string, string, bool) {
 	return hex.EncodeToString(sum[:]), method, true
 }
 
-// CanonicalizeTextualISA strips comments, debug/source metadata directives, blank lines,
-// and horizontal whitespace variance from PTX, LLVM IR, MIR, AMDGCN, or assembly text.
-func CanonicalizeTextualISA(text string) string {
+func detectTextualISAMethod(text string) string {
+	sample := text
+	if len(sample) > 4096 {
+		sample = sample[:4096]
+	}
+	switch {
+	case (strings.Contains(sample, ".version ") && strings.Contains(sample, ".target ")) ||
+		strings.Contains(sample, ".visible .entry ") ||
+		strings.Contains(sample, ".entry "):
+		return "ptx-canonical"
+	case strings.Contains(sample, "; ModuleID") ||
+		(strings.Contains(sample, "define ") && strings.Contains(sample, "ret ")) ||
+		(strings.HasPrefix(strings.TrimSpace(sample), "---") && strings.Contains(sample, "body:")):
+		return "mir-canonical"
+	default:
+		return ""
+	}
+}
+
+func canonicalizeTextualISA(text, method string) string {
 	clean := blockCommentRe.ReplaceAllString(text, "")
+	stripSemicolonComment := method != "ptx-canonical"
 	var out []string
 	for _, rawLine := range strings.Split(clean, "\n") {
 		line := rawLine
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = line[:idx]
 		}
-		if idx := strings.IndexByte(line, ';'); idx >= 0 {
-			line = line[:idx]
+		if stripSemicolonComment {
+			if idx := strings.IndexByte(line, ';'); idx >= 0 {
+				line = line[:idx]
+			}
 		}
 		line = strings.TrimSpace(line)
 		if line == "" {

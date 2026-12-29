@@ -173,4 +173,20 @@ def forward(q, k, v):
 	if !foundStage {
 		t.Fatalf("expected num_stages preserved on loop-bearing @triton.jit, got %+v", DiscoverKnobs(withLoop))
 	}
+
+	// NUM_STAGES referenced in indexing/computation on loop-free @triton.jit must NOT be normalized away.
+	indexedLoopFree := `
+NUM_STAGES = 2
+@triton.jit
+def _indexed(Q, V):
+    q = tl.load(Q + NUM_STAGES)
+    tl.store(V, q)
+
+def forward(q, v):
+    _indexed[(1,)](q, v, num_warps=4, num_stages=1)
+`
+	indexedChanged := strings.Replace(indexedLoopFree, "NUM_STAGES = 2", "NUM_STAGES = 4", 1)
+	if CanonicalTritonEquivHash(indexedLoopFree) == CanonicalTritonEquivHash(indexedChanged) {
+		t.Fatalf("expected NUM_STAGES used in indexing to produce distinct CanonicalTritonEquivHash")
+	}
 }

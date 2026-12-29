@@ -391,7 +391,7 @@ def make_input(case_id: int, seed: int, device: str):
     g = torch.Generator(device=device)
     g.manual_seed(int(seed) ^ (int(case_id) * 2654435761 & 0xFFFFFFFF))
     shape = SHAPES.get(int(case_id), (1024, 1024))
-    return torch.randn(shape, device=device, dtype=torch.float16)
+    return torch.randn(shape, generator=g, device=device, dtype=torch.float16)
 
 
 def ref_fn(x):

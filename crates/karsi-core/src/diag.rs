@@ -1738,9 +1738,12 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
 }
 
 fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
-    let t = tok
+    let mut t = tok
         .trim()
-        .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '{' | '}' | '[' | ']'));
+        .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '{' | '}'));
+    while t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+        t = &t[1..t.len() - 1];
+    }
     if t.is_empty() {
         return Vec::new();
     }
@@ -1886,7 +1889,8 @@ fn canonical_assoc_stem(op: &str) -> String {
 
 fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
     let re_tok =
-        Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|[vas]\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)").unwrap();
+        Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|\b(?:mt|st|[vasr])\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)")
+            .unwrap();
     for m in re_tok.find_iter(seg) {
         for r in expand_reg_token(m.as_str(), format) {
             if !out.contains(&r) {
@@ -1894,6 +1898,36 @@ fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+fn is_reg_range_bracket(operand: &str, bracket_start: usize, bracket_end: usize) -> bool {
+    let inner = operand
+        .get(bracket_start + 1..bracket_end - 1)
+        .unwrap_or("");
+    let Some((lo, hi)) = inner.split_once(':') else {
+        return false;
+    };
+    if lo.is_empty()
+        || hi.is_empty()
+        || !lo.chars().all(|c| c.is_ascii_digit())
+        || !hi.chars().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let prefix = &operand[..bracket_start];
+    let p_low = prefix.to_ascii_lowercase();
+    let ends_with_reg_pfx = ["mt", "st", "v", "a", "s", "r"].iter().any(|pfx| {
+        if let Some(before) = p_low.strip_suffix(pfx) {
+            before
+                .chars()
+                .next_back()
+                .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(true)
+        } else {
+            false
+        }
+    });
+    ends_with_reg_pfx
 }
 
 fn parse_inst_regs(
@@ -1930,9 +1964,24 @@ fn parse_inst_regs(
     } else {
         trimmed
     };
-    let (op_raw, rest) = match after_pred.split_once(char::is_whitespace) {
-        Some((o, r)) => (o, r.trim()),
-        None => (after_pred, ""),
+    let (op_raw, rest) = if let Some(paren_idx) = after_pred.find('(') {
+        let ws_idx = after_pred.find(char::is_whitespace);
+        if ws_idx.map(|w| paren_idx < w).unwrap_or(true) {
+            let args = after_pred[paren_idx + 1..]
+                .trim()
+                .strip_suffix(')')
+                .unwrap_or(after_pred[paren_idx + 1..].trim());
+            (&after_pred[..paren_idx], args.trim())
+        } else if let Some((o, r)) = after_pred.split_once(char::is_whitespace) {
+            (o, r.trim())
+        } else {
+            (after_pred, "")
+        }
+    } else {
+        match after_pred.split_once(char::is_whitespace) {
+            Some((o, r)) => (o, r.trim()),
+            None => (after_pred, ""),
+        }
     };
     let op = op_raw.to_ascii_lowercase();
     if rest.is_empty()
@@ -1984,12 +2033,22 @@ fn parse_inst_regs(
         }
         if matches!(unit, IrUnit::MemLoad | IrUnit::MemStore) {
             let mut matched_addr = false;
+            let mut outside = String::new();
+            let mut last_end = 0usize;
             for bm in re_bracket.find_iter(operand) {
+                if bm.as_str().starts_with('[')
+                    && is_reg_range_bracket(operand, bm.start(), bm.end())
+                {
+                    continue;
+                }
                 matched_addr = true;
+                outside.push_str(&operand[last_end..bm.start()]);
+                outside.push(' ');
+                last_end = bm.end();
                 extract_regs_from_segment(bm.as_str(), format, &mut addr_reads);
             }
             if matched_addr {
-                let outside = re_bracket.replace_all(operand, " ");
+                outside.push_str(&operand[last_end..]);
                 extract_regs_from_segment(&outside, format, &mut data_reads);
             } else if format == "amdgcn"
                 && operand.trim_start().to_ascii_lowercase().starts_with("s[")
@@ -3339,12 +3398,23 @@ s_add_u32 s4, s4, 16
         let addr_rep = diagnose_lowered_ir(amdgcn_addr, None);
         assert_eq!(addr_rep.format, "amdgcn");
         assert_eq!(
+            addr_rep.unique_phys_regs, 8,
+            "expected v0,v1,v10,v11,v12,v13,s4,s5 extracted: {addr_rep:?}"
+        );
+        assert_eq!(
             addr_rep.false_war_count, 0,
             "scalar base should not trigger WAR: {addr_rep:?}"
         );
         assert_eq!(
             addr_rep.false_waw_count, 0,
             "scalar base should not trigger WAW: {addr_rep:?}"
+        );
+
+        let mut maca_regs = Vec::new();
+        extract_regs_from_segment("mt[0:3], st[4:5], v[1:2]", "maca_asm", &mut maca_regs);
+        assert_eq!(
+            maca_regs,
+            vec!["mt0", "mt1", "mt2", "mt3", "st4", "st5", "v1", "v2"]
         );
     }
 

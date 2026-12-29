@@ -316,3 +316,54 @@ func TestBundleSkipsUnsourcedPositivesAndRollsBackOnError(t *testing.T) {
 		t.Fatalf("retry %+v %v", rep, err)
 	}
 }
+
+func TestBundlePreservesPairedJSONForPerCaseCoverageAndMixedEffects(t *testing.T) {
+	ctx := t.Context()
+	src, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	pairedMixed := []byte(`{"rows":[],"verdicts":[{"case":7,"verdict":"GAIN"},{"case":8,"verdict":"REGRESSION"}]}`)
+	if _, err := src.AppendEpisode(EpisodeInput{
+		ID:         "ep-mix-bundle",
+		Kind:       "experiment",
+		Cases:      []string{"7", "8"},
+		Family:     "tile-reuse",
+		Verdict:    "GAIN",
+		Summary:    "mixed across shapes",
+		PairedJSON: pairedMixed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := ExportExperienceBundle(ctx, src, nil, BundleOptions{})
+	if err != nil {
+		t.Fatalf("ExportExperienceBundle: %v", err)
+	}
+	if len(bundle.Episodes) != 1 || bundle.Episodes[0].PairedJSON == "" {
+		t.Fatalf("expected paired_json exported in bundle episode, got %+v", bundle.Episodes)
+	}
+	dst, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	rep, err := ImportExperienceBundle(ctx, dst, nil, bundle)
+	if err != nil || rep.ImportedEpisodes != 1 {
+		t.Fatalf("ImportExperienceBundle: %+v err=%v", rep, err)
+	}
+	mixed, err := dst.FindMixedEffects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mixed) != 1 || mixed[0].EpisodeID != "ep-mix-bundle" {
+		t.Fatalf("expected FindMixedEffects to recover ep-mix-bundle after import, got %+v", mixed)
+	}
+	closed, err := dst.ClosedIndex(ClosedIndexOptions{ClosedOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.Matrix["tile-reuse"]["8"] != "CLOSED_REFUTED" {
+		t.Fatalf("expected case 8 CLOSED_REFUTED in imported store, got %+v", closed.Matrix)
+	}
+}

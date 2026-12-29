@@ -36,7 +36,10 @@ func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 		if ok, _ := checkStaticFeasibility(params, t.cfg.Space, t.cfg.ArchSpec); !ok {
 			continue
 		}
-		src := renderTemplate(t.tmpl, params)
+		src, err := renderTemplate(t.tmpl, params)
+		if err != nil {
+			continue
+		}
 		if seen[src] {
 			continue
 		}

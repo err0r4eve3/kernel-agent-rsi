@@ -14,17 +14,17 @@ import (
 )
 
 type PlaybookBullet struct {
-	ID               string
-	Scope            string
-	Section          string
-	Content          string
-	ContentHash      string
-	HelpfulCount     int
-	HarmfulCount     int
-	Active           bool
-	LastCampaignID   string
-	LastSubmissionID string
-	UpdatedAt        string
+	ID               string `json:"ID"`
+	Scope            string `json:"Scope"`
+	Section          string `json:"Section"`
+	Content          string `json:"Content"`
+	ContentHash      string `json:"ContentHash"`
+	HelpfulCount     int    `json:"HelpfulCount"`
+	HarmfulCount     int    `json:"HarmfulCount"`
+	Active           bool   `json:"Active"`
+	LastCampaignID   string `json:"LastCampaignID"`
+	LastSubmissionID string `json:"LastSubmissionID"`
+	UpdatedAt        string `json:"UpdatedAt"`
 }
 
 // PlaybookDelta describes one incremental update against playbook_bullets (never wholesale rewrite).
@@ -57,44 +57,65 @@ type ActiveContextRequest struct {
 	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted IDs (bare, "exp:", "pair:", or "pb-" prefixed)
 }
 
-func (d *DB) heldOutCampaigns(ctx context.Context, holdoutTask string) map[string]bool {
+func (d *DB) heldOutCampaigns(ctx context.Context, holdoutTask string) (map[string]bool, error) {
 	hold := verify.CanonicalTaskName(holdoutTask)
 	if d == nil || d.sql == nil || hold == "" {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]bool)
 	rows, err := d.sql.QueryContext(ctx, `SELECT campaign_id, config_json FROM campaign_contracts`)
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("query campaign_contracts for holdout %q: %w", holdoutTask, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var cid, cfgJSON string
-		if rows.Scan(&cid, &cfgJSON) != nil {
-			continue
+		if err := rows.Scan(&cid, &cfgJSON); err != nil {
+			return nil, fmt.Errorf("scan campaign_contracts for holdout %q: %w", holdoutTask, err)
 		}
 		if verify.CanonicalTaskName(cid) == hold {
 			out[cid] = true
 			continue
 		}
+		if strings.TrimSpace(cfgJSON) == "" {
+			continue
+		}
 		var doc struct {
 			ControlPath string `json:"control_path"`
 			TaskName    string `json:"task_name"`
+			PascalCtrl  string `json:"ControlPath"`
+			PascalTask  string `json:"TaskName"`
 			Optimize    struct {
 				ControlPath string `json:"control_path"`
 				TaskName    string `json:"task_name"`
+				PascalCtrl  string `json:"ControlPath"`
+				PascalTask  string `json:"TaskName"`
 			} `json:"optimize"`
+			PascalOpt struct {
+				ControlPath string `json:"control_path"`
+				TaskName    string `json:"task_name"`
+				PascalCtrl  string `json:"ControlPath"`
+				PascalTask  string `json:"TaskName"`
+			} `json:"Optimize"`
 		}
-		if json.Unmarshal([]byte(cfgJSON), &doc) == nil {
-			for _, cand := range []string{doc.TaskName, doc.ControlPath, doc.Optimize.TaskName, doc.Optimize.ControlPath} {
-				if cand != "" && verify.CanonicalTaskName(cand) == hold {
-					out[cid] = true
-					break
-				}
+		if err := json.Unmarshal([]byte(cfgJSON), &doc); err != nil {
+			return nil, fmt.Errorf("decode campaign_contracts config_json for %q: %w", cid, err)
+		}
+		for _, cand := range []string{
+			doc.TaskName, doc.ControlPath, doc.PascalTask, doc.PascalCtrl,
+			doc.Optimize.TaskName, doc.Optimize.ControlPath, doc.Optimize.PascalTask, doc.Optimize.PascalCtrl,
+			doc.PascalOpt.TaskName, doc.PascalOpt.ControlPath, doc.PascalOpt.PascalTask, doc.PascalOpt.PascalCtrl,
+		} {
+			if cand != "" && verify.CanonicalTaskName(cand) == hold {
+				out[cid] = true
+				break
 			}
 		}
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate campaign_contracts for holdout %q: %w", holdoutTask, err)
+	}
+	return out, nil
 }
 
 // PlaybookTransferRequest configures applicability-screened cross-campaign playbook warm-start.
@@ -125,9 +146,9 @@ type ActiveContextResult struct {
 	PairIDs       []int64
 	EdgesIncluded int
 	BulletsUsed   int
-	BulletIDs     []string
-	ExperienceIDs []string
-	Truncated     bool
+	BulletIDs     []string `json:"BulletIDs"`
+	ExperienceIDs []string `json:"ExperienceIDs"`
+	Truncated     bool     `json:"Truncated"`
 }
 
 func IsPositivePlaybookSection(section string) bool {
@@ -391,7 +412,10 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		return true
 	}
 
-	heldOut := d.heldOutCampaigns(ctx, req.HoldoutTask)
+	heldOut, err := d.heldOutCampaigns(ctx, req.HoldoutTask)
+	if err != nil {
+		return out, err
+	}
 	holdCanon := verify.CanonicalTaskName(req.HoldoutTask)
 	holdLow := strings.ToLower(holdCanon)
 
@@ -495,6 +519,29 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 			if req.ExcludedExperienceIDs[bl.ID] || heldOut[bl.LastCampaignID] ||
 				(holdCanon != "" && bl.LastCampaignID != "" && verify.CanonicalTaskName(bl.LastCampaignID) == holdCanon) {
 				continue
+			}
+			if bl.LastSubmissionID != "" && req.ExcludedExperienceIDs[bl.LastSubmissionID] {
+				continue
+			}
+			if srcID, ok := strings.CutPrefix(bl.LastSubmissionID, "src:"); ok && srcID != "" {
+				if req.ExcludedExperienceIDs[srcID] {
+					continue
+				}
+				var srcActive int
+				var srcCamp, srcSub string
+				serr := d.sql.QueryRowContext(ctx,
+					`SELECT active, last_campaign_id, last_submission_id FROM playbook_bullets WHERE id = ?`,
+					srcID,
+				).Scan(&srcActive, &srcCamp, &srcSub)
+				if serr == nil {
+					if srcActive == 0 || heldOut[srcCamp] ||
+						(holdCanon != "" && srcCamp != "" && verify.CanonicalTaskName(srcCamp) == holdCanon) ||
+						(srcSub != "" && req.ExcludedExperienceIDs[srcSub]) {
+						continue
+					}
+				} else if !errors.Is(serr, sql.ErrNoRows) {
+					return out, serr
+				}
 			}
 			if holdLow != "" && strings.Contains(strings.ToLower(bl.Content), holdLow) {
 				continue
@@ -673,12 +720,15 @@ func extractExplicitArchMarkers(lowerContent string) []string {
 	}
 	for _, pfx := range []string{"on [", "avoid [", "gain ["} {
 		searchFrom := 0
-		for {
+		for searchFrom < len(lowerContent) {
 			idx := strings.Index(lowerContent[searchFrom:], pfx)
 			if idx < 0 {
 				break
 			}
 			start := searchFrom + idx + len(pfx)
+			if start >= len(lowerContent) {
+				break
+			}
 			end := strings.IndexByte(lowerContent[start:], ']')
 			if end > 0 && end <= 40 {
 				add(lowerContent[start : start+end])
@@ -834,7 +884,7 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 			continue
 		}
 		rows, err := d.sql.QueryContext(ctx, `
-			SELECT id, scope, section, content, content_hash, helpful_count, harmful_count, active, updated_at
+			SELECT id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
 			FROM playbook_bullets
 			WHERE active = 1 AND scope = ?
 			ORDER BY (helpful_count - 2 * harmful_count) DESC, helpful_count DESC, updated_at DESC
@@ -846,7 +896,7 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 		for rows.Next() {
 			var b PlaybookBullet
 			var act int
-			if err := rows.Scan(&b.ID, &b.Scope, &b.Section, &b.Content, &b.ContentHash, &b.HelpfulCount, &b.HarmfulCount, &act, &b.UpdatedAt); err != nil {
+			if err := rows.Scan(&b.ID, &b.Scope, &b.Section, &b.Content, &b.ContentHash, &b.HelpfulCount, &b.HarmfulCount, &act, &b.LastCampaignID, &b.LastSubmissionID, &b.UpdatedAt); err != nil {
 				_ = rows.Close()
 				return rep, err
 			}
@@ -902,12 +952,20 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 		for _, c := range pool {
 			ch := normalizeContentHash(c.b.Content)
 			id := fmt.Sprintf("pb-%s-prov-%s", scopeTag, ch[:10])
+			srcCamp := strings.TrimSpace(c.b.LastCampaignID)
+			if srcCamp == "" && c.b.Scope != "" && c.b.Scope != "global" {
+				srcCamp = c.b.Scope
+			}
+			srcRef := "src:" + c.b.ID
+			if strings.HasPrefix(c.b.LastSubmissionID, "src:") {
+				srcRef = c.b.LastSubmissionID
+			}
 			res, err := conn.ExecContext(ctx, `
 				INSERT INTO playbook_bullets (
-					id, scope, section, content, content_hash, helpful_count, harmful_count, active, updated_at
-				) VALUES (?, ?, 'provisional', ?, ?, 0, 0, 1, ?)
+					id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
+				) VALUES (?, ?, 'provisional', ?, ?, 0, 0, 1, ?, ?, ?)
 				ON CONFLICT(scope, section, content_hash) DO NOTHING`,
-				id, target, c.b.Content, ch, ts,
+				id, target, c.b.Content, ch, srcCamp, srcRef, ts,
 			)
 			if err != nil {
 				return err
@@ -944,7 +1002,7 @@ func (d *DB) MigrateUnknownArch(ctx context.Context, archTag string) (ArchMigrat
 	ts := nowUTC()
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		rows, err := conn.QueryContext(ctx, `
-			SELECT id, scope, section, content, helpful_count, harmful_count
+			SELECT id, scope, section, content, helpful_count, harmful_count, active
 			FROM playbook_bullets
 			WHERE content LIKE '%[unknown-arch]%'`)
 		if err != nil {
@@ -952,12 +1010,12 @@ func (d *DB) MigrateUnknownArch(ctx context.Context, archTag string) (ArchMigrat
 		}
 		type pbRow struct {
 			id, scope, section, content string
-			helpful, harmful            int
+			helpful, harmful, active    int
 		}
 		var targets []pbRow
 		for rows.Next() {
 			var r pbRow
-			if err := rows.Scan(&r.id, &r.scope, &r.section, &r.content, &r.helpful, &r.harmful); err != nil {
+			if err := rows.Scan(&r.id, &r.scope, &r.section, &r.content, &r.helpful, &r.harmful, &r.active); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -978,9 +1036,50 @@ func (d *DB) MigrateUnknownArch(ctx context.Context, archTag string) (ArchMigrat
 			if err == nil && existingID != "" {
 				if _, err := conn.ExecContext(ctx, `
 					UPDATE playbook_bullets
-					SET helpful_count = helpful_count + ?, harmful_count = harmful_count + ?, updated_at = ?
+					SET helpful_count = helpful_count + ?, harmful_count = harmful_count + ?,
+					    active = CASE WHEN ? = 1 THEN 1 ELSE active END,
+					    updated_at = ?
 					WHERE id = ?`,
-					r.helpful, r.harmful, ts, existingID); err != nil {
+					r.helpful, r.harmful, r.active, ts, existingID); err != nil {
+					return err
+				}
+				provRows, err := conn.QueryContext(ctx, `
+					SELECT campaign_id, evidence_id, created_at, revoked_at
+					FROM experience_provenance
+					WHERE kind = 'bullet' AND item_id = ?`, r.id)
+				if err != nil {
+					return err
+				}
+				type provRow struct{ campID, evID, createdAt, revokedAt string }
+				var provs []provRow
+				for provRows.Next() {
+					var pr provRow
+					if err := provRows.Scan(&pr.campID, &pr.evID, &pr.createdAt, &pr.revokedAt); err != nil {
+						_ = provRows.Close()
+						return err
+					}
+					provs = append(provs, pr)
+				}
+				if err := errors.Join(provRows.Err(), provRows.Close()); err != nil {
+					return err
+				}
+				for _, pr := range provs {
+					if _, err := conn.ExecContext(ctx, `
+						INSERT INTO experience_provenance (campaign_id, evidence_id, kind, item_id, created_at, revoked_at)
+						VALUES (?, ?, 'bullet', ?, ?, ?)
+						ON CONFLICT(campaign_id, evidence_id, kind, item_id) DO UPDATE SET
+						    revoked_at = CASE WHEN experience_provenance.revoked_at = '' OR excluded.revoked_at = '' THEN '' ELSE experience_provenance.revoked_at END`,
+						pr.campID, pr.evID, existingID, pr.createdAt, pr.revokedAt); err != nil {
+						return err
+					}
+				}
+				if _, err := conn.ExecContext(ctx, `DELETE FROM experience_provenance WHERE kind = 'bullet' AND item_id = ?`, r.id); err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE playbook_bullets SET last_submission_id = ?, updated_at = ?
+					WHERE section = 'provisional' AND last_submission_id = ?`,
+					"src:"+existingID, ts, "src:"+r.id); err != nil {
 					return err
 				}
 				if _, err := conn.ExecContext(ctx, `DELETE FROM playbook_bullets WHERE id = ?`, r.id); err != nil {

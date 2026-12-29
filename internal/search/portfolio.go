@@ -246,6 +246,10 @@ func (b *Bandit) RecommendNext(
 	}
 
 	// Prioritize the first unattempted open mixed-effects shape specialization clue.
+	caseSet := make(map[int]bool, len(cases))
+	for _, cid := range cases {
+		caseSet[cid] = true
+	}
 	for _, mh := range mixed {
 		if b.AttemptedMixed != nil && b.AttemptedMixed[mh.EpisodeID] {
 			continue
@@ -254,7 +258,9 @@ func (b *Bandit) RecommendNext(
 		for _, cs := range mh.GainCases {
 			var cid int
 			if _, err := fmt.Sscanf(cs, "%d", &cid); err == nil {
-				gCases = append(gCases, cid)
+				if len(caseSet) == 0 || caseSet[cid] {
+					gCases = append(gCases, cid)
+				}
 			}
 		}
 		if len(gCases) > 0 {

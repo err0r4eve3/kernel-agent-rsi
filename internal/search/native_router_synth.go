@@ -89,7 +89,6 @@ var (
 )
 
 type nativeParam struct {
-	raw    string
 	name   string
 	isSize bool
 }
@@ -136,7 +135,7 @@ func parseNativeParams(raw string) ([]nativeParam, bool) {
 		typePart := strings.TrimSpace(strings.TrimSuffix(decl, name))
 		isPtr := strings.Contains(typePart, "*") || strings.Contains(p, "[")
 		isSize := !isPtr && nativeIntTypeRe.MatchString(typePart)
-		out = append(out, nativeParam{raw: p, name: name, isSize: isSize})
+		out = append(out, nativeParam{name: name, isSize: isSize})
 	}
 	return out, true
 }

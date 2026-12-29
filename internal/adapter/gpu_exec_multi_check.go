@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -52,12 +53,27 @@ func errBatchOracleOut() error {
 // prepareChecks locates pass stamps and seeds the per-case verdict maps.
 func (r *multiRun) prepareChecks() {
 	binaryID := binaryIdentity(r.srcSHA, r.nativeSig)
+	activeCheck := r.spec.CheckMultiCmd
+	if len(activeCheck) == 0 {
+		activeCheck = r.spec.CheckCmd
+	}
+	activeRef := r.spec.ReferenceMultiCmd
+	if len(activeRef) == 0 {
+		activeRef = r.spec.ReferenceCmd
+	}
+	if r.usesOracleDir() {
+		r.oracleDir = filepath.Join(oracleDirIn(r.evalStateDir), oracleScopeKey(binaryID, *r.mode, r.checkFP, activeCheck, activeRef, r.spec.SanitizerCmd))
+		if r.baseVars != nil {
+			r.baseVars["oracle_dir"] = r.oracleDir
+		}
+		_ = os.MkdirAll(r.oracleDir, 0o755)
+	}
 	r.checkStamps = map[int]string{}
 	r.checkCachedMap = map[int]bool{}
 	r.oraclePaths = map[int]string{}
 	for _, cid := range r.cases {
 		cSeed := *r.seed + cid
-		stamp, oracle := checkStampPaths(r.evalStateDir, checkStampKey(binaryID, cid, *r.mode, cSeed, r.checkFP, r.spec.CheckCmd, r.spec.SanitizerCmd))
+		stamp, oracle := checkStampPaths(r.evalStateDir, checkStampKey(binaryID, cid, *r.mode, cSeed, r.checkFP, activeCheck, activeRef, r.spec.SanitizerCmd))
 		if r.usesOracleDir() { // file name convention of check_multi_cmd harnesses
 			oracle = batchOraclePath(r.oracleDir, cid, cSeed)
 		}
@@ -162,11 +178,57 @@ func (r *multiRun) checkBatch() error {
 		if len(targets) == 0 {
 			targets = r.uncached
 		}
+		failed := make(map[int]bool, len(targets))
 		for _, cid := range targets {
+			failed[cid] = true
 			r.reject(cid, classifyCheckErrorStage(diag), diag)
+		}
+		passedByResult := parseBatchCheckPassedCases(kOut, kErr, r.uncached)
+		for _, cid := range r.uncached {
+			if failed[cid] {
+				continue
+			}
+			verifiedPass := passedByResult[cid] || (r.usesOracleDir() && nonEmptyFile(r.oraclePaths[cid]))
+			if !verifiedPass {
+				r.reject(cid, "check", "batch check failed before verifying case: "+diag)
+			}
 		}
 	}
 	return nil
+}
+
+// parseBatchCheckPassedCases extracts per-case passed=true proofs from structured JSON lines
+// emitted by complete-traversal batch checkers (e.g. {"results":[{"case":1,"passed":true},...]}).
+func parseBatchCheckPassedCases(stdout, stderr []byte, uncached []int) map[int]bool {
+	out := map[int]bool{}
+	allow := make(map[int]bool, len(uncached))
+	for _, cid := range uncached {
+		allow[cid] = true
+	}
+	nonFinite := strings.NewReplacer(": Infinity", ": null", ": -Infinity", ": null", ": NaN", ": null", ":Infinity", ":null", ":-Infinity", ":null", ":NaN", ":null")
+	for _, stream := range [][]byte{stdout, stderr} {
+		for _, ln := range strings.Split(strings.TrimSpace(string(stream)), "\n") {
+			ln = strings.TrimSpace(ln)
+			if !strings.HasPrefix(ln, "{") {
+				continue
+			}
+			ln = nonFinite.Replace(ln)
+			var doc struct {
+				Results []struct {
+					Case   int  `json:"case"`
+					Passed bool `json:"passed"`
+				} `json:"results"`
+			}
+			if json.Unmarshal([]byte(ln), &doc) == nil && len(doc.Results) > 0 {
+				for _, item := range doc.Results {
+					if allow[item.Case] && item.Passed {
+						out[item.Case] = true
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (r *multiRun) checkEach() error {

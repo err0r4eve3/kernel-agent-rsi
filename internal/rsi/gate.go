@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -133,11 +135,11 @@ func CreateSandboxOutsideHome() (string, bool, error) {
 	return absDir, outside, nil
 }
 
-func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
+func evalCaseAgainstStore(st *memory.Store, c ReplayCase) (bool, error) {
 	if c.Kind == "verdict_eval" {
 		eps, err := st.ListEpisodes()
 		if err != nil {
-			return false
+			return false, err
 		}
 		q := strings.ToLower(c.Query)
 		for _, ep := range eps {
@@ -145,14 +147,14 @@ func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
 				continue
 			}
 			if c.ExpectedVerdict == "" || strings.EqualFold(ep.Verdict, c.ExpectedVerdict) {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 	hits, err := st.Recall(c.Query, 5)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var sb strings.Builder
 	for _, h := range hits {
@@ -171,12 +173,12 @@ func evalCaseAgainstStore(st *memory.Store, c ReplayCase) bool {
 	}
 	hay := strings.ToLower(sb.String())
 	if c.Contains != "" && !strings.Contains(hay, strings.ToLower(c.Contains)) {
-		return false
+		return false, nil
 	}
 	if c.Excludes != "" && strings.Contains(hay, strings.ToLower(c.Excludes)) {
-		return false
+		return false, nil
 	}
-	return len(hits) > 0 || (c.Contains == "" && c.Excludes != "")
+	return len(hits) > 0 || (c.Contains == "" && c.Excludes != ""), nil
 }
 
 // RunGate evaluates staged notes in an isolated sandbox outside $HOME across
@@ -262,8 +264,12 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		return rec, err
 	}
 	for _, name := range liveNames {
-		_ = os.WriteFile(filepath.Join(baseDir, "notes", name), []byte(liveNotes[name]), 0o644)
-		_ = os.WriteFile(filepath.Join(candDir, "notes", name), []byte(liveNotes[name]), 0o644)
+		if err := os.WriteFile(filepath.Join(baseDir, "notes", name), []byte(liveNotes[name]), 0o644); err != nil {
+			return rec, fmt.Errorf("copy note %s to baseline sandbox: %w", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(candDir, "notes", name), []byte(liveNotes[name]), 0o644); err != nil {
+			return rec, fmt.Errorf("copy note %s to candidate sandbox: %w", name, err)
+		}
 	}
 
 	// Lint & overlay every staged candidate note via Rust memlint.
@@ -298,7 +304,9 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("memlint failed on %s (%d error(s))", ent.Name(), lrep.ErrorCount))
 			continue
 		}
-		_ = os.WriteFile(filepath.Join(candDir, "notes", ent.Name()), b, 0o644)
+		if err := os.WriteFile(filepath.Join(candDir, "notes", ent.Name()), b, 0o644); err != nil {
+			return rec, fmt.Errorf("stage candidate note %s into sandbox: %w", ent.Name(), err)
+		}
 	}
 
 	// Enforce Ratchet non-divergence (active capacity cap C, N_min negative-contribution eviction,
@@ -308,31 +316,33 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	for i, it := range ratchetPool {
 		seenRatchet[it.ID] = i
 	}
-	if candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes")); rerr == nil {
-		for _, ce := range candEntries {
-			if ce.IsDir() || !strings.HasSuffix(ce.Name(), ".md") {
-				continue
+	candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes"))
+	if rerr != nil {
+		return rec, fmt.Errorf("read candidate sandbox notes: %w", rerr)
+	}
+	for _, ce := range candEntries {
+		if ce.IsDir() || !strings.HasSuffix(ce.Name(), ".md") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(candDir, "notes", ce.Name()))
+		if err != nil {
+			return rec, err
+		}
+		id := strings.TrimSuffix(ce.Name(), ".md")
+		_, staged := rec.StagedHashes[ce.Name()]
+		isFresh := staged && string(b) != liveNotes[ce.Name()]
+		if idx, ok := seenRatchet[id]; ok {
+			ratchetPool[idx].fresh = ratchetPool[idx].fresh || isFresh
+			if ratchetPool[idx].LastUpdated == "" {
+				ratchetPool[idx].LastUpdated = verifiedDate(string(b))
 			}
-			b, err := os.ReadFile(filepath.Join(candDir, "notes", ce.Name()))
-			if err != nil {
-				return rec, err
-			}
-			id := strings.TrimSuffix(ce.Name(), ".md")
-			_, staged := rec.StagedHashes[ce.Name()]
-			isFresh := staged && string(b) != liveNotes[ce.Name()]
-			if idx, ok := seenRatchet[id]; ok {
-				ratchetPool[idx].fresh = ratchetPool[idx].fresh || isFresh
-				if ratchetPool[idx].LastUpdated == "" {
-					ratchetPool[idx].LastUpdated = verifiedDate(string(b))
-				}
-			} else {
-				seenRatchet[id] = len(ratchetPool)
-				ratchetPool = append(ratchetPool, RatchetItem{
-					ID:          id,
-					LastUpdated: verifiedDate(string(b)),
-					fresh:       isFresh,
-				})
-			}
+		} else {
+			seenRatchet[id] = len(ratchetPool)
+			ratchetPool = append(ratchetPool, RatchetItem{
+				ID:          id,
+				LastUpdated: verifiedDate(string(b)),
+				fresh:       isFresh,
+			})
 		}
 	}
 	if _, evicted, rerr := RatchetEvict(ratchetPool, cfg.Ratchet, cfg.JudgeFalsePositiveRate); rerr != nil {
@@ -345,7 +355,9 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 				rec.RatchetReasons = make(map[string]string)
 			}
 			rec.RatchetReasons[ev.ID] = ev.EvictReason
-			_ = os.Remove(filepath.Join(candDir, "notes", ev.ID+".md"))
+			if err := os.Remove(filepath.Join(candDir, "notes", ev.ID+".md")); err != nil && !os.IsNotExist(err) {
+				return rec, fmt.Errorf("evict candidate note %s from sandbox: %w", ev.ID, err)
+			}
 		}
 	}
 
@@ -361,9 +373,24 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 
 	// Evaluate all 3 arms across ReplayCases.
 	for _, c := range cfg.Cases {
-		bp := evalCaseAgainstStore(baseStore, c)
-		cp := evalCaseAgainstStore(candStore, c)
-		np := evalCaseAgainstStore(emptyStore, c)
+		bp, err := evalCaseAgainstStore(baseStore, c)
+		if err != nil {
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("baseline eval case %q failed: %v", c.ID, err))
+			return rec, fmt.Errorf("baseline eval case %q: %w", c.ID, err)
+		}
+		cp, err := evalCaseAgainstStore(candStore, c)
+		if err != nil {
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate eval case %q failed: %v", c.ID, err))
+			return rec, fmt.Errorf("candidate eval case %q: %w", c.ID, err)
+		}
+		np, err := evalCaseAgainstStore(emptyStore, c)
+		if err != nil {
+			rec.Passed = false
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("no_memory eval case %q failed: %v", c.ID, err))
+			return rec, fmt.Errorf("no_memory eval case %q: %w", c.ID, err)
+		}
 		inv := cfg.RequireNoMemoryFail && np
 		reg := bp && !cp
 		if bp {
@@ -395,7 +422,8 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		})
 	}
 
-	if !hasUsableReplay(rec.Outcomes) {
+	pureRemoval := len(cfg.Cases) == 0 && len(rec.RemovedNotes) > 0 && len(rec.RemovedNotes) == len(rec.StagedHashes) && len(rec.RatchetEvicted) == 0
+	if !pureRemoval && !hasUsableReplay(rec.Outcomes) {
 		rec.Passed = false
 		rec.Reasons = append(rec.Reasons, "no usable replay case; the notes stay staged only")
 	}
@@ -406,9 +434,14 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	}
 
 	gatesDir := filepath.Join(live.Root, "gates")
-	_ = os.MkdirAll(gatesDir, 0o755)
-	rb, _ := json.MarshalIndent(rec, "", "  ")
-	if err := os.WriteFile(filepath.Join(gatesDir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
+	if err := os.MkdirAll(gatesDir, 0o755); err != nil {
+		return rec, err
+	}
+	rb, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return rec, err
+	}
+	if err := proc.WriteFileAtomic(filepath.Join(gatesDir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
 		return rec, err
 	}
 	return rec, nil
@@ -424,6 +457,15 @@ func isSafeRunID(id string) bool {
 
 // Apply promotes a gate-PASSED staging run into live L1 notes, taking a backup for Rollback.
 func Apply(live *memory.Store, runID string) error {
+	unlock, err := acquireDreamLock(live.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return applyLocked(live, runID)
+}
+
+func applyLocked(live *memory.Store, runID string) error {
 	if !isSafeRunID(runID) {
 		return fmt.Errorf("invalid runID %q", runID)
 	}
@@ -439,11 +481,8 @@ func Apply(live *memory.Store, runID string) error {
 	if !rec.Passed {
 		return fmt.Errorf("refusing to apply run %q: gate did not pass (%v)", runID, rec.Reasons)
 	}
-	if !hasUsableReplay(rec.Outcomes) {
-		return fmt.Errorf("refusing to apply run %q: the gate receipt has no usable replay case", runID)
-	}
 
-	// Verify staged files were not modified or added between Gate and Apply BEFORE taking a backup.
+	// Verify staged files once into memory BEFORE taking a backup, eliminating TOCTOU re-reads.
 	evictedSet := make(map[string]bool, len(rec.RatchetEvicted))
 	for _, id := range rec.RatchetEvicted {
 		if !isSafeRunID(id) {
@@ -452,6 +491,7 @@ func Apply(live *memory.Store, runID string) error {
 		evictedSet[id+".md"] = true
 	}
 	stagedNotesDir := filepath.Join(rec.StagingDir, "notes")
+	verifiedNotes := make(map[string][]byte, len(rec.StagedHashes))
 	for name, wantHash := range rec.StagedHashes {
 		if !isSafeRunID(name) {
 			return fmt.Errorf("unsafe staged note name %q in gate receipt", name)
@@ -463,18 +503,32 @@ func Apply(live *memory.Store, runID string) error {
 		if sha256Hex(nb) != wantHash {
 			return fmt.Errorf("staged note %q changed after gate passed; re-run rsi gate", name)
 		}
+		verifiedNotes[name] = nb
 	}
 	entries, err := os.ReadDir(stagedNotesDir)
 	if err != nil {
 		return err
 	}
+	var stagedNames []string
+	allRemovals := len(verifiedNotes) > 0
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 			continue
 		}
-		if _, approved := rec.StagedHashes[ent.Name()]; !approved {
+		nb, approved := verifiedNotes[ent.Name()]
+		if !approved {
 			return fmt.Errorf("unapproved note %q added to staging after gate passed", ent.Name())
 		}
+		if string(nb) != removeNoteMarker {
+			allRemovals = false
+		}
+		stagedNames = append(stagedNames, ent.Name())
+	}
+	sort.Strings(stagedNames)
+
+	pureRemoval := len(rec.Outcomes) == 0 && len(rec.RemovedNotes) > 0 && len(rec.RemovedNotes) == len(rec.StagedHashes) && allRemovals
+	if !pureRemoval && !hasUsableReplay(rec.Outcomes) {
+		return fmt.Errorf("refusing to apply run %q: the gate receipt has no usable replay case", runID)
 	}
 
 	backupRoot := filepath.Join(live.Root, "backups", runID)
@@ -488,64 +542,80 @@ func Apply(live *memory.Store, runID string) error {
 	// Snapshot existing live notes.
 	names, liveNotes, err := live.ListNotes()
 	if err != nil {
+		_ = os.RemoveAll(backupRoot)
 		return err
 	}
 	existed := make(map[string]bool)
 	for _, n := range names {
 		existed[n] = true
-		if err := os.WriteFile(filepath.Join(backupDir, n), []byte(liveNotes[n]), 0o644); err != nil {
+		if err := proc.WriteFileAtomic(filepath.Join(backupDir, n), []byte(liveNotes[n]), 0o644); err != nil {
+			_ = os.RemoveAll(backupRoot)
 			return err
 		}
 	}
 	eb, err := json.Marshal(existed)
 	if err != nil {
+		_ = os.RemoveAll(backupRoot)
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(backupRoot, "manifest.json"), eb, 0o644); err != nil {
+	if err := proc.WriteFileAtomic(filepath.Join(backupRoot, "manifest.json"), eb, 0o644); err != nil {
+		_ = os.RemoveAll(backupRoot)
 		return err
 	}
 
-	// Remove live notes evicted by Ratchet, then apply surviving staged notes via mandatory Rust memlint write gate.
+	failWithRollback := func(cause error) error {
+		if rbErr := rollbackLocked(live, runID); rbErr != nil {
+			return fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
+		}
+		return cause
+	}
+
+	// Remove live notes evicted by Ratchet, then apply surviving verified staged notes via mandatory Rust memlint write gate.
 	for _, id := range rec.RatchetEvicted {
 		if err := os.Remove(filepath.Join(live.Root, "notes", id+".md")); err != nil && !os.IsNotExist(err) {
-			_ = Rollback(live, runID)
-			return err
+			return failWithRollback(err)
+		}
+	}
+	var knownEpisodeIDs []string
+	if eps, lerr := live.ListEpisodes(); lerr == nil {
+		knownEpisodeIDs = make([]string, 0, len(eps))
+		for _, ep := range eps {
+			if strings.TrimSpace(ep.ID) != "" {
+				knownEpisodeIDs = append(knownEpisodeIDs, ep.ID)
+			}
 		}
 	}
 	var applied, removed []string
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || evictedSet[ent.Name()] {
+	for _, name := range stagedNames {
+		if evictedSet[name] {
 			continue
 		}
-		nb, err := os.ReadFile(filepath.Join(stagedNotesDir, ent.Name()))
-		if err != nil {
-			_ = Rollback(live, runID)
-			return err
-		}
+		nb := verifiedNotes[name]
 		if string(nb) == removeNoteMarker {
-			if err := os.Remove(filepath.Join(live.Root, "notes", ent.Name())); err != nil && !os.IsNotExist(err) {
-				_ = Rollback(live, runID)
-				return err
+			if err := os.Remove(filepath.Join(live.Root, "notes", name)); err != nil && !os.IsNotExist(err) {
+				return failWithRollback(err)
 			}
-			removed = append(removed, ent.Name())
+			removed = append(removed, name)
 			continue
 		}
-		if _, err := live.WriteNote(strings.TrimSuffix(ent.Name(), ".md"), string(nb), verify.MemoryLintConfig{StrictSources: rec.StrictSources}); err != nil {
-			_ = Rollback(live, runID)
-			return err
+		if _, err := live.WriteNote(strings.TrimSuffix(name, ".md"), string(nb), verify.MemoryLintConfig{
+			StrictSources:   rec.StrictSources,
+			KnownEpisodeIDs: knownEpisodeIDs,
+		}); err != nil {
+			return failWithRollback(err)
 		}
-		applied = append(applied, ent.Name())
+		applied = append(applied, name)
 	}
 	if _, _, err := live.RebuildL0Index(40); err != nil {
-		return fmt.Errorf("rebuild L0 index after apply: %w", err)
+		return failWithRollback(fmt.Errorf("rebuild L0 index after apply: %w", err))
 	}
 	if err := live.Reindex(); err != nil {
-		return fmt.Errorf("reindex live store after apply: %w", err)
+		return failWithRollback(fmt.Errorf("reindex live store after apply: %w", err))
 	}
 
 	// Append ledger entry.
 	ledgerPath := filepath.Join(live.Root, "rsi-ledger.jsonl")
-	row, _ := json.Marshal(map[string]any{
+	row, err := json.Marshal(map[string]any{
 		"run_id":          runID,
 		"action":          "apply",
 		"timestamp":       time.Now().UTC().Format(time.RFC3339),
@@ -553,16 +623,31 @@ func Apply(live *memory.Store, runID string) error {
 		"removed":         removed,
 		"ratchet_evicted": rec.RatchetEvicted,
 	})
-	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err == nil {
-		_, _ = f.Write(append(row, '\n'))
-		_ = f.Close()
+	if err != nil {
+		return err
 	}
-	return nil
+	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(row, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Rollback restores live L1 notes to their exact pre-Apply state for runID.
 func Rollback(live *memory.Store, runID string) error {
+	unlock, err := acquireDreamLock(live.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return rollbackLocked(live, runID)
+}
+
+func rollbackLocked(live *memory.Store, runID string) error {
 	backupRoot := filepath.Join(live.Root, "backups", runID)
 	manifestBytes, err := os.ReadFile(filepath.Join(backupRoot, "manifest.json"))
 	if err != nil {
@@ -580,7 +665,9 @@ func Rollback(live *memory.Store, runID string) error {
 	}
 	for _, name := range curNames {
 		if !existed[name] {
-			_ = os.Remove(filepath.Join(live.Root, "notes", name))
+			if err := os.Remove(filepath.Join(live.Root, "notes", name)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove post-apply note %q during rollback: %w", name, err)
+			}
 		}
 	}
 	// Restore backed-up notes.
@@ -589,7 +676,7 @@ func Rollback(live *memory.Store, runID string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(live.Root, "notes", name), b, 0o644); err != nil {
+		if err := proc.WriteFileAtomic(filepath.Join(live.Root, "notes", name), b, 0o644); err != nil {
 			return err
 		}
 	}

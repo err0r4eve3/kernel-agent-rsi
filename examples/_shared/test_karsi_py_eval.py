@@ -338,6 +338,26 @@ class TestSharedPyEval(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertIn("replay_B_mutated", err3)
 
+        # 4. N44: empty mutate_inputs={}, identical values, or shape/dtype mismatch fallback must NOT set mutated_replay_verified=True.
+        ok_empty, err_empty, meta_empty = check_graph_capture(_capture_safe_fn, inp_a, compare_fn=_cmp, mutate_inputs={}, torch_mod=ft)
+        self.assertTrue(ok_empty, err_empty)
+        self.assertFalse(meta_empty["mutated_replay_verified"])
+
+        same_b = {"x": _FakeGraphTensor([1.0, 2.0, 3.0], ptr=0x2100)}
+        ok_same, err_same, meta_same = check_graph_capture(_capture_safe_fn, inp_a, compare_fn=_cmp, mutate_inputs=same_b, torch_mod=ft)
+        self.assertTrue(ok_same, err_same)
+        self.assertFalse(meta_same["mutated_replay_verified"])
+
+        bad_shape_b = {"x": _FakeGraphTensor([9.0, 9.0], ptr=0x2200)}
+        ok_shape, err_shape, meta_shape = check_graph_capture(_capture_safe_fn, inp_a, compare_fn=_cmp, mutate_inputs=bad_shape_b, torch_mod=ft)
+        self.assertTrue(ok_shape, err_shape)
+        self.assertFalse(meta_shape["mutated_replay_verified"])
+
+        bad_dtype_b = {"x": _FakeGraphTensor([9.0, 9.0, 9.0], ptr=0x2300, dtype="torch.float16")}
+        ok_dt, err_dt, meta_dt = check_graph_capture(_capture_safe_fn, inp_a, compare_fn=_cmp, mutate_inputs=bad_dtype_b, torch_mod=ft)
+        self.assertTrue(ok_dt, err_dt)
+        self.assertFalse(meta_dt["mutated_replay_verified"])
+
     def test_zipfian_skew_ragged_seqlens_and_sparse_indices(self):
         probs = sample_zipfian_probabilities(16, alpha=1.25)
         self.assertAlmostEqual(sum(probs), 1.0, places=6)

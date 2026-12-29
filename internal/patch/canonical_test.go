@@ -30,6 +30,20 @@ func TestCanonicalCodeHashStripsPythonAndCComments(t *testing.T) {
 		t.Fatalf("preprocessor #define change should change canonical hash")
 	}
 
+	cSpaceDef1 := "# define BLOCK 64\n#if(1)\n#define CAT(a, b) a##b\n#endif\n"
+	cSpaceDef2 := "# define BLOCK 128\n#if(1)\n#define CAT(a, b) a##b\n#endif\n"
+	cIfDiff := "# define BLOCK 64\n#if(0)\n#define CAT(a, b) a##b\n#endif\n"
+	cPasteDiff := "# define BLOCK 64\n#if(1)\n#define CAT(a, b) a##c\n#endif\n"
+	if CanonicalCodeHash(cSpaceDef1) == CanonicalCodeHash(cSpaceDef2) {
+		t.Fatalf("# define value change must change canonical hash")
+	}
+	if CanonicalCodeHash(cSpaceDef1) == CanonicalCodeHash(cIfDiff) {
+		t.Fatalf("#if(...) condition change must change canonical hash")
+	}
+	if CanonicalCodeHash(cSpaceDef1) == CanonicalCodeHash(cPasteDiff) {
+		t.Fatalf("macro ## token-paste body change must change canonical hash")
+	}
+
 	pyInLoop := "def f():\n    for i in range(3):\n        x = i\n        return x\n"
 	pyOutLoop := "def f():\n    for i in range(3):\n        x = i\n    return x\n"
 	if CanonicalCodeHash(pyInLoop) == CanonicalCodeHash(pyOutLoop) {

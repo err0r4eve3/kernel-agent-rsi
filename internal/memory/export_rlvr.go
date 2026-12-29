@@ -354,6 +354,16 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 	}
 
 	computeLineageDepths(recs)
+
+	// Build parent lookup BEFORE BestStepOnly / DropZeroVarianceGroup filtering so
+	// dropping intermediate nodes cannot break multi-hop lineage split assignment.
+	allParentByID := make(map[string]string, len(recs))
+	allGroupByID := make(map[string]string, len(recs))
+	for _, r := range recs {
+		allParentByID[r.EpisodeID] = strings.TrimSpace(r.Parent)
+		allGroupByID[r.EpisodeID] = r.GroupKey
+	}
+
 	sched := strings.ToLower(strings.TrimSpace(opts.RewardSchedule))
 	if sched == "" {
 		sched = "milestone"
@@ -477,13 +487,6 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		if ratio <= 0 || ratio >= 1 {
 			ratio = 0.2
 		}
-		// Build parent lookup to resolve multi-hop lineages to a single root.
-		parentByID := make(map[string]string, len(recs))
-		groupByID := make(map[string]string, len(recs))
-		for _, r := range recs {
-			parentByID[r.EpisodeID] = strings.TrimSpace(r.Parent)
-			groupByID[r.EpisodeID] = r.GroupKey
-		}
 		lineageRoot := func(r RLVRRecord) string {
 			cur := r.EpisodeID
 			seen := map[string]bool{}
@@ -492,14 +495,14 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 					break
 				}
 				seen[cur] = true
-				p := parentByID[cur]
+				p := allParentByID[cur]
 				if p == "" || p == "root" {
-					if g := groupByID[cur]; g != "" {
+					if g := allGroupByID[cur]; g != "" {
 						return g
 					}
 					return cur
 				}
-				if _, ok := parentByID[p]; !ok {
+				if _, ok := allParentByID[p]; !ok {
 					return p
 				}
 				cur = p

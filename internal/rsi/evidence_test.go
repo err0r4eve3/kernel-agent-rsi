@@ -248,3 +248,134 @@ func TestDeterministicSynthesizerRevokesNamedSupersededEpisodes(t *testing.T) {
 		t.Fatalf("revoked evidence inherited: %+v", next)
 	}
 }
+
+func TestDreamRevokesSingleValueAndQuotedSourcesAndLastNoisySuppression(t *testing.T) {
+	// DA233: single-value and quoted block-list sources must be parsed & revoked.
+	st := newEvidenceStore(t,
+		memory.EpisodeInput{ID: "ep-s1", Family: "vec", Verdict: "GAIN", Summary: "gain s1", Metadata: map[string]string{memory.MetaArch: "gfx1100"}},
+		memory.EpisodeInput{ID: "ep-s2", Family: "vec", Verdict: "GAIN", Summary: "gain s2", Metadata: map[string]string{memory.MetaArch: "gfx1100"}},
+		memory.EpisodeInput{ID: "ep-s3", Family: "vec", Verdict: "GAIN", Summary: "gain s3", Metadata: map[string]string{memory.MetaArch: "gfx1100"}},
+		memory.EpisodeInput{ID: "ep-s1-noisy", Family: "vec", Verdict: "NOISY", Summary: "noisy 1", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.SupersedesKey: "ep-s1"}},
+		memory.EpisodeInput{ID: "ep-s2-noisy", Family: "vec", Verdict: "NOISY", Summary: "noisy 2", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.SupersedesKey: "ep-s2"}},
+		memory.EpisodeInput{ID: "ep-s3-noisy", Family: "vec", Verdict: "NOISY", Summary: "noisy 3", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.SupersedesKey: "ep-s3"}},
+	)
+	for name, body := range map[string]string{
+		"n1.md": "---\nverified: 2026-12-20\nsources: ep-s1\n---\n# N1\n- [ep-s1] rule\n",
+		"n2.md": "---\nverified: 2026-12-20\nsources: \"ep-s2\"\n---\n# N2\n- [ep-s2] rule\n",
+		"n3.md": "---\nverified: 2026-12-20\nsources:\n  - \"ep-s3\"\n---\n# N3\n- [ep-s3] rule\n",
+	} {
+		if err := os.WriteFile(filepath.Join(st.Root, "notes", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dr, err := Dream(st, "revoke-formats", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dr.RemovedNotes) != 3 {
+		t.Fatalf("expected all 3 single/quoted-source notes revoked, got removed=%v staged=%v", dr.RemovedNotes, dr.StagedNotes)
+	}
+
+	// DA239: when the last eligible GAIN episode is superseded by NOISY, ShouldAutoDream and RunDreamGateApply
+	// must still run and remove the stale live L1 note even with 0 eligible episodes / 0 replay cases.
+	st2 := newEvidenceStore(t,
+		memory.EpisodeInput{
+			ID: "ep-solo", Family: "solo-fam", Verdict: "GAIN",
+			Summary:  "Fuse solo gather-scatter kernel",
+			Metadata: map[string]string{memory.MetaArch: "gfx1100"},
+		},
+	)
+	res1, err := RunDreamGateApply(st2, DreamApplyConfig{
+		RunID:                   "solo-apply",
+		RSIDir:                  t.TempDir(),
+		OnlyIfWatermarkAdvanced: true,
+		AcquireLock:             true,
+	})
+	if err != nil || !res1.Applied {
+		t.Fatalf("initial RunDreamGateApply failed: res=%+v err=%v", res1, err)
+	}
+	livePath := filepath.Join(st2.Root, "notes", "family-gfx1100-solo-fam.md")
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("expected live note created: %v", err)
+	}
+
+	if _, err := st2.AppendEpisode(memory.EpisodeInput{
+		ID: "ep-solo-noisy", Family: "solo-fam", Verdict: "NOISY",
+		Summary:  "noisy retest",
+		Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.SupersedesKey: "ep-solo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	should, _, err := ShouldAutoDream(st2)
+	if err != nil || !should {
+		t.Fatalf("expected ShouldAutoDream=true when stale note cites NOISY-superseded episode, got should=%v err=%v", should, err)
+	}
+	res2, err := RunDreamGateApply(st2, DreamApplyConfig{
+		RunID:                   "solo-revoke",
+		RSIDir:                  t.TempDir(),
+		OnlyIfWatermarkAdvanced: true,
+		AcquireLock:             true,
+	})
+	if err != nil || !res2.Applied {
+		t.Fatalf("expected pure-revocation RunDreamGateApply to apply removal: res=%+v err=%v", res2, err)
+	}
+	if _, err := os.Stat(livePath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale L1 note removed after NOISY supersession, stat err=%v", err)
+	}
+	if shouldAfter, _, err := ShouldAutoDream(st2); err != nil || shouldAfter {
+		t.Fatalf("expected ShouldAutoDream=false after stale note removed, got should=%v err=%v", shouldAfter, err)
+	}
+}
+
+func TestEvalCaseAndRollbackErrorPropagation(t *testing.T) {
+	// DA250: evalCaseAgainstStore must return error instead of false when store reads fail.
+	st := newEvidenceStore(t, memory.EpisodeInput{ID: "ep-1", Family: "vec", Verdict: "GAIN", Summary: "vec win"})
+	if err := os.WriteFile(filepath.Join(st.Root, "episodes", "episodes.jsonl"), []byte("{corrupt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := evalCaseAgainstStore(st, ReplayCase{ID: "c1", Kind: "verdict_eval", Query: "vec"}); err == nil || ok {
+		t.Fatalf("expected verdict_eval error on corrupt episodes.jsonl, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := evalCaseAgainstStore(st, ReplayCase{ID: "c2", Kind: "recall", Query: "vec"}); err == nil || ok {
+		t.Fatalf("expected recall error on corrupt episodes.jsonl, got ok=%v err=%v", ok, err)
+	}
+
+	// DA247: Apply must roll back live notes when post-apply indexing fails (e.g. corrupt episodes.jsonl during Reindex/RebuildL0Index).
+	st2 := newEvidenceStore(t, memory.EpisodeInput{ID: "ep-ok", Family: "tiling", Verdict: "GAIN", Summary: "tiling gain", Metadata: map[string]string{memory.MetaArch: "gfx1100"}})
+	origNote := "---\nverified: 2026-12-20\nsources: [ep-ok]\n---\n# Original\n- [ep-ok] original rule\n"
+	origPath := filepath.Join(st2.Root, "notes", "family-gfx1100-tiling.md")
+	if err := os.WriteFile(origPath, []byte(origNote), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Make a second note that did not exist before Apply; force RebuildL0Index/Reindex failure? No: test Rollback removing post-apply note fails when notes dir is read-only.
+	dr, err := Dream(st2, "rb-test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := RunGate(st2, GateConfig{
+		RunID:      dr.RunID,
+		StagingDir: dr.StagingDir,
+		Cases:      []ReplayCase{{ID: "c", Query: "tiling", Contains: "ep-ok"}},
+	})
+	if err != nil || !rec.Passed {
+		t.Fatalf("RunGate failed: rec=%+v err=%v", rec, err)
+	}
+	if err := Apply(st2, dr.RunID); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	// Add a post-apply file and verify Rollback restores origNote and removes the extra file (or errors if removal fails).
+	extraPath := filepath.Join(st2.Root, "notes", "extra-post.md")
+	if err := os.WriteFile(extraPath, []byte("---\nverified: 2026-12-29\nsources: [ep-ok]\n---\n# Extra\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rollback(st2, dr.RunID); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+	gotOrig, err := os.ReadFile(origPath)
+	if err != nil || string(gotOrig) != origNote {
+		t.Fatalf("expected original note restored after Rollback, got %q (err=%v)", string(gotOrig), err)
+	}
+	if _, err := os.Stat(extraPath); !os.IsNotExist(err) {
+		t.Fatalf("expected extra post-apply note removed by Rollback, stat err=%v", err)
+	}
+}

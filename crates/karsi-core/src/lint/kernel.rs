@@ -962,30 +962,72 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_tgemm = Regex::new(r"\bT\.gemm\s*\(").unwrap();
         let re_tldot = Regex::new(r"\btl\.dot\s*\(").unwrap();
         let re_allow_tf32_false = Regex::new(r"allow_tf32\s*=\s*False").unwrap();
+        let tldot_missing_tf32 = |idx: usize, code_part: &str| -> bool {
+            for m in re_tldot.find_iter(code_part) {
+                let mut window = String::new();
+                let mut depth = 0i32;
+                let mut started = false;
+                let mut closed = false;
+                let mut in_quote: Option<char> = None;
+                let mut escaped = false;
+                let slices = std::iter::once(&code_part[m.start()..]).chain(
+                    code_lines
+                        .iter()
+                        .take(code_lines.len().min(idx + 5))
+                        .skip(idx + 1)
+                        .map(|(_, s)| s.as_str()),
+                );
+                for (si, slice) in slices.enumerate() {
+                    if si > 0 {
+                        window.push(' ');
+                    }
+                    for ch in slice.chars() {
+                        window.push(ch);
+                        if let Some(q) = in_quote {
+                            if escaped {
+                                escaped = false;
+                            } else if ch == '\\' {
+                                escaped = true;
+                            } else if ch == q {
+                                in_quote = None;
+                            }
+                            continue;
+                        }
+                        if ch == '"' || ch == '\'' {
+                            in_quote = Some(ch);
+                            continue;
+                        }
+                        if ch == '(' {
+                            depth += 1;
+                            started = true;
+                        } else if ch == ')' && started {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                if !re_allow_tf32_false.is_match(&window) {
+                    return true;
+                }
+            }
+            false
+        };
         for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
             let orig = raw_lines
                 .get(lineno.saturating_sub(1))
                 .copied()
                 .unwrap_or(code_part);
-            let mut dot_window = code_part.clone();
-            if re_tldot.is_match(code_part) {
-                for (_, next_code) in code_lines
-                    .iter()
-                    .take(code_lines.len().min(idx + 5))
-                    .skip(idx + 1)
-                {
-                    dot_window.push(' ');
-                    dot_window.push_str(next_code);
-                    if next_code.contains(')') {
-                        break;
-                    }
-                }
-            }
             if re_narrow.is_match(code_part)
                 || re_dtype_narrow.is_match(code_part)
                 || re_allow_tf32_true.is_match(code_part)
                 || re_tgemm.is_match(code_part)
-                || (re_tldot.is_match(code_part) && !re_allow_tf32_false.is_match(&dot_window))
+                || tldot_missing_tf32(idx, code_part)
             {
                 diags.push(LintDiagnostic {
                     rule_id: "KP20".into(),

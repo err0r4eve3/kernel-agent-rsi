@@ -247,10 +247,11 @@ def compare_outputs(name: str, got_list: list, want_list: list) -> str | None:
         gf = got.detach().float().cpu()
         wf = want.detach().float().cpu()
         both_inf = torch.isinf(gf) & torch.isinf(wf) & (torch.sign(gf) == torch.sign(wf))
-        nan_bad = torch.isnan(gf) & ~torch.isnan(wf)
+        nan_bad = torch.isnan(gf) != torch.isnan(wf)
+        inf_bad = (torch.isinf(gf) | torch.isinf(wf)) & ~both_inf
         diff = (gf - wf).abs()
         diff[both_inf] = 0.0
-        bad = (diff > atol + rtol * wf.abs()) | nan_bad
+        bad = (diff > atol + rtol * wf.abs()) | nan_bad | inf_bad
         bad[both_inf] = False
         if bool(bad.any().item()):
             mx = float(diff[torch.isfinite(diff)].max().item()) if bool(torch.isfinite(diff).any().item()) else float("nan")
@@ -279,19 +280,40 @@ def sample_oracle_pair(want_t, got_t):
 
 
 def protected_input_buffers(inp):
-    import torch
-
     if not isinstance(inp, dict):
         return inp
     # Exclude explicit preallocated output workspace parameters (e.g. target_out / out).
     out = {}
     for k, v in inp.items():
-        low = k.lower()
+        low = str(k).lower()
         if low in ("out", "output", "source_out", "target_out", "solution_out"):
             continue
-        if isinstance(v, torch.Tensor):
-            out[k] = v
+        out[k] = v
     return out
+
+
+def snapshot_tensors(val, prefix="") -> list[tuple[str, object, str]]:
+    import torch
+
+    if val is None:
+        return []
+    if isinstance(val, dict):
+        items = []
+        for k, v in val.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            items.extend(snapshot_tensors(v, sub))
+        return items
+    if isinstance(val, (tuple, list)):
+        items = []
+        for i, v in enumerate(val):
+            sub = f"{prefix}[{i}]" if prefix else f"arg[{i}]"
+            items.extend(snapshot_tensors(v, sub))
+        return items
+    tensor_cls = getattr(torch, "Tensor", None)
+    if isinstance(tensor_cls, type) and isinstance(val, tensor_cls):
+        name = prefix or "arg"
+        return [(name, val, tensor_digest(val))]
+    return []
 
 
 def parse_args(argv=None):
@@ -419,7 +441,7 @@ def main(argv=None):
         for tag, s_val in (("A", seed), ("B", seed + qb_off)):
             inp = make_seeded(wl, s_val)
             prot = protected_input_buffers(inp)
-            snap = {k: tensor_digest(v) for k, v in prot.items()} if isinstance(prot, dict) else {}
+            snap = snapshot_tensors(prot)
             try:
                 with torch.no_grad():
                     torch.manual_seed(s_val + 900001)
@@ -437,11 +459,10 @@ def main(argv=None):
                 errs.append(f"case{cid}[{tag}]: {al_err}")
             cloned = [t.detach().clone() for t in raw_list]
             del raw, raw_list
-            if isinstance(prot, dict):
-                bad_mut = [k for k, dig in snap.items() if tensor_digest(prot[k]) != dig]
-                if bad_mut:
-                    mutated = True
-                    errs.append(f"history_canary: case{cid}[{tag}] mutated read-only input(s): {bad_mut}")
+            bad_mut = [name for name, t, dig in snap if tensor_digest(t) != dig]
+            if bad_mut:
+                mutated = True
+                errs.append(f"history_canary: case{cid}[{tag}] mutated read-only input(s): {bad_mut}")
             cmp_err = compare_outputs(f"case{cid}[{tag}]", cloned, ref_bundle[tag])
             if cmp_err:
                 errs.append(cmp_err)
@@ -562,6 +583,8 @@ def main(argv=None):
         rep_seed = seed + rep_off
         inp_rep_src = make_seeded(wl, rep_seed)
         inp_rep_cnd = clone_args(inp_rep_src)
+        prot_rep = protected_input_buffers(inp_rep_cnd)
+        snap_rep = snapshot_tensors(prot_rep)
         with torch.no_grad():
             torch.manual_seed(rep_seed + 900001)
             want_rep = [t.detach().cpu() for t in as_output_list(invoke_impl(source_fn, inp_rep_src))]
@@ -570,10 +593,12 @@ def main(argv=None):
             torch.cuda.synchronize()
         lay_err = check_output_layouts(raw_rep, output_layouts)
         raw_rep_list = as_output_list(raw_rep)
-        al_err = check_storage_disjoint(raw_rep_list, protected_input_buffers(inp_rep_cnd), label=f"case{cid}[replay]")
+        al_err = check_storage_disjoint(raw_rep_list, prot_rep, label=f"case{cid}[replay]")
+        bad_mut_rep = [name for name, t, dig in snap_rep if tensor_digest(t) != dig]
+        mut_err = f"history_canary: case{cid}[replay] mutated read-only input(s): {bad_mut_rep}" if bad_mut_rep else None
         got_rep = [t.detach().clone() for t in raw_rep_list]
         cmp_err = compare_outputs(f"case{cid}[replay]", got_rep, want_rep)
-        rep_err = lay_err or al_err or cmp_err
+        rep_err = lay_err or al_err or mut_err or cmp_err
         med = float(statistics.median(times_us))
         rec = {
             "samples_us": times_us,

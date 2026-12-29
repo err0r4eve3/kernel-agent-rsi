@@ -315,6 +315,14 @@ func varianceDominantCheapCases(rows []map[string]any, verdicts []verify.Verdict
 	return out
 }
 
+func isResidentEnvJitterReason(reason string) bool {
+	return strings.Contains(reason, "foreign compute process") ||
+		strings.Contains(reason, "SM clock drift exceeded") ||
+		strings.Contains(reason, "cross-slot SM clock drift") ||
+		strings.Contains(reason, "GPU throttling detected") ||
+		strings.Contains(reason, "external physical GPU activity")
+}
+
 // downgradeResidentEnvJitterToNoisy converts CHECK_MEASUREMENT verdicts caused purely by
 // transient GPU frequency drift, throttling, or external compute-process intrusion during
 // resident T2 evaluation — as well as GAIN/REGRESSION verdicts tainted by >10% cross-slot
@@ -330,10 +338,7 @@ func downgradeResidentEnvJitterToNoisy(rows []map[string]any, verdicts []verify.
 				if strings.HasPrefix(r, "FWER Bonferroni") {
 					continue
 				}
-				if strings.Contains(r, "foreign compute process") ||
-					strings.Contains(r, "SM clock drift exceeded") ||
-					strings.Contains(r, "GPU throttling detected") ||
-					strings.Contains(r, "external physical GPU activity") {
+				if isResidentEnvJitterReason(r) {
 					envHits++
 				} else {
 					structuralFault = true
@@ -362,15 +367,20 @@ func rowCrossSlotClockDrift(row map[string]any) (minClk, maxClk float64, drifted
 		return 0, 0, false
 	}
 	for _, side := range []string{"control", "candidate"} {
-		protos, ok := envMap[side].([]any)
-		if !ok {
+		var protos []map[string]any
+		switch raw := envMap[side].(type) {
+		case []any:
+			for _, item := range raw {
+				if p, ok := item.(map[string]any); ok {
+					protos = append(protos, p)
+				}
+			}
+		case []map[string]any:
+			protos = raw
+		default:
 			continue
 		}
-		for _, item := range protos {
-			p, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
+		for _, p := range protos {
 			for _, k := range []string{"sm_clock_mhz_before", "sm_clock_mhz_after", "sm_clock_mhz_idle_before", "sm_clock_mhz_idle_after"} {
 				var clk float64
 				switch val := p[k].(type) {

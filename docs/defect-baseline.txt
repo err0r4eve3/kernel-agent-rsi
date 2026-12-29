@@ -1,8 +1,9 @@
 # Violations of the defect-class checks (C20) that were in the code on 2026-12-29. They are not all defects:
 # many D1 lines are options with a default, and many D2 lines are best-effort records.
-# This list only gets shorter. When you fix a line, run: go run ./scripts --classes --prune-baseline
-# To accept a new D1 or D3 violation, add its line under a comment with the reason. For D2, put a
-# "// best-effort: <reason>" comment in the code.
+# When you fix a line, run: go run ./scripts --classes --prune-baseline
+# To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
+# To accept a lost error (D2), put "// best-effort: <reason>" in the code.
+# legacy: 263
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.ResidentWorker.Timeout
 D1 adapter.Runner.AdapterPath
@@ -95,37 +96,52 @@ D1 store.ActiveContextRequest.MaxImportedBullets
 D1 store.Protocol.MaxCellRegressionPct
 D1 tools.BuiltinConfig.DefaultAutoFix
 D1 verify.Client.CallTimeout
+D2 adapter.multiRun.compile -> WriteFile
+D2 adapter.singleRun.compile -> WriteFile
+D2 adapter.stampArtifact -> WriteFile
+D2 adapter.writeCheckStamp -> WriteFile
 D2 campaign.Ledger.Pump -> CloseStaleSchedulerJobs
 D2 campaign.Ledger.Pump -> LockFile
-D2 campaign.Ledger.Pump -> Status
 D2 campaign.Ledger.Stop -> CloseStaleSchedulerJobs
 D2 campaign.Ledger.Submit -> SealFiles
+D2 campaign.Ledger.beat -> WriteFile
 D2 campaign.Ledger.isSettling -> Status
 D2 campaign.Ledger.markSettling -> WriteFileAtomic
 D2 datarsi.CurateOnline -> PrunePlaybook
 D2 datarsi.ExportDatasetArm -> WriteFileDurable
 D2 funnel.recordEpisodeIfEnabled -> AppendEpisode
 D2 funnel.saveUQState -> atomicLockedWrite
+D2 funnel.screenRun.compileImpact -> WriteFile
+D2 funnel.screenRun.compileImpact -> WriteFile #2
 D2 funnel.screenRun.storeResult -> atomicLockedWrite
-D2 gateway.LLMClient.Chat -> chatWithProfile
-D2 gateway.LLMClient.chatWithProfile -> executeOnceWithStrip
+D2 funnel.screenRun.writeVerdict -> WriteFile
+D2 gateway.Gateway.record -> OpenFile
 D2 harness.EvolveVerifierRules -> Save
+D2 harness.EvolveVerifierRules -> WriteFile
+D2 harness.NewShadowCampaignEvaluator -> WriteFile
+D2 harness.NewShadowCampaignEvaluator -> WriteFile #2
+D2 harness.runHarnessRSI -> WriteFile
 D2 main.agentLauncher.runMultiStart -> status
 D2 main.agentLauncher.runMultiStart -> status #2
-D2 main.agentLauncher.runSingleWorker -> CheckEarlyWin
 D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
 D2 main.agentLauncher.runSingleWorker -> status
 D2 main.agentLauncher.sessionWithExtraEnv -> Open
 D2 main.agentLauncher.sessionWithExtraEnv -> RecordFriction
 D2 main.cmdCampaign -> Result
 D2 main.cmdCampaignHookWithOpts -> WriteFileAtomic
-D2 main.cmdCampaignRun -> CheckEarlyWin
 D2 main.cmdRSIEnforcers -> Save
+D2 main.demoFunnel -> WriteFile
+D2 main.demoFunnel -> WriteFile #2
+D2 main.demoProfiler -> WriteFile
+D2 main.demoProfiler -> WriteFile #2
 D2 main.memoryEpisodeCmd -> ActiveKBScope
 D2 main.memoryEpisodeCmd -> RecordLookup
 D2 main.memoryEpisodeCmd -> RecordLookup #2
 D2 main.memoryEpisodeCmd -> RecordLookup #3
+D2 main.prestageWorkspaceBaseline -> WriteFile
 D2 main.setStopHookRollover -> WriteFileAtomic
+D2 main.syncWorkspaceParent -> WriteFile
+D2 main.syncWorkspaceParent -> WriteFile #2
 D2 mcp.Server.toolRecall -> RecordLookup
 D2 mcp.Server.toolRecall -> RecordLookup #2
 D2 mcp.Server.toolRecall -> RecordLookup #3
@@ -134,10 +150,17 @@ D2 rsi.Apply -> Rollback
 D2 rsi.Apply -> Rollback #2
 D2 rsi.Apply -> Rollback #3
 D2 rsi.Apply -> Rollback #4
+D2 rsi.RunGate -> WriteFile
+D2 rsi.RunGate -> WriteFile #2
+D2 rsi.RunGate -> WriteFile #3
+D2 runner.Collect -> WriteFile
 D2 runner.Collect -> copyFile
+D2 runner.Start -> WriteFile
 D2 scheduler.Scheduler.saveJob -> RecordFriction
 D2 search.CampaignService.Finish -> RecordFriction
+D2 search.CampaignService.ObserveContextReadWithResult -> OpenFile
 D2 search.CampaignService.SettleStage1AndExtendWinner -> awaitConfirm
+D2 search.CampaignService.Start -> WriteFile
 D2 search.CampaignService.Start -> open
 D2 search.CampaignService.captureHotspotIfNeeded -> RecordFriction
 D2 search.CampaignService.checkStuckBreaker -> RecordFriction
@@ -160,10 +183,13 @@ D2 search.inspectOnce -> RecordSealedManifest
 D2 search.longHorizonEngine.Observe -> AddExperienceEdge
 D2 search.longHorizonEngine.Observe -> ApplyPlaybookDeltas
 D2 search.newRunState -> RecordFriction
+D2 search.optimizeRun.appendAttribution -> OpenFile
 D2 search.optimizeRun.evalConfirm -> PutCampaignSource
 D2 search.optimizeRun.evalConfirm -> RecordSealedManifest
 D2 search.optimizeRun.evalConfirm -> SetSubmissionPrunedSource
 D2 search.optimizeRun.isolateFailure -> withDevice
+D2 search.optimizeRun.loadBaselineProfile -> WriteFile
+D2 search.optimizeRun.loadBaselineProfile -> WriteFile #2
 D2 search.optimizeRun.maybeDream -> AppendRSIEvents
 D2 search.optimizeRun.maybeDream -> Dream
 D2 search.optimizeRun.maybeDream -> RunGate
@@ -177,6 +203,11 @@ D2 search.optimizeRun.storeNodeLocked -> RecordFriction
 D2 search.recordEngineRSIFailure -> RecordFriction
 D2 search.recordShardBestAndCheckSynthReady -> saveBucketShardsLocked
 D2 search.tuner.sweepEagle -> SaveToStore
+D2 search.updateRatchetFiles -> WriteFile
+D2 store.DB.VacuumAndPruneTelemetry -> ExecContext
+D2 store.DB.VacuumAndPruneTelemetry -> ExecContext #2
+D2 store.DB.WithTx -> ExecContext
+D2 store.DB.WithTx -> ExecContext #2
 D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
 D3 funnel.ScreenConfig.ArchSpec @ main.demoFunnel
 D3 funnel.ScreenConfig.CaseWeights @ main.demoFunnel
@@ -204,18 +235,33 @@ D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
 D3 proc.RunOptions.Env @ probe.GPUProbe.CheckMxSmiExclusive
 D3 proc.RunOptions.Env @ probe.GPUProbe.ForeignComputeProcs
 D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort #2
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort #3
 D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage #2
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage #3
 D3 proc.RunOptions.Env @ probe.LivenessProbe.Inspect
 D3 proc.RunOptions.Env @ probe.LivenessProbe.heartbeatExpired
 D3 proc.RunOptions.Env @ probe.ReadFreeMemMB
+D3 proc.RunOptions.Env @ probe.ReadFreeMemMB #2
 D3 proc.RunOptions.Env @ probe.probeCompilerVersion
 D3 proc.RunOptions.Env @ probe.probeGPUIdentity
+D3 proc.RunOptions.Env @ probe.probeGPUIdentity #2
+D3 proc.RunOptions.Env @ probe.probeGPUIdentity #3
 D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
 D3 profiler.RunConfig.Cases @ main.cmdProfile
+D3 profiler.RunConfig.Cases @ main.cmdProfile #2
 D3 profiler.RunConfig.Cases @ main.demoProfiler
 D3 profiler.RunConfig.Command @ main.demoProfiler
 D3 profiler.RunConfig.Command @ mcp.Server.toolProfileAnalyze
+D3 profiler.RunConfig.CustomCmd @ main.demoProfiler
+D3 profiler.RunConfig.CustomCmd @ mcp.Server.toolProfileAnalyze
+D3 profiler.RunConfig.CustomCmd @ search.optimizeRun.runProfileLocked
 D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
+D3 store.ActiveContextRequest.ExcludedExperienceIDs @ harness.RunFlywheelCycle
+D3 store.ActiveContextRequest.ExcludedExperienceIDs @ main.cmdRSIPlaybook
+D3 tools.CampaignSubmitArgs.EvidenceRefs @ search.CampaignService.tryPreFinishBestQuickPromote
+D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ main.memoryEpisodeCmd
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index

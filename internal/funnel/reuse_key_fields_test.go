@@ -20,9 +20,10 @@ var notInReuseKey = map[string]string{
 	"DeviceIndex":    "it is in envFP when EnvFingerprint is empty",
 
 	// T0 and T1 use the field, and each candidate runs them before the lookup.
-	"OracleVersion": "T1 checks correctness before the lookup", "OracleConfig": "T1 checks correctness before the lookup",
+	"OracleVersion": "label", "OracleConfig": "T1 checks correctness before the lookup",
 	"Policy": "T0 runs before the lookup", "SkipT0": "T0 runs before the lookup", "EvolvedRules": "T0 runs before the lookup",
 	"CompileOnly": "the screen ends before T2", "T1Only": "the screen ends before T2",
+	// The T1 gain can change the number of T2 pairs. The reused result had enough pairs for its own verdict.
 	"ScreenSamples": "T1 only", "EarlyStopLambda": "T1 only", "EarlyStopKMin": "T1 only", "EarlyStopDelta": "T1 only",
 	"AuditAllRejected": "T1 only", "T1PruneMaxRegressionPct": "T1 only", "T1PruneAuditRate": "T1 only",
 	"DisableISAGate": "the ISA gate runs before the lookup", "ISAGate": "the ISA gate runs before the lookup",
@@ -38,8 +39,7 @@ var notInReuseKey = map[string]string{
 	// The field decides if there is a lookup.
 	"ResultCacheFile": "the cache itself", "DisableIdenticalBinaryShortCircuit": "it turns the cache off",
 	"Confirmation": "a confirmation must be fresh, so it has no ResultCacheFile",
-
-	"ArchSpec": "OPEN: review 2026-12-29 #12. The physics check reads it, so a corrected profile reuses the old result",
+	"ArchSpec":     "T2 and checkPhysics do not read it; when they do, it must be in the key",
 }
 
 func reuseKeyOf(cfg ScreenConfig) string {
@@ -108,7 +108,8 @@ func changingFields(t *testing.T, base ScreenConfig, typ reflect.Type, path []in
 }
 
 func TestReuseKeyCoversEveryScreenConfigField(t *testing.T) {
-	base := ScreenConfig{ResultCacheFile: "cache.json", Cases: []int{0}, T1Resident: &adapter.ResidentWorker{}}
+	base := ScreenConfig{ResultCacheFile: "cache.json", Cases: []int{0}, T1Resident: &adapter.ResidentWorker{},
+		CaseSpecs: map[int]CasePhysicsSpec{0: {Bytes: 1}}}
 	if reuseKeyOf(base) == "" {
 		t.Fatal("the base config must have a key")
 	}
@@ -124,8 +125,17 @@ func TestReuseKeyCoversEveryScreenConfigField(t *testing.T) {
 		t.Fatalf("checked only %d fields", checked)
 	}
 	for name := range notInReuseKey {
-		if _, ok := typ.FieldByName(name); !ok {
+		f, ok := typ.FieldByName(name)
+		if !ok {
 			t.Errorf("notInReuseKey lists %q, which ScreenConfig does not have", name)
+			continue
+		}
+		cfg := base
+		if v := reflect.ValueOf(&cfg).Elem().FieldByIndex(f.Index); f.Type.Kind() == reflect.Func || !fillNonZero(v) {
+			continue // a handle that JSON cannot hold
+		}
+		if key := reuseKeyOf(cfg); key != "" && key != reuseKeyOf(base) {
+			t.Errorf("ScreenConfig.%s is in the reuse key now; delete it from notInReuseKey", name)
 		}
 	}
 }

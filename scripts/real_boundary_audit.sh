@@ -248,6 +248,9 @@ run_audit() {
     if [ -f "$root/docs/defect-classes.json" ] || [ "$root" = "$DEFAULT_ROOT" ]; then
       run_go_gate "C20 defect-classes" --root "$root" --classes
     fi
+  else
+    echo "FAIL [ast-check] go is not installed, so C8-C10 and C12-C20 did not run"
+    fails=$((fails + 1))
   fi
 
   # Check 11: Anti-regression contract against known historical integration bugs (EXACT_SHAPE_ROUTE,

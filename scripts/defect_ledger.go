@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -28,7 +30,8 @@ type defectLedger struct {
 type defectReview struct {
 	ID       string `json:"id"`
 	Date     string `json:"date"`
-	Commit   string `json:"commit"`
+	Commit   string `json:"commit"`          // the code that was reviewed
+	Dirty    string `json:"dirty,omitempty"` // uncommitted changes that were reviewed too
 	Findings int    `json:"findings"`
 	// Complete says that every finding is in the ledger or in OneOffs, so the repeat share is exact.
 	Complete bool     `json:"complete"`
@@ -76,6 +79,9 @@ func validateLedger(root string, l *defectLedger) []string {
 		reviews[r.ID] = r
 		filed[r.ID] = map[string]bool{}
 		for _, f := range r.OneOffs {
+			if !findingInRange(f, r) {
+				addf("review %s: one-off %q is not a finding number from 1 to %d", r.ID, f, r.Findings)
+			}
 			filed[r.ID][f] = true
 		}
 	}
@@ -97,8 +103,11 @@ func validateLedger(root string, l *defectLedger) []string {
 			}
 			dates[r.Date] = true
 			filed[o.Review][o.Finding] = true
-			if strings.TrimSpace(o.What) == "" || strings.TrimSpace(o.Finding) == "" {
-				addf("class %s: an occurrence of %s needs finding and what", c.ID, o.Review)
+			if !findingInRange(o.Finding, r) {
+				addf("class %s: %q is not a finding number from 1 to %d of %s", c.ID, o.Finding, r.Findings, r.ID)
+			}
+			if strings.TrimSpace(o.What) == "" {
+				addf("class %s: %s #%s needs what", c.ID, o.Review, o.Finding)
 			}
 			if strings.TrimSpace(o.MissedBy) == "" {
 				addf("class %s: %s #%s has no missed_by; say why the checks of that day let it through", c.ID, o.Review, o.Finding)
@@ -136,11 +145,19 @@ func validateLedger(root string, l *defectLedger) []string {
 	return bad
 }
 
-// enforcerExists accepts "path" and "path#symbol"; the symbol must be in the file.
+func findingInRange(f string, r defectReview) bool {
+	n, err := strconv.Atoi(f)
+	return err == nil && n >= 1 && n <= r.Findings
+}
+
+// enforcerExists accepts "path" and "path#function". The function must be declared in the file.
 func enforcerExists(root, ref string) bool {
-	path, symbol, _ := strings.Cut(ref, "#")
+	path, fn, hasFn := strings.Cut(ref, "#")
 	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
-	return err == nil && strings.Contains(string(b), symbol)
+	if err != nil || !hasFn {
+		return err == nil
+	}
+	return regexp.MustCompile(`(?m)^\s*(pub )?(func|fn|def) (\([^)]*\) )?` + regexp.QuoteMeta(fn) + `\b`).Match(b)
 }
 
 // repeatLines reports, for each complete review, the share of findings whose class an earlier review had found.
@@ -177,19 +194,94 @@ func repeatLines(l *defectLedger) []string {
 	return out
 }
 
-func readBaseline(path string) (header []string, keys []string, err error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, ln := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
-		if strings.HasPrefix(ln, "#") {
-			header = append(header, ln)
-		} else if strings.TrimSpace(ln) != "" {
-			keys = append(keys, ln)
+// defectBaseline is the list of accepted violations. The file has blocks with blank lines between them. The first
+// block of entries is the state when the check began: "# legacy: N" gives its size, which only goes down. Every
+// other block starts with a comment that gives the reason.
+type defectBaseline struct {
+	blocks []baselineBlock
+}
+
+type baselineBlock struct {
+	comments, keys []string
+}
+
+var legacyRe = regexp.MustCompile(`^# legacy: (\d+)$`)
+
+func parseBaseline(text string) *defectBaseline {
+	b := &defectBaseline{}
+	for _, part := range strings.Split(text, "\n\n") {
+		var bl baselineBlock
+		for _, ln := range strings.Split(part, "\n") {
+			if strings.HasPrefix(ln, "#") {
+				bl.comments = append(bl.comments, ln)
+			} else if strings.TrimSpace(ln) != "" {
+				bl.keys = append(bl.keys, ln)
+			}
+		}
+		if len(bl.comments)+len(bl.keys) > 0 {
+			b.blocks = append(b.blocks, bl)
 		}
 	}
-	return header, keys, nil
+	return b
+}
+
+func (b *defectBaseline) problems() []string {
+	var bad []string
+	for i, bl := range b.blocks {
+		if i == 0 {
+			size := -1
+			for _, c := range bl.comments {
+				if m := legacyRe.FindStringSubmatch(c); m != nil {
+					size, _ = strconv.Atoi(m[1])
+				}
+			}
+			if size != len(bl.keys) {
+				bad = append(bad, fmt.Sprintf("the first block has %d lines, but \"# legacy:\" says %d; put a new violation in its own block under a comment with the reason", len(bl.keys), size))
+			}
+			continue
+		}
+		if len(bl.keys) > 0 && len(bl.comments) == 0 {
+			bad = append(bad, fmt.Sprintf("%q has no comment with the reason above it", bl.keys[0]))
+		}
+		for _, k := range bl.keys {
+			if strings.HasPrefix(k, "D2 ") {
+				bad = append(bad, fmt.Sprintf("%q: accept a lost error in the code, with %q", k, waiverPrefix+"<reason>"))
+			}
+		}
+	}
+	return bad
+}
+
+// prune drops the keys that are not live. A block that loses all its keys goes away with its reason.
+func (b *defectBaseline) prune(live map[string]bool) (text string, dropped int) {
+	var parts []string
+	for i, bl := range b.blocks {
+		var keys []string
+		for _, k := range bl.keys {
+			if live[k] {
+				keys = append(keys, k)
+			}
+		}
+		dropped += len(bl.keys) - len(keys)
+		if i > 0 && len(keys) == 0 && len(bl.keys) > 0 {
+			continue
+		}
+		lines := slices.Clone(bl.comments)
+		for n, c := range lines {
+			if i == 0 && legacyRe.MatchString(c) {
+				lines[n] = fmt.Sprintf("# legacy: %d", len(keys))
+			}
+		}
+		parts = append(parts, strings.Join(append(lines, keys...), "\n"))
+	}
+	return strings.Join(parts, "\n\n") + "\n", dropped
+}
+
+// decodeLedger rejects unknown keys, so that a misspelled "complete" does not turn a check off.
+func decodeLedger(b []byte, l *defectLedger) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	return d.Decode(l)
 }
 
 // runDefectClassGate is C20. It returns the number of FAIL lines.
@@ -202,7 +294,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	var ledger defectLedger
 	if b, err := os.ReadFile(filepath.Join(rt.root, defectLedgerPath)); err != nil {
 		failf("defect-ledger] %v", err)
-	} else if err := json.Unmarshal(b, &ledger); err != nil {
+	} else if err := decodeLedger(b, &ledger); err != nil {
 		failf("defect-ledger] %s: %v", defectLedgerPath, err)
 	} else {
 		for _, m := range validateLedger(rt.root, &ledger) {
@@ -226,13 +318,19 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	path := filepath.Join(rt.root, defectBaselinePath)
-	header, keys, err := readBaseline(path)
-	if err != nil && !os.IsNotExist(err) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		failf("defect-baseline] %v", err)
 	}
+	base := parseBaseline(string(raw))
+	for _, m := range base.problems() {
+		failf("defect-baseline] %s", m)
+	}
 	accepted, live := map[string]bool{}, map[string]bool{}
-	for _, k := range keys {
-		accepted[k] = true
+	for _, bl := range base.blocks {
+		for _, k := range bl.keys {
+			accepted[k] = true
+		}
 	}
 	fresh := 0
 	for _, h := range scan.hits {
@@ -243,19 +341,21 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 			failf("%s] %s %s: %s. %s", classNames[h.Check], h.Pos, h.Key, h.Text, classAdvice[h.Check])
 		}
 	}
-	kept := header
-	for _, k := range keys {
-		if live[k] {
-			kept = append(kept, k)
-		} else if !prune {
-			failf("defect-baseline] %q is fixed; delete the line, or run: go run ./scripts --classes --prune-baseline", k)
-		}
-	}
-	if prune && err == nil {
-		if werr := os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n"), 0o644); werr != nil {
+	switch {
+	case prune && (err != nil || len(rt.errs) > 0):
+		failf("defect-baseline] not pruned: the code was not checked completely")
+	case prune:
+		text, dropped := base.prune(live)
+		if werr := os.WriteFile(path, []byte(text), 0o644); werr != nil {
 			failf("defect-baseline] %v", werr)
 		}
-		fmt.Printf("INFO [C20 defect-baseline] deleted %d fixed line(s)\n", len(header)+len(keys)-len(kept))
+		fmt.Printf("INFO [C20 defect-baseline] deleted %d fixed line(s)\n", dropped)
+	default:
+		for k := range accepted {
+			if !live[k] {
+				failf("defect-baseline] %q is fixed; run: go run ./scripts --classes --prune-baseline", k)
+			}
+		}
 	}
 	if fails == 0 {
 		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs; %d known violations)\n",
@@ -269,7 +369,7 @@ var classNames = map[string]string{"D1": "D1 unwired-field", "D2": "D2 lost-erro
 var classAdvice = map[string]string{
 	"D1": "Set the field on every production path, or delete it",
 	"D2": "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
-	"D3": "Set the field here too; if this entry must differ, add the line to " + defectBaselinePath + " under a comment with the reason",
+	"D3": "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -309,6 +409,12 @@ func runClassSelftest() int {
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.saveState -> InsertReview",
 		"D2 lib.saveState -> InsertReview #2",
+		"D2 lib.saveState -> InsertReview #3",
+		"D2 lib.saveState -> InsertReview #4",
+		"D2 lib.saveState -> InsertReview #5",
+		"D2 lib.saveState -> Rename",
+		"D2 lib.swallow -> InsertReview",
+		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdLate",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
 	}
 	expect("past defects are found", slices.Equal(got, want), got)
@@ -333,6 +439,8 @@ func runClassSelftest() int {
 		"repeat without layer":  func(l *defectLedger) { l.Classes[0].Layer = "" },
 		"manual without reason": func(l *defectLedger) { l.Classes[0].Layer = "manual" },
 		"unfiled finding":       func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
+		"wrong finding number":  func(l *defectLedger) { l.Classes[0].Occurrences[0].Finding = "99" },
+		"renamed enforcer":      func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#InsertRev"} },
 		"empty ledger":          func(l *defectLedger) { l.Classes = nil },
 	} {
 		l := good()
@@ -351,13 +459,23 @@ func runClassSelftest() int {
 		defer func() { os.Stdout = stdout }()
 		return runDefectClassGate(loadRepoTypes(filepath.Join(tmp, name)), false)
 	}
-	all := strings.Join(want, "\n") + "\n"
+	list := func(keys ...string) string {
+		return fmt.Sprintf("# legacy: %d\n%s\n", len(keys), strings.Join(keys, "\n"))
+	}
+	all := list(want...)
 	expect("known violations pass", gate("bad", all) == 0, "failed")
-	expect("a new violation fails", gate("bad", strings.Join(want[1:], "\n")+"\n") == 1, "passed")
-	expect("a fixed violation must leave the baseline", gate("good", want[0]+"\n") == 1, "passed")
+	expect("a new violation fails", gate("bad", list(want[1:]...)) == 1, "passed")
+	expect("a fixed violation must leave the baseline", gate("good", list(want[0])) == 1, "passed")
+	last := want[len(want)-1]
+	rest := want[:len(want)-1]
+	expect("a new line without a reason fails", gate("bad", list(rest...)+"\n"+last+"\n") == 1, "passed")
+	expect("a new line with a reason passes", gate("bad", list(rest...)+"\n# reason\n"+last+"\n") == 0, "failed")
+	text, _ := parseBaseline(list(want[0], want[1]) + "\n# reason\n" + last + "\n").prune(map[string]bool{want[1]: true, last: true})
+	expect("prune keeps a reason with its line", text == list(want[1])+"\n# reason\n"+last+"\n", text)
+	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", "") == 3, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 3, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -376,7 +494,10 @@ func classFixture(fixed bool) map[string]string {
 		"go.mod": "module demo\n\ngo 1.26\n",
 		"internal/lib/lib.go": `package lib
 
-import "os"
+import (
+	"encoding/json"
+	"os"
+)
 
 type ScreenConfig struct {
 	Path         string
@@ -400,9 +521,45 @@ func PersistReview() (ok bool, err error) {
 func saveState() {
 ` + pick(`	_ = InsertReview()
 	InsertReview()
+	defer InsertReview()
+	var err error
+	if err = InsertReview(); err == nil {
+		println("saved")
+	}
+	_ = os.Rename("a", "b") // best-effort: this comment covers its own line only
+	_ = InsertReview()
+	_ = os.Rename("a", "b")
 `, `	// best-effort: the next save writes the same state again
 	_ = InsertReview()
 `) + `}
+
+func swallow() error {
+	if err := InsertReview(); err != nil {
+		return ` + pick("nil", "err") + `
+	}
+	return nil
+}
+
+func retry() error {
+	for range 3 {
+		if err := InsertReview(); err == nil {
+			return nil
+		}
+	}
+	return os.ErrInvalid
+}
+
+type raw struct{ Name string }
+
+func decode(b []byte) string {
+	var r raw
+	if err := json.Unmarshal(b, &r); err != nil || swallow() != nil || retry() != nil {
+		return ""
+	}
+	return r.Name
+}
+
+func Fill(c *ScreenConfig) { c.EvolvedRules = []string{decode(nil)}` + pick("", "; c.CaseSpecs = map[int]int{}") + ` }
 
 func Screen(c ScreenConfig) int { saveState(); return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
@@ -424,12 +581,24 @@ func cmdTune() int {
 	return lib.Screen(c)
 }
 
+func cmdLate() int {
+	var c lib.ScreenConfig
+	c.Path = "a"
+` + pick("", "	c.EvolvedRules, c.CaseSpecs = rules(), specs()\n") + `	return lib.Screen(c)
+}
+
+func cmdShared() int {
+	c := lib.ScreenConfig{Path: "a"}
+	lib.Fill(&c)
+	return lib.Screen(c)
+}
+
 func rules() []string    { return nil }
 func specs() map[int]int { return nil }
 
 func main() {
 	ok, err := lib.PersistReview()
-	println(ok, err != nil, cmdScreen(), cmdRun(), cmdTune())
+	println(ok, err != nil, cmdScreen(), cmdRun(), cmdTune(), cmdLate(), cmdShared())
 }
 `,
 	}

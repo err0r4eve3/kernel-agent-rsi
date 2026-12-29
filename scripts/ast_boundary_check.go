@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -44,7 +45,7 @@ type hybridImporter struct {
 	modPath string
 	pkgs    map[string]*types.Package
 	std     types.Importer
-	stubs   map[string]bool // names of third-party packages that are stubbed
+	stubs   map[string]bool // local names of third-party imports, which are stubbed
 }
 
 func (h *hybridImporter) Import(path string) (*types.Package, error) {
@@ -59,7 +60,6 @@ func (h *hybridImporter) Import(path string) (*types.Package, error) {
 	if strings.Contains(path, ".") {
 		stub := types.NewPackage(path, filepath.Base(path))
 		stub.MarkComplete()
-		h.stubs[stub.Name()] = true
 		h.pkgs[path] = stub
 		return stub, nil
 	}
@@ -91,6 +91,9 @@ func loadRepoTypes(root string) *repoTypes {
 		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
+			}
+			if ok, merr := build.Default.MatchFile(filepath.Dir(path), filepath.Base(path)); merr == nil && !ok {
+				return nil // for another OS or build tag; its names would collide with this one's
 			}
 			relDir, _ := filepath.Rel(root, filepath.Dir(path))
 			relDir = filepath.ToSlash(relDir)
@@ -139,6 +142,15 @@ func loadRepoTypes(root string) *repoTypes {
 			for _, f := range pi.files {
 				for _, im := range f.Imports {
 					ip := strings.Trim(im.Path.Value, `"`)
+					if first, _, _ := strings.Cut(ip, "/"); strings.Contains(first, ".") && !strings.HasPrefix(ip, modPath+"/") {
+						for _, seg := range strings.Split(ip, "/") { // the package name can be before a /v2 or .v3
+							seg, _, _ = strings.Cut(seg, ".")
+							imp.stubs[seg] = true
+						}
+						if im.Name != nil {
+							imp.stubs[im.Name.Name] = true
+						}
+					}
 					if strings.HasPrefix(ip, modPath+"/") {
 						check(strings.TrimPrefix(ip, modPath+"/"))
 					}

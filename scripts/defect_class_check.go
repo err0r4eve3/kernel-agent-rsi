@@ -38,12 +38,22 @@ const waiverPrefix = "// best-effort: "
 
 func (s *classScan) collectWaivers() {
 	s.eachFile(func(_ *pkgInfo, f *ast.File) {
+		code := map[int]bool{} // lines on which a statement starts
+		ast.Inspect(f, func(n ast.Node) bool {
+			if st, ok := n.(ast.Stmt); ok {
+				code[s.rt.fset.Position(st.Pos()).Line] = true
+			}
+			return true
+		})
 		for _, g := range f.Comments {
 			for _, c := range g.List {
 				if reason, ok := strings.CutPrefix(c.Text, waiverPrefix); ok && strings.TrimSpace(reason) != "" {
 					at := s.rt.fset.Position(c.Pos())
-					s.waived[fmt.Sprintf("%s:%d", at.Filename, at.Line)] = true
-					s.waived[fmt.Sprintf("%s:%d", at.Filename, at.Line+1)] = true
+					line := at.Line
+					if !code[line] {
+						line++ // the comment is on its own line
+					}
+					s.waived[fmt.Sprintf("%s:%d", at.Filename, line)] = true
 				}
 			}
 		}
@@ -182,6 +192,22 @@ func (s *classScan) scanUnwiredFields() {
 			case *ast.UnaryExpr:
 				if v.Op == token.AND {
 					mark(v.X)
+				}
+			case *ast.CallExpr:
+				if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "copy" && len(v.Args) == 2 {
+					mark(v.Args[0])
+				}
+				if callee := calleeOf(pi.info, v); callee != nil && callee.Pkg() != nil && strings.HasPrefix(callee.Pkg().Path(), "encoding/") {
+					for _, a := range v.Args { // a decoder fills the fields of its target
+						if _, isPtr := pi.info.Types[a].Type.(*types.Pointer); !isPtr {
+							continue
+						}
+						if _, st := structOf(pi.info.Types[a].Type); st != nil {
+							for i := range st.NumFields() {
+								writes[st.Field(i)] = true
+							}
+						}
+					}
 				}
 			case *ast.CompositeLit:
 				_, st := structOf(pi.info.Types[v].Type)
@@ -329,64 +355,181 @@ func (s *classScan) stateWriters() map[*types.Func]bool {
 	return writers
 }
 
-// scanLostErrors is D2. An error is lost when it is assigned to _, when the call is a bare statement, or when
-// the only use of the error variable is "err == nil" on an if without else.
+// scanLostErrors is D2. An error is lost when:
+//   - it is assigned to _, or the call is a bare, defer, or go statement
+//   - the only test of it is "err == nil", on an if that has no else and does not leave the block
+//   - "err != nil" returns a nil error and does not read err
+//
+// It does not see calls through an interface, and errors that are read but then ignored.
 func (s *classScan) scanLostErrors() {
 	writers := s.stateWriters()
 	s.eachFile(func(pi *pkgInfo, f *ast.File) {
 		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
+			where := pi.pkg.Name() + ".var"
+			var body ast.Node = d
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				if fd.Body == nil {
+					continue
+				}
+				where, body = pi.pkg.Name()+"."+funcLabel(fd), fd.Body
 			}
-			where := pi.pkg.Name() + "." + funcLabel(fd)
-			target := func(e ast.Expr) *types.Func {
-				c, ok := e.(*ast.CallExpr)
-				if !ok {
-					return nil
-				}
-				callee := calleeOf(pi.info, c)
-				if callee == nil || !s.inModule(callee) || !returnsError(callee) || !writers[callee.Origin()] {
-					return nil
-				}
-				return callee
-			}
-			uses, okOnly := errorUses(pi.info, fd.Body)
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				switch v := n.(type) {
-				case *ast.ExprStmt:
-					if callee := target(v.X); callee != nil {
-						s.checked["D2"]++
-						s.add("D2", where+" -> "+callee.Name(), v.Pos(), "the call changes stored state and its error is not read")
-					}
-				case *ast.AssignStmt:
-					if len(v.Rhs) != 1 {
-						return true
-					}
-					callee := target(v.Rhs[0])
-					if callee == nil {
-						return true
-					}
-					s.checked["D2"]++
-					id, ok := v.Lhs[len(v.Lhs)-1].(*ast.Ident)
-					if !ok {
-						return true
-					}
-					if id.Name == "_" {
-						s.add("D2", where+" -> "+callee.Name(), v.Pos(), "the call changes stored state and its error goes to _")
-						return true
-					}
-					if obj := pi.info.Defs[id]; obj != nil && uses[obj] > 0 && uses[obj] == okOnly[obj] {
-						s.add("D2", where+" -> "+callee.Name(), v.Pos(), "the call changes stored state and nothing happens when it fails")
-					}
-				}
-				return true
-			})
+			s.lostErrorsIn(pi, writers, where, body)
 		}
 	})
 }
 
-// errorUses counts all reads of each variable, and the reads that are only "x == nil" on an if without else.
+func (s *classScan) lostErrorsIn(pi *pkgInfo, writers map[*types.Func]bool, where string, body ast.Node) {
+	target := func(e ast.Expr) *types.Func {
+		c, ok := e.(*ast.CallExpr)
+		if !ok {
+			return nil
+		}
+		callee := calleeOf(pi.info, c)
+		if callee == nil || !returnsError(callee) || !writers[callee.Origin()] && !changesState(callee) {
+			return nil
+		}
+		return callee
+	}
+	uses, okOnly := errorUses(pi.info, body)
+	bare := func(e ast.Expr, at token.Pos) {
+		if callee := target(e); callee != nil {
+			s.checked["D2"]++
+			s.add("D2", where+" -> "+callee.Name(), at, "the call changes stored state and its error is not read")
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.ExprStmt:
+			bare(v.X, v.Pos())
+		case *ast.DeferStmt:
+			bare(v.Call, v.Pos())
+		case *ast.GoStmt:
+			bare(v.Call, v.Pos())
+		case *ast.IfStmt:
+			// if err = f(); err == nil {...} reuses a variable, so the counts below do not apply.
+			as, ok := v.Init.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 {
+				return true
+			}
+			callee := target(as.Rhs[0])
+			id, isIdent := as.Lhs[len(as.Lhs)-1].(*ast.Ident)
+			if callee == nil || !isIdent {
+				return true
+			}
+			obj := pi.info.Uses[id]
+			if obj == nil {
+				obj = pi.info.Defs[id]
+			} else if okBranchOnly(pi.info, v, obj) && !readAfter(pi.info, body, v.End(), obj) {
+				s.add("D2", where+" -> "+callee.Name(), as.Pos(), "the call changes stored state and nothing happens when it fails")
+			}
+			if hidesFailure(pi.info, v, obj) {
+				s.add("D2", where+" -> "+callee.Name(), as.Pos(), "the call changes stored state and its failure returns a nil error")
+			}
+		case *ast.AssignStmt:
+			if len(v.Rhs) != 1 {
+				for i, r := range v.Rhs {
+					if id, ok := v.Lhs[i].(*ast.Ident); ok && id.Name == "_" {
+						bare(r, v.Pos())
+					}
+				}
+				return true
+			}
+			callee := target(v.Rhs[0])
+			if callee == nil {
+				return true
+			}
+			s.checked["D2"]++
+			id, ok := v.Lhs[len(v.Lhs)-1].(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if id.Name == "_" {
+				s.add("D2", where+" -> "+callee.Name(), v.Pos(), "the call changes stored state and its error goes to _")
+				return true
+			}
+			if obj := pi.info.Defs[id]; obj != nil && uses[obj] > 0 && uses[obj] == okOnly[obj] {
+				s.add("D2", where+" -> "+callee.Name(), v.Pos(), "the call changes stored state and nothing happens when it fails")
+			}
+		}
+		return true
+	})
+}
+
+// okBranchOnly says that the if handles only the success of obj, and that the code after it also runs then.
+func okBranchOnly(info *types.Info, v *ast.IfStmt, obj types.Object) bool {
+	if v.Else != nil || leavesBlock(v.Body) {
+		return false
+	}
+	for _, id := range nilEqual(v.Cond) {
+		if info.Uses[id] == obj {
+			return true
+		}
+	}
+	return false
+}
+
+// leavesBlock says that the code after the if runs only on failure, so it is the failure path.
+func leavesBlock(b *ast.BlockStmt) bool {
+	if len(b.List) == 0 {
+		return false
+	}
+	switch b.List[len(b.List)-1].(type) {
+	case *ast.ReturnStmt, *ast.BranchStmt:
+		return true
+	}
+	return false
+}
+
+// readAfter says that obj is read after pos before it is assigned again.
+func readAfter(info *types.Info, body ast.Node, pos token.Pos, obj types.Object) bool {
+	first, written := token.Pos(0), token.Pos(0)
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range v.Lhs {
+				if id, ok := l.(*ast.Ident); ok && info.Uses[id] == obj && id.Pos() > pos && (written == 0 || id.Pos() < written) {
+					written = id.Pos()
+				}
+			}
+		case *ast.Ident:
+			if info.Uses[v] == obj && v.Pos() > pos && (first == 0 || v.Pos() < first) {
+				first = v.Pos()
+			}
+		}
+		return true
+	})
+	return first != 0 && first != written
+}
+
+// hidesFailure matches "if err != nil { return nil }": the body has one statement, it returns a nil error,
+// and it does not read err.
+func hidesFailure(info *types.Info, v *ast.IfStmt, obj types.Object) bool {
+	b, ok := v.Cond.(*ast.BinaryExpr)
+	if !ok || b.Op != token.NEQ || len(v.Body.List) != 1 {
+		return false
+	}
+	if id, ok := b.X.(*ast.Ident); !ok || info.Uses[id] != obj {
+		return false
+	}
+	ret, ok := v.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) == 0 {
+		return false
+	}
+	last, ok := ret.Results[len(ret.Results)-1].(*ast.Ident)
+	if !ok || last.Name != "nil" {
+		return false
+	}
+	reads := false
+	ast.Inspect(ret, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == obj {
+			reads = true
+		}
+		return true
+	})
+	return !reads
+}
+
+// errorUses counts all reads of each variable, and the reads that handle only success (see okBranchOnly).
 func errorUses(info *types.Info, body ast.Node) (all, okOnly map[types.Object]int) {
 	all, okOnly = map[types.Object]int{}, map[types.Object]int{}
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -396,11 +539,8 @@ func errorUses(info *types.Info, body ast.Node) (all, okOnly map[types.Object]in
 				all[o]++
 			}
 		case *ast.IfStmt:
-			if v.Else != nil {
-				return true
-			}
 			for _, id := range nilEqual(v.Cond) {
-				if o := info.Uses[id]; o != nil {
+				if o := info.Uses[id]; o != nil && okBranchOnly(info, v, o) {
 					okOnly[o]++
 				}
 			}
@@ -444,65 +584,122 @@ func funcLabel(fd *ast.FuncDecl) string {
 	return fd.Name.Name
 }
 
-// scanEntryParity is D3. An entry is a function that builds the struct with a keyed literal. A field that at
-// least two entries set, and that can change the outcome silently when it is absent (a pointer, slice, map, or
-// interface), must be set by every entry.
+// scanEntryParity is D3. An entry is a struct value that a function builds: a literal, or a variable that
+// starts empty and gets fields. A field that at least two entries set, and that changes the outcome silently when
+// it is absent (a pointer, slice, map, interface, or func), must be set by every entry. An entry whose address
+// goes to a call is left out, because the callee can set the rest. Structs with fewer than three entries are left out.
 func (s *classScan) scanEntryParity() {
 	type entry struct {
 		fn  string
 		pos token.Pos
 		set map[string]bool
 	}
-	entries := map[*types.Named][]entry{}
+	entries := map[*types.Named][]*entry{}
 	s.eachFile(func(pi *pkgInfo, f *ast.File) {
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
 				continue
 			}
-			built := map[*types.Named]*entry{}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				lit, ok := n.(*ast.CompositeLit)
-				if !ok || len(lit.Elts) == 0 {
-					return true
+			byVar, byLit := map[types.Object]*entry{}, map[*ast.CompositeLit]*entry{}
+			typeOf, shared := map[*entry]*types.Named{}, map[*entry]bool{}
+			var order []*entry
+			start := func(t types.Type, at token.Pos) *entry {
+				if _, isPtr := t.(*types.Pointer); isPtr {
+					return nil
 				}
-				named, st := structOf(pi.info.Types[lit].Type)
+				named, st := structOf(t)
 				if st == nil || !s.inModule(named.Obj()) || !isInputStruct(named) {
-					return true
+					return nil
 				}
-				e := built[named]
+				e := &entry{fn: pi.pkg.Name() + "." + funcLabel(fd), pos: at, set: map[string]bool{}}
+				typeOf[e] = named
+				order = append(order, e)
+				return e
+			}
+			literal := func(x ast.Expr) *entry {
+				if u, ok := x.(*ast.UnaryExpr); ok && u.Op == token.AND {
+					x = u.X
+				}
+				lit, _ := x.(*ast.CompositeLit)
+				if lit == nil {
+					return nil
+				}
+				if e := byLit[lit]; e != nil {
+					return e
+				}
+				e := start(pi.info.Types[lit].Type, lit.Pos())
 				if e == nil {
-					e = &entry{fn: pi.pkg.Name() + "." + funcLabel(fd), pos: lit.Pos(), set: map[string]bool{}}
-					built[named] = e
+					return nil
 				}
-				for _, el := range lit.Elts {
+				byLit[lit] = e
+				_, st := structOf(typeOf[e])
+				for i, el := range lit.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if id, ok := kv.Key.(*ast.Ident); ok {
 							e.set[id.Name] = true
 						}
+					} else if i < st.NumFields() {
+						e.set[st.Field(i).Name()] = true
 					}
 				}
-				return true
-			})
-			if len(built) == 0 {
-				continue
+				return e
 			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				as, ok := n.(*ast.AssignStmt)
-				if !ok {
-					return true
-				}
-				for _, l := range as.Lhs {
-					if sel := baseSelector(l); sel != nil {
-						if named, _ := structOf(pi.info.Types[sel.X].Type); named != nil && built[named] != nil {
-							built[named].set[sel.Sel.Name] = true
+				switch v := n.(type) {
+				case *ast.CompositeLit:
+					literal(v)
+				case *ast.ValueSpec:
+					for i, id := range v.Names {
+						if o := pi.info.Defs[id]; o != nil && len(v.Values) == 0 {
+							if e := start(o.Type(), id.Pos()); e != nil {
+								byVar[o] = e
+							}
+						} else if o != nil && i < len(v.Values) {
+							byVar[o] = literal(v.Values[i])
+						}
+					}
+				case *ast.AssignStmt:
+					for i, l := range v.Lhs {
+						if id, ok := l.(*ast.Ident); ok && len(v.Lhs) == len(v.Rhs) {
+							o := pi.info.Defs[id]
+							if o == nil {
+								o = pi.info.Uses[id]
+							}
+							if e := literal(v.Rhs[i]); e != nil && o != nil {
+								byVar[o] = e
+							}
+						}
+						if sel := baseSelector(l); sel != nil {
+							if id, ok := sel.X.(*ast.Ident); ok {
+								if e := byVar[pi.info.Uses[id]]; e != nil {
+									e.set[sel.Sel.Name] = true
+								}
+							}
+						}
+					}
+				case *ast.CallExpr:
+					for _, arg := range v.Args {
+						a := arg
+						if u, ok := a.(*ast.UnaryExpr); ok && u.Op == token.AND {
+							a = u.X
+						}
+						id, ok := a.(*ast.Ident)
+						if !ok {
+							continue
+						}
+						if e := byVar[pi.info.Uses[id]]; e != nil {
+							_, isPtr := pi.info.Uses[id].Type().(*types.Pointer)
+							shared[e] = shared[e] || isPtr || a != arg
 						}
 					}
 				}
 				return true
 			})
-			for named, e := range built {
-				entries[named] = append(entries[named], *e)
+			for _, e := range order {
+				if len(e.set) > 0 && !shared[e] {
+					entries[typeOf[e]] = append(entries[typeOf[e]], e)
+				}
 			}
 		}
 	})
@@ -514,12 +711,12 @@ func (s *classScan) scanEntryParity() {
 		for i := range st.NumFields() {
 			fv := st.Field(i)
 			switch fv.Type().Underlying().(type) {
-			case *types.Pointer, *types.Slice, *types.Map, *types.Interface:
+			case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Signature:
 			default:
 				continue
 			}
 			s.checked["D3"]++
-			var missing []entry
+			var missing []*entry
 			for _, e := range es {
 				if !e.set[fv.Name()] {
 					missing = append(missing, e)

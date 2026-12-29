@@ -184,6 +184,8 @@ jobs:
       - name: Setup Rust
         id: rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo test deps
         uses: actions/cache@v4

@@ -231,10 +231,12 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
 		champion = &rep.Champion.Champion
 	}
-	// Freeze closing wall time before writing report.json so the sealed report matches
-	// the persisted closed_at timestamp and every subsequent Finish()/report() read.
+	// Freeze closing wall time before writing report.json using the exact same lock-wait
+	// union accounting as GetCampaignUsage so the sealed report.json and subsequent DB reads match 1-for-1.
 	closedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	if startTime, perr := time.Parse(time.RFC3339Nano, o.contract.StartedAt); perr == nil {
+	if frozenPre, berr := o.budgetAt(settleCtx, closedAt); berr == nil {
+		rep.Budget = frozenPre
+	} else if startTime, perr := time.Parse(time.RFC3339Nano, o.contract.StartedAt); perr == nil {
 		if endTime, eerr := time.Parse(time.RFC3339Nano, closedAt); eerr == nil {
 			rep.Budget.WallSecondsUsed = max(int64(0), endTime.Sub(startTime).Milliseconds()/1000)
 			if rep.Budget.MaxWallSeconds != nil && rep.Budget.WallSecondsUsed >= *rep.Budget.MaxWallSeconds {

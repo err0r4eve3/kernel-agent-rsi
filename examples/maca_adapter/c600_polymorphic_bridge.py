@@ -37,6 +37,14 @@ from karsi_native_cpp import (  # noqa: E402
     measure_hot_path_allocs,
     strip_eval_secrets,
 )
+from karsi_py_eval import (
+    alloc_clean_l2_flush,
+    exact_median_us,
+    flush_l2_readonly,
+    measure_synchronized_wall_us,
+    preload_gpu_steady,
+    queue_stream_busy_guard,
+)
 
 VALID_MODES = ("python_dir", "cpp_extension", "json_trace")
 
@@ -300,25 +308,95 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     selected = set(_parse_case_ids(args.cases, cases))
     cand_fn, _ = _resolve_callable(manifest, args.source, args.artifact)
     samples = max(1, int(args.samples))
+    cold = (args.timing_mode or "cold") != "warm"
+    default_flush = int(manifest.get("cold_flush_bytes", 16 * 1024 * 1024))
+    eff_flush_bytes = 0 if not cold else int(args.flush_bytes or default_flush)
+
+    torch_mod = None
+    has_gpu = False
+    try:
+        import torch as _torch
+
+        if hasattr(_torch, "cuda") and _torch.cuda.is_available():
+            torch_mod = _torch
+            has_gpu = True
+    except Exception:
+        has_gpu = False
+
+    flush_buf = None
+    flush_sink = None
+    if has_gpu:
+        flush_buf, flush_sink = alloc_clean_l2_flush(max(eff_flush_bytes, 4096), device="cuda", torch_mod=torch_mod)
+    elif cold and eff_flush_bytes > 0:
+        cpu_flush = memoryview(bytes([1]) * min(eff_flush_bytes, 16 * 1024 * 1024))
+    else:
+        cpu_flush = None
+
     rows = []
     for c in cases:
         cid = int(c["id"])
         if cid not in selected:
             continue
         kwargs = dict(c.get("args") or {})
-        cand_fn(**kwargs)  # warmup
-        times_us = []
-        for _ in range(samples):
-            t0 = time.perf_counter()
-            cand_fn(**kwargs)
-            times_us.append((time.perf_counter() - t0) * 1e6)
+        flushes = 0
+        if has_gpu and torch_mod is not None:
+            with torch_mod.no_grad():
+                cand_fn(**kwargs)
+                cand_fn(**kwargs)
+                torch_mod.cuda.synchronize()
+                ev_pairs = [
+                    (torch_mod.cuda.Event(enable_timing=True), torch_mod.cuda.Event(enable_timing=True))
+                    for _ in range(samples)
+                ]
+                preload_gpu_steady(
+                    flush_buf,
+                    flush_sink,
+                    rewarm_fn=(None if cold else (lambda kw=kwargs: cand_fn(**kw))),
+                    torch_mod=torch_mod,
+                )
+                for ev0, ev1 in ev_pairs:
+                    if cold and eff_flush_bytes > 0:
+                        flush_l2_readonly(flush_buf, flush_sink, torch_mod=torch_mod)
+                        flushes += 1
+                    else:
+                        queue_stream_busy_guard(torch_mod=torch_mod)
+                    ev0.record()
+                    cand_fn(**kwargs)
+                    ev1.record()
+                torch_mod.cuda.synchronize()
+                times_us = [float(ev0.elapsed_time(ev1)) * 1000.0 for ev0, ev1 in ev_pairs]
+                med_us = exact_median_us(times_us)
+                wall_us = measure_synchronized_wall_us(
+                    lambda kw=kwargs: cand_fn(**kw),
+                    cold=(cold and eff_flush_bytes > 0),
+                    flush_buf=flush_buf,
+                    sink=flush_sink,
+                    reps=samples,
+                    est_gpu_us=med_us,
+                    torch_mod=torch_mod,
+                )
+        else:
+            cand_fn(**kwargs)  # warmup
+            times_us = []
+            for _ in range(samples):
+                if cold and cpu_flush is not None:
+                    _ = sum(cpu_flush[::64])
+                    flushes += 1
+                t0 = time.perf_counter()
+                cand_fn(**kwargs)
+                times_us.append((time.perf_counter() - t0) * 1e6)
+            med_us = exact_median_us(times_us)
+            wall_us = med_us
         rows.append(
             {
                 "case": cid,
                 "label": c.get("label", ""),
-                "median_us": round(statistics.median(times_us), 3),
+                "median_us": round(med_us, 3),
+                "gpu_event_us": round(med_us, 3),
+                "wall_us": round(wall_us, 3),
                 "samples_us": [round(x, 3) for x in times_us],
-                "flush_bytes": 0 if args.timing_mode == "warm" else int(args.flush_bytes or manifest.get("cold_flush_bytes", 16 * 1024 * 1024)),
+                "flush_bytes": eff_flush_bytes,
+                "pre_call_flushes": flushes,
             }
         )
     print(json.dumps({"mode": manifest["mode"], "results": rows}, sort_keys=True))

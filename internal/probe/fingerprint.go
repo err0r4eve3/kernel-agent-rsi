@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const DefaultMockEnvFingerprintKey = "KARSI_MOCK_ENV_FINGERPRINT_JSON"
@@ -295,6 +296,23 @@ func probeGPUIdentity(ctx context.Context, backend string, deviceIdx int, timeou
 		if err != nil {
 			return EnvSnapshot{}, false, err
 		}
+		if s.Arch == "" {
+			for _, archCmd := range [][]string{{"__metaxgpu_arch"}, {"/opt/maca/bin/__metaxgpu_arch"}} {
+				ares, aerr := proc.RunIsolated(ctx, proc.RunOptions{
+					Command: archCmd,
+					Env:     []string{"MACA_PATH=/opt/maca", "LD_LIBRARY_PATH=/opt/maca/lib:/opt/maca/tools/cu-bridge/lib"},
+					Timeout: timeout,
+				})
+				if aerr != nil {
+					continue
+				}
+				if m := mxArchRe.FindStringSubmatch(string(ares.Stdout) + "\n" + string(ares.Stderr)); len(m) == 2 {
+					s.Arch = strings.ToLower(m[1])
+					s.OffloadArch = s.Arch
+					break
+				}
+			}
+		}
 		return s, true, nil
 
 	default:
@@ -306,13 +324,13 @@ func probeCompilerVersion(ctx context.Context, backend string, timeout time.Dura
 	var candidates [][]string
 	switch backend {
 	case "maca":
-		candidates = [][]string{{"mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
+		candidates = [][]string{{"mxcc", "--version"}, {"/opt/maca/mxgpu_llvm/bin/mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
 	case "cuda":
 		candidates = [][]string{{"nvcc", "--version"}}
 	case "rocm":
 		candidates = [][]string{{"hipcc", "--version"}}
 	default:
-		candidates = [][]string{{"mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
+		candidates = [][]string{{"mxcc", "--version"}, {"/opt/maca/mxgpu_llvm/bin/mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
 	}
 	for _, cmd := range candidates {
 		res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: cmd, Timeout: timeout})
@@ -445,6 +463,11 @@ func ParseMxSMIIdentity(stdout string) (EnvSnapshot, error) {
 	if m := mxArchRe.FindStringSubmatch(stdout); len(m) == 2 {
 		s.Arch = strings.ToLower(m[1])
 		s.OffloadArch = s.Arch
+	} else if s.DeviceName != "" {
+		if cls := verify.ClassifyArch(s.DeviceName); cls.Chip != "" {
+			s.Arch = cls.Chip
+			s.OffloadArch = cls.Chip
+		}
 	}
 	vramMatch := mxVRAMTotalRe.FindStringSubmatch(stdout)
 	if len(vramMatch) != 3 {

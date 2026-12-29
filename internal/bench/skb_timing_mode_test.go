@@ -43,7 +43,9 @@ torch.cuda.Event.return_value.elapsed_time.return_value = 0.001
 sys.modules["torch"] = torch
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
-sys.stderr.write("flushes=%d\n" % torch.empty.return_value.fill_.call_count)
+assert torch.empty.return_value.fill_.call_count == 0, "dirty empty().fill_ L2 flush prohibited"
+assert torch.ones.return_value.fill_.call_count == 0, "dirty ones().fill_ L2 flush prohibited"
+sys.stderr.write("flushes=%d\n" % torch.sum.call_count)
 `)
 	raw, err := os.ReadFile(task.AdapterSpec)
 	if err != nil {

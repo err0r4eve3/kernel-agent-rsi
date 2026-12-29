@@ -1294,7 +1294,7 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
         || low.contains("ldg_b64")
         || low.contains("mma_16x16x16")
         || low.contains("dlink-asm")
-        || (low.contains("xcore1500") && (low.contains(".text") || low.contains("mtreg")))
+        || (low.contains("xcore1") && (low.contains(".text") || low.contains("mtreg")))
         || (low.contains("snop 0") && low.contains("wsm"))
     {
         "maca_asm".into()
@@ -3263,6 +3263,16 @@ maca info : Used 128 MTregisters, 36 STregisters, 32 KiB WSM, 0 bytes spill stor
         assert_eq!(rep_ctrl.mma_inst_count, Some(1));
         assert_eq!(rep_ctrl.min_gvmcnt_wait_distance, Some(1));
         assert_eq!(rep_ctrl.dominant_bound, "REGISTER_OR_SRAM_SPILL");
+
+        let x1020_asm = r#"
+// xcore1020 dlink-asm
+maca info : Used 96 MTregisters, 32 STregisters, 32 KiB WSM, 0 bytes spill stores, 0 bytes spill loads
+.text
+  __builtin_mxc_mma_16x16x16bf16(mt[0:3], mt[4:7], mt[8:11])
+"#;
+        let rep_x1020 = diagnose_lowered_ir(x1020_asm, None);
+        assert_eq!(rep_x1020.format, "maca_asm");
+        assert_eq!(rep_x1020.mtregs, Some(96));
 
         let noop = diff_lowered_ir(ctrl_asm, ctrl_asm, Some("maca_asm"), Some("pipeline"));
         assert!(noop.ir_noop && !noop.transformation_realized);

@@ -433,7 +433,7 @@ class TestOfficialAdapterM2(unittest.TestCase):
         torch = mock.MagicMock()
         torch.is_tensor.return_value = False
         torch.cuda.Event.elapsed_time.return_value = 0.001
-        flush = torch.empty.return_value.zero_
+        dirty_zero = torch.empty.return_value.zero_
         problem = SimpleNamespace(Model=mock.MagicMock(), _make_inputs=lambda **_kw: {})
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": torch, "triton": None}), \
                 mock.patch.dict(os.environ, {"KARSI_OFF_REF_CACHE_DIR": os.path.join(td, "refs")}), \
@@ -441,6 +441,7 @@ class TestOfficialAdapterM2(unittest.TestCase):
                 mock.patch.object(adapter, "make_runner", return_value=lambda **_kw: ()), \
                 mock.patch.object(adapter, "run_corner_checks", return_value=(True, "")), \
                 mock.patch.object(adapter, "extract_triton_compile_metadata", return_value={}), \
+                mock.patch.object(adapter, "preload_gpu_steady") as preload_mock, \
                 mock.patch.object(adapter, "load_or_cache_replay_outputs", return_value=([], True)):
             for name, body in (("shapes.json", {"1": {}}), ("metadata.json", {}), ("cand.py", {})):
                 with open(os.path.join(td, name), "w") as f:
@@ -448,7 +449,10 @@ class TestOfficialAdapterM2(unittest.TestCase):
             for action in ("bench", "bench-multi"):
                 for mode, want in ((["--timing-mode", "warm"], 0), (["--timing-mode", "cold"], 3), ([], 3)):
                     with self.subTest(action=action, mode=mode):
-                        flush.reset_mock()
+                        dirty_zero.reset_mock()
+                        torch.sum.reset_mock()
+                        torch.cuda._sleep.reset_mock()
+                        preload_mock.reset_mock()
                         out = io.StringIO()
                         with contextlib.redirect_stdout(out):
                             adapter.main([action, "--problem-dir", td, "--source", os.path.join(td, "cand.py"),
@@ -456,7 +460,12 @@ class TestOfficialAdapterM2(unittest.TestCase):
                         doc = json.loads(out.getvalue())
                         doc = doc["cases"]["1"] if action == "bench-multi" else doc
                         self.assertEqual(doc["pre_call_flushes"], want)
-                        self.assertEqual(flush.call_count, want)
+                        self.assertEqual(dirty_zero.call_count, 0)
+                        self.assertEqual(torch.sum.call_count, want)
+                        self.assertEqual(preload_mock.call_count, 1)
+                        self.assertEqual(torch.cuda._sleep.call_count, 3 if want == 0 else 0)
+                        self.assertIn("gpu_event_us", doc)
+                        self.assertIn("wall_us", doc)
 
     def test_high_dynamic_range_bf16_softcap_oracle_power_of_two_normalization(self):
         self.assertEqual(adapter.power_of_two_fullscale_divisor(0.95, "torch.bfloat16"), 1.0)

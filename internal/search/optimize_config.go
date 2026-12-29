@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -23,6 +24,7 @@ type OptimizeConfig struct {
 	Cases                   []int                          `json:"cases,omitempty"`
 	CaseFeatures            [][]float64                    `json:"case_features,omitempty"`
 	CaseWorkloads           []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	CaseSpecs               map[int]funnel.CasePhysicsSpec `json:"case_specs,omitempty"`
 	Strategy                Strategy                       `json:"strategy,omitempty"`
 	BeamWidth               int                            `json:"-"`
 	NumIslands              int                            `json:"-"`

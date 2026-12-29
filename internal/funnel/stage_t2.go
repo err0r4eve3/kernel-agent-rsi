@@ -182,9 +182,18 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		}
 	}
 	pairsUs := make([][]float64, 0, len(p.runs[0]))
+	wallPairsUs := make([][]float64, 0, len(p.runs[0]))
+	allWallPresent := true
 	for i := 0; i < len(p.runs[0]) && i < len(p.runs[1]); i++ {
 		if p.runs[0][i].MedianUs != nil && p.runs[1][i].MedianUs != nil {
 			pairsUs = append(pairsUs, []float64{*p.runs[0][i].MedianUs, *p.runs[1][i].MedianUs})
+			if p.runs[0][i].WallUs != nil && p.runs[1][i].WallUs != nil &&
+				!math.IsNaN(*p.runs[0][i].WallUs) && !math.IsInf(*p.runs[0][i].WallUs, 0) && *p.runs[0][i].WallUs > 0 &&
+				!math.IsNaN(*p.runs[1][i].WallUs) && !math.IsInf(*p.runs[1][i].WallUs, 0) && *p.runs[1][i].WallUs > 0 {
+				wallPairsUs = append(wallPairsUs, []float64{*p.runs[0][i].WallUs, *p.runs[1][i].WallUs})
+			} else {
+				allWallPresent = false
+			}
 		}
 	}
 	out := map[string]any{
@@ -205,6 +214,9 @@ func (p *pairedCase) row(cfg *ScreenConfig, schedule []int) map[string]any {
 		"pairs_us":                                    pairsUs,
 		"cold_protocols":                              map[string]any{"control": cold[0], "candidate": cold[1]},
 		"environment_protocols":                       map[string]any{"control": env[0], "candidate": env[1]},
+	}
+	if allWallPresent && len(wallPairsUs) == len(pairsUs) && len(wallPairsUs) > 0 {
+		out["wall_pairs_us"] = wallPairsUs
 	}
 	if correctnessReason != "" {
 		out["correctness_reason"] = correctnessReason

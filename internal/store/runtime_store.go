@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // ProbeEvent is one persisted record emitted by internal/probe.
@@ -139,28 +141,77 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 // Keeping this on scheduler_jobs needs no table of its own while feeding GetCampaignUsage.
 const SweepGPUMeterSlot = "sweep-gpu-meter"
 
-// GPULockWaitMeterSlot marks scheduler_jobs rows that meter cross-process GPU lock wait outside
-// campaign_submissions (for example inspectOnce, warm-start profiling, and campaign_sweep).
+// ProfileGPUMeterSlot marks scheduler_jobs rows that meter GPU time spent inside hotspot profiling.
+const ProfileGPUMeterSlot = "profile-gpu-meter"
+
+// GPULockWaitMeterSlot marks scheduler_jobs rows that meter cross-process GPU lock wait.
 const GPULockWaitMeterSlot = "gpu-lock-wait-meter"
+
+// LockWaitSpanPreflight identifies scheduler_jobs rows carrying exact [created_at, updated_at]
+// UTC lock-wait intervals so GetCampaignUsage deduplicates concurrent waits via interval union.
+const LockWaitSpanPreflight = "lock_wait_span"
 
 // RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so
 // campaign GPU budgets account for sweep trials that never become submissions.
 func (d *DB) RecordSweepGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
+	return d.recordMeterSlotMillis(ctx, campaignID, jobID, "gpu", SweepGPUMeterSlot, durationMs)
+}
+
+// RecordProfileGPUMillis persists one GPU hotspot-profiling run into scheduler_jobs so
+// campaign GPU budgets account for profiling calls alongside evaluations and sweeps.
+func (d *DB) RecordProfileGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
+	if strings.TrimSpace(campaignID) == "" {
+		return nil
+	}
+	return d.recordMeterSlotMillis(ctx, campaignID, jobID, "profile", ProfileGPUMeterSlot, durationMs)
+}
+
+func (d *DB) recordMeterSlotMillis(ctx context.Context, campaignID, jobID, kind, slot string, durationMs int64) error {
 	if durationMs <= 0 {
 		durationMs = 1
 	}
 	return d.UpsertSchedulerJob(ctx, SchedulerJob{
 		JobID:           jobID,
 		CampaignID:      campaignID,
-		Kind:            "gpu",
-		Slot:            SweepGPUMeterSlot,
+		Kind:            kind,
+		Slot:            slot,
 		State:           "SUCCEEDED",
 		PreflightStatus: "metered",
 		DurationMs:      durationMs,
 	})
 }
 
-// RecordGPULockWaitMillis records lock-wait milliseconds incurred outside a submission row so
+// RecordGPULockWaitSpans persists exact UTC [Start, End] lock-wait intervals into scheduler_jobs.
+// When ownerSubmissionID is non-empty, ErrorText links the span to that submission so GetCampaignUsage
+// merges concurrent intervals across submissions and auxiliary jobs without double-counting scalar columns.
+func (d *DB) RecordGPULockWaitSpans(ctx context.Context, campaignID, jobPrefix, ownerSubmissionID string, spans []proc.TimeSpan) error {
+	if d == nil || d.sql == nil || strings.TrimSpace(campaignID) == "" || len(spans) == 0 {
+		return nil
+	}
+	for idx, sp := range spans {
+		if !sp.End.After(sp.Start) {
+			continue
+		}
+		durMs := sp.End.Sub(sp.Start).Milliseconds()
+		if err := d.UpsertSchedulerJob(ctx, SchedulerJob{
+			JobID:           fmt.Sprintf("%s-%d", jobPrefix, idx),
+			CampaignID:      campaignID,
+			Kind:            "gpu",
+			Slot:            GPULockWaitMeterSlot,
+			State:           "SUCCEEDED",
+			PreflightStatus: LockWaitSpanPreflight,
+			ErrorText:       strings.TrimSpace(ownerSubmissionID),
+			DurationMs:      durMs,
+			CreatedAt:       sp.Start.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
+			UpdatedAt:       sp.End.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordGPULockWaitMillis records scalar lock-wait milliseconds incurred outside a submission row so
 // GetCampaignUsage excludes them from campaign wall-clock budgets while keeping them visible.
 func (d *DB) RecordGPULockWaitMillis(ctx context.Context, campaignID, jobID string, waitMs int64) error {
 	if waitMs <= 0 {

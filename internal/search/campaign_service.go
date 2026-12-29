@@ -184,64 +184,8 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 		closeAll()
 		return nil, nil, err
 	}
+	r.ledgerDB = o.DB
 	return r, closeAll, nil
-}
-
-// CampaignBudget shows what is left. A nil maximum means no limit.
-type CampaignBudget struct {
-	SubmissionsUsed     int64  `json:"submissions_used"`
-	MaxSubmissions      *int64 `json:"max_submissions,omitempty"`
-	T0Exempted          int64  `json:"t0_exempted,omitempty"`
-	FreeScorePromotions int64  `json:"free_score_promotions,omitempty"`
-	FreeAblations       int64  `json:"free_ablations,omitempty"`
-	GPUSecondsUsed      int64  `json:"gpu_seconds_used"`
-	GPULockWaitSeconds  int64  `json:"gpu_lock_wait_seconds,omitempty"`
-	MaxGPUSeconds       *int64 `json:"max_gpu_seconds,omitempty"`
-	WallSecondsUsed     int64  `json:"wall_seconds_used"`
-	MaxWallSeconds      *int64 `json:"max_wall_seconds,omitempty"`
-	Exhausted           bool   `json:"exhausted"`
-	TooLateToScore      bool   `json:"too_late_to_score,omitempty"` // less time is left than the fastest accepted score took
-}
-
-// Spent says that no new kernel can become the best candidate, so the campaign should be finished.
-func (b CampaignBudget) Spent() bool { return b.Exhausted || b.TooLateToScore }
-
-// Progress shows whether an agent is at work. It has a limit wherever the budget has one: a free score that is
-// repeated after NOISY does not count, or a launcher would never see an idle agent.
-func (b CampaignBudget) Progress() int64 { return b.SubmissionsUsed + b.FreeAblations }
-
-func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
-	u, err := o.DB.GetCampaignUsage(ctx, o.ID)
-	if err != nil {
-		return CampaignBudget{}, err
-	}
-	sec := func(ms *int64) *int64 {
-		if ms == nil {
-			return nil
-		}
-		v := *ms / 1000
-		return &v
-	}
-	over := func(used int64, limit *int64) bool { return limit != nil && used >= *limit }
-	reserve, err := o.scoreReserve(ctx)
-	if err != nil {
-		return CampaignBudget{}, err
-	}
-	c := o.contract
-	return CampaignBudget{
-		SubmissionsUsed:     u.Submissions,
-		MaxSubmissions:      c.MaxSubmissions,
-		T0Exempted:          u.T0Exempted,
-		FreeScorePromotions: u.FreeScorePromotions,
-		FreeAblations:       u.FreeAblations,
-		GPUSecondsUsed:      u.GPUMillis / 1000,
-		GPULockWaitSeconds:  u.GPULockWaitMillis / 1000,
-		MaxGPUSeconds:       sec(c.MaxGPUMillis),
-		WallSecondsUsed:     u.WallMillis / 1000,
-		MaxWallSeconds:      sec(c.MaxWallMillis),
-		Exhausted:           over(u.Submissions, c.MaxSubmissions) || over(u.GPUMillis, c.MaxGPUMillis) || over(u.WallMillis, c.MaxWallMillis),
-		TooLateToScore:      reserve.tooLate(),
-	}, nil
 }
 
 func isValidCampaignArchTag(tag string) bool {
@@ -605,6 +549,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		KBDir:             o.spec.KBDir,
 		HardwareDir:       cfg.HardwareDir,
 		TaskName:          memory.CanonicalTaskName(cfg.ControlPath),
+		CaseSpecs:         cfg.CaseSpecs,
 	}, nil
 }
 

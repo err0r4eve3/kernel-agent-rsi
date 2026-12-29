@@ -621,19 +621,21 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	if err != nil {
 		return Evaluation{}, err
 	}
-	runCtx := ctx
 	var lockWaitMs atomic.Int64
+	runCtx := proc.WithLockWaitTracker(ctx, &lockWaitMs)
 	var budgetTimedOut atomic.Bool
 	var stopWatchdog func()
 	if bounded {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithCancel(ctx)
+		runCtx, cancel = context.WithCancel(runCtx)
+		watchCtx := runCtx
 		watchDone := runCtx.Done()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			limitMs := limit.Milliseconds()
 			startWatch := time.Now()
+			startWatchUTC := time.Now().UTC()
 			timer := time.NewTimer(limit)
 			defer timer.Stop()
 			for {
@@ -641,7 +643,11 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 				case <-watchDone:
 					return
 				case <-timer.C:
-					netMs := time.Since(startWatch).Milliseconds() - lockWaitMs.Load()
+					liveWait := proc.MergeTimeSpansMillis(proc.CurrentLockWaitSpans(watchCtx), startWatchUTC, time.Now().UTC())
+					if liveWait == 0 {
+						liveWait = proc.CurrentLockWaitMillis(watchCtx)
+					}
+					netMs := time.Since(startWatch).Milliseconds() - liveWait
 					if netMs >= limitMs {
 						budgetTimedOut.Store(true)
 						cancel()
@@ -660,13 +666,23 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 			<-done
 		}
 	}
-	runCtx = proc.WithLockWaitTracker(runCtx, &lockWaitMs)
 	start := time.Now()
+	startUTC := time.Now().UTC()
 	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
+	endUTC := time.Now().UTC()
 	if stopWatchdog != nil {
 		stopWatchdog()
 	}
-	waited := lockWaitMs.Load()
+	spans := proc.CompletedLockWaitSpans(runCtx)
+	waited := proc.MergeTimeSpansMillis(spans, startUTC, endUTC)
+	if waited == 0 {
+		waited = lockWaitMs.Load()
+	}
+	if len(spans) > 0 && l.DB != nil {
+		if rerr := l.DB.RecordGPULockWaitSpans(context.WithoutCancel(ctx), l.ID, "sub-lock-"+s.ID, s.ID, spans); rerr != nil {
+			return Evaluation{}, fmt.Errorf("record gpu lock wait spans: %w", rerr)
+		}
+	}
 	out.GPULockWaitMillis += waited
 	if !out.ZeroGPUT0 {
 		if out.GPUMillis == 0 {

@@ -485,12 +485,35 @@ def main(argv=None):
             die("check failed: " + " | ".join(all_errs))
         return
 
-    def bench_case(cand_fn, cid: int, seed: int, samples: int, flush_buf):
+    def alloc_clean_flush(flush_bytes: int):
+        elems = max(int(flush_bytes) // 4, 1)
+        return (
+            torch.ones(elems, dtype=torch.float32, device=device),
+            torch.empty((), dtype=torch.float32, device=device),
+            torch.ones(4 * 1024 * 1024, dtype=torch.float32, device=device),
+        )
+
+    def flush_clean(flush_pair) -> None:
+        torch.sum(flush_pair[0], dim=0, out=flush_pair[1])
+
+    def preload_steady(flush_pair, rewarm_fn=None) -> None:
+        burn_buf = flush_pair[2]
+        end_t = time.perf_counter() + 0.2
+        while time.perf_counter() < end_t:
+            for _ in range(8):
+                torch.mul(burn_buf, 1.00001, out=burn_buf)
+            torch.cuda.synchronize()
+        if callable(rewarm_fn):
+            rewarm_fn()
+            torch.cuda.synchronize()
+
+    def bench_case(cand_fn, cid: int, seed: int, samples: int, flush_pair):
         wl = get_wl(cid)
         inp_a = make_seeded(wl, seed)
         inp_b = make_seeded(wl, seed + qb_off)
         inp_w = make_seeded(wl, seed + wup_off)
         times_us = []
+        wall_us = 0.0
         flushes = 0
         try:
             with torch.no_grad():
@@ -498,21 +521,38 @@ def main(argv=None):
                     invoke_impl(cand_fn, clone_args(inp_w))
                 torch.cuda.synchronize()
                 del inp_w
-                for s in range(samples):
-                    base_in = inp_a if s % 2 == 0 else inp_b
-                    call_in = clone_args(base_in)
+                call_slots = [clone_args(inp_a if s % 2 == 0 else inp_b) for s in range(samples)]
+                ev_pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(samples)]
+                preload_steady(flush_pair, rewarm_fn=(None if cold else (lambda: invoke_impl(cand_fn, clone_args(inp_a)))))
+                host_call_us = []
+                for s, (e0, e1) in enumerate(ev_pairs):
                     if cold:
-                        flush_buf.fill_(42)
+                        flush_clean(flush_pair)
                         flushes += 1
-                    torch.cuda.synchronize()
-                    e0 = torch.cuda.Event(enable_timing=True)
-                    e1 = torch.cuda.Event(enable_timing=True)
+                    elif hasattr(torch.cuda, "_sleep"):
+                        torch.cuda._sleep(200_000)
                     e0.record()
-                    invoke_impl(cand_fn, call_in)
+                    ht0 = time.perf_counter()
+                    invoke_impl(cand_fn, call_slots[s])
+                    host_call_us.append((time.perf_counter() - ht0) * 1e6)
                     e1.record()
+                torch.cuda.synchronize()
+                times_us = [float(e0.elapsed_time(e1)) * 1000.0 for e0, e1 in ev_pairs]
+                del call_slots
+                med_est = float(statistics.median(times_us)) if times_us else 0.0
+                host_med = float(statistics.median(host_call_us)) if host_call_us else 0.0
+                wall_reps = 1 if med_est >= 50_000.0 else (2 if med_est >= 10_000.0 else max(1, min(samples, 3)))
+                wall_vals = []
+                for w in range(wall_reps):
+                    w_in = clone_args(inp_a if w % 2 == 0 else inp_b)
                     torch.cuda.synchronize()
-                    times_us.append(float(e0.elapsed_time(e1)) * 1000.0)
-                    del call_in
+                    wt0 = time.perf_counter()
+                    invoke_impl(cand_fn, w_in)
+                    torch.cuda.synchronize()
+                    wall_vals.append((time.perf_counter() - wt0) * 1e6)
+                    del w_in
+                sync_wall_med = float(statistics.median(wall_vals)) if wall_vals else med_est
+                wall_us = max(sync_wall_med, med_est, host_med)
         except Exception as exc:
             handle_oom(exc, "candidate")
             raise
@@ -536,6 +576,7 @@ def main(argv=None):
         rec = {
             "samples_us": times_us,
             "gpu_event_us": med,
+            "wall_us": wall_us,
             "pre_call_flushes": flushes,
             "storage_alias_free": al_err is None,
             "output_layout_passed": lay_err is None,
@@ -547,25 +588,25 @@ def main(argv=None):
 
     if args.action in ("bench", "bench-multi"):
         _, cand_fn = load_cand(args.source)
-        flush = torch.empty(max(args.flush_bytes // 8, 1), dtype=torch.int64, device=device)
+        flush_pair = alloc_clean_flush(args.flush_bytes)
         if args.action == "bench":
-            print(json.dumps(bench_case(cand_fn, args.case, args.seed, args.samples, flush)))
+            print(json.dumps(bench_case(cand_fn, args.case, args.seed, args.samples, flush_pair)))
         else:
             out = {}
             for cid in case_list():
-                out[str(cid)] = bench_case(cand_fn, cid, args.seed + cid, args.samples, flush)
+                out[str(cid)] = bench_case(cand_fn, cid, args.seed + cid, args.samples, flush_pair)
             print(json.dumps({"cases": out}))
         return
 
     if args.action == "profile":
         _, cand_fn = load_cand(args.source)
-        flush = torch.empty(max(args.flush_bytes // 8, 1), dtype=torch.int64, device=device)
-        rec = bench_case(cand_fn, args.case, args.seed, max(5, args.samples), flush)
+        flush_pair = alloc_clean_flush(args.flush_bytes)
+        rec = bench_case(cand_fn, args.case, args.seed, max(5, args.samples), flush_pair)
         wl = get_wl(args.case)
-        print(f"case {args.case} ({getattr(wl, 'name', args.case)}): cold_median_us={rec['gpu_event_us']:.2f}us")
+        print(f"case {args.case} ({getattr(wl, 'name', args.case)}): cold_median_us={rec['gpu_event_us']:.2f}us wall_us={rec['wall_us']:.2f}us")
         return
 
-    def run_abba_paired(fn_a, fn_b, wl, cseed: int, n_pairs: int, flush_buf):
+    def run_abba_paired(fn_a, fn_b, wl, cseed: int, n_pairs: int, flush_pair):
         n_pairs = max(2, int(n_pairs) + (int(n_pairs) % 2))
         pat = (0, 1, 1, 0)
         for wi in range(max(1, args.warmup)):
@@ -579,27 +620,28 @@ def main(argv=None):
                     invoke_impl(fn_a, clone_args(iw))
             del iw
         torch.cuda.synchronize()
+        preload_steady(flush_pair)
         ta, tb = [], []
         for p in range(n_pairs):
             inp_base = make_seeded(wl, cseed + 1000 + p)
             ia = clone_args(inp_base)
             ib = clone_args(inp_base)
             del inp_base
-            torch.cuda.synchronize()
             b_first = pat[p % len(pat)] == 1
             order = ((fn_b, ib, tb), (fn_a, ia, ta)) if b_first else ((fn_a, ia, ta), (fn_b, ib, tb))
-            for fn_cur, ic, bucket in order:
-                if cold:
-                    flush_buf.fill_(42)
-                torch.cuda.synchronize()
-                e0 = torch.cuda.Event(enable_timing=True)
-                e1 = torch.cuda.Event(enable_timing=True)
-                with torch.no_grad():
-                    e0.record()
+            ev_legs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(2)]
+            with torch.no_grad():
+                for idx_leg, (fn_cur, ic, _) in enumerate(order):
+                    if cold:
+                        flush_clean(flush_pair)
+                    elif hasattr(torch.cuda, "_sleep"):
+                        torch.cuda._sleep(200_000)
+                    ev_legs[idx_leg][0].record()
                     invoke_impl(fn_cur, ic)
-                    e1.record()
+                    ev_legs[idx_leg][1].record()
                 torch.cuda.synchronize()
-                bucket.append(float(e0.elapsed_time(e1)) * 1000.0)
+            for idx_leg, (_, _, bucket) in enumerate(order):
+                bucket.append(float(ev_legs[idx_leg][0].elapsed_time(ev_legs[idx_leg][1])) * 1000.0)
             del ia, ib
         return float(statistics.median(ta)), float(statistics.median(tb))
 
@@ -613,7 +655,7 @@ def main(argv=None):
         if args.source:
             _, cand_fn = load_cand(args.source)
             cand_label = os.path.basename(args.source)
-        flush = torch.empty(max(args.flush_bytes // 8, 1), dtype=torch.int64, device=device)
+        flush_pair = alloc_clean_flush(args.flush_bytes)
         rows = []
         src_ratios = []
         gold_ratios = []
@@ -635,13 +677,13 @@ def main(argv=None):
                 all_ok = False
                 rows.append({"case": cid, "workload": getattr(wl, "name", str(cid)), "correct": False, "errors": errs})
                 continue
-            ms_src, ms_cand = run_abba_paired(source_fn, cand_fn, wl, cseed, args.samples, flush)
+            ms_src, ms_cand = run_abba_paired(source_fn, cand_fn, wl, cseed, args.samples, flush_pair)
             if same_as_gold:
                 ms_gold = ms_cand
                 ms_cand_vs_gold = ms_cand
                 sp_gold = 1.0
             else:
-                ms_gold, ms_cand_vs_gold = run_abba_paired(gold_fn, cand_fn, wl, cseed + 50000, args.samples, flush)
+                ms_gold, ms_cand_vs_gold = run_abba_paired(gold_fn, cand_fn, wl, cseed + 50000, args.samples, flush_pair)
                 sp_gold = ms_gold / ms_cand_vs_gold if ms_cand_vs_gold > 0 else 0.0
             sp_src = ms_src / ms_cand if ms_cand > 0 else 0.0
             src_ratios.append(sp_src)

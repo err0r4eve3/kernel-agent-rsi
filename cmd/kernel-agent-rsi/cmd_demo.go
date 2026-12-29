@@ -150,6 +150,7 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 		PairedProcs:     4,
 		PairedSamples:   6,
 		FlushBytes:      1024 * 1024,
+		CaseSpecs:       nil, // synthetic mock demo has no physical hardware byte/FLOP spec
 	})
 	if err != nil {
 		return err

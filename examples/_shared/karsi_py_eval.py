@@ -1381,3 +1381,124 @@ def extract_triton_compile_metadata(mod=None, cache_dir: str = "") -> dict:
     if max_shared is not None:
         out["shared_bytes"] = max_shared
     return out
+
+
+# ---------------------------------------------------------------------------
+# Shared nvbench / FlashInfer-grade GPU timing primitives (CUDA / ROCm / MACA)
+# ---------------------------------------------------------------------------
+
+DEFAULT_GPU_PRELOAD_SECONDS = 0.2
+
+
+def exact_median_us(values) -> float:
+    """Return exact median of numeric timing samples (averaging middle two when even)."""
+    ordered = sorted(float(v) for v in (values or ()))
+    n = len(ordered)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def alloc_clean_l2_flush(flush_bytes: int, device: str = "cuda", torch_mod=None):
+    """Allocate a non-zero read-only L2 eviction buffer and scalar reduction sink.
+
+    Initialized once outside the timed window so streaming read reduction evicts L2/LLC
+    with zero dirty cache-line write-backs into the subsequent timed kernel.
+    """
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch is required for alloc_clean_l2_flush")
+    elems = max(int(flush_bytes) // 4, 1)
+    buf = torch.ones(elems, dtype=torch.float32, device=device)
+    sink = torch.empty((), dtype=torch.float32, device=device)
+    return buf, sink
+
+
+def flush_l2_readonly(flush_buf, sink, torch_mod=None) -> None:
+    """Evict L2 / Infinity Cache via read-only streaming reduction (zero dirty lines)."""
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    if torch is None:
+        return
+    torch.sum(flush_buf, dim=0, out=sink)
+
+
+def queue_stream_busy_guard(cycles: int = 200_000, torch_mod=None) -> None:
+    """Keep the device stream occupied ahead of e0 in warm mode without memory traffic,
+    preventing multi-kernel host launch bubbles from leaking into e0..e1.
+    """
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    if torch is not None and hasattr(torch, "cuda") and hasattr(torch.cuda, "_sleep"):
+        torch.cuda._sleep(int(cycles))
+
+
+def preload_gpu_steady(
+    flush_buf,
+    sink,
+    *,
+    duration_sec: float = DEFAULT_GPU_PRELOAD_SECONDS,
+    rewarm_fn=None,
+    sync_fn=None,
+    torch_mod=None,
+) -> None:
+    """Drive the GPU under steady load for ``duration_sec`` (default 200ms) before sampling
+    so unlocked GPUs climb out of idle power states equally for control and candidate.
+    """
+    import time as _time
+
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    sync = sync_fn or (torch.cuda.synchronize if (torch is not None and hasattr(torch, "cuda")) else (lambda: None))
+    if duration_sec > 0 and flush_buf is not None and sink is not None:
+        end = _time.perf_counter() + float(duration_sec)
+        while _time.perf_counter() < end:
+            for _ in range(8):
+                flush_l2_readonly(flush_buf, sink, torch_mod=torch)
+            sync()
+    if callable(rewarm_fn):
+        rewarm_fn()
+        sync()
+
+
+def measure_synchronized_wall_us(
+    run_once_fn,
+    *,
+    cold: bool,
+    flush_buf=None,
+    sink=None,
+    reps: int = 5,
+    est_gpu_us: float = 0.0,
+    prepare_fn=None,
+    sync_fn=None,
+    torch_mod=None,
+) -> float:
+    """Measure true end-to-end synchronized single-call host+device wall latency in microseconds.
+
+    Unlike summing ``gpu_event_us + async_dispatch_us`` (which double-counts overlapped CPU
+    work and misses hidden host synchronization), each repetition flushes/prepares outside the
+    window, synchronizes, times ``run_once_fn() + synchronize()`` on ``perf_counter``, and takes
+    the exact median.
+    """
+    import time as _time
+
+    torch = torch_mod if torch_mod is not None else _try_import_torch()
+    sync = sync_fn or (torch.cuda.synchronize if (torch is not None and hasattr(torch, "cuda")) else (lambda: None))
+    eff_reps = max(1, min(int(reps), 5))
+    if est_gpu_us >= 50_000.0:
+        eff_reps = min(eff_reps, 2)
+    elif est_gpu_us >= 10_000.0:
+        eff_reps = min(eff_reps, 3)
+    wall_samples = []
+    for idx in range(eff_reps):
+        if callable(prepare_fn):
+            prepare_fn(idx)
+        if cold and flush_buf is not None and sink is not None:
+            flush_l2_readonly(flush_buf, sink, torch_mod=torch)
+        sync()
+        t0 = _time.perf_counter()
+        run_once_fn()
+        sync()
+        t1 = _time.perf_counter()
+        wall_samples.append((t1 - t0) * 1e6)
+    return exact_median_us(wall_samples)

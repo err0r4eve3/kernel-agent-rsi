@@ -39,7 +39,7 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 		lv := 0.5
 		screenCfg.EarlyStopLambda = &lv
 	}
-	if c.stagingTTL > 0 {
+	if r.cfg.DisableEarlyStop || c.stagingTTL > 0 {
 		screenCfg.T1PruneMaxRegressionPct = 0
 	}
 	// The retry covers the preflight probes too: a busy host is as temporary as a GPU fault.

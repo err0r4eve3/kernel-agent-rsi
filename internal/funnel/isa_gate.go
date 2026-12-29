@@ -214,9 +214,15 @@ func extractELFTextHash(path string) (string, bool) {
 		name string
 		data []byte
 	}
-	var blobs []secBlob
+	var blobs, fatbins []secBlob
 	for _, s := range f.Sections {
 		if s == nil || s.Type == elf.SHT_NOBITS {
+			continue
+		}
+		if strings.Contains(strings.ToLower(s.Name), "fatbin") {
+			if data, rerr := s.Data(); rerr == nil && len(data) > 0 {
+				fatbins = append(fatbins, secBlob{name: s.Name, data: data})
+			}
 			continue
 		}
 		isCode := (s.Flags&elf.SHF_EXECINSTR != 0) || s.Name == ".text" || strings.HasPrefix(s.Name, ".text.")
@@ -228,6 +234,11 @@ func extractELFTextHash(path string) (string, bool) {
 			continue
 		}
 		blobs = append(blobs, secBlob{name: s.Name, data: data})
+	}
+	if len(fatbins) > 0 {
+		// Host-wrapped GPU executables (.mc_fatbin, .nv_fatbin, .hip_fatbin) must hash BOTH
+		// host .text (launch dimensions, stream topology, host code) and embedded device fatbins.
+		blobs = append(blobs, fatbins...)
 	}
 	if len(blobs) == 0 {
 		return "", false

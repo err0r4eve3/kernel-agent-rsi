@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
@@ -238,6 +239,7 @@ type CampaignScope struct {
 	KBDir             string
 	HardwareDir       string
 	TaskName          string
+	CaseSpecs         map[int]funnel.CasePhysicsSpec
 }
 
 // ErrNoCampaign means that the caller named no campaign and none is active, so there are no settings to use.

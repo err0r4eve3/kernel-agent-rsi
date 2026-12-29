@@ -118,6 +118,7 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	defer closeMem()
 	rep, err := funnel.RunScreen(funnel.ScreenConfig{
 		ArchSpec:        sc.ArchSpec,
+		CaseSpecs:       sc.CaseSpecs,
 		Policy:          sc.LintPolicy,
 		EvolvedRules:    sc.EvolvedRules,
 		ControlPath:     args.ControlPath,

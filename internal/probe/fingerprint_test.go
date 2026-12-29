@@ -55,6 +55,18 @@ func TestParseSMIIdentityAndCompilerVersion(t *testing.T) {
 	if mxReal.VRAMBytes != 73728*1024*1024 {
 		t.Fatalf("expected VRAMBytes 73728 MiB, got %d", mxReal.VRAMBytes)
 	}
+	if mxReal.Arch != "xcore1500" || mxReal.OffloadArch != "xcore1500" {
+		t.Fatalf("expected C600-A arch inferred as xcore1500, got arch=%q offload=%q", mxReal.Arch, mxReal.OffloadArch)
+	}
+
+	realN260 := "mx-smi  version: 3.100.0\n\n=================== MetaX System Management Interface Log ===================\nAttached GPUs                                     : 1\n+---------------------------------------------------------------------------------+\n| MX-SMI 3.100.0                     Kernel Mode Driver Version: 3.100.0          |\n| MACA Version: 3.10.1.11            BIOS Version: 1.38.4.0                       |\n|==================+=================+=====================+======================|\n| 0     MetaX N260 | 0           Off | 0000:2a:00.0        | 77%         Disabled |\n| 144W / 248W      | 74C          P9 | 61477/65536 MiB     | Available            |\n+------------------+-----------------+---------------------+----------------------+\n"
+	mxN260, err := ParseMxSMIIdentity(realN260)
+	if err != nil {
+		t.Fatalf("ParseMxSMIIdentity real N260 table: %v", err)
+	}
+	if mxN260.DeviceName != "MetaX N260" || mxN260.Arch != "xcore1020" || mxN260.OffloadArch != "xcore1020" || mxN260.VRAMBytes != 65536*1024*1024 || mxN260.DriverVersion != "3.100.0" {
+		t.Fatalf("unexpected N260 parse: %+v", mxN260)
+	}
 }
 
 func TestCollectFilteredKeyEnvDropsSecrets(t *testing.T) {

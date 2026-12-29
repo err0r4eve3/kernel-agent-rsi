@@ -442,38 +442,71 @@ def main():
                 json.dump({"expected": flat_w, "control_output": flat_w, "control_max_err": 1e-3, "output": flat_g}, f)
         return
 
+    import statistics as _st
+    import time as _t
+
     cold = (args.timing_mode or "cold") == "cold"  # warm never flushes
     flushes = 0
-    flush = torch.empty((max(4096, args.flush_bytes),), dtype=torch.uint8, device=dev)
+    flush = torch.ones((max(1024, args.flush_bytes // 4),), dtype=torch.float32, device=dev)
+    flush_sink = torch.empty((), dtype=torch.float32, device=dev)
     _ = mod.run(x)
-    if dev == "cuda":
-        torch.cuda.synchronize()
     samples_us = []
-    for s in range(args.samples):
-        if cold:
-            flush.fill_(s & 0xFF)
-            flushes += 1
-        if dev == "cuda":
-            ev0 = torch.cuda.Event(enable_timing=True)
-            ev1 = torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            _ = mod.run(x)
-            ev1.record()
+    if dev == "cuda":
+        burn = torch.ones((4 * 1024 * 1024,), dtype=torch.float32, device=dev)
+        _ = mod.run(x)
+        torch.cuda.synchronize()
+        ev_pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(args.samples)]
+        t_pre_end = _t.perf_counter() + 0.2
+        while _t.perf_counter() < t_pre_end:
+            for _ in range(8):
+                torch.mul(burn, 1.00001, out=burn)
             torch.cuda.synchronize()
-            samples_us.append(round(ev0.elapsed_time(ev1) * 1000.0, 3))
-        else:
-            import time as _t
-
+        if not cold:
+            _ = mod.run(x)
+            torch.cuda.synchronize()
+        host_call_us = []
+        for ev0, ev1 in ev_pairs:
+            if cold:
+                torch.sum(flush, dim=0, out=flush_sink)
+                flushes += 1
+            elif hasattr(torch.cuda, "_sleep"):
+                torch.cuda._sleep(200_000)
+            ev0.record()
+            ht0 = _t.perf_counter()
+            _ = mod.run(x)
+            host_call_us.append((_t.perf_counter() - ht0) * 1e6)
+            ev1.record()
+        torch.cuda.synchronize()
+        samples_us = [round(float(ev0.elapsed_time(ev1)) * 1000.0, 3) for ev0, ev1 in ev_pairs]
+        gpu_med = float(_st.median(samples_us)) if samples_us else 0.0
+        host_med = float(_st.median(host_call_us)) if host_call_us else 0.0
+        wall_reps = 1 if gpu_med >= 50_000.0 else (2 if gpu_med >= 10_000.0 else max(1, min(args.samples, 3)))
+        wall_vals = []
+        for _ in range(wall_reps):
+            torch.cuda.synchronize()
+            wt0 = _t.perf_counter()
+            _ = mod.run(x)
+            torch.cuda.synchronize()
+            wall_vals.append((_t.perf_counter() - wt0) * 1e6)
+        sync_wall_med = float(_st.median(wall_vals)) if wall_vals else gpu_med
+        wall_med = round(max(sync_wall_med, gpu_med, host_med), 3)
+    else:
+        for _ in range(args.samples):
+            if cold:
+                torch.sum(flush, dim=0, out=flush_sink)
+                flushes += 1
             t0 = _t.perf_counter()
             _ = mod.run(x)
             samples_us.append(round((_t.perf_counter() - t0) * 1e6, 3))
+        gpu_med = float(_st.median(samples_us)) if samples_us else 0.0
+        wall_med = round(gpu_med, 3)
 
     rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", str(DEFAULT_REPLAY_SEED_OFFSET)))
     rx = make_input(args.case, args.seed + rep_off, dev)
     rgot = mod.run(rx)
     rwant = ref_fn(rx)
     rerr = float((rgot.float() - rwant.float()).abs().max().item())
-    doc = {"samples_us": samples_us, "pre_call_flushes": flushes}
+    doc = {"samples_us": samples_us, "gpu_event_us": round(gpu_med, 3), "wall_us": wall_med, "pre_call_flushes": flushes}
     if not bool(torch.isfinite(rgot).all().item()) or rerr > 1e-2:
         doc["replay_failed"] = True
         doc["replay_error"] = f"post_bench_replay: max_abs_err={rerr:.6g}"
@@ -590,8 +623,18 @@ int main(int argc, char **argv) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStream_t stream);
+static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }
+static int cmp_f32(const void *a, const void *b) { float fa = *(const float *)a, fb = *(const float *)b; return (fa > fb) - (fa < fb); }
+static float med_f32(const float *v, int n) { if (n <= 0) return 0.0f; float *t = (float *)malloc((size_t)n * 4); memcpy(t, v, (size_t)n * 4); qsort(t, (size_t)n, 4, cmp_f32); float m = (n & 1) ? t[n / 2] : 0.5f * (t[n / 2 - 1] + t[n / 2]); free(t); return m; }
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__MACA__)
+__global__ static void karsi_init_f32(float *d, size_t n, float v) { for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) d[i] = v; }
+__global__ static void karsi_burn_f32(float *d, size_t n) { size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return; float x = d[i]; for (int k = 0; k < 512; ++k) x = fmaf(x, 1.00001f, 0.00001f); d[i] = x; }
+__global__ static void karsi_flush_vec4(const float4 * __restrict__ b, size_t n4, float * __restrict__ s) { float a = 0.0f; for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) { float4 v = b[i]; a += (v.x + v.y) + (v.z + v.w); } if (threadIdx.x == 0 && a == -987654321.0f) s[blockIdx.x] = a; }
+__global__ static void karsi_spin_delay(uint64_t cyc, uint64_t * __restrict__ s) { if (blockIdx.x == 0 && threadIdx.x == 0) { uint64_t t0 = clock64(), c = t0; while ((c - t0) < cyc) c = clock64(); if (c == 0ULL) *s = c; } }
+#endif
 static uint32_t next_u32(uint32_t *s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; *s = x; return x; }
 static size_t case_len(int c) { return (size_t)(c > 0 ? c : 1) * 262144; }
 static void fill(float *a, float *b, float *o, size_t n, uint32_t seed, int cid) {
@@ -639,19 +682,51 @@ int main(int argc, char **argv) {
         return 0;
     }
     int cold = !timing_mode[0] || !strcmp(timing_mode, "cold"), flushes = 0; /* unset means cold */
+    int eff_s = samples > 0 ? samples : 1;
+    float *dts = (float *)malloc((size_t)eff_s * 4), gpu_med = 0.0f, wall_med = 0.0f;
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__MACA__)
+    size_t al_fb = ((flush_b > 16 ? flush_b : 16) + 15ULL) & ~15ULL, bn = 1024ULL * 1024;
+    float *dburn = NULL, *dflush = NULL, *dsink = NULL; uint64_t *dspin = NULL;
+    cudaMalloc(&dburn, bn * 4); karsi_init_f32<<<256, 256>>>(dburn, bn, 1.0f);
+    if (cold && flush_b > 0) { cudaMalloc(&dflush, al_fb); cudaMalloc(&dsink, 256 * 4); karsi_init_f32<<<256, 256>>>(dflush, al_fb / 4, 1.0f); }
+    cudaMalloc(&dspin, 8);
+    launch_kernel(da, db, dout, n, 0); launch_kernel(da, db, dout, n, 0); cudaDeviceSynchronize();
+    cudaEvent_t *ev0 = (cudaEvent_t *)malloc((size_t)eff_s * sizeof(cudaEvent_t)), *ev1 = (cudaEvent_t *)malloc((size_t)eff_s * sizeof(cudaEvent_t));
+    for (int s = 0; s < eff_s; s++) { cudaEventCreate(&ev0[s]); cudaEventCreate(&ev1[s]); }
+    uint64_t pt0 = now_ns();
+    while ((now_ns() - pt0) < 200000000ULL) { for (int b = 0; b < 8; b++) karsi_burn_f32<<<(int)((bn + 255) / 256), 256>>>(dburn, bn); cudaDeviceSynchronize(); }
+    if (!cold) { launch_kernel(da, db, dout, n, 0); cudaDeviceSynchronize(); }
+    for (int s = 0; s < samples; s++) {
+        karsi_spin_delay<<<1, 64>>>(200000ULL, dspin);
+        if (cold && dflush) { karsi_flush_vec4<<<256, 256>>>((const float4 *)dflush, al_fb / 16, dsink); flushes++; }
+        cudaEventRecord(ev0[s], 0); launch_kernel(da, db, dout, n, 0); cudaEventRecord(ev1[s], 0);
+    }
+    cudaDeviceSynchronize();
+    for (int s = 0; s < samples; s++) { float ms = 0.0f; cudaEventElapsedTime(&ms, ev0[s], ev1[s]); dts[s] = ms * 1000.0f; cudaEventDestroy(ev0[s]); cudaEventDestroy(ev1[s]); }
+    free(ev0); free(ev1);
+    gpu_med = med_f32(dts, samples);
+    int wr = samples < 5 ? eff_s : 5; if (gpu_med >= 50000.0f && wr > 2) wr = 2; else if (gpu_med >= 10000.0f && wr > 3) wr = 3;
+    float wdts[5];
+    for (int w = 0; w < wr; w++) {
+        if (cold && dflush) karsi_flush_vec4<<<256, 256>>>((const float4 *)dflush, al_fb / 16, dsink);
+        cudaDeviceSynchronize(); uint64_t wt0 = now_ns(); launch_kernel(da, db, dout, n, 0); cudaDeviceSynchronize(); wdts[w] = (float)(now_ns() - wt0) / 1000.0f;
+    }
+    wall_med = med_f32(wdts, wr);
+    cudaFree(dburn); if (dflush) cudaFree(dflush); if (dsink) cudaFree(dsink); cudaFree(dspin);
+#else
     char *dflush = NULL; cudaMalloc(&dflush, flush_b);
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     launch_kernel(da, db, dout, n, 0); cudaDeviceSynchronize();
-    printf("{\"samples_us\":[");
     for (int s = 0; s < samples; s++) {
         if (cold) { cudaMemset(dflush, s & 0xff, flush_b); flushes++; }
-        cudaDeviceSynchronize();
-        cudaEventRecord(e0); launch_kernel(da, db, dout, n, 0); cudaEventRecord(e1);
-        cudaEventSynchronize(e1);
-        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
-        if (s > 0) printf(",");
-        printf("%.3f", ms * 1000.0f);
+        cudaEventRecord(e0); launch_kernel(da, db, dout, n, 0); cudaEventRecord(e1); cudaEventSynchronize(e1);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1); dts[s] = ms * 1000.0f;
     }
+    gpu_med = med_f32(dts, samples); wall_med = gpu_med;
+#endif
+    printf("{\"samples_us\":[");
+    for (int s = 0; s < samples; s++) { if (s > 0) printf(","); printf("%.3f", dts[s]); }
+    free(dts);
     const char *re = getenv("KARSI_REPLAY_SEED_OFFSET");
     uint32_t roff = re ? (uint32_t)strtoul(re, NULL, 10) : 15485863u;
     fill(ha, hb, ho, n, seed + roff, cid);
@@ -662,7 +737,7 @@ int main(int argc, char **argv) {
     cudaMemcpy(ho, dout, n * 4, cudaMemcpyDeviceToHost);
     int bad = 0;
     for (size_t i = 0; i < n; i++) if (isnan(ho[i]) || fabsf(ho[i] - fmaf(ha[i], 1.5f, hb[i] * 0.75f)) > 1e-5f) { bad = 1; break; }
-    printf("],\"pre_call_flushes\":%d%s}\n", flushes, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
+    printf("],\"gpu_event_us\":%.3f,\"wall_us\":%.3f,\"pre_call_flushes\":%d%s}\n", gpu_med, wall_med, flushes, bad ? ",\"replay_failed\":true,\"replay_error\":\"post_bench_replay mismatch\"" : "");
     return 0;
 }
 `

@@ -38,6 +38,7 @@ type optimizeRun struct {
 	probeReg     *probe.Registry
 	preflightIDs []string
 	sched        *scheduler.Scheduler
+	ledgerDB     *store.DB
 	campaignID   string
 	activeSubID  string
 	gpuJobSeq    int64
@@ -213,6 +214,7 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		Monitor:                 r.cfg.Monitor,
 		DeviceIndex:             r.defaultDev,
 		CaseWeights:             r.cfg.CaseWeights,
+		CaseSpecs:               r.cfg.CaseSpecs,
 		Seed:                    r.cfg.Seed,
 		OracleConfig:            r.cfg.OracleConfig,
 		Policy:                  r.cfg.LintPolicy,

@@ -101,6 +101,7 @@ type TuneConfig struct {
 	DeviceIndices   []int
 	Policy          *verify.PreflightPolicy
 	CaseWeights     map[int]float64
+	CaseSpecs       map[int]funnel.CasePhysicsSpec
 	Seed            int
 	SharedCacheRoot string
 	// Scheduler, together with SharedCacheRoot, compiles trials in parallel before they are timed.
@@ -277,6 +278,7 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		SharedCacheRoot: t.cfg.SharedCacheRoot,
 		Policy:          t.cfg.Policy,
 		CaseWeights:     t.cfg.CaseWeights,
+		CaseSpecs:       t.cfg.CaseSpecs,
 		Seed:            t.cfg.Seed,
 		SkipT0:          t.cfg.SkipT0,
 		T1Only:          t1Only,

@@ -42,8 +42,14 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 		defer cancel()
 		timer := time.AfterFunc(inspectTimeout/2, cancel)
 		held, unlock, err := adapter.LockDevice(lockCtx, device)
-		if waited := lockWaitMs.Load(); waited > 0 && db != nil && campaignID != "" {
-			_ = db.RecordGPULockWaitMillis(context.WithoutCancel(sctx), campaignID, fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano()), waited)
+		if spans := proc.CompletedLockWaitSpans(lockCtx); len(spans) > 0 && db != nil && campaignID != "" {
+			if rerr := db.RecordGPULockWaitSpans(context.WithoutCancel(sctx), campaignID, fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano()), "", spans); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(sctx), db, campaignID, "inspect:lock_wait_span_failed", rerr)
+			}
+		} else if waited := lockWaitMs.Load(); waited > 0 && db != nil && campaignID != "" {
+			if rerr := db.RecordGPULockWaitMillis(context.WithoutCancel(sctx), campaignID, fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano()), waited); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(sctx), db, campaignID, "inspect:lock_wait_meter_failed", rerr)
+			}
 		}
 		if !timer.Stop() && sctx.Err() == nil {
 			if err == nil {

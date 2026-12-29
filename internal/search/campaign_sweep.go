@@ -106,13 +106,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
 	}
-	if !internalPreFinish {
-		if preBudget, berr := o.budget(ctx); berr == nil {
-			if (preBudget.MaxGPUSeconds != nil && preBudget.GPUSecondsUsed >= *preBudget.MaxGPUSeconds) ||
-				(preBudget.MaxWallSeconds != nil && preBudget.WallSecondsUsed >= *preBudget.MaxWallSeconds) {
-				return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
-			}
-		}
+	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, nil) {
+		return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(a.Mode))
@@ -208,24 +203,28 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		waitBudget = MaxToolWait
 	}
 	sweepDeadline := time.Now().Add(waitBudget)
+	var sweepLockWaitMs atomic.Int64
+	sweepTrackCtx := proc.WithLockWaitTracker(ctx, &sweepLockWaitMs)
+	var lockBatchSeq atomic.Int64
+	flushSweepLockSpans := func() {
+		if o.DB == nil {
+			return
+		}
+		spans := proc.DrainLockWaitSpans(sweepTrackCtx)
+		if len(spans) == 0 {
+			return
+		}
+		seq := lockBatchSeq.Add(1)
+		prefix := fmt.Sprintf("sweep-lock-%s-%d-%d", o.ID, time.Now().UTC().UnixNano(), seq)
+		if merr := o.DB.RecordGPULockWaitSpans(context.WithoutCancel(ctx), o.ID, prefix, "", spans); merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:lock_wait_meter_failed", merr)
+		}
+	}
 	gpuOrWallExhausted := func() bool {
 		if internalPreFinish || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
 			return false
 		}
-		if b, berr := o.budget(ctx); berr == nil {
-			if (b.MaxGPUSeconds != nil && b.GPUSecondsUsed >= *b.MaxGPUSeconds) ||
-				(b.MaxWallSeconds != nil && b.WallSecondsUsed >= *b.MaxWallSeconds) {
-				return true
-			}
-			// Check exact millisecond limits directly so sub-second caps are enforced.
-			if u, uerr := o.DB.GetCampaignUsage(ctx, o.ID); uerr == nil {
-				if (o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis) ||
-					(o.contract.MaxWallMillis != nil && u.WallMillis >= *o.contract.MaxWallMillis) {
-					return true
-				}
-			}
-		}
-		return false
+		return o.isGPUOrWallExhausted(ctx, proc.CurrentLockWaitSpans(sweepTrackCtx))
 	}
 	budgetReached := func() bool {
 		if time.Now().After(sweepDeadline) {
@@ -393,8 +392,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 	}
 
-	var sweepLockWaitMs atomic.Int64
-	err = r.withDevice(proc.WithLockWaitTracker(ctx, &sweepLockWaitMs), func(lctx context.Context) error {
+	err = r.withDevice(sweepTrackCtx, func(lctx context.Context) error {
+		flushSweepLockSpans()
 		meterSeq := 0
 		lctx = withSweepGPUMeter(lctx, func(elapsed time.Duration) {
 			if o.DB == nil {
@@ -843,12 +842,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		_ = activeRoute
 		return nil
 	})
-	if waited := sweepLockWaitMs.Load(); waited > 0 && o.DB != nil {
-		jid := fmt.Sprintf("sweep-lock-%s-%d", o.ID, time.Now().UTC().UnixNano())
-		if merr := o.DB.RecordGPULockWaitMillis(context.WithoutCancel(ctx), o.ID, jid, waited); merr != nil {
-			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:lock_wait_meter_failed", merr)
-		}
-	}
+	flushSweepLockSpans()
 	if err != nil {
 		return nil, err
 	}
